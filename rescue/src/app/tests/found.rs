@@ -112,7 +112,9 @@ fn scan_doc(old: Option<&OldFolder>) -> String {
 /// are used up (a drive plugged in between two looks).  One that starts
 /// "exit 1: " is a scan that failed, the rest its words; "timeout" is one
 /// stopped at its time limit.
-struct Scanning(Fake, VecDeque<String>, Vec<(String, Option<Vec<u8>>)>);
+///
+/// The last says that it is the FreeBSD stick, which has no bko-store.
+struct Scanning(Fake, VecDeque<String>, Vec<(String, Option<Vec<u8>>)>, bool);
 
 /// A repository rustic-bko can't read: exit 1, words that are no
 /// other code's (repo_error).
@@ -122,9 +124,11 @@ const TIMED_OUT: &[u8] = b"!timed_out";
 
 impl Sys for Scanning {
     fn start(&mut self, c: Cmd) -> Box<dyn sys::Job> {
-        if c.prog.ends_with(scan::PROGRAM) {
+        // bko-store's calls, and the FreeBSD stick's `bko-holt store` ones.
+        let holt = self.3 && c.prog.ends_with("bko-holt") && c.args.first().is_some_and(|a| a == "store");
+        if holt || c.prog.ends_with(scan::PROGRAM) {
             self.0.seen.borrow_mut().ran.push((c.line(), c.env.clone(), None));
-            let next = c.args.first().is_some_and(|a| a == "scan") && self.1.len() > 1;
+            let next = c.args.get(usize::from(holt)).is_some_and(|a| a == "scan") && self.1.len() > 1;
             let doc = if next { self.1.pop_front() } else { self.1.front().cloned() }.unwrap_or_default();
             return Box::new(Ready(match doc.strip_prefix("exit 1: ") {
                 Some(e) if c.line().contains(" scan ") => Output { code: Some(1), stderr: e.as_bytes().to_vec(), ..Output::default() },
@@ -172,6 +176,9 @@ impl Sys for Scanning {
     }
     fn which(&self, n: &str) -> Option<PathBuf> {
         if n == scan::PROGRAM {
+            if self.3 {
+                return None;
+            }
             return Some(PathBuf::from("/fake/bin").join(n));
         }
         self.0.which(n)
@@ -225,6 +232,10 @@ fn scanning(doc: String, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
 /// The same with bko-holt's scenario HOLT (its stick document STICK when
 /// given), rustic-bko's fixture RUSTIC, and the scans' DOCS in turn.
 fn scanning_with(holt: &str, rustic: &str, stick: Option<String>, docs: Vec<String>, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
+    scanning_on(LINUX, holt, rustic, stick, docs, repos)
+}
+
+fn scanning_on(wh: Where, holt: &str, rustic: &str, stick: Option<String>, docs: Vec<String>, repos: Vec<(String, Option<Vec<u8>>)>) -> T {
     let t = tt(holt, rustic);
     let base = t.base.0.clone();
     let fake = Fake {
@@ -246,7 +257,7 @@ fn scanning_with(holt: &str, rustic: &str, stick: Option<String>, docs: Vec<Stri
         tokens: None,
         keys: None,
     };
-    let app = App::new(Box::new(Scanning(fake, docs.into(), repos)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, LINUX);
+    let app = App::new(Box::new(Scanning(fake, docs.into(), repos, wh.os == Os::FreeBsd)), Session::new(&base).unwrap(), Opts { holt: None, rustic: "rustic-bko".into(), dry_run: false }, wh);
     T { app, seen: t.seen, base: t.base }
 }
 
@@ -1026,4 +1037,125 @@ fn a_backup_merged_from_several_paths_can_be_chosen() {
     assert!(!t.app.snap_from_old_folder());
     t.app.layout = Some("/x/layout.json".into());
     assert_eq!(t.app.full_load(holt_args::Stage::Plan, false).unwrap().snapshot.as_deref(), Some(S4));
+}
+
+// ---- The FreeBSD stick: `bko-holt store scan` ----
+// (The tests' names begin with the promise: docs/design/stick-promises.md.)
+
+const BSD: Where = Where { os: Os::FreeBsd, ssh: false, serial: false };
+
+/// The FreeBSD stick's own partition 4, as bko-holt says it.
+fn slice4_doc() -> String {
+    let top = "/var/run/bko-store/da0s4";
+    format!(
+        r#"{{"format":"bko-store-scan","schema":1,"stores":[{{"device":"/dev/da0s4","fstype":"ufs","label":"BKOBACKUP","top":"{top}","mounted_here":true,"read_only":true,
+"disk":{{"name":"/dev/da0","model":"SanDisk Ultra","serial":"S1","size_bytes":61530439680,"tran":"usb"}},
+"machines":[{{"id":"{ID}","layout":"store","repo":"{top}/backotter/machines/{ID}/repo","hostname":"lovelace","os":"FreeBSD 15.1","finished":true,"backups":2,"checked":1,"newest":"2026-11-22T01:00:00Z"}},
+{{"id":"babbage-1","layout":"store","repo":"{top}/backotter/machines/babbage-1/repo","hostname":"babbage","os":"MidnightBSD 4.1","finished":true,"backups":2,"checked":2,"newest":null}}]}}],"skipped":[]}}"#
+    )
+}
+
+fn on_the_stick(docs: Vec<String>) -> T {
+    scanning_on(BSD, "stick-missing", "shared", None, docs, lovelace_only())
+}
+
+fn stores_calls(t: &T) -> Vec<String> {
+    ran(t).into_iter().filter(|l| l.contains("bko-holt store ")).map(|l| l.split_once("store ").unwrap().1.to_string()).collect()
+}
+
+#[test]
+fn w23_the_freebsd_sticks_own_backups_are_listed_by_computer() {
+    let mut t = on_the_stick(vec![slice4_doc()]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let flat = ui.flat(s::LOCATION_TITLE, 0);
+    assert!(flat.contains("Backups found on this stick:") && !flat.contains("this computer's disks"), "{flat}");
+    assert!(flat.contains("backups of lovelace and babbage"), "{flat}");
+    let snap = ui.text("Which backup?", 0);
+    assert!(snap.contains("lovelace's backups, newest first:"), "{snap}");
+    assert_eq!(t.app.target().unwrap().place.url, format!("/var/run/bko-store/da0s4/backotter/machines/{ID}/repo"), "the path is the scan's");
+    ui.golden(s::LOCATION_TITLE, 0, "found-freebsd");
+}
+
+#[test]
+fn a_stick_with_backups_doesnt_say_it_has_none() {
+    // No machine in its settings, and backups on its partition 4.
+    let doc = String::from_utf8(fixture("scenarios/stick-missing/02-stick/stdout")).unwrap().replace(r#""state":"missing""#, r#""state":"ok""#);
+    let none = r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string();
+    for (found, says) in [(slice4_doc(), false), (none, true)] {
+        let mut t = scanning_on(BSD, "stick-missing", "shared", Some(doc.clone()), vec![found], lovelace_only());
+        let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+        t.app.run(&mut ui);
+        let flat = ui.flat(s::LOCATION_TITLE, 0);
+        assert_eq!(flat.contains(s::LOCATION_EMPTY), says, "{flat}");
+    }
+}
+
+#[test]
+fn the_freebsd_stick_is_given_back_at_the_end_but_not_under_a_restore() {
+    let picked = || {
+        let mut t = on_the_stick(vec![slice4_doc()]);
+        let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Reply::Quit]]));
+        t.app.run(&mut ui);
+        t.app.release_stores();
+        assert!(stores_calls(&t).last().unwrap().starts_with("release --keep /var/run/bko-store/da0s4/"), "kept for the restore");
+        t
+    };
+    // The end of the session: a backup can start.
+    let mut t = picked();
+    t.app.release_at_end();
+    assert_eq!(stores_calls(&t).last().unwrap(), "release");
+    let n = stores_calls(&t).len();
+    t.app.release_at_end();
+    assert_eq!(stores_calls(&t).len(), n, "once");
+    // A restore that goes on without this screen reads it.
+    let mut t = picked();
+    let n = stores_calls(&t).len();
+    t.app.session.keep = Some(Some(std::process::id()));
+    t.app.release_at_end();
+    assert_eq!(stores_calls(&t).len(), n);
+    t.app.session.keep = None;
+}
+
+#[test]
+fn the_freebsd_stick_is_given_back_for_a_shell_and_looked_for_again() {
+    // From the list, and from the look itself.
+    for at in [&[P, Reply::Shell][..], &[Reply::Shell]] {
+        let mut t = on_the_stick(vec![slice4_doc()]);
+        let mut ui = Shots::new(script(&[&start(), at]));
+        assert_eq!(t.app.run(&mut ui), Exit::Shell);
+        assert_eq!(stores_calls(&t), ["scan --json", "release"]);
+    }
+    let mut t = on_the_stick(vec![slice4_doc()]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Shell]]));
+    t.app.run(&mut ui);
+    let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    assert_eq!(stores_calls(&t).last().unwrap(), "scan --json");
+}
+
+#[test]
+fn n13_a_damaged_partition_4_is_said_and_not_taken_for_no_backups() {
+    let words = "partition 4 of this stick is damaged or can't be read, and BackOtter can't repair it";
+    let mut t = on_the_stick(vec![format!("exit 1: bko-holt store: its start is damaged\n{words}\n")]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    let flat = ui.flat(s::LOCATION_TITLE, 0);
+    assert!(flat.contains("Looking for backups on this stick failed, so there may be some all the same: ") && flat.contains(words), "{flat}");
+}
+
+/// The other BSDs' sticks have no backups of their own: nothing looks.
+#[test]
+fn another_bsds_stick_looks_for_nothing() {
+    for os in [Os::OpenBsd, Os::NetBsd, Os::DragonFly, Os::Illumos] {
+        let mut t = scanning_on(Where { os, ssh: false, serial: false }, "stick-missing", "shared", None, vec![slice4_doc()], vec![]);
+        if let Some(store) = t.app.looker() {
+            // (This test's system has a bko-store: only that one counts.)
+            assert!(!store.stick_only(), "{os:?}");
+        }
+        assert!(!t.app.stick_mounted);
+        t.app.release_at_end();
+        assert!(stores_calls(&t).is_empty(), "{os:?}");
+    }
 }

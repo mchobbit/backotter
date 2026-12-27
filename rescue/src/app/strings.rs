@@ -67,6 +67,9 @@ pub const KEYBOARD_BEFORE_TYPING: &str = "  Change it before typing: < Keyboard 
 // ---- Backups found on this computer's disks (scan.rs) ----
 pub const SCAN_TITLE: &str = "Looking for backups";
 pub const SCANNING: &str = "Looking for backups on this computer's disks.  Each one is read without being changed.";
+/// The FreeBSD stick looks on itself only.
+pub const SCANNING_STICK: &str = "Looking for backups on this stick.  It is read without being changed.";
+pub const FOUND_TEXT_STICK: &str = "Backups found on this stick:";
 pub const FOUND_TEXT: &str = "Backups found on this computer's disks:";
 pub const FOUND_TYPE: &str = "Or type the address of your backup, as written on the sheet from when the backups were set up:";
 pub const FOUND_PICK_FIRST: &str = "Pick one first: move to it with the arrows, or type an address.";
@@ -74,6 +77,9 @@ pub const BTN_LOOK_AGAIN: &str = "Look again";
 /// The scan gave no answer: that isn't "no backups".
 pub fn scan_failed(why: &str) -> String {
     format!("Looking for backups on this computer's disks failed, so there may be some all the same: {why}")
+}
+pub fn scan_failed_stick(why: &str) -> String {
+    format!("Looking for backups on this stick failed, so there may be some all the same: {why}")
 }
 /// Nothing found, and the scan couldn't look in these.
 pub fn scan_skipped(devices: &[String]) -> String {
@@ -2588,7 +2594,7 @@ pub const ALL: &[&str] = &[
     OPENING_TITLE, FROM_DEFAULT, FROM_CHOSEN, K_CHANGES, KEYBOARD_SSH, KEYBOARD_SERIAL, KEYBOARD_FIXED, OFFER_TITLE,
     OFFER_DESKTOP, BTN_ANOTHER_LAYOUT, LAYOUT_TITLE, LAYOUT_TEXT, TRY_IT, LAYOUT_FAILED_TITLE, RECOVERY_TITLE, RECOVERY_TEXT,
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
-    STORE_TIMED_OUT, STORE_UNREACHABLE, STORE_NOT_FOUND, STORE_LOGIN, STORE_ERROR, STORE_LIST_UNREAD, STORE_PLACE,
+    SCANNING_STICK, FOUND_TEXT_STICK, STORE_TIMED_OUT, STORE_UNREACHABLE, STORE_NOT_FOUND, STORE_LOGIN, STORE_ERROR, STORE_LIST_UNREAD, STORE_PLACE,
     WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, INCOMPLETE, DEGRADED, MARKED_AFTER, GAPS_TITLE, BTN_USE_BACKUP, BTN_CHOOSE_ANOTHER, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
     UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, REST_LOGIN_AFTER, REST_LOGIN_TOO_LONG, REST_REFUSED_TODO, REST_NO_LOGIN_WHY, REST_NO_LOGIN_TODO, REST_LOGIN_TYPE, REST_LOGIN_TYPE_PLAIN, BTN_LOG_IN_AGAIN, HOLT_NO_LOGIN_TITLE, HOLT_NO_LOGIN_WHY, HOLT_NO_LOGIN_TODO, LACKS_REPO_FILE, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,

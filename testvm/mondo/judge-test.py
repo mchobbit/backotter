@@ -608,6 +608,22 @@ def both(p, like=MOD, **new):
     return plant
 
 
+def while_unpacking(back):
+    """The module MOD has a time from BACK ns before unpack's last word, as if unpack had left
+    it without its own and the boot stage hadn't written it."""
+    def plant(c):
+        at = os.stat(f"{c.dir}/restore/unpack.out").st_mtime_ns - back
+        assert c.files.start < at < c.files.b[MOD]["mtime"]
+        by_root(MOD)(c)
+        c.path(MOD, mtime=at)
+    return plant
+
+
+def by_script(script):
+    """GRUB's installer ran through `sh -c SCRIPT`, as load does it with a NILFS2 in the layout."""
+    return text("restore/load.log", lambda t: re.sub(r"^(?=chroot \S+ grub2-install --target)", lambda _: f"sh -c '{script}' sh /dev/vda ", t, flags=re.M))
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -997,6 +1013,9 @@ PLANTS = [
     ("boot stage: root's core.img, which GRUB's installer makes", FE, both(f"{PC}/core.img"), None, ""),
     ("boot stage: a module that GRUB's installer left as it was", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.a[MOD]["mtime"])), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: a module with a time from before the backup", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.start - 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module with a time from just after the backup began", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.start + 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module with a time from while unpack ran", FE, while_unpacking(30 * 10**9), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
+    ("boot stage: a module with the time of unpack's end", FE, while_unpacking(0), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: a module written after bko-holt's log", FE, several(by_root(MOD), lambda c: c.path(MOD, mtime=c.files.b["var/log/bko-holt/load.log"]["mtime"] + 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: a module that the source wrote after the backup began", FE, several(by_root(MOD), lambda c: c.path(MOD, "a", mtime=c.files.start + 1)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: a module with other bytes than the source's", FE, several(by_root(MOD), path(MOD, "a", sha256="planted")), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
@@ -1007,6 +1026,8 @@ PLANTS = [
     ("boot stage: a module of another type", FE, several(by_root(MOD), label(MOD, "etc_t")), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: a module without a label", FE, several(by_root(MOD), xattr(MOD, "security.selinux", None)), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: the log has no run of GRUB's installer", FE, several(grubs, text("restore/load.log", lambda t: t.replace("grub2-install --target", "planted --target"))), "COMPARE", "files: selinux 231 no document"),
+    ("boot stage: GRUB's installer ran through load's script for NILFS2", FE, several(grubs, by_script(r"d=$1; shift; tr -d '\'' \n'\''; exec \"$@\"")), None, ""),
+    ("boot stage: the log only has a note of GRUB's installer", FE, several(by_root(MOD), text("restore/load.log", lambda t: re.sub(r"^(?=chroot \S+ grub2-install --target)", "# ", t, flags=re.M))), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: GRUB's installer ran for another platform", FE, several(by_root(MOD), text("restore/load.log", lambda t: t.replace("--target=i386-pc", "--target=x86_64-efi"))), "COMPARE", "files: selinux 1 no document.*acpi.mod$"),
     ("boot stage: a file beside the modules that GRUB doesn't have", FE, both(f"{PC}/planted.mod"), "COMPARE", "files: selinux 1 no document.*planted.mod$"),
     ("boot stage: a font that GRUB doesn't have", FE, both("boot/grub2/fonts/planted.pf2"), "COMPARE", "files: selinux 1 no document.*planted.pf2$"),

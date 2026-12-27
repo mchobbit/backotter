@@ -1397,7 +1397,7 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 76 on those of
+hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 81 on those of
 stage 3, none wrong (2026-12-27): records of stage 2 that are made into a btrfs, on both
 sides, since no kept cell of that stage has one.
 

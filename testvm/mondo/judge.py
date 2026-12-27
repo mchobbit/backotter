@@ -572,20 +572,31 @@ class Files:
             log = open(f"{self.d}/restore/load.log", encoding="utf-8", errors="replace").read()
         except OSError:
             return set()
-        return set(re.findall(r"^chroot \S+ grub2?-install --target=(\S+)", log, re.M))
+        # With a NILFS2 in the layout it runs through a script: commands.rs, GRUB_BIOS_NILFS2.
+        return set(re.findall(r"^(?:sh -c '.*' sh /dev/\S+ )?chroot \S+ grub2?-install --target=(\S+)", log, re.M))
+
+    def unpack_end(self):
+        """When unpack had ended, by what it said last, in ns; None if that isn't there.  The
+        rescuer wrote it, by the same clock as the restored files; tar kept whole seconds."""
+        try:
+            return (os.stat(f"{self.d}/restore/unpack.out").st_mtime_ns // 10**9 + 1) * 10**9
+        except OSError:
+            return None
 
     def by_grub(self, p):
         """Whether GRUB's installer wrote the file P anew in the boot stage, with the bytes it had:
         a file in one of the installer's own directories, that it copies from the restored system's
-        package or makes itself; from before the backup on the source, and written now after that
-        and before bko-holt put its log into the restored system, which it does after GRUB."""
+        package or makes itself; from before the backup on the source, and written now after
+        unpack had ended and before bko-holt put its log into the restored system, which it does
+        after GRUB."""
         a, b = self.a.get(p, {}), self.b.get(p, {})
         m = re.fullmatch(r"boot/grub2?/(([^/]+)/[^/]+)", p)
         if not m or not a.get("type") == b.get("type") == "file" or not a.get("sha256") or a["sha256"] != b.get("sha256"):
             return False
         if not (m[2] in self.installed or m[2] in ("locale", "fonts") and self.installed):
             return False
-        if not a["mtime"] < self.start < b["mtime"] <= self.b.get("var/log/bko-holt/load.log", {}).get("mtime", 0):
+        unpacked = self.unpack_end()
+        if unpacked is None or not a["mtime"] < self.start < unpacked <= b["mtime"] <= self.b.get("var/log/bko-holt/load.log", {}).get("mtime", 0):
             return False
         return b["sha256"] in self.copies[0].get(m[1], ()) or bool(self.holt.GRUB_MADE.match(m[1]))
 

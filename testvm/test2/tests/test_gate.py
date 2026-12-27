@@ -192,7 +192,9 @@ class LayersJson(unittest.TestCase):
                          sorted(["holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
                                  "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static",
                                  "bin:version", "selftest"]))
-        self.assertEqual(e["holt"]["reserve"], [2, 4])   # fixed; the whole job peaks at 1.1 GiB (2026-11-17)
+        # fixed: its RAM directory peaked at 6.27 GiB, and it took up to 3061 s (2026-12-27); any host may run it
+        self.assertEqual((e["holt"]["reserve"], e["holt"]["timeout_s"]), ([7, 4], 7200))
+        self.assertTrue(all(x <= most for x, most in zip(e["holt"]["reserve"], (9.0, 9.2))))    # a small host's ceiling
         self.assertFalse(e["holt"].get("peak_reserve"))
         self.assertEqual(e["loop:linux"]["reserve"], [14, 4])   # 6 x HOST_JOBS + 2, HOST_JOBS 2
         self.assertEqual(e["loop:sparse"]["reserve"], [20, 4])  # IMG_GB 16 + 4
@@ -207,6 +209,8 @@ class LayersJson(unittest.TestCase):
                     if p.startswith("?"):
                         continue
                     p = p[len("tree:"):] if p.startswith("tree:") else p
+                    if p.startswith("entry:"):      # (its key is there: test_every_cell_resolves_and_its_row_fits)
+                        p = p[len("entry:"):].partition("#")[0]
                     if keys.is_glob(p):
                         self.assertTrue(keys.expand_glob(p, names), f"{n}: {p} matches nothing")
                     else:
@@ -640,14 +644,22 @@ class Parsers(unittest.TestCase):
         self.assertEqual((o.needs["suite"], o.verdict), ("FAIL", "FAIL"))
         self.assertIn("the fork's suite passed no test", "\n".join(o.fails))
 
+    # A classed failure, as baseline.json's fork.NAME has them; the fork has repaired this one (2026-11-14).
+    CLASSED = {"fork": {"rustic": [{"suite": "tests/backup_restore.rs [backup_restore]", "test": "test_backup_and_check_passes",
+                                    "expect": "failed var.contains(Added to the repo: 0 B)", "why": "the shared TMPDIR"}]}}
+
+    def test_a_failure_of_rustic_is_no_longer_classed(self):
+        o = gate.fork_outcome("rustic", fx("fork", "rustic.report"), baseline())
+        self.assertEqual((o.needs["suite"], o.verdict, o.extra.get("limits")), ("FAIL", "FAIL", None))
+
     def test_fork_reports(self):
-        base = baseline()
+        base = self.CLASSED
         r = gate.fork_outcome("restic", fx("fork", "restic.report"), base)
         self.assertEqual(r.needs, {"suite": "PASS", "build-targets": "PASS"})
         self.assertEqual(r.extra["added"], 187)
         self.assertEqual(r.extra["counts"], "tests: 1873 pass, 0 fail, 48 skip; builds: 13 pass, 0 fail")
         u = gate.fork_outcome("rustic", fx("fork", "rustic.report"), base)
-        self.assertEqual(u.needs, {"suite": "LIMIT", "build-targets": "PASS"})   # baseline.json's known failure
+        self.assertEqual(u.needs, {"suite": "LIMIT", "build-targets": "PASS"})
         self.assertEqual(u.verdict, "PASS")
         self.assertIn("tests/backup_restore.rs [backup_restore] :: test_backup_and_check_passes", u.extra["limits"])
         n = gate.fork_outcome("rustic", fx("fork", "rustic.report"), {})
@@ -1420,8 +1432,8 @@ class RunnerFailures(unittest.TestCase):
         self.assertEqual([x["verdict"] for x in io.rows], ["HARNESS", "HARNESS"])
         self.assertNotEqual(r["verdict"], "PASS")
         self.assertTrue(all(x["needs"] == {} and x["fails"] for x in io.rows))
-        # each row names the --reserve its job ran under (layers.json's [4, 4], no peaks yet)
-        self.assertEqual([x["extra"]["reserve_gib"] for x in io.rows], [[2.0, 4.0], [2.0, 4.0]])
+        # each row names the --reserve its job ran under (layers.json's)
+        self.assertEqual([x["extra"]["reserve_gib"] for x in io.rows], [[7.0, 4.0], [7.0, 4.0]])
 
     def test_a_job_waiting_in_line_is_an_answer(self):
         """A job still in cmp-run.sh's line has no .began: the poll exits 0 (not 'no answer'),
@@ -1515,7 +1527,7 @@ class RunnerFailures(unittest.TestCase):
             os.environ["HOME"] = saved
         self.assertEqual(json.loads(buf.getvalue()), {".exit": "0\n"})
 
-    def fork_env(self, rc, info_date=None, write=True, ans=None):
+    def fork_env(self, rc, info_date=None, write=True, ans=None, more="", said=None):
         local_calls, sh_calls = [], []
 
         class IO(FakeIO):
@@ -1529,7 +1541,9 @@ class RunnerFailures(unittest.TestCase):
                             f.write(fx("fork", "rustic.report"))
                         if info_date:
                             with open(os.path.join(d, "rustic-x", "info.txt"), "w") as f:
-                                f.write(f"name=rustic\ndate={info_date}\ncommit={'3' * 40}\n")
+                                f.write(f"name=rustic\ndate={info_date}\ncommit={'3' * 40}\n{more}")
+                    if said:
+                        return rc, said
                     return rc, "cinqcent t2g-20261108T0500-4f2a-cinqcent: failed; see its log" if rc == 2 else "done"
                 return 0, ""
 
@@ -1539,6 +1553,23 @@ class RunnerFailures(unittest.TestCase):
         env, _ = env_with(IO(), ["gate:fork:rustic"])
         out = gate.run_forks(env, ["rustic"], 1, {"rustic": "3" * 40, "rustic_core": "2" * 40})
         return out["rustic"], local_calls, sh_calls
+
+    def test_a_fork_rows_wait_is_what_its_job_didnt_take(self):
+        """The planner's estimate is wall_s less waits_s (estimates.py, plan.py): the job's own seconds."""
+        t = time.time()
+        day = time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime(t))
+        for rc, more, want in ((0, "seconds=67\n", 958), (1, "seconds=2000\n", 0), (0, "", 0), (2, "seconds=67\n", 0)):
+            clock = iter([t, t + 1025])
+            with mock.patch.object(gate.time, "time", lambda: next(clock, t + 1025)):
+                o = self.fork_env(rc, day, more=more)[0]
+            self.assertEqual((o.wall_s, o.waits_s), (1025, want), (rc, more))
+
+    def test_a_fork_job_ended_at_its_limit_says_so(self):
+        """Not only its log's place, the last lines of fork-tests.sh."""
+        ended = "m@cinqcent.local: RUN-cinqcent was ended at its limit of 90m"
+        o = self.fork_env(2, said=f"{ended}\nm@cinqcent.local RUN-cinqcent: failed; see its log in ~/x\n"
+                                  "rustic: no complete results on m@cinqcent.local:x\n")[0]
+        self.assertEqual((o.verdict, o.still_running, o.fails), ("HARNESS", False, [f"harness: fork-tests.sh exit 2 on cinqcent: {ended}"]))
 
     def test_wait_tag_takes_no_answer_for_no_answer(self):
         """ssh exit 255 isn't 'the job ended': wait_tag asks again until the host answers."""
@@ -1611,7 +1642,7 @@ class RunnerFailures(unittest.TestCase):
         self.assertFalse(o.still_running)
         ok, _, _ = self.fork_env(1, time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime()))
         self.assertNotEqual(ok.verdict, "HARNESS")                        # this attempt's results: judged
-        self.assertEqual(ok.needs["suite"], "LIMIT")
+        self.assertEqual(ok.needs["suite"], "FAIL")                       # (the old report's failure)
         self.assertRegex(ok.start, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")  # the attempt's own start
         old, _, _ = self.fork_env(1, "2026-11-01 10:00:00 +0100")
         self.assertEqual(old.verdict, "HARNESS")
@@ -1826,7 +1857,7 @@ class HoltTestScript(unittest.TestCase):
         cargo = os.path.join(self.bin, "cargo")
         steps = dict(l.split(": ", 1) for l in r.stdout.splitlines() if ": " in l)
         self.assertEqual(steps["msrv"], f"{cargo} +1.85.1 check --locked --offline --lib --bins")
-        self.assertEqual(steps["cargo-test"], f"{cargo} +1.94.1 test --locked --offline -- --skip golden_")
+        self.assertEqual(steps["cargo-test"], f"{cargo} +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_")
         for n in ("golden-plans", "redact-raw", "redact-corpus"):
             self.assertTrue(steps[n].startswith(f"{cargo} +1.94.1 test --locked --offline --test "), steps[n])
         calls = read_file(self.log).splitlines()

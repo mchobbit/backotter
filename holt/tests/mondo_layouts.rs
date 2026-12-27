@@ -12,9 +12,12 @@
 //! archiver isn't in it, since Mondo's files don't come from one.
 //! `BKO_HOLT_MONDO_PLANS=bless` writes them anew.
 //!
-//! Where there is no mondo/ beside holt/, there is nothing to do.
+//! Where there is no mondo/ beside holt/, each test says that it checked
+//! nothing (common/skip.rs): gate:holt puts it there, and fails without.
 
 mod common;
+#[path = "common/skip.rs"]
+mod skip;
 
 use bko_holt::json;
 use bko_holt::testutil::Tree;
@@ -40,7 +43,7 @@ const BOOT: [&str; 6] = [
 fn layouts() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mondo/tests/fixtures/layout");
     if !dir.is_dir() {
-        println!("skipped: {} isn't there", dir.display());
+        skip::skip(&format!("{} isn't there", dir.display()));
         return None;
     }
     Some(dir)
@@ -187,7 +190,7 @@ fn a_draft_is_refused_and_the_disk_stays_as_it_was() {
 fn files_shared_with_mondo_use_only_its_modules() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mondo/src");
     if !src.is_dir() {
-        println!("skipped: {} isn't there", src.display());
+        skip::skip(&format!("{} isn't there", src.display()));
         return;
     }
     let lib = read(&src.join("lib.rs"));

@@ -482,7 +482,7 @@ for fs in zfs ext4 vfat; do
             what="changed +i file (contents, a user xattr), +i dir (a new file), +i+d file (mode), +a file (a line more)"
             [ $fs = zfs ] && what="$what, DOS-readonly file (a line more)"
             if [ $ch != ok ]; then fail "restore-over-immutable-$fs-$d" "harness: couldn't change the restored immutable/append-only files first"
-            elif [ $rc = 0 ] && { [ $crc = 0 ] || [ -z "$cmpout2" ]; }; then
+            elif [ $rc = 0 ] && { [ $crc = 0 ] || { [ $crc = 1 ] && [ -n "$cmpout" ] && [ -z "$cmpout2" ]; }; }; then
                 pass "restore-over-immutable-$fs-$d" "$what back as backed up: $(echo "$cmpout" | oneline); exit 0"
             else fail "restore-over-immutable-$fs-$d" "rc=$rc; $(echo "$cmpout" | oneline); $(msgs $W/ov-$fs-$d.log)"; fi
         fi

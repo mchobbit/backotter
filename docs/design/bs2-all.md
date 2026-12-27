@@ -957,7 +957,7 @@ scheduled farm task in the window.  Then on Bigfoot, in its checkout:
 1. its branch (`og1/YYYYMMDD` or `og2/YYYYMMDD`, cut from `origin/main`) with
    `origin/main` merged in (clean merges only);
 2. `testvm/ottergrind/preflight --owner linux-og`, then
-   `testvm/ottergrind/farm-claim take --owner linux-og`;
+   `testvm/ottergrind/farm-claim take --owner linux-og --purpose 'BackShot2All'`;
 3. `testvm/sync-hosts.sh HOST...` (naming the hosts, never a bare call) from
    that head, with no t2 run of its own live;
 4. the farm proofs above, then `testvm/backshot2/bs2all run` (BS2_WT

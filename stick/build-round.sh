@@ -231,9 +231,9 @@
 #                      of a batch, whose binaries are the ones judged (and
 #                      shipped), must use the default, release (the fork's
 #                      profile: fat LTO, one codegen unit).
-#   BKO_GUEST_PROFILE  the same for the native guest builds; default fast
-#                      (FAST=1, as the rounds have built them), release for
-#                      binaries that ship in images.
+#   BKO_GUEST_PROFILE  the same for the native guest builds: release (the
+#                      default) or fast (FAST=1).  bko-bin-install.sh refuses
+#                      a round built with either of the two set to fast.
 #
 # Rust.  The host-side cargo, prep-rustic-src.sh's on every builder and
 # Linux rustic-bko's where that unit is dealt, is rustup's BKO_RUST_TOOLCHAIN (default 1.94.1),
@@ -1209,7 +1209,7 @@ rust_check() {
 for v in $(env | sed -n 's/^\(CARGO_PROFILE_[A-Z0-9_]*\|CARGO_BUILD_[A-Z0-9_]*\|RUSTFLAGS\|CARGO_ENCODED_RUSTFLAGS\|CARGO_TARGET_DIR\|RUSTC_WRAPPER\|CARGO_INCREMENTAL\)=.*/\1/p'); do
     unset "$v"
 done
-profile=${BKO_PROFILE:-release} gprofile=${BKO_GUEST_PROFILE:-fast}
+profile=${BKO_PROFILE:-release} gprofile=${BKO_GUEST_PROFILE:-release}
 [[ $profile == release || $profile == fast ]] || die "BKO_PROFILE: release or fast"
 [[ $gprofile == release || $gprofile == fast ]] || die "BKO_GUEST_PROFILE: release or fast"
 profile_env() {  # PROFILE: the cargo environment for it
@@ -1311,6 +1311,19 @@ row() {
         printf '%s/%s\n' "$2" "$1" >"$rows/$1-$2.files"
         for x in "$2/$c" "$2/$1.digest"; do [[ -f $BIN/$x ]] && echo "$x" >>"$rows/$1-$2.files"; done
     fi
+}
+# seed_rows UNIT...: a FAILED row for each rustic-bko unit, under the name that
+# its build's own row will have, which replaces it: a unit whose lane stops
+# before it ends stays FAILED, where no row would say nothing and pass.
+seed_rows() {
+    local u
+    for u in "$@"; do
+        case $u in
+            restic*) ;;   # the Go units run before the lanes
+            *-check) ( BIN=$CHK; row rustic-bko "${u%-check}" FAILED 0 ) ;;
+            *) row rustic-bko "$u" FAILED 0 ;;
+        esac
+    done
 }
 # digest_of INPUTS-FILE: the digest of a build, from the text of its inputs.
 digest_of() { sha256sum <"$1" | cut -d' ' -f1; }
@@ -1821,6 +1834,8 @@ has_unit restic-arm64-check && ( BIN=$CHK; build_restic linux-arm64 )
 # shellcheck disable=SC2086  # unit names: no spaces
 split_units $ul
 if [[ ${#cpu_units[@]} -gt 0 || ${#guest_units[@]} -gt 0 ]]; then
+    # shellcheck disable=SC2086  # unit names: no spaces
+    [[ $dry == yes ]] || seed_rows $ul
     prepare
     if [[ ${#guest_units[@]} -gt 0 ]]; then
         # shellcheck source=../testvm/compare/guest-slot.sh

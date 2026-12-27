@@ -211,26 +211,25 @@ over 95 °C.
   run is one sample: that race came once in 300 repeats of the tests that
   cancel a backup.
 
-## Fork-only failures, 2026-11-04
+## Fork-only failures
 
-`fork-tests.sh` on restic d2112d619, rustic_core 6e8b009, rustic f989942:
-restic and rustic_core none; rustic one,
+None is known.  One was, until 2026-11-14.  On 2026-11-04, `fork-tests.sh` on
+restic d2112d619, rustic_core 6e8b009, rustic f989942: restic and rustic_core
+none; rustic one,
 `tests/backup_restore.rs :: test_backup_and_check_passes` (the second,
-unchanged backup must add 0 B; it adds 235-983 B, "Dirs: 0 new, 5 changed").
-It passes alone (`RUST_TEST_THREADS=1`) and fails with the other tests of
+unchanged backup must add 0 B; it added 235-983 B, "Dirs: 0 new, 5 changed").
+It passed alone (`RUST_TEST_THREADS=1`) and failed with the other tests of
 the binary running beside it, on tmpfs and on XFS (noatime) alike: the
-changed directory is the backup path's parent, the shared `TMPDIR`, in
+changed directory was the backup path's parent, the shared `TMPDIR`, in
 which the other tests make and remove their temporary directories.
 rustic-bko gives the parents of a backup path nodes with their real
 metadata (rustic_core's `missing_dirs_get_their_own_nodes`); stock's are
-synthetic and never change.  The fork-harm audit's own run of the same suite
-on Chopin failed the same test.
+synthetic and never change.
 
-GateTest2 classes this one as known (`testvm/test2/gate/baseline.json`,
-a LIMIT with its reason): it still fails at the heads of 2026-11-08,
-rustic 6ccec58 with rustic_core 96596bb (`fork-tests.sh --force` on
-Cinqcent; rustic_core itself has no fork-only failure there).  Any other
-fork-only failure fails the gate.
+The test backs up as `/src` (`--as-path`) since rustic 27c3759, and passes.
+So `testvm/test2/gate/baseline.json` has no entry for rustic: any fork-only
+failure there fails the gate.  Its entries for rustic_core are upstream tests
+that have another name in the fork.
 
 ## GateTest2's fork layers
 
@@ -256,6 +255,9 @@ the `backotter` heads of BKO_GIT (the layers' keys).
   `audit:TAG`).
 - `--force`: results for the same commits are built and tested again, so a
   rerun after a FAIL, or after a change to these scripts, really runs.
+- A job is ended 90 minutes after its start (`audit-lib.sh`'s `JOB_LIMIT`, by
+  hand too; the wait for room doesn't count).  `fork-tests.sh` then exits 2,
+  and its layers are HARNESS and name the limit.
 - Each layer is judged from `NAME.report` against `baseline.json`: a
   fork-only test failure or failing build target that it lists is a LIMIT
   with its reason; any other one fails the layer.

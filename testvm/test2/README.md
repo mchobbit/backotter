@@ -276,7 +276,8 @@ bko-rescue it tests; not where that one's newest run is a FAIL with the harness,
 and image as they are now (a FAIL on one host stops it on every host with the same image, though
 each made its own one-time rescuer), or its launcher or driver has changed since too.  Any code change
 makes it due (`holt:pair`), as ImgTest2 wants a PASS of an image's own two; a new image alone
-leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
+leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has them too, since
+2026-12-27 (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
 2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
 follows its guest's golden plan after a code change, as `+bigger` does, and runs too
 (`holt:protocol`) when git can't show the change or it is of load --json's own files
@@ -320,7 +321,7 @@ runs.  A fresh word's cells always run.  `T2_GATE_ADOPT=0` in the shell that sta
 The loops also check that an upgrade keeps deduplicating (SPEC3 2's snapshot identity): each
 tool's new build and an old one must cut every file into the same blobs.  loop.sh takes the old
 one from the host, per tool (`old_build`): the newest from before the one under test that isn't
-the same binary, of the sets bko-bin has been (`bko-bin`, Chopin's `bko-bin.prev-*`), else of the
+the same binary, of the sets bko-bin has been (`bko-bin`, each host's `bko-bin.prev-*`), else of the
 host's rounds.  The row's `meta.loop` has the sha256 of both (`new`, `old`, the old one's path
 too).  A host with none has a SKIP need for it (`sparse-xfs/old-restic`), which isn't counted as
 a PASS and fails nothing; the row's note and the report's line say so (`no older restic-bko on
@@ -367,9 +368,6 @@ notes what is held.  A hold is independent of the specs, so a guest's spec, limi
 or class entries landing later don't undo it.  `T2_UNHOLD=GUEST[,GUEST...]` (or `all`) in
 t2's environment runs a held guest's cells anyway, for its owner.  To undo a hold, delete
 its line (an empty `guests`, or no file, holds nothing); `t2 self-test` checks the file.
-Since 2026-11-18 it holds slackware15 and slackware15-uefi: another session's guests, in
-progress, whose HoltTest2 FAILs made stop-os linux skip the other Linux cells (HoltTest2All
-t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes land.
 
 ## A check that went: needs-gone.json
 
@@ -489,7 +487,8 @@ the row (`extra.skipped`, `extra.ignored`), their counts into the report, with w
 the layer's last PASS (in HoltTest2's report, whose fast gate it is, in short with the cell's
 reasons).  docs/design/holt-json.md, which `the_spec_lists_every_code` compares holt's codes with,
 is COMMIT_SCOPE's too: the copies' commit's is put into the copy, and
-`BKO_HOLT_NEED_SPEC=1` fails the test without it.  With `holt/src/load/codes.rs` uncommitted, which
+`BKO_HOLT_NEED_SPEC=1` fails the test without it.  mondo/'s sources and layout fixtures, which
+holt/tests/mondo_layouts.rs reads, are too: a mondo test that finds none FAILs the layer.  With `holt/src/load/codes.rs` uncommitted, which
 a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
 count (`valid: false`).
 

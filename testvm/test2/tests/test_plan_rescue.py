@@ -13,8 +13,9 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import test_bko as B                  # noqa: E402  (its conductor's fakes)
 import test_plan as T                 # noqa: E402  (its world, ImgCase and helpers; the farm table it models)
-from t2lib import img, plan, report, run  # noqa: E402
+from t2lib import bko, img, plan, report, run, words  # noqa: E402
 import world                          # noqa: E402
 
 GUEST = {"linux": "debian13", "freebsd": "freebsd15", "netbsd": "netbsd11", "openbsd": "openbsd8",
@@ -140,17 +141,14 @@ class RescueCells(T.WorldCase):
                          dict.fromkeys(["holt:netbsd11+rescue", "holt:haiku6+rescue"], ("due", "fresh:names")))
         self.assertEqual(rescue_due(self.w.plan("HoltTest2 +rescue plan", self.r_holt)), dict.fromkeys(CELLS, "fresh:variant:rescue"))
         self.assertEqual(set(rescue_due(self.w.plan("HoltTest2All plan", self.r_holt))), CELLS)
-        # a SweepTest2 leaves them out until classes.json holt.rescue.in_sweep says otherwise
-        ctx = self.w.ctx()
-        w = self.w.word("HoltTest2All plan", ctx)
-        w.sweep = True
-        self.assertFalse([c.cell for c in plan.make(w, ctx).cells if c.cell.endswith("+rescue")])
+        # SweepTest2 has them (the repo's classes.json), unless holt.rescue.in_sweep says no
         cl = json.loads(self.w.read("testvm/test2/classes.json"))
-        cl["holt"]["rescue"]["in_sweep"] = True
-        ctx = self.w.ctx(classes=cl)
-        w = self.w.word("HoltTest2All plan", ctx)
-        w.sweep = True
-        self.assertEqual({c.cell for c in plan.make(w, ctx).cells if c.cell.endswith("+rescue")}, CELLS)
+        cl["holt"]["rescue"]["in_sweep"] = False
+        for opts, want in (({}, CELLS), ({"classes": cl}, set())):
+            ctx = self.w.ctx(**opts)
+            w = self.w.word("HoltTest2All plan", ctx)
+            w.sweep = True
+            self.assertEqual({c.cell for c in plan.make(w, ctx).cells if c.cell.endswith("+rescue")}, want)
 
 
 class RescuePair(T.WorldCase):
@@ -211,6 +209,32 @@ class RescuePair(T.WorldCase):
         p = self.w.plan("HoltTest2 haiku6+rescue plan", facts=self.w.facts(rescue_commit=self.base))
         self.assertEqual(T.st(p, "holt:haiku6+rescue")[0], "not-runnable")
         self.assertIn("refresh rescue-bin first", p.render())
+
+    def test_a_sweep_names_them_and_is_whole_without_them(self):
+        """SweepTest2's conductor (test_bko's fakes: its children only record what they would run)."""
+        self.holt()
+        case, f = self, self.w.facts(rescue_commit=self.base)
+
+        class Env(B.RealPlans):
+            def make_ctx(self, word, log=None):
+                return case.w.ctx(facts=f)
+        said = []
+        with tempfile.TemporaryDirectory() as d:
+            env = Env(B.World(d), self.w)
+            w = words.parse(["SweepTest2", "rel4"], plan.known_names(self.w.ctx()))
+            w.universe = None
+            ex = bko.conduct(w, B.HOSTS, self.w.repo, out=said.append, env=env)
+            run_, = [n for n in os.listdir(os.path.join(env.w.mac, "runs")) if n.startswith("t2w-")]
+            doc = run.read_json(os.path.join(env.w.mac, "runs", run_, "bko.json"))
+            sw = run.read_json(os.path.join(env.w.mac, "runs", run_, "sweep.json"))
+            with open(os.path.join(env.w.mac, "runs", run_, "report.txt")) as fh:
+                text = fh.read()
+        self.assertEqual((ex, doc["children"]["holt"]["exit"]), (1, 0), said)      # (1: the fakes write no rows)
+        self.assertFalse(CELLS & set(doc["children"]["holt"]["due_cells"]))
+        line, = [x for x in text.splitlines() if x.startswith("coverage: not runnable: ") and "refresh rescue-bin first" in x]
+        for c in CELLS:
+            self.assertIn(c, line)
+        self.assertNotIn("+rescue", "; ".join(sw["missing"]))
 
     def test_the_refresh_makes_them_due(self):
         self.holt()

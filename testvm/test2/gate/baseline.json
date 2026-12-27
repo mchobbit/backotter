@@ -40,18 +40,7 @@
     "seen": ["rustic_core f0d01fd (0.14.0+backotter.1) vs stock 0.14.0 bf1de63: fork-tests.sh on cinqcent and GateTest2 in t2s-20261122T0927-ca64 (2026-11-22)"]
    }
   ],
-  "rustic": [
-   {
-    "suite": "tests/backup_restore.rs [backup_restore]",
-    "test": "test_backup_and_check_passes",
-    "expect": "failed var.contains(Added to the repo: 0 B)",
-    "why": "the second, unchanged backup must add 0 B but adds 235-983 B (Dirs: 0 new, 5 changed): rustic-bko gives a backup path's parents nodes with their real metadata (rustic_core's missing_dirs_get_their_own_nodes), and the other tests of the binary change the shared TMPDIR beside it; it passes alone (RUST_TEST_THREADS=1)",
-    "ref": "testvm/audit/README.md, Fork-only failures, 2026-11-04",
-    "seen": ["rustic f989942 + rustic_core 6e8b009 (2026-11-04)", "rustic 21688bf + rustic_core 6c1cdad (2026-11-05)",
-             "rustic 3034635 + rustic_core 1cd8fd5 (2026-11-05)",
-             "rustic 6ccec58 + rustic_core 96596bb, the backotter heads (2026-11-08, fork-tests.sh --force on Cinqcent)"]
-   }
-  ]
+  "rustic": []
  },
  "bin": {
   "version-agree": [

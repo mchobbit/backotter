@@ -26,6 +26,11 @@ BKO_GIT=${BKO_GIT:-$HOME/git}
 LOCAL=${BKO_AUDIT_LOCAL:-${TMPDIR:-/tmp}/bko-audit}
 LOCAL=${LOCAL%/}
 read -r RESERVE_DISK RESERVE_MEM <<<"${RESERVE:-6 12}"
+# The most a job of launch's may take, from its start (not its wait in
+# cmp-run.sh's line): a test that hangs would hold the reservation for ever.
+# The longest job on record took 11 minutes, and restic's go test has 60 of
+# its own (audit-host.sh).
+JOB_LIMIT=90m
 # On the hosts (results and tools in the home, sources and caches on
 # /bkoscratch); RWORK relative to the login's home.
 RWORK=backotter-work/bko-audit
@@ -93,7 +98,8 @@ local_ok() {
 
 # launch HOST TAG SPEC...: audit-host.sh SPEC... on HOST, detached, under
 # cmp-run.sh --reserve, logging to ~/backotter-work/bko-audit/logs/TAG.log
-# and TAG.exit, with WEAR_TAG BKO_WEAR_TAG (default audit:TAG).  A TAG
+# and TAG.exit, with WEAR_TAG BKO_WEAR_TAG (default audit:TAG), ended after
+# JOB_LIMIT (TAG.exit 124; wait_tag says so).  A TAG
 # already running there isn't started again: the caller then waits on it as
 # if just launched.
 launch() {
@@ -106,7 +112,8 @@ launch() {
     # Every SPEC path is $HOME-relative or absolute and has no blanks.
     local specs="$*" cmd
     cmd="rm -f $L.exit; setsid -f bash -c 'echo \$\$ >\$HOME/$L.pid; exec </dev/null;"
-    cmd+=" WEAR_TAG=${BKO_WEAR_TAG:-audit:$tag} $CMP_RUN --reserve $RESERVE_DISK $RESERVE_MEM nice -n 10 \$HOME/$RBIN/audit-host.sh $specs"
+    cmd+=" WEAR_TAG=${BKO_WEAR_TAG:-audit:$tag} $CMP_RUN --reserve $RESERVE_DISK $RESERVE_MEM timeout -k 60 $JOB_LIMIT"
+    cmd+=" nice -n 10 \$HOME/$RBIN/audit-host.sh $specs"
     cmd+=" >\$HOME/$L.log 2>&1; echo \$? >\$HOME/$L.exit' </dev/null >/dev/null 2>&1"
     "${SSH[@]}" -n "$h" "$cmd" || die "can't start $tag on $h"
     log "$h: started $tag (log $h:~/$L.log)"
@@ -133,6 +140,7 @@ wait_tag() {
         (( n++ % 20 == 19 )) && log "$h: $2: $("${SSH[@]}" "$h" "tail -1 $L.log 2>/dev/null")"
         sleep 30
     done
+    [[ $rc != 124 ]] || echo "$h: $2 was ended at its limit of $JOB_LIMIT" >&2   # timeout's exit: launch's
     return "$rc"
 }
 

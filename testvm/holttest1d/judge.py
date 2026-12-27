@@ -829,6 +829,11 @@ def boot_stage_holds(kind, p, before, after, copies):
         return False
     if a.get("type") == "dir":
         return True
+    if p.startswith("boot/loader/entries/"):
+        # Without Fedora's grub2-mkconfig an entry came back with the ESP at
+        # /boot: load rewrites only Chimera's (gen-systemd-boot), with the
+        # same bytes.
+        return "boot/grub2/grub.cfg" in before
     name = re.sub(r"^boot/grub2?/", "", p)
     if name == "grub-btrfs.cfg":
         return "etc/grub.d/41_snapshots-btrfs" in after

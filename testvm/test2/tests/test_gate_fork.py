@@ -1,5 +1,6 @@
 """gate:fork-root:* (GateTest2's layers that run the forks' root-only tests as root): the m run's skips as
-gate/fork-root.sh lists them, and their judge (t2lib/gate_judge_fork.py).  No host needed.
+gate/fork-root.sh lists them, and their judge (t2lib/gate_judge_fork.py); and the time limit of a gate:fork:*
+job (testvm/audit/audit-lib.sh).  No host needed.
 
 Fixtures: gate_fork/restic-m-test.json, the events of five tests from cage's go test -json of restic 1e849b32c as
 m (2026-12-10; one TestRootDirectory subtest of nine); p3/forkroot/pass, fork-root.sh's output of a pass (its last
@@ -153,6 +154,64 @@ class MRunAgain:
 def restic_files():
     d = os.path.join(FX, "p3", "forkroot", "pass")
     return {n: read(d, n) for n in os.listdir(d)}
+
+
+# On a Mac: no setsid, and no timeout but Homebrew's.
+SETSID = """#!%s
+import os, sys
+if os.fork() == 0:
+    os.setsid()
+    os.execvp(sys.argv[2], sys.argv[2:])
+""" % sys.executable
+TIMEOUT = """#!%s
+import subprocess, sys
+k, _, limit, *cmd = sys.argv[1:]
+try:
+    sys.exit(subprocess.run(cmd, timeout=float(limit.rstrip("m"))).returncode if k == "-k" else 125)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+""" % sys.executable
+
+
+class ForkJobLimit(unittest.TestCase):
+    """audit-lib.sh's launch and wait_tag, whole, on this machine as the host: a job has JOB_LIMIT from its start."""
+
+    def job(self, body, limit=None, line=""):
+        """audit-host.sh as BODY, under JOB_LIMIT LIMIT, with LINE as cmp-run.sh's wait: (wait_tag's exit, what it said,
+        cmp-run.sh's arguments)."""
+        d = tempfile.mkdtemp(prefix="t2-launch-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for n, text in {"bin/setsid": SETSID, "bin/timeout": TIMEOUT, "bin/ssh": "#!/bin/bash\ncd ~ && exec bash -c \"${@: -1}\"\n",
+                        "backotter-work/cmp-run.sh": f'#!/bin/bash\necho "$*" >~/args\n{line}\nshift 3\nexec "$@"\n',
+                        "backotter-work/bko-audit/bin/audit-host.sh": f"#!/bin/bash\n{body}\n"}.items():
+            p = os.path.join(d, n)
+            if n in ("bin/setsid", "bin/timeout") and shutil.which(n[4:]):
+                continue
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(p, 0o755)
+        os.makedirs(d + "/backotter-work/bko-audit/logs")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("BKO_", "RESERVE"))}
+        r = subprocess.run(["bash", "-c", 'source "$1"; sleep() { command sleep 0.1; }; SSH=(ssh)\n' + (f"JOB_LIMIT={limit}\n" if limit else "")
+                            + 'launch h TAG a:b:c && wait_tag h TAG; echo "rc=$?"', "fork-tests.sh",
+                            os.path.join(REPO, "testvm", "audit", "audit-lib.sh")],
+                           env=dict(env, HOME=d, PATH=d + "/bin:" + os.environ["PATH"]), capture_output=True, text=True, timeout=60)
+        return r.stdout.splitlines()[-1], r.stderr, read(d, "args").strip()
+
+    def test_a_job_that_hangs_is_ended_and_said(self):
+        t = time.time()
+        rc, said, _ = self.job("sleep 20", "1")
+        self.assertEqual((rc, said), ("rc=124", "h: TAG was ended at its limit of 1\n"))
+        self.assertLess(time.time() - t, 15)
+
+    def test_the_wait_in_line_is_not_the_jobs(self):
+        self.assertEqual(self.job("exit 3", "1", line="sleep 2")[:2], ("rc=3", ""))
+
+    def test_the_limit_is_inside_the_reservation(self):
+        rc, said, args = self.job("exit 0")
+        self.assertEqual((rc, said), ("rc=0", ""))
+        self.assertRegex(args, r"^--reserve 6 12 timeout -k 60 90m nice -n 10 \S+/bin/audit-host\.sh a:b:c$")
 
 
 class ResticSkips(unittest.TestCase):

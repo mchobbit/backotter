@@ -4,7 +4,7 @@
 # all in RAM.
 #
 # Usage (on a KVM test host, as m, from a private copy, under
-# ~/backotter-work/cmp-run.sh --reserve 2 4; t2lib/gate.py starts it so):
+# ~/backotter-work/cmp-run.sh --reserve 7 4; t2lib/gate.py starts it so):
 #   holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR] [--no-spec WHY]
 #   holt-test.sh --check [--holt DIR]
 #
@@ -19,8 +19,8 @@
 #   --raw DIR   the raw dumps (HOST_ROOT/h1-raw, Chopin only): redact_dumps
 #               runs over them too; only per-guest ok or FAIL leaves private/
 #   --holt DIR  the holt tree (default: the copy's, ../../../holt from here), with
-#               docs/design/holt-json.md and docs/audit-ledger.md beside it
-#               (HOLT/../docs: gate.py puts the copy's commit's there)
+#               docs/design/holt-json.md, docs/audit-ledger.md and mondo/
+#               beside it (HOLT/..: gate.py puts the copy's commit's there)
 #   --no-spec WHY
 #               leave out the test that compares holt's codes with
 #               holt-json.md, the_spec_lists_every_code (gate.py: the codes have
@@ -44,10 +44,11 @@
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
 #                  and binaries (not the tests) still build on holt's declared
 #                  rust-version (Debian trixie's rustc 1.85, distro builds)
-#   cargo-test     BKO_HOLT_NEED_SPEC=1 cargo test --locked --offline --
-#                  --skip golden_  (every target; the golden plans' tests are
-#                  the next step's; without docs/design/holt-json.md the test
-#                  that reads it fails, unless --no-spec)
+#   cargo-test     BKO_HOLT_NEED_SPEC=1 cargo test --locked --offline
+#                  --no-fail-fast -- --skip golden_  (every target, also after
+#                  one that failed; the golden plans' tests are the next
+#                  step's; without docs/design/holt-json.md the test that reads
+#                  it fails, unless --no-spec)
 #   pinned         cargo test --no-fail-fast -- --ignored --exact NAME...: the
 #                  ignored tests that pin an open bug, by cargo-test's own list
 #                  ("ignored, ID: WHY", holt/tests/suite.rs's forms).  Each must
@@ -136,7 +137,7 @@ M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
 if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
-        "msrv: ${M[*]}" "cargo-test: ${C[*]} -- ${left_out[*]}" \
+        "msrv: ${M[*]}" "cargo-test: ${C[*]} --no-fail-fast -- ${left_out[*]}" \
         "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
         "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
@@ -223,7 +224,7 @@ skip() {  # NAME WHY
 has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/dev/null) ]]; }
 
 step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
-step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" -- "${left_out[@]}"
+step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" --no-fail-fast -- "${left_out[@]}"
 pins=()
 while IFS= read -r t; do pins+=("$t"); done < <(
     sed -nE 's/^test ([^ ]+) \.\.\. ignored, (og2 [0-9a-f]{16}|[a-z][a-z0-9]*-[0-9]+): .*/\1/p' "$out/cargo-test.log" | sort -u)

@@ -990,6 +990,14 @@ That works on a failure's state, which comes back into RAM from
 /bkoscratch for it, but not on a pass's records, which keep no disks or
 repository: run those from `source`.
 
+`backup` first holds what `vm-mount` mounted to the source dump's
+`storage.backup_sources` (`source_mounts_check`): each path there must be a
+mount point of the tree, less raw volumes, tmpfs and a btrfs subvolume that
+lies at its path inside `/`'s own (`microos`'s `/etc`, read through `/`).  `vm-mount`
+skips a filesystem it can't find on the disks and goes on, on the source and
+on the restored disk alike, so nothing later would miss it: one left out is a
+HARNESS failure that names it, before the backup.
+
 Two phases do two things at once where the run's reservation holds the
 memory both need (since 2026-12-23): `backup` has fsmeta.py record the source
 while rustic-bko backs it up, and `verify` boots the restored disk while the
@@ -1030,8 +1038,9 @@ docs/design/leap16.md, L5), whose round trip so covers snapper's chain, the
 old root and a rolled-back default too.
 
 **SELinux on the restored boot** (ht1.sh's `selinux_check`): `leap16*`,
-`tumbleweed*`, `fedora*`, `rocky*`, `ultramarine*` and `kinoite*` must come up
-Enforcing, with no relabel pending and no kind of AVC denial since boot that
+`tumbleweed*`, `fedora*`, `rocky*`, `alma*`, `centos*`, `ultramarine*` and
+`kinoite*` must come up Enforcing, with no relabel pending and no kind of AVC
+denial since boot that
 the source's own boot hadn't (beyond `SELINUX_KNOWN`, empty until a run shows
 one to class), or it FAILs. A kind is the permissions, comm, contexts and
 class: a file's name and a sandbox's categories are left out. A record cut

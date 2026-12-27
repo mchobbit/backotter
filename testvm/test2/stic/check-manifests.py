@@ -80,16 +80,16 @@ except Exception:   # pragma: no cover - P1 not there yet
 # --- the repository ---------------------------------------------------------------
 
 def repo_files(root=None):
-    """Every file under testvm/, stick/, holt/ and rescue/, and gate:holt's two of docs/ (it and
-    gate:rescue have theirs from a commit) (repo-relative), the copies' exclusions and
-    rescue/target/ left out."""
+    """Every file under testvm/, stick/, holt/, rescue/ and mondo/, and gate:holt's two of docs/
+    (it and gate:rescue have what is in none of the first three from a commit) (repo-relative),
+    the copies' exclusions, rescue/target/ and mondo/target/ left out."""
     root = root or REPO
     out = [p for p in ("docs/design/holt-json.md", "docs/audit-ledger.md") if os.path.isfile(os.path.join(root, p))]
-    for top in ("testvm", "stick", "holt", "rescue"):
+    for top in ("testvm", "stick", "holt", "rescue", "mondo"):
         for dp, dns, fns in os.walk(os.path.join(root, top)):
             rel = os.path.relpath(dp, root).replace(os.sep, "/")
             dns[:] = sorted(d for d in dns if d not in SKIP_NAMES
-                            and not (rel + "/" + d).startswith(("holt/target", "rescue/target")))
+                            and not (rel + "/" + d).startswith(("holt/target", "rescue/target", "mondo/target")))
             for f in fns:
                 if f in SKIP_NAMES or f.endswith(".pyc"):
                     continue

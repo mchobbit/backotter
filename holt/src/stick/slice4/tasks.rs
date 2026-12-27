@@ -34,10 +34,25 @@ const SHORT: Duration = Duration::from_secs(300);
 const GROUP: u32 = 32768;
 const PER_INODE: u32 = 524_288;
 
+/// The inodes newfs makes in a slice of BYTES, rounded down.
+pub(super) fn new_inodes(bytes: u64) -> u64 {
+    bytes / u64::from(PER_INODE)
+}
+
 /// Why the stick's partition 4 isn't ready.  What was written is in `why`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failed {
     pub why: String,
+}
+
+/// How a command that writes went.
+enum Ran {
+    /// It wasn't run: the stick isn't what it was.
+    Not(String),
+    /// It ended with this status, and said this.
+    Ended(i32, String),
+    /// It ran, and gave no answer in time or was killed.
+    NoAnswer,
 }
 
 impl From<Refusal> for Failed {
@@ -140,6 +155,18 @@ fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     r.map_err(|e| format!("{name} can't be written: {e}"))
 }
 
+/// BYTES at DIR/NAME, where NAME is missing or no good and NAME.new is the
+/// good one: that goes only once NAME is on the disk.
+fn put_over(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let synced = || std::fs::File::open(dir)?.sync_all();
+    let r = std::fs::File::create(dir.join(name))
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| synced())
+        .and_then(|()| std::fs::remove_file(dir.join(format!("{name}.new"))))
+        .and_then(|()| synced());
+    r.map_err(|e| format!("{name} can't be written: {e}"))
+}
+
 /// Unmounts what is at AT, trying again for a moment while it is busy.
 pub(super) fn umount(sys: &Sys, at: &str) -> Result<(), String> {
     let mut said = String::new();
@@ -194,6 +221,11 @@ impl Store {
         self.stick.mount(sys, &self.sector0)
     }
 
+    /// What there is room for now; None when `df` doesn't say.
+    pub fn free(&self, sys: &Sys) -> Option<Free> {
+        parse_df(&sys.run("df", &["-ki", AT])?)
+    }
+
     /// Unmounted, for good.
     ///
     /// # Errors
@@ -204,60 +236,171 @@ impl Store {
     }
 }
 
+/// The room on slice 4.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Free {
+    /// Bytes, without what UFS keeps back.
+    pub bytes: u64,
+    /// How many more files, whatever their size: without a free inode no
+    /// file can be made, however much room is left.
+    pub inodes: u64,
+}
+
+/// `df -ki`'s last line: name, size, used, free, %, inodes used, free, %,
+/// and where.
+fn parse_df(out: &str) -> Option<Free> {
+    let w: Vec<&str> = out.lines().last()?.split_whitespace().collect();
+    let [_, _, _, free, _, _, inodes, _, at] = w[..] else {
+        return None;
+    };
+    (at == AT).then_some(())?;
+    // (Below zero once the part that is kept back is used.)
+    let free: i64 = free.parse().ok()?;
+    Some(Free {
+        bytes: u64::try_from(free).unwrap_or(0).checked_mul(1024)?,
+        inodes: inodes.parse().ok()?,
+    })
+}
+
+/// F with SIGINT, SIGTERM and SIGHUP held back, and slice 4 unmounted after
+/// it however it went: what F gave, and the signal that came, if one did,
+/// for the caller to end by (`sys::end_if_stopped`) once everything else is
+/// closed.  `carry_out` stops between two steps when one comes; F asks
+/// `Sys::stopped` for its own.  The commands that write don't get the
+/// terminal's Ctrl-C.  A second Ctrl-C ends the program at once, and slice 4
+/// may then stay mounted: the next run says so.
+///
+/// # Errors
+///
+/// When slice 4 stays mounted: beside what F gave.
+pub fn guarded<R>(sys: &Sys, f: impl FnOnce() -> R) -> (R, Option<i32>, Result<(), Failed>) {
+    let held = sys.hold_signals();
+    let r = f();
+    let closed = umount(sys, AT).or_else(failed);
+    let sig = sys.stopped();
+    drop(held);
+    (r, sig, closed)
+}
+
+fn gone(what: &str) -> String {
+    format!("the stick changed while this ran ({what}): nothing more was written to it")
+}
+
+/// The end of what a long check said, on one line.
+fn last_words(said: &str) -> String {
+    let lines: Vec<&str> = said
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(4)..].join("; ")
+}
+
+/// Stops between two steps when a stop signal has come.
+fn go_on(sys: &Sys) -> Result<(), Failed> {
+    match sys.stopped() {
+        Some(sig) => failed(format!(
+            "stopped by {}: the next run goes on from here",
+            crate::sys::signal_name(sig)
+        )),
+        None => Ok(()),
+    }
+}
+
 impl BootStick {
     /// Runs W on this stick, whose sector 0 is SECTOR0 now: what it said.
-    /// Before it, / must still be on this disk and this disk still the same,
-    /// so that a stick that was pulled out and another disk that took its
-    /// name can't get the write.
+    ///
+    /// The messages name a device only while it is known to be the stick's:
+    /// the name of one that was pulled out can be another disk's by the time
+    /// the person reads it.
     fn write(&self, sys: &Sys, w: Write, sector0: &[u8]) -> Result<String, Failed> {
-        self.still_here(sys, sector0)?;
+        self.wrote(sys, w, self.attempt(sys, w, sector0))
+    }
+
+    fn wrote(&self, sys: &Sys, w: Write, ran: Ran) -> Result<String, Failed> {
         let argv = w.argv(&self.disk.name);
-        let (prog, args) = argv.split_first().ok_or(Failed {
-            why: "no command".into(),
-        })?;
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        match sys.run_said(prog, &args, w.limit()) {
-            Some((0, said)) => Ok(said),
-            Some((n, said)) => failed(format!(
-                "`{}` failed (exit status {n}): {}",
-                argv.join(" "),
-                said.trim()
-            )),
-            None => failed(format!(
-                "`{}` was stopped or gave no answer",
-                argv.join(" ")
+        let prog = argv.first().map_or("", String::as_str);
+        match ran {
+            Ran::Not(why) => failed(why),
+            Ran::Ended(0, said) => Ok(said),
+            Ran::Ended(n, said) => match self.same_disk(sys) {
+                Ok(()) => failed(format!(
+                    "`{}` failed (exit status {n}): {}",
+                    argv.join(" "),
+                    said.trim()
+                )),
+                Err(gone) => failed(format!("{prog} failed (exit status {n}), and {gone}")),
+            },
+            Ran::NoAnswer => failed(format!(
+                "{prog} gave no answer in time, or was killed: the stick may be failing, or have been pulled out"
             )),
         }
     }
 
-    fn still_here(&self, sys: &Sys, sector0: &[u8]) -> Result<(), Failed> {
-        let gone = |what: &str| {
-            failed(format!(
-                "the stick changed while this ran ({what}): nothing more was written to it"
-            ))
+    /// Before it, / must still be on this disk and this disk still the same,
+    /// so that a stick that was pulled out and another disk that took its
+    /// name can't get the write.
+    fn attempt(&self, sys: &Sys, w: Write, sector0: &[u8]) -> Ran {
+        if let Err(e) = self.still_here(sys, sector0) {
+            return Ran::Not(e.why);
+        }
+        let argv = w.argv(&self.disk.name);
+        let Some((prog, args)) = argv.split_first() else {
+            return Ran::Not("no command".into());
         };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match sys.run_said(prog, &args, w.limit()) {
+            Some((n, said)) => Ran::Ended(n, said),
+            None => Ran::NoAnswer,
+        }
+    }
+
+    /// `fsck_ffs -p`, before every mount.  Damage is spoken of only when it
+    /// ran, on this stick, and gave up; nothing more is tried then (D9).
+    fn check(&self, sys: &Sys, sector0: &[u8]) -> Result<(), Failed> {
+        let said = match self.attempt(sys, Write::Fsck, sector0) {
+            Ran::Ended(n, said) if n != 0 => format!("exit status {n}: {}", last_words(&said)),
+            ran => return self.wrote(sys, Write::Fsck, ran).map(drop),
+        };
+        self.still_here(sys, sector0)?;
+        failed(format!(
+            "the stick's partition 4 is damaged, and BackOtter can't repair it.  The older backups on it may not be readable.  (`fsck_ffs -p` gave up, {said})"
+        ))
+    }
+
+    fn still_here(&self, sys: &Sys, sector0: &[u8]) -> Result<(), Failed> {
+        let why = match self.same_disk(sys) {
+            Err(e) => e,
+            Ok(()) => match self.sector0_now(sys) {
+                Ok(s) if s == sector0 => return Ok(()),
+                Ok(_) => gone("its partition table isn't as it was"),
+                Err(e) => gone(&e),
+            },
+        };
+        failed(why)
+    }
+
+    /// Whether / is still on this disk, and the disk of that name still has
+    /// this one's whole record (serial, model and size); else what changed.
+    fn same_disk(&self, sys: &Sys) -> Result<(), String> {
         let root = mounts(sys)
             .unwrap_or_default()
             .into_iter()
             .find(|m| m.file == "/");
         if root.is_none_or(|m| m.spec != format!("/dev/{}", self.root)) {
-            return gone("/ isn't on it any more");
+            return Err(gone("/ isn't on it any more"));
         }
         let geom = conftxt(sys).unwrap_or_default();
         if disks_under(&geom, &self.root) != [self.disk.name.clone()] {
-            return gone("its root is on another disk");
+            return Err(gone("its root is on another disk"));
         }
         let now = crate::other::freebsd::disks(sys)
             .into_iter()
             .find(|d| d.name == self.disk.name);
         if now.as_ref() != Some(&self.disk) {
-            return gone("its name now belongs to another disk");
+            return Err(gone("its name now belongs to another disk"));
         }
-        match self.sector0_now(sys) {
-            Ok(s) if s == sector0 => Ok(()),
-            Ok(_) => gone("its partition table isn't as it was"),
-            Err(e) => gone(&e),
-        }
+        Ok(())
     }
 
     fn sector0_now(&self, sys: &Sys) -> Result<Vec<u8>, String> {
@@ -277,9 +420,7 @@ impl BootStick {
         let at = format!("{RUN_DIR}/stick-config-{}", std::process::id());
         let words = RoMountWords {
             cant_make: format!("{at} can't be made"),
-            mount_failed: format!(
-                "{dev}, the stick's BACKOTTER partition, can't be mounted for writing"
-            ),
+            mount_failed: "the stick's BACKOTTER partition can't be mounted for writing".into(),
             still_mounted: format!("{dev} is still mounted at {at}: run `umount {at}`"),
         };
         let before = sys.warnings().len();
@@ -314,6 +455,7 @@ impl BootStick {
     /// KEEPS: older backups are about to be given the ID, which `KEEP` says
     /// until their marker has it.
     fn save(&self, sys: &Sys, id: &str, table: bool, keeps: bool) -> Result<(), Failed> {
+        let known = self.json_whole && self.stick_id.as_deref() == Some(id);
         let backup = if table {
             sys.run("gpart", &["backup", &self.disk.name])
                 .unwrap_or_default()
@@ -359,16 +501,20 @@ impl BootStick {
                     .pretty();
                 put(&at.join(SAVED_DIR), KEEP, k.as_bytes())?;
             }
-            if self.stick_id.as_deref() != Some(id) {
-                put(&at.join(super::super::DIR), "stick.json", json.as_bytes())?;
+            let dir = at.join(super::super::DIR);
+            if self.json_whole && !known {
+                put(&dir, "stick.json", json.as_bytes())?;
+            } else if !known {
+                // stick.json.new is the only good one, so `put`, which starts
+                // by writing that, won't do: a cut would leave none.
+                put_over(&dir, "stick.json", json.as_bytes())?;
             }
             Ok(())
         })?;
         // Read back off the device before anything rests on it.
         let has = |path: &str, want: &[u8]| self.config_now(sys, path).is_some_and(|b| b == want);
         let kept = !table || files.iter().all(|(n, b)| has(&format!("{saved}/{n}"), b));
-        let known =
-            self.stick_id.as_deref() == Some(id) || has("backotter/stick.json", json.as_bytes());
+        let known = known || has("backotter/stick.json", json.as_bytes());
         if !(kept && known) {
             return failed(
                 "what was written on the stick's BACKOTTER partition doesn't read back: the stick may be failing.  Partition 4 wasn't touched",
@@ -382,7 +528,12 @@ impl BootStick {
     fn add(&self, sys: &Sys, sectors: u64) -> Result<Vec<u8>, Failed> {
         // Nothing may stop this between the write and the check.
         let held = sys.hold_signals();
-        let done = self.write(sys, Write::Add(sectors), &self.sector0);
+        let w = Write::Add(sectors);
+        let ran = self.attempt(sys, w, &self.sector0);
+        if let Ran::Not(why) = ran {
+            return failed(why);
+        }
+        let done = self.wrote(sys, w, ran);
         let now = self.sector0_now(sys);
         let only_ours = |now: &[u8]| {
             now[..ENTRY4.start] == self.sector0[..ENTRY4.start]
@@ -434,13 +585,18 @@ impl BootStick {
     fn put_back(&self, sys: &Sys) -> String {
         let argv = Write::Delete.argv(&self.disk.name);
         // Not `write`: sector 0 isn't as it was, which is why this is here.
-        // The disk is still the one `add` was just checked for.
-        if disks_under(&conftxt(sys).unwrap_or_default(), &self.root) == [self.disk.name.clone()] {
-            let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
-            let _ = sys.run_said("gpart", &args, SHORT);
+        // All else must be, or this is another stick's table.
+        if let Err(gone) = self.same_disk(sys) {
+            return format!(
+                "It couldn't be looked at again: {gone}.  If the stick doesn't start any more, its first sector as it was is on its BACKOTTER partition, in {SAVED_DIR}/, and README.txt there says how to put it back on another computer"
+            );
         }
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        let _ = sys.run_said("gpart", &args, SHORT);
         match self.sector0_now(sys) {
-            Ok(s) if s == self.sector0 => "It was put back as it was".into(),
+            Ok(s) if s == self.sector0 && self.same_disk(sys).is_ok() => {
+                "It was put back as it was".into()
+            }
             _ => format!(
                 "It couldn't be put back as it was.  The first sector as it was is on the stick's BACKOTTER partition, in {SAVED_DIR}/, and README.txt there says how to put it back on another computer.  Do that before you start from this stick again"
             ),
@@ -449,8 +605,10 @@ impl BootStick {
 
     /// A new, empty file system in slice 4 (SECTORS long), soft updates off.
     fn format(&self, sys: &Sys, sectors: u64, sector0: &[u8]) -> Result<(), Failed> {
-        self.write(sys, Write::Zero(0), sector0)?;
-        self.write(sys, Write::Zero(sectors / ALIGN - 1), sector0)?;
+        for n in [0, sectors / ALIGN - 1] {
+            self.write(sys, Write::Zero(n), sector0)?;
+            go_on(sys)?;
+        }
         self.write(sys, Write::Newfs, sector0)?;
         let src = open(sys, &self.disk)?;
         let made = ufs_of(&Self::place(&src, sectors));
@@ -467,14 +625,15 @@ impl BootStick {
     fn soft_updates_off(&self, sys: &Sys, sectors: u64, sector0: &[u8]) -> Result<(), Failed> {
         let now = || -> Result<(bool, bool), Failed> {
             let dev = format!("/dev/{}", self.slice(4));
+            self.still_here(sys, sector0)?;
             let (out, err) = sys.run_both("tunefs", &["-p", &dev]).unwrap_or_default();
             let flags = crate::other::freebsd::parse_tunefs_p(&(out + &err));
             let off = |f: &str| flags.iter().any(|(k, v)| k == f && v == "disabled");
             let src = open(sys, &self.disk)?;
             let Some(u) = ufs_of(&Self::place(&src, sectors)) else {
-                return failed(format!(
-                    "{dev}'s file system can't be read back: the stick may be failing"
-                ));
+                return failed(
+                    "the file system on the stick's partition 4 can't be read back: the stick may be failing",
+                );
             };
             Ok((
                 u.soft_updates || !off("-n"),
@@ -498,13 +657,8 @@ impl BootStick {
 
     /// `fsck_ffs -p`, and slice 4 mounted for writing at `AT`.
     fn mount(&self, sys: &Sys, sector0: &[u8]) -> Result<(), Failed> {
+        self.check(sys, sector0)?;
         let dev = format!("/dev/{}", self.slice(4));
-        self.write(sys, Write::Fsck, sector0).map_err(|e| Failed {
-            why: format!(
-                "the stick's {NAME} has damage that `fsck_ffs -p` doesn't repair by itself: {}.  Nothing was backed up.  For a full check, which asks before each repair: fsck_ffs -f {dev}",
-                e.why
-            ),
-        })?;
         std::fs::create_dir_all(sys.p(AT)).map_err(|e| Failed {
             why: format!("{AT}: {e}"),
         })?;
@@ -514,7 +668,9 @@ impl BootStick {
             .into_iter()
             .find(|m| m.file == AT);
         if there.is_none_or(|m| m.spec != dev || !m.options.split(',').any(|o| o == "rw")) {
-            return failed(format!("{dev} isn't mounted for writing at {AT}"));
+            return failed(format!(
+                "the stick's partition 4 isn't mounted for writing at {AT}"
+            ));
         }
         Ok(())
     }
@@ -615,9 +771,10 @@ impl Plan {
             None => new_id().or_else(failed)?,
         };
         let older = self.state == State::Older;
-        if s.stick_id.is_none() || !self.entry {
+        if s.stick_id.is_none() || !s.json_whole || !self.entry {
             say("Saving the stick's partition table");
             s.save(sys, &id, !self.entry, older)?;
+            go_on(sys)?;
         }
         let sector0 = if self.entry {
             s.sector0.clone()
@@ -625,7 +782,7 @@ impl Plan {
             say("Adding partition 4");
             s.add(sys, self.sectors)?
         };
-        let mut new = matches!(self.state, State::None | State::Stopped | State::Foreign(_));
+        let mut new = self.wipes() || matches!(self.state, State::None | State::Stopped);
         if older && !self.entry {
             // Only now can it be looked into.
             new = s.older_or_empty(sys, &sector0)?;
@@ -634,10 +791,11 @@ impl Plan {
             say("Formatting partition 4");
             s.format(sys, self.sectors, &sector0)?;
         }
+        go_on(sys)?;
         say("Checking and mounting partition 4");
         if self.soft && !new {
             // tunefs takes only a file system that is clean.
-            s.write(sys, Write::Fsck, &sector0)?;
+            s.check(sys, &sector0)?;
             s.soft_updates_off(sys, self.sectors, &sector0)?;
         }
         let src = open(sys, &s.disk)?;
@@ -654,7 +812,7 @@ impl Plan {
         if new || older {
             s.mark(sys, &id).or_else(failed)?;
         }
-        if older {
+        if older || s.keeping.is_some() {
             // The new marker is on the stick for certain before the note that
             // stands in for it goes.
             umount(sys, AT).or_else(failed)?;
@@ -671,6 +829,7 @@ impl Plan {
             })?;
             s.mount(sys, &sector0)?;
         }
+        go_on(sys)?;
         Ok(Store {
             stick: self.stick.clone(),
             stick_id: id,

@@ -5,7 +5,7 @@
 **Gate state (2026-12-27):** the bootstrap's QEMU rehearsal passed, and
 HoltTest1 restored the system to one that starts and gives its desktop
 ("HoltTest1: run vos1"). Only GRUB's files and what follows from them differ.
-**The user has not yet approved that output.** No real machine has been used.
+**The user approved that output on 2026-12-27.** No real machine has been used.
 
 VitruvianOS is Debian with a desktop and API from BeOS and Haiku. It has
 Debian's kernel, systemd, apt, initramfs-tools and GRUB. Its own part is the
@@ -434,14 +434,13 @@ The cause: V\OS's os-release says `ID=debian`, and step 2 of
 chosen for EndeavourOS, whose value `Arch` names its parent. The installer's
 default, which erases the disk, is not affected.
 
-A fix would change restore output, so the user decides.
+The user asked for a fix on 2026-12-27.
 
 ## What is left of the gate
 
-1. The user's approval of the restore output above.
-2. The user's decision on the shared ESP.
-3. **BackShot1** on a testbed, only after the user names it and says yes.
-4. At the merge: `testvm/make-vitruvian.sh` in `unmapped_ignore` of
+1. The fix for the shared ESP, with a comparison for the user to approve.
+2. **BackShot1** on a testbed, only after the user names it and says yes.
+3. At the merge: `testvm/make-vitruvian.sh` in `unmapped_ignore` of
    `testvm/test2/classes.json`, as make-lmde.sh has.
 
 ## Unverified assumptions
@@ -469,5 +468,5 @@ The user chose "Build and rehearse" on 2026-12-27, with these as recommended:
 0.7.0 trixie amd64; the default ext4 layout, Btrfs perhaps later; no encryption,
 since the installer offers none.
 
-Still open: the user's approval of the restore's GRUB changes ("What the restore
-would change"), with the comparison in hand.
+The user approved the restore output of HoltTest1 run vos1 on 2026-12-27: GRUB's
+ordinary images, menu and kernel words in place of the installer's.

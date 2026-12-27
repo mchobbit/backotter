@@ -11,7 +11,7 @@
     "gate",
     "holt"
    ],
-   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 2 4 (fixed: the whole job peaks at 1.1 GiB since the tests write sparse images and build one scenario at a time, 2026-11-17; before, 19 GiB of dense images; its own 0.2 s sampler reads 0.84, so a learned peak would undercount), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.94.1, holt-warm's): msrv, cargo +1.85.1 check --lib --bins (HOLT_MSRV_TOOLCHAIN, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version, Debian trixie's rustc); cargo test -- --skip golden_; its ignored tests that pin an open bug, each of which must fail (13 s); the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus. docs/design/holt-json.md and docs/audit-ledger.md are the copy's commit's, put into the copy by gate.put_committed: cargo test compares holt's codes with the first (BKO_HOLT_NEED_SPEC=1), and the judge the pinned bugs with the second",
+   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 7 4 (fixed; within a small host's ceiling too, 9.0 9.2: its RAM directory, the build and the tests' files, peaked at 5.4 to 6.27 GiB in the nine PASSes of 2026-12-25 to 27, by its own 0.2 s sampler; the whole job held up to 10.1 GiB, the RAM disk in it, by the wear log's upeak, and took 1,803 to 3,061 s, slowed at the 6 GiB of the 2 4 it then had), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.94.1, holt-warm's): msrv, cargo +1.85.1 check --lib --bins (HOLT_MSRV_TOOLCHAIN, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version, Debian trixie's rustc); cargo test -- --skip golden_; its ignored tests that pin an open bug, each of which must fail (13 s); the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus. docs/design/holt-json.md and docs/audit-ledger.md are the copy's commit's, put into the copy by gate.put_committed: cargo test compares holt's codes with the first (BKO_HOLT_NEED_SPEC=1), and the judge the pinned bugs with the second",
    "needs": [
     "msrv",
     "cargo-test",
@@ -22,10 +22,10 @@
     "pinned"
    ],
    "reserve": [
-    2,
+    7,
     4
    ],
-   "timeout_s": 3600,
+   "timeout_s": 7200,
    "harness": [
     "testvm/test2/gate/holt-test.sh",
     "tree:holt/tests/corpus/**",

@@ -28,7 +28,7 @@ is host-lost; the gate first waits for the host to be back and settled, then rer
 still run there, no reboot seen; a slow layer's host-lost result stops nothing, run_layers' "go").  A fast layer that doesn't pass answers stop-family (no guest
 of the calling family starts), a slow one stop-starts.
 
-    gate:holt          holt-test.sh under cmp-run.sh --reserve 2 4, in RAM, every cargo step
+    gate:holt          holt-test.sh under cmp-run.sh --reserve 7 4, in RAM, every cargo step
                        on one pinned rustup toolchain (HOLT_RUST_TOOLCHAIN, 1.94.1): msrv
                        (cargo +1.85.1 check --lib --bins, holt/Cargo.toml's rust-version),
                        cargo test (--skip golden_), the golden plans in report mode (diff.json goes

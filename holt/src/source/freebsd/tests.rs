@@ -56,6 +56,7 @@ struct Model {
     datasets: Vec<Ds>,
     volumes: String,
     snapshots: String,
+    bookmarks: String,
     /// `zpool import`'s list, and the pool's ID and name in it.
     scan: String,
     pools: Vec<(&'static str, &'static str)>,
@@ -151,6 +152,9 @@ impl Model {
         if of == "snapshot" {
             return Out::text(&self.snapshots);
         }
+        if of == "bookmark" {
+            return Out::text(&self.bookmarks);
+        }
         let mut t = String::new();
         for (name, canmount, mp, jailed, enc) in &self.datasets {
             if name.split('/').next() != Some(pool) {
@@ -165,6 +169,13 @@ impl Model {
                 "name,encryption" => format!("{name}\t{enc}\n"),
                 "name,canmount,jailed,refer" => format!("{name}\t{canmount}\t{jailed}\t98304\n"),
                 "name,mountpoint" => format!("{name}\t{mp}\n"),
+                "name,origin" => {
+                    let old = name.ends_with("/old");
+                    format!(
+                        "{name}\t{}\n",
+                        if old { "zroot/ROOT/default@a" } else { "-" }
+                    )
+                }
                 _ => panic!("zfs list of {cols}"),
             };
         }
@@ -345,6 +356,8 @@ const SCAN: &str = "  pool: zroot\n    id: 3202631417349012367\n state: ONLINE\n
 const SCAN_FEATURE: &str = "  pool: zroot\n    id: 3202631417349012367\n state: UNAVAIL\nstatus: The pool can only be accessed in read-only mode on this system. It\n\tcannot be accessed in read-write mode because it uses the following\n\tfeature(s) not supported on this system:\n\torg.backotter:readsome (zhack injected)\naction: The pool cannot be imported in read-write mode. Import the pool with\n\t'-o readonly=on', access the pool on a system that supports the\n\trequired feature(s), or recreate the pool from backup.\nconfig:\n\n\tzroot       UNAVAIL  unsupported feature(s)\n\t  vtbd0p3   ONLINE\n";
 
 /// A mirror with one of its two disks away.
+/// `zpool status -P` of the same pool, open.
+const STATUS_DEGRADED: &str = "  pool: zroot\n state: DEGRADED\nstatus: One or more devices could not be opened.\nconfig:\n\n\tNAME                      STATE     READ WRITE CKSUM\n\tzroot                     DEGRADED     0     0     0\n\t  mirror-0                DEGRADED     0     0     0\n\t    /dev/vtbd0p3          ONLINE       0     0     0\n\t    13835058055282163712  UNAVAIL      0     0     0  was /dev/vtbd1p3\n\nerrors: No known data errors\n";
 const SCAN_DEGRADED: &str = "  pool: zroot\n    id: 3202631417349012367\n state: DEGRADED\nstatus: One or more devices are missing from the system.\naction: The pool can be imported despite missing or damaged devices.  The\n\tfault tolerance of the pool may be compromised if imported.\n   see: https://openzfs.github.io/openzfs-docs/msg/ZFS-8000-2Q\nconfig:\n\n\tzroot        DEGRADED\n\t  mirror-0   DEGRADED\n\t    vtbd0p3  ONLINE\n\t    vtbd1p3  UNAVAIL  cannot open\n";
 
 const POOL_ID: u64 = 3_202_631_417_349_012_367;
@@ -535,7 +548,7 @@ fn mounts_of(doc: &Value) -> Vec<String> {
 }
 
 /// The names of what isn't saved, `!` before one that makes the backup
-/// PARTIAL.
+/// PARTIAL, less the swap that nearly every PC has.
 fn unsaved(doc: &Value) -> Vec<String> {
     let one = |u: &Value| {
         let mark = if u.get_bool("partial") == Some(true) {
@@ -549,7 +562,9 @@ fn unsaved(doc: &Value) -> Vec<String> {
             u.get_str("name").unwrap()
         )
     };
-    doc.arr_at(&["unmounted"]).iter().map(one).collect()
+    let mut all: Vec<String> = doc.arr_at(&["unmounted"]).iter().map(one).collect();
+    all.retain(|u| !u.starts_with("swap "));
+    all
 }
 
 const UFS_FSTAB: &str =
@@ -688,7 +703,8 @@ fn what_is_not_saved_is_named() {
         ("zroot/raw", "on", "legacy", "off", "off"),
     ]);
     m.volumes = "zroot/vm\t68719476736\t-\nzroot/swap\t2147483648\ton\n".into();
-    m.snapshots = "zroot/home@a\nzroot/home@b\n".into();
+    m.snapshots = "zroot/home@a\t0\nzroot/home@b\t1\n".into();
+    m.bookmarks = "zroot/home#a\n".into();
     for d in [
         "zroot/ROOT/default/opt",
         "zroot/ROOT/default/x",
@@ -698,7 +714,7 @@ fn what_is_not_saved_is_named() {
     }
     m.content
         .insert("zroot/spare".into(), files(&[("/photo", "x")]));
-    let mut root = system("");
+    let mut root = system("/dev/vtbd0p2 none swap sw 0 0\n");
     root.push(("/opt/".into(), String::new()));
     m.content.insert("zroot/ROOT/default".into(), root);
     let doc = Pc::new(m).opened();
@@ -724,17 +740,77 @@ fn what_is_not_saved_is_named() {
             "!dataset zroot/raw",
             "!volume zroot/vm",
             "volume zroot/swap",
-            "snapshots zroot"
+            "snapshots zroot",
+            "holds zroot",
+            "bookmarks zroot",
+            "clones zroot"
         ]
     );
     let of = |n: usize| &doc.arr_at(&["unmounted"])[n];
     assert_eq!(of(0).get_u64("size_bytes"), Some(2 * 98304));
+    let sets = of(0).arr_at(&["datasets"]);
+    assert_eq!(
+        sets.iter().filter_map(Value::as_str).collect::<Vec<_>>(),
+        ["zroot/ROOT/old", "zroot/ROOT/old/opt"]
+    );
     assert_eq!(
         (of(4).get_bool("holds_files"), of(4).get_u64("size_bytes")),
         (Some(true), Some(98304))
     );
     assert_eq!(of(5).get("holds_files"), Some(&Value::Null));
     assert_eq!(of(8).get_u64("count"), Some(2));
+    assert_eq!(of(9).get_u64("count"), Some(1));
+    assert_eq!(of(12).get_str("name"), Some("/dev/vtbd0p2"));
+}
+
+/// A mirror without one of its disks is read as it is, and marked.
+#[test]
+fn a_degraded_pool_is_opened_with_a_warning() {
+    let mut m = zfs_pc();
+    m.scan = SCAN_DEGRADED.into();
+    m.answers
+        .insert("zpool status -P zroot".into(), Out::text(STATUS_DEGRADED));
+    let doc = Pc::new(m).opened();
+    let d = &doc.arr_at(&["degraded"])[0];
+    assert_eq!(
+        (d.get_str("kind"), d.get_str("name"), d.get_str("health")),
+        (Some("zfs"), Some("zroot"), Some("DEGRADED"))
+    );
+    let v = &d.arr_at(&["vdevs"])[1];
+    assert_eq!(
+        (v.get_str("vdev"), v.get_str("state")),
+        (Some("13835058055282163712"), Some("UNAVAIL"))
+    );
+    let note = doc.arr_at(&["notes"])[0].as_str().unwrap().to_string();
+    assert!(
+        note.starts_with("WARNING: the ZFS pool zroot is DEGRADED"),
+        "{note}"
+    );
+
+    // One that lacks only its cache has all its data.
+    let mut m = zfs_pc();
+    let t = "  pool: zroot\n state: ONLINE\nconfig:\n\tNAME STATE\n\tzroot ONLINE\n\t  /dev/vtbd0p3 ONLINE\n\tcache\n\t  1234 UNAVAIL 0 0 0 was /dev/vtbd1p1\nerrors: none\n";
+    m.answers
+        .insert("zpool status -P zroot".into(), Out::text(t));
+    let doc = Pc::new(m).opened();
+    assert_eq!(doc.arr_at(&["degraded"]).len(), 0);
+    let note = doc.arr_at(&["notes"])[0].as_str().unwrap().to_string();
+    assert!(note.contains("not every device: 1234 UNAVAIL"), "{note}");
+}
+
+/// A device that was taken out of the pool: the PC doesn't use it.
+#[test]
+fn a_device_left_behind_is_named() {
+    let mut m = zfs_pc();
+    let mut img = gpt(2, &[(ZFS, 40, 4000)]);
+    put(&mut img, 40, &vdev("zroot", POOL_ID, 88, 0));
+    m.disks.push(disk("vtbd1", img));
+    let doc = Pc::new(m).opened();
+    let u = &doc.arr_at(&["unmounted"])[0];
+    assert_eq!(u.get_str("name"), Some("/dev/vtbd1p1"));
+    assert_eq!(u.get_bool("partial"), Some(false));
+    let why = u.get_str("why").unwrap();
+    assert!(why.contains("once in the ZFS pool zroot"), "{why}");
 }
 
 /// `-f` only when ZFS says that another system used the pool last.
@@ -1071,20 +1147,10 @@ fn pools_that_cannot_be_opened_whole_are_refused() {
             "(org.backotter:readsome)",
         ),
         (
-            "a missing disk",
-            |m| m.scan = SCAN_DEGRADED.into(),
+            "missing disks",
+            |m| m.scan = SCAN_DEGRADED.replace("DEGRADED", "UNAVAIL"),
             "missing_disk",
-            "mirror-0, vtbd1p3",
-        ),
-        (
-            "a missing cache",
-            |m| {
-                let t = "config:\n\tNAME STATE\n\tzroot ONLINE\n\t  /dev/vtbd0p3 ONLINE\n\tcache\n\t  1234 UNAVAIL 0 0 0 was /dev/vtbd1p1\nerrors: none\n";
-                m.answers
-                    .insert("zpool status -P zroot".into(), Out::text(t));
-            },
-            "missing_disk",
-            "its device 1234 is UNAVAIL",
+            "its state is UNAVAIL; not in order: mirror-0, vtbd1p3",
         ),
         (
             "two pools of one name",
@@ -1100,12 +1166,6 @@ fn pools_that_cannot_be_opened_whole_are_refused() {
             |m| second(m, &vdev("zroot", POOL_ID, 77, 0)),
             "disk_copies",
             "/dev/vtbd0p3 and /dev/vtbd1p1",
-        ),
-        (
-            "a device left behind",
-            |m| second(m, &vdev("zroot", POOL_ID, 88, 0)),
-            "uncovered",
-            "/dev/vtbd1p1 was once in the ZFS pool zroot",
         ),
         (
             "labels ZFS doesn't take",
@@ -1378,4 +1438,22 @@ fn a_list_of_pools_is_taken_apart() {
         "status: The pool was last accessed by another system.\naction:",
     );
     assert_eq!(disks::listed(&other)[0].check(), Ok(()));
+}
+
+/// What keeps a file system busy is named (real output of FreeBSD 15.1).
+#[test]
+fn what_holds_a_mount_is_named() {
+    let table = "zroot/ROOT/default\t/mnt/bko-src\tzfs\tro\t0 0\nzroot/home\t/mnt/bko-src/home\tzfs\tro\t0 0\n/mnt/bko-src/home\t/tmp/view\tnullfs\tro\t0 0\n";
+    let open = "USER     CMD          PID   FD MOUNT              INUM MODE         SZ|DV R/W\nroot     sleep       1733   wd /mnt/bko-src/home     34 drwxr-xr-x       3  r\nroot     sleep       1733    3 /mnt/bko-src/home     35 -rw-r--r--       3  r\n";
+    assert_eq!(
+        super::holders(table, open, "/mnt/bko-src/home").as_deref(),
+        Some("/mnt/bko-src/home is mounted at /tmp/view, in use by sleep (process 1733)")
+    );
+    assert_eq!(
+        super::holders(table, "", "/mnt/bko-src").as_deref(),
+        Some(
+            "zroot/home is mounted at /mnt/bko-src/home, /mnt/bko-src/home is mounted at /tmp/view"
+        )
+    );
+    assert_eq!(super::holders(table, "", "/tmp/view"), None);
 }

@@ -1996,8 +1996,8 @@ differences are in "On FreeBSD" below.
 [--json]` on the FreeBSD rescue stick (`src/source/freebsd/`;
 freebsd-stick-backup.md, section 4).  The program finds the PC's disks
 itself, so `--disk` is a bad argument there, and so are `--key-file` and
-`--allow-uncovered`.  The document has the same keys (`extra` and `degraded`
-are always empty), and these differences:
+`--allow-uncovered`.  The document has the same keys (`extra` is always
+empty), and these differences:
 
 ```json
 {"format": "bko-holt-source", "schema": 1, "version": "…", "generated": "…", "dry_run": false,
@@ -2006,7 +2006,7 @@ are always empty), and these differences:
  "disks": [{"name": "nda0", "dev": "/dev/nda0", "serial": "S1", "model": "…", "size_bytes": 512110190592}],
  "left_out": [{"name": "da1", "dev": "/dev/da1", "serial": "U1", "model": "…", "size_bytes": 1000204886016, "why": "a USB disk"}],
  "dump_exclude": ["da1"],
- "opened": [{"kind": "pool", "name": "zroot", "id": "3202631417349012367"}],
+ "opened": [{"kind": "pool", "pool": "zroot", "id": "3202631417349012367", "health": "ONLINE"}],
  "root": {"kind": "zfs", "dataset": "zroot/ROOT/default", "fstype": "zfs",
           "os": {"id": "freebsd", "version_id": "15.1", "pretty_name": "FreeBSD 15.1-RELEASE-p8"}},
  "mounts": [{"target": "/", "source": "zroot/ROOT/default", "fstype": "zfs", "options": "ro"},
@@ -2022,19 +2022,24 @@ are always empty), and these differences:
   `dump_exclude` has the names to give `bko-holt dump --altroot`, each with
   its own `--exclude-disk`.
 - `root.kind` is `dev` (UFS) or `zfs`.
+- `degraded` is Linux's for ZFS: a pool that lacks a disk but not its data
+  (a mirror or raidz) is opened read-only as it is, with a note that starts
+  with `WARNING: `.  Nothing of it is repaired.
 - `unmounted` is what isn't saved.  `partial` says whether data is missing
   from the backup because of it, so that the run ends PARTIAL.  `kind` is:
   - `dataset`: a ZFS dataset the PC doesn't mount at its start
     (`canmount=off` or `noauto`, no real mount point, or `jailed=on`),
     looked into read-only.  `holds_files` is true, false, or null where that
     can't be told; `partial` is false only for false.
-  - `boot_environment`: one that isn't the active one, its datasets counted
-    together in `size_bytes`; `partial`.
+  - `boot_environment`: one that isn't the active one, with the names of its
+    `datasets`, counted together in `size_bytes`; `partial`.
   - `volume`: a ZFS volume, with `size_bytes`; `partial`, but not for a swap
     volume.
-  - `partition`: a partition or disk with data of an unknown kind;
-    `partial`.
-  - `snapshots`: those of a pool, or of a UFS, with their `count`.
+  - `partition`: a partition or disk with data of an unknown kind, which is
+    `partial`, or one that was once in a pool and isn't any more, which isn't.
+  - `snapshots`: those of a pool, or of a UFS, with their `count`; likewise
+    `holds` (snapshots with one), `bookmarks` and `clones` of a pool.
+  - `swap`: a swap line of fstab.
   - `network`: a file system of another computer in fstab.
 - `refused` has one of these codes: `altroot_unsafe`, `already_open`,
   `busy`, `state_unwritable`, `close_failed`, `stopped` (a stop signal came;
@@ -2057,6 +2062,9 @@ are always empty), and these differences:
   what it left, with a note, and goes on; `source close` closes it too.  The
   commands of a killed open hold the lock until they end, and a new open or
   close waits up to 10 seconds for it.
+- `close_problems` say what holds a file system that can't be unmounted: the
+  programs with something of it open, and the mounts in it or of its files.
+  Nothing is unmounted or exported by force.
 - Text mode: one line per mount, degraded layer and unmounted item on
   stdout; refusals on stderr.
 

@@ -460,8 +460,9 @@ impl Listed {
             .collect()
     }
 
-    /// Refuses a pool that can't be opened whole, or whose features this
-    /// ZFS doesn't know.
+    /// Refuses a pool that ZFS can't open, or whose features this ZFS
+    /// doesn't know.  One that lacks a disk but not its data (DEGRADED) is
+    /// taken.
     pub(super) fn check(&self) -> R<()> {
         let name = &self.name;
         if !crate::sys::safe_pool_name(name) || !crate::sys::is_pool_id(&self.id) {
@@ -488,12 +489,12 @@ impl Listed {
             );
         }
         let missing = self.missing();
-        if self.state != "ONLINE" || !missing.is_empty() {
+        if self.state != "ONLINE" && self.state != "DEGRADED" {
             return refuse_dev(
                 "missing_disk",
                 name,
                 format!(
-                    "the ZFS pool {name} isn't whole (its state is {}{}): a disk of it is missing or damaged.  Repair the pool on the PC itself first",
+                    "the ZFS pool {name} can't be opened (its state is {}{}): a disk that it needs is missing or damaged.  Connect it, or repair the pool on the PC itself first",
                     self.state,
                     if missing.is_empty() {
                         String::new()

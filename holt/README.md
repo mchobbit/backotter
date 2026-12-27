@@ -109,7 +109,8 @@ Haiku; Redox and Sculpt OS from Linux):
   `/mnt/bko-src` as it mounts itself, for `dump --altroot` and a backup.
   Nothing is written to the disks.  Encryption, RAID, Linux, Windows, a
   second system, a file system that wasn't shut down properly or that the
-  system doesn't mount, and a pool with a missing disk are refused by name.
+  system doesn't mount, and a pool that lacks a disk it needs are refused by
+  name.  A mirror or raidz with a missing disk is opened with a warning.
 - `bko-holt dump --altroot DIR` (FreeBSD, HardenedBSD and GhostBSD only;
   `src/other/tree.rs`; docs/design/freebsd-stick-backup.md, section 4)
   describes the installed system whose file systems a rescue stick mounted

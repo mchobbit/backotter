@@ -142,11 +142,13 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             }
         }
         Step::Mount { target } => {
-            if h.mounted(target)? {
-                run(&["umount", target])
-            } else {
-                Ok(())
+            if !h.mounted(target)? {
+                return Ok(());
             }
+            run(&["umount", target]).map_err(|e| match h.held_by(target) {
+                Some(by) => format!("{e} ({by})"),
+                None => e,
+            })
         }
     }
 }

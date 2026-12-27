@@ -244,6 +244,10 @@ Settled or corrected while building it:
   `loader.conf` turns graid off and gmirror isn't loaded, so neither shows
   in the GEOM tree.  The last sectors of each disk and partition say what
   they belong to.
+- **A pool with a missing disk** (W16 of stick-promises.md): a mirror or raidz
+  that still has all its data is opened read-only as it is, named in
+  `degraded`, with a warning, as on Linux.  One that ZFS can't open is
+  refused.
 - **Swap partitions** are looked at too, but only for GELI and RAID.
 - **What the PC mounts at its start** is worked out as its own start scripts
   do it: `/`, fstab, the running boot environment's own datasets, `zfs mount
@@ -334,7 +338,8 @@ one.  The PC's disk images kept their SHA-256.
 |---|---|---|
 | One FreeBSD on UFS, GPT | yes | |
 | One FreeBSD on ZFS, one or more disks in the pool | yes | |
-| ZFS pool with a missing disk | refused | PARTIAL, as Linux |
+| ZFS pool with a missing disk, all data there | yes, with a warning, and marked (W16) | |
+| ZFS pool that lacks a disk it needs | refused | |
 | GELI under UFS, ZFS or swap | refused | step 8 |
 | ZFS's own encryption | refused | after GELI |
 | Swap | noted, not read | |

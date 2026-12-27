@@ -47,9 +47,10 @@ everything it mounts itself at a normal start, for a backup or `bko-holt dump
 --altroot` to read.  Nothing is written to the PC's disks.  USB disks and
 memory cards are left out, and listed.  What this version doesn't take is
 refused by name, and everything opened is closed again: encryption (GELI, ZFS),
-RAID (gmirror and the like, the firmware's), a ZFS pool with a missing disk, a
-disk without a GPT, a file system that wasn't shut down properly or that the
-system doesn't mount, Linux, Windows, or two systems.
+RAID (gmirror and the like, the firmware's), a ZFS pool that lacks a disk it
+needs, a disk without a GPT, a file system that wasn't shut down properly or
+that the system doesn't mount, Linux, Windows, or two systems.  A ZFS mirror
+or raidz with a missing disk is opened as it is, with a warning.
 
 close: closes what open opened, last first.  It can be run again at any time,
 also after an open that was stopped half-way.
@@ -178,6 +179,7 @@ struct Opener<'a> {
     disk_info: Vec<Value>,
     left_info: Vec<Value>,
     opened: Vec<Value>,
+    degraded: Vec<Value>,
     root: Value,
     mounts: Vec<Value>,
     unmounted: Vec<Value>,
@@ -223,7 +225,7 @@ pub fn open(h: &dyn Host, o: &Opts, sys_at: SysAt<'_>) -> (u8, Value) {
         .set("root", op.root.clone())
         .set("mounts", op.mounts.clone())
         .set("extra", Vec::<Value>::new())
-        .set("degraded", Vec::<Value>::new())
+        .set("degraded", op.degraded.clone())
         .set("unmounted", op.unmounted.clone())
         .set("notes", op.notes.clone())
         .set("refused", refused)
@@ -268,6 +270,7 @@ impl<'a> Opener<'a> {
             disk_info: Vec::new(),
             left_info: Vec::new(),
             opened: Vec::new(),
+            degraded: Vec::new(),
             root: Value::Null,
             mounts: Vec::new(),
             unmounted: Vec::new(),
@@ -789,47 +792,85 @@ impl<'a> Opener<'a> {
                 format!("the ZFS pool {name} isn't open read-only"),
             );
         }
+        self.how_whole(p)
+    }
+
+    /// Whether the open pool P has all its devices, for the document.  One
+    /// that lacks some is read as it is: nothing of it is repaired.
+    fn how_whole(&mut self, p: &Listed) -> R<()> {
+        let name = p.name.as_str();
+        let status = self.must("zfs_failed", &["zpool", "status", "-P", name])?;
+        let health = status
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("state:"))
+            .map_or("", str::trim);
+        let bad = super::parse::status_not_online(&status, name);
+        let list: Vec<String> = bad.iter().map(|(v, s)| format!("{v} {s}")).collect();
+        if health != "ONLINE" {
+            let vdevs: Vec<Value> = bad
+                .iter()
+                .map(|(v, s)| {
+                    Obj::new()
+                        .set("vdev", v.as_str())
+                        .set("state", s.as_str())
+                        .build()
+                })
+                .collect();
+            self.degraded.push(
+                Obj::new()
+                    .set("kind", "zfs")
+                    .set("name", name)
+                    .set("health", health)
+                    .set("vdevs", vdevs)
+                    .build(),
+            );
+            self.note(format!(
+                "WARNING: the ZFS pool {name} is {health} ({}): a disk of it is missing or damaged.  It is read as it is, and nothing of it is repaired",
+                list.join(", ")
+            ));
+        } else if !bad.is_empty() {
+            self.note(format!(
+                "the ZFS pool {name} has all its data, but not every device: {}",
+                list.join(", ")
+            ));
+        }
         self.opened.push(
             Obj::new()
                 .set("kind", "pool")
-                .set("name", name)
+                .set("pool", name)
                 .set("id", p.id.as_str())
+                .set("health", health)
                 .build(),
         );
         Ok(())
     }
 
-    /// Every ZFS device on the internal disks is one of an open pool: a
-    /// stale one would be left out in silence.  And no pool lacks one (a cache
-    /// or log device that isn't there shows only now).
-    fn every_member_used(&self) -> R<()> {
+    /// Names every ZFS device on the internal disks that no open pool uses: a
+    /// stale one, which would be left out in silence.
+    fn every_member_used(&mut self) -> R<()> {
         let mut used: Vec<String> = Vec::new();
         for p in &self.pools {
             let status = self.must("zfs_failed", &["zpool", "status", "-P", p])?;
-            let devs = status.split_whitespace().filter(|w| w.starts_with("/dev/"));
+            // (A missing one's line ends with "was /dev/NAME".)
+            let devs = status.lines().filter_map(|l| l.split_whitespace().next());
+            let devs = devs.filter(|w| w.starts_with("/dev/"));
             used.extend(devs.filter_map(|w| resolve(w, &self.seen)));
-            if let Some((dev, state)) = super::parse::status_not_online(&status, p).first() {
-                return refuse_dev(
-                    "missing_disk",
-                    p,
-                    format!(
-                        "the ZFS pool {p} isn't whole: its device {dev} is {state}.  Repair the pool on the PC itself first"
-                    ),
-                );
-            }
         }
-        for m in &self.members {
-            if !used.contains(&m.part) {
-                return refuse_dev(
-                    "uncovered",
-                    &format!("/dev/{}", m.part),
-                    format!(
-                        "/dev/{} was once in the ZFS pool {}, and isn't any more: this system doesn't use it",
-                        m.part,
-                        m.pool.as_deref().unwrap_or("?")
-                    ),
-                );
-            }
+        for m in self.members.iter().filter(|m| !used.contains(&m.part)) {
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "partition")
+                    .set("name", format!("/dev/{}", m.part))
+                    .set(
+                        "why",
+                        format!(
+                            "it was once in the ZFS pool {}, and isn't any more: this PC doesn't use it",
+                            m.pool.as_deref().unwrap_or("?")
+                        ),
+                    )
+                    .set("partial", false)
+                    .build(),
+            );
         }
         Ok(())
     }
@@ -1210,7 +1251,8 @@ impl<'a> Opener<'a> {
         let os = tree::os_release(&self.tree).or_else(|e| refuse("system_unknown", e))?;
         let get = |k: &str| os.get(k).unwrap_or("").to_string();
         let (id, version, name) = (get("ID"), get("VERSION_ID"), get("PRETTY_NAME"));
-        let known = ["freebsd", "ghostbsd", "hardenedbsd"].contains(&id.as_str());
+        // (Those that start as FreeBSD does; `supported` says which count.)
+        let known = ["freebsd", "ghostbsd", "hardenedbsd", "midnightbsd"].contains(&id.as_str());
         if !known || !crate::osrel::supported(&id, &version) {
             return refuse(
                 "unsupported_system",
@@ -1496,16 +1538,18 @@ impl<'a> Opener<'a> {
         let within =
             |d: &str, be: &str| d == be || d.strip_prefix(be).is_some_and(|r| r.starts_with('/'));
         for be in &bes {
-            let size: u64 = self
+            let sets: Vec<&Dataset> = self
                 .datasets
                 .iter()
                 .filter(|d| within(&d.name, be))
-                .map(|d| d.size)
-                .sum();
+                .collect();
+            let size: u64 = sets.iter().map(|d| d.size).sum();
+            let names: Vec<String> = sets.iter().map(|d| d.name.clone()).collect();
             self.unmounted.push(
                 Obj::new()
                     .set("kind", "boot_environment")
                     .set("name", be.as_str())
+                    .set("datasets", names)
                     .set("size_bytes", size)
                     .set(
                         "why",
@@ -1531,7 +1575,17 @@ impl<'a> Opener<'a> {
                 )
             };
             let volumes = list("volume", "name,volsize,org.freebsd:swap")?;
-            let snaps = list("snapshot", "name")?.lines().count();
+            let snaps = super::parse::tab_rows(&list("snapshot", "name,userrefs")?);
+            let held = snaps
+                .iter()
+                .filter(|r| !matches!(r.get(1).map(String::as_str), None | Some("0" | "-")));
+            let held = held.count();
+            let marks = list("bookmark", "name")?.lines().count();
+            let origins = super::parse::tab_rows(&list("filesystem,volume", "name,origin")?);
+            let clones = origins
+                .iter()
+                .filter(|r| r.get(1).is_some_and(|o| o != "-"));
+            let clones = clones.count();
             for r in super::parse::tab_rows(&volumes) {
                 let swap = r.get(2).is_some_and(|s| s == "on");
                 self.unmounted.push(
@@ -1544,9 +1598,40 @@ impl<'a> Opener<'a> {
                         .build(),
                 );
             }
-            if snaps > 0 {
-                self.snapshots(&p, snaps);
+            if !snaps.is_empty() {
+                self.snapshots(&p, snaps.len());
             }
+            for (kind, n, why) in [
+                ("holds", held, "snapshots with a hold: neither is saved"),
+                ("bookmarks", marks, "bookmarks: not saved"),
+                (
+                    "clones",
+                    clones,
+                    "clones: saved, if at all, as datasets of their own that share nothing with a snapshot",
+                ),
+            ] {
+                if n > 0 {
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", kind)
+                            .set("name", p.as_str())
+                            .set("count", n as u64)
+                            .set("why", format!("{n} {why}"))
+                            .set("partial", false)
+                            .build(),
+                    );
+                }
+            }
+        }
+        for e in self.fstab.iter().filter(|e| e.vfstype == "swap") {
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "swap")
+                    .set("name", e.spec.as_str())
+                    .set("why", "swap: nothing to back up")
+                    .set("partial", false)
+                    .build(),
+            );
         }
         Ok(())
     }
@@ -1651,6 +1736,39 @@ fn loader_setting(sys: &Sys, name: &str) -> Option<String> {
         })
         .last()
         .filter(|v| !v.is_empty())
+}
+
+/// What keeps the file system at TARGET busy: other mounts in it or of its
+/// files (nullfs), by `mount -p`'s TABLE, and the programs with something of
+/// it open, by OPEN, `fstat -m -f TARGET`'s (USER CMD PID FD MOUNT INUM ..,
+/// a line a file; the current directory is `wd`).
+pub(super) fn holders(table: &str, open: &str, target: &str) -> Option<String> {
+    let within = |p: &str| {
+        p.strip_prefix(target)
+            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    let mut by: Vec<String> = mounts::parse_fstab(table)
+        .iter()
+        .filter(|m| m.file != target && (within(&m.file) || within(&m.spec)))
+        .map(|m| format!("{} is mounted at {}", m.spec, m.file))
+        .collect();
+    for l in open.lines().skip(1) {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        // (A command's name may have spaces: the PID is the number before the
+        // descriptor and the mount point.)
+        let pid = (2..w.len()).find(|i| w[*i].bytes().all(|b| b.is_ascii_digit()));
+        let Some(i) = pid else { continue };
+        let s = format!("in use by {} (process {})", w[1..i].join(" "), w[i]);
+        if !by.contains(&s) {
+            by.push(s);
+        }
+    }
+    let more = by.len().saturating_sub(5);
+    by.truncate(5);
+    if more > 0 {
+        by.push(format!("and {more} more"));
+    }
+    (!by.is_empty()).then(|| by.join(", "))
 }
 
 /// The whole disks under SPEC, by the GEOM tree.

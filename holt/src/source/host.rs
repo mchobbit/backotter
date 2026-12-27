@@ -91,6 +91,11 @@ pub trait Host {
     fn mounted(&self, target: &str) -> Result<bool, String> {
         Ok(super::close::is_mounted(self, target))
     }
+    /// What keeps the file system at TARGET busy, in words, where that can
+    /// be told (`super::freebsd`).
+    fn held_by(&self, _target: &str) -> Option<String> {
+        None
+    }
     /// The stop signal that has come, where the program catches them
     /// (`super::freebsd`).
     fn stopped(&self) -> Option<&'static str> {
@@ -307,6 +312,15 @@ impl Host for RealHost {
             return Err(format!("mount -p: {}", o.why()));
         }
         Ok(listed_mounted(&o.stdout, target))
+    }
+
+    fn held_by(&self, target: &str) -> Option<String> {
+        if !FREEBSD {
+            return None;
+        }
+        let table = self.run(&["mount", "-p"]).stdout;
+        let open = self.run(&["fstat", "-m", "-f", target]).stdout;
+        super::freebsd::holders(&table, &open, target)
     }
 
     fn stopped(&self) -> Option<&'static str> {

@@ -326,6 +326,7 @@ case "$*" in
         touch "$FAKE_DIR/running"
         [[ -z ${FAKE_GONE:-} ]] || { touch "$FAKE_DIR/gone"; exit 255; }
         [[ -z ${FAKE_SLOW:-} ]] || sleep "$FAKE_SLOW"
+        [[ -z ${FAKE_UNTIL:-} ]] || for ((i = 0; i < 300; i++)); do [[ ! -e $FAKE_UNTIL ]] || break; sleep 0.1; done
         rc=0
         for n; do if [[ $n == "${FAKE_FAIL:-}" ]]; then echo "test $n ... FAILED"; rc=101; else echo "test $n ... ok"; fi; done
         exit $rc ;;
@@ -428,7 +429,9 @@ class Script(unittest.TestCase):
         return judge.holt_root_outcome(gate.parse_steps(f["steps.tsv"]), f, gate.parse_kv(f["info.txt"]))
 
     def test_a_run(self):
-        _, f = self.run_it()
+        # Until the sampler has seen something in the RAM directory: its first look is at empty directories, 0 KiB on a
+        # tmpfs, and this run is over before its next, a second later.
+        _, f = self.run_it(FAKE_UNTIL=os.path.join(self.run_ram, ".peak"))
         o = self.judged(f)
         self.assertEqual((o.verdict, o.fails), ("PASS", []))
         self.assertEqual(sorted(o.needs), ["build", "kernel_flags_cleared_as_root", "md_luks_lvm_stack",

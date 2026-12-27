@@ -46,6 +46,7 @@ guest prove nothing: HARNESS.  judge-test.py plants each kind of fault.
 
 `cell` ends with 0, with 3 for SILENT, with 4 for COMPARE and with 5 for HARNESS.
 """
+import bz2
 import collections
 import datetime
 import functools
@@ -53,7 +54,9 @@ import glob
 import gzip
 import hashlib
 import importlib.util
+import itertools
 import json
+import lzma
 import os
 import re
 import struct
@@ -65,6 +68,7 @@ import zlib
 # What bko-mondo shows by its bytes, as nobody sees it (entry.rs, unseen).
 UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\U000e0000-\U000e0fff]")
 GRUBENV = "boot/grub/grubenv", "boot/grub2/grubenv"
+BLKID = "dev/.blkid.tab"
 UNPACK, LAYOUT, OPTIONS = "mondo-unpack.md", "mondo-layout.md", "mondo-options.md, What can't come back"
 # The entries of the kernel's file systems that mondo-unpack.md names there, and no others.
 KERNEL, RPC = "What the kernel shows in a mount", "var/lib/nfs/rpc_pipefs"
@@ -141,6 +145,11 @@ class Files:
             self.changed = set(open(f"{d}/src-changed", encoding="utf-8", errors="surrogateescape").read().split("\0"))
         log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
         log = gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
+        # The subvolumes that the log lists, whether anything mounts them or not: Mindi 3.3 writes
+        # the whole `btrfs subvolume list -a /` there.  Their files aren't in the backup by that.
+        self.log_lists = {os.fsdecode(x) for x in re.findall(rb"^ID \d+ gen \d+ top level \d+ path (?:<FS_TREE>/)?(.+)$", log, re.M)}
+        # What star itself says that it can't store.
+        self.sockets = {os.fsdecode(x) for x in re.findall(rb"^star: '/(.+)' unsupported file type 'socket'\. Not dumped\.$", log, re.M)}
         # Where a snap was mounted whose image is in the backup and came back whole.
         self.snaps = set()
         for image, at_ in set(re.findall(rb"^/?(var/lib/snapd/snaps/\S+\.snap) on /(snap/\S+) type squashfs ", log, re.M)):
@@ -170,6 +179,10 @@ class Files:
         for what, at_, type_ in re.findall(rb"^(\S+) on /(\S*) type (\S+) \(", log, re.M):
             table[at_.decode()], self.kernels[at_.decode()] = what.decode(), type_.decode()
         self.mounted = [t for t in self.TOPS if t in table]
+        # Place -> what else that table says of each btrfs there.
+        self.btrfs_options = collections.defaultdict(set)
+        for at_, said in re.findall(rb"^\S+ on (/\S*) type btrfs \(([^)\n]*)\)", log, re.M):
+            self.btrfs_options[os.fsdecode(at_)].add(os.fsdecode(said))
         self.disks = [t for t in self.mounted if table[t].startswith("/dev/")]
         # Whether the disk for the backup, which was at /mnt/work, has a label on its top
         # directory: `rescuer.sh media` says so.  The cells of before 2026-12-24, 6:00,
@@ -180,6 +193,11 @@ class Files:
             self.disk_label = "security.selinux" in top[1].split() if top else None
         # What volumes.py saw of either side.  The cells of stage 2 are without.
         self.volumes = [json.load(gzip.open(f"{d}/{w}-volumes.json.gz")) if os.path.exists(f"{d}/{w}-volumes.json.gz") else None for w in ("src", "dst")]
+        # What the kernel that restored it does with the files that aren't packed any more
+        # (repack.py), and which kernel that was.  STRICT: only that, or btrfs's mark, will do.
+        self.repack = module(f"{testvm}/mondo/repack.py")
+        self.proof = json.load(gzip.open(f"{d}/repack.json.gz")) if os.path.exists(f"{d}/repack.json.gz") else None
+        self.strict = self.proof is not None
         self.by_hand = by_hand(d, dump)
         self.lost = collections.Counter()
 
@@ -340,6 +358,10 @@ class Files:
         """Whether P can have been gone when Mondo came to it, or not one that it reads."""
         return p not in self.a or self.busy(p) or p in self.mounted or self.under(p)
 
+    def refused(self, p):
+        """Whether P is a socket that star said it can't store, and that didn't come back."""
+        return p in self.sockets and self.a.get(p, {}).get("type") == "socket" and p not in self.b
+
     def renamed(self, p):
         """Whether P is on the source what another name in its directory is in the
         backup, as cups makes X.O of X."""
@@ -436,6 +458,42 @@ class Files:
                 return mode, int(uid), int(gid)
         return None
 
+    def star_holes(self, p):
+        """The length of the file P, the bytes of its holes and its SHA-256, by the map and the
+        data that its star set has of it; or None."""
+        archive = self.archive(p)
+        if not archive or ".star" not in os.path.basename(archive):
+            return None
+        packed = open(archive, "rb").read()
+        opener = {b"BZh": bz2, b"\x1f\x8b\x08": gzip, b"\xfd7z": lzma}.get(packed[:3])
+        try:
+            tar = opener.decompress(packed) if opener else packed
+            at_, long = 0, None
+            while any(head := tar[at_:at_ + 512]):
+                size, at_ = int(head[124:136].rstrip(b" \0"), 8), at_ + 512
+                name = (long or head[:100].split(b"\0")[0]).lstrip(b"/")
+                if head[156:157] == b"x":
+                    path = re.search(rb"^\d+ path=(.*)$", tar[at_:at_ + size], re.M)
+                    long = path and path[1]
+                else:
+                    long = None
+                    if head[156:157] == b"S" and name == os.fsencode(p):
+                        # Pairs of offset and length, up to the first that is empty.
+                        pairs = [tar[at_ + i:at_ + i + 24] for i in range(0, 504, 24)]
+                        used = [(int(x[:12].rstrip(b" "), 8), int(x[12:].rstrip(b" "), 8)) for x in itertools.takewhile(any, pairs)]
+                        length, data = int(head[452:464].rstrip(b" \0"), 8), at_ + 512
+                        if len(used) == len(pairs) or length > 1 << 30:
+                            return None
+                        whole = bytearray(length)
+                        for offset, n in used:
+                            whole[offset:offset + n] = tar[data:data + n]
+                            data += n
+                        return length, length - sum(n for _, n in used), hashlib.sha256(whole).hexdigest()
+                at_ += -(-size // 512) * 512
+        except (OSError, ValueError, EOFError, lzma.LZMAError):
+            pass
+        return None
+
     def number(self, name, field, n):
         """The number of an owner or group NAME, by the source's other files."""
         if name.isdigit():
@@ -490,6 +548,15 @@ class Files:
             # What the kernel mounts for itself always has one.
             if not restored and not theirs and p in self.disks and (self.disk_label is False or self.disk_label is None and self.earlier):
                 return "the disk that was mounted there while Mondo ran has no label on its top directory, so Mondo's list has none", sides
+            return None
+        if kind == "holes gained" and self.star and a["size"] == b["size"] and not a["hole_blocks"] and a["blocks"] * 512 >= a["size"]:
+            # Room that was set aside and not written yet, as journald does.  The kernel tells
+            # star that there is a hole, and fsmeta.py that there is none.
+            # The contents must be the set's: the source may have written to the file since.
+            length, holes, digest = self.star_holes(p) or (None, None, None)
+            if length == b["size"] and holes and holes == b["hole_blocks"] * self.fsmeta.HOLE_BLOCK and digest == b["sha256"]:
+                return "room set aside on the source and not written yet, which star saves as a hole", \
+                    f"source {a['hole_blocks']} blocks of holes; archive {holes // self.fsmeta.HOLE_BLOCK}; restored {b['hole_blocks']}"
             return None
         if kind not in ("mode", "owner", "acl") or a["type"] != "file" or p not in self.changed:
             return None
@@ -553,6 +620,39 @@ class Files:
         name = p[len(RPC) + 1:]
         return p.startswith(RPC + "/") and self.kernels.get(RPC) == "rpc_pipefs" and b["type"] == RPC_HAS.get(name) and not b.get("size")
 
+    def node(self, kind, p):
+        """Whether P is one of four entries of /dev that a maker's image has a stand-in for,
+        below devtmpfs, and was restored as the running system had it."""
+        a, b = self.a[p], self.b[p]
+        if kind == "type":
+            return p == "dev/null" and (a["type"], a.get("size")) == ("file", 0) and (b["type"], b.get("rdev")) == ("chardev", [1, 3])
+        n = {"dev/stdin": 0, "dev/stdout": 1, "dev/stderr": 2}.get(p)
+        return kind == "symlink target" and n is not None and (a["target"], b["target"]) == (f"fd/{n}", f"/proc/self/fd/{n}")
+
+    def member(self, p):
+        """The bytes of the file P in its set, if that has just the one, stored as it is; or None."""
+        archive = self.archive(p)
+        for inside in ("/" + p, p) if archive else ():
+            name = re.sub(r"([\\*?\[\]])", r"\\\1", inside)
+            rows = subprocess.run(["bsdtar", "-tvf", archive, name], capture_output=True, text=True, errors="replace").stdout.splitlines()
+            if rows:
+                got = subprocess.run(["bsdtar", "-xOf", archive, name], capture_output=True)
+                return got.stdout if len(rows) == 1 and rows[0][0] == "-" and not got.returncode else None
+        return None
+
+    def blkid(self, p):
+        """Whether P is the cache of libblkid, or the one before, that the running system had in
+        its own /dev: the source's blkid.conf puts it there, and what came back is what the set has."""
+        b, conf = self.b[p], "etc/blkid.conf"
+        if p not in (BLKID, BLKID + ".old") or self.kernels.get("dev") != "devtmpfs" or (b["type"], b["mode"], b["uid"], b["gid"]) != ("file", 0o644, 0, 0):
+            return False
+        text, says = self.member(p), self.member(conf)
+        if not text or not says or {self.a.get(conf, {}).get("sha256"), self.b.get(conf, {}).get("sha256")} != {hashlib.sha256(says).hexdigest()}:
+            return False
+        lines = [x for x in text.decode(errors="replace").split("\n") if x]
+        return bool(lines) and bool(re.search(rb"^CACHE_FILE=/" + re.escape(BLKID.encode()) + rb"$", says, re.M)) and hashlib.sha256(text).hexdigest() == b["sha256"] and all(
+            re.fullmatch(r'<device DEVNO="0x[0-9a-f]+" TIME="[0-9.]+"( [A-Z_]+="[^"<>]*")*>/dev/[^<>]+</device>', x) for x in lines)
+
     def label(self, p, side):
         """The SELinux label of P on that side, as text."""
         return bytes.fromhex(side.get(p, {}).get("xattrs", {}).get("security.selinux", "")).decode(errors="replace").rstrip("\0")
@@ -564,6 +664,41 @@ class Files:
         n = self.one_set(p) if self.types.get(at_) == "vfat" else None
         lines = ((self.records("xattr", n) or {}).get(p) or []) if n is not None else []
         return "security.selinux=0x" + b"system_u:object_r:dosfs_t:s0\0".hex() in lines
+
+    @functools.cached_property
+    def installed(self):
+        """The platforms that the boot stage ran GRUB's installer for, by bko-holt's own log."""
+        try:
+            log = open(f"{self.d}/restore/load.log", encoding="utf-8", errors="replace").read()
+        except OSError:
+            return set()
+        # With a NILFS2 in the layout it runs through a script: commands.rs, GRUB_BIOS_NILFS2.
+        return set(re.findall(r"^(?:sh -c '.*' sh /dev/\S+ )?chroot \S+ grub2?-install --target=(\S+)", log, re.M))
+
+    def unpack_end(self):
+        """When unpack had ended, by what it said last, in ns; None if that isn't there.  The
+        rescuer wrote it, by the same clock as the restored files; tar kept whole seconds."""
+        try:
+            return (os.stat(f"{self.d}/restore/unpack.out").st_mtime_ns // 10**9 + 1) * 10**9
+        except OSError:
+            return None
+
+    def by_grub(self, p):
+        """Whether GRUB's installer wrote the file P anew in the boot stage, with the bytes it had:
+        a file in one of the installer's own directories, that it copies from the restored system's
+        package or makes itself; from before the backup on the source, and written now after
+        unpack had ended and before bko-holt put its log into the restored system, which it does
+        after GRUB."""
+        a, b = self.a.get(p, {}), self.b.get(p, {})
+        m = re.fullmatch(r"boot/grub2?/(([^/]+)/[^/]+)", p)
+        if not m or not a.get("type") == b.get("type") == "file" or not a.get("sha256") or a["sha256"] != b.get("sha256"):
+            return False
+        if not (m[2] in self.installed or m[2] in ("locale", "fonts") and self.installed):
+            return False
+        unpacked = self.unpack_end()
+        if unpacked is None or not a["mtime"] < self.start < unpacked <= b["mtime"] <= self.b.get("var/log/bko-holt/load.log", {}).get("mtime", 0):
+            return False
+        return b["sha256"] in self.copies[0].get(m[1], ()) or bool(self.holt.GRUB_MADE.match(m[1]))
 
     def rule(self, kind, p):
         a, b = self.a.get(p, {}), self.b.get(p, {})
@@ -585,8 +720,8 @@ class Files:
             return "the time of the top of a btrfs, which nothing mounts, so that Mondo never sees it", f"{LAYOUT}, btrfs"
         if p == RPC and kind == "mtime (dirs)" and self.kernels.get(RPC) == "rpc_pipefs" and a["mtime"] < b["mtime"] < self.start:
             return "the time of what was mounted there", f"{UNPACK}, {KERNEL}"
-        if kind == "selinux" and re.fullmatch(r"boot/(initramfs-[^/]+\.img|loader/entries/[^/]+\.conf)", p) and a.get("sha256") != b.get("sha256") \
-                and (self.label(p, self.a), self.label(p, self.b)) == ("unconfined_u:object_r:boot_t:s0", "system_u:object_r:boot_t:s0"):
+        if kind == "selinux" and (self.label(p, self.a), self.label(p, self.b)) == ("unconfined_u:object_r:boot_t:s0", "system_u:object_r:boot_t:s0") and (
+                re.fullmatch(r"boot/(initramfs-[^/]+\.img|loader/entries/[^/]+\.conf)", p) and a.get("sha256") != b.get("sha256") or self.by_grub(p)):
             return "the policy's SELinux user on what bko-holt's boot stage wrote anew", f"{UNPACK}, btrfs, F2FS and NILFS2"
         if p in self.mounted:
             # The mount point itself is compared as any other directory, but for the times
@@ -613,11 +748,13 @@ class Files:
                 return "below a place where something else was mounted", f"{UNPACK}, Two more systems"
             if not listed and p not in self.TOPS and (a["mtime"] >= self.start or self.copied(p) or self.named_late(p)):
                 return "made, or named so, after Mondo made its list", f"{UNPACK}, Two more systems"
-            if not listed and a["type"] == "socket":
+            if a["type"] == "socket" and (not listed or p in self.sockets):
                 return "a socket", f"{UNPACK}, star sets"
         elif kind == "extra":
             if self.under(p, ("dev",)) and listed and b["type"] != "file":
                 return "device nodes of the running system, which Mondo backs up", f"{UNPACK}, Results"
+            if listed and self.blkid(p):
+                return "the cache of libblkid in the running system's own /dev, which Mondo backs up", f"{UNPACK}, Two more systems"
             if self.shows(p):
                 return "what the kernel showed in a mount, which Mondo saves as files", f"{UNPACK}, {KERNEL}"
             if listed and self.busy(p) and not self.under(p):
@@ -627,7 +764,7 @@ class Files:
                 # Mondo's list has it, and its directory was changed since, by the ctime.
                 # systemd-tmpfiles sets the time back when it cleans up: seen on zorin18.
                 return "removed on the source after Mondo read it, by what set the time of the directory back, as systemd-tmpfiles does", OPTIONS
-        elif self.under(p, ("dev",)) and kind.split(" ")[0] in ("mode", "mtime", "atime", "owner", "selinux"):
+        elif self.under(p, ("dev",)) and kind.split(" ")[0] in ("mode", "mtime", "atime", "owner", "selinux") or listed and self.node(kind, p):
             return "the node of the running system, not the one below devtmpfs", f"{UNPACK}, Two more systems"
         elif kind.startswith("atime"):
             return "atime, which Mondo doesn't record", f"{UNPACK}, Results"
@@ -682,9 +819,74 @@ def sets(d, testvm):
     """The sets whose headers as_read() will ask for."""
     f = Files(d, testvm)
     diff = f.fsmeta.differences(f.a, f.b)
-    print(*sorted({f.one_set(p) for kind in ("mode", "owner", "acl") for p in diff.get(kind, ())
-                   if p in f.changed and f.a[p]["type"] == "file" and f.one_set(p) is not None and not f.archive(p) and not (f.why(kind, p) or (0, 0))[1]}))
+    # (And the set of the one kind of file that a rule reads the contents of.)
+    caches = [p for p in diff.get("extra", ()) if p in (BLKID, BLKID + ".old")]
+    print(*sorted({f.one_set(x) for p in caches for x in (p, "etc/blkid.conf") if f.one_set(x) is not None and not f.archive(x)} | {f.one_set(p) for kind in ("mode", "owner", "acl", "holes gained") for p in diff.get(kind, ())
+                   if (f.star if kind == "holes gained" else p in f.changed) and f.a[p]["type"] == "file" and f.one_set(p) is not None and not f.archive(p) and not (f.why(kind, p) or (0, 0))[1]}))
     return 0
+
+
+# The options of a btrfs that say which files it packs, and how.
+PACKING = "compress", "compress-force", "nodatacow", "nodatasum", "max_inline"
+
+
+def packed_with(f):
+    """[device, PACKING's options there, the source's], for each btrfs that the restore had mounted
+    while the files were unpacked: by findmnt then (restore/mounted), and by what `mount` said in
+    Mondo's log of the same places.  None where that isn't known, or isn't one thing."""
+    name, places = f"{f.d}/restore/mounted", collections.defaultdict(list)
+    text = open(name, errors="surrogateescape").read() if os.path.exists(name) else ""
+    for at_, dev, options in re.findall(r"(?m)(/\S*) +(\S+) +btrfs +(\S+)$", text):
+        places[dev.partition("[")[0]].append((at_.removeprefix("/mnt/bko-target") or "/", options))
+    one = lambda some: next(iter(some)) if len(some) == 1 else None
+    those = lambda some: one({tuple(sorted(x for x in line.split(",") if x.partition("=")[0] in PACKING)) for line in some})
+    return [[dev, those(o for _, o in some), those(o for at_, _ in some for o in f.btrfs_options.get(at_, ()))] for dev, some in sorted(places.items())]
+
+
+def proof(f, lost):
+    """What repack.py's record proves of the LOST files, which btrfs had compressed and hasn't now:
+    (those that it leaves unpacked by itself, why the others aren't proven).  It has to be of this
+    btrfs, by the kernel that restored it, with the settings that the files were written with,
+    and these must be the source's: a restore with a weaker compression has the same loss in its
+    proof.  All files of that size that did come back packed must have got packed there too; and
+    a file counts only by its own line, with its own SHA-256."""
+    if f.proof is None:
+        return [], "nothing proves that btrfs leaves them so by itself"
+    r, now, trees = f.proof, set(f.volumes[1]["packed"]), list(f.volumes[1]["btrfs"].values())
+    text = lambda name: open(f"{f.d}/{name}", errors="surrogateescape").read() if os.path.exists(f"{f.d}/{name}") else ""
+    # By what others wrote: the image's own facts, and findmnt before the files were unpacked.
+    kernel = re.findall(r"(?m)^kernel\t(\S+)$", text("image-facts.tsv"))
+    mounted, packing = f.repack.restored_with(text("restore/mounted")), packed_with(f)
+    most = max((f.b[p]["size"] for p in lost if p in r["files"]), default=0)
+    like = [p for p in now if p in f.a and p in f.b and f.a[p].get("sha256") == f.b[p]["sha256"] and f.b[p]["size"] <= most]
+    of = lambda p: r["files"].get(p) or {}
+    if r["kernel"][:1] != kernel:
+        why = "it was made by another kernel"
+    elif [r["uuid"]] != [x["uuid"] for x in trees]:
+        why = "it is of another btrfs"
+    elif not packing or any(None in x for x in packing):
+        why = "nothing says with which compression the source had its btrfs mounted, or the restore"
+    elif any(restored != source for _, restored, source in packing):
+        why = "the restore had its btrfs mounted with another compression than the source"
+    elif not mounted or any(x != f.repack.options(",".join(r["scratch"]["options"])) for x in mounted):
+        why = "its btrfs was mounted with other options"
+    elif not f.repack.alike(r["made"], r["scratch"]["made"]):
+        why = "its btrfs was made in another way"
+    elif not like or any(of(p).get("packed") is not True or of(p)["sha256"] != f.b[p]["sha256"] for p in like):
+        why = "files that did come back packed didn't get packed there, or weren't tried"
+    else:
+        why = ""
+    if why:
+        return [], f"the proof doesn't count: {why}"
+    # A file with settings of its own was not written with those of the mount.
+    own = f.fsmeta.FS_NOCOMP_FL | 0x4 | 0x800000        # and chattr's c and C
+    by = collections.defaultdict(list)
+    for p in lost:
+        by["" if of(p).get("packed") is False and of(p)["sha256"] == f.b[p]["sha256"] and not (f.b[p].get("flags") or 0) & own and "btrfs.compression" not in f.b[p]["xattrs"]
+           else "not in the proof" if not of(p) else "with other contents in the proof" if of(p)["sha256"] != f.b[p]["sha256"]
+           else "with settings of their own" if of(p).get("packed") is False else "packed when written anew"].append(p)
+    ok = by.pop("", [])
+    return ok, ", ".join(f"{len(some)} {what}" for what, some in by.items())
 
 
 FEW = 3         # see `compression`
@@ -702,7 +904,11 @@ def compression(f, out):
     31,000 did, and never two of over 2 MB.  A fault loses more than a few: with the 4 largest
     of any of these systems it is again more than one byte in fifty.  But of Mondo's big files,
     which are in no set and which `unpack` writes in another way, none may differ: a system has
-    few that were packed, and one is nothing beside the 4 GB of another."""
+    few that were packed, and one is nothing beside the 4 GB of another.
+
+    7.3 doesn't mark a small file that it leaves so.  stick.sh writes the lost ones anew in the
+    rescue system (repack.py), and then one is allowed only by that proof, or by the mark:
+    none of the others may be lost then, however few they are."""
     if not all(f.volumes):
         return
     now = set(f.volumes[1]["packed"])
@@ -717,14 +923,20 @@ def compression(f, out):
     if tried:
         out.append(("named", "files: compression lost", len(tried), f"of {len(before)} that btrfs had compressed: tried after the restore, and no smaller for it, as btrfs's own mark "
                     "on each says [compare/fsmeta.py, FS_NOCOMP_FL]", ", ".join(repr(p)[1:-1] for p in tried[:6])))
-    lost = sorted(set(lost) - set(tried), key=lambda p: (p not in f.big, p))
+    lost, left, why = sorted(set(lost) - set(tried), key=lambda p: (p not in f.big, p)), [], ""
+    if lost and f.strict:
+        left, why = proof(f, lost)
+        lost = sorted(set(lost) - set(left), key=lambda p: (p not in f.big, p))
+    if left:
+        out.append(("named", "files: compression lost", len(left), f"of {len(before)} that btrfs had compressed: written anew onto an empty btrfs, by the same kernel and with the same settings, "
+                    "each of them stayed unpacked too [mondo/repack.py]", ", ".join(repr(p)[1:-1] for p in left[:6])))
     if lost:
         sizes = lambda some: sorted(f.a[p]["size"] for p in some)
-        many = lost[0] in f.big or len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
+        many = f.strict or lost[0] in f.big or len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
         out.append(("COMPARE" if many else "named", "files: compression lost", len(lost), f"of {len(before)} that btrfs had compressed" +
-                    ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
+                    (why and f": {why}") + ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
     elif before:
-        out.append(("same", "files", len(before) - len(tried), "compressed by btrfs", ""))
+        out.append(("same", "files", len(before) - len(tried) - len(left), "compressed by btrfs", ""))
 
 
 def beneath(src, dst, out):
@@ -930,7 +1142,7 @@ def volumes(layout, both, f):
                 off.append(f"subvolume {p}: " + ("the layout has it, and it isn't there" if p in L else "it is there, and the layout doesn't have it"))
             elif p not in L:
                 n = f.lost[disks[0][0], p]
-                what = f"subvolume {p}{', a snapshot,' if S[p]['snapshot'] else ''} is lost" + (f", and {n} files in it" if n else "")
+                what = f"subvolume {p}{', a snapshot,' if S[p]['snapshot'] else ''} is lost" + (f", and {n} files in it" if n else "") + (", though Mondo's log lists it" if p in f.log_lists else "")
                 differ.append(((i, f"{base}/subvolumes", "lost", p, [hand[p], p] if p in hand else [p] if p in known else []), what))
             elif p not in S:
                 differ.append(((i, f"{base}/subvolumes/{order[p]}", "more", p, []), f"subvolume {p}, which the source doesn't have"))
@@ -1138,46 +1350,12 @@ def package_db(f, src):
     return name if any(p in f.a for p in places) else None
 
 
-def dumps(d, testvm, f, out):
-    layout = json.load(open(f"{d}/layout.json"))
-    if layout["storage"].get("swaps"):
-        layout["storage"]["swaps"] = on_disk(layout["storage"]["swaps"])
-    left_out = {n["text"].split(":")[0]: n["text"] for n in layout["mondo"]["notes"] if n["code"] == "disk_left_out"}
-    both = []
-    for w, whose in ("src", "the source"), ("dst", "the restored system"):
-        dump, theirs = same_place(json.load(open(f"{d}/{w}-dump.json")), left_out if w == "src" else ())
-        both.append(dump)
-        if theirs:
-            out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
-    src, dst = both
-    if "package_db" in layout["boot"] and not any("package_db" in v["boot"] for v in both):
-        # (With a dump that has it, `held` finds another one, or one that is lost.)
-        has, want = layout["boot"].pop("package_db"), package_db(f, src)
-        if has == want is not None and "packages" not in layout["boot"]:
-            out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]", f"boot.package_db: {has}"))
-        else:
-            out.append(("SILENT", "machine", 1, "whose list of packages it has isn't what the source's own files say, or there is a list, and the dumps don't say whose",
-                        f"boot.package_db: {json.dumps(has)} and not {json.dumps(want) if want else 'there'}" + (", beside a list of packages" if "packages" in layout["boot"] else "")))
+def subvolume_rows(found, layout, both, f, answered, out):
+    """The rows of what `volumes` FOUND, and of GRUB's own block in each btrfs.  ANSWERED are the
+    open points that name all that was mounted by hand.  Returns the numbers of the open points
+    that were wrong, and of those that can't be judged."""
+    subs_off, differ, odd, alike = found
     points, wrong, unjudged = layout["mondo"]["open"], set(), set()
-    answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
-    subs_off, differ, odd, alike = volumes(layout, both, f)
-    if f.by_hand:
-        # `load` can mount it for the restore, so that its files go where they were; the
-        # restored system doesn't, as its fstab hasn't got it.
-        there = lambda m: m.get("target") or m.get("path")
-        bad = sorted({f"{there(m)}: {(m.get('root') or m.get('subvol') or 'nothing').strip('/')} and not {f.by_hand[there(m)]}"
-                      for k in ("mounts", "backup_sources") for m in layout["storage"].get(k) or []
-                      if there(m) in f.by_hand and (m.get("root") or m.get("subvol") or "").strip("/") != f.by_hand[there(m)]})
-        if bad:
-            out.append(("SILENT", "machine", len(bad), "the layout mounts another subvolume for the restore than was mounted by hand", "; ".join(bad)))
-        for _, p in places(src["storage"]):
-            if p.get("mounted_at"):
-                p["mounted_at"] = [x for x in p["mounted_at"] if x not in f.by_hand]
-        for v in src, layout:
-            for k in "mounts", "backup_sources":
-                if v["storage"].get(k):
-                    v["storage"][k] = [m for m in v["storage"][k] if there(m) not in f.by_hand]
-        out.append((SETUP, "machine", len(f.by_hand), "mounted by hand on the source during the backup, and not by its fstab", ", ".join(f.by_hand)))
     if odd:
         out.append((HARNESS, "machine", len(odd), "the dump and what volumes.py read of the disks don't have the same subvolumes", "; ".join(odd)))
     if subs_off:
@@ -1210,6 +1388,50 @@ def dumps(d, testvm, f, out):
             out.append(("guessed wrong", "machine", len(some), f"open point {points[i]['code']}: {points[i]['what']}", "; ".join(some)))
     if alike:
         out.append(("same", "machine", alike, "subvolumes: path, number, read-only or not, a snapshot or not", ""))
+    return wrong, unjudged
+
+
+def dumps(d, testvm, f, out):
+    layout = json.load(open(f"{d}/layout.json"))
+    if layout["storage"].get("swaps"):
+        layout["storage"]["swaps"] = on_disk(layout["storage"]["swaps"])
+    left_out = {n["text"].split(":")[0]: n["text"] for n in layout["mondo"]["notes"] if n["code"] == "disk_left_out"}
+    both = []
+    for w, whose in ("src", "the source"), ("dst", "the restored system"):
+        dump, theirs = same_place(json.load(open(f"{d}/{w}-dump.json")), left_out if w == "src" else ())
+        both.append(dump)
+        if theirs:
+            out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
+    src, dst = both
+    if "package_db" in layout["boot"] and not any("package_db" in v["boot"] for v in both):
+        # (With a dump that has it, `held` finds another one, or one that is lost.)
+        has, want = layout["boot"].pop("package_db"), package_db(f, src)
+        if has == want is not None and "packages" not in layout["boot"]:
+            out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]", f"boot.package_db: {has}"))
+        else:
+            out.append(("SILENT", "machine", 1, "whose list of packages it has isn't what the source's own files say, or there is a list, and the dumps don't say whose",
+                        f"boot.package_db: {json.dumps(has)} and not {json.dumps(want) if want else 'there'}" + (", beside a list of packages" if "packages" in layout["boot"] else "")))
+    points = layout["mondo"]["open"]
+    answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
+    subs = volumes(layout, both, f)
+    if f.by_hand:
+        # `load` can mount it for the restore, so that its files go where they were; the
+        # restored system doesn't, as its fstab hasn't got it.
+        there = lambda m: m.get("target") or m.get("path")
+        bad = sorted({f"{there(m)}: {(m.get('root') or m.get('subvol') or 'nothing').strip('/')} and not {f.by_hand[there(m)]}"
+                      for k in ("mounts", "backup_sources") for m in layout["storage"].get(k) or []
+                      if there(m) in f.by_hand and (m.get("root") or m.get("subvol") or "").strip("/") != f.by_hand[there(m)]})
+        if bad:
+            out.append(("SILENT", "machine", len(bad), "the layout mounts another subvolume for the restore than was mounted by hand", "; ".join(bad)))
+        for _, p in places(src["storage"]):
+            if p.get("mounted_at"):
+                p["mounted_at"] = [x for x in p["mounted_at"] if x not in f.by_hand]
+        for v in src, layout:
+            for k in "mounts", "backup_sources":
+                if v["storage"].get(k):
+                    v["storage"][k] = [m for m in v["storage"][k] if there(m) not in f.by_hand]
+        out.append((SETUP, "machine", len(f.by_hand), "mounted by hand on the source during the backup, and not by its fstab", ", ".join(f.by_hand)))
+    wrong, unjudged = subvolume_rows(subs, layout, both, f, answered, out)
     for w, dump in zip(("src", "dst"), both):
         json.dump(dump, open(f"{d}/{w}-dump-compared.json", "w"))
     # With larger target disks (cell.sh's `fit`) it works out what may have grown.
@@ -1335,7 +1557,12 @@ def dumps(d, testvm, f, out):
 # the document that names it.  All else that it says is COMPARE.
 SAYS = [
     (r"part of a name with a newline in it, which Mondo can't back up", lambda f, p, m: f.half(p), OPTIONS),
+    # (Of a socket these aren't right: it was neither.  bko-mondo said it of one until 2026-12-27,
+    # and had a second line for it, about its attributes.)
     (r"it is listed, and isn't in the set: gone or unreadable at the time", lambda f, p, m: f.half(p) or f.gone(p), OPTIONS),
+    (r"it is listed, and isn't in the set: it was gone or unreadable when Mondo came to it, or it is a socket, which star can't store",
+     lambda f, p, m: f.star and p not in f.sockets and (f.half(p) or f.gone(p)), OPTIONS),
+    (r"it is a socket, which star can't store\.  The program that uses it normally makes a new one when it starts", lambda f, p, m: f.refused(p), f"{UNPACK}, star sets"),
     # (Of a mounted snap's file the source's record has nothing: a snap is one file there.)
     (r"a hard link: \d+ of its (\d+) names are together in the backup, the others are separate files or weren't backed up",
      lambda f, p, m: len(f.a.get(p, {}).get("links") or ()) == int(m[1]) or p not in f.a and any(p.startswith(x + "/") for x in f.snaps), f"{UNPACK}, Hard links"),
@@ -1345,6 +1572,8 @@ SAYS = [
     (r"it has a swap signature, so it was written without holes", lambda f, p, m: p in f.swaps, f"{UNPACK}, Holes"),
     (r"security\.selinux: Not supported \(os error 95\)", lambda f, p, m: f.on_fat(p), f"{UNPACK}, FAT"),
     (r"a device that was gone when Mondo came to it", lambda f, p, m: p.startswith("dev/") and p not in f.b, f"{UNPACK}, Results"),
+    (r"a device that was gone when Mondo came to it, or a socket, which star can't store",
+     lambda f, p, m: f.star and p.startswith("dev/") and p not in f.b and p not in f.sockets, f"{UNPACK}, Results"),
     (r"the set is whole; the \d+ bytes after its end aren't part of it and weren't used .*", lambda f, p, m: f.star, f"{UNPACK}, Sets that star wrote twice"),
     (r"the backup has no checksum for .*: damage there can't be seen", lambda f, p, m: True, f"{UNPACK}, Damage"),
 ]
@@ -1478,7 +1707,7 @@ def said(d, f, guest, earlier, out):
     items, bad = check["incomplete"], []
     for i in items["items"]:
         p = i["path"].lstrip("/")
-        if i["code"] == "newline_name" and f.half(p) or i["code"] == "not_in_set" and (f.half(p) or f.gone(p)):
+        if i["code"] == "newline_name" and f.half(p) or i["code"] == "not_in_set" and (f.half(p) or f.gone(p) or f.refused(p)):
             out.append(("named", "check", 1, f"{i['code']} [{OPTIONS}]", f"{i['path']}: {i['text'][:200]}"))
         else:
             bad.append(i)

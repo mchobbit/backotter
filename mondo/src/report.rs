@@ -85,6 +85,9 @@ pub enum Code {
     Records,
     /// What the backup holds without a checksum: damage there can't be seen.
     NoChecksum,
+    /// The backup has the files of the EFI system partition twice, and this is the
+    /// second copy.
+    EspTwice,
     /// The files may not fit into the target: too close to say.  Only of a dry run,
     /// for after a real one it is known.
     LittleRoom,
@@ -125,6 +128,7 @@ impl Code {
             Self::OwnerNameDiffers => "owner_name_differs",
             Self::Records => "records",
             Self::NoChecksum => "no_checksum",
+            Self::EspTwice => "esp_twice",
             Self::LittleRoom => "little_room",
         }
     }

@@ -928,8 +928,8 @@ small, origin missing, btrfs root, 4.2), `qubes_inactive_lvs`,
 `raw_images_in_the_plan`, `unread_lvs_are_coded`, `qubes_boot_refusals`
 (BIOS, shim, no `boot.xen`, no `20_linux_xen`, a wrong `rd.luks.uuid=`) and
 `qubes_nvram_entry`.
-Not tested: the `file-reflink` and missing-pool refusals. No corpus dump
-yet (F7).
+Not tested: the `file-reflink` and missing-pool refusals. The corpus has
+qubes43's dump and golden plan since 2026-12-27 (F7).
 
 ### The rigs
 
@@ -976,26 +976,59 @@ yet (F7).
 | `--fit-largest` "may grow `vm-pool`" | the largest pool by data, whichever it is |
 | A 50-LV scenario | 26 in vm-pool, as Q1 found |
 
-### Unsettled until F6
+### What F6 found (2026-12-27)
 
-- Whether a chrooted dump sees only the Qubes disk: `QUBES_DUMP` passes
-  `--only-disk vdb` since 2026-12-02 (before that the rescuer's own disk
-  would have been in the layout too, as a used source disk that nothing
-  maps, which load refuses). Not seen on a run.
-- Whether dom0's LVM (its devices file) lists the VG in that chroot.
-- Whether pool use, metadata included, comes back within 5 %, and whether
-  `boot.xen.entries` and the check's `lvm` line are equal after a restore.
+HoltTest1 `qubes43` passed three times on Chopin, on /bkoscratch
+(`HT_RAM=0`), with a bko-holt built from this tree (`HT_HOLT_BIN`):
+
+| Run | Result | Disk peak | Memory peak (anon) | Time | Written |
+|---|---|---|---|---|---|
+| `qf7a` | PASS | 33.9 GiB | 10.0 GiB | 2639 s | 59.1 GB |
+| `qf7b` | PASS | 34.4 GiB | 10.1 GiB | 2543 s | 59.7 GB |
+| `qf7c` | PASS | 34.1 GiB | 10.1 GiB | 2578 s | 59.4 GB |
+
+In `qf7c`, 23 raw volumes (28 GiB sparse) made a 6.4 GiB repository; fsmeta
+had 0 differences (13 paths are the boot stage's), the dumps 0, `judge.py
+qubes` 0, and the restored boot's 15 checks passed and equal the source's.
+Not run on Cinqcent or Clementi yet.
+
+**The SELinux labels.** dom0 has a policy, a kernel without SELinux, and
+labels on /boot and its lost+found alone. What the source had in /boot or
+/etc/kernel without a label ends without one, also where the boot stage made
+the file again (user, 2026-12-27): layload.md, the boot stage's item 7.
+
+### What was unsettled until F6
+
+Answered by `qf7c`:
+
+- A chrooted dump sees the Qubes disk alone: the dump's `storage.disks` is
+  `vdb` (`QUBES_DUMP` passes `--only-disk vdb` since 2026-12-02).
+- dom0's LVM lists the VG in that chroot: the pools, the thin volumes and
+  their origins are all in the dump.
+- Pool use comes back within the judge's limits (no more than 5 % above the
+  source's, sharing no more than 5 % below; less use is fine). root-pool's
+  data went from 5,915,017,216 to 5,907,742,720 bytes, vm-pool's from
+  12,702,515,200 to 12,086,083,584 (4.9 % less); their metadata went down by
+  2.4 % and 5.4 %.
+- `boot.xen`, its entries included, and the check's `lvm` line are equal
+  after a restore.
+- The listing of the raw images, their sidecars and the group's
+  `vgcfgrestore` and `lvcreate` ran against a real repository and group.
+
+Still open:
+
+- The chrooted dump lists the harness's own share, `/mnt` (9p, on no
+  device), in `storage.backup_sources`, because `QUBES_DUMP` binds it there.
+  The backup doesn't take it and load mounts nothing for it; golden_plans.rs
+  passes over a VM host's share that fstab doesn't name.
 - A snapshot of a *mounted* origin (none on Qubes; possible elsewhere): its
   whole image is compared with a filesystem restored file by file, so
   little is shared, and the fit check, which counts the source's use,
   doesn't allow for that.
 - `qubes_entry` is not run by HoltTest1 (`--no-nvram`); `qubes_nvram_entry`
   tests its commands.
-- The listing of the raw images, the sidecars and `lvchange
-  --setautoactivation n` in load have run in scenarios only, against no real
-  repository or restored group (the LVM behaviour itself was tried on a farm
-  host, and the listings' form on small repositories with rustic-bko
-  0.12.0+backotter.4 and 0.11.4+backotter.3 and restic-bko 0.19.1).
+- `lvchange --setautoactivation n` in load has run in scenarios only: no
+  volume of qubes43 needs it (its plan has none).
 
 ## Finishing plan (2026-12-01)
 
@@ -1062,6 +1095,24 @@ refuses what stayed unread, `--accept-empty VG/LV` overriding; chosen by the
 user 2026-12-02; dump's half checked on real LVM, a loop VG on Cage, never run
 against a guest). F6 needs a bko-holt built from
 this tree.
+
+**Status 2026-12-27:** F5 done: SticTest2 and GuestTest2 `qubes43` have PASS
+rows on Chopin. F6 done on Chopin ("What F6 found", above); its second run on
+Cinqcent isn't done. F7 done: `holt/tests/corpus/qubes43` from `qf7c`, its
+golden plan, and `ram-sizes.tsv` measured (D 39, M 12). F3 and F8: qubes43 is a
+HoltTest2 source (kind `offline`, family Obscure), in `holttest1all.batch`.
+It is in no image panel (ImgTest2). F8's first `t2 batch` with it hasn't run.
+
+**First HoltTest2 run: PASS (2026-12-27).** `t2h-20261227T1504-d969` on
+Chopin, base 236cd4d57, bko-holt code `0497ad5e53fa`, started with
+`T2_UNHOLD=qubes43`: `gate:holt` PASS (ledger row
+`chopin-20261227T154403Z-2f91a3b1`) and `holt:qubes43` PASS (row
+`chopin-20261227T162708Z-7f0465e7`), 42.9 guest-minutes, 58.60 GB written.
+`testvm/test2/holds.json` held qubes43 until then; its line is out, so
+HoltTest2, SticTest2 and GuestTest2 run it without `T2_UNHOLD`. The user
+approved the changed restore output for `main` the same day: what the source
+had in /boot and /etc/kernel without an SELinux label stays without one
+("What F6 found", above).
 
 F1-F4 and F9 need no long runs and can go now; F5-F8 are the test pass
 you said you'd run, in that order (F7 needs F6's dumps). BackShot1 stays

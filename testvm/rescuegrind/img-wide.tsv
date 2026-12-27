@@ -103,6 +103,7 @@ linux	void-musl	wide	linux	ht1.sh (HT_VARIANT=img)
 linux	void-zbm	wide	linux	ht1.sh (HT_VARIANT=img)
 linux	void-zbm-enc	wide	linux	ht1.sh (HT_VARIANT=img)
 linux	zorin18	wide	linux	ht1.sh (HT_VARIANT=img)
+linux	qubes43	out	offline	kind offline (ht1-offline.sh) has no +img (holt/spec.json kinds.offline.variants_run): the source is read off its disks by the Linux rescuer VM, not rescued by an image
 linux	redox	out	offline	kind offline (ht1-offline.sh) has no +img (holt/spec.json kinds.offline.variants_run): the source is read off its disks by the Linux rescuer VM, not rescued by an image
 linux	sculpt2610	out	offline	kind offline (ht1-offline.sh) has no +img (holt/spec.json kinds.offline.variants_run): the source is read off its disks by the Linux rescuer VM, not rescued by an image
 freebsd	freebsd14	panel	bsd	ht1-bsd.sh: ImgTest2's panel (classes.json holt.img_panel.freebsd)

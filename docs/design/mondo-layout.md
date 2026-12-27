@@ -809,7 +809,7 @@ five of them lost it: `debian13-4kn`, `devuan6`, `kali` with either kernel, and
 the file system gets a feature that the installed GRUB and kernel can read.  Only the
 GRUB of another, older system on the same machine couldn't.
 `orphan_file` is as `mke2fs.conf` has it, and a wrong one does no harm with a kernel of
-5.15 or later.  It would change what is made on Debian's family, so it needs a comparison
+5.15 or later (its size is `bko-holt load`'s to choose: layload.md, "Feature sets").  It would change what is made on Debian's family, so it needs a comparison
 and the user's approval.
 
 **Too small.**  What can't be made on its device is `fs_small`: ext on under
@@ -1120,7 +1120,9 @@ that was empty, or left out of the backup, isn't mentioned.
   them: that isn't harmless.  But the snap of Firefox has such a mount on
   every Ubuntu, with a few dictionaries in it.  So it is `not_mounted` only from
   1000 names below that place on, or with one big file there (virtual machines
-  are ten files and 500 GiB); with less it is a note, `mounted_twice`.  `df`
+  are ten files and 500 GiB); with less it is a note, `mounted_twice`.  A second
+  copy of the whole EFI system partition has a note of its own, `esp_twice` (mondo-unpack.md,
+  "The ESP twice"); a directory of it that is bound somewhere is `mounted_twice`.  `df`
   doesn't list bind mounts: without `mount result:` fstab's lines are taken to
   have been mounted.
 
@@ -2731,7 +2733,8 @@ For the user:
      anew.
 
 For later: LUKS, md, thin volumes and a btrfs on several devices; a file system on a whole disk;
-systemd-boot; 3.3's log and records, of which there is no backup yet; Mondo's
+systemd-boot; what only 3.3's log and records have (its list of the subvolumes; one backup by it
+was restored without: mondo-testing.md, "Older systems and Mondo 3.3"); Mondo's
 own `-x` images.
 
 Not proven: btrfs, F2FS and NILFS2 in any other place than the six restores had them ("How

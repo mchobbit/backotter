@@ -23,6 +23,9 @@ use std::rc::Rc;
 /// doesn't fit is reported, each path.
 pub const LATER_MAX: usize = 512 << 20;
 
+/// The most that `Later::missing` takes beside that, over a hundred thousand paths.
+const MISSING_MAX: usize = 16 << 20;
+
 #[derive(Debug, Default)]
 pub struct Later {
     /// A directory's atime and mtime.
@@ -32,10 +35,13 @@ pub struct Later {
     /// Paths that came more than once: the set the last one is from, `None`
     /// for the big files.
     replaced: BTreeMap<RelPath, Option<u32>>,
+    /// Paths that a set should have had and hasn't, which is on the report.
+    missing: BTreeSet<RelPath>,
     /// The files' names, and star's ACLs.
     links: Links,
-    /// Of all but `links`.
+    /// Of all but `links` and `missing`.
     cost: usize,
+    missing_cost: usize,
 }
 
 impl Later {
@@ -87,6 +93,16 @@ impl Later {
             self.replaced.insert(path.clone(), set);
         }
         fits
+    }
+
+    /// PATH is on the report as one that wasn't in its set.  What doesn't fit
+    /// goes unnoted: then its attributes get a line of their own.  It takes no
+    /// room from what is restored.
+    pub fn missing(&mut self, path: RelPath) {
+        let cost = self.missing_cost + path.bytes().len() + 96;
+        if cost <= MISSING_MAX && self.missing.insert(path) {
+            self.missing_cost = cost;
+        }
     }
 
     /// Whether PATH in SET's lists is an object a later one replaced.
@@ -216,10 +232,12 @@ struct Found<'p> {
     is: Metadata,
 }
 
-/// `None`: it isn't there, which is on the report unless ASIDE.
+/// `None`: it isn't there, which is on the report unless ASIDE.  For a path that
+/// LATER knows as missing one line is enough, and the report has it already.
 fn find<'p>(
     target: &mut Target,
     path: &'p RelPath,
+    later: &Later,
     aside: bool,
     report: &mut Report,
 ) -> Result<Option<Found<'p>>, Stopped> {
@@ -231,7 +249,8 @@ fn find<'p>(
         Ok(f) => Ok(Some(f)),
         Err(e) => {
             let e = unless_fatal(target, path, "looking at it", e)?;
-            if aside {
+            let known = e.kind() == io::ErrorKind::NotFound && later.missing.contains(path);
+            if aside || known {
                 return Ok(None);
             }
             let text = format!("the backup has attributes for it, but it wasn't restored: {e}");
@@ -264,7 +283,7 @@ fn xattr_block(
     if later.is_gone(&path, report.set) {
         return Ok(());
     }
-    let Some(at) = find(target, &path, b.attrs.is_empty(), report)? else {
+    let Some(at) = find(target, &path, later, b.attrs.is_empty(), report)? else {
         return Ok(());
     };
     cut_names(target, &path, &at, b, report)?;
@@ -424,7 +443,7 @@ fn acl_block(
     // The list has nearly every file: one with nothing but its mode and
     // owner loses nothing here when it isn't there.
     let nothing = acl::is_minimal(&b.access) && b.default.is_empty();
-    let Some(at) = find(target, &path, nothing, report)? else {
+    let Some(at) = find(target, &path, later, nothing, report)? else {
         return Ok(());
     };
     for (what, name, listed, is) in [
@@ -525,7 +544,7 @@ pub fn finish(
             continue;
         };
         let before = report.incomplete_list().items().len();
-        let Some(at) = find(target, path, false, report)? else {
+        let Some(at) = find(target, path, later, false, report)? else {
             continue;
         };
         for (attr, value) in &acls.values {
@@ -650,6 +669,27 @@ mod tests {
         assert_eq!((l.dirs.len(), l.links.waiting().count()), (1, 0));
         // The same directory again takes no more.
         assert!(l.dir(p(b"a"), Time::default(), Time::default()));
+    }
+
+    /// Millions of paths that a damaged set hasn't leave the room for the rest.
+    #[test]
+    fn missing_paths_take_no_room_from_what_is_restored() {
+        let mut l = Later::default();
+        l.missing(rel("a"));
+        l.missing(rel("a"));
+        assert_eq!((l.missing_cost, l.room()), (97, LATER_MAX));
+        l.missing_cost = MISSING_MAX - 100;
+        l.missing(rel("much/too/long"));
+        l.missing(rel("b"));
+        l.missing(rel("c"));
+        assert_eq!(l.missing, [rel("a"), rel("b")].into());
+        assert_eq!(l.room(), LATER_MAX);
+        // Those that fit no more take nothing from the others, nor the other way round.
+        assert!(l.dir(rel("d"), Time::default(), Time::default()));
+        l.missing_cost = 0;
+        l.fill_up();
+        l.missing(rel("c"));
+        assert!(l.missing.contains(&rel("c")));
     }
 
     fn codes(r: &Report) -> (Vec<Code>, Vec<Code>) {
@@ -868,6 +908,24 @@ mod tests {
         let want = [Code::Xattr, Code::NoSuchPath, Code::BadName, Code::Xattr];
         assert_eq!(codes(&r), (want.to_vec(), vec![Code::DeviceGone]));
         assert_eq!(r.counts.xattrs, 2);
+
+        // What the report has as missing from its set has its line already.
+        let mut later = Later::default();
+        later.missing(rel("gone"));
+        later.missing(rel("dev/gone"));
+        let x = |n: &str| XattrBlock {
+            path: n.into(),
+            attrs: vec![(b"user.x".to_vec(), b"1".to_vec())],
+        };
+        for (n, more) in [("gone", 0), ("dev/gone", 0), ("gone2", 1), ("f/gone", 1)] {
+            let before = codes(&r).0.len();
+            later.missing(rel("f"));
+            xattr_block(&mut target, &x(n), &later, &mut r).unwrap();
+            assert_eq!((codes(&r).0.len() - before, codes(&r).1.len()), (more, 1));
+        }
+        // One that is there all the same, from another set, gets them.
+        xattr_block(&mut target, &x("f"), &later, &mut r).unwrap();
+        assert_eq!(get(b"user.x").as_deref(), Some(&b"1"[..]));
     }
 
     #[test]

@@ -139,7 +139,8 @@
 #                                 in place of NAME: a new backup first (phase1
 #                                 --detach), which the rounds restore.  --hold:
 #                                 hold on before each verify; --load-wipes: to
-#                                 plan and phase2
+#                                 plan and phase2.  After each verify, passed or
+#                                 failed, it does save-run
 #
 # ZimaOS, offline only (README.md, "ZimaOS"; bs1-zimaos):
 #
@@ -787,10 +788,14 @@ save_run() {
     part=
     echo "backshot1: $run's record (its repository's password, layout, baseline, log) saved in $SAVED/$run" >&2
 }
-# keep_run RUN [QUIET]: save_run after a phase 1 that passed, or before a
-# restore: the backup stands whatever comes of the copy.
+# keep_run RUN [QUIET]: save_run after a phase 1 that passed, or before or
+# after a restore: the backup stands whatever comes of the copy.
 keep_run() {
     ! ( save_run "$@" ) || return 0
+    if [[ -e $SAVED/${1:-RUN} ]]; then
+        echo "backshot1: WARNING: $1's record is saved here, but not what the drive has now (above): what its restores' strict comparison found (strict.txt) may be on the stick ALONE.  Do: backshot1 save-run $1" >&2
+        return 0
+    fi
     cat >&2 <<EOF
 backshot1: ********************************************************************
 backshot1: WARNING: the backup is good, but its record isn't saved here (above).
@@ -2509,10 +2514,16 @@ EOF
             esac
             echo "--- round $i: $step"
             claim_still "$step" "round $i's $step"
-            "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || die "round $i of $count failed at $step"
+            rc=0
+            "$0" "$step" ${args[@]+"${args[@]}"} </dev/null || rc=$?
+            if [[ $step == verify ]]; then
+                find_host    # the system restored may have another of HOSTS' names
+                # Its strict.txt, which only the drive has, above all if verify failed.
+                keep_run "$run" quiet
+            fi
+            [[ $rc -eq 0 ]] || die "round $i of $count failed at $step"
         done
         echo "=== round $i of $count: PASS in $(( ($(date +%s) - start) / 60 )) min"
-        find_host    # the system restored may have another of HOSTS' names
         # The restore's boot stage deletes an entry for the same partition and
         # loader before it makes the source's again, so the count should hold
         # steady; this is a safety net, should copies pile up anyway, to stop

@@ -202,23 +202,36 @@ def enc(v):  # "3/16" -> all, none, some, or ?
 COMPRESSED = ["compress-zstd", "compress-lzo", "compress-zlib", "compress-zstd-level", "compress-dir/inherited",
               "compress-flag", "compress-immutable"]
 PLAIN = ["nocompress", "nocow", "nocow-dir/inherited"]
-bad, lim = [], []
+bad = []
 for f in COMPRESSED + PLAIN:
     want = "all" if f in COMPRESSED else "none"
     if enc(sb.get(f, [])) != want: bad.append(f"source: {f} {sb.get(f, ['?'] * 3)[2]} encoded extents, not {want}")
 for d in DIRS:
     db = btr(d)
-    for f in COMPRESSED + PLAIN:
-        e = enc(db.get(f, []))
-        if e == enc(sb.get(f, [])): continue
-        # m (nocompress) is set in the late flag pass (S7), after the data:
-        # on a target mounted compress= the data would go in compressed.
-        (lim if f == "nocompress" and e != "?" else bad).append(f"{NAMES[d]}: {f} {db.get(f, ['?'] * 3)[2]}")
-line("FAIL" if bad else ("LIMIT" if lim else "PASS"), "data stored compressed as the source's (FIEMAP encoded extents) on targets mounted as the guest's",
+    for f in PLAIN:
+        if enc(db.get(f, [])) != "none": bad.append(f"{NAMES[d]}: {f} {db.get(f, ['?'] * 3)[2]}")
+line("FAIL" if bad else "PASS", "the source's compressed files are compressed, and its m and C files are stored uncompressed everywhere (FIEMAP encoded extents)",
      "; ".join(bad)[:900] if bad else
-     (f"the {len(COMPRESSED)} compressed files compressed and nocow ones not in 4 directions; but nocompress (m) restored compressed: "
-      f"{'; '.join(lim)[:400]}: the late flag pass (S7, both BACKOTTER.md) sets m after the data is written; its contents and its flag m are the source's" if lim else
-      f"{len(COMPRESSED)} files compressed ({', '.join(f + ' ' + sb[f][2] for f in COMPRESSED[:3] if f in sb)}...), {len(PLAIN)} not (m, C), in the source and in 4 directions"))
+     f"{len(COMPRESSED)} files compressed in the source ({', '.join(f + ' ' + sb[f][2] for f in COMPRESSED[:3] if f in sb)}...); {len(PLAIN)} not (m, C), in the source and in 4 directions")
+# The same files, restored: a LIMIT (the user, 2026-12-27) where one comes
+# back uncompressed, on a target mounted without compress= as the guest's.
+# Both tools write the data first and set c and btrfs.compression after it.
+# Only how the data is stored is judged here: contents, flags and property
+# have rows of their own above, which FAIL as ever.  A file compressed in
+# part, one with no record, and one left uncompressed on a compress= mount
+# are FAILs.
+bad, lim = [], []
+for d in DIRS:
+    db, opts = btr(d), [m[2] for m in mounts(f"mopts-{d}") if m[1] == "btrfs"]
+    plain = bool(opts) and not any(o.startswith("compress") for os_ in opts for o in os_.split(","))
+    for f in COMPRESSED:
+        e = enc(db.get(f, []))
+        if e != "all": (lim if e == "none" and plain else bad).append(f"{NAMES[d]}: {f} {db.get(f, ['?'] * 3)[2]}")
+line("FAIL" if bad else ("LIMIT" if lim else "PASS"), "files compressed one by one (c, btrfs.compression) are stored compressed again on a target mounted without compress=",
+     "; ".join(bad)[:900] if bad else
+     (f"{len(lim)} of {len(COMPRESSED) * len(DIRS)} restored files are stored uncompressed: both tools write a file's data first and set its flags and btrfs.compression after it; "
+      f"contents, flags and property have rows of their own ({'; '.join(lim)[:300]})" if lim else
+      f"{len(COMPRESSED)} files compressed in 4 directions"))
 # Nested subvolumes: the writable one and snapper's read-only snapshot.
 def subv(n): return dict(l.split(None, 1) for l in rd(n + ".subvols").splitlines() if len(l.split()) == 2)
 ss = subv("src")

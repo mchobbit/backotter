@@ -31,6 +31,10 @@
 # pass through to img-one.sh, and BKO_PLAN_BUILDER_P (P's builder identity in
 # the plan) goes to P's build as BKO_PLAN_BUILDER; RUN defaults to the time,
 # and goes to img-one.sh as BKO_IMG_RUN (the provenance's built.run).
+# A linux image whose bko-holt and bko-mondo (holt-bin/linux) aren't a whole
+# pair of one commit isn't started: img-one.sh would find that out only after
+# it had moved the last set to prev-* (img_inputs.py mondo-pair; said here and
+# in linux.lane.log).
 # BKO_LANES_RAM names the RAM disk (default /mnt/bko-ram: tests).  CMP_RUN names cmp-run.sh
 # (default: the shared ledger's, in /home/m/backotter-work, whatever BKO_WORK
 # says).  A lane that is stopped (TERM, HUP) removes its RAM directory and
@@ -106,6 +110,9 @@ finish() { trap '' TERM INT HUP; clean; exit "$1"; }
 one() {  # P or P@SHA256 (a refresh)
     local p=${1%%@*} d t rc rcf env=() me=$BASHPID rf=() bv lp
     [[ $1 != *@* ]] || rf=(--refresh-from "${1#*@}")
+    if [[ $p == linux ]] && ! python3 -B "$HERE/img_inputs.py" mondo-pair >"$I/$p.lane.log" 2>&1; then
+        echo "img-lanes: linux not started, its last set left as it was: $(tail -n 1 "$I/$p.lane.log")" >&2; return 1
+    fi
     d=$(size "$p") t=$RAM/img-$RUN-$p
     mountpoint -q "$RAM" || { echo "img-lanes: no RAM disk at $RAM" >&2; return 1; }
     # (No -p, and no rm first: another start of this RUN's directory is never this lane's.)

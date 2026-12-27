@@ -1,6 +1,6 @@
 //! Whole-system tests: fake Debian 13 machines, two Chimera Linux (BIOS
-//! GRUB, UEFI systemd-boot), one Fedora Kinoite on ostree and the
-//! Thinkpad's Gentoo (their /sys, /proc, /dev,
+//! GRUB, UEFI systemd-boot), Fedora Kinoite, Bazzite and Aurora
+//! on ostree and the Thinkpad's Gentoo (their /sys, /proc, /dev,
 //! /etc, /run, /boot and /var as a directory tree, the disks as image files
 //! under /dev) laid out the way Debian's installer and `BackOtter`'s test
 //! guests lay real ones out, run through the full report.
@@ -45,6 +45,7 @@ mod kaos;
 mod kdelinux;
 mod kepttable;
 mod linuxlite;
+mod lmde7;
 mod luks_keys;
 mod mageia;
 mod mdwhole;
@@ -1150,6 +1151,9 @@ const DUMPS: &[Dump] = &[
     ("kinoite_ostree", || {
         run(&ostree::kinoite_ostree(), true, ostree::kinoite_runner())
     }),
+    ("kinoite45_ostree", ostree::kinoite45_dump),
+    ("bazzite45_ostree", ostree::bazzite45_dump),
+    ("aurora45_ostree", ostree::aurora45_dump),
     ("gentoo_thinkpad", || {
         run(&gentoo::gentoo_thinkpad(), true, FakeRunner::default())
     }),
@@ -1166,6 +1170,7 @@ const DUMPS: &[Dump] = &[
     }),
     ("tuxedo", tuxedo::tuxedo_dump),
     ("mint27", mint27::mint27_dump),
+    ("lmde7", lmde7::lmde7_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
     ("nitrux", nitrux::nitrux_dump),

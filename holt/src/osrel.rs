@@ -131,12 +131,13 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// initramfs-tools (update-initramfs) but no debconf,
 /// and grub-mkconfig, or systemd-boot with gen-systemd-boot; its tests are
 /// `chimera`, `chimera-uefi` and `chimera-zfs` in `HoltTest1Obscure`, and
-/// `BackShot1` on the Thinkpad (root on ZFS, the ESP as /boot).  Bazzite, and
-/// Fedora's atomic desktops under the Fedora row, are ostree systems
+/// `BackShot1` on the Thinkpad (root on ZFS, the ESP as /boot).  Bazzite, Aurora
+/// and Fedora's atomic desktops under the Fedora row, are ostree systems
 /// (`crate::ostree)`: the initramfs comes with the image and bootupd's GRUB
 /// config is static, so load regenerates nothing there (load/ostree.rs).
 /// Their whole-machine test is `kinoite44`, Bazzite's Kinoite base, in
-/// `HoltTest1F`; `BackShot1` runs Bazzite itself on real hardware.  Gentoo
+/// `HoltTest1F`; `BackShot1` runs Bazzite itself on real hardware (44; no 45
+/// has been restored yet, docs/design/bazzite45-aurora.md).  Gentoo
 /// Linux (`OpenRC` or systemd, Portage) boots the way its owner put it
 /// together: installkernel's install.conf names the initramfs generator,
 /// and only dracut's (or none) is supported, with GRUB and grub-mkconfig;
@@ -219,10 +220,16 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,
     // ID_LIKE="ubuntu debian", VERSION_ID="27"): initramfs-tools, not
     // Ubuntu 26.04's dracut; Ubuntu's GRUB 2.14 through shim, installed by
-    // Mint's live-installer (docs/design/mint27.md).  By the major; not
-    // LMDE (ID=linuxmint too, a Debian base) unless its VERSION_ID is 22 or
-    // 27, which LMDE's numbering (6, 7) doesn't reach.
+    // Mint's live-installer (docs/design/mint27.md).  By the major; LMDE
+    // (ID=linuxmint too) has numbers and a row of its own.
     ("linuxmint", "27", "Linux Mint 27"),
+    // Linux Mint Debian Edition 7 "gigi" (Debian 13 trixie underneath:
+    // ID=linuxmint, ID_LIKE=debian, VERSION_ID="7", NAME="LMDE"): told from
+    // the Ubuntu-based Mints by its number alone (is_lmde).  Boots as
+    // Debian 13 does: initramfs-tools, Debian's GRUB 2.12 through shim in
+    // EFI/debian, update-grub (docs/design/lmde.md).  Not LMDE 6 (Debian
+    // 12), nor an 8 until one is checked.
+    ("linuxmint", "7", "LMDE 7"),
     ("ubuntu", "24", "Ubuntu 24.04"),
     ("ubuntu", "26", "Ubuntu 26.04"),
     ("zorin", "18", "Zorin OS 18"),
@@ -430,10 +437,17 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // rolling), so "*".
     ("mocaccinoos", "*", "MocaccinoOS"),
     // ostree-based, on Fedora's atomic desktops (Kinoite): ID=bazzite,
-    // VERSION_ID the Fedora release.  Silverblue and Kinoite themselves say
-    // fedora 44, so the Fedora row takes them (44 only, check_supported);
-    // ostree is told by its own markers (crate::ostree::detect).
+    // VERSION_ID the Fedora release.  Fedora's own ostree editions
+    // (Silverblue, Kinoite and the rest) say fedora, so the Fedora rows take
+    // them (at FEDORA_ATOMIC's releases only, check_supported); ostree is told by its own markers
+    // (crate::ostree::detect), and bootc's composefs backend, which has
+    // the same os-release, is refused (crate::ostree::composefs_backend).
     ("bazzite", "44", "Bazzite 44"),
+    ("bazzite", "45", "Bazzite 45"),
+    // Built as Bazzite is, by the same project (Universal Blue), but
+    // ID=aurora.  45 only: no one has looked at Aurora 44
+    // (docs/design/bazzite45-aurora.md).
+    ("aurora", "45", "Aurora 45"),
     // Debian sid underneath (ID_LIKE=debian), rolling, but VERSION_ID is
     // its release ("4", Nest): a PikaOS 5 is checked before it's claimed.
     ("pika", "4", "PikaOS 4"),
@@ -601,6 +615,25 @@ pub fn peppermint_codename_ok(id: &str, codename: Option<&str>) -> bool {
     id != "peppermint" || codename.is_some_and(|c| PEPPERMINT_CODENAMES.contains(&c))
 }
 
+/// Whether ID and `VERSION_ID` are Linux Mint Debian Edition's, whatever its
+/// release: Mint's own ID, with LMDE's numbers (7 in 2025, when the
+/// Ubuntu-based Mint was at 22).  Load goes by it, as LMDE has Debian's GRUB
+/// and not Ubuntu's; which release is supported is `SUPPORTED`'s to say.
+/// Under 20 are also the old Ubuntu-based Mints (17 to 19, say), for which
+/// this is wrong: load refuses them before it asks (its layout check).
+pub fn is_lmde(id: &str, version_id: &str) -> bool {
+    let major = version_id.split('.').next().unwrap_or("");
+    id == "linuxmint" && major.parse::<u32>().is_ok_and(|m| m < 20)
+}
+
+/// The releases at which Fedora's ostree editions are supported: any system
+/// with ID=fedora and an `OSTREE_VERSION`, whatever its variant
+/// (docs/design/bazzite.md, decision 2).  Silverblue and Kinoite are the ones
+/// meant, and Kinoite the one looked at; the other atomic desktops, `CoreOS`
+/// and `IoT` pass this check too.  Apart from the Fedora rows: a new one of
+/// those says nothing about the ostree editions.
+pub const FEDORA_ATOMIC: [&str; 2] = ["44", "45"];
+
 /// Whether ID and `VERSION_ID` name a supported system: the same major version
 /// ("22.3" is Mint 22).  Derivatives don't count by their `ID_LIKE`.
 pub fn supported(id: &str, version_id: &str) -> bool {
@@ -680,13 +713,16 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
             os.get("VERSION_CODENAME").unwrap_or("")
         ));
     }
-    // Fedora's atomic desktops (Silverblue, Kinoite: ID=fedora with an
-    // OSTREE_VERSION) are claimed at 44 only, kinoite44's, as Bazzite is by
-    // its own row: the Fedora 45 row is Workstation's.
-    if id == "fedora" && os.get("OSTREE_VERSION").is_some() && ver.split('.').next() != Some("44") {
+    // Fedora's ostree editions (ID=fedora with an OSTREE_VERSION: Silverblue,
+    // Kinoite, and any other) are claimed at FEDORA_ATOMIC's releases only.
+    if id == "fedora"
+        && os.get("OSTREE_VERSION").is_some()
+        && !FEDORA_ATOMIC.contains(&ver.split('.').next().unwrap_or(""))
+    {
         return Err(format!(
-            "this is a Fedora {ver} atomic desktop (ID=fedora, VERSION_ID={ver}, OSTREE_VERSION={}), and bko-holt dump supports Fedora's atomic desktops (Silverblue, Kinoite) at 44 only",
-            os.get("OSTREE_VERSION").unwrap_or("")
+            "this is a Fedora {ver} atomic desktop (ID=fedora, VERSION_ID={ver}, OSTREE_VERSION={}), and bko-holt dump supports Fedora's atomic desktops (Silverblue, Kinoite) at {} only",
+            os.get("OSTREE_VERSION").unwrap_or(""),
+            FEDORA_ATOMIC.join(" and ")
         ));
     }
     // Ultramarine's atomic editions (ostree, ID=ultramarine with an
@@ -828,6 +864,7 @@ pub(crate) mod tests {
         assert!(supported("debian", "13"));
         assert!(supported("linuxmint", "22.2"));
         assert!(supported("linuxmint", "27"));
+        assert!(supported("linuxmint", "7"));
         assert!(supported("ubuntu", "24.04"));
         assert!(supported("ubuntu", "26.04"));
         assert!(supported("zorin", "18"));
@@ -878,6 +915,8 @@ pub(crate) mod tests {
         assert!(supported("gentoo", "2.18"));
         assert!(supported("mocaccinoos", ""));
         assert!(supported("bazzite", "44"));
+        assert!(supported("bazzite", "45"));
+        assert!(supported("aurora", "45"));
         assert!(supported("pika", "4"));
         assert!(supported("anduinos", "2"));
         assert!(supported("kali", "2026.4"));
@@ -968,7 +1007,7 @@ pub(crate) mod tests {
         assert!(
             check_supported(Some(&parse("ID=kdeos\nID_LIKE=kde-linux\nVERSION_ID=1\n"))).is_err()
         );
-        // Linux Mint 22.x; not 21, and not Mint's Debian edition (LMDE).
+        // Linux Mint 22.x; not 21, and not by another ID that says LMDE.
         let mint = parse("ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22.3\"\n");
         assert!(check_supported(Some(&mint)).is_ok());
         assert!(check_supported(Some(&parse("ID=linuxmint\nVERSION_ID=\"21.3\"\n"))).is_err());
@@ -1323,38 +1362,135 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Thinkpad's /usr/lib/os-release (Bazzite 44.20261012), and
-    /// kinoite44's (Fedora Kinoite 44.20261111.0).
+    /// Fedora Kinoite 45's /usr/lib/os-release, as read on 2026-12-26 (docs/design/bazzite45-aurora.md, P1).
+    pub(crate) const KINOITE45: &str = r#"NAME="Fedora Linux"
+VERSION="45.20261226.0 (Kinoite)"
+RELEASE_TYPE=stable
+ID=fedora
+VERSION_ID=45
+VERSION_CODENAME=""
+PRETTY_NAME="Fedora Linux 45.20261226.0 (Kinoite)"
+ANSI_COLOR="0;38;2;60;110;180"
+LOGO=fedora-logo-icon
+CPE_NAME="cpe:/o:fedoraproject:fedora:45"
+DEFAULT_HOSTNAME="fedora"
+HOME_URL="https://kinoite.fedoraproject.org"
+DOCUMENTATION_URL="https://docs.fedoraproject.org/en-US/fedora-kinoite/"
+SUPPORT_URL="https://ask.fedoraproject.org/"
+BUG_REPORT_URL="https://pagure.io/fedora-kde/SIG/issues"
+REDHAT_BUGZILLA_PRODUCT="Fedora"
+REDHAT_BUGZILLA_PRODUCT_VERSION=45
+REDHAT_SUPPORT_PRODUCT="Fedora"
+REDHAT_SUPPORT_PRODUCT_VERSION=45
+SUPPORT_END=2027-12-08
+VARIANT="Kinoite"
+VARIANT_ID=kinoite
+OSTREE_VERSION='45.20261226.0'
+"#;
+
+    /// Bazzite 45's, as read then.
+    pub(crate) const BAZZITE45: &str = r#"NAME="Bazzite"
+VERSION="45.20261221 (Kinoite)"
+RELEASE_TYPE=stable
+ID=bazzite
+ID_LIKE="fedora"
+VERSION_ID=45
+VERSION_CODENAME="Kinoite"
+PRETTY_NAME="Bazzite"
+ANSI_COLOR="0;38;2;138;43;226"
+LOGO=bazzite-logo
+CPE_NAME="cpe:/o:universal-blue:bazzite:45"
+DEFAULT_HOSTNAME="bazzite"
+HOME_URL="https://bazzite.gg"
+DOCUMENTATION_URL="https://docs.bazzite.gg"
+SUPPORT_URL="https://discord.bazzite.gg"
+BUG_REPORT_URL="https://github.com/ublue-os/bazzite/issues/"
+SUPPORT_END=2027-12-08
+VARIANT="KDE"
+VARIANT_ID=bazzite
+OSTREE_VERSION='45.20261221'
+BUILD_ID="Stable (F45.20261221)"
+BOOTLOADER_NAME="Bazzite Stable (F45.20261221)"
+IMAGE_ID="bazzite-45.20261221"
+"#;
+
+    /// Aurora 45's, as read then: the same on ostree and on bootc's composefs
+    /// backend, and with no VARIANT.
+    pub(crate) const AURORA45: &str = r#"NAME="Aurora"
+VERSION="45.20261222.1"
+RELEASE_TYPE=stable
+ID=aurora
+ID_LIKE="fedora"
+VERSION_ID=45
+VERSION_CODENAME="Stargazer"
+PRETTY_NAME="Aurora (Version: 45.20261222.1)"
+ANSI_COLOR="0;38;2;60;110;180"
+LOGO=fedora-logo-icon
+CPE_NAME="cpe:/o:universal-blue:aurora:45"
+DEFAULT_HOSTNAME="aurora"
+HOME_URL="https://getaurora.dev/"
+DOCUMENTATION_URL="https://docs.getaurora.dev"
+SUPPORT_URL="https://github.com/ublue-os/aurora/issues/"
+BUG_REPORT_URL="https://github.com/ublue-os/aurora/issues/"
+SUPPORT_END=2027-12-08
+OSTREE_VERSION='45.20261222.1'
+BUILD_ID="34ca6d5"
+IMAGE_ID="aurora"
+IMAGE_VERSION="45.20261222.1"
+"#;
+
+    /// The Thinkpad's /usr/lib/os-release (Bazzite 44.20261012), kinoite44's
+    /// (Fedora Kinoite 44.20261111.0), and the three of 45.
     #[test]
     fn bazzite_and_kinoite() {
-        let b = parse(
-            "NAME=\"Bazzite\"\nVERSION=\"44.20261012.0 (Kinoite)\"\nID=bazzite\nID_LIKE=\"fedora\"\nVERSION_ID=44\nVARIANT_ID=bazzite\nPRETTY_NAME=\"Bazzite 44 (FROM Fedora Kinoite)\"\nOSTREE_VERSION='44.20261012.0'\n",
-        );
+        let ok = |t: &str| check_supported(Some(&parse(t)));
+        let b44 = "NAME=\"Bazzite\"\nVERSION=\"44.20261012.0 (Kinoite)\"\nID=bazzite\nID_LIKE=\"fedora\"\nVERSION_ID=44\nVARIANT_ID=bazzite\nPRETTY_NAME=\"Bazzite 44 (FROM Fedora Kinoite)\"\nOSTREE_VERSION='44.20261012.0'\n";
+        let b = parse(b44);
         assert_eq!(b.get("ID"), Some("bazzite"));
         assert_eq!(b.get("OSTREE_VERSION"), Some("44.20261012.0"));
-        assert!(check_supported(Some(&b)).is_ok());
-        assert!(supported_names().contains("Bazzite 44"));
+        assert_eq!(ok(b44), Ok(()));
+        assert_eq!(ok(BAZZITE45), Ok(()));
+        assert!(supported_names().contains("Bazzite 44, Bazzite 45, Aurora 45"));
         // Not the next Fedora major until a guest or a run shows it.
+        let as46 = |t: &str| t.replace("VERSION_ID=45", "VERSION_ID=46");
+        let e = ok(&as46(BAZZITE45)).unwrap_err();
         assert!(
-            check_supported(Some(&parse("ID=bazzite\nID_LIKE=fedora\nVERSION_ID=45\n"))).is_err()
+            e.starts_with(
+                "this is Bazzite (ID=bazzite, VERSION_ID=46), and bko-holt dump supports only "
+            ),
+            "{e}"
         );
-        // Bluefin and Aurora aren't Bazzite, and ID_LIKE=fedora doesn't let them in.
+
+        // Aurora by its own ID, at 45 only.
+        let a = parse(AURORA45);
+        assert_eq!(a.get("ID"), Some("aurora"));
+        assert_eq!(a.get("VARIANT_ID"), None);
+        assert_eq!(ok(AURORA45), Ok(()));
+        assert!(ok(&as46(AURORA45)).is_err());
+        assert!(ok(&AURORA45.replace("VERSION_ID=45", "VERSION_ID=44")).is_err());
+        // Bluefin is neither, and ID_LIKE=fedora doesn't let it in.
+        for v in ["44", "45"] {
+            let t = format!("ID=bluefin\nID_LIKE=fedora\nVERSION_ID={v}\n");
+            assert!(ok(&t).is_err(), "{v}");
+        }
+
+        // Fedora's own atomic desktops, by their OSTREE_VERSION.
+        let k44 = "NAME=\"Fedora Linux\"\nVERSION=\"44.20261111.0 (Kinoite)\"\nID=fedora\nVERSION_ID=44\nVARIANT_ID=kinoite\nOSTREE_VERSION='44.20261111.0'\n";
+        assert_eq!(ok(k44), Ok(()));
+        assert_eq!(ok(KINOITE45), Ok(()));
+        let silverblue = KINOITE45
+            .replace("Kinoite", "Silverblue")
+            .replace("kinoite", "silverblue");
+        assert_eq!(ok(&silverblue), Ok(()));
         assert!(
-            check_supported(Some(&parse("ID=bluefin\nID_LIKE=fedora\nVERSION_ID=44\n"))).is_err()
-        );
-        let k = parse(
-            "NAME=\"Fedora Linux\"\nVERSION=\"44.20261111.0 (Kinoite)\"\nID=fedora\nVERSION_ID=44\nVARIANT_ID=kinoite\nOSTREE_VERSION='44.20261111.0'\n",
-        );
-        assert!(check_supported(Some(&k)).is_ok());
-        // Kinoite 45 isn't claimed by Workstation's Fedora 45 row.
-        let k45 = parse(
-            "NAME=\"Fedora Linux\"\nVERSION=\"45.20261118.0 (Kinoite)\"\nID=fedora\nVERSION_ID=45\nVARIANT_ID=kinoite\nOSTREE_VERSION='45.20261118.0'\n",
-        );
-        assert!(
-            check_supported(Some(&k45))
+            ok(&as46(KINOITE45))
                 .unwrap_err()
-                .contains("atomic desktops (Silverblue, Kinoite) at 44 only")
+                .contains("atomic desktops (Silverblue, Kinoite) at 44 and 45 only")
         );
+        // Each of those releases has its Fedora row too.
+        for v in FEDORA_ATOMIC {
+            assert!(supported("fedora", v), "{v}");
+        }
     }
 
     /// The Thinkpad's /etc/os-release, Fedora 45 Workstation (`BackShot1`,
@@ -1443,11 +1579,11 @@ pub(crate) mod tests {
         assert_eq!(o.get("VERSION_CODENAME"), Some("nest"));
         assert_eq!(o.get("DEBIAN_CODENAME"), Some("sid"));
         assert!(check_supported(Some(&o)).is_ok());
-        assert!(supported_names().contains("Bazzite 44, PikaOS 4"));
+        assert!(supported_names().contains("Bazzite 44, Bazzite 45, Aurora 45, PikaOS 4"));
         // Not PikaOS 5 until a guest shows it, nor PikaOS 3 (Ubuntu-based).
         let e = check_supported(Some(&parse(&PIKA.replace("\"4\"", "\"5\"")))).unwrap_err();
         assert!(
-            e.contains("(ID=pika, VERSION_ID=5)") && e.contains("Bazzite 44, PikaOS 4,"),
+            e.contains("(ID=pika, VERSION_ID=5)") && e.contains("Aurora 45, PikaOS 4,"),
             "{e}"
         );
         assert!(check_supported(Some(&parse(&PIKA.replace("\"4\"", "\"3\"")))).is_err());
@@ -1514,9 +1650,9 @@ pub(crate) mod tests {
     pub(crate) const MINT27: &str = "NAME=\"Linux Mint\"\nVERSION=\"27 (Adrien)\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\nPRETTY_NAME=\"Linux Mint 27\"\nVERSION_ID=\"27\"\nHOME_URL=\"https://www.linuxmint.com/\"\nSUPPORT_URL=\"https://forums.linuxmint.com/\"\nBUG_REPORT_URL=\"http://linuxmint-troubleshooting-guide.readthedocs.io/en/latest/\"\nPRIVACY_POLICY_URL=\"https://www.linuxmint.com/\"\nVERSION_CODENAME=adrien\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
 
     /// Linux Mint 27 by its own row, and its point releases by the major;
-    /// not the Mint releases between 22 and 27 nor after it, not LMDE
-    /// (ID=linuxmint too, `VERSION_ID` its own 6 or 7), and not another
-    /// system by its `ID_LIKE`.
+    /// not the Mint releases between 22 and 27 nor after it (LMDE, by the
+    /// same ID, has a row of its own: `lmde7`), and not another system by
+    /// its `ID_LIKE`.
     #[test]
     fn mint27() {
         let o = parse(MINT27);
@@ -1527,8 +1663,8 @@ pub(crate) mod tests {
         assert_eq!(o.get("UBUNTU_CODENAME"), Some("resolute"));
         assert!(check_supported(Some(&o)).is_ok());
         assert!(supported("linuxmint", "27.1"));
-        assert!(supported_names().contains("Debian 13, Linux Mint 22, Linux Mint 27, Ubuntu 24.04"));
-        for v in ["23", "26", "28", "7", "6"] {
+        assert!(supported_names().contains("Linux Mint 22, Linux Mint 27, "));
+        for v in ["21", "23", "26", "28"] {
             let e = check_supported(Some(&parse(
                 &MINT27.replace("VERSION_ID=\"27\"", &format!("VERSION_ID=\"{v}\"")),
             )))
@@ -1538,9 +1674,48 @@ pub(crate) mod tests {
                 "{e}"
             );
         }
-        // LMDE 7's own os-release shape: refused by its VERSION_ID.
-        assert!(check_supported(Some(&parse("PRETTY_NAME=\"LMDE 7 (gigi)\"\nNAME=\"LMDE\"\nVERSION_ID=\"7\"\nVERSION=\"7 (gigi)\"\nVERSION_CODENAME=gigi\nID=linuxmint\nID_LIKE=debian\n"))).is_err());
         assert!(check_supported(Some(&parse("ID=mint-remix\nID_LIKE=\"linuxmint ubuntu debian\"\nVERSION_ID=\"27\"\nUBUNTU_CODENAME=resolute\n"))).is_err());
+    }
+
+    /// LMDE 7's /usr/lib/os-release, as its ISO's squashfs has it
+    /// (docs/design/lmde.md).
+    pub(crate) const LMDE7: &str = "PRETTY_NAME=\"LMDE 7 (gigi)\"\nNAME=\"LMDE\"\nVERSION_ID=\"7\"\nVERSION=\"7 (gigi)\"\nVERSION_CODENAME=gigi\nID=linuxmint\nHOME_URL=\"https://www.linuxmint.com/\"\nSUPPORT_URL=\"https://forums.linuxmint.com/\"\nBUG_REPORT_URL=\"http://linuxmint-troubleshooting-guide.readthedocs.io/en/latest/\"\nPRIVACY_POLICY_URL=\"https://www.linuxmint.com/\"\nID_LIKE=debian\nDEBIAN_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.0\n";
+
+    /// LMDE 7 by its own row, under its own name; not LMDE 6 nor 8, and not
+    /// by its `ID_LIKE` or `DEBIAN_CODENAME`.  LMDE's numbers are told from
+    /// the Ubuntu-based Mint's.
+    #[test]
+    fn lmde7() {
+        let o = parse(LMDE7);
+        assert_eq!(o.get("ID"), Some("linuxmint"));
+        assert_eq!(o.get("ID_LIKE"), Some("debian"));
+        assert_eq!(o.get("VERSION_ID"), Some("7"));
+        assert!(check_supported(Some(&o)).is_ok());
+        assert!(supported("linuxmint", "7.1"));
+        assert!(SUPPORTED.contains(&("linuxmint", "7", "LMDE 7")));
+        for v in ["6", "8", "70"] {
+            let e = check_supported(Some(&parse(
+                &LMDE7
+                    .replace("VERSION_ID=\"7\"", &format!("VERSION_ID=\"{v}\""))
+                    .replace("LMDE 7", &format!("LMDE {v}")),
+            )))
+            .unwrap_err();
+            let (this, rest) = e.split_once("), and ").expect(&e);
+            assert_eq!(this, format!("this is LMDE {v} (gigi) (ID=linuxmint, VERSION_ID={v}"));
+            assert!(rest.contains("LMDE 7, "), "{rest}");
+        }
+        let other = LMDE7.replace("ID=linuxmint", "ID=mint-remix");
+        assert!(check_supported(Some(&parse(&other))).is_err());
+        for (id, v, lmde) in [
+            ("linuxmint", "7", true),
+            ("linuxmint", "6", true),
+            ("linuxmint", "22.3", false),
+            ("linuxmint", "27", false),
+            ("linuxmint", "", false),
+            ("debian", "13", false),
+        ] {
+            assert_eq!(is_lmde(id, v), lmde, "{id} {v}");
+        }
     }
 
     /// TUXEDO OS's /usr/lib/os-release (TUXEDO-OS-202610191505.iso's

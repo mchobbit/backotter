@@ -239,6 +239,12 @@ for dd in dirs:
     for pre in ["restore", "over"]:
         rc = first(f"{pre}-{dd}")
         print(f"{'PASS' if rc == '0' else 'FAIL'} {'restore over existing immutable/append-only' if pre == 'over' else 'restore'} {dd}: exit {rc}" + ("" if rc == "0" else " " + txt(f"{pre}-{dd}.log")[:300]))
+# rpool's utf8only=on (inherited by every dataset of it) refuses names that
+# aren't UTF-8: real.sh says so, and the need is a LIMIT here, not a PASS on
+# nothing (fs_roundtrip's zfs, pools on files, and ext4 have such names).
+if "nonutf8" in res:
+    needs["empty and deep dirs"] = needs.pop("non-UTF-8 names, empty and deep dirs")
+    print("LIMIT real-examples non-UTF-8 names on the root pool: rpool has utf8only=on, which refuses them; covered by fs_roundtrip zfs (pools on files) and ext4")
 for need, keys in needs.items():
     bad = []
     for dd in dirs:

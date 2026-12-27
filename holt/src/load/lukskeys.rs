@@ -42,7 +42,8 @@
 //! initramfs's slot.  The dump tries that file on a device once
 //! (`crate::lukskeys::test_key`): the record and `opens` are one answer.
 
-use super::commands::{Builder, HookKey, restorable_key_file};
+use super::codes::{Note, NoteCode};
+use super::commands::{Builder, HookKey, kept_header_requirements, restorable_key_file};
 use super::shell_quote;
 use crate::json::Value;
 
@@ -95,6 +96,30 @@ pub(crate) enum Untabbed {
     Add(UntabbedKey),
     /// None is, and the plan says why.
     Note(String),
+}
+
+/// A LUKS container assemble makes anew, for `lost_keyslot_notes`.
+#[derive(Debug, Clone)]
+pub(crate) struct MadeAnew {
+    /// Its source name (dm-0), the name it's opened as, and what messages
+    /// call the device it's on.
+    pub name: String,
+    pub open_as: String,
+    pub called: String,
+    /// The passphrase whose keyslot stays in it, as the note calls it:
+    /// --key-file's, or the one asked for.
+    pub passphrase: Option<&'static str>,
+    /// GRUB reads /boot through it (`grub_reads_boot_through`): the
+    /// passphrase's keyslot is PBKDF2 always.
+    pub grub: bool,
+    /// A note says already that crypttab's key file gets no keyslot (a link
+    /// the restored boot can't read).
+    pub link_said: bool,
+    /// Crypttab names a key file for it.
+    pub tabbed: bool,
+    /// Else the recorded slot, if known, of the key file that gets one
+    /// (`untabbed_key`).
+    pub slot: Option<u64>,
 }
 
 /// One checked entry of `content.key_files`.
@@ -225,29 +250,58 @@ impl Builder<'_> {
     /// GRUB reads /boot through it only: elsewhere the first keyslot's cost
     /// stays, audit A29), when another keyslot no token holds is left, so a
     /// key file's slot never lends its cost to the passphrase.  C itself
-    /// with neither.
-    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>) -> Value {
+    /// with neither.  DMCRYPT, the slot of the key file OpenRC's dmcrypt
+    /// opens it with (`dmcrypt_key`), is left out too, and before
+    /// `key_files`' where those are all the others: the file in one of them
+    /// holds the passphrase then (`gentoo-luks`: crypttab's key file for the
+    /// root is the passphrase of both containers).
+    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>, dmcrypt: Option<u64>) -> Value {
         let (rec, _) = self.recorded_key_files(name, "", None);
-        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(tab).collect();
+        let own: Vec<u64> = tab.into_iter().chain(dmcrypt).collect();
+        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(own.iter().copied()).collect();
+        Self::without_keyslots(c, &files)
+            .or_else(|| dmcrypt.and_then(|_| Self::without_keyslots(c, &own)))
+            .unwrap_or_else(|| c.clone())
+    }
+
+    /// The LUKS2 content C without the keyslots FILES; None when there are
+    /// none to leave out, or no keyslot is left that no token holds.
+    fn without_keyslots(c: &Value, files: &[u64]) -> Option<Value> {
         if files.is_empty() {
-            return c.clone();
+            return None;
         }
         let held = crate::lukskeys::token_slots(c);
         let id = |k: &Value| k.get_u64_lenient("id");
-        let Some(slots) = c.get("keyslots").and_then(Value::as_array) else {
-            return c.clone();
-        };
+        let slots = c.get("keyslots").and_then(Value::as_array)?;
         let kept: Vec<Value> = slots
             .iter()
             .filter(|k| !id(k).is_some_and(|i| files.contains(&i)))
             .cloned()
             .collect();
         if !kept.iter().any(|k| id(k).is_some_and(|i| !held.contains(&i))) {
-            return c.clone();
+            return None;
         }
         let mut v = c.clone();
         v.put("keyslots", Value::Arr(kept));
-        v
+        Some(v)
+    }
+
+    /// For the LUKS container NAME (opened as `open_as`, its UUID `uuid`)
+    /// that OpenRC's dmcrypt opens with a key file (`storage.dmcrypt`; not
+    /// crypttab): the source's slot of that file, as the dump found it
+    /// (`tabbed_key`), and, where it is LUKS1's first active one, the
+    /// iterations of the passphrase's slot (`other_iterations`).  None
+    /// without the record, or with one that doesn't fit: the plan of an older
+    /// dump.
+    pub(crate) fn dmcrypt_key(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<(u64, Option<u64>)> {
+        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file").filter(|k| restorable_key_file(k))?;
+        let slot = self.tabbed_key(name, k, None, false)?.0?;
+        let other = self
+            .luks_content(name)?
+            .at(&["crypttab_key_file", "other_iterations"])
+            .and_then(Value::as_u64)
+            .filter(|i| (1000..=u64::from(u32::MAX)).contains(i));
+        Some((slot, other))
     }
 
     /// luksAddKey's options for the source's PBKDF cost of R's key slot:
@@ -312,8 +366,8 @@ impl Builder<'_> {
     }
 
     /// The key slot and luksAddKey's cost options for crypttab's key file K
-    /// of the LUKS container NAME, as the dump found them
-    /// (`content.crypttab_key_file`).  None without that record, or with one
+    /// (or OpenRC's dmcrypt's, where crypttab gives it none) of the LUKS
+    /// container NAME, as the dump found them (`content.crypttab_key_file`).  None without that record, or with one
     /// of another file, of a slot the header hasn't or a token holds, or not
     /// crypttab's own `key-slot=` (PIN): `key_file_keyslot_cost`'s rule then.
     /// The slot is None where it isn't luksAddKey's to say: with PIN, which
@@ -470,6 +524,136 @@ impl Builder<'_> {
                     },
                 }
             }
+        }
+    }
+
+    /// The LUKS2 content C's keyslots that hold a token's own key
+    /// (systemd-tpm2's, clevis's).  Not those of a token that only marks a
+    /// passphrase's: deepin's, and cryptsetup's luks2-keyring (the
+    /// passphrase it finds in the kernel's keyring opens the keyslot typed,
+    /// too).  None when a token comes without its keyslots.
+    fn token_key_slots(c: &Value) -> Option<Vec<u64>> {
+        let mut held = Vec::new();
+        for t in c.get("tokens").and_then(Value::as_array).into_iter().flatten() {
+            let slots = t.get("keyslots").and_then(Value::as_array)?;
+            if !t.get_str("type").is_some_and(|ty| [crate::deepin::TOKEN, "luks2-keyring"].contains(&ty)) {
+                held.extend(slots.iter().filter_map(|k| k.as_u64().or_else(|| k.as_str()?.parse().ok())));
+            }
+        }
+        Some(held)
+    }
+
+    /// How many of the keyslots in the source's LUKS header C a passphrase
+    /// or key file opens: LUKS1's active ones, LUKS2's without a token's own
+    /// key (`token_key_slots`) and that aren't a reencryption's.  None when
+    /// the dump doesn't say, or has a token without its keyslots.
+    ///
+    /// Counted too, as the dump doesn't tell them apart: a LUKS1 keyslot
+    /// clevis bound (luksmeta says so, in the header's gap, which the dump
+    /// doesn't record), a LUKS2 one made with --unbound (it opens no data),
+    /// and, where a reencryption was interrupted, the second keyslot of a
+    /// passphrase, for the new volume key.
+    fn typed_or_file_keyslots(c: &Value) -> Option<u64> {
+        if c.get("version").and_then(Value::as_str) == Some("1") {
+            return c.get_u64_lenient("keyslots_active");
+        }
+        let held = Self::token_key_slots(c)?;
+        let slots = c.get("keyslots").and_then(Value::as_array)?;
+        let open = slots
+            .iter()
+            .filter(|k| k.get_str("type") != Some("reencrypt"))
+            .filter(|k| k.get_u64_lenient("id").is_some_and(|i| !held.contains(&i)))
+            .count();
+        Some(open as u64)
+    }
+
+    /// How many of M's source keyslots a note says already don't come back,
+    /// each by its key file: crypttab's behind a link, deepin's
+    /// (`deepin_key_files`), and the recorded ones beside the one that gets
+    /// its slot back (`recorded_key_notes`), by their slots, but for a slot
+    /// that isn't counted at all (`token_key_slots`).
+    fn keyslots_said(&self, m: &MadeAnew, c: &Value) -> u64 {
+        if m.tabbed {
+            let deepin = super::deepin::of(&self.layout.v).is_some()
+                && self
+                    .layout
+                    .crypttab_entry(&m.open_as, c.get_str("uuid"))
+                    .and_then(|e| e.get_str("key_file"))
+                    .is_some_and(restorable_key_file);
+            return u64::from(m.link_said || deepin);
+        }
+        let max = slots_of(c.get_str("version").unwrap_or("2"));
+        let held = Self::token_key_slots(c).unwrap_or_default();
+        let files: std::collections::BTreeSet<u64> = c
+            .get("key_files")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get("slot").and_then(Value::as_u64))
+            .filter(|n| *n < max && !held.contains(n) && m.slot != Some(*n))
+            .collect();
+        files.len() as u64
+    }
+
+    /// A note for each LUKS container made anew whose source header had
+    /// more keyslots a passphrase or key file opens than come back: the one
+    /// passphrase's, and the key file's the boot stage adds
+    /// (`key_files_added`; so after it).  At most those: the key file may
+    /// be refused then, or be the passphrase itself.  None where the dump
+    /// doesn't say how many there were, or other notes account for them all
+    /// (`keyslots_said`), nor with none back: a crypttab key file and no
+    /// --key-file where the boot stage adds none is refused (ostree.rs).
+    /// A note only: nothing load does goes by it.
+    pub(crate) fn lost_keyslot_notes(&mut self) {
+        for m in std::mem::take(&mut self.luks_anew) {
+            let Some(c) = self.luks_content(&m.name) else {
+                continue;
+            };
+            let Some(had) = Self::typed_or_file_keyslots(c) else {
+                continue;
+            };
+            let file = self.key_files_added.get(&m.name);
+            let back = u64::from(m.passphrase.is_some()) + u64::from(file.is_some());
+            if back == 0 || had <= back + self.keyslots_said(&m, c) {
+                continue;
+            }
+            let whose: Vec<String> = m
+                .passphrase
+                .map(str::to_string)
+                .into_iter()
+                .chain(file.map(|k| format!("the key file {k}")))
+                .collect();
+            let come = match (back, file) {
+                (1, None) => "only 1 comes back".to_string(),
+                (1, Some(_)) => "at most 1 comes back".to_string(),
+                _ => format!("at most {back} come back"),
+            };
+            let dev = c
+                .get_str("uuid")
+                .filter(|u| crate::stick::is_uuid(u))
+                .map_or_else(|| "DEVICE".to_string(), |u| format!("/dev/disk/by-uuid/{u}"));
+            let luks1 = c.get_str("version") == Some("1");
+            // GRUB before 2.14 opens no argon2 keyslot, luksAddKey's default:
+            // PBKDF2, wherever load gives its own passphrase's that (LUKS1
+            // has no other).
+            let pbkdf = if m.grub && !luks1 { "--pbkdf=pbkdf2 " } else { "" };
+            // Not where load would refuse the kept header.
+            let keep = if luks1 || !kept_header_requirements(c).0.is_empty() {
+                String::new()
+            } else {
+                format!(". A backup whose dump used --keep-luks-header {} brings them all back", m.called)
+            };
+            let text = format!(
+                "{}: the source's LUKS header had {had} keyslots a passphrase or key file opens, and {come} ({}): any other passphrase or key file that opened it on the source won't open it on the restored system until you add it there again (cryptsetup luksAddKey {pbkdf}{dev}). A keyslot that doesn't come back may also have held the same passphrase as another: the dump can't tell{keep}",
+                m.open_as,
+                whose.join(" and "),
+            );
+            self.coded_note(
+                Note::new(NoteCode::LuksKeyslotsLost, text)
+                    .with("dev", m.called.as_str())
+                    .with("keyslots", had)
+                    .with("back", back),
+            );
         }
     }
 

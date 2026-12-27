@@ -3,7 +3,7 @@
 # testvm/holttest1d/README.md's test table, one ht1 entry per family, the
 # biggest families first.  Each entry is its own queue (RUN-XXXX, the batch's
 # own), spread over the hosts the batch gives it and grown onto holt pools as
-# they free.  Guests the README marks as not run yet (qubes43, freebsd15-geli,
+# they free.  Guests the README marks as not run yet (freebsd15-geli,
 # hardenedbsd15-zfs, slackware15*, leap16, elementary8*, pclinuxos*) are in, as the
 # definition says: their FAILs are the README's open rows.
 # No `set hosts`: the batch takes the host table's default hosts (testvm/hosts.json),

@@ -217,6 +217,7 @@
  },
  "gentoo-btrfs": {
   "birth times (statx btime on btrfs and vfat)": "Linux can't set a birth time: neither tool keeps one on Linux (restic BACKOTTER.md, unix.birthtime)",
+  "files compressed one by one (c, btrfs.compression) are stored compressed again on a target mounted without compress=": "both tools write a file's data first and set c and btrfs.compression after it, so on a mount without compress= the restored data is stored uncompressed; accepted by the user 2026-12-27 (docs/design/gentoo-finish.md). Only how the data is stored: contents, flags and property are other needs, and a file compressed in part or a target mounted with compress= is a FAIL",
   "project IDs": "btrfs and FAT take no project ID (chattr -p refused)",
   "times of btrfs's placeholder directories in a snapshot (where a nested subvolume sits)": "btrfs stores nothing for the place of a nested subvolume inside a snapshot: new_simple_dir() makes that directory in memory (inode 2, BTRFS_EMPTY_SUBVOL_DIR_OBJECTID) with the current time, so its mtime, atime and ctime are when it was looked up and change between reads and evictions; no archiver can keep them. Only those paths' times are left out (found by inner.sh, btrfsx.py placeholders); their existence, type, mode and owner, and everything else in the snapshot, are judged",
   "whole-disk needs (GPT, the ESP's loaders, btrfs subvolumes and snapshots as such, GRUB)": "out of scope: whole-disk (HoltTest1 recreates the GPT, the file systems, the subvolumes and snapper's read-only snapshots as such, and GRUB); here the scratch disk is made like the guest's and only its file systems' contents are restored"
@@ -537,6 +538,7 @@
  "ubuntu24": {
   "SELinux labels, NFSv4 ACLs, BSD file flags, system.* other than ACLs": "not on Ubuntu 24.04 with ZFS acltype=posix (AppArmor has no on-disk labels)",
   "birth times": "ZFS crtime and ext4 btime can't be set on Linux (BACKOTTER.md)",
+  "real-examples non-UTF-8 names on the root pool": "rpool has utf8only=on, which refuses them; covered by fs_roundtrip zfs (pools on files) and ext4",
   "whole-disk needs (boot, zpool.cache, bootloader)": "out of scope: whole-disk"
  },
  "ubuntu24-uefi": {
@@ -563,6 +565,7 @@
  "ubuntu26-zfs": {
   "SELinux labels, NFSv4 ACLs, BSD file flags, system.* other than ACLs": "not on Ubuntu 26.04 with ZFS acltype=posix (AppArmor has no on-disk labels)",
   "birth times": "ZFS crtime and ext4 btime can't be set on Linux (BACKOTTER.md)",
+  "real-examples non-UTF-8 names on the root pool": "rpool has utf8only=on, which refuses them; covered by fs_roundtrip zfs (pools on files) and ext4",
   "whole-disk needs (boot, zpool.cache, bootloader)": "out of scope: whole-disk"
  },
  "ubuntu26-zfsmirror": {

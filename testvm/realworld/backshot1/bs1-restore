@@ -65,10 +65,12 @@
 # The strict comparison (README.md, "Before the first boot: the strict
 # comparison"): the restored tree against the baseline's manifest, with
 # nothing excused that a boot may change.  note: what it finds is printed and
-# kept (strict.txt), and stops nothing here, nor does it if it can't be made;
-# it has never run on a real machine.  bs1-verify fails on what it found
-# restored wrong.  check: either one fails the restore, before the boot
-# loader is redone.
+# kept (strict.txt), and stops nothing here, nor does it if it can't be made.
+# bs1-verify fails on what it found restored wrong.  check: either one fails
+# the restore, before the boot loader is redone.  Its runs on real machines
+# so far are in the README.
+# DECISION(bs1-strict-layout): note until one clean btrfs run and one clean
+# ZFS or FreeBSD run, then check.  Alternative: check now.  User, 2026-12-27.
 STRICT=note
 
 ERASE= PLAN_ONLY=no DETACH=no RUN_NAME= WIPED=no LOAD_WIPES=no

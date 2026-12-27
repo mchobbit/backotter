@@ -494,7 +494,8 @@ SSH_RCS=(255 255 0) NSSH=0; put key "$T/f" /root/f 2>/dev/null; rc=$?
 chk "put: two 255s are a 255, with no third" eval '((rc == 255 && NSSH == 2))'
 
 # ask: an answer is whole or it is none.  sshk stubbed as a guest whose sh is
-# this machine's, with the stub tools of $T/stubs first: ANS says how each try
+# this machine's, with the stub tools of $T/stubs first and LC_ALL=C (the cases
+# know the order a guest's sort gives; en_US.UTF-8's is another): ANS says how each try
 # goes ("" whole; "late": whole, but with stderr, ssh's other channel, after all
 # of stdout, and the login shell's own word on it; "cut N": its first N lines,
 # then ssh's 255; "lost": 255 and nothing; "slow": cut by timeout, 124).
@@ -503,9 +504,9 @@ guest_sshk() {
     # shellcheck disable=SC2329,SC2317
     sshk() { local a=${ANS[NASK]-}; NASK=$((NASK + 1))
         case $a in
-            "") printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s ;;
-            late) printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s 2> "$T/late.err"; a=$?; { cat "$T/late.err"; echo "login: no home"; } >&2; return $a ;;
-            cut*) printf '%s\n' "$2" | PATH=$STUBS:$PATH sh -s 2>/dev/null | head -n "${a#cut }"; return 255 ;;
+            "") printf '%s\n' "$2" | PATH=$STUBS:$PATH LC_ALL=C sh -s ;;
+            late) printf '%s\n' "$2" | PATH=$STUBS:$PATH LC_ALL=C sh -s 2> "$T/late.err"; a=$?; { cat "$T/late.err"; echo "login: no home"; } >&2; return $a ;;
+            cut*) printf '%s\n' "$2" | PATH=$STUBS:$PATH LC_ALL=C sh -s 2>/dev/null | head -n "${a#cut }"; return 255 ;;
             slow) echo "half a li"; return 124 ;;
             *) return 255 ;;
         esac

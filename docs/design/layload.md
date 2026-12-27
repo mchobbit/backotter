@@ -172,7 +172,17 @@ fails and says so.  It does too, before it unmounts any, while a process other
 than load and what started it names one or a path below it in its arguments: a
 command of the killed run may live on (the archiver, waiting for the network)
 and would then write into `/run`.  A second load run by hand at the same time
-isn't noticed between two of its commands.
+isn't noticed between two of its commands.  `close` does the same before its
+own commands, and takes off `format`'s keystore too: what is under them can't
+be closed while they are mounted, and Start again's `partition` can't wipe it
+(audit r2rerun-3).  This layout's top levels are those of every btrfs in the
+dump, one that `--reformat` now makes another type of too: Start again may
+follow another choice than the run that was killed.  Where the disk is also in
+use elsewhere (mounted outside `--target`, or swap), `partition` says `in_use`
+and names that use, not `ours_busy`: close alone wouldn't free it.
+While one is mounted close's row is "not done" ("still
+open") and status's `open.mounted` names it, as on plain partitions it may be
+all that is open, and bko-rescue runs close only where something is.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
@@ -217,6 +227,7 @@ others:
 | Mark | Written | Gone | What goes by it |
 |---|---|---|---|
 | `left/DISK` | as `partition` or `format` begins, and as `partition`, `assemble` or `format` ends, stops or fails (not `assemble` or `format` whose first command failed and changed nothing) | its contents, as soon as `mount`, `restore`, `boot` or (with the tree mounted) `close` has ended well: the volumes are there, whoever made them (the file stays: load made something on the disk, and `boot` or `close` ended with files there that load didn't copy) | what may be made anew without `--erase`, and whether `format` is due (below); whether the copy was made by hand, and `boot` has ended on it; `next` |
+| `made/DISK` (not on Linux, nor where every target shows the layout's own identifiers) | as `partition`, `assemble` or `format` ends: the kind and identifier of what is on each partition of the targets; not where something the stages made shows no identifier | as one of the three begins | `status` alone: whether a target with none of the layout's identifiers (an MBR with signature 0, and UFS and HAMMER2, which get an identifier of their own: NetBSD, OpenBSD, DragonFly) still holds what load made there, so that the rows are shown.  Only the kind and the identifier of each are compared: what changed behind an identifier that stayed (files, a dd that misses the superblock) isn't seen.  Beside a next stage, status says to name the disk with `--erase`, and which stages then make anew.  Any other run without `--erase` is refused on it (`load/asmade.rs`) |
 | `copied/DISK` | as `restore` begins: the snapshot; as it ends, that the copy is whole | as `partition` begins or `format` ends; after a copy that wrote nothing it names the one it named before | which backup's files are there; in text mode, whether the copy of them ended |
 | `partitioned/TARGET` | as `partition` ends | as `partition` begins | the target's table is load's ("Safety", 2) |
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
@@ -232,13 +243,13 @@ others:
 `kept.for` says which restore the files are of that load keeps in `RUN_DIR`
 for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
-(`grub-meta`), the times of EasyOS's running flags, what Slackware's mkinitrd
+(`grub-meta`), which paths of /boot and /etc/kernel had no SELinux label
+(`no-label`), the times of EasyOS's running flags, what Slackware's mkinitrd
 changes beside its image (`slackware-initrd`), that the fallback loader was a
 copy of GRUB (`fallback-is-grub`), health-checker's state file
-(`health-check.state`), and every path's atime
-(`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
-again for the same restore uses them, for the tree has by then what the first
-one's programs wrote.
+(`health-check.state`), and every path's atime (`atimes.before.gz`).  A boot
+stage that stopped leaves them, and one run again for the same restore uses
+them, for the tree has by then what the first one's programs wrote.
 
 - The same restore is the same layout (host and dump time) on the same disks,
   by size, serial number and WWID, whatever their names are now.  A disk that
@@ -839,7 +850,8 @@ efivarfs bound in):
      `ESP/EFI/Linux` (each checked against the dump's size), nothing
      remade.  Refused by name: genkernel, an unknown generator (images in
      /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
-     layouts, an image at `/lib/modules/K/initrd`; at plan time also a ZFS
+     layouts, an image at `/lib/modules/K/initrd` (but not the kept
+     generic UKI's own, from the backup); at plan time also a ZFS
      root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
      only so far: the guests that test it aren't built (gentoo.md,
      "Status").  installkernel's `.old` copies come back as they were,
@@ -1047,6 +1059,24 @@ efivarfs bound in):
    can't say so: boot.started and the other marks were in `RUN_DIR` too, and
    in the tree GRUB's newer files look the same after a stage that ended.
    That boot stage run again leaves those files the mode GRUB gave them.
+7. The SELinux labels: where the restored system has a policy that isn't
+   `disabled`, `setfiles` in the chroot labels /boot, load's log and
+   /etc/kernel, for what this stage wrote there has no label (initramfs
+   images, GRUB's files, bootctl's entry-token). It takes whole
+   directories, and gives a path whose label is another than the policy's
+   the policy's. But what was restored in /boot or /etc/kernel without a
+   label keeps none, also where this stage made the file again (user,
+   2026-12-27; `bko-holt no-label`, `load/nolabel.rs`): Qubes OS's dom0 has
+   a policy, a kernel without SELinux, and labels on /boot and its
+   lost+found alone. `no-label keep`, before the chroot, lists the paths
+   without one in `RUN_DIR/no-label` (none without an /etc/selinux/config,
+   nor of an ESP); `no-label back`, right after setfiles, takes theirs off
+   again. What is made anew where the source had nothing keeps the policy's
+   label. A boot stage run again, after one that stopped or one that ended
+   (`no-label.done`), goes by the first one's list; what was given a label
+   after one that ended keeps it. With that gone, a path that was last
+   written as it was made isn't listed, for an archiver gives it the
+   source's mtime (`made_there`).
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,
@@ -1246,7 +1276,9 @@ there, and says so and goes on when it isn't.  What is there and won't let
 go (a busy tree, a pool still in use) fails the stage as before.  A pool
 assemble made and left imported is load's own, as a mount under the target
 is: `--only partition --erase` refuses its disk until `--only close` has
-exported it, and a failed assemble's hint says so.  Close's read-back
+exported it, and a failed assemble's hint says so.  So is what a killed run
+left mounted in `RUN_DIR` (a btrfs top level, the keystore), which close
+unmounts first.  Close's read-back
 wants everything made as well as nothing open; when format's row was not
 done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
@@ -1465,7 +1497,7 @@ The tool erases disks.  So:
      "Finding the config at boot" finds it);
    - any disk with a mounted partition or active swap, unless load made
      those itself in an earlier stage of this layout (mounted under
-     `--target`);
+     `--target`, or at its own places in `RUN_DIR` by a run that was killed);
    - any disk holding the running system's `/`;
    - any disk whose holders (below) can't all be let go of.
    The plan is refused, for every stage, while a node the layout makes
@@ -1572,7 +1604,8 @@ The tool erases disks.  So:
    with a WARNING that nothing was restored and that `--erase` wipes and
    restores.  Load's
    own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
-   earlier partial run: never let go of; when the partition stage won't
+   earlier partial run, or this layout's btrfs top level or keystore that a
+   killed run left mounted in `RUN_DIR`: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,
    say), the plan refuses a disk named with `--erase` that has it ("load's
    own is on it ... `--only close` first lets go of it"), rather than
@@ -1849,6 +1882,25 @@ Never the stick's defaults: every feature on or off as the source had it.
   `resize_inode` out then, turns `meta_bg` on, or refuses the size.  The plan
   refuses such an ext (`ext_size`), fitted or not, and says what to do on the
   source.
+  With `orphan_file`, mke2fs chooses that file's size itself, and 1.47.4 (the
+  Linux image's) makes one of more than 512 blocks where the file system has
+  1024-byte blocks and is from 513 MiB to 2 GiB, or 2048-byte blocks and from
+  2052 MiB to 4 GiB; so does every version with bigalloc clusters of more than
+  512 blocks.  Linux 6.19 to 7.3, and older stable kernels that got the same
+  check, refuse to mount that ("orphan file too big"; 2026-12-27).  Only there
+  load gives the size, `-E orphan_file_size=BLOCKS`: the source's own, which
+  the dump has there as `orphan_file_blocks`, but 512 at most (and 8 MiB, which
+  is less with blocks over 16 KiB).  Where the layout hasn't the source's (an
+  older dump, or Mondo's), it is that most.  A note says so when the size isn't
+  the source's or isn't known.  Every other ext's command is as before: from
+  2^21 blocks on (8 GiB with 4096-byte blocks) 1.47.4 makes 2 blocks where
+  older versions made 512, which every kernel mounts with blocks of up to
+  16 KiB.  With blocks of 32 or 64 KiB and over 32 GiB, mke2fs 1.47.0 to 1.47.3
+  makes more than 8 MiB (up to 16 and 32 MiB), which the first form of the
+  kernel's check refuses (Linux 6.18, and stable kernels that got it; by the
+  source, not tried).  Load gives no size there: it would change commands
+  whose file systems other kernels mount, and the Linux image makes 2 MiB at
+  most there.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l
@@ -1898,8 +1950,9 @@ device with bko-holt dump's own probe (`holt/src/load/readback.rs`) and
 compares it with the source's content in the JSON: its type, UUID (in any
 case), label, block size (btrfs's sector size; FAT's FAT size, sector and
 cluster size; swap's page size), JFS's superblock version and bcachefs's
-version_min against the version format was asked for, and XFS's asciici
-(a version bit).  Features are
+version_min against the version format was asked for, XFS's asciici
+(a version bit), and the size of ext's orphan file where mke2fs was given
+one.  Features are
 compared within the set mkfs can choose: ext's settable features, every
 named XFS feature, the nine btrfs ones and mixed_groups, F2FS's settable
 ones, every NILFS2 one, and in all of them any bit the probe can't name.
@@ -2495,7 +2548,14 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
   load refuses a dmcrypt entry whose device the layout doesn't restore,
   whose key file wasn't there or isn't in the backup, and a detached
-  header or loop file.
+  header or loop file.  Where the dump recorded which slot dmcrypt's key
+  file opens (`content.crypttab_key_file`; 2026-12-26), that slot comes back
+  as crypttab's does, above, and the new passphrase never takes its cost:
+  LUKS2, the first keyslot's that no token holds and no recorded key file
+  opened, or, when `key_files` has all the others, the first of those (such
+  a file holds the passphrase itself: `gentoo-luks`); LUKS1, the first
+  active slot's, or, where that is the key file's, the record's
+  `other_iterations`.  With no record: as in the next item.
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
   for slot (a recorded one is, above): without `--key-file`, slot 0 is

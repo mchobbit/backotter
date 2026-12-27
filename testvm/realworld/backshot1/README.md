@@ -646,10 +646,12 @@ Then:
     backshot1 --on x13 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
-`verify`, and stops at the first failure.  `--phase1` in place of NAME takes
-a new backup first, with `phase1 --detach`, and the rounds restore that run
-(the refusals below then read its baseline).  `--erase-serial`, the internal
-disk's serial number from the conf, is the authorization that
+`verify`, and stops at the first failure.  After each `verify`, passed or
+failed, it does `save-run` ("A run's copy on the controller"): a copy that
+fails is a warning, and the round's result stands.  `--phase1` in place of
+NAME takes a new backup first, with `phase1 --detach`, and the rounds restore
+that run (the refusals below then read its baseline).  `--erase-serial`, the
+internal disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
 any left over) and deleted again by each round's `reboot`, and the restore
@@ -716,7 +718,7 @@ are left out: their files are in the physical root already.
   them all.  What it writes lands in the booted deployment's `/etc` only, so
   the rollback keeps its old hostname and host key.
 - **Preflight refuses** (and so does phase 1) when the OS isn't one
-  `bko-holt dump` supports (a Bazzite that moved to 45 stops here); a
+  `bko-holt dump` supports (a Bazzite that moved to 46 stops here); a
   deployment is staged, or pending (the next boot would start another one
   than the booted: reboot first, or `rpm-ostree cleanup -p`); an rpm-ostree
   transaction or an updater is running; or a btrfs subvolume that `btrfs
@@ -3039,8 +3041,9 @@ is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
 more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
 the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
-found before the first boot, which nothing can make again): `save-run NAME`
-after a restore adds it to the copy, and `put-run` leaves it here.
+found before the first boot, which nothing can make again): `cycle` adds it to
+the copy after each `verify`, passed or failed; after a restore by hand,
+`save-run NAME` does.  `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
 
@@ -4213,12 +4216,14 @@ files to 0600, cupsd's two cache directories and, in an overlay,
 `printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
 systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
 grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
-for sure), and the rules that were there (`/boot`'s labels by load's
-`setfiles`, `/tmp`'s at a first boot, `btrfs.compression`, the overlays'
-origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
+for sure), and the rules that were there (a label in `/boot` that load's
+`setfiles` made the policy's, `/tmp`'s at a first boot, `btrfs.compression`,
+the overlays' origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
 `/.autorelabel` in it was relabelled by the boot after the restore, so another
 label alone is expected there, but not none or `unlabeled_t`, nor under `/boot`
-another type than the policy's there.  The comparison counts what it expected
+another type than the policy's there.  Where no such relabel ran, a path in
+`/boot` or `/etc/kernel` that had no label in the baseline must have none (user,
+2026-12-27), as in HoltTest1's judge.  The comparison counts what it expected
 (`metadata: ...`).  In the 122 pairs of manifests kept from 2026-11-16 to
 2026-12-21 nothing else had moved, but for the `btrfs.compression` of one Aeon
 baseline without flags (below).  A new one is a fault until its writer is
@@ -4309,14 +4314,26 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
-**It is a note to the restore so far: it has never run on a real machine**, so
-what it finds, or that it couldn't be made, is printed, again among the
-restore's last lines, and stops nothing there.  `verify` reads `strict.txt`: an
-entry `restored wrong` (below) is a failed check, and anything else it found,
-or that it couldn't be made, was left out or isn't there, is said, again just
-before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
+**It is a note to the restore so far**: what it finds, or that it couldn't be
+made, is printed, again among the restore's last lines, and stops nothing
+there.  `verify` reads `strict.txt`: an entry `restored wrong` (below) is a
+failed check, and anything else it found, or that it couldn't be made, was
+left out or isn't there, is said, again just before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
 difference, or none being made, fail the restore, before the boot loader is
 redone.
+
+It has run on a real machine three times, all on the A100 (Linux, UEFI,
+LUKS2, ext4), and neither it nor the layout comparison (below) found a
+difference:
+
+- MX Linux 25.4, `debian-13-20261225-091458` (docs/design/mx.md);
+- Mageia 10 with `--luks`, `mageia-10-20261226-202611`
+  (docs/design/mageia.md, "What F21 found");
+- LMDE 7, `linuxmint-7-20261227-055550` (docs/design/lmde.md).
+
+Both become `check` after one clean btrfs run and one clean ZFS or FreeBSD
+run (the user, 2026-12-27): a false difference under `STRICT=check` leaves a
+machine that can't boot.
 
 The source keeps running between its baseline and its backup, a minute or
 more, and what it changed meanwhile is no fault.  The snapshot's own metadata
@@ -4359,9 +4376,10 @@ disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
 500 characters it has only the part around the first difference, marked
 `(cut: ...)`, and the two dumps have the whole.
 
-**It is a note so far: it has never run on a real machine**, so what it finds,
-or that it couldn't be made, is printed, again just before the `RESULT`, and
-stops nothing.  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
+**It is a note so far**: what it finds, or that it couldn't be made, is
+printed, again just before the `RESULT`, and stops nothing.  Its clean runs on
+real machines, and when it becomes `check`, are the strict comparison's
+(above).  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
 check.
 
 `judge.py` knows what two boots of one virtual machine may differ in.  A real
@@ -4383,6 +4401,9 @@ out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
 its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
 `bko-holt` could have written, or that only the source has, stays a difference.
 **A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
+A FreeBSD UFS's settings (`tunefs`), which older dumps have as `{}`, have a
+rule of their own, `ufs_settings`: ACLs that are on after the restore are said
+in its line, as `NOTE`.
 
 It needs only the two files, so an attempt that is over can be compared too:
 

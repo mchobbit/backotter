@@ -1,0 +1,4654 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "tool": {
+    "name": "bko-holt",
+    "version": "0.2.6",
+    "features": ["whole_disk_content"]
+  },
+  "generated": "2026-12-27T13:44:08Z",
+  "privileged": true,
+  "host": {
+    "hostname": "host-1",
+    "machine_id": "bd000000000040008000000000000001",
+    "dmi": {
+      "sys_vendor": "QEMU",
+      "product_name": "Standard PC (Q35 + ICH9, 2009)",
+      "product_version": "pc-q35-11.1",
+      "board_vendor": null,
+      "board_name": null,
+      "bios_vendor": "Debian distribution of EDK II",
+      "bios_version": "2025.02-8+deb13u1",
+      "bios_date": "11/08/2025",
+      "product_uuid": null,
+      "chassis_type": "1"
+    },
+    "virtualization": "kvm"
+  },
+  "os": {
+    "id": "qubes",
+    "version_id": "4.3",
+    "version_codename": null,
+    "pretty_name": "Qubes OS 4.3.2 (R4.3)",
+    "debian_version": null,
+    "kernel_release": "7.0.0-43-generic",
+    "kernel_version": "#43-Ubuntu SMP PREEMPT_DYNAMIC Fri Oct 23 13:25:25 UTC 2026",
+    "architecture": "x86_64",
+    "machine": "x86_64",
+    "product": "Qubes OS 4.3"
+  },
+  "firmware": {
+    "mode": "uefi",
+    "platform_size": 64,
+    "efi_arch": "x64",
+    "secure_boot": true,
+    "setup_mode": false,
+    "efivars_readable": true
+  },
+  "storage": {
+    "topology": {
+      "loop0 (loop, 66.8 MiB)": {},
+      "loop1 (loop, 1.5 MiB)": {},
+      "loop2 (loop, 50.1 MiB)": {},
+      "vdb (disk, 64 GiB, gpt)": {
+        "vdb1 (partition, 600 MiB) vfat on /boot/efi": {},
+        "vdb2 (partition, 1 GiB) ext4 on /boot": {},
+        "vdb3 (partition, 62.4 GiB) crypto_LUKS": {
+          "dm-0 (dm, 62.4 GiB, luks-bc000000-0000-4000-8000-000000000001) LVM2_member": {
+            "dm-1 (dm, 40 MiB, qubes_dom0-root--pool_tmeta)": {
+              "dm-3 (dm, 20 GiB, qubes_dom0-root--pool-tpool)": {
+                "dm-4 (dm, 20 GiB, qubes_dom0-root--pool)": {},
+                "dm-5 (dm, 20 GiB, qubes_dom0-root) ext4 on /": {}
+              }
+            },
+            "dm-2 (dm, 20 GiB, qubes_dom0-root--pool_tdata)": {
+              "dm-3 (dm, 20 GiB, qubes_dom0-root--pool-tpool)": {
+                "dm-4 (dm, 20 GiB, qubes_dom0-root--pool)": {},
+                "dm-5 (dm, 20 GiB, qubes_dom0-root) ext4 on /": {}
+              }
+            },
+            "dm-6 (dm, 3.9 GiB, qubes_dom0-swap) swap": {},
+            "dm-7 (dm, 36 MiB, qubes_dom0-vm--pool_tmeta)": {
+              "dm-9 (dm, 34.5 GiB, gpt, qubes_dom0-vm--pool-tpool)": {
+                "dm-10 (dm, 34.5 GiB, gpt, qubes_dom0-vm--pool)": {},
+                "dm-11 (dm, 2 GiB, qubes_dom0-vm--debian--13--xfce--private--1794687328--back)": {},
+                "dm-12 (dm, 20 GiB, gpt, qubes_dom0-vm--debian--13--xfce--root--1794687328--back)": {},
+                "dm-13 (dm, 20 GiB, gpt, qubes_dom0-vm--debian--13--xfce--root--1794688047--back)": {},
+                "dm-14 (dm, 2 GiB, qubes_dom0-vm--debian--13--xfce--private--1794688047--back) ext4": {},
+                "dm-15 (dm, 10 GiB, qubes_dom0-vm--fedora--44--xfce--root--1794687737--back)": {},
+                "dm-16 (dm, 2 GiB, qubes_dom0-vm--fedora--44--xfce--private--1794687786--back)": {},
+                "dm-17 (dm, 20 GiB, gpt, qubes_dom0-vm--fedora--44--xfce--root--1794687786--back)": {},
+                "dm-18 (dm, 2 GiB, qubes_dom0-vm--fedora--44--xfce--private) ext4": {},
+                "dm-19 (dm, 20 GiB, gpt, qubes_dom0-vm--fedora--44--xfce--root)": {},
+                "dm-20 (dm, 2 GiB, qubes_dom0-vm--default--dvm--private)": {},
+                "dm-21 (dm, 2 GiB, qubes_dom0-vm--sys--net--private--1794688086--back)": {},
+                "dm-22 (dm, 2 GiB, qubes_dom0-vm--work--private--1794688007--back)": {},
+                "dm-23 (dm, 2 GiB, qubes_dom0-vm--vault--private)": {},
+                "dm-24 (dm, 2 GiB, qubes_dom0-vm--personal--private--1794688023--back)": {},
+                "dm-25 (dm, 2 GiB, qubes_dom0-vm--untrusted--private)": {},
+                "dm-26 (dm, 2 GiB, qubes_dom0-vm--default--mgmt--dvm--private)": {},
+                "dm-27 (dm, 2 GiB, qubes_dom0-vm--sys--net--private) ext4": {},
+                "dm-28 (dm, 2 GiB, qubes_dom0-vm--work--private--1794688064--back) ext4": {},
+                "dm-29 (dm, 2 GiB, qubes_dom0-vm--personal--private--1794688081--back) ext4": {},
+                "dm-30 (dm, 20 GiB, gpt, qubes_dom0-vm--debian--13--xfce--root)": {},
+                "dm-31 (dm, 2 GiB, qubes_dom0-vm--debian--13--xfce--private) ext4": {},
+                "dm-32 (dm, 2 GiB, qubes_dom0-vm--work--private) ext4": {},
+                "dm-33 (dm, 2 GiB, qubes_dom0-vm--personal--private) ext4": {}
+              }
+            },
+            "dm-8 (dm, 34.5 GiB, gpt, qubes_dom0-vm--pool_tdata)": {
+              "dm-9 (dm, 34.5 GiB, gpt, qubes_dom0-vm--pool-tpool)": {
+                "dm-10 (dm, 34.5 GiB, gpt, qubes_dom0-vm--pool)": {},
+                "dm-11 (dm, 2 GiB, qubes_dom0-vm--debian--13--xfce--private--1794687328--back)": {},
+                "dm-12 (dm, 20 GiB, gpt, qubes_dom0-vm--debian--13--xfce--root--1794687328--back)": {},
+                "dm-13 (dm, 20 GiB, gpt, qubes_dom0-vm--debian--13--xfce--root--1794688047--back)": {},
+                "dm-14 (dm, 2 GiB, qubes_dom0-vm--debian--13--xfce--private--1794688047--back) ext4": {},
+                "dm-15 (dm, 10 GiB, qubes_dom0-vm--fedora--44--xfce--root--1794687737--back)": {},
+                "dm-16 (dm, 2 GiB, qubes_dom0-vm--fedora--44--xfce--private--1794687786--back)": {},
+                "dm-17 (dm, 20 GiB, gpt, qubes_dom0-vm--fedora--44--xfce--root--1794687786--back)": {},
+                "dm-18 (dm, 2 GiB, qubes_dom0-vm--fedora--44--xfce--private) ext4": {},
+                "dm-19 (dm, 20 GiB, gpt, qubes_dom0-vm--fedora--44--xfce--root)": {},
+                "dm-20 (dm, 2 GiB, qubes_dom0-vm--default--dvm--private)": {},
+                "dm-21 (dm, 2 GiB, qubes_dom0-vm--sys--net--private--1794688086--back)": {},
+                "dm-22 (dm, 2 GiB, qubes_dom0-vm--work--private--1794688007--back)": {},
+                "dm-23 (dm, 2 GiB, qubes_dom0-vm--vault--private)": {},
+                "dm-24 (dm, 2 GiB, qubes_dom0-vm--personal--private--1794688023--back)": {},
+                "dm-25 (dm, 2 GiB, qubes_dom0-vm--untrusted--private)": {},
+                "dm-26 (dm, 2 GiB, qubes_dom0-vm--default--mgmt--dvm--private)": {},
+                "dm-27 (dm, 2 GiB, qubes_dom0-vm--sys--net--private) ext4": {},
+                "dm-28 (dm, 2 GiB, qubes_dom0-vm--work--private--1794688064--back) ext4": {},
+                "dm-29 (dm, 2 GiB, qubes_dom0-vm--personal--private--1794688081--back) ext4": {},
+                "dm-30 (dm, 20 GiB, gpt, qubes_dom0-vm--debian--13--xfce--root)": {},
+                "dm-31 (dm, 2 GiB, qubes_dom0-vm--debian--13--xfce--private) ext4": {},
+                "dm-32 (dm, 2 GiB, qubes_dom0-vm--work--private) ext4": {},
+                "dm-33 (dm, 2 GiB, qubes_dom0-vm--personal--private) ext4": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "disks": [
+      {
+        "name": "vdb",
+        "path": "/dev/vdb",
+        "kind": "disk",
+        "devno": "253:16",
+        "size_bytes": 68719476736,
+        "size": "64 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "model": null,
+        "vendor": "0x1af4",
+        "serial": null,
+        "wwid": null,
+        "firmware_revision": null,
+        "transport": "virtio",
+        "rotational": true,
+        "removable": false,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/10",
+          "/dev/disk/by-path/pci-0000:00:05.0",
+          "/dev/disk/by-path/virtio-pci-0000:00:05.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-000000000002",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 34,
+          "last_usable_lba": 134217694,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 134217727,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 134217727,
+                "start_bytes": 512,
+                "size_bytes": 68719476224,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions": [
+          {
+            "name": "vdb1",
+            "path": "/dev/vdb1",
+            "devno": "253:17",
+            "number": 1,
+            "start_lba": 2048,
+            "end_lba": 1230847,
+            "sectors": 1228800,
+            "start_bytes": 1048576,
+            "size_bytes": 629145600,
+            "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "type_name": "EFI System",
+            "uuid": "bc000000-0000-4000-8000-000000000003",
+            "partlabel": "EFI System Partition",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/10-part1",
+              "/dev/disk/by-partlabel/EFI\\x20System\\x20Partition",
+              "/dev/disk/by-partuuid/bc000000-0000-4000-8000-000000000003",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partlabel/EFI\\x20System\\x20Partition",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partnum/1",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partuuid/bc000000-0000-4000-8000-000000000003",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-uuid/BC00-0001",
+              "/dev/disk/by-path/pci-0000:00:05.0-part1",
+              "/dev/disk/by-path/virtio-pci-0000:00:05.0-part1",
+              "/dev/disk/by-uuid/BC00-0001"
+            ],
+            "holders": [],
+            "content": {
+              "type": "vfat",
+              "usage": "filesystem",
+              "uuid": "BC00-0001",
+              "label": null,
+              "version": "FAT32",
+              "fat_bits": 32,
+              "bytes_per_sector": 512,
+              "sectors_per_cluster": 8,
+              "cluster_size": 4096,
+              "reserved_sectors": 32,
+              "fats": 2,
+              "fat_sectors": 1200,
+              "total_sectors": 1228752,
+              "size_bytes": 629121024,
+              "clusters": 153290,
+              "hidden_sectors": 2048,
+              "sectors_per_track": 63,
+              "heads": 16,
+              "media": "0xf8",
+              "oem_name": "mkfs.fat",
+              "root_cluster": 2,
+              "fsinfo_sector": 1,
+              "backup_boot_sector": 6,
+              "boot_sector_label": null
+            },
+            "mounted_at": ["/boot/efi"]
+          },
+          {
+            "name": "vdb2",
+            "path": "/dev/vdb2",
+            "devno": "253:18",
+            "number": 2,
+            "start_lba": 1230848,
+            "end_lba": 3327999,
+            "sectors": 2097152,
+            "start_bytes": 630194176,
+            "size_bytes": 1073741824,
+            "type": "bc13c2ff-59e6-4262-a352-b275fd6f7172",
+            "type_name": "Linux extended boot",
+            "uuid": "bc000000-0000-4000-8000-000000000004",
+            "partlabel": "",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/10-part2",
+              "/dev/disk/by-partuuid/bc000000-0000-4000-8000-000000000004",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partnum/2",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partuuid/bc000000-0000-4000-8000-000000000004",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-uuid/bc000000-0000-4000-8000-000000000005",
+              "/dev/disk/by-path/pci-0000:00:05.0-part2",
+              "/dev/disk/by-path/virtio-pci-0000:00:05.0-part2",
+              "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000005"
+            ],
+            "holders": [],
+            "content": {
+              "type": "ext4",
+              "usage": "filesystem",
+              "uuid": "bc000000-0000-4000-8000-000000000005",
+              "label": null,
+              "version": "1.0",
+              "block_size": 4096,
+              "blocks": 262144,
+              "size_bytes": 1073741824,
+              "free_blocks": 233262,
+              "reserved_blocks": 13107,
+              "inodes": 65536,
+              "free_inodes": 65511,
+              "inode_size": 256,
+              "inodes_per_group": 8192,
+              "blocks_per_group": 32768,
+              "first_data_block": 0,
+              "revision": 1,
+              "features": [
+                "has_journal",
+                "ext_attr",
+                "resize_inode",
+                "dir_index",
+                "orphan_file",
+                "filetype",
+                "extent",
+                "64bit",
+                "flex_bg",
+                "metadata_csum_seed",
+                "sparse_super",
+                "large_file",
+                "huge_file",
+                "dir_nlink",
+                "extra_isize",
+                "metadata_csum"
+              ],
+              "state": "clean",
+              "has_errors": false,
+              "errors_behavior": "continue",
+              "creator_os": "Linux",
+              "reserved_gdt_blocks": 127,
+              "default_hash": "half_md4",
+              "hash_seed": "bc000000-0000-4000-8000-000000000006",
+              "mkfs_time": 1794686084,
+              "last_mounted_on": "/boot",
+              "flex_bg_size": 16,
+              "descriptor_size": 64,
+              "min_extra_isize": 32,
+              "want_extra_isize": 32,
+              "journal_inode": 8
+            },
+            "mounted_at": ["/boot"]
+          },
+          {
+            "name": "vdb3",
+            "path": "/dev/vdb3",
+            "devno": "253:19",
+            "number": 3,
+            "start_lba": 3328000,
+            "end_lba": 134215679,
+            "sectors": 130887680,
+            "start_bytes": 1703936000,
+            "size_bytes": 67014492160,
+            "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "type_name": "Linux filesystem",
+            "uuid": "bc000000-0000-4000-8000-000000000007",
+            "partlabel": "",
+            "attributes": "0x0000000000000000",
+            "attribute_flags": [],
+            "matches_kernel": true,
+            "links": [
+              "/dev/disk/by-diskseq/10-part3",
+              "/dev/disk/by-partuuid/bc000000-0000-4000-8000-000000000007",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partnum/3",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-partuuid/bc000000-0000-4000-8000-000000000007",
+              "/dev/disk/by-path/pci-0000:00:05.0-part/by-uuid/bc000000-0000-4000-8000-000000000001",
+              "/dev/disk/by-path/pci-0000:00:05.0-part3",
+              "/dev/disk/by-path/virtio-pci-0000:00:05.0-part3",
+              "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000001"
+            ],
+            "holders": ["dm-0"],
+            "content": {
+              "type": "crypto_LUKS",
+              "usage": "crypto",
+              "uuid": "bc000000-0000-4000-8000-000000000001",
+              "label": null,
+              "version": "2",
+              "header_size": 16384,
+              "sequence_id": 3,
+              "checksum_algorithm": "sha256",
+              "format_id": "02e6b05f7e4d50ff",
+              "segments": [
+                {
+                  "id": "0",
+                  "type": "crypt",
+                  "offset": "16777216",
+                  "size": "dynamic",
+                  "encryption": "aes-xts-plain64",
+                  "sector_size": 512,
+                  "integrity": null,
+                  "flags": []
+                }
+              ],
+              "keyslots": [
+                {
+                  "id": "0",
+                  "type": "luks2",
+                  "key_bits": 512,
+                  "priority": null,
+                  "cipher": "aes-xts-plain64",
+                  "kdf": "argon2id",
+                  "kdf_hash": null,
+                  "kdf_time": 4,
+                  "kdf_memory": 416780,
+                  "kdf_cpus": 4,
+                  "kdf_iterations": null
+                }
+              ],
+              "tokens": [],
+              "digest_hashes": ["sha256"],
+              "json_size": "12288",
+              "keyslots_size": "16744448",
+              "config_flags": [],
+              "config_requirements": null,
+              "secondary_header": true
+            },
+            "mounted_at": []
+          }
+        ],
+        "boot_code": {
+          "kind": "none",
+          "first_bytes": "00000000000000000000000000000000",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": []
+      }
+    ],
+    "md_arrays": [],
+    "dm_devices": [
+      {
+        "name": "dm-0",
+        "path": "/dev/dm-0",
+        "kind": "dm",
+        "devno": "252:0",
+        "size_bytes": 66997714944,
+        "size": "62.4 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": [
+          "/dev/disk/by-diskseq/18",
+          "/dev/disk/by-id/dm-name-luks-bc000000-0000-4000-8000-000000000001",
+          "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-bc000000000040008000000000000001-luks-bc000000-0000-4000-8000-000000000001",
+          "/dev/disk/by-id/lvm-pv-uuid-bkoLVM-0000-0000-0000-0000-0000-000001",
+          "/dev/mapper/luks-bc000000-0000-4000-8000-000000000001"
+        ],
+        "holders": ["dm-1", "dm-2", "dm-6", "dm-7", "dm-8"],
+        "slaves": ["vdb3"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "LVM2_member",
+          "usage": "raid",
+          "uuid": "bkoLVM-0000-0000-0000-0000-0000-000001",
+          "label": null,
+          "version": "LVM2 001",
+          "label_sector": 1,
+          "device_size": 66997714944,
+          "data_area_offset": 1048576,
+          "metadata_areas": [
+            {
+              "offset": 4096,
+              "size": 1044480
+            }
+          ],
+          "vg_name": "qubes_dom0",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002"
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "luks-bc000000-0000-4000-8000-000000000001",
+          "dm_uuid": "CRYPT-LUKS2-bc000000000040008000000000000001-luks-bc000000-0000-4000-8000-000000000001",
+          "mapper_path": "/dev/mapper/luks-bc000000-0000-4000-8000-000000000001",
+          "target": "crypt",
+          "crypt_type": "LUKS2",
+          "luks_uuid": "bc000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "name": "dm-1",
+        "path": "/dev/dm-1",
+        "kind": "dm",
+        "devno": "252:1",
+        "size_bytes": 41943040,
+        "size": "40 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-root--pool_tmeta"],
+        "holders": ["dm-3"],
+        "slaves": ["dm-0"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-root--pool_tmeta",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000003-tmeta",
+          "mapper_path": "/dev/mapper/qubes_dom0-root--pool_tmeta",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "root-pool_tmeta",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000003",
+          "lv_layer": "tmeta"
+        }
+      },
+      {
+        "name": "dm-2",
+        "path": "/dev/dm-2",
+        "kind": "dm",
+        "devno": "252:2",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-root--pool_tdata"],
+        "holders": ["dm-3"],
+        "slaves": ["dm-0"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-root--pool_tdata",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000004-tdata",
+          "mapper_path": "/dev/mapper/qubes_dom0-root--pool_tdata",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "root-pool_tdata",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000004",
+          "lv_layer": "tdata"
+        }
+      },
+      {
+        "name": "dm-3",
+        "path": "/dev/dm-3",
+        "kind": "dm",
+        "devno": "252:3",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-root--pool-tpool"],
+        "holders": ["dm-4", "dm-5"],
+        "slaves": ["dm-1", "dm-2"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-root--pool-tpool",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000005-tpool",
+          "mapper_path": "/dev/mapper/qubes_dom0-root--pool-tpool",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "root-pool-tpool",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000005",
+          "lv_layer": "tpool"
+        }
+      },
+      {
+        "name": "dm-4",
+        "path": "/dev/dm-4",
+        "kind": "dm",
+        "devno": "252:4",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-root--pool"],
+        "holders": [],
+        "slaves": ["dm-3"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-root--pool",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000005-pool",
+          "mapper_path": "/dev/mapper/qubes_dom0-root--pool",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "root-pool",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000005",
+          "lv_layer": "pool"
+        }
+      },
+      {
+        "name": "dm-5",
+        "path": "/dev/dm-5",
+        "kind": "dm",
+        "devno": "252:5",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/23",
+          "/dev/disk/by-id/dm-name-qubes_dom0-root",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000006",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000008",
+          "/dev/mapper/qubes_dom0-root",
+          "/dev/qubes_dom0/root"
+        ],
+        "holders": [],
+        "slaves": ["dm-3"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-000000000008",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 5242880,
+          "size_bytes": 21474836480,
+          "free_blocks": 3787821,
+          "reserved_blocks": 262144,
+          "inodes": 1310720,
+          "free_inodes": 1098670,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 1024,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-000000000009",
+          "mkfs_time": 1794686113,
+          "last_mounted_on": "/",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "raid_stride": 16,
+          "raid_stripe_width": 16,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": ["/"],
+        "dm": {
+          "dm_name": "qubes_dom0-root",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000006",
+          "mapper_path": "/dev/mapper/qubes_dom0-root",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "root",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000006"
+        }
+      },
+      {
+        "name": "dm-6",
+        "path": "/dev/dm-6",
+        "kind": "dm",
+        "devno": "252:6",
+        "size_bytes": 4219469824,
+        "size": "3.9 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": [
+          "/dev/disk/by-diskseq/24",
+          "/dev/disk/by-id/dm-name-qubes_dom0-swap",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000007",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-00000000000a",
+          "/dev/mapper/qubes_dom0-swap",
+          "/dev/qubes_dom0/swap"
+        ],
+        "holders": [],
+        "slaves": ["dm-0"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "swap",
+          "usage": "other",
+          "uuid": "bc000000-0000-4000-8000-00000000000a",
+          "label": null,
+          "version": "1",
+          "page_size": 4096,
+          "last_page": 1030143,
+          "size_bytes": 4219469824,
+          "bad_pages": 0
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-swap",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000007",
+          "mapper_path": "/dev/mapper/qubes_dom0-swap",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "swap",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000007"
+        }
+      },
+      {
+        "name": "dm-7",
+        "path": "/dev/dm-7",
+        "kind": "dm",
+        "devno": "252:7",
+        "size_bytes": 37748736,
+        "size": "36 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-vm--pool_tmeta"],
+        "holders": ["dm-9"],
+        "slaves": ["dm-0"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--pool_tmeta",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000008-tmeta",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--pool_tmeta",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-pool_tmeta",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000008",
+          "lv_layer": "tmeta"
+        }
+      },
+      {
+        "name": "dm-8",
+        "path": "/dev/dm-8",
+        "kind": "dm",
+        "devno": "252:8",
+        "size_bytes": 37018927104,
+        "size": "34.5 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-vm--pool_tdata"],
+        "holders": ["dm-9"],
+        "slaves": ["dm-0"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "absent",
+          "backup_lba": 41943039,
+          "backup_at_end": false,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": false,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 296
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--pool_tdata",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000009-tdata",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--pool_tdata",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-pool_tdata",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000009",
+          "lv_layer": "tdata"
+        }
+      },
+      {
+        "name": "dm-9",
+        "path": "/dev/dm-9",
+        "kind": "dm",
+        "devno": "252:9",
+        "size_bytes": 37018927104,
+        "size": "34.5 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-vm--pool-tpool"],
+        "holders": [
+          "dm-10",
+          "dm-11",
+          "dm-12",
+          "dm-13",
+          "dm-14",
+          "dm-15",
+          "dm-16",
+          "dm-17",
+          "dm-18",
+          "dm-19",
+          "dm-20",
+          "dm-21",
+          "dm-22",
+          "dm-23",
+          "dm-24",
+          "dm-25",
+          "dm-26",
+          "dm-27",
+          "dm-28",
+          "dm-29",
+          "dm-30",
+          "dm-31",
+          "dm-32",
+          "dm-33"
+        ],
+        "slaves": ["dm-7", "dm-8"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "absent",
+          "backup_lba": 41943039,
+          "backup_at_end": false,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": false,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 296
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--pool-tpool",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000010-tpool",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--pool-tpool",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-pool-tpool",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000010",
+          "lv_layer": "tpool"
+        }
+      },
+      {
+        "name": "dm-10",
+        "path": "/dev/dm-10",
+        "kind": "dm",
+        "devno": "252:10",
+        "size_bytes": 37018927104,
+        "size": "34.5 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": false,
+        "links": ["/dev/mapper/qubes_dom0-vm--pool"],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "absent",
+          "backup_lba": 41943039,
+          "backup_at_end": false,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": false,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 296
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--pool",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000010-pool",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--pool",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-pool",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000010",
+          "lv_layer": "pool"
+        }
+      },
+      {
+        "name": "dm-11",
+        "path": "/dev/dm-11",
+        "kind": "dm",
+        "devno": "252:11",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/29",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--debian--13--xfce--private--1794687328--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000011",
+          "/dev/mapper/qubes_dom0-vm--debian--13--xfce--private--1794687328--back",
+          "/dev/qubes_dom0/vm-debian-13-xfce-private-1794687328-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--debian--13--xfce--private--1794687328--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000011",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--debian--13--xfce--private--1794687328--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-debian-13-xfce-private-1794687328-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000011"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private-1794687328-back.img",
+          "why": "qube debian-13-xfce's private volume, as qubes.xml names it",
+          "qube": "debian-13-xfce",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-12",
+        "path": "/dev/dm-12",
+        "kind": "dm",
+        "devno": "252:12",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/30",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--debian--13--xfce--root--1794687328--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000012",
+          "/dev/mapper/qubes_dom0-vm--debian--13--xfce--root--1794687328--back",
+          "/dev/qubes_dom0/vm-debian-13-xfce-root-1794687328-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 41943039,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--debian--13--xfce--root--1794687328--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000012",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--debian--13--xfce--root--1794687328--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-debian-13-xfce-root-1794687328-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000012"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root-1794687328-back.img",
+          "why": "qube debian-13-xfce's root volume, as qubes.xml names it",
+          "qube": "debian-13-xfce",
+          "volume": "root"
+        }
+      },
+      {
+        "name": "dm-13",
+        "path": "/dev/dm-13",
+        "kind": "dm",
+        "devno": "252:13",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/31",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--debian--13--xfce--root--1794688047--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000013",
+          "/dev/mapper/qubes_dom0-vm--debian--13--xfce--root--1794688047--back",
+          "/dev/qubes_dom0/vm-debian-13-xfce-root-1794688047-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 41943039,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--debian--13--xfce--root--1794688047--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000013",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--debian--13--xfce--root--1794688047--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-debian-13-xfce-root-1794688047-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000013"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root-1794688047-back.img",
+          "why": "qube debian-13-xfce's root volume, as qubes.xml names it",
+          "qube": "debian-13-xfce",
+          "volume": "root"
+        }
+      },
+      {
+        "name": "dm-14",
+        "path": "/dev/dm-14",
+        "kind": "dm",
+        "devno": "252:14",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/32",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--debian--13--xfce--private--1794688047--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000014",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-00000000000c",
+          "/dev/mapper/qubes_dom0-vm--debian--13--xfce--private--1794688047--back",
+          "/dev/qubes_dom0/vm-debian-13-xfce-private-1794688047-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-00000000000c",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497963,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131018,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-00000000000d",
+          "mkfs_time": 1794687300,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--debian--13--xfce--private--1794688047--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000014",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--debian--13--xfce--private--1794688047--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-debian-13-xfce-private-1794688047-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000014"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private-1794688047-back.img",
+          "why": "qube debian-13-xfce's private volume, as qubes.xml names it",
+          "qube": "debian-13-xfce",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-15",
+        "path": "/dev/dm-15",
+        "kind": "dm",
+        "devno": "252:15",
+        "size_bytes": 10737418240,
+        "size": "10 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/33",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--fedora--44--xfce--root--1794687737--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000015",
+          "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--root--1794687737--back",
+          "/dev/qubes_dom0/vm-fedora-44-xfce-root-1794687737-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--fedora--44--xfce--root--1794687737--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000015",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--root--1794687737--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-fedora-44-xfce-root-1794687737-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000015"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root-1794687737-back.img",
+          "why": "qube fedora-44-xfce's root volume, as qubes.xml names it",
+          "qube": "fedora-44-xfce",
+          "volume": "root"
+        }
+      },
+      {
+        "name": "dm-16",
+        "path": "/dev/dm-16",
+        "kind": "dm",
+        "devno": "252:16",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/34",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--fedora--44--xfce--private--1794687786--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000016",
+          "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--private--1794687786--back",
+          "/dev/qubes_dom0/vm-fedora-44-xfce-private-1794687786-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--fedora--44--xfce--private--1794687786--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000016",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--private--1794687786--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-fedora-44-xfce-private-1794687786-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000016"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-private-1794687786-back.img",
+          "why": "qube fedora-44-xfce's private volume, as qubes.xml names it",
+          "qube": "fedora-44-xfce",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-17",
+        "path": "/dev/dm-17",
+        "kind": "dm",
+        "devno": "252:17",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/35",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--fedora--44--xfce--root--1794687786--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000017",
+          "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--root--1794687786--back",
+          "/dev/qubes_dom0/vm-fedora-44-xfce-root-1794687786-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 41943039,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--fedora--44--xfce--root--1794687786--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000017",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--root--1794687786--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-fedora-44-xfce-root-1794687786-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000017"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root-1794687786-back.img",
+          "why": "qube fedora-44-xfce's root volume, as qubes.xml names it",
+          "qube": "fedora-44-xfce",
+          "volume": "root"
+        }
+      },
+      {
+        "name": "dm-18",
+        "path": "/dev/dm-18",
+        "kind": "dm",
+        "devno": "252:18",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/36",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--fedora--44--xfce--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000018",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-00000000000e",
+          "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--private",
+          "/dev/qubes_dom0/vm-fedora-44-xfce-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-00000000000e",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497954,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131008,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-00000000000f",
+          "mkfs_time": 1794687749,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--fedora--44--xfce--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000018",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-fedora-44-xfce-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000018"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-private.img",
+          "why": "qube fedora-44-xfce's private volume, as qubes.xml names it",
+          "qube": "fedora-44-xfce",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-19",
+        "path": "/dev/dm-19",
+        "kind": "dm",
+        "devno": "252:19",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/37",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--fedora--44--xfce--root",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000019",
+          "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--root",
+          "/dev/qubes_dom0/vm-fedora-44-xfce-root"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 41943039,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--fedora--44--xfce--root",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000019",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--fedora--44--xfce--root",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-fedora-44-xfce-root",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000019"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root.img",
+          "why": "qube fedora-44-xfce's root volume, as qubes.xml names it",
+          "qube": "fedora-44-xfce",
+          "volume": "root"
+        }
+      },
+      {
+        "name": "dm-20",
+        "path": "/dev/dm-20",
+        "kind": "dm",
+        "devno": "252:20",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/38",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--default--dvm--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000020",
+          "/dev/mapper/qubes_dom0-vm--default--dvm--private",
+          "/dev/qubes_dom0/vm-default-dvm-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--default--dvm--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000020",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--default--dvm--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-default-dvm-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000020"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-default-dvm-private.img",
+          "why": "qube default-dvm's private volume, as qubes.xml names it",
+          "qube": "default-dvm",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-21",
+        "path": "/dev/dm-21",
+        "kind": "dm",
+        "devno": "252:21",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/39",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--sys--net--private--1794688086--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000021",
+          "/dev/mapper/qubes_dom0-vm--sys--net--private--1794688086--back",
+          "/dev/qubes_dom0/vm-sys-net-private-1794688086-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--sys--net--private--1794688086--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000021",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--sys--net--private--1794688086--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-sys-net-private-1794688086-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000021"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-sys-net-private-1794688086-back.img",
+          "why": "qube sys-net's private volume, as qubes.xml names it",
+          "qube": "sys-net",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-22",
+        "path": "/dev/dm-22",
+        "kind": "dm",
+        "devno": "252:22",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/40",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--work--private--1794688007--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000022",
+          "/dev/mapper/qubes_dom0-vm--work--private--1794688007--back",
+          "/dev/qubes_dom0/vm-work-private-1794688007-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--work--private--1794688007--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000022",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--work--private--1794688007--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-work-private-1794688007-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000022"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-work-private-1794688007-back.img",
+          "why": "qube work's private volume, as qubes.xml names it",
+          "qube": "work",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-23",
+        "path": "/dev/dm-23",
+        "kind": "dm",
+        "devno": "252:23",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/41",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--vault--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000023",
+          "/dev/mapper/qubes_dom0-vm--vault--private",
+          "/dev/qubes_dom0/vm-vault-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--vault--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000023",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--vault--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-vault-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000023"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-vault-private.img",
+          "why": "qube vault's private volume, as qubes.xml names it",
+          "qube": "vault",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-24",
+        "path": "/dev/dm-24",
+        "kind": "dm",
+        "devno": "252:24",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/42",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--personal--private--1794688023--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000024",
+          "/dev/mapper/qubes_dom0-vm--personal--private--1794688023--back",
+          "/dev/qubes_dom0/vm-personal-private-1794688023-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--personal--private--1794688023--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000024",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--personal--private--1794688023--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-personal-private-1794688023-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000024"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-personal-private-1794688023-back.img",
+          "why": "qube personal's private volume, as qubes.xml names it",
+          "qube": "personal",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-25",
+        "path": "/dev/dm-25",
+        "kind": "dm",
+        "devno": "252:25",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/43",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--untrusted--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000025",
+          "/dev/mapper/qubes_dom0-vm--untrusted--private",
+          "/dev/qubes_dom0/vm-untrusted-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--untrusted--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000025",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--untrusted--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-untrusted-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000025"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-untrusted-private.img",
+          "why": "qube untrusted's private volume, as qubes.xml names it",
+          "qube": "untrusted",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-26",
+        "path": "/dev/dm-26",
+        "kind": "dm",
+        "devno": "252:26",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/44",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--default--mgmt--dvm--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000026",
+          "/dev/mapper/qubes_dom0-vm--default--mgmt--dvm--private",
+          "/dev/qubes_dom0/vm-default-mgmt-dvm-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--default--mgmt--dvm--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000026",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--default--mgmt--dvm--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-default-mgmt-dvm-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000026"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-default-mgmt-dvm-private.img",
+          "why": "qube default-mgmt-dvm's private volume, as qubes.xml names it",
+          "qube": "default-mgmt-dvm",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-27",
+        "path": "/dev/dm-27",
+        "kind": "dm",
+        "devno": "252:27",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/45",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--sys--net--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000027",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000010",
+          "/dev/mapper/qubes_dom0-vm--sys--net--private",
+          "/dev/qubes_dom0/vm-sys-net-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-000000000010",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497955,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131009,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-000000000011",
+          "mkfs_time": 1794687907,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--sys--net--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000027",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--sys--net--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-sys-net-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000027"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-sys-net-private.img",
+          "why": "qube sys-net's private volume, as qubes.xml names it",
+          "qube": "sys-net",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-28",
+        "path": "/dev/dm-28",
+        "kind": "dm",
+        "devno": "252:28",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/46",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--work--private--1794688064--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000028",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000012",
+          "/dev/mapper/qubes_dom0-vm--work--private--1794688064--back",
+          "/dev/qubes_dom0/vm-work-private-1794688064-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-000000000012",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497952,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131006,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-000000000013",
+          "mkfs_time": 1794688000,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--work--private--1794688064--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000028",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--work--private--1794688064--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-work-private-1794688064-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000028"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-work-private-1794688064-back.img",
+          "why": "qube work's private volume, as qubes.xml names it",
+          "qube": "work",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-29",
+        "path": "/dev/dm-29",
+        "kind": "dm",
+        "devno": "252:29",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/47",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--personal--private--1794688081--back",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000029",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000014",
+          "/dev/mapper/qubes_dom0-vm--personal--private--1794688081--back",
+          "/dev/qubes_dom0/vm-personal-private-1794688081-back"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-000000000014",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497952,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131006,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-000000000015",
+          "mkfs_time": 1794688017,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--personal--private--1794688081--back",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000029",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--personal--private--1794688081--back",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-personal-private-1794688081-back",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000029"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-personal-private-1794688081-back.img",
+          "why": "qube personal's private volume, as qubes.xml names it",
+          "qube": "personal",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-30",
+        "path": "/dev/dm-30",
+        "kind": "dm",
+        "devno": "252:30",
+        "size_bytes": 21474836480,
+        "size": "20 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/48",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--debian--13--xfce--root",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000030",
+          "/dev/mapper/qubes_dom0-vm--debian--13--xfce--root",
+          "/dev/qubes_dom0/vm-debian-13-xfce-root"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": {
+          "type": "gpt",
+          "sector_size": 512,
+          "disk_guid": "bc000000-0000-4000-8000-00000000000b",
+          "revision": "1.0",
+          "header_size": 92,
+          "first_usable_lba": 2048,
+          "last_usable_lba": 41943006,
+          "entries_lba": 2,
+          "entry_count": 128,
+          "entry_size": 128,
+          "primary_header_ok": true,
+          "backup_header": "ok",
+          "backup_lba": 41943039,
+          "backup_at_end": true,
+          "protective_mbr": {
+            "present": true,
+            "hybrid": false,
+            "entries": [
+              {
+                "number": 1,
+                "start_lba": 1,
+                "sectors": 41943039,
+                "start_bytes": 512,
+                "size_bytes": 21474835968,
+                "type": "0xee",
+                "type_name": "GPT",
+                "bootable": false,
+                "logical": false,
+                "extended": false,
+                "uuid": "00000000-01"
+              }
+            ]
+          },
+          "problems": []
+        },
+        "partitions_without_device": [1, 2, 3],
+        "partitions": [],
+        "boot_code": {
+          "kind": "grub2",
+          "first_bytes": "eb639000000000000000000000000000",
+          "grub_core_lba": 411648,
+          "grub_boot_drive": "0xff",
+          "grub_core_present": true,
+          "grub_core_in": "partition",
+          "post_mbr_gap": {
+            "sectors": 2047,
+            "nonzero_sectors_in_first_mib": 2
+          }
+        },
+        "content": null,
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--debian--13--xfce--root",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000030",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--debian--13--xfce--root",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-debian-13-xfce-root",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000030"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root.img",
+          "why": "qube debian-13-xfce's root volume, as qubes.xml names it",
+          "qube": "debian-13-xfce",
+          "volume": "root"
+        }
+      },
+      {
+        "name": "dm-31",
+        "path": "/dev/dm-31",
+        "kind": "dm",
+        "devno": "252:31",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/49",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--debian--13--xfce--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000031",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-00000000000c",
+          "/dev/mapper/qubes_dom0-vm--debian--13--xfce--private",
+          "/dev/qubes_dom0/vm-debian-13-xfce-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-00000000000c",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497963,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131018,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-00000000000d",
+          "mkfs_time": 1794687300,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--debian--13--xfce--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000031",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--debian--13--xfce--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-debian-13-xfce-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000031"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private.img",
+          "why": "qube debian-13-xfce's private volume, as qubes.xml names it",
+          "qube": "debian-13-xfce",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-32",
+        "path": "/dev/dm-32",
+        "kind": "dm",
+        "devno": "252:32",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/50",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--work--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000032",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000012",
+          "/dev/mapper/qubes_dom0-vm--work--private",
+          "/dev/qubes_dom0/vm-work-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-000000000012",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497952,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131006,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-000000000013",
+          "mkfs_time": 1794688000,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--work--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000032",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--work--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-work-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000032"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-work-private.img",
+          "why": "qube work's private volume, as qubes.xml names it",
+          "qube": "work",
+          "volume": "private"
+        }
+      },
+      {
+        "name": "dm-33",
+        "path": "/dev/dm-33",
+        "kind": "dm",
+        "devno": "252:33",
+        "size_bytes": 2147483648,
+        "size": "2 GiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": false,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/51",
+          "/dev/disk/by-id/dm-name-qubes_dom0-vm--personal--private",
+          "/dev/disk/by-id/dm-uuid-LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000033",
+          "/dev/disk/by-uuid/bc000000-0000-4000-8000-000000000014",
+          "/dev/mapper/qubes_dom0-vm--personal--private",
+          "/dev/qubes_dom0/vm-personal-private"
+        ],
+        "holders": [],
+        "slaves": ["dm-9"],
+        "partition_table": null,
+        "partitions": [],
+        "content": {
+          "type": "ext4",
+          "usage": "filesystem",
+          "uuid": "bc000000-0000-4000-8000-000000000014",
+          "label": null,
+          "version": "1.0",
+          "block_size": 4096,
+          "blocks": 524288,
+          "size_bytes": 2147483648,
+          "free_blocks": 497952,
+          "reserved_blocks": 0,
+          "inodes": 131072,
+          "free_inodes": 131006,
+          "inode_size": 256,
+          "inodes_per_group": 8192,
+          "blocks_per_group": 32768,
+          "first_data_block": 0,
+          "revision": 1,
+          "features": [
+            "has_journal",
+            "ext_attr",
+            "resize_inode",
+            "dir_index",
+            "orphan_file",
+            "filetype",
+            "extent",
+            "64bit",
+            "flex_bg",
+            "metadata_csum_seed",
+            "sparse_super",
+            "large_file",
+            "huge_file",
+            "dir_nlink",
+            "extra_isize",
+            "metadata_csum"
+          ],
+          "state": "clean",
+          "has_errors": false,
+          "errors_behavior": "continue",
+          "creator_os": "Linux",
+          "reserved_gdt_blocks": 255,
+          "default_hash": "half_md4",
+          "hash_seed": "bc000000-0000-4000-8000-000000000015",
+          "mkfs_time": 1794688017,
+          "last_mounted_on": "/rw",
+          "flex_bg_size": 16,
+          "descriptor_size": 64,
+          "min_extra_isize": 32,
+          "want_extra_isize": 32,
+          "journal_inode": 8
+        },
+        "mounted_at": [],
+        "dm": {
+          "dm_name": "qubes_dom0-vm--personal--private",
+          "dm_uuid": "LVM-bkoLVM00000000000000000000000002bkoLVM00000000000000000000000033",
+          "mapper_path": "/dev/mapper/qubes_dom0-vm--personal--private",
+          "target": "lvm",
+          "vg": "qubes_dom0",
+          "lv": "vm-personal-private",
+          "vg_uuid": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "lv_uuid": "bkoLVM-0000-0000-0000-0000-0000-000033"
+        },
+        "raw_volume": {
+          "image": "/.bko-holt/raw/qubes_dom0/vm-personal-private.img",
+          "why": "qube personal's private volume, as qubes.xml names it",
+          "qube": "personal",
+          "volume": "private"
+        }
+      }
+    ],
+    "loop_devices": [
+      {
+        "name": "loop0",
+        "path": "/dev/loop0",
+        "kind": "loop",
+        "devno": "7:0",
+        "size_bytes": 70049792,
+        "size": "66.8 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/13",
+          "/dev/disk/by-loop-inode/253:2-275751",
+          "/dev/disk/by-loop-ref/\\x2fvar\\x2flib\\x2fsnapd\\x2fsnaps\\x2fcore24_1643.snap"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "backing_file": "/var/lib/snapd/snaps/core24_1643.snap"
+      },
+      {
+        "name": "loop1",
+        "path": "/dev/loop1",
+        "kind": "loop",
+        "devno": "7:1",
+        "size_bytes": 1581056,
+        "size": "1.5 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/14",
+          "/dev/disk/by-loop-inode/253:2-275752",
+          "/dev/disk/by-loop-ref/\\x2fvar\\x2flib\\x2fsnapd\\x2fsnaps\\x2fhwctl_123.snap"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "backing_file": "/var/lib/snapd/snaps/hwctl_123.snap"
+      },
+      {
+        "name": "loop2",
+        "path": "/dev/loop2",
+        "kind": "loop",
+        "devno": "7:2",
+        "size_bytes": 52535296,
+        "size": "50.1 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": true,
+        "links": [
+          "/dev/disk/by-diskseq/15",
+          "/dev/disk/by-loop-inode/253:2-275753",
+          "/dev/disk/by-loop-ref/\\x2fvar\\x2flib\\x2fsnapd\\x2fsnaps\\x2fsnapd_27710.snap"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": [],
+        "backing_file": "/var/lib/snapd/snaps/snapd_27710.snap"
+      }
+    ],
+    "other_devices": [
+      {
+        "name": "sr0",
+        "path": "/dev/sr0",
+        "kind": "rom",
+        "devno": "11:0",
+        "size_bytes": 1073741312,
+        "size": "1024 MiB",
+        "logical_sector_size": 512,
+        "physical_sector_size": 512,
+        "read_only": true,
+        "discard": false,
+        "links": [
+          "/dev/cdrom",
+          "/dev/disk/by-diskseq/12",
+          "/dev/disk/by-id/ata-QEMU_DVD-ROM_SERIAL1",
+          "/dev/disk/by-path/pci-0000:00:1f.2-ata-3",
+          "/dev/disk/by-path/pci-0000:00:1f.2-ata-3.0"
+        ],
+        "holders": [],
+        "slaves": [],
+        "partition_table": null,
+        "partitions": [],
+        "content": null,
+        "mounted_at": []
+      }
+    ],
+    "lvm": {
+      "volume_groups": [
+        {
+          "name": "qubes_dom0",
+          "id": "bkoLVM-0000-0000-0000-0000-0000-000002",
+          "seqno": 149,
+          "format": "lvm2",
+          "status": ["RESIZEABLE", "READ", "WRITE"],
+          "flags": [],
+          "extent_size_bytes": 4194304,
+          "max_lv": 0,
+          "max_pv": 0,
+          "metadata_copies": 0,
+          "physical_volumes": [
+            {
+              "name": "pv0",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000001",
+              "device_hint": "/dev/mapper/luks-bc000000-0000-4000-8000-000000000001",
+              "dev_size_bytes": 66997714944,
+              "pe_start_bytes": 1048576,
+              "pe_count": 15973,
+              "status": ["ALLOCATABLE"],
+              "device": "dm-0"
+            }
+          ],
+          "logical_volumes": [
+            {
+              "name": "root-pool",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000005",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1794686103,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin-pool",
+                  "metadata": "root-pool_tmeta",
+                  "pool": "root-pool_tdata",
+                  "transaction_id": 1,
+                  "chunk_size": 128,
+                  "discards": "passdown",
+                  "zero_new_blocks": 1
+                }
+              ],
+              "active_device": null,
+              "data_used_bytes": 5915017216,
+              "metadata_used_bytes": 6365184
+            },
+            {
+              "name": "root",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000006",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1794686106,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin",
+                  "thin_pool": "root-pool",
+                  "transaction_id": 0,
+                  "device_id": 1
+                }
+              ],
+              "active_device": "dm-5",
+              "mapped_bytes": 5915017216
+            },
+            {
+              "name": "swap",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000007",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 4219469824,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1794686110,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 1006,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 5140]
+                }
+              ],
+              "active_device": "dm-6"
+            },
+            {
+              "name": "vm-pool",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000010",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 37018927104,
+              "creation_host": "dom0",
+              "creation_time": 1794686898,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 8826,
+                  "type": "thin-pool",
+                  "metadata": "vm-pool_tmeta",
+                  "pool": "vm-pool_tdata",
+                  "transaction_id": 57,
+                  "chunk_size": 128,
+                  "discards": "passdown",
+                  "zero_new_blocks": 1
+                }
+              ],
+              "active_device": null,
+              "data_used_bytes": 12702515200,
+              "metadata_used_bytes": 8065024
+            },
+            {
+              "name": "vm-debian-13-xfce-private-1794687328-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000011",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687065,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 0,
+                  "device_id": 1
+                }
+              ],
+              "active_device": "dm-11",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-debian-13-xfce-root-1794687328-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000012",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "dom0",
+              "creation_time": 1794687069,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 2,
+                  "device_id": 3
+                }
+              ],
+              "active_device": "dm-12",
+              "mapped_bytes": 6061686784
+            },
+            {
+              "name": "vm-debian-13-xfce-root-1794688047-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000013",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "dom0",
+              "creation_time": 1794687293,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 3,
+                  "device_id": 4,
+                  "origin": "vm-debian-13-xfce-root-1794687328-back"
+                }
+              ],
+              "active_device": "dm-13",
+              "mapped_bytes": 6070009856
+            },
+            {
+              "name": "vm-debian-13-xfce-private-1794688047-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000014",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687293,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 5,
+                  "device_id": 6,
+                  "origin": "vm-debian-13-xfce-private-1794687328-back"
+                }
+              ],
+              "active_device": "dm-14",
+              "mapped_bytes": 103153664
+            },
+            {
+              "name": "vm-fedora-44-xfce-root-1794687737-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000015",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 10737418240,
+              "creation_host": "dom0",
+              "creation_time": 1794687483,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 2560,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 7,
+                  "device_id": 7
+                }
+              ],
+              "active_device": "dm-15",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-fedora-44-xfce-private-1794687786-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000016",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687483,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 8,
+                  "device_id": 8
+                }
+              ],
+              "active_device": "dm-16",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-fedora-44-xfce-root-1794687786-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000017",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "dom0",
+              "creation_time": 1794687485,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 9,
+                  "device_id": 9
+                }
+              ],
+              "active_device": "dm-17",
+              "mapped_bytes": 5965611008
+            },
+            {
+              "name": "vm-fedora-44-xfce-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000018",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687737,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 10,
+                  "device_id": 10,
+                  "origin": "vm-fedora-44-xfce-private-1794687786-back"
+                }
+              ],
+              "active_device": "dm-18",
+              "mapped_bytes": 103153664
+            },
+            {
+              "name": "vm-fedora-44-xfce-root",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000019",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "dom0",
+              "creation_time": 1794687738,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 11,
+                  "device_id": 11,
+                  "origin": "vm-fedora-44-xfce-root-1794687786-back"
+                }
+              ],
+              "active_device": "dm-19",
+              "mapped_bytes": 5976489984
+            },
+            {
+              "name": "vm-default-dvm-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000020",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687836,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 14,
+                  "device_id": 12
+                }
+              ],
+              "active_device": "dm-20",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-sys-net-private-1794688086-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000021",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687840,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 15,
+                  "device_id": 13
+                }
+              ],
+              "active_device": "dm-21",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-work-private-1794688007-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000022",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687845,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 16,
+                  "device_id": 14
+                }
+              ],
+              "active_device": "dm-22",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-vault-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000023",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687847,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 17,
+                  "device_id": 15
+                }
+              ],
+              "active_device": "dm-23",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-personal-private-1794688023-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000024",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687849,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 18,
+                  "device_id": 16
+                }
+              ],
+              "active_device": "dm-24",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-untrusted-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000025",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687852,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 19,
+                  "device_id": 17
+                }
+              ],
+              "active_device": "dm-25",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-default-mgmt-dvm-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000026",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687854,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 20,
+                  "device_id": 18
+                }
+              ],
+              "active_device": "dm-26",
+              "mapped_bytes": 0
+            },
+            {
+              "name": "vm-sys-net-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000027",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687886,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 22,
+                  "device_id": 20,
+                  "origin": "vm-sys-net-private-1794688086-back"
+                }
+              ],
+              "active_device": "dm-27",
+              "mapped_bytes": 103153664
+            },
+            {
+              "name": "vm-work-private-1794688064-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000028",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794687992,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 28,
+                  "device_id": 26,
+                  "origin": "vm-work-private-1794688007-back"
+                }
+              ],
+              "active_device": "dm-28",
+              "mapped_bytes": 103153664
+            },
+            {
+              "name": "vm-personal-private-1794688081-back",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000029",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794688009,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 32,
+                  "device_id": 27,
+                  "origin": "vm-personal-private-1794688023-back"
+                }
+              ],
+              "active_device": "dm-29",
+              "mapped_bytes": 86441984
+            },
+            {
+              "name": "vm-debian-13-xfce-root",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000030",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "dom0",
+              "creation_time": 1794688025,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 37,
+                  "device_id": 28,
+                  "origin": "vm-debian-13-xfce-root-1794688047-back"
+                }
+              ],
+              "active_device": "dm-30",
+              "mapped_bytes": 6085541888
+            },
+            {
+              "name": "vm-debian-13-xfce-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000031",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794688025,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 38,
+                  "device_id": 29,
+                  "origin": "vm-debian-13-xfce-private-1794688047-back"
+                }
+              ],
+              "active_device": "dm-31",
+              "mapped_bytes": 103153664
+            },
+            {
+              "name": "vm-work-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000032",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794688049,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 42,
+                  "device_id": 30,
+                  "origin": "vm-work-private-1794688064-back"
+                }
+              ],
+              "active_device": "dm-32",
+              "mapped_bytes": 103219200
+            },
+            {
+              "name": "vm-personal-private",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000033",
+              "status": ["READ", "WRITE", "VISIBLE"],
+              "flags": [],
+              "size_bytes": 2147483648,
+              "creation_host": "dom0",
+              "creation_time": 1794688066,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 512,
+                  "type": "thin",
+                  "thin_pool": "vm-pool",
+                  "transaction_id": 48,
+                  "device_id": 32,
+                  "origin": "vm-personal-private-1794688081-back"
+                }
+              ],
+              "active_device": "dm-33",
+              "mapped_bytes": 103219200
+            },
+            {
+              "name": "lvol0_pmspare",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000034",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 41943040,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1794686103,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 10,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 0]
+                }
+              ],
+              "active_device": null
+            },
+            {
+              "name": "root-pool_tmeta",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000003",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 41943040,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1794686104,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 10,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 5130]
+                }
+              ],
+              "active_device": null
+            },
+            {
+              "name": "root-pool_tdata",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000004",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 21474836480,
+              "creation_host": "localhost.localdomain",
+              "creation_time": 1794686104,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 5120,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 10]
+                }
+              ],
+              "active_device": null
+            },
+            {
+              "name": "vm-pool_tmeta",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000008",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 37748736,
+              "creation_host": "dom0",
+              "creation_time": 1794686898,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 9,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 14972]
+                }
+              ],
+              "active_device": null
+            },
+            {
+              "name": "vm-pool_tdata",
+              "id": "bkoLVM-0000-0000-0000-0000-0000-000009",
+              "status": ["READ", "WRITE"],
+              "flags": [],
+              "size_bytes": 37018927104,
+              "creation_host": "dom0",
+              "creation_time": 1794686898,
+              "segments": [
+                {
+                  "start_extent": 0,
+                  "extent_count": 8826,
+                  "type": "striped",
+                  "stripe_count": 1,
+                  "stripes": ["pv0", 6146]
+                }
+              ],
+              "active_device": null
+            }
+          ],
+          "creation_host": "dom0",
+          "creation_time": 1794688087
+        }
+      ]
+    },
+    "zfs": {
+      "pools_from_labels": [],
+      "zpool_cache": null,
+      "tools": null
+    },
+    "btrfs": [],
+    "xfs_external_logs": [],
+    "mounts": [
+      {
+        "target": "/",
+        "source": "/dev/mapper/qubes_dom0-root",
+        "fstype": "ext4",
+        "devno": "252:5",
+        "device": "dm-5",
+        "root": "/",
+        "options": "ro,relatime",
+        "super_options": "ro,stripe=16",
+        "size_bytes": 20957446144,
+        "used_bytes": 5442531328,
+        "available_bytes": 14424395776
+      },
+      {
+        "target": "/boot",
+        "source": "/dev/vdb2",
+        "fstype": "ext4",
+        "devno": "253:18",
+        "device": "vdb2",
+        "root": "/",
+        "options": "ro,relatime",
+        "super_options": "ro",
+        "size_bytes": 1020702720,
+        "used_bytes": 65261568,
+        "available_bytes": 884977664
+      },
+      {
+        "target": "/boot/efi",
+        "source": "/dev/vdb1",
+        "fstype": "vfat",
+        "devno": "253:17",
+        "device": "vdb1",
+        "root": "/",
+        "options": "ro,relatime",
+        "super_options": "ro,fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro",
+        "size_bytes": 627875840,
+        "used_bytes": 34037760,
+        "available_bytes": 593838080
+      },
+      {
+        "target": "/mnt",
+        "source": "bkoshare",
+        "fstype": "9p",
+        "devno": "0:58",
+        "device": null,
+        "root": "/",
+        "options": "ro,relatime",
+        "super_options": "ro,access=client,trans=virtio",
+        "size_bytes": 1930350428160,
+        "used_bytes": 1558605856768,
+        "available_bytes": 371744571392
+      }
+    ],
+    "physical_root": "/",
+    "backup_sources": [
+      {
+        "path": "/",
+        "from": "/",
+        "device": "dm-5",
+        "fstype": "ext4",
+        "source": "/dev/mapper/qubes_dom0-root",
+        "subvol": null
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private-1794687328-back.img",
+        "from": null,
+        "device": "dm-11",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-debian-13-xfce-private-1794687328-back",
+        "subvol": null,
+        "note": "a raw volume (qube debian-13-xfce's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-debian-13-xfce-private-1794687328-back TREE/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private-1794687328-back.img`); load writes it back to qubes_dom0/vm-debian-13-xfce-private-1794687328-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private-1794688047-back.img",
+        "from": null,
+        "device": "dm-14",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-debian-13-xfce-private-1794688047-back",
+        "subvol": null,
+        "note": "a raw volume (qube debian-13-xfce's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-debian-13-xfce-private-1794688047-back TREE/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private-1794688047-back.img`); load writes it back to qubes_dom0/vm-debian-13-xfce-private-1794688047-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private.img",
+        "from": null,
+        "device": "dm-31",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-debian-13-xfce-private",
+        "subvol": null,
+        "note": "a raw volume (qube debian-13-xfce's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-debian-13-xfce-private TREE/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-private.img`); load writes it back to qubes_dom0/vm-debian-13-xfce-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root-1794687328-back.img",
+        "from": null,
+        "device": "dm-12",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-debian-13-xfce-root-1794687328-back",
+        "subvol": null,
+        "note": "a raw volume (qube debian-13-xfce's root volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-debian-13-xfce-root-1794687328-back TREE/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root-1794687328-back.img`); load writes it back to qubes_dom0/vm-debian-13-xfce-root-1794687328-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root-1794688047-back.img",
+        "from": null,
+        "device": "dm-13",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-debian-13-xfce-root-1794688047-back",
+        "subvol": null,
+        "note": "a raw volume (qube debian-13-xfce's root volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-debian-13-xfce-root-1794688047-back TREE/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root-1794688047-back.img`); load writes it back to qubes_dom0/vm-debian-13-xfce-root-1794688047-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root.img",
+        "from": null,
+        "device": "dm-30",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-debian-13-xfce-root",
+        "subvol": null,
+        "note": "a raw volume (qube debian-13-xfce's root volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-debian-13-xfce-root TREE/.bko-holt/raw/qubes_dom0/vm-debian-13-xfce-root.img`); load writes it back to qubes_dom0/vm-debian-13-xfce-root"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-default-dvm-private.img",
+        "from": null,
+        "device": "dm-20",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-default-dvm-private",
+        "subvol": null,
+        "note": "a raw volume (qube default-dvm's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-default-dvm-private TREE/.bko-holt/raw/qubes_dom0/vm-default-dvm-private.img`); load writes it back to qubes_dom0/vm-default-dvm-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-default-mgmt-dvm-private.img",
+        "from": null,
+        "device": "dm-26",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-default-mgmt-dvm-private",
+        "subvol": null,
+        "note": "a raw volume (qube default-mgmt-dvm's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-default-mgmt-dvm-private TREE/.bko-holt/raw/qubes_dom0/vm-default-mgmt-dvm-private.img`); load writes it back to qubes_dom0/vm-default-mgmt-dvm-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-private-1794687786-back.img",
+        "from": null,
+        "device": "dm-16",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-fedora-44-xfce-private-1794687786-back",
+        "subvol": null,
+        "note": "a raw volume (qube fedora-44-xfce's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-fedora-44-xfce-private-1794687786-back TREE/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-private-1794687786-back.img`); load writes it back to qubes_dom0/vm-fedora-44-xfce-private-1794687786-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-private.img",
+        "from": null,
+        "device": "dm-18",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-fedora-44-xfce-private",
+        "subvol": null,
+        "note": "a raw volume (qube fedora-44-xfce's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-fedora-44-xfce-private TREE/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-private.img`); load writes it back to qubes_dom0/vm-fedora-44-xfce-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root-1794687737-back.img",
+        "from": null,
+        "device": "dm-15",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-fedora-44-xfce-root-1794687737-back",
+        "subvol": null,
+        "note": "a raw volume (qube fedora-44-xfce's root volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-fedora-44-xfce-root-1794687737-back TREE/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root-1794687737-back.img`); load writes it back to qubes_dom0/vm-fedora-44-xfce-root-1794687737-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root-1794687786-back.img",
+        "from": null,
+        "device": "dm-17",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-fedora-44-xfce-root-1794687786-back",
+        "subvol": null,
+        "note": "a raw volume (qube fedora-44-xfce's root volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-fedora-44-xfce-root-1794687786-back TREE/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root-1794687786-back.img`); load writes it back to qubes_dom0/vm-fedora-44-xfce-root-1794687786-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root.img",
+        "from": null,
+        "device": "dm-19",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-fedora-44-xfce-root",
+        "subvol": null,
+        "note": "a raw volume (qube fedora-44-xfce's root volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-fedora-44-xfce-root TREE/.bko-holt/raw/qubes_dom0/vm-fedora-44-xfce-root.img`); load writes it back to qubes_dom0/vm-fedora-44-xfce-root"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-personal-private-1794688023-back.img",
+        "from": null,
+        "device": "dm-24",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-personal-private-1794688023-back",
+        "subvol": null,
+        "note": "a raw volume (qube personal's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-personal-private-1794688023-back TREE/.bko-holt/raw/qubes_dom0/vm-personal-private-1794688023-back.img`); load writes it back to qubes_dom0/vm-personal-private-1794688023-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-personal-private-1794688081-back.img",
+        "from": null,
+        "device": "dm-29",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-personal-private-1794688081-back",
+        "subvol": null,
+        "note": "a raw volume (qube personal's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-personal-private-1794688081-back TREE/.bko-holt/raw/qubes_dom0/vm-personal-private-1794688081-back.img`); load writes it back to qubes_dom0/vm-personal-private-1794688081-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-personal-private.img",
+        "from": null,
+        "device": "dm-33",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-personal-private",
+        "subvol": null,
+        "note": "a raw volume (qube personal's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-personal-private TREE/.bko-holt/raw/qubes_dom0/vm-personal-private.img`); load writes it back to qubes_dom0/vm-personal-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-sys-net-private-1794688086-back.img",
+        "from": null,
+        "device": "dm-21",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-sys-net-private-1794688086-back",
+        "subvol": null,
+        "note": "a raw volume (qube sys-net's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-sys-net-private-1794688086-back TREE/.bko-holt/raw/qubes_dom0/vm-sys-net-private-1794688086-back.img`); load writes it back to qubes_dom0/vm-sys-net-private-1794688086-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-sys-net-private.img",
+        "from": null,
+        "device": "dm-27",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-sys-net-private",
+        "subvol": null,
+        "note": "a raw volume (qube sys-net's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-sys-net-private TREE/.bko-holt/raw/qubes_dom0/vm-sys-net-private.img`); load writes it back to qubes_dom0/vm-sys-net-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-untrusted-private.img",
+        "from": null,
+        "device": "dm-25",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-untrusted-private",
+        "subvol": null,
+        "note": "a raw volume (qube untrusted's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-untrusted-private TREE/.bko-holt/raw/qubes_dom0/vm-untrusted-private.img`); load writes it back to qubes_dom0/vm-untrusted-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-vault-private.img",
+        "from": null,
+        "device": "dm-23",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-vault-private",
+        "subvol": null,
+        "note": "a raw volume (qube vault's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-vault-private TREE/.bko-holt/raw/qubes_dom0/vm-vault-private.img`); load writes it back to qubes_dom0/vm-vault-private"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-work-private-1794688007-back.img",
+        "from": null,
+        "device": "dm-22",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-work-private-1794688007-back",
+        "subvol": null,
+        "note": "a raw volume (qube work's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-work-private-1794688007-back TREE/.bko-holt/raw/qubes_dom0/vm-work-private-1794688007-back.img`); load writes it back to qubes_dom0/vm-work-private-1794688007-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-work-private-1794688064-back.img",
+        "from": null,
+        "device": "dm-28",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-work-private-1794688064-back",
+        "subvol": null,
+        "note": "a raw volume (qube work's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-work-private-1794688064-back TREE/.bko-holt/raw/qubes_dom0/vm-work-private-1794688064-back.img`); load writes it back to qubes_dom0/vm-work-private-1794688064-back"
+      },
+      {
+        "path": "/.bko-holt/raw/qubes_dom0/vm-work-private.img",
+        "from": null,
+        "device": "dm-32",
+        "fstype": "raw",
+        "source": "/dev/qubes_dom0/vm-work-private",
+        "subvol": null,
+        "note": "a raw volume (qube work's private volume, as qubes.xml names it): the LV's bytes as a sparse image file at this path of the backup's tree, not a mount (e.g. `cp --sparse=always /dev/qubes_dom0/vm-work-private TREE/.bko-holt/raw/qubes_dom0/vm-work-private.img`); load writes it back to qubes_dom0/vm-work-private"
+      },
+      {
+        "path": "/boot",
+        "from": "/boot",
+        "device": "vdb2",
+        "fstype": "ext4",
+        "source": "/dev/vdb2",
+        "subvol": null
+      },
+      {
+        "path": "/boot/efi",
+        "from": "/boot/efi",
+        "device": "vdb1",
+        "fstype": "vfat",
+        "source": "/dev/vdb1",
+        "subvol": null
+      },
+      {
+        "path": "/mnt",
+        "from": "/mnt",
+        "device": null,
+        "fstype": "9p",
+        "source": "bkoshare",
+        "subvol": null
+      }
+    ],
+    "swaps": [
+      {
+        "file": "/swap.img",
+        "type": "file",
+        "size_bytes": 2147479552,
+        "used_bytes": 0,
+        "priority": -1,
+        "device": null
+      }
+    ],
+    "fstab": [
+      {
+        "spec": "UUID=bc000000-0000-4000-8000-000000000008",
+        "file": "/",
+        "type": "ext4",
+        "options": "defaults,x-systemd.device-timeout=0,discard",
+        "freq": 1,
+        "passno": 1,
+        "resolves_to": "dm-5"
+      },
+      {
+        "spec": "UUID=bc000000-0000-4000-8000-000000000005",
+        "file": "/boot",
+        "type": "ext4",
+        "options": "defaults,discard",
+        "freq": 1,
+        "passno": 2,
+        "resolves_to": "vdb2"
+      },
+      {
+        "spec": "UUID=BC00-0001",
+        "file": "/boot/efi",
+        "type": "vfat",
+        "options": "umask=0077,shortname=winnt,discard",
+        "freq": 0,
+        "passno": 2,
+        "resolves_to": "vdb1"
+      },
+      {
+        "spec": "UUID=bc000000-0000-4000-8000-00000000000a",
+        "file": "none",
+        "type": "swap",
+        "options": "defaults,x-systemd.device-timeout=0",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "dm-6"
+      }
+    ],
+    "crypttab": [
+      {
+        "name": "luks-bc000000-0000-4000-8000-000000000001",
+        "device": "UUID=bc000000-0000-4000-8000-000000000001",
+        "key_file": null,
+        "options": ["discard"],
+        "resolves_to": "vdb3"
+      }
+    ],
+    "mdadm_conf": null,
+    "sys_tz_minuteswest": 0,
+    "qubes": {
+      "xml": "/var/lib/qubes/qubes.xml",
+      "pools": [
+        {
+          "name": "varlibqubes",
+          "driver": "file",
+          "dir_path": "/var/lib/qubes",
+          "revisions_to_keep": "1"
+        },
+        {
+          "name": "linux-kernel",
+          "driver": "linux-kernel",
+          "dir_path": "/var/lib/qubes/vm-kernels"
+        },
+        {
+          "name": "vm-pool",
+          "driver": "lvm_thin",
+          "volume_group": "qubes_dom0",
+          "thin_pool": "vm-pool",
+          "revisions_to_keep": "2"
+        }
+      ],
+      "volumes": [
+        {
+          "qube": "debian-13-xfce",
+          "class": "TemplateVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-debian-13-xfce-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "debian-13-xfce",
+          "class": "TemplateVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-debian-13-xfce-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "debian-13-xfce",
+          "class": "TemplateVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-debian-13-xfce-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "debian-13-xfce",
+          "class": "TemplateVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "default-dvm",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-default-dvm-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "default-dvm",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-default-dvm-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "default-dvm",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-default-dvm-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "default-dvm",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "default-mgmt-dvm",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-default-mgmt-dvm-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "default-mgmt-dvm",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-default-mgmt-dvm-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "default-mgmt-dvm",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-default-mgmt-dvm-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "default-mgmt-dvm",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "fedora-44-xfce",
+          "class": "TemplateVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-fedora-44-xfce-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "fedora-44-xfce",
+          "class": "TemplateVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-fedora-44-xfce-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "fedora-44-xfce",
+          "class": "TemplateVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-fedora-44-xfce-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "fedora-44-xfce",
+          "class": "TemplateVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "personal",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-personal-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "personal",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-personal-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "personal",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-personal-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "personal",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "sys-firewall",
+          "class": "DispVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-sys-firewall-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "sys-firewall",
+          "class": "DispVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-sys-firewall-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "sys-firewall",
+          "class": "DispVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-sys-firewall-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 12884901888,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "sys-firewall",
+          "class": "DispVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "sys-net",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-sys-net-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "sys-net",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-sys-net-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "sys-net",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-sys-net-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "sys-net",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "untrusted",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-untrusted-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "untrusted",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-untrusted-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "untrusted",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-untrusted-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "untrusted",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "vault",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-vault-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "vault",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-vault-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "vault",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-vault-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "vault",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        },
+        {
+          "qube": "work",
+          "class": "AppVM",
+          "volume": "root",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-work-root",
+          "revisions_to_keep": 2,
+          "size_bytes": 21474836480,
+          "snap_on_start": true,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "work",
+          "class": "AppVM",
+          "volume": "private",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-work-private",
+          "revisions_to_keep": 2,
+          "size_bytes": 2147483648,
+          "snap_on_start": false,
+          "save_on_stop": true,
+          "rw": true
+        },
+        {
+          "qube": "work",
+          "class": "AppVM",
+          "volume": "volatile",
+          "pool": "vm-pool",
+          "vid": "qubes_dom0/vm-work-volatile",
+          "revisions_to_keep": 2,
+          "size_bytes": 10737418240,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": true
+        },
+        {
+          "qube": "work",
+          "class": "AppVM",
+          "volume": "kernel",
+          "pool": "linux-kernel",
+          "vid": "6.18.51-1.fc41",
+          "revisions_to_keep": 0,
+          "size_bytes": null,
+          "snap_on_start": false,
+          "save_on_stop": false,
+          "rw": false
+        }
+      ]
+    },
+    "covered_by_recorded": true
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "uefi",
+      "via_shim": true,
+      "package": "grub2-efi-x64",
+      "evidence": [
+        "shim's MOK variables are set",
+        "an ESP holds grubx64.efi",
+        "package grub2-efi-x64 is installed"
+      ]
+    },
+    "efi": {
+      "boot_current": "0001",
+      "boot_next": null,
+      "boot_order": ["0007", "0000", "0001", "0002", "0003", "0004", "0005", "0006"],
+      "timeout_seconds": 0,
+      "entries": [
+        {
+          "number": "0000",
+          "load_option_hex": "090100002c0055006900410070007000000004071400000000bc00000040800000000000001604061400000000bc0000004080000000000000177fff0400",
+          "description": "UiApp",
+          "active": true,
+          "hidden": true,
+          "category": "app",
+          "in_boot_order": 1,
+          "device_path": ["Fv(bc000000-0000-4000-8000-000000000016)/FvFile(bc000000-0000-4000-8000-000000000017)"],
+          "file": null,
+          "optional_data_bytes": 0
+        },
+        {
+          "number": "0001",
+          "load_option_hex": "010000001600550045004600490020004d006900730063002000440065007600690063006500000002010c00d041030a000000000101060000047fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI Misc Device",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 2,
+          "device_path": ["PciRoot(0x0)/Pci(0x4,0x0)"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0002",
+          "load_option_hex": "010000001600550045004600490020004d00690073006300200044006500760069006300650020003200000002010c00d041030a000000000101060000057fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI Misc Device 2",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 3,
+          "device_path": ["PciRoot(0x0)/Pci(0x5,0x0)"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0003",
+          "load_option_hex": "0100000056005500450046004900200050005800450076003400200028004d00410043003a006200630030003000300030003000300030003000300032002900000002010c00d041030a00000000010106000002030b2500bc0000000002000000000000000000000000000000000000000000000000000001030c1b0000000000000000000000000000000000000000000000007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI PXEv4 (MAC:bc0000000002)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 4,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv4()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0004",
+          "load_option_hex": "0100000077005500450046004900200050005800450076003600200028004d00410043003a006200630030003000300030003000300030003000300032002900000002010c00d041030a00000000010106000002030b2500bc0000000002000000000000000000000000000000000000000000000000000001030d3c0000000000000000000000000000000000000000000000000000000000000000000000000000000040000000000000000000000000000000007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI PXEv6 (MAC:bc0000000002)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 5,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv6()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0005",
+          "load_option_hex": "010000005a0055004500460049002000480054005400500076003400200028004d00410043003a006200630030003000300030003000300030003000300032002900000002010c00d041030a00000000010106000002030b2500bc0000000002000000000000000000000000000000000000000000000000000001030c1b000000000000000000000000000000000000000000000000031804007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI HTTPv4 (MAC:bc0000000002)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 6,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv4()/Uri()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0006",
+          "load_option_hex": "010000007b0055004500460049002000480054005400500076003600200028004d00410043003a006200630030003000300030003000300030003000300032002900000002010c00d041030a00000000010106000002030b2500bc0000000002000000000000000000000000000000000000000000000000000001030d3c000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000031804007fff04004eac0881119f594d850ee21a522c59b2",
+          "description": "UEFI HTTPv6 (MAC:bc0000000002)",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 7,
+          "device_path": ["PciRoot(0x0)/Pci(0x2,0x0)/MAC()/IPv6()/Uri()"],
+          "file": null,
+          "optional_data_bytes": 16
+        },
+        {
+          "number": "0007",
+          "load_option_hex": "0100000062005500620075006e0074007500000004012a0001000000000800000000000000d8170000000000000000bc0000004080000000000000180202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400",
+          "description": "Ubuntu",
+          "active": true,
+          "hidden": false,
+          "category": "boot",
+          "in_boot_order": 0,
+          "device_path": [
+            "HD(1,GPT,bc000000-0000-4000-8000-000000000018,0x800,0x17d800)/File(\\EFI\\ubuntu\\shimx64.efi)"
+          ],
+          "partition": {
+            "number": 1,
+            "table": "gpt",
+            "uuid": "bc000000-0000-4000-8000-000000000018",
+            "start_lba": 2048,
+            "sectors": 1562624,
+            "device": null
+          },
+          "file": "\\EFI\\ubuntu\\shimx64.efi",
+          "optional_data_bytes": 0
+        }
+      ],
+      "loader_interface": {
+        "loader_info": null,
+        "loader_device_partuuid": null,
+        "loader_image_identifier": null,
+        "loader_entry_selected": null,
+        "loader_entry_default": null,
+        "stub_info": null
+      },
+      "shim_variables": ["MokListRT", "MokListTrustedRT", "MokListXRT", "SbatLevelRT"]
+    },
+    "esps": [
+      {
+        "device": "vdb1",
+        "mounted_at": "/boot/efi",
+        "contents": {
+          "files": [
+            {
+              "path": "EFI/BOOT/BOOTX64.EFI",
+              "size": 2588144,
+              "same_as": "EFI/qubes/grubx64.efi"
+            },
+            {
+              "path": "EFI/qubes/grub.cfg",
+              "size": 144
+            },
+            {
+              "path": "EFI/qubes/grub.cfg.rpmsave",
+              "size": 7701
+            },
+            {
+              "path": "EFI/qubes/grubx64.efi",
+              "size": 2588144,
+              "same_as": "EFI/BOOT/BOOTX64.EFI"
+            },
+            {
+              "path": "EFI/qubes/xen-4.19.5.efi",
+              "size": 28823262
+            }
+          ],
+          "debian_grub_stub": null
+        }
+      }
+    ],
+    "grub": {
+      "dir": "/boot/grub2",
+      "installed_platforms": [],
+      "grub_cfg": {
+        "entries": [
+          "Qubes, with Xen hypervisor",
+          "Advanced options for Qubes (with Xen hypervisor)>Xen hypervisor, version 4.19.5>Qubes, with Xen 4.19.5 and Linux 6.18.51-1.qubes.fc41.x86_64",
+          "UEFI Firmware Settings"
+        ],
+        "search_uuids": ["bc000000-0000-4000-8000-000000000005"],
+        "modules": [
+          "all_video",
+          "efi_gop",
+          "efi_uga",
+          "ieee1275_fb",
+          "vbe",
+          "vga",
+          "video_bochs",
+          "video_cirrus",
+          "increment",
+          "part_gpt",
+          "ext2",
+          "multiboot2"
+        ],
+        "default_linux": null,
+        "default_initrd": null,
+        "lang": null
+      },
+      "grubenv": {
+        "saved_entry": "bd000000000040008000000000000001-6.18.51-1.qubes.fc41.x86_64",
+        "boot_success": "1"
+      },
+      "default_grub": {
+        "GRUB_TIMEOUT": "5",
+        "GRUB_DISTRIBUTOR": "$(sed 's, release .*$,,g' /etc/system-release)",
+        "GRUB_DEFAULT": "saved",
+        "GRUB_DISABLE_SUBMENU": "false",
+        "GRUB_TERMINAL_OUTPUT": "console",
+        "GRUB_CMDLINE_LINUX": "rd.luks.uuid=luks-bc000000-0000-4000-8000-000000000001 rd.lvm.lv=qubes_dom0/root rd.lvm.lv=qubes_dom0/swap initcall_blacklist=print_s5_reset_status_mmio console=hvc0",
+        "GRUB_DISABLE_RECOVERY": "true",
+        "GRUB_THEME": "/boot/grub2/themes/qubes/theme.txt",
+        "GRUB_CMDLINE_XEN_DEFAULT": "console=com1 com1=115200,8n1  dom0_mem=min:1024M dom0_mem=max:4096M ucode=scan smt=off gnttab_max_frames=2048 gnttab_max_maptrack_frames=4096",
+        "GRUB_DISABLE_OS_PROBER": "true"
+      },
+      "debconf": null
+    },
+    "systemd_boot": null,
+    "kernels": {
+      "installed": [
+        {
+          "version": "6.18.51-1.qubes.fc41.x86_64",
+          "vmlinuz_bytes": 13582848,
+          "initrd_bytes": 36102207,
+          "config": true,
+          "running": false,
+          "modules_installed": true
+        }
+      ],
+      "symlinks": {}
+    },
+    "cmdline": {
+      "raw": "BOOT_IMAGE=/boot/vmlinuz-7.0.0-43-generic root=UUID=bc000000-0000-4000-8000-000000000019 ro console=tty0 console=ttyS0,115200n8 crashkernel=2G-4G:320M,4G-32G:512M,32G-64G:1024M,64G-128G:2048M,128G-:4096M",
+      "words": [
+        "BOOT_IMAGE=/boot/vmlinuz-7.0.0-43-generic",
+        "root=UUID=bc000000-0000-4000-8000-000000000019",
+        "ro",
+        "console=tty0",
+        "console=ttyS0,115200n8",
+        "crashkernel=2G-4G:320M,4G-32G:512M,32G-64G:1024M,64G-128G:2048M,128G-:4096M"
+      ],
+      "storage": {
+        "BOOT_IMAGE": "/boot/vmlinuz-7.0.0-43-generic",
+        "root": "UUID=bc000000-0000-4000-8000-000000000019",
+        "ro": ""
+      }
+    },
+    "kernel_cmdline_file": null,
+    "initramfs": {
+      "generator": "dracut",
+      "modules": null,
+      "compress": null,
+      "resume": null,
+      "crypttab_in_initramfs": true
+    },
+    "packages": {
+      "grub2-common": "2.06-8.fc41",
+      "efibootmgr": "18-7.fc41",
+      "dracut": "103-4.fc41",
+      "mdadm": "4.3-4.fc41",
+      "lvm2": "2.03.25-4.fc41",
+      "cryptsetup": "2.8.1-1.fc41",
+      "tpm2-tools": "5.7-2.fc41",
+      "btrfs-progs": "6.17.1-1.fc41",
+      "xfsprogs": "6.9.0-1.fc41",
+      "e2fsprogs": "1.47.1-6.fc41",
+      "dosfstools": "4.2-13.fc41",
+      "exfatprogs": "1.3.0-2.fc41",
+      "ntfs-3g": "2022.10.3-9.fc41",
+      "f2fs-tools": "1.16.0-5.fc41",
+      "grub2-efi-x64": "2.06-8.fc41",
+      "grub2-tools": "2.06-8.fc41",
+      "selinux-policy-targeted": "41.47-1.fc41",
+      "kernel-modules": "6.18.51-1.qubes.fc41",
+      "xen": "4.19.5-2.fc41",
+      "xen-hypervisor": "4.19.5-2.fc41",
+      "xen-runtime": "4.19.5-2.fc41",
+      "qubes-core-dom0": "4.3.51-1.fc41",
+      "qubes-release": "4.3-6.fc41"
+    },
+    "package_db": "rpm",
+    "xen": {
+      "version": "4.19.5",
+      "versions": ["4.19.5"],
+      "hypervisors": ["/boot/xen-4.19.5.gz"],
+      "grub_d_20_linux_xen": true,
+      "cmdline_xen_default": "console=com1 com1=115200,8n1  dom0_mem=min:1024M dom0_mem=max:4096M ucode=scan smt=off gnttab_max_frames=2048 gnttab_max_maptrack_frames=4096",
+      "cmdline_linux": "rd.luks.uuid=luks-bc000000-0000-4000-8000-000000000001 rd.lvm.lv=qubes_dom0/root rd.lvm.lv=qubes_dom0/swap initcall_blacklist=print_s5_reset_status_mmio console=hvc0",
+      "grub_cfg": "/boot/grub2/grub.cfg",
+      "entries": [
+        {
+          "title": "Qubes, with Xen hypervisor",
+          "multiboot2": "/xen-4.19.5.gz placeholder  console=com1 com1=115200,8n1  dom0_mem=min:1024M dom0_mem=max:4096M ucode=scan smt=off gnttab_max_frames=2048 gnttab_max_maptrack_frames=4096 ${xen_rm_opts}",
+          "modules": [
+            "/vmlinuz-6.18.51-1.qubes.fc41.x86_64 placeholder root=/dev/mapper/qubes_dom0-root ro rd.luks.uuid=luks-bc000000-0000-4000-8000-000000000001 rd.lvm.lv=qubes_dom0/root rd.lvm.lv=qubes_dom0/swap initcall_blacklist=print_s5_reset_status_mmio console=hvc0",
+            "--nounzip   /initramfs-6.18.51-1.qubes.fc41.x86_64.img"
+          ]
+        },
+        {
+          "title": "Qubes, with Xen 4.19.5 and Linux 6.18.51-1.qubes.fc41.x86_64",
+          "multiboot2": "/xen-4.19.5.gz placeholder  console=com1 com1=115200,8n1  dom0_mem=min:1024M dom0_mem=max:4096M ucode=scan smt=off gnttab_max_frames=2048 gnttab_max_maptrack_frames=4096 ${xen_rm_opts}",
+          "modules": [
+            "/vmlinuz-6.18.51-1.qubes.fc41.x86_64 placeholder root=/dev/mapper/qubes_dom0-root ro rd.luks.uuid=luks-bc000000-0000-4000-8000-000000000001 rd.lvm.lv=qubes_dom0/root rd.lvm.lv=qubes_dom0/swap initcall_blacklist=print_s5_reset_status_mmio console=hvc0",
+            "--nounzip   /initramfs-6.18.51-1.qubes.fc41.x86_64.img"
+          ]
+        }
+      ]
+    }
+  },
+  "keyboard": {
+    "console": {
+      "source": "/etc/vconsole.conf",
+      "native": "us",
+      "cmdline": null
+    },
+    "boot_prompt": {
+      "where": "initramfs",
+      "builder": "dracut",
+      "native": "us",
+      "us_fallback": false,
+      "why": "dracut's i18n module loads vconsole.conf's KEYMAP (luks-bc000000-0000-4000-8000-000000000001)",
+      "xkb": {
+        "layout": "us",
+        "variant": null
+      }
+    },
+    "prompts": [
+      {
+        "kind": "luks",
+        "name": "luks-bc000000-0000-4000-8000-000000000001",
+        "uuid": "bc000000-0000-4000-8000-000000000001",
+        "device": "vdb3",
+        "where": "initramfs",
+        "xkb": {
+          "layout": "us",
+          "variant": null
+        }
+      }
+    ],
+    "xkb": {
+      "source": "/etc/X11/xorg.conf.d/00-keyboard.conf",
+      "model": "pc105",
+      "layout": "us",
+      "variant": null,
+      "options": null
+    },
+    "desktop": null,
+    "at_setup": null,
+    "canonical": {
+      "layout": "us",
+      "variant": null,
+      "from": "xkb"
+    },
+    "notes": []
+  },
+  "time": {
+    "zone": "UTC",
+    "zone_from": "symlink",
+    "zone_file": "/etc/localtime",
+    "posix_rule": "UTC0",
+    "utc_offset_seconds": 0,
+    "abbreviation": "UTC",
+    "measured_at": "2026-12-27T13:44:08Z",
+    "rtc": "utc",
+    "rtc_from": "/etc/adjtime"
+  },
+  "warnings": []
+}

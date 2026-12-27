@@ -129,7 +129,8 @@ need_of() { gawk -F'|' '{k=$2
     else if (k == "link") n="link"; else if (k == "rdev") n="dev"; else if (k == "sparse") n="sparse"
     else n="content"; print n "\t" $0}'; }
 # diff two manifests, one line per differing fact: "NEED<TAB>< or >PATH|KEY|VALUE"
-mdiff() { diff "$1" "$2" | grep -E '^[<>]' | sed 's/^\([<>]\) /\1/' | gawk '{print substr($0,1,1) "\t" substr($0,2)}' |
+# (a diff that dies, exit above 1, is one too, of the contents)
+mdiff() { { diff "$1" "$2"; [ $? -le 1 ] || printf '\n< no comparison|diff|died\n'; } | grep -E '^[<>]' | sed 's/^\([<>]\) /\1/' | gawk '{print substr($0,1,1) "\t" substr($0,2)}' |
     while IFS=$'\t' read -r side line; do printf '%s\n' "$line" | need_of | sed "s/\t/\t$side/"; done; }
 # The stores' paths in a manifest diff (anc/data/gnu/store..., real-store...)
 instore() { grep -E $'\t''[<>]anc/data/gnu/(store|real-store)(/|[|])'; }
@@ -337,7 +338,8 @@ done
 lk_ru="" lk_rs="" meta=""
 for d in $DIRS restic-restic-over rustic-rustic-over; do
     sf=$L/$d.store; [ -f $sf ] || { meta="$meta $d: no restore;"; continue; }
-    sd=$(diff $L/src.store $sf | grep -E '^[<>]' | head -3 | tr '\n' ' ')
+    sd=$(diff $L/src.store $sf) || [ $? = 1 ] || meta="$meta $d: no comparison of the stores;"
+    sd=$(echo "$sd" | grep -E '^[<>]' | head -3 | tr '\n' ' ')
     ml=$(gawk -F'\t' -v d=$d '$1 == d && $2 == "link" {print $3}' <(instore <$L/all.diff) | head -3 | tr '\n' ' ')
     mm=$(gawk -F'\t' -v d=$d '$1 == d && $2 != "link" {print $2 ": " $3}' <(instore <$L/all.diff) | head -3 | tr '\n' ' ')
     lk="${sd}${ml}"

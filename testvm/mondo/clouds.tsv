@@ -1,0 +1,18 @@
+# The older systems that old.sh backs up with Mondo 3.2.2: the makers' official cloud
+# images, for throwaway machines.  Read by cloud-fetch.sh and old.sh.  Tabs between:
+#   NAME, IMAGE, SUMS (the maker's list with the image's checksum), HOSTS that a download
+#   may come from (more than one: commas), SHA256 of the image, or - until it is known:
+#   cloud-fetch.sh says it, and old.sh uses no image without it.
+# cloud.debian.org is a name of mirror.accum.se, and sends a download on to a machine of
+# the same place (*.ftp.acc.umu.se).  download.opensuse.org sends it on to anybody's
+# mirror; downloadcontent.opensuse.org is openSUSE's own, and doesn't.
+# The names have the build in them, so that no file changes under its name.
+#   debian11     the last one there is.  "generic" has Debian's usual kernel, "genericcloud"
+#                one with few drivers.  One ext4, and an ESP; GRUB for BIOS and for UEFI
+#   rocky9       the one with LVM: / is a logical volume (XFS), /boot is beside it
+#   leap15.6     the one with cloud-init.  What file system it has shows in the run
+#                (facts/truth.txt); its brother "kvm-and-xen" has no cloud-init, and asks
+#                on its console instead
+debian11	https://cloud.debian.org/images/cloud/bullseye/20260821-2577/debian-11-generic-amd64-20260821-2577.qcow2	https://cloud.debian.org/images/cloud/bullseye/20260821-2577/SHA512SUMS	cloud.debian.org,chuangtzu.ftp.acc.umu.se,laotzu.ftp.acc.umu.se	bbf31016b35c33ad788dee5db677dcfae304e40ea42c1a3b8e83049f47167be2
+rocky9	https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-LVM-9.9-20261112.0.x86_64.qcow2	https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-LVM-9.9-20261112.0.x86_64.qcow2.CHECKSUM	dl.rockylinux.org	8550b1a1b6cda61becae2ab3baa3d2f3f01c7c0be4b6ac5bbc398cfcd2b2a252
+leap15.6	https://downloadcontent.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-15.6.0-Cloud-Build19.146.qcow2	https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-15.6.0-Cloud-Build19.146.qcow2.sha256	downloadcontent.opensuse.org	0a5720416d423f98aacaa793a57d56ec045e3dd25cd88713952660ad00da53bd

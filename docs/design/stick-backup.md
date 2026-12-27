@@ -341,7 +341,9 @@ Built 2026-12-09:
   a time (review fix, 2026-12-10).  A
   rerun (Go on, Try again) does the same.  Not for a snapshot named
   `ID:PATH` (the old layout's: its root has its node; a note instead), nor
-  on a system that isn't Linux (a note); without `--repo` the plan's note
+  on a system that isn't Linux (a note; FreeBSD has its own form since
+  2026-12-27: freebsd-stick-backup.md, "The top folder's own metadata");
+  without `--repo` the plan's note
   gives the command to run by hand.  A `snapshot_root` this bko-holt can't
   read (another schema, a bad value) refuses the plan.
 - **Review answers** (approved 2026-12-10 by the user; both built

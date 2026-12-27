@@ -286,6 +286,95 @@ With volumes or other boot environments the run ends `PARTIAL`, not `PASS`,
 because data is missing.  Snapshots get a warning only, as on Linux.
 backup-all-zfs-snapshots.md is the plan that would close these gaps.
 
+### The top folder's own metadata
+
+Built 2026-12-27 (D5; `holt/src/other/rootmeta.rs`).
+
+**Reading.**  `bko_holt::other::rootmeta::snapshot_root(DIR)` takes the path
+of the mounted tree and returns the layout's `snapshot_root`.  It writes
+nothing and moves no times.  `unread(&value)` lists what it couldn't read, a
+line each, for the backup's screen and log.  By hand, on FreeBSD:
+`bko-holt root-meta DIR --read`.
+
+**The schema.**  Linux documents are unchanged.  A FreeBSD one has the same
+members, `schema` still 1, with Linux's own three empty (`xattrs` `[]`,
+`flags` and `projid` null), and one more member, `freebsd`:
+
+| Member of `freebsd` | What it holds |
+|---|---|
+| `schema` | 1 |
+| `btime_ns` | the birth time, or null |
+| `flags` | the file flags, as `chflags` sets them |
+| `acls` | each ACL that says more than the mode: `type` (`access`, `default` or `nfs4`) and `entries` (`tag`, `id`, `perm`, `type`, `flags`: the numbers of `sys/acl.h`) |
+| `xattrs` | `namespace` (`user` or `system`), `name` (or `name_hex`, when it isn't UTF-8) and `hex`, the value |
+| `project` | ZFS's project, `id` and `inherit`, or null |
+| `unread` | what couldn't be read: `what` and `why` |
+
+| Who reads it | What happens |
+|---|---|
+| An older bko-holt | restores as before, and notes that it puts the top folder's metadata back on Linux only |
+| A layout of another system with this member | a note, and nothing is set |
+| A newer schema, or a bad value | the plan is refused by name |
+
+**Restoring.**  `bko-holt load` puts it back twice: after the files, and as
+the last step of the boot stage, which itself changes the top folder.  Before
+both it takes off the flags an earlier try set.  So Try again and Start again
+work, and a second run changes nothing.
+
+The order is: owner, project, extended attributes, mode, ACLs, times, flags.
+Then it reads the folder back.  What the target's file system can't hold is a
+warning that names it.  Any other difference makes the step fail.
+
+A layout without `snapshot_root`, or a snapshot named `ID:PATH`, restores
+exactly as before.
+
+**The comparison** (for the user, before it goes to `main`).  FreeBSD 15.1 in
+throwaway guests, 2026-12-27.  Backup with `rustic-bko --as-path /`; restore
+to a blank disk with bko-holt from before the change ("old") and after it
+("new").
+
+The special source's `/` had mode 0711, group 20, `schg` and `nodump`, an ACL
+with a user and a group entry (on UFS a default ACL too), three extended
+attributes, set times and, on ZFS, a project:
+
+| `/` after the restore | UFS, old | UFS, new | ZFS, old | ZFS, new |
+|---|---|---|---|---|
+| Mode, group | 0755, 0 | as the source | 0755, 0 | as the source |
+| `schg`, `nodump` | lost | as the source | lost | as the source |
+| ACLs | lost | as the source | lost | as the source |
+| User and system attributes | lost | as the source | lost | as the source |
+| Access, modification and birth time | the restore's | as the source | the restore's | as the source |
+| ZFS project | - | - | lost | as the source |
+| After Try again, and Start again | not run | as the source | not run | as the source |
+| In the booted system | boots | boots, `/` as the source | boots | boots, `/` as the source |
+
+| Everything else | Old against new |
+|---|---|
+| A plain `/` (0755, no flags, no ACL) | only its three times differ: the restore's before, the source's now |
+| All other files (`mtree` with SHA-256, ACLs, attributes) | the same, with a special and a plain `/`, but for load's own log, `zpool.cache` and the UFS journal, which every restore writes anew |
+| Datasets and mounts below `/` (`/var/log` and `/home` with 0711, group, ACL, `nodump`, attribute) | already came back before, and still do.  `/var/log` gets a new mtime from load's log, as before |
+
+A booted system may write in `/` itself and so move its mtime.  With a plain
+`/` it did, on UFS and ZFS, after the old and the new restore; `schg` prevents
+it.
+
+**What can't be put back:**
+
+- the ctime (when the metadata last changed): no call sets it, on any file
+  system;
+- a birth time later than the mtime (a warning);
+- what the target's file system doesn't have, when it isn't the source's kind:
+  the other kind of ACL, a ZFS project on UFS, `uchg`, `uappnd` and `uunlnk`
+  on ZFS (a warning for each);
+- what the backup couldn't read: `unread` names it for the backup's screen,
+  and the restore warns of it again.
+
+**Not tested in a guest:** a restore onto the other kind of file system, a
+refused call and an unreadable item (unit tests with a simulated file system
+only); `uchg` (`schg` was used); FreeBSD 14, GhostBSD and HardenedBSD (unit
+tests of the restore plan cover FreeBSD 14 and GhostBSD); bko-rescue's own
+Try again and Start again (the same `load` stages were run by hand).
+
 ## 5. Which systems count
 
 | System | Counts | Why |

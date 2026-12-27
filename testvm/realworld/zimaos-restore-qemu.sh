@@ -1682,12 +1682,14 @@ bs1_rustic() {
     chmod 755 "$BS1/tools/rustic-bko"
 }
 # drv NAME WORD ARGS...: the driver's WORD, as the controller runs it, with
-# the phase's conf, keys, state, lock and shims; its output in bs1/NAME.log.
+# the phase's conf, keys, state, lock, claim (here, never on Chopin) and
+# shims; its output in bs1/NAME.log.
 drv() {
     local n=$1 rc=0 t0=$SECONDS
     shift
     env PATH="$BS1/bin:$PATH" BS1_CONF="$BS1/qemu.conf" BS1_KEYS="$BS1/keys" BS1_STATE="$BS1/state" \
         BS1_LOCK_DIR="$BS1/lock" BS1_RUNS_DIR="$BS1/saved" \
+        FARM_CLAIM_HOST=local FARM_CLAIM_ID=qemu TESTBED_CLAIM_DIR="$BS1/claims" \
         BS1_HOST=127.0.0.1 BS1_PREFIX=127.0.0 TMPDIR="$BS1/tmp" \
         timeout -k 60 "${BS1_STEP_LIMIT:-10800}" "$DRIVER" "$@" </dev/null >"$BS1/$n.log" 2>&1 || rc=$?
     echo "  backshot1 $*: exit $rc, $((SECONDS - t0)) s (bs1/$n.log)"

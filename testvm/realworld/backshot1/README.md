@@ -237,8 +237,63 @@ at `wait-host`.  **Untested** on the machines.
   `verify` and `check-boot`, take a lock in
   `~/backotter-work/backshot1-locks/` (`BS1_LOCK_DIR`), which says who has it
   and goes when that process ends.  It is this controller's alone: the Mac and
-  Bigfoot don't see each other's, so agree on who uses a machine.  A detached
-  `phase1` or restore goes on when its driver dies, without the lock.
+  Bigfoot don't see each other's.  A detached `phase1` or restore goes on
+  when its driver dies, without the lock.
+- **One controller at a time per testbed**: whoever takes that lock then takes
+  the testbed's **claim** (`bs1-claim`), a file per internal disk on Chopin,
+  `/bkoscratch/test2/testbed-claim/SERIAL/claim.json`, kept by `farm-claim
+  --testbed SERIAL`.  It is the farm claim's protocol, but nothing to do with
+  the farm claim: each is taken without the other.  The claim is the
+  machine's, whatever `FARM_CLAIM_OWNER` says, so the sessions of one
+  controller share it, the lock between them.
+  - It lasts 12 h from a step's start (longer for a step whose own limit is),
+    is refreshed while a step polls and between a cycle's steps, and is
+    **left when a driver ends**, since a detached backup or restore may
+    outlive it.  A refresh never makes it end earlier.  To hand a testbed over
+    sooner: `backshot1 --on x13 claim release` on the controller that has it
+    (refused under another driver there, while a backup or restore is seen
+    running on the testbed, and while the testbed answers but can't list its
+    processes).  `farm-claim release --testbed` refuses, and names that word.
+    `backshot1 --on x13 claim show` says who has it.
+  - Refused, a step has changed nothing; it names the holder, its machine,
+    what for and until when.  The words that take no lock take no claim.
+  - Another machine's claim that **ran out** is taken over only after a look
+    at the testbed (`claim job`): refused while a BackShot1 backup, restore,
+    bootstrap or D7 job runs there, and while the testbed answers but can't
+    list its processes.  A testbed that doesn't answer can't be asked: the
+    step says so, loudly, and goes on.  That is also what a kexec installer at
+    work looks like.
+  - **Chopin unreachable**: this controller goes by its own record of its
+    claim (`SERIAL.claim`, beside the lock).  A new step starts, with a
+    warning, only while the record is good for 2 h more, or for the step's own
+    limit where that is longer (300 min for `phase1` and `phase2`, 2 h more
+    for a `cycle`, a `bootstrap`'s `--limit`); else it is refused.
+    `wait-install` only waits, so it needs no such time.  A step already under
+    way is never stopped.  `BS1_IGNORE_CLAIM=1` goes on all the same.  **It is
+    the user's override alone**, as is forcing a live claim (next): a session
+    never does either by itself.
+  - **Forcing a live claim** (`testvm/ottergrind/farm-claim take|release
+    --testbed SERIAL --force`; the user alone).  The controller that loses it
+    learns of it only from Chopin: cut off from Chopin, it goes on by its own
+    record.  So **first, on the controller that is to lose it**:
+    1. End its drivers of that testbed: `bs1-all stop`, or Ctrl-C to a
+       `backshot1` or `bs1-d7`; and look that no backup or restore runs on
+       the testbed (`backshot1 --on x13 claim job`).
+    2. `backshot1 --on x13 claim release`.  If that passes, nothing needs
+       forcing.
+    3. If Chopin doesn't answer it there: `rm
+       ~/backotter-work/backshot1-locks/SERIAL.claim`.
+
+    Then force it from the other controller.  If the losing controller can't
+    be reached at all, keep it from being used until the time its claim ended
+    (`claim show` says when, before the force): its record ends with it.
+  - What the claim **doesn't stop**: a checkout from before it (an older
+    branch's `backshot1` knows only the lock), a bootstrap script or a
+    `bko-stick-*` tool started by hand on the machine, and ssh.  Merge
+    `origin/main` before driving a testbed.
+  - Tests and rehearsals keep theirs in their own directory:
+    `FARM_CLAIM_HOST=local` and `TESTBED_CLAIM_DIR`, set beside
+    `BS1_LOCK_DIR`, which doesn't imply them.
 
 **a100 was `thinkpad`** until 2026-12-13 (and until 2026-11-17 "the Thinkpad"
 was the X13; dated records here and in docs/ keep the old name).
@@ -3823,11 +3878,15 @@ on.
 (`~/backotter-work/bs1all/`, each lane's backshot1 state in it), backshot1's
 per-testbed locks (`~/backotter-work/backshot1-locks`), the run records
 (`~/backotter-work/backshot1-runs`) and the keys (`~/.ssh/backshot1`).
-Locks are per controller, so while Bigfoot's run lives the Mac drives none
-of x13, a100, g3, not even `where`.  It runs from Bigfoot's `og1/`/`og2/`
+Locks are per controller; across controllers each lane holds its testbed's
+claim on Chopin (README, "Testbeds") from its start to its end, so the Mac's
+`backshot1` refuses every step that changes that testbed.  The words that
+only look aren't refused, but their ssh tries can make a stick refuse
+Bigfoot for a while: while the run lives the Mac runs none on its lanes, not
+even `where`.  It runs from Bigfoot's `og1/`/`og2/`
 branch head once this work is on origin (the user pushes main, Bigfoot
 merges `origin/main`, clean).  It takes no farm claim (it uses no farm
-host), but Bigfoot's link and REST server carry every lane: no
+host but Chopin's testbed claims), but Bigfoot's link and REST server carry every lane: no
 `sync-hosts`, image round or vm work starts on Bigfoot meanwhile (OtterGrind
 included).  "Only Chopin talks to Bigfoot" still holds for every other
 machine.  By hand, once, before the import:

@@ -188,6 +188,15 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   Before a second controller's run, the user makes sure the main machine has
   no farm-wide run or scheduled farm task in the window (the second account
   cannot see the main machine's schedule).
+- BackShot1's testbeds have a claim each, apart from the farm claim:
+  `backshot1`, `bs1-all` and `bs1-d7` take it on Chopin by themselves, right
+  after the local lock, and a step is refused while another controller has it
+  (`backshot1 --on x13 claim show`). It lasts 12 h after the last step; hand a
+  testbed over sooner with `backshot1 --on x13 claim release`.
+  `BS1_IGNORE_CLAIM=1` (Chopin unreachable) and
+  `farm-claim take|release --testbed SERIAL --force` are the user's alone. A
+  checkout from before the claim, and scripts started by hand on the machine,
+  bypass it: merge `origin/main` before driving a testbed.
 - The main machine's sessions keep committing on `main`. The second machine
   works on a branch `og1/<YYYYMMDD>`, `og2/<YYYYMMDD>` or `rg1/<YYYYMMDD>` cut from `origin/main`, merges
   `origin/main` into it at each cycle start (clean merges only), pushes that

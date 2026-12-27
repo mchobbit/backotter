@@ -769,8 +769,14 @@ knows (crypttab's, the initramfs's or one the dump found).  Where the source
 had more keyslots than that, a second passphrase's for one, the plan has a
 note (`luks_keyslots_lost`): how many there were, how many come back, and that
 any other passphrase or key file has to be added again on the restored system
-(`cryptsetup luksAddKey`).  Tokens' keyslots aren't counted.  A LUKS2 header
-kept by `dump --keep-luks-header` brings them all back.
+(`cryptsetup luksAddKey`, with `--pbkdf=pbkdf2` where GRUB reads /boot from a
+LUKS2 one).  A LUKS2 token's keyslot isn't counted, unless the token only marks
+a passphrase's (deepin's, `luks2-keyring`); a LUKS1 one clevis bound is, as the
+dump doesn't record luksmeta, which says so.  Where crypttab has a key file, no
+`--key-file` is given and no passphrase is asked for, an older note stands
+instead: only the key file's keyslot comes back (its code in `--json` is
+`other`).  A LUKS2 header kept by `dump --keep-luks-header` brings them all
+back, but for one with a requirement that load refuses (above).
 
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of

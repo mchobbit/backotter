@@ -20352,8 +20352,66 @@ fn the_lost_keyslots_note_leaves_tokens_keyslots_out() {
     assert_eq!(had(3, &format!("{tpm}{recovery}")), None);
     assert_eq!(had(2, &format!("{tpm}{recovery}")), None);
     assert_eq!(had(2, r#"{"id": "0", "type": "usec-full-crypt", "keyslots": ["0"]}"#), Some(2));
+    // cryptsetup's luks2-keyring marks a passphrase's too, but for a keyslot
+    // another token holds as well.
+    let keyring = |i: u32| format!(r#"{{"id": "3", "type": "luks2-keyring", "keyslots": ["{i}"]}}"#);
+    assert_eq!(had(2, &keyring(1)), Some(2));
+    assert_eq!(had(1, &keyring(0)), None);
+    assert_eq!(had(3, &format!("{tpm}, {}", keyring(1))), Some(2));
+    assert_eq!(had(2, &format!("{tpm}, {}", keyring(0))), None);
+    // A recorded key file on such a keyslot: its own note says that it gets
+    // none, and only a further keyslot is counted.
+    for (n, lost) in [(2, false), (3, true)] {
+        for token in [keyring(1), keyring(1).replace("luks2-keyring", "usec-full-crypt")] {
+            let h = format!(r#"{}, "key_files": [{{"key_file": "/etc/other.key", "slot": 1}}]"#, data_slots(n, &token));
+            let b = built_from(&data_luks(&h, None, &["luks"]), &[]);
+            assert!(b.notes.iter().any(|x| x.contains("/etc/other.key opening its key slot 1, which a token holds")), "{:?}", b.notes);
+            assert_eq!(!keyslots_lost(&b).is_empty(), lost, "{n} {token}: {:?}", b.notes);
+        }
+    }
     // Whose keyslots a token holds isn't known: nothing said.
     assert_eq!(had(2, r#"{"type": "systemd-tpm2"}"#), None);
+}
+
+/// The note's advice is one that works: no --keep-luks-header where load
+/// refuses the kept header (`kept_header_requirements`), and a PBKDF2
+/// keyslot where GRUB reads /boot through a LUKS2 container.
+#[test]
+fn the_lost_keyslots_notes_advice_works() {
+    let note = |j: &str| {
+        let b = built_from(j, &[]);
+        let n = keyslots_lost(&b);
+        assert_eq!(n.len(), 1, "{:?} {:?}", b.problems, b.notes);
+        n[0].text.clone()
+    };
+    for (req, kept) in [
+        (r#""opal""#, false),
+        (r#""offline-reencrypt""#, false),
+        (r#""future", "opal""#, false),
+        (r#""future""#, true),
+        (r#""online-reencrypt-v2""#, true),
+        ("", true),
+    ] {
+        let h = format!(r#"{}, "config_requirements": {{"mandatory": [{req}]}}"#, data_slots(2, ""));
+        let n = note(&data_luks(&h, None, &["luks"]));
+        assert_eq!(n.contains("--keep-luks-header vda2"), kept, "{req}: {n}");
+        assert!(n.contains("(cryptsetup luksAddKey /dev/disk/by-uuid/"), "{n}");
+    }
+    let slots = format!("{PBKDF2_SLOT1}, {}", PBKDF2_SLOT1.replace(r#""id": "1""#, r#""id": "2""#));
+    for (grub, pbkdf2) in [(GRUB_212, true), (GRUB_214, true), (None, false)] {
+        let j = grub_luks_layout(&slots, None, grub);
+        // As load's own new passphrase's keyslot, whatever GRUB's version.
+        let j = if pbkdf2 { j } else { j.replace("pbkdf2", "argon2id") };
+        assert_eq!(root_passphrase(&built_from(&j, &[])).contains("--pbkdf=pbkdf2"), pbkdf2);
+        let n = note(&j);
+        assert_eq!(n.contains("(cryptsetup luksAddKey --pbkdf=pbkdf2 /dev/disk/by-uuid/"), pbkdf2, "{n}");
+        assert_eq!(n.contains("(cryptsetup luksAddKey /dev/disk/by-uuid/"), !pbkdf2, "{n}");
+    }
+    // LUKS1 has PBKDF2 keyslots alone.
+    let j = grub_luks_layout(&slots, None, GRUB_212);
+    let luks1 = j.replace(r#""version": "2", "keyslots""#, r#""version": "1", "keyslots_active": 2, "keyslots""#);
+    assert_ne!(j, luks1);
+    assert!(note(&luks1).contains("(cryptsetup luksAddKey /dev/disk/by-uuid/"));
 }
 
 /// No note where every keyslot comes back, where another note says it, or

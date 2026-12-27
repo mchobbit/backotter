@@ -5829,17 +5829,7 @@ impl Builder<'_> {
     /// later cryptsetup's): a note.
     fn kept_requirements(&mut self, under: &str, c: &Value) {
         let n = self.luks_called(under);
-        let all: Vec<String> = c
-            .at(&["config_requirements", "mandatory"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|r| r.as_str().map_or_else(|| r.compact(), str::to_string))
-            .filter(|r| r != "online-reencrypt-v2")
-            .collect();
-        let (never, perhaps): (Vec<String>, Vec<String>) = all
-            .into_iter()
-            .partition(|r| matches!(r.as_str(), "offline-reencrypt" | "opal"));
+        let (never, perhaps) = kept_header_requirements(c);
         if !never.is_empty() {
             let r = never.join(", ");
             let mut steps = String::new();
@@ -6460,6 +6450,7 @@ impl Builder<'_> {
                 open_as: open_as.clone(),
                 called: self.luks_called(&under),
                 passphrase,
+                grub: self.grub_reads_boot_through(&name),
                 link_said: given && tab_link.is_some(),
                 tabbed: tab_key.is_some(),
                 slot: untabbed.as_ref().and_then(|u| u.slot),
@@ -18964,6 +18955,20 @@ fn cipher_key_max(cipher: &str) -> Option<u64> {
     } else {
         Some(256)
     }
+}
+
+/// The requirements of the LUKS2 content C's header (config.requirements)
+/// that decide whether a kept one can be written back: those for which every
+/// cryptsetup refuses it, and those for which some do
+/// (`Builder::kept_requirements`).
+pub(crate) fn kept_header_requirements(c: &Value) -> (Vec<String>, Vec<String>) {
+    c.at(&["config_requirements", "mandatory"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|r| r.as_str().map_or_else(|| r.compact(), str::to_string))
+        .filter(|r| r != "online-reencrypt-v2")
+        .partition(|r| matches!(r.as_str(), "offline-reencrypt" | "opal"))
 }
 
 /// Whether the LUKS2 content C has inline integrity: the requirement

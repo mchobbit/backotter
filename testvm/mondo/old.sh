@@ -145,15 +145,16 @@ for f in "$FILES"/*.* "$FILES"/busybox* "$HERE"/{recipe,facts,guest}.sh "$BIN/bk
 done
 TMO=900 on 'bash -s' > "$O/prepare.log" 2>&1 << 'EOF' || fail HARNESS "preparing the machine: $(tail -n 1 "$O/prepare.log")"
 set -x
-# Debian's old releases go from its usual servers to its archive, backports first, and
-# the lists there are past their date.  Their signatures are checked all the same.
-if command -v apt-get && ! apt-get -q update; then
+# Debian's old releases go from its usual servers to its archive, backports first.  The lists
+# there are past their date, so of those alone the date isn't checked; the signatures are.
+archive() { sed -i -E "s,^(deb|deb-src) https?://($1)\.debian\.org/,\1 [check-valid-until=no] http://archive.debian.org/," $lists; }
+if command -v apt-get; then
     lists=$(ls /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null)
-    sed -i '/backports/s/^deb/#&/' $lists
+    # Of bullseye's security updates the usual server has the lists still, but not the files.
+    ! grep -qx VERSION_CODENAME=bullseye /etc/os-release || archive security
     apt-get -q update || {
-        sed -i -E 's,https?://(deb|security)\.debian\.org/,http://archive.debian.org/,' $lists
-        echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99archive
-        apt-get -q update || exit 1
+        sed -i '/backports/s/^deb/#&/' $lists
+        apt-get -q update || { archive 'deb|security'; apt-get -q update || exit 1; }
     }
 fi
 # openSUSE hasn't got them all; guest.sh gives files to them.

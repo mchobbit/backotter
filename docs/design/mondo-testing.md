@@ -1221,6 +1221,13 @@ of a layout.
   `cloud-fetch.sh NAME DIR` downloads one, from the hosts in the table only; its SHA-256
   then goes into the table, and `old.sh` takes no image without that.  The machine gets a
   key made for the run, and no password.  It is never published.
+- **Debian 11's packages**: seen on 2026-12-27, security.debian.org still lists the security
+  updates of bullseye, but seven of the files that the guest needs are gone there (404).
+  Debian's archive has them, so `old.sh` takes these lists and files from there.  The rest of
+  bullseye still comes from deb.debian.org, and from the archive once that has no lists either.
+  Signatures are always checked.  The lists' date is not, for the lines of the archive alone.
+  Tried with apt on another machine: all 111 files that the packages then asked for are there,
+  and without Debian's key apt refuses the list.
 - **What is compared**: `unpacked.py`, by the reasons of `judge.py`, but none that has to do
   with a layout or with bko-holt's boot stage.  A subvolume that no mount of the source's
   fstab shows is in neither tree: `comparison.txt` has a line `known gap` for each, with the

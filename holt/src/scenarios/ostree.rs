@@ -840,7 +840,7 @@ fn composefs_backend_is_refused() {
         let e = crate::dump(&sys).unwrap_err();
         assert!(
             e.contains("installed with bootc's own composefs backend and not with ostree (its / is mounted from a composefs image by digest)")
-                && e.contains("fs-verity, which a backup doesn't keep"),
+                && e.contains("fs-verity on the system's files, which a backup doesn't keep"),
             "{os}: {e}"
         );
     }

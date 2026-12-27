@@ -648,8 +648,9 @@ can leave folders out, as on Linux, or use a larger stick.
 **Time.**  The user's stick wrote 4.4 MB/s on 2026-12-27.  At that speed
 10 GB takes about 40 minutes and 100 GB over 6 hours.  So:
 
-- the program times the first 64 MB it writes and shows an estimate, updated
-  as it goes;
+- after the `YES` the program writes a 64 MiB test file, times it, deletes it,
+  and says how long the most it may have to write takes; how far it is and
+  what is left show as it goes;
 - under 10 MB/s it says a USB 3 stick or drive would be much faster;
 - a stronger compression could save writing time.  In the lab 979.5 MiB of
   new data became 365.1 MiB at the default level.  Other levels weren't
@@ -667,13 +668,55 @@ compared byte for byte, and `bko-holt snapshot-layout`.  Only then does the
 tag go.  The slice is unmounted and mounted again before the check, so that
 it reads the stick and not memory **[inferred to be enough]**.
 
+**The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):
+
+| Option | What it does |
+|---|---|
+| `--dry-run` | every check, what it would do, no write (W11) |
+| `--exclude FOLDER` | leaves out what is in FOLDER; PARTIAL (W12) |
+| `--leave-empty PARTITION` | goes on without a partition that it can't save; PARTIAL (W12, W15) |
+| `--leave-out POOL/VOLUME` | says that you know this ZFS volume's contents aren't saved; they never are (W5) |
+| `--try-anyway` | goes on when it may not fit (W13) |
+| `--wipe-old-backups` | writes over something else, or over damaged backups, in partition 4's place (N11) |
+| `--password-file FILE` | the password, from a file in memory only |
+| `--poweroff` | turns the PC off after PASS or PARTIAL |
+
+Without a terminal it needs `--password-file`, and `YES` on standard input.
+
+The order: the stick; the PC's disks; the dump; load's own plan of it (W14);
+the older backups, read-only, and the password; the room, with the choices
+(leave a folder out, try anyway, stop); a new password; the confirm screen;
+`YES`; partition 4; speed; backup; check.  Older backups that a new image left
+without a table entry are looked at through gnop(4), so that a wrong password
+stops before the first write there too.
+
+What it holds on to: a lock, so that no second run starts (exit 2); it is held
+too while a command of a killed run still works.  A run after a killed one
+first unmounts and closes what that one left.
+
+**Which PC is it?**  The folder on the stick is the install ID if the PC has
+one, else `root-` and UFS's own ID, or the **pool's** GUID on ZFS.  Linux
+takes the root dataset's GUID.  Here an update can start another boot
+environment, and the same PC would then look like another one.
+
+**Folders you can leave out**: file systems of their own, the ones at the top,
+in `/var` and in `/home`, and `/usr/src`, `/usr/ports`, `/usr/obj` and
+`/usr/doc`.  Never `/etc`, `/boot`, `/usr/local`, `/var/db` or what else the
+system needs.
+
+**Tags on the snapshot**: `excluded:/FOLDER`, `excluded:DATASET`,
+`left-empty:PARTITION`, `degraded:POOL`, `partial:N` (N things missing),
+`restore-refused` or `restore-asks`, and `bko-unchecked` until it is checked.
+
 **Results.**
 
 | Result | Exit | Meaning |
 |---|---|---|
-| PASS | 0 | complete and checked |
-| PARTIAL | 3 | checked, but the listed things are missing |
+| PASS | 0 | complete and checked; also with a pool's missing disk, as a warning |
+| PARTIAL | 3 | checked, but the listed things are missing, or a restore will refuse or need a decision |
 | FAIL | 1 | don't rely on this backup; older ones are untouched |
+| STOPPED | 1 | refused, or stopped by you, before anything was written |
+| | 2 | a wrong option, not root, not this stick, or another run is going on |
 
 **Errors.**
 

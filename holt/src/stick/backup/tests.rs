@@ -363,7 +363,7 @@ impl Pc for Lab {
         self.call("read_back")
     }
 
-    fn rustic(&mut self, repo: &Path, args: &[String], _: bool) -> Ran {
+    fn rustic(&mut self, repo: &Path, args: &[String], _: Show) -> Ran {
         const VERBS: [&str; 8] = [
             "init",
             "backup",
@@ -711,8 +711,11 @@ fn w5_what_is_never_saved_is_said_before_the_yes_and_stays_a_pass() {
             format!(r#"{{"kind": "{kind}", "name": "zroot", "why": "{why}", "partial": false}}"#);
         s = with(s, "unmounted", &item);
     }
-    l.source = s;
+    // One that every PC has, and that holds nothing, is no news.
+    let empty = r#"{"kind": "dataset", "name": "zroot/usr", "why": "canmount=off: it holds no files", "partial": false}"#;
+    l.source = with(s, "unmounted", empty);
     assert_eq!(l.go(&[]), End::Pass);
+    assert!(!l.said("zroot/usr") && l.log.contains("not mounted: zroot/usr"));
     let yes = l.at("ask Type YES").unwrap();
     for w in [
         "3 snapshots",
@@ -1088,8 +1091,16 @@ fn the_archivers_words() {
             ("/", "saved without its attributes: no", false),
         ]
     );
-    let f = archive::far(r#"{"message_type":"status","seconds_elapsed":9,"seconds_remaining":600,"percent_done":0.5,"total_bytes":2147483648,"bytes_done":1073741824,"error_count":0}"#).unwrap();
+    let f = archive::far(r#"{"message_type":"status","seconds_elapsed":9,"seconds_remaining":600,"percent_done":0.5,"total_bytes":2147483648,"bytes_done":1073741824,"error_count":0}"#, None).unwrap();
     assert_eq!(f.says(), "  50% (1 GiB of 2 GiB), about 10 minutes left");
+    // A backup on FreeBSD doesn't say how much there is.
+    let l =
+        r#"{"message_type":"status","seconds_elapsed":60,"bytes_done":1073741824,"error_count":0}"#;
+    assert_eq!(archive::far(l, None), None);
+    let f = archive::far(l, Some(4 * GIB)).unwrap();
+    assert_eq!(f.says(), "  25% (1 GiB of 4 GiB), about 3 minutes left");
+    let f = archive::far(l, Some(GIB / 2)).unwrap();
+    assert!(f.says().starts_with("  98% ("), "{}", f.says());
     assert_eq!(archive::time(3), "1 minute");
     assert_eq!(archive::time(3 * 3600), "3 hours");
 }

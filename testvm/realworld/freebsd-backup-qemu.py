@@ -12,7 +12,7 @@ bko-stick-backup in it; every case needs it.  The guests' images (VMS, default
 
 Cases: full:GUEST:MODE (two backups, one with a folder left out, then a
 restore onto a blank disk, booted, its files compared; MODE bios or uefi);
-dry, wrong, small, unread, pull, stops, two.  In each the PC's disks have 0
+dry, wrong, small, unread, pull, stops, two, partial, degraded.  In each the PC's disks have 0
 writes, by QEMU's count.  Exit 1 when a case fails.  Run on a KVM host under
 cmp-run.sh --reserve 4 3."""
 
@@ -55,7 +55,8 @@ tree() {
 """
 # Files with metadata of every kind, in the source before the first backup.
 PLANT = r"""
-. /tmp/t/help.sh; src rw $1 || exit 1; d=/mnt/s/usr/local/fsb; mkdir -p $d/dir /mnt/s/data; cd $d || exit 1
+. /tmp/t/help.sh; set -- $1 $(root $1); [ $2 = zfs ] || tunefs -a enable /dev/$3 2>/dev/null
+src rw $1 || exit 1; d=/mnt/s/usr/local/fsb; mkdir -p $d/dir /mnt/s/data; cd $d || exit 1
 echo one > a; ln a b; ln -s a l; mkfifo p; truncate -s 40m sparse; echo x | dd of=sparse bs=1 seek=30m conv=notrunc 2>/dev/null
 echo "a name" > "a name with spaces"; printf x > $(printf 'n\303\251e'); chmod 4711 a; chown 1001:1002 dir; chflags nodump dir
 echo f > flag; setextattr user fsb "a value" flag; touch -d 2001-09-09T01:46:40.000000007Z flag; chflags schg flag
@@ -325,6 +326,9 @@ def case_dry(b: Bench) -> None:
             check(rc in (1, 2), f"{a}: {rc}: {tail(out)}")
             print(rc, tail(out, 300), flush=True)
             closed(v)
+        rc, out = v.run("bko-stick-backup --dry-run >/tmp/one 2>&1 & sleep 2; bko-stick-backup --dry-run; r=$?; wait; tail -1 /tmp/one; (exit $r)", 400)
+        check(rc == 2 and "another backup" in out and "DRY RUN" in out, f"twice at once: {rc}: {tail(out)}")
+        closed(v)
         t = Talk(v)
         t.answer(ASK, PW)
         t.answer(ASK, PW)
@@ -508,6 +512,38 @@ def case_two(b: Bench) -> None:
         rc, out = backup(v)
         check(rc == 0, f"the first PC again: {rc}: {tail(out)}")
         closed(v)
+        v.poweroff()
+
+
+def case_partial(b: Bench) -> None:
+    """Another boot environment, a ZFS volume, snapshots with a hold: named, PARTIAL."""
+    pc, s = b.planted("freebsd15", "partial"), b.stick("partial")
+    t = b.work / "tool.raw"
+    sparse_copy(b.base, t)
+    with b.vm(t, [pc]) as v:
+        v.ok(". /tmp/t/help.sh; src rw vtbd0 && zfs create -V 64m zroot/vol && zfs snapshot zroot/ROOT/default@old && zfs hold keep zroot/ROOT/default@old && "
+             "zfs clone -o canmount=noauto -o mountpoint=/ zroot/ROOT/default@old zroot/ROOT/older; r=$?; srcend; (exit $r)", 200)
+        v.poweroff()
+    t.unlink()
+    with b.vm(s, [pc]) as v:
+        rc, out = backup(v, new=True)
+        print(rc, tail(out, 4000), flush=True)
+        check(rc == 3 and all(out.rsplit("RESULT", 1)[1].count(w) for w in ("zroot/vol", "zroot/ROOT/older")), f"{rc}: {tail(out)}")
+        check("snapshot" in out.split("Type YES")[0], "no word on snapshots before the YES")
+        closed(v)
+        print(snaps(v)[0].get("tags"), flush=True)
+        v.poweroff()
+
+
+def case_degraded(b: Bench) -> None:
+    """A mirror of which one disk isn't there."""
+    pc, s = b.pc("freebsd15-mirror", "degraded"), b.stick("degraded")
+    with b.vm(s, [pc]) as v:
+        rc, out = backup(v, new=True)
+        print(rc, tail(out, 4000), flush=True)
+        check(rc == 0 and "DEGRADED" in out.split("Type YES")[0] and "DEGRADED" in out.rsplit("RESULT", 1)[1], f"{rc}: {tail(out)}")
+        closed(v)
+        print(snaps(v)[0].get("tags"), flush=True)
         v.poweroff()
 
 

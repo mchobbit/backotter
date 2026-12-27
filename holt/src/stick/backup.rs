@@ -152,6 +152,15 @@ impl Ran {
     }
 }
 
+/// How far a rustic-bko command is, on the screen or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Show {
+    No,
+    Yes,
+    /// It works through about so many bytes, if it doesn't say itself.
+    About(u64),
+}
+
 /// The PC, its stick and the person at it.
 trait Pc {
     // The person.
@@ -209,7 +218,7 @@ trait Pc {
     fn password_of(&mut self, file: &str) -> Result<String, String>;
     /// rustic-bko on the repository REPO; SHOW: how far it is goes on the
     /// screen.
-    fn rustic(&mut self, repo: &Path, args: &[String], show: bool) -> Ran;
+    fn rustic(&mut self, repo: &Path, args: &[String], show: Show) -> Ran;
     /// TEXT in a private file in memory, for `rustic`'s --add-file.
     fn private(&mut self, name: &str, text: &str) -> Result<String, String>;
     /// `bko-holt snapshot-layout` of the snapshot SNAP: whether a restore
@@ -460,13 +469,19 @@ impl Run<'_> {
         }
         for u in d.arr_at(&["unmounted"]) {
             let s = |k| u.get_str(k).unwrap_or("").to_string();
-            f.gaps.push(Gap {
+            let g = Gap {
                 kind: s("kind"),
                 name: s("name"),
                 why: s("why"),
                 bytes: u.get_u64("size_bytes").filter(|n| *n > 0),
                 partial: u.get_bool("partial") == Some(true),
-            });
+            };
+            if g.kind == "dataset" && !g.partial {
+                // (Nothing is missing: it holds no files, such as zroot/usr.)
+                self.pc.log(&format!("not mounted: {}: {}", g.name, g.why));
+            } else {
+                f.gaps.push(g);
+            }
         }
         for p in d.arr_at(&["degraded"]) {
             let name = p.get_str("name").unwrap_or("?");
@@ -586,7 +601,7 @@ impl Run<'_> {
         self.pc.keep_password(&p)?;
         self.pc.say("Opening this PC's backups with it");
         let repo = m.repo_path();
-        let ran = self.pc.rustic(&repo, &words("snapshots --json"), false);
+        let ran = self.pc.rustic(&repo, &words("snapshots --json"), Show::No);
         if ran.code != Some(0) {
             self.go_on()?;
             return Err(if ran.err.contains("password") {
@@ -603,7 +618,7 @@ impl Run<'_> {
         self.f.before = ran.out;
         if let Some(s) = snaps::newest_checked(&list) {
             let arg = format!("{}:/.bko-holt/system.json", s.id);
-            let ran = self.pc.rustic(&repo, &["dump".into(), arg], false);
+            let ran = self.pc.rustic(&repo, &["dump".into(), arg], Show::No);
             let doc = (ran.code == Some(0)).then(|| crate::json::parse(&ran.out).ok());
             self.f.since = system::layouts_since(&list, doc.flatten().as_ref(), &s.id);
         }
@@ -1038,7 +1053,9 @@ impl Run<'_> {
             at.clone(),
         ]);
         self.pc.say("Saving this PC's files");
-        let ran = self.pc.rustic(repo, &a, true);
+        // (On FreeBSD it doesn't count them first: that would change the access
+        // times that it saves.)
+        let ran = self.pc.rustic(repo, &a, Show::About(self.saves()));
         self.keep("rustic-backup.log", &ran.err);
         self.go_on()?;
         if !matches!(ran.code, Some(0 | 3)) {
@@ -1080,7 +1097,7 @@ impl Run<'_> {
             })
             .collect();
         self.keep("unreadable.txt", &text);
-        let ran = self.pc.rustic(repo, &words("snapshots --json"), false);
+        let ran = self.pc.rustic(repo, &words("snapshots --json"), Show::No);
         let n = archive::incomplete(&ran.out, id).max(all.len() as u64);
         for u in all.iter().take(20) {
             self.missing.push(if u.lost {
@@ -1106,7 +1123,7 @@ impl Run<'_> {
         self.pc.reopen()?;
         self.go_on()?;
         let a = words("--json-progress --progress-interval 5s check --read-data");
-        let ran = self.pc.rustic(repo, &a, true);
+        let ran = self.pc.rustic(repo, &a, Show::Yes);
         self.keep("rustic-check.log", &ran.err);
         self.go_on()?;
         if ran.code != Some(0) {
@@ -1117,7 +1134,7 @@ impl Run<'_> {
         }
         self.pc.say("Reading back what a restore needs");
         let arg = format!("{first}:/.bko-holt/system.json");
-        let ran = self.pc.rustic(repo, &["dump".into(), arg], false);
+        let ran = self.pc.rustic(repo, &["dump".into(), arg], Show::No);
         self.go_on()?;
         if ran.code != Some(0) || ran.out != json {
             return Err("the disk layout in the backup doesn't read back as it was written".into());
@@ -1190,7 +1207,7 @@ impl Run<'_> {
         let mut a = vec!["tag".to_string()];
         a.extend(how.iter().map(ToString::to_string));
         a.push(id.to_string());
-        let ran = self.pc.rustic(repo, &a, false);
+        let ran = self.pc.rustic(repo, &a, Show::No);
         self.go_on()?;
         if ran.code != Some(0) {
             return Err(format!("the backup can't be marked: {}", ran.why()));
@@ -1209,7 +1226,7 @@ impl Run<'_> {
 
     /// rustic-bko with the words A; its output.
     fn must(&mut self, repo: &Path, a: &str, what: &str) -> R<String> {
-        let ran = self.pc.rustic(repo, &words(a), false);
+        let ran = self.pc.rustic(repo, &words(a), Show::No);
         self.go_on()?;
         match ran.code {
             Some(0) => Ok(ran.out),

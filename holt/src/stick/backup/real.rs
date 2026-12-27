@@ -1,6 +1,6 @@
 //! `Pc` on `FreeBSD`'s rescue stick.
 
-use super::{End, Opts, Pc, R, Ran, Stick, archive, run};
+use super::{End, Opts, Pc, R, Ran, Show, Stick, archive, run};
 use crate::json::Value;
 use crate::other::Family;
 use crate::source::host::{Host, RealHost};
@@ -457,13 +457,13 @@ impl Pc for Real {
         Ok(t.to_string())
     }
 
-    fn rustic(&mut self, repo: &Path, args: &[String], show: bool) -> Ran {
+    fn rustic(&mut self, repo: &Path, args: &[String], show: Show) -> Ran {
         let mut c = Command::new(RUSTIC);
         c.args(["-P", &format!("{WORK}/empty.toml"), "--no-cache"])
             .arg("-r")
             .arg(repo)
             .args(["--password-file", &format!("{WORK}/password")]);
-        if !show {
+        if show == Show::No {
             c.arg("--no-progress");
         }
         c.args(args)
@@ -509,7 +509,7 @@ impl Pc for Real {
             .args(["--snapshot", snap, "--install-id", id])
             .args(["--archiver", RUSTIC, "--json"])
             .process_group(0);
-        let ran = self.watched(&mut c, false);
+        let ran = self.watched(&mut c, Show::No);
         let _ = std::fs::remove_file(&out);
         match ran.code {
             Some(0) => Ok(()),
@@ -525,7 +525,7 @@ impl Real {
     /// C run to its end, its output kept; SHOW: its progress on the screen.  A
     /// stop signal goes on to it as SIGINT, and it is waited for: rustic-bko
     /// then ends without a snapshot, and what is stored stays sound.
-    fn watched(&mut self, c: &mut Command, show: bool) -> Ran {
+    fn watched(&mut self, c: &mut Command, show: Show) -> Ran {
         let spawned = c
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -541,10 +541,14 @@ impl Real {
                 };
             }
         };
+        let about = match show {
+            Show::About(n) => Some(n),
+            _ => None,
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let (o, e) = (child.stdout.take(), child.stderr.take());
         let out = std::thread::spawn(move || {
-            lines(o, |l| match archive::far(l) {
+            lines(o, |l| match archive::far(l, about) {
                 Some(f) => tx.send(f).is_err(),
                 None => true,
             })
@@ -563,7 +567,7 @@ impl Real {
                 self.say("Stopping...");
                 sys::send_signal(i32::try_from(child.id()).unwrap_or(0), 2);
             }
-            if let Some(f) = rx.try_iter().last().filter(|_| show && !told) {
+            if let Some(f) = rx.try_iter().last().filter(|_| show != Show::No && !told) {
                 let every = Duration::from_secs(if tty { 4 } else { 60 });
                 if last.is_none_or(|t| t.elapsed() >= every) {
                     last = Some(Instant::now());

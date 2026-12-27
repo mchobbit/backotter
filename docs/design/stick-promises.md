@@ -13,7 +13,8 @@ OpenBSD and DragonFly sticks don't have this yet; when one gets it, it gets a
 column here and the same promises.
 
 Written 2026-12-27, from the code of that day.  The FreeBSD stick is being
-built (freebsd-stick-backup.md): most of its column is a plan.
+built (freebsd-stick-backup.md): its backup side is there since 2026-12-28
+(step 5), on a branch; its menus and README are step 6.
 
 ## 1. The promises
 
@@ -143,34 +144,39 @@ File names: *backup*, *lib*, *restore* are `bko-stick-backup`,
 is `holt/src/source/open.rs`.  *plain*, *stacks*, *store*, *raw*, *p4* are
 `testvm/test2/tests/test_stick_backup_plain.py`, `..._stacks.py`,
 `..._store.py`, `test_stick_raw_volumes.py` and `test_stick_backup_p4.py`.
-*slice4* is `holt/src/stick/slice4.rs` on the branch `feat/fsb-slice`.  "Step"
-is a build step in freebsd-stick-backup.md.  Line numbers are those of
+*slice4* is `holt/src/stick/slice4.rs` on the branch `feat/fsb-slice`.  *run* is
+`holt/src/stick/backup.rs` with its tests in `holt/src/stick/backup/tests.rs`,
+each named after its promise; *fsource* is
+`holt/src/source/freebsd/tests.rs`; **[B name]** is a case of
+`testvm/realworld/freebsd-backup-qemu.py`, run on 2026-12-28 (results in
+freebsd-stick-backup.md).  "Step" is a build step in
+freebsd-stick-backup.md.  Line numbers are those of
 2026-12-27.
 
 ### Backing up
 
 | | Linux stick | FreeBSD stick |
 |---|---|---|
-| **W1** | **Partly.**  A missing fstab device, or a file system the PC doesn't mount, stops it by name: lib 763, 1039; open 5320, 5622 [code]; plain 314, 435-449 [test], [Q38].  A missing `nofail`/`noauto` device goes on.  On stacked disks (LUKS, LVM, md, ZFS, btrfs) it is on the confirm screen; on plain partitions it is only a line that scrolls by (lib 760).  A disk that is read-only itself is skipped without a word (lib 516) [code]. | Planned, step 2 |
-| **W2** | **Partly.**  Named on the confirm screen: what isn't mounted, isn't open, or is left out (backup 1743-1811) [code]; raw 443, 606; stacks 224-329 [test], [Q37].  Not named there: fstab lines skipped on plain partitions (as W1) [code]. | Planned, step 5 |
-| **W3** | **Not kept.**  See "PASS, PARTIAL and FAIL" below. | Planned, step 5 |
-| **W4** | **Partly.**  `legacy`/`none` datasets are looked into and those with files named (open 5082-5143) [code]; `holt/src/source/tests.rs` 8735 [test].  A `noauto` or `off` dataset with a real mount point is named, but not looked into (open 4859).  The run ends PASS, not PARTIAL (backup 2463-2465) [code]. | Planned, steps 2 and 5 |
-| **W5** | **Partly.**  ZFS volumes and swap are named (open 4943) [code]; `holt/src/source/tests.rs` 8818 [test].  I searched for a word about ZFS snapshots, holds and bookmarks, and about sockets in a backup, and found none.  freebsd-stick-backup.md section 4 says Linux warns about snapshots: I couldn't confirm that. | Planned, step 5 |
-| **W6** | **BROKEN** (a damaged partition 4, below).  Otherwise a run only adds; nothing deletes an older backup, and a new one counts only after its check (backup 2316-2337) [code]; [Q3], [Q9].   | **BROKEN**, the same fault.  Otherwise built, not merged, for partition 4 (slice4 tests 791, 797); the run itself is step 5 |
-| **W7** | **Partly.**  `YES` is typed on the usual path (backup 1857, 1861) [code], [Q1].  But after "It doesn't fit" or "leave out again", choosing a number starts the writing without `YES` (backup 1835-1854) [code]. | Planned, step 5 |
-| **W10** | **Kept** for the checks found: they all come before backup 1863 [code]; stacks 478, raw 466, p4 173 [test]; [Q6]-[Q8], [Q12], [Q13], [Q38]. | Planned; partition 4's own refusals built, not merged (slice4 tests 887-1080) |
-| **W11** | **Kept.**  backup 1812-1820 [code]; [Q1] compares the stick's checksum. | **Not planned** |
-| **W12** | **Kept.**  backup 916-971, 1601-1611, 1743-1811; restore 1118 [code]; raw 378, 721; plain 574; store 343 [test]; [Q10], [Q31]. | Folders: in the plan by one line.  Volumes and partitions: **not planned** (it refuses instead) |
-| **W13** | **Kept.**  backup 1623-1667 [code]; raw 491, 502 [test]; [Q6], [Q15].  No case was found that fills a stick completely. | Planned, step 5; "try anyway" **not planned** |
-| **W14** | **Kept.**  backup 1553-1560 [code]; stacks 399, 413, 478 [test]. | **Not planned** |
-| **W15** | **Kept.**  backup 588-720, 2280-2297 [code]; raw 358, 364, 571 [test].  Its QEMU cases Q43 and Q44 haven't been run. | Planned as a refusal, step 2 |
-| **W16** | **Kept.**  backup 1442-1445, 1756 [code]; stacks 104; `holt/src/source/tests.rs` 1995, 2456 [test]; [Q36]. | **Planned as a refusal**; support "later", no step |
-| **W17** | **Partly.**  They are saved (`holt/src/source/extra.rs` 717) [code]; tests 2789-3105 there [test].  One that can't be saved is only a note, and the run ends PASS [code]. | **Planned as not saved**, named, PARTIAL (D2) |
-| **W18** | **Kept.**  backup 1678-1703 [code]; [Q8]. | Planned, step 5 |
-| **W19** | **Kept.**  One folder a PC (backup, `MDIR`) [code]; store 452 [test]; [Q3]. | The store is merged (`holt/src/backupstore.rs`), with a test that it writes the same files as Linux's (`holt/tests/backup_store.rs` 245) |
+| **W1** | **Partly.**  A missing fstab device, or a file system the PC doesn't mount, stops it by name: lib 763, 1039; open 5320, 5622 [code]; plain 314, 435-449 [test], [Q38].  A missing `nofail`/`noauto` device goes on.  On stacked disks (LUKS, LVM, md, ZFS, btrfs) it is on the confirm screen; on plain partitions it is only a line that scrolls by (lib 760).  A disk that is read-only itself is skipped without a word (lib 516) [code]. | **Kept** for what this version opens; the rest is refused by name (*fsource* `a_ufs_pc_is_opened_and_closed`, `a_zfs_pc_is_opened_and_closed`, `fstab_lines_that_cannot_be_opened_are_refused`) [test] |
+| **W2** | **Partly.**  Named on the confirm screen: what isn't mounted, isn't open, or is left out (backup 1743-1811) [code]; raw 443, 606; stacks 224-329 [test], [Q37].  Not named there: fstab lines skipped on plain partitions (as W1) [code]. | **Kept.**  *run* `w2_w4_w17_what_is_not_saved_is_named_first_and_makes_it_partial` [test] |
+| **W3** | **Not kept.**  See "PASS, PARTIAL and FAIL" below. | **Kept.**  PASS only when nothing but W5's things is missing; also PARTIAL when you left something out.  Partition 4 is unmounted and mounted again before all of it is read.  *run* `w3_...` (6 tests) [test], [B full, unread] |
+| **W4** | **Partly.**  `legacy`/`none` datasets are looked into and those with files named (open 5082-5143) [code]; `holt/src/source/tests.rs` 8735 [test].  A `noauto` or `off` dataset with a real mount point is named, but not looked into (open 4859).  The run ends PASS, not PARTIAL (backup 2463-2465) [code]. | **Kept.**  *fsource* `what_is_not_saved_is_named`; *run* `w2_w4_w17_...` [test] |
+| **W5** | **Partly.**  ZFS volumes and swap are named (open 4943) [code]; `holt/src/source/tests.rs` 8818 [test].  I searched for a word about ZFS snapshots, holds and bookmarks, and about sockets in a backup, and found none.  freebsd-stick-backup.md section 4 says Linux warns about snapshots: I couldn't confirm that. | **Kept.**  *run* `w5_...` (2 tests) [test], [B full] |
+| **W6** | **BROKEN** (a damaged partition 4, below).  Otherwise a run only adds; nothing deletes an older backup, and a new one counts only after its check (backup 2316-2337) [code]; [Q3], [Q9].   | **BROKEN**, the same fault.  Otherwise kept: *run* `w6_n1_a_stop_at_any_point_closes_everything`, `w6_w19_n10_...`, `w13_w6_a_full_stick_fails_and_the_older_backups_stay` [test], [B stops, pull] |
+| **W7** | **Partly.**  `YES` is typed on the usual path (backup 1857, 1861) [code], [Q1].  But after "It doesn't fit" or "leave out again", choosing a number starts the writing without `YES` (backup 1835-1854) [code]. | **Kept**, also after a menu.  *run* `w7_...` (2 tests) [test], [B dry] |
+| **W10** | **Kept** for the checks found: they all come before backup 1863 [code]; stacks 478, raw 466, p4 173 [test]; [Q6]-[Q8], [Q12], [Q13], [Q38]. | **Kept.**  *run* `w10_every_refusal_comes_before_the_first_write` [test], [B dry, small, wrong].  One exception, which writes to nothing of yours: some refusals of partition 4 can be known only after its table entry is put back; it is then taken out again (*slice4*) |
+| **W11** | **Kept.**  backup 1812-1820 [code]; [Q1] compares the stick's checksum. | **Kept.**  *run* `w11_a_dry_run_makes_every_check_and_writes_nothing` [test], [B dry] |
+| **W12** | **Kept.**  backup 916-971, 1601-1611, 1743-1811; restore 1118 [code]; raw 378, 721; plain 574; store 343 [test]; [Q10], [Q31]. | **Kept** for folders and partitions.  A ZFS volume can be named, but its contents are never saved in this version (W5).  *run* `w12_...` (6 tests), `n4_w12_...` [test], [B full] |
+| **W13** | **Kept.**  backup 1623-1667 [code]; raw 491, 502 [test]; [Q6], [Q15].  No case was found that fills a stick completely. | **Kept.**  Too few free inodes count too, as each file on UFS needs one.  *run* `w13_...` (4 tests) [test], [B small] |
+| **W14** | **Kept.**  backup 1553-1560 [code]; stacks 399, 413, 478 [test]. | **Kept.**  load's own plan is made of the dump.  *run* `w14_...` (2 tests) [test] |
+| **W15** | **Kept.**  backup 588-720, 2280-2297 [code]; raw 358, 364, 571 [test].  Its QEMU cases Q43 and Q44 haven't been run. | **Kept**, as a stop: it names the partition, and goes on only with `--leave-empty`.  *run* `w15_a_partition_it_can_not_save_stops_it_until_you_name_it` [test] |
+| **W16** | **Kept.**  backup 1442-1445, 1756 [code]; stacks 104; `holt/src/source/tests.rs` 1995, 2456 [test]; [Q36]. | **Kept.**  *fsource* `a_degraded_pool_is_opened_with_a_warning`; *run* `w16_...` [test].  Not tried on a real pool with a disk missing |
+| **W17** | **Partly.**  They are saved (`holt/src/source/extra.rs` 717) [code]; tests 2789-3105 there [test].  One that can't be saved is only a note, and the run ends PASS [code]. | **Kept** as a name and PARTIAL; they aren't saved (D2, section 4 row 14).  *run* `w2_w4_w17_...` [test] |
+| **W18** | **Kept.**  backup 1678-1703 [code]; [Q8]. | **Kept.**  *run* `w18_...` (2 tests) [test], [B wrong] |
+| **W19** | **Kept.**  One folder a PC (backup, `MDIR`) [code]; store 452 [test]; [Q3]. | **Kept.**  *run* `w6_w19_n10_...`, `w19_...` (2 tests) [test], [B two] |
 | **W20** | **Not kept.**  Partition 4 starts right after the image's own partitions (backup 1350), so a larger image can write over its start.  The program then refuses, says the old backups are still there and how to copy them off; only `--wipe-old-backups` goes on (backup 1352-1379) [code], [Q12], [Q20].  They are never used again on that stick. | Built, not merged: slice4 tests 815, 797 |
-| **W21** | **Kept.**  backup 2349-2426 [code]; store 300-343, stacks 760-777 [test]. | The files are merged, as W19; the run is step 5 |
-| **W22** | **Not kept.**  No time and no word on a slow stick were found. | Planned, step 5 |
+| **W21** | **Kept.**  backup 2349-2426 [code]; store 300-343, stacks 760-777 [test]. | **Kept.**  *run* `w21_the_stick_has_a_list_and_the_way_to_restore` [test], [B full]: the image's restic-bko reads the repository |
+| **W22** | **Not kept.**  No time and no word on a slow stick were found. | **Kept.**  *run* `w22_the_time_and_a_slow_stick_are_said` [test].  The time is "at most": it is worked out for the largest amount it may write |
 
 ### After a power cut, and restoring
 
@@ -187,16 +193,16 @@ is a build step in freebsd-stick-backup.md.  Line numbers are those of
 
 | | Linux stick | FreeBSD stick |
 |---|---|---|
-| **N1** | **Kept.**  Each disk is set read-only first (lib 549; open 791) [code]; plain 204-248 [test]; [Q5], [Q13], [Q35] check the disks for writes. | Planned, step 2; 0 writes measured in the lab for UFS, ZFS and GELI |
+| **N1** | **Kept.**  Each disk is set read-only first (lib 549; open 791) [code]; plain 204-248 [test]; [Q5], [Q13], [Q35] check the disks for writes. | **Kept.**  *run* `n1_...`, `w6_n1_...` [test]; every case of [B] ends with 0 writes to the PC's disks, by QEMU's count |
 | **N2** | **Kept** by the code: writes go to `/dev/$STICK` only [code]; [Q5] and [Q35] check the PC's disks, [Q18] and [Q19] a second stick. | Built, not merged, for partition 4 (slice4 test 1185) |
-| **N3** | **Untested.**  Disks on USB and SD cards are listed as "left alone" (lib 512-526) [code].  A PC whose own disk is eMMC is taken for one with an SD card, so its system isn't found [inferred from lib 519]. | Planned, step 2 |
-| **N4** | **Partly.**  A device that isn't here, or `/` under another name, is refused (open 4713, 5320) [code]; `holt/src/source/tests.rs` 9268 [test].  But another fstab line with a name like `/dev/sdb1` is read in the stick's own numbering, with a note (open 4691; test 9204).  On plain partitions there isn't even a note (lib 742-767) [code]. | Planned, step 2 |
+| **N3** | **Untested.**  Disks on USB and SD cards are listed as "left alone" (lib 512-526) [code].  A PC whose own disk is eMMC is taken for one with an SD card, so its system isn't found [inferred from lib 519]. | **Kept.**  *run* `n3_external_disks_are_listed`; *fsource* `nothing_of_another_kind_is_opened` [test], [B two] |
+| **N4** | **Partly.**  A device that isn't here, or `/` under another name, is refused (open 4713, 5320) [code]; `holt/src/source/tests.rs` 9268 [test].  But another fstab line with a name like `/dev/sdb1` is read in the stick's own numbering, with a note (open 4691; test 9204).  On plain partitions there isn't even a note (lib 742-767) [code]. | **Kept.**  *run* `n4_w12_a_name_that_fits_nothing_is_refused`; *fsource* `fstab_lines_that_cannot_be_opened_are_refused` [test] |
 | **N5** | **Kept.**  LUKS and ZFS passphrases are asked for, three tries (lib 1561); a disk that only a TPM2, FIDO2 or clevis opens is refused by name (lib 1508) [code]; stacks 868-922 [test]; [Q5], [Q38], [Q39]. | Refuses by name: **an open gap**, see section 4 |
-| **N6** | **Kept.**  RAM file, mode 600, no echo, removed at the end (backup 1233, 1681; lib 1537) [code]; stacks 1046 [test]. | Planned, step 5 |
+| **N6** | **Kept.**  RAM file, mode 600, no echo, removed at the end (backup 1233, 1681; lib 1537) [code]; stacks 1046 [test]. | **Kept.**  *run* `n6_the_password_is_in_no_text` [test] |
 | **N7** | **Not kept.**  The README says nothing about this feature. | Planned, step 6 |
 | **N8** | **Kept.**  lib 652-684 [code]; plain 69-102; `holt/src/source/tests.rs` 1995 [test]; [Q13]. | Planned, step 2 |
-| **N9** | **Kept.**  lib 46-55, 426-470 [code]; [Q14], [Q16]-[Q19].  Two different sticks are allowed when the start says which one was used. | Two sticks: built, not merged, and always refused (slice4 test 989).  Run twice at once: **not planned** |
-| **N10** | **Kept** by the code: nothing removes a finished backup [code]; [Q3] counts them. | Planned: "older backups stay" |
+| **N9** | **Kept.**  lib 46-55, 426-470 [code]; [Q14], [Q16]-[Q19].  Two different sticks are allowed when the start says which one was used. | **Kept.**  Two sticks: always refused (slice4 test `two_sticks_are_refused`).  Twice at once: the second is refused, exit 2 [B dry]; also while a command of a killed run still works |
+| **N10** | **Kept** by the code: nothing removes a finished backup [code]; [Q3] counts them. | **Kept.**  Nothing removes a backup.  *run* `w6_w19_n10_...` [test], [B full, stops] |
 | **N11** | **BROKEN** (a damaged partition 4, below).  Otherwise another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7]. | **BROKEN**, the same fault.  Otherwise built, not merged (slice4 tests 887-958) |
 | **N12** | **Kept** for the stick: `rescue/src/app/strings.rs` 646 [code]; `rescue/src/app/tests.rs` 2229 [test].  For another disk that holds the backup (strings.rs 647): **untested**. | Kept by the same bko-rescue, once it knows slice 4 [inferred] |
 | **N13** | **Partly.**  It attempts no repair [code]; no README says so. | The same: nothing beyond the quick recovery; README in step 6 |
@@ -292,7 +298,8 @@ These look like such differences, but aren't:
 
 ## 4. Differences that must go away
 
-In the recommended order.  "Approval" means that existing behaviour or restore
+In the recommended order (7 and 11, FreeBSD's dry run, choices, warnings and
+pools with a missing disk, were done in step 5).  "Approval" means that existing behaviour or restore
 output changes, so the user decides first.
 
 | | Stick | What changes | Size | Approval |
@@ -303,11 +310,9 @@ output changes, so the user decides first.
 | 4 | Linux | **PASS, PARTIAL and FAIL mean the same** (W3, W4, W17): the table in section 2.  Q10, Q31 and some unit tests change with it, and bko-rescue then calls such a backup incomplete. | medium | behaviour |
 | 5 | Linux | **Say what is missing before the `YES`** (W1, W2, W4, W5, N4): snapshots, holds, bookmarks, sockets; skipped fstab lines on plain partitions; read-only disks.  Look into `noauto` datasets.  Refuse an fstab disk name that could mean another disk. | medium | N4 only: it refuses more PCs |
 | 6 | Linux | **`YES` is always typed** (W7), also after the two menus. | small | behaviour |
-| 7 | FreeBSD | **Add to step 5 what the plan lacks**: dry run (W11), leaving out a volume or partition (W12), "try anyway" (W13), warnings about a restore that will be refused (W14), one run at a time (N9). | medium | no |
 | 8 | both | **The README** says these promises in plain words (N7): Linux now, FreeBSD in step 6. | small | no |
 | 9 | Linux | **A new image keeps the older backups** (W20): partition 4 starts at a fixed 4 GiB on new sticks.  The cost is up to 3 GiB of the stick.  Sticks in use stay as they are. | medium | behaviour |
 | 10 | both | **bko-rescue compares the restored metadata with the backup** (W25), as bko-stick-restore does. | medium | no: it reads only |
-| 11 | FreeBSD | **Pools with a missing disk** (W16): back up with a warning, not refuse. | medium | no |
 | 12 | FreeBSD | **GELI** (N5, W26): FreeBSD can open it, so refusing it is a temporary gap.  Step 8 closes it.  The user accepted that for the first version (D3). | medium | a new restore output |
 | 13 | FreeBSD | **ZFS's own encryption** (N5).  Planned "after GELI", but no step has it. | medium | a new restore output |
 | 14 | FreeBSD | **Other boot environments** (W17).  The user accepted for the first version that they are named and end PARTIAL (D2).  No step has them. | large | restore output |

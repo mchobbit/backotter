@@ -1726,8 +1726,9 @@ machine's internal disks opened offline, read-only, layer by layer, and its
 installed system mounted read-only at the altroot (`/mnt/bko-src`) by its
 own fstab and ZFS properties, for the stick's backup or a dump to read
 (`src/source/`; stick-stacks.md section 1 and S2, the first part of
-clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
-`not_root` or `bad_args`).
+clonezilla-lessons.md's CL8).  Root only, on Linux (else exit 2,
+`not_root` or `bad_args`), or on the FreeBSD rescue stick, whose
+differences are in "On FreeBSD" below.
 
 ```json
 {"format": "bko-holt-source", "schema": 1, "version": "0.3.0", "generated": "…", "dry_run": false,
@@ -1988,6 +1989,74 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `left` (the steps still recorded: run close again), `refused`
   (`state_unreadable`, `busy`).  Closing is idempotent: what is already gone
   counts as closed.
+
+#### On FreeBSD
+
+`bko-holt source open [--altroot DIR] [--json]` and `bko-holt source close
+[--json]` on the FreeBSD rescue stick (`src/source/freebsd/`;
+freebsd-stick-backup.md, section 4).  The program finds the PC's disks
+itself, so `--disk` is a bad argument there, and so are `--key-file` and
+`--allow-uncovered`.  The document has the same keys (`extra` and `degraded`
+are always empty), and these differences:
+
+```json
+{"format": "bko-holt-source", "schema": 1, "version": "…", "generated": "…", "dry_run": false,
+ "action": "open", "ok": true, "altroot": "/mnt/bko-src",
+ "state_file": "/var/run/bko-holt/source.json",
+ "disks": [{"name": "nda0", "dev": "/dev/nda0", "serial": "S1", "model": "…", "size_bytes": 512110190592}],
+ "left_out": [{"name": "da1", "dev": "/dev/da1", "serial": "U1", "model": "…", "size_bytes": 1000204886016, "why": "a USB disk"}],
+ "dump_exclude": ["da1"],
+ "opened": [{"kind": "pool", "name": "zroot", "id": "3202631417349012367"}],
+ "root": {"kind": "zfs", "dataset": "zroot/ROOT/default", "fstype": "zfs",
+          "os": {"id": "freebsd", "version_id": "15.1", "pretty_name": "FreeBSD 15.1-RELEASE-p8"}},
+ "mounts": [{"target": "/", "source": "zroot/ROOT/default", "fstype": "zfs", "options": "ro"},
+            {"target": "/boot/efi", "source": "/dev/nda0p1", "fstype": "msdosfs", "options": "ro,noatime"}],
+ "extra": [], "degraded": [],
+ "unmounted": [{"kind": "dataset", "name": "zroot/spare", "size_bytes": 98304, "holds_files": true, "why": "…", "partial": true}],
+ "notes": [], "refused": [], "closed": [], "close_problems": []}
+```
+
+- `disks` are the PC's internal disks; `left_out` are the others, but not the
+  stick: USB disks, memory cards, an eMMC chip's extra areas, and card
+  readers with nothing in them (these have only `name`, `dev` and `why`).
+  `dump_exclude` has the names to give `bko-holt dump --altroot`, each with
+  its own `--exclude-disk`.
+- `root.kind` is `dev` (UFS) or `zfs`.
+- `unmounted` is what isn't saved.  `partial` says whether data is missing
+  from the backup because of it, so that the run ends PARTIAL.  `kind` is:
+  - `dataset`: a ZFS dataset the PC doesn't mount at its start
+    (`canmount=off` or `noauto`, no real mount point, or `jailed=on`),
+    looked into read-only.  `holds_files` is true, false, or null where that
+    can't be told; `partial` is false only for false.
+  - `boot_environment`: one that isn't the active one, its datasets counted
+    together in `size_bytes`; `partial`.
+  - `volume`: a ZFS volume, with `size_bytes`; `partial`, but not for a swap
+    volume.
+  - `partition`: a partition or disk with data of an unknown kind;
+    `partial`.
+  - `snapshots`: those of a pool, or of a UFS, with their `count`.
+  - `network`: a file system of another computer in fstab.
+- `refused` has one of these codes: `altroot_unsafe`, `already_open`,
+  `busy`, `state_unwritable`, `close_failed`, `stopped` (a stop signal came;
+  everything is closed again), `command_failed`, `zfs_failed`,
+  `stick_unknown` (it can't be told which disk the stick is), `no_disk`,
+  `disk_unreadable`, `in_use` (mounted, or swap, on the rescue system),
+  `pool_imported`, `encrypted` (GELI or ZFS), `geom_class` (gmirror,
+  gstripe and the like), `firmware_raid`, `bsd_label`, `no_gpt`, `linux`,
+  `windows`, `other_system`, `unclean` (a UFS that wasn't shut down
+  properly), `disk_copies`, `pool_unreadable`, `pool_names`,
+  `pool_features`, `missing_disk`, `pool_import_failed`, `not_read_only`,
+  `name_unsafe`, `no_root`, `two_roots`, `root_elsewhere` (loader.conf
+  starts another one), `system_unknown`, `unsupported_system`,
+  `config_unreadable`, `fstab_device_missing`, `not_internal`,
+  `fs_unhandled`, `fstab_unsure` (`dump --altroot`'s own check of fstab),
+  `target_unsafe`, `mount_failed`, `uncovered` (a file system or pool that
+  the system doesn't open at its start).
+- The state file, `/var/run/bko-holt/source.json`, has `"opening": true`
+  until the open has finished.  When an open was killed, the next one closes
+  what it left, with a note, and goes on; `source close` closes it too.  The
+  commands of a killed open hold the lock until they end, and a new open or
+  close waits up to 10 seconds for it.
 - Text mode: one line per mount, degraded layer and unmounted item on
   stdout; refusals on stderr.
 

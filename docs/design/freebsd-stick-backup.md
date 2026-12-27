@@ -229,6 +229,40 @@ read-only, and the tests prove it by counting writes from outside.
 - **EFI partition**: mounted read-only by the system's own fstab.  One fstab
   doesn't name is kept by the dump as an image **[read]**.
 
+**Built (step 2):** `bko-holt source open` and `source close` on the FreeBSD
+stick (`holt/src/source/freebsd/`; holt-json.md, "On FreeBSD").  It finds the
+PC's disks and its one system, opens it at `/mnt/bko-src`, and closes it
+again, also after a refusal, a stop signal or a killed run.
+
+Settled or corrected while building it:
+
+- **Which disks are internal.**  USB is told by the disk's attachment
+  (`umass`), a memory card by its description.  What can't be told counts as
+  internal, and is then refused by name if it isn't the PC's.  A disk in a
+  Thunderbolt or eSATA case therefore counts as internal: disconnect it.
+- **RAID is found by its metadata**, not by asking GEOM.  The stick's
+  `loader.conf` turns graid off and gmirror isn't loaded, so neither shows
+  in the GEOM tree.  The last sectors of each disk and partition say what
+  they belong to.
+- **Swap partitions** are looked at too, but only for GELI and RAID.
+- **What the PC mounts at its start** is worked out as its own start scripts
+  do it: `/`, fstab, the running boot environment's own datasets, `zfs mount
+  -a`, then fstab's `late` lines.  Pools count when they hold `/` or are in the
+  PC's `zpool.cache`; another pool on its disks is refused.
+- **ZFS after a crash**: a UFS that wasn't shut down properly is refused, but
+  a ZFS pool doesn't show it: a running FreeBSD never exports its root pool,
+  so the label always says "active".  The open can't warn about the last few
+  seconds; only a general remark on the screen can.
+- **`-f`**: added only when ZFS says that another system used the pool last:
+  one whose host ID isn't the stick's, as a PC's with its own `/etc/hostid`
+  can be.  Read-only it writes nothing on FreeBSD either **[lab]**.
+- **Names**: `/dev/nvd0p4` in the fstab of a PC upgraded from FreeBSD 13 is
+  `/dev/nda0p4`, by the stick's own link, and only with one NVMe disk.
+- **Refused for now**: a mount point with a space or an accent, because
+  `mount -p` doesn't list it safely; and a mount point behind a link.
+- **A disk without a GPT**: refused when it has a UFS or a BSD label; a ZFS
+  pool on whole disks is taken.
+
 ### The layout dump
 
 `bko-holt dump` must describe the PC, not the stick.  Two ways were tried:
@@ -329,7 +363,8 @@ Not saved, and said on the first screen when present:
 - sockets, and swap's contents.
 
 With volumes or other boot environments the run ends `PARTIAL`, not `PASS`,
-because data is missing.  Snapshots get a warning only, as on Linux.
+because data is missing.  `source open` lists each of these in `unmounted`, and
+its `partial` says which of them count.  Snapshots get a warning only, as on Linux.
 backup-all-zfs-snapshots.md is the plan that would close these gaps.
 
 ## 5. Which systems count

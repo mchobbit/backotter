@@ -101,6 +101,15 @@ Haiku; Redox and Sculpt OS from Linux):
   replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, an
   array that needs `--force`, or an fstab, crypttab or mdadm.conf that can't
   be read stops it.  Root and Linux only.
+- `bko-holt source open [--altroot DIR] [--json]` and `bko-holt source close
+  [--json]` on the FreeBSD rescue stick (`src/source/freebsd/`;
+  holt-json.md, "On FreeBSD"; docs/design/freebsd-stick-backup.md, section
+  4) find the PC's internal disks and its one FreeBSD, GhostBSD or
+  HardenedBSD on UFS or unencrypted ZFS, and mount it read-only at
+  `/mnt/bko-src` as it mounts itself, for `dump --altroot` and a backup.
+  Nothing is written to the disks.  Encryption, RAID, Linux, Windows, a
+  second system, a file system that wasn't shut down properly or that the
+  system doesn't mount, and a pool with a missing disk are refused by name.
 - `bko-holt dump --altroot DIR` (FreeBSD, HardenedBSD and GhostBSD only;
   `src/other/tree.rs`; docs/design/freebsd-stick-backup.md, section 4)
   describes the installed system whose file systems a rescue stick mounted

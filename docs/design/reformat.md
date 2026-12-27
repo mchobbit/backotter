@@ -167,6 +167,9 @@ which the layout records (`boot.kernels`, `boot.packages`):
   `-c options=`.
 - **ext4**: the features the restored system's `e2fsprogs` version makes by
   default (its fsck has to know them).  `plan` names the list it uses.
+  With `orphan_file` on 8 GiB or more, `mke2fs` is asked for the 512 blocks
+  that every version but 1.47.4, the image's, makes there (layload.md, "The
+  size of ext4's orphan file").
 - **btrfs**: `mkfs.btrfs -O` with the features that version of `btrfs-progs`
   makes by default.
 - **The tools themselves**: the restored system must have the new type's

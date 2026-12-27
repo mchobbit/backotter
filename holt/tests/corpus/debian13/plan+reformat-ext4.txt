@@ -55,7 +55,7 @@ tune2fs -r 12492 /dev/sdq1
 mkswap -U bc000000-0000-4000-8000-000000000003 --pagesize 4096 /dev/sdq2
 # check: /dev/sdq2 is swap with the source's UUID, label and page size (read back by bko-holt's own probe)
 # vda3: ext4
-mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,orphan_file,metadata_csum_seed -U bc000000-0000-4000-8000-000000000004 /dev/sdq3
+mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,filetype,extent,64bit,flex_bg,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum,orphan_file,metadata_csum_seed -U bc000000-0000-4000-8000-000000000004 -E orphan_file_size=512 /dev/sdq3
 # check: /dev/sdq3 is ext4 with the source's UUID and the features --reformat chose (read back by bko-holt's own probe)
 
 # ---- mount ----

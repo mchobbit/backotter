@@ -110,6 +110,18 @@ pub const ORPHAN_BLOCKS_MOST: u64 = 512;
 /// The most bytes: Linux 6.18's limit, past which mke2fs 1.47.4 makes a file
 /// of 8 blocks instead.  Under 512 blocks only with blocks over 16 KiB.
 pub const ORPHAN_BYTES_MOST: u64 = 8 << 20;
+/// From how many blocks of a file system on every mke2fs makes an
+/// `orphan_file` of 512 by itself, but 1.47.4, which makes 2: its macro for
+/// 2 MiB, `2 << 20`, has no brackets, and it divides that by the block size.
+pub const ORPHAN_FULL_FROM: u64 = 1 << 21;
+
+/// The most blocks of `BLOCK_SIZE` bytes every kernel mounts an `orphan_file`
+/// of, and every mke2fs makes when asked.
+pub fn orphan_most(block_size: u64) -> u64 {
+    ORPHAN_BLOCKS_MOST
+        .min(ORPHAN_BYTES_MOST / block_size.max(1))
+        .max(1)
+}
 
 /// Whether some mke2fs, asked for `orphan_file` and no size, makes one that
 /// `ORPHAN_BLOCKS_MOST` refuses, on an ext of BLOCKS blocks of `BLOCK_SIZE`
@@ -263,13 +275,8 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     if ro & 0x0200 != 0 {
         d.put("cluster_size", 1024u64 << le32(&b, 28).min(30));
     }
-    // Only where load gives mke2fs a size (`orphan_file_too_big`).
-    let ratio = if ro & 0x0200 != 0 {
-        (1024u64 << le32(&b, 28).min(30)) / block_size
-    } else {
-        1
-    };
-    if compat & 0x1000 != 0 && orphan_file_too_big(blocks, block_size, ratio) {
+    // Load makes it as big again (commands.rs `ext_orphan_blocks`).
+    if compat & 0x1000 != 0 {
         if let Some(n) = orphan_file_blocks(src, &b, block_size) {
             d.put("orphan_file_blocks", n);
         }
@@ -511,6 +518,17 @@ mod tests {
     #[test]
     fn where_mke2fs_makes_too_big_an_orphan_file() {
         // Each tried with mke2fs 1.47.4 on Linux 7.3 (2026-12-27).
+        for (bs, most) in [
+            (1024, 512),
+            (4096, 512),
+            (16384, 512),
+            (32768, 256),
+            (65536, 128),
+            (0, 512),
+            (u64::MAX, 1),
+        ] {
+            assert_eq!(orphan_most(bs), most, "{bs}");
+        }
         for (bs, ratio, n, big) in [
             (1024, 1, 131_071, false),
             (1024, 1, 525_311, false),
@@ -582,10 +600,13 @@ mod tests {
         // In the second group, as tune2fs may put it, and past 4 GiB.
         assert_eq!(of(with_orphan_file(999_424, 2048 + 12, 249_856)), Some(244));
         assert_eq!(of(with_orphan_file(999_424, 12, 5 << 30)), Some(5 << 20));
-        // Only where mke2fs's own size may be too big.
-        assert_eq!(of(with_orphan_file(525_311, 12, 131_072)), None);
+        // Whatever the file system's size: where mke2fs's own would do too,
+        // and the 2 blocks that 1.47.4 makes from 2^21 blocks on.
+        assert_eq!(of(with_orphan_file(65_536, 12, 32_768)), Some(32));
+        assert_eq!(of(with_orphan_file(525_311, 12, 131_072)), Some(128));
         assert_eq!(of(with_orphan_file(525_312, 12, 131_072)), Some(128));
-        assert_eq!(of(with_orphan_file(2_097_152, 12, 524_288)), None);
+        assert_eq!(of(with_orphan_file(2_097_152, 12, 524_288)), Some(512));
+        assert_eq!(of(with_orphan_file(2_097_152, 12, 2048)), Some(2));
         // Nothing to go by, and no harm: no inode, an empty file, a part of a
         // block, a directory, no inode table, one past the device's end, no
         // inodes a group.

@@ -67,6 +67,25 @@ fn dump_text(guest: &str) -> Option<String> {
     read(guest).or_else(|| Some(on_ext4(&read(guest.strip_suffix("-ext4")?)?)))
 }
 
+/// The dump TEXT with the size of each ext4's orphan file, which every bko-holt
+/// since 2026-12-27 records: the corpus's dumps are older.
+fn with_orphan_sizes(text: &str) -> String {
+    fn add(v: &mut Value) {
+        match v {
+            Value::Arr(all) => all.iter_mut().for_each(add),
+            Value::Obj(all) => all.iter_mut().for_each(|(_, v)| add(v)),
+            _ => {}
+        }
+        let mut features = v.arr_at(&["features"]).iter().filter_map(Value::as_str);
+        if features.any(|f| f == "orphan_file") {
+            v.put("orphan_file_blocks", 512u64);
+        }
+    }
+    let mut d = json::parse(text).unwrap();
+    add(&mut d);
+    d.compact()
+}
+
 /// The dump TEXT with ext4 where the machine has F2FS or NILFS2: as mke2fs makes
 /// it at that size, with the features of the ext4 for `/boot` beside it.
 fn on_ext4(text: &str) -> String {
@@ -181,7 +200,7 @@ fn models() -> &'static BTreeMap<String, Model> {
         let guests = guests.map(|g| g.unwrap().file_name().into_string().unwrap());
         let mut all: BTreeMap<String, String> = guests
             .chain(rows().map(|r| r.guest.to_string()))
-            .filter_map(|g| dump_text(&g).map(|t| (g, t)))
+            .filter_map(|g| dump_text(&g).map(|t| (g, with_orphan_sizes(&t))))
             .collect();
         all.retain(|_, text| {
             let d = json::parse(text).unwrap();

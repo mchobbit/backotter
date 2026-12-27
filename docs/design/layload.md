@@ -1882,25 +1882,8 @@ Never the stick's defaults: every feature on or off as the source had it.
   `resize_inode` out then, turns `meta_bg` on, or refuses the size.  The plan
   refuses such an ext (`ext_size`), fitted or not, and says what to do on the
   source.
-  With `orphan_file`, mke2fs chooses that file's size itself, and 1.47.4 (the
-  Linux image's) makes one of more than 512 blocks where the file system has
-  1024-byte blocks and is from 513 MiB to 2 GiB, or 2048-byte blocks and from
-  2052 MiB to 4 GiB; so does every version with bigalloc clusters of more than
-  512 blocks.  Linux 6.19 to 7.3, and older stable kernels that got the same
-  check, refuse to mount that ("orphan file too big"; 2026-12-27).  Only there
-  load gives the size, `-E orphan_file_size=BLOCKS`: the source's own, which
-  the dump has there as `orphan_file_blocks`, but 512 at most (and 8 MiB, which
-  is less with blocks over 16 KiB).  Where the layout hasn't the source's (an
-  older dump, or Mondo's), it is that most.  A note says so when the size isn't
-  the source's or isn't known.  Every other ext's command is as before: from
-  2^21 blocks on (8 GiB with 4096-byte blocks) 1.47.4 makes 2 blocks where
-  older versions made 512, which every kernel mounts with blocks of up to
-  16 KiB.  With blocks of 32 or 64 KiB and over 32 GiB, mke2fs 1.47.0 to 1.47.3
-  makes more than 8 MiB (up to 16 and 32 MiB), which the first form of the
-  kernel's check refuses (Linux 6.18, and stable kernels that got it; by the
-  source, not tried).  Load gives no size there: it would change commands
-  whose file systems other kernels mount, and the Linux image makes 2 MiB at
-  most there.
+  With `orphan_file`, that file's size too (`-E orphan_file_size=BLOCKS`):
+  "The size of ext4's orphan file", below.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l
@@ -1945,14 +1928,67 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **swap**: page size (`--pagesize`).
 - **md, LUKS, LVM, ZFS**: as in `assemble` and "Encryption".
 
+#### The size of ext4's orphan file
+
+An ext4 with the feature `orphan_file` has a file of its own, which nobody
+sees, where the kernel lists files that were deleted while still open.  With
+more blocks, more processors can write there at once.  None of the user's
+files are in it.  The dump has its size as `orphan_file_blocks`, in blocks of
+the file system.  What dump and load do (2026-12-27), each with its test:
+
+| Will, or won't | Test |
+|---|---|
+| dump **will** record the size for every ext4 with `orphan_file` | `probe/ext.rs` `orphan_file_size` |
+| dump **won't** stop or warn where it can't read the size: it leaves it out | the same |
+| load **will** make the file as big as the source's, however small that is, whenever the dump has the size | `load/commands/tests.rs` `an_ext4s_orphan_file_is_as_big_as_the_sources`; with a real mke2fs, `tests/realtools.rs` `load_makes_an_ext4s_orphan_file_as_big` |
+| load **won't** make it bigger than 512 blocks or 8 MiB, the most that every kernel mounts.  Where the source's was bigger, a note in the plan **will** say so | the same two; `a_note_says_when_the_orphan_file_isnt_the_sources_size` |
+| `--fit` and `--fit-largest` **won't** change the size, though they change the number of blocks (resize2fs doesn't either).  They never change the block size | `a_fitted_ext4_keeps_the_sources_orphan_file` |
+| Where the layout doesn't have the size (an older dump, or Mondo's), load **will** ask for 512 blocks (8 MiB at most) if the file system has 2^21 blocks or more, which is 8 GiB with 4096-byte blocks.  The plan **won't** have a note about it | `an_orphan_file_of_unknown_size_is_the_usual_one`; `a_note_says_...` |
+| It **will** ask for the same where mke2fs might make one that doesn't mount (below), and there a note **will** say that the size isn't known | the same two |
+| Anywhere else without the size, load **won't** ask for one: mke2fs chooses, and the command is as it always was | `an_orphan_file_of_unknown_size_is_the_usual_one` |
+| `--reformat MOUNT=ext4` **won't** carry a size over, as the file system is a new one.  On 8 GiB or more it **will** ask for 512 blocks, and on less it **won't** ask | `load/reformat.rs` `a_new_ext4_of_8_gib_has_the_usual_orphan_file` |
+| format **will** stop if the file reads back with another number of blocks than load asked for.  It **won't** compare where load didn't ask, or where the size can't be read | `load/readback.rs` `ext4` |
+| The trial mount before the restore ("Whether this kernel can mount it") **won't** use the size: its image is a small one | `load/kernelfs.rs` `the_trial` |
+
+Why load doesn't leave it to mke2fs.  By itself, mke2fs makes 32 blocks in a
+file system of fewer than 2^17 blocks, and from there on:
+
+| mke2fs | under 2^21 blocks | 2^21 blocks and more |
+|---|---|---|
+| 1.47.0 to 1.47.3 | a 4096th of the blocks, so 32 to 511 | 512 |
+| 1.47.4 (the Linux image's) | the blocks divided by the block size | 2, by a mistake in a macro |
+
+- **Too small**: an ext4 of 8 GiB or more with 512 blocks came back with 2.
+- **Too big**: with 1024-byte blocks and 513 MiB to 2 GiB, or 2048-byte
+  blocks and 2052 MiB to 4 GiB, 1.47.4 makes more than 512 blocks.  Every
+  version does with bigalloc clusters of more than 512 blocks.  Linux 6.19 to
+  7.3, and older stable kernels that got the same check, refuse to mount that
+  ("orphan file too big").
+- The first form of the kernel's check (Linux 6.18, and stable kernels that
+  got it) refuses more than 8 MiB, which is less than 512 blocks where they
+  are over 16 KiB.  Asked for more than 8 MiB, 1.47.4 makes 8 blocks.
+
+There is no note for an older dump of 8 GiB or more, because nothing is wrong
+there: 512 blocks are what every mke2fs but 1.47.4 makes at that size, so
+most likely what the source had.  A source whose mke2fs was 1.47.4 had 2, and
+gets 512, which every kernel mounts.
+
+One rare case is left, by the sources, not tried: a dump without the size, of
+an ext4 with blocks of 32 or 64 KiB, over 32 GiB but under 2^21 blocks,
+restored with mke2fs 1.47.0 to 1.47.3 on a kernel with the 8 MiB check.  That
+mke2fs makes up to 16 or 32 MiB, and the mount is refused.  The Linux image's
+mke2fs doesn't.
+
+#### The read-back
+
 The read-back after each one is the real guarantee.  format reads the new
 device with bko-holt dump's own probe (`holt/src/load/readback.rs`) and
 compares it with the source's content in the JSON: its type, UUID (in any
 case), label, block size (btrfs's sector size; FAT's FAT size, sector and
 cluster size; swap's page size), JFS's superblock version and bcachefs's
 version_min against the version format was asked for, XFS's asciici
-(a version bit), and the size of ext's orphan file where mke2fs was given
-one.  Features are
+(a version bit), and the size of ext4's orphan file where mke2fs was given
+one ("The size of ext4's orphan file").  Features are
 compared within the set mkfs can choose: ext's settable features, every
 named XFS feature, the nine btrfs ones and mixed_groups, F2FS's settable
 ones, every NILFS2 one, and in all of them any bit the probe can't name.

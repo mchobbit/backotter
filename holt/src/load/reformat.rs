@@ -1470,8 +1470,8 @@ impl Reformat {
     }
 }
 
-/// The new content of a reformatted device.
-fn content(c: &Change) -> Value {
+/// The new content of a reformatted device, of SIZE bytes.
+fn content(c: &Change, size: Option<u64>) -> Value {
     let mut o = Obj::new()
         .set("type", c.to.as_str())
         .set("usage", "filesystem")
@@ -1486,6 +1486,12 @@ fn content(c: &Change) -> Value {
             "compat_ro_features",
             c.compat_ro.iter().map(String::as_str).collect::<Vec<_>>(),
         );
+    }
+    // mke2fs chooses all of an ext4's sizes, but 1.47.4 a wrong one for this.
+    if c.to == "ext4" && c.features.iter().any(|f| f == "orphan_file") {
+        if let Some(n) = size.and_then(super::commands::new_ext_orphan_blocks) {
+            o = o.set("orphan_file_blocks", n);
+        }
     }
     o.set("reformatted_from", c.from.as_str()).build()
 }
@@ -1505,7 +1511,8 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
                 if let Some(old) = d.get("content") {
                     was.put(&c.src, old.clone());
                 }
-                d.put("content", content(c));
+                let size = d.get("size_bytes").and_then(Value::as_u64);
+                d.put("content", content(c, size));
             }
         });
         if let Some(list) = v
@@ -1765,6 +1772,51 @@ mod tests {
         );
         assert_eq!(c.label.as_deref(), Some("a-long-label-her"));
         assert!(r.notes.iter().any(|n| n.contains("is cut to")));
+    }
+
+    /// From 8 GiB on, the orphan file has the 512 blocks that every mke2fs
+    /// but 1.47.4 (2 blocks) makes by itself.  Under that, and without the
+    /// feature, mke2fs is asked for nothing.
+    #[test]
+    fn a_new_ext4_of_8_gib_has_the_usual_orphan_file() {
+        const GIB: u64 = 1 << 30;
+        let made = |size: Option<u64>, v: &Value| {
+            let r = work_out(v, &re(&[("/", "ext4")]));
+            let mut v = v.clone();
+            for_each_device_mut(&mut v, |d| {
+                if d.get("name").and_then(Value::as_str) == Some(r.changes[0].src.as_str()) {
+                    d.put("size_bytes", size);
+                }
+            });
+            let l = crate::load::layout::Layout::from_json(apply(v, &r)).unwrap();
+            let c = l.content(&r.changes[0].src).unwrap().clone();
+            let words = crate::load::commands::mke2fs("/dev/x", &c).join(" ");
+            (c.get("orphan_file_blocks").and_then(Value::as_u64), words)
+        };
+        let v = eos();
+        let (n, words) = made(Some(8 * GIB), &v);
+        assert_eq!(n, Some(512));
+        assert!(
+            words.ends_with(" -E orphan_file_size=512 /dev/x"),
+            "{words}"
+        );
+        for size in [Some(8 * GIB - 4096), None] {
+            let (n, words) = made(size, &v);
+            assert_eq!(n, None);
+            assert!(
+                words.contains(",orphan_file,") && !words.contains(" -E "),
+                "{words}"
+            );
+        }
+        // The restored system's e2fsprogs knows no orphan_file.
+        let old = v
+            .compact()
+            .replace(r#""e2fsprogs":"1.47"#, r#""e2fsprogs":"1.46"#);
+        let old = crate::json::parse(&old).unwrap();
+        assert_ne!(old.compact(), v.compact());
+        let (n, words) = made(Some(8 * GIB), &old);
+        assert_eq!(n, None);
+        assert!(!words.contains("orphan_file"), "{words}");
     }
 
     #[test]

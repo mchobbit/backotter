@@ -9,6 +9,7 @@ dies where the test says and where its tree isn't there, as the real one does.  
 real one.  What a check says then goes through its own check.sh's summary and rows_stic's judge:
 the verdict its Test2 cell gets.
 
+GentooCompression: gentoo-btrfs's LIMIT for how one file's data is stored, which hides nothing else.
 JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
 OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own.
 FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
@@ -465,6 +466,89 @@ vm_ssh() {
                     fails, verdict, lines = self.run_check(g, restored, loss)
                     self.assertEqual((fails, verdict), want, lines)
                     self.assertGreater(len(lines), 25)
+
+
+class GentooCompression(unittest.TestCase):
+    """gentoo-btrfs's judge.py: a file compressed on its own (c, btrfs.compression) that comes back stored
+    uncompressed is a LIMIT, classed in limits.json (the user, 2026-12-27), and nothing else is.  The
+    listings are those of the runs of 2026-12-26 (cage and copland); the logs these rows don't read are
+    left out, so only these rows, and the flags row, are looked at."""
+    STORED = "files compressed one by one (c, btrfs.compression) are stored compressed again on a target mounted without compress="
+    SOURCE = ("the source's compressed files are compressed, and its m and C files are stored uncompressed everywhere"
+              " (FIEMAP encoded extents)")
+    OPTIONS = ("btrfs per-file options (compression property zstd, zstd:5, lzo, zlib, dir inheritance; c, m, C nocow,"
+               " dir inheritance)")
+    CONTENTS, FLAGS, PROPERTY = ("contents, types, sizes, symlink targets, names", "inode flags (i, a, d, A, S, D; btrfs c, m, C)",
+                                 "other xattrs (security.bko, btrfs.compression)")
+    FILES = {"compress-zstd": "0x4 zstd", "compress-lzo": "0x4 lzo", "compress-zlib": "0x4 zlib", "compress-zstd-level": "0x4 zstd:5",
+             "compress-dir": "0x4 zstd", "compress-dir/inherited": "0x4 zstd", "compress-flag": "0x4 zlib", "compress-immutable": "0x14 zlib",
+             "nocompress": "0x400 -", "nocow": "0x800000 -", "nocow-dir": "0x800000 -", "nocow-dir/inherited": "0x800000 -"}
+    TREE = "up1/up2/tree"
+
+    def listing(self, compressed, **change):
+        out = dict({f: f"{v} " + ("0/0" if f.endswith("-dir") else compressed if f.startswith("compress") else "0/1")
+                    for f, v in self.FILES.items()}, **change)
+        return "".join(f"{f} {v}\n" for f, v in out.items() if v)
+
+    def record(self, **change):
+        return {self.TREE: entry("dir"), f"{self.TREE}/compress-zstd": dict(file("aa", flags=4, xattrs={"btrfs.compression": "7a737464"}), **change)}
+
+    def judge(self, source=None, restored=None, stored="0/1", opts="rw,noatime", ur=None):
+        """{need: status} of the rows above, with the listings SOURCE and RESTORED (rr's; the other three
+        directions' compressed files are STORED), targets mounted OPTS, and UR: rustic->restic's fsmeta record."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for f in (ST1 / "gentoo-btrfs/judge.py", TESTVM / "compare/fsmeta.py"):
+                shutil.copy(f, d)
+            logs = d / "logs"
+            logs.mkdir()
+            (logs / "src.btrfs").write_text(self.listing("16/16") if source is None else source)
+            (logs / "src.json").write_text(json.dumps(self.record()))
+            for n in ("rr", "uu", "ru", "ur"):
+                (logs / f"{n}.btrfs").write_text(restored if restored is not None and n == "rr" else self.listing(stored))
+                (logs / f"{n}.json").write_text(json.dumps(ur if ur and n == "ur" else self.record()))
+                (logs / f"mopts-{n}").write_text(f"/mnt/d{n} btrfs {opts},subvolid=256,subvol=/@\n/mnt/d{n}/efi vfat rw,relatime\n")
+            r = subprocess.run([sys.executable, str(d / "judge.py"), str(logs)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = {n: st for st, n, _ in RS.parse_lines(r.stdout)}
+        return {n: got[n] for n in (self.STORED, self.SOURCE, self.OPTIONS, self.CONTENTS, self.FLAGS, self.PROPERTY)}
+
+    def check(self, want, **how):
+        """The rows WANT names have its status; the others PASS, but for the stored row's LIMIT."""
+        self.assertEqual(self.judge(**how), dict({self.STORED: "LIMIT", self.SOURCE: "PASS", self.OPTIONS: "PASS",
+                                                  self.CONTENTS: "PASS", self.FLAGS: "PASS", self.PROPERTY: "PASS"}, **want))
+
+    def test_classed(self):
+        self.assertEqual([n for n in LIMITS["gentoo-btrfs"] if "compress" in n], [self.STORED])
+        self.assertEqual([g for g, e in LIMITS.items() if self.STORED in e], ["gentoo-btrfs"])
+
+    def test_stored_uncompressed(self):
+        self.check({})
+
+    def test_stored_compressed_everywhere(self):
+        self.check({self.STORED: "PASS"}, stored="16/16")
+
+    def test_what_the_limit_does_not_cover(self):
+        for what, how in (("in part", {"restored": self.listing("0/1", **{"compress-lzo": "0x4 lzo 3/16"})}),
+                          ("no record of one", {"restored": self.listing("0/1", **{"compress-lzo": ""})}),
+                          ("a compress= mount", {"opts": "rw,noatime,compress=zstd:3"}),
+                          ("a compress-force= mount", {"opts": "rw,compress-force=zstd"})):
+            with self.subTest(what):
+                got = self.judge(**how)
+                self.assertEqual(got[self.STORED], "FAIL")
+        self.check({self.SOURCE: "FAIL"}, source=self.listing("16/16", **{"compress-lzo": "0x4 lzo 0/1"}))
+        for f in ("nocow", "nocompress"):
+            self.check({self.SOURCE: "FAIL"}, restored=self.listing("0/1", **{f: self.FILES[f] + " 1/1"}))
+
+    def test_wrong_flags_property_and_contents_still_fail(self):
+        for f, v in (("compress-flag", "0x0 zlib 0/1"), ("compress-zstd", "0x4 - 0/1"), ("compress-zstd-level", "0x4 zstd 0/1"),
+                     ("nocow", "0x0 - 0/1")):
+            with self.subTest(f):
+                self.check({self.OPTIONS: "FAIL"}, restored=self.listing("0/1", **{f: v}))
+        for need, change in ((self.FLAGS, {"flags": 0}), (self.PROPERTY, {"xattrs": {}}), (self.CONTENTS, {"sha256": "bb"})):
+            with self.subTest(need):
+                self.check({need: "FAIL"}, ur=self.record(**change))
 
 
 class ArchLog(unittest.TestCase):

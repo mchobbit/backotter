@@ -728,6 +728,7 @@ class TestManifest(unittest.TestCase):
             p = self.root / r
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(body)
+            p.chmod(0o644)  # not the umask's: the test names the old mode
             os.utime(p, (1000, 1000))
         rc, out = self.after(rel)
         self.assertEqual(rc, 0, out)

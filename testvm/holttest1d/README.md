@@ -1314,7 +1314,8 @@ It differs from the plan above in these ways:
     openSUSE, AnduinOS, Limine, rEFInd, ZFSBootMenu, ELILO, Solus, NixOS or
     Guix, and never writes a second ESP: there the ESP is the source's (a
     Guix or NixOS loader in a BackShot2 case, `--drifted`, aside);
-  - `/boot`'s SELinux labels may become the policy's, never unlabeled.
+  - `/boot`'s SELinux labels may become the policy's, never unlabeled; a
+    path that the source had without a label must have none.
 
   A changed file's mode and owner always count.  `judge.py` lists each rule
   with its reason, and prints how many paths each one covered.

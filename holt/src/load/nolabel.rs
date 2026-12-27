@@ -1,60 +1,68 @@
-//! `bko-holt no-label keep|back TARGET DIR` (not in the usage: run by
-//! load's boot stage around the setfiles step, `Builder::no_label_around`).
+//! `bko-holt no-label keep|back TARGET DIR...` (not in the usage: run by load's
+//! boot stage around the setfiles step, `Builder::no_label_around`).
 //!
 //! That step gives what the boot stage wrote the `SELinux` policy's labels.
-//! What a program of the restored system makes anew in DIR (/etc/kernel:
-//! bootctl's entry-token, and the directory itself) has none, for the rescue
-//! system's kernel gives none; so setfiles is told the whole directory, and
-//! labels every path there.  A path that the source had without a label got one
-//! too: Qubes OS's dom0 has a policy and a config that isn't `disabled`, but its
-//! kernel runs without `SELinux`, and /etc/kernel had no label
-//! (docs/design/layload.md, boot step 7).  setfiles can't be told to leave out a file, nor to
-//! take a directory without what is in it, and by then a new file and a
-//! restored one without a label look the same.
+//! What a program of the restored system makes anew in one of the DIRs (/boot:
+//! the initramfs images and GRUB's files; /etc/kernel: bootctl's entry-token,
+//! and the directory itself) has none, for the rescue system's kernel gives
+//! none; so setfiles is told the whole directory, and labels every path there.
+//! A path that the source had without a label got one too: Qubes OS's dom0 has
+//! a policy and a config that isn't `disabled`, but its kernel runs without
+//! `SELinux`, and only /boot itself and its lost+found have a label
+//! (docs/design/layload.md, boot step 7). setfiles can't be told to leave out a
+//! file, nor to take a directory without what is in it, and by then a new file
+//! and a restored one without a label look the same.
 //!
-//! So `keep`, before anything of the stage runs in the chroot, writes the
-//! paths of TARGET's DIR, itself among them, that have no label to
+//! So `keep`, before anything of the stage runs in the chroot, writes the paths
+//! of TARGET's DIRs, themselves among them, that have no label to
 //! `RUN_DIR/no-label`; and `back`, right after setfiles, takes the label off
-//! each of them that has one now, and removes the list.  A path that isn't in
-//! the list keeps what setfiles gave it: one that had a label, and one made
-//! anew.  One in the list that the stage's programs made again (a new
-//! entry-token renamed over the old one) has none, as on the source.
+//! each of them that has one now. A path that isn't in the list keeps what
+//! setfiles gave it: one that had a label, which can be stale (openSUSE's
+//! update leaves its new kernel's files another type), and one made anew. One
+//! in the list that the stage's programs made again (an initramfs, a grub.cfg
+//! or an entry-token renamed over the old one) has none, as on the source.
+//! `grub-meta back` runs after it, and gives a label only to a file that was
+//! restored with one, which isn't in this list.
 //!
-//! With no DIR in the tree, or none without a label, the list is empty, as it
-//! is where the tree has no /etc/selinux/config, for setfiles isn't run then;
-//! and written all the same: one that is there is of a run of this boot stage
-//! that stopped before its `back` was through, and `keep` leaves it, for the
-//! tree may have that run's new files, and setfiles's labels.  Whose it is says
-//! `kept.for` (load/kept.rs); without that the stage's commands are run by
-//! hand, nothing says it, and the list is made again.
+//! The list is empty with no DIR in the tree, or none without a label, and
+//! where the tree has no /etc/selinux/config, for setfiles isn't run then. It
+//! is written all the same. What is on a file system that keeps no labels (an
+//! ESP at /boot/efi) isn't in it.
 //!
-//! That run's list may be gone too: after a restore stage run again, which
-//! leaves in the tree what the backup hasn't got, or a rescue system started
-//! again.  So `keep` doesn't list a file or directory that shows that it was
-//! made in the tree (`made_there`): bootctl's, which is to get its label.  A
-//! path that the source had without one, and that bootctl made again in a stage
-//! that stopped, looks the same: where that list is lost (the rescue system
-//! started again) and the boot stage alone is run again, it keeps the policy's
-//! label.
+//! A run of the stage again goes by the first one's list, for the tree has that
+//! one's new files by then, and setfiles's labels: the list stays where `back`
+//! wasn't reached or gave a warning, and goes on as `RUN_DIR/no-label.done`
+//! once all is done. Whose it is says `kept.for` (load/kept.rs), and a restore
+//! stage's new tree has no use for it; without that mark the stage's commands
+//! are run by hand, nothing says it, and the list is made again.
+//!
+//! That list may be gone too: after a restore stage run again, which leaves in
+//! the tree what the backup hasn't got, or a rescue system started again. So
+//! `keep` doesn't list a file or directory that shows that it was made in the
+//! tree (`made_there`): it is to get its label. A path that the source had
+//! without one, and that a program made again in a stage that ran or stopped,
+//! looks the same: where the list is lost with the rescue system and the boot
+//! stage alone is run again, it keeps the policy's label.
 //!
 //! On a rescue system whose own kernel runs `SELinux`, the list is most often
 //! empty, and all is as without it: that kernel stores a label on each file as
-//! the restore makes it.  A tree restored without `SELinux`, whose boot stage
+//! the restore makes it. A tree restored without `SELinux`, whose boot stage
 //! alone is run under it, has paths to list; that kernel lets nobody take a
 //! label off, so `back` gives a warning for each.
 //!
-//! No symbolic link is followed at DIR or below it (setfiles follows none), and
-//! those above it as a chroot at TARGET would (`rewrite::resolve_in_target`).
+//! No symbolic link is followed at a DIR or below it (setfiles follows none),
+//! and those above it as a chroot at TARGET would
+//! (`rewrite::resolve_in_target`).
 //!
 //! `keep` fails (exit status 1), and the stage with it, when it can't write its
-//! list, as `grub-meta keep` does.  Links above DIR that it can't follow (a
+//! list, as `grub-meta keep` does. Links above a DIR that it can't follow (a
 //! loop) don't stop it where they hide the config too, as in /etc: the list is
-//! empty then.  `back` never fails the stage: what it couldn't do is a
-//! `warning:` line each, and exit status 0.  2 for bad arguments.
+//! empty then. `back` never fails the stage: what it couldn't do is a
+//! `warning:` line each, and exit status 0. 2 for bad arguments.
 
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
-use super::rootmeta::{Real, Sys as _, born};
+use super::rootmeta::{Real, Sys as _, born, get_xattr};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
@@ -63,7 +71,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The list's first record.
-const HEAD: &str = "bko-holt no-label 1";
+const HEAD: &str = "bko-holt no-label 2";
 
 /// The label's extended attribute.
 const LABEL: &str = "security.selinux";
@@ -76,51 +84,88 @@ const EOPNOTSUPP: i32 = 95;
 
 /// How far apart, in seconds, a path's birth and its mtime may be where one
 /// moment gave it both: some file systems keep an mtime to two.
-const COARSE: u64 = 2;
+const COARSE: i64 = 2;
+
+/// How long, in seconds, a program may take to write a file it makes (an
+/// initramfs).
+const SLOW: i64 = 600;
 
 /// Where `keep` writes its list.
 pub(crate) fn list_path() -> String {
     format!("{RUN_DIR}/no-label")
 }
 
-/// Whether P, not followed, has the extended attribute ATTR.
-fn has(p: &Path, attr: &str) -> io::Result<bool> {
+/// Where `back` leaves LIST once all is done, for a run of the stage again.
+fn done_path(list: &Path) -> PathBuf {
+    list.with_extension("done")
+}
+
+/// Whether P, not followed, has the extended attribute ATTR; None where its
+/// file system keeps none.
+fn has(p: &Path, attr: &str) -> io::Result<Option<bool>> {
+    let none = |e: &io::Error| e.raw_os_error() == Some(EOPNOTSUPP);
     match Real.xattr_names(p) {
-        Ok(names) => Ok(names.iter().any(|n| n == attr)),
-        Err(e) if e.raw_os_error() == Some(EOPNOTSUPP) => Ok(false),
+        Ok(names) if names.iter().any(|n| n == attr) => Ok(Some(true)),
+        // A file system without any may list none, too: FAT does.
+        Ok(_) if get_xattr(p, attr).is_err_and(|e| none(&e)) => Ok(None),
+        Ok(_) => Ok(Some(false)),
+        Err(e) if none(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 /// Whether P shows that a program made it in the tree: it was last written as
-/// it was made.  What an archiver restored has the source's mtime, which is
-/// not the moment of the restore, whatever the rescue system's clock says; and
-/// a restored directory that a later step wrote in has that step's.  Not told
-/// (false) where the file system has no birth times, nor of a symbolic link,
-/// whose own mtime an archiver may leave.
+/// it was made, or, a file, not long after.  What an archiver restored has the
+/// source's mtime, which is not the moment of the restore, whatever the rescue
+/// system's clock says; and a restored directory that a later step wrote in
+/// has that step's.  Not told (false) where the file system has no birth
+/// times, nor of a symbolic link, whose own mtime an archiver may leave.
 fn made_there(p: &Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return false;
     };
-    !m.is_symlink() && born(p).is_some_and(|b| m.mtime().abs_diff(b.0) <= COARSE)
+    let most = if m.is_file() { SLOW } else { COARSE };
+    !m.is_symlink()
+        && born(p).is_some_and(|b| (-COARSE..=most).contains(&m.mtime().saturating_sub(b.0)))
 }
 
-/// P and all below it, through its directories but no symbolic link, into OUT;
-/// what can't be read into WARNED.  (Into mounts too: where setfiles leaves
-/// them out, what is listed there has nothing to take off.)
-fn walk(p: &Path, out: &mut Vec<PathBuf>, warned: &mut Vec<String>) {
-    let is_dir = match std::fs::symlink_metadata(p) {
+/// A path of the tree.
+struct Found {
+    at: PathBuf,
+    /// In the list: its DIR, and its path below that.
+    name: PathBuf,
+    label: bool,
+}
+
+/// AT, NAME in the list, and all below it, through its directories but no
+/// symbolic link, into OUT, with whether it has the attribute ATTR; what can't
+/// be read into WARNED.  Not what is on a file system that keeps none.  (Into
+/// other mounts, though: where setfiles leaves them out, what is listed there
+/// has nothing to take off.)
+fn walk(at: &Path, name: &Path, attr: &str, out: &mut Vec<Found>, warned: &mut Vec<String>) {
+    let is_dir = match std::fs::symlink_metadata(at) {
         Ok(m) => m.is_dir(),
         Err(e) => {
-            warned.push(format!("{}: {e}", p.display()));
+            warned.push(format!("{}: {e}", at.display()));
             return;
         }
     };
-    out.push(p.to_path_buf());
+    match has(at, attr) {
+        Ok(Some(label)) => out.push(Found {
+            at: at.into(),
+            name: name.into(),
+            label,
+        }),
+        Ok(None) => return,
+        Err(e) => warned.push(format!(
+            "{}: its extended attributes can't be read: {e}: it may have a SELinux label it hadn't got on the source",
+            at.display()
+        )),
+    }
     if !is_dir {
         return;
     }
-    let names = std::fs::read_dir(p).and_then(|d| {
+    let names = std::fs::read_dir(at).and_then(|d| {
         d.map(|e| e.map(|e| e.file_name()))
             .collect::<io::Result<Vec<_>>>()
     });
@@ -128,44 +173,37 @@ fn walk(p: &Path, out: &mut Vec<PathBuf>, warned: &mut Vec<String>) {
         Ok(mut names) => {
             names.sort();
             for n in names {
-                walk(&p.join(n), out, warned);
+                walk(&at.join(&n), &name.join(&n), attr, out, warned);
             }
         }
-        Err(e) => warned.push(format!("{}: {e}", p.display())),
+        Err(e) => warned.push(format!("{}: {e}", at.display())),
     }
 }
 
-/// The paths of TARGET's DIR, itself first, each with its name in the list:
-/// DIR, and its path below that.  None when it isn't there.
+/// The paths of TARGET's DIRS, each of them first.  None of one that isn't
+/// there.
 fn paths(
     target: &str,
-    dir: &str,
+    dirs: &[&str],
+    attr: &str,
     warned: &mut Vec<String>,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let dir = Path::new(dir);
-    let (Some(above), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return Err(format!("{}: not a directory of the tree's", dir.display()));
-    };
-    let above = format!("{target}{}", above.display());
-    let Some(above) = resolve_in_target(target, Path::new(above.trim_end_matches('/')))? else {
-        return Ok(Vec::new());
-    };
-    let top = above.join(name);
+) -> Result<Vec<Found>, String> {
     let mut found = Vec::new();
-    if std::fs::symlink_metadata(&top).is_ok() {
-        walk(&top, &mut found, warned);
-    }
-    let named = |p: PathBuf| {
-        let below = p.strip_prefix(&top).unwrap_or(&p);
-        // (join("") would add a slash.)
-        let name = if below.as_os_str().is_empty() {
-            dir.to_path_buf()
-        } else {
-            dir.join(below)
+    for dir in dirs {
+        let dir = Path::new(dir);
+        let (Some(above), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Err(format!("{}: not a directory of the tree's", dir.display()));
         };
-        (p, name)
-    };
-    Ok(found.into_iter().map(named).collect())
+        let above = format!("{target}{}", above.display());
+        let above = resolve_in_target(target, Path::new(above.trim_end_matches('/')))?;
+        let Some(top) = above.map(|a| a.join(name)) else {
+            continue;
+        };
+        if std::fs::symlink_metadata(&top).is_ok() {
+            walk(&top, dir, attr, &mut found, warned);
+        }
+    }
+    Ok(found)
 }
 
 /// The list's bytes: records ended by NUL, the first `HEAD` and how many
@@ -195,60 +233,65 @@ pub(crate) fn is_empty_list(b: &[u8]) -> bool {
     parse_list(b).is_some_and(|l| l.is_empty())
 }
 
+/// LIST's paths, by an earlier run of this stage, one that was through too;
+/// None without a whole one, which is said where a part of one is there.
+fn earlier(list: &Path, warned: &mut Vec<String>) -> Result<Option<BTreeSet<PathBuf>>, String> {
+    let fails = |e: &io::Error| format!("{}: {e}", list.display());
+    let was = done_path(list);
+    if !list.exists() && std::fs::read(&was).is_ok_and(|b| parse_list(&b).is_some()) {
+        std::fs::rename(&was, list).map_err(|e| fails(&e))?;
+    }
+    let why = match std::fs::read(list) {
+        Ok(b) => match parse_list(&b) {
+            None => "not a whole list of this bko-holt's".into(),
+            l => return Ok(l),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => e.to_string(),
+    };
+    warned.push(format!(
+        "{}: {why}: discarded, and a new one is made",
+        list.display()
+    ));
+    Ok(None)
+}
+
 /// `keep`, of the attribute ATTR: what it did, and its warnings.  With no
 /// OWNER (`kept.for`) an old list doesn't count.
 fn keep(
     list: &Path,
     owner: &Path,
     target: &str,
-    dir: &str,
+    dirs: &[&str],
     attr: &str,
 ) -> Result<(String, Vec<String>), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut warned = Vec::new();
-    match std::fs::read(list) {
-        Ok(b) if owner.exists() => {
-            if let Some(l) = parse_list(&b) {
-                let said = format!(
-                    "{} paths of {dir} had no SELinux label, by an earlier run's list",
-                    l.len()
-                );
-                return Ok((said, warned));
-            }
-            warned.push(format!(
-                "{}: not a whole list of this bko-holt's: discarded, and a new one is made",
-                list.display()
-            ));
+    let all = dirs.join(" and ");
+    if owner.exists() {
+        if let Some(l) = earlier(list, &mut warned)? {
+            let said = format!(
+                "{} paths of {all} had no SELinux label, by an earlier run's list",
+                l.len()
+            );
+            return Ok((said, warned));
         }
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            warned.push(format!("{}: {e}: a new one is made", list.display()));
-        }
-        _ => {}
     }
     // What can't be found or read is none (a link loop), as for the setfiles
     // step's own `[ -f /etc/selinux/config ]`.
     let config = Path::new(target).join("etc/selinux/config");
     let config = resolve_in_target(target, &config).unwrap_or_default();
     let found = if config.is_some_and(|c| c.is_file()) {
-        paths(target, dir, &mut warned)?
+        paths(target, dirs, attr, &mut warned)?
     } else {
         Vec::new()
     };
-    let mut none = BTreeSet::new();
-    for (p, name) in found {
-        match has(&p, attr) {
-            Ok(true) => {}
-            Ok(false) if made_there(&p) => {}
-            Ok(false) => {
-                none.insert(name);
-            }
-            Err(e) => warned.push(format!(
-                "{}: its extended attributes can't be read: {e}: it may get a SELinux label it hadn't got",
-                p.display()
-            )),
-        }
-    }
+    let none: BTreeSet<PathBuf> = found
+        .into_iter()
+        .filter(|f| !f.label && !made_there(&f.at))
+        .map(|f| f.name)
+        .collect();
     // Whole under its name, or not there.
     let part = list.with_extension("new");
     let write = || {
@@ -259,19 +302,23 @@ fn keep(
             .mode(0o600)
             .open(&part)?;
         f.write_all(&list_bytes(&none))?;
-        std::fs::rename(&part, list)
+        std::fs::rename(&part, list)?;
+        match std::fs::remove_file(done_path(list)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     };
     write().map_err(|e| format!("{}: {e}", list.display()))?;
     Ok((
-        format!("{} paths of {dir} have no SELinux label", none.len()),
+        format!("{} paths of {all} have no SELinux label", none.len()),
         warned,
     ))
 }
 
 /// `back`, of the attribute ATTR: the paths whose label it took off, and its
-/// warnings.  The list goes once all is done; with a warning it stays, for a
-/// run again.
-fn back(list: &Path, target: &str, dir: &str, attr: &str) -> (Vec<String>, Vec<String>) {
+/// warnings.  The list goes on under its .done name once all is done; with a
+/// warning it stays.
+fn back(list: &Path, target: &str, dirs: &[&str], attr: &str) -> (Vec<String>, Vec<String>) {
     let (mut done, mut warned) = (Vec::new(), Vec::new());
     let none = match std::fs::read(list) {
         Ok(b) => parse_list(&b).ok_or_else(|| "not a whole list of no-label's".to_string()),
@@ -281,8 +328,9 @@ fn back(list: &Path, target: &str, dir: &str, attr: &str) -> (Vec<String>, Vec<S
         Ok(l) => l,
         Err(e) => {
             warned.push(format!(
-                "{}: {e}: what had no SELinux label in {dir} may have one now",
-                list.display()
+                "{}: {e}: what had no SELinux label in {} may have one now",
+                list.display(),
+                dirs.join(" and ")
             ));
             return (done, warned);
         }
@@ -290,37 +338,30 @@ fn back(list: &Path, target: &str, dir: &str, attr: &str) -> (Vec<String>, Vec<S
     let found = if none.is_empty() {
         Vec::new()
     } else {
-        paths(target, dir, &mut warned).unwrap_or_else(|e| {
+        paths(target, dirs, attr, &mut warned).unwrap_or_else(|e| {
             warned.push(e);
             Vec::new()
         })
     };
-    for (p, _) in found.into_iter().filter(|(_, name)| none.contains(name)) {
-        let took = has(&p, attr).and_then(|has| {
-            if has {
-                Real.remove_xattr(&p, attr)?;
-            }
-            Ok(has)
-        });
-        match took {
-            Ok(true) => done.push(p.display().to_string()),
-            Ok(false) => {}
+    for f in found.iter().filter(|f| f.label && none.contains(&f.name)) {
+        let p = f.at.display();
+        match Real.remove_xattr(&f.at, attr) {
+            Ok(()) => done.push(p.to_string()),
             Err(e) if e.raw_os_error() == Some(ENODATA) => {}
             Err(e) => warned.push(format!(
-                "{}: the SELinux label it hadn't got on the source is NOT taken off: {e}",
-                p.display()
+                "{p}: the SELinux label it hadn't got on the source is NOT taken off: {e}"
             )),
         }
     }
     if warned.is_empty() {
-        if let Err(e) = std::fs::remove_file(list) {
-            warned.push(format!("{}: {e}: not removed", list.display()));
+        if let Err(e) = std::fs::rename(list, done_path(list)) {
+            warned.push(format!("{}: {e}: not renamed", list.display()));
         }
     }
     (done, warned)
 }
 
-/// `bko-holt no-label keep|back TARGET DIR`.
+/// `bko-holt no-label keep|back TARGET DIR...`.
 pub fn main(args: &[String]) -> u8 {
     let (list, owner) = (list_path(), super::kept::marker());
     run(args, Path::new(&list), Path::new(&owner), LABEL)
@@ -333,20 +374,23 @@ fn run(args: &[String], list: &Path, owner: &Path, attr: &str) -> u8 {
             eprintln!("warning: bko-holt no-label: {w}");
         }
     };
-    match args {
-        [what, target, dir] if what == "keep" => match keep(list, owner, target, dir, attr) {
-            Ok((said, warned)) => {
-                println!("no-label: {said}");
-                warn(&warned);
-                0
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["keep", target, ref dirs @ ..] if !dirs.is_empty() => {
+            match keep(list, owner, target, dirs, attr) {
+                Ok((said, warned)) => {
+                    println!("no-label: {said}");
+                    warn(&warned);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("bko-holt no-label: {e}");
+                    1
+                }
             }
-            Err(e) => {
-                eprintln!("bko-holt no-label: {e}");
-                1
-            }
-        },
-        [what, target, dir] if what == "back" => {
-            let (done, warned) = back(list, target, dir, attr);
+        }
+        ["back", target, ref dirs @ ..] if !dirs.is_empty() => {
+            let (done, warned) = back(list, target, dirs, attr);
             for d in &done {
                 println!("no-label: {d}: no SELinux label, as on the source");
             }
@@ -359,32 +403,36 @@ fn run(args: &[String], list: &Path, owner: &Path, attr: &str) -> u8 {
             0
         }
         _ => {
-            eprintln!("usage: bko-holt no-label keep|back TARGET DIR");
+            eprintln!("usage: bko-holt no-label keep|back TARGET DIR...");
             2
         }
     }
 }
 
 impl super::commands::Builder<'_> {
-    /// OUT, whose last step is setfiles over DIR of the tree at T, with
+    /// OUT, whose last step is setfiles over DIRS of the tree at T, with
     /// `no-label keep` at AT, before anything runs in the chroot, and
     /// `no-label back` last.
     pub(crate) fn no_label_around(
         &self,
         t: &str,
-        dir: &str,
+        dirs: &[&str],
         at: usize,
         out: &mut Vec<super::commands::Cmd>,
     ) {
         use super::commands::Cmd;
         let exe = std::env::current_exe()
             .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-        let step = |what: &str| Cmd::new(&[exe.as_str(), "no-label", what, t, dir]).warns();
+        let step = |what: &str| {
+            let args = [exe.as_str(), "no-label", what, t].into_iter();
+            Cmd::new(&args.chain(dirs.iter().copied()).collect::<Vec<_>>()).warns()
+        };
+        let dirs = dirs.join(" and ");
         out.push(step("back").why(format!(
-            "{dir}: what was restored without a SELinux label has none again"
+            "{dirs}: what was restored without a SELinux label has none again"
         )));
         out.insert(at, step("keep").why(format!(
-            "{dir}: which paths were restored without a SELinux label, kept (the list of a run of this stage that stopped stays)"
+            "{dirs}: which paths were restored without a SELinux label, kept (an earlier run of this stage's list stays)"
         )));
     }
 }
@@ -398,7 +446,7 @@ mod tests {
 
     /// In place of security.selinux, which only root may set.
     const ATTR: &str = "user.bko_test";
-    const DIR: &str = "/etc/kernel";
+    const DIRS: [&str; 2] = ["/boot", "/etc/kernel"];
     const CONFIG: &str = "SELINUX=permissive\nSELINUXTYPE=targeted\n";
 
     /// P's mtime made SECS seconds after now.
@@ -418,7 +466,7 @@ mod tests {
     }
 
     impl Bed {
-        /// With /etc/kernel holding FILES, the paths LABELLED labelled; None
+        /// With /boot and /etc/kernel holding FILES, the paths LABELLED labelled; None
         /// where the file system has no user attributes.
         fn new(tag: &str, files: &[&str], labelled: &[&str]) -> Option<Self> {
             let tmp = TempDir::new(tag);
@@ -450,42 +498,47 @@ mod tests {
             Some(b)
         }
 
-        /// All that is in /etc/kernel has the source's mtime, as an archiver
+        /// All that is in /boot and /etc/kernel has the source's mtime, as an archiver
         /// leaves it.
         fn restored(&self) {
             let (mut all, mut warned) = (Vec::new(), Vec::new());
-            for top in ["etc/kernel", "usr/etc/kernel"].map(|d| self.t.join(d)) {
+            for top in ["boot", "etc/kernel", "usr/etc/kernel"].map(|d| self.t.join(d)) {
                 if top.exists() {
-                    walk(&top, &mut all, &mut warned);
+                    walk(&top, &top, ATTR, &mut all, &mut warned);
                 }
             }
             assert!(warned.is_empty(), "{warned:?}");
-            for p in all.iter().filter(|p| !p.is_symlink()) {
-                set_mtime(p, -86400);
+            for f in all.iter().filter(|f| !f.at.is_symlink()) {
+                set_mtime(&f.at, -86400);
             }
         }
 
         fn keep(&self) -> String {
             let t = self.t.to_str().unwrap();
-            let (said, warned) = keep(&self.list, &self.owner, t, DIR, ATTR).unwrap();
+            let (said, warned) = keep(&self.list, &self.owner, t, &DIRS, ATTR).unwrap();
             assert!(warned.is_empty(), "{warned:?}");
             said
         }
 
         fn back(&self) -> usize {
-            let (done, warned) = back(&self.list, self.t.to_str().unwrap(), DIR, ATTR);
+            let (done, warned) = back(&self.list, self.t.to_str().unwrap(), &DIRS, ATTR);
             assert!(warned.is_empty(), "{warned:?}");
-            assert!(!self.list.exists());
+            assert!(!self.list.exists() && done_path(&self.list).exists());
             done.len()
         }
 
         /// What `bootctl install` does: the entry token renamed into place,
         /// /etc/kernel made where there is none.
         fn bootctl(&self) {
-            let d = self.t.join("etc/kernel");
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(".tmp"), "token").unwrap();
-            std::fs::rename(d.join(".tmp"), d.join("entry-token")).unwrap();
+            std::fs::create_dir_all(self.t.join("etc/kernel")).unwrap();
+            self.anew("etc/kernel/entry-token");
+        }
+
+        /// F made anew, and renamed into place (dracut, grub2-mkconfig).
+        fn anew(&self, f: &str) {
+            let (p, new) = (self.t.join(f), self.t.join(f).with_extension("tmp"));
+            std::fs::write(&new, "load").unwrap();
+            std::fs::rename(&new, &p).unwrap();
         }
 
         /// The boot stage's own setfiles step, of a layout that has it, run
@@ -506,13 +559,13 @@ mod tests {
                 })
                 .unwrap();
             assert!(
-                steps[i + 1].argv[1..] == ["no-label", "back", "/mnt/bko-target", DIR],
+                steps[i + 1].argv[1..] == ["no-label", "back", "/mnt/bko-target", DIRS[0], DIRS[1]],
                 "{:?}",
                 steps[i + 1].argv
             );
             for (f, text) in [
                 ("etc/selinux/targeted/contexts/files/file_contexts", ""),
-                ("boot/vmlinuz", ""),
+                ("boot/loads-own", ""),
                 ("var/log/bko-holt/load.log", ""),
             ] {
                 let p = self.t.join(f);
@@ -540,7 +593,7 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
                 "{script}: {}",
                 String::from_utf8_lossy(&o.stderr)
             );
-            assert_eq!(self.label("boot/vmlinuz"), "policy", "{script}");
+            assert_eq!(self.label("boot/loads-own"), "policy", "{script}");
             assert_eq!(
                 self.label("var/log/bko-holt/load.log"),
                 "policy",
@@ -571,7 +624,10 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         let Some(b) = Bed::new("no-label-qubes", &files, &[]) else {
             return;
         };
-        assert_eq!(b.keep(), "4 paths of /etc/kernel have no SELinux label");
+        assert_eq!(
+            b.keep(),
+            "4 paths of /boot and /etc/kernel have no SELinux label"
+        );
         b.bootctl();
         let mtime = std::fs::metadata(b.t.join("etc/kernel"))
             .unwrap()
@@ -609,7 +665,10 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
             let Some(b) = Bed::new("no-label-labelled", files, labelled) else {
                 return;
             };
-            assert_eq!(b.keep(), "0 paths of /etc/kernel have no SELinux label");
+            assert_eq!(
+                b.keep(),
+                "0 paths of /boot and /etc/kernel have no SELinux label"
+            );
             b.bootctl();
             assert_eq!(b.label(token), "none");
             b.setfiles();
@@ -648,7 +707,10 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
                 return;
             };
             std::fs::write(&b.owner, "").unwrap();
-            assert_eq!(b.keep(), "1 paths of /etc/kernel have no SELinux label");
+            assert_eq!(
+                b.keep(),
+                "1 paths of /boot and /etc/kernel have no SELinux label"
+            );
             b.bootctl();
             if relabelled {
                 b.setfiles();
@@ -662,7 +724,11 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         let Some(b) = Bed::new("no-label-hand", &[token], &[d]) else {
             return;
         };
-        std::fs::write(&b.list, list_bytes(&BTreeSet::from([PathBuf::from(DIR)]))).unwrap();
+        std::fs::write(
+            &b.list,
+            list_bytes(&BTreeSet::from([PathBuf::from(DIRS[1])])),
+        )
+        .unwrap();
         b.keep();
         let now = std::fs::read(&b.list).unwrap();
         assert_eq!(
@@ -672,12 +738,104 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         std::fs::write(&b.owner, "").unwrap();
         std::fs::write(&b.list, &now[..now.len() - 3]).unwrap();
         let t = b.t.to_str().unwrap();
-        let (_, warned) = keep(&b.list, &b.owner, t, DIR, ATTR).unwrap();
+        let (_, warned) = keep(&b.list, &b.owner, t, &DIRS, ATTR).unwrap();
         assert!(
             warned.len() == 1 && warned[0].contains("not a whole list"),
             "{warned:?}"
         );
         assert_eq!(std::fs::read(&b.list).unwrap(), now);
+        // An older bko-holt's, of /etc/kernel alone.
+        std::fs::write(&b.list, "bko-holt no-label 1 1\0/etc/kernel\0").unwrap();
+        let (_, warned) = keep(&b.list, &b.owner, t, &DIRS, ATTR).unwrap();
+        assert!(warned[0].contains("not a whole list"), "{warned:?}");
+        assert_eq!(std::fs::read(&b.list).unwrap(), now);
+    }
+
+    const VMLINUZ: &str = "boot/vmlinuz-6.18.51-1.qubes.fc41.x86_64";
+    const INITRAMFS: &str = "boot/initramfs-6.18.51-1.qubes.fc41.x86_64.img";
+    const GRUB: [&str; 3] = [
+        "boot/grub2/grub.cfg",
+        "boot/grub2/grubenv",
+        "boot/grub2/fonts/unicode.pf2",
+    ];
+
+    /// What the boot stage does in /boot: an initramfs and a grub.cfg made
+    /// anew, grubenv written again, and a module there wasn't.
+    fn boot_writers(b: &Bed) {
+        b.anew(INITRAMFS);
+        b.anew(GRUB[0]);
+        std::fs::write(b.t.join(GRUB[1]), "load").unwrap();
+        b.anew("boot/grub2/new.mod");
+    }
+
+    /// Qubes OS's /boot (HoltTest1 qf7a): the directory alone has a label.
+    /// All others have none after the stage, also those that it made again;
+    /// what it made that wasn't there gets the policy's.  So after a run that
+    /// stopped anywhere, and after one that was through.
+    #[test]
+    fn a_boot_without_labels_stays_so() {
+        let files = [VMLINUZ, INITRAMFS, GRUB[0], GRUB[1], GRUB[2]];
+        for runs in 0..4 {
+            let Some(b) = Bed::new("no-label-boot", &files, &["boot"]) else {
+                return;
+            };
+            std::fs::write(&b.owner, "").unwrap();
+            if runs > 0 {
+                b.keep();
+                boot_writers(&b);
+            }
+            if runs > 1 {
+                b.setfiles();
+            }
+            if runs > 2 {
+                assert_eq!(b.back(), 7);
+            }
+            // (With /boot/grub2 and its fonts.)
+            assert!(b.keep().starts_with("7 paths of /boot and /etc/kernel ha"));
+            boot_writers(&b);
+            b.setfiles();
+            assert_eq!(b.back(), 7);
+            assert_eq!(b.labels(&files), ["none"; 5], "{runs}");
+            let others = [
+                "boot/grub2",
+                "boot/grub2/fonts",
+                "boot",
+                "boot/grub2/new.mod",
+            ];
+            assert_eq!(
+                b.labels(&others),
+                ["none", "none", "policy", "policy"],
+                "{runs}"
+            );
+        }
+    }
+
+    /// A labelled /boot gets the policy's labels, where the source's are
+    /// stale (Tumbleweed's new kernel) and where the stage made a file again;
+    /// so too after a run that stopped and whose list is gone, with an
+    /// initramfs that took a minute to write.
+    #[test]
+    fn a_labelled_boot_gets_the_policys_labels() {
+        let files = [VMLINUZ, INITRAMFS, GRUB[0], GRUB[1]];
+        let all = [&files[..], &["boot", "boot/grub2"]].concat();
+        for again in [false, true] {
+            let Some(b) = Bed::new("no-label-boot-labelled", &files, &all) else {
+                return;
+            };
+            if again {
+                boot_writers(&b);
+                if born(&b.t.join(INITRAMFS)).is_none() {
+                    crate::skip::skip("no birth times here");
+                    return;
+                }
+                set_mtime(&b.t.join(INITRAMFS), 60);
+            }
+            assert!(b.keep().starts_with("0 paths"), "{again}");
+            boot_writers(&b);
+            b.setfiles();
+            assert_eq!(b.back(), 0);
+            assert_eq!(b.labels(&all), ["policy"; 6], "{again}");
+        }
     }
 
     /// Links in and at /etc/kernel aren't followed; one above it is, as in the
@@ -693,7 +851,10 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         symlink("/usr/etc", b.t.join("etc")).unwrap();
         symlink(&out, b.t.join("usr/etc/kernel/away")).unwrap();
         b.restored();
-        assert_eq!(b.keep(), "3 paths of /etc/kernel have no SELinux label");
+        assert_eq!(
+            b.keep(),
+            "3 paths of /boot and /etc/kernel have no SELinux label"
+        );
         let l = parse_list(&std::fs::read(&b.list).unwrap()).unwrap();
         assert!(
             l.contains(Path::new("/etc/kernel/away")) && l.len() == 3,
@@ -701,7 +862,10 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         );
         std::fs::remove_file(b.t.join("etc")).unwrap();
         symlink(&out, b.t.join("etc")).unwrap();
-        assert_eq!(b.keep(), "0 paths of /etc/kernel have no SELinux label");
+        assert_eq!(
+            b.keep(),
+            "0 paths of /boot and /etc/kernel have no SELinux label"
+        );
     }
 
     /// A boot stage that stopped after bootctl, and its list gone (a restore
@@ -728,7 +892,7 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
             let n = 2 * files.len();
             assert_eq!(
                 b.keep(),
-                format!("{n} paths of /etc/kernel have no SELinux label")
+                format!("{n} paths of /boot and /etc/kernel have no SELinux label")
             );
             b.bootctl();
             b.setfiles();
@@ -751,18 +915,21 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         let Some(b) = Bed::new("no-label-stays", &[cmdline], &["etc/kernel"]) else {
             return;
         };
-        assert_eq!(b.keep(), "1 paths of /etc/kernel have no SELinux label");
+        assert_eq!(
+            b.keep(),
+            "1 paths of /boot and /etc/kernel have no SELinux label"
+        );
         b.setfiles();
         let mode = std::fs::Permissions::from_mode(0o444);
         std::fs::set_permissions(b.t.join(cmdline), mode).unwrap();
         let t = b.t.to_str().unwrap();
-        let args = ["back", t, DIR].map(String::from);
+        let args = ["back", t, DIRS[0], DIRS[1]].map(String::from);
         assert_eq!(run(&args, &b.list, &b.owner, ATTR), 0);
         if b.label(cmdline) == "none" {
             crate::skip::skip("root may take any off");
             return;
         }
-        let (done, warned) = back(&b.list, t, DIR, ATTR);
+        let (done, warned) = back(&b.list, t, &DIRS, ATTR);
         assert!(done.is_empty() && warned.len() == 1, "{done:?} {warned:?}");
         assert!(
             warned[0].contains("cmdline: the SELinux label"),
@@ -779,9 +946,15 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         let Some(b) = Bed::new("no-label-config", &["etc/kernel/postinst.d/dracut"], &[]) else {
             return;
         };
-        assert_eq!(b.keep(), "3 paths of /etc/kernel have no SELinux label");
+        assert_eq!(
+            b.keep(),
+            "3 paths of /boot and /etc/kernel have no SELinux label"
+        );
         std::fs::remove_file(b.t.join("etc/selinux/config")).unwrap();
-        assert_eq!(b.keep(), "0 paths of /etc/kernel have no SELinux label");
+        assert_eq!(
+            b.keep(),
+            "0 paths of /boot and /etc/kernel have no SELinux label"
+        );
         assert!(is_empty_list(&std::fs::read(&b.list).unwrap()));
         assert_eq!(b.back(), 0);
         // One that a loop of links hides is none, as for the setfiles step's
@@ -794,7 +967,7 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
             symlink(p.file_name().unwrap(), &p).unwrap();
             assert_eq!(
                 b.keep(),
-                "0 paths of /etc/kernel have no SELinux label",
+                "0 paths of /boot and /etc/kernel have no SELinux label",
                 "{f}"
             );
             std::fs::remove_file(&p).unwrap();
@@ -813,12 +986,23 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
             if let Some(b) = text {
                 std::fs::write(&list, b).unwrap();
             }
-            let (done, warned) = back(&list, t, DIR, ATTR);
+            let (done, warned) = back(&list, t, &DIRS, ATTR);
             assert!(done.is_empty() && warned.len() == 1, "{warned:?}");
             assert_eq!(list.exists(), text.is_some());
         }
-        let bad = keep(&tmp.path().join("no/no-label"), &list, t, DIR, ATTR);
+        let bad = keep(&tmp.path().join("no/no-label"), &list, t, &DIRS, ATTR);
         assert!(bad.is_err(), "{bad:?}");
+    }
+
+    /// What is on a file system that keeps no attributes (/proc; an ESP) is
+    /// told from what has none, and isn't listed.
+    #[test]
+    fn a_file_system_without_attributes_is_left_out() {
+        let proc = Path::new("/proc/version");
+        assert_eq!(has(proc, ATTR).unwrap(), None);
+        let (mut found, mut warned) = (Vec::new(), Vec::new());
+        walk(proc, proc, ATTR, &mut found, &mut warned);
+        assert!(found.is_empty() && warned.is_empty(), "{warned:?}");
     }
 
     /// Where the setfiles step is, each of the two is there once: `keep`
@@ -851,8 +1035,8 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
             let at = |what: &str| -> Vec<usize> {
                 (0..bt.len()).filter(|&i| bt[i].contains(what)).collect()
             };
-            let keep = at(" no-label keep /mnt/bko-target /etc/kernel");
-            let back = at(" no-label back /mnt/bko-target /etc/kernel");
+            let keep = at(" no-label keep /mnt/bko-target /boot /etc/kernel");
+            let back = at(" no-label back /mnt/bko-target /boot /etc/kernel");
             let setfiles = at("setfiles \"$f\" /boot ");
             assert_eq!(
                 (keep.len(), back.len(), setfiles.len()),

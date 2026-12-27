@@ -243,14 +243,13 @@ others:
 `kept.for` says which restore the files are of that load keeps in `RUN_DIR`
 for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
-(`grub-meta`), which paths of /etc/kernel had no SELinux label (`no-label`),
-the times of EasyOS's running flags, what Slackware's mkinitrd
+(`grub-meta`), which paths of /boot and /etc/kernel had no SELinux label
+(`no-label`), the times of EasyOS's running flags, what Slackware's mkinitrd
 changes beside its image (`slackware-initrd`), that the fallback loader was a
 copy of GRUB (`fallback-is-grub`), health-checker's state file
-(`health-check.state`), and every path's atime
-(`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
-again for the same restore uses them, for the tree has by then what the first
-one's programs wrote.
+(`health-check.state`), and every path's atime (`atimes.before.gz`).  A boot
+stage that stopped leaves them, and one run again for the same restore uses
+them, for the tree has by then what the first one's programs wrote.
 
 - The same restore is the same layout (host and dump time) on the same disks,
   by size, serial number and WWID, whatever their names are now.  A disk that
@@ -1062,19 +1061,21 @@ efivarfs bound in):
    That boot stage run again leaves those files the mode GRUB gave them.
 7. The SELinux labels: where the restored system has a policy that isn't
    `disabled`, `setfiles` in the chroot labels /boot, load's log and
-   /etc/kernel, for what this stage wrote there has no label (bootctl's
-   entry-token, and /etc/kernel where there was none). setfiles takes the
-   whole directory, but in /etc/kernel what was restored without a label
-   keeps none (`bko-holt no-label`, `load/nolabel.rs`; Qubes OS's dom0 has
-   a policy, a kernel without SELinux and no labels there). `no-label
-   keep`, before the chroot, lists the paths of /etc/kernel without one in
-   `RUN_DIR/no-label` (none without an /etc/selinux/config); `no-label
-   back`, right after setfiles, takes theirs off again and removes the
-   list. A boot stage run again after one that stopped goes by that one's
-   list; with that gone, a file that was last written as it was made isn't
-   listed, for an archiver gives it the source's mtime (`made_there`).
-   /boot isn't in this: there every path gets the policy's label, also
-   where the source had none.
+   /etc/kernel, for what this stage wrote there has no label (initramfs
+   images, GRUB's files, bootctl's entry-token). It takes whole
+   directories, and gives a path whose label is another than the policy's
+   the policy's. But what was restored in /boot or /etc/kernel without a
+   label keeps none, also where this stage made the file again (user,
+   2026-12-27; `bko-holt no-label`, `load/nolabel.rs`): Qubes OS's dom0 has
+   a policy, a kernel without SELinux, and labels on /boot and its
+   lost+found alone. `no-label keep`, before the chroot, lists the paths
+   without one in `RUN_DIR/no-label` (none without an /etc/selinux/config,
+   nor of an ESP); `no-label back`, right after setfiles, takes theirs off
+   again. What is made anew where the source had nothing keeps the policy's
+   label. A boot stage run again, after one that stopped or one that ended
+   (`no-label.done`), goes by the first one's list. With that gone, a path
+   that was last written as it was made isn't listed, for an archiver gives
+   it the source's mtime (`made_there`).
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,

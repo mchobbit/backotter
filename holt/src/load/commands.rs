@@ -14880,9 +14880,9 @@ impl Builder<'_> {
         if store.is_none() {
             // The restore kept every file's SELinux label; what this stage
             // wrote (initramfs images, grub.cfg, the log, bootctl's
-            // /etc/kernel/entry-token) gets the policy's.  In /etc/kernel, what
-            // was restored without a label is left without one
-            // (load/nolabel.rs).
+            // /etc/kernel/entry-token) gets the policy's, and so does what
+            // had another in /boot and /etc/kernel.  What was restored there
+            // without a label is left without one (load/nolabel.rs).
             out.push(
                 Cmd::new(&[
                     "chroot",
@@ -14893,7 +14893,7 @@ impl Builder<'_> {
                 ])
                 .why("SELinux labels for the files the boot stage wrote"),
             );
-            self.no_label_around(&t, "/etc/kernel", kept_at, &mut out);
+            self.no_label_around(&t, &["/boot", "/etc/kernel"], kept_at, &mut out);
             out.extend(self.mount_point_labels());
         }
         for d in ["run", "sys", "proc", "dev"] {

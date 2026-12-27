@@ -34,7 +34,9 @@ pub(crate) fn marker() -> String {
 /// - LVM's devices directory and its parent's mtime (commands.rs, `boot`),
 ///   with their .new names while they're made;
 /// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
-/// - which paths of /etc/kernel had no `SELinux` label (load/nolabel.rs);
+/// - which paths of /boot and /etc/kernel had no `SELinux` label (load/nolabel.rs),
+///   with its .new name while it's made, and .done after a boot stage that
+///   ended;
 /// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
 /// - what Slackware's mkinitrd changes beside its image (commands.rs,
 ///   `mkinitrd_wrap`), with its .new name while it's made or removed;
@@ -68,7 +70,11 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 8] {
         ),
         (
             NO_LABEL,
-            vec![format!("{no_label}.new"), no_label],
+            vec![
+                format!("{no_label}.new"),
+                format!("{no_label}.done"),
+                no_label,
+            ],
         ),
         (
             "the times of EasyOS's running flags",
@@ -119,7 +125,7 @@ pub(crate) fn fallback_written(sys: &Sys) -> Result<(), String> {
 }
 
 /// The group of load/nolabel.rs.
-const NO_LABEL: &str = "which files of /etc/kernel had no SELinux label";
+const NO_LABEL: &str = "which files of /boot and /etc/kernel had no SELinux label";
 
 /// The group that every boot stage leaves, and the only one with full paths.
 const ATIMES: &str = "the files' atimes";
@@ -339,7 +345,7 @@ impl Mark {
     /// Every file removed, then the mark as THEN.  A kill in between leaves
     /// one that says so: what is left is never taken for anybody's.
     fn clear(sys: &Sys, then: &Self) -> Result<(), String> {
-        if !there(sys).is_empty() || none_unlabelled(sys) {
+        if !there(sys).is_empty() || no_label_unsaid(sys) {
             let clearing = Self {
                 clearing: true,
                 ..then.clone()
@@ -383,6 +389,12 @@ fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restor
     }
 }
 
+/// Whether no-label's list is there though `there` doesn't say so.
+fn no_label_unsaid(sys: &Sys) -> bool {
+    let done = format!("{}.done", super::nolabel::list_path());
+    none_unlabelled(sys) || std::fs::symlink_metadata(sys.p(&done)).is_ok()
+}
+
 /// Whether no-label's list is there, without a path.
 fn none_unlabelled(sys: &Sys) -> bool {
     std::fs::read(sys.p(&super::nolabel::list_path()))
@@ -392,13 +404,15 @@ fn none_unlabelled(sys: &Sys) -> bool {
 /// The groups that have a file there.  Slackware's copy under its .new name
 /// is none: mkinitrd hasn't run yet, or all of it is back.  Nor is
 /// health-checker's: its file isn't changed yet.  Nor is no-label's, nor its
-/// list without a path, which has nothing to put back.
+/// list without a path, which has nothing to put back, nor its .done: all is
+/// back.
 fn there(sys: &Sys) -> Vec<&'static str> {
     let is = |k: &String| {
         std::fs::symlink_metadata(sys.p(k)).is_ok()
             && !k.ends_with("/slackware-initrd.new")
             && !k.ends_with("/health-check.state.new")
             && !k.ends_with("/no-label.new")
+            && !k.ends_with("/no-label.done")
             && !(k.ends_with("/no-label") && none_unlabelled(sys))
     };
     let all = groups().into_iter();
@@ -589,7 +603,7 @@ pub(crate) fn take(
 /// are gone.  Neither archiver takes a `SELinux` label off a file that is there.
 fn puts_right(what: &str) -> String {
     let but = if what.contains(NO_LABEL) {
-        " (but a SELinux label that it gave a file of /etc/kernel which had none stays, unless the file systems are made anew first)"
+        " (but a SELinux label that it gave a file of /boot or /etc/kernel which had none stays, unless the file systems are made anew first)"
     } else {
         ""
     };

@@ -397,6 +397,7 @@ esac
         return r, log.read_text().splitlines() if log.exists() else []
 
     def test_guard_goes_first(self):
+        (self.t / "rescue-down").touch()     # (the stick, up, would be asked first)
         for args in (["adopt"], ["phase1"], ["preflight"], ["unlock"], ["list"], ["check-boot", "R"], ["verify", "R"]):
             with self.subTest(args=args):
                 (self.t / "log").unlink(missing_ok=True)

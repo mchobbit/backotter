@@ -43,20 +43,22 @@ WRITES = (["stage", "TOOLS"], ["adopt"], ["phase1"], ["phase1", "--detach"], ["t
 
 SSH = r"""#!/bin/bash
 exec 9>&-    # as ssh itself does with every descriptor but 0-2
-for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
+# ssh's own words (fd 3) go to -E's file where there is one, as ssh's do.
+exec 3>&2
+for a; do [ "${l:-}" != -E ] || exec 3>>"$a"; l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
-[ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }
+[ -d "$M" ] || { echo "ssh: $who: no route" >&3; exit 255; }
 # sshd's penalty: so many connections dropped (M/drops).
 n=$(cat "$M/drops" 2>/dev/null || echo 0)
 [ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/drops"; echo "$who dropped" >>"$T/log"
-    echo "kex_exchange_identification: read: Connection reset by peer" >&2; exit 255; }
+    echo "kex_exchange_identification: read: Connection reset by peer" >&3; exit 255; }
 # A machine not adopted yet has the old login (M/old-login), the others the
 # pinned key, whose options name IdentitiesOnly.
 login=pinned takes=pinned
 case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ ! -e "$M/old-login" ] || takes=old
 [ ! -e "$M/no-login" ] || takes=none
-[ $login = $takes ] || { echo "$who: Permission denied" >&2; exit 255; }
+[ $login = $takes ] || { echo "$who: Permission denied" >&3; exit 255; }
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
 # drive_check's: the drive's files match, or with T/drive-check-real, the
@@ -428,8 +430,8 @@ class AnotherUp(Case):
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertIn("backotter@192.0.2.54 ", log[-1])
                     self.assertIn(last, log[-1])
-                    self.assertEqual({ln for ln in log if "thinkpad" in ln},
-                                     set() if args[0] == "reboot" else {"root@thinkpad.local check"})
+                    # The stick answered first: no name is tried as root.
+                    self.assertEqual([ln for ln in log if ln.startswith("root@")], [])
 
     def test_a_whole_cycle(self):
         for conf, serial, other, mac in self.PAIRS:
@@ -581,11 +583,12 @@ class Penalty(Case):
         self.assertEqual(self.go("phase2", RUN)[0].returncode, 0)
 
     def test_not_for_ever(self):
-        for args in (["reboot"], ["phase2", RUN]):
+        # phase2: the last one is machine_check's, which waits no more.
+        for args, asked in ((["reboot"], 4), (["phase2", RUN], 5)):
             with self.subTest(args=args):
                 self.stick(99)
                 r, log = self.go(*args)
-                self.assertEqual((r.returncode, log), (1, [f"backotter@{self.STICK} dropped"] * 4))
+                self.assertEqual((r.returncode, log), (1, [f"backotter@{self.STICK} dropped"] * asked))
                 self.assertEqual(self.sleeps(), 3)
                 self.assertIn(f"can't check that backotter@{self.STICK} is a100, the machine with disk {A100} (exit 255): nothing done", r.stderr)
 
@@ -776,7 +779,7 @@ class WrongMachine(Case):
         (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
         for args in (["phase2", RUN], ["reboot"], ["release-drive"]):
             with self.subTest(args=args):
-                self.assertEqual(self.refused(args, None, A100), ["backotter@192.0.2.9 check"])
+                self.assertEqual(set(self.refused(args, None, A100)), {"backotter@192.0.2.9 check"})
 
     def test_a_serial_that_only_contains_it(self):
         self.machine("a100.local", A100 + "X")
@@ -1365,6 +1368,7 @@ class Saved(Case):
         self.assertLess(log.index("root@a100.local save"), min(i for i, ln in enumerate(log) if "bs1-to-stick" in ln))
         shutil.rmtree(self.saved)
         (self.t / "m/a100.local").rename(self.t / "m/192.0.2.54")
+        (self.state(A100) / "rescue-gone").unlink()     # the stick again, found as find-rescue does
         r, log = self.go("phase2", RUN)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.files(self.copy), self.want)

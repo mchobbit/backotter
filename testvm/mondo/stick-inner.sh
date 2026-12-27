@@ -109,8 +109,10 @@ watch() {
         n=$(wc -l < out/steps.tsv 2> /dev/null)
         printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "${n:-0}" "$(awk '/^MemAvailable:/ {a = $2} /^SwapTotal:/ {s = $2} /^SwapFree:/ {s -= $2} END {print a "\t" s}' /proc/meminfo)" \
             "$(df -k --output=used /run / | tail -n 2 | tr -d ' ' | paste -s)" >> out/memory.tsv
-        # (Of a program in the new system the path begins with its place in here.)
-        { cat out/ran 2> /dev/null; readlink /proc/[0-9]*/exe; } | sort -u > out/ran.new; mv out/ran.new out/ran
+        # (Of a program in the new system the path begins with its place in here.  Not by one
+        # readlink for all: the image's, of uutils, seems to end at the first link that it can't read,
+        # and a kernel thread has none.  find goes on, and -lname leaves those out.)
+        { cat out/ran 2> /dev/null; find /proc/[0-9]*/exe -maxdepth 0 -lname '?*' -printf '%l\n' 2> /dev/null; } | sort -u > out/ran.new; mv out/ran.new out/ran
         sleep 1
     done
 }

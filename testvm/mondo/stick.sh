@@ -281,6 +281,8 @@ done
 took "fsmeta of the target" $((SECONDS - s))
 on 'touch /root/cell/out/stop; sleep 3'; fetch
 # Were the programs that ran those that are written down?
+stage=HARNESS
+awk -F'\t' '$1 == "bko-mondo" {print $2}' "$O/tools.tsv" | grep -qxFf - "$O/restore/ran" || fail HARNESS "the watcher didn't see bko-mondo run, so it says nothing of the others"
 stage=TOOLS; inner tools 2>&1 | cmp -s - "$O/tools.tsv" || fail TOOLS "the programs aren't those of the start any more"
 ran=$(awk -F'\t' 'NR == FNR { if ($1 != "python3") p[$1] = $2; next }
     { n = $0; sub(/.*\//, "", n) } n in p && $0 != p[n] && !/^\/mnt\/bko-target\//' "$O/tools.tsv" "$O/restore/ran") && [[ -z $ran ]] || fail TOOLS "another program ran: ${ran//$'\n'/ }"

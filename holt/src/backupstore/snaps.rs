@@ -5,6 +5,7 @@
 
 use crate::json::{self, Value};
 use crate::report::rfc3339;
+use std::fmt::Write as _;
 
 /// The tag of a backup whose read-back check hasn't passed (yet).
 pub const UNCHECKED: &str = "bko-unchecked";
@@ -61,8 +62,8 @@ pub struct Snapshot {
     pub id: String,
     /// The ID it was first saved with: a tag change saves it anew.
     pub original: Option<String>,
-    /// Its time, in seconds since 1970; None when it is no time.
-    pub time: Option<u64>,
+    /// Its time, in seconds since 1970.
+    pub time: u64,
     pub hostname: String,
     pub label: String,
     pub tags: Vec<String>,
@@ -75,50 +76,64 @@ impl Snapshot {
     }
 }
 
-/// The snapshots in OUT, `snapshots --json`'s output (grouped or not),
-/// oldest first (by time, then ID).
+/// The snapshots in OUT, `snapshots --json`'s output, oldest first (by
+/// time, then ID): an array of snapshots, or of groups, each with its array
+/// `snapshots`.
 ///
 /// # Errors
 ///
-/// It isn't JSON, or a snapshot's ID isn't one.
+/// It isn't such an array, or an entry isn't a snapshot: no list at all then,
+/// as one with a backup missing would make backups.txt lose its line.
 pub fn parse(out: &str) -> Result<Vec<Snapshot>, String> {
-    let doc = json::parse(out.trim()).map_err(|e| format!("the list of snapshots: {e}"))?;
+    let bad = |why: &str| format!("the list of snapshots: {why}");
+    let doc = json::parse(out.trim()).map_err(|e| bad(&e.to_string()))?;
     let mut all = Vec::new();
-    walk(&doc, &mut all)?;
-    all.sort_by(|a, b| (a.time.unwrap_or(0), &a.id).cmp(&(b.time.unwrap_or(0), &b.id)));
+    for v in doc.as_array().ok_or_else(|| bad("it isn't an array"))? {
+        match v.get("snapshots") {
+            Some(g) => {
+                let g = g.as_array();
+                for v in g.ok_or_else(|| bad("a group's snapshots aren't an array"))? {
+                    all.push(snapshot(v).map_err(|e| bad(&e))?);
+                }
+            }
+            None => all.push(snapshot(v).map_err(|e| bad(&e))?),
+        }
+    }
+    all.sort_by(|a, b| (a.time, &a.id).cmp(&(b.time, &b.id)));
     Ok(all)
 }
 
-fn walk(v: &Value, all: &mut Vec<Snapshot>) -> Result<(), String> {
-    match v {
-        Value::Arr(a) => a.iter().try_for_each(|x| walk(x, all)),
-        Value::Obj(o) => {
-            if ["time", "tree", "id"].iter().all(|k| v.get(k).is_some()) {
-                all.push(snapshot(v)?);
-                return Ok(());
-            }
-            o.iter().try_for_each(|(_, x)| walk(x, all))
-        }
-        _ => Ok(()),
-    }
-}
-
+/// The snapshot V, or what is wrong with it.
 fn snapshot(v: &Value) -> Result<Snapshot, String> {
-    let text = |k: &str| v.get_str(k).unwrap_or_default().to_string();
-    let id = text("id");
-    if !is_id(&id) {
-        return Err("the list of snapshots: a snapshot's ID isn't one".into());
+    if v.as_object().is_none() {
+        return Err("an entry isn't a snapshot".into());
     }
+    let id = v.get_str("id").filter(|i| is_id(i));
+    let id = id.ok_or("a snapshot's ID isn't one")?.to_string();
+    let bad = |k: &str| format!("snapshot {}: bad {k}", &id[..8]);
+    // rustic-bko leaves out some that are empty; one that is there is right.
+    let some = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => x.as_str().map(Some).ok_or_else(|| bad(k)),
+    };
+    some("tree")?.ok_or_else(|| bad("tree"))?;
+    let original = some("original")?.map(str::to_string);
+    if original.as_deref().is_some_and(|o| !is_id(o)) {
+        return Err(bad("original"));
+    }
+    let tags = match v.get("tags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(t) => t
+            .as_array()
+            .and_then(|a| a.iter().map(|t| t.as_str().map(str::to_string)).collect())
+            .ok_or_else(|| bad("tags"))?,
+    };
     Ok(Snapshot {
-        original: v.get_str("original").map(str::to_string),
-        time: v.get_str("time").and_then(utc),
-        hostname: text("hostname"),
-        label: text("label"),
-        tags: v
-            .arr_at(&["tags"])
-            .iter()
-            .filter_map(|t| t.as_str().map(str::to_string))
-            .collect(),
+        original,
+        time: some("time")?.and_then(utc).ok_or_else(|| bad("time"))?,
+        hostname: some("hostname")?.unwrap_or_default().to_string(),
+        label: some("label")?.unwrap_or_default().to_string(),
+        tags,
         id,
     })
 }
@@ -183,13 +198,8 @@ pub fn stamp(secs: u64) -> String {
 
 /// A backup's name in backups.txt: `bkoYYMMDDHHMM`, UTC.
 pub fn backup_name(s: &Snapshot) -> String {
-    match s.time {
-        Some(t) => {
-            let d = digits(t);
-            format!("bko{}", &d[d.len() - 12..d.len() - 2])
-        }
-        None => "bko-unknown".into(),
-    }
+    let d = digits(s.time);
+    format!("bko{}", &d[d.len() - 12..d.len() - 2])
 }
 
 /// Whether C is white space to Python's `str.split` and `\s`, by which
@@ -197,6 +207,24 @@ pub fn backup_name(s: &Snapshot) -> String {
 /// separators.
 pub(super) fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// TAG as one word on its line: any white space or control character in it
+/// as `tag_name` writes one (its bytes in octal).  Ours have none; but a tag
+/// is what anyone with the repository's password gave it, and a line's end in
+/// one would make a line of its own, of a backup there isn't.
+fn tag_word(tag: &str) -> String {
+    let mut out = String::new();
+    for c in tag.chars() {
+        if is_space(c) || c.is_control() {
+            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(out, "\\{b:03o}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 const HEAD: &str = "\
@@ -242,7 +270,7 @@ pub fn backups_txt(snaps: &[Snapshot], hostname: Option<&str>) -> String {
         for t in &s.tags {
             if LEFT_OUT.iter().any(|p| t.starts_with(p)) {
                 out.push_str("  ");
-                out.push_str(t);
+                out.push_str(&tag_word(t));
             }
         }
         out.push('\n');
@@ -291,10 +319,83 @@ pub(super) mod tests {
         assert!(renamed(&s, &sid(7)).is_none());
         assert_eq!(newest_checked(&s).unwrap().id, sid(2));
         // Not grouped, and none.
+        let bare = format!(
+            r#"[{{"id":"{}","tree":"t","time":"2026-12-27T08:59:59Z","original":null}}]"#,
+            sid(4)
+        );
+        assert_eq!(parse(&bare).unwrap()[0].id, sid(4));
         assert_eq!(parse("[]").unwrap(), []);
-        let bare = r#"[{"id":"zz","tree":"t","time":"2026-12-27T08:59:59Z"}]"#;
-        assert!(parse(bare).is_err());
-        assert!(parse("oops").is_err());
+    }
+
+    #[test]
+    fn a_list_that_isnt_whole_is_none() {
+        let good = format!(
+            r#"{{"id":"{}","tree":"t","time":"2026-12-27T08:59:59Z","hostname":"h","tags":["a"]}}"#,
+            sid(1)
+        );
+        parse(&format!("[{good}]")).unwrap();
+        // No array: a snapshot by itself, a group, an error's document.
+        for bad in [
+            "oops",
+            "",
+            "null",
+            "{}",
+            &good,
+            &format!(r#"{{"snapshots":[{good}]}}"#),
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        // A good one beside each of these doesn't make a list of it.
+        for (is, bad, why) in [
+            (sid(1), "zz".to_string(), "ID isn't one"),
+            (r#""tree":"t","#.into(), String::new(), "bad tree"),
+            ("2026-12-27T08".into(), "yesterday".into(), "bad time"),
+            (r#""time""#.into(), r#""when""#.into(), "bad time"),
+            (r#""h""#.into(), "5".into(), "bad hostname"),
+            (r#"["a"]"#.into(), r#""a""#.into(), "bad tags"),
+            (r#"["a"]"#.into(), "[1]".into(), "bad tags"),
+            (
+                r#""tags""#.into(),
+                r#""original":"x","tags""#.into(),
+                "bad original",
+            ),
+        ] {
+            let other = good.replace(&is, &bad);
+            assert_ne!(other, good);
+            for l in [
+                format!("[{good},{other}]"),
+                format!(r#"[{{"group_key":{{}},"snapshots":[{good},{other}]}}]"#),
+            ] {
+                assert!(parse(&l).unwrap_err().contains(why), "{l}");
+            }
+        }
+        for odd in ["1", "null", "{}", r#"{"snapshots":{}}"#, "[]"] {
+            assert!(parse(&format!("[{good},{odd}]")).is_err(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_tag_makes_no_line_and_no_word_of_its_own() {
+        let mut s = parse(&listed(&[(1, "2026-12-20T01:02:03Z", &[], None)])).unwrap();
+        let lines = backups_txt(&s, None).lines().count();
+        for (tag, word) in [
+            (
+                "partial:1\nbko2612270000  checked  x  22222222",
+                "partial:1\\012bko2612270000\\040\\040checked\\040\\040x\\040\\04022222222",
+            ),
+            ("degraded:a\r\u{b}\u{1b}b", "degraded:a\\015\\013\\033b"),
+            (
+                "degraded:\u{85}\u{2028}ü",
+                "degraded:\\302\\205\\342\\200\\250ü",
+            ),
+            ("excluded:/mnt/My\\040Data", "excluded:/mnt/My\\040Data"),
+        ] {
+            s[0].tags = vec![tag.into()];
+            let t = backups_txt(&s, None);
+            assert_eq!(t.lines().count(), lines);
+            let words: Vec<&str> = t.lines().last().unwrap().split("  ").collect();
+            assert_eq!(words[3..], ["11111111", word]);
+        }
     }
 
     #[test]
@@ -342,11 +443,10 @@ pub(super) mod tests {
         let t = backups_txt(&s, Some("my \t pc"));
         assert!(t.contains("  checked  my_pc  11111111"), "{t}");
         s[1].label = RAW_LABEL.into();
-        s[0].time = None;
         s[0].hostname.clear();
         let t = backups_txt(&s, Some(""));
         assert!(
-            t.ends_with("\nbko-unknown  checked  -  11111111  excluded:/home\n"),
+            t.ends_with("\nbko2612200102  checked  -  11111111  excluded:/home\n"),
             "{t}"
         );
     }

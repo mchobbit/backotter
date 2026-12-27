@@ -135,7 +135,8 @@ pub fn layouts_since(snaps: &[Snapshot], previous: Option<&Value>, id: &str) -> 
     if doc.get_str("format") != Some(FORMAT) {
         return None;
     }
-    snaps.iter().find(|s| s.id == id)?.time.map(rfc3339)
+    let s = snaps.iter().find(|s| s.id == id)?;
+    Some(rfc3339(s.time))
 }
 
 /// The UUID system.json names the machine of FOLDER by (bko-store's

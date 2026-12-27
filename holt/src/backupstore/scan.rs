@@ -12,17 +12,23 @@
 
 use super::files;
 use super::snaps::{is_space, not_whole};
-use super::{BACKUPS_TXT, FORMAT, MACHINES, README, REPO, STORE, STORE_JSON, valid_id};
+use super::{BACKUPS_TXT, FORMAT, MACHINES, README, REPO, STORE, STORE_JSON};
+use super::{check_store_json, valid_id};
 use crate::json::{self, Obj, Value};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The list's `format` and `schema`.
 pub const SCAN_FORMAT: &str = "bko-store-scan";
 pub const SCAN_SCHEMA: u64 = 1;
-/// Where every scan's mounts go: this folder itself, or a console's own
-/// folder in it (two consoles, two bko-rescues).
-pub const SCAN_ROOT: &str = "/run/bko-store";
+/// Where every scan's mounts go, unless its `Host` says otherwise: this
+/// folder itself, or a console's own folder in it (two consoles, two
+/// bko-rescues).  In RAM: a BSD has no `/run`, and a rescue stick's root is
+/// read-only.
+pub const SCAN_ROOT: &str = if cfg!(target_os = "linux") {
+    "/run/bko-store"
+} else {
+    "/var/run/bko-store"
+};
 
 /// The most read of one of a store's text files.
 const TEXT_MAX: u64 = 1 << 20;
@@ -54,17 +60,10 @@ pub(super) fn clean(s: &str, n: usize) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The start of the plain file P as text; None when it can't be read.
+/// The start of the plain file P as text; None when it can't be read, or is
+/// a link.
 fn text(p: &Path) -> Option<String> {
-    if !p.is_file() {
-        return None;
-    }
-    let mut b = Vec::new();
-    std::fs::File::open(p)
-        .ok()?
-        .take(TEXT_MAX)
-        .read_to_end(&mut b)
-        .ok()?;
+    let b = files::read_start(p, TEXT_MAX).ok()??;
     Some(String::from_utf8_lossy(&b).into_owned())
 }
 
@@ -178,21 +177,31 @@ pub fn machine_info(dir: &Path) -> Value {
 /// `machine_info` of each folder that holds a repository; None when there
 /// is no store.
 ///
+/// No symbolic link is followed below TOP: on a stick it could lead into the
+/// running system, or to another disk.  A machine's folder, its `repo/` or
+/// that one's `config` that is a link is no machine, and a link in place of
+/// README.txt or backups.txt is no such file.
+///
 /// # Errors
 ///
-/// Its `machines/` can't be listed.
+/// The store's folder or its `machines/` is a link or no folder, or can't be
+/// listed; or the store is a later `BackOtter`'s.
 pub fn machines(top: &Path) -> Result<Option<Vec<Value>>, String> {
     let store = top.join(STORE);
-    let ours = files::read(&store.join(STORE_JSON), TEXT_MAX)
-        .ok()
-        .flatten()
-        .and_then(|b| json::parse(String::from_utf8_lossy(&b).trim()).ok())
-        .is_some_and(|v| v.get_str("format") == Some(FORMAT));
-    if !ours {
+    if !files::is_dir(&store)? {
         return Ok(None);
     }
+    let p = store.join(STORE_JSON);
+    let Some(b) = files::read(&p, TEXT_MAX).ok().flatten() else {
+        return Ok(None);
+    };
+    let v = json::parse(String::from_utf8_lossy(&b).trim());
+    if v.ok().is_none_or(|v| v.get_str("format") != Some(FORMAT)) {
+        return Ok(None);
+    }
+    check_store_json(&b).map_err(|e| format!("{} {e}", p.display()))?;
     let dir = store.join(MACHINES);
-    if !dir.is_dir() {
+    if !files::is_dir(&dir)? {
         return Ok(Some(Vec::new()));
     }
     let cant = |e| format!("can't list {}: {e}", dir.display());
@@ -208,7 +217,11 @@ pub fn machines(top: &Path) -> Result<Option<Vec<Value>>, String> {
             .iter()
             .filter(|n| valid_id(n))
             .map(|n| dir.join(n))
-            .filter(|d| d.join(REPO).join("config").is_file())
+            .filter(|d| {
+                let repo = d.join(REPO);
+                let dir = |p| files::is_dir(p) == Ok(true);
+                dir(d) && dir(&repo) && files::is_file(&repo.join("config")) == Ok(true)
+            })
             .map(|d| machine_info(&d))
             .collect(),
     ))
@@ -251,6 +264,11 @@ pub struct FileSystem {
 
 /// The system the scan runs on.
 pub trait Host {
+    /// Where this system's scans mount (`SCAN_ROOT`): a folder in RAM.
+    fn scan_root(&self) -> PathBuf {
+        SCAN_ROOT.into()
+    }
+
     /// The file systems to look in, in the order to list them: only ones
     /// `mount_ro` mounts with nothing written to them.
     ///
@@ -274,18 +292,44 @@ pub trait Host {
     /// It is still mounted, and why.
     fn unmount(&mut self, at: &Path) -> Result<(), String>;
 
-    /// Every mount point there is now.
+    /// Every mount there is now, in the order they were made, as the system
+    /// itself lists them (whole paths, no link in them).
     ///
     /// # Errors
     ///
     /// They can't be told.
-    fn mount_points(&mut self) -> Result<Vec<PathBuf>, String>;
+    fn mounts(&mut self) -> Result<Vec<Mount>, String>;
 }
 
-/// Whether MNT is another scan's mount: under `SCAN_ROOT`, and not directly
-/// in BASE.  That scan may unmount it at any time.
-fn foreign(mnt: &Path, base: &Path) -> bool {
-    mnt.starts_with(SCAN_ROOT) && mnt.parent() != Some(base)
+/// Whether MNT is another scan's mount: under ROOT, and not directly in
+/// BASE.  That scan may unmount it at any time.
+fn foreign(mnt: &Path, root: &Path, base: &Path) -> bool {
+    mnt.starts_with(root) && mnt.parent() != Some(base)
+}
+
+/// P as the system lists it: `/var/run` can be a link.  P itself when it
+/// isn't there.
+fn real(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// FS mounted read-only at AT, a new folder, and the system asked whether it
+/// is: what the scan says of a store (`read_only`) isn't what was asked for.
+fn mount_checked(host: &mut dyn Host, fs: &FileSystem, at: &Path) -> Result<(), String> {
+    host.mount_ro(fs, at)?;
+    let is =
+        host.mounts().and_then(
+            |all| match all.iter().rfind(|m| m.at == at).map(|m| m.read_only) {
+                Some(Some(true)) => Ok(()),
+                Some(Some(false)) => Err("it was mounted for writing".into()),
+                Some(None) => Err("can't tell whether it was mounted read-only".into()),
+                None => Err("its mount isn't there".into()),
+            },
+        );
+    is.map_err(|why| match host.unmount(at) {
+        Ok(()) => why,
+        Err(e) => format!("{why}, and it is still mounted: {e}"),
+    })
 }
 
 /// The name of DEVICE's folder in the scan's: `da0s4`, `ufs_BKOBACKUP`.
@@ -299,8 +343,8 @@ fn mount_name(device: &str) -> String {
 
 /// The `bko-store-scan` document of HOST's file systems: each that holds a
 /// store, with its machines.  One that isn't mounted is mounted read-only
-/// in BASE (made 0700), and stays mounted when it holds a store, until
-/// `release`.  MOUNT false: only those that are mounted are looked in.
+/// in BASE (made 0700; `Host::scan_root` or a folder in it), and stays
+/// mounted when it holds a store, until `release`.  MOUNT false: only those that are mounted are looked in.
 ///
 /// # Errors
 ///
@@ -312,6 +356,7 @@ pub fn scan(host: &mut dyn Host, base: &Path, mount: bool) -> Result<Value, Stri
     if mount {
         make_private(base)?;
     }
+    let (root, base) = (&real(&host.scan_root()), &real(base));
     for fs in &all {
         if seen.contains(&fs.device) {
             continue;
@@ -325,13 +370,13 @@ pub fn scan(host: &mut dyn Host, base: &Path, mount: bool) -> Result<Value, Stri
                 .set("why", why);
             skipped.push(o.build());
         };
-        let there = fs.mounts.iter().find(|m| !foreign(&m.at, base));
+        let there = fs.mounts.iter().find(|m| !foreign(&m.at, root, base));
         let top = match there {
             Some(m) => m.at.clone(),
             None if !mount => continue,
             None => {
                 let at = base.join(mount_name(&fs.device));
-                if let Err(e) = make_private(&at).and_then(|()| host.mount_ro(fs, &at)) {
+                if let Err(e) = make_private(&at).and_then(|()| mount_checked(host, fs, &at)) {
                     skip(&e);
                     let _ = std::fs::remove_dir(&at);
                     continue;
@@ -410,9 +455,11 @@ pub fn release(
     base: &Path,
     keep: Option<&Path>,
 ) -> Result<Vec<(PathBuf, Released)>, String> {
+    let base = &real(base);
     let mut tops: Vec<PathBuf> = host
-        .mount_points()?
+        .mounts()?
         .into_iter()
+        .map(|m| m.at)
         .filter(|m| m.parent() == Some(base))
         .collect();
     tops.sort();
@@ -469,9 +516,17 @@ mod tests {
         refuse: Vec<String>,
         mounted: Vec<PathBuf>,
         busy: Vec<PathBuf>,
+        /// What the system says of a device's mount, where that isn't
+        /// read-only; and of all, that it lists none.
+        flags: Vec<(String, Option<bool>)>,
+        lists_none: bool,
+        root: Option<PathBuf>,
     }
 
     impl Host for Fake {
+        fn scan_root(&self) -> PathBuf {
+            self.root.clone().unwrap_or_else(|| SCAN_ROOT.into())
+        }
         fn file_systems(&mut self) -> Result<Vec<FileSystem>, String> {
             Ok(self.fs.clone())
         }
@@ -494,8 +549,22 @@ mod tests {
             self.mounted.retain(|m| m != at);
             Ok(())
         }
-        fn mount_points(&mut self) -> Result<Vec<PathBuf>, String> {
-            Ok(self.mounted.clone())
+        fn mounts(&mut self) -> Result<Vec<Mount>, String> {
+            let flag = |at: &Path| {
+                let name = at.file_name().unwrap().to_str().unwrap();
+                let f = self.flags.iter().find(|(d, _)| mount_name(d) == name);
+                f.map_or(Some(true), |(_, f)| *f)
+            };
+            let of = |at: &PathBuf| Mount {
+                at: at.clone(),
+                read_only: flag(at),
+            };
+            Ok(self
+                .mounted
+                .iter()
+                .filter(|_| !self.lists_none)
+                .map(of)
+                .collect())
         }
     }
 
@@ -589,7 +658,8 @@ mod tests {
     #[test]
     fn each_file_system_with_a_store_is_listed() {
         let t = TempDir::new("bkstore-scan");
-        let base = t.path().join("run");
+        let base = real(t.path()).join("run");
+        let elsewhere = Path::new(SCAN_ROOT).join("ttyv1/ada4p2");
         let (here, other) = (t.path().join("here"), t.path().join("other"));
         store(&here, None, None);
         std::fs::create_dir(&other).unwrap();
@@ -601,10 +671,7 @@ mod tests {
                 fs("/dev/ada1p2", &[]),
                 fs("/dev/ada2p2", &[(&here, Some(false))]),
                 fs("/dev/ada3p2", &[(&other, Some(true))]),
-                fs(
-                    "/dev/ada4p2",
-                    &[(Path::new("/run/bko-store/ttyv1/ada4p2"), Some(true))],
-                ),
+                fs("/dev/ada4p2", &[(&elsewhere, Some(true))]),
             ],
             stores: vec!["/dev/da0s4".into(), "/dev/ada4p2".into()],
             refuse: vec!["/dev/ada1p2".into()],
@@ -643,6 +710,150 @@ mod tests {
         release(&mut h, &base, None).unwrap();
         assert!(h.mounted.is_empty());
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_scans_root_is_the_hosts_to_say() {
+        assert!(SCAN_ROOT == "/run/bko-store" || !cfg!(target_os = "linux"));
+        assert!(SCAN_ROOT == "/var/run/bko-store" || !cfg!(target_os = "freebsd"));
+        // Reached by a link, as `/var/run` can be: the system lists the
+        // mounts under its real name.
+        let t = TempDir::new("bkstore-root");
+        let (var, link) = (real(t.path()).join("var"), t.path().join("link"));
+        std::fs::create_dir(&var).unwrap();
+        std::os::unix::fs::symlink(&var, &link).unwrap();
+        let root = link.join("bko-store");
+        let mine = root.join("ttyv0");
+        let mut h = Fake {
+            fs: vec![fs(
+                "/dev/da0s4",
+                &[(&var.join("bko-store/ttyv1/da0s4"), Some(true))],
+            )],
+            stores: vec!["/dev/da0s4".into()],
+            root: Some(root.clone()),
+            ..Fake::default()
+        };
+        std::fs::create_dir(&root).unwrap();
+        let v = scan(&mut h, &mine, true).unwrap();
+        let top = var.join("bko-store/ttyv0/da0s4");
+        assert_eq!(v.str_at(&["stores", "0", "top"]), top.to_str());
+        assert_eq!(h.mounted, [top.clone()]);
+        // Its own mount, found again, isn't another's.
+        h.fs = vec![fs("/dev/da0s4", &[(&top, Some(true))])];
+        let v = scan(&mut h, &mine, true).unwrap();
+        assert_eq!(v.str_at(&["stores", "0", "top"]), top.to_str());
+        let did = release(&mut h, &mine, None).unwrap();
+        assert_eq!(did, [(top, Released::Released)]);
+    }
+
+    #[test]
+    fn a_mount_that_isnt_read_only_is_undone() {
+        let t = TempDir::new("bkstore-rw");
+        let base = real(t.path()).join("run");
+        let devs = ["/dev/da0s4", "/dev/da1s4", "/dev/da2s4"];
+        let mut h = Fake {
+            fs: devs.iter().map(|d| fs(d, &[])).collect(),
+            stores: devs.iter().map(ToString::to_string).collect(),
+            flags: vec![(devs[0].into(), Some(false)), (devs[1].into(), None)],
+            ..Fake::default()
+        };
+        let why = |v: &Value| -> Vec<String> {
+            let s = v.arr_at(&["skipped"]).iter();
+            s.map(|s| s.get_str("why").unwrap().to_string()).collect()
+        };
+        let v = scan(&mut h, &base, true).unwrap();
+        assert_eq!(v.arr_at(&["stores"]).len(), 1);
+        assert_eq!(v.str_at(&["stores", "0", "device"]), Some(devs[2]));
+        assert_eq!(
+            why(&v),
+            [
+                "it was mounted for writing",
+                "can't tell whether it was mounted read-only"
+            ]
+        );
+        assert_eq!(h.mounted, [base.join("da2s4")], "the others are undone");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+        // One that can't be undone says so; one the system doesn't list.
+        release(&mut h, &base, None).unwrap();
+        h.busy = vec![base.join("da0s4")];
+        h.fs.truncate(1);
+        let v = scan(&mut h, &base, true).unwrap();
+        assert_eq!(
+            why(&v),
+            ["it was mounted for writing, and it is still mounted: Device busy"]
+        );
+        h.busy.clear();
+        release(&mut h, &base, None).unwrap();
+        h.lists_none = true;
+        let v = scan(&mut h, &base, true).unwrap();
+        assert_eq!(why(&v), ["its mount isn't there"]);
+        assert!(v.arr_at(&["stores"]).is_empty());
+    }
+
+    #[test]
+    fn no_link_is_followed_on_a_stick() {
+        use std::os::unix::fs::symlink;
+        let t = TempDir::new("bkstore-scan-links");
+        let away = t.path().join("away");
+        store(&away, Some("Machine: secret, os\n"), Some(""));
+        let there = away.join("backotter/machines").join(ID);
+        let top = t.path().join("stick");
+        store(&top, None, None);
+        let m = top.join("backotter/machines");
+        // A machine that is a link, one whose repo/ is, one whose config is.
+        symlink(&there, m.join("a-link")).unwrap();
+        std::fs::create_dir(m.join("repo-link")).unwrap();
+        symlink(there.join("repo"), m.join("repo-link/repo")).unwrap();
+        std::fs::create_dir_all(m.join("config-link/repo")).unwrap();
+        symlink(there.join("repo/config"), m.join("config-link/repo/config")).unwrap();
+        // The files the scan reads.
+        for n in ["README.txt", "backups.txt"] {
+            symlink(there.join(n), m.join(ID).join(n)).unwrap();
+        }
+        let found = machines(&top).unwrap().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].get_str("id"), Some(ID));
+        assert!(found[0].get("hostname").unwrap().is_null());
+        assert!(found[0].get("backups").unwrap().is_null());
+        assert_eq!(found[0].get_bool("finished"), Some(false));
+        // store.json, machines/, the store itself.
+        let j = top.join("backotter/store.json");
+        std::fs::remove_file(&j).unwrap();
+        symlink(away.join("backotter/store.json"), &j).unwrap();
+        assert_eq!(machines(&top).unwrap(), None);
+        std::fs::remove_file(&j).unwrap();
+        std::fs::copy(away.join("backotter/store.json"), &j).unwrap();
+        std::fs::remove_dir_all(&m).unwrap();
+        symlink(away.join("backotter/machines"), &m).unwrap();
+        assert!(machines(&top).unwrap_err().contains("symbolic link"));
+        std::fs::remove_dir_all(top.join("backotter")).unwrap();
+        symlink(away.join("backotter"), top.join("backotter")).unwrap();
+        assert!(machines(&top).unwrap_err().contains("symbolic link"));
+    }
+
+    #[test]
+    fn a_later_backotters_store_is_skipped_and_says_why() {
+        let t = TempDir::new("bkstore-later");
+        let top = t.path().join("top");
+        store(&top, None, None);
+        let j = top.join("backotter/store.json");
+        let mut h = Fake {
+            fs: vec![fs("/dev/da0s4", &[(&top, Some(true))])],
+            ..Fake::default()
+        };
+        for (text, why) in [
+            (
+                r#"{"format":"backotter-store","schema":2}"#,
+                "a newer BackOtter's",
+            ),
+            (r#"{"format":"backotter-store"}"#, "no schema"),
+        ] {
+            std::fs::write(&j, text).unwrap();
+            let v = scan(&mut h, &t.path().join("run"), true).unwrap();
+            assert!(v.arr_at(&["stores"]).is_empty());
+            let said = v.str_at(&["skipped", "0", "why"]).unwrap();
+            assert!(said.contains(why), "{said}");
+        }
     }
 
     #[test]

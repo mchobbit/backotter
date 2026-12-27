@@ -4,10 +4,14 @@
 //! the scan must list; and bko-rescue, whose own reader must take the scan.
 //!
 //! Each needs something, and says so (`BKO-HOLT-TEST-SKIPPED`) without it:
-//! - bko-store: python3, and stick/layer/usr/local/bin/ beside holt/ or
-//!   named by `BKO_HOLT_TEST_STICK_BIN`;
+//! - bko-store: python3 (and bash), and stick/layer/usr/local/bin/ beside
+//!   holt/ or named by `BKO_HOLT_TEST_STICK_BIN`; with `BKO_HOLT_NEED_STICK`
+//!   set, as testvm/holt-warm does, a test without them fails;
 //! - rustic-bko: `BKO_HOLT_TEST_RUSTIC`, its path;
 //! - bko-rescue: `BKO_HOLT_TEST_RESCUE`, the folder of its crate.
+//!
+//! gate:holt's step `backup-store` (testvm/test2/gate/holt-test.sh) has all
+//! of it, and every test here must check something there.
 
 use bko_holt::backupstore::scan::{Disk, FileSystem, Host, Mount, scan};
 use bko_holt::backupstore::{Excluded, Machine, Readme, Store, snaps, system};
@@ -18,7 +22,7 @@ use std::process::Command;
 
 #[path = "common/skip.rs"]
 mod skip;
-use skip::skip;
+use skip::{NEED_STICK, skip_unless};
 
 /// 2026-12-27T10:02:03Z, what both programs take for now.
 const NOW: u64 = 1_798_365_723;
@@ -30,11 +34,11 @@ fn stick_bin() -> Option<PathBuf> {
         PathBuf::from,
     );
     if !p.join("bko-store").is_file() {
-        skip(&format!("bko-store isn't in {}", p.display()));
+        skip_unless(NEED_STICK, &format!("bko-store isn't in {}", p.display()));
         return None;
     }
     if Command::new("python3").arg("-V").output().is_err() {
-        skip("python3 isn't here to run bko-store");
+        skip_unless(NEED_STICK, "python3 isn't here to run bko-store");
         return None;
     }
     Some(p)
@@ -165,7 +169,7 @@ impl Host for Mounted {
     fn unmount(&mut self, _: &Path) -> Result<(), String> {
         Err("not here".into())
     }
-    fn mount_points(&mut self) -> Result<Vec<PathBuf>, String> {
+    fn mounts(&mut self) -> Result<Vec<Mount>, String> {
         Ok(Vec::new())
     }
 }
@@ -454,7 +458,10 @@ fn the_same_system_json_as_bko_store() {
 fn excluded_txt_and_the_tags_as_bko_stick_backup_writes_them() {
     let Some(bin) = stick_bin() else { return };
     if Command::new("bash").arg("--version").output().is_err() {
-        skip("bash isn't here to run bko-stick-backup's lines");
+        skip_unless(
+            NEED_STICK,
+            "bash isn't here to run bko-stick-backup's lines",
+        );
         return;
     }
     let script = std::fs::read_to_string(bin.join("bko-stick-backup")).unwrap();
@@ -489,7 +496,15 @@ fn excluded_txt_and_the_tags_as_bko_stick_backup_writes_them() {
     assert_eq!(said.lines().collect::<Vec<_>>(), tags);
 
     let m = Store::open(t.path(), NOW).unwrap().machine("x").unwrap();
-    let all = snaps::parse(&snapshots()).unwrap();
+    let list = format!(
+        r#"[{{"time":"2026-12-27T00:00:00Z","tree":"t","id":"{}","tags":[{}]}}]"#,
+        sid(6),
+        tags.iter()
+            .map(|t| Value::from(t.as_str()).compact())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let all = snaps::parse(&list).unwrap();
     let readme = Readme {
         excluded: &left,
         ..Readme::default()
@@ -617,7 +632,7 @@ fn rustic(exe: &Path, t: &Path, repo: &Path, args: &[&str]) -> String {
 #[allow(clippy::too_many_lines, reason = "one run, step after step")]
 fn a_real_repository_from_backup_to_scan() {
     let Some(exe) = std::env::var_os("BKO_HOLT_TEST_RUSTIC").map(PathBuf::from) else {
-        skip("BKO_HOLT_TEST_RUSTIC names no rustic-bko");
+        skip::skip("BKO_HOLT_TEST_RUSTIC names no rustic-bko");
         return;
     };
     let t = TempDir::new("bkstore-rustic");
@@ -637,7 +652,7 @@ fn a_real_repository_from_backup_to_scan() {
     let m = store.machine("root-5f3a").unwrap();
     let run = |args: &[&str]| rustic(&exe, t, &m.repo_path(), args);
     run(&["init"]);
-    assert!(m.has_repo());
+    assert!(m.has_repo().unwrap());
     let list = || snaps::parse(&run(&["snapshots", "--json"])).unwrap();
     let scan = || scanned(vec![stick("/dev/sdz4", &top, true)]);
     let info = |k: &str| {
@@ -778,11 +793,12 @@ fn main() {
 
 #[test]
 fn bko_rescue_reads_the_scan() {
-    let Some(rescue) = std::env::var_os("BKO_HOLT_TEST_RESCUE") else {
-        skip("BKO_HOLT_TEST_RESCUE names no folder of bko-rescue's crate");
+    let Some(rescue) = std::env::var_os("BKO_HOLT_TEST_RESCUE").map(PathBuf::from) else {
+        skip::skip("BKO_HOLT_TEST_RESCUE names no folder of bko-rescue's crate");
         return;
     };
-    let rescue = std::fs::canonicalize(rescue).unwrap();
+    let rescue = std::fs::canonicalize(&rescue)
+        .unwrap_or_else(|e| panic!("BKO_HOLT_TEST_RESCUE, {}: {e}", rescue.display()));
     let t = TempDir::new("bkstore-rescue");
     let (crate_dir, top) = (t.path().join("reader"), t.path().join("top"));
     std::fs::create_dir_all(crate_dir.join("src")).unwrap();

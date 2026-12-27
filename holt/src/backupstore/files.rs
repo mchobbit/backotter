@@ -10,6 +10,7 @@
 //!
 //! These are the store's own files, so no symbolic link is followed at the
 //! name itself: a link there is replaced by a write, and refused by a read.
+//! The folders on the way to it are the caller's to check, each with `is_dir`.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -134,12 +135,23 @@ pub(super) fn remove(p: &Path) -> Result<(), String> {
     }
 }
 
-/// The plain file P, whole; None when nothing is there.
+/// Whether a plain file is at P: false when nothing is.
 ///
 /// # Errors
 ///
-/// It is something else (a link too), is over MAX bytes, or can't be read.
-pub(super) fn read(p: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+/// Something else is there, a symbolic link to a file too.
+pub(super) fn is_file(p: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link", p.display())),
+        Ok(_) => Err(format!("{} isn't a plain file", p.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(cant("read", p, &e)),
+    }
+}
+
+/// The plain file P, open to read; None when nothing is there.
+fn open(p: &Path) -> Result<Option<File>, String> {
     let f = match OpenOptions::new()
         .read(true)
         .custom_flags(crate::sys::nofollow_nonblock().unwrap_or(0))
@@ -152,14 +164,33 @@ pub(super) fn read(p: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     if !f.metadata().map_err(|e| cant("read", p, &e))?.is_file() {
         return Err(format!("{} isn't a plain file", p.display()));
     }
+    Ok(Some(f))
+}
+
+/// The first MAX bytes of the plain file P; None when nothing is there.
+///
+/// # Errors
+///
+/// It is something else (a link too), or can't be read.
+pub(super) fn read_start(p: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    let Some(f) = open(p)? else { return Ok(None) };
     let mut b = Vec::new();
-    f.take(max.saturating_add(1))
+    f.take(max)
         .read_to_end(&mut b)
         .map_err(|e| cant("read", p, &e))?;
-    if b.len() as u64 > max {
-        return Err(format!("{} is over {max} bytes", p.display()));
-    }
     Ok(Some(b))
+}
+
+/// The plain file P, whole; None when nothing is there.
+///
+/// # Errors
+///
+/// `read_start`'s, or it is over MAX bytes.
+pub(super) fn read(p: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    match read_start(p, max.saturating_add(1))? {
+        Some(b) if b.len() as u64 > max => Err(format!("{} is over {max} bytes", p.display())),
+        b => Ok(b),
+    }
 }
 
 #[cfg(test)]
@@ -220,8 +251,10 @@ mod tests {
         std::fs::write(&target, b"keep").unwrap();
         symlink(&target, &p).unwrap();
         symlink(&target, t.path().join("a.txt.new")).unwrap();
-        assert!(read(&p, 100).is_err());
+        assert!(read(&p, 100).is_err() && read_start(&p, 100).is_err());
+        assert!(is_file(&p).unwrap_err().contains("symbolic link"));
         write(&p, b"mine", 0o644).unwrap();
+        assert!(is_file(&p).unwrap() && !is_file(&t.path().join("none")).unwrap());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         assert_eq!(read(&p, 100).unwrap().unwrap(), b"mine");
         std::fs::create_dir(t.path().join("real")).unwrap();
@@ -249,6 +282,10 @@ mod tests {
             read(&t.path().join("b"), 4)
                 .unwrap_err()
                 .contains("over 4 bytes")
+        );
+        assert_eq!(
+            read_start(&t.path().join("b"), 4).unwrap().unwrap(),
+            b"1234"
         );
         assert_eq!(read(&t.path().join("none"), 4).unwrap(), None);
     }

@@ -112,13 +112,14 @@ pub struct Store {
 impl Store {
     /// The store at the top of the file system mounted at TOP, each part
     /// made that is missing; NOW, seconds since 1970, is `created` in a new
-    /// store.json.  A README.txt that is there stays as it is.
+    /// store.json.  A README.txt that is there stays as it is, and a
+    /// store.json too, but for one a power cut left (`cut_short`).
     ///
     /// # Errors
     ///
     /// TOP isn't a folder; something in the way is a link or of the wrong
-    /// kind; store.json is another program's or a later `BackOtter`'s; or a
-    /// write failed.
+    /// kind; store.json is another program's, a later `BackOtter`'s or
+    /// damaged; or a write failed.
     pub fn open(top: &Path, now: u64) -> Result<Self, String> {
         if !files::is_dir(top)? {
             return Err(format!("{} isn't there", top.display()));
@@ -126,21 +127,13 @@ impl Store {
         let path = top.join(STORE);
         files::make_dir(&path)?;
         let p = path.join(STORE_JSON);
-        let mut repaired = false;
-        let mut ours = false;
-        if let Some(b) = files::read(&p, FILE_MAX)? {
-            if let Ok(v) = json::parse(String::from_utf8_lossy(&b).trim()) {
-                check_store_json(&v).map_err(|e| format!("{} {e}", p.display()))?;
-                ours = true;
+        let was = files::read(&p, FILE_MAX)?;
+        let repaired = was.as_deref().is_some_and(cut_short);
+        match was {
+            Some(b) if !repaired => {
+                check_store_json(&b).map_err(|e| format!("{} {e}", p.display()))?;
             }
-            repaired = !ours;
-        }
-        if !ours {
-            let v = Obj::new()
-                .set("format", FORMAT)
-                .set("schema", SCHEMA)
-                .set("created", rfc3339(now));
-            files::write(&p, v.build().pretty().as_bytes(), 0o644)?;
+            _ => files::write(&p, store_json(&rfc3339(now)).as_bytes(), 0o644)?,
         }
         let r = path.join(README);
         if files::read(&r, FILE_MAX)?.is_none() {
@@ -155,9 +148,9 @@ impl Store {
         &self.path
     }
 
-    /// Whether `open` found a store.json that wasn't JSON (cut short, or
-    /// overwritten) and wrote a new one: without it no scan lists the
-    /// store's backups.
+    /// Whether `open` found a store.json that a power cut had left without
+    /// its text, and wrote a new one: without it no scan lists the store's
+    /// backups.
     pub fn repaired(&self) -> bool {
         self.repaired
     }
@@ -166,13 +159,15 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// ID can't name one, something else is there, or it can't be made.
+    /// ID can't name one; something else is there, or in the place of its
+    /// `repo/` (a link too: rustic-bko would follow it); or it can't be made.
     pub fn machine(&self, id: &str) -> Result<Machine, String> {
         if !valid_id(id) {
             return Err(format!("{id:?} can't name a machine's folder"));
         }
         let path = self.path.join(MACHINES).join(id);
         files::make_dir(&path)?;
+        files::is_dir(&path.join(REPO))?;
         Ok(Machine {
             path,
             id: id.to_string(),
@@ -180,15 +175,45 @@ impl Store {
     }
 }
 
-/// What store.json V is instead of one this program writes into.
-fn check_store_json(v: &json::Value) -> Result<(), String> {
+/// A new store.json, made at CREATED.
+fn store_json(created: &str) -> String {
+    let v = Obj::new()
+        .set("format", FORMAT)
+        .set("schema", SCHEMA)
+        .set("created", created);
+    v.build().pretty()
+}
+
+/// Whether B is what a power cut can leave of a store.json this program or
+/// bko-store was writing: nothing, only NULs, or the start of its text,
+/// whatever its time.  Nothing else is ever written over: it may be another
+/// program's, or a later `BackOtter`'s.
+fn cut_short(b: &[u8]) -> bool {
+    let any = "0000-00-00T00:00:00Z";
+    let whole = store_json(any);
+    let time = whole.find(any).map_or(0..0, |i| i..i + any.len());
+    let same = |(i, (&b, w)): (usize, (&u8, u8))| {
+        b == w || (time.contains(&i) && w == b'0' && b.is_ascii_digit())
+    };
+    // (Without its last line's end alone it is whole JSON.)
+    b.iter().all(|&b| b == 0)
+        || (b.len() + 1 < whole.len() && b.iter().zip(whole.bytes()).enumerate().all(same))
+}
+
+/// What is wrong with the store.json B, of a store this program is to read
+/// or write.
+fn check_store_json(b: &[u8]) -> Result<(), String> {
+    let v = std::str::from_utf8(b)
+        .ok()
+        .and_then(|t| json::parse(t.trim()).ok());
+    let v = v.ok_or("is damaged: it isn't JSON.  This folder is left alone")?;
     if v.get_str("format") != Some(FORMAT) {
         return Err("isn't BackOtter's: this folder is left alone".into());
     }
     match v.get_u64("schema") {
         Some(SCHEMA) => Ok(()),
         Some(n) if n > SCHEMA => Err(format!(
-            "is a newer BackOtter's (schema {n}, this one writes {SCHEMA}): use a newer stick image"
+            "is a newer BackOtter's (schema {n}, this one knows {SCHEMA}): use a newer stick image"
         )),
         _ => Err("has no schema this program knows".into()),
     }
@@ -339,8 +364,14 @@ impl Machine {
     }
 
     /// Whether the repository is there: `rustic-bko init` finished it.
-    pub fn has_repo(&self) -> bool {
-        self.repo_path().join("config").is_file()
+    ///
+    /// # Errors
+    ///
+    /// `repo/` or its `config` is a link or of the wrong kind: neither a
+    /// repository nor a place to make one.
+    pub fn has_repo(&self) -> Result<bool, String> {
+        let repo = self.repo_path();
+        Ok(files::is_dir(&repo)? && files::is_file(&repo.join("config"))?)
     }
 
     /// backups.txt, written anew from the repository's SNAPS.  HOSTNAME: the
@@ -392,9 +423,12 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// SNAPS has no such snapshot, or it is still tagged `UNCHECKED`:
-    /// nothing is written then.  Or a write failed: the next run, or
-    /// calling this again, puts the files right.
+    /// Nothing is written when SNAPS has no such snapshot, when it is still
+    /// tagged `UNCHECKED`, or when its tags don't say what README does: the
+    /// tag of each folder left out (`Excluded::tag`) and, with anything
+    /// missing, one that marks it as not whole (`snaps::not_whole`).  The
+    /// tags are what every later list and restore goes by.  Or a write
+    /// failed: the next run, or calling this again, puts the files right.
     pub fn record_checked(
         &self,
         snaps: &[Snapshot],
@@ -407,6 +441,18 @@ impl Machine {
                 "snapshot {} is still tagged {}",
                 s.id,
                 snaps::UNCHECKED
+            ));
+        }
+        for e in readme.excluded {
+            let tag = e.tag();
+            if !s.tags.contains(&tag) {
+                return Err(format!("snapshot {} isn't tagged {tag}", s.id));
+            }
+        }
+        if !readme.missing.is_empty() && !s.tags.iter().any(|t| snaps::not_whole(t)) {
+            return Err(format!(
+                "snapshot {} lacks something, and no tag of it says so",
+                s.id
             ));
         }
         let p = self.path.join(EXCLUDED_TXT);
@@ -512,11 +558,19 @@ mod tests {
         let t = TempDir::new("bkstore-damaged");
         Store::open(t.path(), NOW).unwrap();
         let j = t.path().join("backotter/store.json");
-        for cut in ["", "{\n  \"format\": \"backo", "\0\0\0\0"] {
+        // Any part of our own text, of any time.
+        let whole = store_json("2031-09-08T17:56:43Z");
+        let cuts = (0..whole.len() - 1).map(|n| &whole[..n]);
+        for cut in cuts.chain(["\0", "\0\0\0\0"]) {
             std::fs::write(&j, cut).unwrap();
             assert!(Store::open(t.path(), NOW).unwrap().repaired(), "{cut:?}");
             assert!(!Store::open(t.path(), NOW).unwrap().repaired());
+            assert_eq!(text(&j), store_json("2026-12-27T10:02:03Z"));
         }
+        let end = whole.trim_end();
+        std::fs::write(&j, end).unwrap();
+        assert!(!Store::open(t.path(), NOW).unwrap().repaired());
+        assert_eq!(text(&j), end, "whole");
         for (other, why) in [
             (r#"{"format":"other","schema":1}"#, "isn't BackOtter's"),
             (
@@ -524,9 +578,24 @@ mod tests {
                 "newer BackOtter",
             ),
             (r#"{"format":"backotter-store"}"#, "no schema"),
+            // Not what a power cut leaves of ours.
+            ("{\n  \"format\": \"other", "damaged"),
+            ("{\"format\": \"backotter-store\", ", "damaged"),
+            (
+                "{\n  \"format\": \"backotter-store\",\n  \"schema\": 2",
+                "damaged",
+            ),
+            (
+                "{\n  \"format\": \"backotter-store\",\n  \"schema\": 1,\n  \"created\": \"2O",
+                "damaged",
+            ),
+            ("{\n\0\0", "damaged"),
+            (" ", "damaged"),
+            ("my notes\n", "damaged"),
         ] {
             std::fs::write(&j, other).unwrap();
-            assert!(Store::open(t.path(), NOW).unwrap_err().contains(why));
+            let e = Store::open(t.path(), NOW).unwrap_err();
+            assert!(e.contains(why) && e.contains("backotter/store.json"), "{e}");
             assert_eq!(text(&j), other);
         }
     }
@@ -538,10 +607,12 @@ mod tests {
             .unwrap()
             .machine("root-5f3a")
             .unwrap();
-        assert!(!m.has_repo());
+        assert!(!m.has_repo().unwrap());
         let when = "2026-12-27T10:02:03Z";
-        let before = snaps::parse(&listed(&[(1, when, &[snaps::UNCHECKED], None)])).unwrap();
-        let after = snaps::parse(&listed(&[(2, when, &["excluded:/home"], Some(1))])).unwrap();
+        let list =
+            |n, tags: &[&str], first| snaps::parse(&listed(&[(n, when, tags, first)])).unwrap();
+        let before = list(1, &[snaps::UNCHECKED], None);
+        let after = list(2, &["excluded:/home", "excluded:tank/vm"], Some(1));
         let home = [Excluded::new("/home", 6 << 30).unwrap()];
         let readme = Readme {
             hostname: Some("beastie"),
@@ -567,6 +638,22 @@ mod tests {
                 .contains("isn't tagged")
         );
         assert!(m.record_checked(&after, &sid(5), &readme).is_err());
+        // Nor when its tags don't say what it lacks.
+        for (tags, why) in [
+            (&["excluded:/home"][..], "no tag of it says so"),
+            (
+                &["excluded:/home", "left-empty:da0p3", "mine"],
+                "no tag of it says so",
+            ),
+            (&["excluded:tank/vm"], "isn't tagged excluded:/home"),
+            (
+                &["excluded:tank/vm", "excluded:/home/m"],
+                "isn't tagged excluded:/home",
+            ),
+        ] {
+            let e = m.record_checked(&list(2, tags, Some(1)), &sid(1), &readme);
+            assert!(e.unwrap_err().contains(why), "{tags:?}");
+        }
         assert_eq!(std::fs::read_dir(m.path()).unwrap().count(), 0);
 
         m.record_unchecked(&before, &sid(1), Some("beastie"))
@@ -579,9 +666,9 @@ mod tests {
         );
 
         assert_eq!(m.record_checked(&after, &sid(1), &readme).unwrap(), sid(2));
-        assert!(
-            text(&b).ends_with("\nbko2612271002  checked  beastie  22222222  excluded:/home\n")
-        );
+        assert!(text(&b).ends_with(
+            "\nbko2612271002  checked  beastie  22222222  excluded:/home  excluded:tank/vm\n"
+        ));
         assert_eq!(text(&m.path().join("excluded.txt")), "6442450944\t/home\n");
         assert_eq!(m.excluded().unwrap(), home);
         let r = text(&m.path().join("README.txt"));
@@ -610,6 +697,28 @@ mod tests {
             !r.contains("PARTIAL") && !r.contains("NOT BACKED UP"),
             "{r}"
         );
+    }
+
+    #[test]
+    fn a_link_in_a_repositorys_place_is_refused() {
+        use std::os::unix::fs::symlink;
+        let t = TempDir::new("bkstore-repo-link");
+        let s = Store::open(t.path(), NOW).unwrap();
+        let away = t.path().join("away");
+        std::fs::create_dir(&away).unwrap();
+        std::fs::write(away.join("config"), b"x").unwrap();
+        let m = s.machine("x").unwrap();
+        symlink(&away, m.repo_path()).unwrap();
+        assert!(m.has_repo().unwrap_err().contains("symbolic link"));
+        assert!(s.machine("x").unwrap_err().contains("symbolic link"));
+        std::fs::remove_file(m.repo_path()).unwrap();
+        std::fs::create_dir(m.repo_path()).unwrap();
+        assert!(!m.has_repo().unwrap());
+        symlink(away.join("config"), m.repo_path().join("config")).unwrap();
+        assert!(m.has_repo().unwrap_err().contains("symbolic link"));
+        std::fs::remove_file(m.repo_path().join("config")).unwrap();
+        std::fs::write(m.repo_path().join("config"), b"x").unwrap();
+        assert!(s.machine("x").unwrap().has_repo().unwrap());
     }
 
     #[test]

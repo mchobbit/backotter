@@ -6,7 +6,7 @@ use super::scan::{Disk, FileSystem, Host, Mount, Released, SCAN_ROOT, release, s
 use super::{Store, snaps};
 use crate::json::{self, Value};
 use crate::load::jsonout;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const USAGE: &str = "Usage: bko-holt store init TOP
        bko-holt store record TOP ID SNAPSHOTS [--hostname NAME]
@@ -20,7 +20,8 @@ The backup store, backotter/ at the top of a file system.
             `rustic-bko snapshots --json`
   scan      the stores on this computer's file systems, as bko-rescue reads
             them (a bko-store-scan document); those that hold one stay
-            mounted, read-only, in DIR (/run/bko-store)
+            mounted, read-only, in DIR (/run/bko-store, on a BSD
+            /var/run/bko-store)
   release   unmounts what scan left mounted in DIR, but the file system PATH
             is in
 
@@ -43,7 +44,7 @@ impl Host for Listed {
     fn unmount(&mut self, _: &Path) -> Result<(), String> {
         Err("it isn't the scan's".into())
     }
-    fn mount_points(&mut self) -> Result<Vec<PathBuf>, String> {
+    fn mounts(&mut self) -> Result<Vec<Mount>, String> {
         Ok(Vec::new())
     }
 }
@@ -137,7 +138,10 @@ fn command(args: &[String], host: Option<&mut dyn Host>) -> Result<u8, Failed> {
                 .ok_or_else(|| usage(format!("{a} needs a value")))?,
         );
     }
-    let base = Path::new(base.unwrap_or(SCAN_ROOT));
+    let root = host
+        .as_ref()
+        .map_or_else(|| SCAN_ROOT.into(), |h| h.scan_root());
+    let base = base.map_or(root.as_path(), Path::new);
     if !base.is_absolute() {
         return Err(usage("--base needs a whole path".into()));
     }

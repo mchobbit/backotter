@@ -44,32 +44,37 @@ impl Snapshot {
 
 /// Whether S is a whole ID: 64 lower-case hex digits.
 pub fn is_id(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 64 && is_lower_hex(s)
 }
 
 /// Whether S is an ID or the start of one (8 to 64 lower-case hex
 /// digits), as rustic-bko's messages shorten them.
 pub fn is_id_prefix(s: &str) -> bool {
-    (8..=64).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    (8..=64).contains(&s.len()) && is_lower_hex(s)
 }
 
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// V's string KEY; WHAT names V in the error.
 fn text(v: &Value, key: &str, what: &str) -> Result<String, String> {
     v.get_str(key)
         .map(str::to_string)
         .ok_or_else(|| format!("{what}: no {key:?} string"))
 }
 
+/// V's list of strings KEY, empty when V has none; WHAT names V in the
+/// error.
 fn strings(v: &Value, key: &str, what: &str) -> Result<Vec<String>, String> {
+    // autorewritten
     match v.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Arr(a)) => a
+        Some(Value::Arr(items)) => items
             .iter()
-            .map(|x| {
-                x.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("{what}: {key:?} holds a non-string"))
-            })
-            .collect(),
+            .map(|item| item.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("{what}: {key:?} holds a non-string")),
         Some(_) => Err(format!("{what}: {key:?} isn't a list")),
     }
 }
@@ -80,6 +85,7 @@ fn strings(v: &Value, key: &str, what: &str) -> Result<Vec<String>, String> {
 ///
 /// A field it must have is missing or of the wrong kind.
 pub fn snapshot(v: &Value) -> Result<Snapshot, String> {
+    // autorewritten
     let id = text(v, "id", "snapshot")?;
     if !is_id(&id) {
         return Err(format!("snapshot: id {id:?} isn't an ID"));
@@ -87,31 +93,30 @@ pub fn snapshot(v: &Value) -> Result<Snapshot, String> {
     let what = format!("snapshot {}", &id[..8]);
     let original = match v.get("original") {
         None | Some(Value::Null) => None,
-        Some(o) => {
-            let o = o
-                .as_str()
-                .filter(|o| is_id(o))
-                .ok_or_else(|| format!("{what}: original isn't an ID"))?;
-            // `snapshots --json` writes a snapshot never saved anew with
-            // its own ID as its original; `backup --json` writes none.
-            (o != id).then(|| o.to_string())
-        }
+        // `snapshots --json` writes a snapshot never saved anew with its
+        // own ID as its original; `backup --json` writes none.
+        Some(original) => match original.as_str() {
+            Some(first) if is_id(first) => (first != id).then(|| first.to_string()),
+            _ => return Err(format!("{what}: original isn't an ID")),
+        },
     };
     let time = text(v, "time", &what)?;
     let utc = utc(&time).ok_or_else(|| format!("{what}: time {time:?} isn't RFC 3339"))?;
-    let error_count = v
-        .at(&["summary", "error_count"])
-        .map_or(Some(0), Value::as_u64);
+    let or_empty = |key| v.get_str(key).unwrap_or_default().to_string();
     Ok(Snapshot {
         original,
-        tree: v.get_str("tree").unwrap_or_default().to_string(),
+        tree: or_empty("tree"),
         utc,
-        hostname: v.get_str("hostname").unwrap_or_default().to_string(),
-        label: v.get_str("label").unwrap_or_default().to_string(),
+        hostname: or_empty("hostname"),
+        label: or_empty("label"),
         paths: strings(v, "paths", &what)?,
         tags: strings(v, "tags", &what)?,
-        error_count: error_count
-            .ok_or_else(|| format!("{what}: summary.error_count isn't a count"))?,
+        error_count: match v.at(&["summary", "error_count"]) {
+            None => 0,
+            Some(count) => count
+                .as_u64()
+                .ok_or_else(|| format!("{what}: summary.error_count isn't a count"))?,
+        },
         time,
         id,
     })
@@ -124,23 +129,23 @@ pub fn snapshot(v: &Value) -> Result<Snapshot, String> {
 ///
 /// It isn't such a list.
 pub fn snapshots(out: &str) -> Result<Vec<Snapshot>, String> {
+    // autorewritten
     let v = json::parse(out.trim()).map_err(|e| format!("snapshots --json: {e:?}"))?;
     let Value::Arr(items) = v else {
         return Err("snapshots --json: not a list".into());
     };
     let mut all = Vec::new();
     for item in &items {
-        match item.get("snapshots") {
-            Some(Value::Arr(group)) => {
-                for s in group {
-                    all.push(snapshot(s)?);
-                }
-            }
+        let group = match item.get("snapshots") {
+            Some(Value::Arr(group)) => group,
             Some(_) => return Err("snapshots --json: a group's snapshots isn't a list".into()),
-            None => all.push(snapshot(item)?),
+            None => std::slice::from_ref(item),
+        };
+        for s in group {
+            all.push(snapshot(s)?);
         }
     }
-    all.sort_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)));
+    all.sort_by(|a, b| (a.utc, &a.id).cmp(&(b.utc, &b.id)));
     Ok(all)
 }
 
@@ -148,13 +153,12 @@ pub fn snapshots(out: &str) -> Result<Vec<Snapshot>, String> {
 /// itself while it is there, else the newest snapshot whose `original`
 /// is FIRST (bko-store's `renamed`).
 pub fn renamed<'a>(snaps: &'a [Snapshot], first: &str) -> Option<&'a Snapshot> {
-    if let Some(s) = snaps.iter().find(|s| s.id == first) {
-        return Some(s);
-    }
-    snaps
-        .iter()
-        .filter(|s| s.original.as_deref() == Some(first))
-        .max_by(|a, b| a.utc.cmp(&b.utc))
+    snaps.iter().find(|s| s.id == first).or_else(|| {
+        snaps
+            .iter()
+            .filter(|s| s.original.as_deref() == Some(first))
+            .max_by_key(|s| s.utc)
+    })
 }
 
 /// The snapshot ID as a tag change left it, by the snapshots BEFORE and

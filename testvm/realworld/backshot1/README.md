@@ -4238,14 +4238,26 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
-**It is a note to the restore so far: it has never run on a real machine**, so
-what it finds, or that it couldn't be made, is printed, again among the
-restore's last lines, and stops nothing there.  `verify` reads `strict.txt`: an
-entry `restored wrong` (below) is a failed check, and anything else it found,
-or that it couldn't be made, was left out or isn't there, is said, again just
-before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
+**It is a note to the restore so far**: what it finds, or that it couldn't be
+made, is printed, again among the restore's last lines, and stops nothing
+there.  `verify` reads `strict.txt`: an entry `restored wrong` (below) is a
+failed check, and anything else it found, or that it couldn't be made, was
+left out or isn't there, is said, again just before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
 difference, or none being made, fail the restore, before the boot loader is
 redone.
+
+It has run on a real machine three times, all on the A100 (Linux, UEFI,
+LUKS2, ext4), and neither it nor the layout comparison (below) found a
+difference:
+
+- MX Linux 25.4, `debian-13-20261225-091458` (docs/design/mx.md);
+- Mageia 10 with `--luks`, `mageia-10-20261226-202611`
+  (docs/design/mageia.md, "What F21 found");
+- LMDE 7, `linuxmint-7-20261227-055550` (docs/design/lmde.md).
+
+Both become `check` after one clean btrfs run and one clean ZFS or FreeBSD
+run (the user, 2026-12-27): a false difference under `STRICT=check` leaves a
+machine that can't boot.
 
 The source keeps running between its baseline and its backup, a minute or
 more, and what it changed meanwhile is no fault.  The snapshot's own metadata
@@ -4288,9 +4300,10 @@ disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
 500 characters it has only the part around the first difference, marked
 `(cut: ...)`, and the two dumps have the whole.
 
-**It is a note so far: it has never run on a real machine**, so what it finds,
-or that it couldn't be made, is printed, again just before the `RESULT`, and
-stops nothing.  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
+**It is a note so far**: what it finds, or that it couldn't be made, is
+printed, again just before the `RESULT`, and stops nothing.  Its clean runs on
+real machines, and when it becomes `check`, are the strict comparison's
+(above).  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
 check.
 
 `judge.py` knows what two boots of one virtual machine may differ in.  A real

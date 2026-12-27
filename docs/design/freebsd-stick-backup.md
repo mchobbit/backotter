@@ -1,6 +1,7 @@
 # FreeBSD: backing a PC up to the stick itself
 
-Status: proposed 2026-12-27.  Nothing here is built.  Asked for by the user
+Status: approved by the user 2026-12-27, with every recommendation in
+section 11 (GELI after the first version).  Being built, steps in section 10.  Asked for by the user
 (2026-12-27): future FreeBSD rescue sticks let the user back the computer up
 to partition 4 of the stick, just like Linux.
 
@@ -434,6 +435,9 @@ Steps 1, 3 and 4 don't depend on each other.  Step 2 needs step 1's tree
 rules; step 5 needs 2, 3 and 4.
 
 ## 11. Decisions for the user
+
+All four answered as recommended (user, 2026-12-27).  For D4, x13 now runs the
+user's own FreeBSD: ask again before anything erases it.
 
 - **D1.** Partition 4 will be FreeBSD's own file system, UFS, so a Linux or
   Windows PC can't be relied on to open it.  Is that all right?

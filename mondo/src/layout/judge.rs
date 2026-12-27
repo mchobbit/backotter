@@ -849,7 +849,8 @@ pub(super) const NEVER: [(&str, &str); 9] = [
          table/problems table/backup_at_end content/free_inodes content/state \
          content/has_errors content/bad_pages content/mkfs_time content/last_mounted_on \
          content/creator_os content/bytes_used content/generation /storage/btrfs/*/mounted \
-         /storage/btrfs/*/default_subvolume/gen /boot/cmdline/storage/rootflags \
+         /storage/btrfs/*/default_subvolume/gen /storage/btrfs/*/space \
+         /boot/cmdline/storage/rootflags \
          /storage/mounts/*/available_bytes /storage/mounts/*/used_bytes \
          /storage/mounts/*/devno /storage/mounts/*/root /storage/mounts/*/super_options \
          /storage/swaps/*/used_bytes /boot/efi/boot_current /boot/efi/loader_interface \

@@ -1088,7 +1088,7 @@ The real `mondoarchive` runs in the guest.  Its records become a fixture.
   `rocky10-old` (208), `ubuntu26-uefi` (232) and `zorin18-ext4` (180). The twelfth,
   `kali-old-kernel` (180), is of the first round.  It was restored too, but its cell didn't
   pass, and no row goes by it.  And the six whole ones of stage 3, all made, restored and
-  approved, one for each proven row: `debian13` (180), `debian13-sv` (184), `fedora44` (224),
+  approved, one for each proven row: `debian13` (180), `debian13-sv` (188), `fedora44` (224),
   `fedora44-uefi` (240), `mint22` (204) and `zorin18` (176).  Until 2026-12-25 backups of `/etc`
   alone had these names, three from stage 1 and three made for stage 3.  `elementary8` was
   refused at first: without fdisk on the
@@ -1305,6 +1305,12 @@ Since 2026-12-24 a dump says with `storage.covered_by_recorded` that it looked f
 that another mount hid.  Mondo's records can't tell that, so no layout may have the key: it is
 in `NEVER`, and `load` goes by the order of the mounts, as with an older dump.  A `covered_by`
 that a dump has at a mount still counts as a difference without a word.
+Since 2026-12-26 a dump also says how much a btrfs held, each of its subvolumes, and the
+datasets of a ZFS pool: `load` checks by that whether the files fit.  Mondo's records don't have
+it, so with a layout `load` has nothing to check by, as with an older dump; bko-mondo makes its
+own count (`may_not_fit`).  Only `/storage/btrfs/*/space` is in `NEVER`, since only that is
+needed.  What a subvolume held is excused by the open point `btrfs_lost`, which is about all of
+`subvolumes`, and no recorded machine with ZFS gets a layout.
 
 The judge of a cell goes by the same.  If neither dump has `package_db`, that is a known gap,
 but only for the value that the source's own files and its family give, as `boot.rs` works it

@@ -487,9 +487,10 @@ so that is for the main machine or Bigfoot.
 
 1. Take the Linux stick out, and every other USB disk. The guard refuses the run
    if it sees a disk it doesn't know.
-2. On the A100, if the lane was last used there: `backshot1 --on a100-bsd
-   release-drive`. Then move the FreeBSD stick and the PNY lane drive to the X13's
-   own USB ports.
+2. Plug the FreeBSD stick and the X13's own lane drive (a 16 GB "Generic Flash
+   Disk", 2F95738A, since 2026-12-27; the PNY stays the A100's) into the X13's
+   own USB ports. The first time, format the drive: `backshot1 --on x13-bsd
+   format-lane 2F95738A`, then again with `--yes`, before `stage --rescue`.
 3. Plug a network cable into the X13's own port (or use the shared USB adapter).
    It needs the internet: `adopt` downloads packages.
 4. Switch on, press F12, and pick the FreeBSD stick in its **UEFI** form. The
@@ -497,8 +498,7 @@ so that is for the main machine or Bigfoot.
 5. Leave the stick and the drive in until the run ends. Before pulling the drive:
    `backshot1 --on x13-bsd release-drive`.
 
-The run ERASES the X13's internal disk (214532A60C34). When the drive goes back to
-the A100, stage it from there again: `bs1.conf` on it is the last stager's.
+The run ERASES the X13's internal disk (214532A60C34).
 
 ## Sources (read through the GitHub API, plus the ISO above)
 

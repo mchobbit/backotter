@@ -237,7 +237,7 @@ class Confs(unittest.TestCase):
         for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
             self.assertEqual(a[k], b[k], k)
 
-    def test_x13_bsd_is_the_x13_with_the_lanes_stick_and_drive(self):
+    def test_x13_bsd_is_the_x13_with_the_lanes_stick_and_its_own_drive(self):
         x, l, b = self.read("x13.conf"), self.read("a100-bsd.conf"), self.read("x13-bsd.conf")
         for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
             self.assertEqual(x[k], b[k], k)
@@ -245,8 +245,10 @@ class Confs(unittest.TestCase):
             self.assertEqual(l[k], b[k], k)
         def raw(name):
             return dict(ln.split("=", 1) for ln in (BS1 / name).read_text().splitlines() if ln.startswith(("LANE_SERIAL=", "NEVER_SERIAL=")))
-        self.assertEqual(raw("a100-bsd.conf"), raw("x13-bsd.conf"))
-        self.assertEqual(len(raw("x13-bsd.conf")), 2)
+        a100, x13 = raw("a100-bsd.conf"), raw("x13-bsd.conf")
+        self.assertEqual(a100["NEVER_SERIAL"], x13["NEVER_SERIAL"])
+        self.assertNotEqual(a100["LANE_SERIAL"], x13["LANE_SERIAL"])
+        self.assertEqual(x13["LANE_SERIAL"], "2F95738A")
 
 
     def test_every_conf_sweeps_the_shared_adapters(self):

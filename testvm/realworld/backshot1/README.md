@@ -36,7 +36,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
-| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | the A100's `BS1BSD`, moved here | yes |
+| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 16 GB stick, `2F95738A`, since 2026-12-27) | yes |
 | `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
@@ -2894,8 +2894,8 @@ the ESP is in no fstab line and not mounted.
 
 MidnightBSD 4.1.0 on the same lane: `midnightbsd-bootstrap.sh`
 (testvm/realworld/), run on the FreeBSD stick.  Its conf is
-`x13-bsd.conf` (`--on x13-bsd`): the X13, with the A100 lane's stick and
-drive moved over.  **Rehearsed in QEMU only** (2026-12-27); results, the
+`x13-bsd.conf` (`--on x13-bsd`): the X13, with the A100 lane's
+stick moved over and a drive of its own.  **Rehearsed in QEMU only** (2026-12-27); results, the
 person's steps and what is open: docs/design/midnightbsd.md, "BackShot1 on
 the X13 (G7)".
 

@@ -247,21 +247,52 @@ fallback for UFS.
 
 What the caller must do first, or the dump refuses:
 
-- mount the system's `/` at the tree, and everything its fstab mounts at
-  start under it;
-- import its pools with `-R` at the same directory.
+- mount the system's `/` at the tree, and everything the system itself mounts
+  at its start under it: fstab's lines and the ZFS datasets (`zfs mount -a`);
+- import its pools with `-R` at the same directory;
+- mount nothing of another disk outside the tree.
 
-Rules settled while building it:
+The rule behind the ones below: whatever the PC mounts at its start is
+described rightly, or refused by name.  Nothing passes in silence.
 
-- **The stick's own disk** is left out by itself: it is the one that holds
-  what is mounted outside the tree.  If that can't be told, dump refuses.
-  Other disks that aren't the PC's (USB, SD) are the caller's to leave out,
-  with `--exclude-disk` or `--only-disk`.
+- **The stick's own disk** is left out by itself: it is the disk under the
+  rescue system's own `/`.  If that can't be told, dump refuses.  It also
+  refuses when something of the stick is mounted in the tree, or another disk
+  outside it.  Other disks that aren't the PC's (USB, SD) are the caller's to
+  leave out, with `--exclude-disk` or `--only-disk`; one that has something
+  mounted in the tree can't be left out.
+- **ZFS datasets**: what the PC mounts at its start is what `rc.d/zfs` and
+  `rc.d/zfsbe` mount, when `zfs_enable` is set: each dataset with
+  `canmount=on` and a real mount point, and each below the started boot
+  environment whose `canmount` isn't `off`.  One of these that isn't mounted
+  at its place in the tree is refused by name, except in a boot environment
+  that isn't started (a warning names it).  Any other dataset (D6:
+  `canmount=noauto`, no real mount point) is never refused: the dump gives it
+  as a live one does, `"mounted": "no"` beside its `canmount` and
+  `mountpoint`, even when the opener has it mounted somewhere to look into
+  it.  The backup command tells them by these three fields.
+- **Pools**: one that the PC imports at its start (its `zpool.cache` lists it)
+  and that isn't imported is refused by name.  Any other pool gets the same
+  warning as in a live dump.
 - **fstab**: disk names can differ between the stick's boot and the PC's own
   (`da0` becomes `da1`).  Each line is told for sure or refused by name, never
-  guessed: a device that isn't here, one that isn't what is mounted at that
-  place, and a `da` name that nothing confirms.  `noauto` and `failok` lines
-  whose device isn't here are kept without a device, as in a live dump.
+  guessed.  Refused are:
+  - a device that isn't here, or that dump can't resolve (`/dev/diskid/...`);
+  - one that isn't what is mounted at that place;
+  - a label that two disks have (installers name each disk's `swap0`), that
+    only a disk left out has, or that GEOM has on another partition;
+  - a `da` name that nothing confirms, and an NVMe disk's `nvd` name or an SD
+    card's name when there are several such disks and nothing confirms it.
+
+  What confirms a name is the PC's own word: the path in a ZFS label, or the
+  `/` that was found by the same name as fstab has.  `noauto` lines are never
+  refused; one that can't be told has no device.  `failok` excuses a device
+  that isn't here, and nothing else.
+- **`nvd` names**: FreeBSD 14 and later call an NVMe disk `nda0` and keep
+  `nvd0` as a link to it.  A PC upgraded from 13 may still have `nvd0` in its
+  fstab: dump follows the link.
+- **Links in the tree**: a mount point such as `/home`, a link to `usr/home`,
+  is followed inside the tree first.
 - **os-release**: `/etc/os-release` points into `/var/run` and is made anew at
   each start, so the file on the disk may be old or missing.
   `freebsd-version` alone isn't enough: it gives no name or ID, and GhostBSD's
@@ -269,15 +300,21 @@ Rules settled while building it:
   system does: from the tree's `/etc/rc.d/os-release` and that version.  The
   file on the disk is the second choice, for a script dump doesn't know; with
   neither, dump refuses.
-- **Kernel version**: read from the tree's kernel file, never from `uname`.
+- **Kernel version and architecture**: read from the tree's kernel file, never
+  from the stick.  Which kernel that is comes from `loader.conf`, the files of
+  `/boot/loader.conf.d` and `loader.conf.local`.
+- **Host ID** (it decides the warnings about pools of another system): from
+  the tree's `/etc/hostid`, as `rc.d/hostid` makes it.
 - **BIOS or UEFI**: a boot entry that names the PC's EFI partition; else the
   one kind of boot code its disks have; else its last start
   (`/var/run/dmesg.boot`); else how the stick started.  The dump's
-  `boot.loader.evidence` says which.
+  `boot.loader.evidence` says which.  The stick's own boot entries are left
+  out of `boot.efibootmgr`.
 - **Read-only**: `ro`, `noatime` and the pool's `altroot`, `readonly` and
   `cachefile` are the opener's; the dump gives the system's own.
-- **Swap** is what fstab turns on.
-- **GELI** is refused by name until step 8.
+- **Swap** is what fstab turns on, volumes (`/dev/zvol/...`) included, and the
+  volumes with the property `org.freebsd:swap=on`.
+- **GELI**, on a partition or a whole disk, is refused by name until step 8.
 
 Offline against live, the same system each time **[lab, 2026-12-27]**: UFS by
 BIOS, UFS by UEFI, and ZFS, each with the stick started by UEFI and by BIOS.
@@ -285,15 +322,16 @@ Only these fields differ:
 
 | Field | Why |
 |---|---|
-| `/dev` (devfs) and memory file systems among the mounts | only the running system has them |
+| `/dev` (devfs), memory, network and nullfs file systems among the mounts | only the running system has them; their fstab lines are in both |
 | order of the ZFS mounts | `zfs mount -a` mounts in no fixed order, live too |
 | used, free and available space | a running system writes; a read-only pool doesn't count its own space, so the allocated size comes from its datasets, as on Linux |
 | `alloc_space` of the pool's vdevs | a read-only pool doesn't give it |
 | first line of `boot.loader.evidence` | says how BIOS or UEFI was told |
-| `boot.efibootmgr` | the machine's NVRAM as the stick sees it, without `BootCurrent`; none when the stick started by BIOS |
+| `boot.efibootmgr` | the machine's NVRAM as the stick sees it, without `BootCurrent` and the stick's own entries; none when the stick started by BIOS |
 
 load's plans from both dumps were the same for the UFS BIOS system and the ZFS
 one.  The PC's disk images kept their SHA-256.
+
 ### What each version takes
 
 | Found on the PC | First version | Later |

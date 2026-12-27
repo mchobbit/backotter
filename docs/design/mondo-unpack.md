@@ -492,11 +492,20 @@ Whoever deletes the files while the ESP *is* mounted there deletes the ESP's own
 
 - `mountlist.txt` has the ESP, as FAT at `/boot/efi`, `/efi` or `/boot`, and the log's table of
   mounts (or else its `df`) has the same device there;
-- that table has the device as FAT at another place too, which `mountlist.txt` doesn't have, and
-  the backup has files from there;
-- or the table has only systemd's automount at one of the three places (`systemd-1 on /efi type
-  autofs`), and the backup has the same names there as at the ESP's own place.  systemd takes an
-  ESP off again that nobody has used for two minutes, so the log can come too late.
+- that table has the device as FAT at another place too, which `mountlist.txt` doesn't have; or
+  it has only systemd's automount at one of the three places (`systemd-1 on /efi type autofs`).
+  systemd takes an ESP off again that nobody has used for two minutes, so the log can come too
+  late;
+- and the backup has files there, with the same names as at the ESP's own place.
+
+The names are needed because `mount` has the same line for the whole ESP and for a directory of
+it that is bound somewhere, such as `/efi/EFI/arch` at `/boot`.  That is no copy of the ESP.  Nor
+is it a second copy if the ESP's own place was left out of the backup (`-E /boot/efi`).  In both
+cases `check` and `unpack` say nothing, and `layout` has its note `mounted_twice`.  So has it for
+a second place that isn't at or below `/boot` or `/efi`: it keeps no names from elsewhere.
+
+If the copy is at `/boot` and the ESP at `/boot/efi`, the note says to delete only what both have,
+and to keep all of `/boot/efi`: `findmnt /boot` shows nothing of an ESP that is mounted below it.
 
 A backup without the log's table and its `df` gets no note, whatever was mounted.
 

@@ -5,7 +5,6 @@ use super::facts::parsed;
 use super::gather::each_name;
 use super::logfile::Log;
 use super::mountlist::MountRow;
-use super::refuse::files_at;
 use super::{Facts, Found, Small, mountlist, tables};
 use crate::entry::show;
 use crate::media::Media;
@@ -14,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Where a system has its ESP.
 const PLACES: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
 
-/// A place where the ESP was mounted too, and that the backup has its files from.
+/// A place where the ESP was mounted too.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Second {
     /// `/efi`.
@@ -36,10 +35,11 @@ struct Row<'a> {
 /// two at one place the later one is what was seen.  LISTED are the rows of
 /// `mountlist.txt`, which come from fstab: `load` mounts them.
 ///
-/// True with those of which the file lists have to tell the rest: systemd was to
-/// mount something there by itself, and by the time of the log it wasn't mounted, or
-/// no longer.  It takes an ESP that nobody uses off again after two minutes.
-fn places(mounts: &[Row<'_>], listed: &[MountRow]) -> Vec<(Second, bool)> {
+/// The file lists have to tell the rest, `copied`.  A directory of the ESP that is
+/// bound somewhere has the same line in `mount` as the whole ESP.  And where only
+/// systemd's automount is left, the ESP can have been there before the log: it takes
+/// one that nobody uses off again after two minutes.
+fn places(mounts: &[Row<'_>], listed: &[MountRow]) -> Vec<Second> {
     let last: BTreeMap<&str, &Row<'_>> = mounts.iter().map(|m| (m.at, m)).collect();
     let listed: BTreeMap<&str, &str> = listed
         .iter()
@@ -57,12 +57,11 @@ fn places(mounts: &[Row<'_>], listed: &[MountRow]) -> Vec<(Second, bool)> {
         for (&at, m) in last.iter().filter(|(at, _)| !listed.contains_key(*at)) {
             let waits = m.kind == "autofs" && m.device == "systemd-1" && PLACES.contains(&at);
             if esp(m) || waits {
-                let second = Second {
+                all.push(Second {
                     at: at.into(),
                     own: own.into(),
                     device: device.into(),
-                };
-                all.push((second, waits));
+                });
             }
         }
     }
@@ -88,12 +87,12 @@ fn names_at<'a>(names: &[&'a [u8]], at: &str, other: &str) -> BTreeSet<&'a [u8]>
     all.filter(own).collect()
 }
 
-/// Whether the backup has files of S, by NAMES, which are all at its two places.
-/// WAITS: see `places`.  systemd does it only where the directory is empty, so files
-/// there are the partition's, and the same names say that it was the ESP.
-fn has_files(names: &[&[u8]], s: &Second, waits: bool) -> bool {
+/// Whether the backup has the ESP's files at both places of S, by NAMES, which are all
+/// that it has there.  They must be the same names: else it was only a directory of the
+/// ESP, or the ESP's own place was left out, and this is no second copy.
+fn copied(names: &[&[u8]], s: &Second) -> bool {
     let there = names_at(names, &s.at, &s.own);
-    !there.is_empty() && (!waits || there == names_at(names, &s.own, &s.at))
+    !there.is_empty() && there == names_at(names, &s.own, &s.at)
 }
 
 /// Of the backup on MEDIA, whose log is LOG.  Where a list can't be read nothing is
@@ -113,7 +112,7 @@ pub(crate) fn of_media(media: &Media, log: &Log) -> Vec<Second> {
     }
     let mut names = Vec::new();
     let read = each_name(media, |n, _| {
-        let one = |(s, _): &(Second, bool)| [&s.at, &s.own].iter().any(|d| below(n, d).is_some());
+        let one = |s: &Second| [&s.at, &s.own].iter().any(|d| below(n, d).is_some());
         if all.iter().any(one) {
             names.push(n.to_vec());
         }
@@ -123,20 +122,16 @@ pub(crate) fn of_media(media: &Media, log: &Log) -> Vec<Second> {
         return Vec::new();
     }
     let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-    let has = |(s, waits): &(Second, bool)| has_files(&names, s, *waits);
-    all.into_iter().filter(has).map(|(s, _)| s).collect()
+    all.into_iter().filter(|s| copied(&names, s)).collect()
 }
 
-/// As `of_media`.  Of a place other than the usual ones FACTS has only how many files
-/// are there.
+/// As `of_media`, but only of places at or below `/boot` and `/efi`: of others FACTS
+/// has no names, and `refs` has its note `mounted_twice`.
 pub(super) fn of_facts(facts: &Facts) -> Vec<Second> {
     let listed = facts.mountlist.here().map_or(&[][..], Vec::as_slice);
     let all = places(&seen(&facts.mounts, &facts.df), listed).into_iter();
     let names: Vec<&[u8]> = facts.names.kept.keys().map(String::as_bytes).collect();
-    let has = |(s, waits): &(Second, bool)| {
-        has_files(&names, s, *waits) || (!waits && files_at(facts, &s.at) > 0)
-    };
-    all.filter(has).map(|(s, _)| s).collect()
+    all.filter(|s| copied(&names, s)).collect()
 }
 
 impl Second {
@@ -144,13 +139,22 @@ impl Second {
     /// which isn't named first.
     pub(crate) fn text(&self) -> String {
         let (at, own) = (show(self.at.as_bytes()), show(self.own.as_bytes()));
+        // `findmnt /boot` shows nothing of an ESP at /boot/efi.
+        let delete = if below(&self.own.as_bytes()[1..], &self.at).is_some() {
+            format!(
+                "delete from {at} only what {own} has too.  Keep {at} itself and everything in \
+                 {own}: that is the partition itself"
+            )
+        } else {
+            format!("delete the files in {at}, but keep the directory")
+        };
         format!(
             "a second copy of the files of the EFI system partition ({}).  While Mondo ran, \
              that partition was mounted at {own} and also here, so the backup has its files \
              twice.  Here they come back as ordinary files, which updates of the boot loader \
              don't change.  What to do: start the restored system and run `findmnt {at}`.  If \
-             that shows nothing and {own} has the same files, delete the files in {at}, but keep \
-             the directory.  If it shows something, change nothing there",
+             that shows nothing and {own} has the same files, {delete}.  If it shows something, \
+             change nothing there",
             show(self.device.as_bytes())
         )
     }
@@ -180,7 +184,7 @@ fn seen<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::testing::{self, keep, made, mount, open, ubuefi};
+    use crate::layout::testing::{self, keep, line, made, mount, open, ubuefi};
 
     /// The rows of `rocky9`'s log, 2026-12-27.
     const AUTO: &str = "systemd-1 on /efi type autofs (rw,relatime,fd=54,pgrp=1,timeout=120)\n";
@@ -196,8 +200,8 @@ mod tests {
         let listed = mountlist::parse(listed.as_bytes()).unwrap();
         let names: Vec<&[u8]> = names.iter().map(|n| n.as_bytes()).collect();
         let all = places(&seen(&mounts, &Found::Absent), &listed).into_iter();
-        let all = all.filter(|(s, waits)| has_files(&names, s, *waits));
-        all.map(|(s, _)| format!("{} {} {}", s.device, s.own, s.at))
+        let all = all.filter(|s| copied(&names, s));
+        all.map(|s| format!("{} {} {}", s.device, s.own, s.at))
             .collect()
     }
 
@@ -246,6 +250,56 @@ mod tests {
             found(&both.replace("/boot/efi", "/srv/a"), &data, &FILES),
             none
         );
+    }
+
+    /// The table of mounts alone doesn't say that.
+    #[test]
+    fn what_is_no_second_copy_of_the_whole_esp_is_not_called_one() {
+        let both = [OWN, TWICE].concat();
+        // `-E /boot/efi`: the only copy.
+        assert!(found(&both, LISTED, &FILES[3..]).is_empty());
+        // A file more, or one less.
+        assert!(found(&both, LISTED, &[&FILES[..], &["efi/own"]].concat()).is_empty());
+        assert!(found(&both, LISTED, &FILES[..5]).is_empty());
+        // The ESP at /efi and its EFI/arch bound at /boot, as Arch's wiki has it.
+        let bound = both.replace("/boot/efi", "/boot");
+        let listed = LISTED
+            .replace("/boot/efi", "/efi")
+            .replace("/boot xfs", "/x xfs");
+        let mut names = vec![
+            "efi/EFI/arch/vmlinuz",
+            "efi/EFI/BOOT/BOOTX64.EFI",
+            "boot/vmlinuz",
+        ];
+        assert!(found(&bound, &listed, &names).is_empty());
+        // The whole of it bound there is a second copy.
+        names.pop();
+        names.extend(["boot/EFI/arch/vmlinuz", "boot/EFI/BOOT/BOOTX64.EFI"]);
+        assert_eq!(found(&bound, &listed, &names), ["/dev/vda2 /efi /boot"]);
+    }
+
+    /// Who deletes everything below /boot deletes the ESP at /boot/efi.
+    #[test]
+    fn the_advice_keeps_an_esp_that_is_below_the_copy() {
+        let text = |at: &str, own: &str| {
+            let device = "/dev/vda2".into();
+            let (at, own) = (at.into(), own.into());
+            Second { at, own, device }.text()
+        };
+        let one = text("/boot", "/boot/efi");
+        let end = "run `findmnt /boot`.  If that shows nothing and /boot/efi has the same files, \
+                   delete from /boot only what /boot/efi has too.  Keep /boot itself and \
+                   everything in /boot/efi: that is the partition itself.  If it shows something, \
+                   change nothing there";
+        assert!(one.ends_with(end), "{one}");
+        for (at, own) in [
+            ("/efi", "/boot/efi"),
+            ("/boot/efi", "/boot"),
+            ("/boot", "/efi"),
+        ] {
+            let want = format!("same files, delete the files in {at}, but keep the directory.  If");
+            assert!(text(at, own).contains(&want), "{at} {own}");
+        }
     }
 
     /// systemd takes it off again after two minutes, so the log can be too late.
@@ -330,5 +384,25 @@ mod tests {
         let other = &note(&v, "mounted_twice")[0];
         assert!(other.contains("/dev/vda2 at /snap/x.") && !other.contains("/efi"));
         assert_eq!(note(&v, "esp_twice").len(), 1);
+    }
+
+    /// A directory of the ESP, bound by fstab: `mount` has the ESP's device there.
+    #[test]
+    fn the_page_calls_a_bound_directory_of_the_esp_what_it_is() {
+        for (at, bound) in [("srv/k", "shimx64.efi"), ("efi", "ubuntu/shimx64.efi")] {
+            let mut f = ubuefi();
+            let on_esp = "boot/efi/EFI boot/efi/EFI/ubuntu boot/efi/EFI/ubuntu/shimx64.efi";
+            keep(&mut f, on_esp);
+            line(&mut f, &format!("/boot/efi/EFI /{at} none defaults,bind"));
+            mount(&mut f, &format!("/dev/vda1 /{at} vfat rw,relatime"));
+            testing::below(&mut f, at, 1);
+            if at == "efi" {
+                keep(&mut f, &format!("{at}/{bound}"));
+            }
+            let v = made(&f, &[]);
+            assert!(note(&v, "esp_twice").is_empty(), "{at}");
+            let other = note(&v, "mounted_twice");
+            assert!(other.len() == 1 && other[0].contains(at), "{other:?}");
+        }
     }
 }

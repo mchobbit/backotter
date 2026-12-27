@@ -124,10 +124,10 @@ def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None, dirty=Fa
     is one of SKIPS_OK's for its step; and "pinned" (pinned(); DIRTY: holt/ has uncommitted
     files).  LAST: the layer's newest valid PASS row, whose
     ignored and skipped tests this run's are compared with, in the note and in short in .say
-    (gate.run_one: the cell's reasons).  A cargo test that failed ran only some of the test
-    binaries: its lists are neither kept nor compared.  INFO's no_spec (holt-test.sh --no-spec):
-    the codes weren't compared with the protocol, so the row can't stand for the commit that
-    has them."""
+    (gate.run_one: the cell's reasons).  The lists of a cargo test
+    that failed are neither kept nor compared: a test binary that crashed gave only part of
+    its own.  INFO's no_spec (holt-test.sh --no-spec): the codes weren't compared with the
+    protocol, so the row can't stand for the commit that has them."""
     o = gate_judge.holt_outcome(steps, logs, diff, raw_tsv, info)
     found, wrong = {}, []
     for log, ok in SKIPS_OK.items():

@@ -209,6 +209,8 @@ class LayersJson(unittest.TestCase):
                     if p.startswith("?"):
                         continue
                     p = p[len("tree:"):] if p.startswith("tree:") else p
+                    if p.startswith("entry:"):      # (its key is there: test_every_cell_resolves_and_its_row_fits)
+                        p = p[len("entry:"):].partition("#")[0]
                     if keys.is_glob(p):
                         self.assertTrue(keys.expand_glob(p, names), f"{n}: {p} matches nothing")
                     else:
@@ -1828,7 +1830,7 @@ class HoltTestScript(unittest.TestCase):
         cargo = os.path.join(self.bin, "cargo")
         steps = dict(l.split(": ", 1) for l in r.stdout.splitlines() if ": " in l)
         self.assertEqual(steps["msrv"], f"{cargo} +1.85.1 check --locked --offline --lib --bins")
-        self.assertEqual(steps["cargo-test"], f"{cargo} +1.94.1 test --locked --offline -- --skip golden_")
+        self.assertEqual(steps["cargo-test"], f"{cargo} +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_")
         for n in ("golden-plans", "redact-raw", "redact-corpus"):
             self.assertTrue(steps[n].startswith(f"{cargo} +1.94.1 test --locked --offline --test "), steps[n])
         calls = read_file(self.log).splitlines()

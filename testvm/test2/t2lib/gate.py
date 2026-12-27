@@ -38,8 +38,8 @@ of the calling family starts), a slow one stop-starts.
                        checked nothing FAILs it, but for the few that may (gate_judge_holt.py), and
                        the note says how many were ignored or checked nothing and what is new since
                        the last PASS.  docs/design/holt-json.md, which holt's codes are compared
-                       with, is put beside the copy's holt/ as the copy's commit has it
-                       (put_committed)
+                       with, and what holt/tests/mondo_layouts.rs reads of mondo/ are put beside
+                       the copy's holt/ as the copy's commit has them (put_committed)
     gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
                        terminal tests that need no person (testvm/rescue/pty-test.py,
                        demo-test.py, app-test.py).  rescue/ is in no private copy: it is put
@@ -121,7 +121,7 @@ import sys
 import threading
 import time
 
-from . import AUDIT_LEDGER, DEFAULT_HOSTS, HOLT_SPEC, gate_hosts, host_class, parse_utc, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HOLT_SPEC, MONDO_READ, gate_hosts, host_class, parse_utc, utc_now
 from . import hosts as hosts_table
 from .hostjob import (  # noqa: F401 - host_job and its helpers, as gate.X too
     CMP_RUN, FETCH_SCRIPT, POLL_S, UNKNOWN_MAX, HostIO, JobFailure, _q, guards_of, host_job, host_lost, host_seen,
@@ -593,7 +593,8 @@ def run_holt(env, host, attempt):
                 if "h1-raw" in str(x)), None)
     tree, why = copy_tree(env, host)
     if not why:
-        why = put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1]
+        why = (put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1]
+               or put_committed(env, host, *MONDO_READ, tree=tree)[1])
     if why:
         return harness(why)
     # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet; the
@@ -626,7 +627,7 @@ def run_holt(env, host, attempt):
     return _finish(o, host, out, t, tag, res)
 
 
-COMMIT_MARK = "T2-COMMIT"   # in COPY/rescue and COPY/docs: the commit they are of (rescue-test.sh's info.txt names it)
+COMMIT_MARK = "T2-COMMIT"   # in COPY/rescue, COPY/docs and COPY/mondo: the commit they are of (rescue-test.sh's info.txt names it)
 PUT_COMMITTED = r'''
 set -e
 cd %(copy)s

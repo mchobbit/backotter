@@ -11,9 +11,10 @@
 #       BKO_HOLT_WARM_STATE).  A new host's first build is cold.
 #   testvm/holt-warm test TAG [--host H] [--repick] [-- CARGO_TEST_ARG...]
 #       rsync holt/ (without target/), testvm/test2/classes.json, holds.json
-#       (golden_plans leaves its held guests out; gone there when gone here)
-#       and docs/design/holt-json.md there (the files holt's tests read beside
-#       holt/), then cargo test --offline under that host's cmp-run.sh
+#       (golden_plans leaves its held guests out; gone there when gone here),
+#       docs/design/holt-json.md, stick/'s illumos and haiku checks.sh, and
+#       mondo/'s sources and layout fixtures there (the files holt's tests read
+#       beside holt/), then cargo test --offline under that host's cmp-run.sh
 #       --reserve 1 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
 #       (default 1.94.1, holt-bin's): testvm/holt-warm-host.sh test, whose
 #       header says how many CPUs it takes and which debug information it
@@ -145,7 +146,7 @@ send() {
     local h=$1 d=$ROOT/$2 rs
     # Stamped before the rsync (which keeps the Mac's mtimes) and the wait for
     # cmp-run.sh's room, so prune sees the tag in use from here on.
-    "${SSH[@]}" "$h" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design") && touch $(q "$d/.last-used")" || return 1
+    "${SSH[@]}" "$h" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design" "$d/src/stick" "$d/src/mondo/src" "$d/src/mondo/tests/fixtures/layout") && touch $(q "$d/.last-used")" || return 1
     # By content, and without the Mac's mtimes (no -t): cargo rebuilds when a
     # source is newer than its last build, so a file put back to older content
     # (a revert, a checkout, another worktree) with its older mtime kept would
@@ -156,6 +157,11 @@ send() {
         "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
             "$REPO/testvm/test2/" "$h:$d/src/testvm/test2/" &&
         "${rs[@]}" "$REPO/docs/design/holt-json.md" "$h:$d/src/docs/design/" &&
+        "${rs[@]}" --delete --include=/illumos --include=/haiku --include='/*/checks.sh' --exclude='*' \
+            "$REPO/stick/" "$h:$d/src/stick/" &&
+        "${rs[@]}" --delete "$REPO/mondo/src/" "$h:$d/src/mondo/src/" &&
+        "${rs[@]}" --delete --include='/*.json' --include='/*.plan' --exclude='*' \
+            "$REPO/mondo/tests/fixtures/layout/" "$h:$d/src/mondo/tests/fixtures/layout/" &&
         "${rs[@]}" "$HERE/holt-warm-host.sh" "$h:$d/.holt-warm-host.sh"
 }
 

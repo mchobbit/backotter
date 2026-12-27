@@ -7,7 +7,8 @@ source's generation (guest), and BackShot2's own scripts (harness), so an
 unchanged case at an unchanged key needn't run again (done() says).
 Verdicts map onto the ledger's: PASS, FAIL and HARNESS as they are; INVALID
 (the generator's fault) and UNSUPPORTED (a flag the build hasn't got) are
-HARNESS rows with extra.bs2 saying which, never a FAIL.
+HARNESS rows with extra.bs2 saying which, never a FAIL.  A tier 0 PASS of the
+plan and its invariants alone (no source tools there) has extra.dry_runs false.
 
 A row's word is the bs2 word whose run made it: the writer's WORD, else
 BS2_WORD in the environment (bs2 sets it to the word it runs and passes it on
@@ -34,6 +35,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTVM = os.path.dirname(os.path.dirname(HERE))
+COPY = os.path.basename(os.path.dirname(TESTVM))   # the rows' copy: the directory this runs from (bs2's BS2_WT)
 sys.path.insert(0, os.path.join(TESTVM, "test2"))
 
 # What a case's verdict depends on, as globs under testvm/: bs2lib (tier 0, the families, the
@@ -96,7 +98,7 @@ def inputs(source, gen, bins):
     return {"bin": dict(bins), "guest": guest, "harness": harness()}
 
 
-def rows(run, source, gen, results, tier, wall, bins, word=None):
+def rows(run, source, gen, results, tier, wall, bins, word=None, attempt=1):
     from t2lib import ledger, utc_now
     from bs2lib import case as C
     word = word_of(word)
@@ -107,12 +109,14 @@ def rows(run, source, gen, results, tier, wall, bins, word=None):
         v, extra = verdict, {}
         if verdict in ("INVALID", "UNSUPPORTED"):
             v, extra = "HARNESS", {"bs2": verdict}
+        elif v == "PASS" and tier == 0 and any("no dry runs" in str(x) for x in why):   # (tier0.judge_one's words)
+            extra = {"dry_runs": False}
         cls = {"PASS": "pass", "FAIL": "fail", "HARNESS": "harness"}[v]
         h = C.case_hash(case)
         out.append(ledger.complete({
             "origin": f"bs2:{run}:{name}:t{tier}", "family": "bs2", "cell": cell(source, h, tier), "kind": "run",
-            "run": run, "word": word, "rule": "bs2", "attempt": 1, "inputs": inp, "valid": True, "verdict": v,
-            "class": cls, "commit": None, "committed": False, "copy": "bs2-wt", "start": utc_now(),
+            "run": run, "word": word, "rule": "bs2", "attempt": attempt, "inputs": inp, "valid": True, "verdict": v,
+            "class": cls, "commit": None, "committed": False, "copy": COPY, "start": utc_now(),
             "fails": [str(x)[:200] for x in why[:5]] if v != "PASS" else [], "wall_s": per,
             "extra": dict(extra, case=name, tier=tier)}))
     return out
@@ -135,7 +139,7 @@ def recording(word=None):
                    f"set {LEDGER_ENV}=1 to record them (word {DEFAULT_WORD})")
 
 
-def write_rows(run, source, gen, results, tier, wall, bins, word=None):
+def write_rows(run, source, gen, results, tier, wall, bins, word=None, attempt=1):
     """Appends the rows when recording() says so (else a note on stderr, once a process);
     best effort (a ledger problem is noted, never fatal)."""
     ok, why = recording(word)
@@ -147,7 +151,7 @@ def write_rows(run, source, gen, results, tier, wall, bins, word=None):
         return
     try:
         from t2lib import ledger, host_ledger_file as ledger_path
-        rs = rows(run, source, gen, results, tier, wall, bins, word)
+        rs = rows(run, source, gen, results, tier, wall, bins, word, attempt)
         bad = [e for r in rs for e in ledger.validate(r)]
         if bad:
             print(f"bs2: ledger rows not written: {bad[:3]}", file=sys.stderr)

@@ -57,11 +57,11 @@ all five. Peaks are HoltTest1's RAM-disk peaks.
 | GF2 | nothing | the corpus rows and the re-dumps (below) |
 | GF3 | bs1-qemu rehearsals PASS: `gentoo` and `ubuntu26-uefi` with `--detach --ssh-drop`, `fedora44-uefi` with `--detach` and the subvolume check | nothing; that a missing subvolume fails verify is covered by a unit test only |
 | GF4 | `gentoo-btrfs` on cage and copland: HoltTest1 PASS on both (6.1 GiB); `vm-update --try` ok on copland; bs1-qemu `--detach` with the subvolume check PASS on cage (3 subvolumes, the same); SticTest1 on both: 33 PASS, 4 LIMIT, 1 FAIL | the FAIL is a known limit since 2026-12-27; publish, corpus dump, GuestTest2 |
-| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB) | HoltTest1 again, with the judge rule of 2026-12-27; K-gentoo; publish, corpus dump, GuestTest2 |
-| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | the merge of that branch (approved 2026-12-27); publish, corpus dump, GuestTest2 |
+| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB). HoltTest1 of 2026-12-27, with the judge rule and `main`'s bko-holt: PASS on both | K-gentoo; publish, corpus dump, GuestTest2 |
+| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | that branch is in `main` since 2026-12-27; publish, corpus dump, GuestTest2 |
 | GF6b | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS | nothing |
 | GF7 | `gentoo-ugrd` on cage and copland: HoltTest1 PASS (4.9 GiB) and `--try` ok on both. ugrd's own validation passes in the rescue chroot, which answers GF7's *check* | publish, corpus dump, GuestTest2 |
-| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | the merge of that branch (approved 2026-12-27); K-gentoo; publish, corpus dump, GuestTest2 |
+| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | that branch is in `main` since 2026-12-27; K-gentoo; publish, corpus dump, GuestTest2 |
 
 Open, and why:
 
@@ -85,12 +85,13 @@ Open, and why:
     and only where the rest of `boot.gentoo.bls` is the same. A missing size
     still fails, and so does one under three quarters of the source's. On the
     dumps of 2026-12-26 from czerny and clementi, the judge now finds 0
-    differences. HoltTest1 itself hasn't run with the rule yet: that is next.
-  - `gentoo-luks`: `fix/dmcrypt-key-slot` is approved, and is being merged
-    into `main`. On copland the two key slots' costs, 10 and 9, came back as
+    differences. HoltTest1 with the rule and the merged bko-holt passes on both
+    hosts (runs gfm-a and gfm-b, 2026-12-27).
+  - `gentoo-luks`: `fix/dmcrypt-key-slot` is approved, and merged into
+    `main`. On copland the two key slots' costs, 10 and 9, came back as
     9 and 10. On cage both cost 9, which hides the fault.
-  - `gentoo-uki`: `fix/gentoo-uki-initrd` is approved, and is being merged
-    into `main`.
+  - `gentoo-uki`: `fix/gentoo-uki-initrd` is approved, and merged into
+    `main`.
 - **Publishing the five guests.** The main machine's: a second controller
   publishes nothing. The builds are in
   `/bkoscratch/gentoofin-wt/GUEST/vms/GUEST` on the hosts named above.
@@ -386,9 +387,8 @@ its rehearsal. GF5 comes next, and GF8 needs GF5's kernel list and guest
 build. GF6a and GF7 are independent of GF5; GF6b needs GF6a's guest and
 GF3. GF9 needs GF3, GF10 comes after the guests, and GF11
 comes last. GF1-GF8's code is on `main` and pushed (2026-12-26). What is
-left goes in this order: the user's four decisions, the two fix branches'
-merges, the publish, the corpus dumps, then GuestTest2 ("Status
-2026-12-26").
+left goes in this order: the publish, the corpus dumps, then GuestTest2
+("Status 2026-12-26").
 
 ## Costs (est.)
 

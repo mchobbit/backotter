@@ -883,309 +883,413 @@ pub(crate) mod tests {
         )
     }
 
+    /// Every key, every kind of left-out entry, and no default, as
+    /// `to_json` writes them.
     fn full() -> String {
-        format!(
-            r#"{{"format": "bko-backup-config", "schema": 1,
-                "target": {{"kind": "rest", "url": "rest:https://m@backup.lan:8000/0f1e2d3c"}},
-                "repository_id": "{REPO_ID}", "disks": ["S1", "QM00001"],
-                "left_out": [{{"uuid": "ABCD-1234", "path": "/srv"}}, {{"dataset": "tank/scratch"}},
-                             {{"partuuid": "bc000001-03"}}, {{"partuuid": "bc000001-05", "holds": "ext4 e-1"}},
-                             {{"dataset": "tank", "guid": "77"}}],
-                "asked_all": true,
-                "excludes": ["/var/tmp/big", "/home/m/.cache"],
-                "hooks": [{{"name": "pg", "pre": ["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"],
-                            "covers": ["postgresql.service"], "on_fail": "warn"}},
-                          {{"name": "lock", "pre": ["sh", "-c", "touch /run/x"], "post": ["rm", "/run/x"],
-                            "timeout_s": 60}}],
-                "keyboard_at_setup": {{"layout": "de", "variant": "nodeadkeys"}},
-                "password_hint": "the blue notebook",
-                "recovery_key": true,
-                "keep": {{"daily": 3, "weekly": 2, "monthly": 1, "prune_days": 30}},
-                "room": {{"thin_start_pct": 60, "thin_stop_pct": 80, "btrfs_free_pct": 15,
-                          "zfs_free_pct": 12, "quota_left_pct": 20}}}}"#
-        )
+        // autorewritten
+        let text = r#"{
+  "format": "bko-backup-config",
+  "schema": 1,
+  "target": {
+    "kind": "rest",
+    "url": "rest:https://m@backup.lan:8000/0f1e2d3c"
+  },
+  "repository_id": "REPO_ID",
+  "disks": ["S1", "QM00001"],
+  "left_out": [
+    {
+      "uuid": "ABCD-1234",
+      "path": "/srv"
+    },
+    {
+      "dataset": "tank/scratch"
+    },
+    {
+      "partuuid": "bc000001-03"
+    },
+    {
+      "partuuid": "bc000001-05",
+      "holds": "ext4 e-1"
+    },
+    {
+      "dataset": "tank",
+      "guid": "77"
     }
+  ],
+  "asked_all": true,
+  "excludes": ["/var/tmp/big", "/home/m/.cache"],
+  "hooks": [
+    {
+      "name": "pg",
+      "pre": ["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"],
+      "covers": ["postgresql.service"],
+      "timeout_s": 3600,
+      "on_fail": "warn"
+    },
+    {
+      "name": "lock",
+      "pre": ["sh", "-c", "touch /run/x"],
+      "post": ["rm", "/run/x"],
+      "covers": [],
+      "timeout_s": 60,
+      "on_fail": "fail"
+    }
+  ],
+  "keyboard_at_setup": {
+    "layout": "de",
+    "variant": "nodeadkeys"
+  },
+  "password_hint": "the blue notebook",
+  "recovery_key": true,
+  "keep": {
+    "daily": 3,
+    "weekly": 2,
+    "monthly": 1,
+    "prune_days": 30
+  },
+  "room": {
+    "thin_start_pct": 60,
+    "thin_stop_pct": 80,
+    "btrfs_free_pct": 15,
+    "zfs_free_pct": 12,
+    "quota_left_pct": 20
+  }
+}
+"#;
+        text.replace("REPO_ID", REPO_ID)
+    }
+
+    fn full_config() -> Config {
+        // autorewritten
+        let left_out = |id, path: Option<&str>| LeftOut {
+            id,
+            path: path.map(Into::into),
+        };
+        Config {
+            target: Target::Rest {
+                url: "rest:https://m@backup.lan:8000/0f1e2d3c".into(),
+            },
+            repository_id: REPO_ID.into(),
+            disks: words(&["S1", "QM00001"]),
+            left_out: vec![
+                left_out(LeftOutId::Uuid("ABCD-1234".into()), Some("/srv")),
+                left_out(LeftOutId::Dataset("tank/scratch".into()), None),
+                left_out(LeftOutId::Partuuid("bc000001-03".into()), None),
+                left_out(
+                    LeftOutId::Held {
+                        partuuid: "bc000001-05".into(),
+                        holds: "ext4 e-1".into(),
+                    },
+                    None,
+                ),
+                left_out(
+                    LeftOutId::Pool {
+                        name: "tank".into(),
+                        guid: "77".into(),
+                    },
+                    None,
+                ),
+            ],
+            asked_all: true,
+            excludes: words(&["/var/tmp/big", "/home/m/.cache"]),
+            hooks: vec![
+                Hook {
+                    name: "pg".into(),
+                    pre: Some(words(&["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"])),
+                    post: None,
+                    covers: words(&["postgresql.service"]),
+                    timeout_s: 3600,
+                    on_fail: OnFail::Warn,
+                },
+                Hook {
+                    name: "lock".into(),
+                    pre: Some(words(&["sh", "-c", "touch /run/x"])),
+                    post: Some(words(&["rm", "/run/x"])),
+                    covers: Vec::new(),
+                    timeout_s: 60,
+                    on_fail: OnFail::Fail,
+                },
+            ],
+            keyboard_at_setup: Some(Keyboard::Xkb {
+                layout: "de".into(),
+                variant: "nodeadkeys".into(),
+            }),
+            password_hint: Some("the blue notebook".into()),
+            recovery_key: true,
+            keep: Keep {
+                daily: 3,
+                weekly: 2,
+                monthly: 1,
+                prune_days: 30,
+            },
+            room: Room {
+                thin_start_pct: 60,
+                thin_stop_pct: 80,
+                btrfs_free_pct: 15,
+                zfs_free_pct: 12,
+                quota_left_pct: 20,
+            },
+        }
+    }
+
+    fn words(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    fn json(text: &str) -> Value {
+        bko_holt::json::parse(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    /// `minimal`, with KEYS (`"disks": [], "keep": 1`) added, or in the
+    /// place of its own.
+    fn read_with(keys: &str) -> Result<Config, String> {
+        let mut config = json(&minimal());
+        for (key, v) in json(&format!("{{{keys}}}")).as_object().unwrap() {
+            config.put(key, v.clone());
+        }
+        Config::from_json(&config)
+    }
+
+    /// TABLE's lines, `INPUT => ERROR`: READ refuses each input with just
+    /// that error.
+    fn refused<T: std::fmt::Debug>(read: impl Fn(&str) -> Result<T, String>, table: &str) {
+        for (input, error) in lines(table) {
+            assert_eq!(read(input).expect_err(input), error, "{input}");
+        }
+    }
+
+    fn lines(table: &str) -> impl Iterator<Item = (&str, &str)> {
+        let lines = table.lines().map(str::trim).filter(|l| !l.is_empty());
+        lines.map(|l| {
+            l.split_once(" => ")
+                .unwrap_or_else(|| panic!("no => in {l}"))
+        })
+    }
+
+    /// Of several mistakes, the one read first is the one said.  TABLE's
+    /// lines, `WRONG | RIGHT => ERROR`, are in the order READ reads: it gets
+    /// an object with all of them wrong, then with the first one right, and
+    /// so on.  The object's own order is the opposite, and must not matter.
+    fn first_mistake_wins<T: std::fmt::Debug>(
+        read: impl Fn(&Value) -> Result<T, String>,
+        table: &str,
+    ) {
+        // autorewritten
+        let steps: Vec<(&str, &str, &str)> = lines(table)
+            .map(|(keys, error)| {
+                let (wrong, right) = keys.split_once(" |").unwrap();
+                (wrong, right.trim(), error)
+            })
+            .collect();
+        for (i, (_, _, error)) in steps.iter().enumerate() {
+            let (done, to_come) = steps.split_at(i);
+            let wrong = to_come.iter().rev().map(|step| step.0);
+            let right = done.iter().rev().map(|step| step.1);
+            let keys: Vec<&str> = wrong.chain(right).filter(|k| !k.is_empty()).collect();
+            let text = format!("{{{}}}", keys.join(", "));
+            assert_eq!(read(&json(&text)).expect_err(&text), *error, "{text}");
+        }
+    }
+
+    // --- The whole config -----------------------------------------------------
 
     #[test]
     fn minimal_takes_the_defaults() {
+        // autorewritten
         let c = Config::parse(&minimal()).unwrap();
-        assert_eq!(c.keep, Keep::default());
-        assert_eq!(c.room, Room::default());
-        assert_eq!((c.keep.daily, c.keep.weekly, c.keep.monthly), (7, 5, 12));
-        assert_eq!((c.room.thin_start_pct, c.room.thin_stop_pct), (70, 90));
-        assert!(c.hooks.is_empty() && c.excludes.is_empty() && c.left_out.is_empty());
-        assert_eq!(c.keyboard_at_setup, None);
-        assert_eq!(c.password_hint, None);
-    }
-
-    #[test]
-    fn full_reads_and_round_trips() {
-        let c = Config::parse(&full()).unwrap();
-        assert_eq!(
-            c.target,
-            Target::Rest {
-                url: "rest:https://m@backup.lan:8000/0f1e2d3c".into()
-            }
-        );
-        assert_eq!(c.left_out[1].id, LeftOutId::Dataset("tank/scratch".into()));
-        assert_eq!(c.left_out[0].path.as_deref(), Some("/srv"));
-        assert_eq!(c.left_out[2].id, LeftOutId::Partuuid("bc000001-03".into()));
-        let holds =
-            |l: &LeftOut| matches!(&l.id, LeftOutId::Held { holds, .. } if holds == "ext4 e-1");
-        assert!(holds(&c.left_out[3]), "{:?}", c.left_out[3]);
-        let guid = |l: &LeftOut| matches!(&l.id, LeftOutId::Pool { guid, .. } if guid == "77");
-        assert!(guid(&c.left_out[4]), "{:?}", c.left_out[4]);
-        assert_eq!(c.hooks[0].timeout_s, HOOK_TIMEOUT_DEFAULT);
-        assert_eq!(c.hooks[0].on_fail, OnFail::Warn);
-        assert_eq!(c.hooks[0].post, None);
-        assert_eq!(c.hooks[1].on_fail, OnFail::Fail);
-        assert_eq!(
-            c.keyboard_at_setup,
-            Some(Keyboard::Xkb {
-                layout: "de".into(),
-                variant: "nodeadkeys".into()
-            })
-        );
-        assert_eq!(c.keep.prune_days, 30);
-        assert_eq!(c.room.quota_left_pct, 20);
-        assert!(c.recovery_key && c.asked_all);
-        let m = Config::parse(&minimal()).unwrap();
-        assert!(!m.recovery_key && !m.asked_all);
-        let again = Config::parse(&c.to_json().pretty()).unwrap();
-        assert_eq!(again, c);
-        let m = Config::parse(&minimal()).unwrap();
-        assert_eq!(Config::parse(&m.to_json().pretty()).unwrap(), m);
-    }
-
-    #[test]
-    fn ssh_keyboard() {
-        let t = minimal().replace(r#""disks""#, r#""keyboard_at_setup": "ssh", "disks""#);
-        assert_eq!(
-            Config::parse(&t).unwrap().keyboard_at_setup,
-            Some(Keyboard::Ssh)
-        );
-        let t = minimal().replace(
-            r#""disks""#,
-            r#""keyboard_at_setup": {"layout": "us", "variant": ""}, "disks""#,
-        );
-        assert_eq!(
-            Config::parse(&t).unwrap().keyboard_at_setup,
-            Some(Keyboard::Xkb {
-                layout: "us".into(),
-                variant: String::new()
-            })
-        );
-    }
-
-    // A table of cases, one per line.
-    #[allow(clippy::too_many_lines)]
-    #[test]
-    fn refusals() {
-        let m = minimal();
-        let with = |extra: &str| m.replace(r#""disks""#, &format!("{extra}, \"disks\""));
-        let cases: Vec<(String, &str)> = vec![
-            ("[]".into(), "not an object"),
-            ("{".into(), "not JSON"),
-            (m.replace("bko-backup-config", "bko-store"), "format"),
-            (m.replace(r#""schema": 1"#, r#""schema": 2"#), "schema 2"),
-            (with(r#""colour": "blue""#), "unknown key \"colour\""),
-            (m.replace(REPO_ID, "abc"), "64 lowercase hex"),
-            (
-                m.replace(REPO_ID, &REPO_ID.to_uppercase()),
-                "64 lowercase hex",
-            ),
-            (m.replace(r#"["S4EWNX0R123456"]"#, "[]"), "no disk recorded"),
-            (m.replace(r#"["S4EWNX0R123456"]"#, r#"["a", "a"]"#), "twice"),
-            (
-                m.replace(r#""kind": "local""#, r#""kind": "sftp""#),
-                "local or rest",
-            ),
-            (
-                m.replace("1b2c3d4e-0000-4000-8000-000000000001", "/dev/sdb1"),
-                "file system UUID",
-            ),
-            (
-                m.replace(
-                    r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
-                    r#"{"kind": "rest", "url": "rest:https://m:hunter2@h/r"}"#,
-                ),
-                "a password in it",
-            ),
-            (
-                m.replace(
-                    r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
-                    r#"{"kind": "rest", "url": "rest:https://h/"}"#,
-                ),
-                "no path",
-            ),
-            (
-                m.replace(
-                    r#"{"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
-                    r#"{"kind": "rest", "url": "https://h/r"}"#,
-                ),
-                "no rest:http",
-            ),
-            (
-                with(r#""left_out": [{"uuid": "a", "dataset": "b"}]"#),
-                "one of them",
-            ),
-            (
-                with(r#""left_out": [{"uuid": "a", "partuuid": "b"}]"#),
-                "one of them",
-            ),
-            (with(r#""left_out": [{"path": "/srv"}]"#), "one of them"),
-            (
-                with(r#""left_out": [{"uuid": "a", "holds": "ext4"}]"#),
-                "holds without partuuid",
-            ),
-            (
-                with(r#""left_out": [{"partuuid": "a", "guid": "7"}]"#),
-                "guid without dataset",
-            ),
-            (with(r#""excludes": ["var/tmp"]"#), "plain form"),
-            (with(r#""excludes": ["/"]"#), "plain form"),
-            (with(r#""excludes": ["/var/../etc"]"#), "plain form"),
-            (with(r#""excludes": ["/var/tmp/"]"#), "plain form"),
-            (with(r#""excludes": ["/a", "/a"]"#), "twice"),
-            (with(r#""hooks": [{"name": "x"}]"#), "neither pre nor post"),
-            (
-                with(r#""hooks": [{"name": "x", "pre": []}]"#),
-                "empty command",
-            ),
-            (
-                with(r#""hooks": [{"name": "a b", "pre": ["true"]}]"#),
-                "[A-Za-z0-9._-]",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["true"], "on_fail": "ignore"}]"#),
-                "fail or warn",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["true"], "timeout_s": 0}]"#),
-                "isn't in",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["true"], "shell": true}]"#),
-                "unknown key",
-            ),
-            (
-                with(
-                    r#""hooks": [{"name": "x", "pre": ["true"]}, {"name": "x", "post": ["true"]}]"#,
-                ),
-                "twice",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["bin/dump"]}]"#),
-                "an absolute path, or a bare name",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "post": ["./undo"]}]"#),
-                "hooks[0].post[0]",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["true"], "covers": ["pg sql"]}]"#),
-                "a unit's name",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["true"], "covers": ["-x"]}]"#),
-                "a unit's name",
-            ),
-            (
-                with(r#""hooks": [{"name": "x", "pre": ["true"], "covers": ["a", "a"]}]"#),
-                "twice",
-            ),
-            (with(r#""keyboard_at_setup": "console""#), "\"ssh\" or"),
-            (
-                with(r#""keyboard_at_setup": {"layout": "de latin1"}"#),
-                "XKB names",
-            ),
-            (
-                with(r#""password_hint": "two\nlines""#),
-                "control character",
-            ),
-            (
-                with(&format!(
-                    r#""password_hint": "{}""#,
-                    "x".repeat(HINT_MAX + 1)
-                )),
-                "over 1024",
-            ),
-            (with(r#""recovery_key": "yes""#), "not true or false"),
-            (with(r#""asked_all": 1"#), "asked_all: not true or false"),
-            (with(r#""keep": {"daily": 7}"#), "no keep.weekly"),
-            (
-                with(r#""keep": {"daily": -1, "weekly": 1, "monthly": 1, "prune_days": 7}"#),
-                "whole number",
-            ),
-            (
-                with(
-                    r#""room": {"thin_start_pct": 90, "thin_stop_pct": 70, "btrfs_free_pct": 10, "zfs_free_pct": 10, "quota_left_pct": 10}"#,
-                ),
-                "below thin_stop_pct",
-            ),
-            (
-                with(
-                    r#""room": {"thin_start_pct": 70, "thin_stop_pct": 100, "btrfs_free_pct": 10, "zfs_free_pct": 10, "quota_left_pct": 10}"#,
-                ),
-                "isn't in 1..=99",
-            ),
-        ];
-        for (text, why) in cases {
-            let e = Config::parse(&text).expect_err(&text);
-            assert!(e.contains(why), "{e} (wanted {why}) for {text}");
-        }
-    }
-
-    /// What setup takes is what step 9 can give rustic-bko.
-    #[test]
-    fn excludes_a_backup_can_name() {
-        use std::path::Path;
-        // As a run gives it: the glob, and the tag `excluded:E`.
-        let given = |e: &str| {
-            let (globs, tags) =
-                crate::run::excludes(&[e.to_string()], Path::new("/c"), Path::new("/none"), &[]);
-            crate::rustic::Backup {
-                tree: "/t".into(),
-                host: "h".into(),
-                tags,
-                globs,
-                add_files: Vec::new(),
-            }
-            .args()
-            .is_ok()
+        let want = Config {
+            target: Target::Local {
+                uuid: "1b2c3d4e-0000-4000-8000-000000000001".into(),
+            },
+            repository_id: REPO_ID.into(),
+            disks: words(&["S4EWNX0R123456"]),
+            left_out: Vec::new(),
+            asked_all: false,
+            excludes: Vec::new(),
+            hooks: Vec::new(),
+            keyboard_at_setup: None,
+            password_hint: None,
+            recovery_key: false,
+            keep: Keep {
+                daily: 7,
+                weekly: 5,
+                monthly: 12,
+                prune_days: 7,
+            },
+            room: Room {
+                thin_start_pct: 70,
+                thin_stop_pct: 90,
+                btrfs_free_pct: 10,
+                zfs_free_pct: 10,
+                quota_left_pct: 10,
+            },
         };
-        for (e, why) in [
-            ("/srv/Smith, John", "has a comma in it"),
-            ("/a,b/c", "has a comma in it"),
-            ("/srv/x\u{1b}[D", "a control character in"),
-            ("/srv/a\tb", "a control character in"),
-            ("/srv/\u{85}", "a control character in"),
-            ("/srv/", "plain form"),
-            ("srv", "plain form"),
-            ("/", "plain form"),
-        ] {
-            let r = exclude_ok(e).expect_err(e);
-            assert!(r.contains(why) && !r.contains(char::is_control), "{r}");
-            assert!(!given(e), "{e:?}");
+        assert_eq!(c, want);
+        assert_eq!((c.keep, c.room), (Keep::default(), Room::default()));
+        assert_eq!(
+            read_with(r#""left_out": [], "excludes": [], "hooks": []"#),
+            Ok(c)
+        );
+    }
+
+    #[test]
+    fn full_reads_and_writes_byte_for_byte() {
+        assert_eq!(Config::parse(&full()).unwrap(), full_config());
+        assert_eq!(full_config().to_json().pretty(), full());
+    }
+
+    /// Defaults are written out too, and what isn't known is left out.
+    #[test]
+    fn minimal_writes_its_defaults() {
+        // autorewritten
+        let c = Config::parse(&minimal()).unwrap();
+        let written = c.to_json();
+        assert_eq!(
+            written.compact(),
+            format!(
+                r#"{{"format":"bko-backup-config","schema":1,"target":{{"kind":"local","uuid":"1b2c3d4e-0000-4000-8000-000000000001"}},"repository_id":"{REPO_ID}","disks":["S4EWNX0R123456"],"left_out":[],"asked_all":false,"excludes":[],"hooks":[],"recovery_key":false,"keep":{{"daily":7,"weekly":5,"monthly":12,"prune_days":7}},"room":{{"thin_start_pct":70,"thin_stop_pct":90,"btrfs_free_pct":10,"zfs_free_pct":10,"quota_left_pct":10}}}}"#
+            )
+        );
+        assert_eq!(Config::parse(&written.pretty()), Ok(c));
+    }
+
+    #[test]
+    fn first_mistake_in_a_config_wins() {
+        // autorewritten
+        first_mistake_wins(
+            Config::from_json,
+            &r#"
+            "colour": 1 | => config: unknown key "colour"
+            "format": "x" | "format": "bko-backup-config" => format isn't "bko-backup-config"
+            "schema": 0 | "schema": 1 => schema 0: this bko-backup reads schema 1
+            "target": 3 | "target": {"kind": "local", "uuid": "ABCD-1234"} => no target.kind
+            "repository_id": 1 | "repository_id": "REPO_ID" => repository_id: not a string
+            "disks": 1 | "disks": ["a"] => disks: not a list
+            "left_out": 1 | => left_out: not a list
+            "excludes": 1 | => excludes: not a list
+            "hooks": 1 | => hooks: not a list
+            "keyboard_at_setup": 1 | => keyboard_at_setup: "ssh" or {"layout", "variant"}
+            "password_hint": 1 | => password_hint: not a string
+            "asked_all": 1 | => asked_all: not true or false
+            "recovery_key": 1 | => recovery_key: not true or false
+            "keep": 1 | => keep: not an object
+            "room": 1 | => room: not an object
+            "#
+            .replace("REPO_ID", REPO_ID),
+        );
+    }
+
+    #[test]
+    fn a_config_is_refused_with_the_reason() {
+        // autorewritten
+        let e = Config::parse("{").unwrap_err();
+        let why = bko_holt::json::parse("{").unwrap_err();
+        assert_eq!(e, format!("not JSON: {why}"));
+        refused(
+            Config::parse,
+            r#"
+            [] => config: not an object
+            null => config: not an object
+            {"format": 1, "b": 1, "a": 1} => config: unknown key "b"
+            {} => format isn't "bko-backup-config"
+            {"format": "bko-backup-config"} => no schema
+            {"format": "bko-backup-config", "schema": 1} => no target
+            "#,
+        );
+        for key in ["repository_id", "disks"] {
+            let without = minimal().replace(key, "room");
+            assert_eq!(Config::parse(&without).unwrap_err(), format!("no {key}"));
         }
-        for e in [
-            "/srv/Smith John",
-            "/srv/a ",
-            "/srv/-x",
-            "/srv/Gr\u{f6}\u{df}e",
-            "/srv/[a]*{b}!\\?",
-            "/srv/a=b:c;d'\"",
+        // null is a value, not a key left out.
+        refused(
+            read_with,
+            r#"
+            "format": "bko-store" => format isn't "bko-backup-config"
+            "schema": "1" => no schema
+            "schema": 1.0 => no schema
+            "schema": 2 => schema 2: this bko-backup reads schema 1
+            "repository_id": "abc" => repository_id "abc": 64 lowercase hex digits
+            "disks": [] => disks: no disk recorded
+            "disks": ["a", 1, ""] => disks[1]: not a string
+            "disks": ["a", "a", ""] => disks[2]: empty
+            "disks": ["c", "a", "b", "b", "a"] => disks: "b" twice
+            "left_out": null => left_out: not a list
+            "excludes": null => excludes: not a list
+            "excludes": ["x", "/a\tb"] => excludes[1]: a control character in "/a\tb"
+            "excludes": ["/a", "/a", "x"] => excludes: "x" isn't an absolute folder in plain form (not /)
+            "excludes": ["/a", "/a"] => excludes: "/a" twice
+            "hooks": null => hooks: not a list
+            "hooks": [{"name": "x", "pre": ["a"]}, {"name": "x"}] => hooks[1]: neither pre nor post
+            "hooks": [{"name": "x", "pre": ["a"]}, {"name": "x", "post": ["a"]}] => hooks' names: "x" twice
+            "password_hint": null => password_hint: not a string
+            "password_hint": "" => password_hint: empty
+            "password_hint": "two\nlines" => password_hint: a control character in "two\nlines"
+            "asked_all": null => asked_all: not true or false
+            "recovery_key": "yes" => recovery_key: not true or false
+            "keep": null => keep: not an object
+            "keep": {"days": 1} => keep: unknown key "days"
+            "room": null => room: not an object
+            "room": {"pct": 1} => room: unknown key "pct"
+            "#,
+        );
+        for id in [
+            &REPO_ID[1..],
+            &format!("{REPO_ID}0"),
+            &REPO_ID.to_uppercase(),
+            &REPO_ID.replace('f', "g"),
         ] {
-            assert_eq!(exclude_ok(e), Ok(()), "{e:?}");
-            assert!(given(e), "{e:?}");
+            assert_eq!(
+                read_with(&format!(r#""repository_id": "{id}""#)).unwrap_err(),
+                format!("repository_id {id:?}: 64 lowercase hex digits")
+            );
         }
-        // config.json's from a setup that took a comma is still read.
-        let t = minimal().replace(r#""disks""#, r#""excludes": ["/srv/Smith, John"], "disks""#);
-        assert_eq!(Config::parse(&t).unwrap().excludes, ["/srv/Smith, John"]);
+    }
+
+    /// The first of a key given twice counts, and the second isn't looked at.
+    #[test]
+    fn a_key_twice() {
+        let twice = r#""asked_all": true, "schema": 2, "asked_all": 7, "disks""#;
+        let c = Config::parse(&minimal().replace(r#""disks""#, twice)).unwrap();
+        assert!(c.asked_all);
+    }
+
+    // --- The target -------------------------------------------------------------
+
+    #[test]
+    fn targets() {
+        // autorewritten
+        let read = |target: &str| read_with(&format!(r#""target": {target}"#)).map(|c| c.target);
+        let local = |uuid: &str| read(&format!(r#"{{"kind": "local", "uuid": "{uuid}"}}"#));
+        let longest = "1b2c3d4e-0000-4000-8000-00000000000F";
+        for uuid in ["ABCD", "1234-abcd", "----", longest] {
+            assert_eq!(local(uuid), Ok(Target::Local { uuid: uuid.into() }));
+        }
+        for uuid in ["abc", "/dev/sdb1", "ABCG", &format!("{longest}0")] {
+            let e = format!("target.uuid {uuid:?}: not a file system UUID");
+            assert_eq!(local(uuid), Err(e));
+        }
+        // The kind is asked for first, then that kind's keys.
+        refused(
+            read,
+            r#"
+            "rest" => no target.kind
+            {"x": 1} => no target.kind
+            {"kind": 1} => target.kind: not a string
+            {"x": 1, "kind": "sftp"} => target.kind "sftp": local or rest
+            {"kind": "local", "url": "x"} => target: unknown key "url"
+            {"kind": "rest", "uuid": "x"} => target: unknown key "uuid"
+            {"kind": "local"} => no target.uuid
+            {"kind": "rest"} => no target.url
+            {"kind": "rest", "url": "https://h/r"} => target.url: no rest:http:// or rest:https:// address
+            {"kind": "rest", "url": "rest:https://m:hunter2@h/r"} => target.url: a password in it: give the URL with the login's name only (setup asks for its password, kept in the 0600 file rest-url)
+            {"kind": "rest", "url": "rest:https://h/"} => target.url: no path: the URL names the machine's own repository
+            "#,
+        );
     }
 
     #[test]
     fn rest_urls() {
+        // autorewritten
         for ok in [
             "rest:http://h/r",
             "rest:https://h:8000/a/b",
@@ -1193,9 +1297,26 @@ pub(crate) mod tests {
         ] {
             assert_eq!(rest_url_ok(ok, false), Ok(()), "{ok}");
         }
-        assert!(rest_url_ok("rest:https://u:p%40ss@h/r", true).is_ok());
-        let e = rest_url_ok("rest:https://u:secret@h/r", false).unwrap_err();
-        assert!(!e.contains("secret"), "{e}");
+        for ok in [
+            "rest:https://h/r",
+            "rest:https://u:p%40ss@h/r",
+            "rest:http://u:p%2Fs%3fs!$&'()*+,;=~@nas:8000/m",
+        ] {
+            assert_eq!(rest_url_ok(ok, true), Ok(()), "{ok}");
+        }
+        // An empty password is one; and it is said before a missing path.
+        for bad in ["rest:https://u:secret@h/r", "rest:https://u:@h//"] {
+            let e = rest_url_ok(bad, false).unwrap_err();
+            assert!(e.starts_with("a password in it: "), "{e}");
+            assert!(!e.contains("secret"), "{e}");
+        }
+        for bad in ["rest:https://h", "rest:https://u:p@h/", "rest:https://h///"] {
+            let e = rest_url_ok(bad, true).unwrap_err();
+            assert_eq!(
+                e, "no path: the URL names the machine's own repository",
+                "{bad}"
+            );
+        }
         for bad in [
             "rest:https://@h/r",
             "rest:https:///r",
@@ -1216,6 +1337,406 @@ pub(crate) mod tests {
             let e = rest_url_ok(bad, true).unwrap_err();
             assert!(!e.contains("u:") && !e.contains("nas"), "{e}");
         }
-        assert!(rest_url_ok("rest:http://u:p%2Fs%3fs!$&'()*+,;=~@nas:8000/m", true).is_ok());
+    }
+
+    #[test]
+    fn urls_the_rescue_stick_opens() {
+        // autorewritten
+        let of_len = |n: usize| {
+            let start = "rest:https://h/";
+            format!("{start}{}", "r".repeat(n - start.len()))
+        };
+        for ok in [
+            "rest:https://m:pw@Back-up_1.lan:65535/r",
+            "rest:http://[fe80::1]:00080/r",
+            "rest:http://h:1",
+            &of_len(256),
+        ] {
+            assert_eq!(rescue_opens(ok), Ok(()), "{ok}");
+        }
+        let host = "the rescue stick opens only a server whose name is ASCII letters, digits, '.', '-' and '_': give its xn-- form, or its IP address";
+        let port = "a port that isn't from 1 to 65535";
+        let r = "r".repeat(256);
+        for (bad, why) in [
+            // Wrong in more than one way: the host, the port, then the length.
+            (format!("rest:https://b\u{fc}ro:0/{r}"), host),
+            (format!("rest:https://h:0/{r}"), port),
+            ("rest:https://-h/r".into(), host),
+            ("rest:https://[]/r".into(), host),
+            ("rest:https://h+1/r".into(), host),
+            ("rest:https://h:00000/r".into(), port),
+            ("rest:https://h:65536/r".into(), port),
+            (
+                of_len(257),
+                "257 bytes long: the rescue stick opens an address of at most 256",
+            ),
+            (
+                format!("https://h/{r}"),
+                "no rest:http:// or rest:https:// address",
+            ),
+        ] {
+            assert_eq!(rescue_opens(&bad).unwrap_err(), why, "{bad}");
+        }
+    }
+
+    // --- What is left out -------------------------------------------------------
+
+    #[test]
+    fn left_out_as_said() {
+        // autorewritten
+        let said: Vec<String> = full_config().left_out.iter().map(LeftOut::shown).collect();
+        assert_eq!(
+            said,
+            [
+                "the file system with UUID ABCD-1234 (/srv)",
+                "ZFS dataset tank/scratch",
+                "the partition with PARTUUID bc000001-03",
+                "the partition with PARTUUID bc000001-05",
+                "ZFS pool tank",
+            ]
+        );
+    }
+
+    #[test]
+    fn left_out_entries_refused() {
+        // autorewritten
+        refused(
+            |entry| read_with(&format!(r#""left_out": [{entry}]"#)),
+            r#"
+            1 => left_out[0]: not an object
+            {"disk": "a"} => left_out[0]: unknown key "disk"
+            {} => left_out[0]: a uuid, a partuuid or a dataset, one of them
+            {"path": 1, "holds": 1} => left_out[0]: a uuid, a partuuid or a dataset, one of them
+            {"uuid": 1, "dataset": 1} => left_out[0]: a uuid, a partuuid or a dataset, one of them
+            {"uuid": 1, "partuuid": 1} => left_out[0]: a uuid, a partuuid or a dataset, one of them
+            {"partuuid": 1, "dataset": 1} => left_out[0]: a uuid, a partuuid or a dataset, one of them
+            {"uuid": null, "holds": 1} => left_out[0].uuid: not a string
+            {"partuuid": "", "holds": 1} => left_out[0].partuuid: empty
+            {"dataset": "", "guid": 1} => left_out[0].dataset: empty
+            {"partuuid": "a", "holds": null, "guid": 1} => left_out[0].holds: not a string
+            {"dataset": "a", "guid": "", "holds": 1} => left_out[0].guid: empty
+            {"uuid": "a", "guid": 1, "holds": 1, "path": 1} => left_out[0]: holds without partuuid
+            {"dataset": "a", "holds": "ext4"} => left_out[0]: holds without partuuid
+            {"partuuid": "a", "guid": 1, "path": 1} => left_out[0]: guid without dataset
+            {"uuid": "a", "path": ""} => left_out[0].path: empty
+            {"uuid": "a"}, 1, {} => left_out[1]: not an object
+            "#,
+        );
+        // The same one twice, and a path that isn't absolute, are let be.
+        let twice = r#""left_out": [{"uuid": "a", "path": "b"}, {"uuid": "a", "path": "b"}]"#;
+        assert_eq!(read_with(twice).unwrap().left_out.len(), 2);
+    }
+
+    /// What setup takes is what step 9 can give rustic-bko.
+    #[test]
+    fn excludes_a_backup_can_name() {
+        // autorewritten
+        use std::path::Path;
+        // As a run gives it: the glob, and the tag `excluded:E`.
+        let given = |e: &str| {
+            let (globs, tags) =
+                crate::run::excludes(&[e.to_string()], Path::new("/c"), Path::new("/none"), &[]);
+            crate::rustic::Backup {
+                tree: "/t".into(),
+                host: "h".into(),
+                tags,
+                globs,
+                add_files: Vec::new(),
+            }
+            .args()
+            .is_ok()
+        };
+        let not_plain = "isn't an absolute folder in plain form (not /)";
+        let comma = "has a comma in it, which the tag that names a left-out folder can't hold: rename the folder, or leave out one above it";
+        for (e, why) in [
+            ("/srv/Smith, John", comma),
+            ("/a,b/c", comma),
+            ("/a,\t", comma),
+            ("/", not_plain),
+            ("srv", not_plain),
+            ("srv,", not_plain),
+            ("/srv/", not_plain),
+            ("/srv//a", not_plain),
+            ("/./srv", not_plain),
+            ("/var/../etc", not_plain),
+            ("", not_plain),
+            ("\u{f6}/a", not_plain),
+        ] {
+            assert_eq!(exclude_ok(e), Err(format!("excludes: {e:?} {why}")));
+            assert!(!given(e), "{e:?}");
+        }
+        for e in ["/srv/x\u{1b}[D", "/srv/a\tb", "/srv/\u{85}"] {
+            let why = exclude_ok(e).expect_err(e);
+            assert_eq!(why, format!("excludes: a control character in {e:?}"));
+            assert!(!why.contains(char::is_control), "{why}");
+            assert!(!given(e), "{e:?}");
+        }
+        for e in [
+            "/srv/Smith John",
+            "/srv/a ",
+            "/srv/-x",
+            "/srv/...",
+            "/srv/Gr\u{f6}\u{df}e",
+            "/srv/[a]*{b}!\\?",
+            "/srv/a=b:c;d'\"",
+        ] {
+            assert_eq!(exclude_ok(e), Ok(()), "{e:?}");
+            assert!(given(e), "{e:?}");
+        }
+        // config.json's from a setup that took a comma is still read.
+        let c = read_with(r#""excludes": ["/srv/Smith, John"]"#).unwrap();
+        assert_eq!(c.excludes, ["/srv/Smith, John"]);
+    }
+
+    // --- Hooks, keyboard, hint, keep and room -------------------------------------
+
+    fn hook_at_0(text: &str) -> Result<Hook, String> {
+        hook(&json(text), "hooks[0]")
+    }
+
+    #[test]
+    fn units() {
+        // autorewritten
+        for ok in [
+            "mariadb",
+            "postgresql@16-main.service",
+            "dev-disk\\x2da:b_c.device",
+            &"u".repeat(256),
+        ] {
+            assert!(unit_ok(ok), "{ok}");
+        }
+        for bad in ["", ".a", "-x", "pg sql", "a/b", "\u{fc}", &"u".repeat(257)] {
+            assert!(!unit_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hooks_take_the_defaults() {
+        // autorewritten
+        let name = format!(".-_{}", "n".repeat(61));
+        assert_eq!(
+            hook_at_0(&format!(r#"{{"name": "{name}", "post": ["/a b"]}}"#)),
+            Ok(Hook {
+                name,
+                pre: None,
+                post: Some(words(&["/a b"])),
+                covers: Vec::new(),
+                timeout_s: HOOK_TIMEOUT_DEFAULT,
+                on_fail: OnFail::Fail,
+            })
+        );
+        assert_eq!(HOOK_TIMEOUT_DEFAULT, 3600);
+        for n in [1, 86400] {
+            let h = hook_at_0(&format!(
+                r#"{{"name": "x", "pre": ["a"], "timeout_s": {n}}}"#
+            ));
+            assert_eq!(h.unwrap().timeout_s, n);
+        }
+    }
+
+    #[test]
+    fn first_mistake_in_a_hook_wins() {
+        // autorewritten
+        first_mistake_wins(
+            |v| hook(v, "it"),
+            r#"
+            "shell": true | => it: unknown key "shell"
+            "name": 1 | "name": "x" => it.name: not a string
+            "pre": 1 | "pre": ["true"] => it.pre: not a list
+            "post": [] | => it.post: an empty command
+            "covers": 1 | => it.covers: not a list
+            "timeout_s": "1" | => it.timeout_s: not a whole number
+            "on_fail": 1 | => it.on_fail: not a string
+            "#,
+        );
+    }
+
+    #[test]
+    fn hooks_refused() {
+        // autorewritten
+        refused(
+            hook_at_0,
+            r#"
+            [] => hooks[0]: not an object
+            {"pre": 1} => no hooks[0].name
+            {"name": "a b", "pre": 1} => hooks[0].name "a b": up to 64 of [A-Za-z0-9._-]
+            {"name": "a+b"} => hooks[0].name "a+b": up to 64 of [A-Za-z0-9._-]
+            {"name": "x", "covers": 1} => hooks[0]: neither pre nor post
+            {"name": "x", "pre": null} => hooks[0].pre: not a list
+            {"name": "x", "pre": ["a/b"], "post": [""]} => hooks[0].post[0]: empty
+            {"name": "x", "pre": ["bin/dump"], "post": ["./undo"]} => hooks[0].pre[0] "bin/dump": an absolute path, or a bare name looked for in the hooks' PATH
+            {"name": "x", "post": ["./undo"], "covers": 1} => hooks[0].post[0] "./undo": an absolute path, or a bare name looked for in the hooks' PATH
+            "#,
+        );
+        refused(
+            |more| hook_at_0(&format!(r#"{{"name": "x", "pre": ["true"], {more}}}"#)),
+            r#"
+            "covers": ["a", "a", "pg sql"] => hooks[0].covers "pg sql": a unit's name, up to 256 of [A-Za-z0-9:_.@\-]
+            "covers": ["-x"] => hooks[0].covers "-x": a unit's name, up to 256 of [A-Za-z0-9:_.@\-]
+            "covers": ["a", "a"] => hooks[0].covers: "a" twice
+            "timeout_s": 0 => hooks[0].timeout_s: 0 isn't in 1..=86400
+            "timeout_s": 86401 => hooks[0].timeout_s: 86401 isn't in 1..=86400
+            "timeout_s": null => hooks[0].timeout_s: not a whole number
+            "on_fail": "ignore" => hooks[0].on_fail "ignore": fail or warn
+            "#,
+        );
+        let long = "n".repeat(65);
+        assert_eq!(
+            hook_at_0(&format!(r#"{{"name": "{long}", "pre": ["true"]}}"#)).unwrap_err(),
+            format!("hooks[0].name {long:?}: up to 64 of [A-Za-z0-9._-]")
+        );
+        // With no place given, some errors name the key alone, and some keep
+        // the empty place before it.
+        refused(
+            |text| hook(&json(text), ""),
+            r#"
+            1 => config: not an object
+            {} => no name
+            {"name": " "} => .name " ": up to 64 of [A-Za-z0-9._-]
+            {"name": "x"} => : neither pre nor post
+            {"name": "x", "pre": []} => pre: an empty command
+            {"name": "x", "pre": ["a"], "on_fail": "x"} => .on_fail "x": fail or warn
+            "#,
+        );
+    }
+
+    #[test]
+    fn keyboards() {
+        // autorewritten
+        // As config.json holds them, no variant is written as "".
+        for (text, layout, variant) in [
+            (r#"{"layout": "us"}"#, "us", ""),
+            (r#"{"layout": "us", "variant": ""}"#, "us", ""),
+            (r#"{"variant": "a_b-c(D)", "layout": "9"}"#, "9", "a_b-c(D)"),
+        ] {
+            let c = read_with(&format!(r#""keyboard_at_setup": {text}"#)).unwrap();
+            let want = Keyboard::Xkb {
+                layout: layout.into(),
+                variant: variant.into(),
+            };
+            assert_eq!(c.keyboard_at_setup, Some(want), "{text}");
+            let written = c.to_json().get("keyboard_at_setup").map(Value::compact);
+            let want = format!(r#"{{"layout":"{layout}","variant":"{variant}"}}"#);
+            assert_eq!(written, Some(want));
+        }
+        let c = read_with(r#""keyboard_at_setup": "ssh""#).unwrap();
+        assert_eq!(c.keyboard_at_setup, Some(Keyboard::Ssh));
+        assert_eq!(c.to_json().get_str("keyboard_at_setup"), Some("ssh"));
+        refused(
+            |text| keyboard(&json(text)),
+            r#"
+            "console" => keyboard_at_setup: "ssh" or {"layout", "variant"}
+            "SSH" => keyboard_at_setup: "ssh" or {"layout", "variant"}
+            null => keyboard_at_setup: "ssh" or {"layout", "variant"}
+            {"layout": "us", "model": "pc105"} => keyboard_at_setup: "ssh" or {"layout", "variant"}
+            {"variant": 1} => no keyboard_at_setup.layout
+            {"layout": "", "variant": 1} => keyboard_at_setup.layout: empty
+            {"layout": "a b", "variant": null} => keyboard_at_setup.variant: not a string
+            {"layout": "de latin1"} => keyboard_at_setup: "de latin1" "" aren't XKB names
+            {"layout": "us", "variant": "a,b"} => keyboard_at_setup: "us" "a,b" aren't XKB names
+            "#,
+        );
+    }
+
+    /// `hint` asks for the length alone, in bytes; config.json's is a string
+    /// checked as the others are, too.
+    #[test]
+    fn hints() {
+        // autorewritten
+        assert_eq!(HINT_MAX, 1024);
+        let longest = "\u{e9}".repeat(HINT_MAX / 2);
+        for ok in ["", "two\nlines", &longest] {
+            assert_eq!(hint(ok), Ok(ok.to_string()));
+        }
+        let long = format!("{longest}x");
+        let e = "password_hint: over 1024 bytes";
+        assert_eq!(hint(&long).unwrap_err(), e);
+        let in_config = read_with(&format!(r#""password_hint": "{long}""#));
+        assert_eq!(in_config.unwrap_err(), e);
+    }
+
+    #[test]
+    fn both_ends_of_keep_and_room() {
+        // autorewritten
+        const KEEP: &str = r#"{"daily": 1, "weekly": 1, "monthly": 1, "prune_days": 1}"#;
+        const ROOM: &str = r#"{"thin_start_pct": 1, "thin_stop_pct": 99, "btrfs_free_pct": 1,
+                               "zfs_free_pct": 1, "quota_left_pct": 1}"#;
+        for (of, all, key, low, high) in [
+            ("keep", KEEP, "daily", 0, 3660),
+            ("keep", KEEP, "weekly", 0, 520),
+            ("keep", KEEP, "monthly", 0, 1200),
+            ("keep", KEEP, "prune_days", 1, 366),
+            ("room", ROOM, "thin_start_pct", 1, 99),
+            ("room", ROOM, "thin_stop_pct", 1, 99),
+            ("room", ROOM, "btrfs_free_pct", 1, 99),
+            ("room", ROOM, "zfs_free_pct", 1, 99),
+            ("room", ROOM, "quota_left_pct", 1, 99),
+        ] {
+            let read = |n: &str| {
+                let mut v = json(all);
+                v.put(key, json(n));
+                read_with(&format!("\"{of}\": {}", v.compact()))
+            };
+            for n in [low, high] {
+                match read(&n.to_string()) {
+                    Ok(c) => assert_eq!(c.to_json().u64_at(&[of, key]), Some(n)),
+                    // In range, but start and stop are the same.
+                    Err(e) => assert_eq!(e, "room: thin_start_pct must be below thin_stop_pct"),
+                }
+            }
+            let over = high + 1;
+            let e = format!("{of}.{key}: {over} isn't in {low}..={high}");
+            assert_eq!(read(&over.to_string()).unwrap_err(), e);
+            if low == 1 {
+                let e = format!("{of}.{key}: 0 isn't in {low}..={high}");
+                assert_eq!(read("0").unwrap_err(), e);
+            }
+            let mut without = json(all);
+            if let Value::Obj(keys) = &mut without {
+                keys.retain(|(k, _)| k != key);
+            }
+            let e = read_with(&format!("\"{of}\": {}", without.compact()));
+            assert_eq!(e.unwrap_err(), format!("no {of}.{key}"));
+            for not_whole in ["-1", "7.0", "\"7\"", "null", "18446744073709551616"] {
+                let e = format!("{of}.{key}: not a whole number");
+                assert_eq!(read(not_whole).unwrap_err(), e, "{not_whole}");
+            }
+        }
+    }
+
+    #[test]
+    fn first_mistake_in_keep_and_room_wins() {
+        // autorewritten
+        first_mistake_wins(
+            |v| read_with(&format!("\"keep\": {}", v.compact())),
+            r#"
+            "x": 1 | => keep: unknown key "x"
+            "daily": -1 | "daily": 1 => keep.daily: not a whole number
+            "weekly": -1 | "weekly": 1 => keep.weekly: not a whole number
+            "monthly": -1 | "monthly": 1 => keep.monthly: not a whole number
+            "prune_days": -1 | "prune_days": 1 => keep.prune_days: not a whole number
+            "#,
+        );
+        first_mistake_wins(
+            |v| read_with(&format!("\"room\": {}", v.compact())),
+            r#"
+            "x": 1 | => room: unknown key "x"
+            "thin_start_pct": -1 | "thin_start_pct": 1 => room.thin_start_pct: not a whole number
+            "thin_stop_pct": -1 | "thin_stop_pct": 1 => room.thin_stop_pct: not a whole number
+            "btrfs_free_pct": -1 | "btrfs_free_pct": 1 => room.btrfs_free_pct: not a whole number
+            "zfs_free_pct": -1 | "zfs_free_pct": 1 => room.zfs_free_pct: not a whole number
+            "quota_left_pct": -1 | "quota_left_pct": 1 => room.quota_left_pct: not a whole number
+            "#,
+        );
+        let thin = |start: u64, stop: u64| {
+            let mut c = full_config();
+            (c.room.thin_start_pct, c.room.thin_stop_pct) = (start, stop);
+            Config::from_json(&c.to_json()).map(|c| c.room)
+        };
+        assert!(thin(70, 71).is_ok());
+        for start in [70, 90] {
+            let e = "room: thin_start_pct must be below thin_stop_pct";
+            assert_eq!(thin(start, 70).unwrap_err(), e);
+        }
     }
 }

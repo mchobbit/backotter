@@ -80,8 +80,8 @@ Stop = base.Stop
 
 STAGE = {"A": "format", "B": "boot", "C": "boot"}
 # rescue/src/app/strings.rs: FAILURE_KEYS and HELP_KEYS (their heads), DISKS_TITLE,
-# NO_NEXT_TITLE, POWER_OFF_TITLE, and the texts that came with c526b518a: TODO_START_AGAIN,
-# TODO_CONFIRM_AGAIN, POWER_OFF_NOT_ERASED (its middle), WIPE_UNSURE.
+# NO_NEXT_TITLE, POWER_OFF_TITLE, and the texts that came with c526b518a, as they read
+# now: TODO_START_AGAIN, TODO_CONFIRM_AGAIN, POWER_OFF_NOT_ERASED (its middle), WIPE_UNSURE.
 FAILURE = "h: help | r: report"
 # (For wait_any, whose says() takes the bars out of the screen, not out of the phrase.)
 FAILED = re.compile(re.escape(FAILURE))
@@ -90,9 +90,9 @@ DISKS = "Where each disk goes"
 REVIEW = "Ready to restore"
 NO_NEXT = "Nothing to try again"
 POWER = "Turn the computer off?"
-SAYS_START_AGAIN = "Try again starts again and erases the disks. They have not been erased yet."
+SAYS_START_AGAIN = "Try again starts again and erases the disks. This attempt has not erased the disks yet."
 SAYS_CONFIRM = "Try again asks you to confirm the disks again."
-SAYS_NOT_ERASED = "They have not been erased yet."
+SAYS_NOT_ERASED = "This attempt has not erased the disks yet."
 NOTICE = "These disks may have changed since you confirmed them: confirm again."
 
 

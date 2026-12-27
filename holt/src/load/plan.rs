@@ -118,8 +118,10 @@ fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
         assemble.filter(move |c| c.argv.first().is_some_and(|a| a == prog))
     };
     // (vgcfgrestore's last argument is the group.)
-    let groups: Vec<&str> = steps("vgcfgrestore")
-        .filter_map(|c| c.argv.last().map(String::as_str))
+    let groups: Vec<&str> = built
+        .stage(Stage::Assemble)
+        .iter()
+        .filter_map(|c| super::vgname::vgcfgrestore_of(c)?.last().map(String::as_str))
         .collect();
     let problem = |prog: &str, args: &[&str], text: String| {
         Problem::new(ProblemCode::ToolFailed, text)

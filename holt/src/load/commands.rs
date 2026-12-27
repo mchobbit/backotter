@@ -1580,6 +1580,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closers: vec![],
         openers: vec![],
         undo: vec![],
+        opened: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -1772,6 +1773,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) openers: Vec<Cmd>,
     /// Built's `undo`.
     pub(crate) undo: Vec<Undo>,
+    /// The LUKS mappings assemble has opened, in its order (load/vgname.rs).
+    pub(crate) opened: Vec<super::vgname::Opened>,
     /// Built's `kept`.
     pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
@@ -7097,11 +7100,12 @@ impl Builder<'_> {
                 &["--uuid", id, "--restorefile", &file, dev],
             )));
         }
-        out.push(Cmd::new(&lvm_argv(
+        let restore = Cmd::new(&lvm_argv(
             "vgcfgrestore",
             &devices,
             &["--file", &file, &name],
-        )));
+        ));
+        out.push(super::vgname::restore_step(&self.opened, &name, restore));
         out.push(Cmd::new(&lvm_argv(
             "vgchange",
             &devices,

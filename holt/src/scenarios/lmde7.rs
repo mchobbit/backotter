@@ -392,6 +392,16 @@ fn lmde7_plan() {
     for l in &order {
         at += asm[at..].find(l.as_str()).unwrap_or_else(|| panic!("{l} not after {at}: {asm}")) + l.len();
     }
+    // The mapping has the group's name, so LVM takes it for an active LV:
+    // vgcfgrestore is told to go on over it, and over nothing else
+    // (load/vgname.rs).
+    let hex = LUKS_UUID.replace('-', "");
+    let c = b.stage(Stage::Assemble).iter().find(|c| c.shell().contains("vgcfgrestore --")).unwrap();
+    assert_eq!(c.argv[..2], ["sh", "-c"]);
+    assert_eq!(c.argv[3..8], ["sh", CRYPT, CRYPT, &format!("{CRYPT}/CRYPT-LUKS1-{hex}-"), &format!("{CRYPT}/CRYPT-LUKS2-{hex}-")]);
+    assert_eq!(c.argv[8..10], ["--run", "vgcfgrestore"]);
+    assert!(c.shell().contains("takes the LUKS mapping lvmlmde, opened above, for an active logical volume of lvmlmde"), "{}", c.shell());
+    assert_eq!(asm.matches("--yes").count(), 2, "{asm}");
     assert!(asm.contains("cryptsetup luksFormat ") && asm.contains(" --type=luks2 "), "{asm}");
     assert!(!asm.contains("--persistent") && !asm.contains("--allow-discards"), "{asm}");
     let f = text(&b, Stage::Format);

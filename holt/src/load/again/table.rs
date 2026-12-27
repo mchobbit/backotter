@@ -30,18 +30,23 @@ enum On {
     Volume,
     /// The same in a LUKS container.
     LuksVolume,
+    /// The same, opened as `vg0`, the group's own name (LMDE's installer
+    /// names them alike): LVM takes the mapping for an active volume of the
+    /// group (load/vgname.rs).
+    LuksAlike,
     /// The same in an array of stripes, which holds what it held: where on
     /// its member that is can't be told.
     ArrayVolume,
 }
 
-const ON: [On; 7] = [
+const ON: [On; 8] = [
     On::Partition,
     On::Array,
     On::Beside,
     On::Luks,
     On::Volume,
     On::LuksVolume,
+    On::LuksAlike,
     On::ArrayVolume,
 ];
 
@@ -51,11 +56,11 @@ impl On {
     }
 
     fn luks(self) -> bool {
-        matches!(self, On::Luks | On::LuksVolume)
+        matches!(self, On::Luks | On::LuksVolume | On::LuksAlike)
     }
 
     fn lvm(self) -> bool {
-        matches!(self, On::Volume | On::LuksVolume | On::ArrayVolume)
+        matches!(self, On::Volume | On::LuksVolume | On::LuksAlike | On::ArrayVolume)
     }
 
     /// Where what is in the array or the container starts in its partition.
@@ -63,14 +68,14 @@ impl On {
         match self {
             On::Partition | On::Volume => 0,
             On::Array | On::Beside | On::ArrayVolume => DATA,
-            On::Luks | On::LuksVolume => HEADER,
+            On::Luks | On::LuksVolume | On::LuksAlike => HEADER,
         }
     }
 
     /// Where / starts in its partition on a volume, as the layout has it.
     fn volume(self) -> usize {
         let on = match self {
-            On::LuksVolume => 16 << 20,
+            On::LuksVolume | On::LuksAlike => 16 << 20,
             On::ArrayVolume => DATA,
             _ => 0,
         };
@@ -81,6 +86,11 @@ impl On {
     /// group each that LVM sees, as both have one name.
     fn on_both(self) -> bool {
         self != On::Volume
+    }
+
+    /// The name a container is opened under.
+    fn mapping(self) -> &'static str {
+        if self == On::LuksAlike { "vg0" } else { "cryptroot" }
     }
 
     /// In the command that makes the file system of /.
@@ -162,7 +172,7 @@ impl Disks {
                 );
                 Rescue::new(name, &l, &PARTS, 0)
             }
-            On::Volume | On::LuksVolume | On::ArrayVolume => {
+            On::Volume | On::LuksVolume | On::LuksAlike | On::ArrayVolume => {
                 anew::SHORT_HEAD.set(Some(SHORT));
                 let mut l = sample::fittable_lvm(on.luks());
                 // The swap volume first, and extents of 64 KiB.
@@ -183,6 +193,7 @@ impl Disks {
                     l = l.replace(was, is);
                 }
                 let l = if on.md() { striped(&l) } else { l };
+                let l = l.replace("cryptroot", on.mapping());
                 Rescue::new(name, &l, &PARTS, 0)
             }
         };
@@ -308,7 +319,7 @@ impl Disks {
         if on.is_some() && on == self.open.borrow().as_deref() {
             match self.on {
                 On::ArrayVolume => write("/dev/md127", DATA, 0),
-                On::LuksVolume => write("/dev/dm-0", HEADER, self.key()),
+                On::LuksVolume | On::LuksAlike => write("/dev/dm-0", HEADER, self.key()),
                 _ => {}
             }
         }
@@ -374,13 +385,18 @@ impl Disks {
     /// and its volumes where they are ACTIVE, as the kernel and udev show
     /// it: each node a link to the device, which has what it is on under it.
     fn opened(&self, disk: Option<&str>, active: bool) {
-        const DEVS: [(&str, &str, &str, &str); 4] = [
+        let mapping = self.on.mapping();
+        let (crypt, crypt_uuid) = (
+            format!("/dev/mapper/{mapping}"),
+            format!("CRYPT-LUKS2-a3a3a3a3000040008000000000000003-{mapping}"),
+        );
+        let devs: [(&str, &str, &str, &str); 4] = [
             ("md127", "9:127", "/dev/md/0", ""),
             (
                 "dm-0",
                 "252:0",
-                "/dev/mapper/cryptroot",
-                "CRYPT-LUKS2-a3a3a3a3000040008000000000000003-cryptroot",
+                &crypt,
+                &crypt_uuid,
             ),
             (
                 "dm-1",
@@ -397,7 +413,7 @@ impl Disks {
         ];
         *self.open.borrow_mut() = disk.map(Into::into);
         self.active.set(active);
-        for (name, _, node, _) in DEVS {
+        for (name, _, node, _) in devs {
             for p in [node, &format!("/dev/{name}")] {
                 let _ = std::fs::remove_file(self.t.p(p));
             }
@@ -412,10 +428,10 @@ impl Disks {
             "dm-0" => self.on.luks(),
             _ => active,
         };
-        for (name, dev, node, uuid) in DEVS.into_iter().filter(|x| there(x.0)) {
+        for (name, dev, node, uuid) in devs.into_iter().filter(|x| there(x.0)) {
             let block = format!("/sys/block/{name}");
             let on = match self.on {
-                On::LuksVolume => Some("dm-0"),
+                On::LuksVolume | On::LuksAlike => Some("dm-0"),
                 On::ArrayVolume => Some("md127"),
                 _ => None,
             };
@@ -514,7 +530,14 @@ impl Disks {
                 .clone()
                 .ok_or("the container isn't open".to_string()),
         };
-        let prog = c.argv.first().map_or("", String::as_str);
+        let mut prog = c.argv.first().map_or("", String::as_str);
+        // LVM goes by the mapping's name, and asks (load/vgname.rs).
+        if let Some(argv) = crate::load::vgname::vgcfgrestore_of(c) {
+            prog = argv[0].as_str();
+            if self.on == On::LuksAlike && is_open.is_some() && argv.len() == c.argv.len() && !w.ends_with(" --yes") {
+                return Err("Do you really want to proceed with restore of volume group \"vg0\", while 1 volume(s) are active? [y/n]: [n]\n  Restore aborted.".into());
+            }
+        }
         match prog {
             "wipefs" => {
                 let disk = self.disk_of(last)?;
@@ -820,11 +843,12 @@ impl Disks {
                     if self.raw.borrow().get(&p).is_none_or(Vec::is_empty) {
                         run(&format!("cryptsetup luksFormat /dev/{p}"))?;
                     }
-                    run(&format!("cryptsetup open /dev/{p} cryptroot"))?;
+                    run(&format!("cryptsetup open /dev/{p} {}", self.on.mapping()))?;
                 }
                 if self.on.lvm() && !self.active.get() {
                     let on = match self.on {
                         On::LuksVolume => "mapper/cryptroot",
+                        On::LuksAlike => "mapper/vg0",
                         On::ArrayVolume => "md/0",
                         _ => &p,
                     };
@@ -832,7 +856,8 @@ impl Disks {
                         run(&format!("pvcreate /dev/{on}"))?;
                     }
                     if !self.volumes.borrow()[disk] {
-                        run(&format!("vgcfgrestore --devices /dev/{on} vg0"))?;
+                        let yes = if self.on == On::LuksAlike { " --yes" } else { "" };
+                        run(&format!("vgcfgrestore --devices /dev/{on} vg0{yes}"))?;
                     }
                     run(&format!("vgchange --devices /dev/{on} --activate y vg0"))?;
                 }
@@ -873,7 +898,7 @@ impl Disks {
         let mut o = opts(snap, a);
         o.maps = vec![("vda".into(), disk.into())];
         if self.on.luks() {
-            let key = opts(snap, &["--key-file", "cryptroot=/k/pw"]);
+            let key = opts(snap, &["--key-file", &format!("{}=/k/pw", self.on.mapping())]);
             o.key_files = key.key_files;
         }
         o
@@ -1066,7 +1091,7 @@ fn ways(on: On) -> [Vec<By>; 7] {
                 Again("pvcreate", Before),
                 Rest("pvcreate", Done),
             ],
-            On::LuksVolume => vec![
+            On::LuksVolume | On::LuksAlike => vec![
                 Load,
                 Hand,
                 Again("cryptsetup open", Before),

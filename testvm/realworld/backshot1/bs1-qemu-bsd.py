@@ -436,6 +436,8 @@ class Rehearsal:
         self.env = dict(os.environ, BS1_CONF=os.path.join(self.w, "bs1.conf"), BS1_KEYS=self.k,
                         BS1_STATE=os.path.join(self.w, "state"), BS1_HOST="127.0.0.1", BS1_PREFIX="127.0.0",
                         BS1_LOCK_DIR=os.path.join(self.w, "lock"),    # rehearsals share one serial
+                        # The testbed's claim here too, never on Chopin.
+                        FARM_CLAIM_HOST="local", FARM_CLAIM_ID="qemu", TESTBED_CLAIM_DIR=os.path.join(self.w, "claims"),
                         TMPDIR=os.path.join(self.w, "tmp"), PATH=f"{self.w}/bin:{os.environ['PATH']}")
 
     # ---- the driver, ssh, the console

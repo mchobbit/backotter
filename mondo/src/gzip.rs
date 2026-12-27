@@ -358,6 +358,12 @@ impl<R: Read> Bits<R> {
         Ok(())
     }
 
+    /// The next N bits, up to 32, looked at but not taken.  Those that aren't
+    /// held are 0.
+    fn peek(&self, n: u32) -> u32 {
+        u32::try_from(self.hold & ((1 << n) - 1)).unwrap_or(0)
+    }
+
     /// Passes over N bits that were looked at in `hold`.
     fn drop(&mut self, n: u32) -> Result<(), Fail> {
         if n > self.held {
@@ -435,11 +441,14 @@ const DIST_EXTRA: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
     13,
 ];
+
 /// The order the code lengths' own code is sent in.
 const ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
+/// The two codes of a block: one for bytes and the lengths of matches, one
+/// for their distances.
 #[derive(Default)]
 struct Codes {
     lit: Huffman,
@@ -448,72 +457,82 @@ struct Codes {
 }
 
 impl Codes {
+    /// The codes that every reader knows.
     fn fixed(&mut self) {
+        // autorewritten
         if self.is_fixed {
             return;
         }
-        let mut l = [8; 288];
-        l[144..256].fill(9);
-        l[256..280].fill(7);
+        let mut lens = [8; 288];
+        lens[144..256].fill(9);
+        lens[256..280].fill(7);
         // Neither can fail: both are whole codes.
-        let _ = self.lit.set(&l, false);
+        let _ = self.lit.set(&lens, false);
         let _ = self.dist.set(&[5; 32], false);
         self.is_fixed = true;
     }
 
+    /// The codes that the block brings along: the length of each symbol's
+    /// code, themselves in a code, whose own lengths come first.
     fn dynamic<R: Read>(&mut self, bits: &mut Bits<R>) -> Result<(), Fail> {
+        // autorewritten
         self.is_fixed = false;
         let lits = bits.take(5)? as usize + 257;
         let dists = bits.take(5)? as usize + 1;
-        let n = bits.take(4)? as usize + 4;
+        let sent = bits.take(4)? as usize + 4;
         if lits > 286 || dists > 30 {
             return Err(bad("too many codes"));
         }
-        let mut lens = [0; 19];
-        for &i in &ORDER[..n] {
+        let mut lens = [0; ORDER.len()];
+        for &i in &ORDER[..sent] {
             lens[i] = bits.byte_of(3)?;
         }
         // Its table is only needed here, so the literals' own holds it.
         self.lit.set(&lens, false)?;
-        let mut l = [0u8; 286 + 30];
+
+        // One list for both codes: a repeat may go from the first into the
+        // second.
+        let mut lens = [0; 286 + 30];
+        let lens = &mut lens[..lits + dists];
         let mut at = 0;
-        while at < lits + dists {
+        while at < lens.len() {
             bits.refill()?;
-            let (value, times) = match self.lit.next(bits)? {
-                16 => {
-                    let Some(&before) = at.checked_sub(1).and_then(|i| l.get(i)) else {
-                        return Err(bad("a repeat of nothing"));
-                    };
-                    (before, 3 + bits.take(2)?)
-                }
+            let (len, times) = match self.lit.next(bits)? {
+                16 if at == 0 => return Err(bad("a repeat of nothing")),
+                16 => (lens[at - 1], 3 + bits.take(2)?),
                 17 => (0, 3 + bits.take(3)?),
                 18 => (0, 11 + bits.take(7)?),
                 len => (len.to_le_bytes()[0], 1),
             };
-            let end = at + times as usize;
-            if end > lits + dists {
+            let Some(run) = lens[at..].get_mut(..times as usize) else {
                 return Err(bad("too many code lengths"));
-            }
-            l[at..end].fill(value);
-            at = end;
+            };
+            run.fill(len);
+            at += run.len();
         }
-        if l[256] == 0 {
+        // Symbol 256 is what ends a block.
+        if lens[256] == 0 {
             return Err(bad("a block without an end"));
         }
-        self.lit.set(&l[..lits], true)?;
-        self.dist.set(&l[lits..lits + dists], true)
+        self.lit.set(&lens[..lits], true)?;
+        self.dist.set(&lens[lits..], true)
     }
 }
 
+/// The longest code.
+const LONGEST: usize = 15;
 /// Codes up to this long are looked up in one step.
-const FAST: u32 = 10;
+const FAST: u16 = 10;
 
+/// A Huffman code as deflate has them.  The lengths of the codes say it all:
+/// the codes are numbers that count up, the shorter ones first, and those of
+/// one length in the order of their symbols.
 struct Huffman {
     /// By the next `FAST` bits: symbol << 4 | length, or 0 for a longer
     /// code (or none).
     fast: [u16; 1 << FAST],
     /// How many codes of each length, and the symbols in the codes' order.
-    count: [u16; 16],
+    count: [u16; LONGEST + 1],
     symbols: [u16; 288],
 }
 
@@ -521,79 +540,97 @@ impl Default for Huffman {
     fn default() -> Self {
         Self {
             fast: [0; 1 << FAST],
-            count: [0; 16],
+            count: [0; LONGEST + 1],
             symbols: [0; 288],
         }
     }
 }
 
 impl Huffman {
-    /// The code with these LENGTHS.  LONE: a single code of one bit is
-    /// taken though it leaves codes unused, as zlib does: compressors send
-    /// that for one distance.
+    /// The code with these LENGTHS, one for each symbol, 0 for one that
+    /// isn't used.  LONE: a single code of one bit is taken though it leaves
+    /// codes unused, as zlib does: compressors send that for one distance.
     fn set(&mut self, lengths: &[u8], lone: bool) -> Result<(), Fail> {
-        self.fast.fill(0);
-        self.count = [0; 16];
-        for &l in lengths {
-            self.count[usize::from(l)] += 1;
+        // autorewritten
+        self.count.fill(0);
+        for &len in lengths {
+            self.count[usize::from(len)] += 1;
         }
         self.count[0] = 0;
-        let mut left = 1i32;
-        for &n in &self.count[1..] {
-            left = left * 2 - i32::from(n);
-            if left < 0 {
-                return Err(bad("more codes than fit"));
+        self.check(lone)?;
+
+        // Where the next symbol of each length goes.
+        let mut place = [0; LONGEST + 1];
+        for len in 1..=LONGEST {
+            place[len] = place[len - 1] + usize::from(self.count[len - 1]);
+        }
+        for (symbol, &len) in (0..).zip(lengths) {
+            if len > 0 {
+                let place = &mut place[usize::from(len)];
+                self.symbols[*place] = symbol;
+                *place += 1;
             }
         }
-        let used: u16 = self.count.iter().sum();
-        // With no code at all, using one is the error.
-        if left > 0 && used > 0 && !(lone && used == 1 && self.count[1] == 1) {
-            return Err(bad("codes are missing"));
-        }
-        let mut code = [0u16; 16];
-        let mut first = [0u16; 16];
-        for l in 1..16 {
-            code[l] = (code[l - 1] + self.count[l - 1]) << 1;
-            first[l] = first[l - 1] + self.count[l - 1];
-        }
-        for (sym, &l) in (0u16..).zip(lengths) {
-            let len = usize::from(l);
-            if len == 0 {
-                continue;
-            }
-            self.symbols[usize::from(first[len])] = sym;
-            first[len] += 1;
-            let c = code[len];
-            code[len] += 1;
-            if u32::from(l) <= FAST {
-                let start = usize::from(c.reverse_bits() >> (16 - l));
-                for slot in self.fast[start..].iter_mut().step_by(1 << l) {
-                    *slot = sym << 4 | u16::from(l);
+
+        self.fast.fill(0);
+        let mut symbols = self.symbols.iter();
+        let mut code = 0u16;
+        for len in 1..=FAST {
+            code <<= 1;
+            for symbol in symbols.by_ref().take(self.count[usize::from(len)].into()) {
+                // A code comes highest bit first, so it's looked up turned
+                // around, whatever the bits after it are.
+                let turned = usize::from(code.reverse_bits() >> (16 - len));
+                for slot in self.fast[turned..].iter_mut().step_by(1 << len) {
+                    *slot = (symbol << 4) | len;
                 }
+                code += 1;
             }
         }
         Ok(())
     }
 
+    /// Whether the codes counted use up all there are, each once.
+    fn check(&self, lone: bool) -> Result<(), Fail> {
+        // autorewritten
+        // In codes of the longest kind: one that is a bit shorter takes the
+        // place of two.
+        const ALL: usize = 1 << LONGEST;
+        const HALF: usize = ALL / 2;
+        let taken: usize = (1..=LONGEST)
+            .map(|len| usize::from(self.count[len]) << (LONGEST - len))
+            .sum();
+        match taken {
+            // With no code at all, using one is the error.
+            0 | ALL => Ok(()),
+            HALF if lone && self.count[1] == 1 => Ok(()),
+            1..ALL => Err(bad("codes are missing")),
+            _ => Err(bad("more codes than fit")),
+        }
+    }
+
     /// The next symbol.  At least 15 bits are held, or all there are.
     fn next<R: Read>(&self, bits: &mut Bits<R>) -> Result<u16, Fail> {
-        let hold = bits.hold;
-        let hit = self.fast[usize::try_from(hold & ((1 << FAST) - 1)).unwrap_or(0)];
+        // autorewritten
+        let hit = self.fast[bits.peek(FAST.into()) as usize];
         if hit != 0 {
             bits.drop(u32::from(hit & 15))?;
             return Ok(hit >> 4);
         }
-        let (mut code, mut first, mut index) = (0u32, 0u32, 0u32);
-        for len in 1..16u32 {
-            code |= u32::from(hold >> (len - 1) & 1 == 1);
-            let count = u32::from(self.count[len as usize]);
-            if code < first + count {
+        // Bit by bit.  NTH: which code of this length it is, if it's not a
+        // longer one.
+        let ahead = bits.peek(15) as usize;
+        let mut nth = 0;
+        let mut symbols = &self.symbols[..];
+        for (len, &count) in (1..).zip(&self.count[1..]) {
+            nth = (nth << 1) | ((ahead >> (len - 1)) & 1);
+            let count = usize::from(count);
+            if nth < count {
                 bits.drop(len)?;
-                return Ok(self.symbols[(index + code - first) as usize]);
+                return Ok(symbols[nth]);
             }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
+            nth -= count;
+            symbols = &symbols[count..];
         }
         // Too few bits look like an unknown code.
         bits.drop(15)?;

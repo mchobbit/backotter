@@ -9290,7 +9290,9 @@ ucfde_same_machine; echo $?; cat "$R/restored-same.tpm/tpm2-00.permall" "$R/rest
 
     def test_the_key_file(self):
         """The digits go in on stdin only, and 16 bytes must come out."""
-        stub = r'''say x; echo 11111-22222 > "$gpass"; printf '#!/bin/sh\necho "$*" >> %s/argv; cat > /dev/null; head -c %s /dev/zero > "$2"\n' "$R" "$N" > "$S/bko-holt"; chmod +x "$S/bko-holt"
+        # (macOS's stat has no -c: only there, a stand-in for the one form used.)
+        stub = r'''stat -c %s / >/dev/null 2>&1 || stat() { [[ $# == 3 && "$1 $2" == "-c %s" ]] && wc -c < "$3" | tr -d ' '; }
+say x; echo 11111-22222 > "$gpass"; printf '#!/bin/sh\necho "$*" >> %s/argv; cat > /dev/null; head -c %s /dev/zero > "$2"\n' "$R" "$N" > "$S/bko-holt"; chmod +x "$S/bko-holt"
 echo digits > "$S/passphrase"; ucfde_key; echo $?; [[ ! -e $S/passphrase ]] || stat -c %s "$S/passphrase"; grep -c 11111 "$R/argv" "$R/report.txt" "$R"/logs/* | sed 's/.*://' | sort -u'''
         out, rep = self.fake(stub, N="16")
         self.assertEqual((out, rep), ("0\n16\n0\n", ["x"]))

@@ -1045,8 +1045,10 @@ the $bko_entry line                    (still last)
     that it looks out from behind the sheet.
   - *Sizes.* Each size starts at a number of lines and columns and has no end.
     So several can be on at once. The largest is painted last, on a plate of
-    plain ground that hides the others. There is no screen between two sizes, and
-    GRUB loads each picture once.
+    plain ground that hides the others. There is no screen between two sizes. On
+    the first screen GRUB loads each picture once. "Other Options..." names the
+    pictures of its larger sizes twice, for wide and for upright screens, and
+    GRUB loads them twice.
 
     | From lines | From columns | First screen |
     |---|---|---|
@@ -1059,8 +1061,13 @@ the $bko_entry line                    (still last)
     "Other Options..." needs more room, so its sizes start later
     (`OPTIONS` in origami_layout.py).
   - *What a size that is off leaves.* Hello's switched-off menus leave 32 lines or
-    columns. Here a further canvas makes that one line or one column, and plain
-    ground covers both. At a few widths that no screen we know of has (1503
+    columns. Here a further canvas makes that one line or one column. Plain
+    ground covers the line. It covers the column only as far as just below the
+    middle of the screen, above the hills, or it would be a dark line over them.
+    The rest of the column shows nothing on the first screen, in the plain list
+    and, on usual screens of 4:3 and wider, in "Other Options...". On narrower
+    screens "Other Options..." has a line there, one point wide, in the grey of
+    its sheet. At a few widths that no screen we know of has (1503
     columns, for example), up to 31 columns show at the left edge.
   - *The selection lies over the words.* The words stand on plain ground, so their
     pictures need no transparency and can have a palette: one byte a point
@@ -1189,6 +1196,9 @@ and later) it writes PNGs directly.
     (UEFI, UEFI+SB and BIOS). boot-test.py has a list of them, `GRUB_DESIGNS`:
     for each, points of its pictures with their colours. It still knows
     the older menu, #1F2937 with the logo at the top, for older images.
+    A flat #1F2937 splash matches 22 of the 24 points of Origami's dark
+    picture, and only `DESIGN_STEP` (light and dark points must differ) tells
+    them apart: check this again if the splash ever gets a large dark panel.
   - `splash-shown`: some screendump between kernel start and tty1's console
     is mostly #1F2937.
   - `splash-esc`: during the splash, QMP `send-key esc`; the next screendump

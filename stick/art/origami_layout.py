@@ -13,9 +13,10 @@ screen has several sizes on.  The largest comes first in the file, so it is pain
 plate, a sheet of plain ground from the top of the screen down to the menu's end, hides the
 smaller ones.  No size needs an upper end, so no screen falls between two sizes, and each picture
 is named, and loaded, once in a file (Other Options' larger sizes, twice).
-A size that is off is the screen's first line or its first column (hello_layout.GATE), and plain
-ground covers both, under the folded corners.  At a few heights and widths, none that screens
-have, it is up to 31 lines, which that ground covers too, or up to 31 columns, which show.
+A size that is off is the screen's first line or its first column (hello_layout.GATE).  Plain
+ground covers the line, and the column down to COVER_H, under the folded corners.  At a few
+heights and widths, none that screens have, it is up to 31 lines, which that ground covers too,
+or up to 31 columns, which show.
 
 Fast.  All pictures but the selection, the key line, the corners and the shadow are opaque PNGs
 with a palette: GRUB unpacks one byte a point, not four.  Words can be opaque because the ground
@@ -69,8 +70,14 @@ OPTIONS = ((1790, 2550, 200, "16%-238"), (3000, 1500, 200, "16%-238"), (1268, 16
 KEYS = (1790, 1500, 200), (1268, 1040, 133), (871, 780, 100), (400, None, 75)
 CAP = 2600                              # no menu but the largest reckons with more lines: its plate must cover them
 
-# The folded corners above, on top of everything: columns from, name, width.  Both are as high, so that the
-# large one, when it is off, is a column of the small one's.
+# How far down plain ground covers the first column.  It ends above the hills, or it would be a dark line
+# over them.  Below it no size that is off shows on the first screen and in the plain list (a key line's
+# first column is transparent), nor in Other Options on usual screens of 4:3 and wider.  On narrower ones
+# the first column of a larger sheet, in the sheet's grey, shows from here to that sheet's end.
+COVER_H = "50%+90"
+
+# The folded corners above, on top of everything: columns from, name, width.  Both are as high, but the large
+# one is at least its picture's 142 lines, and off it is a column that long: so its first column is transparent.
 FOLDS, FOLD_H = ((1700, "large", "12%+6"), (None, "small", "8%+60")), "7%+84"
 FOLD_SIZES = {"large": (210, 142), "small": (108, 105)}
 
@@ -217,7 +224,7 @@ def theme(d, file):
                 ("left", "0", wide), ("right", right_edge(wide), plus(wide, 2))))
         out += switch((None, None, columns, None), folds, True) if columns else folds(0)
     out += "\n# Over the lines and the column that a size which is off still shows.\n"
-    out += image("ground.png", "0", "0", 0, ("100%", OFF)) + image("ground.png", "0", "0", 0, (1, "100%"))
+    out += image("ground.png", "0", "0", 0, ("100%", OFF)) + image("ground.png", "0", "0", 0, (1, COVER_H))
     out += "\n# The key line, and the menu, in each size.  What comes first is painted on top.\n"
     for lines, columns, scale in KEYS:
         out += switch((lines, None, columns, None),

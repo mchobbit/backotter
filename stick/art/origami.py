@@ -336,7 +336,10 @@ def corner(side, name):
         facet(q, *t, PURPLE if side == "left" else YELLOW, amb=.54, dif=.66)
     g.shadow(q, "#08080C", .5, 7 * k, 0, 4 * k)
     g.put(q)
-    return straight(g.small(), "#08080C")
+    a = straight(g.small(), "#08080C")
+    if (side, name) == ("left", "large"):
+        a[:, 0, 3] = 0                  # off, it is this column, and longer than the small fold
+    return a
 
 
 # --- The menu's pieces -----------------------------------------------------------------------

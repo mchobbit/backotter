@@ -94,6 +94,24 @@ def png(path):
 
 # --- GRUB's layout ------------------------------------------------------------------------------
 
+def first_column(path):
+    """The colours of the first column of a PNG with an 8-bit palette.  Left of it is nothing, so each of
+    PNG's filters is simple there."""
+    data, at, idat = path.read_bytes(), 8, b""
+    while at < len(data):
+        n, kind = struct.unpack(">I4s", data[at:at + 8])
+        if kind == b"PLTE":
+            table = data[at + 8:at + 8 + n]
+        idat += data[at + 8:at + 8 + n] if kind == b"IDAT" else b""
+        at += 12 + n
+    (w, h), raw, above, out = size(path), zlib.decompress(idat), 0, []
+    for y in range(h):
+        kind, v = raw[y * (w + 1)], raw[y * (w + 1) + 1]
+        above = (v + (0, 0, above, above // 2, above)[kind]) % 256
+        out.append(table[3 * above:3 * above + 3])
+    return out
+
+
 def components(text):
     """A theme file's components: [(kind, {property: value}, [children])]."""
     tokens = re.findall(r'"[^"]*"|[{}+=]|[^\s{}+="]+(?:\+[^\s{}+="]+)?', re.sub(r"(?m)^\s*#.*$", "", text))
@@ -555,12 +573,14 @@ class OrigamiMenus(unittest.TestCase):
     def shown(self, theme, w, h):
         """({name: (x, y, width, height)} of the menu on top, its bar's Menu and place or None, its plate, the folds'
         places).  Every smaller menu that is on too is behind the plate, the sheet or the larger key line; one that is
-        off is one line or one column of the screen, which the plain ground covers."""
+        off is one line or one column of the screen.  The plain ground covers the line, and the column down to
+        above the hills; what may show below that is in left_over()."""
         at = f"{theme} {w}x{h}: "
         out, menus, plates, folds, bar = {}, {}, [], [], {}
         items = [c for c in layout("origami", theme, w, h) if c[0] in ("image", "boot_menu")]
         file = lambda c: c[1]["file"] if c[0] == "image" else c[1].style
-        covers = [i for i, c in enumerate(items) if file(c) == "ground.png" and c[2:] in ((0, 0, w, 32), (0, 0, 1, h))]
+        down = length(ORIGAMI.COVER_H, h)
+        covers = [i for i, c in enumerate(items) if file(c) == "ground.png" and c[2:] in ((0, 0, w, 32), (0, 0, 1, down))]
         self.assertEqual(len(covers), 2, at + "the ground over the first line and column")
         for i, c in enumerate(items):
             name, (x, y, cw, ch) = re.match(r"[a-z]+(-[a-z]+)?", file(c))[0], c[2:]
@@ -569,6 +589,8 @@ class OrigamiMenus(unittest.TestCase):
             if x + cw < 32 or y + ch < 32:          # off; a fold's comes before the ground
                 self.assertTrue(x + cw == 1 or y + ch < 32 or (w, h) not in REAL, f"{at}{file(c)}: {cw} columns show")
                 self.assertTrue(name.startswith("fold") or i > max(covers), f"{at}{file(c)} is off, and over the ground")
+                self.assertTrue(name in self.CLEAR or y + ch <= max(down, 32) or self.left_over(theme, w, h),
+                                f"{at}{file(c)} is off, and shows below the ground")
                 continue
             self.assertTrue(x + cw <= w and y + ch <= h, f"{at}{file(c)} is off the screen")
             if name.startswith("fold"):
@@ -610,6 +632,14 @@ class OrigamiMenus(unittest.TestCase):
                     self.assertNotIn(name, out, at + "twice")
                     out[name] = (x, y, cw, ch)
         return out, bar.get("at"), plates[0] if plates else None, folds
+
+    # Their first column is transparent: test_the_covers.
+    CLEAR = {"keys", "keys-other", "fold-left", "fold-right"}
+
+    def left_over(self, theme, w, h):
+        """Where the first column of a larger sheet that is off may show below the ground's column: on screens
+        narrower than 4:3."""
+        return theme.startswith("options-") and (3 * w < 4 * h or (w, h) not in REAL)
 
     def inside(self, box, msg, *covers):
         """BOX is behind COVERS, which are one above the other."""
@@ -669,6 +699,21 @@ class OrigamiMenus(unittest.TestCase):
                         near = bx if fx == 0 else w - bx - bw
                         self.assertGreaterEqual(near / fw + by / fh, 1 if (w, h) in REAL else .9, at + "a corner over the menu")
 
+    def test_the_ground_s_column_ends_above_the_hills(self):
+        """Over them it would be a dark line at the screen's left edge."""
+        ground = bytes.fromhex(ORIGAMI.GROUND[1:])
+        for theme in self.KINDS:
+            f = self.DIR / re.search(r'^desktop-image: "([^"]+)"', (self.DIR / theme).read_text(), re.M)[1]
+            self.assertEqual(size(f), (ORIGAMI.WIDTH, ORIGAMI.HEIGHT))
+            hills = next(y for y, c in enumerate(first_column(f)) if max(abs(a - b) for a, b in zip(c, ground)) > 8)
+            for w, h in few_for_origami():
+                top = h / 2 + (hills - ORIGAMI.HEIGHT / 2) * max(w / ORIGAMI.WIDTH, h / ORIGAMI.HEIGHT)
+                ends = [c[3] + c[5] for c in layout("origami", theme, w, h)
+                        if c[0] == "image" and c[1]["file"] == "ground.png" and c[2] == 0 and c[4] == 1 and "%" in c[1]["height"]
+                        and c[1]["width"] == "1"]
+                self.assertEqual(len(ends), 1, f"{theme} {w}x{h}")
+                self.assertLessEqual(ends[0], top, f"{theme} {w}x{h}: a dark line over the hills")
+
     def test_the_covers(self):
         """What stands on the ground's line and column, and a palette picture's own ground, is exactly the ground."""
         ground, sheet = (bytes.fromhex(c[1:]) for c in (ORIGAMI.GROUND, ORIGAMI.SHEET))
@@ -679,7 +724,7 @@ class OrigamiMenus(unittest.TestCase):
                 want = ground if name in ("name", "rows", "ground") else sheet
                 self.assertEqual({bytes(r[:3]) for r in (rows if name != "title" else rows[-1:])}, {want}, f.name)
                 self.assertEqual({bytes(r[-3:]) for r in rows}, {want}, f.name)
-            elif name.startswith("keys"):
+            elif name.startswith("keys") or f.name.startswith("fold") and "large" in f.name:
                 self.assertEqual(max(r[3] for r in png(f)[3]), 0, f.name + ": the first column shows")
 
     def test_which_size(self):
@@ -936,9 +981,12 @@ class FrameKind(unittest.TestCase):
             frames = sorted(FRAMES.glob(design + "-*.png"))
             for what in ("first", "options", "countdown", "after-enter", "command-line", "edit"):
                 self.assertTrue([f for f in frames if what in f.name], f"{design}: no {what} in {FRAMES}")
+            seen = {}
             for f in frames:
                 w, h, _, rows = png(f)
                 self.assertEqual(self.kind(w, h, b"".join(rows)), ("grub", design), f.name)
+                other = seen.setdefault((w, h, b"".join(rows)), f.name)
+                self.assertEqual(other, f.name, "the same picture twice: one was taken too early or too late")
 
     def test_every_size(self):
         """A screen of any size with a design's colours at its points, and nothing else right."""

@@ -1342,16 +1342,32 @@ fn datasets_mounted(sys: &Sys, sets: &mut [Value], mounts: &mut Vec<Value>) -> R
                 "ZFS: {name} (canmount=on) isn't mounted, as it is part of a boot environment that this system doesn't start: its files are no part of this dump"
             ));
         }
-        if let Some(p) = place.filter(|_| !other) {
+        // (Neither can the system, where it has no such directory and can't
+        // make it: in a dataset that is read-only itself.)
+        let cant = |p: &str| {
+            let holds = all
+                .iter()
+                .rev()
+                .filter(|m| inside(&m.file, tree).is_some_and(|at| at == "/" || below(p, &at)));
+            let on = holds.max_by_key(|m| m.file.len());
+            !sys.is_dir(p) && on.is_some_and(|m| inherited(sets, &m.spec, "readonly") == Some("on"))
+        };
+        if let Some(p) = place.filter(|p| !other && !cant(p)) {
             let key = d.get_str("keystatus") == Some("unavailable");
+            let none = !sys.is_dir(&p);
             whys.push(format!(
-                "{name} isn't mounted at {tree}{p}{}{}",
+                "{name} isn't mounted at {tree}{p}{}{}{}",
                 if at.is_empty() {
                     String::new()
                 } else {
                     format!(" (but at {})", at.join(", "))
                 },
-                if key { ": its key isn't loaded" } else { "" }
+                if key { ": its key isn't loaded" } else { "" },
+                if none {
+                    " (the system has no such directory yet: it makes it when it starts)"
+                } else {
+                    ""
+                }
             ));
         }
         let off: Vec<String> = at.iter().filter_map(|p| inside(p, tree)).collect();
@@ -2264,7 +2280,8 @@ __EOF__
         "zroot/var /var off",
     ];
 
-    /// Which datasets of POOL (name, mountpoint, canmount) the dump has as
+    /// Which datasets of POOL (name, mountpoint, canmount; "readonly" if it
+    /// is) the dump has as
     /// mounted, and its mounts' targets, when `mount -p` says MOUNTED
     /// ("dataset place").
     fn mounted(
@@ -2286,6 +2303,10 @@ __EOF__
             .iter()
             .map(|l| {
                 let w = words(l);
+                let mut own = Obj::new();
+                if w.get(3).is_some_and(|p| p == "readonly") {
+                    own.put("readonly", Obj::new().set("value", "on").build());
+                }
                 let on = mounted.iter().any(|m| words(m)[0] == w[0]);
                 Obj::new()
                     .set("name", w[0].as_str())
@@ -2293,7 +2314,7 @@ __EOF__
                     .set("mountpoint", w[1].as_str())
                     .set("canmount", w[2].as_str())
                     .set("mounted", if on { "yes" } else { "no" })
-                    .set("properties", Obj::new().build())
+                    .set("properties", own.build())
                     .build()
             })
             .collect();
@@ -2365,6 +2386,26 @@ __EOF__
             assert_eq!(names, want);
             assert_eq!(at_, ["/", "/opt", "/home"]);
         }
+        // One that the system can't mount either: no such directory, in a
+        // dataset that is read-only itself.  A directory it would make is
+        // told of.
+        let ro = at("zroot/ro /ro");
+        let with = |sub: &'static str| [&POOL[..], &["zroot/ro /ro on readonly", sub]].concat();
+        let (done, _) = mounted(
+            &t,
+            &with("zroot/ro/in /ro/in on"),
+            &[&root, &opt, &home, &ro],
+        );
+        assert_eq!(done.unwrap().0, format!("{want} zroot/ro"));
+        refused(
+            mounted(
+                &t,
+                &with("zroot/in /home/in on"),
+                &[&root, &opt, &home, &ro],
+            )
+            .0,
+            "zroot/in isn't mounted at /mnt/bko-src/home/in (the system has no such directory yet",
+        );
         // Without zfs_enable the system mounts none by itself.
         t.file(&rc, "zfs_enable=\"NO\"\n");
         assert_eq!(

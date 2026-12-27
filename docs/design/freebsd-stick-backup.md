@@ -248,8 +248,11 @@ fallback for UFS.
 What the caller must do first, or the dump refuses:
 
 - mount the system's `/` at the tree, and everything the system itself mounts
-  at its start under it: fstab's lines and the ZFS datasets (`zfs mount -a`);
-- import its pools with `-R` at the same directory;
+  at its start under it: fstab's lines; the ZFS datasets of `zfs mount -a`;
+  and, each by its name, the datasets below the started boot environment with
+  `canmount=noauto` and a real mount point, which `zfs mount -a` leaves out;
+- import its pools with `-R` at the same directory: the one it starts from and
+  those its `zpool.cache` lists;
 - mount nothing of another disk outside the tree.
 
 The rule behind the ones below: whatever the PC mounts at its start is
@@ -266,7 +269,8 @@ described rightly, or refused by name.  Nothing passes in silence.
   `canmount=on` and a real mount point, and each below the started boot
   environment whose `canmount` isn't `off`.  One of these that isn't mounted
   at its place in the tree is refused by name, except in a boot environment
-  that isn't started (a warning names it).  Any other dataset (D6:
+  that isn't started (a warning names it), and except where the PC can't
+  mount it either: its mount point is missing in a read-only dataset.  Any other dataset (D6:
   `canmount=noauto`, no real mount point) is never refused: the dump gives it
   as a live one does, `"mounted": "no"` beside its `canmount` and
   `mountpoint`, even when the opener has it mounted somewhere to look into

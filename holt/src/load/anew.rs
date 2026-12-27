@@ -1449,7 +1449,7 @@ mod tests {
                 ));
                 assert_ne!(there(), was, "{how} {at} {len}");
             }
-            sh(&crate::testutil::stop_md(&node));
+            sh(&crate::load::open::stop_md(&node));
         }
     }
 

@@ -13,6 +13,7 @@ pub mod print;
 
 pub(crate) mod abroot;
 pub(crate) mod arch;
+pub mod backupstore;
 pub(crate) mod blockdev;
 pub(crate) mod boot;
 pub(crate) mod bootcode;

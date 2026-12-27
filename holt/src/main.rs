@@ -257,10 +257,15 @@ fn command(args: &[String]) -> ExitCode {
             ExitCode::from(bko_holt::snapcore::recovery_key_main(&args[1..]))
         }
         Some("stick") => ExitCode::from(bko_holt::stick::main(&args[1..])),
+        // Not in the usage: the FreeBSD stick's partition 4, for tests and
+        // repairs.  Its `open` refuses under BKO_HOLT_NO_COMMIT itself.
+        Some("stick-slice") => ExitCode::from(bko_holt::stick::slice4::main(&args[1..])),
         Some("recovery-words") => ExitCode::from(bko_holt::recoverycmd::main(&args[1..])),
         Some("luks-headers") => ExitCode::from(bko_holt::luksfetch::main(&args[1..])),
         Some("snapshot-layout") => ExitCode::from(bko_holt::snaplayout::main(&args[1..])),
         Some("source") => ExitCode::from(bko_holt::source::main(&args[1..])),
+        // Not in the usage: the backup store by hand, for tests.
+        Some("store") => ExitCode::from(bko_holt::backupstore::cmd::main(&args[1..])),
         // Not in the usage: run by load's close, partition and boot stages.
         Some("snapcore-boot-areas" | "boot-areas") => {
             ExitCode::from(bko_holt::load::snapcore::boot_areas_main(&args[1..]))

@@ -73,6 +73,10 @@ def tag(root, name, target="target", src=True, days=10, kib=4):
     return t
 
 
+STICK_BIN = "stick/layer/usr/local/bin"
+STICK = ("bko-store", "bko-stick-backup")       # what holt/tests/backup_store.rs runs
+
+
 class HostPrune(unittest.TestCase):
     """What the tests of holt-warm-host.sh prune share: a root in a temporary directory, its last
     name its own (the prune goes by ROOT's last name/TAG when it looks for a tag in open files and
@@ -244,7 +248,7 @@ class HostTest(unittest.TestCase):
         wr(os.path.join(bin_, "rustup"), "#!/bin/sh\n[ \"$1 $2\" = \"run 1.94.1\" ] || exit 1\necho rustc 1.94.1\n", 0o755)
         wr(os.path.join(bin_, "cargo"),
            f"#!/bin/sh\n{{ echo \"pwd=$(pwd -P)\"; echo \"tc=$RUSTUP_TOOLCHAIN\"; echo \"target=$CARGO_TARGET_DIR\";"
-           f" echo \"tmp=$TMPDIR\"; [ -d \"$TMPDIR\" ] && echo tmpdir-exists; echo \"args=$*\";"
+           f" echo \"tmp=$TMPDIR\"; [ -d \"$TMPDIR\" ] && echo tmpdir-exists; echo \"args=$*\"; echo \"stick=$BKO_HOLT_NEED_STICK\";"
            f" echo \"cpus=$CARGO_BUILD_JOBS,$RUST_TEST_THREADS debug=$CARGO_PROFILE_DEV_DEBUG\"; }} >>{self.log}\n"
            "exit ${CARGO_RC:-0}\n", 0o755)
         self.dir = os.path.join(os.path.realpath(self.t), "holt-warm", "f14")
@@ -267,6 +271,7 @@ class HostTest(unittest.TestCase):
         self.assertIn(f"tmp={self.ram}/holt-warm-f14.", log)
         self.assertIn("tmpdir-exists\n", log)
         self.assertIn("args=test --offline --lib stick::\n", log)
+        self.assertIn("stick=1\n", log)                          # its tests of the stick's programs may not skip
         self.assertTrue(os.path.isfile(os.path.join(self.dir, ".last-used")))
         self.assertEqual(os.listdir(self.ram), [], "TMPDIR left behind")
 
@@ -314,6 +319,9 @@ class MacSide(unittest.TestCase):
         wr(os.path.join(self.repo, "holt", "src", "main.rs"), "fn main() {}\n")
         wr(os.path.join(self.repo, "holt", "target", "debug", "big"), "not synced\n")
         wr(os.path.join(self.repo, "docs", "design", "holt-json.md"), "# codes\n")
+        for n in STICK:
+            wr(os.path.join(self.repo, STICK_BIN, n), f"# {n}\n", 0o755)
+        wr(os.path.join(self.repo, STICK_BIN, "bko-other"), "# read by no test of holt's\n", 0o755)
         self.bin = os.path.join(self.t, "bin")
         self.calls = os.path.join(self.t, "calls")
         # ssh [-o X]... HOST CMD: CMD here, with HOST logged; rsync with HOST:PATH as PATH.
@@ -415,6 +423,7 @@ class Mac(MacSide):
         self.assertFalse(os.path.exists(os.path.join(d, "src", "holt", "target")), "target/ synced")
         self.assertTrue(os.path.isfile(os.path.join(d, "src", "testvm", "test2", "classes.json")))
         self.assertTrue(os.path.isfile(os.path.join(d, "src", "docs", "design", "holt-json.md")))
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "src", STICK_BIN))), sorted(STICK))
         self.assertTrue(os.path.isfile(os.path.join(d, ".holt-warm-host.sh")))
         self.assertTrue(os.path.isfile(os.path.join(d, ".last-used")))
         c = self.calls_()

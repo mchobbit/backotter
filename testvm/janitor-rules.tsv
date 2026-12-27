@@ -117,6 +117,7 @@
 /bkoscratch/mondo-stick/*	record	days=14	archive-then-delete	results	*	the restores of saved Mondo backups in the rescue image by testvm/mondo/stick.sh (its --out): records, layout, fsmeta lists, comparison, report.txt; after a failure also NAME/state/, the restored disk (up to 5 GB), which wants deleting by hand once it is understood
 /mnt/bko-ram/mondo-stick-*	record	-	report	-	*	stick.sh's disks, one dir a run; listed only: /mnt/bko-ram is protected (stick.sh deletes them itself, after a failure too)
 /bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
+/mnt/bko-ram/fsb-slice	record	-	report	-	*	fsb_cuts.py's and freebsd-slice-qemu.py's WORK (partition 4 of the FreeBSD stick); listed only: /mnt/bko-ram is protected (whoever ran them deletes it)
 /mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
 /bkoscratch/debian14-rehearse	record	days=14	archive-then-delete	results	*	debian14-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
 /mnt/bko-ram/debian14-rehearse	record	-	report	-	*	debian14-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/debian14-rehearse)

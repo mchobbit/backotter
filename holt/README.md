@@ -1084,6 +1084,12 @@ cargo test
 - `tests/bs2_plan.rs`: BackShot2's tier 0 (docs/design/backshot2.md), each
   drifted layout planned and held to the same invariants; a no-op unless
   `BS2_PLAN_JOBS` names a file of jobs (results to `BS2_PLAN_OUT`).
+- `tests/backup_store.rs`: the backup store (`src/backupstore.rs`) against
+  the programs it shares its files with.  bko-store gets the same input and
+  must write the same; a repository made by the rustic-bko that
+  `BKO_HOLT_TEST_RUSTIC` names is recorded and scanned; and bko-rescue's own
+  reader, from the crate `BKO_HOLT_TEST_RESCUE` names, takes the scan.
+  gate:holt runs it with all of them.
 - `tests/corpus_build.rs` (ignored by default): builds the corpus from raw
   dumps, `BKO_HOLT_CORPUS_RAW` to `BKO_HOLT_CORPUS_OUT`, on the host that
   holds them (`tests/corpus/README.md`, "Rebuilding it").
@@ -1130,7 +1136,10 @@ BKO-HOLT-TEST-SKIPPED: load::codes::tests::the_spec_lists_every_code: .../docs/d
 
 A gate that has what a test needs makes that a failure:
 `BKO_HOLT_NEED_SPEC=1` says docs/design/holt-json.md is there
-(`the_spec_lists_every_code`), `BKO_HOLT_NEED_ROOT=1` that the tests run as
+(`the_spec_lists_every_code`), `BKO_HOLT_NEED_STICK=1` that the stick's
+bko-store and bko-stick-backup are in stick/ beside holt/, with python3 and
+bash (`tests/backup_store.rs`; testvm/holt-warm sends them and sets it),
+`BKO_HOLT_NEED_ROOT=1` that the tests run as
 root with what the root-only ones need (`kernel_flags_cleared_as_root` of
 `src/load/unflag.rs`, which isn't ignored, needs inode flags on `$TMPDIR`'s
 filesystem).  The root-only ones, for a throwaway guest (`--ignored

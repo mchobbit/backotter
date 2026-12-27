@@ -81,35 +81,61 @@ in the slice (no BSD label inside), named `BKOBACKUP`, mounted `noatime`.**
 
 ### Why not soft updates
 
-This reverses the obvious choice, because of what the lab showed.  Each test
-wrote small files with `fsync`, made a repository, and then killed the
-machine **[lab]**:
+This reverses the obvious choice.  Step 3 repeated the first lab's test, 24
+power cuts for each variant, at 0.2 to 40 seconds.  A guest wrote small files,
+each with `fsync`, and said so on the console once `fsync` had ended.  A file
+it had named and that was gone or wrong afterwards counts as lost **[lab]**:
 
-| UFS2 variant | Power cut | After `fsck_ffs -p` |
-|---|---|---|
-| soft updates + journal | at once | all files gone |
-| soft updates + journal | 2 s after `sync` | all files gone |
-| soft updates + journal | after 35 s | the top folder left, all files gone |
-| soft updates | at once, and after 35 s | all files gone |
-| none | at once | every file there |
+| UFS2 variant | Files | Named | Lost after `fsck_ffs -p` | Cuts where `-p` gave up | Lost after a full repair |
+|---|---|---|---|---|---|
+| soft updates | each in a new folder | 13,653 | **13,653** | 0 | - |
+| soft updates + journal | each in a new folder | 12,495 | **12,495** | 0 | - |
+| soft updates | in 7 old folders | 15,735 | **3,806** | 0 | - |
+| soft updates + journal | in 7 old folders | 14,911 | **3,332** | 0 | 3,332 |
+| soft updates | new folders, and `fsync` of every folder up to the root | 9,499 | 0 | 0 | - |
+| soft updates + journal | the same | 11,626 | 0 | 0 | - |
+| none, as `newfs` makes it | each in a new folder | 15,004 | 0 | **16** | **1,679** |
+| none, as `newfs` makes it | in 7 old folders | 13,667 | 0 | **6** | **583** |
+| **none, every inode prepared** | each in a new folder | 13,851 | 0 | 2 | 0 |
+| **none, every inode prepared** | in 7 old folders | 14,588 | 0 | 0 | 0 |
 
-Each time fsck ended well and called the file system clean.  So a backup tool
-could have written a file, been told it was safe, and lost it.  Why `fsync`
-didn't keep the folders above the files wasn't looked into.
+A backup program makes the repository's folders once and then only writes
+files into them, so the last line is the usual case.
 
-Without soft updates, a real rustic backup was cut 3 seconds in.  All 4
-repository files were there afterwards, `check` passed, the next backup
-finished, and `check --read-data` passed **[lab]**.
+**Why soft updates lose synced files.**  It isn't a fault of the lab: the
+files' names were missing from the raw stick before any fsck ran.  With soft
+updates, `fsync` of a file writes the file and its name in its own folder.  It
+doesn't write the names of new folders further up.  Those follow about 30
+seconds later for each level, and `sync` doesn't wait for them.  Until then
+nothing leads to the file.  A folder that has grown has the same gap, which is
+why files in old folders are lost too **[lab]**.  Syncing every folder up to
+the root closes it, but rustic doesn't do that.  Afterwards `fsck_ffs -p` calls
+the file system clean, so nobody is told.
 
-Two details for the builder:
+**Why "none" alone isn't enough.**  `newfs` prepares only the first 256 inodes
+of each cylinder group, and the kernel prepares the others when they are
+needed.  How far it got is written late when soft updates are off.  After a
+cut, fsck takes every inode past the old mark as unused.  `fsck_ffs -p` then
+gives up, and the full repair deletes the files.  The first bad inode was
+number 257, the first one past the mark **[lab]**.
+
+**So the program runs** `newfs -O 2 -c 32768 -i 524288`: groups of 128 MiB with
+256 inodes each, all prepared by `newfs`.  A slice of 4 GiB then has 8,192
+inodes and one of 53 GiB about 108,000; a backup needs a few.  This was
+added in step 3, and accepted.  The program gives the number of free inodes
+before the `YES` and while partition 4 is mounted; step 5 refuses or warns
+when a backup could run out of them.
+
+In the 2 cuts where `-p` still gave up, a folder was being made at that very
+moment.  The full repair lost no named file there.
+
+Details for the builder:
 
 - `newfs` on 15.1 turns soft updates on unless told otherwise.  `newfs` then
   `tunefs -n disable` turned them off **[lab]**.  The program reads the flags
-  back and refuses to go on if either is set.
-- Folder writes are then synchronous, so creating many files is slower.
-  Creating a repository (256 folders) on a real slow stick must be timed in
-  step 3 **[not measured]**.  Packs are large files, so the backup itself
-  should hardly change **[inferred]**.
+  and the number of inodes back, and refuses to go on if they are wrong.
+- Folder writes are then synchronous, so creating many files is slower.  The
+  times are in "What step 3 measured".
 
 ### Why not the others
 
@@ -127,9 +153,10 @@ it.  The read-back check after each backup is therefore not optional.
 ### Power cuts
 
 Before every mount the program runs `fsck_ffs -p`.  A file system that isn't
-clean can't be mounted for writing anyway **[lab]**.  If fsck fails, the run
-stops, writes nothing, and names the command for a full check.  It never runs
-`fsck -y` by itself.
+clean can't be mounted for writing anyway, unless soft updates are on
+**[lab]**.  If that quick repair
+gives up, the program says that partition 4 is damaged, that it can't repair
+it and that the older backups may not be readable, and stops (D9).
 
 ### Marker and layout
 
@@ -156,6 +183,10 @@ So the next run looks at 4 GiB, and:
   `stick_id`.  bko-rescue offers the same before a restore;
 - any other file system: refused, unless `--wipe-old-backups` is given, which
   the confirm screen names;
+- a `BKOBACKUP` with another signature beside it, or larger than its place:
+  refused as BackOtter's own damaged backups.  `--wipe-old-backups` gives them
+  up too, with the same warning.  It never wipes backups that the program
+  recognises and can use;
 - nothing: a first run.
 
 This is better than Linux, where a new image overwrites the start of the old
@@ -187,16 +218,47 @@ The order, with every check that can refuse before the first write:
    MBR disk id (0x90909090 **[lab]**), so neither tells two sticks apart.
 2. Save sector 0 and `gpart backup` in RAM and on slice 3, with a short text
    saying how to put them back.
-3. Write `stick_id` to `stick.json` on slice 3 if it has none.
+3. Write `stick_id` to `stick.json` on slice 3 if it has none.  A
+   `stick.json` that a power cut took away in the middle of its rename is
+   written again from `stick.json.new`.
 4. Add the slice.  Read sector 0 back: only entry 4's 16 bytes may differ.
-   Otherwise write the saved sector back and stop.
-5. `newfs`, turn soft updates off, check the flags, mount, write the marker.
+   Otherwise take the entry out again with `gpart delete`, compare, and stop:
+   only if `gpart add` ran, and the disk's name, serial, model and size are
+   still the stick's.
+   The saved sector is never written back from the running stick: FreeBSD
+   refuses to write to a disk whose root is mounted, and with
+   `kern.geom.debugflags=16` the write works but the running system loses its
+   root **[lab]**.  If `gpart delete` doesn't help, the program names the saved
+   copy and how to write it back on another computer.
+5. Clear the first and the last MiB of the slice, `newfs`, turn soft updates off, check the flags, mount, write the marker.
 
 **A stopped run** is finished by the next one when slice 4 is at the exact
 place and holds nothing, or an empty `BKOBACKUP` without a marker.  The
 confirm screen says so.  Anything else is refused.
 
-The slice ends at 2 TiB on larger sticks, MBR's limit.
+**After a new image**, `stick.json` has a new `stick_id` and the marker still
+the old one.  Before the entry goes back, slice 3 gets
+`backotter/stick-backup/keep-backups.json` with the new ID; it goes once the
+marker has that ID, at the latest in the next run.  So a run stopped in
+between is finished by the next, and a marker of any other stick is still
+refused.
+
+**Known fault, not fixed for now** (user, 2026-12-27; stick-promises.md, W6 and
+N11).  When the main superblock of a `BKOBACKUP` is damaged, the program sees
+nothing in its place, and formats it after the `YES`.  What a repair would need
+was tried and is on the branch `feat/fsb-slice-sb`, not reviewed:
+
+- `newfs` with our options puts copies of the superblock at sector 192 of the
+  slice and then every 262,144 sectors (128 MiB) **[lab]**;
+- an unfinished `newfs` leaves the number 0x19960408 in the main one, so it can
+  be told from damage **[lab]**;
+- `fsck_ffs -y -b SECTOR` puts the main one back from a copy, and switches soft
+  updates on again **[lab]**.
+
+The slice ends at 2 TiB on larger sticks, MBR's limit.  It has at least 4 GiB,
+so a stick needs 8 GiB (8.6 GB): one sold as "8 GB" has about 7.45 GiB and is
+refused.  The program says "use a 16 GB stick or larger", and the README must
+too (step 6).
 
 ## 4. The PC's own system
 
@@ -399,7 +461,8 @@ one.  The PC's disk images kept their SHA-256.
 | Swap | noted, not read | |
 | gmirror, graid, gstripe, gconcat, gjournal | refused | only once load makes them |
 | MBR disk with a BSD label inside | refused | when dump and load are shown to handle it |
-| A file system the system doesn't mount | refused | |
+| A file system the system doesn't mount, not ZFS | refused | |
+| A ZFS dataset the system doesn't mount at start | named; PARTIAL if it holds files (D6) | |
 | Two installed systems | refused | |
 | Linux or Windows, alone or beside FreeBSD | refused; for Linux, "use the Linux stick" | |
 
@@ -409,8 +472,8 @@ A refusal names the partition and the reason, and nothing has been written.
 
 rustic-bko saves mode, owner, times, hard links, file flags, ACLs and extended
 attributes; the dump saves the partition table, boot code, file system
-settings, pool and dataset properties **[read]**.  The restore output doesn't
-change in this plan.
+settings, pool and dataset properties **[read]**.  The restore output changes
+in one place only: the top folder's own metadata comes back (D5).
 
 Not saved, and said on the first screen when present:
 
@@ -506,11 +569,64 @@ it reads the stick and not memory **[inferred to be enough]**.
 
 - *Stick full*: FAIL, naming the space needed; older backups stay.
 - *Stick pulled out or failing*: FAIL; the next run repairs with `fsck -p`.
+  The program speaks of damage only when `fsck_ffs` itself ran on the stick and
+  gave up, and names no device that may be another disk's by then.
 - *A file that can't be read*: listed, PARTIAL.
-- *Ctrl-C*: blocked only while sector 0 is written; otherwise it closes
-  everything and ends FAIL.
+- *Ctrl-C*, and SIGTERM and SIGHUP: held back, and looked at between two steps;
+  then it closes everything and ends FAIL.  A command that writes, such as
+  `newfs`, is finished first.  A second Ctrl-C ends the program at once.
 - *Always*: unmount, export, detach, in reverse order.  If that fails, say
   what is still open; the PC's disk is still only open for reading.
+
+## What the stick promises
+
+The shared list for both sticks is stick-promises.md, and it covers the FreeBSD
+stick too.
+
+The user's rule (2026-12-27): the software does what we say it does, and
+doesn't do what we say it doesn't.  So each line here is said to users in the
+README in the same sense, and has a test that fails when the line is untrue.
+Step 7 lists the test beside each line; a line without one is taken out of the
+README or the first version isn't done.  Whoever changes the behaviour changes
+the line, the README and the test in the same commit.
+
+It will:
+
+- **W1** open everything the PC would open at a normal start, or stop and name
+  what it couldn't open;
+- **W2** back up everything it opened, or name what it left out;
+- **W3** end PASS only when the backup is complete, but for what W5 names, and
+  was read back and checked; PARTIAL when it is checked but data is missing;
+  FAIL otherwise;
+- **W4** name every ZFS dataset the PC doesn't mount at start, back up the
+  rest, and end PARTIAL if one of them holds files;
+- **W5** say before the start what is never saved: ZFS snapshots, holds,
+  bookmarks and clones, the contents of ZFS volumes, other boot environments,
+  sockets, swap (volumes and boot environments also make it PARTIAL);
+- **W6** keep the older backups on the stick, whatever happens to a new one
+  (**BROKEN** for a damaged partition 4, known and not fixed for now, user,
+  2026-12-27: stick-promises.md);
+- **W7** ask for `YES` before the first write to the stick, but for its own
+  notes in memory;
+- **W8** restore `/`'s own mode, owner, flags, times, ACLs and extended
+  attributes (D5);
+- **W9** after a power cut, go on as usual when the quick repair of partition 4
+  is enough; when it isn't, say that partition 4 is damaged and can't be
+  repaired, and stop (D9).
+
+It won't:
+
+- **N1** write anything to the PC's disks during a backup;
+- **N2** write to any disk but the stick it was started from during a backup
+  (a restore writes to the disk the person picks and confirms);
+- **N3** touch external USB disks or SD cards (it lists them);
+- **N4** guess which disk a name means: it refuses, by name;
+- **N5** back up an encrypted (GELI or ZFS) disk in the first version: it
+  refuses;
+- **N6** show or log the password, or store it on any disk (it is kept in
+  memory while the program runs);
+- **N7** know about disks that aren't plugged in, or data it can't see: the
+  README says that this stays the person's to check.
 
 ## 8. The other BSD images
 
@@ -567,7 +683,7 @@ One agent each.  Effort is a rough estimate, before review.
 | 4 | The store and the scan list in Rust; the same-files test against `bko-store` | medium |
 | 5 | `stick-backup`: room, password, confirm, backup, check, results | large |
 | 6 | bko-rescue lists slice 4's backups; loader entry, console items 5 and 6, image size check, README | medium |
-| 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels; **first version done** | medium |
+| 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels, a test beside each promise; **first version done** | medium |
 | 8 | GELI: opener, dump, restore through bko-rescue, rehearsals | medium |
 | 9 | The real run, then the image round, both when the user says so | small |
 
@@ -578,6 +694,28 @@ rules; step 5 needs 2, 3 and 4.
 
 All four answered as recommended (user, 2026-12-27).  For D4, x13 now runs the
 user's own FreeBSD: ask again before anything erases it.
+
+- **D6** (user, 2026-12-27: agreed).  The stick opens everything the PC would
+  open at a normal start, or refuses, naming what it couldn't open: the person
+  can't mount anything on a PC that is switched off.  A ZFS dataset the PC
+  itself wouldn't mount at start (`canmount=noauto`, no real mount point) is
+  looked into read-only and named, as on Linux; if it holds files, the rest is
+  backed up and the run ends PARTIAL.
+- **D8** (user, 2026-12-27).  "Unless the OS explicitly makes something
+  impossible, all promises must be identical", on the Linux stick and the BSD
+  sticks alike.  More work or another design is no reason for a difference.
+- **D9** (user, 2026-12-27; replaces D7 for the moment).  "Our policy is that
+  we can't recover from corrupted archives."  The quick `fsck_ffs -p` after a
+  power cut stays.  When it isn't enough, the program says that partition 4 is
+  damaged and can't be repaired, and stops.
+- **D7** (user, 2026-12-27; **set aside by D9**: offer the repair).  When the quick repair of
+  partition 4 isn't enough after a power cut, the program explains, repairs
+  only after `YES`, then checks the older backups.
+- **D5** (user, 2026-12-27: yes).  With `--as-path /` a snapshot has no entry
+  for `/` itself, so its mode, owner, flags, times, ACLs and extended
+  attributes would be lost.  The backup records them (`snapshot_root`, as on
+  Linux) and `bko-holt load` puts them back on FreeBSD.  This changes restore
+  output: the user sees the comparison before it goes into `main`.
 
 - **D1.** Partition 4 will be FreeBSD's own file system, UFS, so a Linux or
   Windows PC can't be relied on to open it.  Is that all right?
@@ -603,7 +741,7 @@ afterwards.  A power cut was QEMU killed with SIGKILL, the stick a raw file.
 | Add slice 4 with the root mounted | works; one sector written; entries 1 to 3 and boot code unchanged |
 | Boot with slice 4 | UEFI and BIOS both boot |
 | Power cuts, soft updates on, with or without the journal (11 cuts) | the files just written were lost every time |
-| Power cuts, soft updates off (2 cuts) | no file lost; step 3 must repeat this many more times |
+| Power cuts, soft updates off (2 cuts) | no file lost; repeated in step 3, below |
 | Read-only open of UFS, ZFS, GELI | 0 writes each |
 | Backup of a UFS guest to slice 4, 3.9 GiB in 29,006 files | 12.5 s; `check --read-data` passes |
 | Restore of it with `bko-holt load` to a blank disk | done twice; the second disk boots to its login by BIOS (the first was spoilt by the lab's own kill, see section 9) |
@@ -614,3 +752,49 @@ Not checked: a real stick; ZFS and GELI from backup to restore; ACLs and
 extended attributes in that comparison; `zpool import -f`; Linux reading the
 slice; the loader's menu entry; bko-rescue with slice 4; compression levels.
 The GELI check used a disk made for it, with a key file, not a passphrase.
+
+## What step 3 measured, 2026-12-27
+
+On chopin, FreeBSD 15.1-RELEASE-p8 in the same image, the stick a raw file on a
+USB 2 port of QEMU.  The scripts are `testvm/realworld/fsb_cuts.py` and
+`testvm/realworld/freebsd-slice-qemu.py`.  The table of file systems is in
+section 2.
+
+**Real backups.**  The stick's own rustic-bko made a repository and then one
+small backup after another, and the power was cut at 0.2 to 40 seconds:
+
+| UFS2 variant | Cuts | Backups finished before the cut | Repositories fit for use afterwards |
+|---|---|---|---|
+| soft updates | 24 | 1,081 | **0** |
+| none, as `newfs` makes it | 24 | 997 | 24 |
+| none, every inode prepared | 24 | 964 | 24 |
+
+"Fit for use": `fsck_ffs -p` ended well, every finished backup was there,
+`check --read-data` passed, the next backup finished, and the check passed
+again.  These repositories were too small to reach inode 257, so the second
+line doesn't show section 2's inode problem.
+
+**Cuts while partition 4 is added.**  48 cuts at chosen steps (saving, adding,
+formatting, mounting), 16 of them with older backups from before a new image.
+The next run finished all 48, sector 0 differed only in entry 4, and the older
+backups were there every time.
+
+**When `fsck_ffs -p` gives up.**  Files were written and the power cut, again
+and again, until it did: after 26 cuts with `newfs`'s own geometry.  The
+program refused with the text of W9 (D9).  A second refused run left
+partition 4 the same byte for byte, and still damaged.  With our geometry it gave up in two
+of four such runs, and not once in 40 cuts in each of the other two.
+
+**Times** on a stick of 32 GiB held to 4 MB/s, for three limits on writes a
+second.  This is not a real stick:
+
+| Writes a second | Adding partition 4, all of it | `newfs` alone | 256 folders | 40 MB file |
+|---|---|---|---|---|
+| 30 | 34 s | 7 s | 37 s | 22 s |
+| 100 | 12 s | 2 s | 10 s | 11 s |
+| no limit | 7 s | 1 s | 5 s | 11 s |
+
+The 256 folders are made once, for a new repository.  With soft updates they
+take under 1 second, because they aren't on the stick yet when it ends.
+
+Not checked: a real stick, its own cache, and pulling it out.

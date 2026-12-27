@@ -227,8 +227,8 @@ impl Config {
     /// # Errors
     ///
     /// Why V isn't a config this bko-backup reads.
-    #[allow(clippy::too_many_lines, reason = "the config, key by key")]
     pub fn from_json(v: &Value) -> Result<Self, String> {
+        // autorewritten
         keys(
             v,
             "",
@@ -249,127 +249,47 @@ impl Config {
                 "room",
             ],
         )?;
-        if v.get_str("format") != Some(FORMAT) {
-            return Err(format!("format isn't {FORMAT:?}"));
-        }
-        match v.get("schema").and_then(Value::as_u64) {
-            Some(SCHEMA) => {}
-            Some(n) => return Err(format!("schema {n}: this bko-backup reads schema {SCHEMA}")),
-            None => return Err("no schema".into()),
-        }
-        let target = target(need(v, "target")?)?;
-        let repository_id = string(v, "repository_id", "")?;
-        if repository_id.len() != 64
-            || !repository_id
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(format!(
-                "repository_id {repository_id:?}: 64 lowercase hex digits"
-            ));
-        }
-        let disks = strings(need(v, "disks")?, "disks")?;
-        if disks.is_empty() {
-            return Err("disks: no disk recorded".into());
-        }
-        unique(&disks, "disks")?;
-        let left_out = list(v, "left_out")?
-            .iter()
-            .enumerate()
-            .map(|(i, e)| left_out(e, &format!("left_out[{i}]")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let excludes = match v.get("excludes") {
-            None => Vec::new(),
-            Some(e) => strings(e, "excludes")?,
-        };
-        for e in &excludes {
-            exclude_plain(e)?;
-        }
-        unique(&excludes, "excludes")?;
-        let hooks = list(v, "hooks")?
-            .iter()
-            .enumerate()
-            .map(|(i, h)| hook(h, &format!("hooks[{i}]")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let names: Vec<String> = hooks.iter().map(|h| h.name.clone()).collect();
-        unique(&names, "hooks' names")?;
-        let keyboard_at_setup = match v.get("keyboard_at_setup") {
-            None => None,
-            Some(k) => Some(keyboard(k)?),
-        };
-        let password_hint = match v.get("password_hint") {
-            None => None,
-            Some(_) => Some(hint(&string(v, "password_hint", "")?)?),
-        };
-        let flag = |k: &str| match v.get(k) {
-            None => Ok(false),
-            Some(Value::Bool(b)) => Ok(*b),
-            Some(_) => Err(format!("{k}: not true or false")),
-        };
-        let asked_all = flag("asked_all")?;
-        let recovery_key = flag("recovery_key")?;
-        let keep = match v.get("keep") {
-            None => Keep::default(),
-            Some(k) => keep(k)?,
-        };
-        let room = match v.get("room") {
-            None => Room::default(),
-            Some(r) => room(r)?,
-        };
+        format_and_schema(v)?;
+        // Of several mistakes the first one read is the one said, so the
+        // order of these lines is part of what a user sees.
         Ok(Config {
-            target,
-            repository_id,
-            disks,
-            left_out,
-            asked_all,
-            excludes,
-            hooks,
-            keyboard_at_setup,
-            password_hint,
-            recovery_key,
-            keep,
-            room,
+            target: target(need(v, "target")?)?,
+            repository_id: repository_id(v)?,
+            disks: disks(v)?,
+            left_out: each(v, "left_out", left_out)?,
+            excludes: excludes(v)?,
+            hooks: hooks(v)?,
+            keyboard_at_setup: v.get("keyboard_at_setup").map(keyboard).transpose()?,
+            password_hint: password_hint(v)?,
+            asked_all: flag(v, "asked_all")?,
+            recovery_key: flag(v, "recovery_key")?,
+            keep: v.get("keep").map(keep).transpose()?.unwrap_or_default(),
+            room: v.get("room").map(room).transpose()?.unwrap_or_default(),
         })
     }
 
-    /// As config.json holds it: every key written, defaults too.
+    /// As config.json holds it: every key written, defaults too, but a
+    /// keyboard, hint or path that isn't known.
     pub fn to_json(&self) -> Value {
-        let target = match &self.target {
-            Target::Local { uuid } => Obj::new().set("kind", "local").set("uuid", uuid.as_str()),
-            Target::Rest { url } => Obj::new().set("kind", "rest").set("url", url.as_str()),
-        };
-        let left_out: Vec<Value> = self
-            .left_out
-            .iter()
-            .map(|l| {
-                let o = match &l.id {
-                    LeftOutId::Uuid(u) => Obj::new().set("uuid", u.as_str()),
-                    LeftOutId::Partuuid(u) => Obj::new().set("partuuid", u.as_str()),
-                    LeftOutId::Held { partuuid, holds } => Obj::new()
-                        .set("partuuid", partuuid.as_str())
-                        .set("holds", holds.as_str()),
-                    LeftOutId::Dataset(d) => Obj::new().set("dataset", d.as_str()),
-                    LeftOutId::Pool { name, guid } => Obj::new()
-                        .set("dataset", name.as_str())
-                        .set("guid", guid.as_str()),
-                };
-                o.set_some("path", l.path.as_deref()).build()
-            })
-            .collect();
+        // autorewritten
+        let left_out: Vec<Value> = self.left_out.iter().map(LeftOut::to_json).collect();
         let hooks: Vec<Value> = self.hooks.iter().map(Hook::to_json).collect();
-        let keyboard = self.keyboard_at_setup.as_ref().map(|k| match k {
-            Keyboard::Ssh => Value::from("ssh"),
-            Keyboard::Xkb { layout, variant } => Obj::new()
-                .set("layout", layout.as_str())
-                .set("variant", variant.as_str())
-                .build(),
-        });
-        let k = &self.keep;
-        let r = &self.room;
+        let keyboard = self.keyboard_at_setup.as_ref().map(Keyboard::to_json);
+        let keep = Obj::new()
+            .set("daily", self.keep.daily)
+            .set("weekly", self.keep.weekly)
+            .set("monthly", self.keep.monthly)
+            .set("prune_days", self.keep.prune_days);
+        let room = Obj::new()
+            .set("thin_start_pct", self.room.thin_start_pct)
+            .set("thin_stop_pct", self.room.thin_stop_pct)
+            .set("btrfs_free_pct", self.room.btrfs_free_pct)
+            .set("zfs_free_pct", self.room.zfs_free_pct)
+            .set("quota_left_pct", self.room.quota_left_pct);
         Obj::new()
             .set("format", FORMAT)
             .set("schema", SCHEMA)
-            .set("target", target)
+            .set("target", self.target.to_json())
             .set("repository_id", self.repository_id.as_str())
             .set("disks", self.disks.clone())
             .set("left_out", left_out)
@@ -379,25 +299,131 @@ impl Config {
             .set_some("keyboard_at_setup", keyboard)
             .set_some("password_hint", self.password_hint.as_deref())
             .set("recovery_key", self.recovery_key)
-            .set(
-                "keep",
-                Obj::new()
-                    .set("daily", k.daily)
-                    .set("weekly", k.weekly)
-                    .set("monthly", k.monthly)
-                    .set("prune_days", k.prune_days),
-            )
-            .set(
-                "room",
-                Obj::new()
-                    .set("thin_start_pct", r.thin_start_pct)
-                    .set("thin_stop_pct", r.thin_stop_pct)
-                    .set("btrfs_free_pct", r.btrfs_free_pct)
-                    .set("zfs_free_pct", r.zfs_free_pct)
-                    .set("quota_left_pct", r.quota_left_pct),
-            )
+            .set("keep", keep)
+            .set("room", room)
             .build()
     }
+}
+
+impl Target {
+    fn to_json(&self) -> Value {
+        match self {
+            Target::Local { uuid } => Obj::new().set("kind", "local").set("uuid", uuid),
+            Target::Rest { url } => Obj::new().set("kind", "rest").set("url", url),
+        }
+        .build()
+    }
+}
+
+impl LeftOut {
+    fn to_json(&self) -> Value {
+        // autorewritten
+        match &self.id {
+            LeftOutId::Uuid(uuid) => Obj::new().set("uuid", uuid),
+            LeftOutId::Partuuid(partuuid) => Obj::new().set("partuuid", partuuid),
+            LeftOutId::Held { partuuid, holds } => {
+                Obj::new().set("partuuid", partuuid).set("holds", holds)
+            }
+            LeftOutId::Dataset(name) => Obj::new().set("dataset", name),
+            LeftOutId::Pool { name, guid } => Obj::new().set("dataset", name).set("guid", guid),
+        }
+        .set_some("path", self.path.as_deref())
+        .build()
+    }
+}
+
+impl Keyboard {
+    fn to_json(&self) -> Value {
+        match self {
+            Keyboard::Ssh => "ssh".into(),
+            Keyboard::Xkb { layout, variant } => Obj::new()
+                .set("layout", layout)
+                .set("variant", variant)
+                .build(),
+        }
+    }
+}
+
+fn format_and_schema(v: &Value) -> Result<(), String> {
+    if v.get_str("format") != Some(FORMAT) {
+        return Err(format!("format isn't {FORMAT:?}"));
+    }
+    match v.get_u64("schema") {
+        Some(SCHEMA) => Ok(()),
+        Some(n) => Err(format!("schema {n}: this bko-backup reads schema {SCHEMA}")),
+        None => Err("no schema".into()),
+    }
+}
+
+fn repository_id(v: &Value) -> Result<String, String> {
+    let id = string(v, "repository_id", "")?;
+    let ok = id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !ok {
+        return Err(format!("repository_id {id:?}: 64 lowercase hex digits"));
+    }
+    Ok(id)
+}
+
+fn disks(v: &Value) -> Result<Vec<String>, String> {
+    let disks = strings(need(v, "disks")?, "disks")?;
+    if disks.is_empty() {
+        return Err("disks: no disk recorded".into());
+    }
+    unique(&disks, "disks")?;
+    Ok(disks)
+}
+
+fn excludes(v: &Value) -> Result<Vec<String>, String> {
+    // autorewritten
+    let Some(list) = v.get("excludes") else {
+        return Ok(Vec::new());
+    };
+    let excludes = strings(list, "excludes")?;
+    // Not `exclude_ok`: one with a comma, from an earlier setup, still
+    // reads.  A run stops at it and says so.
+    for e in &excludes {
+        exclude_plain(e)?;
+    }
+    unique(&excludes, "excludes")?;
+    Ok(excludes)
+}
+
+fn hooks(v: &Value) -> Result<Vec<Hook>, String> {
+    let hooks = each(v, "hooks", hook)?;
+    let names: Vec<String> = hooks.iter().map(|h| h.name.clone()).collect();
+    unique(&names, "hooks' names")?;
+    Ok(hooks)
+}
+
+fn password_hint(v: &Value) -> Result<Option<String>, String> {
+    if v.get("password_hint").is_none() {
+        return Ok(None);
+    }
+    hint(&string(v, "password_hint", "")?).map(Some)
+}
+
+/// V's KEY, true or false; none is false.
+fn flag(v: &Value, key: &str) -> Result<bool, String> {
+    match v.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{key}: not true or false")),
+    }
+}
+
+/// V's KEY, a list whose entries READ reads, each told its place
+/// (`hooks[0]`); none is an empty one.
+fn each<T>(
+    v: &Value,
+    key: &str,
+    read: impl Fn(&Value, &str) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    // autorewritten
+    list(v, key)?
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| read(entry, &format!("{key}[{i}]")))
+        .collect()
 }
 
 /// V is an object with ALLOWED keys only.

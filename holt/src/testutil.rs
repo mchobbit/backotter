@@ -44,6 +44,27 @@ impl Drop for TempDir {
     }
 }
 
+/// Makes P, a script a test has written, a program to run: mode 0755, and a
+/// new file at P that a child process wrote.  A test that writes a script
+/// itself has it open for writing for a moment; another test's thread that
+/// forks in that moment gives its child the descriptor until the child's
+/// exec, and running the script meanwhile fails with ETXTBSY ("Text file
+/// busy"; exit status 126 from sh).  No process but the child ever has the
+/// new file open for writing.  Call it after every write of a script that is
+/// executed, a second one's too; a script read by sh (`sh P`) needs none.
+pub fn executable(p: impl AsRef<Path>) {
+    let st = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "cp \"$1\" \"$1.new\" && chmod 755 \"$1.new\" && mv -f \"$1.new\" \"$1\"",
+            "sh",
+        ])
+        .arg(p.as_ref())
+        .status()
+        .unwrap();
+    assert!(st.success(), "{}: {st}", p.as_ref().display());
+}
+
 /// Writes `data` to `p`, leaving its all-zero 4 KiB blocks as holes.  The
 /// scenario disk images are mostly zeros (tens of MiB each, and each
 /// partition's slice again under /dev): written whole they filled the tmpfs

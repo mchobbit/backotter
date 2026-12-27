@@ -3941,7 +3941,6 @@ pub(crate) mod tests {
     /// go on; the temporary key's removal is the next step, so it stays.
     #[test]
     fn setkey_resolves_the_key_files_inside_the_target_under_sh() {
-        use std::os::unix::fs::PermissionsExt;
         let two = |both: bool| {
             move |r: &mut Value| {
                 put(r, "keyed_by", Value::from(if both { "both" } else { "keyfile" }));
@@ -3958,7 +3957,7 @@ pub(crate) mod tests {
         let fake = |name: &str, body: String| {
             let f = bin.join(name);
             std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&f);
         };
         fake("geli", format!("echo \"geli $*\" >> {}", log.display()));
         // key-path T K: refuses B.key with $CODE, else prints T/r/K.
@@ -4308,7 +4307,7 @@ pub(crate) mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
-        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("geli"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("run").display().to_string();
         let run = |t: &std::path::Path| {
@@ -4396,7 +4395,7 @@ pub(crate) mod tests {
             "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("geli"));
         // A cat that fails with $FAIL "cat", its target already truncated
         // by the shell (a write stopped part-way, or a full disk).
         std::fs::write(
@@ -4404,7 +4403,7 @@ pub(crate) mod tests {
             "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("cat"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("meta").display().to_string();
         let bk = |src: &str, dev: &str| Backup {
@@ -4574,7 +4573,6 @@ pub(crate) mod tests {
     /// device into the backup, failing for the device $FAIL names; cat
     /// fails with $FAIL "cat", its target already truncated by the shell.
     fn backup_bin(tmp: &std::path::Path) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for (n, body) in [
@@ -4582,7 +4580,7 @@ pub(crate) mod tests {
             ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n"),
         ] {
             std::fs::write(bin.join(n), body).unwrap();
-            std::fs::set_permissions(bin.join(n), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(bin.join(n));
         }
         format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
     }
@@ -4913,7 +4911,7 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("zpool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("zpool"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let run = |t: &std::path::Path| {
             let _ = std::fs::remove_file(&log);

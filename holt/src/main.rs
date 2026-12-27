@@ -18,6 +18,7 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR | --altroot
        bko-holt snapshot-layout OUT --repo REPO|--repo-file FILE [--json] ...
        bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR
        bko-holt source open --disk DISK... [--key-file NAME=FILE]... [--json] ...
+       bko-holt source open [--altroot DIR] [--json]   (FreeBSD rescue stick)
        bko-holt source close [--json]
        bko-holt -h | --help | -V | --version | --license
 

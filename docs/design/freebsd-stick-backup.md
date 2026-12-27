@@ -229,6 +229,56 @@ read-only, and the tests prove it by counting writes from outside.
 - **EFI partition**: mounted read-only by the system's own fstab.  One fstab
   doesn't name is kept by the dump as an image **[read]**.
 
+**Built (step 2):** `bko-holt source open` and `source close` on the FreeBSD
+stick (`holt/src/source/freebsd/`; holt-json.md, "On FreeBSD").  It finds the
+PC's disks and its one system, opens it at `/mnt/bko-src`, and closes it
+again, also after a refusal, a stop signal or a killed run.
+
+Settled or corrected while building it:
+
+- **Which disks are internal.**  USB is told by the disk's attachment
+  (`umass`), a memory card by its description.  What can't be told counts as
+  internal, and is then refused by name if it isn't the PC's.  A disk in a
+  Thunderbolt or eSATA case therefore counts as internal: disconnect it.
+- **RAID is found by its metadata**, not by asking GEOM.  The stick's
+  `loader.conf` turns graid off and gmirror isn't loaded, so neither shows
+  in the GEOM tree.  The last sectors of each disk and partition say what
+  they belong to.
+- **A pool with a missing disk** (W16 of stick-promises.md): a mirror or raidz
+  that still has all its data is opened read-only as it is, named in
+  `degraded`, with a warning, as on Linux.  One that ZFS can't open is
+  refused.
+- **Swap partitions** are looked at too, but only for GELI and RAID.
+- **What the PC mounts at its start** is worked out as its own start scripts
+  do it: `/`, fstab, the running boot environment's own datasets, `zfs mount
+  -a`, then fstab's `late` lines.  Pools count when they hold `/` or are in the
+  PC's `zpool.cache`; another pool on its disks is refused.
+- **ZFS after a crash**: a UFS that wasn't shut down properly is refused, but
+  a ZFS pool doesn't show it: a running FreeBSD never exports its root pool,
+  so the label always says "active".  The open can't warn about the last few
+  seconds; only a general remark on the screen can.
+- **`-f`**: added only when ZFS says that another system used the pool last:
+  one whose host ID isn't the stick's, as a PC's with its own `/etc/hostid`
+  can be.  Read-only it writes nothing on FreeBSD either **[lab]**.
+- **Names**: `/dev/nvd0p4` in the fstab of a PC upgraded from FreeBSD 13 is
+  `/dev/nda0p4`, by the stick's own link, and only with one NVMe disk.
+- **Refused for now**: a mount point with a space or an accent, because
+  `mount -p` doesn't list it safely.  One that is a link (`/home` to
+  `/usr/home`) is followed inside the tree.
+- **Swap of a missing disk**: when a pool lacks a disk, fstab may still name
+  that disk's swap, or the disk that is left has another number now.  Such a
+  swap line has no device in the dump, with a warning, and doesn't stop it:
+  the PC starts without it too.
+- **Closing after a backup**: `zpool export` right after ZFS's own unmounts can
+  say "pool is busy", as ZFS lets go of them a moment later; the next try
+  works **[lab]**.  So close unmounts each file system itself, last first, and
+  tries a busy pool five times, a second apart.  What really holds one (a
+  program, a nullfs mount, a snapshot looked into) is named, and nothing is
+  forced.  While a program has a ZFS volume open, `zpool export` waits without
+  a word **[lab]**, so close looks for that first.
+- **A disk without a GPT**: refused when it has a UFS or a BSD label; a ZFS
+  pool on whole disks is taken.
+
 ### The layout dump
 
 `bko-holt dump` must describe the PC, not the stick.  Two ways were tried:
@@ -342,7 +392,8 @@ one.  The PC's disk images kept their SHA-256.
 |---|---|---|
 | One FreeBSD on UFS, GPT | yes | |
 | One FreeBSD on ZFS, one or more disks in the pool | yes | |
-| ZFS pool with a missing disk | refused | PARTIAL, as Linux |
+| ZFS pool with a missing disk, all data there | yes, with a warning, and marked (W16) | |
+| ZFS pool that lacks a disk it needs | refused | |
 | GELI under UFS, ZFS or swap | refused | step 8 |
 | ZFS's own encryption | refused | after GELI |
 | Swap | noted, not read | |
@@ -372,7 +423,8 @@ Not saved, and said on the first screen when present:
 - sockets, and swap's contents.
 
 With volumes or other boot environments the run ends `PARTIAL`, not `PASS`,
-because data is missing.  Snapshots get a warning only, as on Linux.
+because data is missing.  `source open` lists each of these in `unmounted`, and
+its `partial` says which of them count.  Snapshots get a warning only, as on Linux.
 backup-all-zfs-snapshots.md is the plan that would close these gaps.
 
 ## 5. Which systems count

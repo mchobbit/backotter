@@ -135,6 +135,10 @@ pub struct State {
     /// the altroot mounts them for itself (`super::view::enter`).  Empty on
     /// every other system.
     pub view: Vec<View>,
+    /// The open that wrote this hasn't finished (FreeBSD's, `super::freebsd`):
+    /// with nobody holding the lock it was killed, and the next open closes
+    /// what it left.
+    pub opening: bool,
     pub steps: Vec<Step>,
 }
 
@@ -313,6 +317,7 @@ impl State {
                         .collect::<Vec<_>>()
                 }),
             )
+            .set_some("opening", self.opening.then_some(true))
             .set(
                 "steps",
                 self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
@@ -357,6 +362,7 @@ impl State {
             tree_esps: tree_esps_of(&v),
             tree_bes: tree_bes_of(&v),
             view: view_of(&v),
+            opening: v.get_bool("opening") == Some(true),
             steps,
         }))
     }

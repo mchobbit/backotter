@@ -444,15 +444,28 @@ boot entry changes that.
 | V\OS's boot entry, if there was one | made again as it was |
 | Debian's entry is first in the boot order, or no entry starts anything and the fallback is Debian's; and Debian's menu is on a file system that isn't restored | V\OS's entry is made first, a new one if it had none. For an entry this is the rule for every system beside another (docs/design/sparky.md); for the fallback it is V\OS's alone. |
 
-**When nothing is known to start V\OS** on the restored machine, the plan has a
-WARNING. It says what becomes of the fallback and gives the `efibootmgr` command
-that makes an entry. Known ways to start are V\OS's own entry, a fallback written
-with its GRUB, and the entry that started the source.
+The user asked for the fault to be fixed. The rules above, and what the plan says
+below, are the fix's own.
+
+**When the restored machine may not start V\OS**, the plan has a WARNING with the
+`efibootmgr` command that makes an entry. It says to run that command in the rescue
+system, because V\OS is installed without `efibootmgr`, and gives the ESP's PARTUUID,
+because disk names can change. The first loader in the boot order decides, because a
+GRUB without its menu stops there. The WARNING comes in these cases:
+
+- The first loader is Debian's, and its menu may not be in the backup.
+- `--reformat` changes the file system GRUB reads, and the first loader may be an old
+  GRUB of V\OS's own (`EFI/vos`, or `EFI/Vitruvian` on another ESP).
+- No entry starts V\OS's GRUB, the fallback isn't written with it, and what started
+  the source doesn't come back as it was. That can be an entry, or the fallback if no
+  entry starts anything.
+
+If the source's own start comes back, but the dump doesn't say whose the loader is, or
+where its menu is under `--reformat`, the plan has a plain note instead.
 
 **A loader of the user's own** (such as `EFI/vos`, with a boot entry): GRUB still goes to
 `EFI/Vitruvian`, and `EFI/vos` is left as restored, so it goes stale if it was V\OS's. The
-plan says that it "may be another system's". If `--reformat` changes the file system
-GRUB reads and that entry is first, the plan has a WARNING.
+plan says that it "may be another system's".
 
 **`--reformat` beside Debian's fallback** isn't refused for V\OS, and the plan doesn't
 advise `--removable`, which would write over Debian's loader.
@@ -462,7 +475,8 @@ advise `--removable`, which would write over Debian's loader.
 already. The ESP doesn't say it, because a real Debian on the same ESP sees the same
 files. If a user has changed that name, load can't tell V\OS from Debian and does what
 it did before. The plan then has a WARNING, if the name is a fixed text other than
-Debian's and both `EFI/debian` and `EFI/Vitruvian` have a GRUB.
+Debian's, MX's or antiX's, both `EFI/debian` and `EFI/Vitruvian` have a GRUB, and
+GRUB isn't written to `EFI/Vitruvian` already.
 
 **Known limits:**
 
@@ -471,7 +485,9 @@ Debian's and both `EFI/debian` and `EFI/Vitruvian` have a GRUB.
 - A real Debian that was started by V\OS's boot entry gets its GRUB written to
   `EFI/Vitruvian`. The installer makes no such entry by default.
 - If `EFI/Vitruvian` is only on a second ESP, GRUB goes to a new `EFI/Vitruvian` on the
-  one at `/boot/efi`. The old one is left as restored.
+  one at `/boot/efi`. The old one is left as restored. If the source has an entry for
+  the old one, and Debian's menu is known to be gone, load makes that entry first, not
+  a new one. With `--reformat` the plan then has a WARNING.
 - MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
   no boot entry of their own comes first. That isn't fixed.
 

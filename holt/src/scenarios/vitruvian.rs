@@ -271,9 +271,15 @@ pub(super) fn vitruvian_bios_dump() -> Value {
 
 /// V's plan with EXTRA options, each disk mapped onto itself.
 fn plan_of(v: &Value, extra: &[&str]) -> Built {
+    plan_without(v, extra, "")
+}
+
+/// `plan_of`, with no target for the disk LEFT.
+fn plan_without(v: &Value, extra: &[&str], left: &str) -> Built {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
-    let pairs = l.disks.iter().map(|d| (d.name.clone(), d.name.clone()));
+    let mapped = l.disks.iter().filter(|d| d.name != left);
+    let pairs = mapped.map(|d| (d.name.clone(), d.name.clone()));
     let args: Vec<String> = ["l.json"]
         .iter()
         .chain(extra)
@@ -816,20 +822,27 @@ fn warnings(notes: &[String]) -> Vec<&String> {
 }
 
 /// The one WARNING of NOTES, which says HAS and gives the command for an
-/// entry of V\OS's own.
+/// entry of V\OS's own, where to run it and how to know the ESP.
 fn warns_with_command(notes: &[String], has: &str) {
     let w = warnings(notes);
     assert_eq!(w.len(), 1, "{notes:?}");
-    assert!(w[0].contains(has) && w[0].contains(MAKE_ENTRY), "{w:?}");
+    assert!(w[0].contains(has), "{w:?}");
+    let how = format!(
+        "{MAKE_ENTRY}, in the rescue system before restarting (VitruvianOS is installed without efibootmgr; disk names can change: the ESP is the partition with PARTUUID {}, ",
+        PARTUUIDS[1]
+    );
+    assert!(w[0].contains(&how), "{w:?}");
 }
 
 const MAY_NOT_START: &str = "this system may not start by itself";
+/// The plain note on a fallback that started the source, whose isn't known.
+const NOT_KNOWN: &str = "the loader that started the source, EFI/BOOT/BOOTX64.EFI, is left as restored, so it should start the restored machine the same way. Whose it is isn't known";
 
 /// V\OS with no GRUB in EFI/Vitruvian (its installer's removable mode puts
 /// it at the fallback path alone), the directory there or not, beside a
 /// Debian: its GRUB goes to EFI/Vitruvian all the same, never over Debian's.
 /// The plan says what becomes of the fallback, and warns, with the command
-/// that makes an entry, unless something is known to start the system.
+/// that makes an entry, unless what started the source is made again.
 #[test]
 fn vitruvian_without_its_grub_still_keeps_off_debians() {
     for marker in [true, false] {
@@ -862,13 +875,19 @@ fn vitruvian_without_its_grub_still_keeps_off_debians() {
                 assert!(!bt.contains("EFI/debian"), "{what}: {bt}");
                 assert!(!bt.contains("BOOTX64.EFI"), "{what}: {bt}");
                 assert!(said(&notes, &kept), "{what}: {notes:?}");
-                if current == 1 {
-                    assert!(warnings(&notes).is_empty(), "{what}: {notes:?}");
-                } else {
-                    warns_with_command(&notes, MAY_NOT_START);
-                }
+                assert!(warnings(&notes).is_empty(), "{what}: {notes:?}");
+                // With no entry the fallback started the source, and does
+                // so again, with --no-nvram too.
+                let not_known = |notes: &[String]| notes.iter().any(|n| n.starts_with(NOT_KNOWN));
+                let plain = current == 2 && fallback == Fallback::Nothings;
+                assert_eq!(not_known(&notes), plain, "{what}: {notes:?}");
                 let (_, notes) = planned(&t, &["--no-nvram"]);
-                warns_with_command(&notes, "--no-nvram: no boot entry is made");
+                if current == 1 {
+                    warns_with_command(&notes, "--no-nvram: no boot entry is made");
+                } else {
+                    assert!(warnings(&notes).is_empty(), "{what}: {notes:?}");
+                    assert_eq!(not_known(&notes), plain, "{what}: {notes:?}");
+                }
                 let (bt, notes) = planned(&t, &["--removable"]);
                 assert!(bt.contains("--bootloader-id=Vitruvian"), "{what}: {bt}");
                 assert!(!bt.contains("--bootloader-id=debian"), "{what}: {bt}");
@@ -963,12 +982,13 @@ fn vitruvian_gets_an_entry_where_debians_fallback_has_no_menu() {
         let (bt, notes) = planned(&t, &["--no-nvram"]);
         assert!(entries_made(&bt).is_empty(), "{bt}");
         warns_with_command(&notes, MAY_NOT_START);
-        // Where it isn't known that the menu is gone, only a WARNING.
+        // Where nothing says that the menu is gone, the fallback starts the
+        // machine as it started the source.
         let t = beside_debian(Fallback::Debians, false);
         with_entries(&t, &[2], 2, also);
         let (bt, notes) = planned(&t, &[]);
         assert!(entries_made(&bt).is_empty(), "{bt}");
-        warns_with_command(&notes, MAY_NOT_START);
+        assert!(warnings(&notes).is_empty(), "{notes:?}");
     }
 }
 
@@ -1003,9 +1023,22 @@ fn vitruvian_is_told_by_the_first_word_of_its_name() {
         assert_eq!(named(name), (false, true), "{name}");
     }
     let shell = "`lsb_release -i -s 2> /dev/null || echo Debian`";
-    for name in ["Debian", "\"Debian GNU/Linux\"", shell, "\"\""] {
+    // MX and antiX are known not to be V\OS.
+    for name in [
+        "Debian",
+        "\"Debian GNU/Linux\"",
+        shell,
+        "\"\"",
+        "MX",
+        "\"MX 25\"",
+        "'antiX'",
+    ] {
         assert_eq!(named(name), (false, false), "{name}");
     }
+    // V\OS's own entry says where its GRUB goes: right already.
+    with_entries(&t, &[3, 1], 3, &[]);
+    assert_eq!(named("\"My BeBox\""), (true, false));
+    with_entries(&t, &[1, 2], 1, &[]);
     std::fs::remove_file(t.p("/boot/efi/EFI/debian/grubx64.efi")).unwrap();
     assert!(!named("\"My BeBox\"").1);
 }
@@ -1033,56 +1066,94 @@ fn vitruvian_in_upper_case() {
     }
 }
 
-/// Two ESPs: V\OS's at /boot/efi, and a second disk's at /boot/efi2, in
-/// either order in the dump.  GRUB goes to EFI/Vitruvian on V\OS's, whichever of
-/// the two has EFI/debian and Debian's entry, and whether or not V\OS's has
-/// a GRUB there already.
-#[test]
-fn vitruvian_with_a_second_esp() {
-    const PART: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
-    const GUID: &str = "1f1e1d1c-1b1a-4918-9716-151413121110";
-    let (start, n) = (2048u64, 71680u64);
-    let mut img = vec![0u8; (start + n + 2048) as usize * 512];
+/// Where a boot entry's loader is: partition number, start, size, PARTUUID.
+type At = (u32, u64, u64, &'static str);
+const ESP1: At = (2, GEOM[1].0, GEOM[1].1, PARTUUIDS[1]);
+const ESP2: At = (1, 2048, 71680, "0f0e0d0c-0b0a-4908-8706-050403020100");
+
+/// T with a second disk, nvme1n1, with PARTS: each a size, a type, the
+/// filesystem's image and where it is mounted, with its type ("": nowhere).
+fn second_disk(t: &Tree, parts: &[(u64, &str, Vec<u8>, &str, &str)]) {
+    const IDS: [&str; 2] = [ESP2.3, "0f0e0d0c-0b0a-4908-8706-050403020101"];
+    let mut at = 2048;
+    let mut spec = Vec::new();
+    for (i, (n, ty, ..)) in parts.iter().enumerate() {
+        spec.push((*ty, IDS[i], at, at + n - 1, 0, ""));
+        at += n;
+    }
+    let mut img = vec![0u8; (at + 2048) as usize * 512];
+    let starts: Vec<u64> = spec.iter().map(|p| p.2).collect();
+    let disk_guid = "1f1e1d1c-1b1a-4918-9716-151413121110";
     write_gpt(
         &mut img,
         512,
         &GptSpec {
-            disk_guid: GUID,
-            parts: vec![(ESP, PART, start, start + n - 1, 0, "")],
+            disk_guid,
+            parts: spec,
         },
     );
-    put(
-        &mut img,
-        start as usize,
-        &fat::sample::fat32(n as u32, 0x1234_5678, "ESP2"),
-    );
-    // Debian on the second ESP, then on V\OS's own, where EFI/Vitruvian is
-    // on the second.
+    for (start, (_, _, fs, ..)) in starts.iter().zip(parts) {
+        put(&mut img, *start as usize, fs);
+    }
+    t.disk("nvme1n1", "259:8", &img, 512);
+    let mut mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    for (i, (start, (n, _, _, at, ty))) in starts.iter().zip(parts).enumerate() {
+        let num = i as u32 + 1;
+        let (name, dev) = (format!("nvme1n1p{num}"), format!("259:{}", 8 + num));
+        t.partition("nvme1n1", &name, &dev, num, *start, *n, &img);
+        if !at.is_empty() {
+            mounts += &format!(
+                "{} 26 {dev} / {at} rw,relatime shared:{} - {ty} /dev/{name} rw\n",
+                29 + i,
+                4 + i
+            );
+        }
+    }
+    t.file("/proc/self/mountinfo", mounts);
+}
+
+/// T with the one boot entry LABEL for FILE at AT, which started it.
+fn started_by(t: &Tree, label: &str, file: &str, at: At) {
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{}", crate::efi::GLOBAL);
+    t.file(
+        &var("Boot0001"),
+        efi_load_option(label, at.0, at.1, at.2, at.3, file),
+    )
+    .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0, 2, 0])
+    .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+}
+
+/// V\OS with a second ESP, nvme1n1p1 at /boot/efi2.  SWAPPED: its own at
+/// /boot/efi has nothing, and EFI/Vitruvian is on the second.
+fn two_esps(swapped: bool) -> Tree {
+    let t = vitruvian(Fw::Uefi);
+    let fs = fat::sample::fat32(ESP2.2 as u32, 0x1234_5678, "ESP2");
+    second_disk(&t, &[(ESP2.2, ESP, fs, "/boot/efi2", "vfat")]);
+    if swapped {
+        std::fs::remove_dir_all(t.p("/boot/efi/EFI")).unwrap();
+        t.file("/boot/efi2/EFI/Vitruvian/grubx64.efi", vec![2u8; 400]);
+    }
+    t
+}
+
+/// Two ESPs: V\OS's at /boot/efi, and a second disk's at /boot/efi2, in
+/// either order in the dump.  GRUB goes to EFI/Vitruvian on V\OS's,
+/// whichever of the two has EFI/debian and Debian's entry, and whether or
+/// not V\OS's has a GRUB there already.
+#[test]
+fn vitruvian_with_a_second_esp() {
     for swapped in [false, true] {
-        let t = vitruvian(Fw::Uefi);
-        t.disk("nvme1n1", "259:8", &img, 512);
-        t.partition("nvme1n1", "nvme1n1p1", "259:9", 1, start, n, &img);
-        let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
-        let (root, rest) = mounts.split_once('\n').unwrap();
-        t.file("/proc/self/mountinfo", format!("{root}\n29 26 259:9 / /boot/efi2 rw,relatime shared:4 - vfat /dev/nvme1n1p1 rw\n{rest}"));
+        let t = two_esps(swapped);
         let (debians, at) = if swapped {
-            std::fs::remove_dir_all(t.p("/boot/efi/EFI")).unwrap();
-            t.file("/boot/efi2/EFI/Vitruvian/grubx64.efi", vec![2u8; 400]);
-            ("/boot/efi", (2, GEOM[1].0, GEOM[1].1, PARTUUIDS[1]))
+            ("/boot/efi", ESP1)
         } else {
-            ("/boot/efi2", (1, start, n, PART))
+            ("/boot/efi2", ESP2)
         };
         t.file(&format!("{debians}/EFI/debian/shimx64.efi"), vec![5u8; 300])
             .file(&format!("{debians}/EFI/debian/grubx64.efi"), vec![6u8; 400]);
         for entry in [false, true] {
             if entry {
-                let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{}", crate::efi::GLOBAL);
-                t.file(
-                    &var("Boot0001"),
-                    efi_load_option("debian", at.0, at.1, at.2, at.3, DEBIANS),
-                )
-                .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0, 2, 0])
-                .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+                started_by(&t, "debian", DEBIANS, at);
             }
             let mut v = run(&t, true, FakeRunner::default());
             for second_first in [false, true] {
@@ -1106,6 +1177,131 @@ fn vitruvian_with_a_second_esp() {
                     assert!(warnings(&notes).is_empty(), "{what}: {notes:?}");
                 }
             }
+        }
+    }
+}
+
+/// An entry in the source's order counts as V\OS's own only where it starts
+/// a GRUB that load writes, or a file that is on V\OS's ESP.  One for an old
+/// GRUB on another ESP may stop after a --reformat of its filesystem; one
+/// for a file that isn't there starts nothing.  With a disk that has no
+/// target (the mapping refuses that) nothing is said of what starts.
+#[test]
+fn vitruvian_entry_for_another_file_does_not_count() {
+    let t = two_esps(true);
+    started_by(&t, "Vitruvian", VITRUVIANS, ESP2);
+    let (_, notes) = planned(&t, &[]);
+    assert!(warnings(&notes).is_empty(), "{notes:?}");
+    let v = run(&t, true, FakeRunner::default());
+    let (_, notes) = planned_from(&v, &["--reformat", "/=xfs"]);
+    warns_with_command(&notes, "stops in grub rescue");
+    let b = plan_without(&v, &["--reformat", "/=xfs"], "nvme1n1");
+    assert!(
+        !b.notes
+            .iter()
+            .any(|n| n.contains("efibootmgr --create --disk")),
+        "{:?}",
+        b.notes
+    );
+
+    // Made first, Debian's menu not being in the backup, it is still one
+    // for an old GRUB.
+    t.file("/boot/efi/EFI/debian/shimx64.efi", vec![5u8; 300])
+        .file(
+            "/boot/efi/EFI/debian/grub.cfg",
+            format!("search.fs_uuid {GONE} root \nset prefix=($root)'/boot/grub'\n"),
+        );
+    started_by(&t, "debian", DEBIANS, ESP1);
+    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{}", crate::efi::GLOBAL);
+    let (part, start, n, id) = ESP2;
+    t.file(
+        &var("Boot0003"),
+        efi_load_option("Vitruvian", part, start, n, id, VITRUVIANS),
+    )
+    .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0, 3, 0]);
+    let (bt, notes) = planned(&t, &[]);
+    assert_eq!(entries_made(&bt)[0].0, "Vitruvian", "{bt}");
+    assert!(warnings(&notes).is_empty(), "{notes:?}");
+    let (_, notes) = planned(&t, &["--reformat", "/=xfs"]);
+    warns_with_command(&notes, "stops in grub rescue");
+
+    let t = beside_debian(Fallback::Debians, false);
+    started_by(&t, "Vitruvian", "\\EFI\\Vitruvian\\gone.efi", ESP1);
+    let (_, notes) = planned(&t, &[]);
+    warns_with_command(&notes, "no boot entry that starts EFI/Vitruvian's loader");
+    // GRUB's own is written there, on the source or not.
+    started_by(&t, "Vitruvian", VITRUVIANS, ESP1);
+    std::fs::remove_file(t.p("/boot/efi/EFI/Vitruvian/grubx64.efi")).unwrap();
+    let (_, notes) = planned(&t, &[]);
+    assert!(warnings(&notes).is_empty(), "{notes:?}");
+}
+
+/// An ext4 with UUID, for `second_disk`.
+fn ext4(uuid: &str) -> Vec<u8> {
+    let mut fs = ext::sample::image(0x4 | 0x8 | 0x10 | 0x20, 0x2 | 0x40, 0x1 | 0x2 | 0x8, "");
+    fs[1024 + 104..1024 + 120].copy_from_slice(&uuid_bytes(uuid));
+    fs
+}
+
+const DATA: &str = "aaaa2222-3333-4444-5555-666677778888";
+const DEBIANS_ROOT: &str = "bbbb2222-3333-4444-5555-666677778888";
+
+/// Debian's entry is first, and its menu may be on a filesystem that wasn't
+/// mounted, so isn't in the backup: a WARNING, whether V\OS's own entry
+/// comes after it or none does, and whatever the fallback is.
+#[test]
+fn vitruvian_after_a_debian_whose_menu_may_be_gone() {
+    for fallback in [Fallback::Vitruvians, Fallback::Debians] {
+        let t = beside_debian(fallback, false);
+        second_disk(&t, &[(65536, LINUX, ext4(DEBIANS_ROOT), "", "")]);
+        for (order, current) in [(&[1u8, 3][..], 3), (&[1, 3], 1), (&[1, 2], 1)] {
+            with_entries(&t, order, current, &[]);
+            let (_, notes) = planned(&t, &[]);
+            warns_with_command(
+                &notes,
+                "EFI/debian's loader is the first in the boot order that starts anything, by the entry for \\EFI\\debian\\shimx64.efi, and its menu or system may have been on nvme1n1p1",
+            );
+        }
+        // V\OS's own first: nothing stops before it.
+        with_entries(&t, &[3, 1], 3, &[]);
+        let (_, notes) = planned(&t, &[]);
+        assert!(warnings(&notes).is_empty(), "{notes:?}");
+    }
+}
+
+/// --reformat of a filesystem that has neither GRUB's files nor Debian's
+/// menu changes nothing of what starts V\OS from Debian's menu: no WARNING.
+/// Of the one that has the menu there is one, and where the dump doesn't say
+/// which has it, a plain note.
+#[test]
+fn vitruvian_and_a_reformat_elsewhere() {
+    for (order, current) in [(&[1u8, 2][..], 1), (&[2], 2)] {
+        for stub in [Some(DEBIANS_ROOT), Some(DATA), None] {
+            let t = beside_debian(Fallback::Debians, false);
+            with_entries(&t, order, current, &[]);
+            second_disk(
+                &t,
+                &[
+                    (65536, LINUX, ext4(DATA), "/data", "ext4"),
+                    (65536, LINUX, ext4(DEBIANS_ROOT), "/mnt/debian", "ext4"),
+                ],
+            );
+            let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+            t.file("/etc/fstab", format!("{fstab}UUID={DATA} /data ext4 defaults 0 2\nUUID={DEBIANS_ROOT} /mnt/debian ext4 defaults 0 2\n"));
+            if let Some(u) = stub {
+                t.file("/boot/efi/EFI/debian/grub.cfg", format!("search.fs_uuid {u} root \nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n"));
+            }
+            let what = format!("{order:?} {stub:?}");
+            let (_, notes) = planned(&t, &["--reformat", "/data=xfs"]);
+            if stub == Some(DATA) {
+                warns_with_command(&notes, MAY_NOT_START);
+            } else {
+                assert!(warnings(&notes).is_empty(), "{what}: {notes:?}");
+            }
+            let said = notes
+                .iter()
+                .any(|n| n.contains("the dump doesn't say which filesystem its menu is on"));
+            assert_eq!(said, stub.is_none(), "{what}: {notes:?}");
         }
     }
 }

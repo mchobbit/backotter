@@ -552,7 +552,8 @@ A layout without `snapshot_root`, or a snapshot named `ID:PATH`, restores
 exactly as before.
 
 **The comparison** (for the user, before it goes to `main`).  FreeBSD 15.1 in
-throwaway guests, 2026-12-27.  Backup with `rustic-bko --as-path /`; restore
+throwaway guests, 2026-12-27, all of it run again with the final code that
+night.  Backup with `rustic-bko --as-path /`; restore
 to a blank disk with bko-holt from before the change ("old") and after it
 ("new").
 
@@ -577,6 +578,13 @@ attributes, set times and, on ZFS, a project:
 | All other files (`mtree` with SHA-256, ACLs, attributes) | the same, with a special and a plain `/`, but for load's own log, `zpool.cache` and the UFS journal, which every restore writes anew |
 | Datasets and mounts below `/` (`/var/log` and `/home` with 0711, group, ACL, `nodump`, attribute) | already came back before, and still do.  `/var/log` gets a new mtime from load's log, as before |
 
+The new restore of the special `/` was also run on FreeBSD 14.5 (ZFS) and
+MidnightBSD 4.1 (UFS; bko-holt from this branch merged with
+`os/midnightbsd`): `/` as the source after the restore, Try again, Start again
+and the boot, and all other files the same.  Before each Try again some files
+of `/`, two of them hard links, were deleted: they came back as the source had
+them.
+
 A booted system may write in `/` itself and so move its mtime.  With a plain
 `/` it did, on UFS and ZFS, after the old and the new restore; `schg` prevents
 it.
@@ -594,10 +602,10 @@ it.
   and the restore warns of it again.
 
 **Not tested in a guest:** a restore onto the other kind of file system, a
-refused call and an unreadable item (unit tests with a simulated file system
-only); `uchg` (`schg` was used); FreeBSD 14, GhostBSD and HardenedBSD (unit
-tests of the restore plan cover FreeBSD 14 and GhostBSD); bko-rescue's own
-Try again and Start again (the same `load` stages were run by hand).
+refused call and most unreadable items (unit tests with a simulated file
+system only; an ACL hidden by the mount was tried in a guest); `uchg` (`schg`
+was used); GhostBSD, HardenedBSD and MidnightBSD on ZFS; arm64; bko-rescue's
+own Try again and Start again (the same `load` stages were run by hand).
 
 ## 5. Which systems count
 

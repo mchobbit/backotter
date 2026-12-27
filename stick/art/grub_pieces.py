@@ -203,6 +203,41 @@ def encode(a, jpeg=None, smooth=False):
     return out.getvalue()
 
 
+def nearest(points, near):
+    """The number of the colour of NEAR that is nearest to each of POINTS."""
+    near = near.astype(np.float32)
+    return np.concatenate([((points[i:i + 4096, None].astype(np.float32) - near[None]) ** 2).sum(-1).argmin(1)
+                           for i in range(0, len(points), 4096)])
+
+
+def encode_indexed(a, colours, ground, more=()):
+    """The RGB picture A as a PNG with a palette of at most COLOURS: GRUB unpacks one byte a point, not
+    three or four.  GROUND and the colours MORE are in it exactly.  8 bits a point: GRUB misreads 4."""
+    keep = np.array([Image.new("RGB", (1, 1), c).getpixel((0, 0)) for c in (ground, *more)], np.uint8)
+    one = a.astype(np.uint32) @ np.array([65536, 256, 1], np.uint32)
+    one, back, count = np.unique(one, return_inverse=True, return_counts=True)
+    seen = np.stack([one >> 16, one >> 8 & 255, one & 255], 1).astype(np.uint8)
+    other = (seen != keep[0]).any(1)
+    used, room = seen[other], colours - len(keep)
+    if len(used) > room:                # k-means over cells of 4x4x4 tones; a cell's weight grows far slower than its area
+        cell = np.unique(used // 4 @ np.array([4096, 64, 1]), return_inverse=True)[1]
+        mean = np.stack([np.bincount(cell, c) for c in used.T], 1) / np.bincount(cell)[:, None]
+        weight = np.bincount(cell, count[other]) ** .35
+        near = Image.fromarray(np.rint(mean).astype(np.uint8)[None]).quantize(room, Image.Quantize.MEDIANCUT).getpalette()
+        near = np.array(near, np.float64).reshape(-1, 3)[:room]
+        for _ in range(12):
+            to = nearest(mean, near)
+            total = np.bincount(to, weight, len(near))[:, None]
+            near = np.where(total > 0, np.stack([np.bincount(to, weight * c, len(near)) for c in mean.T], 1) / np.maximum(total, 1e-9), near)
+        used = np.rint(near).astype(np.uint8)
+    table = np.concatenate([keep, used])
+    im = Image.fromarray(nearest(seen, table).astype(np.uint8)[back].reshape(a.shape[:2]), "P")
+    im.putpalette(table.tobytes())
+    out = io.BytesIO()
+    im.save(out, "PNG", optimize=True, bits=8)
+    return out.getvalue()
+
+
 def box_files(boxes):
     """{NAME_PIECE.png: bytes} of {NAME: {PIECE: pixels}}, as GRUB's "NAME_*.png" patterns want them."""
     return {f"{name}_{p}.png": encode(a) for name, pieces in boxes.items() for p, a in pieces.items()}
@@ -223,13 +258,13 @@ def pictures(name):
     return sorted(found)
 
 
-def spread(a, inside, count, dark=False):
+def spread(a, inside, count, dark=False, side=None):
     """COUNT points of the picture A, as (x, y, colour), far apart in place and in colour, each in
     a patch of one colour (so that scaling and JPEG change it little) and where INSIDE(x, y) is true.
     DARK: half of them from the darkest third of the picture's range, so that a light picture's
-    points can't be those of any plain light screen."""
+    points can't be those of any plain light screen.  SIDE, if not the height, gives the patch's size."""
     h, w = a.shape[:2]
-    r, step = max(2, h // 150), max(1, h // 180)
+    r, step = max(2, (side or h) // 150), max(1, (side or h) // 180)
     found = []
     for y in range(r, h - r, step):
         for x in range(r, w - r, step):
@@ -257,16 +292,16 @@ def free(x, y, w, h):
     return abs(x - w / 2) < .64 * h and (y < .185 * h or y > .9 * h and abs(x - w / 2) > .59 * h)
 
 
-def probes(name, free=free, upright=None, dark=False):
+def probes(name, free=free, upright=None, dark=False, side=None):
     """The design's entry in boot-test.py's GRUB_DESIGNS.  FREE(x, y, width, height) is true where the
     first screen shows the picture alone at every size; UPRIGHT is the same of upright.jpg, which
-    a design may stretch over upright screens.  DARK is spread()'s."""
+    a design may stretch over upright screens.  DARK and SIDE are spread()'s."""
     with open(os.path.join(THEMES, name, "theme.txt"), encoding="utf-8") as f:
         picture = re.search(r'^desktop-image: "([^"]+)"', f.read(), re.M)[1]
     a, b = (np.asarray(Image.open(os.path.join(THEMES, name, n)).convert("RGB")) for n in (picture, "terminal.jpg"))
     (h, w), (th, tw) = a.shape[:2], b.shape[:2]
     out = [f'    {{"name": "{name}", "size": ({w}, {h}),']
-    lists = [("menu", spread(a, lambda x, y: free(x, y, w, h), 24, dark)),
+    lists = [("menu", spread(a, lambda x, y: free(x, y, w, h), 24, dark, side)),
              ("text", [(1000 * y // th, 1000 * x // tw, c) for y, x, c in
               spread(b, lambda x, y: dark or b[y, x].max() >= 56, 24, dark)])]
     if upright:

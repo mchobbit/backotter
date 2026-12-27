@@ -2305,19 +2305,20 @@ class MakeImgMenu(unittest.TestCase):
         self.assertNotIn("./pool/", md5)
 
     def test_other_firmware_entries_than_the_design_shows(self):
-        # Another Ubuntu's menu: Hello's pictures of "Other Options..."'s UEFI rows would be wrong, so
-        # that theme file stays out, and GRUB takes options.txt, which shows the titles.
+        # Another Ubuntu's menu: Hello's and Origami's pictures of "Other Options..."'s UEFI rows would be wrong, so
+        # those theme files stay out, and GRUB takes options.txt, which shows the titles.
         for title in ("'Boot from the next disk'", "Memtest"):
             stock = STOCK_GRUB["amd64"].replace("'Boot from next volume'", title)
             self.assertNotEqual(stock, STOCK_GRUB["amd64"])
             _, out, r = self.make("amd64", stock_grub=stock)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("warning: other rows than the menu's, so not in the image: hello/options-efi.txt\n", r.stderr)
+            self.assertIn("warning: other rows than the menu's, so not in the image: hello/options-efi.txt origami/options-efi.txt\n", r.stderr)
         (img,) = os.listdir(out)
-        r = subprocess.run(["xorriso", "-indev", os.path.join(out, img), "-find", "/boot/grub/themes/hello", "-name", "*.txt"],
-                           capture_output=True, text=True)
-        self.assertEqual(sorted(re.findall(r"/hello/([^']+)'$", r.stdout, re.M)),
-                         ["drawn-rows.txt", "options-pc.txt", "options.txt", "theme.txt"])
+        for design in ("hello", "origami"):
+            r = subprocess.run(["xorriso", "-indev", os.path.join(out, img), "-find", f"/boot/grub/themes/{design}", "-name", "*.txt"],
+                               capture_output=True, text=True)
+            self.assertEqual(sorted(re.findall(rf"/{design}/([^']+)'$", r.stdout, re.M)),
+                             ["drawn-rows.txt", "options-pc.txt", "options.txt", "theme.txt"])
 
     def test_the_rows_check_says_why_it_stops(self):
         other, broken = "has other rows than the menu", "couldn't compare the GRUB designs' rows with the menu"

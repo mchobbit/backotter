@@ -1,0 +1,452 @@
+# BackOtter's GRUB theme "Origami", the first screen (docs/design/plymouth.md, "GRUB theme").
+# Installed as /boot/grub/themes/origami/ on the ISO tree by make-img.sh; amd64 only.  All of this
+# file is written by stick/art/origami_layout.py, whose comments explain it; the pictures come from
+# stick/art/origami.py.  "make-grub-art.py origami" does both: don't edit them here.
+#
+# The rows' words are pictures, drawn for these titles.  make-img.sh stops when its menu has
+# other rows:
+# row: Restore this PC
+# row: Back up this PC
+# row: Other Options...
+
+title-text: ""
+desktop-image: "first.png"
+desktop-image-scale-method: "crop"
+desktop-color: "#2C2F39"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#FFFFFF"
+message-bg-color: "#2C2F39"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# The countdown, a tab at the top of the screen: hidden until GRUB counts down (a release image waits
+# with no timeout).  GRUB draws its two ends beside its width, so it is 232 wide.
++ progress_bar {
+    id = "__timeout__"
+    left = 50%-116
+    top = 0
+    width = 200
+    height = 26
+    font = "GNU Unifont Regular 16"
+    text_color = "#2B2417"
+    bar_style = "count_*.png"
+    text = "Starting in %d s"
+}
+
+# The folded corners above, the larger ones over the smaller.
+
+# 1700 columns and more
++ canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                    + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                        + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "fold-left-large.png"
+                                    left = 0
+                                    top = 0
+                                    width = 12%+6
+                                    height = 7%+84
+                                }
+                                + image {
+                                    file = "fold-right-large.png"
+                                    left = 88%-6
+                                    top = 0
+                                    width = 12%+8
+                                    height = 7%+84
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
++ image {
+    file = "fold-left-small.png"
+    left = 0
+    top = 0
+    width = 8%+60
+    height = 7%+84
+}
++ image {
+    file = "fold-right-small.png"
+    left = 92%-60
+    top = 0
+    width = 8%+62
+    height = 7%+84
+}
+
+# Over the lines and the column that a size which is off still shows.
++ image {
+    file = "ground.png"
+    left = 0
+    top = 0
+    width = 100%
+    height = 32
+}
++ image {
+    file = "ground.png"
+    left = 0
+    top = 0
+    width = 1
+    height = 100%
+}
+
+# The key line, and the menu, in each size.  What comes first is painted on top.
+
+# 1790 lines and more, 1500 columns and more
++ canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                    + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                        + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys200.png"
+                                    left = 50%-608
+                                    top = 96%-57
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 lines and more, 1040 columns and more
++ canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                    + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                        + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys133.png"
+                                    left = 50%-404
+                                    top = 96%-38
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 lines and more, 780 columns and more
++ canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                    + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                        + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys100.png"
+                                    left = 50%-304
+                                    top = 96%-29
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 400 lines and more
++ canvas { left = 0 top = 0 width = 100% height = 700%-2400
+    + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+        + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+            + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + image {
+                        file = "keys75.png"
+                        left = 50%-228
+                        top = 96%-22
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1790 lines and more, 1500 columns and more
++ canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                    + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                        + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 50%+588 height = 100%
+                                    + boot_menu {
+                                        left = 100%-1176
+                                        top = 24%-92
+                                        width = 1176
+                                        height = 640
+                                        item_font = "GNU Unifont Regular 16"
+                                        selected_item_pixmap_style = "bar200_*.png"
+                                        item_height = 240
+                                        item_spacing = -40
+                                        item_padding = 0
+                                        icon_width = 1
+                                        icon_height = 1
+                                        item_icon_space = 10000
+                                        scrollbar = false
+                                        scrollbar_left_pad = 0
+                                    }
+                                }
+                                + image {
+                                    file = "rows200.png"
+                                    left = 50%-512
+                                    top = 24%-60
+                                }
+                                + image {
+                                    file = "name200.png"
+                                    left = 50%-428
+                                    top = 24%-396
+                                }
+                                + image {
+                                    file = "ground.png"
+                                    left = 50%-588
+                                    top = 0
+                                    width = 1176
+                                    height = 24%+520
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 lines and more, 1040 columns and more
++ canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                    + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                        + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+391 height = 100%
+                                        + boot_menu {
+                                            left = 100%-782
+                                            top = 35%-202
+                                            width = 782
+                                            height = 426
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "bar133_*.png"
+                                            item_height = 160
+                                            item_spacing = -27
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "rows133.png"
+                                        left = 50%-340
+                                        top = 35%-181
+                                    }
+                                    + image {
+                                        file = "name133.png"
+                                        left = 50%-285
+                                        top = 35%-404
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-391
+                                        top = 0
+                                        width = 782
+                                        height = 35%+205
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 lines and more, 780 columns and more
++ canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                    + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                        + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+294 height = 100%
+                                        + boot_menu {
+                                            left = 100%-588
+                                            top = 19%+21
+                                            width = 588
+                                            height = 320
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "bar100_*.png"
+                                            item_height = 120
+                                            item_spacing = -20
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "rows100.png"
+                                        left = 50%-256
+                                        top = 19%+37
+                                    }
+                                    + image {
+                                        file = "name100.png"
+                                        left = 50%-214
+                                        top = 19%-131
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-294
+                                        top = 0
+                                        width = 588
+                                        height = 19%+327
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 704 lines and more
++ canvas { left = 0 top = 0 width = 100% height = 700%-4224
+    + canvas { left = 0 top = 0 width = 100% height = 700%-4224
+        + canvas { left = 0 top = 0 width = 100% height = 700%-4224
+            + canvas { left = 0 top = 0 width = 100% height = 700%-4224
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + canvas { left = 0 top = 0 width = 100% height = 2600
+                        + canvas { left = 0 top = 0 width = 50%+220 height = 100%
+                            + boot_menu {
+                                left = 100%-441
+                                top = 14%+60
+                                width = 441
+                                height = 240
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "bar75_*.png"
+                                item_height = 90
+                                item_spacing = -15
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                        + image {
+                            file = "rows75.png"
+                            left = 50%-192
+                            top = 14%+72
+                        }
+                        + image {
+                            file = "name75.png"
+                            left = 50%-161
+                            top = 14%-54
+                        }
+                        + image {
+                            file = "ground.png"
+                            left = 50%-221
+                            top = 0
+                            width = 441
+                            height = 14%+290
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 400 lines and more
++ canvas { left = 0 top = 0 width = 100% height = 700%-2400
+    + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+        + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+            + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + canvas { left = 0 top = 0 width = 100% height = 2600
+                        + canvas { left = 0 top = 0 width = 50%+147 height = 100%
+                            + boot_menu {
+                                left = 100%-294
+                                top = 10%+61
+                                width = 294
+                                height = 160
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "bar50_*.png"
+                                item_height = 60
+                                item_spacing = -10
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                        + image {
+                            file = "rows50.png"
+                            left = 50%-128
+                            top = 10%+69
+                        }
+                        + image {
+                            file = "name50.png"
+                            left = 50%-107
+                            top = 10%-15
+                        }
+                        + image {
+                            file = "ground.png"
+                            left = 50%-147
+                            top = 0
+                            width = 294
+                            height = 10%+214
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

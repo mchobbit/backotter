@@ -32,9 +32,9 @@ PL10. Linux image only (`backotter-live-linux-*.img`, from
 The other six platforms keep their own loaders and consoles.
 
 **GRUB's look changed on 2026-12-27.** The user chose three of five designs.
-Two are built: "Golden River", a sunset picture with an otter, and "Hello", a
-large otter beside a white card, which the menu shows. "Origami" is the
-third. GRUB's menu no longer looks like the splash. The splash itself is
+All three are built: "Golden River", a sunset picture with an otter; "Hello", a
+large otter beside a white card, which the menu shows; and "Origami", an otter
+and hills of folded paper. GRUB's menu no longer looks like the splash. The splash itself is
 unchanged. The sections "The look" and "GRUB theme" describe what is built
 now; the results of PL1 and PL10 are from the older, plain blue-grey menu.
 
@@ -380,13 +380,18 @@ Proposed (OQ1, OQ2):
     at sunset, the name BackOtter, the line "Take your time. We'll do this
     together.", three tall rows with an icon and smooth lettering, and a white
     pill behind the selected one.
+  - **Origami**: a dark grey ground with an otter that walks between purple,
+    pink and yellow hills, all of folded paper. Above the otter are the name
+    BackOtter, the line "One step at a time." and three rows, each with a
+    coloured round, a title and a short explanation. The selected row is a
+    lighter sheet with a yellow edge and a folded corner.
 
 HiDPI: plymouth has no @2x lookup. It draws 1x images upscaled by its device
 scale (2 at 2880x1620 and above, force-scale-guessing.patch). Ship 1x assets
 only; they go a little soft on 4K screens. GRUB does not scale fonts at all:
 Unifont 16 is small on a 4K panel (OQ7). GRUB's first screen has no such text:
-its words are pictures, in four sizes (Golden River) or five (Hello). In Hello
-the same is true of "Other Options...".
+its words are pictures, in four sizes (Golden River) or five (Hello, Origami).
+In Hello and Origami the same is true of "Other Options...".
 
 ## Where everything goes
 
@@ -428,8 +433,10 @@ every directory in `stick/grub/themes/`:
   rows' words in other pictures and says which (`# row: TITLE`);
 - so is every picture the theme files name, quoted or bare (comments don't
   count), and at least one piece of each `NAME_*.png` box;
-- each PNG has 8-bit RGB or RGBA and is not interlaced, and each JPEG is
-  baseline, 8-bit, in three colours: what GRUB's png.c and jpeg.c read;
+- each PNG has 8-bit RGB or RGBA, or a palette with 8 bits a point and no
+  transparent colour, and is not interlaced; and each JPEG is baseline, 8-bit,
+  in three colours: what GRUB's png.c and jpeg.c read (png.c misreads a palette
+  with 4 bits a point, and draws transparent colours solid);
 - no font is named but "GNU Unifont Regular 16".
 
 After make-img.sh has written the menu, `check-theme.py --rows` compares each
@@ -901,7 +908,7 @@ the $bko_entry line                    (still last)
   is not in the image, the block takes `GRUB_DESIGN`'s. If that one is
   missing too, the menu is plain. How a user will choose a design is not
   decided ("Open questions", OQ21). The next points are about Golden River;
-  "Hello" below says what is different there.
+  "Hello" and "Origami" below say what is different there.
 - **The first screen** (theme.txt). GRUB can load no smooth font under Secure
   Boot, so each row is a picture, with its icon and its words. GRUB finds it by
   the entry's class: `--class restore` gives `icons/restore.png`. The
@@ -910,8 +917,8 @@ the $bko_entry line                    (still last)
   with no picture would show nothing. Two things prevent that: make-img.sh
   refuses to build without the three pictures, and the menu's head takes
   options.txt, which shows titles, when one is missing on the stick, or all of
-  them. (A design with the file drawn-rows.txt, such as Hello, is not asked for
-  them: its rows are other pictures.)
+  them. (A design with the file drawn-rows.txt, such as Hello or Origami, is
+  not asked for them: its rows are other pictures.)
 - **Sizes.** GRUB scales the background picture to the screen, but not the
   rows, and a theme can't ask for the screen's size. It can calculate, though:
   a box as high as `700%-7620` is tall on a screen of 1270 lines and has no
@@ -1025,6 +1032,51 @@ the $bko_entry line                    (still last)
     (0.3 s). Esc from "Other Options..." takes up to 2.5 s (0.7 s; Golden River
     1.4 s), since GRUB then loads both theme files again. The design adds
     about 1.5 MB to the image, Golden River 0.65 MB.
+- **Origami.** Its menu is laid out by `stick/art/origami_layout.py`, which
+  writes all its theme files. What it takes from Hello is imported from
+  `hello_layout.py` and `hello.py`: the sharp words in five sizes, the rows
+  that are pictures with their lists of titles, and the explanations under the
+  titles. This is different:
+  - *One picture for every shape.* The desktop picture is as tall as a 9:16
+    screen (1920x3414). GRUB makes it as wide as the screen and cuts the top and
+    the bottom evenly. So every screen from 16:9 to 9:16 shows the whole otter,
+    square ones too. Taller screens show stars above and paper water below.
+    "Other Options..." has a second such picture, with the otter further left, so
+    that it looks out from behind the sheet.
+  - *Sizes.* Each size starts at a number of lines and columns and has no end.
+    So several can be on at once. The largest is painted last, on a plate of
+    plain ground that hides the others. There is no screen between two sizes, and
+    GRUB loads each picture once.
+
+    | From lines | From columns | First screen |
+    |---|---|---|
+    | 400 | any | 50% |
+    | 704 | any | 75% |
+    | 871 | 780 | 100% |
+    | 1268 | 1040 | 133% |
+    | 1790 | 1500 | 200% |
+
+    "Other Options..." needs more room, so its sizes start later
+    (`OPTIONS` in origami_layout.py).
+  - *What a size that is off leaves.* Hello's switched-off menus leave 32 lines or
+    columns. Here a further canvas makes that one line or one column, and plain
+    ground covers both. At a few widths that no screen we know of has (1503
+    columns, for example), up to 31 columns show at the left edge.
+  - *The selection lies over the words.* The words stand on plain ground, so their
+    pictures need no transparency and can have a palette: one byte a point
+    where Hello has four. The selected sheet is nearly white at about a sixth of
+    full strength, and lies on top. White words stay white.
+  - *After Enter* the same land is dark, in the tint of the splash's #1F2937, with
+    large folds and the hills. No otter is in it: nothing looks out of the dark.
+  - *The countdown* is a paper tab in the middle of the top edge.
+  - *Cost* (one KVM host, 2026-12-27; the old blue-grey theme and Hello, measured
+    in the same hour, in brackets). The menu is on the screen 0.2 to 0.7 s later
+    than with the old theme, Hello's 0.5 to 1.1 s: 1024x768 under UEFI 2.4 s
+    (2.2 s, 2.8 s), BIOS 1.0 s (0.8 s, 1.5 s); 3840x2160 under UEFI 2.8 s (2.4 s,
+    3.2 s), BIOS 1.5 s (0.9 s, 2.0 s). At 1920x1080 an arrow key takes 0.4 to
+    0.6 s, as in Hello, and Esc from "Other Options..." 1.5 s under UEFI and
+    1.9 s under BIOS (0.7 s, 2.4 s). At 3840x2160 Esc takes 2.4 to 2.9 s (1.2 s,
+    3 to 4 s). The design adds about 0.75 MB to the image.
 - **The pictures** come from `stick/art/make-grub-art.py`, which needs cairo,
   numpy, Pillow and the fonts Quicksand and Lato (both under the SIL Open Font
   License 1.1; only drawn letters ship, no font). No image build runs it. The
@@ -1482,14 +1534,14 @@ img-publish.
   change to the launcher (PL7).
 
 - **OQ21. Who chooses GRUB's design, and when?** Open. The user wants three
-  designs in the end (Golden River, Hello, Origami), with Hello as the default,
+  designs (Golden River, Hello, Origami), with Hello as the default,
   and has not decided whether the user of a stick chooses at backup time or at
-  restore time. Golden River and Hello are built, and Hello is the default.
-  All that is ready: every image holds every design, and `$bko_design`
+  restore time. All three are built, and Hello is the default. All that is ready: every image holds every design, and `$bko_design`
   names the one to show.
 - **OQ22. Should the splash get GRUB's look?** Open. The menu is now a warm
   picture and the splash after it a flat blue-grey. The dark picture that GRUB
-  shows after Enter softens the change. Hello's is blue-grey already.
+  shows after Enter softens the change. Hello's and
+  Origami's are blue-grey already.
 
 ## Order of work (after approval; source changes by High-effort Opus subagents)
 

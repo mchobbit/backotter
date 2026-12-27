@@ -14,8 +14,8 @@ terminal.jpg (the background of GRUB's text window); and icons/ with one picture
 entry of the first screen, unless it has the file drawn-rows.txt: then its theme.txt has the
 rows' words in other pictures (make-img.sh's menu looks for the same file).  Such a theme says which titles it shows, one "# row: TITLE" line each, since GRUB can't show
 that a title has changed; options-efi.txt and options-pc.txt, which are optional, must too.
-A picture must be one that GRUB's own readers take: a PNG with 8-bit RGB or RGBA, not
-interlaced (png.c), or a baseline 8-bit JPEG in three colours (jpeg.c).  A "NAME_*.png"
+A picture must be one that GRUB's own readers take: a PNG with 8-bit RGB, RGBA or a palette without
+transparent colours, not interlaced (png.c), or a baseline 8-bit JPEG in three colours (jpeg.c).  A "NAME_*.png"
 pattern is a box of up to nine pieces: GRUB skips missing ones (gfxmenu/widget-box.c), so a
 box needs one piece at least, and every piece there must load.  The only font a theme may name
 is the one that Secure Boot allows.  Python's standard library alone.
@@ -38,9 +38,17 @@ def png_fault(data):
     if data[12:16] != b"IHDR" or len(data) < 33:
         return "not a PNG"
     w, h, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", data[16:29])
-    if not w or not h or depth != 8 or colour not in (2, 6) or interlace:
+    if not w or not h or depth != 8 or colour not in (2, 3, 6) or interlace:
         return (f"{w}x{h}, depth {depth}, colour type {colour}, interlace {interlace}: "
-                "GRUB wants 8-bit RGB or RGBA, not interlaced")
+                "GRUB wants 8-bit RGB, RGBA or palette, not interlaced")
+    if colour == 3:
+        at, kinds = 8, set()
+        while at + 8 <= len(data):
+            size, kind = struct.unpack(">I4s", data[at:at + 8])
+            kinds.add(kind)
+            at += 12 + size
+        if b"PLTE" not in kinds or b"tRNS" in kinds:
+            return "a palette PNG " + ("with transparent colours, which GRUB draws solid" if b"tRNS" in kinds else "without its palette")
     return ""
 
 

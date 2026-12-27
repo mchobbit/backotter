@@ -61,20 +61,24 @@ BT = load("grub_theme_boot_test", STICK / "boot-test.py")
 sys.path.insert(0, str(STICK / "art"))          # hello_layout.py imports grub_menus
 MENUS = load("grub_menus", STICK / "art" / "grub_menus.py")
 HELLO = load("hello_layout", STICK / "art" / "hello_layout.py")
+ORIGAMI = load("origami_layout", STICK / "art" / "origami_layout.py")
 sys.path.pop(0)
-# The designs whose menu grub_menus.py places, in the middle; Hello's has a test of its own.
-MIDDLE = [d for d in DESIGNS if d != "hello"]
+# The designs whose menu grub_menus.py places, in the middle; the others' have tests of their own.
+LAYOUTS = {"hello": HELLO, "origami": ORIGAMI}
+MIDDLE = [d for d in DESIGNS if d not in LAYOUTS]
 
 
 def png(path):
-    """An 8-bit RGB or RGBA PNG: width, height, bytes a pixel, the rows."""
+    """An 8-bit RGB, RGBA or palette PNG: width, height, bytes a pixel, the rows (a palette's as RGB)."""
     data = Path(path).read_bytes()
     w, h, depth, colour, _, _, lace = struct.unpack(">IIBBBBB", data[16:29])
-    assert (depth, lace) == (8, 0) and colour in (2, 6), path
-    n, at, idat = (3 if colour == 2 else 4), 8, b""
+    assert (depth, lace) == (8, 0) and colour in (2, 3, 6), path
+    n, at, idat, table = {2: 3, 3: 1, 6: 4}[colour], 8, b"", []
     while at < len(data):
         size, kind = struct.unpack(">I4s", data[at:at + 8])
         idat += data[at + 8:at + 8 + size] if kind == b"IDAT" else b""
+        if kind == b"PLTE":
+            table = [data[i:i + 3] for i in range(at + 8, at + 8 + size, 3)]
         at += 12 + size
     raw, rows, up = zlib.decompress(idat), [], bytearray(w * n)
     for y in range(h):
@@ -83,9 +87,9 @@ def png(path):
             a, b, c = (row[i - n] if i >= n else 0), up[i], (up[i - n] if i >= n else 0)
             pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
             row[i] = (row[i] + (0, a, b, (a + b) // 2, a if pa <= pb and pa <= pc else b if pb <= pc else c)[kind]) & 255
-        rows.append(row)
+        rows.append(b"".join(table[i] for i in row) if colour == 3 else row)
         up = row
-    return w, h, n, rows
+    return w, h, 3 if colour == 3 else n, rows
 
 
 # --- GRUB's layout ------------------------------------------------------------------------------
@@ -223,6 +227,15 @@ def screens():
         for w in range(600, 2000):
             yield w, h
     yield 7680, 4320
+
+
+@functools.lru_cache(None)
+def few_for_origami():
+    """For Origami, whose layout takes as long; its sizes have no "to"."""
+    edges = {v for m in ORIGAMI.MENUS + ORIGAMI.OPTIONS + ORIGAMI.KEYS for v in m[:2] if v} | {1700, ORIGAMI.CAP}
+    corners = {(w + i, h + j) for h, w, *_ in ORIGAMI.MENUS + ORIGAMI.OPTIONS + ORIGAMI.KEYS if w for i in (0, -1) for j in (0, -1)}
+    return [(w, h) for i, (w, h) in enumerate(screens())
+            if i % 97 == 0 or (w, h) in REAL or i % 5 == 0 and min(abs(v - x) for v in edges for x in (w, h)) <= 1] + sorted(corners)
 
 
 @functools.lru_cache(None)
@@ -529,6 +542,186 @@ class HelloMenus(unittest.TestCase):
                 self.assertTrue(x + cw + 16 <= w and (got[name][0] + wide * s <= x or y + ch <= got[name][1] + 4), f"{theme} {w}x{h}")
 
 
+class OrigamiMenus(unittest.TestCase):
+    """The design "Origami": origami_layout.py's menus."""
+
+    KINDS = {"theme.txt": ({"name", "rows", "keys"}, "bar", 3),
+             "options-efi.txt": ({"title", "tools", "firmware", "sheet", "sheet-shade", "keys-other"}, "slim", 11),
+             "options-pc.txt": ({"title", "tools", "sheet", "sheet-shade", "keys-other"}, "slim", 9),
+             "options.txt": ({"keys-other"}, None, 0)}
+    DIR = THEMES / "origami"
+
+    @functools.lru_cache(None)
+    def shown(self, theme, w, h):
+        """({name: (x, y, width, height)} of the menu on top, its bar's Menu and place or None, its plate, the folds'
+        places).  Every smaller menu that is on too is behind the plate, the sheet or the larger key line; one that is
+        off is one line or one column of the screen, which the plain ground covers."""
+        at = f"{theme} {w}x{h}: "
+        out, menus, plates, folds, bar = {}, {}, [], [], {}
+        items = [c for c in layout("origami", theme, w, h) if c[0] in ("image", "boot_menu")]
+        file = lambda c: c[1]["file"] if c[0] == "image" else c[1].style
+        covers = [i for i, c in enumerate(items) if file(c) == "ground.png" and c[2:] in ((0, 0, w, 32), (0, 0, 1, h))]
+        self.assertEqual(len(covers), 2, at + "the ground over the first line and column")
+        for i, c in enumerate(items):
+            name, (x, y, cw, ch) = re.match(r"[a-z]+(-[a-z]+)?", file(c))[0], c[2:]
+            if i in covers or name == "line" or name == "keys" and theme != "theme.txt":
+                continue
+            if x + cw < 32 or y + ch < 32:          # off; a fold's comes before the ground
+                self.assertTrue(x + cw == 1 or y + ch < 32 or (w, h) not in REAL, f"{at}{file(c)}: {cw} columns show")
+                self.assertTrue(name.startswith("fold") or i > max(covers), f"{at}{file(c)} is off, and over the ground")
+                continue
+            self.assertTrue(x + cw <= w and y + ch <= h, f"{at}{file(c)} is off the screen")
+            if name.startswith("fold"):
+                self.assertLess(i, min(covers), at)
+                folds.append((x, y, cw, ch))
+            elif name == "ground":
+                plates.append((x, y, cw, ch))
+            elif name.startswith("keys"):
+                self.assertEqual((cw, ch), size(self.DIR / file(c)), at + "the key line is whole")
+                s = ch / ORIGAMI.KEYS_H             # the strip in the picture, without the end where its corner is folded
+                paper = x + 6 * s, y + 2 * s, cw - 26 * s, ch - 10 * s
+                if name in out:
+                    self.inside(paper, at + "a smaller key line shows", strip)
+                else:
+                    out[name], strip = (x, y, cw, ch), paper
+            else:
+                menus.setdefault(len(plates), []).append((name, c))
+        # The menus, one for each plate that is on; the first is the largest, and on top.
+        self.assertEqual(len(plates), len(menus), at)
+        if menus:                       # what is first is painted last: the selection over the words, these over the sheet
+            order = [name for name, _ in menus[0]]
+            self.assertEqual(order, [n for n in ("bar", "slim", "title", "tools", "firmware", "rows", "name", "sheet", "sheet-shade") if n in order], at)
+        for n, items_ in sorted(menus.items()):
+            for name, (kind, m, x, y, cw, ch) in items_:
+                if n and out.get(name, bar.get("at", ())[1:]) != (x, y, cw, ch):    # two entries can have the same menu
+                    if kind == "boot_menu":         # without its glow, on the last row too
+                        n, step = round(14 * int(re.search(r"\d+", m.style)[0]) / 100), m.item + m.space
+                        x, y, cw, ch = x + n, y + n, cw - 2 * n, (m.rows(ch) - 1) * step + m.item - 2 * n
+                    boxes = [plates[0]] + ([out["sheet"]] if "sheet" in out else [])
+                    self.inside((x, y, cw, ch), f"{at}{name} of a smaller menu shows", *boxes)
+                elif n:
+                    continue
+                elif kind == "boot_menu":
+                    self.assertFalse(bar, at)
+                    bar = {"at": (m, x, y, cw, ch)}
+                else:
+                    own = (int(m["width"]), int(m["height"])) if "width" in m else size(self.DIR / m["file"])
+                    self.assertEqual((cw, ch), own, f"{at}{name} is whole")
+                    self.assertNotIn(name, out, at + "twice")
+                    out[name] = (x, y, cw, ch)
+        return out, bar.get("at"), plates[0] if plates else None, folds
+
+    def inside(self, box, msg, *covers):
+        """BOX is behind COVERS, which are one above the other."""
+        x, y, w, h = box
+        top, bottom = min(c[1] for c in covers), max(c[1] + c[3] for c in covers)
+        self.assertTrue(top <= y and y + h <= bottom and all(c[0] <= x and x + w <= c[0] + c[2] for c in covers
+                                                          if y < c[1] + c[3] and c[1] < y + h), f"{msg}: {box} in {covers}")
+
+    def head(self, theme, w, h):
+        """Where the otter's head (its left, top and right) and eyes (left, top) are."""
+        f, dx = max(w / ORIGAMI.WIDTH, h / ORIGAMI.HEIGHT), ORIGAMI.OTTER_X if theme == "theme.txt" else ORIGAMI.OPTIONS_X
+        place = lambda x, y: (w / 2 + (x + dx - ORIGAMI.WIDTH / 2) * f, h / 2 + (y - 540) * f)
+        left, top, right = ORIGAMI.OTTER_HEAD
+        return (*place(left, top), place(right, top)[0], *place(*ORIGAMI.OTTER_EYES))
+
+    def test_the_menus(self):
+        for theme, (kinds, style, count) in self.KINDS.items():
+            for w, h in few_for_origami():
+                at = f"{theme} {w}x{h}: "
+                got, bar, plate, folds = self.shown(theme, w, h)
+                self.assertEqual(set(got), kinds, at)
+                self.assertEqual((bar is None, len(folds)), (style is None, 4 if w >= 1700 else 2), at)
+                (_, p, x, y, cw, ch), = [c for c in layout("origami", theme, w, h) if c[0] == "progress_bar"]
+                self.assertEqual((p["id"], y, cw, ch), ("__timeout__", 0, 200, 26))
+                self.assertTrue(all(fx + fw <= x or fx >= x + cw + 32 for fx, _, fw, _ in folds), at + "the countdown and a corner")
+                if not style:
+                    continue
+                m, x, y, cw, ch = bar
+                s = int(re.search(r"\d+", m.style)[0]) / 100
+                # The bar: one right piece at its drawn size, COUNT rows; the titles right of the list.
+                self.assertEqual((m.left, m.piece("c"), m.piece("e")), (0, None, (cw, m.item)), at)
+                self.assertEqual((m.rows(ch), m.props["scrollbar_left_pad"]), (count, "0"), at)
+                self.assertGreater(m.icon[2], cw)           # GRUB draws nothing outside the list's own box
+                self.assertLessEqual(ch, count * m.item + (count - 1) * m.space, at)
+                glow, step = 14 * s, m.item + m.space
+                end = y + (count - 1) * step + m.item - glow
+                words = got["rows" if theme == "theme.txt" else "tools"]
+                row, rows_at = (90, ORIGAMI.STEP) if theme == "theme.txt" else (48, ORIGAMI.SLIM_STEP)
+                self.assertLessEqual(abs(y + m.item / 2 - words[1] - (row / 2 - (1 if theme == "theme.txt" else 0)) * s), 3, at + "words and bar")
+                self.assertLessEqual(abs(step - rows_at * s) * (count - 1), 2, at + "the last row's words and bar")
+                self.assertTrue(x + glow <= words[0] + 1 and words[0] + words[2] <= x + cw - glow + 1, at + "words in the bar")
+                top = got["name" if theme == "theme.txt" else "sheet"]
+                keys = got["keys" if theme == "theme.txt" else "keys-other"]
+                self.assertGreaterEqual(top[1], 31, at + "room for the countdown")
+                self.assertLessEqual(end if theme == "theme.txt" else top[1] + top[3], keys[1], at + "the menu and the key line apart")
+                left, crown, right, ex, ey = self.head(theme, w, h)
+                if theme == "theme.txt":                    # all of the menu above the head; its glow may touch it
+                    self.assertLessEqual(end, crown if (w, h) in REAL else ey, at + "the menu and the otter")
+                    self.assertLessEqual(plate[1] + plate[3], ey, at + "the plate and the eyes")
+                else:
+                    self.assertTrue(x + glow <= top[0] + 14 * s and x + cw - glow <= top[0] + top[2] + 1 and end <= top[1] + top[3], at)
+                    shade = got["sheet-shade"]
+                    self.assertTrue(right <= top[0] + (.05 if (w, h) in REAL else .3) * (right - left) or top[1] + top[3] <= ey, f"{at}the sheet and the otter's face")
+                    self.assertTrue(all(abs(top[i] - shade[i] - ORIGAMI.MARGIN * s) <= 1 for i in (0, 1)), at + "the sheet and its shadow")
+                for fx, fy, fw, fh in folds:                # a fold's long side runs from corner to corner
+                    for bx, by, bw, bh in (top,):
+                        near = bx if fx == 0 else w - bx - bw
+                        self.assertGreaterEqual(near / fw + by / fh, 1 if (w, h) in REAL else .9, at + "a corner over the menu")
+
+    def test_the_covers(self):
+        """What stands on the ground's line and column, and a palette picture's own ground, is exactly the ground."""
+        ground, sheet = (bytes.fromhex(c[1:]) for c in (ORIGAMI.GROUND, ORIGAMI.SHEET))
+        for f in sorted(self.DIR.glob("*.png")):
+            name = re.match(r"[a-z]+(-[a-z]+)?", f.name)[0]
+            if name in ("name", "rows", "title", "tools", "firmware", "ground", "sheet"):
+                w, h, n, rows = png(f)
+                want = ground if name in ("name", "rows", "ground") else sheet
+                self.assertEqual({bytes(r[:3]) for r in (rows if name != "title" else rows[-1:])}, {want}, f.name)
+                self.assertEqual({bytes(r[-3:]) for r in rows}, {want}, f.name)
+            elif name.startswith("keys"):
+                self.assertEqual(max(r[3] for r in png(f)[3]), 0, f.name + ": the first column shows")
+
+    def test_which_size(self):
+        want = {(640, 480): (50, 50), (800, 600): (50, 50), (1024, 768): (75, 75), (1280, 800): (75, 75), (1366, 768): (75, 75),
+                (1280, 1024): (100, 100), (1920, 1080): (100, 100), (2560, 1440): (133, 133), (3840, 2160): (200, 200),
+                (600, 1024): (75, 50), (800, 1280): (100, 75), (1080, 1920): (133, 100), (1200, 1920): (133, 100),
+                (1536, 2048): (200, 133), (2160, 3840): (200, 200), (1000, 1000): (100, 75)}
+        for (w, h), scales in want.items():
+            got = [self.shown(theme, w, h)[1][0].style for theme in ("theme.txt", "options-efi.txt")]
+            self.assertEqual(got, [f"bar{scales[0]}_*.png", f"slim{scales[1]}_*.png"], f"{w}x{h}")
+
+    def test_the_plain_list(self):
+        sides = sum(size(self.DIR / f"{p}.png")[0] for p in ("list_w", "list_e", "line_w", "line_e"))
+        self.assertGreaterEqual(512 - sides, 8 * max(len(t) for _, t in ORIGAMI.OPTION_ROWS + ORIGAMI.UEFI_ROWS))
+        for w, h in few_for_origami():
+            (_, m, x, y, cw, ch), = [c for c in layout("origami", "options.txt", w, h) if c[0] == "boot_menu"]
+            at = f"{w}x{h}: "
+            self.assertEqual((cw, m.props["scrollbar"]), (512, "true"), at)
+            self.assertGreaterEqual(m.rows(ch), 11, at)
+            self.assertTrue(x + cw <= w and y >= 30 and y + ch <= self.shown("options.txt", w, h)[0]["keys-other"][1], at)
+
+    def test_the_words_are_readable(self):
+        """The colours of the words against what they stand on: WCAG's contrast, 4.5 at least, in the pictures."""
+        def light(c):
+            v = [x / 255 / 12.92 if x <= 10 else ((x / 255 + .055) / 1.055) ** 2.4 for x in c]
+            return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]
+        ratio = lambda a, b: (max(a, b) + .05) / (min(a, b) + .05)
+        for scale in ORIGAMI.SCALES:
+            _, _, _, veil = png(self.DIR / f"bar{scale}_e.png")
+            over = veil[len(veil) // 2][len(veil[0]) // 2 // 4 * 4:][:4]
+            for name, ground in (("name", ORIGAMI.GROUND), ("rows", ORIGAMI.GROUND), ("tools", ORIGAMI.SHEET), ("firmware", ORIGAMI.SHEET)):
+                w, h, _, rows = png(self.DIR / f"{name}{scale}.png")
+                paper = bytes.fromhex(ground[1:])
+                veiled = lambda c: [a + (b - a) * over[3] / 255 for a, b in zip(c, over)]
+                # Right of the rounds, the lightest point of each line of points that has any word: strokes are whole there.
+                at = 0 if name == "name" else (100 if name == "rows" else 58) * scale // 100
+                best = [max(light(r[i:i + 3]) for i in range(at * 3, w * 3, 3)) for r in rows]
+                lines = [b for b in best if ratio(b, light(paper)) > 1.2]
+                self.assertGreater(sorted(ratio(b, light(paper)) for b in lines)[len(lines) // 4], 4.5, f"{name}{scale}")
+                self.assertGreater(ratio(light(veiled((0xD8, 0xDC, 0xE5))), light(veiled(paper))), 4.5, f"{name}{scale} selected")
+
+
 class Terminal(unittest.TestCase):
     def test_the_terminal_window_is_the_screen(self):
         # A border makes GRUB shrink the window at 640x480 (view.c, terminal_sanity_check).
@@ -557,9 +750,14 @@ class Files(unittest.TestCase):
         self.assertEqual(self.check(*(THEMES / d for d in DESIGNS)), (0, ""))
 
     def test_missing_and_bad_files(self):
-        def head(colour=6, depth=8, lace=0):
+        def head(colour=6, depth=8, lace=0, more=()):
             ihdr = struct.pack(">IIBBBBB", 8, 32, depth, colour, 0, 0, lace)
-            return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr))
+            return b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
+                                               for k, d in ((b"IHDR", ihdr), *more))
+        table = b"PLTE", b"\0\0\0\xff\xff\xff"
+        c = self.copy("origami")                    # GRUB takes a palette of 8 bits; it misreads one of 4
+        (c / "ground.png").write_bytes(head(colour=3, more=[table]))
+        self.assertEqual(self.check(c), (0, ""))
 
         def sof(data, frm, to):
             self.assertIn(frm, data)
@@ -580,15 +778,16 @@ class Files(unittest.TestCase):
                 for p in c.glob(style + "_*.png"):
                     p.unlink()
                 self.assertIn(f"{style}_*.png: no piece of it", self.check(c)[1])
-            for name, data in ((some, head(colour=3)), (some, head(depth=16)), (some, head(lace=1)), (some, b"GIF89a")):
+            for name, data in ((some, head(colour=3)), (some, head(colour=0)), (some, head(colour=3, depth=4, more=[table])),
+                               (some, head(colour=3, more=[table, (b"tRNS", b"\0")])), (some, head(depth=16)), (some, head(lace=1)), (some, b"GIF89a")):
                 c = self.copy(design)
                 (c / name).write_bytes(data)
                 code, err = self.check(c)
                 self.assertEqual((code, name in err), (1, True), err)
             for change in ((b"\xff\xc0", b"\xff\xc2"),):        # progressive: GRUB's jpeg.c refuses it
                 c = self.copy(design)
-                (c / picture).write_bytes(sof((c / picture).read_bytes(), *change))
-                self.assertIn(f"{picture}: frame type 0xc2", self.check(c)[1])
+                (c / "terminal.jpg").write_bytes(sof((c / "terminal.jpg").read_bytes(), *change))
+                self.assertIn("terminal.jpg: frame type 0xc2", self.check(c)[1])
 
     def test_names_fonts_and_comments(self):
         for line, bad in (("+ image { file = gone.png }", "gone.png"), ("desktop-image: gone.jpg", "gone.jpg"),
@@ -639,9 +838,10 @@ class Files(unittest.TestCase):
         cfg += f"    if [ \"$grub_platform\" = \"efi\" ]; then\n    menuentry '{MENUS.UEFI_ROWS[1][1]}' {{\n    \texit 1\n    }}\n    fi\n}}\n"
         every = [THEMES / d for d in DESIGNS]
         self.assertEqual(self.rows(cfg, *every), (0, [], []))
-        efi, pc = "hello/options-efi.txt", "hello/options-pc.txt"
-        for old, new, out in (("ttyS0", "ttyS1", [efi, pc]), ("Boot from next volume", "Boot from the next volume", [efi]),
-                              ('"Reboot"', '"Restart"', [efi, pc]), ('"$grub_platform" = "efi"', '-n "$x"', [efi, pc])):
+        efi, pc = ([f"{d}/options-{k}.txt" for d in LAYOUTS] for k in ("efi", "pc"))
+        both, first = [f for pair in zip(efi, pc) for f in pair], [f"{d}/theme.txt" for d in LAYOUTS]
+        for old, new, out in (("ttyS0", "ttyS1", both), ("Boot from next volume", "Boot from the next volume", efi),
+                              ('"Reboot"', '"Restart"', both), ('"$grub_platform" = "efi"', '-n "$x"', both)):
             self.assertIn(old, cfg)
             self.assertEqual(self.rows(cfg.replace(old, new), *every), (0, out, []), new)
         # Another entry, however it is written: in Other Options... the pictures are left out, on the first screen
@@ -649,19 +849,22 @@ class Files(unittest.TestCase):
         end = cfg.rindex("}")
         for extra in ("menuentry Memtest {\n    true\n}\n", "if true; then menuentry 'Memtest' {\n    true\n}\nfi\n",
                       "true; menuentry 'Memtest' { true; }\n", 'menuentry "$name" {\n    true\n}\n'):
-            self.assertEqual(self.rows(cfg[:end] + extra + cfg[end:], *every), (0, [efi, pc], []), extra)
-            self.assertEqual(self.rows(cfg + extra, *every), (3, [], ["hello/theme.txt"]), extra)
+            self.assertEqual(self.rows(cfg[:end] + extra + cfg[end:], *every), (0, both, []), extra)
+            self.assertEqual(self.rows(cfg + extra, *every), (3, [], first), extra)
         for none in ("# menuentry Memtest {\n", "echo 'menuentry Memtest {'\n", "set x=\"; menuentry Memtest {\"\n"):
             self.assertEqual(self.rows(cfg[:end] + none + cfg[end:] + none, *every), (0, [], []), none)
-        self.assertEqual(self.rows(cfg.replace('"Back up this PC"', '"Copy this PC"'), *every), (3, [], ["hello/theme.txt"]))
+        self.assertEqual(self.rows(cfg.replace('"Back up this PC"', '"Copy this PC"'), *every), (3, [], first))
         # A title or a comment that isn't UTF-8 is no reason to stop; what is unreadable isn't "other rows".
         self.assertEqual(self.rows(cfg + "# caf\udce9\n", *every), (0, [], []))
-        self.assertEqual(self.rows(cfg[:end] + "menuentry 'caf\udce9' {\n}\n" + cfg[end:], *every), (0, [efi, pc], []))
+        self.assertEqual(self.rows(cfg[:end] + "menuentry 'caf\udce9' {\n}\n" + cfg[end:], *every), (0, both, []))
         r = subprocess.run([sys.executable, str(CHECK), "--rows", "/nonexistent/grub.cfg", str(every[0])], capture_output=True)
         self.assertNotIn(r.returncode, (0, 3))
 
     def test_a_design_without_icons_names_its_rows(self):
-        c = self.copy("hello")
+        for design in LAYOUTS:
+            self.without_rows(self.copy(design))
+
+    def without_rows(self, c):
         for theme in ("theme.txt", "options-pc.txt"):
             text = (c / theme).read_text()
             (c / theme).write_text(re.sub(r"(?m)^# row: .*\n", "", text))
@@ -680,11 +883,12 @@ class Files(unittest.TestCase):
         self.assertEqual((r.returncode, r.stderr), (0, ""))
 
     def test_the_menus_fit_the_pictures(self):
-        d = THEMES / "hello"
-        self.assertEqual({p.name for p in d.glob("*.txt")}, {*HELLO.FILES, "drawn-rows.txt"})
-        self.assertEqual((d / HELLO.MARK[0]).read_text(), HELLO.MARK[1])
-        for theme in HELLO.FILES:
-            self.assertEqual((d / theme).read_text(), HELLO.theme(d, theme), f"hello/{theme}: make-grub-art.py hello writes it")
+        for design, own in LAYOUTS.items():
+            d = THEMES / design
+            self.assertEqual({p.name for p in d.glob("*.txt")}, {*own.FILES, "drawn-rows.txt"})
+            self.assertEqual((d / own.MARK[0]).read_text(), own.MARK[1])
+            for theme in own.FILES:
+                self.assertEqual((d / theme).read_text(), own.theme(d, theme), f"{design}/{theme}: make-grub-art.py {design} writes it")
         for design in MIDDLE:
             art = (STICK / "art" / (design.replace("-", "_") + ".py")).read_text()
             at = int(re.search(r"^ROWS_AT = (\d+)", art, re.M)[1])

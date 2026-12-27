@@ -1,0 +1,209 @@
+# BackOtter's GRUB theme "Origami", a plain list (theme.txt's comment first): the entries' own
+# titles in GRUB's font.  For "Other Options..." when options-efi.txt or options-pc.txt isn't
+# in the image.
+
+title-text: ""
+desktop-image: "options.png"
+desktop-image-scale-method: "crop"
+desktop-color: "#2C2F39"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#FFFFFF"
+message-bg-color: "#2C2F39"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# The countdown, a tab at the top of the screen: hidden until GRUB counts down (a release image waits
+# with no timeout).  GRUB draws its two ends beside its width, so it is 232 wide.
++ progress_bar {
+    id = "__timeout__"
+    left = 50%-116
+    top = 0
+    width = 200
+    height = 26
+    font = "GNU Unifont Regular 16"
+    text_color = "#2B2417"
+    bar_style = "count_*.png"
+    text = "Starting in %d s"
+}
+
++ boot_menu {
+    left = 50%-256
+    top = 12%-22
+    width = 512
+    height = 330
+    menu_pixmap_style = "list_*.png"
+    item_font = "GNU Unifont Regular 16"
+    selected_item_font = "GNU Unifont Regular 16"
+    item_color = "#FFFFFF"
+    selected_item_color = "#2B2417"
+    selected_item_pixmap_style = "line_*.png"
+    item_height = 22
+    item_spacing = 2
+    item_padding = 0
+    icon_width = 1
+    icon_height = 1
+    item_icon_space = 0
+    scrollbar = true
+    scrollbar_slice = "center"
+    scrollbar_width = 6
+    scrollbar_left_pad = 6
+    scrollbar_frame = "scroll_*.png"
+    scrollbar_thumb = "thumb_*.png"
+}
+
+# The folded corners above, the larger ones over the smaller.
+
+# 1700 columns and more
++ canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                    + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                        + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "fold-left-large.png"
+                                    left = 0
+                                    top = 0
+                                    width = 12%+6
+                                    height = 7%+84
+                                }
+                                + image {
+                                    file = "fold-right-large.png"
+                                    left = 88%-6
+                                    top = 0
+                                    width = 12%+8
+                                    height = 7%+84
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
++ image {
+    file = "fold-left-small.png"
+    left = 0
+    top = 0
+    width = 8%+60
+    height = 7%+84
+}
++ image {
+    file = "fold-right-small.png"
+    left = 92%-60
+    top = 0
+    width = 8%+62
+    height = 7%+84
+}
+
+# Over the lines and the column that a size which is off still shows.
++ image {
+    file = "ground.png"
+    left = 0
+    top = 0
+    width = 100%
+    height = 32
+}
++ image {
+    file = "ground.png"
+    left = 0
+    top = 0
+    width = 1
+    height = 100%
+}
+
+# The key line, and the menu, in each size.  What comes first is painted on top.
+
+# 1790 lines and more, 1500 columns and more
++ canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                    + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                        + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys-other200.png"
+                                    left = 50%-521
+                                    top = 96%-57
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 lines and more, 1040 columns and more
++ canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                    + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                        + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys-other133.png"
+                                    left = 50%-346
+                                    top = 96%-38
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 lines and more, 780 columns and more
++ canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                    + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                        + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys-other100.png"
+                                    left = 50%-260
+                                    top = 96%-29
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 400 lines and more
++ canvas { left = 0 top = 0 width = 100% height = 700%-2400
+    + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+        + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+            + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + image {
+                        file = "keys-other75.png"
+                        left = 50%-195
+                        top = 96%-22
+                    }
+                }
+            }
+        }
+    }
+}

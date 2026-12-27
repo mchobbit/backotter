@@ -33,8 +33,9 @@ testvm/stictest1 came from one tree and testvm from another.  Sources see
 only testvm/, stick/ and holt/, less __pycache__/, *.pyc, .DS_Store and
 holt/target/: what a private copy holds.  CheckoutSource (the planner's) and
 the source of a copy (hostrun.HostCtx.source) see COMMIT_SCOPE's too, as a
-commit has them: rescue/, which only gate:rescue names, and
-docs/design/holt-json.md, which only gate:holt does.
+commit has them: rescue/, which only gate:rescue names (but for one file,
+RESCUE_SCAN, that gate:holt does too), and docs/design/holt-json.md, which
+only gate:holt does.
 
 Spec files (one per family; P3, P4 and P5 own them):
     stic  testvm/test2/stic/manifests.json   one entry per check (stic:GUEST)

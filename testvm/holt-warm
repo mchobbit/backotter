@@ -11,10 +11,11 @@
 #       BKO_HOLT_WARM_STATE).  A new host's first build is cold.
 #   testvm/holt-warm test TAG [--host H] [--repick] [-- CARGO_TEST_ARG...]
 #       rsync holt/ (without target/), testvm/test2/classes.json, holds.json
-#       (golden_plans leaves its held guests out; gone there when gone here)
-#       and docs/design/holt-json.md there (the files holt's tests read beside
-#       holt/), then cargo test --offline under that host's cmp-run.sh
-#       --reserve 1 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
+#       (golden_plans leaves its held guests out; gone there when gone here),
+#       docs/design/holt-json.md and the stick's bko-store and bko-stick-backup
+#       there (the files holt's tests read beside holt/; a test that needs the
+#       last two fails without them, BKO_HOLT_NEED_STICK=1), then cargo test
+#       --offline under that host's cmp-run.sh --reserve 1 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
 #       (default 1.94.1, holt-bin's): testvm/holt-warm-host.sh test, whose
 #       header says how many CPUs it takes and which debug information it
 #       builds; CARGO_BUILD_JOBS, RUST_TEST_THREADS, CARGO_PROFILE_DEV_DEBUG and
@@ -140,12 +141,15 @@ if any(x["ssh"] == sys.argv[1] and x["busy"] for x in ranked):
     fi
 }
 
+# The stick's programs that holt/tests/backup_store.rs runs.
+STICK_BIN=stick/layer/usr/local/bin
+
 # TAG's directories and tree on host H; fails when H can't take them.
 send() {
     local h=$1 d=$ROOT/$2 rs
     # Stamped before the rsync (which keeps the Mac's mtimes) and the wait for
     # cmp-run.sh's room, so prune sees the tag in use from here on.
-    "${SSH[@]}" "$h" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design") && touch $(q "$d/.last-used")" || return 1
+    "${SSH[@]}" "$h" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design" "$d/src/$STICK_BIN") && touch $(q "$d/.last-used")" || return 1
     # By content, and without the Mac's mtimes (no -t): cargo rebuilds when a
     # source is newer than its last build, so a file put back to older content
     # (a revert, a checkout, another worktree) with its older mtime kept would
@@ -156,6 +160,7 @@ send() {
         "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
             "$REPO/testvm/test2/" "$h:$d/src/testvm/test2/" &&
         "${rs[@]}" "$REPO/docs/design/holt-json.md" "$h:$d/src/docs/design/" &&
+        "${rs[@]}" "$REPO/$STICK_BIN/bko-store" "$REPO/$STICK_BIN/bko-stick-backup" "$h:$d/src/$STICK_BIN/" &&
         "${rs[@]}" "$HERE/holt-warm-host.sh" "$h:$d/.holt-warm-host.sh"
 }
 

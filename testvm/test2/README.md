@@ -492,6 +492,12 @@ is COMMIT_SCOPE's too: the copies' commit's is put into the copy, and
 a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
 count (`valid: false`).
 
+Two tests of `holt/tests/backup_store.rs` need what cargo-test hasn't got: a rustic-bko and
+bko-rescue's reader.  `SKIPS_OK` lets them check nothing there because the step `backup-store`
+runs that file once more with both, the host's `~/backotter-work/bko-bin/linux/rustic-bko` (a host
+input) and rescue/ as the copies' commit has it, and there none of its tests may skip.  Of rescue/
+the layer is keyed on `src/app/scan.rs` alone, the reader itself.
+
 An ignored test must hide nothing either.  One whose reason is a bug's (`ID: WHY`) pins that bug: it
 fails until the bug is fixed.  The step `pinned` runs these alone, and the need `pinned` FAILs when
 one passes (the bug is fixed: its `#[ignore]` and its ledger row go; or the test is too lax), when

@@ -1089,7 +1089,9 @@ The real `mondoarchive` runs in the guest.  Its records become a fixture.
   `kali-old-kernel` (180), is of the first round.  It was restored too, but its cell didn't
   pass, and no row goes by it.  And the six whole ones of stage 3, all made, restored and
   approved, one for each proven row: `debian13` (180), `debian13-sv` (188), `fedora44` (224),
-  `fedora44-uefi` (240), `mint22` (204) and `zorin18` (176).  Until 2026-12-25 backups of `/etc`
+  `fedora44-uefi` (240), `mint22` (204) and `zorin18` (176).  Two of these fixtures,
+  `devuan6` and `debian13-sv`, are now of later backups of the same guests, of 2026-12-26,
+  which were restored and judged since.  Until 2026-12-25 backups of `/etc`
   alone had these names, three from stage 1 and three made for stage 3.  `elementary8` was
   refused at first: without fdisk on the
   guest Mindi has no size for a PV (mondo-layout.md, "A size of -1").  Of a whole backup the

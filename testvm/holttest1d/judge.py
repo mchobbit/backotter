@@ -1218,6 +1218,58 @@ def gnomeos_swap_why(k, a, b):
             "gnome-os.md, GN6), so its size is each boot's own; judge.py fs holds the restored file to the source's bytes")
 
 
+# The smallest part of the source's size a remade initrd may have
+# (gentoo_bls_initrd_why).
+GENTOO_BLS_INITRD_MIN = 0.75
+
+
+def gentoo_bls_initrd_why(k, src, dst):
+    """The dumps' form: why field K of the dumps SRC and DST may differ, when
+    it is the size of an initrd load remade on the ESP in Gentoo's bls layout
+    (installkernel's, with systemd-boot); None for any other field.  dracut
+    runs in the rescue chroot, so the image also takes in modules the rescue
+    system had loaded (gentoo-sdboot, 2026-12-26: 65 KB more in 20 MB, mostly
+    dm-multipath.ko and binfmt_misc.ko); the user accepted that on 2026-12-27
+    (docs/design/gentoo-finish.md).
+
+    Only for an entry load remakes, by the test of load/gentoo_bls.rs's
+    gentoo_bls(), in both dumps: systemd-boot, layout bls, generator dracut,
+    the entry's token the machine's (its entry token, else its machine ID),
+    an initrd, and the kernel's modules installed.  Every other image comes
+    back as it was, so its size is compared.  The rest of boot.gentoo.bls
+    must be the same in both, entry by entry: a swapped or missing kernel
+    can't hide behind a size.
+
+    Both sizes must be there and above 0, and the restored one at least
+    GENTOO_BLS_INITRD_MIN of the source's.  The same dracut configuration and
+    modules make the restored image, so one that lost a quarter has lost
+    something it needs.  There is no upper bound: what the rescue system has
+    loaded only adds to the image."""
+    m = re.fullmatch(r"boot\.gentoo\.bls\.kernels\.(\d+)\.initrd_bytes", k)
+    if not m:
+        return None
+    kernels, rest = [], []
+    for d in (src, dst):
+        boot = d.get("boot") or {}
+        initramfs, bls = boot.get("initramfs") or {}, (boot.get("gentoo") or {}).get("bls")
+        if not bls or (boot.get("loader") or {}).get("name") != "systemd-boot" or initramfs.get("generator") != "dracut" \
+                or (initramfs.get("installkernel") or {}).get("layout") != "bls":
+            return None
+        kernels.append(bls.get("kernels") or [])
+        rest.append({**bls, "kernels": [{f: v for f, v in e.items() if f != "initrd_bytes"} for e in kernels[-1]]})
+    if rest[0] != rest[1]:
+        return None
+    e = kernels[0][int(m.group(1))]
+    token = rest[0].get("entry_token") or rest[0].get("machine_id")
+    if not token or e.get("token") != token or not e.get("initrd") or e.get("modules_installed") is not True:
+        return None
+    va, vb = (ks[int(m.group(1))].get("initrd_bytes") for ks in kernels)
+    if any(type(v) is not int or v <= 0 for v in (va, vb)) or vb < va * GENTOO_BLS_INITRD_MIN:
+        return None
+    return ("Gentoo's bls layout: load remakes this machine's initrds on the ESP with dracut in the rescue chroot, "
+            "which adds modules the rescue system had loaded (gentoo-finish.md, GF5)")
+
+
 # OpenRC's udev-trigger (Gentoo's; Artix carries it to dinit as
 # /usr/lib/dinit/udev-trigger) writes /run/udev/rules.d/61-dev-root-link.rules
 # at each boot, a SYMLINK+="root" for the device / is on, after udevd has
@@ -5954,6 +6006,8 @@ def main():
             why = gnomeos_swap_why(k, a, b)
         if not why:
             why = dev_root_link_why(k, a, b)
+        if not why:
+            why = gentoo_bls_initrd_why(k, src, dst)
         if not why and k == "time.rtc_from" and (va, vb) == ("default", "/etc/adjtime") and a.get("time.rtc") == b.get("time.rtc") == "utc":
             why = ("the source was dumped running, before a first shutdown whose script's hwclock made /etc/adjtime (slackware15's); "
                    "the backup, read after it, holds the file (judge.py fs holds it to the source's); the clock stays UTC")

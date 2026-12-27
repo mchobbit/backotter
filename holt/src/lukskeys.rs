@@ -28,6 +28,17 @@
 //! `keyfile-size=`), a test that costs too much (`affordable`), and those
 //! left once the tests have taken `TESTS_LIMIT` (a warning names them).
 //!
+//! A container crypttab gives no key and OpenRC's dmcrypt does
+//! (/etc/conf.d/dmcrypt, `storage.dmcrypt`; docs/design/gentoo-finish.md,
+//! GF6a) is load's to key as crypttab's is, so its key file is tried and
+//! recorded so too, on the same terms and in the same field.  The
+//! candidates below are tried there as well: one of them may be the
+//! passphrase (`gentoo-luks`: the bytes of crypttab's key file for the
+//! root), so the dump knows of both slots.  LUKS1's record of the header
+//! has the first active slot's cost only: where that is the key file's,
+//! `other_iterations` is the passphrase's slot's, as far as the tests tell
+//! (`other_iterations`).
+//!
 //! The candidates for `key_files` are tried on the other containers: those
 //! no crypttab line names a key for (its key field `none`, `-` or empty, or
 //! no line).  They are
@@ -174,6 +185,26 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
     (be32(&b, at) == 0x00ac_71f3).then(|| u64::from(be32(&b, at + 4)))
 }
 
+/// Where the key file's slot N is the first active one of the LUKS1 header
+/// on NODE, whose cost is the content's `keyslot_iterations`: the PBKDF2
+/// iterations of the slot that is the passphrase's as far as the dump can
+/// tell, of the other active ones the first that no key file opened (FOUND,
+/// the `key_files` entries), else the first.  None when N is the only one,
+/// and when another comes before it: `keyslot_iterations` isn't the key
+/// file's then, and stays the passphrase's, as without a key file (a slot
+/// that no key file opened may be anyone's, and cost far less).
+fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value]) -> Option<u64> {
+    let opened = |i: u64| found.iter().any(|e| e.get("slot").and_then(Value::as_u64) == Some(i));
+    let others: Vec<(u64, u64)> = (0..LUKS1_SLOTS)
+        .filter(|&i| i != n)
+        .filter_map(|i| Some((i, luks1_iterations(sys, node, i)?)))
+        .collect();
+    if others.first().is_some_and(|(i, _)| *i < n) {
+        return None;
+    }
+    others.iter().find(|(i, _)| !opened(*i)).or_else(|| others.first()).map(|(_, c)| *c)
+}
+
 /// What `test_key` found of a key file on a LUKS device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyTest {
@@ -296,44 +327,83 @@ fn affordable(sys: &Sys, version: &str, content: &Value) -> bool {
         && crate::load::kernelfs::available_kib(sys).is_none_or(|kib| kib / 2 >= memory)
 }
 
+/// A line of crypttab, or an entry of OpenRC's dmcrypt, as `record` reads it.
+struct Line {
+    /// Its device, by kernel name.
+    to: Option<String>,
+    key: Option<String>,
+    /// The key file is read whole.
+    whole: bool,
+}
+
+impl Line {
+    /// The entries of `storage.crypttab`.
+    fn crypttab(v: &Value) -> Vec<Line> {
+        Self::all(v, |e| !e.get("options").map(Value::compact).is_some_and(|o| o.contains("keyfile-offset=") || o.contains("keyfile-size=")))
+    }
+
+    /// The entries of `storage.dmcrypt`: without those with a detached
+    /// header or a loop file, which load refuses.  `options=` are
+    /// cryptsetup's own (`-l` is --keyfile-size).
+    fn dmcrypt(v: &Value) -> Vec<Line> {
+        let list = v.get("entries").and_then(Value::as_array).into_iter().flatten();
+        let made = list.filter(|e| e.get_str("header").is_none() && e.get_str("loop_file").is_none()).cloned().collect();
+        Self::all(&Value::Arr(made), |e| {
+            !e.get_str("cryptsetup_options")
+                .is_some_and(|o| o.split_whitespace().any(|w| w.starts_with("-l") || w.starts_with("--keyfile-")))
+        })
+    }
+
+    fn all(v: &Value, whole: impl Fn(&Value) -> bool) -> Vec<Line> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| Line {
+                to: e.get_str("resolves_to").map(str::to_string),
+                key: e.get_str("key_file").map(str::to_string),
+                whole: whole(e),
+            })
+            .collect()
+    }
+
+    /// The first of LINES that gives the device NAME a key: the key, and
+    /// whether it is read whole.
+    fn key_of<'a>(lines: &'a [Line], name: &str) -> Option<(&'a str, bool)> {
+        lines
+            .iter()
+            .filter(|l| l.to.as_deref() == Some(name))
+            .find_map(|l| Some((l.key.as_deref()?, l.whole)))
+    }
+}
+
 /// Records the key files of the LUKS devices of SECTIONS (the dump's disks
 /// with their partitions, md and dm devices).  Where a CRYPTTAB line (the
-/// dump's `storage.crypttab`) gives one: `content.crypttab_key_file`, the
-/// slot that file opens.  Where none does: `content.key_files`, the candidates
+/// dump's `storage.crypttab`) gives one, or else an entry of DMCRYPT (its
+/// `storage.dmcrypt`): `content.crypttab_key_file`, the slot that file
+/// opens.  Where no crypttab line does: `content.key_files`, the candidates
 /// (`/crypto_keyfile.bin`, INITRAMFS_KEYS (mkinitcpio's encrypt-hook file
 /// and dracut's `install_items` one, `rd.luks.key=`'s path among them),
 /// crypttab's other key files) that open it (`test_key`), each with the
 /// key slot it opened.
-pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, initramfs_keys: &[String]) {
-    record_within(sys, sections, crypttab, initramfs_keys, TESTS_LIMIT);
+pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, dmcrypt: &Value, initramfs_keys: &[String]) {
+    record_within(sys, sections, crypttab, dmcrypt, initramfs_keys, TESTS_LIMIT);
 }
 
 /// `record`, with LIMIT for `TESTS_LIMIT`.
-fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, initramfs_keys: &[String], limit: Duration) {
+fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, dmcrypt: &Value, initramfs_keys: &[String], limit: Duration) {
     if !sys.privileged || !sys.runs_commands() {
         return;
     }
-    // Its device, its key file, and whether that is read whole.
-    let tab: Vec<(Option<String>, Option<String>, bool)> = crypttab
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|e| {
-            (
-                e.get("resolves_to").and_then(Value::as_str).map(str::to_string),
-                e.get("key_file").and_then(Value::as_str).map(str::to_string),
-                !e.get("options").map(Value::compact).is_some_and(|o| o.contains("keyfile-offset=") || o.contains("keyfile-size=")),
-            )
-        })
-        .collect();
+    let tab = Line::crypttab(crypttab);
+    let openrc = Line::dmcrypt(dmcrypt);
     let mut candidates: Vec<String> = std::iter::once(CALAMARES_KEY_FILE.to_string())
         .chain(initramfs_keys.iter().cloned())
-        .chain(tab.iter().filter_map(|(_, k, _)| k.clone()))
+        .chain(tab.iter().filter_map(|l| l.key.clone()))
         .filter(|k| plain_file(sys, k))
         .collect();
     candidates.sort();
     candidates.dedup();
-    if candidates.is_empty() {
+    if candidates.is_empty() && !openrc.iter().any(|l| l.key.as_deref().is_some_and(|k| plain_file(sys, k))) {
         return;
     }
     let entry = |k: &str, slot: Option<u64>, version: &str, node: &str| {
@@ -343,7 +413,10 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
         }
         e.build()
     };
-    let (mut spent, mut late) = (Duration::ZERO, Vec::new());
+    let mut spent = Duration::ZERO;
+    // The devices whose own key file there was no time for: crypttab's,
+    // dmcrypt's.
+    let mut late: [Vec<String>; 2] = Default::default();
     let mut each = |d: &mut Value| {
         let Some(name) = d.get("name").and_then(Value::as_str).map(str::to_string) else {
             return;
@@ -365,28 +438,39 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
             .get("path")
             .and_then(Value::as_str)
             .map_or_else(|| format!("/dev/{name}"), str::to_string);
+        // The slot its own key file K opens, the one crypttab or dmcrypt
+        // (LATE's index) gives it.
+        let mut own_slot = |k: &str, whole: bool, by: usize| {
+            if !(whole && plain_file(sys, k) && sys.installed("cryptsetup") && affordable(sys, &version, c)) {
+                return None;
+            }
+            if spent >= limit {
+                late[by].push(node.clone());
+                return None;
+            }
+            let start = Instant::now();
+            let else_ = "its key slot may come back with another number and cost";
+            let on = crate::lukscopy::Header::new(sys, &node);
+            let tested = test_key_for(sys, k, &on, &version, c, else_);
+            spent += start.elapsed();
+            match tested {
+                KeyTest::Opens(n) => n,
+                _ => None,
+            }
+        };
         // crypttab gives it a key (a file, or a keyctl name): load's own
         // key steps cover it, and only which slot the file opens is asked.
-        if let Some((_, Some(k), whole)) = tab.iter().find(|(to, k, _)| to.as_deref() == Some(name.as_str()) && k.is_some()) {
-            if *whole && plain_file(sys, k) && sys.installed("cryptsetup") && affordable(sys, &version, c) {
-                if spent >= limit {
-                    late.push(node);
-                    return;
-                }
-                let start = Instant::now();
-                let on = crate::lukscopy::Header::new(sys, &node);
-                let else_ = "its key slot may come back with another number and cost";
-                let tested = test_key_for(sys, k, &on, &version, c, else_);
-                spent += start.elapsed();
-                if let KeyTest::Opens(Some(n)) = tested {
-                    let e = entry(k, Some(n), &version, &node);
-                    if let Some(c) = d.get_mut("content") {
-                        c.put("crypttab_key_file", e);
-                    }
+        if let Some((k, whole)) = Line::key_of(&tab, &name) {
+            if let Some(n) = own_slot(k, whole, 0) {
+                let e = entry(k, Some(n), &version, &node);
+                if let Some(c) = d.get_mut("content") {
+                    c.put("crypttab_key_file", e);
                 }
             }
             return;
         }
+        // dmcrypt does: asked too, and the candidates tried still.
+        let own = Line::key_of(&openrc, &name).and_then(|(k, whole)| Some((k, own_slot(k, whole, 1)?)));
         let start = Instant::now();
         let header = crate::lukscopy::Header::new(sys, &node);
         let mut found = Vec::new();
@@ -397,6 +481,17 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
             found.push(entry(k, slot, &version, &node));
         }
         spent += start.elapsed();
+        if let Some((k, n)) = own {
+            let mut e = entry(k, Some(n), &version, &node);
+            if version == "1" {
+                if let Some(i) = other_iterations(sys, &node, n, &found) {
+                    e.put("other_iterations", i);
+                }
+            }
+            if let Some(c) = d.get_mut("content") {
+                c.put("crypttab_key_file", e);
+            }
+        }
         if !found.is_empty() {
             if let Some(c) = d.get_mut("content") {
                 c.put("key_files", Value::Arr(found));
@@ -413,8 +508,8 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
             }
         }
     }
-    if !late.is_empty() {
-        sys.warn(format!("crypttab's key file wasn't tried on {}: the tests before took {} s or more; its key slot there may come back with another number and cost", late.join(", "), limit.as_secs()));
+    for (whose, late) in ["crypttab's", "/etc/conf.d/dmcrypt's"].iter().zip(&late).filter(|(_, l)| !l.is_empty()) {
+        sys.warn(format!("{whose} key file wasn't tried on {}: the tests before took {} s or more; its key slot there may come back with another number and cost", late.join(", "), limit.as_secs()));
     }
 }
 
@@ -490,7 +585,7 @@ mod tests {
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut disks = vec![disk(vec![luks("vda2", "2", "[]"), luks("vda3", "2", "[]")])];
-        record(&sys, &mut [&mut disks], &tab(&[("vda2", None), ("vda3", None)]), &[]);
+        record(&sys, &mut [&mut disks], &tab(&[("vda2", None), ("vda3", None)]), &Value::Null, &[]);
         for i in ["0", "1"] {
             assert_eq!(
                 disks[0].at(&["partitions", i, "content", "key_files"]).map(Value::compact).as_deref(),
@@ -509,7 +604,7 @@ mod tests {
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
         let opens = "Key slot 0 unlocked.\n";
         let run = |sys: &Sys, d: &mut Vec<Value>, crypttab: &Value| {
-            record(sys, &mut [d], crypttab, &[]);
+            record(sys, &mut [d], crypttab, &Value::Null, &[]);
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact)
         };
         // crypttab names the key file for it, no key slot is known; not tried.
@@ -607,7 +702,7 @@ mod tests {
         t.file("/dev/vda2", vec![3u8; 70_000]);
         let sys = Sys::new(t.root(), Box::new(Opens), true);
         let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-        record(&sys, &mut [&mut d], &Value::Null, &[]);
+        record(&sys, &mut [&mut d], &Value::Null, &Value::Null, &[]);
         assert_eq!(
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
             Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1}]"#)
@@ -628,7 +723,7 @@ mod tests {
         let sys = Sys::new(t.root(), Box::new(r), true);
         let tokens = r#"[{"id":"0","type":"systemd-recovery","keyslots":[]}]"#;
         let mut d = vec![disk(vec![luks("vda2", "2", tokens)])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", None)]), &[]);
+        record(&sys, &mut [&mut d], &tab(&[("vda2", None)]), &Value::Null, &[]);
         assert_eq!(
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
             Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":null}]"#)
@@ -673,7 +768,7 @@ mod tests {
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut ds = vec![disk(vec![d])];
-            record(&sys, &mut [&mut ds], keyed, &[]);
+            record(&sys, &mut [&mut ds], keyed, &Value::Null, &[]);
             assert!(!ds[0].compact().contains("notforthedump") && ds[0].at(&["partitions", "0", "content", "key_files"]).is_none());
             let got = ds[0].at(&["partitions", "0", "content", "crypttab_key_file"]).map(Value::compact);
             let n = calls.borrow().len();
@@ -722,10 +817,137 @@ mod tests {
         let sys = Sys::new(t.root(), Box::new(r), true);
         let slots = [(0, "pbkdf2", 0)];
         let mut ds = vec![disk(vec![with_slots("vda2", "[]", &slots), with_slots("vda3", "[]", &slots)])];
-        record_within(&sys, &mut [&mut ds], &keyed, &[], Duration::ZERO);
+        record_within(&sys, &mut [&mut ds], &keyed, &Value::Null, &[], Duration::ZERO);
         assert!(calls.borrow().is_empty() && !ds[0].compact().contains("crypttab_key_file"), "{:?}", calls.borrow());
         let w = sys.warnings();
         assert!(w.len() == 1 && w[0].starts_with("crypttab's key file wasn't tried on /dev/vda2, /dev/vda3: "), "{w:?}");
+    }
+
+    /// An entry of `storage.dmcrypt` giving /dev/D the key file K, MORE
+    /// among its fields.
+    fn openrc(d: &str, k: &str, more: &str) -> Value {
+        crate::json::parse(&format!(
+            r#"{{"entries":[{{"name":"cryptdata","type":"target","key_file":"{k}","resolves_to":"{d}"{more}}}],"other_lines":[]}}"#
+        ))
+        .unwrap()
+    }
+
+    /// OpenRC's dmcrypt's key file, where crypttab gives the container
+    /// none: tried and recorded as crypttab's, on the same terms, and
+    /// crypttab's key files for other containers still tried beside it.
+    /// `gentoo-luks`: the root's key file is the passphrase, in slot 0.
+    #[test]
+    fn records_the_slot_dmcrypts_key_file_opens() {
+        let t = tree("lukskeys-openrc");
+        t.file("/etc/keys/data.key", vec![1u8; 64]);
+        t.file("/etc/keys/root.key", b"k3y".to_vec());
+        t.file("/proc/meminfo", "MemAvailable:    4000000 kB\n");
+        // vda2: LUKS1, slots 1, 3 and 6 active.
+        let mut h = crate::lukscopy::sample_device();
+        h.resize(h.len().max(4096), 0);
+        h[..8].copy_from_slice(b"LUKS\xba\xbe\0\x01");
+        for (i, n) in [(1usize, 1_000_000_u32), (3, 3_000_000), (6, 6_000_000)] {
+            let at = 208 + 48 * i;
+            h[at..at + 4].copy_from_slice(&0x00ac_71f3_u32.to_be_bytes());
+            h[at + 4..at + 8].copy_from_slice(&n.to_be_bytes());
+        }
+        t.file("/dev/vda2", h);
+        let test = |k: &str, d: &str| format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/{k}.key {}", on(d));
+        // What DATA's test and ROOT's say (a slot; None: exit 2) on D.
+        let one = |d: Value, dev: &str, dm: &Value, tab: &Value, (data, root): (Option<u32>, Option<u32>), limit: Duration| {
+            let mut r = FakeRunner::default();
+            for (k, n) in [("data", data), ("root", root)] {
+                r = match n {
+                    Some(n) => r.with(&test(k, dev), &format!("Key slot {n} unlocked.\n")),
+                    None => r.exits(&test(k, dev), 2),
+                };
+            }
+            let calls = r.calls.clone();
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut ds = vec![disk(vec![d])];
+            record_within(&sys, &mut [&mut ds], tab, dm, &[], limit);
+            let c = ds[0].at(&["partitions", "0", "content"]).unwrap();
+            let got = |k: &str| c.get(k).map(Value::compact).unwrap_or_default();
+            let n = calls.borrow().iter().filter(|c| **c == test("data", dev)).count();
+            (got("crypttab_key_file"), got("key_files"), n, sys.warnings())
+        };
+        let root = tab(&[("vda9", Some("/etc/keys/root.key"))]);
+        let two = with_slots("vda3", "[]", &[(0, "argon2id", 1_048_576), (1, "argon2id", 1_048_576)]);
+        let dm = openrc("vda3", "/etc/keys/data.key", "");
+        let rec = |n: u32| format!(r#"{{"key_file":"/etc/keys/data.key","slot":{n}}}"#);
+        let pass = r#"[{"key_file":"/etc/keys/root.key","slot":0}]"#.to_string();
+        assert_eq!(one(two.clone(), "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT), (rec(1), pass.clone(), 1, vec![]));
+        // No crypttab: no candidate, dmcrypt's file still tried.
+        assert_eq!(one(two.clone(), "vda3", &dm, &Value::Null, (Some(0), None), TESTS_LIMIT), (rec(0), String::new(), 1, vec![]));
+        // It opens nothing; a file that isn't there, a gpg key, one on
+        // another device, part of a file, a detached header, a loop file;
+        // too little memory: the record of `key_files` alone.
+        let nothing = |n: usize| (String::new(), pass.clone(), n, vec![]);
+        assert_eq!(one(two.clone(), "vda3", &dm, &root, (None, Some(0)), TESTS_LIMIT), nothing(1));
+        for dm in [
+            openrc("vda3", "/etc/keys/gone.key", ""),
+            openrc("vda3", "/etc/keys/data.key:gpg", ""),
+            openrc("vda3", "/etc/keys/data.key:LABEL=KEYS", r#","remdev":"LABEL=KEYS""#),
+            openrc("vda3", "/etc/keys/data.key", r#","cryptsetup_options":"--allow-discards --keyfile-size=32""#),
+            openrc("vda3", "/etc/keys/data.key", r#","cryptsetup_options":"-l 32""#),
+            openrc("vda3", "/etc/keys/data.key", r#","header":"/boot/h.img""#),
+            openrc("vda3", "/etc/keys/data.key", r#","loop_file":"/srv/c.img""#),
+            openrc("vda8", "/etc/keys/data.key", ""),
+        ] {
+            assert_eq!(one(two.clone(), "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT), nothing(0), "{}", dm.compact());
+        }
+        let big = with_slots("vda3", "[]", &[(0, "argon2id", 1_048_576), (1, "argon2id", 2_000_001)]);
+        assert_eq!(one(big, "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT), nothing(0));
+        // A slot a token holds is no key file's.
+        let held = with_slots("vda3", r#"[{"id":"0","type":"systemd-recovery","keyslots":["1"]}]"#, &[(0, "pbkdf2", 0), (1, "pbkdf2", 0)]);
+        let guarded = |k: &str| test(k, "vda3").replace(".key ", ".key --disable-external-tokens ");
+        let r = FakeRunner::default().with(&guarded("data"), "Key slot 1 unlocked.\n").with(&guarded("root"), "Key slot 0 unlocked.\n");
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut ds = vec![disk(vec![held])];
+        record(&sys, &mut [&mut ds], &root, &dm, &[]);
+        assert!(!ds[0].compact().contains("crypttab_key_file") && ds[0].compact().contains(&pass), "{}", ds[0].compact());
+        // No time left: said, the candidates tried as ever.
+        let (own, files, n, w) = one(two.clone(), "vda3", &dm, &root, (Some(1), Some(0)), Duration::ZERO);
+        assert_eq!((own.as_str(), files, n), ("", pass, 0));
+        assert!(w.len() == 1 && w[0].starts_with("/etc/conf.d/dmcrypt's key file wasn't tried on /dev/vda3: "), "{w:?}");
+        // crypttab gives the container a key: its alone is tried.
+        let keyed = tab(&[("vda3", Some("/etc/keys/root.key"))]);
+        let root0 = r#"{"key_file":"/etc/keys/root.key","slot":0}"#.to_string();
+        assert_eq!(one(two, "vda3", &dm, &keyed, (Some(1), Some(0)), TESTS_LIMIT), (root0, String::new(), 0, vec![]));
+        // LUKS1: its iterations, and, where it is the first active slot,
+        // those of the passphrase's: the first other one no key file
+        // opened, else the first other.
+        let mut v1 = luks("vda2", "1", "null");
+        v1.get_mut("content").unwrap().put("keyslots_active", crate::json::parse("3").unwrap());
+        let dm = openrc("vda2", "/etc/keys/data.key", "");
+        for (data, other_key, n, other) in [(1, Some(3), 1_000_000, Some(6_000_000)), (1, None, 1_000_000, Some(3_000_000)), (3, Some(1), 3_000_000, None), (6, Some(3), 6_000_000, None)] {
+            let (own, ..) = one(v1.clone(), "vda2", &dm, &root, (Some(data), other_key), TESTS_LIMIT);
+            let other = other.map_or(String::new(), |i| format!(r#","other_iterations":{i}"#));
+            assert_eq!(own, format!(r#"{{"key_file":"/etc/keys/data.key","slot":{data},"iterations":{n}{other}}}"#));
+        }
+    }
+
+    /// LUKS1's other slot when a key file opened every one: the first of
+    /// them (the passphrase is one's); none when there is no other, or one
+    /// before the key file's.
+    #[test]
+    fn other_iterations_of_the_passphrases_slot() {
+        let t = Tree::new("lukskeys-other-iterations");
+        let mut h = vec![0u8; 4096];
+        h[..8].copy_from_slice(b"LUKS\xba\xbe\0\x01");
+        for (i, n) in [(0usize, 1000_u32), (1, 2000)] {
+            let at = 208 + 48 * i;
+            h[at..at + 4].copy_from_slice(&0x00ac_71f3_u32.to_be_bytes());
+            h[at + 4..at + 8].copy_from_slice(&n.to_be_bytes());
+        }
+        t.file("/dev/vda2", h.clone());
+        h[208..212].copy_from_slice(&0x0000_dead_u32.to_be_bytes());
+        t.file("/dev/vda3", h);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let found = [Obj::new().set("key_file", "/k").set("slot", 1u64).build()];
+        assert_eq!(other_iterations(&sys, "/dev/vda2", 0, &found), Some(2000));
+        assert_eq!(other_iterations(&sys, "/dev/vda2", 1, &[]), None);
+        assert_eq!(other_iterations(&sys, "/dev/vda3", 1, &[]), None);
     }
 
     /// A crypttab line giving a device a key (by its device, resolved):
@@ -738,7 +960,7 @@ mod tests {
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]"), luks("vda3", "1", "[]")])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key")), ("vda3", None)]), &[]);
+        record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key")), ("vda3", None)]), &Value::Null, &[]);
         assert_eq!(*calls.borrow(), [format!("{TEST} {}", on("vda3"))]);
     }
 
@@ -754,7 +976,7 @@ mod tests {
         );
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some("/etc/keys/home.key"))]), &[]);
+        record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some("/etc/keys/home.key"))]), &Value::Null, &[]);
         assert_eq!(
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
             Some(r#"[{"key_file":"/etc/keys/home.key","slot":null}]"#)
@@ -766,7 +988,7 @@ mod tests {
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-            record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some(k))]), &[]);
+            record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some(k))]), &Value::Null, &[]);
             assert_eq!(d[0].at(&["partitions", "0", "content", "key_files"]), None, "{k}");
             assert!(calls.borrow().is_empty(), "{k}: {:?}", calls.borrow());
         }

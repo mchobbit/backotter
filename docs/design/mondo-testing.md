@@ -1156,6 +1156,24 @@ One cell is one guest:
   `DIFF` lines into the classes below, and holds the restored machine against the
   layout besides ("The judge of a cell").
 
+### In the real rescue image
+
+`testvm/mondo/stick.sh` restores a saved backup in BackOtter's own Linux rescue image
+instead of the test rescuer: a `--test` image, on an overlay, whose console
+`holttest1d/img-boot.py` answers.  The steps are `rescuer.sh`'s, so that what differs from a
+cell is the image.  Its header has the options and the results.  Three things are its own:
+
+- **Which programs ran** is recorded by absolute path and SHA-256, and what was handed in
+  must be what runs.  The image of 2026-12-17 has neither bko-mondo nor `bzip2` nor `lzop`
+  (seen).  With `IMAGE_ONLY=1` nothing is handed in, and a missing program ends the run.
+- **No other disk may change.**  The backup's disk and one that has nothing to do with it
+  can be written to, and their ext4 says that its journal needs a replay.  A plain
+  `mount -o ro` changes such a disk (tried); both must have the same SHA-256 afterwards.
+- **The comparison** is `stick-judge.py`'s, on `judge.py`'s rules, for the backups of
+  2026-12-22, of whose sources only the files were recorded, and of two what `blkid` and
+  `sfdisk` said.  Their files unpacked anew (2026-12-27, on Bigfoot, without a boot stage)
+  need no rule that `judge.py` hasn't.  What nothing was recorded of is called "not checked".
+
 ### The backup recipe
 
 What the trials needed (seen, `/home/m/mondostuff/trial-*`):

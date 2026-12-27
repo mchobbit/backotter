@@ -2402,6 +2402,21 @@ class FsOpensuseShim(unittest.TestCase):
         self.assertIn(f"its snapper slot (the same subvolume as /): grub-install and update-grub rewrite /boot/grub (Fedora's /boot/grub2)): 3: "
                       f"{self.SLOT}/boot/grub2", out)
 
+    def test_a_label_gained_counts_in_the_slot_too(self):
+        for live in ("boot/grub2/grub.cfg", "etc/kernel/entry-token"):
+            src = self.with_slot()
+            both = (live, f"{self.SLOT}/{live}")
+            for p in both:
+                src[p] = meta("file", xattrs={})
+            rc, out = self.changed(src, {p: {"xattrs": label("system_u:object_r:boot_t:s0")} for p in both})
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF selinux: 2: {both[1]}, {live}", out)
+            # A label that changed is excused at both, as before.
+            for p in both:
+                src[p] = meta("file", xattrs=label("unconfined_u:object_r:boot_t:s0"))
+            rc, out = self.changed(src, {p: {"xattrs": label("system_u:object_r:boot_t:s0")} for p in both})
+            self.assertEqual(rc, 0, out)
+
     def test_a_snapshot_of_the_root_is_held_to_the_sources(self):
         """A read-only snapshot is another subvolume: the boot stage writes
         nothing there, so a changed initrd or grub.cfg in one is the
@@ -5027,6 +5042,42 @@ class FsBootStage(unittest.TestCase):
         self.excused(src, {}, add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd", xattrs=self.LABEL)})
         for bad in ({}, self.NONE):
             self.counts("extra: 1: boot/grub/x86_64-efi/new.mod", src, {}, add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd", xattrs=bad)})
+
+    def test_a_path_in_etc_kernel_without_a_label_stays_so(self):
+        """The entry token that bootctl writes again, whose rule excuses a
+        label that changed; and what no rule is for."""
+        paths = ("etc/kernel", "etc/kernel/entry-token", "etc/kernel/cmdline")
+        src = {**self.SRC, **{p: meta("file" if "l/" in p else "dir", xattrs={}) for p in paths}}
+        for p in paths:
+            self.counts(f"selinux: 1: {p}", src, {p: {"xattrs": self.LABEL}})
+        token = paths[1]
+        self.counts(f"selinux: 1: {token}", src, {token: {"xattrs": self.LABEL, "sha256": "cd", "mtime": 2}})
+        self.excused(src, {token: {"sha256": "cd", "mtime": 2}})
+        src[token] = meta("file")
+        self.excused(src, {token: {"xattrs": self.LABEL}})
+
+    def test_a_path_in_boot_without_a_label_stays_so(self):
+        """Qubes OS's dom0 (HoltTest1 qf7a): only /boot itself has a label.
+        One gained is a DIFF whatever rule is for the path (relabelling,
+        grub, the initramfs; --new-uuids' and --reformat's files), of any
+        type, also where the stage made the file again.  What is made anew
+        may have one, and one that changed is excused as before."""
+        paths = ("boot/vmlinuz-6.1", "boot/initramfs-6.1.img", "boot/initrd.img-6.1", "boot/grub", "boot/grub/fonts", "boot/grub/fonts/unicode.pf2",
+                 "boot/grub/grub.cfg", "boot/grub/grubenv", "boot/grub/x86_64-efi/normal.mod", "boot/loader/entries/a.conf", "boot/lost+found")
+        src = {**self.SRC, **{p: meta("file") for p in paths if p not in self.SRC and not p.startswith("boot/lo")},
+               "boot/loader": meta("dir"), "boot/loader/entries": meta("dir"), "boot/loader/entries/a.conf": meta("file"),
+               "boot/lost+found": meta("dir")}
+        src = {p: dict(e, xattrs={}) if p.startswith("boot") else e for p, e in src.items()}
+        src["boot"]["xattrs"] = label("system_u:object_r:etc_t:s0")
+        self.excused(src, {"boot": {"xattrs": self.LABEL}})
+        for p in paths:
+            for gained in (self.LABEL, self.NONE, label("system_u:object_r:system_map_t:s0")):
+                self.counts(f"selinux: 1: {p}", src, {p: {"xattrs": gained}})
+        self.counts("selinux: 1: boot/grub/grub.cfg", src, {"boot/grub/grub.cfg": {"xattrs": self.LABEL, "sha256": "cd", "mtime": 2}})
+        self.excused(src, {"boot/grub/grub.cfg": {"sha256": "cd", "mtime": 2}},
+                     add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd", xattrs=self.LABEL)})
+        for bad in ("boot/grub/grubenv", f"{DEB_ID}/grub.cfg"):
+            self.counts(f"selinux: 1: {bad}", src, {bad: {"xattrs": self.LABEL}}, "--new-uuids")
 
     def test_grub_btrfs_cfg_needs_its_script(self):
         cfg, script = "boot/grub/grub-btrfs.cfg", "etc/grub.d/41_snapshots-btrfs"

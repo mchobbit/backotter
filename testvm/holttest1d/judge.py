@@ -663,7 +663,7 @@ BOOT_STAGE = [
     (r"^boot/efi/(loader/entries(/Pop_OS-[^/]+\.conf)?|EFI/Pop_OS-[^/]+(/(cmdline|initrd\.img(-previous)?|vmlinuz(-previous)?\.efi))?)$", _WRITTEN, "Pop!_OS's kernelstub copies the kernels and initrds to the ESP and rewrites systemd-boot's entries"),
     (r"^usr/lib/modules/[^/]+(/modules\.[^/]+)?$", _WRITTEN, "depmod, run by the initramfs rebuild (Pop!_OS), rewrites modules.*"),
     (r"^boot(/EFI/Linux(/omarchy[^/]*\.efi)?|/limine\.conf(\.old)?)$", _WRITTEN, "Omarchy's mkinitcpio hook rebuilds the unified kernel image and Limine's entries"),
-    (r"^boot(/|$)", {"selinux"}, "the boot stage relabels /boot (setfiles): the policy's labels, where the source's can be stale (tumbleweed's update left its new kernel's files modules_object_t)"),
+    (r"^boot(/|$)", {"selinux"}, "the boot stage relabels /boot (setfiles): the policy's labels, where the source's can be stale (tumbleweed's update left its new kernel's files modules_object_t)"),   # (none where it had none: label_gained)
     # Qubes OS (ht1-offline.sh's backup): the raw volumes' images go in the
     # backup under /.bko-holt/raw, which load writes into their LVs instead.
     (r"^\.bko-holt(/raw)?$", {"missing", "extra", "mtime (dirs)", "atime (dirs)"}, "the backup's raw-volume directory (/.bko-holt/raw: Qubes's vm-* images, docs/design/qubes.md), which load restores into the LVs, not as files"),
@@ -798,6 +798,16 @@ def selinux_type(e):
         return None
 
 
+def label_gained(kind, p, before, after):
+    """Whether P, in /boot or /etc/kernel, had no SELinux label on the source and has one
+    now.  Load gives it none, also where its boot stage made the file again
+    (`bko-holt no-label`; the user, 2026-12-27; Qubes OS's dom0, HoltTest1
+    qf7a), so no rule excuses it."""
+    label = "security.selinux"
+    return kind == "selinux" and bool(re.match(r"(boot|etc/kernel)(/|$)", p)) and p in before \
+        and label not in (before[p].get("xattrs") or {}) and label in ((after.get(p) or {}).get("xattrs") or {})
+
+
 def boot_stage_holds(kind, p, before, after, copies):
     """Whether P, whose difference KIND a BOOT_STAGE rule excuses, is in the
     restored record AFTER as the tool named there leaves it (script audit
@@ -809,6 +819,7 @@ def boot_stage_holds(kind, p, before, after, copies):
     if kind == "selinux":
         # setfiles gives the policy's type (never none, or unlabeled_t); a
         # tool that wrote the file again, the source's type, another user.
+        # (What had no label: label_gained.)
         t = selinux_type(a)
         return t in ("boot_t", "system_map_t") or t not in (None, "unlabeled_t") and t == selinux_type(b)
     if kind not in ("content", "extra", "missing"):
@@ -3607,6 +3618,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
     made = functools.lru_cache(None)(lambda: boot_copies(after))
 
     def stage_why(kind, q):
+        if label_gained(kind, q, before, after):
+            return None
         why = next((w for r, kinds, w in own_stage + (TU_STAGE if tu else SNAPCORE_STAGE if snapcore else DEEPIN_STAGE if deepin else [])
                     if kind in kinds and re.search(r, q)), None)
         if why or tu or snapcore or deepin or own_only:
@@ -3619,6 +3632,9 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
             kept = is_kept(kind, p)
             if lilo and p == LILO_COPY:
                 continue   # (counted above)
+            if label_gained(kind, p, before, after):
+                real.setdefault(kind, []).append(p)
+                continue
             why = None if kept else \
                 next((w for r, kinds, w in own_stage if kind in kinds and re.search(r, p)), None)
             if not why and p in copies:

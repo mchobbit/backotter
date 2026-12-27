@@ -1691,7 +1691,9 @@ fn raw_written_back(p: &Planned) -> Vec<String> {
 /// points load's plan of it mounts at the target.  A raw partition's path
 /// (fstype "raw", crate::rawpart: an image file in the tree, not a mount)
 /// must be written back instead: the restore stage dumps it into
-/// `bko-holt raw-write` (`raw_written_back`).  None when the dump has
+/// `bko-holt raw-write` (`raw_written_back`).  A folder that a VM's host
+/// shares (`host_share`) is no file system of the source's: `dump` keeps it
+/// in the list and load mounts none.  None when the dump has
 /// no `backup_sources` (bko-holt's dumps have it since B2; the corpus's
 /// older dumps don't); else the differences, empty when they agree.
 fn backup_sources_differences(dump: &Value, p: &Planned) -> Option<Vec<String>> {
@@ -1761,6 +1763,24 @@ fn backup_sources_differences(dump: &Value, p: &Planned) -> Option<Vec<String>> 
                 && sv == format!("{}{rel}", osv.trim_end_matches('/'))
         })
     };
+    // A share of the VM's host (qubes43's /mnt: the folder ht1-offline.sh
+    // binds into dom0's tree, with the bko-holt that dumps it): 9p or
+    // virtiofs, on no device, and in no fstab entry.  Only that; any other
+    // source load doesn't mount is a difference.
+    let host_share = |x: &str| {
+        let fstab = dump
+            .at(&["storage", "fstab"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        src.iter().any(|e| {
+            str_at(e, "path").map(|s| s.trim_end_matches('/')) == Some(x)
+                && matches!(str_at(e, "fstype"), Some("9p" | "virtiofs"))
+                && str_at(e, "device").is_none()
+        }) && !fstab
+            .filter_map(|f| str_at(f, "file"))
+            .any(|f| f.trim_end_matches('/') == x)
+    };
     // A raw partition's image is no mount: the restore stage writes it back.
     let raw: Vec<&str> = src
         .iter()
@@ -1773,10 +1793,9 @@ fn backup_sources_differences(dump: &Value, p: &Planned) -> Option<Vec<String>> 
             "backup_sources' {x} (a raw partition) is written back by no restore command"
         ));
     }
-    for x in paths
-        .iter()
-        .filter(|x| !raw.contains(&x.as_str()) && !planned.contains(x) && !nested(x))
-    {
+    for x in paths.iter().filter(|x| {
+        !raw.contains(&x.as_str()) && !planned.contains(x) && !nested(x) && !host_share(x)
+    }) {
         bad.push(format!(
             "backup_sources' {x} is mounted at no {TARGET}{} by the mount stage",
             if x == "/" { "" } else { x }
@@ -1946,6 +1965,28 @@ fn golden_backup_sources_check() {
             "backup_sources' /etc is mounted at no {TARGET}/etc by the mount stage"
         )])
     );
+    // A folder the VM's host shares (qubes43's /mnt) needs no mount; one
+    // that fstab names does, and so does a 9p with a device, or another
+    // file system without one.
+    let share = |fstype: &str, device: &str, fstab: &str| {
+        let dump = json::parse(&format!(r#"{{"storage": {{"fstab": [{{"spec": "bkoshare", "file": "{fstab}", "type": "9p"}}], "backup_sources": [{{"path": "/", "device": "vda3", "fstype": "ext4", "subvol": null}}, {{"path": "/mnt", "device": {device}, "fstype": "{fstype}", "source": "bkoshare", "subvol": null}}]}}}}"#)).unwrap();
+        let m = Planned {
+            code: 0,
+            out: format!("# ---- mount ----\nmount /dev/sdq3 {TARGET}\n"),
+            err: String::new(),
+            maps: vec![],
+        };
+        backup_sources_differences(&dump, &m).unwrap()
+    };
+    let missing = [format!(
+        "backup_sources' /mnt is mounted at no {TARGET}/mnt by the mount stage"
+    )];
+    assert_eq!(share("9p", "null", "/srv"), Vec::<String>::new());
+    assert_eq!(share("virtiofs", "null", "/srv"), Vec::<String>::new());
+    assert_eq!(share("9p", "null", "/mnt/"), missing);
+    assert_eq!(share("9p", "\"vda5\"", "/srv"), missing);
+    assert_eq!(share("nfs4", "null", "/srv"), missing);
+    assert_eq!(share("ext4", "null", "/srv"), missing);
     // A raw partition's image (GNOME OS's slots) is no mount: the restore
     // stage writes it back, by rustic's dump or restic's.
     let img = "/.bko-holt/rawpart/bc000000-0000-4000-8000-000000000005.img";

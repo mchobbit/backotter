@@ -38,7 +38,8 @@ of the calling family starts), a slow one stop-starts.
                        checked nothing FAILs it, but for the few that may (gate_judge_holt.py), and
                        the note says how many were ignored or checked nothing and what is new since
                        the last PASS.  docs/design/holt-json.md, which holt's codes are compared
-                       with, is put beside the copy's holt/ as the copy's commit has it
+                       with, and rescue/, whose reader one test builds (the step backup-store),
+                       are put beside the copy's holt/ as the copy's commit has them
                        (put_committed)
     gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
                        terminal tests that need no person (testvm/rescue/pty-test.py,
@@ -593,7 +594,7 @@ def run_holt(env, host, attempt):
                 if "h1-raw" in str(x)), None)
     tree, why = copy_tree(env, host)
     if not why:
-        why = put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1]
+        why = put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1] or put_rescue(env, host, tree)[1]
     if why:
         return harness(why)
     # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet; the
@@ -609,7 +610,7 @@ def run_holt(env, host, attempt):
                                int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
-    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "pinned.log", "audit-ledger.md",
+    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "backup-store.log", "pinned.log", "audit-ledger.md",
                                  "golden.log", "redact-corpus.log", "redact-raw.tsv", "plans/diff.json", "job.log"])
     if rc != 0 or "steps.tsv" not in f:
         return _finish(harness(f"holt-test.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
@@ -686,9 +687,9 @@ def put_committed(env, host, *paths, tree=None):
     return commit, None
 
 
-def put_rescue(env, host):
+def put_rescue(env, host, tree=None):
     """rescue/ of the copy's commit, in the copy (put_committed)."""
-    return put_committed(env, host, "rescue")
+    return put_committed(env, host, "rescue", tree=tree)
 
 
 def run_rescue(env, host, attempt):

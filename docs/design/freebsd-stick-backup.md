@@ -127,9 +127,9 @@ it.  The read-back check after each backup is therefore not optional.
 ### Power cuts
 
 Before every mount the program runs `fsck_ffs -p`.  A file system that isn't
-clean can't be mounted for writing anyway **[lab]**.  If fsck fails, the run
-stops, writes nothing, and names the command for a full check.  It never runs
-`fsck -y` by itself.
+clean can't be mounted for writing anyway **[lab]**.  If that quick repair
+gives up, the program says that partition 4 is damaged, that it can't repair
+it and that the older backups may not be readable, and stops (D9).
 
 ### Marker and layout
 
@@ -260,7 +260,8 @@ be empty offline, so `freebsd-version` is the second source **[inferred]**.
 | Swap | noted, not read | |
 | gmirror, graid, gstripe, gconcat, gjournal | refused | only once load makes them |
 | MBR disk with a BSD label inside | refused | when dump and load are shown to handle it |
-| A file system the system doesn't mount | refused | |
+| A file system the system doesn't mount, not ZFS | refused | |
+| A ZFS dataset the system doesn't mount at start | named; PARTIAL if it holds files (D6) | |
 | Two installed systems | refused | |
 | Linux or Windows, alone or beside FreeBSD | refused; for Linux, "use the Linux stick" | |
 
@@ -480,6 +481,56 @@ it reads the stick and not memory **[inferred to be enough]**.
 - *Always*: unmount, export, detach, in reverse order.  If that fails, say
   what is still open; the PC's disk is still only open for reading.
 
+## What the stick promises
+
+The shared list for both sticks is stick-promises.md, and it covers the FreeBSD
+stick too.
+
+The user's rule (2026-12-27): the software does what we say it does, and
+doesn't do what we say it doesn't.  So each line here is said to users in the
+README in the same sense, and has a test that fails when the line is untrue.
+Step 7 lists the test beside each line; a line without one is taken out of the
+README or the first version isn't done.  Whoever changes the behaviour changes
+the line, the README and the test in the same commit.
+
+It will:
+
+- **W1** open everything the PC would open at a normal start, or stop and name
+  what it couldn't open;
+- **W2** back up everything it opened, or name what it left out;
+- **W3** end PASS only when the backup is complete, but for what W5 names, and
+  was read back and checked; PARTIAL when it is checked but data is missing;
+  FAIL otherwise;
+- **W4** name every ZFS dataset the PC doesn't mount at start, back up the
+  rest, and end PARTIAL if one of them holds files;
+- **W5** say before the start what is never saved: ZFS snapshots, holds,
+  bookmarks and clones, the contents of ZFS volumes, other boot environments,
+  sockets, swap (volumes and boot environments also make it PARTIAL);
+- **W6** keep the older backups on the stick, whatever happens to a new one
+  (**BROKEN** for a damaged partition 4, known and not fixed for now, user,
+  2026-12-27: stick-promises.md);
+- **W7** ask for `YES` before the first write to the stick, but for its own
+  notes in memory;
+- **W8** restore `/`'s own mode, owner, flags, times, ACLs and extended
+  attributes (D5);
+- **W9** after a power cut, go on as usual when the quick repair of partition 4
+  is enough; when it isn't, say that partition 4 is damaged and can't be
+  repaired, and stop (D9).
+
+It won't:
+
+- **N1** write anything to the PC's disks during a backup;
+- **N2** write to any disk but the stick it was started from during a backup
+  (a restore writes to the disk the person picks and confirms);
+- **N3** touch external USB disks or SD cards (it lists them);
+- **N4** guess which disk a name means: it refuses, by name;
+- **N5** back up an encrypted (GELI or ZFS) disk in the first version: it
+  refuses;
+- **N6** show or log the password, or store it on any disk (it is kept in
+  memory while the program runs);
+- **N7** know about disks that aren't plugged in, or data it can't see: the
+  README says that this stays the person's to check.
+
 ## 8. The other BSD images
 
 Not in this plan.  Their menu stays `1` to `4`.  The store, the room sums and
@@ -535,7 +586,7 @@ One agent each.  Effort is a rough estimate, before review.
 | 4 | The store and the scan list in Rust; the same-files test against `bko-store` | medium |
 | 5 | `stick-backup`: room, password, confirm, backup, check, results | large |
 | 6 | bko-rescue lists slice 4's backups; loader entry, console items 5 and 6, image size check, README | medium |
-| 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels; **first version done** | medium |
+| 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels, a test beside each promise; **first version done** | medium |
 | 8 | GELI: opener, dump, restore through bko-rescue, rehearsals | medium |
 | 9 | The real run, then the image round, both when the user says so | small |
 
@@ -547,6 +598,22 @@ rules; step 5 needs 2, 3 and 4.
 All four answered as recommended (user, 2026-12-27).  For D4, x13 now runs the
 user's own FreeBSD: ask again before anything erases it.
 
+- **D6** (user, 2026-12-27: agreed).  The stick opens everything the PC would
+  open at a normal start, or refuses, naming what it couldn't open: the person
+  can't mount anything on a PC that is switched off.  A ZFS dataset the PC
+  itself wouldn't mount at start (`canmount=noauto`, no real mount point) is
+  looked into read-only and named, as on Linux; if it holds files, the rest is
+  backed up and the run ends PARTIAL.
+- **D8** (user, 2026-12-27).  "Unless the OS explicitly makes something
+  impossible, all promises must be identical", on the Linux stick and the BSD
+  sticks alike.  More work or another design is no reason for a difference.
+- **D9** (user, 2026-12-27; replaces D7 for the moment).  "Our policy is that
+  we can't recover from corrupted archives."  The quick `fsck_ffs -p` after a
+  power cut stays.  When it isn't enough, the program says that partition 4 is
+  damaged and can't be repaired, and stops.
+- **D7** (user, 2026-12-27; **set aside by D9**: offer the repair).  When the quick repair of
+  partition 4 isn't enough after a power cut, the program explains, repairs
+  only after `YES`, then checks the older backups.
 - **D5** (user, 2026-12-27: yes).  With `--as-path /` a snapshot has no entry
   for `/` itself, so its mode, owner, flags, times, ACLs and extended
   attributes would be lost.  The backup records them (`snapshot_root`, as on

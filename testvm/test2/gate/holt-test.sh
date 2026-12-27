@@ -9,7 +9,7 @@
 #   holt-test.sh --check [--holt DIR]
 #
 #   --out DIR   the layer's results, on this host (HOST_ROOT/runs/RUN/gate/holt):
-#               steps.tsv, info.txt, msrv.log, cargo-test.log, golden.log,
+#               steps.tsv, info.txt, msrv.log, cargo-test.log, backup-store.log, golden.log,
 #               plans/ (diff.json and the differing GUEST.plan files),
 #               redact-corpus.log, redact-raw.tsv; private/ (0700) keeps
 #               what must stay here (redact_dumps' messages on the raw dumps)
@@ -19,8 +19,9 @@
 #   --raw DIR   the raw dumps (HOST_ROOT/h1-raw, Chopin only): redact_dumps
 #               runs over them too; only per-guest ok or FAIL leaves private/
 #   --holt DIR  the holt tree (default: the copy's, ../../../holt from here), with
-#               docs/design/holt-json.md and docs/audit-ledger.md beside it
-#               (HOLT/../docs: gate.py puts the copy's commit's there)
+#               docs/design/holt-json.md, docs/audit-ledger.md and rescue/ beside it
+#               (HOLT/../docs, HOLT/../rescue: gate.py puts the copy's commit's
+#               there), and the copy's stick/
 #   --no-spec WHY
 #               leave out the test that compares holt's codes with
 #               holt-json.md, the_spec_lists_every_code (gate.py: the codes have
@@ -48,6 +49,11 @@
 #                  --skip golden_  (every target; the golden plans' tests are
 #                  the next step's; without docs/design/holt-json.md the test
 #                  that reads it fails, unless --no-spec)
+#   backup-store   cargo test --test backup_store, whose tests cargo-test runs without
+#                  two of the programs they need: the host's
+#                  ~/backotter-work/bko-bin/linux/rustic-bko (BKO_HOLT_TEST_RUSTIC)
+#                  and bko-rescue's reader, built from rescue/ (BKO_HOLT_TEST_RESCUE);
+#                  and BKO_HOLT_NEED_STICK=1.  Here none may skip (the judge)
 #   pinned         cargo test --no-fail-fast -- --ignored --exact NAME...: the
 #                  ignored tests that pin an open bug, by cargo-test's own list
 #                  ("ignored, ID: WHY", holt/tests/suite.rs's forms).  Each must
@@ -137,6 +143,7 @@ if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
         "msrv: ${M[*]}" "cargo-test: ${C[*]} -- ${left_out[*]}" \
+        "backup-store: ${C[*]} --test backup_store" \
         "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
         "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
@@ -183,7 +190,8 @@ sampler=$!
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
 export PYTHONDONTWRITEBYTECODE=1
 unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DUMPS_ALL BKO_HOLT_GOLDEN BKO_HOLT_PLANS_OUT \
-    BKO_HOLT_NEED_SPEC BKO_HOLT_NEED_ROOT BS2_PLAN_JOBS
+    BKO_HOLT_NEED_SPEC BKO_HOLT_NEED_ROOT BKO_HOLT_NEED_STICK BKO_HOLT_TEST_STICK_BIN BKO_HOLT_TEST_RUSTIC \
+    BKO_HOLT_TEST_RESCUE BS2_PLAN_JOBS
 {
     echo "holt=$holt"
     echo "commit=$(head -n 1 "$holt/../COMMIT" 2>/dev/null)"
@@ -224,6 +232,12 @@ has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/de
 
 step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
 step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" -- "${left_out[@]}"
+if [[ -f $holt/tests/backup_store.rs ]]; then
+    step backup-store "$out/backup-store.log" "$tc" env BKO_HOLT_NEED_STICK=1 BKO_HOLT_TEST_RESCUE="$holt/../rescue" \
+        BKO_HOLT_TEST_RUSTIC="$HOME/backotter-work/bko-bin/linux/rustic-bko" "${C[@]}" --test backup_store
+else
+    skip backup-store "no holt/tests/backup_store.rs in this tree"
+fi
 pins=()
 while IFS= read -r t; do pins+=("$t"); done < <(
     sed -nE 's/^test ([^ ]+) \.\.\. ignored, (og2 [0-9a-f]{16}|[a-z][a-z0-9]*-[0-9]+): .*/\1/p' "$out/cargo-test.log" | sort -u)

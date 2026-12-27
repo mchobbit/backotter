@@ -70,6 +70,31 @@ As built, beside the spec:
   bko-stick-restore.  Tests: bko-rescue's app/tests/found.rs
   (a Gigastone-shaped folder, its files compared before and after),
   app/scan.rs, test_stick_backup_store.py and test_stick_restore_stacks.py.
+- The BSD rescue sticks' store (freebsd-stick-backup.md, step 4; built
+  2026-12-27) is bko-holt's `src/backupstore.rs`, a library for its
+  `stick-backup` (step 5) and for bko-rescue's list (step 6).  It writes
+  store.json, the two README.txt files, backups.txt, excluded.txt, logs/ and
+  system.json, and makes the same `bko-store-scan` document.  What differs
+  between systems (which file systems there are, a read-only mount) is its
+  trait `scan::Host`; no system has one yet.  Differences from `bko-store`:
+  a store.json that a power cut left empty, all NULs or cut short is written
+  anew (without it no scan lists the store), any other that isn't ours, or is
+  of a later schema, is refused, and the scan skips a later schema's store
+  and says why; a backup is recorded as checked only when its snapshot's tags
+  say what it lacks; no symbolic link below the file system's top is
+  followed; white space or a control character in a tag is written in octal
+  in backups.txt; a list of snapshots with an entry that isn't one is
+  refused; the scan asks the system whether its own mounts are read-only; old
+  sticks' folders, raw volumes and `snapshot_root` are left out; the
+  machine's README.txt has the same `Machine:`, `Folder:`, `Last backup:` and
+  `Checked snapshot:` lines, and a restore by hand its caller gives.
+  Its mounts go in `/run/bko-store` on Linux and in `/var/run/bko-store`
+  elsewhere (`Host::scan_root`).  For step 6: bko-rescue's `app/scan.rs`
+  hard-codes `/run/bko-store/` (`BASE_ROOT`), so there it would pass over
+  the folder a BSD console names in `BKO_STORE_BASE`.
+  `bko-holt store` runs it by hand.  Tests: holt/tests/backup_store.rs gives
+  both programs the same input, and gate:holt runs it with a rustic-bko and
+  bko-rescue's reader too.
 
 ## Decision
 

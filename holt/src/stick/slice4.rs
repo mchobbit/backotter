@@ -11,6 +11,14 @@
 //! 2. `BootStick::look`: what is in slice 4's place (`State`), and what will
 //!    be done about it (`Plan::says`, for the confirm screen).
 //! 3. After the person's YES, `Plan::carry_out`: it looks again, and does it.
+//!    It gives the mounted `Store`, or a `Repair` when `fsck_ffs -p` gives up
+//!    or the file system's main superblock is damaged.
+//! 4. After a YES of its own, `Repair::run`: `fsck_ffs -y`.  Its `Repaired`
+//!    gives the `Store` only once the caller has checked the older backups
+//!    (`Repaired::check`).
+//!
+//! `guarded` holds the stop signals back around 3, 4 and the backup, and
+//! unmounts slice 4 whatever happened.
 //!
 //! 1 and 2 write nothing.  The only commands that write a disk are `Write`'s,
 //! and `BootStick::write` alone runs them: it takes no device from its
@@ -40,7 +48,7 @@ use crate::parttable;
 use crate::probe;
 use crate::sys::Sys;
 
-pub use tasks::{Failed, Store};
+pub use tasks::{Failed, Free, Opened, Repair, Repaired, Store, guarded};
 
 /// Where slice 4 starts, in sectors: 4 GiB, whatever the image's size, so
 /// that a newer image written over the stick doesn't reach the backups.
@@ -103,6 +111,8 @@ pub struct BootStick {
     /// Slice 3's backotter/stick.json, and its `stick_id`.
     stick_json: Value,
     stick_id: Option<String>,
+    /// stick.json itself is good; false when only stick.json.new is.
+    json_whole: bool,
     /// The `stick_id` older backups are being given (`KEEP`).
     keeping: Option<String>,
     /// Disks that couldn't be looked at for a second stick.
@@ -122,8 +132,23 @@ pub enum State {
     /// Backups made before a new image was written over the stick (or a run
     /// that was taking them over was stopped): they are kept.
     Older,
+    /// `BackOtter` backups in a file system that is damaged at its start, so
+    /// that it can't be opened as it is.
+    Damaged(Damage),
+    /// This stick's slice 4 has a `BKOBACKUP` that can't be opened or read,
+    /// and why: `fsck_ffs -p` hasn't been asked yet.
+    Unread(String),
     /// Something else, which `WIPE_FLAG` lets this overwrite.
     Foreign(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Damage {
+    /// What is wrong, in words.
+    pub what: String,
+    /// The sector of a good copy of the superblock, for `fsck_ffs -b`; None
+    /// when no repair is known.
+    copy: Option<u64>,
 }
 
 impl State {
@@ -133,6 +158,8 @@ impl State {
             Self::Ours => "ours",
             Self::Stopped => "stopped",
             Self::Older => "older",
+            Self::Damaged(_) => "damaged",
+            Self::Unread(_) => "unread",
             Self::Foreign(_) => "foreign",
         }
     }
@@ -149,6 +176,8 @@ pub struct Plan {
     sectors: u64,
     /// Whether soft updates or a journal are on in the file system there.
     soft: bool,
+    /// The free inodes of the file system there.
+    inodes: Option<u64>,
     wipe: bool,
 }
 
@@ -156,6 +185,7 @@ pub struct Plan {
 enum Held {
     Nothing,
     Backups(Ufs),
+    Damaged(Damage),
     Other(String),
 }
 
@@ -164,6 +194,7 @@ enum Held {
 struct Ufs {
     /// The file system's length in bytes.
     size: u64,
+    free_inodes: u64,
     soft_updates: bool,
     journal: bool,
     /// Every inode was prepared by newfs (`tasks::GROUP`): it prepares two
@@ -179,6 +210,7 @@ fn ufs_of(src: &dyn ByteSource) -> Option<Ufs> {
     let b = src.read_exact_at(65536, 1536)?;
     let flags = le32(&b, 1312);
     Some(Ufs {
+        free_inodes: le64(&b, 1024),
         size: le64(&b, 1080).checked_mul(u64::from(le32(&b, 52)))?,
         soft_updates: flags & FS_DOSOFTDEP != 0,
         journal: flags & (FS_SUJ | FS_GJOURNAL) != 0,
@@ -195,30 +227,97 @@ fn content_words(c: &probe::Content) -> String {
     }
 }
 
+/// A copy of a `BKOBACKUP`'s superblock in SRC, slice 4's place, as (its
+/// sector, whether that file system fits); None without one.
+///
+/// newfs puts a copy into each group, 96 KiB from the group's start (the
+/// first one's is at sector 192, as newfs prints).  The groups are 128 MiB
+/// (`tasks::GROUP`), or 625.2 MiB when newfs chose.  Seen on 15.1.
+fn superblock_copy(src: &dyn ByteSource) -> Option<(u64, bool)> {
+    const FIRST: u64 = 96 << 10;
+    const UFS2_MAGIC: u32 = 0x1954_0119;
+    let mut unfit = None;
+    for group in [128 << 20, 655_589_376u64] {
+        for at in (0..256).map(|n| FIRST + n * group) {
+            if at + 1536 > src.size() {
+                break;
+            }
+            let Some(b) = src.read_exact_at(at, 1536) else {
+                continue;
+            };
+            let fsize = u64::from(le32(&b, 52));
+            // Its own geometry must put it here: file data can be anything.
+            let own = u64::from(le32(&b, 188)) * fsize;
+            let first = u64::from(le32(&b, 8)) * fsize;
+            let mine = le32(&b, 1372) == UFS2_MAGIC
+                && crate::bytes::label(crate::bytes::sub(&b, 680, 32)).as_deref() == Some(NAME)
+                && own != 0
+                && at.checked_sub(first).is_some_and(|x| x % own == 0);
+            if !mine {
+                continue;
+            }
+            let fits = le64(&b, 1080)
+                .checked_mul(fsize)
+                .is_some_and(|n| n <= src.size());
+            if fits {
+                return Some((at / SECTOR, true));
+            }
+            unfit = unfit.or(Some((at / SECTOR, false)));
+        }
+    }
+    unfit
+}
+
+/// Whether newfs was stopped here: it marks the superblock so before it
+/// writes anything else, and the last thing it does is to take that away.
+fn unfinished(src: &dyn ByteSource) -> bool {
+    const FS_BAD_MAGIC: u32 = 0x1996_0408;
+    src.read_exact_at(65536, 1536)
+        .is_some_and(|b| le32(&b, 1372) == FS_BAD_MAGIC)
+}
+
 /// What SRC, slice 4's place, holds.
 fn held(src: &dyn ByteSource) -> Held {
-    let found = probe::probe_all(src);
-    let Some(first) = found.first() else {
-        return Held::Nothing;
-    };
-    let ours = found.len() == 1
-        && first.kind == "ufs"
-        && first.version.as_deref() == Some("2")
-        && first.label.as_deref() == Some(NAME);
-    match ufs_of(src).filter(|_| ours) {
-        Some(u) if u.size <= src.size() => Held::Backups(u),
-        Some(u) => Held::Other(format!(
-            "backups from a larger stick ({}, and there is room for {})",
-            gib(u.size),
+    let damaged = |what: String, copy| Held::Damaged(Damage { what, copy });
+    let larger = |size: Option<u64>| {
+        format!(
+            "it is a larger stick's{}, and there is room for {}",
+            size.map(|s| format!(" ({})", gib(s))).unwrap_or_default(),
             gib(src.size())
-        )),
-        None => Held::Other(
-            found
-                .iter()
-                .map(content_words)
-                .collect::<Vec<_>>()
-                .join(" and "),
-        ),
+        )
+    };
+    let found = probe::probe_all(src);
+    if found.is_empty() {
+        // Never "nothing" while a copy says that backups were here.
+        return match superblock_copy(src) {
+            _ if unfinished(src) => Held::Nothing,
+            None => Held::Nothing,
+            Some((at, true)) => damaged(
+                "its main superblock can't be read, and a copy of it can".into(),
+                Some(at),
+            ),
+            Some((_, false)) => damaged(
+                format!("its main superblock can't be read, and {}", larger(None)),
+                None,
+            ),
+        };
+    }
+    let (ours, others): (Vec<_>, Vec<_>) = found.iter().partition(|c| {
+        c.kind == "ufs" && c.version.as_deref() == Some("2") && c.label.as_deref() == Some(NAME)
+    });
+    let words = |c: &[&probe::Content]| {
+        c.iter()
+            .map(|c| content_words(c))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    match ufs_of(src).filter(|_| !ours.is_empty()) {
+        None => Held::Other(words(&found.iter().collect::<Vec<_>>())),
+        Some(_) if !others.is_empty() => {
+            damaged(format!("{} is there as well", words(&others)), None)
+        }
+        Some(u) if u.size > src.size() => damaged(larger(Some(u.size)), None),
+        Some(u) => Held::Backups(u),
     }
 }
 
@@ -446,6 +545,7 @@ impl BootStick {
             config,
             stick_json: Value::Null,
             stick_id: None,
+            json_whole: false,
             keeping: None,
             notes: Vec::new(),
         };
@@ -461,7 +561,7 @@ impl BootStick {
             start: self.config.0 * SECTOR,
             len: self.config.1 * SECTOR,
         };
-        let read = || -> Result<(Value, Option<Value>), super::NotOk> {
+        let read = || -> Result<(Value, bool, Option<Value>), super::NotOk> {
             let damaged = |e: String| not_ok("damaged", e);
             let vol = Volume::open(&part).map_err(damaged)?;
             check_identity(&vol, &self.marker).map_err(damaged)?;
@@ -473,11 +573,14 @@ impl BootStick {
                         && v.get_str("image_id") == Some(&self.marker.image_id)
                 })
             };
-            let mut json = None;
-            for f in ["backotter/stick.json", "backotter/stick.json.new"] {
-                if json.is_none() {
-                    json = config_file(&vol, f).map_err(damaged)?.and_then(good);
-                }
+            let mut json = config_file(&vol, "backotter/stick.json")
+                .map_err(damaged)?
+                .and_then(good);
+            let whole = json.is_some();
+            if !whole {
+                json = config_file(&vol, "backotter/stick.json.new")
+                    .map_err(damaged)?
+                    .and_then(good);
             }
             let json =
                 json.ok_or_else(|| damaged("backotter/stick.json isn't this image's".into()))?;
@@ -485,9 +588,9 @@ impl BootStick {
                 .map_err(damaged)?
                 .and_then(|b| json_of(&b))
                 .filter(|v| v.get_str("format") == Some(KEEP_FORMAT));
-            Ok((json, keep))
+            Ok((json, whole, keep))
         };
-        let (json, keep) = read().or_else(|n| {
+        let (json, whole, keep) = read().or_else(|n| {
             refuse(
                 "config",
                 format!("the stick's BACKOTTER partition can't be used: {}", n.why),
@@ -499,6 +602,7 @@ impl BootStick {
             .map(str::to_string);
         self.keeping = keep.and_then(|v| v.get_str("stick_id").map(str::to_string));
         self.stick_json = json;
+        self.json_whole = whole;
         Ok(())
     }
 
@@ -593,21 +697,30 @@ impl BootStick {
             return refuse(
                 "too_small",
                 format!(
-                    "this stick is too small for backups: it is {}, the first 4 GiB are the rescue system's, and partition 4 needs at least {}.  Nothing was written",
+                    "this stick is too small for backups: it is {}, the first 4 GiB are the rescue system's, and partition 4 needs at least {}.  Use a 16 GB stick or larger.  Nothing was written",
                     gib(self.disk.size),
                     gib(MIN_SECTORS * SECTOR)
                 ),
             );
         }
         let place = Self::place(&src, sectors);
-        let mut soft = false;
+        let (mut soft, mut inodes) = (false, None);
         let what = match (held(&place), entry.is_some()) {
             (Held::Nothing, false) => linux_backups(&src).map_or(State::None, State::Foreign),
             (Held::Nothing, true) => State::Stopped,
             (Held::Other(w), _) => State::Foreign(w),
+            (Held::Damaged(d), _) => State::Damaged(d),
             (Held::Backups(u), has) => {
                 soft = u.soft_updates || u.journal;
-                if has { self.whose(sys)? } else { State::Older }
+                inodes = Some(u.free_inodes);
+                match has.then(|| self.whose(sys)) {
+                    None => State::Older,
+                    Some(Err(r)) if r.code == "unreadable" => State::Unread(r.why),
+                    Some(Err(r)) => {
+                        return refuse(r.code, format!("{}.  Nothing was written", r.why));
+                    }
+                    Some(Ok(s)) => s,
+                }
             }
         };
         if let Some(e) = src.read_error() {
@@ -621,8 +734,17 @@ impl BootStick {
                 ),
             );
         }
+        if let (State::Damaged(Damage { what, copy: None }), false) = (&what, wipe) {
+            return refuse(
+                "damaged",
+                format!(
+                    "the stick has BackOtter backups where partition 4 goes, and this can't use them: {what}.  It leaves them alone.  To lose them for good, run this again with {WIPE_FLAG}.  Nothing was written"
+                ),
+            );
+        }
         Ok(Plan {
             stick: self,
+            inodes,
             state: what,
             entry: entry.is_some(),
             sectors,
@@ -662,23 +784,43 @@ impl BootStick {
 
     /// Whose the file system on slice 4 is, by its marker.
     fn whose(&self, sys: &Sys) -> Result<State, Refusal> {
-        let (names, mark) =
-            self.look_inside(sys, |top| Ok((tasks::names(top)?, tasks::marker_of(top)?)))?;
+        let (names, mark) = self.names_and_mark(sys)?;
+        let mine = self.stick_id.as_deref();
+        self.owner(
+            &names,
+            mark,
+            mine.is_some() && self.keeping.as_deref() == mine,
+        )
+    }
+
+    fn names_and_mark(&self, sys: &Sys) -> Result<(Vec<String>, Option<String>), Refusal> {
+        self.look_inside(sys, |top| Ok((tasks::names(top)?, tasks::marker_of(top)?)))
+    }
+
+    /// The same, of what is at its top.  `TAKES_OVER`: backups with any
+    /// stick's marker are this one's now, because a new image was written
+    /// over them.
+    fn owner(
+        &self,
+        names: &[String],
+        mark: Option<String>,
+        takes_over: bool,
+    ) -> Result<State, Refusal> {
         let mine = self.stick_id.as_deref();
         match mark {
             None if names.is_empty() => Ok(State::Stopped),
             None => refuse(
                 "foreign",
                 format!(
-                    "the stick's {NAME} has files but no /{MARK}: it isn't provably BackOtter's, so this leaves it alone.  Nothing was written"
+                    "the stick's {NAME} has files but no /{MARK}: it isn't provably BackOtter's, so this leaves it alone"
                 ),
             ),
             Some(id) if mine == Some(id.as_str()) => Ok(State::Ours),
-            Some(_) if mine.is_some() && self.keeping.as_deref() == mine => Ok(State::Older),
+            Some(_) if takes_over => Ok(State::Older),
             Some(id) => refuse(
                 "other_stick",
                 format!(
-                    "the stick's partition 4 belongs to stick {id}, and this one is {}: was its BACKOTTER partition rewritten?  This leaves it alone.  Nothing was written",
+                    "the stick's partition 4 belongs to stick {id}, and this one is {}: was its BACKOTTER partition rewritten?  This leaves it alone",
                     mine.unwrap_or("not numbered yet")
                 ),
             ),
@@ -812,6 +954,23 @@ impl Plan {
         self.sectors * SECTOR
     }
 
+    /// Whether what is in slice 4's place will be lost: `WIPE_FLAG` was given,
+    /// and it is something that flag is for.
+    fn wipes(&self) -> bool {
+        self.wipe && matches!(self.state, State::Foreign(_) | State::Damaged(_))
+    }
+
+    /// How many more files slice 4 has room for, whatever their size: a
+    /// backup must not start without enough.  None while that can't be read.
+    pub fn free_inodes(&self) -> Option<u64> {
+        match self.state {
+            State::Ours | State::Older => self.inodes,
+            State::None | State::Stopped => Some(tasks::new_inodes(self.slice_bytes())),
+            _ if self.wipes() => Some(tasks::new_inodes(self.slice_bytes())),
+            _ => None,
+        }
+    }
+
     /// What will happen to the stick, a line each, for the confirm screen.
     pub fn says(&self) -> Vec<String> {
         let s = &self.stick;
@@ -820,26 +979,41 @@ impl Plan {
         let make = format!(
             "Partition 4 will be added to the stick for the backups ({size}).  Partitions 1 to 3 stay as they are."
         );
+        let lost = |w: &str| {
+            let w = format!(
+                "WARNING ({WIPE_FLAG}): the stick holds {w} where partition 4 goes.  It will be LOST."
+            );
+            let then = if self.entry {
+                format!("Partition 4 ({size}) will be formatted for the backups.")
+            } else {
+                make.clone()
+            };
+            [w, then]
+        };
+        let back = "Partition 4 is put back into the stick's table first.";
         match &self.state {
             State::None => out.push(make),
-            State::Foreign(w) => {
-                out.push(format!("WARNING ({WIPE_FLAG}): the stick holds {w} where partition 4 goes.  It will be LOST."));
-                out.push(if self.entry {
-                    format!("Partition 4 ({size}) will be formatted for the backups.")
-                } else {
-                    make
-                });
+            State::Foreign(w) => out.extend(lost(w)),
+            State::Damaged(d) if self.wipe => {
+                out.extend(lost(&format!("BackOtter backups, damaged ({}),", d.what)));
             }
+            State::Damaged(d) => {
+                out.push(format!("This stick has BackOtter backups, but their file system is damaged: {}.  A repair will be offered, and this asks again before it.", d.what));
+                if !self.entry {
+                    out.push(back.into());
+                }
+            }
+            State::Unread(w) => out.push(format!("Partition 4 ({size}) can't be read as it is ({w}).  It will be checked, and if the quick check can't put it right, a repair will be offered.")),
             State::Stopped => out.push(format!("Partition 4 ({size}) was left unfinished by a run that was stopped.  It holds nothing; it will be formatted.")),
             State::Older => out.push(format!("This stick has older backups.  They will be kept (partition 4, {size}).")),
             State::Ours => out.push(format!("Partition 4 ({size}) is this stick's.  The backups on it are kept.")),
         }
-        if self.soft && matches!(self.state, State::Ours | State::Older) {
+        if self.soft && matches!(self.state, State::Ours | State::Older | State::Unread(_)) {
             out.push("Its soft updates will be turned off: with them a power cut can lose files that were already saved.".into());
         }
-        if self.wipe && !matches!(self.state, State::Foreign(_)) {
+        if self.wipe && !self.wipes() {
             out.push(format!(
-                "{WIPE_FLAG}: there is nothing to wipe; BackOtter's own backups are never wiped."
+                "{WIPE_FLAG}: there is nothing to wipe.  It isn't for BackOtter's own backups, unless their file system is damaged at its start."
             ));
         }
         if s.stick_id.is_none() {
@@ -878,6 +1052,7 @@ impl Plan {
                     .set("there", self.entry)
                     .set("start_sector", START)
                     .set("size_bytes", self.slice_bytes())
+                    .set("free_inodes", self.free_inodes())
                     .build(),
             )
             .set("says", self.says())
@@ -889,19 +1064,22 @@ impl Plan {
 /// repairing a stick.
 pub fn main(args: &[String]) -> u8 {
     const USAGE: &str = "Usage: bko-holt stick-slice look [--wipe-old-backups] [--json]
-       bko-holt stick-slice open --yes [--wipe-old-backups] [--json]
+       bko-holt stick-slice open --yes [--repair] [--wipe-old-backups] [--json]
        bko-holt stick-slice close
 
 FreeBSD's rescue stick: look says what is in partition 4's place on the stick
 this system was started from and what open would do, and writes nothing; open
 does it and leaves partition 4 mounted at /mnt/bko-stick; close unmounts it.
+--repair also runs the deeper repair of partition 4 (fsck_ffs -y), if the
+quick one isn't enough, and then reads every file on it.
 ";
-    let (mut json, mut yes, mut wipe) = (false, false, false);
+    let (mut json, mut yes, mut wipe, mut repair) = (false, false, false, false);
     let verb = args.first().map(String::as_str);
     for a in args.iter().skip(1) {
         match a.as_str() {
             "--json" => json = true,
             "--yes" if verb == Some("open") => yes = true,
+            "--repair" if verb == Some("open") => repair = true,
             WIPE_FLAG => wipe = true,
             _ => {
                 eprint!("bko-holt stick-slice: unknown argument {a:?}\n\n{USAGE}");
@@ -953,16 +1131,57 @@ does it and leaves partition 4 mounted at /mnt/bko-stick; close unmounts it.
     if !json {
         plan.says().iter().for_each(|l| println!("{l}"));
     }
-    let doc = plan.document();
-    match plan.carry_out(&sys, &mut |l| eprintln!("{l}")) {
+    let mut doc = plan.document();
+    match open_for_main(&sys, plan, repair, &mut doc) {
         Ok(st) => {
             say(
                 doc.set("mounted_at", AT).set("stick_id", st.stick_id()),
                 &[format!("Mounted at {AT}.")],
             );
-            // Left mounted: `close` is the caller's.
             0
         }
-        Err(e) => fail("failed", &e.why),
+        Err((code, why)) => fail(code, &why),
     }
+}
+
+/// `open`: slice 4 stays mounted when this gives a store.
+fn open_for_main(
+    sys: &Sys,
+    plan: Plan,
+    repair: bool,
+    doc: &mut Obj,
+) -> Result<Store, (&'static str, String)> {
+    let failed = |e: Failed| ("failed", e.why);
+    let all = |lines: Vec<String>| {
+        for l in lines {
+            eprintln!("{l}");
+        }
+    };
+    let mut out = |l: &str| eprintln!("{l}");
+    let _held = sys.hold_signals();
+    let st = match plan.carry_out(sys, &mut out).map_err(failed)? {
+        Opened::Ready(st) => st,
+        Opened::NeedsRepair(r) => {
+            all(r.says());
+            if !repair {
+                return Err(("needs_repair", r.declined()));
+            }
+            let done = r.run(sys, &mut out).map_err(failed)?;
+            all(done.says());
+            doc.put("repaired", true);
+            doc.put("lost_found", done.lost_found());
+            let (st, bad) = done
+                .check(sys, |top| Ok(tasks::unreadable(top)))
+                .map_err(failed)?;
+            all(bad.iter().map(|b| format!("can't be read: {b}")).collect());
+            doc.put("unreadable", bad);
+            st
+        }
+    };
+    if let Some(sig) = sys.stopped() {
+        st.close(sys).map_err(failed)?;
+        let name = crate::sys::signal_name(sig);
+        return Err(("failed", format!("stopped by {name}")));
+    }
+    Ok(st)
 }

@@ -5,6 +5,7 @@
 #   vtbd0 (16 GiB) -> /dev/sdq
 #
 # Notes:
+#   - vtbd0p2: the dump doesn't say whether this UFS had ACLs turned on (dumps by an older bko-holt don't).  The format stage makes it with them off, and files' ACLs can't be restored to it like that.  If the source had them on, stop after the format stage (--through format), turn them on while /dev/sdqp2 isn't mounted, then go on: `tunefs -a enable /dev/sdqp2` for POSIX.1e ACLs, or `tunefs -N enable /dev/sdqp2` for NFSv4 ACLs.  If you have done that since the format stage, they stay on
 #   - fstab's /proc (procfs) isn't on the layout's disks; not mounted
 #   - fstab's /compat/linux/proc (linprocfs) isn't on the layout's disks; not mounted
 #   - fstab's /tmp (tmpfs) isn't on the layout's disks; not mounted

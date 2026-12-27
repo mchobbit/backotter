@@ -1253,6 +1253,17 @@ impl Builder<'_> {
             ..Cmd::default()
         }];
         let tf = p.get("tunefs").cloned().unwrap_or(Value::Null);
+        // A dump made before bko-holt read tunefs's standard error has
+        // `"tunefs": {}`, and newfs's words don't say whether ACLs were on.
+        // Mount options that turn them on are kept, whatever tunefs has.
+        if self.fam == Some(Family::FreeBsd)
+            && tf.get("-a").or(tf.get("-N")).is_none()
+            && !self.fstab_turns_acls_on(src)
+        {
+            self.notes.push(format!(
+                "{src}: the dump doesn't say whether this UFS had ACLs turned on (dumps by an older bko-holt don't).  The format stage makes it with them off, and files' ACLs can't be restored to it like that.  If the source had them on, stop after the format stage (--through format), turn them on while {dev} isn't mounted, then go on: `tunefs -a enable {dev}` for POSIX.1e ACLs, or `tunefs -N enable {dev}` for NFSv4 ACLs.  If you have done that since the format stage, they stay on"
+            ));
+        }
         for (flag, on) in [
             ("-a", "POSIX.1e ACLs"),
             ("-N", "NFSv4 ACLs"),
@@ -1266,6 +1277,16 @@ impl Builder<'_> {
             out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
         }
         out
+    }
+
+    /// Whether an fstab line mounts the UFS on SRC with ACLs on (mount(8)'s
+    /// `acls`, `nfsv4acls`): the mount stage and the restored system do too.
+    fn fstab_turns_acls_on(&self, src: &str) -> bool {
+        self.layout.arr(&["storage", "fstab"]).iter().any(|e| {
+            s(e, "resolves_to").is_some_and(|d| super::geli::fstab_src(self.layout, e, d) == src)
+                && s(e, "options")
+                    .is_some_and(|o| o.split(',').any(|o| matches!(o, "acls" | "nfsv4acls")))
+        })
     }
 
     /// HAMMER2 with the source's PFSs (`newfs_hammer2` makes LOCAL itself).

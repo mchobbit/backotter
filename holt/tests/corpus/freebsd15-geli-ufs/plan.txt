@@ -9,6 +9,8 @@
 #
 # Notes:
 #   - GELI on vtbd0p4: --key-file takes vtbd0p4, gpt/data0
+#   - vtbd0p3.eli: the dump doesn't say whether this UFS had ACLs turned on (dumps by an older bko-holt don't).  The format stage makes it with them off, and files' ACLs can't be restored to it like that.  If the source had them on, stop after the format stage (--through format), turn them on while /dev/sdqp3.eli isn't mounted, then go on: `tunefs -a enable /dev/sdqp3.eli` for POSIX.1e ACLs, or `tunefs -N enable /dev/sdqp3.eli` for NFSv4 ACLs.  If you have done that since the format stage, they stay on
+#   - vtbd0p4.eli: the dump doesn't say whether this UFS had ACLs turned on (dumps by an older bko-holt don't).  The format stage makes it with them off, and files' ACLs can't be restored to it like that.  If the source had them on, stop after the format stage (--through format), turn them on while /dev/sdqp4.eli isn't mounted, then go on: `tunefs -a enable /dev/sdqp4.eli` for POSIX.1e ACLs, or `tunefs -N enable /dev/sdqp4.eli` for NFSv4 ACLs.  If you have done that since the format stage, they stay on
 
 # ---- partition ----
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly

@@ -534,6 +534,26 @@ def new_fields(both):
     return out
 
 
+def ufs_settings(both):
+    """A FreeBSD UFS's settings (`tunefs -p`'s, its own or in its GELI record): a
+    bko-holt from before 2026-12-27 recorded none ({}), so the source's aren't
+    known.  ADDED can't have them: no field of theirs is in the old dump.  An ACL
+    switch that is on is said, for the source's may have been off."""
+    out = []
+    old = {path(x): x for x in devices(both[0])}
+    for y in devices(both[1]):
+        x = old.get(path(y))
+        for a, b, what in ((x, y, path(y)), (get(x or {}, "geli"), y.get("geli"), f"{path(y)}.eli")):
+            if get(a or {}, "content", "type") != "ufs" or a.get("tunefs") or not get(b or {}, "tunefs"):
+                continue
+            on = [k for k in ("-a", "-N") if b["tunefs"].get(k) == "enabled"]
+            b.pop("tunefs")
+            if "tunefs" in a:
+                b["tunefs"] = a["tunefs"]
+            out.append(what + (f" (NOTE: ACLs are on, tunefs {' '.join(on)}: check that the source had them)" if on else ""))
+    return out
+
+
 def kept_header(both):
     """The dump's warning about deepin's LUKS2 header: phase 1's dump is asked to
     keep it (bs1-backup's dump_flags), bs1-verify's isn't."""
@@ -568,6 +588,7 @@ RULES = (
     (puppy_boot, "Puppy's own at each boot"),
     (grub_remade, "GRUB's files made again by load, with more"),
     (new_fields, "fields the source's older bko-holt didn't record"),
+    (ufs_settings, "a UFS's settings, which the source's older bko-holt didn't record"),
     (kept_header, "the dump's warning about the LUKS2 header"),
 )
 

@@ -570,6 +570,16 @@ CUT = "no whole record of its state"
 PACKAGE_DB = "isn't what the source's own files say.*boot.package_db: "
 
 # The name, the cell, what is planted, the class it must get, and what its row must say.
+def large_big(size):
+    """One of Mondo's big files is of SIZE bytes, and is packed on both sides."""
+    def plant(c):
+        assert BIG[0] in c.files.big
+        for side, v in zip(("a", "b"), c.files.volumes):
+            c.path(BIG[0], side, size=size)
+            v["packed"] = [*v["packed"], BIG[0]]
+    return plant
+
+
 # The class None is for what must pass as the kept cell does, and "as Mondo read it" for
 # what must pass by a row of that class.
 PLANTS = [
@@ -975,6 +985,7 @@ LAYOUTS = [
     ("1 is 1.0", {"planted": 1}, {"planted": 1.0}, "boot.planted: 1 -> 1.0$"),
     ("an empty list is an empty object", {"planted": []}, {"planted": {}}, r"boot.planted: \[\] -> {}$"),
 ]
+    ("compression: a big file of Mondo's isn't, beside a larger one that is", FE, several(large_big(4_000_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
 
 
 def layouts(kept):

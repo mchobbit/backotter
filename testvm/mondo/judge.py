@@ -674,10 +674,9 @@ def compression(f, out):
     since one alone can be more than that: Fedora's `lto1` is 41 MB of 1,424, and came back
     unpacked twice (2026-12-26), once with one of 2 MB.  In five restores no more than 8 of
     31,000 did, and never two of over 2 MB.  A fault loses more than a few: with the 4 largest
-    of any of these systems it is again more than one byte in fifty.  But Mondo's big files,
-    which are in no set and which `unpack` writes in another way, always count, and by
-    themselves too: a system has one or none that was packed, so that a fault there loses no
-    more than that, which is nothing beside the 3.9 GB of a larger one."""
+    of any of these systems it is again more than one byte in fifty.  But of Mondo's big files,
+    which are in no set and which `unpack` writes in another way, none may differ: a system has
+    few that were packed, and one is nothing beside the 4 GB of another."""
     if not all(f.volumes):
         return
     now = set(f.volumes[1]["packed"])
@@ -692,12 +691,10 @@ def compression(f, out):
     if tried:
         out.append(("named", "files: compression lost", len(tried), f"of {len(before)} that btrfs had compressed: tried after the restore, and no smaller for it, as btrfs's own mark "
                     "on each says [compare/fsmeta.py, FS_NOCOMP_FL]", ", ".join(repr(p)[1:-1] for p in tried[:6])))
-    lost = sorted(set(lost) - set(tried))
+    lost = sorted(set(lost) - set(tried), key=lambda p: (p not in f.big, p))
     if lost:
         sizes = lambda some: sorted(f.a[p]["size"] for p in some)
-        counted = sizes(set(lost) - f.big)[:-FEW] + sizes(f.big.intersection(lost))
-        big = [sum(sizes(f.big.intersection(some))) for some in (lost, before)]
-        many = len(lost) * 50 > len(before) or sum(counted) * 50 > sum(sizes(before)) or big[0] * 50 > big[1]
+        many = lost[0] in f.big or len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
         out.append(("COMPARE" if many else "named", "files: compression lost", len(lost), f"of {len(before)} that btrfs had compressed" +
                     ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
     elif before:

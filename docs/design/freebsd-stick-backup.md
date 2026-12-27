@@ -437,6 +437,124 @@ With volumes or other boot environments the run ends `PARTIAL`, not `PASS`,
 because data is missing.  Snapshots get a warning only, as on Linux.
 backup-all-zfs-snapshots.md is the plan that would close these gaps.
 
+### The top folder's own metadata
+
+Built 2026-12-27 (D5; `holt/src/other/rootmeta.rs`).
+
+**Reading.**  `bko_holt::other::rootmeta::snapshot_root(DIR)` takes the path
+of the mounted tree and returns the layout's `snapshot_root`.  It writes
+nothing and moves no times.  `unread(&value)` lists what it couldn't read, a
+line each, for the backup's screen and log.  By hand, on FreeBSD:
+`bko-holt root-meta DIR --read`.
+
+**For steps 2 and 5:** the source must be mounted with its own ACL option, as
+its fstab or `tunefs` sets it (`acls` or `nfsv4acls` on UFS).  Without it the
+kernel shows no ACLs, and rustic-bko saves none, for any file.  The reader
+says so when `/` itself has such an ACL; it can't see the other files'.
+
+**The schema.**  Linux documents are unchanged.  A FreeBSD one has the same
+members, `schema` still 1, with Linux's own three empty (`xattrs` `[]`,
+`flags` and `projid` null), and one more member, `freebsd`:
+
+| Member of `freebsd` | What it holds |
+|---|---|
+| `schema` | 1 |
+| `btime_ns` | the birth time, or null |
+| `flags` | the file flags, as `chflags` sets them |
+| `acls` | each ACL that says more than the mode: `type` (`access`, `default` or `nfs4`) and `entries` (`tag`, `id`, `perm`, `type`, `flags`: the numbers of `sys/acl.h`) |
+| `xattrs` | `namespace` (`user` or `system`), `name` (or `name_hex`, when it isn't UTF-8) and `hex`, the value |
+| `project` | ZFS's project, `id` and `inherit`, or null |
+| `unread` | what couldn't be read: `what` and `why` |
+
+| Who reads it | What happens |
+|---|---|
+| An older bko-holt | restores as before, and notes that it puts the top folder's metadata back on Linux only |
+| A layout of another system with this member | a note, and nothing is set |
+| A newer schema, or a bad value | the plan is refused by name.  That includes a system attribute with the name UFS stores an ACL under: its bytes would be an ACL nobody checked |
+
+**Restoring.**  `bko-holt load` puts it back twice: after the files, and as
+the last step of the boot stage, which itself changes the top folder.  Before
+both it takes off what an earlier try put on the top folder and would get in
+the way: the flags, the inheritance of a ZFS project, and an ACL that new
+files inherit.  So Try again and Start again work, and a second run changes
+nothing.
+
+The order is: owner, project, extended attributes, mode, ACLs, times, flags.
+Then it reads the folder back.  What the target's file system can't hold is a
+warning that names it.  Any other difference makes the step fail, and with it
+the stage: the restore stops before the boot stage, as on Linux.  An item that
+can never be set therefore stops every try.  The files are restored by then,
+and the message names the item.
+
+**An access ACL the backup couldn't read** (a choice for the user).  With a
+POSIX.1e ACL, the group digit of the mode isn't the group's rights but the
+ACL's mask, the most that anyone named in the ACL can have.  Putting such a
+mode back without its ACL could give the group more than it had.  So load
+clears the group digit: 0770 comes back as 0700.  It warns, and says how to
+put it right by hand.  It already did this for an ACL the target refuses.
+
+**The log.**  The restored system gets load's log in `/var/log/bko-holt`.  It
+is copied a second time after the last step, so it holds that step too.
+
+A layout without `snapshot_root`, or a snapshot named `ID:PATH`, restores
+exactly as before.
+
+**The comparison** (for the user, before it goes to `main`).  FreeBSD 15.1 in
+throwaway guests, 2026-12-27, all of it run again with the final code that
+night.  Backup with `rustic-bko --as-path /`; restore
+to a blank disk with bko-holt from before the change ("old") and after it
+("new").
+
+The special source's `/` had mode 0711, group 20, `schg` and `nodump`, an ACL
+with a user and a group entry (on UFS a default ACL too), three extended
+attributes, set times and, on ZFS, a project:
+
+| `/` after the restore | UFS, old | UFS, new | ZFS, old | ZFS, new |
+|---|---|---|---|---|
+| Mode, group | 0755, 0 | as the source | 0755, 0 | as the source |
+| `schg`, `nodump` | lost | as the source | lost | as the source |
+| ACLs | lost | as the source | lost | as the source |
+| User and system attributes | lost | as the source | lost | as the source |
+| Access, modification and birth time | the restore's | as the source | the restore's | as the source |
+| ZFS project | - | - | lost | as the source |
+| After Try again, and Start again | not run | as the source | not run | as the source |
+| In the booted system | boots | boots, `/` as the source | boots | boots, `/` as the source |
+
+| Everything else | Old against new |
+|---|---|
+| A plain `/` (0755, no flags, no ACL) | only its three times differ: the restore's before, the source's now |
+| All other files (`mtree` with SHA-256, ACLs, attributes) | the same, with a special and a plain `/`, but for load's own log, `zpool.cache` and the UFS journal, which every restore writes anew |
+| Datasets and mounts below `/` (`/var/log` and `/home` with 0711, group, ACL, `nodump`, attribute) | already came back before, and still do.  `/var/log` gets a new mtime from load's log, as before |
+
+The new restore of the special `/` was also run on FreeBSD 14.5 (ZFS) and
+MidnightBSD 4.1 (UFS; bko-holt from this branch merged with
+`os/midnightbsd`): `/` as the source after the restore, Try again, Start again
+and the boot, and all other files the same.  Before each Try again some files
+of `/`, two of them hard links, were deleted: they came back as the source had
+them.
+
+A booted system may write in `/` itself and so move its mtime.  With a plain
+`/` it did, on UFS and ZFS, after the old and the new restore; `schg` prevents
+it.
+
+**What can't be put back:**
+
+- the ctime (when the metadata last changed): no call sets it, on any file
+  system;
+- a birth time later than the mtime (a warning);
+- what the target's file system doesn't have, when it isn't the source's kind:
+  the other kind of ACL, a ZFS project on UFS, and on ZFS the flags `uchg`,
+  `uappnd`, `uunlnk`, `opaque` and `arch` (a warning; refused flags share one);
+- a mode's group digit when the access ACL is missing (above; a warning);
+- what the backup couldn't read: `unread` names it for the backup's screen,
+  and the restore warns of it again.
+
+**Not tested in a guest:** a restore onto the other kind of file system, a
+refused call and most unreadable items (unit tests with a simulated file
+system only; an ACL hidden by the mount was tried in a guest); `uchg` (`schg`
+was used); GhostBSD, HardenedBSD and MidnightBSD on ZFS; arm64; bko-rescue's
+own Try again and Start again (the same `load` stages were run by hand).
+
 ## 5. Which systems count
 
 | System | Counts | Why |

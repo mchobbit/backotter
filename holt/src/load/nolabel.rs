@@ -31,7 +31,11 @@
 //! That run's list may be gone too: after a restore stage run again, which
 //! leaves in the tree what the backup hasn't got, or a rescue system started
 //! again.  So `keep` doesn't list a file or directory that shows that it was
-//! made in the tree (`made_there`): bootctl's, which is to get its label.
+//! made in the tree (`made_there`): bootctl's, which is to get its label.  A
+//! path that the source had without one, and that bootctl made again in a stage
+//! that stopped, looks the same: where that list is lost (the rescue system
+//! started again) and the boot stage alone is run again, it keeps the policy's
+//! label.
 //!
 //! On a rescue system whose own kernel runs `SELinux`, the list is most often
 //! empty, and all is as without it: that kernel stores a label on each file as
@@ -43,9 +47,10 @@
 //! those above it as a chroot at TARGET would (`rewrite::resolve_in_target`).
 //!
 //! `keep` fails (exit status 1), and the stage with it, when it can't write its
-//! list, or can't follow the links above DIR (a loop), as `grub-meta keep`
-//! does.  `back` never fails the stage: what it couldn't do is a `warning:` line
-//! each, and exit status 0.  2 for bad arguments.
+//! list, as `grub-meta keep` does.  Links above DIR that it can't follow (a
+//! loop) don't stop it where they hide the config too, as in /etc: the list is
+//! empty then.  `back` never fails the stage: what it couldn't do is a
+//! `warning:` line each, and exit status 0.  2 for bad arguments.
 
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
@@ -221,7 +226,10 @@ fn keep(
         }
         _ => {}
     }
-    let config = resolve_in_target(target, Path::new(&format!("{target}/etc/selinux/config")))?;
+    // What can't be found or read is none (a link loop), as for the setfiles
+    // step's own `[ -f /etc/selinux/config ]`.
+    let config = Path::new(target).join("etc/selinux/config");
+    let config = resolve_in_target(target, &config).unwrap_or_default();
     let found = if config.is_some_and(|c| c.is_file()) {
         paths(target, dir, &mut warned)?
     } else {
@@ -776,6 +784,24 @@ for d, ds, fs in os.walk(top):\n        for n in ds + fs: label(os.path.join(d, 
         assert_eq!(b.keep(), "0 paths of /etc/kernel have no SELinux label");
         assert!(is_empty_list(&std::fs::read(&b.list).unwrap()));
         assert_eq!(b.back(), 0);
+        // One that a loop of links hides is none, as for the setfiles step's
+        // `[ -f ... ]`: the boot stage goes on.
+        for f in ["etc/selinux/config", "etc/selinux", "etc"] {
+            let (p, was) = (b.t.join(f), b.t.join("was"));
+            if p.exists() {
+                std::fs::rename(&p, &was).unwrap();
+            }
+            symlink(p.file_name().unwrap(), &p).unwrap();
+            assert_eq!(
+                b.keep(),
+                "0 paths of /etc/kernel have no SELinux label",
+                "{f}"
+            );
+            std::fs::remove_file(&p).unwrap();
+            if was.exists() {
+                std::fs::rename(&was, &p).unwrap();
+            }
+        }
     }
 
     /// What can't be done is a warning, and the list stays.

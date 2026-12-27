@@ -548,7 +548,8 @@ The row is `bs-vitruvian` in `testvm/realworld/backshot1/bs1-all/rows.json`.
 
 ## The gate
 
-All of docs/os-branches.md's points are met, once the review of `95aef8d7b` is in.
+All of docs/os-branches.md's points are met. Each `holt/src` change had a separate review; the last one,
+`d77469b59` (two WARNINGs that the review of `95aef8d7b` asked for), was read by the session.
 
 ## Unverified assumptions
 

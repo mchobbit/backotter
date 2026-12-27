@@ -1882,6 +1882,25 @@ Never the stick's defaults: every feature on or off as the source had it.
   `resize_inode` out then, turns `meta_bg` on, or refuses the size.  The plan
   refuses such an ext (`ext_size`), fitted or not, and says what to do on the
   source.
+  With `orphan_file`, mke2fs chooses that file's size itself, and 1.47.4 (the
+  Linux image's) makes one of more than 512 blocks where the file system has
+  1024-byte blocks and is from 513 MiB to 2 GiB, or 2048-byte blocks and from
+  2052 MiB to 4 GiB; so does every version with bigalloc clusters of more than
+  512 blocks.  Linux 6.19 to 7.3, and older stable kernels that got the same
+  check, refuse to mount that ("orphan file too big"; 2026-12-27).  Only there
+  load gives the size, `-E orphan_file_size=BLOCKS`: the source's own, which
+  the dump has there as `orphan_file_blocks`, but 512 at most (and 8 MiB, which
+  is less with blocks over 16 KiB).  Where the layout hasn't the source's (an
+  older dump, or Mondo's), it is that most.  A note says so when the size isn't
+  the source's or isn't known.  Every other ext's command is as before: from
+  2^21 blocks on (8 GiB with 4096-byte blocks) 1.47.4 makes 2 blocks where
+  older versions made 512, which every kernel mounts with blocks of up to
+  16 KiB.  With blocks of 32 or 64 KiB and over 32 GiB, mke2fs 1.47.0 to 1.47.3
+  makes more than 8 MiB (up to 16 and 32 MiB), which the first form of the
+  kernel's check refuses (Linux 6.18, and stable kernels that got it; by the
+  source, not tried).  Load gives no size there: it would change commands
+  whose file systems other kernels mount, and the Linux image makes 2 MiB at
+  most there.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l
@@ -1931,8 +1950,9 @@ device with bko-holt dump's own probe (`holt/src/load/readback.rs`) and
 compares it with the source's content in the JSON: its type, UUID (in any
 case), label, block size (btrfs's sector size; FAT's FAT size, sector and
 cluster size; swap's page size), JFS's superblock version and bcachefs's
-version_min against the version format was asked for, and XFS's asciici
-(a version bit).  Features are
+version_min against the version format was asked for, XFS's asciici
+(a version bit), and the size of ext's orphan file where mke2fs was given
+one.  Features are
 compared within the set mkfs can choose: ext's settable features, every
 named XFS feature, the nine btrfs ones and mixed_groups, F2FS's settable
 ones, every NILFS2 one, and in all of them any bit the probe can't name.

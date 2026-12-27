@@ -2011,11 +2011,11 @@ reverse-video space: the bar is reverse-video spaces in every profile
 
 - Focus starts on < Keep going >, and Esc means the same.
 - Until the partition stage that Review confirmed has ended, its second
-  paragraph is "When this question opened, the disks had not been erased yet.
-  On the next screen, Try again starts again and erases them."  Once that
-  stage has begun, its first sentence is "The disks may be erased by then."
-  After Shell the second is "On the next screen, Try again asks you to
-  confirm the disks again."
+  paragraph is "When this question opened, this attempt had not erased the
+  disks yet.  On the next screen, Try again starts again and erases them."
+  Once that stage has begun, its first sentence is "The disks may be erased
+  by then."  After Shell the second is "On the next screen, Try again asks
+  you to confirm the disks again."
 - < Stop > sends load a stop request: SIGTERM, which load honours between
   commands and passes to the archiver as SIGINT, so rustic-bko ends
   cleanly within seconds rather than at the end of the copy.  load has no
@@ -2231,19 +2231,21 @@ With three warnings, one of them a command's:
   has every target, no copy began (`restore_started`, `restore_complete`),
   and neither Shell nor another load came between; else Disks.
 - Until the partition stage has ended, the help says of Try again: "Try again
-  starts again and erases the disks."  Before it began, also: "They have not
-  been erased yet."  Where it goes to Disks for Shell or another load: "Try
-  again asks you to confirm the disks again."
+  starts again and erases the disks."  Before it began, also: "This attempt
+  has not erased the disks yet."  (Of this attempt alone: an earlier restore
+  may have erased them.)  Where it goes to Disks for Shell or another load:
+  "Try again asks you to confirm the disks again."
 - < Shell > leaves the disks as they are, mounted at `/mnt/bko-target`, for
   a look or `bko-holt load` by hand.  < Report > runs the bug report
   (below).
 - < Power off > asks first: "The disks stay as they are, half written.
   After a restart, the restore may have to start again from the beginning:
   what this session knows of them goes with the power." (open question 40).
-  Before the erase has begun: "The disks stay as they are.  They have not
-  been erased yet.  After a restart, the restore has to start again from the
-  beginning."  Until the partition stage has ended, or where Shell or another
-  load came between, the same with no second sentence, and "may have to".
+  Before the erase has begun: "The disks stay as they are.  This attempt
+  has not erased the disks yet.  After a restart, the restore has to start
+  again from the beginning."  Until the partition stage has ended, or where
+  Shell or another load came between, the same with no second sentence, and
+  "may have to".
 - A followed restore (one an earlier bko-rescue started) can't be tried
   again from here, its arguments were the other's: the text says to start
   again from the first screen, and < First screen >, in < Try again >'s

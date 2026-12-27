@@ -22,7 +22,10 @@
 #
 # A line for each run: "== RUN (TREE VARIANT) ht1 exit N: " and PASS, THE OLD FAULT (what TREE
 # old must give), FAIL, UNEXPECTED or HARNESS; then load.log's runs, and ht1.sh's own FAIL
-# lines (with TREE old there is one, of the driver's).  Exit 0: every run gave what its TREE
+# lines (with TREE old there is one, of the driver's).  The old fault is, in B, "only boot,
+# only close" after Try again, and Done; in A, no run at all: it goes on with format, which
+# bko-holt refuses before it writes (remake_after_restore), and the Failure screen says so.
+# To judge a kept RUN.again.json anew: rescue-again.py verdict TREE FILE HT1_EXIT.  Exit 0: every run gave what its TREE
 # must; 1: one didn't; 2: it couldn't start.
 set -u
 die() { echo "rescue-again: $*" >&2; exit 2; }

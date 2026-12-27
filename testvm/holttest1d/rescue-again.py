@@ -35,8 +35,14 @@ asks again), and Try again is pressed.  Then on to Done.
 
 What counts is bko-holt's own log, load.log: the `==== bko-holt load` lines
 after the failed close must be close, partition with --erase, then --through
-close ("right").  No partition is the old fault ("old_fault").  DIR (--out)
-gets, beside rescue-drive.py's files: again.json (the verdict, the runs, the
+close ("right").  In C the Disks screen with its notice must have come first
+("unasked": it didn't).  No partition is the old fault ("old_fault"): a
+bko-rescue from before c526b518a goes on with the old restore.  In B its runs
+say so (boot, close, and "restored").  In A it runs format, which bko-holt
+refuses before it writes anything; a refused run has no line in load.log, so
+there the Failure screen after Try again says so (at "Make filesystems",
+remake_after_restore).  No run and no such screen is "none", the harness's.
+DIR (--out) gets, beside rescue-drive.py's files: again.json (the verdict, the runs, the
 texts), load-at-failure.log and load-at-end.log.  Exit 0: "right", and Done.
 
   rescue-again.py verdict new|old again.json HT1_EXIT   (the runner's line)
@@ -110,10 +116,29 @@ def runs_of(text):
     return out
 
 
-def judge(after):
-    """(verdict, why) for AFTER, the runs in load.log since Try again was pressed."""
+# What the Stops after Try again begin with; the screen follows.
+NOT_DONE = "the restore didn't end in Done: "
+NOT_ON = "Try again didn't go on with a restore: "
+NOT_ASKED = "Try again after a load by hand didn't ask for the disks: "
+RAN_FIRST = "something ran, or the disks changed, before they were confirmed again: "
+
+
+def format_refused(stopped):
+    """Whether STOPPED, again.json's, has the Failure screen after Try again that says that
+    bko-holt refused the format stage because a restore may be on the disks."""
+    s = stopped or ""
+    return (s.startswith((NOT_DONE, NOT_ON)) and 'the restore stopped at "Make filesystems"' in s
+            and "(remake_after_restore)" in s)
+
+
+def judge(after, stopped=None):
+    """(verdict, why) for AFTER, the runs in load.log since Try again was pressed, and STOPPED,
+    why the driver stopped, if it did."""
     said = ", ".join(after) or "none"
     if not after:
+        if format_refused(stopped):
+            return "old_fault", ("Try again went on with the old restore's format stage, which bko-holt refused before it wrote "
+                                 "anything (remake_after_restore); no partition stage")
         return "none", "no run of bko-holt load since Try again"
     names = [r.replace(" --erase", "") for r in after]
     if names == ["only close", "only partition", "through close"]:
@@ -125,14 +150,33 @@ def judge(after):
     return "other", "not Review's runs: " + said
 
 
+def judged(doc):
+    """(verdict, why) for DOC, again.json's, from what it records."""
+    runs, again, stopped = doc.get("runs"), doc.get("at", {}).get("again"), doc.get("stopped")
+    if not runs or again is None:       # load.log wasn't read, or Try again never pressed
+        return doc["verdict"], doc["why"]
+    verdict, why = judge(runs[again:], stopped)
+    if doc.get("variant") == "C" and verdict != "old_fault":
+        # (The driver reads the Disks screen between Try again and the confirmation, and stops
+        # if load.log has grown by then: with no Stop, "disks" came before the next erase.)
+        if (stopped or "").startswith((NOT_ASKED, RAN_FIRST)):
+            return "unasked", "the disks weren't asked for again before anything ran (%s)" % why
+        if verdict == "right" and not doc["texts"].get("disks", {}).get("as_new"):
+            return "unasked", "no Disks screen with its notice after Try again (%s)" % why
+    return verdict, why
+
+
 def line_of(tree, doc, rc):
     """The runner's line for TREE (new, old), DOC (again.json's, or None) and ht1.sh's exit
     status RC: (whether it is what that tree must give, the text)."""
     if not doc:
         return False, "HARNESS: no again.json (ht1.sh stopped before or in the driver)"
     v, why = doc["verdict"], doc["why"]
+    # (A Stop's text can have a whole screen in it; again.json has it all.)
+    stopped = " ".join((doc.get("stopped") or "").split())
+    stopped = stopped[:300] + ("..." if stopped[300:] else "")
     if v == "none":
-        return False, "HARNESS: %s" % (doc.get("stopped") or why)
+        return False, "HARNESS: %s" % (stopped or why)
     if tree == "old":
         if v == "old_fault":
             return True, "THE OLD FAULT, as expected of this bko-rescue: " + why
@@ -140,8 +184,8 @@ def line_of(tree, doc, rc):
     if v != "right":
         return False, "FAIL (%s): %s" % (v, why)
     bad = [k for k, x in sorted(doc["texts"].items()) if not x["as_new"]]
-    if doc.get("stopped"):
-        return False, "FAIL: %s; but then: %s" % (why, doc["stopped"])
+    if stopped:
+        return False, "FAIL: %s; but then: %s" % (why, stopped)
     if bad:
         return False, "FAIL: %s; but the text of %s isn't the new one (again.json)" % (why, ", ".join(bad))
     if rc != 0:
@@ -370,7 +414,7 @@ class Again(base.Flow):
             if self.n["again"] is None:
                 doc["why"] = "Try again was never pressed"
             else:
-                doc["verdict"], doc["why"] = judge(doc["runs"][self.n["again"]:])
+                doc["verdict"], doc["why"] = judged(doc)
         self.keep("again.json", json.dumps(doc, indent=1))
         self.log("again: %s: %s" % (doc["verdict"], doc["why"]))
         for i, r in enumerate(doc["runs"], 1):
@@ -512,7 +556,7 @@ class Again(base.Flow):
         failed = self.failed("%s is restored" % self.host, base.RESTART_TITLE)
         self.step("end")
         if failed or not base.says(d, "%s is restored" % self.host):
-            raise Stop("the restore didn't end in Done: %s" % d.screen.text())
+            raise Stop(NOT_DONE + d.screen.text())
         d.wait("Tab: buttons | Enter: press", secs=60)
         d.quiet(0.5, 5)
         if "Cancel" in d.screen.text() or "< Restart >" not in d.screen.text():
@@ -583,17 +627,17 @@ class Again(base.Flow):
         self.step("after try again")
         if self.variant == "C":
             if i != 2:
-                raise Stop("Try again after a load by hand didn't ask for the disks: %s" % self.d.screen.text())
+                raise Stop(NOT_ASKED + self.d.screen.text())
             self.note("disks", NOTICE)
             now, runs = box.disks([t for _, t in self.map]), self.runs()
             if len(runs) != self.n["again"] or now != before:
                 self.keep("disks-before.txt", before)
                 self.keep("disks-after.txt", now)
-                raise Stop("something ran, or the disks changed, before they were confirmed again: %s" % runs[self.n["again"]:])
+                raise Stop("%s%s" % (RAN_FIRST, runs[self.n["again"]:]))
             self.to_review(True)
             self.review_full()
         elif i not in (0, 1):
-            raise Stop("Try again didn't go on with a restore: %s" % self.d.screen.text())
+            raise Stop(NOT_ON + self.d.screen.text())
         self.to_done()
 
 
@@ -603,6 +647,8 @@ def main():
         try:
             with open(path, encoding="utf-8") as f:
                 doc = json.load(f)
+            # From what is recorded, by today's rules.
+            doc["verdict"], doc["why"] = judged(doc)
         except (OSError, ValueError):
             doc = None
         ok, text = line_of(tree, doc, int(rc))

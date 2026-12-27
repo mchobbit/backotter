@@ -1967,7 +1967,10 @@ at close and its "Try again": the first restore's bko-holt is killed with a
 btrfs top level mounted (A in format, B in boot; C is B with a load by hand
 before Try again), and a process in that mount keeps close from unmounting it.
 load.log's runs after Try again must be close, partition with `--erase`, then
-`--through close`; the usual verify follows.  `rescue-again.py`, which takes
+`--through close` (in C once the Disks screen has asked again); the usual
+verify follows.  A bko-rescue from before c526b518a goes on with the old
+restore: in B it runs boot and close and says "restored"; in A it runs format,
+which bko-holt refuses (`remake_after_restore`).  `rescue-again.py`, which takes
 rescue-drive.py's place in that copy, says how.  No cell, no ledger row.
 
 No refusals, dry run or stage-by-stage load: bko-rescue's one `load

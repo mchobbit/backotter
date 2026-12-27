@@ -40,6 +40,20 @@ def header(argv):
     return "==== bko-holt load 0.2.6 %s\n" % json.dumps(["bko-holt"] + argv)
 
 
+# The old bko-rescue's Failure screen after Try again in variant A, as a guest run recorded it
+# in again.json's "stopped" (tra-old-a, 2026-12-27), cut short.
+REFUSED = """the restore didn't end in Done:  BackOtter rescue                                                        Failure
+  +----------- Problem: the restore stopped at "Make filesystems" -----------+
+  |   [x] Make partitions           [-] Set up encryption                    |
+  |   [ ] Make filesystems          [ ] Ready the filesystems                |
+  | bko-holt's checks stopped the run before it wrote anything: vda ->       |
+  | /dev/vdb: format would make /dev/vdb1 (ext4) anew, and as far as load    |
+  | can tell a restore may be in it; this session's format stage stopped or  |
+  | failed before its end, so there is no going on with it; to start again,  |
+  | run --only partition with --erase /dev/vdb, which wipes it first         |
+  | (remake_after_restore)                                                   |
+"""
+
 CLOSE, PART, THROUGH = "only close --erase", "only partition --erase", "through close --erase"
 
 
@@ -61,6 +75,67 @@ class Verdict(unittest.TestCase):
                 ([CLOSE, THROUGH], "other"),
                 ([], "none")):
             self.assertEqual(ra.judge(after)[0], want, after)
+
+    def recorded(self, after, variant="A", stopped=None, **texts):
+        """again.json as a run records it: AFTER, the runs since Try again."""
+        runs = [THROUGH, CLOSE] + (["only close"] if variant == "C" else [])
+        return {"variant": variant, "verdict": "none", "why": "WHY", "stopped": stopped, "done": not stopped, "runs": runs + after,
+                "at": {"killed": 1, "failed": 2, "again": len(runs)}, "texts": {k: {"as_new": v, "text": []} for k, v in texts.items()}}
+
+    def verdict(self, tree, doc, rc):
+        """The runner's call: (exit status, its first line)."""
+        with tempfile.TemporaryDirectory(prefix="ra-verdict-") as d:
+            p = os.path.join(d, "again.json")
+            with open(p, "w") as f:
+                json.dump(doc, f)
+            r = subprocess.run([sys.executable, "-B", os.path.join(HT, "rescue-again.py"), "verdict", tree, p, str(rc)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout.splitlines()[0]
+
+    def test_format_refused_after_try_again(self):
+        # No line in load.log: the Failure screen tells.
+        doc = self.recorded([], stopped=REFUSED)
+        rc, line = self.verdict("old", doc, 1)
+        self.assertEqual(rc, 0, line)
+        self.assertRegex(line, "^THE OLD FAULT.*format stage, which bko-holt refused .*no partition stage")
+        rc, line = self.verdict("new", doc, 1)
+        self.assertEqual(rc, 1)
+        self.assertRegex(line, r"^FAIL \(old_fault\): .*format stage, which bko-holt refused")
+        # Found at once, too.
+        self.assertEqual(ra.judge([], REFUSED.replace(ra.NOT_DONE, ra.NOT_ON))[0], "old_fault")
+
+    def test_no_runs_without_that_screen_is_the_harness(self):
+        for stopped in (None,
+                        "harness: ssh to the rescue system: TimeoutExpired",
+                        "waited 60 s for one of ['x']",
+                        # Another stage, another refusal, or the screen from before Try again.
+                        REFUSED.replace("Make filesystems", "Finish"),
+                        REFUSED.replace("remake_after_restore", "other_snapshot"),
+                        REFUSED.replace(ra.NOT_DONE, "no focus on Try again after 8 presses: ")):
+            for tree in ("old", "new"):
+                rc, line = self.verdict(tree, self.recorded([], stopped=stopped), 1)
+                self.assertEqual(rc, 1, (tree, stopped))
+                self.assertTrue(line.startswith("HARNESS: "), line)
+        # load.log not read, or Try again never pressed: as recorded.
+        for change in ({"runs": []}, {"at": {"killed": 1, "failed": None, "again": None}}):
+            self.assertEqual(ra.judged(dict(self.recorded([], stopped=REFUSED), **change)), ("none", "WHY"))
+
+    def test_c_must_ask_for_the_disks_first(self):
+        right = [CLOSE, PART, THROUGH]
+        texts = {"help": True, "disks": True}
+        self.assertEqual(self.verdict("new", self.recorded(right, "C", **texts), 0)[0], 0)
+        for doc in (self.recorded(right, "C", help=True),
+                    self.recorded(right, "C", help=True, disks=False),
+                    self.recorded(right, "C", ra.NOT_ASKED + "SCREEN", help=True),
+                    self.recorded([], "C", ra.NOT_ASKED + "SCREEN", help=True),
+                    self.recorded([CLOSE], "C", "harness: x", **texts),
+                    self.recorded(right, "C", ra.RAN_FIRST + "[]", **texts),
+                    self.recorded([], "C", ra.RAN_FIRST + "[]", **texts)):
+            rc, line = self.verdict("new", doc, 0)
+            self.assertEqual((rc, line[:5]), (1, "FAIL "), (doc, line))
+        # A and B have no such screen.
+        self.assertEqual(ra.judged(self.recorded(right, "B", help=True))[0], "right")
 
     def doc(self, verdict="right", new=True, stopped=None):
         return {"verdict": verdict, "why": "WHY", "stopped": stopped, "texts": {"help": {"as_new": new}}}

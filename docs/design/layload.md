@@ -1876,7 +1876,13 @@ Never the stick's defaults: every feature on or off as the source had it.
   older dump, or Mondo's), it is that most.  A note says so when the size isn't
   the source's or isn't known.  Every other ext's command is as before: from
   2^21 blocks on (8 GiB with 4096-byte blocks) 1.47.4 makes 2 blocks where
-  older versions made 512, which every kernel mounts.
+  older versions made 512, which every kernel mounts with blocks of up to
+  16 KiB.  With blocks of 32 or 64 KiB and over 32 GiB, mke2fs 1.47.0 to 1.47.3
+  makes more than 8 MiB (up to 16 and 32 MiB), which the first form of the
+  kernel's check refuses (Linux 6.18, and stable kernels that got it; by the
+  source, not tried).  Load gives no size there: it would change commands
+  whose file systems other kernels mount, and the Linux image makes 2 MiB at
+  most there.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l

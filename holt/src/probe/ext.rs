@@ -118,6 +118,10 @@ pub const ORPHAN_BYTES_MOST: u64 = 8 << 20;
 /// 2^17 blocks; under 2^21 a 4096th of them, or in 1.47.4 their number over
 /// the block size, which is past 512 with blocks of 1024 and 2048 bytes;
 /// from there on 512, or in 1.47.4 2; each rounded up to a whole cluster.
+///
+/// `ORPHAN_BYTES_MOST` isn't looked at: with blocks of 32 or 64 KiB and over
+/// 32 GiB, mke2fs 1.47.0 to 1.47.3 makes more than that, which Linux 6.18
+/// refuses, but later kernels don't, nor does the Linux image make it.
 pub fn orphan_file_too_big(blocks: u64, block_size: u64, ratio: u64) -> bool {
     let own = match blocks {
         0..=0x1_ffff => 32,
@@ -259,7 +263,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     if ro & 0x0200 != 0 {
         d.put("cluster_size", 1024u64 << le32(&b, 28).min(30));
     }
-    // Only where load must give mke2fs a size: elsewhere mke2fs's own mounts.
+    // Only where load gives mke2fs a size (`orphan_file_too_big`).
     let ratio = if ro & 0x0200 != 0 {
         (1024u64 << le32(&b, 28).min(30)) / block_size
     } else {
@@ -533,6 +537,12 @@ mod tests {
             (4096, 512, 1_024_000, false),
             (4096, 1024, 1_024_000, true),
             (4096, 1024, 0, true),
+            // Not tried on 7.3: over 8 MiB with mke2fs 1.47.2, but no more
+            // than 512 blocks, so load leaves the size to mke2fs.
+            (32768, 1, 1_310_720, false),
+            (32768, 1, 2_293_760, false),
+            (65536, 1, 655_360, false),
+            (65536, 1, 2_129_920, false),
         ] {
             assert_eq!(orphan_file_too_big(n, bs, ratio), big, "{bs} {ratio} {n}");
         }

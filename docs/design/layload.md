@@ -1943,8 +1943,9 @@ the file system.  What dump and load do (2026-12-27), each with its test:
 | load **will** make the file as big as the source's, however small that is, whenever the dump has the size | `load/commands/tests.rs` `an_ext4s_orphan_file_is_as_big_as_the_sources`; with a real mke2fs, `tests/realtools.rs` `load_makes_an_ext4s_orphan_file_as_big` |
 | load **won't** make it bigger than 512 blocks or 8 MiB, the most that every kernel mounts.  Where the source's was bigger, a note in the plan **will** say so | the same two; `a_note_says_when_the_orphan_file_isnt_the_sources_size` |
 | `--fit` and `--fit-largest` **won't** change the size, though they change the number of blocks (resize2fs doesn't either).  They never change the block size | `a_fitted_ext4_keeps_the_sources_orphan_file` |
-| Where the layout doesn't have the size (an older dump, or Mondo's), load **will** ask for 512 blocks (8 MiB at most) if the file system has 2^21 blocks or more, which is 8 GiB with 4096-byte blocks.  The plan **won't** have a note about it | `an_orphan_file_of_unknown_size_is_the_usual_one`; `a_note_says_...` |
-| It **will** ask for the same where mke2fs might make one that doesn't mount (below), and there a note **will** say that the size isn't known | the same two |
+| Where the layout doesn't have the size (an older dump, or Mondo's), load **will** ask for 512 blocks (8 MiB at most) if the file system has 2^21 blocks or more, which is 8 GiB with 4096-byte blocks.  The plan **won't** have a note about it, but for the next two rows | `an_orphan_file_of_unknown_size_is_the_usual_one`; `a_note_says_...` |
+| With blocks of 32 or 64 KiB, those 8 MiB are 256 or 128 blocks, most likely fewer than the source had: there a note **will** say that the size isn't known | the same two |
+| It **will** ask for the same where mke2fs might make one that doesn't mount ("Too big", below; with bigalloc clusters of more than 512 blocks, at any size), and there too a note **will** say that the size isn't known | the same two |
 | Anywhere else without the size, load **won't** ask for one: mke2fs chooses, and the command is as it always was | `an_orphan_file_of_unknown_size_is_the_usual_one` |
 | `--reformat MOUNT=ext4` **won't** carry a size over, as the file system is a new one.  On 8 GiB or more it **will** ask for 512 blocks, and on less it **won't** ask | `load/reformat.rs` `a_new_ext4_of_8_gib_has_the_usual_orphan_file` |
 | format **will** stop if the file reads back with another number of blocks than load asked for.  It **won't** compare where load didn't ask, or where the size can't be read | `load/readback.rs` `ext4` |
@@ -1968,10 +1969,13 @@ file system of fewer than 2^17 blocks, and from there on:
   got it) refuses more than 8 MiB, which is less than 512 blocks where they
   are over 16 KiB.  Asked for more than 8 MiB, 1.47.4 makes 8 blocks.
 
-There is no note for an older dump of 8 GiB or more, because nothing is wrong
-there: 512 blocks are what every mke2fs but 1.47.4 makes at that size, so
-most likely what the source had.  A source whose mke2fs was 1.47.4 had 2, and
-gets 512, which every kernel mounts.
+There is no note where an older dump's ext4 of 2^21 blocks or more gets 512,
+because nothing is wrong there: every mke2fs but 1.47.4 makes 512 at that
+size, so most likely the source had them.  A source whose mke2fs was 1.47.4
+had 2, and gets 512, which every kernel mounts.  With blocks of 32 or 64 KiB
+the source most likely had 512 too, but gets 256 or 128, so there is a note;
+so is there with bigalloc clusters of more than 512 blocks, where mke2fs
+rounds its own 512 up to a whole cluster.
 
 One rare case is left, by the sources, not tried: a dump without the size, of
 an ext4 with blocks of 32 or 64 KiB, over 32 GiB but under 2^21 blocks,

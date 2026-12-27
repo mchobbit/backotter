@@ -8399,12 +8399,14 @@ pub(crate) fn new_ext_orphan_blocks(bytes: u64) -> Option<u64> {
 }
 
 /// The plan's note where `ext_orphan_blocks` is less than the source's ext
-/// content C had, or the dump doesn't say what that was and mke2fs's own
-/// might not mount.  None where it doesn't say and the 512 blocks are only
-/// what every mke2fs but 1.47.4 makes of that size: most likely the source's
-/// own number, and nothing for the user to look into.
+/// content C had, or the dump doesn't say what that was and the source's may
+/// well have been bigger: mke2fs's own might not mount, or is the 512 blocks
+/// of `ORPHAN_FULL_FROM` and more, which with blocks over 16 KiB are past
+/// 8 MiB, so fewer are made.  None where it doesn't say and those 512 are
+/// made: they are what every mke2fs but 1.47.4 makes of that size, most likely
+/// the source's own number, and nothing for the user to look into.
 fn ext_orphan_note(c: &Value) -> Option<String> {
-    use crate::probe::ext::orphan_file_too_big;
+    use crate::probe::ext::{ORPHAN_BLOCKS_MOST, orphan_file_too_big};
     let made = ext_orphan_blocks(c)?;
     let bs = num(c, "block_size").unwrap_or(MKE2FS_BLOCK);
     let blocks = |n: u64| {
@@ -8419,7 +8421,9 @@ fn ext_orphan_note(c: &Value) -> Option<String> {
             blocks(n),
             blocks(made)
         )),
-        None if !orphan_file_too_big(num(c, "blocks").unwrap_or(0), bs, ext_cluster_ratio(c)) => {
+        None if made == ORPHAN_BLOCKS_MOST
+            && !orphan_file_too_big(num(c, "blocks").unwrap_or(0), bs, ext_cluster_ratio(c)) =>
+        {
             None
         }
         None => Some(format!(

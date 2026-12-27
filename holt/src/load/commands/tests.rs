@@ -21377,14 +21377,40 @@ fn a_note_says_when_the_orphan_file_isnt_the_sources_size() {
             "vda1: its ext4's orphan file (the feature orphan_file) is 512 blocks (32 MiB), more than many kernels mount: it is made 128 blocks (8 MiB), the most that every kernel mounts (none of your files are in it)"
         ]
     );
-    // An older backup of 8 GiB and more: 512 blocks are what every mke2fs but
-    // 1.47.4 makes there, so nothing is said.  Nor of a small one that is
-    // kept.
-    assert_eq!(notes_of(4096, 2_097_152, ""), Vec::<String>::new());
+    // An older backup of 2^21 blocks and more: 512 blocks are what every
+    // mke2fs but 1.47.4 makes there, so nothing is said.  Nor of a small one
+    // that is kept.
+    for (bs, more) in [
+        (1024, ""),
+        (4096, ""),
+        (16384, ""),
+        (4096, r#", "cluster_size": 65536"#),
+    ] {
+        assert_eq!(
+            notes_of(bs, 2_097_152, more),
+            Vec::<String>::new(),
+            "{bs}{more}"
+        );
+    }
     assert_eq!(
         notes_of(4096, 2_097_152, r#", "orphan_file_blocks": 2"#),
         Vec::<String>::new()
     );
+    // But 512 blocks of 32 or 64 KiB are more than 8 MiB, so it most likely
+    // shrinks; and with a cluster of 1024 blocks mke2fs's own was 1024.
+    for (bs, more, made) in [
+        (32768, "", "256 blocks (8 MiB)"),
+        (65536, "", "128 blocks (8 MiB)"),
+        (4096, r#", "cluster_size": 4194304"#, "512 blocks (2 MiB)"),
+    ] {
+        assert_eq!(
+            notes_of(bs, 2_097_152, more),
+            [format!(
+                "vda1: the layout doesn't say how big its ext4's orphan file (the feature orphan_file) is: it is made {made}, the most that every kernel mounts (none of your files are in it)"
+            )],
+            "{bs}{more}"
+        );
+    }
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's

@@ -3711,18 +3711,22 @@ def relabeled_boot(rel, a, b):
     (an openSUSE update left its new kernel's files modules_object_t and
     usr_t), and a tool that wrote the file again keeps the source's type with
     another user.  Never no label, nor unlabeled_t (judge.py's
-    boot_stage_holds asks the same)."""
+    boot_stage_holds asks the same), nor any where the baseline had none: load
+    leaves that path without one, also where it made the file again
+    (`bko-holt no-label`; the user, 2026-12-27; judge.py's label_gained)."""
     types = label_types(a, b) if rel == "boot" or rel.startswith("boot/") else None
-    return types is not None and (types[1] in (b"boot_t", b"system_map_t") or types[1] not in (b"", b"unlabeled_t") and types[0] == types[1])
+    return (types is not None and SELINUX in parse_xattrs(a[6])
+            and (types[1] in BOOT_TYPES or types[1] not in (b"", b"unlabeled_t") and types[0] == types[1]))
 
 
 def relabeled_all(rel, a, b):
     """Whether REL's extended attributes differ only in its SELinux label, and
     the new label is one that a boot which relabels every file (RELABEL_MARK)
     leaves: any type of the policy's, which unlabeled_t isn't.  Under /boot,
-    whose types are known, relabeled_boot's and two that no restore alone has
-    changed: lost+found's own, and dosfs_t, which the kernel gives all of a
-    FAT (the ESP), where the baseline, taken with SELinux off, has no label.
+    whose types are known, relabeled_boot's, BOOT_TYPES also where the
+    baseline had no label, and two that no restore alone has changed:
+    lost+found's own, and dosfs_t, which the kernel gives all of a FAT (the
+    ESP), where the baseline, taken with SELinux off, has no label.
     What the policy wants no label on (<<none>>: /mnt/*/*, /media/*/*) is no
     difference: a file without one lists none (xattrs), though getxattr(2)
     alone would answer unlabeled_t for it."""
@@ -3730,7 +3734,7 @@ def relabeled_all(rel, a, b):
     if types is None:
         return False
     if rel == "boot" or rel.startswith("boot/"):
-        return relabeled_boot(rel, a, b) or (rel, types[1]) == ("boot/lost+found", b"lost_found_t") or types == (b"", b"dosfs_t")
+        return types[1] in BOOT_TYPES or relabeled_boot(rel, a, b) or (rel, types[1]) == ("boot/lost+found", b"lost_found_t") or types == (b"", b"dosfs_t")
     return types[1] not in (b"", b"unlabeled_t")
 
 
@@ -3860,6 +3864,7 @@ def compress_property(a, b):
 # 2026-12-23).  Anything new is reported, to be judged before it is listed.
 RELABEL_MARK = ".autorelabel"
 SELINUX = "security.selinux"
+BOOT_TYPES = (b"boot_t", b"system_map_t")   # the policy's for /boot
 ACL_DEFAULT, ACL_GROUP = "system.posix_acl_default", 0x08
 XFS_ACL = "trusted.SGI_ACL_FILE"        # XFS's own form of an ACL_ACCESS, listed beside it
 CRTIME = "user.crtime_usec"             # journald's: when it made a journal

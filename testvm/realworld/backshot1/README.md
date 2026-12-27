@@ -4142,12 +4142,14 @@ files to 0600, cupsd's two cache directories and, in an overlay,
 `printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
 systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
 grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
-for sure), and the rules that were there (`/boot`'s labels by load's
-`setfiles`, `/tmp`'s at a first boot, `btrfs.compression`, the overlays'
-origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
+for sure), and the rules that were there (a label in `/boot` that load's
+`setfiles` made the policy's, `/tmp`'s at a first boot, `btrfs.compression`,
+the overlays' origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
 `/.autorelabel` in it was relabelled by the boot after the restore, so another
 label alone is expected there, but not none or `unlabeled_t`, nor under `/boot`
-another type than the policy's there.  The comparison counts what it expected
+another type than the policy's there.  Without that mark, a path in `/boot` or
+`/etc/kernel` that had no label in the baseline must have none (user,
+2026-12-27), as in HoltTest1's judge.  The comparison counts what it expected
 (`metadata: ...`).  In the 122 pairs of manifests kept from 2026-11-16 to
 2026-12-21 nothing else had moved, but for the `btrfs.compression` of one Aeon
 baseline without flags (below).  A new one is a fault until its writer is

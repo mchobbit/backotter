@@ -2321,6 +2321,104 @@ class SystemdFirstBoot(unittest.TestCase):
         self.fails(lambda: None, "changed: etc/udev/hwdb.bin", "xattrs: tmp")
 
 
+class BootLabelGained(unittest.TestCase):
+    """What the baseline had in /boot or /etc/kernel without a SELinux label
+    (Qubes OS's dom0) has none after a restore, also where load's boot stage
+    made it again: one gained is a fault, unless a boot relabelled every file
+    since (/.autorelabel in the baseline, gone after).  A stale label that
+    became the policy's goes on being expected."""
+
+    GRUBENV, KERNEL, MAP, TOKEN = "boot/grub2/grubenv", "boot/vmlinuz-6.12", "boot/System.map-6.12", "etc/kernel/entry-token"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for rel in (self.GRUBENV, self.KERNEL, self.MAP, self.TOKEN):
+            put(self.root, rel, "x")
+        self.labels = {}
+
+    def label(self, typ, *rels):
+        self.labels.update({rel: f"system_u:object_r:{typ}:s0\x00".encode() for rel in rels})
+
+    def compare(self, change, mark=False):
+        def field(p):
+            x = self.labels.get(os.path.relpath(p, self.root))
+            return "-" if x is None else "security.selinux=" + base64.b64encode(x).decode()
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", field):
+            if mark:
+                put(self.root, M.RELABEL_MARK)
+            M.write(str(self.root), str(a))
+            if mark:
+                (self.root / M.RELABEL_MARK).unlink()
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        out = buf.getvalue()
+        return rc, [ln.split(" (")[0] for ln in out.split("files compared: ")[1].splitlines()[1:]], out
+
+    def fails(self, change, *lines):
+        rc, bad, out = self.compare(change)
+        self.assertEqual((rc, bad), (1, list(lines)), out)
+
+    def passes(self, change, mark=False):
+        rc, bad, out = self.compare(change, mark)
+        self.assertEqual((rc, bad), (0, []), out)
+        return out
+
+    def test_gained(self):
+        for typ, rel in (("boot_t", "boot"), ("boot_t", self.KERNEL), ("boot_t", self.GRUBENV), ("system_map_t", self.MAP), ("unlabeled_t", self.KERNEL),
+                         ("etc_t", "etc/kernel"), ("etc_t", self.TOKEN), ("boot_t", self.TOKEN)):
+            with self.subTest(rel=rel, typ=typ):
+                self.setUp()
+                self.fails(lambda: self.label(typ, rel), f"xattrs: {rel}")
+
+    def test_gained_by_a_relabelling_boot(self):
+        def change():
+            self.label("boot_t", "boot", self.KERNEL, self.GRUBENV)
+            self.label("system_map_t", self.MAP)
+            self.label("etc_t", "etc/kernel", self.TOKEN)
+        self.assertIn("xattrs: 6, of which unexpected: 0\n", self.passes(change, mark=True))
+
+    def test_the_policys_for_a_stale_one(self):
+        # unlabeled_t is a label too, where it is stored.
+        self.label("usr_t", self.KERNEL)
+        self.label("modules_object_t", self.MAP)
+        self.label("unlabeled_t", self.GRUBENV)
+        def change():
+            self.label("boot_t", self.KERNEL, self.GRUBENV)
+            self.label("system_map_t", self.MAP)
+        self.assertIn("xattrs: 3, of which unexpected: 0\n", self.passes(change))
+
+    def test_gained_with_other_bytes(self):
+        # The boot stage and a boot write grubenv and entry-token again: no
+        # list of their paths excuses the label they came back with.
+        def write(rel):
+            (self.root / rel).write_text("other bytes")
+        self.passes(lambda: write(self.GRUBENV))
+        self.setUp()
+        self.fails(lambda: (write(self.GRUBENV), self.label("boot_t", self.GRUBENV)), f"xattrs: {self.GRUBENV}")
+        self.setUp()
+        self.fails(lambda: (write(self.TOKEN), self.label("etc_t", self.TOKEN)), f"changed: {self.TOKEN}", f"xattrs: {self.TOKEN}")
+
+    def test_none_isnt_an_empty_or_a_broken_label(self):
+        # As load's no-label and judge.py's label_gained: by the attribute's
+        # being there, whatever it says.
+        def x(*v):
+            return ["0o100644", "0", "0", "1", "1", "aa", *("security.selinux=" + base64.b64encode(b).decode() for b in v)] if v else \
+                ["0o100644", "0", "0", "1", "1", "aa", "-"]
+        boot = b"system_u:object_r:boot_t:s0\x00"
+        self.assertFalse(M.relabeled_boot(self.KERNEL, x(), x(boot)))
+        self.assertTrue(M.relabeled_all(self.KERNEL, x(), x(boot)))
+        for was in (b"", b"boot_t", b"system_u:object_r:unlabeled_t:s0\x00"):
+            with self.subTest(was=was):
+                self.assertTrue(M.relabeled_boot(self.KERNEL, x(was), x(boot)))
+                self.assertFalse(M.relabeled_boot(self.KERNEL, x(boot), x(was)))
+
+
 SELINUX = {"security.selinux": b"system_u:object_r:usr_t:s0\x00"}
 
 

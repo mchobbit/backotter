@@ -1510,6 +1510,25 @@ writes.  **The user approved the output on 2026-12-25.**
   a session has.  The type is the same, and by that the targeted policy decides (from
   knowledge).  Files the stage doesn't write anew keep what they had, the kernels beside them
   `unconfined_u` too.  Any restore by `bko-holt` on such a system does this, not only Mondo's.
+- **The same of GRUB's own files on a BIOS system** (`rlvm`, Rocky 10, seen 2026-12-27).
+  There the stage runs `grub2-install`, which writes its modules and translations again: 300
+  files in `/boot/grub2/i386-pc` and 43 in `/boot/grub2/locale` had `unconfined_u` on the
+  source, and have `system_u` now.  Their bytes, modes and owners are the same, their times
+  new.  `grubmeta.rs` leaves a label that is there as `setfiles` set it.  `judge.py` names
+  this only for a file with all of this:
+  - it lies in the directory of the platform that the log has a `grub2-install` for, or in
+    `locale` or `fonts`.  With a NILFS2 in the layout `load` runs that through a script, which
+    counts too;
+  - the restored system's GRUB package has it with these bytes, or it is one that
+    `grub2-install` makes itself, such as `core.img`;
+  - it has the source's bytes;
+  - it is from before the backup on the source, and now has a time between the end of `unpack`
+    and the copy of `load`'s log, which comes after GRUB.  The end of `unpack` is the time of
+    its output, `restore/unpack.out`.  So a file that `unpack` left without its own time isn't
+    taken for one of GRUB's.
+
+  Anything else is a difference: `grub.cfg`, `grubenv`, a file of the user's own, another
+  user or type, and a module whose bytes changed because the package was updated since.
 - What Mondo saved from mounted file systems of the kernel's, `rpc_pipefs` and `mqueue`, comes
   back as files: "What the kernel shows in a mount".
 - The labels of an ESP can't be set, and need not be: "FAT".

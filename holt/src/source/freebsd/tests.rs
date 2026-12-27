@@ -1477,3 +1477,13 @@ fn what_holds_a_mount_is_named() {
     );
     assert_eq!(super::holders(table, "", "/tmp/view"), None);
 }
+
+/// The pools that a zpool.cache lists; none for a damaged one.
+#[test]
+fn the_pools_of_a_zpool_cache() {
+    let v = crate::json::parse(r#"{"zroot": {"version": 5000}, "data": {"version": 5000}}"#);
+    let b = crate::probe::zfs::pack::packed(&v.unwrap());
+    assert_eq!(disks::cached_pools(&b), ["zroot", "data"]);
+    assert!(disks::cached_pools(&b[..20]).is_empty());
+    assert!(disks::cached_pools(b"").is_empty());
+}

@@ -2035,6 +2035,8 @@ empty), and these differences:
     `datasets`, counted together in `size_bytes`; `partial`.
   - `volume`: a ZFS volume, with `size_bytes`; `partial`, but not for a swap
     volume.
+  - `pool`: a ZFS pool that the PC's zpool.cache lists and that isn't on its
+    internal disks; `partial`.
   - `partition`: a partition or disk with data of an unknown kind, which is
     `partial`, or one that was once in a pool and isn't any more, which isn't.
   - `snapshots`: those of a pool, or of a UFS, with their `count`; likewise

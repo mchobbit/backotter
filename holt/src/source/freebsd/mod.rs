@@ -1627,6 +1627,23 @@ impl<'a> Opener<'a> {
                 }
             }
         }
+        if tree::zfs_enabled(&self.tree) {
+            // (The PC starts without them too.)
+            let gone = self.pools_at_start(root);
+            for p in gone.iter().filter(|p| !self.pools.contains(p)) {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "pool")
+                        .set("name", p.as_str())
+                        .set(
+                            "why",
+                            "a ZFS pool that this PC opens at its start (its zpool.cache lists it), and that isn't on its internal disks: it isn't saved",
+                        )
+                        .set("partial", true)
+                        .build(),
+                );
+            }
+        }
         for e in self.fstab.iter().filter(|e| e.vfstype == "swap") {
             self.unmounted.push(
                 Obj::new()

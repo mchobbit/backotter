@@ -2,10 +2,10 @@
 
 2026-12-26. Asked for by the user after a comparison with DistroWatch's top
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
-done ("What P1 found", at the end). P2 is written but not tested or committed
-("What P2 did", after that). It extends docs/design/bazzite.md, which holds
-the design; only the differences are here. *Check* marks what no one has
-seen on a running 45 system yet.
+done ("What P1 found", at the end). P2 is committed and its tests pass, but no
+restore has been run yet ("What P2 did", after that). It extends
+docs/design/bazzite.md, which holds the design; only the differences are here.
+*Check* marks what no one has seen on a running 45 system yet.
 
 ## Why
 
@@ -365,8 +365,9 @@ IMAGE_VERSION="45.20261222.1"
 
 ## What P2 did
 
-2026-12-26. **State: the code, tests and docs are written. No test has been run,
-and no restore: P3 does the restores.** What a restore writes should be the
+2026-12-27. **State: the code is committed. bko-holt's full test suite and
+bko-mondo's tests pass. No restore has been run: P3 does the restores.** What a
+restore writes should be the
 same as before, for every system that was supported already. One line of `load`
 was changed to keep it so: `load` takes a directory on the ESP that has the name
 of a supported system for that system's own, and may then write GRUB to another

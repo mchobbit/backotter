@@ -199,42 +199,34 @@ pub enum Glyph {
 }
 
 impl Glyph {
-    pub fn utf8(self) -> char {
+    /// The glyph in every line style: UTF-8, DEC's line set, ASCII.
+    fn forms(self) -> (char, u8, u8) {
+        // autorewritten
         match self {
-            Glyph::Horiz => '\u{2500}',
-            Glyph::Vert => '\u{2502}',
-            Glyph::TopLeft => '\u{250c}',
-            Glyph::TopRight => '\u{2510}',
-            Glyph::BottomLeft => '\u{2514}',
-            Glyph::BottomRight => '\u{2518}',
-            Glyph::TeeLeft => '\u{251c}',
-            Glyph::TeeRight => '\u{2524}',
-            Glyph::TeeTop => '\u{252c}',
-            Glyph::TeeBottom => '\u{2534}',
+            Glyph::Horiz => ('─', b'q', b'-'),
+            Glyph::Vert => ('│', b'x', b'|'),
+            Glyph::TopLeft => ('┌', b'l', b'+'),
+            Glyph::TopRight => ('┐', b'k', b'+'),
+            Glyph::BottomLeft => ('└', b'm', b'+'),
+            Glyph::BottomRight => ('┘', b'j', b'+'),
+            Glyph::TeeLeft => ('├', b't', b'+'),
+            Glyph::TeeRight => ('┤', b'u', b'+'),
+            Glyph::TeeTop => ('┬', b'w', b'+'),
+            Glyph::TeeBottom => ('┴', b'v', b'+'),
         }
     }
 
+    pub fn utf8(self) -> char {
+        self.forms().0
+    }
+
+    /// The letter that draws it once DEC line drawing is on.
     pub fn dec(self) -> u8 {
-        match self {
-            Glyph::Horiz => b'q',
-            Glyph::Vert => b'x',
-            Glyph::TopLeft => b'l',
-            Glyph::TopRight => b'k',
-            Glyph::BottomLeft => b'm',
-            Glyph::BottomRight => b'j',
-            Glyph::TeeLeft => b't',
-            Glyph::TeeRight => b'u',
-            Glyph::TeeTop => b'w',
-            Glyph::TeeBottom => b'v',
-        }
+        self.forms().1
     }
 
     pub fn ascii(self) -> u8 {
-        match self {
-            Glyph::Horiz => b'-',
-            Glyph::Vert => b'|',
-            _ => b'+',
-        }
+        self.forms().2
     }
 }
 

@@ -5,16 +5,11 @@ real image, and the stick's bytes compared from the host.
 
   freebsd-slice-qemu.py IMG BKO_HOLT WORK cases [NAME...]
   freebsd-slice-qemu.py IMG BKO_HOLT WORK cuts N [SEED]
-  freebsd-slice-qemu.py IMG BKO_HOLT WORK gaveup GEOMETRY [SEED]
   freebsd-slice-qemu.py IMG BKO_HOLT WORK speed
 
 IMG: a --test image (its first console is the serial port).  BKO_HOLT: the
 FreeBSD binary to test.  WORK: a directory in /mnt/bko-ram.
-cases: first (then a second run, BIOS and UEFI), reflash, foreign, two, small,
-superblock (the main one lost, with entry 4 and after a new image), wipe.
-gaveup: power cuts while files are written, until `fsck_ffs -p` gives up; then
-the deeper repair, refused and done.  GEOMETRY: ours, or newfs (its own
-choice, where fsck gives up often and deletes files).
+cases: first (then a second run, BIOS and UEFI), reflash, foreign, two, small.
 cuts: N power cuts while `open` works, each finished by the next run; one in
 three over older backups.  speed: a stick held to 4 MB/s and few writes a
 second.  Exit 1 when a case fails.  Run on a KVM host under cmp-run.sh
@@ -34,7 +29,6 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fsb_cuts  # noqa: E402
 import fsb_vm  # noqa: E402
 from fsb_vm import Vm, make_stick, sparse_copy, write_image  # noqa: E402
 
@@ -82,7 +76,6 @@ class Bench:
         (d / "bko-holt").write_bytes(holt.read_bytes())
         (d / "bko-holt").chmod(0o755)
         (d / "tree.sh").write_text(TREE)
-        (d / "w.sh").write_text(fsb_cuts.WORKLOAD.replace("/mnt/s4", AT))
         self.tar = work / "tools.tar"
         subprocess.run(["tar", "-C", str(d), "-b", "128", "-cf", str(self.tar), "."], check=True)
         self.image0 = sector0(img)
@@ -218,131 +211,8 @@ def case_small(b: Bench) -> None:
     check(sector0(s) == b.image0, "a refusal wrote")
 
 
-def case_superblock(b: Bench) -> None:
-    """The main superblock gone (8 KiB), or the whole start with the first
-    copy too (40 KiB), then a new image over the stick or not."""
-    for kib in (8, 40):
-        for reflash in (False, True):
-            s = b.stick("superblock", 10)
-            with b.vm(s) as v:
-                b.ready(v)
-                v.ok(f"{OPEN} && mkdir -p {AT}/r/d && jot 9000 >{AT}/r/d/precious && {CLOSE}", 600)
-                v.poweroff()
-            # Where newfs put the copies: 192 and every 128 MiB.
-            with s.open("r+b") as f:
-                for at in (192, 262336, 524480):
-                    f.seek(START + at * 512 + 1372)
-                    check(f.read(4).hex() == "19015419", f"no copy at sector {at}")
-                f.seek(START + 65536)
-                f.write(bytes(kib << 10))
-            if reflash:
-                write_image(b.img, s)
-            with b.vm(s) as v:
-                b.ready(v)
-                doc = b.look(v, "damaged")
-                print(f"    {kib} KiB gone, new image {reflash}: " + doc["says"][1])
-                out = refused(v, OPEN, "the deeper repair wasn't done")
-                check("Formatting" not in out and "Mounted" not in out, out)
-                b.look(v, "damaged")
-                out = v.ok(f"{OPEN} --repair --json 2>/tmp/err", 600)
-                done = json.loads(out)
-                check(done["repaired"] and done["unreadable"] == [] and done["lost_found"] == 0, out)
-                check(v.ok(f"jot 9000 | cmp - {AT}/r/d/precious && echo same").strip() == "same", "changed")
-                v.ok(CLOSE)
-                check("disabled" in v.ok("tunefs -p /dev/da0s4 2>&1 | grep -e '(-n)'"), "soft updates are on")
-                b.look(v, "ours")
-                v.ok("fsck_ffs -n -f /dev/da0s4")
-                v.poweroff()
-            b.table_ok(s)
-
-
-def case_wipe(b: Bench) -> None:
-    """Damaged backups go only with the flag."""
-    s = b.stick("wipe", 10)
-    with b.vm(s) as v:
-        b.ready(v)
-        v.ok(f"{OPEN} && echo precious >{AT}/precious && {CLOSE}", 600)
-        v.ok("dd if=/dev/zero of=/dev/da0s4 bs=8k oseek=8 count=1")
-        b.look(v, "damaged")
-        check("LOST" in v.ok(f"{LOOK} --wipe-old-backups"), "no warning")
-        out = v.ok(f"{OPEN} --wipe-old-backups", 600)
-        check("Formatting" in out, out)
-        check("precious" not in v.ok(f"ls {AT}"), "not wiped")
-        v.ok(CLOSE)
-        # Good ones don't go, whatever the flag.
-        v.ok(f"{OPEN} --wipe-old-backups && echo b >{AT}/b && {CLOSE} && {OPEN} --wipe-old-backups && cat {AT}/b && {CLOSE}", 600)
-        v.poweroff()
-    b.table_ok(s)
-
-
 CASES = {"first": case_first, "reflash": case_reflash, "foreign": case_foreign, "two": case_two,
-         "small": case_small, "superblock": case_superblock, "wipe": case_wipe}
-
-
-def gaveup(b: Bench, geometry: str, seed: int) -> int:
-    """Cuts, each finished by the next `open`, until one needs the repair."""
-    rnd = random.Random(f"{geometry}{seed}")
-    s = b.stick(f"gaveup-{geometry}{seed}", 8)
-    with b.vm(s) as v:
-        b.ready(v)
-        v.ok(f"{OPEN} && {CLOSE}", 600)
-        if geometry == "newfs":
-            v.ok(f"{OPEN} && cp {AT}/backotter-backup.json /tmp/m && {CLOSE}")
-            v.ok("newfs -L BKOBACKUP /dev/da0s4 >/dev/null && tunefs -n disable /dev/da0s4")
-            v.ok(f"mount -o noatime /dev/da0s4 {AT} && cp /tmp/m {AT}/backotter-backup.json && umount {AT}")
-        v.poweroff()
-    told: dict[str, tuple[int, int]] = {}
-    for k in range(40):
-        with b.vm(s) as v:
-            b.ready(v)
-            rc, out = v.run(OPEN, 600)
-            if rc == 1:
-                break
-            check(rc == 0, out)
-            v.ok(f"rm -rf {AT}/r {AT}/noise.*", 300)
-            told = {}
-            v.con.buf = b""
-            v.con.send("sh /tmp/t/w.sh file new\n")
-            end = time.monotonic() + rnd.uniform(2, 20)
-            text = b""
-            while time.monotonic() < end:
-                text = fsb_cuts.pump(v, text, end)
-            v.proc.kill()
-            text = fsb_cuts.drain(v, text)
-            v.cut()
-        for m in re.finditer(rb"TOLD ([FR]) (\d+) (\d+) (\S+)\r?\n", text):
-            told[m[4].decode()] = (int(m[2]), int(m[3]))
-    else:
-        print("fsck_ffs -p never gave up")
-        return 1
-    with b.vm(s) as v:
-        b.ready(v)
-        out = refused(v, OPEN, "the deeper repair wasn't done")
-        print("\n".join("    " + x for x in out.strip().splitlines()))
-        check("gave up" in out and "lost+found" in out, out)
-        rc, p = v.run("fsck_ffs -p /dev/da0s4")
-        check(rc == 8 and "MANUALLY" in p, f"without a YES it was repaired: {rc} {p}")
-        doc = json.loads(v.ok(f"{OPEN} --repair --json 2>/tmp/err", 1200))
-        said = v.ok("cat /tmp/err")
-        have = dict(re.findall(r"^(\w{32}) (\S+)$", v.ok(f"cd {AT} && find r -type f | xargs md5 -r; cd /", 300)
-                               .replace("\r", ""), re.M))
-        names = {p: h for h, p in have.items()}
-        lost = 0
-        for f, (i, n) in told.items():
-            want = fsb_cuts.content(i, n)
-            old = re.sub(r"/f(\d+)$", r"/tmp\1", f)
-            lost += want not in (names.get(f), names.get(old))
-        v.ok(CLOSE)
-        b.look(v, "ours")
-        v.ok("fsck_ffs -n -f /dev/da0s4")
-        v.poweroff()
-    b.table_ok(s)
-    print(json.dumps({"geometry": geometry, "seed": seed, "cuts": k, "told": len(told), "lost": lost,
-                      "repaired": doc["repaired"], "lost_found": doc["lost_found"], "unreadable": doc["unreadable"]}))
-    print("    " + said.strip().replace("\n", "\n    ")[-700:])
-    check(geometry != "ours" or lost == 0, "the repair lost files that were saved")
-    s.unlink()
-    return 0
+         "small": case_small}
 
 
 def one_cut(b: Bench, base: Path, k: int, rnd: random.Random, older: bool) -> dict:
@@ -441,13 +311,11 @@ def speed(b: Bench) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 5 or sys.argv[4] not in ("cases", "cuts", "gaveup", "speed"):
+    if len(sys.argv) < 5 or sys.argv[4] not in ("cases", "cuts", "speed"):
         sys.exit(__doc__)
     b = Bench(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     if sys.argv[4] == "cuts":
         return int(cuts(b, int(sys.argv[5]), int(sys.argv[6]) if len(sys.argv) > 6 else 1) > 0)
-    if sys.argv[4] == "gaveup":
-        return gaveup(b, sys.argv[5], int(sys.argv[6]) if len(sys.argv) > 6 else 1)
     if sys.argv[4] == "speed":
         return speed(b)
     bad = 0

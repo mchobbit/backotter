@@ -78,31 +78,9 @@ struct Fake {
     many_inodes: bool,
     /// The kernel doesn't show slice 4.
     blind: bool,
-    /// The disk's serial changes after this many steps, or when this command
-    /// (its start) runs.
+    /// The disk's serial changes after this many steps.
     swaps_at: Option<usize>,
-    swaps_on: Option<String>,
-    /// Somebody else changes sector 0 when this command (its start) runs.
-    scribbles_on: Option<String>,
-    /// Commands (their start) that give no answer.
-    hangs: Vec<String>,
-    /// How many `fsck_ffs -y` it takes until `-p` is content.
-    broken: u32,
-    /// A broken file system can't even be mounted read-only.
-    no_mount: bool,
-    /// The files a repair takes the names from.
-    loses: Vec<String>,
-    /// A SIGTERM comes after this many steps.
-    signal_at: Option<usize>,
 }
-
-/// What 15.1 said when it gave up in QEMU.
-const GAVE_UP: &str = "/dev/da0s4: DIRECTORY CORRUPTED  I=33792  OWNER=root MODE=40755
-/dev/da0s4: UNEXPECTED INCONSISTENCY; RUN fsck_ffs MANUALLY.
-";
-/// Where newfs put the first copies of the superblock, by its own list: 192,
-/// 262336, 524480, ...
-const COPIES: [u64; 3] = [192, 262_336, 524_480];
 
 impl Fake {
     fn path(&self, abs: &str) -> PathBuf {
@@ -271,9 +249,7 @@ impl Fake {
         let rw = opts.split(',').any(|o| o == "rw");
         let files = match (*ty, *dev) {
             ("ufs", "/dev/da0s4") => {
-                if probe::probe_all(&MemSource(self.read("da0", START * 512, 131_072))).is_empty()
-                    || (self.broken > 0 && self.no_mount)
-                {
+                if probe::probe_all(&MemSource(self.read("da0", START * 512, 131_072))).is_empty() {
                     return (1, format!("mount: {dev}: Invalid argument"));
                 }
                 if rw && self.dirty {
@@ -377,72 +353,20 @@ impl Fake {
         (0, "da0s4 added\n".into())
     }
 
-    /// Slice 4's length in bytes, by the table.
-    fn slice_len(&self) -> u64 {
-        u64::from(le32(&self.read("da0", 0, 512), 506)) * 512
-    }
-
     fn newfs(&mut self) {
         self.slice4.clear();
         let mut b = SUJ.to_vec();
         b[1312..1316].copy_from_slice(&0x202u32.to_le_bytes());
         b[184..188].copy_from_slice(&(if self.many_inodes { 80128u32 } else { 256 }).to_le_bytes());
-        b[188..192].copy_from_slice(&32768u32.to_le_bytes());
-        let len = self.slice_len();
-        b[1080..1088].copy_from_slice(&(len / 4096).to_le_bytes());
-        b[1024..1032].copy_from_slice(&(len / 524_288).to_le_bytes());
-        // (FS_BAD_MAGIC until it is done, as in 15.1.)
+        // (An unfinished newfs leaves FS_BAD_MAGIC.)
         let mut bad = b.clone();
         bad[1372..1376].copy_from_slice(&0x1996_0408u32.to_le_bytes());
         self.put_superblock(&bad);
-        if self.step() {
-            return;
-        }
-        for n in 0..len >> 27 {
-            self.write("da0", START * 512 + (n << 27) + 98_304, &b);
-        }
         if !self.step() {
             self.put_superblock(&b);
-            (self.dirty, self.broken) = (false, 0);
+            self.dirty = false;
             self.step();
         }
-    }
-
-    fn fsck(&mut self, args: &[&str]) -> (i32, String) {
-        assert!(
-            !self.mounts.iter().any(|m| m.0 == "/dev/da0s4"),
-            "fsck of a mounted file system"
-        );
-        let good = |b: &[u8]| le32(b, 1372) == 0x1954_0119;
-        let whole = good(&self.superblock());
-        let from = match args {
-            ["-p" | "-y", "/dev/da0s4"] | ["-f", "-p", "/dev/da0s4"] => None,
-            ["-y", "-b", at, "/dev/da0s4"] => Some(at.parse::<u64>().unwrap()),
-            _ => panic!("fsck_ffs {args:?}"),
-        };
-        if args[0] != "-y" {
-            if !whole || self.broken > 0 {
-                return (8, GAVE_UP.into());
-            }
-        } else {
-            if let Some(at) = from {
-                let b = self.read("da0", START * 512 + at * 512, 1536);
-                assert!(good(&b), "no superblock at {at}");
-                self.put_superblock(&b);
-            } else if !whole {
-                return (8, GAVE_UP.into());
-            }
-            self.broken = self.broken.saturating_sub(1);
-            for f in std::mem::take(&mut self.loses) {
-                if let Some(b) = self.slice4.remove(&f) {
-                    let n = self.slice4.len();
-                    self.slice4.insert(format!("lost+found/#{n}"), b);
-                }
-            }
-        }
-        self.dirty = false;
-        self.step();
-        (0, "/dev/da0s4: FILE SYSTEM CLEAN; SKIPPING CHECKS\n".into())
     }
 
     fn run(&mut self, prog: &str, args: &[&str]) -> Option<(i32, String)> {
@@ -451,19 +375,6 @@ impl Fake {
         }
         let cmd = format!("{prog} {}", args.join(" "));
         self.calls.push(cmd.clone());
-        if self.swaps_on.as_ref().is_some_and(|c| cmd.starts_with(c)) {
-            self.disks[0].1 = "ANOTHER".into();
-        }
-        if self
-            .scribbles_on
-            .take_if(|c| cmd.starts_with(c.as_str()))
-            .is_some()
-        {
-            self.write("da0", 3, &[0x99]);
-        }
-        if self.hangs.iter().any(|c| cmd.starts_with(c)) {
-            return None;
-        }
         if let Some((_, n, said)) = self.fails.iter().find(|f| cmd.starts_with(&f.0)) {
             return Some((*n, said.clone()));
         }
@@ -508,10 +419,15 @@ impl Fake {
             }
             ("tunefs", _) => self.tunefs(args),
             ("gpart", _) => self.gpart(args),
-            ("fsck_ffs", _) => self.fsck(args),
-            ("df", ["-ki", AT]) => ok(format!(
-                "Filesystem 1024-blocks Used Avail Capacity iused ifree %iused  Mounted on\n/dev/da0s4    29330556  136 26984032     0%       9 57333    0%   {AT}\n"
-            )),
+            ("fsck_ffs", ["-p", "/dev/da0s4"]) => {
+                assert!(
+                    !self.mounts.iter().any(|m| m.0 == "/dev/da0s4"),
+                    "fsck of a mounted file system"
+                );
+                self.dirty = false;
+                self.step();
+                ok("/dev/da0s4: FILE SYSTEM CLEAN; SKIPPING CHECKS\n".into())
+            }
             (
                 "newfs",
                 [
@@ -531,7 +447,7 @@ impl Fake {
             }
             ("dd", ["if=/dev/zero", "of=/dev/da0s4", "bs=1m", "count=1", at]) => {
                 let n: u64 = at.strip_prefix("oseek=").unwrap().parse().unwrap();
-                let len = self.slice_len();
+                let len = u64::from(le32(&self.read("da0", 0, 512), 506)) * 512;
                 assert!((n + 1) << 20 <= len, "dd past the slice");
                 self.write("da0", START * 512 + (n << 20), &vec![0; 1 << 20]);
                 self.step();
@@ -558,10 +474,6 @@ impl Runner for Sim {
     }
     fn run_said(&self, prog: &str, args: &[&str], _: std::time::Duration) -> Option<(i32, String)> {
         self.0.borrow_mut().run(prog, args)
-    }
-    fn stopped(&self) -> Option<i32> {
-        let st = self.0.borrow();
-        st.signal_at.is_some_and(|n| st.steps >= n).then_some(15)
     }
 }
 
@@ -649,28 +561,7 @@ impl Lab {
     }
 
     fn open(&self, wipe: bool) -> Result<Store, Failed> {
-        self.try_open(wipe).map(ready)
-    }
-
-    fn try_open(&self, wipe: bool) -> Result<Opened, Failed> {
         self.look(wipe).unwrap().carry_out(&self.sys(), &mut |_| {})
-    }
-
-    fn needs_repair(&self) -> Repair {
-        match self.try_open(false).unwrap() {
-            Opened::NeedsRepair(r) => {
-                assert!(self.st.borrow().mounts.is_empty());
-                assert_eq!(self.calls("fsck_ffs -y"), 0);
-                r
-            }
-            Opened::Ready(_) => panic!("needs no repair"),
-        }
-    }
-
-    /// Zeroes slice 4's first BYTES from its superblock on.
-    fn lose_superblock(&self, bytes: usize) {
-        let st = self.st.borrow();
-        st.write("da0", START * 512 + 65536, &vec![0; bytes]);
     }
 
     /// `open`, a file saved as the backup would, and `close`.
@@ -739,13 +630,6 @@ impl Lab {
         let mut b = st.superblock();
         b[1312..1316].copy_from_slice(&(0x200 | flags).to_le_bytes());
         st.put_superblock(&b);
-    }
-}
-
-fn ready(o: Opened) -> Store {
-    match o {
-        Opened::Ready(s) => s,
-        Opened::NeedsRepair(r) => panic!("{:#?}", r.says()),
     }
 }
 
@@ -864,15 +748,6 @@ fn a_store_can_be_read_again_from_the_stick() {
 /// The steps of a run on what PREPARE made, by cutting the power at each,
 /// with all three things a cut can leave; CHECK sees each next run's end.
 fn cut_everywhere(prepare: &dyn Fn(&Lab), check: &dyn Fn(&Lab, &str)) -> usize {
-    cut_from(6, prepare, check)
-}
-
-fn cut_everywhere_from(steps: usize, prepare: &dyn Fn(&Lab)) {
-    cut_from(steps, prepare, &|_, _| {});
-}
-
-/// STEPS: the least such a run has.
-fn cut_from(steps: usize, prepare: &dyn Fn(&Lab), check: &dyn Fn(&Lab, &str)) -> usize {
     let mut done = 0;
     for left in [Left::Nothing, Left::Half, Left::All] {
         for at in 1.. {
@@ -883,7 +758,7 @@ fn cut_from(steps: usize, prepare: &dyn Fn(&Lab), check: &dyn Fn(&Lab, &str)) ->
             let r = lab.open(false);
             if !lab.st.borrow().dead {
                 r.unwrap();
-                assert!(at >= steps, "only {at} steps");
+                assert!(at > 5, "only {at} steps");
                 break;
             }
             drop(r);
@@ -900,19 +775,7 @@ fn cut_from(steps: usize, prepare: &dyn Fn(&Lab), check: &dyn Fn(&Lab, &str)) ->
             );
             let store = plan
                 .carry_out(&lab.sys(), &mut |_| {})
-                .map(ready)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-            assert!(
-                !lab.st
-                    .borrow()
-                    .config
-                    .contains_key(&format!("{SAVED_DIR}/{KEEP}")),
-                "{what}"
-            );
-            assert!(
-                json_of(&lab.st.borrow().config["backotter/stick.json"]).is_some(),
-                "{what}"
-            );
             let id = store.stick_id().to_string();
             store.close(&lab.sys()).unwrap();
             assert_eq!(mark_id(&lab.st.borrow().slice4), id, "{what}");
@@ -1039,7 +902,6 @@ fn a_foreign_file_system_is_left_alone_unless_told() {
         assert!(plan.says().iter().any(|l| l.contains("LOST")));
         lab.nothing_written();
         plan.carry_out(&lab.sys(), &mut |_| {})
-            .map(ready)
             .unwrap()
             .close(&lab.sys())
             .unwrap();
@@ -1151,7 +1013,7 @@ fn a_small_stick_is_refused() {
     let r = Lab::new(7).refused(false);
     assert_eq!(r.code, "too_small");
     assert!(
-        r.why.contains("7.0 GiB") && r.why.contains("Use a 16 GB stick or larger"),
+        r.why.contains("7.0 GiB") && r.why.contains("at least 4.0 GiB"),
         "{r:?}"
     );
     assert_eq!(Lab::new(8).look(false).unwrap().slice_bytes(), 4 * GIB);
@@ -1274,7 +1136,10 @@ fn each_failing_command_stops_it_with_its_own_words() {
             "tunefs -n",
             "tunefs: /dev/da0s4: failed to write superblock",
         ),
-        ("mount -t ufs -o rw", "mount: /dev/da0s4: Device busy"),
+        (
+            "fsck_ffs",
+            "/dev/da0s4: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.",
+        ),
     ] {
         let lab = Lab::new(16);
         lab.st.borrow_mut().fails.push((cmd.into(), 8, said.into()));
@@ -1312,8 +1177,7 @@ fn a_stick_that_changes_under_it_gets_no_more_writes() {
             .rev()
             .take_while(|c| !c.starts_with("umount"))
             .count();
-        // (newfs is three steps here, and one command.)
-        assert!(st.steps <= at + 2, "{at}: {} steps, {left}", st.steps);
+        assert!(st.steps <= at + 1, "{at}: {} steps, {left}", st.steps);
     }
 }
 
@@ -1327,9 +1191,6 @@ fn no_write_names_any_disk_but_the_stick() {
         Write::JournalOff,
         Write::SoftUpdatesOff,
         Write::Fsck,
-        Write::FsckAll,
-        Write::Repair(None),
-        Write::Repair(Some(192)),
         Write::Mount,
     ];
     for w in all {
@@ -1371,16 +1232,13 @@ fn real_outputs_are_read() {
         ufs_of(&MemSource(img.clone())),
         Some(Ufs {
             size: 2 * GIB,
-            free_inodes: 262_651,
             soft_updates: true,
             journal: true,
             inodes_ready: false
         })
     );
     // Too large for where it is.
-    assert!(
-        matches!(held(&MemSource(img)), Held::Damaged(d) if d.what.contains("larger stick") && d.copy.is_none())
-    );
+    assert!(matches!(held(&MemSource(img)), Held::Other(w) if w.contains("larger stick")));
 }
 
 #[test]
@@ -1393,413 +1251,4 @@ fn half_a_marker_is_no_file_of_anyones() {
     t.file(&format!("/s/{MARK}"), "{}").file("/s/a", "");
     assert_eq!(tasks::names(&t.p("/s")).unwrap().len(), 2);
     assert!(tasks::marker_of(&t.p("/s")).is_err());
-}
-
-/// The main superblock gone, by one sector or with the first copy too, with
-/// entry 4 and after a new image: never "it holds nothing".
-#[test]
-fn backups_without_their_main_superblock_are_not_formatted() {
-    for (lost, copy) in [(8192, COPIES[0]), (40_000, COPIES[1])] {
-        for reflash in [false, true] {
-            let lab = Lab::new(16);
-            lab.back_up("precious");
-            lab.lose_superblock(lost);
-            if reflash {
-                lab.reflash();
-            }
-            lab.restart(Left::All);
-            let plan = lab.look(false).unwrap();
-            assert!(
-                matches!(plan.state(), State::Damaged(d) if d.copy == Some(copy)),
-                "{:?}",
-                plan.state()
-            );
-            assert_eq!(plan.free_inodes(), None);
-            let says = plan.says().join("\n");
-            assert!(
-                says.contains("damaged") && !says.contains("formatted"),
-                "{says}"
-            );
-            lab.nothing_written();
-            // Not repaired: asked again the next time, even twice.
-            for _ in 0..2 {
-                let r = lab.needs_repair();
-                assert!(r.declined().contains("the deeper repair wasn't done"));
-                assert!(r.says().iter().any(|l| l.contains("fsck_ffs -y")));
-            }
-            assert_eq!(lab.calls("newfs") + lab.calls("dd"), 0);
-            assert_eq!(lab.calls("fsck_ffs"), 0);
-            let done = lab.needs_repair().run(&lab.sys(), &mut |_| {}).unwrap();
-            assert_eq!(lab.calls(&format!("fsck_ffs -y -b {copy} ")), 1);
-            let (store, bad) = done
-                .check(&lab.sys(), |t| Ok(tasks::unreadable(t)))
-                .unwrap();
-            assert_eq!(bad, Vec::<String>::new());
-            let id = store.stick_id().to_string();
-            store.close(&lab.sys()).unwrap();
-            let st = lab.st.borrow();
-            assert_eq!(st.slice4["precious"], b"precious");
-            assert_eq!(mark_id(&st.slice4), id);
-            // The copy brought newfs's soft updates back.
-            assert_eq!(le32(&st.superblock(), 1312) & 0x4a, 0);
-            assert!(!st.config.contains_key(&format!("{SAVED_DIR}/{KEEP}")));
-            drop(st);
-            assert_eq!(lab.look(false).unwrap().state(), &State::Ours);
-        }
-    }
-}
-
-#[test]
-fn only_the_flag_wipes_damaged_backups_and_says_so() {
-    let lab = Lab::new(16);
-    lab.back_up("precious");
-    lab.lose_superblock(8192);
-    lab.restart(Left::All);
-    let plan = lab.look(true).unwrap();
-    let says = plan.says().join("\n");
-    assert!(
-        says.contains("WARNING") && says.contains("BackOtter backups, damaged"),
-        "{says}"
-    );
-    assert!(says.contains("LOST") && !says.contains("nothing to wipe"));
-    lab.open(true).unwrap().close(&lab.sys()).unwrap();
-    assert!(!lab.st.borrow().slice4.contains_key("precious"));
-    // Stopped before newfs, they are damaged backups still.
-    let lab = Lab::new(16);
-    lab.back_up("precious");
-    lab.lose_superblock(8192);
-    lab.restart(Left::All);
-    lab.st.borrow_mut().cut_at = Some(1);
-    assert!(lab.open(true).is_err());
-    lab.restart(Left::All);
-    assert_eq!(lab.look(false).unwrap().state().name(), "damaged");
-}
-
-/// Backups with another signature beside theirs, or larger than their place,
-/// are `BackOtter`'s and damaged, not something foreign.
-#[test]
-fn damaged_backups_without_a_known_repair_are_refused_by_name() {
-    let lab = Lab::new(16);
-    lab.back_up("a");
-    let fat = fat16(CONFIG.1 as u16, 1, "PHOTOS", &[]);
-    lab.st.borrow().write("da0", START * 512, &fat[..512]);
-    lab.restart(Left::All);
-    let r = lab.refused(false);
-    assert_eq!(r.code, "damaged");
-    assert!(
-        r.why.contains("BackOtter backups") && r.why.contains("PHOTOS"),
-        "{r:?}"
-    );
-    for copy in [false, true] {
-        let lab = Lab::new(16);
-        lab.back_up("a");
-        let st = lab.st.borrow();
-        for at in COPIES.into_iter().chain([128]) {
-            let mut b = st.superblock();
-            b[1080..1088].copy_from_slice(&(1u64 << 40).to_le_bytes());
-            st.write("da0", (START + at) * 512, &b);
-        }
-        for n in 3..96 {
-            st.write("da0", START * 512 + (n << 27) + 98_304, &[0; 1536]);
-        }
-        drop(st);
-        if copy {
-            lab.lose_superblock(8192);
-        }
-        lab.restart(Left::All);
-        let r = lab.refused(false);
-        assert_eq!(r.code, "damaged");
-        assert!(r.why.contains("larger stick's"), "{r:?}");
-    }
-}
-
-#[test]
-fn when_the_quick_repair_gives_up_the_deeper_one_waits_for_a_yes() {
-    for (no_mount, rounds) in [(false, 1), (true, 1), (false, 2)] {
-        let lab = Lab::new(16);
-        let id = lab.back_up("precious");
-        lab.back_up("spoilt");
-        lab.restart(Left::All);
-        {
-            let mut st = lab.st.borrow_mut();
-            (st.broken, st.no_mount) = (rounds, no_mount);
-            st.loses = vec!["spoilt".into()];
-        }
-        let before = lab.st.borrow().slice4.clone();
-        let r = lab.needs_repair();
-        assert!(r.says().iter().any(|l| l.contains("RUN fsck_ffs MANUALLY")));
-        drop(r);
-        assert_eq!(lab.st.borrow().slice4, before);
-        let done = lab.needs_repair().run(&lab.sys(), &mut |_| {}).unwrap();
-        assert_eq!(lab.calls("fsck_ffs -y"), rounds as usize);
-        assert_eq!(done.lost_found(), 1);
-        assert!(done.says().iter().any(|l| l.contains("lost+found")));
-        assert!(!done.output().is_empty());
-        // The check sees the older backups, mounted, before anyone gets the
-        // store.
-        let (store, bad) = done
-            .check(&lab.sys(), |top| {
-                assert!(top.join("precious").is_file());
-                Ok(vec!["spoilt".into()])
-            })
-            .unwrap();
-        assert_eq!(bad, ["spoilt"]);
-        assert_eq!(store.stick_id(), id);
-        store.close(&lab.sys()).unwrap();
-        assert_eq!(lab.calls("newfs"), 0);
-    }
-}
-
-#[test]
-fn a_repair_that_does_not_help_or_cannot_be_checked_gives_no_store() {
-    let broken = |n| {
-        let lab = Lab::new(16);
-        lab.back_up("precious");
-        lab.restart(Left::All);
-        lab.st.borrow_mut().broken = n;
-        lab
-    };
-    let lab = broken(9);
-    let e = lab.needs_repair().run(&lab.sys(), &mut |_| {}).unwrap_err();
-    assert!(e.why.contains("still damaged"), "{e:?}");
-    assert_eq!(lab.calls("fsck_ffs -y"), 3);
-    // The marker lost: no longer provably ours.
-    let lab = broken(1);
-    lab.st.borrow_mut().loses = vec![MARK.into()];
-    let e = lab.needs_repair().run(&lab.sys(), &mut |_| {}).unwrap_err();
-    assert!(e.why.contains("lost+found"), "{e:?}");
-    assert!(lab.st.borrow().mounts.is_empty());
-    // The caller's check fails.
-    let lab = broken(1);
-    let e = lab
-        .needs_repair()
-        .run(&lab.sys(), &mut |_| {})
-        .unwrap()
-        .check(&lab.sys(), |_| Err("no password".into()))
-        .unwrap_err();
-    assert!(e.why.contains("no password"), "{e:?}");
-    assert!(lab.st.borrow().mounts.is_empty());
-}
-
-#[test]
-fn another_disk_with_the_sticks_name_is_not_repaired() {
-    let lab = Lab::new(16);
-    lab.back_up("a");
-    lab.restart(Left::All);
-    lab.st.borrow_mut().broken = 1;
-    let r = lab.needs_repair();
-    lab.st.borrow_mut().disks[0].1 = "ANOTHER".into();
-    let e = r.run(&lab.sys(), &mut |_| {}).unwrap_err();
-    assert!(e.why.contains("the stick changed"), "{e:?}");
-    assert_eq!(lab.calls("fsck_ffs -y"), 0);
-}
-
-/// Only fsck's own verdict on this stick is damage.
-#[test]
-fn a_swapped_or_silent_stick_is_not_called_damaged() {
-    for (hangs, says) in [(true, "gave no answer"), (false, "the stick changed")] {
-        let lab = Lab::new(16);
-        lab.back_up("a");
-        lab.restart(Left::All);
-        {
-            let mut st = lab.st.borrow_mut();
-            if hangs {
-                st.hangs.push("fsck_ffs".into());
-            } else {
-                st.broken = 1;
-                st.swaps_on = Some("fsck_ffs".into());
-            }
-        }
-        let e = lab.try_open(false).unwrap_err();
-        assert!(e.why.contains(says), "{e:?}");
-        for no in ["damage", "da0", "Nothing was backed up", "fsck_ffs -"] {
-            assert!(!e.why.contains(no), "{no}: {e:?}");
-        }
-    }
-    // One that can't be read isn't offered a repair.
-    let lab = Lab::new(16);
-    lab.back_up("a");
-    lab.restart(Left::All);
-    lab.st
-        .borrow_mut()
-        .fails
-        .push(("fsck_ffs".into(), 8, "CANNOT READ BLK: 1234".into()));
-    let e = lab.try_open(false).unwrap_err();
-    assert!(e.why.contains("may be failing"), "{e:?}");
-    // After a backup, nothing says that none was made.
-    let lab = Lab::new(16);
-    let store = lab.open(false).unwrap();
-    lab.st.borrow_mut().broken = 1;
-    let e = store.reopen(&lab.sys()).unwrap_err();
-    assert!(
-        e.why.contains("Don't rely") && !e.why.contains("No"),
-        "{e:?}"
-    );
-}
-
-#[test]
-fn the_table_of_a_swapped_stick_is_not_put_back() {
-    // Swapped while gpart ran, and its first sector isn't as it should be.
-    let lab = Lab::new(16);
-    lab.st.borrow_mut().spoils = Some(3);
-    lab.st.borrow_mut().swaps_on = Some("gpart add".into());
-    let e = lab.open(false).unwrap_err();
-    assert!(e.why.contains("couldn't be looked at again"), "{e:?}");
-    assert_eq!((lab.calls("gpart add"), lab.calls("gpart delete")), (1, 0));
-    // Swapped before gpart ran: that stick's sector 0 is its own.
-    let lab = Lab::new(16);
-    lab.st.borrow_mut().swaps_on = Some("umount".into());
-    let s = lab.sector0();
-    lab.look(false).unwrap();
-    let e = lab.open(false).unwrap_err();
-    assert!(e.why.contains("the stick changed"), "{e:?}");
-    assert_eq!((lab.calls("gpart add"), lab.calls("gpart delete")), (0, 0));
-    assert_eq!(lab.sector0(), s);
-    // The same stick, whose table somebody else changed before gpart ran.
-    let lab = Lab::new(16);
-    lab.st.borrow_mut().scribbles_on = Some("umount".into());
-    let e = lab.open(false).unwrap_err();
-    assert!(e.why.contains("the stick changed"), "{e:?}");
-    assert_eq!((lab.calls("gpart add"), lab.calls("gpart delete")), (0, 0));
-}
-
-/// Formatting an empty `BKOBACKUP` again, stopped anywhere, doesn't leave
-/// what looks like damaged backups.
-#[test]
-fn an_empty_partition_4_can_be_stopped_while_it_is_formatted_again() {
-    cut_everywhere_from(5, &|lab| {
-        lab.back_up("a");
-        lab.st.borrow_mut().slice4.clear();
-        lab.restart(Left::All);
-        assert_eq!(lab.look(false).unwrap().state(), &State::Stopped);
-    });
-}
-
-#[test]
-fn a_stick_json_that_is_missing_is_written_again() {
-    // A cut between FAT's two halves of the rename, in a stick in use.
-    let cut = |lab: &Lab, file: Option<&[u8]>| {
-        lab.restart(Left::All);
-        let mut c = lab.st.borrow().config.clone();
-        let json = c.remove("backotter/stick.json").unwrap();
-        c.insert("backotter/stick.json.new".into(), json);
-        if let Some(f) = file {
-            c.insert("backotter/stick.json".into(), f.to_vec());
-        }
-        lab.st.borrow_mut().set_config(c);
-    };
-    for half in [None, Some(&b"{\"form"[..])] {
-        let lab = Lab::new(16);
-        let id = lab.back_up("a");
-        cut(&lab, half);
-        assert_eq!(lab.back_up("b"), id);
-        let st = lab.st.borrow();
-        let json = json_of(&st.config["backotter/stick.json"]).unwrap();
-        assert_eq!(json.get_str("stick_id"), Some(id.as_str()));
-        assert!(!st.config.contains_key("backotter/stick.json.new"));
-    }
-    // When that fails, the good one is as it was.
-    let lab = Lab::new(16);
-    cut(&lab, None);
-    let mut c = lab.st.borrow().config.clone();
-    c.insert("backotter/stick.json/in-the-way".into(), b"x".to_vec());
-    lab.st.borrow_mut().set_config(c.clone());
-    let e = lab.open(false).unwrap_err();
-    assert!(e.why.contains("stick.json can't be written"), "{e:?}");
-    let new = "backotter/stick.json.new";
-    assert_eq!(lab.st.borrow().config[new], c[new]);
-    // And a cut at any write of that leaves a good one.
-    cut_everywhere_from(1, &|lab| {
-        lab.back_up("a");
-        cut(lab, None);
-    });
-}
-
-#[test]
-fn the_note_about_older_backups_goes_when_they_are_taken_over() {
-    let lab = Lab::new(16);
-    let id = lab.back_up("a");
-    // Stopped after the marker was written and before the note went.
-    let note = format!("{{\"format\": \"{KEEP_FORMAT}\", \"schema\": 1, \"stick_id\": \"{id}\"}}");
-    let mut c = lab.st.borrow().config.clone();
-    c.insert(format!("{SAVED_DIR}/{KEEP}"), note.into_bytes());
-    lab.st.borrow_mut().set_config(c);
-    lab.restart(Left::All);
-    assert_eq!(lab.look(false).unwrap().state(), &State::Ours);
-    lab.back_up("b");
-    let st = lab.st.borrow();
-    assert!(!st.config.keys().any(|k| k.ends_with(KEEP)));
-    assert!(st.slice4.contains_key("a"));
-}
-
-#[test]
-fn a_stop_signal_at_any_write_closes_everything_and_the_next_run_goes_on() {
-    for at in 1.. {
-        let lab = Lab::new(9);
-        lab.st.borrow_mut().signal_at = Some(at);
-        let sys = lab.sys();
-        let (r, sig, closed) = guarded(&sys, || lab.try_open(false));
-        closed.unwrap();
-        assert!(lab.st.borrow().mounts.is_empty(), "{at}");
-        if sig.is_none() {
-            r.unwrap();
-            assert!(at > 8, "{at}");
-            break;
-        }
-        assert_eq!(sig, Some(15));
-        if let Err(e) = r {
-            assert!(e.why.contains("SIGTERM"), "{at}: {e:?}");
-        }
-        lab.st.borrow_mut().signal_at = None;
-        lab.back_up("a");
-    }
-    // What F left open is closed.
-    let lab = Lab::new(16);
-    let (store, sig, closed) = guarded(&lab.sys(), || lab.open(false).unwrap());
-    assert_eq!((sig, closed), (None, Ok(())));
-    assert_eq!(store.at(), AT);
-    assert!(lab.st.borrow().mounts.is_empty());
-}
-
-#[test]
-fn the_room_for_more_files_is_counted() {
-    let lab = Lab::new(16);
-    // 12 GiB, one inode for 512 KiB.
-    assert_eq!(lab.look(false).unwrap().free_inodes(), Some(24_576));
-    let store = lab.open(false).unwrap();
-    assert_eq!(
-        store.free(&lab.sys()),
-        Some(Free {
-            bytes: 26_984_032 * 1024,
-            inodes: 57_333
-        })
-    );
-    store.close(&lab.sys()).unwrap();
-    let st = lab.st.borrow();
-    let mut b = st.superblock();
-    b[1024..1032].copy_from_slice(&7u64.to_le_bytes());
-    st.put_superblock(&b);
-    drop(st);
-    let plan = lab.look(false).unwrap();
-    assert_eq!(plan.free_inodes(), Some(7));
-    let doc = plan.document().build();
-    assert_eq!(
-        doc.at(&["slice", "free_inodes"]).and_then(Value::as_u64),
-        Some(7)
-    );
-}
-
-/// A child of `run_said` doesn't get the terminal's Ctrl-C.
-#[test]
-fn a_command_that_writes_has_its_own_process_group() {
-    let r = crate::sys::RealRunner {
-        timeout: std::time::Duration::from_secs(30),
-    };
-    let line = "ps -o pgid= -p $$; echo $$";
-    let (n, said) = r
-        .run_said("sh", &["-c", line], std::time::Duration::from_secs(30))
-        .unwrap();
-    let w: Vec<&str> = said.split_whitespace().collect();
-    assert_eq!((n, w.len()), (0, 2), "{said}");
-    assert_eq!(w[0], w[1]);
 }

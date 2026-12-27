@@ -9,8 +9,13 @@ recorded: no dump of the source, no state of it, no list of what changed meanwhi
 there is goes the same way as there:
 
   files        judge.py's own rules, with fsmeta.py's record of the source.  Without the list
-               they excuse less, not more.  When the backup began says Mondo's log.  Which file
-               system a path was on, and which file was swap, says the accepted layout
+               (stick.sh's --changed) they excuse less, not more.  When the backup began says
+               Mondo's log.  Which file system a path was on, and which file was swap, says
+               the accepted layout
+  btrfs        judge.py's `volumes`, `subvolume_rows`, `compression` and `beneath`, with what
+               volumes.py read of the source (stick.sh's --volumes) in place of a dump: the
+               subvolumes with their numbers, read-only flags and snapshots, the default one,
+               the files in all of them, what is compressed, what lies below the mount points
   unpack       judge.py's rules for each line of its report
   disks        the restored machine must have what the layout says (judge.py's `held` and
                `entries`), and, if there is a truth.txt, what the tools said on the source:
@@ -20,11 +25,12 @@ there is goes the same way as there:
                enforcing if the source had labels, Secure Boot on.  A file that the package
                manager finds changed must be as the source's record has it
 
-Not made for btrfs: volumes.py's record of the source would be needed.
+A btrfs without volumes.py's record of the source is HARNESS: a lost subvolume wouldn't show.
 
 A row is HARNESS, COMPARE, "not checked" (there is no record to hold it against, said
-rather than passed over: stick.sh's last line has it too), "guess" (an open point of the page), or one of judge.py's.  `judge` ends
-with 0, with 4 for COMPARE and with 5 for HARNESS.
+rather than passed over: stick.sh's last line has it too), "guessed wrong" (an open point of
+the page names what a subvolume became), "guess" (an open point of which no more is known), or
+one of judge.py's, whose SILENT is COMPARE here.  `judge` ends with 0, with 4 for COMPARE and with 5 for HARNESS.
 """
 import collections
 import datetime
@@ -35,7 +41,7 @@ import os
 import re
 import sys
 
-ORDER = ["HARNESS", "COMPARE", "not checked", "guess", "as Mondo read it", "test set-up", "named", "same"]
+ORDER = ["HARNESS", "COMPARE", "not checked", "guessed wrong", "guess", "as Mondo read it", "test set-up", "named", "same"]
 
 
 def module(path):
@@ -52,11 +58,14 @@ def text_of(path):
         return ""
 
 
+def mondo_log(d):
+    log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
+    return gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
+
+
 def began(d):
     """The second in which the backup began, by the line with a time zone in Mondo's log."""
-    log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
-    log = gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
-    m = re.search(rb"^Start date : (\w+ \w+ +\d+ \d+:\d+:\d+(?: [AP]M)?) UTC (\d{4})$", log, re.M)
+    m = re.search(rb"^Start date : (\w+ \w+ +\d+ \d+:\d+:\d+(?: [AP]M)?) UTC (\d{4})$", mondo_log(d), re.M)
     if not m:
         sys.exit("HARNESS\tMondo's log doesn't say in UTC when it began")
     when, year = m[1].decode(), m[2].decode()
@@ -66,8 +75,9 @@ def began(d):
 
 def disks_said(text, states):
     """What truth.txt's tools say of the first disk and the volumes: (WHAT, WHICH FACT) -> value.
-    STATES are the ext4 features that only say that it is mounted."""
-    out, kind, block = {}, None, {}
+    STATES are the ext4 features that only say that it is mounted.  Of what facts.sh has below its
+    "== COMMAND" lines only tune2fs counts, and not of another disk, such as the backup's."""
+    out, kind, block, skip = {}, None, {}, False
 
     def put(what, fact, value):
         out[what, fact] = f"{out[what, fact]} | {value}" if (what, fact) in out else value
@@ -94,7 +104,11 @@ def disks_said(text, states):
             for k in block.keys() - {"part", "of"}:
                 put(f"xfs {block['of']}", k, block[k])
         kind = None
-        if line.startswith("Filesystem volume name:"):
+        if line.startswith("== "):
+            skip = not re.match(r"== tune2fs -l /dev/(vda|mapper/)", line)
+        elif skip:
+            pass
+        elif line.startswith("Filesystem volume name:"):
             kind, block = "ext4", {"Filesystem volume name": words.partition(": ")[2]}
         elif m := re.match(r"  (PV|LV) +VG ", line):
             kind = m[1]
@@ -113,6 +127,9 @@ def disks_said(text, states):
                         put(m[1], k, v.lower() if k == "uuid" else v)
             else:
                 facts = re.findall(r'(\w+)="([^"]*)"', m[2])
+                if dict(facts).get("TYPE") == "btrfs" and len(re.findall(rf'(?m)^/dev/.* UUID="{re.escape(dict(facts).get("UUID", ""))}"', text)) == 1:
+                    put(m[1], "UUID_SUB", dict(facts).get("UUID_SUB"))
+                    facts = [x for x in facts if x[0] != "UUID_SUB"]
                 if "TYPE" in dict(facts):
                     put(m[1], "content", " ".join(f"{k}={v}" for k, v in sorted(facts) if k not in ("PARTUUID", "PARTLABEL")))
     return out
@@ -130,6 +147,8 @@ def allowed(what, fact, was, now, noted):
         return "a new GUID of a GPT partition [note:not_recorded]"
     if fact == "name" and now is None and noted:
         return "the name of a GPT partition [note:not_recorded]"
+    if fact == "UUID_SUB" and was and now:
+        return "the UUID that a btrfs gives its only device, beside its own [judge.rs, NEVER: new, and nothing goes by it]"
     if (what, fact) == ("the disk", "first-lba") and was and now:
         return "fdisk doesn't print it, and no partition is before 2048 [judge.rs, GAPS]"
     if what.startswith("ext4 ") and fact in USED:
@@ -137,8 +156,50 @@ def allowed(what, fact, was, now, noted):
     return None
 
 
+def as_dump(volumes, layout, log):
+    """What judge.py's `volumes` reads of a machine's dump, out of what volumes.py read of its
+    disks.  Of the names that Mondo's records have for a subvolume, which are never excused as
+    ones that no record names, the mounts are here too: those of fstab, as volumes.py found them,
+    and those in the table in Mondo's LOG."""
+    trees = [{"uuid": fs["uuid"], "default_subvolume": {"id": fs["subvolumes"][fs["default"]]["id"] if fs["default"] else 5},
+              "subvolumes": [{"path": p, "id": x["id"], "readonly": x["readonly"], "parent_uuid": x["snapshot_of"]} for p, x in fs["subvolumes"].items()]}
+             for fs in volumes["btrfs"].values()]
+    roots = {m["subvolume"] for m in volumes["mounts"].values() if m["type"] == "btrfs"}
+    roots |= {os.fsdecode(x) for x in re.findall(rb"^\S+ on /.* type btrfs \((?:.*,)?subvol=/([^,)\n]*)", log, re.M)}
+    return {"storage": {"disks": [], "btrfs": trees, "mounts": [{"fstype": "btrfs", "root": x} for x in sorted(roots)], "fstab": layout["storage"].get("fstab")},
+            "boot": {"cmdline": layout["boot"].get("cmdline")}}
+
+
+def subvolumes(d, j, f, layout, dst, out):
+    """The subvolumes of each btrfs, by judge.py's rules.  DST is the restored machine's dump, or
+    None.  Takes them out of the LAYOUT and DST, as judge.py does, and returns the numbers of the
+    open points that a row here is about."""
+    was, now = f.volumes
+    ids = [{x["uuid"] for x in v} for v in (layout["storage"].get("btrfs") or [], *((v or {"btrfs": {}})["btrfs"].values() for v in f.volumes))]
+    if not was:
+        if any(ids) or (dst or {"storage": {}})["storage"].get("btrfs"):
+            out.append(("HARNESS", "machine", 1, "it has a btrfs, and there is no record by volumes.py of the source's: what became of its subvolumes, "
+                        "its default one and what was compressed can't be judged", ""))
+        return set()
+    if not now:
+        out.append(("HARNESS", "machine", 1, "no record by volumes.py of what was restored", ""))
+        return set()
+    if ids[0] - ids[1]:
+        out.append(("HARNESS", "machine", 1, "volumes.py's record of the source hasn't the layout's btrfs: it is another machine's", ", ".join(sorted(ids[0] - ids[1]))))
+    for some, why in (ids[1] - ids[0], "a btrfs of the source that the layout hasn't"), (ids[0] ^ ids[2], "a btrfs that only the layout has, or only the restored machine"):
+        if some:
+            out.append(("COMPARE", "machine", len(some), why, ", ".join(sorted(some))))
+    log, rows = mondo_log(d), []
+    both = as_dump(was, layout, log), dst or as_dump(now, layout, b"")
+    wrong, _ = j.subvolume_rows(j.volumes(layout, both, f), layout, both, f, set(), rows)
+    out += [("COMPARE" if x[0] == "SILENT" else x[0], *x[1:]) for x in rows]
+    return wrong
+
+
 def machine(d, j, f, layout, uefi, out):
+    """Returns what `subvolumes` does."""
     dst, own = j.same_place(json.load(open(f"{d}/dst-dump.json")), ())
+    told = subvolumes(d, j, f, layout, dst, out)
     if own:
         out.append(("test set-up", "machine", len(own), "entries of the virtual firmware's own", "; ".join(own)))
     if "package_db" in layout["boot"] and "package_db" not in dst["boot"]:
@@ -166,6 +227,7 @@ def machine(d, j, f, layout, uefi, out):
             out.append(("named" if why else "COMPARE", "machine", len(some), why or "the source's truth.txt says something else", "; ".join(some)))
         out.append(("same", "machine", sum(now.get(k) == v for k, v in was.items()), "facts of truth.txt: partitions, file systems, volumes, firmware entries", ""))
     system(d, j, f, layout, uefi, out)
+    return told
 
 
 def system(d, j, f, layout, uefi, out):
@@ -212,8 +274,28 @@ def system(d, j, f, layout, uefi, out):
             out.append((word, "the running system", len(some), why, "; ".join(some[:12])))
 
 
+def judged(d, j, f, uefi):
+    """All rows, the worst first.  F is judge.py's Files of D."""
+    out, layout = [], json.load(open(f"{d}/layout.json"))
+    points = json.load(open(f"{d}/layout.json"))["mondo"]["open"]
+    f.earlier = True            # whether the backup's disk had a label isn't known
+    f.unshown()
+    j.unpacked(d, f, layout, out)
+    if os.path.exists(f"{d}/dst-dump.json"):
+        told = machine(d, j, f, layout, uefi, out)
+    else:
+        out.append(("not checked", "machine", 1, "no key to log in with: it started up to its login prompt, and no more is known", ""))
+        told = subvolumes(d, j, f, layout, None, out)
+        f.stub = None       # it goes by the dump.  Without it only a grub.cfg's old bytes are right
+    j.files(d, f, out)
+    for i, o in enumerate(points):
+        if i not in told:
+            out.append(("guess", "layout", len(o["paths"]), f"open point {o['code']}", " ".join(o["what"].split())))
+    return sorted(out, key=lambda r: ORDER.index(r[0]))
+
+
 def judge(d, testvm, uefi):
-    j, out = module(f"{testvm}/mondo/judge.py"), []
+    j = module(f"{testvm}/mondo/judge.py")
     layout = json.load(open(f"{d}/layout.json"))
     dump = f"{d}/src-dump.json"
     if os.path.exists(dump) and "made" not in json.load(open(dump)):
@@ -225,19 +307,8 @@ def judge(d, testvm, uefi):
     with open(dump, "w") as h:
         json.dump({"made": "by stick-judge.py from the accepted layout: the source was never dumped",
                    "storage": {"mounts": layout["storage"]["mounts"], "swaps": layout["storage"].get("swaps") or []}}, h)
-    f = j.Files(d, testvm)
-    f.earlier = True            # whether the backup's disk had a label isn't known
-    f.unshown()
-    j.unpacked(d, f, layout, out)
-    if os.path.exists(f"{d}/dst-dump.json"):
-        machine(d, j, f, layout, uefi == "1", out)
-    else:
-        out.append(("not checked", "machine", 1, "no key to log in with: it started up to its login prompt, and no more is known", ""))
-        f.stub = None       # it goes by the dump.  Without it only a grub.cfg's old bytes are right
-    j.files(d, f, out)
-    for o in (json.load(open(f"{d}/layout.json"))["mondo"]["open"]):
-        out.append(("guess", "layout", len(o["paths"]), f"open point {o['code']}", " ".join(o["what"].split())))
-    for word, what, n, why, show in sorted(out, key=lambda r: ORDER.index(r[0])):
+    out = judged(d, j, j.Files(d, testvm), uefi == "1")
+    for word, what, n, why, show in out:
         print("\t".join(x.replace("\t", " ").replace("\n", " ") for x in (word, what, str(n), why, show)).encode("utf-8", "backslashreplace").decode())
     words = {r[0] for r in out}
     return 5 if "HARNESS" in words else 4 if "COMPARE" in words else 0
@@ -303,7 +374,7 @@ def report(d, name, word, stage, error, host):
     if rows:
         print("\nThe comparison (comparison.txt has all of it):")
         for x in rows:
-            print(f"  {x[0]}: {x[1]}, {x[2]}: {x[3]}" + (f"\n      {x[4][:600]}" if x[0] in ORDER[:4] and x[4] else ""))
+            print(f"  {x[0]}: {x[1]}, {x[2]}: {x[3]}" + (f"\n      {x[4][:600]}" if x[0] in ORDER[:5] and x[4] else ""))
     return 0
 
 

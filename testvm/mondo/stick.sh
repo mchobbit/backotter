@@ -20,6 +20,10 @@
 #   --memory MIB    of the machine with the image (4096)
 #   --port N        for SSH (3895)
 #   --src FILE      fsmeta.py's record of the source's files, .json or .json.gz
+#   --volumes FILE  volumes.py's record of the source, .json.gz: needed for a btrfs.  A layout
+#                   with one is HARNESS without it, before a disk is written
+#   --changed FILE  the paths that changed on the source since the backup began, NUL after
+#                   each (cell.sh's src-changed).  Without it the files are judged more strictly
 #   --truth FILE    what blkid, sfdisk and the like said on the source
 #   --key FILE      the key that logs in on the source.  Without one the restored system
 #                   is judged by its console alone, up to its login prompt, and FILE of
@@ -44,7 +48,7 @@ set -u
 usage() { sed -n '2,/^# shellcheck/s/^# \{0,1\}//p' "$0" | grep -v '^shellcheck' >&2; exit 2; }
 N=${1:-}; [[ $N =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage; shift
 HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0")/.." && pwd) W=$HOME/backotter-work
-img="" iso="" bin="" out="" src="" truth="" gkey="" fw=() boot=stick size=16 mem=4096 packs=() ownholt="" resc=/bkoscratch/holttest1d/rescuer
+img="" iso="" bin="" out="" src="" volumes="" changed="" truth="" gkey="" fw=() boot=stick size=16 mem=4096 packs=() ownholt="" resc=/bkoscratch/holttest1d/rescuer
 export SSH_PORT=3895 LC_ALL=C.UTF-8
 while (($#)); do
     case $1 in
@@ -56,7 +60,7 @@ while (($#)); do
     case $1 in
     --image) img=$2 ;; --iso) iso=$2 ;; --bin) bin=$2 ;; --out) out=$2 ;; --pack) packs+=("$2") ;;
     --size) size=$2 ;; --memory) mem=$2 ;; --port) SSH_PORT=$2 ;;
-    --src) src=$2 ;; --truth) truth=$2 ;; --key) gkey=$2 ;; --rescuer) resc=$2 ;;
+    --src) src=$2 ;; --volumes) volumes=$2 ;; --changed) changed=$2 ;; --truth) truth=$2 ;; --key) gkey=$2 ;; --rescuer) resc=$2 ;;
     *) usage ;;
     esac
     shift 2
@@ -67,7 +71,8 @@ bad() { echo "stick.sh: $*" >&2; exit 2; }
 [[ -n $out && -f $img && -d $iso && -n $src ]] || bad "--image, --iso, --src and --out are needed"
 compgen -G "$iso/*.iso" > /dev/null || bad "no ISO file in $iso"
 [[ $size =~ ^[0-9]+$ && $mem =~ ^[0-9]+$ && $SSH_PORT =~ ^[0-9]+$ ]] || bad "--size, --memory and --port are numbers"
-for f in "$src" "$truth" "$gkey" "${packs[@]}"; do [[ -z $f || -f $f ]] || bad "no file $f"; done
+for f in "$src" "$volumes" "$changed" "$truth" "$gkey" "${packs[@]}"; do [[ -z $f || -f $f ]] || bad "no file $f"; done
+[[ -z $volumes ]] || gzip -t < "$volumes" || bad "$volumes isn't volumes.py's .json.gz"
 if [[ ${IMAGE_ONLY:-} == 1 ]]; then
     [[ -z $bin && ${#packs[@]} == 0 && -z $ownholt ]] || bad "IMAGE_ONLY=1 goes with no --bin, --pack or --image-holt"
 else
@@ -262,6 +267,8 @@ TMO=900 r layout; rc=$?; fetch
 ((rc == 0)) || fail REFUSED "$(cat "$O"/restore/layout.{err,out} | grep -a . | head -n 1 | cut -c1-300)"
 TMO=900 r accept || { fetch; fail LAYOUT "$(step_error)"; }
 on 'cat /root/cell/layout.json' > "$O/layout.json" || fail HARNESS "copying the layout"
+trees=$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["storage"].get("btrfs") or []))' "$O/layout.json") || fail HARNESS "reading the layout"
+[[ $trees == 0 || -n $volumes ]] || fail HARNESS "the layout has a btrfs: without --volumes nothing would tell what became of its subvolumes"
 stage=ROOM; TMO=5400 r room || { fetch; fail ROOM "$(step_error)"; }
 inner disks before-load >> "$O/writes.tsv"
 stage=LOAD
@@ -316,6 +323,8 @@ down
 # All differences, each with the reason that is allowed for it, or none.
 stage=COMPARE
 [[ -z $truth ]] || cp "$truth" "$O/src-truth.txt"
+[[ -z $volumes ]] || cp "$volumes" "$O/src-volumes.json.gz"
+[[ -z $changed ]] || cp "$changed" "$O/src-changed"
 if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; else gzip -1c "$src" > "$O/src-meta.json.gz"; fi
 python3 -I -B "$HERE/stick-judge.py" judge "$O" "$T" "${#fw[@]}" > "$O/comparison.txt" 2>&1; rc=$?
 case $rc in 0) ;; 4) why=COMPARE ;; *) why=HARNESS ;; esac

@@ -1268,46 +1268,12 @@ def package_db(f, src):
     return name if any(p in f.a for p in places) else None
 
 
-def dumps(d, testvm, f, out):
-    layout = json.load(open(f"{d}/layout.json"))
-    if layout["storage"].get("swaps"):
-        layout["storage"]["swaps"] = on_disk(layout["storage"]["swaps"])
-    left_out = {n["text"].split(":")[0]: n["text"] for n in layout["mondo"]["notes"] if n["code"] == "disk_left_out"}
-    both = []
-    for w, whose in ("src", "the source"), ("dst", "the restored system"):
-        dump, theirs = same_place(json.load(open(f"{d}/{w}-dump.json")), left_out if w == "src" else ())
-        both.append(dump)
-        if theirs:
-            out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
-    src, dst = both
-    if "package_db" in layout["boot"] and not any("package_db" in v["boot"] for v in both):
-        # (With a dump that has it, `held` finds another one, or one that is lost.)
-        has, want = layout["boot"].pop("package_db"), package_db(f, src)
-        if has == want is not None and "packages" not in layout["boot"]:
-            out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]", f"boot.package_db: {has}"))
-        else:
-            out.append(("SILENT", "machine", 1, "whose list of packages it has isn't what the source's own files say, or there is a list, and the dumps don't say whose",
-                        f"boot.package_db: {json.dumps(has)} and not {json.dumps(want) if want else 'there'}" + (", beside a list of packages" if "packages" in layout["boot"] else "")))
+def subvolume_rows(found, layout, both, f, answered, out):
+    """The rows of what `volumes` FOUND, and of GRUB's own block in each btrfs.  ANSWERED are the
+    open points that name all that was mounted by hand.  Returns the numbers of the open points
+    that were wrong, and of those that can't be judged."""
+    subs_off, differ, odd, alike = found
     points, wrong, unjudged = layout["mondo"]["open"], set(), set()
-    answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
-    subs_off, differ, odd, alike = volumes(layout, both, f)
-    if f.by_hand:
-        # `load` can mount it for the restore, so that its files go where they were; the
-        # restored system doesn't, as its fstab hasn't got it.
-        there = lambda m: m.get("target") or m.get("path")
-        bad = sorted({f"{there(m)}: {(m.get('root') or m.get('subvol') or 'nothing').strip('/')} and not {f.by_hand[there(m)]}"
-                      for k in ("mounts", "backup_sources") for m in layout["storage"].get(k) or []
-                      if there(m) in f.by_hand and (m.get("root") or m.get("subvol") or "").strip("/") != f.by_hand[there(m)]})
-        if bad:
-            out.append(("SILENT", "machine", len(bad), "the layout mounts another subvolume for the restore than was mounted by hand", "; ".join(bad)))
-        for _, p in places(src["storage"]):
-            if p.get("mounted_at"):
-                p["mounted_at"] = [x for x in p["mounted_at"] if x not in f.by_hand]
-        for v in src, layout:
-            for k in "mounts", "backup_sources":
-                if v["storage"].get(k):
-                    v["storage"][k] = [m for m in v["storage"][k] if there(m) not in f.by_hand]
-        out.append((SETUP, "machine", len(f.by_hand), "mounted by hand on the source during the backup, and not by its fstab", ", ".join(f.by_hand)))
     if odd:
         out.append((HARNESS, "machine", len(odd), "the dump and what volumes.py read of the disks don't have the same subvolumes", "; ".join(odd)))
     if subs_off:
@@ -1340,6 +1306,50 @@ def dumps(d, testvm, f, out):
             out.append(("guessed wrong", "machine", len(some), f"open point {points[i]['code']}: {points[i]['what']}", "; ".join(some)))
     if alike:
         out.append(("same", "machine", alike, "subvolumes: path, number, read-only or not, a snapshot or not", ""))
+    return wrong, unjudged
+
+
+def dumps(d, testvm, f, out):
+    layout = json.load(open(f"{d}/layout.json"))
+    if layout["storage"].get("swaps"):
+        layout["storage"]["swaps"] = on_disk(layout["storage"]["swaps"])
+    left_out = {n["text"].split(":")[0]: n["text"] for n in layout["mondo"]["notes"] if n["code"] == "disk_left_out"}
+    both = []
+    for w, whose in ("src", "the source"), ("dst", "the restored system"):
+        dump, theirs = same_place(json.load(open(f"{d}/{w}-dump.json")), left_out if w == "src" else ())
+        both.append(dump)
+        if theirs:
+            out.append((SETUP, "machine", len(theirs), f"entries of the virtual firmware's own, or of a disk that isn't there, on {whose}", "; ".join(theirs)))
+    src, dst = both
+    if "package_db" in layout["boot"] and not any("package_db" in v["boot"] for v in both):
+        # (With a dump that has it, `held` finds another one, or one that is lost.)
+        has, want = layout["boot"].pop("package_db"), package_db(f, src)
+        if has == want is not None and "packages" not in layout["boot"]:
+            out.append(("known gap", "machine", 1, "whose list of packages it has a dump says only since 2026-12-19 [mondo/src/layout/judge.rs, GAPS]", f"boot.package_db: {has}"))
+        else:
+            out.append(("SILENT", "machine", 1, "whose list of packages it has isn't what the source's own files say, or there is a list, and the dumps don't say whose",
+                        f"boot.package_db: {json.dumps(has)} and not {json.dumps(want) if want else 'there'}" + (", beside a list of packages" if "packages" in layout["boot"] else "")))
+    points = layout["mondo"]["open"]
+    answered = {i for i, o in enumerate(points) if o["code"] == "not_mounted" and f.by_hand and all(named(x, o["what"]) for x in f.by_hand)}
+    subs = volumes(layout, both, f)
+    if f.by_hand:
+        # `load` can mount it for the restore, so that its files go where they were; the
+        # restored system doesn't, as its fstab hasn't got it.
+        there = lambda m: m.get("target") or m.get("path")
+        bad = sorted({f"{there(m)}: {(m.get('root') or m.get('subvol') or 'nothing').strip('/')} and not {f.by_hand[there(m)]}"
+                      for k in ("mounts", "backup_sources") for m in layout["storage"].get(k) or []
+                      if there(m) in f.by_hand and (m.get("root") or m.get("subvol") or "").strip("/") != f.by_hand[there(m)]})
+        if bad:
+            out.append(("SILENT", "machine", len(bad), "the layout mounts another subvolume for the restore than was mounted by hand", "; ".join(bad)))
+        for _, p in places(src["storage"]):
+            if p.get("mounted_at"):
+                p["mounted_at"] = [x for x in p["mounted_at"] if x not in f.by_hand]
+        for v in src, layout:
+            for k in "mounts", "backup_sources":
+                if v["storage"].get(k):
+                    v["storage"][k] = [m for m in v["storage"][k] if there(m) not in f.by_hand]
+        out.append((SETUP, "machine", len(f.by_hand), "mounted by hand on the source during the backup, and not by its fstab", ", ".join(f.by_hand)))
+    wrong, unjudged = subvolume_rows(subs, layout, both, f, answered, out)
     for w, dump in zip(("src", "dst"), both):
         json.dump(dump, open(f"{d}/{w}-dump-compared.json", "w"))
     # With larger target disks (cell.sh's `fit`) it works out what may have grown.

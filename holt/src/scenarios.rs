@@ -89,6 +89,7 @@ mod ultramarine;
 mod unbacked;
 mod unshown;
 mod vanilla;
+mod vitruvian;
 mod wholedisk;
 mod wholeitself;
 mod zfs_root;
@@ -1170,6 +1171,8 @@ const DUMPS: &[Dump] = &[
     ("tuxedo", tuxedo::tuxedo_dump),
     ("mint27", mint27::mint27_dump),
     ("lmde7", lmde7::lmde7_dump),
+    ("vitruvian", vitruvian::vitruvian_dump),
+    ("vitruvian_bios", vitruvian::vitruvian_bios_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
     ("nitrux", nitrux::nitrux_dump),

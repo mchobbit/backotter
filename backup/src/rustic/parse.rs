@@ -602,7 +602,8 @@ pub fn is_parent_warning(w: &str) -> bool {
 /// other than the PARENT ones, or source errors (`summary.error_count`).
 /// An exit 3 with no warning at all is partial: nothing says it isn't.
 pub fn partial(exit3: bool, unreadable: usize, parent: usize, error_count: u64) -> bool {
-    exit3 && (unreadable > 0 || error_count > 0 || parent == 0)
+    let only_for_its_parent = parent > 0 && unreadable == 0 && error_count == 0;
+    exit3 && !only_for_its_parent
 }
 
 /// Whether `backup --help` (HELP) offers `--add-file`, which every
@@ -652,15 +653,39 @@ pub fn says_not_in_tree(lines: &[String]) -> bool {
 /// rest-server that has either (507).  Not a `[WARN]`: that is the cache's
 /// disk, the system's own.
 pub fn says_no_room(lines: &[String]) -> bool {
-    const WORDS: [&str; 3] = [
-        "(os error 28)",
-        "(os error 122)",
-        "507 Insufficient Storage",
-    ];
-    lines
+    lines.iter().filter(|l| !l.starts_with("[WARN]")).any(|l| {
+        l.contains("(os error 28)")
+            || l.contains("(os error 122)")
+            || l.contains("507 Insufficient Storage")
+    })
+}
+
+/// The line that says most about a failure: the `Message:` paragraph's
+/// first line, else the last `error:` line, else the last line that isn't
+/// rustic's boilerplate.
+pub fn last_word(lines: &[String]) -> String {
+    // autorewritten
+    let message = lines
         .iter()
-        .filter(|l| !l.starts_with("[WARN]"))
-        .any(|l| WORDS.iter().any(|w| l.contains(w)))
+        .skip_while(|l| l.trim() != "Message:")
+        .skip(1)
+        .find(|l| !is_boilerplate(l));
+    message
+        .or_else(|| lines.iter().rfind(|l| l.starts_with("error:")))
+        .or_else(|| lines.iter().rfind(|l| !is_boilerplate(l)))
+        .map(|l| l.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Whether LINE is one rustic writes around any failure, or blank.
+fn is_boilerplate(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty()
+        || line.starts_with("[INFO]")
+        || line.starts_with("Backtrace:")
+        || line.starts_with("disabled backtrace")
+        || line == "Some additional details ..."
+        || line.starts_with("For more information, see")
 }
 
 /// What a `prune` says it does, in bytes as its sizes round them.
@@ -711,35 +736,6 @@ fn size_of(text: &str) -> Option<u64> {
     let n: f64 = n.parse().ok()?;
     let bytes = n * (1u64 << (10 * power)) as f64;
     (bytes.is_finite() && bytes >= 0.0).then_some(bytes.round() as u64)
-}
-
-/// The line that says most about a failure: the `Message:` paragraph's
-/// first line, else the last `error:` line, else the last line that isn't
-/// rustic's boilerplate.
-pub fn last_word(lines: &[String]) -> String {
-    let boiler = |l: &str| {
-        let t = l.trim();
-        t.is_empty()
-            || t.starts_with("[INFO]")
-            || t.starts_with("Backtrace:")
-            || t.starts_with("disabled backtrace")
-            || t == "Some additional details ..."
-            || t.starts_with("For more information, see")
-    };
-    if let Some(i) = lines.iter().position(|l| l.trim() == "Message:") {
-        if let Some(m) = lines[i + 1..].iter().find(|l| !boiler(l)) {
-            return m.trim().to_string();
-        }
-    }
-    if let Some(e) = lines.iter().rev().find(|l| l.starts_with("error:")) {
-        return e.trim().to_string();
-    }
-    lines
-        .iter()
-        .rev()
-        .find(|l| !boiler(l))
-        .map(|l| l.trim().to_string())
-        .unwrap_or_default()
 }
 
 /// TEXT, an RFC 3339 time (`YYYY-MM-DDTHH:MM:SS[.F][Z|±HH:MM]`), in UTC:

@@ -64,13 +64,25 @@ pub struct LineSet {
 }
 
 impl LineSet {
-    pub const ALL: LineSet = LineSet { utf8: true, dec: true };
+    pub const ALL: LineSet = LineSet {
+        utf8: true,
+        dec: true,
+    };
     /// The Linux VT and illumos's tem: no DEC (ESC ( 0 is ignored or printed).
-    pub const NO_DEC: LineSet = LineSet { utf8: true, dec: false };
+    pub const NO_DEC: LineSet = LineSet {
+        utf8: true,
+        dec: false,
+    };
     /// wscons: no UTF-8 (each byte is a glyph).
-    pub const NO_UTF8: LineSet = LineSet { utf8: false, dec: true };
+    pub const NO_UTF8: LineSet = LineSet {
+        utf8: false,
+        dec: true,
+    };
     /// syscons, and wscons on a framebuffer: ASCII only.
-    pub const ASCII: LineSet = LineSet { utf8: false, dec: false };
+    pub const ASCII: LineSet = LineSet {
+        utf8: false,
+        dec: false,
+    };
 
     pub fn has(self, l: Lines) -> bool {
         match l {
@@ -103,10 +115,20 @@ pub struct Caps {
 }
 
 impl Caps {
-    pub const ALL: Caps = Caps { joined_sgr: true, hide_cursor: true, clear: true };
-    pub const NONE: Caps = Caps { joined_sgr: false, hide_cursor: false, clear: false };
+    pub const ALL: Caps = Caps {
+        joined_sgr: true,
+        hide_cursor: true,
+        clear: true,
+    };
+    pub const NONE: Caps = Caps {
+        joined_sgr: false,
+        hide_cursor: false,
+        clear: false,
+    };
 }
 
+/// The eight colours by their SGR number, which goes on top of 30 for the
+/// foreground and 40 for the background.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Colour {
     Black = 0,
@@ -119,6 +141,7 @@ pub enum Colour {
     White,
 }
 
+/// How a character looks.  A colour of None is the console's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Attr {
     pub fg: Option<Colour>,
@@ -128,19 +151,35 @@ pub struct Attr {
 }
 
 impl Attr {
-    pub const PLAIN: Attr = Attr { fg: None, bg: None, bold: false, reverse: false };
+    pub const PLAIN: Attr = Attr {
+        fg: None,
+        bg: None,
+        bold: false,
+        reverse: false,
+    };
 
     pub const fn colours(fg: Colour, bg: Colour) -> Attr {
-        Attr { fg: Some(fg), bg: Some(bg), bold: false, reverse: false }
+        Attr {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..Attr::PLAIN
+        }
     }
 
     /// Focus: reverse and bold, in colour and in mono.
     pub const fn focus(self) -> Attr {
-        Attr { fg: self.fg, bg: self.bg, bold: true, reverse: true }
+        Attr {
+            bold: true,
+            reverse: true,
+            ..self
+        }
     }
 
     pub const fn reverse(self) -> Attr {
-        Attr { fg: self.fg, bg: self.bg, bold: self.bold, reverse: true }
+        Attr {
+            reverse: true,
+            ..self
+        }
     }
 }
 
@@ -210,7 +249,14 @@ pub struct Out {
 
 impl Out {
     pub fn new(lines: Lines, colour: bool, caps: Caps) -> Out {
-        Out { buf: Vec::with_capacity(8192), lines, colour, caps, cur: None, dec_on: false }
+        Out {
+            buf: Vec::with_capacity(8192),
+            lines,
+            colour,
+            caps,
+            cur: None,
+            dec_on: false,
+        }
     }
 
     /// The frame so far, leaving the Out empty (its state kept).
@@ -241,7 +287,11 @@ impl Out {
         if self.colour {
             a
         } else {
-            Attr { fg: None, bg: None, ..a }
+            Attr {
+                fg: None,
+                bg: None,
+                ..a
+            }
         }
     }
 
@@ -252,7 +302,8 @@ impl Out {
     /// Move to `row`, `col`, both from 1.
     pub fn move_to(&mut self, row: u16, col: u16) {
         self.csi();
-        self.buf.extend_from_slice(format!("{row};{col}H").as_bytes());
+        self.buf
+            .extend_from_slice(format!("{row};{col}H").as_bytes());
     }
 
     /// `ESC [ 2 J` where the console takes it; false when it doesn't, and
@@ -341,7 +392,8 @@ impl Out {
 
     fn dec(&mut self, on: bool) {
         if self.dec_on != on {
-            self.buf.extend_from_slice(if on { b"\x1b(0" } else { b"\x1b(B" });
+            self.buf
+                .extend_from_slice(if on { b"\x1b(0" } else { b"\x1b(B" });
             self.dec_on = on;
         }
     }
@@ -364,7 +416,8 @@ impl Out {
         self.dec(false);
         let mut tmp = [0u8; 4];
         let c = shown(c, self.lines);
-        self.buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        self.buf
+            .extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
     }
 
     /// Spaces: they leave DEC as it is, as `char` does.
@@ -416,7 +469,11 @@ impl Out {
         } else {
             for row in 1..=rows {
                 v.extend_from_slice(format!("\x1b[{row};1H").as_bytes());
-                let n = if row == rows { cols.saturating_sub(1) } else { cols };
+                let n = if row == rows {
+                    cols.saturating_sub(1)
+                } else {
+                    cols
+                };
                 v.resize(v.len() + usize::from(n), b' ');
             }
         }
@@ -439,11 +496,37 @@ mod tests {
     #[test]
     fn l_cycles_only_what_the_console_draws() {
         use Lines::*;
-        assert_eq!([Utf8.next_in(LineSet::ALL), Dec.next_in(LineSet::ALL), Ascii.next_in(LineSet::ALL)], [Dec, Ascii, Utf8]);
-        assert_eq!([Utf8.next_in(LineSet::NO_DEC), Ascii.next_in(LineSet::NO_DEC)], [Ascii, Utf8]);
-        assert_eq!([Dec.next_in(LineSet::NO_UTF8), Ascii.next_in(LineSet::NO_UTF8)], [Ascii, Dec]);
+        assert_eq!(
+            [
+                Utf8.next_in(LineSet::ALL),
+                Dec.next_in(LineSet::ALL),
+                Ascii.next_in(LineSet::ALL)
+            ],
+            [Dec, Ascii, Utf8]
+        );
+        assert_eq!(
+            [
+                Utf8.next_in(LineSet::NO_DEC),
+                Ascii.next_in(LineSet::NO_DEC)
+            ],
+            [Ascii, Utf8]
+        );
+        assert_eq!(
+            [
+                Dec.next_in(LineSet::NO_UTF8),
+                Ascii.next_in(LineSet::NO_UTF8)
+            ],
+            [Ascii, Dec]
+        );
         // A forced style the console doesn't draw still leaves to one it does.
-        assert_eq!([Utf8.next_in(LineSet::ASCII), Dec.next_in(LineSet::ASCII), Ascii.next_in(LineSet::ASCII)], [Ascii; 3]);
+        assert_eq!(
+            [
+                Utf8.next_in(LineSet::ASCII),
+                Dec.next_in(LineSet::ASCII),
+                Ascii.next_in(LineSet::ASCII)
+            ],
+            [Ascii; 3]
+        );
         assert_eq!(Dec.next_in(LineSet::NO_DEC), Ascii);
         assert_eq!(LineSet::NO_DEC.names(), "utf8 ascii");
         assert_eq!(LineSet::ASCII.names(), "ascii");
@@ -480,7 +563,10 @@ mod tests {
         o.attr(Attr::PLAIN);
         o.attr(BG.focus());
         o.attr(BG);
-        assert_eq!(o.take(), b"\x1b[30m\x1b[47m\x1b[0m\x1b[1m\x1b[7m\x1b[37m\x1b[44m\x1b[0m\x1b[37m\x1b[44m");
+        assert_eq!(
+            o.take(),
+            b"\x1b[30m\x1b[47m\x1b[0m\x1b[1m\x1b[7m\x1b[37m\x1b[44m\x1b[0m\x1b[37m\x1b[44m"
+        );
     }
 
     #[test]
@@ -540,7 +626,10 @@ mod tests {
         o.attr(BG);
         o.glyph(Glyph::Horiz);
         o.end();
-        assert_eq!(o.take(), b"\x1b[0;37;44m\x1b(0q\x1b(B\x1b[0;37;44m\x1b(0q\x1b(B");
+        assert_eq!(
+            o.take(),
+            b"\x1b[0;37;44m\x1b(0q\x1b(B\x1b[0;37;44m\x1b(0q\x1b(B"
+        );
         assert_eq!(o.current(), Some(BG));
         // DEC off is sent even when this Out thinks it is off already.
         let mut o = out(Lines::Dec, true, Caps::ALL);
@@ -550,7 +639,10 @@ mod tests {
         let mut o = out(Lines::Utf8, true, Caps::ALL);
         o.forget();
         assert!(o.take().is_empty(), "no ESC ( B outside DEC");
-        assert_eq!(out(Lines::Utf8, false, Caps::ALL).effective(BG.focus()), Attr::PLAIN.focus());
+        assert_eq!(
+            out(Lines::Utf8, false, Caps::ALL).effective(BG.focus()),
+            Attr::PLAIN.focus()
+        );
     }
 
     #[test]
@@ -568,7 +660,10 @@ mod tests {
 
     #[test]
     fn reset_bytes_per_profile() {
-        assert_eq!(Out::reset_bytes(Lines::Dec, Caps::ALL, 24, 80), b"\x1b[0m\x1b(B\x1b[?25h\x1b[2J\x1b[H");
+        assert_eq!(
+            Out::reset_bytes(Lines::Dec, Caps::ALL, 24, 80),
+            b"\x1b[0m\x1b(B\x1b[?25h\x1b[2J\x1b[H"
+        );
         // The fallback blanks with spaces, the last cell left alone.
         assert_eq!(
             Out::reset_bytes(Lines::Ascii, Caps::NONE, 3, 4),

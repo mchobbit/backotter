@@ -16371,8 +16371,9 @@ impl Builder<'_> {
     /// remakes its own (load/ugrd.rs, GF7).  Everything else is
     /// refused by name: genkernel, a unified kernel image, an
     /// installkernel layout other than grub or compat, an image at
-    /// /lib/modules/K/initrd.  installkernel's .old copies come back with
-    /// /boot as they were.
+    /// /lib/modules/K/initrd (but not the one the package's install put
+    /// there beside a kept generic UKI: `gentoo_uki_initrd_kept`).
+    /// installkernel's .old copies come back with /boot as they were.
     fn gentoo_initramfs(&mut self, t: &str) -> Vec<Cmd> {
         let mut out = Vec::new();
         let ik = self
@@ -16400,7 +16401,11 @@ impl Builder<'_> {
             .to_vec()
         {
             let k = k.as_str().unwrap_or_default();
-            self.problems.push(format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"));
+            if self.gentoo_uki_initrd_kept(k) {
+                self.notes.push(format!("Gentoo: kernel {k}'s initramfs at /lib/modules/{k}/initrd is what Gentoo's kernel install puts there with a prebuilt generic UKI: it came back from the backup as it was, and nothing is remade"));
+                continue;
+            }
+            self.problems.push(self.gentoo_uki_initrd_unclear(k).unwrap_or_else(|| format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one")));
         }
         // systemd-boot's layouts, bls and uki: the kernels on the ESP, not
         // in /boot (load/gentoo_bls.rs; the prebuilt generic-uki is the

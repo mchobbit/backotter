@@ -839,7 +839,8 @@ efivarfs bound in):
      `ESP/EFI/Linux` (each checked against the dump's size), nothing
      remade.  Refused by name: genkernel, an unknown generator (images in
      /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
-     layouts, an image at `/lib/modules/K/initrd`; at plan time also a ZFS
+     layouts, an image at `/lib/modules/K/initrd` (but not the kept
+     generic UKI's own, from the backup); at plan time also a ZFS
      root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
      only so far: the guests that test it aren't built (gentoo.md,
      "Status").  installkernel's `.old` copies come back as they were,

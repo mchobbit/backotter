@@ -179,7 +179,7 @@ GF11 is done in the repo, apart from the README lines just named. Memory
 | `.old` copies, `*-uc.img` microcode | the first Thinkpad's BackShot1 only (`gentoo-2.18-20261112-185749`; gentoo.md:250-251, 263), a machine since gone; scenario tree scenarios.rs:3649-3654, 3825 | real boot once; no regression guest |
 | `compat` layout; no install.conf; several kernels; a kernel with no `/lib/modules`; `kernel-KV.old`; `none` | scenarios only (scenarios.rs:3864-3906, 3939-4160) | untested |
 | `gentoo-kernel` (source-built), `gentoo-sources`, OpenRC+LUKS (non-systemd dracut's `crypt`: no guest of any distribution has it), BIOS GRUB | nothing | missing |
-| systemd-boot `bls`, ugrd, UKIs, shim, genkernel, `/lib/modules/K/initrd` | load refusals, asserted at scenarios.rs:3839-3888 | refused |
+| systemd-boot `bls`, ugrd, UKIs, shim, genkernel, `/lib/modules/K/initrd` | load refusals, asserted at scenarios.rs:3839-3888 | refused (since then: `bls`, ugrd and the prebuilt `generic-uki` are planned, the last with its own `/lib/modules/K/initrd`) |
 | ZFS root, musl, split-usr | nothing refuses them | out of scope by the spec, but not enforced |
 
 ## What's left
@@ -437,7 +437,20 @@ merges, the publish, the corpus dumps, then GuestTest2 ("Status
   (commands.rs:7846-7850).
 - **dracut- and ukify-built UKIs:** host-only images with the command line
   baked in. Refused (D7).
-- **`/lib/modules/K/initrd`:** refused, as now.
+- **`/lib/modules/K/initrd`:** refused, except the prebuilt
+  `generic-uki`'s own (2026-12-26, found by HoltTest1 of `gentoo-uki`).
+  Portage's `kernel-install.eclass` (`kernel-install_install_all`) takes
+  the UKI's `.initrd` section out into `/usr/src/linux-K` on every install
+  and links `/lib/modules/K/initrd` to it. The backup's copy is right as it
+  is and nothing remakes it, so load plans it with a note where it keeps the
+  UKI: the `uki` layout, no generator, systemd-boot, K's UKI in the ESP's
+  `EFI/Linux`. `boot.gentoo.generic_uki` doesn't name the kernel, so K must
+  be the only installed distribution kernel's version. With two installed,
+  the dump can't tell whose UKI is the generic one, and load still refuses,
+  naming them and the way out. Only that one kernel's UKI is called generic
+  in the plan's notes; any other in `EFI/Linux`, and kernels an earlier
+  `bls` layout left, are kept with a note that they may not boot on other
+  hardware.
 - **split-usr:** 23.0 profiles are merged-usr. Refused at plan time by GF1.
 - **musl:** the wiki still calls the profiles experimental, and Void and
   Chimera cover musl. A note, no guest.

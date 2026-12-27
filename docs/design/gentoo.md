@@ -160,7 +160,8 @@ publish is the main machine's.
   boot); `genkernel`, `ugrd`, a UKI generator, a non-grub layout and a
   kernel with `/lib/modules/K/initrd` are refused, each by name. (As
   specified; GF5, GF7 and GF8 of gentoo-finish.md have since added
-  `ugrd`, the `bls` layout and the prebuilt `generic-uki`: "Status".)
+  `ugrd`, the `bls` layout and the prebuilt `generic-uki`, whose own
+  `/lib/modules/K/initrd` is kept too: "Status".)
 - Secure Boot through shim: the UEFI GRUB arm would write an unsigned GRUB
   over a signed one. On Gentoo with `via_shim`, it refuses.
 - `remake_grub_cfg()`'s os-prober bind of `/usr/bin/true` is fine on 23.0's

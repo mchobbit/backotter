@@ -367,9 +367,6 @@ notes what is held.  A hold is independent of the specs, so a guest's spec, limi
 or class entries landing later don't undo it.  `T2_UNHOLD=GUEST[,GUEST...]` (or `all`) in
 t2's environment runs a held guest's cells anyway, for its owner.  To undo a hold, delete
 its line (an empty `guests`, or no file, holds nothing); `t2 self-test` checks the file.
-Since 2026-11-18 it holds slackware15 and slackware15-uefi: another session's guests, in
-progress, whose HoltTest2 FAILs made stop-os linux skip the other Linux cells (HoltTest2All
-t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes land.
 
 ## A check that went: needs-gone.json
 

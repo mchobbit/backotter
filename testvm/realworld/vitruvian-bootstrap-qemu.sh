@@ -50,6 +50,18 @@
 # stick/add-ssh-key.sh, where it isn't ../../stick's.  PORT defaults to 3063,
 # which no other bootstrap rehearsal uses; vm() stops if it is taken.
 #
+# VITRUVIAN_GUEST=NAME, for testvm/make-vitruvian.sh (a rehearsal never sets
+# it), installs the test guest NAME: the rescue boot as above with all its
+# checks, but with the host name NAME, a virtio disk (vda, the farm's bus; the
+# same size and serial) and OVMF without Secure Boot (vm-run
+# --no-secure-boot's firmware); then the vitruvian boot with the disk alone and
+# its checks.  In place of bs1-adopt and tester's login, the script
+# VITRUVIAN_GUEST_SETUP=FILE runs as root on it (bash -s, its output in
+# WORK_DIR/guest-setup.log).  No rescue2 boot.  Prints INSTALLED in PASS's
+# place; WORK_DIR/keys/id_ed25519, WORK_DIR/vars-disk.fd (the firmware
+# variables after that first boot) and DISK_DIR/internal.qcow2 are then the
+# guest's.
+#
 # Prints PASS and exits 0 if all of that held.
 
 # shellcheck disable=SC2016,SC2029  # strings expanded on the guest, by design
@@ -61,7 +73,14 @@ PORT=${4:-3063}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OVMF=/usr/share/OVMF
 SERIAL=BKOVOSTEST HOST=vostest
-TDEV=nvme0n1 SIZE=40G SIZE_MIB=40960
+GUEST=${VITRUVIAN_GUEST:-}      # a guest's install (above)
+TDEV=nvme0n1 TP=nvme0n1p        # the target disk, and its partitions' names without the number
+if [[ -n $GUEST ]]; then
+    [[ -n ${VITRUVIAN_GUEST_SETUP:-} && -s $VITRUVIAN_GUEST_SETUP ]] ||
+        { echo "vitruvian-bootstrap-qemu: VITRUVIAN_GUEST needs VITRUVIAN_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
+    HOST=$GUEST TDEV=vda TP=vda
+fi
+SIZE=40G SIZE_MIB=40960
 KVER=6.12.121+deb13-amd64
 BIG=mybig512                    # bs1.conf's BACKUP_LABEL
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
@@ -122,7 +141,18 @@ qemu_pid=
 OFF=
 vm() {      # vm NAME rescue|disk VARS: starts QEMU in the background
     local d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "nvme,drive=internal,serial=$SERIAL")
-    d+=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    local big=(-drive "if=none,id=big,format=raw,file=$W/$BIG.raw" -device "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512")
+    # Secure Boot's firmware with an empty store (off, but supported); a
+    # guest's: vm-run --no-secure-boot's.
+    # shellcheck disable=SC2054  # QEMU's own commas
+    local fw=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd")
+    if [[ -n $GUEST ]]; then
+        d=(-drive "if=none,id=internal,format=qcow2,file=$INTERNAL" -device "virtio-blk-pci,drive=internal,serial=$SERIAL")
+        fw=(-machine q35 -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd")
+        [[ $2 == rescue ]] || big=()        # its first boot: the disk alone
+    fi
+    d+=("${big[@]}")
     [[ $2 != rescue ]] || d+=(-drive "if=none,id=stick,format=qcow2,file=$W/stick.qcow2" -device "usb-storage,bus=usb.0,drive=stick,bootindex=1")
     # The monitor, for the keyboard (type-luks-passphrase.py), and QMP, for
     # screendumps.
@@ -131,12 +161,10 @@ vm() {      # vm NAME rescue|disk VARS: starts QEMU in the background
     # (SO_REUSEADDR: the last boot's TIME_WAIT sockets are no conflict).
     python3 -c 'import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()' "$PORT" 2>/dev/null ||
         die "127.0.0.1:$PORT is taken (another session's VM?): give another PORT"
-    qemu-system-x86_64 -enable-kvm -machine q35,smm=on -cpu host -smp 4 -m 8192 -display none \
+    qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8192 -display none \
         -vga none -device virtio-vga \
         -monitor "unix:$W/monitor-$1.sock,server,nowait" -qmp "unix:$W/qmp-$1.sock,server,nowait" \
-        -global driver=cfi.pflash01,property=secure,value=on \
-        -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.secboot.fd" \
-        -drive "if=pflash,format=raw,unit=1,file=$3" \
+        "${fw[@]}" -drive "if=pflash,format=raw,unit=1,file=$3" \
         -device qemu-xhci,id=usb -device virtio-rng-pci "${d[@]}" \
         -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$PORT-:22" -device virtio-net-pci,netdev=n \
         -serial "file:$W/console-$1.log" </dev/null >"$W/qemu-$1.log" 2>&1 &
@@ -242,6 +270,13 @@ no_disk_entry() {
     local a
     a=$(boot_entries "$1") && [[ $ESP_PARTUUID =~ ^[0-9a-f-]{36}$ ]] && ! grep -qiF -- "$ESP_PARTUUID" <<<"$a"
 }
+# own_disk_entry NUMBER: a guest's first boot came through the firmware's own
+# entry for its one disk: no partition or file in it, and not the network's,
+# the firmware's menu or its shell.
+own_disk_entry() {
+    local a
+    [[ -n $1 ]] && a=$(grep "^Boot$1[* ]" "$W/firmware-vitruvian.txt") && ! grep -qE 'HD\(|File\(|PXE|HTTP|UiApp|Shell' <<<"$a"
+}
 # esp_partuuid: p2's, from "sfdisk -d" on stdin.
 esp_partuuid() { tr 'A-F' 'a-f' | sed -nE 's/^\/dev\/[^ ]*[^0-9]2 : .* uuid=([0-9a-f-]{36}).*/\1/p'; }
 
@@ -287,10 +322,10 @@ refused() {
     check "that changed nothing on either disk" sh -c "grep -qx complete '$f-after.txt' && cmp -s '$f-before.txt' '$f-after.txt'"
 }
 echo "== rescue: three runs that must refuse"
-on backotter "sudo -n sh -es /dev/$TDEV" <<'EOS' || die "couldn't make a partition to mount on the blank disk"
+on backotter "sudo -n sh -es /dev/$TDEV /dev/$TP" <<'EOS' || die "couldn't make a partition to mount on the blank disk"
 echo 'start=2048,size=409600,type=L' | sfdisk -q --label gpt "$1"
 udevadm settle
-mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "${1}p1"
+mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "${2}1"
 udevadm settle
 sync
 EOS
@@ -299,7 +334,7 @@ check "the drive has a serial ($BIG_SERIAL)" test -n "$BIG_SERIAL"
 refused usb-drive "${BIG_SERIAL:-none}" "is a USB disk"
 refused unknown-serial BKONOSUCHDISK "not exactly one disk has serial BKONOSUCHDISK (found: none)"
 # Read-only: the mount itself then writes nothing.
-on backotter "sudo -n sh -c 'mkdir -p /run/refusal && mount -o ro /dev/${TDEV}p1 /run/refusal'" || die "couldn't mount the disk's partition"
+on backotter "sudo -n sh -c 'mkdir -p /run/refusal && mount -o ro /dev/${TP}1 /run/refusal'" || die "couldn't mount the disk's partition"
 refused mounted-disk "$SERIAL" "something on /dev/$TDEV is mounted"
 on backotter "sudo -n sh -c 'umount /run/refusal && rmdir /run/refusal'" || die "couldn't unmount the disk's partition"
 
@@ -375,10 +410,10 @@ adopt() {
 }
 
 # What the checks on the installed system share, run before each: the
-# partitions' UUIDs, one file's attributes as vitruvian-bootstrap.sh sums them,
-# and the programs a user runs.
-PRE='d=/dev/nvme0n1
-R=$(blkid -p -s UUID -o value ${d}p3); S=$(blkid -p -s UUID -o value ${d}p4); E=$(blkid -p -s UUID -o value ${d}p2)
+# partitions' names without the number (d), their UUIDs, one file's attributes
+# as vitruvian-bootstrap.sh sums them, and the programs a user runs.
+PRE="d=/dev/$TP"'
+R=$(blkid -p -s UUID -o value ${d}3); S=$(blkid -p -s UUID -o value ${d}4); E=$(blkid -p -s UUID -o value ${d}2)
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 attr_sum() { a=$(getfattr -h -d -m "^user\." -e hex --absolute-names -- "$1" 2>/dev/null | grep -E "^user\." | LC_ALL=C sort)
              printf "%s %s\n" "$(grep -c . <<<"$a")" "$(sha256sum <<<"$a" | cut -c1-64)"; }
@@ -426,7 +461,11 @@ desktop() {
 LOADERS='cd /boot/efi/EFI && sha256sum Vitruvian/grubx64.efi BOOT/BOOTX64.EFI'
 
 if ((${#fails[@]} == 0)); then
-    echo "== vitruvian: the disk and $BIG, with an empty variable store"
+    if [[ -n $GUEST ]]; then
+        echo "== vitruvian: the guest's disk alone, with an empty variable store"
+    else
+        echo "== vitruvian: the disk and $BIG, with an empty variable store"
+    fi
     t0=$SECONDS
     vm vitruvian disk "$W/vars-disk.fd"
     shots vitruvian 15 30 60 120 240
@@ -441,17 +480,27 @@ if ((${#fails[@]} == 0)); then
                  done' >"$W/vitruvian-failed-why.txt" 2>&1 || true
         firmware root vitruvian
         on root "$PRE"'cat /usr/lib/os-release /proc/cmdline; hostname; uname -r; cat /etc/fstab /etc/vos/resume-cmdline /etc/initramfs-tools/conf.d/resume /sys/power/resume;
-                 lsblk -o NAME,MAJ:MIN,START,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,UUID; findmnt -R /; swapon --show; tune2fs -l ${d}p3;
+                 lsblk -o NAME,MAJ:MIN,START,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,UUID; findmnt -R /; swapon --show; tune2fs -l ${d}3;
                  find /boot/efi -type f; ls -la / /boot /boot/grub; cat /boot/grub/grub.cfg /etc/default/grub; lsmod; ls -la /dev/nexus* /dev/dri; id tester; passwd -S root; passwd -S tester;
                  for u in janus app_server registrar deskbar tracker input_server mount_server notification_server vos-attrs-sync vos-desktop-sync seatd NetworkManager avahi-daemon ssh; do
                      systemctl show -p Id -p ActiveState -p SubState -p Result -p ConditionResult $u.service | tr "\n" " "; echo; done;
                  stat -c "%a %U:%G %n" /etc/hostname /etc/hosts /etc/default/keyboard /boot/grub /boot/grub/grub.cfg /etc/systemd/system/janus.service.d;
                  ls -l /etc/resolv.conf; cat /etc/resolv.conf; ip -br addr; dpkg-query -W "vos*" "nexus*" "grub*" "linux-image*"; journalctl -b --no-pager -p warning | tail -n 80' >"$W/vitruvian-facts.txt" 2>&1 || true
         cur=$(sed -n 's/^BootCurrent: *//p' "$W/firmware-vitruvian.txt" | head -n 1)
-        check "booted by UEFI, 64-bit, with Secure Boot off" \
-            on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 && test "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-*)" -eq 0'
-        check "the firmware booted Boot$cur, its own entry for the NVMe disk (so EFI/BOOT/BOOTX64.EFI)" \
-            sh -c "test -n '$cur' && grep '^Boot$cur' '$W/firmware-vitruvian.txt' | grep -q '$SERIAL'"
+        if [[ -n $GUEST ]]; then
+            # OVMF without Secure Boot may have no such variable at all.  Its
+            # entry for a virtio disk doesn't name the serial: the disk is the
+            # only one here, so any entry but the network's and the menu's.
+            check "booted by UEFI, 64-bit, with no Secure Boot" \
+                on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 || exit 1
+                         for f in /sys/firmware/efi/efivars/SecureBoot-*; do test ! -e "$f" || test "$(od -An -tu1 -j4 -N1 "$f")" -eq 0 || exit 1; done'
+            check "the firmware booted Boot$cur, its own entry for the virtio disk (so EFI/BOOT/BOOTX64.EFI)" own_disk_entry "$cur"
+        else
+            check "booted by UEFI, 64-bit, with Secure Boot off" \
+                on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 && test "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-*)" -eq 0'
+            check "the firmware booted Boot$cur, its own entry for the NVMe disk (so EFI/BOOT/BOOTX64.EFI)" \
+                sh -c "test -n '$cur' && grep '^Boot$cur' '$W/firmware-vitruvian.txt' | grep -q '$SERIAL'"
+        fi
         # The store was empty: an entry with a partition (HD) in its path would
         # be one that V\OS made.
         check "every boot entry is the firmware's own" sh -c "grep -qE '^Boot[0-9A-F]{4}[* ]' '$W/firmware-vitruvian.txt' && ! grep -qF 'HD(' '$W/firmware-vitruvian.txt'"
@@ -468,16 +517,16 @@ if ((${#fails[@]} == 0)); then
         on root "sfdisk -d /dev/$TDEV" >"$W/sfdisk-vitruvian.txt" 2>&1 || true
         check "the partitions, to the sector" test "$(sfdisk_table <"$W/sfdisk-vitruvian.txt")" = "$(table "$ROOT_MIB" "$SWAP_MIB")"
         vos "/ is p3, ext4 labelled vitruvian-root, read/write; /boot is on it; /tmp is a tmpfs" \
-            'test "$(findmnt -no SOURCE,FSTYPE /)" = "${d}p3 ext4" && test "$(blkid -p -s LABEL -o value ${d}p3)" = vitruvian-root &&
+            'test "$(findmnt -no SOURCE,FSTYPE /)" = "${d}3 ext4" && test "$(blkid -p -s LABEL -o value ${d}3)" = vitruvian-root &&
              has "$(findmnt -no OPTIONS / | tr , " ")" rw && ! mountpoint -q /boot && test "$(findmnt -no FSTYPE /tmp)" = tmpfs'
         vos "the ESP is p2, FAT32 labelled ESP, at /boot/efi; p1 is empty" \
-            'test "$(findmnt -no SOURCE,FSTYPE /boot/efi)" = "${d}p2 vfat" && test "$(blkid -p -s LABEL -o value ${d}p2)" = ESP &&
-             test "$(blkid -p -s VERSION -o value ${d}p2)" = FAT32 && test -z "$(blkid -p -s TYPE -o value ${d}p1)"'
+            'test "$(findmnt -no SOURCE,FSTYPE /boot/efi)" = "${d}2 vfat" && test "$(blkid -p -s LABEL -o value ${d}2)" = ESP &&
+             test "$(blkid -p -s VERSION -o value ${d}2)" = FAT32 && test -z "$(blkid -p -s TYPE -o value ${d}1)"'
         vos "ext4: 256-byte inodes; without orphan_file, metadata_csum_seed, casefold, encrypt, verity and ea_inode; with 64bit and metadata_csum" \
-            't=$(tune2fs -l ${d}p3) && grep -qE "^Inode size:[[:space:]]+256$" <<<"$t" && f=$(sed -n "s/^Filesystem features: *//p" <<<"$t") && test -n "$f" &&
+            't=$(tune2fs -l ${d}3) && grep -qE "^Inode size:[[:space:]]+256$" <<<"$t" && f=$(sed -n "s/^Filesystem features: *//p" <<<"$t") && test -n "$f" &&
              for x in orphan_file metadata_csum_seed casefold encrypt verity ea_inode; do ! has "$f" $x || exit 1; done && has "$f" 64bit && has "$f" metadata_csum && has "$f" has_journal'
         vos "the swap in use is p4, the only one, labelled swap" \
-            'test "$(swapon --show=NAME,TYPE --noheadings --raw)" = "${d}p4 partition" && test "$(blkid -p -s LABEL -o value ${d}p4)" = swap'
+            'test "$(swapon --show=NAME,TYPE --noheadings --raw)" = "${d}4 partition" && test "$(blkid -p -s LABEL -o value ${d}4)" = swap'
         vos "fstab as the installer writes it, to the byte" \
             'printf "# /etc/fstab - written by vos-install-helper\nUUID=%s  /  ext4  errors=remount-ro  0  1\ntmpfs               /tmp  tmpfs  defaults,nosuid,nodev  0  0\nUUID=%s  none  swap  sw  0  0\nUUID=%s  /boot/efi  vfat  umask=0077,shortname=mixed,nofail  0  2\n" "$R" "$S" "$E" | cmp -s - /etc/fstab'
         vos "resume: the swap's UUID in both files, and on this boot's command line, with root= and rw" \
@@ -515,14 +564,25 @@ if ((${#fails[@]} == 0)); then
         vos "tester's home has at least the attributes of /etc/skel" \
             'n() { (cd "$1" && getfattr -RP -h -d -m "^user\." -e hex . 2>/dev/null) | grep -c "^user\."; }; s=$(n /etc/skel); t=$(n /home/tester); echo "        /etc/skel $s, /home/tester $t"; test "$t" -ge "$s"'
         shots_stop
-        echo "== vitruvian: BackShot1's bs1-adopt, twice"
-        adopt
-        on root "$LOADERS" >"$W/loaders-vitruvian.txt" 2>&1 || true
-        on root "umount $B" || true
-        echo "== vitruvian: tester's login at the screen"
-        desktop
-        firmware root vitruvian-end
-        check "V\\OS, bs1-adopt and the login changed no boot entry" same_entries vitruvian vitruvian-end
+        if [[ -n $GUEST ]]; then
+            echo "== $GUEST: the guest's setup (guest-setup.log)"
+            if ((${#fails[@]} == 0)); then
+                set +e
+                ON_TIMEOUT=600 on root 'bash -s' <"$VITRUVIAN_GUEST_SETUP" >"$W/guest-setup.log" 2>&1
+                rc=$?
+                set -e
+                check "the guest's setup ran (exit $rc)" test "$rc" = 0
+            fi
+        else
+            echo "== vitruvian: BackShot1's bs1-adopt, twice"
+            adopt
+            on root "$LOADERS" >"$W/loaders-vitruvian.txt" 2>&1 || true
+            on root "umount $B" || true
+            echo "== vitruvian: tester's login at the screen"
+            desktop
+            firmware root vitruvian-end
+            check "V\\OS, bs1-adopt and the login changed no boot entry" same_entries vitruvian vitruvian-end
+        fi
         vm_off root 'systemctl poweroff'
         check "V\\OS powered off by itself" test "$OFF" = yes
     else
@@ -532,6 +592,11 @@ if ((${#fails[@]} == 0)); then
     fi
     vm_kill
 fi
+if [[ -n $GUEST ]]; then
+    if ((${#fails[@]})); then echo "FAILED: ${fails[*]}"; exit 1; fi
+    echo INSTALLED
+    exit 0
+fi
 
 if ((${#fails[@]} == 0)); then
     echo "== rescue2: the stick again, the installed disk beside it"
@@ -540,8 +605,8 @@ if ((${#fails[@]} == 0)); then
         check "the stick booted" on backotter 'test -f /cdrom/.disk/backotter.json'
         on backotter "sudo -n sfdisk -d /dev/$TDEV" >"$W/sfdisk-rescue2.txt" 2>&1 || true
         check "the disk's table is as V\\OS had it" sh -c "test -s '$W/sfdisk-rescue2.txt' && cmp -s '$W/sfdisk-vitruvian.txt' '$W/sfdisk-rescue2.txt'"
-        check "e2fsck finds the root clean" on backotter "sudo -n e2fsck -fn /dev/${TDEV}p3 >/dev/null 2>&1"
-        on backotter "sudo -n sh -c 'mkdir -p /run/vosesp && mount -o ro /dev/${TDEV}p2 /run/vosesp && cd /run/vosesp/EFI && sha256sum Vitruvian/grubx64.efi BOOT/BOOTX64.EFI; cd /; umount /run/vosesp'" >"$W/loaders-rescue2.txt" 2>&1 || true
+        check "e2fsck finds the root clean" on backotter "sudo -n e2fsck -fn /dev/${TP}3 >/dev/null 2>&1"
+        on backotter "sudo -n sh -c 'mkdir -p /run/vosesp && mount -o ro /dev/${TP}2 /run/vosesp && cd /run/vosesp/EFI && sha256sum Vitruvian/grubx64.efi BOOT/BOOTX64.EFI; cd /; umount /run/vosesp'" >"$W/loaders-rescue2.txt" 2>&1 || true
         check "the loader files are the ones V\\OS had" sh -c "test -s '$W/loaders-vitruvian.txt' && cmp -s '$W/loaders-vitruvian.txt' '$W/loaders-rescue2.txt'"
         firmware backotter rescue2
         check "still no boot entry names the disk's ESP" no_disk_entry rescue2

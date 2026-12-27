@@ -9,6 +9,9 @@ The choice of the disk, its refusals, the take-down and the wipe, the check of
 the namespaces and the clean-up run for real, with fake tools alone in PATH.
 The rehearsal: its boots, its port, what it stages, how it compares the
 firmware's entries, and that it expects the same layout and fstab as the script.
+The private test guest vitruvian070 (class Guest): the rehearsal's
+VITRUVIAN_GUEST mode, which a rehearsal never enters, and make-vitruvian.sh
+around it.
 No root, no disk: the script stops at its root check.  Nothing here runs a file
 of the ISO's."""
 
@@ -29,6 +32,7 @@ if os.geteuid() == 0:
 TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "vitruvian-bootstrap.sh"
 QEMU = TESTVM / "realworld" / "vitruvian-bootstrap-qemu.sh"
+MAKE = TESTVM / "make-vitruvian.sh"
 BS1 = TESTVM / "realworld" / "backshot1"
 DOC = TESTVM.parent / "docs" / "design" / "vitruvian.md"
 BASH = shutil.which("bash")
@@ -395,10 +399,20 @@ def pinned_list(name):
     return re.search(rf'^{name}="([^"]*)"$', TEXT, re.M).group(1).split()
 
 
+def pre(tp="nvme0n1p"):
+    """The rehearsal's PRE, for the partitions named TP and a number."""
+    quoted = re.search(r"^PRE=(\"d=/dev/\$TP\"'\n.*?')$", QTEXT, re.M | re.S).group(1)
+    return subprocess.run([BASH, "-c", f"TP={tp}; printf %s {quoted}"], capture_output=True, text=True, check=True).stdout
+
+
 def function_in_pre(name):
     """NAME from the rehearsal's PRE (functions run on the installed system)."""
-    pre = re.search(r"^PRE='(.*?)'$", QTEXT, re.M | re.S).group(1)
-    return re.search(rf"^{name}\(\) {{.*?; }}\n", pre, re.M | re.S).group(0)
+    return re.search(rf"^{name}\(\) {{.*?; }}\n", pre(), re.M | re.S).group(0)
+
+
+def exe(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
 
 
 class Helper(unittest.TestCase):
@@ -816,17 +830,16 @@ class CleanUp(unittest.TestCase):
 
 class Scripts(unittest.TestCase):
     def test_syntax(self):
-        for s in (SCRIPT, QEMU):
+        for s in (SCRIPT, QEMU, MAKE):
             r = subprocess.run([BASH, "-n", str(s)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{s.name}: {r.stderr}")
             self.assertTrue(os.access(s, os.X_OK), s.name)
 
     def test_the_commands_run_on_the_guest_parse(self):
-        pre = re.search(r"^PRE='(.*?)'$", QTEXT, re.M | re.S).group(1)
         cmds = re.findall(r"^\s*vos \"[^\n]*?\"\s*(?:\\\n\s*)?'(.*?)'$", QTEXT, re.M | re.S)
         self.assertGreaterEqual(len(cmds), 20)
         for c in cmds:
-            r = subprocess.run([BASH, "-n", "-c", pre + c], capture_output=True, text=True)
+            r = subprocess.run([BASH, "-n", "-c", pre() + c], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"{c}\n{r.stderr}")
 
     def test_qemu_usage(self):
@@ -860,14 +873,14 @@ class Rehearsal(Base):
         self.assertEqual(boots, [("rescue", "rescue", "vars-rescue.fd"), ("vitruvian", "disk", "vars-disk.fd"),
                                  ("rescue2", "rescue", "vars-disk.fd")])
         self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars-disk.fd"', QTEXT)
-        self.assertEqual(QTEXT.count("\n        adopt\n"), 1)
+        self.assertEqual(len(re.findall(r"^\s*adopt$", QTEXT, re.M)), 1)
 
     def test_guest(self):
         vm = function("vm", QTEXT)
         for want in ("-m 8192", "-vga none -device virtio-vga", "OVMF_CODE_4M.secboot.fd",
                      '-device "nvme,drive=internal,serial=$SERIAL"', "is taken (another session's VM?)"):
             self.assertIn(want, vm)
-        self.assertIn("SERIAL=BKOVOSTEST HOST=vostest", QTEXT)
+        self.assertIn("SERIAL=BKOVOSTEST HOST=vostest\n", QTEXT)
 
     def test_boot_entries_are_compared(self):
         uuid = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
@@ -928,6 +941,432 @@ class Rehearsal(Base):
         self.assertIn("tr -dc 'a-z0-9'", CODE)
         self.assertTrue((TESTVM / "omarchy" / "type-luks-passphrase.py").is_file())
         self.assertNotIn("tester-password", "".join(line for line in QCODE.splitlines() if "echo" in line))
+
+
+class Guest(unittest.TestCase):
+    """The vitruvian070 test guest: the rehearsal's VITRUVIAN_GUEST mode (a
+    virtio disk of the rehearsal's size, vm-run --no-secure-boot's firmware,
+    the first boot of the disk alone, a setup script in the place of bs1-adopt
+    and the login), and make-vitruvian.sh around it: the setup script on the
+    installer's own grub.cfg, the check boot's checks, a whole build with
+    stand-ins for the rehearsal and the VM.  vitruvian-bootstrap.sh has no
+    guest case."""
+
+    NAME = "vitruvian070"
+    ISO = "vos-0.7.0-trixie-amd64-uefi.iso"
+    HEAD = re.compile(r"^SERIAL=BKOVOSTEST.*?^SIZE=[^\n]*\n", re.M | re.S)
+    KARGS = "console=tty0 console=ttyS0,115200n8"
+    OPTIONS = "--uefi --no-secure-boot --guest-vars uefi-vars.fd --vga virtio --disk-serials BKOVOSTEST --memory 4096"
+    KVER = "6.12.121+deb13-amd64"
+    WORDS = f"root=UUID={ROOT} rw  quiet splash fsck.mode=auto fsck.repair=preen resume=UUID={SWAP}"
+    DEFAULT = "quiet splash loglevel=3 systemd.show_status=0 rd.udev.log_priority=3 fsck.mode=auto fsck.repair=preen"
+    # As the helper's _write_shim_grubcfg writes it (the rehearsal's vitruvian-facts.txt).
+    GRUB_CFG = (f"insmod part_gpt\nsearch --no-floppy --fs-uuid --set=root {ROOT}\nset timeout=3\n"
+                f'menuentry "Vitruvian" {{\n    linux ($root)/boot/vmlinuz-{KVER} {WORDS}\n    initrd ($root)/boot/initrd.img-{KVER}\n}}\n'
+                + "".join(f'menuentry "Vitruvian ({n})" {{\n    linux ($root)/boot/vmlinuz-@K root=UUID={ROOT} rw  console=tty0 '
+                          f"console=ttyS0,115200 earlyprintk=ttyS0,115200 {w}\n    initrd ($root)/boot/initrd.img-@K\n}}\n"
+                          for n, w in (("Safe Mode", "vitruvian.safemode noresume"), ("Recovery", "vitruvian.recovery noresume"),
+                                       ("SSH Debug", f"vitruvian.sshdebug resume=UUID={SWAP}"))).replace("@K", KVER)
+                + 'if [ "$grub_platform" = "efi" ]; then\n    menuentry "UEFI Firmware Settings" {\n        fwsetup\n    }\nfi\n')
+    CMDLINE = f"BOOT_IMAGE=(hd0,gpt3)/boot/vmlinuz-{KVER} {WORDS.replace('  ', ' ')} {KARGS}\n"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="vos-guest-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.make = MAKE.read_text()
+
+    def bash(self, script, stdin=None, **env):
+        r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + script], capture_output=True, text=True, timeout=60, input=stdin,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": str(self.t), **env})
+        return r.returncode, r.stdout, r.stderr
+
+    # --- The rehearsal's guest mode ---
+
+    def vm(self, args, guest=""):
+        """What the rehearsal's head sets, and vm ARGS' QEMU command line."""
+        log = self.t / "qemu-argv"
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
+        (self.t / "setup.sh").write_text("true\n")
+        env = {"VITRUVIAN_GUEST": guest, "VITRUVIAN_GUEST_SETUP": str(self.t / "setup.sh")} if guest else {}
+        rc, out, err = self.bash(f"python3() {{ :; }}\nW={self.t} OVMF=/o PORT=3063 INTERNAL=/i.qcow2 BIG=mybig512\n{self.HEAD.search(QTEXT).group(0)}"
+                                 + function("vm", QTEXT) + f'vm {args} /v.fd\nwait\necho "$HOST $TDEV $TP $SIZE $SIZE_MIB"\n', **env)
+        self.assertEqual(rc, 0, err)
+        return out.strip(), log.read_text().splitlines()
+
+    @staticmethod
+    def devices(argv):
+        return [a for a in argv if re.match(r"(virtio-blk-pci|nvme|usb-storage),", a)]
+
+    def test_the_rehearsal_is_unchanged(self):
+        nvme, big = "nvme,drive=internal,serial=BKOVOSTEST", "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512"
+        stick = "usb-storage,bus=usb.0,drive=stick,bootindex=1"
+        for args, disks in (("rescue rescue", [nvme, big, stick]), ("vitruvian disk", [nvme, big])):
+            names, argv = self.vm(args)
+            self.assertEqual(names, "vostest nvme0n1 nvme0n1p 40G 40960")
+            self.assertEqual(self.devices(argv), disks)
+            for want in ("q35,smm=on", "driver=cfi.pflash01,property=secure,value=on", "virtio-vga", "if=pflash,format=raw,unit=1,file=/v.fd",
+                         "if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd"):
+                self.assertEqual(argv.count(want), 1, want)
+        self.assertEqual(re.findall(r"^GUEST=.*", QTEXT, re.M), ["GUEST=${VITRUVIAN_GUEST:-}      # a guest's install (above)"])
+
+    def test_the_guest_s_hardware(self):
+        names, argv = self.vm("rescue rescue", self.NAME)
+        self.assertEqual(names, "vitruvian070 vda vda 40G 40960")
+        self.assertEqual(self.devices(argv), ["virtio-blk-pci,drive=internal,serial=BKOVOSTEST", "usb-storage,bus=usb.0,drive=big,serial=BKOMYBIG512",
+                                              "usb-storage,bus=usb.0,drive=stick,bootindex=1"])
+        # The first boot: the disk alone.
+        names, argv = self.vm("vitruvian disk", self.NAME)
+        self.assertEqual(self.devices(argv), ["virtio-blk-pci,drive=internal,serial=BKOVOSTEST"])
+        self.assertEqual([a for a in argv if a.startswith("q35")], ["q35"])
+        self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.fd", argv)
+        self.assertIn("if=pflash,format=raw,unit=1,file=/v.fd", argv)
+        self.assertIn("virtio-vga", argv)
+        self.assertFalse([a for a in argv if "secboot" in a or "property=secure" in a or "mybig512" in a or "bootindex" in a], argv)
+
+    def test_no_partition_is_named_by_hand(self):
+        self.assertEqual(re.findall(r"nvme0n1\w*|\bvda\w*", QCODE), ["nvme0n1", "nvme0n1p", "vda", "vda"])
+        self.assertNotRegex(QCODE, r"TDEV\}?p?[1-4]|\$\{d\}p")
+        for tp in ("nvme0n1p", "vda"):
+            exe(self.bin / "blkid", "#!/bin/sh\necho \"$*\"\n")
+            rc, out, err = self.bash(pre(tp) + 'echo "$d|$R|$S|$E"')
+            self.assertEqual(out, f"/dev/{tp}|" + "|".join(f"-p -s UUID -o value /dev/{tp}{n}" for n in (3, 4, 2)) + "\n", err)
+
+    def test_the_script_takes_a_virtio_disk(self):
+        """vda is found by its serial, refused for nothing, and its partitions
+        are named without a p."""
+        exe(self.bin / "lsblk", "#!/bin/sh\ncase \"$1 $2\" in\n'-dnrpo NAME,TYPE,SERIAL') printf '/dev/sda disk BKOMYBIG512\\n/dev/vda disk BKOVOSTEST\\n' ;;\n"
+                                "'-dno TRAN') echo virtio ;;\n'-snlpo NAME,TYPE') printf '/dev/sda1 part\\n/dev/sda disk\\n' ;;\n'-nro MOUNTPOINTS') echo ;;\n*) exit 9 ;;\nesac\n")
+        exe(self.bin / "findmnt", "#!/bin/sh\necho /dev/sda1\n")
+        (self.t / "mountinfo").write_text("")
+        body = "".join(function(f) for f in ("die", "find_disk", "on_disk", "not_in_use", "refuse_disk", "part_prefix"))
+        rc, out, err = self.bash(f"{body}is_block() {{ true; }}\nSERIAL=BKOVOSTEST ISO=/x/iso KEYS=/x/keys MOUNTINFO={self.t}/mountinfo\n"
+                                 'find_disk\nrefuse_disk\necho "$DISK$(part_prefix "$DISK")3"')
+        self.assertEqual((rc, out), (0, "/dev/vda3\n"), err)
+        for word in ("GUEST", "ttyS0"):
+            self.assertNotIn(word, TEXT)
+
+    def test_needs_its_setup_script(self):
+        (self.t / "empty").write_text("")
+        for setup in ("", f"VITRUVIAN_GUEST_SETUP={self.t}/none", f"VITRUVIAN_GUEST_SETUP={self.t}/empty"):
+            rc, out, err = self.bash(f"VITRUVIAN_GUEST={self.NAME}\n{setup}\n{self.HEAD.search(QTEXT).group(0)}echo went on")
+            self.assertEqual((rc, out), (2, ""), setup)
+            self.assertIn("VITRUVIAN_GUEST needs VITRUVIAN_GUEST_SETUP", err)
+
+    def test_the_refusals_come_first_and_adopt_never(self):
+        setup = QTEXT.index("ON_TIMEOUT=600 on root 'bash -s' <\"$VITRUVIAN_GUEST_SETUP\"")
+        stop = QTEXT.index("    echo INSTALLED\n    exit 0\nfi\n")
+        self.assertLess(QTEXT.index("\nrefused mounted-disk"), setup)
+        self.assertNotIn("GUEST", QTEXT[QTEXT.index('echo "== rescue: the stick'):QTEXT.index("\nBS1=$B/backshot1\n")])
+        self.assertLess(setup, stop)
+        self.assertLess(stop, QTEXT.index("vm rescue2 rescue"))
+        rest = QTEXT[setup:stop]
+        other = rest[rest.index("\n        else\n"):rest.index("\n        fi\n        vm_off")]
+        for line in ("            adopt\n", "            desktop\n"):
+            self.assertIn(line, other)
+            self.assertEqual(QTEXT.count(line), 1)
+        self.assertIn('check "V\\\\OS powered off by itself" test "$OFF" = yes', rest)
+
+    def test_the_guest_s_boot_entry(self):
+        misc = "Boot0001* UEFI Misc Device\tNode(2,1,d041030a00000000)/Node(1,1,0003)\n"
+        entries = ("BootCurrent: 0001\nBootOrder: 0000,0001,0002\nBoot0000* UiApp\tNode(4,7,aa)/Node(4,6,bb)\n" + misc
+                   + "Boot0002* UEFI PXEv4 (MAC:525400123456)\tNode(2,1,d0)/Node(1,1,02)\n"
+                   f"Boot0003* Vitruvian\tHD(2,GPT,{ROOT},0x1000,0x100000)/File(x)\nBoot0004* EFI Internal Shell\tNode(4,7,aa)\n")
+        (self.t / "firmware-vitruvian.txt").write_text(entries)
+        for number, want in (("0001", 0), ("0000", 1), ("0002", 1), ("0003", 1), ("0004", 1), ("0005", 1), ("", 1)):
+            rc, out, err = self.bash(f"W={self.t}\n{function('own_disk_entry', QTEXT)}own_disk_entry '{number}' && exit 0; exit 1")
+            self.assertEqual(rc, want, number)
+
+    # --- make-vitruvian.sh's scripts for the guest ---
+
+    def constants(self):
+        return "".join(re.search(rf"^{n}=.*\n", self.make, re.M).group(0) for n in ("USERNAME", "KARGS", "SERIAL_MARK"))
+
+    def heredoc_function(self, name):
+        """A function of make-vitruvian.sh whose heredoc has functions of its own."""
+        return re.search(rf"^{name}\(\) {{\n.*?^SH\n}}\n", self.make, re.M | re.S).group(0)
+
+    def test_setup_script(self):
+        rc, s, err = self.bash(self.constants() + self.heredoc_function("setup_script") + "setup_script '$6$salt$h4sh/x.y'")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(s.startswith("HASH=") and "set -euo pipefail\n" in s)
+        # As little as that: no update-grub (its name is in comments only), no service, no package, no initramfs.
+        for word in ("update-grub", "grub-mkconfig", "grub-install", "update-initramfs", "apt", "systemctl", "getty", "sed -i"):
+            self.assertNotIn(word, code(s))
+        d, cfg, grub = self.t / "grub.d", self.t / "grub.cfg", self.t / "grub"
+        d.mkdir()
+        grub.write_text(f'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="{self.DEFAULT}"\nGRUB_CMDLINE_LINUX="rw"\n')
+        cfg.write_text(self.GRUB_CFG)
+        cfg.chmod(0o600)
+        inode = cfg.stat().st_ino
+        password = self.t / "tester-password"
+        password.write_text("x\n")
+        for f in ("id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "stat", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "grub-script-check", f"#!/bin/sh\n[ -s \"$1\" ] && [ ! -e {self.t}/unparsable ]\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", f"#!/bin/sh\necho \"$*\" >{self.t}/chpasswd.args\ncat >{self.t}/chpasswd.in\n")
+        body = s
+        for old, new in (("d=/etc/default/grub.d\n", f"d={d}\n"), (". /etc/default/grub;", f". {grub};"),
+                         ("c=/boot/grub/grub.cfg\n", f"c={cfg}\n"), ("/root/tester-password", password)):
+            self.assertIn(old, body)
+            body = body.replace(old, str(new))
+        farm = d / "99-bko-test-guest.cfg"
+        want = self.GRUB_CFG.replace(f"{self.WORDS}\n", f"{self.WORDS} {self.KARGS}\n", 1)
+        self.assertNotEqual(want, self.GRUB_CFG)
+        for _ in range(2):      # a second run changes nothing
+            rc, out, err = self.bash(body)
+            self.assertEqual(rc, 0, out + err)
+            self.assertNotIn("$6$salt", out + err)
+            self.assertEqual(cfg.read_text(), want)
+            self.assertEqual((cfg.stat().st_mode & 0o777, cfg.stat().st_ino), (0o600, inode))
+            self.assertEqual(farm.read_text().splitlines()[1:], [f'GRUB_CMDLINE_LINUX_DEFAULT="{self.DEFAULT} {self.KARGS}"'])
+            self.assertEqual(farm.stat().st_mode & 0o777, 0o644)
+        self.assertEqual([f.name for f in d.iterdir()], [farm.name])
+        self.assertFalse(password.exists())
+        self.assertEqual((self.t / "chpasswd.in").read_text(), "root:$6$salt$h4sh/x.y\ntester:$6$salt$h4sh/x.y\n")
+        self.assertEqual((self.t / "chpasswd.args").read_text(), "-e\n")
+
+        # What the installer didn't leave is refused, and grub.cfg left as it is.
+        def refused(why):
+            before = cfg.read_text()
+            rc, out, err = self.bash(body)
+            self.assertEqual((rc, why in out), (1, True), out + err)
+            self.assertEqual(cfg.read_text(), before)
+        cfg.write_text(self.GRUB_CFG.replace(f"rw  quiet splash fsck.mode=auto fsck.repair=preen resume=UUID={SWAP}", "ro quiet", 1))
+        refused("first entry isn't the one that the installer writes")
+        cfg.write_text(self.GRUB_CFG)
+        (self.t / "unparsable").write_text("")
+        refused("doesn't parse")
+        (self.t / "unparsable").unlink()
+        (d / "50_x.cfg").write_text("")
+        refused("grub.d isn't empty")
+        (d / "50_x.cfg").unlink()
+        grub.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+        refused("not the installer's")
+
+    @unittest.skipUnless(shutil.which("grub-script-check"), "no grub-script-check here")
+    def test_grub_takes_the_changed_menu(self):
+        f = self.t / "grub.cfg"
+        f.write_text(self.GRUB_CFG.replace(f"{self.WORDS}\n", f"{self.WORDS} {self.KARGS}\n", 1))
+        r = subprocess.run(["grub-script-check", str(f)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def check_boot(self, **change):
+        """The check boot's script, run here on a fake guest with CHANGE: its
+        exit status, its lines, and what /dev/console was given."""
+        g = {"cmdline": self.CMDLINE, "os-release": 'ID=debian\nVERSION_ID="13"\n', "vos": "0.7.0+git254.0883605-1", "hostname": self.NAME,
+             "consoles": "ttyS0                -W- (EC p a)    4:64\ntty0                 -WU (E  p  )    4:1\n", "state": "running", "failed": "",
+             "root_on": "/dev/vda3 ext4", "boot": "", "swap": "/dev/vda4", "janus": 0, "program": "/system/servers/vitruvian-login",
+             "grub.cfg": self.GRUB_CFG.replace(f"{self.WORDS}\n", f"{self.WORDS} {self.KARGS}\n", 1), "mode": 0o600, "fallback": "grub",
+             "root": "$6$a$b", "tester": "$6$a$b", "ssh": 0, "password": False, "adopted": False, "extra": False}
+        g.update(change)
+        t = self.t / "guest"
+        shutil.rmtree(t, True)
+        t.mkdir()
+        for f in ("cmdline", "consoles", "os-release", "grub.cfg"):
+            (t / f).write_text(g[f])
+        (t / "grub.cfg").chmod(g["mode"])
+        (t / "fstab").write_text("")
+        efi = t / "efi/EFI"
+        for f, text in (("Vitruvian/grubx64.efi", "grub"), ("Vitruvian/installed-by-vos", ""), ("BOOT/BOOTX64.EFI", g["fallback"])):
+            (efi / f).parent.mkdir(parents=True, exist_ok=True)
+            (efi / f).write_text(text)
+        for f, on in (("tester-password", g["password"]), ("90-backshot1.conf", g["adopted"]), ("efi/more", g["extra"])):
+            if on:
+                (t / f).write_text("x\n")
+        for name, text in {
+                "hostname": f"echo {g['hostname']}", "uname": f"echo {self.KVER}", "sleep": ":", "lsblk": ":", "df": ":",
+                "blkid": f"case $6 in /dev/vda3) echo {ROOT} ;; /dev/vda4) echo {SWAP} ;; esac",
+                "dpkg-query": f"echo '{g['vos']}'", "pgrep": "echo 42", "readlink": f"echo {g['program']}",
+                "systemctl": f"case \"$1 $2 $3\" in\n'is-system-running --wait ') echo {g['state']} ;;\n'--failed '*) echo '{g['failed']}' ;;\n"
+                             f"'is-active -q janus.service') exit {g['janus']} ;;\n'is-enabled -q ssh.service') exit {g['ssh']} ;;\n*) exit 9 ;;\nesac",
+                "swapon": f"[ $# = 1 ] || printf '{g['swap']}\\n'",
+                "findmnt": f"case \"$2 $3\" in\n'SOURCE,FSTYPE /') echo '{g['root_on']}' ;;\n'SOURCE /boot') [ -z '{g['boot']}' ] || echo '{g['boot']}' ;;\n"
+                           f"'SOURCE,FSTYPE {t}/efi') echo /dev/vda2 vfat ;;\nesac",
+                "getent": f"case \"$3$2\" in\nroot) echo 'root:{g['root']}:20000::::::' ;;\ntester) echo 'tester:{g['tester']}:20000::::::' ;;\nesac"}.items():
+            exe(self.bin / name, f"#!/bin/sh\n{text}\n")
+        rc, s, err = self.bash(f"name={self.NAME}\n{self.constants()}{self.heredoc_function('check_script')}check_script")
+        self.assertEqual(rc, 0, err)
+        for old, new in (("/proc/cmdline", "cmdline"), ("/proc/consoles", "consoles"), ("/etc/fstab", "fstab"), ("/etc/os-release", "os-release"),
+                         ("/boot/grub/grub.cfg", "grub.cfg"), ("/boot/efi", "efi"), ("/root/tester-password", "tester-password"),
+                         ("/etc/systemd/sleep.conf.d/90-backshot1.conf", "90-backshot1.conf"), (">/dev/console", "console")):
+            self.assertIn(old, s)
+            s = s.replace(old, f"{'>' if old[0] == '>' else ''}{t / new}")
+        r = subprocess.run([BASH, "-s"], input=s, capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout.splitlines(), (t / "console").read_text()
+
+    def test_check_boot(self):
+        rc, lines, console = self.check_boot()
+        self.assertEqual((rc, [x for x in lines if x.startswith("FAIL")]), (0, []))
+        self.assertEqual(len([x for x in lines if x.startswith("ok    ")]), 12)
+        self.assertEqual(console, re.search(r'^SERIAL_MARK="(.*)"$', self.make, re.M).group(1) + "\n")
+
+    def test_check_boot_fails_one_by_one(self):
+        good = self.GRUB_CFG.replace(f"{self.WORDS}\n", f"{self.WORDS} {self.KARGS}\n", 1)
+        for change, what in (
+                ({"state": "degraded"}, "the boot finished"), ({"failed": "x.service loaded failed failed x"}, "the boot finished"),
+                ({"hostname": "vostest"}, "hostname"), ({"os-release": 'ID=debian\nVERSION_ID="14"\n'}, "os-release"), ({"vos": "0.7.1"}, "os-release"),
+                ({"cmdline": self.CMDLINE.replace(f" {self.KARGS}", "")}, "the command line"),
+                ({"cmdline": self.CMDLINE.replace(f" resume=UUID={SWAP}", "")}, "the command line"),
+                ({"consoles": "tty0                 -WU (EC p  )    4:1\nttyS0                -W- (E  p a)    4:64\n"}, "/dev/console"),
+                ({"root_on": "/dev/vda2 ext4"}, "/ is ext4"), ({"boot": "/dev/vda1"}, "/ is ext4"),
+                ({"swap": "/dev/zram0"}, "the swap"), ({"swap": "/dev/vda4\\n/dev/zram0"}, "the swap"),
+                ({"grub.cfg": "### BEGIN /etc/grub.d/00_header ###\n" + good}, "grub.cfg is"), ({"grub.cfg": self.GRUB_CFG}, "grub.cfg is"),
+                ({"grub.cfg": good.replace("(Recovery)", "(Rescue)")}, "grub.cfg is"), ({"mode": 0o644}, "grub.cfg is"),
+                ({"fallback": "shim"}, "the ESP"), ({"extra": True}, "the ESP"),
+                ({"janus": 3}, "the login screen"), ({"program": "/usr/bin/pipewire"}, "the login screen"),
+                ({"ssh": 1}, "sshd is enabled"), ({"tester": "$6$a$c"}, "sshd is enabled"), ({"root": "!", "tester": "!"}, "sshd is enabled"),
+                ({"password": True}, "no "), ({"adopted": True}, "no ")):
+            with self.subTest(change=change):
+                rc, lines, _ = self.check_boot(**change)
+                failed = [x[6:] for x in lines if x.startswith("FAIL")]
+                self.assertEqual((rc, len(failed)), (1, 1), failed)
+                self.assertTrue(failed[0].startswith(what), failed)
+
+    # --- A whole build, with stand-ins: the rehearsal's guest mode, vm-run
+    # (its serial log), and ssh.
+
+    REHEARSAL = r"""#!/bin/bash
+set -eu
+[ "$VITRUVIAN_GUEST" = vitruvian070 ] && [ -s "$VITRUVIAN_GUEST_SETUP" ] && [ $# = 4 ]
+mkdir -p "$3/keys"
+echo k >"$3/keys/id_ed25519"; echo p >"$3/keys/id_ed25519.pub"
+echo vars >"$3/vars-disk.fd"; echo "not this one" >"$3/vars-rescue.fd"
+for f in bootstrap console-rescue console-vitruvian guest-setup; do echo "$f" >"$3/$f.log"; done
+echo disk >"$DISK_DIR/internal.qcow2"
+[ "$MODE" != install ] || { echo "FAILED: x"; exit 1; }
+echo INSTALLED
+"""
+    VM_RUN = r"""#!/bin/bash
+echo "$*" >"$T/vm-run.args"
+[ "$1" = --serial-log ] && : >"$2"
+[ "$MODE" != dead ] || exit 1
+[ "$MODE" = noserial ] || echo "bko-test-guest: this is the serial console" >"$2"
+: >"$T/up"
+for _ in $(seq 600); do [ ! -e "$T/off" ] || exit 0; "$REAL_SLEEP" 0.05; done
+"""
+    SSH = r"""#!/bin/sh
+for a; do cmd=$a; done
+[ -e "$T/up" ] || exit 255
+case $cmd in
+true) ;;
+"bash -s") cat >"$T/check-script"; echo "ok    all"; [ "$MODE" != check ] || { echo "FAIL  one"; exit 1; } ;;
+"python3 - list") cat >"$T/bs1-efi"; echo "BootCurrent: 0001"; [ "$MODE" != entry ] || printf 'Boot0003* Vitruvian\tHD(2,GPT,x)/File(y)\n' ;;
+"sync; systemctl poweroff") : >"$T/off" ;;
+*) exit 9 ;;
+esac
+"""
+
+    def build(self, mode="good"):
+        """make-vitruvian.sh with MODE's stand-ins, in a new OUT_DIR: its exit
+        status, its output and that directory."""
+        t = self.t / f"build-{mode}"
+        tv, fakes, tmp = t / "testvm", t / "bin", t / "tmp"
+        for d in (tv / "realworld/backshot1", fakes, tmp):
+            d.mkdir(parents=True)
+        shutil.copy(MAKE, tv / "make-vitruvian.sh")
+        shutil.copy(BS1 / "bs1-efi", tv / "realworld/backshot1/bs1-efi")
+        exe(tv / "realworld/vitruvian-bootstrap-qemu.sh", self.REHEARSAL)
+        exe(tv / "vm-run", self.VM_RUN)
+        exe(tv / "add-ssh-key.sh", "#!/bin/sh\n")
+        exe(fakes / "ssh", self.SSH)
+        exe(fakes / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.05\n")
+        exe(fakes / "qemu-img", f"#!/bin/sh\necho \"$@\" >>{t}/qemu-img.args\n")
+        for f in ("qemu-system-x86_64", "mkfs.xfs", "sfdisk", "ssh-keygen"):
+            exe(fakes / f, "#!/bin/sh\n")
+        if not shutil.which("setsid"):
+            exe(fakes / "setsid", '#!/bin/sh\nexec "$@"\n')
+        for f in (self.ISO, "rescue.img"):
+            (t / f).write_text("x")
+        r = self.run_make(t, {"TMPDIR": str(tmp), "T": str(t), "MODE": mode, "REAL_SLEEP": shutil.which("sleep")})
+        self.assertEqual(list(tmp.iterdir()), [], "the scratch is left")
+        return r.returncode, r.stdout + r.stderr, t / self.NAME
+
+    def run_make(self, t, env):
+        return subprocess.run([BASH, str(t / "testvm/make-vitruvian.sh"), self.NAME, str(t / self.ISO), str(t / "rescue.img"), str(t / self.NAME)],
+                              capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "PATH": f"{t}/bin{os.pathsep}{os.environ['PATH']}", "ADD_SSH_KEY": str(t / "testvm/add-ssh-key.sh"), **env})
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    def test_a_build(self):
+        rc, out, w = self.build()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('snapshot "fresh-install"', out.splitlines()[-1])
+        self.assertEqual(sorted(p.name for p in w.iterdir()), [
+            "bootstrap.log", "check-boot-firmware.txt", "check-boot-serial.log", "check-boot.txt", "first-boot-serial.log", "guest-setup.log",
+            "id_ed25519", "id_ed25519.pub", "install-serial.log", "install.log", "root-password", "uefi-vars.fd", "vitruvian070.qcow2", "vm-run-options"])
+        # What ht1.sh reads, as it reads it; the secrets are the owner's only.
+        # No console-passphrase: nothing is encrypted, so nothing is typed.
+        for f in ("id_ed25519", "root-password"):
+            self.assertEqual((w / f).stat().st_mode & 0o777, 0o600, f)
+        self.assertNotIn((w / "root-password").read_text().strip(), out)
+        self.assertEqual((w / "uefi-vars.fd").read_text(), "vars\n")
+        self.assertEqual((w / "vm-run-options").read_text(), self.OPTIONS + "\n")
+        self.assertEqual((w.parent / "vm-run.args").read_text(), f"--serial-log check-boot-serial.log {self.OPTIONS} --snapshot vitruvian070.qcow2\n")
+        self.assertEqual((w.parent / "qemu-img.args").read_text(), "snapshot -c fresh-install vitruvian070.qcow2\n")
+        self.assertIn("checks </dev/null 2>&1; exit $fail\n", (w.parent / "check-script").read_text())
+        self.assertEqual((w.parent / "bs1-efi").read_text(), (BS1 / "bs1-efi").read_text())
+        # A built guest is never overwritten.
+        before = {p.name: p.read_bytes() for p in w.iterdir()}
+        r = self.run_make(w.parent, {})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already exists; move it away", r.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in w.iterdir()}, before)
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout(1) here")
+    def test_builds_that_fail(self):
+        for mode, why in (("install", "the install failed (exit 1)"), ("dead", "the guest never answered on SSH"),
+                          ("check", "the check boot isn't right"), ("noserial", "isn't on the serial port"),
+                          ("entry", "a boot entry names a disk partition")):
+            with self.subTest(mode=mode):
+                rc, out, w = self.build(mode)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(why, out)
+                self.assertFalse((w.parent / "qemu-img.args").exists(), "a snapshot of a guest that isn't right")
+                kept = [p for p in w.iterdir() if p.name.startswith("failed-")]
+                self.assertEqual(len(kept), 1)
+                # The key, while the disk has no other copy of it.
+                if mode == "install":
+                    self.assertEqual((kept[0] / "id_ed25519").stat().st_mode & 0o777, 0o600)
+                    self.assertTrue((kept[0] / "vars-disk.fd").exists())
+                else:
+                    self.assertEqual([p.name for p in kept[0].iterdir()], ["vm-run.log"])
+
+    def test_vm_run_and_ht1_know_the_options(self):
+        options = re.search(r'^RUN_OPTIONS="(.*)"$', self.make, re.M).group(1)
+        self.assertEqual(options, self.OPTIONS)
+        vm_run = (TESTVM / "vm-run").read_text()
+        for word in options.split():
+            if word.startswith("--"):
+                self.assertRegex(vm_run, rf"(?m)^\s+{word}\) ", word)
+        # ht1.sh gives each boot a copy of the store only with these two.
+        ht1 = (TESTVM / "holttest1d/ht1.sh").read_text()
+        self.assertIn('GVARS=${GVFROM:-$GD/uefi-vars.fd}', ht1)
+        self.assertIn('" ${fw[*]} " == *" --no-secure-boot "*', ht1)
+
+    def test_refusals(self):
+        iso = self.t / "vos-0.7.1-trixie-amd64-uefi.iso"
+        good = self.t / self.ISO
+        for f in (iso, good):
+            f.write_text("x")
+        out = self.t / "elsewhere"
+        for args, why in (([self.NAME], "usage:"), (["vitruvian", "/x", "/y", "/z"], "NAME is vitruvian070"),
+                          ([self.NAME, "/nonexistent.iso", "/y", "/z"], "no such ISO"), ([self.NAME, str(iso), "/y", "/z"], "the ISO should be"),
+                          ([self.NAME, str(good), "/nonexistent.img", "/z"], "no such rescue image")):
+            r = subprocess.run([BASH, str(MAKE), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn(why, r.stderr)
+        for f in ("qemu-system-x86_64", "qemu-img", "mkfs.xfs", "sfdisk", "ssh", "ssh-keygen"):
+            exe(self.bin / f, "#!/bin/sh\n")
+        r = subprocess.run([BASH, str(MAKE), self.NAME, str(good), str(good), str(out)], capture_output=True, text=True, timeout=30,
+                           env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "ADD_SSH_KEY": str(good)})
+        self.assertEqual((r.returncode, out.exists()), (1, False))
+        self.assertIn("last part should be vitruvian070", r.stderr)
 
 
 if __name__ == "__main__":

@@ -332,6 +332,39 @@ ours that could never pass.
 that covers both the named disk and another one. sparky-bootstrap.sh has the same
 gap.
 
+## The private guest vitruvian070
+
+`testvm/make-vitruvian.sh vitruvian070 ISO TEST_IMG OUT_DIR` builds a guest for
+HoltTest1. It is private: not registered, and not in the vm-store. ht1.sh reads it
+through `HT_GUEST_DIR=OUT_DIR`. **It has not been built yet.**
+
+The install is the bootstrap's own, through the rehearsal's `VITRUVIAN_GUEST`
+mode, with the rehearsal's checks at the rescue boot and the first boot. The disk
+is a virtio one of the same size, and the firmware is OVMF without Secure Boot.
+BackShot1's bs1-adopt is not run.
+
+**What differs from a person's install:**
+
+1. What the bootstrap adds: root's SSH key, a drop-in that lets root log in by key
+   only, a host key made by the rehearsal, and an enabled `ssh.service`. Its header
+   also lists the small differences that come from running without the live desktop.
+2. Root and `tester` have one password. The installer locks root.
+3. In `/boot/grub/grub.cfg`, the linux line of the first entry ends with
+   `console=tty0 console=ttyS0,115200n8`. The rest of the file is as the installer
+   wrote it, with its mode.
+4. A new file, `/etc/default/grub.d/99-bko-test-guest.cfg`, has the same two words
+   for `update-grub`. It has no effect until the restore runs `update-grub`. Then
+   the restored system has the serial console too.
+
+`update-grub` is not run on the source, because it would replace the installer's
+menu. So the comparison shows what the restore changes for a real user ("What the
+restore would change").
+
+**No login prompt on the serial port.** The image masks
+`serial-getty@ttyS0.service` (read in the ISO), and the guest keeps that. HoltTest1
+logs in by SSH, so it needs none. The builder's check boot writes a line to
+`/dev/console` and looks for it on the serial port.
+
 ## What is left of the gate
 
 1. **bko-holt:** a comment on the Debian 13 row and

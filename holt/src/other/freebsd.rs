@@ -263,6 +263,35 @@ pub fn gpt_node(name: &str) -> Option<String> {
     glabel_node("gpt/", &gpt_label_bytes(name))
 }
 
+/// The names one driver's disks have beside their own, as (own, other):
+/// FreeBSD 14 and later call an NVMe disk nda0 and make /dev/nvd0, its name
+/// in older releases, a link to it; an fstab from then still has that one.
+/// The unit's number is the same (`disk_add_alias`).
+pub(super) const ALIASES: [(&str, &str); 2] = [("nda", "nvd"), ("sdda", "mmcsd")];
+
+/// NAME, one of the kernel's other names for a disk or a partition of it
+/// (nvd0p2), by the disk's own (nda0p2); None for any other name.
+pub(crate) fn own_name(name: &str) -> Option<String> {
+    ALIASES.iter().find_map(|(own, other)| {
+        let rest = name.strip_prefix(other)?;
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            .then(|| format!("{own}{rest}"))
+    })
+}
+
+/// The device spec SPEC by its disk's own name, where /dev has the other one
+/// as a link to it: /dev/nda0p2 for /dev/nvd0p2 (.eli too); else SPEC.
+pub(super) fn real_spec(sys: &Sys, spec: &str) -> String {
+    let (dev, eli) = spec
+        .strip_suffix(".eli")
+        .map_or((spec, ""), |d| (d, ".eli"));
+    let own = dev.strip_prefix("/dev/").and_then(own_name);
+    match own.filter(|own| sys.readlink(dev).as_ref() == Some(own)) {
+        Some(own) => format!("/dev/{own}{eli}"),
+        None => spec.to_string(),
+    }
+}
+
 /// The partition a device spec names: /dev/vtbd0p2, /dev/gpt/LABEL,
 /// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL;
 /// and `DragonFly`'s /dev/part-by-label/NAME.LETTER, the partition LETTER of
@@ -470,6 +499,7 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     // The disks among NAMES a device spec stands on, with the provider
     // that says so.
     let under = |spec: &str| -> Vec<(String, String)> {
+        let spec = &real_spec(sys, spec);
         let p = spec.strip_prefix("/dev/").unwrap_or(spec);
         let mut v: Vec<(String, String)> = geom
             .iter()
@@ -589,6 +619,7 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     let geom = geom_disks(&sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
     let mut on: Vec<String> = Vec::new();
     for v in vdevs {
+        let v = &real_spec(sys, v);
         let p = v.strip_prefix("/dev/").unwrap_or(v);
         match geom.iter().find(|(n, _)| n == p) {
             Some((_, disks)) => on.extend(disks.iter().cloned()),
@@ -816,7 +847,7 @@ pub fn try_report(
     // The partition a name stands for.
     let dev_of = |spec: &str| match &names {
         Some(n) => n.get(spec),
-        None => resolve(spec, &seen),
+        None => resolve(&real_spec(sys, spec), &seen),
     };
     // What --only-disk leaves out: the devices (disks and partitions) of
     // the disks not chosen, the pools only they hold, and the mounts of
@@ -1955,5 +1986,83 @@ pub(super) mod tests {
             }
         }
         assert!(dropped.is_empty(), "{dropped:#?}");
+    }
+
+    /// FreeBSD 14 and later call an NVMe disk nda0; an fstab from before has
+    /// /dev/nvd0p2, which the kernel makes a link to nda0p2.  The dump gives
+    /// those lines and mounts the partition, so load mounts / from it; the
+    /// second disk is the other number's.
+    #[test]
+    fn an_nvme_disks_older_name_is_its_partition() {
+        let nda = |tag: &str, links: bool| {
+            let mut data = gpt_disk(1, &[(UFS_T, 2048, 6000)]);
+            put_ufs(&mut data, 2048);
+            let (t, r, _) = uefi_ufs(tag, "/dev/nvd0p2", Some((data, "/dev/nvd1p1\t/data\tufs\trw")));
+            let mut answers = crate::sys::FakeRunner::default();
+            for (k, v) in &r.answers {
+                let own = |s: &str| s.replace("vtbd", "nda");
+                answers = answers.with(&own(k), &own(v));
+            }
+            for (n, old) in [("nda0", "vtbd0"), ("nda1", "vtbd1")] {
+                std::fs::rename(t.root().join("dev").join(old), t.root().join("dev").join(n)).unwrap();
+            }
+            if links {
+                for (l, to) in [("nvd0p2", "nda0p2"), ("nvd1p1", "nda1p1")] {
+                    t.symlink(&format!("/dev/{l}"), to);
+                }
+            }
+            (t, answers)
+        };
+        let devices = |v: &Value, list: &str, k: &str| -> Vec<Option<String>> {
+            let of = |e: &Value| e.get(k).and_then(Value::as_str).map(str::to_string);
+            v.arr_at(&["storage", list]).iter().map(of).collect()
+        };
+        let both = [Some("nda0p2".to_string()), Some("nda1p1".to_string())];
+        let (t, r) = nda("fbsd-nvd", true);
+        let (v, b, lines) = dump_and_plan(&t, r);
+        assert_eq!(devices(&v, "mounts", "device"), both);
+        assert_eq!(devices(&v, "fstab", "resolves_to"), both);
+        // The names stay as the source had them.
+        assert_eq!(
+            devices(&v, "fstab", "spec"),
+            [Some("/dev/nvd0p2".to_string()), Some("/dev/nvd1p1".to_string())]
+        );
+        let at = |d: &str| {
+            let p = ["storage", "disks", d, "partitions", if d == "0" { "1" } else { "0" }, "mounted_at"];
+            v.at(&p).map(Value::compact)
+        };
+        assert_eq!([at("0"), at("1")], [Some("[\"/\"]".into()), Some("[\"/data\"]".into())]);
+        assert!(!b.problems.iter().any(|p| p.contains("mounts /")), "{:?}", b.problems);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Mount:") && l.contains("/dev/vtbd4p2")),
+            "{lines:#?}"
+        );
+        // A name that is no link here is no disk's: the dump doesn't guess.
+        let (t, r) = nda("fbsd-nvd-none", false);
+        let (v, _, _) = dump_and_plan(&t, r);
+        assert_eq!(devices(&v, "mounts", "device"), [None, None]);
+    }
+
+    /// `MidnightBSD` 4.1 calls the disk itself nvd0 (kern.disks), a node and
+    /// no link: its lines are that disk's, as before.
+    #[test]
+    fn a_disk_that_is_nvd0_itself_keeps_its_name() {
+        let t = crate::testutil::Tree::new("fbsd-nvd-own");
+        t.file("/dev/nvd0p2", "").file("/dev/nda1p2", "");
+        t.symlink("/dev/nvd1p2", "nda1p2").symlink("/dev/nvd2p2", "nda1p2");
+        t.symlink("/dev/mmcsd0s1a", "sdda0s1a");
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        for (spec, is) in [
+            ("/dev/nvd0p2", "/dev/nvd0p2"),
+            ("/dev/nvd1p2", "/dev/nda1p2"),
+            ("/dev/nvd1p2.eli", "/dev/nda1p2.eli"),
+            // A link that leads elsewhere isn't the kernel's.
+            ("/dev/nvd2p2", "/dev/nvd2p2"),
+            ("/dev/mmcsd0s1a", "/dev/sdda0s1a"),
+            ("/dev/gpt/root", "/dev/gpt/root"),
+            ("zroot/ROOT/default", "zroot/ROOT/default"),
+        ] {
+            assert_eq!(real_spec(&sys, spec), is);
+        }
     }
 }

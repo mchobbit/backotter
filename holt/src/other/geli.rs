@@ -342,7 +342,8 @@ pub fn dump_partition(
                 .find(|e| {
                     e.spec == dev
                         || (e.spec.ends_with(".eli")
-                            && freebsd::resolve(&e.spec, seen).as_deref() == Some(f.name.as_str()))
+                            && freebsd::resolve(&freebsd::real_spec(sys, &e.spec), seen).as_deref()
+                                == Some(f.name.as_str()))
                 })
                 .map(|e| e.file.clone())
             {

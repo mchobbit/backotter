@@ -894,7 +894,8 @@ class RebootByWhatAnswers(Case):
             shutil.rmtree(m)
         (self.t / "sleeps").write_text("")
         (self.state(A100) / "rescue-ip").write_text(self.IP + "\n")
-        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(A100) / f).unlink(missing_ok=True)
         if what:
             self.machine(self.IP, A100)
             m = self.t / "m" / self.IP
@@ -922,7 +923,9 @@ class RebootByWhatAnswers(Case):
                 self.assertEqual((self.t / "m" / self.IP / "boot_id").read_text(), "2\n")
                 # backotter tried once (refused), never the stick's restart.
                 self.assertEqual([ln for ln in log if ln.startswith("backotter@")], [f"backotter@{self.IP} denied"])
-                self.assertTrue((self.state(A100) / "rescue-gone").exists())    # it was found up
+                # It was found up: no stick was restarted.
+                self.assertTrue((self.state(A100) / "stick-last").exists())
+                self.assertFalse((self.state(A100) / "rescue-gone").exists())
 
     def test_the_stick(self):
         self.at_the_address("stick")

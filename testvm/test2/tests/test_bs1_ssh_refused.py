@@ -52,6 +52,7 @@ case $who in backotter@*)
     if [ -s "$T/lost" ]; then
         case $l in *"$(cat "$T/lost")"*) printf '%s\n' "$who $l" >>"$T/log"
             says "Authenticated to ${who#*@} ([${who#*@}]:22) using \"publickey\"."
+            says "debug1: Sending command: $l"
             head -c 5 >/dev/null
             echo "Connection reset by ${who#*@} port 22" >&3; exit 255 ;; esac
     fi ;;
@@ -89,11 +90,16 @@ class Case(ST.Case):
         for n in names:
             (self.t / "m" / n).symlink_to(STICK)
         (self.state(A100) / "rescue-ip").write_text(STICK + "\n")
-        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(A100) / f).unlink(missing_ok=True)
         if drop:
             (self.t / "drop").write_text("%d %s\n" % drop)
         if lost:
             (self.t / "lost").write_text(lost)
+
+    def gone(self):
+        """Which of the two files are there: rescue-gone, stick-last."""
+        return [f for f in ("rescue-gone", "stick-last") if (self.state(A100) / f).exists()]
 
     def lines(self, name):
         p = self.t / name
@@ -168,7 +174,7 @@ class StaleAddress(Case):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual([ln for ln in log if ln.startswith("backotter@")], [f"backotter@{STICK} denied"])
                 self.assertTrue(log[-1].startswith("root@"), log[-1])
-                self.assertTrue((self.state(A100) / "rescue-gone").exists())
+                self.assertEqual(self.gone(), ["stick-last"])
                 for again in (["list"], ["plan", RUN], ["where"]):
                     r, log = self.go(*again, **env)
                     self.assertEqual(r.returncode, 0, r.stderr)
@@ -180,23 +186,89 @@ class StaleAddress(Case):
         asked first again from then on."""
         self.installed()
         self.go("list")
-        self.assertTrue((self.state(A100) / "rescue-gone").exists())
+        self.assertEqual(self.gone(), ["stick-last"])
         self.stick("a100.local")
-        (self.state(A100) / "rescue-gone").touch()
+        for f in ("rescue-gone", "stick-last"):     # and a reboot before
+            (self.state(A100) / f).touch()
         for n, args in enumerate((["list"], ["plan", RUN], ["phase2", RUN])):
             with self.subTest(args=args):
                 r, log = self.go(*args)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertTrue(log[-1].startswith(f"backotter@{STICK} "), log[-1])
-                self.assertFalse((self.state(A100) / "rescue-gone").exists())
+                self.assertEqual(self.gone(), ["rescue-gone"])
                 if n:
                     self.assertEqual([ln for ln in log if ln.startswith("root@")], [])
-        # find-rescue clears it too.
-        (self.state(A100) / "rescue-gone").touch()
+        # find-rescue clears both.
+        (self.state(A100) / "stick-last").touch()
         (self.state(A100) / "net").write_text("192.0.2.7/24\n")
         (self.t / "arp").write_text(f"? ({STICK}) at {ST.A100_MAC} [ether] on eth0\n")
         self.assertEqual(self.go("find-rescue", BS1_PREFIX="")[0].returncode, 0)
-        self.assertFalse((self.state(A100) / "rescue-gone").exists())
+        self.assertEqual(self.gone(), [])
+
+    def no_names(self):
+        """The machine restarted: the installed system at the stick's old
+        address, and none of its names reach it (no mDNS)."""
+        self.installed()
+        (self.t / "m/a100.local").unlink()
+        (self.t / "arp").write_text(f"? ({STICK}) at {ST.A100_MAC} [ether] on eth0\n")
+        for f in ("host-ip", "host-sweep"):
+            (self.state(A100) / f).unlink(missing_ok=True)
+
+    def found_by_its_mac(self):
+        r, log = self.go("find-host", BS1_PREFIX="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], f"HOST={STICK}")
+        self.assertLessEqual(len([ln for ln in log if ln.startswith("backotter@")]), 1, log)
+        # And no step asks it as backotter from then on.
+        r, log = self.go("list", BS1_PREFIX="")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([ln for ln in log if ln.startswith("backotter@")], [])
+
+    def test_a_step_while_the_stick_shuts_down(self):
+        """reboot, then list, which the stick still answers: the installed
+        system is found at its address all the same."""
+        (self.state(A100) / "net").write_text("192.0.2.7/24\n")
+        self.stick()
+        r, _ = self.go("reboot")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.gone(), ["rescue-gone", "stick-last"])
+        shutil.rmtree(self.t / "m/gone")
+        self.machine(STICK, A100)     # not down yet
+        r, log = self.go("list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(log[-1].startswith(f"backotter@{STICK} "), log[-1])
+        keep = self.gone()
+        self.no_names()
+        self.assertEqual(keep, ["rescue-gone"])
+        for f in keep:
+            (self.state(A100) / f).touch()
+        self.found_by_its_mac()
+
+    def test_a_stick_booted_and_restarted_by_hand(self):
+        """After a reboot: a step reaches the stick, then the machine is
+        restarted with no word to the driver."""
+        (self.state(A100) / "net").write_text("192.0.2.7/24\n")
+        self.stick()
+        self.assertEqual(self.go("reboot")[0].returncode, 0)
+        self.no_names()
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(A100) / f).touch()
+        self.found_by_its_mac()
+        for f in ("rescue-gone", "stick-last"):
+            self.assertIn(f, self.gone())
+        self.stick()
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(A100) / f).touch()
+        for args in (["plan", RUN], ["list"]):
+            r, log = self.go(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(log[-1].startswith(f"backotter@{STICK} "), log[-1])
+        keep = self.gone()
+        self.assertEqual(keep, ["rescue-gone"])
+        self.no_names()
+        for f in keep:
+            (self.state(A100) / f).touch()
+        self.found_by_its_mac()
 
     def test_a_stick_is_not_taken_for_the_installed_system(self):
         """Should it ever let root in: its marker says what it is."""
@@ -205,7 +277,7 @@ class StaleAddress(Case):
         (self.t / "m" / STICK / "stick").touch()
         (self.t / "drop").write_text("9 exit 96\n")     # so that root is tried
         self.go("list")
-        self.assertFalse((self.state(A100) / "rescue-gone").exists())
+        self.assertEqual(self.gone(), [])
 
     def test_another_testbeds_stick(self):
         self.stick(serial=X13)
@@ -448,7 +520,7 @@ class Again(unittest.TestCase):
         t = Path(tempfile.mkdtemp(prefix="bs1-again-"))
         self.addCleanup(shutil.rmtree, t, True)
         text = (TB.BS1 / "backshot1").read_text()
-        fns = "".join(re.search(rf"^{n}\(\) {{.*?\n^}}\n", text, re.M | re.S).group(0) for n in ("stick_wait", "again", "not_started"))
+        fns = "".join(re.search(rf"^{n}\(\) {{.*?\n^}}\n", text, re.M | re.S).group(0) for n in ("stick_wait", "again", "ssh_words", "not_started"))
         script = f"""set -euo pipefail
 STATE={t} OPTS=(-x) STICK_WAITS={waits} SENT=(0 0)
 die() {{ echo "$*" >&2; exit 1; }}
@@ -457,7 +529,7 @@ machine_check() {{ :; }}
 {fns}
 on_rescue() {{ [[ "${{OPTS[*]}}" == "-x -o LogLevel=DEBUG1 -E {t}/"* ]] || exit 9
     head -c 4 >>{t}/n; echo . >>{t}/n; printf '%s\n' "$WORDS" >>"${{OPTS[4]}}"; return {rc}; }}
-look() {{ on_rescue; }}
+other() {{ on_rescue; }}
 feed() {{ echo f >>{t}/f; echo "$1"; }}
 rc=0; {how} || rc=$?
 echo "$rc $(tr '\n' ' ' <{t}/n)${{OPTS[*]}}"
@@ -492,9 +564,39 @@ echo "$rc $(tr '\n' ' ' <{t}/n)${{OPTS[*]}}"
                 self.assertEqual(self.ends(255, self.FROM, words), "255 . -x")
 
     def test_a_look_counts_its_last_login(self):
+        """With -l alone: any other function gets the strict rule."""
         words = (self.FROM, self.LOGIN, self.FROM, self.CLOSED)
-        self.assertEqual(self.ends(255, *words, how="again look"), "255 . . . . -x")
-        self.assertEqual(self.ends(255, self.FROM, self.LOGIN, self.CLOSED, how="again look"), "255 . -x")
+        self.assertEqual(self.ends(255, *words, how="again -l other"), "255 . . . . -x")
+        self.assertEqual(self.ends(255, self.FROM, self.LOGIN, self.CLOSED, how="again -l other"), "255 . -x")
+        self.assertEqual(self.ends(255, *words, how="again other"), "255 . -x")
+        # Nor does another function go unchecked after a wait.
+        moved = "machine_check() { echo moved >&2; return 1; }; again "
+        self.assertEqual(self.ends(255, self.FROM, self.CLOSED, how=moved + "other"), "255 . -x")
+        self.assertIn("moved", self.said)
+        self.assertEqual(self.ends(255, self.FROM, self.CLOSED, how=moved + "-l other"), "255 . . . . -x")
+
+    def test_only_looks_are_looks(self):
+        text = (TB.BS1 / "backshot1").read_text()
+        looks = re.findall(r"^[^#\n]*\bagain (?:-q )?-l (\S+)", text, re.M)
+        self.assertEqual(sorted(looks), ["at_ip"] * 4 + ["stick_here"] * 2)
+        self.assertEqual(re.findall(r"^[^#\n]*\bagain (?:-q )?(?:at_ip|stick_here)", text, re.M), [])
+
+    def test_ssh_words(self):
+        """ssh's errors, and none of what DEBUG1 adds: a command's own line
+        breaks are kept in its log, whose messages end with CR LF."""
+        sent = "debug1: Sending command: sudo -n sh -c '\n  a=1\nConnection reset by me\ndebug1: x\n\n  b'"
+        lost = "client_loop: send disconnect: Broken pipe"
+        for last in (lost, self.RESET, "Timeout, server 192.0.2.54 not responding.", "some new error"):
+            with self.subTest(last=last):
+                crlf = [w + "\r" for w in ("Warning: Permanently added", self.FROM, self.LOGIN, sent, "debug1: pledge: fork", last)]
+                self.assertEqual(self.ends(255, *crlf), "255 . -x")
+                self.assertEqual(self.said, f"Warning: Permanently added\n{last}\n")
+                # The error right after the command.
+                self.assertEqual(self.ends(1, *crlf[:4], crlf[5]), "1 . -x")
+                self.assertEqual(self.said, f"Warning: Permanently added\n{last}\n")
+        # No CR anywhere: not ssh's own form, so nothing but DEBUG1's lines go.
+        self.assertEqual(self.ends(255, self.FROM, self.LOGIN, sent, lost), "255 . -x")
+        self.assertIn(lost, self.said)
 
     def test_input_is_made_afresh(self):
         self.assertEqual(self.ends(255, self.FROM, self.CLOSED, waits=1, how="again -i feed abcdefgh -- on_rescue"),

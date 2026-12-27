@@ -368,14 +368,17 @@ stick_wait() {
     echo "backshot1: the stick doesn't answer, or refuses this controller for a while: again in 20 s ($STICK_WAITS of 3)" >&2
     sleep 20
 }
-# again [-q] [-i FEED... --] COMMAND...: COMMAND (on_rescue, or a function that
-# calls it), and again after stick_wait while the stick's sshd refuses the
+# again [-q] [-l] [-i FEED... --] COMMAND...: COMMAND (on_rescue, or a function
+# that calls it), and again after stick_wait while the stick's sshd refuses the
 # connection.  Only where ssh's own words prove that nothing ran
 # (not_started): ssh ends 255 for a connection lost halfway too, and says
 # "Connection reset by" for either (OpenSSH 10.0).  Any other end counts at
 # once: a remote command's exit (96, 97), a login refused, no answer at all, a
 # connection lost after the login.  After each wait the machine at the address
 # is checked anew (machine_check).
+# -l: COMMAND only looks (stick_here, find-rescue's at_ip): it changes
+# nothing, may log in more than once, and checks the machine itself, so its
+# last login alone counts and machine_check isn't run.  Never for the rest.
 # -i: COMMAND's standard input is what FEED writes, run afresh for each try;
 # without it, /dev/null: never input that a first try may have read from.
 # SENT is then FEED's exit and COMMAND's.  -q (never with -i): COMMAND's
@@ -384,15 +387,15 @@ stick_wait() {
 # install: those are sent once, by on_rescue, whatever ssh says.
 SENT=(0 0)
 again() {
-    local quiet='' said rc look=yes feed=() opts=("${OPTS[@]}")
+    local quiet='' said rc look='' feed=() opts=("${OPTS[@]}")
     local OPTS=()
     if [[ $1 == -q ]]; then quiet=yes; shift; fi
+    if [[ $1 == -l ]]; then look=yes; shift; fi
     if [[ $1 == -i ]]; then
         shift
         while [[ $1 != -- ]]; do feed+=("$1"); shift; done
         shift
     fi
-    case $1 in on_rescue|as_root) look= ;; esac
     said=$(mktemp "$STATE/ssh-said.XXXXXX") || die "can't write in $STATE"
     while :; do
         SENT=(0 0)
@@ -402,13 +405,11 @@ again() {
         elif [[ -n $quiet ]]; then "$@" </dev/null 2>/dev/null || SENT=(0 $?)
         else "$@" </dev/null || SENT=(0 $?); fi
         OPTS=("${opts[@]}")
-        # Without what DEBUG1 adds.
-        [[ -n $quiet ]] || grep -vE '^(debug[1-3]: |Authenticated to |Transferred: sent |Bytes per second: sent )' "$said" >&2 || true
+        [[ -n $quiet ]] || ssh_words "$said" >&2
         [[ ${SENT[1]} -eq 255 ]] || { STICK_WAITS=0; break; }
         not_started "$said" "$look" || break
         stick_wait || break
-        # The address may be another machine's by now.  (A look, stick_here or
-        # find-rescue's, checks that itself.)
+        # The address may be another machine's by now.
         [[ -n $look ]] || ( machine_check rescue ) || break
     done
     rm -f "$said"
@@ -416,12 +417,25 @@ again() {
     [[ $rc -ne 0 ]] || rc=${SENT[0]}
     return "$rc"
 }
+# ssh_words FILE: what ssh says in FILE (ssh -E) without what DEBUG1 adds.
+# "Sending command:" has the command's own line breaks: ssh ends each message
+# with CR LF, and writes a CR within one as \015, so such a message goes on to
+# the next CR.  In a file without any CR (not ssh's), only the lines that
+# start as DEBUG1's go: rather a line too many than an error lost.
+ssh_words() {
+    awk '
+        NR == FNR { if (/\r$/) cr = 1; next }
+        more { if (/\r$/) more = 0; next }
+        /^debug[1-3]: / { more = cr && !/\r$/; next }
+        /^(Authenticated to |Transferred: sent |Bytes per second: sent )/ { next }
+        { print }' "$1" "$1"
+}
 # not_started FILE LOOK: ssh's words in FILE (ssh -E, LogLevel=DEBUG1) say that
 # it connected, and that the connection was dropped before the login.  They
 # must show how far it got: with no "Connecting to" (another LogLevel won, a
-# wrapper's say) the answer is no, and so it is with "Authenticated to",
-# which ssh writes before it sends the command.  LOOK: a look may be several
-# logins (stick_here) and changes nothing: its last one counts.
+# wrapper's say) the answer is no, and so it is with any "Authenticated to",
+# which ssh writes before it sends the command.  LOOK (again -l): the last
+# login alone counts.
 not_started() {
     awk -v look="$2" '
         /^debug1: Connecting to / { seen = 1; if (look != "") { login = 0; dropped = 0 } }
@@ -434,30 +448,40 @@ not_started() {
 # tried anywhere: one machine runs one system at a time.  Asked before any try
 # as root, and each time anew, as a login that is taken costs nothing.  Not
 # once `reboot` has restarted the stick or the installed system was found up
-# (STATE/rescue-gone), nor again in this process after a no (STICK_NOT): the
+# (STATE/stick-last), nor again in this process after a no (STICK_NOT): the
 # address may be the installed system's by now, whose sshd refuses backotter
-# as the stick's does root.  A no only means
-# that the installed system is looked for as before; a yes is never enough to
-# write, erase or reboot: machine_check comes before that all the same.
+# as the stick's does root.  A no only means that the installed system is
+# looked for as before; a yes is never enough to write, erase or reboot:
+# machine_check comes before that all the same.
 STICK_NOT=
 stick_first() {
-    [[ -z $STICK_NOT && -s $STATE/rescue-ip && ! -e $STATE/rescue-gone ]] || return 1
-    ! again -q stick_here || return 0
+    [[ -z $STICK_NOT && -s $STATE/rescue-ip && ! -e $STATE/stick-last ]] || return 1
+    ! again -q -l stick_here || return 0
     STICK_NOT=yes
     return 1
 }
 
-# host_seen: HOST is this testbed's installed system, by its disk: once its
-# marker's absence is checked too, the stick isn't up, so its address isn't
-# asked first any more (STATE/rescue-gone), which would be a refused login at
-# every step.  Not for good: find-rescue (to-stick's too) that finds the stick,
-# or a machine_check of it that passes, takes rescue-gone away, and at_host
-# asks the stick where the installed system doesn't answer, rescue-gone or not.
+# Two files, as they end at different times:
+# STATE/rescue-gone: the stick was restarted into the installed system, so its
+# address may be that system's next: host_sweep asks it too.  From the restart
+# (stick_left) until the stick is found again (stick_back: find-rescue,
+# wait-install).  Not until a step merely reaches the stick: that may be the
+# stick still shutting down, or one booted by hand that is restarted by hand.
+# STATE/stick-last: don't ask the stick first (stick_first).  From the restart
+# too, or once the installed system is found up (host_seen), until the stick
+# is found again or passes a machine_check.  It never hides a stick: at_host
+# asks it where the installed system doesn't answer, stick-last or not.
+stick_left() { : >"$STATE/rescue-gone" || true; : >"$STATE/stick-last" || true; }
+stick_back() { rm -f "$STATE/rescue-gone" "$STATE/stick-last"; }
+# host_seen [yes]: HOST is this testbed's installed system, by its disk, and
+# (yes: known already) without the stick's marker: the stick isn't up, and to
+# ask it first would be a refused login at every step.
 host_seen() {
-    [[ -s $STATE/rescue-ip && ! -e $STATE/rescue-gone ]] || return 0
+    [[ -s $STATE/rescue-ip && ! -e $STATE/stick-last ]] || return 0
     local marker=/cdrom/.disk/backotter.json
     [[ -z $BSD ]] || marker=/.disk/backotter.json
-    ! on_host "test ! -e $marker" </dev/null 2>/dev/null || : >"$STATE/rescue-gone" || true
+    [[ -n ${1:-} ]] || on_host "test ! -e $marker" </dev/null 2>/dev/null || return 0
+    : >"$STATE/stick-last" || true
 }
 
 # has_disk WHERE: whether the installed system (host) or the stick (rescue)
@@ -518,8 +542,7 @@ is_this_host() {
     HOST=$1
     { has_disk host && on_host "test ! -e $marker" </dev/null; } 2>/dev/null || rc=1
     HOST=$keep
-    # As host_seen.
-    [[ $rc -ne 0 || ! -s $STATE/rescue-ip || -e $STATE/rescue-gone ]] || : >"$STATE/rescue-gone" || true
+    [[ $rc -ne 0 ]] || host_seen yes
     return $rc
 }
 # host_sweep: as find-rescue sweeps for the stick, for the installed system:
@@ -610,7 +633,7 @@ machine_check() {
     done
     [[ $rc -eq 0 ]] || wrong_machine "$where" $rc
     # The stick is there after all: asked first again.
-    [[ $where != rescue ]] || { STICK_NOT='' STICK_WAITS=0; rm -f "$STATE/rescue-gone"; }
+    [[ $where != rescue ]] || { STICK_NOT='' STICK_WAITS=0; rm -f "$STATE/stick-last"; }
 }
 
 # ready_check: the testbed is ready, or nothing happens.
@@ -1061,7 +1084,7 @@ neigh_table() {
 # found_rescue IP: find-rescue's answer.
 found_rescue() {
     echo "$1" >"$STATE/rescue-ip.$$" && mv -f "$STATE/rescue-ip.$$" "$STATE/rescue-ip" || die "can't write $STATE/rescue-ip"
-    rm -f "$STATE/rescue-gone"
+    stick_back
     echo "RESCUE=$1"
 }
 
@@ -1568,7 +1591,7 @@ reboot_where() {
     local rc=0 ip=
     [[ ! -s $STATE/rescue-ip ]] || ip=$(cat "$STATE/rescue-ip")
     if [[ -n $ip ]]; then
-        again stick_here || rc=$?
+        again -l stick_here || rc=$?
         if [[ $rc -eq 0 ]]; then REBOOT_AT=rescue; return 0; fi
         [[ $rc -ne 96 ]] || wrong_machine rescue 96
         STICK_NOT=yes    # just asked
@@ -2433,22 +2456,22 @@ find-rescue)
         if [[ -n $BSD ]]; then
             # The FreeBSD stick: mdo, its marker at /.disk, the disk's ident
             # by diskinfo (which needs root).
-            if ! again -q at_ip 'mdo true && test -f /.disk/backotter.json && hostname' </dev/null; then
+            if ! again -q -l at_ip 'mdo true && test -f /.disk/backotter.json && hostname' </dev/null; then
                 why+=" $ip (not an unlocked FreeBSD rescue stick)"
                 continue
             fi
-            if ! again at_ip "for x in \$(sysctl -n kern.disks); do mdo diskinfo -v \$x; done 2>/dev/null | grep -q '^[[:space:]]*${INTERNAL_SERIAL}[[:space:]]*# Disk ident\.'" </dev/null; then
+            if ! again -l at_ip "for x in \$(sysctl -n kern.disks); do mdo diskinfo -v \$x; done 2>/dev/null | grep -q '^[[:space:]]*${INTERNAL_SERIAL}[[:space:]]*# Disk ident\.'" </dev/null; then
                 why+=" $ip (a rescue stick without disk $INTERNAL_SERIAL)"
                 continue
             fi
             found_rescue "$ip"
             exit 0
         fi
-        if ! again -q at_ip 'sudo -n true && test -f /cdrom/.disk/backotter.json && hostname' </dev/null; then
+        if ! again -q -l at_ip 'sudo -n true && test -f /cdrom/.disk/backotter.json && hostname' </dev/null; then
             why+=" $ip (not an unlocked rescue stick)"
             continue
         fi
-        if ! again at_ip "lsblk -dno SERIAL | grep -qx $INTERNAL_SERIAL" </dev/null; then
+        if ! again -l at_ip "lsblk -dno SERIAL | grep -qx $INTERNAL_SERIAL" </dev/null; then
             why+=" $ip (a rescue stick without disk $INTERNAL_SERIAL)"
             continue
         fi
@@ -2551,7 +2574,7 @@ reboot)
     # Sent once, whatever comes back.
     on_rescue "$STICK_RESTART" </dev/null || true
     # The stick's address may be the installed system's next (host_sweep).
-    : >"$STATE/rescue-gone" || true
+    stick_left
     ;;
 wait-host)
     limit=$(wait_limit BS1_WAIT_HOST 600) || exit 1
@@ -2977,7 +3000,7 @@ sys.stdout.write("".join(re.sub(r"\{([A-Z]+(?::[^{}]*)?)\}", sub, x) + "\0" for 
         rm -f "$blog"
         kexec_follow "$rowid" "$blog" "$limit"    # sets status
         if [[ $status == unseen ]]; then
-            : >"$STATE/rescue-gone" || true
+            stick_left
             [[ ! -s $blog ]] || tail -n 30 "$blog"
             echo "KEXEC=unseen"
             echo "backshot1: the stick went before $script's end was read: whether the installer started wasn't seen; wait-install $rowid finds out (the log so far: $blog)" >&2
@@ -2989,7 +3012,7 @@ sys.stdout.write("".join(re.sub(r"\{([A-Z]+(?::[^{}]*)?)\}", sub, x) + "\0" for 
             last=$(awk '/[^[:space:]]/ { l = $0 } END { print l }' "$blog" | tr -d '\r')
             [[ $last == "$ok" ]] || die "$script exited 0, but its last line isn't $ok (log: $blog)"
             # The stick's address may be the installed system's next (host_sweep).
-            : >"$STATE/rescue-gone" || true
+            stick_left
             echo "KEXEC=seen"
             echo "backshot1: $script handed over to its installer for $rowid (log: $blog): wait-install $rowid next" >&2
             exit 0
@@ -3055,7 +3078,7 @@ wait-install)
         # The stick first, and no try as root while it answers: that would
         # make it refuse this controller for a while (stick_wait).
         if [[ -s $STATE/rescue-ip ]] && has_disk rescue 2>/dev/null && out=$(as_root rescue "$look" 2>/dev/null </dev/null) && [[ -n $out ]]; then
-            rm -f "$STATE/rescue-gone"
+            stick_back
             if [[ $(sed -n 1p <<<"$out") != "$boot" ]]; then at=rescue; break; fi
             state=$(sed -n 3p <<<"$out")
             case $state in
@@ -3072,7 +3095,7 @@ wait-install)
             esac
         else
             # The stick's address may be the installed system's now (host_sweep).
-            : >"$STATE/rescue-gone" || true
+            stick_left
             if host_up 2>"$err"; then at=host; break; fi
             # The stick again, at another address maybe.
             if (( now >= sweep )); then

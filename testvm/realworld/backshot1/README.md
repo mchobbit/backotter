@@ -619,13 +619,18 @@ connection from the controller for 15 to 20 s: "Connection reset by peer" or
   answers, with its marker and the testbed's internal disk, the step doesn't
   try root.  If not, it looks for the installed system as before.  A stick
   booted by hand later is still found: `find-rescue`, or the first step that
-  reaches it, puts it first again.  `find-rescue` doesn't try root once the
-  network is known.
+  reaches it, puts it first again.  Two files in the state folder keep this:
+  `stick-last` (don't ask the stick first) and `rescue-gone` (the stick was
+  restarted, so the installed system may have its address by now, and is
+  looked for there too).  Only a stick that `find-rescue` or `wait-install`
+  finds clears `rescue-gone`: a step may have reached one that was still
+  shutting down.  `find-rescue` doesn't try root once the network is known.
 - **It asks a stick that refuses again**, every 20 s, three times, and says
   so.  That goes for every command that reads, copies files or tidies up on
   the stick.  It only does so when ssh's own log (`LogLevel=DEBUG1`) proves
   that the connection was dropped before the login, so nothing had run.  With
   a login in the log, or no proof either way, the step stops as it would have.
+  You see ssh's errors, but not the rest of that log.
   A command's input is made afresh for each try, and the internal disk is
   checked again after each wait.  The check before each step
   (`machine_check`) and `reboot` also ask again when nothing answers at all.

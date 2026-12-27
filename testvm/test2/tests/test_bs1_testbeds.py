@@ -47,7 +47,7 @@ exec 9>&-    # as ssh itself does with every descriptor but 0-2
 # LogLevel=DEBUG1 (the first LogLevel counts) they say how far it got (says).
 exec 3>&2
 level=
-says() { [ "$level" != DEBUG1 ] || echo "$*" >&3; }
+says() { [ "$level" != DEBUG1 ] || printf '%s\r\n' "$*" >&3; }
 for a; do [ "${l:-}" != -E ] || exec 3>>"$a"; l=$a; case $a in LogLevel=*) level=${level:-${a#*=}} ;; esac; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
 [ -d "$M" ] || { echo "ssh: $who: no route" >&3; exit 255; }
@@ -64,6 +64,7 @@ case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ ! -e "$M/no-login" ] || takes=none
 [ $login = $takes ] || { echo "$who: Permission denied" >&3; exit 255; }
 says "Authenticated to ${who#*@} ([${who#*@}]:22) using \"publickey\"."
+says "debug1: Sending command: $l"    # with its line breaks, as ssh's
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
 # drive_check's: the drive's files match, or with T/drive-check-real, the
@@ -412,19 +413,20 @@ class AnotherUp(Case):
     PAIRS = (("x13", X13, A100, "84:a9:38:9f:66:52"), ("a100", A100, X13, "1c:83:41:e8:f7:38"))
 
     def on_the_stick(self, serial, other, gone=False):
-        """GONE: rescue-gone is there (the stick booted again by hand, say)."""
+        """GONE: as reboot leaves it (the stick booted again by hand, say)."""
         for m in (self.t / "m").iterdir():
             shutil.rmtree(m)
         self.machine("thinkpad.local", other)
         self.machine("192.0.2.54", serial)
         (self.state(serial) / "rescue-ip").write_text("192.0.2.54\n")
-        (self.state(serial) / "rescue-gone").unlink(missing_ok=True)
-        if gone:
-            (self.state(serial) / "rescue-gone").touch()
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(serial) / f).unlink(missing_ok=True)
+            if gone:
+                (self.state(serial) / f).touch()
 
     def test_on_its_stick(self):
         """The stick answers first, and no name is tried as root; with
-        rescue-gone the names are, and the one that answers isn't it."""
+        stick-last the names are, and the one that answers isn't it."""
         for gone in (False, True):
             for conf, serial, other, _ in self.PAIRS:
                 shutil.rmtree(self.t / "backotter-work/backshot1-runs", ignore_errors=True)
@@ -575,7 +577,8 @@ class Penalty(Case):
         self.machine(self.STICK, serial)
         (self.t / "m" / self.STICK / "drops").write_text(str(drops))
         (self.state(A100) / "rescue-ip").write_text(self.STICK + "\n")
-        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)     # found, as find-rescue does
+        for f in ("rescue-gone", "stick-last"):     # found, as find-rescue does
+            (self.state(A100) / f).unlink(missing_ok=True)
 
     def sleeps(self):
         return len((self.t / "sleeps").read_text().splitlines())
@@ -675,7 +678,7 @@ class State(Case):
         self.assertEqual(self.go("reboot")[0].returncode, 0)
         self.assertTrue((self.state(A100) / "rescue-gone").exists())
         # And one that finds another address replaces it, whole (and the
-        # stick is there again: no rescue-gone).
+        # stick is there again: no rescue-gone, no stick-last).
         (self.t / "m/gone").rename(self.t / "m/192.0.2.70")
         (self.t / "arp").write_text(self.ARP)
         before = f.stat().st_ino
@@ -1383,7 +1386,8 @@ class Saved(Case):
         self.assertLess(log.index("root@a100.local save"), min(i for i, ln in enumerate(log) if "bs1-to-stick" in ln))
         shutil.rmtree(self.saved)
         (self.t / "m/a100.local").rename(self.t / "m/192.0.2.54")
-        (self.state(A100) / "rescue-gone").unlink()     # the stick again, found as find-rescue does
+        for f in ("rescue-gone", "stick-last"):     # the stick again, found as find-rescue does
+            (self.state(A100) / f).unlink()
         r, log = self.go("phase2", RUN)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.files(self.copy), self.want)

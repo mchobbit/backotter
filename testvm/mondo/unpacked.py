@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Sorts what differs between a system and its Mondo backup, unpacked onto one empty file
+system, by the reasons of judge.py.
+
+  unpacked.py compare DIR TESTVM       DIR is what old.sh leaves.  One line for each kind of
+                                       difference and its reason, the worst first
+  unpacked.py sets DIR TESTVM          the numbers of the sets that `compare` wants to look into
+
+There is no layout here and no boot stage, so that what these bring about is no reason.
+What Mondo left out goes by its own log.  judge.py asks for a dump and a layout: they are
+written here, with only the mounts in the one and nothing but Mondo's list in the other.
+
+Ends with 0, with 4 if a difference has no reason, and with 5 if the records prove nothing.
+"""
+import gzip
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import judge  # noqa: E402
+
+SETUP = "test set-up"
+
+
+def stand_ins(d):
+    log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
+    log = gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
+    line = re.search(rb"Excluding paths = '(.*)'", log)
+    note = {"code": "left_out", "text": " ".join(line[1].decode().split("|")) if line else ""}
+    mounts = [{"target": m["target"], "device": m["source"], "fstype": m["fstype"], "devno": m["maj:min"]}
+              for m in json.load(open(f"{d}/mounts.json"))["filesystems"]]
+    for name, what in (("layout", {"mondo": {"notes": [note], "open": []}, "storage": {}}), ("src-dump", {"storage": {"mounts": mounts}})):
+        with open(f"{d}/{name}.json", "w") as f:
+            json.dump({"note": "no real one: unpacked.py made it for judge.py", **what}, f)
+
+
+class Files(judge.Files):
+    def __init__(self, d, testvm):
+        super().__init__(d, testvm)
+        self.holt.BOOT_STAGE, self.esp, self.earlier = (), (), False
+
+    def rule(self, kind, p):
+        if kind == "extra" and p == "lost+found":
+            return "of the new ext4", SETUP
+        if kind == "selinux" and self.on_fat(p) and not self.label(p, self.a):
+            return "the label that the kernel shows on a FAT, which isn't one here", SETUP
+        return super().rule(kind, p)
+
+
+def compare(d, testvm):
+    f, out = Files(d, testvm), []
+    if not f.changed - {""}:
+        out.append((judge.HARNESS, "files", 1, "no list of what changed on the source since the backup began", ""))
+    judge.unpacked(d, f, f.read_layout(), out)
+    judge.files(d, f, out)
+    order = [judge.HARNESS, "COMPARE", judge.READ, "named", "same"]
+    out.sort(key=lambda r: order.index(r[0]))
+    for row in out:
+        print("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in row).encode("utf-8", "backslashreplace").decode())
+    return {judge.HARNESS: 5, "COMPARE": 4}.get(out[0][0], 0)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] not in ("compare", "sets"):
+        sys.exit(__doc__)
+    judge.Files = Files
+    stand_ins(sys.argv[2])
+    sys.exit({"compare": compare, "sets": judge.sets}[sys.argv[1]](*sys.argv[2:]))

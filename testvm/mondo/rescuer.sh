@@ -17,6 +17,8 @@
 #   rescuer.sh steps [LOAD-OPTION...]   the steps that the accepted page prints, as
 #                   printed; each `load` with the options as well
 #   rescuer.sh check                 bko-mondo check, of the whole backup
+#   rescuer.sh unpack DISK           all of it, without a layout, onto one new ext4 on
+#                   DISK, and fsmeta's record of that in dst.json.gz (old.sh)
 #
 # Each command's output is left in out/NAME.out and .err, its exit status and
 # seconds in out/steps.tsv.
@@ -149,6 +151,15 @@ steps() {
 
 check() { local a; mapfile -t a < <(medium_args); t check-media bko-mondo check "${a[@]}" --json; }
 
+unpack() {
+    local a rc; mapfile -t a < <(medium_args)
+    mkdir -p /mnt/unpacked && mkfs.ext4 -q -m 0 "$1" && mount "$1" /mnt/unpacked || return 1
+    t unpack bko-mondo unpack "${a[@]}" --target /mnt/unpacked; rc=$?
+    [ $rc = 0 ] || [ $rc = 4 ] || return $rc     # 4: something isn't as in the backup
+    umount /mnt/unpacked && mount -o ro "$1" /mnt/unpacked || return 1
+    python3 -B fsmeta.py record /mnt/unpacked dst.json.gz > out/dst-record.out 2>&1
+}
+
 case ${1:-} in
 record)
     o=$2; shift 2
@@ -159,6 +170,6 @@ record)
     [ -z "${SINCE:-}" ] || find $T -newerct "@$SINCE" -printf '%P\0' > changed || rc=1
     umount -R $T; vgchange -qan > /dev/null 2>&1; exit $rc ;;
 mount) shift; mount_tree "$@" ;;
-media | keep | sets | layout | accept | steps | check) "$@" ;;
+media | keep | sets | layout | accept | steps | check | unpack) "$@" ;;
 *) sed -n '2,/^set /s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

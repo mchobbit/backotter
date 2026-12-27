@@ -1202,6 +1202,53 @@ None of these changes what a record says, but for `mr-parted2fdisk`: the real
 one can print another table.  One cell of stage 2 also runs the original and
 keeps both texts.
 
+### Older systems and Mondo 3.3
+
+Written, and not run on a farm host yet.  Nobody has a real backup of Debian 11, Rocky
+Linux 9 or openSUSE Leap 15.6 here, nor one by Mondo 3.3.  `testvm/mondo/old.sh NAME PORT`
+makes them, the whole system each, and holds what `bko-mondo unpack --target` writes
+against the source.  There is no restored machine, so this proves the reading and nothing
+of a layout.
+
+| NAME | From | Mondo | Options | |
+|---|---|---|---|---|
+| `debian11` | the maker's cloud image | 3.2.2 | | afio, bzip2 |
+| `rocky9` | the same, the one with LVM | 3.2.2 | `-R -G -3` | star, gzip |
+| `leap15.6` | the same | 3.2.2 | `-Y -3` | afio, lzma |
+| `debian13-sv` | the disk that `cell.sh debian13-sv made` leaves | 3.3 | `-Y -3` | afio, xz |
+
+- **The images** are in `testvm/mondo/clouds.tsv`, with the maker's checksum list.
+  `cloud-fetch.sh NAME DIR` downloads one, from the hosts in the table only; its SHA-256
+  then goes into the table, and `old.sh` takes no image without that.  The machine gets a
+  key made for the run, and no password.  It is never published.
+- **What is compared**: `unpacked.py`, by the reasons of `judge.py`, but none that has to do
+  with a layout or with bko-holt's boot stage.
+- **Mondo 3.3** is the development snapshot of 2026-03-07.  As it is, it makes no backup on
+  any machine: `src33.sh` says what is changed for that, in four places, and `recipe.sh`
+  works around two more faults (`MONDO=3.3`).  None changes a record.  Tried on 2026-12-27
+  with a small backup (`-I`) on an ARM machine, in namespaces of its own and with stand-ins
+  for disks, mounts and btrfs: Mondo finished, and `bko-mondo check` found no damage.
+
+What 3.3's media have that 3.2.2's haven't (source, `mindi` 1473 to 1530 and 2417 to 2455;
+all but `mbr.bin` seen in that small backup).  bko-mondo reads none of it today:
+
+- the log on the medium has the whole of `btrfs subvolume list -a /`, below "btrfs
+  subvolumes layout is:": every subvolume with its number and its parent, those too that
+  nothing mounts.  With 3.2.2 such a one is lost without a word of it in the records;
+- `tmp/create-btrfs-subvol`, `tmp/mount-btrfs-subvol` and `tmp/umount-btrfs-subvol` in
+  `all.tar.gz`: scripts.  They are right only where a single subvolume lies directly in
+  the top of the btrfs, as openSUSE's `@`; with Debian's `@rootfs` and `@home` the names
+  run into one another.  The list in the log is the better source;
+- both only if fstab has `subvol=` as the *first* option.  `old.sh` puts it there;
+- `tmp/mbr.bin` and `tmp/gptmbr.bin`, syslinux's, if the machine has them: nothing of the
+  machine's own.
+
+Other differences: `-Y` makes `.xz`, not lzma, though the record is still `use-lzma`; with
+`-z` there is no list of ACLs, for the program is looked up by a wrong name, but the lists
+of attributes have the ACLs in them; `mountlist.txt` has one line for a btrfs that fstab
+mounts several times, where 3.2.2 has several that run on.  bko-mondo read the first two in
+the small backup.
+
 ### Judging a guess
 
 The comparison is one program for all tiers.  It walks the layout and the

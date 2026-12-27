@@ -2894,6 +2894,12 @@ pub struct Prepared<'a> {
 /// Scans the disks here, maps the source disks onto them and, with
 /// --fit-largest, fits the layout to their sizes.
 pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a> {
+    let p = prepare_inner(layout, opts, sys);
+    crate::cap::cap("prepare", "", || format!("{:?}\n{:?}\n{:?}\n{:?}\n{}", p.mapping.problems, p.mapping.notes, p.mapping.pairs, p.fit.disks, p.layout.v.compact()));
+    p
+}
+
+fn prepare_inner<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a> {
     // --pools: the layout without the pools it leaves untouched, and their
     // disks; a --map of one of those, or a target holding one, refused.
     let only = (!opts.pools.is_empty()).then(|| layout.only_pools(&opts.pools));

@@ -97,7 +97,9 @@ pub fn probe_all(src: &dyn ByteSource) -> Vec<Content> {
     if src.size() == 0 {
         return Vec::new();
     }
-    PROBERS.iter().filter_map(|p| p(src)).collect()
+    let v: Vec<Content> = PROBERS.iter().filter_map(|p| p(src)).collect();
+    crate::cap::cap("probe", "", || content_json(&v).compact() + &format!("{:?}", v.iter().map(|c| c.extra.clone()).collect::<Vec<_>>()));
+    v
 }
 
 /// The device's content for the report: its main signature, and the names

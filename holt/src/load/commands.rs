@@ -976,6 +976,23 @@ fn timeshift_snapshot<'a>(
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
+    let b = build_inner(layout, opts, mapping);
+    crate::cap::cap("build", "", || {
+        let mut o = String::new();
+        for (s, cs) in &b.stages {
+            for c in cs {
+                o += &format!("{} {c:?}\n", s.name());
+            }
+        }
+        for c in &b.open {
+            o += &format!("open {c:?}\n");
+        }
+        o + &format!("{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}", b.problems, b.notes, b.made, b.pools, b.filesystems, b.datasets, b.mount_points, b.md_left_out)
+    });
+    b
+}
+
+fn build_inner(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let mut b = Builder {
         layout,
         opts,

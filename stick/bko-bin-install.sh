@@ -9,6 +9,10 @@
 # In order, and nothing in bko-bin is touched before all of it held:
 #   - the round's SHA256SUMS (and linux-arm64's own) check, and name every
 #     PLATFORM/restic-bko and rustic-bko there;
+#   - no PLATFORM/rustic-bko.digest there says "profile fast" (build-round.sh's
+#     BKO_PROFILE and BKO_GUEST_PROFILE): what is in bko-bin ships in the
+#     images.  BKO_ALLOW_FAST_PROFILE=1 takes such a round anyway, with a
+#     WARNING; setting it is the user's call alone;
 #   - no bko-bin.prev-YYYYMMDD of today is there (a second set in one day
 #     would be put inside it, or over it: move it away first);
 #   - images/.round.lock is free (an image round's plan checked the set) and
@@ -53,7 +57,13 @@ checked() {
 [[ -f $SRC/linux/rustic-bko && -f $SRC/linux/restic-bko ]] || die "$SRC has no linux/restic-bko or linux/rustic-bko"
 [[ ! -L $DST ]] || die "$DST is a link"
 checked "$SRC" || die "$SRC isn't a whole round (above)"
-[[ ! -e $PREV && ! -L $PREV ]] || die "$PREV is there: move it away first (it is the set from before today's last install)"
+fast=$(cd "$SRC" && grep -lE '^profile fast( |$)' -- */rustic-bko.digest 2>/dev/null | sed 's|/.*||' | tr '\n' ' ')
+if [[ -n $fast && ${BKO_ALLOW_FAST_PROFILE:-} != 1 ]]; then
+    die "$SRC has a rustic-bko of the fast profile for ${fast% }: build the round again with stick/build-round.sh," \
+        "without BKO_PROFILE=fast and BKO_GUEST_PROFILE=fast, and test it (BKO_ALLOW_FAST_PROFILE=1 takes it as it is: the user's call)"
+fi
+[[ -z $fast ]] || echo "bko-bin-install: WARNING: a rustic-bko of the fast profile for ${fast% }: taken anyway (BKO_ALLOW_FAST_PROFILE=1)" >&2
+[[ ! -e $PREV && ! -L $PREV ]] || die "$PREV is there: move it away first (it is the set from before today's last install or promotion)"
 if [[ -d $I ]]; then
     exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"
     flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"

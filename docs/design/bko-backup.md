@@ -3134,7 +3134,9 @@ the other way); BB15 follows on the user's go.
   since 2026-12-27 with an arm64 `bko-mondo` of the same commit too.
 - **bko-bin.**  `stick/bko-bin-install.sh ROUND` puts a round's archivers in
   bko-bin, under the round's lock and every image build's, the set before
-  kept as `bko-bin.prev-YYYYMMDD` (it was done by hand until now).
+  kept as `bko-bin.prev-YYYYMMDD` (it was done by hand until now).  It refuses
+  a round with a rustic-bko of the fast profile (build-round.sh's default is
+  release).
 - **promote-bins.sh** carries backup-bin as a fifth set.  One that isn't whole
   (above) goes nowhere; a source with none is said, and fails only when
   `--sets` names it.
@@ -3227,7 +3229,7 @@ at all.  Steps 4, 10 and 12 are the ones that change what the farm uses.
 
     # 2. The archivers' round, both architectures (the forks' heads: rustic .10 or later).
     #    Refresh the claim while it and the runs below live: farm-claim refresh --owner linux-og --hours 72
-    BKO_GUEST_PROFILE=release stick/build-round.sh --arch all rel19
+    stick/build-round.sh --arch all rel19
     #    Each host SticTest2 will use that built none of it:
     stick/build-round.sh --dist-only --dist-hosts HOST,HOST rel19
 

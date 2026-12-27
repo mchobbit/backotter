@@ -644,10 +644,12 @@ Then:
     backshot1 --on x13 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
-`verify`, and stops at the first failure.  `--phase1` in place of NAME takes
-a new backup first, with `phase1 --detach`, and the rounds restore that run
-(the refusals below then read its baseline).  `--erase-serial`, the internal
-disk's serial number from the conf, is the authorization that
+`verify`, and stops at the first failure.  After each `verify`, passed or
+failed, it does `save-run` ("A run's copy on the controller"): a copy that
+fails is a warning, and the round's result stands.  `--phase1` in place of
+NAME takes a new backup first, with `phase1 --detach`, and the rounds restore
+that run (the refusals below then read its baseline).  `--erase-serial`, the
+internal disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
 any left over) and deleted again by each round's `reboot`, and the restore
@@ -2968,8 +2970,9 @@ is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
 more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
 the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
-found before the first boot, which nothing can make again): `save-run NAME`
-after a restore adds it to the copy, and `put-run` leaves it here.
+found before the first boot, which nothing can make again): `cycle` adds it to
+the copy after each `verify`, passed or failed; after a restore by hand,
+`save-run NAME` does.  `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
 
@@ -4238,14 +4241,26 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
-**It is a note to the restore so far: it has never run on a real machine**, so
-what it finds, or that it couldn't be made, is printed, again among the
-restore's last lines, and stops nothing there.  `verify` reads `strict.txt`: an
-entry `restored wrong` (below) is a failed check, and anything else it found,
-or that it couldn't be made, was left out or isn't there, is said, again just
-before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
+**It is a note to the restore so far**: what it finds, or that it couldn't be
+made, is printed, again among the restore's last lines, and stops nothing
+there.  `verify` reads `strict.txt`: an entry `restored wrong` (below) is a
+failed check, and anything else it found, or that it couldn't be made, was
+left out or isn't there, is said, again just before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
 difference, or none being made, fail the restore, before the boot loader is
 redone.
+
+It has run on a real machine three times, all on the A100 (Linux, UEFI,
+LUKS2, ext4), and neither it nor the layout comparison (below) found a
+difference:
+
+- MX Linux 25.4, `debian-13-20261225-091458` (docs/design/mx.md);
+- Mageia 10 with `--luks`, `mageia-10-20261226-202611`
+  (docs/design/mageia.md, "What F21 found");
+- LMDE 7, `linuxmint-7-20261227-055550` (docs/design/lmde.md).
+
+Both become `check` after one clean btrfs run and one clean ZFS or FreeBSD
+run (the user, 2026-12-27): a false difference under `STRICT=check` leaves a
+machine that can't boot.
 
 The source keeps running between its baseline and its backup, a minute or
 more, and what it changed meanwhile is no fault.  The snapshot's own metadata
@@ -4288,9 +4303,10 @@ disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
 500 characters it has only the part around the first difference, marked
 `(cut: ...)`, and the two dumps have the whole.
 
-**It is a note so far: it has never run on a real machine**, so what it finds,
-or that it couldn't be made, is printed, again just before the `RESULT`, and
-stops nothing.  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
+**It is a note so far**: what it finds, or that it couldn't be made, is
+printed, again just before the `RESULT`, and stops nothing.  Its clean runs on
+real machines, and when it becomes `check`, are the strict comparison's
+(above).  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
 check.
 
 `judge.py` knows what two boots of one virtual machine may differ in.  A real

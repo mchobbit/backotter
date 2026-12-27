@@ -387,6 +387,10 @@ isn't set.  An unknown `BS2_WORD` writes none (with a note), even with
 `BS2_LEDGER=1`.  `BS2_NO_LEDGER` always wins: no rows, no note (the
 leftovers set and shrink set it).  The ledger is append-only, so stray rows
 can't be removed later.  The PASS skip (`done()`) reads the ledger as before.
+A row's `copy` is the copy of the repo that ran the case (`bs2-wt`, or `BS2_WT`'s),
+its `attempt` 2 when a HARNESS result was run again, and a tier 0 PASS with no
+dry runs (the plan and its invariants alone) says `extra.dry_runs` false.  Rows
+from before 2026-12-27 all say `bs2-wt` and attempt 1, and never `dry_runs`.
 Test2's planners never read these rows: `ledger.view()` gives them only when
 asked (`bs2=True`).
 

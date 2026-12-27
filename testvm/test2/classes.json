@@ -71,15 +71,15 @@
       "pair_why": "a cell runs only where an image round would ship its two binaries together (stick/img_round.py's rescue_check of rescue-bin's COMMIT and the last commit to change bko-holt's code), so not while rescue-bin is behind holt/: plan.py's rescue_unfit makes it not-runnable and a note names it. Where it runs, any change of bko-holt's program makes it due (rule holt:pair): ImgTest2 wants a PASS of the next image's own two. That is about 62 guest-minutes for the seven, once per refresh of rescue-bin",
       "images_from": "20261224",
       "images_from_why": "an image built from that day on (its file name's date; none: too) needs a +rescue PASS of its own bko-rescue and bko-holt together. An older one is tested without: with no run at its bko-rescue's sha256, or only another bko-holt's PASS, the plan, its row and the report say so. A FAIL of an image's own two refuses it, and so does another bko-holt's at that sha256 where its own two have no PASS",
-      "in_sweep": false,
-      "in_sweep_why": "SweepTest2 isn't widened (CLAUDE.md) and has no ImgTest2 child; HoltTest2 and HoltTest2All have the cells"
+      "in_sweep": true,
+      "in_sweep_why": "DECISION(rescue-in-sweep): yes. Alternative: only HoltTest2 and HoltTest2All. User, 2026-12-27. An exception to CLAUDE.md's 'Do not widen SweepTest2'; about 65 guest-minutes a sweep. While rescue-bin is behind bko-holt they are not runnable (pair_why), which fails no sweep and leaves none incomplete: its report names them"
     },
     "json": {
       "about": "The +json cells (docs/design/rescue-tui.md, 'The +json cells'): the plain run's rebuild and verify again with --json, which is how bko-rescue runs load, and held to the text run: its commands, load.log and verdict, every event and document by holt_schema.py. One stacked source with key files on Linux (LUKS on md RAID, LVM, two disks) and one on FreeBSD (GELI under ZFS). The +rescue cells run load --json to its end on all seven platforms, but off plain sources, and read its events only as far as bko-rescue does; that code is the same on every platform, so a +json cell on the other five would add nothing",
       "protocol": ["holt/src/json.rs", "holt/src/load/jsonout.rs", "holt/src/load/exec.rs", "holt/src/load/codes.rs", "holt/src/load/plan.rs", "holt/src/load/status.rs"],
       "protocol_why": "load --json's own code: its documents and events (json.rs, jsonout.rs), the run that writes them (exec.rs), the problems' codes, plan --json and status --json. A change to one makes the cells due; any other bko-holt change does what it does to a +bigger or +oneshot cell. Both take about 12 guest-minutes, and 12 of the 20 HoltTest2 waves that holt code made due from 2026-12-08 to 12-17 would have had them",
       "in_sweep": false,
-      "in_sweep_why": "as holt.rescue's: SweepTest2 isn't widened; HoltTest2 and HoltTest2All have the cells"
+      "in_sweep_why": "SweepTest2 isn't widened (CLAUDE.md); HoltTest2 and HoltTest2All have the cells"
     },
     "variant_stages": ["partition", "assemble", "close"],
     "pins": {},

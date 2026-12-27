@@ -665,6 +665,13 @@ else
     chown -h m:m $W/* 2>/dev/null
     for l in $W/*; do [ -L "$l" ] && [ ! -e "$l" ] && { echo "$l: target gone" >&2; exit 2; }; done
     echo "== $G: building: ${cmd[*]}"
+    # What builds it, for rebuild-build.json: the commit this copy of testvm/ is of
+    # (sync-hosts.sh's stamp), and the builder script as it is now.
+    tree=$(awk 'NR == 1 { print $1 }' $T/.backotter-commit 2>/dev/null | tr -cd 'A-Za-z0-9._-')
+    sum=none
+    for b in "${cmd[@]}"; do
+        case $b in $T/make-*.sh) sum=$(sha256sum <"$b" | cut -d' ' -f1); break ;; esac
+    done
     t0=$(date +%s)
     { [ ${#USED[@]} = 0 ] || echo "== rebuild-one.sh: inputs: ${USED[*]}"; } >$W/build.log
     (cd $W && "${cmd[@]}") >>$W/build.log 2>&1
@@ -673,8 +680,8 @@ else
     echo "== $G: builder exit $rc after $(( $(date +%s) - t0 )) s"
     tail -5 $W/build.log
     left=""; [ $rc = 0 ] || left=$(leftovers)
-    printf '{"guest": "%s", "build_exit": %d, "build_s": %d, "leftovers": "%s", "inputs": "%s"}\n' \
-        $G $rc $(( $(date +%s) - t0 )) "$left" "${USED[*]-}" >$W/rebuild-build.json
+    printf '{"guest": "%s", "build_exit": %d, "build_s": %d, "leftovers": "%s", "inputs": "%s", "testvm_commit": "%s", "builder_sha256": "%s"}\n' \
+        $G $rc $(( $(date +%s) - t0 )) "$left" "${USED[*]-}" "${tree:-none}" "${sum:-none}" >$W/rebuild-build.json
     [ -n "$left" ] && echo "== $G: left behind: $left"
     [ $rc = 0 ] && [ -e $W/$IMG.qcow2 ] || { echo "== $G: build failed"; exit 1; }
 fi

@@ -1087,6 +1087,10 @@ def main() -> int:
     a = ap.parse_args()
     if a.keep_max is not None and not a.keep_failed:
         ap.error("--keep-max needs --keep-failed")
+    known = [*ALL, *STACK_CASES, "Q43r", "Q44r"]
+    unknown = [c for c in (a.cases.split(",") if a.cases else []) if c not in known]
+    if unknown:
+        ap.error(f"--cases: no such case: {', '.join(c or repr(c) for c in unknown)}")
     if a.room:
         d, how = room_needed(a, a.cases.split(",") if a.cases else list(ALL))
         for line in how:
@@ -1411,7 +1415,8 @@ def main() -> int:
         log(f"{c}: {'FAIL: ' + '; '.join(bad[c]) if c in bad else ('PASS' if c in res.fails else 'not run')}")
     for c in skipped:
         log(f"{c}: SKIP (its image wasn't given)")
-    return 1 if bad else 0
+    # A case without a result never ran: no pass.
+    return 1 if bad or any(c not in res.fails for c in cases) else 0
 
 
 def virtual_size(path: str) -> int:

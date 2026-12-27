@@ -179,6 +179,7 @@
 {HOME}/backotter-work/*-scratch	leftover	days=14	archive-then-delete	attic
 {HOME}/backotter-work/roundrel*	leftover	newest=2,days=14	archive-then-delete	attic	*	a release round's outputs
 {HOME}/backotter-work/holt-bin.prev-*	leftover	newest=2,days=14	archive-then-delete	attic
+{HOME}/backotter-work/bko-bin.prev-????????	leftover	newest=1,days=14	archive-then-delete	attic	*	the set that bko-bin-install.sh or promote-bins.sh replaced
 {HOME}/backotter-work/bko-bin.*	leftover	days=14	archive-then-delete	attic
 {HOME}/backotter-work/rel[0-9]*	leftover	days=14	archive-then-delete	attic
 /bkoscratch/rel[0-9]*-s[0-9]*	leftover	days=14	archive-then-delete	attic

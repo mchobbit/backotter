@@ -26,8 +26,10 @@
                                from it), then, detached and holding that lock shared, from
                                ~/backotter-work: WEAR_TAG=rebuild:TAG CMP_CMD="env REBUILD_DIR=DIR
                                DIR/testvm/rebuild-one.sh" cmp-run.sh TAG 1 GUEST=D%M; its exit (the
-                               job's, from cmp-logs/TAG/done) lands in DIR/rebuild-on/TAG.exit
-  status DIR TAG               JSON {"exit": N|null, "log": the last lines}
+                               job's, from cmp-logs/TAG/done) lands in DIR/rebuild-on/TAG.exit;
+                               it holds DIR/rebuild-on/TAG.lock as long as any of it runs
+  status DIR TAG               JSON {"exit": N|null, "died": the job is gone and left no exit
+                               (false without a TAG.lock), "log": the last lines}
 
 Environment: BKO_REBUILD_INPUTS (ROOT, default /bkoscratch/rebuild-inputs), BKO_REBUILD_SSH (the
 ssh words for SRC, default ssh -o BatchMode=yes -o ConnectTimeout=15), BKO_CMP_RUN (default
@@ -245,25 +247,39 @@ def cmd_start(args):
            f"{q(cmp)} {q(tag)} 1 {q(guest + '=' + disk + '%' + mem)}; "
            f"rc=$(awk -v g={q(guest)} '$1 == g {{ r = $2 }} END {{ print r }}' cmp-logs/{q(tag)}/done 2>/dev/null); "
            f"echo \"${{rc:-99}}\" >{q(ex)}.tmp && mv {q(ex)}.tmp {q(ex)}")
+    lock = os.open(os.path.join(d, "rebuild-on", tag + ".lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(lock, fcntl.LOCK_EX)
     log = open(os.path.join(d, "rebuild-on", tag + ".log"), "w")
     p = subprocess.Popen(["bash", "-c", job], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         pass_fds=(fd,), start_new_session=True)
+                         pass_fds=(fd, lock), start_new_session=True)
     print(json.dumps({"pid": p.pid, "dir": d, "tag": tag, "log": log.name}))
+
+
+def exit_of(d, tag):
+    try:
+        return int(open(os.path.join(d, tag + ".exit")).read().strip())
+    except (OSError, ValueError):
+        return None
 
 
 def cmd_status(args):
     if len(args) != 2:
         die("status DIR TAG", 2)
     d = os.path.join(os.path.abspath(home(args[0])), "rebuild-on")
-    try:
-        rc = int(open(os.path.join(d, args[1] + ".exit")).read().strip())
-    except (OSError, ValueError):
-        rc = None
+    rc, died = exit_of(d, args[1]), False
+    if rc is None:
+        try:
+            with open(os.path.join(d, args[1] + ".lock")) as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            rc = exit_of(d, args[1])        # again: it may have ended since
+            died = rc is None
+        except OSError:                     # held: it runs; or no lock file
+            pass
     try:
         tail = open(os.path.join(d, args[1] + ".log"), errors="replace").read().splitlines()[-8:]
     except OSError:
         tail = None
-    print(json.dumps({"exit": rc, "log": tail}))
+    print(json.dumps({"exit": rc, "died": died, "log": tail}))
 
 
 CMDS = {"list": cmd_list, "listdir": cmd_listdir, "copy": cmd_copy, "check": cmd_check,

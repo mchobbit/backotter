@@ -61,7 +61,10 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - The checkout is shared with other sessions. Run `git status` first, stage only
   your own hunks (explicit pathspecs, `git add -p`, or `git apply --cached`),
   and never revert, stash, reset or commit another session's uncommitted work.
-  Commit under the lock: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; git commit ...; rmdir /tmp/bko-commit.lock`.
+  Commit under the lock, and never into an open merge: `until mkdir /tmp/bko-commit.lock 2>/dev/null; do sleep 3; done; if git rev-parse -q --verify MERGE_HEAD || git rev-parse -q --verify CHERRY_PICK_HEAD || git rev-parse -q --verify REVERT_HEAD; then echo 'NOT COMMITTED: a merge, cherry-pick or revert is open'; else git commit ...; fi; rmdir /tmp/bko-commit.lock`.
+  NOT COMMITTED: leave that merge alone and report it. On the Mac, hold the
+  lock from the start of a merge to its commit; make a merge that conflicts in
+  a separate worktree and bring it in with `--ff-only`.
 - Source-code changes (bko-holt, the forks, scripts, test tools) are made by
   subagents or workflow agents.
 - Effort: every subagent, workflow agent and session (forks included) that
@@ -111,6 +114,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   otherwise (`SYNC_HOSTS_IGNORE_CLAIM=1` is the user's override only). Always
   name the hosts; a bare `sync-hosts.sh` also syncs bigfoot. The last sync
   wins: a controller that takes the claim syncs its own head before it runs.
+  It refuses uncommitted files in testvm/ or stick/ and names them
+  (`SYNC_HOSTS_IGNORE_DIRTY=1` is the user's override only). A host that fails
+  with "run it again" has no commit stamp: sync it again before any run there.
   To test other work, rsync it to `~/backotter-work/<name>-wt` on a host and run
   from there.
 - Spread jobs with `testvm/pick-host --reserve D M --guest G`; never default to
@@ -134,6 +140,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   (`/media/DantePool/backotter-backshots`, owner m) is BackShot1's network
   backup store (its REST server), for every testbed.
   Use only that dataset; never touch DantePool's other datasets.
+  Exception (user, 2026-12-27): the five `-arm64` guests may run on Bigfoot,
+  in `bko.slice`, by `testvm/arm64/a6-run.sh` or by a t2 run that names
+  `--hosts bigfoot`; never another guest, never in a batch or by default.
 - Choubox is no longer a farm host (user, 2026-12-13): it is the BackShot1
   testbed `g3`, renamed that day, a disabled row under its old name in
   testvm/hosts.json. The user approved wiping it, its data saved on Bigfoot.
@@ -180,7 +189,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   machine, scheduled tasks included. The farm claim enforces it:
   `testvm/ottergrind/farm-claim take|refresh|release|show --owner LABEL`
   (one JSON file on Chopin). Take it before such a run, refresh it while the
-  run lives, release it after. Never `--force` another owner's claim; that is
+  run lives, release it after. Always give `--purpose`: a take is refused while
+  this machine's own claim stands for another purpose, since it may be another
+  session's. Release only a claim that your own take got. Never `--force` another owner's claim; that is
   the user's call. Each machine has its own label (the claim also records a
   per-machine id, so a copied label is refused) and exports it as
   `FARM_CLAIM_OWNER` in the shell that starts Claude Code.
@@ -252,6 +263,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   CarpetBeater, BackShot*) mean their defined runs. Do not widen SweepTest2.
   Exception (user, 2026-12-08): after OtterGrind2's first run, its `rescue`
   and `og2:replay` gate layers join GateTest2 and SweepTest2.
+  Exception (user, 2026-12-27): SweepTest2, and so BkoTest2All, also runs
+  HoltTest2's seven `+rescue` tests (about 65 guest-minutes); not the `+json` ones.
 - BackShot1's testbeds are a100 (once "thinkpad"), x13 and g3 (once
   "choubox"). A run is asked for as "Run BackShot1 on x13" (user, 2026-12-13);
   with no testbed named, ask which, never assume one. Naming it is the user's

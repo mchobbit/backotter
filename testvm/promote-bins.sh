@@ -83,7 +83,9 @@
 # cmp-bin is not the images' and goes as ever.  The source's files go as they are, BUILD-INFO and
 # SHA256SUMS included, so every host ends with the same SHA256SUMS.  Files a
 # host has that the source doesn't stay, and are counted, unless --delete
-# removes them.  --dry-run reads only: per host and set, what would be copied
+# removes them.  The bko-bin that a host had is kept there as
+# bko-bin.prev-YYYYMMDD, the first one of a day (stick/bko-bin-install.sh does
+# the same on the source).  --dry-run reads only: per host and set, what would be copied
 # and what is extra.  BKO_WORK_REMOTE names the hosts' directory instead
 # (relative to the login's home; default backotter-work).
 #
@@ -256,6 +258,13 @@ install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image bui
             [ -f "$stage/$p/bko-holt" ] && [ ! -f "$stage/$p/bko-mondo" ] || continue
             rm -f "$set_/$p/bko-mondo" "$set_/$p/holt-mondo" || return 1
         done
+    fi
+    # DECISION(bko-bin-prev): keep the set that a promotion replaces, on every host. Alternative: only Chopin has one. User, 2026-12-27.
+    if [ "$set_" = bko-bin ] && [ -d bko-bin ]; then
+        p=bko-bin.prev-$(date +%Y%m%d)
+        # (under another name until it is whole; cp shares the blocks where it can)
+        [ -e "$p" ] || { cp -a bko-bin "$p.part.$$" && mv "$p.part.$$" "$p"; } ||
+            { rm -rf "$p.part.$$"; echo "bko-bin not copied to $p: left as it was" >&2; return 6; }
     fi
     mkdir -p "$set_/" &&
         rsync -rlp --checksum --delay-updates $([ "$3" = yes ] && echo --delete-after) "$stage/" "$set_/" &&

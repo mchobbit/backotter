@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -515,6 +516,106 @@ class DerivedEqualsBefore(unittest.TestCase):
         self.assertEqual(self.sync_hosts(), ["m@chopin.local", "m@cinqcent.local", "m@copland.local", "m@cage.local",
                                              "m@czerny.local", "m@clementi.local",
                                              "m@bigfoot.local"])   # code only: the arm64 host gets it too
+
+
+class SyncForReal(unittest.TestCase):
+    """sync-hosts.sh without --dry-run, from a scratch checkout to a directory: ssh runs its
+    command there, rsync copies there, then does what RSYNC_THEN says."""
+
+    STAMPS = ("testvm/.backotter-commit", "stick/.backotter-commit")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo, self.host, tools = (os.path.join(tmp.name, d) for d in ("repo", "host", "bin"))
+        for d in (self.host, tools):
+            os.mkdir(d)
+        self.write("stick/a", "1\n")
+        self.write(".gitignore", "target/\n")
+        for f in ("sync-hosts.sh", "hosts.sh", "hosts.json"):
+            shutil.copy(os.path.join(TESTVM, f), self.mk("testvm"))
+        self.git("init", "-q")
+        self.commit()
+        for tool, text in (("ssh", 'shift 3\ncd "$HOST" && exec bash -c "$*"\n'),
+                           ("rsync", 'PATH=${PATH#*:}; n=$#; to=${!n}; set -- "${@:1:n-1}" "$HOST/${to#*:}"\n'
+                                     f'"{shutil.which("rsync")}" "$@" && eval "${{RSYNC_THEN:-}}"\n')):
+            with open(os.path.join(tools, tool), "w") as f:
+                f.write("#!/usr/bin/env bash\n" + text)
+            os.chmod(os.path.join(tools, tool), 0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "SYNC_HOSTS_", "BKO_"))}
+        self.env.update(PATH=tools + os.pathsep + self.env["PATH"], HOST=self.host, REPO=self.repo)
+
+    def mk(self, rel):
+        os.makedirs(os.path.join(self.repo, rel), exist_ok=True)
+        return os.path.join(self.repo, rel)
+
+    def write(self, rel, text):
+        self.mk(os.path.dirname(rel))
+        with open(os.path.join(self.repo, rel), "w") as f:
+            f.write(text)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", self.repo] + list(args), check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        return self.git("rev-parse", "--short=7", "HEAD")
+
+    def sync(self, *args, **env):
+        return subprocess.run(["bash", os.path.join(self.repo, "testvm", "sync-hosts.sh"), *args, "m@one.local"],
+                              capture_output=True, text=True, env=dict(self.env, **env), timeout=60)
+
+    def stamps(self):
+        out = []
+        for f in self.STAMPS:
+            try:
+                with open(os.path.join(self.host, "backotter-work", f)) as fh:
+                    out.append(fh.read().strip())
+            except OSError:
+                out.append(None)
+        return out
+
+    def test_a_clean_tree_is_stamped(self):
+        head = self.commit()
+        self.write("testvm/og2/targets/target/debug/x", "built\n")     # (ignored: not dirty, and not copied)
+        r = self.sync()
+        self.assertEqual((r.returncode, self.stamps()), (0, [head, head]), r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.host, "backotter-work", "stick", "a")))
+        self.assertFalse(os.path.exists(os.path.join(self.host, "backotter-work", "testvm", "og2", "targets", "target")))
+
+    def test_uncommitted_changes_are_refused_and_named(self):
+        head = self.commit()
+        for rel in ("stick/a", "testvm/new"):       # tracked, untracked
+            with self.subTest(rel):
+                self.write(rel, "2\n")
+                r = self.sync()
+                self.assertEqual((r.returncode, os.listdir(self.host)), (1, []))
+                self.assertIn(rel, r.stderr)
+        r = self.sync("--dry-run")
+        self.assertEqual((r.returncode, self.stamps()), (0, [None, None]), r.stderr)
+        r = self.sync(SYNC_HOSTS_IGNORE_DIRTY="1")
+        self.assertEqual((r.returncode, self.stamps()), (0, [head + ".dirty"] * 2), r.stderr)
+
+    def test_a_tree_that_moves_during_the_copy_is_not_stamped(self):
+        self.assertEqual(self.sync().returncode, 0)
+        for then in ('git -c user.name=t -c user.email=t@t -C "$REPO" commit -q --allow-empty -m y', 'echo 2 >"$REPO/stick/a"'):
+            with self.subTest(then):
+                r = self.sync(RSYNC_THEN=then)
+                self.assertEqual((r.returncode, self.stamps()), (1, [None, None]))
+                self.assertIn("run it again", r.stderr)
+                self.assertIn("failed: m@one.local", r.stderr)
+
+    def test_a_copy_that_breaks_off_leaves_no_stamp(self):
+        self.assertEqual(self.sync().returncode, 0)
+        r = self.sync(RSYNC_THEN="exit 23")
+        self.assertEqual((r.returncode, self.stamps()), (1, [None, None]))
+
+    def test_without_git_no_copy(self):
+        shutil.rmtree(os.path.join(self.repo, ".git"))
+        r = self.sync(GIT_CEILING_DIRECTORIES=os.path.dirname(self.repo))
+        self.assertEqual((r.returncode, os.listdir(self.host)), (1, []))
 
 
 class FollowsTheTable(unittest.TestCase):

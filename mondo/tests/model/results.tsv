@@ -84,6 +84,7 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 1	uc24	os_unsupported	os_unsupported	-	-	-	-
 1	uc24-fde	os_unsupported	os_unsupported	-	-	-	-
 1	microos	os_unsupported	os_unsupported	-	-	-	-
+1	qubes43	os_unsupported	os_unsupported	-	-	-	-
 1	tinyhat64	os_unsupported	os_unsupported	-	-	-	-
 1	deepin25	os_unsupported	os_unsupported	-	-	-	-
 1	nixos2605	os_unsupported	os_unsupported	-	-	-	-

@@ -61,7 +61,8 @@ need_of() { awk -F'|' '{k=$2
     else if (k == "link") n="link"; else if (k == "rdev") n="dev"; else if (k == "sparse") n="sparse"
     else n="content"; print n "\t" $0}'; }
 # diff two manifests, one line per differing fact: "NEED<TAB>< or >PATH|KEY|VALUE"
-mdiff() { diff "$1" "$2" | grep -E '^[<>]' | sed 's/^\([<>]\) /\1/' | awk '{print substr($0,1,1) "\t" substr($0,2)}' |
+# (a diff that dies, exit above 1, is one too, of the contents)
+mdiff() { { diff "$1" "$2"; [ $? -le 1 ] || printf '\n< no comparison|diff|died\n'; } | grep -E '^[<>]' | sed 's/^\([<>]\) /\1/' | awk '{print substr($0,1,1) "\t" substr($0,2)}' |
     while IFS=$'\t' read -r side line; do printf '%s\n' "$line" | need_of | sed "s/\t/\t$side/"; done; }
 
 # --- the fixture ------------------------------------------------------------

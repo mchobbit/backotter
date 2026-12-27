@@ -21,7 +21,10 @@
 #   --port N        for SSH (3895)
 #   --src FILE      fsmeta.py's record of the source's files, .json or .json.gz
 #   --volumes FILE  volumes.py's record of the source, .json.gz: needed for a btrfs.  A layout
-#                   with one is HARNESS without it, before a disk is written
+#                   with one is HARNESS without it, before a disk is written.  With it the
+#                   machine has one more blank disk, which is written to only after the restore:
+#                   what btrfs had packed on the source and has not on the restored disk is
+#                   written there anew, on the same kernel (repack.py)
 #   --changed FILE  the paths that changed on the source since the backup began, NUL after
 #                   each (cell.sh's src-changed).  Without it the files are judged more strictly
 #   --truth FILE    what blkid, sfdisk and the like said on the source
@@ -149,7 +152,7 @@ finish() {
     fi
     # By name: if something is left, rmdir says so and it stays to be looked at.
     rm -rf "${R:?}/hand"
-    rm -f "${R:?}"/{dst,stick,resc}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin}
+    rm -f "${R:?}"/{dst,stick,resc,scratch}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin,wanted.json}
     rmdir "$R"
     echo "$N $result${error:+: $error}${unchecked:+, but not checked: $unchecked}"
     echo "records: $O/report.txt"
@@ -188,6 +191,11 @@ mib=$(du -cm --apparent-size "$iso"/*.iso | tail -n 1 | cut -f1)
 { disk backup $((mib * 102 / 100 + 200)) "$iso"/*.iso && disk bystander 64 "$HERE/stick.sh"; } > "$O/disks.log" 2>&1 ||
     fail HARNESS "making the backup's disk: $(tail -n 1 "$O/disks.log")"
 qemu-img create -q -f qcow2 "$R/dst.qcow2" "${size}G" || fail HARNESS "no blank disk"
+scratch=() serials=bkostick,mondo-vda,mondo-work,mondo-other
+if [[ -n $volumes ]]; then
+    qemu-img create -q -f qcow2 "$R/scratch.qcow2" 4G || fail HARNESS "no scratch disk"
+    scratch=(--disk "$R/scratch.qcow2") serials+=,mondo-scratch
+fi
 qemu-img create -q -f qcow2 -F raw -b "$(readlink -f "$img")" "$R/stick.qcow2" 16G || fail HARNESS "no overlay on $img"
 printf '%s %s\n' "$(sum "$img")" image "$(sum "$R/backup.img")" backup "$(sum "$R/bystander.img")" bystander > "$O/disks.sha256"
 # The entry of its menu, by stick/boot-test.py: a --test image's default is the serial console's.
@@ -224,7 +232,7 @@ if [[ ${IMAGE_ONLY:-} != 1 ]]; then
     (cd "$R/hand" && for f in bko-* pack/*; do [[ ! -f $f ]] || echo "$(sum "$f")  ${f##*/}"; done) > "$R/hand/given"
     cp "$R/hand/given" "$O/given"
 fi
-cp "$HERE"/{stick-inner,rescuer}.sh "$HERE/volumes.py" "$T/compare/fsmeta.py" "$R/hand/" || fail HARNESS "copying the scripts"
+cp "$HERE"/{stick-inner,rescuer}.sh "$HERE"/{volumes,repack}.py "$T/compare/fsmeta.py" "$R/hand/" || fail HARNESS "copying the scripts"
 
 # The image, started and answered at its console by img-boot.py.  It has no network but
 # the ssh that is forwarded to it.
@@ -234,7 +242,7 @@ ssh-keygen -q -t ed25519 -N '' -C mondo-stick -f "$key" || fail HARNESS "ssh-key
 vars=(); [[ ${#fw[@]} == 0 ]] || vars=(--uefi-vars "$R/vars.fd")
 start image python3 -B "$T/holttest1d/img-boot.py" "$O/image-console.log" linux "$key.pub" -- \
     "$T/vm-run" "${fw[@]}" "${vars[@]}" --discard --cpus 4 --memory "$mem" --qemu-options "$R/nonic" \
-    --disk-serials bkostick,mondo-vda,mondo-work,mondo-other --disk "$R/dst.qcow2" --disk "$R/backup.img" --disk "$R/bystander.img" "$R/stick.qcow2" -- \
+    --disk-serials "$serials" --disk "$R/dst.qcow2" --disk "$R/backup.img" --disk "$R/bystander.img" "${scratch[@]}" "$R/stick.qcow2" -- \
     -nic "user,ipv6=off,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
 sums=yes
 answers image IMAGE
@@ -283,6 +291,24 @@ for f in meta volumes; do
     on "cat /root/cell/$f.json.gz" > "$O/dst-$f.json.gz" && gzip -t < "$O/dst-$f.json.gz" || fail HARNESS "the target's $f didn't come back whole"
 done
 took "fsmeta of the target" $((SECONDS - s))
+[[ -z $volumes ]] || cp "$volumes" "$O/src-volumes.json.gz"
+if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; else gzip -1c "$src" > "$O/src-meta.json.gz"; fi
+# (Both records of the target are made: whatever is done now is in neither.)
+if [[ -n $volumes && $trees != 0 ]]; then
+    s=$SECONDS
+    back python3 -I -B "$HERE/repack.py" wanted "$O" "$R/wanted.json"; rc=$?
+    case $rc in
+    0)
+        inner disks before-proof >> "$O/writes.tsv"
+        on 'cat > /root/cell/wanted.json' < "$R/wanted.json" &&
+            TMO=1800 r prove /root/cell/wanted.json /dev/disk/by-id/virtio-mondo-scratch "$dev" > "$O/repack.log" 2>&1 || fail HARNESS "the proof of what btrfs leaves unpacked: $(tail -n 1 "$O/repack.log")"
+        on 'cat /root/cell/repack.json.gz' > "$O/repack.json.gz" && gzip -t < "$O/repack.json.gz" || fail HARNESS "that proof didn't come back whole"
+        inner disks after-proof >> "$O/writes.tsv" ;;
+    3) ;;
+    *) fail HARNESS "what became of the packed files" ;;
+    esac
+    took "written anew" $((SECONDS - s))
+fi
 on 'touch /root/cell/out/stop; sleep 3'; fetch
 # Were the programs that ran those that are written down?
 stage=HARNESS
@@ -320,9 +346,7 @@ down
 # All differences, each with the reason that is allowed for it, or none.
 stage=COMPARE
 [[ -z $truth ]] || cp "$truth" "$O/src-truth.txt"
-[[ -z $volumes ]] || cp "$volumes" "$O/src-volumes.json.gz"
 [[ -z $changed ]] || cp "$changed" "$O/src-changed"
-if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; else gzip -1c "$src" > "$O/src-meta.json.gz"; fi
 python3 -I -B "$HERE/stick-judge.py" judge "$O" "$T" "${#fw[@]}" > "$O/comparison.txt" 2>&1; rc=$?
 case $rc in 0) ;; 4) why=COMPARE ;; *) why=HARNESS ;; esac
 ((rc == 0)) || fail "$why" "$( (grep -E "^$why" "$O/comparison.txt" || tail -n 1 "$O/comparison.txt") | head -n 1 | cut -c1-300)"

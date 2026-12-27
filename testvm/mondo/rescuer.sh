@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 # What cell.sh runs in the rescue system, as root (docs/design/mondo-testing.md,
 # "Tier 3: a real restore").  bko-mondo, bko-holt, fsmeta.py and volumes.py lie beside
-# this script.
+# this script; for `prove` repack.py too.
 #
 #   rescuer.sh record OUT.json.gz DISK...   fsmeta's record of the system on DISKs,
 #                   mounted read-only as its own fstab says, and that of volumes.py in
 #                   volumes.json.gz; with SINCE=SECONDS also the paths changed since
 #                   then, NUL after each, in `changed`
 #   rescuer.sh mount DISK...         only that, at /mnt/tree
+#   rescuer.sh prove LIST.json SCRATCH DISK...   after `steps`: repack.py's proof of what
+#                   btrfs leaves unpacked by itself, in repack.json.gz.  The DISKs with the
+#                   restored system are set read-only and mounted so; and if their counters
+#                   show a write or a discard all the same, there is no proof.  (Read-only
+#                   alone isn't enough: a dd to such a disk still counted as a write, seen.)
+#                   SCRATCH is a blank disk
 #   rescuer.sh media                 mount the disk with the backup, and its ISO files
 #   rescuer.sh keep                  the records of the media, as tar on stdout: all but
 #                   the sets, and of these the ones cut.py reads
@@ -162,6 +168,21 @@ steps() {
     [ "$n" -ge 6 ] || { echo "the page has $n steps" >&2; return 1; }
 }
 
+# Writes, sectors written and discards of each disk so far.
+written() { local d; for d; do awk -v d="$d" '{print d, $5, $7, $12, $14}' "/sys/class/block/$(basename "$(readlink -f "$d")")/stat"; done; }
+prove() {
+    local list=$1 scratch=$2 d was rc; shift 2
+    rm -f repack.json.gz; udevadm settle
+    was=$(written "$@") && [ -n "$was" ] || return 1
+    while read -r d; do blockdev --setro "$d" && [ "$(blockdev --getro "$d")" = 1 ] || return 1; done < <(lsblk -nrpo PATH "$@" | sort -u)
+    mount_tree "$@" > out/prove-mounts 2>&1 || { cat out/prove-mounts >&2; return 1; }
+    python3 -B repack.py prove "$list" $T out/mounted "$scratch" repack.json.gz; rc=$?
+    umount -R $T; vgchange -qan > /dev/null 2>&1; sync
+    { echo "$was"; written "$@"; } > out/prove-written
+    [ "$was" = "$(written "$@")" ] || { rm -f repack.json.gz; echo "a restored disk was written to" >&2; return 1; }
+    return $rc
+}
+
 check() { local a; mapfile -t a < <(medium_args); t check-media bko-mondo check "${a[@]}" --json; }
 
 unpack() {
@@ -183,6 +204,7 @@ record)
     [ -z "${SINCE:-}" ] || find $T -newerct "@$SINCE" -printf '%P\0' > changed || rc=1
     umount -R $T; vgchange -qan > /dev/null 2>&1; exit $rc ;;
 mount) shift; mount_tree "$@" ;;
+prove) shift; prove "$@" ;;
 media | keep | sets | layout | accept | room | steps | check | unpack) "$@" ;;
 *) sed -n '2,/^set /s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

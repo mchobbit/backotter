@@ -189,6 +189,10 @@ class Files:
             self.disk_label = "security.selinux" in top[1].split() if top else None
         # What volumes.py saw of either side.  The cells of stage 2 are without.
         self.volumes = [json.load(gzip.open(f"{d}/{w}-volumes.json.gz")) if os.path.exists(f"{d}/{w}-volumes.json.gz") else None for w in ("src", "dst")]
+        # What the kernel that restored it does with the files that aren't packed any more
+        # (repack.py), and which kernel that was.  STRICT: only that, or btrfs's mark, will do.
+        self.proof = json.load(gzip.open(f"{d}/repack.json.gz")) if os.path.exists(f"{d}/repack.json.gz") else None
+        self.strict = self.proof is not None
         self.by_hand = by_hand(d, dump)
         self.lost = collections.Counter()
 
@@ -817,6 +821,48 @@ def sets(d, testvm):
     return 0
 
 
+def proof(f, lost):
+    """What repack.py's record proves of the LOST files, which btrfs had compressed and hasn't now:
+    (those that it leaves unpacked by itself, why the others aren't proven).  It has to be of this
+    btrfs, by the kernel that restored it, with the settings that the files were written with;
+    all files of that size that did come back packed must have got packed there too; and a file
+    counts only by its own line, with its own SHA-256."""
+    if f.proof is None:
+        return [], "nothing proves that btrfs leaves them so by itself"
+    r, now, trees = f.proof, set(f.volumes[1]["packed"]), list(f.volumes[1]["btrfs"].values())
+    text = lambda name: open(f"{f.d}/{name}", errors="surrogateescape").read() if os.path.exists(f"{f.d}/{name}") else ""
+    options = lambda line: {x for x in line.split(",") if not x.startswith(("subvol=", "subvolid="))}
+    # By what others wrote: the image's own facts, and findmnt before the files were unpacked.
+    kernel = re.findall(r"(?m)^kernel\t(\S+)$", text("image-facts.tsv"))
+    mounted = [options(x) for x in re.findall(r"(?m) btrfs +(\S+)$", text("restore/mounted"))]
+    most = max((f.b[p]["size"] for p in lost if p in r["files"]), default=0)
+    like = [p for p in now if p in f.a and p in f.b and f.a[p].get("sha256") == f.b[p]["sha256"] and f.b[p]["size"] <= most]
+    of = lambda p: r["files"].get(p) or {}
+    if r["kernel"][:1] != kernel:
+        why = "it was made by another kernel"
+    elif [r["uuid"]] != [x["uuid"] for x in trees]:
+        why = "it is of another btrfs"
+    elif not mounted or any(x != set(r["scratch"]["options"]) for x in mounted):
+        why = "its btrfs was mounted with other options"
+    elif len(r["made"]) != 4 or r["made"] != r["scratch"]["made"]:
+        why = "its btrfs was made in another way"
+    elif not like or any(of(p).get("packed") is not True or of(p)["sha256"] != f.b[p]["sha256"] for p in like):
+        why = "files that did come back packed didn't get packed there, or weren't tried"
+    else:
+        why = ""
+    if why:
+        return [], f"the proof doesn't count: {why}"
+    # A file with settings of its own was not written with those of the mount.
+    own = f.fsmeta.FS_NOCOMP_FL | 0x4 | 0x800000        # and chattr's c and C
+    by = collections.defaultdict(list)
+    for p in lost:
+        by["" if of(p).get("packed") is False and of(p)["sha256"] == f.b[p]["sha256"] and not (f.b[p].get("flags") or 0) & own and "btrfs.compression" not in f.b[p]["xattrs"]
+           else "not in the proof" if not of(p) else "with other contents in the proof" if of(p)["sha256"] != f.b[p]["sha256"]
+           else "with settings of their own" if of(p).get("packed") is False else "packed when written anew"].append(p)
+    ok = by.pop("", [])
+    return ok, ", ".join(f"{len(some)} {what}" for what, some in by.items())
+
+
 FEW = 3         # see `compression`
 
 
@@ -832,7 +878,11 @@ def compression(f, out):
     31,000 did, and never two of over 2 MB.  A fault loses more than a few: with the 4 largest
     of any of these systems it is again more than one byte in fifty.  But of Mondo's big files,
     which are in no set and which `unpack` writes in another way, none may differ: a system has
-    few that were packed, and one is nothing beside the 4 GB of another."""
+    few that were packed, and one is nothing beside the 4 GB of another.
+
+    7.3 doesn't mark a small file that it leaves so.  stick.sh writes the lost ones anew in the
+    rescue system (repack.py), and then one is allowed only by that proof, or by the mark:
+    none of the others may be lost then, however few they are."""
     if not all(f.volumes):
         return
     now = set(f.volumes[1]["packed"])
@@ -847,14 +897,20 @@ def compression(f, out):
     if tried:
         out.append(("named", "files: compression lost", len(tried), f"of {len(before)} that btrfs had compressed: tried after the restore, and no smaller for it, as btrfs's own mark "
                     "on each says [compare/fsmeta.py, FS_NOCOMP_FL]", ", ".join(repr(p)[1:-1] for p in tried[:6])))
-    lost = sorted(set(lost) - set(tried), key=lambda p: (p not in f.big, p))
+    lost, left, why = sorted(set(lost) - set(tried), key=lambda p: (p not in f.big, p)), [], ""
+    if lost and f.strict:
+        left, why = proof(f, lost)
+        lost = sorted(set(lost) - set(left), key=lambda p: (p not in f.big, p))
+    if left:
+        out.append(("named", "files: compression lost", len(left), f"of {len(before)} that btrfs had compressed: written anew onto an empty btrfs, by the same kernel and with the same settings, "
+                    "each of them stayed unpacked too [mondo/repack.py]", ", ".join(repr(p)[1:-1] for p in left[:6])))
     if lost:
         sizes = lambda some: sorted(f.a[p]["size"] for p in some)
-        many = lost[0] in f.big or len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
+        many = f.strict or lost[0] in f.big or len(lost) * 50 > len(before) or sum(sizes(lost)[:-FEW]) * 50 > sum(sizes(before))
         out.append(("COMPARE" if many else "named", "files: compression lost", len(lost), f"of {len(before)} that btrfs had compressed" +
-                    ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
+                    (why and f": {why}") + ("" if many else ": it decides by what it writes at once [compare/fsmeta.py, FS_NOCOMP_FL]"), ", ".join(repr(p)[1:-1] for p in lost[:6])))
     elif before:
-        out.append(("same", "files", len(before) - len(tried), "compressed by btrfs", ""))
+        out.append(("same", "files", len(before) - len(tried) - len(left), "compressed by btrfs", ""))
 
 
 def beneath(src, dst, out):

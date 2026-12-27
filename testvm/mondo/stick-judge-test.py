@@ -5,14 +5,16 @@ and a fault planted in them must be found, each by itself.
   stick-judge-test.py DIR       DIR is what stick.sh leaves of the backup of debian13-sv by
                                 Mondo 3.3 (with its --volumes, --changed, --truth and --key)
 
-The restore of 2026-12-27 in the rescue image is COMPARE for one reason alone, KNOWN, and so it
-has to be here (docs/design/mondo-testing.md, "lzop and btrfs in the image").
+The restore of 2026-12-27 in the rescue image is a PASS, since repack.py proves of each file that
+isn't compressed any more that the image's kernel leaves it so (docs/design/mondo-testing.md,
+"lzop and btrfs in the image").
 
 What it plants with is judge-test.py's.  Nothing in DIR is changed: a plant works on a
 directory of links, in which the file that it changes is a copy, or on the records in memory.
 It ends with 1 if a plant passes, or if the records themselves aren't judged as below.
 """
 import contextlib
+import copy
 import importlib.util
 import io
 import os
@@ -31,7 +33,7 @@ def module(name):
 
 
 test, stick = module("judge-test"), module("stick-judge")
-test.READS += ["src-truth.txt", "dst-truth.txt"]
+test.READS += ["src-truth.txt", "dst-truth.txt", "repack.json.gz", "writes.tsv", "image-facts.tsv"]
 BAD = "HARNESS", "COMPARE"
 several, path, xattr, text = test.several, test.path, test.xattr, test.text
 
@@ -40,6 +42,11 @@ class Restore(test.Cell):
     def __init__(self, d):
         super().__init__(os.path.dirname(d), os.path.basename(d), "")
         self.kept = d
+
+    def copy(self, into):
+        c = super().copy(into)
+        c.files.proof = copy.deepcopy(self.files.proof)
+        return c
 
     def judged(self):
         return stick.judged(self.dir, test.judge, self.files, False)
@@ -94,7 +101,7 @@ def unpacked(n):
     """N files, as many bytes as they may have, aren't compressed any more."""
     def plant(c):
         now = c.files.volumes[1]["packed"]
-        gone = {p for p in now if p in c.files.a and p in c.files.b and c.files.a[p]["size"] > 8192}
+        gone = {p for p in set(now) & set(c.files.volumes[0]["packed"]) if p in c.files.a and p in c.files.b and c.files.a[p]["size"] > 8192}
         assert len(gone) >= n
         gone = set(sorted(gone)[:n])
         c.files.volumes[1]["packed"] = [p for p in now if p not in gone]
@@ -102,11 +109,45 @@ def unpacked(n):
 
 
 def marked(c):
-    """Those that came back unpacked have the mark that they were tried, as by kernel 6.12."""
+    """Those that came back unpacked have the mark that they were tried, as by kernel 6.12, and
+    so nothing was written anew."""
+    c.files.proof = None
     now = set(c.files.volumes[1]["packed"])
     for p in c.files.volumes[0]["packed"]:
         if p in c.files.b and p not in now:
             c.path(p, flags=c.files.b[p]["flags"] | c.files.fsmeta.FS_NOCOMP_FL)
+
+
+def proof(change):
+    """CHANGE gets repack.py's record."""
+    return lambda c: change(c.files.proof)
+
+
+def lost(change):
+    """CHANGE gets the line there of the first file that isn't compressed any more, by its path."""
+    def plant(c):
+        now = set(c.files.volumes[1]["packed"])
+        p = next(p for p in c.files.volumes[0]["packed"] if p in c.files.b and p not in now)
+        change(c, p, c.files.proof["files"])
+    return plant
+
+
+def tried(**new):
+    """All files that did come back packed have something else in the proof."""
+    def plant(c):
+        for p in c.files.volumes[1]["packed"]:
+            c.files.proof["files"].get(p, {}).update(new)
+    return plant
+
+
+def options(old, new):
+    """The btrfs that the files were written anew to was mounted with NEW for OLD."""
+    return proof(lambda r: r["scratch"].update(options=[x for x in (new if x == old else x for x in r["scratch"]["options"]) if x]))
+
+
+def written(name):
+    """The counters of the restored disk, of when NAME, are other ones."""
+    return text("writes.tsv", lambda t: re.sub(rf"(?m)^({name}\t\w+\tmondo-vda\t)(\d+)", r"\g<1>1\2", t))
 
 
 def logged(line):
@@ -141,8 +182,8 @@ def by_fstab(c):
     c.json("layout.json", change)
 
 
-# The image's kernel, 7.3, leaves a small file unpacked that gets no smaller, and doesn't mark it.
-KNOWN = r"^COMPARE files: compression lost 49\d\d of 38242 "
+PACKED = r"^COMPARE files: compression lost %s of 38242 that btrfs had compressed: .*%s"
+ALL, NOT = r"49\d\d", "the proof doesn't count: its btrfs was "
 LOST = "guessed wrong", "open point btrfs_lost.*@byhand is lost, and 3 files in it.*@old is lost, and 3 files in it.*srv/nested is lost"
 NOPOINT, OFF = "no open point names what became of these subvolumes", "restored subvolumes aren't what the layout says"
 NORECORD = "a btrfs, and there is no record by volumes.py"
@@ -188,7 +229,29 @@ PLANTS = [
     ("a lost compression property", xattr("srv/packed", "btrfs.compression", None), "COMPARE", "files: other-xattr 1 no document.*srv/packed"),
     ("another compression property", xattr("srv/packed/fewer", "btrfs.compression", b"lzo".hex()), "COMPARE", "files: other-xattr 1 no document.*srv/packed/fewer"),
     ("nothing is compressed", read("dst", lambda v: v["packed"].clear()), "COMPARE", "files: compression lost 38242 of 38242 "),
-    ("1200 files more aren't compressed", unpacked(1200), "COMPARE", r"files: compression lost 61\d\d of 38242 "),
+    ("1200 files more aren't compressed", unpacked(1200), "COMPARE", PACKED % (1200, "1200 not in the proof")),
+    ("one file more isn't compressed", unpacked(1), "COMPARE", PACKED % (1, "1 not in the proof")),
+    # What repack.py proves of those that aren't.
+    ("... the files that btrfs leaves unpacked", None, "named", r"files: compression lost 49\d\d of 38242 .*each of them stayed unpacked too"),
+    ("no proof", lambda c: setattr(c.files, "proof", None), "COMPARE", PACKED % (ALL, "nothing proves that btrfs leaves them so")),
+    ("a path without proof", lost(lambda c, p, files: files.pop(p)), "COMPARE", PACKED % (1, "1 not in the proof")),
+    ("a proof with another checksum", lost(lambda c, p, files: files[p].update(sha256="0" * 64)), "COMPARE", PACKED % (1, "1 with other contents in the proof")),
+    ("a proof that says that it packed", lost(lambda c, p, files: files[p].update(packed=True)), "COMPARE", PACKED % (1, "1 packed when written anew")),
+    ("a proof that doesn't say whether it packed", lost(lambda c, p, files: files[p].pop("packed")), "COMPARE", PACKED % (1, "1 packed when written anew")),
+    ("a proof for a file with btrfs's flag for compression", lost(lambda c, p, files: c.path(p, flags=0x4)), "COMPARE", PACKED % (1, "1 with settings of their own")),
+    ("a proof for a file with btrfs's property", lost(lambda c, p, files: c.path(p, xattrs={**c.files.b[p]["xattrs"], "btrfs.compression": b"zstd".hex()})), "COMPARE", PACKED % (1, "1 with settings of their own")),
+    ("a proof made with another level", options("compress=zstd:1", "compress=zstd:3"), "COMPARE", PACKED % (ALL, NOT + "mounted with other options")),
+    ("a proof made with another algorithm", options("compress=zstd:1", "compress=lzo"), "COMPARE", PACKED % (ALL, NOT + "mounted with other options")),
+    ("a proof made without compression", options("compress=zstd:1", None), "COMPARE", PACKED % (ALL, NOT + "mounted with other options")),
+    ("a proof made with larger nodes", proof(lambda r: r["scratch"]["made"].update(nodesize="65536")), "COMPARE", PACKED % (ALL, NOT + "made in another way")),
+    ("a proof that doesn't say how it was made", proof(lambda r: (r["made"].clear(), r["scratch"]["made"].clear())), "COMPARE", PACKED % (ALL, NOT + "made in another way")),
+    ("a proof by another kernel", proof(lambda r: r["kernel"].__setitem__(0, "6.12.118+deb13-amd64")), "COMPARE", PACKED % (ALL, "it was made by another kernel")),
+    ("nothing says which kernel restored it", lambda c: os.remove(f"{c.dir}/image-facts.tsv"), "COMPARE", PACKED % (ALL, "it was made by another kernel")),
+    ("a proof of another btrfs", proof(lambda r: r.update(uuid="0")), "COMPARE", PACKED % (ALL, "it is of another btrfs")),
+    ("a proof on a btrfs that packs nothing", tried(packed=False), "COMPARE", PACKED % (ALL, "didn't get packed there")),
+    ("a proof without files that come back packed", proof(lambda r: [r["files"].pop(p) for p in [p for p, x in r["files"].items() if x["packed"]]]), "COMPARE", PACKED % (ALL, "didn't get packed there, or weren't tried")),
+    ("the restored disk was written to meanwhile", written("after-proof"), "HARNESS", "the restored disk was written to"),
+    ("nothing says that it wasn't", text("writes.tsv", lambda t: re.sub(r"(?m)^\w+-proof\t.*\n", "", t)), "HARNESS", "or nothing says that it wasn't"),
     ("the small ones have btrfs's mark", marked, "named", r"files: compression lost 49\d\d of 38242 .*btrfs's own mark"),
     # How it is mounted.
     ("new files aren't compressed", fewer_options, "COMPARE", r"the running system.*mounts: /: -compress=zstd:1 \| mounts: /home: -compress=zstd:1$"),
@@ -267,7 +330,7 @@ def main(d):
             return c.judged()
     real = judged(None)
     bad = [line(r) for r in real if r[0] in BAD]
-    first = len(bad) == 1 and bool(re.search(KNOWN, bad[0]))
+    first = not bad
     print("ok   " if first else "WRONG", "the records as they are: " + (" | ".join(x[:150] for x in bad) or "PASS"), flush=True)
     for name, plant, word, says in PLANTS:
         rows = judged(plant) if plant else real

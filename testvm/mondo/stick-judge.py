@@ -16,7 +16,8 @@ there is goes the same way as there:
   btrfs        judge.py's `volumes`, `subvolume_rows`, `compression` and `beneath`, with what
                volumes.py read of the source (stick.sh's --volumes) in place of a dump: the
                subvolumes with their numbers, read-only flags and snapshots, the default one,
-               the files in all of them, what is compressed, what lies below the mount points
+               the files in all of them, what is compressed, what lies below the mount points.
+               A file that isn't compressed any more needs btrfs's mark, or repack.py's proof
   unpack       judge.py's rules for each line of its report
   disks        the restored machine must have what the layout says (judge.py's `held` and
                `entries`), and, if there is a truth.txt, what the tools said on the source:
@@ -349,7 +350,12 @@ def judged(d, j, f, uefi):
     out, layout = [], json.load(open(f"{d}/layout.json"))
     points = json.load(open(f"{d}/layout.json"))["mondo"]["open"]
     f.earlier = True            # whether the backup's disk had a label isn't known
+    f.strict = True             # stick.sh always makes the proof, so nothing goes without one
     f.unshown()
+    if f.proof is not None:
+        said = {x[0]: x[3:] for x in table(f"{d}/writes.tsv") if x[2:3] == ["mondo-vda"]}
+        if not said.get("before-proof") or said["before-proof"] != said.get("after-proof"):
+            out.append(("HARNESS", "files", 1, "the restored disk was written to while files were written anew elsewhere (repack.py), or nothing says that it wasn't", ""))
     j.unpacked(d, f, layout, out)
     if os.path.exists(f"{d}/dst-dump.json"):
         told = machine(d, j, f, layout, uefi, out)
@@ -414,6 +420,8 @@ def report(d, name, word, stage, error, host):
     steps = [x for x in table(f"{d}/restore/steps.tsv") if len(x) == 3]
     memory = [[int(y) for y in x] for x in table(f"{d}/restore/memory.tsv")[1:] if len(x) == 6 and all(y.isdigit() for y in x)]
     tools, seen = table(f"{d}/tools.tsv"), text_of(f"{d}/restore/ran").splitlines()
+    # (Each second the watcher wrote down how many steps had ended, and what ran.)
+    during = lambda path: [steps[int(n)][0] for n, p in sorted((x for x in table(f"{d}/restore/ran-in.tsv") if len(x) == 2), key=lambda x: int(x[0])) if p == path and int(n) < len(steps)]
     given = {x.split("  ")[1]: x.split("  ")[0] for x in text_of(f"{d}/given").splitlines()}
     facts = [{x[0]: x[1] for x in table(f"{d}/{w}-facts.tsv") if len(x) == 2} for w in ("image", "rescuer")]
     rows = [x for x in table(f"{d}/comparison.txt") if len(x) == 5]
@@ -423,7 +431,7 @@ def report(d, name, word, stage, error, host):
          "steps": [{"step": n, "exit": int(c), "seconds": int(s), "memory_low_mib": low([x for x in memory if x[1] == i])} for i, (n, c, s) in enumerate(steps)],
          "memory_low_mib": low(memory), "swap_high_mib": max((x[3] for x in memory), default=0) // 1024,
          "run_high_mib": max((x[4] for x in memory), default=0) // 1024, "root_high_mib": max((x[5] for x in memory), default=0) // 1024,
-         "programs": [{"name": x[0], "path": x[1], "sha256": x[2], "version": x[3], "handed_in": given.get(x[0]) == x[2], "seen_running": x[1] in seen} for x in tools if len(x) == 4],
+         "programs": [{"name": x[0], "path": x[1], "sha256": x[2], "version": x[3], "handed_in": given.get(x[0]) == x[2], "seen_running": x[1] in seen, "seen_in": during(x[1])} for x in tools if len(x) == 4],
          "other_disks": {x[0]: x[1] for x in table(f"{d}/other-disks.tsv")},
          "not_checked": [f"{x[1]}: {x[3]}" for x in rows if x[0] == "not checked"],
          "differences": [{"class": x[0], "what": x[1], "count": int(x[2]), "why": x[3]} for x in rows]}
@@ -435,7 +443,7 @@ def report(d, name, word, stage, error, host):
     print(f"host {host}, {r['seconds'].get('all')} s; the image's menu entry: {r['image_menu']}\n")
     print("What ran in the image:")
     for x in r["programs"]:
-        print(f"  {x['name']:10} {x['path']}  {x['sha256']}\n             {x['version']}; {'handed in' if x['handed_in'] else 'the image has it'}{'' if x['seen_running'] or x['name'] == 'python3' else '; not seen running'}")
+        print(f"  {x['name']:10} {x['path']}  {x['sha256']}\n             {x['version']}; {'handed in' if x['handed_in'] else 'the image has it'}{'' if x['seen_running'] or x['name'] == 'python3' else '; not seen running'}{'; seen running in: ' + ', '.join(x['seen_in']) if x['seen_in'] else ''}")
     print("\nStep            exit  seconds  lowest free memory (MemAvailable)")
     for x in r["steps"]:
         print(f"  {x['step']:14} {x['exit']:3} {x['seconds']:8}  {str(x['memory_low_mib']) + ' MiB' if x['memory_low_mib'] else 'too short to measure'}")

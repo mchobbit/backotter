@@ -153,6 +153,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - Choose disks by serial; NVMe names swap at boot.
 - Bulky leftovers must fall under `testvm/janitor-rules.tsv`; add new record
   dirs there.
+- Scratch folders (user, 2026-12-27): delete build folders (`target`) and copies
+  of the repo or test images from your scratchpad as soon as the review or test
+  that needed them ends. Keep only small logs and scripts.
 
 ## Testing
 - Test loops exist to debug: every FAIL, HARNESS or flake gets a High-effort

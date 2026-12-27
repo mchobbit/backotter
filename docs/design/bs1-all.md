@@ -375,7 +375,7 @@ many rows of each lane need a person.
 - **x13:** Vanilla OS (typed once per restored boot, steps mode), KaOS (the
   same), Kubuntu (typed at its first boot only), pearOS (typed at every
   boot), Nitrux (its own run, typed once at GRUB at every restored boot,
-  steps mode); then deepin (its own run, drive unlock; its rollback entry, typed
+  steps mode), Mint 27 (typed at its first boot only); then deepin (its own run, drive unlock; its rollback entry, typed
   and then a question to leave alone, isn't booted), SteamOS (its own run,
   no LUKS; its other slot isn't booted: `reboot-other` is no driver step),
   GNOME OS (its own run, its TPM2 token unlocks: unlock `own`; steps mode, as
@@ -393,11 +393,15 @@ boot comes after an install of about 20 min (est.). By est_min (typed waits
 not counted): a100's five typed boots fall in the first 80 min, about 15 min
 apart, then the first boots of Lubuntu, MX and LMDE near 95, 150 and 200,
 then Parrot's three (first boot, the restart after adopt, R's boot) from
-about 245 to 265 (Guix's GRUB, if it asks, near 290); x13's eight in the first 215 min,
-15 to 25 min apart but about 75 between Kubuntu's first boot and pearOS's;
-g3's seven over about 345 min: one at each bootstrap's first boot, 50 to 90
-min apart (each install, then its hands-free R and B), and Peppermint's three
-(first boot, the restart after adopt, R's boot) at the end.
+about 245 to 265 (Guix's GRUB, if it asks, near 290); x13's eleven over
+about 270 min: eight in the first 215, 15 to 25 min apart but about 75
+between Kubuntu's first boot and pearOS's, then Nitrux's two near 230 and 250
+and Mint 27's first boot near 270; g3's twelve over about 410 min: one at the
+first boot of AlmaLinux, CentOS, Ultramarine and Nobara, 50 to 90 min apart
+(each install, then its hands-free R and B), three each for Peppermint (from
+about 305 to 340) and SparkyLinux (about 350 to 375; first boot, the restart
+after adopt, R's boot), and Linux Lite's two near 385 and 410, with three
+prompts each.
 
 ## The FreeBSD block
 
@@ -1005,9 +1009,10 @@ succeeds. Now per row, not per run:
   on its UPS, and the Mac driving none of the three testbeds.
 - **At the start:** type the disk passphrase when a push asks: an old
   library run's is mybig512's, a bootstrap's the testbed's own
-  `keys/disk-passphrase`; the push says which. About 13 prompts on a100, 8 on
-  x13 and 7 on g3 (rows.json's `prompts` per typed boot, counted over each
-  row's typed boots).
+  `keys/disk-passphrase`; the push says which. About 13 prompts on a100, 11 on
+  x13 and 16 on g3, at 11, 11 and 12 typed boots (rows.json's `prompts` per
+  typed boot, 1 where a row has none, counted over the typed boots `dry-run`
+  prints; 2026-12-27).
 - **Any time:** a push that a testbed shows no system: boot its stick (F12;
   on g3 press Esc while the stick says it is leaving).
 - **At the end:** nothing; each lane ends on a system that needs nobody.

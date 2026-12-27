@@ -10,8 +10,11 @@
 #       cargo_home when unset (hosts.sh hosts_rust_env), and TMPDIR in the RAM
 #       disk (/mnt/bko-ram, BKO_HOLT_WARM_TMP), removed after.  It stamps
 #       DIR/.last-used first, so prune sees the tag in use however old its
-#       files (rsync skips a file whose content is unchanged).  testvm/holt-warm runs it
-#       under cmp-run.sh --reserve 1 4, which holds that room meanwhile.
+#       files (rsync skips a file whose content is unchanged).  BKO_HOLT_NEED_STICK=1:
+#       holt-warm has sent the stick's programs that holt's tests run, so a
+#       test that finds them missing (or no python3) fails, it doesn't skip.
+#       testvm/holt-warm runs it under cmp-run.sh --reserve 1 4, which holds
+#       that room meanwhile.
 #       Unless the environment has them already (or, for the first two, the
 #       arguments: -j N, and -- --test-threads N):
 #         CARGO_BUILD_JOBS, RUST_TEST_THREADS  half the host's CPUs, so that
@@ -92,7 +95,7 @@ do_test() {
     # Global, not local: the EXIT trap runs after this function has returned.
     WARM_TMP=$(mktemp -d "$tb/holt-warm-$(basename "$dir").XXXXXX") || return 1
     trap 'rm -rf "$WARM_TMP"' EXIT
-    export CARGO_TARGET_DIR=$dir/target TMPDIR=$WARM_TMP
+    export CARGO_TARGET_DIR=$dir/target TMPDIR=$WARM_TMP BKO_HOLT_NEED_STICK=1
     # Half the CPUs is a thread a core on every build host.  On cage (16 CPUs, 2026-12-23, medians of
     # 3) the whole suite took 130 s with it, 119 without, and 960 CPU seconds instead of 1390; the
     # build the same.  Line tables: target/ 2.2 GiB instead of 3.8, a cold build 55 s instead of 65,

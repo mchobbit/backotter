@@ -9708,6 +9708,8 @@ fn grub_passes_over_an_entry_that_is_anothers() {
         // A neutral or chosen name: the live one, beside a stale one by
         // the system's name.
         ("arch", "", "Arch", "GRUB", &["GRUB", "arch"], "GRUB"),
+        // Aurora's own installs are in EFI/fedora, so this is a chosen name.
+        ("arch", "", "Arch", "aurora", &["aurora", "arch"], "aurora"),
         ("ubuntu", ubuntus, lsb, "mine", &["mine", "ubuntu"], "mine"),
         ("arch", "", "Arch", "refind", &["arch"], "refind"),
         // MX's and antiX's os-release ID is debian: theirs.
@@ -20201,6 +20203,43 @@ fn crypttabs_key_file_gets_its_recorded_slot_back() {
     let ask = root_passphrase(&b);
     assert!(ask.contains(" --key-slot=0 "), "{ask}");
     assert_eq!(ask.replace(" --key-slot=0", ""), root_passphrase(&grub("")));
+}
+
+/// OpenRC's dmcrypt gives the container its key file, not crypttab
+/// (`dmcrypt_key`): of three keyslots, the new passphrase gets the cost of
+/// the one neither that file nor another recorded one opened; with no such
+/// keyslot that no token holds, the other file's, which holds the
+/// passphrase then.  crypttab's key file with the same records: the first
+/// keyslot `key_files` hasn't, as before.
+#[test]
+fn the_passphrases_cost_is_no_key_files_beside_dmcrypts() {
+    let slot = |i: u32, t: u32| ARGON2_SLOT0.replace(r#""id": "0""#, &format!(r#""id": "{i}""#)).replace(r#""kdf_time": 4"#, &format!(r#""kdf_time": {t}"#));
+    let plan = |tokens: &str, own: u32, dmcrypt: bool| {
+        let h = format!(
+            r#", "keyslots": [{}, {}, {}], "tokens": {tokens}, "key_files": [{{"key_file": "/etc/a.key", "slot": 0}}], "crypttab_key_file": {{"key_file": "/etc/keys/data.key", "slot": {own}}}"#,
+            slot(0, 4),
+            slot(1, 5),
+            slot(2, 6)
+        );
+        let mut j = data_luks(&h, Some("/etc/keys/data.key"), &[]);
+        if dmcrypt {
+            let line = data_crypttab("vda2", Some("/etc/keys/data.key"), &[]);
+            let entries = line.replacen(r#""crypttab""#, r#""entries""#, 1);
+            j = swapped(&j, &line, &format!(r#""crypttab": null, "dmcrypt": {{{entries}, "other_lines": []}}"#));
+        }
+        let b = built_from(&j, &["--key-file", "data=/root/pass"]);
+        let cmds = every_command(&b);
+        let format = cmds.lines().find(|l| l.contains("luksFormat")).unwrap();
+        let add = boot_key_adds(&b)[0].clone();
+        assert!(add.contains(&format!("--pbkdf-force-iterations={} --key-slot={own} /dev/vdb2 ", own + 4)), "{add}");
+        let cost = format.split(" --pbkdf-force-iterations=").nth(1).unwrap();
+        cost.split(' ').next().unwrap().to_string()
+    };
+    let held = r#"[{"id": "0", "type": "systemd-tpm2", "keyslots": ["2"]}]"#;
+    for (tokens, own, want, before) in [("[]", 1, "6", "5"), ("[]", 2, "5", "5"), (held, 1, "4", "5")] {
+        assert_eq!(plan(tokens, own, true), want, "{tokens} {own}");
+        assert_eq!(plan(tokens, own, false), before, "{tokens} {own}");
+    }
 }
 
 /// The boot key step's test of one keyslot (`luks_key_test_slot`), run by

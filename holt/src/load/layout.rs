@@ -1249,6 +1249,16 @@ impl Layout {
             .or_else(|| crypttab_line(self.arr(&["boot", "initramfs", "ugrd", "cryptsetup"]), dm_name, luks_uuid))
     }
 
+    /// `crypttab_entry`'s, where it is one of OpenRC's dmcrypt.
+    pub(crate) fn dmcrypt_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
+        self.crypttab_entry(dm_name, luks_uuid).filter(|e| self.is_dmcrypt(e))
+    }
+
+    /// Whether E, a `crypttab_entry`, is one of `storage.dmcrypt`'s.
+    fn is_dmcrypt(&self, e: &Value) -> bool {
+        self.arr(&["storage", "dmcrypt", "entries"]).iter().any(|d| std::ptr::eq(d, e))
+    }
+
     /// A plain dm-crypt device that crypttab makes afresh at every boot,
     /// with a random key (/dev/urandom or /dev/random) and the `swap` or
     /// `tmp` option (Ubuntu's encrypted swap, `dm_crypt-0 PARTUUID=...
@@ -1276,11 +1286,7 @@ impl Layout {
             .and_then(Value::as_str)
             .unwrap_or(name);
         let e = self.crypttab_entry(dm_name, None)?;
-        let by = if self
-            .arr(&["storage", "dmcrypt", "entries"])
-            .iter()
-            .any(|d| std::ptr::eq(d, e))
-        {
+        let by = if self.is_dmcrypt(e) {
             "/etc/conf.d/dmcrypt"
         } else {
             "crypttab"

@@ -1199,7 +1199,9 @@ pub(crate) const INSTALL_CONF: &[&str] =
 /// (which load refuses).  The generator, then the
 /// boot.initramfs fields only Gentoo's dumps have: installkernel (the file
 /// and its three keys, or null), evidence, and `lib_modules_initrd` (the
-/// kernels with an image at /lib/modules/K/initrd, which load refuses).
+/// kernels with an image at /lib/modules/K/initrd, which load refuses
+/// unless it is a kept generic UKI's: `gentoo_uki_initrd_kept`, which also
+/// reads the evidence's USE=initramfs lines).
 fn gentoo_initramfs(
     sys: &Sys,
     packages: &[Package],

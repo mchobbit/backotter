@@ -733,7 +733,7 @@ Mondo backup of them exists is knowledge, not proof.
 | System | Guest | Why not |
 |---|---|---|
 | Vanilla OS 3 | `vanilla3` | two read-only roots in thin volumes, renewed as images |
-| Bazzite 44 | none; `kinoite44` is its base | ostree |
+| Bazzite 44 and 45, Aurora 45 | none; Kinoite is their base (`kinoite44`) | ostree |
 | SteamOS 3 | `steamos3` | A/B images, read-only |
 | KDE Linux | `kdelinux`, `kdelinux-luks` | an image; no fstab (Mindi stops without one) |
 | GNOME OS | `gnomeos51`, `gnomeos51-tpm` | verity images |

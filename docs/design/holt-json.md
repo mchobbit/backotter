@@ -3182,11 +3182,23 @@ cryptsetup named none); crypttab reads a part of it (`keyfile-offset=`,
 the memory available that the largest slot asks for; the key tests before
 it took 30 s together (one dump warning names the containers); a dump of a
 `--sysroot`, or not as root.  Nor is there one for a key file that only
-OpenRC's dmcrypt or ugrd's config names, not crypttab.  A test that failed
+ugrd's config names, not crypttab.  A test that failed
 otherwise is a dump warning.  load ignores a record of another file than
 the crypttab line's, of a slot the header hasn't or a token holds, of
 another slot than crypttab's own `key-slot=`, and a LUKS1 count that
 a header can't hold (32 bits).  layload.md, "Keys follow the original system".
+
+Where crypttab gives the container no key and OpenRC's dmcrypt does
+(`storage.dmcrypt`, a key file on the system itself; since 2026-12-26), the
+same field has the slot of dmcrypt's file, by the same rules.  Not tried
+there: an entry with `header=` or `loop_file=`, a gpg key or one on
+`remdev=`'s device, and one whose `options=` have cryptsetup read a part of
+the file.  Unlike with crypttab's, `key_files` may be there too: another of
+the system's key files (crypttab's for the root) may hold the container's
+passphrase.  LUKS1 has `other_iterations` where the file's slot is the first
+active one, whose count `keyslot_iterations` is: the PBKDF2 count of the
+passphrase's slot, taken as the first other active one that no `key_files`
+entry opened, else the first other one.
 
 ### A GELI key file behind a link (2026-12-21)
 
@@ -4000,16 +4012,19 @@ fixtures and every scenario (199 files), pass.
     nothing more.
   - "The commands in the events must be the text run's": each command
     the events ran, rendered as `Cmd::shell` logs it (the archiver's
-    `--json-progress --progress-interval 1s` as `--no-progress`), is in
+    `--json-progress --progress-interval 1s` as `--no-progress`; the wipe
+    `keys_done` names, as the one line bko-holt logs for it), is in
     the text run's load.log in order (notes and read-backs not looked
     for), and the `--json` run's load.log is the text run's.
   - "The restored `/var/log/bko-holt` must be the text run's but its
     argv lines": read from the booted restored system; but also for the
     archiver's flag and the one status line the log keeps (What differs
     1 and 7), a private write by its size and SHA-256 (checked against
-    the text log's text), and output that differs between any two runs,
-    text against text too: dd's time and rate, and umount-tree's lines
-    naming the rescuer's own processes by pid and mount namespace.
+    the text log's text), the plan's notes, which only a text run logs
+    (checked against the stage's plan document), and output that differs
+    between any two runs, text against text too: dd's time and rate,
+    settle's time, and umount-tree's lines naming the rescuer's own
+    processes by pid and mount namespace.
   - "The judge's verdict must be the same": judge.py's DIFF lines and
     its count of differences (and judge.py fs's on Linux).  What it
     ignored, a boot's own fields, may differ: omnios58's text run ignored

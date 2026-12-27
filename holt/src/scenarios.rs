@@ -1,6 +1,6 @@
 //! Whole-system tests: fake Debian 13 machines, two Chimera Linux (BIOS
-//! GRUB, UEFI systemd-boot), one Fedora Kinoite on ostree and the
-//! Thinkpad's Gentoo (their /sys, /proc, /dev,
+//! GRUB, UEFI systemd-boot), Fedora Kinoite, Bazzite and Aurora
+//! on ostree and the Thinkpad's Gentoo (their /sys, /proc, /dev,
 //! /etc, /run, /boot and /var as a directory tree, the disks as image files
 //! under /dev) laid out the way Debian's installer and `BackOtter`'s test
 //! guests lay real ones out, run through the full report.
@@ -1150,6 +1150,9 @@ const DUMPS: &[Dump] = &[
     ("kinoite_ostree", || {
         run(&ostree::kinoite_ostree(), true, ostree::kinoite_runner())
     }),
+    ("kinoite45_ostree", ostree::kinoite45_dump),
+    ("bazzite45_ostree", ostree::bazzite45_dump),
+    ("aurora45_ostree", ostree::aurora45_dump),
     ("gentoo_thinkpad", || {
         run(&gentoo::gentoo_thinkpad(), true, FakeRunner::default())
     }),

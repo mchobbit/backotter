@@ -714,7 +714,7 @@ are left out: their files are in the physical root already.
   them all.  What it writes lands in the booted deployment's `/etc` only, so
   the rollback keeps its old hostname and host key.
 - **Preflight refuses** (and so does phase 1) when the OS isn't one
-  `bko-holt dump` supports (a Bazzite that moved to 45 stops here); a
+  `bko-holt dump` supports (a Bazzite that moved to 46 stops here); a
   deployment is staged, or pending (the next boot would start another one
   than the booted: reboot first, or `rpm-ostree cleanup -p`); an rpm-ostree
   transaction or an updater is running; or a btrfs subvolume that `btrfs

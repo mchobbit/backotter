@@ -5,11 +5,16 @@ real image, and the stick's bytes compared from the host.
 
   freebsd-slice-qemu.py IMG BKO_HOLT WORK cases [NAME...]
   freebsd-slice-qemu.py IMG BKO_HOLT WORK cuts N [SEED]
+  freebsd-slice-qemu.py IMG BKO_HOLT WORK gaveup GEOMETRY [SEED]
   freebsd-slice-qemu.py IMG BKO_HOLT WORK speed
 
 IMG: a --test image (its first console is the serial port).  BKO_HOLT: the
 FreeBSD binary to test.  WORK: a directory in /mnt/bko-ram.
-cases: first (then a second run, BIOS and UEFI), reflash, foreign, two, small.
+cases: first (then a second run, BIOS and UEFI), reflash, foreign, two, small,
+wipe.
+gaveup: power cuts while files are written, until `fsck_ffs -p` gives up; then
+`open` must stop and leave partition 4 as it is.  GEOMETRY: ours, or newfs (its
+own choice, where fsck gives up often).
 cuts: N power cuts while `open` works, each finished by the next run; one in
 three over older backups.  speed: a stick held to 4 MB/s and few writes a
 second.  Exit 1 when a case fails.  Run on a KVM host under cmp-run.sh
@@ -29,6 +34,7 @@ import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fsb_cuts  # noqa: E402
 import fsb_vm  # noqa: E402
 from fsb_vm import Vm, make_stick, sparse_copy, write_image  # noqa: E402
 
@@ -67,6 +73,16 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def digest4(stick: Path) -> str:
+    """Partition 4's bytes."""
+    h = hashlib.sha256()
+    with stick.open("rb") as f:
+        f.seek(START)
+        while b := f.read(4 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
 class Bench:
     def __init__(self, img: Path, holt: Path, work: Path) -> None:
         self.img, self.work = img, work
@@ -76,6 +92,7 @@ class Bench:
         (d / "bko-holt").write_bytes(holt.read_bytes())
         (d / "bko-holt").chmod(0o755)
         (d / "tree.sh").write_text(TREE)
+        (d / "w.sh").write_text(fsb_cuts.WORKLOAD.replace("/mnt/s4", AT))
         self.tar = work / "tools.tar"
         subprocess.run(["tar", "-C", str(d), "-b", "128", "-cf", str(self.tar), "."], check=True)
         self.image0 = sector0(img)
@@ -211,8 +228,79 @@ def case_small(b: Bench) -> None:
     check(sector0(s) == b.image0, "a refusal wrote")
 
 
+def case_wipe(b: Bench) -> None:
+    """Backups that can't be used go only with the flag; good ones never."""
+    s = b.stick("wipe", 10)
+    with b.vm(s) as v:
+        b.ready(v)
+        v.ok(f"{OPEN} && echo precious >{AT}/precious && {CLOSE}", 600)
+        v.ok(f"{OPEN} --wipe-old-backups && cat {AT}/precious && {CLOSE}", 600)
+        # Another signature beside theirs: a swap header.
+        v.ok("dd if=/dev/da0s4 of=/tmp/p bs=4k count=1 && printf SWAPSPACE2 | "
+             "dd of=/tmp/p bs=1 oseek=4086 conv=notrunc && dd if=/tmp/p of=/dev/da0s4 bs=4k")
+        print("    " + refused(v, OPEN, "BackOtter backups").strip())
+        check("LOST" in v.ok(f"{LOOK} --wipe-old-backups"), "no warning")
+        out = v.ok(f"{OPEN} --wipe-old-backups", 600)
+        check("Formatting" in out, out)
+        check("precious" not in v.ok(f"ls {AT}"), "not wiped")
+        v.ok(CLOSE)
+        v.poweroff()
+    b.table_ok(s)
+
+
 CASES = {"first": case_first, "reflash": case_reflash, "foreign": case_foreign, "two": case_two,
-         "small": case_small}
+         "small": case_small, "wipe": case_wipe}
+
+
+def gaveup(b: Bench, geometry: str, seed: int) -> int:
+    """Cuts, each finished by the next `open`, until one finds real damage."""
+    rnd = random.Random(f"{geometry}{seed}")
+    s = b.stick(f"gaveup-{geometry}{seed}", 8)
+    with b.vm(s) as v:
+        b.ready(v)
+        v.ok(f"{OPEN} && {CLOSE}", 600)
+        if geometry == "newfs":
+            v.ok(f"{OPEN} && cp {AT}/backotter-backup.json /tmp/m && {CLOSE}")
+            v.ok("newfs -L BKOBACKUP /dev/da0s4 >/dev/null && tunefs -n disable /dev/da0s4")
+            v.ok(f"mount -o noatime /dev/da0s4 {AT} && cp /tmp/m {AT}/backotter-backup.json && umount {AT}")
+        v.poweroff()
+    for k in range(40):
+        with b.vm(s) as v:
+            b.ready(v)
+            rc, out = v.run(OPEN, 600)
+            if rc == 1:
+                break
+            check(rc == 0, out)
+            v.ok(f"rm -rf {AT}/r {AT}/noise.*", 300)
+            v.con.buf = b""
+            v.con.send("sh /tmp/t/w.sh file new\n")
+            end = time.monotonic() + rnd.uniform(2, 20)
+            text = b""
+            while time.monotonic() < end:
+                text = fsb_cuts.pump(v, text, end)
+            v.proc.kill()
+            text = fsb_cuts.drain(v, text)
+            v.cut()
+    else:
+        print("fsck_ffs -p never gave up")
+        return 1
+    was = digest4(s)
+    with b.vm(s) as v:
+        b.ready(v)
+        out = refused(v, OPEN, "BackOtter can't repair it")
+        print("    " + out.strip().splitlines()[-1])
+        check("may not be readable" in out and "-y" not in out, out)
+        check("bko-stick" not in v.ok("mount"), "still mounted")
+        v.poweroff()
+    print(f"    after {k} cuts; partition 4 the same before and after: {digest4(s) == was}")
+    with b.vm(s) as v:
+        b.ready(v)
+        rc, p = v.run("fsck_ffs -p /dev/da0s4")
+        check(rc == 8 and "MANUALLY" in p, f"it was repaired: {rc} {p}")
+        v.poweroff()
+    b.table_ok(s)
+    s.unlink()
+    return 0
 
 
 def one_cut(b: Bench, base: Path, k: int, rnd: random.Random, older: bool) -> dict:
@@ -311,11 +399,13 @@ def speed(b: Bench) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) < 5 or sys.argv[4] not in ("cases", "cuts", "speed"):
+    if len(sys.argv) < 5 or sys.argv[4] not in ("cases", "cuts", "gaveup", "speed"):
         sys.exit(__doc__)
     b = Bench(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve())
     if sys.argv[4] == "cuts":
         return int(cuts(b, int(sys.argv[5]), int(sys.argv[6]) if len(sys.argv) > 6 else 1) > 0)
+    if sys.argv[4] == "gaveup":
+        return gaveup(b, sys.argv[5], int(sys.argv[6]) if len(sys.argv) > 6 else 1)
     if sys.argv[4] == "speed":
         return speed(b)
     bad = 0

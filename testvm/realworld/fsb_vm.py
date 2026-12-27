@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import select
 import shutil
 import subprocess
 import time
@@ -122,16 +123,24 @@ class Vm:
         self.log.close()
 
     def poweroff(self, timeout: float = 90) -> None:
+        """Shut down, reading the console all the while: QEMU stops the guest
+        when the pipe is full, and Linux gives a user with many pipes ones of
+        4 KiB only."""
         self.con.send("shutdown -p now\n")
-        try:
-            self.proc.wait(timeout)
-        except subprocess.TimeoutExpired:
-            os.set_blocking(self.proc.stdout.fileno(), False)
-            left = self.proc.stdout.read() or b""
-            self.log.write(b"[power off: nothing for %d s; last heard: %s]" % (timeout, left[-2000:]))
-            self.cut()
-            raise RuntimeError(f"the guest didn't power off; last heard: {left[-300:]!r}") from None
-        self.log.close()
+        assert self.proc.stdout is not None
+        end, heard = time.monotonic() + timeout, b""
+        while (left := end - time.monotonic()) > 0:
+            if select.select([self.proc.stdout], [], [], min(left, 1))[0]:
+                c = os.read(self.proc.stdout.fileno(), 65536)
+                if not c:
+                    self.proc.wait(30)
+                    self.log.close()
+                    return
+                self.log.write(c)
+                heard = (heard + c)[-2000:]
+        self.log.write(b"[power off: not done in %d s]" % timeout)
+        self.cut()
+        raise RuntimeError(f"the guest didn't power off; last heard: {heard[-300:]!r}")
 
     def __enter__(self) -> "Vm":
         return self

@@ -121,8 +121,10 @@ number 257, the first one past the mark **[lab]**.
 
 **So the program runs** `newfs -O 2 -c 32768 -i 524288`: groups of 128 MiB with
 256 inodes each, all prepared by `newfs`.  A slice of 4 GiB then has 8,192
-inodes and one of 53 GiB about 108,000; a backup needs a few.  *This was added
-in step 3; it isn't in the design the user approved.*
+inodes and one of 53 GiB about 108,000; a backup needs a few.  This was
+added in step 3, and accepted.  The program gives the number of free inodes
+before the `YES` and while partition 4 is mounted; step 5 refuses or warns
+when a backup could run out of them.
 
 In the 2 cuts where `-p` still gave up, a folder was being made at that very
 moment.  The full repair lost no named file there.
@@ -181,6 +183,10 @@ So the next run looks at 4 GiB, and:
   `stick_id`.  bko-rescue offers the same before a restore;
 - any other file system: refused, unless `--wipe-old-backups` is given, which
   the confirm screen names;
+- a `BKOBACKUP` with another signature beside it, or larger than its place:
+  refused as BackOtter's own damaged backups.  `--wipe-old-backups` gives them
+  up too, with the same warning.  It never wipes backups that the program
+  recognises and can use;
 - nothing: a first run.
 
 This is better than Linux, where a new image overwrites the start of the old
@@ -212,9 +218,13 @@ The order, with every check that can refuse before the first write:
    MBR disk id (0x90909090 **[lab]**), so neither tells two sticks apart.
 2. Save sector 0 and `gpart backup` in RAM and on slice 3, with a short text
    saying how to put them back.
-3. Write `stick_id` to `stick.json` on slice 3 if it has none.
+3. Write `stick_id` to `stick.json` on slice 3 if it has none.  A
+   `stick.json` that a power cut took away in the middle of its rename is
+   written again from `stick.json.new`.
 4. Add the slice.  Read sector 0 back: only entry 4's 16 bytes may differ.
-   Otherwise take the entry out again with `gpart delete`, compare, and stop.
+   Otherwise take the entry out again with `gpart delete`, compare, and stop:
+   only if `gpart add` ran, and the disk's name, serial, model and size are
+   still the stick's.
    The saved sector is never written back from the running stick: FreeBSD
    refuses to write to a disk whose root is mounted, and with
    `kern.geom.debugflags=16` the write works but the running system loses its
@@ -229,11 +239,26 @@ confirm screen says so.  Anything else is refused.
 **After a new image**, `stick.json` has a new `stick_id` and the marker still
 the old one.  Before the entry goes back, slice 3 gets
 `backotter/stick-backup/keep-backups.json` with the new ID; it goes once the
-marker has that ID.  So a run stopped in between is finished by the next, and
-a marker of any other stick is still refused.
+marker has that ID, at the latest in the next run.  So a run stopped in
+between is finished by the next, and a marker of any other stick is still
+refused.
+
+**Known fault, not fixed for now** (user, 2026-12-27; stick-promises.md, W6 and
+N11).  When the main superblock of a `BKOBACKUP` is damaged, the program sees
+nothing in its place, and formats it after the `YES`.  What a repair would need
+was tried and is on the branch `feat/fsb-slice-sb`, not reviewed:
+
+- `newfs` with our options puts copies of the superblock at sector 192 of the
+  slice and then every 262,144 sectors (128 MiB) **[lab]**;
+- an unfinished `newfs` leaves the number 0x19960408 in the main one, so it can
+  be told from damage **[lab]**;
+- `fsck_ffs -y -b SECTOR` puts the main one back from a copy, and switches soft
+  updates on again **[lab]**.
 
 The slice ends at 2 TiB on larger sticks, MBR's limit.  It has at least 4 GiB,
-so a stick needs at least 8 GiB.
+so a stick needs 8 GiB (8.6 GB): one sold as "8 GB" has about 7.45 GiB and is
+refused.  The program says "use a 16 GB stick or larger", and the README must
+too (step 6).
 
 ## 4. The PC's own system
 
@@ -404,9 +429,12 @@ it reads the stick and not memory **[inferred to be enough]**.
 
 - *Stick full*: FAIL, naming the space needed; older backups stay.
 - *Stick pulled out or failing*: FAIL; the next run repairs with `fsck -p`.
+  The program speaks of damage only when `fsck_ffs` itself ran on the stick and
+  gave up, and names no device that may be another disk's by then.
 - *A file that can't be read*: listed, PARTIAL.
-- *Ctrl-C*: blocked only while sector 0 is written; otherwise it closes
-  everything and ends FAIL.
+- *Ctrl-C*, and SIGTERM and SIGHUP: held back, and looked at between two steps;
+  then it closes everything and ends FAIL.  A command that writes, such as
+  `newfs`, is finished first.  A second Ctrl-C ends the program at once.
 - *Always*: unmount, export, detach, in reverse order.  If that fails, say
   what is still open; the PC's disk is still only open for reading.
 
@@ -610,6 +638,12 @@ line doesn't show section 2's inode problem.
 formatting, mounting), 16 of them with older backups from before a new image.
 The next run finished all 48, sector 0 differed only in entry 4, and the older
 backups were there every time.
+
+**When `fsck_ffs -p` gives up.**  Files were written and the power cut, again
+and again, until it did: after 26 cuts with `newfs`'s own geometry.  The
+program refused with the text of W9 (D9).  A second refused run left
+partition 4 the same byte for byte, and still damaged.  With our geometry it gave up in two
+of four such runs, and not once in 40 cuts in each of the other two.
 
 **Times** on a stick of 32 GiB held to 4 MB/s, for three limits on writes a
 second.  This is not a real stick:

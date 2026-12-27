@@ -378,6 +378,9 @@ it reads the stick and not memory **[inferred to be enough]**.
 
 ## What the stick promises
 
+The shared list for both sticks is stick-promises.md, and it covers the FreeBSD
+stick too.
+
 The user's rule (2026-12-27): the software does what we say it does, and
 doesn't do what we say it doesn't.  So each line here is said to users in the
 README in the same sense, and has a test that fails when the line is untrue.

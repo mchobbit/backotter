@@ -185,7 +185,6 @@ case $WHICH in plain) bs2_plain_list_tree "$DIR" ;; *) bs2_list_tree "$DIR" ;; e
             os.makedirs(f"{d}/a/b")
             with open(f"{d}/a/f", "w") as f:
                 f.write("x" * 100)
-            os.chmod(f"{d}/a/f", 0o644)   # not the umask's: the test names the mode
             os.symlink("f", f"{d}/a/l")
             os.mkfifo(f"{d}/a/b/p")
             outs = {w: subprocess.run(["sh", "-c", self.cmd(w, d)], capture_output=True, text=True) for w in ("plain", "bs2")}

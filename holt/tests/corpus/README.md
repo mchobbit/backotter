@@ -1,11 +1,11 @@
 # H1: the dump corpus and its golden plans
 
-One redacted `bko-holt dump` of each of the corpus's 116 guests, and the plan
+One redacted `bko-holt dump` of each of the corpus's 118 guests, and the plan
 `bko-holt load` makes of each (docs/design/test2.md, "Shared pieces to
 build", H1).  `holt/tests/golden_plans.rs` plans every dump again and fails
 when a plan changes or breaks an invariant, so a change to load shows here
 first, as a diff of plans, and HoltTest2 runs the guests whose plans
-changed.  Most of the 116 are HoltTest2's sources (testvm/test2/classes.json);
+changed.  Most of the 118 are HoltTest2's sources (testvm/test2/classes.json);
 some are not sources yet, and golden_plans.rs logs each source with no dump
 (`NO DUMP`).
 
@@ -905,6 +905,21 @@ passphrase, makes the btrfs and its two subvolumes, and at boot remakes each
 kernel's initramfs with `dracut --force`, runs `grub2-mkconfig` (os-prober
 off), makes the `Ultramarine` NVRAM entry for `\EFI\fedora\shimx64.efi` and
 labels what the boot stage wrote with `setfiles`: no grub-install.
+qubes43 (`make-qubes.sh`: Qubes OS 4.3.2; UEFI, GPT with a FAT32 ESP at
+/boot/efi, an ext4 /boot, and a LUKS2 volume holding the group `qubes_dom0`:
+dom0's root on the thin pool root-pool, and the qubes' volumes with their
+revisions, thin snapshots of each other, on vm-pool; GRUB 2 without shim, Xen;
+docs/design/qubes.md) was added on 2026-12-27 from its third HoltTest1 PASS,
+`qf7c` on chopin, dumped by a bko-holt 0.2.6 built from the tree, chrooted into
+dom0's root in the rescuer; the image the same as the run recorded (generation
+`-`).  Its golden plan makes the LUKS2 volume and the group again
+(`vgcfgrestore`, `lvcreate`), restores the files, then writes 23 raw volumes
+from their images, each snapshot made of its origin after the origin's own
+write, and at boot remakes the initramfs with dracut and grub.cfg with
+`grub2-mkconfig` (`20_linux_xen`), and makes the `Qubes OS` NVRAM entry with
+efibootmgr: no grub-install.  Its `backup_sources` has
+`/mnt`, the harness's 9p share that held bko-holt in the chroot, which load
+doesn't mount ("The golden plans", below).
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -1328,6 +1343,18 @@ identifiers, a plan of 142 lines, check_plan ok, nothing scrubbed or filled.
 broken; plan.txt and plan.json blessed on chopin, no other guest's files
 changed.
 
+So did qubes43 (2026-12-27), collected and built twice from a private
+directory on chopin (/bkoscratch/linux-og-q43corp, mode 0700, the holt build
+in its RAM disk, all deleted after the build): chopin with 157 of its 162
+strings and the raw dump's identifiers, cinqcent with 153 of its 158, copland
+with 131 of its 136, cage with 129 of its 134, czerny with 131 of its 136,
+clementi with 135 of its 140, Bigfoot (the controller) with the git e-mail, 0
+findings (its plans scanned too, on all seven); the same sha256 from both
+builds (src.json `c31fa22e...`, index.tsv `e9c041d5...`), 64 identifiers, a
+plan of 305 lines, check_plan ok, nothing scrubbed or filled.  `golden_plans`
+report: only qubes43 differs (new), no invariant broken; plan.txt and
+plan.json blessed on chopin, no other guest's files changed.
+
 ## The golden plans
 
 Each dump is planned as check_plan plans it, through holt's public API
@@ -1373,7 +1400,9 @@ running mounts, so this holds the two rules together.  The older dumps have
 no `backup_sources` and are passed over; kinoite44's, chimera-uefi's,
 chimera-zfs's, gentoo's and gentoo-systemd's have it, and so do oi2610's,
 omnios60's and omnios60-mirror's, with illumos' inactive boot environments
-(`golden_backup_sources_of_illumos_bes`).
+(`golden_backup_sources_of_illumos_bes`).  A folder that a VM's host shares
+(9p or virtiofs, on no device, in no fstab entry) is passed over: qubes43's
+/mnt, bound there by ht1-offline.sh, not the source's.
 `golden_backup_sources_check` is its synthetic test.
 
 ```

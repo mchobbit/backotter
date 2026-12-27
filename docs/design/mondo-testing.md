@@ -1237,7 +1237,8 @@ of a layout.
   to since came back with the source's contents.  What else differed, and why:
   - a socket, which star doesn't store; and room that journald had set aside, which star saves
     as a hole (mondo-unpack.md, "star sets" and "Holes").  `judge.py` reads star's own word
-    in the log, and the map in the set;
+    in the log.  Of the hole it reads the map and the data in the set: the length, the bytes
+    of holes and the SHA-256 of the file that they make must be those of the restored one;
   - the ESP a second time, at `/efi` (mondo-unpack.md, "The ESP twice").  `unpacked.py` allows
     it only if the log has both mounts, and if each file is as at `/boot/efi`;
   - the stand-ins of the maker's image in `/dev` (mondo-unpack.md, "Two more systems");
@@ -1245,8 +1246,19 @@ of a layout.
     the `umask=0077` of the source's fstab, so the record had 0755 where Mondo saw 0700.  It
     goes by fstab now; the records of that run still have it.
 
+  **A source's record made before that change (cbe8eafaa, 2026-12-27) can't be used again**
+  if the machine's fstab gives its FAT a `umask`, `fmask`, `dmask`, `uid` or `gid`.  The
+  restored disk is always recorded anew, so its FAT would have 0700 where the old record has
+  0755, and each path there would be a false `COMPARE`.  `cell.sh GUEST restore` keeps the old
+  `src-meta.json.gz`, and `stick.sh --src` takes the one it is given.  Make the record of the
+  source again first, with today's `rescuer.sh`, or the whole backup if its disk is gone.
+  Known to be such: `debian13-4kn`, `elementary8` and `kali` of stage 2, and `fedora44-uefi`
+  of stage 3.  Two old records, one of each side, still fit each other.
+
   One line stays `COMPARE` until `bko-mondo` is mended: it calls the socket "gone or
-  unreadable".  `unpacked-test.py DIR` plants faults in the records of that run.
+  unreadable".  `unpacked-test.py DIR` plants faults in the records of that run.  With the
+  plants for all this `judge-test.py` has 373 tests on stage 2 (SUB is `judged-a7a36efe`:
+  the cells themselves have older reports) and 52 on stage 3 (`judged-final`), none wrong.
 - **A layout** that is refused, with a code and status 3, is no failure.  With any other
   end but 0 and 4, `layout-result` and the result say `FAILED`.
 - **A backup that never ends**: Mondo asks some questions without end, and its log fills the

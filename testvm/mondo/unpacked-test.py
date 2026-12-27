@@ -24,6 +24,7 @@ unpacked = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(unpacked)
 judge = unpacked.judge
 GRUB = "efi/EFI/BOOT/grub.cfg"
+JOURNAL = "var/log/journal/d597603d58854897bb7c8c649db763db/system.journal"
 LOG = "medium/archives/0.mondoarchive.log"
 
 
@@ -55,6 +56,7 @@ PLANTS = [
     ("... its label", None, judge.READ, "files: selinux 1 the label of what was mounted there.* efi: .*autofs_t:s0; restored .*autofs_t"),
     ("... a socket", None, "named", "files: missing 1 a socket.*default.sock"),
     ("... a journal's room set aside", None, judge.READ, "files: holes gained 1 room set aside.*archive 5896; restored 5896"),
+    ("a journal that came back with other contents than the set's", path(JOURNAL, sha256="0" * 64), "COMPARE", "files: holes gained 1 .*system.journal"),
     ("... /dev/null", None, "named", "files: type 1 the node of the running system.*dev/null"),
     ("... the links in /dev", None, "named", "files: symlink target 3 the node of the running system"),
     ("other contents than the ESP's", path(GRUB, sha256="0"), "COMPARE", "files: extra 1 no.*grub.cfg"),

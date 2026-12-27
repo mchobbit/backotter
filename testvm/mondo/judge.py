@@ -442,8 +442,8 @@ class Files:
         return None
 
     def star_holes(self, p):
-        """The length of the file P and the bytes of its holes, by the map that its star set
-        has of it; or None."""
+        """The length of the file P, the bytes of its holes and its SHA-256, by the map and the
+        data that its star set has of it; or None."""
         archive = self.archive(p)
         if not archive or ".star" not in os.path.basename(archive):
             return None
@@ -463,9 +463,15 @@ class Files:
                     if head[156:157] == b"S" and name == os.fsencode(p):
                         # Pairs of offset and length, up to the first that is empty.
                         pairs = [tar[at_ + i:at_ + i + 24] for i in range(0, 504, 24)]
-                        used = [int(x[12:].rstrip(b" "), 8) for x in itertools.takewhile(any, pairs)]
-                        length = int(head[452:464].rstrip(b" \0"), 8)
-                        return (length, length - sum(used)) if len(used) < len(pairs) else None
+                        used = [(int(x[:12].rstrip(b" "), 8), int(x[12:].rstrip(b" "), 8)) for x in itertools.takewhile(any, pairs)]
+                        length, data = int(head[452:464].rstrip(b" \0"), 8), at_ + 512
+                        if len(used) == len(pairs) or length > 1 << 30:
+                            return None
+                        whole = bytearray(length)
+                        for offset, n in used:
+                            whole[offset:offset + n] = tar[data:data + n]
+                            data += n
+                        return length, length - sum(n for _, n in used), hashlib.sha256(whole).hexdigest()
                 at_ += -(-size // 512) * 512
         except (OSError, ValueError, EOFError, lzma.LZMAError):
             pass
@@ -529,8 +535,9 @@ class Files:
         if kind == "holes gained" and self.star and a["size"] == b["size"] and not a["hole_blocks"] and a["blocks"] * 512 >= a["size"]:
             # Room that was set aside and not written yet, as journald does.  The kernel tells
             # star that there is a hole, and fsmeta.py that there is none.
-            length, holes = self.star_holes(p) or (None, None)
-            if length == b["size"] and holes and holes == b["hole_blocks"] * self.fsmeta.HOLE_BLOCK:
+            # The contents must be the set's: the source may have written to the file since.
+            length, holes, digest = self.star_holes(p) or (None, None, None)
+            if length == b["size"] and holes and holes == b["hole_blocks"] * self.fsmeta.HOLE_BLOCK and digest == b["sha256"]:
                 return "room set aside on the source and not written yet, which star saves as a hole", \
                     f"source {a['hole_blocks']} blocks of holes; archive {holes // self.fsmeta.HOLE_BLOCK}; restored {b['hole_blocks']}"
             return None

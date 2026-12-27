@@ -22,6 +22,7 @@ import contextlib
 import copy
 import glob
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -480,13 +481,23 @@ def stand_in(p, **new):
     return lambda c: c.path(p, "a", **{**c.files.b[p], "type": "file", "size": 0, **new})
 
 
-def aside(a=0, b=2048, size=None, mapped=((1 << 20, (5 << 19) + 7728 - (1 << 20)),), name=None):
+def aside(a=0, b=2048, size=None, mapped=((1 << 20, (5 << 19) + 7728 - (1 << 20)),), name=None, back=None, late=False):
     """The file SET_ASIDE as journald leaves one: A blocks of holes on the source, B restored,
-    and star's map of it in the set, by default with a hole of 1 MiB."""
+    and star's map of it in the set with its data, by default with a hole of 1 MiB.  BACK: the
+    map by which the data came back, if by another.  LATE: the source wrote to it since."""
     def plant(c):
-        c.path(SET_ASIDE, "a", hole_blocks=a, holes=bool(a))
-        c.path(SET_ASIDE, hole_blocks=b, holes=bool(b))
         length = size or c.files.a[SET_ASIDE]["size"]
+        data = [bytes([i + 1]) * n for i, (_, n) in enumerate(mapped)]
+
+        def digest(places):
+            whole = bytearray(length)
+            for (at, n), x in zip(places, data):
+                whole[at:at + n] = x
+            return hashlib.sha256(whole).hexdigest()
+        c.path(SET_ASIDE, "a", hole_blocks=a, holes=bool(a), sha256=digest(mapped))
+        c.path(SET_ASIDE, hole_blocks=b, holes=bool(b), sha256=digest(back or mapped))
+        if late:
+            c.path(SET_ASIDE, "a", sha256="later", mtime=c.files.start + 10**9)
         n = c.files.one_set(SET_ASIDE)
         for old in glob.glob(f"{c.dir}/medium/archives/{n}.star*"):
             os.remove(c.own(f"medium/archives/{os.path.basename(old)}"))
@@ -496,7 +507,7 @@ def aside(a=0, b=2048, size=None, mapped=((1 << 20, (5 << 19) + 7728 - (1 << 20)
             head[at:at + len(field)] = field
         pairs = b"".join(b"%011o %011o " % x for x in mapped).ljust(512, b"\0")
         with open(f"{c.dir}/medium/archives/{n}.star.gz", "wb") as f:
-            f.write(bz2.compress(bytes(head) + pairs))
+            f.write(bz2.compress(bytes(head) + pairs + b"".join(data)))
     return plant
 
 
@@ -807,6 +818,10 @@ PLANTS = [
     ("unpack.out: a socket is called gone or unreadable", RO, several(socket(SOCK), not_as(f"/{SOCK}: it is listed, and isn't in the set: gone or unreadable at the time (set 0)")),
      "COMPARE", "unpack.*gone or unreadable"),
     ("room set aside, which star saved as a hole", RO, mended(aside()), judge.READ, f"files: holes gained.*{SET_ASIDE}: source 0 blocks of holes; archive 2048; restored 2048"),
+    ("room set aside, in two places", RO, mended(aside(mapped=((1 << 19, 1 << 20), (1 << 21, (1 << 19) + 7728)))), judge.READ, f"files: holes gained.*{SET_ASIDE}: .*archive 2048; restored 2048"),
+    ("room set aside, and the source wrote to the file since", RO, mended(aside(late=True)), judge.READ, f"files: holes gained.*{SET_ASIDE}: .*archive 2048; restored 2048"),
+    ("... and what came back isn't what the set has", RO, several(aside(late=True), path(SET_ASIDE, sha256="0" * 64)), "COMPARE", f"files: holes gained.*{SET_ASIDE}"),
+    ("... and the hole came back in another place", RO, aside(late=True, back=((0, (5 << 19) + 7728 - (1 << 20)),)), "COMPARE", f"files: holes gained.*{SET_ASIDE}"),
     ("a hole that star's map doesn't have", RO, aside(mapped=((0, (5 << 19) + 7728),)), "COMPARE", "files: holes gained"),
     ("a hole larger than star's map has it", RO, aside(b=2056), "COMPARE", "files: holes gained"),
     ("star's map is of a file of another length", RO, aside(size=8 << 20), "COMPARE", "files: holes gained"),

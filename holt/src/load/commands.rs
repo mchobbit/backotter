@@ -66,6 +66,10 @@ const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 /// os-release says debian, so EFI/MX can be such a "debian"'s own.
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 
+/// The directory under EFI/ that `VitruvianOS`'s installer puts its GRUB in,
+/// and the name it gives it in `GRUB_DISTRIBUTOR` (`Builder::is_vitruvian`).
+const VITRUVIAN_EFI_DIR: &str = "Vitruvian";
+
 /// A closer's script, for a device just let go of (an LV, a LUKS mapping,
 /// an md array, a pool): udev probes a device when the last writer closes
 /// it, and while its worker has it open the device can't be stopped.  So
@@ -14546,8 +14550,17 @@ impl Builder<'_> {
                     None
                 };
                 // via_shim says how the source was started: of an entry
-                // passed over, not whether EFI/ID has a shim to copy.
-                let via_shim = if passed_over {
+                // passed over, not whether EFI/ID has a shim to copy.  Nor
+                // does it for V\OS, which has no shim: another system's
+                // started it.
+                let vitruvian = self.vitruvian_efi_dir().is_some();
+                if !vitruvian
+                    && self.is_vitruvian()
+                    && dir_has(self.grub_esp_files(), &id, ".efi")
+                {
+                    self.notes.push(format!("WARNING: V\\OS's GRUB is written to EFI/{id}, over the loader there, which may be another system's: the ESP has no EFI/{VITRUVIAN_EFI_DIR}/{}, where V\\OS's installer puts its own, so nothing says where it belongs", n.grub));
+                }
+                let via_shim = if passed_over || vitruvian {
                     dir_has(self.grub_esp_files(), &id, &format!("/{}", n.shim))
                 } else {
                     via_shim
@@ -16781,6 +16794,37 @@ impl Builder<'_> {
         crate::osrel::is_lmde(os("id"), os("version_id"))
     }
 
+    /// Whether the source is `VitruvianOS` (V\OS), whose os-release is a
+    /// Debian's verbatim: by `GRUB_DISTRIBUTOR="Vitruvian"` in its own
+    /// /etc/default/grub, which its installer writes, and which its GRUB
+    /// menu's names come from (docs/design/vitruvian.md).  Never by the ESP,
+    /// which a real Debian may share.  On a V\OS whose user gave it another
+    /// name this is false, and load goes by the ID, as for a Debian.
+    fn is_vitruvian(&self) -> bool {
+        self.layout.str_at(&["os", "id"]) == Some("debian")
+            && self
+                .layout
+                .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case(VITRUVIAN_EFI_DIR))
+    }
+
+    /// `VitruvianOS`'s own directory under EFI/, as GRUB's ESP spells it,
+    /// where it is one and the ESP has it with a GRUB: its installer knows no
+    /// other, so any other is another system's, EFI/debian too, whatever
+    /// the os-release ID and the boot entries say (user, 2026-12-27).
+    fn vitruvian_efi_dir(&self) -> Option<String> {
+        if !self.is_vitruvian() {
+            return None;
+        }
+        let grub = format!("/{}", self.boot_names().grub);
+        self.grub_esp_files()
+            .iter()
+            .filter_map(|f| s(f, "path"))
+            .filter(|p| p.to_ascii_lowercase().ends_with(&grub))
+            .filter_map(|p| efi_dir_of(&p))
+            .find(|d| d.eq_ignore_ascii_case(VITRUVIAN_EFI_DIR))
+    }
+
     /// Whether the source's grub-install is Ubuntu's, by its package's
     /// version ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary,
     /// Zorin), or, where the dump has none, by the os-release ID.  Whether
@@ -16864,8 +16908,12 @@ impl Builder<'_> {
     /// installer's directory and the one grub-install makes of
     /// `GRUB_DISTRIBUTOR` can differ (elementary's EFI/ubuntu and
     /// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux), and the
-    /// fallback can be a copy of either's loader.
+    /// fallback can be a copy of either's loader.  `VitruvianOS`'s is its
+    /// own alone, not the ID's "debian" (`vitruvian_efi_dir`).
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
+        if let Some(own) = self.vitruvian_efi_dir() {
+            return vec![own];
+        }
         let os = self.layout.str_at(&["os", "id"]);
         let distributor = self
             .layout
@@ -16927,8 +16975,12 @@ impl Builder<'_> {
     /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).  Nor is
     /// EFI/aurora, though `SUPPORTED` has Aurora: its image has Fedora's
     /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
-    /// directory, and one by that name is a chosen one.
+    /// directory, and one by that name is a chosen one.  For `VitruvianOS`
+    /// any but its own is (`vitruvian_efi_dir`).
     fn others_vendor_dir(&self, dir: &str) -> bool {
+        if let Some(own) = self.vitruvian_efi_dir() {
+            return !own.eq_ignore_ascii_case(dir);
+        }
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
             Some("artix" | "cachyos" | "endeavouros" | "garuda" | "manjaro") => &["arch"],
@@ -17740,6 +17792,10 @@ impl Builder<'_> {
     /// the source's is named (user, 2026-12-13).  Spelled as the ESP
     /// spells it.
     fn esp_bootloader_id(&self) -> String {
+        // V\OS's own, ahead of all: its ID names a real Debian's.
+        if let Some(own) = self.vitruvian_efi_dir() {
+            return own;
+        }
         let (found, fallback, _) = self.esp_loader_dirs();
         let Some((first_found, _)) = found.first() else {
             return "debian".into();

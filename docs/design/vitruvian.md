@@ -421,24 +421,49 @@ The initramfs still has its resume setting. Waking from hibernation wasn't teste
 restored disk alike. For this, tester's password was changed in throwaway copies of
 both disks, because the typing tool can't type the guest's.
 
-## Open: an ESP shared with a real Debian
+## An ESP shared with a real Debian
 
-Found by a temporary unit test, not by a restore. If the ESP also holds
-`EFI/debian`, bko-holt's plan runs `grub-install --bootloader-id=debian`. It would
-write V\OS's GRUB over the other system's, and leave `EFI/Vitruvian` and the
-fallback with the old images.
+Fixed in the code on 2026-12-27, at the user's request. Unit tests cover it; it
+**has not yet been restored for real**, and the user has not seen a comparison.
 
-The cause: V\OS's os-release says `ID=debian`, and step 2 of
-`esp_bootloader_id` prefers the directory with that name. `GRUB_DISTRIBUTOR` says
-`Vitruvian`, but a one-word value is only looked at in step 4. That order was
-chosen for EndeavourOS, whose value `Arch` names its parent. The installer's
-default, which erases the disk, is not affected.
+**The fault:** with `EFI/debian` on the ESP too, bko-holt's plan ran `grub-install
+--bootloader-id=debian`. It would have written V\OS's GRUB over the other
+system's, and left `EFI/Vitruvian` and the fallback with the old images. The
+cause: V\OS's os-release says `ID=debian`, and load took the directory with that
+name, or the one a boot entry of Debian's named, for V\OS's own.
 
-The user asked for a fix on 2026-12-27.
+**The rule now:** if the source is V\OS and its ESP has
+`EFI/Vitruvian/grubx64.efi`, that directory is V\OS's own and every other one is
+another system's. Neither the os-release ID nor a boot entry changes that.
+
+| | What load does |
+|---|---|
+| `grub-install` | `--bootloader-id=Vitruvian`, whatever else is on the ESP |
+| `EFI/BOOT/BOOTX64.EFI` | renewed only if it was a copy of V\OS's GRUB; else left as restored |
+| Debian's boot entry | made again as it was, for Debian's shim |
+| V\OS's boot entry, if there was one | made again as it was |
+| Debian's entry first in the boot order, its menu on a file system that isn't restored | V\OS's entry is made first, a new one if it had none. This is the rule for every system beside another (docs/design/sparky.md). |
+
+**How load knows V\OS:** `ID=debian`, and `GRUB_DISTRIBUTOR="Vitruvian"` in the
+source's own `/etc/default/grub`, which the dump records already. The ESP doesn't
+say it, because a real Debian on the same ESP sees the same files. If a user has
+changed that line, load can't tell V\OS from Debian and does what it did before.
+
+**V\OS without `EFI/Vitruvian/grubx64.efi`** (the installer's removable mode):
+nothing says where its GRUB belongs. The commands are as before. If they write to a
+directory that already has a loader, the plan has a WARNING.
+
+**Not changed, and still open:**
+
+- MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
+  no boot entry of their own comes first.
+- A real Debian that was started by V\OS's boot entry gets its GRUB written to
+  `EFI/Vitruvian`. The installer makes no such entry by default.
 
 ## What is left of the gate
 
-1. The fix for the shared ESP, with a comparison for the user to approve.
+1. A real restore with the fix for the shared ESP, and its comparison for the user
+   to approve.
 2. **BackShot1** on a testbed, only after the user names it and says yes.
 3. At the merge: `testvm/make-vitruvian.sh` in `unmapped_ignore` of
    `testvm/test2/classes.json`, as make-lmde.sh has.

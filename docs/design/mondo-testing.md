@@ -1339,8 +1339,12 @@ its reason.  It ends with 0, with 3 for SILENT, with 4 for COMPARE, or with 5 fo
   for the restored file system with `/boot`: its UUID, LVM's hint and the directory (`stub`).
   Of the kept cells only `elementary8` needs that: its installer's names the GRUB on the ESP.
   With LUKS or RAID below only the old bytes are right, as `grub-install` writes more then.
-  And in `EFI/BOOT`, which can be another system's, the new ones are right only if every loader
-  there is of this system's own packages, by `loader_holds`, on the source and now.
+  Other bytes than the old ones, of a loader or of `grub.cfg`, are right only in the directory
+  that the layout's own entry for the firmware names, and in `EFI/BOOT` if what was there was
+  this system's.  A loader there was, if it had the bytes of this system's packages, or of a
+  loader in that directory.  The `grub.cfg` there was, if it had the bytes of the one in that
+  directory, and if each loader beside it was this system's and is now its packages'.  The
+  loaders alone don't tell: Debian 13 and MX 25 have the same signed ones.
 - **The judge has a test of its own**, `testvm/mondo/judge-test.py`.  It takes the kept
   records of real cells, first judges them as they are, and then plants one fault after the
   other in a copy: another block size, a partition too many, a lost link, half an initrd, a
@@ -1357,7 +1361,7 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 340 tests on the cells of stage 2 with that, and 51 on those of
+hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 52 on those of
 stage 3, none wrong (2026-12-27): records of stage 2 that are made into a btrfs, on both
 sides, since no kept cell of that stage has one.
 
@@ -1923,10 +1927,9 @@ page):
   bytes of the three largest that differ.  On 2026-12-26 Fedora's `lto1` alone, 41 MB of
   1,424, came back unpacked in two restores, in the second with one more file of 2 MB.  Any
   three files may do so now, however large.  The four largest of any of these cells are over
-  the limit again.  Mondo's big files always count: they come back in another way than those of
-  a set, and of the four on either Fedora only `rpmdb.sqlite`, 77 MB, was packed.  They have
-  the same limit by themselves too, one byte in fifty of theirs: beside 3.9 GB of other files
-  those 77 MB wouldn't be over it.
+  the limit again.  Of Mondo's big files none may differ: they come back in another way than
+  those of a set, and of the four on either Fedora only `rpmdb.sqlite`, 77 MB, was packed.
+  Beside 4 GB of another big file a share of the bytes wouldn't show that it was lost.
 
   On these three btrfs also has its own mark `m`, for "tried, and it doesn't get smaller", on
   other files than before.  `lsattr` shows it.

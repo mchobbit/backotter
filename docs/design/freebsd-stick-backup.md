@@ -127,9 +127,12 @@ it.  The read-back check after each backup is therefore not optional.
 ### Power cuts
 
 Before every mount the program runs `fsck_ffs -p`.  A file system that isn't
-clean can't be mounted for writing anyway **[lab]**.  If fsck fails, the run
-stops, writes nothing, and names the command for a full check.  It never runs
-`fsck -y` by itself.
+clean can't be mounted for writing anyway **[lab]**.  If that quick repair
+gives up, the program explains it and offers the deeper one (`fsck_ffs -y`):
+it runs only after a typed `YES`, on partition 4 alone (D7).  Then it checks
+that the older backups can still be read, and names any that can't, before a
+new backup starts.  Without a `YES`, or without a terminal, it stops and has
+repaired nothing.
 
 ### Marker and layout
 
@@ -399,7 +402,10 @@ It will:
 - **W7** ask for `YES` before the first write to the stick, but for its own
   notes in memory;
 - **W8** restore `/`'s own mode, owner, flags, times, ACLs and extended
-  attributes (D5).
+  attributes (D5);
+- **W9** after a power cut, offer a deeper repair of partition 4 when the quick
+  one isn't enough, do it only after a typed `YES`, then check the older
+  backups and name any that can't be read (D7).
 
 It won't:
 
@@ -488,6 +494,9 @@ user's own FreeBSD: ask again before anything erases it.
   itself wouldn't mount at start (`canmount=noauto`, no real mount point) is
   looked into read-only and named, as on Linux; if it holds files, the rest is
   backed up and the run ends PARTIAL.
+- **D7** (user, 2026-12-27: offer the repair).  When the quick repair of
+  partition 4 isn't enough after a power cut, the program explains, repairs
+  only after `YES`, then checks the older backups.
 - **D5** (user, 2026-12-27: yes).  With `--as-path /` a snapshot has no entry
   for `/` itself, so its mode, owner, flags, times, ACLs and extended
   attributes would be lost.  The backup records them (`snapshot_root`, as on

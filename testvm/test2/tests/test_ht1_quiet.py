@@ -40,9 +40,9 @@ def function(text, name):
 
 
 def always(driver):
-    """ht_always, with the "# t2-only: kylin" block after it that adds openKylin's rows (ht1.sh's)."""
+    """ht_always, with the "# t2-only: kylin" and "uc24-fde" blocks after it that add their guests' rows (ht1.sh's)."""
     fn = function(driver, "ht_always")
-    own = re.match(r"# t2-only: kylin\n.*?^# t2-only-end\n", driver[driver.index(fn) + len(fn):], re.M | re.S)
+    own = re.match(r"(# t2-only: (kylin|uc24-fde)\n.*?^# t2-only-end\n)+", driver[driver.index(fn) + len(fn):], re.M | re.S)
     return fn + (own.group(0) if own else "")
 
 

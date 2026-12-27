@@ -1181,6 +1181,58 @@ cell is the image.  Its header has the options and the results.  Three things ar
   the SELinux user of GRUB's files (mondo-unpack.md, "btrfs, F2FS and NILFS2").  What nothing
   was recorded of is called "not checked", in the last line after PASS too.  There is no run
   without the files' record.
+- **A btrfs** is judged by the rules of a cell, the same functions of `judge.py`, with what
+  `volumes.py` read of the source (`--volumes`): the subvolumes with their numbers, read-only
+  flags and snapshots, the default one, the files in all of them, what is compressed, and what
+  lies below the mount points.  A lost subvolume or default one that an open point names is
+  "guessed wrong", as in a cell.  Without `--volumes` such a restore ends as HARNESS once the
+  layout is there, before a disk is written (seen), and `stick-judge.py` says HARNESS too.
+  Nothing holds the features of the btrfs against the source: that open point stays "guess".
+  `stick-judge-test.py DIR` plants faults in the records of the restore below: 41 tests, none
+  wrong (2026-12-27).
+
+#### lzop and btrfs in the image
+
+2026-12-27, on `cinqcent`, with `IMAGE_ONLY=1` and the private test image of febc2ba57.  Records:
+`/home/m/mondostuff/stick2-20261227`.  **Neither is a pass.**
+
+**`lzop`: the restore stopped at `mount`, before a file was written.**
+
+- **The backup**: `PACK="-L -3 -s 4480m" cell.sh debian13-old backup`, which ends once the source
+  is backed up and read: 66 sets, all `.lzo`, one ISO of 1.56 GB (`iso/`).
+- **`lzop` works**: it is the image's own, `/usr/bin/lzop` 1.04 (SHA-256 e9c46175...), nothing was
+  handed in, and the watcher saw it run.  `bko-mondo check --layout` read all 66 sets through
+  it, 2.2 GB, and found only the two names of the awkward files that Mondo can't back up.
+  That a system is restored from such a backup isn't shown.
+- **The fault isn't `lzop`'s.**  `/boot` of this source is an ext4 of 1000 MiB with 1024-byte blocks,
+  without `orphan_file`.  The layout guesses that it has it (`ext_features`).  The image's mke2fs
+  1.47.4 then makes an orphan file of 1000 blocks, and the image's kernel 7.3 refuses to mount
+  that: "orphan file too big: 1024000".  Tried without a backup, in the image: refused with 600
+  and 1000 MiB; mounted with 512 MiB, with 4096-byte blocks, and without the feature.  In the
+  test rescuer (mke2fs 1.47.2, kernel 6.12) the file has a quarter of the size, and all of these
+  are mounted: so no cell met it.  An ordinary restore by `bko-holt load` of a machine with such
+  a file system, 1024-byte blocks, over 512 MiB and with `orphan_file`, should fail the same way
+  in this image (not tried).  Not mended: it is the product's.
+
+**`btrfs`: the restored system is right but for one row, which stays COMPARE.**
+
+- **The backup** is the one of `debian13-sv` by Mondo 3.3 ("The restore of the backup by 3.3", below).
+  The restored system started from its own disk alone, systemd `running`.  The image, the backup
+  and the bystander are unchanged.
+- **As in the test rescuer**: `@rootfs` and `@home` are as they were.  `@old` and `@byhand` aren't
+  in the backup, though Mondo's log lists them; the snapshot, `.snapshots` and `srv/nested` are
+  directories; the default subvolume is the top level.  The four `btrfs.compression` came back.
+- **The row**: 4,956 of 38,242 files that btrfs had compressed aren't now.  In the test rescuer they
+  were 4,850, each with btrfs's own mark that it was tried and got no smaller, and `judge.py`
+  takes that mark as the reason.  In the image none has it.
+- **The cause is the kernel, not the restore.**  All 4,956 have 2,028 bytes or fewer.  Their
+  contents were written anew with plain writes onto an empty btrfs, without `bko-mondo`: the
+  image's kernel 7.3 left the very same files unpacked, without a mark, and 6.12 the very same
+  as in its cell, with it (`causes/packed.txt`; all but one file of `/home`, which wasn't
+  tried).  zstd saves 9 bytes at the most on any of them.
+- **No rule was loosened for it.**  A cell whose restore runs on such a kernel would be COMPARE as
+  well.  Open: whether `volumes.py` should try such small files anew, on the kernel that
+  restored them, and `judge.py` take that as it takes the mark.
 
 ### The backup recipe
 

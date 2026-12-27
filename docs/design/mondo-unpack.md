@@ -1203,7 +1203,7 @@ Nothing is sized by a number in the backup without a limit.
 | the target's `/etc/passwd` and `/etc/group` | 16 MiB each |
 | afio's links in one set | grows with the set's entries of link count over 1, whose headers aren't compressed |
 | a star set's paths, for its links | 256 MiB, about 200 bytes and the path a member: over a million usual ones |
-| directory times, star's ACLs and the names each file has now | 512 MiB; about 100 bytes and its path a directory, 430 and the path a file, 180 and the path another name.  `check`: 128 MiB, names only |
+| directory times, star's ACLs and the names each file has now | 512 MiB; about 100 bytes and its path a directory, 430 and the path a file, 180 and the path another name.  `check`: 128 MiB, names only.  Beside that 16 MiB for the paths that weren't in their set |
 | the report's two lists | 128 MiB each; more are counted, and the report says so |
 | the files that "Room" remembers, and their paths | 4 Mi; `unpack` had 344 MB in all with 4.3 million files, and 28 MB with 400,000.  Those after them count as files of their own, and not as certain.  Freed before the first write |
 | the files of one set whose other names "Room" knows | 1 Mi, in the number above.  A link to one after them counts as an empty file, unless it has data |

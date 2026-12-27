@@ -23,6 +23,9 @@ use std::rc::Rc;
 /// doesn't fit is reported, each path.
 pub const LATER_MAX: usize = 512 << 20;
 
+/// The most that `Later::missing` takes beside that, over a hundred thousand paths.
+const MISSING_MAX: usize = 16 << 20;
+
 #[derive(Debug, Default)]
 pub struct Later {
     /// A directory's atime and mtime.
@@ -36,8 +39,9 @@ pub struct Later {
     missing: BTreeSet<RelPath>,
     /// The files' names, and star's ACLs.
     links: Links,
-    /// Of all but `links`.
+    /// Of all but `links` and `missing`.
     cost: usize,
+    missing_cost: usize,
 }
 
 impl Later {
@@ -92,10 +96,12 @@ impl Later {
     }
 
     /// PATH is on the report as one that wasn't in its set.  What doesn't fit
-    /// goes unnoted: then its attributes get a line of their own.
+    /// goes unnoted: then its attributes get a line of their own.  It takes no
+    /// room from what is restored.
     pub fn missing(&mut self, path: RelPath) {
-        if !self.missing.contains(&path) && self.fits(path.bytes().len()) {
-            self.missing.insert(path);
+        let cost = self.missing_cost + path.bytes().len() + 96;
+        if cost <= MISSING_MAX && self.missing.insert(path) {
+            self.missing_cost = cost;
         }
     }
 
@@ -663,6 +669,27 @@ mod tests {
         assert_eq!((l.dirs.len(), l.links.waiting().count()), (1, 0));
         // The same directory again takes no more.
         assert!(l.dir(p(b"a"), Time::default(), Time::default()));
+    }
+
+    /// Millions of paths that a damaged set hasn't leave the room for the rest.
+    #[test]
+    fn missing_paths_take_no_room_from_what_is_restored() {
+        let mut l = Later::default();
+        l.missing(rel("a"));
+        l.missing(rel("a"));
+        assert_eq!((l.missing_cost, l.room()), (97, LATER_MAX));
+        l.missing_cost = MISSING_MAX - 100;
+        l.missing(rel("much/too/long"));
+        l.missing(rel("b"));
+        l.missing(rel("c"));
+        assert_eq!(l.missing, [rel("a"), rel("b")].into());
+        assert_eq!(l.room(), LATER_MAX);
+        // Those that fit no more take nothing from the others, nor the other way round.
+        assert!(l.dir(rel("d"), Time::default(), Time::default()));
+        l.missing_cost = 0;
+        l.fill_up();
+        l.missing(rel("c"));
+        assert!(l.missing.contains(&rel("c")));
     }
 
     fn codes(r: &Report) -> (Vec<Code>, Vec<Code>) {

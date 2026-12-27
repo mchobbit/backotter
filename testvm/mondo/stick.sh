@@ -245,10 +245,7 @@ r() { on "LOAD='--only-disk /dev/disk/by-id/virtio-mondo-vda'" bash /root/cell/r
 fetch_it() { set -o pipefail; on 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; dmesg > /root/cell/out/dmesg; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,'; }
 fetch() { back fetch_it || fail HARNESS "what the steps wrote didn't come back whole"; }
 # The last step, its exit status and its last words.
-step_error() {
-    local n c; read -r n c _ < <(tail -n 1 "$O/restore/steps.tsv")
-    echo "$n ended with $c: $(cat "$O/restore/$n".{out,err} | grep -a . | tail -n 1 | cut -c1-300)"
-}
+step_error() { python3 -I -B "$HERE/stick-judge.py" step "$O"; }
 tar -cf - -C "$R/hand" . | on 'mkdir -p /root/cell && tar -xf - -C /root/cell --no-same-owner' || fail HARNESS "copying the tools"
 inner disks started > "$O/writes.tsv" || fail HARNESS "the disks' counters"
 inner facts > "$O/image-facts.tsv" || fail HARNESS "the image's programs"

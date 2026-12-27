@@ -3,6 +3,7 @@
 
   stick-judge.py judge DIR TESTVM UEFI     UEFI is 1 or 0.  Rows as judge.py's `cell` has them
   stick-judge.py report DIR NAME RESULT STAGE ERROR HOST     the report; and DIR/result.json
+  stick-judge.py step DIR                  the last step, its exit status and what it said of it
 
 The saved backups are older than cell.sh, so half of what judge.py goes by was never
 recorded: no dump of the source, no state of it, no list of what changed meanwhile.  What
@@ -20,10 +21,13 @@ there is goes the same way as there:
   disks        the restored machine must have what the layout says (judge.py's `held` and
                `entries`), and, if there is a truth.txt, what the tools said on the source:
                blkid, sfdisk, tune2fs, xfs_info, pvs, lvs, and efibootmgr of the entries for a
-               partition.  (Of the firmware's own entries and of what lsblk said, nothing.)
+               partition.  (Of the firmware's own entries and of what lsblk said, nothing.)  Of a
+               btrfs also the profiles, from `btrfs filesystem df`.  Its features, node size and
+               checksum type nothing recorded: they are "not checked"
   the system   has to be right by itself: started, no unit failed, its swap in use, SELinux
-               enforcing if the source had labels, Secure Boot on.  A file that the package
-               manager finds changed must be as the source's record has it
+               enforcing if the source had labels, Secure Boot on.  What is mounted, and with
+               which options, must be as Mondo's log has it, by the layout.  A file that the
+               package manager finds changed must be as the source's record has it
 
 A btrfs without volumes.py's record of the source is HARNESS: a lost subvolume wouldn't show.
 
@@ -156,6 +160,42 @@ def allowed(what, fact, was, now, noted):
     return None
 
 
+def profiles_said(text):
+    """What truth.txt has of `btrfs filesystem df`: the mount point -> data, metadata and system,
+    each with its profiles, as `bko-holt dump` has them.  Data and metadata in the same blocks
+    are "mixed": the dump has nothing for either then."""
+    out = {}
+    for m in re.finditer(r"(?m)^== btrfs filesystem df (.*)\n((?:.+\n)*)", text):
+        some = collections.defaultdict(set)
+        for kind, profile in re.findall(r"(?m)^(Data\+Metadata|Data|Metadata|System), (\w+):", m[2]):
+            some["mixed" if "+" in kind else kind.lower()].add(profile.lower())
+        if some:
+            out[m[1]] = {k: sorted(v) for k, v in some.items()}
+    return out
+
+
+def btrfs_made(text, layout, dst, out):
+    """How each btrfs of the LAYOUT was made: its profiles by TEXT, the source's truth.txt, beside
+    the restored machine's dump, DST; and that nothing can be said of the rest."""
+    said, unsaid, alike = profiles_said(text), [], 0
+    for fs in layout["storage"].get("btrfs") or []:
+        name = ", ".join(fs["devices"])
+        was = next((said[m["target"]] for m in layout["storage"]["mounts"] if m.get("device") in fs["devices"] and m["target"] in said), None)
+        now = next((x for x in dst["storage"].get("btrfs") or [] if x["uuid"] == fs["uuid"]), {}).get("allocation_profiles") or {}
+        off = [f"{k}: {'+'.join(now.get(k) or []) or 'none'} and not {'+'.join(was.get(k, [])) or 'none'}"
+               for k in ("data", "metadata", "system") if sorted(now.get(k) or []) != was.get(k, [])] if was else []
+        if off:
+            out.append(("COMPARE", "machine", len(off), "the btrfs keeps its data or metadata in another way than the source's truth.txt says", f"{name}: {'; '.join(off)}"))
+        alike += bool(was) and not off
+        what = [] if was and "mixed" not in was else ["the profile of its mixed blocks" if was else "the profiles of its data and metadata"]
+        unsaid.append((name, ", ".join([*what, "features", "node size", "checksum type"])))
+    if alike:
+        out.append(("same", "machine", alike, "a btrfs with the profiles that truth.txt says", ""))
+    for what in dict.fromkeys(x for _, x in unsaid):
+        names = [n for n, x in unsaid if x == what]
+        out.append(("not checked", "machine", len(names), f"how the source's btrfs was made ({what}): nothing recorded it, and only the layout's guess was compared", "; ".join(names)))
+
+
 def as_dump(volumes, layout, log):
     """What judge.py's `volumes` reads of a machine's dump, out of what volumes.py read of its
     disks.  Of the names that Mondo's records have for a subvolume, which are never excused as
@@ -226,8 +266,35 @@ def machine(d, j, f, layout, uefi, out):
         for why, some in by.items():
             out.append(("named" if why else "COMPARE", "machine", len(some), why or "the source's truth.txt says something else", "; ".join(some)))
         out.append(("same", "machine", sum(now.get(k) == v for k, v in was.items()), "facts of truth.txt: partitions, file systems, volumes, firmware entries", ""))
+    btrfs_made(text_of(f"{d}/src-truth.txt"), layout, dst, out)
     system(d, j, f, layout, uefi, out)
     return told
+
+
+def mounted(d, lines):
+    """What is wrong with the mounts of the restored system, whose LINES are those of guest.sh's
+    state, and the places whose options Mondo's log hasn't got.  All that `mount` said in that log
+    the layout has as it was, and a cell compares the two systems as strictly.  (judge.py's `held`
+    lets the options be fewer, since a dump hasn't got all.)  The number of a subvolume follows
+    from its path: `subvolumes` compares it."""
+    layout = json.load(open(f"{d}/layout.json"))
+    logged = {v["path"] for v in layout["mondo"]["values"] if v["from"] == "log"}
+    options = lambda text: set(re.sub(r"\bsubvolid=\d+,(?=subvol=)", "", text).split(","))
+    now, bad, unsaid = {}, [], []
+    for line in lines:
+        words = [re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), x) for x in line.split(" ")]
+        if len(words) == 4:
+            now[words[0]] = words[2], options(words[3])
+    for i, m in enumerate(layout["storage"]["mounts"]):
+        kind, has = now.pop(m["target"], (None, set()))
+        if kind != m["fstype"]:
+            bad.append(f"{m['target']}: {kind or 'nothing'} is mounted there and not {m['fstype']}")
+        elif f"/storage/mounts/{i}" not in logged:
+            unsaid.append(m["target"])
+        elif has != options(m["options"]):
+            want = options(m["options"])
+            bad.append(f"{m['target']}: " + " ".join([*(f"-{x}" for x in sorted(want - has)), *(f"+{x}" for x in sorted(has - want))]))
+    return bad + [f"{at}: a mount that the layout hasn't" for at in now], unsaid
 
 
 def system(d, j, f, layout, uefi, out):
@@ -235,7 +302,10 @@ def system(d, j, f, layout, uefi, out):
     if list(x) != [*j.STATE, "end"] or not all(any(y.strip() for y in x[k]) for k in j.STATE):
         out.append(("HARNESS", "the running system", 1, "no whole record of its state", ", ".join(x)))
         return
-    bad = []
+    bad, unsaid = mounted(d, x["mounts"])
+    bad = [f"mounts: {y}" for y in bad]
+    if unsaid:
+        out.append(("not checked", "the running system", len(unsaid), "with which options it was mounted on the source: Mondo's log doesn't say it", ", ".join(unsaid)))
     if x["system"][0] not in ("running", "degraded", "maintenance", "starting", "stopping", "offline", "unknown") and "still starting" not in x["system"][0]:
         out.append(("not checked", "the running system", 1, "it has no systemd to say whether all started", "; ".join(x["system"])))
     elif x["system"] != ["running"]:
@@ -255,9 +325,9 @@ def system(d, j, f, layout, uefi, out):
     if x["firmware"] != (["UEFI", "secure boot 1"] if uefi else ["BIOS"]):
         bad.append("firmware: " + "; ".join(x["firmware"]))
     if bad:
-        out.append(("COMPARE", "the running system", len(bad), "it isn't right by itself (the source's state wasn't recorded)", " | ".join(bad)))
+        out.append(("COMPARE", "the running system", len(bad), "it isn't right by itself, or its mounts aren't those of Mondo's log (the source's state wasn't recorded)", " | ".join(bad)))
     else:
-        out.append(("same", "the running system", 1, "no unit failed; swap, SELinux, fstab and firmware are as they should be", ""))
+        out.append(("same", "the running system", 1, "no unit failed; mounts, swap, SELinux, fstab and firmware are as they should be", ""))
     # What the package manager finds changed: right if the source had it so.
     diff, mine, other = collections.defaultdict(set), [], []
     for kind, paths in f.fsmeta.differences(f.a, f.b).items():
@@ -320,6 +390,26 @@ def table(path):
     return [line.split("\t") for line in text_of(path).splitlines()]
 
 
+# With what bko-holt ends after any error, whatever it was.
+CLOSING = re.compile(r"bko-holt load: the log is |bko-holt: if this looks like a bug |needs into one redacted file; ")
+
+
+def step(d):
+    """The last step, its exit status, and its last words: a line and what is indented below it."""
+    name, status = ([*(table(f"{d}/restore/steps.tsv") or [[]])[-1], "?", "?"])[:2]
+    for w in "err", "out":
+        lines = [x for x in text_of(f"{d}/restore/{name}.{w}").splitlines() if x.strip() and not CLOSING.match(x)]
+        if lines:
+            break
+    first = next((i for i in range(len(lines) - 1, -1, -1) if not lines[i][0].isspace()), 0)
+    print(f"{name} ended with {status}: {' '.join(' '.join(lines[first:]).split())[:300]}")
+    return 0
+
+
+# What a file system's own code says in dmesg when it doesn't take one, without any of the usual words.
+REFUSED = r"(EXT4-fs|BTRFS|XFS|FAT-fs|F2FS-fs|NILFS|JBD2)\b.*(too (big|large|small)|refus|unsupported|not support|unrecognized|unknown|invalid|bad |can't|cannot|couldn't|could not|unable|mismatch|abort)"
+
+
 def report(d, name, word, stage, error, host):
     steps = [x for x in table(f"{d}/restore/steps.tsv") if len(x) == 3]
     memory = [[int(y) for y in x] for x in table(f"{d}/restore/memory.tsv")[1:] if len(x) == 6 and all(y.isdigit() for y in x)]
@@ -369,7 +459,7 @@ def report(d, name, word, stage, error, host):
              and not re.match(r"(bash|sh|chroot|mount|umount|#|==)( |$)|Installation finished\. No error|atimes-back: .* 0 failed$", x)]
     print("\n".join(f"  {x.strip()[:240]}" for x in dict.fromkeys(said)) or "  nothing")
     print("\nThe image's kernel, warnings and errors:")
-    said = [x for x in text_of(f"{d}/restore/dmesg").splitlines() if re.search(r"(?i)warn|error|fail|out of memory|oom|corrupt|call trace", x)]
+    said = [x for x in text_of(f"{d}/restore/dmesg").splitlines() if re.search(rf"(?i)warn|error|fail|out of memory|oom|corrupt|call trace|{REFUSED}", x)]
     print("\n".join(f"  {x[:200]}" for x in said[:30]) or "  nothing")
     if rows:
         print("\nThe comparison (comparison.txt has all of it):")
@@ -379,6 +469,6 @@ def report(d, name, word, stage, error, host):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 5 or sys.argv[1] not in ("judge", "report"):
+    if len(sys.argv) != {"judge": 5, "report": 8, "step": 3}.get(sys.argv[1] if len(sys.argv) > 1 else None):
         sys.exit(__doc__)
     sys.exit(globals()[sys.argv[1]](*sys.argv[2:]))

@@ -277,10 +277,7 @@ r() { on "$rkey" /root/cell/rescuer.sh "$@"; }
 fetch() { (set -o pipefail; on "$rkey" 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,') ||
     fail HARNESS "what the steps wrote didn't come back whole"; }
 # The last step, its exit status and its last words.
-step_error() {
-    local n c; read -r n c _ < <(tail -n 1 "$O/restore/steps.tsv")
-    echo "$n ended with $c: $(cat "$O/restore/$n".{out,err} | grep . | tail -n 1 | cut -c1-300)"
-}
+step_error() { python3 -I -B "$HERE/stick-judge.py" step "$O"; }
 
 # The rescue system for UEFI has the ids of ubuntu26-uefi's disk, and the one for BIOS
 # those of debian13's: for that guest it gets new ones first.  The one for UEFI does so

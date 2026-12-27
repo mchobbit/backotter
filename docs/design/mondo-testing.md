@@ -1187,9 +1187,17 @@ cell is the image.  Its header has the options and the results.  Three things ar
   lies below the mount points.  A lost subvolume or default one that an open point names is
   "guessed wrong", as in a cell.  Without `--volumes` such a restore ends as HARNESS once the
   layout is there, before a disk is written (seen), and `stick-judge.py` says HARNESS too.
-  Nothing holds the features of the btrfs against the source: that open point stays "guess".
-  `stick-judge-test.py DIR` plants faults in the records of the restore below: 41 tests, none
-  wrong (2026-12-27).
+  Its profiles must be those that the source's `truth.txt` has from `btrfs filesystem df`.  Its
+  features, node size and checksum type nothing recorded: they are "not checked", and that open
+  point stays "guess".
+- **The mounts** of the restored system must have the options that Mondo's log has, all of them
+  and no other, as the layout took them from there.  The dump can't show that: `judge.py` lets
+  its options be fewer.  Until 2026-12-27 `stick-judge.py` didn't look at them, and a btrfs
+  without `compress=zstd` would have passed.  Where the log has no options for a mount, they are
+  "not checked".  The log's and the restored system's were the same in the four restores in the
+  image that are kept whole.
+- `stick-judge-test.py DIR` plants faults in the records of the restore of a btrfs below: 59
+  tests, none wrong (2026-12-27).
 
 #### lzop and btrfs in the image
 
@@ -1213,6 +1221,10 @@ cell is the image.  Its header has the options and the results.  Three things ar
   are mounted: so no cell met it.  An ordinary restore by `bko-holt load` of a machine with such
   a file system, 1024-byte blocks, over 512 MiB and with `orphan_file`, should fail the same way
   in this image (not tried).  Not mended: it is the product's.
+- **The kept `report.txt` doesn't say so**: as the reason it has the end of `bko-holt`'s hint about
+  reporting a bug, and nothing of the orphan file.  `causes/orphan-image.txt` and
+  `restore/dmesg` have it.  Since then `stick.sh` and `cell.sh` give the error itself, and the
+  report has the kernel's words when it refuses a file system.
 
 **`btrfs`: the restored system is right but for one row, which stays COMPARE.**
 
@@ -1233,6 +1245,8 @@ cell is the image.  Its header has the options and the results.  Three things ar
 - **No rule was loosened for it.**  A cell whose restore runs on such a kernel would be COMPARE as
   well.  Open: whether `volumes.py` should try such small files anew, on the kernel that
   restored them, and `judge.py` take that as it takes the mark.
+- **Judged again** the same day, once the mounts and the profiles were compared too: both are as on
+  the source, and that row is still the only COMPARE.
 
 ### The backup recipe
 

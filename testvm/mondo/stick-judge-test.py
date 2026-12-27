@@ -12,7 +12,9 @@ What it plants with is judge-test.py's.  Nothing in DIR is changed: a plant work
 directory of links, in which the file that it changes is a copy, or on the records in memory.
 It ends with 1 if a plant passes, or if the records themselves aren't judged as below.
 """
+import contextlib
 import importlib.util
+import io
 import os
 import re
 import sys
@@ -116,6 +118,29 @@ def logged(line):
     return plant
 
 
+def truth(old, new):
+    """The source's truth.txt has NEW for OLD, for each mount point."""
+    return text("src-truth.txt", lambda t: re.sub(old, new, t))
+
+
+def mounts(old, new):
+    return text("dst-state.txt", lambda t: re.sub(old, new, t))
+
+
+def fewer_options(c):
+    """Nothing is mounted with compress= any more, by both records of the restored system."""
+    mounts(r"compress=zstd:1,", "")(c)
+    text("dst-dump.json", lambda t: t.replace("compress=zstd:1,", ""))(c)
+
+
+def by_fstab(c):
+    """The layout has /home from fstab, and not from what `mount` said in Mondo's log."""
+    def change(v):
+        i = next(i for i, m in enumerate(v["storage"]["mounts"]) if m["target"] == "/home")
+        next(x for x in v["mondo"]["values"] if x["path"] == f"/storage/mounts/{i}").update({"from": "file"})
+    c.json("layout.json", change)
+
+
 # The image's kernel, 7.3, leaves a small file unpacked that gets no smaller, and doesn't mark it.
 KNOWN = r"^COMPARE files: compression lost 49\d\d of 38242 "
 LOST = "guessed wrong", "open point btrfs_lost.*@byhand is lost, and 3 files in it.*@old is lost, and 3 files in it.*srv/nested is lost"
@@ -165,10 +190,68 @@ PLANTS = [
     ("nothing is compressed", read("dst", lambda v: v["packed"].clear()), "COMPARE", "files: compression lost 38242 of 38242 "),
     ("1200 files more aren't compressed", unpacked(1200), "COMPARE", r"files: compression lost 61\d\d of 38242 "),
     ("the small ones have btrfs's mark", marked, "named", r"files: compression lost 49\d\d of 38242 .*btrfs's own mark"),
+    # How it is mounted.
+    ("new files aren't compressed", fewer_options, "COMPARE", r"the running system.*mounts: /: -compress=zstd:1 \| mounts: /home: -compress=zstd:1$"),
+    ("/home can't be written to", mounts(r"(?m)^(/home .* btrfs )rw,", r"\1ro,"), "COMPARE", "mounts: /home: -rw \\+ro$"),
+    ("/boot has an option more", mounts(r"(?m)^(/boot .*)$", r"\1,sync"), "COMPARE", "mounts: /boot: \\+sync$"),
+    ("/boot isn't mounted", mounts(r"(?m)^/boot .*\n", ""), "COMPARE", "mounts: /boot: nothing is mounted there and not ext4"),
+    ("something more is mounted", mounts(r"(?m)^(/boot (.*))$", r"\1\n/more \2"), "COMPARE", "mounts: /more: a mount that the layout hasn't"),
+    ("Mondo's log doesn't have the options of /home", by_fstab, "not checked", "the running system 1 with which options.* /home$"),
+    # How it was made.
+    ("... its profiles", None, "same", "a btrfs with the profiles that truth.txt says"),
+    ("... what nothing recorded of it", None, "not checked", r"how the source's btrfs was made \(features, node size, checksum type\).* vda3$"),
+    ("the source kept its data twice", truth("Data, single", "Data, DUP"), "COMPARE", "in another way than the source's truth.txt says vda3: data: single and not dup$"),
+    ("the source kept its metadata once", truth("Metadata, DUP", "Metadata, single"), "COMPARE", "truth.txt says vda3: metadata: dup and not single$"),
+    ("the source was between two profiles", truth("(Data, )single(.*)", r"\1single\2\n\1RAID1\2"), "COMPARE", "truth.txt says vda3: data: single and not raid1\\+single$"),
+    ("the source had data and metadata in the same blocks", truth("Data, single(.*\n.*\n)Metadata, DUP.*\n", r"Data+Metadata, single\1"), "COMPARE", "truth.txt says vda3: data: single and not none; metadata: dup and not none$"),
+    ("truth.txt has no profiles", truth("== btrfs filesystem df", "== btrfs"), "not checked", r"made \(the profiles of its data and metadata, features, node size"),
+    ("no truth.txt", lambda c: os.remove(f"{c.dir}/src-truth.txt"), "not checked", r"made \(the profiles of its data and metadata, features, node size"),
     # What blkid says.
     ("another UUID by blkid", text("dst-truth.txt", lambda t: re.sub(r'(TYPE="btrfs".*)', r'\1 LABEL="x"', t)), "COMPARE", "truth.txt says something else.*/dev/vda3, content"),
     ("no number of the device", text("dst-truth.txt", lambda t: re.sub(r' UUID_SUB="[^"]*"', "", t)), "COMPARE", "truth.txt says something else.*/dev/vda3, UUID_SUB"),
 ]
+
+
+# What bko-holt says of a mount that fails, and the kernel; and what doesn't tell why.
+MOUNT = """bko-holt load: mount: mount failed (exit status: 32):
+    mount: /mnt/bko-target/boot: mount() failed: Structure needs cleaning.
+           dmesg(1) may have more information after failed mount system call.
+bko-holt load: the log is /run/bko-holt/log/load.log
+bko-holt: if this looks like a bug in BackOtter, `bko-holt report-bug` gathers what a report
+needs into one redacted file; attach it to an issue at https://example.org/issues
+"""
+KERNEL = """[    1.000000] EXT4-fs (vdb6): mounted filesystem 0 r/w with ordered data mode. Quota mode: none.
+[    2.000000] EXT4-fs (vdb1): orphan file too big: 1024000
+"""
+
+
+def words():
+    """Name -> whether a failed step and its report say why."""
+    def put(name, some):
+        with open(f"{t}/restore/{name}", "w") as f:
+            f.write(some)
+
+    def said(what, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            what(t, *args)
+        return out.getvalue()
+    ok = {}
+    with tempfile.TemporaryDirectory() as t:
+        os.mkdir(f"{t}/restore")
+        put("steps.tsv", "plan\t0\t1\nmount\t1\t4\n")
+        put("mount.out", "# ---- mount ----\n")
+        put("mount.err", MOUNT)
+        put("dmesg", KERNEL)
+        ok["the last words of a failed mount"] = said(stick.step) == (
+            "mount ended with 1: bko-holt load: mount: mount failed (exit status: 32): mount: /mnt/bko-target/boot: "
+            "mount() failed: Structure needs cleaning. dmesg(1) may have more information after failed mount system call.\n")
+        kernel = said(stick.report, "x", "LOAD", "LOAD", "", "host").partition("warnings and errors:\n")[2]
+        ok["the kernel refuses a file system"] = "orphan file too big" in kernel and "mounted filesystem" not in kernel
+        put("mount.err", "bko-holt load: one\nbko-holt load: two\n")
+        ok["a last line alone"] = said(stick.step) == "mount ended with 1: bko-holt load: two\n"
+        put("mount.err", MOUNT[MOUNT.index("bko-holt load: the log"):])
+        ok["nothing but the closing lines"] = said(stick.step) == "mount ended with 1: # ---- mount ----\n"
+    return ok
 
 
 def main(d):
@@ -193,7 +276,11 @@ def main(d):
         ok = has(rows, word, says)
         wrong += not ok
         print("ok   " if ok else "WRONG", name, "" if ok else " | ".join(line(r)[:300] for r in rows if r[0] in BAD), flush=True)
-    print(f"{len(PLANTS) + 1} tests, {wrong + (not first)} wrong")
+    more = words()
+    for name, ok in more.items():
+        wrong += not ok
+        print("ok   " if ok else "WRONG", name)
+    print(f"{len(PLANTS) + len(more) + 1} tests, {wrong + (not first)} wrong")
     return 1 if wrong or not first else 0
 
 

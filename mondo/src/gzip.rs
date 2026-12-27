@@ -165,137 +165,191 @@ impl<R: Read> Unpack for Gunzip<R> {
     }
 }
 
+/// The symbol that ends a block.  Those below it are bytes as they are,
+/// those above it the lengths of matches.
+const END: u16 = 256;
+
+/// The header's flags for its optional parts.
+const HEAD_CRC: u8 = 2;
+const EXTRA: u8 = 4;
+const NAME: u8 = 8;
+const COMMENT: u8 = 16;
+
+/// The numbers that a kind of symbol stands for: a base for each symbol,
+/// and how many more bits follow it, to be added to the base.
+struct Scale {
+    what: &'static str,
+    base: &'static [u16],
+    extra: &'static [u8],
+}
+
+const LENGTHS: Scale = Scale {
+    what: "a match's length",
+    base: &[
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ],
+    extra: &[
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ],
+};
+
+const DISTANCES: Scale = Scale {
+    what: "a match's distance",
+    base: &[
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ],
+    extra: &[
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ],
+};
+
+impl Scale {
+    /// The number of the symbol at INDEX, with its extra bits out of BITS.
+    fn number<R: Read>(&self, index: u16, bits: &mut Bits<R>) -> Result<usize, Fail> {
+        let index = usize::from(index);
+        // The codes have room for a few symbols that mean nothing.
+        let (Some(&base), Some(&extra)) = (self.base.get(index), self.extra.get(index)) else {
+            return Err(bad(self.what));
+        };
+        Ok(usize::from(base) + bits.take(extra.into())? as usize)
+    }
+}
+
 impl<R: Read> Gunzip<R> {
+    /// One step: a whole part of the stream, or as much of a block as there
+    /// is input or room for.
     fn go_on(&mut self) -> Result<(), Fail> {
-        match self.state {
-            State::Head => {
-                self.head()?;
-                self.state = State::Block;
-            }
+        // autorewritten
+        self.state = match self.state {
+            State::Head => self.head()?,
             State::Block => self.block()?,
-            State::Stored { left, last } => {
-                let room = left.min(OUT - self.made);
-                let n = self.bits.bytes(&mut self.out[self.made..][..room])?;
-                self.made += n;
-                self.state = match left - n {
-                    0 => after(last),
-                    left => State::Stored { left, last },
-                };
-            }
-            State::Coded { last } => {
-                if self.coded()? {
-                    self.state = after(last);
-                }
-            }
-            State::Sums => {
-                self.sums()?;
-                self.state = State::Done;
-            }
-            State::Done => {}
-        }
+            State::Stored { left, last } => self.stored(left, last)?,
+            State::Coded { last } => self.coded(last)?,
+            State::Sums => self.sums()?,
+            State::Done => State::Done,
+        };
         Ok(())
     }
 
-    fn head(&mut self) -> Result<(), Fail> {
-        let mut h = [0; 10];
-        for b in &mut h {
+    /// The header: two magic bytes, the method (8 is deflate), the flags,
+    /// six bytes on the file and its origin, and the optional parts.
+    fn head(&mut self) -> Result<State, Fail> {
+        // autorewritten
+        let mut start = [0; 10];
+        for b in &mut start {
             *b = self.bits.byte()?;
         }
-        let flags = h[3];
-        if h[..3] != [0x1f, 0x8b, 8] || flags & 0xe0 != 0 {
+        // The three highest flags are always 0.
+        let [0x1f, 0x8b, 8, flags @ 0..0x20, ..] = start else {
             return Err(bad("not a gzip header"));
-        }
-        if flags & 4 != 0 {
-            let n = self.bits.take(16)?;
-            for _ in 0..n {
+        };
+        if flags & EXTRA != 0 {
+            for _ in 0..self.bits.take(16)? {
                 self.bits.byte()?;
             }
         }
-        // The file's name and a comment, each up to a NUL.
-        for flag in [8, 16] {
-            while flags & flag != 0 && self.bits.byte()? != 0 {}
+        for text in [NAME, COMMENT] {
+            if flags & text != 0 {
+                // It goes up to a NUL.
+                while self.bits.byte()? != 0 {}
+            }
         }
-        if flags & 2 != 0 {
+        if flags & HEAD_CRC != 0 {
             self.bits.take(16)?;
         }
-        Ok(())
+        Ok(State::Block)
     }
 
-    fn block(&mut self) -> Result<(), Fail> {
+    /// A block's own header, up to its first data.
+    fn block(&mut self) -> Result<State, Fail> {
+        // autorewritten
         let last = self.bits.take(1)? == 1;
         match self.bits.take(2)? {
             0 => {
                 self.bits.align();
-                let n = self.bits.take(16)?;
-                if n != self.bits.take(16)? ^ 0xffff {
+                let len = self.bits.take(16)?;
+                let inverse = self.bits.take(16)?;
+                if len != inverse ^ 0xffff {
                     return Err(bad("a stored block's length"));
                 }
-                self.state = match n {
+                return Ok(match len as usize {
                     0 => after(last),
-                    n => State::Stored {
-                        left: n as usize,
-                        last,
-                    },
-                };
-                return Ok(());
+                    left => State::Stored { left, last },
+                });
             }
             1 => self.codes.fixed(),
             2 => self.codes.dynamic(&mut self.bits)?,
             _ => return Err(bad("a block type")),
         }
-        self.state = State::Coded { last };
-        Ok(())
+        Ok(State::Coded { last })
     }
 
-    /// Codes until the block ends (true) or the buffer is full.
-    fn coded(&mut self) -> Result<bool, Fail> {
-        while self.made + MATCH_MAX <= OUT {
+    /// Some of the LEFT bytes of a stored block.
+    fn stored(&mut self, left: usize, last: bool) -> Result<State, Fail> {
+        let room = left.min(OUT - self.made);
+        let n = self.bits.bytes(&mut self.out[self.made..][..room])?;
+        self.made += n;
+        Ok(match left - n {
+            0 => after(last),
+            left => State::Stored { left, last },
+        })
+    }
+
+    /// Codes until the block ends or the buffer is full.
+    fn coded(&mut self, last: bool) -> Result<State, Fail> {
+        // autorewritten
+        while !self.is_full() {
             // A length and its distance take 48 bits at most.
             if self.bits.held < 48 {
                 self.bits.refill()?;
             }
-            let sym = usize::from(self.codes.lit.next(&mut self.bits)?);
-            if sym < 256 {
-                self.out[self.made] = sym.to_le_bytes()[0];
+            let symbol = self.codes.lit.next(&mut self.bits)?;
+            if let Ok(byte) = u8::try_from(symbol) {
+                self.out[self.made] = byte;
                 self.made += 1;
-                continue;
-            }
-            if sym == 256 {
-                return Ok(true);
-            }
-            let (Some(&base), Some(&extra)) = (LEN_BASE.get(sym - 257), LEN_EXTRA.get(sym - 257))
-            else {
-                return Err(bad("a match's length"));
-            };
-            let len = usize::from(base) + self.bits.take(extra.into())? as usize;
-            let sym = usize::from(self.codes.dist.next(&mut self.bits)?);
-            let (Some(&base), Some(&extra)) = (DIST_BASE.get(sym), DIST_EXTRA.get(sym)) else {
-                return Err(bad("a match's distance"));
-            };
-            let dist = usize::from(base) + self.bits.take(extra.into())? as usize;
-            let Some(from) = self.made.checked_sub(dist) else {
-                return Err(bad("a match from before the start"));
-            };
-            if dist >= len {
-                self.out.copy_within(from..from + len, self.made);
+            } else if symbol == END {
+                return Ok(after(last));
             } else {
-                for i in 0..len {
-                    self.out[self.made + i] = self.out[from + i];
-                }
+                let len = LENGTHS.number(symbol - END - 1, &mut self.bits)?;
+                let symbol = self.codes.dist.next(&mut self.bits)?;
+                let dist = DISTANCES.number(symbol, &mut self.bits)?;
+                self.repeat(len, dist)?;
             }
-            self.made += len;
         }
-        Ok(false)
+        Ok(State::Coded { last })
+    }
+
+    /// A match: LEN bytes again, from DIST bytes back.
+    fn repeat(&mut self, len: usize, dist: usize) -> Result<(), Fail> {
+        // autorewritten
+        let Some(from) = self.made.checked_sub(dist) else {
+            return Err(bad("a match from before the start"));
+        };
+        if dist >= len {
+            self.out.copy_within(from..from + len, self.made);
+        } else {
+            // It repeats bytes that it makes itself, so one by one.
+            for i in 0..len {
+                self.out[self.made + i] = self.out[from + i];
+            }
+        }
+        self.made += len;
+        Ok(())
     }
 
     /// The CRC and the length, then what follows the stream.
-    fn sums(&mut self) -> Result<(), Fail> {
+    fn sums(&mut self) -> Result<State, Fail> {
+        // autorewritten
         self.bits.align();
         let crc = self.bits.take(32)?;
         let len = self.bits.take(32)?;
         if crc != self.crc.value() {
             return Err(bad("its CRC is wrong"));
         }
+        // Only the lowest 32 bits of the length are sent.
         if u64::from(len) != self.total & 0xffff_ffff {
             return Err(bad("its length is wrong"));
         }
@@ -303,7 +357,7 @@ impl<R: Read> Gunzip<R> {
         loop {
             let n = self.bits.bytes_or_end(&mut buf)?;
             if n == 0 {
-                return Ok(());
+                return Ok(State::Done);
             }
             if buf[..n].iter().any(|&b| b != 0) {
                 return Err(bad("other data follow it"));
@@ -451,22 +505,6 @@ impl<R: Read> Bits<R> {
         }
     }
 }
-
-const LEN_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LEN_EXTRA: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DIST_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DIST_EXTRA: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
 
 /// The order the code lengths' own code is sent in.
 const ORDER: [usize; 19] = [

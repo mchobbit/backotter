@@ -1120,7 +1120,9 @@ that was empty, or left out of the backup, isn't mentioned.
   them: that isn't harmless.  But the snap of Firefox has such a mount on
   every Ubuntu, with a few dictionaries in it.  So it is `not_mounted` only from
   1000 names below that place on, or with one big file there (virtual machines
-  are ten files and 500 GiB); with less it is a note, `mounted_twice`.  `df`
+  are ten files and 500 GiB); with less it is a note, `mounted_twice`.  The EFI system
+  partition at a second place has a note of its own, `esp_twice` (mondo-unpack.md, "The ESP
+  twice").  `df`
   doesn't list bind mounts: without `mount result:` fstab's lines are taken to
   have been mounted.
 

@@ -24,6 +24,10 @@ import judge  # noqa: E402
 
 SETUP = "test set-up"
 TWICE = "mondo-unpack.md, The ESP twice"
+# Right only where the records show the second copy.  judge.py has no rule for this note.
+judge.SAYS.append((
+    r"a second copy of the files of the EFI system partition \((/dev/\S+)\)\.  While Mondo ran, that partition was mounted at /boot/efi and also here, .*",
+    lambda f, p, m: p == "efi" and m[1].encode() in f.twice and any(x.startswith("efi/") for x in f.sets), TWICE))
 
 
 def mondo_log(d):
@@ -46,10 +50,10 @@ class Files(judge.Files):
         super().__init__(d, testvm)
         self.holt.BOOT_STAGE, self.esp, self.earlier = (), (), False
         # Whether systemd had mounted the ESP at /efi too when Mondo, or its find, looked there:
-        # the log's table has its automount and the one device at both places.
+        # the log's table has its automount and the one device at both places.  That device.
         at = set(re.findall(rb"^(\S+) on (/efi|/boot/efi) type (autofs|vfat) \(", mondo_log(d), re.M))
-        self.twice = (b"systemd-1", b"/efi", b"autofs") in at and any(
-            (x, b"/boot/efi", b"vfat") in at for x, where, kind in at if (where, kind) == (b"/efi", b"vfat"))
+        self.twice = {x for x, where, kind in at if (where, kind) == (b"/efi", b"vfat") and (x, b"/boot/efi", b"vfat") in at
+                      and (b"systemd-1", b"/efi", b"autofs") in at}
         if self.twice:
             self.mounted.append("efi")
 

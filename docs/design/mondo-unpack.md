@@ -465,21 +465,43 @@ doesn't say so, since nothing is missing from what the backup has.
 
 ### The ESP twice
 
-Seen on `rocky9` (2026-12-27), by its records and Mondo's log.  Where a system has an empty
-directory `/efi`, systemd can mount the EFI system partition there by itself as soon as
-something looks into it (`systemd-gpt-auto-generator`), though fstab mounts it at `/boot/efi`.
-Mondo looks into every directory, so the partition was mounted at both, and the backup has its
-files twice.  `unpack` restores what the backup has:
+Seen on `rocky9` (2026-12-27), by its records and Mondo's log.  systemd can mount the EFI
+system partition (ESP) by itself, at `/efi`, as soon as something looks into that directory
+(`systemd-gpt-auto-generator`), though fstab mounts it at `/boot/efi`.  Mondo looks into every
+directory, so the partition was mounted at both, and the backup has its files twice.
+`unpack` restores what the backup has:
 
 - `/efi` of the root file system gets a second copy of the 15 files and directories;
 - the directory itself gets the mode (0700), the time (1970) and the SELinux label (`autofs_t`)
   of what was mounted on it.
 
-**`bko-mondo` says nothing of it, and it should** (open).  The copy at `/efi` is one that no
+**When systemd does it** (from knowledge of systemd, not run): fstab has nothing for `/efi`,
+and the directory is empty.  It is enough that `/efi` exists, or that the disk also has a
+partition of the type "Linux extended boot", which is then taken for `/boot`: systemd makes
+`/efi` itself.  `rocky9` is of the second kind: its `/efi` was made at the first boot.  On a
+machine that was started by UEFI, the boot loader must also have told systemd which partition
+it came from; systemd-boot does, and GRUB with its `bli` module.
+
+**What `bko-mondo` says.**  `check` and `unpack` have a note (`esp_twice`) for that directory,
+and so has the page of `layout`.  It says that this is a second copy of the ESP, and what to do:
+see whether anything is mounted there, and if not, delete the copy.  The copy is one that no
 update of the boot loader changes, so it grows old.  And systemd leaves an `/efi` alone that
-isn't empty (from knowledge, not run), so the restored system no longer has its ESP there.  To
-have it as it was: empty `/efi` once `/boot/efi` is seen to have the same files.  The log on the
-medium shows the case: `systemd-1 on /efi type autofs`, and one device as `vfat` at both places.
+isn't empty (from knowledge, not run), so the restored system no longer has its ESP there.
+Whoever deletes the files while the ESP *is* mounted there deletes the ESP's own: hence
+`findmnt` first.  The note is there if:
+
+- `mountlist.txt` has the ESP, as FAT at `/boot/efi`, `/efi` or `/boot`, and the log's table of
+  mounts (or else its `df`) has the same device there;
+- that table has the device as FAT at another place too, which `mountlist.txt` doesn't have, and
+  the backup has files from there;
+- or the table has only systemd's automount at one of the three places (`systemd-1 on /efi type
+  autofs`), and the backup has the same names there as at the ESP's own place.  systemd takes an
+  ESP off again that nobody has used for two minutes, so the log can come too late.
+
+A backup without the log's table and its `df` gets no note, whatever was mounted.
+
+**What `unpack` writes is as before.**  To leave the copy out would change what a restore writes,
+so it is a decision for the user.
 
 ### What the kernel shows in a mount
 

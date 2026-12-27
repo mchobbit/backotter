@@ -3,7 +3,7 @@
 
 use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, no_slash};
-use crate::layout::gather;
+use crate::layout::{gather, twice};
 use crate::links::Links;
 use crate::lists::{AclList, ListError, XattrList, unread};
 use crate::media::{Format, Media, Place, SetFile};
@@ -137,6 +137,10 @@ pub fn known(media: &Media, report: &mut Report) -> Told {
     known_lists(media, report);
     // `layout` has a note where there is no log.
     let log = gather::log(media).unwrap_or_default();
+    for s in twice::of_media(media, &log) {
+        let path = no_slash(s.at.as_bytes());
+        report.note(Item::about(Code::EspTwice, path, s.text()));
+    }
     Told {
         sockets: log.sockets.iter().map(|n| key(n)).collect(),
     }

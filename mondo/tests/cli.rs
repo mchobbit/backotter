@@ -1190,6 +1190,70 @@ fn what_a_star_set_lacks_has_one_line_with_a_reason_that_is_true() {
     }
 }
 
+/// systemd had mounted the ESP at /efi too, as on `rocky9`.  `unpack` restores both
+/// copies, and says so.
+#[test]
+fn a_second_copy_of_the_esp_is_restored_and_named() {
+    let Some(tmp) = as_root("a_second_copy_of_the_esp_is_restored_and_named") else {
+        return;
+    };
+    let b = Backup::new(tmp.join("m"), 1, 1, &[], false);
+    let row = "/dev/vda2 /boot/efi vfat 102400 EC04-E03C\n";
+    fs::write(b.top.join("records/tmp/mountlist.txt"), row).unwrap();
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(b.top.join("records"));
+    tar.args(["-czf", "-", "./tmp"]);
+    fs::write(b.dir(1).join("images/all.tar.gz"), run(&mut tar, b"")).unwrap();
+    let files = ["boot/efi/a.efi", "efi/a.efi"];
+    let mut set = ["boot", "boot/efi", "efi"]
+        .map(|d| member(1, 0o040_700, d, b""))
+        .to_vec();
+    set.extend(files.map(|n| member(2, 0o100_700, n, b"loader")));
+    b.put(1, "0.afio.gz", archive(&set));
+    b.put(
+        1,
+        "filelist.0",
+        "/boot\n/boot/efi\n/efi\n/boot/efi/a.efi\n/efi/a.efi\n",
+    );
+    let log = "mount result:\n-------------\n\
+               systemd-1 on /efi type autofs (rw,relatime)\n\
+               /dev/vda2 on /boot/efi type vfat (rw,relatime)\n\
+               /dev/vda2 on /efi type vfat (rw,relatime)\n-------------\n";
+    let says = "a second copy of the files of the EFI system partition (/dev/vda2).  While Mondo \
+                ran, that partition was mounted at /boot/efi and also here, so the backup has its \
+                files twice.  Here they come back as ordinary files, which updates of the boot \
+                loader don't change.  What to do: start the restored system and run `findmnt \
+                /efi`.  If that shows nothing and /boot/efi has the same files, delete the files in \
+                /efi, but keep the directory.  If it shows something, change nothing there";
+    for (i, (log, twice)) in [
+        (log.to_owned(), true),
+        (log.replace(" on /efi", " on /x"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.put(1, "0.mondoarchive.log", gzip(log.as_bytes()));
+        let t = tmp.join(&format!("t{i}"));
+        mount(&t, "size=16m,mode=755");
+        let to = ["--target", arg(&t)];
+        let dry = [&to[..], &["--dry-run"]].concat();
+        for (command, more) in [("check", &[][..]), ("unpack", &dry), ("unpack", &to)] {
+            let ran = b.mondo(command, more);
+            assert_eq!(ran.exit, 0, "{}", ran.err);
+            assert_eq!(ran.out.contains("second copy"), twice, "{}", ran.out);
+            if twice {
+                assert_eq!(line(&ran.out, "/efi"), says);
+            }
+        }
+        for n in files {
+            assert_eq!(fs::read(t.join(n)).unwrap(), b"loader");
+        }
+        let doc = b.mondo("check", &["--json"]).json();
+        let has = items(&doc, "notes").contains(&own(&[("esp_twice", "/efi")])[0]);
+        assert_eq!(has, twice);
+    }
+}
+
 /// star's own words, from the program itself.
 #[test]
 fn star_names_the_sockets_that_it_cannot_store() {

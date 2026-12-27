@@ -25,7 +25,7 @@ spec.loader.exec_module(unpacked)
 judge = unpacked.judge
 GRUB = "efi/EFI/BOOT/grub.cfg"
 JOURNAL = "var/log/journal/d597603d58854897bb7c8c649db763db/system.journal"
-LOG = "medium/archives/0.mondoarchive.log"
+LOG, OUT = "medium/archives/0.mondoarchive.log", "restore/unpack.out"
 
 
 def row(rows, word, says):
@@ -79,11 +79,33 @@ MOUNTS = [
 ]
 
 
-def judged(d, plant=None, log=None):
+# What unpack says of the second copy, since 2026-12-27.
+SECOND = "/efi: a second copy of the files of the EFI system partition (/dev/vda2).  While Mondo ran, that partition was mounted at /boot/efi and also here, so the backup has its files twice."
+
+
+def note(text):
+    """One more note, TEXT, in unpack's report."""
+    def change(t):
+        n = re.search(rb"(?m)^Notes \((\d+)\):$", t)
+        return t[:n.start()] + b"Notes (%d):\n  %s" % (int(n[1]) + 1, text.encode()) + t[n.end():]
+    return change
+
+
+SAID = "unpack.*Notes: a second copy"
+REPORTS = [
+    # Name, what is changed in the log's table and in the report, and the row.
+    ("the report names the second copy", None, note(SECOND), "named", SAID),
+    ("... of another device", None, note(SECOND.replace("vda2", "vda3")), "COMPARE", SAID),
+    ("... at another place", None, note(SECOND.replace("/efi:", "/srv:")), "COMPARE", SAID),
+    ("... and the ESP was mounted once", MOUNTS[1][1], note(SECOND), "COMPARE", SAID),
+]
+
+
+def judged(d, plant=None, log=None, out=None):
     """The rows of `compare` for a directory of links to DIR."""
     with tempfile.TemporaryDirectory() as t:
         for n in os.listdir(d):
-            if n not in ("layout.json", "src-dump.json", "medium"):
+            if n not in ("layout.json", "src-dump.json", "medium", "restore"):
                 os.symlink(f"{d}/{n}", f"{t}/{n}")
         os.makedirs(f"{t}/medium/archives")
         for n in os.listdir(f"{d}/medium"):
@@ -97,6 +119,13 @@ def judged(d, plant=None, log=None):
         assert not log or new != old, "the log isn't changed"
         with open(f"{t}/{LOG}", "wb") as f:
             f.write(new)
+        os.mkdir(f"{t}/restore")
+        for n in os.listdir(f"{d}/restore"):
+            if not out or f"restore/{n}" != OUT:
+                os.symlink(f"{d}/restore/{n}", f"{t}/restore/{n}")
+        if out:
+            with open(f"{d}/{OUT}", "rb") as old, open(f"{t}/{OUT}", "wb") as f:
+                f.write(out(old.read()))
         unpacked.stand_ins(t)
 
         class Planted(unpacked.Files):
@@ -119,12 +148,15 @@ def judged(d, plant=None, log=None):
 def main(d):
     d, wrong, kept = os.path.abspath(d), 0, None
     judge.Files = unpacked.Files
-    plants = [*PLANTS, *((name, change, "COMPARE", "files: extra 15 no document") for name, change in MOUNTS)]
-    for i, (name, plant, word, says) in enumerate(plants):
-        if plant is None:
+    # Name, what is planted in the records, the log and the report, and the row.
+    plants = [*((name, plant, None, None, word, says) for name, plant, word, says in PLANTS),
+              *((name, None, log, None, "COMPARE", "files: extra 15 no document") for name, log in MOUNTS),
+              *((name, None, log, out, word, says) for name, log, out, word, says in REPORTS)]
+    for name, plant, log, out, word, says in plants:
+        if not (plant or log or out):
             rows = kept = kept or judged(d)
         else:
-            rows = judged(d, log=plant) if i >= len(PLANTS) else judged(d, plant)
+            rows = judged(d, plant, log, out)
             # The records as they are must not have it, or the plant proves nothing.
             assert not row(kept, word, says), name
         ok = row(rows, word, says)

@@ -690,6 +690,7 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
         .iter()
         .filter(|s| !shared.contains(&s.path))
         .filter_map(|s| s.id)
+        .filter(|&id| id <= super::sizes::SUBVOL_ID_MAX)
         .max()
         .map_or(256, |m| m + 1)
         .max(256);
@@ -725,7 +726,8 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
 /// A subvolume with the source's ID ID gets it here when NEXT is the next
 /// free ID: placeholders burn the gap, up to 4096 of them.
 fn keeps(id: u64, next: u64) -> bool {
-    id >= next && id - next <= 4096
+    // (An ID past the last, sizes.rs refuses.)
+    id <= super::sizes::SUBVOL_ID_MAX && id >= next && id - next <= 4096
 }
 
 /// The next free ID after A and its children are made from NEXT, and how

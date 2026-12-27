@@ -622,6 +622,9 @@ fn pclinuxos_bios_xfs_metadir_on_an_older_rescue_kernel() {
     for (dev, at) in [("/dev/vda3", 0), ("/dev/vda", 75776 * 512)] {
         patch(dev, at + 216, &0x1ebu32.to_be_bytes());
         patch(dev, at + 8, &16000u64.to_be_bytes());
+        // One allocation group, no bigger than that, and its log in it.
+        patch(dev, at + 84, &16000u32.to_be_bytes());
+        patch(dev, at + 96, &2048u32.to_be_bytes());
     }
     for (dev, at) in [("/dev/vda1", 0), ("/dev/vda", 2048 * 512)] {
         patch(dev, at + 1024 + 4, &8192u32.to_le_bytes());

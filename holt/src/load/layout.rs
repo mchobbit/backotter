@@ -193,6 +193,50 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
     })
 }
 
+/// What disk D's table gives that no disk has, if anything: a partition
+/// ending past 2^64 bytes, or more GPT entries, or bigger ones, than the
+/// header's 32-bit fields hold.  A damaged table or a damaged dump.  Such a
+/// layout is refused whole, so what works from one never meets a sum or a
+/// product of these numbers that a u64 can't hold.  The numbers are those
+/// `part` reads, and fit.rs, which reads the dump itself.
+fn impossible(d: &Value, sector: u64) -> Option<String> {
+    let name = s(d, "name").unwrap_or_default();
+    let table = d.get("partition_table");
+    for k in ["entry_count", "entry_size"] {
+        let n = table.and_then(|t| t.get_u64_lenient(k));
+        if let Some(n) = n.filter(|&n| n > u64::from(u32::MAX)) {
+            return Some(format!(
+                "{name}: its partition table's {k} is {n}, which no table holds"
+            ));
+        }
+    }
+    for p in d
+        .get("partitions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let n = |lba: &str, bytes: &str| {
+            p.get_u64_lenient(lba)
+                .or_else(|| p.get_u64_lenient(bytes).map(|b| b / sector))
+                .unwrap_or(0)
+        };
+        let (start, sectors) = (n("start_lba", "start_bytes"), n("sectors", "size_bytes"));
+        let end = start.checked_add(sectors);
+        if end.and_then(|e| e.checked_mul(sector)).is_none() {
+            let what = s(p, "name").filter(|n| !n.is_empty()).or_else(|| {
+                let n = p.get_u64_lenient("number")?;
+                Some(format!("number {n}"))
+            });
+            return Some(format!(
+                "{name}: its partition {}has {sectors} sectors of {sector} bytes from sector {start}, which end past 2^64 bytes: no disk has them",
+                what.map(|w| w + " ").unwrap_or_default()
+            ));
+        }
+    }
+    None
+}
+
 /// The storage sections whose entries are block devices with partitions,
 /// in the order load walks them.
 const DEVICE_SECTIONS: [&str; 3] = ["disks", "md_arrays", "dm_devices"];
@@ -470,6 +514,11 @@ impl Layout {
                 .get_u64_lenient("logical_sector_size")
                 .unwrap_or(512)
                 .max(512);
+            if let Some(why) = impossible(d, sector) {
+                return Err(format!(
+                    "{why} (a damaged partition table, or a damaged dump); if that disk isn't wanted, dump again with --exclude-disk naming it"
+                ));
+            }
             let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
             let table = table(&tv);
             if !tv.is_null() && table.is_none() {
@@ -1315,6 +1364,54 @@ mod tests {
             e,
             "schema Some(9) isn't one this bko-holt knows (it reads schema 1)"
         );
+    }
+
+    /// Table numbers no disk has are refused with the disk and the field
+    /// named (og2 cc86b89ed51d83a7, 2c5b84305ce2573f); the biggest that can
+    /// be are not, nor is a partition past its own disk's end (sizes.rs
+    /// `past_target` holds that one to the target).
+    #[test]
+    fn table_numbers_no_disk_has() {
+        let of = |ss: u64, start: u64, sectors: u64, more: &str| {
+            Layout::from_json(
+                crate::json::parse(&format!(
+                    r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}},
+                        "storage": {{"disks": [{{"name": "sda", "size_bytes": 1000000, "logical_sector_size": {ss},
+                          "partition_table": {{"type": "gpt"{more}}},
+                          "partitions": [{{"name": "sda1", "number": 1, "start_lba": {start}, "sectors": {sectors}}}]}}]}}}}"#
+                ))
+                .unwrap(),
+            )
+            .map(|_| ())
+        };
+        let last = (1u64 << 55) - 1;
+        assert_eq!(of(512, 2048, last - 2048, ""), Ok(()));
+        assert_eq!(of(4096, 256, (1 << 52) - 1 - 256, ""), Ok(()));
+        assert_eq!(of(512, 2048, 100, r#", "entry_count": 4294967295, "entry_size": 128"#), Ok(()));
+        for (ss, start, sectors) in [
+            (512, 2048, last - 2047),
+            (4096, 256, (1 << 52) - 256),
+            (512, 4096, u64::MAX - 511),
+            (512, u64::MAX, 1),
+        ] {
+            let e = of(ss, start, sectors, "").unwrap_err();
+            assert!(
+                e.starts_with(&format!("sda: its partition sda1 has {sectors} sectors of {ss} bytes from sector {start}, which end past 2^64 bytes: no disk has them")),
+                "{e}"
+            );
+        }
+        let nameless = |id: &str| {
+            let v = crate::json::parse(&format!(
+                r#"{{"name": "sda", "partitions": [{{{id}"start_lba": 1, "sectors": 18446744073709551615}}]}}"#
+            ));
+            impossible(&v.unwrap(), 512).unwrap()
+        };
+        assert!(nameless(r#""number": 3, "#).starts_with("sda: its partition number 3 has 18"));
+        assert!(nameless("").starts_with("sda: its partition has 18"));
+        for k in ["entry_count", "entry_size"] {
+            let e = of(512, 2048, 100, &format!(r#", "{k}": 4294967296"#)).unwrap_err();
+            assert!(e.starts_with(&format!("sda: its partition table's {k} is 4294967296")), "{e}");
+        }
     }
 
     #[test]

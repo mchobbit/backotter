@@ -2955,9 +2955,14 @@ fn lv_segments(lv: &Value) -> Vec<Value> {
 /// or metadata LV isn't linear or striped (RAID, cache), a striped metadata
 /// LV, data stripes that differ between segments, a pool LV on a PV that
 /// isn't allocatable, a pool or thin LV that isn't one segment, and a thin
-/// LV whose pool isn't in the group.
+/// LV whose pool isn't in the group.  And any group with a size past 2^64
+/// bytes, or without the extent size its thin LVs' are counted in.
 pub fn thin_of(vg: &Value) -> Result<Thin, String> {
     let name = s(vg, "name").unwrap_or_default();
+    // No sum or product of the group's sizes below is past a u64 then.
+    if let Some(why) = super::sizes::vg_impossible(vg) {
+        return Err(why);
+    }
     let ext = num(vg, "extent_size_bytes").unwrap_or(0);
     let lvs = vg
         .get("logical_volumes")
@@ -3321,6 +3326,12 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         .flatten()
     {
         let pn = lvm_name("PV", s(pv, "name").ok_or("a PV without a name")?)?;
+        // vgcfgrestore takes a PV without a size, never one without this.
+        if num(pv, "pe_start_bytes").is_none() {
+            return Err(format!(
+                "the dump doesn't give where {pn}'s extents start (pe_start_bytes)"
+            ));
+        }
         pvs.put(
             &pn,
             Obj::new()
@@ -4143,7 +4154,15 @@ impl Builder<'_> {
         let md = v.get("md").cloned().unwrap_or(Value::Null);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let level = s(&md, "level").unwrap_or_default();
-        let n = num(&md, "raid_disks").unwrap_or(0) as usize;
+        let n = num(&md, "raid_disks").unwrap_or(0);
+        // A member's slot is a 16-bit number, 0xffff and 0xfffe not slots.
+        if n > 0xfffd {
+            self.problems.push(format!(
+                "md array {name}: the dump gives it {n} raid_disks, more than md takes: the dump is damaged"
+            ));
+            return;
+        }
+        let n = n as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
         // Members outside the array's slots (sysfs slot `none` or
         // `journal`): hot spares, counted with --spare-devices, and the
@@ -6613,7 +6632,7 @@ pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHEC
 /// variables set, which lift those two minimums and nothing else.  Only
 /// then: every other XFS's command is as before.
 fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
-    let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n * b);
+    let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n.saturating_mul(b));
     let small_log = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
     if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) {
         XFS_TEST_ENV.iter().map(|x| (*x).to_string()).collect()
@@ -6688,6 +6707,9 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     if let Some(sz) = num(c, "sector_size") {
         a.extend(["-s".into(), format!("size={sz}")]);
     }
+    // In u128, as mkfs_ext's size: a damaged dump's figures, which sizes.rs
+    // refuses, are the dump's own in the refused plan too, never wrapped.
+    let mul = |n: u64, b: u64| u128::from(n) * u128::from(b);
     let mut d = vec![];
     // The source's data size and AG size where the dump has them: with
     // agcount alone, another mkfs.xfs version picks its own AG size (it
@@ -6695,8 +6717,8 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     // filesystem the source's installer made smaller than its LV changes.
     match (num(c, "blocks"), num(c, "ag_blocks"), num(c, "block_size")) {
         (Some(n), Some(ag), Some(b)) if n > 0 && ag > 0 => {
-            d.push(format!("size={}", n * b));
-            d.push(format!("agsize={}", ag * b));
+            d.push(format!("size={}", mul(n, b)));
+            d.push(format!("agsize={}", mul(ag, b)));
         }
         _ => {
             if let Some(ag) = num(c, "ag_count") {
@@ -6708,11 +6730,11 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         if su > 0 {
             d.push(format!(
                 "sunit={}",
-                su * num(c, "block_size").unwrap_or(4096) / 512
+                mul(su, num(c, "block_size").unwrap_or(4096)) / 512
             ));
             d.push(format!(
                 "swidth={}",
-                sw * num(c, "block_size").unwrap_or(4096) / 512
+                mul(sw, num(c, "block_size").unwrap_or(4096)) / 512
             ));
         }
     }
@@ -6724,7 +6746,7 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
         Some(ld) => l.push(format!("logdev={ld}")),
         None => {
             if let (Some(lb), Some(b)) = (num(c, "log_blocks"), num(c, "block_size")) {
-                l.push(format!("size={}", lb * b));
+                l.push(format!("size={}", mul(lb, b)));
             }
         }
     }
@@ -7990,7 +8012,8 @@ impl Builder<'_> {
                     placeholders.push(ph);
                     next += 1;
                 }
-                next = next.max(id + 1);
+                // (An ID past the last, sizes.rs refuses.)
+                next = next.max(id.saturating_add(1));
             }
             // Where PATH is now: below a subvolume still at its temporary
             // name, there.
@@ -12019,8 +12042,10 @@ impl Builder<'_> {
                         .map(|(p, ss)| p.sectors * ss)
                 })
                 .collect();
-            let part =
-                (parts.len() == devs.len() && !parts.is_empty()).then(|| parts.iter().sum::<u64>());
+            // (Several disks' partitions may come to more than a u64: only a
+            // smaller size than what's needed is ever said.)
+            let part = (parts.len() == devs.len() && !parts.is_empty())
+                .then(|| parts.iter().fold(0u64, |n, b| n.saturating_add(*b)));
             let fs_total = if devs.len() > 1 {
                 sb.get("total_bytes").and_then(Value::as_u64)
             } else {

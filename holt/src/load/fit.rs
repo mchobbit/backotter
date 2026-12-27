@@ -1335,7 +1335,7 @@ struct P {
 
 impl P {
     fn end(&self) -> u64 {
-        self.start + self.sectors - 1
+        (self.start + self.sectors).saturating_sub(1)
     }
 }
 
@@ -1507,13 +1507,19 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
             ),
         ));
     }
-    // The report's figure only.  A dump may call the source disk smaller
-    // than its table: wrapping, as the release build always did, never a
-    // panic.
-    let old_last = if gpt {
-        u(table, "last_usable_lba").unwrap_or_else(|| (old_size / sector).wrapping_sub(tail))
-    } else {
-        (old_size / sector).wrapping_sub(1)
+    // The report's figure only.  A disk too small for its own table has
+    // none, unless the table says it.
+    let Some(old_last) = u(table, "last_usable_lba")
+        .filter(|_| gpt)
+        .or_else(|| (old_size / sector).checked_sub(tail))
+    else {
+        return no(why(
+            "other",
+            format!(
+                "--fit-largest: the dump gives {} a size_bytes of {old_size}, too small for its own partition table",
+                t.disk
+            ),
+        ));
     };
     // A bigger GPT target keeps the source's tail past its last usable LBA
     // (write-table's and the sfdisk script's rule, writetable::gpt_last_kept):
@@ -1830,7 +1836,7 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
             // inside the bytes the fit cuts has nowhere to go.
             let map = |x: u64| {
                 if x >= big_end {
-                    Some((x as i64 - delta) as u64)
+                    x.checked_add_signed(delta.checked_neg()?)
                 } else if x <= stays_below {
                     Some(x)
                 } else {
@@ -2258,7 +2264,8 @@ impl One<'_> {
         // Growing, one that didn't fill its device keeps its size, unless
         // its mkfs takes no size and fills whatever it's given.
         let mut want = if new < old || fills || size == old {
-            size.saturating_sub(old.saturating_sub(new)) + new.saturating_sub(old)
+            size.saturating_sub(old.saturating_sub(new))
+                .saturating_add(new.saturating_sub(old))
         } else {
             let note = format!("{dev}: the {kind} was {} in a {} device, so it keeps that size and the spare room grows", human(size), human(old));
             self.stays = Some(note.clone());
@@ -2273,6 +2280,19 @@ impl One<'_> {
                     human(new)
                 ),
             ));
+        }
+        // Counts of 32 bits at most in the superblock; what follows
+        // multiplies them.
+        let narrow: &[&str] = match kind.as_str() {
+            "ext2" | "ext3" | "ext4" => &["blocks_per_group", "inodes_per_group", "inode_size", "inodes", "free_inodes", "reserved_gdt_blocks", "first_data_block"],
+            "xfs" => &["ag_blocks", "log_blocks"],
+            _ => &[],
+        };
+        let wide = narrow
+            .iter()
+            .find_map(|k| Some((k, u(c, k).filter(|&n| n > u64::from(u32::MAX))?)));
+        if let Some((k, n)) = wide {
+            return Err(why("other", format!("--fit-largest: the {kind} on {dev} has {k} {n} in the dump, more than any {kind} has")));
         }
         match kind.as_str() {
             "ext2" | "ext3" | "ext4" | "f2fs" => {
@@ -2426,7 +2446,9 @@ impl One<'_> {
             );
             return Err(Why::coded(ProblemCode::DataUnknown, text).with("dev", dev));
         };
-        let need = shrink + SPARE_BYTES.max(used * SPARE_PCT / 100);
+        // (Used bytes past a u64/5 aren't true, and say no more than "full".)
+        let spare = SPARE_BYTES.max(used.saturating_mul(SPARE_PCT) / 100);
+        let need = shrink.saturating_add(spare);
         self.fits.push(DataFit {
             dev: dev.to_string(),
             kind: kind.to_string(),
@@ -2572,6 +2594,13 @@ impl One<'_> {
         };
         let vg = vgs[vi].clone();
         let name = s(&vg, "name").unwrap_or_default();
+        // No sum or product of the group's extents below is past a u64 then.
+        if let Some(w) = super::sizes::vg_impossible(&vg) {
+            return Err(why(
+                "other",
+                format!("--fit-largest: the volume group {name}: {w}"),
+            ));
+        }
         let pvs = vg
             .get("physical_volumes")
             .and_then(Value::as_array)
@@ -2694,7 +2723,7 @@ impl One<'_> {
             let need = want - freed;
             let big = self.largest_lv(&lvs, &name)?;
             // --fit SRC=fill has no percentage: the data decides.
-            if let Some(pct) = pct.filter(|&p| (need * extent) * 100 > p * (lvs[big].extents * extent)) {
+            if let Some(pct) = pct.filter(|&p| need.saturating_mul(100) > p.saturating_mul(lvs[big].extents)) {
                 let text = format!(
                     "--fit-largest {pct}%: {name}/{} would have to shrink by {} of its {}, more than {pct}%",
                     lvs[big].name,
@@ -3067,6 +3096,11 @@ impl One<'_> {
         let last = dsegs.len().checked_sub(1)?;
         let dp = under(vp, &["logical_volumes", &di.to_string()]);
         let pp = under(vp, &["logical_volumes", &pi.to_string()]);
+        // Its size now, from its extents where the dump leaves it unknown.
+        let had = u(&lvs[di], "size_bytes").unwrap_or_else(|| {
+            let of = dsegs.iter().filter_map(|g| u(g, "extent_count"));
+            of.sum::<u64>() * extent
+        });
         let n = u(&dsegs[last], "extent_count").unwrap_or(0);
         self.put(
             &dsegs[last],
@@ -3074,7 +3108,7 @@ impl One<'_> {
             "extent_count",
             n + gain,
         );
-        let total = u(&lvs[di], "size_bytes").unwrap_or(0) + gain * extent;
+        let total = had.saturating_add(gain * extent);
         self.put(&lvs[di], &dp, "size_bytes", total);
         let pseg = pool.at(&["segments", "0"]).cloned().unwrap_or(Value::Null);
         let pn = u(&pseg, "extent_count").unwrap_or(0);
@@ -3634,6 +3668,9 @@ pub fn fill_lv_at(v: &Value, disk: &str) -> Option<LvAt> {
             })
     })?;
     let p = pick_lv(v, vi, "", "").ok()?;
+    if super::sizes::vg_impossible(&vgs[vi]).is_some() {
+        return None;
+    }
     let extent = u(&vgs[vi], "extent_size_bytes")?;
     let extents: u64 = vgs[vi]
         .at(&["logical_volumes", &p.li.to_string(), "segments"])
@@ -7464,7 +7501,8 @@ mod tests {
     /// og2 7a06a2b590d77187: a dump whose source disk is smaller than its own
     /// table (4 KiB, a GPT's tail 34 sectors) is fitted by the table's own
     /// last usable LBA; without one, or with an MBR on less than a sector,
-    /// nothing panics either.
+    /// there is no last sector to report, and the fit is refused (it was
+    /// given as 2^64 - 34).
     #[test]
     fn a_source_disk_smaller_than_its_table_is_no_panic() {
         let total = 2048 + 8 * G + 34;
@@ -7484,10 +7522,13 @@ mod tests {
         let mut none = v.clone();
         let lu = path(&["storage", "disks", "0", "partition_table", "last_usable_lba"]);
         set_path(&mut none, &lu, Value::Null).unwrap();
-        assert_eq!(geom(&fitted(&none, big, 50).0), [(1, 2048, 9 * G)]);
-
-        let mbr = sized(D::mbr(total), 100);
-        assert_eq!(fitted(&mbr, big, 50).1.disks[0].new_last, total + G - 1);
+        for (v, size) in [(none, 4096), (sized(D::mbr(total), 100), 100)] {
+            let why = refused(&v, big, 50).is("other");
+            assert!(
+                why.contains(&format!("gives vda a size_bytes of {size}, too small")),
+                "{why}"
+            );
+        }
     }
 
     /// A largest partition of no sectors, past a smaller target's end: a

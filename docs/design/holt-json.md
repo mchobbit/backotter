@@ -2231,7 +2231,7 @@ lists every one.
 | `held` | target.rs `check_target` (without `--erase`) | `disk`, `target`, `uses` | `--erase` (Review's typed serial) |
 | `not_blank` | target.rs `check_target` (not of a target this session's restore wrote: that is `other`, with no `--erase`) | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |
-| `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first: Start again runs it before `partition` while status's `open` says anything is open; Try again follows `resume.stages` or `next`, and adds no close before them |
+| `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first: Start again runs it before `partition` while status's `open` says anything is open; Try again does the same until the partition stage has begun; after that it follows `resume.stages` or `next`, and adds no close before them |
 | `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage, or with `fill`) | `disk`, `target`, `partition`, `bytes`, `flag` (the flag that wrote it, always one flag a client can pass back: the record's `fit` line, else the least `--fit SRC=PCT` or `--fit SRC=fill` that gives that table; the text adds "or --fit-largest 8 on this disk" where that writes the same) | the same fit as before, or `--erase` to start again |
 | `erase_not_target` | target.rs `map_disks` | `target` | internal |
 | `duplicate_vg` | target.rs `map_disks` | `vg`, `dev`, `disks` | disconnect that disk, or the shell |

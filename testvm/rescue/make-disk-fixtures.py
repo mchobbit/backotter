@@ -92,6 +92,11 @@ Review screens (rescue-tui.md, RT12), written into scenarios/:
                      recorded plan after partition (09-plan-assemble), with
                      the ours_busy problem that open container gives
                      (`--only close` first)
+  app-rec-start-again  a restore of this session that failed in boot, its tree
+                     still open: Go on (boot, close) and Start again's three
+                     runs, also with --reformat /srv=ext4, and what Try again
+                     asks after one of them failed (tests/start_again.rs
+                     makes them fail)
   app-rec-restore    built from rec-debian13-stack: a fresh status (hand-edited
                      from 08-status-after-partition), and the Restore's one
                      `--through close --commit` run, its stream the recorded
@@ -664,6 +669,47 @@ def dry_figures():
             e["secs"] = 2.41
             e["would_restore"] = {"files": 31904, "dirs": 3612, "bytes": 710088947, "size": "677.2 MiB", "ran": 1, "not_run": 0}
     return ev
+
+
+def start_again():
+    """A restore of this session that failed in boot, everything open: Start
+    again's runs, and Try again's calls."""
+    scen = "app-rec-start-again"
+    fresh(scen)
+    stick(scen)
+    first = open(os.path.join(REC, "04-plan", "stdout")).read()
+    st = status_after_restore()
+    st["resume"]["stages"] = ["boot", "close"]
+    st["marks"].update(restore_started=True, restore_complete=True)
+    st["open"] = {"containers": [{"source": "md1", "node": "/dev/mapper/md1_crypt"}], "pools": [], "mounted": ["/mnt/bko-target"]}
+    write(scen, "10-plan", load("plan"), raw=first)
+    write(scen, "11-plan", load("plan", (), MAPS, 2), raw=first)
+    write(scen, "12-plan", load("plan", KEY, MAPS, 2), raw=first)
+    write(scen, "13-status", load("status", (), MAPS, 0), st)
+    write(scen, "14-status", load("status", KEY, MAPS, 0), st)
+    # Review's plans, and Try again's: Go on's, Start again's.
+    write(scen, "15-plan", load("plan", KEY, MAPS, 0, only=True), raw=first)
+    write(scen, "16-plan", load("plan", KEY, MAPS, 2, only=True), raw=first)
+    srv = ("/srv=ext4",)
+    write(scen, "17-plan", load("plan", KEY, MAPS, 2, only=True, reformat=srv), raw=first)
+    write(scen, "20-status", load("status", KEY, MAPS, 0, only=True), st)
+    write(scen, "21-status", load("status", (), MAPS, 0, only=True, wiped=True), st)
+    write(scen, "22-status", load("status", KEY, MAPS, 0, only=True, reformat=srv), st)
+    rest = [start_of(STAGES), {"event": "skip", "stage": "partition", "state": "done", "why": ""}]
+    for x in STAGES[1:]:
+        rest += stage_body(x)
+    runs = [("close", "only-close", one_stage("close"), "the recorded close stage alone"),
+            ("partition", "only-partition", one_stage("partition"), "the recorded partition stage alone"),
+            ("through", "close", rest + [end(0)], "the recorded stages after partition, which is done")]
+    for n, (name, stage, events, what) in enumerate(runs):
+        write(scen, "%d-%s" % (30 + n, name), load(stage, KEY, MAPS, 2, commit=True), events=stream(events, "Built: %s." % what))
+        write(scen, "%d-%s" % (40 + n, name), load(stage, KEY, MAPS, 2, commit=True, reformat=srv), events=stream(events, "Built: %s." % what))
+    write(scen, "50-boot", load("only-boot", KEY, MAPS, 0, commit=True), events=stream(one_stage("boot"), "Built: the recorded boot stage alone."))
+    write(scen, "51-close", load("only-close", KEY, MAPS, 0, commit=True), events=stream(one_stage("close"), "Built: the recorded close stage alone."))
+    with open(os.path.join(SC, scen, "README"), "w") as f:
+        f.write("Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents\n"
+                "and streams: a restore of this session that failed in boot, everything open.  Go on\n"
+                "is boot and close; Start again is close, partition, then to close.\n")
 
 
 def moved_plan():
@@ -1991,6 +2037,7 @@ if __name__ == "__main__":
     newest_unchecked()
     rec_again()
     restores()
+    start_again()
     moved()
     nonext()
     nonext_done()

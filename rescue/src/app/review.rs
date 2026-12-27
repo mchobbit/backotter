@@ -815,6 +815,7 @@ impl App {
                     self.reviewed = self.runs_of(&l, &p.plan_sha256, open);
                     self.confirmed = shown;
                     self.confirmed_erase = !go_on;
+                    self.wipe = if go_on { super::restore::Wipe::Past } else { super::restore::Wipe::Due };
                     return Go::To(Step::Restore);
                 }
                 Answer::Button(B_COMMANDS) => {

@@ -903,8 +903,9 @@ pub struct Stage {
     /// When it started and how long it took, in ms.
     pub from_ms: u64,
     pub took_ms: Option<u64>,
-    /// Its commands that would run.
+    /// Its commands that would run, and those that ran.
     pub would: usize,
+    pub ran: usize,
     /// Its commands, as `start.stage_commands` counts them.
     pub commands: Option<u64>,
     /// A dry run's restore stage: what its archiver, run read-only, says
@@ -915,7 +916,7 @@ pub struct Stage {
 
 impl Stage {
     fn new(name: &str) -> Stage {
-        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, commands: None, would_restore: None }
+        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, ran: 0, commands: None, would_restore: None }
     }
 }
 
@@ -1253,6 +1254,14 @@ impl Follow {
         self.stages.last_mut()
     }
 
+    /// The command of the event V really runs, or ran.
+    fn one_ran(&mut self, v: &Value) {
+        self.ran += 1;
+        if let Some(s) = self.stage_mut(v) {
+            s.ran += 1;
+        }
+    }
+
     /// The first line, a `bko-holt-error` document: the whole stream.
     fn refused(&mut self, v: &Value) {
         if v.get_u64("schema") != Some(1) {
@@ -1380,7 +1389,7 @@ impl Follow {
                         s.would += 1;
                     }
                 } else {
-                    self.ran += 1;
+                    self.one_ran(&v);
                 }
                 let first = v.get_arr("argv").and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("?");
                 let field = |k: &str| Clean::line(v.get_str(k).unwrap_or("?"), 128).as_str().to_string();
@@ -1424,7 +1433,7 @@ impl Follow {
             // A dry run's commands have none: one after them means it ran.
             "cmd_done" => {
                 if std::mem::take(&mut self.would_pending) {
-                    self.ran += 1;
+                    self.one_ran(&v);
                 }
             }
             "progress" => {

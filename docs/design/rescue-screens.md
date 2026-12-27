@@ -2182,9 +2182,31 @@ With three warnings, one of them a command's:
   with < Look again > (the focus) before those two: nothing is wiped, and
   no other restore can be started.
 - < Try again > runs `status --json`, then `--only STAGE --commit` per
-  stage from `next` to `close`.  < Shell > leaves the disks as they are,
-  mounted at `/mnt/bko-target`, for a look or `bko-holt load` by hand.
-  < Report > runs the bug report (below).
+  stage of its `resume.stages` when it offers Go on, else from `next` to
+  `close`.
+- That holds once the erase confirmed on Review has begun, and after a Go
+  on.  Before, `status` still tells of what was on the disks, an earlier
+  restore perhaps, and following it would finish that one.  So Try again
+  makes Review's runs again from the first: for Start again `--only close`
+  while `open` lists anything, `--only partition`, then `--through close`;
+  for a first restore `--through close`.  Each has Review's `--erase` and
+  other choices, under a new plan's hash, and only onto the disks confirmed,
+  each still the same disk (else Disks).
+- The erase has begun with the partition stage's first `cmd` event:
+  bko-holt writes it before it runs the command, and the stage's marks, from
+  which `status` knows the rest, before that.  So a partition stage that was
+  refused, or stopped with no command run, is begun anew, and one that
+  failed or was killed part way is gone on with from `status`: it has
+  partition `next`, with `--erase`.
+- Sometimes that can't be told: the run's events broke off before a command
+  and before `end`, or Shell was opened since Review, where a restore may
+  have been run by hand.  If `status` has partition `next`, Try again runs
+  it: that is what was confirmed.  Otherwise it goes back to Disks, whose
+  notice says "These disks may have changed since you confirmed them:
+  confirm again.", and Resume and Review ask anew.
+- < Shell > leaves the disks as they are, mounted at `/mnt/bko-target`, for
+  a look or `bko-holt load` by hand.  < Report > runs the bug report
+  (below).
 - < Power off > asks first: "The disks stay as they are, half written.
   After a restart, the restore may have to start again from the beginning:
   what this session knows of them goes with the power." (open question 40).

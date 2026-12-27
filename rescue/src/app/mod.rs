@@ -413,6 +413,8 @@ pub struct App {
     /// Try again and Install without an entry write only these.
     pub(crate) confirmed: Vec<plan::Disk>,
     pub(crate) confirmed_erase: bool,
+    /// Whether the erase that Review confirmed has begun.
+    pub(crate) wipe: restore::Wipe,
     /// Why the Disks overview didn't go on, for its notice.
     pub(crate) disks_notice: Option<String>,
     /// The keys (plan kind and group, as bko-holt groups them) the keyboard
@@ -545,6 +547,7 @@ impl App {
             reviewed: Vec::new(),
             confirmed: Vec::new(),
             confirmed_erase: false,
+            wipe: restore::Wipe::Past,
             disks_notice: None,
             boot_offered: Vec::new(),
             run_dir: None,
@@ -624,6 +627,9 @@ impl App {
                     // What Shell does to the disks can't be seen from
                     // here: Review asks for every confirmation again.
                     self.serials.clear();
+                    if self.wipe == restore::Wipe::Due {
+                        self.wipe = restore::Wipe::Unsure;
+                    }
                     return Exit::Shell;
                 }
                 Go::Plain => return Exit::Plain,

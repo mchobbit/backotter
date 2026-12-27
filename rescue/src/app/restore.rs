@@ -169,6 +169,36 @@ pub enum Retry {
     NoEntry,
 }
 
+/// Whether the erase that Review confirmed has begun (`App::wipe`): until it
+/// has, status still tells of what was on the disks before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wipe {
+    /// No run has begun it: Try again makes Review's runs again.
+    Due,
+    /// The run's events broke off before they said, or Shell was opened since
+    /// Review: a restore may have been run by hand there.
+    Unsure,
+    /// It has begun, or none was confirmed (Go on).
+    Past,
+}
+
+impl Wipe {
+    /// What a run that includes the partition stage says of it, by its events
+    /// F.  bko-holt writes a command's event before it runs it, and the
+    /// stage's marks before the first one's, so with no such event the disks
+    /// are as they were.  No end, or an end 0 without the stage, doesn't say:
+    /// events can be lost (a full RAM disk).
+    pub(crate) fn after(f: &Follow) -> Wipe {
+        let state = f.stages.iter().find(|x| x.name.as_str() == "partition").map(|x| x.state);
+        let through = matches!(state, Some(State::Done | State::Skipped | State::SkippedWhy));
+        if through || f.stages.iter().any(|x| x.name.as_str() != "close" && x.ran > 0) {
+            return Wipe::Past;
+        }
+        let nothing_ran = f.refusal.is_some() || f.ended.is_some_and(|e| e != 0) || state == Some(State::Would);
+        if f.error.is_none() && nothing_ran { Wipe::Due } else { Wipe::Unsure }
+    }
+}
+
 /// A stage on the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
@@ -1458,11 +1488,20 @@ impl App {
         // Start again's `--only close` first only lets go of what is open:
         // Finish is ticked by the run that ends the restore, not by it.
         let close = Stage::Only("close".to_string());
+        let closes = r.next.checked_sub(1).and_then(|i| r.runs.get(i)).is_some_and(|l| l.stage == close);
         let prelim = verdict.is_none()
             && match &r.attached {
                 Some(a) => a.steps_left.is_some_and(|n| n > 0) && run.follow.named().is_some_and(|n| n == ["close"]),
-                None => r.next < r.runs.len() && r.next.checked_sub(1).and_then(|i| r.runs.get(i)).is_some_and(|l| l.stage == close),
+                None => r.next < r.runs.len() && closes,
             };
+        if self.wipe != Wipe::Past && !closes {
+            // One that began nothing doesn't say what an unsure one before
+            // it did.
+            match Wipe::after(&run.follow) {
+                Wipe::Due => {}
+                w => self.wipe = w,
+            }
+        }
         if !prelim {
             merge(&mut r.rows, &run.follow, run.ms());
         }
@@ -2128,13 +2167,19 @@ impl App {
         g
     }
 
-    /// Try again (rescue-screens.md, 10b): `status --json`, then each stage
-    /// of its `resume.stages` when Go on is offered (open first after a
-    /// reboot, J14; mount, boot, close when the copy is complete and only
-    /// the boot stage failed: audit review P-1), else from its `next` to
-    /// `close`, `--only STAGE --commit`, under a new plan's hash (the plan
-    /// may change after partition: holt-json.md, "What RT10j found").
-    /// `--erase` only when partition runs again.
+    /// Try again (rescue-screens.md, 10b): `status --json`, then, until the
+    /// erase that Review confirmed has begun (`Wipe::Due`), Review's runs from
+    /// the first (`runs_of`: Start again's close while something is open,
+    /// partition, then to close): status still tells of the restore that was
+    /// there before, and going on with that one isn't what was confirmed.
+    /// Where nothing says whether it began, and status doesn't have partition
+    /// run next anyway, back to Disks.  Once it began, or after a Go on, each
+    /// stage of status's `resume.stages` when Go on is offered (open first
+    /// after a reboot, J14; mount, boot, close when the copy is complete and
+    /// only the boot stage failed: audit review P-1), else from its `next` to
+    /// `close`, `--only STAGE --commit`.  All under a new plan's hash (the
+    /// plan may change after partition: holt-json.md, "What RT10j found").
+    /// `--erase` only when partition runs, for the first time or again.
     ///
     /// The new plan must write only the disks confirmed on Review, each
     /// the same disk (`same_disks`): else Disks, never a run.  `--erase`
@@ -2145,10 +2190,22 @@ impl App {
             Ok(st) => st,
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
         };
+        let due = self.wipe == Wipe::Due;
+        let first = if st.go_on { st.resume_stages.first().or(st.next.as_ref()) } else { st.next.as_ref() };
+        if self.wipe == Wipe::Unsure && first.is_none_or(|x| x != "partition") {
+            self.disks_notice = Some(s::WIPE_UNSURE.to_string());
+            return self.confirm_again();
+        }
+        // Review's runs read the backup, with secrets that are gone.
+        if due && self.secrets_wiped {
+            return self.confirm_again();
+        }
         // Status's own stages when it offers Go on: after a reboot it
         // opens first (J14); with this session's copy complete it leaves
         // the copy out (audit review P-1).  Else from next to close.
-        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.go_on && !st.resume_stages.is_empty() {
+        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if due {
+            (Vec::new(), Vec::new(), true)
+        } else if st.go_on && !st.resume_stages.is_empty() {
             let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
             (st.resume_stages.clone(), before_go_on(&st), erase)
         } else {
@@ -2216,14 +2273,18 @@ impl App {
             Ok(p) => p,
             Err(g) => return if g == Go::Back { Go::Stay } else { g },
         };
-        let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && st.done("partition");
+        let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && !due && st.done("partition");
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
             return self.disks_moved(ui, what);
         }
         if let Some(g) = self.keys_again(&p, Retry::Again) {
             return g;
         }
-        let runs: Vec<Load> = stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect();
+        let runs: Vec<Load> = if due {
+            self.runs_of(&pl, &p.plan_sha256, st.open)
+        } else {
+            stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect()
+        };
         self.plan = Some(p);
         let mut r = Restore::new(runs, &before);
         r.began = self.sys.now();
@@ -2268,17 +2329,19 @@ impl App {
             back: Some(Go::Stay),
         };
         let g = self.problem(ui, p);
-        if matches!(g, Go::BackTo(_)) {
-            self.forget_review();
-            // After the wipe (open question 25) a new Review needs the
-            // repository's password again: from there, as `fix_review`'s
-            // Disks does.
-            if self.secrets_wiped {
-                self.resume = None;
-                return Go::BackTo(Step::Repository);
-            }
+        if matches!(g, Go::BackTo(_)) { self.confirm_again() } else { g }
+    }
+
+    /// Back to Disks for a Review of its own; after the wipe (open question
+    /// 25) that needs the repository's password again: from there, as
+    /// `fix_review`'s Disks does.
+    fn confirm_again(&mut self) -> Go {
+        self.forget_review();
+        if self.secrets_wiped {
+            self.resume = None;
+            return Go::BackTo(Step::Repository);
         }
-        g
+        Go::BackTo(Step::Disks)
     }
 
     /// Review's runs and confirmations, gone: Disks or the passphrases

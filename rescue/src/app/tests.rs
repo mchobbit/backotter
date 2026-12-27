@@ -97,6 +97,9 @@ struct Seen {
     /// What a load does in place of the scenario's: these events and exit
     /// 1, or it doesn't start.
     load_says: Option<Result<Vec<u8>, String>>,
+    /// What the next loads do in place of the scenario's, in order: these
+    /// events and this exit (None: the scenario's).
+    next_say: VecDeque<Option<(String, i32)>>,
     /// bko-holt's lock, when not the load's own (a lock naming another).
     lock: Option<String>,
     /// Paths that are there (the stick's partition).
@@ -165,6 +168,8 @@ struct Seen {
     /// The status documents as this makes them of the scenario's (recorded
     /// before `marks.snapshot`).
     status: Option<fn(String) -> String>,
+    /// The same for Try again's alone (with `--only-disk`).
+    try_status: Option<fn(String) -> String>,
 }
 
 /// Something another bko-rescue does while the app looks on.
@@ -536,6 +541,9 @@ impl Fake {
                         if let (Some(f), true) = (seen.status, a.windows(2).any(|w| w == ["--only", "status"])) {
                             stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
                         }
+                        if let (Some(f), true) = (seen.try_status, a.windows(2).any(|w| w == ["--only", "status"]) && a.iter().any(|x| x == "--only-disk")) {
+                            stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
+                        }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
                     None => Output { code: Some(98), stderr: format!("fake: no call of {} matches {a:?}", self.disks).into_bytes(), ..Output::default() },
@@ -747,7 +755,12 @@ impl Sys for Fake {
         }
         let call = self.call_seen(&a);
         let says = self.seen.borrow().load_says.clone().transpose()?;
+        let next = self.seen.borrow_mut().next_say.pop_front().flatten();
         let (lines, exit, stderr) = match &call {
+            Some(_) if next.is_some() => {
+                let (events, exit) = next.unwrap();
+                (event_lines(events.as_bytes()), exit, Vec::new())
+            }
             _ if says.is_some() => (event_lines(&says.unwrap_or_default()), 1, Vec::new()),
             Some(d) => {
                 let mut lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
@@ -7091,6 +7104,9 @@ mod warnings;
 
 // A restore that lacks btrfs snapshots: tests/snapshots.rs.
 mod snapshots;
+
+// Try again before and after Review's erase has begun: tests/start_again.rs.
+mod start_again;
 
 // Backups found on this computer's disks: tests/found.rs.
 mod found;

@@ -114,6 +114,11 @@ PARTS = {
     "kernel/cmdline": "only its words are compared: a dump doesn't have the space at the end",
 }
 
+# Where the databases of packages are, as cut.py has them since 2026-12-26: the one that
+# each manager's always has, and all.
+DATABASE = {"dpkg": "var/lib/dpkg/status", "rpm": "usr/lib/sysimage/rpm"}
+DATABASES = (*DATABASE.values(), "var/lib/rpm")
+
 # What is no size of a device though it can have the number of one, by the record.
 COUNTS = {"log mounts": r"nr_inodes=\d+", "log df_inodes": r"\b\d+\b"}
 
@@ -589,6 +594,8 @@ def others(data, dump, machine, why):
         elif re.match(r"(?:- )?boot/memtest86\+", name):
             reason = MEMTEST
             machine.guard("names", name)
+        elif name in DATABASES and name != DATABASE.get(dump["boot"].get("package_db")):
+            reason = "a dump names one database of packages, and none before 2026-12-19"
         elif name.startswith("etc/default/grub.d/"):
             reason = "a dump has what these files set, not their names; what they set is compared"
             machine.guard("names", name)

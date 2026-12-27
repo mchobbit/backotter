@@ -304,6 +304,7 @@
         "resume_offset": null
       }
     },
+    "package_db": "rpm",
     "esps": [],
     "efi": null
   },
@@ -557,6 +558,12 @@
         "checked_by": []
       },
       {
+        "path": "/boot/package_db",
+        "from": "file",
+        "source": "the names in /usr and /var",
+        "checked_by": []
+      },
+      {
         "path": "/boot/kernels/installed",
         "from": "file",
         "source": "the names in /boot",
@@ -647,7 +654,7 @@
     ],
     "accepted": {
       "when": "2026-12-22T12:30:00Z",
-      "sha256": "bf58e3e02d1acf13405b8de8c070d61387832689475b9c46d2c8c91c27a8f8c0"
+      "sha256": "1ef4cdf4b1e4f9928d14cc52088b40ae3a52974c3050b04f280138ad1ab1c2e7"
     }
   }
 }

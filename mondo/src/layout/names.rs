@@ -42,7 +42,7 @@ pub(super) const TOP: [&str; 13] = [
 ];
 
 /// Names that are wanted for being there.
-pub(super) const THERE: [&str; 19] = [
+pub(super) const THERE: [&str; 22] = [
     "ostree",
     "etc/multipath.conf",
     "etc/zfs/zpool.cache",
@@ -52,6 +52,9 @@ pub(super) const THERE: [&str; 19] = [
     "usr/share/initramfs-tools/hooks",
     DPKG[0],
     DPKG[1],
+    DPKG_DB,
+    RPM_DB[0],
+    RPM_DB[1],
     "usr/lib64/ld-linux-x86-64.so.2",
     DEBIAN_LOADER,
     MARKS[0].0,
@@ -74,6 +77,12 @@ pub(super) const DPKG: [&str; 2] = [
     "var/lib/dpkg/info/dracut.md5sums",
     "var/lib/dpkg/info/initramfs-tools.md5sums",
 ];
+
+/// Where dpkg has its list of packages, and rpm its database: what a dump looks for
+/// (`PackageDb` in holt/src/boot/packages.rs).  A Debian can have rpm's too, as a tool,
+/// and a Fedora dpkg's.
+pub(super) const DPKG_DB: &str = "var/lib/dpkg/status";
+pub(super) const RPM_DB: [&str; 2] = ["var/lib/rpm", "usr/lib/sysimage/rpm"];
 
 /// Files that only the system after each has.  In os-release all of these have
 /// Debian's name, and `refuse` asks for the files.

@@ -64,6 +64,7 @@ THERE = """ostree etc/multipath.conf etc/zfs/zpool.cache usr/bin/dracut
     usr/lib/dracut/dracut-init.sh usr/sbin/mkinitramfs
     usr/share/initramfs-tools/hooks var/lib/dpkg/info/dracut.md5sums
     var/lib/dpkg/info/initramfs-tools.md5sums usr/lib64/ld-linux-x86-64.so.2
+    var/lib/dpkg/status var/lib/rpm usr/lib/sysimage/rpm
     usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 usr/bin/pveversion
     data/freenas-v1.db usr/local/bin/truenas-grub.py etc/mx-version
     usr/sbin/proxmox-backup-manager usr/bin/pmgversion

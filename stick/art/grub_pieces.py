@@ -292,10 +292,11 @@ def free(x, y, w, h):
     return abs(x - w / 2) < .64 * h and (y < .185 * h or y > .9 * h and abs(x - w / 2) > .59 * h)
 
 
-def probes(name, free=free, upright=None, dark=False, side=None):
-    """The design's entry in boot-test.py's GRUB_DESIGNS.  FREE(x, y, width, height) is true where the
-    first screen shows the picture alone at every size; UPRIGHT is the same of upright.jpg, which
-    a design may stretch over upright screens.  DARK and SIDE are spread()'s."""
+def probes(name, free=free, upright=None, dark=False, side=None, text=None):
+    """The design's entry in boot-test.py's GRUB_DESIGNS; a design's PROBES has the rest by name.
+    FREE(x, y, width, height) is true where the first screen shows the picture alone at every size;
+    UPRIGHT is the same of upright.jpg, which a design may stretch over upright screens; TEXT, if
+    it is given, says where to look in terminal.jpg.  DARK and SIDE are spread()'s."""
     with open(os.path.join(THEMES, name, "theme.txt"), encoding="utf-8") as f:
         picture = re.search(r'^desktop-image: "([^"]+)"', f.read(), re.M)[1]
     a, b = (np.asarray(Image.open(os.path.join(THEMES, name, n)).convert("RGB")) for n in (picture, "terminal.jpg"))
@@ -303,7 +304,7 @@ def probes(name, free=free, upright=None, dark=False, side=None):
     out = [f'    {{"name": "{name}", "size": ({w}, {h}),']
     lists = [("menu", spread(a, lambda x, y: free(x, y, w, h), 24, dark, side)),
              ("text", [(1000 * y // th, 1000 * x // tw, c) for y, x, c in
-              spread(b, lambda x, y: dark or b[y, x].max() >= 56, 24, dark)])]
+              spread(b, lambda x, y: text(x, y, tw, th) if text else dark or b[y, x].max() >= 56, 24, dark)])]
     if upright:
         c = np.asarray(Image.open(os.path.join(THEMES, name, "upright.jpg")).convert("RGB"))
         uh, uw = c.shape[:2]

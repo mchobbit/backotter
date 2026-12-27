@@ -498,7 +498,7 @@ def free(x, y, w, h):
     return free.same[y + -at.TOP - 8:y - at.TOP + 9, max(0, x - 8):x + 9].all()
 
 
-PROBES = free, None, True, 1080
+PROBES = {"free": free, "dark": True, "side": 1080}
 
 
 def write_themes(d):

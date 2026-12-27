@@ -1015,7 +1015,8 @@ class FrameKind(unittest.TestCase):
         text = b"".join(b"\xc8\xc8\xc8" if y % 6 < 3 and x < 120 else b"\0\0\0" for y in range(h) for x in range(w))
         for px, want in ((logo(4), "grub"), (logo(36), "splash"), (flat((0, 0, 0)), "black"), (text, "text"),
                          (flat((0, 0, 170)), "other"), (flat((255, 255, 255)), "other"), (flat((0xF9, 0xB7, 0x65)), "other"),
-                         (flat((80, 42, 32)), "other"), (flat((0xFB, 0xF2, 0xE5)), "other"), (flat((0x30, 0x3B, 0x4D)), "other")):
+                         (flat((80, 42, 32)), "other"), (flat((0xFB, 0xF2, 0xE5)), "other"), (flat((0x30, 0x3B, 0x4D)), "other"),
+                         (flat((0x4A, 0x33, 0x28)), "other")):
             self.assertEqual(self.kind(w, h, px), (want, ""))
 
     def test_flat_screens_and_panels_are_no_design(self):

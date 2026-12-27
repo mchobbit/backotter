@@ -48,7 +48,7 @@ def main(argv):
     if show:
         for name in argv:
             design = importlib.import_module(name.replace("-", "_"))
-            print(grub_pieces.probes(name, *getattr(design, "PROBES", ())))
+            print(grub_pieces.probes(name, **getattr(design, "PROBES", {})))
         return 0
     for name in argv:
         design = importlib.import_module(name.replace("-", "_"))

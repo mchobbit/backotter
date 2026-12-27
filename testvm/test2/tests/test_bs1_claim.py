@@ -180,11 +180,13 @@ class Tool(Claims, unittest.TestCase):
         for _ in range(100):
             try:
                 os.kill(pid, 0)
+                # Ended, but not waited for by a parent that has gone (a container's PID 1).
+                if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
             except ProcessLookupError:
                 return True
-            # Ended, but not waited for by a parent that has gone (a container's PID 1).
-            if Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                return True
+            except FileNotFoundError:
+                pass        # no /proc (macOS), or it ended since the kill: the next kill tells
             time.sleep(0.05)
         return False
 

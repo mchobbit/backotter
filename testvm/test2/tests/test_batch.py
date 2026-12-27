@@ -126,6 +126,21 @@ class Parse(unittest.TestCase):
         with self.assertRaises(bf.BatchError):
             P("include x.batch\n", files=None)
 
+    def test_the_repos_batches(self):
+        """Each parses, and CarpetBeater names the Rust lint without running it: --compare exits 1 on a
+        new warning, which would fail the run."""
+        d = os.path.join(T2, "batches")
+
+        def read(n):
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                return f.read()
+        got = {n: bf.parse(read(n), n, read) for n in sorted(os.listdir(d))}
+        b = got["carpetbeater.batch"]
+        line, = [m["text"] for m in b.manual if "testvm/audit/rust-lint.sh --compare" in m["text"]]
+        for frag in ("never fails the run", "is old", "rust-lint.sh --baseline"):
+            self.assertIn(frag, line)
+        self.assertNotIn("rust-lint", " ".join(e.text for e in b.entries))
+
     def test_serial_after_cycle(self):
         b = P("serial cmd a -- true\ncmd b after=001-cmd-a -- true\nt2 GuestTest2 update\n")
         a, bb, u = b.entries

@@ -38,7 +38,7 @@ N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
 N_RESCUE = 7    # the +rescue cells, one per platform
 N_JSON = 2      # the +json cells: a source with key files on Linux and on FreeBSD
-N_HOLT = 135 + N_RESCUE + N_JSON    # 117 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
+N_HOLT = 136 + N_RESCUE + N_JSON    # 118 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
 
 
 def by(p):
@@ -712,7 +712,7 @@ class Estimates(unittest.TestCase):
                                                    "holt:cachyos-zfs", "holt:anduinos2", "holt:neon24", "holt:garuda", "holt:biglinux", "holt:proxmox9", "holt:proxmox9-mirror",
                                                    "holt:oi2610", "holt:oi2610-bios", "stic:oi2610", "holt:vanilla3",
                                                    "holt:pikaos4", "holt:pikaos4-luks", "holt:freebsd15-geli",
-                                                   "holt:guix15", "holt:guix15-bios", "holt:guix15-luks", "holt:guix15-lvm", "holt:guix15-zfs", "holt:pclinuxos", "holt:pclinuxos-bios", "holt:mageia10", "holt:kali", "holt:leap16", "holt:truenas25", "holt:uc24",
+                                                   "holt:guix15", "holt:guix15-bios", "holt:guix15-luks", "holt:guix15-lvm", "holt:guix15-zfs", "holt:pclinuxos", "holt:pclinuxos-bios", "holt:mageia10", "holt:mageia10-luks", "holt:kali", "holt:leap16", "holt:truenas25", "holt:uc24",
                                                    "holt:ubuntu24-uefi", "holt:ubuntu24-luks", "stic:ubuntu24-uefi",
                                                    "holt:elementary8", "holt:elementary8-luks", "holt:void-zbm", "holt:void-zbm-enc",
                                                    "holt:freebsd15-geli-bios", "holt:freebsd15-geli-ufs",
@@ -725,12 +725,12 @@ class Estimates(unittest.TestCase):
         # test2.md: SticTest2All 282 gm, the checks of st1_marks.tsv (the later ones' rows are their own runs')
         self.assertAlmostEqual(sum(e["gm"] for c, e in tsv.items() if c.startswith("stic:") and c[5:] in marked), 281.9, delta=0.1)
         self.assertAlmostEqual(fam["holt"], 260.2, delta=0.5)     # test2.md: HoltTest2All ~247 gm
-        # 117 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, openkylin's from its oky3 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
+        # 118 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, mageia10-luks's an estimate until its first, openkylin's from its oky3 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4);
         # the +rescue cells' are HoltTest1's HT_VARIANT=rescue runs (2026-12-20 and 22), the +json ones' its
         # HT_VARIANT=json runs (2026-11-24)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 140 + N_RESCUE + N_JSON)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 141 + N_RESCUE + N_JSON)
         self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 17)
 
     def test_pack_and_gate_wall(self):
@@ -875,14 +875,14 @@ class Guests(GuestCase):
                                  needs={"identity": "PASS"})
 
     def test_new_guests_ninety_four_cells(self):
-        self.assertEqual(self.p_guest.totals["cells"], 119)
-        self.assertEqual(by(self.p_guest), {("due", "new"): 119})
+        self.assertEqual(self.p_guest.totals["cells"], 120)
+        self.assertEqual(by(self.p_guest), {("due", "new"): 120})
         self.assertNotIn("freebsd15-builder", {c.cell[6:] for c in self.p_guest.cells})
 
     def test_nothing_due_after_a_pass(self):
         p = self.plan()
         self.assertEqual(p.totals["due"], 0)
-        self.assertEqual(p.totals["counts"]["current"], 119)
+        self.assertEqual(p.totals["counts"]["current"], 120)
 
     def test_not_in_any_spec(self):
         f = self.w.facts()
@@ -987,7 +987,7 @@ class Guests(GuestCase):
         pc = p.cell("guest:debian13")
         self.assertEqual((pc.status, pc.rule), ("due", "changed:host"))
         self.assertEqual(pc.host, "chopin")
-        self.assertEqual(p.totals["due"], 119)
+        self.assertEqual(p.totals["due"], 120)
 
     def test_one_section_selects_only_its_guests(self):
         text = self.w.read("testvm/update/in-guest.sh").replace("update with moss", "update with moss, changed")
@@ -1113,14 +1113,14 @@ class Guests(GuestCase):
         self.assertEqual(st(p, "guest:arch"), ("due", "fresh:names"))
         self.assertEqual(len(p.cells), 1)
         p = self.plan(text="GuestTest2All plan")
-        self.assertEqual(by(p), {("due", "fresh:All"): 119})
+        self.assertEqual(by(p), {("due", "fresh:All"): 120})
 
     def test_sweep_child(self):
         ctx = self.w.ctx(self.r_guest)
         w = self.w.word("GuestTest2All plan", ctx)
         w.sweep = True
         p = plan.make(w, ctx)
-        self.assertEqual(by(p), {("due", "fresh:Sweep"): 119})
+        self.assertEqual(by(p), {("due", "fresh:Sweep"): 120})
 
     def test_a_disk_changed_behind_its_generation(self):
         f = self.w.facts()
@@ -1801,7 +1801,7 @@ class ClassTable(unittest.TestCase):
         self.assertEqual(plan.check_classes(ctx, holt_names=world.GUESTS), [])
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
-        self.assertEqual(len(src), 117)
+        self.assertEqual(len(src), 118)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k not in ("rescue", "json") and not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
         self.assertEqual([len(h["variants"][k]) for k in ("rescue", "json")], [N_RESCUE, N_JSON])

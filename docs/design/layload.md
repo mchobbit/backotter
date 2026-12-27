@@ -165,7 +165,14 @@ or its partitions, and zeros where the stage zeroes each partition
 before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
 disk that came up under the kernel name is still refused, a copy of the
 table over data no probe names too.  `format` first unmounts the btrfs top levels and
-keystore that attempt left mounted.
+keystore that attempt left mounted.  `restore` and `boot` do the same with
+the top levels (`RUN_DIR/btrfs/UUID`, this layout's alone) before they change
+anything, for a run killed in them; one that is in use stays, and the stage
+fails and says so.  It does too, before it unmounts any, while a process other
+than load and what started it names one or a path below it in its arguments: a
+command of the killed run may live on (the archiver, waiting for the network)
+and would then write into `/run`.  A second load run by hand at the same time
+isn't noticed between two of its commands.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
@@ -227,7 +234,8 @@ for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
 (`grub-meta`), the times of EasyOS's running flags, what Slackware's mkinitrd
 changes beside its image (`slackware-initrd`), that the fallback loader was a
-copy of GRUB (`fallback-is-grub`), and every path's atime
+copy of GRUB (`fallback-is-grub`), health-checker's state file
+(`health-check.state`), and every path's atime
 (`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
 again for the same restore uses them, for the tree has by then what the first
 one's programs wrote.
@@ -257,8 +265,26 @@ one's programs wrote.
   with `--removable` has ended.  That it was no copy isn't kept: a compare
   after `grub-install` says so too, and the first may have been made with the
   ESP not mounted.
+- `health-check.state` is health-checker's state file as restored, with its
+  time, there while the stage sets the file's ID in place.  It is made as
+  `health-check.state.new` and renamed, and goes once the file has its time
+  back.  The stage run again makes the file from it, but only where the file is
+  the copy or its beginning, whatever the ID: that is all a stop can leave.
+  Where the file has any other text, another `/var` is mounted, or it was
+  changed since.  Nothing tells which, and the copy may be the only good one:
+  the stage fails, changes neither, and names the copy, for the user to mount
+  the right `/var` or remove the copy.  Not noticed, and so made from the copy,
+  which is used up: a file that was only cut short by hand, and another
+  `/var`'s that has the same text but for the ID (from an earlier restore of
+  the same system), is empty, or is a beginning of the copy.  A new restore
+  clears the copy once its last copy command has ended, not as the stage
+  begins.  Where the file isn't there (`/var` not
+  mounted), the stage fails too, keeps nothing new and leaves the copy.  A copy
+  that isn't a regular file with a `LAST_WORKING_SNAPSHOT` line isn't used: the
+  stage fails.
 - After a reboot of the rescue system these are gone, and the stage run again
-  can't tell: it keeps mkinitrd's files, and leaves the fallback as it is.
+  can't tell: it keeps mkinitrd's files, leaves the fallback as it is, and takes
+  health-checker's file as it finds it.
 - `partition` and `format` remove the files only once they have ended well, and
   `restore` only once its copy has: one that failed first (a wrong password)
   has cost nothing.  Until `partition` or `format` ends, the mark has a
@@ -279,7 +305,8 @@ one's programs wrote.
   would have the atimes that load's own look at the tree gave.
 - No mark tells that a tree was restored anew by hand, for the same layout and
   targets, after a boot stage that stopped: LVM's file, Slackware's, the mark of
-  the fallback and the atimes are the first copy's then.  Nor do the printed
+  the fallback, health-checker's (where the text is the same) and the atimes are
+  the first copy's then.  Nor do the printed
   commands ask, run by hand: the plan names the files to remove first where
   they are another restore's, and says where they may be this one's own, which
   must stay.

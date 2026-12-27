@@ -9,7 +9,8 @@
 #
 # CODE and BIN are as for cell.sh.  It counts only if the layout that is made today of
 # the backup's records is the one that was restored: `layout-same` in DIR/NAME says so.
-# Only bko-mondo's own `mondo` block may differ, which bko-holt doesn't read.
+# Only bko-mondo's own `mondo` block may differ, which bko-holt doesn't read, and
+# boot.package_db may be new, which it asks only of a list of packages (judge.py, layouts).
 #
 # The records of all the media are in one directory, without most of the sets.  Empty
 # sets take their places: `layout` reads only the small files that cut.py wanted too,
@@ -49,22 +50,7 @@ layout() {
     # (It ends with 4, as points are open.)
     token=$({ "$BIN/bko-mondo" layout --check "$O/layout.json" --media "$M" --json || true; } | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])')
     "$BIN/bko-mondo" layout --accept "$O/layout.json" --media "$M" --hash "$token" > "$O/accept.txt" 2>&1 || { echo "$G: not accepted: $(tail -n 1 "$O/accept.txt")"; exit 1; }
-    python3 -I - "$D/layout.json" "$O/layout.json" <<'P' > "$O/layout-same" || true
-import json, sys
-a, b = (json.load(open(f)) for f in sys.argv[1:])
-def differ(a, b, at=""):
-    if type(a) is type(b) and isinstance(a, (dict, list)):
-        keys = sorted(a.keys() | b.keys()) if isinstance(a, dict) else range(max(len(a), len(b)))
-        for k in keys:
-            x, y = ((v.get(k) if isinstance(v, dict) else v[k] if k < len(v) else None) for v in (a, b))
-            yield from differ(x, y, f"{at}.{k}")
-    elif a != b:
-        yield f"{at[1:]}: {json.dumps(a)[:200]} -> {json.dumps(b)[:200]}"
-a.pop("mondo"), b.pop("mondo")
-all_ = list(differ(a, b))
-print("\n".join(all_) or "the same, but for the mondo block")
-sys.exit(bool(all_))
-P
+    python3 -I -B "$HERE/judge.py" layouts "$D/layout.json" "$O/layout.json" > "$O/layout-same" || true
     mkdir "$O/judge"
     python3 -I -B "$CODE/mondo/tests/fixtures/layout/cut.py" "$M" "$O/judge/$G" > "$O/cut.log" 2>&1 || { echo "$G: cut.py: $(tail -n 1 "$O/cut.log")"; exit 1; }
     cp "$D/src-dump.json" "$O/judge/$G/dump.json"

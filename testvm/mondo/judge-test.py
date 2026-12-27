@@ -17,9 +17,11 @@ The records aren't in the repository.  Those of debian13-4kn, zorin18-ext4, neon
 elementary8, ubuntu26-uefi and rocky10-old are needed, and judged too are the others of
 WANT that are there.  Of stage 3 all of WANT3 are needed; they have a real btrfs or NILFS2.
 """
+import contextlib
 import copy
 import gzip
 import importlib.util
+import io
 import json
 import multiprocessing
 import os
@@ -430,6 +432,15 @@ def unpacked_all(n=None, flags=None):
     return plant
 
 
+def unpacked(p):
+    """The file P, which btrfs had compressed, isn't now, and all others are as they were."""
+    def plant(c):
+        src, dst = c.files.volumes
+        assert p in src["packed"]
+        dst["packed"] = sorted(set(src["packed"]) - {p})
+    return plant
+
+
 def lists(p, like):
     """P as restored, and in Mondo's list, as LIKE is."""
     def plant(c):
@@ -452,6 +463,123 @@ def loader(cell):
     return next(p for p in sorted(b) if re.match(r"boot/loader/entries/.*\.conf$", p) and a[p]["sha256"] != b[p]["sha256"])
 
 
+def on_esp(name, src=None, dst=None):
+    """The file NAME in EFI/debian with other contents, there before or after the restore."""
+    p = f"{ESP}/debian/{name}"
+    return several(*(path(p, side, **new) for side, new in (("a", src), ("b", dst)) if new))
+
+
+def beside_it(c):
+    """Another system's loader on the same ESP, which came back with another date."""
+    p = f"{ESP}/other/shimx64.efi"
+    c.path(f"{ESP}/other", "a", **c.files.a[f"{ESP}/debian"])
+    c.path(f"{ESP}/other", **c.files.a[f"{ESP}/debian"])
+    c.path(p, "a", **{**c.files.a[f"{ESP}/debian/shimx64.efi"], "sha256": "other"})
+    c.path(p, **{**c.files.a[p], "mtime": c.files.b[f"{ESP}/debian/shimx64.efi"]["mtime"]})
+
+
+def package_db(**has):
+    """`boot.package_db` in the layout and the dumps, each as HAS says, or without it."""
+    def change(v, name):
+        v["boot"].pop("package_db", None)
+        v["boot"] |= {"package_db": has[name]} if name in has else {}
+        v["planted"] = 1        # (`text` wants a change)
+    return several(*(lambda c, n=n, f=f: c.json(f, lambda v: change(v, n)) for n, f in (("layout", "layout.json"), ("src", "src-dump.json"), ("dst", "dst-dump.json"))))
+
+
+def packages(c):
+    """The same list of packages in the layout and in both dumps."""
+    for f in "layout.json", "src-dump.json", "dst-dump.json":
+        c.json(f, lambda v: v["boot"].update(packages={"dracut": "1"}))
+
+
+def on_both(p, like):
+    """P on both sides, as LIKE is on the source; without LIKE on neither."""
+    def plant(c):
+        for side in c.files.a, c.files.b:
+            side.pop(p, None)
+            side.update({p: dict(c.files.a[like])} if like else {})
+    return plant
+
+
+def stub(c):
+    """What grub-install writes in this cell, worked out before anything is planted."""
+    return copy.copy(c.files).stub
+
+
+def fallback(src, *names):
+    """EFI/BOOT's grub.cfg is what grub-install writes and was another on the source, the same
+    as in EFI/debian, and the loaders NAMES there aren't of this system's packages: on the
+    source, or on both sides."""
+    def plant(c):
+        c.path(f"{ESP}/BOOT/grub.cfg", sha256=stub(c))
+        for d in "BOOT", "debian":
+            c.path(f"{ESP}/{d}/grub.cfg", "a", sha256="other")
+        for n in names:
+            for side in ("a",) if src else ("a", "b"):
+                c.path(f"{ESP}/BOOT/{n}", side, sha256=f"other {n}")
+    return plant
+
+
+def others(c):
+    """The loaders in EFI/BOOT were another system's on the source, and are this one's now."""
+    for n in "BOOTX64.EFI", "grubx64.efi", "mmx64.efi":
+        c.path(f"{ESP}/BOOT/{n}", "a", sha256=f"other {n}")
+
+
+def twin(name, **src):
+    """Another system with the same signed loaders, in EFI/mx: its file NAME there had SRC on
+    the source, and is this system's now."""
+    def plant(c):
+        for side in c.files.a, c.files.b:
+            for p in [p for p in side if p == f"{ESP}/debian" or p.startswith(f"{ESP}/debian/")]:
+                side[p.replace(f"{ESP}/debian", f"{ESP}/mx")] = dict(side[p])
+        c.path(f"{ESP}/mx/{name}", "a", **src)
+        c.path(f"{ESP}/mx/{name}", mtime=1798300000 * 10**9)
+    return plant
+
+
+def on_luks(below):
+    """The restored / lies on LUKS: straight on it, or BELOW LVM, as elementary8's.  The grub.cfg
+    on the ESP is what grub-install writes without LUKS."""
+    def plant(c):
+        name, own = ("ubuntu", "dm-0") if below else ("debian", "vda3")
+        c.path(f"{ESP}/{name}/grub.cfg", sha256=stub(c), mtime=1798300000 * 10**9)
+        c.path(f"{ESP}/{name}/grub.cfg", "a", sha256="older")
+
+        def change(st):
+            crypt = {"name": "dm-9", "path": "/dev/dm-9", "kind": "dm", "size_bytes": 1 << 33, "slaves": ["vda2" if below else own], "partitions": [], "content": None,
+                     "dm": {"dm_name": "secret", "dm_uuid": "CRYPT-LUKS2-0-secret", "target": "crypt"}}
+            if below:
+                next(v for v in st["dm_devices"] if v["name"] == own)["slaves"] = ["dm-9"]
+            else:
+                part = next(v for v in st["disks"][0]["partitions"] if v["name"] == own)
+                crypt["content"], part["content"] = part["content"], {"type": "crypto_LUKS", "uuid": "x"}
+                next(m for m in st["mounts"] if m["target"] == "/")["device"] = "dm-9"
+            st["dm_devices"].append(crypt)
+        c.dumps(change, ["dst-dump.json"])
+    return plant
+
+
+def large(size):
+    """One more file of SIZE bytes, which came from a set and is packed on both sides."""
+    def plant(c):
+        for side, v in zip((c.files.a, c.files.b), c.files.volumes):
+            side["srv/large"] = {**c.files.a["etc/hostname"], "size": size, "sha256": "large"}
+            v["packed"] = [*v["packed"], "srv/large"]
+    return plant
+
+
+def large_big(size):
+    """One of Mondo's big files is of SIZE bytes, and is packed on both sides."""
+    def plant(c):
+        assert BIG[0] in c.files.big
+        for side, v in zip(("a", "b"), c.files.volumes):
+            c.path(BIG[0], side, size=size)
+            v["packed"] = [*v["packed"], BIG[0]]
+    return plant
+
+
 def of_loader(plant):
     return lambda c: plant(loader(c))(c)
 
@@ -461,13 +589,15 @@ SNAP = "@rootfs/.snapshots/1/snapshot"
 GONE, NOPOINT, SUBS_OFF = "is lost", "no open point names what became", "restored subvolumes aren't what the layout says"
 
 SV, FU, ZN, RPC, QUEUE = "debian13-sv", "fedora44-uefi", "zorin18", "var/lib/nfs/rpc_pipefs", "dev/mqueue/nilfs-cleanerq-64771"
+FE, RPMDB = "fedora44", "usr/lib/sysimage/rpm/rpmdb.sqlite"
 KN, ZO, NE, EL, UB, RO = "debian13-4kn", "zorin18-ext4", "neon24", "elementary8", "ubuntu26-uefi", "rocky10-old"
 FW = "etc/fwupd/fwupd.conf"
 BIG = "srv/awkward/a/big", "srv/awkward/zz/big2"
-ENV = "boot/grub/grubenv"
+ENV, ESP = "boot/grub/grubenv", "boot/efi/EFI"
 ACL, AN_ACL = "system.posix_acl_access", "0200000001000600ffffffff020006000100000004000400ffffffff10000600ffffffff20000400ffffffff"
 ISNT, NOTHING, ENTRIES = "isn't what the layout says", "neither an open point nor a note", "firmware's entries"
 CUT = "no whole record of its state"
+PACKAGE_DB = "isn't what the source's own files say.*boot.package_db: "
 
 # The name, the cell, what is planted, the class it must get, and what its row must say.
 # The class None is for what must pass as the kept cell does, and "as Mondo read it" for
@@ -655,6 +785,56 @@ PLANTS = [
      "COMPARE", "its checksum is wrong"),
     ("unpack.out: more than it lists", KN, text("restore/unpack.out", lambda t: t.replace("Notes (11):", "Notes (99):")), "COMPARE", "doesn't list all"),
     ("unpack.out: a point that isn't the layout's", KN, text("restore/unpack.out", lambda t: t.replace("  FAT32 on vda1", "  FAT16 on vda1")), "COMPARE", "no open point"),
+    # What bko-holt's boot stage writes on the ESP.
+    ("ESP: the loaders have another date", KN, several(*(on_esp(n, dst={"mtime": 1798300000 * 10**9}) for n in ("shimx64.efi", "BOOTX64.CSV", "grub.cfg"))), None, ""),
+    ("ESP: the source had an older shim than its package", KN, on_esp("shimx64.efi", {"sha256": "older"}), None, ""),
+    ("ESP: a loader with other bytes", KN, on_esp("shimx64.efi", dst={"sha256": "planted"}), "COMPARE", "files: content 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: and of the same date", KN, lambda c: on_esp("shimx64.efi", dst={"sha256": "planted", "mtime": c.files.a[f"{ESP}/debian/shimx64.efi"]["mtime"]})(c), "COMPARE", "files: content 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: GRUB in place of shim", KN, lambda c: on_esp("shimx64.efi", dst={"sha256": c.files.b[f"{ESP}/debian/grubx64.efi"]["sha256"]})(c), "COMPARE", "files: content 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: an empty grub.cfg", KN, on_esp("grub.cfg", dst={"sha256": "0", "size": 0}), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
+    ("ESP: a grub.cfg of the same size with other bytes", KN, on_esp("grub.cfg", dst={"sha256": "planted", "mtime": 1798300000 * 10**9}), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
+    ("ESP: a grub.cfg ten times as large", KN, on_esp("grub.cfg", dst={"sha256": "planted", "size": 1200}), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
+    ("ESP: elementary's grub.cfg, which is another one now, with other bytes", EL, path(f"{ESP}/ubuntu/grub.cfg", sha256="planted"), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
+    ("ESP: elementary's grub.cfg for another file system", EL, lambda c: c.dumps(lambda st: st["dm_devices"][0]["content"].update(uuid="another"), ["dst-dump.json"]), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
+    ("ESP: a loader is missing", KN, lose(f"{ESP}/debian/mmx64.efi"), "COMPARE", "files: missing 1 no document names it.*EFI/debian/mmx64.efi"),
+    ("ESP: a loader that the source hadn't", KN, lambda c: c.files.a.pop(f"{ESP}/debian/fbx64.efi"), "COMPARE", "files: extra 1 .*EFI/debian/fbx64.efi"),
+    ("ESP: a loader's mode", KN, on_esp("shimx64.efi", dst={"mode": 0o777}), "COMPARE", "files: mode 1 no document names it.*EFI/debian/shimx64.efi"),
+    ("ESP: another system's loader has another date", KN, beside_it, "COMPARE", "files: mtime 1 no document names it.*EFI/other/shimx64.efi"),
+    ("ESP: this system's fallback has another grub.cfg now", KN, fallback(True), None, ""),
+    ("ESP: another system's fallback has this one's grub.cfg", KN, fallback(False, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback has this one's grub.cfg, and only its GRUB says so", KN, fallback(False, "grubx64.efi"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback is this one's now, with the grub.cfg", KN, fallback(True, "BOOTX64.EFI", "grubx64.efi", "mmx64.efi"), "COMPARE", "files: content 4 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: a grub.cfg in EFI/BOOT with this one's, and no loader is there", KN, several(fallback(True), *(on_both(f"{ESP}/BOOT/{n}", None) for n in ("BOOTX64.EFI", "grubx64.efi", "mmx64.efi"))),
+     "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback has this one's grub.cfg, and had the same loaders", KN, lambda c: (c.path(f"{ESP}/BOOT/grub.cfg", sha256=stub(c)), c.path(f"{ESP}/BOOT/grub.cfg", "a", sha256="other")),
+     "COMPARE", "files: content 1 no document names it.*EFI/BOOT/grub.cfg"),
+    ("ESP: another system's fallback is this one's now, and has its old grub.cfg", KN, others, "COMPARE", "files: content 3 no document names it.*EFI/BOOT/BOOTX64.EFI"),
+    ("ESP: another system's fallback is this one's now, and no grub.cfg is there", KN, several(others, on_both(f"{ESP}/BOOT/grub.cfg", None)), "COMPARE", "files: content 3 no document names it.*EFI/BOOT/BOOTX64.EFI"),
+    ("ESP: this system's fallback had the older shim of its own directory", KN, several(*(path(f"{ESP}/{n}", "a", sha256="older") for n in ("BOOT/BOOTX64.EFI", "debian/shimx64.efi"))), None, ""),
+    ("ESP: the fallback had an older shim than this system's directory", KN, path(f"{ESP}/BOOT/BOOTX64.EFI", "a", sha256="older"), "COMPARE", "files: content 1 no document names it.*EFI/BOOT/BOOTX64.EFI"),
+    ("ESP: another system with the same loaders has this one's grub.cfg", KN, twin("grub.cfg", sha256="other"), "COMPARE", "files: content 1 no document names it.*EFI/mx/grub.cfg"),
+    ("ESP: another system with the same GRUB has this one's shim", KN, twin("shimx64.efi", sha256="other"), "COMPARE", "files: content 1 no document names it.*EFI/mx/shimx64.efi"),
+    ("ESP: / is on LUKS, and grub.cfg is as without it", KN, on_luks(False), "COMPARE", "files: content 1 no document names it.*EFI/debian/grub.cfg"),
+    ("ESP: / is on LVM on LUKS, and grub.cfg is as without it", EL, on_luks(True), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
+    ("ESP: / is on LVM on RAID, and grub.cfg is as without it", EL, lambda c: c.dumps(lambda st: st["dm_devices"][0].update(slaves=["md0"]), ["dst-dump.json"]), "COMPARE", "files: content 1 no document names it.*EFI/ubuntu/grub.cfg"),
+    # Whose list of packages it is, which older dumps don't say.
+    ("package_db: as the layout says", KN, package_db(layout="dpkg", src="dpkg", dst="dpkg"), None, ""),
+    ("package_db: the dumps are older", KN, package_db(layout="dpkg"), None, ""),
+    ("package_db: null on the restored system", KN, package_db(layout="dpkg", src="dpkg", dst=None), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
+    ("package_db: null on both", KN, package_db(layout="dpkg", src=None, dst=None), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
+    ("package_db: another one on the restored system", KN, package_db(layout="dpkg", src="dpkg", dst="rpm"), "SILENT", ISNT + ".*boot.package_db: .rpm. and not .dpkg"),
+    ("package_db: another one on both", KN, package_db(layout="dpkg", src="rpm", dst="rpm"), "SILENT", ISNT + ".*boot.package_db: .rpm. and not .dpkg"),
+    ("package_db: only the restored system's dump lacks it", KN, package_db(layout="dpkg", src="dpkg"), "SILENT", ISNT + ".*boot.package_db: null and not .dpkg"),
+    *((f"package_db: the dumps are older, and the layout has {what}", KN, package_db(layout=value), "SILENT", PACKAGE_DB + f"{re.escape(json.dumps(value))} and not .dpkg")
+      for what, value in (("rpm on Debian", "rpm"), ("nonsense", "nonsense"), ("null", None), ("an empty one", ""), ("a list", ["dpkg"]))),
+    ("package_db: the dumps are older, and there is a list of packages", KN, several(package_db(layout="dpkg"), packages), "SILENT", PACKAGE_DB + ".*list of packages"),
+    ("package_db: the dumps are older, and rpm's database is there too", KN, several(package_db(layout="dpkg"), on_both("var/lib/rpm", "etc")), None, ""),
+    ("package_db: the dumps are older, and it is the other database that is there too", KN, several(package_db(layout="rpm"), on_both("var/lib/rpm", "etc")), "SILENT", PACKAGE_DB + ".rpm. and not .dpkg"),
+    ("package_db: the dumps are older, and dpkg's database isn't there", KN, several(package_db(layout="dpkg"), on_both("var/lib/dpkg/status", None)), "SILENT", PACKAGE_DB + ".dpkg. and not there"),
+    ("package_db: the dumps are older, and the system isn't one that is known", KN, several(package_db(layout="dpkg"), *(lambda c, f=f: c.json(f, lambda v: v["os"].update(id="planted"))
+        for f in ("layout.json", "src-dump.json", "dst-dump.json"))), "SILENT", PACKAGE_DB + ".dpkg. and not there"),
+    ("package_db: the dumps are older, on Fedora", FE, package_db(layout="rpm"), None, ""),
+    ("package_db: the dumps are older, and the layout has dpkg on Fedora", FE, package_db(layout="dpkg"), "SILENT", PACKAGE_DB + ".dpkg. and not .rpm"),
     # What GRUB notes for itself: in grubenv, and from 2.14 on in a btrfs.
     ("grubenv: another content", KN, path(ENV, sha256="planted"), "COMPARE", "files: content.*no document names it.*boot/grub/grubenv"),
     ("grubenv: another entry, on btrfs", KN, btrfs(grubenv(ENV, env("saved_entry=1", "x=y"))), "COMPARE", "files: content.*boot/grub/grubenv .saved_entry: 0 -> 1, x: None -> y"),
@@ -799,8 +979,57 @@ PLANTS = [
     ("compression: nothing is, and each file has btrfs's mark", SV, unpacked_all(flags=0x400), "COMPARE", "files: compression lost"),
     ("compression: the 600 largest aren't", SV, unpacked_all(600), "COMPARE", "files: compression lost 600"),
     ("compression: the 600 largest aren't, and have btrfs's mark", SV, unpacked_all(600, 0x400), "COMPARE", "files: compression lost 600"),
-    ("compression: the largest isn't, and has btrfs's mark", SV, unpacked_all(1, 0x400), "COMPARE", "files: compression lost 1 "),
+    ("compression: the largest isn't", SV, unpacked_all(1), None, ""),
+    ("compression: the largest isn't, and has btrfs's mark", SV, unpacked_all(1, 0x400), None, ""),
+    ("compression: the 3 largest aren't", SV, unpacked_all(3), None, ""),
+    ("compression: the 4 largest aren't", SV, unpacked_all(4), "COMPARE", "files: compression lost 4 "),
+    ("compression: the only big file of Mondo's that was isn't", FE, unpacked(RPMDB), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
+    ("compression: the only big file of Mondo's that was isn't, of 3.9 GB more", FE, several(large(3_900_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
+    ("compression: a big file of Mondo's isn't, beside a larger one that is", FE, several(large_big(4_000_000_000), unpacked(RPMDB)), "COMPARE", "files: compression lost 1 .*rpmdb.sqlite$"),
+    ("compression: the largest that isn't Mondo's big file isn't", FE, lambda c: unpacked(max(set(c.files.volumes[0]["packed"]) - c.files.big, key=lambda p: c.files.a[p]["size"]))(c), None, ""),
 ]
+# Of `judge.py layouts`: the name, what `boot` has in the older layout and in the newer one,
+# and the first line that it must say.
+LAYOUTS = [
+    ("the same", {}, {}, "the same, but for the mondo block$"),
+    ("package_db is new", {}, {"package_db": "dpkg"}, "the same, but for .*boot.package_db, which the older one doesn't have: dpkg$"),
+    ("package_db is new, rpm", {}, {"package_db": "rpm"}, "the same, but for .*boot.package_db, which the older one doesn't have: rpm$"),
+    ("package_db is new, and something else is another", {}, {"package_db": "dpkg", "planted": 1}, "boot.planted: not there -> 1$"),
+    ("package_db is new, and there is a list of packages", {"packages": {}}, {"packages": {}, "package_db": "dpkg"}, "boot.package_db: not there -> .dpkg.$"),
+    ("package_db is new, and the list of packages is null", {"packages": None}, {"packages": None, "package_db": "dpkg"}, "boot.package_db: not there -> .dpkg.$"),
+    ("package_db is new, and the list of packages is gone", {"packages": {}}, {"package_db": "dpkg"}, "boot.packages: {} -> not there$"),
+    ("package_db is new, and null", {}, {"package_db": None}, "boot.package_db: not there -> null$"),
+    ("package_db is new, and no package manager", {}, {"package_db": "planted"}, "boot.package_db: not there -> .planted.$"),
+    ("package_db was null", {"package_db": None}, {"package_db": "dpkg"}, "boot.package_db: null -> .dpkg.$"),
+    ("package_db was null, and is gone", {"package_db": None}, {}, "boot.package_db: null -> not there$"),
+    ("package_db is another", {"package_db": "rpm"}, {"package_db": "dpkg"}, "boot.package_db: .rpm. -> .dpkg.$"),
+    ("package_db is gone", {"package_db": "dpkg"}, {}, "boot.package_db: .dpkg. -> not there$"),
+    ("a key is null, and wasn't there", {}, {"planted": None}, "boot.planted: not there -> null$"),
+    ("a key was null, and isn't there", {"planted": {"x": [{"y": None}]}}, {"planted": {"x": [{}]}}, "boot.planted.x.0.y: null -> not there$"),
+    ("a list has null at its end", {"planted": [1]}, {"planted": [1, None]}, "boot.planted: 1 of them -> 2 of them$"),
+    ("a list had null at its end", {"planted": [None]}, {"planted": []}, "boot.planted: 1 of them -> 0 of them$"),
+    ("a list in another order", {"planted": [1, 2]}, {"planted": [2, 1]}, "boot.planted.0: 1 -> 2$"),
+    ("true is 1", {"planted": True}, {"planted": 1}, "boot.planted: true -> 1$"),
+    ("0 is false, in a list", {"planted": [0]}, {"planted": [False]}, "boot.planted.0: 0 -> false$"),
+    ("1 is 1.0", {"planted": 1}, {"planted": 1.0}, "boot.planted: 1 -> 1.0$"),
+    ("an empty list is an empty object", {"planted": []}, {"planted": {}}, r"boot.planted: \[\] -> {}$"),
+]
+
+
+def layouts(kept):
+    """Each of LAYOUTS with the layout of KEPT: whether it is right, its name, what was said."""
+    with tempfile.TemporaryDirectory() as d, open(f"{kept}/layout.json") as f:
+        layout = json.load(f)
+        layout["boot"].pop("package_db", None)
+        for name, old, new, says in LAYOUTS:
+            for n, has in ("old", old), ("new", new):
+                with open(f"{d}/{n}", "w") as f:
+                    json.dump({**layout, "boot": {**layout["boot"], **has}, "mondo": {"of": n}}, f)
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                other = judge.layouts(f"{d}/old", f"{d}/new")
+            line = said.getvalue().split("\n")[0]
+            yield bool(re.match(says, line)) and other == (not says.startswith("the same")), f"two layouts: {name}", [[line]]
 
 
 def tests(job):
@@ -828,6 +1057,11 @@ def tests(job):
              "the kept cell: " + (", ".join(s for _, s in want) if want else "PASS"), bad)
         want = AS_READ.get(guest, [])
         told(len(read) == len(want) and all(any(re.search(s, r) for r in read) for s in want), f"the kept cell: {len(want)} as Mondo read it", [read])
+    if first and guest == KN:
+        known = re.findall(r'^    \("([^"]+)", "[^"]+", Family::(\w+), "', open(f"{TESTVM}/../mondo/src/layout/refuse.rs").read(), re.M)
+        told(known and dict(known) == judge.FAMILY, "the families of the systems are those of refuse.rs", [known])
+        for each in layouts(kept.kept):
+            told(*each)
     for name, _, plant, word, says in (PLANTS[i] for i in plants):
         bad = run(plant)
         if word == judge.READ:

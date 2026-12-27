@@ -2381,7 +2381,7 @@ written back").  Done's
 
 | Code | When | Screen |
 |---|---|---|
-| `cmd_failed` | a command exited non-zero | its program's help text, else the general one |
+| `cmd_failed` | a command exited non-zero; or, of no step (`n`, `program` and `argv` null), `restore` or `boot` can't take off a btrfs top level that a killed run left mounted, as `text` says | its program's help text, else the general one |
 | `wrong_passphrase` | `cryptsetup open` exits 2 in `assemble` or `open` (*Check* GELI's `attach` and bioctl's codes at RT10f) | ask again |
 | `archiver_failed` | the archiver exited non-zero; `tail` has its stderr (its `restore --help` check, which only a newer archiver passes, is `cmd_failed`) | Try again (the copy runs again) |
 | `efi_vars` | a step that writes UEFI variables (`efibootmgr`, or a `grub-install` for an `*-efi` target without `--no-nvram`) failed and `here.efivars` is false | Install without an entry |

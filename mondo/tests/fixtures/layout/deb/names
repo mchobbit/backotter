@@ -374,3 +374,4 @@
 71 usr/sbin/mkinitramfs
 84 usr/share/initramfs-tools/hooks
 95 var/lib/dpkg/info/initramfs-tools.md5sums
+95 var/lib/dpkg/status

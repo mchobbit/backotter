@@ -3,9 +3,10 @@
   "schema": 1,
   "tool": {
     "name": "bko-holt",
-    "version": "0.2.6"
+    "version": "0.2.6",
+    "features": ["whole_disk_content"]
   },
-  "generated": "2026-12-24T07:51:52Z",
+  "generated": "2026-12-26T16:24:36Z",
   "privileged": true,
   "host": {
     "hostname": "devuan6",
@@ -67,7 +68,7 @@
         "removable": false,
         "read_only": false,
         "discard": true,
-        "links": ["/dev/disk/by-diskseq/1"],
+        "links": ["/dev/disk/by-diskseq/9"],
         "holders": [],
         "slaves": [],
         "partition_table": {
@@ -287,7 +288,7 @@
         "links": [
           "/dev/disk/by-diskseq/10",
           "/dev/disk/by-label/mondo-work",
-          "/dev/disk/by-uuid/1f584286-e5c2-4ad9-8f7d-dc4c5382f77e"
+          "/dev/disk/by-uuid/a6544293-14e1-4761-bd93-21e989d85ff3"
         ],
         "holders": [],
         "slaves": [],
@@ -300,13 +301,13 @@
         "content": {
           "type": "ext4",
           "usage": "filesystem",
-          "uuid": "1f584286-e5c2-4ad9-8f7d-dc4c5382f77e",
+          "uuid": "a6544293-14e1-4761-bd93-21e989d85ff3",
           "label": "mondo-work",
           "version": "1.0",
           "block_size": 4096,
           "blocks": 8388608,
           "size_bytes": 34359738368,
-          "free_blocks": 8170795,
+          "free_blocks": 8169904,
           "reserved_blocks": 0,
           "inodes": 2097152,
           "free_inodes": 2096653,
@@ -341,8 +342,8 @@
           "creator_os": "Linux",
           "reserved_gdt_blocks": 1024,
           "default_hash": "half_md4",
-          "hash_seed": "ecb89b71-e49b-4bb9-856e-a43281ccf131",
-          "mkfs_time": 1798098582,
+          "hash_seed": "94d51f7d-3567-43e3-8ba4-f6ebc3e5747a",
+          "mkfs_time": 1798302228,
           "last_mounted_on": "/mnt/work",
           "flex_bg_size": 16,
           "descriptor_size": 64,
@@ -422,8 +423,8 @@
         "options": "rw,relatime",
         "super_options": "rw,errors=remount-ro",
         "size_bytes": 13783465984,
-        "used_bytes": 1673248768,
-        "available_bytes": 11404894208
+        "used_bytes": 1673252864,
+        "available_bytes": 11404890112
       },
       {
         "target": "/boot",
@@ -448,8 +449,8 @@
         "options": "rw,relatime",
         "super_options": "rw,discard",
         "size_bytes": 33501757440,
-        "used_bytes": 34181120,
-        "available_bytes": 33450799104
+        "used_bytes": 37830656,
+        "available_bytes": 33447149568
       }
     ],
     "physical_root": "/",
@@ -538,7 +539,8 @@
     ],
     "crypttab": null,
     "mdadm_conf": null,
-    "sys_tz_minuteswest": 0
+    "sys_tz_minuteswest": 0,
+    "covered_by_recorded": true
   },
   "boot": {
     "loader": {
@@ -636,7 +638,7 @@
         "ro",
         "console=tty0",
         "console=ttyS0,115200n8",
-        "quiet\n"
+        "quiet"
       ],
       "storage": {
         "BOOT_IMAGE": "/vmlinuz-6.12.121+deb13-amd64",
@@ -663,7 +665,8 @@
       "e2fsprogs": "1.47.2-3+b12",
       "dosfstools": "4.2-1.2",
       "linux-base": "4.12.1"
-    }
+    },
+    "package_db": "dpkg"
   },
   "keyboard": {
     "console": null,
@@ -689,7 +692,7 @@
     "posix_rule": "UTC0",
     "utc_offset_seconds": 0,
     "abbreviation": "UTC",
-    "measured_at": "2026-12-24T07:51:52Z",
+    "measured_at": "2026-12-26T16:24:36Z",
     "rtc": "utc",
     "rtc_from": "/etc/adjtime"
   },

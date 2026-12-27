@@ -39,13 +39,15 @@ pub(crate) fn marker() -> String {
 ///   `mkinitrd_wrap`), with its .new name while it's made or removed;
 /// - with --reformat, that the fallback loader was a copy of GRUB before
 ///   grub-install ran (commands.rs, `boot`);
+/// - health-checker's state file, while its ID is set (transactional.rs,
+///   `hc_script`), with its .new name while it's made;
 /// - every path's atime (commands.rs, `atimes_script`).
 ///
 /// A boot stage that stopped or failed leaves them, and a run again keeps
 /// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
 /// boot stage that ended too: run again, it still has the restore's, and the
 /// tree may have those of what read it since.
-pub(crate) fn groups() -> [(&'static str, Vec<String>); 6] {
+pub(crate) fn groups() -> [(&'static str, Vec<String>); 7] {
     let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
     let grub = super::grubmeta::list_path();
     [
@@ -75,6 +77,10 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 6] {
             vec![fallback_is_grub()],
         ),
         (
+            "health-checker's state file",
+            vec![format!("{}.new", health_check()), health_check()],
+        ),
+        (
             ATIMES,
             at(&[
                 "atimes.before.gz",
@@ -92,6 +98,12 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 6] {
 /// ran, and isn't renewed yet.
 pub(crate) fn fallback_is_grub() -> String {
     format!("{RUN_DIR}/fallback-is-grub")
+}
+
+/// health-checker's state file as restored, there while the boot stage
+/// changes it.
+pub(crate) fn health_check() -> String {
+    format!("{RUN_DIR}/health-check.state")
 }
 
 /// A boot stage with --removable has ended: it wrote the fallback loader,
@@ -363,10 +375,13 @@ fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restor
 }
 
 /// The groups that have a file there.  Slackware's copy under its .new name
-/// is none: mkinitrd hasn't run yet, or all of it is back.
+/// is none: mkinitrd hasn't run yet, or all of it is back.  Nor is
+/// health-checker's: its file isn't changed yet.
 fn there(sys: &Sys) -> Vec<&'static str> {
     let is = |k: &String| {
-        std::fs::symlink_metadata(sys.p(k)).is_ok() && !k.ends_with("/slackware-initrd.new")
+        std::fs::symlink_metadata(sys.p(k)).is_ok()
+            && !k.ends_with("/slackware-initrd.new")
+            && !k.ends_with("/health-check.state.new")
     };
     let all = groups().into_iter();
     all.filter(|(_, paths)| paths.iter().any(is))

@@ -70,14 +70,16 @@ PM = {"apt": "debian12 debian13 debian13-stack debian13-zfs devuan6 mint22 mx25 
 REG_GUESTS_GUIX_LUKS = ["guix15-luks"]
 # guix15-lvm and guix15-zfs (2026-12-02, docs/design/guix.md "guix15-lvm and guix15-zfs"): the same.
 REG_GUESTS_GUIX_NEW = ["guix15-lvm", "guix15-zfs"]
-# qubes43 (2026-12-02, docs/design/qubes.md F3): GuestTest2's only (GUEST_ONLY), a console probe.
+# qubes43 (2026-12-02, docs/design/qubes.md F3): GuestTest2's, a console probe; since 2026-12-27 (F8) a
+# HoltTest2 source too (family Obscure), UEFI, read off its disks (kind offline, in the UEFI rescuer), held
+# until its first run.
 REG_GUESTS_QUBES = ["qubes43"]
 # The guests registered on 2026-11-18 (the user's "add HoltTest2 and GuestTest2 to this loop"):
 # all eleven are GuestTest2's; guix15, guix15-bios, kali, leap16, truenas25 and uc24 are
 # HoltTest2 sources too, and GUEST_ONLY's aren't yet (no corpus dump: holt/tests/corpus/README.md).
 REG_GUESTS = ("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-bios kali leap16 openbsd8-crypt "
               "truenas25 truenas25-mirror uc24").split()
-GUEST_ONLY = ("alpine324-uefi", "alpine324-lvm", "alpine324-luks", "openbsd8-crypt", "truenas25-mirror", "qubes43")
+GUEST_ONLY = ("alpine324-uefi", "alpine324-lvm", "alpine324-luks", "openbsd8-crypt", "truenas25-mirror")
 GUESTS += REG_GUESTS + REG_GUESTS_GUIX_LUKS + REG_GUESTS_GUIX_NEW + REG_GUESTS_QUBES
 UEFI |= set("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-luks guix15-lvm guix15-zfs kali leap16 truenas25 uc24 qubes43".split())
 NEW_GUESTS |= set("alpine324-uefi alpine324-lvm alpine324-luks guix15 guix15-bios guix15-luks guix15-lvm guix15-zfs kali leap16 openbsd8-crypt uc24".split())
@@ -333,7 +335,7 @@ def stic_guests():
 def holt_kind(g):
     if g in BSD_PLAT:
         return "bsd"
-    if g in ("redox", "sculpt2610"):
+    if g in ("redox", "sculpt2610", "qubes43"):
         return "offline"
     return "linux"
 
@@ -580,6 +582,9 @@ class World:
                 e["harness"] = ["testvm/sculpt-check.sh"]
             if g == "pclinuxos-bios":
                 e["rescuer"] = ["rescuer-uefi.qcow2"]
+            if g == "qubes43":
+                e["replace"], e["rescuer"] = ["rescuer"], ["rescuer-uefi.qcow2"]
+                e["harness"] = ["testvm/vm-mount", "testvm/vm-umount"]
             entries[g] = e
         for g in GUEST_ONLY:
             entries.pop(g, None)

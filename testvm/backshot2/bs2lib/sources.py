@@ -97,6 +97,9 @@ EXCLUDE = {
     "gnomeos51-tpm": ("later", "as gnomeos51; and its root is LUKS2 sealed to its own TPM by pcrlock, whose restored "
                                "boots need ht1.sh's same-TPM and new-TPM cells, which bs2's saved rescuer states don't "
                                "carry"),
+    "qubes43": ("later", "Qubes OS (a HoltTest2 source since 2026-12-27): dom0 has no network, so its runs are "
+                         "ht1-offline.sh's, its qubes' volumes are raw images of thin LVs and snapshots, and its boots are "
+                         "Xen nested; nothing of BackShot2 is written for it (docs/design/qubes.md): a later lane"),
 }
 
 BUILT, SKIPPED, TIER0 = "built", "skipped", "tier0"

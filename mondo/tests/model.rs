@@ -594,6 +594,49 @@ fn a_backup_server_and_a_mail_gateway_are_refused_but_no_client() {
     }
 }
 
+/// LMDE 7 has Linux Mint's ID and Debian 13 underneath, and `layout` takes both of
+/// these.  On the disks of either it is refused, by its number alone, and no answer
+/// makes it one of them.  Its os-release is the ISO's (docs/design/lmde.md).
+#[test]
+fn lmde_7_is_refused_and_not_taken_for_linux_mint_or_debian() {
+    let mut all = BTreeMap::new();
+    for guest in ["mint22-ext4", "debian13-4kn"] {
+        let mut d = json::parse(&dump_text(guest).unwrap()).unwrap();
+        all.insert(guest.to_string(), d.compact());
+        for (key, is) in [
+            ("id", "linuxmint"),
+            ("version_id", "7"),
+            ("version_codename", "gigi"),
+            ("pretty_name", "LMDE 7 (gigi)"),
+            ("debian_version", "13.0"),
+        ] {
+            set(&mut d, &format!("/os/{key}"), is);
+        }
+        all.insert(format!("{guest} as LMDE"), d.compact());
+    }
+    for (name, m) in run(&all, &[]) {
+        let (code, text) = one_run(1, &name, "", &m.backup, &m.dump, false).result;
+        if !name.ends_with("LMDE") {
+            assert_eq!(code, "made", "{name}: {text}");
+            continue;
+        }
+        let f = facts::read(&m.backup);
+        let os = f.os_release.here().unwrap();
+        assert_eq!((&*os["ID"], &*os["VERSION_ID"]), ("linuxmint", "7"));
+        assert_eq!(code, "os_unsupported", "{name}: {text}");
+        let start = "the system is LMDE 7 (gigi); bko-holt can restore it, but not from a Mondo \
+                     backup yet.  Supported are ";
+        assert!(text.starts_with(start), "{name}: {text}");
+        for answer in ["os=linuxmint:22", "os=debian:13"] {
+            let given = Answers::parse(&[answer]).unwrap();
+            let why = make::make(&f, &given).unwrap_err().why;
+            assert_eq!(why.code, "os_unsupported", "{name}, {answer}: {}", why.text);
+        }
+        let given = Answers::parse(&["os=linuxmint:7"]);
+        assert!(given.is_err(), "{name}");
+    }
+}
+
 /// On every machine that is taken: without os-release it isn't, the other files
 /// give the right hint, and with the right answer the disks are the same ones.
 #[test]

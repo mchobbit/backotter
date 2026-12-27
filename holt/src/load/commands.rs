@@ -42,7 +42,8 @@ const DEBIAN_GRUB_IDS: [&str; 11] = [
 ];
 
 /// Of those, the ones whose GRUB is Ubuntu's, for a dump that has no
-/// version of its package (`grub_install_is_ubuntus`).
+/// version of its package (`grub_install_is_ubuntus`).  Not LMDE, whose ID
+/// is Mint's too (`Builder::is_lmde`).
 const UBUNTU_GRUB_IDS: [&str; 7] = [
     "ubuntu",
     "linuxmint",
@@ -56,6 +57,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 /// Of those, the ones that install their loader in EFI/ubuntu, not in a
 /// directory of their own name (elementary's distinst says so, Mint's
 /// grub-install is Ubuntu's: docs/design/elementary.md, sparky.md S4).
+/// LMDE, by Mint's ID too, does so in EFI/debian (`Builder::is_lmde`).
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
@@ -1578,6 +1580,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closers: vec![],
         openers: vec![],
         undo: vec![],
+        opened: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -1770,6 +1773,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) openers: Vec<Cmd>,
     /// Built's `undo`.
     pub(crate) undo: Vec<Undo>,
+    /// The LUKS mappings assemble has opened, in its order (load/vgname.rs).
+    pub(crate) opened: Vec<super::vgname::Opened>,
     /// Built's `kept`.
     pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
@@ -7105,11 +7110,12 @@ impl Builder<'_> {
                 &["--uuid", id, "--restorefile", &file, dev],
             )));
         }
-        out.push(Cmd::new(&lvm_argv(
+        let restore = Cmd::new(&lvm_argv(
             "vgcfgrestore",
             &devices,
             &["--file", &file, &name],
-        )));
+        ));
+        out.push(super::vgname::restore_step(&self.opened, &name, restore));
         out.push(Cmd::new(&lvm_argv(
             "vgchange",
             &devices,
@@ -16716,6 +16722,14 @@ impl Builder<'_> {
             .find_map(|p| self.layout.str_at(&["boot", "packages", p]))
     }
 
+    /// Whether the source is Linux Mint Debian Edition: Mint's ID, but
+    /// Debian's GRUB, in EFI/debian (its grub.d/50_lmde.cfg says
+    /// `GRUB_DISTRIBUTOR="Debian"`; docs/design/lmde.md).
+    fn is_lmde(&self) -> bool {
+        let os = |k| self.layout.str_at(&["os", k]).unwrap_or("");
+        crate::osrel::is_lmde(os("id"), os("version_id"))
+    }
+
     /// Whether the source's grub-install is Ubuntu's, by its package's
     /// version ("2.12-1ubuntu7.3", also on TUXEDO OS, Mint, elementary,
     /// Zorin), or, where the dump has none, by the os-release ID.  Whether
@@ -16726,6 +16740,7 @@ impl Builder<'_> {
             Some(v) => v.contains("ubuntu"),
             None => {
                 matches!(self.layout.str_at(&["os", "id"]), Some(id) if UBUNTU_GRUB_IDS.contains(&id))
+                    && !self.is_lmde()
             }
         }
     }
@@ -16791,27 +16806,31 @@ impl Builder<'_> {
     /// the other's, whose GRUB menu lists this one, and with no entry the
     /// fallback's directory is picked when no name tells (elementary's,
     /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
-    /// the os-release ID, `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for
-    /// `EFI_UBUNTU_IDS`.  After it, the names
-    /// themselves, there or not: the installer's directory and the one
-    /// grub-install makes of `GRUB_DISTRIBUTOR` can differ (elementary's
-    /// EFI/ubuntu and EFI/elementary, Linux Lite's EFI/Linux_Lite and
-    /// EFI/linux), and the fallback can be a copy of either's loader.
+    /// the os-release ID (for LMDE "debian" ahead of it: its GRUB doesn't
+    /// work from a stale EFI/linuxmint, `esp_bootloader_id`),
+    /// `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for `EFI_UBUNTU_IDS`
+    /// but LMDE.  After it, the names themselves, there or not: the
+    /// installer's directory and the one grub-install makes of
+    /// `GRUB_DISTRIBUTOR` can differ (elementary's EFI/ubuntu and
+    /// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux), and the
+    /// fallback can be a copy of either's loader.
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         let os = self.layout.str_at(&["os", "id"]);
         let distributor = self
             .layout
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']));
+        let lmde = self.is_lmde();
         let names: Vec<String> = [
             distributor
                 .filter(|d| d.contains([' ', '/', '(', ')']))
                 .map(calamares_efi_label),
+            lmde.then(|| "debian".to_string()),
             os.map(str::to_string),
             distributor
                 .and_then(|d| d.split_whitespace().next())
                 .map(str::to_string),
-            os.filter(|i| EFI_UBUNTU_IDS.contains(i))
+            os.filter(|i| EFI_UBUNTU_IDS.contains(i) && !lmde)
                 .map(|_| "ubuntu".to_string()),
         ]
         .into_iter()
@@ -17735,6 +17754,14 @@ impl Builder<'_> {
         //    a leftover EFI/arch gets the stale "arch", and its booting
         //    fallback, a copy of EFI/GRUB's image, is not renewed: the
         //    plan says so (`unrenewed_fallback`).
+        //    LMDE's ID is Mint's, its directory EFI/debian: the signed GRUB
+        //    looks for its menu there only (its 50_lmde.cfg says so and
+        //    sets GRUB_DISTRIBUTOR="Debian"), so an EFI/linuxmint beside it
+        //    is stale, and an EFI/ubuntu another system's, with that file
+        //    or without.
+        if let Some(id) = named(&all, "debian").filter(|_| self.is_lmde()) {
+            return id;
+        }
         if let Some(id) = self
             .layout
             .str_at(&["os", "id"])

@@ -220,6 +220,10 @@ impl Builder<'_> {
     /// /dev/mapper/OPEN_AS (as `dm_escaped` has it) is there.
     pub(crate) fn open_luks(&mut self, under: &str, dev: &str, open_as: &str, key: Option<&str>) {
         self.open_check(under, dev, true);
+        self.opened.push(super::vgname::Opened {
+            name: crate::sys::dm_escaped(open_as),
+            uuid: self.layout.content(under).and_then(|c| c.get_str("uuid")).map(str::to_string),
+        });
         let mut o = vec!["cryptsetup".to_string(), "open".into()];
         if let Some(k) = key {
             o.push(format!("--key-file={k}"));

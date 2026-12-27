@@ -8529,6 +8529,7 @@ fn leap16_uefi_grub_through_shim() {
         closers: vec![],
         openers: vec![],
         undo: vec![],
+        opened: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -9652,14 +9653,18 @@ fn ubuntu_grub_fallback_when_the_entry_is_anothers() {
 #[test]
 fn grub_passes_over_an_entry_that_is_anothers() {
     // ID's dump, GRUB's package at VERSION (none: Arch's "grub"), started
-    // by the entry for EFI/DIR, with DIRS on the ESP.
+    // by the entry for EFI/DIR, with DIRS on the ESP.  "ID VERSION" is the
+    // system at that VERSION_ID, an ID alone its first supported one.
     let dump = |id: &str, version: &str, distributor: &str, dir: &str, dirs: &[&str]| {
         let mut v = started_from("ubuntu24-uefi", &esp_of(dirs, ""), dir);
         // The source's own entry, 0006, names nothing here.
         *at_mut(&mut v, &["boot", "efi", "entries", "6", "file"]) =
             Value::Str("\\EFI\\BOOT\\BOOTX64.EFI".into());
         // At a VERSION_ID that load supports.
-        let row = crate::osrel::SUPPORTED.iter().find(|r| r.0 == id);
+        let (id, ver) = id.split_once(' ').unwrap_or((id, ""));
+        let row = crate::osrel::SUPPORTED
+            .iter()
+            .find(|r| r.0 == id && (ver.is_empty() || r.1 == ver));
         *at_mut(&mut v, &["os", "id"]) = Value::Str(id.into());
         *at_mut(&mut v, &["os", "version_id"]) =
             Value::Str(row.expect(id).1.trim_matches('*').into());
@@ -9725,8 +9730,12 @@ fn grub_passes_over_an_entry_that_is_anothers() {
         ("kali", "2.14-4+kali1", lsb, "debian", &["debian", "kali"], "debian"),
         ("devuan", debians, lsb, "debian", &["debian", "devuan"], "debian"),
         ("sparky", debians, "Sparky", "debian", &["debian", "sparky"], "debian"),
-        // (Mint's Debian edition: Mint's ID, Debian's GRUB.)
-        ("linuxmint", debians, lsb, "debian", &["debian", "linuxmint"], "debian"),
+        // Mint's Debian edition: Mint's ID, Debian's GRUB in EFI/debian,
+        // ahead of a stale directory by the ID; one that an entry names is
+        // followed.
+        ("linuxmint 7", debians, lsb, "debian", &["debian", "linuxmint"], "debian"),
+        ("linuxmint 7", debians, lsb, "ubuntu", &["debian", "linuxmint", "ubuntu"], "debian"),
+        ("linuxmint 7", debians, lsb, "linuxmint", &["debian", "linuxmint"], "linuxmint"),
         ("manjaro", "", "Manjaro", "arch", &["Manjaro", "arch"], "arch"),
         ("garuda", "", "Garuda", "arch", &["Garuda", "arch"], "arch"),
         ("biglinux", "", "BigLinux", "manjaro", &["BigLinux", "manjaro"], "manjaro"),
@@ -10649,10 +10658,31 @@ fn ubuntu_grub_by_os_id() {
         .replace(r#""grub-common":"#, r#""x-grub-common":"#);
     let bt = |j: &str| text(built_from(j, &[]).stage(Stage::Boot));
     assert!(bt(&j).contains("--no-extra-removable"));
-    // Mint's Debian edition has Mint's ID and Debian's GRUB: by its version.
-    let lmde =
+    // A version goes before the ID.
+    let debians =
         with_esp_files("ubuntu24-uefi", files, true).replace("2.12-1ubuntu7.3", "2.12-9+deb13u2");
-    assert!(!bt(&lmde).contains("extra-removable"));
+    assert!(!bt(&debians).contains("extra-removable"));
+    // Mint's Debian edition has Mint's ID and Debian's GRUB, with a version
+    // and without: a real Ubuntu's fallback beside its EFI/debian needs no
+    // --no-extra-removable.  The Ubuntu-based Mint's grub-install does,
+    // beside a Debian's.
+    let mint = |j: &str, ver: &str| {
+        let mut v = crate::json::parse(j).unwrap();
+        *at_mut(&mut v, &["os", "id"]) = Value::Str("linuxmint".into());
+        *at_mut(&mut v, &["os", "version_id"]) = Value::Str(ver.into());
+        bt(&v.compact())
+    };
+    assert!(mint(&j, "22").contains("--no-extra-removable"));
+    let ubuntus_fallback = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/ubuntu/shimx64.efi"},
+        {"path": "EFI/debian/shimx64.efi"},
+        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}]"#;
+    for j in [debians, j] {
+        let mut v = crate::json::parse(&j).unwrap();
+        *at_mut(&mut v, &["boot", "esps", "0", "contents", "files"]) =
+            crate::json::parse(ubuntus_fallback).unwrap();
+        let bt = mint(&v.compact(), "7");
+        assert!(bt.contains("--bootloader-id=debian") && !bt.contains("extra-removable"), "{bt}");
+    }
 }
 
 /// `GRUB_KEEP_FALLBACK` run by sh as the plan has it, on fake
@@ -11521,6 +11551,7 @@ fn zfs_create_time_properties() {
         closers: vec![],
         openers: vec![],
         undo: vec![],
+        opened: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -12553,6 +12584,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         closers: vec![],
         openers: vec![],
         undo: vec![],
+        opened: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],

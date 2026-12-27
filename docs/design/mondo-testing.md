@@ -1170,9 +1170,11 @@ cell is the image.  Its header has the options and the results.  Three things ar
   can be written to, and their ext4 says that its journal needs a replay.  A plain
   `mount -o ro` changes such a disk (tried); both must have the same SHA-256 afterwards.
 - **The comparison** is `stick-judge.py`'s, on `judge.py`'s rules, for the backups of
-  2026-12-22, of whose sources only the files were recorded, and of two what `blkid` and
-  `sfdisk` said.  Their files unpacked anew (2026-12-27, on Bigfoot, without a boot stage)
-  need no rule that `judge.py` hasn't.  What nothing was recorded of is called "not checked".
+  2026-12-22, of whose sources only the files were recorded, and of two what `blkid`,
+  `sfdisk`, `tune2fs`, `xfs_info`, `pvs`, `lvs` and `efibootmgr` said: the same tools are
+  asked on the restored system.  Their files unpacked anew (2026-12-27, on Bigfoot, without a
+  boot stage) need no rule that `judge.py` hasn't.  What nothing was recorded of is called
+  "not checked", in the last line after PASS too.  There is no run without the files' record.
 
 ### The backup recipe
 

@@ -13,7 +13,9 @@ there is goes the same way as there:
                system a path was on, and which file was swap, says the accepted layout
   unpack       judge.py's rules for each line of its report
   disks        the restored machine must have what the layout says (judge.py's `held` and
-               `entries`), and, if there is a truth.txt, what blkid and sfdisk said on the source
+               `entries`), and, if there is a truth.txt, what the tools said on the source:
+               blkid, sfdisk, tune2fs, xfs_info, pvs, lvs, and efibootmgr of the entries for a
+               partition.  (Of the firmware's own entries and of what lsblk said, nothing.)
   the system   has to be right by itself: started, no unit failed, its swap in use, SELinux
                enforcing if the source had labels, Secure Boot on.  A file that the package
                manager finds changed must be as the source's record has it
@@ -21,7 +23,7 @@ there is goes the same way as there:
 Not made for btrfs: volumes.py's record of the source would be needed.
 
 A row is HARNESS, COMPARE, "not checked" (there is no record to hold it against, said
-rather than passed over), "guess" (an open point of the page), or one of judge.py's.  `judge` ends
+rather than passed over: stick.sh's last line has it too), "guess" (an open point of the page), or one of judge.py's.  `judge` ends
 with 0, with 4 for COMPARE and with 5 for HARNESS.
 """
 import collections
@@ -62,19 +64,77 @@ def began(d):
     return int(datetime.datetime.strptime(f"{when} {year}", form).replace(tzinfo=datetime.timezone.utc).timestamp())
 
 
-def disks_said(text):
-    """What blkid and sfdisk say of the first disk and the volumes: a line of facts by its device.
-    Not a GPT's own ids of its partitions: Mondo doesn't record them, so they are new."""
-    out = {}
-    for line in text.splitlines():
-        m = re.match(r"(/dev/(?:vda\d*|mapper/\S+)) ?: *(.*)", line)
-        if m and "start=" in m[2]:
-            out[m[1], "partition"] = " ".join(x.strip().lower().replace(" ", "") for x in m[2].split(",") if not re.match(r" *(uuid|name)=", x))
-        elif m:
-            facts = dict(re.findall(r'(\w+)="([^"]*)"', m[2]))
-            if facts.get("TYPE"):
-                out[m[1], "content"] = " ".join(f"{k}={facts[k]}" for k in ("TYPE", "UUID", "LABEL", "BLOCK_SIZE") if k in facts)
+def disks_said(text, states):
+    """What truth.txt's tools say of the first disk and the volumes: (WHAT, WHICH FACT) -> value.
+    STATES are the ext4 features that only say that it is mounted."""
+    out, kind, block = {}, None, {}
+
+    def put(what, fact, value):
+        out[what, fact] = f"{out[what, fact]} | {value}" if (what, fact) in out else value
+
+    for line in [*text.splitlines(), ""]:
+        words = " ".join(line.split())
+        # The blocks of several lines: tune2fs, pvs, lvs, xfs_info.
+        if kind == "ext4":
+            m = re.match(r"([A-Z][^:]*):\s+(.*?)\s*$", line)
+            if m:
+                block[m[1]] = " ".join(x for x in m[2].split() if x not in states)
+                continue
+            for k, v in block.items():
+                put(f"ext4 {block.get('Filesystem UUID')}", k, v)
+        elif kind in ("PV", "LV") and re.match(r"  (?!LV +VG )\S", line):
+            # (The last number is one of the day: dm-1.)
+            put(f"{kind} {words.split()[0]}", "all", re.sub(r"( -1 -1 253) \d+ ", r"\1 ", words))
+            continue
+        elif kind == "xfs" and re.match(r"(data|naming|log|realtime|) *=", line):
+            block["part"] = line.split("=")[0].strip() or block["part"]
+            block[block["part"]] = f"{block.get(block['part'], '')} {words.partition('=')[2].strip()}".strip()
+            continue
+        elif kind == "xfs":
+            for k in block.keys() - {"part", "of"}:
+                put(f"xfs {block['of']}", k, block[k])
+        kind = None
+        if line.startswith("Filesystem volume name:"):
+            kind, block = "ext4", {"Filesystem volume name": words.partition(": ")[2]}
+        elif m := re.match(r"  (PV|LV) +VG ", line):
+            kind = m[1]
+        elif m := re.match(r"meta-data=(\S+) +(.*)", line):
+            kind, block = "xfs", {"of": m[1], "part": "meta-data", "meta-data": " ".join(m[2].split())}
+        elif m := re.match(r"(label|label-id|first-lba|last-lba|sector-size|grain|table-length): (.*)", line):
+            put("the disk", m[1], m[2].strip().lower())
+        elif m := re.match(r"Boot[0-9A-F]{4}(\*?) (.*?)\tHD\((\d+),(\w+),[^,]*,(\w+),(\w+)\)/(.*)", line):
+            put(f"the entry {m[2]}", "all", f"{'' if m[1] else 'in'}active, {m[4]} {m[3]}, {m[5]}+{m[6]}, {m[7].strip()}")
+        elif m := re.match(r"(/dev/(?:vda\d*|mapper/\S+)) ?: *(.*)", line):
+            if "start=" in m[2]:
+                facts = [x.strip().partition("=") for x in re.findall(r'(?:[^,"]|"[^"]*")+', m[2])]
+                put(m[1], "partition", " ".join(f"{k}{e}{v.strip().lower()}" for k, e, v in facts if k not in ("uuid", "name")))
+                for k, _, v in facts:
+                    if k in ("uuid", "name"):
+                        put(m[1], k, v.lower() if k == "uuid" else v)
+            else:
+                facts = re.findall(r'(\w+)="([^"]*)"', m[2])
+                if "TYPE" in dict(facts):
+                    put(m[1], "content", " ".join(f"{k}={v}" for k, v in sorted(facts) if k not in ("PARTUUID", "PARTLABEL")))
     return out
+
+
+# What of an ext4 goes by its use and its age.
+USED = {"Last mounted on", "Free blocks", "Free inodes", "Filesystem created", "Last mount time", "Last write time", "Mount count",
+        "Last checked", "Lifetime writes", "First orphan inode", "Directory Hash Seed", "Checksum"}
+
+
+def allowed(what, fact, was, now, noted):
+    """Why the restored disk may have NOW where the source had WAS, or None.  judge.py's FIELDS
+    allow the same of two dumps."""
+    if fact == "uuid" and was and now and noted:
+        return "a new GUID of a GPT partition [note:not_recorded]"
+    if fact == "name" and now is None and noted:
+        return "the name of a GPT partition [note:not_recorded]"
+    if (what, fact) == ("the disk", "first-lba") and was and now:
+        return "fdisk doesn't print it, and no partition is before 2048 [judge.rs, GAPS]"
+    if what.startswith("ext4 ") and fact in USED:
+        return "when and how much the ext4 was used, its age, and the seed of its hashes [judge.rs, NEVER]"
+    return None
 
 
 def machine(d, j, f, layout, uefi, out):
@@ -93,16 +153,18 @@ def machine(d, j, f, layout, uefi, out):
         out.append(("COMPARE", "machine", len(bad), "the firmware's entries aren't the layout's", "; ".join(bad)))
     if not off and not bad:
         out.append(("same", "machine", 1, "every value that the layout has", ""))
-    was, now = (disks_said(text_of(f"{d}/{w}-truth.txt")) for w in ("src", "dst"))
+    was, now = (disks_said(text_of(f"{d}/{w}-truth.txt"), j.STATES) for w in ("src", "dst"))
     if not was:
         out.append(("not checked", "machine", 1, "there is no truth.txt of the source's disks: only the layout was compared, with its guesses", ""))
     else:
         if not now or not any(k == "partition" for _, k in was):
             out.append(("HARNESS", "machine", 1, "nothing of blkid or sfdisk on one of the sides", f"{len(was)} facts, {len(now)} facts"))
-        differ = [f"{a} {b}: {was.get((a, b))} -> {now.get((a, b))}" for a, b in sorted(was.keys() | now.keys()) if was.get((a, b)) != now.get((a, b))]
-        if differ:
-            out.append(("COMPARE", "machine", len(differ), "blkid or sfdisk says something else than on the source", "; ".join(differ)))
-        out.append(("same", "machine", len(was) - len(differ), "partitions and file systems, by blkid and sfdisk on the source", ""))
+        noted, by = j.noted(layout, "not_recorded", layout, "storage.disks.0.partitions.0.uuid"), collections.defaultdict(list)
+        for a, b in sorted(k for k in was.keys() | now.keys() if was.get(k) != now.get(k)):
+            by[allowed(a, b, was.get((a, b)), now.get((a, b)), noted)].append(f"{a}, {b}: {was.get((a, b))} -> {now.get((a, b))}")
+        for why, some in by.items():
+            out.append(("named" if why else "COMPARE", "machine", len(some), why or "the source's truth.txt says something else", "; ".join(some)))
+        out.append(("same", "machine", sum(now.get(k) == v for k, v in was.items()), "facts of truth.txt: partitions, file systems, volumes, firmware entries", ""))
     system(d, j, f, layout, uefi, out)
 
 
@@ -157,23 +219,22 @@ def judge(d, testvm, uefi):
     if os.path.exists(dump) and "made" not in json.load(open(dump)):
         sys.exit("HARNESS\tthere is a dump of the source: that is for judge.py")
     if not os.path.exists(f"{d}/src-meta.json.gz"):
-        out.append(("not checked", "files", 1, "no record of the source's files was given", ""))
+        sys.exit("HARNESS\tno record of the source's files: everything here goes by it")
+    with open(f"{d}/backup-start", "w") as h:
+        h.write(f"{began(d)}\n")
+    with open(dump, "w") as h:
+        json.dump({"made": "by stick-judge.py from the accepted layout: the source was never dumped",
+                   "storage": {"mounts": layout["storage"]["mounts"], "swaps": layout["storage"].get("swaps") or []}}, h)
+    f = j.Files(d, testvm)
+    f.earlier = True            # whether the backup's disk had a label isn't known
+    f.unshown()
+    j.unpacked(d, f, layout, out)
+    if os.path.exists(f"{d}/dst-dump.json"):
+        machine(d, j, f, layout, uefi == "1", out)
     else:
-        with open(f"{d}/backup-start", "w") as h:
-            h.write(f"{began(d)}\n")
-        with open(dump, "w") as h:
-            json.dump({"made": "by stick-judge.py from the accepted layout: the source was never dumped",
-                       "storage": {"mounts": layout["storage"]["mounts"], "swaps": layout["storage"].get("swaps") or []}}, h)
-        f = j.Files(d, testvm)
-        f.earlier = True            # whether the backup's disk had a label isn't known
-        f.unshown()
-        j.unpacked(d, f, layout, out)
-        if os.path.exists(f"{d}/dst-dump.json"):
-            machine(d, j, f, layout, uefi == "1", out)
-        else:
-            out.append(("not checked", "machine", 1, "no key to log in with: it started up to its login prompt, and no more is known", ""))
-            f.stub = None       # it goes by the dump.  Without it only a grub.cfg's old bytes are right
-        j.files(d, f, out)
+        out.append(("not checked", "machine", 1, "no key to log in with: it started up to its login prompt, and no more is known", ""))
+        f.stub = None       # it goes by the dump.  Without it only a grub.cfg's old bytes are right
+    j.files(d, f, out)
     for o in (json.load(open(f"{d}/layout.json"))["mondo"]["open"]):
         out.append(("guess", "layout", len(o["paths"]), f"open point {o['code']}", " ".join(o["what"].split())))
     for word, what, n, why, show in sorted(out, key=lambda r: ORDER.index(r[0])):
@@ -203,10 +264,13 @@ def report(d, name, word, stage, error, host):
          "run_high_mib": max((x[4] for x in memory), default=0) // 1024, "root_high_mib": max((x[5] for x in memory), default=0) // 1024,
          "programs": [{"name": x[0], "path": x[1], "sha256": x[2], "version": x[3], "handed_in": given.get(x[0]) == x[2], "seen_running": x[1] in seen} for x in tools if len(x) == 4],
          "other_disks": {x[0]: x[1] for x in table(f"{d}/other-disks.tsv")},
+         "not_checked": [f"{x[1]}: {x[3]}" for x in rows if x[0] == "not checked"],
          "differences": [{"class": x[0], "what": x[1], "count": int(x[2]), "why": x[3]} for x in rows]}
     json.dump(r, open(f"{d}/result.json", "w"), indent=1)
 
     print(f"{name}: {word}" + (f" in stage {stage}: {error}" if error else ""))
+    for x in r["not_checked"]:
+        print(f"not checked: {x}")
     print(f"host {host}, {r['seconds'].get('all')} s; the image's menu entry: {r['image_menu']}\n")
     print("What ran in the image:")
     for x in r["programs"]:

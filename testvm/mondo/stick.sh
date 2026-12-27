@@ -2,7 +2,7 @@
 # One whole restore of a saved Mondo backup in the real Linux rescue image, booted in
 # QEMU: what cell.sh does in the test rescuer (docs/design/mondo-testing.md, "Tier 3").
 #
-#   WEAR_TAG=mondo:RUN:NAME cmp-run.sh --reserve D M stick.sh NAME --image FILE --iso DIR --out DIR [OPTION...]
+#   WEAR_TAG=mondo:RUN:NAME cmp-run.sh --reserve D M stick.sh NAME --image FILE --iso DIR --src FILE --out DIR [OPTION...]
 #
 # Runs on a test host, not as root, from a copy of the work tree.  It works in
 # /mnt/bko-ram/mondo-stick-NAME and leaves its records in OUT/NAME: report.txt first, then
@@ -20,9 +20,10 @@
 #   --memory MIB    of the machine with the image (4096)
 #   --port N        for SSH (3895)
 #   --src FILE      fsmeta.py's record of the source's files, .json or .json.gz
-#   --truth FILE    what blkid and sfdisk said on the source
+#   --truth FILE    what blkid, sfdisk and the like said on the source
 #   --key FILE      the key that logs in on the source.  Without one the restored system
-#                   is judged by its console alone, up to its login prompt
+#                   is judged by its console alone, up to its login prompt, and FILE of
+#                   --truth isn't looked at
 #   --rescuer DIR   the test rescuers (/bkoscratch/holttest1d/rescuer), of which one is
 #                   started first, to be asked for its programs; "none" leaves that out
 #   IMAGE_ONLY=1    hands in no program at all, only the test's own scripts
@@ -33,9 +34,11 @@
 # with the backup, and one that has nothing to do with any of this.  Both can be written
 # to, and their ext4 says that its journal needs a replay: a mount that does so changes them.
 #
-# The results: PASS; COMPARE, it runs and something differs; or where it stopped: HARNESS,
-# IMAGE (didn't start), TOOLS (a program is missing, or another ran), MEDIA, REFUSED or
-# LAYOUT, ROOM, LOAD, UNPACK, BOOT, DISKS (another disk was changed).
+# The results: PASS, and what could not be checked, if anything; COMPARE, it runs and
+# something differs; or where it stopped: HARNESS, IMAGE (didn't start), TOOLS (a program
+# is missing, or another ran), MEDIA, REFUSED or LAYOUT, ROOM, LOAD, UNPACK, BOOT, DISKS
+# (another disk was changed).  A TERM or Ctrl-C to it ends a step over ssh at once, and a
+# step on the host once that is done; then it cleans up, as after any HARNESS.
 # shellcheck disable=SC2015  # A && B || fail: fail ends it
 set -u
 usage() { sed -n '2,/^# shellcheck/s/^# \{0,1\}//p' "$0" | grep -v '^shellcheck' >&2; exit 2; }
@@ -61,7 +64,7 @@ done
 R=/mnt/bko-ram/mondo-stick-$N O=$out/$N t0=$SECONDS
 export TMPDIR=$R
 bad() { echo "stick.sh: $*" >&2; exit 2; }
-[[ -n $out && -f $img && -d $iso ]] || bad "--image, --iso and --out are needed"
+[[ -n $out && -f $img && -d $iso && -n $src ]] || bad "--image, --iso, --src and --out are needed"
 compgen -G "$iso/*.iso" > /dev/null || bad "no ISO file in $iso"
 [[ $size =~ ^[0-9]+$ && $mem =~ ^[0-9]+$ && $SSH_PORT =~ ^[0-9]+$ ]] || bad "--size, --memory and --port are numbers"
 for f in "$src" "$truth" "$gkey" "${packs[@]}"; do [[ -z $f || -f $f ]] || bad "no file $f"; done
@@ -74,11 +77,14 @@ fi
 mkdir "$R" || exit 1
 mkdir -p "$O" || { rmdir "$R"; exit 1; }
 
-stage=HARNESS vm="" key="" result="" error="" sums=""
+stage=HARNESS vm="" key="" result="" error="" sums="" child="" unchecked=""
+exec < /dev/null        # ssh reads it
 say() { echo "$((SECONDS - t0)) s: $*" | tee -a "$O/times.txt"; }
 took() { printf '%s\t%s\n' "$1" "$2" >> "$O/took.tsv"; }    # NAME SECONDS
 fail() { [[ -n $result ]] || { result=$1 error=$2; say "$1: $2"; }; exit 1; }
-on() { timeout "${TMO:-120}" ssh -q -i "$key" -p "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+# CMD, waited for so that a signal ends the wait: bash runs a trap only between commands.
+back() { local rc; "$@" <&0 & child=$!; wait "$child"; rc=$?; child=""; return $rc; }
+on() { back timeout "${TMO:-120}" ssh -q -i "$key" -p "$SSH_PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 root@127.0.0.1 "$@"; }
 alive() { [[ -n $vm ]] && kill -0 "$vm" 2>/dev/null; }
 
@@ -124,6 +130,7 @@ others() {
 # shellcheck disable=SC2329  # the trap's
 finish() {
     local s="" n
+    trap : INT TERM         # once is enough: a second one doesn't leave the rest behind
     ! alive || down
     others || s="another disk was changed: see other-disks.tsv"
     # That is the worst that can be, so it comes before any other result.
@@ -139,11 +146,11 @@ finish() {
     rm -rf "${R:?}/hand"
     rm -f "${R:?}"/{dst,stick,resc}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin}
     rmdir "$R"
-    echo "$N $result${error:+: $error}"
+    echo "$N $result${error:+: $error}${unchecked:+, but not checked: $unchecked}"
     echo "records: $O/report.txt"
 }
 trap finish EXIT
-trap 'exit 1' INT TERM
+trap '[[ -z $child ]] || kill "$child" 2>/dev/null; fail HARNESS "stopped by a signal in stage $stage"' INT TERM
 
 # What the test rescuer has, to hold the image against it.
 if [[ ${#fw[@]} == 0 ]]; then base=$resc/rescuer.qcow2 rkey=$W/vms/debian13/id_ed25519
@@ -230,8 +237,8 @@ say "the image is up"
 stage=HARNESS
 inner() { on bash /root/cell/stick-inner.sh "$@"; }
 r() { on "LOAD='--only-disk /dev/disk/by-id/virtio-mondo-vda'" bash /root/cell/rescuer.sh "$@"; }
-fetch() { (set -o pipefail; on 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; dmesg > /root/cell/out/dmesg; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,') ||
-    fail HARNESS "what the steps wrote didn't come back whole"; }
+fetch_it() { set -o pipefail; on 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; dmesg > /root/cell/out/dmesg; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,'; }
+fetch() { back fetch_it || fail HARNESS "what the steps wrote didn't come back whole"; }
 # The last step, its exit status and its last words.
 step_error() {
     local n c; read -r n c _ < <(tail -n 1 "$O/restore/steps.tsv")
@@ -243,25 +250,27 @@ inner facts > "$O/image-facts.tsv" || fail HARNESS "the image's programs"
 stage=TOOLS; inner given > "$O/given.log" 2>&1 || fail TOOLS "$(tail -n 1 "$O/given.log")"
 stage=MEDIA; inner media > "$O/media" 2>&1 || fail MEDIA "$(tail -n 1 "$O/media")"
 stage=TOOLS; inner tools > "$O/tools.tsv" 2> "$O/tools.err" || fail TOOLS "$(paste -sd';' "$O/tools.err")"
-on 'cd /root/cell && nohup setsid bash stick-inner.sh watch > /dev/null 2>&1 &'
+# (Not `cd ... && nohup ... &`: that shell would keep the ssh open.)
+on 'cd /root/cell || exit; nohup setsid bash stick-inner.sh watch > /dev/null 2>&1 < /dev/null &' || fail HARNESS "starting the watcher"
 
 # The restore, by rescuer.sh, in the steps that the page prints.
 mkdir -p "$O/medium"; stage=HARNESS
-(set -o pipefail; TMO=1800 r keep | tar -xf - -C "$O/medium") || fail HARNESS "the media's records"
+keep() { set -o pipefail; TMO=1800 r keep | tar -xf - -C "$O/medium"; }
+back keep || fail HARNESS "the media's records"
 stage=LAYOUT
 TMO=900 r layout; rc=$?; fetch
 ((rc == 0)) || fail REFUSED "$(cat "$O"/restore/layout.{err,out} | grep -a . | head -n 1 | cut -c1-300)"
 TMO=900 r accept || { fetch; fail LAYOUT "$(step_error)"; }
 on 'cat /root/cell/layout.json' > "$O/layout.json" || fail HARNESS "copying the layout"
 stage=ROOM; TMO=5400 r room || { fetch; fail ROOM "$(step_error)"; }
-inner disks "before load" >> "$O/writes.tsv"
+inner disks before-load >> "$O/writes.tsv"
 stage=LOAD
 TMO=10800 r steps; rc=$?; fetch
 if ((rc != 0)); then
     case $(tail -n 1 "$O/restore/steps.tsv") in unpack*) stage=UNPACK ;; room*) stage=ROOM ;; esac
     fail "$stage" "$(step_error)"
 fi
-inner disks "after close" >> "$O/writes.tsv"
+inner disks after-close >> "$O/writes.tsv"
 s=$SECONDS stage=UNPACK
 dev=$(on readlink -f /dev/disk/by-id/virtio-mondo-vda)
 TMO=1800 r record /root/cell/meta.json.gz "$dev" > "$O/dst-record.log" 2>&1 || fail UNPACK "fsmeta of the target: $(tail -n 1 "$O/dst-record.log")"
@@ -289,7 +298,11 @@ if [[ -n $gkey ]]; then
     for f in "$HERE/guest.sh" "$R/hand/holt"; do on "cat > /root/${f##*/} && chmod 755 /root/${f##*/}" < "$f" || fail HARNESS "copying ${f##*/}"; done
     TMO=1500 on /root/guest.sh state > "$O/dst-state.txt" 2>&1 || fail BOOT "state of the restored system: $(tail -n 1 "$O/dst-state.txt")"
     TMO=600 on /root/holt dump > "$O/dst-dump.json" 2> "$O/dst-dump.err" || fail BOOT "dump of the restored system: $(tail -n 1 "$O/dst-dump.err")"
-    on 'blkid; sfdisk -d /dev/vda' > "$O/dst-truth.txt" 2>/dev/null
+    # The tools that wrote truth.txt.  (One that fails here leaves facts missing, which is COMPARE.)
+    # shellcheck disable=SC2016  # $x is the guest's
+    on 'blkid; sfdisk -d /dev/vda; efibootmgr -v; pvs -v; lvs -v
+        blkid -o device -t TYPE=ext4 | while read -r x; do tune2fs -l "$x"; done
+        findmnt -rno TARGET -t xfs | while read -r x; do xfs_info "$x" < /dev/null; done' > "$O/dst-truth.txt" 2>/dev/null
     took "state and dump, restored" $((SECONDS - s))
 else
     for ((i = 0; i < 150; i++)); do ! grep -qa 'login: ' "$O/restored-console.log" && alive || break; sleep 2; done
@@ -301,8 +314,9 @@ down
 # All differences, each with the reason that is allowed for it, or none.
 stage=COMPARE
 [[ -z $truth ]] || cp "$truth" "$O/src-truth.txt"
-if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; elif [[ -n $src ]]; then gzip -1c "$src" > "$O/src-meta.json.gz"; fi
+if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; else gzip -1c "$src" > "$O/src-meta.json.gz"; fi
 python3 -I -B "$HERE/stick-judge.py" judge "$O" "$T" "${#fw[@]}" > "$O/comparison.txt" 2>&1; rc=$?
 case $rc in 0) ;; 4) why=COMPARE ;; *) why=HARNESS ;; esac
 ((rc == 0)) || fail "$why" "$( (grep -E "^$why" "$O/comparison.txt" || tail -n 1 "$O/comparison.txt") | head -n 1 | cut -c1-300)"
+unchecked=$(awk -F'\t' '$1 == "not checked" {printf "%s%s (%s)", s, $2, $4; s = "; "}' "$O/comparison.txt")
 stage=all result=PASS; say PASS

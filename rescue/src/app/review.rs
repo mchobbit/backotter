@@ -815,7 +815,7 @@ impl App {
                     self.reviewed = self.runs_of(&l, &p.plan_sha256, open);
                     self.seen = self.status.clone().map(|st| super::restore::Seen::new(st, shown.clone()));
                     self.outside = false;
-                    self.log_mark = self.sys.file_mark(std::path::Path::new(super::restore::LOAD_LOG));
+                    self.log_mark = self.log_now();
                     self.confirmed = shown;
                     self.confirmed_erase = !go_on;
                     self.wipe = if go_on { super::restore::Wipe::Past } else { super::restore::Wipe::Due };

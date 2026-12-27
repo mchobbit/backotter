@@ -2213,10 +2213,12 @@ With three warnings, one of them a command's:
   again.", and Resume and Review ask anew.  It does so too, with no look at
   the disks, once Shell was opened, or another load held the lock
   (`lock_held`), since Review: a restore may have been made there.  So too
-  where `/run/bko-holt/log/load.log` isn't as our last run left it (another
-  file, or another length): every `--commit` run that gets past its checks
-  writes there as it begins, text mode's too, and a plan or a status never
-  does.  A log that wasn't there and still isn't says nothing.
+  where `log/load.log` in bko-holt's `run_dir` (by its api document) isn't as
+  our last run left it (another file, or another length): every `--commit`
+  run that gets past its checks writes there as it begins, text mode's too,
+  and a plan or a status never does.  A log that wasn't there and still isn't
+  says nothing.  Where the api document names no `run_dir`, Try again always
+  goes back to Disks: another load can't be told.
 - The partition stage ran a command when its `cmd` event came (bko-holt
   writes it before it runs the command) or its `failed` event names one.
   Where it has LUKS ciphers to try, or something that holds the disks to let

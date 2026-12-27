@@ -115,7 +115,8 @@ pub const LOG_READ_MAX: usize = 32 * 1024 * 1024;
 pub const LOGS_DIR: &str = "restore-logs";
 /// Where every `bko-holt load --commit` that gets past its checks, in text
 /// mode too, writes as it begins (exec.rs); a plan or a status never does.
-pub const LOAD_LOG: &str = "/run/bko-holt/log/load.log";
+/// In bko-holt's RUN_DIR (`App::run_dir`), which isn't the same everywhere.
+pub const LOAD_LOG: &str = "log/load.log";
 /// Time left is the rate over this long (rescue-screens.md, "9. Restore":
 /// "the rate over the last minute of `progress`").
 pub const RATE_WINDOW_MS: u64 = 60_000;
@@ -1551,6 +1552,7 @@ impl App {
     fn run_ended(&mut self) {
         self.keys_wiped_now();
         let version = self.version.clone();
+        let log = self.log_now();
         let Some(r) = self.restore.as_mut() else { return };
         let Some(run) = r.run.take() else { return };
         let verdict = judge(&run, version.as_deref());
@@ -1569,7 +1571,7 @@ impl App {
         if f.failed.as_ref().map(|x| &x.code).or(f.refusal.as_ref().map(|x| &x.code)).is_some_and(|c| c.as_str() == "lock_held") {
             self.outside = true;
         }
-        self.log_mark = self.sys.file_mark(Path::new(LOAD_LOG));
+        self.log_mark = log;
         if let Some(seen) = self.seen.as_mut() {
             seen.let_go |= f.error.is_some() || f.ended.is_none_or(|e| e == 0) || f.stages.iter().any(|x| x.ran_well > 0);
         }
@@ -2474,9 +2476,15 @@ impl App {
     }
 
     /// Something else may have written the disks since Review: `outside`, or
-    /// another load wrote bko-holt's log.  Not while a run of ours does.
+    /// another load wrote bko-holt's log, or bko-holt didn't say where that
+    /// is.  Not while a run of ours writes there.
     fn elsewhere(&self) -> bool {
-        self.outside || self.sys.file_mark(Path::new(LOAD_LOG)) != self.log_mark
+        self.outside || self.run_dir.is_none() || self.log_now() != self.log_mark
+    }
+
+    /// bko-holt's log as it is now (`log_mark`).
+    pub(crate) fn log_now(&self) -> Option<(u64, u64, u64)> {
+        self.run_dir.as_ref().and_then(|d| self.sys.file_mark(&d.join(LOAD_LOG)))
     }
 
     /// What Try again does until the partition stage that Review confirmed

@@ -170,7 +170,8 @@ struct Seen {
     status: Option<fn(String) -> String>,
     /// The same for Try again's alone (with `--only-disk`).
     try_status: Option<fn(String) -> String>,
-    /// bko-holt's log (`Sys::file_mark`), which each load makes longer.
+    /// bko-holt's log (`Sys::file_mark`), in the RUN_DIR that its api
+    /// document names, which each load makes longer.
     load_log: Option<(u64, u64, u64)>,
     /// What the next looks at it find instead, in order.
     log_looks: VecDeque<Option<(u64, u64, u64)>>,
@@ -371,9 +372,13 @@ fn ok(stdout: Vec<u8>) -> Output {
 }
 
 impl Fake {
-    /// The features the api document it answers --version with lists.
+    /// The api document it answers --version with.
+    fn api_doc(&self) -> Vec<u8> {
+        self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)))
+    }
+    /// The features that lists.
     fn api_features(&self) -> Vec<String> {
-        let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+        let v = self.api_doc();
         let v = if self.no_fit { v } else { with_fit(v) };
         let doc = std::str::from_utf8(&v).ok().and_then(|t| crate::json::parse(t.trim()).ok());
         doc.map(|d| d.arr_at(&["features"]).iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
@@ -410,7 +415,7 @@ impl Fake {
         match prog.as_str() {
             "bko-holt" => match a[0].as_str() {
                 "--version" => {
-                    let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+                    let v = self.api_doc();
                     ok(if self.no_fit { v } else { with_fit(v) })
                 }
                 "stick" if a.get(1).map(String::as_str) == Some("--copy") && self.copy.is_some() => {
@@ -825,7 +830,10 @@ impl Sys for Fake {
         Some(b[b.len().saturating_sub(max)..].to_vec())
     }
     fn file_mark(&self, path: &Path) -> Option<(u64, u64, u64)> {
-        assert_eq!(path, Path::new(super::restore::LOAD_LOG));
+        let api = crate::json::parse(&String::from_utf8(self.api_doc()).unwrap()).unwrap();
+        if path != Path::new(api.get_str("run_dir").unwrap()).join("log/load.log") {
+            return None;
+        }
         let mut s = self.seen.borrow_mut();
         let log = s.load_log;
         s.log_looks.pop_front().unwrap_or(log)

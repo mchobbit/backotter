@@ -595,6 +595,43 @@ fn another_loads_log_is_seen() {
     assert_eq!(runs(&t), [&["only close erase"], &AGAIN[..]].concat());
 }
 
+/// bko-holt's RUN_DIR is /var/run/bko-holt outside Linux.
+#[test]
+fn another_loads_log_is_looked_for_where_bko_holt_says() {
+    let in_dir = |dir: &str| {
+        let api = String::from_utf8(fixture("scenarios/app-rec-start-again/01-version/stdout")).unwrap();
+        let here = r#""run_dir":"/run/bko-holt""#;
+        assert!(api.contains(here), "{api}");
+        let t = t_with("stick-three", "lovelace", LINUX, false, |f| {
+            f.version = Some(api.replace(here, &format!(r#""run_dir":"{dir}""#)));
+            f.disks = "app-rec-start-again".into();
+            f.in_turn = true;
+        });
+        t.seen.borrow_mut().next_say = vec![fails("close")].into();
+        t.seen.borrow_mut().load_log = Some((1, 7, 100));
+        t
+    };
+    for grown in [false, true] {
+        let mut t = in_dir("/var/run/bko-holt");
+        let mut ui = Shots::new(started(1));
+        assert_eq!(t.app.run(&mut ui), Exit::Plain);
+        assert_eq!(t.app.log_mark, Some((1, 7, 200)));
+        if grown {
+            t.seen.borrow_mut().load_log = Some((1, 7, 300));
+            asks_now(&mut t, 0, "/var/run");
+        } else {
+            go(&mut t, &[&[B(R_TRY), P, P, P, P, P, Reply::Quit]]);
+            assert_eq!(runs(&t), [&["only close erase"], &AGAIN[..]].concat());
+        }
+    }
+    // One that can't be used: always asked again.
+    let mut t = in_dir("run");
+    let mut ui = Shots::new(started(1));
+    assert_eq!(t.app.run(&mut ui), Exit::Plain);
+    assert_eq!((&t.app.run_dir, t.app.log_mark), (&None, None));
+    asks_now(&mut t, 0, "no run_dir");
+}
+
 #[test]
 fn what_our_close_didnt_close_was_closed_by_another() {
     // Its first command failed, and yet nothing is open.

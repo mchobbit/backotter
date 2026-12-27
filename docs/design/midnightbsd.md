@@ -5,14 +5,14 @@ supported OSes, as a fourth member of the FreeBSD family after FreeBSD,
 HardenedBSD and GhostBSD. The conclusion is that support is feasible and
 mostly cheap.
 
-Status 2026-12-26 (os/midnightbsd): unattended ufs and zfs guests exist for
+Status 2026-12-27 (os/midnightbsd): unattended ufs and zfs guests exist for
 4.0.5 and for 4.1.0. No stock install of "4.1.0" installs 4.1.0 ("The
 mirror's 4.1.0 folder", below), so the 4.1 guests are 4.0.5 guests upgraded
 from source ("4.1 guests by source upgrade", below). M1 PASSes on all four:
 bko-holt, rustic-bko and restic-bko run. In 4.1, prowld(8) is installed but
 off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
-("bko-holt support", below). No bko-holt dump or restore has run on a guest
-yet; that is G6.
+("bko-holt support", below). `bko-holt dump` PASSes on both 4.1 guests ("The
+first real dumps", below). No restore has run yet; that is G6.
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -291,6 +291,31 @@ zfs:
 - **For G6.** `testvm/compare/freebsd/rescue.sh` looks for the `freebsd-*` type
   names and must learn the `mnbsd-*` ones first.
 
+### The first real dumps (2026-12-27, chopin)
+
+bko-holt was cross-built for FreeBSD (`holt-cross.sh freebsd`, FreeBSD 14's
+sysroot) from this branch at 227dd98ef, and `bko-holt dump` ran as root on
+`midnightbsd41` and `midnightbsd41-zfs`, each in a throwaway boot. No restore
+ran. On both: exit 0, no warnings, `kernel_name` = MidnightBSD.
+
+Compared with what the system's own tools said in the same boot, all equal:
+
+- each partition's start, end, type GUID, own GUID and label;
+- the boot code: the MBR's 440 bytes, and the `mnbsd-boot` partition's image
+  (`gptboot` on ufs, `gptzfsboot` on zfs). The dump leaves out the zeros at the
+  image's end; with them back, the SHA-256 is the whole partition's;
+- ufs: the `newfs` command, against `dumpfs -m`;
+- zfs: the pool's 33 features, and the 22 properties set by hand on its
+  datasets.
+
+The dump changed none of what was compared before and after it: the partition
+table, the mounts, swap, the disk's first 40 sectors, the end of the pool's
+history and the list of devices. The dumps give no time zone because the guests
+have none set (no `/etc/localtime`).
+
+Not covered: 4.0.5, UEFI, GELI and mirrors. The dumps, the logs and the scripts
+are on chopin in `midnightbsd-wt/dump-41/` (raw dumps, not for the repository).
+
 ## Sources (read through the GitHub API, plus the ISO above)
 
 - **MidnightBSD/src `master`.** `libexec/rc/rc.d/os-release`.
@@ -388,7 +413,7 @@ zfs:
 - **M8. sysctls and GEOM.** bko-holt's FreeBSD dump reads `sysctl`
   (`kern.disks` among others), `diskinfo`, `glabel` and `mount -p`
   (holt/src/other/freebsd.rs).
-  13-STABLE has them all [inferred]. HoltTest settles it.
+  4.1.0 has what the dump needs (2026-12-27, "The first real dumps").
 
 ## Plan
 
@@ -400,7 +425,7 @@ applies as is:
 | G0 | This doc; D1-D3 answered | the user's answers recorded here |
 | G1 | M1 on paper: `objdump -T` of the FreeBSD bko-holt, restic-bko and rustic-bko against the release's libraries | every needed symbol defined, or D1 chosen. PASS 2026-12-13 against 4.0.5's libraries |
 | G2 | A `midnightbsd4` guest (UFS, plus ZFS if the installer offers it), built by an unattended script (M5) | boots, `ssh` in, os-release read. PASS for 4.0.5 and 4.1.0, ufs and zfs |
-| G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD. Versions and backups PASS on 4.0.5 and 4.1.0; the dump waits for G4's row |
+| G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD. Versions and backups PASS on 4.0.5 and 4.1.0; the dump PASS on 4.1.0 (2026-12-27), not run on 4.0.5 |
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
 | G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4) |

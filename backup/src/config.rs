@@ -697,14 +697,16 @@ pub fn exclude_ok(e: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether S holds only ASCII letters, digits and what is in MORE.
+fn only(s: &str, more: &[u8]) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || more.contains(&b))
+}
+
 /// Whether U is a unit's name as `covers` holds it (`postgresql.service`,
 /// `postgresql@16-main.service`, `mariadb`): what systemd allows in one.
 pub fn unit_ok(u: &str) -> bool {
-    !u.is_empty()
-        && u.len() <= 256
-        && !u.starts_with(['.', '-'])
-        && u.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b":_.@\\-".contains(&b))
+    (1..=256).contains(&u.len()) && !u.starts_with(['.', '-']) && only(u, b":_.@\\-")
 }
 
 /// One hook as config.json (and an answers file) holds it, at AT.
@@ -713,59 +715,44 @@ pub fn unit_ok(u: &str) -> bool {
 ///
 /// Why it isn't one.
 pub fn hook(v: &Value, at: &str) -> Result<Hook, String> {
+    // autorewritten
     keys(
         v,
         at,
         &["name", "pre", "post", "covers", "timeout_s", "on_fail"],
     )?;
     let name = string(v, "name", at)?;
-    if name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
+    if name.len() > 64 || !only(&name, b"._-") {
         return Err(format!("{at}.name {name:?}: up to 64 of [A-Za-z0-9._-]"));
     }
-    let argv = |key: &str| -> Result<Option<Vec<String>>, String> {
-        let p = path(at, key);
-        match v.get(key) {
-            None => Ok(None),
-            Some(a) => {
-                let a = strings(a, &p)?;
-                if a.is_empty() {
-                    return Err(format!("{p}: an empty command"));
-                }
-                Ok(Some(a))
-            }
-        }
-    };
-    let (pre, post) = (argv("pre")?, argv("post")?);
+
+    let (pre, post) = (command(v, "pre", at)?, command(v, "post", at)?);
     if pre.is_none() && post.is_none() {
         return Err(format!("{at}: neither pre nor post"));
     }
-    for (key, a) in [("pre", &pre), ("post", &post)] {
-        if let Some(exe) = a.as_ref().and_then(|a| a.first()) {
-            if !exe.starts_with('/') && exe.contains('/') {
-                return Err(format!(
-                    "{}[0] {exe:?}: an absolute path, or a bare name looked for in the hooks' PATH",
-                    path(at, key)
-                ));
-            }
-        }
-    }
-    let covers = match v.get("covers") {
-        None => Vec::new(),
-        Some(c) => strings(c, &path(at, "covers"))?,
-    };
-    for u in &covers {
-        if !unit_ok(u) {
+    for (key, argv) in [("pre", &pre), ("post", &post)] {
+        let Some([exe, ..]) = argv.as_deref() else {
+            continue;
+        };
+        if exe.contains('/') && !exe.starts_with('/') {
             return Err(format!(
-                "{} {u:?}: a unit's name, up to 256 of [A-Za-z0-9:_.@\\-]",
-                path(at, "covers")
+                "{}[0] {exe:?}: an absolute path, or a bare name looked for in the hooks' PATH",
+                path(at, key)
             ));
         }
     }
-    unique(&covers, &path(at, "covers"))?;
+
+    let covers_at = path(at, "covers");
+    let covers = v
+        .get("covers")
+        .map_or(Ok(Vec::new()), |c| strings(c, &covers_at))?;
+    if let Some(u) = covers.iter().find(|u| !unit_ok(u)) {
+        return Err(format!(
+            "{covers_at} {u:?}: a unit's name, up to 256 of [A-Za-z0-9:_.@\\-]"
+        ));
+    }
+    unique(&covers, &covers_at)?;
+
     let timeout_s = match v.get("timeout_s") {
         None => HOOK_TIMEOUT_DEFAULT,
         Some(_) => number(v, "timeout_s", at, 1..=86400)?,
@@ -775,7 +762,7 @@ pub fn hook(v: &Value, at: &str) -> Result<Hook, String> {
         Some(_) => match string(v, "on_fail", at)?.as_str() {
             "fail" => OnFail::Fail,
             "warn" => OnFail::Warn,
-            o => return Err(format!("{at}.on_fail {o:?}: fail or warn")),
+            other => return Err(format!("{at}.on_fail {other:?}: fail or warn")),
         },
     };
     Ok(Hook {
@@ -788,13 +775,29 @@ pub fn hook(v: &Value, at: &str) -> Result<Hook, String> {
     })
 }
 
+/// A hook's KEY, `pre` or `post`: a command and its arguments, if it is there.
+fn command(v: &Value, key: &str, at: &str) -> Result<Option<Vec<String>>, String> {
+    // autorewritten
+    let Some(argv) = v.get(key) else {
+        return Ok(None);
+    };
+    let p = path(at, key);
+    let argv = strings(argv, &p)?;
+    if argv.is_empty() {
+        return Err(format!("{p}: an empty command"));
+    }
+    Ok(Some(argv))
+}
+
 /// `keyboard_at_setup`'s value: `"ssh"` or `{"layout", "variant"}` in XKB
-/// names.
+/// names; no variant, or an empty one, is the layout's own.
 ///
 /// # Errors
 ///
 /// It isn't one, said.
 pub fn keyboard(v: &Value) -> Result<Keyboard, String> {
+    // autorewritten
+    // answers.rs puts its own key's name in place of this one in the errors.
     const AT: &str = "keyboard_at_setup";
     if v.as_str() == Some("ssh") {
         return Ok(Keyboard::Ssh);
@@ -804,15 +807,10 @@ pub fn keyboard(v: &Value) -> Result<Keyboard, String> {
     let layout = string(v, "layout", AT)?;
     let variant = match v.get("variant") {
         None => String::new(),
-        Some(s) => match s.as_str() {
-            Some("") => String::new(),
-            _ => string(v, "variant", AT)?,
-        },
+        Some(s) if s.as_str() == Some("") => String::new(),
+        Some(_) => string(v, "variant", AT)?,
     };
-    let xkb = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-()".contains(&b))
-    };
+    let xkb = |s: &str| only(s, b"_-()");
     if !xkb(&layout) || !xkb(&variant) {
         return Err(format!("{AT}: {layout:?} {variant:?} aren't XKB names"));
     }
@@ -834,16 +832,16 @@ pub fn hint(h: &str) -> Result<String, String> {
 fn keep(v: &Value) -> Result<Keep, String> {
     const AT: &str = "keep";
     keys(v, AT, &["daily", "weekly", "monthly", "prune_days"])?;
-    let k = Keep {
+    Ok(Keep {
         daily: number(v, "daily", AT, 0..=3660)?,
         weekly: number(v, "weekly", AT, 0..=520)?,
         monthly: number(v, "monthly", AT, 0..=1200)?,
         prune_days: number(v, "prune_days", AT, 1..=366)?,
-    };
-    Ok(k)
+    })
 }
 
 fn room(v: &Value) -> Result<Room, String> {
+    // autorewritten
     const AT: &str = "room";
     keys(
         v,
@@ -856,17 +854,18 @@ fn room(v: &Value) -> Result<Room, String> {
             "quota_left_pct",
         ],
     )?;
-    let r = Room {
-        thin_start_pct: number(v, "thin_start_pct", AT, 1..=99)?,
-        thin_stop_pct: number(v, "thin_stop_pct", AT, 1..=99)?,
-        btrfs_free_pct: number(v, "btrfs_free_pct", AT, 1..=99)?,
-        zfs_free_pct: number(v, "zfs_free_pct", AT, 1..=99)?,
-        quota_left_pct: number(v, "quota_left_pct", AT, 1..=99)?,
+    let percent = |key: &str| number(v, key, AT, 1..=99);
+    let room = Room {
+        thin_start_pct: percent("thin_start_pct")?,
+        thin_stop_pct: percent("thin_stop_pct")?,
+        btrfs_free_pct: percent("btrfs_free_pct")?,
+        zfs_free_pct: percent("zfs_free_pct")?,
+        quota_left_pct: percent("quota_left_pct")?,
     };
-    if r.thin_start_pct >= r.thin_stop_pct {
+    if room.thin_start_pct >= room.thin_stop_pct {
         return Err("room: thin_start_pct must be below thin_stop_pct".into());
     }
-    Ok(r)
+    Ok(room)
 }
 
 #[cfg(test)]

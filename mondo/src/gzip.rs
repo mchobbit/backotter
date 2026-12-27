@@ -641,35 +641,30 @@ impl Huffman {
 /// zlib's CRC-32, eight bytes at a step.
 struct Crc(u32);
 
-const CRC: [[u32; 256]; 8] = {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        #[allow(clippy::cast_possible_truncation)]
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 == 1 {
-                c >> 1 ^ 0xedb8_8320
-            } else {
-                c >> 1
-            };
-            k += 1;
+/// `CRC[n][b]`: what byte B adds to the sum when N more bytes follow it in
+/// the same step.
+static CRC: [[u32; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut c = byte;
+        let mut after = 0;
+        while after < 8 {
+            let mut bit = 0;
+            while bit < 8 {
+                c = if c & 1 == 1 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+                bit += 1;
+            }
+            table[after][byte as usize] = c;
+            after += 1;
         }
-        t[0][i] = c;
-        i += 1;
+        byte += 1;
     }
-    let mut n = 1;
-    while n < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let c = t[n - 1][i];
-            t[n][i] = c >> 8 ^ t[0][(c & 0xff) as usize];
-            i += 1;
-        }
-        n += 1;
-    }
-    t
+    table
 };
 
 impl Default for Crc {
@@ -679,22 +674,20 @@ impl Default for Crc {
 }
 
 impl Crc {
-    fn update(&mut self, data: &[u8]) {
+    fn update(&mut self, mut data: &[u8]) {
+        // autorewritten
         let mut c = self.0;
-        let mut eights = data.chunks_exact(8);
-        for b in &mut eights {
-            let x = c.to_le_bytes();
-            c = CRC[7][usize::from(b[0] ^ x[0])]
-                ^ CRC[6][usize::from(b[1] ^ x[1])]
-                ^ CRC[5][usize::from(b[2] ^ x[2])]
-                ^ CRC[4][usize::from(b[3] ^ x[3])]
-                ^ CRC[3][usize::from(b[4])]
-                ^ CRC[2][usize::from(b[5])]
-                ^ CRC[1][usize::from(b[6])]
-                ^ CRC[0][usize::from(b[7])];
+        while let Some((eight, rest)) = data.split_first_chunk() {
+            // The sum so far goes into the first four.
+            let mixed = u64::from_le_bytes(*eight) ^ u64::from(c);
+            c = 0;
+            for (table, b) in CRC.iter().rev().zip(mixed.to_le_bytes()) {
+                c ^= table[usize::from(b)];
+            }
+            data = rest;
         }
-        for &b in eights.remainder() {
-            c = c >> 8 ^ CRC[0][usize::from(c.to_le_bytes()[0] ^ b)];
+        for &b in data {
+            c = (c >> 8) ^ CRC[0][usize::from(c.to_le_bytes()[0] ^ b)];
         }
         self.0 = c;
     }

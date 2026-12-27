@@ -453,7 +453,9 @@ system, because V\OS is installed without `efibootmgr`, and gives the ESP's PART
 because disk names can change. The first loader in the boot order decides, because a
 GRUB without its menu stops there. The WARNING comes in these cases:
 
-- The first loader is Debian's, and its menu may not be in the backup.
+- The first loader is Debian's, and its menu may not be in the backup, or `--reformat`
+  makes its file system again. With `--no-nvram` too, because the firmware may still
+  have the source's entries.
 - `--reformat` changes the file system GRUB reads, and the first loader may be an old
   GRUB of V\OS's own (`EFI/vos`, or `EFI/Vitruvian` on another ESP).
 - No entry starts V\OS's GRUB, the fallback isn't written with it, and what started
@@ -515,6 +517,12 @@ are kept, not that a whole Debian starts afterwards. Making a new entry for V\OS
   a new one. With `--reformat` the plan then has a WARNING.
 - MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
   no boot entry of their own comes first. That isn't fixed.
+- Some notes and WARNINGs can be missing or wrong; the commands aren't affected. There
+  is no WARNING if the first entry starts a loader on another disk's ESP that wasn't
+  mounted at the dump. Under `--reformat` the WARNING can give V\OS's old GRUB as the
+  reason, though the entry's path is Windows's or Debian's. If the dump has no ESP at
+  all, a note may be untrue. With `--no-nvram` there is an unneeded WARNING if an entry
+  for the fallback file started the source.
 
 ## Real run: BackShot1 on g3 (2026-12-27)
 

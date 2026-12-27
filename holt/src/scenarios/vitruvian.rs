@@ -1262,6 +1262,18 @@ fn vitruvian_after_a_debian_whose_menu_may_be_gone() {
                 "EFI/debian's loader is the first in the boot order that starts anything, by the entry for \\EFI\\debian\\shimx64.efi, and its menu or system may have been on nvme1n1p1",
             );
         }
+        // With --no-nvram none is made, but the source's may still be there,
+        // ahead of V\OS's fallback.
+        with_entries(&t, &[1, 3], 3, &[]);
+        let (_, notes) = planned(&t, &["--no-nvram"]);
+        warns_with_command(
+            &notes,
+            if fallback == Fallback::Vitruvians {
+                "--no-nvram: if the firmware still has the source's entries, EFI/debian's loader is the first in the boot order"
+            } else {
+                MAY_NOT_START
+            },
+        );
         // V\OS's own first: nothing stops before it.
         with_entries(&t, &[3, 1], 3, &[]);
         let (_, notes) = planned(&t, &[]);
@@ -1271,13 +1283,20 @@ fn vitruvian_after_a_debian_whose_menu_may_be_gone() {
 
 /// --reformat of a filesystem that has neither GRUB's files nor Debian's
 /// menu changes nothing of what starts V\OS from Debian's menu: no WARNING.
-/// Of the one that has the menu there is one, and where the dump doesn't say
+/// Of the one that has the menu there is one, also where V\OS's own entry
+/// or fallback comes after Debian's entry, and where the dump doesn't say
 /// which has it, a plain note.
 #[test]
 fn vitruvian_and_a_reformat_elsewhere() {
-    for (order, current) in [(&[1u8, 2][..], 1), (&[2], 2)] {
+    let (own, debians) = (Fallback::Vitruvians, Fallback::Debians);
+    for (order, current, fallback) in [
+        (&[1u8, 2][..], 1, debians),
+        (&[2], 2, debians),
+        (&[1, 3], 3, debians),
+        (&[1, 2], 1, own),
+    ] {
         for stub in [Some(DEBIANS_ROOT), Some(DATA), None] {
-            let t = beside_debian(Fallback::Debians, false);
+            let t = beside_debian(fallback, false);
             with_entries(&t, order, current, &[]);
             second_disk(
                 &t,
@@ -1291,17 +1310,20 @@ fn vitruvian_and_a_reformat_elsewhere() {
             if let Some(u) = stub {
                 t.file("/boot/efi/EFI/debian/grub.cfg", format!("search.fs_uuid {u} root \nset prefix=($root)'/boot/grub'\nconfigfile $prefix/grub.cfg\n"));
             }
-            let what = format!("{order:?} {stub:?}");
+            let what = format!("{order:?} {fallback:?} {stub:?}");
             let (_, notes) = planned(&t, &["--reformat", "/data=xfs"]);
             if stub == Some(DATA) {
-                warns_with_command(&notes, MAY_NOT_START);
+                let first = order[0] == 1;
+                let why = "and its menu may be on a filesystem that --reformat makes again: it can stop there";
+                warns_with_command(&notes, if first { why } else { MAY_NOT_START });
             } else {
                 assert!(warnings(&notes).is_empty(), "{what}: {notes:?}");
             }
             let said = notes
                 .iter()
                 .any(|n| n.contains("the dump doesn't say which filesystem its menu is on"));
-            assert_eq!(said, stub.is_none(), "{what}: {notes:?}");
+            let known = order.contains(&3) || fallback == own;
+            assert_eq!(said, stub.is_none() && !known, "{what}: {notes:?}");
         }
     }
 }

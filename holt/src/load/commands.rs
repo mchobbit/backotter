@@ -17359,20 +17359,33 @@ impl Builder<'_> {
             .filter_map(|e| starts(e))
             .collect();
         let nothing_in_order = sources.is_empty();
+        // Why the entry (its number, file and loader), first of those that
+        // start anything, may stop there: another system's, its menu gone.
+        let stops = |(_, by, l): &(Option<String>, String, Loader<'_>)| {
+            let Loader::Other(d, esp) = l else { return None };
+            let why = match self.menu_not_restored(d, esp) {
+                Some((why, _)) => why,
+                None if self.reformat_reaches_menu(d, esp) == Some(true) => "its menu may be on a filesystem that --reformat makes again".into(),
+                None => return None,
+            };
+            Some(format!("EFI/{d}'s loader is the first in the boot order that starts anything, by the entry for {by}, and {why}: it can stop there with nothing to start, and not go on to this system's. After the restore, {fix}"))
+        };
         let made: Vec<_> = if self.opts.no_nvram {
+            // On the source's machine its entries may be there still, ahead
+            // of the fallback.  (With that not WRITTEN, the WARNING below.)
+            if let Some(why) = sources.first().filter(|_| written).and_then(stops) {
+                return Some(format!("WARNING: --no-nvram: if the firmware still has the source's entries, {why}"));
+            }
             Vec::new()
         } else {
             let first = self.own_first.as_ref().and_then(|(e, _)| starts(e));
             first.into_iter().chain(sources).collect()
         };
-        match made.first() {
-            Some((_, _, Loader::Own)) => return None,
-            Some((_, by, Loader::Other(d, esp))) => {
-                if let Some((why, _)) = self.menu_not_restored(d, esp) {
-                    return Some(format!("WARNING: EFI/{d}'s loader is the first in the boot order that starts anything, by the entry for {by}, and {why}: it can stop there with nothing to start, and not go on to this system's. After the restore, {fix}"));
-                }
-            }
-            _ => {}
+        if let Some((_, _, Loader::Own)) = made.first() {
+            return None;
+        }
+        if let Some(why) = made.first().and_then(stops) {
+            return Some(format!("WARNING: {why}"));
         }
         if let Some((_, by, l)) = made.first().filter(|_| reformat_grub) {
             if !matches!(l, Loader::Other(d, _) if installers_efi_dir(d)) {

@@ -172,7 +172,17 @@ fails and says so.  It does too, before it unmounts any, while a process other
 than load and what started it names one or a path below it in its arguments: a
 command of the killed run may live on (the archiver, waiting for the network)
 and would then write into `/run`.  A second load run by hand at the same time
-isn't noticed between two of its commands.
+isn't noticed between two of its commands.  `close` does the same before its
+own commands, and takes off `format`'s keystore too: what is under them can't
+be closed while they are mounted, and Start again's `partition` can't wipe it
+(audit r2rerun-3).  This layout's top levels are those of every btrfs in the
+dump, one that `--reformat` now makes another type of too: Start again may
+follow another choice than the run that was killed.  Where the disk is also in
+use elsewhere (mounted outside `--target`, or swap), `partition` says `in_use`
+and names that use, not `ours_busy`: close alone wouldn't free it.
+While one is mounted close's row is "not done" ("still
+open") and status's `open.mounted` names it, as on plain partitions it may be
+all that is open, and bko-rescue runs close only where something is.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
@@ -1248,7 +1258,9 @@ there, and says so and goes on when it isn't.  What is there and won't let
 go (a busy tree, a pool still in use) fails the stage as before.  A pool
 assemble made and left imported is load's own, as a mount under the target
 is: `--only partition --erase` refuses its disk until `--only close` has
-exported it, and a failed assemble's hint says so.  Close's read-back
+exported it, and a failed assemble's hint says so.  So is what a killed run
+left mounted in `RUN_DIR` (a btrfs top level, the keystore), which close
+unmounts first.  Close's read-back
 wants everything made as well as nothing open; when format's row was not
 done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
@@ -1467,7 +1479,7 @@ The tool erases disks.  So:
      "Finding the config at boot" finds it);
    - any disk with a mounted partition or active swap, unless load made
      those itself in an earlier stage of this layout (mounted under
-     `--target`);
+     `--target`, or at its own places in `RUN_DIR` by a run that was killed);
    - any disk holding the running system's `/`;
    - any disk whose holders (below) can't all be let go of.
    The plan is refused, for every stage, while a node the layout makes
@@ -1574,7 +1586,8 @@ The tool erases disks.  So:
    with a WARNING that nothing was restored and that `--erase` wipes and
    restores.  Load's
    own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
-   earlier partial run: never let go of; when the partition stage won't
+   earlier partial run, or this layout's btrfs top level or keystore that a
+   killed run left mounted in `RUN_DIR`: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,
    say), the plan refuses a disk named with `--erase` that has it ("load's
    own is on it ... `--only close` first lets go of it"), rather than

@@ -99,6 +99,16 @@ pub trait Runner {
         self.run(prog, args).map(|o| (o, String::new()))
     }
 
+    /// The command's exit status, and all it said (standard output, then
+    /// standard error), within LIMIT: for one that writes a disk and whose
+    /// own words say why it failed (`newfs`, `fsck_ffs`).  None when it
+    /// couldn't run, was killed by a signal, or ran out of time.  A Ctrl-C
+    /// on the terminal doesn't reach it: a `newfs` or `fsck_ffs` is finished.
+    fn run_said(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(i32, String)> {
+        let _ = limit;
+        self.run_code(prog, args).map(|(out, st)| (st, out))
+    }
+
     /// `run` for a query a slow disk can hold up and whose answer the
     /// restore needs (rpm's package list, a btrfs's subvolume list): `SLOW`
     /// times the time limit, and why there is no answer, in words that
@@ -283,8 +293,20 @@ impl Runner for RealRunner {
             .split(':')
             .map(|d| Path::new(d).join(prog))
             .find(|p| p.is_file())?;
-        let (out, err, st) = self.exec_streams(&exe, args, &[], true)?;
+        let (out, err, st) = self.exec_streams(&exe, args, &[], true, false)?;
         st.success().then_some((out, err))
+    }
+
+    fn run_said(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(i32, String)> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        let (out, err, st) = Self { timeout: limit }.exec_streams(&exe, args, &[], true, true)?;
+        st.code().map(|c| (c, out + &err))
     }
 
     fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
@@ -371,7 +393,7 @@ impl RealRunner {
     /// Standard output, and its exit status (None: it couldn't run, or ran
     /// out of time).  ENV's variables are set after PATH and `LC_ALL`.
     fn exec_full(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<(String, std::process::ExitStatus)> {
-        self.exec_streams(exe, args, env, false)
+        self.exec_streams(exe, args, env, false, false)
             .map(|(out, _, st)| (out, st))
     }
 
@@ -384,6 +406,7 @@ impl RealRunner {
         args: &[&str],
         env: &[(&str, &str)],
         keep_err: bool,
+        own_group: bool,
     ) -> Option<(String, String, std::process::ExitStatus)> {
         let (reader, rx) = read_aside().ok()?;
         let errs = if keep_err {
@@ -391,8 +414,8 @@ impl RealRunner {
         } else {
             None
         };
-        let mut child = Command::new(exe)
-            .args(args)
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
             .env("PATH", SYSTEM_PATH)
             .env("LC_ALL", "C")
             .envs(env.iter().copied())
@@ -402,9 +425,12 @@ impl RealRunner {
                 Stdio::piped()
             } else {
                 Stdio::null()
-            })
-            .spawn()
-            .ok()?;
+            });
+        if own_group {
+            // A Ctrl-C goes to the terminal's whole process group.
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        }
+        let mut child = cmd.spawn().ok()?;
         reader.with(child.stdout.take());
         let err_rx = errs.map(|(reader, rx)| {
             reader.with(child.stderr.take());
@@ -1773,6 +1799,12 @@ impl Sys {
     /// `Runner::run_both`.
     pub fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
         self.runner.run_both(prog, args)
+    }
+
+    /// Runs a system tool that may take up to LIMIT, and keeps its status and
+    /// all it said; see `Runner::run_said`.
+    pub fn run_said(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(i32, String)> {
+        self.runner.run_said(prog, args, limit)
     }
 
     /// Runs a system tool with a longer time limit, and says why it gave no

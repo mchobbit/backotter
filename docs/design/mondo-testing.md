@@ -1283,9 +1283,13 @@ of a layout.
 
   Two lines of that run's own report stay `COMPARE`: it is from before `bko-mondo` was mended
   (2026-12-27), and calls the socket "gone or unreadable".  `unpacked-test.py DIR` plants
-  faults in the records of that run.  With the plants for all this `judge-test.py` has 381
-  tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves have older reports) and 81
-  on stage 3 (`judged-final`), none wrong.
+  faults in the records of that run, and of `leap15.6`.  With the plants for all this
+  `judge-test.py` has 381 tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves
+  have older reports) and 81 on stage 3 (`judged-final`), none wrong.
+- **`leap15.6`, the first run** (2026-12-27): every difference has its reason.  New is
+  libblkid's cache in `/dev`; the stand-ins of the maker's image are there too, as on `rocky9`
+  (mondo-unpack.md, "Two more systems").  `unpacked.py sets` asks for the set with the cache and
+  with `blkid.conf`, since `compare` reads both files in it.
 - **A layout** that is refused, with a code and status 3, is no failure.  With any other
   end but 0 and 4, `layout-result` and the result say `FAILED`.
 - **A backup that never ends**: Mondo asks some questions without end, and its log fills the

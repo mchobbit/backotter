@@ -68,6 +68,7 @@ import zlib
 # What bko-mondo shows by its bytes, as nobody sees it (entry.rs, unseen).
 UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\U000e0000-\U000e0fff]")
 GRUBENV = "boot/grub/grubenv", "boot/grub2/grubenv"
+BLKID = "dev/.blkid.tab"
 UNPACK, LAYOUT, OPTIONS = "mondo-unpack.md", "mondo-layout.md", "mondo-options.md, What can't come back"
 # The entries of the kernel's file systems that mondo-unpack.md names there, and no others.
 KERNEL, RPC = "What the kernel shows in a mount", "var/lib/nfs/rpc_pipefs"
@@ -616,6 +617,30 @@ class Files:
         n = {"dev/stdin": 0, "dev/stdout": 1, "dev/stderr": 2}.get(p)
         return kind == "symlink target" and n is not None and (a["target"], b["target"]) == (f"fd/{n}", f"/proc/self/fd/{n}")
 
+    def member(self, p):
+        """The bytes of the file P in its set, if that has just the one, stored as it is; or None."""
+        archive = self.archive(p)
+        for inside in ("/" + p, p) if archive else ():
+            name = re.sub(r"([\\*?\[\]])", r"\\\1", inside)
+            rows = subprocess.run(["bsdtar", "-tvf", archive, name], capture_output=True, text=True, errors="replace").stdout.splitlines()
+            if rows:
+                got = subprocess.run(["bsdtar", "-xOf", archive, name], capture_output=True)
+                return got.stdout if len(rows) == 1 and rows[0][0] == "-" and not got.returncode else None
+        return None
+
+    def blkid(self, p):
+        """Whether P is the cache of libblkid, or the one before, that the running system had in
+        its own /dev: the source's blkid.conf puts it there, and what came back is what the set has."""
+        b, conf = self.b[p], "etc/blkid.conf"
+        if p not in (BLKID, BLKID + ".old") or self.kernels.get("dev") != "devtmpfs" or (b["type"], b["mode"], b["uid"], b["gid"]) != ("file", 0o644, 0, 0):
+            return False
+        text, says = self.member(p), self.member(conf)
+        if not text or not says or {self.a.get(conf, {}).get("sha256"), self.b.get(conf, {}).get("sha256")} != {hashlib.sha256(says).hexdigest()}:
+            return False
+        lines = [x for x in text.decode(errors="replace").split("\n") if x]
+        return bool(lines) and bool(re.search(rb"^CACHE_FILE=/" + re.escape(BLKID.encode()) + rb"$", says, re.M)) and hashlib.sha256(text).hexdigest() == b["sha256"] and all(
+            re.fullmatch(r'<device DEVNO="0x[0-9a-f]+" TIME="[0-9.]+"( [A-Z_]+="[^"<>]*")*>/dev/[^<>]+</device>', x) for x in lines)
+
     def label(self, p, side):
         """The SELinux label of P on that side, as text."""
         return bytes.fromhex(side.get(p, {}).get("xattrs", {}).get("security.selinux", "")).decode(errors="replace").rstrip("\0")
@@ -716,6 +741,8 @@ class Files:
         elif kind == "extra":
             if self.under(p, ("dev",)) and listed and b["type"] != "file":
                 return "device nodes of the running system, which Mondo backs up", f"{UNPACK}, Results"
+            if listed and self.blkid(p):
+                return "the cache of libblkid in the running system's own /dev, which Mondo backs up", f"{UNPACK}, Two more systems"
             if self.shows(p):
                 return "what the kernel showed in a mount, which Mondo saves as files", f"{UNPACK}, {KERNEL}"
             if listed and self.busy(p) and not self.under(p):
@@ -780,7 +807,9 @@ def sets(d, testvm):
     """The sets whose headers as_read() will ask for."""
     f = Files(d, testvm)
     diff = f.fsmeta.differences(f.a, f.b)
-    print(*sorted({f.one_set(p) for kind in ("mode", "owner", "acl", "holes gained") for p in diff.get(kind, ())
+    # (And the set of the one kind of file that a rule reads the contents of.)
+    caches = [p for p in diff.get("extra", ()) if p in (BLKID, BLKID + ".old")]
+    print(*sorted({f.one_set(x) for p in caches for x in (p, "etc/blkid.conf") if f.one_set(x) is not None and not f.archive(x)} | {f.one_set(p) for kind in ("mode", "owner", "acl", "holes gained") for p in diff.get(kind, ())
                    if (f.star if kind == "holes gained" else p in f.changed) and f.a[p]["type"] == "file" and f.one_set(p) is not None and not f.archive(p) and not (f.why(kind, p) or (0, 0))[1]}))
     return 0
 

@@ -1512,6 +1512,14 @@ empty file `/dev/null`, and links `fd/0` to `fd/2` for `/dev/stdin`, `stdout` an
 They come back as the device and as links to `/proc/self/fd/0` and so on.  That does no harm,
 since devtmpfs is mounted over them.
 
+openSUSE Leap 15.6 keeps the cache of libblkid in `/dev`, so that it goes with each shutdown:
+`/etc/blkid.conf` has `CACHE_FILE=/dev/.blkid.tab`.  Mondo saves it, and the one before
+(`.blkid.tab.old`), as the regular files that they are.  They come back in the root file
+system's own `/dev`, where devtmpfs hides them.  `judge.py` allows these two names only, and
+only if `/dev` was a devtmpfs, the set's own `blkid.conf` puts the cache there, every line in
+the file is one of libblkid's, and what came back is byte for byte what the set has, `root`'s
+and with mode 644.
+
 Everywhere else owners, modes, ACLs, capabilities, SELinux labels and all other
 attributes are the same, the root directory's too.
 

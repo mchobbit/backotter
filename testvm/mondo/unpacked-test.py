@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Tests what unpacked.py knows of an ESP that systemd had mounted at /efi too: the records
-of a real backup must be judged as they were, and a fault planted in them must be found.
+"""Tests what unpacked.py knows of an ESP that systemd had mounted at /efi too, and of libblkid's
+cache in /dev: the records of a real backup must be judged as they were, and a fault planted in
+them must be found.
 
-  unpacked-test.py DIR          DIR is what `old.sh rocky9` leaves
+  unpacked-test.py DIR          DIR is what `old.sh rocky9` or `old.sh leap15.6` leaves
 
 The records of 2026-12-27 have the FAT at /boot/efi without the options of the source's fstab,
 which rescuer.sh left out then: here its modes are made what Mondo saw.
@@ -11,6 +12,7 @@ Nothing in DIR is changed.  It ends with 1 if a plant passes, or if the records 
 aren't judged as below.
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import os
@@ -26,6 +28,7 @@ judge = unpacked.judge
 GRUB = "efi/EFI/BOOT/grub.cfg"
 JOURNAL = "var/log/journal/d597603d58854897bb7c8c649db763db/system.journal"
 LOG, OUT = "medium/archives/0.mondoarchive.log", "restore/unpack.out"
+CACHE, CONF = "dev/.blkid.tab", "etc/blkid.conf"
 
 
 def row(rows, word, says):
@@ -101,6 +104,46 @@ REPORTS = [
 ]
 
 
+def set_has(p, change):
+    """The set has other bytes of P, and so have both sides of what was restored of it."""
+    def plant(f):
+        real = f.member
+        new = change(real(p))
+        assert new != real(p)
+        f.member = lambda x: new if x == p else real(x)
+        for side in (f.a, f.b):
+            if p in side:
+                side[p] = {**side[p], "sha256": hashlib.sha256(new).hexdigest()}
+    return plant
+
+
+def dev_file(name):
+    """One more file in /dev, that Mondo listed, just as the cache."""
+    def plant(f):
+        real, f.b[name], f.sets[name] = f.member, dict(f.b[CACHE]), f.sets[CACHE]
+        f.member = lambda x: real(CACHE if x == name else x)
+    return plant
+
+
+NOT = "files: extra 1 no document.*blkid.tab"
+CACHES = [
+    ("the records as they are: libblkid's cache", None, "named", r"files: extra 2 the cache of libblkid.*dev/\.blkid\.tab, dev/\.blkid\.tab\.old"),
+    ("... /dev/null", None, "named", "files: type 1 the node of the running system.*dev/null"),
+    ("... the links in /dev", None, "named", "files: symlink target 3 the node of the running system"),
+    ("a cache that came back with other contents than the set's", path(CACHE, sha256="0" * 64), "COMPARE", NOT),
+    ("... with another mode", path(CACHE, mode=0o600), "COMPARE", NOT),
+    ("... with another owner", path(CACHE, uid=1000), "COMPARE", NOT),
+    ("a cache that isn't libblkid's", set_has(CACHE, lambda t: t + b"planted\n"), "COMPARE", NOT),
+    ("an empty cache", set_has(CACHE, lambda t: b""), "COMPARE", NOT),
+    ("a cache of one empty line", set_has(CACHE, lambda t: b"\n"), "COMPARE", NOT),
+    ("a cache that Mondo didn't list", lambda f: f.sets.pop(CACHE), "COMPARE", NOT),
+    ("another file in /dev with the same contents", dev_file("dev/planted"), "COMPARE", "files: extra 1 no document.*dev/planted"),
+    ("blkid.conf puts the cache elsewhere", set_has(CONF, lambda t: t.replace(b"=/dev/", b"=/run/")), "COMPARE", "files: extra 2 no document.*blkid.tab"),
+    ("blkid.conf has it in a comment", set_has(CONF, lambda t: t.replace(b"CACHE_FILE", b"#CACHE_FILE")), "COMPARE", "files: extra 2 no document.*blkid.tab"),
+    ("blkid.conf didn't come back", lambda f: f.b.pop(CONF), "COMPARE", "files: extra 2 no document.*blkid.tab"),
+]
+
+
 def judged(d, plant=None, log=None, out=None):
     """The rows of `compare` for a directory of links to DIR."""
     with tempfile.TemporaryDirectory() as t:
@@ -149,9 +192,13 @@ def main(d):
     d, wrong, kept = os.path.abspath(d), 0, None
     judge.Files = unpacked.Files
     # Name, what is planted in the records, the log and the report, and the row.
-    plants = [*((name, plant, None, None, word, says) for name, plant, word, says in PLANTS),
-              *((name, None, log, None, "COMPARE", "files: extra 15 no document") for name, log in MOUNTS),
-              *((name, None, log, out, word, says) for name, log, out, word, says in REPORTS)]
+    if CACHE in judge.listed(d)[0]:
+        plants = [(name, plant, None, None, word, says) for name, plant, word, says in CACHES]
+        plants.append(("a disk's /dev", None, lambda t: t.replace(b"devtmpfs on /dev type devtmpfs ", b"/dev/vda9 on /dev type ext4 "), None, "COMPARE", "files: extra 2 no document.*blkid.tab"))
+    else:
+        plants = [*((name, plant, None, None, word, says) for name, plant, word, says in PLANTS),
+                  *((name, None, log, None, "COMPARE", "files: extra 15 no document") for name, log in MOUNTS),
+                  *((name, None, log, out, word, says) for name, log, out, word, says in REPORTS)]
     for name, plant, log, out, word, says in plants:
         if not (plant or log or out):
             rows = kept = kept or judged(d)

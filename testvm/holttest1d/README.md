@@ -1368,8 +1368,8 @@ case (`ROOT/rescuer-state/`; the old states are left unused).
 `uc24-fde` is Ubuntu Core 24 with `ubuntu-save` and `ubuntu-data` in LUKS2,
 their keys sealed to its TPM (docs/design/ubuntu-core.md).  **First run:
 `uc24fde1` on Chopin, 2026-12-27.**  The restore and the unattended boot
-passed.  Two comparisons failed falsely and are fixed since; the rerun is
-still to come.  A run is that page's cell c, the same machine:
+passed.  Two comparisons failed falsely and are fixed since; the rerun
+`uc24fde2`, the same day, is a full PASS.  A run is that page's cell c, the same machine:
 back up, restore onto a blank disk, and boot that disk on copies of the
 source's TPM state and variable store.  Cells d, e and f (a new machine, a
 refresh, revoked keys) aren't built.  It is run by hand only: no Test2 cell

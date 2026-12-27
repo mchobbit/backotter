@@ -5757,6 +5757,323 @@ def judge_parrot(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+# t2-only: uc24-fde
+# HoltTest1's cell c (docs/design/ubuntu-core.md): uc24-fde, restored and booted on a
+# copy of the source's own TPM and variable store.  ht1.sh's UCFDE_STATE and UCFDE_REVERT
+# are the records read here, "== NAME" and its lines, "== end" last.  The ucfde-* forms
+# print PASS, FAIL and HARNESS lines, each a line of the run's report, and exit 1 with
+# any but PASS.  ucfde_by_role is the dumps' comparison's.  (No Test2 cell has this guest, so none keys these blocks.)
+#
+# What opened the volumes (snapd 2.76's snap-bootstrap, the guest's initrd):
+# in run mode ubuntu-data by the key the TPM unseals, which the journal says ("... with
+# TPM"; the recovery key is "... using a fallback activation method"), and ubuntu-save by
+# a key kept in ubuntu-data, which it doesn't say.  /run/snapd/snap-bootstrap/unlocked.json
+# has both, "unlock-key" run, fallback or recovery.  Its prompt is on tty1 (the last
+# console=), not on the serial log, so a serial log without one is no proof by itself.
+UCFDE_VOLUMES = ("ubuntu-data", "ubuntu-save")
+UCFDE_PROMPT = re.compile(r"(?i)recovery key|\benter (the |your )?(passphrase|pin|password)\b")
+UCFDE_TPM = re.compile(r'successfully activated encrypted device "(?:[^"]*/)?([0-9a-fA-F-]+)" with TPM')
+UCFDE_NOT_TPM = re.compile(r"(?i)fallback activation|error with keyslot|cannot (unlock|activate)|\benter (the )?(passphrase|pin|recovery key)")
+UCFDE_SAME = [   # (section, its name in the report, what the source's must look like)
+    ("snap-list", "snap list --all (every revision)", r"(?s)\AName +Version +Rev .*\nhello .*\nhello "),
+    ("snap-recovery", "snap recovery", r"\ALabel .*\n\S+ .*\n\S+ "),
+    ("modeenv", "modeenv", r"(?s)(?m:^mode=run$).*(?m:^current_kernels=\S)"),
+    ("mark-data", "ubuntu-data's bko-mark", r"\Auc24-fde data \S+\Z"),
+    ("mark-save", "ubuntu-save's bko-mark", r"\Auc24-fde save \S+\Z"),
+    ("recovery-keys", "snap recovery --show-keys (by its SHA-256)", r"\Arecovery [0-9a-f]{64}\nall [0-9a-f]{64}\Z"),
+    ("secure-boot", "Secure Boot", r"\A1\Z"),
+]
+
+
+def ucfde_record(text):
+    """{section: its lines joined}, or ValueError for a record that isn't whole."""
+    out, cur = {}, None
+    for line in text.replace("\r", "").splitlines():
+        m = re.fullmatch(r"== (\S+)", line)
+        if m:
+            cur = m.group(1)
+            out[cur] = []
+        elif cur:
+            out[cur].append(line)
+    if cur != "end":
+        raise ValueError("it isn't whole (no == end line)")
+    return {k: "\n".join(v).strip("\n") for k, v in out.items()}
+
+
+def ucfde_unlocked(rec):
+    """{volume: its unlock-key} from unlocked.json, or ValueError."""
+    text = rec.get("unlocked.json", "absent")
+    if text == "absent":
+        raise ValueError("snap-bootstrap left no unlocked.json")
+    try:
+        d = json.loads(text)
+        return {v: str((d.get(v) or {}).get("unlock-key") or "none named") for v in UCFDE_VOLUMES}
+    except (ValueError, AttributeError):
+        raise ValueError("unlocked.json can't be read") from None
+
+
+def ucfde_boot(who, rec, serial):
+    """One boot's own evidence (WHO: source or restored): run mode at the first try, nothing
+    asked, the TPM's key.  [(kind, line)]; a source's boot that isn't so is the harness's."""
+    src = who == "source"
+    no, name = ("HARNESS", "uc24-fde: the source") if src else ("FAIL", "cell c: the restored disk")
+    out = []
+    modes = re.findall(r"\] Command line: (.*)", serial.replace("\r", ""))
+    modes = [" ".join(re.findall(r"\bsnapd_recovery_mode=(\S*)", m)) or "none" for m in modes]
+    here = " ".join(re.findall(r"\bsnapd_recovery_mode=(\S*)", rec.get("cmdline", ""))) or "none"
+    if not modes:
+        out.append(("HARNESS", f"{name}'s serial log has no kernel command line: it says nothing of the boot"))
+    elif here != "run" or modes != ["run"]:
+        out.append((no, f"{name} didn't boot straight to run mode: snapd_recovery_mode is {here} in /proc/cmdline, and in the serial log's {len(modes)} kernel boots {', '.join(modes)}"))
+    else:
+        out.append(("PASS", f"{name} booted in run mode, in one kernel boot (snapd_recovery_mode=run), SSH up"))
+    bad = []
+    asked = [x.strip() for x in serial.replace("\r", "").splitlines() if UCFDE_PROMPT.search(x)]
+    if asked:
+        bad.append(f"{len(asked)} lines of its serial log ask for a key: {asked[0][:120]}")
+    journal = rec.get("journal", "").splitlines()
+    data, save = rec.get("luks-data", ""), rec.get("luks-save", "")
+    if not data or not save or data == save:
+        bad.append(f"the two LUKS2 volumes' UUIDs weren't found ({data or 'none'}, {save or 'none'})")
+    tpm = [m.group(1) for m in map(UCFDE_TPM.search, journal) if m]
+    if not tpm:
+        bad.append("its journal has no line that the TPM's key opened a volume")
+    elif tpm != [data]:
+        bad.append(f"its journal says the TPM's key opened {', '.join(tpm)}, not ubuntu-data ({data}) alone")
+    other = [x for x in journal if UCFDE_NOT_TPM.search(x)]
+    if other:
+        bad.append(f"its journal: {other[0][:240]}")
+    try:
+        by = ucfde_unlocked(rec)
+        bad += [f"unlocked.json: {v} was opened by the {k} key, not the run key" for v, k in by.items() if k != "run"]
+    except ValueError as e:
+        bad.append(str(e))
+    if rec.get("degraded.json") != "absent":
+        bad.append("snap-bootstrap left a degraded.json")
+    mounts = dict(x.split(" ", 1) for x in rec.get("mounts", "").splitlines() if " " in x)
+    for m, v in (("data", "ubuntu-data"), ("ubuntu-save", "ubuntu-save")):
+        if not mounts.get(m, "").startswith(f"/dev/mapper/{v}-"):
+            bad.append(f"/run/mnt/{m} is {mounts.get(m) or 'not mounted'}, not {v}'s opened LUKS2 volume")
+    if bad:
+        out.append((no, f"{name} didn't unlock unattended by its TPM: " + "; ".join(bad)))
+    else:
+        out.append(("PASS", f"{name} unlocked unattended: no recovery key or passphrase asked for in its serial log or journal; ubuntu-data ({data}) "
+                    "opened with the TPM's key (journal), ubuntu-save with the run key kept in ubuntu-data (unlocked.json), no degraded.json"))
+    return out
+
+
+def ucfde_evidence(rec):
+    """How a boot opened its volumes, less what each boot has of its own (the time)."""
+    out = [re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(\.\d+)? ", "", x) for x in rec.get("journal", "").splitlines()]
+    try:
+        out += [f"{v}: {k} key" for v, k in ucfde_unlocked(rec).items()]
+    except ValueError as e:
+        out.append(str(e))
+    return "\n".join([*out, "degraded.json " + ("absent" if rec.get("degraded.json") == "absent" else "there")])
+
+
+# Sections compared as lines in any order, each as often as the source has it: snapd lists
+# the revisions of one snap in no fixed order (the guest's build.txt has the same system's
+# pc 178 before 196, and after it).
+UCFDE_ANY_ORDER = ("snap-list",)
+
+
+def ucfde_same(src, dst, key_sha):
+    """Everything of the restored boot's record that must be the source's: [(kind, line)]."""
+    from collections import Counter
+    out = []
+    src, dst = (dict(r, evidence=ucfde_evidence(r)) for r in (src, dst))
+    for k, what, shape in [*UCFDE_SAME, ("evidence", "how its volumes were opened (the journal's lines, unlocked.json's keys)", UCFDE_TPM.pattern)]:
+        a, b = src.get(k, ""), dst.get(k, "")
+        if not re.search(shape, a):
+            out.append(("HARNESS", f"cell c: {what}: the source's record has none to compare with ({a[:80]!r})"))
+        elif a != b and (k not in UCFDE_ANY_ORDER or sorted(a.splitlines()) != sorted(b.splitlines())):
+            x, y = Counter(a.splitlines()), Counter(b.splitlines())
+            d = [f"-{v}" for v in (x - y).elements()] + [f"+{v}" for v in (y - x).elements()] or ["the same lines in another order"]
+            out.append(("FAIL", f"cell c: {what} isn't the source's (- the source's, + the restored disk's): " + " | ".join(v[:160] for v in d[:6])))
+        elif k == "recovery-keys" and a.split()[1] != key_sha:
+            out.append(("HARNESS", f"cell c: {what}: the source's key isn't the one in the guest's key file"))
+        else:
+            out.append(("PASS", f"cell c: {what} is the source's: {len(a.splitlines())} lines" + ("" if a == b else ", in another order (snapd's isn't fixed)")))
+    return out
+
+
+def ucfde_opened(d):
+    """{the name snap-bootstrap opened a volume by: that name with <opened> for its UUID} of
+    an Ubuntu Core dump: boot.snapcore's own record (luks.opened_as) of the one partition
+    of each role.  Only a name of the form snapd makes, ubuntu-ROLE- and a random (version
+    4) UUID, new at every boot: any other is left, and so compared, as it is."""
+    parts = ((d.get("boot") or {}).get("snapcore") or {}).get("partitions") or []
+    out = {}
+    for role in ("data", "save"):
+        names = [(p.get("luks") or {}).get("opened_as") for p in parts if p.get("role") == role]
+        if len(names) == 1 and re.fullmatch(rf"ubuntu-{role}-[0-9a-f]{{8}}-[0-9a-f]{{4}}-4[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}", names[0] or ""):
+            out[names[0]] = f"ubuntu-{role}-<opened>"
+    return out
+
+
+def ucfde_by_role(src, dst):
+    """(SRC, DST, a line that says what was done or None): each dump with the names its own
+    boot opened ubuntu-data and ubuntu-save by (ucfde_opened) called by their role, wherever
+    that very name stands (the mounts, dm_devices' links and dm_uuid).  Nothing else of a
+    field changes and no field is left out: a volume mounted from the other role's name, or
+    from a name the boot didn't open, and another LUKS UUID in a dm_uuid still differ."""
+    maps = [ucfde_opened(d) for d in (src, dst)]
+
+    def walk(v, m):
+        if isinstance(v, dict):
+            return {walk(k, m): walk(x, m) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x, m) for x in v]
+        if isinstance(v, str):
+            for name, role in m.items():
+                v = v.replace(name, role)
+        return v
+    if not any(maps):
+        return src, dst, None
+    said = "; ".join(f"{who} {', '.join(f'{n} as {r}' for n, r in m.items()) or 'none'}" for who, m in zip(("source", "restored"), maps))
+    return walk(src, maps[0]), walk(dst, maps[1]), f"Ubuntu Core's opened volumes compared by role, their names being new at each boot (boot.snapcore's opened_as): {said}"
+
+
+def ucfde_revert(rec):
+    """snap revert hello, offline: [(kind, line)]."""
+    def revs(k):
+        """(the active revision, all of them) of `snap list --all hello`'s table."""
+        rows = [x.split() for x in rec.get(k, "").splitlines() if x.startswith("hello ")]
+        on = [r[2] for r in rows if len(r) > 2 and "disabled" not in r[-1].split(",")]
+        return (on[0] if len(on) == 1 else None), sorted(r[2] for r in rows if len(r) > 2)
+    was, had = revs("before")
+    now, have = revs("after")
+    if rec.get("offline", "?"):
+        return [("HARNESS", f"cell c: snap revert hello: the guest wasn't offline ({rec.get('offline', 'not recorded')[:120]!r})")]
+    bad = []
+    if was is None or len(had) != 2:
+        bad.append(f"hello has revisions {', '.join(had) or 'none'} before it, {was or 'none'} active, not two")
+    done = rec.get("revert", "").splitlines()
+    if not done or done[-1] != "exit 0":
+        bad.append(f"it failed: {' | '.join(done[-3:])[:240] or 'no output'}")
+    if have != had or now is None or now == was:
+        bad.append(f"active after it: {now or 'none'} (before: {was or 'none'}) of {', '.join(have) or 'none'}")
+    current = rec.get("current", "").splitlines()
+    if current[:1] != [str(now)] or f"bko hello revision {now}" not in current[1:]:
+        bad.append(f"/var/snap/hello/current is {' | '.join(current)[:160] or 'unread'}, not revision {now}'s data")
+    if bad:
+        return [("FAIL", "cell c: snap revert hello, offline: " + "; ".join(bad))]
+    ran = rec.get("run", "").splitlines()
+    return [("PASS", f"cell c: snap revert hello works offline: revision {was} to {now}, its data with it (hello then ran: {' | '.join(ran)[:80]})")]
+
+
+def ucfde_gpt(head):
+    """{name: (first byte, bytes)} of the GPT in HEAD, a disk's first MiB (512-byte sectors)."""
+    if head[512:520] != b"EFI PART":
+        raise ValueError("no GPT")
+    lba, n, size = (int.from_bytes(head[512 + o:512 + o + w], "little") for o, w in ((72, 8), (80, 4), (84, 4)))
+    out = {}
+    for i in range(n):
+        e = head[lba * 512 + i * size:lba * 512 + (i + 1) * size]
+        if len(e) == size and e[:16] != bytes(16):
+            first, last = int.from_bytes(e[32:40], "little"), int.from_bytes(e[40:48], "little")
+            out[e[56:128].decode("utf-16-le", "replace").rstrip("\0")] = (first * 512, (last - first + 1) * 512)
+    return out
+
+
+def ucfde_read(disk, start, size, tmp):
+    """SIZE bytes at START of DISK, a qcow2 that is only read (qemu-img convert's source)."""
+    import os
+    import subprocess
+    import tempfile
+    node = {"driver": "raw", "offset": start, "size": size,
+            "file": {"driver": "qcow2", "read-only": True, "file": {"driver": "file", "filename": os.path.abspath(disk)}}}
+    fd, out = tempfile.mkstemp(dir=tmp)   # (0600: a header has the wrapped keys)
+    os.close(fd)
+    try:
+        p = subprocess.run(["qemu-img", "convert", "-O", "raw", "json:" + json.dumps(node), out], capture_output=True, text=True)
+        if p.returncode:
+            raise ValueError(f"qemu-img: {(p.stderr.strip().splitlines() or ['failed'])[-1]}")
+        with open(out, "rb") as f:
+            return f.read()
+    finally:
+        os.unlink(out)
+
+
+def ucfde_headers(dump, share, disk, tmp):
+    """The restored disk's two LUKS2 headers against the files the source's dump kept
+    (SHARE's), themselves held to the dump's SHA-256: [(kind, line)]."""
+    import os
+    kept = {h.get("label"): h for h in (dump.get("storage") or {}).get("luks_headers") or []}
+    if sorted(map(str, kept)) != [v + "-enc" for v in UCFDE_VOLUMES]:
+        return [("HARNESS", f"cell c: the source's dump kept the LUKS2 headers of {', '.join(sorted(map(str, kept))) or 'no volume'}, not of ubuntu-data-enc and ubuntu-save-enc")]
+    bad, good = [], []
+    try:
+        gpt = ucfde_gpt(ucfde_read(disk, 0, 1 << 20, tmp))
+        for v in UCFDE_VOLUMES:
+            h = kept[v + "-enc"]
+            with open(os.path.join(share, os.path.basename(h["file"])), "rb") as f:
+                want = f.read()
+            if not want.startswith(b"LUKS\xba\xbe\x00\x02") or len(want) != h["bytes"] or hashlib.sha256(want).hexdigest() != h["sha256"]:
+                return [("HARNESS", f"cell c: {v}'s kept LUKS2 header file isn't the one the dump recorded ({len(want)} bytes)")]
+            if v not in gpt or gpt[v][1] < len(want):
+                bad.append(f"no partition {v} that holds one")
+                continue
+            got = ucfde_read(disk, gpt[v][0], len(want), tmp)
+            if got == want:
+                good.append(f"{v} {len(want)} bytes, sha256 {h['sha256'][:12]}")
+            else:
+                n = [i for i, (x, y) in enumerate(zip(got, want)) if x != y]
+                bad.append(f"{v}'s differs in {len(n) + abs(len(got) - len(want))} of {len(want)} bytes" + (f", first at {n[0]}" if n else ""))
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return [("HARNESS", f"cell c: the restored disk's LUKS2 headers couldn't be read: {type(e).__name__}: {e}")]
+    if bad:
+        return [("FAIL", "cell c: the restored disk's LUKS2 headers aren't the source's: " + "; ".join(bad))]
+    return [("PASS", "cell c: both LUKS2 headers on the restored disk, read before its first boot, are the source's byte for byte: " + "; ".join(good))]
+
+
+def ucfde_vars(before, after):
+    """What the source's boot changed of the variables PCR 7 measures (virt-fw-vars' JSON)."""
+    def of(d):
+        return {v["name"]: (v.get("guid"), v.get("attr"), v.get("data")) for v in d["variables"]}
+    a, b = of(before), of(after)
+    names = ("PK", "KEK", "db", "dbx", "SbatLevel", "SecureBootEnable")
+    diff = [n for n in names if a.get(n) != b.get(n)]
+    lost = [n for n in names if n not in a and n not in b]
+    return (f"{', '.join(n for n in names if n not in diff and n not in lost) or 'none'} as in the guest's store" +
+            (f"; CHANGED: {', '.join(diff)}" if diff else "") + (f"; in neither: {', '.join(lost)}" if lost else ""))
+
+
+def judge_ucfde(args):
+    """judge.py ucfde-boot source|restored STATE.txt SERIAL.log | ucfde-same SRC-STATE.txt
+    DST-STATE.txt KEY-SHA256 | ucfde-revert REVERT.txt | ucfde-headers SRC.json SHARE
+    DISK.qcow2 TMPDIR | ucfde-vars BEFORE.json AFTER.json."""
+    def read(p):
+        with open(p, errors="replace") as f:
+            return f.read()
+
+    def record(p):
+        try:
+            return ucfde_record(read(p))
+        except (OSError, ValueError) as e:
+            print(f"HARNESS uc24-fde: the record {p.rsplit('/', 1)[-1]}: {e}")
+            sys.exit(1)
+    what = args[0]
+    if what == "ucfde-vars":
+        print(ucfde_vars(load_json(args[1]), load_json(args[2])))
+        sys.exit(0)
+    if what == "ucfde-boot":
+        out = ucfde_boot(args[1], record(args[2]), read(args[3]))
+    elif what == "ucfde-same":
+        out = ucfde_same(record(args[1]), record(args[2]), args[3])
+    elif what == "ucfde-revert":
+        out = ucfde_revert(record(args[1]))
+    elif what == "ucfde-headers":
+        out = ucfde_headers(load_json(args[1]), *args[2:5])
+    else:
+        sys.exit(f"judge.py: no such form {what}")
+    for kind, line in out:
+        print(kind, line)
+    sys.exit(0 if all(kind == "PASS" for kind, _ in out) else 1)
+
+
+# t2-only-end
 def main():
     if sys.argv[1] == "parrot":
         judge_parrot(*sys.argv[2:4])
@@ -5778,6 +6095,10 @@ def main():
         judge_gnomeos(sys.argv[1:])
     if sys.argv[1].startswith("steamos-"):
         judge_steamos(sys.argv[1:])
+# t2-only: uc24-fde
+    if sys.argv[1].startswith("ucfde-"):
+        judge_ucfde(sys.argv[1:])
+# t2-only-end
     if sys.argv[1] == "rawparts":
         judge_rawparts(*sys.argv[2:4])
     if sys.argv[1] == "fs":
@@ -5844,6 +6165,12 @@ def main():
     nl = cmdline_newline(src, dst)
     if nl:
         print(nl)
+# t2-only: uc24-fde
+    # (Before the names are used below: dm-N's numbering, the sorted lists.)
+    src, dst, by_role = ucfde_by_role(src, dst)
+    if by_role:
+        print(by_role)
+# t2-only-end
     # The same device-mapper devices numbered in another order: by name.
     ns, nd = dm_names(src), dm_names(dst)
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):

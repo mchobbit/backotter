@@ -682,7 +682,7 @@ stock systems have next to none of most kinds.
 
 | System | Listed and planted | Not compared, and why |
 |---|---|---|
-| FreeBSD, HardenedBSD, GhostBSD | `acl` (getfacl, of what `find -acl` names), `user` and `system` (extended attributes of both namespaces) | `acl` on a UFS root: none of the guests has ACLs on (`tunefs -a`, `-N`), and setfacl is refused there.  bko-holt doesn't record those two flags, so a UFS that had them would come back without (the ignored test `r2errors-1` in holt/src/other/geli.rs) |
+| FreeBSD, HardenedBSD, GhostBSD | `acl` (getfacl, of what `find -acl` names), `user` and `system` (extended attributes of both namespaces) | `acl` on a UFS root: none of the guests has ACLs on (`tunefs -a`, `-N`), and setfacl is refused there.  bko-holt records those two flags and turns them on again (`r2errors-1`, fixed on fix/ufs-tunefs); no Test2 guest tests it.  Two private copies of freebsd15-ufs did by hand (run acl1a, 2026-12-27, PASS), with a planting line for POSIX.1e ACLs, `setfacl -m u:1:rw`, that this script lacks |
 | AlpineBSD | `user` and `system`, planted by the backup's rescuer (it has no tools of its own) | ACLs: its FFSv2ea root is mounted without them |
 | NetBSD | | its root is FFSv2, which has neither ("Operation not supported"; FFSv2ea has) |
 | OpenBSD, DragonFly | | their base systems have no tool that lists or sets ACLs or extended attributes (openbsd8, dragonfly6) |
@@ -1364,6 +1364,62 @@ A new rescuer's SHA-256 is in Test2's holt keys (`rescuer/rescuer.qcow2`,
 holt cell is re-keyed and runs again; BackShot2's saved rescuer states key on
 the image (its stat and `.sha256`), so each host saves a new one at its next
 case (`ROOT/rescuer-state/`; the old states are left unused).
+
+## Ubuntu Core with full-disk encryption: uc24-fde, cell c
+
+`uc24-fde` is Ubuntu Core 24 with `ubuntu-save` and `ubuntu-data` in LUKS2,
+their keys sealed to its TPM (docs/design/ubuntu-core.md).  **First run:
+`uc24fde1` on Chopin, 2026-12-27.**  The restore and the unattended boot
+passed.  Two comparisons failed falsely and are fixed since; the rerun
+`uc24fde2`, the same day, is a full PASS.  A run is that page's cell c, the same machine:
+back up, restore onto a blank disk, and boot that disk on copies of the
+source's TPM state and variable store.  Cells d, e and f (a new machine, a
+refresh, revoked keys) aren't built.  It is run by hand only: no Test2 cell
+has the guest, and a run writes no ledger row.
+
+**What it needs.**  A host with `swtpm` and all of the guest's
+`~/backotter-work/vms/uc24-fde`: the disk, `tpm/`, `uefi-vars.fd` and
+`recovery-key`, which a copied guest may lack.  Where only the key is
+missing, give its file with `HT_GUEST_KEY=FILE HT_NO_T2_ROW=1`.  Without any
+of these the run refuses to start (exit 2).  It takes a plain run only: no
+`HT_VARIANT`, `HT_REFORMAT` or `HT_SOURCE_PREP`.  There is no
+`ram-sizes.tsv` row yet; reserve 6 GiB of RAM disk and 5 GiB of memory
+(`uc24` peaked at 3.90 GiB, without LUKS).
+
+**How it differs from other guests.**
+
+- vm-run-options names neither the TPM nor the store, so ht1.sh takes the
+  guest's `tpm/` and `uefi-vars.fd`, and writes only to copies.  The
+  restored boot gets `R/source.tpm` and `R/source-vars.fd` as the source's
+  boot left them.  A `note:` line says what that boot changed.
+- Nothing is typed at a console.  The recovery key is for vm-mount and load
+  only; load gets it as the 16-byte file `bko-holt recovery-key-file` makes.
+  Records keep the key as a SHA-256 only.
+- `bko-holt dump` runs with its defaults.  It keeps the LUKS2 headers on
+  Ubuntu Core unasked, and ht1.sh copies them beside the layout.
+
+**What must hold**, each a PASS or FAIL line (`logs/ucfde-*.txt`):
+
+1. The restored disk boots to run mode in one kernel boot, with SSH up.
+2. Nothing asks for a key, and the TPM opened the disk.  The prompt shows on
+   tty1, not on the serial log, so the serial log alone proves little.  The
+   proof is the journal's `successfully activated encrypted device ... with
+   TPM` for ubuntu-data, and `unlocked.json`, which must name the `run` key
+   for both volumes.  (ubuntu-save has no TPM line on any boot: its key is
+   kept in ubuntu-data.)  Evidence that is missing is a FAIL.  The source's
+   boot is held to the same, where a failure is the harness's.
+3. `snap list --all` (its lines in any order: snapd's isn't fixed), `snap recovery`, `modeenv`, both `bko-mark` files, the
+   recovery keys, Secure Boot and the evidence of 2 are the source's.
+4. `snap revert hello` works with no route out of the guest.  It comes last.
+5. Both LUKS2 headers, read off the restored disk before its first boot, are
+   the kept files byte for byte.
+
+The dumps are compared as every guest's are, but for one thing.
+snap-bootstrap opens the two volumes by a new random name at each boot
+(`ubuntu-data-UUID`, `ubuntu-save-UUID`).  judge.py takes each dump's own
+two names from its `boot.snapcore` record, calls them by role, and says so
+in `logs/judge.txt`.  Nothing else is left out: a volume mounted from the
+other role's name, or from a name the boot didn't open, still differs.
 
 ## The fitting variants
 

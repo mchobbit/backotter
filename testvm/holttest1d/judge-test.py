@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -8865,6 +8866,415 @@ class LuksFormatId(unittest.TestCase):
         self.assertRegex(out, r'DIFF storage\.md_arrays\.\d+\.content\.format_id: "1{16}" -> "2{16}"')
         rc, out = self.judge(*self.pair("1" * 16, "1" * 16, kept=True))
         self.assertEqual(rc, 0, out)
+
+
+class Ucfde(unittest.TestCase):
+    """uc24-fde's cell c (docs/design/ubuntu-core.md): judge.py's ucfde-* forms, and ht1.sh's
+    `# t2-only: uc24-fde` blocks round them."""
+
+    DATA, SAVE = "b93c93b3-cf55-40e1-9972-c5b49656a810", "0c5d7a54-93e1-4d0c-8a55-1d5a2f2b7c11"
+    KEYSHA = "5e" * 32
+    TPM = f'2026/11/14 12:50:23.074441 secboot_sb.go:394: successfully activated encrypted device "/dev/disk/by-uuid/{DATA}" with TPM'
+    LIST = ("Name          Version          Rev    Tracking       Publisher    Notes\n"
+            "core24        20261022         2307   latest/stable  canonical**  base\n"
+            "hello         2.10             42     latest/beta    canonical**  disabled\n"
+            "hello         2.10.1           29     latest/beta    canonical**  -\n"
+            "snapd         2.78             28332  latest/stable  canonical**  snapd")
+    SECTIONS = {
+        "cmdline": "snapd_recovery_mode=run console=ttyS0,115200n8 console=tty1 panic=-1",
+        "secure-boot": "1", "luks-data": DATA, "luks-save": SAVE,
+        "mounts": "data /dev/mapper/ubuntu-data-d9aafd94-300b-47a3-80d6-3bd7728b19e3\nubuntu-save /dev/mapper/ubuntu-save-b9be1756-7627-43fb-8b11-565b6e6eb1a4",
+        "journal": TPM,
+        "unlocked.json": '{"ubuntu-data":{"unlock-state":"unlocked","unlock-key":"run"},"ubuntu-boot":{},"ubuntu-save":{"unlock-state":"unlocked","unlock-key":"run"}}\n',
+        "degraded.json": "absent", "snap-list": LIST,
+        "snap-recovery": "Label         Brand        Model                 Notes\n20240603      canonical**  ubuntu-core-24-amd64  current,default-recovery\nbko-20261114  canonical**  ubuntu-core-24-amd64  -",
+        "modeenv": "mode=run\ncurrent_recovery_systems=20240603,bko-20261114\ncurrent_kernels=pc-kernel_3908.snap",
+        "mark-data": "uc24-fde data 2026-11-14T12:49:52Z", "mark-save": "uc24-fde save 2026-11-14T12:49:52Z",
+        "recovery-keys": f"recovery {KEYSHA}\nall {'6f' * 32}"}
+    SERIAL = ("BdsDxe: starting Boot0007\r\n[    0.000000] Command line: snapd_recovery_mode=run console=ttyS0,115200n8 console=tty1 panic=-1\r\n"
+              "[    0.011476] Kernel command line: snapd_recovery_mode=run console=ttyS0,115200n8\r\n"
+              "[    1.8] systemd[1]: Started systemd-ask-password-console.path - Dispatch Password Requests to Console Directory Watch.\r\nPress enter to configure.\r\n")
+
+    def run_form(self, form, *files, args=()):
+        """FORM over FILES' texts, then ARGS: (exit status, its lines)."""
+        with tempfile.TemporaryDirectory() as t:
+            ps = []
+            for i, text in enumerate(files):
+                ps.append(os.path.join(t, f"f{i}"))
+                with open(ps[-1], "w", newline="") as f:
+                    f.write(text)
+            head = ["source"] if form == "ucfde-boot-source" else ["restored"] if form == "ucfde-boot" else []
+            r = subprocess.run([sys.executable, "-I", JUDGE, form.replace("-source", ""), *head, *ps, *args], capture_output=True, text=True)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout.splitlines()
+
+    def rec(self, end=True, **over):
+        s = dict(self.SECTIONS, **{k.replace("_", "-"): v for k, v in over.items()})
+        s = {k.replace("-json", ".json"): v for k, v in s.items()}
+        return "".join(f"== {k}\n{v}\n" for k, v in s.items() if v is not None) + ("== end\n" if end else "")
+
+    def test_an_unattended_boot(self):
+        rc, out = self.run_form("ucfde-boot", self.rec(), self.SERIAL)
+        self.assertEqual((rc, len(out)), (0, 2), out)
+        self.assertRegex(out[0], r"^PASS cell c: the restored disk booted in run mode, in one kernel boot")
+        self.assertRegex(out[1], rf"^PASS cell c: the restored disk unlocked unattended: .*ubuntu-data \({self.DATA}\) opened with the TPM's key")
+        rc, out = self.run_form("ucfde-boot-source", self.rec(), self.SERIAL)
+        self.assertEqual((rc, [x[:26] for x in out]), (0, ["PASS uc24-fde: the source "] * 2), out)
+
+    def test_not_run_mode(self):
+        recover = self.SECTIONS["cmdline"].replace("=run", "=recover")
+        rc, out = self.run_form("ucfde-boot", self.rec(cmdline=recover), self.SERIAL.replace("mode=run", "mode=recover"))
+        self.assertEqual(rc, 1)
+        self.assertRegex(out[0], "^FAIL cell c: the restored disk didn't boot straight to run mode: snapd_recovery_mode is recover")
+        # Run mode at the second try only (a first boot that couldn't unlock).
+        rc, out = self.run_form("ucfde-boot", self.rec(), self.SERIAL * 2)
+        self.assertRegex(out[0], "^FAIL .* 2 kernel boots run, run$")
+        # A serial log that says nothing is no evidence.
+        rc, out = self.run_form("ucfde-boot", self.rec(), "")
+        self.assertEqual((rc, out[0].split()[0]), (1, "HARNESS"), out)
+
+    def test_a_key_asked_for_or_no_evidence_fails(self):
+        fallback = self.TPM.replace("with TPM", "using a fallback activation method")
+        cases = {
+            "ask for a key: Please enter the recovery key": ({}, self.SERIAL + "Please enter the recovery key for disk /dev/disk/by-partuuid/x: \r\n"),
+            "ask for a key: \\W*Please enter passphrase": ({}, self.SERIAL + "\U0001f510 Please enter passphrase for disk x:\r\n"),
+            "no line that the TPM's key opened": ({"journal": ""}, self.SERIAL),
+            "its journal: .*fallback activation": ({"journal": fallback}, self.SERIAL),
+            "its journal: .*Error with keyslot": ({"journal": 'Error with keyslot "external:legacy"\n' + self.TPM}, self.SERIAL),
+            "its journal: Enter recovery key for": ({"journal": "Enter recovery key for QEMU (ubuntu-data-enc) (/dev/vda5):\n" + self.TPM}, self.SERIAL),
+            "not ubuntu-data": ({"journal": self.TPM.replace(self.DATA, self.SAVE)}, self.SERIAL),
+            "left no unlocked.json": ({"unlocked_json": "absent"}, self.SERIAL),
+            "unlocked.json can't be read": ({"unlocked_json": "{"}, self.SERIAL),
+            "ubuntu-save was opened by the recovery key": ({"unlocked_json": '{"ubuntu-data":{"unlock-key":"run"},"ubuntu-save":{"unlock-key":"recovery"}}'}, self.SERIAL),
+            "ubuntu-save was opened by the none named key": ({"unlocked_json": '{"ubuntu-data":{"unlock-key":"run"},"ubuntu-save":{}}'}, self.SERIAL),
+            "left a degraded.json": ({"degraded_json": "{}"}, self.SERIAL),
+            "/run/mnt/ubuntu-save is /dev/vda4": ({"mounts": "data /dev/mapper/ubuntu-data-x\nubuntu-save /dev/vda4"}, self.SERIAL),
+            "UUIDs weren't found": ({"luks_save": ""}, self.SERIAL),
+        }
+        for want, (over, serial) in cases.items():
+            with self.subTest(want):
+                rc, out = self.run_form("ucfde-boot", self.rec(**over), serial)
+                self.assertEqual((rc, len(out), out[0][:5]), (1, 2, "PASS "), out)
+                self.assertRegex(out[1], "^FAIL cell c: the restored disk didn't unlock unattended by its TPM: .*" + want)
+                self.assertRegex(self.run_form("ucfde-boot-source", self.rec(**over), serial)[1][1], "^HARNESS uc24-fde: the source")
+
+    def test_a_record_cut_short(self):
+        for form, files in (("ucfde-boot", (self.rec(end=False), self.SERIAL)), ("ucfde-same", ("", self.rec())), ("ucfde-revert", ("",))):
+            rc, out = self.run_form(form, *files, args=[self.KEYSHA] if form == "ucfde-same" else ())
+            self.assertEqual((rc, len(out)), (1, 1), out)
+            self.assertRegex(out[0], r"^HARNESS uc24-fde: the record f0: it isn't whole")
+
+    def test_the_same_as_the_source(self):
+        # (The time in the journal and the mapper names are each boot's own.)
+        dst = self.rec(journal=self.TPM.replace("12:50:23.074441", "13:01:02.1"), mounts="data /dev/mapper/ubuntu-data-x\nubuntu-save /dev/mapper/ubuntu-save-y")
+        rc, out = self.run_form("ucfde-same", self.rec(), dst, args=[self.KEYSHA])
+        self.assertEqual((rc, len(out)), (0, 8), out)
+        self.assertTrue(all(x.startswith("PASS cell c: ") for x in out), out)
+        self.assertNotIn(self.KEYSHA, "\n".join(out))
+
+    def test_each_difference_fails(self):
+        s = self.SECTIONS
+        for k, v, want in (("snap_list", s["snap-list"].replace(" 42 ", " 41 "), "snap list --all"),
+                           ("snap_recovery", s["snap-recovery"].rsplit("\n", 1)[0], "snap recovery"),
+                           ("modeenv", s["modeenv"].replace("3908", "1803"), "modeenv"),
+                           ("mark_data", "uc24-fde data 2026-11-15T12:49:52Z", "ubuntu-data's bko-mark"),
+                           ("mark_save", "cat: /run/mnt/ubuntu-save/bko-mark: No such file or directory", "ubuntu-save's bko-mark"),
+                           ("recovery_keys", f"recovery {'7a' * 32}\nall {'6f' * 32}", "snap recovery --show-keys"),
+                           ("recovery_keys", "no recovery key in its output", "snap recovery --show-keys"),
+                           ("secure_boot", "0", "Secure Boot"),
+                           ("unlocked_json", "absent", "how its volumes were opened")):
+            with self.subTest(k):
+                rc, out = self.run_form("ucfde-same", self.rec(), self.rec(**{k: v}), args=[self.KEYSHA])
+                bad = [x for x in out if not x.startswith("PASS ")]
+                self.assertEqual((rc, len(bad)), (1, 1), out)
+                self.assertTrue(bad[0].startswith(f"FAIL cell c: {want}"), bad)
+                # Missing on both sides, it was compared with nothing.
+                if k not in ("snap_list", "modeenv", "mark_data") and v != f"recovery {'7a' * 32}\nall {'6f' * 32}":
+                    rc, out = self.run_form("ucfde-same", self.rec(**{k: ""}), self.rec(**{k: ""}), args=[self.KEYSHA])
+                    self.assertEqual((rc, [x.split()[0] for x in out if not x.startswith("PASS ")]), (1, [] if k == "unlocked_json" else ["HARNESS"]) if k != "unlocked_json" else (rc, []), out)
+        # Both have the same key, but not the guest's key file's.
+        rc, out = self.run_form("ucfde-same", self.rec(), self.rec(), args=["00" * 32])
+        self.assertRegex("\n".join(out), "(?m)^HARNESS cell c: snap recovery --show-keys .*isn't the one in the guest's key file$")
+
+    def test_the_snaps_in_another_order(self):
+        """snapd's order of a snap's revisions isn't fixed; every line, and how often, is held."""
+        lines = self.LIST.splitlines()
+        moved = "\n".join([lines[0], lines[1], lines[3], lines[2], *lines[4:]])
+        rc, out = self.run_form("ucfde-same", self.rec(), self.rec(snap_list=moved), args=[self.KEYSHA])
+        self.assertEqual((rc, len(out)), (0, 8), out)
+        self.assertRegex(out[0], r"^PASS cell c: snap list --all .* is the source's: 5 lines, in another order")
+        for what, text, want in (("missing", "\n".join([lines[0], lines[1], lines[3], *lines[4:]]), "-hello         2.10  .*disabled"),
+                                 ("extra", moved + "\nzz            1                1      latest/stable  x             -", r"\+zz "),
+                                 ("twice", moved + "\n" + lines[4], r"\+snapd "),
+                                 ("one for another", "\n".join([lines[0], lines[1], lines[3], lines[3], lines[4]]), r"-hello         2\.10  .* \| \+hello         2\.10\.1"),
+                                 ("Notes", "\n".join([lines[0], lines[1], lines[3] + ",disabled", lines[2].replace("disabled", "-"), lines[4]]), r"\+hello .*-,disabled")):
+            with self.subTest(what):
+                rc, out = self.run_form("ucfde-same", self.rec(), self.rec(snap_list=text), args=[self.KEYSHA])
+                self.assertEqual((rc, [x[:4] for x in out].count("FAIL")), (1, 1), out)
+                self.assertRegex(out[0], "^FAIL cell c: snap list --all .*" + want)
+        # Every other section is held in its order.
+        m = self.SECTIONS["modeenv"].splitlines()
+        rc, out = self.run_form("ucfde-same", self.rec(), self.rec(modeenv="\n".join([m[0], m[2], m[1]])), args=[self.KEYSHA])
+        self.assertRegex("\n".join(out), "(?m)^FAIL cell c: modeenv .*the same lines in another order$")
+
+    # --- the dumps' comparison: the opened volumes by role ---
+    ODATA, OSAVE = "ubuntu-data-bc000000-0000-4000-8000-000000000002", "ubuntu-save-bc000000-0000-4000-8000-000000000001"
+    NDATA, NSAVE = "ubuntu-data-2d28575f-0526-4a35-beb4-c91c7fc899ce", "ubuntu-save-a15f8564-8661-49b0-bc9d-076f2e047a44"
+
+    def dumps(self, change=lambda d: None, guest="uc24-fde"):
+        """The corpus's GUEST against itself with the next boot's names, then CHANGE of that: (exit status, output)."""
+        with open(os.path.join(HERE, "../../holt/tests/corpus", guest, "src.json")) as f:
+            text = f.read()
+        dst = json.loads(text.replace(self.ODATA, self.NDATA).replace(self.OSAVE, self.NSAVE))
+        change(dst)
+        with tempfile.TemporaryDirectory() as t:
+            for n, x in (("src.json", text), ("dst.json", json.dumps(dst))):
+                with open(os.path.join(t, n), "w") as f:
+                    f.write(x)
+            r = subprocess.run([sys.executable, "-I", JUDGE, os.path.join(t, "src.json"), os.path.join(t, "dst.json")], capture_output=True, text=True)
+        self.assertEqual(r.stderr, "")
+        return r.returncode, r.stdout
+
+    def test_the_dumps_with_another_boot_s_names(self):
+        rc, out = self.dumps()
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, "(?m)^Ubuntu Core's opened volumes compared by role.*: "
+                         f"source {self.ODATA} as ubuntu-data-<opened>, {self.OSAVE} as ubuntu-save-<opened>; "
+                         f"restored {self.NDATA} as ubuntu-data-<opened>, {self.NSAVE} as ubuntu-save-<opened>$")
+        self.assertRegex(out, r"(?m)^0 differences, ")
+        # The unencrypted guest opens none: nothing is said or done.
+        rc, out = self.dumps(guest="uc24")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Ubuntu Core's opened volumes", out)
+
+    def test_the_names_hide_no_real_difference(self):
+        def swap(d):   # (every record of the two names swapped, but not the LUKS UUIDs, labels or devices)
+            x = json.loads(json.dumps(d).replace(self.NDATA, "@").replace(self.NSAVE, self.NDATA).replace("@", self.NSAVE))
+            d.clear()
+            d.update(x)
+
+        def swap_opened(d):
+            p = {p["role"]: p["luks"] for p in d["boot"]["snapcore"]["partitions"] if p["luks"]}
+            p["data"]["opened_as"], p["save"]["opened_as"] = p["save"]["opened_as"], p["data"]["opened_as"]
+
+        def mount(target, source):
+            def f(d):
+                m = [m for m in d["storage"]["mounts"] if m["target"] == target]
+                self.assertEqual(len(m), 1)
+                m[0]["source"] = source
+            return f
+
+        def luks_uuid(d):
+            dm = next(x["dm"] for x in d["storage"]["dm_devices"] if x["dm"]["dm_name"] == self.NDATA)
+            dm["dm_uuid"] = "CRYPT-LUKS2-" + "f" * 32 + "-" + self.NDATA
+
+        def opened(name):
+            def f(d):
+                next(p for p in d["boot"]["snapcore"]["partitions"] if p["role"] == "data")["luks"]["opened_as"] = name
+            return f
+        stray = "ubuntu-data-11111111-2222-4333-8444-555555555555"
+        for what, change, want in (
+                ("roles swapped everywhere", swap, r"boot\.snapcore\.partitions\.\d\.luks\.opened_as: "),
+                ("roles swapped in opened_as", swap_opened, r"storage\.dm_devices\.\d\.dm\.dm_name: "),
+                ("data's mount from save's name", mount("/run/mnt/data", "/dev/mapper/" + self.NSAVE), r'storage\.mounts\.\d+\.source: "/dev/mapper/ubuntu-data-<opened>" -> "/dev/mapper/ubuntu-save-<opened>"'),
+                ("one stray mount source", mount("/run/mnt/data", "/dev/mapper/" + stray), r"storage\.mounts\.\d+\.source: .*" + stray),
+                ("the source's own name on the restored disk", mount("/run/mnt/data", "/dev/mapper/" + self.ODATA), r"storage\.mounts\.\d+\.source: .*" + self.ODATA),
+                ("a LUKS UUID in dm_uuid", luks_uuid, r"storage\.dm_devices\.\d\.dm\.dm_uuid: .*-f{32}-ubuntu-data-<opened>"),
+                ("opened_as another name than the mapper's", opened(stray), r"storage\.dm_devices\.\d\.dm\.dm_name: "),
+                ("opened_as no name of snapd's", opened("cryptdata"), r"boot\.snapcore\.partitions\.\d\.luks\.opened_as: .*cryptdata"),
+                ("opened_as gone", opened(None), r"boot\.snapcore\.partitions\.\d\.luks\.opened_as: .* -> null")):
+            with self.subTest(what):
+                rc, out = self.dumps(change)
+                self.assertEqual(rc, 1, out)
+                self.assertRegex(out, "(?m)^DIFF " + want)
+        # One stray source is one difference: the other fields are still the source's.
+        self.assertRegex(self.dumps(mount("/run/mnt/data", "/dev/mapper/" + stray))[1], "(?m)^1 differences, ")
+
+    def test_dm_devices_numbered_the_other_way(self):
+        """dm-0 and dm-1 the other way round is the same machine still (dm_by_name, as for
+        every guest), and no way to hide a volume opened from the other's container."""
+        def renumber(d):
+            x = json.loads(json.dumps(d).replace("dm-0", "@").replace("dm-1", "dm-0").replace("@", "dm-1"))
+            x["storage"]["dm_devices"].sort(key=lambda v: v["name"])
+            d.clear()
+            d.update(x)
+        rc, out = self.dumps(renumber)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("device-mapper devices compared by name", out)
+
+        def crossed(d):
+            renumber(d)
+            u = [x["dm"] for x in d["storage"]["dm_devices"]]
+            u[0]["dm_uuid"], u[1]["dm_uuid"] = u[1]["dm_uuid"], u[0]["dm_uuid"]
+        rc, out = self.dumps(crossed)
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r"(?m)^DIFF storage\.dm_devices\.\d\.dm\.dm_uuid: ")
+
+    REVERT = ("== before\nName   Version  Rev  Tracking     Publisher    Notes\nhello  2.10     42   latest/beta  canonical**  disabled\nhello  2.10.1   29   latest/beta  canonical**  -\n"
+              "== offline\n== revert\nhello reverted to 2.10\nexit 0\n"
+              "== after\nName   Version  Rev  Tracking     Publisher    Notes\nhello  2.10     42   latest/beta  canonical**  -\nhello  2.10.1   29   latest/beta  canonical**  disabled\n"
+              "== current\n42\nbko hello revision 42\n== run\nHello, world!\nexit 0\n== end\n")
+
+    def test_revert(self):
+        rc, out = self.run_form("ucfde-revert", self.REVERT)
+        self.assertEqual((rc, len(out)), (0, 1), out)
+        self.assertRegex(out[0], "^PASS cell c: snap revert hello works offline: revision 29 to 42")
+        before, after = re.findall(r"== (?:before|after)\n(.*?)(?===)", self.REVERT, re.S)
+        for a, b, kind, want in (("== offline\n", "== offline\na route to 1.1.1.1\n", "HARNESS", "wasn't offline"),
+                                 ("hello reverted to 2.10\nexit 0", "error: cannot revert\nexit 1", "FAIL", "it failed: error: cannot revert"),
+                                 (after, before, "FAIL", r"active after it: 29 \(before: 29\)"),
+                                 ("== current\n42", "== current\n29", "FAIL", "/var/snap/hello/current is 29"),
+                                 ("\nbko hello revision 42", "\ncat: No such file", "FAIL", "not revision 42's data")):
+            with self.subTest(want):
+                rc, out = self.run_form("ucfde-revert", self.REVERT.replace(a, b))
+                self.assertEqual((rc, len(out)), (1, 1), out)
+                self.assertRegex(out[0], f"^{kind} .*{want}")
+
+    @unittest.skipUnless(shutil.which("qemu-img"), "no qemu-img")
+    def test_headers(self):
+        import struct
+        import uuid
+        size, parts = 65536, (("ubuntu-seed", 2048, 4095), ("ubuntu-save", 4096, 6143), ("ubuntu-data", 6144, 8191))
+        with tempfile.TemporaryDirectory() as t:
+            share = os.path.join(t, "share")
+            os.mkdir(share)
+            raw = bytearray(5 * MIB)
+            raw[512:1024] = (b"EFI PART" + bytes(64) + struct.pack("<QII", 2, 128, 128)).ljust(512, b"\0")
+            hdrs = []
+            for i, (name, first, last) in enumerate(parts):
+                raw[1024 + i * 128:1152 + i * 128] = uuid.uuid4().bytes + uuid.uuid4().bytes + struct.pack("<QQQ", first, last, 0) + name.encode("utf-16-le").ljust(72, b"\0")
+                if name != "ubuntu-seed":
+                    h = (b"LUKS\xba\xbe\x00\x02" + name.encode()).ljust(size, b"\x5a")
+                    raw[first * 512:first * 512 + size] = h
+                    with open(os.path.join(share, f"luks2-header-{name}.img"), "wb") as f:
+                        f.write(h)
+                    hdrs.append({"label": name + "-enc", "file": f"luks2-header-{name}.img", "bytes": size, "sha256": hashlib.sha256(h).hexdigest()})
+
+            def judge(data=raw, dump=hdrs):
+                with open(os.path.join(t, "raw"), "wb") as f:
+                    f.write(data)
+                with open(os.path.join(t, "src.json"), "w") as f:
+                    json.dump({"storage": {"luks_headers": dump}}, f)
+                subprocess.run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2", os.path.join(t, "raw"), os.path.join(t, "d.qcow2")], check=True)
+                r = subprocess.run([sys.executable, "-I", JUDGE, "ucfde-headers", os.path.join(t, "src.json"), share, os.path.join(t, "d.qcow2"), t], capture_output=True, text=True)
+                self.assertEqual(r.stderr, "")
+                self.assertEqual(sorted(os.listdir(t)), ["d.qcow2", "raw", "share", "src.json"])   # (no header left behind)
+                return r.returncode, r.stdout
+            rc, out = judge()
+            self.assertEqual(rc, 0, out)
+            self.assertRegex(out, "^PASS cell c: both LUKS2 headers on the restored disk, read before its first boot, are the source's byte for byte: ubuntu-data 65536 bytes")
+            one = bytearray(raw)
+            one[4096 * 512 + 40000] ^= 1
+            self.assertEqual(judge(one), (1, "FAIL cell c: the restored disk's LUKS2 headers aren't the source's: ubuntu-save's differs in 1 of 65536 bytes, first at 40000\n"))
+            self.assertRegex(judge(bytes(5 * MIB))[1], "^HARNESS .*no GPT$")
+            self.assertRegex(judge(dump=hdrs[:1])[1], "^HARNESS .*kept the LUKS2 headers of ubuntu-save-enc, not of")
+            self.assertRegex(judge(dump=[dict(hdrs[0], sha256="0" * 64), hdrs[1]])[1], "^HARNESS .*ubuntu-save's kept LUKS2 header file isn't the one the dump recorded")
+
+    def test_vars(self):
+        def store(**over):
+            return json.dumps({"version": 2, "variables": [{"name": n, "guid": "g", "attr": 7, "data": over.get(n, "00")}
+                                                          for n in ("PK", "KEK", "db", "dbx", "SbatLevel", "SecureBootEnable", "MTC")]})
+        self.assertEqual(self.run_form("ucfde-vars", store(), store(MTC="01")), (0, ["PK, KEK, db, dbx, SbatLevel, SecureBootEnable as in the guest's store"]))
+        self.assertEqual(self.run_form("ucfde-vars", store(), store(dbx="01")), (0, ["PK, KEK, db, SbatLevel, SecureBootEnable as in the guest's store; CHANGED: dbx"]))
+
+    # --- ht1.sh's side ---
+    @staticmethod
+    def ht1():
+        with open(os.path.join(HERE, "ht1.sh")) as f:
+            return f.read()
+
+    def bash(self, script, **env):
+        return subprocess.run(["bash", "-c", "set -uo pipefail\n" + script], capture_output=True, text=True, env={"PATH": os.environ["PATH"], **env})
+
+    def test_every_block_is_this_guest_s(self):
+        """Each block of ht1.sh's does nothing without UCFDE, which only uc24-fde sets, and no
+        line outside the blocks has any of it."""
+        t = self.ht1()
+        blocks = re.findall(r"^# t2-only: uc24-fde\n(.*?)^# t2-only-end\n", t, re.M | re.S)
+        self.assertGreater(len(blocks), 10)
+        self.assertNotIn("ucfde", re.sub(r"^# t2-only: uc24-fde\n.*?^# t2-only-end\n", "", t, flags=re.M | re.S).lower())
+        for b in blocks:
+            code = [x for x in b.splitlines() if not x.lstrip().startswith("#")]
+            if code[0].startswith("    "):   # (inside a phase)
+                self.assertEqual([x for x in code if not x.startswith("    [[ -z ${UCFDE:-} ]] || ")], [], b)
+
+    def test_its_tpm_store_and_refusals(self):
+        t = self.ht1()
+        blocks = re.findall(r"^# t2-only: uc24-fde\n(.*?)^# t2-only-end\n", t, re.M | re.S)
+        first = next(b for b in blocks if '\nUCFDE=""\n' in b)
+        key = next(b for b in blocks if 'ckey=""' in b)
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "tpm"))
+            digits = "-".join(["01234"] * 8)
+            good = {"tpm/tpm2-00.permall": "x", "uefi-vars.fd": "v", "recovery-key": digits}
+
+            def go(files, guest="uc24-fde", **env):
+                for n in good:
+                    p = os.path.join(d, n)
+                    if os.path.exists(p):
+                        os.unlink(p)
+                for n, x in files.items():
+                    with open(os.path.join(d, n), "w") as f:
+                        f.write(x)
+                return self.bash(f"""G={guest} GD={d} GTPM= GVFROM= VARIANT=${{V:-}} RF_VARIANT= JSON_RUN= RESCUE= ROLOG=
+swtpm() {{ :; }}
+{first}
+gpass=; [[ ! -f $GD/recovery-key ]] || gpass=$GD/recovery-key; ckey=$gpass
+{key}
+echo "[$UCFDE] $GTPM $GVFROM ckey=[$ckey]" """, **env)
+            p = go(good)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, f"[1] {d}/tpm {d}/uefi-vars.fd ckey=[]\n", ""))
+            p = go(good, guest="gnomeos51-tpm")
+            self.assertEqual((p.returncode, p.stdout), (0, f"[]   ckey=[{d}/recovery-key]\n"), p.stderr)
+            for n, want in (("tpm/tpm2-00.permall", "no TPM state"), ("uefi-vars.fd", "no variable store"), ("recovery-key", "no recovery key on")):
+                p = go({k: v for k, v in good.items() if k != n})
+                self.assertEqual((p.returncode, p.stdout), (2, ""))
+                self.assertIn(want, p.stderr)
+            p = go(dict(good, **{"recovery-key": digits + "9"}))
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("isn't a recovery key", p.stderr)
+            self.assertNotIn("01234", p.stderr)
+            for env in ({"V": "oneshot"}, {"HT_REFORMAT": "/=xfs"}, {"HT_SOURCE_PREP": "/x"}):
+                self.assertIn("a plain run only", go(good, **env).stderr)
+
+    FAKE = r'''
+R=$1 HERE=$2 S=$1/share gpass=$1/key gkey=k fails=0 hfails=0 HARNESS_WHY= dst=("$1/dst.qcow2"); mkdir -p "$R/logs" "$S" "$R/tmp"
+say() { echo "$*" >> "$R/report.txt"; }; ok() { say "PASS $*"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }; harness() { bad "HARNESS $*"; }
+python3() { [[ $1 == -c ]] && { command python3 "$@"; return; }; printf "$SAYS"; return "${RC:-0}"; }
+eval "$(sed -n '/^ucfde_judge() {/,/^}$/p; /^ucfde_same_machine() {/,/^}$/p; /^ucfde_key() {/,/^}$/p' "$HERE/ht1.sh")"
+'''
+
+    def fake(self, script, **env):
+        with tempfile.TemporaryDirectory() as t:
+            p = subprocess.run(["bash", "-c", "set -uo pipefail" + self.FAKE + script, "fake", t, HERE], capture_output=True, text=True,
+                               env={"PATH": os.environ["PATH"], "SAYS": "", **env})
+            with open(os.path.join(t, "report.txt")) as f:
+                return p.stdout, f.read().splitlines()
+
+    def test_a_judge_that_says_nothing_never_passes(self):
+        for says, rc, want in ((r"PASS a\nPASS b\n", 0, ["PASS a", "PASS b"]), (r"PASS a\nFAIL b\n", 1, ["PASS a", "FAIL b"]), (r"HARNESS b\n", 1, ["FAIL HARNESS b"])):
+            self.assertEqual(self.fake("ucfde_judge x ucfde-boot", SAYS=says, RC=str(rc))[1], want)
+        for says, rc in (("", 0), (r"Traceback\nKeyError\n", 1), (r"PASS a\nTraceback\n", 1), (r"FAIL a\n", 0)):
+            rep = self.fake("ucfde_judge x ucfde-boot", SAYS=says, RC=str(rc))[1]
+            self.assertRegex(rep[-1], "^FAIL HARNESS uc24-fde: judge.py ucfde-boot exits", (says, rc))
+
+    def test_the_restored_boot_s_tpm_and_store_are_the_source_s_as_it_left_them(self):
+        out, _ = self.fake('''say x; mkdir "$R/source.tpm"; echo left > "$R/source.tpm/tpm2-00.permall"; echo vars > "$R/source-vars.fd"; chmod 400 "$R/source-vars.fd"
+ucfde_same_machine; echo $?; cat "$R/restored-same.tpm/tpm2-00.permall" "$R/restored-same-vars.fd"; echo more >> "$R/restored-same-vars.fd"; cat "$R/source-vars.fd"''')
+        self.assertEqual(out, "0\nleft\nvars\nvars\n")
+        out, rep = self.fake("ucfde_same_machine; echo $?")
+        self.assertEqual(out, "1\n")
+        self.assertRegex(rep[0], "^FAIL HARNESS cell c: no copy of the TPM")
+
+    def test_the_key_file(self):
+        """The digits go in on stdin only, and 16 bytes must come out."""
+        stub = r'''say x; echo 11111-22222 > "$gpass"; printf '#!/bin/sh\necho "$*" >> %s/argv; cat > /dev/null; head -c %s /dev/zero > "$2"\n' "$R" "$N" > "$S/bko-holt"; chmod +x "$S/bko-holt"
+echo digits > "$S/passphrase"; ucfde_key; echo $?; [[ ! -e $S/passphrase ]] || stat -c %s "$S/passphrase"; grep -c 11111 "$R/argv" "$R/report.txt" "$R"/logs/* | sed 's/.*://' | sort -u'''
+        out, rep = self.fake(stub, N="16")
+        self.assertEqual((out, rep), ("0\n16\n0\n", ["x"]))
+        out, rep = self.fake(stub, N="15")
+        self.assertEqual(out, "1\n0\n")
+        self.assertRegex(rep[-1], "^FAIL bko-holt recovery-key-file")
 
 
 if __name__ == "__main__":

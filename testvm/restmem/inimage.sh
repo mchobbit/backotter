@@ -184,7 +184,7 @@ if len(field) != m.end() - m.start():
     sys.exit(f"{img}: its default field is too short for {default}")
 new[m.start():m.end()] = field
 leaf = default.rsplit(">", 1)[-1].encode()
-head = new.find(b" --id " + leaf + b" {")
+head = new.find(b" --id " + leaf + b" ")       # then "{", or "--class NAME {" since the GRUB designs
 if head < 0:
     sys.exit(f"{img}: its menu has no entry {default}")
 end = new.find(b"\n}", head)

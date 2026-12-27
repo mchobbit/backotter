@@ -205,6 +205,33 @@ class CheckScript(unittest.TestCase):
                          + ["other-stick-first", "other-stick-menu", "no-live-media", "stick-backup-refuses"])
 
 
+# make-img.sh's head on amd64 (GFX_CFG) for the design GRUB_DESIGN names, and the first line of the
+# submenu's body (docs/design/plymouth.md, "GRUB theme").
+with open(MAKE_IMG, encoding="utf-8") as _f:
+    (GRUB_DESIGN,) = re.findall(r"^GRUB_DESIGN=(\S+)$", _f.read(), re.M)
+GRUB_HEAD = """\
+if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod jpeg; insmod gfxmenu; insmod gfxterm_background; fi
+set gfxmode=auto
+set bko_design_dir=
+if [ -z "$bko_design" -o ! -f "$prefix/themes/$bko_design/theme.txt" ]; then set bko_design=%s; fi
+if [ "$bko_menu" != "text" -a -f "$prefix/themes/$bko_design/theme.txt" ]; then
+    if loadfont unicode; then
+        if terminal_output --append gfxterm; then
+            terminal_output --remove console
+            set bko_design_dir=$prefix/themes/$bko_design
+            if [ -f "$bko_design_dir/terminal.jpg" ]; then background_image "$bko_design_dir/terminal.jpg"; fi
+            set theme=$bko_design_dir/theme.txt
+            for i in restore backup options; do
+                if [ ! -f "$bko_design_dir/icons/$i.png" ]; then set theme=$bko_design_dir/options.txt; fi
+            done
+            export theme
+        fi
+    fi
+fi
+export bko_design_dir""" % GRUB_DESIGN
+GRUB_SUBMENU = 'if [ -n "$bko_design_dir" ]; then set theme=$bko_design_dir/options.txt; fi'
+
+
 def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowmem_everywhere=False):
     """A menu of docs/design/boot-menu.md's shape, as make-img.sh writes it (for boot-test.py's
     menu helpers, without a build): the top two (toram bko.lowmem=auto; on a --test image their
@@ -212,23 +239,18 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
     LOWMEM_EVERYWHERE: bko.lowmem=auto on a serial twin too (wrong).  As make-img.sh writes it
     since the plymouth branch (docs/design/plymouth.md): $bko_test_args after $bko_media, exported
     in the head after a comment line; SCREEN and gfxpayload=keep on the entries whose console is the
-    screen (amd64), VGA text under BIOS on the others; the GRUB theme's block (amd64)."""
+    screen (amd64), VGA text under BIOS on the others; the GRUB design's block and classes (amd64)."""
     amd64 = serial == "ttyS0"
     pc_text = 'if [ "$grub_platform" = "pc" ]; then set gfxpayload=text; else set gfxpayload=keep; fi'
 
-    def entry(title, eid, args, ind):
+    def entry(title, eid, args, ind, picture=""):
+        picture = f" --class {picture}" if picture and amd64 else ""
         text = "console=" in args or "nomodeset" in args.split()
         words = args if text or not amd64 else " ".join(w for w in (args, " ".join(SCREEN)) if w)
-        return (f'{ind}menuentry "{title}" --id {eid} {{\n{ind}    {pc_text if text and amd64 else "set gfxpayload=keep"}\n'
+        return (f'{ind}menuentry "{title}" --id {eid}{picture} {{\n{ind}    {pc_text if text and amd64 else "set gfxpayload=keep"}\n'
                 f"{ind}    linux  /casper/vmlinuz layerfs-path=x.squashfs hostname=backotter nopersistent $bko_media "
                 f"$bko_test_args {words} ---\n{ind}    initrd /casper/initrd\n{ind}}}\n")
-    gfx = ('if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; insmod gfxterm_background; fi\n'
-           "set gfxmode=auto\n"
-           'if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then\n'
-           "    if loadfont unicode; then\n        if terminal_output --append gfxterm; then\n"
-           '            terminal_output --remove console\n            background_color "#1F2937"\n'
-           "            set theme=$prefix/themes/bko/theme.txt\n"
-           "            export theme\n        fi\n    fi\nfi\n") if amd64 else ""
+    gfx = GRUB_HEAD + "\n" if amd64 else ""
 
     def hidden(text):
         return 'if [ -e "($bko_disk,gpt4)/restorable.json" ]; then\n' + text + "fi\n" if hide_restore else text
@@ -260,9 +282,12 @@ def spec_menu(test=True, serial="ttyS0", hide_restore=False, timeout=None, lowme
             + gfx +
             "# An entry by its id path, for the QEMU tests.\n"
             'if [ -n "$bko_entry" ]; then set default="$bko_entry"; set timeout=1; fi\n\n'
-            + entry("Restore this PC", "bko-restore-ram", top + "toram bko.lowmem=auto bko.restore", "")
-            + entry("Back up this PC", "bko-backup-ram", top + "toram bko.lowmem=auto bko.stick-backup", "")
-            + 'submenu "Other Options..." --id other {\n'
+            + entry("Restore this PC", "bko-restore-ram", top + "toram bko.lowmem=auto bko.restore", "",
+                    "restore")
+            + entry("Back up this PC", "bko-backup-ram", top + "toram bko.lowmem=auto bko.stick-backup", "",
+                    "backup")
+            + ('submenu "Other Options..." --id other --class options {\n    ' + GRUB_SUBMENU + "\n" if amd64 else
+               'submenu "Other Options..." --id other {\n')
             + hidden(entry(f"Restore this PC (serial console {serial})", "bko-restore-serial", sc + " bko.restore",
                            "    "))
             + entry(f"Back up this PC (serial console {serial})", "bko-backup-serial", sc + " bko.stick-backup" + lowmem,
@@ -383,6 +408,40 @@ class BootMenuHarness(unittest.TestCase):
         img3, tmp3 = self.write_img(old, at=(512,))
         self.assertEqual(BT.default_patches(img3, tmp3, BT.TORAM_PATH, old), [(512 + len(b"set timeout=3\nset default="), b"4")])
         self.assertEqual(BT.toram_patches.__doc__.split()[0], "default_patches")
+        # Words between the id and the brace, as "--class NAME".
+        classes = re.sub(rb"(--id \S+) \{", rb"\1 --class x {", old)
+        self.assertEqual(classes.count(b" --class x {"), 5)
+        img4, tmp4 = self.write_img(classes, at=(512,))
+        self.assertEqual(BT.default_patches(img4, tmp4, BT.TORAM_PATH, classes)[0][1], b"4")
+
+    def test_inimage_finds_the_entries(self):
+        """testvm/restmem/inimage.sh's changes to a copy of the menu, run on a file that holds only
+        that menu: with the entries' classes and, as in older images, without."""
+        text = pathlib.Path(REPO, "testvm", "restmem", "inimage.sh").read_text()
+        lowmem, = [p for p in re.findall(r"<<'PY'.*?\n(.*?)\nPY\n", text, re.S) if "bko.lowmem   " in p]
+        for menu in (spec_menu(), re.sub(r" --class \S+ \{", " {", spec_menu())):
+            img, tmp = self.write_img(menu.encode())
+            stick = os.path.join(tmp, "stick")
+            os.mkdir(stick)
+            # The real boot-test.py, but for the two functions that need xorriso and qemu-io.
+            with open(os.path.join(stick, "boot-test.py"), "w") as f:
+                f.write(f"import sys\nsys.path.insert(0, {STICK!r})\n"
+                        f"exec(compile(open({os.path.join(STICK, 'boot-test.py')!r}).read(), 'boot-test.py', 'exec'))\n"
+                        f"def menu_cfg(img, tmp): return {menu.encode()!r}\n"
+                        "def write_overlay(qcow, img, off, data, tmp):\n"
+                        "    with open(f'{qcow}.{off}', 'wb') as f: f.write(data)\n")
+            for mode, entry, gone, words in (("", "bko-rescue-serial", "console=tty0 ", "bko.lowmem   "),
+                                             ("default", "bko-restore-ram", " bko.restore ", " " * 13)):
+                qcow = os.path.join(tmp, "q" + mode)
+                r = subprocess.run([sys.executable, "-I", "-", stick, img, qcow, tmp, mode], input=lowmem, text=True,
+                                   capture_output=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ""), mode)
+                out = [pathlib.Path(f"{qcow}.{off}").read_text() for off in (4096, 70000)]
+                self.assertEqual(out[0], out[1])
+                was = next(i for i in BT.menu_items(menu) if i["id"] == entry)
+                now = next(i for i in BT.menu_items(out[0]) if i["id"] == entry)
+                self.assertEqual(" ".join(now["linux"]), " ".join(" ".join(was["linux"]).replace(gone, words, 1).split()))
+                self.assertEqual(BT.DEFAULT_FIELD.search(out[0].encode())[1].decode(), was["path"])
 
     def test_menu_shape(self):
         for test in (True, False):
@@ -2002,83 +2061,6 @@ def bash_major():
         return 0
 
 
-class GrubThemeCheck(unittest.TestCase):
-    """make-img.sh's check of the GRUB theme (docs/design/plymouth.md, "Make-img.sh's checks"):
-    every PNG theme.txt names there and one GRUB's png.c reads; a NAME_*.png pattern needs
-    NAME_c.png, and its other pieces may be missing."""
-
-    THEME = os.path.join(STICK, "grub", "themes", "bko")
-
-    @classmethod
-    def setUpClass(cls):
-        with open(MAKE_IMG) as f:
-            text = f.read()
-        (cls.script,) = re.findall(r'^    python3 - "\$theme_src" <<\'EOF\' \|\| die [^\n]*\n(.*?)^EOF\n', text, re.S | re.M)
-
-    def check(self, d):
-        return subprocess.run([sys.executable, "-", d], input=self.script, capture_output=True, text=True)
-
-    def copy(self):
-        tmp = tempfile.mkdtemp(prefix="grub-theme-")
-        self.addCleanup(shutil.rmtree, tmp)
-        d = os.path.join(tmp, "bko")
-        shutil.copytree(self.THEME, d)
-        return d
-
-    def test_the_repo_theme(self):
-        r = self.check(self.THEME)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_missing_and_bad_pngs(self):
-        import struct, zlib
-
-        def png(path, colour=6, depth=8, interlace=0):
-            ihdr = struct.pack(">IIBBBBB", 8, 32, depth, colour, 0, 0, interlace)
-            with open(path, "wb") as f:
-                f.write(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr
-                        + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr)))
-        d = self.copy()
-        os.remove(os.path.join(d, "select_e.png"))     # a box's piece: GRUB skips it
-        self.assertEqual(self.check(d).returncode, 0)
-        for gone in ("logo.png", "select_c.png", "scrollbar_thumb_c.png"):
-            d = self.copy()
-            os.remove(os.path.join(d, gone))
-            r = self.check(d)
-            self.assertNotEqual(r.returncode, 0, gone)
-            self.assertIn(gone, r.stderr)
-        for name, kw in (("logo.png", {"colour": 3}), ("select_w.png", {"depth": 16}),
-                         ("scrollbar_frame_c.png", {"interlace": 1})):
-            d = self.copy()
-            png(os.path.join(d, name), **kw)
-            r = self.check(d)
-            self.assertNotEqual(r.returncode, 0, name)
-            self.assertIn(f"{name}: 8x32", r.stderr)
-        d = self.copy()
-        with open(os.path.join(d, "logo.png"), "wb") as f:
-            f.write(b"GIF89a")
-        self.assertIn("logo.png: not a PNG", self.check(d).stderr)
-        d = self.copy()
-        os.remove(os.path.join(d, "theme.txt"))
-        self.assertIn("no theme.txt", self.check(d).stderr)
-
-    def test_bare_names_comments_and_strings(self):
-        """A bare value ("file = x.png", "desktop-image: x.png") names a PNG too; a
-        comment line or the words inside a quoted string don't."""
-        for line in ("+ image { file = gone.png }", "desktop-image: gone.png"):
-            d = self.copy()
-            with open(os.path.join(d, "theme.txt"), "a") as f:
-                f.write(line + "\n")
-            r = self.check(d)
-            self.assertNotEqual(r.returncode, 0, line)
-            self.assertIn("gone.png", r.stderr)
-        d = self.copy()
-        with open(os.path.join(d, "theme.txt"), "a") as f:
-            f.write('# file = "gone.png"\n  # desktop-image: gone.png\n'
-                    '+ label { text = "see: gone.png" }\n')
-        r = self.check(d)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-
 @unittest.skipUnless(sys.platform.startswith("linux") and bash_major() >= 4 and all(
     tool(c) for c in ("xorriso", "mksquashfs", "cpio", "unmkinitramfs", "mkfs.vfat", "mtype", "blkid")),
     "needs Linux's xorriso, mksquashfs, cpio, initramfs-tools, dosfstools, mtools, blkid and bash 4")
@@ -2255,25 +2237,22 @@ class MakeImgMenu(unittest.TestCase):
         gfx = [n for n, ln in enumerate(stripped) if "gfxterm" in ln or "theme" in ln or "gfxmode" in ln
                or "vbe" in ln]
         if arch == "amd64":
-            block = [
-                'if [ "$grub_platform" = "pc" ]; then insmod vbe; insmod png; insmod gfxmenu; insmod gfxterm_background; fi',
-                "set gfxmode=auto",
-                'if [ "$bko_menu" != "text" -a -f "$prefix/themes/bko/theme.txt" ]; then',
-                "if loadfont unicode; then",
-                "if terminal_output --append gfxterm; then",
-                "terminal_output --remove console",
-                # gfxterm's window (after Enter, "c", "e") in the theme's background, not black (PL10 F4).
-                'background_color "#1F2937"',
-                "set theme=$prefix/themes/bko/theme.txt",
-                "export theme",
-                "fi", "fi", "fi"]
+            block = [ln.strip() for ln in GRUB_HEAD.splitlines()]
             at = stripped.index(block[0])
             self.assertEqual(stripped[at:at + len(block)], block)
-            self.assertEqual(gfx, [at, at + 1, at + 2, at + 4, at + 7, at + 8], head)
+            self.assertTrue(set(gfx) <= set(range(at, at + len(block))), head)
+            # Its entries' pictures, and the submenu's own theme, first in its body.
+            self.assertEqual(re.findall(r"--id (\S+) --class (\S+) \{", grub),
+                             [("bko-restore-ram", "restore"), ("bko-backup-ram", "backup"), ("other", "options")])
+            lines = grub.splitlines()
+            (sub,) = [n for n, ln in enumerate(lines) if ln.startswith("submenu ")]
+            self.assertEqual(lines[sub + 1], "    " + GRUB_SUBMENU)
             self.assertGreater(at, max(n for n, ln in enumerate(head) if "load_env" in ln or "bko_default" in ln))
             self.assertGreater(hook[0], at + len(block) - 1)
         else:
             self.assertEqual(gfx, [], head)
+            self.assertNotRegex(grub, r"--id \S+ --class")
+            self.assertNotIn("bko_design", grub)
         self.assertIn("export bko_test_args", stripped)
         self.assertNotIn("set bko_test_args", text)
         # The screen transport's room (boot-test.py's test_args_patches: the comment before the export).
@@ -2300,17 +2279,18 @@ class MakeImgMenu(unittest.TestCase):
         img, grub, md5 = self.build("amd64")
         self.assertTrue(img.startswith("backotter-live-linux-dev.") and img.endswith("-amd64.img"), img)
         self.check_menu(grub, "amd64", test=False)
-        # The GRUB theme's files, from stick/grub/themes/bko/, in the ISO tree and md5sum.txt.
-        theme = os.path.join(STICK, "grub", "themes", "bko")
-        names = sorted(n for n in os.listdir(theme) if n == "theme.txt" or n.endswith(".png"))
-        self.assertIn("theme.txt", names)
+        # Every GRUB design's files, from stick/grub/themes/, in the ISO tree and md5sum.txt.
+        themes = os.path.join(STICK, "grub", "themes")
+        names = sorted(os.path.relpath(os.path.join(d, n), themes) for d, _, fs in os.walk(themes) for n in fs)
+        self.assertIn(f"{GRUB_DESIGN}/theme.txt", names)
+        self.assertIn(f"{GRUB_DESIGN}/icons/restore.png", names)
         import hashlib
         for n in names:
-            with open(os.path.join(theme, n), "rb") as f:
-                self.assertIn(f"{hashlib.md5(f.read()).hexdigest()}  ./boot/grub/themes/bko/{n}\n", md5)
-        r = subprocess.run(["xorriso", "-indev", self.img_path, "-find", "/boot/grub/themes/bko", "-type", "f"],
+            with open(os.path.join(themes, n), "rb") as f:
+                self.assertIn(f"{hashlib.md5(f.read()).hexdigest()}  ./boot/grub/themes/{n}\n", md5)
+        r = subprocess.run(["xorriso", "-indev", self.img_path, "-find", "/boot/grub/themes", "-type", "f"],
                            capture_output=True, text=True)
-        self.assertEqual(sorted(re.findall(r"^'/boot/grub/themes/bko/([^']+)'$", r.stdout, re.M)), names, r.stdout)
+        self.assertEqual(sorted(re.findall(r"^'/boot/grub/themes/([^']+)'$", r.stdout, re.M)), names, r.stdout)
         self.assertNotIn("-partition_offset 16", self.layout)
         self.assertIn("  ./boot/grub/grub.cfg\n", md5)
         self.assertNotIn("./pool/", md5)

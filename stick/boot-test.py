@@ -423,17 +423,47 @@ TRANSPORT_ARGS = "systemd.wants=serial-getty@ttyS0.service"
 # 'set bko_test_args="WORDS"' over that comment, padded with spaces (GRUB ignores them), so the
 # menu keeps its length, as default_patches keeps the default field's.
 TEST_ARGS_EXPORT = b"export bko_test_args"
-# The splash's and GRUB theme's colours (plymouth.md, "The look"): the background #1F2937 and
-# the logo's accent #2563EB, which GRUB's theme draws at the top of the screen, the splash a
-# little above the middle (two-step's vertical .40).  A screendump is "grub" or "splash" when
+# The splash's colours, and those of GRUB's theme up to 2026-12 (plymouth.md, "The look"), whose
+# images are still tested: the background #1F2937 and the logo's accent #2563EB, which that
+# theme draws at the top of the screen, the splash a little above the middle (two-step's
+# vertical .40).  GRUB_DESIGNS below has the designs since.  A screendump is "grub" or "splash" when
 # SCREEN_BG_SHARE of it is the background (spec: "mostly #1F2937"); "grub" when LOGO_TOP_SHARE
-# of its top band (TOP_BAND of its height) is the accent.  Else "black" (nothing drawn), "text"
+# of its top band (TOP_BAND of its height) is the accent.  Else "grub" when it shows a design of
+# GRUB_DESIGNS (grub_design).  Else "black" (nothing drawn), "text"
 # (text on black: the console viewer, a text console) or "other" (bko-rescue's blue, a VT).
 THEME_RGB = (0x1F, 0x29, 0x37)
 LOGO_RGB = (0x25, 0x63, 0xEB)
 SCREEN_BG_SHARE = 0.80
 LOGO_TOP_SHARE = 0.005
 TOP_BAND = 0.22
+# GRUB's designs (stick/grub/themes/), each a full-screen picture: points of it with their
+# colours, where neither a menu nor the key line comes.  "size": the picture's; "menu": points in
+# its own pixels (GRUB scales it to fill the screen and cuts what is over, the same on both
+# sides: desktop-image-scale-method "crop"), for the first screen and Other Options...; "text":
+# points in thousandths of the screen, for terminal.jpg, which GRUB stretches to it (the frame
+# after Enter, "c", "e").  A frame shows the design when DESIGN_SHARE of the points on the
+# screen, and DESIGN_POINTS of them at least, are within DESIGN_NEAR of their colour.  An entry
+# is what "stick/art/make-grub-art.py --probes NAME" prints; test_grub_theme.py checks it.
+DESIGN_SHARE = 0.8
+DESIGN_POINTS = 8
+DESIGN_NEAR = 16
+GRUB_DESIGNS = [
+    {"name": "golden-river", "size": (2520, 1080),
+     "menu": [
+         (571, 7, "F49F52"), (931, 7, "F6A95E"), (1129, 7, "F7AD62"), (1375, 7, "F7AD63"),
+         (1591, 7, "F6AA5E"), (1813, 7, "F5A357"), (655, 73, "F7AB5D"), (1153, 73, "F9B971"),
+         (841, 79, "F7B164"), (1423, 91, "F9BB72"), (1663, 91, "F8B367"), (1927, 91, "F7AB5D"),
+         (1279, 121, "FBC27B"), (943, 133, "FABC71"), (733, 145, "F9B769"), (1537, 175, "FBC47A"),
+         (1699, 187, "F9BE71"), (1021, 199, "FBC981"), (1321, 199, "FCCF8B"), (1951, 199, "F9B969"),
+         (571, 1015, "632E16"), (1903, 1021, "5E2A13"), (619, 1069, "54210E"), (1951, 1069, "53200D")],
+     "text": [
+         (4, 7, "4D271C"), (381, 7, "4F2B1F"), (904, 7, "4D271C"), (654, 148, "543024"),
+         (112, 151, "512C21"), (433, 200, "553328"), (843, 244, "532F23"), (212, 311, "543226"),
+         (483, 385, "5C3B32"), (993, 385, "573327"), (704, 407, "58362C"), (8, 511, "522D24"),
+         (981, 540, "422119"), (379, 570, "5A382C"), (768, 596, "4F2D23"), (585, 622, "59372B"),
+         (256, 629, "4D2B21"), (93, 662, "371A14"), (506, 685, "45211B"), (172, 762, "44231C"),
+         (918, 766, "371B15"), (725, 807, "3D211B"), (306, 833, "5A3932"), (270, 862, "371D17")]},
+]
 # A screendump every SCREEN_STEP s while the system comes up, every SHUTDOWN_STEP s while it
 # powers off (plymouth's shutdown splash is up for a few seconds), and QEMU given SHUTDOWN_WAIT_S
 # to end.  --esc: ESC_AFTER_S s into the splash QMP's send-key esc, then a screendump
@@ -924,7 +954,7 @@ def default_patches(img: str, tmp: str, path: str, text: bytes | None = None) ->
         new = new.ljust(width)
     else:
         old = NUMBERED_DEFAULT.match(text)
-        ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) \{', text, re.M)
+        ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) [^\n]*\{$', text, re.M)
         last = path.rsplit(">", 1)[-1].encode()
         if not old or last not in ids:
             raise RuntimeError(f"{img}: its menu has no default field, nor a numbered default and a "
@@ -1487,11 +1517,33 @@ def write_png(path: str, w: int, h: int, px: bytes) -> None:
     os.replace(path + ".part", path)
 
 
+def grub_design(w: int, h: int, px: bytes) -> str:
+    """The name of the design in GRUB_DESIGNS that a screendump shows, "" when it shows none."""
+    def shows(points: list[tuple[int, int, str]], place) -> bool:
+        near = seen = 0
+        for x, y, colour in points:
+            sx, sy = place(x, y)
+            if 0 <= sx < w and 0 <= sy < h:
+                at, want = (sy * w + sx) * 3, bytes.fromhex(colour)
+                seen += 1
+                near += all(abs(a - b) <= DESIGN_NEAR for a, b in zip(px[at:at + 3], want))
+        return seen >= DESIGN_POINTS and near >= DESIGN_SHARE * seen
+
+    for d in GRUB_DESIGNS:
+        pw, ph = d["size"]
+        scale = max(w / pw, h / ph)
+        if (shows(d["menu"], lambda x, y: (int((x - pw / 2) * scale + w / 2), int((y - ph / 2) * scale + h / 2)))
+                or shows(d["text"], lambda x, y: (x * w // 1000, y * h // 1000))):
+            return d["name"]
+    return ""
+
+
 def frame_kind(w: int, h: int, px: bytes) -> dict:
     """What a screendump shows (THEME_RGB and LOGO_RGB's comment): {"kind", "bg" (the share of
     THEME_RGB), "black", "logo_top" (the share of LOGO_RGB in the top band), "lit" (the share
     neither THEME_RGB nor black), "lit_end" (the lowest lit point's row as a share of the height,
-    0.0 when none is lit)}, from a grid of about 200 points on the short side."""
+    0.0 when none is lit)}, from a grid of about 200 points on the short side; and "design", the
+    name of GRUB's design it shows (grub_design), "" when it shows none."""
     step = max(1, min(w, h) // 200)
     top_end = int(h * TOP_BAND)
     n = bg = black = top = logo = 0
@@ -1517,7 +1569,10 @@ def frame_kind(w: int, h: int, px: bytes) -> dict:
     share = lambda k, of: k / of if of else 0.0
     out = {"bg": share(bg, n), "black": share(black, n), "logo_top": share(logo, top),
            "lit": share(n - bg - black, n), "lit_end": share(lit_y + 1, h) if lit_y >= 0 else 0.0}
-    if out["bg"] >= SCREEN_BG_SHARE:
+    out["design"] = "" if out["bg"] >= SCREEN_BG_SHARE else grub_design(w, h, px)
+    if out["design"]:
+        out["kind"] = "grub"
+    elif out["bg"] >= SCREEN_BG_SHARE:
         out["kind"] = "grub" if out["logo_top"] >= LOGO_TOP_SHARE else "splash"
     elif out["black"] >= 0.9:
         out["kind"] = "black"
@@ -1690,8 +1745,9 @@ def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | 
                                            f"the splash at {s[0]['t']:.1f} s ({s[0]['png'] or 'no png'})") + at)]
     named = [f for f in g if f["tag"] == "grub"]
     out = [("grub-theme", bool(g),
-            (f"GRUB's theme at {g[0]['t']:.1f} s ({(named or g)[0]['png'] or 'no png'}, its background "
-             f"{(named or g)[0]['bg']:.0%})" if g else "no frame of GRUB's theme")
+            (f"GRUB's theme at {g[0]['t']:.1f} s ({(named or g)[0]['png'] or 'no png'}, "
+             + (f"design {(named or g)[0]['design']})" if (named or g)[0].get("design")
+                else f"its background {(named or g)[0]['bg']:.0%})") if g else "no frame of GRUB's theme")
             + (f"; GRUB's countdown on the serial line at {grub_t:.1f} s" if grub_t is not None
                else "; no countdown on the serial line")),
            ("splash-shown", bool(s),

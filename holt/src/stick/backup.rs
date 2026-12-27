@@ -206,6 +206,8 @@ trait Pc {
     fn reopen(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
+    /// Whether the stick was pulled out.
+    fn stick_gone(&self) -> bool;
     /// Where partition 4 is mounted.
     fn top(&self) -> PathBuf;
     /// Bytes a second, by writing 64 MiB to the stick.
@@ -389,6 +391,14 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
             End::Refused(why)
         }
     });
+    // (Asked before everything else: closing takes its time.)
+    let end = match end {
+        End::Fail(w) if r.pc.stick_gone() => End::Fail(format!(
+            "the stick isn't there any more.  Leave it in until the result; the next run repairs what this one left on it.  What failed: {}",
+            bare(&w)
+        )),
+        e => e,
+    };
     let end = r.close(end);
     r.result(&end);
     end

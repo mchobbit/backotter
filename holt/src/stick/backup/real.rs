@@ -30,6 +30,8 @@ struct Real {
     log: String,
     plan: Option<Plan>,
     store: Option<slice4::Store>,
+    /// The stick's name, once it is written to.
+    disk: Option<String>,
     /// The source may be open.
     source: bool,
 }
@@ -53,7 +55,7 @@ pub(super) fn main(o: &Opts) -> u8 {
         return no(&format!("{}: {e}", freebsd::RUN_DIR));
     }
     // N9.  (The commands it runs hold the lock too: while one of a killed
-    // run's still works, a new run doesn't start.)
+    // run's still works, a new run doesn't start.  Most end with it.)
     let lock = match host.lock(LOCK) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -73,6 +75,7 @@ pub(super) fn main(o: &Opts) -> u8 {
         log: String::new(),
         plan: None,
         store: None,
+        disk: None,
         source: false,
     };
     let end = run(&mut pc, &o);
@@ -155,6 +158,32 @@ fn line(stop: impl Fn() -> bool) -> Option<String> {
     }
     Some(String::from_utf8_lossy(&out).into_owned())
 }
+
+/// C is killed when this program is: a rustic-bko left alone would go on, and
+/// hold the stick and the lock, for hours.  (What it stored stays sound, as
+/// after a power cut.)
+#[cfg(target_os = "freebsd")]
+fn dies_with_us(c: &mut Command) {
+    unsafe extern "C" {
+        fn procctl(kind: i32, id: i64, cmd: i32, arg: *mut std::ffi::c_void) -> i32;
+    }
+    const PROC_PDEATHSIG_CTL: i32 = 11;
+    // SAFETY: only procctl(2) runs in the child, about itself (P_PID, 0), and
+    // it reads one int, which lives through the call.
+    unsafe {
+        c.pre_exec(|| {
+            let mut kill = 9i32;
+            let arg = (&raw mut kill).cast();
+            match procctl(0, 0, PROC_PDEATHSIG_CTL, arg) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn dies_with_us(_: &mut Command) {}
 
 fn stty(arg: &str) {
     let _ = Command::new("/bin/stty")
@@ -373,6 +402,7 @@ impl Pc for Real {
 
     fn carry_out(&mut self) -> R<()> {
         let p = self.plan.take().ok_or("no stick")?;
+        self.disk = Some(p.disk_name().to_string());
         let mut said = Vec::new();
         let r = p.carry_out(&self.sys, &mut |l| {
             println!("{l}");
@@ -399,6 +429,11 @@ impl Pc for Real {
             Some(s) => s.close(&self.sys).map_err(|e| e.why),
             None => Ok(()),
         }
+    }
+
+    fn stick_gone(&self) -> bool {
+        let dev = self.disk.as_ref().map(|d| format!("/dev/{d}"));
+        dev.is_some_and(|d| !self.sys.exists(&d))
     }
 
     fn top(&self) -> PathBuf {
@@ -526,6 +561,7 @@ impl Real {
     /// stop signal goes on to it as SIGINT, and it is waited for: rustic-bko
     /// then ends without a snapshot, and what is stored stays sound.
     fn watched(&mut self, c: &mut Command, show: Show) -> Ran {
+        dies_with_us(c);
         let spawned = c
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -154,7 +154,7 @@ class Talk:
 
     def wait(self, pat: str, timeout: float = 300) -> str:
         """What came up to PAT, or the end of the run."""
-        c = re.compile(rb"(?s).*?(?:" + pat.encode() + rb"|DONE:\d+)")
+        c = re.compile(rb"(?s).*?(?:" + pat.encode() + rb"|DONE:\d+\r?\n)")
         got: list[bytes] = []
 
         class Keep:
@@ -177,7 +177,7 @@ class Talk:
         return t
 
     def end(self, timeout: float = 1800) -> tuple[int, str]:
-        t = self.wait(r"DONE:\d+", timeout)
+        t = self.wait(r"DONE:\d+\r?\n", timeout)
         return int(t.rsplit("DONE:", 1)[1]), t
 
 
@@ -185,10 +185,10 @@ ASK = r"(?:[Pp]assword[^\n]*|The same again): $"
 YES = r"Type YES[^\n]*: ?$"
 
 
-def backup(v: Vm, args: str = "", new: bool = False, pw: str = PW, yes: bool = True) -> tuple[int, str]:
+def backup(v: Vm, args: str = "", pw: str = PW, yes: bool = True) -> tuple[int, str]:
     t = Talk(v, args)
     said = t.answer(ASK, pw)
-    if new:
+    if "New password" in said:
         said += t.answer(ASK, pw)
     if yes:
         said += t.answer(YES, "YES")
@@ -242,7 +242,7 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
         check(rc == 0 and "DRY RUN" in out, f"dry run: {rc}: {tail(out)}")
         print(out, flush=True)
         closed(v)
-        rc, out = backup(v, new=True)
+        rc, out = backup(v)
         print(out, flush=True)
         check(rc == 0 and "RESULT: PASS" in out, f"first backup: {rc}: {tail(out)}")
         closed(v)
@@ -278,13 +278,10 @@ def restore(b: Bench, n: str, guest: str, s: Path, pc: Path, snap: str, mode: st
         print(v.ok("sh /tmp/t/list.sh vtbd0 src", 900), flush=True)
         m, _ = repo(v)
         ident = m.rsplit("/", 1)[1]
-        r = f"--repo {m}/repo --password-file /tmp/pw"
-        out = v.ok(f"mkdir -m 700 /tmp/bko; bko-holt snapshot-layout /tmp/bko/layout.json {r} --snapshot {snap} --install-id {ident} --archiver rustic-bko --json | tail -5", 300)
-        load = f"bko-holt load /tmp/bko/layout.json --map vtbd0=/dev/vtbd1 --erase /dev/vtbd1 --only-disk vtbd0 --archiver rustic-bko {r} --snapshot {snap}"
-        v.ok(f"echo '{load} \"$@\"' >/tmp/load.sh" if len(load) < 240 else "true")
-        if len(load) >= 240:
-            v.ok(f"echo '{load[:200]}\\' >/tmp/load.sh")
-            v.ok(f"echo '{load[200:]} \"$@\"' >>/tmp/load.sh")
+        v.ok(f"export M={m} S={snap}")
+        r = "--archiver rustic-bko --repo $M/repo --password-file /tmp/pw --snapshot $S"
+        v.ok(f"mkdir -m 700 /tmp/bko; bko-holt snapshot-layout /tmp/bko/layout.json {r} --install-id {ident} --json >/tmp/sl.json", 300)
+        v.ok(f"echo 'bko-holt load /tmp/bko/layout.json --map vtbd0=/dev/vtbd1 --erase /dev/vtbd1 --only-disk vtbd0 {r} \"$@\"' >/tmp/load.sh")
         rc, out = v.run("sh /tmp/load.sh", 300)
         check(rc == 0, f"load's plan: {rc}: {tail(out)}")
         for how in ("--through restore --commit", "--through close --commit"):
@@ -326,8 +323,9 @@ def case_dry(b: Bench) -> None:
             check(rc in (1, 2), f"{a}: {rc}: {tail(out)}")
             print(rc, tail(out, 300), flush=True)
             closed(v)
-        rc, out = v.run("bko-stick-backup --dry-run >/tmp/one 2>&1 & sleep 2; bko-stick-backup --dry-run; r=$?; wait; tail -1 /tmp/one; (exit $r)", 400)
-        check(rc == 2 and "another backup" in out and "DRY RUN" in out, f"twice at once: {rc}: {tail(out)}")
+        # (Another run's lock, as flock(2) holds it.)
+        rc, out = v.run("mkdir -p /var/run/bko-holt; lockf -k /var/run/bko-holt/stick-backup.lock sleep 25 & sleep 1; bko-stick-backup --dry-run; r=$?; wait; (exit $r)", 400)
+        check(rc == 2 and "another backup" in out, f"twice at once: {rc}: {tail(out)}")
         closed(v)
         t = Talk(v)
         t.answer(ASK, PW)
@@ -364,7 +362,7 @@ def case_small(b: Bench) -> None:
 def first(b: Bench, name: str, guest: str = "freebsd15-ufs") -> tuple[Path, Path]:
     pc, s = b.planted(guest, name), b.stick(name)
     with b.vm(s, [pc]) as v:
-        rc, out = backup(v, new=True)
+        rc, out = backup(v)
         check(rc == 0, f"first backup: {rc}: {tail(out)}")
         closed(v)
         v.poweroff()
@@ -417,7 +415,7 @@ def case_unread(b: Bench) -> None:
     conf.write_text(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{sector}"\nonce = "off"\n')
     disk = f"driver=blkdebug,config={conf},image.driver=qcow2,image.file.driver=file,image.file.filename={pc}"
     with b.vm(s, [disk]) as v:
-        rc, out = backup(v, new=True)
+        rc, out = backup(v)
         print(rc, tail(out, 1500), flush=True)
         check(rc == 3 and "RESULT: PARTIAL" in out and "/data/film" in out, f"{rc}: {tail(out)}")
         closed(v)
@@ -427,22 +425,23 @@ def case_unread(b: Bench) -> None:
 
 
 def case_pull(b: Bench) -> None:
-    """The stick pulled out while the backup is written."""
-    pc, s = first(b, "pull")
-    old = s.read_bytes()[:0]
-    del old
-    with b.vm(s, [pc], bps=3 << 20) as v:
+    """The stick, which holds another PC's backup, pulled out while this PC's
+    is written."""
+    _, s = first(b, "pull")
+    pc = b.pc("freebsd15", "pull-b")
+    with b.vm(s, [pc], bps=6 << 20) as v:
         t = Talk(v)
         t.answer(ASK, PW)
+        t.answer(ASK, PW)
         t.answer(YES, "YES")
-        t.wait(r"about \d+ minute", 120)
-        time.sleep(4)
+        t.wait("Saving this PC.s files", 200)
+        time.sleep(15)
         v.qmp("device_del", id="thestick")
         try:
-            out = t.wait(r"RESULT[^\n]*\n(?:[^\n]*\n)*?|panic", 240)
+            out = t.end(300)[1]
         except Exception as e:   # noqa: BLE001 - the stick holds the system too
             out = f"nothing more was said: {e}"
-        print(tail(out, 2500), flush=True)
+        print(tail(out, 1500), flush=True)
         unwritten(v)
         v.cut()
     with b.vm(s, [pc]) as v:   # Put back, and started again.
@@ -450,7 +449,15 @@ def case_pull(b: Bench) -> None:
         print(tail(out, 1200), flush=True)
         check(rc == 0 and "RESULT: PASS" in out, f"the next run: {rc}: {tail(out)}")
         closed(v)
-        check(len([x for x in snaps(v) if not x.get("tags")]) == 2, "the older backup, or the new one, is gone")
+        m = repo(v)[1].split()
+        v.ok(f"umount {AT}")
+        check(len(m) == 2, f"machines: {m}")
+        for d in m:
+            v.ok(f"mount -t ufs -o ro /dev/da0s4 {AT}")
+            out = v.ok(f"rustic-bko --no-cache --no-progress -r {d}/repo --password-file /tmp/pw snapshots --json 2>/dev/null; restic-bko --no-cache --no-lock -r {d}/repo --password-file /tmp/pw check --read-data 2>&1 | tail -1", 900)
+            v.ok(f"umount {AT}")
+            check("no errors were found" in out, tail(out))
+            print(d.rsplit("/", 1)[1], out.count('"original"'), "snapshots; restic: no errors", flush=True)
         v.poweroff()
 
 
@@ -499,7 +506,7 @@ def case_two(b: Bench) -> None:
     was = ext.read_bytes()
     other = b.planted("freebsd15", "two-zfs")
     with b.vm(s, [other], usb=[ext]) as v:
-        rc, out = backup(v, new=True)
+        rc, out = backup(v)
         print(out, flush=True)
         check(rc == 0 and "Left alone" in out, f"the second PC: {rc}: {tail(out)}")
         closed(v)
@@ -526,7 +533,7 @@ def case_partial(b: Bench) -> None:
         v.poweroff()
     t.unlink()
     with b.vm(s, [pc]) as v:
-        rc, out = backup(v, new=True)
+        rc, out = backup(v)
         print(rc, tail(out, 4000), flush=True)
         check(rc == 3 and all(out.rsplit("RESULT", 1)[1].count(w) for w in ("zroot/vol", "zroot/ROOT/older")), f"{rc}: {tail(out)}")
         check("snapshot" in out.split("Type YES")[0], "no word on snapshots before the YES")
@@ -539,7 +546,7 @@ def case_degraded(b: Bench) -> None:
     """A mirror of which one disk isn't there."""
     pc, s = b.pc("freebsd15-mirror", "degraded"), b.stick("degraded")
     with b.vm(s, [pc]) as v:
-        rc, out = backup(v, new=True)
+        rc, out = backup(v)
         print(rc, tail(out, 4000), flush=True)
         check(rc == 0 and "DEGRADED" in out.split("Type YES")[0] and "DEGRADED" in out.rsplit("RESULT", 1)[1], f"{rc}: {tail(out)}")
         closed(v)

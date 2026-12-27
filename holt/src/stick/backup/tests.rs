@@ -61,6 +61,8 @@ struct Lab {
     log: String,
     open: bool,
     mounted: bool,
+    /// The stick was pulled out.
+    gone: bool,
 }
 
 fn source() -> Value {
@@ -128,6 +130,7 @@ impl Lab {
             log: String::new(),
             open: false,
             mounted: false,
+            gone: false,
         }
     }
 
@@ -338,6 +341,9 @@ impl Pc for Lab {
     fn close_stick(&mut self) -> R<()> {
         self.mounted = false;
         self.call("close_stick")
+    }
+    fn stick_gone(&self) -> bool {
+        self.gone
     }
     fn top(&self) -> PathBuf {
         self.top.root().to_path_buf()
@@ -938,6 +944,15 @@ fn w13_w6_a_full_stick_fails_and_the_older_backups_stay() {
         l.restorable().unwrap().get_str("snapshot"),
         Some(l.snaps[0].id.as_str())
     );
+}
+
+#[test]
+fn w3_a_pulled_stick_is_named() {
+    let mut l = Lab::second("w3gone");
+    l.ends.push(("backup", ran(1, "", "Device not configured")));
+    l.gone = true;
+    l.failed("the stick isn't there any more");
+    assert!(l.said("Device not configured"));
 }
 
 // ---- the restore, and a pool with a missing disk ------------------------------------

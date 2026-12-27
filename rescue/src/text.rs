@@ -48,7 +48,10 @@ pub fn allowed(c: char) -> bool {
         // Latin Extended-A and -B.
         0x100..=0x24f => true,
         // Greek, less its unassigned code points.
-        0x370..=0x3ff => !matches!(c as u32, 0x378 | 0x379 | 0x380..=0x383 | 0x38b | 0x38d | 0x3a2),
+        0x370..=0x3ff => !matches!(
+            c as u32,
+            0x378 | 0x379 | 0x380..=0x383 | 0x38b | 0x38d | 0x3a2
+        ),
         // Cyrillic, less its combining marks (U+0483-U+0489).
         0x400..=0x482 | 0x48a..=0x4ff => true,
         _ => false,
@@ -174,52 +177,40 @@ impl Clean {
 
 /// Wrap at word boundaries to `width` cells.  Each newline starts a new
 /// paragraph, and an empty one is an empty line.  A paragraph's leading
-/// spaces indent its first line.  The spaces between two words on one
-/// line are kept as they are (two after a full stop stay two); at a break
-/// they go.  A word longer than the width goes on lines of its own, cut
-/// every `width` cells: a serial or a path is shown whole, if broken.
+/// spaces indent its first line, if the first word fits after them.  The
+/// spaces between two words on one line are kept as they are (two after a
+/// full stop stay two); at a break they go.  A word longer than the width
+/// goes on lines of its own, cut every `width` cells: a serial or a path
+/// is shown whole, if broken.
 pub fn wrap(t: &Clean, width: usize) -> Vec<Clean> {
+    // autorewritten
     let width = width.max(1);
     let mut lines = Vec::new();
     for para in t.as_str().split('\n') {
-        let mut cur = String::new();
-        let mut cur_w = 0;
-        let mut started = false;
-        let mut spaces = 0;
-        // Each word with the spaces before it; the leading ones indent.
-        let mut words: Vec<(usize, &str)> = Vec::new();
-        for piece in para.split(' ') {
-            if piece.is_empty() {
-                spaces += 1;
+        // Only ' ' parts words: plain `trim` would take no-break spaces too.
+        let mut rest = para.trim_end_matches(' ');
+        // While a character stands past the width, the rest needs a break.
+        while let Some((end, past)) = rest.char_indices().nth(width) {
+            let gap = if past == ' ' {
+                Some(end)
             } else {
-                words.push((spaces + usize::from(!words.is_empty()), piece));
-                spaces = 0;
+                rest[..end].rfind(' ')
+            };
+            if let Some(gap) = gap {
+                let line = rest[..gap].trim_end_matches(' ');
+                // Nothing but spaces: an indent too wide for its word.  It
+                // goes, and leaves no empty line.
+                if !line.is_empty() {
+                    lines.push(Clean(line.to_string()));
+                }
+                rest = rest[gap..].trim_start_matches(' ');
+            } else {
+                // One word fills the width and goes on.
+                lines.push(Clean(rest[..end].to_string()));
+                rest = &rest[end..];
             }
         }
-        for (i, (sp, word)) in words.into_iter().enumerate() {
-            let ww = word.chars().count();
-            // The indent counts only if the word fits after it.
-            let sep = if started || (i == 0 && sp + ww <= width) { sp } else { 0 };
-            if cur_w + sep + ww <= width {
-                cur.extend(std::iter::repeat(' ').take(sep));
-                cur.push_str(word);
-                cur_w += sep + ww;
-                started = true;
-                continue;
-            }
-            // It doesn't fit: the line so far ends, the word starts the next.
-            if started {
-                lines.push(Clean(std::mem::take(&mut cur)));
-            }
-            let mut chars: Vec<char> = word.chars().collect();
-            while chars.len() > width {
-                lines.push(Clean(chars.drain(..width).collect()));
-            }
-            cur_w = chars.len();
-            cur = chars.into_iter().collect();
-            started = true;
-        }
-        lines.push(Clean(cur));
+        lines.push(Clean(rest.to_string()));
     }
     lines
 }
@@ -227,7 +218,7 @@ pub fn wrap(t: &Clean, width: usize) -> Vec<Clean> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{fuzz_cases, Rng};
+    use crate::testkit::{Rng, fuzz_cases};
 
     fn l(s: &str) -> Clean {
         Clean::line(s, cap::LINE)
@@ -237,19 +228,30 @@ mod tests {
     fn controls_and_escapes_become_question_marks() {
         assert_eq!(l("a\x1b[31mb\u{9b}1m\x07\x7f\n").as_str(), "a?[31mb?1m???");
         assert_eq!(l("tab\there").as_str(), "tab here");
-        assert_eq!(Clean::text("one\r\ntwo\nthree\r", cap::LINE).as_str(), "one\ntwo\nthree?");
+        assert_eq!(
+            Clean::text("one\r\ntwo\nthree\r", cap::LINE).as_str(),
+            "one\ntwo\nthree?"
+        );
         assert_eq!(l("\u{202e}evil\u{200b}\u{feff}").as_str(), "?evil??");
     }
 
     #[test]
     fn the_width_one_table() {
-        assert_eq!(l("Łódź Ελλάδα Москва é ñ ß").as_str(), "Łódź Ελλάδα Москва é ñ ß");
+        assert_eq!(
+            l("Łódź Ελλάδα Москва é ñ ß").as_str(),
+            "Łódź Ελλάδα Москва é ñ ß"
+        );
         // Wide, emoji, combining, private use, soft hyphen, unassigned Greek.
-        assert_eq!(l("中😀e\u{301}\u{e000}\u{ad}\u{378}\u{483}").as_str(), "??e?????");
+        assert_eq!(
+            l("中😀e\u{301}\u{e000}\u{ad}\u{378}\u{483}").as_str(),
+            "??e?????"
+        );
         for c in ['\u{a0}', '\u{ff}', '\u{24f}', '\u{3c9}', '\u{4ff}'] {
             assert!(allowed(c), "{c:?}");
         }
-        for c in ['\u{80}', '\u{9f}', '\u{250}', '\u{300}', '\u{36f}', '\u{500}', '\u{2500}'] {
+        for c in [
+            '\u{80}', '\u{9f}', '\u{250}', '\u{300}', '\u{36f}', '\u{500}', '\u{2500}',
+        ] {
             assert!(!allowed(c), "{c:?}");
         }
     }
@@ -283,16 +285,25 @@ mod tests {
         assert_eq!(s.truncate(1).as_str(), ">");
         assert_eq!(s.truncate(0).as_str(), "");
         let t = Clean::text("a\n\nb", 10);
-        assert_eq!(t.lines().iter().map(Clean::as_str).collect::<Vec<_>>(), ["a", "", "b"]);
+        assert_eq!(
+            t.lines().iter().map(Clean::as_str).collect::<Vec<_>>(),
+            ["a", "", "b"]
+        );
     }
 
     fn w(s: &str, width: usize) -> Vec<String> {
-        wrap(&Clean::text(s, cap::PROBLEM), width).iter().map(|c| c.as_str().to_string()).collect()
+        wrap(&Clean::text(s, cap::PROBLEM), width)
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect()
     }
 
     #[test]
     fn wrap_at_words() {
-        assert_eq!(w("the quick brown fox jumps", 10), ["the quick", "brown fox", "jumps"]);
+        assert_eq!(
+            w("the quick brown fox jumps", 10),
+            ["the quick", "brown fox", "jumps"]
+        );
         assert_eq!(w("a  b   c", 10), ["a  b   c"]);
         assert_eq!(w("One.  Two.  Three.", 11), ["One.  Two.", "Three."]);
         assert_eq!(w("trailing   ", 20), ["trailing"]);
@@ -304,13 +315,22 @@ mod tests {
 
     #[test]
     fn a_long_word_goes_on_lines_of_its_own() {
-        assert_eq!(w("serial ABCDEFGHIJKLMNOPQRSTUVWXYZ end", 10), ["serial", "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ end"]);
+        assert_eq!(
+            w("serial ABCDEFGHIJKLMNOPQRSTUVWXYZ end", 10),
+            ["serial", "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ end"]
+        );
         assert_eq!(w("ABCDEFGHIJ", 5), ["ABCDE", "FGHIJ"]);
     }
 
     #[test]
     fn our_strings_pass_unchanged() {
-        for s in ["BackOtter rescue", "<  OK  >", "^ more above", "Tab: move | Enter: choose", "a\nb"] {
+        for s in [
+            "BackOtter rescue",
+            "<  OK  >",
+            "^ more above",
+            "Tab: move | Enter: choose",
+            "a\nb",
+        ] {
             assert_eq!(Clean::ours(s).as_str(), s);
         }
     }
@@ -320,9 +340,29 @@ mod tests {
     /// emoji, the width-1 table's letters, and their neighbours.
     pub(crate) fn hostile(r: &mut Rng, max: usize) -> String {
         const PICKS: &[&str] = &[
-            "\x1b[2J", "\x1b]0;title\x07", "\x1bP", "\u{9b}31m", "\r\n", "\n", "\t", "\x7f", "\u{202e}",
-            "\u{200b}", "\u{feff}", "e\u{301}", "中", "😀", "\u{e000}", "\u{ad}", "Łódź", "Ελλάδα",
-            "Москва", "\u{483}", "\u{378}", "\u{10ffff}", "\u{2500}",
+            "\x1b[2J",
+            "\x1b]0;title\x07",
+            "\x1bP",
+            "\u{9b}31m",
+            "\r\n",
+            "\n",
+            "\t",
+            "\x7f",
+            "\u{202e}",
+            "\u{200b}",
+            "\u{feff}",
+            "e\u{301}",
+            "中",
+            "😀",
+            "\u{e000}",
+            "\u{ad}",
+            "Łódź",
+            "Ελλάδα",
+            "Москва",
+            "\u{483}",
+            "\u{378}",
+            "\u{10ffff}",
+            "\u{2500}",
         ];
         let n = r.below(max as u64 + 1) as usize;
         let mut s = String::new();
@@ -347,13 +387,24 @@ mod tests {
             let s = hostile(&mut r, 24);
             let cap = 1 + r.below(40) as usize;
             let text = r.below(2) == 0;
-            let c = if text { Clean::text(&s, cap) } else { Clean::line(&s, cap) };
+            let c = if text {
+                Clean::text(&s, cap)
+            } else {
+                Clean::line(&s, cap)
+            };
             assert!(c.width() <= cap, "case {case}: {s:?} cap {cap}: {c:?}");
             for ch in c.chars() {
-                assert!(allowed(ch) || (text && ch == '\n'), "case {case}: {s:?} gave {ch:?}");
+                assert!(
+                    allowed(ch) || (text && ch == '\n'),
+                    "case {case}: {s:?} gave {ch:?}"
+                );
             }
             assert_eq!(c.width(), c.as_str().chars().count());
-            let again = if text { Clean::text(c.as_str(), cap) } else { Clean::line(c.as_str(), cap) };
+            let again = if text {
+                Clean::text(c.as_str(), cap)
+            } else {
+                Clean::line(c.as_str(), cap)
+            };
             assert_eq!(again, c, "case {case}: not idempotent");
             for lines in [Lines::Utf8, Lines::Dec, Lines::Ascii] {
                 for ch in c.chars().filter(|&ch| ch != '\n') {
@@ -364,7 +415,10 @@ mod tests {
             }
             let width = 1 + r.below(30) as usize;
             for line in wrap(&c, width) {
-                assert!(line.width() <= width, "case {case}: {line:?} wider than {width}");
+                assert!(
+                    line.width() <= width,
+                    "case {case}: {line:?} wider than {width}"
+                );
                 assert!(!line.as_str().contains('\n'));
             }
         }

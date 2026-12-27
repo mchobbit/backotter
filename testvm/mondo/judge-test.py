@@ -17,8 +17,10 @@ The records aren't in the repository.  Those of debian13-4kn, zorin18-ext4, neon
 elementary8, ubuntu26-uefi and rocky10-old are needed, and judged too are the others of
 WANT that are there.  Of stage 3 all of WANT3 are needed; they have a real btrfs or NILFS2.
 """
+import bz2
 import contextlib
 import copy
+import glob
 import gzip
 import importlib.util
 import io
@@ -453,6 +455,51 @@ def lists_not(p):
     return lambda c: setattr(c.files, "sets", {k: v for k, v in c.files.sets.items() if k != p})
 
 
+def socket(p, star=True):
+    """A socket P, on the source alone and in Mondo's list, that star said it can't store."""
+    def plant(c):
+        c.path(p, "a", type="socket", mode=0o666, uid=0, gid=0, mtime=1, atime=1, xattrs={})
+        c.files.sets = {**c.files.sets, p: {0}}
+        c.files.sockets = {p} if star else set()
+    return plant
+
+
+def mended(plant):
+    """PLANT in rocky10-old without the one fault that is known of it (WANT), so that it can pass."""
+    has = lambda c: {k: v for k, v in c.files.a[RPMDB].items() if k in ("holes", "hole_blocks", "blocks")}
+    return several(plant, lambda c: c.path(RPMDB, **has(c)))
+
+
+def not_as(line):
+    """One more line among what unpack says isn't as in the backup."""
+    return text("restore/unpack.out", lambda t: re.sub(r"^(Not as in the backup) \((\d+)\):$", lambda m: f"{m[1]} ({int(m[2]) + 1}):\n  {line}", t, count=1, flags=re.M))
+
+
+def stand_in(p, **new):
+    """P of /dev below devtmpfs, as in a maker's image: a file without contents, or a link."""
+    return lambda c: c.path(p, "a", **{**c.files.b[p], "type": "file", "size": 0, **new})
+
+
+def aside(a=0, b=2048, size=None, mapped=((1 << 20, (5 << 19) + 7728 - (1 << 20)),), name=None):
+    """The file SET_ASIDE as journald leaves one: A blocks of holes on the source, B restored,
+    and star's map of it in the set, by default with a hole of 1 MiB."""
+    def plant(c):
+        c.path(SET_ASIDE, "a", hole_blocks=a, holes=bool(a))
+        c.path(SET_ASIDE, hole_blocks=b, holes=bool(b))
+        length = size or c.files.a[SET_ASIDE]["size"]
+        n = c.files.one_set(SET_ASIDE)
+        for old in glob.glob(f"{c.dir}/medium/archives/{n}.star*"):
+            os.remove(c.own(f"medium/archives/{os.path.basename(old)}"))
+        c.own("medium/archives/filelist.0")     # so that the directory is this copy's own
+        head = bytearray(512)
+        for at, field in (0, b"/" + (name or SET_ASIDE).encode()), (124, b"%011o " % (512 + sum(x for _, x in mapped))), (156, b"S"), (452, b"%011o " % length):
+            head[at:at + len(field)] = field
+        pairs = b"".join(b"%011o %011o " % x for x in mapped).ljust(512, b"\0")
+        with open(f"{c.dir}/medium/archives/{n}.star.gz", "wb") as f:
+            f.write(bz2.compress(bytes(head) + pairs))
+    return plant
+
+
 def unmounted(at):
     return lambda c: setattr(c.files, "kernels", {k: v for k, v in c.files.kernels.items() if k != at})
 
@@ -588,6 +635,8 @@ NOCOW = 0x800000        # chattr's C
 SNAP = "@rootfs/.snapshots/1/snapshot"
 GONE, NOPOINT, SUBS_OFF = "is lost", "no open point names what became", "restored subvolumes aren't what the layout says"
 
+SOCK, SET_ASIDE, RPMDB = "srv/planted.sock", "var/log/anaconda/journal.log", "usr/lib/sysimage/rpm/rpmdb.sqlite"
+NO_PLACE = "the backup has attributes for it, but it wasn't restored: No such file or directory (os error 2) (set 0)"
 SV, FU, ZN, RPC, QUEUE = "debian13-sv", "fedora44-uefi", "zorin18", "var/lib/nfs/rpc_pipefs", "dev/mqueue/nilfs-cleanerq-64771"
 FE, RPMDB = "fedora44", "usr/lib/sysimage/rpm/rpmdb.sqlite"
 KN, ZO, NE, EL, UB, RO = "debian13-4kn", "zorin18-ext4", "neon24", "elementary8", "ubuntu26-uefi", "rocky10-old"
@@ -747,6 +796,33 @@ PLANTS = [
      judge.READ, "files: acl.*source .*user:1:6.*; Mondo's xattr list none; Mondo's ACL list none; restored none"),
     ("Mondo read it: an ACL that the list has and that isn't restored", UB, several(path(FW, "a", xattrs={ACL: AN_ACL}),
         listed("acl", FW, lambda t: t.replace("group::r--", "user:1:rw-\ngroup::r--\nmask::r--"))), "COMPARE", "files: acl.*fwupd.conf"),
+    # What star can't store, and what it takes for a hole.
+    ("a socket that star refused", RO, mended(socket(SOCK)), None, ""),
+    ("a socket that Mondo listed and star didn't refuse", RO, socket(SOCK, star=False), "COMPARE", f"files: missing.*{SOCK}"),
+    ("a file that star is said to have refused as a socket", RO, several(lose("etc/hostname"), lambda c: setattr(c.files, "sockets", {"etc/hostname"})), "COMPARE", "files: missing.*etc/hostname"),
+    ("unpack.out: no place for a socket's attributes", RO, mended(several(socket(SOCK), not_as(f"/{SOCK}: {NO_PLACE}"))), None, ""),
+    ("unpack.out: no place for the attributes of a socket that star didn't refuse", RO, several(socket(SOCK, star=False), not_as(f"/{SOCK}: {NO_PLACE}")), "COMPARE", "unpack.*attributes for it"),
+    ("unpack.out: no place for a file's attributes", RO, several(lose("etc/hostname"), not_as(f"/etc/hostname: {NO_PLACE}")), "COMPARE", "unpack.*attributes for it"),
+    # bko-mondo's own fault: a socket was neither.  Turn this round once it says so.
+    ("unpack.out: a socket is called gone or unreadable", RO, several(socket(SOCK), not_as(f"/{SOCK}: it is listed, and isn't in the set: gone or unreadable at the time (set 0)")),
+     "COMPARE", "unpack.*gone or unreadable"),
+    ("room set aside, which star saved as a hole", RO, mended(aside()), judge.READ, f"files: holes gained.*{SET_ASIDE}: source 0 blocks of holes; archive 2048; restored 2048"),
+    ("a hole that star's map doesn't have", RO, aside(mapped=((0, (5 << 19) + 7728),)), "COMPARE", "files: holes gained"),
+    ("a hole larger than star's map has it", RO, aside(b=2056), "COMPARE", "files: holes gained"),
+    ("star's map is of a file of another length", RO, aside(size=8 << 20), "COMPARE", "files: holes gained"),
+    ("star's map is of another file", RO, aside(name="var/log/anaconda/planted"), "COMPARE", "files: holes gained"),
+    ("holes gained, and the set isn't here", RO, several(aside(), lambda c: os.remove(f"{c.dir}/medium/archives/{c.files.one_set(SET_ASIDE)}.star.gz")), "COMPARE", "files: holes gained"),
+    ("holes gained by a file that took less room on the source", RO, several(aside(), path(SET_ASIDE, "a", blocks=8)), "COMPARE", "files: holes gained"),
+    # What a maker's image has in /dev, below devtmpfs.
+    ("below devtmpfs: a file for /dev/null", RO, mended(stand_in("dev/null")), None, ""),
+    ("below devtmpfs: a file for /dev/null with something in it", RO, stand_in("dev/null", size=1), "COMPARE", "files: type.*dev/null"),
+    ("below devtmpfs: /dev/null came back as another device", RO, several(stand_in("dev/null"), path("dev/null", rdev=[1, 5])), "COMPARE", "files: type.*dev/null"),
+    ("below devtmpfs: a file for another node", RO, stand_in("dev/zero"), "COMPARE", "files: type.*dev/zero"),
+    ("below devtmpfs: a file for /dev/null, which Mondo didn't list", RO, several(stand_in("dev/null"), lists_not("dev/null")), "COMPARE", "files: type.*dev/null"),
+    ("below devtmpfs: a link for /dev/stdin", RO, mended(stand_in("dev/stdin", type="symlink", target="fd/0")), None, ""),
+    ("below devtmpfs: a link for /dev/stdin to another number", RO, stand_in("dev/stdin", type="symlink", target="fd/1"), "COMPARE", "files: symlink target.*dev/stdin"),
+    ("below devtmpfs: /dev/stdin came back with another number", RO, several(stand_in("dev/stdin", type="symlink", target="fd/0"), path("dev/stdin", target="/proc/self/fd/1")),
+     "COMPARE", "files: symlink target.*dev/stdin"),
     # The label of a mount point, and of nothing else.
     ("the label of a plain directory", RO, label("home", "var_run_t"), "COMPARE", "files: selinux.* home"),
     ("no label on a plain directory", RO, label("mnt", None), "COMPARE", "files: selinux.* mnt"),

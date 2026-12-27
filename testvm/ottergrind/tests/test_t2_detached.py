@@ -35,6 +35,8 @@ def alive(pid):
     except FileNotFoundError:
         if os.path.isdir("/proc/self"):
             return False
+    except ProcessLookupError:      # it ended between the open and the read
+        return False
     try:
         os.kill(pid, 0)
         return True

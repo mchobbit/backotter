@@ -45,6 +45,7 @@ mod kaos;
 mod kdelinux;
 mod kepttable;
 mod linuxlite;
+mod lmde7;
 mod luks_keys;
 mod mageia;
 mod mdwhole;
@@ -1168,6 +1169,7 @@ const DUMPS: &[Dump] = &[
     }),
     ("tuxedo", tuxedo::tuxedo_dump),
     ("mint27", mint27::mint27_dump),
+    ("lmde7", lmde7::lmde7_dump),
     ("deepin", deepin::deepin_dump),
     ("deepin_plain", deepin::deepin_plain_dump),
     ("nitrux", nitrux::nitrux_dump),

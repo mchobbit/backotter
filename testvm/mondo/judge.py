@@ -145,6 +145,9 @@ class Files:
             self.changed = set(open(f"{d}/src-changed", encoding="utf-8", errors="surrogateescape").read().split("\0"))
         log = open(f"{d}/medium/archives/0.mondoarchive.log", "rb").read()
         log = gzip.decompress(log) if log[:2] == b"\x1f\x8b" else log
+        # The subvolumes that the log lists, whether anything mounts them or not: Mindi 3.3 writes
+        # the whole `btrfs subvolume list -a /` there.  Their files aren't in the backup by that.
+        self.log_lists = {os.fsdecode(x) for x in re.findall(rb"^ID \d+ gen \d+ top level \d+ path (?:<FS_TREE>/)?(.+)$", log, re.M)}
         # What star itself says that it can't store.
         self.sockets = {os.fsdecode(x) for x in re.findall(rb"^star: '/(.+)' unsupported file type 'socket'\. Not dumped\.$", log, re.M)}
         # Where a snap was mounted whose image is in the backup and came back whole.
@@ -1057,7 +1060,7 @@ def volumes(layout, both, f):
                 off.append(f"subvolume {p}: " + ("the layout has it, and it isn't there" if p in L else "it is there, and the layout doesn't have it"))
             elif p not in L:
                 n = f.lost[disks[0][0], p]
-                what = f"subvolume {p}{', a snapshot,' if S[p]['snapshot'] else ''} is lost" + (f", and {n} files in it" if n else "")
+                what = f"subvolume {p}{', a snapshot,' if S[p]['snapshot'] else ''} is lost" + (f", and {n} files in it" if n else "") + (", though Mondo's log lists it" if p in f.log_lists else "")
                 differ.append(((i, f"{base}/subvolumes", "lost", p, [hand[p], p] if p in hand else [p] if p in known else []), what))
             elif p not in S:
                 differ.append(((i, f"{base}/subvolumes/{order[p]}", "more", p, []), f"subvolume {p}, which the source doesn't have"))

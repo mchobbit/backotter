@@ -1000,6 +1000,8 @@ PLANTS = [
     ("btrfs: what was mounted by hand is a directory", KN, btrfs(kept=False), None, ""),
     ("btrfs: the snapshot is one again", KN, btrfs(more=(SNAP, "@rootfs/.snapshots")), None, ""),
     ("btrfs: no open point", KN, btrfs(points=False), "SILENT", f"{NOPOINT}.*@old {GONE}, and 2 files.*nested {GONE}"),
+    ("btrfs: no open point, and Mondo's log lists one", KN, several(btrfs(points=False), lambda c: setattr(c.files, "log_lists", {"@old"})),
+     "SILENT", f"{NOPOINT}.*@old {GONE}, and 2 files in it, though Mondo's log lists it;.*nested {GONE}(;|$)"),
     ("btrfs: @home is lost, and the point doesn't name it", KN, btrfs(*(subs(w, drop("@home")) for w in ("layout", "dst"))), "SILENT", f"{NOPOINT}.*@home {GONE}"),
     ("btrfs: @home is lost, and the point names another", KN, btrfs(*(subs(w, drop("@home")) for w in ("layout", "dst")), what="subvolumes: /@home2, x/@home, @home.old"), "SILENT", f"{NOPOINT}.*@home {GONE}"),
     ("btrfs: @home is lost, and the layout has it", KN, btrfs(subs("dst", drop("@home"))), "SILENT", f"{SUBS_OFF}.*@home: the layout has it"),

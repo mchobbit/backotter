@@ -415,6 +415,12 @@ pub struct App {
     pub(crate) confirmed_erase: bool,
     /// Whether the erase that Review confirmed has begun.
     pub(crate) wipe: restore::Wipe,
+    /// The disks as that erase was confirmed for, which Try again looks for
+    /// before it erases them without asking.
+    pub(crate) seen: Option<restore::Seen>,
+    /// Something else may have written them since: Shell was opened, or
+    /// another bko-holt load held the lock.
+    pub(crate) outside: bool,
     /// Why the Disks overview didn't go on, for its notice.
     pub(crate) disks_notice: Option<String>,
     /// The keys (plan kind and group, as bko-holt groups them) the keyboard
@@ -548,6 +554,8 @@ impl App {
             confirmed: Vec::new(),
             confirmed_erase: false,
             wipe: restore::Wipe::Past,
+            seen: None,
+            outside: false,
             disks_notice: None,
             boot_offered: Vec::new(),
             run_dir: None,
@@ -627,9 +635,7 @@ impl App {
                     // What Shell does to the disks can't be seen from
                     // here: Review asks for every confirmation again.
                     self.serials.clear();
-                    if self.wipe == restore::Wipe::Due {
-                        self.wipe = restore::Wipe::Unsure;
-                    }
+                    self.outside = true;
                     return Exit::Shell;
                 }
                 Go::Plain => return Exit::Plain,

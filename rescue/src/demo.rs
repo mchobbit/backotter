@@ -1487,6 +1487,11 @@ impl Follow {
                 let stage = match self.stage_mut(&v) {
                     Some(s) => {
                         s.state = State::Failed;
+                        // One that names a command: it ran, whether or
+                        // not its own event came.
+                        if v.get("n").and_then(Value::as_i64).is_some() {
+                            s.ran = s.ran.max(1);
+                        }
                         s.name.clone()
                     }
                     None => Clean::line(v.get_str("stage").unwrap_or("?"), 32),

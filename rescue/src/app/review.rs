@@ -813,6 +813,8 @@ impl App {
                     }
                     self.serials = typed_of(typed, &shown);
                     self.reviewed = self.runs_of(&l, &p.plan_sha256, open);
+                    self.seen = self.status.clone().map(|st| super::restore::Seen::new(st, shown.clone()));
+                    self.outside = false;
                     self.confirmed = shown;
                     self.confirmed_erase = !go_on;
                     self.wipe = if go_on { super::restore::Wipe::Past } else { super::restore::Wipe::Due };

@@ -677,21 +677,27 @@ def start_again():
     scen = "app-rec-start-again"
     fresh(scen)
     stick(scen)
-    first = open(os.path.join(REC, "04-plan", "stdout")).read()
+    first = json.loads(open(os.path.join(REC, "04-plan", "stdout")).read())
+    # What the old restore made on the disks, which are blank in the recording.
+    of = lambda dev, kind, label=None: {"dev": dev, "type": kind, "label": label, "size_bytes": 1 << 30, "used_bytes": None}
+    for c in first["candidates"]:
+        d = c["node"]
+        if d in ("vdb", "vdc"):
+            c.update(blank=False, contents=[of(d + "1", "vfat"), of(d + "2", "ext4", "boot"), of(d + "3", "linux_raid_member", "lovelace:1")])
     st = status_after_restore()
     st["resume"]["stages"] = ["boot", "close"]
     st["marks"].update(restore_started=True, restore_complete=True)
     st["open"] = {"containers": [{"source": "md1", "node": "/dev/mapper/md1_crypt"}], "pools": [], "mounted": ["/mnt/bko-target"]}
-    write(scen, "10-plan", load("plan"), raw=first)
-    write(scen, "11-plan", load("plan", (), MAPS, 2), raw=first)
-    write(scen, "12-plan", load("plan", KEY, MAPS, 2), raw=first)
+    write(scen, "10-plan", load("plan"), first)
+    write(scen, "11-plan", load("plan", (), MAPS, 2), first)
+    write(scen, "12-plan", load("plan", KEY, MAPS, 2), first)
     write(scen, "13-status", load("status", (), MAPS, 0), st)
     write(scen, "14-status", load("status", KEY, MAPS, 0), st)
     # Review's plans, and Try again's: Go on's, Start again's.
-    write(scen, "15-plan", load("plan", KEY, MAPS, 0, only=True), raw=first)
-    write(scen, "16-plan", load("plan", KEY, MAPS, 2, only=True), raw=first)
+    write(scen, "15-plan", load("plan", KEY, MAPS, 0, only=True), first)
+    write(scen, "16-plan", load("plan", KEY, MAPS, 2, only=True), first)
     srv = ("/srv=ext4",)
-    write(scen, "17-plan", load("plan", KEY, MAPS, 2, only=True, reformat=srv), raw=first)
+    write(scen, "17-plan", load("plan", KEY, MAPS, 2, only=True, reformat=srv), first)
     write(scen, "20-status", load("status", KEY, MAPS, 0, only=True), st)
     write(scen, "21-status", load("status", (), MAPS, 0, only=True, wiped=True), st)
     write(scen, "22-status", load("status", KEY, MAPS, 0, only=True, reformat=srv), st)

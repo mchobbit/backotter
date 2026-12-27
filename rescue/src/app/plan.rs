@@ -827,6 +827,9 @@ pub struct Status {
     pub all_done: bool,
     pub partitioned: Vec<String>,
     pub restore_started: bool,
+    pub restore_complete: bool,
+    /// The boot stage ran to its end on this session's copy.
+    pub booted: bool,
     /// The backup this session's copy there is of, as `--snapshot` named
     /// it; None when bko-holt can't say (a reboot forgot it).
     pub snapshot: Option<String>,
@@ -845,6 +848,10 @@ pub struct Status {
     /// under the target), or status doesn't say: Start again closes
     /// first (J14).
     pub open: bool,
+    /// Each thing open, by its name or path; None when status doesn't say.
+    pub open_what: Option<Vec<String>>,
+    /// The targets whose table or file systems are the layout's (`ours`).
+    pub ours: Vec<String>,
     pub problems: Vec<Problem>,
 }
 
@@ -914,6 +921,8 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         all_done: v.get_bool("all_done") == Some(true),
         partitioned: v.at(&["marks", "partitioned"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
         restore_started: v.at(&["marks", "restore_started"]).and_then(Value::as_bool) == Some(true),
+        restore_complete: v.at(&["marks", "restore_complete"]).and_then(Value::as_bool) == Some(true),
+        booted: v.at(&["marks", "boot"]).and_then(Value::as_bool) == Some(true),
         snapshot: v.at(&["marks", "snapshot"]).and_then(Value::as_str).map(str::to_string),
         recorded: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("recorded") == Some(true)).filter_map(|t| st(t, "node")).collect(),
         // Fail closed: Go on only when bko-holt says it is safe.
@@ -931,6 +940,14 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         // Fail closed: what isn't said is taken as open.
         open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
+        open_what: v.get("open").and_then(|o| {
+            let mut all = Vec::new();
+            for k in ["containers", "pools", "mounted"] {
+                all.extend(o.get(k)?.as_array()?.iter().map(|x| format!("{k} {}", x.compact())));
+            }
+            Some(all)
+        }),
+        ours: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("ours") == Some(true)).filter_map(|t| st(t, "node")).collect(),
         problems: v.arr_at(&["problems"]).iter().map(problem).collect(),
     })
 }

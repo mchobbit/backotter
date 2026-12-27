@@ -11669,6 +11669,7 @@ mod tests {
             "atimes.before.dev.gz",
             "atimes.before.run.gz",
             "grub-meta",
+            "no-label",
             "easyos-wkgdir-times",
             "easyos-xloaded-times",
             "slackware-initrd",

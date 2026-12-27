@@ -34,6 +34,7 @@ pub(crate) fn marker() -> String {
 /// - LVM's devices directory and its parent's mtime (commands.rs, `boot`),
 ///   with their .new names while they're made;
 /// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
+/// - which paths of /etc/kernel had no `SELinux` label (load/nolabel.rs);
 /// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
 /// - what Slackware's mkinitrd changes beside its image (commands.rs,
 ///   `mkinitrd_wrap`), with its .new name while it's made or removed;
@@ -47,9 +48,10 @@ pub(crate) fn marker() -> String {
 /// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
 /// boot stage that ended too: run again, it still has the restore's, and the
 /// tree may have those of what read it since.
-pub(crate) fn groups() -> [(&'static str, Vec<String>); 7] {
+pub(crate) fn groups() -> [(&'static str, Vec<String>); 8] {
     let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
     let grub = super::grubmeta::list_path();
+    let no_label = super::nolabel::list_path();
     [
         (
             "LVM's devices file",
@@ -63,6 +65,10 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 7] {
         (
             "the metadata of GRUB's files",
             vec![format!("{grub}.new"), grub],
+        ),
+        (
+            "which files of /etc/kernel had no SELinux label",
+            vec![format!("{no_label}.new"), no_label],
         ),
         (
             "the times of EasyOS's running flags",

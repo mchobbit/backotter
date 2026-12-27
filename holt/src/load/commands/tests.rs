@@ -2044,7 +2044,7 @@ fn reformat_refuses_either_fit() {
     assert!(!b.problems.iter().any(|p| p.contains("don't go together")), "{:?}", b.problems);
 }
 
-fn built_from(json: &str, extra: &[&str]) -> Built {
+pub(crate) fn built_from(json: &str, extra: &[&str]) -> Built {
     let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
     let mut a = vec!["l.json".to_string()];
     a.extend(extra.iter().map(ToString::to_string));

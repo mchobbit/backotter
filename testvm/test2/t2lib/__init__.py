@@ -55,7 +55,7 @@ HOLT_SPEC, AUDIT_LEDGER = "docs/design/holt-json.md", "docs/audit-ledger.md"
 MONDO_READ = ("mondo/src", "mondo/tests/fixtures/layout")
 COMMIT_SCOPE = ("rescue", HOLT_SPEC, AUDIT_LEDGER, "mondo")
 EXCLUDE_NAMES = ("__pycache__", ".DS_Store")
-EXCLUDE_PREFIXES = ("holt/target/",)
+EXCLUDE_PREFIXES = ("holt/target/", "testvm/og2/targets/target/")   # cargo's output; copies.py's too
 
 # The KVM test hosts, from testvm/hosts.json (hosts.py, the one table).
 # KNOWN_HOSTS: what --hosts may name (the enabled rows).  DEFAULT_HOSTS: the
@@ -268,7 +268,7 @@ def mac_ledger_file():
 # --- paths --------------------------------------------------------------------------
 
 def excluded(relpath):
-    """True for what copies and sources leave out: __pycache__/, *.pyc, .DS_Store, holt/target/."""
+    """True for what copies and sources leave out: __pycache__/, *.pyc, .DS_Store, EXCLUDE_PREFIXES."""
     parts = relpath.split("/")
     if any(p in EXCLUDE_NAMES for p in parts) or relpath.endswith(".pyc"):
         return True

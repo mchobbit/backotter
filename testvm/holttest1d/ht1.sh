@@ -4965,11 +4965,13 @@ src_record_beside() {  # KIB
 # Not asked for: a raw volume (rawvol_stage's), a tmpfs, and a btrfs subvolume
 # that lies at its path inside /'s own, which / shows with no mount: microos's
 # /etc, in each slot, whose fstab line vm-mount can't resolve.
+# findmnt escapes a name byte by byte (e acute: \xc3\xa9); what isn't UTF-8
+# becomes U+FFFD, as in bko-holt's dump.
 unmounted_sources() {
     python3 -I - "$@" <<'PY'
-import json, re, sys
+import json, os, re, sys
 dump, mp, targets = sys.argv[1:]
-have = {re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m[1], 16)), t) for t in targets.splitlines()}
+have = {re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), os.fsencode(t)).decode(errors="replace") for t in targets.splitlines()}
 sources = json.load(open(dump))["storage"]["backup_sources"]
 inside = [(s["device"], s["subvol"].rstrip("/")) for s in sources if s["path"] == "/" and s["subvol"]]
 for s in sources:

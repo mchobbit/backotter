@@ -42,7 +42,7 @@ class Mounts(unittest.TestCase):
     def backup(self, sources, mounted, dump=None):
         """phase_backup's lines for a dump with SOURCES and a tree with MOUNTED (paths of the guest)."""
         if dump is None:
-            dump = json.dumps({"storage": {"backup_sources": sources}})
+            dump = json.dumps({"storage": {"backup_sources": sources}}, ensure_ascii=False)
         (self.r / "dumps/src.json").write_text(dump)
         (self.r / "targets").write_text("".join(f"{self.r}/mp{'' if m == '/' else m}\n" for m in mounted))
         text = HT1.read_text()
@@ -92,7 +92,11 @@ class Mounts(unittest.TestCase):
         self.left_out("/var/www", [source("/", "btrfs", subvol="/root"), source("/var/www", "btrfs", subvol="/root/var/www/html")], ["/"])
 
     def test_a_name_findmnt_escapes(self):
-        self.good([source("/"), source("/srv/a b")], ["/", r"/srv/a\x20b"])
+        # Every byte of a character that isn't ASCII, also in a UTF-8 locale.
+        self.good([source("/"), source("/srv/a b"), source("/srv/é x")], ["/", r"/srv/a\x20b", r"/srv/\xc3\xa9\x20x"])
+        self.left_out("/srv/é x", [source("/"), source("/srv/é x")], ["/", r"/srv/\xc3\xa8\x20x"])
+        # bko-holt's dump has U+FFFD for what isn't UTF-8.
+        self.good([source("/"), source("/srv/caf\ufffd")], ["/", r"/srv/caf\xe9"])
 
     def test_what_cannot_be_read_is_the_harness_s(self):
         for kw in ({"dump": "{"}, {"dump": '{"storage": {}}'}, {"mounted": []}):

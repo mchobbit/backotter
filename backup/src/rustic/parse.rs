@@ -817,128 +817,233 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use super::PackTrouble::{
+        Cache, Corrupt, IndexOnly, Lost, Missing, NotIndexed, Other, Unreadable,
+    };
     use super::*;
+    use bko_holt::json;
 
     const A: &str = "58e6d50e46218b9aa5f58b62ee74ac5c2198bea560ccca33c48aa8ba4e1d7a01";
     const B: &str = "7c2c22f2f2304352068eb776886da960c44e99e24cb02589bc5b3f027edce2af";
     const C: &str = "65a5cd1d78354fedc8867ba09276a2d8a255e86d0f01078072334baef40f1c15";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const NOON: &str = "2026-12-16T12:00:00Z";
+    const NONE: [&str; 0] = [];
 
-    fn snap_json(id: &str, time: &str, tags: &str, extra: &str) -> String {
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// A snapshot as rustic-bko writes it; MORE is further fields, each
+    /// with a comma before it.
+    fn snap_json(id: &str, time: &str, more: &str) -> String {
         format!(
-            r#"{{"time":"{time}","program_version":"rustic 0.12.0+backotter.8","tree":"e1","paths":["/"],"hostname":"h1","username":"","uid":0,"gid":0,"tags":[{tags}]{extra},"id":"{id}"}}"#
+            r#"{{"time":"{time}","program_version":"rustic 0.12.0+backotter.8","tree":"e1","paths":["/"],"hostname":"h1","username":"","uid":0,"gid":0{more},"id":"{id}"}}"#
         )
     }
 
-    #[test]
-    fn times() {
-        assert_eq!(utc("1970-01-01T00:00:00Z"), Some((0, 0)));
-        assert_eq!(
-            utc("2026-12-16T03:01:04.38034483+01:00"),
-            Some((1_797_386_464, 380_344_830))
-        );
-        assert_eq!(
-            utc("2026-12-16T02:01:04.38034483Z").unwrap().0,
-            1_797_386_464
-        );
-        assert_eq!(utc("2000-03-01T00:00:00-00:30").unwrap().0, 951_870_600);
-        assert_eq!(
-            utc("2026-12-16T03:01:04.1234567891Z").unwrap().1,
-            123_456_789
-        );
-        for bad in [
-            "",
-            "2026-12-16",
-            "2026-12-16T03:01:04",
-            "2026-13-16T03:01:04Z",
-            "2026-12-16T03:01:04.Z",
-            "2026-12-16T03:01:04+0100",
-            "2026-12-16T03:01:04Zx",
-        ] {
-            assert_eq!(utc(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn snapshots_grouped_or_flat() {
-        let grouped = format!(
-            r#"[{{"group_key":{{"hostname":"h1","label":"","paths":["/"]}},"snapshots":[{},{}]}}]"#,
-            snap_json(
-                B,
-                "2026-12-16T03:01:05+01:00",
-                r#""bko-unchecked""#,
-                &format!(r#","original":"{A}""#)
-            ),
-            snap_json(
-                C,
-                "2026-12-16T02:01:04Z",
-                r#""bko-unchecked","excluded:/x""#,
-                r#","summary":{"error_count":2,"files_new":1}"#
-            ),
-        );
-        let s = snapshots(&grouped).unwrap();
-        // Oldest first: C (02:01:04Z) before B (02:01:05Z).
-        assert_eq!(
-            s.iter().map(|s| &s.id[..8]).collect::<Vec<_>>(),
-            ["65a5cd1d", "7c2c22f2"]
-        );
-        assert_eq!(s[0].error_count, 2);
-        assert!(s[0].has_tag("excluded:/x"));
-        assert_eq!(s[1].original.as_deref(), Some(A));
-        assert_eq!(s[1].first_id(), A);
-        assert_eq!(s[0].first_id(), C);
-        assert_eq!(s[1].paths, ["/"]);
-        // Its own ID as its original (rustic-bko's for one never saved
-        // anew): none.
-        let flat = format!(
-            "[{}]\n",
-            snap_json(
-                A,
-                "2026-12-16T03:01:04Z",
-                "",
-                &format!(r#","original":"{A}""#)
-            )
-        );
-        let f = snapshots(&flat).unwrap();
-        assert_eq!(f[0].original, None);
-        assert_eq!(f[0].first_id(), A);
-        assert_eq!(f[0].tags, Vec::<String>::new());
-        assert_eq!(f[0].error_count, 0);
-        assert_eq!(snapshots("[]").unwrap(), []);
-        for bad in [
-            "",
-            "{}",
-            r#"[{"snapshots":{}}]"#,
-            r#"[{"id":"x","time":"2026-12-16T03:01:04Z"}]"#,
-            &format!(r#"[{{"id":"{A}"}}]"#),
-            &format!(r#"[{{"id":"{A}","time":"2026-12-16T03:01:04Z","tags":"x"}}]"#),
-            &format!(r#"[{{"id":"{A}","time":"2026-12-16T03:01:04Z","original":"abc"}}]"#),
-        ] {
-            assert!(snapshots(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn renamed_as_bko_store() {
-        let mk = |id: &str, orig: Option<&str>, t: i64| Snapshot {
+    /// The snapshot ID, first saved as ORIGINAL, SECS after 1970.
+    fn snap(id: &str, original: Option<&str>, secs: i64) -> Snapshot {
+        // autorewritten
+        Snapshot {
             id: id.into(),
-            original: orig.map(Into::into),
+            original: original.map(Into::into),
             tree: String::new(),
             time: String::new(),
-            utc: (t, 0),
+            utc: (secs, 0),
             hostname: String::new(),
             label: String::new(),
             paths: vec![],
             tags: vec![],
             error_count: 0,
-        };
-        let snaps = [
-            mk(A, None, 1),
-            mk(B, Some(C), 2),
-            mk(&"d".repeat(64), Some(C), 3),
+        }
+    }
+
+    fn id_of(snap: Option<&Snapshot>) -> Option<&str> {
+        snap.map(|s| s.id.as_str())
+    }
+
+    #[test]
+    fn whole_and_shortened_ids() {
+        // autorewritten
+        assert!(is_id(A));
+        for bad in ["", &A[1..], &format!("{A}0"), &A.to_uppercase()] {
+            assert!(!is_id(bad), "{bad}");
+        }
+        for good in ["12345678", "0a5a616e9", A] {
+            assert!(is_id_prefix(good), "{good}");
+        }
+        for bad in ["", "1234567", "1234567g", "ABCDEF12", &format!("{A}0")] {
+            assert!(!is_id_prefix(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn snapshots_grouped_or_flat() {
+        // autorewritten
+        // B is saved from A, a second after C.
+        let b = snap_json(
+            B,
+            "2026-12-16T03:01:05+01:00",
+            &format!(r#","tags":["bko-unchecked"],"original":"{A}""#),
+        );
+        let c = snap_json(
+            C,
+            "2026-12-16T02:01:04Z",
+            r#","label":"l1","tags":["bko-unchecked","excluded:/x"],"summary":{"error_count":2,"files_new":1}"#,
+        );
+        let grouped = format!(
+            r#"[{{"group_key":{{"hostname":"h1","label":"","paths":["/"]}},"snapshots":[{b},{c}]}}]"#
+        );
+        let want = [
+            Snapshot {
+                id: C.into(),
+                original: None,
+                tree: "e1".into(),
+                time: "2026-12-16T02:01:04Z".into(),
+                utc: (1_797_386_464, 0),
+                hostname: "h1".into(),
+                label: "l1".into(),
+                paths: vec!["/".into()],
+                tags: vec!["bko-unchecked".into(), "excluded:/x".into()],
+                error_count: 2,
+            },
+            Snapshot {
+                id: B.into(),
+                original: Some(A.into()),
+                tree: "e1".into(),
+                time: "2026-12-16T03:01:05+01:00".into(),
+                utc: (1_797_386_465, 0),
+                hostname: "h1".into(),
+                label: String::new(),
+                paths: vec!["/".into()],
+                tags: vec!["bko-unchecked".into()],
+                error_count: 0,
+            },
         ];
-        assert_eq!(renamed(&snaps, A).unwrap().id, A);
-        assert_eq!(renamed(&snaps, C).unwrap().id, "d".repeat(64));
-        assert!(renamed(&snaps, &"e".repeat(64)).is_none());
+        assert_eq!(snapshots(&grouped).unwrap(), want);
+        assert_eq!(snapshots(&format!(" [{b},{c}]\n")).unwrap(), want);
+        assert_eq!(
+            snapshots(&format!(r#"[{b},{{"snapshots":[{c}]}}]"#)).unwrap(),
+            want
+        );
+        assert_eq!(snapshots("\u{a0}[]\n").unwrap(), []);
+
+        assert!(want[0].has_tag("excluded:/x"));
+        assert!(!want[0].has_tag("excluded:"));
+        assert_eq!(want[0].first_id(), C);
+        assert_eq!(want[1].first_id(), A);
+
+        // Saved in the same second: by ID.
+        let same = format!("[{},{}]", snap_json(B, NOON, ""), snap_json(A, NOON, ""));
+        let same = snapshots(&same).unwrap();
+        assert_eq!([&same[0].id, &same[1].id], [A, B]);
+    }
+
+    #[test]
+    fn fields_a_snapshot_may_lack() {
+        // autorewritten
+        let read = |more: &str| {
+            let object = format!(r#"{{"id":"{A}","time":"{NOON}"{more}}}"#);
+            snapshot(&json::parse(&object).unwrap()).unwrap()
+        };
+        let bare = read("");
+        assert_eq!((&*bare.tree, &*bare.hostname, &*bare.label), ("", "", ""));
+        assert_eq!((bare.paths.len(), bare.tags.len()), (0, 0));
+        assert_eq!((&bare.original, bare.error_count), (&None, 0));
+        for same in [
+            r#","original":null,"paths":null,"tags":null,"summary":null"#,
+            r#","tree":1,"hostname":null,"label":[],"tags":[],"summary":{}"#,
+            // Its own ID as its original (rustic-bko's for one never saved
+            // anew): none.
+            &format!(r#","original":"{A}""#),
+        ] {
+            assert_eq!(read(same), bare, "{same}");
+        }
+    }
+
+    /// Which error a snapshot gives, also with every later field bad too.
+    #[test]
+    fn what_a_bad_snapshot_says() {
+        // autorewritten
+        let fields = [
+            (r#""id":1"#, r#"snapshot: no "id" string"#),
+            (r#""id":"x""#, r#"snapshot: id "x" isn't an ID"#),
+            (
+                r#""original":"abc""#,
+                "snapshot 58e6d50e: original isn't an ID",
+            ),
+            (r#""original":7"#, "snapshot 58e6d50e: original isn't an ID"),
+            (r#""time":null"#, r#"snapshot 58e6d50e: no "time" string"#),
+            (
+                r#""time":"noon""#,
+                r#"snapshot 58e6d50e: time "noon" isn't RFC 3339"#,
+            ),
+            (
+                r#""paths":"/""#,
+                r#"snapshot 58e6d50e: "paths" isn't a list"#,
+            ),
+            (
+                r#""paths":["/",1]"#,
+                r#"snapshot 58e6d50e: "paths" holds a non-string"#,
+            ),
+            (r#""tags":{}"#, r#"snapshot 58e6d50e: "tags" isn't a list"#),
+            (
+                r#""summary":{"error_count":-1}"#,
+                "snapshot 58e6d50e: summary.error_count isn't a count",
+            ),
+        ];
+        // Of two fields with one name the first is read, so a bad one here
+        // takes the place of the good one after it.
+        let good = format!(r#""id":"{A}","time":"{NOON}""#);
+        for (at, (field, want)) in fields.iter().enumerate() {
+            let and_later: Vec<&str> = fields[at..].iter().map(|(field, _)| *field).collect();
+            for bad in [(*field).to_string(), and_later.join(",")] {
+                let list = format!("[{{{bad},{good}}}]");
+                assert_eq!(snapshots(&list).unwrap_err(), *want, "{list}");
+            }
+        }
+    }
+
+    #[test]
+    fn not_a_list_of_snapshots() {
+        // autorewritten
+        for (bad, want) in [
+            ("{}", "snapshots --json: not a list"),
+            (
+                r#"[{"snapshots":{}}]"#,
+                "snapshots --json: a group's snapshots isn't a list",
+            ),
+            (
+                r#"[{"snapshots":null}]"#,
+                "snapshots --json: a group's snapshots isn't a list",
+            ),
+            ("[1]", r#"snapshot: no "id" string"#),
+        ] {
+            assert_eq!(snapshots(bad).unwrap_err(), want, "{bad}");
+        }
+        assert!(
+            snapshots("")
+                .unwrap_err()
+                .starts_with("snapshots --json: ParseError")
+        );
+    }
+
+    #[test]
+    fn renamed_as_bko_store() {
+        // autorewritten
+        let snaps = [
+            snap(A, None, 1),
+            snap(D, Some(C), 3),
+            snap(B, Some(C), 2),
+            snap("later copy", Some(A), 9),
+        ];
+        assert_eq!(id_of(renamed(&snaps, A)), Some(A));
+        assert_eq!(id_of(renamed(&snaps, C)), Some(D));
+        assert_eq!(id_of(renamed(&snaps, &"e".repeat(64))), None);
+        // Of two as new as each other, the last.
+        let equal = [snap(B, Some(C), 2), snap(D, Some(C), 2)];
+        assert_eq!(id_of(renamed(&equal, C)), Some(D));
     }
 
     /// A tag change on ID is followed to what it saved, also with an older
@@ -946,74 +1051,124 @@ mod tests {
     /// from it.
     #[test]
     fn retagged_past_an_older_copy() {
-        let d = "d".repeat(64);
-        let mk = |id: &str, orig: Option<&str>, tag: &str| {
-            let orig = orig.map_or_else(String::new, |o| format!(r#","original":"{o}""#));
-            let tag = format!(r#","tags":["{tag}"]{orig}"#);
-            let s = snap_json(id, "2026-12-16T03:01:04Z", "", &tag);
-            snapshot(&json::parse(&s).unwrap()).unwrap()
-        };
-        let old = mk(A, None, "bko-unchecked");
-        let id = |s: Option<&Snapshot>| s.map(|s| s.id.clone());
-        // B, first saved as A, now D; A beside it, or not.
-        let before = [old.clone(), mk(B, Some(A), "x")];
-        let after = [old.clone(), mk(&d, Some(A), "y")];
-        assert_eq!(id(retagged(&before, &after, B)), Some(d.clone()));
-        assert_eq!(id(retagged(&before[1..], &after[1..], B)), Some(d.clone()));
+        // autorewritten
+        let [a, b, d] = [snap(A, None, 1), snap(B, Some(A), 1), snap(D, Some(A), 1)];
+        // B, first saved as A, is D after it; A beside it, or not.
+        let before = [a.clone(), b.clone()];
+        let after = [a.clone(), d.clone()];
+        assert_eq!(id_of(retagged(&before, &after, B)), Some(D));
+        assert_eq!(id_of(retagged(&before[1..], &after[1..], B)), Some(D));
         // The older copy itself changed, the newer one beside it.
-        let after = [before[1].clone(), mk(&d, Some(A), "y")];
-        assert_eq!(id(retagged(&before, &after, A)), Some(d));
+        assert_eq!(id_of(retagged(&before, &[b, d], A)), Some(D));
         // Tagged so already: nothing saved, B as it was.
-        assert_eq!(id(retagged(&before, &before, B)), Some(B.into()));
-        // Gone, and nothing new; or not there at all.
-        assert_eq!(id(retagged(&before, &before[..1], B)), None);
-        assert_eq!(id(retagged(&before, &before, C)), None);
+        assert_eq!(id_of(retagged(&before, &before, B)), Some(B));
+        // Of two saved from it, the first.
+        let twice = [snap(D, Some(A), 1), snap(C, Some(A), 2)];
+        assert_eq!(id_of(retagged(&before, &twice, B)), Some(D));
+        // Another snapshot's change isn't this one's.
+        let other = [before[1].clone(), snap(C, None, 2)];
+        assert_eq!(id_of(retagged(&before, &other, B)), Some(B));
+        // Gone, and nothing new; or not there before.
+        assert_eq!(id_of(retagged(&before, &[a], B)), None);
+        assert_eq!(id_of(retagged(&before, &other, C)), None);
     }
 
     #[test]
     fn configs() {
-        let c = repo_config(&format!(
-            "{{\"version\":2,\"id\":\"{A}\",\"chunker_polynomial\":\"3f281b98d6bf63\"}}\n"
-        ))
-        .unwrap();
+        // autorewritten
         assert_eq!(
-            c,
-            RepoConfig {
+            repo_config(&format!(
+                "\u{a0}{{\"version\":2,\"id\":\"{A}\",\"chunker_polynomial\":\"3f281b98d6bf63\"}}\n"
+            )),
+            Ok(RepoConfig {
                 id: A.into(),
                 version: 2
-            }
+            })
         );
-        assert!(repo_config("").is_err());
-        assert!(repo_config(r#"{"version":2,"id":"eede"}"#).is_err());
-        assert!(repo_config(&format!(r#"{{"id":"{A}"}}"#)).is_err());
+        for (bad, want) in [
+            (r#"{"version":2}"#, r#"cat config: no "id" string"#),
+            (r#"{"id":"eede"}"#, r#"cat config: id "eede" isn't an ID"#),
+            (
+                &*format!(r#"{{"id":"{A}"}}"#),
+                "cat config: no version number",
+            ),
+            (
+                &*format!(r#"{{"id":"{A}","version":"2"}}"#),
+                "cat config: no version number",
+            ),
+        ] {
+            assert_eq!(repo_config(bad).unwrap_err(), want, "{bad}");
+        }
+        assert!(
+            repo_config("")
+                .unwrap_err()
+                .starts_with("cat config: ParseError")
+        );
     }
 
     #[test]
     fn packs_listed() {
-        let out = format!("PackId({A})\n {B}\n\n");
-        assert_eq!(pack_ids(&out).unwrap(), [A, B]);
-        assert_eq!(pack_ids("").unwrap(), Vec::<String>::new());
+        // autorewritten
+        // Doubles stay.
+        let out = format!("PackId({A})\n {B}\n\n \t\nPackId({A})\n");
+        assert_eq!(pack_ids(&out).unwrap(), [A, B, A]);
+        assert_eq!(pack_ids("").unwrap(), NONE);
         // A line of another form fails the list, never shortens it.
         for bad in [
-            format!("PackId({A})\nPackId(short)\n"),
-            format!("{A}\nPackId({B}) mark\n"),
-            format!("Pack {A}\n"),
+            "PackId(short)",
+            &format!("PackId({B}) mark"),
+            &format!("Pack {A}"),
+            &format!("PackId({A}"),
+            &format!("{A})"),
         ] {
-            assert!(pack_ids(&bad).is_err(), "{bad:?}");
+            assert_eq!(
+                pack_ids(&format!("{A}\n {bad}\n{B}\n")).unwrap_err(),
+                format!("list packs: {bad:?} isn't a whole pack ID")
+            );
         }
     }
 
-    fn lines(s: &str) -> Vec<String> {
-        s.lines().map(str::to_string).collect()
+    #[test]
+    fn index_packs_listed() {
+        // autorewritten
+        let out = format!(
+            "Data PackId({A}) 1234 2026-12-16 10:00:00\nTree {B} 99 \n\nData PackId({A}) 1 x\nTree {A}\nTree {B}\n"
+        );
+        assert_eq!(index_pack_ids(&out).unwrap(), [A, B]);
+        assert_eq!(index_tree_pack_ids(&out).unwrap(), [B, A]);
+        assert_eq!(index_pack_ids("").unwrap(), NONE);
+        // Also a line whose type isn't asked for.
+        for bad in ["Data PackId(short) 1 x", A, "Data", &format!("Data ({A})")] {
+            let out = format!("Tree {B}\n{bad}\n");
+            let want = format!("list indexpacks: {bad:?} doesn't name a whole pack ID");
+            assert_eq!(index_pack_ids(&out).unwrap_err(), want);
+            assert_eq!(index_tree_pack_ids(&out).unwrap_err(), want);
+        }
+    }
+
+    #[test]
+    fn added() {
+        let added = |before: &[&str], after: &[&str]| {
+            let strings = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+            added_packs(&strings(before), &strings(after))
+        };
+        assert_eq!(added(&[A, "x"], &["c", B, A, B]), [B, "c"]);
+        assert_eq!(added(&[A, B], &[B]), NONE);
+        assert_eq!(added(&[], &[A]), [A]);
+    }
+
+    /// The packs that FOUND names, with their troubles.
+    fn troubles(found: &Findings) -> Vec<(&str, PackTrouble)> {
+        found.packs.iter().map(|p| (&*p.id, p.kind)).collect()
     }
 
     #[test]
     fn check_findings() {
-        use PackTrouble as T;
+        // autorewritten
         // As rustic-bko 0.12.0+backotter.8 wrote them for a pack whose
         // bytes were changed, then for the same pack taken out of the
         // index; and rustic_core's other pack findings.
-        let err = lines(
+        let found = findings(&lines(
             "[INFO] using config /run/bko-backup/archiver-profile.toml\n\
              [ERROR] Cached file Type: Pack, Id: 1d5d6697 is not identical to backend!\n\
              [ERROR] error checking pack 0a5a616e : `rustic_core` experienced an error related to `cryptographic operations`.\n\
@@ -1030,169 +1185,241 @@ mod tests {
              [ERROR] pack 4444cccc: No time is set! Run prune to correct this!\n\
              [ERROR] pack 99aa00bb: Hash mismatch. Computed hash: 0123abcd\n\
              error: `rustic_core` experienced an error related to `the repository`.\n",
-        );
-        let f = findings(&err);
+        ));
         assert_eq!(
-            f.packs
-                .iter()
-                .map(|p| (p.id.as_str(), p.kind))
-                .collect::<Vec<_>>(),
+            troubles(&found),
             [
-                ("1d5d6697", T::Cache),
-                ("0a5a616e", T::Corrupt),
-                ("0a5a616e", T::Other),
-                ("99aa00bb", T::Corrupt),
-                ("12345678", T::Missing),
-                ("2222aaaa", T::Unreadable),
-                ("3333bbbb", T::IndexOnly),
-                ("4444cccc", T::Other),
+                ("1d5d6697", Cache),
+                ("0a5a616e", Corrupt),
+                ("0a5a616e", Other),
+                ("99aa00bb", Corrupt),
+                ("12345678", Missing),
+                ("2222aaaa", Unreadable),
+                ("3333bbbb", IndexOnly),
+                ("4444cccc", Other),
             ]
         );
-        assert_eq!(f.damaged(), ["0a5a616e", "99aa00bb", "12345678"]);
-        let u: Vec<_> = f.unreadable().collect();
-        assert_eq!(u.len(), 1);
-        assert!(u[0].line.contains("`the backend`"), "{:?}", u[0]);
-        assert_eq!(f.errors.len(), 10);
-        assert_eq!(f.warnings.len(), 1);
-        assert_eq!(f.left_out, 0);
-        assert_eq!(f.missing_blobs, 2);
-        // A stopped backup's leftover pack, and a cache that differs: no
-        // damage.
-        let benign = findings(&lines(
-            "[WARN] pack 0a5a616e not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.\n\
-             [ERROR] Cached file Type: Pack, Id: 1d5d6697 is not identical to backend!\n",
-        ));
-        assert_eq!(benign.packs.len(), 2);
-        assert_eq!(benign.damaged(), Vec::<&str>::new());
-        assert_eq!(findings(&lines("[INFO] all good\n")), Findings::default());
-        // Not "pack" as a word, or no ID after it.
-        let none = findings(&lines(
-            "[ERROR] unpack deadbeef failed\n[ERROR] packs 1234abcd\n[ERROR] pack none\n",
-        ));
-        assert_eq!(none.packs, Vec::<PackFinding>::new());
+        assert_eq!(found.damaged(), ["0a5a616e", "99aa00bb", "12345678"]);
+        assert_eq!(
+            found.unreadable().map(|p| &*p.line).collect::<Vec<_>>(),
+            [
+                "error reading pack 2222aaaa : `rustic_core` experienced an error related to `the backend`."
+            ]
+        );
+        assert_eq!((found.errors.len(), found.warnings.len()), (10, 1));
+        assert_eq!((found.left_out, found.missing_blobs), (0, 2));
+
+        // Without its level, or its level without a space, a line is no
+        // finding.
+        assert_eq!(
+            findings(&lines(
+                "[INFO] all good\nerror checking pack 0a5a616e\n[ERROR]pack 0a5a616e\n [WARN] x\n"
+            )),
+            Findings::default()
+        );
+    }
+
+    /// Every form of a pack finding, and lines with the words of two.
+    #[test]
+    fn troubles_of_packs() {
+        // autorewritten
+        for (line, want) in [
+            ("Cached file Type: Pack, Id: 12345678 is not", Cache),
+            ("Error reading cached file Type: Pack, Id: 12345678", Cache),
+            ("Error reading file Type: Pack, Id: 12345678", Unreadable),
+            ("cold file for hot file Type: Pack, Id: 12345678 x", Missing),
+            ("hot file Type: Pack, Id: 12345678: Hash mismatch", Other),
+            ("error reading pack 12345678 : Hash mismatch", Unreadable),
+            (
+                "error checking pack 12345678 : not referenced in index",
+                Corrupt,
+            ),
+            (
+                "pack 12345678: named to be read, but the index has no such pack",
+                NotIndexed,
+            ),
+            (
+                "pack 12345678: named to be read, but it is not in the repository, only in the index",
+                Missing,
+            ),
+            (
+                "pack 12345678 is referenced by the index but not present!",
+                Missing,
+            ),
+            ("pack 12345678 is referenced by the index", Other),
+            ("pack 12345678 but not present", Other),
+            (
+                "pack 12345678 not referenced in index, offset in index",
+                Other,
+            ),
+            ("pack 12345678: Header length in pack file 1", IndexOnly),
+            (
+                "pack 12345678: Header from pack file does not match the index",
+                IndexOnly,
+            ),
+            ("pack 12345678: blob type does not match", IndexOnly),
+            ("pack 12345678: offset in index 1, Hash mismatch", IndexOnly),
+            ("pack 12345678: Hash mismatch", Corrupt),
+            ("pack 12345678: data size does not match", Corrupt),
+            ("pack 12345678: size computed by index: 1", Corrupt),
+            ("pack 12345678: Actual uncompressed length 1", Corrupt),
+            ("hot pack 12345678 is a data pack", Other),
+            // The words a finding starts with count only there.
+            ("x: error reading pack 12345678", Other),
+            ("x: error checking pack 12345678", Other),
+            ("x: Error reading file Type: Pack, Id: 12345678", Other),
+        ] {
+            let found = findings(&[format!("[ERROR] {line}")]);
+            assert_eq!(troubles(&found), [("12345678", want)], "{line}");
+            assert_eq!(found.packs[0].line, line);
+        }
+        for kind in [Corrupt, Missing, Lost] {
+            assert!(kind.is_damage(), "{kind:?}");
+        }
+        for kind in [Unreadable, NotIndexed, IndexOnly, Cache, Other] {
+            assert!(!kind.is_damage(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn which_pack_a_finding_names() {
+        // autorewritten
+        let long = format!("{A}0");
+        for (line, want) in [
+            // As written, in lower case, up to the first other letter.
+            ("pack ABCDEF12xyz", Some("abcdef12")),
+            (&*format!("pack {A}: x"), Some(A)),
+            // Too short, or too long to be one.
+            ("pack 1234567", None),
+            (&*format!("pack {long}"), None),
+            // Not "pack" as a word, or no ID after it.
+            ("unpack deadbeef failed", None),
+            ("\u{e9}pack deadbeef", None),
+            ("packs 1234abcd", None),
+            ("pack none", None),
+            ("(pack deadbeef)", Some("deadbeef")),
+            // The first with an ID.
+            ("unpack 11111111 pack none pack 22222222", Some("22222222")),
+            ("pack pack 33333333 pack 44444444", Some("33333333")),
+            // A file's ID, and no other when that one is bad.
+            ("pack 11111111 Type: Pack, Id: 22222222", Some("22222222")),
+            ("pack 11111111 Type: Pack, Id: none", None),
+        ] {
+            let found = findings(&[format!("[WARN] {line}")]);
+            let ids: Vec<&str> = found.packs.iter().map(|p| &*p.id).collect();
+            assert_eq!(ids, Vec::from_iter(want), "{line}");
+        }
     }
 
     #[test]
     fn named_packs_findings() {
-        use PackTrouble as T;
+        // autorewritten
         // As rustic-bko 0.12.0+backotter.10 writes them for
         // --read-data-packs-from.
-        let f = findings(&lines(&format!(
-            "[INFO] reading the 2 named packs in full, and no other\n\
-             [ERROR] pack {A}: named to be read, but the index has no such pack\n\
+        let stale = format!(
+            "[ERROR] pack {A}: named to be read, but the index has no such pack; try {A}\n\
+             [ERROR] pack {A}: named to be read, but the index has no such pack\n"
+        );
+        let found = findings(&lines(&format!(
+            "[INFO] reading the 2 named packs in full, and no other\n{stale}\
              [ERROR] pack 12345678 mark: None is referenced by the index with size 9 but not present! To repair: 'rustic repair index'.\n\
+             [ERROR] error checking pack 12345678 : x\n\
              [ERROR] pack {B}: named to be read, but it is not in the repository, only in the index\n"
         )));
         assert_eq!(
-            f.packs
-                .iter()
-                .map(|p| (p.id.as_str(), p.kind))
-                .collect::<Vec<_>>(),
+            troubles(&found),
             [
-                (A, T::NotIndexed),
-                ("12345678", T::Missing),
-                (B, T::Missing)
+                (A, NotIndexed),
+                ("12345678", Missing),
+                ("12345678", Corrupt),
+                (B, Missing)
             ]
         );
         // Not in the index: stale, a whole read owed, not damage.
-        assert_eq!(f.damaged(), ["12345678", B]);
-        assert_eq!(f.not_indexed(), [A]);
-        assert_eq!(
-            findings(&lines("[INFO] x\n")).not_indexed(),
-            Vec::<&str>::new()
-        );
-    }
-
-    #[test]
-    fn added() {
-        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            added_packs(&s(&[A, "x"]), &s(&[B, A, B, "c"])),
-            s(&[B, "c"])
-        );
-        assert_eq!(added_packs(&s(&[A, B]), &s(&[B])), Vec::<String>::new());
-        assert_eq!(added_packs(&[], &s(&[A])), s(&[A]));
-    }
-
-    #[test]
-    fn index_packs_listed() {
-        let out = format!(
-            "Data PackId({A}) 1234 2026-12-16 10:00:00\nTree {B} 99 \n\nData PackId({A}) 1 x\n"
-        );
-        assert_eq!(index_pack_ids(&out).unwrap(), [A, B]);
-        assert_eq!(index_tree_pack_ids(&out).unwrap(), [B]);
-        assert_eq!(index_pack_ids("").unwrap(), Vec::<String>::new());
-        for bad in [
-            "Data PackId(short) 1 x\n".to_string(),
-            format!("{A}\n"),
-            "Data\n".to_string(),
-        ] {
-            assert!(index_pack_ids(&bad).is_err(), "{bad:?}");
-            assert!(index_tree_pack_ids(&bad).is_err(), "{bad:?}");
-        }
+        assert_eq!(found.damaged(), ["12345678", B]);
+        assert_eq!(found.not_indexed(), [A]);
+        assert_eq!(findings(&lines("[INFO] x\n")).not_indexed(), NONE);
     }
 
     /// A snapshot whose root tree's pack was taken out: `rustic_core`'s
     /// `ErrorCheckingTrees`, its message on the lines after.
     #[test]
     fn trees_missing_from_the_index() {
-        let f = findings(&lines(
-            "[ERROR] error checking trees : `rustic_core` experienced an error related to `internal operations`.\n\
-             \n\
-             Message:\n\
-             Tree ID `0a5a616e` not found in index\n\
-             [ERROR] check found errors!\n",
-        ));
-        assert_eq!((f.missing_trees, f.unread_trees), (1, 0));
-        assert_eq!(f.missing_blobs, 0);
-        // Another tree error (a backend failure) isn't one.
-        let f = findings(&lines(
-            "[ERROR] error checking trees : `rustic_core` experienced an error related to `backend`.\n\
-             Message:\n\
-             reading failed\n\
-             [WARN] Tree ID `x` not found in index\n\
-             Tree ID `0a5a616e` not found in index\n",
-        ));
-        assert_eq!((f.missing_trees, f.unread_trees), (0, 1));
-        let f = findings(&lines(
-            "[ERROR] error checking trees : Tree ID `0a5a616e` not found in index\n",
-        ));
-        assert_eq!((f.missing_trees, f.unread_trees), (1, 0));
+        // autorewritten
+        const TREES: &str = "[ERROR] error checking trees : `rustic_core` experienced an error related to `x`.\n\nMessage:\n";
+        const GONE: &str = "Tree ID `0a5a616e` not found in index\n";
+        for (text, missing, unread) in [
+            (format!("{TREES}{GONE}[ERROR] check found errors!\n"), 1, 0),
+            // The whole message on the finding's own line.
+            (format!("[ERROR] error checking trees : {GONE}"), 1, 0),
+            (format!("[ERROR] error checking trees : {GONE}{GONE}"), 1, 0),
+            // Another error (a backend failure), and what a later finding
+            // or its message says isn't of this one.
+            (format!("{TREES}reading failed\n[WARN] {GONE}{GONE}"), 0, 1),
+            (format!("{TREES}[ERROR] x\n{GONE}"), 0, 1),
+            // Each error is counted once, by its own message.
+            (format!("{TREES}{GONE}{GONE}{TREES}Tree ID\n"), 1, 1),
+            // A warning is none, and nor is a finding that only quotes one.
+            (format!("[WARN] error checking trees : {GONE}{GONE}"), 0, 0),
+            (format!("[ERROR] x: error checking trees : {GONE}"), 0, 0),
+        ] {
+            let found = findings(&lines(&text));
+            assert_eq!(
+                (found.missing_trees, found.unread_trees),
+                (missing, unread),
+                "{text}"
+            );
+            assert_eq!(found.missing_blobs, 0);
+        }
     }
 
     /// What a pack's second read found takes the place of every finding
     /// that names it, and of no other.
     #[test]
     fn packs_read_again() {
-        let mut f = findings(&lines(
+        // autorewritten
+        let mut found = findings(&lines(
             "[ERROR] error reading pack aaaaaaaa : the backend\n\
              [ERROR] error checking pack aaaaaaaa : Hash mismatch\n\
              [ERROR] check found errors!\n",
         ));
-        assert_eq!(f.damaged(), ["aaaaaaaa"]);
-        f.add_packs(findings(&lines(
+        assert_eq!(found.damaged(), ["aaaaaaaa"]);
+        // Only the pack findings of a later check, those not known yet.
+        found.add_packs(findings(&lines(
             "[ERROR] error checking trees : the backend\n\
+             [WARN] file \"x\" blob a189d4ee is missing in index\n\
              [ERROR] error reading pack aaaaaaaa : the backend\n\
              [ERROR] error reading pack bbbbbbbb : the backend\n",
         )));
-        assert_eq!(f.packs.len(), 3);
-        assert_eq!((f.errors.len(), f.unread_trees), (4, 0));
-        let names = std::iter::once("aaaaaaaa".to_string()).collect();
+        assert_eq!(
+            troubles(&found),
+            [
+                ("aaaaaaaa", Unreadable),
+                ("aaaaaaaa", Corrupt),
+                ("bbbbbbbb", Unreadable)
+            ]
+        );
+        assert_eq!((found.errors.len(), found.warnings.len()), (4, 0));
+        assert_eq!((found.unread_trees, found.missing_blobs), (0, 0));
+
+        // A name that is only the start of a pack's isn't that pack.
+        let names = ["aaaaaaaa", "bbbbbbb"].map(String::from).into();
         let lost = PackFinding {
             id: A.into(),
-            kind: PackTrouble::Lost,
+            kind: Lost,
             line: format!("pack {A}, read once more: Input/output error"),
         };
-        let mut again = f.clone();
+        let mut again = found.clone();
         again.read_again(&names, vec![lost.clone()]);
         assert_eq!(again.damaged(), [A]);
         assert_eq!(again.unreadable().count(), 1);
         assert_eq!(again.errors.last(), Some(&lost.line));
+        assert_eq!(again.packs.last(), Some(&lost));
         // Whole: no finding is left of it.
-        f.read_again(&names, Vec::new());
-        assert!(f.damaged().is_empty());
+        found.read_again(&names, Vec::new());
+        assert_eq!(troubles(&found), [("bbbbbbbb", Unreadable)]);
         assert_eq!(
-            f.errors,
+            found.errors,
             [
                 "check found errors!",
                 "error reading pack bbbbbbbb : the backend"
@@ -1202,75 +1429,167 @@ mod tests {
 
     #[test]
     fn findings_listed_up_to_a_limit() {
-        let mut f = Findings::default();
-        f.add("[ERROR] pack 12345678 mark: None is referenced by the index with size 1 but not present!");
+        // autorewritten
+        let mut found = Findings::default();
+        found.add("[ERROR] pack 12345678 mark: None is referenced by the index with size 1 but not present!");
         for _ in 0..MAX_LISTED + 5 {
-            f.add("[ERROR] file \"x\" blob a189d4ee is missing in index");
+            found.add("[ERROR] file \"x\" blob a189d4ee is missing in index");
         }
-        assert_eq!(f.errors.len(), MAX_LISTED);
-        assert_eq!(f.left_out, 6);
-        assert_eq!(f.missing_blobs, MAX_LISTED + 5);
-        assert_eq!(f.damaged(), ["12345678"]);
+        // Not listed, but counted; and the warnings have a list of their
+        // own.
+        found.add("[ERROR] error checking pack 87654321 : x");
+        found.add("[WARN] x");
+        assert_eq!(found.errors.len(), MAX_LISTED);
+        assert_eq!(found.warnings, ["x"]);
+        assert_eq!(found.left_out, 7);
+        assert_eq!(found.missing_blobs, MAX_LISTED + 5);
+        assert_eq!(found.damaged(), ["12345678", "87654321"]);
+    }
+
+    /// After a damaged pack is taken out, the next backup's parent
+    /// warnings make rustic-bko exit 3 with nothing left out: not partial.
+    #[test]
+    fn parent_warnings_are_not_partial() {
+        // autorewritten
+        for (warning, want) in [
+            (
+                "missing blobs in index for unchanged file /run/bko-backup/tree/etc/a b; re-reading file",
+                true,
+            ),
+            (
+                "ignoring error when loading parent tree 1234abcd: blob not found",
+                true,
+            ),
+            (
+                "- error: archival /etc/shadow: Permission denied (os error 13)",
+                false,
+            ),
+            ("missing blobs in index for unchanged file /x", false),
+            (
+                "missing blobs in index for unchanged file /x; re-reading file 2",
+                false,
+            ),
+            (
+                "x: missing blobs in index for unchanged file /x; re-reading file",
+                false,
+            ),
+            ("x: ignoring error when loading parent tree 1234abcd", false),
+            ("/x; re-reading file", false),
+        ] {
+            assert_eq!(is_parent_warning(warning), want, "{warning}");
+        }
+        assert!(!partial(false, 3, 0, 1));
+        assert!(!partial(true, 0, 2, 0));
+        assert!(partial(true, 1, 2, 0));
+        assert!(partial(true, 0, 2, 1));
+        // No warning at all: nothing says it isn't.
+        assert!(partial(true, 0, 0, 0));
     }
 
     #[test]
     fn messages() {
+        // autorewritten
         let absent = lines(
             "[INFO] using config /p.toml\nerror: `rustic_core` experienced an error related to `the configuration`.\n\nMessage:\nNo repository config file found for `rest:http://bko:***@127.0.0.1:18431/auth/r/`. Please check the repository.\n\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n",
         );
-        assert!(says_no_config(&absent));
-        assert!(!says_wrong_password(&absent));
-        assert!(last_word(&absent).starts_with("No repository config file found"));
         let wrong = lines(
             "error: `rustic_core` experienced an error related to `credentials handling`.\n\nMessage:\nThe password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.\n",
         );
-        assert!(says_wrong_password(&wrong));
         let gone = lines(
             "[WARN] Error error sending request for url (http://127.0.0.1:9/x/config) at 1s, retrying\nerror: `rustic_core` experienced an error related to `the backend`.\n\nMessage:\nBackoff failed, please check the logs for more information.\n",
         );
-        assert!(says_unreachable(&gone));
-        assert!(!says_no_config(&gone));
         let node = lines("Message:\nNode `nope` not found in tree.\n\nWe believe this is a bug\n");
-        assert!(says_not_in_tree(&node));
-        assert!(!says_not_in_tree(&absent));
-        assert_eq!(
-            last_word(&lines(
-                "[INFO] x\nerror: the argument '--json' cannot be used with '--all'\n\nUsage: ...\n"
-            )),
-            "error: the argument '--json' cannot be used with '--all'"
-        );
-        assert_eq!(
-            last_word(&lines("[INFO] x\nsomething odd\n\n")),
-            "something odd"
-        );
-        assert_eq!(last_word(&[]), "");
+        for (said, want) in [
+            (&absent, [true, false, false, false]),
+            (&wrong, [false, true, false, false]),
+            (&gone, [false, false, true, false]),
+            (&node, [false, false, false, true]),
+        ] {
+            let says = [
+                says_no_config(said),
+                says_wrong_password(said),
+                says_unreachable(said),
+                says_not_in_tree(said),
+            ];
+            assert_eq!(says, want, "{said:?}");
+        }
+        assert!(says_no_config(&lines("x: No repository config file found")));
+        // Either half of a message is enough.
+        for half in [
+            "The password that has been entered, seems to be incorrect",
+            "No suitable key found for the given password",
+        ] {
+            assert!(says_wrong_password(&lines(half)), "{half}");
+        }
+        for half in ["error sending request for url (x)", "Backoff failed"] {
+            assert!(says_unreachable(&lines(half)), "{half}");
+        }
+        assert!(says_not_in_tree(&lines("  Node `x` not found in tree")));
+        assert!(!says_not_in_tree(&lines("a Node `x` not found in tree")));
+        assert!(!says_not_in_tree(&lines("Node `x\n` not found in tree")));
+
         assert!(has_add_file("      --add-file <PATH=FILE>\n"));
         assert!(!has_add_file("      --as-path <PATH>\n"));
+    }
+
+    #[test]
+    fn last_words() {
+        // autorewritten
+        for (said, want) in [
+            ("", ""),
+            // Its message's first line, before any `error:` line.
+            (
+                "error: a\nMessage:\n\n[INFO] x\n  why \nmore\nerror: b\n",
+                "why",
+            ),
+            (" Message: \nwhy\nMessage:\nnot this\n", "why"),
+            // An empty message: the last `error:` line.
+            (
+                "error: a\nerror: b \n error: no start\nMessage:\n\nBacktrace:\n",
+                "error: b",
+            ),
+            (
+                "[INFO] x\nerror: the argument '--json' cannot be used with '--all'\n\nUsage: ...\n",
+                "error: the argument '--json' cannot be used with '--all'",
+            ),
+            // Neither: the last line that isn't boilerplate.
+            (
+                "[INFO] x\n something odd\n\n[INFO] y\nSome additional details ...\n Backtrace: z\ndisabled backtrace (z)\nFor more information, see z\n",
+                "something odd",
+            ),
+            ("x\nMessage:\n", "Message:"),
+            ("x\n[WARN] y\n", "[WARN] y"),
+            ("x\ny [INFO] z\n", "y [INFO] z"),
+            (
+                "x\nSome additional details ... y\n",
+                "Some additional details ... y",
+            ),
+            ("[INFO] x\n\n", ""),
+        ] {
+            assert_eq!(last_word(&lines(said)), want, "{said:?}");
+        }
     }
 
     /// A full drive's or server's words, as rustic-bko .10 gives them: the
     /// cause stands far from the message and before the last line.
     #[test]
     fn no_room_left() {
-        let drive = "[ERROR] error backing up /run/bko-backup/tree: `rustic_core` experienced an error related to `input/output operations`.\n\nMessage:\nFailed to write to the buffer: `/run/bko-backup/machine/repo/data/9a/9a00-tmp-`. Please check the file and try again.\n\n\nCaused by:\nNo space left on device (os error 28)\n : (source: Os { code: 28, kind: StorageFull, message: \"No space left on device\" })\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\nerror: Not all snapshots were generated successfully!\n";
-        assert!(says_no_room(&lines(drive)));
-        for (from, to) in [
+        // autorewritten
+        for (cause, want) in [
+            ("No space left on device (os error 28)", true),
+            ("Disk quota exceeded (os error 122)", true),
             (
-                "No space left on device (os error 28)",
-                "Disk quota exceeded (os error 122)",
-            ),
-            (
-                "No space left on device (os error 28)",
                 "HTTP status server error (507 Insufficient Storage) for url (http://127.0.0.1:8000/m/data/9a00)",
+                true,
             ),
+            ("Input/output error (os error 5)", false),
         ] {
-            assert!(says_no_room(&lines(&drive.replace(from, to))), "{to}");
+            let said = lines(&format!(
+                "[ERROR] error backing up /run/bko-backup/tree: `rustic_core` experienced an error related to `input/output operations`.\n\nMessage:\nFailed to write to the buffer: `/run/bko-backup/machine/repo/data/9a/9a00-tmp-`. Please check the file and try again.\n\n\nCaused by:\n{cause}\n : (source: Os {{ code: 28, kind: StorageFull, message: \"No space left on device\" }})\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\nerror: Not all snapshots were generated successfully!\n"
+            ));
+            assert_eq!(says_no_room(&said), want, "{cause}");
         }
-        let other = drive.replace(
-            "No space left on device (os error 28)",
-            "Input/output error (os error 5)",
-        );
-        assert!(!says_no_room(&lines(&other)));
+        assert!(says_no_room(&lines("x [WARN] y (os error 28)")));
         // The cache's disk is the system's: a warning, not the target's.
         assert!(!says_no_room(&lines(
             "[WARN] Error in cache backend writing Index,9a00: No space left on device (os error 28)\nerror: something else\n"
@@ -1279,6 +1598,7 @@ mod tests {
 
     #[test]
     fn what_a_prune_frees() {
+        // autorewritten
         let said = "[INFO] repository local:/r: password is correct.\n[INFO] to repack:          0 packs,          0 blobs,        0 B\n[INFO] this removes:                         0 blobs,        0 B\n[INFO] to delete:          2 packs,         12 blobs,   30.0 MiB\n[INFO] unindexed:          5 packs,         ?? blobs,  132.7 MiB\n[INFO] total prune:                         12 blobs,  162.7 MiB\n[INFO] remaining:                          118 blobs,   12.1 MiB\n[INFO] unused size after prune:        0 B (0.00% of remaining size)\n[INFO] packs marked for deletion:          3,    1.5 GiB\n[INFO]  - complete deletion:               2,    1.0 GiB\n[INFO]  - keep marked:                     1,  512 KiB\n[INFO]  - recover:                         0,        0 B\n";
         let want = PruneSaid {
             unused: 170_603_315,
@@ -1291,30 +1611,115 @@ mod tests {
             prune_said(&lines(&format!("{said}[INFO] nothing to do!\n"))),
             Some(PruneSaid { idle: true, ..want })
         );
-        assert_eq!(prune_said(&lines(&said.replace("MiB", "MB"))), None);
+        // The first line of a kind decides.
+        let twice = format!("{said}[INFO] total prune: 1 blobs, 1 B\n");
+        assert_eq!(prune_said(&lines(&twice)), Some(want));
+        let bad_first = format!("[INFO] total prune: ?\n{said}");
+        assert_eq!(prune_said(&lines(&bad_first)), None);
+        // One size bad or not there.
+        for (from, to) in [
+            ("MiB", "MB"),
+            ("total prune", "total"),
+            ("- complete", "complete"),
+            ("- keep marked", "- keep"),
+            ("[INFO]  - keep", "[WARN]  - keep"),
+        ] {
+            assert_eq!(prune_said(&lines(&said.replace(from, to))), None, "{to}");
+        }
         assert_eq!(prune_said(&lines("[INFO] nothing to do!\n")), None);
     }
 
-    /// After a damaged pack is taken out, the next backup's parent
-    /// warnings make rustic-bko exit 3 with nothing left out: not partial.
     #[test]
-    fn parent_warnings_are_not_partial() {
-        assert!(is_parent_warning(
-            "missing blobs in index for unchanged file /run/bko-backup/tree/etc/a b; re-reading file"
-        ));
-        assert!(is_parent_warning(
-            "ignoring error when loading parent tree 1234abcd: blob not found"
-        ));
-        assert!(!is_parent_warning(
-            "- error: archival /etc/shadow: Permission denied (os error 13)"
-        ));
-        assert!(!is_parent_warning(
-            "missing blobs in index for unchanged file /x"
-        ));
-        assert!(!partial(false, 3, 0, 1));
-        assert!(!partial(true, 0, 2, 0));
-        assert!(partial(true, 1, 2, 0));
-        assert!(partial(true, 0, 2, 1));
-        assert!(partial(true, 0, 0, 0));
+    fn sizes() {
+        // autorewritten
+        for (size, want) in [
+            ("0 B", Some(0)),
+            ("12 blobs,  7 B ", Some(7)),
+            ("1.4 B", Some(1)),
+            ("1.5 B", Some(2)),
+            ("1 TiB", Some(1 << 40)),
+            ("1 PiB", Some(1 << 50)),
+            ("1 EiB", Some(1 << 60)),
+            ("99 EiB", Some(u64::MAX)),
+            ("-1 B", None),
+            ("inf B", None),
+            ("NaN B", None),
+            ("1 kB", None),
+            ("1  B", None),
+            ("1", None),
+            ("1 B,", None),
+        ] {
+            let said = format!(
+                "[INFO] total prune: {size}\n[INFO] - complete deletion: 0 B\n[INFO] - keep marked: 0 B\n"
+            );
+            let unused = prune_said(&lines(&said)).map(|said| said.unused);
+            assert_eq!(unused, want, "{size}");
+        }
+    }
+
+    #[test]
+    fn times() {
+        // autorewritten
+        for (time, want) in [
+            ("1970-01-01T00:00:00Z", (0, 0)),
+            ("1969-12-31t23:59:59.5z", (-1, 500_000_000)),
+            (
+                "2026-12-16T03:01:04.38034483+01:00",
+                (1_797_386_464, 380_344_830),
+            ),
+            (
+                "2026-12-16 02:01:04.38034483Z",
+                (1_797_386_464, 380_344_830),
+            ),
+            // Past the ninth digit it is cut, not rounded.
+            ("1970-01-01T00:00:00.1234567899Z", (0, 123_456_789)),
+            ("2000-03-01T00:00:00-00:30", (951_870_600, 0)),
+            ("1970-01-01T23:59:60+23:59", (60, 0)),
+            // Leap days: 2000 has one, 1900 none; and a day past its
+            // month's end is the next month's.
+            ("2000-02-29T00:00:00Z", (951_782_400, 0)),
+            ("2000-12-31T00:00:00Z", (978_220_800, 0)),
+            ("1900-02-28T00:00:00Z", (-2_203_977_600, 0)),
+            ("1900-03-01T00:00:00Z", (-2_203_891_200, 0)),
+            ("2026-02-31T00:00:00Z", (1_772_496_000, 0)),
+            ("2026-03-03T00:00:00Z", (1_772_496_000, 0)),
+            ("0000-01-01T00:00:00Z", (-62_167_219_200, 0)),
+        ] {
+            assert_eq!(utc(time), Some(want), "{time}");
+        }
+        for bad in [
+            "",
+            "2026-12-16",
+            "2026-12-16T03:01:04",
+            "2026-00-16T03:01:04Z",
+            "2026-13-16T03:01:04Z",
+            "2026-12-00T03:01:04Z",
+            "2026-12-32T03:01:04Z",
+            "2026-12-16T24:01:04Z",
+            "2026-12-16T03:60:04Z",
+            "2026-12-16T03:01:61Z",
+            "2026/12-16T03:01:04Z",
+            "2026-12/16T03:01:04Z",
+            "2026-12-16_03:01:04Z",
+            "2026-12-16T03.01:04Z",
+            "2026-12-16T03:01.04Z",
+            "202x-12-16T03:01:04Z",
+            "2026-12-16T03:01:+4Z",
+            "2026-12-16T03:01:04.Z",
+            "2026-12-16T03:01:04.5",
+            "2026-12-16T03:01:04+0100",
+            "2026-12-16T03:01:04+01.00",
+            "2026-12-16T03:01:04+01:0x",
+            "2026-12-16T03:01:04+24:00",
+            "2026-12-16T03:01:04+01:60",
+            "2026-12-16T03:01:04+01:00x",
+            "2026-12-16T03:01:04Zx",
+            " 2026-12-16T03:01:04Z",
+            // No panic within a character.
+            "2026-12-16T03:01:0\u{e9}Z",
+            "202\u{e9}-12-16T03:01:04Z",
+        ] {
+            assert_eq!(utc(bad), None, "{bad}");
+        }
     }
 }

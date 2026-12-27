@@ -9,9 +9,11 @@
 #                               program that was handed in
 #   stick-inner.sh media        mounts the backup's disk and its ISO files, so that nothing
 #                               is written there, no journal replayed
-#   stick-inner.sh tools        the programs that this backup needs, as they will be found:
+#   stick-inner.sh tools [image]
+#                               the programs that this backup needs, as they will be found:
 #                               NAME TAB PATH TAB SHA-256 TAB VERSION.  Fails if one is
-#                               missing, or isn't the one that was handed in
+#                               missing, or isn't the one that was handed in; with `image`,
+#                               if bko-holt or bko-mondo isn't the one of the image's record
 #   stick-inner.sh watch        until out/stop is there: the memory, each second, in
 #                               out/memory.tsv; and in out/ran each program seen running
 #   stick-inner.sh disks WHEN   WHEN, disk, serial number, writes and sectors written so far
@@ -87,7 +89,10 @@ wanted() {
     done
 }
 tools() {
-    local p f sum rc=0
+    local p f sum rc=0 rec=/usr/lib/backotter/holt-mondo
+    if [ "${1:-}" = image ] && ! grep -Eqx 'commit [0-9a-f]{40}' $rec; then
+        echo "the image has no record of its bko-holt's and bko-mondo's commit in $rec" >&2; rc=1
+    fi
     for p in bko-mondo bko-holt python3 $(wanted | sort -u | sed 's/^bz2$/bzip2/; s/^lzo$/lzop/; s/^lzma$/xz/' | sort -u); do
         case $p in
         bko-* | python3) f=$(command -v "$p") ;;
@@ -97,6 +102,12 @@ tools() {
         if grep -q "  $p\$" given 2> /dev/null && ! grep -qx "$sum  $p" given; then
             echo "$p: $f would run, which isn't the one that was handed in" >&2; rc=1
         fi
+        case ${1:-}:$p in
+        image:bko-*)
+            if [ "$f" != "/usr/local/bin/$p" ] || ! grep -qxF "$sum  /usr/local/bin/$p" $rec; then
+                echo "$p: $f isn't the one in $rec" >&2; rc=1
+            fi ;;
+        esac
         printf '%s\t%s\t%s\t%s\n' "$p" "$f" "$sum" "$(version "$f")"
     done
     return $rc

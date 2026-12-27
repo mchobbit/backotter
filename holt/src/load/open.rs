@@ -767,9 +767,8 @@ mod tests {
             let stop = || {
                 ok("udevadm settle");
                 for h in ok(&holders).split_whitespace() {
-                    ok(&format!("mdadm --stop /dev/{h}"));
+                    ok(&crate::testutil::stop_md(&format!("/dev/{h}")));
                 }
-                ok("udevadm settle");
             };
             let agree = |of: &[&str]| {
                 let read = |d: &&str| state(&FileSource::open_direct(Path::new(d)).unwrap());

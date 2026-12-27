@@ -104,6 +104,16 @@ impl Drop for Loop {
     }
 }
 
+/// Stops (sh) ARRAY, a node of an md array, and waits until it is gone: the
+/// kernel takes its device away a moment after `mdadm --stop`, and until then
+/// `udevadm settle` has nothing to wait for and the node's link stays.  (One
+/// that udev put together again meanwhile has members, and stays too.)
+pub fn stop_md(array: &str) -> String {
+    format!(
+        "udevadm settle; d=/sys/devices/virtual/block/$(basename $(readlink -f {array})); mdadm --stop {array} || exit; for i in $(seq 100); do [ -e $d ] && [ -z \"$(ls $d/slaves)\" ] || break; sleep 0.1; done; udevadm settle"
+    )
+}
+
 /// A fake root directory.  Paths are given absolute ("/sys/block/sda/size")
 /// and land under the tree's own directory.
 pub struct Tree {

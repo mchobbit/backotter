@@ -1591,6 +1591,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
+        luks_anew: vec![],
+        key_files_added: BTreeMap::new(),
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         luks_unread: Vec::new(),
@@ -1704,6 +1706,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.misread_problems(&[&partition, &assemble, &format], &mount);
     let restore = b.restore();
     let boot = b.boot();
+    b.lost_keyslot_notes();
     let close = b.close();
     let thin_snapshots = b.thin_snapshots();
     #[cfg(debug_assertions)]
@@ -1795,6 +1798,12 @@ pub(crate) struct Builder<'a> {
     pub(crate) be_restored: Vec<crate::zfs_be::BootEnv>,
     /// Built's keys.
     pub(crate) key_asks: Vec<KeyAsk>,
+    /// The LUKS containers assemble makes anew whose source keyslots the
+    /// dump counts (load/lukskeys.rs, `lost_keyslot_notes`).
+    pub(crate) luks_anew: Vec<super::lukskeys::MadeAnew>,
+    /// The containers (source names) the boot stage gives a restored key
+    /// file a keyslot in, and that file (`restored_key_files`).
+    pub(crate) key_files_added: BTreeMap<String, String>,
     /// Each device assemble makes (a source name), and the source disks it
     /// sits on: its item's inputs', walked down (`disks_under`).
     pub(crate) under: BTreeMap<String, Vec<String>>,
@@ -4995,8 +5004,9 @@ impl Builder<'_> {
     /// restore output the user approved it for, whose Calamares puts
     /// `/crypto_keyfile.bin` into the LUKS1 root's second keyslot and
     /// calamares-luks.conf's `install_items`.  Any other dracut system gets
-    /// no keyslot of it and no note, as before the field: its plan is
-    /// unchanged.  mkinitcpio's key file (pearOS) isn't gated here.
+    /// no keyslot of it and no note of it, as before the field: its steps are
+    /// unchanged (`lost_keyslot_notes` counts what doesn't come back).
+    /// mkinitcpio's key file (pearOS) isn't gated here.
     fn dracut_key_restored(&self) -> bool {
         self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
             || self.layout.str_at(&["os", "id"]).is_some_and(|id| crate::keyboard::DRACUT_KEY_SYSTEMS.contains(&id))
@@ -6290,12 +6300,15 @@ impl Builder<'_> {
             None
         };
         let hook_key = untabbed.as_ref().map(|u| u.path.clone());
+        // A note here says already which keyslots don't come back.
+        let mut keyslots_said = false;
         // A dracut dump with no record of its key file, on the systems
         // that would get its keyslot back (`dracut_key_unrecorded_note`).
         if tab_key.is_none() && !keyctl && hook_key.is_none() {
             let uuid = s(&c, "uuid");
             if let Some(n) = self.dracut_key_unrecorded_note(&name, &open_as, uuid.as_deref()) {
                 self.notes.push(n);
+                keyslots_said = true;
             }
         }
         let unlock = match &tab_key {
@@ -6324,6 +6337,7 @@ impl Builder<'_> {
                     "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only {whose} key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
                     tab_key.as_deref().unwrap_or_default()
                 ));
+                keyslots_said = true;
             }
         }
         self.key_asks.push(KeyAsk {
@@ -6427,6 +6441,31 @@ impl Builder<'_> {
                 tmp
             }),
         };
+        // For `lost_keyslot_notes`, once the boot stage has said which key
+        // files it adds.  Not where the keyslots aren't known (unread), nor
+        // where this is refused anyway: a key load can't bring back and no
+        // --key-file, or a container its system opens by sealed keys.
+        if unread.is_none()
+            && !keyslots_said
+            && (key.is_some() || tab_key.is_none())
+            && super::luksunread::sealed_system(&self.layout.v, &under).is_none()
+        {
+            let passphrase = if given {
+                Some("--key-file's key")
+            } else {
+                (tab_key.is_none() || cryptodisk).then_some("the new passphrase")
+            };
+            let made = super::lukskeys::MadeAnew {
+                name: name.clone(),
+                open_as: open_as.clone(),
+                called: self.luks_called(&under),
+                passphrase,
+                link_said: given && tab_link.is_some(),
+                tabbed: tab_key.is_some(),
+                slot: untabbed.as_ref().and_then(|u| u.slot),
+            };
+            self.luks_anew.push(made);
+        }
         // The recorded key file's slot is the source's: luksFormat's key
         // and the new passphrase keep out of it (load/lukskeys.rs,
         // `slots_around`).
@@ -15120,6 +15159,7 @@ impl Builder<'_> {
                 if untabbed.is_none() && key_file_link_refusal(&e, &k).is_some() {
                     continue;
                 }
+                self.key_files_added.insert(name.clone(), k.clone());
                 let (r, g, u) = (keylink::VAR, shell_quote(given), shell_quote(&under));
                 let tmp = temp_key_name(&open_as).map(|n| format!("{RUN_DIR}/keys/{n}"));
                 // A luksAddKey that fails ends the step there, with its
@@ -15217,6 +15257,7 @@ impl Builder<'_> {
                 self.problem_once_coded(Problem::new(ProblemCode::KeyNameUnusable, format!("{open_as}: a LUKS name bko-holt can't keep a temporary key under: give --key-file {open_as}=FILE")).with("name", &open_as));
                 continue;
             };
+            self.key_files_added.insert(name.clone(), k.clone());
             let tmp = format!("{RUN_DIR}/keys/{safe_open}");
             // GRUB reads /boot through it, or the key file is the encrypt
             // hook's: assemble gave it a passphrase of its own beside the

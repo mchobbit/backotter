@@ -763,6 +763,15 @@ passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
 cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
 (`kept_header_requirement`).
 
+A LUKS container that load makes anew gets one passphrase's keyslot
+(`--key-file`'s, or the one asked for) and one for the restored key file it
+knows (crypttab's, the initramfs's or one the dump found).  Where the source
+had more keyslots than that, a second passphrase's for one, the plan has a
+note (`luks_keyslots_lost`): how many there were, how many come back, and that
+any other passphrase or key file has to be added again on the restored system
+(`cryptsetup luksAddKey`).  Tokens' keyslots aren't counted.  A LUKS2 header
+kept by `dump --keep-luks-header` brings them all back.
+
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of
 it, and where a filesystem in it was mounted, `plan` refuses the layout and

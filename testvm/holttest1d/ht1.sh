@@ -4962,9 +4962,10 @@ src_record_beside() {  # KIB
 
 # unmounted_sources DUMP MP TARGETS: the backup sources of the dump DUMP that
 # aren't among TARGETS (findmnt -rno TARGET's lines) under MP, one a line.
-# Not asked for: a raw volume (rawvol_stage's), a tmpfs, and a btrfs subvolume
-# that lies at its path inside /'s own, which / shows with no mount: microos's
-# /etc, in each slot, whose fstab line vm-mount can't resolve.
+# Not asked for: a raw volume (rawvol_stage's), a tmpfs, a 9p share (the test
+# host's own, which qubes43's dump is made through: never on the image), and a
+# btrfs subvolume that lies at its path inside /'s own, which / shows with no
+# mount: microos's /etc, in each slot, whose fstab line vm-mount can't resolve.
 # findmnt escapes a name byte by byte (e acute: \xc3\xa9); what isn't UTF-8
 # becomes U+FFFD, as in bko-holt's dump.
 unmounted_sources() {
@@ -4975,7 +4976,7 @@ have = {re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), os.fsenco
 sources = json.load(open(dump))["storage"]["backup_sources"]
 inside = [(s["device"], s["subvol"].rstrip("/")) for s in sources if s["path"] == "/" and s["subvol"]]
 for s in sources:
-    if s["fstype"] in ("raw", "tmpfs") or any((s["device"], s["subvol"]) == (d, v + s["path"]) for d, v in inside):
+    if s["fstype"] in ("raw", "tmpfs", "9p") or any((s["device"], s["subvol"]) == (d, v + s["path"]) for d, v in inside):
         continue
     if (mp + s["path"]).rstrip("/") not in have:
         print(s["path"])

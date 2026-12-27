@@ -78,6 +78,14 @@ class Mounts(unittest.TestCase):
     def test_what_has_no_mount_of_its_own(self):
         self.good([source("/"), source("/.bko-holt/raw/vg/lv.img", "raw", **{"from": None}), source("/tmp", "tmpfs")], ["/"])
 
+    def test_the_test_s_own_share(self):
+        # qubes43's dom0 has no network: its dump is made through a 9p share of the host (run t2h-20261227T1504-d969).
+        share = source("/mnt", "9p", device=None, source="bkoshare")
+        self.good([source("/"), source("/boot"), share], ["/", "/boot"])
+        self.left_out("/boot", [source("/"), source("/boot"), share], ["/"])
+        # (a filesystem of the guest's at that path)
+        self.left_out("/mnt", [source("/"), source("/mnt")], ["/"])
+
     def test_a_subvolume_that_the_root_shows(self):
         # microos: each slot's /etc is a subvolume inside the slot's.
         root = source("/", "btrfs", subvol="/@/.snapshots/5/snapshot")

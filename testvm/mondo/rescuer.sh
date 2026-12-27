@@ -55,7 +55,9 @@ mount_tree() {
         /dev/*) p=$spec ;;
         *) p=$(lsblk -nPpo PATH,UUID,LABEL,PARTUUID,PARTLABEL "$@" | grep -F " ${spec%%=*}=\"${spec#*=}\"" | head -n 1 | cut -d'"' -f2) ;;
         esac
-        mount -o "ro$(grep -oE ',subvol(id)?=[^,]*' <<< ",$opts" | head -n 1)" "$p" "$T$at" || return 1
+        # A FAT has the modes and the owner that the options give it.
+        opts=$(grep -oE ',(subvol(id)?|[ufd]mask|[ug]id)=[^,]*' <<< ",$opts" | tr -d '\n')
+        mount -o "ro$opts" "$p" "$T$at" || return 1
     done < <(awk '!/^[ \t]*#/ && $2 ~ /^\/./ && $3 != "swap" && $4 !~ /(^|,)(noauto|bind)(,|$)/ && $1 ~ /^(UUID=|LABEL=|PARTUUID=|PARTLABEL=|\/dev\/)/ {print $2, $0}' $T/etc/fstab |
         sort -k1,1 | cut -d' ' -f2-)
     findmnt -rn -o TARGET,SOURCE,FSTYPE | grep "^$T"

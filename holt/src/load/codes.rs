@@ -143,6 +143,7 @@ codes! {
         LuksPbkdf => "luks_pbkdf",
         LuksDefaults => "luks_defaults",
         LuksIntegrityDropped => "luks_integrity_dropped",
+        LuksKeyslotsLost => "luks_keyslots_lost",
         KeptHeaderRequirement => "kept_header_requirement",
         Reformat => "reformat",
         Token => "token",

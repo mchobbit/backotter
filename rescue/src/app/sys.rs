@@ -202,6 +202,10 @@ pub trait Sys {
     fn read(&self, path: &Path, max: usize) -> Option<Vec<u8>>;
     /// A file's last `max` bytes (a log that may be long).
     fn read_tail(&self, path: &Path, max: usize) -> Option<Vec<u8>>;
+    /// Which file PATH is (its device and inode), and how long.
+    fn file_mark(&self, path: &Path) -> Option<(u64, u64, u64)> {
+        fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| (m.dev(), m.ino(), m.len()))
+    }
     /// A program on PATH, as an absolute path.
     fn which(&self, name: &str) -> Option<PathBuf>;
     fn ports(&self) -> Option<Vec<Port>>;

@@ -509,6 +509,7 @@ fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
 /// `mounted_tests::layout`'s btrfs, with what the dump says of it: the live
 /// system's LIVE bytes, and of each subvolume of SUBS its path, whether it is
 /// live, all that it holds, and the least and the most that it adds.
+#[cfg(target_os = "linux")]
 fn held(mut v: Value, bytes: u64, sure: u64, subs: &[(&str, bool, u64, u64, u64)]) -> Value {
     live(&mut v, bytes, bytes, sure);
     let all = btrfs(&mut v).get_mut("subvolumes").unwrap();
@@ -530,6 +531,7 @@ fn held(mut v: Value, bytes: u64, sure: u64, subs: &[(&str, bool, u64, u64, u64)
 
 /// A mounted snapshot is made as one: it counts by what it adds.  One that the
 /// live system needs counts with that, any other may be missing.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_mounted_snapshot_counts_by_what_it_adds() {
     use crate::load::shared::mounted_tests::layout;
@@ -572,6 +574,7 @@ fn a_mounted_snapshot_counts_by_what_it_adds() {
 
 /// What the live system needs comes after an old snapshot that takes its room: that
 /// is deleted for it, and named.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_old_snapshot_goes_for_a_live_one() {
     use crate::load::shared::mounted_tests::layout;

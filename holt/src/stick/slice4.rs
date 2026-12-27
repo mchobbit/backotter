@@ -31,6 +31,7 @@
 //!
 //! Nothing here is FreeBSD's by `cfg`: the tests run it on a made-up stick.
 
+pub mod scan;
 mod tasks;
 #[cfg(test)]
 mod tests;

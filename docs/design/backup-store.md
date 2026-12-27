@@ -76,7 +76,7 @@ As built, beside the spec:
   store.json, the two README.txt files, backups.txt, excluded.txt, logs/ and
   system.json, and makes the same `bko-store-scan` document.  What differs
   between systems (which file systems there are, a read-only mount) is its
-  trait `scan::Host`; no system has one yet.  Differences from `bko-store`:
+  trait `scan::Host`; FreeBSD's stick has one (below).  Differences from `bko-store`:
   a store.json that a power cut left empty, all NULs or cut short is written
   anew (without it no scan lists the store), any other that isn't ours, or is
   of a later schema, is refused, and the scan skips a later schema's store
@@ -89,9 +89,24 @@ As built, beside the spec:
   machine's README.txt has the same `Machine:`, `Folder:`, `Last backup:` and
   `Checked snapshot:` lines, and a restore by hand its caller gives.
   Its mounts go in `/run/bko-store` on Linux and in `/var/run/bko-store`
-  elsewhere (`Host::scan_root`).  For step 6: bko-rescue's `app/scan.rs`
-  hard-codes `/run/bko-store/` (`BASE_ROOT`), so there it would pass over
-  the folder a BSD console names in `BKO_STORE_BASE`.
+  elsewhere (`Host::scan_root`).
+- bko-rescue on the FreeBSD stick (step 6; built 2026-12-28) runs `bko-holt
+  store scan` and `store release`, as the Linux stick's runs `bko-store`
+  (`app/scan.rs`, `Looker`).  The host is `src/stick/slice4/scan.rs`.  It
+  looks at one file system only: partition 4 of the stick that was started,
+  found by its place.  Differences from Linux's scan:
+  - it repairs nothing first: a partition that a power cut left unclean is
+    mounted read-only as it is;
+  - backups from before a new image was written, with no table entry, are read
+    through a `gnop` device, so a restore needs no write to the stick;
+  - FreeBSD mounts a device once only, so a second console's scan gets a
+    read-only `nullfs` mount of the first one's;
+  - it refuses while a backup runs, and says so (the backup's lock);
+  - `release --keep` leaves the file `.kept` in the console's folder.  `store
+    release --all`, which the console runs before a backup, frees every
+    console's mounts, but none while a restore reads one (`.kept`);
+  - bko-rescue also gives the partition back at its own end and before a
+    shell, since a backup can't start while it is mounted.
   `bko-holt store` runs it by hand.  Tests: holt/tests/backup_store.rs gives
   both programs the same input, and gate:holt runs it with a rustic-bko and
   bko-rescue's reader too.

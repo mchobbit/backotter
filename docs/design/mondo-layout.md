@@ -809,7 +809,7 @@ five of them lost it: `debian13-4kn`, `devuan6`, `kali` with either kernel, and
 the file system gets a feature that the installed GRUB and kernel can read.  Only the
 GRUB of another, older system on the same machine couldn't.
 `orphan_file` is as `mke2fs.conf` has it, and a wrong one does no harm with a kernel of
-5.15 or later.  It would change what is made on Debian's family, so it needs a comparison
+5.15 or later (its size is `bko-holt load`'s to choose: layload.md, "Feature sets").  It would change what is made on Debian's family, so it needs a comparison
 and the user's approval.
 
 **Too small.**  What can't be made on its device is `fs_small`: ext on under

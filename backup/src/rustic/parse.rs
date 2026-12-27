@@ -745,77 +745,74 @@ fn size_of(text: &str) -> Option<u64> {
 /// TEXT, an RFC 3339 time (`YYYY-MM-DDTHH:MM:SS[.F][Z|±HH:MM]`), in UTC:
 /// seconds since 1970 and nanoseconds.
 pub fn utc(text: &str) -> Option<(i64, u32)> {
-    let bytes = text.as_bytes();
-    let num = |range: std::ops::Range<usize>| -> Option<i64> {
-        let digits = bytes.get(range)?;
-        if !digits.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(digits).ok()?.parse().ok()
-    };
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
+    // autorewritten
+    // By bytes: a slice of TEXT itself could cut a character in two, and
+    // panic.
+    let (clock, rest) = text.as_bytes().split_first_chunk::<19>()?;
+    let [b'-', b'-', b'T' | b't' | b' ', b':', b':'] =
+        [clock[4], clock[7], clock[10], clock[13], clock[16]]
+    else {
         return None;
-    }
-    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let mut at = 19;
-    let mut nanos: u32 = 0;
-    if bytes.get(at) == Some(&b'.') {
-        at += 1;
-        let start = at;
-        while let Some(&digit) = bytes.get(at).filter(|c| c.is_ascii_digit()) {
-            if at - start < 9 {
-                nanos = nanos * 10 + u32::from(digit - b'0');
-            }
-            at += 1;
-        }
-        if at == start {
-            return None;
-        }
-        for _ in (at - start)..9 {
-            nanos *= 10;
-        }
-    }
-    let offset = match bytes.get(at) {
-        Some(b'Z' | b'z') if at + 1 == bytes.len() => 0,
-        Some(&sign @ (b'+' | b'-')) if at + 6 == bytes.len() && bytes[at + 3] == b':' => {
-            let (oh, om) = (num(at + 1..at + 3)?, num(at + 4..at + 6)?);
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let east = oh * 3600 + om * 60;
-            if sign == b'-' { -east } else { east }
-        }
-        _ => return None,
     };
-    let secs =
-        days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset;
-    Some((secs, nanos))
+    let year = number(&clock[..4], 0..=9999)?;
+    let month = number(&clock[5..7], 1..=12)?;
+    let day = number(&clock[8..10], 1..=31)?;
+    let hour = number(&clock[11..13], 0..=23)?;
+    let minute = number(&clock[14..16], 0..=59)?;
+    // 60 is a leap second.
+    let second = number(&clock[17..], 0..=60)?;
+
+    let (nanos, zone) = match rest.strip_prefix(b".") {
+        Some(rest) => fraction(rest)?,
+        None => (0, rest),
+    };
+    let days = days_from_civil(year, month, day);
+    let local = days * 86_400 + hour * 3600 + minute * 60 + second;
+    Some((local - seconds_east(zone)?, nanos))
+}
+
+/// The number DIGITS write, if it is one of ALLOWED.
+fn number(digits: &[u8], allowed: std::ops::RangeInclusive<i64>) -> Option<i64> {
+    let n = digits.iter().try_fold(0, |n, b| {
+        b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0'))
+    })?;
+    allowed.contains(&n).then_some(n)
+}
+
+/// The fraction of a second TEXT starts with (its digits, at least one),
+/// in nanoseconds, those past the ninth cut off; and what follows it.
+fn fraction(text: &[u8]) -> Option<(u32, &[u8])> {
+    let len = text.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (digits, rest) = text.split_at(len);
+    let nanos = digits
+        .iter()
+        .chain(b"000000000")
+        .take(9)
+        .fold(0, |n, digit| n * 10 + u32::from(digit - b'0'));
+    (len > 0).then_some((nanos, rest))
+}
+
+/// How far ZONE (`Z` or `±HH:MM`, and nothing after it) is ahead of UTC.
+fn seconds_east(zone: &[u8]) -> Option<i64> {
+    match zone {
+        b"Z" | b"z" => Some(0),
+        [sign @ (b'+' | b'-'), hhmm @ ..] if hhmm.len() == 5 && hhmm[2] == b':' => {
+            let east = number(&hhmm[..2], 0..=23)? * 3600 + number(&hhmm[3..], 0..=59)? * 60;
+            Some(if *sign == b'-' { -east } else { east })
+        }
+        _ => None,
+    }
 }
 
 /// Days from 1970-01-01 to Y-M-D (proleptic Gregorian).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    // Counted from 1 March, so that a leap day is its year's last day.
+    let (year, month) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let leap_days = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    // From March on, five months have 153 days: 31, 30, 31, 30, 31.
+    let day_of_year = (153 * month + 2) / 5 + d - 1;
+    // 0000-03-01 is 719,468 days before 1970-01-01.
+    year * 365 + leap_days + day_of_year - 719_468
 }
 
 #[cfg(test)]

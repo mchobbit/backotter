@@ -139,34 +139,45 @@ fn excluded(line: &str) -> Option<(String, String)> {
 ///
 /// It can't be read to its end.
 pub fn read(r: &mut dyn BufRead) -> io::Result<Log> {
+    // autorewritten
     let mut log = Log::default();
-    // The line before, for a title is one by the dashes below it.
-    let mut before = Vec::new();
     let mut open: Option<Open> = None;
     let mut line = Vec::new();
+    // The line before, for a title is one by the dashes below it.
+    let mut before = Vec::new();
     while let Some(whole) = next_line(r, &mut line)? {
-        if let Some(o) = &mut open {
-            if ends(&line) {
-                o.close(&mut log, None);
+        match &mut open {
+            Some(section) if ends(&line) => {
+                section.close(&mut log, None);
                 open = None;
-            } else {
-                o.add(&line, whole);
             }
-        } else if dashes(&line) && log.section(&before).is_some() {
-            open = Some(Open {
-                title: std::mem::take(&mut before),
-                text: Vec::new(),
-                bad: None,
-            });
-        } else {
-            log.remark(&line);
+            Some(section) => section.add(&line, whole),
+            None if dashes(&line) && log.section(&before).is_some() => {
+                open = Some(Open {
+                    title: std::mem::take(&mut before),
+                    text: Vec::new(),
+                    bad: None,
+                });
+            }
+            None => log.remark(&line),
         }
+        // Both buffers are used again: a log can have a gigabyte of lines.
         std::mem::swap(&mut before, &mut line);
     }
-    if let Some(mut o) = open {
-        o.close(&mut log, Some("the log ends in it"));
+    if let Some(mut section) = open {
+        section.close(&mut log, Some("the log ends in it"));
     }
     Ok(log)
+}
+
+fn dashes(line: &[u8]) -> bool {
+    line.len() >= 10 && line.iter().all(|&b| b == b'-')
+}
+
+/// Mindi writes the next section's title in place of its dashes where there
+/// is nothing to show: `No file /etc/raidtab`.
+fn ends(line: &[u8]) -> bool {
+    dashes(line) || line.starts_with(b"No file /") || line.starts_with(b"No pseudo file /")
 }
 
 /// A section while it is read.
@@ -228,16 +239,6 @@ fn next_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>
     }
     r.skip_until(b'\n')?;
     Ok(Some(false))
-}
-
-fn dashes(line: &[u8]) -> bool {
-    line.len() >= 10 && line.iter().all(|&b| b == b'-')
-}
-
-/// Mindi writes the next section's title in place of its dashes where there
-/// is nothing to show: `No file /etc/raidtab`.
-fn ends(line: &[u8]) -> bool {
-    dashes(line) || line.starts_with(b"No file /") || line.starts_with(b"No pseudo file /")
 }
 
 #[cfg(test)]

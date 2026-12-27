@@ -244,6 +244,9 @@ class Main(unittest.TestCase):
         def set_run(name):
             m.SRC, m.DST = w.src, w.dst
 
+        def listxattr(p, *, follow_symlinks=True):   # (shutil's copytree asks it too, on Linux: no other file has any)
+            return ["user.zz-first", "user.aa", "user.mm"] if os.path.basename(p) == "xattr-order" else []
+
         patches = [mock.patch.object(m, k, v) for k, v in
                    {"WORK": w.tmp / "work", "PREFIX": "t", "IN_RAM": False, "RAM_DIR": None, "DISK_WORK": None,
                     "IMAGES": w.tmp, "SRC": m.SRC, "DST": m.DST, "set_run": set_run, "make_fs": w.make_fs,
@@ -251,7 +254,7 @@ class Main(unittest.TestCase):
                     "reset_atimes": w.reset_atimes, "data_map": lambda p: [(0, 4096)]}.items()]
         patches += [mock.patch.object(m.compare, k, getattr(m.compare, k)) for k in ("SRC_MP", "DST_MP")]
         patches += [mock.patch.object(subprocess, "run", w.run), mock.patch.object(os, "geteuid", lambda: 0),
-                    mock.patch.object(os, "listxattr", lambda p: ["user.zz-first", "user.aa", "user.mm"], create=True),
+                    mock.patch.object(os, "listxattr", listxattr, create=True),
                     mock.patch.object(sys, "argv", ["fs_roundtrip.py", "ext4", *args]),
                     mock.patch.dict(os.environ, {**w.env, **(env or {})})]
         self.out = io.StringIO()

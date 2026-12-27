@@ -531,26 +531,28 @@ fn number(
 }
 
 fn target(v: &Value) -> Result<Target, String> {
-    let kind = string(v, "kind", "target")?;
-    match kind.as_str() {
+    // autorewritten
+    const AT: &str = "target";
+    // The kind first: which keys there may be depends on it.
+    match string(v, "kind", AT)?.as_str() {
         "local" => {
-            keys(v, "target", &["kind", "uuid"])?;
-            let uuid = string(v, "uuid", "target")?;
+            keys(v, AT, &["kind", "uuid"])?;
+            let uuid = string(v, "uuid", AT)?;
             // ext4's, btrfs's, XFS's UUIDs; FAT's and exFAT's serials.
             let ok = (4..=36).contains(&uuid.len())
                 && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
             if !ok {
-                return Err(format!("target.uuid {uuid:?}: not a file system UUID"));
+                return Err(format!("{AT}.uuid {uuid:?}: not a file system UUID"));
             }
             Ok(Target::Local { uuid })
         }
         "rest" => {
-            keys(v, "target", &["kind", "url"])?;
-            let url = string(v, "url", "target")?;
-            rest_url_ok(&url, false).map_err(|e| format!("target.url: {e}"))?;
+            keys(v, AT, &["kind", "url"])?;
+            let url = string(v, "url", AT)?;
+            rest_url_ok(&url, false).map_err(|e| format!("{AT}.url: {e}"))?;
             Ok(Target::Rest { url })
         }
-        k => Err(format!("target.kind {k:?}: local or rest")),
+        kind => Err(format!("{AT}.kind {kind:?}: local or rest")),
     }
 }
 
@@ -563,11 +565,11 @@ fn target(v: &Value) -> Result<Target, String> {
 ///
 /// What is wrong with it (never quoting a password).
 pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
+    // autorewritten
     let a = bko_holt::repofile::rest_address(url)?;
-    if a.login.is_some_and(|l| l.contains(':')) && !password_ok {
-        return Err(
-            "a password in it: give the URL with the login's name only (setup asks for its password, kept in the 0600 file rest-url)".into(),
-        );
+    let has_password = a.login.is_some_and(|l| l.contains(':'));
+    if has_password && !password_ok {
+        return Err("a password in it: give the URL with the login's name only (setup asks for its password, kept in the 0600 file rest-url)".into());
     }
     if a.path.trim_matches('/').is_empty() {
         return Err("no path: the URL names the machine's own repository".into());
@@ -587,24 +589,25 @@ const RESCUE_URL_MAX: usize = 256;
 ///
 /// What bko-rescue refuses in it.
 pub fn rescue_opens(url: &str) -> Result<(), String> {
+    // autorewritten
     let a = bko_holt::repofile::rest_address(url)?;
-    let name_ok = !a.host.is_empty()
+    // ':' is an IPv6 address's.
+    let host_ok = !a.host.is_empty()
         && !a.host.starts_with('-')
         && a.host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-:_".contains(&b));
-    if !name_ok {
+    if !host_ok {
         return Err("the rescue stick opens only a server whose name is ASCII letters, digits, '.', '-' and '_': give its xn-- form, or its IP address".into());
     }
-    if a.port
-        .is_some_and(|p| !p.parse::<u16>().is_ok_and(|n| n > 0))
-    {
+    let port_ok = |p: &str| p.parse::<u16>().is_ok_and(|n| n > 0);
+    if !a.port.is_none_or(port_ok) {
         return Err("a port that isn't from 1 to 65535".into());
     }
-    if url.len() > RESCUE_URL_MAX {
+    let len = url.len();
+    if len > RESCUE_URL_MAX {
         return Err(format!(
-            "{} bytes long: the rescue stick opens an address of at most {RESCUE_URL_MAX}",
-            url.len()
+            "{len} bytes long: the rescue stick opens an address of at most {RESCUE_URL_MAX}"
         ));
     }
     Ok(())

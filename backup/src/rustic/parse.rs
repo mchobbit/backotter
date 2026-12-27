@@ -4,6 +4,8 @@
 //! was read from rustic-bko 0.12.0+backotter.8 (docs/design/bko-backup.md,
 //! BB2).
 
+use std::collections::BTreeSet;
+
 use bko_holt::json::{self, Value};
 
 /// One snapshot as `snapshots --json` and `backup --json` give it.
@@ -186,8 +188,9 @@ pub struct RepoConfig {
 ///
 /// # Errors
 ///
-/// No config document, or one without an ID.
+/// No config document, or one without an ID or a version.
 pub fn repo_config(out: &str) -> Result<RepoConfig, String> {
+    // autorewritten
     let v = json::parse(out.trim()).map_err(|e| format!("cat config: {e:?}"))?;
     let id = text(&v, "id", "cat config")?;
     if !is_id(&id) {
@@ -207,25 +210,20 @@ pub fn repo_config(out: &str) -> Result<RepoConfig, String> {
 /// another form must fail, never give a shorter list (Run step 14 would
 /// read fewer packs).
 pub fn pack_ids(out: &str) -> Result<Vec<String>, String> {
-    let mut ids = Vec::new();
-    for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let id = l
-            .strip_prefix("PackId(")
-            .and_then(|r| r.strip_suffix(')'))
-            .unwrap_or(l);
-        if !is_id(id) {
-            return Err(format!("list packs: {l:?} isn't a whole pack ID"));
-        }
-        ids.push(id.to_string());
-    }
-    Ok(ids)
+    lines_of(out)
+        .map(|l| {
+            pack_id(l)
+                .map(str::to_string)
+                .ok_or_else(|| format!("list packs: {l:?} isn't a whole pack ID"))
+        })
+        .collect()
 }
 
 /// The whole IDs of `list indexpacks`'s OUT, one pack a line (`TYPE ID
-/// SIZE TIME`, the ID bare or as `PackId(ID)`): the packs the index names,
-/// whether the backend has them or not (`check --repair`: a pack lost from
-/// the backend, or one an earlier repair moved out, is in this list and
-/// not in `list packs`').
+/// SIZE TIME`, the ID bare or as `PackId(ID)`), each once: the packs the
+/// index names, whether the backend has them or not (`check --repair`: a
+/// pack lost from the backend, or one an earlier repair moved out, is in
+/// this list and not in `list packs`').
 ///
 /// # Errors
 ///
@@ -239,45 +237,51 @@ pub fn index_pack_ids(out: &str) -> Result<Vec<String>, String> {
 ///
 /// # Errors
 ///
-/// As `index_pack_ids`.
+/// As `index_pack_ids`, for a line of any TYPE.
 pub fn index_tree_pack_ids(out: &str) -> Result<Vec<String>, String> {
     index_packs(out, |tpe| tpe == "Tree")
 }
 
 /// The packs of `list indexpacks`'s OUT whose type WANTED takes.
 fn index_packs(out: &str, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
-    let mut ids: Vec<String> = Vec::new();
-    for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    // autorewritten
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for l in lines_of(out) {
         let mut words = l.split_whitespace();
-        let tpe = words.next().unwrap_or("");
-        let w = words.next().unwrap_or("");
-        let id = w
-            .strip_prefix("PackId(")
-            .and_then(|r| r.strip_suffix(')'))
-            .unwrap_or(w);
-        if !is_id(id) {
-            return Err(format!(
-                "list indexpacks: {l:?} doesn't name a whole pack ID"
-            ));
-        }
-        if wanted(tpe) && !ids.iter().any(|x| x == id) {
+        let tpe = words.next().unwrap_or_default();
+        let id = words
+            .next()
+            .and_then(pack_id)
+            .ok_or_else(|| format!("list indexpacks: {l:?} doesn't name a whole pack ID"))?;
+        if wanted(tpe) && seen.insert(id) {
             ids.push(id.to_string());
         }
     }
     Ok(ids)
 }
 
+/// OUT's lines, trimmed, without the blank ones.
+fn lines_of(out: &str) -> impl Iterator<Item = &str> {
+    out.lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
+/// The whole ID that WORD is, bare or as `PackId(ID)`.
+fn pack_id(word: &str) -> Option<&str> {
+    let id = word
+        .strip_prefix("PackId(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(word);
+    is_id(id).then_some(id)
+}
+
 /// The packs in AFTER that BEFORE hasn't (Run step 14: the packs a prune
 /// wrote, `list packs` after it less the list before it), sorted, each
 /// once.
 pub fn added_packs(before: &[String], after: &[String]) -> Vec<String> {
-    let before: std::collections::BTreeSet<&str> = before.iter().map(String::as_str).collect();
-    let added: std::collections::BTreeSet<&str> = after
-        .iter()
-        .map(String::as_str)
-        .filter(|p| !before.contains(p))
-        .collect();
-    added.into_iter().map(str::to_string).collect()
+    let before: BTreeSet<&String> = before.iter().collect();
+    let after: BTreeSet<&String> = after.iter().collect();
+    after.difference(&before).map(|p| (*p).clone()).collect()
 }
 
 /// How many `[ERROR]` or `[WARN]` lines a call's result lists (each
@@ -481,11 +485,7 @@ impl Findings {
 
     /// NOW, what a second read of some packs found (none for one that is
     /// whole), in the place of the findings that name those packs NAMES.
-    pub fn read_again(
-        &mut self,
-        names: &std::collections::BTreeSet<String>,
-        now: Vec<PackFinding>,
-    ) {
+    pub fn read_again(&mut self, names: &BTreeSet<String>, now: Vec<PackFinding>) {
         self.packs.retain(|p| !names.contains(&p.id));
         self.errors
             .retain(|e| !named_pack(e).is_some_and(|id| names.contains(&id)));

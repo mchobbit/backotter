@@ -140,7 +140,8 @@ plus:
   A UFS there gets the same `newfs`/`tunefs` record a plain UFS partition
   gets, from `dumpfs -m /dev/PROV.eli` and `tunefs -p /dev/PROV.eli` (which
   prints on standard error).  An older dump has `"tunefs": {}`;
-  `load` then notes that it doesn't know whether ACLs were on.
+  `load` then goes by the options the UFS was mounted with, which show ACLs
+  that tunefs turned on, and notes that it doesn't know for one not mounted.
 - **Passphrase or key file.** The metadata doesn't say. So `dump` reads where
   FreeBSD keeps it: `loader.conf`'s `geli_PROV_keyfileN_load/_type/_name`
   (key files the loader loads for a boot provider) and `rc.conf`'s

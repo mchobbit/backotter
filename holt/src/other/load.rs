@@ -1255,14 +1255,32 @@ impl Builder<'_> {
         let tf = p.get("tunefs").cloned().unwrap_or(Value::Null);
         // A dump made before bko-holt read tunefs's standard error has
         // `"tunefs": {}`, and newfs's words don't say whether ACLs were on.
-        // Mount options that turn them on are kept, whatever tunefs has.
-        if self.fam == Some(Family::FreeBsd)
+        // The options it was mounted with do: the kernel shows them there
+        // when tunefs turned them on.  (An fstab line that turns them on is
+        // kept, whatever tunefs has.)
+        let unknown = self.fam == Some(Family::FreeBsd)
             && tf.get("-a").or(tf.get("-N")).is_none()
-            && !self.fstab_turns_acls_on(src)
-        {
-            self.notes.push(format!(
+            && !self.fstab_turns_acls_on(src);
+        let mounted = if unknown {
+            self.mounted_acls(src)
+        } else {
+            Some((false, false))
+        };
+        match mounted {
+            Some((false, false)) => {}
+            Some((posix, nfs4)) if posix != nfs4 => {
+                let (flag, on) = if posix {
+                    ("-a", "POSIX.1e ACLs")
+                } else {
+                    ("-N", "NFSv4 ACLs")
+                };
+                out.push(Cmd::new(&["tunefs", flag, "enable", dev]).why(format!(
+                    "{src}: {on}, which the options it was mounted with show (the dump has no tunefs settings)"
+                )));
+            }
+            _ => self.notes.push(format!(
                 "{src}: the dump doesn't say whether this UFS had ACLs turned on (dumps by an older bko-holt don't).  The format stage makes it with them off, and files' ACLs can't be restored to it like that.  If the source had them on, stop after the format stage (--through format), turn them on while {dev} isn't mounted, then go on: `tunefs -a enable {dev}` for POSIX.1e ACLs, or `tunefs -N enable {dev}` for NFSv4 ACLs.  If you have done that since the format stage, they stay on"
-            ));
+            )),
         }
         for (flag, on) in [
             ("-a", "POSIX.1e ACLs"),
@@ -1277,6 +1295,27 @@ impl Builder<'_> {
             out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
         }
         out
+    }
+
+    /// Whether the UFS on SRC was mounted with POSIX.1e ACLs on, and with
+    /// `NFSv4` ones, as the dump's `mount -p` has it; None when it wasn't
+    /// mounted.  Only a UFS mount counts (a nullfs of it has options of its
+    /// own), and all of them where it has several.
+    fn mounted_acls(&self, src: &str) -> Option<(bool, bool)> {
+        self.layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .filter(|m| {
+                s(m, "fstype").as_deref() == Some("ufs")
+                    && s(m, "device")
+                        .is_some_and(|d| super::geli::fstab_src(self.layout, m, d) == src)
+            })
+            .map(|m| {
+                let o = s(m, "options").unwrap_or_default();
+                let has = |x: &str| o.split(',').any(|o| o == x);
+                (has("acls"), has("nfsv4acls"))
+            })
+            .reduce(|a, b| (a.0 || b.0, a.1 || b.1))
     }
 
     /// Whether an fstab line mounts the UFS on SRC with ACLs on (mount(8)'s

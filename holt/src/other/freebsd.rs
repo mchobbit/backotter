@@ -97,7 +97,8 @@ pub fn parse_tunefs_p(text: &str) -> Vec<(String, String)> {
 /// on standard output, exit 0; what a release says on standard output counts
 /// too.  None, with a warning, when it fails (or isn't there, or runs out of
 /// time) or says nothing this reads: an empty record would look like an
-/// answer, and `load` says of a UFS without one that its ACLs aren't known.
+/// answer, and `load` goes by the mount options for a UFS without one, or
+/// says that its ACLs aren't known.
 /// No warning where no command runs (--sysroot).
 pub(super) fn tunefs_of(sys: &Sys, dev: &str) -> Option<Value> {
     let (out, err) = sys.run_both("tunefs", &["-p", dev]).unwrap_or_default();
@@ -108,7 +109,7 @@ pub(super) fn tunefs_of(sys: &Sys, dev: &str) -> Option<Value> {
     if o.is_empty() {
         if sys.runs_commands() {
             sys.warn(format!(
-                "{dev}: `tunefs -p` gives nothing bko-holt can read: whether this UFS has ACLs turned on isn't in the dump"
+                "{dev}: `tunefs -p` gives nothing bko-holt can read: this UFS's settings aren't in the dump (whether ACLs are on, load then takes from its mount options, if it is mounted)"
             ));
         }
         return None;

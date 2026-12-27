@@ -1655,8 +1655,10 @@ rebuilds' targets, so it needs more of the RAM disk than the plain run
   ending 0, each command's `cmd_done` 0; `status --json` after it, the
   stage done.  After the stages: the commands the events ran are in the
   text run's load.log, in order (but the archiver's `--json-progress
-  --progress-interval 1s`, text mode's `--no-progress`), the dry run's are
-  the ones that ran, and the json pass's load.log is the text run's.
+  --progress-interval 1s`, text mode's `--no-progress`; the boot stage's
+  wipe of bko-holt's own keys, the command `keys_done` names, as the one
+  line bko-holt logs for it), the dry run's are the ones that ran, and the
+  json pass's load.log is the text run's.
 - **No PASS without the --json checks:** a json run that passes has had
   its json pass when its phases had a rebuild (`logs/json/rebuilt`) and its
   json verify when they had a verify (`logs/json/verified`), else a FAIL
@@ -1675,9 +1677,12 @@ rebuilds' targets, so it needs more of the RAM disk than the plain run
   (checked against the text log's, and with the writing runs' events each
   write they mark `private` must be one: its text logged as it is fails);
   no more status lines than archiver runs (the log keeps each one's last);
+  the plan's notes, which only a text run logs, right after its argv line:
+  they must be the notes of that stage's `plan --json`, all and in order;
   and but for output lines that differ
-  between any two runs, text and text too: dd's time and rate, and the
-  rescuer's own pids and mount namespaces in umount-tree's lines.
+  between any two runs, text and text too: dd's time and rate, the time in
+  `# settle: done in N s`, and the rescuer's own pids and mount namespaces
+  in umount-tree's lines.
 - **A note, not a FAIL:** the whole run's plan, made before the partition
   stage, against the restore stage's plan of the same arguments made
   after it.  On OpenBSD they differ: the target's kernel serial there is

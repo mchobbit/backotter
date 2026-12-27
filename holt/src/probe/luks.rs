@@ -259,6 +259,20 @@ pub mod sample {
         )
     }
 
+    /// `gentoo-luks`'s data volume (gentoo-finish.md GF6a, HoltTest1 of
+    /// 2026-12-26): `luks2_plain`, with argon2id keyslots 0 (time 10) and 1
+    /// (time 9), no token.
+    pub fn luks2_two(uuid: &str) -> Vec<u8> {
+        let slot = |id: u32, time: u32| {
+            format!(r#""{id}":{{"type":"luks2","key_size":64,"af":{{"type":"luks1","stripes":4000,"hash":"sha256"}},"area":{{"type":"raw","offset":"{}","size":"258048","encryption":"aes-xts-plain64","key_size":64}},"kdf":{{"type":"argon2id","time":{time},"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}}}"#, 32768 + 258_048 * id)
+        };
+        with_json(
+            uuid,
+            "",
+            &format!(r#"{{"keyslots":{{{},{}}},"tokens":{{}},"segments":{{"0":{{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}}}},"digests":{{"0":{{"type":"pbkdf2","keyslots":["0","1"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}}}},"config":{{"json_size":"12288","keyslots_size":"16744448"}}}}"#, slot(0, 10), slot(1, 9)),
+        )
+    }
+
     /// Both binary headers (16 KiB each) with JSON as their metadata.
     pub(super) fn with_json(uuid: &str, label: &str, json: &str) -> Vec<u8> {
         let mut img = vec![0u8; 1 << 20];

@@ -26,8 +26,8 @@ on 2026-11-12, so a day here is a unit of work, not a calendar day.
 GF1-GF8 are code on `main`, merged from `og1/20261211`. The five new guests
 are built, each on two hosts, and tested by hand from the second controller
 (Bigfoot, `linux-og`). They are not published, have no corpus dump and stay
-held in `testvm/test2/holds.json`. The user has four things to decide
-("Open" below). "Where it stands" and "What's left" further down describe
+held in `testvm/test2/holds.json`. The user settled the four decisions
+these runs raised on 2026-12-27 ("Open" below). "Where it stands" and "What's left" further down describe
 2026-12-01, before the code.
 
 The first table is the one of 2026-12-13: the code, and what each piece
@@ -40,7 +40,7 @@ still needed then. The second says what the farm runs of 2026-12-26 gave.
 | GF3 | `phase1 --detach`, `cycle --phase1`, bs1-qemu.py's `--detach` and `--ssh-drop`, the btrfs subvolume record and check (a6a285c5); its commit has test_bs1_*.py passing (1059) | every `bs1-qemu.py` rehearsal in its "Done when" |
 | GF4 | `gentoo-btrfs`'s build, `LAYOUT=efi-btrfs` (5fa9330a); registered (09514efd); `stictest1/gentoo-btrfs` (2dc64295) | the build on one host and its match on a second, `vm-update --try`, publish, the corpus dump, SticTest1 (written, never run) and HoltTest1 1G on two hosts, bs1-qemu with GF3's check |
 | GF5 | dump's `boot.gentoo.bls`, load's `bls` arm (`load/gentoo_bls.rs`) and `gentoo-sdboot` registered (92aa797e); its build (5fa9330a); review 57dbc734 (only this machine's token's entries remade, `BOOTCTL_KEEP_ETC`) | as GF4 without SticTest1 and bs1-qemu; GuestTest2's K-gentoo must read the ESP's kernels first (holds.json) |
-| GF6a | dump's `storage.dmcrypt`, load's checks and keyslots (b0b70e0b); `gentoo-luks`'s build (1b4a0f2d, 233d9076); registered (7d9d86ae) | as GF5 |
+| GF6a | dump's `storage.dmcrypt`, load's checks and keyslots (b0b70e0b); the dump records which keyslot dmcrypt's key file opens, so it and the passphrase keep their slots' numbers and costs (2026-12-26, after `gentoo-luks`'s HoltTest1 found the two costs swapped; holt-json.md, "The key slot of crypttab's key file"); `gentoo-luks`'s build (1b4a0f2d, 233d9076); registered (7d9d86ae) | as GF5 |
 | GF6b | BackShot1 family R (ec01d665): `bs1-luks`, `bs1-unlock-key --dracut-done`, test_bs1_luks.py's cases | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks`, once it is built |
 | GF7 | dump's `boot.initramfs.ugrd`, load's `UGRD_ONE_IMAGE` (3032d8c9); `gentoo-ugrd`'s build (1b4a0f2d); registered (7d9d86ae). The *check* was settled from ugrd's docs and source only | as GF5; whether ugrd's validation passes in the rescue chroot is for HoltTest1 to show (the plan notes it as untested) |
 | GF8 | the prebuilt `generic-uki` kept, `gentoo-uki` registered (ffd8b832); its build (5fa9330a) | as GF5; GuestTest2's K-gentoo must read the ESP's `EFI/Linux` UKIs first (holds.json) |
@@ -56,30 +56,42 @@ all five. Peaks are HoltTest1's RAM-disk peaks.
 | GF1 | HoltTest1 1G with the excuse gone: `gentoo` PASS on cage and czerny (4.3 GiB), `gentoo-systemd` PASS on cage and clementi (4.5 GiB) | nothing; the Secure Boot refusal stays scenario-only (Risks) |
 | GF2 | nothing | the corpus rows and the re-dumps (below) |
 | GF3 | bs1-qemu rehearsals PASS: `gentoo` and `ubuntu26-uefi` with `--detach --ssh-drop`, `fedora44-uefi` with `--detach` and the subvolume check | nothing; that a missing subvolume fails verify is covered by a unit test only |
-| GF4 | `gentoo-btrfs` on cage and copland: HoltTest1 PASS on both (6.1 GiB); `vm-update --try` ok on copland; bs1-qemu `--detach` with the subvolume check PASS on cage (3 subvolumes, the same); SticTest1 on both: 33 PASS, 4 LIMIT, 1 FAIL | the user's decision on the FAIL; publish, corpus dump, GuestTest2 |
-| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB) | the user's decision on that field; K-gentoo; publish, corpus dump, GuestTest2 |
-| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | the user's approval of that branch, and its merge; publish, corpus dump, GuestTest2 |
+| GF4 | `gentoo-btrfs` on cage and copland: HoltTest1 PASS on both (6.1 GiB); `vm-update --try` ok on copland; bs1-qemu `--detach` with the subvolume check PASS on cage (3 subvolumes, the same); SticTest1 on both: 33 PASS, 4 LIMIT, 1 FAIL | the FAIL is a known limit since 2026-12-27; publish, corpus dump, GuestTest2 |
+| GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB). HoltTest1 of 2026-12-27, with the judge rule and `main`'s bko-holt: PASS on both | K-gentoo; publish, corpus dump, GuestTest2 |
+| GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | that branch is in `main` since 2026-12-27; publish, corpus dump, GuestTest2 |
 | GF6b | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS | nothing |
 | GF7 | `gentoo-ugrd` on cage and copland: HoltTest1 PASS (4.9 GiB) and `--try` ok on both. ugrd's own validation passes in the rescue chroot, which answers GF7's *check* | publish, corpus dump, GuestTest2 |
-| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | the user's approval of that branch, and its merge; K-gentoo; publish, corpus dump, GuestTest2 |
+| GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | that branch is in `main` since 2026-12-27; K-gentoo; publish, corpus dump, GuestTest2 |
 
 Open, and why:
 
-- **Four decisions for the user.**
-  - `gentoo-btrfs`, SticTest1's FAIL. Files compressed one by one
-    (`chattr +c` or `btrfs.compression`), on a file system mounted without
-    `compress=`, come back uncompressed on disk. Their contents, flags and
-    property are right. Both tools write the data first and set the flags
-    last. Accept it as a known limit, or change the tools.
-  - `gentoo-sdboot`, HoltTest1's FAIL. The one field is
-    `boot.gentoo.bls.kernels.0.initrd_bytes`: the remade initrd is about
-    65 KB larger, mostly `dm-multipath.ko` and `binfmt_misc.ko`, which the
-    rescue machine had loaded. The restored system boots to "running" with 0
-    file differences. Accept it with a narrow judge rule, or fix the restore.
-  - `gentoo-luks`: approve `fix/dmcrypt-key-slot`. On copland the two key
-    slots' costs, 10 and 9, came back as 9 and 10. On cage both cost 9, which
-    hides the fault.
-  - `gentoo-uki`: approve `fix/gentoo-uki-initrd`.
+- **Four decisions, settled by the user on 2026-12-27.**
+  - `gentoo-btrfs`, SticTest1's FAIL: accepted as a known limit. Files
+    compressed one by one (`chattr +c` or `btrfs.compression`), on a file
+    system mounted without `compress=`, come back uncompressed on disk. Their
+    contents, flags and property are right. Both tools write the data first
+    and set the flags last. The check now has a row of its own for this,
+    classed in `testvm/test2/stic/limits.json`. Wrong contents, flags or
+    property still fail in their own rows. So does a file that comes back
+    uncompressed on a target mounted with `compress=`. On the logs of
+    2026-12-26 from cage and copland, the new judge gives 33 PASS, 5 LIMIT
+    and no FAIL.
+  - `gentoo-sdboot`, HoltTest1's FAIL: accepted with a narrow judge rule. The
+    one field is `boot.gentoo.bls.kernels.0.initrd_bytes`: the remade initrd
+    is about 65 KB larger, mostly `dm-multipath.ko` and `binfmt_misc.ko`,
+    which the rescue machine had loaded. The restored system boots to
+    "running" with 0 file differences. The rule (`gentoo_bls_initrd_why` in
+    `testvm/holttest1d/judge.py`) covers only the entries that load remakes,
+    and only where the rest of `boot.gentoo.bls` is the same. A missing size
+    still fails, and so does one under three quarters of the source's. On the
+    dumps of 2026-12-26 from czerny and clementi, the judge now finds 0
+    differences. HoltTest1 with the rule and the merged bko-holt passes on both
+    hosts (runs gfm-a and gfm-b, 2026-12-27).
+  - `gentoo-luks`: `fix/dmcrypt-key-slot` is approved, and merged into
+    `main`. On copland the two key slots' costs, 10 and 9, came back as
+    9 and 10. On cage both cost 9, which hides the fault.
+  - `gentoo-uki`: `fix/gentoo-uki-initrd` is approved, and merged into
+    `main`.
 - **Publishing the five guests.** The main machine's: a second controller
   publishes nothing. The builds are in
   `/bkoscratch/gentoofin-wt/GUEST/vms/GUEST` on the hosts named above.
@@ -92,8 +104,9 @@ Open, and why:
   For `gentoo-sdboot` and `gentoo-uki`, K-gentoo must first read the ESP:
   `testvm/test2/guest/check-image.sh` lists only `/boot/vmlinuz-*` and
   `/boot/kernel-*`, and their kernels are `ESP/MACHINE-ID/KV/linux` and
-  `ESP/EFI/Linux/MACHINE-ID-KV.efi`. That edit needs the user's OK, because
-  it re-keys every GuestTest2 cell.
+  `ESP/EFI/Linux/MACHINE-ID-KV.efi`. That edit re-keys every GuestTest2
+  cell, so it waits until another change re-keys them anyway (the user,
+  2026-12-27).
 - **GF2's corpus rows.** `bs1-gentoo-btrfs` and `bs1-gentoo-luks` need the
   two A100 runs' dumps. Both runs are on Bigfoot, in its copy of mybig512
   (`mybig512-20261213/tree/backshot1/runs`). The dump isn't beside the
@@ -179,7 +192,7 @@ GF11 is done in the repo, apart from the README lines just named. Memory
 | `.old` copies, `*-uc.img` microcode | the first Thinkpad's BackShot1 only (`gentoo-2.18-20261112-185749`; gentoo.md:250-251, 263), a machine since gone; scenario tree scenarios.rs:3649-3654, 3825 | real boot once; no regression guest |
 | `compat` layout; no install.conf; several kernels; a kernel with no `/lib/modules`; `kernel-KV.old`; `none` | scenarios only (scenarios.rs:3864-3906, 3939-4160) | untested |
 | `gentoo-kernel` (source-built), `gentoo-sources`, OpenRC+LUKS (non-systemd dracut's `crypt`: no guest of any distribution has it), BIOS GRUB | nothing | missing |
-| systemd-boot `bls`, ugrd, UKIs, shim, genkernel, `/lib/modules/K/initrd` | load refusals, asserted at scenarios.rs:3839-3888 | refused |
+| systemd-boot `bls`, ugrd, UKIs, shim, genkernel, `/lib/modules/K/initrd` | load refusals, asserted at scenarios.rs:3839-3888 | refused (since then: `bls`, ugrd and the prebuilt `generic-uki` are planned, the last with its own `/lib/modules/K/initrd`) |
 | ZFS root, musl, split-usr | nothing refuses them | out of scope by the spec, but not enforced |
 
 ## What's left
@@ -374,9 +387,8 @@ its rehearsal. GF5 comes next, and GF8 needs GF5's kernel list and guest
 build. GF6a and GF7 are independent of GF5; GF6b needs GF6a's guest and
 GF3. GF9 needs GF3, GF10 comes after the guests, and GF11
 comes last. GF1-GF8's code is on `main` and pushed (2026-12-26). What is
-left goes in this order: the user's four decisions, the two fix branches'
-merges, the publish, the corpus dumps, then GuestTest2 ("Status
-2026-12-26").
+left goes in this order: the publish, the corpus dumps, then GuestTest2
+("Status 2026-12-26").
 
 ## Costs (est.)
 
@@ -437,7 +449,20 @@ merges, the publish, the corpus dumps, then GuestTest2 ("Status
   (commands.rs:7846-7850).
 - **dracut- and ukify-built UKIs:** host-only images with the command line
   baked in. Refused (D7).
-- **`/lib/modules/K/initrd`:** refused, as now.
+- **`/lib/modules/K/initrd`:** refused, except the prebuilt
+  `generic-uki`'s own (2026-12-26, found by HoltTest1 of `gentoo-uki`).
+  Portage's `kernel-install.eclass` (`kernel-install_install_all`) takes
+  the UKI's `.initrd` section out into `/usr/src/linux-K` on every install
+  and links `/lib/modules/K/initrd` to it. The backup's copy is right as it
+  is and nothing remakes it, so load plans it with a note where it keeps the
+  UKI: the `uki` layout, no generator, systemd-boot, K's UKI in the ESP's
+  `EFI/Linux`. `boot.gentoo.generic_uki` doesn't name the kernel, so K must
+  be the only installed distribution kernel's version. With two installed,
+  the dump can't tell whose UKI is the generic one, and load still refuses,
+  naming them and the way out. Only that one kernel's UKI is called generic
+  in the plan's notes; any other in `EFI/Linux`, and kernels an earlier
+  `bls` layout left, are kept with a note that they may not boot on other
+  hardware.
 - **split-usr:** 23.0 profiles are merged-usr. Refused at plan time by GF1.
 - **musl:** the wiki still calls the profiles experimental, and Void and
   Chimera cover musl. A note, no guest.

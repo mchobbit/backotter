@@ -3182,11 +3182,23 @@ cryptsetup named none); crypttab reads a part of it (`keyfile-offset=`,
 the memory available that the largest slot asks for; the key tests before
 it took 30 s together (one dump warning names the containers); a dump of a
 `--sysroot`, or not as root.  Nor is there one for a key file that only
-OpenRC's dmcrypt or ugrd's config names, not crypttab.  A test that failed
+ugrd's config names, not crypttab.  A test that failed
 otherwise is a dump warning.  load ignores a record of another file than
 the crypttab line's, of a slot the header hasn't or a token holds, of
 another slot than crypttab's own `key-slot=`, and a LUKS1 count that
 a header can't hold (32 bits).  layload.md, "Keys follow the original system".
+
+Where crypttab gives the container no key and OpenRC's dmcrypt does
+(`storage.dmcrypt`, a key file on the system itself; since 2026-12-26), the
+same field has the slot of dmcrypt's file, by the same rules.  Not tried
+there: an entry with `header=` or `loop_file=`, a gpg key or one on
+`remdev=`'s device, and one whose `options=` have cryptsetup read a part of
+the file.  Unlike with crypttab's, `key_files` may be there too: another of
+the system's key files (crypttab's for the root) may hold the container's
+passphrase.  LUKS1 has `other_iterations` where the file's slot is the first
+active one, whose count `keyslot_iterations` is: the PBKDF2 count of the
+passphrase's slot, taken as the first other active one that no `key_files`
+entry opened, else the first other one.
 
 ### A GELI key file behind a link (2026-12-21)
 

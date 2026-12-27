@@ -93,7 +93,9 @@ Restoring:
 - **N1** write anything to the PC's disks during a backup.
 - **N2** write to any disk but the stick it was started from during a backup.
   (A restore writes to the disks you pick and confirm.)
-- **N3** touch external USB disks or SD cards during a backup.  It lists them.
+- **N3** write to external USB disks or SD cards during a backup, or back them
+  up.  It reads what is on them (their labels) to tell them apart, and lists
+  them.
 - **N4** guess which disk a name means.  It refuses, by name.
 - **N5** pass over an encrypted disk in silence.  It asks for the passphrase
   or key file, or refuses and names the disk.
@@ -189,7 +191,7 @@ is a build step in freebsd-stick-backup.md.  Line numbers are those of
 |---|---|---|
 | **N1** | **Kept.**  Each disk is set read-only first (lib 549; open 791) [code]; plain 204-248 [test]; [Q5], [Q13], [Q35] check the disks for writes. | Planned, step 2; 0 writes measured in the lab for UFS, ZFS and GELI |
 | **N2** | **Kept** by the code: writes go to `/dev/$STICK` only [code]; [Q5] and [Q35] check the PC's disks, [Q18] and [Q19] a second stick. | Built, not merged, for partition 4 (slice4 test 1185) |
-| **N3** | **Untested.**  Disks on USB and SD cards are listed as "left alone" (lib 512-526) [code].  A PC whose own disk is eMMC is taken for one with an SD card, so its system isn't found [inferred from lib 519]. | Planned, step 2 |
+| **N3** | **Untested.**  Disks on USB and SD cards are listed as "left alone" (lib 512-526) [code].  A PC whose own disk is eMMC is taken for one with an SD card, so its system isn't found [inferred from lib 519]. | Built, not merged: they are read for labels and listed (`left_out`); a pool that took a device from one is refused.  0 writes measured in the lab |
 | **N4** | **Partly.**  A device that isn't here, or `/` under another name, is refused (open 4713, 5320) [code]; `holt/src/source/tests.rs` 9268 [test].  But another fstab line with a name like `/dev/sdb1` is read in the stick's own numbering, with a note (open 4691; test 9204).  On plain partitions there isn't even a note (lib 742-767) [code]. | Planned, step 2 |
 | **N5** | **Kept.**  LUKS and ZFS passphrases are asked for, three tries (lib 1561); a disk that only a TPM2, FIDO2 or clevis opens is refused by name (lib 1508) [code]; stacks 868-922 [test]; [Q5], [Q38], [Q39]. | Refuses by name: **an open gap**, see section 4 |
 | **N6** | **Kept.**  RAM file, mode 600, no echo, removed at the end (backup 1233, 1681; lib 1537) [code]; stacks 1046 [test]. | Planned, step 5 |

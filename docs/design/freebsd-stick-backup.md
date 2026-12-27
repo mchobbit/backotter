@@ -324,13 +324,42 @@ Settled or corrected while building it:
   can be.  Read-only it writes nothing on FreeBSD either **[lab]**.
 - **Names**: `/dev/nvd0p4` in the fstab of a PC upgraded from FreeBSD 13 is
   `/dev/nda0p4`, by the stick's own link, and only with one NVMe disk.
-- **Refused for now**: a mount point with a space or an accent, because
-  `mount -p` doesn't list it safely.  One that is a link (`/home` to
-  `/usr/home`) is followed inside the tree.
+- **Names with a space or an accent** (`tank/My Files`) work, for datasets
+  and for fstab's lines (`\040`).  `mount -p` can't show them: it prints a
+  space as it is and an accent as a broken letter **[lab]**.  So bko-holt
+  writes those lines again from the kernel's own table, getfsstat(2)
+  (`holt/src/fsstat.rs`), for the open and for every dump, live ones too.
+  Without such a name the text is used as it is.  A restore of such a
+  dataset and of such a UFS line works and starts **[lab]**; `load close`
+  finds them by `mount`'s words then.  Refused by name: a mount
+  point with a tab, a line break or bytes that aren't UTF-8, and an fstab
+  name written in another of vis(3)'s ways (`\s`), with the advice to
+  write `\040`.
+- **A mount point that is a link** (`/home` to `/usr/home`) is followed
+  inside the tree.
+- **Another root set for the loader** (`vfs.root.mountfrom`) is refused.  It
+  is looked for once everything is mounted, as `/boot` may be a file system
+  of its own, and in every file the loader reads: `loader.conf`, the files of
+  `loader.conf.d`, `loader.conf.local`.
+- **A boot environment for one start only** (`bectl activate -t`): the usual
+  one is opened, and a warning says so before the YES.
+- **A mirror with one half on a USB disk**: the import is told to use the
+  internal disk only, but the kernel finds the other half by its ID, on any
+  disk **[lab]**.  So after the import each device of the pool must be on an
+  internal disk; else it is refused by name: disconnect that disk.  Nothing
+  was written to it: the pool is open read-only.
 - **Swap of a missing disk**: when a pool lacks a disk, fstab may still name
   that disk's swap, or the disk that is left has another number now.  Such a
-  swap line has no device in the dump, with a warning, and doesn't stop it:
-  the PC starts without it too.
+  swap line has no device in the dump, with a warning (in the open's notes
+  too), and doesn't stop it: the PC starts without it too.  Only a line that
+  the missing disk explains: its name is that of the disk in the pool's
+  label, or of a disk here that has another name now, or its label has the
+  same number (`gpt/swap1` beside `gpt/zfs1`).  Any other is refused.
+- **Closing undoes its own mounts only.**  Each is recorded with its source
+  and the kernel's ID of the mount, compared before the unmount and looked
+  for after it.  What a person mounted over one, or from the pool at another
+  place, is named and stops the close: `zpool export` would unmount that too
+  **[lab]**.
 - **Closing after a backup**: `zpool export` right after ZFS's own unmounts can
   say "pool is busy", as ZFS lets go of them a moment later; the next try
   works **[lab]**.  So close unmounts each file system itself, last first, and
@@ -619,7 +648,8 @@ It won't:
 - **N1** write anything to the PC's disks during a backup;
 - **N2** write to any disk but the stick it was started from during a backup
   (a restore writes to the disk the person picks and confirms);
-- **N3** touch external USB disks or SD cards (it lists them);
+- **N3** write to external USB disks or SD cards, or back them up (it reads
+  their labels and lists them);
 - **N4** guess which disk a name means: it refuses, by name;
 - **N5** back up an encrypted (GELI or ZFS) disk in the first version: it
   refuses;

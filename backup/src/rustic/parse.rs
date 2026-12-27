@@ -705,19 +705,22 @@ pub struct PruneSaid {
     pub idle: bool,
 }
 
-/// `prune`'s `[INFO]` lines; None when they don't say it.
+/// `prune`'s `[INFO]` lines; None when they don't give all three sizes.
 pub fn prune_said(lines: &[String]) -> Option<PruneSaid> {
-    let info = |what: &str| {
+    // autorewritten
+    // What follows WORDS on the first line that starts with them.
+    let after = |words: &str| {
         lines
             .iter()
-            .find_map(|l| l.strip_prefix("[INFO]")?.trim_start().strip_prefix(what))
+            .find_map(|l| l.strip_prefix("[INFO]")?.trim_start().strip_prefix(words))
     };
-    let size = |what: &str| size_of(info(what)?.rsplit(',').next()?);
+    // The size is the line's last column, after counts of packs or blobs.
+    let size = |words: &str| size_of(after(words)?.rsplit(',').next()?);
     Some(PruneSaid {
         unused: size("total prune:")?,
         due: size("- complete deletion:")?,
         young: size("- keep marked:")?,
-        idle: info("nothing to do!").is_some(),
+        idle: after("nothing to do!").is_some(),
     })
 }
 
@@ -729,12 +732,13 @@ pub fn prune_said(lines: &[String]) -> Option<PruneSaid> {
     reason = "rounded to a tenth of its unit already"
 )]
 fn size_of(text: &str) -> Option<u64> {
-    let (n, unit) = text.trim().split_once(' ')?;
+    let (number, unit) = text.trim().split_once(' ')?;
+    let number: f64 = number.parse().ok()?;
     let power = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
         .iter()
         .position(|u| *u == unit)?;
-    let n: f64 = n.parse().ok()?;
-    let bytes = n * (1u64 << (10 * power)) as f64;
+    let bytes = number * (1u64 << (10 * power)) as f64;
+    // f64 also parses "inf", "nan" and "-1".
     (bytes.is_finite() && bytes >= 0.0).then_some(bytes.round() as u64)
 }
 

@@ -1052,7 +1052,7 @@ mod tests {
         let mut d = Disk { node: "sdb".into(), blank: true, ..Disk::default() };
         assert_eq!(contents(&d), s::BLANK);
         d.blank = false;
-        d.contents = vec![plan::Content { dev: "sdb1".into(), kind: Some("ext4".into()), label: Some("photos".into()), used_bytes: Some(312_000_000_000) }];
+        d.contents = vec![plan::Content { dev: "sdb1".into(), kind: Some("ext4".into()), label: Some("photos".into()), size_bytes: None, used_bytes: Some(312_000_000_000) }];
         assert_eq!(contents(&d), "has data: 1 partition, ext4 \"photos\", 312 GB used");
         // A read error: never "blank", and said of what was found too.
         d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());

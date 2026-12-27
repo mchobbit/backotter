@@ -208,6 +208,7 @@ pub struct Content {
     pub dev: String,
     pub kind: Option<String>,
     pub label: Option<String>,
+    pub size_bytes: Option<u64>,
     pub used_bytes: Option<u64>,
 }
 
@@ -627,7 +628,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             contents: x
                 .arr_at(&["contents"])
                 .iter()
-                .map(|c| Content { dev: st(c, "dev").unwrap_or_default(), kind: st(c, "type"), label: st(c, "label"), used_bytes: c.get_u64("used_bytes") })
+                .map(|c| Content { dev: st(c, "dev").unwrap_or_default(), kind: st(c, "type"), label: st(c, "label"), size_bytes: c.get_u64("size_bytes"), used_bytes: c.get_u64("used_bytes") })
                 .collect(),
             // A refusal whose shape isn't known refuses all the same.
             refused: match x.get("refused") {

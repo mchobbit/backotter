@@ -421,6 +421,9 @@ pub struct App {
     /// Something else may have written them since: Shell was opened, or
     /// another bko-holt load held the lock.
     pub(crate) outside: bool,
+    /// bko-holt's log (`restore::LOAD_LOG`, `Sys::file_mark`) as Review was
+    /// confirmed, then as each run of ours ended.
+    pub(crate) log_mark: Option<(u64, u64, u64)>,
     /// Why the Disks overview didn't go on, for its notice.
     pub(crate) disks_notice: Option<String>,
     /// The keys (plan kind and group, as bko-holt groups them) the keyboard
@@ -556,6 +559,7 @@ impl App {
             wipe: restore::Wipe::Past,
             seen: None,
             outside: false,
+            log_mark: None,
             disks_notice: None,
             boot_offered: Vec::new(),
             run_dir: None,

@@ -903,9 +903,11 @@ pub struct Stage {
     /// When it started and how long it took, in ms.
     pub from_ms: u64,
     pub took_ms: Option<u64>,
-    /// Its commands that would run, and those that ran.
+    /// Its commands that would run, those that ran, and those that ended
+    /// with status 0.
     pub would: usize,
     pub ran: usize,
+    pub ran_well: usize,
     /// Its commands, as `start.stage_commands` counts them.
     pub commands: Option<u64>,
     /// A dry run's restore stage: what its archiver, run read-only, says
@@ -916,7 +918,7 @@ pub struct Stage {
 
 impl Stage {
     fn new(name: &str) -> Stage {
-        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, ran: 0, commands: None, would_restore: None }
+        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, ran: 0, ran_well: 0, commands: None, would_restore: None }
     }
 }
 
@@ -1434,6 +1436,11 @@ impl Follow {
             "cmd_done" => {
                 if std::mem::take(&mut self.would_pending) {
                     self.one_ran(&v);
+                }
+                if v.get("status").and_then(Value::as_i64) == Some(0) {
+                    if let Some(s) = self.stage_mut(&v) {
+                        s.ran_well += 1;
+                    }
                 }
             }
             "progress" => {

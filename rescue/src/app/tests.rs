@@ -170,6 +170,10 @@ struct Seen {
     status: Option<fn(String) -> String>,
     /// The same for Try again's alone (with `--only-disk`).
     try_status: Option<fn(String) -> String>,
+    /// bko-holt's log (`Sys::file_mark`), which each load makes longer.
+    load_log: Option<(u64, u64, u64)>,
+    /// What the next looks at it find instead, in order.
+    log_looks: VecDeque<Option<(u64, u64, u64)>>,
 }
 
 /// Something another bko-rescue does while the app looks on.
@@ -749,6 +753,9 @@ impl Sys for Fake {
         if let Some(e) = self.seen.borrow().no_start.clone() {
             return Err(e);
         }
+        if let Some(log) = self.seen.borrow_mut().load_log.as_mut() {
+            log.2 += 100;
+        }
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         if let Some(flag) = self.refused_flag(&a) {
             panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
@@ -816,6 +823,12 @@ impl Sys for Fake {
         }
         let b = fs::read(path).ok()?;
         Some(b[b.len().saturating_sub(max)..].to_vec())
+    }
+    fn file_mark(&self, path: &Path) -> Option<(u64, u64, u64)> {
+        assert_eq!(path, Path::new(super::restore::LOAD_LOG));
+        let mut s = self.seen.borrow_mut();
+        let log = s.load_log;
+        s.log_looks.pop_front().unwrap_or(log)
     }
     fn shell(&mut self) {
         self.seen.borrow_mut().shells += 1;

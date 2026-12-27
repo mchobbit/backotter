@@ -44,12 +44,14 @@ fn fails(stage: &str) -> Option<(String, i32)> {
 }
 
 const PROBLEMS: &str = r#"{"event":"problems","problems":[{"code":"in_use","text":"/dev/vdb is in use"}],"exit":4}"#;
+const PROBLEMS_ALONE: &str = r#"{"format":"bko-holt-error","schema":1,"code":"x","text":"x","exit":2}"#;
 const PARTITION: &str = r#"{"event":"stage","stage":"partition","commands":25}"#;
 
 /// The restore that failed in boot, with what its next loads do.
 fn again_t(next: Vec<Option<(String, i32)>>) -> T {
     let t = restore_t("app-rec-start-again", false);
     t.seen.borrow_mut().next_say = next.into();
+    t.seen.borrow_mut().load_log = Some((1, 7, 100));
     t
 }
 
@@ -66,6 +68,10 @@ fn to_resume() -> Vec<Reply> {
 fn start_again() -> Vec<Reply> {
     let new = b"a new one".to_vec();
     script(&[&to_resume(), &[B(B_START_AGAIN), Secrets(vec![new.clone(), new]), P, serials()]])
+}
+
+fn words(t: String) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn go(t: &mut T, parts: &[&[Reply]]) -> Shots {
@@ -349,7 +355,7 @@ fn a_disk_that_holds_something_else_isnt_erased() {
 
 #[test]
 fn what_a_file_system_uses_counts_where_nothing_was_open() {
-    let of = |used: u64| vec![plan::Content { dev: "vdb1".into(), kind: Some("ext4".into()), label: None, used_bytes: Some(used) }];
+    let of = |used: u64| vec![plan::Content { dev: "vdb1".into(), kind: Some("ext4".into()), used_bytes: Some(used), ..plan::Content::default() }];
     let disk = |used| plan::Disk { node: "vdb".into(), contents: of(used), ..plan::Disk::default() };
     let status = |open: &[&str]| plan::Status { open_what: Some(open.iter().map(|x| x.to_string()).collect()), ..plan::Status::default() };
     let p = plan::Plan { candidates: vec![disk(2)], ..plan::Plan::default() };
@@ -364,14 +370,11 @@ fn after_shell_the_disks_are_always_asked_for_again() {
     // A restore by hand there: of another machine, status has partition
     // next all the same.  Before the erase, part way, and with the
     // partition stage through and to run again.
-    let again: fn(String) -> String = |d| with(closed(d), &[(&["next"], r#""partition""#), (&["resume"], r#"{"go_on":false,"why":["x"],"stages":[]}"#)]);
-    let assemble = failing("assemble");
-    let past = || run_of(super::plan::STAGES, &assemble.each_ref().map(String::as_str), 1);
     let cases: [(Vec<_>, fn(String) -> String, usize); 4] = [
         (vec![fails("close")], unmarked, 0),
         (vec![fails("close")], |d| d, 0),
         (vec![None, fails("partition")], unmarked, 0),
-        (vec![None, None, past()], again, 1),
+        (vec![None, None, assemble_failed()], from_partition, 1),
     ];
     for (i, (says, status, jobs)) in cases.into_iter().enumerate() {
         let n = says.len();
@@ -383,12 +386,12 @@ fn after_shell_the_disks_are_always_asked_for_again() {
     }
     // With no Shell, the last is repeated; not where a disk's table isn't
     // the one that this session recorded.
-    let mut t = again_t(vec![None, None, past()]);
-    t.seen.borrow_mut().try_status = Some(again);
+    let mut t = again_t(vec![None, None, assemble_failed()]);
+    t.seen.borrow_mut().try_status = Some(from_partition);
     go(&mut t, &[&start_again(), &[P, P, P, B(R_TRY), P, P, P, Reply::Quit]]);
     assert_eq!(runs(&t)[..4], [&AGAIN[..], &["only partition erase"]].concat());
-    let mut t = again_t(vec![None, None, past()]);
-    t.seen.borrow_mut().try_status = Some(|d| with(closed(d), &[(&["marks", "partitioned"], r#"["vdc"]"#), (&["next"], r#""partition""#), (&["resume"], r#"{"go_on":false,"why":["x"],"stages":[]}"#)]));
+    let mut t = again_t(vec![None, None, assemble_failed()]);
+    t.seen.borrow_mut().try_status = Some(|d| with(from_partition(d), &[(&["marks", "partitioned"], r#"["vdc"]"#)]));
     asks_again(&mut t, &started(3), 1, "a table that isn't recorded");
 }
 
@@ -409,7 +412,6 @@ fn the_help_says_what_try_again_does_before_the_erase() {
     let due = "Try again starts again and erases the disks. They have not been erased yet.";
     let ask = "Try again asks you to confirm the disks again.";
     let report = "If it fails the same way, make a report.";
-    let words = |t: String| t.split_whitespace().collect::<Vec<_>>().join(" ");
     let stop = || run_of(&["close"], &[r#"{"event":"stage","stage":"close","commands":2}"#], 5);
     let t = words(help(vec![stop()], false));
     assert!(t.contains(due) && !t.contains("where it stopped"), "{t}");
@@ -417,18 +419,22 @@ fn the_help_says_what_try_again_does_before_the_erase() {
     assert!(t.contains(&format!("{due} {report}")) && !t.contains("runs the stage again"), "{t}");
     let t = words(help(vec![fails("close")], true));
     assert!(t.contains(&format!("{ask} {report}")) && !t.contains("have not been erased"), "{t}");
-    // Once it began: as before.
+    // Once it began, failed or stopped: they may have been.
     let t = words(help(vec![None, fails("partition")], false));
-    assert!(t.contains("Try again runs the stage again."), "{t}");
+    assert!(t.contains(&format!("Try again starts again and erases the disks. {report}")), "{t}");
+    let part = failing("partition");
+    let t = words(help(vec![None, run_of(&["partition"], &[&part[0], &part[1]], 5)], false));
+    assert!(t.contains("Try again starts again and erases the disks. Your backup"), "{t}");
+    // Once it ended: as before.
+    let boot = failing("boot");
+    let t = words(help(vec![None, None, run_of(super::plan::STAGES, &boot.each_ref().map(String::as_str), 5)], false));
+    assert!(t.contains("Try again goes on from where it stopped"), "{t}");
     // Nor is it said where an erase begun anew was refused.
     let mut t = again_t(vec![None, fails("partition"), run_of(&["partition"], &[PARTITION], 5)]);
     t.seen.borrow_mut().try_status = Some(unmarked);
     let ui = go(&mut t, &[&start_again(), &[P, P, B(R_TRY), P, P, P, B(B_HELP), Reply::Quit]]);
     let t = words(ui.whole(ui.titles().last().unwrap(), 0));
     assert!(t.contains("you stopped the restore") && !t.contains("have not been erased"), "{t}");
-    let stop = s::stop_text("lovelace", false, true);
-    assert!(stop.contains("the disks had not been erased yet") && !stop.contains("half written"), "{stop}");
-    assert!(s::stop_text("lovelace", false, false).contains("half written"));
 }
 
 #[test]
@@ -480,4 +486,251 @@ fn what_a_run_says_of_the_erase() {
     assert_eq!(of(&[], 0), Wipe::Unsure, "an end that says it is through");
     assert_eq!(of(&["not JSON"], 4), Wipe::Unsure);
     assert_eq!(after(&broken_off(&["partition"], &[part[0], part[1], "not JSON"])), Wipe::Begun);
+}
+
+/// Stop's question and Power off's say what is true of the disks, and what
+/// Try again then does.
+#[test]
+fn stop_and_power_off_say_whether_the_disks_were_erased() {
+    // More events than one look takes, so the run is still there to stop.
+    let live = |stage: &str, events: &[&str]| {
+        let more = format!(r#"{{"event":"progress","stage":"{stage}","bytes":1,"total_bytes":null}}"#);
+        let all: Vec<&str> = events.iter().copied().chain(std::iter::repeat_n(more.as_str(), 60)).collect();
+        run_of(&[stage], &all, 0)
+    };
+    let close = failing("close");
+    let part = failing("partition");
+    let boot = failing("boot");
+    let yet = "the disks had not been erased yet. On the next screen, Try again starts again and erases them.";
+    let begun = "The disks may be erased by then. On the next screen, Try again starts again and erases them.";
+    let asked = "The disks may be erased by then. On the next screen, Try again asks you to confirm the disks again.";
+    let over = "The disks are then half written";
+    let cases = [
+        (vec![live("close", &[&close[0], &close[1]])], false, yet),
+        (vec![live("close", &[&close[0], &close[1]])], true, asked),
+        (vec![None, live("partition", &[&part[0]])], false, yet),
+        (vec![None, live("partition", &[&part[0], &part[1]])], false, begun),
+        (vec![None, live("partition", &[&part[0], &part[1]])], true, asked),
+        (vec![None, None, live("boot", &[&boot[0], &boot[1]])], false, over),
+        (vec![None, None, live("boot", &[&boot[0], &boot[1]])], true, over),
+        (vec![None, None, live("boot", &[&boot[0]])], false, over),
+    ];
+    for (i, (says, shell, want)) in cases.into_iter().enumerate() {
+        let oks: Vec<Reply> = (1..says.len()).map(|_| P).collect();
+        let mut t = again_t(says);
+        let mut first = script(&[&start_again(), &oks]);
+        if shell {
+            to_shell(&mut t, &first);
+            first.clear();
+        }
+        let ui = go(&mut t, &[&first, &[B(B_CANCEL), Reply::Quit]]);
+        let text = words(ui.whole(s::STOP_TITLE, 0));
+        for x in [yet, begun, asked, over] {
+            assert_eq!(text.contains(x), x == want, "case {i}: {text}");
+        }
+    }
+    let kept = "The disks stay as they are. They have not been erased yet. After a restart, the restore has to start again from the beginning.";
+    let unsure = "The disks stay as they are. After a restart, the restore may have to start again from the beginning.";
+    let half = "The disks stay as they are, half written.";
+    let ended = || run_of(super::plan::STAGES, &boot.each_ref().map(String::as_str), 1);
+    for (says, shell, want) in [(vec![fails("close")], false, kept), (vec![fails("close")], true, unsure), (vec![None, fails("partition")], false, unsure), (vec![None, None, ended()], false, half)] {
+        let oks: Vec<Reply> = says.iter().map(|_| P).collect();
+        let mut t = again_t(says);
+        let mut first = script(&[&start_again(), &oks]);
+        if shell {
+            to_shell(&mut t, &first);
+            first.clear();
+        }
+        let ui = go(&mut t, &[&first, &[B(super::restore::B_POWER), Reply::Quit]]);
+        let text = ui.flat(s::POWER_OFF_TITLE, 0).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains(want), "{text}");
+    }
+}
+
+#[test]
+fn another_loads_log_is_seen() {
+    // The same backup restored again by hand: every mark is as it was.
+    let mine = Some((1, 7, 200));
+    for (now, about) in [(Some((1, 7, 201)), "longer"), (Some((1, 8, 200)), "another file"), (Some((2, 7, 200)), "another device"), (None, "gone")] {
+        let mut t = again_t(vec![fails("close")]);
+        let mut ui = Shots::new(started(1));
+        assert_eq!(t.app.run(&mut ui), Exit::Plain);
+        assert_eq!(t.app.log_mark, mine, "{about}: as our own run left it");
+        t.seen.borrow_mut().load_log = now;
+        asks_now(&mut t, 0, about);
+    }
+    // None as our run ended, and one now.
+    let mut t = again_t(vec![fails("close")]);
+    t.seen.borrow_mut().load_log = None;
+    let mut ui = Shots::new(started(1));
+    assert_eq!(t.app.run(&mut ui), Exit::Plain);
+    t.seen.borrow_mut().load_log = mine;
+    asks_now(&mut t, 0, "a new one");
+    // It came while Try again planned.
+    let mut t = again_t(vec![fails("close")]);
+    let mut ui = Shots::new(started(1));
+    assert_eq!(t.app.run(&mut ui), Exit::Plain);
+    t.seen.borrow_mut().log_looks = [mine, Some((1, 7, 300))].into();
+    asks_now(&mut t, 2, "after the first look");
+    // No run of ours has ended since Review: as it was then.
+    for grown in [false, true] {
+        let mut t = again_t(Vec::new());
+        t.seen.borrow_mut().no_start = Some(super::sys::NotStarted::No("no room".into()));
+        let mut ui = Shots::new(script(&[&start_again(), &[Reply::Plain]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Plain);
+        t.seen.borrow_mut().no_start = None;
+        t.seen.borrow_mut().started.clear();
+        if grown {
+            t.seen.borrow_mut().load_log = Some((1, 7, 300));
+            asks_now(&mut t, 0, "no run of ours");
+        } else {
+            go(&mut t, &[&[B(R_TRY), P, P, P, P, P, Reply::Quit]]);
+            assert_eq!(runs(&t), AGAIN);
+        }
+    }
+    // There never was one (it can't be read): the other checks alone.
+    let mut t = again_t(vec![fails("close")]);
+    t.seen.borrow_mut().load_log = None;
+    go(&mut t, &[&start_again(), &[P, B(R_TRY), P, P, P, P, P, Reply::Quit]]);
+    assert_eq!(runs(&t), [&["only close erase"], &AGAIN[..]].concat());
+}
+
+#[test]
+fn what_our_close_didnt_close_was_closed_by_another() {
+    // Its first command failed, and yet nothing is open.
+    let mut t = again_t(vec![fails("close")]);
+    t.seen.borrow_mut().try_status = Some(closed);
+    asks_again(&mut t, &started(1), 1, "not our close");
+    // Nor did a stop with no command run.
+    let mut t = again_t(vec![run_of(&["close"], &[r#"{"event":"stage","stage":"close","commands":2}"#], 5)]);
+    t.seen.borrow_mut().try_status = Some(closed);
+    asks_again(&mut t, &started(1), 1, "stopped before a command");
+    // One command ended well, and a later one failed: that may be ours (its
+    // last ones only set the md superblocks).
+    let e = failing("close");
+    let well = e[2].replace(r#""status":1"#, r#""status":0"#);
+    let mut t = again_t(vec![run_of(&["close"], &[&e[0], &e[1], &well, &e[1], &e[2], &e[3]], 1)]);
+    t.seen.borrow_mut().try_status = Some(closed);
+    go(&mut t, &[&start_again(), &[P, B(R_TRY), P, P, P, P, Reply::Quit]]);
+    assert_eq!(runs(&t), [&AGAIN[..1], &AGAIN[1..]].concat());
+}
+
+/// Assemble failed, and closed what it made: status has partition next.
+fn from_partition(d: String) -> String {
+    let marks = r#"{"partitioned":["vdb","vdc"],"restore_started":false,"restore_complete":false,"boot":false}"#;
+    with(closed(d), &[(&["marks"], marks), (&["next"], r#""partition""#), (&["resume"], r#"{"go_on":false,"why":["x"],"stages":[]}"#)])
+}
+
+fn assemble_failed() -> Option<(String, i32)> {
+    let e = failing("assemble");
+    let part = r#"{"event":"stage_done","stage":"partition","checked":true}"#;
+    let all: Vec<&str> = [part].into_iter().chain(e.iter().map(String::as_str)).collect();
+    run_of(super::plan::STAGES, &all, 1)
+}
+
+#[test]
+fn a_copy_isnt_erased_because_partition_is_next() {
+    // A table that can't be read any more, say.
+    for key in ["restore_started", "restore_complete"] {
+        let mut t = again_t(vec![None, None, assemble_failed()]);
+        t.seen.borrow_mut().try_status = Some(if key == "restore_started" { |d| with(from_partition(d), &[(&["marks", "restore_started"], "true")]) } else { |d| with(from_partition(d), &[(&["marks", "restore_complete"], "true")]) });
+        asks_again(&mut t, &started(3), 1, key);
+    }
+}
+
+#[test]
+fn an_erase_begun_anew_is_due_again() {
+    // After assemble failed, the partition stage once more, which can't let
+    // go of the disks: status then has no next, and it is tried again.
+    let mut t = again_t(vec![None, None, assemble_failed(), fails("partition")]);
+    t.seen.borrow_mut().try_status = Some(from_partition);
+    let mut ui = Shots::new(script(&[&start_again(), &[P, P, P, B(R_TRY), P, P, P, Reply::Plain]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Plain);
+    assert_eq!(runs(&t), [&AGAIN[..], &["only partition erase"]].concat());
+    t.seen.borrow_mut().try_status = Some(held);
+    go(&mut t, &[&[B(R_TRY), P, P, P, P, Reply::Quit]]);
+    assert_eq!(runs(&t), [&AGAIN[..], &["only partition erase"], &AGAIN[1..]].concat());
+}
+
+#[test]
+fn a_first_restores_partition_stage_on_record_isnt_skipped() {
+    // Its `--through close` would skip it, and fail in assemble once more.
+    fn fresh(_: String) -> String {
+        let d = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../testvm/rescue/scenarios/app-rec-nonext/15-status/stdout")).unwrap();
+        let marks = r#"{"partitioned":["vdb","vdc"],"restore_started":false,"restore_complete":false,"boot":false}"#;
+        with(d, &[(&["marks"], marks)])
+    }
+    let mut t = restore_t("app-rec-nonext", false);
+    t.seen.borrow_mut().next_say = vec![assemble_failed(), None, None].into();
+    t.seen.borrow_mut().try_status = Some(fresh);
+    // The scenario has no such run, so each fails before it begins.
+    t.seen.borrow_mut().load_says = Some(Ok(PROBLEMS_ALONE.as_bytes().to_vec()));
+    go(&mut t, &[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, B(R_TRY), P, P, P, Reply::Quit]]);
+    assert_eq!(runs(&t), ["through close erase", "only partition erase", "only partition erase"]);
+}
+
+#[test]
+fn a_new_review_starts_afresh_after_shell() {
+    let mut t = again_t(vec![fails("close"), fails("close")]);
+    to_shell(&mut t, &script(&[&start_again(), &[P]]));
+    let new = b"a new one".to_vec();
+    let disks = [B(R_TRY), P, B(B_DONE), P, P, Secrets(vec![b"for md1".to_vec()]), P];
+    let review = [B(B_START_AGAIN), Secrets(vec![new.clone(), new]), P, serials()];
+    go(&mut t, &[&disks, &review, &[P, B(R_TRY), P, P, P, P, P, Reply::Quit]]);
+    assert_eq!(runs(&t), [&["only close erase"; 2], &AGAIN[..]].concat());
+}
+
+#[test]
+fn each_thing_seen_on_a_disk_counts() {
+    let content = || plan::Content { dev: "vdb1".into(), kind: Some("ext4".into()), label: Some("a".into()), size_bytes: Some(5), used_bytes: None };
+    let disk = || plan::Disk { node: "vdb".into(), contents: vec![content()], ..plan::Disk::default() };
+    let status = |ours: &[&str]| plan::Status { open_what: Some(Vec::new()), ours: ours.iter().map(|x| x.to_string()).collect(), ..plan::Status::default() };
+    let same = |now: plan::Disk, ours: &[&str], wipe: Wipe| {
+        let p = plan::Plan { candidates: vec![now], ..plan::Plan::default() };
+        Seen::new(status(&["vdb"]), vec![disk()]).holds_disks(&p, &status(ours), wipe)
+    };
+    let with = |c: plan::Content| plan::Disk { contents: vec![c], ..disk() };
+    for wipe in [Wipe::Due, Wipe::Begun, Wipe::Unsure] {
+        assert!(same(disk(), &["vdb"], wipe), "{wipe:?}");
+        assert!(!same(plan::Disk { unread: Some("x".into()), ..disk() }, &["vdb"], wipe), "unread");
+        assert!(!same(plan::Disk { unread: Some("x".into()), contents: Vec::new(), ..disk() }, &["vdb"], wipe), "unread, and nothing found");
+        assert!(!same(plan::Disk { blank: true, ..disk() }, &["vdb"], wipe), "blank");
+        assert!(!same(disk(), &[], wipe), "ours");
+        assert!(!same(plan::Disk { node: "vdc".into(), ..disk() }, &["vdb"], wipe), "no such disk");
+        for c in [
+            plan::Content { dev: "vdb2".into(), ..content() },
+            plan::Content { kind: Some("xfs".into()), ..content() },
+            plan::Content { label: Some("b".into()), ..content() },
+            plan::Content { size_bytes: Some(6), ..content() },
+            plan::Content { used_bytes: Some(1), ..content() },
+        ] {
+            assert!(!same(with(c.clone()), &["vdb"], wipe), "{c:?}");
+        }
+        // Wiped, once the partition stage may have run.
+        assert_eq!(same(plan::Disk { contents: Vec::new(), blank: true, ..disk() }, &[], wipe), wipe != Wipe::Due);
+    }
+    // By status alone.
+    let seen = Seen::new(status(&["vdb"]), vec![disk()]);
+    assert!(seen.holds(&status(&["vdb"]), Wipe::Due) && !seen.holds(&status(&[]), Wipe::Due), "ours");
+}
+
+#[test]
+fn an_unsure_run_goes_by_the_marks_and_by_next() {
+    let broke = || Some((broken_off(&["partition"], &[PARTITION]), 1));
+    // Partition isn't next, though no mark is there.
+    let not_next: fn(String) -> String = |d| with(unmarked(d), &[(&["next"], "null")]);
+    // It is, and marks are there: not ours, as our stage took them off.
+    let marked: fn(String) -> String = from_partition;
+    let as_before: fn(String) -> String = |d| with(closed(d), &[(&["next"], r#""partition""#), (&["resume"], r#"{"go_on":false,"why":["x"],"stages":[]}"#)]);
+    for (status, about) in [(not_next, "next"), (marked, "marks"), (as_before, "Review's marks again")] {
+        let mut t = again_t(vec![None, broke()]);
+        t.seen.borrow_mut().try_status = Some(status);
+        asks_again(&mut t, &started(2), 1, about);
+    }
+    // With no word of the stage either, Review's marks may still be there,
+    // but no others.
+    let of = |started: bool, complete: bool| plan::Status { restore_started: started, restore_complete: complete, open_what: Some(Vec::new()), ..plan::Status::default() };
+    let seen = Seen::new(of(true, false), Vec::new());
+    assert!(seen.holds(&of(true, false), Wipe::Unsure) && seen.holds(&of(false, false), Wipe::Unsure));
+    assert!(!seen.holds(&of(true, true), Wipe::Unsure));
 }

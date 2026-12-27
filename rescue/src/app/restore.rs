@@ -113,6 +113,9 @@ pub const LOGS_KEPT: usize = 10;
 pub const LOG_READ_MAX: usize = 32 * 1024 * 1024;
 /// Where restore logs go on the stick, under the machine's folder.
 pub const LOGS_DIR: &str = "restore-logs";
+/// Where every `bko-holt load --commit` that gets past its checks, in text
+/// mode too, writes as it begins (exec.rs); a plan or a status never does.
+pub const LOAD_LOG: &str = "/run/bko-holt/log/load.log";
 /// Time left is the rate over this long (rescue-screens.md, "9. Restore":
 /// "the rate over the last minute of `progress`").
 pub const RATE_WINDOW_MS: u64 = 60_000;
@@ -176,9 +179,9 @@ pub enum Wipe {
     Due,
     /// The run's events broke off before they said.
     Unsure,
-    /// The partition stage ran a command, and didn't end.  Its first ones
-    /// only look, and let go of what holds the disks: each disk is as it
-    /// was, or wiped.
+    /// The partition stage ran a command, and didn't end.  Its first one
+    /// may only let go of what holds the disks, or be the first disk's
+    /// wipefs: each disk is as it was, or wiped.
     Begun,
     /// The partition stage ended, or no erase was confirmed (Go on).
     Past,
@@ -217,18 +220,21 @@ pub struct Seen {
     unmarked: bool,
     /// A run before it may have erased them already: an erase begun anew.
     erased: bool,
+    /// A run of ours since may have closed what was open: a command of it
+    /// ended well, or it doesn't say.
+    let_go: bool,
 }
 
 impl Seen {
     pub(crate) fn new(status: plan::Status, disks: Vec<plan::Disk>) -> Seen {
-        Seen { status, disks, unmarked: false, erased: false }
+        Seen { status, disks, unmarked: false, erased: false, let_go: false }
     }
 
     /// Whether status ST has only what this session's runs leave.  A restore
     /// made since by hand (text mode takes no lock) leaves marks of its own,
     /// or takes off those that were there.  Our close makes what is open
-    /// less, never more.
-    fn holds(&self, st: &plan::Status, wipe: Wipe) -> bool {
+    /// less, never more, and none of it where no command of ours ended well.
+    pub(crate) fn holds(&self, st: &plan::Status, wipe: Wipe) -> bool {
         let was = &self.status;
         let marks = |x: &plan::Status| (x.partitioned.clone(), x.restore_started, x.restore_complete, x.booted, x.snapshot.clone());
         let none = marks(st) == marks(&plan::Status::default());
@@ -238,7 +244,7 @@ impl Seen {
             _ => none,
         };
         let open_ok = match (&was.open_what, &st.open_what) {
-            (Some(a), Some(b)) => b.iter().all(|x| a.contains(x)),
+            (Some(a), Some(b)) => b.iter().all(|x| a.contains(x)) && (self.let_go || a.is_empty() || !b.is_empty()),
             (a, b) => a == b,
         };
         marks_ok && open_ok && (wipe != Wipe::Due || st.ours == was.ours)
@@ -250,8 +256,8 @@ impl Seen {
     /// only where nothing was open.
     pub(crate) fn holds_disks(&self, p: &Plan, st: &plan::Status, wipe: Wipe) -> bool {
         let shut = self.status.open_what.as_ref().is_some_and(Vec::is_empty);
-        let on = |d: &plan::Disk| -> Vec<(String, Option<String>, Option<String>, Option<u64>)> {
-            d.contents.iter().map(|c| (c.dev.clone(), c.kind.clone(), c.label.clone(), c.used_bytes.filter(|_| shut))).collect()
+        let on = |d: &plan::Disk| -> Vec<_> {
+            d.contents.iter().map(|c| (c.dev.clone(), c.kind.clone(), c.label.clone(), c.size_bytes, c.used_bytes.filter(|_| shut))).collect()
         };
         self.disks.iter().all(|was| {
             let Some(now) = p.candidate(&was.node) else { return false };
@@ -1445,10 +1451,7 @@ impl App {
         let dry = self.opts.dry_run;
         let host = self.restore_host();
         let copying = self.restore.as_ref().and_then(|r| r.stage_at()).as_deref() == Some("restore");
-        // The erase that Review confirmed hasn't begun, by the run so far.
-        let run = self.restore.as_ref().and_then(|r| r.run.as_ref());
-        let due = self.not_erased() && run.is_none_or(|x| !matches!(Wipe::after(&x.follow), Wipe::Begun | Wipe::Past));
-        let (title, text) = if dry { (s::DRY_STOP_TITLE, s::DRY_STOP_TEXT.to_string()) } else { (s::STOP_TITLE, s::stop_text(&host, copying, due)) };
+        let (title, text) = if dry { (s::DRY_STOP_TITLE, s::DRY_STOP_TEXT.to_string()) } else { (s::STOP_TITLE, s::stop_text(&host, copying, self.stop_erase())) };
         let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, title), Clean::text(&text, cap::PROBLEM));
         // Esc is Keep going: it is the Back of this box.
         m.buttons = vec![Button::new(s::BTN_KEEP_GOING, Some('k'), Act::Back), Button::other(s::BTN_STOP, None, B_STOP)];
@@ -1565,6 +1568,10 @@ impl App {
         let f = &run.follow;
         if f.failed.as_ref().map(|x| &x.code).or(f.refusal.as_ref().map(|x| &x.code)).is_some_and(|c| c.as_str() == "lock_held") {
             self.outside = true;
+        }
+        self.log_mark = self.sys.file_mark(Path::new(LOAD_LOG));
+        if let Some(seen) = self.seen.as_mut() {
+            seen.let_go |= f.error.is_some() || f.ended.is_none_or(|e| e == 0) || f.stages.iter().any(|x| x.ran_well > 0);
         }
         if self.wipe != Wipe::Past && !closes {
             // One that began nothing doesn't say what an unsure one before
@@ -2193,7 +2200,7 @@ impl App {
                 Answer::Button(B_LEAVE) if open.is_some() => return self.leave_other(),
                 Answer::Button(B_LEAVE) => return Go::Exit(1),
                 Answer::Button(B_POWER) => {
-                    let mut q = Question::new(Chrome::ours(s::SCR_FAILURE, s::POWER_OFF_TITLE), o(s::POWER_OFF_TEXT));
+                    let mut q = Question::new(Chrome::ours(s::SCR_FAILURE, s::POWER_OFF_TITLE), o(self.power_off_text()));
                     q.yes = o(s::BTN_POWER_OFF);
                     q.no = o(s::BTN_BACK);
                     q.no_first = true;
@@ -2273,7 +2280,7 @@ impl App {
         if redo && self.secrets_wiped {
             return self.confirm_again();
         }
-        if redo && self.outside {
+        if redo && self.elsewhere() {
             return self.unsure_disks();
         }
         let Some(l) = self.review_load(Stage::Status, false) else { return Go::Stay };
@@ -2292,7 +2299,7 @@ impl App {
         // opens first (J14); with this session's copy complete it leaves
         // the copy out (audit review P-1).  Else from next to close.
         let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if redo {
-            (Vec::new(), Vec::new(), true)
+            (STAGES.iter().map(|x| x.to_string()).collect(), Vec::new(), true)
         } else if st.go_on && !st.resume_stages.is_empty() {
             let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
             (st.resume_stages.clone(), before_go_on(&st), erase)
@@ -2354,8 +2361,8 @@ impl App {
             };
         }
         // The partition stage ended before, and is to run again: only over
-        // what it made.
-        if erase && !redo && (self.outside || !self.map.iter().filter(|m| !self.leave_out.contains(&m.0)).all(|m| st.partitioned.contains(&m.1))) {
+        // what it made, and never over a copy.
+        if erase && !redo && (self.elsewhere() || st.restore_started || st.restore_complete || !self.map.iter().filter(|m| !self.leave_out.contains(&m.0)).all(|m| st.partitioned.contains(&m.1))) {
             return self.unsure_disks();
         }
         let Some(mut pl) = self.review_load(Stage::Plan, erase) else { return Go::Stay };
@@ -2370,7 +2377,7 @@ impl App {
         if let Err(what) = same_disks(&self.confirmed, &p, duid) {
             return self.disks_moved(ui, what);
         }
-        if redo && !self.seen.as_ref().is_some_and(|x| x.holds_disks(&p, &st, self.wipe)) {
+        if redo && !self.seen.as_ref().is_some_and(|x| x.holds_disks(&p, &st, self.wipe)) || erase && self.elsewhere() {
             return self.unsure_disks();
         }
         if let Some(g) = self.keys_again(&p, Retry::Again) {
@@ -2383,7 +2390,9 @@ impl App {
             self.seen = Some(Seen { erased, ..Seen::new(st.clone(), disks) });
             self.wipe = Wipe::Due;
         }
-        let runs: Vec<Load> = if redo {
+        // (A first restore's `--through close` would skip a partition stage
+        // on record, and assemble can't make again over what it made.)
+        let runs: Vec<Load> = if redo && (self.resume.is_some() || st.partitioned.is_empty()) {
             self.runs_of(&pl, &p.plan_sha256, st.open)
         } else {
             stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect()
@@ -2464,15 +2473,43 @@ impl App {
         self.seen = None;
     }
 
-    /// What Try again does, where the erase that Review confirmed hasn't
-    /// begun (None: it has, or none was): it starts again, or asks again.
+    /// Something else may have written the disks since Review: `outside`, or
+    /// another load wrote bko-holt's log.  Not while a run of ours does.
+    fn elsewhere(&self) -> bool {
+        self.outside || self.sys.file_mark(Path::new(LOAD_LOG)) != self.log_mark
+    }
+
+    /// What Try again does until the partition stage that Review confirmed
+    /// has ended (None: it has, or none was): it starts again, or asks again.
     fn todo_due(&self) -> Option<&'static str> {
         match self.wipe {
             Wipe::Past => None,
             _ if self.opts.dry_run => None,
-            _ if self.outside => Some(s::TODO_CONFIRM_AGAIN),
+            _ if self.elsewhere() => Some(s::TODO_CONFIRM_AGAIN),
+            Wipe::Unsure => None,
             _ if self.not_erased() => Some(s::TODO_START_AGAIN),
-            _ => None,
+            _ => Some(s::TODO_ERASE_AGAIN),
+        }
+    }
+
+    /// Power off's question.
+    fn power_off_text(&self) -> &'static str {
+        match self.wipe {
+            Wipe::Past => s::POWER_OFF_TEXT,
+            _ if self.not_erased() && !self.elsewhere() => s::POWER_OFF_NOT_ERASED,
+            _ => s::POWER_OFF_UNSURE,
+        }
+    }
+
+    /// What Stop's question says of the disks, by the run so far.
+    fn stop_erase(&self) -> s::Erase {
+        let now = self.restore.as_ref().and_then(|r| r.run.as_ref()).map(|x| Wipe::after(&x.follow));
+        match (self.wipe, now) {
+            (Wipe::Past, _) | (_, Some(Wipe::Past)) => s::Erase::Over,
+            _ if self.outside => s::Erase::Asked,
+            (_, Some(Wipe::Begun)) => s::Erase::Begun,
+            _ if self.not_erased() => s::Erase::NotYet,
+            _ => s::Erase::Begun,
         }
     }
 

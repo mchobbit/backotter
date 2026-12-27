@@ -1469,13 +1469,26 @@ impl Builder<'_> {
             if !crate::load::commands::safe_target_subpath(&file) {
                 continue;
             }
-            if self
+            let snap_dir = self
                 .layout
                 .device(&src)
                 .and_then(|v| v.get("snap_dir"))
-                .and_then(Value::as_bool)
-                == Some(false)
+                .and_then(Value::as_bool);
+            // (`lines_by_a_disks_other_name`: a mounted UFS the dump gave no
+            // device.  A dump of today says it for each mounted one.)
+            let by_other_name = s(&e, "spec").is_some_and(|x| {
+                let x = x.strip_prefix("/dev/").unwrap_or_default();
+                super::freebsd::own_name(x.strip_suffix(".eli").unwrap_or(x)).as_ref() == Some(&src)
+            });
+            let ufs_on = |m: &Value| s(m, "device").as_ref() == Some(&src) && s(m, "fstype").as_deref() == Some("ufs");
+            if snap_dir.is_none()
+                && by_other_name
+                && self.layout.arr(&["storage", "mounts"]).iter().any(ufs_on)
             {
+                let snap = format!("{}/.snap", file.trim_end_matches('/'));
+                self.notes.push(format!("{file} ({src}): this older dump doesn't say whether the source had {snap}; newfs makes that directory, and it stays (if the source had none, `rmdir {snap}` on the restored system)"));
+            }
+            if snap_dir == Some(false) {
                 let top = format!("{t}{}", if file == "/" { "" } else { file.as_str() });
                 let (snap, top) = (q(&format!("{top}/.snap")), q(&top));
                 let r = format!("{RUN_DIR}/snapref");

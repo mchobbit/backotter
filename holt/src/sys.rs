@@ -932,6 +932,9 @@ pub struct Sys {
     pub privileged: bool,
     /// Set when the dump runs in a source `bko-holt source open` mounted.
     source: Option<SourceChroot>,
+    /// The running system's own root, where the dump runs outside the source
+    /// instead of chrooted into it (`with_tree`): `root` is then the tree.
+    outside: Option<PathBuf>,
     warnings: RefCell<Vec<String>>,
     /// The LUKS headers the dump has looked at, by node.
     pub(crate) luks_looks: RefCell<HashMap<String, crate::lukscopy::Looked>>,
@@ -985,6 +988,7 @@ impl Sys {
             runner,
             privileged,
             source: None,
+            outside: None,
             warnings: RefCell::new(Vec::new()),
             luks_looks: RefCell::default(),
             no_disks: RefCell::new(None),
@@ -1269,13 +1273,72 @@ impl Sys {
         self
     }
 
+    /// The dump describes the system mounted at ALTROOT from outside it
+    /// (`crate::other::tree`, FreeBSD's `dump --altroot`): commands run here,
+    /// on this system's devices, and files are read under ALTROOT, a link's
+    /// target too.
+    pub fn with_tree(mut self, altroot: &str) -> Self {
+        let tree = self.root.join(altroot.trim_start_matches('/'));
+        self.outside = Some(std::mem::replace(&mut self.root, tree));
+        self.source = Some(SourceChroot {
+            altroot: altroot.to_string(),
+            ..SourceChroot::default()
+        });
+        self
+    }
+
+    /// Where the system that the dump describes from outside is mounted
+    /// (`with_tree`), as the running system names it; None when the dump
+    /// describes the system it runs in.
+    pub fn tree(&self) -> Option<&str> {
+        self.outside.as_ref()?;
+        self.source.as_ref().map(|s| s.altroot.as_str())
+    }
+
+    /// ABS in the tree of a dump from outside (`with_tree`), its links
+    /// followed there (the last part's only when FOLLOW): an absolute target
+    /// is the tree's own path, and `..` doesn't leave it.
+    fn in_tree(&self, abs: &str, follow: bool) -> PathBuf {
+        let mut at: Vec<String> = Vec::new();
+        let words = |p: &str| -> Vec<String> { p.split('/').rev().map(str::to_string).collect() };
+        let mut left = words(abs);
+        let mut links = 0;
+        while let Some(c) = left.pop() {
+            match c.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    at.pop();
+                    continue;
+                }
+                _ => at.push(c),
+            }
+            if !follow && left.iter().all(|c| c.is_empty() || c == ".") {
+                break;
+            }
+            if let Ok(t) = std::fs::read_link(self.root.join(at.join("/"))) {
+                links += 1;
+                if links > 32 {
+                    return self.root.join(".bko-holt-link-loop").join(at.join("/"));
+                }
+                let t = t.to_string_lossy();
+                if t.starts_with('/') {
+                    at.clear();
+                } else {
+                    at.pop();
+                }
+                left.extend(words(&t));
+            }
+        }
+        self.root.join(at.join("/"))
+    }
+
     /// The source `bko-holt source open` mounted that the dump runs in;
     /// None on the running system.
     pub fn source(&self) -> Option<&SourceChroot> {
         self.source.as_ref()
     }
 
-    /// Whether the dump runs in an opened source, not on the running system.
+    /// Whether the dump is of an opened source, not of the running system.
     pub fn offline_source(&self) -> bool {
         self.source.is_some()
     }
@@ -1307,6 +1370,12 @@ impl Sys {
     /// from the link's directory in /etc, not the upper directory's, and
     /// read through the overlay again; DEPTH counts the links followed.
     fn p_at(&self, abs: &str, follow: bool, depth: u32) -> PathBuf {
+        if let Some(out) = &self.outside {
+            if abs == "/dev" || abs.starts_with("/dev/") {
+                return out.join(abs.trim_start_matches('/'));
+            }
+            return self.in_tree(abs, follow);
+        }
         let plain = || self.root.join(abs.trim_start_matches('/'));
         match self.etc_overlay(abs) {
             None | Some(Layer::Lower) => plain(),

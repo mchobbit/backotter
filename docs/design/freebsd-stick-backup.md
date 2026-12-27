@@ -238,16 +238,62 @@ read-only, and the tests prove it by counting writes from outside.
   then restored and booted **[lab]**.  For ZFS it fails: a jail sees no pools
   **[lab]**.  It would also run the PC's own, perhaps older, tools.
 
-**Recommendation:** teach dump's FreeBSD part a "source tree" mode, as Linux
-has (`SourceChroot`).  It runs the stick's tools outside, reads files under
-the tree, and takes the tree's prefix off every mount point.  One way for UFS
-and ZFS.  The jail stays the fallback for UFS.
+**Built (step 1):** dump's FreeBSD part has a "source tree" mode, as Linux has
+(`SourceChroot`): `bko-holt dump --altroot /mnt/bko-src`
+(`holt/src/other/tree.rs`).  It runs the stick's tools outside, reads files
+under the tree (a link there never leads out of it), and takes the tree's
+prefix off every mount point.  One way for UFS and ZFS.  The jail stays the
+fallback for UFS.
 
-Two known traps: disk names can differ between the stick's boot and the PC's
-own (`da0` becomes `da1`), so an fstab line that doesn't resolve is refused
-by name, not guessed; and `/etc/os-release` points into `/var/run`, which may
-be empty offline, so `freebsd-version` is the second source **[inferred]**.
+What the caller must do first, or the dump refuses:
 
+- mount the system's `/` at the tree, and everything its fstab mounts at
+  start under it;
+- import its pools with `-R` at the same directory.
+
+Rules settled while building it:
+
+- **The stick's own disk** is left out by itself: it is the one that holds
+  what is mounted outside the tree.  If that can't be told, dump refuses.
+  Other disks that aren't the PC's (USB, SD) are the caller's to leave out,
+  with `--exclude-disk` or `--only-disk`.
+- **fstab**: disk names can differ between the stick's boot and the PC's own
+  (`da0` becomes `da1`).  Each line is told for sure or refused by name, never
+  guessed: a device that isn't here, one that isn't what is mounted at that
+  place, and a `da` name that nothing confirms.  `noauto` and `failok` lines
+  whose device isn't here are kept without a device, as in a live dump.
+- **os-release**: `/etc/os-release` points into `/var/run` and is made anew at
+  each start, so the file on the disk may be old or missing.
+  `freebsd-version` alone isn't enough: it gives no name or ID, and GhostBSD's
+  version comes from its own `ghostbsd-version`.  So dump makes it as the
+  system does: from the tree's `/etc/rc.d/os-release` and that version.  The
+  file on the disk is the second choice, for a script dump doesn't know; with
+  neither, dump refuses.
+- **Kernel version**: read from the tree's kernel file, never from `uname`.
+- **BIOS or UEFI**: a boot entry that names the PC's EFI partition; else the
+  one kind of boot code its disks have; else its last start
+  (`/var/run/dmesg.boot`); else how the stick started.  The dump's
+  `boot.loader.evidence` says which.
+- **Read-only**: `ro`, `noatime` and the pool's `altroot`, `readonly` and
+  `cachefile` are the opener's; the dump gives the system's own.
+- **Swap** is what fstab turns on.
+- **GELI** is refused by name until step 8.
+
+Offline against live, the same system each time **[lab, 2026-12-27]**: UFS by
+BIOS, UFS by UEFI, and ZFS, each with the stick started by UEFI and by BIOS.
+Only these fields differ:
+
+| Field | Why |
+|---|---|
+| `/dev` (devfs) and memory file systems among the mounts | only the running system has them |
+| order of the ZFS mounts | `zfs mount -a` mounts in no fixed order, live too |
+| used, free and available space | a running system writes; a read-only pool doesn't count its own space, so the allocated size comes from its datasets, as on Linux |
+| `alloc_space` of the pool's vdevs | a read-only pool doesn't give it |
+| first line of `boot.loader.evidence` | says how BIOS or UEFI was told |
+| `boot.efibootmgr` | the machine's NVRAM as the stick sees it, without `BootCurrent`; none when the stick started by BIOS |
+
+load's plans from both dumps were the same for the UFS BIOS system and the ZFS
+one.  The PC's disk images kept their SHA-256.
 ### What each version takes
 
 | Found on the PC | First version | Later |

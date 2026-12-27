@@ -2,7 +2,7 @@
 //! and diskinfo, GPT or MBR read off them, GEOM labels, UFS with the newfs
 //! command dumpfs -m gives for it, ZFS, and the boot blocks.
 
-use super::{Family, Found, RawDisk, found_json, glabel, open, read_disk};
+use super::{Family, Found, RawDisk, found_json, glabel, open, read_disk, tree};
 use crate::bytes::{ByteSource, OffsetSource, contains};
 use crate::json::{Obj, Value};
 use crate::mounts;
@@ -361,6 +361,9 @@ pub fn choose_disks(sys: &Sys, only: &[String], exclude: &[String]) -> Result<(V
         })
         .collect();
     let (only, exclude) = crate::disksel::resolve_lists(sys, only, exclude, &here)?;
+    if !only.is_empty() {
+        tree::kept_disks(sys, &only, &all)?;
+    }
     let names: Vec<String> = all.iter().map(|d| d.name.clone()).collect();
     let kept = crate::disksel::choose(&only, &exclude, &names, |d, swap| {
         needed_by_system(sys, d, swap)
@@ -471,6 +474,7 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_fstab(&t)) else {
         return any("`mount -p` doesn't say what is mounted on it");
     };
+    let mount_list = tree::own_mounts(sys, mount_list);
     let mut pools: Option<Vec<(String, Vec<String>)>> = None;
     for m in mount_list
         .iter()
@@ -670,11 +674,7 @@ pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
     zfs
 }
 
-/// `report`, leaving out every whole disk not in `only` (--only-disk; none
-/// when it's empty): its entry, its GEOM labels, the mounts, fstab entries
-/// and swaps on it (and the mounts below those, nullfs ones from there
-/// too), and the ZFS pools only it holds.  The disks left out are still
-/// read, to tell which mounts are theirs.
+/// `try_report` on the running system, which it always can.
 pub fn report_only(
     sys: &Sys,
     fam: Family,
@@ -682,27 +682,58 @@ pub fn report_only(
     generated: &str,
     only: &[String],
 ) -> Value {
-    let hostname = sys
-        .run("sysctl", &["-n", "kern.hostname"])
-        .map(|s| s.trim().to_string());
-    let firmware = match sys
+    try_report(sys, fam, os, generated, only).unwrap_or(Value::Null)
+}
+
+/// `report`, leaving out every whole disk not in `only` (--only-disk; none
+/// when it's empty): its entry, its GEOM labels, the mounts, fstab entries
+/// and swaps on it (and the mounts below those, nullfs ones from there
+/// too), and the ZFS pools only it holds.  The disks left out are still
+/// read, to tell which mounts are theirs.
+///
+/// # Errors
+///
+/// Why the system mounted in the tree of a dump from outside (`super::tree`)
+/// can't be described; never on the running system.
+pub fn try_report(
+    sys: &Sys,
+    fam: Family,
+    os: Option<&crate::osrel::OsRelease>,
+    generated: &str,
+    only: &[String],
+) -> Result<Value, String> {
+    // A system described from outside, mounted in a tree (super::tree).
+    let offline = sys.tree().is_some();
+    let hostname = if offline {
+        tree::hostname(sys)
+    } else {
+        sys.run("sysctl", &["-n", "kern.hostname"])
+            .map(|s| s.trim().to_string())
+    };
+    let bootmethod = sys
         .run("sysctl", &["-n", "machdep.bootmethod"])
-        .map(|s| s.trim().to_ascii_lowercase())
-    {
-        Some(m) if m == "uefi" => "uefi",
-        Some(m) if m == "bios" => "bios",
-        m => super::firmware_unknown(
+        .map(|s| s.trim().to_ascii_lowercase());
+    let unknown = || {
+        super::firmware_unknown(
             sys,
             "sysctl",
             "`sysctl -n machdep.bootmethod`",
-            m.as_deref(),
-        ),
+            bootmethod.as_deref(),
+        )
+    };
+    let firmware = match bootmethod.as_deref() {
+        Some("uefi") => "uefi",
+        Some("bios") => "bios",
+        // (Told below, with the disks read.)
+        _ if offline => "unknown",
+        _ => unknown(),
     };
     // Each disk with its partitions and their GEOM labels.
     let mut seen: Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)> = Vec::new();
     let mut tables: Vec<Option<Table>> = Vec::new();
     let mut whole: Vec<Vec<Content>> = Vec::new();
     let all = disks(sys);
+    let only = &tree::kept_disks(sys, only, &all)?[..];
     let left_out: Vec<String> = all
         .iter()
         .filter(|d| !only.is_empty() && !only.contains(&d.name))
@@ -742,6 +773,18 @@ pub fn report_only(
         seen.push((d, found, labels));
     }
     let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
+    let mut mount_list = tree::own_mounts(sys, mount_list);
+    let fstab_text = sys.read("/etc/fstab");
+    // From outside: what each fstab line resolves to, told for sure.
+    let mut fstab_devs: Option<Vec<Option<String>>> = None;
+    if offline {
+        let fstab = mounts::parse_fstab(fstab_text.as_deref().unwrap_or_default());
+        if let Some(why) = tree::geli_refusal(&seen, only, &fstab) {
+            return Err(why);
+        }
+        fstab_devs = Some(tree::fstab_devices(sys, &fstab, &mount_list, &seen, &left_out)?);
+        tree::mounts_as_running(&mut mount_list, &fstab, &seen);
+    }
     // What --only-disk leaves out: the devices (disks and partitions) of
     // the disks not chosen, the pools only they hold, and the mounts of
     // those, with what's mounted below them or nullfs-mounted from there.
@@ -963,12 +1006,21 @@ pub fn report_only(
         .collect();
     // Each mount's size and space used (RT10m).
     super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
-    let fstab = match sys.read("/etc/fstab") {
+    let fstab = match fstab_text {
         Some(t) => Value::Arr(
             mounts::parse_fstab(&t)
                 .iter()
-                .filter(|e| !on_out(&e.spec))
-                .map(|e| super::geli::mark(e.to_json(resolve(&e.spec, &seen).as_deref()), &e.spec))
+                .enumerate()
+                // (From outside a line on a disk left out keeps its place,
+                // without a device: the name may be another disk's here.)
+                .filter(|(_, e)| offline || !on_out(&e.spec))
+                .map(|(i, e)| {
+                    let dev = match &fstab_devs {
+                        Some(d) => d.get(i).cloned().flatten(),
+                        None => resolve(&e.spec, &seen),
+                    };
+                    super::geli::mark(e.to_json(dev.as_deref()), &e.spec)
+                })
                 .collect(),
         ),
         None => Value::Null,
@@ -1020,6 +1072,9 @@ pub fn report_only(
         ),
         &out_pools,
     );
+    if offline {
+        tree::zfs_as_running(sys, &mut zfs, &mut mounts_json)?;
+    }
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
     let storage = Obj::new()
         .set("disks", disks_json)
@@ -1044,10 +1099,22 @@ pub fn report_only(
     if !left_out.is_empty() {
         warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
     }
-    let mut evidence = vec![format!(
-        "machdep.bootmethod says {}",
-        firmware.to_uppercase()
-    )];
+    let efi = if firmware == "uefi" {
+        sys.run("efibootmgr", &["-v"])
+    } else {
+        None
+    };
+    let (firmware, efi, first) = if offline {
+        let stick = bootmethod.as_deref();
+        let (mode, why) = tree::firmware(sys, stick, efi.as_deref(), &seen, only, &boot_blocks)
+            .unwrap_or_else(|| (unknown(), "nothing says how this system starts".into()));
+        let efi = efi.filter(|_| mode == "uefi").map(|t| tree::efibootmgr(sys, &t));
+        (mode, efi, why)
+    } else {
+        let said = format!("machdep.bootmethod says {}", firmware.to_uppercase());
+        (firmware, efi, said)
+    };
+    let mut evidence = vec![first];
     for b in &boot_blocks {
         let part = b.get("partition").and_then(Value::as_str).unwrap_or("?");
         evidence.push(match b.get("kind").and_then(Value::as_str) {
@@ -1055,11 +1122,6 @@ pub fn report_only(
             k => format!("{part} holds {}", k.unwrap_or("?")),
         });
     }
-    let efi = if firmware == "uefi" {
-        sys.run("efibootmgr", &["-v"])
-    } else {
-        None
-    };
     let boot = Obj::new()
         .set(
             "loader",
@@ -1073,10 +1135,14 @@ pub fn report_only(
         .set("efibootmgr", efi)
         .set(
             "kernel",
-            sys.run("sysctl", &["-n", "kern.bootfile"])
-                .map(|s| s.trim().to_string()),
+            if offline {
+                tree::kernel_file(sys)
+            } else {
+                sys.run("sysctl", &["-n", "kern.bootfile"])
+                    .map(|s| s.trim().to_string())
+            },
         );
-    super::frame(sys, fam, os, generated, hostname, firmware, storage, boot)
+    Ok(super::frame(sys, fam, os, generated, hostname, firmware, storage, boot))
 }
 
 #[cfg(test)]
@@ -1571,7 +1637,7 @@ pub(super) mod tests {
 
     /// A 4 MiB GPT disk with `parts` (type, first LBA, last LBA), their
     /// GUIDs numbered in `disk`'s.
-    fn gpt_disk(disk: u32, parts: &[(&str, u64, u64)]) -> Vec<u8> {
+    pub(in crate::other) fn gpt_disk(disk: u32, parts: &[(&str, u64, u64)]) -> Vec<u8> {
         use crate::parttable::build::{GptSpec, write_gpt};
         let guid = |n: usize| format!("bc000000-0000-4000-8000-{disk:08x}{n:04x}");
         let guids: Vec<String> = (0..=parts.len()).map(guid).collect();
@@ -1591,15 +1657,15 @@ pub(super) mod tests {
         img
     }
 
-    const UFS_T: &str = "516e7cb6-6ecf-11d6-8ff8-00022d09712b";
+    pub(in crate::other) const UFS_T: &str = "516e7cb6-6ecf-11d6-8ff8-00022d09712b";
 
     /// A UFS at `first` of `img`.
-    fn put_ufs(img: &mut [u8], first: usize) {
+    pub(in crate::other) fn put_ufs(img: &mut [u8], first: usize) {
         let ufs = probe::ufs::sample::image("");
         img[first * 512..first * 512 + ufs.len()].copy_from_slice(&ufs);
     }
 
-    fn diskinfo(n: &str, ident: &str) -> String {
+    pub(in crate::other) fn diskinfo(n: &str, ident: &str) -> String {
         format!(
             "{n}\n\t512         \t# sectorsize\n\t4194304     \t# mediasize in bytes (4.0M)\n\t{ident}  \t# Disk ident.\n"
         )

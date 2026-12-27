@@ -381,6 +381,7 @@ w=; for a; do case $a in root@*) w=host ;; backotter@*) w=rescue ;; esac; done
 case $l in
 *'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # has_disk
 true) [ ! -e "$T/$w-down" ] || exit 255 ;;
+'test ! -e /.disk/backotter.json') ;;     # host_seen: not a stick
 *guard*) cat >/dev/null; echo "$w guard" >>"$T/log"; [ ! -e "$T/refuse" ] ;;
 *fsck*) echo "$w drive" >>"$T/log" ;;
 *) echo "$w other" >>"$T/log" ;;

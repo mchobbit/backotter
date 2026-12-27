@@ -922,7 +922,7 @@ class RebootByWhatAnswers(Case):
                 self.assertEqual((self.t / "m" / self.IP / "boot_id").read_text(), "2\n")
                 # backotter tried once (refused), never the stick's restart.
                 self.assertEqual([ln for ln in log if ln.startswith("backotter@")], [f"backotter@{self.IP} denied"])
-                self.assertFalse((self.state(A100) / "rescue-gone").exists())
+                self.assertTrue((self.state(A100) / "rescue-gone").exists())    # it was found up
 
     def test_the_stick(self):
         self.at_the_address("stick")

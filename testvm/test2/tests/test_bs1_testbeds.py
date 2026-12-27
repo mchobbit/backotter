@@ -43,11 +43,15 @@ WRITES = (["stage", "TOOLS"], ["adopt"], ["phase1"], ["phase1", "--detach"], ["t
 
 SSH = r"""#!/bin/bash
 exec 9>&-    # as ssh itself does with every descriptor but 0-2
-# ssh's own words (fd 3) go to -E's file where there is one, as ssh's do.
+# ssh's own words (fd 3) go to -E's file where there is one, as ssh's do; with
+# LogLevel=DEBUG1 (the first LogLevel counts) they say how far it got (says).
 exec 3>&2
-for a; do [ "${l:-}" != -E ] || exec 3>>"$a"; l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
+level=
+says() { [ "$level" != DEBUG1 ] || echo "$*" >&3; }
+for a; do [ "${l:-}" != -E ] || exec 3>>"$a"; l=$a; case $a in LogLevel=*) level=${level:-${a#*=}} ;; esac; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
 [ -d "$M" ] || { echo "ssh: $who: no route" >&3; exit 255; }
+says "debug1: Connecting to ${who#*@} [${who#*@}] port 22."
 # sshd's penalty: so many connections dropped (M/drops).
 n=$(cat "$M/drops" 2>/dev/null || echo 0)
 [ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/drops"; echo "$who dropped" >>"$T/log"
@@ -59,6 +63,7 @@ case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ ! -e "$M/old-login" ] || takes=old
 [ ! -e "$M/no-login" ] || takes=none
 [ $login = $takes ] || { echo "$who: Permission denied" >&3; exit 255; }
+says "Authenticated to ${who#*@} ([${who#*@}]:22) using \"publickey\"."
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
 # drive_check's: the drive's files match, or with T/drive-check-real, the
@@ -406,32 +411,40 @@ class AnotherUp(Case):
 
     PAIRS = (("x13", X13, A100, "84:a9:38:9f:66:52"), ("a100", A100, X13, "1c:83:41:e8:f7:38"))
 
-    def on_the_stick(self, serial, other):
+    def on_the_stick(self, serial, other, gone=False):
+        """GONE: rescue-gone is there (the stick booted again by hand, say)."""
         for m in (self.t / "m").iterdir():
             shutil.rmtree(m)
         self.machine("thinkpad.local", other)
         self.machine("192.0.2.54", serial)
         (self.state(serial) / "rescue-ip").write_text("192.0.2.54\n")
+        (self.state(serial) / "rescue-gone").unlink(missing_ok=True)
+        if gone:
+            (self.state(serial) / "rescue-gone").touch()
 
     def test_on_its_stick(self):
-        for conf, serial, other, _ in self.PAIRS:
-            copy = self.saved_copy(serial)
-            for args, last in ((["list"], "bs1-list"), (["plan", RUN], "--plan-only"), (["phase2", RUN], "restore.out"),
-                               (["put-run", RUN], "put"), (["save-run", RUN], "save"), (["release-drive"], "sh -s --"), (["reboot"], "reboot")):
-                with self.subTest(conf=conf, args=args):
-                    self.on_the_stick(serial, other)
-                    (self.t / "restored-as").write_text("gone")
-                    # save and put run for real: a run on the drive, or none.
-                    shutil.rmtree(self.t / "drive", ignore_errors=True)
-                    (self.t / "drive/backshot1/runs").mkdir(parents=True)
-                    if args[0] != "put-run":
-                        shutil.copytree(copy, self.t / "drive/backshot1/runs" / RUN)
-                    r, log = self.go(*args, conf=conf)
-                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                    self.assertIn("backotter@192.0.2.54 ", log[-1])
-                    self.assertIn(last, log[-1])
-                    # The stick answered first: no name is tried as root.
-                    self.assertEqual([ln for ln in log if ln.startswith("root@")], [])
+        """The stick answers first, and no name is tried as root; with
+        rescue-gone the names are, and the one that answers isn't it."""
+        for gone in (False, True):
+            for conf, serial, other, _ in self.PAIRS:
+                shutil.rmtree(self.t / "backotter-work/backshot1-runs", ignore_errors=True)
+                copy = self.saved_copy(serial)
+                for args, last in ((["list"], "bs1-list"), (["plan", RUN], "--plan-only"), (["phase2", RUN], "restore.out"),
+                                   (["put-run", RUN], "put"), (["save-run", RUN], "save"), (["release-drive"], "sh -s --"), (["reboot"], "reboot")):
+                    with self.subTest(gone=gone, conf=conf, args=args):
+                        self.on_the_stick(serial, other, gone)
+                        (self.t / "restored-as").write_text("gone")
+                        # save and put run for real: a run on the drive, or none.
+                        shutil.rmtree(self.t / "drive", ignore_errors=True)
+                        (self.t / "drive/backshot1/runs").mkdir(parents=True)
+                        if args[0] != "put-run":
+                            shutil.copytree(copy, self.t / "drive/backshot1/runs" / RUN)
+                        r, log = self.go(*args, conf=conf)
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                        self.assertIn("backotter@192.0.2.54 ", log[-1])
+                        self.assertIn(last, log[-1])
+                        self.assertEqual({ln for ln in log if ln.startswith("root@")},
+                                         {"root@thinkpad.local check"} if gone and args[0] != "reboot" else set())
 
     def test_a_whole_cycle(self):
         for conf, serial, other, mac in self.PAIRS:
@@ -767,6 +780,8 @@ class WrongMachine(Case):
             with self.subTest(args=args):
                 _, log = self.go(*args)
                 (self.t / "m/a100.local").exists() or (self.t / "m/192.0.2.54").rename(self.t / "m/a100.local")
+                # host_seen's look for a stick's marker changes nothing.
+                log = [ln for ln in log if not ln.endswith(" test ! -e /cdrom/.disk/backotter.json")]
                 # find_host's first, machine_check's second, at least.
                 first = [ln.endswith(" check") for ln in log].index(False)
                 self.assertGreaterEqual(first, 2, log)

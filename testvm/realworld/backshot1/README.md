@@ -614,16 +614,20 @@ connection from the controller for 15 to 20 s: "Connection reset by peer" or
 2026-12-27).  The driver does three things about it:
 
 - **It asks the stick first.**  Once `find-rescue` has saved the stick's
-  address, and until `reboot` restarts the stick, each step first asks that
-  address as `backotter`.  If the stick answers, with its marker and the
-  testbed's internal disk, the step doesn't try root.  If not, it looks for
-  the installed system as before.  `find-rescue` doesn't try root once the
+  address, each step first asks that address as `backotter`, until `reboot`
+  restarts the stick or a step finds the installed system up.  If the stick
+  answers, with its marker and the testbed's internal disk, the step doesn't
+  try root.  If not, it looks for the installed system as before.  A stick
+  booted by hand later is still found: `find-rescue`, or the first step that
+  reaches it, puts it first again.  `find-rescue` doesn't try root once the
   network is known.
 - **It asks a stick that refuses again**, every 20 s, three times, and says
   so.  That goes for every command that reads, copies files or tidies up on
-  the stick.  It only does so when ssh's own words show that the connection
-  was dropped before the login, so nothing had run.  After each wait it
-  checks the internal disk again.  The check before each step
+  the stick.  It only does so when ssh's own log (`LogLevel=DEBUG1`) proves
+  that the connection was dropped before the login, so nothing had run.  With
+  a login in the log, or no proof either way, the step stops as it would have.
+  A command's input is made afresh for each try, and the internal disk is
+  checked again after each wait.  The check before each step
   (`machine_check`) and `reboot` also ask again when nothing answers at all.
 - **It sends some commands once only**, whatever ssh says: phase 2's restore,
   the start of a bootstrap, `format-lane`, the ZimaOS backup and the stick's

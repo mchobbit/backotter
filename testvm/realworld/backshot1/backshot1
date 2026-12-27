@@ -170,7 +170,8 @@
 # this, or a conf's path; BS1_CONF in the environment is the same.  With
 # neither, nothing runs.  A testbed that isn't ready refuses every step that
 # writes (README.md, "Testbeds").
-# --on a100-bsd is the FreeBSD lane (docs/design/freebsd-bs1.md).
+# --on a100-bsd is the FreeBSD lane (docs/design/freebsd-bs1.md); --on x13-bsd
+# is the same lane on the X13 (docs/design/midnightbsd.md, G7).
 
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -1062,14 +1063,26 @@ stage_tree() {
             ln "$x" "$t/ghostbsd/media/" 2>/dev/null || cp "$x" "$t/ghostbsd/media/"
         done
     fi
-    # The FreeBSD install (freebsd-bootstrap.sh and its passphrase shim) and
-    # GhostBSD's (ghostbsd-bootstrap.sh), run from the drive on the stick:
-    # backshot1/freebsd/ and backshot1/ghostbsd/.
+    # MidnightBSD's (docs/design/midnightbsd.md, G7), the same way:
+    # TOOLS_DIR/midnightbsd/media, the sets that make-dist.sh made, but its
+    # logs, to backshot1/midnightbsd/media.
+    if [[ -d $tools/midnightbsd/media ]]; then
+        mkdir -p "$t/midnightbsd/media"
+        for x in "$tools"/midnightbsd/media/*; do
+            [[ -f $x ]] || continue
+            ln "$x" "$t/midnightbsd/media/" 2>/dev/null || cp "$x" "$t/midnightbsd/media/"
+        done
+    fi
+    # The FreeBSD install (freebsd-bootstrap.sh and its passphrase shim),
+    # GhostBSD's (ghostbsd-bootstrap.sh) and MidnightBSD's
+    # (midnightbsd-bootstrap.sh), run from the drive on the stick:
+    # backshot1/freebsd/, backshot1/ghostbsd/ and backshot1/midnightbsd/.
     if [[ -n $BSD ]]; then
-        mkdir -p "$t/freebsd" "$t/ghostbsd"
+        mkdir -p "$t/freebsd" "$t/ghostbsd" "$t/midnightbsd"
         cp "$here/../freebsd-bootstrap.sh" "$here/../bsddialog-bs1" "$t/freebsd/"
         cp "$here/../ghostbsd-bootstrap.sh" "$t/ghostbsd/"
-        chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1" "$t/ghostbsd/ghostbsd-bootstrap.sh"
+        cp "$here/../midnightbsd-bootstrap.sh" "$t/midnightbsd/"
+        chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1" "$t/ghostbsd/ghostbsd-bootstrap.sh" "$t/midnightbsd/midnightbsd-bootstrap.sh"
     fi
     # The drive's SHA256SUMS (drive_check), of the sources here.
     manifest_of tree "$tools" >"$t/SHA256SUMS"
@@ -1113,6 +1126,7 @@ stage_list() {
         echo "freebsd/freebsd-bootstrap.sh $here/../freebsd-bootstrap.sh"
         echo "freebsd/bsddialog-bs1 $here/../bsddialog-bs1"
         echo "ghostbsd/ghostbsd-bootstrap.sh $here/../ghostbsd-bootstrap.sh"
+        echo "midnightbsd/midnightbsd-bootstrap.sh $here/../midnightbsd-bootstrap.sh"
     fi
     [[ $kind != all ]] || return 0
     echo "bs1.conf $conf"
@@ -2083,7 +2097,7 @@ adopt)
     on_host "$DRIVE; $STAGED; exec sh \"\$d/backshot1/bs1-adopt\" ${2:-}"
     ;;
 tools)
-    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (--on a100-bsd)"
+    [[ -n $BSD ]] || die "tools is the FreeBSD lane's (--on a100-bsd or x13-bsd)"
     case ${2:-} in
     '') how=ensure ;;
     --rebuild) how="ensure --rebuild" ;;
@@ -2104,7 +2118,7 @@ tools)
     if [[ -n ${from:-} ]]; then tar_tree "$from" | on_host "$cmd"; else on_host "$cmd" </dev/null; fi
     ;;
 format-lane)
-    [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (--on a100-bsd)"
+    [[ -n $BSD ]] || die "format-lane is the FreeBSD lane's (--on a100-bsd or x13-bsd)"
     serial=${2:?usage: backshot1 format-lane SERIAL [--yes]}
     [[ -z ${3:-} || $3 == --yes ]] || die "usage: backshot1 format-lane SERIAL [--yes]"
     machine_check rescue

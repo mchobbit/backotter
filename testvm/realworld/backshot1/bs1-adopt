@@ -67,6 +67,13 @@ if [ -z "${BASH_VERSION:-}" ]; then
             { echo "bs1-adopt: this needs bash (pkg install -y bash failed)" >&2; exit 2; }
         exec /usr/local/bin/bash "$0" "$@"
     fi
+    # MidnightBSD (docs/design/midnightbsd.md, G7): mport's, the same path.
+    # mport's exit status says little: the file is what counts.
+    if [ "$(uname -s)" = MidnightBSD ]; then
+        [ -x /usr/local/bin/bash ] || mport install -y bash </dev/null 2>&1 | tr '\r' '\n' | grep -v -e '%)' -e '^/' -e '^$'
+        [ -x /usr/local/bin/bash ] || { echo "bs1-adopt: this needs bash (mport install -y bash failed)" >&2; exit 2; }
+        exec /usr/local/bin/bash "$0" "$@"
+    fi
     command -v bash >/dev/null || apk_add bash || { echo "bs1-adopt: this needs bash" >&2; exit 2; }
     exec bash "$0" "$@"
 fi
@@ -118,7 +125,7 @@ no_sleep() {
     local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content files d
     # FreeBSD's base system suspends only when asked (acpiconf, zzz);
     # GhostBSD's desktop only in a session (bsd_desktop_note).
-    if [[ $init == bsd ]]; then echo "FreeBSD: nothing here suspends by itself; nothing set"; return 0; fi
+    if [[ $init == bsd ]]; then echo "$(uname -s): nothing here suspends by itself; nothing set"; return 0; fi
     if [[ $init == systemd ]]; then f=$sd
     elif [[ -d ${el%/sleep.conf.d/*} ]]; then f=$el
     else
@@ -360,7 +367,11 @@ init_system() {
 }
 # FreeBSD has no /proc to ask, and one init: rc.d, started by sysrc and
 # service (bsd, below).
-bsd=no
+# MidnightBSD (docs/design/midnightbsd.md, G7) is the same but for mport in
+# pkg's place and its base system's mDNS (bsd_pkg, start_mdns); its bash
+# says OSTYPE=midnightbsd4.1 or bsd44, not freebsd.
+bsd=no midnight=no
+[[ $(uname -s) != MidnightBSD ]] || bsd=yes midnight=yes
 [[ $OSTYPE != freebsd* ]] || bsd=yes
 if [[ $bsd == yes ]]; then
     init=bsd
@@ -1097,7 +1108,20 @@ truenas_stamp() {
 # python3 are in base; those two come from pkg (bash is there already: the
 # sh above installed it).  ASSUME_ALWAYS_YES: pkg would ask to bootstrap
 # itself, or to install, on a terminal.
-bsd_pkg() { env ASSUME_ALWAYS_YES=yes pkg install -y "$@"; }
+# MidnightBSD: mport, whose progress lines ("(42%)", by carriage return) and
+# lists of each file are dropped, and whose exit status says little, so what it installed is asked of
+# its database (an installed package's name alone, one per line).
+bsd_pkg() {
+    if [[ ${midnight:-no} == yes ]]; then
+        local p
+        for p in "$@"; do
+            mport install -y "$p" </dev/null 2>&1 | tr '\r' '\n' | grep -v -e '%)' -e '^/' -e '^$' || true
+            mport query -a '%n' 2>/dev/null | grep -qxF "$p" || { echo "bs1-adopt: mport install -y $p failed" >&2; return 1; }
+        done
+        return 0
+    fi
+    env ASSUME_ALWAYS_YES=yes pkg install -y "$@"
+}
 bsd_tools() {
     local py=/usr/local/bin/python3 v
     if [[ -x $py ]]; then echo "unchanged: python3"
@@ -1294,6 +1318,12 @@ allow_root_key_login() {
 
 start_mdns() {
     local img
+    # MidnightBSD's base has Apple's mDNSResponder (rc.d/mdnsd), which its
+    # installer turns on; its rc script puts mdns in nsswitch.conf.
+    if [[ ${midnight:-no} == yes ]]; then
+        if running mdnsd; then echo "unchanged: mdnsd"; else start_service mdnsd; fi
+        return
+    fi
     # FreeBSD: avahi-app from pkg (it brings dbus); both by rc.conf.
     if [[ $init == bsd ]]; then
         [[ -x /usr/local/sbin/avahi-daemon ]] || bsd_pkg avahi-app || return 1
@@ -1367,10 +1397,14 @@ open_firewall() {
     # answers to the system's own traffic, so mDNS queries (to 224.0.0.251,
     # not "me") get no answer and the lane goes by address (BS1_HOST).
     if [[ $init == bsd ]]; then
+        # MidnightBSD's is on by default: ipfw's "DESKTOP" rules, which let
+        # ssh in while sshd is enabled in rc.conf, and UDP answers.
         for f in pf firewall; do
             [[ $(sysrc -n "${f}_enable" 2>/dev/null) == [Yy][Ee][Ss] ]] || continue
             if [[ $f == pf ]]; then
                 echo "bs1-adopt: pf is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            elif [[ ${midnight:-no} == yes && $(sysrc -n firewall_type 2>/dev/null) == DESKTOP ]]; then
+                echo "ipfw (\"DESKTOP\", MidnightBSD's default): ssh is let in, as sshd is enabled"
             elif [[ $(sysrc -n firewall_type 2>/dev/null) == workstation ]]; then
                 if [[ " $(sysrc -n firewall_myservices 2>/dev/null) " == *" 22/tcp "* ]]; then
                     echo "ipfw (\"workstation\"): 22/tcp is in firewall_myservices; mDNS queries aren't let in, so $SOURCE_HOST.local won't answer: go by address (BS1_HOST)"
@@ -1817,7 +1851,7 @@ elif [[ ! -e /etc/NIXOS ]]; then
     echo "== what's missing"
     install_tools
     if [[ $init == bsd ]]; then
-        echo "== FreeBSD: the ESP"
+        echo "== $(uname -s): the ESP"
         bsd_esp_check || exit 1
         bsd_be_note
         bsd_desktop_note

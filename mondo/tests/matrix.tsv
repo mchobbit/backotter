@@ -127,6 +127,8 @@ slackware	15	Slackware 15	slackware15	native	bios mbr ext4 swap	7	os_unsupported
 slackware	15	Slackware 15	slackware15-uefi	workaround	uefi gpt xfs vfat swap	7	os_unsupported	?	-	-
 vanilla	3	Vanilla OS 3	vanilla3	no	-	1	os_unsupported	?	-	-
 bazzite	44	Bazzite 44	-	no	-	1	os_unsupported	?	-	-
+bazzite	45	Bazzite 45	-	no	-	1	os_unsupported	?	-	-
+aurora	45	Aurora 45	-	no	-	1	os_unsupported	?	-	-
 steamos	3	SteamOS 3	steamos3	no	-	1	os_unsupported	?	-	-
 kde-linux	*	KDE Linux	kdelinux	no	-	1	os_unsupported	?	-	-
 kde-linux	*	KDE Linux	kdelinux-luks	no	-	1	os_unsupported	?	-	-

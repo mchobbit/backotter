@@ -193,7 +193,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
   `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
-  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44 and 45, Aurora 45, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
@@ -233,10 +233,15 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   container, or on plain GPT partitions from its installer's custom
   mode: XFS physical root, btrfs /data, ext4 /srv and noauto /backup;
   docs/design/openkylin.md, openkylin-custom.md);
-- ostree (image-mode) systems among them: Bazzite 44, Fedora's atomic
-  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), and
-  openKylin 3.0, told apart
-  by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
+- ostree (image-mode) systems among them: Bazzite 44 and 45, Aurora 45,
+  Fedora's atomic desktops at 44 and 45 (Silverblue and Kinoite, which say
+  `fedora`; `dump` takes any Fedora with an `OSTREE_VERSION` at those
+  releases, but only Kinoite has been looked at), and openKylin 3.0, told apart
+  by ostree's own markers (`src/ostree.rs`).  None of these at 45 has been
+  restored yet (docs/design/bazzite45-aurora.md, P3).  `dump` refuses the
+  same images when bootc's own composefs backend installed them, not ostree
+  (`/` is mounted from a composefs image by its digest), whatever os-release
+  says: that backend can require fs-verity, which a backup doesn't keep.  `load` version 1 refuses
   some of their layouts: BIOS boot, LUKS and LVM unless the system is
   openKylin (whose update-initramfs makes its own initramfs under
   /boot/ostree), no
@@ -708,7 +713,7 @@ hand, then `--only boot`.
   or the top-level `cryptsetup_key_type`, and a container with one
   (gpg's) needs --key-file.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
-  openKylin): the booted deployment, every deployment, the loader entries
+  Aurora, openKylin): the booted deployment, every deployment, the loader entries
   and the deployment each leads to, composefs's and the repository's
   settings, bootupd's state file, whether `update-initramfs` writes under
   /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,

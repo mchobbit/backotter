@@ -59,6 +59,11 @@ CMDS = {
         {"kind": "note", "argv": [], "env": [], "why": "by hand", "stdin_bytes": None},
         {"kind": "run", "argv": ["bash", "-c", "one\n  two"], "env": [["LC_ALL", "C"]], "why": "a script", "stdin_bytes": None},
     ],
+    "boot": [
+        {"kind": "note", "argv": [], "env": [], "why": "the boot stage", "stdin_bytes": None},
+        {"kind": "run", "argv": ["rm", "-rf", "/run/bko-holt/keys"], "env": [["LC_ALL", "C"]], "why": "the key steps are done: bko-holt's own keys go", "stdin_bytes": None},
+        {"kind": "run", "argv": ["update-grub"], "env": [["LC_ALL", "C"]], "why": "GRUB's menu", "stdin_bytes": None},
+    ],
 }
 
 
@@ -77,6 +82,8 @@ def make_stream(stages, commit, drop=None, change=None):
                 evs.append({"event": "progress", "stage": s, "n": i, "part": 1, "parts": 1, "bytes": 10, "total_bytes": 10, "secs": 1, "errors": 0})
             if commit:
                 evs.append({"event": "cmd_done", "stage": s, "n": i, "status": 0 if c["kind"] == "run" else None, "signal": None, "secs": 0.1})
+                if (s, i) == ("boot", 2):
+                    evs.append({"event": "keys_done", "stage": s, "n": i})
         evs.append({"event": "stage_done", "stage": s, "secs": 0.2, "checked": commit})
     evs.append({"event": "end", "exit": 0, "stopped": False, "secs": 1.0})
     if drop:
@@ -185,6 +192,117 @@ def test_inlog():
     c4 = put("i-restore4.events", stream_text(make_stream(["restore"], True, change=(("restore", 1), {"env": [["LC_ALL", "C"], ["RUSTIC_STRICT_EXIT", "2"]]}))))
     rc, out = run("inlog", t, c1, c4)
     check(rc == 1 and "restore 1" in out, "inlog: an environment unlike the log's fails")
+
+
+BOOT_LOG = """==== bko-holt load 0.2.6 ["bko-holt", "load", "/mnt/share/layout.json", "--only", "boot", "--commit"]
+==== stage boot
+# the boot stage
+# the key steps are done: bko-holt's own keys go / rm -rf /run/bko-holt/keys
+# GRUB's menu
+update-grub
+# settle: syncfs /dev/vdb1 (ext4 at /mnt/bko-target): ok
+# settle: done in 0.1 s
+==== stage boot done
+"""
+WIPE = "# the key steps are done: bko-holt's own keys go / rm -rf /run/bko-holt/keys\n"
+
+
+def test_inlog_wipe():
+    evs = make_stream(["boot"], True)
+    p = put("w-boot.events", stream_text(evs))
+    rc, out = run("stream", p, "commit")
+    check(rc == 0, "stream: a boot stage with its keys_done passes (%s)" % out.strip())
+    if os.path.isfile(SCHEMA):
+        q = subprocess.run([sys.executable, "-I", SCHEMA, "--quiet", p], capture_output=True, text=True)
+        check(q.returncode == 0, "stream: it passes holt_schema.py too (%s)" % q.stdout.strip()[-300:])
+    t = put("w.log", BOOT_LOG)
+    rc, out = run("inlog", t, p)
+    check(rc == 0 and "2 commands found" in out, "inlog: the wipe of bko-holt's keys as the one line it logs (%s)" % out.strip())
+    bsd = put("w-bsd.events", stream_text(make_stream(["boot"], True, change=(("boot", 2), {"argv": ["rm", "-rf", "/var/run/bko-holt/keys"]}))))
+    rc, out = run("inlog", put("w-bsd.log", BOOT_LOG.replace("/run/bko", "/var/run/bko")), bsd)
+    check(rc == 0, "inlog: off Linux, under /var/run (%s)" % out.strip())
+    logs = {
+        "another path in the log's rm": BOOT_LOG.replace("/run/bko-holt/keys", "/run/bko-holt"),
+        "Linux's events, /var/run in the log": BOOT_LOG.replace("/run/bko", "/var/run/bko"),
+        "another why in the log": BOOT_LOG.replace("own keys go", "own keys stay"),
+        "no wipe in the log": BOOT_LOG.replace(WIPE, ""),
+        "the wipe logged after the next command": BOOT_LOG.replace(WIPE, "").replace("update-grub\n", "update-grub\n" + WIPE),
+        "the wipe twice in the log": BOOT_LOG.replace(WIPE, WIPE * 2),
+        "a second wipe in the log as a command's own line": BOOT_LOG.replace("update-grub\n", "update-grub\nrm -rf /run/bko-holt/keys\n"),
+        "the wipe logged as a command that was started": BOOT_LOG.replace(" / rm -rf", "\nrm -rf"),
+        "the next command on the wipe's line": BOOT_LOG.replace("# GRUB's menu\nupdate-grub", "# GRUB's menu / update-grub"),
+    }
+    for what, text in logs.items():
+        rc, out = run("inlog", put("w-bad.log", text), p)
+        check(rc == 1, "inlog: %s fails (%s)" % (what, out.strip()[-160:]))
+    other = {"argv": ["rm", "-rf", "/mnt/bko-target/etc/keys"]}
+    streams = {
+        "another path in the events' rm, and in the log's": (make_stream(["boot"], True, change=(("boot", 2), other)), BOOT_LOG.replace("/run/bko-holt/keys", "/mnt/bko-target/etc/keys")),
+        "another flag in the events' rm": (make_stream(["boot"], True, change=(("boot", 2), {"argv": ["rm", "-r", "/run/bko-holt/keys"]})), BOOT_LOG),
+        "the wipe without its keys_done": ([e for e in evs if e["event"] != "keys_done"], BOOT_LOG),
+        "a keys_done for another command": ([dict(e, n=3) if e["event"] == "keys_done" else e for e in evs], BOOT_LOG),
+        "the wipe in the log alone": ([e for e in evs if e["event"] != "keys_done" and e.get("n") != 2], BOOT_LOG),
+    }
+    for what, (bad, text) in streams.items():
+        rc, out = run("inlog", put("w-bad.log", text), put("w-bad.events", stream_text(bad)))
+        check(rc == 1, "inlog: %s fails (%s)" % (what, out.strip()[-160:]))
+
+
+def test_logcmp_settle():
+    t = put("s.log", BOOT_LOG)
+    j = BOOT_LOG.replace('"--commit"]', '"--commit", "--json", "--expect-plan", "x"]')
+    rc, out = run("logcmp", t, put("s-j.log", j.replace("done in 0.1 s", "done in 12.3 s")))
+    check(rc == 0, "logcmp: settle's time may differ (%s)" % out.strip())
+    for what, text in {
+        "settle's last line missing": j.replace("# settle: done in 0.1 s\n", ""),
+        "settle's last line twice": j.replace("# settle: done in 0.1 s\n", "# settle: done in 0.1 s\n" * 2),
+        "settle failed instead": j.replace("# settle: done in 0.1 s", "FAILED: syncfs /dev/vdb1: Input/output error"),
+        "more on settle's last line": j.replace("done in 0.1 s", "done in 0.1 s, 1 failed"),
+        "another result of a settle step": j.replace("/mnt/bko-target): ok", "/mnt/bko-target): read-only"),
+        "a settle step missing": j.replace("# settle: syncfs /dev/vdb1 (ext4 at /mnt/bko-target): ok\n", ""),
+        "the keys' wipe missing": j.replace(WIPE, ""),
+        "the keys' wipe of another path": j.replace("/run/bko-holt/keys", "/run/bko-holt"),
+    }.items():
+        rc, out = run("logcmp", t, put("s-bad.log", text))
+        check(rc == 1, "logcmp: %s fails (%s)" % (what, " ".join(out.split())[-160:]))
+
+
+def test_logcmp_notes():
+    """The plan's notes: a text run's log has them, a --json run's doesn't."""
+    n1, n2 = "note: GELI on vtbd0p3: --key-file takes vtbd0p3, gpt/zfs0\n", "note: WARNING: /win is left empty\n"
+    plan = lambda name, h, *notes: put(name, json.dumps({"format": "bko-holt-plan", "ok": True, "problems": [], "plan_sha256": h * 64,
+                                                         "notes": [{"code": "other", "text": n[len("note: "):-1]} for n in notes]}))
+    text = TEXT_LOG.replace('"--commit"]\n', '"--commit"]\n' + n1 + n2)
+    argv = '"--commit", "--json", "--expect-plan", "%s"]'
+    head, mid, tail = json_log(TEXT_LOG).split('"--commit", "--json", "--expect-plan", "x"]')
+    j = put("n-j.log", head + argv % ("a" * 64) + mid + argv % ("b" * 64) + tail)
+    t = put("n-t.log", text)
+    a, b = plan("n-a.json", "a", n1, n2), plan("n-b.json", "b", n1, n2)
+    rc, out = run("logcmp", t, j, "--plan", a, "--plan", b)
+    check(rc == 0, "logcmp: each text run's notes are its plan's (%s)" % out.strip())
+    c1 = put("n-1.events", stream_text(make_stream(["partition"], True)))
+    c2 = put("n-2.events", stream_text(make_stream(["restore"], True)))
+    rc, out = run("logcmp", t, j, "--plan", a, "--plan", b, c1, c2)
+    check(rc == 0 and "1 private write" in out, "logcmp: with the plans and the events (%s)" % out.strip())
+    check(run("logcmp", t, j)[0] == 1, "logcmp: notes in the text log alone fail without the plans")
+    check(run("logcmp", t, j, "--plan", a)[0] == 1, "logcmp: a run without its plan keeps its notes, and fails")
+    check(run("logcmp", t, j, "--plan", b, "--plan", a)[0] == 1, "logcmp: the plans in another order than the runs' --expect-plan fail")
+    for what, bad in {
+        "a note the plan doesn't have": text.replace(n2, n2 + "note: something else\n"),
+        "a note unlike the plan's": text.replace("gpt/zfs0", "gpt/zfs1"),
+        "a plan's note missing from the text log": text.replace(n2, ""),
+        "the plan's notes missing from one text run": text.replace(n1 + n2, "", 1),
+        "the plan's notes in another order": text.replace(n1 + n2, n2 + n1),
+        "the plan's notes in another place": text.replace(n1 + n2 + "==== stage restore\n", "==== stage restore\n" + n1 + n2),
+        "a plan's note a second time, later": text.replace("# copy\n", "# copy\n" + n1),
+    }.items():
+        assert bad != text, what
+        rc, out = run("logcmp", put("n-bad.log", bad), j, "--plan", a, "--plan", b)
+        check(rc == 1, "logcmp: %s fails (%s)" % (what, " ".join(out.split())[-160:]))
+    with open(j) as f:
+        jn = f.read()
+    rc, out = run("logcmp", t, put("n-j2.log", jn.replace("# copy\n", "note: by --json alone\n# copy\n")), "--plan", a, "--plan", b)
+    check(rc == 1 and "by --json alone" in out, "logcmp: a note in the --json log alone fails")
 
 
 def test_logcmp():
@@ -365,7 +483,7 @@ def test_recorded_scenarios():
         check(rc == 0, "replay %s: %s" % (r, o.strip().splitlines()[-1] if o.strip() else "?"))
 
 
-for t in (test_stream, test_same, test_inlog, test_logcmp, test_refused, test_verdict_doc_status, test_record, test_record_replay,
+for t in (test_stream, test_same, test_inlog, test_inlog_wipe, test_logcmp, test_logcmp_settle, test_logcmp_notes, test_refused, test_verdict_doc_status, test_record, test_record_replay,
           test_recorded_scenarios):
     t()
 shutil.rmtree(TMP)

@@ -59,7 +59,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
-/// those called by an os-release ID of `osrel::SUPPORTED`
+/// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's
 /// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
 /// os-release says debian, so EFI/MX can be such a "debian"'s own.
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
@@ -6018,6 +6018,9 @@ impl Builder<'_> {
                 _ => {}
             }
         }
+        // OpenRC's dmcrypt opens it with a key file whose slot the dump
+        // found: never the passphrase's cost.
+        let dmcrypt_key = self.dmcrypt_key(&name, &open_as, s(&c, "uuid").as_deref());
         if version == "1" {
             if let Some(ci) = s(&c, "cipher") {
                 a.push(format!("--cipher={ci}"));
@@ -6034,8 +6037,10 @@ impl Builder<'_> {
             // The passphrase's keyslot costs what the source's first did
             // (no benchmark), as LUKS2's below: GRUB's cryptomount (Guix,
             // whose installer makes LUKS1) takes as long to open it as it
-            // did there.
-            if let Some(t) = num(&c, "keyslot_iterations").filter(|&t| t > 0) {
+            // did there.  Where the dump found the first to be dmcrypt's
+            // key file's, the passphrase's own, as far as it could tell.
+            let own = dmcrypt_key.and_then(|(_, other)| other);
+            if let Some(t) = own.or_else(|| num(&c, "keyslot_iterations")).filter(|&t| t > 0) {
                 a.push(format!("--pbkdf-force-iterations={t}"));
             }
         } else {
@@ -6061,7 +6066,7 @@ impl Builder<'_> {
             // leaves that in doubt, and a note says why.
             let grub = self.grub_reads_boot_through(&name);
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
-            let view = self.passphrase_cost_view(&name, &c, file_slot);
+            let view = self.passphrase_cost_view(&name, &c, file_slot, dmcrypt_key.map(|(n, _)| n));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             let (ks, doubt) = if grub {
                 match luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()) {
@@ -6310,8 +6315,13 @@ impl Builder<'_> {
         // (crypto-2).
         if unlock == "temporary" && !given {
             if let Some(n) = self.source_open_keyslots(&name).filter(|&n| n >= 2) {
+                let whose = if self.layout.dmcrypt_entry(&open_as, s(&c, "uuid").as_deref()).is_some() {
+                    "/etc/conf.d/dmcrypt's"
+                } else {
+                    "crypttab's"
+                };
                 self.notes.push(format!(
-                    "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only crypttab's key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
+                    "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only {whose} key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
                     tab_key.as_deref().unwrap_or_default()
                 ));
             }
@@ -16361,8 +16371,9 @@ impl Builder<'_> {
     /// remakes its own (load/ugrd.rs, GF7).  Everything else is
     /// refused by name: genkernel, a unified kernel image, an
     /// installkernel layout other than grub or compat, an image at
-    /// /lib/modules/K/initrd.  installkernel's .old copies come back with
-    /// /boot as they were.
+    /// /lib/modules/K/initrd (but not the one the package's install put
+    /// there beside a kept generic UKI: `gentoo_uki_initrd_kept`).
+    /// installkernel's .old copies come back with /boot as they were.
     fn gentoo_initramfs(&mut self, t: &str) -> Vec<Cmd> {
         let mut out = Vec::new();
         let ik = self
@@ -16390,7 +16401,11 @@ impl Builder<'_> {
             .to_vec()
         {
             let k = k.as_str().unwrap_or_default();
-            self.problems.push(format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"));
+            if self.gentoo_uki_initrd_kept(k) {
+                self.notes.push(format!("Gentoo: kernel {k}'s initramfs at /lib/modules/{k}/initrd is what Gentoo's kernel install puts there with a prebuilt generic UKI: it came back from the backup as it was, and nothing is remade"));
+                continue;
+            }
+            self.problems.push(self.gentoo_uki_initrd_unclear(k).unwrap_or_else(|| format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one")));
         }
         // systemd-boot's layouts, bls and uki: the kernels on the ESP, not
         // in /boot (load/gentoo_bls.rs; the prebuilt generic-uki is the
@@ -16839,7 +16854,10 @@ impl Builder<'_> {
     /// stale EFI/arch).  Nor is the directory of this system's parent
     /// distribution: some derivatives install there, so a directory by
     /// their own name beside it can be a stale one (and securebootfix's
-    /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).
+    /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).  Nor is
+    /// EFI/aurora, though `SUPPORTED` has Aurora: its image has Fedora's
+    /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
+    /// directory, and one by that name is a chosen one.
     fn others_vendor_dir(&self, dir: &str) -> bool {
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
@@ -16851,7 +16869,9 @@ impl Builder<'_> {
         let is = |n: &&str| n.eq_ignore_ascii_case(dir);
         !parents.iter().any(is)
             && (VENDOR_EFI_DIRS.iter().any(is)
-                || crate::osrel::SUPPORTED.iter().any(|(id, ..)| is(id)))
+                || crate::osrel::SUPPORTED
+                    .iter()
+                    .any(|(id, ..)| *id != "aurora" && is(id)))
     }
 
     /// Whose loader the boot entry E starts on the restored machine, by its

@@ -1077,7 +1077,8 @@ verify, esp-before/after, restored-boot).
          or GRUB in it. It is spelled as the ESP spells it. Of several, the
          one another boot entry names comes first, then the names' order.
       3. D is a name that an installer gives its own system
-         (`others_vendor_dir()`: an os-release ID of `osrel::SUPPORTED`,
+         (`others_vendor_dir()`: an os-release ID of `osrel::SUPPORTED`
+         except `aurora`, whose loader is in `EFI/fedora`,
          or `microsoft`, `opensuse`, `redhat`), and not the directory of
          this system's parent distribution.
 

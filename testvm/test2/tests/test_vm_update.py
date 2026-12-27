@@ -5285,6 +5285,47 @@ class TestBootStall(unittest.TestCase):
         self.assertEqual(str(c.exception), f"no SSH as root within {VU.SSH_UP_TIMEOUT} s; see /x/serial.log")
         self.assertGreaterEqual(self.took, VU.SSH_UP_TIMEOUT)
 
+    def full(self, free, full_at=30.0, disk_at=29.0):
+        """mageia10-luks's VM (GuestTest2 t2v-20261226T1836-1e1f, chopin): quiet since the RAM
+        disk was seen full at FULL_AT, FREE KiB free there by now."""
+        v = self.vm((b"         Starting File System Check on /dev/x...\n", 29.0), disk_at)
+        v.reserved, v.peak_kib, v.full_at = 1.0, 840, full_at
+        return v, mock.patch.object(VU, "free_kib", lambda: free)
+
+    def test_a_full_ram_disk_is_named_and_not_booted_on_again(self):
+        for kw in ({"stall_s": 300}, {}, {"rebooting": True}):     # a first boot, the one after a stall, a reboot
+            v, free = self.full(0)
+            with free, self.assertRaises(VU.Failed) as c:
+                self.wait(v, **kw)
+            self.assertNotIsInstance(c.exception, VU.Stalled)
+            self.assertIn(f"{VU.RAM_BASE} was full, and QEMU pauses a VM it has no room to write for"
+                          " (this run held 0.8 MiB of the 1 GiB it reserved); see /x/serial.log", str(c.exception))
+            self.assertLess(self.took, 29 + VU.FULL_STALL_S + 10)
+        # room again: a first boot is worth another
+        v, free = self.full(20 << 20)
+        with free, self.assertRaises(VU.Stalled) as c:
+            self.wait(v, stall_s=300)
+        self.assertIn("was full", c.exception.why)
+        self.assertLess(self.took, 29 + VU.FULL_STALL_S + 10)
+
+    def test_a_full_ram_disk_the_guest_still_writes_on_is_no_pause(self):
+        v, free = self.full(0, full_at=30.0, disk_at=31.0)         # it wrote after the disk was seen full
+        with free:
+            self.assertEqual(self.wait(v, up_after=200), self.took)
+        v, free = self.full(0, full_at=None)
+        with self.at(400.0):
+            self.assertIsNone(v.paused())
+
+    def test_the_watch_notes_a_full_ram_disk(self):
+        for free, full in ((0, True), (VU.FULL_KIB - 1, True), (VU.FULL_KIB, False), (None, False)):
+            v = self.vm((b"", None), None)
+            v.ram_dir, v.reserved, v.reserve_pid = "/nonexistent", 1.0, os.getpid()
+            waits = iter((False, True))
+            v.watch_end = types.SimpleNamespace(wait=lambda s: next(waits))
+            with mock.patch.object(VU, "free_kib", lambda: free), mock.patch.object(VU, "reserve_rows", lambda: {os.getpid(): 1.0}):
+                v._watch()
+            self.assertEqual(v.full_at is not None, full, free)
+
     def test_a_boot_that_writes_or_answers_is_waited_for(self):
         # console quiet, the disk busy (a long fsck that writes, a guest whose console is its screen)
         v = self.vm((self.OBSD, 24.0), 24.2)

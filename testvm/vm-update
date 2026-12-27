@@ -319,6 +319,14 @@ SSH_UP_TIMEOUT = 900
 # came for 900 s (one such hang in ~150 OpenBSD cells; the host logged nothing).  Only the
 # first boot: a reboot after an update that never comes up is the update's finding.
 BOOT_STALL_S = 300
+# QEMU pauses a VM whose write its RAM disk has no room for (werror's default, enospc) and never
+# resumes it by itself.  FULL_KIB: less free than one qcow2 cluster, which the next write that
+# needs a new one can't get.  FULL_STALL_S: how long a guest may be quiet after the RAM disk was
+# seen full before it counts as paused (VM.paused).  mageia10-luks, GuestTest2
+# t2v-20261226T1836-1e1f on chopin: another job held 30 GiB on its 27 GiB reservation, and both
+# boots stopped within seconds of their first writes, 840 KiB into a reservation of 1 GiB.
+FULL_KIB = 64
+FULL_STALL_S = 60
 SSH_SHORT_TRIES_S = 60                  # wait_ssh's first minute: 5 s ssh tries (vm-lib.sh's vm_boot)
 SSH_SHORT_CONNECT = 5
 UPDATE_TIMEOUT = 3 * 3600
@@ -928,6 +936,10 @@ class VM:
     booted_at: float | None = None
     disk_at: float | None = None
     disk_mtime: int | None = None
+    # VM.paused's: the overlays' reservation (None: not in the RAM disk), and when the RAM disk was last seen full (_watch).
+    reserved: float | None = None
+    peak_kib = 0
+    full_at: float | None = None
 
     def __init__(self, g: Guest, memory: int | None, cpus: int | None = None, guest_vars: bool = False):
         if guest_vars:
@@ -1013,9 +1025,12 @@ class VM:
             self.peak_kib = max(self.peak_kib, kib)
             if self.reserved is None:
                 continue
+            free = free_kib()
+            if free is not None and free < FULL_KIB:
+                self.full_at = time.monotonic()
             alive = self.reserve_pid in reserve_rows() and pid_alive(self.reserve_pid)
             misses = 0 if alive else misses + 1
-            why = overrun_why(kib, self.reserved, free_kib(), misses, int(limit) if limit else None)
+            why = overrun_why(kib, self.reserved, free, misses, int(limit) if limit else None)
             if why:
                 self.overrun = why
                 self.g.note(f"overrun: {why}")
@@ -1046,6 +1061,15 @@ class VM:
         why = f"the guest stalled while booting: no console output and no disk write for {int(quiet)} s"
         lines = [l.strip(b"\r") for l in tail.split(b"\n") if l.strip()]
         return why + (f" (the console's last line: {lines[-1].decode(errors='replace')!r})" if lines else "")
+
+    def paused(self) -> str | None:
+        """Why QEMU has paused the VM, if it looks so: the RAM disk was seen full, the overlays
+        have taken no write since, and the guest has been quiet for FULL_STALL_S."""
+        if self.full_at is None or (self.disk_at is not None and self.full_at < self.disk_at):
+            return None
+        why = self.stalled(FULL_STALL_S)
+        return why and (f"{why}; {RAM_BASE} was full, and QEMU pauses a VM it has no room to write for"
+                        f" (this run held {self.peak_kib / 1024:.1f} MiB of the {self.reserved:g} GiB it reserved)")
 
     def _send(self, data: bytes, gap: float) -> bool:
         """Type DATA on the serial console one key at a time, GAP s apart:
@@ -1259,7 +1283,9 @@ class VM:
         the BSDs' kern.boottime moves when ntpd steps the clock.)  A guest
         whose kernel waits in its debugger (VM.debugger) fails at once, with
         its panic in the message: it would only be waited out.  STALL_S (the
-        first boot's): a boot quiet that long (VM.stalled) raises Stalled."""
+        first boot's): a boot quiet that long (VM.stalled) raises Stalled.  A VM that QEMU
+        paused on a full RAM disk (VM.paused) is not waited out either: Stalled too on the first
+        boot if there is room again, else Failed (another boot would stop as this one did)."""
         began = time.monotonic()
         deadline = began + SSH_UP_TIMEOUT
         down, answers = not rebooting, 0
@@ -1290,9 +1316,12 @@ class VM:
                 if why := self.debugger():
                     self.g.note(f"console: {why}")
                     raise Failed(f"{why}; see {self.g.serial_path}")
-                if stall_s and (why := self.stalled(stall_s)):
+                paused = self.paused()
+                if why := paused or (self.stalled(stall_s) if stall_s else None):
                     self.g.note(f"boot: {why}")
-                    raise Stalled(why, self.g.serial_path)
+                    if stall_s and not (paused and (free_kib() or 0) < FULL_KIB):
+                        raise Stalled(why, self.g.serial_path)
+                    raise Failed(f"{why}; see {self.g.serial_path}")
             time.sleep(2 if not down else 5)
         raise Failed(f"no SSH as {self.g.user} within {SSH_UP_TIMEOUT} s; see {self.g.serial_path}")
 

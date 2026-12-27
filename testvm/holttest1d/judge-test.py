@@ -7405,6 +7405,150 @@ class GrubEfiBootNext(unittest.TestCase):
             self.assertIn("DIFF boot.grub.grub_cfg.entries.", self.bad(self.dump(self.SRC), self.dump(self.SRC, self.GENTOO + [odd])))
 
 
+class GentooBlsInitrd(unittest.TestCase):
+    """The size of an initrd load remade on the ESP, in Gentoo's bls layout
+    (gentoo-sdboot, 2026-12-26 on czerny: 20438758 bytes, 20504145 restored):
+    accepted only for an entry load remakes, with everything else the same."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+
+    ID, OTHER = "5df5542acaad47549c22d71aecdfab7b", "0123456789abcdef0123456789abcdef"
+    FIELD = "boot.gentoo.bls.kernels.0.initrd_bytes"
+
+    def kernel(self, version="6.18.68-gentoo-dist-bin", token=ID, size=20438758):
+        return {"entry": f"{token}-{version}.conf", "version": version, "token": token, "linux": f"/{token}/{version}/linux",
+                "initrd": f"/{token}/{version}/initrd", "initrd_bytes": size, "modules_installed": True}
+
+    def dump(self, *kernels):
+        return {"boot": {"loader": {"name": "systemd-boot"},
+                         "initramfs": {"generator": "dracut", "installkernel": {"layout": "bls", "initrd_generator": "dracut"}},
+                         "gentoo": {"bls": {"esp": "/efi", "machine_id": self.ID, "entry_token": None,
+                                            "kernels": list(kernels) or [self.kernel()]}}}}
+
+    def pair(self, change=lambda d: None, size=20504145):
+        """A source and its restore, CHANGEd alike; the first initrd SIZE bytes on the restored one."""
+        src = self.dump()
+        change(src)
+        dst = copy.deepcopy(src)
+        self.entry(dst)["initrd_bytes"] = size
+        return src, dst
+
+    @staticmethod
+    def bls(d):
+        return d["boot"]["gentoo"]["bls"]
+
+    def entry(self, d, n=0):
+        return self.bls(d)["kernels"][n]
+
+    def refused(self, src, dst):
+        self.assertIn(f"DIFF {self.FIELD}: ", self.bad(src, dst))
+
+    def test_remade_initrd(self):
+        out = self.good(*self.pair())
+        self.assertNotIn("DIFF", out)
+        self.assertRegex(out, r"ignored \(Gentoo's bls layout: [^\n]*\): 1: " + re.escape(self.FIELD) + r"\n")
+        self.assertIn("0 differences, 1 ignored", out)
+
+    def test_entry_token(self):
+        def named(d):
+            self.bls(d)["entry_token"] = "gentoo"
+            self.entry(d)["token"] = "gentoo"
+        self.good(*self.pair(named))
+        # The machine ID's directory isn't the machine's once there is an entry token.
+        self.refused(*self.pair(lambda d: self.bls(d).update(entry_token="gentoo")))
+
+    def test_no_size(self):
+        for size in (None, 0, -1, True, "20504145"):
+            with self.subTest(size=size):
+                src, dst = self.pair(size=size)
+                self.refused(src, dst)
+                self.refused(dst, src)
+        src, dst = self.pair()
+        del self.entry(dst)["initrd_bytes"]
+        self.refused(src, dst)
+        self.refused(dst, src)
+
+    def test_far_smaller(self):
+        self.good(*self.pair(size=20438758 * 3 // 4 + 1))
+        self.refused(*self.pair(size=20438758 * 3 // 4 - 1))
+
+    def test_not_remade(self):
+        """What load leaves as it was: on both sides, and on either alone."""
+        def set_in(*path, value):
+            def f(d):
+                for p in path[:-1]:
+                    d = d[p]
+                d[path[-1]] = value
+            return f
+        k = ("boot", "gentoo", "bls", "kernels", 0)
+        for name, change in {
+                "another system's token": set_in(*k, "token", value=self.OTHER),
+                "no machine ID": set_in("boot", "gentoo", "bls", "machine_id", value=None),
+                "no modules": set_in(*k, "modules_installed", value=False),
+                "no initrd": set_in(*k, "initrd", value=None),
+                "layout uki": set_in("boot", "initramfs", "installkernel", "layout", value="uki"),
+                "no install.conf": set_in("boot", "initramfs", "installkernel", value=None),
+                "generator none": set_in("boot", "initramfs", "generator", value="none"),
+                "generator ugrd": set_in("boot", "initramfs", "generator", value="ugrd"),
+                "GRUB": set_in("boot", "loader", "name", value="grub")}.items():
+            with self.subTest(name):
+                self.refused(*self.pair(change))
+                src, dst = self.pair()
+                change(dst)
+                self.refused(src, dst)
+                src, dst = self.pair()
+                change(src)
+                self.refused(src, dst)
+
+    def test_another_field_differs(self):
+        for f, v in (("version", "6.18.67-gentoo-dist-bin"), ("entry", "other.conf"), ("linux", "/x/y/linux"), ("initrd", "/x/y/initrd")):
+            with self.subTest(f):
+                src, dst = self.pair()
+                self.entry(dst)[f] = v
+                out = self.bad(src, dst)
+                self.assertIn(f"DIFF boot.gentoo.bls.kernels.0.{f}: ", out)
+                self.assertIn(f"DIFF {self.FIELD}: ", out)
+
+    def test_kernels_must_line_up(self):
+        old = self.kernel("6.12.122-gentoo-dist-bin", size=19000000)
+        new = self.kernel()
+        big = self.kernel(size=20504145)
+        self.good(self.dump(new, old), self.dump(big, old))
+        for name, dst in (("missing", self.dump(big)), ("swapped", self.dump(old, big)), ("one more", self.dump(big, old, old))):
+            with self.subTest(name):
+                self.refused(self.dump(new, old), dst)
+        # The first kernel gone, the second in its place: not a size difference alone.
+        self.assertIn("DIFF boot.gentoo.bls.kernels.0.version: ", self.bad(self.dump(new, old), self.dump(old)))
+
+    def test_no_record_on_one_side(self):
+        for path in (("boot", "gentoo", "bls"), ("boot", "gentoo")):
+            src, dst = self.pair()
+            d = dst
+            for p in path[:-1]:
+                d = d[p]
+            d[path[-1]] = None
+            self.refused(src, dst)
+            self.refused(dst, src)
+
+    def test_only_the_remade_one_of_two(self):
+        other = self.kernel(token=self.OTHER)
+        src = self.dump(self.kernel(), other)
+        dst = self.dump(self.kernel(size=20504145), self.kernel(token=self.OTHER, size=20504145))
+        out = self.bad(src, dst)
+        self.assertIn("DIFF boot.gentoo.bls.kernels.1.initrd_bytes: ", out)
+        self.assertNotIn(f"DIFF {self.FIELD}", out)
+
+    def test_a_uki_is_compared(self):
+        """gentoo-uki: no boot.gentoo.bls, only the generic UKI's flag."""
+        src = self.dump()
+        src["boot"]["initramfs"] = {"generator": "none", "installkernel": {"layout": "uki"}}
+        src["boot"]["gentoo"] = {"generic_uki": True}
+        dst = copy.deepcopy(src)
+        self.good(src, dst)
+        dst["boot"]["gentoo"]["generic_uki"] = False
+        self.assertIn("DIFF boot.gentoo.generic_uki", self.bad(src, dst))
+
+
 class MdArrayState(unittest.TestCase):
     """The kernel's md array_state on a live, running array: write-pending is
     active with a superblock write in flight (holt:debian13-stack,

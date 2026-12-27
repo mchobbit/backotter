@@ -27,8 +27,10 @@
 #   - after the rebuild: the commands the events ran are the text run's (in
 #     its load.log, in order), the dry run's are the writing runs', and the
 #     json pass's load.log is the text run's but for its argv lines, the
-#     archiver's flag and status line, and a private write's text (each
-#     write the events mark private given by its size and SHA-256);
+#     archiver's flag and status line, the plan's notes (in the text run's
+#     log; the json pass has them in each stage's plan --json), and a
+#     private write's text (each write the events mark private given by its
+#     size and SHA-256);
 #   - after the verify: judge.py's verdict is the text run's (its dumps and
 #     its files), and the restored /var/log/bko-holt is the text run's but
 #     for the same;
@@ -274,14 +276,14 @@ json_rebuild() {
     json_disks text
     json_swap_out
     ((fails == f0)) || return
-    local L=$R/logs J=$R/logs/json s ev=()
-    for s in $JSTAGES; do [[ ! -f $J/json-$s.events ]] || ev+=("$J/json-$s.events"); done
+    local L=$R/logs J=$R/logs/json s ev=() pl=()
+    for s in $JSTAGES; do [[ ! -f $J/json-$s.events ]] || { ev+=("$J/json-$s.events"); pl+=(--plan "$J/json-plan-$s.json"); }; done
     JTAG="json: "
     if s=$(jpy inlog "$L/rebuild-load.log" "${ev[@]}" 2>&1); then ok "the commands the events ran are the text run's: $s"
     else bad "the commands the events ran aren't the text run's: $(tr '\n' ' ' <<<"$s" | cut -c1-600)"; fi
     if s=$(jpy same "$J/json-dry.events" "${ev[@]}" 2>&1); then ok "the dry run's commands are the ones that ran: $s"
     else bad "the dry run's commands aren't the ones that ran: $(tr '\n' ' ' <<<"$s" | cut -c1-600)"; fi
-    if s=$(jpy logcmp "$L/rebuild-load.log" "$J/rebuild-load.log" "${ev[@]}" 2>&1); then ok "load.log as the text run's: $s"
+    if s=$(jpy logcmp "$L/rebuild-load.log" "$J/rebuild-load.log" "${pl[@]}" "${ev[@]}" 2>&1); then ok "load.log as the text run's: $s"
     else bad "load.log: $(tr '\n' ' ' <<<"$s" | cut -c1-900) (logs/rebuild-load.log, logs/json/rebuild-load.log)"; fi
     # J20 over the run: the whole run's plan, made before anything was
     # written, against the restore stage's of the same arguments, made after
@@ -325,7 +327,8 @@ json_verify() {
     json_disks text
     json_swap_out
     ((fails == f0)) || return
-    local L=$R/logs J=$R/logs/json s
+    local L=$R/logs J=$R/logs/json s pl=()
+    for s in $JSTAGES; do [[ ! -f $J/json-$s.events ]] || pl+=(--plan "$J/json-plan-$s.json"); done
     JTAG="json: "
     if s=$(jpy verdict "$L/judge.txt" "$J/judge.txt" 2>&1); then ok "judge.py's verdict is the text run's: $s"
     else bad "judge.py's verdict isn't the text run's: $(tr '\n' ' ' <<<"$s" | cut -c1-600) (logs/judge.txt, logs/json/judge.txt)"; fi
@@ -335,7 +338,7 @@ json_verify() {
     fi
     if [[ ! -s $L/restored-bko-holt.txt || ! -s $J/restored-bko-holt.txt ]]; then
         bad "the restored /var/log/bko-holt of each run wasn't read (logs/restored-bko-holt.txt, logs/json/)"
-    elif s=$(jpy logcmp "$L/restored-bko-holt.txt" "$J/restored-bko-holt.txt" 2>&1); then ok "the restored /var/log/bko-holt is the text run's: $s"
+    elif s=$(jpy logcmp "$L/restored-bko-holt.txt" "$J/restored-bko-holt.txt" "${pl[@]}" 2>&1); then ok "the restored /var/log/bko-holt is the text run's: $s"
     else bad "the restored /var/log/bko-holt: $(tr '\n' ' ' <<<"$s" | cut -c1-900)"; fi
     JTAG=""
     ((fails == f0)) && : > "$J/verified"

@@ -19,6 +19,7 @@ pub(crate) mod anew;
 pub(crate) mod apart;
 pub mod archcap;
 pub mod archprofile;
+pub(crate) mod asmade;
 pub mod atimesback;
 pub mod biosboot;
 pub(crate) mod bootarea;

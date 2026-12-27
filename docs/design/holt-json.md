@@ -1099,6 +1099,14 @@ names resolve): `status::rows`, structured.
   mount would fail on a closed container, and Go on's `resume.stages`
   begin with open there (audit review P-2); `next` under `--json` stays
   mount.
+  A target that this session's restore wrote but that shows none of the
+  layout's identifiers (NetBSD, OpenBSD, DragonFly) is a problem, `other`,
+  and `next` is null, while a stage is left to run: Go on gives no `--erase`,
+  and would be refused.  Once every stage is done, and the target still holds
+  what load made there (its `made` mark, layload.md), there is no problem and
+  `all_done` is true; `resume.go_on` stays false, and `why` says so.  Text mode
+  shows the rows and `next:` in both cases.  If it holds anything else, both
+  refuse it.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -2302,6 +2310,11 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 container, and what of the source's isn't kept),
 `luks_integrity_dropped` (`dev`: a LUKS2 container with inline integrity,
 the requirement `inline-hw-tags`, made anew without it),
+`luks_keyslots_lost` (`dev`, `keyslots`, `back`: a LUKS container made
+anew whose header had `keyslots` keyslots a passphrase or key file opens
+(a token's own, in `tokens`, not counted; a passphrase's that deepin's token
+or a `luks2-keyring` one marks is), and the most that come back, `back`; not
+where a note of code `other` says so already),
 `kept_header_requirement` (`dev`, `requirements`: a kept LUKS2 header's
 that not every cryptsetup restores), `reformat` (`mount`,
 `from`, `to`), `token`

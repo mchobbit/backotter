@@ -413,4 +413,6 @@
 41 usr/lib/modules/6.12.0-264.25.1.el10_3.x86_64
 29 usr/lib/modules/6.12.0-55.12.1.el10_0.x86_64
 29 usr/lib/os-release
+18 usr/lib/sysimage/rpm
 58 usr/lib64/ld-linux-x86-64.so.2
+15 var/lib/rpm

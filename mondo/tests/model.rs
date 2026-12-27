@@ -754,6 +754,48 @@ fn a_gap_hides_no_volume_no_loader_and_no_boot_program() {
     }
 }
 
+/// What a dump says since December 2026, on the real machine whose dump has it: whose list
+/// of packages it is must be right, and no layout may say that nothing was hidden.
+#[test]
+fn what_newer_dumps_say_is_right_or_not_claimed() {
+    let dir = here("tests/fixtures/layout/devuan6");
+    let text = std::fs::read_to_string(dir.join("dump.json")).unwrap();
+    let dump = json::parse(&text).unwrap();
+    let layout = make::make(&facts::read(&fixture::read(&dir)), &Answers::default()).unwrap();
+    let (db, hidden) = ("/boot/package_db", "/storage/covered_by_recorded");
+    let own = value(&dump, db);
+    assert!(own.is_some() && own == value(&layout, db));
+    assert_eq!(value(&dump, hidden), Some(&Value::Bool(true)));
+    let silent = |ours: &Value, dump: &Value| judge(ours, dump, &[]).silent();
+    assert_eq!(silent(&layout, &dump), [""; 0]);
+
+    let mut other = layout.clone();
+    set(&mut other, db, "rpm");
+    assert_eq!(silent(&other, &dump).len(), 1);
+    for theirs in [Value::Null, "rpm".into()] {
+        let mut other = dump.clone();
+        set(&mut other, db, theirs);
+        assert_eq!(silent(&layout, &other).len(), 1);
+    }
+    // One that was hidden is no gap: the layout would mount it in sight.
+    let mut other = dump.clone();
+    let mount = other.at_mut(&["storage", "mounts", "0"]).unwrap();
+    mount.put("covered_by", "/srv");
+    assert_eq!(silent(&layout, &other).len(), 1);
+
+    let mut some = 0;
+    for guest in rows().map(|r| r.guest) {
+        let facts = facts::read(&models()[guest].backup);
+        let Ok(v) = make::make(&facts, &Answers::default()) else {
+            continue;
+        };
+        assert_eq!(value(&v, hidden), None, "{guest}");
+        assert!(value(&v, db).is_some(), "{guest}");
+        some += 1;
+    }
+    assert!(some > 10);
+}
+
 /// LVM's hint may have another device's name, and nothing else: no text that is no
 /// device, no lack of it, and no other field beside it.
 #[test]

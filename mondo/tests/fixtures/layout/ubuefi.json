@@ -177,6 +177,7 @@
         "resume_offset": null
       }
     },
+    "package_db": "dpkg",
     "esps": [
       {
         "device": "vda1",
@@ -425,6 +426,12 @@
         "checked_by": []
       },
       {
+        "path": "/boot/package_db",
+        "from": "file",
+        "source": "the names in /var",
+        "checked_by": []
+      },
+      {
         "path": "/boot/efi/entries/0",
         "from": "derived",
         "source": "EFI/ubuntu/BOOTX64.CSV",
@@ -540,7 +547,7 @@
     ],
     "accepted": {
       "when": "2026-12-22T12:30:00Z",
-      "sha256": "0ccbe02b233ec033711eb4a63913f69bb90093fba81b94a864eb30d1fbe03fa4"
+      "sha256": "ac24de1d599c8041c8732ebe0968e21620d52d8313db918768b414f04829c3ea"
     }
   }
 }

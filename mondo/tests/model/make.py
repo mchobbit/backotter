@@ -1139,6 +1139,9 @@ def system_files(m, t):
     if m.family == "debian":
         for package in {"dracut", "initramfs-tools"} & set(m.packages):
             t.add(f"var/lib/dpkg/info/{package}.md5sums")
+        t.add("var/lib/dpkg/status")
+    if m.family == "redhat":
+        t.add("usr/lib/sysimage/rpm")  # beside it /var/lib/rpm on Rocky, but not on Fedora
     if "multipath-tools" in m.packages:
         t.add("etc/multipath.conf")
     zfs = m.storage.get("zfs")

@@ -96,6 +96,10 @@ case $l in
 *'grep -qx STICK_SWITCH'*) [ ! -e "$T/old-stage" ] || exit 1 ;;
 *bs1-to-stick*) [ ! -e "$T/stays" ] || exit 0; mv "$M" "$T/m/192.0.2.54" ;;
 *restore.exit*) echo 0 ;;
+# With T/strict, a round's restore left its strict.txt on the drive.
+*bs1-verify*) [ ! -e "$T/strict" ] || { n=$(ls "$T/drive/backshot1/runs/$RUN/restores" | wc -l | tr -d ' ')
+        mkdir "$T/drive/backshot1/runs/$RUN/restores/r$n"; echo "found $n" >"$T/drive/backshot1/runs/$RUN/restores/r$n/strict.txt"; }
+    [ ! -e "$T/verify-rc" ] || { echo "RESULT FAIL"; exit "$(cat "$T/verify-rc")"; } ;;
 *'systemctl reboot'*) mv "$M" "$T/m/$(cat "$T/restored-as")" ;;
 *'ls $v'*) echo 7 ;;
 esac
@@ -1350,13 +1354,14 @@ class Saved(Case):
 
     def test_saved_before_a_restore(self):
         """Phase 1 ended after its driver: phase2, and cycle before its first
-        round, save what isn't saved, and once only."""
+        round, save what isn't saved, and once only (cycle's second save is
+        its round's)."""
         (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
         (self.t / "restored-as").write_text("a100.local")
         r, log = self.go("cycle", RUN, "1", "--erase-serial", A100)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.files(self.copy), self.want)
-        self.assertEqual([ln for ln in log if ln.endswith(" save")], ["root@a100.local save"])
+        self.assertEqual([ln for ln in log if ln.endswith(" save")], ["root@a100.local save"] * 2)
         self.assertLess(log.index("root@a100.local save"), min(i for i, ln in enumerate(log) if "bs1-to-stick" in ln))
         shutil.rmtree(self.saved)
         (self.t / "m/a100.local").rename(self.t / "m/192.0.2.54")
@@ -1378,6 +1383,51 @@ class Saved(Case):
         r, _ = self.go("phase2", RUN)
         self.assertEqual((r.returncode, len(r.stderr.splitlines())), (0, 1), r.stderr)    # the testbed's line alone
         self.assertFalse(self.copy.exists())
+
+    def cycle(self, count=1):
+        """A cycle of the saved run, each round leaving a strict.txt."""
+        (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        (self.t / "restored-as").write_text("a100.local")
+        (self.t / "strict").touch()
+        return self.go("cycle", RUN, str(count), "--erase-serial", A100)
+
+    def test_each_round_saves_what_its_restore_found(self):
+        self.phase1()
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("WARNING", r.stderr)
+        self.assertNotIn(self.PW, r.stdout + r.stderr)
+        self.assertEqual(self.files(self.copy), {**self.want, "restores/r1/strict.txt": "found 1\n", "restores/r2/strict.txt": "found 2\n"})
+        self.private(self.saved)
+        order = ["save" if ln.endswith(" save") else "verify" for ln in log if ln.endswith(" save") or "bs1-verify" in ln]
+        self.assertEqual(order, ["verify", "save"] * 2)
+
+    def test_a_failed_verify_is_saved_too(self):
+        """And the cycle still stops there, in the words bs1-all reads."""
+        self.phase1()
+        (self.t / "verify-rc").write_text("3")
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at verify")
+        self.assertNotIn("PASS", r.stdout)
+        self.assertEqual(self.files(self.copy), {**self.want, "restores/r1/strict.txt": "found 1\n"})
+        self.assertEqual(len([ln for ln in log if ln.endswith(" save")]), 1)
+
+    def test_a_save_that_fails_after_a_verify_only_warns(self):
+        self.phase1()
+        (self.t / "broken").touch()
+        warning = f"backshot1: WARNING: {RUN}'s record is saved here, but not what the drive has now (above)"
+        for rc, want in ((None, 0), ("1", 1)):
+            with self.subTest(verify=rc):
+                if rc:
+                    (self.t / "verify-rc").write_text(rc)
+                r, _ = self.cycle()
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                self.assertEqual("=== 1 of 1 rounds passed" in r.stdout, want == 0)
+                self.assertIn("can't copy", r.stderr)
+                self.assertIn(warning, r.stderr)
+                self.assertNotIn("the backup is lost with it", r.stderr)
+                self.assertEqual(self.files(self.copy), self.want)
 
     def test_never_over_another(self):
         self.phase1()

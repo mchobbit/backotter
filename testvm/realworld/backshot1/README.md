@@ -644,10 +644,12 @@ Then:
     backshot1 --on x13 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
-`verify`, and stops at the first failure.  `--phase1` in place of NAME takes
-a new backup first, with `phase1 --detach`, and the rounds restore that run
-(the refusals below then read its baseline).  `--erase-serial`, the internal
-disk's serial number from the conf, is the authorization that
+`verify`, and stops at the first failure.  After each `verify`, passed or
+failed, it does `save-run` ("A run's copy on the controller"): a copy that
+fails is a warning, and the round's result stands.  `--phase1` in place of
+NAME takes a new backup first, with `phase1 --detach`, and the rounds restore
+that run (the refusals below then read its baseline).  `--erase-serial`, the
+internal disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
 any left over) and deleted again by each round's `reboot`, and the restore
@@ -2968,8 +2970,9 @@ is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
 more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
 the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
-found before the first boot, which nothing can make again): `save-run NAME`
-after a restore adds it to the copy, and `put-run` leaves it here.
+found before the first boot, which nothing can make again): `cycle` adds it to
+the copy after each `verify`, passed or failed; after a restore by hand,
+`save-run NAME` does.  `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
 

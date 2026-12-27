@@ -312,9 +312,9 @@ rehearsal. Three boots:
 
 ## Real run (the Thinkpad)
 
-**Done on g3, 2026-12-27** (below), not on the Thinkpad; any testbed counts.
-The commands for the Thinkpad were to be these. The stick needs a wired
-network.
+**PASS on the A100 (the Thinkpad), 2026-12-27**, after a run on g3 the same
+day whose restore was right but whose greeter hung (both below). The install's
+commands; the stick needs a wired network:
 
 ```
 mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
@@ -326,6 +326,29 @@ bash /mnt/bs1-backup/backshot1/parrot/parrot-bootstrap.sh S7XMNF0Y787118 \
 Then the Thinkpad boots it, with the passphrase typed at GRUB. bs1-adopt is
 run, and the backup and restore are done by hand (attended), as with
 Manjaro's GRUB cryptodisk run.
+
+### The A100, 2026-12-27: PASS
+
+Run `parrot-7.5-20261227-165640`, the second of the day, from `main` at
+f4bd64017 (with g3's rule, below): the same ISO, bko-holt 0.2.6 and rustic
+0.12.0+backotter.13, driven from Bigfoot, the backup on its REST server. Four
+boots, the passphrase typed at GRUB each time:
+
+| Boot | System | Greeter |
+|---|---|---|
+| 1, 2 | fresh, neither adopted nor restored | up both times |
+| 3, 4 | restored | up both times |
+
+- Install, `bs1-adopt`, the preflight, phase 1 (`check --read-data` clean),
+  the plan and phase 2 passed. The strict comparison before the first boot
+  and the layout comparison found no differences.
+- `bs1-verify`: **PASS** at boots 3 and 4, 0 unexpected of 334,790 files.
+  g3's rule wasn't used: `var/lib/lightdm-data/lightdm` was there.
+- The A100's kernel saw its built-in screen (eDP) at every boot and logged no
+  EDID error. g3's saw no monitor. That fits g3's HDMI display being what sets
+  off the hang there, but the machines differ in more than that: not proven.
+- Parrot asked for another DHCP address than the systems before it did
+  (192.168.68.54, then .20): find it by `a100.local` or its MAC.
 
 ### g3, 2026-12-27
 
@@ -360,10 +383,11 @@ comparison doesn't notice a hung greeter: look at the login screen.
 
 **Not known:**
 
-- Only one second boot of a never-restored Parrot was tried, on g3 alone.
+- Only one second boot of a never-restored Parrot was tried on g3. (The
+  A100's one was good.)
 - g3's kernel saw no monitor on any boot looked at. On the fresh install it
   logged `EDID block 0 is all zeroes`, at the good boot too. Whether a
-  detected monitor stops the hang is untested.
+  detected monitor stops the hang on g3 itself is untested.
 
 ## bko-holt support
 

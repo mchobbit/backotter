@@ -301,8 +301,8 @@ testbed has sets it aside with `waiting`:
   volume); `bs-nobara` stays, as the default layout's install.
 - 12 wait: mocaccino, openmandriva, openmamba, parrot, q4os and antix came
   with their OS branches' early merge (2026-12-25), before their gates
-  (docs/os-branches.md), and no testbed has run them but parrot (by hand on
-  g3, 2026-12-27: docs/design/parrot.md); openkylin's two layouts
+  (docs/os-branches.md), and no testbed has run them but parrot (by hand, PASS
+  on the A100, 2026-12-27: docs/design/parrot.md); openkylin's two layouts
   (merged that day too, the gate met with the custom one) ran on the A100 by
   hand and have no estimate; xubuntu has its support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs

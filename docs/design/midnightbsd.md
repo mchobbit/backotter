@@ -12,7 +12,8 @@ from source ("4.1 guests by source upgrade", below). M1 PASSes on all four:
 bko-holt, rustic-bko and restic-bko run. In 4.1, prowld(8) is installed but
 off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
 ("bko-holt support", below). `bko-holt dump` PASSes on both 4.1 guests ("The
-first real dumps", below). No restore has run yet; that is G6.
+first real dumps", below), and both came back whole from a restore ("The restore
+test", below). G6 waits for the user's approval of that result.
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -325,7 +326,29 @@ ACLs on comes back with them off. `newfs`'s own flags may still carry the other
 two [*check*]. The guests here have none of the three on. A fix changes restore
 output, so it needs the user's approval.
 
-### The restore test, prepared (G6, 2026-12-27; NOT RUN)
+### The restore test (G6, 2026-12-27, chopin): PASS on both
+
+Run `mb41a`, HoltTest1, bko-holt from 227dd98ef, the promoted rustic-bko
+(round rel22), rescuer `freebsd15-ufs`. For ufs and for zfs:
+
+- load's refusals, its dry run and all its stages behaved as they should;
+- the restored disk boots by itself and answers ssh with the guest's key, with
+  the source's services, swap on and, for zfs, a healthy pool. So MidnightBSD
+  takes a UFS that FreeBSD 15's newfs made (M2) and boots from the restored boot
+  code by BIOS (M4);
+- the files agree but for what the restore writes itself: `/var/log/bko-holt`
+  with `/var/log`'s time, the new `.sujournal` (ufs), `zpool.cache` (zfs);
+- the planted extended attributes came back, and on zfs the NFSv4 ACL;
+- the dumps of source and restored system have no difference that counts: 172
+  fields for ufs, 812 for zfs, the pool's features among them (M3). The 5 and 70
+  ignored are times, space in use and IDs that newfs and zpool make anew.
+
+The guests' images are unchanged. The dumps don't hold the protective MBR's CHS
+bytes, so the one-byte difference above wasn't compared. Peaks: 4.8 and 2.9 GiB
+of RAM disk, 3.0 GiB of memory. Records:
+`/bkoscratch/holttest1d/mb41a/GUEST` on chopin.
+
+### How it was run
 
 HoltTest1 takes both guests by hand: `ht1.sh` hands `midnightbsd*` to
 `ht1-bsd.sh`, which treats them as FreeBSD sources with the `freebsd15-ufs`
@@ -354,10 +377,6 @@ until the promoted bko-holt knows MidnightBSD; that build is from 227dd98ef, and
 
 `compare-freebsd.sh`, the separate restic comparison, takes them too
 (`GUEST_DIR`, `BKO_WORK`); G6 doesn't need it. It has run against stubs only.
-
-What only the run can show: whether MidnightBSD mounts a UFS that FreeBSD 15's
-newfs made (M2), the restored pool's features (M3), the boot (M4), and whether
-the protective MBR's one-byte difference shows in the comparison.
 
 ## Sources (read through the GitHub API, plus the ISO above)
 
@@ -471,7 +490,7 @@ applies as is:
 | G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD. Versions and backups PASS on 4.0.5 and 4.1.0; the dump PASS on 4.1.0 (2026-12-27), not run on 4.0.5 |
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
-| G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4) |
+| G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4). Both PASS 2026-12-27; approval open |
 | G7 | BackShot1 on the A100, only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS |
 | G8 | The row in `bs1-all.md`, and a memory note | — |
 

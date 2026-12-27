@@ -1,0 +1,4 @@
+#!/bin/sh
+# BackOtter rescue stick (FreeBSD): back this PC up to the stick's own
+# partition 4.  bko-holt does it all; `bko-stick-backup --help` says how.
+exec /usr/local/bin/bko-holt stick-backup "$@"

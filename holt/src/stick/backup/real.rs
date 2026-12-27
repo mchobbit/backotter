@@ -1,0 +1,610 @@
+//! `Pc` on `FreeBSD`'s rescue stick.
+
+use super::{End, Opts, Pc, R, Ran, Stick, archive, run};
+use crate::json::Value;
+use crate::other::Family;
+use crate::source::host::{Host, RealHost};
+use crate::source::{self, freebsd};
+use crate::stick::slice4::{self, BootStick, Free, Plan};
+use crate::sys::{self, Sys};
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Our own folder in memory: /var is (freebsd/build.sh).  It holds the
+/// password, mode 0600, and goes at the end; a killed run's at the next start.
+const WORK: &str = "/var/run/bko-holt/stick-backup";
+const LOCK: &str = "/var/run/bko-holt/stick-backup.lock";
+/// The last run's log, for a run that wrote nothing to the stick.
+const LOG: &str = "/var/run/bko-holt/stick-backup.log";
+const RUSTIC: &str = "/usr/local/bin/rustic-bko";
+/// The most of a command's output kept in memory.
+const MOST: usize = 64 << 20;
+
+struct Real {
+    sys: Sys,
+    host: RealHost,
+    log: String,
+    plan: Option<Plan>,
+    store: Option<slice4::Store>,
+    /// The source may be open.
+    source: bool,
+}
+
+pub(super) fn main(o: &Opts) -> u8 {
+    let no = |why: &str| {
+        eprintln!("bko-stick-backup: {why}");
+        2
+    };
+    if Family::current() != Some(Family::FreeBsd) {
+        return no("this is for the FreeBSD rescue stick only");
+    }
+    if sys::euid() != 0 {
+        return no("run it as root");
+    }
+    sys::no_core_dumps();
+    let host = RealHost {
+        log_path: freebsd::LOG.into(),
+    };
+    if let Err(e) = host.mkdir(freebsd::RUN_DIR) {
+        return no(&format!("{}: {e}", freebsd::RUN_DIR));
+    }
+    // N9.  (The commands it runs hold the lock too: while one of a killed
+    // run's still works, a new run doesn't start.)
+    let lock = match host.lock(LOCK) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            return no("another backup to the stick is running: wait for it, or stop it");
+        }
+        Err(e) => return no(&e),
+    };
+    let mut o = o.clone();
+    if crate::load::jsonout::no_commit().is_some() {
+        o.dry = true;
+    }
+    let held = sys::HeldSignals::hold();
+    let _ = std::fs::remove_file(LOG);
+    let mut pc = Real {
+        sys: Sys::host(),
+        host,
+        log: String::new(),
+        plan: None,
+        store: None,
+        source: false,
+    };
+    let end = run(&mut pc, &o);
+    Real::forget();
+    if let Err(e) = slice4::put_away(&pc.sys) {
+        eprintln!("bko-stick-backup: {e}");
+    }
+    drop(held);
+    drop(lock);
+    if o.poweroff && matches!(end, End::Pass | End::Partial) {
+        let _ = Command::new("/sbin/shutdown").args(["-p", "now"]).status();
+    }
+    end.code()
+}
+
+/// A new file P of our own, mode 0600.
+fn private(p: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)
+}
+
+/// Whether standard input has something to read, or its end, within WAIT.
+fn readable(wait: Duration) -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    #[cfg(target_os = "linux")]
+    type Count = std::os::raw::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    type Count = std::os::raw::c_uint;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, n: Count, timeout: i32) -> i32;
+    }
+    let mut p = PollFd {
+        fd: 0,
+        events: 1, // POLLIN
+        revents: 0,
+    };
+    // SAFETY: P is one pollfd, and lives through the call.
+    let n = unsafe {
+        poll(
+            &raw mut p,
+            1,
+            i32::try_from(wait.as_millis()).unwrap_or(1000),
+        )
+    };
+    n > 0
+}
+
+/// A line of standard input, without its end; None at the end of it, or once
+/// STOP says so.
+fn line(stop: impl Fn() -> bool) -> Option<String> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: standard input stays open, and ManuallyDrop never closes it.
+    let f = unsafe { std::fs::File::from_raw_fd(0) };
+    let mut f = std::mem::ManuallyDrop::new(f);
+    let mut out = Vec::new();
+    loop {
+        if stop() {
+            return None;
+        }
+        if !readable(Duration::from_millis(200)) {
+            continue;
+        }
+        let mut b = [0u8];
+        match f.read(&mut b) {
+            Ok(1) if b[0] == b'\n' => break,
+            Ok(1) => out.push(b[0]),
+            Ok(_) if out.is_empty() => return None,
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn stty(arg: &str) {
+    let _ = Command::new("/bin/stty")
+        .arg(arg)
+        .stderr(Stdio::null())
+        .status();
+}
+
+impl Real {
+    /// The password gone from memory's file system.
+    fn forget() {
+        let p = Path::new(WORK).join("password");
+        if let Ok(m) = std::fs::metadata(&p) {
+            let n = usize::try_from(m.len()).unwrap_or(0);
+            let f = std::fs::OpenOptions::new().write(true).open(&p);
+            let _ = f.and_then(|mut f| f.write_all(&vec![0; n]));
+        }
+        let _ = std::fs::remove_dir_all(WORK);
+    }
+
+    fn work(name: &str) -> PathBuf {
+        Path::new(WORK).join(name)
+    }
+
+    fn prompt(prompt: &str, shown: bool) -> Option<String> {
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
+        let tty = std::io::stdin().is_terminal();
+        if tty && !shown {
+            stty("-echo");
+        }
+        let l = line(sys::stop_taken);
+        if tty && !shown {
+            stty("echo");
+        }
+        if !tty || !shown || l.is_none() {
+            println!();
+        }
+        l
+    }
+}
+
+impl Pc for Real {
+    fn say(&mut self, l: &str) {
+        println!("{l}");
+        self.log(l);
+    }
+
+    fn log(&mut self, l: &str) {
+        let l = format!("{} {l}\n", crate::timestamp());
+        self.log.push_str(&l);
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(LOG);
+        let _ = f.and_then(|mut f| f.write_all(l.as_bytes()));
+    }
+
+    fn log_text(&self) -> String {
+        let open = std::fs::read(freebsd::LOG).unwrap_or_default();
+        let open = String::from_utf8_lossy(&open);
+        format!("{}\nThe PC's disks, step by step:\n{open}", self.log)
+    }
+
+    fn terminal(&self) -> bool {
+        std::io::stdin().is_terminal()
+    }
+
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        let a = Self::prompt(prompt, true);
+        self.log(&format!(
+            "{prompt}{}",
+            a.as_deref().unwrap_or("(no answer)")
+        ));
+        a
+    }
+
+    fn ask_secret(&mut self, prompt: &str) -> Option<String> {
+        Self::prompt(prompt, false)
+    }
+
+    fn stopped(&self) -> Option<&'static str> {
+        sys::stop_taken().then(sys::stop_signal_name)
+    }
+
+    fn now(&self) -> u64 {
+        let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        d.map_or(0, |d| d.as_secs())
+    }
+
+    fn tidy(&mut self) -> R<()> {
+        for l in slice4::put_away(&self.sys)? {
+            self.say(&format!("An earlier run was cut off.  {l}"));
+        }
+        if self.host.lexists(freebsd::STATE) {
+            self.say("An earlier run was cut off, and left this PC's disks open: closing them");
+            self.source = true;
+            self.close_source()?;
+        }
+        Self::forget();
+        self.host.mkdir(WORK)?;
+        std::fs::write(Self::work("empty.toml"), "").map_err(|e| format!("{WORK}: {e}"))
+    }
+
+    fn open_source(&mut self, uncovered: bool) -> R<Value> {
+        self.source = true;
+        let o = source::open::Opts {
+            disks: Vec::new(),
+            keys: Vec::new(),
+            altroot: source::ALTROOT.into(),
+            allow_uncovered: uncovered,
+            state_path: freebsd::STATE.into(),
+            work: freebsd::WORK.into(),
+        };
+        let at = |dir: &str| match dir {
+            "" => Sys::host(),
+            d => Sys::host().with_tree(d),
+        };
+        let (code, doc) = freebsd::open(&self.host, &o, &at);
+        if code == 0 {
+            return Ok(doc);
+        }
+        let of = |k: &str, w: &str| {
+            let l = doc.arr_at(&[k]).iter();
+            l.filter_map(|r| r.get_str(w).map(str::to_string))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let why = of("refused", "text");
+        Err(if why.is_empty() {
+            "this PC's disks can't be opened".into()
+        } else {
+            why
+        })
+    }
+
+    fn close_source(&mut self) -> R<()> {
+        if !std::mem::take(&mut self.source) {
+            return Ok(());
+        }
+        let (code, doc) = source::close(&self.host, freebsd::STATE);
+        if code == 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "closing this PC's disks: {}",
+            doc.get("close_problems").map_or("?".into(), Value::compact)
+        ))
+    }
+
+    fn tree(&self) -> Sys {
+        Sys::host().with_tree(source::ALTROOT)
+    }
+
+    fn tree_at(&self) -> String {
+        source::ALTROOT.into()
+    }
+
+    fn used(&mut self, at: &[String]) -> Option<u64> {
+        let mut n = 0u64;
+        for m in at {
+            let p = format!("{}{}", source::ALTROOT, m.trim_end_matches('/'));
+            let (all, free, _) = self.sys.df_usage(&p)?;
+            n = n.saturating_add(all.saturating_sub(free));
+        }
+        Some(n)
+    }
+
+    fn root_meta(&mut self) -> R<Value> {
+        crate::other::rootmeta::snapshot_root(Path::new(source::ALTROOT))
+    }
+
+    fn dump(&mut self, exclude: &[String]) -> R<Value> {
+        let r = crate::DumpRequest {
+            altroot: Some(source::ALTROOT.into()),
+            exclude: exclude.to_vec(),
+            keyboard_desktop: true,
+            ..Default::default()
+        };
+        let t = crate::dump_layout(&r)
+            .map_err(|e| format!("this PC's disks can't be described: {}", e.message))?;
+        crate::json::parse(&t).map_err(|e| format!("the layout: {e}"))
+    }
+
+    fn look(&mut self, wipe: bool) -> R<Stick> {
+        let p = BootStick::find(&self.sys)
+            .and_then(|s| s.look(&self.sys, wipe))
+            .map_err(|r| r.why)?;
+        let s = Stick {
+            says: p.says(),
+            backups: p.has_backups(),
+            new_free: (!p.has_backups()).then(|| p.new_free()),
+            image: p.image_id().to_string(),
+        };
+        self.plan = Some(p);
+        Ok(s)
+    }
+
+    fn look_at_backups(&mut self) -> R<Free> {
+        let p = self.plan.as_ref().ok_or("no stick")?;
+        match p.look_at_backups(&self.sys) {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => {
+                let _ = p.look_ends(&self.sys);
+                Err("how much room the stick has can't be told".into())
+            }
+            Err(e) => Err(e.why),
+        }
+    }
+
+    fn look_ends(&mut self) -> R<()> {
+        let p = self.plan.as_ref().ok_or("no stick")?;
+        p.look_ends(&self.sys).map_err(|e| e.why)
+    }
+
+    fn carry_out(&mut self) -> R<()> {
+        let p = self.plan.take().ok_or("no stick")?;
+        let mut said = Vec::new();
+        let r = p.carry_out(&self.sys, &mut |l| {
+            println!("{l}");
+            said.push(l.to_string());
+        });
+        for l in said {
+            self.log(&l);
+        }
+        self.store = Some(r.map_err(|e| e.why)?);
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> R<()> {
+        let s = self.store.as_ref().ok_or("the stick isn't open")?;
+        s.reopen(&self.sys).map_err(|e| e.why)
+    }
+
+    fn free(&mut self) -> Option<Free> {
+        self.store.as_ref()?.free(&self.sys)
+    }
+
+    fn close_stick(&mut self) -> R<()> {
+        match self.store.take() {
+            Some(s) => s.close(&self.sys).map_err(|e| e.why),
+            None => Ok(()),
+        }
+    }
+
+    fn top(&self) -> PathBuf {
+        PathBuf::from(slice4::AT)
+    }
+
+    fn speed(&mut self) -> R<u64> {
+        const N: u64 = 64;
+        let p = self.top().join(".bko-speed-test");
+        let r = (|| {
+            let _ = std::fs::remove_file(&p);
+            let mut block = vec![0u8; 1 << 20];
+            std::fs::File::open("/dev/random")?.read_exact(&mut block)?;
+            let mut f = private(&p)?;
+            let start = Instant::now();
+            for _ in 0..N {
+                if sys::stop_taken() {
+                    break;
+                }
+                f.write_all(&block)?;
+                f.sync_data()?;
+            }
+            let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok::<u64, std::io::Error>((N << 20) * 1000 / ms.max(1))
+        })();
+        let _ = std::fs::remove_file(&p);
+        r.map_err(|e| format!("the stick can't be written to: {e}"))
+    }
+
+    fn keep_password(&mut self, p: &str) -> R<()> {
+        let at = Self::work("password");
+        let _ = std::fs::remove_file(&at);
+        private(&at)
+            .and_then(|mut f| f.write_all(p.as_bytes()))
+            .map_err(|e| format!("the password can't be kept in memory: {e}"))
+    }
+
+    fn password_of(&mut self, file: &str) -> R<String> {
+        let real = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
+        let table = self.sys.run("mount", &["-p"]).unwrap_or_default();
+        let on = crate::mounts::parse_fstab(&table)
+            .into_iter()
+            .filter(|m| real.starts_with(&m.file))
+            .max_by_key(|m| m.file.len());
+        if on.is_none_or(|m| m.vfstype != "tmpfs") {
+            return Err(format!(
+                "--password-file {file}: it must be in memory (a tmpfs, such as /tmp here), not on a disk"
+            ));
+        }
+        let b = crate::bytes::read_bounded(&real, 4096).map_err(|e| format!("{file}: {e}"))?;
+        let t = String::from_utf8(b).map_err(|_| format!("{file}: not UTF-8"))?;
+        let t = t.strip_suffix('\n').unwrap_or(&t);
+        if t.is_empty() || t.contains('\n') {
+            return Err(format!("--password-file {file}: it must hold one line"));
+        }
+        Ok(t.to_string())
+    }
+
+    fn rustic(&mut self, repo: &Path, args: &[String], show: bool) -> Ran {
+        let mut c = Command::new(RUSTIC);
+        c.args(["-P", &format!("{WORK}/empty.toml"), "--no-cache"])
+            .arg("-r")
+            .arg(repo)
+            .args(["--password-file", &format!("{WORK}/password")]);
+        if !show {
+            c.arg("--no-progress");
+        }
+        c.args(args)
+            .env_clear()
+            .env(
+                "PATH",
+                "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin",
+            )
+            .env("LC_ALL", "C.UTF-8")
+            .env("HOME", WORK)
+            .env("TMPDIR", WORK)
+            .env("RUSTIC_STRICT_EXIT", "true")
+            .process_group(0);
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.log(&format!("$ rustic-bko {}", source::shell_words(&words)));
+        let ran = self.watched(&mut c, show);
+        if ran.code != Some(0) {
+            let why = ran.why();
+            self.log(&format!("  -> {why}"));
+        }
+        ran
+    }
+
+    fn private(&mut self, name: &str, text: &str) -> R<String> {
+        let p = Self::work(name);
+        let _ = std::fs::remove_file(&p);
+        private(&p)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+        Ok(p.to_string_lossy().into_owned())
+    }
+
+    fn read_back(&mut self, repo: &Path, snap: &str, id: &str) -> R<()> {
+        let out = Self::work("readback.json");
+        let _ = std::fs::remove_file(&out);
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut c = Command::new(exe);
+        c.arg("snapshot-layout")
+            .arg(&out)
+            .arg("--repo")
+            .arg(repo)
+            .args(["--password-file", &format!("{WORK}/password")])
+            .args(["--snapshot", snap, "--install-id", id])
+            .args(["--archiver", RUSTIC, "--json"])
+            .process_group(0);
+        let ran = self.watched(&mut c, false);
+        let _ = std::fs::remove_file(&out);
+        match ran.code {
+            Some(0) => Ok(()),
+            _ => Err(format!(
+                "a restore wouldn't find the disk layout in the backup: {}",
+                ran.why()
+            )),
+        }
+    }
+}
+
+impl Real {
+    /// C run to its end, its output kept; SHOW: its progress on the screen.  A
+    /// stop signal goes on to it as SIGINT, and it is waited for: rustic-bko
+    /// then ends without a snapshot, and what is stored stays sound.
+    fn watched(&mut self, c: &mut Command, show: bool) -> Ran {
+        let spawned = c
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                return Ran {
+                    code: None,
+                    out: String::new(),
+                    err: format!("it can't be run: {e}"),
+                };
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (o, e) = (child.stdout.take(), child.stderr.take());
+        let out = std::thread::spawn(move || {
+            lines(o, |l| match archive::far(l) {
+                Some(f) => tx.send(f).is_err(),
+                None => true,
+            })
+        });
+        let err = std::thread::spawn(move || lines(e, |_| true));
+        let tty = std::io::stdout().is_terminal();
+        let (mut told, mut last, mut shown) = (false, None::<Instant>, false);
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s.code(),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            if sys::stop_taken() && !told {
+                told = true;
+                self.say("Stopping...");
+                sys::send_signal(i32::try_from(child.id()).unwrap_or(0), 2);
+            }
+            if let Some(f) = rx.try_iter().last().filter(|_| show && !told) {
+                let every = Duration::from_secs(if tty { 4 } else { 60 });
+                if last.is_none_or(|t| t.elapsed() >= every) {
+                    last = Some(Instant::now());
+                    if tty {
+                        print!("\r{:<74}", f.says());
+                        let _ = std::io::stdout().flush();
+                        shown = true;
+                    } else {
+                        println!("{}", f.says());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if shown {
+            println!();
+        }
+        Ran {
+            code,
+            out: out.join().unwrap_or_default(),
+            err: err.join().unwrap_or_default(),
+        }
+    }
+}
+
+/// What F gives, the lines that KEEP takes, at most `MOST` bytes of them.
+fn lines(f: Option<impl Read>, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    let Some(f) = f else { return out };
+    let mut f = std::io::BufReader::new(f);
+    let mut b = Vec::new();
+    loop {
+        b.clear();
+        match f.read_until(b'\n', &mut b) {
+            Ok(0) | Err(_) => return out,
+            Ok(_) => {
+                let l = String::from_utf8_lossy(&b);
+                if keep(l.trim_end()) && out.len() + l.len() <= MOST {
+                    out.push_str(&l);
+                }
+            }
+        }
+    }
+}

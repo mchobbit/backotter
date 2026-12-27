@@ -29,6 +29,11 @@ Haiku; Redox and Sculpt OS from Linux):
   file OUT for `load`: the `bko-holt dump` its system.json carries as
   `layout`, parsed from the bytes whose `.sha256` it checked and printed as
   dump prints it (`src/stick.rs`; holt-json.md, "bko-holt-stick-copy").
+- `bko-holt stick-backup` (on FreeBSD's rescue stick: `bko-stick-backup`)
+  backs a FreeBSD, GhostBSD or HardenedBSD PC up to partition 4 of the stick
+  it was started from, and reads it all back. It writes nothing to the PC's
+  own disks, and nothing to the stick before you type YES
+  (`docs/design/freebsd-stick-backup.md`, section 7).
 - `bko-holt --version --json` lists the dump schemas `load` reads
   (`dump_schemas`), which an image build copies into the stick's marker.
   `stick::schema_warnings` is the backup tool's write-time check against

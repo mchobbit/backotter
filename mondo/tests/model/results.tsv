@@ -54,6 +54,7 @@ tier	guest	expect	result	right	wrong	gaps	uncalibrated
 1	tumbleweed	os_unsupported	os_unsupported	-	-	-	-
 1	leap16	os_unsupported	os_unsupported	-	-	-	-
 1	mageia10	os_unsupported	os_unsupported	-	-	-	-
+1	mageia10-luks	os_unsupported	os_unsupported	-	-	-	-
 1	pclinuxos	os_unsupported	os_unsupported	-	-	-	-
 1	pclinuxos-bios	os_unsupported	os_unsupported	-	-	-	-
 1	endeavouros-grub	os_unsupported	os_unsupported	-	-	-	-

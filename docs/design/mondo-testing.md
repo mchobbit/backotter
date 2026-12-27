@@ -985,14 +985,15 @@ with the model too, and brought nothing that it hadn't.
 
 **Tier 1: what came out** (2026-12-23, and since stage 3; `mondo/tests/model/results.tsv`, which
 `BKO_MONDO_WRITE=1 cargo test --lib layout::model` writes and the plain test
-checks).  85 rows of the matrix have a dump (`ultramarine45`'s since 2026-12-26).  Each gives what its row says, once
+checks).  86 rows of the matrix have a dump (`ultramarine45`'s and `mageia10-luks`'s since
+2026-12-26).  Each gives what its row says, once
 five rows were corrected:
 
 | Result | Rows | |
 |---|---|---|
 | made | 18 | `debian12`, `mx25`, `debian13-4kn`, `ubuntu24-uefi`, `ubuntu26-uefi`, Mint and Zorin on ext4, `neon24`, `elementary8`, `devuan6`, `kali`, `rocky10`, `rocky10-lvm`; since stage 3 `debian13`, `mint22`, `zorin18`, `fedora44`, `fedora44-uefi`.  No value differs from the dump in silence, with Mondo's log or without |
 | refused for their disks | 13 | `luks` 6, `zfs` 4, `md` 3 |
-| refused by name | 54 | `os_unsupported` |
+| refused by name | 55 | `os_unsupported` |
 
 All 18 are of kinds that are calibrated, since 2026-12-24 `mx25`'s ext2 and `zorin18`'s
 NILFS2 too.  Of the systems that `layout` doesn't take, AnduinOS 2, openSUSE Leap 16 and

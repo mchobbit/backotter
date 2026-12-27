@@ -2136,30 +2136,43 @@
   {
    "id": "bs-parrot",
    "os": "Parrot OS 7.5 home",
-   "stack": "Calamares replay, LUKS1 btrfs, GRUB cryptodisk; family A",
+   "stack": "Calamares replay: 300M ESP at /boot/efi, LUKS1 btrfs (@ and @home) with /boot inside, no swap, GRUB cryptodisk, initramfs-tools with a key file in the image; family A",
    "kind": "bootstrap",
    "bootstrap": {
     "script": "parrot-bootstrap.sh",
-    "args": [],
-    "inputs": [],
-    "ok": "",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:Parrot-home-7.5_amd64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "Parrot-home-7.5_amd64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/parrot7"
+      ]
+     }
+    ],
+    "ok": "BKO-PARROT-INSTALL-OK",
     "limit_min": 90
    },
    "origin_serial": null,
-   "lane": "x13",
+   "lane": "a100",
    "attended": true,
    "unlock": "attended",
-   "extra_checks": [],
-   "est_min": 0,
-   "notes": "",
-   "mode": "cycle",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 34,
+   "notes": "Passed by hand on the A100 (S7XMNF0Y787118) on 2026-12-27: run parrot-7.5-20261227-165640 on the REST server (334,790 files compared, 0 unexpected); parrot.md, \"Real run\". Not run through bs1-all yet; luks-uuid wasn't run by hand. On a100, not g3: there LightDM's greeter hangs from the second boot on, restored or not (HDMI, no monitor detected), and verify doesn't notice (bs1-manifest's Parrot rule expects the greeter's directory gone): look at the login screen. Never on x13. The ISO is on Cinqcent only. The bootstrap downloads openssh-server: the stick needs its wired network. Typed at every boot (GRUB), the install's first boot included. No B. est., from that run: install 6 + 10 + R 9+9 (backup 3, restore 5, verify 1); the ISO's copy to the drive and typing waits not counted.",
+   "mode": "steps",
    "halves": [
     "I",
-    "R",
-    "B"
+    "R"
    ],
-   "first_boot_typed": false,
-   "waiting": "PASS by hand on the A100, 2026-12-27 (parrot-7.5-20261227-165640, 334,790 files compared, 0 unexpected; docs/design/parrot.md \"Real run\"); on g3 the same day the greeter hung, restored or not; the row isn't filled in yet (script args, inputs, ok marker, est.)"
+   "first_boot_typed": true,
+   "prompts": 1
   },
   {
    "id": "bs-q4os",

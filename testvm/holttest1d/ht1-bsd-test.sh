@@ -1375,7 +1375,7 @@ touch "$T"/vms/midnightbsd41-zfs/{midnightbsd41.qcow2,id_ed25519} "$T/vms/nokey/
 chk "HT_GUEST_DIR: unset, the guest is in vms, with no note" eval '[[ $(gd freebsd15 "") == "/w/vms/freebsd15 /w/vms/freebsd15/id_ed25519" ]]'
 chk "HT_GUEST_DIR: a folder named after the guest, its image under another name, a slash at the end" \
     eval '[[ $(gd midnightbsd41-zfs "$T/vms/midnightbsd41-zfs/" | tail -n 1) == "$T/vms/midnightbsd41-zfs $T/vms/midnightbsd41-zfs/id_ed25519" ]]'
-chk "  and the report's note says so" eval 'gd midnightbsd41-zfs "$T/vms/midnightbsd41-zfs" | grep -qxF "note: set for debugging or tests: HT_GUEST_DIR=$T/vms/midnightbsd41-zfs"'
+chk "  and the report's note says so" eval 'grep -qxF "note: set for debugging or tests: HT_GUEST_DIR=$T/vms/midnightbsd41-zfs" <<<"$(gd midnightbsd41-zfs "$T/vms/midnightbsd41-zfs")"'
 gdno() { local o; o=$(gd "$@") && return 1; [[ $o == "ht1-bsd: HT_GUEST_DIR=$2: an absolute path"* ]]; }
 chk "HT_GUEST_DIR: another guest's folder is refused" gdno midnightbsd41 "$T/vms/midnightbsd41-zfs"
 chk "HT_GUEST_DIR: a folder with no key, or no image, is refused" eval 'gdno nokey "$T/vms/nokey" && gdno noimg "$T/vms/noimg"'

@@ -113,7 +113,7 @@ pub fn stack(all: &[BlockDev], disk: &str) -> Vec<String> {
     out
 }
 
-fn describe(b: &BlockDev) -> String {
+pub(super) fn describe(b: &BlockDev) -> String {
     match &b.dm_name {
         Some(n) => format!("{} ({n})", b.name),
         None => b.name.clone(),

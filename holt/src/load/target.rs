@@ -1905,16 +1905,50 @@ fn in_stack(system: &System, stack: &[String], x: &str) -> bool {
     })
 }
 
+/// Whether the mount point T is --target or under it.
+fn under_target(opts: &Options, t: &str) -> bool {
+    t == opts.target || t.starts_with(&format!("{}/", opts.target.trim_end_matches('/')))
+}
+
+/// What has DISK, or anything stacked on it, in use that close doesn't take
+/// off: a mount neither under --target nor at one of RUN_MOUNTS
+/// (`commands::run_mounts`), or swap.
+fn other_uses(
+    sys: &Sys,
+    system: &System,
+    opts: &Options,
+    run_mounts: &[String],
+    disk: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in super::release::stack(&system.devs, disk) {
+        let Some(b) = system.devs.iter().find(|b| b.name == name) else {
+            continue;
+        };
+        let what = super::release::describe(b);
+        let is_b = |x: &str| x == b.name || b.dm_name.as_deref() == Some(x);
+        for m in &system.mounts {
+            if (m.devno == b.devno || is_b(&resolve_name(sys, &m.source)))
+                && !under_target(opts, &m.target)
+                && !run_mounts.contains(&m.target)
+            {
+                out.push(format!("{what} is mounted at {}", m.target));
+            }
+        }
+        if system.swaps.iter().any(|x| is_b(x)) {
+            out.push(format!("{what} is in use as swap"));
+        }
+    }
+    out
+}
+
 /// Whether what busies DISK is load's own, from an earlier stage of this
 /// layout: anything stacked on it mounted under --target (the mount
 /// stage's), or one of the layout's pools imported there (assemble's).
 /// Neither let go of nor refused (layload.md, "Safety", rule 4).
 fn loads_own(sys: &Sys, system: &System, opts: &Options, pools: &[String], disk: &str) -> bool {
-    let under = |t: &str| {
-        t == opts.target || t.starts_with(&format!("{}/", opts.target.trim_end_matches('/')))
-    };
     let stack = super::release::stack(&system.devs, disk);
-    mounted_where(sys, system, disk, &under).is_some()
+    mounted_where(sys, system, disk, &|t| under_target(opts, t)).is_some()
         || system.pools.iter().any(|p| {
             p.is_ours(pools, &opts.target)
                 && p.devices.iter().any(|d| in_stack(system, &stack, d))
@@ -1965,7 +1999,26 @@ fn release_holders(layout: &Layout, opts: &Options, system: &System, sys: &Sys, 
                 .unwrap_or_default();
             // What a killed run left mounted in RUN_DIR is load's own too.
             let left = mounted_where(sys, system, &name, &|t| run_mounts.iter().any(|r| r == t));
-            if left.is_some() || loads_own(sys, system, opts, &pools, &name) {
+            // In use elsewhere too, close alone wouldn't free the disk.
+            let others = match left {
+                Some(_) => other_uses(sys, system, opts, &run_mounts, &name),
+                None => Vec::new(),
+            };
+            if !others.is_empty() {
+                m.problems.push(
+                    Problem::new(
+                        ProblemCode::InUse,
+                        format!(
+                            "{src} -> {}: the target is in use ({}); refused even with --erase",
+                            t.path(),
+                            others.join("; ")
+                        ),
+                    )
+                    .with("disk", &src)
+                    .with("target", &name)
+                    .with("uses", others),
+                );
+            } else if left.is_some() || loads_own(sys, system, opts, &pools, &name) {
                 let at = left.map_or_else(
                     || format!("mounted under {}, or a pool of the layout's imported there", opts.target),
                     |at| format!("mounted at {at}, where a run that didn't end left it"),
@@ -7340,6 +7393,26 @@ mod tests {
         for at in [&[other.as_str()][..], &[&top, "/mnt/old"]] {
             assert_eq!(look(&l, at, &wipe).1, Some(RefusalCode::InUse), "{at:?}");
         }
+        // The plan says so too, and names what close wouldn't take off.
+        let (m, _) = look(&l, &[&top, "/mnt/old", "/mnt/bko-target"], &wipe);
+        assert_eq!(codes(&m), [ProblemCode::InUse], "{:?}", m.problems);
+        let text = m.problems.join("\n");
+        assert!(text.contains("the target is in use (vdb3 is mounted at /mnt/old); refused"), "{text}");
+        t.file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n/dev/vdb3 partition 1 0 -2\n");
+        assert_eq!(codes(&look(&l, &[&top], &wipe).0), [ProblemCode::InUse]);
+        t.file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        // With --reformat, a btrfs that is made another type of still counts,
+        // by the UUID the dump has; no other file system does.
+        let edited = |mount: &str, to: &str| {
+            super::super::reformat::edited(&l, &[(mount.to_string(), to.to_string())]).unwrap()
+        };
+        let (ext4, boot) = (edited("/", "ext4"), edited("/boot", "xfs"));
+        assert!(ext4.arr(&["storage", "btrfs"]).is_empty());
+        assert_eq!(super::super::commands::run_mounts(&ext4), [top.clone(), keys.clone()]);
+        assert_eq!(super::super::commands::run_mounts(&boot), [top.clone(), keys.clone()]);
+        let (m, refused) = look(&ext4, &[&top], &wipe);
+        assert_eq!((codes(&m), refused), (vec![ProblemCode::OursBusy], None), "{:?}", m.problems);
+        assert_eq!(codes(&look(&ext4, &[&other], &wipe).0), [ProblemCode::InUse]);
         assert_eq!(codes(&look(&l, &[&other], &wipe).0), [ProblemCode::InUse]);
         // Nobody's: a table and nothing of the layout's.
         let mut table = own_table();

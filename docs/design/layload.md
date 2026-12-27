@@ -175,7 +175,12 @@ and would then write into `/run`.  A second load run by hand at the same time
 isn't noticed between two of its commands.  `close` does the same before its
 own commands, and takes off `format`'s keystore too: what is under them can't
 be closed while they are mounted, and Start again's `partition` can't wipe it
-(audit r2rerun-3).  While one is mounted close's row is "not done" ("still
+(audit r2rerun-3).  This layout's top levels are those of every btrfs in the
+dump, one that `--reformat` now makes another type of too: Start again may
+follow another choice than the run that was killed.  Where the disk is also in
+use elsewhere (mounted outside `--target`, or swap), `partition` says `in_use`
+and names that use, not `ours_busy`: close alone wouldn't free it.
+While one is mounted close's row is "not done" ("still
 open") and status's `open.mounted` names it, as on plain partitions it may be
 all that is open, and bko-rescue runs close only where something is.
 Nor do the file systems on the disks say that `format` ran: `partition`

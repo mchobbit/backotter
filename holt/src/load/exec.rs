@@ -9624,7 +9624,16 @@ mod tests {
             s
         };
         let top = format!("{RUN_DIR}/btrfs/");
-        for how in ["ended", "failed", "killed"] {
+        // Start again with another choice for / (--reformat): the btrfs is
+        // gone from that run's layout, what was left mounted isn't.
+        let as_ext4 = [("/".to_string(), "ext4".to_string())];
+        let ext4 = super::super::reformat::edited(&l, &as_ext4).unwrap();
+        assert!(ext4.arr(&["storage", "btrfs"]).is_empty());
+        let same: (&Layout, &[&str]) = (&l, &[]);
+        let other: (&Layout, &[&str]) = (&ext4, &["--reformat", "/=ext4"]);
+        for (how, (again, choice)) in
+            [("ended", same), ("failed", same), ("killed", same), ("killed", other)]
+        {
             let (t, _) = blank_rescue("load-exec-btrfs-top", 33_554_432);
             let s = umounting(&t, &format!("{top}bc000000-0000-4000-8000-000000000004"));
             let mounted = || s.read(MOUNTS).unwrap().contains(&top);
@@ -9662,13 +9671,14 @@ mod tests {
                 }
                 Ok(Vec::new())
             };
-            let run_it = |a: &[&str], stages: &[Stage]| {
-                let a = [&["--map", "vda=vdb", "--commit"], a].concat();
-                run_with(&l, &opts_of(&a), &s, stages, &step)
-            };
             let format = || {
                 let stages = [Stage::Partition, Stage::Assemble, Stage::Format];
-                run_it(&["--through", "format"], &stages)
+                let a = ["--map", "vda=vdb", "--through", "format", "--commit"];
+                run_with(&l, &opts_of(&a), &s, &stages, &step)
+            };
+            let run_it = |a: &[&str], stages: &[Stage]| {
+                let a = [&["--map", "vda=vdb", "--commit"], choice, a].concat();
+                run_with(again, &opts_of(&a), &s, stages, &step)
             };
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(format));
             match (how, ran) {
@@ -9683,8 +9693,8 @@ mod tests {
             assert_eq!(mounted(), how == "killed", "{how}");
             stop.set("");
             let status = || {
-                let a = ["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"];
-                let (code, doc, err) = status::json_run(&l, &opts_of(&a), &s);
+                let a = [&["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"], choice].concat();
+                let (code, doc, err) = status::json_run(again, &opts_of(&a), &s);
                 assert_eq!(code, EXIT_OK, "{how}: {doc}{err}");
                 crate::json::parse(&doc).unwrap()
             };
@@ -9729,6 +9739,77 @@ mod tests {
             assert_eq!(code, EXIT_OK, "format {how}; Start again: {out}{err}");
             assert!(!mounted(), "{how}: the top level is still mounted");
         }
+    }
+
+    /// The same with the btrfs in a LUKS container (`ultramarine45`): the top
+    /// level comes off before the container is closed, which it holds open.
+    /// Mounted elsewhere too, the disk is in use, as close alone wouldn't free
+    /// it.
+    #[test]
+    fn start_again_takes_a_top_off_before_it_closes_the_container_under_it() {
+        let l = corpus_layout("ultramarine45");
+        let top = super::super::commands::btrfs_top("bc000000-0000-4000-8000-000000000008");
+        let (t, _) = blank_rescue("load-exec-luks-top", 67_108_864);
+        let s = umounting(&t, &top);
+        t.file("/dev/vdb", written_gpt(&l, "vda"));
+        let vda = l.disk("vda").unwrap();
+        for p in &vda.parts {
+            let n = p.number;
+            t.partition("vdb", &format!("vdb{n}"), &format!("253:{}", 16 + n), n, p.start_lba, p.sectors, &[]);
+        }
+        let ready = super::super::target::prepare(&l, &opts_of(&["--map", "vda=vdb"]), &s);
+        let m = ready.mapping;
+        // The partition stage's record that load wrote this table.
+        let wrote = super::super::target::table_record_text(&l, vda, ready.system.disk("vdb").unwrap(), &s);
+        t.file(&super::super::target::table_record("vdb"), wrote);
+        let built = super::super::commands::build(&l, &opts_of(&["--map", "vda=vdb"]), &m);
+        let node = built.made.iter().map(|(_, n)| n).find(|n| n.starts_with("/dev/mapper/")).unwrap().clone();
+        let name = node.rsplit('/').next().unwrap();
+        let crypt = vda.parts.iter().find(|p| {
+            l.content(&p.name).and_then(|c| c.get_str("type")) == Some("crypto_LUKS")
+        });
+        let holder = format!("/sys/block/vdb/vdb{}/holders/dm-0", crypt.unwrap().number);
+        t.disk("dm-0", "252:0", &vec![0u8; 65536], 512)
+            .file("/sys/block/dm-0/dm/name", format!("{name}\n"))
+            .file("/sys/block/dm-0/dm/uuid", format!("CRYPT-LUKS2-{}-{name}\n", "0".repeat(32)))
+            .file(&holder, "")
+            .file(&format!("/sys/block/dm-0/slaves/vdb{}", crypt.unwrap().number), "")
+            .file(&node, "");
+        let mark = status::restore_mark_text(&l, &m);
+        t.file(&status::unfinished_marker(Stage::Format), mark);
+        let line = |at: &str| format!("40 35 0:45 / {at} rw - btrfs {node} rw,subvolid=5\n");
+        let ran = RefCell::new(Vec::new());
+        let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            let all = c.argv.join(" ");
+            if all.contains("cryptsetup close") {
+                assert!(!s.read(MOUNTS).unwrap().contains(&top), "{all}");
+                for p in [&node, &holder] {
+                    std::fs::remove_file(t.p(p)).unwrap();
+                }
+                std::fs::remove_dir_all(t.p("/sys/block/dm-0")).unwrap();
+            }
+            ran.borrow_mut().push(all);
+            Ok(Vec::new())
+        };
+        let run_it = |stage: Stage| {
+            let a = ["--map", "vda=vdb", "--erase", "/dev/vdb", "--only", stage.name(), "--commit"];
+            run_with(&l, &opts_of(&a), &s, &[stage], &step)
+        };
+        for (mounts, says) in [
+            (line(&top) + &line("/mnt/old"), format!("the target is in use (dm-0 ({name}) is mounted at /mnt/old); refused")),
+            (line(&top), "`--only close` first lets go of it".to_string()),
+        ] {
+            t.file(MOUNTS, mounts);
+            let (code, out, err) = run_it(Stage::Partition);
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+            assert!(err.contains(&says), "{says}: {err}");
+        }
+        let (code, out, err) = run_it(Stage::Close);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(ran.borrow().iter().any(|c| c.contains("cryptsetup close")), "{ran:?}");
+        assert_eq!(s.read(MOUNTS).as_deref().map(str::trim), Some(""));
+        let (code, out, err) = run_it(Stage::Partition);
+        assert!(code != EXIT_PLAN_PROBLEMS && !err.contains("in use"), "{out}{err}");
     }
 
     /// Assemble run again takes down what an earlier attempt of it opened, the

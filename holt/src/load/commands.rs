@@ -957,10 +957,15 @@ pub(crate) const KEYSTORE: &str = "keystore";
 
 /// Load's own mount points for LAYOUT outside --target, which a run that was
 /// killed may have left mounted: its btrfs top levels (the format, restore
-/// and boot stages'), and format's keystore.
+/// and boot stages'), and format's keystore.  Those of a btrfs that --reformat
+/// makes another type of too: the run that was killed may have been one
+/// without it, and LAYOUT has that btrfs in `load_reformat.was` alone.
 pub(crate) fn run_mounts(layout: &Layout) -> Vec<String> {
     let btrfs = layout.arr(&["storage", "btrfs"]).iter();
-    let uuids = btrfs.filter_map(|f| f.get("uuid").and_then(Value::as_str));
+    let was = layout.v.at(&["load_reformat", "was"]).and_then(Value::as_object);
+    let was = was.into_iter().flatten().map(|(_, content)| content);
+    let was = was.filter(|c| c.get_str("type") == Some("btrfs"));
+    let uuids = btrfs.chain(was).filter_map(|f| f.get("uuid").and_then(Value::as_str));
     let mut all: Vec<String> = uuids.map(btrfs_top).collect();
     all.push(format!("{RUN_DIR}/{KEYSTORE}"));
     all

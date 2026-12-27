@@ -6,6 +6,8 @@
 #   recipe.sh backup NAME OPTION... run mondoarchive, ISOs into $WORK/iso;
 #                                   WITHOUT names wrappers to leave out, for a control run
 #
+# MONDO=3.3, for both: the snapshot of 2026-03-07 instead, as src33.sh makes it.
+#
 # Runs as root in the guest, with the fixed set of files (SUMS) in the
 # directory of this script, and refuses to on a real machine.  Everything but the installed
 # programs lies in $WORK, a disk of its own that the backup leaves out.
@@ -19,6 +21,13 @@ c64ca14109df547e25702c9f3a9ca877881cd4bf38dcbe90fbd09c8d294f42b9  afio_2.5.2.ori
 1b18662ebae6c3509020953d4464e654c7ded4752774de987d8dc307dc43f776  star-1.6.tar.bz2
 17aefff10109272f284b0629b086db3b54b1dffa5db527c032c50c12a9fa2227  syslinux-6.04-files.tar.gz
 3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6  busybox-static-amd64'
+
+MONDO=${MONDO:-3.2.2} TAR=mondo-3.2.2-mindi-3.0.2.tar.gz SRC=$WORK/build/m322
+if [ "$MONDO" = 3.3 ]; then
+    TAR=mondo-3.3-20260307.tar.gz SRC=$WORK/build/m33
+    SUMS="bb5d3d896f7436cc333dc17e51ae84c17ec84e5ae84ac6da3c2ed7fc03f50b4e  $TAR
+$(tail -n +2 <<< "$SUMS")"
+fi
 
 die() { echo "recipe: $*" >&2; exit 1; }
 # Whether this is a virtual machine.  Without systemd: the CPU says so on x86,
@@ -60,13 +69,21 @@ do_packages() {
         pacman -S --needed --noconfirm \
             gcc make libnewt perl gawk parted file attr acl bc which diffutils \
             psmisc cpio binutils bzip2 dosfstools kbd pciutils libisoburn
+    elif command -v zypper; then
+        # 102, 103: all is installed, and a restart is advised.
+        zypper --non-interactive install --no-recommends \
+            gcc make glibc-devel newt-devel perl gawk parted util-linux file attr acl bc which tar gzip xz diffutils \
+            psmisc cpio binutils bzip2 dosfstools kbd pciutils xorriso
+        case $? in 0 | 102 | 103) ;; *) return 1 ;; esac
+        # Leap 15 has /sbin beside /usr/sbin, and not everything in both.
+        [ -e /sbin/fdisk ] || ln -s /usr/sbin/fdisk /sbin/fdisk
     else
         echo "no package manager this recipe knows"; return 1
     fi
 }
 
 do_mindi() {
-    cd "$WORK/build/m322/mindi" || return 1
+    cd "$SRC/mindi" || return 1
     : > mindi.8      # not in the source: made from a manual that isn't there
     PREFIX=/usr CONFDIR=/etc LIBDIR=/usr/lib CACHEDIR=/var/cache/mindi MANDIR=/usr/share/man SBINDIR=/usr/sbin \
         bash install.sh || return 1
@@ -92,11 +109,13 @@ do_mindi() {
 }
 
 do_mondo() {
-    cd "$WORK/build/m322/mondo" || return 1
+    cd "$SRC/mondo" || return 1
     # One time for all, or make wants the autotools of 2015.
     find . -exec touch -r configure {} +
     chmod +x configure install-sh config.guess config.sub missing depcomp compile
-    CFLAGS="-O2 -g -fcommon -std=gnu99" ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var &&
+    # 3.3 frees what a pointer had before it was set: that has to be nothing (gcc 12).
+    local new=""; [ "$MONDO" != 3.3 ] || new=" -ftrivial-auto-var-init=zero"
+    CFLAGS="-O2 -g -fcommon -std=gnu99$new" ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var &&
         make -j4 && make install && mondoarchive -v
 }
 
@@ -159,7 +178,7 @@ install)
     (cd "$HERE" && echo "$SUMS" | sha256sum -c --quiet) || die "the files aren't the fixed set"
     mkdir -p "$WORK/log" "$WORK/build"
     step packages do_packages     # first: a minimal system has no tar or bzip2
-    for t in mondo-3.2.2-mindi-3.0.2.tar.gz afio_2.5.2.orig.tar.gz ${2:+star-1.6.tar.bz2}; do
+    for t in "$TAR" afio_2.5.2.orig.tar.gz ${2:+star-1.6.tar.bz2}; do
         tar -xf "$HERE/$t" -C "$WORK/build" --no-same-owner || die "$t"
     done
     step mindi do_mindi
@@ -175,6 +194,8 @@ backup)
     mkdir -p "$WORK/iso" "$WORK/scratch" "$WORK/tmp"
     for w in ${WITHOUT:-}; do rm "$BIN/$w" || die "no wrapper $w"; done
     export PATH=$BIN:$PATH TERM=linux
+    # 3.3 doesn't keep the kernel's name that it finds, and Mindi then stops.
+    [ "$MONDO" != 3.3 ] || set -- -k "/boot/vmlinuz-$(uname -r)" "$@"
     cd / && s=$SECONDS
     # -O back up, -i to ISO files, -N no network file systems, -z with xattrs
     # and ACLs, -K 5 a talkative log.

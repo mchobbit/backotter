@@ -488,6 +488,8 @@ Restoring Mondo backups is separate and needs none of the steps above:
    and results in mondo-layout.md).  Three real backups restored onto blank
    disks with it, and all three booted.
 4. `bko-store scan` and bko-rescue's screens.
+   `bko-mondo`, `bzip2` and `lzop` go into the Linux rescue image (2026-12-27; built into the
+   next full build of it; mondo-unpack.md, "In the rescue image").
 5. btrfs (built, and restored in VMs), encrypted disks, then md RAID, in the stages of
    mondo-testing.md.
 

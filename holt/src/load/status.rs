@@ -1472,7 +1472,9 @@ pub(crate) fn read_as<'a>(
         .filter(|(_, n)| !crate::other::softraid::is_volume_node(n) && is_here(n))
         .cloned()
         .collect();
+    // (What a killed run left mounted in RUN_DIR too, which close takes off.)
     let open = unmounted_all.len() < built.mount_points.len()
+        || !left_in_run(layout, &system).is_empty()
         || !containers.is_empty()
         || built.pools.iter().any(|p| imported.contains(p));
     // Probe whole-disk (`table: null`) and non-UUID leaves alongside
@@ -1697,6 +1699,15 @@ fn known_as_made(
     }
     problems.retain(|p| !p.contains(target::UNTOLD));
     untold
+}
+
+/// Load's own mount points for LAYOUT outside --target
+/// (`commands::run_mounts`) with something mounted: a run that was killed
+/// left it there.
+fn left_in_run(layout: &Layout, system: &target::System) -> Vec<String> {
+    let mut all = commands::run_mounts(layout);
+    all.retain(|at| system.mounts.iter().any(|m| m.target == *at));
+    all
 }
 
 /// Whether this session's marks say its restore of LAYOUT onto these
@@ -2351,12 +2362,16 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .map(String::as_str)
         .collect();
     let mounted_now: Vec<&str> = r.system.mounts.iter().map(|m| m.target.as_str()).collect();
+    // (What a killed run left mounted in RUN_DIR too: it may be all that is
+    // open, and bko-rescue's Start again runs close only where something is.)
+    let left = left_in_run(layout, &r.system);
     let mounted: Vec<&str> = r
         .built
         .mount_points
         .iter()
         .map(String::as_str)
         .filter(|p| mounted_now.contains(p))
+        .chain(left.iter().map(String::as_str))
         .collect();
     let open = Obj::new()
         .set("containers", containers)

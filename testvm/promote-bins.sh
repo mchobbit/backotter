@@ -40,6 +40,16 @@
 # PLATFORM/bko-rescue is promoted nowhere: an unsealed set would pass the
 # sha256 checks and be refused by the next image round.
 #
+# holt-bin's linux/ and linux-arm64/ hold bko-mondo beside bko-holt, of the
+# same commit (stick/img-refresh-holt.sh; the Linux image carries both).  A
+# source whose bko-mondo has no line in SHA256SUMS, or whose record of the two,
+# holt-mondo, isn't of that folder's COMMIT, bko-holt and bko-mondo, is
+# promoted nowhere.  A folder with no bko-mondo (from before it, or
+# linux-arm64/ not refreshed since): it goes, the folder and the image that
+# can't be built from it are named, and a target's bko-mondo in that folder is
+# removed (--delete or not), so that none is left beside another commit's
+# bko-holt.
+#
 # backup-bin is bko-backup's bundle (stick/img-refresh-backup.sh writes it,
 # linux-amd64/ and linux-arm64/, each bko-backup, bko-holt and rustic-bko,
 # and one SHA256SUMS at its top; docs/design/bko-backup.md, BB13).  No image
@@ -73,7 +83,9 @@
 # cmp-bin is not the images' and goes as ever.  The source's files go as they are, BUILD-INFO and
 # SHA256SUMS included, so every host ends with the same SHA256SUMS.  Files a
 # host has that the source doesn't stay, and are counted, unless --delete
-# removes them.  --dry-run reads only: per host and set, what would be copied
+# removes them.  The bko-bin that a host had is kept there as
+# bko-bin.prev-YYYYMMDD, the first one of a day (stick/bko-bin-install.sh does
+# the same on the source).  --dry-run reads only: per host and set, what would be copied
 # and what is extra.  BKO_WORK_REMOTE names the hosts' directory instead
 # (relative to the login's home; default backotter-work).
 #
@@ -209,6 +221,25 @@ sealed() {  # SET: 4 when it has no PLATFORM/bko-rescue; else 0 when its SHA256S
     done
     return $bad
 }
+paired() {  # SET: 4 when a linux*/bko-holt of it has no bko-mondo (stdout: each such folder); 1 when a bko-mondo isn't sealed with its bko-holt and COMMIT
+    local p f c s n bad=0 none=0
+    for p in linux linux-arm64; do
+        f=$1/$p/bko-mondo
+        if [ ! -f "$f" ]; then [ ! -f "$1/$p/bko-holt" ] || { echo "$p"; none=4; }; continue; fi
+        c=$(head -n 1 "$1/$p/COMMIT" 2>/dev/null)
+        [ -n "$c" ] && [ "$(head -n 1 "$1/$p/holt-mondo" 2>/dev/null)" = "commit $c" ] ||
+            { echo "$1/$p/holt-mondo is missing, or isn't of $1/$p/COMMIT's commit, ${c:-none} (rerun stick/img-refresh-holt.sh)" >&2; bad=1; }
+        for n in bko-holt bko-mondo; do
+            s=$(sha256sum "$1/$p/$n" 2>/dev/null | cut -d' ' -f1)
+            grep -qxF "$s  /usr/local/bin/$n" "$1/$p/holt-mondo" 2>/dev/null ||
+                { echo "$1/$p/$n isn't the one in the record $1/$p/holt-mondo (rerun stick/img-refresh-holt.sh)" >&2; bad=1; }
+        done
+        awk -v s="$s" -v n="$p/bko-mondo" '$1 == s && $2 == n { ok = 1 } END { exit !ok }' "$1/SHA256SUMS" 2>/dev/null ||
+            { echo "$f has no line in $1/SHA256SUMS (rerun stick/img-refresh-holt.sh)" >&2; bad=1; }
+    done
+    [ $bad = 0 ] || return 1
+    return $none
+}
 install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image builds' locks
     local set_=$1 stage=$2 n=4 p
     case $stage in .promote-*) ;; *) echo "bad stage $stage" >&2; return 2 ;; esac
@@ -222,6 +253,19 @@ install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image bui
             n=$((n + 1))
         done
     fi
+    if [ "$set_" = holt-bin ]; then   # (no other commit's bko-mondo beside the new bko-holt)
+        for p in linux linux-arm64; do
+            [ -f "$stage/$p/bko-holt" ] && [ ! -f "$stage/$p/bko-mondo" ] || continue
+            rm -f "$set_/$p/bko-mondo" "$set_/$p/holt-mondo" || return 1
+        done
+    fi
+    # DECISION(bko-bin-prev): keep the set that a promotion replaces, on every host. Alternative: only Chopin has one. User, 2026-12-27.
+    if [ "$set_" = bko-bin ] && [ -d bko-bin ]; then
+        p=bko-bin.prev-$(date +%Y%m%d)
+        # (under another name until it is whole; cp shares the blocks where it can)
+        [ -e "$p" ] || { cp -a bko-bin "$p.part.$$" && mv "$p.part.$$" "$p"; } ||
+            { rm -rf "$p.part.$$"; echo "bko-bin not copied to $p: left as it was" >&2; return 6; }
+    fi
     mkdir -p "$set_/" &&
         rsync -rlp --checksum --delay-updates $([ "$3" = yes ] && echo --delete-after) "$stage/" "$set_/" &&
         rm -rf "$stage"
@@ -230,6 +274,7 @@ case $op in
     sums) sums "$1" ;;
     selfcheck) selfcheck "$1" ;;
     sealed) sealed "$1" ;;
+    paired) paired "$1" ;;
     bundled) backup_set_check "$1" holt-bin bko-bin ;;   # (stick/backup-set.sh, sent before this)
     verify) verify "$1" ;;
     stage) case $1 in .promote-*) rm -rf "$1" && mkdir -p "$1" ;; *) exit 2 ;; esac ;;
@@ -284,6 +329,22 @@ for set in $sets; do
                fi
                continue ;;
             *) log "$set: FAILED: $from:$W/$set isn't sealed (its SHA256SUMS is missing or lacks a bko-rescue; exit $rc): promoted nowhere"
+               failed+=" $set@$from"
+               continue ;;
+        esac
+    fi
+    if [[ $set == holt-bin ]]; then
+        bare=$(remote "$src" paired "$set")
+        case $? in
+            0) ;;
+            4) for p in $bare; do
+                   case $p in
+                       linux) no="no amd64 Linux image can be built from it" ;;
+                       *) no="no arm64 Linux image can be built by hand from it (the amd64 image doesn't use it)" ;;
+                   esac
+                   log "$set: note: $from:$W/$set/$p has no bko-mondo, so $no (stick/img-refresh-holt.sh COMMIT CODE $p puts one there); a target's $p/bko-mondo is removed"
+               done ;;
+            *) log "$set: FAILED: $from:$W/$set's bko-mondo doesn't go with its bko-holt (above): promoted nowhere"
                failed+=" $set@$from"
                continue ;;
         esac

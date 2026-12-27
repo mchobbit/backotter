@@ -2044,7 +2044,7 @@ fn reformat_refuses_either_fit() {
     assert!(!b.problems.iter().any(|p| p.contains("don't go together")), "{:?}", b.problems);
 }
 
-fn built_from(json: &str, extra: &[&str]) -> Built {
+pub(crate) fn built_from(json: &str, extra: &[&str]) -> Built {
     let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
     let mut a = vec!["l.json".to_string()];
     a.extend(extra.iter().map(ToString::to_string));
@@ -8543,6 +8543,8 @@ fn leap16_uefi_grub_through_shim() {
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
+        luks_anew: vec![],
+        key_files_added: BTreeMap::new(),
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         luks_unread: Vec::new(),
@@ -11565,6 +11567,8 @@ fn zfs_create_time_properties() {
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
+        luks_anew: vec![],
+        key_files_added: BTreeMap::new(),
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         luks_unread: Vec::new(),
@@ -12598,6 +12602,8 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
+        luks_anew: vec![],
+        key_files_added: BTreeMap::new(),
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
         luks_unread: Vec::new(),
@@ -20299,6 +20305,210 @@ fn the_dropped_keyslot_note_is_only_where_one_is_dropped() {
         &["--key-file", "data=/root/pass"]
     )));
     assert!(!said(&built_from(&data_luks(&two, None, &["luks"]), &[])));
+}
+
+/// `data_luks`'s header with N keyslots of one cost, held by TOKENS.
+fn data_slots(n: u32, tokens: &str) -> String {
+    let slots: Vec<String> = (0..n)
+        .map(|i| ARGON2_SLOT0.replace(r#""id": "0""#, &format!(r#""id": "{i}""#)))
+        .collect();
+    format!(r#", "keyslots": [{}], "tokens": [{tokens}]"#, slots.join(", "))
+}
+
+/// The same as LUKS1, N keyslots active, MORE further fields.
+fn data_luks1(n: u32, key: Option<&str>, more: &str) -> String {
+    let h = format!(r#", "keyslots_active": {n}, "keyslot_iterations": 1075462{more}"#);
+    data_luks(&h, key, &["luks"]).replace(r#""version": "2""#, r#""version": "1""#)
+}
+
+/// B's `luks_keyslots_lost` notes; each is among the text plan's too.
+fn keyslots_lost(b: &Built) -> Vec<Note> {
+    let n: Vec<Note> = b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksKeyslotsLost).cloned().collect();
+    assert!(n.iter().all(|n| b.notes.contains(&n.text)), "{:?}", b.notes);
+    n
+}
+
+const GIVEN: &[&str] = &["--key-file", "data=/root/pass"];
+
+/// The source's keyslots that don't come back in a container made anew are
+/// counted in a note (the user's decision, 2026-12-27): a second
+/// passphrase's, in LUKS2 and in LUKS1 beside crypttab's key file.
+#[test]
+fn a_second_passphrases_keyslot_that_doesnt_come_back_gets_a_note() {
+    let field = |n: &Note, k: &str| n.fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.compact()).unwrap();
+    let rest = format!(
+        "any other passphrase or key file that opened it on the source won't open it on the restored system until you add it there again (cryptsetup luksAddKey /dev/disk/by-uuid/{DATA_UUID}). A keyslot that doesn't come back may also have held the same passphrase as another: the dump can't tell"
+    );
+    let two = data_luks(&data_slots(2, ""), None, &["luks"]);
+    for (extra, whose) in [(&[][..], "the new passphrase"), (GIVEN, "--key-file's key")] {
+        let b = built_from(&two, extra);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let n = keyslots_lost(&b);
+        assert_eq!(n.len(), 1, "{:?}", b.notes);
+        assert_eq!(
+            n[0].text,
+            format!("data: the source's LUKS header had 2 keyslots a passphrase or key file opens, and only 1 comes back ({whose}): {rest}. A backup whose dump used --keep-luks-header vda2 brings them all back")
+        );
+        assert_eq!((field(&n[0], "dev"), field(&n[0], "keyslots"), field(&n[0], "back")), ("\"vda2\"".into(), "2".into(), "1".into()));
+    }
+    // LUKS1: a passphrase, crypttab's key file and a second passphrase.
+    let key = Some("/etc/keys/data.key");
+    let b = built_from(&data_luks1(3, key, ""), GIVEN);
+    let n = keyslots_lost(&b);
+    assert_eq!(n.len(), 1, "{:?}", b.notes);
+    assert_eq!(
+        n[0].text,
+        format!("data: the source's LUKS header had 3 keyslots a passphrase or key file opens, and at most 2 come back (--key-file's key and the key file /etc/keys/data.key): {rest}")
+    );
+    // GRUB asks for the passphrase, the key file beside it.
+    let b = built_from(&grub_luks_layout(&format!("{ARGON2_SLOT0}, {PBKDF2_SLOT1}, {}", PBKDF2_SLOT1.replace(r#""id": "1""#, r#""id": "2""#)), Some("/etc/keys/root.key"), GRUB_212), &[]);
+    let n = keyslots_lost(&b);
+    assert!(n.len() == 1 && n[0].text.contains("had 3 keyslots") && n[0].text.contains("at most 2 come back (the new passphrase and the key file /etc/keys/root.key)"), "{:?}", b.notes);
+    // A key file on another device: --key-file's key alone comes back.
+    let b = built_from(&data_luks(&data_slots(2, ""), Some("/dev/disk/by-id/usb-key"), &["luks"]), GIVEN);
+    assert!(keyslots_lost(&b)[0].text.contains("only 1 comes back (--key-file's key)"), "{:?}", b.notes);
+}
+
+/// A token's keyslots aren't counted (the plan has them already); deepin's
+/// own token marks its typed passphrase's, which is.
+#[test]
+fn the_lost_keyslots_note_leaves_tokens_keyslots_out() {
+    let had = |n: u32, tokens: &str| {
+        let b = built_from(&data_luks(&data_slots(n, tokens), None, &["luks"]), &[]);
+        keyslots_lost(&b).first().map(|n| n.fields.iter().find(|(f, _)| f == "keyslots").and_then(|(_, v)| v.as_u64()).unwrap())
+    };
+    let tpm = r#"{"id": "0", "type": "systemd-tpm2", "keyslots": ["0"]}"#;
+    let recovery = r#", {"id": "1", "type": "systemd-recovery", "keyslots": ["1"]}"#;
+    assert_eq!(had(3, tpm), Some(2));
+    assert_eq!(had(2, tpm), None);
+    assert_eq!(had(3, &format!("{tpm}{recovery}")), None);
+    assert_eq!(had(2, &format!("{tpm}{recovery}")), None);
+    assert_eq!(had(2, r#"{"id": "0", "type": "usec-full-crypt", "keyslots": ["0"]}"#), Some(2));
+    // cryptsetup's luks2-keyring marks a passphrase's too, but for a keyslot
+    // another token holds as well.
+    let keyring = |i: u32| format!(r#"{{"id": "3", "type": "luks2-keyring", "keyslots": ["{i}"]}}"#);
+    assert_eq!(had(2, &keyring(1)), Some(2));
+    assert_eq!(had(1, &keyring(0)), None);
+    assert_eq!(had(3, &format!("{tpm}, {}", keyring(1))), Some(2));
+    assert_eq!(had(2, &format!("{tpm}, {}", keyring(0))), None);
+    // A recorded key file on such a keyslot: its own note says that it gets
+    // none, and only a further keyslot is counted.
+    for (n, lost) in [(2, false), (3, true)] {
+        for token in [keyring(1), keyring(1).replace("luks2-keyring", "usec-full-crypt")] {
+            let h = format!(r#"{}, "key_files": [{{"key_file": "/etc/other.key", "slot": 1}}]"#, data_slots(n, &token));
+            let b = built_from(&data_luks(&h, None, &["luks"]), &[]);
+            assert!(b.notes.iter().any(|x| x.contains("/etc/other.key opening its key slot 1, which a token holds")), "{:?}", b.notes);
+            assert_eq!(!keyslots_lost(&b).is_empty(), lost, "{n} {token}: {:?}", b.notes);
+        }
+    }
+    // Whose keyslots a token holds isn't known: nothing said.
+    assert_eq!(had(2, r#"{"type": "systemd-tpm2"}"#), None);
+}
+
+/// The note's advice is one that works: no --keep-luks-header where load
+/// refuses the kept header (`kept_header_requirements`), and a PBKDF2
+/// keyslot where GRUB reads /boot through a LUKS2 container.
+#[test]
+fn the_lost_keyslots_notes_advice_works() {
+    let note = |j: &str| {
+        let b = built_from(j, &[]);
+        let n = keyslots_lost(&b);
+        assert_eq!(n.len(), 1, "{:?} {:?}", b.problems, b.notes);
+        n[0].text.clone()
+    };
+    for (req, kept) in [
+        (r#""opal""#, false),
+        (r#""offline-reencrypt""#, false),
+        (r#""future", "opal""#, false),
+        (r#""future""#, true),
+        (r#""online-reencrypt-v2""#, true),
+        ("", true),
+    ] {
+        let h = format!(r#"{}, "config_requirements": {{"mandatory": [{req}]}}"#, data_slots(2, ""));
+        let n = note(&data_luks(&h, None, &["luks"]));
+        assert_eq!(n.contains("--keep-luks-header vda2"), kept, "{req}: {n}");
+        assert!(n.contains("(cryptsetup luksAddKey /dev/disk/by-uuid/"), "{n}");
+    }
+    let slots = format!("{PBKDF2_SLOT1}, {}", PBKDF2_SLOT1.replace(r#""id": "1""#, r#""id": "2""#));
+    for (grub, pbkdf2) in [(GRUB_212, true), (GRUB_214, true), (None, false)] {
+        let j = grub_luks_layout(&slots, None, grub);
+        // As load's own new passphrase's keyslot, whatever GRUB's version.
+        let j = if pbkdf2 { j } else { j.replace("pbkdf2", "argon2id") };
+        assert_eq!(root_passphrase(&built_from(&j, &[])).contains("--pbkdf=pbkdf2"), pbkdf2);
+        let n = note(&j);
+        assert_eq!(n.contains("(cryptsetup luksAddKey --pbkdf=pbkdf2 /dev/disk/by-uuid/"), pbkdf2, "{n}");
+        assert_eq!(n.contains("(cryptsetup luksAddKey /dev/disk/by-uuid/"), !pbkdf2, "{n}");
+    }
+    // LUKS1 has PBKDF2 keyslots alone.
+    let j = grub_luks_layout(&slots, None, GRUB_212);
+    let luks1 = j.replace(r#""version": "2", "keyslots""#, r#""version": "1", "keyslots_active": 2, "keyslots""#);
+    assert_ne!(j, luks1);
+    assert!(note(&luks1).contains("(cryptsetup luksAddKey /dev/disk/by-uuid/"));
+}
+
+/// No note where every keyslot comes back, where another note says it, or
+/// where their number isn't known.
+#[test]
+fn no_lost_keyslots_note_where_none_is_known_to_be_lost() {
+    let key = Some("/etc/keys/data.key");
+    let silent = |what: &str, j: &str, extra: &[&str]| {
+        let b = built_from(j, extra);
+        assert!(keyslots_lost(&b).is_empty(), "{what}: {:?}", b.notes);
+        b
+    };
+    let two = data_slots(2, "");
+    for extra in [&[][..], GIVEN] {
+        silent("one passphrase", &data_luks(&data_slots(1, ""), None, &["luks"]), extra);
+        silent("LUKS1, one passphrase", &data_luks1(1, None, ""), extra);
+        silent("no record", &data_luks("", None, &["luks"]), extra);
+        silent("a key file alone", &data_luks(&data_slots(1, ""), key, &["luks"]), extra);
+    }
+    silent("a passphrase and a key file", &data_luks(&two, key, &["luks"]), GIVEN);
+    silent("LUKS1, a passphrase and a key file", &data_luks1(2, key, ""), GIVEN);
+    silent("GRUB's passphrase and a key file", &grub_luks_layout(&format!("{ARGON2_SLOT0}, {PBKDF2_SLOT1}"), Some("/etc/keys/root.key"), GRUB_212), &[]);
+    // crypttab doesn't name the key file: the dump found it.
+    let files = r#", "key_files": [{"key_file": "/crypto_keyfile.bin", "slot": 1, "iterations": 2000000}, {"key_file": "/etc/other.key", "slot": 2, "iterations": 2000000}]"#;
+    silent("a recorded key file, and one its own note names", &data_luks1(3, None, files), GIVEN);
+    let b = built_from(&data_luks1(4, None, files), GIVEN);
+    assert!(keyslots_lost(&b)[0].text.contains("had 4 keyslots") && keyslots_lost(&b)[0].text.contains("at most 2 come back (--key-file's key and the key file /crypto_keyfile.bin)"), "{:?}", b.notes);
+    // crypttab's key file alone comes back: that note says so.
+    let b = silent("the temporary key's", &data_luks(&two, key, &["luks"]), &[]);
+    assert!(b.notes.iter().any(|n| n.contains("only crypttab's key file")), "{:?}", b.notes);
+    // A key file on another device and no --key-file: a problem.
+    let b = silent("refused", &data_luks(&two, Some("/dev/disk/by-id/usb-key"), &["luks"]), &[]);
+    assert!(!b.problems.is_empty());
+    silent("unread", &data_luks(LUKS2_UNREAD, None, &["luks"]), &["--accept-luks-defaults", "vda2"]);
+    silent("unread, keyslots or not", &data_luks(&format!("{LUKS2_UNREAD}{two}"), None, &["luks"]), &["--accept-luks-defaults", "vda2"]);
+    // A kept header brings them all back.
+    let mut v = crate::json::parse(&data_luks(&two, None, &["luks"])).unwrap();
+    let header = format!(
+        r#"[{{"device": "vda2", "uuid": "{DATA_UUID}", "file": "luks2-header-{DATA_UUID}.img", "bytes": 16777216, "sha256": "{}"}}]"#,
+        "0".repeat(64)
+    );
+    v.at_mut(&["storage"]).unwrap().put("luks_headers", crate::json::parse(&header).unwrap());
+    let b = silent("kept", &v.compact(), &[]);
+    assert!(!every_command(&b).contains("luksFormat"), "{}", every_command(&b));
+}
+
+/// The lost keyslots' note is a note only: the steps, the problems and the
+/// other notes are those of the dump without the extra keyslot.
+#[test]
+fn the_lost_keyslots_note_changes_no_step() {
+    let key = Some("/etc/keys/data.key");
+    for (one, more, extra) in [
+        (data_luks(&data_slots(1, ""), None, &["luks"]), data_luks(&data_slots(2, ""), None, &["luks"]), &[][..]),
+        (data_luks(&data_slots(1, ""), None, &["luks"]), data_luks(&data_slots(3, ""), None, &["luks"]), GIVEN),
+        (data_luks1(2, key, ""), data_luks1(3, key, ""), GIVEN),
+    ] {
+        let (a, b) = (built_from(&one, extra), built_from(&more, extra));
+        assert_eq!(every_step(&a), every_step(&b));
+        assert_eq!(a.problems, b.problems);
+        assert!(keyslots_lost(&a).is_empty());
+        let lost = keyslots_lost(&b);
+        assert_eq!(lost.len(), 1, "{:?}", b.notes);
+        let others: Vec<&String> = b.notes.iter().filter(|n| **n != lost[0].text).collect();
+        assert_eq!(a.notes.iter().collect::<Vec<_>>(), others);
+    }
 }
 
 /// The partition stage tries the cipher of a container that load makes, not

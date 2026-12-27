@@ -1,0 +1,3 @@
+Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents
+and streams: a restore of this session that failed in boot, everything open.  Go on
+is boot and close; Start again is close, partition, then to close.

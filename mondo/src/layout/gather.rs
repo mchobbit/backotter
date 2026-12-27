@@ -100,7 +100,7 @@ fn count(
 }
 
 /// The log's sections, or why there are none.
-fn log(media: &Media) -> Result<Log, String> {
+pub(crate) fn log(media: &Media) -> Result<Log, String> {
     let place = media
         .log
         .as_ref()

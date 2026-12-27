@@ -41,7 +41,7 @@ class FarmClaim(unittest.TestCase):
         self.assertEqual(self.run_("check", owner="a")[0], 0)
         rc, out = self.run_("refresh", owner="b")
         self.assertEqual(rc, 2)
-        rc, out = self.run_("take", owner="a")   # own claim again: a refresh, start kept
+        rc, out = self.run_("take", "--purpose", "OtterGrind1 r5", owner="a")   # own claim again: a refresh, start kept
         self.assertEqual((rc, out["claim"]["started"], out["claim"]["purpose"]), (0, started, "OtterGrind1 r5"))
         self.assertEqual(self.run_("release", owner="b")[0], 2)
         self.assertEqual(self.run_("release", owner="a")[0], 0)
@@ -52,14 +52,45 @@ class FarmClaim(unittest.TestCase):
         self.assertIn("take by a@", hist)
         self.assertIn("release by a@", hist)
 
-    def test_expired_is_free(self):
-        self.assertEqual(self.run_("take", owner="a")[0], 0)
+    def expire(self):
         p = os.path.join(self.dir, "claim.json")
         with open(p) as f:
             c = json.load(f)
         c["expires_epoch"] = int(time.time()) - 5
         with open(p, "w") as f:
             json.dump(c, f)
+
+    def test_own_claim_for_another_job(self):
+        """Two sessions of one controller have one label: the second's take is refused, and changes nothing."""
+        self.assertEqual(self.run_("take", "--purpose", "ultramarine45", "--hours", "20", owner="a")[0], 0)
+        for args in (("--purpose", "Gentoo finish"), ()):
+            rc, out = self.run_("take", *args, owner="a")
+            self.assertEqual(rc, 2, args)
+            self.assertIn('"ultramarine45": release it first', out["said"])
+            c = self.run_("show")[1]["claim"]
+            self.assertEqual((c["purpose"], c["hours"]), ("ultramarine45", 20))
+        self.assertEqual(self.run_("take", "--purpose", "Gentoo finish", "--force", owner="a")[1]["claim"]["purpose"], "Gentoo finish")
+        with open(os.path.join(self.dir, "history.log")) as f:
+            self.assertIn("FORCED take over a", f.read())
+        self.expire()
+        self.assertEqual(self.run_("take", "--purpose", "ultramarine45", owner="a")[0], 0)      # an expired one is free
+        self.run_("release", owner="a")
+        self.assertEqual(self.run_("take", owner="a")[0], 0)
+        self.assertEqual(self.run_("take", owner="a")[0], 0)                        # no purpose twice: the same
+        self.assertEqual(self.run_("take", "--purpose", "x", owner="a")[0], 2)
+
+    def test_a_grind_relaunched_with_a_new_end(self):
+        p = "OtterGrind1 r5 until 2026-12-%sT06:30:00Z"
+        self.assertEqual(self.run_("take", "--purpose", p % 28, owner="a")[0], 0)
+        self.expire()
+        self.assertEqual(self.run_("refresh", owner="a")[1]["claim"]["purpose"], p % 28)    # (it still says whose it is)
+        rc, out = self.run_("take", "--purpose", p % 29, owner="a")
+        self.assertEqual((rc, out["claim"]["purpose"]), (0, p % 29))
+        self.assertEqual(self.run_("take", "--purpose", "OtterGrind1 r6 until 2026-12-29T06:30:00Z", owner="a")[0], 2)
+
+    def test_expired_is_free(self):
+        self.assertEqual(self.run_("take", owner="a")[0], 0)
+        self.expire()
         self.assertEqual(self.run_("check", owner="b")[0], 0)
         self.assertEqual(self.run_("refresh", owner="b")[0], 2)
         rc, out = self.run_("refresh", owner="a")   # an expired claim of yours: taken again
@@ -159,6 +190,7 @@ class Testbed(unittest.TestCase):
         self.assertEqual(self.run_("take", label="one")[0], 0)
         rc, out = self.run_("take", label="two")
         self.assertEqual((rc, out["claim"]["owner"]), (0, "two"))
+        self.assertEqual(self.run_("take", "--purpose", "phase2 x", label="one")[0], 0)     # nor is the purpose the farm's rule
         self.assertEqual(self.run_("take", label="two", machine="m2")[0], 2)        # the label isn't enough
         self.assertEqual(self.run_("release", "--force")[0], 0)
         self.assertEqual(self.run_("show")[1]["said"], "free")

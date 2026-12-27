@@ -388,16 +388,17 @@ class Known(Case):
 
     def test_the_labels_of_boot(self):
         """The policy's, or the source's type with another user; not none,
-        unlabeled_t or another type, nor another attribute with it."""
+        unlabeled_t or another type, nor another attribute with it, nor any
+        label where the source had none."""
         k, m = "boot/vmlinuz-6.12", "boot/System.map-6.12"
         bare, usr = row(), row(**{LABEL: label("usr_t")})
         boot, other = row(**{LABEL: label("boot_t")}), row(**{LABEL: label("boot_t", "unconfined_u")})
         lost = row(**{LABEL: label("unlabeled_t")})
-        for rel, a, b in ((k, usr, boot), (k, bare, boot), (k, lost, boot), (k, boot, other), (m, usr, row(**{LABEL: label("system_map_t")})),
+        for rel, a, b in ((k, usr, boot), (k, lost, boot), (k, boot, other), (m, usr, row(**{LABEL: label("system_map_t")})),
                           (k, usr, row(**{LABEL: label("usr_t", "unconfined_u")})), ("boot", row(DIR, **{LABEL: label("default_t")}), row(DIR, **{LABEL: label("boot_t")}))):
             with self.subTest(rel=rel, a=a, b=b):
                 self.passes(rel, a, b, "xattrs: 1, of which unexpected: 0\n")
-        for a, b in ((boot, bare), (usr, bare), (boot, lost), (bare, lost), (boot, usr), (lost, row(**{LABEL: label("unlabeled_t", "unconfined_u")})),
+        for a, b in ((boot, bare), (usr, bare), (bare, boot), (boot, lost), (bare, lost), (boot, usr), (lost, row(**{LABEL: label("unlabeled_t", "unconfined_u")})),
                      (boot, row(**{LABEL: b"boot_t"})), (usr, row(**{LABEL: label("boot_t"), "user.x": b"1"}))):
             with self.subTest(a=a, b=b):
                 self.reported(k, a, b, f"xattrs: {k} (")

@@ -172,7 +172,17 @@ fails and says so.  It does too, before it unmounts any, while a process other
 than load and what started it names one or a path below it in its arguments: a
 command of the killed run may live on (the archiver, waiting for the network)
 and would then write into `/run`.  A second load run by hand at the same time
-isn't noticed between two of its commands.
+isn't noticed between two of its commands.  `close` does the same before its
+own commands, and takes off `format`'s keystore too: what is under them can't
+be closed while they are mounted, and Start again's `partition` can't wipe it
+(audit r2rerun-3).  This layout's top levels are those of every btrfs in the
+dump, one that `--reformat` now makes another type of too: Start again may
+follow another choice than the run that was killed.  Where the disk is also in
+use elsewhere (mounted outside `--target`, or swap), `partition` says `in_use`
+and names that use, not `ours_busy`: close alone wouldn't free it.
+While one is mounted close's row is "not done" ("still
+open") and status's `open.mounted` names it, as on plain partitions it may be
+all that is open, and bko-rescue runs close only where something is.
 Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
@@ -233,13 +243,13 @@ others:
 `kept.for` says which restore the files are of that load keeps in `RUN_DIR`
 for the boot stage to put back (`load/kept.rs`): LVM's devices file
 (`lvm-devices`, its directory's time beside it), the metadata of GRUB's files
-(`grub-meta`), the times of EasyOS's running flags, what Slackware's mkinitrd
+(`grub-meta`), which paths of /boot and /etc/kernel had no SELinux label
+(`no-label`), the times of EasyOS's running flags, what Slackware's mkinitrd
 changes beside its image (`slackware-initrd`), that the fallback loader was a
 copy of GRUB (`fallback-is-grub`), health-checker's state file
-(`health-check.state`), and every path's atime
-(`atimes.before.gz`).  A boot stage that stopped leaves them, and one run
-again for the same restore uses them, for the tree has by then what the first
-one's programs wrote.
+(`health-check.state`), and every path's atime (`atimes.before.gz`).  A boot
+stage that stopped leaves them, and one run again for the same restore uses
+them, for the tree has by then what the first one's programs wrote.
 
 - The same restore is the same layout (host and dump time) on the same disks,
   by size, serial number and WWID, whatever their names are now.  A disk that
@@ -1049,6 +1059,24 @@ efivarfs bound in):
    can't say so: boot.started and the other marks were in `RUN_DIR` too, and
    in the tree GRUB's newer files look the same after a stage that ended.
    That boot stage run again leaves those files the mode GRUB gave them.
+7. The SELinux labels: where the restored system has a policy that isn't
+   `disabled`, `setfiles` in the chroot labels /boot, load's log and
+   /etc/kernel, for what this stage wrote there has no label (initramfs
+   images, GRUB's files, bootctl's entry-token). It takes whole
+   directories, and gives a path whose label is another than the policy's
+   the policy's. But what was restored in /boot or /etc/kernel without a
+   label keeps none, also where this stage made the file again (user,
+   2026-12-27; `bko-holt no-label`, `load/nolabel.rs`): Qubes OS's dom0 has
+   a policy, a kernel without SELinux, and labels on /boot and its
+   lost+found alone. `no-label keep`, before the chroot, lists the paths
+   without one in `RUN_DIR/no-label` (none without an /etc/selinux/config,
+   nor of an ESP); `no-label back`, right after setfiles, takes theirs off
+   again. What is made anew where the source had nothing keeps the policy's
+   label. A boot stage run again, after one that stopped or one that ended
+   (`no-label.done`), goes by the first one's list; what was given a label
+   after one that ended keeps it. With that gone, a path that was last
+   written as it was made isn't listed, for an archiver gives it the
+   source's mtime (`made_there`).
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,
@@ -1248,7 +1276,9 @@ there, and says so and goes on when it isn't.  What is there and won't let
 go (a busy tree, a pool still in use) fails the stage as before.  A pool
 assemble made and left imported is load's own, as a mount under the target
 is: `--only partition --erase` refuses its disk until `--only close` has
-exported it, and a failed assemble's hint says so.  Close's read-back
+exported it, and a failed assemble's hint says so.  So is what a killed run
+left mounted in `RUN_DIR` (a btrfs top level, the keystore), which close
+unmounts first.  Close's read-back
 wants everything made as well as nothing open; when format's row was not
 done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
@@ -1467,7 +1497,7 @@ The tool erases disks.  So:
      "Finding the config at boot" finds it);
    - any disk with a mounted partition or active swap, unless load made
      those itself in an earlier stage of this layout (mounted under
-     `--target`);
+     `--target`, or at its own places in `RUN_DIR` by a run that was killed);
    - any disk holding the running system's `/`;
    - any disk whose holders (below) can't all be let go of.
    The plan is refused, for every stage, while a node the layout makes
@@ -1574,7 +1604,8 @@ The tool erases disks.  So:
    with a WARNING that nothing was restored and that `--erase` wipes and
    restores.  Load's
    own is anything in the disk's stack mounted under `--target`, or a pool of the layout's imported there, from an
-   earlier partial run: never let go of; when the partition stage won't
+   earlier partial run, or this layout's btrfs top level or keystore that a
+   killed run left mounted in `RUN_DIR`: never let go of; when the partition stage won't
    run, nothing is refused either, and when it will (`--only partition`,
    say), the plan refuses a disk named with `--erase` that has it ("load's
    own is on it ... `--only close` first lets go of it"), rather than

@@ -379,6 +379,10 @@ fi
 # source prep's fault off first (/run/bko-fault/off).
 ht_redump_parse
 # t2-only-end
+# t2-only: uc24-fde
+# (uc24-fde, HoltTest1's cell c, below: no Test2 cell, so no ledger row.)
+[[ $G != uc24-fde ]] || ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (uc24-fde has no cell)" >&2; }
+# t2-only-end
 # t2-only: no-t2-row
 # HT_NO_T2_ROW=1 (README "Comparison runs"): the run writes no Test2 ledger row, whatever
 # else it sets.  A comparison's run (a fault prep, another bko-holt by HT_HOLT_BIN) isn't
@@ -854,6 +858,29 @@ if [[ -f $GD/vm-run-options ]]; then
         esac
     done
 fi
+# t2-only: uc24-fde
+# uc24-fde (docs/design/ubuntu-core.md, HoltTest1's cell c; README "Ubuntu Core with
+# full-disk encryption"): Ubuntu Core 24, its ubuntu-save and ubuntu-data in LUKS2 with
+# the keys sealed to its TPM.  The restored disk boots on the same machine, copies of the
+# TPM and the variable store as the source's boot left them, and must do it unattended.
+# UCFDE=1 is that run; every other guest's has it empty, and these blocks do nothing.
+# vm-run-options may name neither the TPM nor the store (the guest's of 2026-11-14 has
+# only --uefi --memory 2048): then they are tpm/ and uefi-vars.fd beside the disk, only
+# ever read here.  (No Test2 cell has this guest: the blocks key no cell, and a run
+# writes no ledger row.)
+UCFDE=""
+if [[ $G == uc24-fde ]]; then
+    UCFDE=1
+    [[ -z $VARIANT$RF_VARIANT$JSON_RUN$RESCUE$ROLOG && -z ${HT_REFORMAT:-} && -z ${HT_SOURCE_PREP:-} ]] ||
+        { echo "ht1: uc24-fde has a plain run only (cell c): no HT_VARIANT, HT_REFORMAT or HT_SOURCE_PREP" >&2; exit 2; }
+    GTPM=${GTPM:-$GD/tpm} GVFROM=${GVFROM:-$GD/uefi-vars.fd}
+    [[ -s $GTPM/tpm2-00.permall ]] ||
+        { echo "ht1: uc24-fde: no TPM state $GTPM/tpm2-00.permall: its disk's keys are sealed to it, so nothing else boots it" >&2; exit 2; }
+    [[ -s $GVFROM ]] ||
+        { echo "ht1: uc24-fde: no variable store $GVFROM: its keys are sealed to its Secure Boot variables (PCR 7) too" >&2; exit 2; }
+    command -v swtpm >/dev/null || { echo "ht1: uc24-fde: no swtpm on $(hostname -s)" >&2; exit 2; }
+fi
+# t2-only-end
 # SBLK: the source's disks' block sizes, vm-run-options' --disk-block-sizes
 # (a 4Kn guest's: debian13-4kn, 4096), which stays in fw for the source's and
 # the restored disk's boots; the rescuer's targets and decoy get them too
@@ -958,6 +985,10 @@ fi
 # has a fresh store, as ever.  GV_ENTRY: the store has an entry on a disk.
 GVARS=${GVFROM:-$GD/uefi-vars.fd} GV_ENTRY=0
 ((uefi)) && [[ $VARIANT != bs2 && -f $GVARS && " ${fw[*]} " == *" --no-secure-boot "* ]] || GVARS=""
+# t2-only: uc24-fde
+# (With Secure Boot on: R/source-vars.fd is the source's own copy, which its boot may write.)
+[[ -z ${UCFDE:-} ]] || GVARS=$GVFROM
+# t2-only-end
 [[ -n $GVARS ]] && command -v virt-fw-vars >/dev/null &&
     virt-fw-vars -i "$GVARS" --print 2>/dev/null | grep -qE '^Boot[0-9A-F]{4} .*devpath=Partition\(' && GV_ENTRY=1
 # NAME: VFW, vm-run's options for a boot on R/NAME-vars.fd, made a fresh copy of it (none without).
@@ -1053,6 +1084,17 @@ if [[ -n ${HT_GUEST_KEY:-} ]]; then
 fi
 # t2-only-end
 ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
+# t2-only: uc24-fde
+# The recovery key opens the two volumes for vm-mount and load.  Nothing types it, or
+# anything else, at a console: an unattended boot is what the run is about.
+if [[ -n $UCFDE ]]; then
+    [[ -n $gpass ]] ||
+        { echo "ht1: uc24-fde: no recovery key on $(hostname -s) ($GD/recovery-key): copy the guest's there, or give its file as HT_GUEST_KEY=FILE HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ $(grep -c '' "$gpass") -le 1 ]] && grep -Eqx '[0-9]{5}(-[0-9]{5}){7}' "$gpass" ||
+        { echo "ht1: uc24-fde: $gpass isn't a recovery key as snap recovery --show-keys prints it (eight groups of five digits)" >&2; exit 2; }
+    ckey=""
+fi
+# t2-only-end
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
 HT_BULK+=(source.tpm restored.tpm)   # (a --guest-tpm guest's: gvars)
@@ -1912,7 +1954,7 @@ sb_check() {  # the restored guest's Secure Boot state, against the source's
 selinux=none
 case $G in
     fedora44-arm64*|nobara*) selinux=note ;;
-    leap16*|tumbleweed*|fedora*|rocky*|ultramarine*|kinoite*) selinux=check ;;
+    leap16*|tumbleweed*|fedora*|rocky*|alma*|centos*|ultramarine*|kinoite*) selinux=check ;;
 esac
 # Denials expected on a restored boot: "ERE<TAB>reason", matched against KEY.
 SELINUX_KNOWN=()
@@ -3619,6 +3661,114 @@ mx_home() {
     fi
 }
 # t2-only-end
+# t2-only: uc24-fde
+# uc24-fde's record of a boot (UCFDE above), for judge.py's ucfde-boot and ucfde-same:
+# the mode, Secure Boot, the two LUKS UUIDs and what is mounted of them, what
+# snap-bootstrap said of opening them (the journal; unlocked.json, which snapd 2.76 writes
+# in run mode with the key each volume was opened by; degraded.json, which only a recover
+# mode that fell back writes), and what must be the source's.  The recovery key leaves the
+# guest as a SHA-256 only, and a key anywhere else in the record as <KEY>.
+UCFDE_STATE='{ exec 2>&1
+timeout 300 snap wait system seed.loaded
+echo "== cmdline"; cat /proc/cmdline
+echo "== secure-boot"; set -- $(od -An -tu1 -v /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c); echo "${5:-absent}"
+for r in data save; do echo "== luks-$r"; blkid -c /dev/null -s UUID -o value -t LABEL=ubuntu-$r-enc; done
+echo "== mounts"; for m in data ubuntu-save; do echo "$m $(findmnt -nro SOURCE --mountpoint /run/mnt/$m | head -n 1)"; done
+echo "== journal"; journalctl -b -o cat --no-pager | grep -iE "encrypted device|error with keyslot|cannot unlock|enter (the )?(passphrase|pin|recovery key)"
+for j in unlocked degraded; do echo "== $j.json"; if [ -e /run/snapd/snap-bootstrap/$j.json ]; then cat /run/snapd/snap-bootstrap/$j.json; echo; else echo absent; fi; done
+echo "== snap-list"; timeout 120 snap list --all
+echo "== snap-recovery"; timeout 120 snap recovery
+echo "== modeenv"; cat /var/lib/snapd/modeenv
+echo "== mark-data"; cat /run/mnt/data/bko-mark
+echo "== mark-save"; cat /run/mnt/ubuntu-save/bko-mark
+echo "== recovery-keys"; a=$(timeout 120 snap recovery --show-keys 2>/dev/null); k=$(printf "%s\n" "$a" | sed -n "s/^recovery: *//p" | head -n 1)
+if printf "%s\n" "$k" | grep -Eqx "[0-9]{5}(-[0-9]{5}){7}"; then echo "recovery $(printf %s "$k" | sha256sum | cut -d" " -f1)"; echo "all $(printf "%s\n" "$a" | sha256sum | cut -d" " -f1)"; else echo "no recovery key in its output"; fi
+echo "== end"; } | sed -E "s/[0-9]{5}(-[0-9]{5}){7}/<KEY>/g"'
+# `snap revert hello` with no way out of the guest (its SSH comes from QEMU's own subnet,
+# which has a route still), and what hello is before and after.
+UCFDE_REVERT='{ exec 2>&1
+echo "== before"; timeout 120 snap list --all hello
+ip route add unreachable default metric 0; ip -6 route add unreachable default metric 1
+echo "== offline"; command -v ip >/dev/null || echo "no ip"; ip route get 1.1.1.1 >/dev/null 2>&1 && echo "a route to 1.1.1.1"; ip -6 route get 2001:4860:4860::8888 >/dev/null 2>&1 && echo "a route to 2001:4860:4860::8888"
+echo "== revert"; timeout 600 snap revert hello; echo "exit $?"
+echo "== after"; timeout 120 snap list --all hello
+echo "== current"; readlink /var/snap/hello/current; cat /var/snap/hello/current/bko-data*
+echo "== run"; timeout 120 snap run hello; echo "exit $?"
+echo "== end"; } | sed -E "s/[0-9]{5}(-[0-9]{5}){7}/<KEY>/g"'
+# NAME FORM ARG...: judge.py FORM ARG..., into logs/ucfde-NAME.txt, each of its PASS, FAIL
+# and HARNESS lines a line of the report.  One that says nothing is a harness failure.
+ucfde_judge() {
+    local f=$R/logs/ucfde-$1.txt l rc good=0 not=0; shift
+    python3 "$HERE/judge.py" "$@" > "$f" 2>&1; rc=$?
+    while IFS= read -r l; do
+        case $l in
+            "PASS "*) ok "${l#PASS }"; good=$((good + 1)) ;;
+            "FAIL "*) bad "${l#FAIL }"; not=$((not + 1)) ;;
+            "HARNESS "*) harness "${l#HARNESS }"; not=$((not + 1)) ;;
+        esac
+    done < "$f"
+    ((rc == 0 && good > 0 && not == 0)) || ((rc == 1 && not > 0)) ||
+        harness "uc24-fde: judge.py $1 exits $rc with $good PASS and $not other lines (logs/${f##*/}): $(tail -n 1 "$f")"
+}
+# source|restored: the running guest's boot, recorded and judged on its own.
+ucfde_boot() {
+    TMO=1200 sshk "$gkey" "$UCFDE_STATE" > "$R/logs/$1-ucfde.txt" 2>&1
+    ucfde_judge "$1-boot" ucfde-boot "$1" "$R/logs/$1-ucfde.txt" "$R/logs/$1-serial.log"
+}
+# The LUKS2 headers: on Ubuntu Core dump keeps them unasked, as a user's does, in
+# /run/bko-holt/luks-headers.  They go beside the layout, where load looks.  (By tar over
+# ssh: scp needs an sftp-server in the guest.)
+ucfde_headers_fetch() {
+    rm -f "$S"/luks2-header-*.img
+    sshk "$gkey" 'cd /run/bko-holt/luks-headers && tar cf - luks2-header-*.img' 2> "$R/logs/ucfde-headers-fetch.err" | tar xf - --no-same-owner -C "$S" 2>> "$R/logs/ucfde-headers-fetch.err"
+    if [[ $(compgen -G "$S/luks2-header-*.img" | wc -l) == 2 ]]; then
+        ok "uc24-fde: the LUKS2 headers the dump kept by default (no --keep-luks-header) copied beside the layout: $(cd "$S" && echo luks2-header-*.img)"
+    else
+        bad "uc24-fde: the dump's two LUKS2 headers (/run/bko-holt/luks-headers) aren't beside the layout: $(tail -n 1 "$R/logs/ucfde-headers-fetch.err")"
+    fi
+}
+# What the source's boot did to its copies, which the restored disk then boots on: a note.
+ucfde_left() {
+    local a=$R/tmp/ucfde-vars-guest.json b=$R/tmp/ucfde-vars-left.json v="" state=written
+    ! cmp -s "$GTPM/tpm2-00.permall" "$R/source.tpm/tpm2-00.permall" || state=unchanged
+    virt-fw-vars -i "$GVFROM" --output-json "$a" >/dev/null 2>&1 && virt-fw-vars -i "$R/source-vars.fd" --output-json "$b" >/dev/null 2>&1 &&
+        v=$(python3 "$HERE/judge.py" ucfde-vars "$a" "$b" 2>&1 | tail -n 1)
+    say "note: uc24-fde: after the source's boot: ${v:-its Secure Boot variables not compared (virt-fw-vars)}; its TPM state $state"
+    rm -f "$a" "$b"
+}
+# The share's key file: the recovery key as the 16 bytes its keyslot holds, by the command
+# a user has for it (the digits on stdin).
+ucfde_key() {
+    rm -f "$S/passphrase"
+    if "$S/bko-holt" recovery-key-file "$S/passphrase" < "$gpass" > "$R/logs/recovery-key-file.txt" 2>&1 && [[ $(stat -c %s "$S/passphrase") == 16 ]]; then return 0; fi
+    rm -f "$S/passphrase"
+    bad "bko-holt recovery-key-file: no key file for load (logs/recovery-key-file.txt)"
+    return 1
+}
+# The same machine, for the restored disk's boot: copies of R/source.tpm and
+# R/source-vars.fd as the source's boot left them.  Exit 1 without them: on any others the
+# disk can't unlock, and the run would say nothing of the restore.
+ucfde_same_machine() {
+    rm -rf "$R/restored-same.tpm" "$R/restored-same-vars.fd"
+    [[ -s $R/source.tpm/tpm2-00.permall && -s $R/source-vars.fd ]] &&
+        cp -a "$R/source.tpm" "$R/restored-same.tpm" && chmod -R u+w "$R/restored-same.tpm" &&
+        cp "$R/source-vars.fd" "$R/restored-same-vars.fd" && chmod u+w "$R/restored-same-vars.fd" && return 0
+    harness "cell c: no copy of the TPM and the variable store the source's boot left (source.tpm, source-vars.fd: run the source phase again)"
+    return 1
+}
+# The restored disk's LUKS2 headers, read out of its image before anything boots it.
+ucfde_headers() { ucfde_judge headers ucfde-headers "$R/dumps/src.json" "$S" "${dst[0]}" "$R/tmp"; }
+# The restored disk's boot: its own evidence, then all that must be the source's.
+ucfde_cell_c() {
+    ucfde_boot restored
+    ucfde_judge same ucfde-same "$R/logs/source-ucfde.txt" "$R/logs/restored-ucfde.txt" "$(tr -d '[:space:]' < "$gpass" | sha256sum | cut -d' ' -f1)"
+}
+# Last of all: it changes the restored system (whose boot is a throwaway one).
+ucfde_revert() {
+    TMO=1200 sshk "$gkey" "$UCFDE_REVERT" > "$R/logs/restored-ucfde-revert.txt" 2>&1
+    ucfde_judge revert ucfde-revert "$R/logs/restored-ucfde-revert.txt"
+}
+# t2-only-end
 # WHO VERSION: the running guest's next boot is VERSION's UKI (judge.py
 # gnomeos-oneshot's bootctl set-oneshot, the entry ID `bootctl list` gives
 # its first profile), a reboot in the same QEMU.  Exit 1 (a FAIL said) when
@@ -4727,6 +4877,9 @@ phase_source() {
         cp "$R/dumps/src.json" "$S/layout.json"
         return
     fi
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_boot source
+# t2-only-end
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     # A guest whose disk's key is sealed to its own TPM (GTPM: aeon) keeps
     # its LUKS2 headers (dump --keep-luks-header, in /run/bko-holt/luks-headers,
@@ -4743,6 +4896,10 @@ phase_source() {
     if [[ -n $GTPM ]] || ((deepin)); then
         read -ra dflags <<<"$(sshk "$gkey" 'for d in $(blkid -t TYPE=crypto_LUKS -o device); do printf -- "--keep-luks-header %s " "$d"; done')"
     fi
+# t2-only: uc24-fde
+    # (dump keeps Ubuntu Core's headers unasked: ucfde_headers_fetch.)
+    [[ -z ${UCFDE:-} ]] || dflags=()
+# t2-only-end
 # t2-only: luksunread
     [[ ${HT_KEEP_LUKS:-} != 1 ]] || dflags=(--keep-luks-header all)
 # t2-only-end
@@ -4772,6 +4929,9 @@ phase_source() {
             bad "copy the source's kept LUKS2 headers (/run/bko-holt/luks-headers) to the share"
         fi
     fi
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_headers_fetch
+# t2-only-end
 # t2-only: luksunread
     [[ -z $LUNREAD ]] || lunread_source || { vm_down "$gkey"; return; }
 # t2-only-end
@@ -4785,6 +4945,9 @@ phase_source() {
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_host_check
 # t2-only-end
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_left
+# t2-only-end
     cp "$R/dumps/src.json" "$S/layout.json"
     [[ $VARIANT != bs2 ]] || bs2_after_source
 }
@@ -4795,6 +4958,38 @@ src_record_beside() {  # KIB
     (ulimit -v "$1"; exec python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)") > "$R/logs/fsmeta-src.log" 2>&1 && return 0
     mv -f "$R/logs/fsmeta-src.log" "$R/logs/fsmeta-src-beside.log"
     return 1
+}
+
+# unmounted_sources DUMP MP TARGETS: the backup sources of the dump DUMP that
+# aren't among TARGETS (findmnt -rno TARGET's lines) under MP, one a line.
+# Not asked for: a raw volume (rawvol_stage's), a tmpfs, a 9p share (the test
+# host's own, which qubes43's dump is made through: never on the image), and a
+# btrfs subvolume that lies at its path inside /'s own, which / shows with no
+# mount: microos's /etc, in each slot, whose fstab line vm-mount can't resolve.
+# findmnt escapes a name byte by byte (e acute: \xc3\xa9); what isn't UTF-8
+# becomes U+FFFD, as in bko-holt's dump.
+unmounted_sources() {
+    python3 -I - "$@" <<'PY'
+import json, os, re, sys
+dump, mp, targets = sys.argv[1:]
+have = {re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m[1], 16)]), os.fsencode(t)).decode(errors="replace") for t in targets.splitlines()}
+sources = json.load(open(dump))["storage"]["backup_sources"]
+inside = [(s["device"], s["subvol"].rstrip("/")) for s in sources if s["path"] == "/" and s["subvol"]]
+for s in sources:
+    if s["fstype"] in ("raw", "tmpfs", "9p") or any((s["device"], s["subvol"]) == (d, v + s["path"]) for d, v in inside):
+        continue
+    if (mp + s["path"]).rstrip("/") not in have:
+        print(s["path"])
+PY
+}
+# What vm-mount skipped (it says so and goes on) would be neither backed up
+# nor compared, so the run could pass without it.
+source_mounts_check() {
+    local at left
+    if ! { at=$(findmnt -Rrno TARGET "$SRC_MP") && left=$(unmounted_sources "$R/dumps/src.json" "$SRC_MP" "$at" 2>&1); }; then
+        harness "mount the source: its mounts couldn't be held to its dump's backup sources: $(tail -n 1 <<<"${left:-findmnt lists none at $SRC_MP}")"; return 1
+    fi
+    [[ -z $left ]] || { harness "mount the source: vm-mount left out ${left//$'\n'/ }, listed in its dump's backup sources (logs/backup-mount.log)"; return 1; }
 }
 
 phase_backup() {
@@ -4816,7 +5011,7 @@ phase_backup() {
     # runs once it returns.
     (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_src[@]}" "${key[@]}" "${src[0]}" "$SRC_MP") > "$R/logs/backup-mount.log" 2>&1 || { bad "mount the source read-only"; return; }
     HT_MOUNTED=$SRC_MP
-    if ! rawpart_stage "$SRC_MP"; then
+    if ! source_mounts_check || ! rawpart_stage "$SRC_MP"; then
         (trap '' TERM INT HUP; exec "$T/vm-umount" "$SRC_MP") >> "$R/logs/backup-mount.log" 2>&1; HT_MOUNTED=
         return
     fi
@@ -4863,6 +5058,9 @@ phase_backup() {
     [[ ! -f $BIN/bcachefs ]] || cp "$BIN/bcachefs" "$S/"   # make-bcachefs-tools.sh's
     # As typed: without the file's newline (cryptsetup keeps it in a key).
     [[ -n $gpass ]] && printf '%s' "$(cat "$gpass")" > "$S/passphrase"
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_key || return
+# t2-only-end
     chmod -R a+rX "$S"
 }
 
@@ -5202,6 +5400,9 @@ phase_rebuild() {
     # load's --key-file needs it here too, in a run with no backup phase to
     # have written it (the refusal variants) as typed, without the newline.
     [[ -z $gpass ]] || printf '%s' "$(cat "$gpass")" > "$S/passphrase"
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_key || return
+# t2-only-end
     # (bs2: the preparation's repository bound again for a run from here on, and
     # the chmod kept out of it: read-only, the preparation's; ht1-bs2.sh.)
     if [[ $VARIANT == bs2 ]]; then bs2_repo_again || return; bs2_share_readable; else chmod -R a+rX "$S"; fi
@@ -5726,6 +5927,9 @@ phase_verify() {
     [[ $VARIANT != bs2 ]] || bs2_verify_begin
     # A rescuer HT_KEEP left up has the targets open.
     [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || { ucfde_headers; ucfde_same_machine || return; }
+# t2-only-end
     mkdir -p "$DST_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
     local -x VM_MOUNT_BTRFS_ROOT; VM_MOUNT_BTRFS_ROOT=$(tu_mount_root)   # (as in backup)
@@ -5760,6 +5964,10 @@ phase_verify() {
             bad "cell c: copy the source's TPM (R/source.tpm) and uefi-vars.fd for the restored boot: on a new machine's instead"
         fi
     fi
+# t2-only: uc24-fde
+    # (uc24-fde's cell c: the same machine, ucfde_same_machine's copies.)
+    [[ -z ${UCFDE:-} ]] || dvfw=(--tpm "$R/restored-same.tpm" --uefi-vars "$R/restored-same-vars.fd")
+# t2-only-end
     local t0=$SECONDS
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
@@ -5770,6 +5978,9 @@ phase_verify() {
     ok "the restored disk boots by itself, SSH with the guest's key"
     easyos_boot restored $((SECONDS - t0))
     ! gnomeos_is || gnomeos_cell_c
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_cell_c
+# t2-only-end
     # GRUB's environment block (grubenv's env_block=512+1, in btrfs's
     # reserved area, which mkfs.btrfs zeroes): load's format stage writes
     # it again.  GRUB says so on the console when it can't read it.
@@ -5870,6 +6081,9 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     ! gnomeos_is || gnomeos_verify
     # And a SteamOS source's other slot and its default again, by --reboot-other.
     ! steamos_is || steamos_verify
+# t2-only: uc24-fde
+    [[ -z ${UCFDE:-} ]] || ucfde_revert
+# t2-only-end
     if [[ $VARIANT == bs2 ]]; then bs2_restored_down; else vm_down "$gkey"; fi
     # A GNOME OS source with GTPM: cell d, the restored disk on a new machine.
     gnomeos_cell_d
@@ -5994,6 +6208,25 @@ EOF
 esac
 # t2-only-end
 
+# t2-only: uc24-fde
+# uc24-fde's rows: how many lines its blocks above and judge.py's say, so that a check that
+# never ran can't pass.
+case $G in
+uc24-fde)
+    eval "$(declare -f ht_always | sed '1s/ht_always/ht_always_listed/')"
+    ht_always() {
+        local listed; listed=$(ht_always_listed)
+        [[ -n $listed ]] || return 0
+        printf '%s\n' "$listed"
+        cat <<'EOF'
+source 3 uc24-fde uc24-fde:
+verify 12 uc24-fde cell c:
+verify 1 uc24-fde the restored disk booted through the source's NVRAM entry
+EOF
+    }
+    ;;
+esac
+# t2-only-end
 : > "$R/report.txt"
 say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ht_manifest "$RESCUER_IMG" "$BIN/bcachefs" "$BIN"/*.deb "$S/bko-holt"

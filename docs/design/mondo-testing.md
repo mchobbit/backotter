@@ -24,7 +24,8 @@ approved what these restores write on 2026-12-24.  Stage 3 is done as well: its 
 restored systems that started, five pass, and `zorin18` differs by one journal, where the
 source's own disk is behind ("Stage 3: what came out").  The user approved what they write on
 2026-12-25.  So twelve of the 19 are proven, and MX Linux 25 with a row of its own.  Stages 4
-to 7 are a plan.  "Today" below means before stage 0, unless a line says otherwise.
+to 7 are a plan.  A backup by Mondo 3.3, of `debian13-sv`, was restored as a whole system on
+2026-12-27 and passes ("Older systems and Mondo 3.3").  "Today" below means before stage 0, unless a line says otherwise.
 
 ## In one screen
 
@@ -788,19 +789,18 @@ usual**.  The rare ones, and combinations, are tested on records.
 | LUKS | below LVM, below btrfs, plain; 1 and 2; a key file in the backup; swap with a random key; on RAID | 4; on RAID: `debian13-stack` (5) | a key file elsewhere, TPM, a name without a digit (Mindi leaves it out of the mountlist: source) |
 | Disks | 1, 2, 3, 4 | 5 | a data disk without files |
 | Target disk | same size; larger; smaller | larger: `kali` (2) | smaller: `load --fit` and its refusal |
-| Archive | afio or star; gzip, bzip2, lzop, lzma, none | unpacked: done.  Stage 2 alternates; lzma: `debian13` (3) | `.xz` of 3.3 |
+| Archive | afio or star; gzip, bzip2, lzop, lzma, none | unpacked: done.  Stage 2 alternates; lzma: `debian13` (3); `.xz` of 3.3: `debian13-sv`, 2026-12-27 | |
 | Slices | a file cut into pieces | one 300 MB file in each source | damaged slices: exist in `unpack`'s tests |
 | Media | one ISO; several; a directory | several ISOs: `ubuntu26-uefi` (2) | missing and mixed media: exist |
 | SELinux | labels in the backup | done; `fedora44`, `centos` | star without them: `no_labels` |
-| Mondo | 3.2.2 | everywhere | 3.3; 2.x and 3.0 from their source |
+| Mondo | 3.2.2; 3.3 | everywhere; `debian13-sv`, 2026-12-27 | 3.3 of any other system; 2.x and 3.0 from their source |
 | Log | there | everywhere | missing, cut, of an older fdisk |
 
 **Mondo 3.3** isn't released; only a development snapshot was looked at.  Its
 records differ for btrfs: a correct mountlist line, a list of subvolumes in the log and
-scripts that make them, but only if `subvol=` comes first in the options (source, not run).
-`layout` doesn't read any of these yet.  So it
-gets fixtures made by its own Mindi, and one restore in stage 7 if it builds
-(not counted in the 62).
+scripts that make them, but only if `subvol=` comes first in the options (source, and real).
+`layout` doesn't read any of these yet.  One backup by it was restored
+("Older systems and Mondo 3.3"; not counted in the 62).
 
 ### Sources made to defeat a guess
 
@@ -1156,6 +1156,146 @@ One cell is one guest:
   `DIFF` lines into the classes below, and holds the restored machine against the
   layout besides ("The judge of a cell").
 
+### In the real rescue image
+
+`testvm/mondo/stick.sh` restores a saved backup in BackOtter's own Linux rescue image
+instead of the test rescuer: a `--test` image, on an overlay, whose console
+`holttest1d/img-boot.py` answers.  The steps are `rescuer.sh`'s, so that what differs from a
+cell is the image.  Its header has the options and the results.  Three things are its own:
+
+- **Which programs ran** is recorded by absolute path and SHA-256, and what was handed in
+  must be what runs.  A watcher in the image looks once a second at what runs, and a run in
+  which it didn't see bko-mondo is HARNESS.  (In the first three, 2026-12-27, it saw systemd
+  alone.  It gave all links in `/proc` to one `readlink`, and the image's, of uutils 0.12,
+  ends at the first that it can't read, as a kernel thread's: so it looks, the program itself
+  wasn't tried.)  The report says in which steps each program was seen.  The image of
+  2026-12-17 has neither bko-mondo nor `bzip2` nor `lzop` (seen); from the next one that is
+  built on they are in it (mondo-unpack.md, "In the rescue image").  With `IMAGE_ONLY=1`
+  nothing is handed in, and a missing program ends the run; so does a bko-mondo or bko-holt
+  that isn't the one of the image's record.
+- **No other disk may change.**  The backup's disk and one that has nothing to do with it
+  can be written to, and their ext4 says that its journal needs a replay.  A plain
+  `mount -o ro` changes such a disk (tried); both must have the same SHA-256 afterwards.
+- **The comparison** is `stick-judge.py`'s, on `judge.py`'s rules, for the backups of
+  2026-12-22, of whose sources only the files were recorded, and of two what `blkid`,
+  `sfdisk`, `tune2fs`, `xfs_info`, `pvs`, `lvs` and `efibootmgr` said: the same tools are
+  asked on the restored system.  Their files unpacked anew (2026-12-27, on Bigfoot, without a
+  boot stage) needed no rule that `judge.py` hadn't.  With the boot stage `rlvm` needed one, for
+  the SELinux user of GRUB's files (mondo-unpack.md, "btrfs, F2FS and NILFS2").  What nothing
+  was recorded of is called "not checked", in the last line after PASS too.  There is no run
+  without the files' record.
+- **A btrfs** is judged by the rules of a cell, the same functions of `judge.py`, with what
+  `volumes.py` read of the source (`--volumes`): the subvolumes with their numbers, read-only
+  flags and snapshots, the default one, the files in all of them, what is compressed, and what
+  lies below the mount points.  A lost subvolume or default one that an open point names is
+  "guessed wrong", as in a cell.  Without `--volumes` such a restore ends as HARNESS once the
+  layout is there, before a disk is written (seen), and `stick-judge.py` says HARNESS too.
+  Its profiles must be those that the source's `truth.txt` has from `btrfs filesystem df`.  Its
+  features, node size and checksum type nothing recorded: they are "not checked", and that open
+  point stays "guess".
+- **What btrfs leaves unpacked by itself** is proven for each file (`repack.py`).  Which files
+  btrfs packs goes by the kernel that writes them.  So once both records of the restored disk
+  are made, and it is still in the same machine, `stick.sh` has the image write each file that
+  was compressed on the source and isn't now once more: with plain writes, onto a new btrfs on
+  a blank disk of its own, made and mounted as the restored one was.  The record has for each
+  path the SHA-256 of what was read back from there, and whether btrfs packed it.
+  - `judge.py` takes a path only by its own line, with the SHA-256 of the restored file, that
+    says it stayed unpacked.  Any other path that lost its compression is COMPARE, even a
+    single one; btrfs's own mark (`FS_NOCOMP_FL`) still counts.  Size and kernel version excuse
+    nothing.
+  - The record counts only if it is of the same btrfs and the same kernel, by what others wrote
+    down; if the scratch btrfs had the same options, node size, sector size, checksum and
+    features; and if every file of up to the same size that did come back packed was packed
+    there too.  Else a btrfs that packs nothing would excuse all.  A file with a compression
+    property or flag of its own is never excused by it.
+  - **The restore must have used the source's compression**, or the record doesn't count: with a
+    weaker one the same files stay unpacked on the scratch btrfs too.  `restore/mounted` (findmnt,
+    before the files are unpacked) is held against what `mount` said in Mondo's log of the same
+    places: `compress`, `compress-force`, `nodatacow`, `nodatasum` and `max_inline`.  Another
+    value is COMPARE, also if no file lost its compression; what the log doesn't say is "not
+    checked", and then the record doesn't count.
+  - The scratch btrfs gets the restored one's features by `mkfs.btrfs -O`, each named, as
+    `bko-holt` does.  Not compared, since they have no say in what gets packed: the flags that
+    come from use (`DEFAULT_SUBVOL`, `COMPRESS_LZO`, `COMPRESS_ZSTD`), the options that each
+    mount has for itself (`noatime`, `nodev` and the like), and how the list of free space is
+    kept (`space_cache`).  Tried with 13 kinds of btrfs in the image and in the test rescuer
+    (`kinds/` of the records below): each gave a proof that `judge.py` can take.
+  - The restored disk is never written to for this: it is set read-only and mounted so, and its
+    counters of writes and discards must be the same afterwards, or there is no proof and the
+    run is HARNESS.  Tried in the test rescuer (`guards/` of the records below): a `dd` to that
+    disk, a scratch disk that isn't blank or is the restored one, and a restored system mounted
+    writable are each refused.
+  - `cell.sh` makes no such proof: a cell whose restore runs on a kernel like that is COMPARE.
+- **The mounts** of the restored system must have the options that Mondo's log has, all of them
+  and no other, as the layout took them from there.  The dump can't show that: `judge.py` lets
+  its options be fewer.  Until 2026-12-27 `stick-judge.py` didn't look at them, and a btrfs
+  without `compress=zstd` would have passed.  Where the log has no options for a mount, they are
+  "not checked".  The log's and the restored system's were the same in the four restores in the
+  image that are kept whole.
+- `stick-judge-test.py DIR` plants faults in the records of the restore of a btrfs below: 108
+  tests, none wrong (2026-12-27).  Among them: a path without proof, a proof with another
+  checksum, one that says that it packed, one made with other settings, and a restore with
+  another compression whose proof was made in the same way; each is COMPARE.  Others plant what
+  a sound restore can have, such as a default subvolume or `noatime` on `/home`, and stay a PASS.
+
+#### lzop and btrfs in the image
+
+2026-12-27, on `cinqcent`, with `IMAGE_ONLY=1` and the private test image of febc2ba57.  Records:
+`/home/m/mondostuff/stick3-20261227`, and of the first tries `stick2-20261227`.  **Both pass**, `lzop`
+twice and `btrfs` three times.  One fault of the product was found on the way, and is open.
+
+**`lzop`: pass**, with a backup of `debian12`.
+
+- **The backup**: `PACK="-L -3 -s 4480m" cell.sh debian12 backup`: 99 sets, all `.lzo`, two big
+  files, one ISO of 1.63 GB (`iso/`).  `debian12` is the smallest guest that fits: both its ext4,
+  `/boot` and `/`, have 4096-byte blocks by the dump.
+- **The image's own `lzop` unpacked it**: `/usr/bin/lzop` 1.04, whose SHA-256 (e9c46175...) is that
+  of the file in the image's list of files.  Nothing was handed in, bko-mondo has no unpacker for
+  lzop of its own, and the watcher saw that very program run during `room` and `unpack`.
+- **The restored system** started from its own disk alone, systemd `running`, no unit failed.  The
+  image, the backup and the bystander have the same SHA-256 as before.
+- **Every difference has a cause that is known from afio cells** ("Stage 2: what came out"):
+  the fractions of a second, times of access, names that Mondo can't back up, what it leaves
+  out, the device nodes, hard links between sets, holes, one lost inode flag (`+i`), what the
+  source wrote meanwhile, and what the boot stage writes.  The comparison has no COMPARE, and nothing "not checked".
+
+**The first try with `lzop` stopped at `mount`, and that fault is open.**  Its source was
+`debian13-old` (66 sets, `bko-mondo check --layout` read them all).
+
+- **The fault isn't `lzop`'s.**  `/boot` of that source is an ext4 of 1000 MiB with 1024-byte blocks,
+  without `orphan_file`.  The layout guesses that it has it (`ext_features`).  The image's mke2fs
+  1.47.4 then makes an orphan file of 1000 blocks, and the image's kernel 7.3 refuses to mount
+  that: "orphan file too big: 1024000".  Tried without a backup, in the image: refused with 600
+  and 1000 MiB; mounted with 512 MiB, with 4096-byte blocks, and without the feature.  In the
+  test rescuer (mke2fs 1.47.2, kernel 6.12) the file has a quarter of the size, and all of these
+  are mounted: so no cell met it.  An ordinary restore by `bko-holt load` of a machine with such
+  a file system, 1024-byte blocks, over 512 MiB and with `orphan_file`, should fail the same way
+  in this image (not tried).  Not mended: it is the product's, and the user's decision.
+- **The kept `report.txt` doesn't say so**: as the reason it has the end of `bko-holt`'s hint about
+  reporting a bug, and nothing of the orphan file.  `causes/orphan-image.txt` and
+  `restore/dmesg` have it.  Since then `stick.sh` and `cell.sh` give the error itself, and the
+  report has the kernel's words when it refuses a file system.
+
+**`btrfs`: pass.**  Not checked, since nothing recorded it on the source: the features, node size and
+checksum type of its btrfs.
+
+- **The backup** is the one of `debian13-sv` by Mondo 3.3 ("The restore of the backup by 3.3", below).
+  The restored system started from its own disk alone, systemd `running`.  The image, the backup
+  and the bystander are unchanged.
+- **As in the test rescuer**: `@rootfs` and `@home` are as they were.  `@old` and `@byhand` aren't
+  in the backup, though Mondo's log lists them; the snapshot, `.snapshots` and `srv/nested` are
+  directories; the default subvolume is the top level.  The four `btrfs.compression` came back.
+- **4,956 of 38,242 files that btrfs had compressed aren't now.**  In the test rescuer they were
+  4,850, each with btrfs's own mark that it was tried and got no smaller.  In the image none has
+  it, and the first try was COMPARE for that alone.
+- **The cause is the kernel, not the restore**, and that is now proven for each file by the rule
+  above.  Written anew on the image's kernel 7.3, with `compress=zstd:1` as in the restore, all
+  4,956 stayed unpacked, and all 15,649 others of up to 2,028 bytes got packed.  All three
+  restores had the same record, file by file; the third (`again/`) had its scratch btrfs made
+  with the features of the restored one, and its compression held against the source's.  It took
+  7 seconds, and the restored disk's counters didn't move.  An earlier test by hand had the same
+  outcome, and on 6.12 the same files as in its cell (`causes/packed.txt` of `stick2-20261227`).
+
 ### The backup recipe
 
 What the trials needed (seen, `/home/m/mondostuff/trial-*`):
@@ -1201,6 +1341,152 @@ finishes, and the mountlist still has the ESP at `/efi` alone.
 None of these changes what a record says, but for `mr-parted2fdisk`: the real
 one can print another table.  One cell of stage 2 also runs the original and
 keeps both texts.
+
+### Older systems and Mondo 3.3
+
+Nobody has a real backup of Debian 11, Rocky
+Linux 9 or openSUSE Leap 15.6 here, nor one by Mondo 3.3.  `testvm/mondo/old.sh NAME PORT`
+makes them, the whole system each, and holds what `bko-mondo unpack --target` writes
+against the source.  There is no restored machine, so this proves the reading and nothing
+of a layout.  The one by 3.3 was restored as a whole system besides: "The restore of the
+backup by 3.3", below.
+
+| NAME | From | Mondo | Options | |
+|---|---|---|---|---|
+| `debian11` | the maker's cloud image | 3.2.2 | | afio, bzip2 |
+| `rocky9` | the same, the one with LVM | 3.2.2 | `-R -G -3` | star, gzip |
+| `leap15.6` | the same | 3.2.2 | `-Y -3` | afio, lzma |
+| `debian13-sv` | the disk that `cell.sh debian13-sv made` leaves | 3.3 | `-Y -3` | afio, xz |
+
+- **The images** are in `testvm/mondo/clouds.tsv`, with the maker's checksum list.
+  `cloud-fetch.sh NAME DIR` downloads one, from the hosts in the table only; its SHA-256
+  then goes into the table, and `old.sh` takes no image without that.  The machine gets a
+  key made for the run, and no password.  It is never published.
+- **Debian 11's packages**: seen on 2026-12-27, security.debian.org still lists the security
+  updates of bullseye, but seven of the files that the guest needs are gone there (404).
+  Debian's archive has them, so `old.sh` takes these lists and files from there.  The rest of
+  bullseye still comes from deb.debian.org, and from the archive once that has no lists either.
+  Signatures are always checked.  The lists' date is not, for the lines of the archive alone.
+  Tried with apt on another machine: all 111 files that the packages then asked for are there,
+  and without Debian's key apt refuses the list.
+- **What is compared**: `unpacked.py`, by the reasons of `judge.py`, but none that has to do
+  with a layout or with bko-holt's boot stage.  A subvolume that no mount of the source's
+  fstab shows is in neither tree: `comparison.txt` has a line `known gap` for each, with the
+  number of its files, and says whether the log on the medium lists it.  The result says
+  how many there are: with `debian13-sv` two are right, `@old` and `@byhand`.
+- **btrfs's own property** `btrfs.compression` can't be set on the ext4 that `old.sh` unpacks
+  onto.  With `debian13-sv` `unpack` says so of 4 paths, and they come back without it.  That is
+  the test's doing.  `unpacked.py` takes it as a reason only for a path that was on a btrfs,
+  had the property, lost nothing else, and is on no btrfs now, by `fsmeta.py`'s word for each
+  file.  `unpack`'s own report must also say of that same path that the property is not
+  supported.  A property that is lost without a word stays `COMPARE`, and `unpacked-test.py`
+  takes such lines out of the report to try it.  The run of 2026-12-27 is from before that
+  rule: its report says `COMPARE`, and judged again it is `READ`.
+- **`rocky9`, the first run** (2026-12-27): every regular file that the system hadn't written
+  to since came back with the source's contents.  What else differed, and why:
+  - a socket, which star doesn't store; and room that journald had set aside, which star saves
+    as a hole (mondo-unpack.md, "star sets" and "Holes").  `judge.py` reads star's own word
+    in the log.  Of the hole it reads the map and the data in the set: the length, the bytes
+    of holes and the SHA-256 of the file that they make must be those of the restored one;
+  - the ESP a second time, at `/efi` (mondo-unpack.md, "The ESP twice").  `unpacked.py` allows
+    it only if the log has both mounts, and if each file is as at `/boot/efi`;
+  - the stand-ins of the maker's image in `/dev` (mondo-unpack.md, "Two more systems");
+  - the modes on the FAT at `/boot/efi`: the test's own fault.  `rescuer.sh` mounted it without
+    the `umask=0077` of the source's fstab, so the record had 0755 where Mondo saw 0700.  It
+    goes by fstab now; the records of that run still have it.
+
+  **A source's record made before that change (cbe8eafaa, 2026-12-27) can't be used again**
+  if the machine's fstab gives its FAT a `umask`, `fmask`, `dmask`, `uid` or `gid`.  The
+  restored disk is always recorded anew, so its FAT would have 0700 where the old record has
+  0755, and each path there would be a false `COMPARE`.  `cell.sh GUEST restore` keeps the old
+  `src-meta.json.gz`, and `stick.sh --src` takes the one it is given.  Make the record of the
+  source again first, with today's `rescuer.sh`, or the whole backup if its disk is gone.
+  Known to be such: `debian13-4kn`, `elementary8` and `kali` of stage 2, and `fedora44-uefi`
+  of stage 3.  Two old records, one of each side, still fit each other.
+
+  Two lines of that run's own report stay `COMPARE`: it is from before `bko-mondo` was mended
+  (2026-12-27), and calls the socket "gone or unreadable".  `unpacked-test.py DIR` plants
+  faults in the records of that run, of `leap15.6`, and of `debian13-sv` by 3.3.  With the plants for all this
+  `judge-test.py` has 382 tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves
+  have older reports) and 81 on stage 3 (`judged-final`), none wrong.
+- **`leap15.6`, the first run** (2026-12-27): every difference has its reason.  New is
+  libblkid's cache in `/dev`; the stand-ins of the maker's image are there too, as on `rocky9`
+  (mondo-unpack.md, "Two more systems").  `unpacked.py sets` asks for the set with the cache and
+  with `blkid.conf`, since `compare` reads both files in it.
+- **A layout** that is refused, with a code and status 3, is no failure.  With any other
+  end but 0 and 4, `layout-result` and the result say `FAILED`.
+- **A backup that never ends**: Mondo asks some questions without end, and its log fills the
+  RAM disk.  Above `ROOM` the run stops it; `log/tails` has the ends of its logs.
+- **Mondo 3.3** is the development snapshot of 2026-03-07.  As it is, it makes no backup on
+  any machine: `src33.sh` says what is changed for that, in five places, and `recipe.sh`
+  works around two more faults (`MONDO=3.3`).  None changes a record.  Tried on 2026-12-27
+  with a small backup (`-I`) on an ARM machine, in namespaces of its own and with stand-ins
+  for disks, mounts and btrfs: Mondo finished, and `bko-mondo check` found no damage.
+  That backup had few sets.  The first whole system, `debian13-sv` with 117 sets, had all of
+  them saved, and then Mondo waited without end: the counters that its threads share lie
+  among the bits that say which set is ready, and set 32 changes the count of threads that
+  run.  That is the fifth change.  Tried the same day, on an ARM machine, with a stand-in for
+  Mindi and sets of 1 MiB instead of 16, so that little data makes many: without the change,
+  31 sets finished and 46 never did; with it, 101 sets (a BIOS machine) and 201 (UEFI)
+  finished, with big files, the ISO and the clean-up.  The same day the whole `debian13-sv` was
+  backed up with it on the farm: 117 sets, one ISO of 1.7 GB, in 11 minutes.
+
+#### The restore of the backup by 3.3
+
+2026-12-27, on `czerny`: **pass**, in the first try.  That backup of `debian13-sv` was restored
+onto a blank disk by the steps that the page prints.  The system started from that disk alone,
+systemd `running`, and the judge is the one of every other cell.  No rule was added to it for
+this.  `bko-mondo` and `bko-holt` are those of c930b72aa.
+
+- **How**: `cell.sh debian13-sv kept OLD MADE`.  OLD is what `old.sh` left, with the ISO file
+  (its `ISO=N`); MADE is what `cell.sh debian13-sv made` left of the source.  The cell puts
+  the ISO file on a disk, takes the records of the source from OLD, and goes on as `restore`
+  does.  How the backup was made it reads in Mondo's log: `-3 -Y -s 4480m`.
+- **What is weaker than in another cell**: `old.sh` doesn't write down the state of the running
+  source (units, mounts, swap, changed packages).  So the restored system is held against the
+  state of MADE: the same disk, two and a half hours earlier, before Mondo and its packages were
+  on it.  `cell.sh` checks that both have the same file systems on the same partitions.  The
+  dump and the files are those of the source at the backup.  The source's disk is gone.
+- **Lost, as the page says** (`btrfs_lost`, `btrfs_default`): `@old` and `@byhand` aren't in the
+  backup, one file with two names in each.  The log of 3.3 lists both, but Mondo saves what it
+  finds in the directories, and nothing had mounted these two.  (In stage 3 `@byhand` was mounted
+  by hand, and came back.)  The snapshot, `.snapshots` and `srv/nested` come back as directories
+  with their files.  The default subvolume is the top level now, and was `@rootfs`.  `judge.py`
+  says of a lost subvolume that Mondo's log lists it, if it does; that excuses nothing.
+- **`btrfs.compression` came back** on all 4 paths, with the source's value: `srv/packed`,
+  `srv/packed/fewer`, and in the snapshot `srv/packed` and `srv/packed/numbers`.  Both files are
+  packed again.  `unpack` had nothing to say of it.
+- **The features of `/boot`'s ext4** were guessed right, `metadata_csum_seed` too.  In the cells
+  by 3.2.2 that one is off: it needs GRUB 2.12, and 3.2.2's `bootloader.ver` is empty (seen, in
+  `debian13-sv`'s of 2026-12-27).  3.3's says `grub-install (GRUB) 2.12-9+deb13u4`.
+- **Packed by btrfs**: 33,392 of 38,242 files again.  The other 4,850 btrfs tried after the
+  restore, and they got no smaller; 3 are packed that weren't.
+- **Else** it differs in what "Stage 2: what came out" names for afio, such as the fractions of
+  a second.  The restored system uses 1.65 GB.
+- **What it doesn't prove**: 3.3 with another system, with UEFI, with star or another packer,
+  or without the repair of its counters, without which it makes no backup of this size.  It is
+  one restore, and no row of `matrix.tsv` goes by it.
+
+What 3.3's media have that 3.2.2's haven't (source, `mindi` 1473 to 1530 and 2417 to 2455;
+all but `mbr.bin` seen in that small backup, and the first two in the one of `debian13-sv`).
+bko-mondo reads none of it today:
+
+- the log on the medium has the whole of `btrfs subvolume list -a /`, below "btrfs
+  subvolumes layout is:": every subvolume with its number and its parent, those too that
+  nothing mounts.  With 3.2.2 such a one is lost without a word of it in the records;
+- `tmp/create-btrfs-subvol`, `tmp/mount-btrfs-subvol` and `tmp/umount-btrfs-subvol` in
+  `all.tar.gz`: scripts.  They are right only where a single subvolume lies directly in
+  the top of the btrfs, as openSUSE's `@`; with Debian's `@rootfs` and `@home` the names
+  run into one another.  The list in the log is the better source;
+- both only if fstab has `subvol=` as the *first* option.  `old.sh` puts it there;
+- `tmp/mbr.bin` and `tmp/gptmbr.bin`, syslinux's, if the machine has them: nothing of the
+  machine's own.
+
+Other differences: `-Y` makes `.xz`, not lzma, though the record is still `use-lzma`; with
+`-z` there is no list of ACLs, for the program is looked up by a wrong name, but the lists
+of attributes have the ACLs in them; `mountlist.txt` has one line for a btrfs that fstab
+mounts several times, where 3.2.2 has several that run on; and `bootloader.ver` has GRUB's
+version.  bko-mondo read all of these in the backup of `debian13-sv`.
 
 ### Judging a guess
 
@@ -1371,9 +1657,19 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 52 on those of
+hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 81 on those of
 stage 3, none wrong (2026-12-27): records of stage 2 that are made into a btrfs, on both
 sides, since no kept cell of that stage has one.
+
+It has to be given the newest judgement of the cells, by its name:
+
+    judge-test.py /home/m/mondostuff/stage2 judged-a7a36efe
+    judge-test.py /home/m/mondostuff/stage3 judged-final
+
+Without the name it takes the layouts of the day of the restore.  Those of stage 2 are of an
+older bko-mondo, and then `devuan6`, `elementary8` and `kali` are wrong as they were kept (seen):
+two layouts don't say yet that `/media` is left out, and for the third bko-mondo's tests had no
+reason yet for the name of an LVM device.
 
 **A class for what the source changed meanwhile: "as Mondo read it".**  The source runs
 while it is backed up, and its record is made after that.  So a file can have another mode,
@@ -2111,6 +2407,8 @@ under the 80 GiB that must stay free.
    `stick/*.sh`; the finished image wasn't looked at.
    *Recommended: check the image before stage 2; add what is missing in the
    next image round.*  Until then cells bring the programs along.
+   **Decided** (the user, 2026-12-27): `bzip2` and `lzop` go into the image;
+   `xz` is there (mondo-unpack.md, "In the rescue image").
 7. **The systems real Mondo backups come from.**  RHEL, Oracle Linux, SLES,
    Debian 11, CentOS 7, Leap 15 and older ones are refused, as bko-holt itself
    doesn't support them (seen: `load` refuses the name too).  Their files can be

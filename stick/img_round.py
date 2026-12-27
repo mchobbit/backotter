@@ -30,7 +30,8 @@ platform's action, deals the build units and writes RUN/plan.json.
    repository), and have each bko-holt commit of RESCUE_HOLT_FLOORS (the flags and api features
    bko-rescue passes or asks for: --only-disk, --wipe-secret, --ssh-key, --repo-file, their features) that
    rescue-bin's has, or the plan is refused; a bko-rescue without a bko-holt is refused, and so is
-   a bko-holt without a bko-rescue.  bko-backup's bundle, backup-bin (docs/design/bko-backup.md,
+   a bko-holt without a bko-rescue.  A Linux image that is built carries bko-mondo too, which must be
+   there, of holt-bin/linux/COMMIT's own commit (mondo_check), or the plan is refused.  bko-backup's bundle, backup-bin (docs/design/bko-backup.md,
    BB13), goes out with the round (stick/backup-tarball.sh), in no image: where the reference has one,
    it must be sealed (a SHA256SUMS that names and matches each linux-ARCH/'s three programs), its
    bko-holt and rustic-bko the reference's holt-bin's and bko-bin's, and its bko-holt's commit
@@ -529,6 +530,23 @@ def rescue_check(commits, plats, ancestor=is_ancestor):
     return bad, warn
 
 
+def mondo_check(commits):
+    """Why no Linux image can be built from the reference's holt-bin, or None: the image carries bko-mondo
+    (docs/design/mondo-unpack.md, "In the rescue image"), and it and bko-holt must be of one commit.
+    COMMITS is the facts' (their linux: mondo, mondo_why and mondo_bin; without them, from an older
+    stick/, none)."""
+    c = (commits or {}).get("linux") or {}
+    hc, mc = c.get("holt"), c.get("mondo")
+    again = f"stick/img-refresh-holt.sh {hc or 'COMMIT'} CODE linux, with build-holt.sh's HOLT_CRATE=mondo build of that commit"
+    if not c.get("mondo_bin"):
+        return f"holt-bin has no bko-mondo (or the reference's stick/ is older and gives none: sync it): {again}"
+    if c.get("mondo_why"):
+        return f"{c['mondo_why']}: {again}"
+    if not hc or mc != hc:
+        return f"holt-bin's bko-mondo is of commit {_short(mc)}, its bko-holt of {_short(hc)}: {again}"
+    return None
+
+
 # The same of bko-backup, which asks its bundle's bko-holt for each, whatever its own commit.
 BACKUP_HOLT_FLOORS = (
     ("ea96aaaa", "--repo-file and the api feature repo_file, for a REST server that wants a login"),
@@ -726,6 +744,10 @@ def plan_round(gathered, builders, ref, rows, opts, today, table=None, ancestor=
     if bad:
         plan["refused"] = ("bko-rescue doesn't go with bko-holt (rescue-tui.md, RT9): "
                            + "; ".join(f"{p}: {w}" for p, w in bad.items()))
+        return plan
+    why = mondo_check(rf.get("commits")) if "linux" in built else None
+    if why:
+        plan["refused"] = f"bko-mondo doesn't go with bko-holt (mondo-unpack.md): linux: {why}"
         return plan
     bbad, bwarn = backup_check(rf, ref, ancestor)
     if bbad:

@@ -482,6 +482,8 @@ class Child(unittest.TestCase):
         for sig, rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
             with self.subTest(sig=sig):
                 def pending(sig=sig):      # as spawn() starts it: blocked; and one is there already
+                    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                        signal.signal(s, signal.SIG_DFL)    # (ignored, as nohup leaves one, it is dropped: never pending)
                     signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
                     os.kill(os.getpid(), sig)
                 r = subprocess.run([sys.executable, "-B", self.child, self.tmp, "--", "touch", os.path.join(self.tmp, "ran")],

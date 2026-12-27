@@ -26,15 +26,22 @@ testvm/janitor-rules.tsv keeps it.  Chopin, because it is the fleet host
 every OtterGrind1 names and already the one that holds vm-update's fleet lock.
 
 take:    makes the claim; refused (exit 2) while another owner's claim is
-         unexpired.  Taking your own live claim again refreshes it (idempotent).
+         unexpired.  Taking your own live claim again with the same purpose
+         refreshes it (idempotent); with another purpose, an empty one too, it
+         is refused (exit 2): one controller's sessions share its label, and
+         the claim may be another session's.  Release it first, when its job
+         has ended.  A last " until TIME" is no part of the purpose: a grind
+         relaunched with a new end takes its own claim again.
 refresh: moves `expires` to now + H hours; refused when the claim is not yours.
-         An expired claim of yours is taken again (if nobody took it meanwhile).
+         An expired claim of yours is taken again (if nobody took it meanwhile),
+         its purpose kept.
          Exit 0 therefore means "the claim is ours now": it is the gate the
          OtterGrind1 script uses before sync-hosts.sh and t2 runs (`check`
          also exits 0 when the claim is free, so it is no proof of holding it).
 release: removes your claim; nothing to release is exit 0; another owner's is
          refused.
---force: take or release over another owner's claim.  Only for the user,
+--force: take or release over another owner's claim, or take over your own
+         claim for another purpose.  Only for the user,
          never in an unattended run; the history records it.
 
 Every change is done on Chopin under flock(2) on farm-claim/.lock (held for
@@ -62,6 +69,7 @@ internal disk is SERIAL), in place of the farm's: the same protocol, in a
 directory of its own, /bkoscratch/test2/testbed-claim/SERIAL (TESTBED_CLAIM_DIR
 in place of testbed-claim's path; FARM_CLAIM_DIR isn't read).  The two kinds
 know nothing of each other.  What differs:
+- take on this machine's own live claim refreshes it, whatever the purpose.
 - Ours is the machine id ALONE: the sessions of one controller share its
   testbed claims (backshot1's local lock separates them), whatever their
   labels.  The label only says who: --owner, else FARM_CLAIM_OWNER, else
@@ -147,6 +155,9 @@ op, force = req["op"], req.get("force")
 testbed = req.get("testbed")
 if testbed:     # the machine alone, never the label
     clash, mine = False, this_machine
+# The farm's claim, ours and live, for another job than this take's.
+job = lambda p: str(p or "").rpartition(" until ")[0] or str(p or "")
+other_job = live and mine and not testbed and op == "take" and job(req.get("purpose")) != job(cur.get("purpose"))
 out = {"now": iso(now), "claim": cur, "live": live, "mine": mine, "rc": 0, "said": ""}
 
 def hist(what, c):
@@ -199,12 +210,15 @@ elif op == "check":
 elif op == "take":
     if live and not mine and not force:
         out.update(rc=2, said=held())
+    elif other_job and not force:
+        out.update(rc=2, said="yours already until %s, for %s: release it first, if that job has ended" % (
+            cur.get("expires"), json.dumps(cur.get("purpose") or "")))
     elif testbed and cur and not mine and not force and not req.get("takeover"):
         out.update(rc=4, said="expired, was " + held() + " [another machine's: look on the testbed for a detached "
                                                          "backup or restore first, then --takeover]")
     else:
-        c = claim(cur if (live and mine) else None)
-        what = "FORCED take over %s" % (cur or {}).get("owner") if (live and not mine) else ("refresh" if (live and mine) else "take")
+        c = claim(cur if (live and mine and not other_job) else None)
+        what = "FORCED take over %s" % (cur or {}).get("owner") if (live and not mine or other_job) else ("refresh" if (live and mine) else "take")
         if testbed and cur and not live and not mine:
             what = "take over the expired claim of %s@%s" % (cur.get("owner"), cur.get("machine"))
         hist(what, c)
@@ -214,6 +228,8 @@ elif op == "refresh":
         out.update(rc=2, said=(held() if (live or clash) else "no claim of %s to refresh" % (
             "this machine" if testbed else req["owner"])))
     else:
+        if not testbed:
+            req["purpose"] = req.get("purpose") or cur.get("purpose")
         c = claim(cur if live else None)
         hist("refresh" if live else "retake", c)
         out.update(claim=c, live=True, mine=True, said="refreshed until %s" % c["expires"])

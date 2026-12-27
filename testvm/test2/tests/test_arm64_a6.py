@@ -921,3 +921,7 @@ class CorpusStage(unittest.TestCase):
         p, detail = self.body("--from-run", "r0")
         self.assertEqual(p.returncode, 1)
         self.assertIn("no HoltTest1 records", detail)
+
+
+if __name__ == "__main__":
+    unittest.main()

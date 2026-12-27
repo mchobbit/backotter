@@ -28,7 +28,7 @@ FAMILY_ALL = {"stic": "SticTest2All", "holt": "HoltTest2All", "gate": "GateTest2
 GB = 1e9
 STANDS = "another host's PASS stands"    # (the plan's note: a gate layer one host of a class ran for the others)
 PLAN_NOTES = ("verdict changed", "the fork heads' round", "testvm/test2/", "no round", "inputs differ", "disk differs",
-              "fingerprint rules", "not in any spec", "not in a bare", "no section ", "bko-rescue ", STANDS)
+              "fingerprint rules", "not in any spec", "not in a bare", "no section ", "bko-rescue ", "held (", STANDS)
 
 
 def fmt_min(s):

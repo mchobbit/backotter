@@ -576,7 +576,7 @@ fn small<T>(file: Option<&Small>, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>
     }
 }
 
-fn parsed<T>(section: &Found<Vec<u8>>, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+pub(super) fn parsed<T>(section: &Found<Vec<u8>>, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
     match section {
         Found::Here(text) => from(f(text)),
         Found::Absent => Found::Absent,

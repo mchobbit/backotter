@@ -20,10 +20,19 @@
 # time check skip changed files).  Files there that the repository doesn't
 # have stay, unless --delete removes them (from testvm/ and stick/
 # only: the rest of ~/backotter-work, vms, results and binaries, is never
-# touched).  Each copy then gets a .backotter-commit: the commit it's of,
-# with .dirty if it had uncommitted changes here (make-img*.sh put it in the
-# images' names).  --dry-run lists what would change.  BKO_WORK_REMOTE names the
-# directory on the hosts instead (relative to the login's home, or absolute).
+# touched).  Each copy then gets a .backotter-commit: the commit it's of
+# (make-img*.sh put it in the images' names).  It is removed before the copy
+# and written after it only if HEAD and the uncommitted changes here are still
+# what they were before; else that host fails: run it again.  A host without
+# one holds a copy that broke off, of no commit.  og2's build output
+# (testvm/og2/targets/target) is left out.  --dry-run lists what would change.
+# BKO_WORK_REMOTE names the directory on the hosts instead (relative to the
+# login's home, or absolute).
+#
+# Uncommitted changes in testvm/ or stick/ (new files too, ignored ones not):
+# a real sync is refused (exit 1) and names them; --dry-run is not.
+# SYNC_HOSTS_IGNORE_DIRTY=1 copies them anyway, .dirty on the commit: for the
+# user only, never in an unattended run.
 #
 # The farm claim (testvm/ottergrind/farm-claim; CLAUDE.md "Two controllers"):
 # while another owner holds it, a real sync is refused (exit 1), since the
@@ -69,14 +78,24 @@ else
     done
 fi
 
-# The commit each copy is of, for what on the hosts names it (make-img*.sh's
-# dev.DATE.COMMIT image names), with .dirty when the directory has
-# uncommitted changes here: written as DIR/.backotter-commit after the copy.
-stamp() {
-    local c
-    c=$(git -C "$repo" rev-parse --short=7 HEAD 2>/dev/null) || return 0
-    [[ -z $(git -C "$repo" status --porcelain -- "$1" 2>/dev/null) ]] || c+=.dirty
-    echo "$c"
+# HEAD's commit, then git status's line for each uncommitted change in
+# testvm/ and stick/; nothing when git fails.
+tree_state() {
+    local c d
+    c=$(git -C "$repo" rev-parse --short=7 HEAD) &&
+        d=$(git -C "$repo" status --porcelain --untracked-files=normal -- testvm stick) &&
+        echo "$c${d:+$'\n'$d}"
+}
+state_ok() {  # may the tree be copied for real?  $1: its tree_state
+    [[ -n $1 ]] || { echo "sync-hosts: refused, git can't say which commit $repo is at" >&2; return 1; }
+    [[ $1 == *$'\n'* && ${SYNC_HOSTS_IGNORE_DIRTY:-} != 1 ]] || return 0
+    echo "sync-hosts: refused, uncommitted changes (commit them, or wait for the session they belong to):" >&2
+    echo "${1#*$'\n'}" >&2
+    return 1
+}
+unmoved() {  # is the tree still at tree_state $1, for the stamp of $2's copy?
+    [[ $(tree_state) == "$1" ]] ||
+        { echo "sync-hosts: $2: HEAD or the uncommitted changes here moved during the copy: run it again" >&2; return 1; }
 }
 dry=no
 for f in ${flags[@]+"${flags[@]}"}; do [[ $f == --dry-run ]] && dry=yes; done
@@ -99,17 +118,27 @@ claim_ok() {  # the farm claim lets this machine sync: free, expired or ours
            return 0 ;;
     esac
 }
-[[ $dry == yes ]] || claim_ok || exit 1
+[[ $dry == yes ]] || { state_ok "$(tree_state)" && claim_ok; } || exit 1
 
+# The commit each copy is of, for what on the hosts names it (make-img*.sh's
+# dev.DATE.COMMIT image names): both removed before the copy, written after it.
+stamps="'$remote/testvm/.backotter-commit' '$remote/stick/.backotter-commit'"
+unstamp="rm -f $stamps"
+[[ $dry == no ]] || unstamp=:
 failed=()
 for host in "${hosts[@]}"; do
     echo "== $host:$remote"
+    now=$(tree_state) || true
+    commit=${now%%$'\n'*}
+    [[ $now == "$commit" ]] || commit+=.dirty
     # shellcheck disable=SC2029  # $remote is meant to expand here
-    if ssh -o BatchMode=yes "$host" "mkdir -p '$remote'" &&
+    if { [[ $dry == yes ]] || state_ok "$now"; } &&
+        ssh -o BatchMode=yes "$host" "mkdir -p '$remote' && $unstamp" &&
         rsync -rlp --checksum ${flags[@]+"${flags[@]}"} --exclude __pycache__ --exclude '*.pyc' \
-            --exclude .DS_Store --exclude .backotter-commit "$repo/testvm" "$repo/stick" "$host:$remote/" &&
-        { [[ $dry == yes ]] || ssh -o BatchMode=yes "$host" \
-            "printf '%s\\n' '$(stamp testvm)' > '$remote/testvm/.backotter-commit' && printf '%s\\n' '$(stamp stick)' > '$remote/stick/.backotter-commit'"; }; then
+            --exclude .DS_Store --exclude .backotter-commit --exclude /testvm/og2/targets/target \
+            "$repo/testvm" "$repo/stick" "$host:$remote/" &&
+        { [[ $dry == yes ]] || { unmoved "$now" "$host" &&
+            ssh -o BatchMode=yes "$host" "echo '$commit' | tee $stamps >/dev/null"; }; }; then
         :
     else
         failed+=("$host")

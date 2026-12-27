@@ -1068,8 +1068,13 @@ first, so the shipped bko-rescue has every bko-holt it needs
           --guest dragonfly6 --guest omnios58 --guest haiku6 --field name)    # a hosts.json name
     H=$(. testvm/hosts.sh && hosts_get "$N" ssh)                               # its m@HOST.local
 
-    # 3. holt-bin at C, from HoltTest2's build of CODE on N (refused if N has no holt-bin/CODE)
-    ssh "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
+    # 3. bko-mondo at C (since 2026-12-27; the Linux image carries it, mondo-unpack.md, "In the rescue
+    #    image"), then holt-bin at C, from HoltTest2's build of CODE on N (refused if N has no
+    #    holt-bin/CODE, or no bko-mondo of C)
+    git archive --add-virtual-file="COMMIT:$C" "$C" LICENSE mondo holt/src |
+        ssh "$H" 'd=backotter-work/mondo-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
+    ssh -n "$H" "HOLT_CRATE=mondo backotter-work/testvm/holttest1d/build-holt.sh --reserved mondo-${C:0:8} linux &&
+        backotter-work/stick/img-refresh-holt.sh $C $CODE"
 
     # 4. bko-rescue at C for the seven, then rescue-bin; any failure stops before the refresh
     P=$(testvm/test2/gate/rescue-pass "$C")   # gate:rescue's PASS; none: t2 GateTest2 rescue, then this again
@@ -3851,9 +3856,10 @@ refreshed: the seven run once per refresh.  The last plain-mode PASS by hand
 took 2.4 guest-minutes on debian13, 6.3 on freebsd15,
 5.1 on netbsd11, 4.7 on openbsd8, 16.8 on dragonfly6, 21.4 on omnios60 and
 5.2 on haiku6: **62 for all seven**, and 21 minutes at least, omnios60's, for
-a run that has them all.  HoltTest2All runs them; SweepTest2 doesn't
-(`holt.rescue.in_sweep`: CLAUDE.md says not to widen it, and it has no
-ImgTest2 child).
+a run that has them all.  HoltTest2All runs them, and since 2026-12-27
+SweepTest2 (`holt.rescue.in_sweep`; the user's exception to "Do not widen
+SweepTest2"), about 65 guest-minutes a sweep.  A sweep with rescue-bin behind
+bko-holt names them as not runnable, and is complete without them.
 
 **What ImgTest2 asks** (plan.py's `judge_rescue`; the row's
 `refuse:bko-rescue`).  An image built from 2026-12-24 on (its file name's

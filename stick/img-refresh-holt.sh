@@ -11,11 +11,25 @@
 # one; the set's directory is flocked while it does, so two refreshes don't
 # cross.
 #
+# linux and linux-arm64 get bko-mondo too, which the Linux image carries
+# (docs/design/mondo-unpack.md, "In the rescue image"): from MONDO_BUILD
+# (default /bkoscratch/mondo-build/bin), PLATFORM/bko-mondo and its
+# bko-mondo.build, as build-holt.sh's HOLT_CRATE=mondo writes them.  Its .build
+# must name this binary and COMMIT itself (no older commit is taken for it, as
+# one is for bko-holt).  Missing, or another commit's, it refuses the refresh
+# before anything is written, so a new bko-holt never lands beside an older
+# bko-mondo.  Both land while COMMIT is gone, and with them their record,
+# holt-mondo: "commit HEX", then the SHA-256 of each and its path in the image.
+# Nothing but this script, img-xcopy.sh and promote-bins.sh writes one: the
+# image's build takes no bko-holt or bko-mondo that isn't the record's.
+# SHA256SUMS has a line for each program.
+#
 # PLATFORMs default to all seven.  linux-arm64 is refreshed only when named
 # (docs/design/arm64.md A2: no image takes it, HoltTest2 doesn't build it; put
 # build-holt.sh linux-arm64's bko-holt and bko-holt.build in CODE/linux-arm64/
 # first), for backup-bin's arm64 bundle (stick/img-refresh-backup.sh); its
-# directory gets a SHA256SUMS of its own too, as every set's linux-arm64/ has.
+# directory gets a SHA256SUMS of its own too, as every set's linux-arm64/ has
+# (of bko-mondo and holt-mondo too).
 # Every source is checked before anything is written.  linux-arm64's, put there
 # by hand, against its bko-holt.build, which must name this binary and COMMIT;
 # every other against its line in CODE/SHA256SUMS: no SHA256SUMS, or no line for
@@ -65,6 +79,7 @@ if [[ ${T2_HOST_ROOT:-/bkoscratch/test2} != /bkoscratch/test2 ]] && same_dir "$W
     die "T2_HOST_ROOT=$T2_HOST_ROOT is a test's, and $W/holt-bin is the real set: set BKO_WORK to a world"
 fi
 SRC=$HR/holt-bin/$CODE
+MB=${MONDO_BUILD:-/bkoscratch/mondo-build/bin}
 [[ -d $SRC ]] || die "no $SRC"
 [[ $# -gt 0 ]] || set -- $ALL
 if [[ $* != linux-arm64 ]]; then   # (its bko-holt.build says what it is)
@@ -92,6 +107,20 @@ if [[ -d $I ]]; then   # (C10: a round's lock, shared and held to the end of thi
     flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"
 fi
 rel() { if [[ $1 == linux ]]; then echo bko-holt; else echo "$1/bko-holt"; fi; }
+has_mondo() { [[ $1 == linux || $1 == linux-arm64 ]]; }
+declare -A msum=()   # each bko-mondo's, as checked
+# note FILE.build KEY: its value.
+note() { awk -v k="$2" '$1 == k { print $2; exit }' "$1"; }
+check_mondo() {  # P
+    local f=$MB/$1/bko-mondo want c got
+    [[ -f $f && -f $f.build ]] ||
+        die "no $f with its bko-mondo.build: the Linux image carries bko-mondo, of bko-holt's commit: build it from ${COMMIT:0:12} (HOLT_CRATE=mondo build-holt.sh $1), or name MONDO_BUILD"
+    want=$(note "$f.build" sha256) c=$(note "$f.build" commit)
+    got=$(sha256sum "$f" | cut -d' ' -f1)
+    [[ $got == "$want" ]] || die "$f is ${got:0:12}, bko-mondo.build says ${want:0:12}"
+    [[ $c == "$COMMIT" ]] || die "$f was built from commit ${c:-none}, not ${COMMIT:0:12} (bko-mondo.build): build it again from COMMIT"
+    msum[$1]=$got
+}
 for p; do
     [[ " $KNOWN " == *" $p "* ]] || die "PLATFORM: one of $KNOWN, not '$p'"
     f=$SRC/$(rel "$p")
@@ -124,6 +153,7 @@ for p; do
     [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
     fi
     sum[$p]=$want
+    ! has_mondo "$p" || check_mondo "$p"
     if [[ -d $I ]]; then   # (held to the end of this script: no build starts under the copy)
         exec {lk}>>"$I/.lock-$p" || die "can't open $I/.lock-$p"
         flock -n "$lk" || die "a build of $p is under way ($I/.lock-$p is held)"
@@ -133,26 +163,44 @@ done
 mkdir -p "$W/holt-bin" && exec {sl}<"$W/holt-bin" || die "can't open $W/holt-bin"
 flock -w 300 "$sl" || die "another refresh holds $W/holt-bin"
 rm -f "$W/holt-bin/SHA256SUMS" || die "can't remove $W/holt-bin/SHA256SUMS"
+# mondo_copy P: bko-mondo, as checked, and the record of the two to their temporary names in the set.
+mondo_copy() {
+    has_mondo "$1" || return 0
+    local d=$W/holt-bin/$1
+    cp "$MB/$1/bko-mondo" "$d/.bko-mondo.tmp.$$" && chmod 755 "$d/.bko-mondo.tmp.$$" &&
+        [[ $(sha256sum "$d/.bko-mondo.tmp.$$" | cut -d' ' -f1) == "${msum[$1]}" ]] &&
+        printf 'commit %s\n%s  /usr/local/bin/bko-holt\n%s  /usr/local/bin/bko-mondo\n' "$COMMIT" "${sum[$1]}" "${msum[$1]}" \
+            >"$d/.holt-mondo.tmp.$$" && chmod 644 "$d/.holt-mondo.tmp.$$"
+}
+mondo_land() {
+    has_mondo "$1" || return 0
+    local d=$W/holt-bin/$1
+    mv -f "$d/.bko-mondo.tmp.$$" "$d/bko-mondo" && mv -f "$d/.holt-mondo.tmp.$$" "$d/holt-mondo"
+}
 ex=0
 for p; do
     d=$W/holt-bin/$p
     if mkdir -p "$d" && cp "$SRC/$(rel "$p")" "$d/.bko-holt.tmp.$$" && chmod 755 "$d/.bko-holt.tmp.$$" &&
        [[ $(sha256sum "$d/.bko-holt.tmp.$$" | cut -d' ' -f1) == "${sum[$p]}" ]] &&   # (no build landed since the checks)
-       echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" &&
+       mondo_copy "$p" &&
+       echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" && mondo_land "$p" &&
        mv -f "$d/.bko-holt.tmp.$$" "$d/bko-holt" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT" &&
-       { [[ $p != linux-arm64 ]] || { (cd "$d" && sha256sum ./COMMIT ./bko-holt) >"$d/.SHA256SUMS.tmp.$$" &&
+       { [[ $p != linux-arm64 ]] || { (cd "$d" && sha256sum ./COMMIT ./bko-holt ./bko-mondo ./holt-mondo) >"$d/.SHA256SUMS.tmp.$$" &&
          mv -f "$d/.SHA256SUMS.tmp.$$" "$d/SHA256SUMS"; }; }; then
-        echo "$p: bko-holt of $(cut -c1-12 <<<"$CODE"), commit ${COMMIT:0:7}"
+        w=bko-holt; ! has_mondo "$p" || w="bko-holt and bko-mondo"
+        echo "$p: $w of $(cut -c1-12 <<<"$CODE"), commit ${COMMIT:0:7}"
     else
-        rm -f "$d/.bko-holt.tmp.$$" "$d/.COMMIT.tmp.$$" "$d/.SHA256SUMS.tmp.$$"
+        rm -f "$d/.bko-holt.tmp.$$" "$d/.bko-mondo.tmp.$$" "$d/.holt-mondo.tmp.$$" "$d/.COMMIT.tmp.$$" "$d/.SHA256SUMS.tmp.$$"
         echo "img-refresh-holt: $p: not refreshed" >&2; ex=1
     fi
 done
 t=$W/holt-bin/.SHA256SUMS.tmp.$$
 if (cd "$W/holt-bin" && for q in $(printf '%s\n' $KNOWN | LC_ALL=C sort); do
-        [[ ! -f $q/bko-holt ]] || sha256sum "$q/bko-holt" || exit 1
+        for n in bko-holt bko-mondo; do   # (img-xcopy.sh's land() writes the same lines)
+            [[ ! -f $q/$n ]] || sha256sum "$q/$n" || exit 1
+        done
     done) >"$t" && (cd "$W/holt-bin" && sha256sum -c --quiet --strict "${t##*/}") && mv -f "$t" "$W/holt-bin/SHA256SUMS"; then
-    echo "SHA256SUMS: $(wc -l <"$W/holt-bin/SHA256SUMS") platforms"
+    echo "SHA256SUMS: $(grep -c '/bko-holt$' "$W/holt-bin/SHA256SUMS") platforms"
 else
     rm -f "$t"; echo "img-refresh-holt: $W/holt-bin/SHA256SUMS not written" >&2; ex=1
 fi

@@ -62,6 +62,15 @@ class Holds(unittest.TestCase):
         self.assertEqual(status(p, "holt:mint22")[0], "not-runnable")
         self.assertEqual(status(p, "holt:debian13")[0], "due")
 
+    def test_a_plan_with_nothing_due_names_them_too(self):
+        """However many there are: its not-runnable lines name six cells each, and stop at three."""
+        rows = self.w.seed(self.plan("HoltTest2 plan"))
+        held = {g: WHY for g in ("mint22", "arch", "debian12", "fedora44")}
+        p = self.plan("HoltTest2 plan", rows=rows, holds=held)
+        self.assertEqual(p.totals["due"], 0)
+        self.assertIn("\nnote: held (testvm/test2/holds.json; T2_UNHOLD=GUEST runs one anyway): arch, debian12, fedora44, mint22\n",
+                      p.render())
+
     def test_unhold(self):
         held = {"mint22": WHY, "debian13": WHY}
         p = self.plan("HoltTest2 mint22 debian13 plan", holds=held, unhold="mint22")

@@ -373,11 +373,12 @@ class Tool(Claims, unittest.TestCase):
 
 
 SSH_JOB = r"""#!/bin/bash
-# JOB_SH for real, against T/proc; the rest is test_bs1_testbeds' ssh.
+# JOB_SH for real, against T/proc, as on Linux wherever the test runs (macOS
+# would list its own processes); the rest is test_bs1_testbeds' ssh.
 for l; do case $l in root@*|backotter@*) who=$l ;; esac; done
 case $l in
 *'sh -s -- ') if [ -d "$T/m/${who#*@}" ] && [ -d "$T/proc" ] && { [ -e "$T/m/${who#*@}/stick" ] || [ "${who%@*}" = root ]; }; then
-    echo "$who job" >>"$T/log"; sed "s#/proc/#$T/proc/#g" | sh -s; exit; fi ;;
+    echo "$who job" >>"$T/log"; { echo 'uname() { echo Linux; }'; sed "s#/proc/#$T/proc/#g"; } | sh -s; exit; fi ;;
 esac
 exec "$T/bin/ssh.tb" "$@"
 """

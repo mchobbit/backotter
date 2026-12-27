@@ -80,16 +80,16 @@ except Exception:   # pragma: no cover - P1 not there yet
 # --- the repository ---------------------------------------------------------------
 
 def repo_files(root=None):
-    """Every file under testvm/, stick/, holt/ and rescue/, and gate:holt's two of docs/ (it and
-    gate:rescue have theirs from a commit) (repo-relative), the copies' exclusions and
-    rescue/target/ left out."""
+    """Every file under testvm/, stick/, holt/, rescue/ and mondo/, and gate:holt's two of docs/
+    (it and gate:rescue have what is in none of the first three from a commit) (repo-relative),
+    the copies' exclusions, rescue/target/ and mondo/target/ left out."""
     root = root or REPO
     out = [p for p in ("docs/design/holt-json.md", "docs/audit-ledger.md") if os.path.isfile(os.path.join(root, p))]
-    for top in ("testvm", "stick", "holt", "rescue"):
+    for top in ("testvm", "stick", "holt", "rescue", "mondo"):
         for dp, dns, fns in os.walk(os.path.join(root, top)):
             rel = os.path.relpath(dp, root).replace(os.sep, "/")
             dns[:] = sorted(d for d in dns if d not in SKIP_NAMES
-                            and not (rel + "/" + d).startswith(("holt/target", "rescue/target")))
+                            and not (rel + "/" + d).startswith(("holt/target", "rescue/target", "mondo/target")))
             for f in fns:
                 if f in SKIP_NAMES or f.endswith(".pyc"):
                     continue
@@ -727,7 +727,7 @@ def only_errors(items, name, path):
 # The "# t2-only: NAME" blocks no Test2 cell runs, so none keys: HoltTest1's runs by hand, with a
 # setting or a guest of their own (holttest1d/README.md), and BackShot2's cases (bs2lib/ledger.py).
 BY_HAND = {"answer-prompt", "bootunread", "bs2", "espfmt", "guest-key", "key-file-from", "luksunread", "mx254luks",
-           "new-passphrase", "no-t2-row", "probe", "redump", "source-disks", "whole-disks"}
+           "new-passphrase", "no-t2-row", "probe", "redump", "source-disks", "uc24-fde", "whole-disks"}
 
 
 def block_errors(texts, variants, named):

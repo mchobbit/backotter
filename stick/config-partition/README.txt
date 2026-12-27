@@ -62,6 +62,114 @@ no override, and still restores from what the backup tool wrote ("bko-holt
 stick --json" says why, with the line).  Eject the stick before unplugging
 it.
 
+Backing this PC up to the stick itself (Linux and FreeBSD sticks)
+
+Two of BackOtter's sticks can back up the PC they are started on, to the
+stick itself.  Use the Linux stick for a PC with Linux, and the FreeBSD
+stick for a PC with FreeBSD, GhostBSD or HardenedBSD.  Each stick reads only
+the backups that it made itself.
+
+What you need
+
+  - A USB stick of 16 GB or larger, with room for all the files on the PC.
+  - To write the image to the stick.  That erases the whole stick.  Some
+    programs that write images also erase the space after the image.  So
+    before you write a newer image to a stick with backups on it, copy the
+    backups to another place.  On the FreeBSD stick the image itself leaves
+    the backups alone, and the stick finds them again.  On the Linux stick a
+    larger image can write over their beginning: that stick then can't use
+    them any more.
+
+How to make a backup
+
+  1. Shut the PC down normally, and start it from the stick.
+  2. Choose "Back up this PC" in the first menu.  On the FreeBSD stick the
+     line is "Back up this PC to this stick": press P.
+     BackOtter's own menu has the same as item 5.
+  3. Type a password for the backups.  Without it nobody can read them, and
+     nobody can recover a lost password.  Keep it somewhere safe.
+  4. Read the list on the screen.  It names the disks, and what the backup
+     will leave out.  Type YES to start.  (On the Linux stick, if you are
+     asked first what to do about too little room, your choice starts it.)
+  5. Wait for the result.  Leave the stick plugged in until then.
+
+The result
+
+  PASS      the backup was read back and checked.
+  PARTIAL   the backup was checked, but something is missing from it.  The
+            screen says what.
+  FAIL      don't rely on this backup.
+
+On the Linux stick, for now, PASS can also come when something is missing: a
+folder or an empty partition that you left out, the contents of ZFS volumes,
+a file system that wasn't open, or another boot environment that couldn't be
+saved.  So read the list in step 4 there, also when the result is PASS.
+
+What only you can check
+
+BackOtter can't know about a disk that isn't plugged in, or about data that
+it can't see.  Look at the list in step 4:
+
+  - Are all the PC's own disks there?
+  - Are all the folders and file systems there that you care about?
+
+USB disks and SD cards are left alone: they are named, and not backed up.
+The Linux stick takes a PC's built-in eMMC storage for an SD card, so it
+can't back up a PC that runs from that.
+
+Never saved: ZFS snapshots, holds, bookmarks and clones, the contents of ZFS
+volumes, sockets, and swap.  The FreeBSD stick doesn't save other boot
+environments either, and names them.  The Linux stick doesn't yet tell you
+about the snapshots, holds, bookmarks and sockets.
+
+Encrypted disks
+
+The Linux stick asks for the passphrase.  A disk that only a TPM chip or a
+security key opens is refused.  The FreeBSD stick can't back up an encrypted
+PC yet (GELI, or ZFS's own encryption): it says so and stops.
+
+On some older PCs with an encrypted FreeBSD disk, the FreeBSD stick asks for
+that disk's passphrase before its first menu comes up.  Just press Enter:
+the stick then goes on.
+
+What BackOtter won't do
+
+  - It writes nothing to the PC's disks during a backup.
+  - It doesn't repair the PC's disks.  If the PC wasn't shut down cleanly, it
+    refuses, and says what to do.
+  - It never deletes older backups to make room.
+  - It never restores onto the stick itself.
+
+Keep a second copy: damaged backups can't be recovered
+
+BackOtter can't recover a damaged backup, or repair a damaged partition 4
+(where the backups are).  A USB stick can break or get lost.  Keep a second
+copy, on another disk, of everything that you can't afford to lose.
+
+If a backup was cut off, by a power cut or because the stick was pulled out,
+start it again.  The older backups are still there.
+
+A known fault: if the beginning of partition 4 is damaged, the stick can take
+it for empty or unfinished.  If the screen says that, and you know that there
+are backups on the stick, DON'T type YES: that would erase them.
+
+How to restore
+
+  1. Start the PC from the stick.
+  2. On the Linux stick, choose "Restore this PC", or use the rescue program
+     as below.  On the FreeBSD stick, press Enter: the rescue program starts
+     and lists the backups by computer and date.  (Item 6 of BackOtter's menu
+     starts it too.)
+  3. Pick a backup and type its password.  One that wasn't checked is marked
+     "unchecked", and one that lacks something "incomplete".
+  4. Pick the disk to restore to.  EVERYTHING ON THAT DISK IS ERASED.  The
+     stick asks you to confirm before it writes.
+  5. When it is done, take the stick out and start the PC.
+
+The rescue program doesn't yet compare the owners, modes and times of the
+restored files with the backup.  "Restore this PC" on the Linux stick does,
+and says if they differ.
+
 Starting by itself: backotter/boot.env
 
 The Linux stick's boot menu waits for a key; it never starts anything on its

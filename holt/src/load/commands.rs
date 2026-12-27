@@ -8,8 +8,11 @@
 //! the source had them, never left to the defaults of the tools here.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
+use super::late::{EXIT_NOT_THERE, Kind, Late, NOT_THERE, STATE};
 use super::layout::{Disk, Layout, Part, Table, TableKind, may_mount_btrfs, mounts_btrfs};
 use super::lukskeys::{Untabbed, UntabbedKey};
+use super::shtools::RUN;
+use super::snapshots;
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
@@ -302,6 +305,9 @@ pub struct Cmd {
     /// once it has run, exec writes `status::keys_done_marker` and, under
     /// --json, the `keys_done` event, on which bko-rescue wipes its own.
     pub wipes_keys: bool,
+    /// For a step of the restore stage that makes a snapshot, once the live
+    /// system is restored: its failure doesn't end the stage (load/late.rs).
+    pub late: Option<Late>,
     /// The tools (load/shtools.rs `TOOLS`) its script does without where
     /// they aren't installed: no problem of the plan's.
     pub may_lack: &'static [&'static str],
@@ -313,6 +319,12 @@ impl Cmd {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
             ..Self::default()
         }
+    }
+
+    /// Whether the restore stage goes on without what it does: a step for a snapshot
+    /// that is no part of the live system.
+    pub(crate) fn is_late(&self) -> bool {
+        self.late.as_ref().is_some_and(|l| !l.is_live)
     }
 
     /// `sh -c SCRIPT`; or, for one longer than an argument may be (Linux takes
@@ -1025,7 +1037,8 @@ impl Nesting {
     }
 
     /// What is in the way of PATH, and goes.  NOW: PATH is made there next; if
-    /// not (a shared snapshot's), what is in its very place stays till then.
+    /// not (a shared snapshot's, which the restore stage makes), what is in its
+    /// very place stays till then.
     fn in_way(&mut self, path: &str, now: bool) -> Option<InWay> {
         let holder = self.0.iter_mut();
         let holder = holder.filter(|(h, _)| path.starts_with(&format!("{h}/")));
@@ -1054,17 +1067,6 @@ impl Nesting {
             holder: holder.clone(),
             origin: made.origin.clone(),
             dirs: way,
-        })
-    }
-
-    /// The empty directory above PATH, which is made there then, if btrfs
-    /// left one; and what is nested in its place in the snapshot's origin.
-    fn above(&mut self, path: &str) -> Option<(String, String)> {
-        let way = self.in_way(path, true)?;
-        way.dirs.into_iter().find_map(|(d, nested)| {
-            let dir = format!("{}/{d}", way.holder);
-            path.starts_with(&format!("{dir}/"))
-                .then_some((dir, nested?))
         })
     }
 }
@@ -1149,6 +1151,9 @@ pub struct Built {
     pub filesystems: Vec<(String, String, Option<String>)>,
     pub datasets: Vec<String>,
     pub mount_points: Vec<String>,
+    /// Those of them that the restore stage mounts, not the mount stage:
+    /// mounted snapshots, which it makes (docs/design/btrfs-snapshots.md).
+    pub mounted_later: Vec<String>,
     /// The keys it asks for (`KeyAsk`), in the order it meets them.
     pub keys: Vec<KeyAsk>,
     /// The open stage's steps (load/open.rs): what assemble makes, opened
@@ -1197,6 +1202,10 @@ pub struct Built {
     /// (`note_restore_options`); empty when it doesn't run it.  The plan
     /// asks the archiver whether it knows them (`archiver_lacks`).
     pub(crate) restore_options: Vec<String>,
+    /// The file systems that the live system can't fit by the dump's figures
+    /// (load/space.rs): the plan asks the backup, and refuses where that says
+    /// so too.
+    pub(crate) space: Vec<super::space::Doubt>,
 }
 
 /// What takes down one thing that assemble makes, for a run of it over an
@@ -1430,7 +1439,7 @@ impl Names<'_> {
 
     /// A source device by a path as the source knew it: /dev/vda3, or a
     /// /dev/disk/by-* link the dump recorded.
-    fn src_of_path(&self, path: &str) -> Option<String> {
+    pub(crate) fn src_of_path(&self, path: &str) -> Option<String> {
         let tail = path.strip_prefix("/dev/").unwrap_or(path);
         if self.layout.device(tail).is_some() {
             return Some(tail.to_string());
@@ -1475,12 +1484,7 @@ fn timeshift_snapshot<'a>(
     mounts: &[crate::load::shared::Mount],
     others: &[String],
 ) -> Option<&'a str> {
-    let (name, sub) = path
-        .strip_prefix("timeshift-btrfs/snapshots/")?
-        .split_once('/')?;
-    if name.is_empty() || !sub.starts_with('@') || sub.contains('/') {
-        return None;
-    }
+    let name = crate::load::shared::timeshift_name(path)?;
     unbacked(path, mounts, others).then_some(name)
 }
 
@@ -1579,9 +1583,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         filesystems: vec![],
         datasets: vec![],
         mount_points: vec![],
+        mounted_later: vec![],
         fam: crate::other::Family::of_layout(&layout.v),
         btrfs: BTreeMap::new(),
-        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -1711,6 +1715,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         &partition, &assemble, &format, &mount, &restore, &boot, &close,
     ]);
     b.landing_notes();
+    let space = b.space(&format, &restore);
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -1731,6 +1736,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         filesystems: b.filesystems,
         datasets: b.datasets,
         mount_points: b.mount_points,
+        mounted_later: b.mounted_later.into_iter().map(|(d, _)| d).collect(),
         keys: b.key_asks,
         open: b.openers,
         undo: b.undo,
@@ -1742,6 +1748,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closed: b.closed,
         nowhere,
         restore_options: b.restore_options,
+        space,
     }
 }
 
@@ -1769,13 +1776,12 @@ pub(crate) struct Builder<'a> {
     pub(crate) filesystems: Vec<(String, String, Option<String>)>,
     pub(crate) datasets: Vec<String>,
     pub(crate) mount_points: Vec<String>,
+    /// Built's, each with the command that mounts it.
+    pub(crate) mounted_later: Vec<(String, Cmd)>,
     /// The source's system, when it isn't Linux (`crate::other`).
     pub(crate) fam: Option<crate::other::Family>,
     /// Each btrfs's shared snapshots and aliases, by UUID (shared.rs).
     pub(crate) btrfs: BTreeMap<String, crate::load::shared::Plan>,
-    /// Each btrfs's subvolumes as the format stage leaves them, by UUID: what
-    /// the shared snapshots are made from.
-    nesting: BTreeMap<String, Nesting>,
     /// Each btrfs's subvolumes that a snapshot tool keeps outside the backup
     /// (Timeshift's, nobara-updater's), by UUID: their paths and kinds.  Not
     /// in the backup, so not made (`NotMade`).
@@ -10442,7 +10448,6 @@ impl Builder<'_> {
             let way = nesting.in_way(&x.path, false);
             out.extend(way.and_then(|w| w.rmdir(&x.path, |p| format!("{top}/{p}"))));
         }
-        self.nesting.insert(uuid.into(), nesting);
         if !placeholders.is_empty() {
             let mut a = vec![
                 "btrfs".to_string(),
@@ -10478,7 +10483,7 @@ impl Builder<'_> {
         // written while on: nothing of them waits for the restore but the
         // shared snapshots' own qgroups (btrfs_quota).
         if quota && (plan.shared.is_empty() || self.btrfs_squota(fs)) {
-            self.btrfs_quota(fs, &top, &plan, false, out);
+            self.btrfs_quota(fs, &top, &plan, None, out);
         }
         out.push(Cmd::new(&["umount", &top]));
     }
@@ -10503,7 +10508,7 @@ impl Builder<'_> {
 
     /// Quotas, as the source had them: on, the higher-level qgroups
     /// (snapper's 1/0), their members and limits.  A shared snapshot's
-    /// level-0 qgroup is by the ID it has here.
+    /// level-0 qgroup is by the ID it has here (`OF_ITS_GROUP`).
     ///
     /// Simple quotas (docs/design/kde-linux.md, "Simple quotas") are on
     /// from `mkfs -O squota` and count only the extents written while they
@@ -10511,16 +10516,18 @@ impl Builder<'_> {
     /// qgroups) and no rescan (simple quotas have none).  Their
     /// higher-level qgroups, members and limits are made in the format
     /// stage (AFTER false), but for the shared snapshots' level-0 qgroups,
-    /// which don't exist until the restore stage makes them (AFTER true).
+    /// which don't exist until the restore stage makes them (AFTER: how it
+    /// marks a snapshot's steps, but not a live subvolume's).
     fn btrfs_quota(
         &self,
         fs: &Value,
         top: &str,
         plan: &crate::load::shared::Plan,
-        after: bool,
+        marks: Option<&LateMarks<'_>>,
         out: &mut Vec<Cmd>,
     ) {
         let top = top.to_string();
+        let after = marks.is_some();
         let squota = self.btrfs_squota(fs);
         // In the restore stage (AFTER), a qgroup or a membership an
         // earlier attempt made is there already, and btrfs refuses it
@@ -10542,17 +10549,16 @@ impl Builder<'_> {
                 ..Cmd::default()
             }
         };
-        let here = |id: &str| -> String {
-            id.strip_prefix("0/")
-                .and_then(|n| n.parse::<u64>().ok())
-                .and_then(|n| plan.new_id_of(n))
-                .map_or_else(|| id.to_string(), |n| format!("0/{n}"))
-        };
-        // A shared snapshot's level-0 qgroup (made by the restore stage).
-        let late = |id: &str| {
-            id.strip_prefix("0/")
-                .and_then(|n| n.parse::<u64>().ok())
-                .is_some_and(|n| plan.new_id_of(n).is_some())
+        // The shared snapshot whose level-0 qgroup it is, or that holds the
+        // subvolume whose it is, and that one's path.
+        let made_later = |id: &str| -> Option<(String, String)> {
+            let n = id.strip_prefix("0/")?.parse::<u64>().ok()?;
+            plan.shared.iter().find_map(|x| {
+                let kids = x.children.iter().map(|c| (c.id, &c.path));
+                let mut all = kids.chain([(x.id, &x.path)]);
+                let (_, p) = all.find(|(i, _)| *i == Some(n))?;
+                Some((x.path.clone(), p.clone()))
+            })
         };
         {
             if !squota {
@@ -10580,12 +10586,12 @@ impl Builder<'_> {
                 }
             }
             for q in &qgroups {
-                if squota && s(q, "qgroupid").is_some_and(|i| late(&i)) != after {
+                let Some(id) = s(q, "qgroupid") else { continue };
+                let later = made_later(&id);
+                if squota && later.is_some() != after {
                     continue;
                 }
-                let Some(id) = s(q, "qgroupid").map(|i| here(&i)) else {
-                    continue;
-                };
+                let from = out.len();
                 for p in q
                     .get("parents")
                     .and_then(Value::as_array)
@@ -10613,6 +10619,19 @@ impl Builder<'_> {
                             ..Cmd::default()
                         });
                     }
+                }
+                let Some((snapshot, path)) = later.filter(|_| after) else {
+                    continue;
+                };
+                for c in &mut out[from..] {
+                    let its = c.argv.iter().skip_while(|w| *w != "btrfs");
+                    let its = its.map(|w| if *w == id { "0/-" } else { w }.to_string());
+                    let args = [format!("{top}/{path}"), RUN.to_string()].into_iter();
+                    *c = Cmd::script(OF_ITS_GROUP, &args.chain(its).collect::<Vec<_>>())
+                        .why(format!("{path}: its qgroup, by the ID it has here"));
+                }
+                if let Some(m) = marks {
+                    m.set(&mut out[from..], Some((&snapshot, None)), Kind::Quota);
                 }
             }
             if !squota
@@ -10684,6 +10703,23 @@ impl Builder<'_> {
                 .at(&["default_subvolume", "id"])
                 .and_then(Value::as_u64)
                 .unwrap_or(5);
+            // The subvolume that a line's options name (no such one: None), if
+            // they name any.
+            let line_mounts = |e: &Value| {
+                // fstab's \040 decoded, as libmount does (audit records-2).
+                let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
+                match last_value(&o, "subvol=") {
+                    Some(p) => Some(Some(strip(p))),
+                    None => last_value(&o, "subvolid=")
+                        .and_then(|i| i.parse().ok())
+                        .map(by_id),
+                }
+            };
+            let mut needed: BTreeMap<String, String> = self
+                .btrfs_lines(&devs)
+                .filter(|l| may_stop_the_start(l) && !self.skips(l))
+                .filter_map(|l| Some((line_mounts(l)??, s(l, "file")?)))
+                .collect();
             let mut mounts = Vec::new();
             // The lines whose place had nothing mounted, which the mount
             // stage doesn't mount either (load/unlisted.rs): no mount
@@ -10704,23 +10740,16 @@ impl Builder<'_> {
                 let skip = s(e, "resolves_to").is_some_and(|r| {
                     self.unmounted_kind(e, &target, &r) == Some(false)
                 });
-                // fstab's \040 decoded, as libmount does (audit records-2).
-                let o = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
-                let subvol = match (
-                    last_value(&o, "subvol="),
-                    last_value(&o, "subvolid=").and_then(|i| i.parse().ok()),
-                ) {
-                    (Some(p), _) => Some(strip(p)),
-                    (None, Some(id)) => by_id(id),
+                let subvol = line_mounts(e).unwrap_or_else(|| {
                     // transactional-update's /: the booted slot, which the
                     // mount stage mounts (a pending update's default isn't).
-                    (None, None) => match super::transactional::booted_root(&self.layout.v)
+                    match super::transactional::booted_root(&self.layout.v)
                         .filter(|_| target == "/")
                     {
                         Some(b) => Some(strip(&b)),
                         None => by_id(default),
-                    },
-                };
+                    }
+                });
                 if let Some(subvol) = subvol {
                     if skip {
                         unmounted.push(Mount { target, subvol });
@@ -10750,6 +10779,19 @@ impl Builder<'_> {
                 mounts = gn;
             }
             let mounts = self.mounts_as_read(&uuid, &devs, &mounts, &others);
+            // What a bind mount without them shows: its source is in the tree.
+            for l in self.layout.arr(&["storage", "fstab"]) {
+                let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
+                let is_bind = split_options(&o).0.iter().any(|x| ["bind", "rbind"].contains(x));
+                let Some((from, file)) = s(l, "spec").zip(s(l, "file")) else {
+                    continue;
+                };
+                if is_bind && from.starts_with('/') && may_stop_the_start(l) && !self.skips(l) {
+                    let from = crate::mounts::unescape(&from);
+                    let its = crate::load::shared::shown_at(&subs, &mounts, &others, &from);
+                    needed.extend(its.filter(|p| !needed.contains_key(p)).map(|p| (p, file)));
+                }
+            }
             // Timeshift's and nobara-updater's snapshots: not in the
             // backup, so neither made by format nor planned as shared
             // snapshots.  Their IDs are burnt by format's placeholders when
@@ -10758,6 +10800,8 @@ impl Builder<'_> {
                 .iter()
                 .filter_map(|x| {
                     NotMade::of(&x.path, &mounts, &others)
+                        // (Made empty, for the line of fstab.)
+                        .filter(|_| !needed.contains_key(&x.path))
                         .map(|(k, n)| (x.path.clone(), k, n.to_string()))
                 })
                 .collect();
@@ -10820,6 +10864,8 @@ impl Builder<'_> {
                     }
                 }
             }
+            // (The links between snapshots run through those too.)
+            let all = subs.clone();
             if !nm.is_empty() {
                 subs.retain(|x| !nm.iter().any(|(p, _, _)| *p == x.path));
                 self.not_made.insert(
@@ -10899,7 +10945,33 @@ impl Builder<'_> {
                     "btrfs {uuid}: the source ran from nobara-updater's recovery root .nobara-updater/{job}/root (at /), restored there: its entry nobara-recovery-{job} boots it{others_empty}"
                 ));
             }
-            let mut plan = crate::load::shared::plan_among(&subs, &mounts, &others);
+            // The IDs that a line of fstab or a boot entry goes by.
+            let line = |x: &Sub| Some((x.id?, self.line_by_id(&devs, x.id?)?));
+            let line_ids: BTreeSet<u64> = all.iter().filter_map(line).map(|(id, _)| id).collect();
+            let by_id = all.iter().filter_map(|x| Some((x.path.clone(), line(x)?.1)));
+            let by_id: BTreeMap<String, (String, bool)> = by_id.collect();
+            // Where the tree isn't fstab's, the mounts here aren't the system's.
+            let mut plan = if self.fstab_tree() {
+                let facts = crate::load::shared::Facts {
+                    all: &all,
+                    is_needed: &|at| super::elsewhere::for_the_boot(&self.layout.v, at),
+                    not_held: &|m| self.not_held(&devs, m),
+                    is_part: &|x| self.may_be_part(&devs, x),
+                    needs_id: &|x| self.needs_id(&fs, &devs, x),
+                    line_ids: &line_ids,
+                };
+                crate::load::shared::plan_mounted(&subs, &mounts, &others, &facts)
+            } else {
+                crate::load::shared::plan_among(&subs, &mounts, &others, &line_ids)
+            };
+            let moved = plan.shared.iter().filter(|x| x.id != Some(x.new_id));
+            let moved = moved.filter_map(|x| Some((x.id?, &x.path, by_id.get(&x.path)?)));
+            let moved = moved.map(|(id, path, (what, stops))| {
+                let how = snapshots::by_name(path, id, stops.then(|| self.fstab()).as_deref());
+                format!("{what} goes by the ID {id} of {path}, which that can't have here, and so finds nothing to mount; {how}")
+            });
+            let moved: Vec<String> = moved.collect();
+            plan.notes.extend(moved);
             // (Not where the backup has other files at its own mount:
             // load/elsewhere.rs.)
             plan.aliases.retain(|a| !self.has_its_own(a));
@@ -10916,6 +10988,7 @@ impl Builder<'_> {
                 }
             } else {
                 plan.shared.clear();
+                plan.filled.clear();
             }
             if self.opts.repo.is_none() {
                 for a in &plan.aliases {
@@ -10923,8 +10996,115 @@ impl Builder<'_> {
                 }
             }
             plan.notes.clear();
+            let its = plan.shared.iter().map(|x| &x.path);
+            let its = its.chain(plan.filled.iter().map(|f| &f.path));
+            let files = its.map(|p| {
+                let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+                let files = beside(p).split_whitespace();
+                let files = files.filter_map(|f| {
+                    crate::load::shared::backup_path(&mounts, &others, &format!("{dir}/{f}"))
+                });
+                (p.clone(), files.collect())
+            });
+            plan.beside = files.collect();
+            let a_name = crate::load::shared::backup_path(&mounts, &others, "x");
+            plan.top_at = a_name.map(|p| p[..p.len() - 1].to_string());
+            plan.by_id = by_id;
+            plan.needed = needed;
+            plan.unfinished = snapshots::free_prefix(all.iter().map(|x| x.path.as_str()));
             self.btrfs.insert(uuid, plan);
         }
+    }
+
+    /// The lines of fstab that mount a btrfs on DEVS.
+    fn btrfs_lines<'v>(&'v self, devs: &'v [String]) -> impl Iterator<Item = &'v Value> + 'v {
+        self.layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter(move |l| {
+                may_mount_btrfs(l) && s(l, "resolves_to").is_some_and(|d| devs.contains(&d))
+            })
+    }
+
+    /// Whether X, a mounted snapshot of the btrfs on DEVS, may be mounted as a
+    /// working part of the system.  Not if its line in fstab has `nofail` or
+    /// `noauto` (the user, 2026-12-25; X is read-only, or one of Timeshift's).  Nor
+    /// where people look at an old state, below /mnt, /media, /run or /tmp: with a
+    /// line that needs it, it is live there too (`Plan::needed`), but made again as
+    /// a snapshot, which shares more.  Without a line it may be: the dump doesn't
+    /// say whether a unit mounted it or somebody by hand.
+    fn may_be_part(&self, devs: &[String], x: &crate::load::shared::Own) -> bool {
+        let is_aside = ["/mnt", "/media", "/run", "/tmp"]
+            .iter()
+            .any(|d| crate::load::shared::under_dir(&x.at, d));
+        let is_its = |l: &&Value| s(l, "file").is_some_and(|f| crate::covered::trim(&f) == x.at);
+        let mut its = self.btrfs_lines(devs).filter(is_its).peekable();
+        !is_aside && (its.peek().is_none() || its.any(may_stop_the_start))
+    }
+
+    /// The restored system's fstab, from here.
+    fn fstab(&self) -> String {
+        format!("{}/etc/fstab", self.opts.target)
+    }
+
+    /// What mounts a subvolume of the btrfs on DEVS by its ID ID: a line of fstab, or a
+    /// boot entry that the dump has; and whether it is a line without `nofail` or
+    /// `noauto`, which stops the start.
+    fn line_by_id(&self, devs: &[String], id: u64) -> Option<(String, bool)> {
+        let is_its = |l: &&Value| {
+            let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
+            last_value(&o, "subvolid=").and_then(|i| i.parse().ok()) == Some(id)
+        };
+        let stops = |l: &&Value| may_stop_the_start(l) && !self.skips(l);
+        let mut plain = self.btrfs_lines(devs).filter(is_its).filter(stops);
+        let line = plain.next().or_else(|| self.btrfs_lines(devs).find(is_its));
+        if let Some((l, file)) = line.and_then(|l| Some((l, s(l, "file")?))) {
+            return Some((format!("fstab's line for {file}"), stops(&l)));
+        }
+        let boot = self.layout.v.get("boot").map(Value::compact);
+        let mut after = boot.iter().flat_map(|b| b.split("subvolid=").skip(1));
+        let has_id = |t: &str| t.split(|c: char| !c.is_ascii_digit()).next() == Some(&id.to_string());
+        after.any(has_id).then(|| ("a boot entry".into(), false))
+    }
+
+    /// What goes by the ID ID of a subvolume of the btrfs FS on DEVS: a line of
+    /// fstab, the default subvolume, a qgroup's limit or place in another.
+    fn goes_by_id(&self, fs: &Value, devs: &[String], id: u64) -> Option<String> {
+        if let Some((what, _)) = self.line_by_id(devs, id) {
+            return Some(format!("{what} goes by that"));
+        }
+        if default_subvolume(fs) == id {
+            return Some("it is the default subvolume".into());
+        }
+        let group = format!("0/{id}");
+        let groups = fs.get("qgroups").and_then(Value::as_array);
+        let is_used = |q: &Value| {
+            let parents = q.get("parents").and_then(Value::as_array);
+            parents.is_some_and(|p| !p.is_empty())
+                || ["max_referenced", "max_exclusive"]
+                    .iter()
+                    .any(|k| num(q, k).is_some())
+        };
+        let its = groups.into_iter().flatten();
+        let mut its = its.filter(|q| s(q, "qgroupid").as_deref() == Some(&group));
+        its.any(is_used)
+            .then(|| format!("its qgroup {group} has a limit, or is in another"))
+    }
+
+    /// What goes by the ID of the mounted snapshot X, of the btrfs FS on DEVS,
+    /// or may.
+    fn needs_id(
+        &self,
+        fs: &Value,
+        devs: &[String],
+        x: &crate::load::shared::Own,
+    ) -> Option<String> {
+        let is_its = |l: &Value| s(l, "file").is_some_and(|f| crate::covered::trim(&f) == x.at);
+        if let Some(why) = x.id.and_then(|id| self.goes_by_id(fs, devs, id)) {
+            return Some(why);
+        }
+        let has_line = self.btrfs_lines(devs).any(is_its);
+        (!has_line).then(|| "what mounted it, no line of fstab, may go by that".into())
     }
 
     /// The read-only shared snapshots, as paths in the target: made
@@ -10973,7 +11153,7 @@ impl Builder<'_> {
 
     /// The kind of `v`, a subvolume of the btrfs `fs`, if it is one of the
     /// snapshots `btrfs_plans` found outside the backup, which aren't made.
-    fn not_made_kind(&self, fs: &Value, v: &Value) -> Option<NotMade> {
+    pub(crate) fn not_made_kind(&self, fs: &Value, v: &Value) -> Option<NotMade> {
         let nm = s(fs, "uuid").and_then(|u| self.not_made.get(&u))?;
         let p = s(v, "path")?;
         nm.get(p.trim_start_matches("<FS_TREE>/").trim_start_matches('/'))
@@ -12308,7 +12488,13 @@ impl Builder<'_> {
             if c.argv[0] == "mount" || out_mkdir.contains(&dir) {
                 out.push(Cmd::new(&["mkdir", "-p", &dir]));
             }
-            out.push(c);
+            match self.mount_if_made(&p, &c) {
+                Some(if_made) => {
+                    out.push(if_made);
+                    self.mounted_later.push((dir.clone(), c));
+                }
+                None => out.push(c),
+            }
             for d in self.moved_dirs.iter().filter(|d| d.on == p) {
                 out.push(Cmd::new(&["mkdir", "-p", &format!("{target}{}", d.at)]).why("the place of a filesystem that was hidden there: the backup may have only what was seen there, not this directory"));
             }
@@ -12572,7 +12758,8 @@ impl Builder<'_> {
         // the subvolume cloned from (CachyOS's and Fedora's @/.snapshots/N)
         // could empty a file there of the snapshot's size.
         let mut need = Vec::new();
-        if self.btrfs.values().any(|p| !p.shared.is_empty()) {
+        let made = |p: &super::shared::Plan| !p.shared.is_empty() || !p.filled.is_empty();
+        if self.btrfs.values().any(made) {
             need.push("--exact");
         }
         if aliases {
@@ -12700,6 +12887,11 @@ impl Builder<'_> {
                 } else {
                     format!("{base}{below}{windows}; and {bko_why}")
                 }
+            };
+            let why = if self.btrfs.values().any(|p| !p.filled.is_empty()) {
+                format!("{why}; and what the mounted snapshots have that are filled after it")
+            } else {
+                why
             };
             let why = if zimaos_any {
                 format!(
@@ -12885,11 +13077,13 @@ impl Builder<'_> {
                 .btrfs
                 .get(&uuid)
                 .cloned()
-                .filter(|p| !p.shared.is_empty())
+                .filter(|p| !p.shared.is_empty() || !p.filled.is_empty())
             else {
                 continue;
             };
             let top = btrfs_top(&uuid);
+            // (The boot stage sets those of the filled ones.)
+            let filled = plan.filled.iter().filter(|f| f.readonly);
             let ro: Vec<String> = plan
                 .shared
                 .iter()
@@ -12900,6 +13094,7 @@ impl Builder<'_> {
                         .map(|c| c.path.clone())
                         .chain(x.readonly.then(|| x.path.clone()))
                 })
+                .chain(filled.map(|f| f.path.clone()))
                 .map(|p| shell_quote(&format!("{top}/{p}")))
                 .collect();
             if ro.is_empty() {
@@ -12934,10 +13129,69 @@ impl Builder<'_> {
         }
     }
 
-    /// Each btrfs's shared snapshots, once the main restore is done: in the
-    /// source's ID order, each a snapshot of its base, then made exact from
-    /// the backup (rustic-bko restore --exact); then the read-only flags,
-    /// the default subvolume if it's one, and quotas.
+    /// The mount stage's command for C, the mount at P, where that is a
+    /// mounted snapshot's that the restore stage makes: only if it is there,
+    /// as after a restart of the rescue system.  Its directory stays empty
+    /// till then: the main restore leaves it out.
+    fn mount_if_made(&mut self, p: &str, c: &Cmd) -> Option<Cmd> {
+        let mut plans = self.btrfs.iter();
+        let (uuid, path) =
+            plans.find_map(|(u, b)| Some((u.clone(), b.made_later_at(p)?.path.clone())))?;
+        let fss = self.layout.arr(&["storage", "btrfs"]).iter();
+        let fs = fss
+            .clone()
+            .find(|f| s(f, "uuid").as_ref() == Some(&uuid))
+            .cloned();
+        let dev = self.btrfs_dev(&uuid, fs.as_ref())?;
+        let mut args = vec![dev, btrfs_top(&uuid), path.clone(), RUN.to_string()];
+        args.extend(c.argv.iter().cloned());
+        Some(Cmd::script(MOUNT_IF_MADE, &args).why(format!(
+            "{path}: made by the restore stage, which mounts it here then; mounted now only if an earlier restore stage made it"
+        )))
+    }
+
+    /// The step that makes the contents of the snapshot X exact from the backup.
+    fn fill(&mut self, prefix: &[String], top: &str, x: &Making<'_>) -> Cmd {
+        let restore = ["restore", "--numeric-id", "--exact"];
+        self.note_restore_options(&restore.map(str::to_string));
+        let (id, src) = snapshot_path(&self.opts.snapshot, x.at);
+        let mut args = x.step("fill", top);
+        args.extend(["--from".into(), format!("{id}:{src}")]);
+        let mut from = String::new();
+        if let Some((at, sub)) = x.live {
+            self.note_restore_options(&["--clone-from".to_string()]);
+            let at = snapshot_path(&self.opts.snapshot, at).1;
+            args.extend(["--clone-at".into(), at, "--clone-from".into(), sub.clone()]);
+            from = format!(", cloning the files that {sub} has");
+            // (A wrong source could be cloned: load/snapshots.rs `compares`.)
+            if x.is_mounted || x.is_live {
+                args.push("--read-back".into());
+                from += ", then read back, unless the archiver compares them itself";
+            }
+        }
+        args.extend(x.in_place.then(|| "--in-place".to_string()));
+        args.push(RUN.to_string());
+        args.extend(prefix.iter().cloned());
+        let mut c = Cmd::new(&args)
+            .why(format!(
+                "{}: made exact from the backup's {}{from}",
+                x.path, x.at
+            ))
+            .archiver()
+            .warns();
+        let strict = ("RUSTIC_STRICT_EXIT".to_string(), "true".to_string());
+        c.env.push(strict);
+        c
+    }
+
+    /// Each btrfs's snapshots, once the main restore is done: the mounted ones that
+    /// keep their place (`Plan::filled`), which others may be made from, then the
+    /// shared ones, in the source's order.  A shared one is made as a snapshot of
+    /// its base in the top level, under a temporary name, with what is nested in
+    /// it, then made exact from the backup (rustic-bko restore --exact), and only
+    /// then put in its place, so that nothing takes one that isn't whole for a
+    /// snapshot (load/snapshots.rs).  Then the read-only flags, the default
+    /// subvolume if it's one, and quotas; and the mounts of those that have one.
     fn shared_snapshots(&mut self, prefix: &[String], out: &mut Vec<Cmd>) {
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
             let uuid = s(&fs, "uuid").unwrap_or_default();
@@ -12945,7 +13199,7 @@ impl Builder<'_> {
                 .btrfs
                 .get(&uuid)
                 .cloned()
-                .filter(|p| !p.shared.is_empty())
+                .filter(|p| !p.shared.is_empty() || !p.filled.is_empty())
             else {
                 continue;
             };
@@ -12953,6 +13207,12 @@ impl Builder<'_> {
                 continue;
             };
             let top = btrfs_top(&uuid);
+            let mark = LateMarks {
+                fs: &uuid,
+                live: self.live_shared(&fs, &plan),
+                plan: &plan,
+            };
+            let first = out.len();
             out.push(Cmd::new(&["mkdir", "-p", &top]));
             out.push(
                 Cmd::new(&[
@@ -12968,242 +13228,82 @@ impl Builder<'_> {
                     "btrfs {uuid}: its shared snapshots (noatime: reading them changes nothing)"
                 )),
             );
-            let exe = std::env::current_exe()
-                .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-            let mut placeholders = Vec::new();
-            let mut nesting = self.nesting.remove(&uuid).unwrap_or_default();
-            for x in &plan.shared {
-                nesting.in_way(&x.path, true);
-                nesting.made(&x.path, Some(x.base.clone()));
-                let d = format!("{top}/{}", x.path);
-                // Made only where neither it nor the snapshot it comes
-                // before is there: an earlier attempt's are kept, as are
-                // the IDs they burnt (Try again, Go on: audit meta-3).
-                for n in &x.placeholders {
-                    let ph = format!("{top}/.bko-holt-placeholder-{n}");
-                    let (qph, qd) = (shell_quote(&ph), shell_quote(&d));
+            // (The temporary names change its times.)
+            let times = format!("{RUN_DIR}/times.top");
+            out.push(Cmd::new(&["touch", "-r", &top, &times]));
+            let opening = first..out.len();
+            let all = plan.filled.iter().map(Making::of_filled);
+            let all = all.chain(plan.shared.iter().map(Making::of_shared));
+            let all: Vec<Making<'_>> = all
+                .map(|x| Making {
+                    is_live: mark.live.contains(x.path),
+                    is_by_id: plan.by_id.contains_key(x.path),
+                    prefix: &plan.unfinished,
+                    ..x
+                })
+                .collect();
+            for (i, x) in all.iter().enumerate() {
+                let from = out.len();
+                if let Some(shared) = plan.get(x.path) {
+                    self.shared_snapshot(&top, &plan, x, shared, out);
+                }
+                out.push(self.fill(prefix, &top, x));
+                if !x.in_place {
                     out.push(
-                        Cmd::new(&[
-                            "sh",
-                            "-c",
-                            &format!(
-                                "[ -e {qph} ] || {{ [ -d {qd} ] && [ \"$(stat -c %i {qd})\" = 256 ]; }} || btrfs subvolume create {qph}"
-                            ),
-                        ])
-                        .why(format!("burns ID {n}, unused on the source")),
-                    );
-                    placeholders.push(ph);
-                }
-                let parent = d
-                    .rsplit_once('/')
-                    .map_or(top.clone(), |(p, _)| p.to_string());
-                let mut r: Vec<String> = prefix.to_vec();
-                r.extend(["restore".into(), "--numeric-id".into(), "--exact".into()]);
-                if let Some((b, sub)) = &x.clone_from {
-                    r.extend([
-                        "--clone-from".into(),
-                        format!("{}={top}/{sub}", snapshot_path(&self.opts.snapshot, b).1),
-                    ]);
-                }
-                let (id, path) = snapshot_path(&self.opts.snapshot, &x.backup);
-                r.extend([format!("{id}:{path}"), d.clone()]);
-                self.note_restore_options(&r);
-                let r = r
-                    .iter()
-                    .map(|w| shell_quote(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let (qd, qb, qp, qpath) = (
-                    shell_quote(&d),
-                    shell_quote(&format!("{top}/{}", x.base)),
-                    shell_quote(&parent),
-                    dq_escape(&x.path),
-                );
-                let id = x.new_id;
-                // Its children (each slot's /etc on transactional-update):
-                // made in it once it's made, where its snapshot has an empty
-                // directory (or the base's plain one), before its restore,
-                // which fills them too; their placeholders just before each.
-                // What's immutable or append-only in a snapshot of a base
-                // loses those flags before anything is removed from it or
-                // rewritten (rm -rf of a child's place, the restore): what
-                // the backup's snapshot hasn't got would refuse it.  The
-                // exact restore gives back each entry's flags as the
-                // backup has them (load/unflag.rs).
-                let unflag = format!("{} clear-restricting-flags", shell_quote(&exe));
-                let (mut kids_snap, mut kids_empty, mut kids_ids) =
-                    (String::new(), String::new(), String::new());
-                // The same, run again over what an earlier attempt made
-                // (audit meta-3): a child that is there is kept (its ID
-                // the plan's), one that isn't made as above, its
-                // placeholders only where they aren't there.
-                let (mut kids_again, mut kids_empty_again) = (String::new(), String::new());
-                let mut kids_above = Vec::new();
-                for c in &x.children {
-                    let (mut ph, mut ph_again) = (String::new(), String::new());
-                    for n in &c.placeholders {
-                        let p = format!("{top}/.bko-holt-placeholder-{n}");
-                        let qp = shell_quote(&p);
-                        ph += &format!("btrfs subvolume create {qp} && ");
-                        ph_again += &format!("{{ [ -e {qp} ] || btrfs subvolume create {qp}; }} && ");
-                        placeholders.push(p);
-                    }
-                    let qc = format!("\"$d\"/{}", shell_quote(&c.rest));
-                    let make = match &c.base {
-                        Some(b) => format!(
-                            "btrfs subvolume snapshot {} {qc}",
-                            shell_quote(&format!("{top}/{b}"))
-                        ),
-                        None => format!("btrfs subvolume create {qc}"),
-                    };
-                    let clear = if c.base.is_some() {
-                        format!("{unflag} {qc} && ")
-                    } else {
-                        String::new()
-                    };
-                    // Nothing can be made in the empty directory btrfs left
-                    // above it (inode 2), if that is there: the restore of
-                    // the snapshot X is made from removes one that the
-                    // backup hasn't got.
-                    let mut room = String::new();
-                    if let Some((dir, nested)) = nesting.above(&c.path) {
-                        let dir = &dir[x.path.len() + 1..];
-                        let q = format!("\"$d\"/{}", shell_quote(dir));
-                        room = format!(
-                            "if [ -d {q} ] && [ \"$(stat -c %i {q})\" = 2 ]; then rmdir {q}; fi && "
-                        );
-                        kids_above.push(format!(
-                            "; the empty directory it has at {dir}, where {nested} is nested, goes first"
-                        ));
-                    }
-                    nesting.made(&c.path, c.base.clone());
-                    kids_snap += &format!(
-                        "{ph}rm -rf -- {qc} && {room}mkdir -p \"$(dirname {qc})\" && {make} && {clear}"
-                    );
-                    kids_empty += &format!(
-                        "{ph}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc} && "
-                    );
-                    let have = format!("[ -d {qc} ] && [ \"$(stat -c %i {qc})\" = 256 ]");
-                    let kept = if c.base.is_some() {
-                        format!("{unflag} {qc}")
-                    } else {
-                        ":".to_string()
-                    };
-                    kids_again += &format!(
-                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && {room}mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
-                        if c.base.is_some() {
-                            format!(" && {unflag} {qc}")
-                        } else {
-                            String::new()
-                        }
-                    );
-                    kids_empty_again += &format!(
-                        "if {have}; then :; else {ph_again}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc}; fi && "
-                    );
-                    let (cp, cid) = (dq_escape(&c.path), c.new_id);
-                    kids_ids += &format!(
-                        "; cid=$(btrfs inspect-internal rootid {qc}) && [ \"$cid\" = {cid} ] || echo \"{cp}: ID $cid here, {cid} in the plan\""
+                        Cmd::new(&x.step("place", &top))
+                            .why(format!("{}: whole, so in its place", x.path)),
                     );
                 }
-                // The directory it's in keeps its times (snapper's N/, with
-                // info.xml), which rmdir and the snapshot would change.
-                // Run again (Try again, Go on after a reboot: audit
-                // meta-3), it finds the subvolume an earlier attempt made,
-                // kept with its ID: a snapshot (it has a parent UUID) is
-                // made exact from the backup again, one made empty stays.
-                let script = format!(
-                    "d={qd}; p={qp}; mkdir -p \"$p\" && touch -r \"$p\" {RUN_DIR}/times.ref || exit; \
-                     if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" != 256 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\" && btrfs subvolume snapshot {qb} \"$d\" && {unflag} \"$d\" && {kids_snap}RUSTIC_STRICT_EXIT=true {r}; \
-                     elif [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ] && btrfs subvolume show \"$d\" | grep -q 'Parent UUID:[[:space:]]*[0-9a-fA-F]'; then echo \"{qpath}: an earlier attempt's snapshot, made exact again\" && {unflag} \"$d\" && {kids_again}RUSTIC_STRICT_EXIT=true {r}; \
-                     elif [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then {kids_empty_again}echo \"{qpath}: not in the backup; made empty (an earlier attempt's, kept)\"; \
-                     else btrfs subvolume create \"$d\" && {kids_empty}echo \"{qpath}: not in the backup; made empty\"; fi || exit; \
-                     touch -r {RUN_DIR}/times.ref \"$p\" || exit; \
-                     id=$(btrfs inspect-internal rootid \"$d\") && [ \"$id\" = {id} ] || echo \"{qpath}: ID $id here, {id} in the plan\"{kids_ids}"
-                );
-                let mut why = match x.id {
-                    Some(src) if src == id => format!(
-                        "{}: a snapshot of {}, then made exact from the backup's {} (ID {id}, as on the source)",
-                        x.path, x.base, x.backup
-                    ),
-                    Some(src) => format!(
-                        "{}: a snapshot of {}, then made exact from the backup's {} (ID {id}; {src} on the source)",
-                        x.path, x.base, x.backup
-                    ),
-                    None => format!(
-                        "{}: a snapshot of {}, then made exact from the backup's {}",
-                        x.path, x.base, x.backup
-                    ),
-                };
-                for c in &x.children {
-                    let from = c.base.as_ref().map_or_else(
-                        || "made empty".to_string(),
-                        |b| format!("a snapshot of {b}"),
-                    );
-                    let ids = match c.id {
-                        Some(src) if src == c.new_id => {
-                            format!("ID {}, as on the source", c.new_id)
-                        }
-                        Some(src) => format!("ID {}; {src} on the source", c.new_id),
-                        None => format!("ID {}", c.new_id),
-                    };
-                    why += &format!(
-                        "; {} nested in it before the restore ({from}, {ids})",
-                        c.rest
-                    );
-                }
-                why += &kids_above.concat();
-                // It runs the archiver on one branch only: tagged all the
-                // same (holt-json.md: archiver.parts is an upper bound).
-                let script = Cmd::sh(&script, out);
-                out.push(script.why(why).archiver());
+                let undo = x.aside(&top, &all, i);
+                mark.makes(&mut out[from..], x, undo);
             }
-            if !placeholders.is_empty() {
-                // Those there: a run again after an attempt that deleted
-                // them, or made a snapshot without them, has fewer.
-                let list: Vec<String> = placeholders.iter().map(|p| shell_quote(p)).collect();
-                let script = format!(
-                    "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
-                    list.join(" ")
+            // Whatever the backup had of them, the system starts.  (A subvolume in one
+            // of them can be made only while that isn't read-only.)
+            let kids = plan.shared.iter().flat_map(|x| &x.children);
+            let its = all.iter().map(|x| (x.path, x.new_id));
+            let its = its.chain(kids.map(|c| (c.path.as_str(), c.new_id)));
+            let its = its.filter_map(|(p, id)| {
+                let line = plan.needed.get(p)?;
+                Some([p.to_string(), id.to_string(), line.clone()])
+            });
+            let its: Vec<String> = its.flatten().collect();
+            if !its.is_empty() {
+                let mut args = Making::helper("ensure", &top);
+                args.extend(its);
+                out.push(
+                    Cmd::new(&args)
+                        .why("fstab mounts these without nofail or noauto: a subvolume is there, an empty one if the backup hasn't got it, or the system wouldn't start"),
                 );
-                let script = Cmd::sh(&script, out);
-                out.push(script);
+            }
+            let quota = fs.get("quota_enabled").and_then(Value::as_bool) == Some(true);
+            if quota && !plan.shared.is_empty() {
+                let from = out.len();
                 out.push(
                     Cmd::new(&["btrfs", "subvolume", "sync", &top])
-                        .why("the placeholders gone before quotas are on (no qgroups for them)"),
+                        .why("what was deleted is gone before quotas are on (no qgroups for it)"),
                 );
+                mark.set(&mut out[from..], None, Kind::Other);
             }
             // Read-only last: a child (a slot's /etc) is made and filled in
             // its slot first, and a child that is read-only itself comes
             // before its slot.
             for x in &plan.shared {
-                for c in x.children.iter().rev().filter(|c| c.readonly) {
+                let from = out.len();
+                let kids = x.children.iter().rev().filter(|c| c.readonly);
+                let its = kids.map(|c| &c.path).chain(x.readonly.then_some(&x.path));
+                for p in its {
+                    let d = format!("{top}/{p}");
                     out.push(Cmd::new(&[
-                        "btrfs",
-                        "property",
-                        "set",
-                        "-ts",
-                        &format!("{top}/{}", c.path),
-                        "ro",
-                        "true",
+                        "btrfs", "property", "set", "-ts", &d, "ro", "true",
                     ]));
                 }
-                if x.readonly {
-                    out.push(Cmd::new(&[
-                        "btrfs",
-                        "property",
-                        "set",
-                        "-ts",
-                        &format!("{top}/{}", x.path),
-                        "ro",
-                        "true",
-                    ]));
-                }
+                mark.set(&mut out[from..], Some((&x.path, None)), Kind::ReadOnly);
             }
-            let default_id = fs
-                .at(&["default_subvolume", "id"])
-                .and_then(Value::as_u64)
-                .unwrap_or(5);
-            if let Some(x) = plan.shared.iter().find(|x| x.id == Some(default_id)) {
+            if let Some(x) = plan
+                .shared
+                .iter()
+                .find(|x| x.id == Some(default_subvolume(&fs)))
+            {
                 out.push(Cmd::new(&[
                     "btrfs",
                     "subvolume",
@@ -13211,15 +13311,366 @@ impl Builder<'_> {
                     &format!("{top}/{}", x.path),
                 ]));
             }
-            if fs.get("quota_enabled").and_then(Value::as_bool) == Some(true) {
-                self.btrfs_quota(&fs, &top, &plan, true, out);
+            // (With none of these, format's are on.)
+            if quota && !plan.shared.is_empty() {
+                self.btrfs_quota(&fs, &top, &plan, Some(&mark), out);
             }
+            for x in all.iter().filter(|x| !x.in_place) {
+                let Some((line, stops)) = plan.by_id.get(x.path) else {
+                    continue;
+                };
+                let from = out.len();
+                let mut args = Making::helper("id", &top);
+                args.extend([x.path.to_string(), x.id.to_string(), line.clone()]);
+                args.extend(stops.then(|| ["--fstab".to_string(), self.fstab()]).into_iter().flatten());
+                out.push(Cmd::new(&args).why(format!(
+                    "{}: whether it has the ID that {line} goes by",
+                    x.path
+                )));
+                mark.set(&mut out[from..], Some((x.path, None)), Kind::Id);
+            }
+            let from = out.len();
+            out.push(Cmd::new(&["touch", "-r", &times, &top]));
             out.push(Cmd::new(&["umount", &top]));
+            mark.set(&mut out[from..], None, Kind::Other);
+            // Only where nothing the system needs waits for it does the stage
+            // go on without the top level.
+            if out[opening.end..].iter().all(Cmd::is_late) {
+                mark.set(&mut out[opening], None, Kind::Opens);
+            }
+            for x in plan.shared.iter().filter(|x| x.mounted) {
+                let dir = format!("{}{}", self.opts.target, x.backup);
+                let mut later = self.mounted_later.iter();
+                let Some((_, c)) = later.find(|(d, _)| *d == dir) else {
+                    continue;
+                };
+                let mut args = vec![dir, RUN.to_string()];
+                args.extend(c.argv.iter().cloned());
+                let from = out.len();
+                out.push(Cmd::script(MOUNT_ONCE, &args).why(format!(
+                    "{}: mounted where the source had it, now that it is made",
+                    x.path
+                )));
+                let its = Some((x.path.as_str(), Some(x.backup.as_str())));
+                mark.set(&mut out[from..], its, Kind::Mounts);
+            }
+        }
+    }
+
+    /// The steps that make the snapshot X, SHARED of PLAN, under its temporary
+    /// name, and what is nested in it.
+    fn shared_snapshot(
+        &self,
+        top: &str,
+        plan: &super::shared::Plan,
+        x: &Making<'_>,
+        shared: &super::shared::Shared,
+        out: &mut Vec<Cmd>,
+    ) {
+        let ids = |src: Option<u64>, id: u64| match src {
+            Some(src) if src == id => format!("ID {id}, as on the source"),
+            Some(src) => format!("ID {id}; {src} on the source"),
+            None => format!("ID {id}"),
+        };
+        let bases = plan.bases(shared);
+        let from = |args: &mut Vec<String>, all: &mut dyn Iterator<Item = String>| {
+            args.extend(all.flat_map(|b| ["--base".to_string(), b]));
+        };
+        let new_id = |id: u64| ["--new-id".to_string(), id.to_string()];
+        let mut args = x.step("make", top);
+        args.extend(new_id(x.new_id));
+        args.extend(x.is_by_id.then(|| "--by-id".to_string()));
+        from(&mut args, &mut bases.iter().cloned());
+        out.push(Cmd::new(&args).why(format!(
+            "{}: a snapshot of {} ({}), under a temporary name until it is made exact",
+            x.path,
+            shared.base,
+            ids(shared.id, x.new_id)
+        )));
+        // Its children (each slot's /etc on transactional-update): made in it
+        // before its restore, which fills them too.
+        for c in &shared.children {
+            let mut args = Making::helper("nest", top);
+            args.extend([x.path.to_string(), x.id.to_string(), c.rest.clone()]);
+            args.extend(x.temporary());
+            args.extend(new_id(c.new_id));
+            let of = bases.iter().filter(|_| c.base.is_some());
+            from(&mut args, &mut of.map(|b| format!("{b}/{}", c.rest)));
+            let how = c.base.as_ref().map_or_else(
+                || "made empty".to_string(),
+                |b| format!("a snapshot of {b}"),
+            );
+            out.push(Cmd::new(&args).why(format!(
+                "{}: nested in it before the restore ({how}, {})",
+                c.path,
+                ids(c.id, c.new_id)
+            )));
+        }
+    }
+
+    /// The subvolumes of the btrfs FS that the system may start next or go back to
+    /// (`transactional::started_slots`), its default subvolume among them.
+    fn started(&self, fs: &Value) -> BTreeSet<String> {
+        let mut started = super::transactional::started_slots(&self.layout.v);
+        let default = Some(default_subvolume(fs));
+        let subs = fs.get("subvolumes").and_then(Value::as_array);
+        let is_default = |v: &&Value| v.get("id").and_then(Value::as_u64) == default;
+        let path = subs
+            .and_then(|v| v.iter().find(is_default))
+            .and_then(|v| s(v, "path"));
+        started.extend(path.map(|p| p.trim_start_matches("<FS_TREE>/").to_string()));
+        started
+    }
+
+    /// Of PLAN's snapshots, of the btrfs FS, those that are the live system's
+    /// (docs/design/btrfs-snapshots.md, "What is live, and what may fail"): the
+    /// default subvolume and what the boot loader's default entry starts; a
+    /// transactional system's slots, but for old ones; one that fstab mounts without
+    /// `nofail` or `noauto`, or that has such a one nested in it; one that may be
+    /// mounted as a part of the system; and a writable copy that no tool for
+    /// snapshots made.
+    pub(crate) fn live_shared(&self, fs: &Value, plan: &super::shared::Plan) -> BTreeSet<String> {
+        let mut started = self.started(fs);
+        started.extend(plan.needed.keys().cloned());
+        let shared = plan.shared.iter();
+        let shared = shared.filter(|x| is_live(&started, &x.path, x.readonly));
+        let filled = plan.filled.iter();
+        let filled = filled.filter(|f| f.is_part || started.contains(&f.path));
+        shared
+            .map(|x| x.path.clone())
+            .chain(filled.map(|f| f.path.clone()))
+            .collect()
+    }
+}
+
+/// Whether the subvolume PATH, which isn't mounted, is the live system's: what it
+/// may start, STARTED, or has something of that nested in it; or a writable copy
+/// that no tool for snapshots made.
+fn is_live(started: &BTreeSet<String>, path: &str, readonly: bool) -> bool {
+    use super::shared::{is_snappers, timeshift_name};
+    let is_old = readonly || is_snappers(path) || timeshift_name(path).is_some();
+    !is_old || started.iter().any(|s| is_in(s, path))
+}
+
+/// Whether the subvolume P is the subvolume PATH, or below it.
+fn is_in(p: &str, path: &str) -> bool {
+    let rest = p.strip_prefix(path);
+    rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// Whether the system stops as it starts where it can't mount what the line L of
+/// fstab names.
+fn may_stop_the_start(l: &Value) -> bool {
+    let o = crate::mounts::unescape(&s(l, "options").unwrap_or_default());
+    let (all, _) = split_options(&o);
+    !all.iter().any(|o| ["nofail", "noauto"].contains(o))
+}
+
+// ---- boot, close --------------------------------------------------------
+
+/// A snapshot that the restore stage makes, or fills in its place.
+struct Making<'a> {
+    path: &'a str,
+    /// The source's ID, by which it has its temporary name, and the one it gets.
+    id: u64,
+    new_id: u64,
+    /// Where the backup has its files.
+    at: &'a str,
+    /// What it may clone from: where the backup has that, and its path.
+    live: Option<&'a (String, String)>,
+    is_live: bool,
+    /// A line of fstab goes by its ID.
+    is_by_id: bool,
+    /// What the temporary names start with.
+    prefix: &'a str,
+    is_mounted: bool,
+    in_place: bool,
+    readonly: bool,
+}
+
+impl<'a> Making<'a> {
+    fn of_filled(f: &'a super::shared::Own) -> Self {
+        let id = f.id.unwrap_or_default();
+        Self {
+            path: &f.path,
+            id,
+            new_id: id,
+            at: &f.at,
+            live: Some(&f.live),
+            is_live: false,
+            is_by_id: false,
+            prefix: snapshots::UNFINISHED,
+            is_mounted: true,
+            in_place: true,
+            readonly: false, // (The boot stage's.)
+        }
+    }
+
+    fn of_shared(x: &'a super::shared::Shared) -> Self {
+        Self {
+            path: &x.path,
+            id: x.id.unwrap_or(x.new_id),
+            new_id: x.new_id,
+            at: &x.backup,
+            live: x.clone_from.as_ref(),
+            is_live: false,
+            is_by_id: false,
+            prefix: snapshots::UNFINISHED,
+            is_mounted: x.mounted,
+            in_place: false,
+            readonly: x.readonly,
+        }
+    }
+
+    /// bko-holt's VERB for a snapshot below TOP (load/snapshots.rs).
+    fn helper(verb: &str, top: &str) -> Vec<String> {
+        let exe = super::zfs_be::self_exe();
+        [&exe, snapshots::VERB, verb, top]
+            .map(String::from)
+            .to_vec()
+    }
+
+    /// The same, for this one.
+    fn step(&self, verb: &str, top: &str) -> Vec<String> {
+        let mut args = Self::helper(verb, top);
+        args.extend([self.path.to_string(), self.id.to_string()]);
+        args.extend(self.temporary());
+        args
+    }
+
+    /// What the step has to know of the temporary name.
+    fn temporary(&self) -> Vec<String> {
+        if self.prefix == snapshots::UNFINISHED {
+            return Vec::new();
+        }
+        ["--unfinished", self.prefix].map(String::from).to_vec()
+    }
+
+    /// What puts it aside when it fails, the Ith of ALL, which are made in that
+    /// order.  Where something mounts it, or it is the live system's, an empty
+    /// subvolume stays in its place.  The files `beside` it go too, but not while
+    /// they tell of another.
+    fn aside(&self, top: &str, all: &[Self], i: usize) -> Cmd {
+        let mut args = self.step("aside", top);
+        args.extend(["--new-id".to_string(), self.new_id.to_string()]);
+        args.extend(self.is_by_id.then(|| "--by-id".to_string()));
+        let stays = self.is_mounted || self.is_live || self.is_by_id;
+        args.extend(stays.then(|| "--stays".to_string()));
+        args.extend(self.readonly.then(|| "--ro".to_string()));
+        for f in beside(self.path).split_whitespace() {
+            args.extend(["--beside".to_string(), f.to_string()]);
+        }
+        let dir = |p: &'a str| p.rsplit_once('/').map(|(d, _)| d);
+        let has_name = super::shared::timeshift_name(self.path).is_some();
+        for (j, x) in all.iter().enumerate().filter(|(j, _)| has_name && *j != i) {
+            if dir(x.path) == dir(self.path) {
+                let when = if j > i { "--later" } else { "--sibling" };
+                args.extend([when.to_string(), x.path.to_string()]);
+            }
+        }
+        Cmd::new(&args)
+    }
+}
+
+/// The files beside the snapshot PATH that tell the tool that made it that it is
+/// there.
+fn beside(path: &str) -> &'static str {
+    if super::shared::is_snappers(path) {
+        "info.xml grub-snapshot.cfg"
+    } else if super::shared::timeshift_name(path).is_some() {
+        "info.json"
+    } else {
+        ""
+    }
+}
+
+/// The ID of the default subvolume of FS, an entry of `storage.btrfs`.
+fn default_subvolume(fs: &Value) -> u64 {
+    fs.at(&["default_subvolume", "id"])
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+}
+
+/// Marks the steps of a btrfs's snapshots (`Cmd::late`), those of PLAN; LIVE
+/// (`Builder::live_shared`) are the live system's.
+struct LateMarks<'a> {
+    fs: &'a str,
+    live: BTreeSet<String>,
+    plan: &'a super::shared::Plan,
+}
+
+impl LateMarks<'_> {
+    /// CMDS, which do KIND, are OF's: a snapshot's path and its place in the
+    /// restored tree, or all the snapshots'.
+    fn set(&self, cmds: &mut [Cmd], of: Option<(&str, Option<&str>)>, kind: Kind) {
+        let path = of.map(|(path, _)| path);
+        let is_its = |p: &str| path.is_some_and(|x| is_in(p, x));
+        let mut lines = self.plan.needed.iter();
+        let line = lines.find(|(p, _)| is_its(p));
+        let line = line.map(|(p, at)| (p.clone(), at.clone()));
+        for c in cmds {
+            c.late = Some(Late {
+                fs: self.fs.to_string(),
+                name: path.map(str::to_string),
+                at: of.and_then(|(_, at)| at).map(str::to_string),
+                is_live: path.is_some_and(|p| self.live.contains(p)),
+                line: line.clone(),
+                kind,
+                ..Late::default()
+            });
+        }
+    }
+
+    /// CMDS make the snapshot X; UNDO puts it aside.
+    fn makes(&self, cmds: &mut [Cmd], x: &Making<'_>, undo: Cmd) {
+        // (For who runs the steps by hand.)
+        if let Some(c) = cmds.first_mut() {
+            let how = if x.is_live {
+                format!("if the backup hasn't got it (exit status {EXIT_NOT_THERE}), go on, and once all are made: {STATE}={NOT_THERE}")
+            } else {
+                "if one of its steps fails, go on with the next one, and once all are made:".to_string()
+            };
+            let why = c.why.take().unwrap_or_default();
+            c.why = Some(format!("{why}\n{how} {}", undo.shell().trim_end()));
+        }
+        self.set(cmds, Some((x.path, Some(x.at))), Kind::Makes);
+        let undo = Some(Box::new(undo));
+        for l in cmds.iter_mut().filter_map(|c| c.late.as_mut()) {
+            l.mounted = x.is_mounted;
+            l.ids = (x.id, x.new_id);
+            l.is_by_id = x.is_by_id;
+            l.bases = self.plan.get(x.path).map_or(Vec::new(), |s| self.plan.bases(s));
+            l.clones = x.live.map(|(_, sub)| sub.clone());
+            l.beside = self.plan.beside.get(x.path).cloned().unwrap_or_default();
+            let top_at = self.plan.top_at.iter();
+            let its = top_at.map(|t| format!("{t}{}", snapshots::unfinished(x.prefix, x.id)));
+            l.kept_at = { its }.next();
+            l.undo.clone_from(&undo);
         }
     }
 }
 
-// ---- boot, close --------------------------------------------------------
+/// `Builder::mount_if_made`: the btrfs's device, its top level's place, the
+/// snapshot's path from there, and the command that mounts it.  (One without files
+/// may be what a failure left there, and give way to the snapshot.)
+const MOUNT_IF_MADE: &str = r#"dev=$1; top=$2; path=$3; shift 4
+mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit
+made=
+[ ! -d "$top/$path" ] || [ "$(stat -c %i "$top/$path")" != 256 ] || [ -z "$(ls -A "$top/$path")" ] || made=y
+umount "$top" || exit
+if [ -n "$made" ]; then "$@"; else echo "$path: not made yet: the restore stage makes and mounts it"; fi"#;
+
+/// A command for the quota group of a subvolume made by the restore stage: its
+/// place, then the command, where `0/-` stands for the group of the ID it has
+/// here.  What an earlier attempt made is there already.
+const OF_ITS_GROUP: &str = r#"id=$(btrfs inspect-internal rootid "$1") || exit; shift 2
+for w do shift; [ "$w" != 0/- ] || w=0/$id; set -- "$@" "$w"; done
+o=$(LC_ALL=C "$@" 2>&1) && exit 0
+case $o in *'File exists'*) exit 0 ;; esac
+printf '%s\n' "$o" >&2; exit 1"#;
+
+/// A mount, but where something is mounted already (an earlier attempt's).
+const MOUNT_ONCE: &str = r#"dir=$1; shift 2; mountpoint -q "$dir" || "$@""#;
 
 /// The snapshot `--snapshot` names, and `path` (a path of the restored
 /// tree) as a path in it: below its own `ID:PATH`'s PATH, if it has one
@@ -14901,7 +15352,7 @@ impl Builder<'_> {
 
     /// Whether some fstab line mounting the btrfs FS gives a `compress`
     /// option (compress=, compress-force=).
-    fn btrfs_fstab_compresses(&self, fs: &Value) -> bool {
+    pub(crate) fn btrfs_fstab_compresses(&self, fs: &Value) -> bool {
         let devs: Vec<&str> = fs
             .get("devices")
             .and_then(Value::as_array)
@@ -14924,7 +15375,7 @@ impl Builder<'_> {
 
     /// Whether the btrfs FS, or a subvolume of it, has a compression
     /// property (`btrfs property get -t i`'s, its root directory's).
-    fn btrfs_has_compression_property(fs: &Value) -> bool {
+    pub(crate) fn btrfs_has_compression_property(fs: &Value) -> bool {
         let has = |v: Option<&Value>| {
             v.and_then(|p| p.get("compression"))
                 .and_then(Value::as_str)
@@ -14940,7 +15391,7 @@ impl Builder<'_> {
     }
 
     /// The superblock content (probe's) of the btrfs FS: its first device's.
-    fn btrfs_super(&self, fs: &Value) -> Option<Value> {
+    pub(crate) fn btrfs_super(&self, fs: &Value) -> Option<Value> {
         let uuid = s(fs, "uuid")?;
         self.leaves().into_iter().map(|(_, c)| c).find(|c| {
             s(c, "type").as_deref() == Some("btrfs")
@@ -15088,9 +15539,15 @@ impl Builder<'_> {
     /// `top_level.uncompressed_bytes`) where nothing compresses them, else
     /// at the source's ratio (its superblock's `bytes_used`), against the
     /// smaller of its device's `total_bytes` and the partition holding it.
-    /// Before anything is partitioned: it's a plan problem.
+    /// Before anything is partitioned: it's a plan problem.  Of a dump that
+    /// measured the live system, load/space.rs says it instead; and with
+    /// --no-space-check it is a warning.
     fn btrfs_fit_problems(&mut self) {
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
+            let live = fs.at(&["space", "live_bytes"]);
+            if live.and_then(Value::as_u64).is_some() {
+                continue;
+            }
             let Some(unc) = fs
                 .at(&["top_level", "uncompressed_bytes"])
                 .and_then(Value::as_u64)
@@ -15146,13 +15603,18 @@ impl Builder<'_> {
             };
             if need > size {
                 let uuid = s(&fs, "uuid").unwrap_or_default();
-                self.problem_once(format!(
+                let text = format!(
                     "btrfs {uuid}: its top level's files take {} {}, more than its {} ({}): the restore can't fit them",
                     crate::report::human(need),
                     if compressed { "at the source's compression ratio" } else { "uncompressed, and nothing would compress them" },
                     crate::report::human(size),
                     first
-                ));
+                );
+                if self.opts.no_space_check {
+                    self.notes.push(format!("WARNING: {text}; it goes on, as --no-space-check was given"));
+                } else {
+                    self.problem_once(text);
+                }
             }
         }
     }

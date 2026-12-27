@@ -91,8 +91,9 @@ VERDICTS = ("PASS", "UNFIRED", "SKIP", "FAIL", "SILENT-WRONG", "HARNESS")
 GOOD = ("PASS", "UNFIRED", "SKIP")
 # holt-json.md's failure codes (holt/src/load/codes.rs FailureCode); `internal` is a panic.
 FAILURE_CODES = ("cmd_failed", "wrong_passphrase", "archiver_failed", "efi_vars", "readback_failed",
-                 "not_done_after", "no_restored_tree", "commit_refused", "write_failed", "lock_held")
+                 "not_done_after", "no_restored_tree", "commit_refused", "write_failed", "snapshots_failed", "lock_held")
 EXIT_PLAN_PROBLEMS = 4
+EXIT_SNAPSHOTS = 7      # the system is restored, but not all its btrfs snapshots
 EXIT_PANIC = 101
 FIXTURE_FILES = ("dumps/src.json", "backup/repo/config", "backup/repo-password", "prep.json")
 META_NAMES = ("src-meta.json.zst", "src-meta.json")
@@ -379,9 +380,12 @@ def oracle(case, first, rerun=None):
             return "FAIL", f"load exited {rc} with no failure code ({first.get('code') or 'none'})"
     if first.get("status_done"):
         return "FAIL", "the status marks the restore done after the failure"
+    unjudged = f"exited {EXIT_SNAPSHOTS}: it restored the system without all its btrfs snapshots, which is no refusal, and nothing here compares it"
     if rerun is None:
         if CASES[case]["rerun"] != "none":
             return "HARNESS", "the rerun didn't run"
+        if rc == EXIT_SNAPSHOTS:
+            return "HARNESS", "load " + unjudged
         return "PASS", f"refused with {first.get('code')} (exit {rc})"
     if rerun.get("harness"):
         return "HARNESS", "rerun: " + rerun["harness"]
@@ -391,6 +395,8 @@ def oracle(case, first, rerun=None):
         if rerun.get("judge") != "pass":
             return "HARNESS", "the rerun exited 0 but the judges didn't run"
         return "PASS", f"{'cut' if rc is None else first.get('code')}, then the rerun finished and the judges pass"
+    if rerun.get("rc") == EXIT_SNAPSHOTS:
+        return "HARNESS", "the rerun " + unjudged
     if rerun.get("rc") == EXIT_PANIC or not coded(rerun):
         return "FAIL", f"the rerun exited {rerun.get('rc')} with no failure code"
     return "PASS", f"{'cut' if rc is None else first.get('code')}, then the rerun refused with {rerun.get('code')}"

@@ -177,6 +177,13 @@ class Flows(unittest.TestCase):
         flow, _ = self.run_flow("full", "xterm")
         self.assertEqual(flow.steps[-2:], ["end", "done screen"])
 
+    def test_done_without_all_the_snapshots_isnt_done(self):
+        """bko-rescue's other title begins as Done's does."""
+        for ui, term in (("full", "xterm"), ("plain", "vt220")):
+            with self.assertRaises(rd.Stop) as e:
+                self.run_flow(ui, term, holt="app-rec-snapshots")
+            self.assertIn("without all its snapshots", str(e.exception))
+
     def test_plain_to_done(self):
         flow, r = self.run_flow("plain", "vt220")
         self.assertTrue(r.d.plain)

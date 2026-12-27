@@ -435,10 +435,12 @@ fn kdelinux_load_plan() {
     );
     assert!(!format.contains("0/262"), "{format}");
     let restore = text(Stage::Restore);
-    assert!(
-        restore.contains("btrfs qgroup assign --no-rescan 0/262 1/0 "),
-        "{restore}"
+    // (By the ID that the snapshot gets.)
+    let top = format!("{RUN_DIR}/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
+    let its = format!(
+        " sh {top}/@system/home/tester/.snapshots/1/snapshot --run btrfs qgroup assign --no-rescan 0/- 1/0 {top}\n"
     );
+    assert!(restore.contains(&its), "{restore}");
     assert!(
         !restore.contains("quota enable") && !restore.contains("quota rescan"),
         "{restore}"
@@ -447,7 +449,6 @@ fn kdelinux_load_plan() {
     // Subvolumes in ID order, each parent before what is nested in it;
     // the snapshots of another (the /etc layers' and snapper's) shared,
     // after the restore.
-    let top = format!("{RUN_DIR}/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
     let at: Vec<usize> = [
         "@system",
         "@system/etc",

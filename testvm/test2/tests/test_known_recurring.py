@@ -279,8 +279,10 @@ BY_PM = {
         "Changed packages:\nopenindiana.org\n  consolidation/userland/userland-incorporation\n    0.5.11-2026.0.0.1 -> 0.5.11-2026.0.0.2",
         "omnios", "Download:    0/1001 items   0.0/32.6MB  0% complete ", "Download:  605/1001 items  11.2/32.6MB  34% complete (1.1M/s)",
         "Download: Completed 32.57 MB in 22.00 seconds (1.5M/s)", "in-guest: removing the old boot environment openindiana-2026:11:16",
-        "Destroyed successfully",
+        "Destroyed successfully", "in-guest: removing the boot environments' old snapshots: 12",
     ], [
+        "in-guest: can't destroy the snapshot rpool/ROOT/openindiana-2026:12:14@install",
+        "in-guest: removing the boot environments' old snapshots: ", "in-guest: pkg refresh --full failed: the guest's disk is full",
         "in-guest: removing the old boot environment ", "Unable to destroy .", "Download:  605/1001 items  11.2/32.6MB  34% complete (failed)",
         "omnios: the publisher's catalog is corrupt",
     ]),

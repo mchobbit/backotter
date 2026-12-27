@@ -232,19 +232,71 @@ class TestInGuest(unittest.TestCase):
         t = self.TEXT
         self.assertLess(t.index("# t2-section: Linux.portage"), t.index("# t2-section: Linux.common"))
         want = re.findall(r'^SOURCE_OK="([^"]*)"$', (TESTVM / "bootstrap" / "gentoo.sh").read_text(), re.M)
-        got = re.findall(r'^\s*SOURCE_OK="([^"]*)"$', self.sections()["Linux.portage"], re.M)
+        got = re.findall(r'^\s*SOURCE_OK="([^"$]*)"$', self.sections()["Linux.portage"], re.M)
         self.assertEqual(len(want), 1)
         self.assertEqual(got, want)
+        # what each guest ends up with: dbus is systemd's only, the microcode gentoo-btrfs's,
+        # pyelftools systemd[boot]'s, and ugrd gentoo-ugrd's
+        dbus, elf = ["sys-apps/dbus"], ["dev-python/pyelftools"]
+        ucode = ["sys-firmware/intel-microcode", "sys-apps/iucode_tool"]
+        for init, layout, vdb, more in (
+                ("openrc", "efi-lvm", {}, []), ("openrc", "efi-luks-lvm", {}, []),
+                ("openrc", "efi-luks-btrfs", self.UGRD, ["sys-kernel/ugrd"]),
+                ("openrc", "efi-btrfs", self.UCODE, ucode), ("systemd", "luks-esp", self.systemd_use("cryptsetup"), dbus),
+                ("systemd", "efi-root", self.systemd_use("boot"), dbus + elf), ("systemd", "efi-uki", self.systemd_use("boot"), dbus + elf)):
+            with self.subTest(init=init, layout=layout):
+                ok = self.source_ok(init == "systemd", vdb)
+                self.assertEqual(ok, self.bootstrap_source_ok(init, layout))
+                self.assertEqual(ok, want[0].split() + more)
+        # other packages' names and USE flags that only look alike
+        for vdb in ({"sys-firmware/intel-microcode-tools-1": "initramfs"}, {"sys-kernel/ugrd-extras-1": ""}, {"sys-apps/systemd-utils-261.2": "boot udev"},
+                    self.systemd_use("kernel-install boot-test")):
+            self.assertEqual(self.source_ok(False, vdb), want[0].split(), vdb)
         sed = r"sed -E '([^']*)'"
         self.assertEqual(re.findall(sed, self.sections()["Linux.portage"]),
                          re.findall(sed, (TESTVM / "bootstrap" / "gentoo.sh").read_text()))
+
+    UCODE = {"sys-firmware/intel-microcode-20261110_p20261111": "abi_x86_64 amd64 initramfs"}
+    UGRD = {"sys-kernel/ugrd-2.2.0": "abi_x86_64 amd64"}
+
+    @staticmethod
+    def systemd_use(use):
+        return {"sys-apps/systemd-261.2": f"abi_x86_64 amd64 {use} kmod pam"}
+
+    def source_ok(self, systemd, vdb={}):
+        """The Portage section's SOURCE_OK, its own lines run as on a guest booted with SYSTEMD or
+        with OpenRC, whatever this machine has at /run/systemd/system.  VDB: the guest's
+        /var/db/pkg, {CATEGORY/PF: its USE}."""
+        m = re.search(r'^    SOURCE_OK=".*?(?=^    o=")', self.sections()["Linux.portage"], re.M | re.S)
+        self.assertIsNotNone(m)
+        self.assertEqual(m[0].count("/run/systemd/system"), 1)
+        with tempfile.TemporaryDirectory() as d:
+            if systemd:
+                os.makedirs(f"{d}/run/systemd/system")
+            for pf, use in vdb.items():
+                os.makedirs(f"{d}/pkg/{pf}")
+                Path(d, "pkg", pf, "USE").write_text(use + "\n")
+            script = ("set -eu\n" + m[0].replace("/run/systemd/", f"{d}/run/systemd/").replace("/var/db/pkg/", f"{d}/pkg/")
+                      + 'echo "$SOURCE_OK"\n')
+            r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return r.stdout.split()
+
+    def bootstrap_source_ok(self, init, layout):
+        """bootstrap/gentoo.sh's $allowed for a guest, its own lines from SOURCE_OK to where the
+        disk is made run under common.sh's set -eEuo pipefail."""
+        m = re.search(r'^SOURCE_OK=".*?(?=^mkfs_root )', (TESTVM / "bootstrap" / "gentoo.sh").read_text(), re.M | re.S)
+        self.assertIsNotNone(m)
+        script = f"set -eEuo pipefail\nLAYOUT={layout}\n" + m[0].replace("@GENTOO_INIT@", init) + 'echo "$allowed"\n'
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        return r.stdout.split()
 
     def test_portage_allowlist_names_what_it_should(self):
         """The plan's "[ebuild" lines, as CATEGORY/NAME, run through the section's own sed and grep."""
         sec = self.sections()["Linux.portage"]
         m = re.search(r"bad=\$\(printf '%s\\n' \"\$plan\" \| (.*?)\)\n", sec, re.S)
         self.assertIsNotNone(m)
-        ok = re.search(r'SOURCE_OK="([^"]*)"', sec)[1]
         plan = textwrap.dedent("""\
             [ebuild     U  ] sys-boot/grub-2.16-r2::gentoo [2.16-r1::gentoo] USE="nls" 0 KiB
             [binary     U  ] sys-apps/openrc-0.63.4-1::gentoo [0.63.3::gentoo] 1,024 KiB
@@ -253,22 +305,27 @@ class TestInGuest(unittest.TestCase):
             [ebuild     U  ] dev-libs/font-adobe-100dpi-1.0.4-r1::gentoo [1.0.3::gentoo] 0 KiB
             [ebuild     U  ] dev-lang/rust-1.91.0_p1::gentoo 0 KiB
             [ebuild  N     ] virtual/dist-kernel-6.18.64::gentoo 0 KiB
+            [ebuild     U  ] sys-apps/dbus-1.16.6::gentoo [1.16.2::gentoo] 0 KiB
+            [ebuild     U  ] sys-apps/dbus-broker-37::gentoo [36::gentoo] 0 KiB
             """)
-        script = f'SOURCE_OK="{ok}"\nplan=$(cat)\nprintf \'%s\\n\' "$plan" | {m[1]}\n'
-        r = subprocess.run(["sh", "-c", script], input=plan, capture_output=True, text=True)
-        self.assertEqual(r.stdout.split(), ["dev-libs/font-adobe-100dpi", "dev-lang/rust"], r.stderr)
+        for systemd, dbus in ((True, []), (False, ["sys-apps/dbus"])):
+            ok = " ".join(self.source_ok(systemd))
+            script = f'SOURCE_OK="{ok}"\nplan=$(cat)\nprintf \'%s\\n\' "$plan" | {m[1]}\n'
+            r = subprocess.run(["sh", "-c", script], input=plan, capture_output=True, text=True)
+            self.assertEqual(r.stdout.split(), ["dev-libs/font-adobe-100dpi", "dev-lang/rust"] + dbus + ["sys-apps/dbus-broker"], r.stderr)
 
     NOW = 1795412065       # 2026-11-23 05:34 UTC, the stand-in date's
 
-    def run_portage_plan(self, first, err, second="", index=None):
+    def run_portage_plan(self, first, err, second="", index=None, systemd=False, vdb={}):
         """The Portage section's plan loop over a stand-in emerge, whose plan is FIRST with ERR on
         stderr, and SECOND once it is given an --exclude: (exit status, its output, each emerge's
         arguments, $hold).  INDEX is Portage's copy of the binhost's index (None: no such file).
-        /run is a scratch folder, which the loop must leave empty."""
+        SYSTEMD: the guest runs it (gentoo-systemd), else OpenRC (gentoo); VDB: source_ok's.  /run
+        is a scratch folder, which the loop must leave empty."""
         sec = self.sections()["Linux.portage"]
         m = re.search(r'^    HOLD_DAYS=\d+\n    hold=""\n.*?^    done\n    rm -f /run/bko-plan\.err\n', sec, re.M | re.S)
         self.assertIsNotNone(m)
-        ok = re.search(r'SOURCE_OK="([^"]*)"', sec)[1]
+        ok = " ".join(self.source_ok(systemd, vdb))
         with tempfile.TemporaryDirectory() as d:
             Path(d, "first").write_text(textwrap.dedent(first))
             Path(d, "second").write_text(textwrap.dedent(second))
@@ -360,6 +417,48 @@ class TestInGuest(unittest.TestCase):
         rc, out, calls, hold = self.run_portage_plan(first, "", "")
         self.assertEqual((rc, hold), (0, ["--exclude=app-crypt/gpgme", "--exclude=dev-python/platformdirs"]), out)
         self.assertIn(held + "app-crypt/gpgme-2.3.1 dev-python/platformdirs-4.13.5\n", out)
+
+    DBUS = "[ebuild     U  ] sys-apps/dbus-1.16.6 [1.16.2]\n[binary    gU  ] sys-apps/openrc-0.64.1-r1-1 [0.63.3]\n"
+
+    def dbus_built(self, age):
+        """The binhost's index with one build of dbus 1.16.6, USE="X systemd", AGE s old."""
+        return self.binhost_index(("sys-apps/dbus-1.16.6", 1, self.NOW - age, "X abi_x86_64 amd64 elogind systemd"))
+
+    def test_portage_builds_dbus_from_source_under_systemd(self):
+        """gentoo-systemd's dbus (USE="systemd -X"), whose builds on the binhost all have other USE
+        flags: built from source, not held back however new they are, and no stop once they are
+        old (t2v-20261214T0530-a4ad, t2v-20261225T0654-dcbb)."""
+        ignored = "    =sys-apps/dbus-1.16.6 X systemd\n"
+        for err, index in (("", None), (ignored, self.dbus_built(3600)), (ignored, self.dbus_built(17 * 86400))):
+            rc, out, calls, hold = self.run_portage_plan(self.DBUS, err, index=index, systemd=True)
+            self.assertEqual((rc, hold, len(calls)), (0, [], 1), out)
+            self.assertNotIn("in-guest:", out)
+
+    def test_portage_holds_a_new_dbus_back_under_openrc(self):
+        """gentoo's dbus has a matching build on the binhost once it is made, so a new version waits
+        for it: held back with no build yet, or while only builds with other USE flags are there
+        and new; and a stop by name once those are old, never a source build."""
+        ignored = "    =sys-apps/dbus-1.16.6 X systemd\n"
+        second = self.DBUS.split("\n", 1)[1]
+        for err, index in (("", None), (ignored, self.dbus_built(3600))):
+            rc, out, calls, hold = self.run_portage_plan(self.DBUS, err, second, index)
+            self.assertEqual((rc, hold, len(calls)), (0, ["--exclude=sys-apps/dbus"], 2), out)
+            self.assertIn("in-guest: held back, no build for this guest on the binhost yet: sys-apps/dbus-1.16.6\n", out)
+        rc, out, calls, hold = self.run_portage_plan(self.DBUS, ignored, second, self.dbus_built(17 * 86400))
+        self.assertEqual((rc, len(calls)), (1, 1), out)
+        self.assertIn("in-guest: source builds outside the allowlist: sys-apps/dbus\n", out)
+
+    def test_portage_holds_back_what_only_another_guest_builds(self):
+        """The microcode, its tool, pyelftools and ugrd: built from source on the guests that need them so,
+        held back on the others until the binhost has them."""
+        for pkg, systemd, vdb in (("sys-apps/iucode_tool", False, self.UCODE), ("sys-firmware/intel-microcode", False, self.UCODE),
+                                  ("dev-python/pyelftools", True, self.systemd_use("boot")), ("sys-kernel/ugrd", False, self.UGRD)):
+            first = f"[ebuild     U  ] {pkg}-2 [1]\n"
+            rc, out, calls, hold = self.run_portage_plan(first, "", systemd=systemd, vdb=vdb)
+            self.assertEqual((rc, hold, len(calls)), (0, [], 1), out)
+            for other in ({}, self.systemd_use("cryptsetup")):
+                rc, out, calls, hold = self.run_portage_plan(first, "", systemd=systemd, vdb=other)
+                self.assertEqual((rc, hold, len(calls)), (0, [f"--exclude={pkg}"], 2), out)
 
     def test_portage_holds_back_while_the_binhost_builds_the_other_use_flags(self):
         """Builds of the version, none with this guest's USE flags: held back while the newest is
@@ -983,42 +1082,94 @@ class TestInGuest(unittest.TestCase):
                       ("pacman", "error: failed retrieving file 'x' from m : 404")):
             self.assertEqual(self.unknown_lines(pm, [x]), [x], (pm, x))
 
+    def run_emerge_sync(self, fails, error, secs=5):
+        """Linux.portage's emerge --sync loop under a stub emerge that fails FAILS times with ERROR on
+        stderr, each try taking SECS s (a list: the first try's, the second's...) of a stand-in
+        clock, which sleep moves too: (exit status, its lines, stderr, when each try began, the
+        clock at the end)."""
+        secs = " ".join(map(str, secs if isinstance(secs, list) else [secs] * 5))
+        sec = self.sections()["Linux.portage"]
+        self.assertNotIn("emerge --sync -q $o || exit 1", sec)
+        m = re.search(r"^( *)SYNC_BUDGET=\d+\n\1t0=[^\n]*\n\1tries=0\n\1until emerge --sync .*?\n\1done\n(?:\1(?:cat|rm) [^\n]*\n)*",
+                      sec, re.M | re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "clock").write_text(f"{self.NOW}\n")
+            Path(d, "error").write_text(error)
+            b = self.stub_bin("emerge", textwrap.dedent(f"""\
+                [ "$*" = "--sync -q --color=n --nospinner" ] || exit 2
+                now=$(cat {d}/clock); echo $now >>{d}/began
+                c=$(grep -c . {d}/began); set -- {secs}; shift $((c - 1)); echo $((now + $1)) >{d}/clock
+                if [ "$c" -le {fails} ]; then
+                    echo ">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... ($c)"
+                    cat {d}/error >&2; exit 1
+                fi
+                echo ">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... done"
+                echo " * IMPORTANT: 2 news items need reading for repository 'gentoo'." >&2
+                """))
+            code = (f'say() {{ echo "in-guest: $*"; }}\ndate() {{ cat {d}/clock; }}\n'
+                    f'sleep() {{ echo $(($(cat {d}/clock) + $1)) >{d}/clock.new; mv {d}/clock.new {d}/clock; }}\n'
+                    'o="--color=n --nospinner"\n(\n' + textwrap.dedent(m[0]).replace("/run/", f"{d}/") + '); echo "rc=$?"\n')
+            r = subprocess.run(["sh", "-c", code], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+            self.assertEqual(sorted(os.listdir(d)), ["began", "clock", "error"], "the loop leaves its files behind")
+            began = [int(x) - self.NOW for x in Path(d, "began").read_text().split()]
+            end = int(Path(d, "clock").read_text()) - self.NOW
+        lines = r.stdout.splitlines()
+        self.assertRegex(lines[-1], r"^rc=\d+$")
+        return int(lines[-1][3:]), lines[:-1], r.stderr, began, end
+
+    SYNCING = ">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... "
+
     def test_emerge_sync_tries_tried_again_are_one_line_each(self):
         """emerge --sync again while it fails (a Manifest mismatch, gentoo-systemd 2026-11-17), up
         to 5 times: a failed try is one line, its first !!! line, and the try that worked is
         printed alone, stdout and stderr; the last of 5 failed tries is printed whole."""
-        sec = self.sections()["Linux.portage"]
-        self.assertNotIn("emerge --sync -q $o || exit 1", sec)
-        m = re.search(r"^( *)tries=0\n\1until emerge --sync .*?\n\1done\n(?:\1(?:cat|rm) [^\n]*\n)*", sec, re.M | re.S)
-        self.assertIsNotNone(m)
+        error = "!!! Manifest mismatch for metadata/Manifest.gz\n"
         for fails, want_rc in ((2, 0), (99, 1)):
-            with self.subTest(fails=fails), tempfile.TemporaryDirectory() as d:
-                b = self.stub_bin("emerge", textwrap.dedent(f"""\
-                    [ "$*" = "--sync -q --color=n --nospinner" ] || exit 2
-                    c=$(cat {d}/count 2>/dev/null || echo 0); echo $((c + 1)) >{d}/count
-                    if [ "$c" -lt {fails} ]; then
-                        echo ">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... ($((c + 1)))"
-                        echo "!!! Manifest mismatch for metadata/Manifest.gz" >&2; exit 1
-                    fi
-                    echo ">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... done"
-                    echo " * IMPORTANT: 2 news items need reading for repository 'gentoo'." >&2
-                    """))
-                code = ('say() { echo "in-guest: $*"; }\nsleep() { :; }\no="--color=n --nospinner"\n(\n'
-                        + textwrap.dedent(m[0]).replace("/run/", f"{d}/") + '); echo "rc=$?"\n')
-                r = subprocess.run(["sh", "-c", code], capture_output=True, text=True,
-                                   env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
-                self.assertEqual(sorted(os.listdir(d)), ["count"], "the loop leaves its files behind")
-                lines = r.stdout.splitlines()
+            with self.subTest(fails=fails):
+                rc, lines, err, began, _ = self.run_emerge_sync(fails, error)
                 tried = min(fails, 4)
+                self.assertEqual((rc, began), (want_rc, [65 * i for i in range(tried + 1)]), lines)
                 self.assertEqual(lines[:tried], [f"in-guest: emerge --sync failed: again in 60 s ({i} of 4): "
-                                                 "!!! Manifest mismatch for metadata/Manifest.gz" for i in range(1, tried + 1)], r.stdout)
+                                                 "!!! Manifest mismatch for metadata/Manifest.gz" for i in range(1, tried + 1)])
                 self.assertEqual(self.unknown_lines("portage", lines[:tried]), [])
                 if want_rc == 0:
-                    self.assertEqual(lines[tried:], [">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... done", "rc=0"])
-                    self.assertEqual(r.stderr, " * IMPORTANT: 2 news items need reading for repository 'gentoo'.\n")
+                    self.assertEqual(lines[tried:], [self.SYNCING + "done"])
+                    self.assertEqual(err, " * IMPORTANT: 2 news items need reading for repository 'gentoo'.\n")
                 else:
-                    self.assertEqual(lines[tried:], [">>> Syncing repository 'gentoo' into '/var/db/repos/gentoo'... (5)", "rc=1"])
-                    self.assertEqual(r.stderr, "!!! Manifest mismatch for metadata/Manifest.gz\n")
+                    self.assertEqual(lines[tried:], [self.SYNCING + "(5)"])
+                    self.assertEqual(err, error)
+
+    def test_emerge_sync_gives_up_on_slow_tries_before_t2_does(self):
+        """Tries that each take Portage's 1200 s of key refreshes (t2v-20261225T0654-dcbb-r2): no
+        third one, the second's output is printed whole, and the retry line has the line after
+        the "!!!" one, which names the cause.  Whatever each try takes up to that, the loop ends
+        within 3000 s of t2's 5400 s for the whole job."""
+        error = ("!!! Manifest verification impossible due to keyring problem:\n"
+                 "OpenPGP keyring refresh failed:\n\ngpg: keyserver refresh failed: No route to host\r\ngpg: more\n")
+        rc, lines, err, began, end = self.run_emerge_sync(99, error, 1200)
+        self.assertEqual((rc, began, end), (1, [0, 1260], 2460), lines)
+        retry = ("in-guest: emerge --sync failed: again in 60 s (1 of 4): !!! Manifest verification impossible due to keyring "
+                 "problem: OpenPGP keyring refresh failed: gpg: keyserver refresh failed: No route to host")
+        self.assertEqual(lines, [retry, "in-guest: emerge --sync failed: no more tries after 2460 s (2 of 5 made)", self.SYNCING + "(2)"])
+        self.assertEqual(err, error.replace("\r\n", "\n"))
+        self.assertEqual(self.unknown_lines("portage", [retry]), [])
+        # a slow try, then one that works
+        rc, lines, err, began, _ = self.run_emerge_sync(1, error, 1200)
+        self.assertEqual((rc, began, lines), (0, [0, 1260], [retry, self.SYNCING + "done"]))
+        budget = int(re.search(r"^ *SYNC_BUDGET=(\d+)$", self.sections()["Linux.portage"], re.M)[1])
+        # ([1200, 477, 1200]: the last try begins 3 s inside the budget)
+        for secs in (5, 300, 390, 391, 540, 840, 841, 1200, [1200, 477, 1200], [1200, 480]):
+            with self.subTest(secs=secs):
+                rc, lines, err, began, end = self.run_emerge_sync(99, error, secs)
+                self.assertEqual(rc, 1)
+                self.assertLess(began[-1], budget)
+                self.assertTrue(len(began) == 5 or end + 60 >= budget, (began, end))
+                self.assertLessEqual(end, 3000)
+        # an error of no such form, and none at all
+        for error, why in (("rsync error: timeout (code 30)\nnext\n", "rsync error: timeout (code 30)"), ("what\n", "no !!! or error line")):
+            self.assertEqual(self.run_emerge_sync(1, error)[1][0], f"in-guest: emerge --sync failed: again in 60 s (1 of 4): {why}")
 
     def run_flatpak(self, fails):
         """Linux.apt's flatpak update on elementary under a stub flatpak whose update fails FAILS
@@ -1544,6 +1695,7 @@ class TestInGuest(unittest.TestCase):
                 say() {{ echo "in-guest: $*"; }}
                 sleep() {{ :; }}
                 beadm() {{ :; }}
+                zfs() {{ case "$*" in *" name /") echo rpool/ROOT/oi ;; *" origin "*) echo - ;; *" snapshot "*) ;; *) return 2 ;; esac; }}
                 pkg() {{
                     case $1 in set-property) return 0 ;; refresh) [ "$2" = --full ] || return 2 ;; update) ;; *) return 2 ;; esac
                     n=$(cat {d}/$1.count 2>/dev/null || echo 0); echo $((n + 1)) >{d}/$1.count
@@ -1625,6 +1777,33 @@ class TestInGuest(unittest.TestCase):
         self.assertEqual((rc, nr, nu), (1, 10, 10), out)
         self.assertEqual(sum(x.startswith("in-guest: pkg update couldn't reach") for x in out.splitlines()), 9, out)
         self.assertTrue(out.endswith(self.IPS_STALL + "in-guest: a publisher's repository can't be reached\n"), out)
+
+    def test_sunos_full_disk_fails_at_once(self):
+        """A full disk is no network problem (oi2610, t2v-20261225T0654-dcbb: 10 tries of pkg
+        refresh, then "a publisher's repository can't be reached"): the output whole, then what is
+        wrong, with no other try, and no known flake that would run the update again."""
+        enospc = ('Traceback (most recent call last):\n  File "/usr/bin/pkg", line 5794, in handle_errors\n'
+                  "OSError: [Errno 28] No space left on device\n")
+        flakes = json.loads((T2 / "guest" / "flakes.json").read_text())
+        sys.path.insert(0, str(T2))
+        self.addCleanup(sys.path.remove, str(T2))
+        from t2lib import guest_judge as J
+        ok = (0, "")
+        for what, refresh, update, want in (
+                ("pkg refresh --full", [(1, enospc)], [ok], (1, 1, 0)),
+                ("pkg refresh --full", [(0, enospc)], [ok], (1, 1, 0)),
+                # with a stall in the same output too: still the disk
+                ("pkg refresh --full", [(1, self.IPS_REFRESH_STALL + enospc)], [ok], (1, 1, 0)),
+                ("pkg refresh --full", [(1, self.IPS_REFRESH_STALL), (1, enospc)], [ok], (1, 2, 0)),
+                ("pkg update", [ok], [(1, enospc)], (1, 1, 1)),
+                ("pkg update", [ok], [(4, self.IPS_STALL + enospc)], (1, 1, 1)),
+                ("pkg update", [ok], [(0, enospc)], (1, 1, 1))):
+            with self.subTest(what=what, refresh=refresh, update=update):
+                rc, nr, nu, out = self.run_sunos(refresh, update)
+                self.assertEqual((rc, nr, nu), want, out)
+                self.assertTrue(out.endswith(enospc + f"in-guest: {what} failed: the guest's disk is full\n"), out)
+                self.assertNotIn("can't be reached", out)
+                self.assertIsNone(J.match_flake("oi2610", out.rstrip().splitlines()[-3:], flakes), out)
 
     def run_redox(self, fails):
         """The Redox section under a stub pkg whose update times out FAILS times: (exit status,
@@ -2880,6 +3059,122 @@ esac""",
     def test_sunos_be_prune_never_destroys_an_empty_name(self):
         rc, out, calls = self.run_be_prune("\n\n\nb;u3;;;1;static;200\nc;u4;NR;/;1;static;300\n")
         self.assertEqual((rc, calls), (0, ["list -H"]), out)
+
+    # oi2610 after its update of 2026-12-14, the oldest boot environment pruned: the one before is a
+    # clone of the running one's snapshots, /var's too.
+    BE = "rpool/ROOT/openindiana-2026:12:14"
+    KEPT = "rpool/ROOT/openindiana-2026:12:02"
+    BE_ORIGINS = ["-", "-", "-", "-", f"{BE}@2026-12-14-09:47:21", f"{BE}/var@2026-12-14-09:47:21", "-"]
+    BE_SNAPS = [(f"{ds}@{snap}", "0") for ds in (BE, BE + "/var")
+                for snap in ("install", "2026-12-14-09:44:47", "2026-12-14-09:47:21")]
+
+    def run_snap_prune(self, origins, snaps, root=BE, fails=()):
+        """The SunOS section's snapshot removal (from the line that asks which dataset / is up to
+        pkg's first command) over a stand-in zfs: ORIGINS, one per file system or volume of the
+        pool, SNAPS [(name, userrefs)] under the boot environments' parent.  FAILS: "root",
+        "origins", "snaps" (each fails after its output) or a snapshot's name.  Returns (exit
+        status, output, zfs's destroy calls, each its arguments)."""
+        lines = self.sections()["SunOS"].splitlines()
+        start = next(i for i, x in enumerate(lines) if "zfs list -H -o name /" in x)
+        end = next(i for i in range(start, len(lines)) if lines[i].strip().startswith("pkg "))
+        pool, parent = root.split("/")[0], root.rpartition("/")[0]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "origins").write_text("".join(x + "\n" for x in origins))
+            (d / "snaps").write_text("".join(f"{n}\t{u}\n" for n, u in snaps))
+            (d / "fails").write_text("".join(x + "\n" for x in fails))
+            (d / "zfs").write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                rc() {{ ! grep -Fqx -- "$1" {d}/fails; }}
+                case "$*" in
+                "list -H -o name /") echo '{root}'; rc root ;;
+                "list -H -o origin -t filesystem,volume -r {pool}") cat {d}/origins; rc origins ;;
+                "list -H -o name,userrefs -t snapshot -r {parent}")
+                    cat {d}/snaps; [ -s {d}/snaps ] || echo "no datasets available" >&2; rc snaps ;;
+                destroy*) printf '%s|' "$@" >>{d}/calls; echo >>{d}/calls
+                    rc "$2" || {{ echo "cannot destroy '$2': dataset is busy" >&2; exit 1; }} ;;
+                *) echo "zfs stand-in: $*" >&2; exit 2 ;;
+                esac
+                """))
+            (d / "zfs").chmod(0o755)
+            script = ('say() { echo "in-guest: $*"; }\nstep() { echo "in-guest: step: $*"; }\n'
+                      + "\n".join(lines[start:end]) + "\necho fell-through\n")
+            p = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"})
+            calls = (d / "calls").read_text().splitlines() if (d / "calls").exists() else []
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode == 0, "fell-through" in out, out)
+        return p.returncode, out, calls
+
+    def test_sunos_snapshots_no_origin_go(self):
+        """Every snapshot of the boot environments that nothing is a clone of goes, the installer's
+        too; the origins of the one kept stay.  One line says how many, known for the ips guests,
+        and no step: it alone doesn't make an update worth merging."""
+        rc, out, calls = self.run_snap_prune(self.BE_ORIGINS, self.BE_SNAPS)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(calls, [f"destroy|{ds}@{snap}|" for ds in (self.BE, self.BE + "/var")
+                                 for snap in ("install", "2026-12-14-09:44:47")], out)
+        self.assertEqual(out.splitlines(), ["in-guest: removing the boot environments' old snapshots: 4", "fell-through"])
+        self.assertEqual(self.unknown_lines("ips", out.splitlines()[:1]), [])
+        self.assertEqual(len(self.unknown_lines("apt", out.splitlines()[:1])), 1)
+
+    def test_sunos_snapshots_another_pool_and_origins_outside(self):
+        """The pool's name is read, not assumed, no /var needed; a clone anywhere in the pool counts,
+        and names compare whole: @a isn't kept for @ab's sake."""
+        root = "tank/BE/omnios-r151060"
+        rc, out, calls = self.run_snap_prune(["-", f"{root}@ab", "-"], [(f"{root}@a", "0"), (f"{root}@ab", "0"), (f"{root}@b c", "0")], root)
+        self.assertEqual((rc, calls), (0, [f"destroy|{root}@a|", f"destroy|{root}@b c|"]), out)
+
+    def test_sunos_snapshots_held_stay(self):
+        """A held one stays; so does one whose holds zfs doesn't tell (-)."""
+        snaps = [(f"{self.BE}@a", "1"), (f"{self.BE}@b", "0"), (f"{self.BE}@c", "-"), (f"{self.BE}@d", "10")]
+        rc, out, calls = self.run_snap_prune(["-"], snaps)
+        self.assertEqual((rc, calls), (0, [f"destroy|{self.BE}@b|"]), out)
+
+    def test_sunos_snapshots_nothing_to_remove_says_nothing(self):
+        for snaps in ([], self.BE_SNAPS[2::3], [(f"{self.BE}@a", "2")]):
+            with self.subTest(snaps=snaps):
+                rc, out, calls = self.run_snap_prune(self.BE_ORIGINS, snaps)
+                self.assertEqual((rc, out, calls), (0, "fell-through\n", []))
+
+    def test_sunos_snapshots_a_failed_list_destroys_nothing(self):
+        """No whole answer about /, the origins (some of them, or none at all with exit 0) or the
+        snapshots: the update fails, nothing is destroyed."""
+        for origins, fails, said in ((self.BE_ORIGINS, ["origins"], "can't list the origins in the pool rpool"),
+                                     (self.BE_ORIGINS[:5], ["origins"], "can't list the origins in the pool rpool"),
+                                     ([], ["origins"], "can't list the origins in the pool rpool"),
+                                     ([], [], "can't list the origins in the pool rpool"),
+                                     (self.BE_ORIGINS, ["snaps"], "can't list the snapshots in rpool/ROOT: "),
+                                     (self.BE_ORIGINS, ["root"], "can't tell which dataset / is")):
+            with self.subTest(origins=origins, fails=fails):
+                rc, out, calls = self.run_snap_prune(origins, self.BE_SNAPS, fails=fails)
+                self.assertEqual((rc, calls), (1, []), out)
+                self.assertIn(f"in-guest: {said}", out)
+
+    def test_sunos_snapshots_root_not_a_boot_environment(self):
+        """A root right under the pool, or the pool's own: its parent would be the whole pool."""
+        for root in ("rpool", "rpool/root"):
+            with self.subTest(root=root):
+                rc, out, calls = self.run_snap_prune(["-"], [(f"{root}@a", "0")], root)
+                self.assertEqual((rc, calls), (1, []), out)
+                self.assertIn(f"in-guest: / is no boot environment's dataset: {root}\n", out)
+
+    def test_sunos_snapshots_destroy_failure_stops(self):
+        bad = f"{self.BE}@2026-12-14-09:44:47"
+        rc, out, calls = self.run_snap_prune(self.BE_ORIGINS, self.BE_SNAPS, fails=[bad])
+        self.assertEqual((rc, calls), (1, [f"destroy|{self.BE}@install|", f"destroy|{bad}|"]), out)
+        self.assertIn(f"in-guest: can't destroy the snapshot {bad}\n", out)
+
+    def test_sunos_snapshots_never_a_file_system(self):
+        """A name with no @, or with nothing before or after it, never reaches zfs destroy, whatever
+        zfs listed; and no zfs destroy in the section has an option."""
+        for name in (self.KEPT, "rpool", "@a", f"{self.BE}@"):
+            with self.subTest(name=name):
+                rc, out, calls = self.run_snap_prune(["-"], [(name, "0")])
+                self.assertEqual((rc, calls), (1, []), out)
+                self.assertIn(f"in-guest: not a snapshot: {name}\n", out)
+        code = [x for x in self.sections()["SunOS"].splitlines() if not x.lstrip().startswith("#")]
+        self.assertEqual(re.findall(r"zfs destroy (\S+)", "\n".join(code)), ['"$snap"'])
 
 
 # --- pkgset.sh under stub commands --------------------------------------------------------------
@@ -4989,6 +5284,47 @@ class TestBootStall(unittest.TestCase):
         self.assertNotIsInstance(c.exception, VU.Stalled)
         self.assertEqual(str(c.exception), f"no SSH as root within {VU.SSH_UP_TIMEOUT} s; see /x/serial.log")
         self.assertGreaterEqual(self.took, VU.SSH_UP_TIMEOUT)
+
+    def full(self, free, full_at=30.0, disk_at=29.0):
+        """mageia10-luks's VM (GuestTest2 t2v-20261226T1836-1e1f, chopin): quiet since the RAM
+        disk was seen full at FULL_AT, FREE KiB free there by now."""
+        v = self.vm((b"         Starting File System Check on /dev/x...\n", 29.0), disk_at)
+        v.reserved, v.peak_kib, v.full_at = 1.0, 840, full_at
+        return v, mock.patch.object(VU, "free_kib", lambda: free)
+
+    def test_a_full_ram_disk_is_named_and_not_booted_on_again(self):
+        for kw in ({"stall_s": 300}, {}, {"rebooting": True}):     # a first boot, the one after a stall, a reboot
+            v, free = self.full(0)
+            with free, self.assertRaises(VU.Failed) as c:
+                self.wait(v, **kw)
+            self.assertNotIsInstance(c.exception, VU.Stalled)
+            self.assertIn(f"{VU.RAM_BASE} was full, and QEMU pauses a VM it has no room to write for"
+                          " (this run held 0.8 MiB of the 1 GiB it reserved); see /x/serial.log", str(c.exception))
+            self.assertLess(self.took, 29 + VU.FULL_STALL_S + 10)
+        # room again: a first boot is worth another
+        v, free = self.full(20 << 20)
+        with free, self.assertRaises(VU.Stalled) as c:
+            self.wait(v, stall_s=300)
+        self.assertIn("was full", c.exception.why)
+        self.assertLess(self.took, 29 + VU.FULL_STALL_S + 10)
+
+    def test_a_full_ram_disk_the_guest_still_writes_on_is_no_pause(self):
+        v, free = self.full(0, full_at=30.0, disk_at=31.0)         # it wrote after the disk was seen full
+        with free:
+            self.assertEqual(self.wait(v, up_after=200), self.took)
+        v, free = self.full(0, full_at=None)
+        with self.at(400.0):
+            self.assertIsNone(v.paused())
+
+    def test_the_watch_notes_a_full_ram_disk(self):
+        for free, full in ((0, True), (VU.FULL_KIB - 1, True), (VU.FULL_KIB, False), (None, False)):
+            v = self.vm((b"", None), None)
+            v.ram_dir, v.reserved, v.reserve_pid = "/nonexistent", 1.0, os.getpid()
+            waits = iter((False, True))
+            v.watch_end = types.SimpleNamespace(wait=lambda s: next(waits))
+            with mock.patch.object(VU, "free_kib", lambda: free), mock.patch.object(VU, "reserve_rows", lambda: {os.getpid(): 1.0}):
+                v._watch()
+            self.assertEqual(v.full_at is not None, full, free)
 
     def test_a_boot_that_writes_or_answers_is_waited_for(self):
         # console quiet, the disk busy (a long fsck that writes, a guest whose console is its screen)

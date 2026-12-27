@@ -19,13 +19,17 @@
 #
 # BIN is the test binary (the crate, or the file in tests/), TEST its whole
 # name.  Reviewed against rustic_core 3cece1b2f (branch backotter) on
-# 2026-12-23, and what its tests changed since against 387854aa on 2026-12-25:
-# 28 tests, 25 left out.  Every temporary directory below is
-# tempfile::tempdir's, under TMPDIR, in the script's reserved RAM directory;
-# every LoopMount or loop_* image is a sparse file there, mounted with mount -o
-# loop and unmounted when the test drops it; test repositories are in memory.
-# fork-root-core.sh unmounts, detaches and removes by path what is left.  None
-# needs a network, a guest, or a device or pool of the host.
+# 2026-12-23, and what its tests changed since against 387854aa on 2026-12-25
+# and a7fac92e on 2026-12-26: 36 tests, 25 left out.  Every temporary
+# directory below is tempfile::tempdir's, under TMPDIR, in the script's
+# reserved RAM directory; every LoopMount or loop_* image is a sparse file
+# there, mounted with mount -o loop and unmounted when the test drops it; test
+# repositories are in memory.  fork-root-core.sh unmounts, detaches and removes
+# by path what is left.  None needs a network, a guest, or a device or pool of
+# the host.  The tests about another user's file in a sticky directory make
+# both in their tempdir (never in the host's /tmp), with numeric owners; they
+# read the host's fs.protected_regular, never set it, and where it is 0 they
+# say that they were skipped, which FAILs.
 
 run rustic_core backend::local_destination::bko::tests::selinux_label_never_removed # one file in its tempdir given user.old and security.selinux xattrs (root may set security.* on tmpfs; the hosts run no SELinux), then the xattrs of a node without any; nothing is mounted
 run rustic_core backend::osattrs::linux::tests::fat_attrs_on_vfat # LoopMount: a 64 MiB vfat image (mkfs.vfat); files, directories and FAT attribute ioctls only inside it
@@ -55,6 +59,14 @@ run integration integration::restore::test_restore_exact_flags_left_where_nothin
 run integration integration::restore::test_restore_exact_flags_back_on_other_names # an exact restore into its tempdir over a file made immutable (chattr +i) that has a name in a second tempdir; it takes the flag off both names; nothing is mounted
 run integration integration::restore::test_restore_exact_delete_link_group_in_the_way # an exact --delete restore into its tempdir over two hard-linked files made immutable there (chattr +i); it takes the flag off every name in that directory; nothing is mounted
 run integration integration::restore::test_restore_files_with_the_same_inode_number_at_one_place # a directory of its tempdir bind-mounted (mount --bind) on another one there; nine restores into that tempdir, plain, --delete and --exact; unmounted when the test drops it; no loop device, and no file system of its own needed
+run integration integration::restore::test_restore_replaces_anothers_file_in_a_sticky_directory::how_1___exact__ # in its tempdir: a directory shared (mode 1777) with seven names, files of up to 3 MiB, backed up and restored twice, the restored files given to uid 4321 (one to 1234), mode 0666; --exact restores over them, the second made to fail; nothing is mounted
+run integration integration::restore::test_restore_replaces_anothers_file_in_a_sticky_directory::how_2___plain__ # the same as how_1, without --exact; nothing is mounted
+run integration integration::restore::test_restore_replaces_anothers_file_in_a_sticky_directory::how_3___clone__ # the same as how_1 with --clone-from the other restored copy in its tempdir, and no second restore; nothing is mounted, and no file system that clones is needed
+run integration integration::restore::test_restore_not_root_leaves_anothers_file # a file of uid 4321's in directories of its tempdir with mode 1777; a child, this test program as uid 1234 with TMPDIR in that tempdir, is refused its restore over it; nothing is mounted
+run integration integration::restore::test_restore_replaces_anothers_file_by_its_bare_name # a file of uid 4321's in its tempdir, made mode 1777; a child, this test program with that as its working directory, restores the file by its bare name; nothing is mounted
+run integration integration::restore::test_restore_doesnt_make_a_replaced_file_later # a tmpfs of 20 inodes (mount -t tmpfs) at a directory of its tempdir, filled with empty files; a restore over uid 4321's file in it, whose new file can't be made; unmounted when the test drops it; no loop device
+run integration integration::restore::test_restore_clone_from_other_contents # loop_xfs: a 320 MiB XFS image; a restore into it, then an --exact one with --clone-from between two directories in it, up to twelve files of 3 MiB
+run integration integration::restore::test_restore_clone_from_in_batches # loop_xfs: a 320 MiB XFS image; one --exact restore of 10,002 files of a few bytes into it, with --clone-from a directory in it; the source is a tempdir
 
 # m runs these in full: they return as root, who can read or write what they make unreadable or read-only
 out integration integration::backup::test_backup_counts_what_it_left_out

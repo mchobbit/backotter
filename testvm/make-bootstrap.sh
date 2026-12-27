@@ -73,7 +73,8 @@
 #   root-password         root's password (mode 600)
 #   id_ed25519, .pub      SSH key that logs in as root
 #   install-serial.log    the live system's serial console during the install
-#   vm-run-options        (UEFI guests) --uefi --no-secure-boot, for vm-run
+#   vm-run-options        (UEFI guests) --uefi --no-secure-boot, for vm-run;
+#                         gentoo-luks: --memory 4096 too
 #   portage-tree.json     (the gentoo* guests) the stage3's date and the tree's
 #                         metadata/timestamp.chk
 #   luks-keyfile          (alpine-luks, chimera-uefi, gentoo-systemd,
@@ -496,7 +497,14 @@ if [[ $layout == luks || $layout == luks-esp || $layout == efi-luks-* ]]; then
     printf '%s' "$luks_key" >luks-keyfile
 fi
 umask 022
-[[ $firmware == bios ]] || echo "--uefi --no-secure-boot" >vm-run-options
+if [[ $firmware != bios ]]; then
+    run_options="--uefi --no-secure-boot"
+    # bko-holt's dump tries a LUKS2 volume's key file only when twice its
+    # largest key slot's Argon2 memory (1 GiB) is available, more than vm-run's
+    # default 2048 MB leaves.
+    [[ $name != gentoo-luks ]] || run_options+=" --memory 4096"
+    echo "$run_options" >vm-run-options
+fi
 
 # Serve the install script and files to the guest only: QEMU's user-mode
 # network maps 10.0.2.2 in the guest to the host's 127.0.0.1.

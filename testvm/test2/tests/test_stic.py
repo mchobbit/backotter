@@ -77,7 +77,7 @@ class TestManifests(unittest.TestCase):
         errs, reps, data = CM.check_stic(files)
         self.assertEqual(errs, [], "\n".join(errs[:20]))
         entries = CM.spec_entries(data)
-        self.assertEqual(len(entries), 93)   # (73, the five arm64 checks of docs/design/arm64.md A6, neon24, openbsd8-crypt, ubuntu24-luks, guix15-luks, guix15-lvm, guix15-zfs, pclinuxos, pclinuxos-bios, mageia10, kdelinux, alpine325, tinyhat64, gnomeos51, gentoo-btrfs, steamos3)
+        self.assertEqual(len(entries), 94)   # (73, the five arm64 checks of docs/design/arm64.md A6, neon24, openbsd8-crypt, ubuntu24-luks, guix15-luks, guix15-lvm, guix15-zfs, pclinuxos, pclinuxos-bios, mageia10, kdelinux, alpine325, tinyhat64, gnomeos51, gentoo-btrfs, steamos3, mageia10-luks)
         self.assertEqual(sorted(entries), DRIVE.all_guests())
 
     def test_entries_name_what_the_checks_share(self):
@@ -97,6 +97,48 @@ class TestManifests(unittest.TestCase):
             for p in ent["harness"]:
                 self.assertFalse(p.endswith(("verdict.py", "expected-coverage.json")), (g, p))
         self.assertNotIn("testvm/vm-lib.sh", sum((x["harness"] for x in e.values()), []))   # plumbing only
+
+    def test_an_only_item_without_its_block_is_an_error(self):
+        ok = "only:testvm/vm-umount#luks-vm"
+        self.assertEqual(CM.only_errors([ok, "testvm/vm-umount", "testvm/vm-mount#x"], "g", "S"), [])
+        errs = CM.only_errors(["only:testvm/vm-umount#luks-vm,gone"], "g", "S")
+        self.assertEqual(errs, ["S#g: only:testvm/vm-umount#luks-vm,gone: no t2-only block gone"])
+        for bad in ("only:testvm/vm-umount#luks-vm,", "only:testvm/vm-umount#", "only:testvm/vm-umount"):
+            self.assertEqual(CM.only_errors([bad], "g", "S"), [f"S#g: {bad}: an empty name among its t2-only blocks'"])
+        self.assertEqual(CM.section_notes([ok], "g", "S"), [])
+        self.assertEqual(CM.listed_paths([ok, "only:testvm/none#x"], {"testvm/vm-umount"}), ({"testvm/vm-umount"}, ["testvm/none"]))
+
+    def test_a_t2_only_name_nothing_knows_is_an_error(self):
+        specs = [CM.MANIFESTS, "testvm/test2/holt/spec.json"]
+        texts, variants, named = CM.block_inputs(CM.repo_files(), specs)
+        self.assertEqual(CM.block_errors(texts, variants, named), [])
+        self.assertLessEqual({"testvm/holttest1d/ht1.sh", "testvm/vm-mount", "testvm/vm-umount", "testvm/holttest1d/judge.py"}, set(texts))
+        self.assertLessEqual({"json", "rescue", "rolog", "reformat-ext4"}, variants)
+        self.assertIn(("testvm/vm-mount", "kylin"), named)
+        # One of vm-mount's six kylin markers renamed: only_blocks still finds the name, and this sees it.
+        p, old = "testvm/vm-mount", b"# t2-only: kylin\n"
+        data = texts[p]
+        self.assertGreater(data.count(old), 1)
+        at = data.rindex(old)
+        text = data[:at] + b"# t2-only: kylim\n" + data[at + len(old):]
+        self.assertIsNone(keys.only_blocks(text, ["kylin", "luks-vm"])[1])
+        errs = CM.block_errors({**texts, p: text}, variants, named)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertTrue(errs[0].startswith(f"{p}:{data[:at].count(10) + 1}: t2-only block kylim: "), errs)
+        # (A name an only: item gives for one file is none in another.)
+        self.assertEqual(len(CM.block_errors({"testvm/x.sh": old + b"# t2-only-end\n"}, variants, named)), 1)
+        # BY_HAND holds no name that has no block, and none that something else explains.
+        used = {m.group(1).decode() for t in texts.values() for m in map(keys.ONLY_RE.match, t.splitlines()) if m}
+        self.assertEqual(CM.BY_HAND - used, set())
+        self.assertFalse(CM.BY_HAND & (variants | {n for _, n in named}))
+
+    def test_changed_after_reads_the_file_behind_an_item(self):
+        """rows_stic.input_files: pycode:PATH, only:PATH#NAME and PATH#SECTION are PATH's file."""
+        src = keys.TreeSource(REPO)
+        names = ["only:testvm/vm-mount#kylin,luks-vm", "pycode:testvm/vm-luks-nbd.py", "testvm/update/in-guest.sh#prologue", "testvm/vm-umount"]
+        got = rows_stic.input_files({"inputs": {"harness": dict.fromkeys(names, "sha256:0")}}, src, "/w", "/b", {}, "/h")
+        self.assertEqual(got, [(n, os.path.join(REPO, p)) for n, p in zip(names, (
+            "testvm/vm-mount", "testvm/vm-luks-nbd.py", "testvm/update/in-guest.sh", "testvm/vm-umount"))])
 
     def test_p1_resolves_every_entry(self):
         src = keys.TreeSource(REPO)
@@ -245,7 +287,7 @@ class TestLint(unittest.TestCase):
                     continue        # (a __pycache__ left by a run without -B)
                 with open(os.path.join(base, g, fn), errors="replace") as f:
                     n += "${BKO_TESTVM:-" in f.read()
-        self.assertEqual(n, 95)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's, kdelinux's, tinyhat64's (no manifest entry or estimate yet), alpine325's, gnomeos51's, gentoo-btrfs's, steamos3's)
+        self.assertEqual(n, 96)   # (77, the five arm64 checks of docs/design/arm64.md A6, ubuntu24-luks's check.sh, guix15-luks's, guix15-lvm's, guix15-zfs's, pclinuxos's, pclinuxos-bios's, mageia10's, kdelinux's, tinyhat64's (no manifest entry or estimate yet), alpine325's, gnomeos51's, gentoo-btrfs's, steamos3's, mageia10-luks's)
 
     def test_torture_edits_match_torture_sh(self):
         # A check that rewrites torture.sh's text with sed must name text torture.sh still

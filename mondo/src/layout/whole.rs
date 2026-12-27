@@ -178,6 +178,7 @@ fn the_layouts_have_the_form_of_a_dump() {
     // Newer than those dumps, or left out by a dump where it means nothing.
     let known = [
         "/boot/cmdline/storage/resume_offset",
+        "/boot/package_db",
         "/os/machine",
         "/storage/disks/boot_code",
         "/storage/disks/partitions/bootable",

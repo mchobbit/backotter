@@ -120,6 +120,7 @@ codes! {
         ZfsNotImported => "zfs_not_imported",
         DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
+        LiveWontFit => "live_wont_fit",
         DumpMisread => "dump_misread",
         FromBugReport => "from_bug_report",
         NotRoot => "not_root",
@@ -153,6 +154,8 @@ codes! {
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
         NotRestored => "not_restored",
+        LiveMayNotFit => "live_may_not_fit",
+        SnapshotsMayNotFit => "snapshots_may_not_fit",
         Other => "other",
     }
 }
@@ -214,12 +217,14 @@ pub enum FailureCode {
     NoRestoredTree,
     CommitRefused,
     WriteFailed,
+    /// The live system is restored, and not all of its btrfs snapshots.
+    SnapshotsFailed,
     LockHeld,
     Internal,
 }
 
 impl FailureCode {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CmdFailed,
         Self::WrongPassphrase,
         Self::ArchiverFailed,
@@ -229,6 +234,7 @@ impl FailureCode {
         Self::NoRestoredTree,
         Self::CommitRefused,
         Self::WriteFailed,
+        Self::SnapshotsFailed,
         Self::LockHeld,
         Self::Internal,
     ];
@@ -244,6 +250,7 @@ impl FailureCode {
             Self::NoRestoredTree => "no_restored_tree",
             Self::CommitRefused => "commit_refused",
             Self::WriteFailed => "write_failed",
+            Self::SnapshotsFailed => "snapshots_failed",
             Self::LockHeld => "lock_held",
             Self::Internal => "internal",
         }

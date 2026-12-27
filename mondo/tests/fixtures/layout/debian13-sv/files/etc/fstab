@@ -9,11 +9,11 @@
 #
 # <file system> <mount point>   <type>  <options>       <dump>  <pass>
 # / was on /dev/vda3 during installation
-UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9 /               btrfs   defaults,compress=zstd:1,subvol=@rootfs 0       0
+UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796 /               btrfs   defaults,compress=zstd:1,subvol=@rootfs 0       0
 # /boot was on /dev/vda1 during installation
-UUID=52191ea8-a42d-4c0e-9697-5ecc291d564c /boot           ext4    defaults        0       2
+UUID=f2ab57c8-372d-4164-b9aa-04cc8977618d /boot           ext4    defaults        0       2
 # swap was on /dev/vda2 during installation
-UUID=ca17f644-9462-4e88-8836-ccc4ac82a87b none            swap    sw              0       0
+UUID=5fd7300d-fbbf-431f-a5b4-faab92f9948a none            swap    sw              0       0
 /dev/sr0        /media/cdrom0   udf,iso9660 user,noauto     0       0
 /dev/sr1        /media/cdrom1   udf,iso9660 user,noauto     0       0
-UUID=58383e4d-2c6b-4a43-868c-b9f6a7bf18c9 /home btrfs defaults,compress=zstd:1,subvol=@home 0 0
+UUID=77ba1ee1-eefe-46a5-a3e2-5ff99c03f796 /home btrfs defaults,compress=zstd:1,subvol=@home 0 0

@@ -6,7 +6,7 @@ use crate::blockdev::Kind;
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
 use crate::sys::{RUN_DIR, RoMountWords, Sys};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// A btrfs's allocation profiles ({"data": [...], "metadata": [...],
@@ -351,13 +351,15 @@ fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
 /// rootfs, `crate::steamos::Dump::btrfs_top_levels`), for a filesystem no
 /// mount reaches now.  Of two entries with one fsid, a record is the one's
 /// whose device it was read from.  BUILT: those built on seeds
-/// (`built_on_seeds`).
+/// (`built_on_seeds`).  SIZES: with how much each subvolume holds, for a dump
+/// that a restore reads (`sizes_json`).
 pub(super) fn btrfs_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
     built: &BTreeMap<String, Vec<Seed>>,
     known: &[Record],
     known_top: &[Record],
+    sizes: bool,
 ) -> Value {
     let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     for d in ctx.devs {
@@ -555,6 +557,13 @@ pub(super) fn btrfs_json(
                 None => sys.warn(format!("btrfs {uuid}: another mount covers it at {}: {lost} aren't recorded; unmount what covers it and dump again", m.target)),
             }
         }
+        let space = at.filter(|_| sizes).and_then(|m| {
+            let held = sizes_json(sys, ctx, &uuid, m, &reach, &mut subvols)?;
+            Some(match metadata_bytes(sys, &sysfs).filter(|_| ours) {
+                Some(n) => held.set("metadata_bytes", n),
+                None => held,
+            })
+        });
         out.push(
             Obj::new()
                 .set("uuid", uuid.as_str())
@@ -595,10 +604,206 @@ pub(super) fn btrfs_json(
                     (ours && sys.is_dir(&sysfs)).then(|| sys.is_dir(&format!("{sysfs}/qgroups"))),
                 )
                 .set("qgroups", qgroups)
+                .set_some("space", space)
                 .build(),
         );
     }
     Value::Arr(out)
+}
+
+/// The bytes of metadata a mounted btrfs has in use, one copy of them.
+fn metadata_bytes(sys: &Sys, sysfs: &str) -> Option<u64> {
+    sys.read_u64(&format!("{sysfs}/allocation/metadata/bytes_used"))
+}
+
+/// How much the subvolumes of the btrfs UUID hold (`crate::btrfs_sizes`),
+/// read at the mount AT: each one's into its entry of SUBVOLS (`space`), and
+/// the whole's, as it goes into the btrfs's own `space`.  First what the main
+/// restore writes in any case: what the mounts REACH show but for snapshots.
+/// Then the snapshots that load makes after it (`crate::load::shared`), in its order,
+/// each by what it hasn't from what it is made from; then what no mount shows.
+/// None where nothing measures (`Sys::btrfs_trees`).
+fn sizes_json(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    uuid: &str,
+    at: &Mount,
+    reach: &[&Mount],
+    subvols: &mut Value,
+) -> Option<Obj> {
+    use crate::btrfs_sizes::{self as sizes, Bytes, Measured, Subject, TOP_LEVEL};
+    use crate::load::shared::{self, Sub};
+    let open = sys.btrfs_trees?;
+    let list = subvols.as_array().map_or(&[][..], Vec::as_slice);
+    // (The place in SUBVOLS too: of a list with a line that says no ID.)
+    let subs: Vec<(usize, Sub)> = list
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| Some((i, crate::load::space::sub_of(v)?)))
+        .collect();
+    let all: Vec<Sub> = subs.iter().map(|(_, s)| s.clone()).collect();
+    let seen = |m: &&&Mount| !crate::mounts::hidden(ctx.mounts, m);
+    let mounts: Vec<shared::Mount> = reach
+        .iter()
+        .filter(seen)
+        .map(|m| shared::Mount {
+            target: m.target.clone(),
+            subvol: crate::covered::bare(&m.btrfs_subvol().unwrap_or_default()).to_string(),
+        })
+        .collect();
+    let others: Vec<String> = ctx.mounts.iter().map(|m| m.target.clone()).collect();
+    // As load plans it, which may restore some in full after all.
+    let facts = shared::Facts {
+        all: &all,
+        is_needed: &|at| crate::load::elsewhere::for_the_boot(&Value::Null, at),
+        not_held: &|_| None,
+        is_part: &|_| false,
+        needs_id: &|_| None,
+        line_ids: &BTreeSet::new(),
+    };
+    let after = shared::plan_mounted(&all, &mounts, &others, &facts);
+    // A copy that a mount shows, with what lies in it, isn't the live system's where
+    // that starts without it, however load restores it.
+    let old = |s: &Sub| s.readonly || shared::timeshift_name(&s.path).is_some();
+    let boots = |path: &str| {
+        let its = mounts.iter().filter(|m| m.subvol == path);
+        its.map(|m| crate::load::elsewhere::for_the_boot(&Value::Null, &m.target))
+            .reduce(|a, b| a || b)
+    };
+    let is_copy = |path: &str| {
+        let holds = |s: &&Sub| {
+            let rest = path.strip_prefix(&s.path);
+            rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        };
+        boots(path) != Some(true)
+            && all
+                .iter()
+                .filter(holds)
+                .any(|s| old(s) && boots(&s.path) == Some(false))
+    };
+    // What each is made from, and clones from.
+    let from = |path: &str| {
+        let of = after.shared.iter();
+        of.flat_map(|x| {
+            let live = x.clone_from.as_ref().map(|c| c.1.as_str());
+            let kids = x.children.iter();
+            std::iter::once((x.path.as_str(), Some(x.base.as_str()), live))
+                .chain(kids.map(move |c| (c.path.as_str(), c.base.as_deref(), live)))
+        })
+        .find(|(p, ..)| *p == path)
+        .map_or((None, None), |(_, base, live)| (base, live))
+    };
+    let id_of = |path: &str| match path {
+        "" => Some(TOP_LEVEL),
+        _ => all.iter().find(|s| s.path == path)?.id,
+    };
+    let place = |path: &str| uncovered_path(ctx.mounts, reach, path);
+    let subject = |id: u64, path: &str| {
+        let shown = place(path);
+        let copy = is_copy(path);
+        let live = shown.is_some() && !after.is_shared(path) && !copy;
+        let (base, clone_from) = from(path);
+        let below = |m: &Mount| {
+            let dir = shown.as_deref()?.trim_end_matches('/');
+            let rest = m.target.strip_prefix(dir)?.strip_prefix('/')?;
+            (!rest.is_empty()).then(|| rest.to_string())
+        };
+        Subject {
+            id,
+            live,
+            seen: shown.is_some(),
+            mount_points: ctx
+                .mounts
+                .iter()
+                .filter_map(below)
+                .filter(|_| live || copy)
+                .collect(),
+            base: base.and_then(id_of),
+            clone_from: clone_from.and_then(id_of),
+        }
+    };
+    // What to measure, and which entry of SUBVOLS it is (None: the top level).
+    let mut work: Vec<(Option<usize>, Subject)> = vec![(None, subject(TOP_LEVEL, ""))];
+    work.retain(|(_, s)| s.live);
+    let rank = |(at, s): &(usize, Sub)| {
+        let sub = subject(s.id?, &s.path);
+        let made = after
+            .shared
+            .iter()
+            .position(|x| x.path == s.path || x.children.iter().any(|c| c.path == s.path));
+        let made = made.unwrap_or(usize::MAX);
+        Some(((!sub.live, made, s.id), (Some(*at), sub)))
+    };
+    let mut ranked: Vec<_> = subs.iter().filter_map(rank).collect();
+    ranked.sort_by_key(|(order, _)| *order);
+    work.extend(ranked.into_iter().map(|(_, w)| w));
+
+    let left = sys.sizes_left.get();
+    let began = std::time::Instant::now();
+    let Measured {
+        held,
+        live_sure,
+        why,
+    } = if sys.privileged {
+        let free = crate::load::kernelfs::available_kib(sys).map(|k| k * 1024);
+        let subjects = work.iter().map(|(_, s)| s.clone()).collect();
+        sizes::measure(open, sys.p(&at.target), subjects, left, free)
+    } else {
+        Measured {
+            held: vec![None; work.len()],
+            why: Some("the dump wasn't run as root".into()),
+            ..Measured::default()
+        }
+    };
+    let took = began.elapsed();
+    sys.sizes_left.set(left.saturating_sub(took));
+    if let Some(why) = &why {
+        sys.warn(format!("btrfs {uuid}: how much its subvolumes hold isn't all recorded ({why}): bko-holt load then can't always say before it writes whether they fit another disk"));
+    }
+
+    let mut live = Some(Bytes::default());
+    let mut compressed = false;
+    let sum = |a: Option<Bytes>, b: Option<Bytes>| {
+        let (a, b) = (a?, b?);
+        Some(Bytes {
+            data: a.data + b.data,
+            disk: a.disk + b.disk,
+        })
+    };
+    for ((entry, s), h) in work.iter().zip(&held) {
+        compressed |= s.live && h.is_some_and(|h| h.compressed);
+        if s.live {
+            live = sum(live, h.map(|h| h.full));
+        }
+        let Some(h) = h else { continue };
+        let mut o = Obj::new()
+            .set("live", s.live)
+            .set("seen", s.seen)
+            .set("full_bytes", h.full.data)
+            .set("full_disk_bytes", h.full.disk);
+        if !s.live {
+            o = o
+                .set("adds_bytes", h.adds.data)
+                .set("adds_disk_bytes", h.adds.disk)
+                .set("adds_most_bytes", h.adds_most.data)
+                .set("adds_most_disk_bytes", h.adds_most.disk);
+        }
+        let v = entry.and_then(|i| subvols.as_array_mut()?.get_mut(i));
+        if let Some(Value::Obj(v)) = v {
+            v.push(("space".into(), o.build()));
+        }
+    }
+    let o = Obj::new()
+        .set("live_bytes", live.map(|b| b.data))
+        .set("live_disk_bytes", live.map(|b| b.disk))
+        .set("live_sure_bytes", live_sure)
+        .set(
+            "live_compressed",
+            (compressed || live.is_some()).then_some(compressed),
+        )
+        .set("secs", took.as_secs())
+        .set("why", why);
+    Some(o)
 }
 
 /// Where a subvolume (its path from the top level, as `btrfs subvolume list

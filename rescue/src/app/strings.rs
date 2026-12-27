@@ -866,14 +866,20 @@ pub fn was_is(n: usize, old: &str, old_size: &str, new: &str, new_size: &str, di
         format!("Old disk {n} ({old}) was {old_size}.  The disk you chose, {new}, is {new_size}: {diff} bigger.")
     }
 }
-pub fn shrink_text(system: bool, m: &str, old: &str, new: &str, pct: &str, used: Option<&str>) -> String {
+/// Of a btrfs that bko-holt measured: its plan says whether it fits, or refuses.
+const MAY_NOT_FIT: &str = "so it may not fit.  The Review screen will tell, before anything is erased";
+/// (Snapshots that find no room are left out: the plan names them.)
+const FITS: &str = "so it fits with room to spare, not counting any snapshots";
+/// ROOMY: with the room to spare that bko-holt wants.
+pub fn shrink_text(system: bool, m: &str, old: &str, new: &str, pct: &str, used: Option<&str>, roomy: bool) -> String {
     let what = if system {
         format!("So the partitions as they were don't fit.  The system partition can be made smaller to fit.  It is shown as {m}, and holds the operating system and the home folders.")
     } else {
         format!("So the partitions as they were don't fit.  The largest partition, {m}, can be made smaller to fit.")
     };
     let used = match used {
-        Some(u) => format!("  Space used on {m}: {u}, so it fits with room to spare."),
+        Some(u) if !roomy => format!("  Space used on {m}: {u}, {MAY_NOT_FIT}."),
+        Some(u) => format!("  Space used on {m}: {u}, {FITS}."),
         None => format!("  bko-holt says the data on {m} fits."),
     };
     format!("{what}\n  {m} will shrink from {old} to {new}, by {pct} %.\n{used}\n  The other partitions stay as they were.")
@@ -891,8 +897,8 @@ pub const BTN_SHRINK: &str = "Shrink the system partition";
 pub const BTN_GROW: &str = "Grow the system partition";
 pub const BTN_KEEP_SIZES: &str = "Keep the old sizes";
 pub const BTN_ANOTHER_DISK: &str = "Another disk";
-pub fn decide_sizes(m: &str, pct: &str, old: &str, new: &str, used: &str, fits: bool) -> String {
-    let fit = if fits { "so it fits with room to spare" } else { "so it would fit" };
+pub fn decide_sizes(m: &str, pct: &str, old: &str, new: &str, used: &str, fits: bool, roomy: bool) -> String {
+    let fit = if fits && !roomy { MAY_NOT_FIT } else if fits { FITS } else { "so it would fit" };
     let m = &part_name(m);
     if new.is_empty() {
         format!("To fit, {m} would shrink by {pct} %:\n  Old size:    {old}\n  Space used:  {used} at the backup, {fit}\nThe other partitions stay as they were.")
@@ -1963,6 +1969,23 @@ pub const LOG_NONE: &str = "bko-holt hasn't written a log yet.";
 pub fn done_title(name: &str) -> String {
     format!("{name} is restored")
 }
+pub fn done_title_missing(name: &str) -> String {
+    format!("{name} is restored, but not all its snapshots")
+}
+/// Done where N btrfs snapshots aren't there, or aren't all they were; what each
+/// lacks is among the warnings.  WIPED: the passwords are.
+pub fn snapshots_missing(n: usize, wiped: bool) -> String {
+    let (were, them) = if n == 1 { ("A btrfs snapshot wasn't".to_string(), "it") } else { (format!("{n} btrfs snapshots weren't"), "them") };
+    let ask = if wiped { ", and asks for the backup's password again" } else { "" };
+    format!("The system itself is complete.  {were} restored completely, but the backup still has {them}: Try again, before a restart, restores {them}{ask}.")
+}
+/// After the warnings, where one of them names what is left of a snapshot
+/// (bko-holt's own words, load/late.rs).
+pub const SNAPSHOT_KEPT: &str = "A name that starts with .bko-holt-unfinished is in the top level of the btrfs: if the system doesn't show that, mount the btrfs with -o subvolid=5.  It takes up space.  You may delete it, with btrfs subvolume delete.";
+/// Try again for those, which bko-holt's status can't go on to: WHY.
+pub fn snapshots_no_go(why: &str) -> String {
+    format!("Those snapshots can't be restored in this session: {why}.  The system itself is complete, and the backup still has them.")
+}
 pub fn dry_done_title(name: &str) -> String {
     format!("The dry run of {name} is done")
 }
@@ -2579,6 +2602,10 @@ mod tests {
             holt_lacks_what(LACKS_SSH_KEY),
             holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
+            done_title_missing("lovelace"),
+            snapshots_missing(1, false),
+            snapshots_missing(2, true),
+            snapshots_no_go("x"),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
             drive_labelled("BKO BACKUP"),
             drive_by_uuid("ABCD-1234"),
@@ -2655,7 +2682,8 @@ mod tests {
             earlier_open("lovelace", 4711),
             earlier_unknown("lovelace"),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
-            shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
+            shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB"), true),
+            shrink_text(true, "/", "465 GB", "45 GB", "90", Some("41.7 GB"), false),
             review_head("lovelace", Some("Debian 13"), None, "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
             review_head("lovelace", Some("Debian 13"), Some(INCOMPLETE), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),
             scan_failed("it took too long, and was stopped"),

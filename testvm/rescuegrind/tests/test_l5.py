@@ -58,6 +58,13 @@ class Oracle(unittest.TestCase):
         self.assertIn("rerun finished", why)
         self.assertEqual(l5.oracle("power-cut", att(None), att(4, "plan:not_blank"))[0], "PASS")
 
+    def test_a_restore_without_all_its_snapshots_is_no_refusal(self):
+        """Exit 7: load says that the system is restored, and nothing has compared it."""
+        seven = att(7, "snapshots_failed")
+        self.assertEqual(l5.oracle("repo-flip", seven)[0], "HARNESS")
+        self.assertEqual(l5.oracle("power-cut", att(None), seven)[0], "HARNESS")
+        self.assertEqual(l5.oracle("archiver-kill", seven, att(0, judge="pass"))[0], "PASS")
+
     def test_bugs(self):
         self.assertEqual(l5.oracle("repo-flip", att(1, "other"))[0], "FAIL")
         self.assertEqual(l5.oracle("repo-flip", att(1, None))[0], "FAIL")

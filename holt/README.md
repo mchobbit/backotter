@@ -448,6 +448,8 @@ hand, then `--only boot`.
   A filesystem whose every mount is covered by another one is not asked:
   the same marks, `subvolumes` null, and a warning; `load` then makes the
   subvolumes its mounts and fstab name.
+  How much a mounted btrfs and each subvolume of it hold is in `space`
+  (Linux, as root; `docs/design/holt-json.md`, "What the file systems hold").
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  An fstab line's mount point is as the
@@ -487,7 +489,11 @@ hand, then `--only boot`.
   /sys, nor where only directories are below, nor for an overlay with layers in
   that directory: those, and what else two mounts of one directory may show
   differently for a mount that `mounts` doesn't list, are in `only_seen_at`
-  (since 2026-12-26; docs/design/holt-json.md).
+  (since 2026-12-26; docs/design/holt-json.md).  Files under a second mount of a
+  btrfs subvolume no restore puts back: `dump` warns of them ("/mnt/photos has 3
+  files hidden under a mount. Unmount it and back up again."), as root on Linux
+  5.12 or newer (x86_64, aarch64, riscv64, loongarch64), unless fstab has both that
+  mount and another that shows the files.
   Where the backup is the system's own
   partitions (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS,
   SteamOS), `dump` refuses (exit 3) when another disk is mounted over one of
@@ -876,13 +882,25 @@ fit only chooses other numbers, once, before anything is erased, and `plan`
 prints what it changed.  It's for Linux layouts, one filesystem, LUKS or LVM
 on the partition, and it refuses the shrink unless the dump's own figures
 show the data still fits with room to spare (`src/load/fit.rs`,
-`docs/design/layload.md`).  `--fit SRC=PCT` does the same for one source
+`docs/design/layload.md`); a btrfs whose live system the dump measured is held
+to the check below instead.  `--fit SRC=PCT` does the same for one source
 disk, by at most PCT percent (1 to 99), and `--fit SRC=fill` without a cap:
 the largest partition fills a bigger disk, or shrinks as far as the data
 lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
 `--fit SRC=fill-lv` is fill on a bigger disk whose largest partition holds
 LVM (on it, or inside LUKS on it): the new extents all go to one logical
 volume, the root's (else the largest), and its filesystem grows with it.
+
+On Linux `load` also holds what the live system needs to what a btrfs or ZFS
+pool made here can hold (`src/load/space.rs`).  `dump` records how much each
+btrfs subvolume and ZFS dataset holds, in 60 seconds at most
+(`src/btrfs_sizes.rs`).  Where files that were compressed on the source can't
+fit a disk where nothing compresses them, `load` refuses before it erases
+anything; but only if the backup's own list of files says so too, and never
+for a dump without the figures.  Reading that list takes 2 minutes at most; if
+it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
+refusal a warning.  It warns too when the live system may not fit, and names the
+btrfs snapshots that may be missing at the end: they alone never stop a restore.
 
 ## Reporting a bug
 

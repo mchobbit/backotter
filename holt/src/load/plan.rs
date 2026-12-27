@@ -1134,6 +1134,15 @@ fn check_listed(
         None => opts,
     };
     let built = commands::build(layout, opts, &mapping);
+    super::space::confirm(
+        sys,
+        opts,
+        exe.as_deref(),
+        &built,
+        listed.is_some(),
+        &mut raw_problems,
+        &mut raw_notes,
+    );
     let mut problems = mapping.problems.clone();
     problems.extend(target::bystander_problems(
         layout,

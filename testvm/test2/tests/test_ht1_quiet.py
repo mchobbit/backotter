@@ -39,10 +39,16 @@ def function(text, name):
     return m.group(0)
 
 
+def always(driver):
+    """ht_always, with the "# t2-only: kylin" block after it that adds openKylin's rows (ht1.sh's)."""
+    fn = function(driver, "ht_always")
+    own = re.match(r"# t2-only: kylin\n.*?^# t2-only-end\n", driver[driver.index(fn) + len(fn):], re.M | re.S)
+    return fn + (own.group(0) if own else "")
+
+
 def rows(driver):
     """ht_always's lines: (phase, count, guests, text)."""
-    return [tuple(x.split(" ", 3)) for x in re.search(r"<<'EOF'\n(.*?)^EOF$", function(driver, "ht_always"), re.M | re.S)
-            .group(1).splitlines()]
+    return [tuple(x.split(" ", 3)) for t in re.findall(r"<<'EOF'\n(.*?)^EOF$", always(driver), re.M | re.S) for x in t.splitlines()]
 
 
 def names(ere):
@@ -79,7 +85,7 @@ R={self.r} K={self.r} T=/nonexistent G={guest} GV={guest} VARIANT= BS2_RUN= dbg=
 {SAY}{head}
 . {LIB}
 fails={fails} HT_MODE=ram RESERVED=2 HT_RAN=${{#PHASES[@]}}
-{function(driver, "ht_always")}
+{always(driver)}
 ht_summary
 [[ -n $IMG_HARNESS ]] || ((hfails < fails)) || IMG_HARNESS=$HARNESS_WHY
 say "RESULT: $([[ $fails == 0 ]] && echo PASS || echo "FAIL ($fails${{IMG_HARNESS:+; harness: $IMG_HARNESS}})")"
@@ -103,7 +109,7 @@ say "RESULT: $([[ $fails == 0 ]] && echo PASS || echo "FAIL ($fails${{IMG_HARNES
     def test_every_guest_with_its_lines_passes(self):
         for driver in (HT1, BSD):
             for guest in sorted({n for _p, _n, g, _t in rows(driver) for n in names(g)}):
-                if guest in ("void-zbm", "proxmox9-mirror", "microos", "vanilla3", "gentoo", "oi2610", "freebsd15-geli-ufs"):
+                if guest in ("void-zbm", "proxmox9-mirror", "microos", "vanilla3", "gentoo", "oi2610", "freebsd15-geli-ufs", "openkylin"):
                     with self.subTest(guest):
                         self.assertEqual(self.end(driver, guest, self.report(guest, driver)), ([], "pass"))
         self.assertEqual(self.end(HT1, "debian13", self.report("debian13", HT1)), ([], "pass"))
@@ -114,6 +120,24 @@ say "RESULT: $([[ $fails == 0 ]] && echo PASS || echo "FAIL ($fails${{IMG_HARNES
             self.assertEqual(cls, "harness")
             self.assertEqual(len(new), 1, new)
             self.assertRegex(new[0], f"^FAIL ZFSBootMenu: the restored boot of: a check left out .*: 1 of the 2 PASS lines a run of {guest} has")
+
+    def test_openkylin_without_its_nvram_or_rollback_boot(self):
+        """Its rows are in a block of their own, with the texts oky3's and okc1's reports had."""
+        said = {"the restored disk booted through the source's NVRAM entry": ": Boot0003* openkylin\tHD(1,GPT,2a8341c6)/\\EFI\\openkylin\\grubx64.efi",
+                "ostree: the restored rollback boot": " (entry bko-ht1-rollback) is the source's (ad3fdfa7.0: kargs, SELinux)"}
+        head = HEAD.format("openkylin", "source backup rebuild verify") + "== verify\n"
+        for guest in ("openkylin", "openkylin-custom"):
+            self.assertEqual({t for _p, _n, g, t in rows(HT1) if re.fullmatch(g, guest)}, set(said))
+            self.assertEqual(self.end(HT1, guest, head + "".join(f"PASS {t}{x}\n" for t, x in said.items())), ([], "pass"))
+            for less in said:
+                new, cls = self.end(HT1, guest, head + "".join(f"PASS {t}{x}\n" for t, x in said.items() if t != less))
+                self.assertEqual((len(new), cls), (1, "harness"), new)
+                self.assertTrue(new[0].startswith(f"FAIL {less}: a check left out"), new)
+            self.assertEqual(self.end(HT1, guest, head)[1], "harness")
+            self.assertEqual(self.end(HT1, guest, head, head="VARIANT=bs2"), ([], "pass"))      # (ht_always's own conditions)
+            self.assertEqual(self.end(HT1, guest, head, HT_SOURCE_PREP=""), ([], "pass"))
+        # (The list's own guests are held to it as before, and no other gets the two rows.)
+        self.assertEqual(self.end(HT1, "debian13", head), ([], "pass"))
 
     def test_a_dump_that_lost_zfsbootmenu(self):
         new, cls = self.end(HT1, "void-zbm", re.sub("PASS ZFSBootMenu.*\n", "", self.report("void-zbm", HT1)))
@@ -156,9 +180,9 @@ say "RESULT: $([[ $fails == 0 ]] && echo PASS || echo "FAIL ($fails${{IMG_HARNES
         known = set(json.loads((TESTS.parent / "holt" / "spec.json").read_text())["entries"])
         known |= {x.split("\t")[0] for x in (CORPUS / "index.tsv").read_text().splitlines()}
         known |= {"alpine324-lvm", "freebsd15-geli-bootpool", "kaos", "kdelinux-luks", "nobara44", "openbsd8-crypt",
-                  "truenas25-mirror"}   # (HoltTest1 guests with no Test2 cell)
+                  "openkylin-custom", "truenas25-mirror"}   # (HoltTest1 guests with no Test2 cell)
         for driver, text in ((HT1, HT1 + TU), (BSD, BSD + BE)):
-            text = text.replace(function(driver, "ht_always"), "").replace('\\"', '"')
+            text = text.replace(always(driver), "").replace('\\"', '"')
             # (Each line said, up to its first variable.)
             said = {x for x in re.findall(r"""\bok "([^$\n]*)""", text) if len(x) > 8}
             for p, n, g, t in rows(driver):
@@ -210,7 +234,8 @@ class Corpus(unittest.TestCase):
     KEY, NVRAM = "crypttab's key files as on the source", "the restored disk booted through the source's NVRAM entry"
     NO_DUMP = {"debian14": (KEY, NVRAM), "sparky": (KEY, NVRAM), "peppermint": (KEY,), "lubuntu2604": (NVRAM,), "tuxedo": (NVRAM,),
                "ultramarine45": (NVRAM,), "kubuntu2604": None, "rocky10-thinlvm": None, "gentoo-btrfs": None, "gentoo-uki": None,
-               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None}
+               "gentoo-luks": None, "gentoo-ugrd": None, "gentoo-sdboot": None,
+               "openkylin": (NVRAM, "ostree: the restored rollback boot")}
 
     def test_each_guest_is_in_the_rows_its_dump_asks_for(self):
         spec = json.loads((TESTS.parent / "holt/spec.json").read_text())["entries"]

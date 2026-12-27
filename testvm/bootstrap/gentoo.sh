@@ -123,6 +123,11 @@
 # USE=native-extensions, off by default (GuestTest2's gentoo try, 2026-11-17).
 SOURCE_OK="sys-fs/lvm2 sys-boot/grub sys-kernel/dracut sys-kernel/installkernel sys-kernel/gentoo-kernel-bin virtual/dist-kernel net-dns/avahi app-doc/info-manual sys-apps/systemd net-libs/nghttp2 net-misc/rsync dev-python/charset-normalizer"
 GENTOO_INIT='@GENTOO_INIT@'            # openrc (gentoo) or systemd (gentoo-systemd)
+# And sys-apps/dbus, for systemd only: every build of it with USE=systemd
+# that the binhost has is USE=X too, which gentoo-systemd is without (its
+# updates stopped on 1.16.6 from 2026-12-14).  OpenRC's has a matching build,
+# and keeps to it.
+[[ $GENTOO_INIT != systemd ]] || SOURCE_OK="$SOURCE_OK sys-apps/dbus"
 GENTOO_METAL=${GENTOO_METAL:-no}       # yes: gentoo-bootstrap.sh's real machine (above)
 ROOT_MNT=${ROOT_MNT:-/mnt}             # where the new system is mounted
 GENTOO_TMP=${GENTOO_TMP:-/tmp}         # emerge -p's plans, lsinitrd's lists (gentoo-bootstrap.sh: its own)
@@ -176,6 +181,17 @@ if [[ $GENTOO_METAL == yes ]]; then
     PACKAGES="$PACKAGES sys-kernel/linux-firmware sys-apps/dbus net-dns/avahi"
     allowed="$allowed $METAL_SOURCE_OK"
 fi
+# What one boot setup alone needs from source (the first builds of these
+# guests stopped on them, 2026-12-26), as in-guest.sh allows them by what is
+# installed.  gentoo-btrfs: the microcode image, of which the binhost has no
+# build, nor of the tool that makes it.  gentoo-sdboot and gentoo-uki:
+# systemd[boot]'s build needs pyelftools, no binary of which was offered.
+# gentoo-ugrd: ugrd itself.
+case $BOOT in
+compat) allowed="$allowed sys-firmware/intel-microcode sys-apps/iucode_tool" ;;
+bls|uki) allowed="$allowed dev-python/pyelftools" ;;
+esac
+[[ $INITRD != ugrd ]] || allowed="$allowed sys-kernel/ugrd"
 
 mkfs_root "$ROOT_PART"
 if [[ $LAYOUT == efi-btrfs || $LAYOUT == efi-luks-btrfs ]]; then
@@ -286,12 +302,17 @@ in_gentoo getuto
 source_builds() {
     sed -n 's/^\[ebuild[^]]*\] *\([^ ]*\).*/\1/p' | sed -E 's/:.*//; s/-[0-9]+(\.[0-9]+)*[a-z]?(_(alpha|beta|pre|rc|p)[0-9]*)*(-r[0-9]+)?$//'
 }
-# plan_ok EMERGE-ARGS...: emerge -p's plan of them has binary packages and
-# no source build outside SOURCE_OK.
+# plan_ok EMERGE-ARGS...: emerge -p made its plan of them with the binhost's
+# index, and has no source build outside SOURCE_OK.  The index, not a
+# "[binary" line: systemd[boot]'s plan is two allowed source builds and no
+# more.  Portage keeps the index it fetched in /var/cache/edb/binhost, and
+# leaves an older copy there when a fetch fails: so that goes first.
 plan_ok() {
+    rm -rf "$ROOT_MNT/var/cache/edb/binhost"
     in_gentoo emerge -p "$@" >"$GENTOO_TMP/plan"
     cat "$GENTOO_TMP/plan"
-    grep -q '^\[binary' "$GENTOO_TMP/plan" || { echo "emerge -p $* plans no binary package: no binhost?"; false; }
+    grep -Eq '^\[(binary|ebuild)' "$GENTOO_TMP/plan" || { echo "emerge -p $* plans no package"; false; }
+    grep -rqs '^CPV: ' "$ROOT_MNT/var/cache/edb/binhost" || { echo "emerge -p $* fetched no index of binary packages: no binhost?"; false; }
     bad=$(source_builds <"$GENTOO_TMP/plan" | grep -vxF -f <(printf '%s\n' $allowed) || true)
     [[ -z $bad ]] || { echo "source builds outside SOURCE_OK:" $bad; false; }
 }
@@ -441,11 +462,20 @@ else
     printf '[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\n' >"$ROOT_MNT/etc/systemd/network/50-wired.network"
     in_gentoo systemd-machine-id-setup
     in_gentoo systemctl enable sshd.service systemd-networkd.service systemd-resolved.service
-    if [[ $GENTOO_METAL == yes ]]; then
+    mkdir -p "$ROOT_MNT/etc/systemd/resolved.conf.d"
+    if [[ $GENTOO_METAL == no ]]; then
+        # No DNSSEC checks in resolved, in a guest: the DNS server that QEMU's
+        # user network gives it (10.0.2.3) may not pass the signatures on.
+        # resolved's default (allow-downgrade) then refuses signed names, such
+        # as keys.gentoo.org ("no-signature"), and emerge --sync can't refresh
+        # its keys (gentoo-sdboot, 2026-12-26).  Portage still checks the
+        # tree's and the packages' own signatures.  A real machine
+        # (GENTOO_METAL) keeps the default.
+        printf '[Resolve]\nDNSSEC=no\n' >"$ROOT_MNT/etc/systemd/resolved.conf.d/10-backotter-dnssec.conf"
+    else
         # avahi answers for HOSTNAME.local (BackShot1 reaches the machine
         # so), and resolved leaves mDNS to it.  dbus by its socket, if its
         # package left that to be enabled.
-        mkdir -p "$ROOT_MNT/etc/systemd/resolved.conf.d"
         printf '[Resolve]\nMulticastDNS=no\n' >"$ROOT_MNT/etc/systemd/resolved.conf.d/10-backotter-mdns.conf"
         in_gentoo systemctl enable avahi-daemon.service
         if [[ $(in_gentoo systemctl is-enabled dbus.socket 2>/dev/null || true) == disabled ]]; then

@@ -169,6 +169,8 @@ echo "entry $* with $(cd "$d" && echo *) $(grep -c '^INTERNAL_SERIAL=' "$d/bs1.c
     def env(self, conf=None, **env):
         e = {"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "HOME": str(self.t), "RUN": RUN,
              "SLEEP": shutil.which("sleep"),
+             # The testbed's claim, here and never on Chopin.
+             "FARM_CLAIM_HOST": "local", "FARM_CLAIM_ID": "test", "TESTBED_CLAIM_DIR": str(self.t / "claims"),
              "BS1_KEYS": str(self.t / "keys"), "TMPDIR": str(self.t / "tmp"), "BS1_PREFIX": "192.0.2", **env}
         if conf is not NONE:
             e["BS1_CONF"] = conf or "a100"
@@ -226,7 +228,7 @@ class Confs(unittest.TestCase):
     def test_the_switch_is_g3s(self):
         """Its stick's serial with it, as the switch writes to that stick."""
         self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "g3") for c in [self.read(f"{n}.conf")]},
-                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""), "g3": ("yes", "FC012A3B5455B")})
+                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""), "g3": ("yes", "FC27186B4E209")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")

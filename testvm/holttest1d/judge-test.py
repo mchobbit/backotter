@@ -1834,6 +1834,70 @@ class SwapOnZram(unittest.TestCase):
         self.assertIn("DIFF storage.swaps.0.size_bytes", out)
 
 
+class SeenAtOrder(unittest.TestCase):
+    """t2h-20261226T2343-1eb3-r2 uc24: snapd mounts its snaps in no fixed order,
+    and the dump writes storage.only_seen_at and storage.mounted_over in the
+    mount table's.  The order is free; the entries and their number aren't."""
+
+    judge = Geli.judge
+    LISTS = ("only_seen_at", "mounted_over")
+
+    @staticmethod
+    def guest(k):
+        snaps = ("core/17292", "core20/3015", "pc/196")
+        return dump([disk("vda", 16 * GIB, [part("vda1", 1, 2048, 2097152, ext4(1 * GIB), gpt=True)], gpt=True)],
+                    **{k: [{"target": f"/writable/system-data/snap/{s}", "fstype": "squashfs", "seen_at": [f"/snap/{s}", f"/mnt/{s}"]} for s in snaps]
+                       + [{"target": "/snap", "fstype": "ext4", "seen_at": []}]})
+
+    def changed(self, change):
+        """CHANGE(storage, list's name) on either side, for both lists: a DIFF each time."""
+        for k in self.LISTS:
+            a, b = self.guest(k), self.guest(k)
+            change(b["storage"], k)
+            for src, dst in ((a, b), (b, a)):
+                with self.subTest(k=k, source_changed=src is b):
+                    rc, out = self.judge(copy.deepcopy(src), copy.deepcopy(dst))
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn(f"DIFF storage.{k}.", out)
+
+    def test_another_order_is_no_difference(self):
+        for k in self.LISTS:
+            with self.subTest(k=k):
+                a, b = self.guest(k), self.guest(k)
+                b["storage"][k].reverse()
+                for e in b["storage"][k]:
+                    e["seen_at"].reverse()
+                rc, out = self.judge(a, b)
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("DIFF", out)
+
+    def test_a_missing_entry_is_a_difference(self):
+        for i in range(4):
+            self.changed(lambda st, k: st[k].pop(i))
+
+    def test_a_changed_entry_is_a_difference(self):
+        self.changed(lambda st, k: st[k][1].update(target="/elsewhere"))
+        self.changed(lambda st, k: st[k][1].update(fstype="tmpfs"))
+        self.changed(lambda st, k: st[k][1].update(seen_at=["/snap/core20/3015", "/elsewhere"]))
+        self.changed(lambda st, k: st[k][1]["seen_at"].pop())
+
+    def test_a_duplicate_is_a_difference(self):
+        self.changed(lambda st, k: st[k].append(copy.deepcopy(st[k][0])))
+
+    def test_which_entry_is_there_twice_is_compared(self):
+        for k in self.LISTS:
+            with self.subTest(k=k):
+                a, b = self.guest(k), self.guest(k)
+                a["storage"][k].append(copy.deepcopy(a["storage"][k][0]))
+                b["storage"][k].append(copy.deepcopy(b["storage"][k][1]))
+                rc, out = self.judge(a, b)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"DIFF storage.{k}.", out)
+
+    def test_a_list_on_one_side_only_is_a_difference(self):
+        self.changed(lambda st, k: st.pop(k))
+
+
 class FloppyOneBoot(unittest.TestCase):
     """t2h-20261214T1638-d6b1 pclinuxos-bios+reformat-ext4 (chopin): the
     source boot's floppy module lost the FDC's ports to parport_pc's Super-I/O

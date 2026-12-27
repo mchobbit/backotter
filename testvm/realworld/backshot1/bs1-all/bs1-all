@@ -40,7 +40,8 @@ here when it exists, as on Bigfoot, else through Chopin;
 /media/DantePool/backotter-backshots), BS1ALL_PLATFORM (sys.platform's
 stand-in for the keep-awake), BS1ALL_CAFFEINATED (set: awake already),
 BS1ALL_RESOLVE (check's name lookups faked: `*` all resolve, else the
-comma-separated names that do); backshot1's own BS1_RUNS_DIR, BS1_LOCK_DIR and BS1_KEYS.
+comma-separated names that do); backshot1's own BS1_RUNS_DIR, BS1_LOCK_DIR, BS1_KEYS and
+BS1_CLAIM_EVERY (seconds between the claim's refreshes, 1800), and bs1-claim's own.
 """
 
 import sys
@@ -83,6 +84,16 @@ PLACEHOLDER = re.compile(r"\{([A-Z]+)(?::([^}]*))?\}")
 # reads the installer's RESULT).
 MUTATING = {"bootstrap", "phase1", "to-stick", "phase2", "reboot", "restart", "adopt", "stage",
             "drive-label", "put-run", "cycle", "save-run"}
+# The steps that take backshot1's own lock (its list, "What each step needs
+# first"): before each the lane asks whether the testbed's claim is still its
+# own.  More than MUTATING, which says what a resume parks: a verify, a hold or
+# a wait for an installer may run again, but not on another controller's testbed.
+CLAIMED = MUTATING | {"tools", "format-lane", "release-drive", "verify", "check-boot", "reboot-other",
+                      "wait-install", "hold", "drive-guard", "phase1-offline", "verify-disk", "boot-check",
+                      "cycle-offline"}
+# The steps after whose failure (or whose interruption) a backup, a restore or
+# an installer may still run on the testbed, with nobody waiting for it.
+MAY_RUN_ON = {"bootstrap", "wait-install", "phase1", "phase2", "cycle"}
 KV = re.compile(r"^([A-Z][A-Z0-9_]*)=(.*)$")
 XC = re.compile(r"^XCHECK\s+(\S+)\s+(PASS|FAIL|NA)\b\s*(.*)$")
 FAILED_AT = re.compile(r"round \d+ of \d+ failed at (\S+)")
@@ -92,6 +103,7 @@ REST_MIN_KIB = 200 * 1024 * 1024
 REST_STORE = "/media/DantePool/backotter-backshots"
 REST_PROBE = ["m@chopin.local", "ssh", "-o", "BatchMode=yes", "m@bigfoot.local", "df", "-Pk", REST_STORE]
 WAIT_TYPED = "5400"
+RESTORE_LIMIT = "90"        # minutes: phase2's, and a cycle's
 KEXEC_CALL = "LINUX_REBOOT_CMD_KEXEC"       # in a script that boots its installer by kexec
 NO_SYSTEM = "{lane} shows no system: boot its stick: F12, on g3 Esc at 'leaving the stick'"
 
@@ -625,7 +637,7 @@ def resolve_run(runid):
 
 def new_state(queue):
     return {"queue": list(queue), "current": None, "done": {}, "parked": {}, "start_half": {},
-            "label_mode": None, "entries_baseline": None, "where": None, "restage": False}
+            "label_mode": None, "entries_baseline": None, "where": None, "restage": False, "claim_doubt": None}
 
 
 # ---------------------------------------------------------------- the lane
@@ -659,6 +671,9 @@ class Lane:
         self.memo = {}
         self.replay_until = None
         self.maybe_installing = None
+        self.claimed = False        # the testbed's claim is ours, as far as we know
+        self.claim_mutex = threading.Lock()
+        self.claim_end = threading.Event()
         self.dry_state = new_state([])
         self.dry_state["where"] = "host"
 
@@ -748,6 +763,8 @@ class Lane:
         if self.dry:
             return self.dry_do(step, args, js, conf, typed, internal, env, grace)
         self.boundary(seq, js)
+        if step in CLAIMED and list(args) != ["status"]:
+            self.claim_still(js, step, args)
         log = self.logpath(step)
         self.set_current(step=js, cmd=step, seq=seq, running=True, since=now(), log=str(log))
         shown = shlex.join(["backshot1", "--on", os.path.basename(conf), step, *args]) if internal is None else step
@@ -763,6 +780,11 @@ class Lane:
             kv, xc, failed_at, last = parse_out(text)
         res = {"rc": rc, "kv": kv, "xc": xc, "failed_at": failed_at, "log": str(log), "step": js,
                "last": last[-300:]}
+        # Before the step counts as ended, so that a kill in between can't lose it.
+        if rc != 0 and step in MAY_RUN_ON:
+            self.doubt(f"{js} ended with exit {rc}")
+        elif step == "bootstrap" and "--kexec" in args:
+            self.doubt(f"{js} started an installer by kexec")
         self.remember(seq, res)
         if rc == 0 and kv.get("REST_FREE") == "unknown":
             self.journal(js, "OK", "rest-free unknown")
@@ -780,7 +802,7 @@ class Lane:
     def exec(self, cmd, log, env_extra, typed, js, grace=None):
         env = os.environ.copy()
         env["BS1_STATE"] = str(self.dir / "bs1-state")
-        env["BS1_RESTORE_LIMIT"] = "90"
+        env["BS1_RESTORE_LIMIT"] = RESTORE_LIMIT
         env.update(env_extra)
         with open(log, "wb") as f:
             f.write(f"# {now()} {shlex.join(cmd)}\n".encode())
@@ -828,6 +850,12 @@ class Lane:
         if self.dry:
             return "go"
         self.boundary(seq, label)
+        word = self.wait_user(label, question)
+        self.remember(seq, {"word": word})
+        return word
+
+    def wait_user(self, label, question):
+        """ask's wait, outside the row's numbered steps: a resume doesn't replay it."""
         q = f"{question} (bs1-all continue {self.name} go|park|retry)"
         write_atomic(self.dir / "WAIT-USER", q + "\n")
         self.journal(label, "WAIT-USER", q)
@@ -848,7 +876,6 @@ class Lane:
             time.sleep(env_num("BS1ALL_POLL", 10))
         (self.dir / "WAIT-USER").unlink(missing_ok=True)
         self.journal(label, "CONTINUE", word)
-        self.remember(seq, {"word": word})
         return word
 
     # -- the lane's life
@@ -858,6 +885,11 @@ class Lane:
             self.take_lock()
             st = self.st()
             cur = st.get("current")
+            if cur and cur.get("running") and cur.get("cmd") in MAY_RUN_ON:
+                self.doubt(f"{cur['step']} was interrupted")
+            elif cur and cur.get("cmd") == "bootstrap" and self.kexec_row(cur["row"]):
+                self.doubt(f"{cur['row']}'s installer was started by kexec")
+            self.take_claim()
             if cur and cur.get("running") and cur.get("cmd") in MUTATING:
                 why = f"interrupted at {cur['step']}"
                 if cur.get("cmd") == "bootstrap" and self.kexec_row(cur["row"]):
@@ -885,10 +917,12 @@ class Lane:
         except Stopped as e:
             self.row = None
             self.half = None
+            self.release_claim()
             self.journal("lane.end", "OK", f"stopped: {e}", row="-")
         except LaneOver as e:
             self.row = None
             self.half = None
+            self.release_claim()
             self.journal("lane.end", "FAIL", str(e), row="-")
         except Exception as e:  # noqa: BLE001 - said in the journal, the traceback in driver.log
             self.row = None
@@ -896,7 +930,99 @@ class Lane:
             self.journal("lane.end", "FAIL", f"the lane crashed: {type(e).__name__}: {e} (driver.log)", row="-")
             raise
         finally:
+            self.claim_end.set()
             (self.dir / "pid").unlink(missing_ok=True)
+
+    # -- the testbed's claim across controllers (bs1-claim; README.md, "Testbeds").  The lane takes it once
+    # it has the lock, refreshes it as long as it lives, whatever it does or waits for, asks for it again
+    # before each step that takes backshot1's lock, and releases it at its end.  Killed or crashed, it leaves
+    # the claim to run out.
+    def doubt(self, why):
+        """A backup, a restore or an installer may run on there with nobody waiting for it: in the lane's state,
+        whatever stops and resumes come, until the testbed itself says that nothing runs (release_claim)."""
+        self.update(lambda s: s.__setitem__("claim_doubt", why))
+
+    def claim(self, word, *args):
+        """bs1-claim WORD: (exit status, what it said, its stdout).  What it said goes to LANE/claim.log, where
+        that can be written."""
+        cmd = [sys.executable, "-B", str(BS1_DIR / "bs1-claim"), word, self.serial, "--name", self.name, *args]
+        env = dict(os.environ, BS1_STATE=str(self.dir / "bs1-state"), BS1_RESTORE_LIMIT=RESTORE_LIMIT)
+        with self.claim_mutex:
+            try:
+                p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=900)
+                rc, text, out = p.returncode, p.stderr.strip(), p.stdout
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                rc, text, out = 3, str(e), ""
+            if text:
+                try:
+                    with open(self.dir / "claim.log", "a") as f:
+                        f.write("".join(f"{now()} {word}: {ln}\n" for ln in text.splitlines()))
+                except OSError:     # a full disk: what counts goes to the journal too
+                    pass
+        return rc, " ".join(text.split()), out
+
+    def probe_args(self):
+        return ["--backshot1", self.bs1, "--conf", self.own_conf]
+
+    def claim_limits(self):
+        """--limit of the lane's longest bootstrap, for a claim that must outlive the lane."""
+        mins = [(r.get("bootstrap") or {}).get("limit_min", 120) for r in self.rows()["rows"]
+                if r.get("lane") == self.name and r["kind"] == "bootstrap"]
+        return ["--limit", str(max(mins))] if mins else []
+
+    def claim_hold(self, step="", args=()):
+        need = ["--need", args[args.index("--limit") + 1]] if step == "bootstrap" and "--limit" in args else []
+        return self.claim("hold", "--purpose", f"bs1-all lane {self.name}, run {self.run.id}", *self.probe_args(),
+                          *self.claim_limits(), "--step", step, *need)
+
+    def take_claim(self):
+        self.claim_still("lane.start")
+        self.claimed = True
+        threading.Thread(target=self.claim_refresher, daemon=True).start()
+
+    def claim_still(self, label, step="", args=()):
+        """The claim is ours, or the user is asked, until it is.  park: the row, or the lane between rows."""
+        while True:
+            rc, why, _ = self.claim_hold(step, args)
+            if rc == 0:
+                if why:         # a warning: Chopin unreachable, an expired claim taken over
+                    self.journal("lane.claim", "OK", why)
+                return
+            w = self.wait_user(label, f"no claim on {self.name}, so nothing more is started: {why}. retry (or go) "
+                                      f"when that is settled, park: {'park the row' if self.row else 'end the lane'}")
+            if w == "park":
+                if self.row:
+                    raise Park(label, str(self.dir / "claim.log"), f"no claim on {self.name}; parked by the user")
+                raise LaneOver(f"ended by the user without a claim on {self.name}")
+
+    def claim_refresher(self):
+        every = env_num("BS1_CLAIM_EVERY", 1800)
+        wait = every
+        while not self.claim_end.wait(wait):
+            wait = min(every, 600)
+            # Whatever goes wrong in one round (a full disk, a rows.json that can't be read), the next one comes.
+            try:
+                rc, why, _ = self.claim("refresh", *self.claim_limits())
+                if rc == 0:
+                    wait = every
+            except Exception as e:  # noqa: BLE001 - said below
+                rc, why = 3, f"the claim's refresh failed ({type(e).__name__}: {e}); tried again in {wait:g} s"
+            if rc != 0 and not self.claim_end.is_set():
+                try:
+                    self.journal("lane.claim", "FAIL", why, row="-")
+                except Exception:  # noqa: BLE001 - the journal can't be written either
+                    pass
+
+    def release_claim(self):
+        """At the lane's end, by its own word: not while a backup or restore is seen on the testbed, nor, when
+        one may have been left there, unless the testbed says that none is."""
+        self.claim_end.set()
+        if not self.claimed:
+            return
+        rc, why, out = self.claim("release", *self.probe_args(), *(["--if-idle"] if self.st().get("claim_doubt") else []))
+        if "JOB=idle" in out.splitlines():
+            self.update(lambda s: s.__setitem__("claim_doubt", None))
+        self.journal("lane.claim", "OK" if rc == 0 else "FAIL", why or f"exit {rc}", row="-")
 
     def take_lock(self):
         d = lock_dir()
@@ -1033,6 +1159,8 @@ class Lane:
             self.do("hold", ["off"], label="lane.end", conf=self.own_conf)
         st = self.st()
         done = sum(1 for d in st["done"].values() if d.get("complete"))
+        if not self.dry:
+            self.release_claim()
         self.journal("lane.end", "OK", f"done={done} parked={len(st['parked'])}", row="-")
 
     def rows(self):
@@ -1705,7 +1833,8 @@ def controller_check(doc, lanes, queues, awake=True):
     store = rest_store()
     notes.append("REST store's free space: " + (f"df {store} here" if os.path.isdir(store)
                                                  else "df through m@chopin.local"))
-    notes.append(f"state {home()}, records {runs_dir()}, locks {lock_dir()}: this controller's own")
+    notes.append(f"state {home()}, records {runs_dir()}, locks {lock_dir()}: this controller's own; "
+                 f"each lane also takes its testbed's claim on Chopin (backshot1 claim show)")
     return missing, notes
 
 

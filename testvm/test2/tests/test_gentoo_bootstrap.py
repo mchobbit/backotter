@@ -8,6 +8,7 @@ the script stops at its root check, and its functions run from its own
 text against a fake lsblk and findmnt.  Nothing here needs more than bash
 3.2."""
 
+import json
 import os
 import re
 import shutil
@@ -518,6 +519,38 @@ grub_mkconfig() {
         grub_line "$prefix" vmlinuz "$k" "$cmd" "$(printf '\tinitrd\t%s%s/initramfs-%s.img\n' "$uc" "$prefix" "$k")" >>"$r/boot/grub/grub.cfg"
     done
 }
+# emerge_plan ARGS...: emerge -p's plan, the packages the binhost has as
+# binaries and the first builds' source builds (2026-12-26).  The binhost's
+# index is kept as Portage keeps it.  From plan STUB_NO_BINHOST on, the
+# binhost can't be reached: no index is fetched (one already there stays, but
+# isn't used), and everything is built from source.  STUB_PLAN: more lines.
+emerge_plan() {
+    local r=$ROOT_MNT a b=binary use idx=$ROOT_MNT/var/cache/edb/binhost/distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64
+    use=$(sed -n 's/^sys-apps\/systemd //p' "$r/etc/portage/package.use/gentoo-guest")
+    if [[ -n ${STUB_NO_BINHOST:-} && $(grep -c '^in_gentoo emerge -p ' "$LOG") -ge ${STUB_NO_BINHOST:-0} ]]; then
+        b=ebuild
+        echo "!!! [gentoobinhost] Error fetching binhost package info" >&2
+    else
+        mkdir -p "$idx"; printf 'ARCH: amd64\nPACKAGES: 1\n\nCPV: sys-fs/dosfstools-4.2\n' >"$idx/Packages"
+    fi
+    for a in "$@"; do
+        case $a in
+        -*) ;;
+        sys-apps/systemd)
+            case $use in
+            boot) echo "[ebuild  N     ] dev-python/pyelftools-0.33 " ;;
+            *) echo "[$b   N    ] sys-fs/cryptsetup-2.8.8 " ;;
+            esac
+            echo "[ebuild   R    ] sys-apps/systemd-261.2  USE=\"$use*\"" ;;
+        sys-firmware/intel-microcode)
+            echo "[ebuild  N     ] sys-apps/iucode_tool-2.3.1-r1 "
+            echo "[ebuild  N     ] sys-firmware/intel-microcode-20261110_p20261111  USE=\"initramfs\"" ;;
+        sys-kernel/ugrd) echo "[ebuild  N     ] sys-kernel/ugrd-2.2.0  USE=\"-test\"" ;;
+        *) echo "[$b   N    ] $a-1.0::gentoo" ;;
+        esac
+    done
+    [[ -z ${STUB_PLAN:-} ]] || printf '%s\n' "$STUB_PLAN"
+}
 chroot() {
     local r=$1 a
     shift 3          # ROOT /usr/bin/env -i
@@ -529,7 +562,7 @@ chroot() {
     emerge)
         shift
         if [[ $1 == -p ]]; then
-            for a in "$@"; do [[ $a == -* ]] || echo "[binary   N    ] $a-1.0::gentoo"; done
+            emerge_plan "$@"
         else
             if [[ $1 == --config ]]; then
                 # installkernel again: the newest's files kept as .old.
@@ -653,10 +686,51 @@ class GentooShRun(unittest.TestCase):
         return log, files, out
 
     def test_every_mode_reaches_finish(self):
-        for mode in ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki",
-                     "guest-luks", "guest-ugrd"):
+        for mode in self.MODES:
             with self.subTest(mode=mode):
                 self.ok(mode)
+
+    MODES = ("guest-openrc", "guest-systemd", "metal-systemd", "metal-openrc", "guest-btrfs", "guest-sdboot", "guest-uki",
+             "guest-luks", "guest-ugrd")
+
+    def test_plan_of_allowed_source_builds_alone(self):
+        """systemd[boot]'s plan is pyelftools and systemd, both from source: no "[binary" line, and
+        no stop (gentoo-sdboot and gentoo-uki, 2026-12-26), as the binhost's index was fetched."""
+        for mode in ("guest-sdboot", "guest-uki"):
+            with self.subTest(mode=mode):
+                log, _, out = self.ok(mode)
+                self.assertIn('[ebuild  N     ] dev-python/pyelftools-0.33 \n[ebuild   R    ] sys-apps/systemd-261.2  USE="boot*"\n', out)
+                self.assertIn("in_gentoo emerge -p --oneshot --newuse sys-apps/systemd\n"
+                              "in_gentoo emerge --oneshot --newuse sys-apps/systemd\n", log)
+
+    def test_no_binhost_stops_every_build(self):
+        """A plan made without the binhost's index stops the build before anything is merged; one
+        that is lost after the first plan stops it at the second, whose index is not the first's."""
+        for mode in self.MODES:
+            for first in (1, 2) if "systemd" in mode or mode in ("guest-sdboot", "guest-uki") else (1,):
+                with self.subTest(mode=mode, first=first):
+                    rc, log, _, out = self.run_mode(mode, STUB_NO_BINHOST=first)
+                    self.assertNotEqual(rc, 0)
+                    self.assertRegex(out, r"(?m)^emerge -p --\S+ .* fetched no index of binary packages: no binhost\?$")
+                    self.assertEqual(log.count("in_gentoo emerge -p "), first)
+                    self.assertNotIn("in_gentoo emerge --noreplace", log)
+                    self.assertEqual("in_gentoo emerge --oneshot" in log, first == 2)
+
+    def test_source_builds_only_where_meant(self):
+        """The microcode and its tool are allowed on gentoo-btrfs alone, pyelftools on gentoo-sdboot
+        and gentoo-uki alone, ugrd on gentoo-ugrd alone; anything else stops every build, by name."""
+        where = {"sys-firmware/intel-microcode": ("guest-btrfs",), "sys-apps/iucode_tool": ("guest-btrfs",),
+                 "dev-python/pyelftools": ("guest-sdboot", "guest-uki"), "sys-kernel/ugrd": ("guest-ugrd",), "dev-lang/rust": ()}
+        for mode in self.MODES:
+            for pkg, modes in where.items():
+                with self.subTest(mode=mode, pkg=pkg):
+                    rc, log, _, out = self.run_mode(mode, STUB_PLAN=f"'[ebuild  N     ] {pkg}-1.2 '")
+                    if mode in modes:
+                        self.assertEqual(rc, 0, out[-3000:])
+                    else:
+                        self.assertNotEqual(rc, 0)
+                        self.assertTrue(out.endswith(f"source builds outside SOURCE_OK: {pkg}\n"), out[-3000:])
+                        self.assertNotIn("in_gentoo emerge --noreplace", log)
 
     def test_btrfs_subvolumes_mounted_before_the_stage3(self):
         log, _, _ = self.ok("metal-openrc")
@@ -741,6 +815,21 @@ class GentooShRun(unittest.TestCase):
         self.assertIn("mount -t ext4 /dev/vg0/root @T/root\nmount_boot\n", log)
         self.assertEqual(files["etc/cryptsetup-keys.d/cryptroot.key"], "k3y")
         self.assertNotIn("btrfs", log)
+
+    def test_resolved_drop_ins(self):
+        """Every systemd guest's resolved checks no DNSSEC (QEMU's DNS may
+        drop the signatures, and emerge --sync then fails); a real machine
+        keeps resolved's default and leaves mDNS to avahi; OpenRC has
+        neither."""
+        d = "etc/systemd/resolved.conf.d/"
+        dnssec = {d + "10-backotter-dnssec.conf": "[Resolve]\nDNSSEC=no\n"}
+        mdns = {d + "10-backotter-mdns.conf": "[Resolve]\nMulticastDNS=no\n"}
+        systemd = {"guest-systemd": dnssec, "guest-sdboot": dnssec, "guest-uki": dnssec, "metal-systemd": mdns}
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                log, files, _ = self.ok(mode)
+                self.assertEqual({k: v for k, v in files.items() if k.startswith(d)}, systemd.get(mode, {}))
+                self.assertEqual("systemd-resolved.service" in log, mode in systemd)
 
     def test_btrfs_guest(self):
         """gentoo-btrfs (GF4, D5): the A100's btrfs install as a guest, with
@@ -932,6 +1021,31 @@ class GentooShRun(unittest.TestCase):
             self.assertIn(f'{g}) cmd=(asm $T/make-bootstrap.sh {g} "$W") ;;', ro)
             r = subprocess.run([BASH, str(TESTVM / "rebuild-one.sh"), "--inputs", g], capture_output=True, text=True)
             self.assertEqual(r.stdout.split("\n")[:2], [f"own {g}", f"own {src}"], r.stdout + r.stderr)
+
+    def test_vm_run_options(self):
+        """vm-run-options as make-bootstrap.sh writes it: 4 GiB for
+        gentoo-luks alone (bko-holt's dump needs twice a key slot's Argon2
+        memory to try the key file), none for a BIOS guest; and GuestTest2
+        reserves for the same."""
+        mb = (TESTVM / "make-bootstrap.sh").read_text()
+        m = re.search(r"^if \[\[ \$firmware != bios \]\]; then\n(?:    .*\n)*?    echo .*>vm-run-options\nfi\n", mb, re.M)
+        self.assertTrue(m, "no vm-run-options in make-bootstrap.sh")
+        self.assertEqual(mb.count(">vm-run-options"), 1)
+        plain = "--uefi --no-secure-boot\n"
+        for name, firmware, want in (("gentoo", "uefi", plain), ("gentoo-systemd", "uefi", plain),
+                                     ("gentoo-btrfs", "uefi", plain), ("gentoo-sdboot", "uefi", plain),
+                                     ("gentoo-uki", "uefi", plain), ("gentoo-ugrd", "uefi", plain),
+                                     ("chimera-uefi", "uefi", plain), ("alpine324", "bios", None),
+                                     ("gentoo-luks", "uefi", "--uefi --no-secure-boot --memory 4096\n")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix="gentoo-opts-") as d:
+                r = subprocess.run([BASH, "-euo", "pipefail", "-c", f"name={name} firmware={firmware}\n" + m.group(0)],
+                                   cwd=d, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                f = Path(d, "vm-run-options")
+                self.assertEqual(f.read_text() if f.exists() else None, want)
+        spec = json.loads((TESTVM / "test2" / "guest" / "spec.json").read_text())["entries"]
+        self.assertEqual({g: e["memory"] for g, e in spec.items() if g.startswith("gentoo") and "memory" in e},
+                         {"gentoo-luks": 4096})
 
 
 class Lifecycle(unittest.TestCase):

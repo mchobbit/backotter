@@ -208,6 +208,8 @@ IGNORED = [
     (r"(^|\.)(used_bytes|available_bytes|free_blocks|free_inodes|bytes_used)$", "usage changes as the machine runs"),
     (r"(^|\.)(mkfs_time|creation_time|update_time|generation|events)$", "when a filesystem or array was made or last written"),
     (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+|default_subvolume)\.gen$", "a btrfs subvolume's last-written generation"),
+    (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+\.)?space($|\.)", "how much the subvolumes hold: usage changes as the machine runs, and a restored file shares less"),
+    (r"^storage\.zfs\.tools\.(datasets\.\d+\.space|space_why)($|\.)", "how much the datasets hold: usage changes as the machine runs"),
     (r"^storage\.btrfs\.\d+\.qgroups\.\d+\.(referenced|exclusive)$", "usage changes as the machine runs (and a restored snapshot shares nothing with its origin)"),
     (r"^storage\.disks\.\d+\.boot_code\.post_mbr_gap\.nonzero_sectors_in_first_mib$", "core.img's size: the modules grub-install embeds depend on the GRUB build and the devices it finds"),
     (r"^storage\.btrfs\.\d+\.subvolumes\.\d+\.uuid$", "btrfs subvolume UUIDs can't be set: `btrfs subvolume create` makes new ones"),
@@ -3186,6 +3188,21 @@ def sort_holders(v):
             sort_holders(x)
 
 
+def sort_seen_at(st):
+    """STORAGE's only_seen_at and mounted_over (holt/src/covered.rs) sorted, in
+    place, and each entry's seen_at: the dump writes them in the order of the
+    kernel's mount table, and snapd mounts its snaps in no fixed order at boot
+    (t2h-20261226T2343-1eb3-r2 uc24: 40 fields, the same 51 entries).
+    Load reads them as sets.  Every entry is compared, and how often it's there."""
+    text = lambda x: json.dumps(x, sort_keys=True)
+    for k in ("only_seen_at", "mounted_over"):
+        if isinstance(st.get(k), list):
+            for e in st[k]:
+                if isinstance(e, dict) and isinstance(e.get("seen_at"), list):
+                    e["seen_at"].sort(key=text)
+            st[k].sort(key=text)
+
+
 def fs_thin_lvs(d):
     """{(VG, LV)} of dump D's thin LVs that hold a filesystem the backup
     reads: its dm device has a filesystem content, isn't a raw volume, and
@@ -5809,7 +5826,7 @@ def main():
     if gb:
         print(gb)
     # Lists whose order is the boot's, not the layout's: ZFS mounts its
-    # datasets in parallel.
+    # datasets in parallel, snapd its snaps.
     for d in (src, dst):
         st = d.get("storage") or {}
         if isinstance((d.get("boot") or {}).get("esps"), list):
@@ -5819,6 +5836,7 @@ def main():
         if isinstance(st.get("mounts"), list):
             st["mounts"].sort(key=lambda m: (m.get("target") or "", m.get("source") or ""))
         sort_holders(st)
+        sort_seen_at(st)
     # The fit is worked out from the source's layout alone, before anything is
     # compared, as load works it out from the same numbers.
     plan = fit_plan(src, fit, pct, fit_lv) if fit is not None else None

@@ -269,9 +269,13 @@ Settled or corrected while building it:
   that disk's swap, or the disk that is left has another number now.  Such a
   swap line has no device in the dump, with a warning, and doesn't stop it:
   the PC starts without it too.
-- **Closing after a backup**: a pool that was read through (every file, twice
-  by rustic-bko too) exports at once.  What does hold a file system is named,
-  and nothing is forced.
+- **Closing after a backup**: `zpool export` right after ZFS's own unmounts can
+  say "pool is busy", as ZFS lets go of them a moment later; the next try
+  works **[lab]**.  So close unmounts each file system itself, last first, and
+  tries a busy pool five times, a second apart.  What really holds one (a
+  program, a nullfs mount, a snapshot looked into) is named, and nothing is
+  forced.  While a program has a ZFS volume open, `zpool export` waits without
+  a word **[lab]**, so close looks for that first.
 - **A disk without a GPT**: refused when it has a UFS or a BSD label; a ZFS
   pool on whole disks is taken.
 

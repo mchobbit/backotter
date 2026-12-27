@@ -1476,6 +1476,13 @@ fn what_holds_a_mount_is_named() {
         )
     );
     assert_eq!(super::holders(table, "", "/tmp/view"), None);
+
+    let all = "USER     CMD          PID   FD MOUNT              INUM MODE         SZ|DV R/W\nroot     sleep       2407    0 /dev                 122 crw-r-----  zvol/zroot/vol  r\nroot     sleep       2407   wd /                      2 drwxr-xr-x     512  r\n";
+    assert_eq!(
+        super::volume_holders(all, "zvol/zroot").as_deref(),
+        Some("in use by sleep (process 2407)")
+    );
+    assert_eq!(super::volume_holders(all, "zvol/zroot2"), None);
 }
 
 /// The pools that a zpool.cache lists; none for a damaged one.

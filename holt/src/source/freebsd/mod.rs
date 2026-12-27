@@ -1793,6 +1793,15 @@ pub(super) fn holders(table: &str, open: &str, target: &str) -> Option<String> {
     (!by.is_empty()).then(|| by.join(", "))
 }
 
+/// The programs that have a ZFS volume below VOLUMES (zvol/POOL) open, by
+/// ALL, `fstat`'s list, whose lines have a device's name.
+pub(super) fn volume_holders(all: &str, volumes: &str) -> Option<String> {
+    let below = format!("{volumes}/");
+    let is = |l: &&str| l.split_whitespace().any(|w| w.starts_with(&below));
+    let of: Vec<&str> = std::iter::once("").chain(all.lines().filter(is)).collect();
+    holders("", &of.join("\n"), volumes)
+}
+
 /// The whole disks under SPEC, by the GEOM tree.
 fn under(geom: &[(String, Vec<String>)], spec: &str) -> Vec<String> {
     let name = spec.strip_prefix("/dev/").unwrap_or(spec);

@@ -91,8 +91,8 @@ pub trait Host {
     fn mounted(&self, target: &str) -> Result<bool, String> {
         Ok(super::close::is_mounted(self, target))
     }
-    /// What keeps the file system at TARGET busy, in words, where that can
-    /// be told (`super::freebsd`).
+    /// What keeps the file system at TARGET busy, or the volumes below it
+    /// (/dev/zvol/POOL), in words, where that can be told (`super::freebsd`).
     fn held_by(&self, _target: &str) -> Option<String> {
         None
     }
@@ -317,6 +317,9 @@ impl Host for RealHost {
     fn held_by(&self, target: &str) -> Option<String> {
         if !FREEBSD {
             return None;
+        }
+        if let Some(volumes) = target.strip_prefix("/dev/") {
+            return super::freebsd::volume_holders(&self.run(&["fstat"]).stdout, volumes);
         }
         let table = self.run(&["mount", "-p"]).stdout;
         let open = self.run(&["fstat", "-m", "-f", target]).stdout;

@@ -101,6 +101,11 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             // exported it.  So a busy pool gets up to 5 tries, a second apart
             // after udev settles, as load's export (and OpenZFS's own tests).
             let argv = ["zpool", "export", pool.as_str()];
+            // (FreeBSD's zpool export says nothing and waits, as long as a
+            // program has one of the pool's volumes open.)
+            if let Some(by) = h.held_by(&format!("/dev/zvol/{pool}")) {
+                return Err(format!("a volume of the pool {pool} is {by}"));
+            }
             let mut tries = 0;
             loop {
                 let here = h.run(&["zpool", "list", "-H", "-o", "guid", pool]);

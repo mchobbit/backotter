@@ -87,12 +87,16 @@ fn only_a_like_name_changes_the_step() {
 /// The step run by sh, with DEVICES (`NAME/UUID` lines; None: dmsetup
 /// fails) there: vgcfgrestore's arguments, or what refused it.
 fn run(c: &Cmd, devices: Option<&[String]>) -> Result<String, String> {
+    run_dmsetup(c, devices.unwrap_or_default(), i32::from(devices.is_none()))
+}
+
+/// The same with a dmsetup that lists DEVICES and exits STATUS.
+fn run_dmsetup(c: &Cmd, devices: &[String], status: i32) -> Result<String, String> {
     let dir = TempDir::new("vgname");
     let root = dir.path().to_str().unwrap();
     let args = "[ \"$*\" = '--manglename none info -c --noheadings --separator / -o name,uuid' ] || exit 99";
-    let list = devices.map(|d| d.iter().map(|x| format!("{x}\n")).collect::<String>());
-    std::fs::write(format!("{root}/list"), list.clone().unwrap_or_default()).unwrap();
-    let status = if list.is_some() { "0" } else { "1" };
+    let list: String = devices.iter().map(|x| format!("{x}\n")).collect();
+    std::fs::write(format!("{root}/list"), list).unwrap();
     let bin = fakes(
         dir.path(),
         &[
@@ -161,6 +165,26 @@ fn yes_only_over_loads_own_mapping() {
                 assert!(e.starts_with(&format!("volume group {vg}: the device-mapper device ")) && e.contains("its metadata is not written"), "{there:?}: {e}");
             }
         }
+    }
+}
+
+/// A dmsetup that fails after a part of its list (one device's info call
+/// did) may have left a real LV out: load's own mapping there is no reason
+/// for --yes, and LVM asks.  A real LV that it did list ends the step, as
+/// with the whole list.
+#[test]
+fn no_yes_from_a_failed_dmsetup() {
+    let c = step("lvmlmde", &["lvmlmde"]);
+    let own = format!("lvmlmde/CRYPT-LUKS2-{HEX}-lvmlmde");
+    let real = format!("lvmlmde-root/{LV}");
+    let bare = "--devices /dev/mapper/x --file /run/x.vg lvmlmde";
+    assert_eq!(run_dmsetup(&c, &[own.clone()], 0), Ok(format!("{bare} --yes")));
+    for there in [vec![own.clone()], vec![format!("other-root/{LV}"), own.clone()], vec![]] {
+        assert_eq!(run_dmsetup(&c, &there, 1).as_deref(), Ok(bare), "{there:?}");
+    }
+    for there in [vec![real.clone()], vec![own.clone(), real.clone()], vec![real, own]] {
+        let e = run_dmsetup(&c, &there, 1).unwrap_err();
+        assert!(e.starts_with("volume group lvmlmde: the device-mapper device lvmlmde-root is there"), "{there:?}: {e}");
     }
 }
 

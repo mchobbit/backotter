@@ -66,8 +66,9 @@ fn missing_tools(sys: &Sys, built: &Built, scripts: &[Stage]) -> Vec<Problem> {
             let mut missing: Vec<String> = Vec::new();
             if let Some(first) = c.argv.first() {
                 // Behind `env VAR=VALUE...` (mkfs.xfs of a small XFS): the
-                // program env runs.
-                let behind = (first == "env")
+                // program env runs.  Behind vgname.rs's script:
+                // vgcfgrestore, as where it runs without one.
+                let behind = (first == "env" || super::vgname::vgcfgrestore_of(c).is_some())
                     .then(|| super::jsonout::program_of(c))
                     .flatten();
                 let prog = behind.as_ref().unwrap_or(first);
@@ -1888,6 +1889,27 @@ mod tests {
         t.file("/sys/module/zfs/initstate", "live\n");
         let s = Sys::new(t.root(), Box::new(Unloaded::default()), true);
         assert_eq!(failing_tools(&s, &b).len(), 1);
+    }
+
+    /// vgcfgrestore is missed in a run without the partition stage too
+    /// where a script runs it (vgname.rs), as where none does.
+    #[test]
+    fn a_missing_vgcfgrestore_behind_its_script() {
+        let t = Tree::new("load-plan-vgcfgrestore");
+        t.file("/usr/bin/sh", "").file("/usr/sbin/dmsetup", "");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let opened = crate::load::vgname::Opened { name: "vg0".into(), uuid: None };
+        let mut b = built_of(&layout(), &s);
+        for (vg, prog) in [("other", "vgcfgrestore"), ("vg0", "sh")] {
+            let plain = commands::Cmd::new(&["vgcfgrestore", "--file", "/run/x.vg", vg]);
+            let c = crate::load::vgname::restore_step(std::slice::from_ref(&opened), vg, plain);
+            assert_eq!(c.argv[0], prog);
+            b.stages = vec![(Stage::Assemble, vec![c])];
+            for scripts in [&[][..], &[Stage::Assemble]] {
+                let said: Vec<String> = missing_tools(&s, &b, scripts).iter().map(ToString::to_string).collect();
+                assert_eq!(said, ["vgcfgrestore isn't installed here (the assemble stage runs it)"]);
+            }
+        }
     }
 
     /// A thin pool needs lvm2's thin-pool, `thin_check` and dm-thin-pool; a

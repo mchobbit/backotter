@@ -28,15 +28,17 @@ use super::shtools::RUN;
 ///   name), and, for a VG that ends in a hyphen, that hyphen alone.
 /// - One that is no OWN ends it: a real LV (of this VG or of another by the
 ///   same name: their UUIDs begin `LVM-`), or a mapping that isn't load's.
-/// - With an OWN there, and only then, --yes.  Without any (dmsetup
-///   failed, say) the command runs as it is, and LVM asks, and refuses, by
-///   itself.
-const SCRIPT: &str = "vg=$1; q=$2; shift 2; own=; yes=; while [ \"$1\" != --run ]; do own=\"$own $1\"; shift; done; shift; set -f; \
-     for d in $(dmsetup --manglename none info -c --noheadings --separator / -o name,uuid); do \
+/// - With an OWN there, and only then, --yes.  Without any the command runs
+///   as it is, and LVM asks, and refuses, by itself.
+/// - A dmsetup that failed may have left a device out (it goes on after one
+///   whose info call fails, and exits 1), so its list never gives --yes:
+///   LVM asks.  One that is no OWN ends it all the same.
+const SCRIPT: &str = "vg=$1; q=$2; shift 2; own=; yes=; ok=--yes; while [ \"$1\" != --run ]; do own=\"$own $1\"; shift; done; shift; set -f; \
+     l=$(dmsetup --manglename none info -c --noheadings --separator / -o name,uuid) || ok=; for d in $l; do \
      case ${d%%/*} in \"$q\" | \"${q%-}\" | \"$q\"-[!-]*) ;; *) continue ;; esac; \
      mine=; for o in $own; do case $d in \"$o\"*) mine=1 ;; esac; done; \
      [ -n \"$mine\" ] || { printf 'volume group %s: the device-mapper device %s is there, an active logical volume of a group of this name or something else LVM takes for one, so its metadata is not written: deactivate it (vgchange --activate n %s, or dmsetup remove), then run assemble again\\n' \"$vg\" \"${d%%/*}\" \"$vg\" >&2; exit 1; }; \
-     yes=--yes; done; exec \"$@\" $yes";
+     yes=$ok; done; exec \"$@\" $yes";
 
 /// A LUKS mapping that assemble has opened.
 #[derive(Debug, Clone, PartialEq)]

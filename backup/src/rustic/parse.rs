@@ -385,81 +385,82 @@ pub struct Findings {
 impl Findings {
     /// Reads one line of `check`'s standard error.
     pub fn add(&mut self, line: &str) {
-        let tree_missing = |l: &str| l.contains("Tree ID") && l.contains("not found in index");
-        let (is_err, rest) = if let Some(r) = line.strip_prefix("[ERROR] ") {
-            (true, r)
-        } else if let Some(r) = line.strip_prefix("[WARN] ") {
-            (false, r)
-        } else {
-            // A message's later lines: only a tree error's are read.
-            if self.in_trees_error && tree_missing(line) {
-                self.missing_trees += 1;
-                self.unread_trees -= 1;
+        // autorewritten
+        let error = line.strip_prefix("[ERROR] ");
+        let Some(finding) = error.or_else(|| line.strip_prefix("[WARN] ")) else {
+            // A message's later line: only a tree error's are read.
+            if self.in_trees_error && says_tree_missing(line) {
                 self.in_trees_error = false;
+                self.unread_trees -= 1;
+                self.missing_trees += 1;
             }
             return;
         };
+
         self.in_trees_error = false;
-        if is_err && rest.starts_with("error checking trees") {
-            if tree_missing(rest) {
+        if error.is_some_and(|e| e.starts_with("error checking trees")) {
+            if says_tree_missing(finding) {
                 self.missing_trees += 1;
             } else {
+                // Until a later line of its message says otherwise.
                 self.unread_trees += 1;
                 self.in_trees_error = true;
             }
         }
-        let list = if is_err {
+        if finding.contains("is missing in index") {
+            self.missing_blobs += 1;
+        }
+
+        let list = if error.is_some() {
             &mut self.errors
         } else {
             &mut self.warnings
         };
         if list.len() < MAX_LISTED {
-            list.push(rest.to_string());
+            list.push(finding.to_string());
         } else {
             self.left_out += 1;
         }
-        if rest.contains("is missing in index") {
-            self.missing_blobs += 1;
+
+        if let Some(id) = named_pack(finding) {
+            self.add_pack(PackFinding {
+                id,
+                kind: pack_trouble(finding),
+                line: finding.to_string(),
+            });
         }
-        if let Some(id) = named_pack(rest) {
-            let kind = pack_trouble(rest);
-            if !self.packs.iter().any(|p| p.id == id && p.kind == kind) {
-                self.packs.push(PackFinding {
-                    id,
-                    kind,
-                    line: rest.to_string(),
-                });
-            }
+    }
+
+    /// Adds NEW, unless its pack is there already with the same trouble.
+    fn add_pack(&mut self, new: PackFinding) {
+        let known = |p: &PackFinding| p.id == new.id && p.kind == new.kind;
+        if !self.packs.iter().any(known) {
+            self.packs.push(new);
         }
     }
 
     /// The packs whose data is lost or damaged (`PackTrouble::is_damage`),
     /// each once, in order.
     pub fn damaged(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = Vec::new();
-        for p in self.packs.iter().filter(|p| p.kind.is_damage()) {
-            if !ids.contains(&p.id.as_str()) {
-                ids.push(&p.id);
-            }
-        }
-        ids
+        self.packs_with(PackTrouble::is_damage)
     }
 
     /// The named packs the index hasn't (`PackTrouble::NotIndexed`, whole
     /// IDs), each once, in order: a `check_packs` that found these owes a
     /// whole read (Run step 14), not damage.
     pub fn not_indexed(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = Vec::new();
-        for p in self
-            .packs
+        self.packs_with(|kind| kind == PackTrouble::NotIndexed)
+    }
+
+    /// The packs with a trouble that WANTED takes, each once, in order.
+    fn packs_with(&self, wanted: impl Fn(PackTrouble) -> bool) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        self.packs
             .iter()
-            .filter(|p| p.kind == PackTrouble::NotIndexed)
-        {
-            if !ids.contains(&p.id.as_str()) {
-                ids.push(&p.id);
-            }
-        }
-        ids
+            .filter(|p| wanted(p.kind))
+            .map(|p| p.id.as_str())
+            .filter(|id| seen.insert(*id))
+            .collect()
     }
 
     /// The findings of packs that couldn't be read.
@@ -477,9 +478,7 @@ impl Findings {
             }
         }
         for p in other.packs {
-            if !self.packs.iter().any(|q| q.id == p.id && q.kind == p.kind) {
-                self.packs.push(p);
-            }
+            self.add_pack(p);
         }
     }
 
@@ -498,51 +497,65 @@ impl Findings {
 
 /// `check`'s findings in its standard error LINES.
 pub fn findings(lines: &[String]) -> Findings {
-    let mut f = Findings::default();
-    for l in lines {
-        f.add(l);
+    let mut found = Findings::default();
+    for line in lines {
+        found.add(line);
     }
-    f
+    found
 }
 
-/// What a finding (REST, its level taken off) that names a pack says of
-/// it, by `rustic_core`'s `CheckError` texts (commands/check.rs).
-fn pack_trouble(rest: &str) -> PackTrouble {
+/// Whether a tree error's message, or a line of it, says the index hasn't
+/// the tree.
+fn says_tree_missing(line: &str) -> bool {
+    line.contains("Tree ID") && line.contains("not found in index")
+}
+
+/// How a finding about a pack's file, not its contents, names the pack.
+const PACK_FILE: &str = "Type: Pack, Id: ";
+
+/// What a FINDING (its level taken off) that names a pack says of it, by
+/// `rustic_core`'s `CheckError` texts (commands/check.rs).  The first test
+/// that fits decides: a finding can hold the words of two.
+fn pack_trouble(finding: &str) -> PackTrouble {
+    // autorewritten
     use PackTrouble as T;
-    if rest.contains("Type: Pack, Id: ") {
-        return if rest.starts_with("Cached file ") || rest.starts_with("Error reading cached file ")
-        {
+    let starts = |words: &str| finding.starts_with(words);
+    let says = |words: &str| finding.contains(words);
+
+    if says(PACK_FILE) {
+        return if starts("Cached file ") || starts("Error reading cached file ") {
             T::Cache
-        } else if rest.starts_with("Error reading file ") {
+        } else if starts("Error reading file ") {
             T::Unreadable
-        } else if rest.starts_with("cold file for hot file ") {
+        } else if starts("cold file for hot file ") {
             T::Missing
         } else {
             T::Other
         };
     }
-    if rest.starts_with("error reading pack ") {
+
+    if starts("error reading pack ") {
         T::Unreadable
-    } else if rest.starts_with("error checking pack ") {
+    } else if starts("error checking pack ") {
         T::Corrupt
-    } else if rest.contains(": named to be read, but the index has no such pack") {
+    } else if says(": named to be read, but the index has no such pack") {
         T::NotIndexed
-    } else if (rest.contains("is referenced by the index") && rest.contains("but not present"))
-        || rest.contains(": named to be read, but ")
+    } else if says(": named to be read, but ")
+        || (says("is referenced by the index") && says("but not present"))
     {
         T::Missing
-    } else if rest.contains("not referenced in index") {
+    } else if says("not referenced in index") {
         T::Other
-    } else if rest.contains("Header length in pack file")
-        || rest.contains("Header from pack file does not match the index")
-        || rest.contains("blob type does not match")
-        || rest.contains("offset in index")
+    } else if says("Header length in pack file")
+        || says("Header from pack file does not match the index")
+        || says("blob type does not match")
+        || says("offset in index")
     {
         T::IndexOnly
-    } else if rest.contains("Hash mismatch")
-        || rest.contains("data size does not match")
-        || rest.contains("size computed by index")
-        || rest.contains("Actual uncompressed length")
+    } else if says("Hash mismatch")
+        || says("data size does not match")
+        || says("size computed by index")
+        || says("Actual uncompressed length")
     {
         T::Corrupt
     } else {
@@ -550,37 +563,24 @@ fn pack_trouble(rest: &str) -> PackTrouble {
     }
 }
 
-/// The pack a check finding names: `... pack ID ...`, `hot pack ID`, or
+/// The pack a check FINDING names: `... pack ID ...`, `hot pack ID`, or
 /// `Type: Pack, Id: ID`.
-fn named_pack(line: &str) -> Option<String> {
-    let word = |s: &str| {
-        let id: String = s
-            .chars()
-            .take_while(char::is_ascii_hexdigit)
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        is_id_prefix(&id).then_some(id)
-    };
-    if let Some(i) = line.find("Type: Pack, Id: ") {
-        return word(&line[i + "Type: Pack, Id: ".len()..]);
+fn named_pack(finding: &str) -> Option<String> {
+    if let Some((_, rest)) = finding.split_once(PACK_FILE) {
+        return leading_id(rest);
     }
-    let mut at = 0;
-    while let Some(i) = line[at..].find("pack ") {
-        let start = at + i;
+    finding
+        .match_indices("pack ")
         // "pack" as a word of its own (not "unpack", "packs").
-        let before_ok = start == 0
-            || !line[..start]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-        if before_ok {
-            if let Some(id) = word(&line[start + 5..]) {
-                return Some(id);
-            }
-        }
-        at = start + 5;
-    }
-    None
+        .filter(|(at, _)| !finding[..*at].ends_with(char::is_alphanumeric))
+        .find_map(|(at, pack)| leading_id(&finding[at + pack.len()..]))
+}
+
+/// The ID, whole or shortened, that TEXT starts with, in lower case.
+fn leading_id(text: &str) -> Option<String> {
+    let digits = text.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+    let id = digits.to_ascii_lowercase();
+    is_id_prefix(&id).then_some(id)
 }
 
 /// Whether a backup's `[WARN]` line (W, its level taken off) is about its

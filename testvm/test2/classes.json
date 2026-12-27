@@ -45,7 +45,7 @@
       "G": ["gentoo", "gentoo-systemd", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd"],
       "Obscure": ["pop24", "nixos2605", "omarchy", "sculpt2610", "redox", "tumbleweed", "debian12", "chimera",
                   "chimera-uefi", "chimera-zfs", "vanilla3", "pikaos4", "pikaos4-luks", "microos",
-                  "solus49", "slackware15", "slackware15-uefi", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16", "pclinuxos", "pclinuxos-bios", "mageia10", "mageia10-luks", "tinyhat64", "kdelinux", "steamos3", "deepin25", "gnomeos51", "gnomeos51-tpm", "peppermint", "sparky", "openkylin"],
+                  "solus49", "slackware15", "slackware15-uefi", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16", "pclinuxos", "pclinuxos-bios", "mageia10", "mageia10-luks", "tinyhat64", "kdelinux", "steamos3", "deepin25", "gnomeos51", "gnomeos51-tpm", "peppermint", "sparky", "openkylin", "qubes43"],
       "BSD": ["freebsd15", "freebsd15-mirror", "freebsd15-geli", "freebsd15-geli-bios", "freebsd15-geli-ufs", "freebsd14", "ghostbsd26", "ghostbsd26-zfs", "hardenedbsd15",
               "hardenedbsd15-zfs", "netbsd11", "alpinebsd", "openbsd8", "dragonfly6"]
     },
@@ -71,23 +71,23 @@
       "pair_why": "a cell runs only where an image round would ship its two binaries together (stick/img_round.py's rescue_check of rescue-bin's COMMIT and the last commit to change bko-holt's code), so not while rescue-bin is behind holt/: plan.py's rescue_unfit makes it not-runnable and a note names it. Where it runs, any change of bko-holt's program makes it due (rule holt:pair): ImgTest2 wants a PASS of the next image's own two. That is about 62 guest-minutes for the seven, once per refresh of rescue-bin",
       "images_from": "20261224",
       "images_from_why": "an image built from that day on (its file name's date; none: too) needs a +rescue PASS of its own bko-rescue and bko-holt together. An older one is tested without: with no run at its bko-rescue's sha256, or only another bko-holt's PASS, the plan, its row and the report say so. A FAIL of an image's own two refuses it, and so does another bko-holt's at that sha256 where its own two have no PASS",
-      "in_sweep": false,
-      "in_sweep_why": "SweepTest2 isn't widened (CLAUDE.md) and has no ImgTest2 child; HoltTest2 and HoltTest2All have the cells"
+      "in_sweep": true,
+      "in_sweep_why": "DECISION(rescue-in-sweep): yes. Alternative: only HoltTest2 and HoltTest2All. User, 2026-12-27. An exception to CLAUDE.md's 'Do not widen SweepTest2'; about 65 guest-minutes a sweep. While rescue-bin is behind bko-holt they are not runnable (pair_why), which fails no sweep and leaves none incomplete: its report names them"
     },
     "json": {
       "about": "The +json cells (docs/design/rescue-tui.md, 'The +json cells'): the plain run's rebuild and verify again with --json, which is how bko-rescue runs load, and held to the text run: its commands, load.log and verdict, every event and document by holt_schema.py. One stacked source with key files on Linux (LUKS on md RAID, LVM, two disks) and one on FreeBSD (GELI under ZFS). The +rescue cells run load --json to its end on all seven platforms, but off plain sources, and read its events only as far as bko-rescue does; that code is the same on every platform, so a +json cell on the other five would add nothing",
       "protocol": ["holt/src/json.rs", "holt/src/load/jsonout.rs", "holt/src/load/exec.rs", "holt/src/load/codes.rs", "holt/src/load/plan.rs", "holt/src/load/status.rs"],
       "protocol_why": "load --json's own code: its documents and events (json.rs, jsonout.rs), the run that writes them (exec.rs), the problems' codes, plan --json and status --json. A change to one makes the cells due; any other bko-holt change does what it does to a +bigger or +oneshot cell. Both take about 12 guest-minutes, and 12 of the 20 HoltTest2 waves that holt code made due from 2026-12-08 to 12-17 would have had them",
       "in_sweep": false,
-      "in_sweep_why": "as holt.rescue's: SweepTest2 isn't widened; HoltTest2 and HoltTest2All have the cells"
+      "in_sweep_why": "SweepTest2 isn't widened (CLAUDE.md); HoltTest2 and HoltTest2All have the cells"
     },
     "variant_stages": ["partition", "assemble", "close"],
     "pins": {},
     "pins_why": "{guest: host}: a source that runs on that host only (README Queues ONLY_ELSEWHERE). None since 2026-11-26 (docs/design/img-speed.md F11): redox's tools are on every host; openbsd8 and dragonfly6 (and the illumos sources) go by a file instead, plan.py holt_prep: their cells key only on the hosts whose facts list their one-time rescuer prep (holt/spec.json's NAME.qcow2: openbsd8-newduid on chopin, copland and cage; dragonfly6-newfsid copied from cinqcent to every host), anywhere when no host has it (ht1-bsd.sh makes it)",
     "uefi": ["aerynos", "anduinos2", "biglinux", "cachyos-zfs", "chimera-uefi", "chimera-zfs", "debian13-4kn", "debian13-hostile", "debian13-stack", "debian14", "deepin25", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub", "fedora44-raid",
-             "fedora44-uefi", "garuda", "gentoo", "gentoo-btrfs", "gentoo-luks", "gentoo-sdboot", "gentoo-systemd", "gentoo-ugrd", "gentoo-uki", "gnomeos51", "gnomeos51-tpm", "guix15", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "kdelinux", "kinoite44", "kubuntu2604", "leap16", "lubuntu2604", "mageia10", "mageia10-luks", "manjaro", "microos", "neon24", "omarchy", "openkylin", "pclinuxos", "pearos2611", "peppermint", "pikaos4", "pikaos4-luks", "pop24", "proxmox9", "proxmox9-mirror", "slackware15-uefi", "solus49", "sparky", "steamos3", "tinyhat64", "truenas25", "tuxedo", "ubuntu24-luks", "ubuntu24-uefi", "ubuntu26-luks", "ubuntu26-raid",
+             "fedora44-uefi", "garuda", "gentoo", "gentoo-btrfs", "gentoo-luks", "gentoo-sdboot", "gentoo-systemd", "gentoo-ugrd", "gentoo-uki", "gnomeos51", "gnomeos51-tpm", "guix15", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "kdelinux", "kinoite44", "kubuntu2604", "leap16", "lubuntu2604", "mageia10", "mageia10-luks", "manjaro", "microos", "neon24", "omarchy", "openkylin", "pclinuxos", "pearos2611", "peppermint", "pikaos4", "pikaos4-luks", "pop24", "proxmox9", "proxmox9-mirror", "qubes43", "slackware15-uefi", "solus49", "sparky", "steamos3", "tinyhat64", "truenas25", "tuxedo", "ubuntu24-luks", "ubuntu24-uefi", "ubuntu26-luks", "ubuntu26-raid",
              "ubuntu26-uefi", "ubuntu26-zfs", "uc24", "ultramarine45", "vanilla3", "void-zbm", "void-zbm-enc"],
-    "uefi_why": "the Linux sources with --uefi in vm-run-options (both hosts, 2026-11-08); ht1.sh rebuilds them from rescuer-uefi.qcow2 when the host has it (ht1.sh:138-139, R17). alpinebsd is UEFI too, but netbsd11 rescues it",
+    "uefi_why": "the Linux sources with --uefi in vm-run-options (both hosts, 2026-11-08); ht1.sh rebuilds them from rescuer-uefi.qcow2 when the host has it (ht1.sh:138-139, R17); qubes43, of the offline kind, only from it (ht1-offline.sh). alpinebsd is UEFI too, but netbsd11 rescues it",
     "canaries": ["debian13", "ubuntu26-uefi", "freebsd15", "redox"],
     "first_wave": {"cells": 20, "fails": 2},
     "first_wave_why": "with that many cells due by holt:code a run starts the canaries and the cells that failed last first, and a FAIL of one stops what hasn't started (plan.py first_wave; README, the stop rules). A cell that more than `fails` runs have FAILed since its last PASS stops nothing: nobody is mending it, and the others still get their own PASS. Of December's 17 such waves it would have stopped two, about 15 host-hours before the rest had started, and none wrongly",
@@ -179,6 +179,7 @@
                         "testvm/make-midnightbsd.sh", "testvm/make-nobara.sh", "testvm/make-peppermint.sh",
                         "testvm/make-sparky.sh", "testvm/make-foreign-fallback.sh", "testvm/holttest1d/boot-on-load-nvram.sh",
                         "testvm/make-unlisted-mount.sh", "testvm/holttest1d/check-unlisted-mount.sh",
+                        "testvm/holttest1d/rescue-again.*",
                         "testvm/make-linuxlite.sh", "testvm/make-lmde.sh",
                         "testvm/make-mx.sh", "testvm/make-nitrux.sh", "testvm/make-parrot.sh", "testvm/holttest1d/parrot-boot.sh",
                         "testvm/holttest1d/cmp-*", "testvm/holttest1d/prep/fault-*.sh", "testvm/holttest1d/fault-prep-test.sh",

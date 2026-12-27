@@ -2727,3 +2727,7 @@ class MakeImgMenu(unittest.TestCase):
         _, _, r = self.make("arm64", holt_runs=False, api_file=holt_api("amd64"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("isn't an arm64 bko-holt's (want platform.arch aarch64)", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

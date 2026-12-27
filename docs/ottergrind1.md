@@ -37,7 +37,7 @@ and in UTC.
 | Hard stop | `hard_stop` (default report_by + 30 min) | Nothing of this run may be live then (other sessions' scheduled tasks). |
 | Run label | `label` (required) | Names the notes dir, e.g. `r5` or `20261212`. |
 | Claim owner | `claim_owner` (required) | This controller's farm-claim label, e.g. `mac-main`, `linux-og`. |
-| Hosts | `hosts` (default `chopin,cinqcent,cage,czerny,copland,clementi`) | Named on every run. These are the table's default hosts (Clementi since 2026-12-13; Choubox left the farm that day). Bigfoot is never a test host. |
+| Hosts | `hosts` (default `chopin,cinqcent,cage,czerny,copland,clementi`) | Named on every run. These are the table's default hosts (Clementi since 2026-12-13; Choubox left the farm that day). Bigfoot is never a test host for this run; only the `-arm64` guests may run there, by hand (CLAUDE.md, "Farm etiquette"). |
 | Bin round | `round` (e.g. `rel16`; default: the promoted round) | Never promoted or rebuilt by the loop. |
 | Images | `images` (e.g. `dev.20261201.bf65165`; default: current) | Never rebuilt by the loop. |
 | Branch | `branch` (default `main`) | The second controller uses `og1/<YYYYMMDD>` ("Two controllers"). |
@@ -155,7 +155,9 @@ physical testbeds.
 ## The script (testvm/ottergrind/ottergrind1.js)
 
 1. **Guard.** `farm-claim take` as `claim_owner`. Refused: the workflow ends,
-   nothing started.
+   nothing started. A take is also refused while this controller's own claim
+   stands for another job. A relaunch under the same label passes, with new
+   deadlines too: the " until TIME" that ends the purpose isn't compared.
 2. **Coverage** (only with `coverage`): a High planner finds which agreed
    items are done, partial or open, and writes one task per open item
    (items with overlapping files merged); a High fixer per task, test-first;
@@ -332,7 +334,7 @@ What one controller cannot see of the other: t2's family locks, run dirs,
 batches (except the hosts' batch beacon) and the holt-bin build lock live on
 the controller. So the claim, the hosts' batch beacons and the user are the
 only guards; the main machine's own farm-wide work (scheduled tasks
-included) should take the claim too (`farm-claim take --owner mac-main`) and
+included) should take the claim too (`farm-claim take --owner mac-main --purpose 'WHAT'`) and
 release it after.
 
 **Merging the branch back** (on the main machine or Bigfoot, after the second

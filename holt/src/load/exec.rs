@@ -11669,6 +11669,8 @@ mod tests {
             "atimes.before.dev.gz",
             "atimes.before.run.gz",
             "grub-meta",
+            "no-label",
+            "no-label.done",
             "easyos-wkgdir-times",
             "easyos-xloaded-times",
             "slackware-initrd",
@@ -11721,6 +11723,34 @@ mod tests {
         assert!(boot(&[], false));
         assert!(boot(&["--removable"], true));
         assert!(!boot(&["--removable"], false));
+    }
+
+    /// no-label's list without a path, which a system without `SELinux` has, or
+    /// of a boot stage that ended, is no loss of a restore's, but goes with it;
+    /// one with a path, of a stage that stopped, is.
+    #[test]
+    fn a_no_label_list_of_no_use_is_discarded_unsaid() {
+        for (file, list, warns) in [
+            ("no-label", "bko-holt no-label 2 0\0", false),
+            ("no-label.done", "bko-holt no-label 2 1\0/boot\0", false),
+            ("no-label", "bko-holt no-label 2 1\0/boot\0", true),
+        ] {
+            let (t, s, a, b) = two_restores("load-exec-kept-no-label");
+            let file = format!("{RUN_DIR}/{file}");
+            let boot = |lay: &Layout| {
+                let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+                let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+                let (code, out, err) = run_with(lay, &o, &s, &[Stage::Boot], &fine);
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                out + &err
+            };
+            boot(&a);
+            t.file(&file, list);
+            assert!(!boot(&a).contains("had no SELinux label"));
+            assert!(t.p(&file).exists(), "its own stays");
+            assert_eq!(boot(&b).contains("had no SELinux label"), warns, "{file}");
+            assert!(!t.p(&file).exists(), "{file}");
+        }
     }
 
     /// The discard under --json: one warning, of the stage's first command;

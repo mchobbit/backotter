@@ -1,7 +1,9 @@
 # CarpetBeater's unattended part, twice a month: refresh, the code tests,
 # BkoTest2All, BackShot1, BackShot2Alpine (the suite is the user's; auto-memory
 # "CarpetBeater", docs/design/batch.md §3.3).  Step 1 (the refresh) and the
-# ThinkPad block (step 5) stay manual: decisions 8 and 9.
+# ThinkPad block (step 5) stay manual: decisions 8 and 9.  So does the Rust lint
+# (docs/design/rust-audit.md D8): --compare exits 1 on any new warning, and a
+# style warning is to inform, not to fail a run.
 # No `set round`: t2 entries take the round at the fork heads (the backotter HEADs
 # of ~/git/restic, rustic_core, rustic), built as t2r-... when none exists yet
 # (testvm/test2/README.md).
@@ -11,6 +13,7 @@ set retry 1
 
 manual  step 1: vm-update round (t2 GuestTest2 update, lid open), then rebuild the rescue images
 t2      GateTest2All            why="step 2: code tests, the fork suites"
+manual  step 2, the Rust lint: testvm/audit/rust-lint.sh --compare OLDRUN; it informs, and never fails the run.  Its baseline (testvm/audit/rust/baseline.txt, 2026-11-20) is old: make a new one first with rust-lint.sh --baseline, commit it, and keep that run's folder (BKO_AUDIT_LOCAL/rust/RUN, by default under TMPDIR) as the next OLDRUN
 t2      SweepTest2              why="step 3: BkoTest2All, part 1"
 t2      ImgTest2All release     why="step 3: BkoTest2All, part 2"
 bs2     BackShot2Alpine 200     why="step 4"

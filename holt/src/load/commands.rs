@@ -8351,6 +8351,53 @@ fn ext_errors(c: &Value) -> Option<String> {
     s(c, "errors_behavior").filter(|e| matches!(e.as_str(), "continue" | "remount-ro" | "panic"))
 }
 
+/// The blocks load has mke2fs make the ext content C's `orphan_file` of (-E
+/// `orphan_file_size=`), where mke2fs's own size may be one the kernel here
+/// refuses to mount (`orphan_file_too_big`: mke2fs 1.47.4 with blocks of 1024
+/// or 2048 bytes): the source's own, or where the dump hasn't it, or it is
+/// more than every kernel mounts, the most that every one does.  None
+/// anywhere else, and that command is as it always was.  Every mke2fs that
+/// has the feature has the option (e2fsprogs 1.47.0 brought both).
+pub(crate) fn ext_orphan_blocks(c: &Value) -> Option<u64> {
+    use crate::probe::ext::{ORPHAN_BLOCKS_MOST, ORPHAN_BYTES_MOST, orphan_file_too_big};
+    let has = c
+        .get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("orphan_file")));
+    let bs = num(c, "block_size").filter(|&b| b > 0)?;
+    // No size: kernelfs.rs's trial image, of fewer blocks than any limit.
+    let n = num(c, "blocks").unwrap_or(0);
+    if !has || !orphan_file_too_big(n, bs, ext_cluster_ratio(c)) {
+        return None;
+    }
+    let most = ORPHAN_BLOCKS_MOST.min(ORPHAN_BYTES_MOST / bs).max(1);
+    let own = num(c, "orphan_file_blocks").filter(|&n| n > 0);
+    Some(own.map_or(most, |n| n.min(most)))
+}
+
+/// The plan's note where `ext_orphan_blocks` isn't the size the source's ext
+/// content C had, or the dump doesn't say what that was.
+fn ext_orphan_note(c: &Value) -> Option<String> {
+    let made = ext_orphan_blocks(c)?;
+    let blocks = |n: u64| {
+        let size = crate::report::human(n.saturating_mul(num(c, "block_size").unwrap_or(0)));
+        format!("{n} blocks ({size})")
+    };
+    let ty = s(c, "type").unwrap_or_default();
+    match num(c, "orphan_file_blocks") {
+        Some(n) if n == made => None,
+        Some(n) => Some(format!(
+            "its {ty}'s orphan file (the feature orphan_file) is {}, more than many kernels mount: it is made {}, the most that every kernel mounts (none of your files are in it)",
+            blocks(n),
+            blocks(made)
+        )),
+        None => Some(format!(
+            "the layout doesn't say how big its {ty}'s orphan file (the feature orphan_file) is: it is made {}, the most that every kernel mounts (none of your files are in it)",
+            blocks(made)
+        )),
+    }
+}
+
 pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     let ty = s(c, "type").unwrap_or("ext4".into());
     let feats: Vec<String> = c
@@ -8425,6 +8472,9 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
     // one of its size.  mke2fs reserves enough for -E resize=BLOCKS.
     if let Some(r) = resize_for(c) {
         ext.push(format!("resize={r}"));
+    }
+    if let Some(n) = ext_orphan_blocks(c) {
+        ext.push(format!("orphan_file_size={n}"));
     }
     if !ext.is_empty() {
         a.extend(["-E".into(), ext.join(",")]);
@@ -9803,6 +9853,9 @@ impl Builder<'_> {
                             Problem::new(ProblemCode::Unsupported, format!("{src}: {p}"))
                                 .with("what", "ext_size"),
                         );
+                    }
+                    if let Some(n) = ext_orphan_note(&c) {
+                        self.notes.push(format!("{src}: {n}"));
                     }
                     out.push(Cmd {
                         argv: mke2fs(&dev, &c),
@@ -14880,7 +14933,9 @@ impl Builder<'_> {
         if store.is_none() {
             // The restore kept every file's SELinux label; what this stage
             // wrote (initramfs images, grub.cfg, the log, bootctl's
-            // /etc/kernel/entry-token) gets the policy's.
+            // /etc/kernel/entry-token) gets the policy's, and so does what
+            // had another in /boot and /etc/kernel.  What was restored there
+            // without a label is left without one (load/nolabel.rs).
             out.push(
                 Cmd::new(&[
                     "chroot",
@@ -14891,6 +14946,7 @@ impl Builder<'_> {
                 ])
                 .why("SELinux labels for the files the boot stage wrote"),
             );
+            self.no_label_around(&t, &["/boot", "/etc/kernel"], kept_at, &mut out);
             out.extend(self.mount_point_labels());
         }
         for d in ["run", "sys", "proc", "dev"] {

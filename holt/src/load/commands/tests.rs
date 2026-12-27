@@ -2044,7 +2044,7 @@ fn reformat_refuses_either_fit() {
     assert!(!b.problems.iter().any(|p| p.contains("don't go together")), "{:?}", b.problems);
 }
 
-fn built_from(json: &str, extra: &[&str]) -> Built {
+pub(crate) fn built_from(json: &str, extra: &[&str]) -> Built {
     let l = Layout::from_json(crate::json::parse(json).unwrap()).unwrap();
     let mut a = vec!["l.json".to_string()];
     a.extend(extra.iter().map(ToString::to_string));
@@ -21125,6 +21125,97 @@ fn mke2fs_keeps_uninit_bg_and_the_errors_behaviour() {
         ));
         assert_eq!(plain, "mke2fs -F -q -t ext4 -O none,has_journal /dev/x");
     }
+}
+
+/// An ext4 with orphan_file, of BS-byte blocks, N of them, and MORE fields.
+fn orphan_ext4(bs: u64, n: u64, more: &str) -> Value {
+    crate::json::parse(&format!(
+        r#"{{"type": "ext4", "block_size": {bs}, "blocks": {n}, "blocks_per_group": {}, "hash_seed": "0b0e2c6e-1111-4222-8333-444455557777", "features": ["has_journal", "orphan_file", "extent"{}]{more}}}"#,
+        bs * 8,
+        if more.contains("cluster_size") { r#", "bigalloc""# } else { "" },
+    ))
+    .unwrap()
+}
+
+/// mke2fs 1.47.4 makes an orphan file that Linux 6.19 to 7.3 refuses to
+/// mount ("orphan file too big") where the blocks are of 1024 or 2048 bytes
+/// and there are between 2^19 and 2^21 of them: load gives it the size
+/// there, and nowhere else, where its words are as before.
+#[test]
+fn mke2fs_is_given_the_orphan_files_size_only_where_its_own_is_too_big() {
+    for (bs, n, more, want) in [
+        // Both sides of each boundary.
+        (1024, 525_311, "", None),
+        (1024, 525_312, "", Some(512)),
+        (1024, 2_097_151, "", Some(512)),
+        (1024, 2_097_152, "", None),
+        (2048, 1_050_623, "", None),
+        (2048, 1_050_624, "", Some(512)),
+        (2048, 2_097_151, "", Some(512)),
+        (2048, 2_097_152, "", None),
+        (4096, 131_072, "", None),
+        (4096, 2_097_151, "", None),
+        (4096, 26_214_400, "", None),
+        (65536, 2_097_151, "", None),
+        (65536, 1 << 24, "", None),
+        // The source's own, where the dump has it, up to what mounts.
+        (1024, 999_424, r#", "orphan_file_blocks": 244"#, Some(244)),
+        (1024, 999_424, r#", "orphan_file_blocks": 512"#, Some(512)),
+        (1024, 999_424, r#", "orphan_file_blocks": 513"#, Some(512)),
+        (1024, 999_424, r#", "orphan_file_blocks": 0"#, Some(512)),
+        // --fit moved it out of the range.
+        (1024, 400_000, r#", "orphan_file_blocks": 244"#, None),
+        // bigalloc: rounded up to a cluster; 8 MiB at most.
+        (1024, 524_288, r#", "cluster_size": 16384"#, None),
+        (1024, 525_312, r#", "cluster_size": 16384"#, Some(512)),
+        (4096, 1_024_000, r#", "cluster_size": 2097152"#, None),
+        (4096, 1_024_000, r#", "cluster_size": 4194304"#, Some(512)),
+        (65536, 1_024_000, r#", "cluster_size": 67108864"#, Some(128)),
+    ] {
+        let c = orphan_ext4(bs, n, more);
+        let what = format!("{bs} {n} {more}");
+        assert_eq!(ext_orphan_blocks(&c), want, "{what}");
+        let a = mke2fs("/dev/x", &c);
+        let e = &a[a.iter().position(|x| x == "-E").unwrap() + 1];
+        let seed = "hash_seed=0b0e2c6e-1111-4222-8333-444455557777";
+        let words = want.map_or(seed.to_string(), |w| format!("{seed},orphan_file_size={w}"));
+        assert_eq!(*e, words, "{what}");
+        assert!(a.iter().any(|x| x.contains(",orphan_file,")), "{what}: {a:?}");
+    }
+    // An mke2fs too old for the feature isn't asked for either.
+    let c = crate::json::parse(
+        r#"{"type": "ext4", "block_size": 1024, "blocks": 999424, "features": ["has_journal", "extent"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        mke2fs("/dev/x", &c).join(" "),
+        "mke2fs -F -q -t ext4 -O none,has_journal,extent -b 1024 /dev/x 999424k"
+    );
+}
+
+/// The plan says so where the orphan file isn't the source's size, or the
+/// layout doesn't give that; else it says nothing.
+#[test]
+fn a_note_says_when_the_orphan_file_isnt_the_sources_size() {
+    let notes = |more: &str| -> Vec<String> {
+        let c = orphan_ext4(1024, 999_424, more).compact();
+        let json = sample::bios_mbr();
+        let at = json.find(r#""content": {"type": "ext4""#).unwrap() + r#""content": "#.len();
+        let end = at + json[at..].find('}').unwrap() + 1;
+        let b = built_from(&format!("{}{c}{}", &json[..at], &json[end..]), &[]);
+        let fmt = text(b.stage(Stage::Format));
+        assert_eq!(fmt.matches("orphan_file_size=").count(), 1, "{fmt}");
+        b.notes.into_iter().filter(|n| n.contains("orphan file")).collect()
+    };
+    assert_eq!(notes(r#", "orphan_file_blocks": 244"#), Vec::<String>::new());
+    assert_eq!(
+        notes(r#", "orphan_file_blocks": 976"#),
+        ["vda1: its ext4's orphan file (the feature orphan_file) is 976 blocks (976 KiB), more than many kernels mount: it is made 512 blocks (512 KiB), the most that every kernel mounts (none of your files are in it)"]
+    );
+    assert_eq!(
+        notes(""),
+        ["vda1: the layout doesn't say how big its ext4's orphan file (the feature orphan_file) is: it is made 512 blocks (512 KiB), the most that every kernel mounts (none of your files are in it)"]
+    );
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's

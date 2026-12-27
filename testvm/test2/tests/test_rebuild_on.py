@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -655,6 +656,29 @@ class Build(Farm):
         r = self.build("--tag", "t3")
         self.assertEqual(r.returncode, 1)
         self.assertIn("tag t3 has run in", r.stderr)
+
+    def test_a_job_that_died(self):
+        """Killed before its exit file: wait says so.  While a child of it still runs, or with
+        no lock file (a job of before), it waits on."""
+        wr(os.path.join(self.bin, "cmp-run"), """#!/usr/bin/env bash
+echo "the build's last words"
+sleep 30 & echo $! >"$HOME/child"
+kill -KILL $PPID
+wait
+""", 0o755)
+        r = self.build("--tag", "t5", "--no-wait")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        waiter = [MAC, "wait", "t5", "--host", "cage", "--dir", "rb"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run(waiter, env=self.env, capture_output=True, timeout=2)
+        os.kill(int(rd(self.p("cage", "home", "child"))), signal.SIGTERM)
+        r = subprocess.run(waiter, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("the build's last words", r.stdout)
+        self.assertIn("t5's job is gone and left no exit code: see rb/rebuild-on/t5.log", r.stderr)
+        os.unlink(self.p("cage", "home", "rb", "rebuild-on", "t5.lock"))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            subprocess.run(waiter, env=self.env, capture_output=True, timeout=2)
 
     def test_refused_while_a_rebuild_runs_from_dir(self):
         d = self.p("cage", "home", "rb")

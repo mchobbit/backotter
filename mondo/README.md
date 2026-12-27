@@ -108,7 +108,8 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
   an afio backup made without Mondo's `-z` all xattrs, ACLs, capabilities and
   SELinux labels.  star's sets have their own.
 - gzip is built in.  Backups packed otherwise, and all star ones, need
-  `bzip2`, `xz` or `lzop`.
+  `bzip2`, `xz` or `lzop`.  BackOtter's Linux rescue image has all three, and
+  bko-mondo itself.
 - Mondo keeps no checksum for files stored uncompressed (most under 3 KB), nor
   for names, owners, modes and times.  Damage there can't be seen, so `check`
   can't find it; a note in each run says how many files that is.
@@ -122,7 +123,8 @@ system had.  An unattended restore goes on only after `--check` ended with 0.
 
 ## Building and testing
 
-No dependencies: `cargo build --release --offline`.
+No dependencies: `cargo build --release --offline`.  For the rescue image:
+`HOLT_CRATE=mondo testvm/holttest1d/build-holt.sh linux` (a static program).
 
 `cargo test` makes its own root and mounts with `unshare`, and says so where
 it can't.  `BKO_MONDO_AFIO` and `BKO_MONDO_STAR` name afio and star for the

@@ -554,7 +554,8 @@ the restore.  Fixed:
   the restore as left out under `HT_REFORMAT`.
 - **bs1-manifest** allows a file under `/boot` whose extended attributes differ
   in its SELinux label only: the boot stage's `setfiles` (judge.py's
-  BOOT_STAGE already did).  Tumbleweed's one failing bs1-verify check.
+  BOOT_STAGE already did).  Tumbleweed's one failing bs1-verify check.  Since
+  2026-12-27 not one that had no label (`bko-holt no-label`).
 - **bs1-qemu.py**: a source that booted through the firmware's own entry for
   the disk (BootCurrent with no `HD()` node: Manjaro, with no NVRAM of its
   own) has nothing for load to recreate, and its restored boot now gets the

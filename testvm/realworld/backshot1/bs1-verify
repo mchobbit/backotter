@@ -167,7 +167,10 @@
 # The layout comparison (README.md, "After the first boot: the layout
 # comparison"): the restored system's dump against the source's.  note: what
 # it finds is printed and kept, and stops nothing, nor does it if it can't be
-# made; it has never run on a real machine.  check: either one is a FAIL.
+# made.  check: either one is a FAIL.  Its runs on real machines so far are in
+# the README.
+# DECISION(bs1-strict-layout): note until one clean btrfs run and one clean
+# ZFS or FreeBSD run, then check.  Alternative: check now.  User, 2026-12-27.
 LAYOUT=note
 
 FREEBSD=

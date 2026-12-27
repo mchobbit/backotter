@@ -50,7 +50,7 @@ import time
 
 SCOPE = ("testvm", "stick", "holt")
 EXCLUDE_NAMES = ("__pycache__", ".DS_Store")
-EXCLUDE_PREFIXES = ("holt/target/",)
+EXCLUDE_PREFIXES = ("holt/target/", "testvm/og2/targets/target/")   # t2lib/__init__.py's
 DEFAULT_ROOT = "~/backotter-work/t2/copy"
 LOCK_WAIT = 120
 ID_RE = re.compile(r"[0-9a-f]{7}(\.d[0-9a-f]{8})?\Z")   # copy_id()'s form

@@ -68,6 +68,7 @@ holt/src/load/layout.rs	read_only_by_property	layout	an older dump's btrfs subvo
 holt/src/load/luks1digest.rs	read_key	waiver	reads a key file of at most 1024 bytes; no parsing
 holt/src/load/mod.rs	parse	waiver	a --stage name from the command line
 holt/src/load/mod.rs	parse_args	waiver	load's command line
+holt/src/load/nolabel.rs	parse_list	waiver	bko-holt's own list: `no-label keep` writes it (mode 0600, in RUN_DIR, root's alone), `keep` and `back` read it; not outside input; nolabel's own tests a_run_again_goes_by_the_first_ones_list and no_list_or_a_cut_one_is_a_warning cover cut lists
 holt/src/load/rawlist.rs	parse	text	the archiver's ls output (text arm load::rawlist*, overlay shim)
 holt/src/load/rewrite.rs	decode	text	a restored file's bytes as text and back (text arm load::rawlist*, overlay shim)
 holt/src/load/rewrite.rs	read_confined	waiver	reads a restored file inside the target during a writing run; no parsing here

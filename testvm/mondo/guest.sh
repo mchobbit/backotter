@@ -27,7 +27,7 @@ awkward() {
     rm zz/try zz/said
     echo plain > a/plain; touch -d '2020-02-02 02:02:02.123456789 UTC' a/plain
     # Links: in one directory, in two, and far enough away for another set.
-    echo hard > a/hard1; ln a/hard1 a/hard2; ln a/hard1 zz/hard3; ln a/hard1 /var/lib/awkward/hard4
+    echo hard > a/hard1; ln a/hard1 a/hard2; ln a/hard1 zz/hard3; ln a/hard1 /var/lib/awkward/hard4 || echo "/var/lib is another file system"
     ln -s ../a/plain zz/link; ln -s /nonexistent zz/dangling; ln -s /srv/awkward/a zz/absolute
     touch -h -d '2019-01-01 UTC' zz/link
     # Attributes, with a value of odd bytes, and a capability (cap_net_raw+ep).

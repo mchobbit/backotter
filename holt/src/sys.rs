@@ -91,6 +91,14 @@ pub trait Runner {
         self.run(prog, args).map(|o| (o, 0))
     }
 
+    /// The command's standard output and its standard error, apart, when it
+    /// exits 0: for a tool whose answer goes to standard error (FreeBSD's
+    /// `tunefs -p`).  Every other way to run a command throws standard error
+    /// away.  A runner that doesn't keep it says there was none.
+    fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
+        self.run(prog, args).map(|o| (o, String::new()))
+    }
+
     /// `run` for a query a slow disk can hold up and whose answer the
     /// restore needs (rpm's package list, a btrfs's subvolume list): `SLOW`
     /// times the time limit, and why there is no answer, in words that
@@ -267,6 +275,18 @@ impl Runner for RealRunner {
         st.code().map(|c| (out, c))
     }
 
+    fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        let (out, err, st) = self.exec_streams(&exe, args, &[], true)?;
+        st.success().then_some((out, err))
+    }
+
     fn run_slow(&self, prog: &str, args: &[&str]) -> Result<String, String> {
         if !self.installed(prog) {
             return Err("isn't installed".into());
@@ -351,16 +371,26 @@ impl RealRunner {
     /// Standard output, and its exit status (None: it couldn't run, or ran
     /// out of time).  ENV's variables are set after PATH and `LC_ALL`.
     fn exec_full(&self, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<(String, std::process::ExitStatus)> {
-        // Read stdout on a thread so a chatty command can't block on a full
-        // pipe while we wait for it, capped so a runaway tool cannot OOM:
-        // a byte past the cap, so output cut short is known as such.
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = Aside::new(move |stdout: std::process::ChildStdout| {
-            let mut buf = Vec::new();
-            let _ = stdout.take(MAX_STDOUT + 1).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        })
-        .ok()?;
+        self.exec_streams(exe, args, env, false)
+            .map(|(out, _, st)| (out, st))
+    }
+
+    /// `exec_full`, with its standard error between the two when `KEEP_ERR`
+    /// (else that goes to /dev/null, and is empty here).  Each stream has a
+    /// thread and the cap of its own.
+    fn exec_streams(
+        &self,
+        exe: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        keep_err: bool,
+    ) -> Option<(String, String, std::process::ExitStatus)> {
+        let (reader, rx) = read_aside().ok()?;
+        let errs = if keep_err {
+            Some(read_aside().ok()?)
+        } else {
+            None
+        };
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
@@ -368,10 +398,18 @@ impl RealRunner {
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if keep_err {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .ok()?;
         reader.with(child.stdout.take());
+        let err_rx = errs.map(|(reader, rx)| {
+            reader.with(child.stderr.take());
+            rx
+        });
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -398,16 +436,37 @@ impl RealRunner {
         // Its output ends when the pipe closes: a process it left in the
         // background with the pipe open (or one stuck as above) gets what's
         // left of the time limit, then the command counts as timed out.
-        let out = rx
-            .recv_timeout(self.timeout.saturating_sub(start.elapsed()).max(KILL_GRACE))
-            .ok()?;
-        // More than the cap: the command fails, rather than give a listing
-        // cut short as if it were whole.
-        if out.len() as u64 > MAX_STDOUT {
-            return None;
-        }
-        Some((String::from_utf8_lossy(&out).into_owned(), st))
+        let text = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+            let out = rx
+                .recv_timeout(self.timeout.saturating_sub(start.elapsed()).max(KILL_GRACE))
+                .ok()?;
+            // More than the cap: the command fails, rather than give a
+            // listing cut short as if it were whole.
+            (out.len() as u64 <= MAX_STDOUT).then(|| String::from_utf8_lossy(&out).into_owned())
+        };
+        let out = text(rx)?;
+        let err = match err_rx {
+            Some(rx) => text(rx)?,
+            None => String::new(),
+        };
+        Some((out, err, st))
     }
+}
+
+/// A thread that reads a command's stream, so a chatty command can't block
+/// on a full pipe while we wait for it, and what it read, once the stream
+/// ends.  Capped so a runaway tool cannot OOM: a byte past the cap, so
+/// output cut short is known as such.
+#[allow(clippy::type_complexity)]
+fn read_aside<P: Read + Send + 'static>()
+-> std::io::Result<(Aside<P, ()>, std::sync::mpsc::Receiver<Vec<u8>>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = Aside::new(move |pipe: P| {
+        let mut buf = Vec::new();
+        let _ = pipe.take(MAX_STDOUT + 1).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    })?;
+    Ok((reader, rx))
 }
 
 /// A thread for one end of a command's pipe, started before the command:
@@ -436,8 +495,8 @@ impl<P: Send + 'static, R: Send + 'static> Aside<P, R> {
     }
 }
 
-/// The most standard output `RealRunner` takes from a command: one that
-/// prints more fails.
+/// The most standard output `RealRunner` takes from a command, and the most
+/// standard error where that is kept (`run_both`): one that prints more fails.
 const MAX_STDOUT: u64 = 64 << 20;
 
 /// The largest file `Sys::read_bytes` (and `read`) reads whole.
@@ -665,6 +724,8 @@ pub const ZFS_NAMES: &str =
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
+    /// What a command says on standard error (`with_stderr`).
+    pub errs: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
     pub missing: Vec<String>,
     pub envs: std::rc::Rc<RefCell<Vec<(String, Vec<(String, String)>)>>>,
@@ -702,6 +763,13 @@ impl FakeRunner {
     pub fn with(mut self, cmd: &str, out: &str) -> Self {
         self.answers.insert(cmd.to_string(), out.to_string());
         self
+    }
+
+    /// CMD exits 0 with nothing on standard output and ERR on standard
+    /// error, which only `run_both` sees: `run` says "", as `RealRunner`'s.
+    pub fn with_stderr(mut self, cmd: &str, err: &str) -> Self {
+        self.errs.insert(cmd.to_string(), err.to_string());
+        self.with(cmd, "")
     }
 
     /// The datasets' own properties: OWN, what `zfs get -H -s
@@ -775,6 +843,11 @@ impl Runner for FakeRunner {
             Some(o) => Some((o, 0)),
             None => self.exits.get(&key).map(|&c| (String::new(), c)),
         }
+    }
+
+    fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
+        let err = self.errs.get(&fake_key(prog, args)).cloned();
+        self.run(prog, args).map(|o| (o, err.unwrap_or_default()))
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -1609,6 +1682,12 @@ impl Sys {
     /// `Runner::run_code`.
     pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
         self.runner.run_code(prog, args)
+    }
+
+    /// Runs a system tool that answers on standard error; see
+    /// `Runner::run_both`.
+    pub fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
+        self.runner.run_both(prog, args)
     }
 
     /// Runs a system tool with a longer time limit, and says why it gave no
@@ -3833,6 +3912,47 @@ mod tests {
         let over = (MAX_STDOUT + 100).to_string();
         assert_eq!(r.run("head", &["-c", &over, "/dev/zero"]), None);
         assert_eq!(r.run_any("head", &["-c", &over, "/dev/zero"]), None);
+    }
+
+    /// `run_both` gives standard error too, apart from standard output, with
+    /// `run`'s limits; `run` and `run_code` still throw it away.
+    #[test]
+    fn real_runner_keeps_stderr_only_where_asked() {
+        let r = RealRunner {
+            timeout: Duration::from_secs(20),
+        };
+        let both = |script: &str| r.run_both("sh", &["-c", script]);
+        let said = |out: &str, err: &str| Some((out.to_string(), err.to_string()));
+        assert_eq!(both("echo e >&2"), said("", "e\n"));
+        assert_eq!(both("echo o; echo e >&2"), said("o\n", "e\n"));
+        assert_eq!(both("echo o"), said("o\n", ""));
+        let script = ["-c", "echo o; echo e >&2"];
+        assert_eq!(r.run("sh", &script).as_deref(), Some("o\n"));
+        assert_eq!(r.run_code("sh", &script), Some(("o\n".into(), 0)));
+        // Exit 0 is needed, and the program in a system directory.
+        assert_eq!(both("echo e >&2; exit 1"), None);
+        assert_eq!(r.run_both("/bin/sh", &["-c", "echo e >&2"]), None);
+        assert_eq!(r.run_both("bko-no-such-program", &[]), None);
+        // More than a pipe holds on both, whichever comes first: no deadlock.
+        let (big, small) = ("head -c 1000000 /dev/zero", 1_000_000);
+        for script in [
+            format!("{big} >&2; {big}"),
+            format!("{big}; {big} >&2"),
+        ] {
+            let (o, e) = both(&script).unwrap();
+            assert_eq!((o.len(), e.len()), (small, small), "{script}");
+        }
+        // Past the cap on standard error: fails, as on standard output.
+        let over = MAX_STDOUT + 100;
+        assert_eq!(both(&format!("head -c {over} /dev/zero >&2")), None);
+        // Time out, and a process left holding standard error alone open.
+        let quick = RealRunner {
+            timeout: Duration::from_millis(200),
+        };
+        let t = Instant::now();
+        assert_eq!(quick.run_both("sh", &["-c", "echo e >&2; exec sleep 9"]), None);
+        assert_eq!(quick.run_both("sh", &["-c", "sleep 9 >/dev/null & echo e >&2"]), None);
+        assert!(t.elapsed() < Duration::from_secs(7), "{:?}", t.elapsed());
     }
 
     /// A file over `READ_MAX` isn't read, and the dump says so; `same_bytes`

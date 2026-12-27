@@ -16,6 +16,9 @@ FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults tha
 one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
 check.sh reads the faults from the guest's log.
 FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own.
+Killed: chimera, chimera-zfs, cachyos, omarchy, nixos2605 and guix15 when the program that compares is
+killed without a word (exit 137): not "no difference".
+RootPoolNames: ubuntu24 and ubuntu26-zfs, whose root pool may refuse the name that isn't UTF-8.
 Sockets: the guests that look for a socket node in the snapshots' listings with a grep of their own,
 which none could find (found by the script audit, 2026-12-23): the listings quote a node's type.
 Roundtrip: the illumos and FreeBSD guests, whose check.sh gives each section that roundtrip.sh says
@@ -63,7 +66,9 @@ RESTORED = {".": entry("dir"), "sub": entry("dir"), "sub/lost": file("aa"), "zer
 SOURCE = dict(RESTORED, socket=entry("socket"))         # inner.sh's fixture has one, which no tool backs up
 RECORDS = {"restored": RESTORED, "source": SOURCE, "lost": {k: v for k, v in RESTORED.items() if k != "sub/lost"},
            "atime": dict(SOURCE, link=entry("symlink", target="zeros", atime=2)),
-           "over": dict(RESTORED, **{"hidden-dir/new": file("cc")})}
+           "over": dict(RESTORED, **{"hidden-dir/new": file("cc")}),
+           "over-immutable": dict(RESTORED, **{"immutable-dir/new": file("cc")}),
+           "over-lost": dict({k: v for k, v in RESTORED.items() if k != "sub/lost"}, **{"immutable-dir/new": file("cc")})}
 
 # python3 as the scripts call it.  FAULTS, one a line: "record OUT N FAULT" or "compare AFTER N FAULT"
 # (the Nth call for that file, * for each): dies (a traceback, exit 1), killed, or one of RECORDS.
@@ -634,6 +639,199 @@ mkdir -p "$P"; python3 $C/fsmeta.py record $P $W/src-vfat.json
     def test_a_comparison_of_a_restore_over_it_killed(self):
         got = self.run_loop(faults=["compare ov-vfat-UU.json 1 killed"])
         self.assertEqual(self.fails(got), ["restore-over-existing-vfat-UU"], got)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class Killed(unittest.TestCase):
+    """Each guest's own restores and comparisons, with stand-ins for the tools, the file systems and
+    the recorders.  FAULTS, one a line: "FILE FAULT", for the restore whose record is FILE."""
+
+    def bash(self, d, script, faults):
+        r = subprocess.run([BASH, "-c", script], cwd=d, env=dict(os.environ, W=str(d / "w"), L=str(d / "l"), M=str(d / "m"), FAULTS="\n".join(faults)),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        self.assertIn("section done", r.stdout, r.stderr[-2000:])
+        return r.stdout
+
+    def verdict(self, guest, lines):
+        fails = sorted({n for st, n, _ in lines if st == "FAIL"})
+        return RS.judge(lines, int(bool(fails)), limits_classed=LIMITS[guest])[0], fails
+
+    # --- chimera and chimera-zfs: fsmeta.py -------------------------------------------------------
+
+    def restores_over(self, guest, *faults):
+        """(verdict, the needs that FAIL) of inner.sh's restores over the restored trees."""
+        t = text(guest, "inner.sh")
+        a = t.index("            restore $r $W/repo-$fs-$b /mnt/$D >$W/ov-$fs-$d.log 2>&1; rc=$?\n")
+        b = re.compile(r"^            (?:# [^\n]*\n            )?else fail [^\n]*; fi\n", re.M).search(t, a).end()
+        script = ("set -u\n" + PYTHON3 + "".join(shtools.bash_function(t, n) for n in ("pass", "fail", "oneline", "msgs"))
+                  + "restore() { :; }; sync() { :; }; C=$ST fs=ext4 P= b=R r=tool ch=ok\n"
+                  + 'mkdir -p "$W" "$M/D"; python3 $C/fsmeta.py record "$M/D" $W/src-ext4.json\nfor d in RR UU; do\n    D=D\n'
+                  + t[a:b].replace("/mnt/", "$M/") + 'done\necho "section done"\n')
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            made = [f"record ov-ext4-{x}.json 1 over-immutable" for x in ("RR", "UU")]       # the file made since, which a restore leaves
+            env = f"export ST='{d}/st' PY='{sys.executable}' FSMETA='{TESTVM}/compare/fsmeta.py'\n"
+            lines = RS.parse_lines(self.bash(d, env + script, [*made, *faults]))
+        self.assertEqual(len(lines), 2, lines)
+        return self.verdict(guest, lines)
+
+    def test_chimera(self):
+        for g in ("chimera", "chimera-zfs"):
+            for faults, want in (((), ("PASS", [])),
+                                 (("record ov-ext4-RR.json 1 restored",), ("PASS", [])),          # not a difference at all
+                                 (("record ov-ext4-UU.json 1 over-lost",), ("FAIL", ["restore-over-immutable-ext4-UU"])),
+                                 (("compare ov-ext4-UU.json 1 killed",), ("FAIL", ["restore-over-immutable-ext4-UU"]))):
+                with self.subTest(g, faults=faults):
+                    self.assertEqual(self.restores_over(g, *faults), want)
+
+    # --- cachyos and omarchy: cmp.pl ---------------------------------------------------------------
+
+    PERL = r"""
+perl() {  # /root/dump.pl TREE, or /root/cmp.pl A B with the script's own cmp.pl
+    local f w what=""
+    if [[ $1 == */dump.pl ]]; then printf '%s' "$SOURCE"; return; fi
+    while read -r f w; do [[ $f != "${3##*/}" ]] || what=$w; done <<<"$FAULTS"
+    case $what in
+        killed) return 137 ;;
+        lost) sed '$d' "$3" >"$3.lost"; command perl "$W/cmp.pl" "$2" "$3.lost" ;;
+        *) command perl "$W/cmp.pl" "$2" "$3" ;;
+    esac
+}
+mkvol() { mkdir -p "$M/$1-$2$M/$1-src/fx"/{flag-immutable-dir,flag-append-dir}; }; restore_() { :; }; rt_is_rustic() { :; }
+stat() { echo "750 1234 5678 0"; }; chattr() { :; }; setfattr() { :; }; wc() { command wc "$@" | tr -d ' '; }     # (BSD's pads)
+RESTIC=restic-bko RUSTIC=rustic-bko fs=ext4 SRC=$M/ext4-src; for x in rr uu ru ur over-rr over-uu; do : >$L/ext4-restore-$x.log; done
+printf '%s' "$SOURCE" >$L/ext4-src.dump
+"""
+    # dump.pl's columns: the backed-up directory, and a path that one need (ownership_modes) goes by.
+    DUMP = "".join("\t".join([p, *v, *["-"] * (17 - len(v))]) + "\n" for p, v in ((".", ["d", "755"]), ("mode-setuid", ["l", "4755"])))
+
+    def own_dumps(self, guest, *faults):
+        """(verdict, the needs that FAIL) of the four directions and the restores over two of them."""
+        check = text(guest, "check.sh")
+        a = check.index("    # Four directions into fresh file systems.\n")
+        script = ("set -u\n" + 'mkdir -p "$W" "$L" "$M"\n' + f"SOURCE='{self.DUMP}'\n" + self.PERL + shtools.bash_function(check, "r")
+                  + check[check.index("need_of() {"):check.index("\nrestore_() {")] + "\n" + shtools.bash_function(check, "sparse_check")
+                  + check[a:check.index("    # Birth times", a)] + 'r "done PASS inner.sh"\necho "section done"\n')
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            (d / "w").mkdir()
+            (d / "w/cmp.pl").write_text(re.search(r"<<'BKO_EOF_cmp'\n(.*?)^BKO_EOF_cmp$", check, re.M | re.S)[1])
+            (d / "logs").mkdir()
+            (d / "logs/inner.log").write_text(self.bash(d, script, faults))
+            summary = re.findall(r"<<'PY'\n(.*?)\nPY\n", check, re.S)[-1]
+            s = subprocess.run([sys.executable, "-S", "-c", summary, str(d / "logs"), "."], stdout=subprocess.PIPE, universal_newlines=True, timeout=600)
+        verdict, fails = self.verdict(guest, RS.parse_lines(s.stdout))
+        self.assertEqual(s.returncode, int(bool(fails)), s.stdout)
+        return verdict, fails
+
+    @unittest.skipUnless(shutil.which("perl"), "no perl here")
+    def test_cachyos_and_omarchy(self):
+        for g in ("cachyos", "omarchy"):
+            for faults, want in (((), ("PASS", [])),
+                                 (("ext4-ru.dump lost",), ("FAIL", ["ownership_modes"])),
+                                 (("ext4-over-rr.dump lost",), ("FAIL", ["restore_over_immutable"])),
+                                 (("ext4-ru.dump killed",), ("HARNESS", ["harness"])),
+                                 (("ext4-over-uu.dump killed",), ("HARNESS", ["harness"]))):
+                with self.subTest(g, faults=faults):
+                    self.assertEqual(self.own_dumps(g, *faults), want)
+
+    # --- nixos2605 and guix15: diff ----------------------------------------------------------------
+
+    MANIFESTS = r"""
+command -v gawk >/dev/null || gawk() { awk "$@"; }
+diff() {
+    local f w what=""
+    while read -r f w; do [[ $f != "${2##*/}" ]] || what=$w; done <<<"$FAULTS"
+    case $what in
+        killed) return 137 ;;
+        "cut short") printf '1c1'; return 137 ;;
+        lost) command diff "$1" <(sed '$d' "$2") ;;
+        *) command diff "$1" "$2" ;;
+    esac
+}
+manifest() { printf '%s\n' 'anc/data/f|mode|644' 'anc/data/gnu/store/x|mode|444' 'anc/data/f|times|1'; }
+storeman() { printf '%s\n' 'gnu/store|count|2' 'gnu/store|group|a b'; }
+mkbch() { mkdir -p "$M/$1$M/src/anc/data"; }; mkscratch() { mkdir -p "$3"; }; restore() { :; }; sync() { :; }; stat() { echo same; }
+RS=restic RU=rustic FS=ext4 PROJID=0 D=$M/src/anc/data T=$M/src/anc/data/tree DIRS="restic-restic rustic-rustic restic-rustic rustic-restic"
+STORES=gnu/store NEEDS="content:contents
+owner:owners"
+mkdir -p "$D"; manifest >$L/src.man; storeman >$L/src.store
+"""
+
+    def manifests(self, guest, *faults):
+        """(verdict, the needs that FAIL) of the source after its backups, the four directions, the
+        restores over two of them and, on Guix, the stores."""
+        t = text(guest, "inner.sh")
+        fns = [n for n in ("res", "need_of", "mdiff", "instore", "notstore") if f"\n{n}() {{" in t]
+        a = t.index(": >$L/all.diff\n")
+        script = ("set -u\n" + 'mkdir -p "$W" "$L" "$M"\n' + self.MANIFESTS
+                  + "".join(re.search(rf"^{n}\(\) {{.*?; }}\n", t, re.M | re.S)[0] for n in fns)     # (to the first line that ends in "; }")
+                  + t[t.index("manifest $M/src >$L/src-after.man\n"):t.index("# --- same repository format")]
+                  + t[a:t.index("# --- sockets ---", a)] + 'echo "section done"\n')
+        with tempfile.TemporaryDirectory() as d:
+            lines = RS.parse_lines(self.bash(Path(os.path.realpath(d)), script, faults))
+        return self.verdict(guest, lines)
+
+    def test_nixos_and_guix(self):
+        source = "Backups leave the source alone"
+        over = "Restore over existing immutable/append-only files (rustic)"
+        store = "Store mtime 1, 0444/0555 modes, 0555 directories, contents (store-like tree and the real /gnu/store copy)"
+        for g in ("nixos2605", "guix15"):
+            for faults, want in (((), ("PASS", [])),
+                                 (("restic-rustic.man lost",), ("FAIL", ["contents"])),
+                                 (("restic-rustic.man killed",), ("FAIL", ["contents"])),
+                                 (("restic-rustic.man cut short",), ("FAIL", ["contents"])),
+                                 (("rustic-rustic.over.man killed",), ("FAIL", [over])),
+                                 (("src-after.man killed",), ("FAIL", [source]))):
+                with self.subTest(g, faults=faults):
+                    self.assertEqual(self.manifests(g, *faults), want)
+        # The stores' own facts: restic-bko's directions may lose hard links (a classed LIMIT), but not go unread.
+        for faults, want in ((("restic-rustic.store lost",), ("PASS", [])), (("restic-rustic.store killed",), ("FAIL", [store]))):
+            with self.subTest(faults=faults):
+                self.assertEqual(self.manifests("guix15", *faults), want)
+
+
+class RootPoolNames(unittest.TestCase):
+    BOTH, REST = "real-examples non-UTF-8 names, empty and deep dirs", "real-examples empty and deep dirs"
+    LIMIT = "real-examples non-UTF-8 names on the root pool"
+
+    def judge(self, guest, refused, missing=()):
+        """{need: status} and rows_stic's verdict of check.sh's own program on real.sh's log and
+        comparisons, which name the paths MISSING."""
+        check = text(guest, "check.sh")
+        py = re.search(r'^python3 - "\$LOGS/real\.log" [^\n]*<<\'EOF\'\n(.*?)^EOF\n', check, re.M | re.S)[1]
+        dirs = ("restic-restic", "rustic-rustic", "restic-rustic", "rustic-restic")
+        log = [f"NEED-RESULT {k} 0" for k in ("backup-restic", "backup-rustic", "backup-restic-socketmsgs", "backup-rustic-socketmsgs", "nodes",
+                                              *(f"{p}-{d}" for d in dirs for p in ("restore", "over", "socket-restored")))]
+        if refused:         # as real.sh says it
+            log.append(re.search(r'\|\| echo "(NEED-RESULT nonutf8 [^"]*)"', text("ubuntu24", "real.sh"))[1])
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("src-after", *dirs, *(f"over-{x}" for x in dirs)):
+                paths = {"missing": {"examples": list(missing)}} if missing and n != "src-after" else {}
+                Path(d, f"diff-{n}.json").write_text(json.dumps({"differences": paths}))
+            Path(d, "real.log").write_text("\n".join(log) + "\n")
+            r = subprocess.run([sys.executable, "-S", "-c", py, str(Path(d, "real.log")), d, ""], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=600)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        lines = RS.parse_lines(r.stdout)
+        fails = any(st == "FAIL" for st, _, _ in lines)
+        return {n: st for st, n, _ in lines}, RS.judge(lines, int(fails), limits_classed=LIMITS[guest])[0]
+
+    def test_a_name_the_pool_refuses(self):
+        for g in ("debian13-zfs", "ubuntu24", "ubuntu26-zfs"):
+            with self.subTest(g):
+                got, verdict = self.judge(g, refused=True)
+                self.assertEqual((got.get(self.LIMIT), got.get(self.REST), self.BOTH in got, verdict), ("LIMIT", "PASS", False, "PASS"), got)
+                got, _ = self.judge(g, refused=True, missing=["anc1/deep/a"])
+                self.assertEqual(got.get(self.REST), "FAIL", got)
+
+    def test_a_name_the_pool_took(self):
+        for g in ("debian13-zfs", "ubuntu24", "ubuntu26-zfs"):
+            with self.subTest(g):
+                got, verdict = self.judge(g, refused=False)
+                self.assertEqual((got.get(self.BOTH), self.LIMIT in got, self.REST in got, verdict), ("PASS", False, False, "PASS"), got)
+                got, verdict = self.judge(g, refused=False, missing=["tree/bad-\udcff\udcfe-name"])
+                self.assertEqual((got.get(self.BOTH), verdict), ("FAIL", "FAIL"), got)
 
 
 @unittest.skipUnless(BASH, "no bash 4.4 here")

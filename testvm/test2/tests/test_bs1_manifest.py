@@ -1828,6 +1828,187 @@ class UdisksMedia(unittest.TestCase):
         self.assertIn("etc/passwd", rows)
 
 
+class ParrotGreeter(unittest.TestCase):
+    """LightDM removes var/lib/lightdm-data/lightdm as it starts and makes it
+    when a greeter session runs, and on g3 Parrot's greeter didn't start at
+    the restored system's 2 boots of 2 (parrot-7.5-20261227-112214), nor at
+    the one second boot tried of a Parrot never restored: that empty
+    directory gone is expected on Parrot; anything else about it is not."""
+
+    PARENT = "var/lib/lightdm-data"
+    DIR = f"{PARENT}/lightdm"
+    ORIGIN = "etc/dpkg/origins/parrot"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/passwd", "root:x:0:0:root:/root:/bin/bash\nlightdm:x:108:113::/var/lib/lightdm:/bin/false\n")
+        put(self.root, "etc/dpkg/origins/debian", "Vendor: Debian\n")
+        put(self.root, self.ORIGIN, "Vendor: Parrot\n")
+        self.make(self.DIR)
+
+    def make(self, rel, mode=0o770):
+        d = self.root / rel
+        d.mkdir(parents=True)
+        os.chmod(d, mode)
+
+    def compare(self, change, owner=("108", "113"), after=("108", "113"), xattrs=lambda p: "-", passwd=True):
+        a = self.t / "a.tsv"
+        b = self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", xattrs):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        # Made by LightDM, as its user's: the tests run as another.
+        for tsv, ids in ((a, owner), (b, after)):
+            out = []
+            for ln in tsv.read_text().splitlines(keepends=True):
+                f = ln.split("\t")
+                if f[0] == self.DIR:
+                    f[2:4] = ids
+                if f[0] == M.PASSWD_USERS and not passwd:
+                    continue
+                out.append("\t".join(f))
+            tsv.write_text("".join(out))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def gone(self):
+        shutil.rmtree(self.root / self.DIR)
+
+    def refused(self, change=None, line=None, **kw):
+        rc, out = self.compare(change or self.gone, **kw)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(line or f"missing: {self.DIR}\n", out)
+        self.assertNotIn("Parrot:", out)
+        return out
+
+    def test_parrot_on_g3(self):
+        rc, out = self.compare(self.gone)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("missing: 1, of which unexpected: 0", out)
+        self.assertIn(f"Parrot: {self.DIR}, empty in the baseline, which LightDM makes anew for each greeter, is gone: expected", out)
+
+    def test_still_there(self):
+        rc, out = self.compare(lambda: None)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Parrot:", out)
+
+    def test_another_system(self):
+        (self.root / self.ORIGIN).unlink()
+        self.refused()
+
+    def test_the_origin_only_in_the_restored_system(self):
+        (self.root / self.ORIGIN).unlink()
+
+        def change():
+            self.gone()
+            put(self.root, self.ORIGIN, "Vendor: Parrot\n")
+        self.refused(change)
+
+    def test_the_parent_gone_too(self):
+        out = self.refused(lambda: shutil.rmtree(self.root / self.PARENT))
+        self.assertIn(f"missing: {self.PARENT}\n", out)
+
+    def test_the_parent_not_a_directory(self):
+        def change():
+            shutil.rmtree(self.root / self.PARENT)
+            put(self.root, self.PARENT)
+        self.refused(change)
+        (self.root / self.PARENT).unlink()
+        self.make(self.DIR)
+
+        def link():
+            shutil.rmtree(self.root / self.PARENT)
+            os.symlink("lightdm", self.root / self.PARENT)
+        self.refused(link)
+
+    def test_another_path(self):
+        for rel in (f"{self.PARENT}/tester", "var/lib/lightdm", f"srv/{self.DIR}"):
+            with self.subTest(rel=rel):
+                self.make(rel)
+                rc, out = self.compare(lambda: shutil.rmtree(self.root / rel))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"missing: {rel}\n", out)
+                self.assertNotIn("Parrot:", out)
+
+    def test_another_path_gone_with_it(self):
+        self.make(f"{self.PARENT}/tester")
+
+        def change():
+            self.gone()
+            shutil.rmtree(self.root / self.PARENT / "tester")
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {self.PARENT}/tester\n", out)
+        self.assertNotIn(f"missing: {self.DIR}\n", out)
+
+    def test_there_with_another_mode_or_owner(self):
+        self.refused(lambda: os.chmod(self.root / self.DIR, 0o755), line=f"changed: {self.DIR} (")
+        os.chmod(self.root / self.DIR, 0o770)
+        self.refused(lambda: None, after=("0", "0"), line=f"changed: {self.DIR} (")
+
+    def test_not_as_lightdm_makes_it_in_the_baseline(self):
+        for mode in (0o750, 0o777, 0o1770, 0o2770):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.root / self.DIR, mode)
+                self.refused()
+                self.make(self.DIR)
+        with self.subTest(owner="root"):
+            self.refused(owner=("0", "113"))
+
+    def test_xattrs_in_the_baseline(self):
+        value = "user.note=" + base64.b64encode(b"x").decode()
+        self.refused(xattrs=lambda p: value if p.endswith(self.DIR) else "-")
+
+    def test_no_lightdm_user_known(self):
+        self.refused(passwd=False)
+        self.make(self.DIR)
+        put(self.root, "etc/passwd", "root:x:0:0:root:/root:/bin/bash\n")
+        self.refused()
+
+    def test_the_uid_is_the_baselines(self):
+        def change():
+            self.gone()
+            p = self.root / "etc/passwd"
+            p.write_text(p.read_text().replace(":108:", ":109:"))
+        rc, out = self.compare(change)
+        self.assertIn("Parrot:", out)
+        self.assertNotIn(f"missing: {self.DIR}\n", out)
+        put(self.root, "etc/passwd", "root:x:0:0:root:/root:/bin/bash\nlightdm:x:108:113::/var/lib/lightdm:/bin/false\n")
+        self.make(self.DIR)
+        self.refused(change, owner=("109", "113"))
+
+    def test_a_file_or_directory_beneath_it_lost(self):
+        put(self.root, f"{self.DIR}/state", "x")
+        out = self.refused()
+        self.assertIn(f"missing: {self.DIR}/state\n", out)
+        self.make(f"{self.DIR}/sub")
+        out = self.refused()
+        self.assertIn(f"missing: {self.DIR}/sub\n", out)
+
+    def test_a_file_beneath_it_lost_alone(self):
+        put(self.root, f"{self.DIR}/state", "x")
+        self.refused((self.root / self.DIR / "state").unlink, line=f"missing: {self.DIR}/state\n")
+
+    def test_held(self):
+        with mock.patch.object(M, "KEPT", [*M.KEPT, "var/lib/lightdm-data/*"]):
+            self.refused()
+
+    def test_rows(self):
+        d = ["0o40770", "108", "113", "0", "1798370405919783322", "-", "-"]
+        parent = ["0o40755", "0", "0", "14", "1798370405919783322", "-", "-"]
+        old, new = {self.ORIGIN: ["0o100644"], self.PARENT: parent, self.DIR: d}, {self.PARENT: parent}
+        ok = lambda row, label="missing": M.parrot_greeter_ok(label, self.DIR, {**old, self.DIR: row}, new, {"lightdm": 108})
+        self.assertTrue(ok(d))
+        self.assertFalse(ok(["0o100770", *d[1:]]))
+        self.assertFalse(ok(d[:6]))     # a manifest with no xattrs: not known
+        self.assertFalse(ok(d, "changed"))
+
+
 class SnapperFilelist(unittest.TestCase):
     """snapper's comparison of a snapshot pair, kept in the later snapshot's
     directory beside its info.xml: written whenever snapper compares the
@@ -2138,6 +2319,104 @@ class SystemdFirstBoot(unittest.TestCase):
         (self.root / M.HWDB_UPDATE_UNIT).unlink()
         (self.root / M.TMPFILES_TMP).unlink()
         self.fails(lambda: None, "changed: etc/udev/hwdb.bin", "xattrs: tmp")
+
+
+class BootLabelGained(unittest.TestCase):
+    """What the baseline had in /boot or /etc/kernel without a SELinux label
+    (Qubes OS's dom0) has none after a restore, also where load's boot stage
+    made it again: one gained is a fault, unless a boot relabelled every file
+    since (/.autorelabel in the baseline, gone after).  A stale label that
+    became the policy's goes on being expected."""
+
+    GRUBENV, KERNEL, MAP, TOKEN = "boot/grub2/grubenv", "boot/vmlinuz-6.12", "boot/System.map-6.12", "etc/kernel/entry-token"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        for rel in (self.GRUBENV, self.KERNEL, self.MAP, self.TOKEN):
+            put(self.root, rel, "x")
+        self.labels = {}
+
+    def label(self, typ, *rels):
+        self.labels.update({rel: f"system_u:object_r:{typ}:s0\x00".encode() for rel in rels})
+
+    def compare(self, change, mark=False):
+        def field(p):
+            x = self.labels.get(os.path.relpath(p, self.root))
+            return "-" if x is None else "security.selinux=" + base64.b64encode(x).decode()
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", field):
+            if mark:
+                put(self.root, M.RELABEL_MARK)
+            M.write(str(self.root), str(a))
+            if mark:
+                (self.root / M.RELABEL_MARK).unlink()
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        out = buf.getvalue()
+        return rc, [ln.split(" (")[0] for ln in out.split("files compared: ")[1].splitlines()[1:]], out
+
+    def fails(self, change, *lines):
+        rc, bad, out = self.compare(change)
+        self.assertEqual((rc, bad), (1, list(lines)), out)
+
+    def passes(self, change, mark=False):
+        rc, bad, out = self.compare(change, mark)
+        self.assertEqual((rc, bad), (0, []), out)
+        return out
+
+    def test_gained(self):
+        for typ, rel in (("boot_t", "boot"), ("boot_t", self.KERNEL), ("boot_t", self.GRUBENV), ("system_map_t", self.MAP), ("unlabeled_t", self.KERNEL),
+                         ("etc_t", "etc/kernel"), ("etc_t", self.TOKEN), ("boot_t", self.TOKEN)):
+            with self.subTest(rel=rel, typ=typ):
+                self.setUp()
+                self.fails(lambda: self.label(typ, rel), f"xattrs: {rel}")
+
+    def test_gained_by_a_relabelling_boot(self):
+        def change():
+            self.label("boot_t", "boot", self.KERNEL, self.GRUBENV)
+            self.label("system_map_t", self.MAP)
+            self.label("etc_t", "etc/kernel", self.TOKEN)
+        self.assertIn("xattrs: 6, of which unexpected: 0\n", self.passes(change, mark=True))
+
+    def test_the_policys_for_a_stale_one(self):
+        # unlabeled_t is a label too, where it is stored.
+        self.label("usr_t", self.KERNEL)
+        self.label("modules_object_t", self.MAP)
+        self.label("unlabeled_t", self.GRUBENV)
+        def change():
+            self.label("boot_t", self.KERNEL, self.GRUBENV)
+            self.label("system_map_t", self.MAP)
+        self.assertIn("xattrs: 3, of which unexpected: 0\n", self.passes(change))
+
+    def test_gained_with_other_bytes(self):
+        # The boot stage and a boot write grubenv and entry-token again: no
+        # list of their paths excuses the label they came back with.
+        def write(rel):
+            (self.root / rel).write_text("other bytes")
+        self.passes(lambda: write(self.GRUBENV))
+        self.setUp()
+        self.fails(lambda: (write(self.GRUBENV), self.label("boot_t", self.GRUBENV)), f"xattrs: {self.GRUBENV}")
+        self.setUp()
+        self.fails(lambda: (write(self.TOKEN), self.label("etc_t", self.TOKEN)), f"changed: {self.TOKEN}", f"xattrs: {self.TOKEN}")
+
+    def test_none_isnt_an_empty_or_a_broken_label(self):
+        # As load's no-label and judge.py's label_gained: by the attribute's
+        # being there, whatever it says.
+        def x(*v):
+            return ["0o100644", "0", "0", "1", "1", "aa", *("security.selinux=" + base64.b64encode(b).decode() for b in v)] if v else \
+                ["0o100644", "0", "0", "1", "1", "aa", "-"]
+        boot = b"system_u:object_r:boot_t:s0\x00"
+        self.assertFalse(M.relabeled_boot(self.KERNEL, x(), x(boot)))
+        self.assertTrue(M.relabeled_all(self.KERNEL, x(), x(boot)))
+        for was in (b"", b"boot_t", b"system_u:object_r:unlabeled_t:s0\x00"):
+            with self.subTest(was=was):
+                self.assertTrue(M.relabeled_boot(self.KERNEL, x(was), x(boot)))
+                self.assertFalse(M.relabeled_boot(self.KERNEL, x(boot), x(was)))
 
 
 SELINUX = {"security.selinux": b"system_u:object_r:usr_t:s0\x00"}

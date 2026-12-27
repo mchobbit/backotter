@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(HERE)
 sys.path.insert(0, TEST2)
 
+import t2lib  # noqa: E402
 from t2lib import canonical, copies  # noqa: E402
 
 ENV = ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_COPY_ROOT", "T2_LEDGER", "T2_WORK")
@@ -100,12 +101,13 @@ class Ids(unittest.TestCase):
         self.assertEqual(pv.hashes["testvm/stictest1/vm-run-link"], "->../vm-run")
         # excluded files, untracked: neither dirty nor hashed
         for rel in ("testvm/.DS_Store", "testvm/compare/__pycache__/fsmeta.cpython-314.pyc", "testvm/x.pyc",
-                    "holt/target/release/bko-holt", "docs/new.md"):
+                    "holt/target/release/bko-holt", "testvm/og2/targets/target/debug/x", "docs/new.md"):
             write(r, rel, "junk\n")
         pv = copies.preview(r)
         self.assertEqual((pv.dirty, pv.id), ({}, head(r)[:7]))
         self.assertFalse([p for p in pv.hashes if "__pycache__" in p or p.endswith((".pyc", ".DS_Store"))
-                          or p.startswith("holt/target/")])
+                          or p.startswith(("holt/target/", "testvm/og2/targets/"))])
+        self.assertEqual(copies.EXCLUDE_PREFIXES, t2lib.EXCLUDE_PREFIXES)      # a copy holds what a source of keys sees
 
     def test_dirty(self):
         r = repo("ids-dirty")

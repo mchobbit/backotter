@@ -169,7 +169,7 @@ the last `boot-*.out`; compress = `compress.log`. Minutes:
 
 | platform | the binaries | file system | id sites (derived from `image_id`) |
 |---|---|---|---|
-| linux | layer squashfs `/usr/local/bin/{restic-bko,rustic-bko,bko-holt}`; copies of bko-holt and rustic-bko in config.img | squashfs in the ISO 9660 tree | `/.disk/backotter.json`, config.img |
+| linux | layer squashfs `/usr/local/bin/{restic-bko,rustic-bko,bko-holt}`, and since 2026-12-27 `bko-mondo` with the record of its and bko-holt's commit, `/usr/lib/backotter/holt-mondo` (mondo-unpack.md, "In the rescue image"); copies of bko-holt and rustic-bko in config.img | squashfs in the ISO 9660 tree | `/.disk/backotter.json`, config.img |
 | freebsd | `root.ufs: /usr/local/bin/*` | FFS2 made by `makefs` with no free-space option (sized to fit, which leaves 92 MiB free: I4's measure) | the UFS label `BACKOTTER-<8 hex>`, `/etc/fstab` **and** `conf/base/etc/fstab` (a hard link made by `pax -l`: rewrite in place, never by rename), `/.disk/backotter.json`, config.img; no random ids but the UFS id (`fs_id`, GEOM's ufsid/), which a refresh keeps: nothing mounts by it, and tunefs can't redraw it |
 | netbsd | the root's `/usr/local/bin/*` | FFS2 made by `makefs -b 10% -f 10%`, since I4 plus the headroom rule's shortfall (§4.2) | `/.disk/backotter.json`, config.img; random GPT disk and partition GUIDs (`gpt create`/`add`) |
 | openbsd | the root's `/usr/local/bin/*` | FFS (`newfs -m 0 -o space` on a vnd), partition `kb + kb/8 + 32 MiB`, more only when that is short of the headroom rule (§4.2; today 88 MiB free, not short) | `/.disk/backotter.json`, config.img; **the disklabel's random DUID, which `/etc/fstab` mounts root by** |
@@ -257,7 +257,9 @@ in §14.
 
 - **C1. Tested binaries only.** An image carries exactly the restic-bko and
   rustic-bko of bko-bin's `SHA256SUMS` and the bko-holt of holt-bin's
-  `PLATFORM/COMMIT` and `SHA256SUMS`. This is what `bko-bin.sha256`,
+  `PLATFORM/COMMIT` and `SHA256SUMS` (Linux's also holt-bin's bko-mondo, of
+  that same commit, which the provenance records and not `bko-bin.sha256`).
+  This is what `bko-bin.sha256`,
   `bko-holt.commit`, ImgTest2's `manifest:bins` and `img_refuse_pass` (the
   binaries' PASSes) check today. Refresh, reuse and cross builds keep every
   one of these checks. A cross-built bko-holt ships only once HoltTest2

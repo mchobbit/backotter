@@ -11724,6 +11724,33 @@ mod tests {
         assert!(!boot(&["--removable"], false));
     }
 
+    /// no-label's list without a path, which a system without
+    /// `SELinux` has, is no loss of a restore's, but goes with it; one
+    /// with a path is.
+    #[test]
+    fn a_no_label_list_without_a_path_is_discarded_unsaid() {
+        for (n, list) in ["bko-holt no-label 1 0\0", "bko-holt no-label 1 1\0/etc/kernel\0"]
+            .into_iter()
+            .enumerate()
+        {
+            let (t, s, a, b) = two_restores(&format!("load-exec-kept-no-label-{n}"));
+            let file = format!("{RUN_DIR}/no-label");
+            let boot = |lay: &Layout| {
+                let o = opts_of(&["--map", "vda=vdb", "--only", "boot", "--commit"]);
+                let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+                let (code, out, err) = run_with(lay, &o, &s, &[Stage::Boot], &fine);
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                out + &err
+            };
+            boot(&a);
+            t.file(&file, list);
+            assert!(!boot(&a).contains("had no SELinux label"));
+            assert!(t.p(&file).exists(), "its own stays");
+            assert_eq!(boot(&b).contains("had no SELinux label"), n == 1, "{list:?}");
+            assert!(!t.p(&file).exists(), "{list:?}");
+        }
+    }
+
     /// The discard under --json: one warning, of the stage's first command;
     /// atimes alone, which every boot stage leaves, are only noted.
     #[test]

@@ -1063,15 +1063,18 @@ efivarfs bound in):
 7. The SELinux labels: where the restored system has a policy that isn't
    `disabled`, `setfiles` in the chroot labels /boot, load's log and
    /etc/kernel, for what this stage wrote there has no label (bootctl's
-   entry-token, and /etc/kernel where there was none).  setfiles takes the
+   entry-token, and /etc/kernel where there was none). setfiles takes the
    whole directory, but in /etc/kernel what was restored without a label
-   keeps none (`bko-holt no-label`, `load/nolabel.rs`; Qubes OS's dom0 has a
-   policy, a kernel without SELinux and no labels there).  `no-label keep`,
-   before the chroot, lists the paths of /etc/kernel without one in
-   `RUN_DIR/no-label`; `no-label back`, right after setfiles, takes theirs off
-   again and removes the list.  A boot stage run again after one that stopped
-   goes by that one's list.  /boot isn't in this: there every path gets the
-   policy's label, also where the source had none.
+   keeps none (`bko-holt no-label`, `load/nolabel.rs`; Qubes OS's dom0 has
+   a policy, a kernel without SELinux and no labels there). `no-label
+   keep`, before the chroot, lists the paths of /etc/kernel without one in
+   `RUN_DIR/no-label` (none without an /etc/selinux/config); `no-label
+   back`, right after setfiles, takes theirs off again and removes the
+   list. A boot stage run again after one that stopped goes by that one's
+   list; with that gone, a file that was last written as it was made isn't
+   listed, for an archiver gives it the source's mtime (`made_there`).
+   /boot isn't in this: there every path gets the policy's label, also
+   where the source had none.
 
 On ABRoot (Vanilla OS 3, `boot.abroot`: docs/design/vanillaos.md) the
 stage runs none of 1 to 4 and no chroot.  The master grub.cfg on /boot,

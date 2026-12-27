@@ -67,7 +67,7 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 8] {
             vec![format!("{grub}.new"), grub],
         ),
         (
-            "which files of /etc/kernel had no SELinux label",
+            NO_LABEL,
             vec![format!("{no_label}.new"), no_label],
         ),
         (
@@ -117,6 +117,9 @@ pub(crate) fn health_check() -> String {
 pub(crate) fn fallback_written(sys: &Sys) -> Result<(), String> {
     remove(sys, &[fallback_is_grub()])
 }
+
+/// The group of load/nolabel.rs.
+const NO_LABEL: &str = "which files of /etc/kernel had no SELinux label";
 
 /// The group that every boot stage leaves, and the only one with full paths.
 const ATIMES: &str = "the files' atimes";
@@ -336,7 +339,7 @@ impl Mark {
     /// Every file removed, then the mark as THEN.  A kill in between leaves
     /// one that says so: what is left is never taken for anybody's.
     fn clear(sys: &Sys, then: &Self) -> Result<(), String> {
-        if !there(sys).is_empty() {
+        if !there(sys).is_empty() || none_unlabelled(sys) {
             let clearing = Self {
                 clearing: true,
                 ..then.clone()
@@ -380,14 +383,23 @@ fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restor
     }
 }
 
+/// Whether no-label's list is there, without a path.
+fn none_unlabelled(sys: &Sys) -> bool {
+    std::fs::read(sys.p(&super::nolabel::list_path()))
+        .is_ok_and(|b| super::nolabel::is_empty_list(&b))
+}
+
 /// The groups that have a file there.  Slackware's copy under its .new name
 /// is none: mkinitrd hasn't run yet, or all of it is back.  Nor is
-/// health-checker's: its file isn't changed yet.
+/// health-checker's: its file isn't changed yet.  Nor is no-label's, nor its
+/// list without a path, which has nothing to put back.
 fn there(sys: &Sys) -> Vec<&'static str> {
     let is = |k: &String| {
         std::fs::symlink_metadata(sys.p(k)).is_ok()
             && !k.ends_with("/slackware-initrd.new")
             && !k.ends_with("/health-check.state.new")
+            && !k.ends_with("/no-label.new")
+            && !(k.ends_with("/no-label") && none_unlabelled(sys))
     };
     let all = groups().into_iter();
     all.filter(|(_, paths)| paths.iter().any(is))
@@ -508,13 +520,14 @@ pub(crate) fn take(
         if same == Same::Yes || same == Same::Maybe && !l.said {
             say(
                 format!(
-                    "warning: an earlier boot stage of {} stopped, and what it had kept is gone, discarded for another restore or as the disk was made anew: {}; what it changed of them stays changed in this tree, if it is that one's: --only restore, then --only boot, puts that right",
+                    "warning: an earlier boot stage of {} stopped, and what it had kept is gone, discarded for another restore or as the disk was made anew: {}; what it changed of them stays changed in this tree, if it is that one's: {}",
                     if l.of.surely_shares(new) {
                         "this restore".into()
                     } else {
                         format!("what may be this restore ({})", l.of)
                     },
-                    l.what
+                    l.what,
+                    puts_right(&l.what)
                 ),
                 true,
             );
@@ -572,6 +585,17 @@ pub(crate) fn take(
     Mark::clear(sys, &then)
 }
 
+/// What puts right in the tree what a boot stage changed of WHAT, whose files
+/// are gone.  Neither archiver takes a `SELinux` label off a file that is there.
+fn puts_right(what: &str) -> String {
+    let but = if what.contains(NO_LABEL) {
+        " (but a SELinux label that it gave a file of /etc/kernel which had none stays, unless the file systems are made anew first)"
+    } else {
+        ""
+    };
+    format!("--only restore, then --only boot, puts that right{but}")
+}
+
 /// What to say when WHAT is discarded, kept for the restore OF, which is or
 /// may be the one that begins (SAME); WARNS: it matters to that one.
 fn discarded(of: Option<&Restore>, same: Same, what: &str, warns: bool) -> String {
@@ -583,12 +607,13 @@ fn discarded(of: Option<&Restore>, same: Same, what: &str, warns: bool) -> Strin
         Some(of) => format!("another restore ({of})"),
     };
     let cost = match (warns, same) {
-        (false, _) => "",
-        (_, Same::Maybe) => {
-            "; if it was this one, what its earlier boot stage changed of them stays changed in this tree: --only restore, then --only boot, puts that right"
-        }
+        (false, _) => String::new(),
+        (_, Same::Maybe) => format!(
+            "; if it was this one, what its earlier boot stage changed of them stays changed in this tree: {}",
+            puts_right(what)
+        ),
         _ => {
-            "; if that one's boot stage is run again, it can't put back what an earlier run of it changed of them"
+            "; if that one's boot stage is run again, it can't put back what an earlier run of it changed of them".into()
         }
     };
     format!(
@@ -626,7 +651,7 @@ pub(crate) fn by_hand(new: &Restore, sys: &Sys) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Disk, Lost, Mark, Restore, Same};
+    use super::{Disk, Lost, Mark, NO_LABEL, Restore, Same, puts_right};
 
     fn restore(disks: &[(&str, &str, bool, &str)]) -> Restore {
         let disks = disks.iter().map(|&(src, name, sure, id)| Disk {
@@ -675,6 +700,16 @@ mod tests {
         // Told by its number, or by its name alone.
         assert!(two("x", "y").surely_shares(&other));
         assert!(!one("vdb", false, "").surely_shares(&one("vdb", false, "")));
+    }
+
+    /// The advice where the list of what had no label is gone: neither archiver
+    /// takes a label off.
+    #[test]
+    fn a_restore_again_takes_no_label_off() {
+        let base = "--only restore, then --only boot, puts that right";
+        assert_eq!(puts_right("the metadata of GRUB's files"), base);
+        let said = puts_right(&format!("the metadata of GRUB's files, {NO_LABEL}"));
+        assert!(said.starts_with(base) && said.contains("SELinux label"), "{said}");
     }
 
     /// The mark reads back as written; one cut short, or an older bko-holt's,

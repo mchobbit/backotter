@@ -3215,6 +3215,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// A UFS root on GELI and a swap mounted by the NVMe disk's other name
+    /// (/dev/nvd0p3.eli for nda0p3.eli): the same dump as by its own, with
+    /// .snap, and the swap on a partition with GELI metadata isn't onetime.
+    #[test]
+    fn a_geli_root_by_an_nvme_disks_other_name() {
+        let (t, r) = freebsd_ufs_on_geli();
+        for n in ["vtbd0", "vtbd0p3.eli"] {
+            let dev = t.root().join("dev");
+            std::fs::rename(dev.join(n), dev.join(n.replace("vtbd", "nda"))).unwrap();
+        }
+        for p in ["p2", "p3"] {
+            t.symlink(&format!("/dev/nvd0{p}"), &format!("nda0{p}"));
+        }
+        let own = |s: &str| s.replace("vtbd", "nda");
+        let mut fake = crate::sys::FakeRunner::default();
+        for (k, v) in &r.answers {
+            fake.answers.insert(own(k), own(v));
+        }
+        for (k, v) in &r.errs {
+            fake.errs.insert(own(k), own(v));
+        }
+        let fake = fake
+            .with("mount -p", "/dev/nvd0p3.eli\t/\tufs\trw\t1 1\n")
+            .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/nvd0p2.eli     971 0\n/dev/nvd0p3.eli     971 0\n");
+        let sys = Sys::new(t.root(), Box::new(fake), true);
+        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        let p3 = v.at(&["storage", "disks", "0", "partitions", "2"]).unwrap();
+        assert_eq!(p3.get("mounted_at"), Some(&Value::from(vec!["/"])));
+        assert_eq!(p3.get("snap_dir"), Some(&Value::Bool(true)));
+        let swaps: Vec<_> = v.arr_at(&["storage", "swaps"]).iter().collect();
+        let of = |k: &str| swaps.iter().map(|s| s.get(k).cloned()).collect::<Vec<_>>();
+        assert_eq!(of("device"), [Some("nda0p2".into()), Some("nda0p3".into())]);
+        assert_eq!(of("onetime"), [Some(Value::Bool(true)), Some(Value::Bool(false))]);
+    }
+
     #[test]
     fn resolve_eli_names() {
         let (t, r) = freebsd_ufs_on_geli();

@@ -284,10 +284,15 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   later call an NVMe disk `nda0`, and an fstab from FreeBSD 13 may still
   have `/dev/nvd0p2`, which `/dev` has as a link to `nda0p2`: the dump gives
   such a line the partition the link leads to, and the restored fstab keeps
-  the name it had.  For an older dump, which gives those lines no device,
+  the name it had.  So the ESP that such a line of a ZFS system mounts is
+  made anew and its files are restored, as on every other FreeBSD PC; from
+  an older dump it is a raw copy, which also kept its OEM name and boot
+  code, DOS attributes, creation times and directory order.  For an older
+  dump, which gives those lines no device,
   `load` takes `nda0p2` for `/dev/nvd0p2` only when the dump shows that the
   kernel had such a name mounted, that `nda0p2` is on its disks and that
-  `nvd0p2` isn't; else the line stays without a device, as before.  (Also
+  `nvd0p2` isn't; else the line stays without a device, as before.  Such a
+  dump doesn't say whether a UFS had a `.snap`, and the plan notes it.  (Also
   `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`);
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.

@@ -324,8 +324,10 @@ members, `schema` still 1, with Linux's own three empty (`xattrs` `[]`,
 
 **Restoring.**  `bko-holt load` puts it back twice: after the files, and as
 the last step of the boot stage, which itself changes the top folder.  Before
-both it takes off the flags an earlier try set.  So Try again and Start again
-work, and a second run changes nothing.
+both it takes off what an earlier try put on the top folder and would get in
+the way: the flags, the inheritance of a ZFS project, and an ACL that new
+files inherit.  So Try again and Start again work, and a second run changes
+nothing.
 
 The order is: owner, project, extended attributes, mode, ACLs, times, flags.
 Then it reads the folder back.  What the target's file system can't hold is a

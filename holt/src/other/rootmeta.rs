@@ -53,8 +53,9 @@
 //! boot stage's last change to the root directory, since that stage changes it
 //! too (UFS's `/.snap`); only a second copy of the log follows, which writes
 //! in /var/log/bko-holt alone.  Before the archiver, and first in the boot stage,
-//! `bko-holt root-meta TARGET --unlock` takes off the flags an earlier
-//! attempt set, which would refuse what follows.
+//! `bko-holt root-meta TARGET --unlock` takes off what an earlier attempt put
+//! there and would refuse or change what follows: the flags, the inheritance
+//! of the ZFS project, and an ACL that new files inherit (`make_way`).
 
 use super::Family;
 use crate::json::{Obj, Value};
@@ -847,6 +848,65 @@ fn unlock(t: &Path, sys: &mut impl Sys) -> Result<Option<String>, String> {
         .map_err(|e| format!("taking its flags {} off: {e}", flags_text(on)))
 }
 
+/// What an earlier attempt put on the directory T and would get in the way
+/// of, or change, what is made in it: the restricting flags (`unlock`); the
+/// ZFS project's inheritance (a hard link into T to a file of another project
+/// fails, EXDEV); and an ACL that new files inherit (they would keep it).
+/// `apply` puts it all back.  A line for each.
+fn make_way(t: &Path, sys: &mut impl Sys) -> Report {
+    /// `ACL_ENTRY_FILE_INHERIT` and `ACL_ENTRY_DIRECTORY_INHERIT`.
+    const INHERITED: u16 = 0x1 | 0x2;
+    let mut r = Report::default();
+    match unlock(t, sys) {
+        Ok(line) => r.done.extend(line),
+        Err(e) => {
+            r.failed.push(e);
+            return r;
+        }
+    }
+    let mut said = |what: String, did: io::Result<()>| match did {
+        Ok(()) => r.done.push(format!("{what} taken off for now")),
+        Err(e) => r.failed.push(format!("taking {what} off: {e}")),
+    };
+    match sys.project(t) {
+        Ok(j) if j.inherit => {
+            let did = sys.set_project(
+                t,
+                Project {
+                    inherit: false,
+                    ..j
+                },
+            );
+            said(format!("the inheritance of ZFS project {}", j.id), did);
+        }
+        Err(e) if !unsupported(&e) => said("the ZFS project's inheritance".into(), Err(e)),
+        _ => {}
+    }
+    match sys.acl_kind(t) {
+        Ok(AclKind::Posix) => match sys.acl(t, AclType::Default) {
+            Ok(a) if a.is_empty() => {}
+            Ok(_) => {
+                let did = sys.remove_default_acl(t);
+                said("the POSIX.1e default ACL".into(), did);
+            }
+            Err(e) => said("the POSIX.1e default ACL".into(), Err(e)),
+        },
+        Ok(AclKind::Nfs4) => match sys.acl(t, AclType::Nfs4) {
+            Ok(a) if a.iter().all(|e| e.flags & INHERITED == 0) => {}
+            Ok(_) => {
+                let did = sys
+                    .stat(t)
+                    .and_then(|st| sys.set_acl(t, AclType::Nfs4, &nfs4_trivial(st.mode & 0o7777)));
+                said("the NFSv4 ACL, which new files would inherit,".into(), did);
+            }
+            Err(e) => said("the NFSv4 ACL".into(), Err(e)),
+        },
+        Ok(AclKind::None) => {}
+        Err(e) => said("the ACLs".into(), Err(e)),
+    }
+    r
+}
+
 /// `apply`'s work on one directory.
 struct Applying<'a, S: Sys> {
     t: &'a Path,
@@ -1344,12 +1404,11 @@ impl Builder<'_> {
         Cmd::new(&argv)
     }
 
-    /// Before the archiver, and first in the boot stage: an earlier
-    /// attempt's flags off the root directory.
+    /// Before the archiver, and first in the boot stage: `make_way`.
     pub(crate) fn freebsd_root_unlock(&self) -> Option<Cmd> {
         self.freebsd_root()?;
         Some(self.root_meta_argv(&["--unlock"]).why(
-            "the root directory's flags (schg and the like) that an earlier attempt put back, off while this stage changes it (none on a first run)",
+            "what an earlier attempt put back on the root directory and would get in this stage's way: flags (schg and the like), an inherited ZFS project, an inherited ACL (none on a first run); put back at its end",
         ))
     }
 
@@ -1390,14 +1449,7 @@ pub(crate) fn main(t: &str, rest: &[String]) -> Option<u8> {
                 }
             });
         }
-        [o] if o == "--unlock" => {
-            let mut r = Report::default();
-            match unlock(Path::new(t), &mut Real) {
-                Ok(line) => r.done.extend(line),
-                Err(e) => r.failed.push(e),
-            }
-            r
-        }
+        [o] if o == "--unlock" => make_way(Path::new(t), &mut Real),
         [o, file] if o == "--layout" => {
             let m = std::fs::read_to_string(file)
                 .map_err(|e| e.to_string())

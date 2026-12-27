@@ -497,6 +497,61 @@ fn unlock_takes_only_the_restricting_flags_off() {
     assert!(unlock(p(), &mut t).unwrap_err().contains("not a directory"));
 }
 
+/// Before a second try: what new files in the directory would inherit, or be
+/// refused for, goes; the rest stays, and `apply` brings all of it back.
+#[test]
+fn way_is_made_for_a_second_try() {
+    for zfs in [false, true] {
+        let mut s = source(zfs);
+        if zfs {
+            let mut a = nfs4_acl(0o711);
+            a[0].flags = 0x1;
+            s.put(AclType::Nfs4, a);
+        }
+        let m = meta(&mut s);
+        let mut t = Fake::new(zfs);
+        assert_eq!(make_way(p(), &mut t), Report::default(), "a first run");
+        assert!(t.calls.is_empty());
+        apply(p(), &m, &mut t);
+        let r = make_way(p(), &mut t);
+        assert_eq!((&r.warnings, &r.failed), (&vec![], &vec![]));
+        assert_eq!(r.done.len(), if zfs { 3 } else { 2 }, "{:?}", r.done);
+        let now = meta(&mut t);
+        assert_eq!(now.flags, 1);
+        assert_eq!(now.mode, m.mode);
+        assert_eq!(now.xattrs, m.xattrs);
+        if zfs {
+            assert_eq!(
+                (now.project.unwrap().id, now.project.unwrap().inherit),
+                (77, false)
+            );
+            assert!(now.acls.is_empty());
+        } else {
+            assert_eq!(now.acls, [(AclType::Access, posix_acl())]);
+        }
+        t.calls.clear();
+        assert_eq!(make_way(p(), &mut t), Report::default());
+        assert!(t.calls.is_empty());
+        let r = apply(p(), &m, &mut t);
+        assert_eq!((&r.warnings, &r.failed), (&vec![], &vec![]));
+        assert_eq!(but_ctime(meta(&mut t)), but_ctime(m.clone()));
+        // An ACL nobody inherits stays; what can't be taken off fails.
+        t.refuse = vec![
+            ("set_project", 5),
+            ("remove_default_acl", 5),
+            ("set_acl", 5),
+        ];
+        let r = make_way(p(), &mut t);
+        assert_eq!(r.failed.len(), if zfs { 2 } else { 1 }, "{r:?}");
+    }
+    let mut t = source(true);
+    make_way(p(), &mut t);
+    assert_eq!(meta(&mut t).acls.len(), 1);
+    let mut t = source(false);
+    t.kind = AclKind::None;
+    assert_eq!(make_way(p(), &mut t).failed, Vec::<String>::new());
+}
+
 /// A UFS root's metadata onto ZFS: what ZFS hasn't is named, the rest is set.
 #[test]
 fn what_the_target_cannot_hold_is_named() {

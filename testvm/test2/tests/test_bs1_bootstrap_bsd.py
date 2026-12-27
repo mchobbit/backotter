@@ -262,6 +262,8 @@ esac
         r = subprocess.run([BASH, str(BS1 / "backshot1"), "stage", "--rescue", str(self.t / "tools")],
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                            env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "T": str(self.t), "BS1_CONF": str(self.conf),
+                                # (The testbed's claim: here, never on Chopin.)
+                                "FARM_CLAIM_HOST": "local", "FARM_CLAIM_ID": "test", "TESTBED_CLAIM_DIR": str(self.t / "claims"),
                                 "BS1_KEYS": str(self.t / "keys"), "BS1_STATE": str(self.t / "state"), "HOME": str(self.t)})
         self.assertEqual(r.returncode, 0, r.stderr)
         with tarfile.open(self.t / "stage.tar") as tf:

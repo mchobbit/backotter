@@ -835,7 +835,8 @@ SH
     echo 127.0.0.1/24 >"$DRV/state/net"
     DRV_ENV=(PATH="$DRV/bin:$PATH" HOME="$DRV/home" TMPDIR="$DRV/tmp" LANG=C.UTF-8 BS1_HOST=127.0.0.1 BS1_PREFIX=127.0.0
              BS1_KEYS="$DRV/keys" BS1_STATE="$DRV/state" BS1_LOCK_DIR="$DRV/locks" BS1_RUNS_DIR="$DRV/runs"
-             BS1_HOSTS_JSON=/dev/null BS1_RESTORE_LIMIT=90)
+             BS1_HOSTS_JSON=/dev/null BS1_RESTORE_LIMIT=90
+             FARM_CLAIM_HOST=local FARM_CLAIM_ID=qemu TESTBED_CLAIM_DIR="$DRV/claims")    # never Chopin's
     timeout 20 env -i "${DRV_ENV[@]}" ssh -o BatchMode=yes root@192.0.2.1 true 2>/dev/null || rc=$?
     [[ $rc == 255 && $(cat "$DRV/ssh-calls.log") == "REFUSED root@192.0.2.1" ]] || die "the driver's ssh doesn't refuse another machine: not started"
     rm "$DRV/ssh-calls.log"

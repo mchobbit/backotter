@@ -56,7 +56,8 @@ Decided 2026-12-14 (decision 5). What it means:
 - **Where things live.** bs1-all, backshot1 and bs1-import-library run on
   Bigfoot as m, from its checkout. Their state is Bigfoot's own: the runs
   (`~/backotter-work/bs1all/`), backshot1's locks
-  (`~/backotter-work/backshot1-locks`, one per testbed disk, per controller)
+  (`~/backotter-work/backshot1-locks`, one per testbed disk, per controller;
+  the claims that keep the other controller off are on Chopin, below)
   and per-testbed state, the run records (`~/backotter-work/backshot1-runs`)
   and the keys (`~/.ssh/backshot1`, with `rest-password`). Nothing of it is
   shared with the Mac.
@@ -85,9 +86,12 @@ Decided 2026-12-14 (decision 5). What it means:
   starts no `sync-hosts`, no image round and no vm work that would starve
   that link or the server, and the session watching BackShot1All says so
   before anything else starts on Bigfoot.
-- **One controller per testbed.** backshot1's locks are per controller, so
-  the Mac can't see Bigfoot's: the Mac drives none of x13, a100, g3 while
-  the run lives (not even `backshot1 --on LANE where`).
+- **One controller per testbed.** backshot1's locks are per controller; the
+  testbed's claim on Chopin (d, "The lane loop") refuses the Mac's changing
+  steps while a lane lives. The Mac runs none that only looks either (not
+  even `backshot1 --on LANE where`: its ssh tries can make a stick refuse
+  others for a while), and a checkout from before the claim must be kept off
+  by hand.
 - **Only Chopin talks to Bigfoot** still holds for every other machine.
   Bigfoot itself asks the REST store's free space locally (`df` of
   `/media/DantePool/backotter-backshots`); from the Mac the probe still goes
@@ -761,7 +765,7 @@ found something missing; 2 usage.
 - `LANE/state.json` (temp and rename): `queue` (ids), `current` (`row`,
   `half`, `step`, `since`), `done` (id to halves passed and run names),
   `parked` (id to `step`, `log`, `at`, `reason`), `label_mode`,
-  `entries_baseline`, `where`; `LANE/journal`, the lane's own lines;
+  `entries_baseline`, `where`, `claim_doubt`; `LANE/journal`, the lane's own lines;
   `LANE/bs1-state/` (`BS1_STATE`); `LANE/logs/ROW/NN-STEP.log`, each
   step's whole output; `LANE/WAIT-USER` (the question, while waiting);
   `LANE/continue`; `LANE/pid`.
@@ -771,7 +775,7 @@ found something missing; 2 usage.
 **Journal line:** `ISO-TIME LANE ROW STEP STATUS DETAIL`, UTC
 `2026-12-14T10:00:00Z`, one `write()` of under 4 KiB, `-` for an empty
 field. STEP is `HALF.step` (`A.cycle`, `B.phase1`, `I.bootstrap`, `R.xcheck`)
-or `lane.start|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
+or `lane.start|lane.claim|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
 `FAIL`, `PARKED` (DETAIL: the failed step and its log path), `WAIT-USER`,
 `NEED-PASSPHRASE`, `CONTINUE`, `ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N
 parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
@@ -780,7 +784,30 @@ parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
 **The lane loop** (one process per lane; it holds the testbed's lock on fd 9,
 the file `~/backotter-work/backshot1-locks/SERIAL.lock`, for its whole life
 and passes fd 9 to every backshot1 it starts, so another session's driver is
-refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
+refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`). Another controller's is
+refused by the testbed's **claim** on Chopin (`bs1-claim`; README.md,
+"Testbeds"), which the lane takes next:
+
+- Refused at the start, it asks WAIT-USER, as for the lock (`retry` once it is
+  settled, `park` ends the lane).
+- Refreshed every 30 min as long as the lane lives, also while it waits in
+  WAIT-USER for days. A refresh that fails, whatever the reason, is said
+  (`lane.claim FAIL`), stops nothing and is tried again within 10 min.
+- Asked for again before each step that takes backshot1's own lock: more than
+  the steps a resume parks (`verify`, `hold` and `wait-install` too), and
+  lane.end's. Lost (the user forced it elsewhere), or Chopin unreachable with
+  less left of the claim than the step needs (README.md, "Testbeds"):
+  WAIT-USER before that step, `park` parking the row.
+- Released at the lane's end (done, stopped or ended by the user), unless a
+  backup or restore is seen running on the testbed, or it answers but can't
+  say. After a failed or interrupted `phase1`, `phase2`, `cycle`, `bootstrap`
+  or `wait-install`, or once a kexec installer was started, only if the
+  testbed answers that nothing runs. That doubt is `claim_doubt` in the lane's
+  state.json, so it outlasts stops and resumes; only that answer clears it.
+  Killed or crashed, the lane leaves the claim to run out (12 h).
+- What `bs1-claim` said is in `LANE/claim.log`.
+
+The loop:
 
 1. **lane.start:** `where` (none: WAIT-USER "boot LANE's stick or its
    system"); `stage TOOLS` (or `stage --rescue TOOLS` from the stick);
@@ -839,8 +866,8 @@ refused; env `BS1_STATE`, `BS1_RESTORE_LIMIT=90`):
    it and the row goes on, `park` parks it, `retry` runs verify again.
 4. **WAIT-USER:** the lane writes `LANE/WAIT-USER` and the journal line, then
    waits for `LANE/continue` (read and deleted; `go` by default).
-5. **lane.end:** `drive-label own`, `hold off` if on an installed system,
-   `lane.end OK done=N parked=N`.
+5. **lane.end:** `drive-label own`, `hold off` if on an installed system, the
+   claim released (above), `lane.end OK done=N parked=N`.
 
 ### e. bs1-import-library (piece e)
 

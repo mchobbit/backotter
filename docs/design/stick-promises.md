@@ -119,6 +119,8 @@ The words:
 - **Kept**: I found the code that keeps it, and a test that fails without it.
 - **Untested**: the code keeps it, but no test was found.
 - **Partly**, **not kept**: what differs is said.
+- **BROKEN**: a known fault breaks the promise and backups can be lost.  The
+  user decided (2026-12-27) to mark it and not fix it now.
 - **Built, not merged**: FreeBSD code with unit tests, on a feature branch.
 - **Planned**: in freebsd-stick-backup.md, no code seen.
 - **Not planned**: that document doesn't say it.  It is a gap.
@@ -151,7 +153,7 @@ is a build step in freebsd-stick-backup.md.  Line numbers are those of
 | **W3** | **Not kept.**  See "PASS, PARTIAL and FAIL" below. | Planned, step 5 |
 | **W4** | **Partly.**  `legacy`/`none` datasets are looked into and those with files named (open 5082-5143) [code]; `holt/src/source/tests.rs` 8735 [test].  A `noauto` or `off` dataset with a real mount point is named, but not looked into (open 4859).  The run ends PASS, not PARTIAL (backup 2463-2465) [code]. | Planned, steps 2 and 5 |
 | **W5** | **Partly.**  ZFS volumes and swap are named (open 4943) [code]; `holt/src/source/tests.rs` 8818 [test].  I searched for a word about ZFS snapshots, holds and bookmarks, and about sockets in a backup, and found none.  freebsd-stick-backup.md section 4 says Linux warns about snapshots: I couldn't confirm that. | Planned, step 5 |
-| **W6** | **Partly.**  A run only adds; nothing deletes an older backup, and a new one counts only after its check (backup 2316-2337) [code]; [Q3], [Q9].  The exception is serious: a damaged partition 4, see W9. | Built, not merged, for partition 4 (slice4 tests 791, 797); the run itself is step 5 |
+| **W6** | **BROKEN** (a damaged partition 4, below).  Otherwise a run only adds; nothing deletes an older backup, and a new one counts only after its check (backup 2316-2337) [code]; [Q3], [Q9].   | **BROKEN**, the same fault.  Otherwise built, not merged, for partition 4 (slice4 tests 791, 797); the run itself is step 5 |
 | **W7** | **Partly.**  `YES` is typed on the usual path (backup 1857, 1861) [code], [Q1].  But after "It doesn't fit" or "leave out again", choosing a number starts the writing without `YES` (backup 1835-1854) [code]. | Planned, step 5 |
 | **W10** | **Kept** for the checks found: they all come before backup 1863 [code]; stacks 478, raw 466, p4 173 [test]; [Q6]-[Q8], [Q12], [Q13], [Q38]. | Planned; partition 4's own refusals built, not merged (slice4 tests 887-1080) |
 | **W11** | **Kept.**  backup 1812-1820 [code]; [Q1] compares the stick's checksum. | **Not planned** |
@@ -192,7 +194,7 @@ is a build step in freebsd-stick-backup.md.  Line numbers are those of
 | **N8** | **Kept.**  lib 652-684 [code]; plain 69-102; `holt/src/source/tests.rs` 1995 [test]; [Q13]. | Planned, step 2 |
 | **N9** | **Kept.**  lib 46-55, 426-470 [code]; [Q14], [Q16]-[Q19].  Two different sticks are allowed when the start says which one was used. | Two sticks: built, not merged, and always refused (slice4 test 989).  Run twice at once: **not planned** |
 | **N10** | **Kept** by the code: nothing removes a finished backup [code]; [Q3] counts them. | Planned: "older backups stay" |
-| **N11** | **Partly.**  Another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7].  A partition 4 it can't read is not: see below. | Built, not merged (slice4 tests 887-958), with the same exception |
+| **N11** | **BROKEN** (a damaged partition 4, below).  Otherwise another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7]. | **BROKEN**, the same fault.  Otherwise built, not merged (slice4 tests 887-958) |
 | **N12** | **Kept** for the stick: `rescue/src/app/strings.rs` 646 [code]; `rescue/src/app/tests.rs` 2229 [test].  For another disk that holds the backup (strings.rs 647): **untested**. | Kept by the same bko-rescue, once it knows slice 4 [inferred] |
 
 ### PASS, PARTIAL and FAIL on Linux
@@ -226,6 +228,11 @@ with a warning is right.  freebsd-stick-backup.md, section 4, says "PARTIAL,
 as Linux": Linux ends PASS there.
 
 ### A damaged partition 4
+
+**BROKEN on both sticks: W6 and N11.**  Known fault, not being fixed for now
+(user, 2026-12-27).  Until it is: if the stick says that partition 4 holds
+nothing, or that a stopped run left it unfinished, and it should hold backups,
+don't type `YES`.
 
 On Linux:
 

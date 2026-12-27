@@ -401,7 +401,9 @@ It will:
 - **W5** say before the start what is never saved: ZFS snapshots, holds,
   bookmarks and clones, the contents of ZFS volumes, other boot environments,
   sockets, swap (volumes and boot environments also make it PARTIAL);
-- **W6** keep the older backups on the stick, whatever happens to a new one;
+- **W6** keep the older backups on the stick, whatever happens to a new one
+  (**BROKEN** for a damaged partition 4, known and not fixed for now, user,
+  2026-12-27: stick-promises.md);
 - **W7** ask for `YES` before the first write to the stick, but for its own
   notes in memory;
 - **W8** restore `/`'s own mode, owner, flags, times, ACLs and extended

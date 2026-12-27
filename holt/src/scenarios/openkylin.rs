@@ -727,6 +727,10 @@ fn openkylin_refusals() {
         ),
         "opens with the key file \"/etc/keys/root.key\"",
     );
+    // With no key of it back, no count of the lost keyslots either.
+    let keyed = with(&["storage", "crypttab", "0", "key_file"], Value::from("/etc/keys/root.key"));
+    let notes = openkylin_plan(&keyed, &[]).notes;
+    assert!(!notes.iter().any(|n| n.contains("keyslots a passphrase")), "{notes:?}");
     has(
         &with(
             &["storage", "crypttab", "0", "options"],

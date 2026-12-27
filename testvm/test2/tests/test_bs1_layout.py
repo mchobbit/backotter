@@ -615,6 +615,43 @@ class Older(Compare):
         src["tool"]["features"] = ["whole_disk_content"]
         self.differs(src, dst, "storage.disks.0.partition_table.whole_disk", "storage.disks.0.boot_code.code_b64")
 
+    def test_a_ufs_whose_settings_the_source_lacks(self):
+        """tunefs -p's: {} or nothing in a dump of before 2026-12-27, of a plain UFS
+        and of one on GELI.  ACLs that are on now are said; what the source's dump
+        has is compared."""
+        rule = "a UFS's settings, which the source's older bko-holt didn't record: "
+        off = {"-a": "disabled", "-N": "disabled", "-l": "disabled", "-n": "enabled", "-L": ""}
+        nfs4 = {**off, "-N": "enabled"}
+        for guest, inside, said in (("hardenedbsd15", False, ["/dev/vtbd0p3"]),
+                                    ("freebsd15-geli-ufs", True, ["/dev/vtbd0p3.eli", "/dev/vtbd0p4.eli"])):
+            with self.subTest(guest=guest):
+                def ufs(d, inside=inside):
+                    found = [p["geli"] if inside else p for p in disk(d)["partitions"] if "tunefs" in (p.get("geli") or p)]
+                    self.assertEqual(len(found), len(said))
+                    return found
+                src, dst = pair(guest)
+                self.assertEqual([x["tunefs"] for x in ufs(src)], [{}] * len(said))
+                a, b = ufs(src), ufs(dst)
+                for x in b:
+                    x["tunefs"] = dict(off)
+                self.assertNotIn("NOTE", self.same(src, dst, rule + "; ".join(said)))
+                b[0]["tunefs"] = dict(nfs4)
+                note = " (NOTE: ACLs are on, tunefs -N: check that the source had them)"
+                self.same(src, dst, rule + "; ".join([said[0] + note, *said[1:]]))
+                for x in a:
+                    del x["tunefs"]
+                self.same(src, dst, rule + said[0] + note)
+                # The source's known: a difference, and one the restored system lacks.
+                for x in a:
+                    x["tunefs"] = dict(off)
+                self.differs(src, dst, "storage.disks.0.partitions.2." + ("geli." if inside else "") + "tunefs.-N")
+                self.assertEqual(self.run_tool(dst, pair(guest)[0]).returncode, 1)
+                # Not a UFS on the source: nothing of the new one's is hidden.
+                for x in a:
+                    del x["tunefs"]
+                    x["content"]["type"] = "ext2fs"
+                self.assertIn("tunefs", self.run_tool(src, dst).stdout.partition("DIFF ")[2])
+
     def test_every_section_is_named(self):
         """A section the dump gains goes into ADDED with its day, or a restore of
         every older backup shows it as a difference in each of its fields."""

@@ -97,6 +97,9 @@ struct Seen {
     /// What a load does in place of the scenario's: these events and exit
     /// 1, or it doesn't start.
     load_says: Option<Result<Vec<u8>, String>>,
+    /// What the next loads do in place of the scenario's, in order: these
+    /// events and this exit (None: the scenario's).
+    next_say: VecDeque<Option<(String, i32)>>,
     /// bko-holt's lock, when not the load's own (a lock naming another).
     lock: Option<String>,
     /// Paths that are there (the stick's partition).
@@ -165,6 +168,13 @@ struct Seen {
     /// The status documents as this makes them of the scenario's (recorded
     /// before `marks.snapshot`).
     status: Option<fn(String) -> String>,
+    /// The same for Try again's alone (with `--only-disk`).
+    try_status: Option<fn(String) -> String>,
+    /// bko-holt's log (`Sys::file_mark`), in the RUN_DIR that its api
+    /// document names, which each load makes longer.
+    load_log: Option<(u64, u64, u64)>,
+    /// What the next looks at it find instead, in order.
+    log_looks: VecDeque<Option<(u64, u64, u64)>>,
 }
 
 /// Something another bko-rescue does while the app looks on.
@@ -362,9 +372,13 @@ fn ok(stdout: Vec<u8>) -> Output {
 }
 
 impl Fake {
-    /// The features the api document it answers --version with lists.
+    /// The api document it answers --version with.
+    fn api_doc(&self) -> Vec<u8> {
+        self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)))
+    }
+    /// The features that lists.
     fn api_features(&self) -> Vec<String> {
-        let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+        let v = self.api_doc();
         let v = if self.no_fit { v } else { with_fit(v) };
         let doc = std::str::from_utf8(&v).ok().and_then(|t| crate::json::parse(t.trim()).ok());
         doc.map(|d| d.arr_at(&["features"]).iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
@@ -401,7 +415,7 @@ impl Fake {
         match prog.as_str() {
             "bko-holt" => match a[0].as_str() {
                 "--version" => {
-                    let v = self.version.clone().map(String::into_bytes).unwrap_or_else(|| fixture(&format!("scenarios/{}/01-version/stdout", self.holt)));
+                    let v = self.api_doc();
                     ok(if self.no_fit { v } else { with_fit(v) })
                 }
                 "stick" if a.get(1).map(String::as_str) == Some("--copy") && self.copy.is_some() => {
@@ -534,6 +548,9 @@ impl Fake {
                             stdout = f(0, String::from_utf8(stdout).unwrap()).into_bytes();
                         }
                         if let (Some(f), true) = (seen.status, a.windows(2).any(|w| w == ["--only", "status"])) {
+                            stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
+                        }
+                        if let (Some(f), true) = (seen.try_status, a.windows(2).any(|w| w == ["--only", "status"]) && a.iter().any(|x| x == "--only-disk")) {
                             stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
                         }
                         Output { code: Some(code), stdout, ..Output::default() }
@@ -741,13 +758,21 @@ impl Sys for Fake {
         if let Some(e) = self.seen.borrow().no_start.clone() {
             return Err(e);
         }
+        if let Some(log) = self.seen.borrow_mut().load_log.as_mut() {
+            log.2 += 100;
+        }
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         if let Some(flag) = self.refused_flag(&a) {
             panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
         }
         let call = self.call_seen(&a);
         let says = self.seen.borrow().load_says.clone().transpose()?;
+        let next = self.seen.borrow_mut().next_say.pop_front().flatten();
         let (lines, exit, stderr) = match &call {
+            Some(_) if next.is_some() => {
+                let (events, exit) = next.unwrap();
+                (event_lines(events.as_bytes()), exit, Vec::new())
+            }
             _ if says.is_some() => (event_lines(&says.unwrap_or_default()), 1, Vec::new()),
             Some(d) => {
                 let mut lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
@@ -803,6 +828,15 @@ impl Sys for Fake {
         }
         let b = fs::read(path).ok()?;
         Some(b[b.len().saturating_sub(max)..].to_vec())
+    }
+    fn file_mark(&self, path: &Path) -> Option<(u64, u64, u64)> {
+        let api = crate::json::parse(&String::from_utf8(self.api_doc()).unwrap()).unwrap();
+        if path != Path::new(api.get_str("run_dir").unwrap()).join("log/load.log") {
+            return None;
+        }
+        let mut s = self.seen.borrow_mut();
+        let log = s.load_log;
+        s.log_looks.pop_front().unwrap_or(log)
     }
     fn shell(&mut self) {
         self.seen.borrow_mut().shells += 1;
@@ -7091,6 +7125,9 @@ mod warnings;
 
 // A restore that lacks btrfs snapshots: tests/snapshots.rs.
 mod snapshots;
+
+// Try again before and after Review's erase has begun: tests/start_again.rs.
+mod start_again;
 
 // Backups found on this computer's disks: tests/found.rs.
 mod found;

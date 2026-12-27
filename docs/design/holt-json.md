@@ -927,7 +927,8 @@ Field by field:
   tell them apart and Review asks for the size and model too.
   `refused` is null, or a code and text:
   `boot_disk` (the stick), `running_root`, `in_use` (mounted or swap, so
-  refused even with `--erase`), `use_unknown` (whether it's in use can't
+  refused even with `--erase`; not where all that is mounted is what a killed
+  run of this layout left in `RUN_DIR`), `use_unknown` (whether it's in use can't
   be told: a listing gives no answer; also even with `--erase`),
   `backup_drive` (holds the mount the
   local `--repo` is under: new, a special case of `in_use` with its own
@@ -1099,6 +1100,14 @@ names resolve): `status::rows`, structured.
   mount would fail on a closed container, and Go on's `resume.stages`
   begin with open there (audit review P-2); `next` under `--json` stays
   mount.
+  A target that this session's restore wrote but that shows none of the
+  layout's identifiers (NetBSD, OpenBSD, DragonFly) is a problem, `other`,
+  and `next` is null, while a stage is left to run: Go on gives no `--erase`,
+  and would be refused.  Once every stage is done, and the target still holds
+  what load made there (its `made` mark, layload.md), there is no problem and
+  `all_done` is true; `resume.go_on` stays false, and `why` says so.  Text mode
+  shows the rows and `next:` in both cases.  If it holds anything else, both
+  refuse it.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
@@ -1177,7 +1186,9 @@ names resolve): `status::rows`, structured.
   `containers`: `{source, node}` objects, each device assemble makes
   (its name in the layout, `dm-1`) and the node it's open as here
   (`/dev/mapper/cryptsrv`); `pools` and `mounted`: strings (pool names,
-  mount points).
+  mount points).  `mounted` has what a killed run left mounted in `RUN_DIR`
+  too (a btrfs top level, the keystore; 2026-12-27): it may be all that is
+  open, and `--only close` takes it off.
 - `problems`: the mapping problems status reports today (not-blank left
   out, as now); with any, exit 4 and `stages` empty, as text mode prints
   no rows.
@@ -2223,12 +2234,12 @@ lists every one.
 | `target_too_small` | target.rs `check_target` (smaller, no fit flag) | `disk`, `target`, `target_bytes`, `source_bytes` | the size offer (`sizes`) |
 | `sector_size` | target.rs `check_target` | `disk`, `target`, `here`, `source` | another disk |
 | `read_only` | target.rs `check_target` | `disk`, `target` | another disk |
-| `in_use` | target.rs `check_target` (mounted, swap; or, 2026-12-22, a target this session's restore wrote that is held by something not told for the restore's own: never `held`, whose `--erase` would wipe the restore) | `disk`, `target`, `uses` | another disk, or the shell |
+| `in_use` | target.rs `check_target` (mounted, swap; or, 2026-12-22, a target this session's restore wrote that is held by something not told for the restore's own: never `held`, whose `--erase` would wipe the restore); `release_holders`, for a target with a killed run's mount in `RUN_DIR` that is mounted elsewhere or swap too: `uses` has only those others, which close leaves | `disk`, `target`, `uses` | another disk, or the shell |
 | `use_unknown` | target.rs `check_target`: a listing of what is mounted, swap or an imported pool's gives no answer, asked twice (`--erase` doesn't help; a disk this session's load wrote itself passes) | `disk`, `target`, `why` | disconnect a disk that is failing, or restart, then try again |
 | `held` | target.rs `check_target` (without `--erase`) | `disk`, `target`, `uses` | `--erase` (Review's typed serial) |
 | `not_blank` | target.rs `check_target` (not of a target this session's restore wrote: that is `other`, with no `--erase`) | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |
-| `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first (Try again offers it) |
+| `ours_busy` | target.rs `release_holders` ("load's own is on it") | `disk`, `target` | `--only close` first: Start again runs it before `partition` while status's `open` says anything is open; Try again does the same until the partition stage has ended; after that it follows `resume.stages` or `next`, and adds no close before them |
 | `fitted_other_pct` | target.rs `fitted_already` (a table this layout's fit wrote with another percentage, or with `fill`) | `disk`, `target`, `partition`, `bytes`, `flag` (the flag that wrote it, always one flag a client can pass back: the record's `fit` line, else the least `--fit SRC=PCT` or `--fit SRC=fill` that gives that table; the text adds "or --fit-largest 8 on this disk" where that writes the same) | the same fit as before, or `--erase` to start again |
 | `erase_not_target` | target.rs `map_disks` | `target` | internal |
 | `duplicate_vg` | target.rs `map_disks` | `vg`, `dev`, `disks` | disconnect that disk, or the shell |
@@ -2302,6 +2313,11 @@ wiped), `release` (what holds a target is stopped first), `source_empty`
 container, and what of the source's isn't kept),
 `luks_integrity_dropped` (`dev`: a LUKS2 container with inline integrity,
 the requirement `inline-hw-tags`, made anew without it),
+`luks_keyslots_lost` (`dev`, `keyslots`, `back`: a LUKS container made
+anew whose header had `keyslots` keyslots a passphrase or key file opens
+(a token's own, in `tokens`, not counted; a passphrase's that deepin's token
+or a `luks2-keyring` one marks is), and the most that come back, `back`; not
+where a note of code `other` says so already),
 `kept_header_requirement` (`dev`, `requirements`: a kept LUKS2 header's
 that not every cryptsetup restores), `reformat` (`mount`,
 `from`, `to`), `token`
@@ -2381,7 +2397,7 @@ written back").  Done's
 
 | Code | When | Screen |
 |---|---|---|
-| `cmd_failed` | a command exited non-zero; or, of no step (`n`, `program` and `argv` null), `restore` or `boot` can't take off a btrfs top level that a killed run left mounted, as `text` says | its program's help text, else the general one |
+| `cmd_failed` | a command exited non-zero; or, of no step (`n`, `program` and `argv` null), `restore`, `boot` or `close` can't take off a btrfs top level (`close`: or the keystore) that a killed run left mounted, as `text` says | its program's help text, else the general one |
 | `wrong_passphrase` | `cryptsetup open` exits 2 in `assemble` or `open` (*Check* GELI's `attach` and bioctl's codes at RT10f) | ask again |
 | `archiver_failed` | the archiver exited non-zero; `tail` has its stderr (its `restore --help` check, which only a newer archiver passes, is `cmd_failed`) | Try again (the copy runs again) |
 | `efi_vars` | a step that writes UEFI variables (`efibootmgr`, or a `grub-install` for an `*-efi` target without `--no-nvram`) failed and `here.efivars` is false | Install without an entry |

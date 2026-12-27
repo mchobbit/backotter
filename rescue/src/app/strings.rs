@@ -1940,12 +1940,34 @@ pub fn minutes_left(n: u64) -> String {
 }
 pub const LESS_THAN_A_MINUTE: &str = "less than a minute left";
 pub const STOP_TITLE: &str = "Stop the restore?";
-pub fn stop_text(name: &str, copying: bool) -> String {
+/// What `stop_text` says of the disks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Erase {
+    /// The erase that Review confirmed hasn't begun.  The restore goes on
+    /// while the question is open, so it says when that was.
+    NotYet,
+    /// Its partition stage has begun, and not ended.
+    Begun,
+    /// The same, or not yet, and Shell was opened since Review.
+    Asked,
+    /// It is over, or none was confirmed.
+    Over,
+}
+pub fn stop_text(name: &str, copying: bool, erase: Erase) -> String {
     let first = if copying {
         "Your files are being copied back.  Stop interrupts the copy now; at any other step, the command running is let finish first."
     } else {
         "Stop lets the command running now finish, then stops.  The copy of your files, if it is running, is interrupted at once."
     };
+    let then = match erase {
+        Erase::Over => None,
+        Erase::NotYet => Some("When this question opened, the disks had not been erased yet.  On the next screen, Try again starts again and erases them."),
+        Erase::Begun => Some("The disks may be erased by then.  On the next screen, Try again starts again and erases them."),
+        Erase::Asked => Some("The disks may be erased by then.  On the next screen, Try again asks you to confirm the disks again."),
+    };
+    if let Some(then) = then {
+        return format!("{first}\n\n{then}\n\n{BACKUP_SAFE}");
+    }
     format!("{first}\n\nThe disks are then half written: {name} won't start from them.  The next screen can go on from where it stopped while this computer stays on; after a restart, the restore may have to start again from the beginning.\n\n{BACKUP_SAFE}")
 }
 pub const DRY_STOP_TITLE: &str = "Stop the dry run?";
@@ -2158,6 +2180,10 @@ pub const BTN_HELP: &str = "Help";
 pub const FAILURE_KEYS: &str = "Tab: buttons | Enter: press | h: help | r: report | s: shell";
 pub const POWER_OFF_TITLE: &str = "Turn the computer off?";
 pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart, the restore may have to start again from the beginning: what this session knows of them goes with the power.";
+/// The same before the erase that Review confirmed has begun.
+pub const POWER_OFF_NOT_ERASED: &str = "The disks stay as they are.  They have not been erased yet.  After a restart, the restore has to start again from the beginning.";
+/// And where they may have been erased, or not, or written by something else.
+pub const POWER_OFF_UNSURE: &str = "The disks stay as they are.  After a restart, the restore may have to start again from the beginning.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
 pub const MAY_RUN_TITLE: &str = "the restore may be running";
 /// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
@@ -2209,6 +2235,9 @@ pub fn moved_unknown(node: &str) -> String {
 }
 pub const MOVED_WHY: &str = "Try again writes only the disks whose confirmation you typed, as they were then.  Another disk may have taken one's name, or a disk was added or taken out.";
 pub const MOVED_TODO: &str = "Go back to Disks, choose the disks again, and confirm them on Review.  Nothing more was written.";
+/// Disks' notice after a Try again that can't tell what became of the disks
+/// since Review (`restore::Wipe::Unsure`).
+pub const WIPE_UNSURE: &str = "These disks may have changed since you confirmed them: confirm again.";
 pub const BTN_FIRST: &str = "First screen";
 pub const ATTACHED_NO_RETRY: &str = "This restore was started by an earlier bko-rescue, so it can't be tried again from here: start again from the first screen.";
 
@@ -2245,6 +2274,14 @@ pub fn stopped_why(copying: bool) -> String {
     format!("the command that was running was let finish{}, and nothing ran after it.", if copying { " (the copy of your files was interrupted)" } else { "" })
 }
 pub const STOPPED_TODO: &str = "Try again goes on from where it stopped, while this computer stays on.";
+/// The same, and `GENERAL_TODO`'s first sentence, before the erase that
+/// Review confirmed has begun: Try again does it.
+pub const TODO_START_AGAIN: &str = "Try again starts again and erases the disks.  They have not been erased yet.";
+/// Once it has begun, and not ended.
+pub const TODO_ERASE_AGAIN: &str = "Try again starts again and erases the disks.";
+/// Where it asks first (Shell was opened, or another load was running).
+pub const TODO_CONFIRM_AGAIN: &str = "Try again asks you to confirm the disks again.";
+pub const GENERAL_TODO_REPORT: &str = "If it fails the same way, make a report.";
 pub const CHECKS_TITLE: &str = "bko-holt's checks stopped it";
 pub const CHECKS_WHY: &str = "bko-holt checks everything before it writes anything, and stops at the first thing it can't do as the backup was.";
 pub const CHECKS_TODO: &str = "Go back and change what it names, or make a report.";
@@ -2564,7 +2601,7 @@ pub const ALL: &[&str] = &[
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, BTN_WARNINGS, WARNINGS_KEY, WARNINGS_TITLE, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
     STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
-    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, STOPPED_TODO, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE,
+    STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, WIPE_UNSURE, STOPPED_TODO, TODO_START_AGAIN, TODO_ERASE_AGAIN, TODO_CONFIRM_AGAIN, POWER_OFF_NOT_ERASED, POWER_OFF_UNSURE, GENERAL_TODO_REPORT, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE,
 ];
 
 #[cfg(test)]
@@ -2647,7 +2684,10 @@ mod tests {
             login_text("nas.local", "root"),
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),
-            stop_text("lovelace", true),
+            stop_text("lovelace", true, Erase::Over),
+            stop_text("lovelace", true, Erase::NotYet),
+            stop_text("lovelace", true, Erase::Begun),
+            stop_text("lovelace", true, Erase::Asked),
             problem_title(MAY_RUN_TITLE),
             may_run("bko-rescue-load-411-1", "no answer in 60 s"),
             may_run_yet("lovelace", "bko-rescue-load-411-1"),

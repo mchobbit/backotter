@@ -14,8 +14,11 @@
 #   rescuer.sh sets N...             these sets, as tar on stdout
 #   rescuer.sh layout                make the layout
 #   rescuer.sh accept                accept it, as a front end does
+#   rescuer.sh room                  whether the files fit on the accepted layout, and a
+#                   check of the whole backup; nothing if that is a step of the page
 #   rescuer.sh steps [LOAD-OPTION...]   the steps that the accepted page prints, as
-#                   printed; each `load` with the options as well
+#                   printed; each `load` with the options as well, and with those in LOAD,
+#                   which don't mean a larger disk
 #   rescuer.sh check                 bko-mondo check, of the whole backup
 #   rescuer.sh unpack DISK           all of it, without a layout, onto one new ext4 on
 #                   DISK, and fsmeta's record of that in dst.json.gz (old.sh)
@@ -120,8 +123,16 @@ accept() {
 fits() { awk '/^Room for the files:/ { on = 1; next } !NF { on = 0 }
     on && / the files take about / { n++; if (!/: they fit$/) bad = 1 } END { exit bad || !n }' "$1"; }
 
+room() {
+    local a rc; mapfile -t a < <(medium_args)
+    ! grep -qE '^  bko-mondo check --layout ' out/accept.out || return 0
+    t room bko-mondo check --layout "$L" "${a[@]}"; rc=$?
+    [ $rc = 0 ] || { [ $rc = 4 ] && fits out/room.out; }
+}
+
 steps() {
-    local n=0 line name cmd rc
+    local n=0 line name cmd rc more
+    read -ra more <<< "${LOAD:-}"
     grep -E '^  bko-(mondo|holt) ' out/accept.out > out/page-steps
     while read -r line; do
         n=$((n + 1))
@@ -133,7 +144,7 @@ steps() {
         *"--through mount"*) name=mount ;; *"--only "*) name=${line##*--only }; name=${name%% *} ;;
         *) name=plan ;;
         esac
-        read -ra cmd <<< "$line"; [[ $line != *"bko-holt load"* ]] || cmd+=("$@")
+        read -ra cmd <<< "$line"; [[ $line != *"bko-holt load"* ]] || cmd+=("${more[@]}" "$@")
         t "$name" "${cmd[@]}"; rc=$?
         # How full the file systems got.
         [ "$name" != unpack ] || df -B1 --output=target,size,used,avail,itotal,iused | grep -E '^Mounted|^/mnt/bko-target' > out/df-unpack
@@ -172,6 +183,6 @@ record)
     [ -z "${SINCE:-}" ] || find $T -newerct "@$SINCE" -printf '%P\0' > changed || rc=1
     umount -R $T; vgchange -qan > /dev/null 2>&1; exit $rc ;;
 mount) shift; mount_tree "$@" ;;
-media | keep | sets | layout | accept | steps | check | unpack) "$@" ;;
+media | keep | sets | layout | accept | room | steps | check | unpack) "$@" ;;
 *) sed -n '2,/^set /s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

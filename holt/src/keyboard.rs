@@ -2674,7 +2674,7 @@ mod tests {
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut none: Vec<Value> = Vec::new();
-            crate::lukskeys::record(&sys, &mut [&mut none], &crate::json::parse(tab).unwrap(), &[]);
+            crate::lukskeys::record(&sys, &mut [&mut none], &crate::json::parse(tab).unwrap(), &Value::Null, &[]);
             opens(&sys, &calls)
         };
         let keyed = r#"[{"resolves_to":"vda2","key_file":"/etc/keys/root.key"}]"#;

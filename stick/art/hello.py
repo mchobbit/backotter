@@ -6,8 +6,8 @@ The files, in stick/grub/themes/hello/ (sizes in design pixels: a 1080-pixel-hig
   otter.jpg            the wall, the ledge and the otter, 2520x1080 (21:9); no words.  GRUB keeps
                        its whole height on every screen up to that shape and cuts the sides
   upright.jpg          the same for upright screens, the otter below the menu; stretched to the screen
-  terminal.jpg         the same room with the light out, small and out of focus: behind GRUB's
-                       text (after Enter, "c" and "e"), stretched to the screen
+  terminal.jpg         the same wall and ledge in the evening, without the otter, small: behind
+                       GRUB's text (after Enter, "c" and "e"), stretched to the screen
   and at each of S per cent (hello_layout.py's SCALES), drawn for that size, never scaled:
   helloS.png           the name and the greeting
   rowsS.png            the first screen's rows: their icons and words, above the selection
@@ -32,9 +32,9 @@ from PIL import Image
 import hello_layout as at
 from grub_menus import FIRST_ROWS, OPTION_ROWS, UEFI_ROWS
 from grub_pieces import LATO, OFF, QUICKSAND, blank, box_files, card, encode, icon, keycap, strip
-from painter import SS, Group, Lin, Rad, T, blur, ell, line, opaque, rgb, rr, spl, straight, sym, taper
+from painter import SS, Group, Lin, Rad, T, ell, line, opaque, rr, spl, straight, sym, taper
 
-X0, X1, W, H = *at.WIDE[:2], 1920, 1080   # the picture's sides; x 0 to W is a 16:9 screen
+H = 1080                                # the picture's height, in design pixels
 LEDGE = at.LEDGE                        # the ledge's upper edge
 INK, SOFT, SUB, QUIET, RUST = "#33231A", "#6A5546", "#62493A", "#75604F", "#A8481C"
 # One tint, lighter and darker: GRUB's JPEG reader counts tints in whole steps, and a slow change of
@@ -215,17 +215,25 @@ def room(x0, x1, x, y, size):
     return g
 
 
-def night(g):
-    """The 16:9 part of the picture G with the light out, 480x270 and out of focus: all in the tint of the
-    screen after it (plymouth's #1F2937), and dark enough for GRUB's grey text everywhere.  The
-    same room, so the step from the light menu is a lamp going out, not another picture.  GRUB
-    stretches it to upright screens too, and so far out of focus the tall otter there stays vague."""
-    a = np.stack([blur(np.ascontiguousarray(g.a[:, -X0 * SS:(W - X0) * SS, i]), 14 * SS) for i in range(3)], -1)
-    light = np.array([.299, .587, .114], np.float32)
-    tint = rgb("#1F2937") - rgb("#1F2937") @ light
-    a = tint + (.082 + .155 * (a @ light) ** 1.15)[..., None]
-    ch = [np.asarray(Image.fromarray(a[..., i].astype(np.float32)).resize((480, 270), Image.BOX)) for i in range(3)]
-    return opaque(np.stack(ch, -1))
+def lamp(x, y):
+    """The evening's light on the wall and the ledge at X, Y (design pixels), 0 to 1."""
+    return np.clip(1 - ((x - 1420) / 1330) ** 2 - ((y - 700) / 980) ** 2, 0, 1) ** 2
+
+
+def night():
+    """The same wall and ledge in the evening, 384x216: the otter has gone, and a lamp out of sight
+    leaves a warm, soft light where it was.  At the left it is as good as the screen after it (plymouth's
+    #1F2937), so the step from the light menu is a calm one; and it is dark enough for GRUB's grey
+    text everywhere.  Nothing in it has a shape that GRUB could spoil by stretching it to upright screens."""
+    y, x = ((np.mgrid[:216, :384] + .5) * H / 216).astype(np.float32)
+    lit = lamp(x, y)
+    top = 1 / (1 + np.exp(np.minimum((LEDGE - y) / 5, 50)))         # 0 on the wall, 1 on the ledge
+    tone = .1363 + .0945 * lit + top * (.008 + .008 * lit) - (1 - top) * .028 * np.exp(-np.maximum(LEDGE - y, 0) / 22)
+    # As a JPEG has it: red and blue against the tone.  From slate on, red gains as much as blue loses, and
+    # the two add up to a whole number.  Then GRUB, which counts in whole steps, takes both at the same
+    # places, and no rings of pink and green show.
+    red, blue = (-5.75 + 17.4 * lit) / 255, (8.75 - 17.4 * lit) / 255
+    return opaque(np.stack([tone + 1.402 * red, tone - .714 * red - .344 * blue, tone + 1.772 * blue], -1))
 
 
 # --- The menu's pieces -----------------------------------------------------------------------
@@ -357,7 +365,8 @@ def pieces():
 # screens the otter, below the card and above the key line.
 PROBES = (lambda x, y, w, h: 1330 < x < w / 2 + .62 * h and .13 * h < y,
           lambda x, y, w, h: .57 * h < y < .93 * h,
-          True)
+          True,
+          lambda x, y, w, h: not .05 < lamp(1920 * x / w, H * y / h) < .8)      # terminal.jpg's dark side, and its light
 
 
 def write_themes(d):
@@ -368,7 +377,7 @@ def outputs():
     """{path in the theme: bytes}."""
     g = room(*at.WIDE)
     wide = opaque(g.small())
-    files = {"otter.jpg": encode(wide, 84, True), "terminal.jpg": encode(night(g), 95, True)}
+    files = {"otter.jpg": encode(wide, 84, True), "terminal.jpg": encode(night(), 95, True)}
     u = room(*at.UPRIGHT_ROOM)
     # On an upright screen the strip at the left covers more of this narrow picture (32 of 600 pixels are
     # 36 of its 675): up to there plain wall and ledge, and at the right the same.

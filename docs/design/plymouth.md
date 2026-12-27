@@ -1013,10 +1013,14 @@ the $bko_entry line                    (still last)
     The submenu then takes options.txt, which shows GRUB's own titles in
     Unifont 16. If theme.txt's list is different, the build stops. Any design
     can have such files: Golden River could too, and has none so far.
-  - *After Enter* the same room is dark, in the tint of the splash's #1F2937,
-    with the otter still there, out of focus. So the step from the light menu
-    to the splash looks like a lamp that goes out. On upright screens GRUB
-    stretches this picture, and the otter looks tall and thin.
+  - *After Enter* it is evening: the same wall and ledge, dark, with the soft,
+    warm light of a lamp where the otter was. The left side is nearly the
+    splash's #1F2937, so the step from the light menu to the splash is a calm
+    one. The otter is not there: in the first version its face, dark and out of
+    focus, seemed to stare. GRUB stretches this picture on upright screens, and
+    nothing in it has a shape that this could spoil. The light must stay warm
+    and clearly lighter than the left side: that is how `boot-test.py` tells
+    this screen from the splash.
   - *The countdown* is at the top right.
   - *Cost* (one KVM host, 2026-12-27; the old blue-grey theme in brackets).
     The menu is on the screen 0.6 to 0.8 s later than with the old theme:
@@ -1489,7 +1493,8 @@ img-publish.
   names the one to show.
 - **OQ22. Should the splash get GRUB's look?** Open. The menu is now a warm
   picture and the splash after it a flat blue-grey. The dark picture that GRUB
-  shows after Enter softens the change. Hello's is blue-grey already.
+  shows after Enter softens the change. Hello's goes from a warm light to the
+  splash's blue-grey.
 
 ## Order of work (after approval; source changes by High-effort Opus subagents)
 

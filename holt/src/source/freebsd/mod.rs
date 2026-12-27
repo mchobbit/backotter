@@ -1,0 +1,1696 @@
+//! `source open` on the FreeBSD rescue stick: the PC's own FreeBSD, `GhostBSD`
+//! or `HardenedBSD`, on UFS or ZFS without encryption, found on the internal
+//! disks and mounted read-only under the altroot as it would mount itself
+//! (docs/design/freebsd-stick-backup.md, section 4).  `dump --altroot`
+//! (`crate::other::tree`) and the backup then read it there.
+//!
+//! Nothing is written to the PC's disks.  FreeBSD has no `blockdev --setro`;
+//! what keeps the disks as they are is that every device is opened for
+//! reading only: UFS and FAT by `mount -o ro`, a pool by `zpool import -N -o
+//! readonly=on -o cachefile=none`.  No other tool is given one of them, and
+//! none that loads a GEOM module (`gmirror`, `graid`): those write to the
+//! disks they find.
+//!
+//! What the PC opens at a normal start is opened, or the open is refused,
+//! naming what it was.  Each step is in the state file before it is taken,
+//! and is undone by the same `close` as on Linux.
+
+mod disks;
+#[cfg(test)]
+mod tests;
+
+use super::close;
+use super::host::{Host, Out};
+use super::open::{Opts, R, refuse, refuse_dev};
+use super::state::{State, Step};
+use crate::bytes::{FileSource, OffsetSource};
+use crate::json::{Obj, Value};
+use crate::load::jsonout;
+use crate::mounts::{self, FstabEntry};
+use crate::other::freebsd::{disks as list_disks, geom_disks, part_name, resolve};
+use crate::other::{Found, RawDisk, glabel, parse_diskinfo_v, read_disk, tree, try_open};
+use crate::sys::Sys;
+use disks::{Holds, Listed, Member, Place, failed, look, place};
+
+/// Our files: the rescue system has no /run, and its /var is in memory.
+pub const RUN_DIR: &str = "/var/run/bko-holt";
+pub const STATE: &str = "/var/run/bko-holt/source.json";
+pub const WORK: &str = "/var/run/bko-holt/source";
+pub const LOG: &str = "/var/run/bko-holt/source.log";
+
+pub const USAGE: &str = "Usage: bko-holt source open [--altroot DIR] [--json]
+       bko-holt source close [--json]
+
+open: finds the PC's internal disks and the one FreeBSD, GhostBSD or
+HardenedBSD installed on them, and mounts it read-only at the altroot, with
+everything it mounts itself at a normal start, for a backup or `bko-holt dump
+--altroot` to read.  Nothing is written to the PC's disks.  USB disks and
+memory cards are left out, and listed.  What this version doesn't take is
+refused by name, and everything opened is closed again: encryption (GELI, ZFS),
+RAID (gmirror and the like, the firmware's), a ZFS pool with a missing disk, a
+disk without a GPT, a file system that wasn't shut down properly or that the
+system doesn't mount, Linux, Windows, or two systems.
+
+close: closes what open opened, last first.  It can be run again at any time,
+also after an open that was stopped half-way.
+
+  --altroot DIR    where the installed system is mounted (default
+                   /mnt/bko-src): an empty directory, not a mount point,
+                   given by its real path
+  --json           one bko-holt-source document on standard output
+                   (docs/design/holt-json.md)
+  -h, --help       show this help
+
+What is open is recorded in /var/run/bko-holt/source.json, each command in
+/var/run/bko-holt/source.log.  Run it as root, on the rescue stick.
+
+Exit status: 0 opened (or closed, or nothing was open), 1 refused (with
+everything opened closed again) or a step couldn't be undone (the state
+file keeps it for another close), 2 bad arguments or not root.
+";
+
+/// The file systems the kernel makes in memory, or shows other files by:
+/// nothing of theirs is on a disk.
+const PSEUDO: &[&str] = &[
+    "autofs",
+    "devfs",
+    "fdescfs",
+    "linprocfs",
+    "linsysfs",
+    "mfs",
+    "mqueuefs",
+    "nullfs",
+    "procfs",
+    "tmpfs",
+    "unionfs",
+];
+/// Where rc(8) reads its settings, for `zfs_enable`.
+const RC_CONF: [&str; 5] = [
+    "/etc/defaults/rc.conf",
+    "/etc/defaults/vendor.conf",
+    "/etc/rc.conf",
+    "/etc/rc.conf.local",
+    "/etc/rc.conf.d/zfs",
+];
+const NETWORK: &[&str] = &["nfs", "oldnfs", "newnfs", "nfsv4", "smbfs", "p9fs"];
+
+/// A dataset of an open pool.
+#[derive(Debug, Clone, Default)]
+struct Dataset {
+    name: String,
+    /// `on`, `off`, `noauto`.
+    canmount: String,
+    /// As the PC has it, the altroot taken off; `none`, `legacy`.
+    mountpoint: String,
+    jailed: bool,
+    size: u64,
+}
+
+impl Dataset {
+    fn pool(&self) -> &str {
+        self.name.split('/').next().unwrap_or("")
+    }
+    fn has_path(&self) -> bool {
+        self.mountpoint.starts_with('/')
+    }
+}
+
+/// Where the installed system's `/` is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Root {
+    Ufs(String),
+    Zfs(String),
+}
+
+impl Root {
+    fn says(&self) -> String {
+        match self {
+            Self::Ufs(p) => format!("/dev/{p}"),
+            Self::Zfs(d) => format!("the ZFS dataset {d}"),
+        }
+    }
+}
+
+/// A file system mounted in the tree.
+#[derive(Debug, Clone)]
+struct Mounted {
+    /// As the PC names it.
+    at: String,
+    source: String,
+    /// The partition, for one that is on one.
+    part: Option<String>,
+}
+
+type Seen = Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)>;
+
+/// The systems the opener reads files of: the rescue system itself (""), or
+/// the one mounted at a directory (`Sys::with_tree`).
+pub type SysAt<'a> = &'a dyn Fn(&str) -> Sys;
+
+struct Opener<'a> {
+    h: &'a dyn Host,
+    o: &'a Opts,
+    sys_at: SysAt<'a>,
+    /// The rescue system.
+    here: Sys,
+    /// The installed one, at the altroot.
+    tree: Sys,
+    state: State,
+    /// Whether the state file is this open's.
+    created: bool,
+    conftxt: String,
+    /// The internal disks' names.
+    internal: Vec<String>,
+    /// Every disk with a medium, but the stick.
+    seen: Seen,
+    stick: Vec<String>,
+    left_out: Vec<String>,
+    /// What each device on the internal disks holds.
+    holds: Vec<(String, Holds)>,
+    members: Vec<Member>,
+    pools: Vec<String>,
+    datasets: Vec<Dataset>,
+    fstab: Vec<FstabEntry>,
+    /// Its fstab's own line for `/`, read while `/` was looked for.
+    root_line: Option<FstabEntry>,
+    mounted: Vec<Mounted>,
+    // The document's.
+    disk_info: Vec<Value>,
+    left_info: Vec<Value>,
+    opened: Vec<Value>,
+    root: Value,
+    mounts: Vec<Value>,
+    unmounted: Vec<Value>,
+    notes: Vec<String>,
+}
+
+/// `source open` on `FreeBSD`: the exit status and the document.
+#[allow(clippy::many_single_char_names)]
+pub fn open(h: &dyn Host, o: &Opts, sys_at: SysAt<'_>) -> (u8, Value) {
+    let mut op = Opener::new(h, o, sys_at);
+    let lock = h.lock(&super::lock_path(&o.state_path));
+    let r = match &lock {
+        Ok(Some(_)) => op.run(),
+        Ok(None) => refuse("busy", "another bko-holt source open or close is running"),
+        Err(e) => refuse("state_unwritable", format!("the lock can't be taken: {e}")),
+    };
+    let (code, refused, closed) = match r {
+        Ok(()) => (0u8, Vec::new(), close::Closed::default()),
+        Err(f) => {
+            h.log(&format!("refused ({}): {}", f.code, f.text));
+            let c = if op.created {
+                close::close_steps(h, &mut op.state, false)
+            } else {
+                close::Closed::default()
+            };
+            let r = Obj::new()
+                .set("code", f.code)
+                .set("text", f.text.as_str())
+                .set("dev", f.dev.clone())
+                .build();
+            (1, vec![r], c)
+        }
+    };
+    let doc = jsonout::header(super::DOC)
+        .set("action", "open")
+        .set("ok", code == 0)
+        .set("altroot", o.altroot.as_str())
+        .set("state_file", o.state_path.as_str())
+        .set("disks", op.disk_info.clone())
+        .set("left_out", op.left_info.clone())
+        .set("dump_exclude", op.left_out.clone())
+        .set("opened", op.opened.clone())
+        .set("root", op.root.clone())
+        .set("mounts", op.mounts.clone())
+        .set("extra", Vec::<Value>::new())
+        .set("degraded", Vec::<Value>::new())
+        .set("unmounted", op.unmounted.clone())
+        .set("notes", op.notes.clone())
+        .set("refused", refused)
+        .set("closed", closed.undone.clone())
+        .set("close_problems", super::problems_json(&closed.problems))
+        .build();
+    drop(lock);
+    (code, doc)
+}
+
+impl<'a> Opener<'a> {
+    fn new(h: &'a dyn Host, o: &'a Opts, sys_at: SysAt<'a>) -> Self {
+        Self {
+            h,
+            o,
+            sys_at,
+            here: sys_at(""),
+            tree: sys_at(&o.altroot),
+            state: State {
+                path: o.state_path.clone(),
+                altroot: o.altroot.clone(),
+                etc_upper: None,
+                tree_esps: Vec::new(),
+                tree_bes: Vec::new(),
+                view: Vec::new(),
+                opening: true,
+                steps: Vec::new(),
+            },
+            created: false,
+            conftxt: String::new(),
+            internal: Vec::new(),
+            seen: Vec::new(),
+            stick: Vec::new(),
+            left_out: Vec::new(),
+            holds: Vec::new(),
+            members: Vec::new(),
+            pools: Vec::new(),
+            datasets: Vec::new(),
+            fstab: Vec::new(),
+            root_line: None,
+            mounted: Vec::new(),
+            disk_info: Vec::new(),
+            left_info: Vec::new(),
+            opened: Vec::new(),
+            root: Value::Null,
+            mounts: Vec::new(),
+            unmounted: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn run(&mut self) -> R<()> {
+        self.start()?;
+        self.find_disks()?;
+        self.not_in_use()?;
+        self.read_disks()?;
+        self.import_pools()?;
+        self.list_datasets()?;
+        let root = self.find_root()?;
+        self.mount_root(&root)?;
+        self.which_system()?;
+        self.mount_fstab(false)?;
+        self.mount_datasets(&root)?;
+        self.mount_fstab(true)?;
+        self.covered()?;
+        self.not_saved(&root)?;
+        self.as_dump_sees()?;
+        self.not_stopped()?;
+        self.state.opening = false;
+        self.save()
+    }
+
+    // ---- steps and commands ---------------------------------------------------
+
+    fn note(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        self.h.log(&format!("note: {s}"));
+        self.notes.push(s);
+    }
+
+    fn save(&self) -> R<()> {
+        self.state
+            .save(self.h, false)
+            .map_err(|e| failed("state_unwritable", "the state file can't be written", &e))
+    }
+
+    /// Refuses to go on once a stop signal has come.
+    fn not_stopped(&self) -> R<()> {
+        match self.h.stopped() {
+            None => Ok(()),
+            Some(sig) => refuse("stopped", format!("stopped by {sig}")),
+        }
+    }
+
+    /// STEP recorded, then taken by ARGV.  A command that fails has its step
+    /// undone at once; one that can't be stays recorded, for the close.
+    fn act(&mut self, step: &Step, argv: &[&str]) -> R<Result<(), Out>> {
+        self.not_stopped()?;
+        self.state.steps.push(step.clone());
+        self.save()?;
+        let out = self.h.run(argv);
+        if out.ok() {
+            return Ok(Ok(()));
+        }
+        self.undo_last(step)?;
+        Ok(Err(out))
+    }
+
+    /// STEP, the last one recorded, undone and its record dropped.
+    fn undo_last(&mut self, step: &Step) -> R<()> {
+        if let Err(e) = close::undo(self.h, step) {
+            return refuse(
+                "close_failed",
+                format!("`{}` failed: {e}", step.undo_words()),
+            );
+        }
+        self.state.steps.pop();
+        self.save()
+    }
+
+    fn must(&self, code: &'static str, argv: &[&str]) -> R<String> {
+        let o = self.h.run(argv);
+        if o.ok() {
+            return Ok(o.stdout);
+        }
+        refuse(
+            code,
+            format!("{} failed: {}", super::shell_words(argv), o.why()),
+        )
+    }
+
+    // ---- before anything is opened ----------------------------------------------
+
+    fn start(&mut self) -> R<()> {
+        self.leftovers()?;
+        for dir in [&self.o.work, &self.o.altroot] {
+            self.h
+                .mkdir(dir)
+                .map_err(|e| failed("state_unwritable", "a folder can't be made", &e))?;
+        }
+        let alt = &self.o.altroot;
+        let real = self.h.realpath(alt);
+        let why = if real.as_deref() != Some(alt.as_str()) {
+            Some("isn't given by its real path")
+        } else if !plain(alt) {
+            Some("has a character in its name that mount(8) doesn't list safely")
+        } else if self.is_mounted(alt)? {
+            Some("is a mount point already")
+        } else if self.h.empty(alt) != Some(true) {
+            Some("isn't an empty folder")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return refuse("altroot_unsafe", format!("--altroot {alt} {why}"));
+        }
+        self.state
+            .save(self.h, true)
+            .map_err(|e| failed("state_unwritable", "the state file can't be written", &e))?;
+        self.created = true;
+        Ok(())
+    }
+
+    /// What another open left: one that finished is still open; one that was
+    /// killed half-way (nobody holds the lock) is closed first.
+    fn leftovers(&mut self) -> R<()> {
+        let found = State::load(self.h, &self.o.state_path).map_err(|e| {
+            failed(
+                "already_open",
+                "the state file of an earlier open is damaged",
+                &e,
+            )
+        })?;
+        let Some(mut st) = found else { return Ok(()) };
+        if !st.opening {
+            return refuse(
+                "already_open",
+                format!(
+                    "the installed system is open already, at {}: run `bko-holt source close` first",
+                    st.altroot
+                ),
+            );
+        }
+        let c = close::close_steps(self.h, &mut st, false);
+        if let Some((step, why)) = c.problems.first() {
+            return refuse(
+                "close_failed",
+                format!("an earlier open was stopped half-way, and `{step}` failed: {why}"),
+            );
+        }
+        self.note("an earlier open was stopped half-way: what it had opened is closed");
+        Ok(())
+    }
+
+    fn is_mounted(&self, target: &str) -> R<bool> {
+        self.h
+            .mounted(target)
+            .map_err(|e| failed("command_failed", "the mount table can't be read", &e))
+    }
+
+    // ---- the disks ----------------------------------------------------------------
+
+    fn find_disks(&mut self) -> R<()> {
+        self.conftxt = self.must("command_failed", &["sysctl", "-n", "kern.geom.conftxt"])?;
+        let geom = geom_disks(&self.conftxt);
+        let table = mounts::parse_fstab(&self.must("command_failed", &["mount", "-p"])?);
+        // (`dump --altroot` finds the stick by the same rule.)
+        self.stick = table
+            .iter()
+            .find(|m| m.file == "/")
+            .map(|m| under(&geom, &m.spec))
+            .unwrap_or_default();
+        if self.stick.is_empty() {
+            return refuse(
+                "stick_unknown",
+                "it can't be told which disk this rescue system runs from, so which disks are the PC's: no disk is under its own /",
+            );
+        }
+        let names = self.must("command_failed", &["sysctl", "-n", "kern.disks"])?;
+        let mut names: Vec<&str> = names
+            .split_whitespace()
+            .filter(|n| !n.starts_with("cd") && !n.starts_with("md"))
+            .collect();
+        names.sort_by(|a, b| crate::sys::natural_cmp(a, b));
+        let all = list_disks(&self.here);
+        for name in names {
+            if self.stick.iter().any(|s| s == name) {
+                continue;
+            }
+            self.sort_disk(name, all.iter().find(|d| d.name == name))?;
+        }
+        if self.internal.is_empty() {
+            return refuse(
+                "no_disk",
+                "no internal disk was found in this PC (USB disks and memory cards don't count)",
+            );
+        }
+        Ok(())
+    }
+
+    /// Disk NAME among the PC's own or among those left out; D: what
+    /// `diskinfo` says of it.
+    fn sort_disk(&mut self, name: &str, d: Option<&RawDisk>) -> R<()> {
+        let dev = format!("/dev/{name}");
+        let info = self.h.run(&["diskinfo", "-v", name]);
+        let (Some(d), true) = (d, info.ok()) else {
+            // A card reader without a card.
+            let reader = name.starts_with("da") || name.starts_with("mmcsd");
+            if reader && info.stderr.contains("not configured") {
+                self.left_info.push(
+                    Obj::new()
+                        .set("name", name)
+                        .set("dev", dev.as_str())
+                        .set("why", "nothing is in it")
+                        .build(),
+                );
+                return Ok(());
+            }
+            return refuse_dev(
+                "disk_unreadable",
+                &dev,
+                format!("the disk {dev} can't be read: {}", info.why()),
+            );
+        };
+        let attachment = parse_diskinfo_v(&info.stdout)
+            .into_iter()
+            .find(|(k, _)| k == "Attachment")
+            .map(|(_, v)| v);
+        let j = Obj::new()
+            .set("name", name)
+            .set("dev", dev.as_str())
+            .set("serial", d.serial.clone())
+            .set("model", d.model.clone())
+            .set("size_bytes", d.size);
+        let at = place(name, attachment.as_deref(), d.model.as_deref());
+        if at == Place::Internal {
+            self.internal.push(name.to_string());
+            self.disk_info.push(j.build());
+        } else {
+            self.left_out.push(name.to_string());
+            self.left_info.push(j.set("why", at.why()).build());
+        }
+        Ok(())
+    }
+
+    /// Refuses a disk that this rescue system uses, and pools that are
+    /// imported here: only the stick itself may be.
+    fn not_in_use(&self) -> R<()> {
+        let geom = geom_disks(&self.conftxt);
+        let table = mounts::parse_fstab(&self.must("command_failed", &["mount", "-p"])?);
+        let swap = self.must("command_failed", &["swapctl", "-l"])?;
+        let uses = table
+            .iter()
+            .map(|m| (m.spec.as_str(), format!("mounted at {}", m.file)))
+            .chain(
+                swap.lines()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .filter(|w| w.starts_with("/dev/"))
+                    .map(|w| (w, "swap".to_string())),
+            );
+        for (spec, what) in uses {
+            let other = under(&geom, spec)
+                .into_iter()
+                .find(|d| !self.stick.contains(d));
+            if let Some(d) = other {
+                return refuse_dev(
+                    "in_use",
+                    &format!("/dev/{d}"),
+                    format!("{spec} is in use on this rescue system ({what}): stop using it first"),
+                );
+            }
+        }
+        let pools = self.must("zfs_failed", &["zpool", "list", "-H", "-o", "name"])?;
+        if let Some(p) = pools.lines().find(|l| !l.is_empty()) {
+            return refuse_dev(
+                "pool_imported",
+                p,
+                format!(
+                    "the ZFS pool {p} is imported on this rescue system already: export it first (zpool export {p})"
+                ),
+            );
+        }
+        if let Some((class, name, disk)) = disks::strange_class(&self.conftxt, &self.internal) {
+            return refuse_dev(
+                "geom_class",
+                &format!("/dev/{disk}"),
+                format!(
+                    "/dev/{disk} is in use here as {name} (GEOM {class}): this version doesn't back up such disks"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Reads what is on every disk, and refuses what this version doesn't
+    /// take of the internal ones.
+    fn read_disks(&mut self) -> R<()> {
+        for d in list_disks(&self.here) {
+            let inside = self.internal.contains(&d.name);
+            if !inside && !self.left_out.contains(&d.name) {
+                continue;
+            }
+            self.not_stopped()?;
+            let src = match try_open(&self.here, &d) {
+                Some(Ok(s)) => s,
+                r if inside => {
+                    let why = r.and_then(Result::err).map(|e| e.to_string());
+                    return unreadable(&d.path, &why.unwrap_or_default());
+                }
+                _ => {
+                    self.seen.push((d, Vec::new(), Vec::new()));
+                    continue;
+                }
+            };
+            let (table, found) = read_disk(&src, &d, &|n, t| part_name(&d.name, n, t));
+            let labels = found
+                .iter()
+                .filter_map(|f| Some((f.name.clone(), glabel(&part_of(&src, f))?)))
+                .collect();
+            if inside {
+                let whole = if table.is_none() {
+                    crate::probe::probe_all(&src)
+                } else {
+                    Vec::new()
+                };
+                let on = look(&d, &src, table.as_ref(), &found, &whole);
+                // (A bad sector may be why something isn't recognised.)
+                if let Some(why) = src.read_error() {
+                    return unreadable(&d.path, &why);
+                }
+                let on = on?;
+                self.snapshots_of_ufs(&src, &found, &on);
+                let contents = found
+                    .iter()
+                    .flat_map(|f| f.contents.iter().map(|c| (f.name.as_str(), c)))
+                    .chain(whole.iter().map(|c| (d.name.as_str(), c)));
+                for (part, c) in contents {
+                    let used = on.iter().any(|(n, h)| n == part && *h == Holds::Zfs);
+                    if used && c.kind == "zfs_member" {
+                        self.members.push(Member::of(part, c));
+                    }
+                }
+                self.holds.extend(on);
+            }
+            self.seen.push((d, found, labels));
+        }
+        Ok(())
+    }
+
+    fn snapshots_of_ufs(&mut self, src: &FileSource, found: &[Found], on: &[(String, Holds)]) {
+        for f in found {
+            if !on.iter().any(|(n, h)| *n == f.name && *h == Holds::Ufs) {
+                continue;
+            }
+            let c = f.contents.iter().find(|c| c.kind == "ufs");
+            let n = c.map_or(0, |c| {
+                disks::ufs_snapshots(&part_of(src, f), disks::superblock(c))
+            });
+            if n > 0 {
+                self.snapshots(&format!("/dev/{}", f.name), n);
+            }
+        }
+    }
+
+    /// N snapshots of OF, which the backup doesn't have as such.
+    fn snapshots(&mut self, of: &str, n: usize) {
+        self.unmounted.push(
+            Obj::new()
+                .set("kind", "snapshots")
+                .set("name", of)
+                .set("count", n as u64)
+                .set(
+                    "why",
+                    format!(
+                        "{n} snapshot{}: only the files as they are now are saved",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                )
+                .set("partial", false)
+                .build(),
+        );
+    }
+
+    // ---- ZFS pools ------------------------------------------------------------------
+
+    fn import_pools(&mut self) -> R<()> {
+        for m in self
+            .members
+            .clone()
+            .iter()
+            .filter(|m| m.state == "destroyed")
+        {
+            self.note(format!(
+                "/dev/{} is of a ZFS pool that was destroyed ({}): nothing of it is saved",
+                m.part,
+                m.pool.as_deref().unwrap_or("?")
+            ));
+        }
+        self.members.retain(|m| m.state != "destroyed");
+        for (i, m) in self.members.iter().enumerate() {
+            let twin = self.members[..i]
+                .iter()
+                .find(|o| o.vdev_id.is_some() && o.vdev_id == m.vdev_id);
+            if let Some(o) = twin {
+                return refuse_dev(
+                    "disk_copies",
+                    &format!("/dev/{}", m.part),
+                    format!(
+                        "/dev/{} and /dev/{} are the same ZFS device twice (one is a copy of the other): disconnect the one that isn't this PC's",
+                        o.part, m.part
+                    ),
+                );
+            }
+        }
+        if self.members.is_empty() {
+            return Ok(());
+        }
+        let from: Vec<String> = self.members.iter().map(|m| self.vdev_path(m)).collect();
+        let dirs: Vec<&str> = from.iter().flat_map(|p| ["-d", p.as_str()]).collect();
+        let scan = self.h.run(&[&["zpool", "import"], &dirs[..]].concat());
+        let list = disks::listed(&scan.stdout);
+        // (Without any pool it fails, saying so.)
+        if !scan.ok() && list.is_empty() && !scan.stderr.contains("no pools available") {
+            return refuse(
+                "zfs_failed",
+                format!("zpool import can't list the ZFS pools: {}", scan.why()),
+            );
+        }
+        for m in &self.members {
+            let Some(id) = &m.pool_id else { continue };
+            if !list.iter().any(|p| p.id == *id) {
+                return refuse_dev(
+                    "pool_unreadable",
+                    &format!("/dev/{}", m.part),
+                    format!(
+                        "/dev/{} is of the ZFS pool {}, which ZFS doesn't find on this PC's disks",
+                        m.part,
+                        m.pool.as_deref().unwrap_or("?")
+                    ),
+                );
+            }
+        }
+        for (i, p) in list.iter().enumerate() {
+            if list[..i].iter().any(|o| o.name == p.name) {
+                return refuse_dev(
+                    "pool_names",
+                    &p.name,
+                    format!(
+                        "two ZFS pools on this PC's disks have the name {}: only one of them can be open",
+                        p.name
+                    ),
+                );
+            }
+        }
+        list.iter().try_for_each(Listed::check)?;
+        for p in &list {
+            self.import(p, &dirs)?;
+        }
+        self.every_member_used()
+    }
+
+    /// The path to open the ZFS device M by: the pool's own, where that is
+    /// this very partition (so that the dump names it as the PC does), else
+    /// the partition's.
+    fn vdev_path(&self, m: &Member) -> String {
+        m.path
+            .clone()
+            .filter(|p| {
+                resolve(p, &self.seen).as_deref() == Some(m.part.as_str()) && self.h.lexists(p)
+            })
+            .unwrap_or_else(|| format!("/dev/{}", m.part))
+    }
+
+    fn import(&mut self, p: &Listed, dirs: &[&str]) -> R<()> {
+        let name = p.name.as_str();
+        let step = Step::Pool {
+            pool: name.to_string(),
+            id: p.id.clone(),
+        };
+        let argv = |force: &'static [&'static str]| -> Vec<&str> {
+            let mut v = vec!["zpool", "import"];
+            v.extend(force);
+            v.extend([
+                "-N",
+                "-o",
+                "readonly=on",
+                "-o",
+                "cachefile=none",
+                "-R",
+                &self.o.altroot,
+            ]);
+            v.extend(dirs);
+            v.push(&p.id);
+            v
+        };
+        let (plain, forced) = (argv(&[]), argv(&["-f"]));
+        let mut r = self.act(&step, &plain)?;
+        let other = |o: &Out| {
+            o.stderr.contains("previously in use from another system")
+                || o.stderr.contains("last accessed by another system")
+        };
+        // The PC's own ID (/etc/hostid) isn't the stick's: ZFS then wants -f.
+        // Read-only, that writes nothing either.
+        if r.as_ref().is_err_and(other) {
+            r = self.act(&step, &forced)?;
+        }
+        if let Err(o) = r {
+            return refuse_dev(
+                "pool_import_failed",
+                name,
+                format!("the ZFS pool {name} can't be opened read-only: {}", o.why()),
+            );
+        }
+        self.pools.push(name.to_string());
+        let ro = self.must(
+            "zfs_failed",
+            &["zpool", "get", "-H", "-o", "value", "readonly", name],
+        )?;
+        if ro.trim() != "on" {
+            return refuse_dev(
+                "not_read_only",
+                name,
+                format!("the ZFS pool {name} isn't open read-only"),
+            );
+        }
+        self.opened.push(
+            Obj::new()
+                .set("kind", "pool")
+                .set("name", name)
+                .set("id", p.id.as_str())
+                .build(),
+        );
+        Ok(())
+    }
+
+    /// Every ZFS device on the internal disks is one of an open pool: a
+    /// stale one would be left out in silence.  And no pool lacks one (a cache
+    /// or log device that isn't there shows only now).
+    fn every_member_used(&self) -> R<()> {
+        let mut used: Vec<String> = Vec::new();
+        for p in &self.pools {
+            let status = self.must("zfs_failed", &["zpool", "status", "-P", p])?;
+            let devs = status.split_whitespace().filter(|w| w.starts_with("/dev/"));
+            used.extend(devs.filter_map(|w| resolve(w, &self.seen)));
+            if let Some((dev, state)) = super::parse::status_not_online(&status, p).first() {
+                return refuse_dev(
+                    "missing_disk",
+                    p,
+                    format!(
+                        "the ZFS pool {p} isn't whole: its device {dev} is {state}.  Repair the pool on the PC itself first"
+                    ),
+                );
+            }
+        }
+        for m in &self.members {
+            if !used.contains(&m.part) {
+                return refuse_dev(
+                    "uncovered",
+                    &format!("/dev/{}", m.part),
+                    format!(
+                        "/dev/{} was once in the ZFS pool {}, and isn't any more: this system doesn't use it",
+                        m.part,
+                        m.pool.as_deref().unwrap_or("?")
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn list_datasets(&mut self) -> R<()> {
+        for p in self.pools.clone() {
+            let list = |of: &str, cols: &str| {
+                self.must(
+                    "zfs_failed",
+                    &["zfs", "list", "-H", "-p", "-r", "-t", of, "-o", cols, &p],
+                )
+            };
+            let locked = list("filesystem,volume", "name,encryption")?;
+            for r in super::parse::tab_rows(&locked) {
+                if r.len() != 2 || r[1] != "off" && r[1] != "-" {
+                    return refuse_dev(
+                        "encrypted",
+                        &r[0],
+                        format!(
+                            "the ZFS dataset {} is encrypted: this version doesn't back up encrypted disks",
+                            r[0]
+                        ),
+                    );
+                }
+            }
+            let rows = super::parse::tab_rows(&list("filesystem", "name,canmount,jailed,refer")?);
+            let names: Vec<String> = rows.iter().map(|r| r[0].clone()).collect();
+            let text = list("filesystem", "name,mountpoint")?;
+            let points = crate::zfs_text::records(&text, &names, 1);
+            for (r, mp) in rows.iter().zip(points) {
+                let ([name, canmount, jailed, size], true) =
+                    (&r[..], crate::sys::safe_dataset_name(&r[0]))
+                else {
+                    return refuse(
+                        "name_unsafe",
+                        format!(
+                            "the ZFS pool {p} has a dataset whose name ZFS wouldn't give: {:?}",
+                            r[0]
+                        ),
+                    );
+                };
+                let Some(mp) = mp else {
+                    return refuse_dev(
+                        "target_unsafe",
+                        name,
+                        format!(
+                            "the mount point of the ZFS dataset {name} can't be told: it has a tab or a line break in it"
+                        ),
+                    );
+                };
+                self.datasets.push(Dataset {
+                    name: name.clone(),
+                    canmount: canmount.clone(),
+                    mountpoint: self.own_path(mp),
+                    jailed: jailed == "on",
+                    size: size.parse().unwrap_or(0),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// PATH without the altroot, which the pool's import puts before it.
+    fn own_path(&self, path: &str) -> String {
+        match path.strip_prefix(self.o.altroot.as_str()) {
+            Some("") => "/".into(),
+            Some(r) if r.starts_with('/') => mounts::mount_point(r),
+            _ => path.to_string(),
+        }
+    }
+
+    // ---- the installed system ---------------------------------------------------------
+
+    /// SPEC's partition, as `resolve`, and by the name an `NVMe` disk had
+    /// before FreeBSD 14: /dev/nvd0p4 is a link to nda0p4 on the stick.  Only
+    /// with one such disk: with two, the numbers may be the other way round.
+    fn dev_of(&self, spec: &str) -> Option<String> {
+        if let Some(d) = resolve(spec, &self.seen) {
+            return Some(d);
+        }
+        spec.strip_prefix("/dev/nvd")
+            .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))?;
+        let nvme = |n: &str| n.starts_with("nda") || n.starts_with("nvd");
+        if self.seen.iter().filter(|(d, _, _)| nvme(&d.name)).count() != 1 {
+            return None;
+        }
+        let to = self.h.readlink(spec)?;
+        let to = to.strip_prefix("/dev/").unwrap_or(&to);
+        resolve(&format!("/dev/{to}"), &self.seen)
+    }
+
+    /// Our own mount point, to look into a file system.
+    fn look_dir(&self) -> String {
+        format!("{}/look", self.o.work)
+    }
+
+    /// ARGV mounts a file system at `look_dir`: what LOOK finds there, and it
+    /// is unmounted again; Err: why it won't mount.
+    fn peek<T>(
+        &mut self,
+        argv: &[&str],
+        look: impl FnOnce(&Self, &str) -> T,
+    ) -> R<Result<T, String>> {
+        let dir = self.look_dir();
+        self.h
+            .mkdir(&dir)
+            .map_err(|e| failed("state_unwritable", "a folder can't be made", &e))?;
+        let step = Step::Mount {
+            target: dir.clone(),
+        };
+        if let Err(o) = self.act(&step, argv)? {
+            return Ok(Err(o.why()));
+        }
+        let found = look(self, &dir);
+        self.undo_last(&step)?;
+        Ok(Ok(found))
+    }
+
+    /// Whether a FreeBSD's `/` is in directory DIR, and its fstab.
+    fn system_in(&self, dir: &str) -> Option<Vec<FstabEntry>> {
+        let sys = (self.sys_at)(dir);
+        (sys.is_file("/sbin/init") && sys.is_file("/etc/rc"))
+            .then(|| mounts::parse_fstab(&sys.read("/etc/fstab").unwrap_or_default()))
+    }
+
+    /// The one installed system's `/`.
+    fn find_root(&mut self) -> R<Root> {
+        let look = self.look_dir();
+        let mut roots: Vec<Root> = Vec::new();
+        for part in self.parts(&Holds::Ufs) {
+            let dev = format!("/dev/{part}");
+            let argv = ["mount", "-t", "ufs", "-o", "ro,noatime", &dev, &look];
+            let r = self.peek(&argv, Self::system_in)?;
+            let found = r.or_else(|why| {
+                refuse_dev(
+                    "mount_failed",
+                    &dev,
+                    format!("{dev} can't be mounted read-only: {why}"),
+                )
+            })?;
+            let Some(fstab) = found else { continue };
+            // One whose own fstab has / elsewhere is a copy, or a /boot.
+            let line = fstab
+                .into_iter()
+                .find(|e| e.file == "/" && e.vfstype == "ufs");
+            let elsewhere = line
+                .as_ref()
+                .and_then(|e| self.dev_of(&e.spec))
+                .is_some_and(|d| d != part);
+            if !elsewhere {
+                self.root_line = line;
+                roots.push(Root::Ufs(part));
+            }
+        }
+        for pool in self.pools.clone() {
+            let set = self.must(
+                "zfs_failed",
+                &["zpool", "get", "-H", "-o", "value", "bootfs", &pool],
+            )?;
+            let ds = match set.trim() {
+                "" | "-" => pool.clone(),
+                d => d.to_string(),
+            };
+            if !self.datasets.iter().any(|d| d.name == ds) {
+                return refuse_dev(
+                    "zfs_failed",
+                    &pool,
+                    format!("the ZFS pool {pool} starts from {ds}, which isn't in it"),
+                );
+            }
+            let argv = ["mount", "-t", "zfs", "-o", "ro,noatime", &ds, &look];
+            let r = self.peek(&argv, Self::system_in)?;
+            let found = r.or_else(|why| {
+                refuse_dev(
+                    "mount_failed",
+                    &ds,
+                    format!("the ZFS dataset {ds} can't be mounted read-only: {why}"),
+                )
+            })?;
+            if found.is_some() {
+                roots.push(Root::Zfs(ds));
+            }
+        }
+        match roots.len() {
+            1 => Ok(roots.remove(0)),
+            0 => refuse(
+                "no_root",
+                "no installed FreeBSD, GhostBSD or HardenedBSD was found on this PC's internal disks",
+            ),
+            _ => refuse(
+                "two_roots",
+                format!(
+                    "more than one installed system was found on this PC's internal disks ({}): this version backs up a PC with one",
+                    roots.iter().map(Root::says).collect::<Vec<_>>().join(", ")
+                ),
+            ),
+        }
+    }
+
+    /// The internal disks' devices that hold WHAT.
+    fn parts(&self, what: &Holds) -> Vec<String> {
+        let of = self.holds.iter().filter(|(_, h)| h == what);
+        of.map(|(n, _)| n.clone()).collect()
+    }
+
+    /// SOURCE mounted at AT (the PC's name of the place) by ARGV, whose last
+    /// word is left to this: the place in the tree.
+    fn mount(
+        &mut self,
+        argv: &[&str],
+        source: &str,
+        part: Option<String>,
+        at: &str,
+        fstype: &str,
+        options: &str,
+    ) -> R<()> {
+        if let Some(m) = self.mounted.iter().find(|m| m.at == at) {
+            return refuse_dev(
+                "target_unsafe",
+                source,
+                format!(
+                    "{source} and {} are both mounted at {at} on this PC: one hides the other",
+                    m.source
+                ),
+            );
+        }
+        let below = format!("{}/", at.trim_end_matches('/'));
+        if let Some(m) = self.mounted.iter().find(|m| m.at.starts_with(&below)) {
+            return refuse_dev(
+                "target_unsafe",
+                source,
+                format!(
+                    "{source} is mounted at {at} on this PC, after {} at {}: it hides that one",
+                    m.source, m.at
+                ),
+            );
+        }
+        let target = self.place(source, at)?;
+        let step = Step::Mount {
+            target: target.clone(),
+        };
+        let argv: Vec<&str> = argv
+            .iter()
+            .copied()
+            .map(|a| if a.is_empty() { target.as_str() } else { a })
+            .collect();
+        if let Err(o) = self.act(&step, &argv)? {
+            return refuse_dev(
+                "mount_failed",
+                source,
+                format!(
+                    "{source} can't be mounted read-only at {target}: {}",
+                    o.why()
+                ),
+            );
+        }
+        // (`zfs mount` finds the place by itself.)
+        if !self.is_mounted(&target)? {
+            return refuse_dev(
+                "mount_failed",
+                source,
+                format!("{source} was mounted, but not at {target}"),
+            );
+        }
+        self.mounted.push(Mounted {
+            at: at.to_string(),
+            source: source.to_string(),
+            part,
+        });
+        self.mounts.push(
+            Obj::new()
+                .set("target", at)
+                .set("source", source)
+                .set("fstype", fstype)
+                .set("options", options)
+                .build(),
+        );
+        Ok(())
+    }
+
+    /// AT's place in the tree: folders all the way, and no link among them,
+    /// which would lead out of the tree.
+    fn place(&self, source: &str, at: &str) -> R<String> {
+        let unsafe_at = |why: &str| {
+            refuse_dev(
+                "target_unsafe",
+                source,
+                format!("{source} belongs at {at}, {why}"),
+            )
+        };
+        if !plain(at) || !at.starts_with('/') || at.split('/').any(|c| c == "..") {
+            return unsafe_at(
+                "a name with a character that mount(8) doesn't list safely (a space, or a letter with an accent)",
+            );
+        }
+        let mut path = self.o.altroot.clone();
+        for c in at.split('/').filter(|c| !c.is_empty()) {
+            path = format!("{path}/{c}");
+            if self.h.readlink(&path).is_some() {
+                return unsafe_at("where the PC has a link to another place");
+            }
+            if !self.h.is_real_dir(&path) {
+                return unsafe_at(
+                    "a folder that isn't there.  Start this PC normally once, shut it down, and try again",
+                );
+            }
+        }
+        Ok(path)
+    }
+
+    fn mount_root(&mut self, root: &Root) -> R<()> {
+        let (json, dev);
+        match root {
+            Root::Ufs(part) => {
+                dev = format!("/dev/{part}");
+                json = Obj::new()
+                    .set("kind", "dev")
+                    .set("dev", dev.as_str())
+                    .set("fstype", "ufs");
+                let options = self
+                    .root_line
+                    .as_ref()
+                    .map_or_else(|| "ro,noatime".to_string(), line_options);
+                let argv = ["mount", "-t", "ufs", "-o", &options, &dev, ""];
+                self.mount(&argv, &dev, Some(part.clone()), "/", "ufs", &options)?;
+            }
+            Root::Zfs(ds) => {
+                json = Obj::new()
+                    .set("kind", "zfs")
+                    .set("dataset", ds.as_str())
+                    .set("fstype", "zfs");
+                let own = self
+                    .datasets
+                    .iter()
+                    .any(|d| d.name == *ds && d.mountpoint == "/" && d.canmount != "off");
+                if own {
+                    self.mount(&["zfs", "mount", ds], ds, None, "/", "zfs", "ro")?;
+                } else {
+                    self.mount(
+                        &["mount", "-t", "zfs", "-o", "ro", ds, ""],
+                        ds,
+                        None,
+                        "/",
+                        "zfs",
+                        "ro",
+                    )?;
+                }
+            }
+        }
+        self.root = json.build();
+        // The loader can be told to start another one.
+        if let Some(from) = loader_setting(&self.tree, "vfs.root.mountfrom") {
+            let same = match (root, from.split_once(':')) {
+                (Root::Zfs(ds), Some(("zfs", d))) => d == ds,
+                (Root::Ufs(p), Some(("ufs", d))) => self.dev_of(d).as_ref() == Some(p),
+                _ => false,
+            };
+            if !same {
+                return refuse(
+                    "root_elsewhere",
+                    format!(
+                        "this PC's /boot/loader.conf starts the system from {from}, but it was found on {}",
+                        root.says()
+                    ),
+                );
+            }
+        }
+        let fstab = self.tree.read("/etc/fstab");
+        if fstab.is_none() && self.tree.exists("/etc/fstab") {
+            return refuse("config_unreadable", "this PC's /etc/fstab can't be read");
+        }
+        self.fstab = mounts::parse_fstab(&fstab.unwrap_or_default());
+        Ok(())
+    }
+
+    /// Which system it is, and whether bko-holt takes it.
+    fn which_system(&mut self) -> R<()> {
+        let os = tree::os_release(&self.tree).or_else(|e| refuse("system_unknown", e))?;
+        let get = |k: &str| os.get(k).unwrap_or("").to_string();
+        let (id, version, name) = (get("ID"), get("VERSION_ID"), get("PRETTY_NAME"));
+        let known = ["freebsd", "ghostbsd", "hardenedbsd"].contains(&id.as_str());
+        if !known || !crate::osrel::supported(&id, &version) {
+            return refuse(
+                "unsupported_system",
+                format!(
+                    "this PC's system is {} (ID={id}, VERSION_ID={version}): bko-holt doesn't back up this one",
+                    if name.is_empty() {
+                        "of an unknown name"
+                    } else {
+                        &name
+                    }
+                ),
+            );
+        }
+        let os = Obj::new()
+            .set("id", id)
+            .set("version_id", version)
+            .set("pretty_name", name)
+            .build();
+        self.root.put("os", os);
+        Ok(())
+    }
+
+    // ---- what it mounts itself -----------------------------------------------------------
+
+    /// fstab's lines, as rc.d/mountcritlocal mounts them, or with LATE those
+    /// that rc.d/mountlate does.
+    fn mount_fstab(&mut self, late: bool) -> R<()> {
+        for e in self.fstab.clone() {
+            let has = |o: &str| e.options.split(',').any(|x| x == o);
+            if has("late") != late
+                || has("noauto")
+                || e.file == "/"
+                || e.vfstype == "swap"
+                || !e.file.starts_with('/')
+            {
+                continue;
+            }
+            let ty = e.vfstype.as_str();
+            if PSEUDO.contains(&ty) || e.spec.starts_with("md") {
+                continue;
+            }
+            if NETWORK.contains(&ty) {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "network")
+                        .set("name", e.spec.as_str())
+                        .set(
+                            "why",
+                            format!("on another computer (mounted at {})", e.file),
+                        )
+                        .set("partial", false)
+                        .build(),
+                );
+                continue;
+            }
+            let failok = has("failok");
+            match ty {
+                "zfs" => {
+                    if !self.datasets.iter().any(|d| d.name == e.spec) {
+                        if failok {
+                            self.not_there(&e);
+                            continue;
+                        }
+                        return refuse_dev(
+                            "fstab_device_missing",
+                            &e.spec,
+                            format!(
+                                "this PC's fstab mounts the ZFS dataset {} at {}, which isn't on its internal disks",
+                                e.spec, e.file
+                            ),
+                        );
+                    }
+                    self.mount(
+                        &["mount", "-t", "zfs", "-o", "ro", &e.spec, ""],
+                        &e.spec,
+                        None,
+                        &e.file,
+                        "zfs",
+                        "ro",
+                    )?;
+                }
+                "ufs" | "msdosfs" => self.mount_line(&e, failok)?,
+                _ => {
+                    return refuse_dev(
+                        "fs_unhandled",
+                        &e.spec,
+                        format!(
+                            "this PC's fstab mounts {} at {}, a file system of the type {ty}: this version doesn't back up that type",
+                            e.spec, e.file
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// fstab's line E is `failok`, and what it names isn't here.
+    fn not_there(&mut self, e: &FstabEntry) {
+        self.note(format!(
+            "this PC's fstab mounts {} at {} when it is there, and it isn't",
+            e.spec, e.file
+        ));
+    }
+
+    /// The UFS or FAT of fstab's line E.
+    fn mount_line(&mut self, e: &FstabEntry, failok: bool) -> R<()> {
+        let Some(part) = self.dev_of(&e.spec) else {
+            if failok {
+                self.not_there(e);
+                return Ok(());
+            }
+            return refuse_dev(
+                "fstab_device_missing",
+                &e.spec,
+                format!(
+                    "this PC's fstab mounts {} at {}, and no disk here is known by that name",
+                    e.spec, e.file
+                ),
+            );
+        };
+        let on = self
+            .seen
+            .iter()
+            .find(|(d, f, _)| d.name == part || f.iter().any(|p| p.name == part));
+        if let Some((d, _, _)) = on.filter(|(d, _, _)| !self.internal.contains(&d.name)) {
+            return refuse_dev(
+                "not_internal",
+                &e.spec,
+                format!(
+                    "this PC's fstab mounts {} at {}, which is on {}, a USB disk or a memory card: this version backs up internal disks only.  Disconnect it if it isn't part of the system",
+                    e.spec, e.file, d.path
+                ),
+            );
+        }
+        let dev = format!("/dev/{part}");
+        let options = line_options(e);
+        let argv = ["mount", "-t", &e.vfstype, "-o", &options, &dev, ""];
+        self.mount(&argv, &dev, Some(part), &e.file, &e.vfstype, &options)
+    }
+
+    /// The datasets the system mounts at its start: the running boot
+    /// environment's own (rc.d/zfsbe), then `zfs mount -a`'s.
+    fn mount_datasets(&mut self, root: &Root) -> R<()> {
+        let mut all = self.datasets.clone();
+        all.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+        let mut own: Vec<(Dataset, String, bool)> = Vec::new();
+        if let Root::Zfs(be) = root {
+            let below = format!("/{be}/");
+            for d in &all {
+                let child = d
+                    .name
+                    .strip_prefix(be.as_str())
+                    .is_some_and(|r| r.starts_with('/'));
+                if !child
+                    || d.canmount == "off"
+                    || !d.has_path()
+                    || d.mountpoint == "/"
+                    || d.mountpoint == format!("/{be}")
+                {
+                    continue;
+                }
+                match d.mountpoint.strip_prefix(&below) {
+                    // (Inherited from the pool: its place is below the BE.)
+                    Some(rel) => own.push((d.clone(), format!("/{rel}"), true)),
+                    None => own.push((d.clone(), d.mountpoint.clone(), false)),
+                }
+            }
+        }
+        for d in &all {
+            let known = own.iter().any(|(o, _, _)| o.name == d.name) || self.is_root(d);
+            if d.canmount == "on" && d.has_path() && !d.jailed && !known {
+                own.push((d.clone(), d.mountpoint.clone(), false));
+            }
+        }
+        own.retain(|(d, _, _)| !self.mounted.iter().any(|m| m.source == d.name));
+        let Some((first, _, _)) = own.first() else {
+            return Ok(());
+        };
+        let on = tree::setting(&self.tree, &RC_CONF, "zfs_enable").unwrap_or_default();
+        if !["yes", "true", "on", "1"].contains(&on.to_ascii_lowercase().as_str()) {
+            return refuse_dev(
+                "uncovered",
+                &first.name,
+                format!(
+                    "this PC doesn't mount its ZFS datasets at its start (zfs_enable isn't YES in its /etc/rc.conf), {} for one: this version backs up only what the system mounts itself",
+                    first.name
+                ),
+            );
+        }
+        let cached = self.pools_at_start(root);
+        for (d, at, legacy) in own {
+            if !cached.iter().any(|p| p == d.pool()) {
+                return refuse_dev(
+                    "uncovered",
+                    d.pool(),
+                    format!(
+                        "the ZFS pool {} is on this PC's disks, but the system doesn't open it at its start (it isn't in its zpool.cache): this version backs up only what the system mounts itself",
+                        d.pool()
+                    ),
+                );
+            }
+            if legacy {
+                self.mount(
+                    &["mount", "-t", "zfs", "-o", "ro", &d.name, ""],
+                    &d.name,
+                    None,
+                    &at,
+                    "zfs",
+                    "ro",
+                )?;
+            } else {
+                self.mount(&["zfs", "mount", &d.name], &d.name, None, &at, "zfs", "ro")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_root(&self, d: &Dataset) -> bool {
+        self.mounted
+            .iter()
+            .any(|m| m.at == "/" && m.source == d.name)
+    }
+
+    /// The pools the system opens at its start: its root's, and those of the
+    /// zpool.cache that rc.d/zpool takes (the first it can read).
+    fn pools_at_start(&self, root: &Root) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Root::Zfs(ds) = root {
+            out.extend(ds.split('/').next().map(str::to_string));
+        }
+        let cache = ["/etc/zfs/zpool.cache", "/boot/zfs/zpool.cache"]
+            .iter()
+            .find_map(|f| self.tree.read_bytes(f));
+        out.extend(disks::cached_pools(&cache.unwrap_or_default()));
+        out
+    }
+
+    // ---- what is left over -------------------------------------------------------------------
+
+    /// Refuses a file system on the internal disks that the system doesn't
+    /// mount.
+    fn covered(&mut self) -> R<()> {
+        for (name, holds) in self.holds.clone() {
+            if self.mounted.iter().any(|m| m.part.as_ref() == Some(&name)) {
+                continue;
+            }
+            let dev = format!("/dev/{name}");
+            let kind = match &holds {
+                Holds::Ufs => "ufs",
+                Holds::Other(k) => k.as_str(),
+                Holds::Unknown => {
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "partition")
+                            .set("name", dev.as_str())
+                            .set("why", "it holds data of a kind bko-holt doesn't know")
+                            .set("partial", true)
+                            .build(),
+                    );
+                    continue;
+                }
+                _ => continue,
+            };
+            return refuse_dev(
+                "uncovered",
+                &dev,
+                format!(
+                    "{dev} has a file system ({kind}) that this PC's system doesn't mount at its start: this version backs up only what the system mounts itself"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// The datasets, volumes, boot environments and snapshots that aren't in
+    /// the tree, named (docs/design/freebsd-stick-backup.md, D6).
+    fn not_saved(&mut self, root: &Root) -> R<()> {
+        let bes = match root {
+            Root::Zfs(ds) => self.other_bes(ds),
+            Root::Ufs(_) => Vec::new(),
+        };
+        let within =
+            |d: &str, be: &str| d == be || d.strip_prefix(be).is_some_and(|r| r.starts_with('/'));
+        for be in &bes {
+            let size: u64 = self
+                .datasets
+                .iter()
+                .filter(|d| within(&d.name, be))
+                .map(|d| d.size)
+                .sum();
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "boot_environment")
+                    .set("name", be.as_str())
+                    .set("size_bytes", size)
+                    .set(
+                        "why",
+                        "another boot environment: only the one the PC starts is saved",
+                    )
+                    .set("partial", true)
+                    .build(),
+            );
+        }
+        for d in self.datasets.clone() {
+            if self.mounted.iter().any(|m| m.source == d.name)
+                || bes.iter().any(|b| within(&d.name, b))
+            {
+                continue;
+            }
+            self.look_into(&d)?;
+        }
+        for p in self.pools.clone() {
+            let list = |of: &str, cols: &str| {
+                self.must(
+                    "zfs_failed",
+                    &["zfs", "list", "-H", "-p", "-r", "-t", of, "-o", cols, &p],
+                )
+            };
+            let volumes = list("volume", "name,volsize,org.freebsd:swap")?;
+            let snaps = list("snapshot", "name")?.lines().count();
+            for r in super::parse::tab_rows(&volumes) {
+                let swap = r.get(2).is_some_and(|s| s == "on");
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "volume")
+                        .set("name", r[0].as_str())
+                        .set("size_bytes", r.get(1).and_then(|s| s.parse::<u64>().ok()))
+                        .set("why", if swap { "a ZFS volume for swap: nothing to back up" } else { "a ZFS volume (a virtual machine's disk, say): its content isn't saved" })
+                        .set("partial", !swap)
+                        .build(),
+                );
+            }
+            if snaps > 0 {
+                self.snapshots(&p, snaps);
+            }
+        }
+        Ok(())
+    }
+
+    /// The boot environments beside ROOT: the datasets beside it (bectl's
+    /// layout, POOL/ROOT/NAME), and any other whose place is `/`.
+    fn other_bes(&self, root: &str) -> Vec<String> {
+        let parent = root
+            .rsplit_once('/')
+            .map(|(p, _)| p)
+            .filter(|p| p.contains('/'));
+        let mut out: Vec<String> = Vec::new();
+        for d in &self.datasets {
+            let beside = parent.is_some() && d.name.rsplit_once('/').map(|(p, _)| p) == parent;
+            if d.name != root
+                && (beside || d.mountpoint == "/")
+                && !out.iter().any(|b| d.name.starts_with(&format!("{b}/")))
+            {
+                out.push(d.name.clone());
+            }
+        }
+        out
+    }
+
+    /// The dataset D, which the system doesn't mount: its name, size, and
+    /// whether it holds files.
+    fn look_into(&mut self, d: &Dataset) -> R<()> {
+        let look = self.look_dir();
+        let argv = ["mount", "-t", "zfs", "-o", "ro,noatime", &d.name, &look];
+        let empty = self.peek(&argv, |s, dir| s.h.empty(dir))?;
+        let set = if d.jailed {
+            "jailed=on".to_string()
+        } else if d.canmount != "on" {
+            format!("canmount={}", d.canmount)
+        } else {
+            format!("mountpoint={}", d.mountpoint)
+        };
+        let (files, says) = match empty {
+            Ok(Some(true)) => (Some(false), "it holds no files".to_string()),
+            Ok(Some(false)) => (Some(true), "its files aren't saved".to_string()),
+            Ok(None) => (
+                None,
+                "its files can't be listed, and aren't saved".to_string(),
+            ),
+            Err(why) => (
+                None,
+                format!("it can't be opened to look into ({why}), and isn't saved"),
+            ),
+        };
+        self.unmounted.push(
+            Obj::new()
+                .set("kind", "dataset")
+                .set("name", d.name.as_str())
+                .set("size_bytes", d.size)
+                .set("holds_files", files)
+                .set(
+                    "why",
+                    format!("this PC doesn't mount it at its start ({set}): {says}"),
+                )
+                .set("partial", files != Some(false))
+                .build(),
+        );
+        Ok(())
+    }
+
+    /// What `dump --altroot` asks of the tree, asked here first, so that it
+    /// doesn't refuse what was opened.
+    fn as_dump_sees(&self) -> R<()> {
+        let table = self.must("command_failed", &["mount", "-p"])?;
+        let own = tree::own_mounts(&self.tree, mounts::parse_fstab(&table));
+        if let Some(why) = tree::geli_refusal(&self.seen, &self.internal, &self.fstab) {
+            return refuse("encrypted", why);
+        }
+        match tree::fstab_devices(&self.tree, &self.fstab, &own, &self.seen, &self.left_out) {
+            Ok(_) => Ok(()),
+            Err(why) => refuse("fstab_unsure", why),
+        }
+    }
+}
+
+/// The value of NAME in the loader.conf files of the system SYS, the last one
+/// that sets it (`tree::setting` takes no name with a dot in it).
+fn loader_setting(sys: &Sys, name: &str) -> Option<String> {
+    ["/boot/loader.conf", "/boot/loader.conf.local"]
+        .iter()
+        .filter_map(|f| sys.read(f))
+        .flat_map(|t| {
+            t.lines()
+                .filter_map(|l| {
+                    let v = l
+                        .trim()
+                        .strip_prefix(name)?
+                        .trim_start()
+                        .strip_prefix('=')?
+                        .trim();
+                    Some(match v.strip_prefix('"') {
+                        Some(r) => r.split('"').next().unwrap_or("").to_string(),
+                        None => v.split_whitespace().next().unwrap_or("").to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .last()
+        .filter(|v| !v.is_empty())
+}
+
+/// The whole disks under SPEC, by the GEOM tree.
+fn under(geom: &[(String, Vec<String>)], spec: &str) -> Vec<String> {
+    let name = spec.strip_prefix("/dev/").unwrap_or(spec);
+    let found = geom.iter().find(|(n, _)| n == name);
+    found.map(|(_, d)| d.clone()).unwrap_or_default()
+}
+
+fn part_of<'s>(src: &'s FileSource, f: &Found) -> OffsetSource<'s> {
+    OffsetSource {
+        inner: src,
+        start: f.start,
+        len: f.size,
+    }
+}
+
+fn unreadable<T>(dev: &str, why: &str) -> R<T> {
+    refuse_dev(
+        "disk_unreadable",
+        dev,
+        format!("the disk {dev} can't be read: {why}"),
+    )
+}
+
+/// Whether `mount -p` lists PATH so that it can be read back: printable
+/// ASCII without a space.
+fn plain(path: &str) -> bool {
+    path.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+}
+
+/// The options to mount fstab's line E with: read-only, and of its own those
+/// that change what is read (ACLs and labels of UFS, the character set of
+/// FAT's names).
+fn line_options(e: &FstabEntry) -> String {
+    let keep = |o: &&str| match e.vfstype.as_str() {
+        "ufs" => ["acls", "nfsv4acls", "multilabel"].contains(o),
+        _ => *o == "longnames" || ["-L=", "-D=", "-W="].iter().any(|p| o.starts_with(p)),
+    };
+    let mut out = vec!["ro", "noatime"];
+    out.extend(e.options.split(',').filter(keep));
+    out.join(",")
+}

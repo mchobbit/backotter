@@ -83,6 +83,19 @@ pub trait Host {
     fn is_real_dir(&self, path: &str) -> bool;
     /// What the symbolic link PATH says, when it is one.
     fn readlink(&self, path: &str) -> Option<String>;
+    /// Whether something is mounted at TARGET.
+    ///
+    /// # Errors
+    ///
+    /// When the mount table can't be read (`FreeBSD`'s; `super::freebsd`).
+    fn mounted(&self, target: &str) -> Result<bool, String> {
+        Ok(super::close::is_mounted(self, target))
+    }
+    /// The stop signal that has come, where the program catches them
+    /// (`super::freebsd`).
+    fn stopped(&self) -> Option<&'static str> {
+        None
+    }
     /// PATH with every link resolved (a device's /dev path).
     fn realpath(&self, path: &str) -> Option<String>;
     /// The names in directory PATH; none, too, when it can't be listed
@@ -136,6 +149,22 @@ const MAX_OUT: u64 = 64 << 20;
 /// The longest text file read.
 const MAX_TEXT: u64 = 16 << 20;
 
+/// The rescue system is `FreeBSD`'s (`super::freebsd`): no /proc, and stop
+/// signals are caught.
+const FREEBSD: bool = cfg!(target_os = "freebsd");
+
+/// How long the lock is waited for on `FreeBSD`, in tries a second apart: the
+/// last command of a killed run holds it until it ends.
+const LOCK_TRIES: u32 = 10;
+
+/// Whether `mount -p`'s TEXT has something mounted at TARGET.
+fn listed_mounted(text: &str, target: &str) -> bool {
+    let target = crate::mounts::mount_point(target);
+    crate::mounts::parse_fstab(text)
+        .iter()
+        .any(|m| m.file == target)
+}
+
 pub struct RealHost {
     pub log_path: String,
 }
@@ -165,7 +194,14 @@ impl RealHost {
                     };
                 }
             };
-        let Ok(mut child) = Command::new(prog)
+        let mut cmd = Command::new(prog);
+        if FREEBSD {
+            // A Ctrl-C is for the opener, which stops between two commands;
+            // an import or a mount goes to its end.
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let Ok(mut child) = cmd
             .args(args)
             .env("PATH", PATH)
             .env("LC_ALL", "C")
@@ -262,6 +298,21 @@ impl Host for RealHost {
         Some(Box::new(f))
     }
 
+    fn mounted(&self, target: &str) -> Result<bool, String> {
+        if !FREEBSD {
+            return Ok(super::close::is_mounted(self, target));
+        }
+        let o = self.run(&["mount", "-p"]);
+        if !o.ok() {
+            return Err(format!("mount -p: {}", o.why()));
+        }
+        Ok(listed_mounted(&o.stdout, target))
+    }
+
+    fn stopped(&self) -> Option<&'static str> {
+        crate::sys::stop_taken().then(crate::sys::stop_signal_name)
+    }
+
     fn lexists(&self, path: &str) -> bool {
         std::fs::symlink_metadata(path).is_ok()
     }
@@ -338,8 +389,10 @@ impl Host for RealHost {
         use std::os::unix::fs::OpenOptionsExt;
         const LOCK_EX: i32 = 2;
         const LOCK_NB: i32 = 4;
+        const F_SETFD: i32 = 2;
         unsafe extern "C" {
             safe fn flock(fd: i32, op: i32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         }
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -349,11 +402,25 @@ impl Host for RealHost {
             .mode(0o600)
             .open(path)
             .map_err(|e| format!("{path}: {e}"))?;
-        // flock(2) on a descriptor this File owns; the lock goes with it.
-        if flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 {
-            return Ok(Some(Box::new(f)));
+        // The commands run here have the lock too: when this process is
+        // killed, nobody opens or closes anything before its last one ended.
+        // SAFETY: F_SETFD takes one int, on a descriptor this File owns.
+        if FREEBSD && unsafe { fcntl(f.as_raw_fd(), F_SETFD, 0) } != 0 {
+            return Err(format!("{path}: {}", std::io::Error::last_os_error()));
         }
-        let e = std::io::Error::last_os_error();
+        // flock(2) on a descriptor this File owns; the lock goes with it.
+        let mut tries = if FREEBSD { LOCK_TRIES } else { 1 };
+        let e = loop {
+            if flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 {
+                return Ok(Some(Box::new(f)));
+            }
+            let e = std::io::Error::last_os_error();
+            tries -= 1;
+            if tries == 0 || e.kind() != std::io::ErrorKind::WouldBlock {
+                break e;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        };
         if e.kind() == std::io::ErrorKind::WouldBlock {
             Ok(None)
         } else {

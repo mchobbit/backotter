@@ -69,7 +69,7 @@ fn inside(path: &str, tree: &str) -> Option<String> {
 
 /// `mount -p`'s entries ALL: the system's own mounts, by its own paths.  All
 /// of them on the running system.
-pub(super) fn own_mounts(sys: &Sys, all: Vec<FstabEntry>) -> Vec<FstabEntry> {
+pub(crate) fn own_mounts(sys: &Sys, all: Vec<FstabEntry>) -> Vec<FstabEntry> {
     let Some(tree) = sys.tree() else {
         return all;
     };
@@ -176,7 +176,7 @@ pub(super) fn kept_disks(
 
 /// The value of NAME in the shell-like files FILES of the tree, the last one
 /// that sets it.
-fn setting(sys: &Sys, files: &[&str], name: &str) -> Option<String> {
+pub(crate) fn setting(sys: &Sys, files: &[&str], name: &str) -> Option<String> {
     files
         .iter()
         .filter_map(|f| sys.read(f))
@@ -274,7 +274,7 @@ pub(super) fn uname(sys: &Sys) -> [Option<String>; 3] {
 /// # Errors
 ///
 /// When neither says which system this is.
-pub(super) fn os_release(sys: &Sys) -> Result<OsRelease, String> {
+pub(crate) fn os_release(sys: &Sys) -> Result<OsRelease, String> {
     let here = || crate::osrel::read(sys).filter(|o| o.get("ID").is_some_and(|i| !i.is_empty()));
     let anew = |t: String| t.contains("var/run/");
     if !sys.readlink("/etc/os-release").is_some_and(anew) {
@@ -559,7 +559,7 @@ fn known_names(seen: &Seen, fstab: &[FstabEntry], mounts: &[FstabEntry]) -> Vec<
 /// is another one than what the tree has at that place, or may be.  Not for
 /// a line the system itself starts without (noauto, failok) whose device
 /// isn't here.
-pub(super) fn fstab_devices(
+pub(crate) fn fstab_devices(
     sys: &Sys,
     fstab: &[FstabEntry],
     mounts: &[FstabEntry],
@@ -633,7 +633,7 @@ pub(super) fn fstab_devices(
 /// Why this system can't be described from outside yet: a GELI partition on
 /// one of its disks, or GELI swap.  (docs/design/freebsd-stick-backup.md,
 /// step 8.)
-pub(super) fn geli_refusal(seen: &Seen, kept: &[String], fstab: &[FstabEntry]) -> Option<String> {
+pub(crate) fn geli_refusal(seen: &Seen, kept: &[String], fstab: &[FstabEntry]) -> Option<String> {
     let part = seen
         .iter()
         .filter(|(d, _, _)| kept.contains(&d.name))

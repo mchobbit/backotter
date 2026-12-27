@@ -17,7 +17,7 @@ const POOL_EXPORT_TRIES: u32 = 5;
 /// Whether TARGET is a mount point here (this namespace's mountinfo),
 /// however its slashes are.  No link in it is followed: one of the installed
 /// system's may lead to a mount that isn't TARGET's.
-pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
+pub fn is_mounted<H: Host + ?Sized>(h: &H, target: &str) -> bool {
     let target = mount_point(target);
     h.read("/proc/self/mountinfo")
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
@@ -142,7 +142,7 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             }
         }
         Step::Mount { target } => {
-            if is_mounted(h, target) {
+            if h.mounted(target)? {
                 run(&["umount", target])
             } else {
                 Ok(())

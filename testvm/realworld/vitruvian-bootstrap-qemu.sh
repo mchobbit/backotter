@@ -493,11 +493,11 @@ if ((${#fails[@]} == 0)); then
             # only one here, so any entry but the network's and the menu's.
             check "booted by UEFI, 64-bit, with no Secure Boot" \
                 on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 || exit 1
-                         for f in /sys/firmware/efi/efivars/SecureBoot-*; do test ! -e "$f" || test "$(od -An -tu1 -j4 -N1 "$f")" -eq 0 || exit 1; done'
+                         for f in /sys/firmware/efi/efivars/SecureBoot-*; do test ! -e "$f" || { v=$(od -An -tu1 -v "$f") && set -- $v && test "$5" = 0; } || exit 1; done'
             check "the firmware booted Boot$cur, its own entry for the virtio disk (so EFI/BOOT/BOOTX64.EFI)" own_disk_entry "$cur"
         else
             check "booted by UEFI, 64-bit, with Secure Boot off" \
-                on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 && test "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-*)" -eq 0'
+                on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 && v=$(od -An -tu1 -v /sys/firmware/efi/efivars/SecureBoot-*) && set -- $v && test "$5" = 0'
             check "the firmware booted Boot$cur, its own entry for the NVMe disk (so EFI/BOOT/BOOTX64.EFI)" \
                 sh -c "test -n '$cur' && grep '^Boot$cur' '$W/firmware-vitruvian.txt' | grep -q '$SERIAL'"
         fi

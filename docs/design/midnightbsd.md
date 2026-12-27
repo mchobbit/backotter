@@ -533,23 +533,22 @@ Logs: chopin `/bkoscratch/midnightbsd-g7-wt/ufs-over-freebsd/` (`run1-fail`,
 `run2-pass`, and `x13.sh`, the command). To repeat it, copy this branch's tree and
 `~/backotter-work/midnightbsd-x13/` to a farm host.
 
-### Known gap: a cleared `uarch` flag on ZFS
+### Known gap: a cleared `uarch` flag on ZFS, through nullfs
 
-ZFS sets the archive flag, `uarch`, on every file it writes. rustic-bko records
-"no flags" for the rare file that has it off, but only where it can tell the file
-is on ZFS. BackShot1 backs up through read-only nullfs mounts. There rustic_core
-(`on_zfs`, osattrs/freebsd.rs) asks by `ZFS_IOC_FSGETXATTR`, which OpenZFS 2.1
-answers with ENOTTY, so the value is lost and the file comes back with `uarch` on.
-Shown on the 4.1 guest: the same file is recorded right from its ZFS path and
-wrong through nullfs. A backup of the ZFS paths themselves isn't affected, nor is
-UFS. FreeBSD 13's ZFS is 2.1 too, so it is probably the same there (not tested).
+ZFS sets `uarch` on every file it writes; `install(1)` leaves it cleared on
+files it copies from UFS.  Before OpenZFS 2.4 (MidnightBSD 4.1, and FreeBSD 14
+included), ZFS has no project ioctl on FreeBSD, so rustic-bko up to
+0.14.0+backotter.13 can't tell ZFS behind a nullfs mount, and those files come
+back with `uarch` set.  On the whole 4.1 ZFS guest that was 23,758 of 45,022
+files.  restic-bko up to 0.20.0+backotter.6 loses it on every version, FreeBSD
+15 included.  UFS, and a backup of the ZFS paths themselves, aren't affected.
 
-`adopt` leaves two such files (it installs the host key and its `.pub` from the
-UFS drive, and `install` copies the flags), so `verify` FAILs on `zfs` for those
-two. They were not added to the churn list: the difference is real. *Recommend:*
-fix it in rustic_core, by asking `statfs` again about the directory a nullfs
-mount names as its source (`f_mntfromname`). An OS branch makes no fork commits,
-so that is for the main machine or Bigfoot.
+Fixed on 2026-12-28 on the forks' local branches `fix/uarch` (0 files), **not
+released**: it changes restore output, so it waits for the user's approval.
+The fix also asks `lpathconf(_PC_MIN_HOLE_SIZE)`, which is always 512 on such a
+ZFS.  Snapshots made through nullfs before then don't have the flag; a new
+backup does.  Until the release BackShot1's `verify` still FAILs on `zfs` for
+the two files `adopt` leaves (the host key and its `.pub`); it can stay strict.
 
 ### The run (written 2026-12-27, not started)
 

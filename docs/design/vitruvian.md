@@ -3,8 +3,8 @@
 2026-12-27, branch `os/vitruvian` (docs/os-branches.md).
 
 **Gate state:** this design doc is a draft. Nothing has been installed,
-rehearsed or restored, and no ISO has been downloaded. Everything below was
-read in the project's source code, not seen on a running system.
+rehearsed or restored. Everything below was read in the project's source code
+and in the ISO's files ("What the ISO holds"), not seen on a running system.
 "Unverified assumptions" lists what an installed system must confirm.
 
 VitruvianOS is Debian with a desktop and API from BeOS and Haiku. It has
@@ -16,10 +16,9 @@ not Haiku: BackOtter's Haiku image has nothing to do with it.
 
 - 0.7.0 comes in two bases: Debian 13 (`trixie`) and Debian testing
   (`testing`). This doc is about the `trixie` amd64 ISO.
-- The source of 0.7.0 never writes `/etc/os-release`. If the ISO agrees, the
-  file is Debian 13's own, and bko-holt already takes the system as Debian 13,
-  as it does antiX. Later source expects `ID=vitruvian`, which bko-holt
-  refuses today. This is the first thing to check (A1).
+- The ISO's `/etc/os-release` is Debian 13's own, so bko-holt already takes the
+  system as Debian 13, as it does antiX. Later source expects `ID=vitruvian`,
+  which bko-holt refuses today.
 - The installer's default is GPT, a BIOS boot partition, a 512 MiB ESP, an ext4
   root holding `/boot`, and a swap partition as big as the RAM. It has no
   encryption.
@@ -68,26 +67,54 @@ The project's FAQ calls the system alpha. Releases come every few weeks (0.6.0
 in August 2026, 0.6.3 in October, 0.7.0 in December), and the installer is
 changing quickly ("After 0.7.0"). The bootstrap must pin one release.
 
+## What the ISO holds
+
+Read on Bigfoot on 2026-12-27 with `unsquashfs`, without starting it. The ISO is
+at `bigfoot:~/backotter-work/vitruvian-iso/`; its size and sha256 are the ones
+above.
+
+- `/live/filesystem.squashfs`: 1272987648 bytes, zstd, about 3.0 GB unpacked.
+- `/usr/lib/os-release` is Debian's: `ID=debian`, `VERSION_ID="13"`,
+  `DEBIAN_VERSION_FULL=13.8`. There is no `/etc/lsb-release`. What tells
+  V\OS apart is the package `vos` and the folders `/system` and `/etc/vos`.
+- One kernel, `6.12.121+deb13-amd64`, Debian's ordinary one (not `rt`), with the
+  three Nexus modules in `updates/dkms`.
+- `initramfs-tools` 0.148.4, `systemd` 257.13, `e2fsprogs` 1.47.2.
+- GRUB 2.12-9+deb13u4: `grub-common`, `grub2-common`, `grub-pc-bin`, and the
+  `-bin` and `-unsigned` packages for amd64 and ia32 EFI. There is no
+  `grub-efi-amd64`, `grub-pc`, shim, `efibootmgr` or os-prober.
+- apt's V\OS source names the suite `stable-nightly`.
+- The installer's files are the tag's, byte for byte. A bootstrap pins these:
+
+  | File | sha256 |
+  |---|---|
+  | `/usr/libexec/vos-install-helper` | `c3b87358c0809b0cd3bd9fa5db1ceddcdda8a2477dee5a60fdc738be410a3b27` |
+  | `/usr/libexec/vos-partition-lib.sh` | `7b822dcd2796e2b8a3b903ce85e57610de1f01d4203bee25aec394807b465dfc` |
+  | `/usr/libexec/vos-firstboot-commit` | `0e9c8bf45907d23a898111d9b154c2cffe4b4bb86cc92cdcde67f5aae1dccb67` |
+  | `/usr/share/vos/installer/excludes.list` | `3f8d934798f20f5a19b23d25265e58e4763d5181afbb716a68d442d0203d724c` |
+  | `/usr/share/vos/grub/grub` | `528a3626f8f27df479023a16fb7415287a2b9c6afa634a548df2e85e273c9333` |
+  | `/etc/grub.d/15_vos` | `eb7559cd5c6ffe334d8c3949e33f76b9376eda875441e70319bfd40700333008` |
+
+- 327 files and folders have `user.beos.*` attributes. No file has another kind
+  that an ordinary user can read (`security.*` wasn't looked at).
+- 10 files have hard links, which the installer's copy makes separate files.
+
 ## The system
 
 - **Base:** `debootstrap` of Debian `trixie` or `testing`, with contrib,
   non-free and non-free-firmware (`build/scripts/lib/chroot.sh`).
-- **Kernel:** Debian's `linux-image-amd64` by default. The build can take
-  `rt-amd64` instead (`packages.sh`, `get_kernel_flavour`), and the README says
-  amd64 ships PREEMPT_RT. Which one the ISO has is unverified (A2).
+- **Kernel:** Debian's `linux-image-amd64`. The README says amd64 ships
+  PREEMPT_RT, but this ISO doesn't.
 - **Kernel modules:** `nexus-dkms` builds `nexus`, `area` and
   `nexus_node_monitor` for each kernel. Without them the desktop doesn't start.
 - **Initramfs:** initramfs-tools, with a hook of its own (`vos-fsck`) that
   picks the root's fsck by the type in `/etc/fstab`.
-- **GRUB packages (amd64):** `grub-common`, `grub2-common`,
-  `grub-efi-amd64-bin`, `grub-efi-ia32-bin` and `grub-pc-bin`. The list has no
-  `grub-efi-amd64`, `grub-pc`, `shim-signed` or `efibootmgr`.
 - **Secure Boot:** must be off, since GRUB is unsigned and there is no shim.
 - **apt:** Debian's mirrors and `repo.v-os.dev`. On 2026-12-27 that repository
   had only `stable-nightly` and `testing-nightly`, described as "unvetted CI
   output"; its `trixie` and `testing` suites gave 404. So an `apt upgrade`
-  probably moves a 0.7.0 system to nightly packages (which suite the ISO names
-  is unverified). The bootstrap must install from the
+  moves a 0.7.0 system to nightly packages: the ISO names `stable-nightly`. The
+  bootstrap must install from the
   ISO alone, and a test system must not be upgraded before it is compared.
 
 ## The installer's layout
@@ -167,8 +194,8 @@ the pinned one.
   `EFI/Vitruvian/installed-by-vos` is an empty marker.
 - With the firmware entry ticked, the helper also runs `grub-install
   --bootloader-id=Vitruvian --recheck` from the live system, without
-  `--boot-directory` and with its errors hidden. The package list has no
-  `efibootmgr`, so this probably fails, and the install goes on. **The rehearsal
+  `--boot-directory` and with its errors hidden. The ISO has no `efibootmgr`, so
+  this can't make the entry, and the install goes on. **The rehearsal
   should leave it unticked, as the default is.**
 - Under BIOS: `grub-install --target=i386-pc` to the disk, with no `grub-pc`
   package and so no debconf answer.
@@ -182,9 +209,14 @@ the pinned one.
    but the desktop is damaged. The wiki says `user.<name>` with a separate
    `.type`; the code disagrees, and is right.
 2. **Their size.** ext4 without `ea_inode` holds about 4 KiB of attributes per
-   file beside what fits in the inode; XFS and Btrfs hold more. Restoring an XFS
+   file beside what fits in the inode; XFS and Btrfs hold more. The ISO already
+   reaches that limit: by ext4's layout, `/system/servers/app_server` needs 4104
+   bytes, 8 more than one 4096-byte block, so one small attribute must go in the
+   inode. `/system/preferences/Locale` needs exactly 4096. The installer's 256-byte
+   inodes have the room, and bko-holt keeps the inode size. HoltTest1 must check
+   both files by name. Restoring an XFS
    or Btrfs system with `--reformat /=ext4` could therefore run out of room for a
-   file's attributes. Like for like has no such risk.
+   file's attributes, if a program has written bigger ones.
 3. **Attribute indexes.** `/system/indexes/<file system UUID>/` holds marker
    files with attributes. They name no inode numbers. They need the restored
    file system to keep its UUID, which bko-holt does.
@@ -200,10 +232,10 @@ Read in `holt/src` at `aee2baf97`; no test has been run.
 
 ### Recognising the system
 
-| os-release on the ISO | What bko-holt does today | What we would do |
+| os-release | What bko-holt does today | What we would do |
 |---|---|---|
-| Debian 13's own (0.7.0's source suggests it) | takes it as Debian 13 | as for antiX: no row, a comment on the Debian 13 row, a scenario |
-| `ID=vitruvian` (later source expects it) | refuses it | a `SUPPORTED` row, and `vitruvian` in `DEBIAN_GRUB_IDS` and any other Debian list |
+| Debian 13's own (the 0.7.0 trixie ISO) | takes it as Debian 13 | as for antiX: no row, a comment on the Debian 13 row, a scenario |
+| `ID=vitruvian` (later source expects it; not in 0.7.0) | refuses it | a `SUPPORTED` row, and `vitruvian` in `DEBIAN_GRUB_IDS` and any other Debian list |
 
 The `testing` ISO would be taken as Debian 14 by its `forky` codename. It is not
 part of this work.
@@ -246,8 +278,7 @@ system's driver by name. **Recommendation:** use the ordinary path.
 
 ## Plan
 
-1. **Look at the ISO** (needs the user's OK for the download: 1.4 GB). Settle A1
-   to A4 from its squashfs, without installing.
+1. **Look at the ISO:** done 2026-12-27; it settled A1 to A4.
 2. **Bootstrap:** `testvm/realworld/vitruvian-bootstrap.sh` and its `-qemu.sh`
    rehearsal, taking `SERIAL ISO KEYS_DIR HOSTNAME` as sparky-bootstrap.sh does.
    Run the ISO's own helper with a pinned plan if it works without the desktop.
@@ -262,12 +293,11 @@ system's driver by name. **Recommendation:** use the ordinary path.
 
 ## Unverified assumptions
 
+A1 to A4 (os-release, the kernel, no `efibootmgr`, the helper being the tag's)
+were settled by the ISO on 2026-12-27; all four held.
+
 | # | Assumption | How to settle it |
 |---|---|---|
-| A1 | The trixie ISO's `/etc/os-release` is Debian 13's own. The source has nothing that writes another, and `repo.v-os.dev` lists no `base-files`. But later source says "Ours says ID=vitruvian". A file inside a `.deb` wasn't looked at. | the ISO |
-| A2 | The kernel is Debian's 6.12 `amd64`, not `rt-amd64`. | the ISO |
-| A3 | `efibootmgr` isn't on the ISO, so a default install has no boot entry. | the ISO, then the rehearsal's NVRAM |
-| A4 | The ISO's helper is the tag's, byte for byte. | the ISO |
 | A5 | The helper runs from a script, without the desktop. | rehearsal |
 | A6 | `grub-install` works in the restored system with only the `-bin` packages. | HoltTest1 |
 | A7 | `update-grub` in the chroot writes 15_vos's entries with the right root. It calls `findmnt` on `/`. | HoltTest1, on ext4 and on Btrfs |

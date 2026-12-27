@@ -13,7 +13,8 @@ bko-holt, rustic-bko and restic-bko run. In 4.1, prowld(8) is installed but
 off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
 ("bko-holt support", below). `bko-holt dump` PASSes on both 4.1 guests ("The
 first real dumps", below), and both came back whole from a restore ("The restore
-test", below). G6 waits for the user's approval of that result.
+test", below). The user approved
+that result on 2026-12-27, so G6 is done; G7, a hardware run, is next.
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -490,7 +491,7 @@ applies as is:
 | G3 | The FreeBSD binaries run on the guest: `bko-holt --version`, a dump, a rustic and a restic backup | all exit 0, `kernel_name` = MidnightBSD. Versions and backups PASS on 4.0.5 and 4.1.0; the dump PASS on 4.1.0 (2026-12-27), not run on 4.0.5 |
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
-| G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4). Both PASS 2026-12-27; approval open |
+| G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4). Both PASS and approved 2026-12-27 |
 | G7 | BackShot1 on the A100, only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS |
 | G8 | The row in `bs1-all.md`, and a memory note | — |
 

@@ -19,9 +19,13 @@
 # empty variable store: Secure Boot is supported but off, as V\OS needs.
 # Three boots:
 #
-#   rescue     the stick, the blank disk and the drive: vitruvian-bootstrap.sh;
-#              then nothing of it is left mounted, no loop device, no firmware
-#              entry for V\OS, and the partition table is the installer's
+#   rescue     the stick, the blank disk and the drive.  First three runs of
+#              vitruvian-bootstrap.sh that must refuse and change nothing: the
+#              USB drive's serial, a serial that no disk has, and the disk with
+#              a partition of it mounted (a small ext4, made for this and
+#              left for the install to erase).  Then the install; then nothing
+#              of it is left mounted, no loop device, the firmware's boot
+#              entries are as before, and the partition table is the installer's
 #   vitruvian  the disk and the drive, with a new empty variable store.  No
 #              entry names V\OS, so the firmware must start
 #              EFI/BOOT/BOOTX64.EFI.  Root's SSH answers with the fixed host
@@ -102,7 +106,7 @@ truncate -s 12290M "$W/$BIG.raw"
 sfdisk -q --label gpt "$W/$BIG.raw" <<<"start=2048,size=25165824,type=L"
 dd if="$W/$BIG.part" of="$W/$BIG.raw" bs=1M seek=1 conv=notrunc,sparse status=none
 rm -f "${W:?}/${BIG:?}.part"
-rm -f "${W:?}"/screen-vitruvian-*.png "${W:?}"/typer-vitruvian.log    # an earlier run's
+rm -f "${W:?}"/screen-vitruvian-*.png "${W:?}"/typer-vitruvian.log "${W:?}"/firmware-*.txt "${W:?}"/refusal-*    # an earlier run's
 
 OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30 -i "$K/id_ed25519" -o IdentitiesOnly=yes
       -o HostKeyAlias=vitruvian-bootstrap-qemu -o UserKnownHostsFile="$K/known_hosts" -o StrictHostKeyChecking=yes -p "$PORT")
@@ -218,6 +222,29 @@ sfdisk_table() {
     tr 'A-F' 'a-f' | sed -nE 's/^\/dev\/[^ ]*[^0-9]([0-9]+) : start= *([0-9]+), size= *([0-9]+), type=([0-9a-f-]+).*/\1 \2 \3 \4/p'
 }
 
+# firmware USER TAG: the firmware's boot entries into firmware-TAG.txt, by
+# BackShot1's bs1-efi (V\OS has no efibootmgr).
+firmware() {
+    local sudo=
+    [[ $1 == root ]] || sudo='sudo -n '
+    on "$1" "${sudo}python3 - list" <"$HERE/backshot1/bs1-efi" >"$W/firmware-$2.txt" 2>"$W/firmware-$2.err" || true
+}
+boot_entries() { grep -E '^(BootOrder:|Boot[0-9A-F]{4}[* ])' "$W/firmware-$1.txt"; }
+# same_entries TAG TAG: both lists have entries, and the same ones in the same
+# order.
+same_entries() {
+    local a b
+    a=$(boot_entries "$1") && b=$(boot_entries "$2") && [[ $a == "$b" ]]
+}
+# no_disk_entry TAG: no entry names the installed disk's ESP (by its partition
+# UUID, whatever the entry's label is).
+no_disk_entry() {
+    local a
+    a=$(boot_entries "$1") && [[ $ESP_PARTUUID =~ ^[0-9a-f-]{36}$ ]] && ! grep -qiF -- "$ESP_PARTUUID" <<<"$a"
+}
+# esp_partuuid: p2's, from "sfdisk -d" on stdin.
+esp_partuuid() { tr 'A-F' 'a-f' | sed -nE 's/^\/dev\/[^ ]*[^0-9]2 : .* uuid=([0-9a-f-]{36}).*/\1/p'; }
+
 echo "== rescue: the stick, a blank $SERIAL and $BIG"
 vm rescue rescue "$W/vars-rescue.fd"
 wait_ssh backotter 400 || die "the stick never answered on SSH (console-rescue.log)"
@@ -232,9 +259,55 @@ put "$ISO" "$P/$(basename "$ISO")" 644
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do put "$K/$f" "$KD/$f" 600; done
 on backotter 'sudo -n sync'
 echo "  staged in $((SECONDS - t0)) s"
+
+BOOTSTRAP="cd / && bash $P/vitruvian-bootstrap.sh"
+REST="$P/$(basename "$ISO") $KD $HOST"
+# disk_state: what a refusal must leave as it was: the sectors ever written to
+# the disk (the kernel's count), its first 64 MiB, and both disks' tables.
+disk_state() {
+    on backotter "sudo -n sh -s $TDEV $BIG" <<'EOS'
+set -e
+echo "sectors written: $(awk '{ print $7 }' "/sys/block/$1/stat")"
+dd if="/dev/$1" bs=1M count=64 iflag=direct status=none | sha256sum
+sfdisk -d "/dev/$1"
+sfdisk -d "$(lsblk -npo PKNAME "$(blkid -L "$2")")"
+echo complete
+EOS
+}
+refusal() { [[ $1 -eq 1 && $2 == *"$3"* ]]; }
+# refused TAG SERIAL REASON: the script stops with REASON, and nothing changes.
+refused() {
+    local rc=0 f=$W/refusal-$1 why
+    disk_state >"$f-before.txt" 2>&1 || true
+    on backotter "sudo -n bash -c '$BOOTSTRAP $2 $REST' 2>&1" >"$f.log" 2>&1 || rc=$?
+    disk_state >"$f-after.txt" 2>&1 || true
+    why=$(sed -n 's/^vitruvian-bootstrap: //p' "$f.log" | head -n 1)
+    echo "  $1: exit $rc: $why"
+    check "it refuses $1" refusal "$rc" "$why" "$3"
+    check "that changed nothing on either disk" sh -c "grep -qx complete '$f-after.txt' && cmp -s '$f-before.txt' '$f-after.txt'"
+}
+echo "== rescue: three runs that must refuse"
+on backotter "sudo -n sh -es /dev/$TDEV" <<'EOS' || die "couldn't make a partition to mount on the blank disk"
+echo 'start=2048,size=409600,type=L' | sfdisk -q --label gpt "$1"
+udevadm settle
+mkfs.ext4 -q -E lazy_itable_init=0,lazy_journal_init=0 "${1}p1"
+udevadm settle
+sync
+EOS
+BIG_SERIAL=$(on backotter "lsblk -dnro SERIAL \"\$(lsblk -npo PKNAME \"\$(sudo -n blkid -L $BIG)\")\"") || BIG_SERIAL=
+check "the drive has a serial ($BIG_SERIAL)" test -n "$BIG_SERIAL"
+refused usb-drive "${BIG_SERIAL:-none}" "is a USB disk"
+refused unknown-serial BKONOSUCHDISK "not exactly one disk has serial BKONOSUCHDISK (found: none)"
+# Read-only: the mount itself then writes nothing.
+on backotter "sudo -n sh -c 'mkdir -p /run/refusal && mount -o ro /dev/${TDEV}p1 /run/refusal'" || die "couldn't mount the disk's partition"
+refused mounted-disk "$SERIAL" "something on /dev/$TDEV is mounted"
+on backotter "sudo -n sh -c 'umount /run/refusal && rmdir /run/refusal'" || die "couldn't unmount the disk's partition"
+
+echo "== rescue: the install"
+firmware backotter before
 t0=$SECONDS
 set +e
-ON_TIMEOUT=7200 on backotter "sudo -n bash -c 'cd / && bash $P/vitruvian-bootstrap.sh $SERIAL $P/$(basename "$ISO") $KD $HOST'" >"$W/bootstrap.log" 2>&1
+ON_TIMEOUT=7200 on backotter "sudo -n bash -c '$BOOTSTRAP $SERIAL $REST'" >"$W/bootstrap.log" 2>&1
 rc=$?
 set -e
 echo "  vitruvian-bootstrap.sh: exit $rc after $((SECONDS - t0)) s (bootstrap.log)"
@@ -250,9 +323,11 @@ check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SO
 check "nothing of the bootstrap's /run/bko-vitruvian is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-vitruvian' && ! test -e /run/bko-vitruvian"
 check "no process's mount namespace still holds the target" on backotter "sudo -n sh -c '! grep -qs /run/bko-vitruvian /proc/[0-9]*/mountinfo'"
 check "no loop device is left on the ISO or its squashfs" on backotter "sudo -n sh -c 'test -z \"\$(losetup -nO BACK-FILE | grep -E \"bs1-backup|bko-vitruvian|filesystem.squashfs\")\"'"
-on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue.txt" 2>&1 || true
-check "the installer made no firmware boot entry" sh -c "grep -q '^BootCurrent' '$W/efibootmgr-rescue.txt' && ! grep -qi vitruvian '$W/efibootmgr-rescue.txt'"
 on backotter "sudo -n sfdisk -d /dev/$TDEV" >"$W/sfdisk-rescue.txt" 2>&1 || true
+ESP_PARTUUID=$(esp_partuuid <"$W/sfdisk-rescue.txt")
+firmware backotter after
+check "the firmware's boot entries are as before the install" same_entries before after
+check "none names the new ESP (${ESP_PARTUUID:-no UUID})" no_disk_entry after
 check "the disk's table is the installer's, to the sector" \
     test "$(sfdisk_table <"$W/sfdisk-rescue.txt")" = "$(table "${ROOT_MIB:-0}" "${SWAP_MIB:-0}")"
 check "the drive unmounts (the ISO isn't busy)" on backotter "sudo -n umount $B"
@@ -262,14 +337,14 @@ BS1=$B/backshot1
 MOUNT_BIG="mkdir -p $B; for i in \$(seq 15); do mount LABEL=$BIG $B 2>/dev/null && break; sleep 2; done; mountpoint -q $B"
 # What bs1-adopt may touch, and the packages: it must install none here (V\OS's
 # own package source is a nightly one).
-ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys /etc/ssh/ssh_host_ed25519_key.pub 2>&1'
+ADOPT_FILES='sha256sum /etc/hostname /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/systemd/sleep.conf.d/* /root/.ssh/authorized_keys /etc/ssh/ssh_host_ed25519_key.pub'
 PACKAGES='dpkg-query -W -f "\${db:Status-Abbrev} \${Package} \${Version}\n"'
 # adopt: BackShot1 staged on the drive, as `backshot1 stage` does on
 # mybig512 (the keys are there already, from the rescue boot), then
 # bs1-adopt twice.
 adopt() {
     local names=() rc x f0=${#fails[@]}
-    on root "$PACKAGES" >"$W/packages-before.txt" 2>&1 || true
+    on root "$PACKAGES" >"$W/packages-before.txt" 2>"$W/packages-before.err" || true
     check "the drive mounts on the installed system" on root "$MOUNT_BIG && mkdir -p $BS1/bin $BS1/runs"
     printf 'SOURCE_HOST=%s\nINTERNAL_SERIAL=%s\nBACKUP_LABEL=%s\n' "$HOST" "$SERIAL" "$BIG" >"$W/bs1.conf"
     for x in $BS1_SCRIPTS; do names+=("$HERE/backshot1/bs1-$x"); done
@@ -293,9 +368,10 @@ adopt() {
     rc=$?
     set -e
     on root "$ADOPT_FILES" >"$W/adopt-files-2.txt" || true
-    check "a second bs1-adopt passes and changes nothing" sh -c "test $rc = 0 && test -s '$W/adopt-files.txt' && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
-    on root "$PACKAGES" >"$W/packages-after.txt" 2>&1 || true
-    check "bs1-adopt installed and changed no package" sh -c "test -s '$W/packages-before.txt' && cmp -s '$W/packages-before.txt' '$W/packages-after.txt'"
+    check "a second bs1-adopt passes and changes nothing" sh -c "test $rc = 0 && grep -q ' /etc/ssh/ssh_host_ed25519_key.pub\$' '$W/adopt-files.txt' && cmp -s '$W/adopt-files.txt' '$W/adopt-files-2.txt'"
+    on root "$PACKAGES" >"$W/packages-after.txt" 2>"$W/packages-after.err" || true
+    check "bs1-adopt installed and changed no package ($(grep -c '^ii ' "$W/packages-after.txt" || true) installed)" \
+        sh -c "grep -q '^ii  vos ' '$W/packages-before.txt' && cmp -s '$W/packages-before.txt' '$W/packages-after.txt'"
 }
 
 # What the checks on the installed system share, run before each: the
@@ -358,7 +434,12 @@ if ((${#fails[@]} == 0)); then
         echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
         ON_TIMEOUT=300 on root 'systemctl is-system-running --wait' >"$W/vitruvian-state.txt" 2>&1 || true
         on root 'systemctl --failed --no-legend --plain' >"$W/vitruvian-failed.txt" 2>&1 || true
-        on root 'python3 - list' <"$HERE/backshot1/bs1-efi" >"$W/vitruvian-firmware.txt" 2>&1 || true
+        # Each failed unit with its reason, for a person to judge.
+        on root 'for u in $(systemctl --failed --no-legend --plain | cut -d" " -f1); do
+                     echo "$u: $(systemctl show -p Description -p Result -p ExecMainStatus "$u" | paste -sd " " -)"
+                     journalctl -b --no-pager -o cat -u "$u" | tail -n 8 | sed "s/^/    /"
+                 done' >"$W/vitruvian-failed-why.txt" 2>&1 || true
+        firmware root vitruvian
         on root "$PRE"'cat /usr/lib/os-release /proc/cmdline; hostname; uname -r; cat /etc/fstab /etc/vos/resume-cmdline /etc/initramfs-tools/conf.d/resume /sys/power/resume;
                  lsblk -o NAME,MAJ:MIN,START,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,PARTTYPE,UUID; findmnt -R /; swapon --show; tune2fs -l ${d}p3;
                  find /boot/efi -type f; ls -la / /boot /boot/grub; cat /boot/grub/grub.cfg /etc/default/grub; lsmod; ls -la /dev/nexus* /dev/dri; id tester; passwd -S root; passwd -S tester;
@@ -366,19 +447,23 @@ if ((${#fails[@]} == 0)); then
                      systemctl show -p Id -p ActiveState -p SubState -p Result -p ConditionResult $u.service | tr "\n" " "; echo; done;
                  stat -c "%a %U:%G %n" /etc/hostname /etc/hosts /etc/default/keyboard /boot/grub /boot/grub/grub.cfg /etc/systemd/system/janus.service.d;
                  ls -l /etc/resolv.conf; cat /etc/resolv.conf; ip -br addr; dpkg-query -W "vos*" "nexus*" "grub*" "linux-image*"; journalctl -b --no-pager -p warning | tail -n 80' >"$W/vitruvian-facts.txt" 2>&1 || true
-        cur=$(sed -n 's/^BootCurrent: *//p' "$W/vitruvian-firmware.txt" | head -n 1)
+        cur=$(sed -n 's/^BootCurrent: *//p' "$W/firmware-vitruvian.txt" | head -n 1)
         check "booted by UEFI, 64-bit, with Secure Boot off" \
             on root 'test "$(cat /sys/firmware/efi/fw_platform_size)" = 64 && test "$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-*)" -eq 0'
         check "the firmware booted Boot$cur, its own entry for the NVMe disk (so EFI/BOOT/BOOTX64.EFI)" \
-            sh -c "test -n '$cur' && grep '^Boot$cur' '$W/vitruvian-firmware.txt' | grep -q '$SERIAL'"
-        check "no firmware entry names Vitruvian" sh -c "! grep -qi vitruvian '$W/vitruvian-firmware.txt'"
+            sh -c "test -n '$cur' && grep '^Boot$cur' '$W/firmware-vitruvian.txt' | grep -q '$SERIAL'"
+        # The store was empty: an entry with a partition (HD) in its path would
+        # be one that V\OS made.
+        check "every boot entry is the firmware's own" sh -c "grep -qE '^Boot[0-9A-F]{4}[* ]' '$W/firmware-vitruvian.txt' && ! grep -qF 'HD(' '$W/firmware-vitruvian.txt'"
+        check "none names the disk's ESP" no_disk_entry vitruvian
         check "the boot finished: $(cat "$W/vitruvian-state.txt")" grep -qxE 'running|degraded' "$W/vitruvian-state.txt"
         check "no unit failed: $(tr '\n' ' ' <"$W/vitruvian-failed.txt")" test ! -s "$W/vitruvian-failed.txt"
+        sed 's/^/        /' "$W/vitruvian-failed-why.txt"
         vos "os-release says Debian 13" 'grep -qx ID=debian /usr/lib/os-release && grep -qx "VERSION_ID=\"13\"" /usr/lib/os-release'
         vos "the package vos is 0.7.0" 'case $(dpkg-query -W -f "\${db:Status-Status} \${Version}" vos) in "installed 0.7.0"*) ;; *) exit 1 ;; esac'
         vos "the running kernel is $KVER" "test \"\$(uname -r)\" = $KVER"
         vos "the host name is $HOST, also in /etc/hosts" \
-            "test \"\$(cat /proc/sys/kernel/hostname)\" = $HOST && grep -qx \"\$(printf '127.0.1.1\t$HOST')\" /etc/hosts"
+            "test \"\$(cat /proc/sys/kernel/hostname)\" = $HOST && grep -qxF \"\$(printf '127.0.1.1\t$HOST')\" /etc/hosts"
         vos "a machine-id of its own" 'grep -qxE "[0-9a-f]{32}" /etc/machine-id'
         on root "sfdisk -d /dev/$TDEV" >"$W/sfdisk-vitruvian.txt" 2>&1 || true
         check "the partitions, to the sector" test "$(sfdisk_table <"$W/sfdisk-vitruvian.txt")" = "$(table "$ROOT_MIB" "$SWAP_MIB")"
@@ -436,6 +521,8 @@ if ((${#fails[@]} == 0)); then
         on root "umount $B" || true
         echo "== vitruvian: tester's login at the screen"
         desktop
+        firmware root vitruvian-end
+        check "V\\OS, bs1-adopt and the login changed no boot entry" same_entries vitruvian vitruvian-end
         vm_off root 'systemctl poweroff'
         check "V\\OS powered off by itself" test "$OFF" = yes
     else
@@ -456,8 +543,8 @@ if ((${#fails[@]} == 0)); then
         check "e2fsck finds the root clean" on backotter "sudo -n e2fsck -fn /dev/${TDEV}p3 >/dev/null 2>&1"
         on backotter "sudo -n sh -c 'mkdir -p /run/vosesp && mount -o ro /dev/${TDEV}p2 /run/vosesp && cd /run/vosesp/EFI && sha256sum Vitruvian/grubx64.efi BOOT/BOOTX64.EFI; cd /; umount /run/vosesp'" >"$W/loaders-rescue2.txt" 2>&1 || true
         check "the loader files are the ones V\\OS had" sh -c "test -s '$W/loaders-vitruvian.txt' && cmp -s '$W/loaders-vitruvian.txt' '$W/loaders-rescue2.txt'"
-        on backotter 'sudo -n efibootmgr -v' >"$W/efibootmgr-rescue2.txt" 2>&1 || true
-        check "still no firmware entry for Vitruvian" sh -c "grep -q '^BootCurrent' '$W/efibootmgr-rescue2.txt' && ! grep -qi vitruvian '$W/efibootmgr-rescue2.txt'"
+        firmware backotter rescue2
+        check "still no boot entry names the disk's ESP" no_disk_entry rescue2
         vm_off backotter 'sudo -n systemctl poweroff'
     else
         echo "  FAIL  the stick never answered on SSH with the installed disk beside it (console-rescue2.log)"

@@ -70,6 +70,11 @@
 #     the login screen's settings, the keymap and locale the person picked in
 #     the live desktop) are not copied to the installed system.
 #   - The kernel that runs the install is the rescue's.
+#   - /etc/resolv.conf is the image's own: a plain file left from its build,
+#     which names 127.0.0.53, though the image has no systemd-resolved.  The
+#     helper copies it as it is.  In a live session with a network,
+#     NetworkManager would probably have rewritten it before the copy; here it
+#     can only do so at the installed system's first boot.
 #   - pkexec's PKEXEC_UID isn't set (the helper only uses it to give the
 #     plan's result file to the live user).
 #
@@ -117,7 +122,12 @@ LANGUAGE=en
 KEYMAP=us
 USERNAME=tester
 MIN_ROOT_MIB=4096             # _BuildPlan refuses a smaller root
+# The image's inode table has 328 files with extended attributes, about ten of
+# them in places that attrs_flat leaves out.  Fewer than this means that
+# they weren't all read.
+MIN_ATTR_FILES=300
 W=/run/bko-vitruvian
+MOUNTINFO=/proc/self/mountinfo
 
 die() { echo "vitruvian-bootstrap: $*" >&2; exit 1; }
 step() { echo "== $(date +%T) $*"; }
@@ -189,6 +199,20 @@ part_prefix() { case $1 in *[0-9]) echo p ;; *) echo "" ;; esac; }
 # menu_entries FILE: grub.cfg's entries, one per line.
 menu_entries() { sed -nE 's/^[[:space:]]*menuentry "([^"]*)".*/\1/p' "$1"; }
 
+# grub_starts FILE KVER ROOT_UUID SWAP_UUID: grub.cfg's first entry, the one
+# that starts by itself, has that kernel, root and resume device.  Whole words
+# are compared, not patterns: KVER has a "+".
+grub_starts() {
+    awk -v k="/boot/vmlinuz-$2" -v r="root=UUID=$3" -v s="resume=UUID=$4" '
+        $1 == "menuentry" { e++ }
+        e == 1 && $1 == "linux" {
+            sub(/^\(\$root\)/, "", $2)
+            for (i = 3; i <= NF; i++) have[$i] = 1
+            ok = $2 == k && have[r] && have["rw"] && have[s]
+        }
+        END { exit !ok }' "$1"
+}
+
 # attrs_flat: getfattr's dump on stdin (file blocks) as sorted lines "PATH
 # <tab> NAME=VALUE", without what the installer doesn't copy: the live user's
 # home, what excludes.list names, and the root and the five folders that the
@@ -211,6 +235,17 @@ attr_sum() {
     printf '%s %s\n' "$(grep -c . <<<"$a" || true)" "$(sha256sum <<<"$a" | cut -c1-64)"
 }
 
+# attrs_arrived ISO DISK LOST: attrs_flat's lists of both sides: every line of
+# ISO is in DISK (LOST gets those that aren't), and ISO has at least
+# MIN_ATTR_FILES files.
+attrs_arrived() {
+    local n
+    LC_ALL=C comm -23 "$1" "$2" >"$3" || return 1
+    n=$(cut -f1 "$1" | uniq | wc -l) || return 1
+    ((n >= MIN_ATTR_FILES)) || { echo "  only $n of the ISO's files have attributes; at least $MIN_ATTR_FILES expected"; return 1; }
+    [[ ! -s $3 ]]
+}
+
 # sshd_text: BackShot1's drop-in.  sshd takes the first value it reads, and
 # this file sorts before the image's 10-vitruvian-paths.conf (which moves every
 # user's keys to /home/USER/config/settings/ssh) and debug.conf (root and
@@ -219,6 +254,182 @@ sshd_text() {
     printf '# BackShot1 (vitruvian-bootstrap.sh): root by key only, from /root/.ssh\n'
     printf 'PermitRootLogin prohibit-password\n'
     printf 'Match User root\n    AuthorizedKeysFile /root/.ssh/authorized_keys\n'
+}
+
+# --- The disk's checks, as functions (the unit tests run them with fake tools) -----------
+# Each fails closed: a command that errors, or an answer that says nothing,
+# stops the run.
+
+is_block() { [[ -b $1 ]]; }
+
+# find_disk: DISK, the one disk with $SERIAL.  By serial and nothing else.
+find_disk() {
+    local disks
+    disks=$(lsblk -dnrpo NAME,TYPE,SERIAL | awk -v s="$SERIAL" '$2 == "disk" && $3 == s { print $1 }') || die "lsblk can't list the disks"
+    [[ -n $disks && $(wc -l <<<"$disks") -eq 1 ]] ||
+        die "not exactly one disk has serial $SERIAL (found: $(paste -sd ' ' - <<<"${disks:-none}"))"
+    DISK=$disks
+}
+
+# on_disk SOURCE WHAT: dies if findmnt's SOURCE (a btrfs "[/subvol]" cut off)
+# is on $DISK.  A source that is no device (tmpfs, a network file system) is on
+# no disk; a block device is on the disks under it (all of them: an md array or
+# an LV may sit on several), a loop device on the one holding its backing file.
+on_disk() {
+    local s d t l bf
+    [[ -n $1 ]] || die "can't tell what $2 is mounted from"
+    while read -r s; do
+        s=${s%%\[*}
+        if ! is_block "$s"; then
+            [[ $s != /dev/* ]] || die "$s, which holds $2, is no block device here"
+            continue
+        fi
+        d=$(lsblk -snlpo NAME,TYPE "$s" | awk '$2 == "disk" || $2 == "loop" { print $2, $1 }') ||
+            die "lsblk can't tell which disk holds $2 ($s)"
+        [[ -n $d ]] || die "can't tell which disk holds $2 ($s)"
+        while read -r t l; do
+            if [[ $t == disk ]]; then [[ $l != "$DISK" ]] || die "$2 is on $DISK"; continue; fi
+            bf=$(losetup -nO BACK-FILE "$l" | sed 's/[[:space:]]*$//') && [[ $bf == /* ]] ||
+                die "can't tell what file backs $l ($2)"
+            bf=$(findmnt -nro SOURCE --target "$bf") || die "findmnt can't tell what holds $l's backing file ($2)"
+            on_disk "$bf" "$2"
+        done <<<"$d"
+    done <<<"$1"
+}
+
+# not_in_use: nothing on $DISK is mounted, or swapped to (lsblk's [SWAP]).
+not_in_use() {
+    local m
+    m=$(lsblk -nro MOUNTPOINTS "$DISK") || die "lsblk can't list what is mounted from $DISK"
+    ! grep -q . <<<"$m" || die "something on $DISK is mounted, or in use as swap"
+}
+
+# refuse_disk: dies unless $DISK may be erased: not USB, not the disk holding
+# the ISO or the keys (the backup drive), nor the stick's, and not in use.
+refuse_disk() {
+    local tran p src
+    tran=$(lsblk -dno TRAN "$DISK") || die "lsblk can't tell how $DISK (serial $SERIAL) is attached"
+    [[ ${tran//[[:space:]]/} != usb ]] || die "$DISK (serial $SERIAL) is a USB disk"
+    for p in "$ISO" "$KEYS"; do
+        src=$(findmnt -nro SOURCE --target "$p") || die "findmnt can't tell what holds $p"
+        on_disk "$src" "$p"
+    done
+    # findmnt also exits 1 where nothing is mounted: ask the kernel's list.
+    if grep -q ' /cdrom ' "$MOUNTINFO"; then
+        src=$(findmnt -nro SOURCE /cdrom) || die "findmnt can't tell what the stick is mounted from"
+        on_disk "$src" "the stick"
+    fi
+    not_in_use
+}
+
+# same_disk: $DISK is still the disk with $SERIAL (names can move when a
+# device resets).
+same_disk() {
+    local now
+    now=$(lsblk -dnro TYPE,SERIAL "$DISK") || die "lsblk can't read $DISK's serial again"
+    [[ $now == "disk $SERIAL" ]] || die "$DISK is no longer the disk with serial $SERIAL (now: ${now:-nothing})"
+}
+
+# holders: "NAME TYPE" of what sits on $DISK's partitions, children first, each
+# once (an md array on two partitions is listed under both).
+holders() { lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 != "disk" && $2 != "part" && !seen[$1]++' | tac; }
+
+# whole_stack: dies if anything on $DISK also sits on another disk: an active
+# holder (md, crypt, LV) by lsblk, and a volume group, active or not, by its PVs.
+# Taking such a one down, or wiping its part here, would harm the other disk.
+whole_stack() {
+    local hs n t others mine pvl members rows pv vu vg
+    hs=$(holders) || die "lsblk can't list what sits on $DISK"
+    while read -r n t; do
+        [[ -n $n ]] || continue
+        case $t in crypt|lvm|raid*) ;; *) die "$n on $DISK is a $t: this script takes down only crypt, lvm and raid holders" ;; esac
+        others=$(lsblk -snlpo NAME,TYPE "$n" | awk -v d="$DISK" '$2 == "disk" && $1 != d { print $1 }' | sort -u | paste -sd ' ' -) ||
+            die "lsblk can't tell which disks $n sits on"
+        [[ -z $others ]] || die "$n ($t) on $DISK also sits on $others: take it down by hand first"
+    done <<<"$hs"
+    mine=$(lsblk -lnpo NAME "$DISK") || die "lsblk can't list $DISK's partitions"
+    members=$(lsblk -lnpo NAME,FSTYPE "$DISK" | awk '$2 == "LVM2_member" { print $1 }' | sort -u) || die "lsblk can't list $DISK's file systems"
+    rows=
+    if command -v pvs >/dev/null; then
+        # A PV that is missing now has the name [unknown]: on no disk of ours.
+        rows=$(pvs --noheadings --separator '|' -o pv_name,vg_uuid,vg_name | sed 's/^[[:space:]]*//; s/[[:space:]]*$//') ||
+            die "pvs can't list the LVM volumes"
+    fi
+    pvl=$(cut -d'|' -f1 <<<"$rows")
+    while read -r n; do
+        [[ -z $n ]] || grep -qxF -- "$n" <<<"$pvl" || die "$n is an LVM volume that pvs doesn't know: can't tell whether its volume group is also on another disk"
+    done <<<"$members"
+    while IFS='|' read -r pv vu vg; do
+        [[ -n $vu ]] && grep -qxF -- "$pv" <<<"$mine" || continue
+        # By the group's UUID: a cloned disk's group has the same name.
+        others=$(awk -F'|' -v u="$vu" '$2 == u { print $1 }' <<<"$rows" | grep -vxF -- "$mine" | paste -sd ' ' - || true)
+        [[ -z $others ]] || die "the volume group $vg on $DISK also has $others: take it apart by hand first"
+    done <<<"$rows"
+}
+
+# take_down: closes what sits on $DISK.  In rounds: lsblk's order is not always
+# the one in which a thin pool's parts let go.
+take_down() {
+    local hs n t _
+    for _ in 1 2 3 4 5 6; do
+        hs=$(holders) || die "lsblk can't list what sits on $DISK"
+        [[ -n $hs ]] || return 0
+        while read -r n t; do
+            case $t in
+            crypt) cryptsetup close "$n" ;;
+            lvm) dmsetup remove "$n" ;;
+            raid*) mdadm --stop "$n" ;;
+            esac </dev/null || true
+        done <<<"$hs"
+        udevadm settle
+    done
+    hs=$(holders) || die "lsblk can't list what sits on $DISK"
+    [[ -z $hs ]] || die "$DISK still has $(cut -d' ' -f1 <<<"$hs" | paste -sd ' ' -) on it: take it apart by hand"
+}
+
+# erase_disk: the last look, then the wipe.
+erase_disk() {
+    local names sectors
+    same_disk
+    not_in_use
+    whole_stack
+    take_down
+    names=$(lsblk -lnpo NAME "$DISK" | sort -r) || die "lsblk can't list $DISK's partitions"
+    # shellcheck disable=SC2086  # one word each
+    wipefs -aq $names
+    # Zero the first 4 MiB and the last 1 MiB (old GPT backup header, signatures).
+    sectors=$(blockdev --getsz "$DISK") || die "blockdev can't tell $DISK's size"
+    dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
+    dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors - 2048)) count=2048 conv=fsync status=none
+    blockdev --rereadpt "$DISK" 2>/dev/null || true
+    udevadm settle
+}
+
+# check_namespaces: the helper's programs see no chroot, and "udevadm settle"
+# waits for udev (the header, "The namespaces").  Each answer must come from
+# the program itself: a session that doesn't start, or a systemd-detect-virt
+# that fails (it exits 1 then too, but says why), stops the run.
+check_namespaces() {
+    local out rc t0 try
+    # The control: in the plain chroot it must say yes.
+    live systemd-detect-virt --chroot || die "systemd-detect-virt doesn't see the live root's chroot: its answer means nothing"
+    # In a shell, so not as PID 1: systemd's programs would then log to the
+    # journal, not here.
+    out=$(session /bin/sh -c 'echo in-session; systemd-detect-virt --chroot; echo "detect-virt $?"' 2>&1) ||
+        die "the live root's namespaces don't start: ${out:-no output}"
+    [[ $out == $'in-session\ndetect-virt 1' ]] ||
+        die "systemd still sees a chroot in the live root's namespaces, or can't tell: the helper wouldn't wait for udev (${out//$'\n'/; })"
+    for try in 1 2; do
+        t0=$(date +%s) rc=0
+        out=$(session /bin/sh -c 'echo in-session; udevadm settle --timeout=10; exit $?' 2>&1) || rc=$?
+        [[ $out == in-session* ]] || die "the live root's namespaces don't start: ${out:-no output}"
+        out=${out#in-session} out=${out#$'\n'}
+        echo "udevadm settle in the live root: exit $rc after $(($(date +%s) - t0)) s${out:+: $out}"
+        if [[ $out == *chroot* ]]; then die "udevadm still sees a chroot: the helper wouldn't wait for udev"; fi
+        [[ $rc -ne 0 ]] || return 0
+        [[ $try -eq 2 ]] || sleep 2
+    done
+    die "udevadm settle fails in the live root's namespaces: the helper couldn't wait for udev"
 }
 
 # --- Arguments --------------------------------------------------------------------------
@@ -236,7 +447,7 @@ SERIAL=$1 ISO=$2 KEYS=$3 HOST=$4
 for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
     [[ -s $KEYS/$f ]] || die "no $KEYS/$f"
 done
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup sfdisk awk comm cmp swapoff base64; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup sfdisk awk comm cmp tac paste base64; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw squashfs /proc/filesystems || modprobe squashfs 2>/dev/null || true
@@ -246,25 +457,15 @@ step "checking $(basename "$ISO")"
 sum=$(sha256sum "$ISO" | awk '{ print $1 }')
 [[ $sum == "$ISO_SHA256" ]] || die "$ISO's sha256 is $sum, not $ISO_SHA256 ($ISO_NAME)"
 
-# The disk, by serial and nothing else: not USB, nor the one holding the ISO
-# or the keys (the backup drive), nor the stick's.
-holder() { lsblk -snlpo NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }'; }
-disks=$(lsblk -dnrpo NAME,TYPE,SERIAL | awk -v s="$SERIAL" '$2 == "disk" && $3 == s { print $1 }')
-[[ -n $disks && $(wc -l <<<"$disks") -eq 1 ]] || die "not exactly one disk has serial $SERIAL (found: $(paste -sd ' ' - <<<"${disks:-none}"))"
-DISK=$disks
-[[ $(lsblk -dno TRAN "$DISK" | tr -d ' ') != usb ]] || die "$DISK (serial $SERIAL) is a USB disk"
-for p in "$ISO" "$KEYS"; do
-    [[ $(holder "$(findmnt -nro SOURCE --target "$p")") != "$DISK" ]] || die "$p is on $DISK"
-done
-if src=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $src ]]; then
-    [[ $(holder "$src") != "$DISK" ]] || die "the stick is on $DISK"
-fi
-if lsblk -nro MOUNTPOINTS "$DISK" | grep -q .; then die "something on $DISK is mounted"; fi
-[[ $(blockdev --getss "$DISK") == 512 ]] || die "$DISK has $(blockdev --getss "$DISK")-byte sectors: this script's checks are for 512"
+find_disk
+refuse_disk
+lss=$(blockdev --getss "$DISK") || die "blockdev can't tell $DISK's sector size"
+[[ $lss == 512 ]] || die "$DISK has $lss-byte sectors: this script's checks are for 512"
 PFX=$(part_prefix "$DISK")
 ESP=$DISK${PFX}2 ROOTP=$DISK${PFX}3 SWAPP=$DISK${PFX}4
 SWAP_MIB=$(swap_mib "$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)")
-ROOT_MIB=$(root_mib "$(blockdev --getsize64 "$DISK")" "$SWAP_MIB")
+bytes=$(blockdev --getsize64 "$DISK") || die "blockdev can't tell $DISK's size"
+ROOT_MIB=$(root_mib "$bytes" "$SWAP_MIB")
 ((ROOT_MIB >= MIN_ROOT_MIB)) || die "$DISK is too small: a swap of $SWAP_MIB MiB (the RAM's size) would leave / $ROOT_MIB MiB; the installer wants $MIN_ROOT_MIB"
 echo "layout: root $ROOT_MIB MiB, swap $SWAP_MIB MiB (the RAM's size)"
 
@@ -279,8 +480,10 @@ in_chroot_procs() {
     done
     return 0
 }
+# teardown: everything below $W unmounted.  Fails if that took a lazy umount:
+# something then still holds the mounts, perhaps the new disk's.
 teardown() {
-    local pids
+    local pids _
     findmnt -rn "$W" >/dev/null || return 0
     pids=$(in_chroot_procs)
     if [[ -n $pids ]]; then
@@ -293,9 +496,17 @@ teardown() {
         [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
         sleep 1
     fi
-    umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
+    for _ in 1 2 3 4 5; do
+        umount -R "$W" 2>/dev/null && return 0
+        sleep 1
+    done
+    echo "vitruvian-bootstrap: $W is busy; unmounted lazily" >&2
+    umount -R -l "$W" || true
+    return 1
 }
 cleanup() {
+    # A reader of our output that is gone must not stop this half-way.
+    trap '' PIPE
     set +e
     teardown
     if findmnt -rno TARGET | grep -q "^$W"; then
@@ -345,14 +556,7 @@ vos=$(live dpkg-query -W -f '${Version}' vos 2>/dev/null || true)
 echo "image: $(. "$SQ/usr/lib/os-release" && echo "$PRETTY_NAME"), vos $vos, kernel $KVER"
 
 step "before the erase: the namespaces, and the attributes as this kernel shows them"
-t0=$(date +%s)
-rc=0
-# Not as PID 1 itself: systemd's programs then log to the journal, not here.
-! session /bin/sh -c 'systemd-detect-virt --chroot; exit $?' || die "systemd still sees a chroot in the live root: the helper wouldn't wait for udev"
-settle=$(session /bin/sh -c 'udevadm settle --timeout=10; exit $?' 2>&1) || rc=$?
-echo "udevadm settle in the live root: exit $rc after $(($(date +%s) - t0)) s${settle:+: $settle}"
-if [[ $settle == *chroot* ]]; then die "udevadm still sees a chroot: the helper wouldn't wait for udev"; fi
-[[ $rc -eq 0 ]] || echo "note: udevadm settle failed: each of the helper's waits may last 10 s"
+check_namespaces
 # attr_of DIR PATH: attr_sum of PATH under the live root's DIR.
 attr_of() { { live getfattr -h -d -m '^user\.' -e hex -- "$1$2" 2>/dev/null || true; } | attr_sum; }
 SAMPLES="/home /system /system/servers/app_server /system/preferences/Locale"
@@ -366,23 +570,7 @@ done
 # --- The disk ---------------------------------------------------------------------------
 step "erasing $DISK ($SERIAL, $(lsblk -dno SIZE,MODEL "$DISK" | tr -s ' '))"
 lsblk -o NAME,SIZE,FSTYPE,LABEL "$DISK"
-for n in $(lsblk -lnpo NAME "$DISK"); do swapoff "$n" 2>/dev/null || true; done
-for _ in 1 2; do
-    if command -v pvs >/dev/null; then
-        # shellcheck disable=SC2046
-        for vg in $(pvs --noheadings -o vg_name $(lsblk -lnpo NAME "$DISK") 2>/dev/null | sort -u); do vgchange -an "$vg" || true; done
-    fi
-    for m in $(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }' | sort -u); do cryptsetup close "$m" || true; done
-done
-stacked=$(lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 != "disk" && $2 != "part" { print $1 }')
-[[ -z $stacked ]] || die "$DISK still has $(paste -sd ' ' - <<<"$stacked") on it: take it apart by hand"
-lsblk -lnpo NAME "$DISK" | sort -r | xargs wipefs -aq
-# Zero the first 4 MiB and the last 1 MiB (old GPT backup header, signatures).
-sectors=$(blockdev --getsz "$DISK")
-dd if=/dev/zero of="$DISK" bs=1M count=4 conv=fsync status=none
-dd if=/dev/zero of="$DISK" bs=512 seek=$((sectors - 2048)) count=2048 conv=fsync status=none
-blockdev --rereadpt "$DISK" 2>/dev/null || true
-udevadm settle
+erase_disk
 
 # --- The helper -------------------------------------------------------------------------
 step "the installer's helper: partitions, copy, configuration, boot loader"
@@ -399,6 +587,8 @@ sed 's/^/    plan: /' "$L$PLAN"
 [[ $(wc -c <"$W/tester-password") -eq 21 ]] || die "a short password came out of /dev/urandom; run again"
 ARGS=(--full-install --plan "$PLAN" --bios none --swap partition:plan)
 echo "running: $HELPER ${ARGS[*]}"
+same_disk
+not_in_use
 t0=$(date +%s)
 set +e
 # stdout and stderr to one pipe in the Installer, to one file here.
@@ -444,8 +634,7 @@ expect "the kernel, its initrd and the Nexus modules" \
     test -s "$T/boot/vmlinuz-$KVER" -a -s "$T/boot/initrd.img-$KVER" -a -s "$T/usr/lib/modules/$KVER/updates/dkms/nexus.ko.xz"
 expect "EFI/Vitruvian/grubx64.efi, and the same file at EFI/BOOT/BOOTX64.EFI" \
     sh -c 'test -s "$1/Vitruvian/grubx64.efi" && test -e "$1/Vitruvian/installed-by-vos" && cmp -s "$1/Vitruvian/grubx64.efi" "$1/BOOT/BOOTX64.EFI"' sh "$G"
-expect "grub.cfg starts $KVER from this root" \
-    grep -qE "^[[:space:]]*linux .*/boot/vmlinuz-$KVER root=UUID=$ROOT_UUID rw .*resume=UUID=$SWAP_UUID" "$T/boot/grub/grub.cfg"
+expect "grub.cfg's first entry starts $KVER from this root" grub_starts "$T/boot/grub/grub.cfg" "$KVER" "$ROOT_UUID" "$SWAP_UUID"
 expect "the host name $HOST" test "$(cat "$T/etc/hostname")" = "$HOST"
 expect "a machine-id of its own" grep -qxE '[0-9a-f]{32}' "$T/etc/machine-id"
 expect "the user $USERNAME, in sudo" sh -c 'case " $(chroot "$1" id -nG "$2") " in *" sudo "*) ;; *) exit 1 ;; esac' sh "$T" "$USERNAME"
@@ -459,14 +648,19 @@ in_target lsinitramfs "/boot/initrd.img-$KVER" >"$W/initrd.list" 2>/dev/null || 
 expect "the initrd has nothing of live-boot's" sh -c 'test -s "$1" && ! grep -qE "(^|/)(scripts/live|lib/live/)" "$1"' sh "$W/initrd.list"
 
 step "the attributes: the ISO's files against the installed ones"
-# attrs DIR: every user.* attribute under the live root's DIR.
-attrs() { { live sh -c 'cd "$1" && getfattr -RP -h -d -m "^user\." -e hex .' sh "$1" || echo "getfattr on $1: exit $?" >&2; } 2>>"$W/getfattr.err" | attrs_flat; }
-attrs /run/bko-squash >"$W/attrs.iso"
-attrs /run/bko-target >"$W/attrs.disk"
-sed -n '1,20s/^/  /p' "$W/getfattr.err"
-LC_ALL=C comm -23 "$W/attrs.iso" "$W/attrs.disk" >"$W/attrs.lost"
+# attrs DIR OUT: every user.* attribute under the live root's DIR.  Fails if
+# getfattr does, or says anything on stderr.
+attrs() {
+    local rc=0
+    live sh -c 'cd "$1" && getfattr -RP -h -d -m "^user\." -e hex .' sh "$1" >"$2.raw" 2>"$2.err" || rc=$?
+    attrs_flat <"$2.raw" >"$2" || rc=1
+    sed -n '1,20s/^/  /p' "$2.err"
+    [[ $rc -eq 0 && ! -s $2.err ]]
+}
+expect "the ISO's attributes were read without an error" attrs /run/bko-squash "$W/attrs.iso"
+expect "the disk's attributes were read without an error" attrs /run/bko-target "$W/attrs.disk"
 echo "the ISO: $(wc -l <"$W/attrs.iso") attributes on $(cut -f1 "$W/attrs.iso" | uniq | wc -l) files; the disk: $(wc -l <"$W/attrs.disk") on $(cut -f1 "$W/attrs.disk" | uniq | wc -l)"
-expect "every attribute arrived, name and value" test -s "$W/attrs.iso" -a ! -s "$W/attrs.lost"
+expect "every attribute arrived, name and value" attrs_arrived "$W/attrs.iso" "$W/attrs.disk" "$W/attrs.lost"
 cut -f1 "$W/attrs.lost" | uniq -c | sed -n '1,20s/^/    lost or changed: /p'
 for p in $SAMPLES; do
     a=$(attr_of /run/bko-squash "$p") b=$(attr_of /run/bko-target "$p")
@@ -511,8 +705,8 @@ df -h "$T" "$T/boot/efi"
 step "unmounting"
 sync
 rm -f "${W:?}/tester-password"
-teardown
-rmdir "$W"
+teardown || bad+=("unmounting: something still held $W")
+rmdir "$W" || bad+=("$W is still there")
 trap - EXIT
 ((${#bad[@]} == 0)) || die "${#bad[@]} checks failed: $(printf '%s; ' "${bad[@]}")"
 echo BKO-VITRUVIAN-INSTALL-OK

@@ -45,9 +45,14 @@
 //! restore of every other node does; anything else fails, the rest still
 //! done.  A second run changes nothing.
 //!
+//! An access ACL the backup couldn't read leaves only the mode, whose group
+//! bits are the ACL's mask then: they are cleared, as when an ACL is refused,
+//! and a warning says how to put them right.
+//!
 //! Load runs it twice: in the restore stage after the archiver, and as the
-//! boot stage's last step, since that stage changes the root directory too
-//! (UFS's `/.snap`).  Before the archiver, and first in the boot stage,
+//! boot stage's last change to the root directory, since that stage changes it
+//! too (UFS's `/.snap`); only a second copy of the log follows, which writes
+//! in /var/log/bko-holt alone.  Before the archiver, and first in the boot stage,
 //! `bko-holt root-meta TARGET --unlock` takes off the flags an earlier
 //! attempt set, which would refuse what follows.
 
@@ -401,6 +406,19 @@ pub struct RootMeta {
 
 const PROJECT: &str = "the ZFS project";
 
+/// `unread`'s name for the ACLs, when it can't be told whether there are any.
+const ACLS: &str = "the ACLs";
+
+/// `unread`'s name for the ACL in UFS's system attribute NAME.
+fn acl_xattr_unread(name: &[u8]) -> String {
+    format!("the ACL in {}", xattr_text(Space::System, name))
+}
+
+/// Whether UNREAD says so of the ACLs as a whole.
+fn unread_acls(unread: &[(String, String)]) -> bool {
+    unread.iter().any(|(w, _)| w == ACLS)
+}
+
 /// `unread`'s name for the attributes of S as a whole.
 fn space_unread(s: Space) -> String {
     format!("the {} extended attributes", s.name())
@@ -420,7 +438,7 @@ pub fn read(p: &Path, sys: &mut impl Sys) -> Result<RootMeta, String> {
     let mode = st.mode & 0o7777;
     let mut unread: Vec<(String, String)> = Vec::new();
     let kind = sys.acl_kind(p).unwrap_or_else(|e| {
-        unread.push(("the ACLs".into(), e.to_string()));
+        unread.push((ACLS.into(), e.to_string()));
         AclKind::None
     });
     let mut acls = Vec::new();
@@ -443,6 +461,12 @@ pub fn read(p: &Path, sys: &mut impl Sys) -> Result<RootMeta, String> {
             Err(e) if unsupported(&e) => continue,
             Err(e) => {
                 unread.push((space_unread(space), e.to_string()));
+                if space == Space::System && kind == AclKind::None && !unread_acls(&unread) {
+                    unread.push((
+                        ACLS.into(),
+                        "its file system is mounted without any, and the attributes that would show one can't be listed".into(),
+                    ));
+                }
                 continue;
             }
         };
@@ -453,8 +477,12 @@ pub fn read(p: &Path, sys: &mut impl Sys) -> Result<RootMeta, String> {
                 // mounted without ACLs of its kind.
                 if *k != kind {
                     unread.push((
-                        format!("the ACL in {}", xattr_text(space, &name)),
-                        "its file system isn't mounted with ACLs of that kind".into(),
+                        acl_xattr_unread(&name),
+                        format!(
+                            "its file system keeps {0} ACLs and is mounted without them, so the backup has none of its other files' either: mount it with -o {1}, as its own system does",
+                            if *k == AclKind::Posix { "POSIX.1e" } else { "NFSv4" },
+                            if *k == AclKind::Posix { "acls" } else { "nfsv4acls" },
+                        ),
                     ));
                 }
                 continue;
@@ -587,6 +615,13 @@ fn xattr_of(v: &Value) -> Result<Xattr, String> {
     }
     .filter(|n: &Vec<u8>| (1..=255).contains(&n.len()) && !n.contains(&0))
     .ok_or("an extended attribute's name isn't one")?;
+    // Raw bytes there would be an ACL that nothing checked.
+    if space == Space::System && ACL_XATTRS.iter().any(|(n, _)| *n == name.as_slice()) {
+        return Err(format!(
+            "{} is where UFS stores an ACL, never an extended attribute of its own",
+            xattr_text(space, &name)
+        ));
+    }
     let value = v
         .get_str("hex")
         .and_then(hex_decode)
@@ -766,6 +801,20 @@ impl RootMeta {
         self.xattrs
             .iter()
             .find(|o| (o.space, &o.name) == (x.space, &x.name))
+    }
+
+    /// Whether it had, or can have had, a POSIX.1e access ACL that the
+    /// backup couldn't read.  The mode's group bits are that ACL's mask then,
+    /// which can be more than the owning group had.
+    fn hides_an_access_acl(&self) -> bool {
+        self.acl(AclType::Access).is_none()
+            && [
+                format!("the {}", AclType::Access.text()),
+                acl_xattr_unread(ACL_XATTRS[0].0),
+                ACLS.into(),
+            ]
+            .iter()
+            .any(|w| self.is_unread(w))
     }
 
     fn is_unread(&self, what: &str) -> bool {
@@ -970,7 +1019,10 @@ impl<S: Sys> Applying<'_, S> {
             match self.sys.set_acl(self.t, *t, acl) {
                 Ok(()) => self.done(format!("{} {entries}", t.text())),
                 Err(e) => {
-                    self.refused(t.text(), &entries, &e);
+                    // Its file system takes such ACLs: never "unsupported",
+                    // whatever the error (EINVAL: a bad ACL).
+                    self.said.push(t.text().into());
+                    self.r.failed.push(format!("{} {entries}: {e}", t.text()));
                     if *t == AclType::Access && narrowed != mode {
                         self.said.push("mode".into());
                         match self.sys.chmod(self.t, narrowed) {
@@ -1216,6 +1268,17 @@ pub fn apply(t: &Path, m: &RootMeta, sys: &mut impl Sys) -> Report {
             "{what}: the backup couldn't read it ({why}), so it isn't put back"
         ));
     }
+    let mut m = m.clone();
+    if m.hides_an_access_acl() && m.mode & 0o070 != 0 {
+        let had = m.mode;
+        m.mode &= !0o070;
+        r.warnings.push(format!(
+            "mode {:04o}, not {had:04o}: the group bits are cleared, since with an ACL they are its mask, which can be more than the owning group had.  To put them right by hand on the restored system: setfacl(1), with the entries the source had, or {}chmod {had:04o} / if the owning group really had all of them",
+            m.mode,
+            if m.flags & RESTRICTING == 0 { "" } else { "(once chflags(1) has taken the flags off for it) " },
+        ));
+    }
+    let m = &m;
     if differences(m, &was).is_empty() {
         return r;
     }

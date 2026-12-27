@@ -213,8 +213,8 @@ impl Sys for Fake {
         Ok(())
     }
     fn set_flags(&mut self, _p: &Path, flags: u32) -> io::Result<()> {
-        // ZFS has no uchg, uappnd, uunlnk or opaque.
-        if self.zfs && flags & 0x1e != 0 {
+        // ZFS has no uchg, uappnd, uunlnk, opaque or arch.
+        if self.zfs && flags & 0x0001_001e != 0 {
             return Err(io::Error::from_raw_os_error(45));
         }
         self.change("set_flags")?;
@@ -415,6 +415,18 @@ fn a_bad_document_is_refused() {
             "xattrs",
             r#"[{"namespace": "user", "name": "a", "hex": ""}, {"namespace": "user", "name_hex": "61", "hex": ""}]"#,
             "user.a is there twice",
+        ),
+        (
+            true,
+            "xattrs",
+            r#"[{"namespace": "system", "name": "posix1e.acl_access", "hex": "00"}]"#,
+            "system.posix1e.acl_access is where UFS stores an ACL",
+        ),
+        (
+            true,
+            "xattrs",
+            r#"[{"namespace": "system", "name_hex": "6e6673342e61636c", "hex": "00"}]"#,
+            "system.nfs4.acl is where UFS stores an ACL",
         ),
         (true, "project", r#"{"id": 1}"#, "inherit"),
         (true, "unread", r#"[{"what": "x"}]"#, "unread"),
@@ -617,7 +629,7 @@ fn what_could_not_be_read_is_in_the_document_and_said() {
     t.add(Space::System, b"kept", b"");
     let r = apply(p(), &m, &mut t);
     assert_eq!(r.failed, Vec::<String>::new());
-    assert_eq!(r.warnings.len(), 3, "{:?}", r.warnings);
+    assert_eq!(r.warnings.len(), 4, "{:?}", r.warnings);
     assert!(r.warnings[2].contains("the backup couldn't read it"));
     // Not taken off: the source may have had it.
     assert!(t.xattrs.contains_key(&(2, b"kept".to_vec())));
@@ -628,9 +640,89 @@ fn what_could_not_be_read_is_in_the_document_and_said() {
     let m = meta(&mut s);
     assert_eq!(m.unread.len(), 2, "{:?}", m.unread);
     assert_eq!(m.unread[0].0, "the ACL in system.posix1e.acl_access");
+    assert!(
+        m.unread[0].1.contains("mounted without them"),
+        "{:?}",
+        m.unread
+    );
+    assert!(
+        m.unread[0].1.contains("mount it with -o acls"),
+        "{:?}",
+        m.unread
+    );
+    // With no ACLs on, and no way to see whether there is one.
+    s.refuse = vec![("list_system", 1)];
+    let m = meta(&mut s);
+    let of: Vec<&str> = m.unread.iter().map(|(w, _)| w.as_str()).collect();
+    assert_eq!(of, ["the system extended attributes", "the ACLs"]);
+    assert!(m.hides_an_access_acl());
+    // One mounted with ACLs has said what it has.
+    s.kind = AclKind::Posix;
+    let m = meta(&mut s);
+    assert_eq!(m.unread.len(), 1, "{:?}", m.unread);
+    assert!(!m.hides_an_access_acl());
 
     s.st.mode = 0o100_644;
     assert!(read(p(), &mut s).is_err());
+}
+
+/// group::--- with mask::rwx is mode 0770: the ACL unread, the owning group
+/// gets nothing, and it's said; a rerun does the same and changes nothing.
+#[test]
+fn an_unread_access_acl_never_widens_the_group() {
+    let mut s = source(false);
+    s.st.mode = DIR | 0o1771;
+    for unread in ["acl", "list", "kind"] {
+        s.refuse = Vec::new();
+        s.kind = AclKind::Posix;
+        match unread {
+            "acl" => s.refuse = vec![("acl", 5)],
+            "kind" => s.refuse = vec![("acl_kind", 5)],
+            _ => s.kind = AclKind::None,
+        }
+        let m = meta(&mut s);
+        assert_eq!(m.mode, 0o1771, "the document keeps the mode as it is");
+        let back = RootMeta::of_layout(&layout(&m)).unwrap().unwrap();
+        for mut t in [Fake::new(false), Fake::new(true)] {
+            for round in 0..2 {
+                let r = apply(p(), &back, &mut t);
+                assert_eq!(r.failed, Vec::<String>::new(), "{unread}");
+                let w = r.warnings.join("\n");
+                assert!(
+                    w.contains("mode 1701, not 1771: the group bits are cleared"),
+                    "{w}"
+                );
+                assert!(w.contains("chmod 1771 /"), "{w}");
+                assert!(w.contains("chflags(1)"), "{w}");
+                assert_eq!(t.st.mode & 0o7777, 0o1701, "{unread} {round}");
+            }
+        }
+    }
+    // Without group bits there is nothing to clear, or to say.
+    s.st.mode = DIR | 0o1701;
+    let r = apply(p(), &meta(&mut s), &mut Fake::new(false));
+    assert!(!r.warnings.iter().any(|w| w.contains("cleared")));
+    // Nor where only the default ACL is unread.
+    let mut m = meta(&mut source(false));
+    m.acls.retain(|(t, _)| *t == AclType::Access);
+    m.unread = vec![("the POSIX.1e default ACL".into(), "x".into())];
+    assert!(!m.hides_an_access_acl());
+}
+
+/// A file system that takes ACLs says EINVAL to a bad one: a failure.
+#[test]
+fn a_bad_acl_fails_where_acls_are_taken() {
+    for zfs in [false, true] {
+        let m = meta(&mut source(zfs));
+        let mut t = Fake::new(zfs);
+        t.refuse.push(("set_acl", 22));
+        let r = apply(p(), &m, &mut t);
+        assert!(r.failed.iter().any(|f| f.contains("ACL (")), "{r:?}");
+        assert!(
+            !r.warnings.iter().any(|w| w.contains("doesn't take it")),
+            "{r:?}"
+        );
+    }
 }
 
 /// The trivial ACL of 0755, by `<sys/acl.h>`'s bits: owner@
@@ -753,6 +845,12 @@ fn load_puts_it_back_after_the_archiver_and_last_of_all() {
             assert_eq!(of, ["--unlock".to_string(), last.clone()], "{g} {s:?}");
             // Nothing else is another: the plan without one, and four steps.
             let mut rest = c.clone();
+            if s == Stage::Boot {
+                // The log once more, as the copy before it.
+                let again = rest.pop().unwrap();
+                assert_eq!(again.argv[1], "log-copy", "{g}");
+                assert!(plain.iter().any(|c| c.argv == again.argv), "{g}");
+            }
             let end = rest.split_off(rest.len() - 3);
             let at = rest.iter().position(|c| option(c).is_some()).unwrap();
             rest.remove(at);
@@ -809,6 +907,13 @@ fn another_system_only_notes_it() {
     ] {
         let b = plan_on(g, disks, Some(v.clone()), &repo);
         let none = plan_on(g, disks, None, &repo);
+        let hand = stage(&plan_on(g, disks, Some(v.clone()), &[]), Stage::Restore);
+        let said = |w: &str| {
+            hand.iter()
+                .filter_map(|c| c.why.as_ref())
+                .any(|x| x.contains(w))
+        };
+        assert!(said("is a FreeBSD system's") && !said("root-meta"), "{g}");
         assert_eq!(b.problems, none.problems, "{g}");
         let (mut r, plain) = (stage(&b, Stage::Restore), stage(&none, Stage::Restore));
         let at = r

@@ -1522,9 +1522,17 @@ impl Builder<'_> {
             crate::load::commands::log_copy(&t, &logdir)
                 .why("this restore's log, on the restored system"),
         );
-        // Last: what comes before it changes the root directory.
+        // Last: what comes before it changes the root directory.  Then the log
+        // once more, with what this said: it replaces the files the copy
+        // above made, and touches nothing else.
         let root = self.freebsd_root_cmds(super::rootmeta::AFTER_BOOT);
-        out.extend(root.into_iter().flatten());
+        if let Some(root) = root.filter(|r| !r.is_empty()) {
+            out.extend(root);
+            out.push(
+                crate::load::commands::log_copy(&t, &logdir)
+                    .why("the log again, with the step before"),
+            );
+        }
         out
     }
 

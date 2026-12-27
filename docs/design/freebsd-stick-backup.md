@@ -296,6 +296,11 @@ nothing and moves no times.  `unread(&value)` lists what it couldn't read, a
 line each, for the backup's screen and log.  By hand, on FreeBSD:
 `bko-holt root-meta DIR --read`.
 
+**For steps 2 and 5:** the source must be mounted with its own ACL option, as
+its fstab or `tunefs` sets it (`acls` or `nfsv4acls` on UFS).  Without it the
+kernel shows no ACLs, and rustic-bko saves none, for any file.  The reader
+says so when `/` itself has such an ACL; it can't see the other files'.
+
 **The schema.**  Linux documents are unchanged.  A FreeBSD one has the same
 members, `schema` still 1, with Linux's own three empty (`xattrs` `[]`,
 `flags` and `projid` null), and one more member, `freebsd`:
@@ -314,7 +319,7 @@ members, `schema` still 1, with Linux's own three empty (`xattrs` `[]`,
 |---|---|
 | An older bko-holt | restores as before, and notes that it puts the top folder's metadata back on Linux only |
 | A layout of another system with this member | a note, and nothing is set |
-| A newer schema, or a bad value | the plan is refused by name |
+| A newer schema, or a bad value | the plan is refused by name.  That includes a system attribute with the name UFS stores an ACL under: its bytes would be an ACL nobody checked |
 
 **Restoring.**  `bko-holt load` puts it back twice: after the files, and as
 the last step of the boot stage, which itself changes the top folder.  Before
@@ -323,7 +328,20 @@ work, and a second run changes nothing.
 
 The order is: owner, project, extended attributes, mode, ACLs, times, flags.
 Then it reads the folder back.  What the target's file system can't hold is a
-warning that names it.  Any other difference makes the step fail.
+warning that names it.  Any other difference makes the step fail, and with it
+the stage: the restore stops before the boot stage, as on Linux.  An item that
+can never be set therefore stops every try.  The files are restored by then,
+and the message names the item.
+
+**An access ACL the backup couldn't read** (a choice for the user).  With a
+POSIX.1e ACL, the group digit of the mode isn't the group's rights but the
+ACL's mask, the most that anyone named in the ACL can have.  Putting such a
+mode back without its ACL could give the group more than it had.  So load
+clears the group digit: 0770 comes back as 0700.  It warns, and says how to
+put it right by hand.  It already did this for an ACL the target refuses.
+
+**The log.**  The restored system gets load's log in `/var/log/bko-holt`.  It
+is copied a second time after the last step, so it holds that step too.
 
 A layout without `snapshot_root`, or a snapshot named `ID:PATH`, restores
 exactly as before.
@@ -364,8 +382,9 @@ it.
   system;
 - a birth time later than the mtime (a warning);
 - what the target's file system doesn't have, when it isn't the source's kind:
-  the other kind of ACL, a ZFS project on UFS, `uchg`, `uappnd` and `uunlnk`
-  on ZFS (a warning for each);
+  the other kind of ACL, a ZFS project on UFS, and on ZFS the flags `uchg`,
+  `uappnd`, `uunlnk`, `opaque` and `arch` (a warning; refused flags share one);
+- a mode's group digit when the access ACL is missing (above; a warning);
 - what the backup couldn't read: `unread` names it for the backup's screen,
   and the restore warns of it again.
 

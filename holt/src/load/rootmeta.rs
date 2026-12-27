@@ -729,6 +729,9 @@ impl super::commands::Builder<'_> {
         if let Some(note) = self.freebsd_root_by_hand() {
             return vec![note];
         }
+        if let Some(note) = self.other_systems_root() {
+            return vec![note];
+        }
         match RootMeta::of_layout(&self.layout.v) {
             Ok(Some(m)) if whole_snapshot(&self.opts.snapshot) => {
                 let mut argv = vec![
@@ -751,6 +754,20 @@ impl super::commands::Builder<'_> {
                 Vec::new()
             }
         }
+    }
+
+    /// A FreeBSD document that this load isn't to put back (another
+    /// system's layout): a note, whatever the way of the restore.
+    fn other_systems_root(&self) -> Option<super::commands::Cmd> {
+        self.layout
+            .v
+            .get(KEY)
+            .filter(|v| crate::other::rootmeta::is_freebsds(v) && whole_snapshot(&self.opts.snapshot))
+            .map(|_| {
+                super::commands::Cmd::note(format!(
+                    "the layout's root directory metadata ({KEY}) is a FreeBSD system's, so the root keeps what the restore gave it"
+                ))
+            })
     }
 
     /// The restore stage's step after the archiver (and the shared
@@ -784,15 +801,8 @@ impl super::commands::Builder<'_> {
                 "the layout keeps the root directory's own metadata ({KEY}); `bko-holt root-meta` puts it back on Linux only, so here the root keeps what the restore gave it"
             ))];
         }
-        if self
-            .layout
-            .v
-            .get(KEY)
-            .is_some_and(crate::other::rootmeta::is_freebsds)
-        {
-            return vec![Cmd::note(format!(
-                "the layout's root directory metadata ({KEY}) is a FreeBSD system's, so the root keeps what the restore gave it"
-            ))];
+        if let Some(note) = self.other_systems_root() {
+            return vec![note];
         }
         let exe = std::env::current_exe()
             .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());

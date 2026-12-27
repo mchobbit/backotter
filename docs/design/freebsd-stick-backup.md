@@ -63,16 +63,33 @@ The console menu also gets `6) Restore a backup`, which starts bko-rescue.
 - On a BIOS PC whose own disk is encrypted for booting (GELIBOOT), the
   stick's loader first asks for that disk's passphrase, before our menu.
   Pressing Enter on an empty answer goes on **[lab]**.  The README and the
-  first screen say so.  A UEFI boot didn't stop there **[lab]**.
+  backup's first screen say so.  A UEFI boot didn't stop there **[lab]**.
 
 ### How the menu entry works
 
-The loader entry sets a kernel environment variable, `bko.stick-backup=1`.
-`stick/bsd/console` reads it with `kenv` and starts the backup once per boot,
-on the primary console only, as stick-backup-boot.md does on Linux.  The
-default entry stays the plain rescue.  FreeBSD's loader menu is Lua, and a
-`/boot/lua/local.lua` is the place to add an entry without changing base
-files **[inferred]**.  Items 5 and 6 appear on FreeBSD only.
+Built in step 6 (2026-12-28).
+
+- **The loader entry** is `stick/freebsd/local.lua`, installed as
+  `/boot/lua/local.lua`.  The image's `/boot/lua/loader.lua` loads that file
+  by itself, after `loader.conf` and before the menu.  The entry is the second
+  line, key `P`.  It sets `bko.stick-backup=1` in the kernel's environment and
+  boots.  The first line stays the default, by Enter or when the countdown
+  ends, and is now called "Boot BackOtter rescue".  If anything in the file
+  fails, FreeBSD's own menu comes up without the entry.
+- **The console** (`stick/bsd/console`) reads the variable with `kenv` and
+  starts the backup once per boot, on the primary console only: the first name
+  in the sysctl `kern.console`.  The release image's is the screen (`ttyv0`).
+- **The other consoles** show the menu while a backup runs, and say on which
+  console.  They don't start bko-rescue, whose look for backups would mount
+  partition 4.  A backup is known by its lock.
+- **Before a backup** the console runs `bko-holt store release --all`.  It
+  puts away the mounts that looks for backups left, and refuses while a
+  restore reads one.  Then the backup isn't started.
+- **Items 5 and 6** are there where the system is FreeBSD and has
+  `bko-stick-backup`.  All the other sticks keep `Choose [1-4]`.
+- After PASS: Enter powers off, `r` reboots, `m` opens the menu.  After
+  PARTIAL or FAIL: Enter opens the menu, `r` reboots, `p` powers off.
+- **bko-rescue** lists the backups by `bko-holt store scan`: backup-store.md.
 
 ## 2. Partition 4's file system
 
@@ -776,6 +793,9 @@ restore output goes to the user.
 **One real run**, on a testbed the user names, since it erases that PC's disk,
 with a real stick, including pulling the stick out during a backup.  QEMU
 can't show what a cheap stick's own cache loses.
+
+**The menus** (step 6): `testvm/realworld/freebsd-menus-qemu.py` drives the
+loader's menu, the console and bko-rescue's own screens on a private image.
 
 **An image round** is needed for the programs, the menu entry and the console
 to reach users' sticks.  Only the user starts one.  Until then tests use a

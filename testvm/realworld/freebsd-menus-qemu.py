@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""The FreeBSD rescue stick's menus around its own backups, in QEMU
+(docs/design/freebsd-stick-backup.md, step 6): the loader's entry, the
+console's items 5 and 6, and a restore through bko-rescue's own screens.
+
+  freebsd-menus-qemu.py IMG BINS WORK prepare
+  freebsd-menus-qemu.py IMG BINS WORK CASE...
+
+IMG: a --test image (its first console is the serial port).  BINS: a folder
+with bko-holt, bko-rescue and rustic-bko for FreeBSD.  WORK: a folder in
+/mnt/bko-ram.  `prepare` makes WORK/test.img, IMG with the programs, the
+console and the loader's local.lua of this tree in it.  The guests' images
+(VMS, default ~/backotter-work/vms) are only read, through overlays.
+
+Cases (MODE: bios or uefi):
+  menu:MODE      the loader's menu on the serial console: the default is the
+                 rescue; P starts the backup there, once per boot
+  screen:MODE    the same with the release image's loader.conf, on the screen
+                 (WORK/screen-MODE-*.ppm): the serial
+                 console says that the backup runs on ttyv0
+  full:GUEST:MODE  a backup by the loader's entry and one by item 5, both
+                 listed by bko-rescue (item 6), one restored onto a blank disk,
+                 which boots; the PC's disk has 0 writes
+  older          a new image over the stick: bko-rescue still lists them
+Exit 1 when a case fails.  Run on a KVM host under
+cmp-run.sh --reserve 4 3 (a full case: 7 3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+from fsb_vm import BT, Vm, make_stick, sparse_copy, write_image  # noqa: E402
+
+VMS = Path(os.environ.get("VMS", Path.home() / "backotter-work" / "vms"))
+PW = "fsb-test-password"   # a test value
+BACKUP = rb"BackOtter: backing this PC up to this stick\."
+ASK = rb"(?:[Pp]assword[^\n]*|The same again): $"
+YES = rb"Type YES[^\n]*: ?$"
+# On UEFI the firmware's own console is on the serial port too, so the loader's
+# text comes there twice, letter by letter.
+AUTOBOOT = rb"A+u+t+o+b+o+t+ +i+n+ +\d"
+PASSED = rb"Enter: power off   r: reboot   m: menu $"
+OTHER = rb"Enter: menu   r: reboot   p: power off $"
+MENU6 = rb"Choose \[1-6\]: $"
+
+
+def check(ok: object, what: str) -> None:
+    if not ok:
+        raise AssertionError(what)
+
+
+class Seen:
+    """What came up to PAT on V's serial console."""
+
+    def __init__(self, v: Vm) -> None:
+        self.v = v
+
+    def to(self, pat: bytes, timeout: float = 300) -> str:
+        c = re.compile(rb"(?s).*?(?:" + pat + rb")")
+        got: list[bytes] = []
+
+        class Keep:
+            pattern = c.pattern
+
+            @staticmethod
+            def search(b: bytes):
+                m = c.search(b)
+                if m:
+                    got.append(m[0])
+                return m
+        self.v.con.expect(Keep, timeout=timeout)
+        return got[0].decode(errors="replace").replace("\r", "")
+
+    def answer(self, pat: bytes, text: str, timeout: float = 300, enter: bool = True) -> str:
+        t = self.to(pat, timeout)
+        time.sleep(0.5)
+        self.v.con.send(text + ("\n" if enter else ""))
+        return t
+
+
+class Bench:
+    def __init__(self, img: Path, bins: Path, work: Path) -> None:
+        self.img, self.bins, self.work = img, bins, work
+        work.mkdir(parents=True, exist_ok=True)
+        self.test, self.release = work / "test.img", work / "release.img"
+
+    def prepare(self) -> None:
+        d = self.work / "put"
+        for p, src in (("usr/local/bin/bko-holt", self.bins / "bko-holt"), ("usr/local/bin/bko-rescue", self.bins / "bko-rescue"),
+                       ("usr/local/bin/rustic-bko", self.bins / "rustic-bko"),
+                       ("usr/local/bin/bko-stick-backup", ROOT / "stick/freebsd/bko-stick-backup"),
+                       ("usr/local/lib/backotter/console", ROOT / "stick/bsd/console"),
+                       ("boot/lua/local.lua", ROOT / "stick/freebsd/local.lua"),
+                       ("release", ROOT / "stick/freebsd/boot-tail.release"), ("test", ROOT / "stick/freebsd/boot-tail.test")):
+            (d / p).parent.mkdir(parents=True, exist_ok=True)
+            (d / p).write_bytes(src.read_bytes())
+            (d / p).chmod(0o755)
+        tar = self.work / "put.tar"
+        subprocess.run(["tar", "-C", str(d), "-b", "128", "-cf", str(tar), "."], check=True)
+        sparse_copy(self.img, self.test)
+        tools = re.search(r"^for f in (s?bin/.*?); do", (ROOT / "stick/freebsd/build.sh").read_text(), re.M | re.S)
+        assert tools
+        with Vm(self.test, self.work / "prepare.log", extra=[tar]) as v:
+            v.shell()
+            v.ok("mount -u -o rw / && mkdir -p /tmp/x && tar -xf /dev/vtbd0 -C /tmp/x")
+            v.ok("cd /tmp/x && for f in $(find usr boot -type f); do rm -f /$f; cp $f /$f && chmod 755 /$f || exit 1; done; cd /")
+            for f in tools[1].replace("\\\n", " ").split():
+                v.ok(f"ls /{f}")
+            v.ok("cp /boot/loader.conf /tmp/lc; n=$(wc -l </tmp/lc); head -n $((n - $(wc -l </tmp/x/test))) /tmp/lc >/tmp/lc.head; cat /tmp/lc.head /tmp/x/test | cmp - /tmp/lc")
+            print(v.ok("df -h /; ls -la /boot/lua; tail -3 /boot/loader.conf"), flush=True)
+            # On UEFI too the kernel's first console is to be the serial port, where this script reads.
+            v.ok("echo 'boot_serial=\"YES\"' >>/boot/loader.conf")
+            v.ok("sync")   # (No longer read-only: the console that runs is one of the files replaced.)
+            v.poweroff()
+        tar.rename(self.work / "programs.tar")
+
+    def make_release(self) -> None:
+        """The same with the release image's loader.conf."""
+        if self.release.exists():
+            return
+        tar = self.work / "programs.tar"
+        sparse_copy(self.test, self.release)
+        with Vm(self.release, self.work / "prepare.log", extra=[tar]) as v:
+            v.shell()
+            v.ok("mount -u -o rw / && mkdir -p /tmp/x && tar -xf /dev/vtbd0 -C /tmp/x")
+            v.ok("n=$(wc -l </boot/loader.conf); head -n $((n - 1 - $(wc -l </tmp/x/test))) /boot/loader.conf >/tmp/lc.head; cat /tmp/lc.head /tmp/x/release >/boot/loader.conf; sync")
+            v.poweroff()
+
+    def stick(self, name: str, img: Path | None = None, gib: float = 10) -> Path:
+        p = self.work / f"{name}.raw"
+        make_stick(img or self.test, p, gib)
+        return p
+
+    def pc(self, guest: str, name: str) -> Path:
+        p = self.work / f"{name}.qcow2"
+        p.unlink(missing_ok=True)
+        base = next((VMS / guest).glob("*.qcow2")).resolve()
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", str(base), "-F", "qcow2", str(p)], check=True)
+        return p
+
+    def vm(self, stick: Path, disks: list[Path], mode: str, mem: int = 2048, **kw) -> Vm:
+        return Vm(stick, stick.with_suffix(".log"), mode=mode, mem=mem,
+                  extra=[f"driver=qcow2,file.filename={d}" for d in disks], **kw)
+
+
+def loader(v: Vm, key: str) -> str:
+    """The loader's menu on the serial console, answered with KEY."""
+    return Seen(v).answer(AUTOBOOT, key, 120, enter=False)
+
+
+def plain(t: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*H", "\n", re.sub(r"\x1b\[[0-9;?]*[A-GI-Za-z]", "", t))
+
+
+def dialog(v: Vm, new: bool, pw: str = PW) -> str:
+    """The backup's questions, answered; what it said up to its result."""
+    s = Seen(v)
+    said = s.answer(ASK, pw)
+    if new:
+        said += s.answer(ASK, pw)
+    said += s.answer(YES, "YES")
+    return said + s.to(PASSED + b"|" + OTHER, 1800)
+
+
+def unwritten(v: Vm, disk: str = "x0") -> None:
+    check(v.writes()[disk] == 0, f"the PC's disk was written to: {v.writes()}")
+
+
+def case_menu(b: Bench, mode: str) -> None:
+    pc, st = b.pc("freebsd15-ufs", f"menu-{mode}"), b.stick(f"menu-{mode}")
+    with b.vm(st, [pc], mode) as v:   # The countdown runs out: the rescue.
+        t = Seen(v).to(AUTOBOOT, 120)
+        t = plain(re.sub(r"(?s)(.)\1", r"\1", t) if "AAuuttoo" in t else t)
+        print(t[-1500:], flush=True)
+        for w in ("BackOtter rescue", "Back up this", "to this stick"):   # (The P is in another colour.)
+            check(w in t, f"{w!r} isn't in the loader's menu")
+        t = Seen(v).to(BACKUP + b"|" + BT.RESCUE_FIRST, 240)
+        check("backing this PC up" not in t, "the default entry started a backup")
+        v.cut()
+    with b.vm(st, [pc], mode) as v:   # P: the backup, here, and once.
+        loader(v, "p")
+        s = Seen(v)
+        s.to(BACKUP, 240)
+        s.answer(ASK, "\x03", 300)     # Ctrl-C at the password.
+        t = s.answer(OTHER, "")
+        print(t, flush=True)
+        t = s.answer(MENU6, "1")
+        check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
+        s.answer(BT.PROMPT.pattern, "kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
+        t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $", "exit")
+        print(t, flush=True)
+        s.answer(MENU6, "")
+        s.to(BT.RESCUE_FIRST, 120)
+        unwritten(v)
+        v.cut()
+    with st.open("rb") as f:
+        f.seek(4 << 30)
+        check(not f.read(1 << 20).strip(b"\0"), "partition 4 was written to")
+
+
+def gone(v: Vm, secs: int = 150) -> bool:
+    """Whether the PC goes off, its console read all the while."""
+    end = time.monotonic() + secs
+    while v.proc.poll() is None and time.monotonic() < end:
+        try:
+            v.con.expect(re.compile(rb"\n"), timeout=5)
+        except Exception:   # Nothing said for a while, or QEMU has ended.
+            time.sleep(0.5)
+    return v.proc.poll() is not None
+
+
+def shot(v: Vm, b: Bench, name: str) -> None:
+    v.qmp("screendump", filename=str(b.work / f"{name}.ppm"))
+
+
+def case_screen(b: Bench, mode: str) -> None:
+    b.make_release()
+    pc, st = b.pc("freebsd15-ufs", f"screen-{mode}"), b.stick(f"screen-{mode}", b.release)
+
+    def key(*qcodes: str) -> None:
+        v.qmp("send-key", keys=[{"type": "qcode", "data": q} for q in qcodes])
+        time.sleep(0.3)
+    with b.vm(st, [pc], mode) as v:
+        time.sleep(6 if mode == "bios" else 9)
+        for i in range(12):   # The countdown is 10 s: a key that isn't in the menu stops it.
+            key("x")
+            time.sleep(1)
+        shot(v, b, f"screen-{mode}-loader")
+        key("p")
+        s = Seen(v)
+        t = s.to(MENU6, 300)
+        check("The backup is running on ttyv0." in t, plain(t))
+        check("Enter: start bko-rescue, once that backup has ended" in t, plain(t))
+        time.sleep(20)
+        shot(v, b, f"screen-{mode}-backup")
+        s.v.con.send("\n")
+        check("The backup is running on ttyv0." in s.to(MENU6, 60), "Enter left the menu while the backup runs")
+        key("ctrl", "c")
+        time.sleep(10)
+        shot(v, b, f"screen-{mode}-stopped")
+        s.v.con.send("\n")
+        t = s.to(MENU6 + b"|" + BT.RESCUE_FIRST, 120)
+        check("s: shell" in t, f"bko-rescue doesn't start here after the backup's end: {plain(t)[-600:]}")
+        unwritten(v)
+        v.cut()
+
+
+def choose(text: str, rx: str) -> str:
+    m = re.findall(rx, text)
+    check(m, f"no {rx!r} in {text[-1500:]}")
+    return m[-1]
+
+
+def restore(v: Vm, host: str, target: str) -> None:
+    """bko-rescue in plain mode, from its first screen to the end: HOST's
+    newest backup of this stick onto TARGET, as a person answers it."""
+    s = Seen(v)
+    s.answer(BT.RESCUE_FIRST, "P", 180, enter=False)
+    q = rb"Choose \[[^\]\n]*\]: $"
+    t = s.to(q, 120)
+    print(t, flush=True)
+    check("Backups found on this stick:" in t and host in t, f"{host}'s backups aren't listed: {t}")
+    v.con.send(choose(t, r"(\d+)\) [^\n]*backups of ") + "\n")
+    s.answer(rb"Type the backup password[^\n]*: ?$", PW)
+    t = s.to(q, 600)
+    print(t, flush=True)
+    check(re.search(r"  1\) .*newest", t), "the first row isn't the newest")
+    v.con.send("1\n")
+    t = s.to(q, 600)
+    print(t, flush=True)
+    if f"Goes to: {target}" not in t:
+        v.con.send("1\n")
+        t = s.to(q, 120)
+        print(t, flush=True)
+        check("da0" not in re.findall(r"\d+\) (\S+)", t), "N12: the stick is offered as a target")
+        check(re.search(r"(?i)da0\b[^\n]*(?:stick|not offered)|stick[^\n]*da0\b|the rescue stick|this stick", t), f"N12: no word about the stick: {t}")
+        v.con.send(choose(t, rf"(\d+)\) [^\n]*{target}\b") + "\n")
+        t = s.to(q, 120)
+        print(t, flush=True)
+    v.con.send("o\n")
+    while True:
+        t = s.to(rb"or b to go back: $|" + q, 900)
+        print(t, flush=True)
+        m = re.search(r"type (?:its size and name, |the last [^\n]*?, )?(.+?), or b to go back: $", t)
+        if not m:
+            break
+        v.con.send(m[1] + "\n")   # W24: the confirmation.
+    check("r) restore" in t.lower() or "[r, " in t, f"not the Review: {t}")
+    v.con.send("r\n")
+    t = s.to(rf"{host} is restored|h\) help|Problem:".encode(), 2700)
+    print(t[-2500:], flush=True)
+    check(f"{host} is restored" in t, "the restore failed")
+
+
+def boots(b: Bench, n: str, guest: str, dst: Path) -> None:
+    """The restored disk alone, by the farm's own way in (ssh)."""
+    port = 27500 + random.randrange(400)
+    sh = f"""set -u; . {ROOT}/testvm/vm-lib.sh; trap vm_halt EXIT
+VM_IMAGE={dst} VM_IMAGE_KEY={VMS / guest}/id_ed25519 vm_boot {guest} {port} {b.work}/{n}-boot || exit 1
+T=120 vm_ssh 'uname -a; mount -p | head -5; echo UP'"""
+    r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=900)
+    print(r.stdout[-1500:], flush=True)
+    check(r.returncode == 0 and "UP" in r.stdout, f"the restored disk didn't boot: {(r.stdout + r.stderr)[-1500:]}")
+
+
+def hostname(t: str) -> str:
+    return choose(plain(t), r"backups of ([\w.-]+)")
+
+
+def case_full(b: Bench, guest: str, mode: str) -> None:
+    n = f"full-{guest}-{mode}"
+    pc, st, dst = b.pc(guest, n), b.stick(n), b.work / f"{n}-dst.qcow2"
+    with b.vm(st, [pc], mode) as v:
+        loader(v, "p")
+        Seen(v).to(BACKUP, 240)
+        t = dialog(v, new=True)
+        print(t[-2500:], flush=True)
+        check("RESULT: PASS" in t, "the loader's backup")
+        unwritten(v)
+        v.con.send("m\n")               # The menu, and a second backup by item 5.
+        Seen(v).answer(MENU6, "5")
+        t = dialog(v, new=False)
+        check("RESULT: PASS" in t, f"item 5's backup: {t[-1500:]}")
+        unwritten(v)
+        v.con.send("\n")
+        check(gone(v), "Enter after PASS didn't power the PC off")
+    size = json.loads(subprocess.run(["qemu-img", "info", "--output=json", str(pc)], check=True, capture_output=True).stdout)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(dst), str(size["virtual-size"])], check=True)
+    with b.vm(st, [dst], mode) as v:    # Another day: the PC's disk is new and blank.
+        s = Seen(v)
+        loader(v, "\r")
+        # Item 6 from the menu, as well as by itself: its first screen, a shell, the menu.
+        s.answer(BT.RESCUE_FIRST, "s", 240, enter=False)
+        s.answer(BT.PROMPT.pattern, 'mount -p | grep bko-store; echo "M:$?"; exit')
+        t = s.to(BT.RESCUE_FIRST, 120)
+        check("M:1" in t, f"a shell from the first screen still has the stick mounted: {plain(t)[:600]}")
+        host = hostname(t)
+        v.con.buf = b""
+        v.con.send("L")                 # (Draws the screen again.)
+        restore(v, host, "vtbd0")
+        s.answer(rb"Choose \[[^\]\n]*\]: $", "p", 60)
+        check(gone(v), "bko-rescue's Power off didn't")
+    boots(b, n, guest, dst)
+
+
+def case_older(b: Bench) -> None:
+    """The stick of the first full case, with a new image written over it."""
+    st = next(iter(sorted(b.work.glob("full-*.raw"))), None)
+    check(st, "run a full case first")
+    assert st
+    write_image(b.test, st)
+    with b.vm(st, [], "bios") as v:
+        loader(v, "\r")
+        s = Seen(v)
+        t = plain(s.answer(BT.RESCUE_FIRST, "s", 240, enter=False))
+        print(t[-2500:], flush=True)
+        check("Backups found on this stick:" in t and "backups of" in t, "the older backups aren't listed")
+        s.answer(BT.PROMPT.pattern, 'gpart show da0; ls /dev/da0.nop; echo "N:$?"')
+        t = s.to(rb"N:\d")
+        check("N:0" not in t, "the gnop device was left behind")
+        v.cut()
+
+
+def main() -> int:
+    b = Bench(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+    bad = 0
+    for c in sys.argv[4:]:
+        name, *args = c.split(":")
+        t0 = time.monotonic()
+        try:
+            b.prepare() if name == "prepare" else globals()[f"case_{name}"](b, *args)
+            print(f"PASS {c} ({time.monotonic() - t0:.0f} s)", flush=True)
+        except Exception:
+            traceback.print_exc(file=sys.stdout)
+            print(f"FAIL {c} ({time.monotonic() - t0:.0f} s)", flush=True)
+            bad += 1
+        if name in ("menu", "screen"):   # (A full case's stick is for `older`.)
+            for f in b.work.glob(f"{name}-*"):
+                if f.suffix in (".raw", ".qcow2"):
+                    f.unlink()
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

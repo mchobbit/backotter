@@ -14,9 +14,9 @@
 //!               "path": "/srv"?],
 //!  "asked_all": true,
 //!  "excludes": ["/abs/folder", ...],
-//!  "hooks": [{"name", "pre": [ARGV]?, "post": [ARGV]?, "covers": [UNIT],
-//!             "timeout_s", "on_fail": "fail"|"warn"}],
-//!  "keyboard_at_setup": {"layout": L, "variant": V} | "ssh",
+//!  "hooks": [{"name", "pre": [ARGV]?, "post": [ARGV]?, "covers": [UNIT]?,
+//!             "timeout_s"?, "on_fail": "fail"|"warn"?}],
+//!  "keyboard_at_setup": {"layout": L, "variant": V?} | "ssh",
 //!  "password_hint": "...",
 //!  "recovery_key": true,
 //!  "keep": {"daily": 7, "weekly": 5, "monthly": 12, "prune_days": 7},
@@ -24,12 +24,12 @@
 //!           "zfs_free_pct": 10, "quota_left_pct": 10}}
 //! ```
 //!
-//! `asked_all`, `keyboard_at_setup`, `password_hint`, `recovery_key`,
-//! `keep` and `room`
-//! may be left out (`asked_all` and `recovery_key` are then false, the last
-//! two take the spec's defaults); the lists may be empty
-//! except `disks`.  A REST login's password is never here: it is in the
-//! 0600 file `rest-url` (state.rs).
+//! The keys up to `disks` must be there.  Without the others:
+//! `left_out`, `excludes` and `hooks` are empty, `asked_all` and
+//! `recovery_key` false, `keep` and `room` the spec's defaults (those shown),
+//! `keyboard_at_setup` and `password_hint` not known.  `disks` may not be
+//! empty.  A REST login's password is never here: it is in the 0600 file
+//! `rest-url` (state.rs).
 
 use bko_holt::json::{Obj, Value};
 
@@ -89,6 +89,7 @@ pub enum LeftOutId {
     Pool { name: String, guid: String },
 }
 
+/// One thing setup left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
     pub id: LeftOutId,
@@ -99,6 +100,7 @@ pub struct LeftOut {
 impl LeftOut {
     /// How it is said: `the file system with UUID U (/srv)`.
     pub fn shown(&self) -> String {
+        // autorewritten
         let what = match &self.id {
             LeftOutId::Uuid(u) => format!("the file system with UUID {u}"),
             LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => {
@@ -114,6 +116,8 @@ impl LeftOut {
     }
 }
 
+/// Whether a hook whose `pre` failed fails the run (nothing saved), or is
+/// only said and the run goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnFail {
     Fail,
@@ -133,21 +137,21 @@ pub struct Hook {
 }
 
 impl Hook {
-    /// As config.json holds it: every key written.
+    /// As config.json holds it: every key written, but a `pre` or `post` it
+    /// doesn't have.
     pub fn to_json(&self) -> Value {
+        // autorewritten
+        let on_fail = match self.on_fail {
+            OnFail::Fail => "fail",
+            OnFail::Warn => "warn",
+        };
         Obj::new()
             .set("name", self.name.as_str())
             .set_some("pre", self.pre.clone())
             .set_some("post", self.post.clone())
             .set("covers", self.covers.clone())
             .set("timeout_s", self.timeout_s)
-            .set(
-                "on_fail",
-                match self.on_fail {
-                    OnFail::Fail => "fail",
-                    OnFail::Warn => "warn",
-                },
-            )
+            .set("on_fail", on_fail)
             .build()
     }
 }

@@ -12,6 +12,8 @@ const SECTION_MAX: usize = 4 << 20;
 const EXCLUDED_MAX: usize = 4096;
 /// And how long one can be.
 const EXCLUDED_LINE_MAX: usize = 4096;
+/// Sockets that star names.  Of more it isn't known that they are some.
+const SOCKETS_MAX: usize = 4096;
 
 /// The sections, unparsed.  `Bad`: cut off, or there twice and different.
 #[derive(Debug, Clone, Default)]
@@ -34,6 +36,8 @@ pub struct Log {
     pub left_out: Option<String>,
     /// `Excluding DEV from mountlist (due to ...)`: device and reason.
     pub excluded: BTreeSet<(String, String)>,
+    /// The sockets that star said it can't store, as it names them: `/run/x`.
+    pub sockets: BTreeSet<Vec<u8>>,
 }
 
 impl Log {
@@ -56,6 +60,10 @@ impl Log {
 
     /// What isn't in a section: only to explain why something is missing.
     fn remark(&mut self, line: &[u8]) {
+        if let Some(name) = socket(line).filter(|_| self.sockets.len() < SOCKETS_MAX) {
+            self.sockets.insert(name.to_vec());
+            return;
+        }
         let Ok(line) = std::str::from_utf8(line) else {
             return;
         };
@@ -198,6 +206,13 @@ fn next_line(r: &mut dyn BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>
     }
     r.skip_until(b'\n')?;
     Ok(Some(false))
+}
+
+/// The name in star's complaint about a socket.  star 1.6 has these words in
+/// create.c, for every kind of file that its format has no place for.
+fn socket(line: &[u8]) -> Option<&[u8]> {
+    line.strip_prefix(b"star: '")?
+        .strip_suffix(b"' unsupported file type 'socket'. Not dumped.")
 }
 
 fn dashes(line: &[u8]) -> bool {
@@ -357,6 +372,35 @@ mod tests {
         assert_eq!(l.exclude, None);
         assert!(l.excluded.is_empty());
         assert_eq!(log("Excluding /dev/x from mountlist\n").left_out, None);
+    }
+
+    /// The first line is a real one: `rocky9`, 2026-12-27.
+    #[test]
+    fn the_sockets_that_star_names_are_read_and_nothing_else() {
+        let says = |name: &str, kind: &str| {
+            format!("star: '{name}' unsupported file type '{kind}'. Not dumped.\n")
+        };
+        let real = "star: '/var/lib/gssproxy/default.sock' unsupported file type 'socket'. Not \
+                    dumped.\n";
+        let all = [
+            real.to_owned(),
+            real.to_owned(),
+            says("/srv/it's' unsupported file type 'x", "socket"),
+            says("/srv/door", "door"),
+            says("/srv/cut", "socket").replace(" Not dumped.", ""),
+            format!("x{}", says("/srv/later in a line", "socket")),
+            "star: '/srv/big' file too big for current mode. Not dumped.\n".into(),
+        ];
+        let want = [
+            &b"/srv/it's' unsupported file type 'x"[..],
+            b"/var/lib/gssproxy/default.sock",
+        ];
+        assert!(log(&all.concat()).sockets.iter().eq(want));
+        // A name needn't be UTF-8.
+        let odd = b"star: '/\xff' unsupported file type 'socket'. Not dumped.\n";
+        assert!(read(&mut &odd[..]).unwrap().sockets.contains(&b"/\xff"[..]));
+        let many = (0..5000).map(|i| says(&format!("/{i}"), "socket"));
+        assert_eq!(log(&many.collect::<String>()).sockets.len(), SOCKETS_MAX);
     }
 
     #[test]

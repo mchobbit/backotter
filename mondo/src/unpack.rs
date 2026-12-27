@@ -1,7 +1,7 @@
 //! `bko-mondo unpack`: the order of the whole restore.
 //! docs/design/mondo-unpack.md, "The order".
 
-use crate::check::{Listing, NO_MD5, known, no_checksum, no_data};
+use crate::check::{Listing, NO_MD5, Sockets, Told, known, no_checksum, no_data};
 use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, Time, no_slash, show};
 use crate::json::Value;
@@ -108,8 +108,8 @@ pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Pro
         done: 0,
         bigs: Bigs::default(),
     };
-    known(media, &mut run.report);
-    let stopped = run.all(media, tools).err();
+    let told = known(media, &mut run.report);
+    let stopped = run.all(media, tools, &told).err();
     run.report.set = None;
     no_checksum(media, &mut run.report);
     Outcome {
@@ -129,13 +129,13 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn all(&mut self, media: &Media, tools: &Tools) -> Result<(), Stopped> {
+    fn all(&mut self, media: &Media, tools: &Tools, told: &Told) -> Result<(), Stopped> {
         let last = media.sets.last().map_or(0, |s| s.number);
         for s in &media.sets {
             self.report.set = Some(s.number);
             let what = format!("set {} of 0 to {last}", s.number);
             self.progress.at(&what, self.done, true);
-            self.set(media, tools, s, &what)?;
+            self.set(media, tools, s, told.of(s.format), &what)?;
             self.done = self.done.saturating_add(s.size);
         }
         self.report.set = None;
@@ -177,6 +177,7 @@ impl Run<'_> {
         media: &Media,
         tools: &Tools,
         s: &SetFile,
+        star: Option<&Sockets>,
         what: &str,
     ) -> Result<(), Stopped> {
         // A set without a list is among the media's notes.
@@ -191,7 +192,7 @@ impl Run<'_> {
             Ok(mut r) => self.members(&mut *r, Holes::of(s.format), &mut listed, what)?,
             Err(e) => Err(e),
         };
-        self.set_end(end, &listed);
+        self.set_end(end, &listed, star);
         Ok(())
     }
 
@@ -230,7 +231,12 @@ impl Run<'_> {
         }
     }
 
-    fn set_end(&mut self, end: Result<SetEnd, SetDamage>, listed: &Listing) {
+    fn set_end(
+        &mut self,
+        end: Result<SetEnd, SetDamage>,
+        listed: &Listing,
+        star: Option<&Sockets>,
+    ) {
         let damaged = end.is_err();
         match end {
             Ok(end) => {
@@ -248,7 +254,15 @@ impl Run<'_> {
                     .incomplete(Item::general(Code::SetDamaged, text));
             }
         }
-        for (is_loss, item) in listed.unseen(damaged) {
+        for (is_loss, item) in listed.unseen(damaged, star) {
+            // A piece of a name is no path that a list could have.
+            let path = item
+                .path
+                .as_ref()
+                .filter(|_| item.code != Code::NewlineName);
+            if let Some(Ok(path)) = path.map(|p| RelPath::clean(p)) {
+                self.later.missing(path);
+            }
             if is_loss {
                 self.report.incomplete(item);
             } else {
@@ -687,7 +701,7 @@ pub(crate) mod tests {
         let mut listed = names(&["/b", "/../x", "/gone", "/dev/gone", "half"]);
         let how = Holes::Unknown;
         let end = run.members(&mut reader, how, &mut listed, "x").unwrap();
-        run.set_end(end, &listed);
+        run.set_end(end, &listed, None);
         let want = own(&[
             (Code::BadName, "../x"),
             (Code::NotInSet, "gone"),
@@ -713,7 +727,7 @@ pub(crate) mod tests {
         };
         let mut listed = names(&["/c", "/d"]);
         let end = run.members(&mut reader, how, &mut listed, "x").unwrap();
-        run.set_end(end, &listed);
+        run.set_end(end, &listed, None);
         let want = own(&[(Code::SetDamaged, "-"), (Code::AfterDamage, "d")]);
         assert_eq!(items(run.report.incomplete_list()), want);
         assert_eq!(run.report.counts.sets, 0);

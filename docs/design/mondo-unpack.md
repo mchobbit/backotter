@@ -463,6 +463,55 @@ doesn't say so, since nothing is missing from what the backup has.
   the system's own rules have for that path; or a relabel of everything, `touch
   /.autorelabel` and a restart.  (Not run.)
 
+### The ESP twice
+
+Seen on `rocky9` (2026-12-27), by its records and Mondo's log.  systemd can mount the EFI
+system partition (ESP) by itself, at `/efi`, as soon as something looks into that directory
+(`systemd-gpt-auto-generator`), though fstab mounts it at `/boot/efi`.  Mondo looks into every
+directory, so the partition was mounted at both, and the backup has its files twice.
+`unpack` restores what the backup has:
+
+- `/efi` of the root file system gets a second copy of the 15 files and directories;
+- the directory itself gets the mode (0700), the time (1970) and the SELinux label (`autofs_t`)
+  of what was mounted on it.
+
+**When systemd does it** (from knowledge of systemd, not run): fstab has nothing for `/efi`,
+and the directory is empty.  It is enough that `/efi` exists, or that the disk also has a
+partition of the type "Linux extended boot", which is then taken for `/boot`: systemd makes
+`/efi` itself.  `rocky9` is of the second kind: its `/efi` was made at the first boot.  On a
+machine that was started by UEFI, the boot loader must also have told systemd which partition
+it came from; systemd-boot does, and GRUB with its `bli` module.
+
+**What `bko-mondo` says.**  `check` and `unpack` have a note (`esp_twice`) for that directory,
+and so has the page of `layout`.  It says that this is a second copy of the ESP, and what to do:
+see whether anything is mounted there, and if not, delete the copy.  The copy is one that no
+update of the boot loader changes, so it grows old.  And systemd leaves an `/efi` alone that
+isn't empty (from knowledge, not run), so the restored system no longer has its ESP there.
+Whoever deletes the files while the ESP *is* mounted there deletes the ESP's own: hence
+`findmnt` first.  The note is there if:
+
+- `mountlist.txt` has the ESP, as FAT at `/boot/efi`, `/efi` or `/boot`, and the log's table of
+  mounts (or else its `df`) has the same device there;
+- that table has the device as FAT at another place too, which `mountlist.txt` doesn't have; or
+  it has only systemd's automount at one of the three places (`systemd-1 on /efi type autofs`).
+  systemd takes an ESP off again that nobody has used for two minutes, so the log can come too
+  late;
+- and the backup has files there, with the same names as at the ESP's own place.
+
+The names are needed because `mount` has the same line for the whole ESP and for a directory of
+it that is bound somewhere, such as `/efi/EFI/arch` at `/boot`.  That is no copy of the ESP.  Nor
+is it a second copy if the ESP's own place was left out of the backup (`-E /boot/efi`).  In both
+cases `check` and `unpack` say nothing, and `layout` has its note `mounted_twice`.  So has it for
+a second place that isn't at or below `/boot` or `/efi`: it keeps no names from elsewhere.
+
+If the copy is at `/boot` and the ESP at `/boot/efi`, the note says to delete only what both have,
+and to keep all of `/boot/efi`: `findmnt /boot` shows nothing of an ESP that is mounted below it.
+
+A backup without the log's table and its `df` gets no note, whatever was mounted.
+
+**What `unpack` writes is as before.**  To leave the copy out would change what a restore writes,
+so it is a decision for the user.
+
 ### What the kernel shows in a mount
 
 **Mondo saves what a mounted file system of the kernel's own shows, wherever its lists have
@@ -545,7 +594,10 @@ Mondo records no holes, except in star's own sparse maps.
 
 - **Big file**: slice 0 has the block count.  If it says that the file had holes
   (below), each aligned 4 KiB block of zeros becomes one.  Otherwise zeros are written.
-- **star**: the archive's map, exactly.
+- **star**: the archive's map, exactly.  Room that a program had set aside and not written yet,
+  as journald does, is a hole in that map: the kernel tells star so.  Seen on `rocky9`: a
+  journal of 8 MiB had all its blocks on the source, and comes back with a hole of 3 MB, of
+  the same length; it reads as zeros there, as before.  The archive doesn't say which holes were such room.
 - **afio member**: up to 64 MiB long, written in full.  Longer, each aligned
   4 KiB block of zeros becomes a hole, also in the first 64 MiB.
 - **Any file with a swap signature** (`SWAPSPACE2` or `SWAP-SPACE` at the end
@@ -682,7 +734,8 @@ in a file that had holes before.  The user approved the restored output on 2026-
   each attribute it sets, and a `=` in a name costs none of its own (star's
   names, below): the time goes with the list's unpacked length.
 - A path in a list that isn't in the target: `no_such_path`.  Only `unpack`
-  can tell; `check` doesn't compare the lists' paths with the sets.
+  can tell; `check` doesn't compare the lists' paths with the sets.  A path that the
+  report already has as missing from its set gets no second line for its attributes.
 - A path that comes in two sets gets the attributes of the last one's lists
   only, since it's another object than the first.  A directory is the same
   object and gets both.
@@ -777,7 +830,13 @@ signs.
 - The end is the first zero block, so an archive cut right after it counts as
   whole.  No zero block: reported as damage.
 - Owner by number, never by name.
-- star stores no sockets: listed and not in the set, so reported.
+- star stores no sockets: listed and not in the set, so reported.  Seen on `rocky9`, with
+  `/var/lib/gssproxy/default.sock`, which its service makes anew.  star says so in the log on
+  the medium: `unsupported file type 'socket'. Not dumped.`  No other record of the backup has
+  the type of a file that isn't in its set.  So the report calls it a socket only if star
+  named it there.  Without that (no log, a damaged one, other words of another star) it says
+  that the file was gone or unreadable, or is a socket.  afio does store sockets, so for its
+  sets the report never says this.
 
 star 1.6 refuses the `-xattr` Mondo gives it, so real star sets come from an
 older star.  None was available; everything here is from star 1.6 with
@@ -896,8 +955,9 @@ Nor can it be seen that a file had just 65537 names ("afio sets").
 
 Each whole set is compared with its `filelist.N`.  A name that isn't in the
 set is `not_in_set`: the file vanished, or couldn't be read, or afio failed.
-Under `/dev` it's only a note (`device_gone`): the kernel makes those nodes
-anew at each boot, and some vanish during any backup.  A line that doesn't
+In a star set it can also be a socket ("star sets", above).
+Under `/dev` it's only a note (`device_gone`, or `not_in_set` for a socket that star
+named): the kernel makes those nodes anew at each boot, and some vanish during any backup.  A line that doesn't
 start with `/` is a piece of a name with a newline (`newline_name`); Mondo can't
 back such files up.  It's never taken for a file the set has, though one can
 have that very path.  An empty line is such a piece too, of a name that ends in
@@ -1152,7 +1212,7 @@ Nothing is sized by a number in the backup without a limit.
 | the target's `/etc/passwd` and `/etc/group` | 16 MiB each |
 | afio's links in one set | grows with the set's entries of link count over 1, whose headers aren't compressed |
 | a star set's paths, for its links | 256 MiB, about 200 bytes and the path a member: over a million usual ones |
-| directory times, star's ACLs and the names each file has now | 512 MiB; about 100 bytes and its path a directory, 430 and the path a file, 180 and the path another name.  `check`: 128 MiB, names only |
+| directory times, star's ACLs and the names each file has now | 512 MiB; about 100 bytes and its path a directory, 430 and the path a file, 180 and the path another name.  `check`: 128 MiB, names only.  Beside that 16 MiB for the paths that weren't in their set |
 | the report's two lists | 128 MiB each; more are counted, and the report says so |
 | the files that "Room" remembers, and their paths | 4 Mi; `unpack` had 344 MB in all with 4.3 million files, and 28 MB with 400,000.  Those after them count as files of their own, and not as certain.  Freed before the first write |
 | the files of one set whose other names "Room" knows | 1 Mi, in the number above.  A link to one after them counts as an empty file, unless it has data |
@@ -1454,6 +1514,20 @@ only these differ:
   `ubuefi`;
 - what Mondo doesn't store: inode flags, holes in small files (`ubuefi`, 15),
   and with them a few block counts.
+
+Below `/dev` the source's record has what the root file system has under devtmpfs, and the
+backup the running system's nodes.  A maker's image can have stand-ins there (`rocky9`): an
+empty file `/dev/null`, and links `fd/0` to `fd/2` for `/dev/stdin`, `stdout` and `stderr`.
+They come back as the device and as links to `/proc/self/fd/0` and so on.  That does no harm,
+since devtmpfs is mounted over them.
+
+openSUSE Leap 15.6 keeps the cache of libblkid in `/dev`, so that it goes with each shutdown:
+`/etc/blkid.conf` has `CACHE_FILE=/dev/.blkid.tab`.  Mondo saves it, and the one before
+(`.blkid.tab.old`), as the regular files that they are.  They come back in the root file
+system's own `/dev`, where devtmpfs hides them.  `judge.py` allows these two names only, and
+only if `/dev` was a devtmpfs, the set's own `blkid.conf` puts the cache there, every line in
+the file is one of libblkid's, and what came back is byte for byte what the set has, `root`'s
+and with mode 644.
 
 Everywhere else owners, modes, ACLs, capabilities, SELinux labels and all other
 attributes are the same, the root directory's too.

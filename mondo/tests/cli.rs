@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher as _};
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
@@ -1121,6 +1122,170 @@ fn a_set_star_had_to_write_twice_is_whole() {
     assert_eq!(items(&doc, "incomplete"), own(&[("set_damaged", "")]));
     assert!(ran.out.contains("no file list to show whether"));
     assert_eq!(b.mondo("check", &[]).exit, 4);
+}
+
+/// A set of star's without two sockets, two files and a device of its list.
+/// LOG is Mondo's; the attribute lists have all that is missing.
+fn star_set_with_gaps(top: PathBuf, log: &[u8]) -> Backup {
+    let b = Backup::new(top, 1, 1, &[], true);
+    b.put(1, "0.star.gz", fixture("star/tree.star.gz"));
+    let missing = ["/run/a.sock", "/dev/log", "/etc/gone", "/dev/gone"];
+    let list = missing.map(|n| format!("{n}\n")).concat();
+    b.put(
+        1,
+        "filelist.0",
+        [fixture("star/tree.list"), list.into()].concat(),
+    );
+    let attrs = missing.map(|n| format!("# file: {}\nsecurity.selinux=0x7800\n\n", &n[1..]));
+    b.put(1, "xattr_list.0.gz", gzip(attrs.concat().as_bytes()));
+    let acls = missing.map(|n| format!("# file: {}\nuser::rw-\nuser:4001:r--\n\n", &n[1..]));
+    b.put(1, "acl_list.0.gz", gzip(acls.concat().as_bytes()));
+    b.put(1, "0.mondoarchive.log", log);
+    b
+}
+
+/// The line that OUT, a report as text, has for PATH.
+fn line<'a>(out: &'a str, path: &str) -> &'a str {
+    let start = format!("  {path}: ");
+    let all: Vec<_> = out.lines().filter_map(|l| l.strip_prefix(&start)).collect();
+    assert_eq!(all.len(), 1, "{path}: {out}");
+    all[0]
+}
+
+/// star's words for a socket are those of `rocky9`'s log.
+#[test]
+fn what_a_star_set_lacks_has_one_line_with_a_reason_that_is_true() {
+    let name = "what_a_star_set_lacks_has_one_line_with_a_reason_that_is_true";
+    let Some(tmp) = as_root(name) else { return };
+    let says = |n: &str| format!("star: '{n}' unsupported file type 'socket'. Not dumped.\n");
+    let log = [says("/run/a.sock"), says("/dev/log")].concat();
+    let socket = "it is a socket, which star can't store.  The program that uses it normally makes \
+                  a new one when it starts (set 0)";
+    let gone = "it is listed, and isn't in the set: it was gone or unreadable when Mondo came to \
+                it, or it is a socket, which star can't store (set 0)";
+    let device = "a device that was gone when Mondo came to it, or a socket, which star can't \
+                  store (set 0)";
+    for (i, (log, socket, dev_log)) in [
+        (gzip(log.as_bytes()), socket, socket),
+        // Without the log, or with a damaged one, nothing says what they were.
+        (Vec::new(), gone, device),
+        (gzip(log.as_bytes())[..40].to_vec(), gone, device),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let b = star_set_with_gaps(tmp.join(&format!("m{i}")), &log);
+        let t = tmp.join(&format!("t{i}"));
+        mount(&t, "size=16m,mode=755");
+        for (command, more) in [("check", &[][..]), ("unpack", &["--target", arg(&t)])] {
+            let ran = b.mondo(command, more);
+            assert_eq!(ran.exit, 4, "{}", ran.err);
+            assert_eq!(line(&ran.out, "/run/a.sock"), socket, "{command}");
+            assert_eq!(line(&ran.out, "/dev/log"), dev_log, "{command}");
+            assert_eq!(line(&ran.out, "/etc/gone"), gone, "{command}");
+            assert_eq!(line(&ran.out, "/dev/gone"), device, "{command}");
+            let (lost, notes) = ran.out.split_once("\nNotes (").unwrap();
+            assert!(lost.contains("  /run/a.sock: ") && notes.contains("  /dev/log: "));
+        }
+    }
+}
+
+/// systemd had mounted the ESP at /efi too, as on `rocky9`.  `unpack` restores both
+/// copies, and says so.
+#[test]
+fn a_second_copy_of_the_esp_is_restored_and_named() {
+    let Some(tmp) = as_root("a_second_copy_of_the_esp_is_restored_and_named") else {
+        return;
+    };
+    let b = Backup::new(tmp.join("m"), 1, 1, &[], false);
+    let row = "/dev/vda2 /boot/efi vfat 102400 EC04-E03C\n";
+    fs::write(b.top.join("records/tmp/mountlist.txt"), row).unwrap();
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(b.top.join("records"));
+    tar.args(["-czf", "-", "./tmp"]);
+    fs::write(b.dir(1).join("images/all.tar.gz"), run(&mut tar, b"")).unwrap();
+    let files = ["boot/efi/a.efi", "efi/a.efi"];
+    let mut set = ["boot", "boot/efi", "efi"]
+        .map(|d| member(1, 0o040_700, d, b""))
+        .to_vec();
+    set.extend(files.map(|n| member(2, 0o100_700, n, b"loader")));
+    b.put(1, "0.afio.gz", archive(&set));
+    b.put(
+        1,
+        "filelist.0",
+        "/boot\n/boot/efi\n/efi\n/boot/efi/a.efi\n/efi/a.efi\n",
+    );
+    let log = "mount result:\n-------------\n\
+               systemd-1 on /efi type autofs (rw,relatime)\n\
+               /dev/vda2 on /boot/efi type vfat (rw,relatime)\n\
+               /dev/vda2 on /efi type vfat (rw,relatime)\n-------------\n";
+    let says = "a second copy of the files of the EFI system partition (/dev/vda2).  While Mondo \
+                ran, that partition was mounted at /boot/efi and also here, so the backup has its \
+                files twice.  Here they come back as ordinary files, which updates of the boot \
+                loader don't change.  What to do: start the restored system and run `findmnt \
+                /efi`.  If that shows nothing and /boot/efi has the same files, delete the files in \
+                /efi, but keep the directory.  If it shows something, change nothing there";
+    for (i, (log, twice)) in [
+        (log.to_owned(), true),
+        (log.replace(" on /efi", " on /x"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.put(1, "0.mondoarchive.log", gzip(log.as_bytes()));
+        let t = tmp.join(&format!("t{i}"));
+        mount(&t, "size=16m,mode=755");
+        let to = ["--target", arg(&t)];
+        let dry = [&to[..], &["--dry-run"]].concat();
+        for (command, more) in [("check", &[][..]), ("unpack", &dry), ("unpack", &to)] {
+            let ran = b.mondo(command, more);
+            assert_eq!(ran.exit, 0, "{}", ran.err);
+            assert_eq!(ran.out.contains("second copy"), twice, "{}", ran.out);
+            if twice {
+                assert_eq!(line(&ran.out, "/efi"), says);
+            }
+        }
+        for n in files {
+            assert_eq!(fs::read(t.join(n)).unwrap(), b"loader");
+        }
+        let doc = b.mondo("check", &["--json"]).json();
+        let has = items(&doc, "notes").contains(&own(&[("esp_twice", "/efi")])[0]);
+        assert_eq!(has, twice);
+    }
+}
+
+/// star's own words, from the program itself.
+#[test]
+fn star_names_the_sockets_that_it_cannot_store() {
+    let Some(star) = program("BKO_MONDO_STAR", "star") else {
+        return;
+    };
+    let tmp = Tmp::new("star_names_the_sockets_that_it_cannot_store");
+    let src = tmp.join("src");
+    fs::create_dir(&src).unwrap();
+    let (kept, sock) = (src.join("kept"), src.join("s"));
+    fs::write(&kept, "x").unwrap();
+    // A socket's path has to be short.
+    let dir = File::open(&src).unwrap();
+    let short = format!("/proc/self/fd/{}/s", dir.as_raw_fd());
+    let _socket = std::os::unix::net::UnixListener::bind(short).unwrap();
+    let list = tmp.join("list");
+    fs::write(&list, format!("{}\n{}\n", arg(&kept), arg(&sock))).unwrap();
+    let b = Backup::new(tmp.join("m"), 1, 1, &[], false);
+    b.put(1, "filelist.0", fs::read(&list).unwrap());
+    let ran = Command::new(&star)
+        .args(["H=exustar", "-c", "-sparse", "-acl"])
+        .arg(format!("list={}", list.display()))
+        .arg(format!("file={}/archives/0.star.", b.dir(1).display()))
+        .output()
+        .unwrap();
+    b.put(1, "0.mondoarchive.log", ran.stderr);
+    let out = b.mondo("check", &[]).out;
+    let says = line(&out, arg(&sock));
+    assert!(
+        says.starts_with("it is a socket, which star can't store."),
+        "{out}"
+    );
 }
 
 /// `check` says of the root what `unpack` does.

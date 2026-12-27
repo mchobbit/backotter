@@ -426,23 +426,22 @@ fn each<T>(
         .collect()
 }
 
+// AT is where V is in config.json (`hooks[0]`), "" for the whole of it: an
+// error says it.  A key whose value is null is there.
+
 /// V is an object with ALLOWED keys only.
 fn keys(v: &Value, at: &str, allowed: &[&str]) -> Result<(), String> {
+    let at = if at.is_empty() { "config" } else { at };
     let Some(o) = v.as_object() else {
-        return Err(format!("{}: not an object", name(at)));
+        return Err(format!("{at}: not an object"));
     };
-    for (k, _) in o {
-        if !allowed.contains(&k.as_str()) {
-            return Err(format!("{}: unknown key {k:?}", name(at)));
-        }
+    match o.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((k, _)) => Err(format!("{at}: unknown key {k:?}")),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-fn name(at: &str) -> &str {
-    if at.is_empty() { "config" } else { at }
-}
-
+/// How an error names KEY at AT: `keep.daily`, or `disks` at the top.
 fn path(at: &str, key: &str) -> String {
     if at.is_empty() {
         key.to_string()
@@ -451,6 +450,7 @@ fn path(at: &str, key: &str) -> String {
     }
 }
 
+/// V's KEY, one of config.json's own, which has to be there.
 fn need<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
     v.get(key).ok_or_else(|| format!("no {key}"))
 }
@@ -459,24 +459,27 @@ fn need<'a>(v: &'a Value, key: &str) -> Result<&'a Value, String> {
 fn string(v: &Value, key: &str, at: &str) -> Result<String, String> {
     let p = path(at, key);
     match v.get(key) {
-        None => Err(format!("no {p}")),
         Some(s) => text(s, &p),
+        None => Err(format!("no {p}")),
     }
 }
 
+/// V itself, which is at AT: a string, as `string` takes one.
 fn text(v: &Value, at: &str) -> Result<String, String> {
+    // autorewritten
     let Some(s) = v.as_str() else {
         return Err(format!("{at}: not a string"));
     };
     if s.is_empty() {
         return Err(format!("{at}: empty"));
     }
-    if s.chars().any(char::is_control) {
+    if s.contains(char::is_control) {
         return Err(format!("{at}: a control character in {s:?}"));
     }
     Ok(s.to_string())
 }
 
+/// V itself, which is at AT: a list of strings, each as `string` takes one.
 fn strings(v: &Value, at: &str) -> Result<Vec<String>, String> {
     let Some(a) = v.as_array() else {
         return Err(format!("{at}: not a list"));
@@ -491,13 +494,12 @@ fn strings(v: &Value, at: &str) -> Result<Vec<String>, String> {
 fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], String> {
     match v.get(key) {
         None => Ok(&[]),
-        Some(l) => l
-            .as_array()
-            .map(Vec::as_slice)
-            .ok_or_else(|| format!("{key}: not a list")),
+        Some(Value::Arr(a)) => Ok(a),
+        Some(_) => Err(format!("{key}: not a list")),
     }
 }
 
+/// No item is there twice.
 fn unique(items: &[String], at: &str) -> Result<(), String> {
     for (i, s) in items.iter().enumerate() {
         if items[..i].contains(s) {
@@ -507,26 +509,25 @@ fn unique(items: &[String], at: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// V's KEY: a whole number in RANGE.
 fn number(
     v: &Value,
     key: &str,
     at: &str,
     range: std::ops::RangeInclusive<u64>,
 ) -> Result<u64, String> {
+    // autorewritten
     let p = path(at, key);
-    let n = need(v, key)
-        .map_err(|_| format!("no {p}"))?
-        .as_u64()
-        .ok_or_else(|| format!("{p}: not a whole number"))?;
-    if range.contains(&n) {
-        Ok(n)
-    } else {
-        Err(format!(
-            "{p}: {n} isn't in {}..={}",
-            range.start(),
-            range.end()
-        ))
+    let Some(n) = v.get(key) else {
+        return Err(format!("no {p}"));
+    };
+    let Some(n) = n.as_u64() else {
+        return Err(format!("{p}: not a whole number"));
+    };
+    if !range.contains(&n) {
+        return Err(format!("{p}: {n} isn't in {range:?}"));
     }
+    Ok(n)
 }
 
 fn target(v: &Value) -> Result<Target, String> {

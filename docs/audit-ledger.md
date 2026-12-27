@@ -42,7 +42,7 @@ Totals: 46 ignored audit tests. By status: held 4, needs-BSD 13, needs-owner 0, 
 | r2bsd-5 | `other::labelled::tests::audit_r2bsd_5_ffsv2ea_is_recreated_with_extended_attributes` | fidelity | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-6 | `other::haiku::tests::audit_r2bsd_6_bfs_indices_are_made_again` | fidelity | A18 | needs-BSD | a Haiku host or guest |
 | r2bsd-7 | `other::labelled::tests::audit_r2bsd_7_netbsd_quotas_are_on_again` | fidelity | A18 | needs-BSD | a BSD host or guest |
-| r2errors-1 | `other::geli::tests::audit_r2errors1_tunefs_acls_are_dumped` | fidelity | A18 | fixed on fix/ufs-tunefs | passes there; no longer ignored; tunefs's output measured on FreeBSD 15.1, no guest restored yet |
+| r2errors-1 | `other::geli::tests::audit_r2errors1_tunefs_acls_are_dumped` | fidelity | A18 | fixed on fix/ufs-tunefs | passes there; no longer ignored; HoltTest1 PASS 2026-12-27 (run acl1a, chopin) on two copies of freebsd15-ufs, one with `tunefs -a` on and one with `-N`: the switch and a planted ACL came back |
 | r2fields-1 | `load::commands::tests::audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently` | fidelity | B18 | open | a plan note now; efibootmgr half needs approval and an OVMF VM |
 | r2fields-2 | `load::commands::tests::audit_r2fields2_md_members_keep_write_mostly_and_failfast` | fidelity | B15 | open | approval; md VM |
 | r2fields-3 | `scenarios::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for` | fidelity | B24 | open | a plan note; nothing needed |

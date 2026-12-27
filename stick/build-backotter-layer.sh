@@ -35,10 +35,11 @@
 # bko-mondo (static), which restores a Mondo Rescue backup with bko-holt
 # (docs/design/mondo-unpack.md, "In the rescue image"), comes from beside
 # bko-holt, BKO_HOLT_BIN/linux/ (linux-arm64/), where img-refresh-holt.sh puts
-# the two together.  A layer without it is refused, and so is one whose
-# bko-mondo isn't of bko-holt's commit: bko-mondo.build must name this very
-# file and holt-bin's COMMIT.  The image keeps the record in
-# /usr/lib/backotter/holt-mondo: "commit HEX", then each one's SHA-256.
+# the two together with their record, holt-mondo: "commit HEX", then each one's
+# SHA-256 and its path in the image.  A layer without bko-mondo is refused, and
+# so is one whose record isn't of that folder's COMMIT, or whose bko-holt or
+# bko-mondo isn't the one in the record.  The image keeps the record, as it is,
+# in /usr/lib/backotter/holt-mondo.
 # OUT_DIR receives:
 #   ubuntu-server-minimal.backotter.squashfs   the layer
 #   ubuntu-server-minimal.backotter.manifest   package list of base + layer
@@ -260,9 +261,10 @@ done
 # ELF of BKO_ARCH's machine (that each is static shows when it runs in the
 # image's root, check_bins_run).  Checked before anything is made, so a
 # missing one (no rescue-bin set yet, say) refuses the build at once, and so
-# does a bko-mondo of another commit than bko-holt's (MONDO_COMMIT is both's).
+# does a bko-holt or bko-mondo that isn't the one of their record (MONDO_COMMIT is
+# both's commit).
 check_bin_files() {
-    local f s
+    local f d s
     for f in "${ARCHIVERS[@]/#/$BKO_BIN/$BIN_OS/}" "$BKO_HOLT_BIN/$BIN_OS/bko-holt"; do
         [[ -x $f ]] || die "no $f"
         [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
@@ -272,15 +274,27 @@ check_bin_files() {
     # aside; install_bins gives it 755, and the ELF check or --version fails a bad one loudly)
     [[ -f $f ]] || die "no $f: every image carries bko-rescue (fill rescue-bin with stick/img-refresh-rescue.sh COMMIT $BIN_OS from build-holt.sh's HOLT_CRATE=rescue build)"
     [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
-    f=$BKO_HOLT_BIN/$BIN_OS/bko-mondo
-    [[ -f $f && -f $f.build ]] || die "no $f with its bko-mondo.build: the Linux image carries bko-mondo (stick/img-refresh-holt.sh COMMIT CODE $BIN_OS puts it there, from build-holt.sh's HOLT_CRATE=mondo build)"
+    d=$BKO_HOLT_BIN/$BIN_OS f=$BKO_HOLT_BIN/$BIN_OS/bko-mondo
+    [[ -f $f && -f $d/holt-mondo ]] || die "no $f with its record, holt-mondo: the Linux image carries bko-mondo (stick/img-refresh-holt.sh COMMIT CODE $BIN_OS puts it there, from build-holt.sh's HOLT_CRATE=mondo build)"
     [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
-    MONDO_COMMIT=$(head -n 1 "$BKO_HOLT_BIN/$BIN_OS/COMMIT" 2>/dev/null) && [[ $MONDO_COMMIT =~ ^[0-9a-f]{40}$ ]] ||
-        die "$BKO_HOLT_BIN/$BIN_OS has no COMMIT (a refresh cut short): rerun stick/img-refresh-holt.sh"
-    s=$(sha256sum <"$f" | cut -d' ' -f1)
-    [[ $(awk '$1 == "sha256" { print $2 }' "$f.build") == "$s" ]] || die "$f is not the one its bko-mondo.build names: rerun stick/img-refresh-holt.sh"
-    s=$(awk '$1 == "commit" { print $2 }' "$f.build")
-    [[ $s == "$MONDO_COMMIT" ]] || die "$f is of commit ${s:-none}, bko-holt beside it of $MONDO_COMMIT: they go into an image from one commit only (stick/img-refresh-holt.sh)"
+    MONDO_COMMIT=$(head -n 1 "$d/COMMIT" 2>/dev/null) && [[ $MONDO_COMMIT =~ ^[0-9a-f]{40}$ ]] ||
+        die "$d has no COMMIT (a refresh cut short): rerun stick/img-refresh-holt.sh"
+    s=$(awk '$1 == "commit" { print $2; exit }' "$d/holt-mondo")
+    [[ $s == "$MONDO_COMMIT" ]] || die "$d/holt-mondo is of commit ${s:-none}, COMMIT beside it says $MONDO_COMMIT: bko-holt and bko-mondo go into an image from one commit only (stick/img-refresh-holt.sh)"
+    for f in bko-holt bko-mondo; do
+        grep -qxF "$(sha256sum <"$d/$f" | cut -d' ' -f1)  /usr/local/bin/$f" "$d/holt-mondo" ||
+            die "$d/$f is not the one in the record of that commit, $d/holt-mondo: rerun stick/img-refresh-holt.sh"
+    done
+    [[ $(holt_mondo "$d") == "$(cat "$d/holt-mondo")" ]] || die "$d/holt-mondo isn't the record of bko-holt and bko-mondo alone: rerun stick/img-refresh-holt.sh"
+}
+# holt_mondo DIR: the record of the bko-holt and bko-mondo in DIR, of MONDO_COMMIT
+# (img-refresh-holt.sh, img-xcopy.sh and img_inputs.py write or read the same text).
+holt_mondo() {
+    local a
+    echo "commit $MONDO_COMMIT"
+    for a in bko-holt bko-mondo; do
+        echo "$(sha256sum <"$1/$a" | cut -d' ' -f1)  /usr/local/bin/$a"
+    done
 }
 check_bin_files
 [[ ! -f $SLIM/rootfs/usr/bin/dash || $(elf_machine "$SLIM/rootfs/usr/bin/dash") == "$ELF_MACHINE" ]] ||
@@ -445,7 +459,7 @@ in_root() { chroot "$root" "$@"; }
 # --- What a full build and a refresh share -------------------------------------------
 # install_bins DIR: the five binaries into DIR/usr/local/bin, as root, mode 755
 # (bko-rescue new to a refreshed parent that had none gets the same), and the
-# record of the commit that bko-holt and bko-mondo are of, with their sums.
+# set's record of the commit that bko-holt and bko-mondo are of, with their sums.
 HOLT_MONDO=usr/lib/backotter/holt-mondo
 install_bins() {
     local a
@@ -455,17 +469,7 @@ install_bins() {
     install -D -o root -g root -m 755 "$BKO_HOLT_BIN/$BIN_OS/bko-holt" "$1/usr/local/bin/bko-holt"
     install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue" "$1/usr/local/bin/bko-rescue"
     install -D -o root -g root -m 755 "$BKO_HOLT_BIN/$BIN_OS/bko-mondo" "$1/usr/local/bin/bko-mondo"
-    holt_mondo "$1" >"$OUT/holt-mondo"
-    install -D -o root -g root -m 644 "$OUT/holt-mondo" "$1/$HOLT_MONDO"
-    rm -f "$OUT/holt-mondo"
-}
-# holt_mondo ROOT: that record, of the two binaries in ROOT.
-holt_mondo() {
-    local a
-    echo "commit $MONDO_COMMIT"
-    for a in bko-holt bko-mondo; do
-        echo "$(sha256sum <"$1/usr/local/bin/$a" | cut -d' ' -f1)  /usr/local/bin/$a"
-    done
+    install -D -o root -g root -m 644 "$BKO_HOLT_BIN/$BIN_OS/holt-mondo" "$1/$HOLT_MONDO"
 }
 # Run in the image's root: a binary that needs the build host's libraries
 # (not static after all) fails here, not on a stick.
@@ -482,7 +486,7 @@ check_bins_run() {
     mondo_v=$(in_root bko-mondo --version) && [[ $mondo_v == "bko-mondo "[0-9]* ]] ||
         die "bko-mondo --version says: $mondo_v"
     # The image's two are the set's (each checked as it lay there) and the record's.
-    [[ $(holt_mondo "$root") == "$(cat "$root/$HOLT_MONDO")" ]] ||
+    [[ $(holt_mondo "$root/usr/local/bin") == "$(cat "$root/$HOLT_MONDO")" ]] ||
         die "/$HOLT_MONDO isn't of the image's bko-holt and bko-mondo"
     for a in bko-holt bko-mondo; do
         cmp -s "$BKO_HOLT_BIN/$BIN_OS/$a" "$root/usr/local/bin/$a" || die "$BKO_HOLT_BIN/$BIN_OS/$a changed during the build"

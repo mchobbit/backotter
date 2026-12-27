@@ -16,8 +16,8 @@ C10; rescue-bin's None when it has none), each platform's binaries' sizes (bin_s
 platform's refresh fits, §4.2), and each platform's bko-holt and bko-rescue commits (commits.P:
 holt-bin/P/COMMIT and rescue-bin/P/COMMIT, and whether each binary is there), which img_round.py's
 rescue_check holds to docs/design/rescue-tui.md's rule (holt's commit is rescue's or an ancestor of it).
-Linux's has bko-mondo's too (mondo, the commit its bko-mondo.build names, and mondo_bin), which
-mondo_check holds to bko-holt's.
+Linux's has bko-mondo's too: mondo, the commit that bko-holt and bko-mondo are both of by their record
+there (img_inputs.py's mondo_pair), or mondo_why, why they aren't, and mondo_bin; mondo_check reads them.
 And backup-bin, bko-backup's bundle (docs/design/bko-backup.md, BB13): its SHA256SUMS digest in sets,
 and per linux-ARCH/ in it (backup.linux-ARCH) its COMMIT, HOLT_COMMIT, rustic revision and
 VERSION and, for each of its three programs, its sum, the set's line for it and the one holt-bin or bko-bin has now; no image carries it,
@@ -67,16 +67,6 @@ def commit_of(path):
     """The 40 hex on a COMMIT file's first line, or None."""
     c = first_line(path)
     return c if c and re.fullmatch(r"[0-9a-f]{40}", c) else None
-
-
-def build_commit(path):
-    """The 40 hex of a NAME.build's "commit" line (build-holt.sh writes it), or None."""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            m = re.search(r"^commit ([0-9a-f]{40})$", f.read(), re.M)
-    except OSError:
-        return None
-    return m.group(1) if m else None
 
 
 def file_sha(path):
@@ -301,8 +291,11 @@ def main():
                            "rescue": commit_of(os.path.join(rb, p, "COMMIT")),
                            "rescue_bin": os.path.isfile(os.path.join(rb, p, "bko-rescue"))}
         if p == "linux":
-            f["commits"][p].update(mondo=build_commit(os.path.join(hb, p, "bko-mondo.build")),
-                                   mondo_bin=os.path.isfile(os.path.join(hb, p, "bko-mondo")))
+            try:   # (a host's older img_inputs.py has no mondo_pair)
+                c, why = II.mondo_pair() if hasattr(II, "mondo_pair") else (None, f"{stick}/img_inputs.py is older: sync it")
+            except OSError as e:
+                c, why = None, f"{type(e).__name__}: {e}"
+            f["commits"][p].update(mondo=c, mondo_why=why, mondo_bin=os.path.isfile(os.path.join(hb, p, "bko-mondo")))
         try:
             f["digests"][p] = II.digest(p, cache)
         except Exception as e:   # (one platform's failure leaves the others standing)

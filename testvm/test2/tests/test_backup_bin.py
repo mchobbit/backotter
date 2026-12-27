@@ -598,8 +598,11 @@ class RefreshHoltArm64(unittest.TestCase):
         self.assertEqual(rd(os.path.join(d, "linux-arm64", "SHA256SUMS")),
                          f"{sha(H40 + chr(10))}  ./COMMIT\n{sha('linux-arm64/bko-holt' + chr(10))}  ./bko-holt\n"
                          f"{sha('linux-arm64/bko-mondo' + chr(10))}  ./bko-mondo\n"
-                         f"{sha(build_note('linux-arm64/bko-mondo' + chr(10), H40))}  ./bko-mondo.build\n")
-        self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-holt", "bko-mondo", "bko-mondo.build"])
+                         f"{sha(rd(os.path.join(d, 'linux-arm64', 'holt-mondo')))}  ./holt-mondo\n")
+        self.assertEqual(rd(os.path.join(d, "linux-arm64", "holt-mondo")),
+                         f"commit {H40}\n{sha('linux-arm64/bko-holt' + chr(10))}  /usr/local/bin/bko-holt\n"
+                         f"{sha('linux-arm64/bko-mondo' + chr(10))}  /usr/local/bin/bko-mondo\n")
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-holt", "bko-mondo", "holt-mondo"])
         # A later refresh of the others keeps its line.
         self.assertEqual(self.run_it("netbsd").returncode, 0)
         self.assertIn("  linux-arm64/bko-holt\n", rd(os.path.join(d, "SHA256SUMS")))

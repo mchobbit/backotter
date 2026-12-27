@@ -551,7 +551,13 @@ class HostScripts(unittest.TestCase):
         s = os.path.join(self.t, "stick")
         if not os.path.isdir(s):
             os.makedirs(s)
-            shutil.copy2(os.path.join(STICK, "img-lanes.sh"), os.path.join(s, "img-lanes.sh"))
+            for n in ("img-lanes.sh", "img_inputs.py"):
+                shutil.copy2(os.path.join(STICK, n), os.path.join(s, n))
+            # (A linux build starts only with a whole pair in holt-bin: img_inputs.py mondo-pair.)
+            hb = os.path.join(self.t, "w", "holt-bin", "linux")
+            wr(os.path.join(hb, "bko-holt"), "holt\n", 0o755)
+            wr(os.path.join(hb, "COMMIT"), "cd" * 20 + "\n")
+            TI.mondo_files(hb)
             wr(os.path.join(s, "img-one.sh"), "#!/usr/bin/env bash\n"
                f'echo "$*|$BKO_IMG_RUN|${{BKO_PLAN_BUILDER:-}}|${{BKO_PLAN_BKO_BIN:-}}" >>{self.t}/one.calls\n'
                'p=${@: -1}; mkdir -p "$BKO_IMG_DIR/$p"; echo 0 >"$BKO_IMG_DIR/$p/done.exit"\n', 0o755)

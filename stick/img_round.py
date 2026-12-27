@@ -533,12 +533,15 @@ def rescue_check(commits, plats, ancestor=is_ancestor):
 def mondo_check(commits):
     """Why no Linux image can be built from the reference's holt-bin, or None: the image carries bko-mondo
     (docs/design/mondo-unpack.md, "In the rescue image"), and it and bko-holt must be of one commit.
-    COMMITS is the facts' (their linux: mondo and mondo_bin; without them, from an older stick/, none)."""
+    COMMITS is the facts' (their linux: mondo, mondo_why and mondo_bin; without them, from an older
+    stick/, none)."""
     c = (commits or {}).get("linux") or {}
     hc, mc = c.get("holt"), c.get("mondo")
     again = f"stick/img-refresh-holt.sh {hc or 'COMMIT'} CODE linux, with build-holt.sh's HOLT_CRATE=mondo build of that commit"
     if not c.get("mondo_bin"):
         return f"holt-bin has no bko-mondo (or the reference's stick/ is older and gives none: sync it): {again}"
+    if c.get("mondo_why"):
+        return f"{c['mondo_why']}: {again}"
     if not hc or mc != hc:
         return f"holt-bin's bko-mondo is of commit {_short(mc)}, its bko-holt of {_short(hc)}: {again}"
     return None

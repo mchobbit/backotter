@@ -4,8 +4,9 @@
     python3 -m unittest testvm/test2/tests/test_mondo_bin.py
 
 It goes with bko-holt from one commit, all the way: build-holt.sh's HOLT_CRATE=mondo and its
-bko-mondo.build, img-refresh-holt.sh, promote-bins.sh, img-xcopy.sh, the layer's check and record,
-img_inputs.py's refresh and provenance checks, the round's plan and img-publish.  Everything runs
+bko-mondo.build, img-refresh-holt.sh and its record of the two (holt-mondo), promote-bins.sh,
+img-xcopy.sh, the layer's check, img_inputs.py's refresh and provenance checks, img-lanes.sh, the
+round's plan and img-publish.  Everything runs
 in temporary directories, with stubs; nothing here reads mondo/ itself, whose changes make no test
 cell due."""
 import json
@@ -135,6 +136,7 @@ class Refresh(TB.RefreshHoltArm64):
         self.assertIn("linux: bko-holt and bko-mondo of cccccccccccc, commit " + H40[:7], r.stdout)
         self.assertEqual(rd(os.path.join(self.hb, "linux", "bko-mondo")), "newer\n")
         self.assertIn(sha("newer\n") + "  linux/bko-mondo\n", rd(os.path.join(self.hb, "SHA256SUMS")))
+        self.assertEqual(rd(os.path.join(self.hb, "linux", "holt-mondo")), TI.mondo_record(os.path.join(self.hb, "linux"), H40))
 
     def test_another_platforms_refresh_keeps_it_and_takes_none(self):
         self.ok("linux")
@@ -153,7 +155,8 @@ class Refresh(TB.RefreshHoltArm64):
 
 @unittest.skipUnless(LINUX, "needs flock and bash 4")
 class Xcopy(TX.XcopyHolt):
-    """img-xcopy.sh linux: DEST's bko-mondo is the image's, or none."""
+    """img-xcopy.sh linux: DEST's bko-mondo is the image's, or none beside another bko-holt."""
+    PAIR = ["COMMIT", "bko-holt", "bko-mondo", "holt-mondo"]
     locals().update(borrow(TX.XcopyHolt))
 
     def setUp(self):
@@ -162,12 +165,16 @@ class Xcopy(TX.XcopyHolt):
                   os.path.join(self.dest, "w", "images")):
             os.rename(os.path.join(d, "netbsd"), os.path.join(d, "linux"))
         self.pv = os.path.join(self.w, "images", "linux", "provenance.json")
-        wr(self.pv, json.dumps({"bins": {"bko-mondo": sha("new mondo\n")}}))
+        wr(self.pv, json.dumps({"bins": {"bko-mondo": sha("new mondo\n"), "mondo_commit": self.NEW}}))
         self.here, self.there = os.path.join(self.w, "holt-bin", "linux"), os.path.join(self.dh, "linux")
         TI.mondo_files(self.here, self.NEW, "new mondo\n")
         TI.mondo_files(self.there, self.OLD, "old mondo\n")
 
     def run_it(self, **env):
+        di = os.path.join(self.dest, "w", "images", "linux")   # (two runs in one second name one prev-x*)
+        for n in os.listdir(di):
+            if n.startswith("prev-x"):
+                shutil.rmtree(os.path.join(di, n))
         e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=os.path.join(self.t, "state"),
                  BKO_DEST_IMAGES="w/images", PATH=self.stubs + ":" + os.environ["PATH"])
         return subprocess.run([BASH, os.path.join(STICK, "img-xcopy.sh"), "dest", "linux"], env=dict(e, **env),
@@ -177,7 +184,7 @@ class Xcopy(TX.XcopyHolt):
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"with bko-mondo {sha('new mondo' + chr(10))[:12]}", r.stdout)
-        self.assertEqual(sorted(os.listdir(self.there)), ["COMMIT", "bko-holt", "bko-mondo", "bko-mondo.build"])
+        self.assertEqual(sorted(os.listdir(self.there)), self.PAIR)
         for n in os.listdir(self.there):
             self.assertEqual(rd(os.path.join(self.there, n)), rd(os.path.join(self.here, n)), n)
         self.assertEqual([x.split()[1] for x in rd(os.path.join(self.dh, "SHA256SUMS")).splitlines()],
@@ -187,19 +194,63 @@ class Xcopy(TX.XcopyHolt):
         wr(self.pv, json.dumps({"bins": {}}))
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("with no bko-mondo (the image has none)", r.stdout)
+        self.assertIn("with no bko-mondo (the image is from before it); removed DEST's bko-mondo", r.stdout)
         self.assertEqual(sorted(os.listdir(self.there)), ["COMMIT", "bko-holt"])
         self.assertNotIn("bko-mondo", rd(os.path.join(self.dh, "SHA256SUMS")))
+        # And with none there, none is said to have gone.
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("removed", r.stdout)
+
+    def test_an_image_from_before_it_leaves_a_whole_pair_of_its_bko_holt(self):
+        wr(self.pv, json.dumps({"bins": {}}))
+        wr(os.path.join(self.there, "bko-holt"), "new holt\n", 0o755)
+        wr(os.path.join(self.there, "COMMIT"), "d" * 40 + "\n")
+        TI.mondo_files(self.there, "d" * 40, "newer mondo\n")
+        was = {n: rd(os.path.join(self.there, n)) for n in self.PAIR}
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("holt-bin/linux left as it is: it has the image's bko-holt", r.stdout)
+        self.assertIn("both of commit ddddddd", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.there)), self.PAIR)
+        self.assertEqual({n: rd(os.path.join(self.there, n)) for n in was}, was)
+        self.assertIn(sha("newer mondo\n") + "  linux/bko-mondo\n", rd(os.path.join(self.dh, "SHA256SUMS")))
+        # The same bko-holt beside a bko-mondo that isn't its record's: that one goes.
+        wr(os.path.join(self.there, "bko-mondo"), "stray\n", 0o755)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed DEST's bko-mondo", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.there)), ["COMMIT", "bko-holt"])
+        self.assertEqual(rd(os.path.join(self.there, "COMMIT")), self.NEW + "\n")
+
+    def not_brought(self, say):
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("NOT brought in line", r.stderr)
+        self.assertIn(say, r.stderr)
+        self.assertEqual(sorted(os.listdir(self.there)), self.PAIR)
+        self.assertEqual(rd(os.path.join(self.there, "bko-mondo")), "old mondo\n")
+        self.assertEqual(rd(os.path.join(self.there, "COMMIT")), self.OLD + "\n")
 
     def test_another_one_here_is_not_sent(self):
-        for text, commit in (("third\n", self.NEW), ("new mondo\n", self.OLD)):
+        TI.mondo_files(self.here, self.NEW, "third\n")
+        self.not_brought("the image was built with " + sha("new mondo\n")[:12])
+
+    def test_the_same_programs_of_a_later_refresh_here_are_the_images(self):
+        wr(os.path.join(self.here, "COMMIT"), "d" * 40 + "\n")
+        TI.mondo_files(self.here, "d" * 40, "new mondo\n")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(rd(os.path.join(self.there, "COMMIT")), self.NEW + "\n")
+        self.assertEqual(rd(os.path.join(self.there, "holt-mondo")), TI.mondo_record(self.there, self.NEW))
+
+    def test_no_provenance_says_nothing_of_bko_mondo(self):
+        for text in (None, "{", "{}", "[]"):
             with self.subTest(text=text):
-                TI.mondo_files(self.here, commit, text)
-                r = self.run_it()
-                self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("or its bko-mondo.build isn't of commit bbbbbbb", r.stderr)
-                self.assertEqual(rd(os.path.join(self.there, "bko-mondo")), "old mondo\n")
-                self.assertEqual(rd(os.path.join(self.there, "COMMIT")), self.OLD + "\n")
+                os.remove(self.pv) if text is None else wr(self.pv, text)
+                self.not_brought("so nothing says which bko-mondo the image has")
+        wr(self.pv, json.dumps({"bins": {"bko-mondo": sha("new mondo\n"), "mondo_commit": self.OLD}}))
+        self.not_brought("says bko-mondo is of commit aaaaaaa, its bko-holt.commit bbbbbbb")
 
     def test_a_copy_torn_on_the_way_is_refused(self):
         wr(os.path.join(self.stubs, "rsync"), f"""#!/bin/bash
@@ -210,7 +261,7 @@ case "$*" in *bko-mondo.xcopy*) for f in {self.there}/.bko-mondo.xcopy.*; do ech
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("its copy of bko-mondo there is", r.stderr)
         self.assertEqual(rd(os.path.join(self.there, "bko-holt")), "old holt\n")
-        self.assertEqual(sorted(os.listdir(self.there)), ["COMMIT", "bko-holt", "bko-mondo", "bko-mondo.build"])
+        self.assertEqual(sorted(os.listdir(self.there)), self.PAIR)
 
 
 class Promote(RD.PromoteBins):
@@ -239,12 +290,14 @@ class Promote(RD.PromoteBins):
         self.assertEqual(self.w.files("cage", self.H), self.w.files("chopin", self.H))
 
     def test_one_of_another_commit_or_unsealed_goes_nowhere(self):
-        for case in ("commit", "sum", "sums"):
+        for case in ("commit", "sum", "holt", "sums"):
             with self.subTest(case=case):
                 d = os.path.join(self.w.home("chopin"), self.H, "linux")
                 TI.mondo_files(d, "d" * 40 if case == "commit" else "c" * 40)
                 if case == "sum":
                     self.w.put("chopin", self.H + "/linux/bko-mondo", "other\n", 0o755)
+                if case == "holt":   # (SHA256SUMS written after it: only the record tells)
+                    self.w.put("chopin", self.H + "/linux/bko-holt", "of an earlier build\n", 0o755)
                 self.seal()
                 if case == "sums":
                     t = rd(os.path.join(d, "..", "SHA256SUMS"))
@@ -258,15 +311,25 @@ class Promote(RD.PromoteBins):
         self.assertEqual(self.go().returncode, 0)
         d = os.path.join(self.w.home("chopin"), self.H, "linux")
         os.remove(os.path.join(d, "bko-mondo"))
-        os.remove(os.path.join(d, "bko-mondo.build"))
+        os.remove(os.path.join(d, "holt-mondo"))
         self.w.put("chopin", self.H + "/linux/bko-holt", "another holt\n", 0o755)
         self.seal()
         r = self.go()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("has no bko-mondo, so no Linux image can be built from it", r.stdout)
+        self.assertIn("holt-bin/linux has no bko-mondo, so no amd64 Linux image can be built from it", r.stdout)
+        self.assertNotIn("linux-arm64", r.stdout)
         self.assertEqual(self.w.read("cage", self.H + "/linux/bko-holt"), "another holt\n")
         self.assertIsNone(self.w.read("cage", self.H + "/linux/bko-mondo"))
-        self.assertIsNone(self.w.read("cage", self.H + "/linux/bko-mondo.build"))
+        self.assertIsNone(self.w.read("cage", self.H + "/linux/holt-mondo"))
+
+    def test_a_bare_arm64_folder_says_nothing_of_the_amd64_image(self):
+        self.w.put("chopin", self.H + "/linux-arm64/bko-holt", "arm holt\n", 0o755)
+        r = self.go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("holt-bin/linux-arm64 has no bko-mondo, so no arm64 Linux image can be built by hand from it", r.stdout)
+        self.assertNotIn("no amd64 Linux image", r.stdout)
+        self.assertEqual(r.stdout.count("note:"), 1, r.stdout)
+        self.assertIsNotNone(self.w.read("cage", self.H + "/linux/bko-mondo"))
 
 
 class Layer(unittest.TestCase):
@@ -300,28 +363,35 @@ class Layer(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn(say, r.stderr)
             with self.subTest(bin_os=bin_os):
-                refused("bko-mondo with its bko-mondo.build: the Linux image carries bko-mondo")
+                refused("bko-mondo with its record, holt-mondo: the Linux image carries bko-mondo")
                 TI.mondo_files(d, H40)
                 refused("has no COMMIT")
                 wr(os.path.join(d, "COMMIT"), B40 + "\n")
-                refused(f"bko-mondo is of commit {H40}, bko-holt beside it of {B40}")
+                refused(f"holt-mondo is of commit {H40}, COMMIT beside it says {B40}")
                 wr(os.path.join(d, "COMMIT"), H40 + "\n")
-                wr(os.path.join(d, "bko-mondo"), "older\n", 0o755)
-                refused("is not the one its bko-mondo.build names")
-                TI.mondo_files(d, H40)
+                for n in ("bko-mondo", "bko-holt"):   # (either one swapped alone)
+                    was = rd(os.path.join(d, n))
+                    wr(os.path.join(d, n), "older\n", 0o755)
+                    refused(f"{d}/{n} is not the one in the record of that commit")
+                    wr(os.path.join(d, n), was, 0o755)
+                rec = rd(os.path.join(d, "holt-mondo"))
+                wr(os.path.join(d, "holt-mondo"), rec + "more\n")
+                refused("isn't the record of bko-holt and bko-mondo alone")
+                wr(os.path.join(d, "holt-mondo"), rec)
                 r = self.run_sh(bin_os, machine, check)
                 self.assertEqual((r.returncode, r.stdout), (0, H40 + "\n"), r.stderr)
 
     @unittest.skipUnless(BASH, "no bash")
     def test_the_record_is_what_the_images_check_reads(self):
-        """holt_mondo's record, read by checks.sh's own bko-mondo line and manifest.sh's (their paths
+        """The set's record, which the image keeps, is holt_mondo's of the image's own two; read by checks.sh's own bko-mondo line and manifest.sh's (their paths
         turned to this directory): ok, and FAIL when either program or the commit isn't the record's."""
         root = os.path.join(self.t, "root")
         for n in ("bko-holt", "bko-mondo"):
             wr(os.path.join(root, "usr/local/bin", n), f"#!/bin/sh\necho {n} 0.1.0\n", 0o755)
-        r = self.run_sh("linux", "3e00", f"MONDO_COMMIT={H40}\n" + self.part("holt_mondo() {", "# Run in the image's root")
-                        + f"holt_mondo {root}\n")
+        r = self.run_sh("linux", "3e00", f"MONDO_COMMIT={H40}\n" + self.part("holt_mondo() {", "\ncheck_bin_files\n")
+                        + f"\nholt_mondo {root}/usr/local/bin\n")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, TI.mondo_record(os.path.join(root, "usr/local/bin"), H40))
         self.assertEqual(r.stdout.splitlines()[0], "commit " + H40)
         self.assertEqual(len(r.stdout.splitlines()), 3)
         rec = os.path.join(root, "usr/lib/backotter/holt-mondo")
@@ -399,14 +469,24 @@ class Inputs(TI.EnvCase):
     def test_the_pair(self):
         self.assertEqual(II.mondo_pair(), ("cd" * 20, None))
         TI.mondo_files(self.hb, "ef" * 20)
-        self.assertIn(f"is of commit {'ef' * 20}, bko-holt beside it of {'cd' * 20}", II.mondo_pair()[1])
+        self.assertIn(f"is of commit {'ef' * 20}, COMMIT beside it says {'cd' * 20}", II.mondo_pair()[1])
         TI.mondo_files(self.hb)
+        for n in ("bko-mondo", "bko-holt"):   # (either one swapped alone)
+            was = rd(os.path.join(self.hb, n))
+            wr(os.path.join(self.hb, n), "older\n")
+            self.assertIn(f"{n} is not the one in the record of that commit", II.mondo_pair()[1])
+            wr(os.path.join(self.hb, n), was)
+        self.assertEqual(II.mondo_pair(), ("cd" * 20, None))
+        rec = rd(os.path.join(self.hb, "holt-mondo"))
+        wr(os.path.join(self.hb, "holt-mondo"), rec + "more\n")
+        self.assertIn("isn't the record of bko-holt and bko-mondo alone", II.mondo_pair()[1])
+        wr(os.path.join(self.hb, "holt-mondo"), "")
+        self.assertIn("is of commit None", II.mondo_pair()[1])
+        wr(os.path.join(self.hb, "holt-mondo"), rec)
         os.remove(os.path.join(self.hb, "COMMIT"))
-        self.assertIn("bko-holt beside it of None", II.mondo_pair()[1])
-        wr(os.path.join(self.hb, "bko-mondo"), "older\n")
-        self.assertIn("is not the one its bko-mondo.build names", II.mondo_pair()[1])
-        os.remove(os.path.join(self.hb, "bko-mondo.build"))
-        self.assertIn("bko-mondo.build", II.mondo_pair()[1])
+        self.assertIn("COMMIT beside it says None", II.mondo_pair()[1])
+        os.remove(os.path.join(self.hb, "holt-mondo"))
+        self.assertIn("holt-mondo, the record", II.mondo_pair()[1])
         os.remove(os.path.join(self.hb, "bko-mondo"))
         self.assertIn("which the Linux image carries", II.mondo_pair()[1])
 
@@ -429,7 +509,7 @@ class ImgOne(TF.Linux):
         r = self.run_one("linux")
         res = rd(self.d("result.txt"))
         self.assertIn("provenance: FAILED", res)
-        self.assertIn(f"is of commit {'ef' * 20}, bko-holt beside it of {'cd' * 20}", res + r.stderr)
+        self.assertIn(f"is of commit {'ef' * 20}, COMMIT beside it says {'cd' * 20}", res + r.stderr)
         self.assertFalse(os.path.exists(self.d("provenance.json")))
 
     def test_a_refresh_with_the_older_one_stops_before_anything_moves(self):
@@ -437,11 +517,46 @@ class ImgOne(TF.Linux):
         wr(self.hb("bko-holt"), "new holt\n", 0o755)
         wr(self.hb("COMMIT"), "ef" * 20 + "\n")
         self.refused_before_the_move("--refresh-from", self.d(), "linux",
-                                     why=f"bko-mondo is of commit {'cd' * 20}, bko-holt beside it of {'ef' * 20}")
+                                     why=f"holt-mondo is of commit {'cd' * 20}, COMMIT beside it says {'ef' * 20}")
         TI.mondo_files(self.hb(), "ef" * 20, "new mondo\n")
         r = self.run_one("--refresh-from", self.d(), "linux")
         self.assertEqual(r.returncode, 0, r.stderr + rd(self.d("result.txt")))
         self.assertEqual((self.prov()["bins"]["bko-mondo"], self.prov()["bins"]["mondo_commit"]), (sha("new mondo\n"), "ef" * 20))
+
+
+@unittest.skipUnless(LINUX, "needs GNU realpath")
+class Lanes(unittest.TestCase):
+    """img-lanes.sh: a Linux image isn't started without a whole pair, so its last set stays."""
+
+    def test_linux_is_not_started_and_others_are(self):
+        t = os.path.realpath(tempfile.mkdtemp(prefix="t2-mondo-lanes-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        s, i, hb = os.path.join(t, "stick"), os.path.join(t, "images"), os.path.join(t, "holt-bin", "linux")
+        for n in ("img-lanes.sh", "img_inputs.py", "img-one.sh"):
+            wr(os.path.join(s, n), rd(os.path.join(STICK, n)), 0o755)
+        wr(os.path.join(t, "path", "mountpoint"), "#!/bin/sh\nexit 0\n", 0o755)
+        wr(os.path.join(t, "cmp-run.sh"), f'#!/bin/bash\necho "$WEAR_TAG" >>{t}/started\n', 0o755)
+        os.makedirs(os.path.join(t, "ram"))
+        for p in ("linux", "netbsd"):
+            wr(os.path.join(i, p, "done.exit"), "0\n")
+        wr(os.path.join(hb, "bko-holt"), "holt\n", 0o755)
+        wr(os.path.join(hb, "COMMIT"), H40 + "\n")
+        TI.mondo_files(hb, H40)
+
+        def run():
+            wr(os.path.join(t, "started"), "")
+            r = subprocess.run([BASH, os.path.join(s, "img-lanes.sh"), "--run", "r1", "linux", "netbsd"], capture_output=True, text=True,
+                               env=dict(os.environ, BKO_WORK=t, CMP_RUN=os.path.join(t, "cmp-run.sh"), BKO_LANES_RAM=os.path.join(t, "ram"),
+                                        T2_HOST_ROOT=os.path.join(t, "state"), PATH=os.path.join(t, "path") + ":" + os.environ["PATH"]))
+            return r, sorted(rd(os.path.join(t, "started")).split())
+        r, started = run()
+        self.assertEqual((r.returncode, started), (0, ["img:r1:linux", "img:r1:netbsd"]), r.stderr)
+        wr(os.path.join(hb, "bko-holt"), "older\n", 0o755)
+        r, started = run()
+        self.assertEqual((r.returncode, started), (1, ["img:r1:netbsd"]), r.stderr)
+        self.assertIn("img-lanes: linux not started, its last set left as it was: img_inputs: ", r.stderr)
+        self.assertIn("bko-holt is not the one in the record", rd(os.path.join(i, "linux.lane.log")))
+        self.assertEqual(os.listdir(os.path.join(i, "linux")), ["done.exit"])
 
 
 class Round(unittest.TestCase):
@@ -458,6 +573,7 @@ class Round(unittest.TestCase):
         self.assertIsNone(self.plan(full=["linux"])["refused"])
         for over, say in (({"mondo": B40}, f"holt-bin's bko-mondo is of commit {B40[:12]}, its bko-holt of cccccccccccc"),
                           ({"mondo": None}, "is of commit none"),
+                          ({"mondo": None, "mondo_why": "bko-holt is not the one in the record"}, "linux: bko-holt is not the one in the record: "),
                           ({"mondo_bin": False}, "holt-bin has no bko-mondo")):
             with self.subTest(over=over):
                 p = self.plan(full=["linux"], **over)
@@ -472,11 +588,18 @@ class Round(unittest.TestCase):
         w = TI.make_world(t)
         env = dict(os.environ, BKO_WORK=w, S=os.path.join(w, "stick"), BKO_IMG_DIR=os.path.join(t, "images"),
                    BKO_DIGEST_CACHE=os.path.join(t, "cache.json"), T2_HOST_ROOT=os.path.join(t, "hr"))
-        r = subprocess.run([sys.executable, os.path.join(w, "stick", "img_round_facts.py")], env=env, capture_output=True,
-                           text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        f = R.parse_facts(r.stdout)["facts"]
-        self.assertEqual((f["commits"]["linux"]["mondo"], f["commits"]["linux"]["mondo_bin"]), ("cd" * 20, True))
+        def facts():
+            r = subprocess.run([sys.executable, os.path.join(w, "stick", "img_round_facts.py")], env=env,
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return R.parse_facts(r.stdout)["facts"]
+        f = facts()
+        c = f["commits"]["linux"]
+        self.assertEqual((c["mondo"], c["mondo_why"], c["mondo_bin"]), ("cd" * 20, None, True))
+        self.assertIsNone(R.mondo_check(f["commits"]))
+        # An older bko-holt under the new COMMIT: the plan refuses it.
+        wr(os.path.join(w, "holt-bin", "linux", "bko-holt"), "older\n", 0o755)
+        self.assertIn("linux/bko-holt is not the one in the record", R.mondo_check(facts()["commits"]))
         self.assertEqual(f["bin_sizes"]["linux"]["bko-mondo"], len("mondo linux\n"))
         for p in OTHERS:
             self.assertNotIn("mondo_bin", f["commits"][p])

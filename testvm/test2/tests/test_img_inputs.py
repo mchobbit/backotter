@@ -107,10 +107,19 @@ def copy_repo(dst):
 
 
 def mondo_files(d, commit="cd" * 20, text="mondo linux\n"):
-    """bko-mondo and its bko-mondo.build (build-holt.sh's HOLT_CRATE=mondo) in D: Linux's holt-bin has them."""
+    """bko-mondo, and the record of it and of D's bko-holt (holt-mondo, img-refresh-holt.sh's), in D:
+    Linux's holt-bin has them."""
     wr(os.path.join(d, "bko-mondo"), text, 0o755)
-    wr(os.path.join(d, "bko-mondo.build"),
-       f"sha256 {hashlib.sha256(text.encode()).hexdigest()}\ncommit {commit}\nversion 0.1.0\n")
+    wr(os.path.join(d, "holt-mondo"), mondo_record(d, commit))
+
+
+def mondo_record(d, commit):
+    out = f"commit {commit}\n"
+    for n in ("bko-holt", "bko-mondo"):
+        f = os.path.join(d, n)
+        data = rd(f).encode() if os.path.exists(f) else b""
+        out += f"{hashlib.sha256(data).hexdigest()}  /usr/local/bin/{n}\n"
+    return out
 
 
 def make_world(root, gen="ab" * 32, rescue=True):

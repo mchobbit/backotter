@@ -5,6 +5,7 @@
 Usage: img_inputs.py digest PLATFORM        the three digests and the input list, as JSON
        img_inputs.py moved START.json       exit 3 (and say what) when the inputs moved since START
        img_inputs.py identity PLATFORM      the builder guest's identity, as one JSON line
+       img_inputs.py mondo-pair             holt-bin/linux's commit, or exit 3 when bko-holt and bko-mondo aren't one pair
        img_inputs.py lint                   every stick/ file is an input or listed as none
        img_inputs.py tree-list [--no-owner] a tar on stdin -> the tree listing on stdout
        img_inputs.py provenance ...         images/P/provenance.json (img-one.sh's; --parent DIR: a refresh's)
@@ -470,22 +471,36 @@ def commit_in(path):
 
 def mondo_pair():
     """(commit, None) when holt-bin/linux's bko-mondo and bko-holt are of one commit, else (None, why):
-    bko-mondo.build (build-holt.sh's) names this bko-mondo and that folder's COMMIT, as
-    build-backotter-layer.sh's check_bin_files asks too."""
+    their record there, holt-mondo (img-refresh-holt.sh's), is of that folder's COMMIT and names
+    both files as they are, as build-backotter-layer.sh's check_bin_files asks too."""
     d = os.path.join(env("BKO_HOLT_BIN", os.path.join(work(), "holt-bin")), "linux")
-    f, c = os.path.join(d, "bko-mondo"), commit_in(os.path.join(d, "COMMIT"))
-    if not os.path.isfile(f):
-        return None, f"no {f}, which the Linux image carries"
+    rec, c = os.path.join(d, "holt-mondo"), commit_in(os.path.join(d, "COMMIT"))
+    for n in ("bko-mondo", "bko-holt"):
+        if not os.path.isfile(os.path.join(d, n)):
+            return None, f"no {os.path.join(d, n)}, which the Linux image carries"
     try:
-        with open(f + ".build", encoding="utf-8", errors="replace") as h:
-            b = dict((x.split(None, 1) + [""])[:2] for x in h.read().splitlines() if x.strip())
+        with open(rec, encoding="utf-8", errors="replace") as h:
+            lines = h.read().splitlines()
     except OSError:
-        return None, f"no {f}.build"
-    if b.get("sha256") != sha256_file(f):
-        return None, f"{f} is not the one its bko-mondo.build names"
-    if c is None or b.get("commit") != c:
-        return None, f"{f} is of commit {b.get('commit')}, bko-holt beside it of {c}"
+        return None, f"no {rec}, the record of bko-holt's and bko-mondo's commit"
+    of = lines[0][len("commit "):] if lines and lines[0].startswith("commit ") else None
+    if c is None or of != c:
+        return None, f"{rec} is of commit {of}, COMMIT beside it says {c}"
+    want = [f"{sha256_file(os.path.join(d, n))}  /usr/local/bin/{n}" for n in ("bko-holt", "bko-mondo")]
+    for n, line in zip(("bko-holt", "bko-mondo"), want):
+        if line not in lines[1:]:
+            return None, f"{os.path.join(d, n)} is not the one in the record of that commit, {rec}"
+    if lines[1:] != want:
+        return None, f"{rec} isn't the record of bko-holt and bko-mondo alone"
     return c, None
+
+
+def mondo_commit():
+    """That commit, or Refused with what to do."""
+    c, why = mondo_pair()
+    if why:
+        raise Refused(f"{why}: rerun stick/img-refresh-holt.sh (bko-holt and bko-mondo go into an image from one commit)")
+    return c
 
 
 CROSS_ABLE = ("freebsd", "netbsd", "illumos", "openbsd", "dragonfly")   # (img-speed.md §8.1: haiku, linux never)
@@ -884,9 +899,7 @@ def parent_check(platform, pdir, today=None, cadence=None):
         if why:
             raise Refused(why)
     else:
-        why = mondo_pair()[1]
-        if why:
-            raise Refused(f"{why}: rerun stick/img-refresh-holt.sh (bko-holt and bko-mondo go into an image from one commit)")
+        mondo_commit()
     out.update(os_epoch=epoch, os_manifest=base.get("os_manifest"), age_days=age,
                bins_digest=(pv.get("bins") or {}).get("digest"))
     return out
@@ -1205,6 +1218,7 @@ def main(argv=None):
     sub.add_parser("digest").add_argument("platform")
     sub.add_parser("identity").add_argument("platform")
     sub.add_parser("lint")
+    sub.add_parser("mondo-pair")   # (img-lanes.sh asks it before a Linux build)
     sub.add_parser("moved").add_argument("start")
     t = sub.add_parser("tree-list")
     t.add_argument("--no-owner", action="store_true")
@@ -1251,6 +1265,8 @@ def main(argv=None):
             for b in bad:
                 print(b)
             return 1 if bad else 0
+        elif a.cmd == "mondo-pair":
+            print(mondo_commit())
         elif a.cmd == "tree-list":
             for line in tree_list(sys.stdin.buffer, a.no_owner):
                 sys.stdout.write(line + "\n")

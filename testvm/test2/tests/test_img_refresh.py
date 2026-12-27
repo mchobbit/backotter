@@ -420,6 +420,7 @@ echo "linux-image-7.3.0-1-generic 7.3" >"$OUT/$L.manifest"; echo 1 >"$OUT/$L.siz
     def new_bins(self):
         for p, n in (("bko-bin", "restic-bko"), ("bko-bin", "rustic-bko"), ("holt-bin", "bko-holt")):
             wr(os.path.join(self.w, p, "linux", n), f"new {n}\n", 0o755)
+        T.mondo_files(os.path.join(self.w, "holt-bin", "linux"))   # (the record names the new bko-holt)
 
     def test_a_full_build_names_what_its_two_images_differ_in(self):
         """C2: make-img.sh packs the one layer twice; what each run makes its own is all that may differ."""
@@ -492,6 +493,7 @@ echo "linux-image-7.3.0-1-generic 7.3" >"$OUT/$L.manifest"; echo 1 >"$OUT/$L.siz
         self.assertEqual(b.returncode, 0, b.stderr)
         r = self.prov()
         wr(os.path.join(self.w, "holt-bin", "linux", "bko-holt"), "newer\n", 0o755)
+        T.mondo_files(os.path.join(self.w, "holt-bin", "linux"))
         c = self.run_one("--refresh-from", r["test"]["sha256"], "linux")
         self.assertEqual(c.returncode, 0, c.stderr + rd(self.d("result.txt")))
         self.assertEqual(self.prov()["parent"]["mode"], "refresh")

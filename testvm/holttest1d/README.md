@@ -1961,6 +1961,15 @@ are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
   nothing next (on the BSDs format's datasets of a pool close exported, which
   status can't see, are a note), and the decoy must keep its filesystem.
 
+`rescue-again.sh NEW OLD TREE:VARIANT...` (by hand, on a host, from a copy of
+the tree) runs the full screen on fedora44 through a "Start again" that fails
+at close and its "Try again": the first restore's bko-holt is killed with a
+btrfs top level mounted (A in format, B in boot; C is B with a load by hand
+before Try again), and a process in that mount keeps close from unmounting it.
+load.log's runs after Try again must be close, partition with `--erase`, then
+`--through close`; the usual verify follows.  `rescue-again.py`, which takes
+rescue-drive.py's place in that copy, says how.  No cell, no ledger row.
+
 No refusals, dry run or stage-by-stage load: bko-rescue's one `load
 --through close` is the rebuild.  Plain mode is HoltTest2's cell
 `GUEST+rescue` (docs/design/rescue-tui.md, "The +rescue cells") and writes

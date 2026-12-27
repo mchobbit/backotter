@@ -14,7 +14,9 @@ off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
 ("bko-holt support", below). `bko-holt dump` PASSes on both 4.1 guests ("The
 first real dumps", below), and both came back whole from a restore ("The restore
 test", below). The user approved
-that result on 2026-12-27, so G6 is done; G7, a hardware run, is next.
+that result on 2026-12-27, so G6 is done. G7, the hardware run, is set for
+the X13: everything for it is built and rehearsed in QEMU, not run on the
+machine ("BackShot1 on the X13 (G7)", below).
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -379,6 +381,125 @@ until the promoted bko-holt knows MidnightBSD; that build is from 227dd98ef, and
 `compare-freebsd.sh`, the separate restic comparison, takes them too
 (`GUEST_DIR`, `BKO_WORK`); G6 doesn't need it. It has run against stubs only.
 
+## BackShot1 on the X13 (G7)
+
+Built and rehearsed in QEMU on 2026-12-27. **Nothing here has run on the X13
+yet.** The commands are in testvm/realworld/backshot1/README.md, "MidnightBSD
+(G7)"; this section has the reasons, the results and the person's steps.
+
+### How 4.1.0 gets onto the disk
+
+No medium installs 4.1.0, and a 4.0.5 install upgraded from source would take
+hours on the machine. So `testvm/midnightbsd/make-dist.sh` builds the installer's
+own distribution sets (base, kernel, their debug files, lib32) from the release's
+commit, 7c2a7f74a8, with the project's release Makefile. It does that in a
+throwaway boot of the 4.1 guest, checks the sets, and fails if they hold a host
+key, a host ID or a password. `midnightbsd-bootstrap.sh` then installs them from
+the FreeBSD stick with the steps of MidnightBSD's installer, read off its source:
+the same partitions, datasets, `newfs` options, loader paths and settings. The
+file systems are made by MidnightBSD's own `zpool`, `zfs`, `newfs` and
+`newfs_msdos`, which run in a chroot on the stick, so the pool has 4.1's 33
+features.
+
+Differences from what a user gets:
+
+- The sets are our build of the release's source, not the project's binaries.
+- DHCP on every Ethernet port, not on one picked port.
+- The first boot's questions are answered in advance with "no", or they hold the
+  boot before sshd starts. The age verification service is therefore off.
+- root's shell is `/bin/sh`, not tcsh. sshd has one fixed host key, takes root by
+  key alone, and doesn't look up the client's name.
+- No user account, and no installer log.
+- `adopt` adds bash, python3 and python3's sqlite3 from MidnightBSD's packages.
+
+### The hardware, checked on paper
+
+- **Network.** 4.1's em(4) lists the X13's port, 8086:0d4f ("I219-V CMP(10)"),
+  and is in GENERIC. QEMU has no I219-V; the rehearsal used an e1000e port, the
+  same driver. For USB adapters, `if_ure`, `if_axge` and `if_cdce` are modules
+  that devmatch loads. No document names the chip of the shared adapter
+  c8:a3:62:50:99:10, so whether 4.1 drives it is unknown: prefer a cable in the
+  X13's own port.
+- **Disk names.** 4.1 calls the NVMe disk `nvd0`, the stick `nda0`. bko-holt
+  maps one to the other in the restore.
+
+### Rehearsal results
+
+On chopin, `bs1-qemu-bsd.py`, UEFI, an NVMe disk, an e1000e port, today's FreeBSD
+rescue image, bko-holt from 227dd98ef (its source is unchanged on this branch
+since), rustic-bko from round rel22, the sets built above:
+
+| layout | install, first boot | adopt to phase 1 | restore | verify | files compared |
+|---|---|---|---|---|---|
+| `ufs` | PASS | PASS | PASS, boots by itself | **PASS**, 0 unexpected; no layout difference | 48,452 |
+| `zfs` | PASS | PASS | PASS, boots by itself | **FAIL**: 2 unexpected, the known gap below, nothing else | 48,457 |
+
+- `ufs` was run twice. The second run did two rounds, the second by
+  `backshot1 cycle` as on the X13: PASS, 48,454 files, 0 unexpected, the same
+  number of boot entries after each round.
+- The refusals work: with a stand-in for the disk no step may touch plugged in,
+  every step on the installed system and on the stick stops.
+- On both, the comparison before the restored system's first boot finds nothing.
+- On `zfs` the ESP's FAT16 comes back with 30 reserved sectors for 1: a note, not a
+  failure. bko-holt doesn't pass that number to the stick's `newfs_msdos`.
+- MidnightBSD needed no new entry in the list of files a boot changes.
+- FreeBSD's own `ufs` lane, rerun with the changed scripts: PASS, 0 unexpected,
+  52,835 files.
+
+Not covered: the X13's real port and firmware, the USB adapter, the PNY drive and
+the real stick (an older image than the rehearsal's), and `cycle` on `zfs`.
+
+Logs: chopin `/bkoscratch/midnightbsd-g7-wt/` (`ufs`, `ufs-2rounds`, `zfs`,
+`freebsd-ufs`; `standin-*` are trials with throwaway sets); the sets with their
+debug files and build logs: cinqcent `/bkoscratch/midnightbsd-g7-wt/dist-4.1.0/`.
+
+To repeat one, on chopin as m, from this branch's copy in `midnightbsd-wt/`:
+
+```
+cd ~/backotter-work && B=$HOME/backotter-work/midnightbsd-wt W=/mnt/bko-ram/midnightbsd-g7-ufs
+mkdir -p $W/tmp
+WEAR_TAG=midnightbsd:g7 TMPDIR=$W/tmp MIDNIGHTBSD_MEDIA=$B/media-4.1.0 \
+  HOLT=$B/dump-41/cross/freebsd/bko-holt setsid -f ./cmp-run.sh --reserve 14 6 \
+  python3 $B/testvm/realworld/backshot1/bs1-qemu-bsd.py --port 27361 \
+  --tool-root /bkoscratch/f13-wt/tool-root --layouts midnightbsd-ufs --rounds 2 \
+  $B/stick-g7.img ~/backotter-work/img-media/freebsd-15.2 $W >$B/g7-ufs.log 2>&1 </dev/null
+```
+
+### Known gap: a cleared `uarch` flag on ZFS
+
+ZFS sets the archive flag, `uarch`, on every file it writes. rustic-bko records
+"no flags" for the rare file that has it off, but only where it can tell the file
+is on ZFS. BackShot1 backs up through read-only nullfs mounts. There rustic_core
+(`on_zfs`, osattrs/freebsd.rs) asks by `ZFS_IOC_FSGETXATTR`, which OpenZFS 2.1
+answers with ENOTTY, so the value is lost and the file comes back with `uarch` on.
+Shown on the 4.1 guest: the same file is recorded right from its ZFS path and
+wrong through nullfs. A backup of the ZFS paths themselves isn't affected, nor is
+UFS. FreeBSD 13's ZFS is 2.1 too, so it is probably the same there (not tested).
+
+`adopt` leaves two such files (it installs the host key and its `.pub` from the
+UFS drive, and `install` copies the flags), so `verify` FAILs on `zfs` for those
+two. They were not added to the churn list: the difference is real. *Recommend:*
+fix it in rustic_core, by asking `statfs` again about the directory a nullfs
+mount names as its source (`f_mntfromname`). An OS branch makes no fork commits,
+so that is for the main machine or Bigfoot.
+
+### What the person at the X13 does
+
+1. Take the Linux stick out, and every other USB disk. The guard refuses the run
+   if it sees a disk it doesn't know.
+2. On the A100, if the lane was last used there: `backshot1 --on a100-bsd
+   release-drive`. Then move the FreeBSD stick and the PNY lane drive to the X13's
+   own USB ports.
+3. Plug a network cable into the X13's own port (or use the shared USB adapter).
+   It needs the internet: `adopt` downloads packages.
+4. Switch on, press F12, and pick the FreeBSD stick in its **UEFI** form. The
+   later boots need nobody.
+5. Leave the stick and the drive in until the run ends. Before pulling the drive:
+   `backshot1 --on x13-bsd release-drive`.
+
+The run ERASES the X13's internal disk (214532A60C34). When the drive goes back to
+the A100, stage it from there again: `bs1.conf` on it is the last stager's.
+
 ## Sources (read through the GitHub API, plus the ISO above)
 
 - **MidnightBSD/src `master`.** `libexec/rc/rc.d/os-release`.
@@ -471,8 +592,9 @@ until the promoted bko-holt knows MidnightBSD; that build is from 227dd98ef, and
   for swap. If it does, the existing GELI work applies (geli.md, geli2.md).
 - **M7. Tools on the system.** BackShot1's adopt step (bs1-adopt) installs
   `bash`, `python3` and `avahi-app` with `pkg`. MidnightBSD uses
-  `mport install`. *check* the package names and whether `sysrc` and
-  `service` are as on FreeBSD [inferred yes].
+  `mport install`. Settled 2026-12-27: `bash`, `python3` and `py312-sqlite3`
+  are mport packages, `sysrc` and `service` are as on FreeBSD, and the base
+  system's `mdnsd` replaces avahi.
 - **M8. sysctls and GEOM.** bko-holt's FreeBSD dump reads `sysctl`
   (`kern.disks` among others), `diskinfo`, `glabel` and `mount -p`
   (holt/src/other/freebsd.rs).
@@ -492,7 +614,7 @@ applies as is:
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
 | G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4). Both PASS and approved 2026-12-27 |
-| G7 | BackShot1 on the A100, only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS |
+| G7 | BackShot1 on a testbed (the X13), only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS. Built and rehearsed in QEMU 2026-12-27; not run on the machine |
 | G8 | The row in `bs1-all.md`, and a memory note | — |
 
 What this needs from the main machine, by the CLAUDE.md rules: publishing the

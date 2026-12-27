@@ -16,32 +16,47 @@ const MATCH_MAX: usize = 258;
 /// One gzip stream out of R.  Memory: the 32 KiB window, the input buffer
 /// and the code tables, whatever the stream says.
 pub struct Gunzip<R: Read> {
+    /// The most bytes to give, and how many were unpacked so far.
     limit: u64,
+    total: u64,
+    crc: Crc,
     bits: Bits<R>,
-    /// The last `WINDOW` bytes before `given` stay here for matches.
+    codes: Box<Codes>,
+    /// Unpacked up to `made`, and read by the caller up to `given`.  The
+    /// last `WINDOW` bytes before `made` stay here for matches.
     out: Vec<u8>,
     made: usize,
     given: usize,
     state: State,
     /// Why it can't go on.  Said only when everything before it is given.
     failed: Option<Fail>,
-    crc: Crc,
-    total: u64,
-    codes: Box<Codes>,
     tail: Tail,
 }
 
-type Fail = (ErrorKind, String);
-
+/// What comes next in the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Head,
     Block,
-    Stored { left: usize, last: bool },
-    Coded { last: bool },
+    /// The rest of a stored block, never empty.
+    Stored {
+        left: usize,
+        last: bool,
+    },
+    /// The rest of a block in Huffman codes.
+    Coded {
+        last: bool,
+    },
     Sums,
     Done,
 }
+
+/// What follows a block.
+fn after(last: bool) -> State {
+    if last { State::Sums } else { State::Block }
+}
+
+type Fail = (ErrorKind, String);
 
 fn bad(what: &str) -> Fail {
     (
@@ -53,51 +68,104 @@ fn bad(what: &str) -> Fail {
 impl<R: Read> Gunzip<R> {
     /// INPUT, of which at most LIMIT bytes unpacked are given.
     pub fn new(input: R, limit: u64) -> Self {
+        // autorewritten
         Self {
             limit,
+            total: 0,
+            crc: Crc::default(),
             bits: Bits::new(input),
+            codes: Box::default(),
             out: vec![0; OUT],
             made: 0,
             given: 0,
             state: State::Head,
             failed: None,
-            crc: Crc::default(),
-            total: 0,
-            codes: Box::default(),
             tail: Tail::default(),
         }
     }
 
-    /// Unpacks until the buffer is full or the stream ends.
+    /// Unpacks until the buffer is full or the stream ends.  Call it when
+    /// all that was made is given.
     fn fill(&mut self) -> Result<(), Fail> {
-        if self.made + MATCH_MAX > OUT {
-            let keep = self.made - WINDOW;
-            self.out.copy_within(keep..self.made, 0);
+        // autorewritten
+        if self.is_full() {
+            self.out.copy_within(self.made - WINDOW..self.made, 0);
             self.made = WINDOW;
             self.given = WINDOW;
         }
-        while self.made + MATCH_MAX <= OUT && self.state != State::Done {
+        while !self.is_full() && self.state != State::Done {
             let from = self.made;
-            let r = self.go_on();
+            let step = self.go_on();
             // What came before an error counts, and is given first.
-            let new = (self.made - from) as u64;
-            let room = self.limit - self.total;
-            if new > room {
-                self.made = from + usize::try_from(room).unwrap_or(0);
-            }
-            self.crc.update(&self.out[from..self.made]);
-            self.total += (self.made - from) as u64;
-            r?;
-            if new > room {
-                return Err((
-                    ErrorKind::InvalidData,
-                    format!("it unpacks to over {} bytes", self.limit),
-                ));
-            }
+            let within_limit = self.count(from);
+            step?;
+            within_limit?;
         }
         Ok(())
     }
 
+    /// Whether the longest match might not fit any more.
+    fn is_full(&self) -> bool {
+        self.made + MATCH_MAX > OUT
+    }
+
+    /// Adds what was made since FROM to the sums.  What is over the limit is
+    /// taken back, and is an error.
+    fn count(&mut self, from: usize) -> Result<(), Fail> {
+        // autorewritten
+        let new = self.made - from;
+        let room = usize::try_from(self.limit - self.total).unwrap_or(usize::MAX);
+        self.made = from + new.min(room);
+        self.total += (self.made - from) as u64;
+        self.crc.update(&self.out[from..self.made]);
+        if new > room {
+            return Err((
+                ErrorKind::InvalidData,
+                format!("it unpacks to over {} bytes", self.limit),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for Gunzip<R> {
+    /// Damage is `InvalidData`; an input that ends too soon,
+    /// `UnexpectedEof`.  The sums are checked before the end is given, so
+    /// who only reads learns of damage too.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // autorewritten
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.given == self.made {
+            if let Some((kind, text)) = &self.failed {
+                return Err(io::Error::new(*kind, text.clone()));
+            }
+            if self.state == State::Done {
+                return Ok(0);
+            }
+            self.failed = self.fill().err();
+        }
+        let n = buf.len().min(self.made - self.given);
+        buf[..n].copy_from_slice(&self.out[self.given..][..n]);
+        self.given += n;
+        Ok(n)
+    }
+}
+
+impl<R: Read> Unpack for Gunzip<R> {
+    fn finish(self: Box<Self>) -> Result<Tail, String> {
+        if let Some((_, text)) = self.failed {
+            return Err(text);
+        }
+        if self.state != State::Done || self.given != self.made {
+            return Err("not read to its end".into());
+        }
+        Ok(self.tail)
+    }
+}
+
+impl<R: Read> Gunzip<R> {
     fn go_on(&mut self) -> Result<(), Fail> {
         match self.state {
             State::Head => {
@@ -241,48 +309,6 @@ impl<R: Read> Gunzip<R> {
                 return Err(bad("other data follow it"));
             }
             self.tail.zeros += n as u64;
-        }
-    }
-}
-
-fn after(last: bool) -> State {
-    if last { State::Sums } else { State::Block }
-}
-
-impl<R: Read> Read for Gunzip<R> {
-    /// Damage is `InvalidData`; an input that ends too soon,
-    /// `UnexpectedEof`.  The sums are checked before the end is given, so
-    /// who only reads learns of damage too.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        while self.given == self.made {
-            if let Some((kind, text)) = &self.failed {
-                return Err(io::Error::new(*kind, text.clone()));
-            }
-            if self.state == State::Done {
-                return Ok(0);
-            }
-            if let Err(e) = self.fill() {
-                self.failed = Some(e);
-            }
-        }
-        let n = buf.len().min(self.made - self.given);
-        buf[..n].copy_from_slice(&self.out[self.given..][..n]);
-        self.given += n;
-        Ok(n)
-    }
-}
-
-impl<R: Read> Unpack for Gunzip<R> {
-    fn finish(self: Box<Self>) -> Result<Tail, String> {
-        match self.failed {
-            Some((_, text)) => Err(text),
-            None if self.state != State::Done || self.given != self.made => {
-                Err("not read to its end".into())
-            }
-            None => Ok(self.tail),
         }
     }
 }

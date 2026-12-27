@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Tests what unpacked.py knows of an ESP that systemd had mounted at /efi too, and of libblkid's
-cache in /dev: the records of a real backup must be judged as they were, and a fault planted in
+"""Tests what unpacked.py knows of an ESP that systemd had mounted at /efi too, of libblkid's
+cache in /dev, and of a btrfs that was unpacked onto another file system: the records of a real backup must be judged as they were, and a fault planted in
 them must be found.
 
-  unpacked-test.py DIR          DIR is what `old.sh rocky9` or `old.sh leap15.6` leaves
+  unpacked-test.py DIR          DIR is what `old.sh rocky9`, `old.sh leap15.6` or
+                                `old.sh debian13-sv` leaves
 
 The records of 2026-12-27 have the FAT at /boot/efi without the options of the source's fstab,
 which rescuer.sh left out then: here its modes are made what Mondo saw.
@@ -143,6 +144,29 @@ CACHES = [
     ("blkid.conf didn't come back", lambda f: f.b.pop(CONF), "COMPARE", "files: extra 2 no document.*blkid.tab"),
 ]
 
+# A backup of a btrfs, unpacked onto ext4: btrfs's own property can't be set there.
+PACKED, FEWER = "srv/packed", "srv/packed/fewer"
+PROPERTY, LOST = "btrfs.compression", "files: other-xattr 1 no document.*srv/packed/fewer$"
+SAYS_IT = "unpack 1 Not as in the backup: btrfs.compression: Not supported.*nothing names it.*srv/packed/fewer$"
+
+
+def attributes(side, **new):
+    return path(FEWER, side, xattrs={k.replace("_", "."): v for k, v in new.items()})
+
+
+PROPERTIES = [
+    ("the records as they are: a btrfs on ext4", None, "named", "files: other-xattr 4 btrfs's own property.*the target here is no btrfs"),
+    ("... and unpack's report", None, "named", "unpack 4 Not as in the backup: btrfs.compression: Not supported.*test set-up"),
+    ("... and a subvolume that the log lists", None, "known gap", "files: not in the backup 2 subvolume @old .*the log on the medium lists it"),
+    ("the target is a btrfs", path(FEWER, btrfs=True), "COMPARE", LOST),
+    ("... and unpack's report", path(FEWER, btrfs=True), "COMPARE", SAYS_IT),
+    ("the source is no btrfs", path(FEWER, "a", btrfs=False), "COMPARE", LOST),
+    ("another attribute is lost with it", attributes("a", btrfs_compression="7a737464", user_x="31"), "COMPARE", LOST.replace("other", "(other|user)")),
+    ("another attribute of btrfs's is lost", attributes("a", btrfs_other="31"), "COMPARE", LOST),
+    ("the property came back with another value", attributes("b", btrfs_compression="6c7a6f"), "COMPARE", LOST),
+    ("unpack says it of a file that hadn't the property", attributes("a"), "COMPARE", SAYS_IT),
+]
+
 
 def judged(d, plant=None, log=None, out=None):
     """The rows of `compare` for a directory of links to DIR."""
@@ -195,6 +219,9 @@ def main(d):
     if CACHE in judge.listed(d)[0]:
         plants = [(name, plant, None, None, word, says) for name, plant, word, says in CACHES]
         plants.append(("a disk's /dev", None, lambda t: t.replace(b"devtmpfs on /dev type devtmpfs ", b"/dev/vda9 on /dev type ext4 "), None, "COMPARE", "files: extra 2 no document.*blkid.tab"))
+    elif PACKED in judge.listed(d)[0]:
+        plants = [(name, plant, None, None, word, says) for name, plant, word, says in PROPERTIES]
+        plants.append(("the log doesn't list the subvolume", None, lambda t: re.sub(rb"(?m)^ID \d+ gen \d+ top level 5 path <FS_TREE>/@old\n", b"", t), None, "known gap", "subvolume @old .*does not list it"))
     else:
         plants = [*((name, plant, None, None, word, says) for name, plant, word, says in PLANTS),
                   *((name, None, log, None, "COMPARE", "files: extra 15 no document") for name, log in MOUNTS),

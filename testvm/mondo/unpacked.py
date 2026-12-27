@@ -25,9 +25,10 @@ import judge  # noqa: E402
 SETUP = "test set-up"
 TWICE = "mondo-unpack.md, The ESP twice"
 # Right only where the records show the second copy.  judge.py has no rule for this note.
-judge.SAYS.append((
+judge.SAYS += [(
     r"a second copy of the files of the EFI system partition \((/dev/\S+)\)\.  While Mondo ran, that partition was mounted at /boot/efi and also here, .*",
-    lambda f, p, m: p == "efi" and m[1].encode() in f.twice and any(x.startswith("efi/") for x in f.sets), TWICE))
+    lambda f, p, m: p == "efi" and m[1].encode() in f.twice and any(x.startswith("efi/") for x in f.sets), TWICE),
+    (r"btrfs\.compression: Not supported \(os error 95\)", lambda f, p, m: f.no_btrfs(p), SETUP)]
 
 
 def mondo_log(d):
@@ -62,9 +63,18 @@ class Files(judge.Files):
             return "of the new ext4", SETUP
         if kind == "selinux" and self.on_fat(p) and not self.label(p, self.a):
             return "the label that the kernel shows on a FAT, which isn't one here", SETUP
+        if kind == "other-xattr" and self.no_btrfs(p):
+            return "btrfs's own property btrfs.compression: the target here is no btrfs", SETUP
         if self.twice and (p == "efi" or p.startswith("efi/")):
             return self.second(kind, p)
         return super().rule(kind, p)
+
+    def no_btrfs(self, p):
+        """Whether P lost btrfs.compression and no other attribute because it was on a btrfs, and
+        what it was restored onto is none, as fsmeta.py says of each file."""
+        a, b, name = self.a.get(p, {}), self.b.get(p, {}), "btrfs.compression"
+        return bool(a.get("btrfs")) and bool(b) and not b.get("btrfs") and name in a["xattrs"] and \
+            {k: v for k, v in a["xattrs"].items() if k != name} == b["xattrs"]
 
     def second(self, kind, p):
         """What is in /efi must be what was restored at /boot/efi, and what the source has there."""
@@ -85,7 +95,6 @@ def unseen(d, f, out):
     if not f.volumes[0]:
         out.append((judge.HARNESS, "files", 1, "no record of what the source's mounts don't show", ""))
         return
-    log = mondo_log(d)
     for at, fs in f.volumes[0]["btrfs"].items():
         lost = {p: [] for p, v in fs["subvolumes"].items() if not v["place"]}
         for p in fs["files"]:
@@ -93,10 +102,8 @@ def unseen(d, f, out):
             if p not in (of, "."):
                 lost.setdefault(of, []).append(p)
         for v, names in sorted(lost.items()):
-            # Mindi 3.3 writes the whole `btrfs subvolume list -a /` into its log.
-            listed = v and re.search(rb"^ID \d+ .* path (<FS_TREE>/)?" + re.escape(os.fsencode(v)) + rb"$", log, re.M)
             out.append(("known gap", "files: not in the backup", len(names), f"{'subvolume ' + v if v else 'the top level'} of the btrfs of {at}: no mount of fstab shows it, so Mondo never saw it"
-                        + (f"; the log on the medium {'lists' if listed else 'does not list'} it" if v else ""), ", ".join(repr(p)[1:-1] for p in sorted(names)[:6])))
+                        + (f"; the log on the medium {'lists' if v in f.log_lists else 'does not list'} it" if v else ""), ", ".join(repr(p)[1:-1] for p in sorted(names)[:6])))
     for at, names in f.volumes[0]["beneath"].items():
         if names:
             out.append(("known gap", "files: not in the backup", len(names), f"below the mount point {at}, so Mondo never saw it", ", ".join(repr(p)[1:-1] for p in names[:6])))

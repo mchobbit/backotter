@@ -24,7 +24,8 @@ approved what these restores write on 2026-12-24.  Stage 3 is done as well: its 
 restored systems that started, five pass, and `zorin18` differs by one journal, where the
 source's own disk is behind ("Stage 3: what came out").  The user approved what they write on
 2026-12-25.  So twelve of the 19 are proven, and MX Linux 25 with a row of its own.  Stages 4
-to 7 are a plan.  "Today" below means before stage 0, unless a line says otherwise.
+to 7 are a plan.  A backup by Mondo 3.3, of `debian13-sv`, was restored as a whole system on
+2026-12-27 and passes ("Older systems and Mondo 3.3").  "Today" below means before stage 0, unless a line says otherwise.
 
 ## In one screen
 
@@ -788,19 +789,18 @@ usual**.  The rare ones, and combinations, are tested on records.
 | LUKS | below LVM, below btrfs, plain; 1 and 2; a key file in the backup; swap with a random key; on RAID | 4; on RAID: `debian13-stack` (5) | a key file elsewhere, TPM, a name without a digit (Mindi leaves it out of the mountlist: source) |
 | Disks | 1, 2, 3, 4 | 5 | a data disk without files |
 | Target disk | same size; larger; smaller | larger: `kali` (2) | smaller: `load --fit` and its refusal |
-| Archive | afio or star; gzip, bzip2, lzop, lzma, none | unpacked: done.  Stage 2 alternates; lzma: `debian13` (3) | `.xz` of 3.3 |
+| Archive | afio or star; gzip, bzip2, lzop, lzma, none | unpacked: done.  Stage 2 alternates; lzma: `debian13` (3); `.xz` of 3.3: `debian13-sv`, 2026-12-27 | |
 | Slices | a file cut into pieces | one 300 MB file in each source | damaged slices: exist in `unpack`'s tests |
 | Media | one ISO; several; a directory | several ISOs: `ubuntu26-uefi` (2) | missing and mixed media: exist |
 | SELinux | labels in the backup | done; `fedora44`, `centos` | star without them: `no_labels` |
-| Mondo | 3.2.2 | everywhere | 3.3; 2.x and 3.0 from their source |
+| Mondo | 3.2.2; 3.3 | everywhere; `debian13-sv`, 2026-12-27 | 3.3 of any other system; 2.x and 3.0 from their source |
 | Log | there | everywhere | missing, cut, of an older fdisk |
 
 **Mondo 3.3** isn't released; only a development snapshot was looked at.  Its
 records differ for btrfs: a correct mountlist line, a list of subvolumes in the log and
-scripts that make them, but only if `subvol=` comes first in the options (source, not run).
-`layout` doesn't read any of these yet.  So it
-gets fixtures made by its own Mindi, and one restore in stage 7 if it builds
-(not counted in the 62).
+scripts that make them, but only if `subvol=` comes first in the options (source, and real).
+`layout` doesn't read any of these yet.  One backup by it was restored
+("Older systems and Mondo 3.3"; not counted in the 62).
 
 ### Sources made to defeat a guess
 
@@ -1234,7 +1234,8 @@ Nobody has a real backup of Debian 11, Rocky
 Linux 9 or openSUSE Leap 15.6 here, nor one by Mondo 3.3.  `testvm/mondo/old.sh NAME PORT`
 makes them, the whole system each, and holds what `bko-mondo unpack --target` writes
 against the source.  There is no restored machine, so this proves the reading and nothing
-of a layout.
+of a layout.  The one by 3.3 was restored as a whole system besides: "The restore of the
+backup by 3.3", below.
 
 | NAME | From | Mondo | Options | |
 |---|---|---|---|---|
@@ -1259,6 +1260,12 @@ of a layout.
   fstab shows is in neither tree: `comparison.txt` has a line `known gap` for each, with the
   number of its files, and says whether the log on the medium lists it.  The result says
   how many there are: with `debian13-sv` two are right, `@old` and `@byhand`.
+- **btrfs's own property** `btrfs.compression` can't be set on the ext4 that `old.sh` unpacks
+  onto.  With `debian13-sv` `unpack` says so of 4 paths, and they come back without it.  That is
+  the test's doing.  `unpacked.py` takes it as a reason only for a path that was on a btrfs,
+  had the property, lost nothing else, and is on no btrfs now, by `fsmeta.py`'s word for each
+  file.  The run of 2026-12-27 is from before that rule: its report says `COMPARE`, and judged
+  again it is `READ`.
 - **`rocky9`, the first run** (2026-12-27): every regular file that the system hadn't written
   to since came back with the source's contents.  What else differed, and why:
   - a socket, which star doesn't store; and room that journald had set aside, which star saves
@@ -1283,8 +1290,8 @@ of a layout.
 
   Two lines of that run's own report stay `COMPARE`: it is from before `bko-mondo` was mended
   (2026-12-27), and calls the socket "gone or unreadable".  `unpacked-test.py DIR` plants
-  faults in the records of that run, and of `leap15.6`.  With the plants for all this
-  `judge-test.py` has 381 tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves
+  faults in the records of that run, of `leap15.6`, and of `debian13-sv` by 3.3.  With the plants for all this
+  `judge-test.py` has 382 tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves
   have older reports) and 81 on stage 3 (`judged-final`), none wrong.
 - **`leap15.6`, the first run** (2026-12-27): every difference has its reason.  New is
   libblkid's cache in `/dev`; the stand-ins of the maker's image are there too, as on `rocky9`
@@ -1305,11 +1312,48 @@ of a layout.
   run.  That is the fifth change.  Tried the same day, on an ARM machine, with a stand-in for
   Mindi and sets of 1 MiB instead of 16, so that little data makes many: without the change,
   31 sets finished and 46 never did; with it, 101 sets (a BIOS machine) and 201 (UEFI)
-  finished, with big files, the ISO and the clean-up.  A whole system on the farm is still
-  to be run with it.
+  finished, with big files, the ISO and the clean-up.  The same day the whole `debian13-sv` was
+  backed up with it on the farm: 117 sets, one ISO of 1.7 GB, in 11 minutes.
+
+#### The restore of the backup by 3.3
+
+2026-12-27, on `czerny`: **pass**, in the first try.  That backup of `debian13-sv` was restored
+onto a blank disk by the steps that the page prints.  The system started from that disk alone,
+systemd `running`, and the judge is the one of every other cell.  No rule was added to it for
+this.  `bko-mondo` and `bko-holt` are those of c930b72aa.
+
+- **How**: `cell.sh debian13-sv kept OLD MADE`.  OLD is what `old.sh` left, with the ISO file
+  (its `ISO=N`); MADE is what `cell.sh debian13-sv made` left of the source.  The cell puts
+  the ISO file on a disk, takes the records of the source from OLD, and goes on as `restore`
+  does.  How the backup was made it reads in Mondo's log: `-3 -Y -s 4480m`.
+- **What is weaker than in another cell**: `old.sh` doesn't write down the state of the running
+  source (units, mounts, swap, changed packages).  So the restored system is held against the
+  state of MADE: the same disk, two and a half hours earlier, before Mondo and its packages were
+  on it.  `cell.sh` checks that both have the same file systems on the same partitions.  The
+  dump and the files are those of the source at the backup.  The source's disk is gone.
+- **Lost, as the page says** (`btrfs_lost`, `btrfs_default`): `@old` and `@byhand` aren't in the
+  backup, one file with two names in each.  The log of 3.3 lists both, but Mondo saves what it
+  finds in the directories, and nothing had mounted these two.  (In stage 3 `@byhand` was mounted
+  by hand, and came back.)  The snapshot, `.snapshots` and `srv/nested` come back as directories
+  with their files.  The default subvolume is the top level now, and was `@rootfs`.  `judge.py`
+  says of a lost subvolume that Mondo's log lists it, if it does; that excuses nothing.
+- **`btrfs.compression` came back** on all 4 paths, with the source's value: `srv/packed`,
+  `srv/packed/fewer`, and in the snapshot `srv/packed` and `srv/packed/numbers`.  Both files are
+  packed again.  `unpack` had nothing to say of it.
+- **The features of `/boot`'s ext4** were guessed right, `metadata_csum_seed` too.  In the cells
+  by 3.2.2 that one is off: it needs GRUB 2.12, and 3.2.2's `bootloader.ver` is empty (seen, in
+  `debian13-sv`'s of 2026-12-27).  3.3's says `grub-install (GRUB) 2.12-9+deb13u4`.
+- **Packed by btrfs**: 33,392 of 38,242 files again.  The other 4,850 btrfs tried after the
+  restore, and they got no smaller; 3 are packed that weren't.
+- **Else** it differs in what "Stage 2: what came out" names for afio, such as the fractions of
+  a second.  The restored system uses 1.65 GB.
+- **What it doesn't prove**: 3.3 with another system, with UEFI, with star or another packer,
+  or without the repair of its counters, without which it makes no backup of this size.  It is
+  one restore, and no row of `matrix.tsv` goes by it.
 
 What 3.3's media have that 3.2.2's haven't (source, `mindi` 1473 to 1530 and 2417 to 2455;
-all but `mbr.bin` seen in that small backup).  bko-mondo reads none of it today:
+all but `mbr.bin` seen in that small backup, and the first two in the one of `debian13-sv`).
+bko-mondo reads none of it today:
 
 - the log on the medium has the whole of `btrfs subvolume list -a /`, below "btrfs
   subvolumes layout is:": every subvolume with its number and its parent, those too that
@@ -1325,8 +1369,8 @@ all but `mbr.bin` seen in that small backup).  bko-mondo reads none of it today:
 Other differences: `-Y` makes `.xz`, not lzma, though the record is still `use-lzma`; with
 `-z` there is no list of ACLs, for the program is looked up by a wrong name, but the lists
 of attributes have the ACLs in them; `mountlist.txt` has one line for a btrfs that fstab
-mounts several times, where 3.2.2 has several that run on.  bko-mondo read the first two in
-the small backup.
+mounts several times, where 3.2.2 has several that run on; and `bootloader.ver` has GRUB's
+version.  bko-mondo read all of these in the backup of `debian13-sv`.
 
 ### Judging a guess
 

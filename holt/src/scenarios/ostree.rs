@@ -1,11 +1,12 @@
-//! ostree systems: Fedora Kinoite, Bazzite.
+//! ostree systems: Fedora Kinoite, Bazzite, Aurora; and Aurora on bootc's
+//! composefs backend, which dump refuses.
 
 use super::{LINUX, MIB, arr, put, run, s, u};
 use crate::json::Value;
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{btrfs, ext, fat};
-use crate::sys::FakeRunner;
+use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 const KINOITE_CSUM: &str = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
@@ -489,4 +490,388 @@ fn ostree_unmatched_fstab_warns() {
         ]
     );
     assert_eq!(super::refusals(&v), vec![(w[0].to_string(), None)]);
+}
+
+/// A deployment of a 45 system, as P1 read it (docs/design/bazzite45-aurora.md).
+struct Deployed {
+    csum: &'static str,
+    serial: u32,
+    bootcsum: &'static str,
+    /// Its number under its bootcsum in ostree/boot.N.
+    boot_serial: u32,
+    kernel: &'static str,
+    title: &'static str,
+    image: &'static str,
+    /// The end of its entry's options, after `rw`.
+    args: &'static str,
+}
+
+/// One of the three 45 systems P1 looked at: its deployments, the booted
+/// one (the default) first and its rollback after it.
+struct Sys45 {
+    os_release: &'static str,
+    /// boot.N and loader.N.
+    boot: u32,
+    deployed: [Deployed; 2],
+    version: &'static str,
+    digest: &'static str,
+    rpms: &'static str,
+}
+
+const KINOITE45_IMAGE: &str = "quay.io/fedora/fedora-kinoite:45";
+const KINOITE45_ROLLBACK: Deployed = Deployed {
+    csum: "5a7e28864ff467cf0e8532d06fe760e26b3ff0158cf5e42a13097c84e8b94e54",
+    serial: 0,
+    bootcsum: "8797b3a668daaefc2bebb0d6c750443f82c3af1a886b7b924829222fc61aded2",
+    boot_serial: 1,
+    kernel: "7.3.11-300.fc45.x86_64",
+    title: "Fedora Linux 45.20261226.0 (Kinoite)",
+    image: KINOITE45_IMAGE,
+    args: "",
+};
+const BAZZITE45_ROLLBACK: Deployed = Deployed {
+    csum: "8d26ee0d964a4e86221f305f707242e295e0a3f4b77b5a9a968cd4666d5f1c32",
+    serial: 0,
+    bootcsum: "b3b24de967573a263f58974ec062246b77c6334cbdb7e3b48c433d2c6d7edee7",
+    boot_serial: 1,
+    kernel: "7.3.9-ogc1.1.fc45.x86_64",
+    title: "Bazzite",
+    image: "ghcr.io/ublue-os/bazzite:stable",
+    args: " bko.rollback=1 quiet rhgb",
+};
+
+/// Kinoite 45 as make-fedora.sh installs it, two deployments of one commit.
+const KINOITE45: Sys45 = Sys45 {
+    os_release: crate::osrel::tests::KINOITE45,
+    boot: 1,
+    deployed: [
+        Deployed {
+            serial: 1,
+            boot_serial: 0,
+            args: " bko.rollback=1",
+            ..KINOITE45_ROLLBACK
+        },
+        KINOITE45_ROLLBACK,
+    ],
+    version: "45.20261226.0",
+    digest: "sha256:4ff625416bb9e5d4322f0c81c50cbae1cccd4abb9e6e3e8153c042773164f22a",
+    rpms: "grub2-efi-x64\t2.12-84.fc45\tx86_64\nshim-x64\t16.1-7\tx86_64\ngrub2-tools\t2.12-84.fc45\tx86_64\ndracut\t111-5.fc45\tx86_64\nbtrfs-progs\t7.1-1.fc45\tx86_64\nkernel-core\t7.3.11-300.fc45\tx86_64\nefibootmgr\t18-13.fc45\tx86_64\n",
+};
+
+/// Bazzite 45, switched to from Kinoite: it restarted itself with a kernel
+/// argument of its own, so both deployments are Bazzite's.
+const BAZZITE45: Sys45 = Sys45 {
+    os_release: crate::osrel::tests::BAZZITE45,
+    boot: 1,
+    deployed: [
+        Deployed {
+            serial: 1,
+            boot_serial: 0,
+            args: " bko.rollback=1 quiet rhgb bluetooth.disable_ertm=1",
+            ..BAZZITE45_ROLLBACK
+        },
+        BAZZITE45_ROLLBACK,
+    ],
+    version: "45.20261221",
+    digest: "sha256:f4657136464032661431b24559223ad54e7a1f5181ab5c8718eae0a55259f94c",
+    rpms: "grub2-efi-x64\t2.12-84.fc45\tx86_64\nshim-x64\t16.1-7\tx86_64\ngrub2-tools\t2.12-84.fc45\tx86_64\ndracut\t111-5.fc45\tx86_64\nbtrfs-progs\t7.1-1.fc45\tx86_64\nkernel-core\t7.3.9-ogc1.1.fc45\tx86_64\nefibootmgr\t18-13.fc45\tx86_64\n",
+};
+
+/// Aurora 45, switched to from Kinoite, which is its rollback: two images,
+/// so two kernels and two bootcsums, in boot.0.
+const AURORA45: Sys45 = Sys45 {
+    os_release: crate::osrel::tests::AURORA45,
+    boot: 0,
+    deployed: [
+        Deployed {
+            csum: "129e034e0e1e0dd00ce97b7efe12148484050222c877e89ad79f6970d8daa531",
+            serial: 0,
+            bootcsum: "ff150f8c3d22fb797e3525a1fae1491ea301946b18ba00ed2bfc4dbf1bf13a2c",
+            boot_serial: 0,
+            kernel: "7.3.9-300.fc45.x86_64",
+            title: "Aurora (Version: 45.20261222.1)",
+            image: "ghcr.io/ublue-os/aurora:stable",
+            args: " bko.rollback=1 quiet rhgb",
+        },
+        Deployed {
+            serial: 1,
+            boot_serial: 0,
+            args: " bko.rollback=1",
+            ..KINOITE45_ROLLBACK
+        },
+    ],
+    version: "45.20261222.1",
+    digest: "sha256:2efe6af6acf1821d2f7d77f5e369c34f31754bf9213aa6e7300e4807caa063a4",
+    rpms: "grub2-efi-x64\t2.12-84.fc45\tx86_64\nshim-x64\t16.1-7\tx86_64\ngrub2-tools\t2.12-84.fc45\tx86_64\ndracut\t111-5.fc45\tx86_64\nbtrfs-progs\t7.1-1.fc45\tx86_64\nkernel-core\t7.3.9-300.fc45\tx86_64\nefibootmgr\t18-13.fc45\tx86_64\n",
+};
+
+/// S on `kinoite_ostree`'s disk and ESP: P1 found the partitions, the
+/// subvolumes and the order of the mounts the same as on 44.  New on 45:
+/// `/boot` before ostree's path in the loader entries and in `BOOT_IMAGE`
+/// (`bootprefix=true` in the repository's config), and /boot mounted `ro`,
+/// by fstab.
+fn tree45(s: &Sys45) -> Tree {
+    let t = kinoite_ostree();
+    for p in [
+        "/boot/loader.1",
+        "/boot/ostree",
+        "/sysroot/ostree",
+        "/usr/lib/modules",
+    ] {
+        std::fs::remove_dir_all(t.p(p)).unwrap();
+    }
+    let read = |p: &str| std::fs::read_to_string(t.p(p)).unwrap();
+    let (boot, now) = (s.boot, &s.deployed[0]);
+    let deploy = "/sysroot/ostree/deploy/default/deploy";
+    let fstab = read("/etc/fstab").replace(" /boot ext4 defaults 1 2", " /boot ext4 ro 1 2");
+    let root_uuid = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+    let mountinfo = read("/proc/self/mountinfo")
+        .replace(
+            &format!("{KINOITE_CSUM}.1/etc"),
+            &format!("{}.{}/etc", now.csum, now.serial),
+        )
+        .replace(" /boot rw,relatime ", " /boot ro,relatime ");
+    for (i, d) in s.deployed.iter().enumerate() {
+        let (b, k) = (d.bootcsum, d.kernel);
+        let options = format!(
+            "ostree=/ostree/boot.{boot}/default/{b}/{} console=tty0 console=ttyS0,115200n8 root=UUID={root_uuid} vconsole.keymap=us rootflags=subvol=root rw{}",
+            d.boot_serial, d.args
+        );
+        if i == 0 {
+            t.file(
+                "/proc/cmdline",
+                format!("BOOT_IMAGE=(hd0,gpt2)/boot/ostree/default-{b}/vmlinuz-{k} {options}\n"),
+            );
+        }
+        let version = 2 - i;
+        t.file(
+            &format!("/boot/loader.{boot}/entries/ostree-{version}.conf"),
+            format!(
+                "title {} (ostree:{i})\nversion {version}\noptions {options}\nlinux /boot/ostree/default-{b}/vmlinuz-{k}\ninitrd /boot/ostree/default-{b}/initramfs-{k}.img\n",
+                d.title
+            ),
+        )
+        .file(&format!("/boot/ostree/default-{b}/vmlinuz-{k}"), vec![0u8; 19])
+        .file(&format!("/boot/ostree/default-{b}/initramfs-{k}.img"), vec![0u8; 24])
+        .file(&format!("/boot/ostree/default-{b}/.vmlinuz-{k}.hmac"), "x")
+        .file(&format!("{deploy}/{}.{}/etc/fstab", d.csum, d.serial), &fstab)
+        .file(
+            &format!("{deploy}/{}.{}.origin", d.csum, d.serial),
+            format!(
+                "[origin]\ncontainer-image-reference=ostree-unverified-registry:{}\n",
+                d.image
+            ),
+        )
+        .symlink(
+            &format!("/sysroot/ostree/boot.{boot}.1/default/{b}/{}", d.boot_serial),
+            &format!("../../../deploy/default/deploy/{}.{}", d.csum, d.serial),
+        );
+    }
+    t.symlink("/boot/loader", &format!("loader.{boot}"))
+        .symlink(&format!("/sysroot/ostree/boot.{boot}"), &format!("boot.{boot}.1"))
+        .dir("/sysroot/ostree/deploy/default/var/tmp")
+        .dir("/sysroot/ostree/deploy/default/backing")
+        .file("/sysroot/ostree/repo/config", "[core]\nrepo_version=1\nmode=bare\n\n[remote \"default\"]\nurl=quay.io/fedora/fedora-kinoite@sha256:a1727eca\ngpg-verify=false\n\n[sysroot]\nbootprefix=true\nreadonly=true\nbootloader=none\n")
+        .dir(&format!("/usr/lib/modules/{}/kernel", now.kernel))
+        .file("/usr/lib/os-release", s.os_release)
+        .file("/proc/self/mountinfo", mountinfo)
+        .file("/proc/sys/kernel/osrelease", format!("{}\n", now.kernel))
+        .file("/etc/fstab", &fstab);
+    t
+}
+
+fn runner45(s: &Sys45) -> FakeRunner {
+    kinoite_runner()
+        .with(
+            "rpm -qa --qf %{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n",
+            s.rpms,
+        )
+        .with(
+            "bootc status --json",
+            &format!(
+                r#"{{"apiVersion": "org.containers.bootc/v1", "kind": "BootcHost", "status": {{"staged": null, "booted": {{"image": {{"image": {{"image": "{}", "transport": "registry"}}, "version": "{}", "imageDigest": "{}"}}, "ostree": {{"stateroot": "default", "deploySerial": {}}}, "composefs": null}}}}}}"#,
+                s.deployed[0].image, s.version, s.digest, s.deployed[0].serial
+            ),
+        )
+}
+
+pub(super) fn kinoite45_dump() -> Value {
+    run(&tree45(&KINOITE45), true, runner45(&KINOITE45))
+}
+
+pub(super) fn bazzite45_dump() -> Value {
+    run(&tree45(&BAZZITE45), true, runner45(&BAZZITE45))
+}
+
+pub(super) fn aurora45_dump() -> Value {
+    run(&tree45(&AURORA45), true, runner45(&AURORA45))
+}
+
+/// Kinoite, Bazzite and Aurora 45, each under its own os-release: dumped
+/// without a warning, the loader entries in their new form, each leading to
+/// its deployment, and /boot `ro` in fstab.
+#[test]
+fn atomic_45_guests() {
+    for (s45, id, kernels) in [
+        (&KINOITE45, "fedora", 1),
+        (&BAZZITE45, "bazzite", 1),
+        (&AURORA45, "aurora", 2),
+    ] {
+        let t = tree45(s45);
+        // The whole of `bko-holt dump`, its refusals included.
+        let sys = Sys::new(t.root(), Box::new(runner45(s45)), true);
+        assert_eq!(crate::dump(&sys).err(), None, "{id}");
+
+        let v = run(&t, true, runner45(s45));
+        assert!(
+            arr(&v, &["warnings"]).is_empty(),
+            "{id}: {:?}",
+            v.get("warnings")
+        );
+        assert_eq!(super::refusals(&v), [], "{id}");
+        assert_eq!(s(&v, &["os", "id"]), id);
+        assert_eq!(s(&v, &["os", "version_id"]), "45");
+        let st = v.get("storage").unwrap();
+        assert_eq!(s(st, &["physical_root"]), "/sysroot");
+        let src: Vec<(&str, &str)> = arr(st, &["backup_sources"])
+            .iter()
+            .map(|x| (s(x, &["path"]), s(x, &["from"])))
+            .collect();
+        assert_eq!(
+            src,
+            [
+                ("/", "/sysroot"),
+                ("/boot", "/boot"),
+                ("/boot/efi", "/boot/efi"),
+                ("/home", "/var/home"),
+                ("/var", "/var")
+            ],
+            "{id}"
+        );
+        assert_eq!(s(st, &["fstab", "1", "file"]), "/boot");
+        assert_eq!(s(st, &["fstab", "1", "options"]), "ro");
+
+        let now = &s45.deployed[0];
+        let k = arr(&v, &["boot", "kernels", "installed"]);
+        assert_eq!(k.len(), kernels, "{id}");
+        let running: Vec<(&str, &str)> = k
+            .iter()
+            .filter(|k| k.get("running") == Some(&Value::Bool(true)))
+            .map(|k| (s(k, &["version"]), s(k, &["dir"])))
+            .collect();
+        let dir = format!("/boot/ostree/default-{}", now.bootcsum);
+        assert_eq!(running, [(now.kernel, dir.as_str())], "{id}");
+
+        let o = v.at(&["boot", "ostree"]).unwrap();
+        assert_eq!(o.get("booted"), Some(&Value::Bool(true)));
+        let path = |d: &Deployed| format!("/ostree/deploy/default/deploy/{}.{}", d.csum, d.serial);
+        assert_eq!(s(o, &["booted_deployment"]), path(now), "{id}");
+        assert_eq!(s(o, &["boot_loader"]), format!("loader.{}", s45.boot));
+        assert_eq!(s(o, &["repo", "mode"]), "bare");
+        assert_eq!(s(o, &["prepare_root", "composefs"]), "yes");
+        assert_eq!(s(o, &["image", "image"]), now.image);
+        assert_eq!(arr(o, &["deployments"]).len(), 2);
+        // ostree-1.conf is the rollback's, ostree-2.conf the default's.
+        let entries = arr(o, &["entries"]);
+        assert_eq!(entries.len(), 2);
+        for (e, d) in entries.iter().zip(s45.deployed.iter().rev()) {
+            assert_eq!(s(e, &["deployment"]), path(d), "{id}");
+            let at = format!("/boot/ostree/default-{}", d.bootcsum);
+            assert_eq!(s(e, &["linux"]), format!("{at}/vmlinuz-{}", d.kernel));
+            assert_eq!(
+                s(e, &["initrd"]),
+                format!("{at}/initramfs-{}.img", d.kernel)
+            );
+        }
+    }
+}
+
+/// Aurora 45 as `bootc install to-disk --composefs-backend` lays it out
+/// (P1): the ESP at /boot, no ostree repository, no fstab, and `/` a
+/// composefs by its digest.  Its os-release is Aurora's on ostree.
+fn composefs_backend_tree() -> Tree {
+    let t = kinoite_ostree();
+    for p in ["/boot", "/sysroot"] {
+        std::fs::remove_dir_all(t.p(p)).unwrap();
+    }
+    for p in ["/run/ostree-booted", "/etc/fstab"] {
+        std::fs::remove_file(t.p(p)).unwrap();
+    }
+    let d = "eb3dbd8fa996dc78f0a7125dcfa223e3000e63b4019f86cd64a0be18a1eef60ec518225d3a9c9b533145457ea8c35242377e3e9a61315725974959776e24fd29";
+    t.file("/usr/lib/os-release", crate::osrel::tests::AURORA45)
+        .file(
+            "/proc/self/mountinfo",
+            format!(
+                "52 1 0:41 / / ro,relatime shared:1 - overlay composefs:{d} ro,seclabel,lowerdir=/proc/self/fd/5::/proc/self/fd/6,redirect_dir=on,metacopy=on,verity=require
+48 52 0:37 / /sysroot ro,relatime shared:2 - btrfs /dev/vda3 rw,seclabel,discard=async,space_cache=v2,subvolid=5,subvol=/
+54 52 0:37 /state/deploy/{d}/etc /etc rw,relatime shared:3 - btrfs /dev/vda3 rw,seclabel,discard=async,space_cache=v2,subvolid=5,subvol=/
+56 52 0:37 /state/os/default/var /var rw,relatime shared:4 - btrfs /dev/vda3 rw,seclabel,discard=async,space_cache=v2,subvolid=5,subvol=/
+42 52 0:9 / /dev rw,nosuid shared:5 - devtmpfs devtmpfs rw,seclabel
+75 52 253:1 / /boot rw,nosuid,nodev,noexec,relatime shared:112 - vfat /dev/vda1 rw,fmask=0177,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,errors=remount-ro
+"
+            ),
+        )
+        .file("/proc/cmdline", format!("BOOT_IMAGE=(hd0,gpt3)/boot/bootc_composefs-{d}/vmlinuz root=UUID=b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf rw console=ttyS0,115200n8 systemd.wants=sshd.service composefs.digest=v1-sha512-12:{d} quiet rhgb\n"))
+        .file("/boot/EFI/fedora/shimx64.efi", vec![1u8; 300])
+        .file("/boot/EFI/fedora/grubx64.efi", vec![2u8; 400])
+        .symlink("/sysroot/ostree/bootc", "../composefs/bootc")
+        .dir(&format!("/sysroot/state/deploy/{d}/etc"))
+        .dir("/sysroot/state/os/default/var");
+    t
+}
+
+/// dump refuses bootc's composefs backend, whatever the system calls
+/// itself, before it looks whether that one is supported.
+#[test]
+fn composefs_backend_is_refused() {
+    use crate::osrel::tests::{AURORA45, BAZZITE45, KINOITE45};
+    let bluefin = AURORA45.replace("ID=aurora", "ID=bluefin");
+    for os in [
+        AURORA45,
+        BAZZITE45,
+        KINOITE45,
+        "ID=bazzite\nVERSION_ID=44\n",
+        "ID=debian\nVERSION_ID=\"13\"\n",
+        &bluefin,
+    ] {
+        let t = composefs_backend_tree();
+        t.file("/usr/lib/os-release", os);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let e = crate::dump(&sys).unwrap_err();
+        assert!(
+            e.contains("installed with bootc's own composefs backend and not with ostree (its / is mounted from a composefs image by digest)")
+                && e.contains("fs-verity, which a backup doesn't keep"),
+            "{os}: {e}"
+        );
+    }
+}
+
+/// The refusal takes none of the other systems laid out by ostree: 44's
+/// Kinoite and Bazzite, openKylin (its `/` a directory of the physical
+/// root, no composefs) and deepin (`ostree=auto`, `/` an ordinary mount).
+#[test]
+fn ostree_systems_are_not_the_composefs_backend() {
+    let bazzite44 = kinoite_ostree();
+    bazzite44.file(
+        "/usr/lib/os-release",
+        "NAME=\"Bazzite\"\nID=bazzite\nID_LIKE=\"fedora\"\nVERSION_ID=44\nVARIANT_ID=bazzite\n",
+    );
+    for (name, t) in [
+        ("kinoite 44", kinoite_ostree()),
+        ("bazzite 44", bazzite44),
+        ("openkylin", super::openkylin::openkylin_tree()),
+        ("deepin", super::deepin::deepin_tree(true)),
+        ("deepin, not encrypted", super::deepin::deepin_tree(false)),
+    ] {
+        let sys = Sys::new(t.root(), Box::new(kinoite_runner()), true);
+        let os = crate::osrel::read(&sys);
+        let mounts =
+            crate::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default());
+        assert!(!mounts.is_empty(), "{name}");
+        assert_eq!(
+            crate::ostree::composefs_backend(&sys, &mounts, os.as_ref()),
+            None,
+            "{name}"
+        );
+    }
 }

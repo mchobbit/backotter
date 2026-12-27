@@ -213,6 +213,12 @@ pub fn dump_with(
             os.as_ref().and_then(|o| o.get("ID")).unwrap_or("")
         ));
     }
+    // bootc's composefs backend (crate::ostree): refused by its own signs,
+    // whatever the ID, as its os-release is the same image's on ostree.
+    let mounted = mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default());
+    if let Some(e) = ostree::composefs_backend(sys, &mounted, os.as_ref()) {
+        return Err(e);
+    }
     osrel::check_supported(os.as_ref())?;
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
     let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks)?;

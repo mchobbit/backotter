@@ -2,7 +2,8 @@
 
 2026-12-26. Asked for by the user after a comparison with DistroWatch's top
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
-done ("What P1 found", at the end); P2 is next. It extends docs/design/bazzite.md, which holds
+done ("What P1 found", at the end). P2 is written but not tested or committed
+("What P2 did", after that). It extends docs/design/bazzite.md, which holds
 the design; only the differences are here. *Check* marks what no one has
 seen on a running 45 system yet.
 
@@ -361,3 +362,56 @@ BUILD_ID="34ca6d5"
 IMAGE_ID="aurora"
 IMAGE_VERSION="45.20261222.1"
 ```
+
+## What P2 did
+
+2026-12-26. **State: the code, tests and docs are written. No test has been run,
+and no restore: P3 does the restores.** What a restore writes should be the
+same as before, for every system that was supported already. One line of `load`
+was changed to keep it so: `load` takes a directory on the ESP that has the name
+of a supported system for that system's own, and may then write GRUB to another
+one. The new `aurora` row would have added `EFI/aurora` to those names. It is
+left out (`others_vendor_dir` in `load/commands.rs`), because Aurora's own
+loader is in `EFI/fedora`.
+
+- **Dump refuses bootc's composefs backend** (`composefs_backend` in
+  `holt/src/ostree.rs`, called in `dump_with` before the check of the ID, so
+  the ID doesn't matter). It exits with 3, as dump's other refusals do. Either
+  sign is enough:
+  - `/` is an overlay whose source starts with `composefs:` or `composefs=`,
+    with or without `transient:` before it. ostree's source is `composefs`
+    and nothing more. The review of P2 confirmed the `transient:` form in
+    bootc's source; no one has seen it on a running system.
+  - The kernel command line has a word that starts with `composefs=` or
+    `composefs.digest=`, and none of ostree's own signs is there:
+    `/run/ostree-booted`, the source `composefs`, an `ostree=` word. This
+    sign isn't used in a system opened by `bko-holt source open`: the command
+    line there is the rescue stick's.
+
+  The message says that the backend *can* require fs-verity. A `?` before the
+  digest on the command line allows files without it.
+- **The rows:** Bazzite 45 and Aurora 45. Fedora's atomic desktops are taken at
+  44 and 45 (`FEDORA_ATOMIC` in `osrel.rs`). 46, Bluefin and Aurora 44 stay
+  refused. The check takes any system with `ID=fedora` and an `OSTREE_VERSION`
+  at those releases, not only Silverblue and Kinoite (bazzite.md, decision 2).
+  Fedora CoreOS and IoT would pass it too. Only Kinoite has been looked at.
+- **Tests:** P1's three os-release texts; a scenario for each system with the
+  new boot entries and `ro` on /boot, dumped and planned; Aurora on the
+  composefs backend, refused under six os-release texts; Kinoite and Bazzite
+  44, openKylin and deepin, not refused; load's `check_script` with both forms
+  of the boot entries.
+- **bko-mondo** has its own table of holt's systems, and its tests compare the
+  two. It has the new rows now, as systems that Mondo can't back up.
+
+**Left for later pieces**
+
+- P3: any restore. What a Bazzite upgraded from 44 really has in its boot
+  entries is seen only in P5.
+- P4: `kinoite45` in `testvm/test2/classes.json`, the limits, estimates and
+  RAM sizes, SticTest1 and HoltTest1's family 1F, `holt/tests/corpus`, and
+  bko-mondo's `tests/matrix.tsv`, which has a row for each guest.
+- P7: `bs1-all.md`, `rows.json`, and "Out of scope" in bazzite.md.
+- Not planned: `bko-holt source open` (a backup of a system that is switched
+  off, from the rescue stick) looks for an `/etc/fstab` and an os-release at the
+  top of a file system. By its code it opens neither kind of image-based system
+  here; that was not tried.

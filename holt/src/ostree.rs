@@ -11,6 +11,7 @@
 
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
+use crate::osrel::OsRelease;
 use crate::sys::Sys;
 
 /// The physical root of a running ostree system when fstab and mountinfo
@@ -29,6 +30,63 @@ pub(crate) fn detect(sys: &Sys, mounts: &[Mount]) -> bool {
         || sys
             .read("/proc/cmdline")
             .is_some_and(|c| karg(&c).is_some())
+}
+
+/// Why a system installed with bootc's own composefs backend isn't dumped;
+/// None on every other one.  That backend is not ostree: there is no
+/// repository and no /run/ostree-booted, `/` is an overlay whose source
+/// carries the image's digest (`composefs:DIGEST`; ostree's is `composefs`,
+/// without one), and the kernel command line names it by
+/// `composefs.digest=` or `composefs=` in place of `ostree=`.  Its
+/// os-release is the same image's on ostree, so OS says only which system
+/// to name.  Unrefused, its dump would have no `/` in `backup_sources`, and
+/// `/` can be mounted with `verity=require` (it is unless the digest has a
+/// `?` before it), which a restored copy can't meet
+/// (docs/design/bazzite45-aurora.md, "bootc's composefs backend").
+/// In a source that `bko-holt source open` opened, /proc/cmdline is the
+/// host's, so only `/` counts there.
+pub(crate) fn composefs_backend(
+    sys: &Sys,
+    mounts: &[Mount],
+    os: Option<&OsRelease>,
+) -> Option<String> {
+    let mounted = mounts.iter().any(|m| {
+        // `transient:` where / takes writes until the next boot (from
+        // bootc's source; not seen on a running system).
+        let source = m.source.strip_prefix("transient:").unwrap_or(&m.source);
+        m.target == "/"
+            && m.fstype == "overlay"
+            && (source.starts_with("composefs:") || source.starts_with("composefs="))
+    });
+    let sign = if mounted {
+        "its / is mounted from a composefs image by digest"
+    } else if !sys.offline_source()
+        && !detect(sys, mounts)
+        && sys
+            .read("/proc/cmdline")
+            .is_some_and(|c| composefs_karg(&c))
+    {
+        "its kernel command line has composefs= or composefs.digest=, and no ostree="
+    } else {
+        return None;
+    };
+    let get = |k: &str| os.and_then(|o| o.get(k)).unwrap_or("");
+    let name = Some(get("PRETTY_NAME").trim())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("a system");
+    Some(format!(
+        "this is {name} (ID={}, VERSION_ID={}), installed with bootc's own composefs backend and not with ostree ({sign}), and bko-holt dump doesn't support that backend: it can require fs-verity on the system's files, which a backup doesn't keep, so the restored system may not start",
+        get("ID"),
+        get("VERSION_ID")
+    ))
+}
+
+/// Whether a kernel command line has a word that names the image of bootc's
+/// composefs backend.
+fn composefs_karg(cmdline: &str) -> bool {
+    crate::boot::shell_words(cmdline.trim())
+        .iter()
+        .any(|w| w.starts_with("composefs=") || w.starts_with("composefs.digest="))
 }
 
 /// The `ostree=` word of a kernel command line (/proc/cmdline's trailing
@@ -604,5 +662,117 @@ mod tests {
         );
         assert!(!has(&[("/usr/bin/dracut", "x")]).0);
         assert!(!has(&[]).0);
+    }
+
+    /// bootc's composefs backend is refused by either of its signs and
+    /// whatever the os-release; no ostree system is, nor an ordinary one.
+    /// The mounts and command lines are those P1 read on 2026-12-26
+    /// (docs/design/bazzite45-aurora.md), the digests cut short.
+    #[test]
+    fn composefs_backend_by_its_signs() {
+        const BACKEND: &str = "52 1 0:41 / / ro,relatime shared:1 - overlay composefs:eb3dbd8fa996 ro,seclabel,lowerdir=/proc/self/fd/5::/proc/self/fd/6,redirect_dir=on,metacopy=on,verity=require\n48 52 0:37 / /sysroot ro,relatime shared:2 - btrfs /dev/vda3 rw,seclabel,subvolid=5,subvol=/\n";
+        const BACKEND_ARGS: &str = "BOOT_IMAGE=(hd0,gpt3)/boot/bootc_composefs-eb3dbd8fa996/vmlinuz root=UUID=c29830c6 rw composefs.digest=v1-sha512-12:eb3dbd8fa996 quiet rhgb\n";
+        const OSTREE: &str = "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,seclabel,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on\n52 51 0:37 /root /sysroot ro,relatime shared:3 - btrfs /dev/vda3 rw,seclabel,subvolid=258,subvol=/root\n";
+        const OSTREE_ARGS: &str = "BOOT_IMAGE=(hd0,gpt2)/boot/ostree/default-ff150f8c/vmlinuz-7.3.9-300.fc45.x86_64 ostree=/ostree/boot.0/default/ff150f8c/0 root=UUID=d1d4fb06 rootflags=subvol=root rw quiet rhgb\n";
+        const EXT4: &str = "26 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n";
+        const EXT4_ARGS: &str = "BOOT_IMAGE=/boot/vmlinuz-6.12 root=UUID=x ro quiet\n";
+        let refused = |mounts: &str, args: &str, booted: bool, os: &str| {
+            let t = Tree::new("ostree-composefs-backend");
+            t.file("/proc/cmdline", args);
+            if booted {
+                t.file("/run/ostree-booted", "");
+            }
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            composefs_backend(
+                &s,
+                &crate::mounts::parse_mountinfo(mounts),
+                Some(&crate::osrel::parse(os)),
+            )
+        };
+        let aurora = crate::osrel::tests::AURORA45;
+        assert_eq!(
+            refused(BACKEND, BACKEND_ARGS, false, aurora).as_deref(),
+            Some(
+                "this is Aurora (Version: 45.20261222.1) (ID=aurora, VERSION_ID=45), installed with bootc's own composefs backend and not with ostree (its / is mounted from a composefs image by digest), and bko-holt dump doesn't support that backend: it can require fs-verity on the system's files, which a backup doesn't keep, so the restored system may not start"
+            )
+        );
+        // Whatever the ID, one that isn't supported or none at all too.
+        for os in [
+            "ID=bazzite\nVERSION_ID=44\n",
+            "ID=bluefin\nVERSION_ID=45\n",
+            "",
+        ] {
+            assert!(refused(BACKEND, BACKEND_ARGS, false, os).is_some(), "{os}");
+        }
+        // Each sign alone: `/` (its transient form as well), and the
+        // command line's two words.
+        assert!(refused(BACKEND, EXT4_ARGS, false, aurora).is_some());
+        let transient = BACKEND.replace("composefs:", "transient:composefs=");
+        assert!(
+            refused(&transient, EXT4_ARGS, false, aurora)
+                .is_some_and(|e| e.contains("(its / is mounted from a composefs image by digest)"))
+        );
+        for word in [
+            "composefs.digest=v1-sha512-12:eb3d",
+            "composefs=eb3d",
+            "composefs=?eb3d",
+        ] {
+            let e = refused(EXT4, &format!("root=UUID=x rw {word}\n"), false, aurora);
+            assert!(
+                e.as_deref().is_some_and(|e| e.contains(
+                    "(its kernel command line has composefs= or composefs.digest=, and no ostree=)"
+                )),
+                "{word}: {e:?}"
+            );
+        }
+        // In an opened source the command line is the host's: it says
+        // nothing, and `/` still does.
+        let t = Tree::new("ostree-composefs-backend-source");
+        t.file("/proc/cmdline", BACKEND_ARGS);
+        let off = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(Some(
+            crate::sys::SourceChroot {
+                altroot: "/mnt/bko-src".into(),
+                ..Default::default()
+            },
+        ));
+        let opened = |mounts: &str| {
+            let os = crate::osrel::parse(aurora);
+            composefs_backend(&off, &crate::mounts::parse_mountinfo(mounts), Some(&os))
+        };
+        assert_eq!(opened(EXT4), None);
+        assert!(opened(BACKEND).is_some());
+
+        // ostree, whichever of its own signs is there; a composefs word
+        // beside one of them says nothing.
+        for (mounts, args, booted) in [
+            (OSTREE, OSTREE_ARGS, true),
+            (OSTREE, OSTREE_ARGS, false),
+            (OSTREE, EXT4_ARGS, false),
+            (EXT4, OSTREE_ARGS, false),
+            (OSTREE, BACKEND_ARGS, false),
+            (EXT4, "root=UUID=x ostree=auto composefs=x\n", false),
+            (EXT4, BACKEND_ARGS, true),
+        ] {
+            assert_eq!(refused(mounts, args, booted, aurora), None, "{args}");
+        }
+        // Ordinary systems, one with an overlay for `/`; words that only
+        // look like the backend's; and a composefs mounted elsewhere.
+        let live = "26 1 0:27 / / rw,relatime - overlay overlayroot rw,lowerdir=/l,upperdir=/u\n";
+        let elsewhere = format!("{EXT4}{}", BACKEND.replace(" / / ro", " / /mnt/x ro"));
+        for (mounts, args) in [
+            (EXT4, EXT4_ARGS),
+            (live, EXT4_ARGS),
+            (elsewhere.as_str(), EXT4_ARGS),
+            (
+                EXT4,
+                "root=UUID=x ostree.prepare-root.composefs=0 x.composefs=1 composefs\n",
+            ),
+        ] {
+            assert_eq!(
+                refused(mounts, args, false, "ID=debian\nVERSION_ID=13\n"),
+                None,
+                "{args}"
+            );
+        }
     }
 }

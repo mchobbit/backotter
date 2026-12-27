@@ -190,7 +190,7 @@ fn fstab() -> String {
 /// swap, Roota and `_dde_data` on partitions of their own; `/` Roota,
 /// `/persistent` `_dde_data`, its overlays at `/usr`, `/etc` and `/opt`, the
 /// binds of both, `/run/ostree-booted` and `ostree=auto`.
-fn deepin_tree(enc: bool) -> Tree {
+pub(super) fn deepin_tree(enc: bool) -> Tree {
     use crate::efi::GLOBAL;
     let t = Tree::new("scn-deepin25");
     let mut img = vec![0u8; 100 * MIB];

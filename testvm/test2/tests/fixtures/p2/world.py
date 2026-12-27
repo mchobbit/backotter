@@ -71,8 +71,7 @@ REG_GUESTS_GUIX_LUKS = ["guix15-luks"]
 # guix15-lvm and guix15-zfs (2026-12-02, docs/design/guix.md "guix15-lvm and guix15-zfs"): the same.
 REG_GUESTS_GUIX_NEW = ["guix15-lvm", "guix15-zfs"]
 # qubes43 (2026-12-02, docs/design/qubes.md F3): GuestTest2's, a console probe; since 2026-12-27 (F8) a
-# HoltTest2 source too (family Obscure), UEFI, read off its disks (kind offline, in the UEFI rescuer), held
-# until its first run.
+# HoltTest2 source too (family Obscure), UEFI, read off its disks (kind offline, in the UEFI rescuer).
 REG_GUESTS_QUBES = ["qubes43"]
 # The guests registered on 2026-11-18 (the user's "add HoltTest2 and GuestTest2 to this loop"):
 # all eleven are GuestTest2's; guix15, guix15-bios, kali, leap16, truenas25 and uc24 are

@@ -45,7 +45,7 @@ openbsd8-crypt and truenas25-mirror: GuestTest2 guests, no HoltTest2 sources unt
 their dumps are in holt/tests/corpus (its README, "Adding a source").  qubes43
 is a GuestTest2 guest since 2026-12-02 (a console probe: `guest/probe-qubes.sh`, the
 check boot of qubes.md; `--try` and the update round never) and a HoltTest2 source since
-2026-12-27 (kind `offline`, on /bkoscratch), held until its first PASS there (holds.json).
+2026-12-27 (kind `offline`, on /bkoscratch; first PASS that day).
 uc24-fde is in neither yet: it needs a vm-run-options with its TPM and
 variables and ht1.sh's same-machine boot (ubuntu-core.md U6).
 

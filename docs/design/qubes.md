@@ -1100,14 +1100,19 @@ this tree.
 rows on Chopin. F6 done on Chopin ("What F6 found", above); its second run on
 Cinqcent isn't done. F7 done: `holt/tests/corpus/qubes43` from `qf7c`, its
 golden plan, and `ram-sizes.tsv` measured (D 39, M 12). F3 and F8: qubes43 is a
-HoltTest2 source (kind `offline`, family Obscure), in `holttest1all.batch`,
-held in `testvm/test2/holds.json` until its first HoltTest2 PASS. That run is
-F8's rest:
+HoltTest2 source (kind `offline`, family Obscure), in `holttest1all.batch`.
+It is in no image panel (ImgTest2). F8's first `t2 batch` with it hasn't run.
 
-    T2_UNHOLD=qubes43 testvm/test2/t2 HoltTest2 qubes43 --hosts chopin
-
-After its PASS, delete qubes43's line in holds.json. The hold covers its
-SticTest2 and GuestTest2 cells too. It is in no image panel (ImgTest2).
+**First HoltTest2 run: PASS (2026-12-27).** `t2h-20261227T1504-d969` on
+Chopin, base 236cd4d57, bko-holt code `0497ad5e53fa`, started with
+`T2_UNHOLD=qubes43`: `gate:holt` PASS (ledger row
+`chopin-20261227T154403Z-2f91a3b1`) and `holt:qubes43` PASS (row
+`chopin-20261227T162708Z-7f0465e7`), 42.9 guest-minutes, 58.60 GB written.
+`testvm/test2/holds.json` held qubes43 until then; its line is out, so
+HoltTest2, SticTest2 and GuestTest2 run it without `T2_UNHOLD`. The user
+approved the changed restore output for `main` the same day: what the source
+had in /boot and /etc/kernel without an SELinux label stays without one
+("What F6 found", above).
 
 F1-F4 and F9 need no long runs and can go now; F5-F8 are the test pass
 you said you'd run, in that order (F7 needs F6's dumps). BackShot1 stays

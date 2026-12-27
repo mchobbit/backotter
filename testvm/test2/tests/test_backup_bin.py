@@ -146,7 +146,7 @@ class BuildHolt(unittest.TestCase):
     def test_a_bad_crate(self):
         r = self.run_bh("linux", HOLT_CRATE="stick")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("HOLT_CRATE=stick: holt, rescue or backup", r.stderr)
+        self.assertIn("HOLT_CRATE=stick: holt, rescue, backup or mondo", r.stderr)
 
     def test_the_tree_holds_every_file_the_crate_includes(self):
         """bko-backup's include_str! outside backup/ and holt/ come from stick/config-partition/,
@@ -567,6 +567,14 @@ class RefreshHoltArm64(unittest.TestCase):
         self.built("bko-holt", "netbsd/bko-holt")
         self.note = os.path.join(self.src, "linux-arm64", "bko-holt.build")
         wr(self.note, build_note("linux-arm64/bko-holt\n", H40))
+        # bko-mondo's builds, which either Linux folder takes along.
+        self.mb = os.path.join(self.t, "mondo")
+        for p in ("linux", "linux-arm64"):
+            self.mondo(p)
+
+    def mondo(self, p, commit=H40):
+        wr(os.path.join(self.mb, p, "bko-mondo"), f"{p}/bko-mondo\n", 0o755)
+        wr(os.path.join(self.mb, p, "bko-mondo.build"), build_note(f"{p}/bko-mondo\n", commit))
 
     def built(self, *rels):
         self.builds += rels
@@ -577,17 +585,21 @@ class RefreshHoltArm64(unittest.TestCase):
 
     def run_it(self, *plats):
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-holt.sh"), H40, self.CODE] + list(plats),
-                              env=dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr), capture_output=True, text=True)
+                              env=dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, MONDO_BUILD=self.mb),
+                              capture_output=True, text=True)
 
     def test_named(self):
         r = self.run_it("linux", "linux-arm64")
         self.assertEqual(r.returncode, 0, r.stderr)
         d = os.path.join(self.w, "holt-bin")
         self.assertEqual(rd(os.path.join(d, "SHA256SUMS")),
-                         f"{sha('bko-holt' + chr(10))}  linux/bko-holt\n{sha('linux-arm64/bko-holt' + chr(10))}  linux-arm64/bko-holt\n")
+                         "".join(f"{sha((n if (p, n) == ('linux', 'bko-holt') else f'{p}/{n}') + chr(10))}  {p}/{n}\n"
+                                 for p in ("linux", "linux-arm64") for n in ("bko-holt", "bko-mondo")))
         self.assertEqual(rd(os.path.join(d, "linux-arm64", "SHA256SUMS")),
-                         f"{sha(H40 + chr(10))}  ./COMMIT\n{sha('linux-arm64/bko-holt' + chr(10))}  ./bko-holt\n")
-        self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-holt"])
+                         f"{sha(H40 + chr(10))}  ./COMMIT\n{sha('linux-arm64/bko-holt' + chr(10))}  ./bko-holt\n"
+                         f"{sha('linux-arm64/bko-mondo' + chr(10))}  ./bko-mondo\n"
+                         f"{sha(build_note('linux-arm64/bko-mondo' + chr(10), H40))}  ./bko-mondo.build\n")
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-holt", "bko-mondo", "bko-mondo.build"])
         # A later refresh of the others keeps its line.
         self.assertEqual(self.run_it("netbsd").returncode, 0)
         self.assertIn("  linux-arm64/bko-holt\n", rd(os.path.join(d, "SHA256SUMS")))

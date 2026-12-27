@@ -40,6 +40,14 @@
 # PLATFORM/bko-rescue is promoted nowhere: an unsealed set would pass the
 # sha256 checks and be refused by the next image round.
 #
+# holt-bin's linux/ and linux-arm64/ hold bko-mondo beside bko-holt, of the
+# same commit (stick/img-refresh-holt.sh; the Linux image carries both).  A
+# source whose bko-mondo has no line in SHA256SUMS, or whose bko-mondo.build
+# isn't of it and of that folder's COMMIT, is promoted nowhere.  One from
+# before bko-mondo has none: it goes, that is said, and a target's bko-mondo in
+# that folder is removed (--delete or not), so that none is left beside another
+# commit's bko-holt; no Linux image can be built from it.
+#
 # backup-bin is bko-backup's bundle (stick/img-refresh-backup.sh writes it,
 # linux-amd64/ and linux-arm64/, each bko-backup, bko-holt and rustic-bko,
 # and one SHA256SUMS at its top; docs/design/bko-backup.md, BB13).  No image
@@ -209,6 +217,23 @@ sealed() {  # SET: 4 when it has no PLATFORM/bko-rescue; else 0 when its SHA256S
     done
     return $bad
 }
+paired() {  # SET: 4 when a linux*/bko-holt of it has no bko-mondo; 1 when a bko-mondo isn't sealed with its COMMIT
+    local p f c s bad=0 none=0
+    for p in linux linux-arm64; do
+        f=$1/$p/bko-mondo
+        if [ ! -f "$f" ]; then [ ! -f "$1/$p/bko-holt" ] || none=4; continue; fi
+        s=$(sha256sum "$f" | cut -d' ' -f1)
+        c=$(head -n 1 "$1/$p/COMMIT" 2>/dev/null)
+        [ "$(awk '$1 == "sha256" { print $2; exit }' "$f.build" 2>/dev/null)" = "$s" ] ||
+            { echo "$f.build is missing, or isn't of this bko-mondo (rerun stick/img-refresh-holt.sh)" >&2; bad=1; }
+        [ -n "$c" ] && [ "$(awk '$1 == "commit" { print $2; exit }' "$f.build" 2>/dev/null)" = "$c" ] ||
+            { echo "$f isn't of $1/$p/COMMIT's commit, ${c:-none} (rerun stick/img-refresh-holt.sh)" >&2; bad=1; }
+        awk -v s="$s" -v n="$p/bko-mondo" '$1 == s && $2 == n { ok = 1 } END { exit !ok }' "$1/SHA256SUMS" 2>/dev/null ||
+            { echo "$f has no line in $1/SHA256SUMS (rerun stick/img-refresh-holt.sh)" >&2; bad=1; }
+    done
+    [ $bad = 0 ] || return 1
+    return $none
+}
 install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image builds' locks
     local set_=$1 stage=$2 n=4 p
     case $stage in .promote-*) ;; *) echo "bad stage $stage" >&2; return 2 ;; esac
@@ -222,6 +247,12 @@ install_set() {  # SET STAGE DELETE: STAGE's files into SET, under the image bui
             n=$((n + 1))
         done
     fi
+    if [ "$set_" = holt-bin ]; then   # (no other commit's bko-mondo beside the new bko-holt)
+        for p in linux linux-arm64; do
+            [ -f "$stage/$p/bko-holt" ] && [ ! -f "$stage/$p/bko-mondo" ] || continue
+            rm -f "$set_/$p/bko-mondo" "$set_/$p/bko-mondo.build" || return 1
+        done
+    fi
     mkdir -p "$set_/" &&
         rsync -rlp --checksum --delay-updates $([ "$3" = yes ] && echo --delete-after) "$stage/" "$set_/" &&
         rm -rf "$stage"
@@ -230,6 +261,7 @@ case $op in
     sums) sums "$1" ;;
     selfcheck) selfcheck "$1" ;;
     sealed) sealed "$1" ;;
+    paired) paired "$1" ;;
     bundled) backup_set_check "$1" holt-bin bko-bin ;;   # (stick/backup-set.sh, sent before this)
     verify) verify "$1" ;;
     stage) case $1 in .promote-*) rm -rf "$1" && mkdir -p "$1" ;; *) exit 2 ;; esac ;;
@@ -284,6 +316,16 @@ for set in $sets; do
                fi
                continue ;;
             *) log "$set: FAILED: $from:$W/$set isn't sealed (its SHA256SUMS is missing or lacks a bko-rescue; exit $rc): promoted nowhere"
+               failed+=" $set@$from"
+               continue ;;
+        esac
+    fi
+    if [[ $set == holt-bin ]]; then
+        remote "$src" paired "$set"
+        case $? in
+            0) ;;
+            4) log "$set: note: a linux folder of $from:$W/$set has no bko-mondo, so no Linux image can be built from it (stick/img-refresh-holt.sh puts one there); a target's is removed" ;;
+            *) log "$set: FAILED: $from:$W/$set's bko-mondo doesn't go with its bko-holt (above): promoted nowhere"
                failed+=" $set@$from"
                continue ;;
         esac

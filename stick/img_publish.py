@@ -16,7 +16,8 @@ by itself after farm rebuilds.
    provenance naming both images (img_round.py current_images and proven).  And its os_epoch
    within the cadence (D3: 14 days), so that a published image is never older in OS updates
    than the cadence allows; and its provenance must record a bko-rescue with its commit (every
-   image carries one, as bko-holt, since 2026-12-14; an older image is not published).  And
+   image carries one, as bko-holt, since 2026-12-14; an older image is not published), and
+   Linux's a bko-mondo of bko-holt's commit too.  And
    its provenance's `pair` must say that the release image and the tested copy are one build
    (C2: img-one.sh's check, img_pair.py), since only the copy is ever booted.  A provenance
    with no such key, of an image built before that check (PAIR_SINCE), is published, and a note
@@ -101,6 +102,12 @@ def publishable(gathered, plat, rows, today, table=None):
             out[h] = (None, "no bko-rescue in it (its provenance records "
                             + ("no rescue_commit" if pb.get("bko-rescue") else "none")
                             + "): every image carries bko-rescue: rebuild it")
+            continue
+        if plat == "linux" and (not pb.get("bko-mondo") or not pb.get("mondo_commit")
+                                or pb["mondo_commit"] != pb.get("holt_commit")):
+            out[h] = (None, "no bko-mondo of bko-holt's commit in it (its provenance records "
+                            + (f"commit {str(pb.get('mondo_commit'))[:7]}, bko-holt's {str(pb.get('holt_commit'))[:7]}"
+                               if pb.get("bko-mondo") else "none") + "): the Linux image carries both: rebuild it")
             continue
         age = R.epoch_age(pv, today)
         epoch = (pv.get("base") or {}).get("os_epoch")

@@ -25,6 +25,13 @@
 # platform whose holt-bin wasn't brought along still gets its done.exit (its
 # pin then writes bins-stale, and says what it wanted), but counts as failed.
 #
+# For linux, bko-mondo and its bko-mondo.build go with bko-holt, landed while
+# COMMIT is gone: the one the image was built with (provenance.json's
+# bins["bko-mondo"]), from this host's holt-bin/linux, refused when that is
+# another or isn't of bko-holt.commit.  An image from before bko-mondo has
+# none: DEST's is then removed, and that is said, so that none is left beside
+# another commit's bko-holt.
+#
 # bko-rescue goes along the same way (docs/design/rescue-tui.md, RT9): the
 # image's (bko-bin.sha256's ./bko-rescue line, bko-rescue.commit) goes to
 # DEST's rescue-bin/P with its COMMIT, from this host's rescue-bin/P, checked
@@ -91,31 +98,48 @@ reach() {
     fi
     reached=1
 }
-# land NAME SET ALL P WANT COMMIT TMP: on DEST, SET/P/TMP (copied there by
-# rsync) checked to be WANT and renamed SET/P/NAME, P's COMMIT gone in between,
-# then SET/SHA256SUMS written anew over ALL's (comma-separated) PLATFORM/NAME, under DEST's
-# images/.lock-P and SET's flock.  Its output says why not.
+# land NAME SET ALL P WANT COMMIT TMP [MWANT MTMP]: on DEST, SET/P/TMP (copied
+# there by rsync) checked to be WANT and renamed SET/P/NAME, P's COMMIT gone in
+# between, then SET/SHA256SUMS written anew over ALL's (comma-separated) PLATFORM/NAME
+# (of holt-bin, each platform's bko-holt and bko-mondo, as img-refresh-holt.sh
+# writes it), under DEST's images/.lock-P and SET's flock.  With NAME bko-holt,
+# SET/P/MTMP and MTMP.build become bko-mondo and bko-mondo.build the same way;
+# without them, the ones there go.  Its output says why not.
 land() {
     # (Arguments are words: the paths have no spaces, as DI's never had.)
-    ssh -o BatchMode=yes "$D" bash -s -- "$2" "$DI" "$4" "$5" "$6" "$7" "$1" "$3" <<'EOF' 2>&1
+    ssh -o BatchMode=yes "$D" bash -s -- "$2" "$DI" "$4" "$5" "$6" "$7" "$1" "$3" "${8:-none}" "${9:-none}" <<'EOF' 2>&1
 set -u
-H=$1 I=$2 p=$3 want=$4 c=$5 t=$6 n=$7 ALL=${8//,/ } d=$1/$3
-bye() { rm -f "$d/$t" "$d/.COMMIT.xcopy.$$"; echo "$*"; exit 1; }
+H=$1 I=$2 p=$3 want=$4 c=$5 t=$6 n=$7 ALL=${8//,/ } mw=${9} mt=${10} d=$1/$3
+names=$n; [[ $n != bko-holt ]] || names="bko-holt bko-mondo"
+bye() { rm -f "$d/$t" "$d/$mt" "$d/$mt.build" "$d/.COMMIT.xcopy.$$"; echo "$*"; exit 1; }
 exec 8>>"$I/.lock-$p" && flock -n 8 || bye "a build of $p holds $I/.lock-$p there"
 exec 7<"$H" && flock -w 300 7 || bye "another refresh holds $H there"
 got=$(sha256sum "$d/$t" | cut -d' ' -f1)
 [[ $got == "$want" ]] || bye "its copy there is '${got:0:12}', not ${want:0:12}"
+if [[ $mt != none ]]; then
+    got=$(sha256sum "$d/$mt" | cut -d' ' -f1)
+    [[ $got == "$mw" && -f $d/$mt.build ]] || bye "its copy of bko-mondo there is '${got:0:12}', not ${mw:0:12}, or has no .build"
+    chmod 755 "$d/$mt" || bye "can't make way in $H"
+fi
 chmod 755 "$d/$t" && rm -f "$H/SHA256SUMS" || bye "can't make way in $H"
+# bko-holt's companion, while COMMIT is gone: the image's, or none.
+mondo() {
+    [[ $n == bko-holt ]] || return 0
+    if [[ $mt == none ]]; then rm -f "$d/bko-mondo" "$d/bko-mondo.build"
+    else mv -f "$d/$mt" "$d/bko-mondo" && mv -f "$d/$mt.build" "$d/bko-mondo.build"; fi
+}
 ex=0
-if echo "$c" >"$d/.COMMIT.xcopy.$$" && rm -f "$d/COMMIT" &&
+if echo "$c" >"$d/.COMMIT.xcopy.$$" && rm -f "$d/COMMIT" && mondo &&
    mv -f "$d/$t" "$d/$n" && mv -f "$d/.COMMIT.xcopy.$$" "$d/COMMIT"; then
     :
 else
-    rm -f "$d/$t" "$d/.COMMIT.xcopy.$$"; echo "$d not replaced"; ex=1
+    rm -f "$d/$t" "$d/$mt" "$d/$mt.build" "$d/.COMMIT.xcopy.$$"; echo "$d not replaced"; ex=1
 fi
 s=$H/.SHA256SUMS.tmp.$$
 if (cd "$H" && for q in $(printf '%s\n' $ALL | LC_ALL=C sort); do
-        [[ ! -f $q/$n ]] || sha256sum "$q/$n" || exit 1
+        for x in $names; do
+            [[ ! -f $q/$x ]] || sha256sum "$q/$x" || exit 1
+        done
     done) >"$s" && (cd "$H" && sha256sum -c --quiet --strict "${s##*/}") && mv -f "$s" "$H/SHA256SUMS"; then
     :
 else
@@ -127,7 +151,7 @@ EOF
 # DEST's holt-bin/P: the bko-holt and COMMIT the image P was built with.  0 and
 # what it is now, or 1 and why not.
 holt_along() {
-    local p=$1 want c got tmp
+    local p=$1 want c got tmp mw="" mt="" m=$H/$1/bko-mondo with=""
     want=$(awk '$2 == "./bko-holt" { print $1 }' "$I/$p/bko-bin.sha256" 2>/dev/null)
     c=$(head -n 1 "$I/$p/bko-holt.commit" 2>/dev/null)
     [[ $want =~ ^[0-9a-f]{64}$ ]] || { echo "no ./bko-holt line in $I/$p/bko-bin.sha256"; return 1; }
@@ -135,11 +159,29 @@ holt_along() {
     got=$(sha256sum "$H/$p/bko-holt" 2>/dev/null | cut -d' ' -f1)
     [[ $got == "$want" ]] ||
         { echo "this host's $H/$p/bko-holt is '${got:0:12}', the image was built with ${want:0:12} (commit ${c:0:7}): rebuild the image, or bring DEST's holt-bin/$p to that build (stick/img-refresh-holt.sh $c CODE $p there)"; return 1; }
+    if [[ $p == linux ]]; then
+        mw=$(python3 -I -c 'import json, sys
+print((json.load(open(sys.argv[1])).get("bins") or {}).get("bko-mondo") or "")' "$I/$p/provenance.json" 2>/dev/null)
+        with=", with no bko-mondo (the image has none)"
+    fi
+    if [[ -n $mw ]]; then
+        got=$(sha256sum "$m" 2>/dev/null | cut -d' ' -f1)
+        [[ $got == "$mw" && $(awk '$1 == "sha256" { print $2 }' "$m.build" 2>/dev/null) == "$mw" &&
+           $(awk '$1 == "commit" { print $2 }' "$m.build" 2>/dev/null) == "$c" ]] ||
+            { echo "this host's $m is '${got:0:12}', the image was built with ${mw:0:12}, or its bko-mondo.build isn't of commit ${c:0:7}: rebuild the image, or bring DEST's holt-bin/$p to that build (stick/img-refresh-holt.sh $c CODE $p there)"; return 1; }
+        mt=.bko-mondo.xcopy.$st.$$
+    fi
     tmp=.bko-holt.xcopy.$st.$$
     rsync -a --rsync-path="mkdir -p $DH/$p && flock -n $DI/.lock-$p rsync" "$H/$p/bko-holt" "$D:$DH/$p/$tmp" ||
         { echo "the rsync of $H/$p/bko-holt failed"; return 1; }
-    land bko-holt "$DH" linux,linux-arm64,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" || return 1
-    echo "DEST's holt-bin/$p is bko-holt ${want:0:12}, commit ${c:0:7}"
+    if [[ -n $mt ]]; then
+        rsync -a --rsync-path="flock -n $DI/.lock-$p rsync" "$m" "$D:$DH/$p/$mt" &&
+            rsync -a --rsync-path="flock -n $DI/.lock-$p rsync" "$m.build" "$D:$DH/$p/$mt.build" ||
+            { echo "the rsync of $m failed"; ssh_d "rm -f $DH/$p/$tmp $DH/$p/$mt $DH/$p/$mt.build"; return 1; }
+        with=", with bko-mondo ${mw:0:12}"
+    fi
+    land bko-holt "$DH" linux,linux-arm64,freebsd,netbsd,openbsd,dragonfly,illumos,haiku "$p" "$want" "$c" "$tmp" ${mt:+"$mw" "$mt"} || return 1
+    echo "DEST's holt-bin/$p is bko-holt ${want:0:12}, commit ${c:0:7}$with"
 }
 # DEST's rescue-bin/P: the bko-rescue and COMMIT the image P was built with.
 # 0 and what it is now, or 1 and why not (an image from before every image

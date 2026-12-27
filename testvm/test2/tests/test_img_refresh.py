@@ -257,13 +257,20 @@ def line(tree, path, h="aa", size=1, typ="f"):
 class RefreshCheck(RepoCase):
     """C2 and C3 over fixture listings, layouts given."""
 
-    BINS = {"restic-bko": "11" * 32, "rustic-bko": "22" * 32, "bko-holt": "33" * 32, "bko-rescue": "44" * 32}
+    BINS = {"restic-bko": "11" * 32, "rustic-bko": "22" * 32, "bko-holt": "33" * 32, "bko-rescue": "44" * 32,
+            "bko-mondo": hashlib.sha256(b"mondo linux\n").hexdigest()}
 
     def setUp(self):
         super().setUp()
         self.t = os.path.realpath(__import__("tempfile").mkdtemp(prefix="t2-i3c-"))
         self.addCleanup(__import__("shutil").rmtree, self.t, True)
         self.p, self.c = os.path.join(self.t, "p"), os.path.join(self.t, "c")
+        # (bko-mondo's sum is the set's own: img-one.sh puts none in bko-bin.sha256.)
+        T.mondo_files(os.path.join(self.t, "holt-bin", "linux"))
+        old = {k: os.environ.get(k) for k in ("BKO_WORK", "BKO_HOLT_BIN", "BKO_DIGEST_CACHE")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.update({k: v}) for k, v in old.items()])
+        os.environ.update(BKO_WORK=self.t, BKO_HOLT_BIN=os.path.join(self.t, "holt-bin"),
+                          BKO_DIGEST_CACHE=os.path.join(self.t, "cache.json"))
         # (the parent has no bko-rescue: an image from before every image carried one, which a
         # refresh may still take, adding it)
         old = {"restic-bko": "aa" * 32, "rustic-bko": "bb" * 32, "bko-holt": "cc" * 32}
@@ -275,7 +282,7 @@ class RefreshCheck(RepoCase):
                 lines += [line("layer", "/usr/local/bin/" + n, h) for n, h in bins.items()]
                 wr(os.path.join(d, sub, "os-tree.txt"), "\n".join(sorted(lines)) + "\n")
                 wr(os.path.join(d, sub, "x.img"), "img\n")
-            wr(os.path.join(d, "bko-bin.sha256"), "".join(f"{h}  ./{n}\n" for n, h in bins.items()))
+            wr(os.path.join(d, "bko-bin.sha256"), "".join(f"{h}  ./{n}\n" for n, h in bins.items() if n != "bko-mondo"))
         wr(os.path.join(self.p, "provenance.json"), json.dumps({"release": {"file": "x.img"},
                                                                 "test": {"file": "test/x.img"}}))
         self.layouts = {}
@@ -317,6 +324,16 @@ class RefreshCheck(RepoCase):
     def test_a_binary_not_the_recorded_one_is_refused(self):
         self.edit("", lambda ls: [x.replace("33" * 32, "34" * 32) for x in ls])
         with self.assertRaisesRegex(II.Refused, r"C1: the release image's layer:/usr/local/bin/bko-holt"):
+            self.check()
+
+    def test_a_bko_mondo_not_the_sets_is_refused(self):
+        self.edit("test", lambda ls: [x.replace(self.BINS["bko-mondo"], "55" * 32) for x in ls])
+        with self.assertRaisesRegex(II.Refused, r"C1: the test image's layer:/usr/local/bin/bko-mondo is not the bko-mondo of holt-bin"):
+            self.check()
+
+    def test_a_refresh_without_bko_mondo_is_refused(self):
+        self.edit("test", lambda ls: [x for x in ls if "/bko-mondo\t" not in x])
+        with self.assertRaisesRegex(II.Refused, r"C1: the test image has no layer:/usr/local/bin/bko-mondo"):
             self.check()
 
     def test_a_refresh_without_bko_rescue_is_refused(self):
@@ -364,7 +381,7 @@ else
     date +%s%N >"$OUT/t/var/log/dpkg.log"; echo "== Packages added" >"$OUT/report.txt"
 fi
 mkdir -p "$OUT/t/usr/local/bin"
-cp "$BKO_BIN/linux/restic-bko" "$BKO_BIN/linux/rustic-bko" "$BKO_HOLT_BIN/linux/bko-holt" "$BKO_RESCUE_BIN/linux/bko-rescue" "$OUT/t/usr/local/bin/"
+cp "$BKO_BIN/linux/restic-bko" "$BKO_BIN/linux/rustic-bko" "$BKO_HOLT_BIN/linux/bko-holt" "$BKO_RESCUE_BIN/linux/bko-rescue" "$BKO_HOLT_BIN/linux/bko-mondo" "$OUT/t/usr/local/bin/"
 [ -z "$EXTRA" ] || echo extra >"$OUT/t/etc/extra"
 echo "== Archivers, bko-holt and bko-rescue" >>"$OUT/report.txt"
 tar -cf "$OUT/$L.squashfs" -C "$OUT/t" . ; rm -rf "$OUT/t"

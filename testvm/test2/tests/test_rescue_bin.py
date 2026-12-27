@@ -595,6 +595,8 @@ class Scripts(unittest.TestCase):
                 self.assertIn(f"no {t}/rb/{bin_os}/bko-rescue: every image carries bko-rescue", r.stderr)
                 self.assertIn(f"img-refresh-rescue.sh COMMIT {bin_os}", r.stderr)
                 wr(os.path.join(t, "rb", bin_os, "bko-rescue"), "x\n", 0o755)
+                wr(os.path.join(t, "hb", bin_os, "COMMIT"), H40 + "\n")
+                TI.mondo_files(os.path.join(t, "hb", bin_os), H40)
                 r = subprocess.run([BASH, "-c", script], capture_output=True, text=True)
                 self.assertEqual((r.returncode, r.stdout), (0, "checked\n"), r.stderr)
 

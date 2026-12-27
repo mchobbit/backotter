@@ -38,24 +38,24 @@ If you do only three things, do [entry 1](#1-the-systems-that-restore-their-own-
 
 ## Probable bugs found on the way
 
-This was not a bug hunt. These turned up while reading for clarity, and only the first is fixed so far. It was proven by a test in a scratch copy. The others were found by reading the code, not by running it: a second reviewer followed each one, and I followed most of them again.
+This was not a bug hunt. These turned up while reading for clarity. Checked again on 2026-12-27: numbers 1 to 4 and 14 are fixed, 8 is partly fixed, and the other eleven are [still there](#what-is-still-there-on-2026-12-27). The first was proven by a test in a scratch copy. The others were found by reading the code, not by running it: a second reviewer followed each one, and I followed most of them again.
 
 | | What happens | Good to know | Entry |
 |---|---|---|---|
 | 1 | ZimaOS: the plan tells the user to give `--leave-out-disk`, and load then refuses the option. | **fixed** in `main` since 2026-12-24 (6b051fa50, merged by 05c47a0bd) | [1](#1-the-systems-that-restore-their-own-way-are-listed-by-hand-in-at-least-12-places) |
-| 2 | On systems other than Linux, a failed `mount` counts as "nothing mounted", so load no longer refuses a disk in use, even with `--erase`. |  | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
-| 3 | A disk that opens but gives I/O errors is dumped as blank. Nothing is said. |  | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
-| 4 | A failed `rpm -qa` gives a dump with no packages and no initramfs generator. A failed `snap changes` skips the check for a refresh in progress. |  | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
+| 2 | On systems other than Linux, a failed `mount` counts as "nothing mounted", so load no longer refuses a disk in use, even with `--erase`. | **fixed** in `main` since 2026-12-24 (56bbdde3a, merged by cd77f420f): with no answer, every disk is refused, also with `--erase` | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
+| 3 | A disk that opens but gives I/O errors is dumped as blank. Nothing is said. | **fixed** in `main` since 2026-12-24 (de46f9d2a, merged by cd77f420f): the dump names the disk and says that something may be missing | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
+| 4 | A failed `rpm -qa` gives a dump with no packages and no initramfs generator. A failed `snap changes` skips the check for a refresh in progress. | **fixed** in `main` since 2026-12-24 (6cfda24d8, merged by cd77f420f) for `rpm`, and since 2026-12-25 (b06992b43, merged by 87ea23670) for `snap changes`: both are said, and the generator is found by its program | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
 | 5 | A dump made without root on a system whose crypttab is readable only by root records it as missing. Nothing is said. |  | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
 | 6 | After `--reformat`, a `/boot/loader/entries` that can't be read leaves boot entries with the old filesystem type. Nothing is said. |  | [2](#2-a-command-or-read-that-fails-comes-back-as-there-is-none) |
 | 7 | Without `--json`, a stage's "unfinished" mark that can't be written goes unnoticed, and a later `--through` can take a stage that stopped half way for done. |  | [6](#6-run_core-repeats-one-failure-block-16-times-and-15-of-its-exits-drop-earlier-warnings) |
-| 8 | When a stage fails at one of 15 places, warnings from earlier steps never reach the terminal. |  | [6](#6-run_core-repeats-one-failure-block-16-times-and-15-of-its-exits-drop-earlier-warnings) |
+| 8 | When a stage fails at one of 15 places, warnings from earlier steps never reach the terminal. | **partly fixed**: one of the 15 places (470effae0); two new ones do the same | [6](#6-run_core-repeats-one-failure-block-16-times-and-15-of-its-exits-drop-earlier-warnings) |
 | 9 | illumos: an ACL the backup may not read is recorded as "no ACL". A restore then loses its deny entries. |  | [12](#12-on-illumos-an-acl-that-may-not-be-read-is-recorded-as-no-acl) |
 | 10 | illumos: with several failed attributes, only the first is reported, and `--strict-exit` can exit 0. |  | [15](#15-on-illumos-the-second-and-third-error-of-a-files-attributes-are-thrown-away) |
 | 11 | bko-backup setup: if putting the old files back fails, the old password file is deleted and the message says it is back. | needs two failures in a row | [13](#13-a-failed-rollback-deletes-the-old-password-file-and-says-it-is-back) |
 | 12 | With a full `/var/log`, `bko-backup status` calls a good run "stopped before its end". |  | [14](#14-when-the-runs-result-cant-be-written-nobody-is-told-and-status-calls-the-run-stopped) |
 | 13 | A recovery key that is added but not recorded: the next setup says that only the password opens the repository. | rare | [39](#39-two-of-setups-mistakes-get-the-wrong-answer) |
-| 14 | Enter at "The same again:" or at an existing repository's password ends the setup. | may be meant | [39](#39-two-of-setups-mistakes-get-the-wrong-answer) |
+| 14 | Enter at "The same again:" or at an existing repository's password ends the setup. | **fixed** in `main` since 2026-12-25 (1e6718b17, merged by 87ea23670): it asks again | [39](#39-two-of-setups-mistakes-get-the-wrong-answer) |
 | 15 | A failed read of the last checked `system.json` can reset `layouts_since`. Nothing is said. | only when the state file has none | [38](#38-a-run-that-cant-read-the-last-checked-systemjson-goes-on-without-a-word) |
 | 16 | bko-rescue: a running restore that can't be followed is passed over as if there were none. | rare | [37](#37-a-restore-that-is-still-running-is-passed-over-in-silence-when-it-cant-be-followed) |
 | 17 | EasyOS: two checks of the boot area are missing from the plan, so a bad dump fails after the disks are written. | needs a faulty dump | [41](#41-easyoss-plan-promises-to-check-whatever-the-boot-stage-would-refuse-but-leaves-out-two-checks) |
@@ -66,23 +66,26 @@ Number 14 is also number 47 in the QA bug hunt of the same day (`~/backotter-wor
 
 All of these are older than that fix, and none is part of it. Each was found by one reviewer and checked by a second one who tried to refute it, by running dumps and plans of made-up machines. No real restore was run. "Decision" means that the right fix changes what is refused or accepted, so it needs your word. Line numbers are for `main` as of 2026-12-23, f41d49778.
 
+Checked again on 2026-12-27: numbers 18 to 22 and 33 are fixed in `main`, 23 and 27 are partly fixed, and the other ten are [still there](#what-is-still-there-on-2026-12-27). The fixed ones were checked in the code and by their tests. You decided on 2026-12-24 to refuse in 18 to 21; what still only warns is said in each row.
+
 **Files can be lost**
 
 | | What happens | When | Where | Fix |
 |---|---|---|---|---|
-| 18 | KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core: a mounted filesystem on a second disk comes back empty after a restore, and the restore doesn't say so. The dump printed one line about it. | the disk has LVM and also holds a volume the dump saves as an image (a VM disk, say); rare | `load/unbacked.rs:604`, `load/rawvol.rs:896` | S for a warning. Decision: should the disk be refused until it is left out, like every other data disk there? |
-| 19 | Ordinary Linux systems: a disk hidden under another one mounted at the same folder, or below a folder that was then covered, is in no backup and comes back empty. Neither the dump nor the restore says so. Restoring in place wipes its only copy. | two filesystems stacked while the backup is made; rare | `report/sources.rs:132`, `report.rs:2396`, `load/unbacked.rs:654` | S for the dump's warning, M in all. Decision: refuse the restore in place, as for a disk that wasn't mounted? |
-| 20 | KDE Linux, Tiny Hat, Ubuntu Core: an extra partition on the system's own disk that was mounted during the backup is wiped by a restore onto that disk. There is a warning, but bko-rescue's Review and the stick's question don't show it. Not mounted, the same partition is refused as "its only copy", and that text then advises to mount it and back up again. | an extra partition of the user's own; rare | `load/unbacked.rs:706`, `:534` | S. Decision: refuse it too unless `--accept-empty` names it. SteamOS warns only, on purpose. |
-| 21 | The seven systems whose backup is their own partitions: if another disk is mounted over one of the system's own folders, the backup holds that disk's files under the system's name, and the system's own data is in no backup. | mounted by hand, such as a bigger disk over SteamOS's `/home`; rare | `zimaos.rs:642` and the other six modules | S for ZimaOS, M for all. Decision: refuse such a dump? |
+| 18 | KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core: a mounted filesystem on a second disk comes back empty after a restore, and the restore doesn't say so. The dump printed one line about it. | the disk has LVM and also holds a volume the dump saves as an image (a VM disk, say); rare | `load/unbacked.rs:604`, `load/rawvol.rs:896` | **fixed** in `main` since 2026-12-24 (1b7057cdf, merged by 692f43855): load refuses the disk until `--leave-out-disk` names it. This check still only warns where the disk can't be left out, because its volume group is on the system's disk too. |
+| 19 | Ordinary Linux systems: a disk hidden under another one mounted at the same folder, or below a folder that was then covered, is in no backup and comes back empty. Neither the dump nor the restore says so. Restoring in place wipes its only copy. | two filesystems stacked while the backup is made; rare | `report/sources.rs:132`, `report.rs:2396`, `load/unbacked.rs:654` | **fixed** in `main` since 2026-12-24 (f77460434 and 2883e0fcc, merged by 692f43855): the dump and the restore both say so, and a restore in place is refused unless `--accept-empty` names the partition. If the backup could read the files at a second place, the restore puts them back (e90110008). A restore onto other disks still only warns. |
+| 20 | KDE Linux, Tiny Hat, Ubuntu Core: an extra partition on the system's own disk that was mounted during the backup is wiped by a restore onto that disk. There is a warning, but bko-rescue's Review and the stick's question don't show it. Not mounted, the same partition is refused as "its only copy", and that text then advises to mount it and back up again. | an extra partition of the user's own; rare | `load/unbacked.rs:706`, `:534` | **fixed** in `main` since 2026-12-24 (a11d18f4f and ad527e6c7, merged by 692f43855): a restore in place is refused unless `--accept-empty` names the partition. A restore onto another disk still only warns. So does SteamOS, on purpose, except for a type of partition that load can't make (be43e8d1f), which it refuses. |
+| 21 | The seven systems whose backup is their own partitions: if another disk is mounted over one of the system's own folders, the backup holds that disk's files under the system's name, and the system's own data is in no backup. | mounted by hand, such as a bigger disk over SteamOS's `/home`; rare | `zimaos.rs:642` and the other six modules | **fixed** in `main` since 2026-12-24 (f3d559ec3, merged by 692f43855): such a dump is refused on all seven. A network share, a tmpfs, an overlay or a ZFS dataset mounted there still only warns, and so does a disk mounted on a folder further down. |
+| 36 | illumos: load doesn't see swap, so it doesn't refuse a disk that has a part in use as swap. With `--erase` it could wipe that disk under the running rescue system. Swap on a ZFS volume isn't affected. Found on 2026-12-27 by reading the code, not by running it. | a disk with swap on it that the rescue system uses; rare | `other/load.rs:570`: it asks `swapctl -l`, and illumos has `swap -l` | S |
 
 **A backup that can't be restored**
 
 | | What happens | When | Where | Fix |
 |---|---|---|---|---|
-| 22 | Every Linux system: a dump with `--only-disk` or `--exclude-disk` keeps the RAID, the open LUKS container or the ZFS pool of the disks it leaves out. load then refuses it, whatever option is given. | a left-out disk has one of these in use, such as an unlocked USB drive; likely for anyone who uses the option by hand | `report.rs:1991`, `:3193`, `report/sources.rs:221` | **done** on `fix/qa-20261223-backup` (e1fbc4651), not merged. Tried here on main's code: it works. |
-| 23 | SteamOS, ZimaOS and the systems of 18: load says to leave out a disk with a ZFS pool, then refuses to. If the old machine is gone, the backup can't be restored. | a second disk from an old NAS, say; uncommon | `load/layout.rs:921`, `load/unbacked.rs:566`, `load/steamos.rs:695` | M. Decision: may a disk be left out when its whole pool is on left-out disks? That relaxes your rule of 2026-12-03 (`steamos.md`). |
+| 22 | Every Linux system: a dump with `--only-disk` or `--exclude-disk` keeps the RAID, the open LUKS container or the ZFS pool of the disks it leaves out. load then refuses it, whatever option is given. | a left-out disk has one of these in use, such as an unlocked USB drive; likely for anyone who uses the option by hand | `report.rs:1991`, `:3193`, `report/sources.rs:221` | **fixed** in `main` since 2026-12-25 (eb02fefc8, merged by 87ea23670) |
+| 23 | SteamOS, ZimaOS and the systems of 18: load says to leave out a disk with a ZFS pool, then refuses to. If the old machine is gone, the backup can't be restored. | a second disk from an old NAS, say; uncommon | `load/layout.rs:921`, `load/unbacked.rs:566`, `load/steamos.rs:695` | **partly fixed** (3d1c5b9db, merged by 692f43855 on 2026-12-24): load no longer advises what it refuses. It still can't leave the disk out, so the backup still can't be restored if the old machine is gone. Decision: may a disk be left out when its whole pool is on left-out disks? That relaxes your rule of 2026-12-03 (`steamos.md`). |
 | 24 | The same systems: two data disks form a RAID that is itself partitioned, with LVM or LUKS on the partition. Both are left out as advised, and load still refuses. | very rare | `load/layout.rs:733` | S |
-| 33 | Nearly every system: a disk with a ZFS pool that isn't imported while the dump is made makes load refuse the restore. The dump doesn't warn of it, and bko-rescue has no button that gets past it. | an old TrueNAS or Proxmox disk, a dual boot with FreeBSD on ZFS, or ZFS's module not loaded after a kernel update; uncommon | `load/commands.rs:3898`, `report/zfs.rs:609` | mostly **done** on `fix/qa-20261223-backup-run` (404eab717), not merged. Still missing: a warning by the dump (S). |
+| 33 | Nearly every system: a disk with a ZFS pool that isn't imported while the dump is made makes load refuse the restore. The dump doesn't warn of it, and bko-rescue has no button that gets past it. | an old TrueNAS or Proxmox disk, a dual boot with FreeBSD on ZFS, or ZFS's module not loaded after a kernel update; uncommon | `load/commands.rs:3898`, `report/zfs.rs:609` | **fixed** in `main`: the dump warns and says what to do (89df53a2d, merged by 692f43855 on 2026-12-24). load still refuses, on purpose, but takes `--accept-empty` with one of the pool's devices, and bko-rescue asks for that yes (404eab717, merged by 87ea23670 on 2026-12-25). |
 
 **Wrong or misleading words**
 
@@ -90,7 +93,7 @@ All of these are older than that fix, and none is part of it. Each was found by 
 |---|---|---|---|
 | 25 | bko-rescue calls the disk with the whole system on it "nothing mounted from it": ZFS roots, the BSDs, illumos, GNOME OS, KDE Linux, ZimaOS and others. With two old disks, only model and size tell them apart. | `load/jsonout.rs:647`, `rescue/src/app/disks.rs:53` | M |
 | 26 | For a disk of another size bko-rescue names the wrong folder: "/opt grows" on ZimaOS, "/nix would shrink" on SteamOS. It means `/DATA` and `/home`. | `load/fit.rs:713` | S |
-| 27 | "Mount it and back up again" is said of a data disk on systems whose backup never has it. | `load/unbacked.rs:217`, `:710`, `report.rs:2445`, `rescue/src/app/strings.rs:1243` | S |
+| 27 | "Mount it and back up again" is said of a data disk on systems whose backup never has it. | `load/unbacked.rs:217`, `:710`, `report.rs:2445`, `rescue/src/app/strings.rs:1243` | **partly fixed** (ad0bd1f2c, 5407d6fe1 and c99b3855e, merged by 692f43855 on 2026-12-24): load and bko-rescue say it right. The dump still gives this advice for a second disk. |
 | 28 | For a disk whose table load can't make, those systems' plans name only one disk of a RAID or two-disk btrfs, offer to leave out a ZFS disk, and say that its files are restored elsewhere. | `load/unmakeable.rs:391`, `:408` | S |
 | 29 | After a restore, the user is told to enrol the TPM again for an encrypted disk that was left out; the stick says that it was made anew. | `load/jsonout.rs:1220`, `stick/.../bko-stick-stacks:1076` | S |
 | 30 | bko-rescue and the stick say that a SteamOS, KDE Linux or Tiny Hat backup "holds the system's own files only". The home folders are in it. | `rescue/src/app/strings.rs:1345`, `bko-stick-restore:609` | S |
@@ -100,6 +103,37 @@ All of these are older than that fix, and none is part of it. Each was found by 
 | 35 | KDE Linux and SteamOS: for a disk of another size bko-rescue offers to shrink or grow the system partition. The restore is refused at the last check, since these two can't be resized yet. | `load/fit.rs:1046`, `:1120`, `load/kdelinux.rs:413`, `load/steamos.rs:585` | S |
 
 The tests that show them are in `~/backotter-work/zimaos-leave-out/older-faults/`.
+
+### What is still there on 2026-12-27
+
+Every bug above that isn't marked as fixed, with its place in `main` 853a058f1, and in rustic_core 05d5b75c for 9 and 10. One reviewer read today's code for each, and a second one tried to prove the answer wrong. Nothing was run for these. Number 36 is new and not in this table.
+
+| | What is left | Where today | Size |
+|---|---|---|---|
+| 5 | A crypttab that can't be read is still recorded as missing. For a dump made without root that does little harm, as load refuses such a dump anyway. As root, after a disk error, nothing is said and load takes the dump. | `report.rs:4478`, `:4423`, `:4503`; `sys.rs:1388` | S |
+| 6 | Nothing has changed. Decision: may `bko-holt rewrite` fail when it can't read the folder, or should it only warn? | `load/rewrite.rs:603` | S |
+| 7 | Nothing has changed. Decision: should load stop, as it does with `--json`, or only say so and go on? | `load/exec.rs:2319` | S |
+| 8 | 16 places still drop the earlier warnings. They are in the log and in the `--json` events, but not on the terminal. Three of the places only run with `--json`. | `load/exec.rs:1837`, `:1903`, `:1943`, `:2203`, `:2237`, `:2279`, `:2334`, `:2387`, `:2428`, `:2656`, `:2835`, `:2874`, `:2893`, `:2978`, `:3041`, `:3077` | S |
+| 9 | Nothing has changed, and BackOtter's restic does the same. FreeBSD and NetBSD already warn, so the fix can be copied from there. A backup with `--strict-exit` would then exit 3. | rustic_core `osattrs/illumos.rs:191`, `:333`; restic `internal/fs/attrs_illumos.go` | S |
+| 10 | Nothing has changed. FreeBSD already joins the three errors. | rustic_core `osattrs/illumos.rs:748` | S |
+| 11 | Nothing has changed. | `backup/src/state.rs:737` | S |
+| 12 | Nothing has changed for a full `/var/log`. The other cause, number 50 of the QA bug hunt, is fixed (50299692d). | `backup/src/run/mod.rs:2511`, `backup/src/status.rs:68` | S |
+| 13 | Nothing has changed, and it happens more often than the row says: for a repository that was there already, setup never records the key, so stopping that setup early is enough. | `backup/src/setup/mod.rs:1419` | S |
+| 15 | Nothing has changed. | `backup/src/run/mod.rs:2027` | S |
+| 16 | Nothing has changed. The running restore's lock usually stops a second one, so the harm is mostly confusion. | `rescue/src/app/restore.rs:2789` | S |
+| 17 | Nothing has changed. | `load/easyos.rs:616`; Tiny Hat has the checks at `load/tinyhat.rs:387` | S |
+| 23 | A second disk with a ZFS pool's label can't be left out, and no other option gets past the refusal. On ZimaOS that is so even where the backup has the image of a volume on that disk. | `load/layout.rs:1626`, `:1818` | S |
+| 24 | Nothing has changed. A new dump with `--only-disk` should work, but it needs the old machine. | `load/layout.rs:1221`, `:1462` | S |
+| 25 | Nothing has changed. By today's rule, the system's own disk gets these words in 24 of the 117 recorded dumps. | `load/jsonout.rs:657`, `rescue/src/app/disks.rs:53` | M |
+| 26 | Nothing has changed. Fedora Kinoite shows "/etc" and Ubuntu Core "/snap" for the same reason. | `load/fit.rs:923` | S |
+| 27 | The dump's advice for a second disk that nothing had mounted, for LVM volumes mounted nowhere, and for a RAID that isn't started. | `report.rs:2968`, `qubes.rs:961`, `wholedisk.rs:491` | S |
+| 28 | Nothing has changed. For a ZFS disk, two messages of the same plan contradict each other. | `load/unmakeable.rs:680` | S |
+| 29 | Nothing has changed. | `load/jsonout.rs:845`, `:1226`; `bko-stick-stacks:1076` | S |
+| 30 | Nothing has changed. | `rescue/src/app/strings.rs:1810`, `bko-stick-restore:665` | S |
+| 31 | Nothing has changed. It needs the left-out disk to be in the same computer. | `load/mod.rs:1384`, `bugreport.rs:1195` | S |
+| 32 | Nothing has changed. It is the only code of `source` that is missing there. | `docs/design/holt-json.md:1950`, `source/open.rs:3702` | S |
+| 34 | Nothing has changed. | `bugreport.rs:1147`, `:1213` | S |
+| 35 | Nothing has changed. The refusal comes at Review, before anything is erased. | `load/fit.rs:1331`, `:1257` | S |
 
 ## How to read the entries
 

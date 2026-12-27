@@ -4312,6 +4312,9 @@ out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
 its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
 `bko-holt` could have written, or that only the source has, stays a difference.
 **A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
+A FreeBSD UFS's settings (`tunefs`), which older dumps have as `{}`, have a
+rule of their own, `ufs_settings`: ACLs that are on after the restore are said
+in its line, as `NOTE`.
 
 It needs only the two files, so an attempt that is over can be compared too:
 

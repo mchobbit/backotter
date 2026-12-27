@@ -682,7 +682,7 @@ stock systems have next to none of most kinds.
 
 | System | Listed and planted | Not compared, and why |
 |---|---|---|
-| FreeBSD, HardenedBSD, GhostBSD | `acl` (getfacl, of what `find -acl` names), `user` and `system` (extended attributes of both namespaces) | `acl` on a UFS root: none of the guests has ACLs on (`tunefs -a`, `-N`), and setfacl is refused there.  bko-holt doesn't record those two flags, so a UFS that had them would come back without (the ignored test `r2errors-1` in holt/src/other/geli.rs) |
+| FreeBSD, HardenedBSD, GhostBSD | `acl` (getfacl, of what `find -acl` names), `user` and `system` (extended attributes of both namespaces) | `acl` on a UFS root: none of the guests has ACLs on (`tunefs -a`, `-N`), and setfacl is refused there.  bko-holt records those two flags and turns them on again (`r2errors-1`, fixed on fix/ufs-tunefs); no Test2 guest tests it.  Two private copies of freebsd15-ufs did by hand (run acl1a, 2026-12-27, PASS), with a planting line for POSIX.1e ACLs, `setfacl -m u:1:rw`, that this script lacks |
 | AlpineBSD | `user` and `system`, planted by the backup's rescuer (it has no tools of its own) | ACLs: its FFSv2ea root is mounted without them |
 | NetBSD | | its root is FFSv2, which has neither ("Operation not supported"; FFSv2ea has) |
 | OpenBSD, DragonFly | | their base systems have no tool that lists or sets ACLs or extended attributes (openbsd8, dragonfly6) |

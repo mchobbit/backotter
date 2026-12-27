@@ -5,6 +5,7 @@
 //! (`super::tests`) answers from tables, so every layer is tested on fake
 //! devices.
 
+use crate::fsstat::{self, Mounted};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -91,6 +92,15 @@ pub trait Host {
     fn mounted(&self, target: &str) -> Result<bool, String> {
         Ok(super::close::is_mounted(self, target))
     }
+    /// The kernel's mount table, the last mount last, where a close goes by
+    /// it (`FreeBSD`'s; `super::freebsd`): empty elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// When it can't be read.
+    fn mount_table(&self) -> Result<Vec<Mounted>, String> {
+        Ok(Vec::new())
+    }
     /// What keeps the file system at TARGET busy, or the volumes below it
     /// (/dev/zvol/POOL), in words, where that can be told (`super::freebsd`).
     fn held_by(&self, _target: &str) -> Option<String> {
@@ -161,14 +171,6 @@ const FREEBSD: bool = cfg!(target_os = "freebsd");
 /// How long the lock is waited for on `FreeBSD`, in tries a second apart: the
 /// last command of a killed run holds it until it ends.
 const LOCK_TRIES: u32 = 10;
-
-/// Whether `mount -p`'s TEXT has something mounted at TARGET.
-fn listed_mounted(text: &str, target: &str) -> bool {
-    let target = crate::mounts::mount_point(target);
-    crate::mounts::parse_fstab(text)
-        .iter()
-        .any(|m| m.file == target)
-}
 
 pub struct RealHost {
     pub log_path: String,
@@ -264,7 +266,15 @@ impl RealHost {
 impl Host for RealHost {
     fn run(&self, argv: &[&str]) -> Out {
         self.log(&format!("$ {}", super::shell_words(argv)));
-        let o = Self::exec(argv);
+        let mut o = Self::exec(argv);
+        if FREEBSD && argv == ["mount", "-p"] && o.ok() {
+            // (Its text again, with the names it can't show.)
+            let again = || Some(Self::exec(argv)).filter(Out::ok).map(|o| o.stdout);
+            match fsstat::mount_p(again) {
+                Some(t) => o.stdout = t,
+                None => o = Out::fail(1, "it doesn't fit the kernel's own mount table"),
+            }
+        }
         if !o.ok() {
             self.log(&format!("  -> {}", o.why()));
         } else if !o.stderr.trim().is_empty() {
@@ -307,11 +317,16 @@ impl Host for RealHost {
         if !FREEBSD {
             return Ok(super::close::is_mounted(self, target));
         }
-        let o = self.run(&["mount", "-p"]);
-        if !o.ok() {
-            return Err(format!("mount -p: {}", o.why()));
+        let target = crate::mounts::mount_point(target);
+        Ok(self.mount_table()?.iter().any(|m| m.target == target))
+    }
+
+    fn mount_table(&self) -> Result<Vec<Mounted>, String> {
+        if FREEBSD {
+            fsstat::table()
+        } else {
+            Ok(Vec::new())
         }
-        Ok(listed_mounted(&o.stdout, target))
     }
 
     fn held_by(&self, target: &str) -> Option<String> {

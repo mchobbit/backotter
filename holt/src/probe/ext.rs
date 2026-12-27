@@ -102,6 +102,73 @@ fn version(compat: u32, incompat: u32, ro_compat: u32) -> &'static str {
     if compat & 0x0004 != 0 { "ext3" } else { "ext2" }
 }
 
+/// The most blocks an `orphan_file` may have for every kernel that checks
+/// (fs/ext4/orphan.c `ext4_init_orphan_info`, "orphan file too big"; Linux
+/// 6.19 to 7.3 and most stable lines).  Later ones take 2 MiB too, whatever
+/// the block size.
+pub const ORPHAN_BLOCKS_MOST: u64 = 512;
+/// The most bytes: Linux 6.18's limit, past which mke2fs 1.47.4 makes a file
+/// of 8 blocks instead.  Under 512 blocks only with blocks over 16 KiB.
+pub const ORPHAN_BYTES_MOST: u64 = 8 << 20;
+
+/// Whether some mke2fs, asked for `orphan_file` and no size, makes one that
+/// `ORPHAN_BLOCKS_MOST` refuses, on an ext of BLOCKS blocks of `BLOCK_SIZE`
+/// bytes, RATIO of them a cluster (1 without bigalloc).  Its own size, in
+/// blocks (lib/ext2fs/orphan.c `ext2fs_default_orphan_file_blocks`): 32 under
+/// 2^17 blocks; under 2^21 a 4096th of them, or in 1.47.4 their number over
+/// the block size, which is past 512 with blocks of 1024 and 2048 bytes;
+/// from there on 512, or in 1.47.4 2; each rounded up to a whole cluster.
+pub fn orphan_file_too_big(blocks: u64, block_size: u64, ratio: u64) -> bool {
+    let own = match blocks {
+        0..=0x1_ffff => 32,
+        0x2_0000..=0x1f_ffff => blocks / block_size.clamp(1, 4096),
+        _ => ORPHAN_BLOCKS_MOST,
+    };
+    own.div_ceil(ratio.max(1)).saturating_mul(ratio) > ORPHAN_BLOCKS_MOST
+}
+
+/// The blocks of the `orphan_file` of the ext on SRC with the superblock B,
+/// by its inode's size.  None where that can't be read, or isn't one: a dump
+/// goes on without it.
+fn orphan_file_blocks(src: &dyn ByteSource, b: &[u8], block_size: u64) -> Option<u64> {
+    let ino = le32(b, 0x280).checked_sub(1)?;
+    let group = ino.checked_div(le32(b, 40))?;
+    let index = ino.checked_rem(le32(b, 40))?;
+    let incompat = le32(b, 96);
+    let desc = match le16(b, 254) {
+        n if incompat & 0x0080 != 0 && n >= 64 => n,
+        _ => 32,
+    };
+    // The descriptors are in the blocks after the superblock's; with
+    // meta_bg those past its first metablock group are elsewhere.
+    let per_block = block_size.checked_div(u64::from(desc))?;
+    let gdt_block = u64::from(group).checked_div(per_block)?;
+    if incompat & 0x0010 != 0 && gdt_block >= u64::from(le32(b, 260)).max(1) {
+        return None;
+    }
+    let gdt = (SB / block_size).checked_add(1)?.checked_mul(block_size)?;
+    let at = u64::from(group)
+        .checked_mul(u64::from(desc))?
+        .checked_add(gdt)?;
+    let d = src.read_exact_at(at, usize::from(desc))?;
+    let hi = if desc >= 64 { le32(&d, 0x28) } else { 0 };
+    let table = u64::from(hi) << 32 | u64::from(le32(&d, 8));
+    let inode_size = match le16(b, 88) {
+        n if le32(b, 76) >= 1 && n >= 128 => n,
+        _ => 128,
+    };
+    let at = u64::from(index)
+        .checked_mul(u64::from(inode_size))?
+        .checked_add(table.checked_mul(block_size)?)?;
+    let i = src.read_exact_at(at, 128)?;
+    let size = u64::from(le32(&i, 108)) << 32 | u64::from(le32(&i, 4));
+    let regular = le16(&i, 0) & 0xf000 == 0x8000;
+    let whole = size.checked_rem(block_size) == Some(0);
+    (table != 0 && regular && size > 0 && whole)
+        .then(|| size.checked_div(block_size))
+        .flatten()
+}
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let b = src.read_exact_at(SB, 1024)?;
     if le16(&b, 56) != MAGIC {
@@ -191,6 +258,17 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     }
     if ro & 0x0200 != 0 {
         d.put("cluster_size", 1024u64 << le32(&b, 28).min(30));
+    }
+    // Only where load must give mke2fs a size: elsewhere mke2fs's own mounts.
+    let ratio = if ro & 0x0200 != 0 {
+        (1024u64 << le32(&b, 28).min(30)) / block_size
+    } else {
+        1
+    };
+    if compat & 0x1000 != 0 && orphan_file_too_big(blocks, block_size, ratio) {
+        if let Some(n) = orphan_file_blocks(src, &b, block_size) {
+            d.put("orphan_file_blocks", n);
+        }
     }
     if ro & 0x0040 != 0 {
         d.put("min_extra_isize", le16(&b, 348));
@@ -424,6 +502,113 @@ mod tests {
         img[1024 + 336..1024 + 340].copy_from_slice(&1u32.to_le_bytes());
         let d = probe(&MemSource(img)).unwrap().details.build();
         assert_eq!(d.get("blocks").and_then(Value::as_u64), Some(16384));
+    }
+
+    #[test]
+    fn where_mke2fs_makes_too_big_an_orphan_file() {
+        // Each tried with mke2fs 1.47.4 on Linux 7.3 (2026-12-27).
+        for (bs, ratio, n, big) in [
+            (1024, 1, 131_071, false),
+            (1024, 1, 525_311, false),
+            (1024, 1, 525_312, true),
+            (1024, 1, 1_024_000, true),
+            (1024, 1, 2_097_151, true),
+            (1024, 1, 2_097_152, false),
+            (2048, 1, 1_050_623, false),
+            (2048, 1, 1_050_624, true),
+            (2048, 1, 2_097_151, true),
+            (2048, 1, 2_097_152, false),
+            (4096, 1, 1_048_576, false),
+            (4096, 1, 2_097_151, false),
+            (4096, 1, 2_097_152, false),
+            (4096, 1, 17 << 28, false),
+            (65536, 1, 131_072, false),
+            (65536, 1, 2_097_151, false),
+            (65536, 1, 3 << 24, false),
+            // bigalloc: rounded up to a whole cluster.
+            (1024, 16, 524_288, false),
+            (1024, 16, 525_312, true),
+            (1024, 512, 4_000_000, false),
+            (1024, 1024, 4_000_000, true),
+            (4096, 512, 1_024_000, false),
+            (4096, 1024, 1_024_000, true),
+            (4096, 1024, 0, true),
+        ] {
+            assert_eq!(orphan_file_too_big(n, bs, ratio), big, "{bs} {ratio} {n}");
+        }
+        assert!(!orphan_file_too_big(u64::MAX, 0, 0));
+    }
+
+    /// An ext4 of BLOCKS blocks of 1024 bytes with an orphan file of SIZE
+    /// bytes at inode INO, whose group's inode table is at block 40.
+    fn with_orphan_file(blocks: u32, ino: u32, size: u64) -> Vec<u8> {
+        let mut img = image(T_COMPAT, T_INCOMPAT, T_RO, "boot");
+        let mut put = |at: usize, b: &[u8]| img[at..at + b.len()].copy_from_slice(b);
+        put(1024 + 4, &blocks.to_le_bytes());
+        put(1024 + 24, &0u32.to_le_bytes());
+        put(1024 + 40, &2048u32.to_le_bytes()); // inodes a group
+        put(1024 + 254, &64u16.to_le_bytes());
+        put(1024 + 0x280, &ino.to_le_bytes());
+        let (group, index) = ((ino.max(1) - 1) / 2048, (ino.max(1) - 1) % 2048);
+        put(2048 + 64 * group as usize + 8, &40u32.to_le_bytes());
+        let i = 40 * 1024 + 256 * index as usize;
+        put(i, &0x8180u16.to_le_bytes());
+        put(i + 4, &(size as u32).to_le_bytes());
+        put(i + 108, &((size >> 32) as u32).to_le_bytes());
+        img
+    }
+
+    #[test]
+    fn orphan_file_size() {
+        let of = |img: Vec<u8>| {
+            probe(&MemSource(img))
+                .unwrap()
+                .details
+                .build()
+                .get("orphan_file_blocks")
+                .and_then(Value::as_u64)
+        };
+        assert_eq!(of(with_orphan_file(999_424, 12, 249_856)), Some(244));
+        // In the second group, as tune2fs may put it, and past 4 GiB.
+        assert_eq!(of(with_orphan_file(999_424, 2048 + 12, 249_856)), Some(244));
+        assert_eq!(of(with_orphan_file(999_424, 12, 5 << 30)), Some(5 << 20));
+        // Only where mke2fs's own size may be too big.
+        assert_eq!(of(with_orphan_file(525_311, 12, 131_072)), None);
+        assert_eq!(of(with_orphan_file(525_312, 12, 131_072)), Some(128));
+        assert_eq!(of(with_orphan_file(2_097_152, 12, 524_288)), None);
+        // Nothing to go by, and no harm: no inode, an empty file, a part of a
+        // block, a directory, no inode table, one past the device's end, no
+        // inodes a group.
+        assert_eq!(of(with_orphan_file(999_424, 0, 249_856)), None);
+        assert_eq!(of(with_orphan_file(999_424, 12, 0)), None);
+        assert_eq!(of(with_orphan_file(999_424, 12, 249_857)), None);
+        let changed = |at: usize, b: &[u8]| {
+            let mut img = with_orphan_file(999_424, 12, 249_856);
+            img[at..at + b.len()].copy_from_slice(b);
+            of(img)
+        };
+        assert_eq!(
+            changed(40 * 1024 + 256 * 11, &0x41c0u16.to_le_bytes()),
+            None
+        );
+        assert_eq!(changed(2048 + 8, &0u32.to_le_bytes()), None);
+        assert_eq!(changed(2048 + 8, &u32::MAX.to_le_bytes()), None);
+        assert_eq!(changed(2048 + 0x28, &u32::MAX.to_le_bytes()), None);
+        assert_eq!(changed(1024 + 40, &0u32.to_le_bytes()), None);
+        assert_eq!(changed(1024 + 0x280, &u32::MAX.to_le_bytes()), None);
+        // Without the feature, nothing is looked for.
+        assert_eq!(
+            changed(1024 + 92, &(T_COMPAT & !0x1000).to_le_bytes()),
+            None
+        );
+        // meta_bg: the first metablock group's descriptors are where the
+        // others' would be, and those past it aren't looked for.
+        let incompat = (T_INCOMPAT | 0x0010).to_le_bytes();
+        assert_eq!(changed(1024 + 96, &incompat), Some(244));
+        let mut img = with_orphan_file(999_424, 16 * 2048 + 12, 249_856);
+        assert_eq!(of(img.clone()), Some(244));
+        img[1024 + 96..1024 + 100].copy_from_slice(&incompat);
+        assert_eq!(of(img), None);
     }
 
     #[test]

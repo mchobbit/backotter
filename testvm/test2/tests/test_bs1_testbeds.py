@@ -227,14 +227,26 @@ class Confs(unittest.TestCase):
 
     def test_the_switch_is_g3s(self):
         """Its stick's serial with it, as the switch writes to that stick."""
-        self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "g3") for c in [self.read(f"{n}.conf")]},
-                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""), "g3": ("yes", "FC27186B4E209")})
+        self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "x13-bsd", "g3") for c in [self.read(f"{n}.conf")]},
+                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""),
+                          "x13-bsd": ("", "20240418000000"), "g3": ("yes", "FC27186B4E209")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")
         self.assertEqual(b["LANE_OS"], "freebsd")
         for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
             self.assertEqual(a[k], b[k], k)
+
+    def test_x13_bsd_is_the_x13_with_the_lanes_stick_and_drive(self):
+        x, l, b = self.read("x13.conf"), self.read("a100-bsd.conf"), self.read("x13-bsd.conf")
+        for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
+            self.assertEqual(x[k], b[k], k)
+        for k in ("LANE_OS", "BACKUP_LABEL", "STICK_SERIAL"):
+            self.assertEqual(l[k], b[k], k)
+        def raw(name):
+            return dict(ln.split("=", 1) for ln in (BS1 / name).read_text().splitlines() if ln.startswith(("LANE_SERIAL=", "NEVER_SERIAL=")))
+        self.assertEqual(raw("a100-bsd.conf"), raw("x13-bsd.conf"))
+        self.assertEqual(len(raw("x13-bsd.conf")), 2)
 
 
     def test_every_conf_sweeps_the_shared_adapters(self):
@@ -698,6 +710,7 @@ class State(Case):
         (self.t / "g3-d7.conf").write_text(g3 + "USB_MACS_NONE=yes\n")
         for c, want in ((None, f"{self.USB} 1c:83:41:e8:f7:38"), ("x13", f"{self.USB} 84:a9:38:9f:66:52"),
                         ("g3", f"{self.USB} e0:51:d8:20:b1:d5"), ("a100-bsd", f"{self.USB} 1c:83:41:e8:f7:38"),
+                        ("x13-bsd", f"{self.USB} 84:a9:38:9f:66:52"),
                         (self.conf(SOURCE_HOST="thinkpad"), f"{self.USB} 84:a9:38:9f:66:52 1c:83:41:e8:f7:38"),
                         (str(self.t / "g3-d7.conf"), "e0:51:d8:20:b1:d5")):
             for env in ({}, {"USB_MACS_NONE": "yes"}):

@@ -244,7 +244,7 @@ echo "failed: ${{#fails[@]}}"
             self.assertIn(want + "\n", g.stdout, g.stderr)
 
     def test_a_serial_of_a_real_testbed_is_not_here(self):
-        for f in ("g3.conf", "x13.conf", "a100.conf", "a100-bsd.conf"):
+        for f in ("g3.conf", "x13.conf", "a100.conf", "a100-bsd.conf", "x13-bsd.conf"):
             self.assertNotIn(SERIAL, (REALWORLD / "backshot1" / f).read_text())
 
     def test_nvram_and_result(self):

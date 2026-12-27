@@ -1038,8 +1038,9 @@ docs/design/leap16.md, L5), whose round trip so covers snapper's chain, the
 old root and a rolled-back default too.
 
 **SELinux on the restored boot** (ht1.sh's `selinux_check`): `leap16*`,
-`tumbleweed*`, `fedora*`, `rocky*`, `ultramarine*` and `kinoite*` must come up
-Enforcing, with no relabel pending and no kind of AVC denial since boot that
+`tumbleweed*`, `fedora*`, `rocky*`, `alma*`, `centos*`, `ultramarine*` and
+`kinoite*` must come up Enforcing, with no relabel pending and no kind of AVC
+denial since boot that
 the source's own boot hadn't (beyond `SELINUX_KNOWN`, empty until a run shows
 one to class), or it FAILs. A kind is the permissions, comm, contexts and
 class: a file's name and a sandbox's categories are left out. A record cut

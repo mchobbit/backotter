@@ -1954,7 +1954,7 @@ sb_check() {  # the restored guest's Secure Boot state, against the source's
 selinux=none
 case $G in
     fedora44-arm64*|nobara*) selinux=note ;;
-    leap16*|tumbleweed*|fedora*|rocky*|ultramarine*|kinoite*) selinux=check ;;
+    leap16*|tumbleweed*|fedora*|rocky*|alma*|centos*|ultramarine*|kinoite*) selinux=check ;;
 esac
 # Denials expected on a restored boot: "ERE<TAB>reason", matched against KEY.
 SELINUX_KNOWN=()

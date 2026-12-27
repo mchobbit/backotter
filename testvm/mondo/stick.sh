@@ -22,6 +22,13 @@
 #   --memory MIB    of the machine with the image (4096)
 #   --port N        for SSH (3895)
 #   --src FILE      fsmeta.py's record of the source's files, .json or .json.gz
+#   --volumes FILE  volumes.py's record of the source, .json.gz: needed for a btrfs.  A layout
+#                   with one is HARNESS without it, before a disk is written.  With it the
+#                   machine has one more blank disk, which is written to only after the restore:
+#                   what btrfs had packed on the source and has not on the restored disk is
+#                   written there anew, on the same kernel (repack.py)
+#   --changed FILE  the paths that changed on the source since the backup began, NUL after
+#                   each (cell.sh's src-changed).  Without it the files are judged more strictly
 #   --truth FILE    what blkid, sfdisk and the like said on the source
 #   --key FILE      the key that logs in on the source.  Without one the restored system
 #                   is judged by its console alone, up to its login prompt, and FILE of
@@ -48,7 +55,7 @@ set -u
 usage() { sed -n '2,/^# shellcheck/s/^# \{0,1\}//p' "$0" | grep -v '^shellcheck' >&2; exit 2; }
 N=${1:-}; [[ $N =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage; shift
 HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0")/.." && pwd) W=$HOME/backotter-work
-img="" iso="" bin="" out="" src="" truth="" gkey="" fw=() boot=stick size=16 mem=4096 packs=() ownholt="" resc=/bkoscratch/holttest1d/rescuer
+img="" iso="" bin="" out="" src="" volumes="" changed="" truth="" gkey="" fw=() boot=stick size=16 mem=4096 packs=() ownholt="" resc=/bkoscratch/holttest1d/rescuer
 export SSH_PORT=3895 LC_ALL=C.UTF-8
 while (($#)); do
     case $1 in
@@ -60,7 +67,7 @@ while (($#)); do
     case $1 in
     --image) img=$2 ;; --iso) iso=$2 ;; --bin) bin=$2 ;; --out) out=$2 ;; --pack) packs+=("$2") ;;
     --size) size=$2 ;; --memory) mem=$2 ;; --port) SSH_PORT=$2 ;;
-    --src) src=$2 ;; --truth) truth=$2 ;; --key) gkey=$2 ;; --rescuer) resc=$2 ;;
+    --src) src=$2 ;; --volumes) volumes=$2 ;; --changed) changed=$2 ;; --truth) truth=$2 ;; --key) gkey=$2 ;; --rescuer) resc=$2 ;;
     *) usage ;;
     esac
     shift 2
@@ -71,7 +78,8 @@ bad() { echo "stick.sh: $*" >&2; exit 2; }
 [[ -n $out && -f $img && -d $iso && -n $src ]] || bad "--image, --iso, --src and --out are needed"
 compgen -G "$iso/*.iso" > /dev/null || bad "no ISO file in $iso"
 [[ $size =~ ^[0-9]+$ && $mem =~ ^[0-9]+$ && $SSH_PORT =~ ^[0-9]+$ ]] || bad "--size, --memory and --port are numbers"
-for f in "$src" "$truth" "$gkey" "${packs[@]}"; do [[ -z $f || -f $f ]] || bad "no file $f"; done
+for f in "$src" "$volumes" "$changed" "$truth" "$gkey" "${packs[@]}"; do [[ -z $f || -f $f ]] || bad "no file $f"; done
+[[ -z $volumes ]] || gzip -t < "$volumes" || bad "$volumes isn't volumes.py's .json.gz"
 if [[ ${IMAGE_ONLY:-} == 1 ]]; then
     [[ -z $bin && ${#packs[@]} == 0 && -z $ownholt ]] || bad "IMAGE_ONLY=1 goes with no --bin, --pack or --image-holt"
 else
@@ -148,7 +156,7 @@ finish() {
     fi
     # By name: if something is left, rmdir says so and it stays to be looked at.
     rm -rf "${R:?}/hand"
-    rm -f "${R:?}"/{dst,stick,resc}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin}
+    rm -f "${R:?}"/{dst,stick,resc,scratch}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin,wanted.json}
     rmdir "$R"
     echo "$N $result${error:+: $error}${unchecked:+, but not checked: $unchecked}"
     echo "records: $O/report.txt"
@@ -187,6 +195,11 @@ mib=$(du -cm --apparent-size "$iso"/*.iso | tail -n 1 | cut -f1)
 { disk backup $((mib * 102 / 100 + 200)) "$iso"/*.iso && disk bystander 64 "$HERE/stick.sh"; } > "$O/disks.log" 2>&1 ||
     fail HARNESS "making the backup's disk: $(tail -n 1 "$O/disks.log")"
 qemu-img create -q -f qcow2 "$R/dst.qcow2" "${size}G" || fail HARNESS "no blank disk"
+scratch=() serials=bkostick,mondo-vda,mondo-work,mondo-other
+if [[ -n $volumes ]]; then
+    qemu-img create -q -f qcow2 "$R/scratch.qcow2" 4G || fail HARNESS "no scratch disk"
+    scratch=(--disk "$R/scratch.qcow2") serials+=,mondo-scratch
+fi
 qemu-img create -q -f qcow2 -F raw -b "$(readlink -f "$img")" "$R/stick.qcow2" 16G || fail HARNESS "no overlay on $img"
 printf '%s %s\n' "$(sum "$img")" image "$(sum "$R/backup.img")" backup "$(sum "$R/bystander.img")" bystander > "$O/disks.sha256"
 # The entry of its menu, by stick/boot-test.py: a --test image's default is the serial console's.
@@ -223,7 +236,7 @@ if [[ ${IMAGE_ONLY:-} != 1 ]]; then
     (cd "$R/hand" && for f in bko-* pack/*; do [[ ! -f $f ]] || echo "$(sum "$f")  ${f##*/}"; done) > "$R/hand/given"
     cp "$R/hand/given" "$O/given"
 fi
-cp "$HERE"/{stick-inner,rescuer}.sh "$HERE/volumes.py" "$T/compare/fsmeta.py" "$R/hand/" || fail HARNESS "copying the scripts"
+cp "$HERE"/{stick-inner,rescuer}.sh "$HERE"/{volumes,repack}.py "$T/compare/fsmeta.py" "$R/hand/" || fail HARNESS "copying the scripts"
 
 # The image, started and answered at its console by img-boot.py.  It has no network but
 # the ssh that is forwarded to it.
@@ -233,7 +246,7 @@ ssh-keygen -q -t ed25519 -N '' -C mondo-stick -f "$key" || fail HARNESS "ssh-key
 vars=(); [[ ${#fw[@]} == 0 ]] || vars=(--uefi-vars "$R/vars.fd")
 start image python3 -B "$T/holttest1d/img-boot.py" "$O/image-console.log" linux "$key.pub" -- \
     "$T/vm-run" "${fw[@]}" "${vars[@]}" --discard --cpus 4 --memory "$mem" --qemu-options "$R/nonic" \
-    --disk-serials bkostick,mondo-vda,mondo-work,mondo-other --disk "$R/dst.qcow2" --disk "$R/backup.img" --disk "$R/bystander.img" "$R/stick.qcow2" -- \
+    --disk-serials "$serials" --disk "$R/dst.qcow2" --disk "$R/backup.img" --disk "$R/bystander.img" "${scratch[@]}" "$R/stick.qcow2" -- \
     -nic "user,ipv6=off,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
 sums=yes
 answers image IMAGE
@@ -245,10 +258,7 @@ r() { on "LOAD='--only-disk /dev/disk/by-id/virtio-mondo-vda'" bash /root/cell/r
 fetch_it() { set -o pipefail; on 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; dmesg > /root/cell/out/dmesg; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,'; }
 fetch() { back fetch_it || fail HARNESS "what the steps wrote didn't come back whole"; }
 # The last step, its exit status and its last words.
-step_error() {
-    local n c; read -r n c _ < <(tail -n 1 "$O/restore/steps.tsv")
-    echo "$n ended with $c: $(cat "$O/restore/$n".{out,err} | grep -a . | tail -n 1 | cut -c1-300)"
-}
+step_error() { python3 -I -B "$HERE/stick-judge.py" step "$O"; }
 tar -cf - -C "$R/hand" . | on 'mkdir -p /root/cell && tar -xf - -C /root/cell --no-same-owner' || fail HARNESS "copying the tools"
 inner disks started > "$O/writes.tsv" || fail HARNESS "the disks' counters"
 inner facts > "$O/image-facts.tsv" || fail HARNESS "the image's programs"
@@ -267,6 +277,8 @@ TMO=900 r layout; rc=$?; fetch
 ((rc == 0)) || fail REFUSED "$(cat "$O"/restore/layout.{err,out} | grep -a . | head -n 1 | cut -c1-300)"
 TMO=900 r accept || { fetch; fail LAYOUT "$(step_error)"; }
 on 'cat /root/cell/layout.json' > "$O/layout.json" || fail HARNESS "copying the layout"
+trees=$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["storage"].get("btrfs") or []))' "$O/layout.json") || fail HARNESS "reading the layout"
+[[ $trees == 0 || -n $volumes ]] || fail HARNESS "the layout has a btrfs: without --volumes nothing would tell what became of its subvolumes"
 stage=ROOM; TMO=5400 r room || { fetch; fail ROOM "$(step_error)"; }
 inner disks before-load >> "$O/writes.tsv"
 stage=LOAD
@@ -284,6 +296,24 @@ for f in meta volumes; do
     on "cat /root/cell/$f.json.gz" > "$O/dst-$f.json.gz" && gzip -t < "$O/dst-$f.json.gz" || fail HARNESS "the target's $f didn't come back whole"
 done
 took "fsmeta of the target" $((SECONDS - s))
+[[ -z $volumes ]] || cp "$volumes" "$O/src-volumes.json.gz"
+if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; else gzip -1c "$src" > "$O/src-meta.json.gz"; fi
+# (Both records of the target are made: whatever is done now is in neither.)
+if [[ -n $volumes && $trees != 0 ]]; then
+    s=$SECONDS
+    back python3 -I -B "$HERE/repack.py" wanted "$O" "$R/wanted.json"; rc=$?
+    case $rc in
+    0)
+        inner disks before-proof >> "$O/writes.tsv"
+        on 'cat > /root/cell/wanted.json' < "$R/wanted.json" &&
+            TMO=1800 r prove /root/cell/wanted.json /dev/disk/by-id/virtio-mondo-scratch "$dev" > "$O/repack.log" 2>&1 || fail HARNESS "the proof of what btrfs leaves unpacked: $(tail -n 1 "$O/repack.log")"
+        on 'cat /root/cell/repack.json.gz' > "$O/repack.json.gz" && gzip -t < "$O/repack.json.gz" || fail HARNESS "that proof didn't come back whole"
+        inner disks after-proof >> "$O/writes.tsv" ;;
+    3) ;;
+    *) fail HARNESS "what became of the packed files" ;;
+    esac
+    took "written anew" $((SECONDS - s))
+fi
 on 'touch /root/cell/out/stop; sleep 3'; fetch
 # Were the programs that ran those that are written down?
 stage=HARNESS
@@ -321,7 +351,7 @@ down
 # All differences, each with the reason that is allowed for it, or none.
 stage=COMPARE
 [[ -z $truth ]] || cp "$truth" "$O/src-truth.txt"
-if [[ $src == *.gz ]]; then cp "$src" "$O/src-meta.json.gz"; else gzip -1c "$src" > "$O/src-meta.json.gz"; fi
+[[ -z $changed ]] || cp "$changed" "$O/src-changed"
 python3 -I -B "$HERE/stick-judge.py" judge "$O" "$T" "${#fw[@]}" > "$O/comparison.txt" 2>&1; rc=$?
 case $rc in 0) ;; 4) why=COMPARE ;; *) why=HARNESS ;; esac
 ((rc == 0)) || fail "$why" "$( (grep -E "^$why" "$O/comparison.txt" || tail -n 1 "$O/comparison.txt") | head -n 1 | cut -c1-300)"

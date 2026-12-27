@@ -288,8 +288,8 @@ zfs:
   last CHS bytes as `fe ff ff` where gpart wrote `ff ff ff`. From the code this
   holds for every plain GPT disk that `write-table` writes. A fix changes restore
   output, so it needs the user's approval.
-- **For G6.** `testvm/compare/freebsd/rescue.sh` looks for the `freebsd-*` type
-  names and must learn the `mnbsd-*` ones first.
+- **For G6.** The test scripts know MidnightBSD since 2026-12-27 ("The restore
+  test, prepared", below).
 
 ### The first real dumps (2026-12-27, chopin)
 
@@ -315,6 +315,49 @@ have none set (no `/etc/localtime`).
 
 Not covered: 4.0.5, UEFI, GELI and mirrors. The dumps, the logs and the scripts
 are on chopin in `midnightbsd-wt/dump-41/` (raw dumps, not for the repository).
+
+One gap, not MidnightBSD's own: the ufs dump's `tunefs` is empty, though
+`tunefs -p` printed its settings in the guest. `tunefs -p` writes to stderr
+[inferred from its output's `tunefs:` prefix], and the dump reads stdout. The
+recorded dumps of HardenedBSD, GhostBSD and freebsd15-geli-ufs have it empty
+too. load sets ACLs, MAC multilabel and the volume label from it, so a UFS with
+ACLs on comes back with them off. `newfs`'s own flags may still carry the other
+two [*check*]. The guests here have none of the three on. A fix changes restore
+output, so it needs the user's approval.
+
+### The restore test, prepared (G6, 2026-12-27; NOT RUN)
+
+HoltTest1 takes both guests by hand: `ht1.sh` hands `midnightbsd*` to
+`ht1-bsd.sh`, which treats them as FreeBSD sources with the `freebsd15-ufs`
+rescuer. `HT_GUEST_DIR` names a guest's folder outside `vms/`. Both work on
+overlays, never on the guest's image. No Test2 cell is re-keyed; the self-test
+gate layer is due again.
+
+On chopin, as m, with this branch's `testvm/` and a `COMMIT` file in
+`midnightbsd-wt/ht1-src/`:
+
+```
+cd ~/backotter-work && B=$HOME/backotter-work/midnightbsd-wt
+WEAR_TAG=ht1:mb41a:midnightbsd41 HT_PORT=2694 HT_NO_T2_ROW=1 \
+  HT_GUEST_DIR=$B/vms/midnightbsd41 HT_HOLT=$B/dump-41/cross/freebsd/bko-holt \
+  setsid -f ./cmp-run.sh --reserve 8 4 sudo -E $B/ht1-src/testvm/holttest1d/ht1.sh midnightbsd41 mb41a \
+  >$B/ht1-mb41a-ufs.log 2>&1 </dev/null
+WEAR_TAG=ht1:mb41a:midnightbsd41-zfs HT_PORT=2696 HT_NO_T2_ROW=1 \
+  HT_GUEST_DIR=$B/vms/midnightbsd41-zfs HT_HOLT=$B/dump-41/cross/freebsd/bko-holt \
+  setsid -f ./cmp-run.sh --reserve 6 4 sudo -E $B/ht1-src/testvm/holttest1d/ht1.sh midnightbsd41-zfs mb41a \
+  >$B/ht1-mb41a-zfs.log 2>&1 </dev/null
+```
+
+The records land in `/bkoscratch/holttest1d/mb41a/GUEST`. `HT_HOLT` is needed
+until the promoted bko-holt knows MidnightBSD; that build is from 227dd98ef, and
+`holt/src` hasn't changed since. The reservations are estimates.
+
+`compare-freebsd.sh`, the separate restic comparison, takes them too
+(`GUEST_DIR`, `BKO_WORK`); G6 doesn't need it. It has run against stubs only.
+
+What only the run can show: whether MidnightBSD mounts a UFS that FreeBSD 15's
+newfs made (M2), the restored pool's features (M3), the boot (M4), and whether
+the protective MBR's one-byte difference shows in the comparison.
 
 ## Sources (read through the GitHub API, plus the ISO above)
 

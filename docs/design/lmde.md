@@ -4,8 +4,9 @@
 13, "trixie") instead of Ubuntu. It joins bko-holt's supported Linux list on
 branch `os/lmde` (docs/os-branches.md).
 
-**Status (2026-12-27): not ready to merge yet.** The gate is the one in
-docs/os-branches.md.
+**Status (2026-12-27): the gate in docs/os-branches.md is met except for the
+memory note, which doesn't have this result yet.** BackShot1 passed on the
+A100.
 
 Done:
 
@@ -23,22 +24,26 @@ Done:
   556075780. See "What lmde3 showed".
 - **bko-mondo's tests** (user, 2026-12-27): `mondo/tests/matrix.tsv` has a row
   for LMDE 7, and a test holds that bko-mondo refuses it. See "bko-mondo".
+- **BackShot1 on real hardware:** PASS on the A100 (2026-12-27), the install and
+  one restore. See "Real run on the A100".
+- **The row for bs1-all:** `bs-lmde7` in
+  `testvm/realworld/backshot1/bs1-all/rows.json`, counted in
+  docs/design/bs1-all.md.
+- **`testvm/make-lmde.sh` is in `unmapped_ignore`.** See "The merge and Test2".
 
 Still open:
 
-- **BackShot1 on real hardware.** No testbed is chosen. LMDE 7 has booted in
-  QEMU only.
-- **The row in docs/design/bs1-all.md** (and in
-  `testvm/realworld/backshot1/bs1-all/rows.json`), and the memory note.
-- **At the merge:** `testvm/make-lmde.sh` in `unmapped_ignore`. See "If it is
-  merged as it is".
+- **The memory note** must get the A100's result. It is the gate's last item.
+- **Never run:** a restore with load's own wipe (`--load-wipes`, the row's half
+  B), R3 (`--reformat`), Secure Boot turned on, a BIOS machine, and the
+  installer's other layouts. The gate doesn't ask for these. See "Not covered".
 
-**Read or seen running.** Everything below comes from *reading* the ISO's
-files and the installer's code, without root and without running any of it,
-unless the text says "tried" and how, or names a run: "run 1" and "run 2" are
-the rehearsal's, "build 1" to "build 3" the test guest's, "lmde1" to "lmde3"
-HoltTest1's. "Assumptions" lists what each run has shown and what is still
-open.
+**Read or seen running.** Everything below comes from *reading* the ISO's files
+and the installer's code, without root and without running any of it, unless
+the text says "tried" and how, or names a run: "run 1" and "run 2" are the
+rehearsal's, "build 1" to "build 3" the test guest's, "lmde1" to "lmde3"
+HoltTest1's, "the A100" BackShot1's. "Assumptions" lists what each run has
+shown and what is still open.
 
 ## The ISO
 
@@ -460,7 +465,8 @@ No run has restored any of these:
 - LMDE 7 on a BIOS machine;
 - LMDE 7's other layouts: unencrypted, LVM only, and a btrfs `/`;
 - Secure Boot turned on;
-- real hardware.
+- a disk that load itself wipes first (`--load-wipes`);
+- a changed file system (R3, `--reformat`).
 
 **A known gap, read and not tried:** a BIOS machine with a disk over about 2 TB.
 The installer then makes a GPT with no BIOS boot partition, and its
@@ -486,7 +492,7 @@ os-release. Both are refused as LMDE 7, and `--set os=linuxmint:22` or
 ### The private guest lmde7
 
 `testvm/make-lmde.sh lmde7 ISO TEST_IMG WORK_DIR` builds it, as
-`make-mx.sh` builds mx254luks. It is not registered (no edit of classes.json,
+`make-mx.sh` builds mx254luks. It is not registered (not a guest in classes.json,
 holds.json, ram-sizes.tsv or rebuild-one.sh) and not in the vm-store. ht1.sh
 reads it by `HT_GUEST_DIR`, so no link in `~/backotter-work/vms` is needed.
 
@@ -731,13 +737,67 @@ Among what came back the same:
 `/boot/grub` isn't on LVM, so GRUB holds no LVM ids. Both records are empty on
 both sides.
 
-### If it is merged as it is
+### The merge and Test2
 
 `testvm/make-lmde.sh` matches a pattern that Test2's guest class watches, and
-no spec names it. Test2 would then call its guest cells due
-(`changed:unmapped`). The merge should add it to `unmapped_ignore` in
-`testvm/test2/classes.json`, beside `make-mx.sh`. A private run doesn't need
-that, so it isn't done here.
+no spec names it. Test2 would call its guest cells due for it
+(`changed:unmapped`), though the guest is private. So since 2026-12-27 it is in
+`unmapped_ignore` in `testvm/test2/classes.json`, as `make-mx.sh` is.
+
+## Real run on the A100: PASS (2026-12-27)
+
+The user approved erasing S7XMNF0Y787118 for this one run. Driven from
+Bigfoot, from `testvm/realworld` of `os/lmde` at 7c9760ce3. Logs:
+`~/backotter-work/lmde-a100/`; the run's record:
+`~/backotter-work/backshot1-runs/S7XMNF0Y787118/linuxmint-7-20261227-055550`.
+Tools: the `bko-holt` of lmde3 (aa99e729ccfc) and rustic 0.12.0+backotter.13
+(f8cded5c10e5).
+
+1. Before: the disk held the finished Mageia 10 test. `stage`, `drive-check`,
+   `to-stick`.
+2. The install, 9 minutes with the copy of the ISO:
+
+   ```
+   backshot1 --on a100 bootstrap lib-lmde-7 lmde-bootstrap.sh --erase-serial S7XMNF0Y787118 \
+       --input ~/backotter-work/lmde7-inputs/iso/lmde-7-cinnamon-64bit.iso \
+       --ok BKO-LMDE-INSTALL-OK --limit 90 -- \
+       '{SERIAL}' '{INPUT:lmde-7-cinnamon-64bit.iso}' '{KEYS}' '{HOST}'
+   ```
+
+   The bootstrap downloaded openssh-server's debs before it erased the disk. `/`
+   got 459.4 GiB, the swap volume 15.3 GiB, and 1 GiB of the volume group stayed
+   free.
+3. `reboot`. The passphrase was typed once, at the A100. LMDE came up through
+   its own entry, "debian" (`EFI/debian/shimx64.efi`), with no failed unit, the
+   swap volume in use and LightDM.
+4. `stage`, `adopt` (family D), `restart` with nothing typed: `UNLOCK=drive`.
+   `hold on`, `preflight`: OK.
+5. `phase1 --detach`: PHASE 1 OK, all of the backup's data read back. 6.7 GiB in
+   403,968 files, sent to the store on Bigfoot in under 7 minutes.
+6. `cycle linuxmint-7-20261227-055550 1 --erase-serial S7XMNF0Y787118 --hold`:
+   PASS in 8 minutes.
+   - Before the first boot, the strict comparison of the files had no
+     differences. Afterwards the comparison of the layouts had none either.
+   - After the first boot, 421,175 files were compared: missing 22, added 27,
+     changed 378, xattrs 1, none unexpected.
+   - The volume group is at the source's seqno, 4. The plan had the step that
+     checks the group's name (`holt/src/load/vgname.rs`), and it ran here on a
+     real disk.
+   - The backup drive's key opened the LUKS volume. No unit fails that didn't
+     before the backup. 48 firmware entries before and after.
+   - LightDM was active on the restored system (looked at by hand; no log has
+     it).
+7. `xcheck ... --half R luks-uuid`: PASS, the one volume.
+
+Not run: a second round with load's own wipe (`--load-wipes`, bs1-all's half
+B), `--reformat`, Secure Boot turned on, a BIOS machine and an unencrypted
+install.
+
+bs1-all's row is `bs-lmde7`. It takes the ISO from
+`/bkoscratch/rebuild-inputs/lmde7/` on chopin (the sha256 was checked there on
+2026-12-27).
+
+The A100 is left on the restored LMDE 7, adopted. Its claim is released.
 
 ## Assumptions
 
@@ -747,11 +807,12 @@ that, so it isn't done here.
    initrd names `lvmlmde` ("live-tools and the initramfs", above).
 2. **1 GiB of the volume group stays free:** 1024 MiB of 39676.
 3. **p3 starts at sector 2593750** on a virtual NVMe disk. p1 starts at 4096
-   and has 0x8f000 (585728) sectors; p2 starts at 591872. A real disk that
-   reports another optimal I/O size could still change p3's start.
+   and has 0x8f000 (585728) sectors; p2 starts at 591872. The A100's disk got
+   the same starts. A disk that reports another optimal I/O size could still
+   change p3's.
 4. **The NVRAM entry is `debian`,** for `\EFI\debian\shimx64.efi`, on an empty
-   store. On a testbed that already has an entry for that path, grub-install
-   may reuse it.
+   store, and on the A100, whose store was full of other systems' entries. On a
+   testbed that already has an entry for that path, grub-install may reuse it.
 5. **openssh-server's debs install cleanly:** 1:10.0p1-7+deb13u4, with a newer
    openssh-client, openssh-sftp-server and libwtmpdb0. `dpkg --audit` was
    clean.
@@ -773,11 +834,15 @@ that, so it isn't done here.
 
 10. **The guest's virtio disk gets the same partitions as the NVMe disk.**
 
+**Shown by the A100:**
+
+11. **LUKS's sector size on a real disk is 512 bytes** where the disk reports
+    512-byte physical sectors, as the A100's does. On a disk with 4096-byte
+    physical sectors, cryptsetup may choose 4096, or 512 because of p3's start:
+    still not seen. The bootstrap prints which.
+
 **Not shown yet:**
 
-11. **LUKS's sector size on a real disk.** It was 512 bytes on the virtual
-    disk. On a disk with 4096-byte physical sectors, cryptsetup may choose
-    4096, or 512 because of p3's start. The bootstrap prints which.
 12. **R3 works** ("Hibernation, BackShot1 and R3", above). The scenario plans it
     with no refusal, but no run has done it.
 

@@ -1,11 +1,11 @@
 --- a/holt/src/load/fit.rs
 +++ b/holt/src/load/fit.rs
-@@ -2209,7 +2209,7 @@
+@@ -2795,7 +2795,7 @@
              free,
              need,
          });
--        if free < need && self.strict {
-+        if free + (1 << 20) < need && self.strict { // OG2-PLANT: data over its target by under 1 MiB passes
-             let text = format!(
-                 "--fit-largest: {dev} ({kind}) holds {} of {} and would shrink by {}; that leaves less than the {} free it needs (the shrink and {} to spare)",
-                 human(used),
+-        if free < need && self.strict != Strict::No {
++        if free + (1 << 20) < need && self.strict != Strict::No { // OG2-PLANT: data over its target by under 1 MiB passes
+             let fs = self.btrfs_measured(c);
+             let text = if let Some(fs) = fs {
+                 match self.btrfs_wont_fit(dev, c, fs, size - shrink, shrink) {

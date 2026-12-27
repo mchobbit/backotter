@@ -348,6 +348,13 @@
   "SELinux labels": "not applicable; SELinux is built in but off: no labels on disk",
   "Whole-disk needs (GPT, the swap partition, GRUB's NVRAM entry, grub2-install, the remade initrd)": "out of scope: whole-disk (HoltTest1 1Obscure recreates the disk, boots it alone on a copy of the guest's NVRAM); here the scratch disk is laid out like the guest's and only its file systems' contents are restored"
  },
+ "mageia10-luks": {
+  "Birth times": "ext4 and vfat keep them, Linux can't set them (restic BACKOTTER.md unix.birthtime: not on Linux)",
+  "NFSv4 ACLs": "Linux has them only over NFS (system.nfs4_acl); not on a local file system",
+  "SELinux labels": "not applicable; SELinux is built in but off: no labels on disk",
+  "Whole-disk needs (GPT, the swap partition, GRUB's NVRAM entry, grub2-install, the remade initrd)": "out of scope: whole-disk (HoltTest1 1Obscure recreates the disk, boots it alone on a copy of the guest's NVRAM); here the scratch disk is laid out like the guest's and only its file systems' contents are restored",
+  "Whole-disk needs of LUKS2 (the header and its key slots, systemd's unlock in the initramfs, the typed passphrase)": "out of scope: whole-disk (HoltTest1 1Obscure recreates LUKS2 and boots the restored disk, console-boot.py typing the passphrase); here each LUKS2 is made fresh with the guest's parameters and a key file, and only what is in it is restored"
+ },
  "microos": {
   "[btrfs] project IDs (and P inheritance)": "btrfs takes no project ID (chattr -p fails: btrfs has none): fixture: skipped: chattr -p 42 /mnt/btrfs-src/up1/up2/tree/projid-file",
   "[btrfs] an inode without security.selinux (a new btrfs subvolume's root": "btrfs labels none): ['up1/up2/tree/subvol']: every restore labels it (the kernel labels each new inode under SELinux; removing security.selinux is refused, EACCES); judged under 'exit 0 without war...",

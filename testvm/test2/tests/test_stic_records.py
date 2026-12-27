@@ -16,6 +16,7 @@ FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults tha
 one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
 check.sh reads the faults from the guest's log.
 FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own.
+RootPoolNames: ubuntu24 and ubuntu26-zfs, whose root pool may refuse the name that isn't UTF-8.
 Sockets: the guests that look for a socket node in the snapshots' listings with a grep of their own,
 which none could find (found by the script audit, 2026-12-23): the listings quote a node's type.
 Roundtrip: the illumos and FreeBSD guests, whose check.sh gives each section that roundtrip.sh says
@@ -634,6 +635,49 @@ mkdir -p "$P"; python3 $C/fsmeta.py record $P $W/src-vfat.json
     def test_a_comparison_of_a_restore_over_it_killed(self):
         got = self.run_loop(faults=["compare ov-vfat-UU.json 1 killed"])
         self.assertEqual(self.fails(got), ["restore-over-existing-vfat-UU"], got)
+
+
+class RootPoolNames(unittest.TestCase):
+    BOTH, REST = "real-examples non-UTF-8 names, empty and deep dirs", "real-examples empty and deep dirs"
+    LIMIT = "real-examples non-UTF-8 names on the root pool"
+
+    def judge(self, guest, refused, missing=()):
+        """{need: status} and rows_stic's verdict of check.sh's own program on real.sh's log and
+        comparisons, which name the paths MISSING."""
+        check = text(guest, "check.sh")
+        py = re.search(r'^python3 - "\$LOGS/real\.log" [^\n]*<<\'EOF\'\n(.*?)^EOF\n', check, re.M | re.S)[1]
+        dirs = ("restic-restic", "rustic-rustic", "restic-rustic", "rustic-restic")
+        log = [f"NEED-RESULT {k} 0" for k in ("backup-restic", "backup-rustic", "backup-restic-socketmsgs", "backup-rustic-socketmsgs", "nodes",
+                                              *(f"{p}-{d}" for d in dirs for p in ("restore", "over", "socket-restored")))]
+        if refused:         # as real.sh says it
+            log.append(re.search(r'\|\| echo "(NEED-RESULT nonutf8 [^"]*)"', text("ubuntu24", "real.sh"))[1])
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("src-after", *dirs, *(f"over-{x}" for x in dirs)):
+                paths = {"missing": {"examples": list(missing)}} if missing and n != "src-after" else {}
+                Path(d, f"diff-{n}.json").write_text(json.dumps({"differences": paths}))
+            Path(d, "real.log").write_text("\n".join(log) + "\n")
+            r = subprocess.run([sys.executable, "-S", "-c", py, str(Path(d, "real.log")), d, ""], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=600)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        lines = RS.parse_lines(r.stdout)
+        fails = any(st == "FAIL" for st, _, _ in lines)
+        return {n: st for st, n, _ in lines}, RS.judge(lines, int(fails), limits_classed=LIMITS[guest])[0]
+
+    def test_a_name_the_pool_refuses(self):
+        for g in ("debian13-zfs", "ubuntu24", "ubuntu26-zfs"):
+            with self.subTest(g):
+                got, verdict = self.judge(g, refused=True)
+                self.assertEqual((got.get(self.LIMIT), got.get(self.REST), self.BOTH in got, verdict), ("LIMIT", "PASS", False, "PASS"), got)
+                got, _ = self.judge(g, refused=True, missing=["anc1/deep/a"])
+                self.assertEqual(got.get(self.REST), "FAIL", got)
+
+    def test_a_name_the_pool_took(self):
+        for g in ("debian13-zfs", "ubuntu24", "ubuntu26-zfs"):
+            with self.subTest(g):
+                got, verdict = self.judge(g, refused=False)
+                self.assertEqual((got.get(self.BOTH), self.LIMIT in got, self.REST in got, verdict), ("PASS", False, False, "PASS"), got)
+                got, verdict = self.judge(g, refused=False, missing=["tree/bad-\udcff\udcfe-name"])
+                self.assertEqual((got.get(self.BOTH), verdict), ("FAIL", "FAIL"), got)
 
 
 @unittest.skipUnless(BASH, "no bash 4.4 here")

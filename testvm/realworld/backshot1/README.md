@@ -2898,9 +2898,11 @@ the ESP is in no fstab line and not mounted.
 MidnightBSD 4.1.0 on the same lane: `midnightbsd-bootstrap.sh`
 (testvm/realworld/), run on the FreeBSD stick.  Its conf is
 `x13-bsd.conf` (`--on x13-bsd`): the X13, with the A100 lane's
-stick moved over and a drive of its own.  **Rehearsed in QEMU only** (2026-12-27); results, the
-person's steps and what is open: docs/design/midnightbsd.md, "BackShot1 on
-the X13 (G7)".
+stick moved over and a drive of its own.  **Rehearsed in QEMU only**
+(2026-12-27); results and what is open: docs/design/midnightbsd.md,
+"BackShot1 on the X13 (G7)".  **For the first run, follow "The run" there**:
+the person's steps, what must hold before anything is erased, how to stop.
+The X13 has the user's own FreeBSD, and no script checks for that.
 
 **The media, once.**  No MidnightBSD medium installs 4.1.0, so
 `testvm/midnightbsd/make-dist.sh FROM_DIR OUT_DIR` builds the installer's
@@ -2920,6 +2922,7 @@ FreeBSD above:
     export BS1_STATE=~/backotter-work/midnightbsd-x13/state   # not x13.conf's
     bs() { testvm/realworld/backshot1/backshot1 --on x13-bsd "$@"; }   # from the repository's root
     bs find-rescue                         # after the F12 boot of the stick
+    bs format-lane 2F95738A                # shows the drive; with --yes it ERASES it (once, for a new drive)
     bs stage --rescue TOOLS_DIR            # this machine's bs1.conf, the script, the sets
     B=/mnt/bs1-backup/backshot1 R=$(cat $BS1_STATE/rescue-ip)
     export BS1_HOST=$R                     # the installed system has the same MAC, so mostly the same address
@@ -2929,8 +2932,10 @@ FreeBSD above:
     bs reboot                              # BootNext: the new "MidnightBSD" entry
     bs wait-host
     bs adopt                               # installs packages by mport: needs the internet
-    bs stage TOOLS_DIR                     # says if the drive has no whole tool root: then
-                                           #   bs tools --from TOOL_ROOT, and stage again
+    bs restart                             # the second boot writes /etc/host.conf anew: before
+                                           #   the backup, or verify finds it changed
+    bs tools --from TOOL_ROOT              # a new drive has no tool root
+    bs stage TOOLS_DIR
     bs preflight                           # UNLOCK=none
     bs phase1                              # RUN=midnightbsd-4.1.0-STAMP
     bs cycle RUN 1 --erase-serial 214532A60C34
@@ -2959,7 +2964,9 @@ is fixed.  They are not in the churn list, on purpose.
 **Rehearsal.**  `bs1-qemu-bsd.py --layouts midnightbsd-zfs` (or
 `midnightbsd-ufs`) `--tool-root DIR`, with `MIDNIGHTBSD_MEDIA` (default
 `~/backotter-work/midnightbsd-dist/`) holding the sets.  Such a run has an
-Intel network port (e1000e), as the X13.
+Intel network port (e1000e).  `bs1-qemu-x13.py IMG MEDIA_DIR TOP WORK_DIR`
+does the X13's whole run, on a disk that holds a FreeBSD like the user's; TOP
+is the directory with `tools/` and `tool-root/`.
 
 ## Network repository
 

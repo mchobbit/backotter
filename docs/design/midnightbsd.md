@@ -384,8 +384,9 @@ until the promoted bko-holt knows MidnightBSD; that build is from 227dd98ef, and
 ## BackShot1 on the X13 (G7)
 
 Built and rehearsed in QEMU on 2026-12-27. **Nothing here has run on the X13
-yet.** The commands are in testvm/realworld/backshot1/README.md, "MidnightBSD
-(G7)"; this section has the reasons, the results and the person's steps.
+yet.** "The run" below has every step for the person and for the controller.
+testvm/realworld/backshot1/README.md, "MidnightBSD (G7)", has the lane's general
+notes.
 
 ### How 4.1.0 gets onto the disk
 
@@ -414,12 +415,35 @@ Differences from what a user gets:
 
 ### The hardware, checked on paper
 
-- **Network.** 4.1's em(4) lists the X13's port, 8086:0d4f ("I219-V CMP(10)"),
-  and is in GENERIC. QEMU has no I219-V; the rehearsal used an e1000e port, the
-  same driver. For USB adapters, `if_ure`, `if_axge` and `if_cdce` are modules
-  that devmatch loads. No document names the chip of the shared adapter
-  c8:a3:62:50:99:10, so whether 4.1 drives it is unknown: prefer a cable in the
-  X13's own port.
+Read on the X13 on 2026-12-27, over SSH as an ordinary user, while the user's
+FreeBSD 15.2 ran there; compared with MidnightBSD's source at 7c2a7f74a8.
+
+- **Network.** The X13 has no usable socket of its own: its Intel port (`em0`,
+  8086:0d4f) shows "no carrier" and never gets a cable. Everything goes through the
+  shared USB adapter c8:a3:62:50:99:10, which is an **ASIX AX88179B** (0b95:1790,
+  release 2.00) in a USB-C hub. 4.1's `if_axge` is FreeBSD 13.5's, names that
+  chip's family by that release number (`AXGE_FLAG_179A`), and is a module that
+  devmatch loads by itself. **One doubt.** It throws away every packet that has the
+  mark `AXGE_RX_MII_ERR`. FreeBSD took that out in June 2026 (8011f6b0d8ba),
+  because an older AX88179 marks good packets so, and then never gets an address.
+  FreeBSD 15.2, the user's, has the fix; 15.1, the rescue stick's, and 4.1 don't.
+  Whether this AX88179B sets the mark is unknown.
+  The stick answers that before anything is erased: its driver has the same check
+  and the same code but for how it calls the network stack. If the stick answers
+  over this adapter, 4.1 should too. The other shared adapter, 00:e0:4c:68:23:c3,
+  is a Realtek one (RTL8152 or RTL8153, by freebsd-bs1.md's list; not read from
+  it here). 4.1's `if_ure` has both. On the A100, FreeBSD found such an adapter as
+  `ure0`; no record shows that it carried the network there. So it is the fallback,
+  but an untried one.
+  The ASIX one also went silent on the X13 three times, under Linux, in long
+  downloads or restores (steamos.md, mint27.md). Only `adopt` downloads much here.
+- **Disk.** Micron 2300 (MTFDHBA256TDV), 256,060,514,304 bytes, 512-byte sectors,
+  serial 214532A60C34, a plain NVMe disk: `nvme` and `nvd` are in 4.1's kernel.
+- **Firmware.** UEFI (Lenovo N2YET45W, 1.34), Secure Boot off, since FreeBSD's
+  unsigned loader starts.
+- **USB.** Two controllers, both known to 4.1: the X13's own ports, and the
+  Thunderbolt one with the hub and the adapter. The sticks go in the X13's own
+  ports: behind the hub a stick once dropped off the bus.
 - **Disk names.** 4.1 calls the NVMe disk `nvd0`, the stick `nda0`. bko-holt
   maps one to the other in the restore.
 
@@ -465,6 +489,50 @@ WEAR_TAG=midnightbsd:g7 TMPDIR=$W/tmp MIDNIGHTBSD_MEDIA=$B/media-4.1.0 \
   $B/stick-g7.img ~/backotter-work/img-media/freebsd-15.2 $W >$B/g7-ufs.log 2>&1 </dev/null
 ```
 
+#### The X13's own run, from a disk with FreeBSD on it
+
+`bs1-qemu-x13.py` does "The run" below, step by step, with the tools in
+`~/backotter-work/midnightbsd-x13/`. It starts from what the X13 has: a disk of
+its size, FreeBSD 15.2 on ZFS with the same partitions sector for sector, that
+system's boot entry, and a 16 GB lane drive that is still the FreeBSD installer.
+
+**First try, 2026-12-27: FAIL**, on one file and on the network part.
+
+- The install over FreeBSD held: the pool's labels, the old partitions and
+  FreeBSD's boot entry were gone, and MidnightBSD booted by itself.
+- `verify` found `/etc/host.conf` changed: the same bytes, a new time. That is
+  MidnightBSD's own doing, not the restore's; the strict comparison before the
+  restored system's first boot found no difference. Its `rc.d/nsswitch` writes the
+  file anew at any boot where it is older than `/etc/nsswitch.conf`, and the first
+  boot after an install leaves it so. The second boot settles it. The earlier
+  rehearsals had one more boot before the backup and never saw it. So "The run"
+  has a **restart after `adopt`**. The file was not added to the churn list.
+- With a USB network adapter and no other link, SSH didn't answer. QEMU's adapter
+  got no address: its driver told the system of no link, and MidnightBSD asks for
+  an address when a link comes up. This says nothing for or against the X13's
+  adapter, whose driver does watch its link. The network part now tests what QEMU
+  can show: the adapter's modules load by themselves, and a port whose link comes
+  up only after the boot gets its address.
+
+**Second try, the same evening, with the restart: PASS**, every step.
+
+| step | time in QEMU |
+|---|---|
+| `format-lane --yes`, `stage --rescue` | 9 s, 22 s |
+| install, `wait-host` | about a minute, 49 s |
+| `adopt`, `restart` | 375 s, 44 s |
+| `tools --from`, `stage`, `preflight` | 6 s, 27 s, 4 s |
+| `phase1` | 130 s |
+| `cycle`, one round | 291 s; `verify` PASS, 48,453 files, 0 unexpected, no layout difference |
+
+Not covered: the X13's firmware, its USB adapter and its driver, the two real
+sticks, and the F12 menu (the rehearsal starts the stick by the firmware's own
+entry for it).
+
+Logs: chopin `/bkoscratch/midnightbsd-g7-wt/ufs-over-freebsd/` (`run1-fail`,
+`run2-pass`, and `x13.sh`, the command). To repeat it, copy this branch's tree and
+`~/backotter-work/midnightbsd-x13/` to a farm host.
+
 ### Known gap: a cleared `uarch` flag on ZFS
 
 ZFS sets the archive flag, `uarch`, on every file it writes. rustic-bko records
@@ -483,22 +551,150 @@ fix it in rustic_core, by asking `statfs` again about the directory a nullfs
 mount names as its source (`f_mntfromname`). An OS branch makes no fork commits,
 so that is for the main machine or Bigfoot.
 
-### What the person at the X13 does
+### The run (written 2026-12-27, not started)
 
-1. Take the Linux stick out, and every other USB disk. The guard refuses the run
-   if it sees a disk it doesn't know.
-2. Plug the FreeBSD stick and the X13's own lane drive (a 16 GB "Generic Flash
-   Disk", 2F95738A, since 2026-12-27; the PNY stays the A100's) into the X13's
-   own USB ports. The first time, format the drive: `backshot1 --on x13-bsd
-   format-lane 2F95738A`, then again with `--yes`, before `stage --rescue`.
-3. Plug a network cable into the X13's own port (or use the shared USB adapter).
-   It needs the internet: `adopt` downloads packages.
-4. Switch on, press F12, and pick the FreeBSD stick in its **UEFI** form. The
-   later boots need nobody.
-5. Leave the stick and the drive in until the run ends. Before pulling the drive:
-   `backshot1 --on x13-bsd release-drive`.
+#### What it erases
 
-The run ERASES the X13's internal disk (214532A60C34).
+| Disk | Serial | What is on it now | When it goes |
+|---|---|---|---|
+| The X13's internal disk, Micron, 256 GB | **214532A60C34** | the user's own FreeBSD 15.2 on ZFS (pool `zroot`, 1.2 GB used): the account `m`, its SSH key pair `/home/m/.ssh/id_ed25519`, `x13-setup.sh`, `x13-local.sh`, the Wi-Fi settings | at the install, and again at the restore |
+| The 16 GB stick, "Generic Flash Disk" | **2F95738A** | the FreeBSD 15.2 installer | at `format-lane --yes` |
+
+Nothing of either comes back. The rescue stick (PNY, 07188A90D1861099) is
+started from, and isn't erased.
+
+**The user's yes comes first.** The earlier OK (2026-12-27, "run G7 on x13 once
+the merge is pushed") was for a disk that held a test install. Since then the
+user put their own FreeBSD there. So the run waits until the user writes, in the
+chat, something that names both disks and what is on the first:
+
+> Yes: erase the X13's disk 214532A60C34, with my own FreeBSD on it, and the
+> stick 2F95738A.
+
+**No program asks for this.** `x13-bsd.conf`, `bs1-lane` and
+`midnightbsd-bootstrap.sh` check which disk it is, by its serial, and that nothing
+on it is mounted or imported. None of them looks at whose system it holds. The rule
+to stop at "data that doesn't look like a test install" is CLAUDE.md's, and the
+session keeps it, not a script: in the rehearsal the bootstrap went straight over
+such a FreeBSD. As long as that FreeBSD is running, BackShot1's steps can't touch
+it, since its keys don't log in there. From the stick, nothing holds them back.
+
+#### What the person at the X13 does
+
+1. Write the yes above in the chat. Copy anything you want to keep from the X13
+   first. *You see:* Claude says that it is ready for the sticks.
+2. Shut the X13 down. *You see:* the screen and the power light go off.
+3. Take the PNY stick out of Bigfoot. Put it in one of the X13's **own** USB
+   ports, not in the hub. Leave the charger and the USB network adapter, with its
+   cable, plugged in. Leave the 16 GB stick out for now, and any other USB disk.
+4. Switch on, press F12 at once, and choose the PNY stick ("USB 2.0 FD").
+   *You see:* lines of white text for a minute or two, then BackOtter's rescue
+   menu. Choose nothing there.
+5. Put the 16 GB stick in the X13's **other** own USB port. *You see:* perhaps a
+   line or two of text. Nothing else happens yet.
+6. Write "ready" in the chat, and leave the X13 alone, with its lid open. *You
+   see:* it restarts by itself four times in about half an hour: twice into a text
+   login that says MidnightBSD, once into BackOtter's menu, and once more into
+   MidnightBSD's login. Type nothing.
+7. If Claude writes that it can't reach the X13, take the USB network adapter out,
+   and put the other one (the Realtek, 00:e0:4c:68:23:c3) in its place, with the
+   same cable. *You see:* its lights come on.
+8. When Claude writes that it is done, take both sticks out. *You see:* a text
+   login that says MidnightBSD.
+
+If the X13 comes back up in MidnightBSD where Claude waits for the stick, Claude
+asks for step 4 again. Nothing else should need a person.
+
+#### What the controller does, in order
+
+On Bigfoot, from this worktree (`~/git/backotter-os-midnightbsd`): the conf and
+the scripts are this branch's. The tools are the ones rehearsed below, in
+`~/backotter-work/midnightbsd-x13/` (its `MANIFEST` has their commits and sums).
+Every `bs` step takes the X13's claim on Chopin by itself.
+
+    cd ~/git/backotter-os-midnightbsd
+    T=~/backotter-work/midnightbsd-x13
+    export BS1_STATE=$T/state
+    bs() { testvm/realworld/backshot1/backshot1 --on x13-bsd "$@"; }
+    K=~/.ssh/backshot1 B=/mnt/bs1-backup/backshot1
+    s1() { ssh -i $K/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=bs1-thinkpad \
+        -o UserKnownHostsFile=$K/known_hosts "$@"; }
+
+**A. Before the person starts** (nothing on the X13 is touched):
+
+    sha256sum $T/tools/bko-holt $T/tools/rustic-bko     # as MANIFEST says
+    (cd $T/tools/midnightbsd/media && sha256sum -c SHA256SUMS)
+    bs claim show                                       # free
+
+**B. The stick is up** (person's step 4). These only read. If `find-rescue` gets
+no answer within 5 minutes of the menu, the adapter is the suspect ("The
+hardware", above): the person's step 7, and `find-rescue` again. Nothing has been
+erased yet.
+
+    bs find-rescue                                      # RESCUE=ADDRESS
+    R=$(cat $BS1_STATE/rescue-ip); export BS1_HOST=$R
+    s1 backotter@$R 'for d in $(sysctl -n kern.disks); do mdo diskinfo -v $d | grep -E "ident|descr|mediasize"; done; mdo gpart show; mdo zpool import'
+    s1 backotter@$R 'ifconfig ue0; kldstat | grep -E "axge|ure"'      # which adapter carries this
+
+**The gate.** Go on only if (1) the user's yes, in the words above, is in the
+chat; (2) the disks are 214532A60C34, 07188A90D1861099 and, once it is in,
+2F95738A, and no other; (3) the X13's disk holds what the yes names: `efi`,
+`freebsd-boot`, `freebsd-swap`, `freebsd-zfs` and one pool, `zroot`. Anything
+else on it: stop and ask. Never `zpool import` with a name: that would write to
+the user's pool.
+
+**C. The 16 GB stick** (person's step 5):
+
+    bs format-lane 2F95738A                             # shows it: 16 GB, "Generic Flash Disk"
+    bs format-lane 2F95738A --yes                       # ERASES 2F95738A
+    bs stage --rescue $T/tools
+
+**D. The install:**
+
+    s1 backotter@$R "mdo sh $B/midnightbsd/midnightbsd-bootstrap.sh 214532A60C34 ufs $B/midnightbsd/media $B/keys x13"   # ERASES 214532A60C34, at once
+    s1 backotter@$R 'mdo cat /var/run/backotter/midnightbsd-install.exit'            # again until it says 0
+    s1 backotter@$R 'mdo tail -n 3 /var/run/backotter/midnightbsd-install.out'       # BKO-MIDNIGHTBSD-INSTALL-OK
+    bs reboot
+    bs wait-host                                        # MidnightBSD 4.1.0
+
+**E. The backup and the restore:**
+
+    s1 root@$R 'ifconfig ue0; kldstat | grep axge'      # the adapter, by if_axge
+    bs adopt                                            # downloads packages: 3 to 6 min
+    bs restart                                          # not to be left out: see the rehearsal
+    bs tools --from $T/tool-root
+    bs stage $T/tools
+    bs preflight                                        # UNLOCK=none, PREFLIGHT OK
+    bs phase1                                           # RUN=midnightbsd-4.1.0-STAMP
+    bs cycle RUN 1 --erase-serial 214532A60C34          # ERASES 214532A60C34 again, restores, verifies: PASS
+    bs release-drive                                    # SAFE TO PULL
+    bs claim release
+
+#### Stopping safely
+
+| When | How to stop | What is left |
+|---|---|---|
+| Before C | do nothing more; the person restarts the X13 without the stick | the user's FreeBSD and the installer stick, as they were |
+| C | let `format-lane` end, then the same | the user's FreeBSD as it was; the 16 GB stick is erased |
+| D, once the bootstrap has said "started" | don't: let it end (about a minute) | the user's FreeBSD is gone from its first seconds. An install that failed has left no system: run D again from the stick |
+| After D, or between two steps of E | `bs release-drive`, then `s1 root@$R 'shutdown -p now'` | a working MidnightBSD |
+| During `phase1` | let it end (some minutes): stopping the driver doesn't stop it on the X13. Then `bs release-drive` | MidnightBSD as it was |
+| During `cycle` | let the round end. If the driver dies in the restore, the restore goes on by itself: wait until `s1 backotter@$R 'mdo cat /var/run/backotter/restore.exit'` prints a number. 0: `bs reboot`, `bs wait-host`, `bs verify RUN`. Else, or if the X13 was switched off: the stick by F12, `bs find-rescue`, `bs phase2 RUN` | the backup on 2F95738A is whole whatever happens to the disk |
+
+#### If the network fails after the install
+
+The X13 has no socket of its own, so its USB adapter is the only way in, and
+root's password is locked, so nobody can log in at the keyboard.
+
+1. If `bs wait-host` runs out: `unset BS1_HOST` and run it again. It then looks
+   for the X13 by the adapter's MAC, should the router have given it another
+   address.
+2. Else the person's step 7, the other adapter: the install asks for an address on
+   every port, also one that is plugged in later.
+3. Else the person does step 4 again: the stick answered over its adapter before.
+   From it, `mdo fsck_ffs -p /dev/nda0p2`,
+   `mdo mount -r /dev/nda0p2 /mnt`, and read `/mnt/var/log/messages`; then unmount
+   it and `bs reboot`.
 
 ## Sources (read through the GitHub API, plus the ISO above)
 
@@ -614,7 +810,7 @@ applies as is:
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
 | G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4). Both PASS and approved 2026-12-27 |
-| G7 | BackShot1 on a testbed (the X13), only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS. Built and rehearsed in QEMU 2026-12-27; not run on the machine |
+| G7 | BackShot1 on a testbed (the X13), only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS. Built and rehearsed in QEMU 2026-12-27, also over a FreeBSD like the one now on the X13; not run on the machine: it waits for the user's yes ("The run") |
 | G8 | The row in `bs1-all.md`, and a memory note | — |
 
 What this needs from the main machine, by the CLAUDE.md rules: publishing the

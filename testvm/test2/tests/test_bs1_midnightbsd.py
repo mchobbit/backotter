@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -270,6 +271,41 @@ class Rehearsal(unittest.TestCase):
                            capture_output=True, text=True, timeout=20)
         self.assertNotEqual(r.returncode, 0)
         self.assertRegex(r.stderr, re.escape("--tool-root"))
+
+
+class X13Rehearsal(unittest.TestCase):
+    """bs1-qemu-x13.py, the run's own rehearsal."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("bs1_qemu_x13", str(BS1 / "bs1-qemu-x13.py"))
+        cls.m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+        try:
+            loader.exec_module(cls.m)
+        finally:
+            sys.dont_write_bytecode = keep
+
+    def test_seed_edits_apply(self):
+        root = RW.parent.parent
+        for name, old, new in self.m.SEED_EDITS:
+            self.assertEqual((root / name).read_text().count(old), 1, f"{name}: {old}")
+            self.assertNotEqual(old, new)
+
+    def test_tables_and_entries(self):
+        text = ("=>       40  500118112  nda0  GPT  (238G)\n"
+                "         40     532480     1  efi  (260M)\n"
+                "     532520       1024     2  freebsd-boot  (512K)\n"
+                "     533544        984        - free -  (492K)\n"
+                "     534528    4194304     3  freebsd-swap  (2.0G)\n"
+                "    4728832  495388672     4  freebsd-zfs  (236G)\n"
+                "  500117504        648        - free -  (324K)\n")
+        self.assertEqual(self.m.gpt_table(text), self.m.X13_TABLE)
+        nv = {"entries": {"0001": (True, "UEFI QEMU QEMU USB HARDDRIVE BKOBSDLANE01 PciRoot(0x0)"),
+                          "0002": (True, "UEFI QEMU QEMU USB HARDDRIVE BKOBSDSTICK1 PciRoot(0x0)"),
+                          "0003": (True, "FreeBSD HD(1,GPT)/File(x)")}}
+        self.assertEqual(self.m.stick_entry(nv, "BKOBSDSTICK1"), "0002")
+        self.assertIsNone(self.m.stick_entry(nv, "OTHER"))
 
 
 if __name__ == "__main__":

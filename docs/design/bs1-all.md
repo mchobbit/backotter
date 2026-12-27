@@ -117,15 +117,15 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 16
-bootstrap rows, 12 more set aside (rows.json `waiting`, below). The
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 17
+bootstrap rows, 11 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
 
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
-| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 3 bootstrap (1194) |
+| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 4 bootstrap (1228) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 14 library, 3 bootstrap (716) |
 | g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 10 bootstrap (995) |
 
@@ -133,7 +133,7 @@ The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
 bootstrap row's is install + 10 (first boot, stage, adopt) + R's two rounds
 + B, with 20 min for an install no run has measured; each row's `notes` says
-which. The a100 lane is the longest: all but three of its rows are library
+which. The a100 lane is the longest: all but four of its rows are library
 runs, which go back to the A100 by Decision 2. g3's comes next, a quarter
 of it Nobara's LVM run (`lib-nobara-lvm-g3`, its 100 GiB raw volume sent
 both ways). Typing waits aren't
@@ -172,7 +172,7 @@ from one testbed (README, "The server on Bigfoot") will be slower with three.
 - **Bootstrap row, B,** where rows.json lists it: as the library row's B,
   with `--load-wipes`. It is "cheap" when it costs machine time only: every
   bootstrap row whose restored boot needs nobody has B; the family A rows
-  (pearOS, Peppermint and SparkyLinux), typed at every boot,
+  (pearOS, Peppermint, SparkyLinux and Parrot), typed at every boot,
   don't.
 - **After each A, R and B:** `entries` (the firmware's boot entries,
   counted) and `xcheck RUN ID...` (the row's `extra_checks`, below).
@@ -290,8 +290,8 @@ testbed has sets it aside with `waiting`:
 - 16 are covered by a library row (no reinstall): debian14, deepin, gentoo
   (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, nitrux, obarun, pika,
   slackware, steamos, tuxedo, void-zbm.
-- 16 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lmde7, lubuntu, mint27, mx, nobara,
-  pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
+- 17 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lmde7, lubuntu, mint27, mx, nobara,
+  parrot, pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
@@ -299,10 +299,9 @@ testbed has sets it aside with `waiting`:
   `lib-nobara-g3` (2026-12-20, the installer's btrfs layout) and
   `lib-nobara-lvm-g3` (2026-12-21, the default layout: LVM with the raw
   volume); `bs-nobara` stays, as the default layout's install.
-- 12 wait: mocaccino, openmandriva, openmamba, parrot, q4os and antix came
+- 11 wait: mocaccino, openmandriva, openmamba, q4os and antix came
   with their OS branches' early merge (2026-12-25), before their gates
-  (docs/os-branches.md), and no testbed has run them but parrot (by hand, PASS
-  on the A100, 2026-12-27: docs/design/parrot.md); openkylin's two layouts
+  (docs/os-branches.md), and no testbed has run them; openkylin's two layouts
   (merged that day too, the gate met with the custom one) ran on the A100 by
   hand and have no estimate; xubuntu has its support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
@@ -363,7 +362,9 @@ many rows of each lane need a person.
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
   Alpine LUKS (one each), Lubuntu, MX 25.4 and LMDE 7 (their installs,
-  typed at the first boot only); then Aeon, the canary (the newest L, the first
+  typed at the first boot only), Parrot (every boot; here, not on g3, where
+  its login screen hangs from the second boot on, restored or not:
+  docs/design/parrot.md); then Aeon, the canary (the newest L, the first
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
   systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
   restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
@@ -390,8 +391,9 @@ The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
 boot comes after an install of about 20 min (est.). By est_min (typed waits
 not counted): a100's five typed boots fall in the first 80 min, about 15 min
-apart, then the first boots of Lubuntu, MX and LMDE near 95, 150 and 200
-(Guix's GRUB, if it asks, near 255); x13's eight in the first 215 min,
+apart, then the first boots of Lubuntu, MX and LMDE near 95, 150 and 200,
+then Parrot's three (first boot, the restart after adopt, R's boot) from
+about 245 to 265 (Guix's GRUB, if it asks, near 290); x13's eight in the first 215 min,
 15 to 25 min apart but about 75 between Kubuntu's first boot and pearOS's;
 g3's seven over about 345 min: one at each bootstrap's first boot, 50 to 90
 min apart (each install, then its hands-free R and B), and Peppermint's three
@@ -1003,7 +1005,7 @@ succeeds. Now per row, not per run:
   on its UPS, and the Mac driving none of the three testbeds.
 - **At the start:** type the disk passphrase when a push asks: an old
   library run's is mybig512's, a bootstrap's the testbed's own
-  `keys/disk-passphrase`; the push says which. About 10 prompts on a100, 8 on
+  `keys/disk-passphrase`; the push says which. About 13 prompts on a100, 8 on
   x13 and 7 on g3 (rows.json's `prompts` per typed boot, counted over each
   row's typed boots).
 - **Any time:** a push that a testbed shows no system: boot its stick (F12;

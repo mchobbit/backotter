@@ -648,7 +648,9 @@ the fsmeta/judge review.
 
 ## Not done here
 
-- `docs/design/bs1-all.md` has no Parrot row yet.
+- The `bs-parrot` row of `testvm/realworld/backshot1/bs1-all/rows.json` (lane
+  a100, I and R, filled in 2026-12-27) has not been run by bs1-all yet, nor
+  its extra check `luks-uuid`.
 - No Test2 cell for Parrot, and the parrot7 guest is not published (see
   "The parrot7 guest").
 - bs1-adopt, bs1-common and bs1-luks need no Parrot branch: the rehearsal

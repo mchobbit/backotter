@@ -692,6 +692,9 @@ GONE, NOPOINT, SUBS_OFF = "is lost", "no open point names what became", "restore
 
 SOCK, SET_ASIDE, RPMDB = "srv/planted.sock", "var/log/anaconda/journal.log", "usr/lib/sysimage/rpm/rpmdb.sqlite"
 NO_PLACE = "the backup has attributes for it, but it wasn't restored: No such file or directory (os error 2) (set 0)"
+A_SOCKET = "it is a socket, which star can't store.  The program that uses it normally makes a new one when it starts (set 0)"
+MAYBE = "it is listed, and isn't in the set: it was gone or unreadable when Mondo came to it, or it is a socket, which star can't store (set 0)"
+DEV_MAYBE = "a device that was gone when Mondo came to it, or a socket, which star can't store (set 0)"
 SV, FU, ZN, RPC, QUEUE = "debian13-sv", "fedora44-uefi", "zorin18", "var/lib/nfs/rpc_pipefs", "dev/mqueue/nilfs-cleanerq-64771"
 FE, RPMDB = "fedora44", "usr/lib/sysimage/rpm/rpmdb.sqlite"
 KN, ZO, NE, EL, UB, RO = "debian13-4kn", "zorin18-ext4", "neon24", "elementary8", "ubuntu26-uefi", "rocky10-old"
@@ -855,12 +858,21 @@ PLANTS = [
     ("a socket that star refused", RO, mended(socket(SOCK)), None, ""),
     ("a socket that Mondo listed and star didn't refuse", RO, socket(SOCK, star=False), "COMPARE", f"files: missing.*{SOCK}"),
     ("a file that star is said to have refused as a socket", RO, several(lose("etc/hostname"), lambda c: setattr(c.files, "sockets", {"etc/hostname"})), "COMPARE", "files: missing.*etc/hostname"),
-    ("unpack.out: no place for a socket's attributes", RO, mended(several(socket(SOCK), not_as(f"/{SOCK}: {NO_PLACE}"))), None, ""),
-    ("unpack.out: no place for the attributes of a socket that star didn't refuse", RO, several(socket(SOCK, star=False), not_as(f"/{SOCK}: {NO_PLACE}")), "COMPARE", "unpack.*attributes for it"),
+    ("unpack.out: a second line for a socket, about its attributes", RO, several(socket(SOCK), not_as(f"/{SOCK}: {NO_PLACE}")), "COMPARE", "unpack.*attributes for it"),
     ("unpack.out: no place for a file's attributes", RO, several(lose("etc/hostname"), not_as(f"/etc/hostname: {NO_PLACE}")), "COMPARE", "unpack.*attributes for it"),
-    # bko-mondo's own fault: a socket was neither.  Turn this round once it says so.
+    # What bko-mondo says of it, and what it said until 2026-12-27: a socket was neither.
+    ("unpack.out: a socket is called one", RO, mended(several(socket(SOCK), not_as(f"/{SOCK}: {A_SOCKET}"))), None, ""),
     ("unpack.out: a socket is called gone or unreadable", RO, several(socket(SOCK), not_as(f"/{SOCK}: it is listed, and isn't in the set: gone or unreadable at the time (set 0)")),
      "COMPARE", "unpack.*gone or unreadable"),
+    ("unpack.out: a socket that star named is called only a possible one", RO, several(socket(SOCK), not_as(f"/{SOCK}: {MAYBE}")), "COMPARE", "unpack.*or it is a socket"),
+    ("unpack.out: a socket that star didn't refuse is called one", RO, several(socket(SOCK, star=False), not_as(f"/{SOCK}: {A_SOCKET}")), "COMPARE", "unpack.*it is a socket"),
+    ("unpack.out: a file is called a socket", RO, several(lose("etc/hostname"), lambda c: setattr(c.files, "sockets", {"etc/hostname"}), not_as(f"/etc/hostname: {A_SOCKET}")),
+     "COMPARE", "unpack.*it is a socket"),
+    ("unpack.out: what was gone, or a socket, in a star set", RO, mended(not_as(f"/srv/planted: {MAYBE}")), None, ""),
+    ("unpack.out: ... of a file that is there", RO, not_as(f"/etc/hostname: {MAYBE}"), "COMPARE", "unpack.*or it is a socket"),
+    ("unpack.out: ... and in an afio set, which can have sockets", KN, not_as(f"/srv/planted: {MAYBE}"), "COMPARE", "unpack.*or it is a socket"),
+    ("unpack.out: a device that was gone, or a socket, in a star set", RO, mended(not_as(f"/dev/planted: {DEV_MAYBE}")), None, ""),
+    ("unpack.out: ... and in an afio set", KN, not_as(f"/dev/planted: {DEV_MAYBE}"), "COMPARE", "unpack.*or a socket"),
     ("room set aside, which star saved as a hole", RO, mended(aside()), judge.READ, f"files: holes gained.*{SET_ASIDE}: source 0 blocks of holes; archive 2048; restored 2048"),
     ("room set aside, in two places", RO, mended(aside(mapped=((1 << 19, 1 << 20), (1 << 21, (1 << 19) + 7728)))), judge.READ, f"files: holes gained.*{SET_ASIDE}: .*archive 2048; restored 2048"),
     ("room set aside, and the source wrote to the file since", RO, mended(aside(late=True)), judge.READ, f"files: holes gained.*{SET_ASIDE}: .*archive 2048; restored 2048"),

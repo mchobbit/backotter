@@ -32,6 +32,8 @@ pub struct Later {
     /// Paths that came more than once: the set the last one is from, `None`
     /// for the big files.
     replaced: BTreeMap<RelPath, Option<u32>>,
+    /// Paths that a set should have had and hasn't, which is on the report.
+    missing: BTreeSet<RelPath>,
     /// The files' names, and star's ACLs.
     links: Links,
     /// Of all but `links`.
@@ -87,6 +89,14 @@ impl Later {
             self.replaced.insert(path.clone(), set);
         }
         fits
+    }
+
+    /// PATH is on the report as one that wasn't in its set.  What doesn't fit
+    /// goes unnoted: then its attributes get a line of their own.
+    pub fn missing(&mut self, path: RelPath) {
+        if !self.missing.contains(&path) && self.fits(path.bytes().len()) {
+            self.missing.insert(path);
+        }
     }
 
     /// Whether PATH in SET's lists is an object a later one replaced.
@@ -216,10 +226,12 @@ struct Found<'p> {
     is: Metadata,
 }
 
-/// `None`: it isn't there, which is on the report unless ASIDE.
+/// `None`: it isn't there, which is on the report unless ASIDE.  For a path that
+/// LATER knows as missing one line is enough, and the report has it already.
 fn find<'p>(
     target: &mut Target,
     path: &'p RelPath,
+    later: &Later,
     aside: bool,
     report: &mut Report,
 ) -> Result<Option<Found<'p>>, Stopped> {
@@ -231,7 +243,8 @@ fn find<'p>(
         Ok(f) => Ok(Some(f)),
         Err(e) => {
             let e = unless_fatal(target, path, "looking at it", e)?;
-            if aside {
+            let known = e.kind() == io::ErrorKind::NotFound && later.missing.contains(path);
+            if aside || known {
                 return Ok(None);
             }
             let text = format!("the backup has attributes for it, but it wasn't restored: {e}");
@@ -264,7 +277,7 @@ fn xattr_block(
     if later.is_gone(&path, report.set) {
         return Ok(());
     }
-    let Some(at) = find(target, &path, b.attrs.is_empty(), report)? else {
+    let Some(at) = find(target, &path, later, b.attrs.is_empty(), report)? else {
         return Ok(());
     };
     cut_names(target, &path, &at, b, report)?;
@@ -424,7 +437,7 @@ fn acl_block(
     // The list has nearly every file: one with nothing but its mode and
     // owner loses nothing here when it isn't there.
     let nothing = acl::is_minimal(&b.access) && b.default.is_empty();
-    let Some(at) = find(target, &path, nothing, report)? else {
+    let Some(at) = find(target, &path, later, nothing, report)? else {
         return Ok(());
     };
     for (what, name, listed, is) in [
@@ -525,7 +538,7 @@ pub fn finish(
             continue;
         };
         let before = report.incomplete_list().items().len();
-        let Some(at) = find(target, path, false, report)? else {
+        let Some(at) = find(target, path, later, false, report)? else {
             continue;
         };
         for (attr, value) in &acls.values {
@@ -868,6 +881,24 @@ mod tests {
         let want = [Code::Xattr, Code::NoSuchPath, Code::BadName, Code::Xattr];
         assert_eq!(codes(&r), (want.to_vec(), vec![Code::DeviceGone]));
         assert_eq!(r.counts.xattrs, 2);
+
+        // What the report has as missing from its set has its line already.
+        let mut later = Later::default();
+        later.missing(rel("gone"));
+        later.missing(rel("dev/gone"));
+        let x = |n: &str| XattrBlock {
+            path: n.into(),
+            attrs: vec![(b"user.x".to_vec(), b"1".to_vec())],
+        };
+        for (n, more) in [("gone", 0), ("dev/gone", 0), ("gone2", 1), ("f/gone", 1)] {
+            let before = codes(&r).0.len();
+            later.missing(rel("f"));
+            xattr_block(&mut target, &x(n), &later, &mut r).unwrap();
+            assert_eq!((codes(&r).0.len() - before, codes(&r).1.len()), (more, 1));
+        }
+        // One that is there all the same, from another set, gets them.
+        xattr_block(&mut target, &x("f"), &later, &mut r).unwrap();
+        assert_eq!(get(b"user.x").as_deref(), Some(&b"1"[..]));
     }
 
     #[test]

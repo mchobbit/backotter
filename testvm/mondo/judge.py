@@ -345,6 +345,10 @@ class Files:
         """Whether P can have been gone when Mondo came to it, or not one that it reads."""
         return p not in self.a or self.busy(p) or p in self.mounted or self.under(p)
 
+    def refused(self, p):
+        """Whether P is a socket that star said it can't store, and that didn't come back."""
+        return p in self.sockets and self.a.get(p, {}).get("type") == "socket" and p not in self.b
+
     def renamed(self, p):
         """Whether P is on the source what another name in its directory is in the
         backup, as cups makes X.O of X."""
@@ -1429,11 +1433,12 @@ def dumps(d, testvm, f, out):
 # the document that names it.  All else that it says is COMPARE.
 SAYS = [
     (r"part of a name with a newline in it, which Mondo can't back up", lambda f, p, m: f.half(p), OPTIONS),
+    # (Of a socket these aren't right: it was neither.  bko-mondo said it of one until 2026-12-27,
+    # and had a second line for it, about its attributes.)
     (r"it is listed, and isn't in the set: gone or unreadable at the time", lambda f, p, m: f.half(p) or f.gone(p), OPTIONS),
-    # (A socket was neither gone nor unreadable: the words above aren't right of one, so they
-    # stay COMPARE until bko-mondo says it.)
-    (r"the backup has attributes for it, but it wasn't restored: No such file or directory \(os error 2\)",
-     lambda f, p, m: p in f.sockets and f.a.get(p, {}).get("type") == "socket" and p not in f.b, f"{UNPACK}, star sets"),
+    (r"it is listed, and isn't in the set: it was gone or unreadable when Mondo came to it, or it is a socket, which star can't store",
+     lambda f, p, m: f.star and p not in f.sockets and (f.half(p) or f.gone(p)), OPTIONS),
+    (r"it is a socket, which star can't store\.  The program that uses it normally makes a new one when it starts", lambda f, p, m: f.refused(p), f"{UNPACK}, star sets"),
     # (Of a mounted snap's file the source's record has nothing: a snap is one file there.)
     (r"a hard link: \d+ of its (\d+) names are together in the backup, the others are separate files or weren't backed up",
      lambda f, p, m: len(f.a.get(p, {}).get("links") or ()) == int(m[1]) or p not in f.a and any(p.startswith(x + "/") for x in f.snaps), f"{UNPACK}, Hard links"),
@@ -1443,6 +1448,8 @@ SAYS = [
     (r"it has a swap signature, so it was written without holes", lambda f, p, m: p in f.swaps, f"{UNPACK}, Holes"),
     (r"security\.selinux: Not supported \(os error 95\)", lambda f, p, m: f.on_fat(p), f"{UNPACK}, FAT"),
     (r"a device that was gone when Mondo came to it", lambda f, p, m: p.startswith("dev/") and p not in f.b, f"{UNPACK}, Results"),
+    (r"a device that was gone when Mondo came to it, or a socket, which star can't store",
+     lambda f, p, m: f.star and p.startswith("dev/") and p not in f.b and p not in f.sockets, f"{UNPACK}, Results"),
     (r"the set is whole; the \d+ bytes after its end aren't part of it and weren't used .*", lambda f, p, m: f.star, f"{UNPACK}, Sets that star wrote twice"),
     (r"the backup has no checksum for .*: damage there can't be seen", lambda f, p, m: True, f"{UNPACK}, Damage"),
 ]
@@ -1576,7 +1583,7 @@ def said(d, f, guest, earlier, out):
     items, bad = check["incomplete"], []
     for i in items["items"]:
         p = i["path"].lstrip("/")
-        if i["code"] == "newline_name" and f.half(p) or i["code"] == "not_in_set" and (f.half(p) or f.gone(p)):
+        if i["code"] == "newline_name" and f.half(p) or i["code"] == "not_in_set" and (f.half(p) or f.gone(p) or f.refused(p)):
             out.append(("named", "check", 1, f"{i['code']} [{OPTIONS}]", f"{i['path']}: {i['text'][:200]}"))
         else:
             bad.append(i)

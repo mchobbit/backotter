@@ -3,6 +3,7 @@
 
 use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, no_slash};
+use crate::layout::gather;
 use crate::links::Links;
 use crate::lists::{AclList, ListError, XattrList, unread};
 use crate::media::{Format, Media, Place, SetFile};
@@ -25,20 +26,29 @@ pub fn run(
     mut room: Option<&mut Room>,
 ) -> Report {
     let mut r = Report::default();
-    known(media, &mut r);
+    let told = known(media, &mut r);
     let mut done = 0u64;
     for s in &media.sets {
         if let Some(room) = room.as_deref_mut() {
             room.next_set();
         }
         progress.at(&format!("file set {}", s.number), done, true);
-        set(media, s, tools, &mut r, room.as_deref_mut(), &mut |at| {
-            progress.at(
-                &format!("file set {}", s.number),
-                done.saturating_add(at),
-                false,
-            );
-        });
+        let star = told.of(s.format);
+        set(
+            media,
+            s,
+            star,
+            tools,
+            &mut r,
+            room.as_deref_mut(),
+            &mut |at| {
+                progress.at(
+                    &format!("file set {}", s.number),
+                    done.saturating_add(at),
+                    false,
+                );
+            },
+        );
         done = done.saturating_add(s.size);
     }
     if let Some(room) = room.as_deref_mut() {
@@ -86,9 +96,27 @@ pub fn no_checksum(media: &Media, report: &mut Report) {
     }
 }
 
+/// What Mondo's log says of single files.
+#[derive(Debug, Default)]
+pub struct Told {
+    sockets: Sockets,
+}
+
+/// The sockets that star named as ones it can't store, as paths below the root.
+/// Without a log, or with one that can't be read, none are known.
+pub type Sockets = HashSet<Vec<u8>>;
+
+impl Told {
+    /// What `Listing::unseen` wants to know of a set of this FORMAT.  afio
+    /// stores sockets, so there one that isn't in the set was gone as well.
+    pub fn of(&self, format: Format) -> Option<&Sockets> {
+        (format == Format::Star).then_some(&self.sockets)
+    }
+}
+
 /// What the media themselves say isn't there: all that can be told before
 /// the sets are read, so a dry run says it too.
-pub fn known(media: &Media, report: &mut Report) {
+pub fn known(media: &Media, report: &mut Report) -> Told {
     for n in &media.notes {
         report.note(n.clone());
     }
@@ -107,6 +135,11 @@ pub fn known(media: &Media, report: &mut Report) {
         report.note(Item::general(Code::SplitLink, text));
     }
     known_lists(media, report);
+    // `layout` has a note where there is no log.
+    let log = gather::log(media).unwrap_or_default();
+    Told {
+        sockets: log.sockets.iter().map(|n| key(n)).collect(),
+    }
 }
 
 /// Attribute lists that should be there.  The xattr lists have the ACLs too
@@ -170,6 +203,7 @@ fn known_lists(media: &Media, report: &mut Report) {
 fn set(
     media: &Media,
     s: &SetFile,
+    star: Option<&Sockets>,
     tools: &Tools,
     r: &mut Report,
     room: Option<&mut Room>,
@@ -206,7 +240,7 @@ fn set(
             r.incomplete(Item::general(Code::SetDamaged, text).in_set(n));
         }
     }
-    for (is_loss, item) in listing.iter().flat_map(|l| l.unseen(damaged)) {
+    for (is_loss, item) in listing.iter().flat_map(|l| l.unseen(damaged, star)) {
         if is_loss {
             r.incomplete(item.in_set(n));
         } else {
@@ -536,8 +570,13 @@ impl Listing {
     }
 
     /// What the set hasn't, for the report; true: it is a loss.  DAMAGED:
-    /// the set couldn't be read to its end.
-    pub fn unseen(&self, damaged: bool) -> impl Iterator<Item = (bool, Item)> + '_ {
+    /// the set couldn't be read to its end.  STAR: it is one of star's, with the
+    /// sockets that star named (`Told::of`).
+    pub fn unseen<'a>(
+        &'a self,
+        damaged: bool,
+        star: Option<&'a Sockets>,
+    ) -> impl Iterator<Item = (bool, Item)> + 'a {
         self.lines.iter().filter(|l| !l.seen).map(move |l| {
             if l.loose && l.key.is_empty() {
                 let text = "the file list has an empty line, which comes from a name with a \
@@ -545,15 +584,32 @@ impl Listing {
                             isn't known";
                 return (true, Item::general(Code::NewlineName, text));
             }
-            let (loss, code, text) = if damaged {
+            let dev = l.key.starts_with(b"dev/");
+            let socket = !l.loose && star.is_some_and(|s| s.contains(&l.key));
+            let (loss, code, text) = if socket {
+                let text = "it is a socket, which star can't store.  The program that uses it \
+                            normally makes a new one when it starts";
+                (!dev, Code::NotInSet, text)
+            } else if damaged {
                 let text = "it is listed, and wasn't found before the damage";
                 (true, Code::AfterDamage, text)
             } else if l.loose {
                 let text = "part of a name with a newline in it, which Mondo can't back up";
                 (true, Code::NewlineName, text)
-            } else if l.key.starts_with(b"dev/") {
-                let text = "a device that was gone when Mondo came to it";
+            } else if dev {
+                let text = match star {
+                    None => "a device that was gone when Mondo came to it",
+                    Some(_) => {
+                        "a device that was gone when Mondo came to it, or a socket, which star \
+                         can't store"
+                    }
+                };
                 (false, Code::DeviceGone, text)
+            } else if star.is_some() {
+                // Nothing in the backup has the file's type.
+                let text = "it is listed, and isn't in the set: it was gone or unreadable when \
+                            Mondo came to it, or it is a socket, which star can't store";
+                (true, Code::NotInSet, text)
             } else {
                 let text = "it is listed, and isn't in the set: gone or unreadable at the time";
                 (true, Code::NotInSet, text)
@@ -590,7 +646,9 @@ mod tests {
                 l.see(n.as_bytes());
             }
             let text = |i: Item| (i.code, i.path.map(|p| String::from_utf8(p).unwrap()));
-            l.unseen(damaged).map(|(loss, i)| (loss, text(i))).collect()
+            l.unseen(damaged, None)
+                .map(|(loss, i)| (loss, text(i)))
+                .collect()
         };
         let piece = |p: Option<&str>| (true, (Code::NewlineName, p.map(ToString::to_string)));
         // "/x", and "/x" with a newline at its end, in a set with the root:
@@ -608,6 +666,51 @@ mod tests {
         // A list of the user's own.
         assert_eq!(unseen("a|x|x", &["a", "x"], false), []);
         assert_eq!(unseen("/a|/a/|/x|//x", &["a", "x"], false), []);
+    }
+
+    #[test]
+    fn a_path_is_called_a_socket_only_where_star_said_so() {
+        let names = ["/s", "/gone", "/dev/s", "/dev/gone", "s"];
+        let l = Listing::new(names.map(|n| n.as_bytes().to_vec()).into());
+        let said = |damaged, star: Option<&Sockets>| -> Vec<_> {
+            let of = |(loss, i): (bool, Item)| {
+                let name = String::from_utf8(i.path.unwrap()).unwrap();
+                let is = i.text.contains("is a socket, which");
+                let sure = is && !i.text.contains("or it is");
+                let maybe = !sure && i.text.contains("socket");
+                (name, loss, i.code, sure, maybe)
+            };
+            l.unseen(damaged, star).map(of).collect()
+        };
+        let row = |n: &str, loss, code, sure, maybe| (n.to_owned(), loss, code, sure, maybe);
+        // afio stores them, so there it can't be the reason.
+        let piece = row("s", true, Code::NewlineName, false, false);
+        let want = [
+            row("dev/gone", false, Code::DeviceGone, false, false),
+            row("dev/s", false, Code::DeviceGone, false, false),
+            row("gone", true, Code::NotInSet, false, false),
+            row("s", true, Code::NotInSet, false, false),
+            piece.clone(),
+        ];
+        assert_eq!(said(false, None), want);
+        let told = Told {
+            sockets: [b"s".to_vec(), b"dev/s".to_vec()].into(),
+        };
+        assert!(told.of(Format::Afio).is_none());
+        let star = told.of(Format::Star);
+        let want = [
+            row("dev/gone", false, Code::DeviceGone, false, true),
+            row("dev/s", false, Code::NotInSet, true, false),
+            row("gone", true, Code::NotInSet, false, true),
+            row("s", true, Code::NotInSet, true, false),
+            piece,
+        ];
+        assert_eq!(said(false, star), want);
+        // Damage took the others; these were never there.
+        let got = said(true, star);
+        let after = |n: &str| row(n, true, Code::AfterDamage, false, false);
+        assert_eq!((&got[0], &got[2]), (&after("dev/gone"), &after("gone")));
+        assert_eq!((&got[1], &got[3]), (&want[1], &want[3]));
     }
 
     #[test]

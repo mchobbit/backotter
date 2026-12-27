@@ -703,7 +703,8 @@ in a file that had holes before.  The user approved the restored output on 2026-
   each attribute it sets, and a `=` in a name costs none of its own (star's
   names, below): the time goes with the list's unpacked length.
 - A path in a list that isn't in the target: `no_such_path`.  Only `unpack`
-  can tell; `check` doesn't compare the lists' paths with the sets.
+  can tell; `check` doesn't compare the lists' paths with the sets.  A path that the
+  report already has as missing from its set gets no second line for its attributes.
 - A path that comes in two sets gets the attributes of the last one's lists
   only, since it's another object than the first.  A directory is the same
   object and gets both.
@@ -800,9 +801,11 @@ signs.
 - Owner by number, never by name.
 - star stores no sockets: listed and not in the set, so reported.  Seen on `rocky9`, with
   `/var/lib/gssproxy/default.sock`, which its service makes anew.  star says so in the log on
-  the medium: `unsupported file type 'socket'. Not dumped.`  **The report has the wrong
-  reason** (open): it says "gone or unreadable at the time", and the socket was neither.  It
-  also has a second line for the same path, that its attributes have no place.
+  the medium: `unsupported file type 'socket'. Not dumped.`  No other record of the backup has
+  the type of a file that isn't in its set.  So the report calls it a socket only if star
+  named it there.  Without that (no log, a damaged one, other words of another star) it says
+  that the file was gone or unreadable, or is a socket.  afio does store sockets, so for its
+  sets the report never says this.
 
 star 1.6 refuses the `-xattr` Mondo gives it, so real star sets come from an
 older star.  None was available; everything here is from star 1.6 with
@@ -921,8 +924,9 @@ Nor can it be seen that a file had just 65537 names ("afio sets").
 
 Each whole set is compared with its `filelist.N`.  A name that isn't in the
 set is `not_in_set`: the file vanished, or couldn't be read, or afio failed.
-Under `/dev` it's only a note (`device_gone`): the kernel makes those nodes
-anew at each boot, and some vanish during any backup.  A line that doesn't
+In a star set it can also be a socket ("star sets", above).
+Under `/dev` it's only a note (`device_gone`, or `not_in_set` for a socket that star
+named): the kernel makes those nodes anew at each boot, and some vanish during any backup.  A line that doesn't
 start with `/` is a piece of a name with a newline (`newline_name`); Mondo can't
 back such files up.  It's never taken for a file the set has, though one can
 have that very path.  An empty line is such a piece too, of a name that ends in

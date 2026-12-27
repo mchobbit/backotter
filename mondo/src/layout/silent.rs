@@ -612,6 +612,8 @@ fn sources(b: &Backup, each: bool) -> Vec<String> {
         exclude: _,
         left_out: _,
         excluded: _,
+        // Only `check` and `unpack` want these.
+        sockets: _,
     } = log;
     assert!(notes.is_empty());
     // They go with their directory.

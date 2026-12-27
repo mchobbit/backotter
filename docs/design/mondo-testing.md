@@ -1281,10 +1281,11 @@ of a layout.
   Known to be such: `debian13-4kn`, `elementary8` and `kali` of stage 2, and `fedora44-uefi`
   of stage 3.  Two old records, one of each side, still fit each other.
 
-  One line stays `COMPARE` until `bko-mondo` is mended: it calls the socket "gone or
-  unreadable".  `unpacked-test.py DIR` plants faults in the records of that run.  With the
-  plants for all this `judge-test.py` has 373 tests on stage 2 (SUB is `judged-a7a36efe`:
-  the cells themselves have older reports) and 52 on stage 3 (`judged-final`), none wrong.
+  Two lines of that run's own report stay `COMPARE`: it is from before `bko-mondo` was mended
+  (2026-12-27), and calls the socket "gone or unreadable".  `unpacked-test.py DIR` plants
+  faults in the records of that run.  With the plants for all this `judge-test.py` has 381
+  tests on stage 2 (SUB is `judged-a7a36efe`: the cells themselves have older reports) and 81
+  on stage 3 (`judged-final`), none wrong.
 - **A layout** that is refused, with a code and status 3, is no failure.  With any other
   end but 0 and 4, `layout-result` and the result say `FAILED`.
 - **A backup that never ends**: Mondo asks some questions without end, and its log fills the

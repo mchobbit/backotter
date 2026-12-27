@@ -494,6 +494,9 @@ user's own FreeBSD: ask again before anything erases it.
   itself wouldn't mount at start (`canmount=noauto`, no real mount point) is
   looked into read-only and named, as on Linux; if it holds files, the rest is
   backed up and the run ends PARTIAL.
+- **D8** (user, 2026-12-27).  "Unless the OS explicitly makes something
+  impossible, all promises must be identical", on the Linux stick and the BSD
+  sticks alike.  More work or another design is no reason for a difference.
 - **D7** (user, 2026-12-27: offer the repair).  When the quick repair of
   partition 4 isn't enough after a power cut, the program explains, repairs
   only after `YES`, then checks the older backups.

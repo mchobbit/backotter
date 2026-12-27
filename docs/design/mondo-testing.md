@@ -1264,8 +1264,10 @@ backup by 3.3", below.
   onto.  With `debian13-sv` `unpack` says so of 4 paths, and they come back without it.  That is
   the test's doing.  `unpacked.py` takes it as a reason only for a path that was on a btrfs,
   had the property, lost nothing else, and is on no btrfs now, by `fsmeta.py`'s word for each
-  file.  The run of 2026-12-27 is from before that rule: its report says `COMPARE`, and judged
-  again it is `READ`.
+  file.  `unpack`'s own report must also say of that same path that the property is not
+  supported.  A property that is lost without a word stays `COMPARE`, and `unpacked-test.py`
+  takes such lines out of the report to try it.  The run of 2026-12-27 is from before that
+  rule: its report says `COMPARE`, and judged again it is `READ`.
 - **`rocky9`, the first run** (2026-12-27): every regular file that the system hadn't written
   to since came back with the source's contents.  What else differed, and why:
   - a socket, which star doesn't store; and room that journald had set aside, which star saves

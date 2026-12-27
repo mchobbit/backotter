@@ -23,12 +23,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import judge  # noqa: E402
 
 SETUP = "test set-up"
+PROPERTY = "btrfs.compression: Not supported (os error 95)"
 TWICE = "mondo-unpack.md, The ESP twice"
 # Right only where the records show the second copy.  judge.py has no rule for this note.
 judge.SAYS += [(
     r"a second copy of the files of the EFI system partition \((/dev/\S+)\)\.  While Mondo ran, that partition was mounted at /boot/efi and also here, .*",
     lambda f, p, m: p == "efi" and m[1].encode() in f.twice and any(x.startswith("efi/") for x in f.sets), TWICE),
-    (r"btrfs\.compression: Not supported \(os error 95\)", lambda f, p, m: f.no_btrfs(p), SETUP)]
+    (re.escape(PROPERTY), lambda f, p, m: f.no_btrfs(p), SETUP)]
 
 
 def mondo_log(d):
@@ -46,6 +47,13 @@ def stand_ins(d):
             json.dump({"note": "no real one: unpacked.py made it for judge.py", **what}, f)
 
 
+def no_property(d):
+    """The paths, as bko-mondo shows them, that `unpack` says it couldn't give PROPERTY."""
+    text = open(f"{d}/restore/unpack.out", encoding="utf-8", errors="surrogateescape").read()
+    part = re.search(r"^Not as in the backup \(\d+\):\n((?:  .*\n)*)", text, re.M)
+    return set(re.findall(rf"^  /(.*): {re.escape(PROPERTY)}(?: \(set \d+\))?$", part[1], re.M)) if part else set()
+
+
 class Files(judge.Files):
     def __init__(self, d, testvm):
         super().__init__(d, testvm)
@@ -57,13 +65,14 @@ class Files(judge.Files):
                       and (b"systemd-1", b"/efi", b"autofs") in at}
         if self.twice:
             self.mounted.append("efi")
+        self.refused_property = no_property(d)
 
     def rule(self, kind, p):
         if kind == "extra" and p == "lost+found":
             return "of the new ext4", SETUP
         if kind == "selinux" and self.on_fat(p) and not self.label(p, self.a):
             return "the label that the kernel shows on a FAT, which isn't one here", SETUP
-        if kind == "other-xattr" and self.no_btrfs(p):
+        if kind == "other-xattr" and self.no_btrfs(p) and judge.shown(p) in self.refused_property:
             return "btrfs's own property btrfs.compression: the target here is no btrfs", SETUP
         if self.twice and (p == "efi" or p.startswith("efi/")):
             return self.second(kind, p)

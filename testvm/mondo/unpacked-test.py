@@ -154,6 +154,36 @@ def attributes(side, **new):
     return path(FEWER, side, xattrs={k.replace("_", "."): v for k, v in new.items()})
 
 
+def unsaid(*paths):
+    """`unpack` is silent of the property of PATHS: no line, and the count goes with it."""
+    def change(t):
+        for p in paths:
+            t, n = re.subn(rb"(?m)^  /%s: btrfs\.compression: .*\n" % re.escape(p.encode()), b"", t)
+            assert n == 1, f"{p} isn't in the report"
+        return re.sub(rb"(?m)^Not as in the backup \((\d+)\):$", lambda m: b"Not as in the backup (%d):" % (int(m[1]) - len(paths)), t)
+    return change
+
+
+def as_note(t):
+    """The line of FEWER is among the notes, not among what isn't as in the backup."""
+    line = re.search(rb"(?m)^  (/%s: btrfs\.compression: .*)$" % FEWER.encode(), t)[1].decode()
+    return note(line)(unsaid(FEWER)(t))
+
+
+def instead(t):
+    """The line of FEWER names another file."""
+    return t.replace(b"  /%s: btrfs" % FEWER.encode(), b"  /%s-not: btrfs" % FEWER.encode())
+
+
+# Name, what is changed in the report, and the row.
+UNSAID = [
+    ("the property is lost, and unpack says nothing of it", unsaid(FEWER), "COMPARE", LOST),
+    ("... of two", unsaid(PACKED, FEWER), "COMPARE", "files: other-xattr 2 no document.*srv/packed, srv/packed/fewer$"),
+    ("... but of another file", instead, "COMPARE", LOST),
+    ("... but as a note only", as_note, "COMPARE", LOST),
+    ("... but of another fault", lambda t: t.replace(b"/%s: btrfs.compression: Not supported (os error 95)" % FEWER.encode(), b"/%s: btrfs.compression: No space left on device (os error 28)" % FEWER.encode()), "COMPARE", LOST),
+]
+# Name, what is planted, and the row.
 PROPERTIES = [
     ("the records as they are: a btrfs on ext4", None, "named", "files: other-xattr 4 btrfs's own property.*the target here is no btrfs"),
     ("... and unpack's report", None, "named", "unpack 4 Not as in the backup: btrfs.compression: Not supported.*test set-up"),
@@ -221,6 +251,7 @@ def main(d):
         plants.append(("a disk's /dev", None, lambda t: t.replace(b"devtmpfs on /dev type devtmpfs ", b"/dev/vda9 on /dev type ext4 "), None, "COMPARE", "files: extra 2 no document.*blkid.tab"))
     elif PACKED in judge.listed(d)[0]:
         plants = [(name, plant, None, None, word, says) for name, plant, word, says in PROPERTIES]
+        plants += [(name, None, None, out, word, says) for name, out, word, says in UNSAID]
         plants.append(("the log doesn't list the subvolume", None, lambda t: re.sub(rb"(?m)^ID \d+ gen \d+ top level 5 path <FS_TREE>/@old\n", b"", t), None, "known gap", "subvolume @old .*does not list it"))
     else:
         plants = [*((name, plant, None, None, word, says) for name, plant, word, says in PLANTS),

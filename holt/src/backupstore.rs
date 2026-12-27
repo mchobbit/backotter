@@ -1,0 +1,642 @@
+//! The backup store: the one layout every place that keeps backups uses
+//! (docs/design/backup-store.md), here for the BSD rescue sticks
+//! (docs/design/freebsd-stick-backup.md, build step 4).  On Linux
+//! bko-store (Python) and bko-backup write it; the files are the same.
+//!
+//! ```text
+//! <top of the file system>/backotter/
+//!   README.txt              what this is
+//!   store.json              {"format": "backotter-store", "schema": 1, "created": ...}
+//!   machines/<install-id>/
+//!     repo/                 the rustic repository (rustic-bko makes it)
+//!     backups.txt           a line for each backup
+//!     excluded.txt          the folders the last backup left out, if any
+//!     README.txt            the machine, its disks, how to restore it
+//!     logs/<UTC stamp>/     each run's logs
+//! ```
+//!
+//! What says whether a backup was checked is its snapshot's tag
+//! (`UNCHECKED`), and the repository wins over the store's files.  A run:
+//!
+//! 1. `Store::open`, `Store::machine`; rustic-bko makes or opens `repo_path`;
+//!    `Machine::new_log` gives the run's folder.
+//! 2. `system::system_json`; rustic-bko backs up with the tag `UNCHECKED`,
+//!    and `Machine::record_unchecked` takes its `snapshots --json`.
+//! 3. The read-back check passes, rustic-bko removes the tag, and
+//!    `Machine::record_checked` takes its `snapshots --json`.
+//! 4. A run that fails after step 1: `Machine::write_backups_txt`, when the
+//!    repository can still be read.
+//!
+//! Nothing here runs a command or knows a file system: what differs between
+//! systems comes in through `scan::Host` and `Readme::restore`.  Nothing
+//! here takes a password.  How a file is written, so that a power cut
+//! leaves the old one or the new one: `files`.
+//!
+//! Left out, against bko-store: what only Linux sticks need (moving an old
+//! stick's folder, `q46`; raw volumes, `raw-*`; `gaps`; the root folder's
+//! own metadata, `root-meta` and `root-compare`).
+
+pub mod cmd;
+mod files;
+pub mod scan;
+pub mod snaps;
+pub mod system;
+
+use crate::json::{self, Obj};
+use crate::report::{human, rfc3339};
+use scan::clean;
+use snaps::Snapshot;
+use std::path::{Path, PathBuf};
+
+/// The store's folder at the top of its file system, and what is in it.
+pub const STORE: &str = "backotter";
+pub const STORE_JSON: &str = "store.json";
+pub const README: &str = "README.txt";
+pub const MACHINES: &str = "machines";
+pub const REPO: &str = "repo";
+pub const BACKUPS_TXT: &str = "backups.txt";
+pub const EXCLUDED_TXT: &str = "excluded.txt";
+pub const LOGS: &str = "logs";
+/// store.json's `format` and `schema`.
+pub const FORMAT: &str = "backotter-store";
+pub const SCHEMA: u64 = 1;
+
+/// The most of one of the store's own files read back.
+const FILE_MAX: u64 = 1 << 20;
+
+/// The store's own README.txt: bko-store's, byte for byte.
+const STORE_README: &str = "\
+BackOtter backups.
+
+This folder holds the backups BackOtter made of one or more computers, one
+folder per computer under machines/, named by the computer's install ID
+(/var/lib/backotter/install-id on it, or root-<UUID> for a computer that never
+ran BackOtter: its root filesystem's UUID).
+
+Each machines/<ID>/ has:
+  repo/         a rustic repository (restic reads it too), encrypted with the
+                password set when it was made.  The password is stored nowhere:
+                without it, nobody can read these backups.
+  README.txt    the computer's name, its system and disks, and how to restore it
+  backups.txt   one line per backup: its name, whether its read-back check
+                passed (\"checked\"), the computer's name, the snapshot's ID
+  logs/         each backup run's logs
+
+Each backup (snapshot) carries the computer's disk layout in
+/.bko-holt/system.json, so it can be restored onto empty disks by itself.
+
+To restore: boot the computer from a BackOtter rescue stick and choose the
+restore; it finds this folder on the disks it can see.  By hand, see the
+computer's README.txt.
+";
+
+/// Whether ID can name a machine's folder: letters, digits, `.`, `_` and
+/// `-`, at most 64, not starting with a dot.
+pub fn valid_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+// ---- the store ---------------------------------------------------------------
+
+/// A store, open for writing: `backotter/` at the top of a file system.
+#[derive(Debug)]
+pub struct Store {
+    path: PathBuf,
+    repaired: bool,
+}
+
+impl Store {
+    /// The store at the top of the file system mounted at TOP, each part
+    /// made that is missing; NOW, seconds since 1970, is `created` in a new
+    /// store.json.  A README.txt that is there stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// TOP isn't a folder; something in the way is a link or of the wrong
+    /// kind; store.json is another program's or a later `BackOtter`'s; or a
+    /// write failed.
+    pub fn open(top: &Path, now: u64) -> Result<Self, String> {
+        if !files::is_dir(top)? {
+            return Err(format!("{} isn't there", top.display()));
+        }
+        let path = top.join(STORE);
+        files::make_dir(&path)?;
+        let p = path.join(STORE_JSON);
+        let mut repaired = false;
+        let mut ours = false;
+        if let Some(b) = files::read(&p, FILE_MAX)? {
+            if let Ok(v) = json::parse(String::from_utf8_lossy(&b).trim()) {
+                check_store_json(&v).map_err(|e| format!("{} {e}", p.display()))?;
+                ours = true;
+            }
+            repaired = !ours;
+        }
+        if !ours {
+            let v = Obj::new()
+                .set("format", FORMAT)
+                .set("schema", SCHEMA)
+                .set("created", rfc3339(now));
+            files::write(&p, v.build().pretty().as_bytes(), 0o644)?;
+        }
+        let r = path.join(README);
+        if files::read(&r, FILE_MAX)?.is_none() {
+            files::write(&r, STORE_README.as_bytes(), 0o644)?;
+        }
+        files::make_dir(&path.join(MACHINES))?;
+        Ok(Self { path, repaired })
+    }
+
+    /// `.../backotter`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether `open` found a store.json that wasn't JSON (cut short, or
+    /// overwritten) and wrote a new one: without it no scan lists the
+    /// store's backups.
+    pub fn repaired(&self) -> bool {
+        self.repaired
+    }
+
+    /// The folder of the machine ID, made when missing.
+    ///
+    /// # Errors
+    ///
+    /// ID can't name one, something else is there, or it can't be made.
+    pub fn machine(&self, id: &str) -> Result<Machine, String> {
+        if !valid_id(id) {
+            return Err(format!("{id:?} can't name a machine's folder"));
+        }
+        let path = self.path.join(MACHINES).join(id);
+        files::make_dir(&path)?;
+        Ok(Machine {
+            path,
+            id: id.to_string(),
+        })
+    }
+}
+
+/// What store.json V is instead of one this program writes into.
+fn check_store_json(v: &json::Value) -> Result<(), String> {
+    if v.get_str("format") != Some(FORMAT) {
+        return Err("isn't BackOtter's: this folder is left alone".into());
+    }
+    match v.get_u64("schema") {
+        Some(SCHEMA) => Ok(()),
+        Some(n) if n > SCHEMA => Err(format!(
+            "is a newer BackOtter's (schema {n}, this one writes {SCHEMA}): use a newer stick image"
+        )),
+        _ => Err("has no schema this program knows".into()),
+    }
+}
+
+// ---- a machine's folder --------------------------------------------------------
+
+/// A folder a backup left out: its contents aren't in the backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excluded {
+    path: String,
+    bytes: u64,
+}
+
+impl Excluded {
+    /// PATH (absolute), and the BYTES its contents take.
+    ///
+    /// # Errors
+    ///
+    /// PATH isn't absolute, or has a control character in it, which
+    /// excluded.txt (a line each) can't hold.
+    pub fn new(path: &str, bytes: u64) -> Result<Self, String> {
+        if !path.starts_with('/') || path.chars().any(char::is_control) {
+            return Err(format!("{path:?} can't be left out by its name"));
+        }
+        Ok(Self {
+            path: path.to_string(),
+            bytes,
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The tag its snapshot carries.
+    pub fn tag(&self) -> String {
+        format!("excluded:{}", snaps::tag_name(&self.path))
+    }
+}
+
+/// What the machine's README.txt says of it and of its last backup.
+#[derive(Debug, Default)]
+pub struct Readme<'a> {
+    pub hostname: Option<&'a str>,
+    /// The system's name ("FreeBSD 15.1-RELEASE").
+    pub os: &'a str,
+    /// The run's stamp (`snaps::stamp`), its folder's name in `logs/`.
+    pub stamp: &'a str,
+    /// The disks backed up, a line each: name, size, model, serial.
+    pub disks: &'a [String],
+    /// The folders left out by choice.
+    pub excluded: &'a [Excluded],
+    /// What else the backup lacks ("the contents of the ZFS volume
+    /// tank/vm"): with any, it is PARTIAL.
+    pub missing: &'a [String],
+    /// How to restore by hand, a line each, for the system the stick runs:
+    /// mounting the store, then bko-holt.
+    pub restore: &'a [String],
+}
+
+/// The machine README.txt R says for the folder ID, whose checked snapshot
+/// is SNAPSHOT.  The lines `Machine:`, `Last backup:` and `Checked
+/// snapshot:` are bko-stick-backup's, which other programs read.
+fn readme_text(r: &Readme<'_>, id: &str, snapshot: &str) -> String {
+    let one = |s: &str| clean(s, 400).unwrap_or_default();
+    let host = r.hostname.and_then(|h| clean(h, 64));
+    let mut t = vec![
+        "BackOtter: this machine's backups, made by bko-stick-backup on its rescue stick.".into(),
+        String::new(),
+    ];
+    if !r.missing.is_empty() {
+        t.push(format!(
+            "The last backup ({}) is PARTIAL.  It lacks:",
+            one(r.stamp)
+        ));
+        t.extend(r.missing.iter().map(|m| format!("  {}", one(m))));
+        t.push(String::new());
+    }
+    if !r.excluded.is_empty() {
+        t.push(format!(
+            "NOT BACKED UP by the last backup ({}): the contents of",
+            one(r.stamp)
+        ));
+        let folder = |e: &Excluded| format!("  {} ({})", one(&e.path), human(e.bytes));
+        t.extend(r.excluded.iter().map(folder));
+        t.push("Their folders are in the backup, empty.  Back them up separately.".into());
+        t.push(String::new());
+    }
+    t.extend([
+        format!(
+            "Machine:     {}, {}",
+            host.as_deref().unwrap_or("no hostname"),
+            one(r.os)
+        ),
+        format!("Folder:      {id}"),
+        format!(
+            "Last backup: {} (UTC), checked by reading all of it back",
+            one(r.stamp)
+        ),
+        format!("Checked snapshot: {snapshot}"),
+        String::new(),
+        "Disks backed up:".into(),
+    ]);
+    t.extend(r.disks.iter().map(|d| format!("  {}", one(d))));
+    t.push(README_REST.into());
+    // As given, but for what isn't a line's: its indent is kept.
+    let plain = |l: &String| l.chars().filter(|c| !c.is_control()).collect::<String>();
+    t.extend(r.restore.iter().map(|l| format!("  {}", plain(l))));
+    t.push("logs/ has each run's log and its disk layout (layout.json).\n".into());
+    t.join("\n")
+}
+
+/// The machine README.txt between its disks and the restore by hand.
+const README_REST: &str = "
+repo/ is a rustic repository, encrypted with the password typed when it was
+made.  That password is stored nowhere, on the stick or anywhere else: without
+it, nobody (BackOtter included) can read this backup.  backups.txt lists its
+backups; one marked \"unchecked\" didn't pass its read-back check.
+
+Each backup carries this machine's disk layout, at /.bko-holt/system.json.
+
+To restore this machine (it ERASES the disks it restores onto):";
+
+/// A machine's folder in a store.
+#[derive(Debug)]
+pub struct Machine {
+    path: PathBuf,
+    id: String,
+}
+
+impl Machine {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The repository's path, whether or not there is one.
+    pub fn repo_path(&self) -> PathBuf {
+        self.path.join(REPO)
+    }
+
+    /// Whether the repository is there: `rustic-bko init` finished it.
+    pub fn has_repo(&self) -> bool {
+        self.repo_path().join("config").is_file()
+    }
+
+    /// backups.txt, written anew from the repository's SNAPS.  HOSTNAME: the
+    /// machine's name, for every line; else each snapshot's own.
+    ///
+    /// # Errors
+    ///
+    /// It can't be written; the old one is then as it was.
+    pub fn write_backups_txt(
+        &self,
+        snaps: &[Snapshot],
+        hostname: Option<&str>,
+    ) -> Result<(), String> {
+        files::write(
+            &self.path.join(BACKUPS_TXT),
+            snaps::backups_txt(snaps, hostname).as_bytes(),
+            0o644,
+        )
+    }
+
+    /// The backup just made, first saved as FIRST, recorded as unchecked in
+    /// backups.txt.  SNAPS: the repository's, listed after the backup.  The
+    /// machine's README.txt stays the last checked backup's.
+    ///
+    /// # Errors
+    ///
+    /// SNAPS has no such snapshot; it isn't tagged `UNCHECKED` (a stopped run
+    /// would leave it looking checked); or the write failed.
+    pub fn record_unchecked(
+        &self,
+        snaps: &[Snapshot],
+        first: &str,
+        hostname: Option<&str>,
+    ) -> Result<(), String> {
+        let s = find(snaps, first)?;
+        if !s.unchecked() {
+            return Err(format!(
+                "snapshot {} isn't tagged {}",
+                s.id,
+                snaps::UNCHECKED
+            ));
+        }
+        self.write_backups_txt(snaps, hostname)
+    }
+
+    /// The backup first saved as FIRST recorded as checked: excluded.txt,
+    /// README.txt, then backups.txt.  SNAPS: the repository's, listed after
+    /// the tag was removed.  The ID the snapshot has now.
+    ///
+    /// # Errors
+    ///
+    /// SNAPS has no such snapshot, or it is still tagged `UNCHECKED`:
+    /// nothing is written then.  Or a write failed: the next run, or
+    /// calling this again, puts the files right.
+    pub fn record_checked(
+        &self,
+        snaps: &[Snapshot],
+        first: &str,
+        readme: &Readme<'_>,
+    ) -> Result<String, String> {
+        let s = find(snaps, first)?;
+        if s.unchecked() {
+            return Err(format!(
+                "snapshot {} is still tagged {}",
+                s.id,
+                snaps::UNCHECKED
+            ));
+        }
+        let p = self.path.join(EXCLUDED_TXT);
+        if readme.excluded.is_empty() {
+            files::remove(&p)?;
+        } else {
+            let line = |e: &Excluded| format!("{}\t{}\n", e.bytes, e.path);
+            let t: String = readme.excluded.iter().map(line).collect();
+            files::write(&p, t.as_bytes(), 0o644)?;
+        }
+        files::write(
+            &self.path.join(README),
+            readme_text(readme, &self.id, &s.id).as_bytes(),
+            0o644,
+        )?;
+        self.write_backups_txt(snaps, readme.hostname)?;
+        Ok(s.id.clone())
+    }
+
+    /// The folders the last checked backup left out (excluded.txt), to
+    /// offer again.  A line that makes no sense is passed over.
+    ///
+    /// # Errors
+    ///
+    /// The file is there but can't be read.
+    pub fn excluded(&self) -> Result<Vec<Excluded>, String> {
+        let Some(b) = files::read(&self.path.join(EXCLUDED_TXT), FILE_MAX)? else {
+            return Ok(Vec::new());
+        };
+        Ok(String::from_utf8_lossy(&b)
+            .lines()
+            .filter_map(|l| {
+                let (n, p) = l.split_once('\t')?;
+                Excluded::new(p, n.parse().unwrap_or(0)).ok()
+            })
+            .collect())
+    }
+
+    /// A new folder for the logs of the run that started at STAMP
+    /// (`snaps::stamp`), `logs/STAMP`; with `-2`, `-3`, ... after it when
+    /// there is one already (a PC whose clock is wrong).
+    ///
+    /// # Errors
+    ///
+    /// It can't be made.
+    pub fn new_log(&self, stamp: &str) -> Result<PathBuf, String> {
+        if !valid_id(stamp) {
+            return Err(format!("{stamp:?} isn't a run's stamp"));
+        }
+        let logs = self.path.join(LOGS);
+        files::make_dir(&logs)?;
+        for n in 1..1000 {
+            let p = logs.join(if n == 1 {
+                stamp.to_string()
+            } else {
+                format!("{stamp}-{n}")
+            });
+            if std::fs::symlink_metadata(&p).is_err() {
+                files::make_dir(&p)?;
+                return Ok(p);
+            }
+        }
+        Err(format!("{} has too many runs of {stamp}", logs.display()))
+    }
+}
+
+fn find<'a>(all: &'a [Snapshot], first: &str) -> Result<&'a Snapshot, String> {
+    snaps::renamed(all, first).ok_or_else(|| format!("the repository has no snapshot {first}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snaps::tests::{listed, sid};
+    use super::*;
+    use crate::testutil::TempDir;
+
+    const NOW: u64 = 1_798_365_723; // 2026-12-27T10:02:03Z
+
+    fn text(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn a_new_store_and_the_same_again() {
+        let t = TempDir::new("bkstore-new");
+        let s = Store::open(t.path(), NOW).unwrap();
+        let j = t.path().join("backotter/store.json");
+        assert_eq!(
+            text(&j),
+            "{\n  \"format\": \"backotter-store\",\n  \"schema\": 1,\n  \"created\": \"2026-12-27T10:02:03Z\"\n}\n"
+        );
+        assert!(!s.repaired() && s.path().join("machines").is_dir());
+        let r = s.path().join("README.txt");
+        std::fs::write(&r, "mine").unwrap();
+        let was = text(&j);
+        Store::open(t.path(), NOW + 9).unwrap();
+        assert_eq!((text(&j), text(&r)), (was, "mine".into()), "kept");
+        assert!(Store::open(&t.path().join("none"), NOW).is_err());
+    }
+
+    #[test]
+    fn a_damaged_store_json_is_written_anew_and_a_foreign_one_never() {
+        let t = TempDir::new("bkstore-damaged");
+        Store::open(t.path(), NOW).unwrap();
+        let j = t.path().join("backotter/store.json");
+        for cut in ["", "{\n  \"format\": \"backo", "\0\0\0\0"] {
+            std::fs::write(&j, cut).unwrap();
+            assert!(Store::open(t.path(), NOW).unwrap().repaired(), "{cut:?}");
+            assert!(!Store::open(t.path(), NOW).unwrap().repaired());
+        }
+        for (other, why) in [
+            (r#"{"format":"other","schema":1}"#, "isn't BackOtter's"),
+            (
+                r#"{"format":"backotter-store","schema":2}"#,
+                "newer BackOtter",
+            ),
+            (r#"{"format":"backotter-store"}"#, "no schema"),
+        ] {
+            std::fs::write(&j, other).unwrap();
+            assert!(Store::open(t.path(), NOW).unwrap_err().contains(why));
+            assert_eq!(text(&j), other);
+        }
+    }
+
+    #[test]
+    fn unchecked_then_checked() {
+        let t = TempDir::new("bkstore-record");
+        let m = Store::open(t.path(), NOW)
+            .unwrap()
+            .machine("root-5f3a")
+            .unwrap();
+        assert!(!m.has_repo());
+        let when = "2026-12-27T10:02:03Z";
+        let before = snaps::parse(&listed(&[(1, when, &[snaps::UNCHECKED], None)])).unwrap();
+        let after = snaps::parse(&listed(&[(2, when, &["excluded:/home"], Some(1))])).unwrap();
+        let home = [Excluded::new("/home", 6 << 30).unwrap()];
+        let readme = Readme {
+            hostname: Some("beastie"),
+            os: "FreeBSD 15.1-RELEASE",
+            stamp: "20261227-100203",
+            disks: &["ada0  120 GB  Samsung SSD 850  S21X".into()],
+            excluded: &home,
+            missing: &["the contents of the ZFS volume tank/vm".into()],
+            restore: &[
+                "1. Boot the machine from this stick.".into(),
+                "   mount it".into(),
+            ],
+        };
+        // Not before its tag is gone, and not without the tag before that.
+        assert!(
+            m.record_checked(&before, &sid(1), &readme)
+                .unwrap_err()
+                .contains("still")
+        );
+        assert!(
+            m.record_unchecked(&after, &sid(1), None)
+                .unwrap_err()
+                .contains("isn't tagged")
+        );
+        assert!(m.record_checked(&after, &sid(5), &readme).is_err());
+        assert_eq!(std::fs::read_dir(m.path()).unwrap().count(), 0);
+
+        m.record_unchecked(&before, &sid(1), Some("beastie"))
+            .unwrap();
+        let b = m.path().join("backups.txt");
+        assert!(text(&b).ends_with("\nbko2612271002  unchecked  beastie  11111111\n"));
+        assert!(
+            !m.path().join("README.txt").exists(),
+            "no backup was checked"
+        );
+
+        assert_eq!(m.record_checked(&after, &sid(1), &readme).unwrap(), sid(2));
+        assert!(
+            text(&b).ends_with("\nbko2612271002  checked  beastie  22222222  excluded:/home\n")
+        );
+        assert_eq!(text(&m.path().join("excluded.txt")), "6442450944\t/home\n");
+        assert_eq!(m.excluded().unwrap(), home);
+        let r = text(&m.path().join("README.txt"));
+        for l in [
+            "Machine:     beastie, FreeBSD 15.1-RELEASE\n",
+            "Folder:      root-5f3a\n",
+            "Last backup: 20261227-100203 (UTC), checked by reading all of it back\n",
+            &format!("Checked snapshot: {}\n", sid(2)),
+            "is PARTIAL.  It lacks:\n  the contents of the ZFS volume tank/vm\n",
+            "the contents of\n  /home (6 GiB)\n",
+            "  1. Boot the machine from this stick.\n     mount it\nlogs/ has",
+        ] {
+            assert!(r.contains(l), "{l:?} isn't in:\n{r}");
+        }
+        // The next one leaves nothing out.
+        let whole = Readme {
+            excluded: &[],
+            missing: &[],
+            ..readme
+        };
+        m.record_checked(&after, &sid(1), &whole).unwrap();
+        assert!(!m.path().join("excluded.txt").exists());
+        assert!(m.excluded().unwrap().is_empty());
+        let r = text(&m.path().join("README.txt"));
+        assert!(
+            !r.contains("PARTIAL") && !r.contains("NOT BACKED UP"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn folders_left_out_and_their_tags() {
+        let e = Excluded::new("/mnt/My Data", 3).unwrap();
+        assert_eq!(e.tag(), "excluded:/mnt/My\\040Data");
+        for bad in ["home", "", "/a\nb", "/a\tb"] {
+            assert!(Excluded::new(bad, 0).is_err(), "{bad:?}");
+        }
+        let t = TempDir::new("bkstore-excl");
+        let m = Store::open(t.path(), NOW).unwrap().machine("x").unwrap();
+        std::fs::write(m.path().join("excluded.txt"), "12\t/a b\nrubbish\n0\trel\n").unwrap();
+        assert_eq!(m.excluded().unwrap(), [Excluded::new("/a b", 12).unwrap()]);
+    }
+
+    #[test]
+    fn names_and_logs() {
+        let t = TempDir::new("bkstore-logs");
+        let s = Store::open(t.path(), NOW).unwrap();
+        for bad in ["", ".", "..", ".x", "a/b", "a b", "a\n", &"x".repeat(65)] {
+            assert!(s.machine(bad).is_err(), "{bad:?}");
+        }
+        let m = s.machine(&"x".repeat(64)).unwrap();
+        let st = snaps::stamp(NOW);
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(m.new_log(&st).unwrap()), "20261227-100203");
+        assert_eq!(name(m.new_log(&st).unwrap()), "20261227-100203-2");
+        assert!(m.new_log("../x").is_err());
+    }
+}

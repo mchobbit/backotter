@@ -3502,6 +3502,11 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             })
             .collect();
         fit = fit::fit_each(&src.v, &targets);
+        for p in &mut fit.problems.0 {
+            if p.code == ProblemCode::DataWontFit && p.str_field("fstype").is_some() {
+                p.text.insert_str(0, super::space::nothing_written(opts));
+            }
+        }
         mapping.fitted_vgs = fit.vgs(&src.v);
         mapping.problems.extend(fit.problems.iter().cloned());
         mapping.notes.extend(fit.notes.iter().cloned());

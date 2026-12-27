@@ -1014,6 +1014,8 @@ const TAIL_MAX: usize = 20;
 /// The most warnings a run's texts are kept of, the commands' and the
 /// archiver's each: the archiver may give one a file.
 const WARNED_MAX: usize = 64;
+/// More snapshots than a btrfs of ours has.
+const MISSING_MAX: usize = 4096;
 /// The most `cmd` lines kept.
 pub const CMDS_MAX: usize = 5000;
 
@@ -1069,6 +1071,11 @@ pub struct Follow {
     /// on from once the machine has restarted.
     pub restart_next: Option<Clean>,
     pub failed: Option<Failure>,
+    /// A `failed` event with the code `snapshots_failed`: the system is
+    /// restored, but these btrfs snapshots of it aren't, or not completely.
+    pub missing: Option<Vec<Warning>>,
+    /// Of one of them something was left under another name (`kept_as`).
+    pub kept: bool,
     /// A `problems` event's codes and texts: nothing ran.
     pub problems: Option<Vec<(Clean, Clean)>>,
     pub refusal: Option<Refusal>,
@@ -1456,6 +1463,15 @@ impl Follow {
                 }
                 self.now = None;
                 self.doing = None;
+            }
+            // Every stage is through all the same.
+            "failed" if v.get_str("code") == Some("snapshots_failed") => {
+                let of = |x: &Value| Warning { cmd: true, text: Clean::line(x.get_str("text").unwrap_or("?"), cap::PROBLEM) };
+                // (The backup hasn't got the others: a warning said so.)
+                let is_one = |x: &&Value| x.get_str("state") != Some("not-in-backup");
+                let all = v.arr_at(&["missing"]).iter().filter(is_one).take(MISSING_MAX);
+                self.kept = all.clone().any(|x| x.get_str("kept_as").is_some());
+                self.missing = Some(all.map(of).collect());
             }
             "failed" => {
                 let text = Clean::text(v.get_str("text").unwrap_or("(no text)"), cap::PROBLEM);

@@ -16,6 +16,7 @@ pub(crate) mod arch;
 pub(crate) mod blockdev;
 pub(crate) mod boot;
 pub(crate) mod bootcode;
+pub(crate) mod btrfs_sizes;
 pub mod bugreport;
 pub mod bytes;
 pub(crate) mod covered;
@@ -259,6 +260,10 @@ pub struct DumpRequest {
     /// --keyboard-desktop: the users' own desktop layouts too
     /// (`sys::Sys::with_keyboard_desktop`).
     pub keyboard_desktop: bool,
+    /// Without how much each btrfs subvolume and ZFS dataset holds, which can
+    /// take a minute to measure: for a dump that is only compared with
+    /// another, or that no restore reads.
+    pub no_sizes: bool,
 }
 
 /// Why `dump_layout` wrote no layout.
@@ -372,6 +377,7 @@ pub fn dump_layout_warned(
         }
     }
     .with_keyboard_desktop(req.keyboard_desktop);
+    let sys = if req.no_sizes { sys.without_sizes() } else { sys };
     if !req.disks.is_empty() {
         for (flag, l) in [("--only-disk", &req.only), ("--exclude-disk", &req.exclude)] {
             if !l.is_empty() {

@@ -5,10 +5,11 @@ RPM distribution that descends from Mandriva, with its own installer (DrakX),
 package tool (urpmi) and security tool (msec). It is added the same way as
 Solus, Leap 16 and PikaOS. **Status: approved 2026-11-27 by the user with every recommended decision (the last section); being finished by the "Finishing plan (2026-12-01)", approved 2026-12-02.** M1,
 M2, M3 and M8 are built, and the plain BackShot1 run on the A100 passed
-(M9: "What M9 found"; its plain reboot and the Secure Boot state
-afterwards are unconfirmed, and the `--luks` run is skipped). M5 ran and
-M4 PASSed on one host; M6 is registered for `mageia10` (F19); F20's runs, M7
-(`mageia10-luks`) and part of M10 (docs) are open; the plan's Status table has the detail.
+(M9: "What M9 found"). M4, M5, M6 and
+M10 are done for `mageia10`, and F20 is closed for it (2026-12-26, "What M6
+found"). M7
+(`mageia10-luks`) and the A100's `--luks` run are done too (2026-12-26 and 27,
+"What M7 found", "What F21 found").
 
 **Conventions.** est. marks an estimate. *Check* marks a fact the sources
 leave open. The first guest (M2) settles each one before any code that
@@ -653,14 +654,52 @@ mybig512 and weren't read for this section.
   journal was written, and the panic's text wasn't captured. The initrd
   looked complete (systemd, systemd-cryptsetup, crypttab, plymouth, drm),
   and the QEMU rehearsal boots the same setup. The cause is unknown. The
-  user chose to skip it, so on the A100 `--luks` (family S) is unproven;
-  F21 says how to resume (a photo of the panic, or GRUB's recovery entry).
-- **Unconfirmed: the plain reboot of the restored disk,** which M9's row
-  asks for ("`bs1-manifest` entries from the restored reboot"). The note
-  has only the re-verify. If it wasn't done, it goes first in that
-  session's attended queue.
-- **Unconfirmed: Secure Boot.** It was off for the run, and the user was to
-  turn it back on; nothing records whether that has happened.
+  user chose to skip it. **Run again 2026-12-26: it boots, and passed**
+  ("What F21 found").
+- **The plain reboot of the restored disk: confirmed 2026-12-26 from the
+  run's own records.** Its `verify.log` (2026-12-01 10:33 UTC) has `/` on the
+  restored `nvme0n1`, "the boot finished", and the firmware having booted the
+  restored ESP's entry (`BootCurrent` 0026, `mageia`).
+- **Secure Boot: off, and never turned back on.** The A100's kernel logs from
+  2026-12-01 to 2026-12-13 say "Secure boot disabled", and so does the live
+  system on 2026-12-26.
+
+## What F21 found (2026-12-26)
+
+**BackShot1 on the A100 with `--luks`: PASS**, run
+`mageia-10-20261226-202611`. The user approved erasing the disk for this one
+run and typed the passphrase at the first boot. bko-holt 0.2.6 and rustic-bko
+0.12.0+backotter.11, the stick's.
+
+- **The install:** `mageia-bootstrap.sh --luks --detach` from the stick,
+  `BKO-MAGEIA-INSTALL-OK`, kernel 6.18.64 (6.18.60 on 2026-12-01).
+- **No panic.** Around the passphrase prompt the screen fills with kernel
+  WARNING traces from i915: "Missing case (pin_assignment == 15)",
+  `intel_tc.c:335`, for a USB-C display port (the user's photos; 4 in the
+  boot's journal). The kernel goes on after them. The passphrase was accepted
+  and the system came up. The A100's rescue logs of other systems, from
+  2026-11-19 on, have the same line.
+- **2026-12-01's "panic" was very likely this**, with the next item's wait
+  after it. That isn't proven: nobody kept that screen, and the kernel was
+  older.
+- **The two-minute wait after the passphrase is our install's doing.**
+  dracut's initqueue waits for `/dev/non-hostonly-lvm`, which never exists,
+  and only its timeout ends it. `mageia-bootstrap.sh` runs dracut in a chroot
+  whose `/run` has no `/run/initramfs`, and Mageia's dracut then makes a
+  generic initrd. A dracut run on the installed system makes one without the
+  wait: `bs1-adopt`'s did, and the initrd's time went from about 4.5 min (the typing
+  included) to 7 s. The bootstrap is unchanged; creating `/run/initramfs` there
+  would be the fix, and would need a new install rehearsal, since a host-only
+  initrd has only the drivers seen at the install.
+- **adopt:** family S (`crypt_root`). The next boot needed no typing
+  (`UNLOCK=drive`), 34 s from power-on to the end of the start.
+- **The backup:** 91,254 files, 2.7 GiB, all of its data read back.
+- **The restore:** no differences in the strict comparison before the first
+  boot. On the restored system: 99,748 files compared, 0 unexpected, the
+  layout as the source's, `UNLOCK=drive`.
+- **The plain reboot after it:** up by itself, `UNLOCK=drive`, `BootCurrent`
+  001A (`mageia`).
+- `mdmonitor.service` fails at each boot, as on the guests: there is no RAID.
 
 ## What F17 found (2026-12-03, the live dump)
 
@@ -680,7 +719,8 @@ holt/tests/corpus/README.md, testvm/test2/tests/fixtures/guest/README.md.
   /boot is on / and reformat.md allows only ext4 where GRUB reads it.
   F16's own run, mga5r on czerny, was refused the same way.
   `plan+reformat-xfs.txt` is kept as that refusal, as omarchy's are. By
-  that rule only `reformat-ext4` is left (not planned here).
+  that rule only `reformat-ext4` is left, and that is refused too: / is ext4
+  already ("Left for the Mac", 3).
 - **`L-grub` fails the real guest, a judge bug**: "GRUB's default entry isn't
   the first". grub.cfg's `08_fallback_counting` has `set default=1` under "if
   boot_counter is set and boot_success=0", and `l_grub` takes it for the
@@ -744,7 +784,8 @@ On generation `g1f1cec0145d91fe6`, with bko-holt 04bedc01:
   design: GRUB reads /boot from /, and under GRUB `--reformat` makes ext4 only
   (docs/design/reformat.md). So none is registered: no `classes.json` variant,
   no estimate, and `N_HOLT`'s 7 +reformat-TYPE cells stay 7. The corpus keeps
-  `plan+reformat-xfs.txt` as the refusal.
+  `plan+reformat-xfs.txt` as the refusal. `reformat-ext4` is refused as well,
+  since / is ext4 already ("Left for the Mac", 3).
 - The *Check* that ht1's `GV_ENTRY` sees the source's entry and that load
   keeps the ESP's partition GUID is answered by the PASSes: the restored disk
   boots on a copy of the guest's own `uefi-vars.fd`, with no fallback loader,
@@ -771,8 +812,160 @@ On generation `g1f1cec0145d91fe6`, with bko-holt 04bedc01:
 - BackShot2 skips it as it does PCLinuxOS (`sources.py` `EXCLUDE`), as "Out
   of scope" has it.
 
-Open: F20 (`t2 GuestTest2 mageia10`, `t2 HoltTest2 mageia10`, the GuestTest1
-grade), F14's second host, the Bigfoot push.
+Open then: F20 (since closed: "What M6 found"), F14's second host (since run:
+"What M4 found"), the Bigfoot push (not checked again).
+
+## What M6 found (2026-12-26, F20 closed from the records)
+
+Read from Bigfoot's Test2 ledger, the run dirs in
+`~/backotter-work/test2/runs` and the hosts' own records. No farm run was made
+for this section.
+
+**The two passes.** Both rows are valid and from committed code:
+
+| Cell | Run | Host | Commit | Image generation | Result |
+|---|---|---|---|---|---|
+| `guest:mageia10` | `t2v-20261209T2129-b77b`, 2026-12-09 23:18 UTC | clementi | b252a0032 | `g1894508959044650` | PASS: 15 PASS, 2 LIMIT, 0 FAIL |
+| `holt:mageia10` | `t2h-20261217T0526-4dde`, 2026-12-17 06:25 UTC | clementi | 234413114 | `gcfa46edf7632ca60` | PASS: 25 PASS, 0 FAIL |
+
+- The two LIMITs are D-B's: the degraded boot state, and the failed units
+  `lm_sensors` and `mdmonitor`.
+- `holt:mageia10` has 22 rows from 2026-12-03 to 2026-12-17, all PASS. The
+  last one includes the boot through the source's own NVRAM entry.
+- SticTest2 passed again on 2026-12-25 (`t2s-20261225T1426-8e8e`, copland).
+
+**The two log-line failures of 2026-12-09.** In both runs the `--try` passed,
+and `logs` was the only need that failed:
+
+| Run | Host | New lines | Accepted (UTC) |
+|---|---|---|---|
+| `t2v-20261209T1146-ef21` | cinqcent | 1: `dhcpcd-run-hooks: Terminated` | 14:59 |
+| `t2v-20261209T1643-555d` | czerny | 2: `iTCO_wdt`, its I/O address in use and its probe failed | 21:11 |
+
+- They were resolved by acceptance, not by a code fix. `t2 guest-lines RUN
+  --accept` put the three lines in Bigfoot's `guest-baselines/mageia10.json`;
+  `known-lines.json` has no pattern for them.
+- Each acceptance also wrote a PASS row (host `mac`, the ledger's name for the
+  controller; no checks counted). Those rows are bookkeeping, not runs. The
+  proof is the next real run, b77b above, which had no new lines.
+
+**The guest cell has failed since, on log lines only.** Its newest row is a
+FAIL, so the 2026-12-09 PASS is not its current state:
+
+| Run | Host | Generation | New lines | A pattern in `known-lines.json` now |
+|---|---|---|---|---|
+| `t2v-20261214T0530-a4ad` | clementi | `g1894508959044650` | `Connection to ... closed by remote host.` | yes |
+| `t2v-20261214T0810-a2f8` (the update to `gcfa46edf7632ca60`) | cage | `gcfa46edf7632ca60` | 6, of vm-update's own output (trim, vm-mount, fingerprint, merge gate) | yes |
+| `t2v-20261214T1009-151f` | chopin | `gcfa46edf7632ca60` | `Packages are up to date` | no |
+| `t2v-20261225T0654-dcbb` | copland | `gcfa46edf7632ca60` | `...retrieving failed: aria2 failed: exited with N` | no |
+
+- In all four `logs` is the only need that failed. The patterns came with
+  f6c6b011f (2026-12-24).
+- **Closed 2026-12-26: PASS** at `gcfa46edf7632ca60`,
+  `t2v-20261226T1800-c9fc` on chopin, 15 PASS and 2 LIMIT. The run before it
+  (`t2v-20261226T1726-7f3d`) had the aria2 line as its only new one; all 34
+  packages it fetched were installed, so the line was accepted. `Packages are
+  up to date` didn't come and isn't accepted: a later run with nothing to
+  update can FAIL on it.
+- Before that, Bigfoot had no PASS and no acceptance for `gcfa46edf7632ca60`,
+  and it has no run dirs of these four. If the Mac accepted the lines, its ledger has the rows,
+  and Bigfoot can't see them.
+
+**GuestTest1's grade** (no grades file exists; it is here):
+
+- `mageia10`: **usable**, at `g1894508959044650`. GuestTest2's report of b77b
+  gives it, by its rule: every need met and both backup cells PASS, but not
+  "solid", because of D-B's two LIMITs.
+- At `gcfa46edf7632ca60`: **usable** too (`t2v-20261226T1800-c9fc`).
+- `mageia10-luks`: **usable**, 2026-12-27 ("What M7 found").
+
+## What F18b registered (2026-12-26, M7)
+
+`mageia10-luks` has its test cells and is in Test2. It was held until its
+first HoltTest2 PASS, the same day (below).
+
+- **SticTest1** (`testvm/stictest1/mageia10-luks`):
+  - `inner.sh` is a changed copy of mageia10's, so that mageia10's own PASS
+    stays valid. The scratch disk and each target have LUKS2 made with the
+    guest's header parameters, holding the ext4 /, and an ext4 /boot of its
+    own with the ESP inside it.
+  - `judge.py` runs mageia10's, unchanged, then judges LUKS2, /boot, and
+    `/etc/crypttab` with the dracut drop-in.
+  - One LIMIT is new: LUKS2's whole-disk needs, which are HoltTest1's.
+  - The ESP of this install has no `EFI/BOOT` directory, as far as its
+    build's records show. The check makes an empty one in the fixture then,
+    and `env.txt` says so.
+- **HoltTest:** family Obscure, UEFI, `console-boot.py` for the typed
+  passphrase. `ht1.sh` and `judge.py` needed no change: `ht1.sh` matches
+  `mageia*`, and `judge.py` goes by files.
+- **GuestTest2:** mageia10's rules, and D-B's two accepted failed units.
+  `check-manifests.py` made the spec name the BackShot1 scripts that
+  `mageia-bootstrap-qemu.sh` refers to, though a guest build stops before
+  them. So a change to one makes `guest:mageia10-luks` due.
+- **Estimates, not measured:** SticTest 400 s (RAM disk 6 GiB, memory 5),
+  GuestTest 1440 s.
+
+**The first HoltTest2 PASS:** `t2h-20261226T1836-23a7` on chopin, 25 PASS, no
+FAIL, working on the SSD (`HT_RAM=0`).
+
+- Measured: 356 s, 5.73 GB written, disk peak 5.1 GiB, memory peak 2.6 GiB. So
+  D is 6 (the estimate was 8) and M stays 4. It has no RAM-disk run yet.
+- The corpus has its dump and golden plan (`holt/tests/corpus/README.md`), and
+  its line in `holds.json` is gone.
+- **`ht_always` in `ht1.sh`: done 2026-12-26.** The run printed "the restored
+  disk booted through the source's NVRAM entry", so `mageia10` in that row is
+  now `mageia10(-luks)?`, and `test_ht1_quiet.py` passes for this guest from
+  its dump, with no exception. An edit of `ht1.sh` makes every HoltTest cell
+  due; the user agreed to it now, as `ht1.sh` had changed on `main` that day
+  already and 120 of the 144 cells were due there anyway.
+
+## What M7 found (2026-12-27)
+
+Every check of `mageia10-luks` has passed, so M7 is done.
+
+| Check | Result | Run |
+|---|---|---|
+| HoltTest2 | PASS, 25 needs | `t2h-20261226T1836-23a7`, chopin |
+| SticTest2 | PASS | `t2s-20261226T2107-3512`, chopin |
+| GuestTest2 | PASS, grade usable | `t2v-20261226T2320-9315`, czerny |
+| M7-6, `bs1-qemu.py --nic-slot2 --luks-typed --luks-off` | PASS, 38 checks | chopin, `/bkoscratch/work/mageia-luks-bs1/run-20261226.log` |
+
+- **The first GuestTest2 run froze at boot, twice** (`t2v-20261226T1836-1e1f`).
+  The guest wasn't at fault: another job had filled chopin's RAM disk, and QEMU
+  pauses a VM whose write finds no space. Reproduced: 10 of 10 boots came up
+  with room, 5 of 5 froze without. `fix/vm-update-ram-full` names the cause;
+  it isn't merged, since it makes 102 GuestTest2 cells due.
+- **The second failed on Mageia's mirrors**: many lacked the newest updates
+  index of that day. It passed some hours later.
+- 52 log lines of its first whole run were read and accepted, on Bigfoot only:
+  mageia10's own, and those of LUKS, the separate /boot and a kernel update
+  (6.18.60 to 6.18.64, booted).
+- The guest waits two minutes at boot, as the A100 did ("What F21 found").
+
+## Left for the Mac (2026-12-26)
+
+All six items are done or settled.
+
+1. **`mageia10`'s guest cell:** done, PASS on 2026-12-26 ("What M6 found").
+2. **M7, `mageia10-luks`:** done ("What M7 found").
+3. **The missing reformat test.** `mageia10` can't have a `--reformat` cell:
+   `bko-holt` refuses every type for its /, checked on its corpus dump on
+   2026-12-26.
+   - `/=ext4`: "/ is ext4 already". `--reformat` changes a file system's type
+     and keeps its UUID, so ext4 to ext4 is no reformat
+     (docs/design/reformat.md).
+   - `/=xfs` and `/=btrfs`: "GRUB reads /boot from it; under GRUB, --reformat
+     makes ext4 only".
+
+   `mageia10-luks` has a /boot of its own, so `/=xfs` and `/=btrfs` are allowed
+   there, checked on its corpus dump on 2026-12-26: both plans exit 0 with no
+   Problem (`/=ext4` is refused, as "/ is ext4 already"). Whether to add
+   `mageia10-luks+reformat-xfs` is open; it would be the only Mageia reformat
+   test.
+4. **The A100 `--luks` "panic"** (F21): done, it boots and the run passed
+   ("What F21 found").
+5. **The A100's plain reboot:** done, confirmed ("What M9 found").
+6. **The A100's Secure Boot:** settled, it is off ("What M9 found").
 
 ## Finishing plan (2026-12-01)
 
@@ -782,7 +975,7 @@ Wave 1 (F1-F3) is done. Wave 2's agents were already running when the pause
 came and were stopped: F5-F7, F10 and F11 are written and reviewed with no
 findings. F8-F9 were reviewed 2026-12-03; every finding is fixed except
 the `/boot/vmlinuz` link question, which F13 answers, and re-reviewed clean. All are committed; F5 with its SticTest2 registration on
-2026-12-03 (the user), ahead of F14's PASS. Wave 3 on 2026-12-03: F13, F15, F17 and F19 (`mageia10`) are done, F14 PASSed on cage and cinqcent, F16 is refused by design ("What F13 found" to "What F19 registered").
+2026-12-03 (the user), ahead of F14's PASS. Wave 3 on 2026-12-03: F13, F15, F17 and F19 (`mageia10`) are done, F14 PASSed on cage and cinqcent, F16 is refused by design ("What F13 found" to "What F19 registered"). F20 was closed for `mageia10` on 2026-12-26 ("What M6 found").
 
 This plan was written on 2026-12-01 from the git log, this spec, the memory notes and a read of the tree at main 8172f8fe, which is level with origin/main. Nothing ran for it, and it covers every open piece.
 
@@ -814,11 +1007,11 @@ A commit "by path" would sweep those hunks into a Mageia commit. For each of the
 | M3 | bko-holt Mageia | done (d1a51241, bda2080d). b3966796 brought fingerprint.py's PACKAGES level with it; stored digests need `vm-update --reproject` |
 | M4 | SticTest1 `mageia10` | PASS on cage and cinqcent 2026-12-03 (`t2s-20261203T1006-33d8`, `t2s-20261203T1045-fe65`) ("What M4 found") |
 | M5 | HoltTest1 1Obscure `mageia10` | PASS on two hosts 2026-12-03 (`mga5a`, `mga5b`); no reformat cell ("What M5 found") |
-| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | built 2026-12-03 for `mageia10` (F8, F9, F17, F19: "What F17 found", "What F19 registered"); F20's GuestTest2 and HoltTest2 runs open |
-| M7 | `mageia10-luks` | open, not started |
-| M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover is `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks` (:1280-1283), which waits on M7 |
-| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia. Accepted as M9 (D-A); "What M9 found" records it. The plain reboot and Secure Boot are unconfirmed |
-| M10 | Docs | partly done: holt/README.md:94 and `osrel.rs`:228-233 are in. The HoltTest1 1Obscure row, the HoltTest1All list and SticTest1's README came with F19 (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
+| M6 | Test2 (golden plan, S-mga/K-mga, registrations) | built 2026-12-03 for `mageia10` (F8, F9, F17, F19: "What F17 found", "What F19 registered"). F20 closed 2026-12-26: `guest:mageia10` PASS 2026-12-09 (`t2v-20261209T2129-b77b`), `holt:mageia10` PASS 2026-12-17 (`t2h-20261217T0526-4dde`). The guest cell then failed on new log lines only, and PASSed again on 2026-12-26 (`t2v-20261226T1800-c9fc`; "What M6 found") |
+| M7 | `mageia10-luks` | done 2026-12-27: HoltTest2, SticTest2, GuestTest2 and M7-6 PASS ("What M7 found"); published as `i254d26360c85e319` |
+| M8 | BackShot1 plumbing and QEMU rehearsals | done (df6aedae, 11465052, b70769a8, 684f03e9). The leftover, `bs1-qemu.py --luks-typed --luks-off` on `mageia10-luks`, PASSed 2026-12-26 |
+| M9 | BackShot1 on the A100 | owned by the Testing on Thinkpad session (memory `mageia-backshot1.md`). The plain run PASSed: `mageia-10-20261201-102000`, 184,092 files, 0 unexpected, a hand install via draklive-install, ext4, no LUKS, after 0a4c39b4. The `--luks` bootstrap install (log `install-20261201-134313-exit0.log` on mybig512) panicked after systemd's passphrase prompt, and the user chose to skip Mageia then. Accepted as M9 (D-A); "What M9 found" records it. The `--luks` run PASSed 2026-12-26, `mageia-10-20261226-202611` ("What F21 found") |
+| M10 | Docs | done, checked 2026-12-26: holt/README.md's list and `osrel.rs`'s comment are in, and Test2's README lists no single guests, so it needs no row. The HoltTest1 1Obscure row, the HoltTest1All list and SticTest1's README came with F19 (`layload.md`, the `bs1-all.md` row, the M9 outcome and the memory note came with F1-F3) |
 
 Every Mageia commit is in origin/main already, and no Mageia file is uncommitted.
 
@@ -1071,7 +1264,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - User: commit OK.
 
 **F16. Reformat cell (optional, M5).**
-- What: `HT_VARIANT=reformat-xfs HT_REFORMAT=/=xfs`, once. On xfs, `grub2-install` embeds another module, so this tests spec Decision 5's boot stage directly. ext4 would only show a new UUID in `grub.cfg`.
+- What: `HT_VARIANT=reformat-xfs HT_REFORMAT=/=xfs`, once. On xfs, `grub2-install` embeds another module, so this tests spec Decision 5's boot stage directly. ext4 is refused, as / is ext4 already ("Left for the Mac", 3).
 - The cell's golden plan `holt/tests/corpus/mageia10/plan+reformat-xfs.txt` counts as part of the cell (classes.json `variants_why`), so F17 makes it.
 - **Refused by bko-holt by design (run mga5r, czerny): no reformat variant is
   registered.** Its registration would have ridden on F19:
@@ -1100,7 +1293,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - Done when: one corpus commit and one judge-test commit.
 - User: no.
 
-**F18b. `mageia10-luks` test cells (M7-7 to M7-9).** Console runs go first in their batch.
+**F18b. `mageia10-luks` test cells (M7-7 to M7-9).** Written and registered 2026-12-26; M7-9 done the same day, from the first HoltTest2 PASS ("What F18b registered"). Console runs go first in their batch.
 - What:
   - (M7-7) SticTest1 `mageia10-luks`: a `check.sh` that reuses F5's `inner.sh` and `judge.py`, with pikaos4-luks's LUKS2 fixture. Counts +1, recomputed at commit time.
   - (M7-8) HoltTest1 with the `console-boot.py` harness on two hosts, at D 16 est.
@@ -1137,7 +1330,7 @@ Steps in the same wave can run at the same time. Waves 1 and 2 are Mac-side code
 - Done when: the suites pass; commit.
 - User: commit OK.
 
-**F20. Validation and close.**
+**F20. Validation and close.** Closed for `mageia10` 2026-12-26, from the records ("What M6 found"). "What M7 found" is of 2026-12-27.
 - What:
   - `t2 GuestTest2 mageia10` and `t2 HoltTest2 mageia10` (and `-luks`), via pick-host;
   - GuestTest1 grades written into the spec (no grades file exists);
@@ -1438,7 +1631,7 @@ source tree away from DrakX's real layout, so it isn't proposed.
 | Guest | Layout | What it covers |
 |---|---|---|
 | `mageia10` | DrakX's defaults on a 32 GiB disk under UEFI: GPT, a ~300 MB ESP at `/boot/EFI`, ext4 `/`, swap of at most 4 GB (so `51-mageia-resume.conf` and `resume=`), and no `/home` (the disk is under 51,200 MB). kernel-desktop, GRUB 2 with an NVRAM entry in the kept `uefi-vars.fd`, shorewall on with 22/tcp open | the default install; `/boot/EFI`; grub2-install rebuilt in load; dracut writing `initrd-K.img` by default; urpmi; msec |
-| `mageia10-luks` (Decision 4) | The same, with `/` on DrakX's LUKS2 (`aes-xts-benbi`), a plain ext4 `/boot`, and crypttab as DrakX writes it. LVM-on-LUKS with /boot outside, the layout the release notes describe, is the alternative (*Check* diskdrake) | dracut's systemd-cryptsetup unlock; plain `/boot` beside a LUKS root; BackShot1 family S's rehearsal guest. The passphrase is typed over serial by `console-boot.py` from `vms/mageia10-luks/console-passphrase`. Its `PROMPT` (testvm/console-boot.py:21) matches systemd's "Please enter passphrase for disk". Plymouth must be off (`rd.plymouth=0` or `plymouth.enable=0`, *Check*); [[front-load-manual-tests]] puts its runs first |
+| `mageia10-luks` (Decision 4) | The same disk size, with `/` on LUKS2 (`aes-xts-plain64`) as `mageia-bootstrap.sh --luks` makes it (family S, D-C), a plain ext4 `/boot`, and `crypt_root` in crypttab with `none luks`. LVM-on-LUKS with /boot outside, the layout the release notes describe, is the alternative (*Check* diskdrake) | dracut's systemd-cryptsetup unlock; plain `/boot` beside a LUKS root; BackShot1 family S's rehearsal guest. The passphrase is typed over serial by `console-boot.py` from `vms/mageia10-luks/console-passphrase`. Its `PROMPT` (testvm/console-boot.py:21) matches systemd's "Please enter passphrase for disk". Plymouth must be off (`rd.plymouth=0` or `plymouth.enable=0`, *Check*); [[front-load-manual-tests]] puts its runs first |
 
 The ISO is the classic DVD (Decision 2), with its `.sha512`, the `.gpg` and
 the release key, kept in Chopin's `/bkoscratch/rebuild-inputs/mageia10/`.
@@ -1616,11 +1809,9 @@ the holttest1d README's row (:42) with a Mageia paragraph, and
   `\EFI\mageia\grubx64.efi`, and the running initrd must be the remade
   `initrd-K.img`: its mtime is after the load, and `lsinitrd` shows its
   modules.
-- **`--reformat` variant (none: "What M5 found"):** `reformat-ext4` (classes.json:61) of
-  `/` only shows the GRUB rebuild for a new UUID; `reformat-xfs` (:62) would
-  show the file-system module too. Either adds a sixth-to-seventh
-  `+reformat-TYPE` cell: `tests/test_plan.py:32` (`N_HOLT = 103`, "6
-  +reformat-TYPE cells") and :1700 (the reformat count of 6) change.
+- **`--reformat` variant: none.** `bko-holt` refuses both: `reformat-ext4` as /
+  is ext4 already, `reformat-xfs` as GRUB reads /boot from / ("What M5
+  found"; "Left for the Mac", 3).
 - Rows in `ram-sizes.tsv` (:113 shape) and in `estimates.tsv`'s holt rows
   (as at :144).
 

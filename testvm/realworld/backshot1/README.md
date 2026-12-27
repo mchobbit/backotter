@@ -1558,10 +1558,11 @@ a typed boot with adopt twice, a boot with the drive and nothing typed
 rehearsals in `URPMI_CACHE`.  Rehearsed 2026-12-01, both PASS (plain on
 Chopin, `--luks` on Cinqcent; an install takes about 4 min with urpmi's
 cache, 13 without).  On the A100, plain mode hasn't been run (its install
-was by hand: below), and `--luks` installed cleanly on 2026-12-01 but the
-installed system panicked at its first boot, right after the passphrase
-prompt; the panic wasn't captured, its cause is unknown, and the user chose
-to skip it (docs/design/mageia.md, "What M9 found").  The rehearsals added
+was by hand: below), and `--luks` passed on
+2026-12-26 (below).  At its first boot the screen fills with i915 WARNING
+traces around the passphrase prompt, then nothing much happens for about two
+minutes: neither is a panic; type the passphrase and wait
+(docs/design/mageia.md, "What F21 found").  The rehearsals added
 `ssh-keygen -A` to the install (sshd-keygen's instances race at the first
 boot) and crypttab to the initrd by `install_items` (Mageia's dracut isn't
 host-only; without it `/` opens as `luks-UUID`).  The rehearsal's typer
@@ -1584,9 +1585,12 @@ files, 0 unexpected), on the re-verify after the msec rule (0a4c39b4).  The
 user installed it by hand from the Live Xfce ISO (draklive-install: ext4
 `/` and `/home`, swap, no LUKS).  The drive's `bs1-adopt` was older than
 Mageia's arms, so shorewall blocked SSH and mDNS until the new one was run
-at the console: stage the drive's scripts from main first.  Whether the
-restored system had its plain reboot isn't confirmed, nor whether Secure
-Boot, off for the run, is on again.
+at the console: stage the drive's scripts from main first.  Its
+plain reboot is confirmed by the run's records; Secure Boot has stayed off.
+
+With `--luks` (family S): PASS 2026-12-26 (`mageia-10-20261226-202611`,
+99,748 files, 0 unexpected, the drive's key at every boot after adopt, and a
+plain reboot after the verify).
 
 ## PCLinuxOS: mkinitrd and grub2, from the stick
 

@@ -1,5 +1,7 @@
 use super::*;
 use crate::load::layout::{Layout, sample};
+#[cfg(target_os = "linux")]
+use crate::load::shared::mounted_tests::Bench;
 
 /// Fake programs for the boot stage's scripts run by sh: a directory of
 /// sh scripts under DIR, for PATH.  Each file is written by a child
@@ -2175,11 +2177,11 @@ fn shared_snapshots_whatever_the_stage() {
     let r = text(
         built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]).stage(Stage::Restore),
     );
-    assert!(r.contains("latest:/mnt/src/.snapshots/2/snapshot "), "{r}");
     assert!(
-        r.contains(&format!("--clone-from /mnt/src={RUN_DIR}/btrfs/")),
+        r.contains(" --from latest:/mnt/src/.snapshots/2/snapshot "),
         "{r}"
     );
+    assert!(r.contains(" --clone-at /mnt/src --clone-from @/"), "{r}");
 }
 
 /// A layout's btrfs UUID is one word under `RUN_DIR/btrfs` in every
@@ -2238,7 +2240,7 @@ fn btrfs_top_stays_under_run_dir() {
         built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]).stage(Stage::Restore),
     );
     assert!(
-        r.contains(&format!("--clone-from /mnt/src={safe}/")) && !outside(&r),
+        r.contains(&format!(" make {safe} @/.snapshots/2/snapshot ")) && !outside(&r),
         "{r}"
     );
 }
@@ -6829,8 +6831,8 @@ fn sh_btrfs(t: &std::path::Path) -> String {
     );
     let btrfs = format!(
         r#"case "$1 $2" in
-"subvolume show") echo "Parent UUID: 3f2a0c4e-0000-4000-8000-000000000001"; exit ;;
-"inspect-internal rootid") echo 300; exit ;;
+"subvolume show") echo "UUID: $(/usr/bin/stat -c %i "$3")"; exit ;;
+"inspect-internal rootid") echo 9999; exit ;;
 esac
 {step}
 can() {{ [ ! -e "$1" ] || {{ echo "ERROR: $1 exists" >&2; exit 1; }}
@@ -6841,8 +6843,8 @@ case "$1 $2" in
     find "$4" -mindepth 1 -type d -perm 1755 -prune | while read -r n; do
         rm -rf "$n"; mkdir -m 555 "$n"
     done ;;
-"subvolume delete") shift 3; rm -rf "$@" ;;
-"subvolume sync") ;;
+"subvolume delete") shift 2; [ "$1" != --commit-after ] || shift; rm -rf "$@" ;;
+"subvolume sync" | "property set") ;;
 *) echo "fake btrfs: unexpected: $*" >&2; exit 2 ;;
 esac"#
     );
@@ -6854,82 +6856,152 @@ case $(/usr/bin/stat -c %a "$3") in 1755) echo 256 ;; 555) echo 2 ;; ?*) echo 99
         ("btrfs", btrfs),
         ("stat", stat.into()),
         ("rustic-bko", archiver),
-        ("bko-holt-fake", step),
     ];
     fakes(t, &programs)
 }
 
+/// The same for load/snapshots.rs.
+struct ShBtrfs<'a> {
+    /// With `left`, `run` and `tmp` in it.
+    dir: &'a std::path::Path,
+    bin: &'a str,
+    said: std::cell::RefCell<String>,
+}
+
+impl ShBtrfs<'_> {
+    fn step(&self, what: &str) -> std::io::Result<()> {
+        let left = self.dir.join("left");
+        let n: usize = std::fs::read_to_string(&left)?.trim().parse().unwrap();
+        std::fs::write(&left, n.saturating_sub(1).to_string())?;
+        if n == 1 {
+            return Err(std::io::Error::other(format!("cut off: {what}")));
+        }
+        Ok(())
+    }
+
+    fn output(&self, argv: &[&str]) -> (bool, String) {
+        let script: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+        let o = run_script(
+            &script.join(" "),
+            self.bin,
+            self.dir,
+            &self.dir.join("tmp"),
+            None,
+        );
+        let all = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8_lossy(&all).into())
+    }
+}
+
+impl snapshots::Host for ShBtrfs<'_> {
+    fn run(&self, argv: &[&str]) -> Result<u8, String> {
+        let (ok, said) = self.output(argv);
+        self.warn(&said);
+        Ok(u8::from(!ok))
+    }
+
+    fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
+        Ok(self.output(argv))
+    }
+
+    fn is_sub(&self, p: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.mode() & 0o7777 == 0o1755)
+    }
+
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.step("rename")?;
+        std::fs::rename(from, to)
+    }
+
+    fn clear(&self, p: &std::path::Path) -> Result<crate::load::unflag::Walked, String> {
+        self.step("clear").map_err(|e| e.to_string())?;
+        let stubs = [
+            "-type", "d", "-perm", "555", "-exec", "rm", "-rf", "{}", "+",
+        ];
+        self.output(&[&["find", &p.to_string_lossy()], &stubs[..]].concat());
+        Ok(crate::load::unflag::Walked::default())
+    }
+
+    fn fs_uuids(&self, top: &std::path::Path) -> std::io::Result<[String; 2]> {
+        let its: String = top.file_name().unwrap_or_default().to_string_lossy().into();
+        Ok([its.clone(), its])
+    }
+
+    fn run_dir(&self) -> std::path::PathBuf {
+        self.dir.join("run")
+    }
+
+    fn state(&self) -> Option<String> {
+        None
+    }
+
+    fn say(&self, _: &str) {}
+
+    fn warn(&self, text: &str) {
+        *self.said.borrow_mut() += &format!("{text}\n");
+    }
+}
+
 /// QA 23: a subvolume nested in a shared snapshot, below where what that is
 /// a snapshot of has one nested, and a shared snapshot that goes there
-/// itself: the empty directory btrfs leaves goes first.  The plan's commands
-/// are run by sh, and run again after each of the restore's failed once.
+/// itself: the empty directory btrfs leaves is in nobody's way.  The commands
+/// are run, and run again after each of the restore's failed once.
 #[test]
 fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
     // As Docker's btrfs driver names its own.
     let docker = |n| format!(" 5/var/lib/docker/btrfs/subvolumes/{n:064o}");
     let docker: String = (1..=80).map(docker).collect();
     let docker = format!("@ @/.snapshots 5=@{docker}");
-    // The subvolumes (N is /.snapshots/N/snapshot; / is on 9, or else on @),
-    // and what is removed.
+    // The subvolumes (N is /.snapshots/N/snapshot; / is on 9, or else on @).
     let cases = [
-        ("more there than one argument has room for", &*docker, ""),
+        ("more there than one argument has room for", &*docker),
         (
             "below where the root has one nested",
             "@ @/.snapshots 5 5/v/l/d/a 9=5 9/v/l/d",
-            "v/l/d",
         ),
         (
             "two there, and one deeper",
             "@ @/.snapshots 5 5/v/a 5/v/b 5/v/c/d 9=5 9/v",
-            "v",
         ),
         (
             "where the root has such a directory itself",
             "@ @/.snapshots @/v 5 5/v/a 9=@",
-            "v",
         ),
         (
             "where the snapshot made before it has one",
             "@ @/.snapshots 5 7 7/v/a 9=5 9/v",
-            "v",
         ),
         (
             "where that had one, until its restore",
             "@ @/.snapshots 5 7 7/gone/a 9=5 9/gone",
-            "gone",
         ),
         (
             "in a nested one, made as a snapshot of the root's",
             "@ @/.snapshots 5 5/e 5/e/x/a 9=5 9/e 9/e/x",
-            "e/x",
         ),
         (
             "at the place itself, as ever",
             "@ @/.snapshots 5 5/v/a 9=5 9/v/a",
-            "",
         ),
         (
             "the shared snapshot itself, below where one was nested",
             "@old @old/v @=@old @/v/s=@ @/v/t=@",
-            "@/v",
         ),
         (
             "above where one was",
             "@old @old/v/s/t @=@old @/v/s=@",
-            "@/v/s/t",
         ),
         (
             "at the place itself, as ever",
             "@old @old/v @=@old @/v=@",
-            "",
         ),
     ];
     let slot = |p: &str| match p.strip_prefix(['5', '7', '9']) {
         Some(rest) => format!("@/.snapshots/{}/snapshot{rest}", &p[..1]),
         None => p.to_string(),
     };
-    let exe = std::env::current_exe().unwrap().display().to_string();
-    for (what, made, removed) in cases {
+    for (what, made) in cases {
         let root = slot(if made.contains('9') { "9" } else { "@" });
         let made = made.split(' ').map(|s| {
             let paths: Vec<String> = s.split('=').map(slot).collect();
@@ -6948,10 +7020,7 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
 
         let t = crate::testutil::TempDir::new("shared-nested");
         let d = t.path().display().to_string();
-        let here = |s: &str| {
-            let s = s.replace(&exe, "bko-holt-fake");
-            s.replace(RUN_DIR, &format!("{d}/run"))
-        };
+        let here = |s: &str| s.replace(RUN_DIR, &format!("{d}/run"));
         for a in b
             .stages
             .iter()
@@ -6961,13 +7030,13 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
             assert!(a.len() < 128 << 10, "{what}: {} bytes: {a:.80}", a.len());
         }
         // Where the shared snapshots go.
-        let places = restore
-            .iter()
-            .filter_map(|c| c.argv.get(2).or(c.stdin.as_ref()));
-        let places = places.filter_map(|c| c.strip_prefix("d=")?.split(';').next());
-        let places: Vec<String> = places.map(here).collect();
+        let is_made = |c: &&Cmd| c.argv.get(2).is_some_and(|v| v == "make");
+        let places = restore.iter().filter(is_made);
+        let places: Vec<String> = places
+            .map(|c| here(&format!("{top}/{}", c.argv[4])))
+            .collect();
         let script = |cmds: &[Cmd]| format!("set -e\n{}", here(&text(cmds)));
-        let (format, restore, top) = (script(&format), script(restore), here(&top));
+        let (format, top) = (script(&format), here(&top));
         let bin = sh_btrfs(t.path());
         let (tmp, left) = (t.path().join("tmp"), t.path().join("left"));
         let file = t.path().join("script");
@@ -6978,14 +7047,36 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
             (out.status.success(), said)
         };
-        let restored = |cut| {
+        let restored = |cut: usize| {
             // The main restore makes a directory in each's place.
             for p in &places {
                 if let Err(e) = std::fs::create_dir_all(p) {
                     return (false, format!("{p}: {e}"));
                 }
             }
-            run(&restore, cut)
+            std::fs::write(&left, cut.to_string()).unwrap();
+            for c in restore {
+                let (ok, said) = if c.argv[1] == snapshots::VERB {
+                    let args: Vec<String> = c.argv[2..].iter().map(|a| here(a)).collect();
+                    let on = ShBtrfs {
+                        dir: t.path(),
+                        bin: &bin,
+                        said: std::cell::RefCell::default(),
+                    };
+                    let ok = snapshots::run(&args, &on) == 0;
+                    (ok, on.said.into_inner())
+                } else {
+                    let cut = std::fs::read_to_string(&left).unwrap();
+                    run(
+                        &script(std::slice::from_ref(c)),
+                        cut.trim().parse().unwrap(),
+                    )
+                };
+                if !ok {
+                    return (false, format!("{}: {said}", c.shell()));
+                }
+            }
+            (true, String::new())
         };
         let mut want: Vec<&str> = subs.iter().map(|s| s.1.as_str()).collect();
         want.sort_unstable();
@@ -7006,18 +7097,11 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
                 }
                 (ok, e) = restored(0);
             }
-            assert!(ok, "{what}, cut {cut}: {e}\n{restore}");
+            assert!(ok, "{what}, cut {cut}: {e}\n{}", text(restore));
             let there = run_script(&find, "", t.path(), &tmp, None).stdout;
             let there = String::from_utf8(there).unwrap();
             assert_eq!(there.lines().collect::<Vec<_>>(), want, "{what}, cut {cut}");
         }
-        let early = format.lines().filter_map(|l| l.strip_prefix("rmdir "));
-        let early = early.map(|p| p[top.len() + 1..].trim_end());
-        let late = restore.split("rmdir \"$d\"/").skip(1);
-        let late = late.filter_map(|s| s.split(';').next());
-        let gone: BTreeSet<&str> = early.chain(late).collect();
-        let gone: Vec<&str> = gone.into_iter().collect();
-        assert_eq!(gone.join(" "), removed, "{what}\n{format}{restore}");
     }
 }
 
@@ -7043,7 +7127,7 @@ fn a_script_longer_than_an_argument_may_be_goes_in_a_file() {
         assert_eq!(write.write.as_deref(), Some(&*file));
         assert!(write.stdin == Some(script + "\n"), "{len}");
     }
-    // Every ID that isn't used is burnt before one that is.
+    // However many IDs before a snapshot's aren't used.
     let subs = [
         (256, "@".to_string(), 0),
         (257, "@/.snapshots".into(), 0),
@@ -7056,10 +7140,6 @@ fn a_script_longer_than_an_argument_may_be_goes_in_a_file() {
             .flat_map(|c| &c.argv)
             .all(|a| a.len() < 128 << 10)
     );
-    let gone = cmds.iter().filter_map(|c| c.stdin.as_ref());
-    let gone: Vec<&String> = gone.filter(|s| s.contains("subvolume delete")).collect();
-    assert_eq!(gone.len(), 1);
-    assert_eq!(gone[0].matches("/.bko-holt-placeholder-").count(), 2042);
 }
 
 #[test]
@@ -8454,9 +8534,9 @@ fn leap16_uefi_grub_through_shim() {
         filesystems: vec![],
         datasets: vec![],
         mount_points: vec![],
+        mounted_later: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
-        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -11446,9 +11526,9 @@ fn zfs_create_time_properties() {
         filesystems: vec![],
         datasets: vec![],
         mount_points: vec![],
+        mounted_later: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
-        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -12409,6 +12489,16 @@ fn helpers() {
         "subvol=/@,relatime,compress=zstd:1,discard=async"
     );
     assert_eq!(mount_options("X-mount.mkdir"), "defaults");
+    // A comma in quotes is part of its option; one whose quotes aren't closed is
+    // none, nor is any after it.
+    assert_eq!(
+        mount_options("x-a=\"b, main\",subvol=\"/a,ro\",ro"),
+        "subvol=\"/a,ro\""
+    );
+    assert_eq!(
+        mount_options("noatime,x-a=\"b, main,subvol=@old"),
+        "noatime"
+    );
     // Those that change what the mount shows: dropped too, but told
     // apart (a problem, `fstab_view_options_are_a_problem`).
     assert_eq!(
@@ -12420,6 +12510,10 @@ fn helpers() {
         vec!["X-mount.subdir=data", "x-mount.idmap=b:0:1000:1", "X-mount.idmap=u:0:1:1"]
     );
     assert!(view_options("subvol=/@,X-fstrim.notrim,x-systemd.automount,X-mount.subdirx=1").is_empty());
+    assert_eq!(
+        view_options("x-a=\"b,X-mount.subdir=c\",X-mount.subdir=\"d,e\",x-b=\"f,X-mount.subdir=g"),
+        vec!["X-mount.subdir=\"d,e\""]
+    );
     let c = Cmd::write_file("/run/x", "a\n".into());
     assert_eq!(c.shell(), "cat > /run/x <<'EOF'\na\nEOF\n");
 }
@@ -12464,9 +12558,9 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         filesystems: vec![],
         datasets: vec![],
         mount_points: vec![],
+        mounted_later: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
-        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -15880,6 +15974,682 @@ fn the_lvm_devices_file_survives_a_kill_at_every_step() {
     }
 }
 
+/// STEPS run by bash in order, up to step I killed before its Nth command
+/// (STOP; None: all of them), those in a `$(...)` counted with the others,
+/// with `cp`, `rm`, `cat` and `sed` half done on the way: a file made empty
+/// first, a directory filled or emptied entry by entry, half of the output
+/// written.  Whether it was killed.
+fn run_steps(steps: &[String], bin: &str, stop: Option<(usize, usize)>) -> bool {
+    let count = format!("{bin}/.count");
+    let _ = std::fs::remove_file(&count);
+    let mut script = r#"set -T
+half() { printf %s "${1:0:${#1}/2}"; printf %s "${1:${#1}/2}"; }
+cat() { local o; o=$(command cat "$@" && echo .) || return; half "${o%.}"; }
+sed() { local o; o=$(command sed "$@" && echo .) || return; half "${o%.}"; }
+cp() { local r=; [ "$1" != -a ] || { r=-a; shift; }; if [ -d "$1" ]; then mkdir -p "$2"; for i in "$1"/*; do [ ! -e "$i" ] || command cp $r "$i" "$2"; done; touch -r "$1" "$2"; else : > "$2"; command cp $r "$1" "$2"; fi; }
+rm() { shift; for i; do if [ -d "$i" ]; then for j in "$i"/*; do command rm -rf "$j"; done; fi; command rm -rf "$i"; done; }
+"#
+    .to_string();
+    for (i, step) in steps.iter().enumerate() {
+        let trap = match stop {
+            Some((at, _)) if i > at => break,
+            Some((at, n)) if i == at => {
+                format!("step=$BASHPID; trap 'echo >> {count}; mapfile -t n < {count}; [ ${{#n[@]}} -le {n} ] || kill -9 $step $BASHPID' DEBUG\n")
+            }
+            _ => String::new(),
+        };
+        script += &format!("(\n{trap}{step}\n) || exit\n");
+    }
+    let o = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .output()
+        .unwrap();
+    let killed = o.status.code() == Some(128 + 9);
+    assert!(killed || o.status.success(), "{script}: {o:?}");
+    killed
+}
+
+/// STEPS, stopped at every point there is, each time from the tree that
+/// FRESH makes (in the last step also from what a stop before it left), and
+/// run again from the first: what STATE says at the end is what it says
+/// after a run without a stop, and nothing is left in RUN.  Run once more,
+/// after they ended, they change nothing.
+fn stopped_anywhere_and_run_again(
+    name: &str,
+    steps: &[String],
+    bin: &str,
+    run: &std::path::Path,
+    fresh: &dyn Fn(),
+    state: &dyn Fn() -> String,
+) {
+    let anew = || {
+        let _ = std::fs::remove_dir_all(run);
+        std::fs::create_dir_all(run).unwrap();
+        fresh();
+    };
+    let whole = || {
+        assert!(!run_steps(steps, bin, None));
+        state()
+    };
+    anew();
+    let right = whole();
+    assert_eq!(whole(), right, "{name}: run again after its end");
+    let last = steps.len() - 1;
+    for again in [false, true] {
+        for i in if again { last } else { 0 }..=last {
+            for n in 0.. {
+                anew();
+                if again {
+                    assert!(run_steps(steps, bin, Some((last, 0))));
+                }
+                if !run_steps(steps, bin, Some((i, n))) {
+                    assert!(n > 0, "{name}: {}", steps[i]);
+                    break;
+                }
+                assert_eq!(
+                    whole(),
+                    right,
+                    "{name}: step {i} stopped after {n} commands ({again})"
+                );
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(run).unwrap().count(), 0, "{name}: left");
+}
+
+/// Slackware's mkinitrd between the step that keeps /etc/ld.so.cache, the
+/// aux-cache, their directories' times and the tree's /dev, and those that
+/// put them back: stopped anywhere and run again, the tree is as after one
+/// run.  With SOURCE_HAS them, or none.  MOUNTED_LATE: from what a run with
+/// neither /var nor /boot mounted left, stopped after mkinitrd.
+fn slackware_stopped_anywhere(name: &str, source_has: bool, mounted_late: bool) {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new(&format!("slackware-again-{name}"));
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    // Made for a kernel more than is there: mkinitrd makes it again.
+    let j = corpus_json("slackware15-uefi").replace("mkinitrd -c -k 5.15.19 ", "mkinitrd -c -k 5.15.18:5.15.19 ");
+    let b = built_from(&j, &["--target", root.to_str().unwrap()]);
+    // From the step that keeps them to the one that puts them back.
+    let boot = b.stage(Stage::Boot);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/slackware-initrd"));
+    let (first, last) = (
+        boot.iter().position(is).unwrap(),
+        boot.iter().rposition(is).unwrap(),
+    );
+    let steps: Vec<String> = boot[first..=last]
+        .iter()
+        .map(|c| match &c.argv[..] {
+            [sh, _, script] if sh == "sh" => script.clone(),
+            argv => argv.join(" "),
+        })
+        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    assert!(
+        steps.len() == 4 && steps[1].contains(" mkinitrd -c -k "),
+        "{steps:?}"
+    );
+    let r = root.display();
+    // mkinitrd: its tree's /dev from the rescue's disks, then ldconfig,
+    // which makes its own directory in /var/cache, but not that.
+    let chroot = format!(
+        r#"r={r}
+case "$2" in
+mkinitrd) rm -rf $r/boot/initrd-tree/dev; mkdir -p $r/boot/initrd-tree/dev
+  echo rescue > $r/boot/initrd-tree/dev/vdb; echo rescue > $r/boot/initrd.gz
+  [ ! -d $r/var/cache ] || mkdir -p $r/var/cache/ldconfig
+  for f in etc/ld.so.cache var/cache/ldconfig/aux-cache; do
+    [ ! -d $r/${{f%/*}} ] || {{ echo rescue > $r/$f~; mv $r/$f~ $r/$f; }}
+  done ;;
+*) cat $r/boot/initrd-tree/dev/* > $r/boot/initrd.gz ;;
+esac"#
+    );
+    let bin = fakes(t.path(), &[("chroot", chroot)]);
+    const ALL: [&str; 3] = [
+        "etc/ld.so.cache",
+        "var/cache/ldconfig/aux-cache",
+        "boot/initrd-tree/dev/vda",
+    ];
+    let tree = || {
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["etc", "var/cache", "boot/initrd-tree"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ALL.iter().filter(|_| source_has) {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, format!("the source's {f}")).unwrap();
+            age(&p);
+        }
+        for d in ["etc", "var/cache/ldconfig"] {
+            if root.join(d).exists() {
+                age(&root.join(d));
+            }
+        }
+    };
+    let mv = |from: &str, to: &str| std::fs::rename(root.join(from), root.join(to)).unwrap();
+    let fresh = || {
+        tree();
+        if mounted_late {
+            for d in ["var", "boot"] {
+                mv(d, &format!("{d}.fs"));
+                std::fs::create_dir(root.join(d)).unwrap();
+            }
+            assert!(run_steps(&steps, &bin, Some((steps.len() - 1, 0))));
+            for d in ["var", "boot"] {
+                mv(d, &format!("{d}.under"));
+                mv(&format!("{d}.fs"), d);
+            }
+        }
+    };
+    let state = || {
+        let mut s = String::new();
+        for f in ALL.iter().chain(&["boot/initrd-tree/dev/vdb", "boot/initrd.gz"]) {
+            s += &format!("{f}: {:?}\n", std::fs::read_to_string(root.join(f)).ok());
+        }
+        for f in ["etc", "var/cache/ldconfig", ALL[0], ALL[1]] {
+            let old = std::fs::metadata(root.join(f)).ok().map(|m| m.modified().unwrap());
+            s += &format!("{f}: {old:?}\n");
+        }
+        s
+    };
+    tree();
+    let was = state();
+    stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+    // And that one run is the source's, but for the image.
+    let now = state();
+    let of = |s: &str| {
+        let not = |l: &&str| !l.contains("initrd");
+        s.lines().filter(not).map(str::to_string).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&now), of(&was), "{name}");
+    assert_eq!(
+        now.contains("boot/initrd.gz: Some(\"the source's"),
+        source_has,
+        "{name}: {now}"
+    );
+    // The put-back alone, by hand, removes nothing that was restored.
+    if mounted_late && source_has {
+        std::fs::remove_dir_all(&run).unwrap();
+        std::fs::create_dir_all(&run).unwrap();
+        fresh();
+        assert!(!run_steps(&steps[steps.len() - 1..], &bin, None));
+        assert_eq!(of(&state()), of(&was), "{name}: by hand");
+    }
+}
+
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere() {
+    slackware_stopped_anywhere("all", true, false);
+}
+
+#[test]
+fn slackwares_having_no_library_cache_survives_a_stop_anywhere() {
+    slackware_stopped_anywhere("nothing", false, false);
+}
+
+/// The first run had neither /var nor /boot mounted: what is there of the
+/// source's once they are is kept, never removed as what mkinitrd made.
+#[test]
+fn slackwares_library_cache_survives_a_stop_anywhere_with_var_mounted_late() {
+    slackware_stopped_anywhere("late", true, true);
+}
+
+#[test]
+fn slackwares_having_no_library_cache_survives_with_var_mounted_late() {
+    slackware_stopped_anywhere("late-nothing", false, true);
+}
+
+/// A restored tree with health-checker's state file, and the step that sets
+/// its ID (`transactional::hc_script`).
+struct HealthChecker {
+    t: crate::testutil::TempDir,
+    bin: String,
+    step: String,
+}
+
+impl HealthChecker {
+    /// The backup's, and what one run without a stop makes of it.
+    const WAS: &'static str = "A=1\nLAST_WORKING_BTRFS_ID=269\nLAST_WORKING_SNAPSHOT=\"@/.snapshots/2/snapshot\"\nB=\u{e9} &\\/\nC=y";
+    const THEN: &'static str = "A=1\nLAST_WORKING_BTRFS_ID=281\nLAST_WORKING_SNAPSHOT=\"@/.snapshots/2/snapshot\"\nB=\u{e9} &\\/\nC=y";
+
+    fn new(name: &str) -> Self {
+        let t = crate::testutil::TempDir::new(name);
+        let (root, top) = (t.path().join("target"), t.path().join("top"));
+        std::fs::create_dir_all(top.join("@/.snapshots/2/snapshot")).unwrap();
+        let btrfs = r#"[ -d "$3" ] && printf '@\n\tSubvolume ID: \t\t%s\n' "$(cat "${0%/*}/../id")""#;
+        let bin = fakes(t.path(), &[("btrfs", btrfs.into())]);
+        let step = crate::load::transactional::hc_script(root.to_str().unwrap(), top.to_str().unwrap())
+            .replace(RUN_DIR, t.path().join("run").to_str().unwrap());
+        let h = Self { t, bin, step };
+        h.id("281");
+        h.fresh(Self::WAS);
+        h
+    }
+
+    fn p(&self, p: &str) -> std::path::PathBuf {
+        self.t.path().join(p)
+    }
+
+    fn file(&self) -> std::path::PathBuf {
+        self.p(&format!("target{}", crate::transactional::HC_STATE))
+    }
+
+    /// The ID that the path has here.
+    fn id(&self, id: &str) {
+        std::fs::write(self.p("id"), id).unwrap();
+    }
+
+    /// The file restored with TEXT, a mode of its own and a hard link to it,
+    /// and nothing kept.
+    fn fresh(&self, text: &str) {
+        for d in ["target", "run"] {
+            let _ = std::fs::remove_dir_all(self.p(d));
+        }
+        std::fs::create_dir_all(self.p("run")).unwrap();
+        std::fs::create_dir_all(self.file().parent().unwrap()).unwrap();
+        std::fs::write(self.file(), text).unwrap();
+        std::fs::hard_link(self.file(), self.p("target/link")).unwrap();
+        std::fs::set_permissions(self.file(), std::os::unix::fs::PermissionsExt::from_mode(0o642)).unwrap();
+        let st = std::process::Command::new("touch")
+            .args(["-d", "2020-01-02 03:04:05.123456789"])
+            .arg(self.file())
+            .status();
+        assert!(st.unwrap().success());
+    }
+
+    /// What is in the file, by its other link too (so the inode is the
+    /// same), its mode, owner and time.
+    fn state(&self) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let read = |p| String::from_utf8_lossy(&std::fs::read(p).unwrap()).into_owned();
+        let (a, b) = (read(self.file()), read(self.p("target/link")));
+        let m = std::fs::metadata(self.file()).unwrap();
+        format!("{a:?} {} {:o} {}:{} {:?}", a == b, m.mode(), m.uid(), m.gid(), mtime(&self.file()))
+    }
+
+    /// What a run without a stop makes of the file restored with TEXT.
+    fn once(&self, text: &str) -> String {
+        self.fresh(text);
+        assert!(!run_steps(&[self.step.clone()], &self.bin, None));
+        self.state()
+    }
+
+    fn left(&self) -> usize {
+        std::fs::read_dir(self.p("run")).unwrap().count()
+    }
+
+    /// The step run by SH: whether it succeeded, and what it said.
+    fn run(&self, sh: &[&str]) -> (bool, String) {
+        let o = std::process::Command::new(sh[0])
+            .args(&sh[1..])
+            .args(["-c", &self.step])
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin))
+            .output()
+            .unwrap();
+        let said = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8_lossy(&said).into_owned())
+    }
+}
+
+/// health-checker's state file, its ID set in place: stopped anywhere, as
+/// often as it may be, and run again, the file is as after one run: the ID
+/// alone changed, the same inode and time.
+#[test]
+fn health_checkers_state_survives_a_stop_anywhere() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let h = HealthChecker::new("hc-again");
+    let was = h.state();
+    let right = h.once(HealthChecker::WAS);
+    assert_eq!(right, was.replace("=269", "=281"));
+    let steps = [h.step.clone()];
+    // The ID last, or right already.
+    let id_last = "LAST_WORKING_SNAPSHOT=@/.snapshots/2/snapshot\nLAST_WORKING_BTRFS_ID=1\n";
+    for text in [id_last, HealthChecker::THEN] {
+        stopped_anywhere_and_run_again(text, &steps, &h.bin, &h.p("run"), &|| h.fresh(text), &|| h.state());
+    }
+    // Every state that stops leave, whatever number of them, each saved and
+    // stopped from again.
+    let disk = || {
+        let old = |p: &std::path::Path| mtime(p).elapsed().unwrap().as_secs() > 86400;
+        let kept = ["health-check.state", "health-check.state.new"].map(|f| {
+            let p = h.p("run").join(f);
+            p.exists().then(|| (std::fs::read_to_string(&p).unwrap(), old(&p)))
+        });
+        (std::fs::read_to_string(h.file()).unwrap(), old(&h.file()), kept)
+    };
+    let copy = |from: &str, to: &str| {
+        let _ = std::fs::remove_dir_all(h.p(to));
+        std::fs::create_dir(h.p(to)).unwrap();
+        let st = std::process::Command::new("cp")
+            .arg("-a")
+            .args([h.p(from).join("target"), h.p(from).join("run"), h.p(to)])
+            .status();
+        assert!(st.unwrap().success());
+    };
+    let back = |i: usize| {
+        for d in ["target", "run"] {
+            std::fs::remove_dir_all(h.p(d)).unwrap();
+        }
+        let st = std::process::Command::new("cp")
+            .arg("-a")
+            .args([h.p(&format!("saved{i}/target")), h.p(&format!("saved{i}/run")), h.p("")])
+            .status();
+        assert!(st.unwrap().success());
+    };
+    h.fresh(HealthChecker::WAS);
+    let mut seen = vec![disk()];
+    copy("", "saved0");
+    let mut from = 0;
+    while from < seen.len() {
+        for n in 0.. {
+            back(from);
+            if !run_steps(&steps, &h.bin, Some((0, n))) {
+                break;
+            }
+            let now = disk();
+            if seen.contains(&now) {
+                continue;
+            }
+            copy("", &format!("saved{}", seen.len()));
+            assert!(!run_steps(&steps, &h.bin, None));
+            assert_eq!(h.state(), right, "{:?}, stopped after {n}: {now:?}", seen[from]);
+            assert_eq!(h.left(), 0);
+            seen.push(now);
+        }
+        from += 1;
+    }
+    // As restored, with half a copy, a whole one without its time or name,
+    // and with the copy: the file as it was, half written, written, and with
+    // its time; then without the copy.
+    assert!(seen.len() >= 9, "{seen:#?}");
+}
+
+/// The file cut at any byte by a stop, in every shell, also where the path
+/// has another ID by the next run.
+#[test]
+fn health_checkers_state_cut_anywhere_is_made_whole() {
+    let h = HealthChecker::new("hc-cut");
+    let was = h.state();
+    for sh in shells() {
+        for n in 0..=HealthChecker::THEN.len() {
+            for id in if n % 9 == 0 { &["281", "290"][..] } else { &["281"] } {
+                h.fresh(HealthChecker::WAS);
+                h.id("281");
+                let kept = h.p("run/health-check.state");
+                std::fs::write(&kept, HealthChecker::WAS).unwrap();
+                let st = std::process::Command::new("touch").arg("-r").args([h.file(), kept]).status();
+                assert!(st.unwrap().success());
+                std::fs::write(h.file(), &HealthChecker::THEN.as_bytes()[..n]).unwrap();
+                h.id(id);
+                let (ok, said) = h.run(&sh);
+                assert!(ok, "{sh:?} {n}: {said}");
+                assert_eq!(h.state(), was.replace("=269", &format!("={id}")), "{sh:?} {n}: {said}");
+                assert_eq!(h.left(), 0, "{sh:?} {n}");
+            }
+        }
+    }
+}
+
+/// The file's mode, owner and xattrs are the source's after a stop too, the
+/// last two where the user can set them.
+#[test]
+fn health_checkers_state_keeps_its_mode_owner_and_xattrs() {
+    let h = HealthChecker::new("hc-meta");
+    let py = |script: &str| {
+        let o = std::process::Command::new("python3").args(["-c", script]).arg(h.file()).output();
+        o.ok().filter(|o| o.status.success()).map(|o| String::from_utf8(o.stdout).unwrap())
+    };
+    let set = "import os, sys
+f = sys.argv[1]; root = os.geteuid() == 0; done = []
+gid = 2 if root else next((g for g in os.getgroups() if g != os.getegid()), None)
+if gid is not None: os.chown(f, 1 if root else -1, gid); done.append('owner')
+try: os.setxattr(f, 'user.bko', b'a\\0b'); done.append('xattr')
+except OSError: pass
+os.chmod(f, 0o604); os.utime(f, ns=(1577934245123456789,) * 2); print(*done)";
+    let look = "import os, sys
+f = sys.argv[1]; s = os.stat(f); print(oct(s.st_mode), s.st_uid, s.st_gid, s.st_ino, s.st_mtime_ns, [(n, os.getxattr(f, n)) for n in sorted(os.listxattr(f))])";
+    let Some(done) = py(set) else {
+        eprintln!("skipped: no python3");
+        return;
+    };
+    eprintln!("set: {done}");
+    let was = py(look).unwrap();
+    // As one run, then as a stop with the file half written.
+    assert!(h.run(&["/bin/sh"]).0);
+    assert_eq!(std::fs::read_to_string(h.file()).unwrap(), HealthChecker::THEN);
+    assert_eq!(py(look).unwrap(), was);
+    let kept = h.p("run/health-check.state");
+    std::fs::write(&kept, HealthChecker::WAS).unwrap();
+    let st = std::process::Command::new("touch").arg("-r").args([h.file(), kept]).status();
+    assert!(st.unwrap().success());
+    std::fs::write(h.file(), &HealthChecker::THEN[..50]).unwrap();
+    assert!(h.run(&["/bin/sh"]).0);
+    assert_eq!(std::fs::read_to_string(h.file()).unwrap(), HealthChecker::THEN);
+    assert_eq!(py(look).unwrap(), was);
+}
+
+/// What is kept is used only for the file it is of: nothing is kept where
+/// /var wasn't mounted, it stays where /var isn't mounted later, and where
+/// another file is there, neither is changed, and the step fails.
+#[test]
+fn health_checkers_kept_state_is_only_for_its_own_file() {
+    let h = HealthChecker::new("hc-own");
+    let right = h.once(HealthChecker::WAS);
+    let (var, away) = (h.p("target/var"), h.p("target/var.fs"));
+    let mounted = |yes: bool| {
+        if yes {
+            std::fs::remove_dir(&var).unwrap();
+            std::fs::rename(&away, &var).unwrap();
+        } else {
+            std::fs::rename(&var, &away).unwrap();
+            std::fs::create_dir(&var).unwrap();
+        }
+    };
+    let kept = h.p("run/health-check.state");
+    // As a stop with the file half written leaves it.
+    let stop = || {
+        h.fresh(HealthChecker::WAS);
+        std::fs::write(&kept, HealthChecker::WAS).unwrap();
+        let st = std::process::Command::new("touch").arg("-r").args([&h.file(), &kept]).status();
+        assert!(st.unwrap().success());
+        std::fs::write(h.file(), &HealthChecker::THEN[..50]).unwrap();
+    };
+    for sh in shells() {
+        h.fresh(HealthChecker::WAS);
+        mounted(false);
+        let (ok, said) = h.run(&sh);
+        assert!(!ok && said.contains("isn't in the restored /var"), "{said}");
+        assert_eq!(h.left(), 0);
+        mounted(true);
+        assert!(h.run(&sh).0);
+        assert_eq!(h.state(), right);
+
+        stop();
+        mounted(false);
+        assert!(!h.run(&sh).0);
+        assert!(kept.exists());
+        mounted(true);
+        let (ok, said) = h.run(&sh);
+        assert!(ok && said.contains("an earlier run stopped"), "{said}");
+        assert_eq!(h.state(), right);
+
+        // Restored again by hand: the same file.
+        stop();
+        let copy = std::fs::read(&kept).unwrap();
+        h.fresh(HealthChecker::WAS);
+        std::fs::write(&kept, copy).unwrap();
+        let st = std::process::Command::new("touch").arg("-r").args([&h.file(), &kept]).status();
+        assert!(st.unwrap().success());
+        assert!(h.run(&sh).0);
+        assert_eq!(h.state(), right);
+
+        // Another /var is mounted, with a file of its own, its ID right or
+        // not: both stay, and the right one is made whole once it's back.
+        for id in ["269", "281"] {
+            stop();
+            let half = h.state();
+            mounted(false);
+            let text = format!("LAST_WORKING_BTRFS_ID={id}\nLAST_WORKING_SNAPSHOT=@/.snapshots/2/snapshot\nnew=1\n");
+            std::fs::create_dir_all(h.file().parent().unwrap()).unwrap();
+            std::fs::write(h.file(), &text).unwrap();
+            let (ok, said) = h.run(&sh);
+            assert!(!ok && said.contains("another /var is mounted") && said.contains(kept.to_str().unwrap()), "{said}");
+            assert_eq!(std::fs::read_to_string(h.file()).unwrap(), text);
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), HealthChecker::WAS);
+            std::fs::remove_dir_all(var.join("lib")).unwrap();
+            mounted(true);
+            assert_eq!(h.state(), half);
+            assert!(h.run(&sh).0);
+            assert_eq!(h.state(), right);
+        }
+
+        // Changed since, and the copy removed as the message says.
+        stop();
+        std::fs::write(h.file(), HealthChecker::WAS.replace("C=y", "C=z")).unwrap();
+        age(&h.file());
+        let was = h.state();
+        assert!(!h.run(&sh).0);
+        assert_eq!(h.state(), was);
+        std::fs::remove_file(&kept).unwrap();
+        assert!(h.run(&sh).0);
+        assert_eq!(h.state(), was.replace("=269", "=281"));
+
+        // A copy that isn't whole, or no file, is never used.
+        for bad in ["empty", "cut", "link", "gone", "directory"] {
+            stop();
+            let half = h.state();
+            let whole = h.p("whole");
+            std::fs::rename(&kept, &whole).unwrap();
+            match bad {
+                "empty" => std::fs::write(&kept, "").unwrap(),
+                "cut" => std::fs::write(&kept, "A=1\nLAST_WORKING_SNAPSHOT=").unwrap(),
+                "link" => std::os::unix::fs::symlink(&whole, &kept).unwrap(),
+                "gone" => std::os::unix::fs::symlink("nothing", &kept).unwrap(),
+                _ => std::fs::create_dir(&kept).unwrap(),
+            }
+            let (ok, said) = h.run(&sh);
+            assert!(!ok && said.contains("isn't whole"), "{sh:?} {bad}: {said}");
+            assert_eq!(h.state(), half, "{bad}");
+        }
+
+        // Half a copy goes where the ID is right by the next run.
+        h.fresh(HealthChecker::WAS);
+        std::fs::write(h.p("run/health-check.state.new"), "A=").unwrap();
+        h.id("269");
+        let was = h.state();
+        assert!(h.run(&sh).0);
+        h.id("281");
+        assert_eq!((h.state(), h.left()), (was, 0));
+    }
+}
+
+/// `WHICH_DIR` says the same of a directory whatever the time zone, and its
+/// device and inode where `stat` has no birth time for it: 0, - or, busybox's,
+/// a letter.
+#[test]
+fn a_directory_is_told_by_its_inode_and_birth_or_device() {
+    let t = crate::testutil::TempDir::new("which-dir");
+    let dir = t.path().join("a b");
+    std::fs::create_dir(&dir).unwrap();
+    let says = |sh: &[&str], bin: &str, dir: &std::path::Path, tz: &str| {
+        let o = std::process::Command::new(sh[0])
+            .args(&sh[1..])
+            .args(["-c", &format!("{WHICH_DIR}w \"$1\""), "sh"])
+            .arg(dir)
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        assert!(o.status.success() && o.stderr.is_empty(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let real = fakes(t.path(), &[]);
+    for sh in shells() {
+        let utc = says(&sh, &real, &dir, "UTC0");
+        assert_eq!(utc, says(&sh, &real, &dir, "JST-9"), "{sh:?}");
+        assert_ne!(utc, says(&sh, &real, t.path(), "UTC0"), "{sh:?}");
+        assert_eq!(says(&sh, &real, &t.path().join("none"), "UTC0"), "\n", "{sh:?}");
+        for (birth, want) in [("1766707200", "7 1766707200\n"), ("0", "3 7\n"), ("-", "3 7\n"), ("W", "3 7\n")] {
+            let stat = format!("case $2 in '%d %i') echo 3 7 ;; *) echo '7 {birth}' ;; esac");
+            let bin = fakes(t.path(), &[("stat", stat)]);
+            assert_eq!(says(&sh, &bin, &dir, "UTC0"), want, "{sh:?}: {birth}");
+        }
+    }
+}
+
+/// --reformat's fallback loader: whether it was a copy of GRUB is told
+/// before the first grub-install, so a stage stopped anywhere and run again
+/// renews it as one run does, and never one that was no copy.  Where the ESP
+/// wasn't mounted in the first run, the compare is made in the next.
+#[test]
+fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
+    if std::process::Command::new("bash").args(["-c", "true"]).output().is_err() {
+        eprintln!("skipped: no bash");
+        return;
+    }
+    let t = crate::testutil::TempDir::new("fallback-again");
+    let (root, run) = (t.path().join("target"), t.path().join("run"));
+    let b = built_from(
+        &corpus_json("mageia10"),
+        &["--target", root.to_str().unwrap(), "--reformat", "/=xfs"],
+    );
+    let boot = b.stage(Stage::Boot);
+    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/fallback-is-grub"));
+    let at: Vec<usize> = (0..boot.len()).filter(|i| is(&boot[*i])).collect();
+    let [keep, renew] = at[..] else {
+        panic!("{at:?}: {}", text(boot))
+    };
+    let steps: Vec<String> = boot[keep..=renew]
+        .iter()
+        .map(|c| match &c.argv[..] {
+            [sh, _, script] if sh == "sh" => script.clone(),
+            argv => argv.join(" "),
+        })
+        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
+        .collect();
+    assert!(
+        steps.len() == 3 && steps[1].contains(" grub2-install "),
+        "{steps:?}"
+    );
+    let efi = root.join("boot/EFI/EFI");
+    let (own, fallback) = (efi.join("mageia/grubx64.efi"), efi.join("BOOT/BOOTX64.EFI"));
+    let install = format!("echo new > {}", own.display());
+    let bin = fakes(t.path(), &[("chroot", install)]);
+    for (name, grub, fb, then) in [
+        ("a copy", Some("old"), Some("old"), Some("new\n")),
+        ("another loader", Some("old"), Some("other"), Some("other")),
+        ("none", Some("old"), None, None),
+        ("no GRUB there", None, Some("other"), Some("other")),
+    ] {
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&root);
+            for (p, what) in [(&own, grub), (&fallback, fb)] {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                if let Some(what) = what {
+                    std::fs::write(p, what).unwrap();
+                }
+            }
+        };
+        let state = || format!("{:?}", std::fs::read_to_string(&fallback).ok());
+        stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
+        let then = format!("{:?}", then.map(str::to_string));
+        assert_eq!(state(), then, "{name}");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(run_steps(&steps, &bin, Some((1, 0))));
+        fresh();
+        assert!(!run_steps(&steps, &bin, None));
+        assert_eq!(state(), then, "{name}: the ESP mounted late");
+    }
+}
+
 /// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
 /// the md RAID1 by hand (ubuntu26-zfsmirror: /boot is md0 over both disks,
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk
@@ -16344,354 +17114,86 @@ fn another_file_systems_files_on_an_alias_path_are_restored() {
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
-/// Try again and Go on run the restore stage again (`--only restore`) over
-/// what a failed attempt left: its shared snapshots, and its placeholder
-/// subvolumes where the source's IDs have a gap.  Tumbleweed's restore
-/// stage up to the end of its shared snapshots, run by sh over a fake
-/// btrfs (a list of its subvolumes, their inode 256) and archiver, whose
-/// restore of the snapshot fails once (a dropped sftp connection).
-#[test]
-fn a_failed_shared_snapshot_restore_can_be_run_again() {
+/// Tumbleweed's restore stage up to the end of its shared snapshots, on a bench
+/// (`mounted_tests::Bench`) with what format makes and the main restore leaves:
+/// /.snapshots/2/snapshot an empty plain directory.  With READS its dump.
+#[cfg(target_os = "linux")]
+fn tumbleweeds_snapshots(name: &str, reads: impl Fn(String) -> String) -> (Bench, Vec<Cmd>) {
     let j = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/corpus/tumbleweed/src.json"
     ))
-    .unwrap();
-    // As dumped, and with snapshot 2 three IDs higher (snapshots deleted
-    // since), so that placeholders burn 265 to 267.
-    let gap = j.replace(r#""id": 265,"#, r#""id": 268,"#);
-    assert_ne!(gap, j);
-    let top = btrfs_top("bc000000-0000-4000-8000-000000000004");
-    let exe = std::env::current_exe().unwrap().display().to_string();
-    let mut broken = Vec::new();
-    for (name, layout, placeholders) in [("as dumped", &j, 0), ("an ID gap", &gap, 3)] {
-        let b = built_from(layout, &["--repo", "/srv/repo"]);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let cmds = b.stage(Stage::Restore);
-        let end = cmds
-            .iter()
-            .position(|c| c.argv == ["umount", top.as_str()])
-            .expect("the shared snapshots' umount");
-        let stage = text(&cmds[..=end]);
-        assert!(stage.contains("btrfs subvolume snapshot "), "{stage}");
-        assert_eq!(
-            stage
-                .matches(&format!(
-                    "btrfs subvolume create {top}/.bko-holt-placeholder-"
-                ))
-                .count(),
-            placeholders,
-            "{stage}"
-        );
-
-        let t = crate::testutil::TempDir::new("shared-rerun");
-        let d = t.path().display().to_string();
-        let tmp = t.path().join("tmp");
-        let script = format!(
-            "set -e\n{}",
-            stage
-                .replace(&exe, "bko-holt-fake")
-                .replace(RUN_DIR, &format!("{d}/run"))
-                .replace("/mnt/bko-target", &format!("{d}/target"))
-        );
-        let fs_top = std::path::PathBuf::from(top.replace(RUN_DIR, &format!("{d}/run")));
-        let subvols = format!("{d}/subvolumes");
-        std::fs::create_dir_all(t.path().join("target")).unwrap();
-        // What format and the main restore leave: /.snapshots/2/snapshot an
-        // empty plain directory.
-        let fresh = || {
-            let _ = std::fs::remove_dir_all(&fs_top);
-            std::fs::create_dir_all(fs_top.join("@/.snapshots/1/snapshot/etc")).unwrap();
-            std::fs::create_dir_all(fs_top.join("@/.snapshots/2/snapshot")).unwrap();
-            std::fs::write(fs_top.join("@/.snapshots/1/snapshot/etc/hostname"), "x\n").unwrap();
-            std::fs::write(fs_top.join("@/.snapshots/2/info.xml"), "<snapshot/>\n").unwrap();
-            std::fs::write(
-                &subvols,
-                format!(
-                    "{0}/@/.snapshots\n{0}/@/.snapshots/1/snapshot\n",
-                    fs_top.display()
-                ),
-            )
-            .unwrap();
-        };
-        let bin = fakes(
-            t.path(),
-            &[
-                (
-                    "btrfs",
-                    format!(
-                        r#"S={subvols}
-isub() {{ grep -qxF -- "$1" "$S"; }}
-there() {{ [ ! -e "$1" ] || {{ echo "ERROR: target path already exists: $1" >&2; exit 1; }}; }}
-case "$1 $2" in
-"subvolume create") there "$3"; mkdir "$3" && echo "$3" >>"$S" ;;
-"subvolume snapshot") shift 2; [ "$1" != -r ] || shift
-    to=$2; [ ! -d "$to" ] || to=$to/$(basename "$1")
-    there "$to"; cp -a "$1" "$to" && echo "$to" >>"$S" ;;
-"subvolume delete") shift 2
-    for p; do
-        case $p in -*) continue ;; esac
-        isub "$p" || {{ echo "ERROR: Not a Btrfs subvolume: $p" >&2; exit 1; }}
-        rm -rf -- "$p"; grep -vxF -- "$p" "$S" >"$S.new" || :; mv "$S.new" "$S"
-    done ;;
-"subvolume show") isub "$3" ;;
-"inspect-internal rootid") echo 265 ;;
-"subvolume sync"|"subvolume set-default"|"property "*|"quota "*|"qgroup "*) : ;;
-*) echo "fake btrfs: unexpected: $*" >&2; exit 2 ;;
-esac"#
-                    ),
-                ),
-                (
-                    "stat",
-                    format!(
-                        r#"[ "$1 $2" = "-c %i" ] || exec /usr/bin/stat "$@"
-if grep -qxF -- "$3" {subvols}; then echo 256; else echo 999; fi"#
-                    ),
-                ),
-                (
-                    "rustic-bko",
-                    format!(
-                        r#"case " $* " in
-*" restore --help "*) echo "--exact --clone-from --target-metadata"; exit 0 ;;
-*" --exact "*) ;;
-*) exit 0 ;;
-esac
-for to; do :; done
-echo restored >"$to/restored" || exit 1
-[ ! -e {d}/drop ] || {{ echo "sftp: connection lost" >&2; exit 1; }}"#
-                    ),
-                ),
-                ("bko-holt-fake", String::new()),
-                ("mount", String::new()),
-                ("umount", String::new()),
-            ],
-        );
-        let run = || run_script(&script, &bin, t.path(), &tmp, None);
-        // Control: an attempt that nothing interrupts passes.
-        fresh();
-        let clean = run();
-        assert!(
-            clean.status.success(),
-            "{name}: {}\n{script}",
-            String::from_utf8_lossy(&clean.stderr)
-        );
-        fresh();
-        std::fs::write(t.path().join("drop"), "").unwrap();
-        let first = run();
-        let err = String::from_utf8_lossy(&first.stderr).into_owned();
-        assert!(
-            !first.status.success() && err.contains("sftp: connection lost"),
-            "{name}: the first attempt fails in the snapshot's restore: {err}\n{script}"
-        );
-        std::fs::remove_file(t.path().join("drop")).unwrap();
-        let again = run();
-        if !again.status.success() {
-            broken.push(format!(
-                "{name}: the restore stage run again fails: {}",
-                String::from_utf8_lossy(&again.stderr)
-            ));
-        }
-    }
-    assert!(broken.is_empty(), "{}", broken.join("\n"));
-}
-
-/// Audit meta-3, as the VM re-run found it: the restore stage run again
-/// over a complete or a failed attempt (Go on after a reboot, Try again
-/// after a dropped connection).  Tumbleweed's whole restore stage up to
-/// the shared snapshots' umount, run by sh over a fake btrfs that keeps
-/// what a real one would refuse: a read-only subvolume refuses the main
-/// restore (chmod of its own directory) and writes; `subvolume show` gives
-/// a snapshot's parent UUID; a qgroup or a membership made again is
-/// EEXIST.  Run again, the stage passes, keeps the snapshot it made (its
-/// ID), makes it exact from the backup again, and sets it read-only again;
-/// a first run is as before.
-#[test]
-fn a_shared_snapshot_restore_run_again_keeps_and_remakes_the_snapshot() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/tumbleweed/src.json"
-    ))
-    .unwrap();
-    let top = btrfs_top("bc000000-0000-4000-8000-000000000004");
-    let exe = std::env::current_exe().unwrap().display().to_string();
-    let b = built_from(&j, &["--repo", "/srv/repo"]);
+    .unwrap()
+    .replace(
+        "bc000000-0000-4000-8000-000000000004",
+        "b7b7b7b7-0000-4000-8000-000000000003",
+    );
+    let b = built_from(&reads(j), &["--repo", "/srv/repo"]);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     let cmds = b.stage(Stage::Restore);
-    let end = cmds
-        .iter()
-        .position(|c| c.argv == ["umount", top.as_str()])
-        .expect("the shared snapshots' umount");
-    let stage = text(&cmds[..=end]);
-    // The read-only flag set at the end, the qgroups made.
+    let ends = |c: &Cmd| c.argv.first().is_some_and(|a| a == "umount");
+    let end = cmds.iter().position(ends).unwrap();
+    let t = Bench::new(name);
+    t.write("next", "264");
+    t.subvolume("@/.snapshots/1/snapshot");
+    std::fs::create_dir_all(t.top("@/.snapshots/2/snapshot")).unwrap();
+    (t, cmds[..=end].to_vec())
+}
+
+/// Try again and Go on run the restore stage again (`--only restore`) over
+/// what a failed attempt left: the shared snapshot, begun, under its temporary
+/// name.  As dumped, and with the snapshot three IDs higher (snapshots deleted
+/// since).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_shared_snapshot_restore_can_be_run_again() {
+    let two = "@/.snapshots/2/snapshot";
+    for id in [265, 268] {
+        let higher = |j: String| j.replace(r#""id": 265,"#, &format!(r#""id": {id},"#));
+        let (t, cmds) = tumbleweeds_snapshots(&format!("rerun-{id}"), higher);
+        let failed = || cmds.iter().map(|c| t.run(c)).find(|x| x.0 != Some(0));
+        t.write("why", "sftp: connection lost");
+        t.write("bad", "latest:/.snapshots/2/snapshot\n");
+        let (_, err) = failed().expect("the snapshot's restore fails");
+        assert!(
+            err.contains("sftp: connection lost") && t.id(two).is_none(),
+            "{err}"
+        );
+        t.write("bad", "");
+        assert_eq!(failed(), None);
+        assert_eq!(t.id(two), Some(id));
+        assert_eq!(t.names(), ["@"]);
+    }
+}
+
+/// Audit meta-3, as the VM re-run found it: the restore stage run again over a
+/// complete one, in the same session and after a reboot (Go on), which forgets
+/// that the snapshot is whole.  The bench has what a real btrfs refuses: a
+/// restore over a read-only subvolume, moving one, and a qgroup or a membership
+/// made again.  The stage passes, the snapshot stays the one it was (its ID),
+/// and is read-only at the end; only after the reboot is it made exact again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shared_snapshot_restore_run_again_keeps_the_snapshot() {
+    let two = "@/.snapshots/2/snapshot";
+    let (t, cmds) = tumbleweeds_snapshots("again", |j| j);
     assert!(
-        stage.contains(&format!(
-            "btrfs property set -ts {top}/@/.snapshots/2/snapshot ro true"
-        )),
-        "{stage}"
+        cmds.iter()
+            .any(|c| c.argv.join(" ").contains("qgroup create 1/0"))
     );
-    assert!(stage.contains("qgroup create 1/0"), "{stage}");
-
-    let t = crate::testutil::TempDir::new("shared-again");
-    let d = t.path().display().to_string();
-    let tmp = t.path().join("tmp");
-    let script = format!(
-        "set -e\n{}",
-        stage
-            .replace(&exe, "bko-holt-fake")
-            .replace(RUN_DIR, &format!("{d}/run"))
-            .replace("/mnt/bko-target", &format!("{d}/target"))
-    );
-    let fs_top = std::path::PathBuf::from(top.replace(RUN_DIR, &format!("{d}/run")));
-    let snap = format!("{}/@/.snapshots/2/snapshot", fs_top.display());
-    let (subvols, parents, ro, qg, log) = (
-        format!("{d}/subvolumes"),
-        format!("{d}/parents"),
-        format!("{d}/ro"),
-        format!("{d}/qgroups"),
-        format!("{d}/log"),
-    );
-    std::fs::create_dir_all(t.path().join("target")).unwrap();
-    // What format and the main restore leave on a first run.
-    std::fs::create_dir_all(fs_top.join("@/.snapshots/1/snapshot/etc")).unwrap();
-    std::fs::create_dir_all(&snap).unwrap();
-    std::fs::write(fs_top.join("@/.snapshots/1/snapshot/etc/hostname"), "x\n").unwrap();
-    std::fs::write(
-        &subvols,
-        format!(
-            "{0}/@/.snapshots\n{0}/@/.snapshots/1/snapshot\n",
-            fs_top.display()
-        ),
-    )
-    .unwrap();
-    for f in [&parents, &ro, &qg, &log] {
-        std::fs::write(f, "").unwrap();
+    for (how, exact) in [("first", 1), ("again", 0), ("after a reboot", 1)] {
+        if how == "after a reboot" {
+            t.write("run/bko-holt/btrfs.whole", "");
+        }
+        for c in &cmds {
+            let (code, out) = t.run(c);
+            assert_eq!(code, Some(0), "{how}: {}{out}", c.shell());
+        }
+        let its = t.log("restore").into_iter();
+        let its = its.filter(|l| l.contains(" --clone-from "));
+        assert_eq!((its.count(), t.id(two)), (exact, Some(265)), "{how}");
+        assert!(t.is_ro(two), "{how}");
     }
-    let bin = fakes(
-        t.path(),
-        &[
-            (
-                "btrfs",
-                format!(
-                    r#"S={subvols}
-isub() {{ grep -qxF -- "$1" "$S"; }}
-there() {{ [ ! -e "$1" ] || {{ echo "ERROR: Could not create subvolume: File exists" >&2; exit 1; }}; }}
-echo "btrfs $*" >>{log}
-case "$1 $2" in
-"subvolume create") there "$3"; mkdir "$3" && echo "$3" >>"$S" ;;
-"subvolume snapshot") shift 2; [ "$1" != -r ] || shift
-    to=$2; [ ! -d "$to" ] || to=$to/$(basename "$1")
-    there "$to"; cp -a "$1" "$to" && echo "$to" >>"$S" && echo "$to" >>{parents} ;;
-"subvolume delete") shift 2
-    for p; do
-        case $p in -*) continue ;; esac
-        isub "$p" || {{ echo "ERROR: Not a Btrfs subvolume: $p" >&2; exit 1; }}
-        rm -rf -- "$p"; grep -vxF -- "$p" "$S" >"$S.new" || :; mv "$S.new" "$S"
-    done ;;
-"subvolume show") isub "$3" || exit 1
-    if grep -qxF -- "$3" {parents}; then echo "	Parent UUID: 		3f2a0c4e-0000-4000-8000-000000000001"; else echo "	Parent UUID: 		-"; fi ;;
-"property set") [ "$3" = -ts ] || exit 2
-    grep -vxF -- "$4" {ro} >{ro}.new || :; mv {ro}.new {ro}
-    [ "$6" != true ] || echo "$4" >>{ro} ;;
-"qgroup create") if grep -qxF -- "$3" {qg}; then echo "ERROR: unable to create quota group: File exists" >&2; exit 1; fi
-    echo "$3" >>{qg} ;;
-"qgroup assign") if grep -qxF -- "$4 $5" {qg}; then echo "ERROR: unable to assign quota group: File exists" >&2; exit 1; fi
-    echo "$4 $5" >>{qg} ;;
-"inspect-internal rootid") echo 265 ;;
-"subvolume sync"|"subvolume set-default"|"quota "*|"qgroup limit") : ;;
-*) echo "fake btrfs: unexpected: $*" >&2; exit 2 ;;
-esac"#
-                ),
-            ),
-            (
-                "stat",
-                format!(
-                    r#"[ "$1 $2" = "-c %i" ] || exec /usr/bin/stat "$@"
-if grep -qxF -- "$3" {subvols}; then echo 256; else echo 999; fi"#
-                ),
-            ),
-            (
-                "rustic-bko",
-                format!(
-                    r#"case " $* " in
-*" restore --help "*) echo "--exact --clone-from --target-metadata"; exit 0 ;;
-esac
-for to; do :; done
-if [ -s {ro} ]; then echo "chmod $(head -n 1 {ro}): Read-only file system (os error 30)" >&2; exit 1; fi
-case " $* " in
-*" --exact "*) echo "exact $to" >>{log}; echo restored >"$to/restored" || exit 1
-    [ ! -e {d}/drop ] || {{ echo "sftp: connection lost" >&2; exit 1; }} ;;
-esac
-exit 0"#
-                ),
-            ),
-            ("bko-holt-fake", String::new()),
-            ("mount", String::new()),
-            ("umount", String::new()),
-        ],
-    );
-    let run = || run_script(&script, &bin, t.path(), &tmp, None);
-    let made = || {
-        std::fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                (l.starts_with("btrfs subvolume create ") || l.starts_with("btrfs subvolume snapshot "))
-                    && l.ends_with("/@/.snapshots/2/snapshot")
-            })
-            .count()
-    };
-    let exact = || {
-        std::fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .filter(|l| l.starts_with("exact ") && l.ends_with("/@/.snapshots/2/snapshot"))
-            .count()
-    };
-    let ro_now = || std::fs::read_to_string(&ro).unwrap().lines().any(|l| l == snap);
-    let out = |o: &std::process::Output| {
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        )
-    };
-
-    // A first run: the snapshot made once, filled once, read-only at the end.
-    let first = run();
-    assert!(first.status.success(), "{}\n{script}", out(&first));
-    assert_eq!((made(), exact(), ro_now()), (1, 1, true));
-    let mut broken = Vec::new();
-    // Go on after a reboot over the complete restore (M1).
-    let again = run();
-    if !again.status.success() {
-        broken.push(format!("over a complete restore: {}", out(&again)));
-    }
-    if (made(), exact(), ro_now()) != (1, 2, true) {
-        broken.push(format!(
-            "over a complete restore: made {}, filled {}, read-only {}",
-            made(),
-            exact(),
-            ro_now()
-        ));
-    }
-    // Try again after the snapshot's restore was cut off (M2).
-    std::fs::write(t.path().join("drop"), "").unwrap();
-    let cut = run();
-    assert!(!cut.status.success(), "{}", out(&cut));
-    std::fs::remove_file(t.path().join("drop")).unwrap();
-    let again = run();
-    if !again.status.success() {
-        broken.push(format!("after a cut: {}", out(&again)));
-    }
-    if (made(), exact(), ro_now()) != (1, 4, true) {
-        broken.push(format!(
-            "after a cut: made {}, filled {}, read-only {}",
-            made(),
-            exact(),
-            ro_now()
-        ));
-    }
-    assert!(broken.is_empty(), "{}\n{script}", broken.join("\n"));
 }
 
 /// Audit rewrite-1: a UEFI machine with a dos (MBR) disk.  Its NVRAM

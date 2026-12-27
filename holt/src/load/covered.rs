@@ -103,8 +103,10 @@ impl Builder<'_> {
     /// top, and not only a directory of it.
     pub(crate) fn hidden_by(&self, at: &str, device: &str, subvol: Option<&str>) -> Option<&Cover> {
         let entries = self.layout.v.arr_at(&["storage", "mounts"]);
-        let subvol = subvol.map(covered::bare);
-        let is_it = |e: &Value| e.get_str("device") == Some(device) && covered::subvol(e) == subvol;
+        let subvol = subvol.map(|sv| sv.trim_matches('/'));
+        let is_it = |e: &Value| {
+            e.get_str("device") == Some(device) && covered::subvol(e).as_deref() == subvol
+        };
         let is_here = |e: &Value| e.get_str("target").map(trim) == Some(trim(at));
         let mut found = self.hidden.found.iter().map(|(i, c)| (&entries[*i], c));
         let (hidden, by) = found.find(|(e, _)| is_here(e) && is_it(e))?;

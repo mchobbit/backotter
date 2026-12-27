@@ -230,6 +230,7 @@ beside the 32) only the size and the SHA-256 are kept.
 (`homes::mark`), `/usr/bin/dracut`, `/usr/lib/dracut/dracut-init.sh`,
 `/usr/sbin/mkinitramfs`, `/usr/share/initramfs-tools/hooks`,
 `/var/lib/dpkg/info/dracut.md5sums` and `initramfs-tools.md5sums` beside it,
+the packages' databases (`/var/lib/dpkg/status`, `/var/lib/rpm`, `/usr/lib/sysimage/rpm`),
 `/usr/lib64/ld-linux-x86-64.so.2` and
 `/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2`, those of "Systems with
 another's name", the 13 names at the top of the file tree that every system here has
@@ -1233,6 +1234,7 @@ is looked for in the layout.
 | `grub.default_grub` | file, only `GRUB_DISTRIBUTOR` and `GRUB_ENABLE_CRYPTODISK`: what `load` reads.  A tab in it becomes a space.  `/etc/default/grub.d/*.cfg` go over it, in the order of their names, as `grub-mkconfig` and a dump have it.  With one that can't be read, or isn't understood and has the key in it, that key is left out: [`not_known`] |
 | `initramfs.generator` | names: dracut has `/usr/bin/dracut` or `/usr/lib/dracut/dracut-init.sh`; initramfs-tools has `/usr/sbin/mkinitramfs` or `/usr/share/initramfs-tools/hooks`.  `update-initramfs` proves nothing: dracut's package has one too, and `ubuefi` has `dracut-install` without dracut.  On Debian's family dpkg's own list must name the package too, and decides between the two: Ubuntu 26.04 has dracut, and `initramfs-tools-core` with `mkinitramfs` beside it.  Without it, [`generator`].  Both there, or not the one in `SYSTEMS`: dracut before initramfs-tools as in holt, [`generator`].  Neither: `needs_answer`.  On Red Hat's family only dracut counts: `load` runs no other there.  An answer for one that isn't installed, while the other is, is `usage` |
 | `initramfs.resume` | file: `RESUME=` in `conf.d/resume`; without the file null, and with one that doesn't say null too, [`not_known`] |
+| `package_db` | names: `dpkg` for Debian's family if `/var/lib/dpkg/status` is there, `rpm` for Red Hat's if `/var/lib/rpm` or `/usr/lib/sysimage/rpm` is.  Another manager's database beside it is a tool's: MX Linux has rpm's too (real).  Without its own the key is left out, never null.  `load` asks for it in one place, `foreign_package_list`: a list of packages without it can be another manager's, and is refused.  No layout has such a list (`boot.packages`), so this changes no command and turns no check off |
 | `kernels.installed` | names, above.  Without `BOOT_IMAGE` the newest counts as running, [`running_kernel`] |
 | `esps[]` | the FAT file system mounted at `/boot/efi`, `/efi` or `/boot` that holds `EFI/`, with its files: `contents.files[].path`, and for the loaders `size` and `same_as`, the path of another with the same bytes.  Without them `load` installs GRUB as `debian` on any system (run) |
 | `efi` | made up: below |
@@ -1720,7 +1722,7 @@ that comes first.  With an answer of the user's a fault is `usage`.
 
 | Rows | Reason |
 |---|---|
-| Mondo can't make a backup on any of its guests (16 systems: image-based ones, NixOS, Guix and the like), and Fedora 44 with `/ostree` | bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't back up systems of this kind, so this backup can't be complete |
+| Mondo can't make a backup on any of its guests (18 systems: image-based ones, NixOS, Guix and the like), and Fedora 44 with `/ostree` | bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't back up systems of this kind, so this backup can't be complete |
 | no Linux: FreeBSD, OmniOS, Haiku and nine more (`OTHERS`, not in the matrix) | bko-holt can restore it from a BackOtter backup, but Mondo Rescue is for Linux alone, so this backup can't be complete |
 | others | bko-holt can restore it, but not from a Mondo backup yet |
 | none for this release, but for another | bko-holt can't restore this release of it |
@@ -2029,8 +2031,8 @@ only since `/srv/byhand` was mounted by hand, `backup_sources` and `root` in `mo
    What differs is an edit, shown as path, made and in the file.  So neither
    the file's own list of open points nor its values are trusted.
    A key that is there twice is `layout_bad`: `load` takes the first, another
-   reader perhaps the second.  So is a number that is too big for any reader
-   (`1e999`), which is written as `null` and so couldn't be shown as an edit.
+   reader perhaps the second.  A number that is too big for any reader (`1e999`)
+   is refused in step 1 already: `not_a_layout`.
    So are answers in the file that can't be.
 5. If the format is `bko-holt` and `accepted.sha256` is the token: exit 0.
    Else, with open points, answers or edits, or if the file is a draft: exit 4.

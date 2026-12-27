@@ -798,6 +798,67 @@ class OnlyBlocks(unittest.TestCase):
         self.assertEqual(rf.inputs["plumbing"]["testvm/plumb.sh"], "sha256:" + sha(self.NEW))
 
 
+class OnlyItem(unittest.TestCase):
+    """only:PATH#NAME[,NAME...]: a harness file's "# t2-only: NAME" blocks, for the one entry whose cell
+    runs them though it is a plain cell (holt:openkylin's kylin and luks-vm ones)."""
+    HT1 = "a\n# t2-only: kylin\nk1\n# t2-only-end\nb\n  # t2-only: luks-vm\n  l1\n  # t2-only-end\n# t2-only: kylin\nk2\n# t2-only-end\n"
+    ITEM = "only:testvm/ht1.sh#kylin,luks-vm"
+
+    def keys_of(self, text, item=ITEM, tag="x"):
+        root = os.path.join(_tmp, "onlyitem-" + tag)
+        shutil.rmtree(root, ignore_errors=True)
+        make_repo(root, {"testvm/ht1.sh": text} if text is not None else {"testvm/other": "x"})
+        src = keys.TreeSource(root)
+        specs = keys.Specs(src, overrides={"holt": {"v": 1, "family": "holt", "kinds": {"linux": {"harness": ["testvm/ht1.sh"]}},
+                                                    "entries": {"g1": {"kind": "linux"}, "ky": {"kind": "linux", "harness": [item]}}}})
+        facts = {"host": "h", "versions": {}, "rescuers": {"images": {}, "bin": {}},
+                 "guests": {g: {"generation": "e" * 64, "files": {}} for g in ("g1", "ky")}}
+        return {c: keys.resolve("holt:" + c, src, facts, specs) for c in ("g1", "g1+bigger", "ky")}
+
+    def test_the_blocks_named(self):
+        data = self.HT1.encode()
+        k1, l1, k2 = b"# t2-only: kylin\nk1\n# t2-only-end\n", b"  # t2-only: luks-vm\n  l1\n  # t2-only-end\n", b"# t2-only: kylin\nk2\n# t2-only-end\n"
+        self.assertEqual(keys.only_blocks(data, ["kylin"]), (k1 + k2, None))
+        self.assertEqual(keys.only_blocks(data, ["luks-vm", "kylin"]), (k1 + l1 + k2, None))     # the file's order
+        # (a marker's own text, never a glob; every name has to be there)
+        for names, why in ((["kylin", "gone"], "gone"), (["kyl*"], "kyl"), ([], "named"),
+                           (["kylin", ""], "empty name"), ([""], "empty name")):
+            text, said = keys.only_blocks(data, names)
+            self.assertIsNone(text)
+            self.assertIn(why, said)
+        for bad in (b"# t2-only: x\nb\n", b"# t2-only: x\n# t2-only-end\n# t2-only-end\n", b"# t2-only: x\n# t2-only: y\n# t2-only-end\n"):
+            self.assertIsNone(keys.only_blocks(bad, ["x"])[0], bad)
+
+    def test_a_block_keys_its_own_cell_and_no_other(self):
+        was = self.keys_of(self.HT1)
+        self.assertEqual(was["ky"].unknown, [])
+        self.assertEqual(set(was["ky"].inputs["harness"]), {"testvm/ht1.sh", self.ITEM})
+        for old, new, moved in (("k1", "k1x", {"ky"}), ("k2", "k2x", {"ky"}), ("l1", "l1x", {"ky"}),
+                                ("b\n  #", "bx\n  #", {"g1", "g1+bigger", "ky"})):
+            now = self.keys_of(self.HT1.replace(old, new))
+            self.assertEqual({c for c in was if was[c].key != now[c].key}, moved, old)
+        # (a block it doesn't name is no input of it either)
+        now = self.keys_of(self.HT1 + "# t2-only: other\no\n# t2-only-end\n")
+        self.assertEqual([c for c in was if was[c].key != now[c].key], [])
+
+    def test_an_empty_name_is_unknown(self):
+        self.assertEqual(keys.only_item("only:p#a,,b"), ("p", ["a", "", "b"]))
+        for item in ("only:testvm/ht1.sh#kylin,", "only:testvm/ht1.sh#,kylin", "only:testvm/ht1.sh#kylin,,luks-vm",
+                     "only:testvm/ht1.sh#", "only:testvm/ht1.sh"):
+            r = self.keys_of(self.HT1, item)["ky"]
+            self.assertEqual(r.inputs["harness"][item], "missing", item)
+            self.assertIn("harness/" + item, r.unknown)
+
+    def test_a_missing_block_or_file_is_unknown(self):
+        for text in (self.HT1.replace("luks-vm", "luksvm"), "a\n", self.HT1 + "# t2-only: kylin\n", None):
+            r = self.keys_of(text)["ky"]
+            self.assertEqual(r.inputs["harness"][self.ITEM], "missing")
+            self.assertIn("harness/" + self.ITEM, r.unknown)       # so a row with it is valid: false
+        self.assertIn("no t2-only block luks-vm", " ".join(self.keys_of(self.HT1.replace("luks-vm", "luksvm"))["ky"].notes))
+        r = self.keys_of(None, "?" + self.ITEM)["ky"]
+        self.assertEqual(r.inputs["harness"][self.ITEM], "absent")
+
+
 class PyCode(unittest.TestCase):
     """pycode:PATH (GuestTest2's vm-update): comments and unread docstrings key nothing; every
     byte of code and of every other string does."""

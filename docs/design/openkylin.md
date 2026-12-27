@@ -1491,9 +1491,63 @@ alone through the source's NVRAM entry):
 **The exception (user, 2026-12-13).** An OS branch adds no farm guests
 (docs/os-branches.md). As for AlmaLinux ("HoltTest guest" in
 docs/design/alma.md), the user allowed one: an `openkylin` guest for
-HoltTest1, built on ONE farm host and kept there, never put in the vm-store
+HoltTest1, built on ONE farm host and kept there, not put in the vm-store
 (no `vm-store publish`, no other host's copy). It is the installer's system
-as `openkylin-bootstrap.sh` leaves it, booted once.
+as `openkylin-bootstrap.sh` leaves it, booted once. Since 2026-12-26 it is
+also a regular HoltTest2 source ("In Test2", next); it is still not
+published, and only Chopin has it.
+
+**In Test2 (user, 2026-12-26).** After os/openkylin was merged (884c04dd8)
+the user asked for openKylin as a regular HoltTest2 guest: the cell
+`holt:openkylin`, family Obscure (HoltTest1's 1Obscure). Only this default,
+encrypted guest; `openkylin-custom` (below) stays a by-hand HoltTest1 guest.
+
+- **HoltTest2 only.** in-guest.sh has no update path for kylin's ostree, so
+  guest/spec.json lists the guest as excluded and GuestTest2 has no cell for
+  it. Whether to add one is under discussion with the user.
+- **Not published.** The guest is in Chopin's `~/backotter-work/vms/openkylin`
+  alone (a 29.7 GB qcow2), so the cell runs on Chopin alone. `vm-store publish`
+  needs the user's OK. rebuild-one.sh has no recipe for it: "How it is
+  built", below, makes it again.
+- **HoltTest1 oky3** (Chopin, 2026-12-13): RESULT PASS, fsmeta 0
+  differences (34,357 from the boot stage), dumps 0 differences of 1184
+  fields, both deployments booted as the source's; the user approved
+  openKylin's restore output 2026-12-21. It took 6057 s (source 142, backup
+  2727, rebuild 707, verify 2480) with a disk peak of 28.7 GiB and 3.6 GiB of
+  anonymous memory: estimates.tsv's and ram-sizes.tsv's rows (D 32, M 9). D is
+  over the big hosts' RAM-disk ceiling (29), so the cell works on
+  `/bkoscratch`.
+- **What its key covers.** The code for this guest in ht1.sh, vm-mount and
+  vm-umount is in `# t2-only: kylin` and `# t2-only: luks-vm` blocks, which
+  no plain cell keys, so that a change to them re-keys no other guest. Its
+  holt/spec.json entry names those blocks (`only:PATH#NAME[,NAME...]`,
+  `keys.only_blocks`), vm-luks-vm and vm-luks-nbd.py: a change to any of
+  them makes `holt:openkylin` due, and no other cell. A name with no block
+  is an error of check-manifests.py, and a row made then doesn't count. The
+  entry also names rescuer-uefi.qcow2, the helper VM's and load's rescuer
+  (the BIOS rescuer's kernel isn't known to have SM4), so a host without it
+  takes no cell.
+- **Held** in holds.json until its first HoltTest2 PASS gives
+  holt/tests/corpus its dump. The first run is the owner's, under the farm
+  claim: `T2_UNHOLD=openkylin testvm/test2/t2 HoltTest2 openkylin --hosts
+  chopin`. Then the corpus dump (corpus README, "Adding a source"), the
+  measured peak in ram-sizes.tsv, and the hold's line out.
+- **Checks every run must report.** A run that says nothing of a check is a
+  PASS like any, so ht1.sh's `ht_always` lists the PASS lines a guest's run
+  always has, and a run with no FAIL that lacks one ends as a harness failure.
+  openKylin's two are the restored disk's boot through the source's NVRAM
+  entry and ostree's restored rollback boot. They are in a `# t2-only: kylin`
+  block after `ht_always`, so that they key this cell alone, and hold from the
+  first run on. They hold openkylin-custom's by-hand runs too: ht1.sh takes the
+  same steps for both, and oky3 and okc1 both reported the two lines.
+- **A block renamed by mistake.** check-manifests.py refuses a `# t2-only:`
+  name that is no variant's, that no `only:` item names for that file and that
+  isn't in its list of by-hand names (`BY_HAND`); test_vm_luks_vm.py counts the
+  blocks of each file.
+- **Open.** A `+img` run can't work: ht1.sh sets up no helper VM for
+  `HT_VARIANT=img`, and runs it in the RAM disk only, where D 32 has no room
+  (rescuegrind/img-wide.tsv lists the source as wide, as it does every
+  source of its kind).
 
 **How it is built.** `GUEST_OUT=DIR openkylin-bootstrap-qemu.sh TEST_IMG ISO
 WORK_DIR [PORT]`, DIR `~/backotter-work/vms/openkylin` on that host. It is
@@ -1573,8 +1627,9 @@ the backup, fsmeta) runs on the host as for any guest:
   port.
 - The code sits in `# t2-only: luks-vm` (vm-mount, vm-umount, ht1.sh) and
   `# t2-only: kylin` blocks (below), whose globs match no variant: they
-  key no HoltTest cell. vm-luks-vm and vm-luks-nbd.py are no cell's
-  harness file. Tests: `testvm/test2/tests/test_vm_luks_vm.py`.
+  key no HoltTest cell but `holt:openkylin`, whose entry names them, and
+  vm-luks-vm and vm-luks-nbd.py ("In Test2", above). Tests:
+  `testvm/test2/tests/test_vm_luks_vm.py`.
 
 **openKylin's tree in vm-mount and its rollback in ht1.sh** (`# t2-only:
 kylin` blocks):
@@ -1681,7 +1736,7 @@ So no `next_entry` value alone boots the rollback deployment plainly.
 `41_custom` sources `${config_directory}/custom.cfg` (else
 `$prefix/custom.cfg`) at the end of grub.cfg, and GRUB resolves `default`
 by entry ID when the menu runs, after that. The fix (`# t2-only: kylin`
-blocks of ht1.sh, keying no cell):
+blocks of ht1.sh, keying `holt:openkylin` alone):
 
 - `OSTREE_OTHER` reads grub.cfg's entries at any depth, takes the one
   whose `ostree=` leads to the deployment other than the booted one (a
@@ -1724,9 +1779,8 @@ restored first line the source's (the main one also takes `running` for
 start on a restored rollback boot only, that check (which wants the first
 line equal) would fail; not seen, so no allowance added.
 
-**Where.** ram-sizes.tsv's `openkylin` row is an estimate, D 64 M 9: a
-~30 GiB qcow2, a ~9 GiB repository and a ~20 GiB restored disk (SM4 data
-doesn't compress), the boots' overlays: a peak near 58 GiB, over every
+**Where.** ram-sizes.tsv's `openkylin` row is D 32 M 9, from oky3's disk
+peak, 28.7 GiB (the estimate before it was D 64): over every
 host's RAM-disk ceiling, so the run is a disk-mode one on `/bkoscratch`
 (`HT_RAM=0` under `cmp-run.sh --reserve 0 9`), which only the big hosts do
 (`holt_disk_mode`); MEM for the 8 GiB guest, as gnomeos51's. The guest is
@@ -1786,9 +1840,9 @@ The records end up in `/bkoscratch/holttest1d/oky1/openkylin/`
 (`report.txt`, whose last line is `RESULT:`; `logs/fsjudge.txt`;
 `logs/judge.txt`; the helper's `luks-vm/*/serial.log` while it runs). Like
 any by-hand ht1.sh run it writes a HoltTest1 row to that host's Test2
-ledger; no Test2 cell exists for the guest.
+ledger. HoltTest2's cell is `holt:openkylin` ("In Test2", above).
 
-**What to watch** (none of it run yet):
+**What to watch** (written before the first runs; oky3 passed since):
 
 - The helper's kernel: rescuer-uefi's Ubuntu 26.04 kernel must have SM4
   (`crypto-sm4`) and a cryptsetup that opens the keyslot (the stick's 2.8.7
@@ -1887,8 +1941,9 @@ LVM:
   source's;
 - no luks-passphrase: nothing typed, no `--key`, no helper VM.
 
-ram-sizes.tsv's `openkylin-custom` row is the default guest's estimate, D 64
-M 9 (not measured; no LUKS, so the repository compresses): a disk-mode run.
+ram-sizes.tsv's `openkylin-custom` row is D 30 M 9, from okc1's disk peak,
+26.4 GiB (3.6 GiB of anonymous memory; the estimate before it was the default
+guest's D 64): over every host's RAM-disk ceiling, so a disk-mode run.
 
 **The run** on Chopin (`HT_PORT` 2694, a free by-hand port that differs
 from the default guest's 2695; `okc1` the run's name; `HT_HOLT` a bko-holt
@@ -1906,7 +1961,7 @@ Records in `/bkoscratch/holttest1d/okc1/openkylin-custom/` (`report.txt`,
 `logs/backup-mount.log` and `logs/verify-mount.log` with vm-mount's "the
 physical root lacks: /data" lines, `logs/fsjudge.txt`, `logs/judge.txt`).
 
-**What to watch** (none of it run yet):
+**What to watch** (written before the first run; okc1 passed since):
 
 - the installer's custom scripts (10partition-efi-custom,
   13mount-target-custom) on a virtio disk: rehearsal thirteen and the A100

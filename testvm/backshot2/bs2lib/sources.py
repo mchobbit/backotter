@@ -77,6 +77,7 @@ EXCLUDE = {
                                 "ht1.sh boots another for it (RKERN), which bs2's saved rescuer states don't"),
     "mageia10": ("later", "nothing of BackShot2 is written for or run on Mageia yet (docs/design/mageia.md, "
                           "Out of scope): a later lane"),
+    "mageia10-luks": ("later", "as mageia10"),
     "tinyhat64": ("later", "nothing of BackShot2 is written for or run on Tiny Hat yet (docs/design/tinyhat.md): "
                           "its XFS TINYHAT holds 25 MiB free and its root is an overlay, which BackShot2's layout "
                           "drift (bytes used x1.1) doesn't fit; a later lane"),

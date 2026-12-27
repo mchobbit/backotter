@@ -314,7 +314,7 @@ find, a map that is no target, a waiver without a note.
 | `secrets` | recovery key and word parsing (recovery.rs, bko-recovery-words); `redact::scrub_passwords`/`scrub_recovery_keys`: a secret planted in random text never survives | fixtures/recovery |
 | `squashfs`, `grubenv`, `softraid`, `atimes` | `tinyhat::parse_squashfs_super`, `snapcore::parse_grubenv`, `other::softraid::kdf_hint`, `load::atimesback::parse_record` | none (empty start) |
 | `text` | one target dispatching on the first byte: `mounts::parse_*`, `osrel::parse`, `other::{bsdlabel,dfly,geli,freebsd,labelled,softraid,illumos,haiku}` parsers, `blockdev::parse_udev`*, `rolog`, `xfslog`, report's zfs/btrfs parsers, `load::target::parse_zpool_status`, `efidedupe::parse_verbose`, `load::fatset::parse_*`, boot.rs parsers*, boot/packages.rs* (dpkg, apk, xbps, debconf), slackware*, abroot*, ostree*, transactional*, sysupdate*, steamos*, store*, qubes*, tinyhat, snapcore, zfs_be*, zfsbootmenu*, truenas*, tz*, arch*, keyboard* | real command output and config files from corpus dumps |
-| `layout` | `load::run` on a `Sys` over a fake tree with `FakeRunner` (load/mod.rs:894-897), plan and `--json` plan | the 108 corpus src.json |
+| `layout` | `load::run` on a `Sys` over a fake tree with `FakeRunner` (load/mod.rs:894-897), plan and `--json` plan | the 108 corpus src.json, and two of them given a hidden mount (`covered_by`) |
 
 `layout` drives a JSON mutator over a corpus dump (boundary numbers, keys
 dropped or doubled, partitions swapped, types changed, deeper nesting).

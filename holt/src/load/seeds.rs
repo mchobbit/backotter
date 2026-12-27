@@ -29,7 +29,7 @@ use crate::report::human;
 
 /// The smallest device mkfs.btrfs 7.3 makes a btrfs on with its data once
 /// and its metadata twice (dup).
-const LEAST: u64 = 109 << 20;
+pub(super) const LEAST: u64 = 109 << 20;
 
 /// The notes' `what` for a seed device.
 pub(super) const WHAT: &str = "btrfs_seed";

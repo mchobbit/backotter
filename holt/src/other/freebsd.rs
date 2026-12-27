@@ -991,7 +991,7 @@ pub fn report_only(
         })
         .map(|(n, c)| (n.clone(), c))
         .collect();
-    let zfs = drop_pools(
+    let mut zfs = drop_pools(
         crate::report::zfs_section(
             sys,
             &member_refs,
@@ -1001,6 +1001,7 @@ pub fn report_only(
         ),
         &out_pools,
     );
+    crate::report::add_zfs_sizes(sys, &mut zfs, false);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)

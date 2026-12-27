@@ -78,8 +78,8 @@ That is 62 restores and about 39 hours of guest time.  Allow twice that for
 failures.  Mostly two run at once, one each on chopin and cinqcent: only small
 guests fit the other hosts.
 
-**What Mondo can back up**, of the 61 Linux systems bko-holt supports, by
-reading its source: 31 as it is, 14 with a workaround, 16 not at all.  The 16
+**What Mondo can back up**, of the 68 Linux systems bko-holt supports, by
+reading its source: 36 as it is, 14 with a workaround, 18 not at all.  The 18
 stay refused, with a text that says why.
 
 **Not in this plan**: bko-rescue's screens (step 4 of "Order of work" in
@@ -563,8 +563,8 @@ after the restore: anyone who has the disk can read it.`
 
 ## 2. The systems
 
-61 of the 74 rows in `SUPPORTED` (`holt/src/osrel.rs`) are Linux (seen).
-All 61 are below.
+68 of the 81 rows in `SUPPORTED` (`holt/src/osrel.rs`) are Linux (seen, 2026-12-26).
+All 68 are below.
 
 **Mondo** says whether Mondo can make a backup there:
 
@@ -652,13 +652,13 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | | `kinoite44`: an ostree system with Fedora's name | no | `os_unsupported` | refused: done | 1 |
 | Fedora 45 | none found; to build | native | by its disks | proven | 4 |
 | Nobara 44 | none found on the hosts; LUKS2, LVM, ext4 | native | `luks` | proven | 4 |
-| Ultramarine 45 | `ultramarine45` (chopin, copland): LUKS2, btrfs, SELinux; no dump, held | native | `luks` | proven | 4 |
+| Ultramarine 45 | `ultramarine45` (chopin, copland): UEFI, LUKS2, btrfs, 2 sv, ext4 `/boot`, SELinux | native | `luks` | proven | 4 |
 
 The variants `mint22-ext4` and `zorin18-ext4` have the disks most users of these two
 have.  `testvm/mondo/made.sh` copies the system of `mint22` and `zorin18` onto ext4 that
 their own `mkfs` makes ("Counting guesses").  They aren't added as guests.
 
-### 19 more with GRUB 2
+### 24 more with GRUB 2
 
 Refused today by name (`os_unsupported`), whatever their disks.  The first
 guest is the one restored; those after "Later" give records only.
@@ -684,6 +684,15 @@ guest is the one restored; those after "Later" give records only.
 | Gentoo | `gentoo`: UEFI, LVM, ext4, XFS `/home`, ESP at `/efi`.  `gentoo-systemd`: LUKS, ESP at `/boot`, kernel `kernel-VERSION` | workaround: ESP | its family; that kernel name |
 | Chimera | `chimera`: BIOS, XFS, ext4 `/boot`.  `chimera-uefi`: systemd-boot, stage 7.  `chimera-zfs`: refused | workaround: musl | initramfs-tools on a system that isn't Debian's |
 | AnduinOS 2 | `anduinos2`: UEFI, btrfs, several sv | native | dracut on Ubuntu |
+| Linux Mint 27 | none; its installer makes UEFI, LUKS2, ext4 | native | the Debian family's: Ubuntu 26.04 with initramfs-tools |
+| Parrot OS 7 | `parrot7` (cinqcent only): UEFI, LUKS1, btrfs, `/boot` in it; no dump | native | the Debian family's |
+| OpenMandriva ROME | none; its installer makes UEFI, LUKS1, ext4, `/boot` in it | native | dracut without shim |
+| openmamba | `openmamba` (cinqcent only): UEFI, LUKS1, btrfs, `/boot` in it; no dump | native | dracut with `/boot/grub` |
+| MocaccinoOS | none; its installer makes UEFI, LUKS1, ext4, `/boot` in it | native | its kernel's name, `kernel-vanilla-x86_64-VERSION-mocaccino` |
+
+The last five joined bko-holt's list after this plan was written, and were added on
+2026-12-26 from their design documents.  Mondo never ran on them, and the plan's 19 cells
+and hours of stage 6 don't count them.
 
 Kernel names: `layout` takes only `/boot/vmlinuz-V` where V is a version and
 `/usr/lib/modules/V` is there (seen, `boot.rs`).  (1) has no version in the name
@@ -714,7 +723,7 @@ BIOS Slackware are "workaround".
 
 Target: proven, in stage 7, if the user wants it (decision 2).
 
-### 16 that Mondo can't have backed up
+### 18 that Mondo can't have backed up
 
 Mondo is installed into the running system, reads `/etc/fstab`, and restores
 files into file systems it made itself.  None of that fits these.  That no
@@ -736,6 +745,8 @@ Mondo backup of them exists is knowledge, not proof.
 | EasyOS 7 | `easyos` (czerny only) | the same kind, with containers |
 | ZimaOS | none found | A/B images |
 | deepin 25 | `deepin25` | read-only system parts under an overlay |
+| Nitrux 7 | `nitrux7` | a read-only root under an overlay; no dpkg database |
+| openKylin 3 | `openkylin`, `openkylin-custom` (chopin only) | ostree |
 | NixOS 26 | `nixos2605` | no `/sbin` and `/usr/bin` as Mondo expects; bcachefs |
 | Guix System | `guix15` and 4 more | the same paths |
 
@@ -753,8 +764,8 @@ ZFS alone would get it refused, and the test would prove nothing.  Backup Server
 Mail Gateway and a Debian with Backup Server's client are modelled on `debian13-4kn`
 by the names of their packages; the first two must be refused, the third made.
 
-**Counted**: 19 + 19 + 7 + 16 = 61.  By the column "Mondo", for each system's
-first guest: 31 native (19 + 11 + 1), 14 workaround (0 + 8 + 6), 16 no.
+**Counted**: 19 + 24 + 7 + 18 = 68.  By the column "Mondo", for each system's
+first guest: 36 native (19 + 16 + 1), 14 workaround (0 + 8 + 6), 18 no.
 
 ## 3. What else varies
 
@@ -974,14 +985,15 @@ with the model too, and brought nothing that it hadn't.
 
 **Tier 1: what came out** (2026-12-23, and since stage 3; `mondo/tests/model/results.tsv`, which
 `BKO_MONDO_WRITE=1 cargo test --lib layout::model` writes and the plain test
-checks).  84 rows of the matrix have a dump.  Each gives what its row says, once
+checks).  86 rows of the matrix have a dump (`ultramarine45`'s and `mageia10-luks`'s since
+2026-12-26).  Each gives what its row says, once
 five rows were corrected:
 
 | Result | Rows | |
 |---|---|---|
 | made | 18 | `debian12`, `mx25`, `debian13-4kn`, `ubuntu24-uefi`, `ubuntu26-uefi`, Mint and Zorin on ext4, `neon24`, `elementary8`, `devuan6`, `kali`, `rocky10`, `rocky10-lvm`; since stage 3 `debian13`, `mint22`, `zorin18`, `fedora44`, `fedora44-uefi`.  No value differs from the dump in silence, with Mondo's log or without |
-| refused for their disks | 12 | `luks` 5, `zfs` 4, `md` 3 |
-| refused by name | 54 | `os_unsupported` |
+| refused for their disks | 13 | `luks` 6, `zfs` 4, `md` 3 |
+| refused by name | 55 | `os_unsupported` |
 
 All 18 are of kinds that are calibrated, since 2026-12-24 `mx25`'s ext2 and `zorin18`'s
 NILFS2 too.  Of the systems that `layout` doesn't take, AnduinOS 2, openSUSE Leap 16 and
@@ -1076,8 +1088,10 @@ The real `mondoarchive` runs in the guest.  Its records become a fixture.
   `rocky10-old` (208), `ubuntu26-uefi` (232) and `zorin18-ext4` (180). The twelfth,
   `kali-old-kernel` (180), is of the first round.  It was restored too, but its cell didn't
   pass, and no row goes by it.  And the six whole ones of stage 3, all made, restored and
-  approved, one for each proven row: `debian13` (180), `debian13-sv` (184), `fedora44` (224),
-  `fedora44-uefi` (240), `mint22` (204) and `zorin18` (176).  Until 2026-12-25 backups of `/etc`
+  approved, one for each proven row: `debian13` (180), `debian13-sv` (188), `fedora44` (224),
+  `fedora44-uefi` (240), `mint22` (204) and `zorin18` (176).  Two of these fixtures,
+  `devuan6` and `debian13-sv`, are now of later backups of the same guests, of 2026-12-26,
+  which were restored and judged since.  Until 2026-12-25 backups of `/etc`
   alone had these names, three from stage 1 and three made for stage 3.  `elementary8` was
   refused at first: without fdisk on the
   guest Mindi has no size for a PV (mondo-layout.md, "A size of -1").  Of a whole backup the
@@ -1280,11 +1294,34 @@ the right block size mke2fs's own number of blocks in a group is ordinary: eight
 byte of a block.
 
 **Known gaps** are in `judge.rs`, each with a reason, and one that no machine needs
-fails the tests: `GAPS` (6 kinds of value that nobody could notice, or that `load`
-works out itself), `NEVER` (what no backup has, so that it is always null) and
+fails the tests: `GAPS` (7 kinds of value that nobody could notice, that `load`
+works out itself, or that older dumps don't have), `NEVER` (what no backup has, so that it is
+always null or not there) and
 `NOTED` (labels, and names of partitions, that only a note tells of).  What an open
 point is about isn't a gap where the layout lacks a whole volume or segment, and a
 loader's size and the disk's boot program are never one.
+
+**What newer dumps say.**  Since 2026-12-19 a dump has `boot.package_db`.  A layout has it too,
+by the names in the backup, and it must be the dump's; only a dump without the key is a gap.
+Since 2026-12-24 a dump says with `storage.covered_by_recorded` that it looked for file systems
+that another mount hid.  Mondo's records can't tell that, so no layout may have the key: it is
+in `NEVER`, and `load` goes by the order of the mounts, as with an older dump.  A `covered_by`
+that a dump has at a mount still counts as a difference without a word.
+Since 2026-12-26 a dump also says how much a btrfs held, each of its subvolumes, and the
+datasets of a ZFS pool: `load` checks by that whether the files fit.  Mondo's records don't have
+it, so with a layout `load` has nothing to check by, as with an older dump; bko-mondo makes its
+own count (`may_not_fit`).  Only `/storage/btrfs/*/space` is in `NEVER`, since only that is
+needed.  What a subvolume held is excused by the open point `btrfs_lost`, which is about all of
+`subvolumes`, and no recorded machine with ZFS gets a layout.
+
+The judge of a cell goes by the same.  If neither dump has `package_db`, that is a known gap,
+but only for the value that the source's own files and its family give, as `boot.rs` works it
+out: `dpkg` on MX Linux, though rpm's database is there too.  Null, another value, a list of
+packages beside it, or a key that only the restored system's dump lacks is SILENT.
+`rejudge.sh` judges a kept cell by the layout that is made today, and takes one as the same if
+only `package_db`, `dpkg` or `rpm`, is new in it.  `load` reads that only with a list of
+packages, which no layout has.  Any other difference makes it another layout: also null where a
+key was missing, which `load` doesn't take for the same, one more null in a list, or 1 for true.
 
 ### The judge of a cell
 
@@ -1302,6 +1339,21 @@ its reason.  It ends with 0, with 3 for SILENT, with 4 for COMPARE, or with 5 fo
 - **An open point excuses only a difference between the source and the layout**: a guess
   that was wrong.  It never excuses one between the layout and the restored machine.  There
   `load` didn't make what the page said, and that is SILENT, with an open point or without.
+- **On the ESP the boot stage writes the loaders anew.**  Which files these are goes by what
+  the source had there: `esp_stage` of `holttest1d/judge.py` says it.  Another date of one is
+  named only if its bytes are the old ones, or those that `loader_holds` there expects,
+  such as the shim of the restored system's own package.  Any other bytes count, and so does a
+  loader that is missing, one that the source hadn't, and the date of another system's.  The
+  `grub.cfg` beside them must have the old bytes, or the very ones that `grub-install` writes
+  for the restored file system with `/boot`: its UUID, LVM's hint and the directory (`stub`).
+  Of the kept cells only `elementary8` needs that: its installer's names the GRUB on the ESP.
+  With LUKS or RAID below only the old bytes are right, as `grub-install` writes more then.
+  Other bytes than the old ones, of a loader or of `grub.cfg`, are right only in the directory
+  that the layout's own entry for the firmware names, and in `EFI/BOOT` if what was there was
+  this system's.  A loader there was, if it had the bytes of this system's packages, or of a
+  loader in that directory.  The `grub.cfg` there was, if it had the bytes of the one in that
+  directory, and if each loader beside it was this system's and is now its packages'.  The
+  loaders alone don't tell: Debian 13 and MX 25 have the same signed ones.
 - **The judge has a test of its own**, `testvm/mondo/judge-test.py`.  It takes the kept
   records of real cells, first judges them as they are, and then plants one fault after the
   other in a copy: another block size, a partition too many, a lost link, half an initrd, a
@@ -1318,8 +1370,9 @@ system was mounted.  A lost subvolume is excused by `btrfs_lost` alone, and neve
 record of Mondo's names; a lost default one by `btrfs_default` alone.  What it excuses with a
 reason of ours is by two sections: mondo-layout.md, "btrfs" (the top directory's time), and
 mondo-unpack.md, "Two more systems" (the time of a place where something was mounted by
-hand).  `judge-test.py` has 236 tests with that, none wrong (2026-12-24): records of stage 2
-that are made into a btrfs, on both sides, since no kept cell has one.
+hand).  `judge-test.py` has 347 tests on the cells of stage 2 with that, and 52 on those of
+stage 3, none wrong (2026-12-27): records of stage 2 that are made into a btrfs, on both
+sides, since no kept cell of that stage has one.
 
 **A class for what the source changed meanwhile: "as Mondo read it".**  The source runs
 while it is backed up, and its record is made after that.  So a file can have another mode,
@@ -1879,6 +1932,14 @@ page):
   | `fedora44` | 3 | 73 |
   | `fedora44-uefi` | 14 | 8,617 |
 
+  So the judge lets one file in fifty differ, and one byte in fifty, without counting the
+  bytes of the three largest that differ.  On 2026-12-26 Fedora's `lto1` alone, 41 MB of
+  1,424, came back unpacked in two restores, in the second with one more file of 2 MB.  Any
+  three files may do so now, however large.  The four largest of any of these cells are over
+  the limit again.  Of Mondo's big files none may differ: they come back in another way than
+  those of a set, and of the four on either Fedora only `rpmdb.sqlite`, 77 MB, was packed.
+  Beside 4 GB of another big file a share of the bytes wouldn't show that it was lost.
+
   On these three btrfs also has its own mark `m`, for "tried, and it doesn't get smaller", on
   other files than before.  `lsattr` shows it.
 
@@ -1906,7 +1967,7 @@ page):
   root file system.
 - The harness gives `load` its key file, and types the passphrase when the
   restored system starts, so these cells go first in any mixed run.
-- `kubuntu2604` and `ultramarine45` need stage 3's btrfs too.  Five of these
+- `kubuntu2604` and `ultramarine45` need stage 3's btrfs too.  Four of these
   guests are held in Test2: where one fails, first see whether bko-holt restores
   that guest from a BackOtter backup.
 - **Done when** all pass: 19 of 19.  A run with `--json` and no key file must
@@ -1946,6 +2007,8 @@ page):
 
 - **Code**: systemd-boot first (three systems and two later guests), then
   Limine, LILO, rEFInd, ELILO; an ESP that isn't in fstab.
+- **The judge of a cell** counts `loader/random-seed` on the ESP as a fault, though `bootctl
+  install` writes a new one: `loader` in `judge.py` has to name it first.
 - **Done when** as in stage 6.
 - With systemd-boot alone, as recommended: Pop!_OS, Solus and AerynOS, 3 cells,
   2 h, and 41 systems taken in all.

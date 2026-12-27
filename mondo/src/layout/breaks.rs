@@ -226,16 +226,18 @@ fn logical_partitions_have_no_gap_in_their_numbers() {
     );
 }
 
-/// JSON's 1e999 is read as infinity and written as null.
+/// A number past f64 is refused when the file is read; one that isn't is an edit.
 #[test]
-fn an_infinite_number_is_an_edit() {
+fn an_infinite_number_is_never_accepted() {
     let f = ubuefi();
     let file = made(&f, &[]);
     let j = accept::judge(&file, &f).unwrap();
     let mut file = accept::accept(&file, &j, "x");
-    put(&mut file, "/storage/disks/0/serial", "1e999");
-    // A refusal is as good.
-    if let Ok(j) = accept::judge(&file, &f) {
-        assert!(!j.accepted && j.edits.len() == 1);
-    }
+    put(&mut file, "/storage/disks/0/serial", "1234567890");
+    let j = accept::judge(&file, &f).unwrap();
+    assert!(!j.accepted && j.edits.len() == 1);
+    let text = file.compact().replace(":1234567890", ":1e999");
+    assert!(text.contains(":1e999"));
+    let why = json::parse(&text).unwrap_err();
+    assert_eq!(why.message, "number out of range");
 }

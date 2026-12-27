@@ -29,6 +29,7 @@ pub use sources::{
 pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
 pub(crate) use zfs::{Now, pool_device_taken};
+pub(crate) use zfs::add_sizes as add_zfs_sizes;
 pub use zfs::{parse_zpool_status_text, warns_of_unimported_pool, zfs_section, zfs_tools_json};
 
 pub const FORMAT: &str = "bko-holt";
@@ -2354,7 +2355,7 @@ pub(crate) fn storage_alone(sys: &Sys, devs: &[Dev], kinds: &[String]) -> Value 
     }
     if any("btrfs") {
         let seeds = built_on_seeds(sys, &ctx);
-        o.put("btrfs", btrfs_json(sys, &ctx, &seeds, &[], &[]));
+        o.put("btrfs", btrfs_json(sys, &ctx, &seeds, &[], &[], false));
     }
     o.build()
 }
@@ -3973,7 +3974,9 @@ pub fn build_with(
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
     // with the read-only mount a backup makes for it.  On Linux only.
     activated.go_on()?;
-    let zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx, &out_pools), &out_pools);
+    let mut zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx, &out_pools), &out_pools);
+    let with_btrfs = mountinfo.iter().any(|m| m.fstype == "btrfs");
+    add_zfs_sizes(sys, &mut zfs, with_btrfs);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     let (bes, be_sources, be_warnings) =
         crate::zfs_be::dump_sources(crate::other::Family::current(), &zfs_tools);
@@ -4631,6 +4634,7 @@ pub fn build_with(
         steamos
             .as_ref()
             .map_or(&[], |s| s.btrfs_top_levels.as_slice()),
+        true,
     );
     if let Some(st) = &steamos {
         let unread = |fs: &Value| {
@@ -4913,6 +4917,7 @@ pub fn build_with(
     crate::load::sizes::warn(sys, &out);
     for w in crate::load::layout::default_unread_warnings(&out)
         .into_iter()
+        .chain(crate::load::layout::name_problems(&out))
         .chain(crate::load::rawvol::dump_warnings(&out))
     {
         sys.warn_refused(w, None);
@@ -5466,6 +5471,13 @@ mod tests {
             Some("/sysroot")
         );
         assert_eq!(btrfs_reachable_path(&[&etc], "root"), None);
+        // One whose name the kernel escapes.
+        let mut data = m("/srv/d", "/my\\040data");
+        data.root = "/my data".into();
+        assert_eq!(
+            btrfs_reachable_path(&[&data], "my data/x").as_deref(),
+            Some("/srv/d/x")
+        );
     }
 
     /// D10: fstab's ESP first (/boot/efi, else /efi, else /boot), the
@@ -5524,9 +5536,8 @@ mod tests {
 
     #[test]
     fn backup_sources_fstab_tree() {
-        let mi = mounts::parse_mountinfo(
-            "51 1 0:42 / / ro - overlay composefs ro\n48 51 0:37 /root/ostree/deploy/default/deploy/c.1/etc /etc rw - btrfs /dev/vda3 rw,subvolid=258,subvol=/root\n52 51 0:37 /root /sysroot ro - btrfs /dev/vda3 rw,subvolid=258,subvol=/root\n53 52 0:37 /root/ostree/deploy/default/var /sysroot/ostree/deploy/default/var rw - btrfs /dev/vda3 rw,subvolid=258,subvol=/root\n125 51 0:37 /var /var rw - btrfs /dev/vda3 rw,subvolid=256,subvol=/var\n82 125 0:37 /home /var/home rw - btrfs /dev/vda3 rw,subvolid=257,subvol=/home\n120 51 253:2 / /boot rw - ext4 /dev/vda2 rw\n220 120 253:1 / /boot/efi rw - vfat /dev/vda1 rw\n300 51 253:9 / /var/mnt/usb rw - ext4 /dev/sdb1 rw\n",
-        );
+        let table = "51 1 0:42 / / ro - overlay composefs ro\n48 51 0:37 /root/ostree/deploy/default/deploy/c.1/etc /etc rw - btrfs /dev/vda3 rw,subvolid=258,subvol=/root\n52 51 0:37 /root /sysroot ro - btrfs /dev/vda3 rw,subvolid=258,subvol=/root\n53 52 0:37 /root/ostree/deploy/default/var /sysroot/ostree/deploy/default/var rw - btrfs /dev/vda3 rw,subvolid=258,subvol=/root\n125 51 0:37 /var /var rw - btrfs /dev/vda3 rw,subvolid=256,subvol=/var\n82 125 0:37 /home /var/home rw - btrfs /dev/vda3 rw,subvolid=257,subvol=/home\n120 51 253:2 / /boot rw - ext4 /dev/vda2 rw\n220 120 253:1 / /boot/efi rw - vfat /dev/vda1 rw\n300 51 253:9 / /var/mnt/usb rw - ext4 /dev/sdb1 rw\n";
+        let mi = mounts::parse_mountinfo(table);
         let all: Vec<&Mount> = mi.iter().filter(|m| mounts::is_layout_mount(m)).collect();
         let fstab = mounts::parse_fstab(
             "UUID=b / btrfs subvol=root,compress=zstd:1,ro 0 0\nUUID=x /boot ext4 defaults 1 2\nUUID=E /boot/efi vfat umask=077 0 2\nUUID=b /home btrfs subvol=home,compress=zstd:1 0 0\nUUID=b /var btrfs subvol=var,compress=zstd:1 0 0\n",
@@ -5576,6 +5587,16 @@ mod tests {
                 p("/var/mnt/usb", "/var/mnt/usb")
             ]
         );
+        // By the name that fstab and the kernel escape, each its own way.
+        let odd = table.replace("0:37 /home ", "0:37 /my\\040home,2 ");
+        let odd = odd.replace("subvol=/home", "subvol=/my\\040home,2");
+        let odd = mounts::parse_mountinfo(&odd);
+        let odd: Vec<&Mount> = odd.iter().filter(|m| mounts::is_layout_mount(m)).collect();
+        let fstab =
+            mounts::parse_fstab("UUID=b /home btrfs x-a=\"b,c\",subvol=\"my\\040home,2\" 0 0\n");
+        let f: Vec<(&mounts::FstabEntry, Option<String>)> =
+            fstab.iter().map(|e| (e, res(e))).collect();
+        assert!(pairs(backup_sources(&odd, &dev, &f, true)).contains(&p("/home", "/var/home")));
         // subvolid= in fstab matches too.
         let fstab = mounts::parse_fstab("UUID=b / btrfs subvolid=258 0 0\n");
         let f: Vec<(&mounts::FstabEntry, Option<String>)> =

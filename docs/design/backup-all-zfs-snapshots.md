@@ -172,6 +172,16 @@ replication.
 
 ## The space check
 
+**Built 2026-12-26** (`add_sizes` in report/zfs.rs, load/space.rs).
+Corrections: `logicalreferenced` less 10 % only raises the doubt; load refuses
+if the backup's own listing doesn't fit either, as for btrfs
+(backup-all-snapshots.md, "The space check").  *Size* for a refusal is all that
+the pool's devices hold, one of each mirror's; the source's share of usable
+space is for the warning alone.  ZFS on Linux only: elsewhere the figures are
+recorded and nothing is checked.  Snapshots aren't in a backup yet, so load says
+nothing of them, and the dump records only `logicalreferenced`: the figures for
+snapshots below come with their restore.
+
 The figures are ZFS's own properties, no measuring: per dataset `referenced`,
 `logicalreferenced`, `usedbysnapshots`; per snapshot `referenced` and
 `written`; and for the live state `written@<oldest>`, what it wrote since.

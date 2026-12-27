@@ -180,3 +180,41 @@ fn a_draft_is_refused_and_the_disk_stays_as_it_was() {
         assert!(!err.contains("not a bko-holt dump"), "{name}: {err}");
     }
 }
+
+/// mondo/ compiles some of holt's files as its own, and holt's tests don't
+/// build it: what such a file takes from `crate::`, mondo has to have.
+#[test]
+fn files_shared_with_mondo_use_only_its_modules() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mondo/src");
+    if !src.is_dir() {
+        println!("skipped: {} isn't there", src.display());
+        return;
+    }
+    let lib = read(&src.join("lib.rs"));
+    let mut shared = 0;
+    let mut paths = vec![src];
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(path.read_dir().unwrap().map(|e| e.unwrap().path()));
+        }
+        if path.extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        for l in read(&path).lines().filter(|l| l.starts_with("#[path")) {
+            let Some((_, name)) = l.split_once("/holt/src/") else {
+                continue;
+            };
+            let name = name.trim_end_matches("\"]");
+            shared += 1;
+            let text = read(&Path::new("src").join(name));
+            for l in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for used in l.split("crate::").skip(1) {
+                    let m = used.split([':', ';']).next().unwrap();
+                    let has = lib.contains(&format!("\npub mod {m};"));
+                    assert!(has, "mondo/ has no {m}, used in {name}: {l}");
+                }
+            }
+        }
+    }
+    assert!(shared > 0, "mondo/ has no file of holt's: stale test?");
+}

@@ -319,7 +319,8 @@ def input_files(m, src, work, bdir, facts, home):
             elif name.startswith("host:"):
                 out.append((name, expand_host(name[len("host:"):], home)))
             elif not name.startswith("git:"):
-                p = tree_path(src, name.split("#", 1)[0])
+                # (as plan.py's named paths: pycode:PATH and only:PATH#NAME stand for PATH)
+                p = tree_path(src, name.split("#", 1)[0].removeprefix("pycode:").removeprefix("only:"))
                 if p:
                     out.append((name, p))
     names = list(inp.get("bin") or {})

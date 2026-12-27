@@ -27,9 +27,10 @@ from bs2lib import room as RM, slim as SL, sources as S, space as SP  # noqa: E4
 # full-fat ones), plus slackware15 and slackware15-uefi, which the same rule takes (D 16).
 # deepin25 (D 26, ram-sizes.tsv's row of 2026-12-15) is over it too, but left whole
 # (slim.WHOLE: its /usr is a read-only overlay; bs2a-20261216-0323's preparation).
+# ultramarine45 (D 14) joined with its corpus dump (2026-12-26); no slimmed preparation yet.
 WANT = {"vanilla3", "anduinos2", "biglinux", "elementary8", "elementary8-luks", "endeavouros", "endeavouros-grub",
         "manjaro", "mint22", "mx25", "neon24", "omarchy", "pikaos4", "pikaos4-luks", "pop24", "solus49",
-        "ubuntu26-uefi", "zorin18", "slackware15", "slackware15-uefi"}
+        "ubuntu26-uefi", "zorin18", "slackware15", "slackware15-uefi", "ultramarine45"}
 
 
 class Which(unittest.TestCase):

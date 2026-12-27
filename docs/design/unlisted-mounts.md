@@ -41,7 +41,46 @@ GRUB work.
   but makes no filesystem on (NTFS, exFAT).
 - **A filesystem mounted at two paths** is restored at the first (fstab's,
   else the first by path). The second path is left out with a `!PATH/**`
-  glob, and a note says so.
+  glob, and a note says so. (Since 2026-12-25 also where something was mounted
+  below the second, as with `mount --rbind / /mnt/r`: that is let through again.
+  That is asked of every directory that a mount is on, at any place: whether the
+  backup has it, as the second shows it, somewhere that the restore reads
+  (`Landing::only_at`).  A directory that the dump saw to be empty needs none
+  (`storage.only_seen_at`, holt-json.md).  Where that isn't sure, or an older dump
+  can't tell, both go back, the second's into the filesystem below, and the note names
+  the places in doubt.  What was in /tmp, /var/tmp, /run
+  and the like under a tmpfs stays out all the same, and so does whatever only the
+  second shows where nothing was mounted below that, as before: the note names those
+  places.)
+- **Files under a mount that the restore doesn't make** are not taken from where
+  another view of the btrfs, as a mounted top level is, has them: a hard link from
+  there to a file elsewhere would end the restore. Under a drive that the dump leaves
+  out, a bind or a share, a backup made by bko-backup has them in their own place, and
+  they come back from there; one made by hand may have what was mounted there instead.
+  Under a second mount of a subvolume they don't come back. A WARNING says where the
+  backup has them, and the command that puts them back after the restore
+  (`under_notes`, since 2026-12-26). It comes only if another view shows the directory,
+  and not if the dump saw it empty (`storage.only_seen_at`, which has that only if
+  something was mounted twice). Nothing is said of a disk's own /run: every system has
+  a memory filesystem there, which no dump lists. The dump warns itself of files under
+  a second mount of a btrfs subvolume, with how many there are: it looks under the
+  mount in a private, read-only clone of the one below (`ovlorigin::view_beneath`,
+  Linux 5.12), for 5 seconds in all. It is silent where fstab has both that mount and
+  another that shows the files, as the top level does: load mounts both, and the files
+  come back by themselves. It warns where one of the two was mounted by hand, though
+  load may put them back all the same if that is the one that shows them.
+- **A btrfs subvolume's name** may have a space, a tab or a backslash, which the
+  kernel writes as `\040`, `\011` and `\134`, or a comma (`\054` on newer kernels).
+  The dump keeps the kernel's spelling in `subvol` and `super_options`, and
+  `covered::bare` decodes it. Dumps from before 2026-12-25 took such a subvolume for
+  a directory of another mount that shows it: `unlisted::as_read` finds where their
+  backups have its files.  Their list of the subvolumes has any white space in a name
+  as one space: `layout::names_of_the_mounts` takes the name from the mounts, by the
+  subvolume's ID, or where only one can be meant; else load refuses the layout.  It
+  refuses one with a newline in its name too (`dump` warns of it): a list of
+  files to restore has one on each line, and `btrfs subvolume list` doesn't tell where
+  such a name ends.  Both only for a subvolume at / or that a line of fstab mounts: one
+  mounted by hand alone isn't mounted for the restore, and a note says where its files go.
 - **btrfs subvolumes** mounted by hand join the shared-snapshot plan.
 - **An unmounted fstab line of the same filesystem** is handled: the files are
   restored where the backup has them, and the filesystem isn't mounted at the

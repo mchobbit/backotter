@@ -77,7 +77,7 @@ fedora	44	Fedora 44	fedora44-raid	native	uefi gpt several xfs vfat btrfs md	5	md
 fedora	44	Fedora 44	kinoite44	no	-	1	os_unsupported	own	modelled	-
 fedora	45	Fedora 45	-	native	-	4	made	?	modelled	-
 nobara	44	Nobara 44	-	native	luks lvm ext4	4	luks	?	modelled	-
-ultramarine	45	Ultramarine 45	ultramarine45	native	luks btrfs	4	luks	?	modelled	-
+ultramarine	45	Ultramarine 45	ultramarine45	native	uefi gpt ext4 vfat luks btrfs	4	luks	?	modelled	-
 arch	-	Arch Linux	arch	native	bios mbr ext4 swap	6	os_unsupported	?	-	-
 arch	-	Arch Linux	pearos2611	native	uefi gpt ext4 vfat luks	6	os_unsupported	?	-	-
 artix	*	Artix Linux	artix-s6	native	bios mbr ext4 swap	6	os_unsupported	?	-	-
@@ -111,6 +111,11 @@ chimera	*	Chimera Linux	chimera	workaround	bios mbr ext4 xfs swap	6	os_unsupport
 chimera	*	Chimera Linux	chimera-zfs	unsettled	uefi gpt ext4 vfat swap zfs	6	os_unsupported	?	-	-
 chimera	*	Chimera Linux	chimera-uefi	workaround	uefi gpt ext4 vfat swap lvm luks	7	os_unsupported	?	-	-
 anduinos	2	AnduinOS 2	anduinos2	native	uefi gpt vfat swap btrfs	6	os_unsupported	?	-	-
+linuxmint	27	Linux Mint 27	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+parrot	7	Parrot OS 7	parrot7	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
+openmandriva	*	OpenMandriva Lx ROME	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+openmamba	*	openmamba	openmamba	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
+mocaccinoos	*	MocaccinoOS	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
 pop	24	Pop!_OS 24.04	pop24	workaround	uefi gpt ext4 vfat swap	7	os_unsupported	build-host	-	-
 solus	4	Solus 4	solus49	workaround	uefi gpt ext4 vfat	7	os_unsupported	?	-	-
 aerynos	*	AerynOS	aerynos	workaround	uefi gpt vfat swap f2fs	7	os_unsupported	?	-	-
@@ -139,6 +144,9 @@ puppy	2606	Puppy Linux TrixiePup64 Wayland 2606	-	no	-	1	os_unsupported	?	-	-
 easyos	7	EasyOS 7.5	easyos	no	-	1	os_unsupported	?	-	-
 zimaos	1	ZimaOS 1.8	-	no	-	1	os_unsupported	?	-	-
 deepin	25	deepin 25	deepin25	no	-	1	os_unsupported	?	-	-
+nitrux	7	Nitrux 7	nitrux7	no	-	1	os_unsupported	?	-	-
+openkylin	3	openKylin 3.0	openkylin	no	-	1	os_unsupported	?	-	-
+openkylin	3	openKylin 3.0	openkylin-custom	no	-	1	os_unsupported	?	-	-
 nixos	26	NixOS 26.05	nixos2605	no	-	1	os_unsupported	?	-	-
 guix	-	Guix System	guix15	no	-	1	os_unsupported	?	-	-
 guix	-	Guix System	guix15-bios	no	-	1	os_unsupported	?	-	-

@@ -708,8 +708,8 @@ mod tests {
     #[test]
     fn sizes_past_u64_are_unknown() {
         let vg = |from: &str, to: &str| {
-            assert_eq!(sample::METADATA.matches(from).count(), 1, "{from}");
-            vg_summary(&parse_config(&sample::METADATA.replace(from, to)).unwrap()).unwrap()
+            assert_eq!(METADATA.matches(from).count(), 1, "{from}");
+            vg_summary(&parse_config(&METADATA.replace(from, to)).unwrap()).unwrap()
         };
         let pv = ["physical_volumes", "0"];
         for (from, key) in [

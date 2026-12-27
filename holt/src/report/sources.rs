@@ -1,6 +1,7 @@
 //! `storage.backup_sources`: the filesystems a whole-system backup reads,
 //! and where each is mounted for it.
 
+use crate::covered::bare;
 use crate::json::{Obj, Value};
 use crate::mounts::{self, Mount};
 use std::collections::BTreeMap;
@@ -108,18 +109,14 @@ pub fn backup_sources(
                 if m.fstype != "btrfs" {
                     return m.root == "/";
                 }
-                let opt = |k: &str| {
-                    e.options
-                        .split(',')
-                        .find_map(|o| o.strip_prefix(k))
-                        .map(str::to_string)
-                };
+                let opts = mounts::unescape(&e.options);
+                let opt = |k: &str| mounts::last_value(&opts, k);
                 match (opt("subvol="), opt("subvolid=")) {
-                    (Some(sv), _) => Some(norm(&sv)) == subvol.as_deref().map(norm),
+                    (Some(sv), _) => Some(norm(sv)) == subvol.as_deref().map(bare),
                     (None, Some(id)) => m
                         .super_options
                         .split(',')
-                        .any(|o| o.strip_prefix("subvolid=") == Some(id.as_str())),
+                        .any(|o| o.strip_prefix("subvolid=") == Some(id)),
                     // The default subvolume, the top level unless set.
                     (None, None) => subvol.as_deref().map(norm).as_deref() == Some(""),
                 }

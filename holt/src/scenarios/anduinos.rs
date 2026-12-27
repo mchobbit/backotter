@@ -1,6 +1,6 @@
 //! `AnduinOS` (docs/design/anduinos.md).
 
-use super::{LINUX, MIB, arr, efi_load_option, put, run, s, u, unflag_exe};
+use super::{LINUX, MIB, arr, assert_shares, efi_load_option, put, run, s, u};
 use crate::bootcode::samples as grub;
 use crate::json::Value;
 use crate::load::RUN_DIR;
@@ -395,23 +395,13 @@ fn anduinos_guest() {
         assert!(rb.problems.is_empty(), "{:?}", rb.problems);
         rb.stage(Stage::Restore).iter().map(Cmd::shell).collect()
     };
-    for (path, parent, _) in ANDUINOS_BASELINES {
-        let at = &path["@snapshots".len()..];
+    // (BackShot2's btrfs-1 content: chattr +i and +a in @root's /srv and not in
+    // the deployment's snapshot of it.)
+    for (i, (path, parent, _)) in ANDUINOS_BASELINES.into_iter().enumerate() {
+        let at = format!("/.snapshots{}", &path["@snapshots".len()..]);
         let from = if parent == "@root" { "/" } else { "/home" };
-        // BackShot2's btrfs-1 content, chattr +i and +a in @root's /srv
-        // and not in the deployment's snapshot of it: off in the snapshot
-        // before its exact restore removes them.
-        assert!(r.contains(&format!("btrfs subvolume snapshot {top}/{parent} \"$d\" && {} clear-restricting-flags \"$d\" && RUSTIC_STRICT_EXIT=true ", unflag_exe())), "{parent}: {r}");
-        assert!(
-            r.contains(&format!(
-                "--exact --clone-from {from}={top}/{parent} latest:/.snapshots{at} {top}/{path}"
-            )),
-            "{path}: {r}"
-        );
-        assert!(
-            r.contains(&format!("btrfs property set -ts {top}/{path} ro true\n")),
-            "{path}: {r}"
-        );
+        let id = 262 + i as u64;
+        assert_shares(&r, &top, [path, parent, &at], id, [from, parent]);
     }
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
     let dracut = bt

@@ -927,7 +927,8 @@ Field by field:
   tell them apart and Review asks for the size and model too.
   `refused` is null, or a code and text:
   `boot_disk` (the stick), `running_root`, `in_use` (mounted or swap, so
-  refused even with `--erase`), `use_unknown` (whether it's in use can't
+  refused even with `--erase`; not where all that is mounted is what a killed
+  run of this layout left in `RUN_DIR`), `use_unknown` (whether it's in use can't
   be told: a listing gives no answer; also even with `--erase`),
   `backup_drive` (holds the mount the
   local `--repo` is under: new, a special case of `in_use` with its own
@@ -1177,7 +1178,9 @@ names resolve): `status::rows`, structured.
   `containers`: `{source, node}` objects, each device assemble makes
   (its name in the layout, `dm-1`) and the node it's open as here
   (`/dev/mapper/cryptsrv`); `pools` and `mounted`: strings (pool names,
-  mount points).
+  mount points).  `mounted` has what a killed run left mounted in `RUN_DIR`
+  too (a btrfs top level, the keystore; 2026-12-27): it may be all that is
+  open, and `--only close` takes it off.
 - `problems`: the mapping problems status reports today (not-blank left
   out, as now); with any, exit 4 and `stages` empty, as text mode prints
   no rows.
@@ -2381,7 +2384,7 @@ written back").  Done's
 
 | Code | When | Screen |
 |---|---|---|
-| `cmd_failed` | a command exited non-zero; or, of no step (`n`, `program` and `argv` null), `restore` or `boot` can't take off a btrfs top level that a killed run left mounted, as `text` says | its program's help text, else the general one |
+| `cmd_failed` | a command exited non-zero; or, of no step (`n`, `program` and `argv` null), `restore`, `boot` or `close` can't take off a btrfs top level (`close`: or the keystore) that a killed run left mounted, as `text` says | its program's help text, else the general one |
 | `wrong_passphrase` | `cryptsetup open` exits 2 in `assemble` or `open` (*Check* GELI's `attach` and bioctl's codes at RT10f) | ask again |
 | `archiver_failed` | the archiver exited non-zero; `tail` has its stderr (its `restore --help` check, which only a newer archiver passes, is `cmd_failed`) | Try again (the copy runs again) |
 | `efi_vars` | a step that writes UEFI variables (`efibootmgr`, or a `grub-install` for an `*-efi` target without `--no-nvram`) failed and `here.efivars` is false | Install without an entry |

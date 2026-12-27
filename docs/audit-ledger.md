@@ -4,7 +4,7 @@ The 2026-12-14 restore-fidelity audit left audit tests that fail because the fin
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC; crypto-3's rest, kept as it is); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 47 ignored audit tests. By status: held 4, needs-BSD 14, needs-owner 0, open 29. Batches 1 to 7 fixed eight more (immutable-1, r2bugreport-4, r2fields-7, records-1, zfs-1, open-5, records-7 twice): their rows are gone. Sixteen rows are fixed and no longer ignored (other-1, r2numbers-1, r2numbers-4, cmds-4, fit-1, cmds-5, cmds-8, niche-4, other-6; from audit-20261214-r11-zfsds, cmds-6, zfs-4, r2names-2, zfs-2, cmds2-6; and, from fix/btrfs-names-second-places, records-4 and records-6). crypto-3's GRUB half is fixed too (audit-20261214-r10-kdf): its test passes, no longer ignored, and its row is now the held rest's. The tree's 12 other ignored tests are not audit findings: 7 need root (in the lib and `root_stack`), 3 need a real image, 2 run by hand (`corpus_build`, d9's record).
+Totals: 46 ignored audit tests. By status: held 4, needs-BSD 14, needs-owner 0, open 28. Batches 1 to 7 fixed eight more (immutable-1, r2bugreport-4, r2fields-7, records-1, zfs-1, open-5, records-7 twice): their rows are gone. Seventeen rows are fixed and no longer ignored (other-1, r2numbers-1, r2numbers-4, cmds-4, fit-1, cmds-5, cmds-8, niche-4, other-6; from audit-20261214-r11-zfsds, cmds-6, zfs-4, r2names-2, zfs-2, cmds2-6; from fix/btrfs-names-second-places, records-4 and records-6; and, from fix/start-again-leftover-mount, r2rerun-3). crypto-3's GRUB half is fixed too (audit-20261214-r10-kdf): its test passes, no longer ignored, and its row is now the held rest's. The tree's 12 other ignored tests are not audit findings: 7 need root (in the lib and `root_stack`), 3 need a real image, 2 run by hand (`corpus_build`, d9's record).
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
@@ -69,7 +69,7 @@ Totals: 47 ignored audit tests. By status: held 4, needs-BSD 14, needs-owner 0, 
 | niche-4 | `scenarios::tinyhat::audit_niche4_gap_read_short_is_not_kept_as_whole` | minor | B26 | fixed on fix/top20-07-boot-area-images | passes there; no longer ignored |
 | other-6 | `other::haiku::tests::an_esp_too_big_to_image_is_said` | minor | A18 | fixed on fix/top20-07-boot-area-images | passes there; no longer ignored |
 | r2names-4 | `load::rewrite::tests::audit_r2names4_text_after_the_closing_quote_keeps_the_quote` | minor | B21 | open | approval; GRUB rewrite comparison |
-| r2rerun-3 | `load::exec::tests::audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top` | minor | B7 | open | approval; VM run of Start again on tumbleweed |
+| r2rerun-3 | `load::exec::tests::audit_r2rerun3_start_again_after_a_failure_inside_a_btrfs_top` | minor | B7 | fixed on fix/start-again-leftover-mount | passes, no longer ignored; close takes the mount off, and status says it is open, so that bko-rescue runs close; no VM run of Start again yet (tumbleweed) |
 | r2rerun-4 | `load::commands::tests::audit_r2rerun4_a_failed_zfs_format_stage_can_be_run_again` | minor | B7 | open | approval; VM run of Start again on ZFS |
 
 ## Notes

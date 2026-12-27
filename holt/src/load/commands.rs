@@ -952,6 +952,20 @@ pub(crate) fn btrfs_top(uuid: &str) -> String {
     )
 }
 
+/// Where format mounts what holds a pool's key file (`Builder::keystores`).
+pub(crate) const KEYSTORE: &str = "keystore";
+
+/// Load's own mount points for LAYOUT outside --target, which a run that was
+/// killed may have left mounted: its btrfs top levels (the format, restore
+/// and boot stages'), and format's keystore.
+pub(crate) fn run_mounts(layout: &Layout) -> Vec<String> {
+    let btrfs = layout.arr(&["storage", "btrfs"]).iter();
+    let uuids = btrfs.filter_map(|f| f.get("uuid").and_then(Value::as_str));
+    let mut all: Vec<String> = uuids.map(btrfs_top).collect();
+    all.push(format!("{RUN_DIR}/{KEYSTORE}"));
+    all
+}
+
 /// A subvolume the plan makes: what it is a snapshot of, and the
 /// directories in it, by their path there, where one is nested (Some: its
 /// path) and on the way to one (None).  A snapshot starts with those its
@@ -10162,7 +10176,7 @@ impl Builder<'_> {
                     }
                 },
             };
-            let mnt = format!("{RUN_DIR}/keystore");
+            let mnt = format!("{RUN_DIR}/{KEYSTORE}");
             let base = m.0.trim_end_matches('/');
             let rel = &path[base.len()..];
             let dest = format!("{mnt}{rel}");

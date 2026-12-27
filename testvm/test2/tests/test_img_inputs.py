@@ -106,6 +106,22 @@ def copy_repo(dst):
     wr(os.path.join(dst, "testvm", "vm-store"), ZOO_VM_STORE, 0o755)
 
 
+def mondo_files(d, commit="cd" * 20, text="mondo linux\n"):
+    """bko-mondo, and the record of it and of D's bko-holt (holt-mondo, img-refresh-holt.sh's), in D:
+    Linux's holt-bin has them."""
+    wr(os.path.join(d, "bko-mondo"), text, 0o755)
+    wr(os.path.join(d, "holt-mondo"), mondo_record(d, commit))
+
+
+def mondo_record(d, commit):
+    out = f"commit {commit}\n"
+    for n in ("bko-holt", "bko-mondo"):
+        f = os.path.join(d, n)
+        data = rd(f).encode() if os.path.exists(f) else b""
+        out += f"{hashlib.sha256(data).hexdigest()}  /usr/local/bin/{n}\n"
+    return out
+
+
 def make_world(root, gen="ab" * 32, rescue=True):
     """A host: BKO_WORK with bko-bin, holt-bin, rescue-bin (every image carries bko-rescue; RESCUE
     False: none), media and the snapshot builders, its stick/ copy."""
@@ -119,6 +135,7 @@ def make_world(root, gen="ab" * 32, rescue=True):
         if rescue:
             wr(os.path.join(w, "rescue-bin", p, "bko-rescue"), f"rescue {p}\n", 0o755)
             wr(os.path.join(w, "rescue-bin", p, "COMMIT"), "cd" * 20 + "\n")
+    mondo_files(os.path.join(w, "holt-bin", "linux"))
     wr(os.path.join(w, "bko-bin", "BUILD-INFO"), "bko-bin set from round rel99, assembled now\n")
     wr(os.path.join(w, "img-media", "netbsd", "11.1", "base.tar.xz"), "base\n")
     wr(os.path.join(w, "img-media", "netbsd", "MEDIA"), "11.1/base.tar.xz\n")

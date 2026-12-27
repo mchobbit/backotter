@@ -1068,8 +1068,13 @@ first, so the shipped bko-rescue has every bko-holt it needs
           --guest dragonfly6 --guest omnios58 --guest haiku6 --field name)    # a hosts.json name
     H=$(. testvm/hosts.sh && hosts_get "$N" ssh)                               # its m@HOST.local
 
-    # 3. holt-bin at C, from HoltTest2's build of CODE on N (refused if N has no holt-bin/CODE)
-    ssh "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
+    # 3. bko-mondo at C (since 2026-12-27; the Linux image carries it, mondo-unpack.md, "In the rescue
+    #    image"), then holt-bin at C, from HoltTest2's build of CODE on N (refused if N has no
+    #    holt-bin/CODE, or no bko-mondo of C)
+    git archive --add-virtual-file="COMMIT:$C" "$C" LICENSE mondo holt/src |
+        ssh "$H" 'd=backotter-work/mondo-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
+    ssh -n "$H" "HOLT_CRATE=mondo backotter-work/testvm/holttest1d/build-holt.sh --reserved mondo-${C:0:8} linux &&
+        backotter-work/stick/img-refresh-holt.sh $C $CODE"
 
     # 4. bko-rescue at C for the seven, then rescue-bin; any failure stops before the refresh
     P=$(testvm/test2/gate/rescue-pass "$C")   # gate:rescue's PASS; none: t2 GateTest2 rescue, then this again

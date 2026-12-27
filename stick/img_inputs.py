@@ -5,6 +5,7 @@
 Usage: img_inputs.py digest PLATFORM        the three digests and the input list, as JSON
        img_inputs.py moved START.json       exit 3 (and say what) when the inputs moved since START
        img_inputs.py identity PLATFORM      the builder guest's identity, as one JSON line
+       img_inputs.py mondo-pair             holt-bin/linux's commit, or exit 3 when bko-holt and bko-mondo aren't one pair
        img_inputs.py lint                   every stick/ file is an input or listed as none
        img_inputs.py tree-list [--no-owner] a tar on stdin -> the tree listing on stdout
        img_inputs.py provenance ...         images/P/provenance.json (img-one.sh's; --parent DIR: a refresh's)
@@ -438,14 +439,16 @@ def bin_paths(platform):
     """((name, path)...) of the binaries an image of PLATFORM is built with: bko-bin's two archivers,
     holt-bin's bko-holt and rescue-bin's bko-rescue (BKO_RESCUE_BIN).  An absent one is left
     out, as Haiku's absent restic-bko is: the builders refuse a missing bko-holt or bko-rescue
-    (every image carries both since 2026-12-14), and the digest only records what is there."""
+    (every image carries both since 2026-12-14), and the digest only records what is there.
+    Linux's image has holt-bin's bko-mondo too."""
     b = env("BKO_BIN", os.path.join(work(), "bko-bin"))
     h = env("BKO_HOLT_BIN", os.path.join(work(), "holt-bin"))
     r = env("BKO_RESCUE_BIN", os.path.join(work(), "rescue-bin"))
-    return (("restic-bko", os.path.join(b, platform, "restic-bko")),
-            ("rustic-bko", os.path.join(b, platform, "rustic-bko")),
-            ("bko-holt", os.path.join(h, platform, "bko-holt")),
-            ("bko-rescue", os.path.join(r, platform, "bko-rescue")))
+    out = (("restic-bko", os.path.join(b, platform, "restic-bko")),
+           ("rustic-bko", os.path.join(b, platform, "rustic-bko")),
+           ("bko-holt", os.path.join(h, platform, "bko-holt")),
+           ("bko-rescue", os.path.join(r, platform, "bko-rescue")))
+    return out + ((("bko-mondo", os.path.join(h, platform, "bko-mondo")),) if platform == "linux" else ())
 
 
 def bins_of(platform):
@@ -454,6 +457,50 @@ def bins_of(platform):
         if os.path.isfile(path):
             out[name] = sha256_file(path)
     return out
+
+
+def commit_in(path):
+    """The 40 hex on the first line of a COMMIT file, or None."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            c = f.readline().strip()
+    except OSError:
+        return None
+    return c if re.fullmatch(r"[0-9a-f]{40}", c) else None
+
+
+def mondo_pair():
+    """(commit, None) when holt-bin/linux's bko-mondo and bko-holt are of one commit, else (None, why):
+    their record there, holt-mondo (img-refresh-holt.sh's), is of that folder's COMMIT and names
+    both files as they are, as build-backotter-layer.sh's check_bin_files asks too."""
+    d = os.path.join(env("BKO_HOLT_BIN", os.path.join(work(), "holt-bin")), "linux")
+    rec, c = os.path.join(d, "holt-mondo"), commit_in(os.path.join(d, "COMMIT"))
+    for n in ("bko-mondo", "bko-holt"):
+        if not os.path.isfile(os.path.join(d, n)):
+            return None, f"no {os.path.join(d, n)}, which the Linux image carries"
+    try:
+        with open(rec, encoding="utf-8", errors="replace") as h:
+            lines = h.read().splitlines()
+    except OSError:
+        return None, f"no {rec}, the record of bko-holt's and bko-mondo's commit"
+    of = lines[0][len("commit "):] if lines and lines[0].startswith("commit ") else None
+    if c is None or of != c:
+        return None, f"{rec} is of commit {of}, COMMIT beside it says {c}"
+    want = [f"{sha256_file(os.path.join(d, n))}  /usr/local/bin/{n}" for n in ("bko-holt", "bko-mondo")]
+    for n, line in zip(("bko-holt", "bko-mondo"), want):
+        if line not in lines[1:]:
+            return None, f"{os.path.join(d, n)} is not the one in the record of that commit, {rec}"
+    if lines[1:] != want:
+        return None, f"{rec} isn't the record of bko-holt and bko-mondo alone"
+    return c, None
+
+
+def mondo_commit():
+    """That commit, or Refused with what to do."""
+    c, why = mondo_pair()
+    if why:
+        raise Refused(f"{why}: rerun stick/img-refresh-holt.sh (bko-holt and bko-mondo go into an image from one commit)")
+    return c
 
 
 CROSS_ABLE = ("freebsd", "netbsd", "illumos", "openbsd", "dragonfly")   # (img-speed.md §8.1: haiku, linux never)
@@ -851,6 +898,8 @@ def parent_check(platform, pdir, today=None, cadence=None):
         why = room_why(pv, bin_sizes(platform))
         if why:
             raise Refused(why)
+    else:
+        mondo_commit()
     out.update(os_epoch=epoch, os_manifest=base.get("os_manifest"), age_days=age,
                bins_digest=(pv.get("bins") or {}).get("digest"))
     return out
@@ -916,6 +965,7 @@ def refresh_check(platform, pdir, cdir, layouts=None):
     swaps = swap_rows(platform)
     rewritten = layout_rewritten(platform)
     pv = read_json(os.path.join(pdir, "provenance.json")) or {}
+    bins = bins_of(platform)
     lay = layouts or (lambda img: layout(img, rewritten, eltorito=platform == "linux"))
     rep, sets = [], {}
     for which, sub in (("release", ""), ("test", "test")):
@@ -951,6 +1001,10 @@ def refresh_check(platform, pdir, cdir, layouts=None):
                 want[os.path.basename(n)] = h
         except OSError:
             raise Refused("the refresh has no bko-bin.sha256")
+        # (img-one.sh, a base input of all seven, lists no bko-mondo there: the set's own, which is
+        # the one the build began with, or its last check, `moved`, refuses the image.)
+        if "bko-mondo" not in want and "bko-mondo" in bins:
+            want["bko-mondo"] = bins["bko-mondo"]
         for s in swaps:
             if s["kind"] != "bin":
                 continue
@@ -962,7 +1016,8 @@ def refresh_check(platform, pdir, cdir, layouts=None):
                     continue
                 raise Refused(f"C1: the {which} image has no {s['tree']}:{s['path']}")
             if any(g[6] != want.get(name) for g in got):
-                raise Refused(f"C1: the {which} image's {s['tree']}:{s['path']} is not the {name} of bko-bin.sha256")
+                raise Refused(f"C1: the {which} image's {s['tree']}:{s['path']} is not the {name} of "
+                              + ("holt-bin" if name == "bko-mondo" else "bko-bin.sha256"))
     # The siblings: release and test differ as their parents did (the swap list and ids aside).
     pr, pt = sets["release"][0], sets["test"][0]
     cr, ct = sets["release"][1], sets["test"][1]
@@ -1088,6 +1143,18 @@ def provenance(a):
             rescue["rescue_commit"] = c if re.fullmatch(r"[0-9a-f]{40}", c) else None
         except OSError:
             pass
+    # bko-mondo's (Linux's alone), which must be bko-holt's; and since bko-bin.sha256 has no line for it,
+    # both images' own listings must show the one recorded here.
+    if "bko-mondo" in now["bins"]:
+        rescue["mondo_commit"], why = mondo_pair()
+        if why:
+            raise Refused(why)
+        for which, sub in (("release", ""), ("test", "test")):
+            got = [x.split("\t")[6] for x in read_listing(os.path.join(d, sub, "os-tree.txt")) or ()
+                   if x.split("\t")[:2] == ["layer", "/usr/local/bin/bko-mondo"]]
+            if got != [now["bins"]["bko-mondo"]]:
+                raise Refused(f"the {which} image's bko-mondo is {(got or ['none'])[0][:12]}, "
+                              f"holt-bin's {now['bins']['bko-mondo'][:12]}")
     rnd = None
     try:
         m = re.search(r"round ([^\s,]+)", open(os.path.join(bb, "BUILD-INFO"), encoding="utf-8").readline())
@@ -1151,6 +1218,7 @@ def main(argv=None):
     sub.add_parser("digest").add_argument("platform")
     sub.add_parser("identity").add_argument("platform")
     sub.add_parser("lint")
+    sub.add_parser("mondo-pair")   # (img-lanes.sh asks it before a Linux build)
     sub.add_parser("moved").add_argument("start")
     t = sub.add_parser("tree-list")
     t.add_argument("--no-owner", action="store_true")
@@ -1197,6 +1265,8 @@ def main(argv=None):
             for b in bad:
                 print(b)
             return 1 if bad else 0
+        elif a.cmd == "mondo-pair":
+            print(mondo_commit())
         elif a.cmd == "tree-list":
             for line in tree_list(sys.stdin.buffer, a.no_owner):
                 sys.stdout.write(line + "\n")

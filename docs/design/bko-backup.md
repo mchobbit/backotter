@@ -3130,7 +3130,8 @@ the other way); BB15 follows on the user's go.
   it, and img_round.py's `backup_check` is the same for the round's plan.
   One architecture alone passes, and is said.
 - **holt-bin's linux-arm64.**  `img-refresh-holt.sh COMMIT CODE linux-arm64`
-  (only when named; HoltTest2 doesn't build it), with its `bko-holt.build`.
+  (only when named; HoltTest2 doesn't build it), with its `bko-holt.build`;
+  since 2026-12-27 with an arm64 `bko-mondo` of the same commit too.
 - **bko-bin.**  `stick/bko-bin-install.sh ROUND` puts a round's archivers in
   bko-bin, under the round's lock and every image build's, the set before
   kept as `bko-bin.prev-YYYYMMDD` (it was done by hand until now).
@@ -3261,6 +3262,15 @@ at all.  Steps 4, 10 and 12 are the ones that change what the farm uses.
     rsync -p "$A"/backup/bko-backup "$A"/backup/bko-backup.build "$H:/bkoscratch/backup-build/bin/linux-arm64/"
     rsync -p "$A"/holt/bko-holt "$A"/holt/bko-holt.build "$H:/bkoscratch/test2/holt-bin/$CODE/linux-arm64/"
 
+    #    And bko-mondo, which holt-bin has beside bko-holt since 2026-12-27 (mondo-unpack.md, "In the
+    #    rescue image"); the amd64 one is built in rescue-tui.md's step 3.
+    msrc() { git archive --add-virtual-file="COMMIT:$C" "$C" LICENSE mondo holt/src; }
+    mkdir -p "$A/msrc" && msrc | tar -x -C "$A/msrc"
+    HOLT_CRATE=mondo HOLT_SRC=$A/msrc HOLT_OUT=$A/mondo HOLT_LOGS=$A/log-mondo HOLT_RESERVE=1 \
+        testvm/holttest1d/build-holt.sh --reserved "bb13m-${C:0:8}" linux-arm64
+    ssh -n "$H" "mkdir -p /bkoscratch/mondo-build/bin/linux-arm64"
+    rsync -p "$A"/mondo/bko-mondo "$A"/mondo/bko-mondo.build "$H:/bkoscratch/mondo-build/bin/linux-arm64/"
+
     # 8. The amd64 bko-backup on N.
     src | ssh "$H" 'd=backotter-work/backup-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
     ssh -n "$H" "HOLT_CRATE=backup HOLT_RESERVE=1 ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved bb13b-${C:0:8} linux"
@@ -3276,7 +3286,7 @@ at all.  Steps 4, 10 and 12 are the ones that change what the farm uses.
     PLATS="linux linux-arm64"
 
     # 10. The sets on N: holt-bin, then rescue-bin (rescue-tui.md, "The first image round after
-    #     this", step 4, its seven builds at C), then backup-bin.
+    #     this", step 3's bko-mondo at C first, then step 4, its seven builds at C), then backup-bin.
     ssh -n "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
     ssh -n "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE linux-arm64"      # only with linux-arm64 in PLATS
     #     ... rescue-tui.md's step 4 here ...

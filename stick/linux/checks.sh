@@ -21,6 +21,11 @@ check layer-tools 'for c in wpa_supplicant efibootmgr zpool zfs sshd; do command
 check fs-tools 'for c in mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do command -v $c >/dev/null || { echo missing $c; exit 1; }; done; bcachefs version'
 check binaries 'restic-bko version | head -n 1 | grep backotter && rustic-bko --version | grep backotter'
 check bko-holt 'bko-holt --version | grep "^bko-holt [0-9]"'
+# bko-mondo (docs/design/mondo-unpack.md, "In the rescue image"): the Linux image carries it, with
+# bko-holt from one commit, by the record that the layer's build left; and the two unpackers that it
+# runs, by the paths where it looks first (xz is the base's).  They pack and unpack here.
+check bko-mondo 'r=/usr/lib/backotter/holt-mondo; c=$(sed -n "s/^commit //p" $r); echo "$c" | grep -Eqx "[0-9a-f]{40}" || { echo "no commit in $r"; exit 1; }; for f in /usr/local/bin/bko-holt /usr/local/bin/bko-mondo; do s=$(sha256sum "$f" | cut -d" " -f1); grep -qx "$s  $f" $r || { echo "$f is not the one in $r"; exit 1; }; done; v=$(bko-mondo --version) || { echo "bko-mondo does not run"; exit 1; }; echo "$v, with bko-holt from commit $c" | grep "^bko-mondo [0-9]"'
+check unpackers 'for p in bzip2 lzop; do t=$(echo backotter | /usr/bin/$p -c | /usr/bin/$p -dc); test "$t" = backotter || { echo "/usr/bin/$p is missing, or does not pack and unpack"; exit 1; }; done; test -x /usr/bin/xz || { echo "no /usr/bin/xz"; exit 1; }; dpkg-query -W -f="\${Package} \${Version} " bzip2 lzop'
 # bko-rescue (docs/design/rescue-tui.md, RT9): a tool every image carries, as bko-holt
 # (the user, 2026-12-14), so an image without it fails; its own checks on this serial
 # console: the raw-mode round trip, and a profile of a serial console drawing ASCII.

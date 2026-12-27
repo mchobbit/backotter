@@ -27,6 +27,7 @@
 /bkoscratch/compare-freebsd	infra	-	keep	-
 /bkoscratch/rescue-build	infra	-	keep	-
 /bkoscratch/backup-build	infra	-	keep	-	*	build-holt.sh HOLT_CRATE=backup's bko-backup builds (docs/design/bko-backup.md, BB13)
+/bkoscratch/mondo-build	infra	-	keep	-	*	build-holt.sh HOLT_CRATE=mondo's bko-mondo builds (docs/design/mondo-unpack.md, "In the rescue image")
 /bkoscratch/wear	infra	-	keep	-
 /bkoscratch/tmp	infra	-	keep	-
 /bkoscratch/vms-bko-build	infra	-	keep	-

@@ -145,6 +145,17 @@
 # the files: `git archive --add-virtual-file="COMMIT:$C" "$C" backup holt
 # stick/config-partition`.  A tree without it builds as well, "commit none".
 #
+# HOLT_CRATE=mondo (docs/design/mondo-unpack.md, "In the rescue image") builds
+# bko-mondo, for linux and linux-arm64 only, as bko-backup is built: static,
+# checked so before it lands, with OUT/bko-mondo.build beside it.  HOLT_SRC is
+# a repo-shaped tree holding LICENSE, mondo/ and holt/src/ (a few files of it
+# are bko-mondo's too), and COMMIT: `git archive --add-virtual-file="COMMIT:$C"
+# "$C" LICENSE mondo holt/src` into an empty one (default
+# ~/backotter-work/mondo-src).  Defaults: /bkoscratch/mondo-build/bin/PLATFORM
+# and /bkoscratch/mondo-build/build-PLATFORM; WEAR_TAG mondo:RUN:build-PLATFORM.
+# stick/img-refresh-holt.sh puts it in holt-bin beside the bko-holt of the same
+# commit, and takes none whose .build names another.
+#
 # Its stdin is never read: /dev/null from the start.  vm_ssh is an ssh
 # without -n, so a guest command would otherwise take whatever the caller's
 # stdin holds; under `ssh HOST bash -s <<EOS` that is the rest of the
@@ -162,8 +173,11 @@ case $CRATE in
     holt) ;;
     rescue) BIN=bko-rescue ;;
     backup) BIN=bko-backup PLATFORMS="linux or linux-arm64 (HOLT_CRATE=backup)" ;;
-    *) echo "build-holt: HOLT_CRATE=$CRATE: holt, rescue or backup" >&2; exit 2 ;;
+    mondo) BIN=bko-mondo PLATFORMS="linux or linux-arm64 (HOLT_CRATE=mondo)" ;;
+    *) echo "build-holt: HOLT_CRATE=$CRATE: holt, rescue, backup or mondo" >&2; exit 2 ;;
 esac
+# Linux's alone: a repo-shaped tree, a static binary, its .build beside it.
+linux_only() { [[ $CRATE == backup || $CRATE == mondo ]]; }
 
 # A test's build (T2_HOST_ROOT set, and not HoltTest2's own /bkoscratch/test2)
 # never lands in the shipped sets, WORK/holt-bin and WORK/bko-bin (the images
@@ -206,8 +220,8 @@ refuse_shipped() {
         fi
     done
 }
-# HOLT_CRATE=rescue or backup: bko-rescue and bko-backup never land among
-# bko-holt's sets or in rescue-bin or backup-bin (their own pinned sets, each
+# HOLT_CRATE=rescue, backup or mondo: bko-rescue, bko-backup and bko-mondo never
+# land among bko-holt's sets or in rescue-bin or backup-bin (pinned sets, each
 # written only by a refresh script), test or not.
 refuse_pinned() {
     [[ $CRATE != holt ]] || return 0
@@ -222,9 +236,9 @@ refuse_pinned() {
     done
 }
 
-# HOLT_CRATE=backup is Linux's alone.
+# HOLT_CRATE=backup and mondo are Linux's alone.
 check_crate_platform() {
-    [[ $CRATE != backup || $1 == linux || $1 == linux-arm64 ]] || { echo "build-holt: PLATFORM: $PLATFORMS" >&2; exit 2; }
+    ! linux_only || [[ $1 == linux || $1 == linux-arm64 ]] || { echo "build-holt: PLATFORM: $PLATFORMS" >&2; exit 2; }
 }
 
 # --reserved's scratch (the header): WHERE (ram or ssd) and DIR for RUN
@@ -344,10 +358,15 @@ elif [[ $CRATE == backup ]]; then
     for f in backup/Cargo.toml holt/Cargo.toml stick/config-partition/settings.json; do
         [[ -f $SRC/$f ]] || { echo "build-holt: HOLT_CRATE=backup: no $SRC/$f (HOLT_SRC: a repo-shaped tree)" >&2; exit 1; }
     done
-    command -v readelf >/dev/null || { echo "build-holt: HOLT_CRATE=backup: no readelf (binutils), for the static check" >&2; exit 1; }
+elif [[ $CRATE == mondo ]]; then
+    for f in LICENSE mondo/Cargo.toml holt/src/json.rs; do
+        [[ -f $SRC/$f ]] || { echo "build-holt: HOLT_CRATE=mondo: no $SRC/$f (HOLT_SRC: a repo-shaped tree)" >&2; exit 1; }
+    done
 else
 [[ -f $SRC/Cargo.toml ]] || { echo "build-holt: no $SRC/Cargo.toml" >&2; exit 1; }
 fi
+! linux_only || command -v readelf >/dev/null ||
+    { echo "build-holt: HOLT_CRATE=$CRATE: no readelf (binutils), for the static check" >&2; exit 1; }
 refuse_shipped   # (again, just before the first write)
 refuse_pinned
 mkdir -p "$OUT" "$LOGS"
@@ -477,11 +496,13 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         if [[ $CRATE == rescue ]]; then
             what=(rescue holt/src/json.rs)
             [[ -d $SRC/testvm/rescue && -f $SRC/holt/src/bip39-english.txt ]] && more=(holt/src/bip39-english.txt testvm/rescue)
+        elif [[ $CRATE == mondo ]]; then what=(LICENSE mondo holt/src)
         else what=(backup holt/Cargo.toml holt/Cargo.lock holt/LICENSE holt/src holt/tests stick/config-partition); fi
         tar -C "$SRC" --exclude="$CRATE/target" -cf - "${what[@]}" ${more[@]+"${more[@]}"} | tar -C "$tree" -xf -
         # A recorded commit is built with no older target/: git archive gives a file its commit's
         # time, so cargo would take an older commit's sources for built and leave the last binary.
         [[ ! $(cat "$tree/rescue/COMMIT" 2>/dev/null) =~ ^[0-9a-f]{40}$ ]] || rm -rf "$TMPDIR/rescue-target"
+        [[ $CRATE != mondo ]] || rm -rf "$TMPDIR/mondo-target"
         code=
         [[ $CRATE != rescue || -e $TMPDIR/rescue-target ]] || code=$(rescue_code "$tree") || code=
         rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)
@@ -497,12 +518,12 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         fi
         b=$TMPDIR/$CRATE-target/$t/release/$BIN
         "$b" --version
-        [[ $CRATE != backup ]] || is_static "$b" || exit 1
+        ! linux_only || is_static "$b" || exit 1
         cp "$b" "$OUT/$BIN.part"
         chmod 755 "$OUT/$BIN.part"
-        [[ $CRATE != backup ]] || drop_build
+        ! linux_only || drop_build
         mv "$OUT/$BIN.part" "$OUT/$BIN"
-        if [[ $CRATE == backup ]]; then
+        if linux_only; then
             write_build "$("$b" --version | awk 'NR == 1 { print $NF }')"
             info "$PLATFORM" "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$rv"
             ls -l "$OUT/$BIN"

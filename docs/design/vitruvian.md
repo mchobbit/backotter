@@ -432,9 +432,9 @@ system's, and left `EFI/Vitruvian` and the fallback with the old images. The
 cause: V\OS's os-release says `ID=debian`, and load took the directory with that
 name, or the one a boot entry of Debian's named, for V\OS's own.
 
-**The rule now:** if the source is V\OS and its ESP has
-`EFI/Vitruvian/grubx64.efi`, that directory is V\OS's own and every other one is
-another system's. Neither the os-release ID nor a boot entry changes that.
+**The rule now:** if the source is V\OS, `EFI/Vitruvian` is its own directory, there
+or not, and every other one may be another system's. Neither the os-release ID nor a
+boot entry changes that.
 
 | | What load does |
 |---|---|
@@ -442,23 +442,38 @@ another system's. Neither the os-release ID nor a boot entry changes that.
 | `EFI/BOOT/BOOTX64.EFI` | renewed only if it was a copy of V\OS's GRUB; else left as restored |
 | Debian's boot entry | made again as it was, for Debian's shim |
 | V\OS's boot entry, if there was one | made again as it was |
-| Debian's entry first in the boot order, its menu on a file system that isn't restored | V\OS's entry is made first, a new one if it had none. This is the rule for every system beside another (docs/design/sparky.md). |
+| Debian's entry is first in the boot order, or no entry starts anything and the fallback is Debian's; and Debian's menu is on a file system that isn't restored | V\OS's entry is made first, a new one if it had none. For an entry this is the rule for every system beside another (docs/design/sparky.md); for the fallback it is V\OS's alone. |
 
-**How load knows V\OS:** `ID=debian`, and `GRUB_DISTRIBUTOR="Vitruvian"` in the
-source's own `/etc/default/grub`, which the dump records already. The ESP doesn't
-say it, because a real Debian on the same ESP sees the same files. If a user has
-changed that line, load can't tell V\OS from Debian and does what it did before.
+**When nothing is known to start V\OS** on the restored machine, the plan has a
+WARNING. It says what becomes of the fallback and gives the `efibootmgr` command
+that makes an entry. Known ways to start are V\OS's own entry, a fallback written
+with its GRUB, and the entry that started the source.
 
-**V\OS without `EFI/Vitruvian/grubx64.efi`** (the installer's removable mode):
-nothing says where its GRUB belongs. The commands are as before. If they write to a
-directory that already has a loader, the plan has a WARNING.
+**A loader of the user's own** (such as `EFI/vos`, with a boot entry): GRUB still goes to
+`EFI/Vitruvian`, and `EFI/vos` is left as restored, so it goes stale if it was V\OS's. The
+plan says that it "may be another system's". If `--reformat` changes the file system
+GRUB reads and that entry is first, the plan has a WARNING.
 
-**Not changed, and still open:**
+**`--reformat` beside Debian's fallback** isn't refused for V\OS, and the plan doesn't
+advise `--removable`, which would write over Debian's loader.
 
-- MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
-  no boot entry of their own comes first.
+**How load knows V\OS:** `ID=debian`, and "Vitruvian" (in any case) as the first word of
+`GRUB_DISTRIBUTOR` in the source's own `/etc/default/grub`, which the dump records
+already. The ESP doesn't say it, because a real Debian on the same ESP sees the same
+files. If a user has changed that name, load can't tell V\OS from Debian and does what
+it did before. The plan then has a WARNING, if the name is a fixed text other than
+Debian's and both `EFI/debian` and `EFI/Vitruvian` have a GRUB.
+
+**Known limits:**
+
+- If the ESP wasn't mounted when the dump was made, the dump has no list of its
+  files. Load can't tell then whose the fallback is.
 - A real Debian that was started by V\OS's boot entry gets its GRUB written to
   `EFI/Vitruvian`. The installer makes no such entry by default.
+- If `EFI/Vitruvian` is only on a second ESP, GRUB goes to a new `EFI/Vitruvian` on the
+  one at `/boot/efi`. The old one is left as restored.
+- MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
+  no boot entry of their own comes first. That isn't fixed.
 
 ## What is left of the gate
 

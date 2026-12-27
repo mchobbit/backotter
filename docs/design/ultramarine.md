@@ -648,5 +648,6 @@ Cinqcent's `/bkoscratch/ultramarine-wt`, with its copy of the guest, was
 deleted on 2026-12-26 with the user's OK (its qcow2's sha256 equal to
 Chopin's published copy). `vm-store link ultramarine45` ran there the same
 day: `vms/ultramarine45` is the published version, the qcow2's sha256 the
-same. Still open: `vm-store relink-caches ultramarine45` on Chopin, for the
-other cache hosts.
+same. `vm-store relink-caches ultramarine45` ran on Chopin on 2026-12-27 (exit
+0): Cage, Czerny and Clementi got new links; Cinqcent and Copland already had
+theirs. All five cache hosts are on `i26f8171149163b18`.

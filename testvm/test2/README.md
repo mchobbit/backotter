@@ -276,7 +276,8 @@ bko-rescue it tests; not where that one's newest run is a FAIL with the harness,
 and image as they are now (a FAIL on one host stops it on every host with the same image, though
 each made its own one-time rescuer), or its launcher or driver has changed since too.  Any code change
 makes it due (`holt:pair`), as ImgTest2 wants a PASS of an image's own two; a new image alone
-leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
+leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has them too, since
+2026-12-27 (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
 2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
 follows its guest's golden plan after a code change, as `+bigger` does, and runs too
 (`holt:protocol`) when git can't show the change or it is of load --json's own files

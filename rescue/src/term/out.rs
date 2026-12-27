@@ -230,12 +230,20 @@ impl Glyph {
     }
 }
 
+/// DEC line drawing: from `ESC ( 0` to `ESC ( B`, letters print as line
+/// glyphs.
+const DEC_ON: &str = "\x1b(0";
+const DEC_OFF: &str = "\x1b(B";
+
+/// One frame's bytes, and what the terminal is set to once it has them.
 pub struct Out {
     pub buf: Vec<u8>,
     pub lines: Lines,
     pub colour: bool,
     pub caps: Caps,
+    /// The attributes the terminal has; None when that isn't known.
     cur: Option<Attr>,
+    /// DEC line drawing is on.
     dec_on: bool,
 }
 
@@ -263,10 +271,10 @@ impl Out {
     /// bko-rescue, another program) would show letters as line glyphs.
     pub fn forget(&mut self) {
         self.cur = None;
-        if self.lines == Lines::Dec {
-            self.buf.extend_from_slice(b"\x1b(B");
-        }
         self.dec_on = false;
+        if self.lines == Lines::Dec {
+            self.send(DEC_OFF);
+        }
     }
 
     /// The attributes the terminal has now, as far as this Out knows.
@@ -275,27 +283,25 @@ impl Out {
     }
 
     /// `a` as this profile sends it: without colours in mono.
-    pub fn effective(&self, a: Attr) -> Attr {
-        if self.colour {
-            a
-        } else {
-            Attr {
-                fg: None,
-                bg: None,
-                ..a
-            }
+    pub fn effective(&self, mut a: Attr) -> Attr {
+        if !self.colour {
+            a.fg = None;
+            a.bg = None;
         }
+        a
     }
 
-    fn csi(&mut self) {
-        self.buf.extend_from_slice(b"\x1b[");
+    fn send(&mut self, s: &str) {
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn repeat(&mut self, byte: u8, n: usize) {
+        self.buf.resize(self.buf.len() + n, byte);
     }
 
     /// Move to `row`, `col`, both from 1.
     pub fn move_to(&mut self, row: u16, col: u16) {
-        self.csi();
-        self.buf
-            .extend_from_slice(format!("{row};{col}H").as_bytes());
+        self.send(&format!("\x1b[{row};{col}H"));
     }
 
     /// `ESC [ 2 J` where the console takes it; false when it doesn't, and
@@ -305,19 +311,19 @@ impl Out {
             return false;
         }
         self.attr(Attr::PLAIN);
-        self.buf.extend_from_slice(b"\x1b[2J");
+        self.send("\x1b[2J");
         true
     }
 
     pub fn hide_cursor(&mut self) {
         if self.caps.hide_cursor {
-            self.buf.extend_from_slice(b"\x1b[?25l");
+            self.send("\x1b[?25l");
         }
     }
 
     pub fn show_cursor(&mut self) {
         if self.caps.hide_cursor {
-            self.buf.extend_from_slice(b"\x1b[?25h");
+            self.send("\x1b[?25h");
         }
     }
 
@@ -326,66 +332,52 @@ impl Out {
     /// a colour away needs `0` and everything again (22, 27, 39 and 49
     /// aren't in the set every console takes).
     pub fn attr(&mut self, a: Attr) {
+        // autorewritten
         let a = self.effective(a);
         if self.cur == Some(a) {
             return;
         }
+        let takes_away = |c: Attr| {
+            (c.bold && !a.bold)
+                || (c.reverse && !a.reverse)
+                || (c.fg.is_some() && a.fg.is_none())
+                || (c.bg.is_some() && a.bg.is_none())
+        };
         let mut params: Vec<u8> = Vec::with_capacity(5);
-        match self.cur {
-            Some(c)
-                if (a.bold || !c.bold)
-                    && (a.reverse || !c.reverse)
-                    && (a.fg.is_some() || c.fg.is_none())
-                    && (a.bg.is_some() || c.bg.is_none()) =>
-            {
-                if a.bold && !c.bold {
-                    params.push(1);
-                }
-                if a.reverse && !c.reverse {
-                    params.push(7);
-                }
-                if let Some(f) = a.fg.filter(|_| a.fg != c.fg) {
-                    params.push(30 + f as u8);
-                }
-                if let Some(b) = a.bg.filter(|_| a.bg != c.bg) {
-                    params.push(40 + b as u8);
-                }
-            }
+        // What is set already, and so isn't sent: nothing after a `0`.
+        let from = match self.cur {
+            Some(c) if !takes_away(c) => c,
             _ => {
                 params.push(0);
-                if a.bold {
-                    params.push(1);
-                }
-                if a.reverse {
-                    params.push(7);
-                }
-                if let Some(f) = a.fg {
-                    params.push(30 + f as u8);
-                }
-                if let Some(b) = a.bg {
-                    params.push(40 + b as u8);
-                }
+                Attr::PLAIN
             }
+        };
+        if a.bold && !from.bold {
+            params.push(1);
         }
-        if self.caps.joined_sgr {
-            self.csi();
-            let joined: Vec<String> = params.iter().map(u8::to_string).collect();
-            self.buf.extend_from_slice(joined.join(";").as_bytes());
-            self.buf.push(b'm');
-        } else {
-            for p in params {
-                self.csi();
-                self.buf.extend_from_slice(p.to_string().as_bytes());
-                self.buf.push(b'm');
-            }
+        if a.reverse && !from.reverse {
+            params.push(7);
         }
+        if a.fg != from.fg {
+            params.extend(a.fg.map(|fg| 30 + fg as u8));
+        }
+        if a.bg != from.bg {
+            params.extend(a.bg.map(|bg| 40 + bg as u8));
+        }
+        // All in one sequence, or each in a sequence of its own.
+        let between = if self.caps.joined_sgr { ";" } else { "m\x1b[" };
+        for (i, p) in params.iter().enumerate() {
+            self.send(if i == 0 { "\x1b[" } else { between });
+            self.send(&p.to_string());
+        }
+        self.send("m");
         self.cur = Some(a);
     }
 
+    /// DEC line drawing on or off, sent only when that is a change.
     fn dec(&mut self, on: bool) {
         if self.dec_on != on {
-            self.buf
-                .extend_from_slice(if on { b"\x1b(0" } else { b"\x1b(B" });
+            self.send(if on { DEC_ON } else { DEC_OFF });
             self.dec_on = on;
         }
     }
@@ -406,31 +398,31 @@ impl Out {
             return;
         }
         self.dec(false);
-        let mut tmp = [0u8; 4];
-        let c = shown(c, self.lines);
-        self.buf
-            .extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        self.send(shown(c, self.lines).encode_utf8(&mut [0; 4]));
     }
 
     /// Spaces: they leave DEC as it is, as `char` does.
     pub fn spaces(&mut self, n: usize) {
-        self.buf.resize(self.buf.len() + n, b' ');
+        self.repeat(b' ', n);
     }
 
+    /// `g`, `n` times.  DEC stays on after it, for the next glyph.
     pub fn glyphs(&mut self, g: Glyph, n: usize) {
+        // autorewritten
         match self.lines {
             Lines::Utf8 => {
-                let mut tmp = [0u8; 4];
-                let s = g.utf8().encode_utf8(&mut tmp);
+                // Encoded once, not again for every repeat.
+                let mut bytes = [0; 4];
+                let glyph = g.utf8().encode_utf8(&mut bytes);
                 for _ in 0..n {
-                    self.buf.extend_from_slice(s.as_bytes());
+                    self.send(glyph);
                 }
             }
             Lines::Dec => {
                 self.dec(true);
-                self.buf.resize(self.buf.len() + n, g.dec());
+                self.repeat(g.dec(), n);
             }
-            Lines::Ascii => self.buf.resize(self.buf.len() + n, g.ascii()),
+            Lines::Ascii => self.repeat(g.ascii(), n),
         }
     }
 
@@ -449,28 +441,22 @@ impl Out {
     /// used, spaces over every row of a `rows` x `cols` screen, the last
     /// row one cell short so nothing scrolls.
     pub fn reset_bytes(lines: Lines, caps: Caps, rows: u16, cols: u16) -> Vec<u8> {
-        let mut v = b"\x1b[0m".to_vec();
+        // autorewritten
+        let mut o = Out::new(lines, false, caps);
+        o.attr(Attr::PLAIN);
         if lines == Lines::Dec {
-            v.extend_from_slice(b"\x1b(B");
+            o.send(DEC_OFF);
         }
-        if caps.hide_cursor {
-            v.extend_from_slice(b"\x1b[?25h");
-        }
-        if caps.clear {
-            v.extend_from_slice(b"\x1b[2J");
-        } else {
+        o.show_cursor();
+        if !o.clear() {
             for row in 1..=rows {
-                v.extend_from_slice(format!("\x1b[{row};1H").as_bytes());
-                let n = if row == rows {
-                    cols.saturating_sub(1)
-                } else {
-                    cols
-                };
-                v.resize(v.len() + usize::from(n), b' ');
+                let short = u16::from(row == rows);
+                o.move_to(row, 1);
+                o.spaces(cols.saturating_sub(short).into());
             }
         }
-        v.extend_from_slice(b"\x1b[H");
-        v
+        o.send("\x1b[H");
+        o.buf
     }
 }
 

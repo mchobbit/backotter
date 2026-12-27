@@ -59,9 +59,11 @@ C40 = "c" * 40   # (holt-bin's and rescue-bin's COMMIT: the same, so rescue_chec
 
 def commits(rescue_bin=True):
     """img_round_facts.py's commits: each platform's bko-holt and bko-rescue, from one commit (every
-    image carries both since 2026-12-14)."""
-    return {p: {"holt": C40, "holt_bin": True, "rescue": C40 if rescue_bin else None, "rescue_bin": rescue_bin}
-            for p in PLATS}
+    image carries both since 2026-12-14), and linux's bko-mondo of that commit."""
+    out = {p: {"holt": C40, "holt_bin": True, "rescue": C40 if rescue_bin else None, "rescue_bin": rescue_bin}
+           for p in PLATS}
+    out["linux"].update(mondo=C40, mondo_bin=True)
+    return out
 
 
 def sha(s):
@@ -103,7 +105,8 @@ def provenance(p, d, epoch="2026-11-26", when="2026-11-26T10:00:00Z", tag="x", r
             "release": {"file": f"rel-{tag}.img", "sha256": sha(f"rel {p} {tag}"), "image_id": f"id-{tag}"},
             "test": {"file": f"test/test-{tag}.img", "sha256": sha(f"test {p} {tag}")},
             "base": {"digest": d["base"]["digest"], "inputs": d["base"]["inputs"], "os_epoch": epoch},
-            "bins": {"digest": d["bins"]["digest"], "bko-rescue": sha("rescue " + p), "rescue_commit": C40},
+            "bins": {"digest": d["bins"]["digest"], "bko-rescue": sha("rescue " + p), "rescue_commit": C40,
+                     **({"holt_commit": C40, "bko-mondo": sha("mondo"), "mondo_commit": C40} if p == "linux" else {})},
             "tests": {"digest": d["tests"]["digest"]}, "parent": None}
 
 

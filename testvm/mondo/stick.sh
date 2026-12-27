@@ -13,7 +13,9 @@
 #   --iso DIR       the backup: DIR/*.iso
 #   --bin DIR       bko-mondo and bko-holt, both static.  Not with IMAGE_ONLY=1
 #   --image-holt    the image's own bko-holt, and only bko-mondo from --bin
-#   --pack FILE     bzip2 or lzop: the program by that name, or its .deb.  May be repeated
+#   --pack FILE     bzip2 or lzop: the program by that name, or its .deb.  May be repeated.
+#                   Only for an image that lacks it: bko-mondo takes the image's own first,
+#                   and that another one was handed in then ends the run as TOOLS
 #   --uefi          UEFI with Secure Boot, for a backup of such a machine.  Else BIOS
 #   --toram         the menu's entry that runs from RAM
 #   --size GIB      the blank disk's size (16).  One disk, the layout's vda
@@ -26,7 +28,9 @@
 #                   --truth isn't looked at
 #   --rescuer DIR   the test rescuers (/bkoscratch/holttest1d/rescuer), of which one is
 #                   started first, to be asked for its programs; "none" leaves that out
-#   IMAGE_ONLY=1    hands in no program at all, only the test's own scripts
+#   IMAGE_ONLY=1    hands in no program at all, only the test's own scripts.  The image's
+#                   bko-mondo and bko-holt have to be those of its record, from one commit
+#                   (/usr/lib/backotter/holt-mondo), or the run ends as TOOLS
 #   KEEP=MIB        after a failure the restored disk is kept in OUT/NAME/state if it
 #                   has less (5000)
 #
@@ -236,6 +240,7 @@ answers image IMAGE
 say "the image is up"
 stage=HARNESS
 inner() { on bash /root/cell/stick-inner.sh "$@"; }
+own=(); [[ ${IMAGE_ONLY:-} != 1 ]] || own=(image)
 r() { on "LOAD='--only-disk /dev/disk/by-id/virtio-mondo-vda'" bash /root/cell/rescuer.sh "$@"; }
 fetch_it() { set -o pipefail; on 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; dmesg > /root/cell/out/dmesg; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,'; }
 fetch() { back fetch_it || fail HARNESS "what the steps wrote didn't come back whole"; }
@@ -249,7 +254,7 @@ inner disks started > "$O/writes.tsv" || fail HARNESS "the disks' counters"
 inner facts > "$O/image-facts.tsv" || fail HARNESS "the image's programs"
 stage=TOOLS; inner given > "$O/given.log" 2>&1 || fail TOOLS "$(tail -n 1 "$O/given.log")"
 stage=MEDIA; inner media > "$O/media" 2>&1 || fail MEDIA "$(tail -n 1 "$O/media")"
-stage=TOOLS; inner tools > "$O/tools.tsv" 2> "$O/tools.err" || fail TOOLS "$(paste -sd';' "$O/tools.err")"
+stage=TOOLS; inner tools "${own[@]}" > "$O/tools.tsv" 2> "$O/tools.err" || fail TOOLS "$(paste -sd';' "$O/tools.err")"
 # (Not `cd ... && nohup ... &`: that shell would keep the ssh open.)
 on 'cd /root/cell || exit; nohup setsid bash stick-inner.sh watch > /dev/null 2>&1 < /dev/null &' || fail HARNESS "starting the watcher"
 
@@ -283,7 +288,7 @@ on 'touch /root/cell/out/stop; sleep 3'; fetch
 # Were the programs that ran those that are written down?
 stage=HARNESS
 awk -F'\t' '$1 == "bko-mondo" {print $2}' "$O/tools.tsv" | grep -qxFf - "$O/restore/ran" || fail HARNESS "the watcher didn't see bko-mondo run, so it says nothing of the others"
-stage=TOOLS; inner tools 2>&1 | cmp -s - "$O/tools.tsv" || fail TOOLS "the programs aren't those of the start any more"
+stage=TOOLS; inner tools "${own[@]}" 2>&1 | cmp -s - "$O/tools.tsv" || fail TOOLS "the programs aren't those of the start any more"
 ran=$(awk -F'\t' 'NR == FNR { if ($1 != "python3") p[$1] = $2; next }
     { n = $0; sub(/.*\//, "", n) } n in p && $0 != p[n] && !/^\/mnt\/bko-target\//' "$O/tools.tsv" "$O/restore/ran") && [[ -z $ran ]] || fail TOOLS "another program ran: ${ran//$'\n'/ }"
 # The same bko-holt then reads the restored system.

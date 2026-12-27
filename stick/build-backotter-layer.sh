@@ -32,6 +32,14 @@
 # docs/design/rescue-tui.md's RT13), so a layer without it is refused, for
 # BKO_ARCH=arm64 too (build-holt.sh linux-arm64 with HOLT_CRATE=rescue on an
 # arm64 host, then img-refresh-rescue.sh COMMIT linux-arm64, fill it).
+# bko-mondo (static), which restores a Mondo Rescue backup with bko-holt
+# (docs/design/mondo-unpack.md, "In the rescue image"), comes from beside
+# bko-holt, BKO_HOLT_BIN/linux/ (linux-arm64/), where img-refresh-holt.sh puts
+# the two together with their record, holt-mondo: "commit HEX", then each one's
+# SHA-256 and its path in the image.  A layer without bko-mondo is refused, and
+# so is one whose record isn't of that folder's COMMIT, or whose bko-holt or
+# bko-mondo isn't the one in the record.  The image keeps the record, as it is,
+# in /usr/lib/backotter/holt-mondo.
 # OUT_DIR receives:
 #   ubuntu-server-minimal.backotter.squashfs   the layer
 #   ubuntu-server-minimal.backotter.manifest   package list of base + layer
@@ -46,9 +54,9 @@
 # PARENT_IMG's own (a BackOtter image built from the same ISO and slim, C5:
 # its provenance.json must say so, BKO_PARENT_PROVENANCE, by default the one
 # beside PARENT_IMG, or above it for a test/ copy), unpacked as root (owners,
-# xattrs and the overlay whiteouts kept), with only the three binaries
-# replaced (and bko-rescue, which a parent from before 2026-12-14 lacks,
-# added), and nothing from the network.  The binaries get the same checks
+# xattrs and the overlay whiteouts kept), with only BackOtter's five binaries
+# and the record of bko-holt and bko-mondo replaced (bko-rescue, which a parent
+# from before 2026-12-14 lacks, added), and nothing from the network.  The binaries get the same checks
 # as in a full build, by the same code, run in the image's root (the layer
 # read-only on the base, as casper stacks them); the manifest is the parent's,
 # and report.txt keeps the parent's package and module sections
@@ -73,7 +81,10 @@
 #     so it loads only with Secure Boot off.  Its build (compiler, kernel
 #     headers, DKMS) happens in a throwaway overlay; only the module lands
 #     in the layer.
-#   - adds restic-bko, rustic-bko, bko-holt and bko-rescue in /usr/local/bin
+#   - adds bzip2 and lzop, which bko-mondo runs for a Mondo backup packed with
+#     them (xz is in the base)
+#   - adds restic-bko, rustic-bko, bko-holt, bko-mondo and bko-rescue in
+#     /usr/local/bin
 #   - swap in compressed RAM only: systemd-zram-generator's zram0, half of
 #     RAM at most 8 GiB (docs/design/rescue-ram.md, R4); never a disk's
 #   - tty1 and serial consoles run /usr/lib/backotter/console as root;
@@ -118,7 +129,8 @@ PACKAGES=(wpasupplicant efibootmgr zfsutils-linux openssh-server jfsutils)
 ARCHIVE=http://archive.ubuntu.com/ubuntu/
 # systemd-zram-generator (universe): compressed swap in RAM, zram0
 # (docs/design/rescue-ram.md, R4; its config is stick/layer's).
-ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator)
+# bzip2 (main) and lzop (universe): bko-mondo's unpackers.
+ARCHIVE_PACKAGES=(dosfstools nilfs-tools f2fs-tools systemd-zram-generator bzip2 lzop)
 # The release's -updates and -security pockets, whatever they have newer than
 # the above: the base is up to date with them (slim-base-layer.sh), so the
 # layer must be too.  Through another host of Ubuntu's, which serves the same
@@ -245,12 +257,14 @@ OUT=$3
 for c in mksquashfs findmnt mountpoint; do
     command -v "$c" >/dev/null || die "missing $c"
 done
-# The four binaries, for a full build and a refresh alike: each there, and an
+# The five binaries, for a full build and a refresh alike: each there, and an
 # ELF of BKO_ARCH's machine (that each is static shows when it runs in the
 # image's root, check_bins_run).  Checked before anything is made, so a
-# missing one (no rescue-bin set yet, say) refuses the build at once.
+# missing one (no rescue-bin set yet, say) refuses the build at once, and so
+# does a bko-holt or bko-mondo that isn't the one of their record (MONDO_COMMIT is
+# both's commit).
 check_bin_files() {
-    local f
+    local f d s
     for f in "${ARCHIVERS[@]/#/$BKO_BIN/$BIN_OS/}" "$BKO_HOLT_BIN/$BIN_OS/bko-holt"; do
         [[ -x $f ]] || die "no $f"
         [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
@@ -260,6 +274,27 @@ check_bin_files() {
     # aside; install_bins gives it 755, and the ELF check or --version fails a bad one loudly)
     [[ -f $f ]] || die "no $f: every image carries bko-rescue (fill rescue-bin with stick/img-refresh-rescue.sh COMMIT $BIN_OS from build-holt.sh's HOLT_CRATE=rescue build)"
     [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
+    d=$BKO_HOLT_BIN/$BIN_OS f=$BKO_HOLT_BIN/$BIN_OS/bko-mondo
+    [[ -f $f && -f $d/holt-mondo ]] || die "no $f with its record, holt-mondo: the Linux image carries bko-mondo (stick/img-refresh-holt.sh COMMIT CODE $BIN_OS puts it there, from build-holt.sh's HOLT_CRATE=mondo build)"
+    [[ $(elf_machine "$f") == "$ELF_MACHINE" ]] || die "$f is no $BKO_ARCH binary (BKO_ARCH=$BKO_ARCH)"
+    MONDO_COMMIT=$(head -n 1 "$d/COMMIT" 2>/dev/null) && [[ $MONDO_COMMIT =~ ^[0-9a-f]{40}$ ]] ||
+        die "$d has no COMMIT (a refresh cut short): rerun stick/img-refresh-holt.sh"
+    s=$(awk '$1 == "commit" { print $2; exit }' "$d/holt-mondo")
+    [[ $s == "$MONDO_COMMIT" ]] || die "$d/holt-mondo is of commit ${s:-none}, COMMIT beside it says $MONDO_COMMIT: bko-holt and bko-mondo go into an image from one commit only (stick/img-refresh-holt.sh)"
+    for f in bko-holt bko-mondo; do
+        grep -qxF "$(sha256sum <"$d/$f" | cut -d' ' -f1)  /usr/local/bin/$f" "$d/holt-mondo" ||
+            die "$d/$f is not the one in the record of that commit, $d/holt-mondo: rerun stick/img-refresh-holt.sh"
+    done
+    [[ $(holt_mondo "$d") == "$(cat "$d/holt-mondo")" ]] || die "$d/holt-mondo isn't the record of bko-holt and bko-mondo alone: rerun stick/img-refresh-holt.sh"
+}
+# holt_mondo DIR: the record of the bko-holt and bko-mondo in DIR, of MONDO_COMMIT
+# (img-refresh-holt.sh, img-xcopy.sh and img_inputs.py write or read the same text).
+holt_mondo() {
+    local a
+    echo "commit $MONDO_COMMIT"
+    for a in bko-holt bko-mondo; do
+        echo "$(sha256sum <"$1/$a" | cut -d' ' -f1)  /usr/local/bin/$a"
+    done
 }
 check_bin_files
 [[ ! -f $SLIM/rootfs/usr/bin/dash || $(elf_machine "$SLIM/rootfs/usr/bin/dash") == "$ELF_MACHINE" ]] ||
@@ -422,8 +457,10 @@ uri_host() { local h=${1#*://}; echo "${h%%/*}"; }
 in_root() { chroot "$root" "$@"; }
 
 # --- What a full build and a refresh share -------------------------------------------
-# install_bins DIR: the four binaries into DIR/usr/local/bin, as root, mode 755
-# (bko-rescue new to a refreshed parent that had none gets the same).
+# install_bins DIR: the five binaries into DIR/usr/local/bin, as root, mode 755
+# (bko-rescue new to a refreshed parent that had none gets the same), and the
+# set's record of the commit that bko-holt and bko-mondo are of, with their sums.
+HOLT_MONDO=usr/lib/backotter/holt-mondo
 install_bins() {
     local a
     for a in "${ARCHIVERS[@]}"; do
@@ -431,10 +468,13 @@ install_bins() {
     done
     install -D -o root -g root -m 755 "$BKO_HOLT_BIN/$BIN_OS/bko-holt" "$1/usr/local/bin/bko-holt"
     install -D -o root -g root -m 755 "$BKO_RESCUE_BIN/$BIN_OS/bko-rescue" "$1/usr/local/bin/bko-rescue"
+    install -D -o root -g root -m 755 "$BKO_HOLT_BIN/$BIN_OS/bko-mondo" "$1/usr/local/bin/bko-mondo"
+    install -D -o root -g root -m 644 "$BKO_HOLT_BIN/$BIN_OS/holt-mondo" "$1/$HOLT_MONDO"
 }
 # Run in the image's root: a binary that needs the build host's libraries
 # (not static after all) fails here, not on a stick.
 check_bins_run() {
+    local a mondo_v
     restic_v=$(in_root restic-bko version | head -n 1) && [[ $restic_v == *backotter* ]] ||
         die "restic-bko isn't BackOtter's restic: $restic_v"
     rustic_v=$(in_root rustic-bko --version) && [[ $rustic_v == *backotter* ]] ||
@@ -443,11 +483,27 @@ check_bins_run() {
         die "bko-holt --version says: $holt_v"
     rescue_v=$(in_root bko-rescue --version) && [[ $rescue_v == "bko-rescue "[0-9]* ]] ||
         die "bko-rescue --version says: $rescue_v"
+    mondo_v=$(in_root bko-mondo --version) && [[ $mondo_v == "bko-mondo "[0-9]* ]] ||
+        die "bko-mondo --version says: $mondo_v"
+    # The image's two are the set's (each checked as it lay there) and the record's.
+    [[ $(holt_mondo "$root/usr/local/bin") == "$(cat "$root/$HOLT_MONDO")" ]] ||
+        die "/$HOLT_MONDO isn't of the image's bko-holt and bko-mondo"
+    for a in bko-holt bko-mondo; do
+        cmp -s "$BKO_HOLT_BIN/$BIN_OS/$a" "$root/usr/local/bin/$a" || die "$BKO_HOLT_BIN/$BIN_OS/$a changed during the build"
+    done
+    [[ $(head -n 1 "$BKO_HOLT_BIN/$BIN_OS/COMMIT") == "$MONDO_COMMIT" ]] || die "$BKO_HOLT_BIN/$BIN_OS/COMMIT changed during the build"
+    # bko-mondo's unpackers, where it looks for them first and with its -dc.
+    for a in bzip2 lzop; do
+        [[ $(in_root sh -c "echo backotter | /usr/bin/$a -c | /usr/bin/$a -dc") == backotter ]] ||
+            die "the image's /usr/bin/$a is missing, or doesn't pack and unpack: a Mondo backup may need it"
+    done
+    # (A refresh cuts its parent's report at a line that begins "== Archivers".)
     log ""
-    log "== Archivers, bko-holt and bko-rescue"
+    log "== Archivers, bko-holt, bko-mondo and bko-rescue"
     log "  $restic_v"
     log "  $rustic_v"
     log "  $holt_v"
+    log "  $mondo_v, of bko-holt's commit ${MONDO_COMMIT:0:12}"
     log "  $rescue_v"
 }
 # The dump schemas the layer's bko-holt load reads, in its own words, for the

@@ -312,7 +312,9 @@ rehearsal. Three boots:
 
 ## Real run (the Thinkpad)
 
-**Not done. It waits for the rehearsal.** The stick needs a wired network.
+**Done on g3, 2026-12-27** (below), not on the Thinkpad; any testbed counts.
+The commands for the Thinkpad were to be these. The stick needs a wired
+network.
 
 ```
 mkdir -p /mnt/bs1-backup && mount -t ext4 LABEL=bs1-a100 /mnt/bs1-backup
@@ -324,6 +326,44 @@ bash /mnt/bs1-backup/backshot1/parrot/parrot-bootstrap.sh S7XMNF0Y787118 \
 Then the Thinkpad boots it, with the passphrase typed at GRUB. bs1-adopt is
 run, and the backup and restore are done by hand (attended), as with
 Manjaro's GRUB cryptodisk run.
+
+### g3, 2026-12-27
+
+Run `parrot-7.5-20261227-112214`: the 7.5 home ISO, `BS1_ATTENDED=yes`,
+driven from Bigfoot, the backup on Bigfoot's REST server, bko-holt 0.2.6 and
+rustic 0.12.0+backotter.13.
+
+- Install, `bs1-adopt`, the preflight, phase 1 (`check --read-data` clean),
+  the plan and phase 2 passed.
+- The strict comparison before the first boot and the layout comparison
+  found no differences. LUKS1 came back with its UUID, cipher, hash and both
+  key slots, at the same iteration counts.
+- The restored system booted (typed at GRUB). `bs1-verify` said **FAIL, 1
+  check**, at both of the two boots: `var/lib/lightdm-data/lightdm` missing,
+  1 unexpected path of 334,773 files. Every other check passed.
+
+**Why it was missing.** LightDM removes that directory as it starts and makes
+it when a greeter session runs, and no greeter had started. Xorg waited for VT 7
+(`vt_waitactive`) while tty1 stayed the active VT. `chvt 7`, or
+`systemctl restart lightdm`, freed it.
+
+**It isn't the restore's doing.** The same day g3 was erased and Parrot
+installed again, neither adopted nor restored. The greeter came up at its
+first boot and hung in the same way at its second, `var/lib/lightdm-data`
+empty. The source of the run had booted only once, its first boot.
+
+**The rule.** `bs1-manifest` now expects that one directory gone, on Parrot
+only, if it was empty, 0770 and its lightdm user's (`parrot_greeter_ok`; user,
+2026-12-27). The run's saved manifests, compared again with it, have 0
+unexpected paths. `bs1-verify` itself wasn't run again with the rule. The
+comparison doesn't notice a hung greeter: look at the login screen.
+
+**Not known:**
+
+- Only one second boot of a never-restored Parrot was tried, on g3 alone.
+- g3's kernel saw no monitor on any boot looked at. On the fresh install it
+  logged `EDID block 0 is all zeroes`, at the good boot too. Whether a
+  detected monitor stops the hang is untested.
 
 ## bko-holt support
 

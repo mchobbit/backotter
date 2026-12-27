@@ -150,7 +150,8 @@ the three ostree repositories are linked into them.  lastore's apt token
 
 A first row ("/passwd-users") holds the users of the tree's etc/passwd by
 name and uid, so the comparison can tell whose a new udisks automount
-directory (media/USER) is (udisks_media).
+directory (media/USER) is (udisks_media), and whose Parrot's greeter data
+directory was (parrot_greeter_ok).
 
 A row is tab-separated, one a line, so a free-text field (the path, a link
 target or an alias's path, the attributes) holding a tab, a newline or a
@@ -1442,8 +1443,9 @@ def udisks_media(rel, rows, users):
 
 
 # The restored system's users ({name: uid} of the tree's etc/passwd), a
-# first row of the manifest (write), for udisks_media.  A manifest from
-# before it (2026-12-20) has none: then only root's is known.
+# first row of the manifest (write), for udisks_media, and the baseline's for
+# parrot_greeter_ok.  A manifest from before it (2026-12-20) has none: then
+# only root's is known.
 PASSWD_USERS = "/passwd-users"
 
 
@@ -1474,6 +1476,43 @@ def read_passwd(path):
             if rel == PASSWD_USERS:
                 return json.loads(rest)
     return {}
+
+
+# Parrot 7.5's greeter data directory (a baseline with etc/dpkg/origins/parrot,
+# base-files' own vendor file; no other system's manifest on Bigfoot has it).
+# LightDM removes its greeter user's var/lib/lightdm-data/lightdm as it starts
+# and makes it when a greeter session runs, so after a boot it is there only
+# once a greeter has started (that a session's end removes it wasn't seen).
+# On g3, with no monitor detected, Xorg hangs waiting for VT 7
+# (vt_waitactive; tty1 stays the active one) from an install's second boot
+# on: no greeter starts, and the directory isn't made again.  The restored
+# system did so at 2 of 2 boots (parrot-7.5-20261227-112214), its strict
+# comparison before the first boot having found no differences; and so did a
+# Parrot freshly installed there and never restored, at its second boot, its
+# var/lib/lightdm-data empty.  Only that one stock second boot was tried.
+# So that one directory gone is expected, when the baseline has it as LightDM
+# makes it (0770, its lightdm user's, no xattrs) with nothing beneath it in the
+# manifest (read leaves sockets out), and its parent is still a directory in
+# the restored system.  With anything beneath it there, another mode or uid,
+# the parent gone too, or on another system, it stays unexpected.  Its group
+# isn't checked: PASSWD_USERS has no gids.
+# The price: verify doesn't notice by this that Parrot's greeter hangs, for
+# whatever reason, a restore's fault included.
+PARROT_SOURCE = "etc/dpkg/origins/parrot"
+PARROT_GREETER = "var/lib/lightdm-data/lightdm"
+PARROT_GREETER_USER = "lightdm"
+
+
+def parrot_greeter_ok(label, rel, old, new, users):
+    """Whether REL's difference is Parrot's PARROT_GREETER gone, empty and as
+    LightDM made it in the baseline (USERS: the baseline's passwd's,
+    PASSWD_USERS), its parent still there."""
+    if label != "missing" or rel != PARROT_GREETER or PARROT_SOURCE not in old:
+        return False
+    a, parent, uid = old[rel], new.get(os.path.dirname(rel)), users.get(PARROT_GREETER_USER)
+    return (int(a[0], 8) == stat.S_IFDIR | 0o770 and uid is not None and a[1] == str(uid) and a[6:7] == ["-"]
+            and not any(under(p, rel) and p != rel for p in old)
+            and parent is not None and stat.S_ISDIR(int(parent[0], 8)))
 
 
 def kept(rel, extra=()):
@@ -4324,6 +4363,11 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     for p, (name, uid) in sorted(media.items()):
         print(f"udisks: {p}, empty, root's, 0750 with an ACL granting uid {uid} r-x, is the directory udisksd made for "
               f"{name}'s automounts: expected")
+    greeter = (PARROT_GREETER in missing and not kept(PARROT_GREETER, held)
+               and parrot_greeter_ok("missing", PARROT_GREETER, old, new, read_passwd(old_path)))
+    if greeter:
+        print(f"Parrot: {PARROT_GREETER}, empty in the baseline, which LightDM makes anew for each greeter, is gone: expected "
+              "(whether the greeter hangs isn't checked)")
     # A line of a manifest from before the escapes that read couldn't tell
     # a row in: whatever file it was isn't compared.
     bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
@@ -4376,6 +4420,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not lvm_ok(p, label, old, new, lvm_free)
                        and not (alc and alc_ok(label, p, old, new))
                        and not (label == "added" and p in media)
+                       and not (label == "missing" and greeter and p == PARROT_GREETER)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")

@@ -2159,7 +2159,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "os/parrot is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
+   "waiting": "ran by hand on g3, 2026-12-27 (parrot-7.5-20261227-112214, docs/design/parrot.md \"Real run\"): the restore passed; verify failed on LightDM's greeter directory alone, which bs1-manifest's Parrot rule now expects; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
    "id": "bs-q4os",

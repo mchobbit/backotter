@@ -3,7 +3,7 @@
 # guest is backed up by real Mondo, restored onto blank disks by bko-mondo and
 # bko-holt, started from them alone, and compared.
 #
-#   WEAR_TAG=mondo:RUN:GUEST cmp-run.sh --reserve D M cell.sh GUEST [restore|made]
+#   WEAR_TAG=mondo:RUN:GUEST cmp-run.sh --reserve D M cell.sh GUEST [restore|made|kept OLD MADE]
 #
 # Runs on a test host, not as root, from a copy of the work tree.  GUEST is a guest of
 # the host, or one that made.sh makes.  FILES has recipe.sh's fixed set.  CODE has
@@ -18,6 +18,11 @@
 # OUT/GUEST/state if they have less than KEEP MiB (5000), and `restore` goes on from
 # the backup that is there.  `made` only makes such a source, starts it, adds the
 # awkward files, reads it, and leaves its disk there.
+#
+# `kept` restores a backup that old.sh made and kept (its ISO=N), by Mondo 3.3 say: OLD is
+# what old.sh left of it, and MADE what `made` left of the source that old.sh was given.
+# old.sh reads all of the source but what guest.sh calls its state: that is MADE's, from
+# before Mondo was installed there.  Both are only read; the source's disk isn't needed.
 #
 # If the files don't fit onto a disk of the source's size, that is a result: UNPACK,
 # or ROOM if the page's own count said so, or that it isn't certain, before a disk was
@@ -44,7 +49,7 @@
 #               the file OUT/GUEST/again lets the cell start its restore once more,
 #               OUT/GUEST/done ends the wait.
 set -u
-G=${1:?GUEST} FROM=${2:-}
+G=${1:?GUEST} FROM=${2:-} OLD=${3:-} MADE=${4:-}
 W=$HOME/backotter-work HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0")/.." && pwd)
 FILES=${FILES:-$W/mondo-files} CODE=${CODE:-$(dirname "$T")/code}; BIN=$(dirname "$CODE")/bin
 R=/mnt/bko-ram/mondo-s3-$G O=${OUT:-/bkoscratch/mondo-s3}/$G; S=$O/state
@@ -138,8 +143,43 @@ finish() {
         mkdir -p "$S" && mv "$O/work.qcow2" "$R"/{src,dst}?.qcow2 "$R/made.qcow2" "$R/work.qcow2" "$R/vars.fd" "$S/" 2>/dev/null
     fi
     # By name: if something is left, rmdir says so and it stays to be looked at.
-    rm -f "${R:?}/resc.qcow2" "${R:?}/resc-ids.qcow2" "${R:?}/vars.fd" "${R:?}/nonic"
+    rm -f "${R:?}/resc.qcow2" "${R:?}/resc-ids.qcow2" "${R:?}/vars.fd" "${R:?}/nonic" "${R:?}/work.raw"
     rmdir "$R"
+}
+
+# The records of a backup that old.sh kept, by the names that they have here, and a disk
+# with its ISO files, as `media` of rescuer.sh looks for it.
+kept() {
+    local f ids PATH=$PATH:/usr/sbin:/sbin
+    for f in "$OLD"/iso/*.iso "$OLD"/{holt-dump.json,src-meta.json.gz,src-volumes.json.gz,src-changed,backup-start,log/mondoarchive.log,log/iso} "$MADE"/{src-dump.json,src-state.txt}; do
+        [[ -s $f ]] || fail HARNESS "kept: no $f"
+    done
+    # MADE has to be the source of OLD: the same file systems on the same partitions.
+    ids=$(python3 -I - "$OLD/holt-dump.json" "$MADE/src-dump.json" "$O/by-hand" << 'P'
+import json, sys
+old, made = (json.load(open(p))["storage"] for p in sys.argv[1:3])
+of = lambda st: [(p["name"], p["content"]["type"], p["content"]["uuid"]) for d in st["disks"] for p in d.get("partitions") or [] if (p.get("content") or {}).get("uuid")]
+print("same" if of(old) and of(old) == of(made) else "other")
+# What was mounted by hand while Mondo ran, which guest.sh by-hand tells of a cell.
+open(sys.argv[3], "w").write("/srv/byhand\n" if any(m["target"] == "/srv/byhand" for m in old["mounts"]) else "nothing\n")
+P
+    ) || fail HARNESS "kept: the dumps can't be read"
+    [[ $ids == same ]] || fail HARNESS "kept: $MADE isn't the source of $OLD"
+    { cp -rp "$OLD"/{src-meta.json.gz,src-volumes.json.gz,src-changed,backup-start,log,facts} "$MADE/src-state.txt" "$O/" && cp -p "$OLD/holt-dump.json" "$O/src-dump.json"; } ||
+        fail HARNESS "kept: copying the records"
+    # The options that mondoarchive says it was given, but for those that recipe.sh always gives.
+    sed -nE 's/^.*handle_incoming_parameters#[0-9]+: (-[^OiNzdpSTEKk:]( .*)?)$/\1/p' "$OLD/log/mondoarchive.log" | xargs > "$O/options"
+    [[ -s $O/options ]] || fail HARNESS "kept: Mondo's log has no options"
+    grep -aom 1 'Mondo Archive v[^ ]*' "$OLD/log/mondoarchive.log" > "$O/kept-by"
+    (cd "$OLD/iso" && sha256sum -- *.iso) > "$O/iso.sha256"
+    truncate -s $WORK_BYTES "$R/work.raw"
+    { mkfs.ext4 -q -m 0 -L mondo-work "$R/work.raw" && debugfs -w -R "mkdir iso" "$R/work.raw"; } > "$O/kept.log" 2>&1 || fail HARNESS "kept: no work disk: $(tail -n 1 "$O/kept.log")"
+    for f in "$OLD"/iso/*.iso; do
+        # (debugfs ends with 0 whatever happens: so the file is read back.)
+        debugfs -w -R "write \"$f\" iso/${f##*/}" "$R/work.raw" >> "$O/kept.log" 2>&1
+        debugfs -R "cat iso/${f##*/}" "$R/work.raw" 2>> "$O/kept.log" | cmp - "$f" >> "$O/kept.log" 2>&1 || fail HARNESS "kept: ${f##*/} isn't whole on the work disk"
+    done
+    { qemu-img convert -f raw -O qcow2 "$R/work.raw" "$R/work.qcow2" && rm "${R:?}/work.raw"; } || fail HARNESS "kept: no work disk"
 }
 
 if [[ $FROM == restore || $FROM == again ]]; then
@@ -163,6 +203,9 @@ trap finish EXIT
 # The most that the RAM disk held.
 (m=$(cat "$O/ram-mib" 2>/dev/null || echo 0); while sleep 5; do n=$(du -sm "$R" 2>/dev/null | cut -f1); [[ ${n:-0} -le $m ]] || { m=$n; echo "$m" > "$O/ram-mib"; }; done) &
 watch=$!
+[[ $FROM != kept ]] || { kept; FROM=restore; }
+# How a kept backup was made is in its own log, and not in the table above.
+[[ ! -s $O/options ]] || read -ra opts < "$O/options"
 
 # The guest's disks, each below an overlay; its firmware and block sizes.
 base=$G

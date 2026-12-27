@@ -10,6 +10,7 @@
 # whose slices it hashes); layout rows never enter the OS manifest.  bko-rescue is required, as bko-holt,
 # since 2026-12-14 (every image carries it; a refresh of a parent from before then adds it: its path is
 # the swap list's, so the parent's OS manifest is the same).
+# bko-mondo and holt-mondo (the record of the commit that it and bko-holt are of) are Linux's alone.
 # Linux's /boot.catalog holds only the boot images' positions, which move with the layer's size: the
 # layout compares it with those masked.
 linux	iso	/.disk/backotter.json	marker
@@ -21,6 +22,8 @@ linux	layer	/usr/local/bin/restic-bko	bin
 linux	layer	/usr/local/bin/rustic-bko	bin
 linux	layer	/usr/local/bin/bko-holt	bin
 linux	layer	/usr/local/bin/bko-rescue	bin
+linux	layer	/usr/local/bin/bko-mondo	bin
+linux	layer	/usr/lib/backotter/holt-mondo	marker
 linux	layout	/gpt/part/1	rewritten
 linux	layout	/gpt/part/3	rewritten
 freebsd	root	/usr/local/bin/restic-bko	bin

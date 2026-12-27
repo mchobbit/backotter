@@ -1233,6 +1233,20 @@ of a layout.
   fstab shows is in neither tree: `comparison.txt` has a line `known gap` for each, with the
   number of its files, and says whether the log on the medium lists it.  The result says
   how many there are: with `debian13-sv` two are right, `@old` and `@byhand`.
+- **`rocky9`, the first run** (2026-12-27): every regular file that the system hadn't written
+  to since came back with the source's contents.  What else differed, and why:
+  - a socket, which star doesn't store; and room that journald had set aside, which star saves
+    as a hole (mondo-unpack.md, "star sets" and "Holes").  `judge.py` reads star's own word
+    in the log, and the map in the set;
+  - the ESP a second time, at `/efi` (mondo-unpack.md, "The ESP twice").  `unpacked.py` allows
+    it only if the log has both mounts, and if each file is as at `/boot/efi`;
+  - the stand-ins of the maker's image in `/dev` (mondo-unpack.md, "Two more systems");
+  - the modes on the FAT at `/boot/efi`: the test's own fault.  `rescuer.sh` mounted it without
+    the `umask=0077` of the source's fstab, so the record had 0755 where Mondo saw 0700.  It
+    goes by fstab now; the records of that run still have it.
+
+  One line stays `COMPARE` until `bko-mondo` is mended: it calls the socket "gone or
+  unreadable".  `unpacked-test.py DIR` plants faults in the records of that run.
 - **A layout** that is refused, with a code and status 3, is no failure.  With any other
   end but 0 and 4, `layout-result` and the result say `FAILED`.
 - **A backup that never ends**: Mondo asks some questions without end, and its log fills the

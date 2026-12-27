@@ -463,6 +463,24 @@ doesn't say so, since nothing is missing from what the backup has.
   the system's own rules have for that path; or a relabel of everything, `touch
   /.autorelabel` and a restart.  (Not run.)
 
+### The ESP twice
+
+Seen on `rocky9` (2026-12-27), by its records and Mondo's log.  Where a system has an empty
+directory `/efi`, systemd can mount the EFI system partition there by itself as soon as
+something looks into it (`systemd-gpt-auto-generator`), though fstab mounts it at `/boot/efi`.
+Mondo looks into every directory, so the partition was mounted at both, and the backup has its
+files twice.  `unpack` restores what the backup has:
+
+- `/efi` of the root file system gets a second copy of the 15 files and directories;
+- the directory itself gets the mode (0700), the time (1970) and the SELinux label (`autofs_t`)
+  of what was mounted on it.
+
+**`bko-mondo` says nothing of it, and it should** (open).  The copy at `/efi` is one that no
+update of the boot loader changes, so it grows old.  And systemd leaves an `/efi` alone that
+isn't empty (from knowledge, not run), so the restored system no longer has its ESP there.  To
+have it as it was: empty `/efi` once `/boot/efi` is seen to have the same files.  The log on the
+medium shows the case: `systemd-1 on /efi type autofs`, and one device as `vfat` at both places.
+
 ### What the kernel shows in a mount
 
 **Mondo saves what a mounted file system of the kernel's own shows, wherever its lists have
@@ -545,7 +563,10 @@ Mondo records no holes, except in star's own sparse maps.
 
 - **Big file**: slice 0 has the block count.  If it says that the file had holes
   (below), each aligned 4 KiB block of zeros becomes one.  Otherwise zeros are written.
-- **star**: the archive's map, exactly.
+- **star**: the archive's map, exactly.  Room that a program had set aside and not written yet,
+  as journald does, is a hole in that map: the kernel tells star so.  Seen on `rocky9`: a
+  journal of 8 MiB had all its blocks on the source, and comes back with a hole of 3 MB, of
+  the same length; it reads as zeros there, as before.  The archive doesn't say which holes were such room.
 - **afio member**: up to 64 MiB long, written in full.  Longer, each aligned
   4 KiB block of zeros becomes a hole, also in the first 64 MiB.
 - **Any file with a swap signature** (`SWAPSPACE2` or `SWAP-SPACE` at the end
@@ -777,7 +798,11 @@ signs.
 - The end is the first zero block, so an archive cut right after it counts as
   whole.  No zero block: reported as damage.
 - Owner by number, never by name.
-- star stores no sockets: listed and not in the set, so reported.
+- star stores no sockets: listed and not in the set, so reported.  Seen on `rocky9`, with
+  `/var/lib/gssproxy/default.sock`, which its service makes anew.  star says so in the log on
+  the medium: `unsupported file type 'socket'. Not dumped.`  **The report has the wrong
+  reason** (open): it says "gone or unreadable at the time", and the socket was neither.  It
+  also has a second line for the same path, that its attributes have no place.
 
 star 1.6 refuses the `-xattr` Mondo gives it, so real star sets come from an
 older star.  None was available; everything here is from star 1.6 with
@@ -1454,6 +1479,12 @@ only these differ:
   `ubuefi`;
 - what Mondo doesn't store: inode flags, holes in small files (`ubuefi`, 15),
   and with them a few block counts.
+
+Below `/dev` the source's record has what the root file system has under devtmpfs, and the
+backup the running system's nodes.  A maker's image can have stand-ins there (`rocky9`): an
+empty file `/dev/null`, and links `fd/0` to `fd/2` for `/dev/stdin`, `stdout` and `stderr`.
+They come back as the device and as links to `/proc/self/fd/0` and so on.  That does no harm,
+since devtmpfs is mounted over them.
 
 Everywhere else owners, modes, ACLs, capabilities, SELinux labels and all other
 attributes are the same, the root directory's too.

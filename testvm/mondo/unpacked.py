@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import judge  # noqa: E402
 
 SETUP = "test set-up"
+TWICE = "mondo-unpack.md, The ESP twice"
 
 
 def mondo_log(d):
@@ -44,13 +45,34 @@ class Files(judge.Files):
     def __init__(self, d, testvm):
         super().__init__(d, testvm)
         self.holt.BOOT_STAGE, self.esp, self.earlier = (), (), False
+        # Whether systemd had mounted the ESP at /efi too when Mondo, or its find, looked there:
+        # the log's table has its automount and the one device at both places.
+        at = set(re.findall(rb"^(\S+) on (/efi|/boot/efi) type (autofs|vfat) \(", mondo_log(d), re.M))
+        self.twice = (b"systemd-1", b"/efi", b"autofs") in at and any(
+            (x, b"/boot/efi", b"vfat") in at for x, where, kind in at if (where, kind) == (b"/efi", b"vfat"))
+        if self.twice:
+            self.mounted.append("efi")
 
     def rule(self, kind, p):
         if kind == "extra" and p == "lost+found":
             return "of the new ext4", SETUP
         if kind == "selinux" and self.on_fat(p) and not self.label(p, self.a):
             return "the label that the kernel shows on a FAT, which isn't one here", SETUP
+        if self.twice and (p == "efi" or p.startswith("efi/")):
+            return self.second(kind, p)
         return super().rule(kind, p)
+
+    def second(self, kind, p):
+        """What is in /efi must be what was restored at /boot/efi, and what the source has there."""
+        first = "boot/" + p
+        a, b, there = self.a.get(first), self.b.get(p), self.b.get(first)
+        same = lambda x, y, *keys: x and y and all(x.get(k) == y.get(k) for k in ("type", *keys))
+        if p == "efi":
+            if kind in ("mode", "mtime (dirs)") and same(b, there, "mode", "mtime"):
+                return "the ESP's own, which systemd had mounted there too", TWICE
+        elif kind == "extra" and p in self.sets and same(b, there, "size", "sha256", "mode", "uid", "gid", "mtime") and same(a, b, "size", "sha256", "mtime"):
+            return "the ESP a second time: systemd had mounted it there too", TWICE
+        return super().rule(kind, p) if kind.startswith("atime") else None
 
 
 def unseen(d, f, out):

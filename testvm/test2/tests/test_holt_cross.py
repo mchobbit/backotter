@@ -644,6 +644,41 @@ class HoltCrossSysrootLock(unittest.TestCase):
         self.assertTrue(j["clang"] and j["lld"], j)
 
 
+class E2Exit(unittest.TestCase):
+    """holt-e2.sh's exit status, which holt-ref.py takes for the verdict of steps 0 to 2: its last lines,
+    from `verdict`'s definition and the three calls, over step files of the test's."""
+
+    PASS = ("same type\nE2 step 0 openbsd: PASS\n", "E2 step 1 openbsd: PASS\n",
+            "E2 step 2 openbsd: PASS, 1873 tests; 2 accepted failures (holt-e2-accepted.md)\n")
+
+    def rc(self, *steps):
+        with open(os.path.join(H1D, "holt-e2.sh")) as f:
+            text = f.read()
+        head = re.search(r"^verdict\(\) .*\n", text, re.M).group(0)
+        calls = re.findall(r'^verdict "\$OUT/step\d\.txt"\n', text, re.M)
+        last = text[text.rindex(calls[-1]) + len(calls[-1]):]
+        self.assertEqual(len(calls), 3)
+        with tempfile.TemporaryDirectory(prefix="t2-e2-") as d:
+            for n, s in enumerate(steps):
+                with open(os.path.join(d, f"step{n}.txt"), "w") as f:
+                    f.write(s)
+            r = subprocess.run(["bash", "-c", "set -uo pipefail\nOUT=$1 PLATFORM=openbsd\n: >\"$OUT/e2.txt\"\n" + head
+                                + "".join(calls) + last, "e2", d], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stderr, "")
+        return r.returncode
+
+    def test_three_passes(self):
+        self.assertEqual(self.rc(*self.PASS), 0)
+
+    def test_anything_else(self):
+        trace = 'Traceback (most recent call last):\n  File "x", line 1\nValueError: a: not a 64-bit little-endian ELF file\n'
+        for n in range(3):
+            for what, text in (("a crash", trace), ("no line", ""), ("a FAIL", f"E2 step {n} openbsd: FAIL (needed differ)\n"),
+                               ("another platform's", self.PASS[n].replace("openbsd", "netbsd"))):
+                with self.subTest(step=n, what=what):
+                    self.assertEqual(self.rc(*self.PASS[:n], text, *self.PASS[n + 1:]), 1)
+
+
 @unittest.skipUnless(FLOCK, "needs flock, sha256sum and GNU stat (the test hosts')")
 class HoltCrossTier3(unittest.TestCase):
     """I11: openbsd and dragonfly build with the pinned 1.94.1 and -Zbuild-std (rustup has no std

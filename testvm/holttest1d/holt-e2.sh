@@ -205,4 +205,5 @@ else
     python3 -I "$E2PY" tests "$OUT/native" "$OUT/cross" "$PLATFORM" >"$OUT/step2.txt" 2>&1
 fi
 verdict "$OUT/step2.txt"
-! grep -q ': FAIL' "$OUT/e2.txt"
+# (Each step's own PASS line: a holt_e2.py that crashed ends in a traceback, with no ": FAIL".)
+[[ $(sed -n "s/^E2 step \([012]\) $PLATFORM: PASS.*/\1/p" "$OUT/e2.txt" | tr -d '\n') == 012 ]]

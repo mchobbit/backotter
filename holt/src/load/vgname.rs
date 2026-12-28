@@ -120,31 +120,33 @@ fn lvm_reads(dm: &str) -> String {
 /// now, for one of VG's LVs.  One opened later (on an LV of VG) isn't there
 /// yet: the take-down before a rerun closes it first.
 pub(crate) fn restore_step(opened: &[Opened], vg: &str, restore: Cmd) -> Cmd {
+    // autorewritten
     let alike: Vec<&Opened> = opened.iter().filter(|o| lvm_reads(&o.name) == vg).collect();
     if alike.is_empty() {
         return restore;
     }
-    let names: Vec<&str> = alike.iter().map(|o| o.name.as_str()).collect();
     let mut args = vec![vg.to_string(), dm_vg(vg)];
     args.extend(alike.iter().flat_map(|o| o.lines()));
     args.push(RUN.to_string());
     args.extend(restore.argv);
+
+    let names: Vec<&str> = alike.iter().map(|o| o.name.as_str()).collect();
+    let names = names.join(", ");
     Cmd::script(SCRIPT, &args).why(format!(
-        "volume group {vg}: vgcfgrestore goes by the name and takes the LUKS mapping {}, opened above, for an active logical volume of {vg}; it is told to go on (--yes) only when nothing else by such a name is there, so no real one",
-        names.join(", ")
+        "volume group {vg}: vgcfgrestore goes by the name and takes the LUKS mapping {names}, opened above, for an active logical volume of {vg}; it is told to go on (--yes) only when nothing else by such a name is there, so no real one"
     ))
 }
 
 /// The vgcfgrestore command C runs, by itself or by `SCRIPT`.
 pub(crate) fn vgcfgrestore_of(c: &Cmd) -> Option<&[String]> {
-    let argv = match c.argv.as_slice() {
+    let command = match c.argv.as_slice() {
         [_, _, script, ..] if script == SCRIPT => {
             let run = c.argv.iter().position(|a| a == RUN)?;
             &c.argv[run + 1..]
         }
-        a => a,
+        whole => whole,
     };
-    (argv.first()? == "vgcfgrestore").then_some(argv)
+    (command.first()? == "vgcfgrestore").then_some(command)
 }
 
 #[cfg(test)]

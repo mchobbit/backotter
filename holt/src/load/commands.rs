@@ -3941,7 +3941,7 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
 
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
-const UNKNOWN: &str = " isn't a device the layout knows";
+pub(crate) const UNKNOWN: &str = " isn't a device the layout knows";
 pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that

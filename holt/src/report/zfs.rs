@@ -1124,7 +1124,8 @@ fn dead_vdev_warnings(sys: &Sys, v: &Value, pools: &[Value]) {
             sys.warn(w);
         }
         let mut refused = crate::load::commands::vdev_refusals(&l, p);
-        refused.retain(|r| r.contains(crate::load::commands::GONE));
+        // (`zpool status -j` has no path of one that isn't there any more.)
+        refused.retain(|r| r.contains(crate::load::commands::GONE) || r.contains(crate::load::commands::UNKNOWN));
         if !refused.is_empty() {
             let n = p.get_str("name").unwrap_or("?");
             sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Replace the device (`zpool replace {n}`), then dump and back up again", refused.join("; ")), None);
@@ -2553,6 +2554,31 @@ mod tests {
         assert_eq!(own.get("b"), None);
         let w = s.warnings();
         assert!(w.iter().any(|w| w.contains("ZFS pool rpool: a restore doesn't set again what was set on its devices: comment of vda3, org.x:vd of vda3, checksum_n of vdb3;")), "{w:?}");
+    }
+
+    /// The coordinator's second review of BSD night Z: a raidz whose device is
+    /// gone, by GUID alone or by a path that nothing has, is said in Linux's
+    /// and illumos' dumps too, and a whole one isn't.
+    #[test]
+    fn a_dead_raidz_member_is_said_in_any_dump() {
+        let leaf = |n: &str, more: &str| format!(r#""{n}": {{"name": "{n}", "vdev_type": "disk", "path": "{n}"{more}}}"#);
+        let warned = |last: String| {
+            let v = format!(
+                r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [{{"name": "sda", "size_bytes": 1048576, "logical_sector_size": 512, "content": {{"type": "zfs_member", "label": "t"}}}}, {{"name": "sdb", "size_bytes": 1048576, "logical_sector_size": 512, "content": {{"type": "zfs_member", "label": "t"}}}}],
+                "zfs": {{"tools": {{"imported_pools": [{{"name": "t", "vdevs": {{"vdevs": {{"t": {{"name": "t", "vdev_type": "root", "vdevs": {{"raidz1-0": {{"name": "raidz1-0", "vdev_type": "raidz", "vdevs": {{{}, {last}}}}}}}}}}}}}}}]}}}}}}}}"#,
+                leaf("/dev/sda", "")
+            );
+            let v = crate::json::parse(&v).unwrap();
+            let t = crate::testutil::Tree::new("zfs-dead-member");
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            dead_vdev_warnings(&s, &v, v.at(&["storage", "zfs", "tools", "imported_pools"]).and_then(Value::as_array).unwrap());
+            s.warnings()
+        };
+        for last in [leaf("5990407340329938835", ""), leaf("/dev/sdz", r#", "state": "OFFLINE""#), leaf("/dev/sdz", "")] {
+            let w = warned(last.clone());
+            assert!(w.iter().any(|w| w.starts_with("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool t: ")), "{last}: {w:?}");
+        }
+        assert_eq!(warned(leaf("/dev/sdb", "")), Vec::<String>::new());
     }
 
     /// Tools that fail where load then refuses the dump (its tools error, or

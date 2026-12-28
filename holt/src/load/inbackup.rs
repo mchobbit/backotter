@@ -74,7 +74,8 @@ pub(crate) fn check(
         }
         Err(e) if !not_in_tree(&e) => {
             let e = super::plan::text_repo_redacted(&e).into_owned();
-            if ran_out(&e) {
+            // (`is not a directory`: /etc may be a symbolic link there.)
+            if ran_out(&e) || e.contains("is not a directory") {
                 notes.push(Note::new(
                     NoteCode::Other,
                     format!("whether the backup can be read wasn't checked: {e}"),
@@ -129,7 +130,7 @@ fn another_host(dumps: &str, rc: &str, snap: &str) -> Option<Note> {
 
 /// Whether E is rustic's word for a path that the snapshot doesn't have.
 fn not_in_tree(e: &str) -> bool {
-    e.contains("not found in tree") || e.contains("is not a directory")
+    e.contains("not found in tree")
 }
 
 /// Whether E says that the archiver was stopped at the time limit.
@@ -220,9 +221,7 @@ mod tests {
     #[test]
     fn a_backup_that_cannot_be_restored_is_a_problem() {
         let none = "snapshot latest of the backup has no /etc/fstab, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR";
-        for answer in ["Node `etc` not found in tree.", "Node `etc` is not a directory."] {
-            assert_eq!(asked(PW, Err(answer)).1, [none], "{answer}");
-        }
+        assert_eq!(asked(PW, Err("Node `etc` not found in tree.")).1, [none]);
         let wrong = "The password that has been entered, seems to be incorrect.";
         assert_eq!(
             asked(PW, Err(wrong)).1,
@@ -259,6 +258,10 @@ mod tests {
         let (_, p, n) = asked(PW, Err("/usr/sbin/rustic-bko gave no answer in 20 seconds"));
         assert!(p.is_empty(), "{p:?}");
         assert_eq!(n, ["whether the backup can be read wasn't checked: /usr/sbin/rustic-bko gave no answer in 20 seconds"]);
+        // An /etc that is a symbolic link.
+        let (_, p, n) = asked(PW, Err("Node `etc` is not a directory."));
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(n, ["whether the backup can be read wasn't checked: Node `etc` is not a directory."]);
         for a in [&[][..], &["--password-file", "/k/pw", "--through", "format"][..]] {
             assert!(asked(a, Err("no")).0.is_empty(), "{a:?}");
         }

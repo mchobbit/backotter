@@ -1694,7 +1694,9 @@ pub(crate) fn only_copy_problems(
 ) -> Vec<Problem> {
     let (mut out, mut lvs) = (Vec::new(), Vec::new());
     let beside = crate::other::geom::lost(&layout.v);
-    if built.unbacked.is_empty() && built.closed.is_empty() && beside.is_empty() {
+    let unknown = crate::other::geom::unknown(&layout.v);
+    let none = built.unbacked.is_empty() && built.closed.is_empty();
+    if none && beside.is_empty() && unknown.is_empty() {
         return out;
     }
     let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
@@ -1709,6 +1711,11 @@ pub(crate) fn only_copy_problems(
         let said = built.closed.contains(&x.dev) || opts.accept_empty.contains(&x.dev);
         if !said && !super::left_out::is(layout, &x.dev) {
             out.extend(freebsd_lost(fam, layout, sys, &wiped, wipes, (x, is, *foreign)));
+        }
+    }
+    for (x, is, _) in unknown.iter().filter(|_| wipes) {
+        if !opts.accept_empty.contains(&x.dev) && !super::left_out::is(layout, &x.dev) {
+            out.extend(freebsd_unknown(layout, sys, &wiped, x, is));
         }
     }
     let apart = apart::all(layout);
@@ -1782,6 +1789,67 @@ pub(crate) fn only_copy_problems(
     }
     out.extend(as_one(lvs));
     out
+}
+
+/// Where SRC, source disk D or a partition of it, was, on each target of WIPED
+/// that may be D itself: D's own target, unless that is known to be another
+/// disk, and any that is known to be D (two disks that `--map` swaps).
+fn own_places<'a>(
+    (d, src): (&Disk, &str),
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+) -> Vec<(&'a TargetDisk, &'a BlockDev)> {
+    use super::target::{known_same, other_disk};
+    let part = d.parts.iter().find(|p| p.name == src);
+    let begins = part.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
+    wiped
+        .iter()
+        .filter(|(o, t)| known_same(d, &t.b) || o.name == d.name && !other_disk(d, &t.b))
+        .filter_map(|(_, t)| {
+            let at = match begins {
+                None => Some(&t.b),
+                Some(_) => t.parts.iter().find(|p| p.start_sectors == begins),
+            };
+            Some((*t, at?))
+        })
+        .collect()
+}
+
+/// `only_copy_problems`' problem for X, a partition of a `FreeBSD` dump that
+/// holds IS (`geom::unknown`), where its place on its own disk (`own_places`)
+/// isn't blank, or can't be read.
+fn freebsd_unknown(
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    x: &Unbacked,
+    is: &str,
+) -> Option<Problem> {
+    let (dev, accepted) = (&x.dev, x.accepted);
+    own_places((disk_of(layout, dev)?, dev), wiped).into_iter().find_map(|(t, b)| {
+        let (blank, why) = super::target::read_dev(sys, b, |f| apart::blank(f));
+        let on = t.path();
+        let (text, why) = if blank == Some(false) {
+            let text = format!(
+                "{dev}: it held {is}, and /dev/{}, its place, isn't blank right now, but {}; {}",
+                b.name,
+                x.reason(false),
+                x.todo(dev, &on, false)
+            );
+            (text, None)
+        } else {
+            let why = why?;
+            let text = format!(
+                "{dev}: {why}, so it isn't known whether what it held ({is}) is still on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+                x.reason(false)
+            );
+            (text, Some(why))
+        };
+        let p = x.problem(text, dev, t, "");
+        Some(match why {
+            Some(why) => p.with("unread", why.as_str()),
+            None => p.with("undated", true),
+        })
+    })
 }
 
 /// `only_copy_problems`' problem for X of a `FreeBSD` dump (`geom::lost`: what
@@ -2436,6 +2504,7 @@ impl Builder<'_> {
                 .any(|x| x.made && x.names.iter().any(|n| n == dev))
             || super::seeds::is_seed(&self.layout.v, dev)
             || crate::other::geom::lost(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
+            || crate::other::geom::unknown(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
     }
 
     /// The same of what is beside an own tree.

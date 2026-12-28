@@ -893,9 +893,10 @@ impl Builder<'_> {
             );
         }
         self.swap_under_gpt();
+        let said = self.unknown_beside_freebsd();
         for u in unused(&self.layout.v) {
             // (left_out.rs has a note of its own.)
-            let left_out = super::left_out::is(self.layout, &u.dev);
+            let left_out = super::left_out::is(self.layout, &u.dev) || said.contains(&u.dev);
             if !left_out && self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(
                     "{}: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty {}",

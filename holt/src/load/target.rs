@@ -713,6 +713,15 @@ pub(crate) fn other_disk(src: &Disk, t: &BlockDev) -> bool {
     matches!((known(&src.serial), known(&t.serial)), (Some(a), Some(b)) if a != b)
 }
 
+/// Whether SRC and T are known to be the same disk: both have a WWID, or both
+/// a serial, and that is the same one.
+pub(crate) fn known_same(src: &Disk, t: &BlockDev) -> bool {
+    if let (Some(a), Some(b)) = (known(&src.wwid), known(&t.wwid)) {
+        return a == b;
+    }
+    matches!((known(&src.serial), known(&t.serial)), (Some(a), Some(b)) if a == b)
+}
+
 /// An identity field with something in it.
 fn known(x: &Option<String>) -> Option<&str> {
     x.as_deref().map(str::trim).filter(|v| !v.is_empty())

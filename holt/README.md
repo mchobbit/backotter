@@ -447,9 +447,13 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
   provider that wasn't attached) before it writes anything, unless
   `--accept-empty NAME` says that it may go.  A UFS, FAT or GELI provider that an
   earlier restore made there is asked about too, since it looks the same.
-- What `dump` doesn't recognise (Windows' BitLocker, Apple's APFS and HFS+)
-  comes back as an empty partition too.  Only a note of `plan` says so: `dump`
-  doesn't warn, and `load` doesn't refuse to erase it on the source's own disk.
+- A partition in which `dump` recognises nothing, and that nothing had mounted,
+  comes back empty too.  Where it isn't blank, `dump` and `plan` warn of it, by
+  name where its first bytes say what it is (Windows' BitLocker and ReFS,
+  Apple's APFS and HFS+).  Onto the source's own disk, `load` refuses to erase
+  it, unless `--accept-empty NAME` says that it may go or its place is blank.
+  A partition whose type holds no files (boot code, swap, Microsoft's reserved
+  one) is neither warned of nor refused.
 - What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
   volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
   partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.

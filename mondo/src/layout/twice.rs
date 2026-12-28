@@ -28,7 +28,31 @@ pub(crate) struct Second {
 struct Row<'a> {
     device: &'a str,
     at: &'a str,
+    /// The file system: `vfat`.
     kind: &'a str,
+}
+
+/// What was mounted, by the log's list MOUNTS, or by its DF if that list can't be had.
+fn seen<'a>(
+    mounts: &'a Found<Vec<tables::Mounted>>,
+    df: &'a Found<Vec<tables::DfRow>>,
+) -> Vec<Row<'a>> {
+    // autorewritten
+    let of_mount = |m: &'a tables::Mounted| Row {
+        device: &m.source,
+        at: &m.target,
+        kind: &m.fstype,
+    };
+    let of_df = |d: &'a tables::DfRow| Row {
+        device: &d.device,
+        at: &d.target,
+        kind: &d.kind,
+    };
+    match (mounts, df) {
+        (Found::Here(mounts), _) => mounts.iter().map(of_mount).collect(),
+        (_, Found::Here(df)) => df.iter().map(of_df).collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What may be a second place.  MOUNTS are in the order in which they were made: of
@@ -158,27 +182,6 @@ impl Second {
             show(self.device.as_bytes())
         )
     }
-}
-
-/// What was mounted, by MOUNTS, the log's list, or else by its DF.
-fn seen<'a>(
-    mounts: &'a Found<Vec<tables::Mounted>>,
-    df: &'a Found<Vec<tables::DfRow>>,
-) -> Vec<Row<'a>> {
-    if let Some(all) = mounts.here() {
-        let row = |m: &'a tables::Mounted| Row {
-            device: &m.source,
-            at: &m.target,
-            kind: &m.fstype,
-        };
-        return all.iter().map(row).collect();
-    }
-    let row = |m: &'a tables::DfRow| Row {
-        device: &m.device,
-        at: &m.target,
-        kind: &m.kind,
-    };
-    df.here().into_iter().flatten().map(row).collect()
 }
 
 #[cfg(test)]

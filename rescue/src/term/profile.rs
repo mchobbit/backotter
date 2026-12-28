@@ -120,41 +120,49 @@ pub fn parse_colour(s: &str) -> Option<bool> {
     }
 }
 
+/// A variable's value; an empty one counts as unset.
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// A launcher's override in the variable `name`, and that name.  A value
+/// `parse` doesn't understand goes to `ignored`.
+fn env_override<T>(
+    name: &str,
+    parse: fn(&str) -> Option<T>,
+    ignored: &mut Vec<String>,
+) -> Option<(T, String)> {
+    // autorewritten
+    let value = env(name)?;
+    let parsed = parse(&value);
+    if parsed.is_none() {
+        ignored.push(format!("{name}={value}"));
+    }
+    Some((parsed?, name.to_string()))
+}
+
 impl Facts {
     /// The facts of this process: fd 0's tty, the environment, and the
     /// command line's overrides (which beat the environment's).
     pub fn gather(plain: bool, lines: Option<Lines>, colour: Option<bool>) -> Facts {
+        // autorewritten
         use std::io::IsTerminal;
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let mut ignored = Vec::new();
         let lines = match lines {
             Some(l) => Some((l, "--lines".to_string())),
-            None => env("BKO_RESCUE_LINES").and_then(|v| match Lines::parse(&v) {
-                Some(l) => Some((l, "BKO_RESCUE_LINES".to_string())),
-                None => {
-                    ignored.push(format!("BKO_RESCUE_LINES={v}"));
-                    None
-                }
-            }),
+            None => env_override("BKO_RESCUE_LINES", Lines::parse, &mut ignored),
         };
         let colour = match colour {
             Some(c) => Some((c, "--colour".to_string())),
-            None => env("BKO_RESCUE_COLOUR").and_then(|v| match parse_colour(&v) {
-                Some(c) => Some((c, "BKO_RESCUE_COLOUR".to_string())),
-                None => {
-                    ignored.push(format!("BKO_RESCUE_COLOUR={v}"));
-                    None
-                }
-            }),
+            None => env_override("BKO_RESCUE_COLOUR", parse_colour, &mut ignored),
         };
-        let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .find_map(|k| env(k).map(|v| (k.to_string(), v)));
         Facts {
             os: Os::this(),
             tty: ffi::tty_name(0),
             term: std::env::var("TERM").ok(),
-            locale,
+            locale: ["LC_ALL", "LC_CTYPE", "LANG"]
+                .into_iter()
+                .find_map(|name| Some((name.to_string(), env(name)?))),
             stdin_tty: std::io::stdin().is_terminal(),
             stdout_tty: std::io::stdout().is_terminal(),
             plain_flag: plain,

@@ -196,6 +196,7 @@ fn no_recorded_machine_has_only_a_part_of_a_disk_mounted() {
     for name in recorded() {
         let v = super::super::corpus_dump(&name);
         assert!(crate::covered::part_warnings(&v).is_empty(), "{name}");
+        assert!(crate::covered::subvolume_warnings(&v).is_empty(), "{name}");
         let b = planned(&v);
         let part = |x: &&crate::load::unbacked::Unbacked| x.lack.as_str() == "part";
         assert!(!b.unbacked.iter().any(|x| part(&x)), "{name}");
@@ -289,4 +290,93 @@ fn a_hidden_subvolume_and_a_part_of_another_are_both_named() {
     let said = part_warnings(&v);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains(" whose subvolume @media is mounted at /mnt/films "));
+}
+
+/// The dump warns of one in a LUKS container on an LV too.
+#[test]
+fn a_part_of_one_in_luks_on_an_lv_is_warned_of() {
+    let id = "0f0e0d0c-1111-4222-8333-444455556666";
+    let t = machine("not-in-backup-partly-luks", "", "");
+    lvm_disk(
+        &t,
+        &[("vault", 16, crate::probe::luks::sample::luks2(id, ""))],
+    );
+    let uuid = format!("CRYPT-LUKS2-{}-mine", id.replace('-', ""));
+    let mut on = vec![0u8; 48 * MIB];
+    put(&mut on, 0, &ext4(0x66, "mine"));
+    mapped(&t, 42, ["mine", &uuid, "dm-21"], &on);
+    mounted(&t, "91 1 251:42 /sub /mnt/y rw - ext4 /dev/mapper/mine rw");
+    let said = part_warnings(&run(&t, true, FakeRunner::default()));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with(
+            "dm-42 (mine) holds ext4 \"mine\" that is mounted at /mnt/y (only its directory /sub), "
+        ),
+        "{said:?}"
+    );
+}
+
+/// Which subvolumes the dump V says no mount shows.
+fn unmounted_subvolumes(v: &Value) -> Vec<String> {
+    let mut w = warning_texts(v);
+    w.retain(|w| w.contains(" mounted nowhere: no backup of files has what is in "));
+    w
+}
+
+/// The dump warns of the subvolumes that no mount shows.
+#[test]
+fn a_subvolume_mounted_nowhere_is_warned_of() {
+    const TWO: &str = "its subvolumes @old, @media were mounted nowhere: no backup of files has what is in them, and a restore makes them empty; if there are files in them, mount them, then dump and back up again, or back them up another way";
+    let (v, _) = of_btrfs(&[]);
+    let said = unmounted_subvolumes(&v);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("btrfs ") && said[0].ends_with(TWO),
+        "{said:?}"
+    );
+    for (mounts, left) in [
+        (vec![sv(40, "@old", "", "/mnt/old")], Some("@media was")),
+        // What has a warning of its own.
+        (
+            vec![sv(41, "@media", "/films", "/mnt/films")],
+            Some("@old was"),
+        ),
+        (vec![sv(5, "", "", "/mnt/top")], None),
+    ] {
+        let said = unmounted_subvolumes(&of_btrfs(&mounts).0);
+        assert_eq!(
+            said.len(),
+            usize::from(left.is_some()),
+            "{mounts:?}{said:?}"
+        );
+        let one = left.map(|x| format!(": its subvolume {x} "));
+        assert!(
+            said.iter().all(|w| w.contains(one.as_deref().unwrap())),
+            "{mounts:?}{said:?}"
+        );
+    }
+}
+
+/// Not of a snapshot, an empty one, or one that holds others that are mounted.
+#[test]
+fn a_subvolume_that_nothing_is_lost_of_is_no_matter() {
+    let said = |subs: &str| {
+        let v = format!(
+            r#"{{"storage": {{"btrfs": [{{"uuid": "U", "subvolumes": [{{"path": "<FS_TREE>/@", "uuid": "A", "properties": {{}}}}, {subs}]}}]}}}}"#
+        );
+        crate::covered::subvolume_warnings(&crate::json::parse(&v).unwrap()).len()
+    };
+    let old = r#""path": "<FS_TREE>/x", "uuid": "B", "properties": null"#;
+    assert_eq!(said(&format!("{{{old}}}")), 1);
+    for more in [
+        r#""parent_uuid": "A""#,
+        r#""readonly": true"#,
+        r#""space": {"full_bytes": 0}"#,
+    ] {
+        assert_eq!(said(&format!("{{{old}, {more}}}")), 0, "{more}");
+    }
+    let inner = r#"{"path": "<FS_TREE>/x/home", "uuid": "C", "properties": {}}"#;
+    assert_eq!(said(&format!("{{{old}}}, {inner}")), 0);
+    let gone = r#"{"path": "<FS_TREE>/timeshift-btrfs/snapshots/2026-11-14_04-34-40/@", "uuid": "D", "parent_uuid": "E", "properties": null}"#;
+    assert_eq!(said(gone), 0);
 }

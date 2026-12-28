@@ -4944,6 +4944,9 @@ pub fn build_with(
     for w in crate::covered::part_warnings(&out) {
         sys.warn(w);
     }
+    for w in crate::covered::subvolume_warnings(&out) {
+        sys.warn(w);
+    }
     out.put("warnings", sys.warnings());
     if let Some(r) = sys.restore_refused() {
         out.put("restore_refused", r);

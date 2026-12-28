@@ -2023,6 +2023,7 @@ mod tests {
         // autorewritten
         let mut unwritten = cut_off_stick_json();
         unwritten.stick_json_fails = Some((StickJsonStep::Rename, ErrorKind::Other));
+        let was = unwritten.files("sdc");
         let mut lost = cut_off_stick_json();
         lost.after_unmount = Some(Box::new(|fx| fx.put("sdc", STICK_JSON, b"\0\0\0\0")));
         let mut another = cut_off_stick_json();
@@ -2050,7 +2051,10 @@ mod tests {
             assert_eq!(fx.asked.len(), 1);
             assert!(fx.mkfs_log.is_empty());
         }
+        // Not confirmed: every file as it was, the bad one too, no `.new`, nothing mounted.
         assert!(!unwritten.files("sdc").contains_key(STICK_NEW));
+        assert_eq!(unwritten.files("sdc"), was);
+        assert_eq!(unwritten.mounted(), None);
         unwritten.yes = true;
         repair_on(&mut unwritten).unwrap();
         assert_eq!(unwritten.mkfs_log.len(), 1);
@@ -2073,7 +2077,7 @@ mod tests {
         for (fx, words) in [
             (
                 &mut unsynced,
-                "the new one is there, but may not be on the stick yet (",
+                "the new one is there, but may not be on the stick yet (other error): run `bko-backup stick repair` again",
             ),
             (&mut busy, "written, but the partition: umount: "),
             (&mut both, "; then the partition: umount: "),

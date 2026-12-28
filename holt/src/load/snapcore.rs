@@ -615,10 +615,13 @@ fn gap_write(a: &Value) -> Result<Option<Write>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Obj;
+    use crate::load::{Stage, commands::Built};
     use crate::testutil::Tree;
 
+    /// SCRIPT run by sh: whether it succeeded, its stdout and its stderr.
     fn run(script: &str) -> (bool, String, String) {
-        // autoreviewed: original kept
+        // autorewritten
         let o = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -631,11 +634,952 @@ mod tests {
         )
     }
 
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap()
+    }
+
+    /// Sets what is at PATH ("a.b.0.c") of V, whose parent must be there.
+    fn set(v: &mut Value, path: &str, new: impl Into<Value>) {
+        let mut steps: Vec<&str> = path.split('.').collect();
+        let key = steps.pop().unwrap();
+        v.at_mut(&steps).expect(path).put(key, new);
+    }
+
+    /// V with NEW at PATH.
+    fn with(v: &Value, path: &str, new: impl Into<Value>) -> Value {
+        let mut v = v.clone();
+        set(&mut v, path, new);
+        v
+    }
+
+    // The check of a restored tree.
+
+    const SNAPD: &str = "/run/mnt/data/system-data/var/lib/snapd";
+    const ON_BOOT: &str = "/run/mnt/ubuntu-boot";
+    const RUN_KERNEL: &str = "/run/mnt/ubuntu-boot/EFI/ubuntu/kernel.efi";
+    const SEED_SYSTEMS: &str = "/run/mnt/ubuntu-seed/systems";
+
+    /// A restored tree as uc24-fde's: one kernel in modeenv (and an older one
+    /// still on ubuntu-boot), two recovery systems.  Its path has a space.
+    fn restored() -> Tree {
+        // autorewritten
+        let t = Tree::new("snapcore check");
+        for snap in ["core24_2307", "pc_196"] {
+            t.file(&format!("{SNAPD}/snaps/{snap}.snap"), "s");
+        }
+        for kernel in ["pc-kernel_3908", "pc-kernel_1803"] {
+            t.file(
+                &format!("{ON_BOOT}/EFI/ubuntu/{kernel}.snap/kernel.efi"),
+                "k",
+            );
+        }
+        for system in ["20240603", "bko-20261114"] {
+            t.file(&format!("{SEED_SYSTEMS}/{system}/model"), "m");
+        }
+        t.symlink(RUN_KERNEL, "pc-kernel_3908.snap/kernel.efi")
+            .file(
+                &format!("{ON_BOOT}/device/model"),
+                crate::snapcore::tests::MODEL_TEXT,
+            );
+        modeenv(&t, "", "");
+        grubenv(&t, "snap_kernel=");
+        t
+    }
+
+    /// T's modeenv: the guest's, with TO in FROM's place.
+    fn modeenv(t: &Tree, from: &str, to: &str) {
+        let text = crate::snapcore::tests::MODEENV_TEXT;
+        assert!(text.contains(from), "{from}");
+        t.file(&format!("{SNAPD}/modeenv"), text.replacen(from, to, 1));
+    }
+
+    /// T's run grubenv, with LINE.
+    fn grubenv(t: &Tree, line: &str) {
+        let block =
+            crate::snapcore::tests::grubenv(&["kernel_status=", "snapd_extra_cmdline_args=", line]);
+        t.file(&format!("{ON_BOOT}/EFI/ubuntu/grubenv"), block);
+    }
+
+    fn remove(t: &Tree, path: &str) {
+        std::fs::remove_file(t.p(path)).unwrap();
+    }
+
+    /// `check_script` run on T for a dump with KERNELS and SYSTEMS.
+    fn check(t: &Tree, kernels: &str, systems: &str) -> (bool, String, String) {
+        run(&check_script(t.root().to_str().unwrap(), kernels, systems))
+    }
+
+    #[test]
+    fn check_passes_what_boots() {
+        // autorewritten
+        let t = restored();
+        let said = "snapcore: run mode boots pc-kernel_3908.snap; recovery systems 20240603 bko-20261114\n";
+        let good = (true, said.to_string(), String::new());
+        let (kernels, systems) = ("pc-kernel_3908.snap", "20240603 bko-20261114");
+        assert_eq!(check(&t, kernels, systems), good);
+        // GRUB's environment may name the kernel.
+        grubenv(&t, "snap_kernel=pc-kernel_3908.snap");
+        assert_eq!(check(&t, kernels, systems), good);
+        // A backup after a refresh: warned of, not failed.
+        let (ok, out, err) = check(&t, "pc-kernel_1803.snap", "20240603");
+        assert!(ok && out == said, "{out}{err}");
+        for want in [
+            "snapcore: warning: the restored modeenv's kernels (pc-kernel_3908.snap) aren't the dump's (pc-kernel_1803.snap): ",
+            "snapcore: warning: the restored recovery systems (20240603 bko-20261114) aren't the dump's (20240603)\n",
+        ] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
+
+    /// Each thing that can be wrong with a restored tree, and all the check
+    /// says of it.
+    #[test]
+    fn check_tells_every_mismatch() {
+        // autorewritten
+        type Break = fn(&Tree);
+        let cases: &[(Break, &[&str])] = &[
+            (
+                |t| modeenv(t, "mode=run\n", "mode=recover\n"),
+                &["modeenv says mode=recover, not run"],
+            ),
+            (
+                |t| modeenv(t, "current_kernels=pc-kernel_3908.snap", "current_kernels="),
+                &[
+                    "modeenv names no current_kernels",
+                    "EFI/ubuntu/kernel.efi points at pc-kernel_3908.snap/kernel.efi, not at one of modeenv's current_kernels ()",
+                ],
+            ),
+            (
+                |t| modeenv(t, "current_kernels=", "current_kernels=pc-kernel_1.snap,"),
+                &[
+                    "modeenv's kernel pc-kernel_1.snap has no EFI/ubuntu/pc-kernel_1.snap/kernel.efi on the restored ubuntu-boot",
+                ],
+            ),
+            (
+                |t| remove(t, RUN_KERNEL),
+                &["ubuntu-boot has no EFI/ubuntu/kernel.efi symlink (the run-mode kernel)"],
+            ),
+            (
+                |t| {
+                    t.symlink(RUN_KERNEL, "pc-kernel_3908.snap/gone.efi");
+                },
+                &[
+                    "EFI/ubuntu/kernel.efi points at pc-kernel_3908.snap/gone.efi, which isn't there",
+                ],
+            ),
+            (
+                |t| grubenv(t, "kernel_status=trying"),
+                &["the run grubenv says kernel_status=trying: a kernel refresh was being tried"],
+            ),
+            (
+                |t| modeenv(t, "current_recovery_systems=20240603,bko-20261114\n", ""),
+                &["modeenv names no current_recovery_systems"],
+            ),
+            (
+                |t| remove(t, &format!("{SNAPD}/snaps/pc_196.snap")),
+                &[
+                    "modeenv's gadget pc_196.snap isn't in system-data/var/lib/snapd/snaps on the restored ubuntu-data",
+                ],
+            ),
+            (
+                |t| remove(t, &format!("{ON_BOOT}/device/model")),
+                &["ubuntu-boot has no device/model"],
+            ),
+            // Five at once: one run tells them all.
+            (
+                |t| {
+                    remove(t, &format!("{SEED_SYSTEMS}/bko-20261114/model"));
+                    remove(t, &format!("{SNAPD}/snaps/core24_2307.snap"));
+                    t.symlink(RUN_KERNEL, "pc-kernel_1803.snap/kernel.efi");
+                    grubenv(t, "kernel_status=try\nsnap_kernel=pc-kernel_1.snap");
+                },
+                &[
+                    "EFI/ubuntu/kernel.efi points at pc-kernel_1803.snap/kernel.efi, not at one of modeenv's current_kernels (pc-kernel_3908.snap)",
+                    "the run grubenv's snap_kernel=pc-kernel_1.snap isn't one of modeenv's current_kernels (pc-kernel_3908.snap)",
+                    "the run grubenv says kernel_status=try: a kernel refresh was being tried",
+                    "recovery system bko-20261114 has no systems/bko-20261114/model on the restored ubuntu-seed",
+                    "modeenv's base core24_2307.snap isn't in system-data/var/lib/snapd/snaps on the restored ubuntu-data",
+                ],
+            ),
+        ];
+        for (spoil, wrong) in cases {
+            let t = restored();
+            spoil(&t);
+            let (ok, out, err) = check(&t, "pc-kernel_3908.snap", "20240603 bko-20261114");
+            assert!(!ok && out.is_empty(), "{wrong:?}: {out}{err}");
+            let mut told: Vec<&str> = err
+                .lines()
+                .filter(|l| !l.starts_with("snapcore: warning: "))
+                .map(|l| l.strip_prefix("snapcore: ").unwrap())
+                .collect();
+            let count = format!(
+                "{} mismatches between modeenv and the restored ubuntu-boot, ubuntu-seed and ubuntu-data",
+                wrong.len()
+            );
+            assert_eq!(told.pop(), Some(count.as_str()));
+            assert_eq!(told, *wrong);
+        }
+        // Without modeenv there is nothing to check against.
+        let t = restored();
+        remove(&t, &format!("{SNAPD}/modeenv"));
+        let gone =
+            "snapcore: system-data/var/lib/snapd/modeenv isn't on the restored ubuntu-data\n";
+        assert_eq!(check(&t, "", ""), (false, String::new(), gone.into()));
+    }
+
+    /// Ubuntu Core's atimes list covers run/mnt (its whole tree), and
+    /// still leaves the rest of run/ out.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn atimes_cover_run_mnt() {
+        // autorewritten
+        let t = Tree::new("snapcore-atimes");
+        t.file(&format!("{SNAPD}/modeenv"), "m")
+            .file("/run/other/x", "x")
+            .file("/etc/x", "x");
+        let root = t.root().to_str().unwrap();
+        // The list, which ends each entry with a NUL.
+        let list = |run_keep: Option<&str>| {
+            let (ok, out, err) = run(&crate::load::commands::atimes_list(
+                root,
+                &[],
+                &[],
+                run_keep,
+            ));
+            assert!(ok, "{err}");
+            out.replace('\0', "\n")
+        };
+        let l = list(Some("mnt"));
+        assert!(
+            l.contains(&format!("{SNAPD}/modeenv"))
+                && l.contains("/etc/x")
+                && !l.contains("/run/other"),
+            "{l}"
+        );
+        let l = list(None);
+        assert!(!l.contains("/run/mnt") && l.contains("/etc/x"), "{l}");
+    }
+
+    // Recover mode.
+
+    /// The first good system with its model on the seed, in modeenv's order.
+    #[test]
+    fn recover_system_choice() {
+        // autorewritten
+        // GOOD in modeenv; the later system's entry comes first on the seed.
+        let choice = |good: &str, model_of_first: &str, kernel_of_first: &str| {
+            recover_system(&json(&format!(
+                r#"{{"modeenv": {{"good_recovery_systems": {good}}}, "seed": {{"systems": [
+                {{"label": "bko-20261114", "model": true, "kernel": "/snaps/pc-kernel_3908.snap"}},
+                {{"label": "20240603", "model": {model_of_first}, "kernel": {kernel_of_first}}},
+                {{"label": "20240603", "model": true, "kernel": "/snaps/pc-kernel_1.snap"}}]}}}}"#
+            )))
+        };
+        let both = r#"["20240603", "bko-20261114"]"#;
+        let kernel = r#""/snaps/pc-kernel_1803.snap""#;
+        for (good, model, kernel, label, why) in [
+            (
+                both,
+                "true",
+                kernel,
+                "20240603",
+                "20240603, the first good recovery system (kernel pc-kernel_1803.snap): its kernel's",
+            ),
+            (
+                both,
+                "true",
+                "null",
+                "20240603",
+                "20240603, the first good recovery system: its kernel's",
+            ),
+            // Without its model it is passed over, whatever a second entry
+            // of the same label says.
+            (
+                both,
+                "false",
+                kernel,
+                "bko-20261114",
+                "bko-20261114, the first good recovery system (kernel pc-kernel_3908.snap): ",
+            ),
+            (both, r#""true""#, kernel, "bko-20261114", "bko-"),
+            // Good, but not on the seed.
+            (
+                r#"["gone", "bko-20261114"]"#,
+                "true",
+                kernel,
+                "bko-20261114",
+                "bko-",
+            ),
+        ] {
+            let (l, w) = choice(good, model, kernel).unwrap();
+            assert_eq!(l, label);
+            assert!(w.starts_with(why), "{why}: {w}");
+        }
+        for (good, model) in [
+            ("[]", "true"),
+            ("null", "true"),
+            (r#"["20240603"]"#, "false"),
+        ] {
+            let e = choice(good, model, kernel).unwrap_err();
+            assert!(
+                e.starts_with("Ubuntu Core: --new-machine needs a good recovery system")
+                    && e.ends_with("the dump has none"),
+                "{e}"
+            );
+        }
+    }
+
+    // The plan.
+
+    /// How the note that nothing is made anew begins.
+    const AS_IT_WAS: &str = "Ubuntu Core: ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data \
+                             are restored as they were; no grub-install, ";
+    /// A dump without the MBR's code and BIOS Boot.
+    const NO_AREAS: (&str, Value) = ("boot.snapcore.boot_areas", Value::Null);
+
+    /// The plan of the corpus's GUEST for a disk vdb, with EDITS (paths and
+    /// their new values) made to its dump and load's options ARGS.
+    fn plan(guest: &str, edits: &[(&str, Value)], args: &[&str]) -> Built {
+        // autorewritten
+        use crate::load::{Parsed, commands, layout::Layout, parse_args, target::Mapping};
+        let dump = format!(
+            "{}/tests/corpus/{guest}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut v = json(&std::fs::read_to_string(dump).unwrap());
+        for (path, value) in edits {
+            set(&mut v, path, value.clone());
+        }
+        let words: Vec<String> = [&["/run/x/l.json", "--target", "/t"], args]
+            .concat()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let Ok(Parsed::Run(opts)) = parse_args(&words) else {
+            panic!("{words:?}")
+        };
+        let to_vdb = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        commands::build(&Layout::from_json(v).unwrap(), &opts, &to_vdb)
+    }
+
+    /// Each value of boot.snapcore that is a problem, and all the plan says
+    /// of it.  (The corpus's uc24 has none.)
+    #[test]
+    fn problems_of_the_dump() {
+        // autorewritten
+        let says = |path: &str, value: Value, want: &[&str]| {
+            let built = plan("uc24", &[(&format!("boot.snapcore.{path}"), value)], &[]);
+            assert_eq!(built.problems, *want, "{path}");
+        };
+        says(
+            "refusals",
+            vec!["one", "two"].into(),
+            &[
+                "the dump refused this system: one",
+                "the dump refused this system: two",
+            ],
+        );
+
+        let model = |key: &str, value: Value, has: &str| {
+            let want = format!(
+                "Ubuntu Core: version 1 restores Ubuntu Core 24 on the amd64 pc gadget only; this \
+                 model has {has}"
+            );
+            says(key, value, &[&want]);
+        };
+        model(
+            "model.gadget",
+            "pi".into(),
+            "gadget pi, architecture amd64, base core24",
+        );
+        model(
+            "model.architecture",
+            Value::Null,
+            "gadget pc, architecture ?, base core24",
+        );
+        model(
+            "model.base",
+            "core22".into(),
+            "gadget pc, architecture amd64, base core22",
+        );
+
+        let mode = "modeenv.mode";
+        says(
+            mode,
+            "recover".into(),
+            &["Ubuntu Core: the dump was made in recover mode, not run mode"],
+        );
+        says(
+            mode,
+            Value::Null,
+            &["Ubuntu Core: the dump was made in an unknown mode, not run mode"],
+        );
+
+        for status in ["try", "trying"] {
+            let want = format!(
+                "Ubuntu Core: a kernel refresh was being tried when the dump was made \
+                 (kernel_status={status}): dump and back up again once it has finished"
+            );
+            says("boot.kernel_status", status.into(), &[&want]);
+        }
+        says("boot.kernel_status", "".into(), &[]);
+
+        let unmapped = "Ubuntu Core: vdz, the disk with the gadget's partitions, isn't mapped to a \
+                        target";
+        says("boot_areas.disk", "vdz".into(), &[unmapped]);
+    }
+
+    /// A partition that is missing, that the plan can't mount, or whose size
+    /// isn't the gadget's.
+    #[test]
+    fn problems_of_the_partitions() {
+        // autorewritten
+        let says = |path: &str, value: Value, want: &[&str]| {
+            let path = format!("boot.snapcore.partitions.{path}");
+            let built = plan("uc24", &[(&path, value)], &[]);
+            assert_eq!(built.problems, *want, "{path}");
+        };
+        // (For the mount, and for its size.)
+        let no_seed = "Ubuntu Core: the dump has no ubuntu-seed partition";
+        says("0.role", "x".into(), &[no_seed, no_seed]);
+        let no_fs = "Ubuntu Core: the dump doesn't say which filesystem ubuntu-boot holds";
+        says("1.fstype", "".into(), &[no_fs]);
+        says("1.fstype", Value::Null, &[no_fs]);
+        let no_source = "Ubuntu Core: the dump doesn't say which filesystem ubuntu-data holds";
+        says("3.device", Value::Null, &[no_source]);
+
+        // The layout has ubuntu-save (vda4) with 32 MiB, ubuntu-boot (vda3)
+        // with 750.
+        says(
+            "2.size_bytes",
+            33_554_944u64.into(),
+            &[
+                "Ubuntu Core: ubuntu-save (vda4) would be 33554432 bytes (32 MiB, 512 B smaller) \
+                 instead of the gadget's 33554944 bytes: only ubuntu-data may change size \
+                 (--fit-largest or --fit)",
+            ],
+        );
+        says(
+            "1.size_bytes",
+            786_427_904u64.into(),
+            &[
+                "Ubuntu Core: ubuntu-boot (vda3) would be 786432000 bytes (750 MiB, 4 KiB bigger) \
+                 instead of the gadget's 786427904 bytes: only ubuntu-data may change size \
+                 (--fit-largest or --fit)",
+            ],
+        );
+        says(
+            "0.device",
+            "vda9".into(),
+            &[
+                "Ubuntu Core: ubuntu-seed is on vda9, which isn't restored",
+                "Ubuntu Core: ubuntu-seed (vda9) would have no size the layout says instead of \
+                 the gadget's 1258291200 bytes: only ubuntu-data may change size (--fit-largest \
+                 or --fit)",
+            ],
+        );
+        // ubuntu-data may change, and what the dump doesn't say can't differ.
+        says("3.size_bytes", 512u64.into(), &[]);
+        says("0.size_bytes", Value::Null, &[]);
+        // Encrypted only when it says so: no header is missed.
+        says("2.encrypted", Value::Null, &[]);
+    }
+
+    /// What the options and an encrypted system's dump make a problem.
+    #[test]
+    fn problems_of_options_and_encryption() {
+        // autorewritten
+        // (Its header files aren't here, which other modules tell.)
+        let has = |built: &Built, start: &str| built.problems.iter().any(|p| p.starts_with(start));
+        let uuids = "Ubuntu Core with --new-uuids isn't restored";
+        let machine = "--new-machine is for an encrypted Ubuntu Core: this one isn't";
+        let built = plan("uc24", &[], &["--new-uuids", "--new-machine"]);
+        assert!(has(&built, uuids), "{:?}", built.problems);
+        assert!(has(&built, machine), "{:?}", built.problems);
+
+        // The kept headers, and a system for recover mode.
+        let save = "Ubuntu Core: the dump kept no LUKS2 header of ubuntu-save (vda4): ";
+        let data = "Ubuntu Core: the dump kept no LUKS2 header of ubuntu-data (vda5): ";
+        let system = "Ubuntu Core: --new-machine needs a good recovery system";
+        let built = plan("uc24-fde", &[], &["--new-machine"]);
+        for start in [save, data, system, machine, uuids] {
+            assert!(!has(&built, start), "{start}: {:?}", built.problems);
+        }
+        let without = [
+            ("storage.luks_headers", Value::Null),
+            ("boot.snapcore.seed.systems", Value::Null),
+        ];
+        let built = plan("uc24-fde", &without, &["--new-machine"]);
+        for start in [save, data, system] {
+            assert!(has(&built, start), "{start}: {:?}", built.problems);
+        }
+    }
+
+    /// The plan's notes on Ubuntu Core, all of them, in their order.
+    #[test]
+    fn notes_of_the_plan() {
+        // autorewritten
+        const HEADERS: &str = "Ubuntu Core: the LUKS2 header files the dump kept ";
+        const TPM: &str = "Ubuntu Core with TPM-sealed FDE: both LUKS2 headers come back ";
+        const RECOVER: &str = "Ubuntu Core, --new-machine: the restored seed's grubenv boots \
+                               recover mode of 20240603, the first good recovery system (kernel ";
+        const PLAIN: &str = "Ubuntu Core (unencrypted): restored file for file; ";
+        const EMPTY: &str = "Ubuntu Core: the gadget's BIOS Boot partition is empty ";
+        const FLAGS: &str = "Ubuntu Core: --no-nvram and --removable change nothing: ";
+        const LABEL: &str = "Ubuntu Core finds its partitions by label: ";
+        const NO_CODE: &str = "Ubuntu Core: the dump has neither the MBR's boot code nor ";
+        let says = |guest: &str, edits: &[(&str, Value)], args: &[&str], want: &[&str]| {
+            let built = plan(guest, edits, args);
+            let ours: Vec<&String> = built
+                .notes
+                .iter()
+                .filter(|n| n.starts_with("Ubuntu Core"))
+                .collect();
+            assert!(
+                ours.len() == want.len() && ours.iter().zip(want).all(|(n, w)| n.starts_with(w)),
+                "{guest} {edits:?} {args:?}: {want:#?}, not {ours:#?}"
+            );
+        };
+        says("uc24", &[], &[], &[PLAIN, EMPTY, LABEL, AS_IT_WAS]);
+        says(
+            "uc24",
+            &[],
+            &["--new-machine"],
+            &[PLAIN, EMPTY, LABEL, AS_IT_WAS],
+        );
+        let unsaid = ("boot.snapcore.encrypted", Value::Null);
+        says("uc24", &[unsaid], &[], &[PLAIN, EMPTY, LABEL, AS_IT_WAS]);
+        for arg in ["--no-nvram", "--removable"] {
+            says(
+                "uc24",
+                &[],
+                &[arg],
+                &[PLAIN, EMPTY, FLAGS, LABEL, AS_IT_WAS],
+            );
+        }
+        // A core.img, or a dump that doesn't say how long it is.
+        for bytes in [512u64.into(), Value::Null] {
+            let edit = ("boot.snapcore.boot_areas.bios_boot.image_bytes", bytes);
+            says("uc24", &[edit], &[], &[PLAIN, LABEL, AS_IT_WAS]);
+        }
+
+        let encrypted = "uc24-fde";
+        says(
+            encrypted,
+            &[],
+            &[],
+            &[HEADERS, TPM, EMPTY, LABEL, AS_IT_WAS],
+        );
+        says(
+            encrypted,
+            &[],
+            &["--new-machine"],
+            &[HEADERS, RECOVER, EMPTY, LABEL, AS_IT_WAS],
+        );
+        // A header nothing can read doesn't come back.
+        let unread = "storage.disks.0.partitions.4.content.kept_header_unread";
+        says(
+            encrypted,
+            &[(unread, "why".into())],
+            &[],
+            &[HEADERS, EMPTY, LABEL, AS_IT_WAS],
+        );
+
+        says(
+            "uc24",
+            &[NO_AREAS],
+            &[],
+            &[PLAIN, LABEL, AS_IT_WAS, NO_CODE],
+        );
+        // Boot areas the dump couldn't read are load/bootarea.rs's to tell.
+        let error = ("boot.snapcore.boot_areas_error", "bad sector".into());
+        let built = plan("uc24", &[NO_AREAS, error], &[]);
+        assert!(!built.notes.iter().any(|n| n.starts_with(NO_CODE)));
+    }
+
+    /// Each partition's node, or its opened container's, at snap-bootstrap's
+    /// mount point.
+    #[test]
+    fn mounts_of_the_plan() {
+        // autorewritten
+        for (guest, save, data) in [
+            ("uc24", "/dev/vdb4", "/dev/vdb5"),
+            (
+                "uc24-fde",
+                "/dev/mapper/ubuntu-save-bc000000-0000-4000-8000-000000000001",
+                "/dev/mapper/ubuntu-data-bc000000-0000-4000-8000-000000000002",
+            ),
+        ] {
+            // (The plan has them sorted by their mount points.)
+            let want = [
+                ("ext4", data, "data", "ubuntu-data"),
+                ("ext4", "/dev/vdb3", "ubuntu-boot", "ubuntu-boot"),
+                ("ext4", save, "ubuntu-save", "ubuntu-save"),
+                ("vfat", "/dev/vdb2", "ubuntu-seed", "ubuntu-seed"),
+            ]
+            .map(|(fstype, node, at, name)| {
+                format!(
+                    "mount -t {fstype} -o defaults {node} /t/run/mnt/{at} # Ubuntu Core: {name}, \
+                     at snap-bootstrap's mount point"
+                )
+            });
+            let steps = steps(&plan(guest, &[], &[]), Stage::Mount);
+            let mounts: Vec<&String> = steps.iter().filter(|s| s.starts_with("mount ")).collect();
+            assert_eq!(mounts, want.iter().collect::<Vec<_>>(), "{guest}");
+        }
+    }
+
+    /// The steps of STAGE, each as "ARGV # WHY", bash's scripts left out;
+    /// "(warns) " before one whose warnings the terminal gets.
+    fn steps(built: &Built, stage: Stage) -> Vec<String> {
+        // autorewritten
+        built
+            .stage(stage)
+            .iter()
+            .map(|c| {
+                let argv = match c.argv.as_slice() {
+                    [bash, ..] if bash == "bash" => bash.clone(),
+                    argv => argv.join(" "),
+                };
+                let warns = if c.warns { "(warns) " } else { "" };
+                format!("{warns}{argv} # {}", c.why.as_deref().unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// The boot stage: the check, the boot areas, with --new-machine recover
+    /// mode, the log, and the atimes last, when nothing reads the tree again.
+    #[test]
+    fn boot_stage_of_the_plan() {
+        // autorewritten
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let check = check_script("/t", "pc-kernel_3908.snap", "20240603 label-1");
+        let areas = boot_areas_script(exe, "/run/x/l.json", "vda", "/dev/vdb");
+        let check =
+            &*format!("(warns) sh -c {check} # modeenv's kernels and recovery systems are on ");
+        let areas = &*format!("sh -c {areas} # vda -> /dev/vdb: the gadget's MBR code, ");
+        let recover = "grub-editenv /t/run/mnt/ubuntu-seed/EFI/ubuntu/grubenv set \
+                       snapd_recovery_mode=recover snapd_recovery_system=20240603 # \
+                       --new-machine: the first boot is recover mode of 20240603, ";
+        let data = "/t/run/mnt/data/system-data";
+        let says = |guest: &str, edits: &[(&str, Value)], args: &[&str], middle: &[&str]| {
+            let start = [
+                &*format!(" # refuses to start unless {data}/var/lib/snapd/modeenv is there: "),
+                "bash # the restored atimes ",
+                &format!(" # {AS_IT_WAS}"),
+            ];
+            let end = [
+                &*format!("{exe} log-copy {data} {data}/var/log/bko-holt # this restore's log, "),
+                "bash # the atimes this stage's reads changed, put back",
+            ];
+            let want = [&start, middle, &end].concat();
+            let mut steps = steps(&plan(guest, edits, args), Stage::Boot);
+            // (Where bko-holt had keys, another module removes them.)
+            steps.retain(|s| !s.starts_with("rm "));
+            assert!(
+                steps.len() == want.len() && steps.iter().zip(&want).all(|(s, w)| s.starts_with(w)),
+                "{guest} {edits:?} {args:?}: {want:#?}, not {steps:#?}"
+            );
+        };
+        says("uc24", &[], &[], &[check, areas]);
+        says("uc24", &[], &["--new-machine"], &[check, areas]);
+        says("uc24", &[NO_AREAS], &[], &[check]);
+        says("uc24-fde", &[], &[], &[check, areas]);
+        says(
+            "uc24-fde",
+            &[],
+            &["--new-machine"],
+            &[check, areas, recover],
+        );
+        let no_system = ("boot.snapcore.seed.systems", Value::Null);
+        says(
+            "uc24-fde",
+            &[no_system],
+            &["--new-machine"],
+            &[check, areas],
+        );
+    }
+
+    // The boot areas.
+
+    const MBR_CODE: &str = "the MBR's boot code";
+    const CORE_IMG: &str = "BIOS Boot's core.img";
+    const GAP: &str = "the gap's core.img (sectors 1 to the first partition)";
+
+    /// REC with BYTES as the dump keeps them, under the keys B64 and SHA256.
+    fn blob(rec: Obj, b64: &str, sha256: &str, bytes: &[u8]) -> Obj {
+        rec.set(b64, crate::bytes::base64(bytes))
+            .set(sha256, crate::bytes::sha256_hex(bytes))
+    }
+
+    /// Ubuntu Core's boot areas: MBR code CODE, and CORE in a BIOS Boot of
+    /// 1 MiB at 1 MiB.
+    fn pc_areas(code: &[u8], core: &[u8]) -> Value {
+        let bios_boot = Obj::new()
+            .set("start_bytes", 1u64 << 20)
+            .set("size_bytes", 1u64 << 20);
+        let areas = Obj::new()
+            .set("disk", "vda")
+            .set("bios_boot", blob(bios_boot, "image_b64", "sha256", core));
+        blob(areas, "mbr_code_b64", "mbr_code_sha256", code).build()
+    }
+
+    /// Tiny Hat's and `EasyOS`'s: MBR code CODE, and IMG in the gap after it.
+    fn gap_areas(code: &[u8], img: &[u8]) -> Value {
+        let gap = Obj::new().set("first_sector", 1u64);
+        let areas = Obj::new()
+            .set("disk", "vda")
+            .set("first_partition_lba", 2048u64)
+            .set("gap", blob(gap, "image_b64", "sha256", img));
+        blob(areas, "mbr_code_b64", "mbr_code_sha256", code).build()
+    }
+
+    /// The layout of SYSTEM (its key under boot) with boot areas AREAS.
+    fn layout(system: &str, areas: &Value) -> Value {
+        let of_system = Obj::new().set("boot_areas", areas.clone());
+        Obj::new()
+            .set("boot", Obj::new().set(system, of_system))
+            .build()
+    }
+
+    fn writes(system: &str, areas: &Value) -> Result<Vec<Write>, String> {
+        boot_area_writes(&layout(system, areas), "vda")
+    }
+
+    /// An MBR with partitions of TYPE at START, nothing else in it.
+    fn mbr(partitions: &[(u8, u32)]) -> Vec<u8> {
+        let mut sector = vec![0; 512];
+        for (i, (kind, start)) in partitions.iter().enumerate() {
+            let entry = &mut sector[446 + 16 * i..][..16];
+            entry[4] = *kind;
+            entry[8..12].copy_from_slice(&start.to_le_bytes());
+        }
+        sector[510..].copy_from_slice(&[0x55, 0xaa]);
+        sector
+    }
+
+    #[test]
+    fn writes_the_mbr_code_and_bios_boot() {
+        // autorewritten
+        let (code, core) = ([0xeb; 440], [0x52; 1024]);
+        let areas = pc_areas(&code, &core);
+        let the_code: Write = (0, code.to_vec(), MBR_CODE);
+        let the_core: Write = (1 << 20, core.to_vec(), CORE_IMG);
+        let both = Ok(vec![the_code.clone(), the_core]);
+        assert_eq!(writes("snapcore", &areas), both);
+        // It may fill BIOS Boot.
+        assert_eq!(
+            writes("snapcore", &with(&areas, "bios_boot.size_bytes", 1024u64)),
+            both
+        );
+        // UC24's empty BIOS Boot, wherever it is, and bytes the dump doesn't
+        // have, whatever their hash: the MBR code only.
+        for no_core in [
+            with(&pc_areas(&code, &[]), "bios_boot.start_bytes", Value::Null),
+            with(&areas, "bios_boot.image_b64", Value::Null),
+            with(&areas, "bios_boot", Value::Null),
+        ] {
+            assert_eq!(writes("snapcore", &no_core), Ok(vec![the_code.clone()]));
+        }
+        let nothing = with(&areas, "bios_boot", Value::Null);
+        let nothing = with(&nothing, "mbr_code_b64", Value::Null);
+        assert_eq!(writes("snapcore", &nothing), Ok(vec![]));
+    }
+
+    /// The gap is written whole, up to sector 2048: zeros after its image.
+    #[test]
+    fn writes_the_gap_up_to_the_first_partition() {
+        // autorewritten
+        let code = [0xeb; 440];
+        for (system, sectors) in [("tinyhat", 0), ("easyos", 3), ("tinyhat", 2047)] {
+            let img = vec![0x52; sectors * 512];
+            let mut whole = img.clone();
+            whole.resize(2047 * 512, 0);
+            let got = writes(system, &gap_areas(&code, &img)).unwrap();
+            assert!(
+                got == [(0, code.to_vec(), MBR_CODE), (512, whole, GAP)],
+                "{system}, {sectors} sectors"
+            );
+        }
+    }
+
+    fn refuses(areas: &Value, want: &str) {
+        assert_eq!(writes("snapcore", areas), Err(want.into()));
+    }
+
+    /// Bytes that aren't the dump's, or don't fit where they were; the first
+    /// fault is told where there are two.
+    #[test]
+    fn refuses_mbr_code_and_bios_boot() {
+        // autorewritten
+        let (code, core) = ([0xeb; 440], [0x52; 1024]);
+        let pc = pc_areas(&code, &core);
+        refuses(
+            &with(&pc, "disk", "vdb"),
+            "the layout's boot areas are vdb's, not vda's",
+        );
+        refuses(
+            &with(&pc, "disk", Value::Null),
+            "the layout's boot areas are no disk's, not vda's",
+        );
+
+        let not_base64 = "the MBR's boot code: not base64";
+        let not_the_dumps = "the MBR's boot code: its bytes aren't the dump's (SHA-256)";
+        let too_long = "the MBR's boot code is over 440 bytes";
+        let long = pc_areas(&[0xeb; 441], &core);
+        refuses(&with(&pc, "mbr_code_b64", "*"), not_base64);
+        refuses(&with(&pc, "mbr_code_sha256", "0"), not_the_dumps);
+        refuses(&with(&pc, "mbr_code_sha256", Value::Null), not_the_dumps);
+        refuses(&with(&long, "mbr_code_sha256", "0"), not_the_dumps);
+        refuses(&long, too_long);
+        refuses(&with(&long, "bios_boot.image_b64", "*"), too_long);
+
+        let not_base64 = "BIOS Boot's core.img: not base64";
+        let not_the_dumps = "BIOS Boot's core.img: its bytes aren't the dump's (SHA-256)";
+        let no_start = "BIOS Boot has no start";
+        let no_fit = "BIOS Boot's core.img doesn't fit where it was";
+        refuses(&with(&pc, "bios_boot.image_b64", "*"), not_base64);
+        refuses(&with(&pc, "bios_boot.sha256", "0"), not_the_dumps);
+        refuses(&with(&pc, "bios_boot.start_bytes", Value::Null), no_start);
+        refuses(&with(&pc, "bios_boot.start_bytes", 511u64), no_fit);
+        refuses(&with(&pc, "bios_boot.size_bytes", 1023u64), no_fit);
+        refuses(&with(&pc, "bios_boot.size_bytes", Value::Null), no_fit);
+    }
+
+    /// A gap that isn't sectors 1 to 2047 at most, before a partition at 2048.
+    #[test]
+    fn refuses_a_gap() {
+        // autorewritten
+        let gap = gap_areas(&[0xeb; 440], &[0x52; 1024]);
+        let not_base64 = "the gap's core.img: not base64";
+        let not_the_dumps = "the gap's core.img: its bytes aren't the dump's (SHA-256)";
+        refuses(&with(&gap, "gap.image_b64", "*"), not_base64);
+        refuses(&with(&gap, "gap.sha256", "0"), not_the_dumps);
+
+        for (lba, sector) in [
+            (Value::from(4096u64), 4096),
+            (63u64.into(), 63),
+            (Value::Null, 0),
+        ] {
+            let want = format!(
+                "the first partition started at sector {sector}, not at 2048: the gap after the \
+                 MBR isn't the one Tiny Hat's image has, and isn't written"
+            );
+            refuses(&with(&gap, "first_partition_lba", lba), &want);
+        }
+
+        let odd = "the gap's core.img doesn't start at sector 1 in whole sectors";
+        refuses(&with(&gap, "gap.first_sector", 2u64), odd);
+        refuses(&with(&gap, "gap.first_sector", Value::Null), odd);
+        refuses(&gap_areas(&[], &[0x52; 513]), odd);
+        refuses(
+            &gap_areas(&[], &vec![0x52; 2048 * 512]),
+            "the gap's core.img (1048576 bytes from sector 1) would reach the first partition at \
+             sector 2048",
+        );
+    }
+
+    /// The boot areas are those of the first system the layout has, even when
+    /// it has none.
+    #[test]
+    fn whose_boot_areas() {
+        // autorewritten
+        let none = Err(
+            "the layout has no boot.snapcore.boot_areas nor boot.tinyhat.boot_areas".to_string(),
+        );
+        let empty = json(r#"{"disk": "vda"}"#);
+        assert_eq!(writes("snapcore", &empty), Ok(vec![]));
+        assert_eq!(writes("snapcore", &Value::Null), none);
+        assert_eq!(writes("other", &empty), none);
+        let both = layout("tinyhat", &empty);
+        let with_snapcore = |sc: Value| boot_area_writes(&with(&both, "boot.snapcore", sc), "vda");
+        assert_eq!(with_snapcore(Obj::new().build()), none);
+        // (Not Ubuntu Core.)
+        assert_eq!(with_snapcore(Value::Null), Ok(vec![]));
+        assert_eq!(with_snapcore(5u64.into()), Ok(vec![]));
+    }
+
+    #[test]
+    fn first_partition_of_a_gap() {
+        // autorewritten
+        let first = |areas: &Value| gap_first_partition(&layout("easyos", areas));
+        let areas = gap_areas(&[], &[]);
+        assert_eq!(first(&areas), Some(2048));
+        assert_eq!(first(&with(&areas, "first_partition_lba", 63u64)), Some(63));
+        assert_eq!(
+            first(&with(&areas, "first_partition_lba", Value::Null)),
+            Some(0)
+        );
+        // A gap without an image is one; none at all isn't.
+        assert_eq!(first(&with(&areas, "gap", Obj::new())), Some(2048));
+        assert_eq!(first(&with(&areas, "gap", Value::Null)), None);
+        assert_eq!(first(&pc_areas(&[], &[])), None);
+        assert_eq!(first(&Value::Null), None);
+    }
+
+    #[test]
+    fn first_start_in_an_mbr() {
+        // autorewritten
+        // The lowest, not the first; not an empty entry's, nor a start of 0.
+        let table = mbr(&[(0x83, 0x0102_0304), (0xef, 4096), (0, 63), (0x83, 0)]);
+        assert_eq!(mbr_first_start(&table), Ok(4096));
+        assert_eq!(
+            mbr_first_start(&mbr(&[(0x83, 0x8102_0304)])),
+            Ok(0x8102_0304)
+        );
+        // The fourth entry counts, and what comes after the sector doesn't.
+        let last = mbr(&[(0, 0), (0, 0), (0, 0), (0x83, 2048)]);
+        assert_eq!(mbr_first_start(&[last, vec![0xff; 512]].concat()), Ok(2048));
+
+        let no_partition = Err("its MBR has no partition".to_string());
+        assert_eq!(mbr_first_start(&mbr(&[])), no_partition);
+        assert_eq!(mbr_first_start(&mbr(&[(0, 63), (0x83, 0)])), no_partition);
+        let no_mbr = Err("its first sector has no MBR (no 55AA signature)".to_string());
+        for at in [510, 511] {
+            let mut unsigned = table.clone();
+            unsigned[at] = 0;
+            assert_eq!(mbr_first_start(&unsigned), no_mbr);
+        }
+        assert_eq!(mbr_first_start(&table[..511]), no_mbr);
+        assert_eq!(mbr_first_start(&[]), no_mbr);
+    }
+
+    /// What the plans of Tiny Hat and `EasyOS` refuse is what
+    /// `boot_area_writes` would.
+    #[test]
+    fn faults_of_an_area() {
+        // autorewritten
+        let gap = json(r#"{"first_sector": 1}"#);
+        let fault = |len: usize, gap: Option<&Value>| area_fault("X", &vec![1; len], gap);
+        assert_eq!(fault(440, None), None);
+        assert_eq!(
+            fault(441, None).as_deref(),
+            Some("X in the dump is over 440 bytes")
+        );
+        assert_eq!(fault(0, Some(&gap)), None);
+        assert_eq!(fault(2047 * 512, Some(&gap)), None);
+        assert_eq!(
+            fault(2048 * 512, Some(&gap)).as_deref(),
+            Some("X (1048576 bytes from sector 1) would reach the first partition at sector 2048")
+        );
+        let odd = Some("X in the dump doesn't start at sector 1 in whole sectors");
+        assert_eq!(fault(2048 * 512 + 1, Some(&gap)).as_deref(), odd);
+        for gap in [r#"{"first_sector": 2}"#, "{}", "null"] {
+            assert_eq!(fault(512, Some(&json(gap))).as_deref(), odd, "{gap}");
+        }
+    }
+
+    // The command.
+
     /// `RustAudit1` H8-03: bko-holt run from a path with a space, quotes, $,
     /// a backtick and a newline is still one word; a plain one stays bare.
     #[test]
     fn boot_areas_script_quotes_its_words() {
-        // autoreviewed: original kept
+        // autorewritten
         assert_eq!(
             boot_areas_script(
                 "/usr/local/bin/bko-holt",
@@ -649,245 +1593,93 @@ mod tests {
         let dir = format!("{}/BKO STICK'\"$HOME`id`\nx", t.root().display());
         std::fs::create_dir_all(&dir).unwrap();
         let exe = format!("{dir}/bko-holt");
-        std::fs::write(
-            &exe,
-            "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done\n",
-        )
-        .unwrap();
+        let prints_its_words = "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done\n";
+        std::fs::write(&exe, prints_its_words).unwrap();
         crate::testutil::executable(&exe);
         let layout = format!("{dir}/l a.json");
-        let (ok, out, err) = run(&boot_areas_script(&exe, &layout, "vda", "/dev/vdb"));
+        let (ok, out, err) = run(&boot_areas_script(&exe, &layout, "vd a", "/dev/v'db"));
         assert!(ok, "{err}");
-        assert_eq!(out, format!("snapcore-boot-areas|{layout}|vda|/dev/vdb|"));
+        assert_eq!(out, format!("snapcore-boot-areas|{layout}|vd a|/dev/v'db|"));
     }
 
-    /// A restored tree as uc24-fde's: one kernel, two recovery systems.
-    fn tree() -> Tree {
-        // autoreviewed: original kept
-        let t = Tree::new("snapcore-check");
-        let m = "/run/mnt/data/system-data/var/lib/snapd";
-        t.file(
-            &format!("{m}/modeenv"),
-            crate::snapcore::tests::MODEENV_TEXT,
-        )
-        .file(&format!("{m}/snaps/core24_2307.snap"), "s")
-        .file(&format!("{m}/snaps/pc_196.snap"), "s")
-        .file(
-            "/run/mnt/ubuntu-boot/EFI/ubuntu/pc-kernel_3908.snap/kernel.efi",
-            "k",
-        )
-        .file(
-            "/run/mnt/ubuntu-boot/EFI/ubuntu/pc-kernel_1803.snap/kernel.efi",
-            "k",
-        )
-        .symlink(
-            "/run/mnt/ubuntu-boot/EFI/ubuntu/kernel.efi",
-            "pc-kernel_3908.snap/kernel.efi",
-        )
-        .file(
-            "/run/mnt/ubuntu-boot/EFI/ubuntu/grubenv",
-            crate::snapcore::tests::grubenv(&["kernel_status=", "snapd_extra_cmdline_args="]),
-        )
-        .file(
-            "/run/mnt/ubuntu-boot/device/model",
-            crate::snapcore::tests::MODEL_TEXT,
-        )
-        .file("/run/mnt/ubuntu-seed/systems/20240603/model", "m")
-        .file("/run/mnt/ubuntu-seed/systems/bko-20261114/model", "m");
-        t
-    }
-
-    #[test]
-    fn check_passes_and_fails() {
-        // autoreviewed: original kept
-        let root = |t: &Tree| t.root().to_string_lossy().into_owned();
-        let t = tree();
-        let (ok, out, err) = run(&check_script(
-            &root(&t),
-            "pc-kernel_3908.snap",
-            "20240603 bko-20261114",
-        ));
-        assert!(ok && err.is_empty(), "{out}{err}");
-        assert!(
-            out.contains(
-                "run mode boots pc-kernel_3908.snap; recovery systems 20240603 bko-20261114"
-            ),
-            "{out}"
-        );
-        // A backup after a refresh: warned, not failed.
-        let (ok, _, err) = run(&check_script(&root(&t), "pc-kernel_1803.snap", "20240603"));
-        assert!(
-            ok && err.contains("warning: the restored modeenv's kernels")
-                && err.contains("warning: the restored recovery systems"),
-            "{err}"
-        );
-        // Five things wrong at once.
-        std::fs::remove_file(t.p("/run/mnt/ubuntu-seed/systems/bko-20261114/model")).unwrap();
-        std::fs::remove_file(t.p("/run/mnt/data/system-data/var/lib/snapd/snaps/core24_2307.snap"))
-            .unwrap();
-        t.symlink(
-            "/run/mnt/ubuntu-boot/EFI/ubuntu/kernel.efi",
-            "pc-kernel_1803.snap/kernel.efi",
-        );
-        t.file(
-            "/run/mnt/ubuntu-boot/EFI/ubuntu/grubenv",
-            crate::snapcore::tests::grubenv(&["kernel_status=try", "snap_kernel=pc-kernel_1.snap"]),
-        );
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "pc-kernel_3908.snap",
-            "20240603 bko-20261114",
-        ));
-        assert!(!ok, "{err}");
-        for want in [
-            "recovery system bko-20261114 has no systems/bko-20261114/model on the restored ubuntu-seed",
-            "modeenv's base core24_2307.snap isn't in system-data/var/lib/snapd/snaps",
-            "EFI/ubuntu/kernel.efi points at pc-kernel_1803.snap/kernel.efi, not at one of modeenv's current_kernels (pc-kernel_3908.snap)",
-            "the run grubenv's snap_kernel=pc-kernel_1.snap isn't one of modeenv's current_kernels",
-            "the run grubenv says kernel_status=try",
-        ] {
-            assert!(err.contains(want), "{want}: {err}");
-        }
-        assert!(err.trim_end().ends_with("snapcore: 5 mismatches between modeenv and the restored ubuntu-boot, ubuntu-seed and ubuntu-data"), "{err}");
-        // No kernel.efi at all, no modeenv at all.
-        std::fs::remove_file(t.p("/run/mnt/ubuntu-boot/EFI/ubuntu/kernel.efi")).unwrap();
-        let (ok, _, err) = run(&check_script(&root(&t), "", ""));
-        assert!(
-            !ok && err.contains("ubuntu-boot has no EFI/ubuntu/kernel.efi symlink"),
-            "{err}"
-        );
-        std::fs::remove_file(t.p("/run/mnt/data/system-data/var/lib/snapd/modeenv")).unwrap();
-        let (ok, _, err) = run(&check_script(&root(&t), "", ""));
-        assert!(
-            !ok && err.contains("modeenv isn't on the restored ubuntu-data"),
-            "{err}"
-        );
-    }
-
-    /// Ubuntu Core's atimes list covers run/mnt (its whole tree), and
-    /// still leaves the rest of run/ out.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn atimes_cover_run_mnt() {
-        // autoreviewed: original kept
-        let t = Tree::new("snapcore-atimes");
-        t.file("/run/mnt/data/system-data/var/lib/snapd/modeenv", "m")
-            .file("/run/other/x", "x")
-            .file("/etc/x", "x");
-        let root = t.root().to_string_lossy().into_owned();
-        let list = |run_mnt: bool| {
-            let cmd = format!(
-                "{} > {root}/list",
-                super::super::commands::atimes_list(&root, &[], &[], run_mnt.then_some("mnt"))
-            );
-            assert!(run(&cmd).0, "{cmd}");
-            std::fs::read(t.p("/list"))
-                .unwrap()
-                .split(|&b| b == 0)
-                .map(|e| String::from_utf8_lossy(e).into_owned())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let l = list(true);
-        assert!(
-            l.contains("/run/mnt/data/system-data/var/lib/snapd/modeenv")
-                && l.contains("/etc/x")
-                && !l.contains("/run/other"),
-            "{l}"
-        );
-        let l = list(false);
-        assert!(!l.contains("/run/mnt") && l.contains("/etc/x"), "{l}");
-    }
-
-    fn sc(json: &str) -> Value {
-        crate::json::parse(json).unwrap()
-    }
-
-    #[test]
-    fn recover_system_choice() {
-        // autoreviewed: original kept
-        let v = sc(
-            r#"{"modeenv": {"good_recovery_systems": ["20240603", "bko-20261114"]}, "seed": {"systems": [
-            {"label": "20240603", "model": true, "kernel": "/snaps/pc-kernel_1803.snap"},
-            {"label": "bko-20261114", "model": true, "kernel": "/snaps/pc-kernel_3908.snap"}]}}"#,
-        );
-        let (l, why) = recover_system(&v).unwrap();
-        assert_eq!(l, "20240603");
-        assert!(why.contains("(kernel pc-kernel_1803.snap)"), "{why}");
-        // The first good one without its model is passed over.
-        let v = sc(
-            r#"{"modeenv": {"good_recovery_systems": ["20240603", "bko-20261114"]}, "seed": {"systems": [
-            {"label": "20240603", "model": false, "kernel": "/snaps/pc-kernel_1803.snap"},
-            {"label": "bko-20261114", "model": true, "kernel": "/snaps/pc-kernel_3908.snap"}]}}"#,
-        );
-        assert_eq!(recover_system(&v).unwrap().0, "bko-20261114");
-        assert!(
-            recover_system(&sc(
-                r#"{"modeenv": {"good_recovery_systems": []}, "seed": {"systems": []}}"#
-            ))
-            .unwrap_err()
-            .contains("no")
-        );
-    }
-
-    #[test]
-    fn boot_areas() {
-        // autoreviewed: original kept
-        let code = vec![0xebu8; 440];
-        let core = vec![0x52u8; 1024];
-        let v = sc(&format!(
-            r#"{{"boot": {{"snapcore": {{"boot_areas": {{"disk": "vda", "mbr_code_b64": "{}", "mbr_code_sha256": "{}", "bios_boot": {{"partition": "vda1", "start_bytes": 1048576, "size_bytes": 1048576, "image_b64": "{}", "sha256": "{}"}}}}}}}}}}"#,
-            crate::bytes::base64(&code),
-            crate::bytes::sha256_hex(&code),
-            crate::bytes::base64(&core),
-            crate::bytes::sha256_hex(&core)
-        ));
-        let w = boot_area_writes(&v, "vda").unwrap();
-        assert_eq!(
-            w.iter().map(|(o, b, _)| (*o, b.len())).collect::<Vec<_>>(),
-            vec![(0, 440), (1_048_576, 1024)]
-        );
-        assert!(
-            boot_area_writes(&v, "vdb")
-                .unwrap_err()
-                .contains("vda's, not vdb's")
-        );
-        // UC24's empty BIOS Boot: the MBR code only.
-        let empty = crate::json::parse(
-            &v.compact()
-                .replace(&crate::bytes::base64(&core), "")
-                .replace(
-                    &crate::bytes::sha256_hex(&core),
-                    &crate::bytes::sha256_hex(&[]),
-                ),
-        )
-        .unwrap();
-        assert_eq!(boot_area_writes(&empty, "vda").unwrap().len(), 1);
-        let bad = crate::json::parse(
-            &v.compact()
-                .replace(&crate::bytes::sha256_hex(&core), &"0".repeat(64)),
-        )
-        .unwrap();
-        assert!(
-            boot_area_writes(&bad, "vda")
-                .unwrap_err()
-                .contains("core.img: its bytes aren't the dump's")
-        );
-        // Written to a file standing in for the target disk.
+    /// The command run on DISK, a file standing in for the target: its exit
+    /// code, and the disk after it.
+    fn boot_areas_on(disk: &[u8], layout: &str, name: &str) -> (u8, Vec<u8>) {
         let t = Tree::new("snapcore-areas");
-        t.file("/layout.json", v.compact())
-            .file("/disk", vec![0u8; 3 << 20]);
-        let p = |x: &str| t.p(x).to_string_lossy().into_owned();
-        assert_eq!(
-            boot_areas_main(&[p("/layout.json"), "vda".into(), p("/disk")]),
-            0
-        );
-        let d = std::fs::read(t.p("/disk")).unwrap();
-        assert!(
-            d[..440] == code[..]
-                && d[440..1_048_576].iter().all(|&b| b == 0)
-                && d[1_048_576..1_048_576 + 1024] == core[..]
-                && d[1_048_576 + 1024] == 0
-        );
+        t.file("/layout.json", layout).file("/disk", disk);
+        let p = |x: &str| t.p(x).to_str().unwrap().to_string();
+        let code = boot_areas_main(&[p("/layout.json"), name.into(), p("/disk")]);
+        (code, std::fs::read(t.p("/disk")).unwrap())
+    }
+
+    /// The areas' bytes and no others, the disk id and the partition table
+    /// among those left alone.
+    #[test]
+    fn boot_areas_writes_the_disk() {
+        // autorewritten
+        let (code, core) = ([0xeb; 440], [0x52; 1024]);
+        let mut disk = vec![0x99; 3 << 20];
+        disk[..512].copy_from_slice(&mbr(&[(0x83, 2048)]));
+
+        let mut want = disk.clone();
+        want[..440].copy_from_slice(&code);
+        want[1 << 20..][..1024].copy_from_slice(&core);
+        let pc = layout("snapcore", &pc_areas(&code, &core));
+        assert!(boot_areas_on(&disk, &pc.compact(), "vda") == (0, want));
+
+        let mut want = disk.clone();
+        want[..440].copy_from_slice(&code);
+        want[512..2048 * 512].fill(0);
+        want[512..][..1024].copy_from_slice(&core);
+        let gap = layout("tinyhat", &gap_areas(&code, &core));
+        assert!(boot_areas_on(&disk, &gap.compact(), "vda") == (0, want));
+
+        // Nothing to write is no error.
+        let nothing = layout("snapcore", &json(r#"{"disk": "vda"}"#));
+        assert!(boot_areas_on(&disk, &nothing.compact(), "vda") == (0, disk));
+    }
+
+    /// Whatever is wrong, no byte is written: not even the MBR's code, when
+    /// only the gap can't be.
+    #[test]
+    fn boot_areas_writes_all_or_nothing() {
+        // autorewritten
+        let code = [0xeb; 440];
+        let pc = layout("snapcore", &pc_areas(&code, &[0x52; 512])).compact();
+        let gap = layout("easyos", &gap_areas(&code, &[0x52; 512])).compact();
+        let wrong_hash = with(&gap_areas(&code, &[0x52; 512]), "gap.sha256", "0");
+        let bad_gap = layout("easyos", &wrong_hash).compact();
+        let disk = |table: &[(u8, u32)]| [mbr(table), vec![0x99; 2 << 20]].concat();
+        let good = disk(&[(0x83, 2048)]);
+        for (disk, layout, name) in [
+            (&good, "{", "vda"),
+            (&good, "{}", "vda"),
+            (&good, &pc, "vdb"),
+            (&good, &bad_gap, "vda"),
+            // The table on the target isn't the dump's, or isn't there.
+            (&disk(&[(0x83, 4096)]), &gap, "vda"),
+            (&disk(&[(0x83, 2048), (0x83, 1024)]), &gap, "vda"),
+            (&disk(&[]), &gap, "vda"),
+            (&vec![0x99; 2 << 20], &gap, "vda"),
+            (&vec![0x99; 100], &gap, "vda"),
+        ] {
+            let (code, after) = boot_areas_on(disk, layout, name);
+            assert_eq!(code, 1, "{layout:.60}");
+            assert!(after == *disk, "{layout:.60}");
+        }
+
+        // No layout, or no device (which isn't made); other words than three.
+        let t = Tree::new("snapcore-areas");
+        t.file("/layout.json", &pc).file("/disk", &good);
+        let p = |x: &str| t.p(x).to_str().unwrap().to_string();
+        let (layout, disk) = (p("/layout.json"), p("/disk"));
+        let vda = || "vda".to_string();
+        assert_eq!(boot_areas_main(&[p("/none"), vda(), disk.clone()]), 1);
+        assert_eq!(boot_areas_main(&[layout.clone(), vda(), p("/none")]), 1);
+        assert!(!t.p("/none").exists());
+        assert_eq!(boot_areas_main(&[]), 2);
+        assert_eq!(boot_areas_main(&[layout.clone(), vda()]), 2);
+        assert_eq!(boot_areas_main(&[layout, vda(), disk, vda()]), 2);
+        assert!(std::fs::read(t.p("/disk")).unwrap() == good);
     }
 }

@@ -148,30 +148,33 @@ pub(super) fn incomplete(out: &str, id: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// How far rustic-bko is, by a line L of its --json-progress: how much of how
-/// much, and the seconds it still takes by its own count.
+/// How far rustic-bko is, by a line of its --json-progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Far {
     pub done: u64,
-    pub of: u64,
+    /// Of how much, when that is known.
+    pub of: Option<u64>,
+    /// The seconds it still takes.
     pub left: Option<u64>,
 }
 
-/// ABOUT: how many bytes there are, about, for a command that doesn't say.
-pub(super) fn far(l: &str, about: Option<u64>) -> Option<Far> {
+/// How far the line L says it is.  ALL: how much there is, for a command that
+/// doesn't say.
+pub(super) fn far(l: &str, all: Option<u64>) -> Option<Far> {
     let v = json::parse(l).ok()?;
     (v.get_str("message_type") == Some("status")).then_some(())?;
     let done = v.get_u64("bytes_done")?;
     if let Some(of) = v.get_u64("total_bytes").filter(|n| *n > 0) {
-        let left = v.get_u64("seconds_remaining");
-        return Some(Far { done, of, left });
+        return Some(Far {
+            done,
+            of: Some(of),
+            left: v.get_u64("seconds_remaining"),
+        });
     }
-    // (More than it was thought to be: it isn't done before it says so.)
-    let of = about?.max(done.saturating_add(done / 50)).max(1);
-    let secs = v.get_u64("seconds_elapsed").unwrap_or(0);
-    let left = (done > 0 && secs > 0).then(|| {
-        let t = u128::from(secs) * u128::from(of - done) / u128::from(done);
-        u64::try_from(t).unwrap_or(u64::MAX)
+    let of = all.filter(|n| *n >= done && *n > 0);
+    let secs = v.get_u64("seconds_elapsed").filter(|n| *n > 0 && done > 0);
+    let left = secs.zip(of).and_then(|(s, of)| {
+        u64::try_from(u128::from(s) * u128::from(of - done) / u128::from(done)).ok()
     });
     Some(Far { done, of, left })
 }
@@ -179,16 +182,16 @@ pub(super) fn far(l: &str, about: Option<u64>) -> Option<Far> {
 impl Far {
     /// For the screen.
     pub(super) fn says(&self) -> String {
+        let done = super::size(self.done);
+        let Some(of) = self.of else {
+            return format!("  {done} read so far");
+        };
         let left = self
             .left
             .map(|s| format!(", about {} left", time(s)))
             .unwrap_or_default();
-        format!(
-            "  {}% ({} of {}){left}",
-            self.done.min(self.of) * 100 / self.of,
-            super::size(self.done),
-            super::size(self.of)
-        )
+        let n = u128::from(self.done.min(of)) * 100 / u128::from(of.max(1));
+        format!("  {n}% ({done} of {}){left}", super::size(of))
     }
 }
 

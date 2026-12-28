@@ -369,7 +369,7 @@ impl Pc for Lab {
         self.call("read_back")
     }
 
-    fn rustic(&mut self, repo: &Path, args: &[String], _: Show) -> Ran {
+    fn rustic(&mut self, repo: &Path, args: &[String], _: Show<'_>) -> Ran {
         const VERBS: [&str; 8] = [
             "init",
             "backup",
@@ -1111,11 +1111,13 @@ fn the_archivers_words() {
     // A backup on FreeBSD doesn't say how much there is.
     let l =
         r#"{"message_type":"status","seconds_elapsed":60,"bytes_done":1073741824,"error_count":0}"#;
-    assert_eq!(archive::far(l, None), None);
     let f = archive::far(l, Some(4 * GIB)).unwrap();
     assert_eq!(f.says(), "  25% (1 GiB of 4 GiB), about 3 minutes left");
-    let f = archive::far(l, Some(GIB / 2)).unwrap();
-    assert!(f.says().starts_with("  98% ("), "{}", f.says());
+    // Not counted yet, or more than was counted.
+    for all in [None, Some(GIB / 2)] {
+        let f = archive::far(l, all).unwrap();
+        assert_eq!(f.says(), "  1 GiB read so far");
+    }
     assert_eq!(archive::time(3), "1 minute");
     assert_eq!(archive::time(3 * 3600), "3 hours");
 }
@@ -1327,4 +1329,25 @@ fn the_command_line() {
     l.fails.push(("speed", "gone".into()));
     assert!(matches!(l.go(&["--wipe-old-backups"]), End::Fail(_)));
     assert!(l.said("Nothing was written to this PC's disks") && !l.said("older backups"));
+}
+
+/// Every name of a file counts, and nothing in a folder that is left out.
+#[test]
+fn w22_how_much_there_is_to_read() {
+    let t = Tree::new("w22reads");
+    t.file("/a", "123")
+        .file("/usr/home/ann/x", "12345")
+        .file("/usr/home/b", "7")
+        .file("/data/y", "1");
+    std::fs::hard_link(t.p("/a"), t.p("/a2")).unwrap();
+    let at = t.root().to_string_lossy().into_owned();
+    let go = std::sync::atomic::AtomicBool::new(false);
+    assert_eq!(room::reads(t.root(), &[], &go), Some(13));
+    let skip = room::skipped(&at, "/data", "/usr/home");
+    assert_eq!(room::reads(t.root(), &skip, &go), Some(12));
+    // Of /home, each user's folder is saved, empty; so is a file beside them.
+    let skip = room::skipped(&at, "/usr/home", "/usr/home");
+    assert_eq!(room::reads(t.root(), &skip, &go), Some(8));
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert_eq!(room::reads(t.root(), &[], &stop), None);
 }

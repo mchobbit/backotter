@@ -145,7 +145,7 @@ class Spec(unittest.TestCase):
         from t2lib import guest_judge as J
         with open(os.path.join(REPO, "testvm/test2/guest/limits.json"), encoding="utf-8") as f:
             d = json.load(f)
-        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kinoite44", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
+        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kdelinux", "kinoite44", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
                                      "slackware15", "slackware15-uefi", "steamos3", "vanilla3"])
         self.assertEqual(sorted(d["kinoite44"]), ["after:boot-state", "after:failed-units", "after:fstab", "image:free"])
         # PikaOS (pikaos.md): its one apt suite, pika, is rolling (sid's), with no -security suite
@@ -158,7 +158,10 @@ class Spec(unittest.TestCase):
         self.assertEqual(sorted(d["vanilla3"]), ["after:boot-state", "after:failed-units"])
         self.assertEqual(d["steamos3"]["after:failed-units"]["lines"], ["failed kdumpst-init.service"])
         self.assertEqual(d["steamos3"]["after:boot-state"]["lines"], ["state degraded"])
-        self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units"])
+        # and its 64 MiB efi-A/efi-B hold GRUB alone; KDE Linux's /usr is a read-only erofs image
+        self.assertEqual(d["steamos3"]["image:free"]["lines"], ["/efi has under 200 MiB free"])
+        self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units", "image:free"])
+        self.assertEqual({k: v["lines"] for k, v in d["kdelinux"].items()}, {"image:free": ["/usr is at least 90% full"]})
         # pearOS (pearos.md, What GuestTest2 found): its stock boot sound has no sound card to play on in the VM
         self.assertEqual({k: v["lines"] for k, v in d["pearos2611"].items()},
                          {"after:boot-state": ["state degraded"], "after:failed-units": ["failed bootsound.service"]})

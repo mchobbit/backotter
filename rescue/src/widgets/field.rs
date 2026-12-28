@@ -178,9 +178,15 @@ impl Field {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FIELD_W, Field};
+    use crate::screen::{Canvas, DIALOG};
+    use crate::secret::CAP;
+    use crate::term::keys::Key;
     use crate::term::out::Lines;
+    use crate::text::Clean;
 
+    /// The field drawn on a row of its own: its glyphs, and its
+    /// attributes' letters (`d` the dialog's, `D` the focus's).
     fn row(f: &Field, focused: bool) -> (String, String) {
         let mut c = Canvas::new(1, 80, DIALOG);
         f.draw(&mut c, 0, focused);
@@ -192,61 +198,201 @@ mod tests {
         )
     }
 
+    /// What shows between the brackets, and that they stand where they
+    /// should on an unlabelled field.
+    fn inside(f: &Field) -> String {
+        let (glyphs, _) = row(f, false);
+        let glyphs: Vec<char> = glyphs.chars().collect();
+        assert_eq!((glyphs[4], glyphs[71]), ('[', ']'), "{glyphs:?}");
+        glyphs[5..71].iter().collect()
+    }
+
+    /// A password box with `s` typed into it.
+    fn password(s: &str) -> Field {
+        let mut f = Field::password();
+        for c in s.chars() {
+            assert!(f.key(Key::Char(c)), "{c:?} after {} characters", f.count());
+        }
+        f
+    }
+
+    /// `n` letters, each unlike its neighbours.
+    fn letters(n: usize) -> String {
+        ('a'..='z').cycle().take(n).collect()
+    }
+
+    #[test]
+    fn a_text_box_starts_clean_and_cut() {
+        let start = |max| Field::text("a\u{7}b\n\u{7f}\u{9b}é中d", max).value_text();
+        assert_eq!(start(usize::MAX), "abé中d", "no control characters");
+        assert_eq!(start(4), "abé中", "those dropped don't count");
+        assert_eq!(start(0), "");
+    }
+
     #[test]
     fn typing_and_backspace() {
+        // autorewritten
         let mut f = Field::text("", 5);
-        for c in "héllo!".chars() {
-            f.key(Key::Char(c));
+        for c in "héllo".chars() {
+            assert!(f.key(Key::Char(c)));
         }
+        assert!(!f.key(Key::Char('!')), "full");
+        assert!(!f.key(Key::Space), "full");
         assert_eq!(f.value_text(), "héllo", "the length limit");
         assert!(f.key(Key::Backspace));
-        f.key(Key::Space);
+        assert!(f.key(Key::Space));
         assert_eq!(f.value_text(), "héll ");
-        assert!(!f.key(Key::Left), "no moving within the field (D9)");
-        assert!(!f.key(Key::Char('\u{7}')));
-        let (glyphs, attrs) = row(&f, true);
-        assert!(glyphs.starts_with("    [héll  "), "{glyphs:?}");
-        // The insertion point: one cell out of the reverse video.
-        assert_eq!(&attrs[5..12], "DDDDDdD", "{attrs:?}");
+        assert_eq!(f.count(), 5, "characters, not bytes");
+    }
+
+    #[test]
+    fn other_keys_change_nothing() {
+        // autorewritten
+        for mut f in [Field::text("", 5), Field::password()] {
+            assert!(!f.key(Key::Backspace), "nothing to take off");
+            assert!(f.key(Key::Char('a')));
+            for k in [Key::Left, Key::Right, Key::Up, Key::Down] {
+                assert!(!f.key(k), "no moving within the field (D9)");
+            }
+            for k in [Key::Tab, Key::Enter, Key::Esc] {
+                assert!(!f.key(k), "{k:?} is the dialog's");
+            }
+            for c in ['\u{7}', '\u{7f}', '\u{9b}'] {
+                assert!(!f.key(Key::Char(c)), "{c:?} is a control character");
+            }
+            assert_eq!(f.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_password_is_kept_in_bytes_and_taken_once() {
+        // autorewritten
+        let mut f = Field::password();
+        for c in "pä ss".chars() {
+            assert!(f.key(if c == ' ' { Key::Space } else { Key::Char(c) }));
+        }
+        assert!(f.is_password());
+        assert_eq!(f.count(), 5);
+        assert_eq!(f.value_text(), "", "never handed out as text");
+        assert!(f.key(Key::Backspace));
+        assert_eq!(f.take_secret().expose(), "pä s".as_bytes());
+        assert_eq!(f.count(), 0, "taken");
+        assert!(f.key(Key::Char('x')), "and may be typed again");
+        assert_eq!(f.take_secret().expose(), b"x");
+    }
+
+    #[test]
+    fn a_text_box_has_no_secret() {
+        let mut f = Field::text("ä", 5);
+        assert!(!f.is_password());
+        assert!(f.take_secret().is_empty());
+        assert_eq!(f.value_text(), "ä", "the text stays");
+    }
+
+    #[test]
+    fn only_a_password_is_warned_of_as_non_ascii() {
+        assert!(password("pä").non_ascii());
+        assert!(!password("pa").non_ascii());
+        assert!(!Field::text("pä", 5).non_ascii());
+    }
+
+    #[test]
+    fn a_password_is_full_at_its_bytes() {
+        let mut f = password(&"é".repeat(CAP / 2));
+        assert!(!f.key(Key::Char('a')), "full at half the characters");
+        assert!(f.key(Key::Backspace));
+        assert!(f.key(Key::Char('a')));
+        assert!(!f.key(Key::Char('é')), "one byte left");
+        assert!(f.key(Key::Char('b')));
+        assert_eq!(f.take_secret().len(), CAP);
     }
 
     #[test]
     fn a_long_value_scrolls_sideways() {
-        let v: String = (0..100)
-            .map(|i| char::from(b'a' + (i % 26) as u8))
-            .collect();
-        let f = Field::text(&v, 256);
-        let (glyphs, _) = row(&f, true);
-        let inside = &glyphs[5..5 + 66];
-        assert!(inside.starts_with('<'));
-        assert!(
-            inside.trim_end().ends_with(&v[v.len() - 10..]),
-            "the end shows: {inside:?}"
+        // autorewritten
+        // 66 cells: 65 characters and the insertion point.
+        let v = letters(65);
+        assert_eq!(inside(&Field::text(&v, 256)), format!("{v} "));
+        let v = letters(100);
+        assert_eq!(
+            inside(&Field::text(&v, 256)),
+            format!("<{} ", &v[36..]),
+            "its last 64 characters"
         );
-        assert_eq!(&glyphs[71..72], "]");
     }
 
     #[test]
-    fn the_password_box_shows_stars_and_keeps_bytes() {
-        let mut f = Field::password();
-        for c in "pä ss".chars() {
-            f.key(if c == ' ' { Key::Space } else { Key::Char(c) });
+    fn a_text_past_256_characters_ends_in_a_mark() {
+        let v = letters(300);
+        let shown = inside(&Field::text(&v, 300));
+        assert_eq!(shown, format!("<{}> ", &v[192..255]));
+    }
+
+    #[test]
+    fn a_password_shows_as_stars() {
+        assert_eq!(inside(&password("pä ss")), format!("{:66}", "*****"));
+        let stars = |n| "*".repeat(n);
+        assert_eq!(inside(&password(&letters(65))), stars(65) + " ");
+        for n in [66, 67, 200] {
+            let shown = inside(&password(&letters(n)));
+            assert_eq!(shown, format!("<{} ", stars(64)), "{n} characters");
         }
-        assert_eq!(f.count(), 5);
-        assert!(f.non_ascii());
-        let (glyphs, _) = row(&f, false);
-        assert!(glyphs.starts_with("    [*****      "), "{glyphs:?}");
-        assert!(!glyphs.contains('p'));
-        f.key(Key::Backspace);
-        let s = f.take_secret();
-        assert_eq!(s.expose(), "pä s".as_bytes());
-        assert_eq!(f.count(), 0, "taken");
     }
 
     #[test]
     fn a_hostile_value_is_cleaned_when_shown() {
         let f = Field::text("a\u{202e}b中", 256);
-        let (glyphs, _) = row(&f, false);
-        assert!(glyphs.starts_with("    [a?b?"), "{glyphs:?}");
+        assert_eq!(inside(&f), format!("{:66}", "a?b?"));
+        assert_eq!(f.value_text(), "a\u{202e}b中", "the value itself stays");
+    }
+
+    #[test]
+    fn the_focus_shows_the_insertion_point() {
+        // autorewritten
+        let f = Field::text("héll ", 5);
+        let (glyphs, attrs) = row(&f, true);
+        assert!(glyphs.starts_with("    [héll  "), "{glyphs:?}");
+        // One cell out of the reverse video, right after the value.
+        let around = "d".repeat(5);
+        let rest = "D".repeat(60);
+        assert_eq!(attrs, format!("{around}DDDDDd{rest}{}", "d".repeat(9)));
+        assert_eq!(row(&f, false), (glyphs, "d".repeat(80)), "no focus");
+
+        // The cursor goes there; without the focus it is another widget's.
+        let mut c = Canvas::new(3, 80, DIALOG);
+        f.draw(&mut c, 2, true);
+        assert_eq!(c.cursor, Some((2, 10)));
+        f.draw(&mut c, 1, false);
+        assert_eq!(c.cursor, Some((2, 10)));
+        // A scrolled value leaves it the field's last cell.
+        Field::text(&letters(100), 256).draw(&mut c, 0, true);
+        assert_eq!(c.cursor, Some((0, 70)));
+    }
+
+    #[test]
+    fn a_label_stands_before_a_shorter_field() {
+        // autorewritten
+        let shown = |label: &str, width| {
+            let f = Field::text("abc", 9).labelled(Clean::ours(label), width);
+            row(&f, false).0.trim_end().to_string()
+        };
+        assert_eq!(shown("Try it:", 6), "    Try it:  [abc   ]");
+        assert_eq!(shown("Pad:  ", 4), "    Pad:    [abc ]", "its spaces stay");
+        assert_eq!(shown("Try it:", 3), "    Try it:  [<c ]");
+        assert_eq!(shown("Try it:", 0), shown("Try it:", 3), "never narrower");
+
+        // The label gets what the field leaves of FIELD_W cells.
+        let six = FIELD_W - 6;
+        assert!(shown("Try it", six).starts_with("    Try it  [abc "));
+        assert!(shown("Try it:", six).starts_with("    Try i>  [abc "));
+        // None left: only the gap shows.
+        let full = format!("      [{:66}]", "abc");
+        assert_eq!(shown("Try it:", FIELD_W), full);
+        assert_eq!(shown("Try it:", u16::MAX), full, "never wider");
+
+        // The focus stays between the brackets.
+        let f = Field::text("abc", 9).labelled(Clean::ours("Try it:"), 6);
+        let (_, attrs) = row(&f, true);
+        assert_eq!(&attrs[4..21], "ddddddddddDDDdDDd", "{attrs:?}");
     }
 }

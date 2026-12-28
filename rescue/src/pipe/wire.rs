@@ -59,10 +59,14 @@ pub enum Line {
     TooLong,
 }
 
+/// What was read and not yet consumed, at the front of a fixed buffer.
+/// What is consumed is wiped: a line may hold a password.
 pub struct LineBuf {
+    /// Allocated once: growing it would leave an unwiped copy behind.
     buf: Box<[u8; IN_MAX]>,
     len: usize,
-    /// Searched for a newline this far.
+    /// No newline before here, so a long line in small reads isn't searched
+    /// from its start each time.
     scanned: usize,
     /// In a line too long, dropping it up to its newline.
     skipping: bool,
@@ -84,37 +88,30 @@ impl LineBuf {
         }
     }
 
-    /// A whole line waiting, if one is.
+    /// A whole line waiting, if one is.  It stays until it is consumed; one
+    /// too long is gone already.
     pub fn line(&mut self) -> Option<Line> {
-        // autoreviewed: original kept
-        match self.buf[self.scanned..self.len]
-            .iter()
-            .position(|&b| b == b'\n')
-        {
-            Some(p) => {
-                let i = self.scanned + p;
+        // autorewritten
+        let unsearched = &self.buf[self.scanned..self.len];
+        let Some(at) = unsearched.iter().position(|&b| b == b'\n') else {
+            self.scanned = self.len;
+            if self.len == IN_MAX {
+                // Too long: what came of it goes, and the rest of it up to
+                // its newline.  Not by `consume`, which would wipe it twice.
+                wipe(&mut self.buf[..]);
+                self.len = 0;
                 self.scanned = 0;
-                if self.skipping {
-                    self.skipping = false;
-                    self.consume(i + 1);
-                    Some(Line::TooLong)
-                } else {
-                    Some(Line::Whole(i))
-                }
+                self.skipping = true;
             }
-            None => {
-                self.scanned = self.len;
-                if self.len == IN_MAX {
-                    // Too long: what came of it goes, and the rest of it
-                    // up to its newline.
-                    wipe(&mut self.buf[..]);
-                    self.len = 0;
-                    self.scanned = 0;
-                    self.skipping = true;
-                }
-                None
-            }
+            return None;
+        };
+        let n = self.scanned + at;
+        if self.skipping {
+            self.consume(n + 1);
+            self.skipping = false;
+            return Some(Line::TooLong);
         }
+        Some(Line::Whole(n))
     }
 
     /// The line `line` found, `n` bytes.
@@ -122,26 +119,27 @@ impl LineBuf {
         &self.buf[..n]
     }
 
-    /// The first `n` bytes gone, wiped; the rest moved down and the tail
-    /// they left wiped.
+    /// The first `n` bytes gone, wiped before the rest is moved down over
+    /// them (they may be a password); what the move leaves behind is wiped
+    /// too.
     pub fn consume(&mut self, n: usize) {
-        let n = n.min(self.len);
-        wipe(&mut self.buf[..n]);
-        self.buf.copy_within(n..self.len, 0);
-        let len = self.len;
-        wipe(&mut self.buf[len - n..len]);
-        self.len -= n;
+        let rest = self.len.saturating_sub(n);
+        let gone = self.len - rest;
+        wipe(&mut self.buf[..gone]);
+        self.buf.copy_within(gone..self.len, 0);
+        wipe(&mut self.buf[rest..self.len]);
+        self.len = rest;
         self.scanned = 0;
     }
 
     /// More bytes from `w`, at most what fits.
     pub fn fill(&mut self, w: &mut dyn Wire, wait_ms: Option<u64>) -> Got {
-        let len = self.len;
-        let g = w.read(&mut self.buf[len..], wait_ms);
-        if let Got::Data(n) = g {
-            self.len += n.min(IN_MAX - len);
+        let got = w.read(&mut self.buf[self.len..], wait_ms);
+        if let Got::Data(n) = got {
+            // No more than fits, whatever the wire says.
+            self.len = self.len.saturating_add(n).min(IN_MAX);
         }
-        g
+        got
     }
 
     /// Whether every byte is zero (the tests' check that nothing stays).

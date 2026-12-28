@@ -388,12 +388,18 @@ ESP too, GRUB goes to `EFI/MX` (`EFI/antiX`), spelled as the ESP spells it.
 | A boot entry for another installer's directory (Debian's, Ubuntu's, Windows's) | doesn't decide where GRUB goes; it is made again as it was |
 | A boot entry for a directory of the user's own (`EFI/mine`) | followed, as before |
 | `EFI/BOOT/BOOTX64.EFI` | the rules for every system: written anew only if it was a copy of MX's own GRUB, or with `--removable` |
-| Debian's entry is first and its menu isn't in the backup | MX's entry goes first, a new one if it had none (docs/design/sparky.md) |
+| Debian's entry is first and its menu isn't in the backup | MX's entry goes first, a new one if it had none (docs/design/sparky.md). That alone doesn't start MX if its GRUB is Debian's signed one, and the plan says so (see the WARNINGs) |
 
-**If the ESP isn't shared, nothing changes.** A lone MX has an `EFI/debian` too, but
-with a `grub.cfg` alone. The installer copies it there from `EFI/MX`, because
-Debian's signed GRUB looks for it there. So only a file that ends in `.efi` counts
-as another system's.
+**If no other installer's directory has a loader, nothing changes.** A lone MX has an
+`EFI/debian` too, but with a `grub.cfg` alone. The installer copies it there from
+`EFI/MX`, because Debian's signed GRUB looks for it there. So only a file that ends in
+`.efi` counts as another system's.
+
+**A lone MX can still count as shared.** If its `/etc/default/grub` is Debian's, a plain
+`grub-install` puts MX's own GRUB in `EFI/debian`, and `EFI/MX` is then the old one. The
+dump can't tell that from a Debian's GRUB. Load writes to `EFI/MX` and leaves
+`EFI/debian` as it was. The note says that `EFI/debian` "may be" another system's, unless
+its `grub.cfg` names a filesystem that is neither MX's `/boot` nor its `/`.
 
 ### How load knows MX and antiX
 
@@ -415,15 +421,26 @@ puts it there, after Debian's own entries. A first entry that os-prober made
 - **It may be MX.** Something in the dump speaks for MX, but the table's conditions
   aren't met, or an older dump has a name of the user's own. If GRUB then goes over a
   loader in `EFI/debian`, and `EFI/MX` has one too, the plan says so and what to do.
-  The commands are what they were. A real Debian whose user gave it a name of their
-  own gets this WARNING too, if it is beside an MX.
+  The commands are what they were.
 - **No loader in `EFI/MX`, but one in `EFI/debian`.** Load can't tell whose that is.
   It still writes there, as before, and the plan says so.
 - **Debian's menu isn't in the backup, and `EFI/debian/grub.cfg` names it.** MX's
   signed GRUB reads that same file, also when it starts from `EFI/MX`, so it can stop
   with no menu. Before the fix, grub-install rewrote the file, over Debian's. Now the
   plan gives the way out: copy `EFI/MX/grub.cfg` over it on the restored ESP, which is
-  what MX's installer does. This applies if `EFI/MX` has a shim.
+  what MX's installer does. This applies if the directory that GRUB goes to has a shim;
+  it can be `EFI/mine` too. If MX's entry is put first, the note on that says that it
+  isn't enough by itself.
+- **Only Debian's fallback would start, and its menu isn't, or may not be, in the
+  backup.** No boot entry that is made starts anything, and `EFI/BOOT/BOOTX64.EFI` is a
+  copy of Debian's loader. The plan gives the command that makes MX's entry. Not said if
+  the WARNING before this one applies: its way out covers this too.
+- **`--reformat` of the filesystem with `/boot`, and the first boot entry starts a GRUB
+  in `EFI/debian` that may be MX's own.** That GRUB is left as it was, reads only the old
+  filesystem type, and stops. The plan says to put MX's entry first. Not said of a shim:
+  the signed GRUB behind it has the readers for ext4, XFS, Btrfs and others built in.
+
+If the source is surely MX or antiX, there is no "may be VitruvianOS" WARNING.
 
 What the signed GRUB reads was looked up in Debian's `grubx64.efi` of a 2.12 build:
 its built-in path is `/EFI/debian`, and its built-in files have no `grub.cfg`. That
@@ -469,8 +486,21 @@ Of the 11 new tests, 7 fail with the old planning, and one because the old dump 
 `os.distrib_id`. The other 3 say what must not change (a lone MX, a real Debian beside
 MX, `EFI/mine`); each fails when that part of the fix is broken on purpose.
 
+After a review the notes and WARNINGs were corrected (commit after 75a17bcd0) and compared
+again, with the made-up ESPs plus ones where MX's, antiX's or Debian's directory has a
+GRUB and no shim: 334,620 plans. The commands differ in none. The notes differ in 8,192,
+all of MX or antiX beside another system.
+
 ### Known limits
 
+- MX's own GRUB in `EFI/debian` (above) isn't renewed. With `--reformat` the restored
+  system can stop in grub rescue until its entry for `EFI/MX` is put first. The plan has
+  a WARNING.
+- If MX's loader is only on a second ESP, GRUB still goes to `/boot/efi`, over the one in
+  `EFI/debian` there. The plan has a WARNING.
+- A real Debian beside an MX, with a `GRUB_DISTRIBUTOR` of its user's own, always gets the
+  "may be MX" WARNING. Dumping again doesn't clear it: Debian has no `/etc/lsb-release`, so
+  a new dump says no more than an older one. Its commands are right.
 - An antiX or MX that starts from a directory that a plain `grub-install` made
   (`EFI/antix-26.1`) keeps it, as one of the user's own.
 - A leftover boot entry whose loader is on no ESP is still followed on an ESP that

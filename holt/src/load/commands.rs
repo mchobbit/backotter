@@ -14756,6 +14756,11 @@ impl Builder<'_> {
                 }
                 self.notes.extend(self.maybe_vitruvian(&id));
                 self.notes.extend(self.gazelle_warning(&id));
+                self.notes
+                    .extend(self.gazelle_old_grub(&first_owns, written));
+                if first.is_none() {
+                    self.notes.extend(self.gazelle_start(&first_owns, written));
+                }
                 self.notes.extend(first);
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
@@ -16951,8 +16956,12 @@ impl Builder<'_> {
     /// EFI/debian and in EFI/Vitruvian on GRUB's ESP, and with a name of the
     /// user's own as `GRUB_DISTRIBUTOR`: it may be a `VitruvianOS`, whose
     /// GRUB then goes to EFI/ID, a real Debian's.  Not where EFI/ID is
-    /// EFI/Vitruvian already, nor for the name of a system known not to be one.
+    /// EFI/Vitruvian already, nor for the name of a system known not to be
+    /// one, nor for a sure MX Linux or antiX (`gazelle`).
     fn maybe_vitruvian(&self, id: &str) -> Option<String> {
+        if self.gazelle().is_some() {
+            return None;
+        }
         let name = self.literal_distributor()?;
         let first = name.split_whitespace().next()?;
         let grub = format!("/{}", self.boot_names().grub);
@@ -17073,23 +17082,116 @@ impl Builder<'_> {
         if !self.esp_dir_has_loader(name) {
             return (not_gazelles(name, id) && self.esp_dir_has_loader(id)).then(|| format!("WARNING: GRUB is written to EFI/{id}, over the loader that is there, but this system is {called}, whose installer uses EFI/{name}, and the dump lists no loader in that directory on the ESP: whose the one in EFI/{id} is can't be told. If it is another system's, run grub-install --bootloader-id={name} on the source, then dump and back up again before you restore; or copy EFI/{id} back from the backup after the restore"));
         }
-        let own = self.gazelle_efi_dir()?;
-        let shim = dir_has(
-            self.grub_esp_files(),
-            &own,
-            &format!("/{}", self.boot_names().shim),
-        );
-        if !own.eq_ignore_ascii_case(id) || !shim || !self.esp_dir_has_loader("debian") {
+        let why = self.gazelle_menu_lost(id)?;
+        Some(format!(
+            "WARNING: {called}'s signed GRUB in EFI/{id} is Debian's, which reads EFI/debian/grub.cfg on the ESP and no other. That file is left as restored, and {why}: EFI/{id}'s loader too can stop there with nothing to start. If this system doesn't start, copy EFI/{id}/grub.cfg over EFI/debian/grub.cfg on the restored ESP, in the rescue system"
+        ))
+    }
+
+    /// Why MX's or antiX's GRUB in EFI/ID, its own directory or one of its
+    /// user's, finds no menu, beside another system: it is Debian's signed
+    /// one (there is a shim with it), which reads EFI/debian/grub.cfg
+    /// wherever it is started from, and that file, left as restored, is
+    /// known to name a menu that doesn't come back.
+    fn gazelle_menu_lost(&self, id: &str) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        let shim = format!("/{}", self.boot_names().shim);
+        if self.others_vendor_dir(id)
+            || !dir_has(self.grub_esp_files(), id, &shim)
+            || !self.esp_dir_has_loader("debian")
+        {
             return None;
         }
         let esps = self.layout.arr(&["boot", "esps"]);
         let esp = esps.get(self.grub_esp().parse::<usize>().ok()?)?;
-        let (why, _) = self
-            .menu_not_restored("debian", esp)
-            .filter(|(_, known)| *known)?;
-        Some(format!(
-            "WARNING: {called}'s signed GRUB in EFI/{own} is Debian's, which reads EFI/debian/grub.cfg on the ESP and no other. That file is left as restored, and {why}: EFI/{own}'s loader too can stop there with nothing to start. If this system doesn't start, copy EFI/{own}/grub.cfg over EFI/debian/grub.cfg on the restored ESP, in the rescue system"
-        ))
+        let (why, known) = self.menu_not_restored("debian", esp)?;
+        known.then_some(why)
+    }
+
+    /// Whether EFI/debian on GRUB's ESP is positively not this system's: its
+    /// grub.cfg names a filesystem that is neither this one's /boot nor its
+    /// /.  Else it may be, on MX or antiX too: a plain grub-install puts GRUB
+    /// there where `GRUB_DISTRIBUTOR` says Debian.
+    fn debian_dir_is_anothers(&self) -> bool {
+        let on: Vec<&str> = self
+            .layout
+            .arr(&[
+                "boot",
+                "esps",
+                &self.grub_esp(),
+                "contents",
+                "debian_grub_stub",
+                "search_uuids",
+            ])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let leaves = self.leaves();
+        let own: Vec<String> = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter(|e| matches!(s(e, "file").as_deref(), Some("/" | "/boot")))
+            .filter_map(|e| s(e, "resolves_to"))
+            .filter_map(|d| s(&leaves.iter().find(|(n, _)| *n == d)?.1, "uuid"))
+            .collect();
+        !on.is_empty()
+            && !own.is_empty()
+            && !on
+                .iter()
+                .any(|x| own.iter().any(|u| u.eq_ignore_ascii_case(x)))
+    }
+
+    /// For MX and antiX beside another system, with --reformat of the
+    /// filesystem GRUB reads: a WARNING where the first entry in the source's
+    /// boot order that starts anything (`loader_of`, OWNS and WRITTEN as
+    /// there) starts EFI/debian's GRUB, not through a shim, and that GRUB may
+    /// be this system's own (`debian_dir_is_anothers`).  Nothing where this
+    /// system's own entry goes first.
+    fn gazelle_old_grub(&self, owns: &[String], written: bool) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        if self.opts.reformats.is_empty()
+            || !self.reformat_reaches_grub()
+            || self.own_first.is_some()
+            || self.debian_dir_is_anothers()
+        {
+            return None;
+        }
+        let entries = self.layout_entries();
+        let order = self.boot_order();
+        let (file, l) = order
+            .iter()
+            .filter_map(|n| entries.iter().find(|e| s(e, "number").as_ref() == Some(n)))
+            .find_map(|e| Some((s(e, "file")?, self.loader_of(e, owns, written)?)))?;
+        let shim = file.to_ascii_lowercase().ends_with(self.boot_names().shim);
+        let debians = matches!(l, Loader::Other(d, _) if d.eq_ignore_ascii_case("debian"));
+        let own = &owns[0];
+        (debians && !shim).then(|| format!("WARNING: --reformat: the first entry in the boot order that starts anything starts {file}, left as restored. If that is this system's own GRUB (a plain grub-install puts it in EFI/debian where GRUB_DISTRIBUTOR says Debian), it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {}", own_first_fix(own)))
+    }
+
+    /// For MX and antiX beside another system: `may_not_start`'s WARNING,
+    /// where no entry that is made starts anything, and the fallback, which
+    /// the firmware starts then, isn't WRITTEN and is a copy of another
+    /// system's loader whose menu doesn't come back, or may not
+    /// (`menu_not_restored`).  Not where `gazelle_warning` has the way out:
+    /// Debian's signed GRUB, by the fallback too, reads the file it says to
+    /// copy.
+    fn gazelle_start(&self, owns: &[String], written: bool) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        let entries = self.layout_entries();
+        let starts = |n: &String| {
+            let e = entries.iter().find(|e| s(e, "number").as_ref() == Some(n));
+            e.is_some_and(|e| self.loader_of(e, owns, written).is_some())
+        };
+        if written || (!self.opts.no_nvram && self.boot_order().iter().any(starts)) {
+            return None;
+        }
+        let Loader::Other(d, esp) = self.fallback_loader(owns, written)? else {
+            return None;
+        };
+        self.menu_not_restored(&d, esp)?;
+        let said = d.eq_ignore_ascii_case("debian") && self.gazelle_menu_lost(&owns[0]).is_some();
+        (!said).then(|| self.may_not_start(owns))
     }
 
     /// `gazelle_warning`'s, for a source that says it is Debian and that
@@ -17309,9 +17411,14 @@ impl Builder<'_> {
 
     /// What the plan calls EFI/DIR, a directory for which `others_vendor_dir`
     /// holds.  Beside `VitruvianOS` one by no installer's name may be of its
-    /// user's making (EFI/vos), its GRUB V\OS's own.
+    /// user's making (EFI/vos), its GRUB V\OS's own.  Beside MX and antiX
+    /// EFI/debian may be theirs (`debian_dir_is_anothers`).
     fn whose_dir(&self, dir: &str) -> &'static str {
-        if self.is_vitruvian() && !installers_efi_dir(dir) {
+        let vos = self.is_vitruvian() && !installers_efi_dir(dir);
+        let may_be_gazelles = dir.eq_ignore_ascii_case("debian")
+            && self.gazelle().is_some()
+            && !self.debian_dir_is_anothers();
+        if vos || may_be_gazelles {
             "which may be another system's"
         } else {
             "another system's"
@@ -17416,7 +17523,9 @@ impl Builder<'_> {
             }
             note += &format!("to start it from EFI/{own}, make one (efibootmgr --create --loader){}", self.rescue_hint());
         }
-        if let (true, Some(Loader::Other(d, _))) = (reformat_grub, started.and_then(loader)) {
+        // (`gazelle_old_grub`'s WARNING says it otherwise.)
+        let warned = self.gazelle_old_grub(&owns, written).is_some();
+        if let (true, Some(Loader::Other(d, _))) = (reformat_grub && !warned, started.and_then(loader)) {
             note += &format!("; --reformat: EFI/{d}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
         }
 
@@ -17512,7 +17621,7 @@ impl Builder<'_> {
     }
 
     /// What becomes of the fallback loader, which load doesn't write, for the
-    /// notes on `VitruvianOS`, its directories OWNS.
+    /// notes on `VitruvianOS`, MX and antiX, their directories OWNS.
     fn fallback_kept(&self, owns: &[String]) -> String {
         let fb = self.boot_names().fallback;
         let there = self
@@ -17604,10 +17713,7 @@ impl Builder<'_> {
             return None;
         }
         let own = &owns[0];
-        let fix = match self.own_entry(own) {
-            Some((_, _, cmd)) => format!("make an entry for EFI/{own}'s loader, which goes first ({cmd})"),
-            None => own_first_fix(own),
-        } + &self.rescue_hint();
+        let fix = self.own_entry_fix(own);
         let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
         let entries = self.layout_entries();
         let order = self.boot_order();
@@ -17689,12 +17795,28 @@ impl Builder<'_> {
             Some((by, Loader::Unknown)) => return Some(format!("the loader that started the source, {by}, {same}. Whose it is isn't known (this system's old GRUB, or another system's); to start this system from EFI/{own}, {fix}")),
             _ => {}
         }
+        Some(self.may_not_start(owns))
+    }
+
+    /// How to make a boot entry for EFI/OWN's loader after the restore.
+    fn own_entry_fix(&self, own: &str) -> String {
+        let fix = match self.own_entry(own) {
+            Some((_, _, cmd)) => format!("make an entry for EFI/{own}'s loader, which goes first ({cmd})"),
+            None => own_first_fix(own),
+        };
+        fix + &self.rescue_hint()
+    }
+
+    /// The WARNING where no entry that is made starts this system, its
+    /// directories OWNS, nor does the fallback, which load doesn't write.
+    fn may_not_start(&self, owns: &[String]) -> String {
+        let own = &owns[0];
         let none = if self.opts.no_nvram {
             "--no-nvram: no boot entry is made".to_string()
         } else {
             format!("no boot entry that starts EFI/{own}'s loader is made, the source's boot order having none")
         };
-        Some(format!("WARNING: this system may not start by itself on the restored machine: {none}, and {}. After the restore, {fix}", self.fallback_kept(owns)))
+        format!("WARNING: this system may not start by itself on the restored machine: {none}, and {}. After the restore, {}", self.fallback_kept(owns), self.own_entry_fix(own))
     }
 
     /// Where the first boot entry in the source's `BootOrder` that starts
@@ -17749,6 +17871,12 @@ impl Builder<'_> {
             let passed_over = passed_over && !self.is_vitruvian();
             return passed_over.then(|| format!("WARNING: {head}: {}", own_first_fix(own)));
         }
+        // MX's and antiX's own loader stops at the same file.
+        let lost = if self.gazelle_menu_lost(own).is_some() {
+            format!(". That alone doesn't start this system: EFI/{own}'s signed GRUB reads EFI/debian/grub.cfg too, so do what the WARNING on that file says")
+        } else {
+            String::new()
+        };
         let is_own = |e: &&Value| matches!(loader(e), Some(Loader::Own));
         let mine = order.iter().copied().find(is_own).or_else(|| entries.iter().copied().find(is_own));
         let (entry, what, how) = if let Some(e) = mine {
@@ -17756,15 +17884,15 @@ impl Builder<'_> {
             (e.clone(), what, "put it first (efibootmgr --bootorder)".to_string())
         } else {
             let Some((made, path, cmd)) = self.own_entry(own) else {
-                return Some(format!("WARNING: {head}: {}{}", own_first_fix(own), self.rescue_hint()));
+                return Some(format!("WARNING: {head}: {}{}{lost}", own_first_fix(own), self.rescue_hint()));
             };
             let how = format!("make one, which goes first ({cmd}){}", self.rescue_hint());
             (made, format!("a new entry for EFI/{own}'s loader, {path}, labelled {own:?}"), how)
         };
         if self.opts.no_nvram {
-            return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}"));
+            return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}{lost}"));
         }
-        let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are");
+        let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are{lost}");
         self.own_first = Some((entry, format!("{what}, first: {head}")));
         Some(note)
     }

@@ -67,39 +67,48 @@ const RO_COMPAT: &[(u32, &str)] = &[
     (0x10000, "orphan_present"),
 ];
 
-fn names(mask: u32, table: &[(u32, &str)], unknown_prefix: char, out: &mut Vec<String>) {
-    for bit in 0..32 {
-        let b = 1u32 << bit;
-        if mask & b == 0 {
-            continue;
-        }
-        match table.iter().find(|(v, _)| *v == b) {
-            Some((_, n)) => out.push(n.to_string()),
-            None => out.push(format!("FEATURE_{unknown_prefix}{bit}")),
+/// Adds to OUT the names of the bits set in WORD, from bit 0 up.  One that
+/// TABLE doesn't name is `FEATURE_C7`: the letter of its word, and its number.
+fn names(word: u32, table: &[(u32, &str)], letter: char, out: &mut Vec<String>) {
+    // autorewritten
+    for n in 0..32 {
+        let bit = 1 << n;
+        if word & bit != 0 {
+            out.push(match table.iter().find(|(b, _)| *b == bit) {
+                Some((_, name)) => (*name).to_string(),
+                None => format!("FEATURE_{letter}{n}"),
+            });
         }
     }
 }
 
 /// The features in dumpe2fs's order: compat, incompat, `ro_compat`.
 pub fn feature_names(compat: u32, incompat: u32, ro_compat: u32) -> Vec<String> {
-    let mut v = Vec::new();
-    names(compat, COMPAT, 'C', &mut v);
-    names(incompat, INCOMPAT, 'I', &mut v);
-    names(ro_compat, RO_COMPAT, 'R', &mut v);
-    v
+    let mut all = Vec::new();
+    names(compat, COMPAT, 'C', &mut all);
+    names(incompat, INCOMPAT, 'I', &mut all);
+    names(ro_compat, RO_COMPAT, 'R', &mut all);
+    all
 }
 
-/// ext2, ext3 or ext4 the way blkid decides it.
+/// ext2, ext3 or ext4 the way blkid decides it; `jbd` is an external journal.
 fn version(compat: u32, incompat: u32, ro_compat: u32) -> &'static str {
-    const EXT3_INCOMPAT_SUPP: u32 = 0x0002 | 0x0004 | 0x0010; // filetype, recover, meta_bg
-    const EXT3_RO_SUPP: u32 = 0x0001 | 0x0002 | 0x0004; // sparse_super, large_file, btree_dir
-    if incompat & 0x0008 != 0 {
-        return "jbd";
+    // autorewritten
+    const HAS_JOURNAL: u32 = 0x0004;
+    const JOURNAL_DEV: u32 = 0x0008;
+    // What ext3 knows; anything else makes an ext4.
+    const EXT3_INCOMPAT: u32 = 0x0002 | 0x0004 | 0x0010; // filetype, recover, meta_bg
+    const EXT3_RO_COMPAT: u32 = 0x0001 | 0x0002 | 0x0004; // sparse_super, large_file, btree_dir
+
+    if incompat & JOURNAL_DEV != 0 {
+        "jbd"
+    } else if incompat & !EXT3_INCOMPAT != 0 || ro_compat & !EXT3_RO_COMPAT != 0 {
+        "ext4"
+    } else if compat & HAS_JOURNAL != 0 {
+        "ext3"
+    } else {
+        "ext2"
     }
-    if incompat & !EXT3_INCOMPAT_SUPP != 0 || ro_compat & !EXT3_RO_SUPP != 0 {
-        return "ext4";
-    }
-    if compat & 0x0004 != 0 { "ext3" } else { "ext2" }
 }
 
 /// The most blocks an `orphan_file` may have for every kernel that checks

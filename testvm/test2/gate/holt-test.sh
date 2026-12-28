@@ -156,6 +156,61 @@ chmod 700 "$out/private"
 rm -f "$out/steps.tsv" "$out/info.txt" "$out/audit-ledger.md"
 cp "$holt/../docs/audit-ledger.md" "$out/" 2>/dev/null     # (none: the judge says so)
 mkdir -p "$ram/target" "$ram/tmp" "$ram/plans" || die "can't make $ram"
+# What a RAM directory holds, in KiB, as du -sk counts it: allocated blocks, which is
+# what tmpfs spends (sparse images count only their data), each inode once.  Not du:
+# it reads the directories, a read sets a directory's atime on a relatime mount, and
+# a test that had just set one then found "now" in it.  O_NOATIME leaves it as it is.
+# TOP alone: print it.  TOP PEAK: put the highest so far into PEAK, every 0.2 s, for
+# as long as this script lives.  What goes away or can't be opened isn't counted.
+walk='
+import os, sys, time
+FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NOATIME", 0)   # (macOS has none: the unit tests)
+
+def kib(top):
+    blocks, seen, todo = os.lstat(top).st_blocks, set(), [top]
+    while todo:
+        path = todo.pop()
+        try:
+            fd = os.open(path, FLAGS)
+        except OSError:
+            continue
+        try:
+            with os.scandir(fd) as entries:
+                for e in entries:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append(path + "/" + e.name)
+                    elif st.st_nlink > 1:
+                        if st.st_ino in seen:
+                            continue
+                        seen.add(st.st_ino)
+                    blocks += st.st_blocks
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return blocks // 2
+
+if len(sys.argv) == 2:
+    print(kib(sys.argv[1]))
+    sys.exit()
+top, out = sys.argv[1:]
+peak, parent = 0, os.getppid()
+while os.getppid() == parent:
+    k = kib(top)
+    if k > peak:
+        try:
+            with open(out + ".new", "w") as f:
+                print(k, file=f)
+            os.replace(out + ".new", out)
+            peak = k
+        except OSError:
+            pass
+    time.sleep(0.2)
+'
 sampler=""
 cleanup() {
     trap '' INT TERM HUP     # the stop's second signal must not cut this short
@@ -163,7 +218,7 @@ cleanup() {
     [[ -z $sampler ]] || kill "$sampler" 2>/dev/null
     wait 2>/dev/null
     # One sample more at the end: a run shorter than the interval has had only its first.
-    k=$(du -sk "$ram" 2>/dev/null | cut -f1) p=$(cat "$ram/.peak" 2>/dev/null)
+    k=$(python3 -ISc "$walk" "$ram" 2>/dev/null) p=$(cat "$ram/.peak" 2>/dev/null)
     [[ ${k:-0} -gt ${p:-0} ]] && p=$k
     echo "ram_peak_kib=${p:-0}" >>"$out/info.txt"
     rm -rf "$ram"
@@ -172,13 +227,7 @@ trap cleanup EXIT
 trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
 # The RAM directory's peak, every 0.2 s: the tests' temporary trees come and
 # go within seconds, and a 10 s sampler read 3.3 and 8.7 GiB of a 19 GiB peak.
-# du -sk counts allocated blocks, which is what tmpfs spends (sparse images
-# count only their data).
-( peak=0; while :; do
-      k=$(du -sk "$ram" 2>/dev/null | cut -f1)
-      [[ ${k:-0} -gt $peak ]] && { peak=$k; echo "$peak" >"$ram/.peak.new" && mv -f "$ram/.peak.new" "$ram/.peak"; }
-      sleep 0.2
-  done ) &
+python3 -ISc "$walk" "$ram" "$ram/.peak" 2>/dev/null &
 sampler=$!
 
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0

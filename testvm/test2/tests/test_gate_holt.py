@@ -560,7 +560,7 @@ case "$*" in
     *golden_plans*) cp "$FAKE_FX/../p3/holt/diff-clean.json" "$BKO_HOLT_PLANS_OUT/diff.json"; cat "$FAKE_FX/../p3/holt/golden-pass.log" ;;
     *redact_dumps*) cat "$FAKE_FX/../p3/holt/redact-corpus-pass.log" ;;
     *--exact*) cat "$FAKE_FX/pinned.log"; exit 101 ;;
-    test*) cat "$FAKE_FX/cargo-test.log" ;;
+    test*) eval "${FAKE_TEST:-}"; cat "$FAKE_FX/cargo-test.log" ;;
 esac
 exit 0
 """
@@ -613,6 +613,30 @@ class Script(unittest.TestCase):
                          ["test --locked --offline --no-fail-fast -- --skip golden_ SPEC=1 ROOT=unset DUMPS="])
         self.assertEqual({c.split(" SPEC=")[1] for c in calls if "--test" in c or "--exact" in c or c.startswith("check")},
                          {"unset ROOT=unset DUMPS=", "unset ROOT=unset DUMPS=set"})
+
+    @unittest.skipUnless(hasattr(os, "O_NOATIME"), "Linux alone can read a directory and leave its atime")
+    def test_the_sampler_leaves_a_directorys_atime(self):
+        """scenarios::openkylin's had become "now" (2026-12-28): the sampler's du had read the directory
+        that the test had just set."""
+        kept = os.path.join(self.d, "atimes")
+        set_, see = 'touch -a -d @1000000000 "$TMPDIR/d"', f'stat -c %X "$TMPDIR/d" >>"{kept}"'
+        self.run_it(FAKE_TEST=f'mkdir "$TMPDIR/d"; {set_}; sleep 1; {see}; ls "$TMPDIR/d"; {see}')
+        sampled, listed = tg.read_file(kept).split()
+        if listed == "1000000000":
+            self.skipTest("a read sets no atime on this file system")
+        self.assertEqual(sampled, "1000000000")
+
+    def test_the_peak_is_what_du_counts(self):
+        """Allocated blocks, an inode once, in directories below too; a tree that went away before the end counts."""
+        du = os.path.join(self.d, "du")
+        _, info, _ = self.run_it(FAKE_TEST=f"""
+            mkdir -p "$TMPDIR/a/b"; cd "$TMPDIR/a"
+            head -c 3000000 /dev/zero | tr '\\0' x >b/full; ln b/full link; ln -s b sym
+            dd if=/dev/zero of=b/sparse bs=1 count=1 seek=900000000 2>/dev/null
+            du -sk "$TMPDIR/.." | cut -f1 >"{du}"; sleep 1; rm -r "$TMPDIR/a" """)
+        want = int(tg.read_file(du))
+        self.assertGreater(want, 2900)
+        self.assertAlmostEqual(int(info["ram_peak_kib"]), want, delta=100)      # (.peak itself, plans/)
 
     def test_no_spec(self):
         o, info, calls = self.run_it("--no-spec", "its codes have uncommitted edits")

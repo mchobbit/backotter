@@ -1138,5 +1138,13 @@ Linux does takes a `bectl` rule in the dump, `source open` mounting each, a
 second rustic-bko run merged into the snapshot, and load's side for FreeBSD.
 That changes restore output, so the user sees a comparison first.
 
+All cases were run once more on the code after step 5's review (`2954e64b8`,
+the same day), and `pull`, `gone` and one `full` again after its last change
+(`73acedb34`).  The stick was told to write out its own memory exactly once in
+each run, by QEMU's count, and that was this program's order: without it
+FreeBSD sent none.  The run that was killed had stored 2.8 GiB; after the next
+one the store held 4.1 GiB, so all of it was used.
+
 Not checked: a real stick and a real PC; a disk of more than 16 GiB; a
-source with GELI (step 8).
+source with GELI (step 8); a stick that can't be told to write out its memory;
+a password that isn't UTF-8 at a real console (unit tests only).

@@ -466,351 +466,676 @@ fn asked(args: &[String], json: bool) -> Result<(Ask, String), (E, String)> {
 mod tests {
     use super::*;
     use crate::json::Obj;
-    use crate::testutil::TempDir;
+    use crate::load::layout::Layout;
+    use crate::testutil::{TempDir, executable, golden_json};
+    use std::fs::{Permissions, read_to_string, set_permissions, write};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     const ID: &str = "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90";
+    const OTHER: &str = "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5";
+    /// How the refusals name the file in `Rig::ask`'s snapshot.
+    const FILE: &str = "snapshot 1a2b3c4d's /.bko-holt/system.json";
+
+    /// A private directory with an archiver in it, which writes the
+    /// directory's `system.json` for any dump, or without one says what is
+    /// in `said` and fails.  It keeps its arguments in `argv` (after
+    /// `profile:empty` when its first are an empty profile's) and its
+    /// variables for an sftp repository in `env`.
+    struct Rig(TempDir);
+
+    impl Rig {
+        fn new() -> Self {
+            // autorewritten
+            let dir = TempDir::new("snaplayout");
+            set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+            let rig = Self(dir);
+            let script = "#!/bin/sh
+cd 'DIR' || exit 9
+printf '%s %s\\n' \"$OPENDAL_ENDPOINT\" \"$OPENDAL_KEY\" > env
+[ \"$1\" = -P ] && [ -f \"$2\" ] && [ ! -s \"$2\" ] && echo profile:empty >> argv
+printf '%s\\n' \"$@\" >> argv
+[ -f system.json ] && exec cat system.json
+cat said >&2
+exit 1
+";
+            let dir = rig.0.path().display().to_string();
+            write(rig.p("rustic-bko"), script.replace("DIR", &dir)).unwrap();
+            executable(rig.p("rustic-bko"));
+            rig
+        }
+
+        /// The archiver has SYSTEM to write.
+        fn holding(system: impl AsRef<[u8]>) -> Self {
+            let rig = Self::new();
+            write(rig.p("system.json"), system).unwrap();
+            rig
+        }
+
+        /// The archiver fails with WORDS on standard error.
+        fn saying(words: &str) -> Self {
+            let rig = Self::new();
+            write(rig.p("said"), words).unwrap();
+            rig
+        }
+
+        fn p(&self, name: &str) -> PathBuf {
+            self.0.path().join(name)
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.p(name).display().to_string()
+        }
+
+        fn read(&self, name: &str) -> String {
+            read_to_string(self.p(name)).unwrap()
+        }
+
+        fn ask(&self) -> Ask {
+            // autorewritten
+            Ask {
+                fetch: Fetch {
+                    repo: "sftp://nas/bko".into(),
+                    repo_file: None,
+                    password_file: Some("/k/pw".into()),
+                    ssh_key: Some("/k/ssh-key".into()),
+                    snapshot: "1a2b3c4d".into(),
+                    archiver: self.path("rustic-bko"),
+                    stdin_null: true,
+                    archiver_threads: None,
+                },
+                install_id: Some(ID.to_string()),
+            }
+        }
+
+        /// `copy`'s refusal of ASK, which leaves no OUT.
+        fn refusal(&self, ask: &Ask) -> (E, String) {
+            let refusal = copy(ask, &self.p("layout.json")).unwrap_err();
+            assert!(!self.p("layout.json").exists(), "{refusal:?}");
+            refusal
+        }
+    }
+
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap()
+    }
+
+    fn dump() -> Value {
+        json(include_str!("../tests/corpus/debian13-stack/src.json"))
+    }
+
+    /// `dump` with its storage's KEY as the JSON text V.
+    fn dump_with(key: &str, v: &str) -> Value {
+        let mut d = dump();
+        d.at_mut(&["storage"]).unwrap().put(key, json(v));
+        d
+    }
+
+    fn machine(id: &str) -> Value {
+        Obj::new()
+            .set("install_id", id)
+            .set("hostname", "lovelace")
+            .build()
+    }
+
+    /// ID's system.json, with LAYOUT.
+    fn system(layout: Value) -> Value {
+        Obj::new()
+            .set("format", "backotter-system")
+            .set("schema", 1u64)
+            .set("sequence", 7u64)
+            .set("written", "2026-11-20T21:14:03Z")
+            .set("machine", machine(ID))
+            .set("layout", layout)
+            .build()
+    }
 
     /// rustic-bko's and restic-bko's own lines for a dump of a path the
     /// snapshot doesn't hold, as recorded 2026-11-26 on cinqcent.
     #[test]
     fn the_archivers_words_for_a_missing_file() {
-        let p = SYSTEM_PATH;
-        assert!(says_missing("Node `.bko-holt` not found in tree.", p));
-        assert!(says_missing("Node `system.json` not found in tree.", p));
-        assert!(says_missing(
-            "Fatal: cannot dump file: path \"/.bko-holt\" not found in snapshot",
-            p
-        ));
-        assert!(says_missing(
-            "Fatal: cannot dump file: path \"/.bko-holt/system.json\" not found in snapshot",
-            p
-        ));
-        // A SUBPATH that isn't there, a wrong password, no such snapshot,
-        // no repository: not "no system.json".
+        // autorewritten
         let sub = "/mnt/src/.bko-holt/system.json";
-        assert!(says_missing("Node `.bko-holt` not found in tree.", sub));
-        assert!(!says_missing("Node `mnt` not found in tree.", sub));
-        assert!(!says_missing("Node `etc` not found in tree.", p));
-        for other in [
-            "The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.",
-            "No suitable id found for `deadbeef`.",
-            "No repository config file found for `local:/x`. Please check the repository.",
-            "Fatal: wrong password or no key found",
-            "Fatal: cannot dump file: path \"/etc\" not found in snapshot",
-            "",
-        ] {
-            assert!(!says_missing(other, p), "{other}");
-        }
-    }
-
-    fn system(id: &str, layout: Option<Value>) -> Value {
-        let mut o = Obj::new()
-            .set("format", "backotter-system")
-            .set("schema", 1u64)
-            .set("sequence", 7u64)
-            .set("written", "2026-11-20T21:14:03Z")
-            .set(
-                "machine",
-                Obj::new()
-                    .set("install_id", id)
-                    .set("hostname", "lovelace")
-                    .build(),
-            )
-            .build();
-        if let Some(l) = layout {
-            o.put("layout", l);
-        }
-        o
-    }
-
-    fn dump() -> Value {
-        crate::json::parse(include_str!("../tests/corpus/debian13-stack/src.json")).unwrap()
-    }
-
-    /// A private directory, and an archiver that writes its `system.json`
-    /// for the dump of `SYSTEM_PATH`, or says what rustic-bko says.
-    fn rig(body: Option<&[u8]>) -> (TempDir, Ask) {
-        let d = TempDir::new("snaplayout");
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let file = d.path().join("system.json");
-        if let Some(b) = body {
-            std::fs::write(&file, b).unwrap();
-        }
-        let arch = d.path().join("rustic-bko");
-        std::fs::write(
-            &arch,
-            format!(
-                "#!/bin/sh\nprintf '%s %s\\n' \"$OPENDAL_ENDPOINT\" \"$OPENDAL_KEY\" > '{env}'\nif [ \"$1\" = -P ]; then if [ -f \"$2\" ] && [ ! -s \"$2\" ]; then echo profile:empty; else echo profile:bad; fi >> '{log}'; fi\nprintf '%s\\n' \"$@\" >> '{log}'\n[ -f '{f}' ] || {{ printf 'error: internal operations.\\n\\nMessage:\\nNode `.bko-holt` not found in tree.\\n\\nWe believe this is a bug\\n' >&2; exit 1; }}\ncat '{f}'\n",
-                log = d.path().join("argv").display(),
-                env = d.path().join("env").display(),
-                f = file.display()
+        let restic =
+            "Fatal: cannot dump file: path \"/.bko-holt/system.json\" not found in snapshot";
+        for (said, path) in [
+            ("Node `.bko-holt` not found in tree.", SYSTEM_PATH),
+            ("Node `system.json` not found in tree.", SYSTEM_PATH),
+            (" Node `system.json` not found in tree.\n", SYSTEM_PATH),
+            ("Node `.bko-holt` not found in tree.", sub),
+            (restic, SYSTEM_PATH),
+            (
+                "Fatal: cannot dump file: path \"/.bko-holt\" not found in snapshot",
+                SYSTEM_PATH,
             ),
-        )
-        .unwrap();
-        crate::testutil::executable(&arch);
-        let ask = Ask {
-            fetch: Fetch {
-                repo: "sftp://nas/bko".into(),
-                repo_file: None,
-                password_file: Some("/k/pw".into()),
-                ssh_key: Some("/k/ssh-key".into()),
-                snapshot: "1a2b3c4d".into(),
-                archiver: arch.display().to_string(),
-                stdin_null: true,
-                archiver_threads: None,
-            },
-            install_id: Some(ID.to_string()),
+            ("path \"/mnt/src/.bko-holt\" not found in snapshot", sub),
+            // The last path named is the one not found.
+            (
+                "path \"/r\": path \"/.bko-holt\" not found in snapshot",
+                SYSTEM_PATH,
+            ),
+            ("path \"/\" not found in snapshot", "/x"),
+        ] {
+            assert!(says_missing(said, path), "{said:?} for {path}");
+        }
+        for (said, path) in [
+            // A SUBPATH that isn't there, or another file.
+            ("Node `mnt` not found in tree.", sub),
+            ("Node `src` not found in tree.", sub),
+            (restic, sub),
+            ("Node `etc` not found in tree.", SYSTEM_PATH),
+            (
+                "Fatal: cannot dump file: path \"/etc\" not found in snapshot",
+                SYSTEM_PATH,
+            ),
+            (
+                "path \"/.bko-holt\": path \"/etc\" not found in snapshot",
+                SYSTEM_PATH,
+            ),
+            // restic-bko 0.20.0+backotter.1's line for a SUBPATH not there
+            // (seen 2026-11-26).
+            ("Fatal: cannot dump file: path sub: not found", SYSTEM_PATH),
+            // A wrong password, no such snapshot, no repository.
+            (
+                "The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.",
+                SYSTEM_PATH,
+            ),
+            ("No suitable id found for `deadbeef`.", SYSTEM_PATH),
+            (
+                "No repository config file found for `local:/x`. Please check the repository.",
+                SYSTEM_PATH,
+            ),
+            ("Fatal: wrong password or no key found", SYSTEM_PATH),
+            ("", SYSTEM_PATH),
+            // More after the archiver's words, or not all of them.
+            (
+                "Node `system.json` not found in tree. (the server hung up)",
+                SYSTEM_PATH,
+            ),
+            ("Node `system.json` not found", SYSTEM_PATH),
+            ("system.json", SYSTEM_PATH),
+            // A path of one part has no directory that could be missing.
+            ("path \"\" not found in snapshot", "x"),
+        ] {
+            assert!(!says_missing(said, path), "{said:?} for {path}");
+        }
+    }
+
+    #[test]
+    fn the_path_dumped_is_the_archivers() {
+        // autorewritten
+        let rig = Rig::new();
+        let dumped = |snapshot: &str, archiver: &str| {
+            let f = Fetch {
+                snapshot: snapshot.into(),
+                archiver: archiver.into(),
+                ..rig.ask().fetch
+            };
+            dumped_path(&f.argv_path(SYSTEM_PATH)).to_string()
         };
-        (d, ask)
+        assert_eq!(dumped("1a2b3c4d", "rustic-bko"), SYSTEM_PATH);
+        // So a SUBPATH with a space or a colon is still told apart.
+        assert_eq!(
+            dumped("1a2b3c4d:/mnt/my src:2", "rustic-bko"),
+            "/mnt/my src:2/.bko-holt/system.json"
+        );
+        assert_eq!(dumped("1a2b3c4d:/mnt/my src:2", "restic-bko"), SYSTEM_PATH);
+        assert_eq!(dumped("latest", "/usr/bin/restic-bko"), SYSTEM_PATH);
+
+        for (argv, want) in [
+            // A password file and a snapshot named dump.
+            (&["a", "--password-file", "dump", "dump", "s:/p"][..], "/p"),
+            (&["a", "dump", "dump", "/p"], "/p"),
+            (&["a", "dump", "/p"], "/p"),
+            (&["a", "dump", "s", "/p:q"], "/p:q"),
+            // No dump this knows.
+            (&["a", "dump"], SYSTEM_PATH),
+            (&["a", "dump", "s", "/p", "/q"], SYSTEM_PATH),
+            (&["a", "s:/p"], SYSTEM_PATH),
+            (&["s:/p"], SYSTEM_PATH),
+            (&[], SYSTEM_PATH),
+        ] {
+            let argv: Vec<String> = argv.iter().map(ToString::to_string).collect();
+            assert_eq!(dumped_path(&argv), want, "{argv:?}");
+        }
     }
 
     #[test]
     fn the_snapshots_own_layout_is_written() {
-        let body = system(ID, Some(dump())).pretty();
-        let (d, ask) = rig(Some(body.as_bytes()));
-        let out = d.path().join("layout.json");
-        let v = copy(&ask, &out).unwrap();
-        let text = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(crate::json::parse(&text).unwrap(), dump());
+        // autorewritten
+        let body = system(dump()).pretty();
+        let rig = Rig::holding(&body);
+        let out = rig.p("layout.json");
+        let doc = copy(&rig.ask(), &out).unwrap();
+        let text = rig.read("layout.json");
         assert_eq!(text, dump().pretty());
         assert_eq!(
             std::fs::metadata(&out).unwrap().permissions().mode() & 0o7777,
             0o600
         );
-        assert_eq!(v.get_str("from"), Some("1a2b3c4d:/.bko-holt/system.json"));
-        assert_eq!(v.get_str("install_id"), Some(ID));
-        assert_eq!(v.get_u64("sequence"), Some(7));
-        assert_eq!(v.get_u64("bytes"), Some(text.len() as u64));
-        assert_eq!(v.get_u64("luks_headers"), Some(0));
-        assert_eq!(
-            v.get_str("system_sha256"),
-            Some(crate::bytes::sha256_hex(body.as_bytes()).as_str())
-        );
-        let keys: Vec<&str> = v
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "format",
-                "schema",
-                "version",
-                "generated",
-                "dry_run",
-                "snapshot",
-                "from",
-                "install_id",
-                "sequence",
-                "written",
-                "out",
-                "bytes",
-                "sha256",
-                "system_sha256",
-                "luks_headers"
-            ]
-        );
-        let argv = std::fs::read_to_string(d.path().join("argv")).unwrap();
-        assert!(
-            argv.ends_with("--no-progress\ndump\n1a2b3c4d:/.bko-holt/system.json\n"),
-            "{argv}"
-        );
-        // The sftp repository as rustic-bko reads one (crate::sftp): its
-        // address and the key in the variables.
-        assert!(argv.contains("\n--repository\nopendal:sftp\n"), "{argv}");
-        assert_eq!(
-            std::fs::read_to_string(d.path().join("env")).unwrap(),
-            "ssh://nas:22 /k/ssh-key\n"
-        );
+        assert_eq!(doc.get_str("out"), out.to_str());
+        assert_eq!(doc.get_u64("bytes"), Some(text.len() as u64));
+        for (field, of) in [("sha256", &text), ("system_sha256", &body)] {
+            let sum = crate::bytes::sha256_hex(of.as_bytes());
+            assert_eq!(doc.get_str(field), Some(sum.as_str()), "{field}");
+        }
+        // Every field and their order.
+        let mut golden = doc;
+        golden.put("out", "OUT");
+        golden_json("snapshot-layout-json", "ok", &golden);
+
         // rustic-bko read its empty profile (load/archprofile.rs), never
         // the machine's: a file of its own here, gone after the run.
-        assert!(argv.starts_with("profile:empty\n-P\n"), "{argv}");
-        let profile = argv.lines().nth(2).unwrap();
+        let argv = rig.read("argv");
+        let argv: Vec<&str> = argv.lines().collect();
+        assert_eq!(argv[..2], ["profile:empty", "-P"], "{argv:?}");
+        assert!(argv[2].ends_with(crate::load::archprofile::NAME));
+        assert!(!Path::new(argv[2]).exists(), "{argv:?}");
+        // The sftp repository as rustic-bko reads one (crate::sftp): its
+        // address and the key in the variables.
+        assert_eq!(
+            argv[3..],
+            [
+                "--repository",
+                "opendal:sftp",
+                "--password-file",
+                "/k/pw",
+                "--no-progress",
+                "dump",
+                "1a2b3c4d:/.bko-holt/system.json"
+            ]
+        );
+        assert_eq!(rig.read("env"), "ssh://nas:22 /k/ssh-key\n");
+    }
+
+    /// load's reading of a dump changes it (a read-only subvolume's
+    /// property becomes its `readonly`): OUT is the dump all the same.
+    #[test]
+    fn the_layout_is_written_as_the_snapshot_has_it() {
+        let ro = dump_with(
+            "btrfs",
+            r#"[{"subvolumes": [{"path": "s", "properties": {"ro": "true"}}]}]"#,
+        );
+        assert!(Layout::from_json(ro.clone()).unwrap().v != ro);
+        let rig = Rig::holding(system(ro.clone()).compact());
+        copy(&rig.ask(), &rig.p("layout.json")).unwrap();
+        assert_eq!(rig.read("layout.json"), ro.pretty());
+    }
+
+    #[test]
+    fn the_document_tells_what_the_system_json_holds() {
+        // autorewritten
+        let sum = "5".repeat(64);
+        let headers = format!(
+            r#"[{{"device": "vda5", "file": "a.img", "sha256": "{sum}"}},
+                {{"device": "vda6", "file": "b.img", "sha256": "{sum}"}}]"#
+        );
+        let mut sys = system(dump_with("luks_headers", &headers));
+        sys.put("machine", machine(&ID.to_uppercase()));
+        let rig = Rig::new();
+        let doc_of = |sys: &Value| {
+            write(rig.p("system.json"), sys.pretty()).unwrap();
+            let _ = std::fs::remove_file(rig.p("layout.json"));
+            copy(&rig.ask(), &rig.p("layout.json")).unwrap()
+        };
+        let doc = doc_of(&sys);
+        assert_eq!(doc.get_u64("luks_headers"), Some(2));
+        assert_eq!(doc.get_str("install_id"), Some(ID));
+
+        // A time too long to be one, or no string, isn't passed on; nor is
+        // a sequence that isn't a number.  Neither refuses the layout.
+        let longest = "é".repeat(crate::stick::FIELD_MAX / 2);
+        let too_long = format!("{longest}x");
+        for (key, given, told) in [
+            ("written", longest.as_str().into(), longest.as_str().into()),
+            ("written", too_long.into(), Value::Null),
+            ("written", 5u64.into(), Value::Null),
+            ("written", Value::Null, Value::Null),
+            ("sequence", "7".into(), Value::Null),
+            ("sequence", Value::Null, Value::Null),
+        ] {
+            sys.put(key, given);
+            assert_eq!(doc_of(&sys).get(key), Some(&told), "{key}");
+        }
+    }
+
+    /// restic-bko is given the snapshot and the path apart.
+    #[test]
+    fn restic_bko_reads_it_too() {
+        // autorewritten
+        let rig = Rig::holding(system(dump()).pretty());
+        std::fs::rename(rig.p("rustic-bko"), rig.p("restic-bko")).unwrap();
+        let mut ask = rig.ask();
+        ask.fetch.archiver = rig.path("restic-bko");
+        let doc = copy(&ask, &rig.p("layout.json")).unwrap();
+        assert_eq!(doc.get_str("from"), Some("1a2b3c4d /.bko-holt/system.json"));
+        let argv = rig.read("argv");
         assert!(
-            profile.ends_with(crate::load::archprofile::NAME) && !Path::new(profile).exists(),
+            argv.ends_with("\ndump\n1a2b3c4d\n/.bko-holt/system.json\n"),
             "{argv}"
         );
-        let mut g = v.clone();
-        g.put("out", "OUT");
-        crate::testutil::golden_json("snapshot-layout-json", "ok", &g);
-        // The ID in capitals is the same machine; none asked takes any.
-        let mut upper = ask;
-        upper.install_id = Some(ID.to_uppercase());
-        assert!(copy(&upper, &d.path().join("2.json")).is_ok());
-        upper.install_id = None;
-        assert!(copy(&upper, &d.path().join("3.json")).is_ok());
-        // OUT there now: left as it is.
-        let (code, why) = copy(&upper, &out).unwrap_err();
-        assert_eq!(code, E::CopyFailed);
-        assert!(why.contains("left as it is"), "{why}");
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
-    }
-
-    #[test]
-    fn a_snapshot_without_one_is_told_apart() {
-        let (d, ask) = rig(None);
-        let out = d.path().join("layout.json");
-        let (code, why) = copy(&ask, &out).unwrap_err();
-        assert_eq!(code, E::NoSystemJson, "{why}");
-        assert!(
-            why.contains("snapshot 1a2b3c4d holds no /.bko-holt/system.json"),
-            "{why}"
-        );
-        assert!(!out.exists());
-        let v = crate::json::parse(&jsonout::error_doc(
-            1,
-            code,
-            &format!("bko-holt snapshot-layout: {why}"),
-        ))
-        .unwrap();
-        crate::testutil::golden_json("snapshot-layout-json", "no-system-json", &v);
-        // Any other failure of the archiver: never taken for it.
-        let arch = d.path().join("other");
-        std::fs::write(&arch, "#!/bin/sh\nprintf 'Message:\\nThe password that has been entered, seems to be incorrect.\\n' >&2\nexit 1\n").unwrap();
-        crate::testutil::executable(&arch);
-        let mut ask = ask;
-        ask.fetch.archiver = arch.display().to_string();
-        let (code, why) = copy(&ask, &out).unwrap_err();
-        assert_eq!(code, E::SystemFetchFailed, "{why}");
-        assert!(
-            why.ends_with("exited 1: The password that has been entered, seems to be incorrect."),
-            "{why}"
-        );
-        ask.fetch.archiver = d.path().join("nope").display().to_string();
-        assert_eq!(copy(&ask, &out).unwrap_err().0, E::SystemFetchFailed);
-        assert!(!out.exists());
-    }
-
-    #[test]
-    fn what_it_holds_is_checked_as_the_sticks() {
-        let other = "1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5";
-        let mut schema2 = system(ID, Some(dump()));
-        schema2.put("schema", 2u64);
-        let mut not_ours = system(ID, Some(dump()));
-        not_ours.put("format", "something-else");
-        let mut bad_layout = dump();
-        bad_layout.put("format", "not-bko-holt");
-        let mut heads = dump();
-        heads.at_mut(&["storage"]).unwrap().put(
-            "luks_headers",
-            crate::json::parse(r#"[{"device": "vda5", "file": "../x.img"}]"#).unwrap(),
-        );
-        let cases: Vec<(String, E, &str)> = vec![
-            ("not json".into(), E::SystemRefused, "isn't JSON"),
-            (
-                not_ours.pretty(),
-                E::SystemRefused,
-                "isn't a backotter-system document",
-            ),
-            (
-                schema2.pretty(),
-                E::SystemRefused,
-                "of schema 2; this bko-holt reads schema 1",
-            ),
-            (
-                system(other, Some(dump())).pretty(),
-                E::SystemRefused,
-                "is machine 1c2d3e4f-5a6b-4c7d-8e9f-a0b1c2d3e4f5's, not 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90's",
-            ),
-            (
-                system("../../etc", Some(dump())).pretty(),
-                E::SystemRefused,
-                "isn't a UUID",
-            ),
-            (system(ID, None).pretty(), E::NoLayout, "has no \"layout\""),
-            (
-                system(ID, Some(Value::from("x"))).pretty(),
-                E::NoLayout,
-                "isn't a bko-holt dump document",
-            ),
-            (
-                system(ID, Some(bad_layout)).pretty(),
-                E::LayoutRefused,
-                "isn't a layout bko-holt load takes",
-            ),
-            (
-                system(ID, Some(heads)).pretty(),
-                E::LayoutRefused,
-                "kept LUKS2 headers bko-holt can't fetch",
-            ),
-        ];
-        for (i, (body, code, words)) in cases.into_iter().enumerate() {
-            let (d, ask) = rig(Some(body.as_bytes()));
-            let out = d.path().join("layout.json");
-            let (c, why) = copy(&ask, &out).unwrap_err();
-            assert_eq!(c, code, "{i}: {why}");
-            assert!(why.contains(words), "{i}: {why}");
-            assert!(!out.exists(), "{i}");
-        }
-        // A machine's system.json without the machine named: still its own.
-        let mut no_id = system(ID, Some(dump()));
-        no_id.put("machine", Obj::new().build());
-        let (d, ask) = rig(Some(no_id.pretty().as_bytes()));
-        let (c, why) = copy(&ask, &d.path().join("l.json")).unwrap_err();
-        assert_eq!(
-            (c, why.contains("names no install ID")),
-            (E::SystemRefused, true),
-            "{why}"
-        );
-    }
-
-    #[test]
-    fn the_path_dumped_is_the_archivers() {
-        let f = |snapshot: &str, archiver: &str| Fetch {
-            repo: "/r".into(),
-            repo_file: None,
-            password_file: Some("/k/pw".into()),
-            ssh_key: None,
-            snapshot: snapshot.into(),
-            archiver: archiver.into(),
-            stdin_null: true,
-            archiver_threads: None,
-        };
-        let p = |snapshot: &str, archiver: &str| {
-            dumped_path(&f(snapshot, archiver).argv_path(SYSTEM_PATH)).to_string()
-        };
-        assert_eq!(p("1a2b3c4d", "rustic-bko"), SYSTEM_PATH);
-        assert_eq!(
-            p("1a2b3c4d:/mnt/my src:2", "rustic-bko"),
-            "/mnt/my src:2/.bko-holt/system.json"
-        );
-        assert_eq!(p("1a2b3c4d:/mnt/my src:2", "restic-bko"), SYSTEM_PATH);
-        assert_eq!(p("latest", "/usr/bin/restic-bko"), SYSTEM_PATH);
-        // So a SUBPATH with a space is still told apart.
-        assert!(says_missing(
-            "Node `.bko-holt` not found in tree.",
-            &p("1a2b3c4d:/mnt/my src", "rustic-bko")
-        ));
-        // restic-bko 0.20.0+backotter.1's line for a SUBPATH not there
-        // (seen 2026-11-26): not the file missing.
-        assert!(!says_missing(
-            "Fatal: cannot dump file: path sub: not found",
-            SYSTEM_PATH
-        ));
-    }
-
-    #[test]
-    fn unread_words_say_so() {
-        let (d, mut ask) = rig(None);
-        ask.fetch.password_file = None;
-        ask.fetch.stdin_null = false;
-        let (code, why) = copy(&ask, &d.path().join("layout.json")).unwrap_err();
-        assert_eq!(code, E::SystemFetchFailed, "{why}");
-        assert!(why.contains("its own words are above"), "{why}");
     }
 
     #[test]
     fn a_subpath_snapshot_reads_under_it() {
-        let body = system(ID, Some(dump())).pretty();
-        let (d, mut ask) = rig(Some(body.as_bytes()));
+        // autorewritten
+        let mut ask = Rig::new().ask();
         ask.fetch.snapshot = "1a2b3c4d:/mnt/src".into();
-        let v = copy(&ask, &d.path().join("layout.json")).unwrap();
+        let from = "1a2b3c4d:/mnt/src/.bko-holt/system.json";
+
+        let rig = Rig::holding(system(dump()).pretty());
+        ask.fetch.archiver = rig.path("rustic-bko");
+        let doc = copy(&ask, &rig.p("layout.json")).unwrap();
+        assert_eq!(doc.get_str("from"), Some(from));
+        assert_eq!(doc.get_str("snapshot"), Some("1a2b3c4d:/mnt/src"));
+
+        // The path looked for in the archiver's words is the one it was
+        // given; a SUBPATH that isn't there is no old backup.
+        for (words, code) in [
+            (
+                "path \"/mnt/src/.bko-holt\" not found in snapshot",
+                E::NoSystemJson,
+            ),
+            ("Node `mnt` not found in tree.", E::SystemFetchFailed),
+        ] {
+            let rig = Rig::saying(words);
+            ask.fetch.archiver = rig.path("rustic-bko");
+            assert_eq!(rig.refusal(&ask).0, code, "{words}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_without_one_is_told_apart() {
+        // autorewritten
+        let rig = Rig::saying(
+            "error: internal operations.\n\nMessage:\nNode `.bko-holt` not found in tree.\n\nWe believe this is a bug\n",
+        );
+        let mut ask = rig.ask();
+        let (code, why) = rig.refusal(&ask);
+        assert_eq!(code, E::NoSystemJson, "{why}");
+        let line = format!("bko-holt snapshot-layout: {why}");
+        let doc = json(&jsonout::error_doc(1, code, &line));
+        golden_json("snapshot-layout-json", "no-system-json", &doc);
+
+        // Any other failure of the archiver: never taken for it.
+        let refused = |why: &str| {
+            let from = "1a2b3c4d:/.bko-holt/system.json";
+            let line = format!("{FILE} couldn't be read ({from}): {why}");
+            (E::SystemFetchFailed, line)
+        };
+        let archiver = rig.path("rustic-bko");
+        let wrong = "The password that has been entered, seems to be incorrect.";
+        write(rig.p("said"), format!("Message:\n{wrong}\n")).unwrap();
         assert_eq!(
-            v.get_str("from"),
-            Some("1a2b3c4d:/mnt/src/.bko-holt/system.json")
+            rig.refusal(&ask),
+            refused(&format!("{archiver} exited 1: {wrong}"))
+        );
+        // Without a word, though its words were read.
+        write(rig.p("said"), "").unwrap();
+        assert_eq!(rig.refusal(&ask), refused(&format!("{archiver} exited 1")));
+        ask.fetch.archiver = rig.path("nope");
+        assert_eq!(rig.refusal(&ask).0, E::SystemFetchFailed);
+    }
+
+    /// The archiver may ask for the password: its words are the terminal's.
+    #[test]
+    fn unread_words_say_so() {
+        // autorewritten
+        let rig = Rig::saying("Node `.bko-holt` not found in tree.\n");
+        let mut ask = rig.ask();
+        ask.fetch.password_file = None;
+        ask.fetch.stdin_null = false;
+        let (code, why) = rig.refusal(&ask);
+        assert_eq!(code, E::SystemFetchFailed, "{why}");
+        assert!(
+            why.contains(" exited 1; its own words are above: if they say"),
+            "{why}"
+        );
+        // Not under --json: nothing asks there.
+        ask.fetch.stdin_null = true;
+        assert_eq!(rig.refusal(&ask).0, E::NoSystemJson);
+    }
+
+    /// The checks of the stick's system.json, in their order: a document
+    /// with everything wrong, one thing put right after another, is refused
+    /// for the first that is still wrong.
+    #[test]
+    fn what_it_holds_is_checked_as_the_sticks() {
+        // autorewritten
+        let refused = |why: &str| (E::SystemRefused, format!("{FILE} {why}"));
+        let not_ours = refused("isn't a backotter-system document");
+        for (body, refusal) in [
+            (&b"not json"[..], refused("isn't JSON")),
+            (b"\"\xff\"", refused("isn't JSON")),
+            (b"", refused("isn't JSON")),
+            (b"[]", not_ours.clone()),
+        ] {
+            let rig = Rig::holding(body);
+            assert_eq!(rig.refusal(&rig.ask()), refusal);
+        }
+
+        let bad_heads = dump_with("luks_headers", r#"[{"device": "vda5", "file": "../x"}]"#);
+        let mut bad_dump = bad_heads.clone();
+        bad_dump.put("format", "not-bko-holt");
+        let not_taken = Layout::from_json(bad_dump.clone()).err().unwrap();
+        let not_fetchable = crate::luksfetch::entries(&bad_heads).unwrap_err();
+        let no_schema = refused("gives no schema");
+        let no_id = refused("names no install ID (machine.install_id)");
+        let no_dump = (
+            E::NoLayout,
+            format!(
+                "{FILE}'s \"layout\" isn't a bko-holt dump document: it carries no disk layout"
+            ),
+        );
+        let steps: Vec<(&str, Value, (E, String))> = vec![
+            ("format", Value::Null, not_ours.clone()),
+            ("format", "something-else".into(), not_ours),
+            ("format", "backotter-system".into(), no_schema.clone()),
+            ("schema", "1".into(), no_schema),
+            (
+                "schema",
+                2u64.into(),
+                refused(
+                    "is of schema 2; this bko-holt reads schema 1: a newer image's bko-holt reads it",
+                ),
+            ),
+            ("schema", 1u64.into(), no_id.clone()),
+            ("machine", Obj::new().build(), no_id),
+            (
+                "machine",
+                machine("../../etc"),
+                refused("names an install ID that isn't a UUID"),
+            ),
+            (
+                "machine",
+                machine(&OTHER.to_uppercase()),
+                refused(&format!(
+                    "is machine {OTHER}'s, not {ID}'s: a backup of another machine in the same repository"
+                )),
+            ),
+            (
+                "machine",
+                machine(ID),
+                (
+                    E::NoLayout,
+                    format!(
+                        "{FILE} carries no disk layout: it has no \"layout\", where the backup tool puts the bko-holt dump"
+                    ),
+                ),
+            ),
+            ("layout", Value::Null, no_dump.clone()),
+            ("layout", "x".into(), no_dump),
+            (
+                "layout",
+                bad_dump,
+                (
+                    E::LayoutRefused,
+                    format!("{FILE}'s layout isn't a layout bko-holt load takes: {not_taken}"),
+                ),
+            ),
+            (
+                "layout",
+                bad_heads,
+                (
+                    E::LayoutRefused,
+                    format!(
+                        "{FILE}'s layout kept LUKS2 headers bko-holt can't fetch from the backup: {not_fetchable}"
+                    ),
+                ),
+            ),
+        ];
+        let rig = Rig::new();
+        // The machine asked for in capitals is the same one.
+        let mut ask = rig.ask();
+        ask.install_id = Some(ID.to_uppercase());
+        let mut sys = Obj::new().build();
+        for (key, v, refusal) in steps {
+            sys.put(key, v);
+            write(rig.p("system.json"), sys.pretty()).unwrap();
+            assert_eq!(rig.refusal(&ask), refusal);
+        }
+        sys.put("layout", dump());
+        write(rig.p("system.json"), sys.pretty()).unwrap();
+        assert!(copy(&ask, &rig.p("layout.json")).is_ok());
+        // None asked for: any machine's, which the document names.
+        ask.install_id = None;
+        sys.put("machine", machine(OTHER));
+        write(rig.p("system.json"), sys.pretty()).unwrap();
+        let doc = copy(&ask, &rig.p("2.json")).unwrap();
+        assert_eq!(doc.get_str("install_id"), Some(OTHER));
+    }
+
+    #[test]
+    fn an_out_that_cant_be_made_is_said() {
+        // autorewritten
+        let rig = Rig::holding(system(dump()).pretty());
+        let refusal = |out: &Path| {
+            let (code, why) = copy(&rig.ask(), out).unwrap_err();
+            assert_eq!(code, E::CopyFailed, "{why}");
+            assert!(why.starts_with(&format!("{}: ", out.display())), "{why}");
+            why
+        };
+        // There since the caller's check: another's, left as it is.
+        write(rig.p("there"), "another's").unwrap();
+        let why = refusal(&rig.p("there"));
+        assert!(
+            why.ends_with(" (something is there now, left as it is)"),
+            "{why}"
+        );
+        assert_eq!(rig.read("there"), "another's");
+        let why = refusal(&rig.p("no-dir/layout.json"));
+        assert!(why.ends_with(" (nothing left there)"), "{why}");
+    }
+
+    /// `main`'s exit status for ARGS.
+    fn exit(args: &[&str]) -> u8 {
+        main(&args.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_arguments_reach_the_archiver() {
+        // autorewritten
+        let rig = Rig::holding(system(dump()).pretty());
+        let archiver = rig.path("rustic-bko");
+        let argv_of = |args: &[&str], status: u8| {
+            let _ = std::fs::remove_file(rig.p("argv"));
+            let _ = std::fs::remove_file(rig.p("layout.json"));
+            assert_eq!(exit(args), status, "{args:?}");
+            assert_eq!(rig.p("layout.json").exists(), status == 0, "{args:?}");
+            let argv = rig.read("argv");
+            // Behind `profile:empty`, -P and the profile.
+            argv.lines().skip(3).collect::<Vec<_>>().join(" ")
+        };
+        let out = rig.path("layout.json");
+        let mut args = vec!["--repo", "sftp://nas/bko", "--ssh-key", "/k/ssh-key", &out];
+        args.extend(["--password-file", "/k/pw", "--archiver", &archiver]);
+        args.extend(["--snapshot", "1a2b3c4d", "--install-id", ID]);
+        assert_eq!(
+            argv_of(&args, 0),
+            "--repository opendal:sftp --password-file /k/pw --no-progress dump 1a2b3c4d:/.bko-holt/system.json"
+        );
+        assert_eq!(rig.read("env"), "ssh://nas:22 /k/ssh-key\n");
+        // A refusal after the archiver ran.
+        *args.last_mut().unwrap() = OTHER;
+        argv_of(&args, 1);
+
+        // The newest snapshot unless one is named; a flag's value is taken
+        // whatever it looks like.
+        let args = ["--archiver", &archiver, "--repo", "/srv/r", &out];
+        assert_eq!(
+            argv_of(&args, 0),
+            "--repository /srv/r --no-progress dump latest:/.bko-holt/system.json"
+        );
+        let args = [&args[..], &["--snapshot", "--json"]].concat();
+        assert!(argv_of(&args, 0).ends_with(" dump --json:/.bko-holt/system.json"));
+
+        // --repo-file's address is in no argument.
+        let file = rig.path("address");
+        write(&file, "rest:http://bko:pw@nas.local:8000/m\n").unwrap();
+        set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        let args = ["--archiver", &archiver, "--repo-file", &file, &out];
+        assert_eq!(
+            argv_of(&args, 0),
+            "--no-progress dump latest:/.bko-holt/system.json"
+        );
+    }
+
+    #[test]
+    fn bad_arguments_are_refused_before_the_archiver_runs() {
+        // autorewritten
+        let rig = Rig::holding(system(dump()).pretty());
+        let out = rig.path("layout.json");
+        let there = rig.path("system.json");
+        let archiver = rig.path("rustic-bko");
+        let good = ["--archiver", &archiver, "--repo", "/srv/r", &out];
+        for more in [
+            &["second.json"][..],
+            &[""],
+            &["--frob"],
+            &["-"],
+            &["--"],
+            &["--snapshot=x"],
+            &["--snapshot"],
+            &["--repo"],
+            &["--repo", "/srv/r"],
+            &["--snapshot", "a", "--snapshot", "a"],
+            &["--repo-file", "/k/repo"],
+            &["--install-id", "../../etc/passwd"],
+            // The key is for an sftp repository only.
+            &["--ssh-key", "/k/ssh-key"],
+        ] {
+            assert_eq!(exit(&[&good[..], more].concat()), 2, "{more:?}");
+        }
+        for args in [
+            &[][..],
+            // No OUT, one that isn't absolute, one there already, no --repo.
+            &["--archiver", &archiver, "--repo", "/srv/r"],
+            &["--archiver", &archiver, "--repo", "/srv/r", "layout.json"],
+            &["--archiver", &archiver, "--repo", "/srv/r", &there],
+            &["--archiver", &archiver, &out],
+            &["--archiver", &archiver, "--repo", "http://u:pw@nas/r", &out],
+        ] {
+            assert_eq!(exit(args), 2, "{args:?}");
+        }
+        // OUT in a directory others may enter.
+        set_permissions(rig.0.path(), Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(exit(&good), 2);
+        set_permissions(rig.0.path(), Permissions::from_mode(0o700)).unwrap();
+        assert!(!rig.p("argv").exists() && !rig.p("layout.json").exists());
+
+        // The help comes before every error, but not as a flag's value.
+        for help in ["-h", "--help"] {
+            assert_eq!(exit(&["--frob", help, "--json=2"]), 0);
+            assert_eq!(exit(&["--snapshot", help]), 2);
+        }
+        assert_eq!(exit(&good), 0);
+    }
+
+    #[test]
+    fn a_whole_dump_and_its_envelope_may_be_read() {
+        assert_eq!(
+            SNAPSHOT_SYSTEM_MAX,
+            crate::LAYOUT_MAX + crate::stick::SYSTEM_MAX
         );
     }
 }

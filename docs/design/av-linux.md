@@ -4,8 +4,9 @@
 on branch `os/avlinux`. The image was downloaded with the user's OK, and its
 checksum and signature are good. It was read, not run. **Its os-release is
 Debian 13's, word for word, so bko-holt accepts AV Linux today and needs no
-row.** The scripts and tests come next. The QEMU rehearsal and the HoltTest wait
-for the user's go-ahead, and so does any laptop.
+row.** The scripts and tests are written and reviewed. **None of the scripts has
+been run.** The QEMU rehearsal and the HoltTest wait for the user's go-ahead,
+and so does any laptop.
 
 ## The image, as read on 2026-12-28
 
@@ -51,6 +52,56 @@ line, without a keyscript. MX has never been tested with that one (mx.md,
 
 Still not known: how AV Linux behaves with Secure Boot on (its kernel is
 unsigned, so it shouldn't start), and its place on DistroWatch.
+
+## What was made, and what must still be shown
+
+| File | What it does |
+|---|---|
+| `testvm/realworld/avlinux-bootstrap.sh` | Installs AV Linux from the rescue stick, as its installer does with "Encrypt" ticked. **It erases the disk whose serial it is given.** It refuses to start with Secure Boot on |
+| `testvm/realworld/avlinux-bootstrap-qemu.sh` | The rehearsal: that installation in QEMU, then BackShot1's backup, wipe and restore |
+| `testvm/make-avlinux.sh` | Makes the private guest `avlinux25luks` for HoltTest1. Not registered, not published |
+| `holt/src/scenarios/avlinux.rs` | Four unit tests of bko-holt's dump and plan for this system |
+| `bs-avlinux` in `rows.json` | BackShot1All's row, set aside (`waiting`) until the rehearsal and the user's go-ahead |
+
+bko-holt's own dump and load code is unchanged, so no restore's output changes.
+Only a comment on the Debian 13 row was added.
+
+Tests so far: the scripts' unit tests pass on the Mac and on Cinqcent, and
+bko-holt's whole suite passes. `t2 self-test` isn't green on the Mac, for two
+files this branch doesn't touch: `test_ht1_programs.py` (the Mac's awk; it fails
+on `main` too) and `test_console_launcher.py` (it hung, so it has no result).
+
+### What the rehearsal must show
+
+These come from reading the image and from MX's runs. Nobody has seen them:
+
+1. The installation works from start to end, and fits in the memory and in
+   `/boot`.
+2. The system starts from the firmware's entry "AVL-MXe", and the passphrase
+   prompt appears. The guest must ask on its serial port.
+3. sshd, avahi-daemon, ConnMan, the display manager and cron are active.
+4. The ESP holds the files we expect, which are those MX's installer made.
+5. zram stays off, and the kernel's own words stand first in `/proc/cmdline`.
+   These are only noted, and fail nothing.
+6. If the firmware ever uses its fallback loader, a second entry called
+   "MX Linux" may appear, since that is the name in the image's shim.
+
+### Commands, once the user says go
+
+First merge `origin/main` into the branch (clean merges only). Copy the
+worktree to `~/backotter-work/avlinux-wt` on the host: never `sync-hosts.sh`
+from this branch. Build bko-holt and rustic-bko from the commit under test.
+Check with `ss` that ports 3067 and 3068 are free.
+`--reserve 11 12` is an estimate; only Chopin and Cinqcent can take it.
+
+```
+avlinux-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]
+make-avlinux.sh avlinux25luks ISO TEST_IMG WORK_DIR/avlinux25luks
+```
+
+Each runs under `cmp-run.sh --reserve 11 12`, with absolute paths. HoltTest1
+then finds the guest through `HT_GUEST_DIR`, whose last part must be
+`avlinux25luks`. The scripts' own headers say the rest.
 
 ---
 

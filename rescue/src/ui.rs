@@ -587,6 +587,8 @@ pub enum Tick {
     Done,
 }
 
+/// What shows the dialogs: a method shows one, waits, and says what it
+/// ended with.
 pub trait Ui {
     fn menu(&mut self, d: &Menu) -> Answer<usize>;
     fn radio(&mut self, d: &Radio) -> Answer<usize>;
@@ -598,12 +600,11 @@ pub trait Ui {
     fn progress(&mut self, d: &Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()>;
     fn words(&mut self, d: &Words) -> Answer<Secret>;
 
-    /// A radio list that tells `moved` each row the focus moves to, as
-    /// it moves (the Keyboard screen applies a layout so its "Try it
+    /// A radio list that reports each row the focus moves to, as it
+    /// moves (the Keyboard screen applies a layout so its "Try it
     /// here" field tests it).  Where nothing can be tried as the focus
     /// moves (plain mode, the tests), it is `radio`.
-    fn radio_live(&mut self, d: &Radio, moved: &mut dyn FnMut(usize)) -> Answer<usize> {
-        let _ = moved;
+    fn radio_live(&mut self, d: &Radio, _moved: &mut dyn FnMut(usize)) -> Answer<usize> {
         self.radio(d)
     }
 
@@ -614,30 +615,27 @@ pub trait Ui {
     }
 
     /// The fields' secrets, in order.  A Ui that never shows it (the
-    /// demo's) quits.
-    fn passphrase(&mut self, d: &Passphrase) -> Answer<Vec<Secret>> {
-        let _ = d;
+    /// demo's) quits; so with the three below.
+    fn passphrase(&mut self, _d: &Passphrase) -> Answer<Vec<Secret>> {
         Answer::Quit
     }
 
-    /// Review's typed confirmation: `typed` in and out, a value a row.
+    /// Review's typed confirmation: what was typed, in and out, a value
+    /// a row.
     /// What comes in was typed for that row's same disk (the app drops a
     /// value whose disk changed, review.rs `typed_for`), so a row whose
     /// value matches is confirmed already.
-    fn review(&mut self, d: &Review, typed: &mut Vec<String>) -> Answer<()> {
-        let _ = (d, typed);
+    fn review(&mut self, _d: &Review, _typed: &mut Vec<String>) -> Answer<()> {
         Answer::Quit
     }
 
     /// Each row's choice, on OK.
-    fn cycle(&mut self, d: &Cycle) -> Answer<Vec<usize>> {
-        let _ = d;
+    fn cycle(&mut self, _d: &Cycle) -> Answer<Vec<usize>> {
         Answer::Quit
     }
 
     /// A row of the list, or what was typed in the field.
-    fn choose(&mut self, d: &Choose) -> Answer<Chosen> {
-        let _ = d;
+    fn choose(&mut self, _d: &Choose) -> Answer<Chosen> {
         Answer::Quit
     }
 }

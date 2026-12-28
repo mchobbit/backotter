@@ -252,7 +252,9 @@ pub fn is_volume_node(node: &str) -> bool {
 #[derive(Debug)]
 struct Vol {
     name: String,
+    /// All the dump has of it: a disk's record.
     rec: Value,
+    /// Its `softraid` record (`volume_json`).
     sr: Value,
     duid: Option<String>,
     /// Its disklabel's partitions: (name, letter).
@@ -260,47 +262,40 @@ struct Vol {
 }
 
 impl Vol {
+    /// A text of its `softraid` record, "" where it has none.
     fn str(&self, k: &str) -> String {
-        self.sr
-            .get(k)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
+        s(&self.sr, k).unwrap_or_default()
     }
 
     fn chunks(&self) -> Vec<String> {
         self.sr
-            .get("chunks")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_string))
+            .arr_at(&["chunks"])
+            .iter()
+            .filter_map(|c| c.as_str().map(str::to_string))
             .collect()
     }
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
 fn volumes(layout: &Layout) -> Vec<Vol> {
+    // autorewritten
     layout
         .arr(&["storage", "softraid_volumes"])
         .iter()
         .filter_map(|v| {
-            let parts = v
-                .get("label_partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| Some((s(p, "name")?, s(p, "letter")?)))
-                .collect();
             Some(Vol {
                 name: s(v, "name")?,
                 rec: v.clone(),
                 sr: v.get("softraid").cloned().unwrap_or(Value::Null),
                 duid: s(v, "duid"),
-                parts,
+                parts: v
+                    .arr_at(&["label_partitions"])
+                    .iter()
+                    .filter_map(|p| Some((s(p, "name")?, s(p, "letter")?)))
+                    .collect(),
             })
         })
         .collect()
@@ -308,20 +303,30 @@ fn volumes(layout: &Layout) -> Vec<Vol> {
 
 /// What's in the volumes' disklabel partitions, for format.
 pub(crate) fn leaves(layout: &Layout) -> Vec<(String, Value)> {
+    // autorewritten
     let mut out = Vec::new();
     for v in layout.arr(&["storage", "softraid_volumes"]) {
-        for p in v
-            .get("label_partitions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let (Some(n), Some(c)) = (s(p, "name"), p.get("content").filter(|c| !c.is_null())) {
-                out.push((n, c.clone()));
+        for p in v.arr_at(&["label_partitions"]) {
+            let content = p.get("content").filter(|c| !c.is_null());
+            if let (Some(name), Some(content)) = (s(p, "name"), content) {
+                out.push((name, content.clone()));
             }
         }
     }
     out
+}
+
+/// Whether a volume's own MBR is the one `fdisk -iy` makes: a single
+/// OpenBSD partition from sector 64 to the end.
+fn default_mbr(rec: &Value) -> bool {
+    let [part] = rec.arr_at(&["partitions"]) else {
+        return false;
+    };
+    let sector = rec.get_u64("logical_sector_size").unwrap_or(0).max(512);
+    let total = rec.get_u64("size_bytes").unwrap_or(0) / sector;
+    part.get_str("type") == Some("0xa6")
+        && part.get_u64("start_lba") == Some(64)
+        && part.get_u64("sectors") == total.checked_sub(64)
 }
 
 /// A shell prefix that sets $v to the softraid volume whose chunk is
@@ -367,27 +372,6 @@ pub(crate) fn pass_copy(from: &str, to: &str) -> String {
     format!(
         "rm -f {t} && umask 077 && {{ cat {f} && if [ -n \"$(tail -c 1 {f})\" ]; then echo; fi; }} > {t} && chmod 600 {t}"
     )
-}
-
-/// Whether a volume's own MBR is the one `fdisk -iy` makes: a single
-/// OpenBSD partition from sector 64 to the end.
-fn default_mbr(rec: &Value) -> bool {
-    let sector = rec
-        .get("logical_sector_size")
-        .and_then(Value::as_u64)
-        .unwrap_or(512)
-        .max(512);
-    let total = rec.get("size_bytes").and_then(Value::as_u64).unwrap_or(0) / sector;
-    let parts = rec
-        .get("partitions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let n = |p: &Value, k: &str| p.get(k).and_then(Value::as_u64);
-    parts.len() == 1
-        && s(&parts[0], "type").as_deref() == Some("0xa6")
-        && n(&parts[0], "start_lba") == Some(64)
-        && n(&parts[0], "sectors") == total.checked_sub(64)
 }
 
 impl Builder<'_> {

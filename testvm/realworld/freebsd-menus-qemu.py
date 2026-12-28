@@ -201,8 +201,14 @@ def case_menu(b: Bench, mode: str) -> None:
         t = s.answer(MENU6, "1")
         check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
         s.answer(BT.PROMPT.pattern, "kenv bko.stick-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
-        t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $", "exit")
+        t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $",
+                     "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; shutdown() { echo EN''D; }; echo WORK''ING; sleep 4; result_screen 0; echo BA''CK)")
         print(t, flush=True)
+        s.answer(rb"WORKING", "\nr", enter=False)   # Typed while a backup runs: a line, and half a one.
+        s.answer(rb"m: menu $", "m")
+        t = s.to(rb"BACK")
+        check("END" not in t, f"what was typed during the backup answered the result screen: {t}")
+        s.answer(BT.PROMPT.pattern, "exit")
         s.answer(MENU6, "")
         s.to(BT.RESCUE_FIRST, 120)
         unwritten(v)

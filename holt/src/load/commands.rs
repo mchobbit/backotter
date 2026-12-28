@@ -12855,8 +12855,15 @@ impl Builder<'_> {
             && super::zimaos::of(&self.layout.v).is_none()
             && easyos.is_none()
         {
-            self.problems
-                .push("nothing in fstab or the ZFS datasets mounts /".into());
+            // A target mistyped: no fault of the backup's.
+            let mapping = self.names.mapping;
+            let untargeted = !mapping.problems.is_empty()
+                && self.layout.disks.iter().any(|d| mapping.target_of(&d.name).is_none());
+            self.problems.push(if untargeted {
+                "/ can't be restored while a disk of the source has no target".into()
+            } else {
+                "nothing in fstab or the ZFS datasets mounts /".into()
+            });
         }
         self.last.mounts.clone_from(&ms);
         // openKylin's mount points the physical root lacks (load/ostree.rs).

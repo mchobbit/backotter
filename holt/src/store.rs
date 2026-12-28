@@ -147,33 +147,40 @@ pub(crate) enum Sx {
 impl Sx {
     pub(crate) fn list(&self) -> Option<&[Self]> {
         match self {
-            Self::List(l) => Some(l),
+            Self::List(items) => Some(items),
             _ => None,
         }
     }
+
     pub(crate) fn sym(&self) -> Option<&str> {
         match self {
-            Self::Sym(s) => Some(s),
+            Self::Sym(name) => Some(name),
             _ => None,
         }
     }
-    /// In a list of `(KEY VALUE...)` fields, the first field named `key`'s
-    /// values.
+
+    /// In a list of `(KEY VALUE...)` fields, the values of the first field
+    /// named `key`.
     pub(crate) fn field(&self, key: &str) -> Option<&[Self]> {
-        self.list()?.iter().find_map(|f| match f.list() {
-            Some([Self::Sym(k), rest @ ..]) if k == key => Some(rest),
+        self.list()?.iter().find_map(|field| match field.list()? {
+            [Self::Sym(name), values @ ..] if name == key => Some(values),
             _ => None,
         })
     }
+
     /// The text a string, symbol or number stands for, or a
     /// `(string-append ...)` of such (older boot parameters).
     pub(crate) fn text(&self) -> Option<String> {
+        // autorewritten
         match self {
             Self::Str(s) | Self::Sym(s) | Self::Num(s) => Some(s.clone()),
-            Self::List(l) if l.first().and_then(Self::sym) == Some("string-append") => {
-                l[1..].iter().map(Self::text).collect()
-            }
-            _ => None,
+            Self::List(items) => match items.split_first()? {
+                (Self::Sym(head), parts) if head == "string-append" => {
+                    parts.iter().map(Self::text).collect()
+                }
+                _ => None,
+            },
+            Self::Bool(_) | Self::Bytes(_) => None,
         }
     }
 }
@@ -184,217 +191,179 @@ impl Sx {
 /// deeper than 256 (`MAX_DEPTH`) doesn't read either, so a crafted or damaged
 /// file can't overflow the stack.
 pub(crate) fn parse_sexps(text: &str) -> Vec<Sx> {
-    let mut r = Reader {
-        b: text.as_bytes(),
-        i: 0,
+    let mut reader = Reader {
+        rest: text,
         depth: 0,
-        too_deep: false,
     };
-    let mut out = Vec::new();
-    while let Some(d) = r.datum() {
-        out.push(d);
-    }
-    out
+    std::iter::from_fn(|| reader.datum()).collect()
 }
 
 /// How deeply data may nest (lists, vectors, quotes, `#;`), as in the JSON
 /// reader: Guix's manifests and boot parameters stay far below it.
 const MAX_DEPTH: usize = 256;
 
+/// What a datum may start with that makes it `(NAME DATUM)`.  `,@` comes
+/// before `,`, which would leave the `@` to the datum.
+const QUOTES: [(&str, &str); 4] = [
+    ("'", "quote"),
+    ("`", "quasiquote"),
+    (",@", "unquote"),
+    (",", "unquote"),
+];
+
 struct Reader<'a> {
-    b: &'a [u8],
-    i: usize,
+    /// What is still to be read.  A datum that fails leaves it where the
+    /// failure was seen: a `#;` before that datum reads on from there.
+    rest: &'a str,
     /// The `datum` calls open now.
     depth: usize,
-    /// Set for good when a datum would nest past [`MAX_DEPTH`]: the read
-    /// ends there.
-    too_deep: bool,
 }
 
-impl Reader<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
+impl<'a> Reader<'a> {
+    /// Takes `token` if it comes next, and says whether it did.
+    fn eat(&mut self, token: &str) -> bool {
+        let after = self.rest.strip_prefix(token);
+        self.rest = after.unwrap_or(self.rest);
+        after.is_some()
     }
 
+    /// Takes the text up to the first character that is an `end`, or all.
+    fn take_until(&mut self, end: impl Fn(char) -> bool) -> &'a str {
+        let len = self.rest.find(end).unwrap_or(self.rest.len());
+        let (taken, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        taken
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let mut chars = self.rest.chars();
+        let c = chars.next();
+        self.rest = chars.as_str();
+        c
+    }
+
+    /// Skips white space and comments.
     fn skip_space(&mut self) {
+        // autorewritten
         loop {
-            match self.peek() {
-                Some(c) if c.is_ascii_whitespace() => self.i += 1,
-                Some(b';') => {
-                    while self.peek().is_some_and(|c| c != b'\n') {
-                        self.i += 1;
-                    }
-                }
-                Some(b'#') if self.b.get(self.i + 1) == Some(&b'|') => {
-                    self.i += 2;
-                    while self.i < self.b.len() && !self.b[self.i..].starts_with(b"|#") {
-                        self.i += 1;
-                    }
-                    self.i = (self.i + 2).min(self.b.len());
-                }
-                Some(b'#') if self.b.get(self.i + 1) == Some(&b';') => {
-                    self.i += 2;
-                    self.datum();
-                }
-                _ => return,
+            self.take_until(|c| !c.is_ascii_whitespace());
+            if self.eat(";") {
+                self.rest = self.rest.split_once('\n').map_or("", |(_, after)| after);
+            } else if self.eat("#|") {
+                self.rest = self.rest.split_once("|#").map_or("", |(_, after)| after);
+            } else if self.eat("#;") {
+                self.datum();
+            } else {
+                return;
             }
         }
     }
 
-    fn delimiter(c: u8) -> bool {
-        c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'[' | b']' | b'"' | b';')
-    }
-
-    fn atom(&mut self) -> String {
-        let start = self.i;
-        while self.peek().is_some_and(|c| !Self::delimiter(c)) {
-            self.i += 1;
-        }
-        String::from_utf8_lossy(&self.b[start..self.i]).into_owned()
-    }
-
-    /// The items up to the closing bracket, which is consumed.
-    fn items(&mut self) -> Option<Vec<Sx>> {
-        let mut l = Vec::new();
-        loop {
-            self.skip_space();
-            match self.peek()? {
-                b')' | b']' => {
-                    self.i += 1;
-                    return Some(l);
-                }
-                _ => l.push(self.datum()?),
-            }
-        }
-    }
-
-    /// The next datum, or None at the end, at a closing bracket, at what
-    /// doesn't read, or past [`MAX_DEPTH`].  Every recursion in the reader
-    /// (lists, quotes, `#;`) comes back through here, so the count holds.
+    /// The next datum, or None at the end, at a closing bracket (which
+    /// stays), at what doesn't read, or past [`MAX_DEPTH`].  Every recursion
+    /// in the reader (lists, quotes, `#;`) comes back through here, so the
+    /// count holds.
     fn datum(&mut self) -> Option<Sx> {
-        if self.depth >= MAX_DEPTH {
-            self.too_deep = true;
-        }
-        if self.too_deep {
+        // autorewritten
+        if self.depth == MAX_DEPTH {
+            // The read ends here for good.  None alone wouldn't do that:
+            // `#;` drops its datum whether it read or not, and would go on
+            // with the commented-out text as the next datum.
+            self.rest = "";
             return None;
         }
         self.depth += 1;
-        let d = self.datum_at_depth();
+        let datum = self.datum_at_depth();
         self.depth -= 1;
-        // skip_space's `#;` drops what its datum returns, so a limit hit
-        // there would otherwise read the commented-out datum's text as the
-        // next one: once hit, no enclosing datum reads either.
-        if self.too_deep {
-            return None;
-        }
-        d
+        datum
     }
 
     fn datum_at_depth(&mut self) -> Option<Sx> {
+        // autorewritten
         self.skip_space();
-        let c = self.peek()?;
-        match c {
-            b'(' | b'[' => {
-                self.i += 1;
-                self.items().map(Sx::List)
-            }
-            b')' | b']' => None,
-            b'"' => {
-                self.i += 1;
-                let mut s: Vec<u8> = Vec::new();
-                loop {
-                    let c = self.peek()?;
-                    self.i += 1;
-                    match c {
-                        b'"' => break,
-                        b'\\' => {
-                            let e = self.peek()?;
-                            self.i += 1;
-                            match e {
-                                b'n' => s.push(b'\n'),
-                                b't' => s.push(b'\t'),
-                                b'r' => s.push(b'\r'),
-                                b'a' => s.push(7),
-                                b'0' => s.push(0),
-                                b'x' => {
-                                    // \xHH; (R6RS, Guile's write).
-                                    let start = self.i;
-                                    while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                                        self.i += 1;
-                                    }
-                                    let hex = std::str::from_utf8(&self.b[start..self.i]).ok()?;
-                                    if self.peek() == Some(b';') {
-                                        self.i += 1;
-                                    }
-                                    let ch = u32::from_str_radix(hex, 16)
-                                        .ok()
-                                        .and_then(char::from_u32)?;
-                                    s.extend(ch.to_string().as_bytes());
-                                }
-                                b'\n' => {
-                                    while self.peek().is_some_and(|c| c == b' ' || c == b'\t') {
-                                        self.i += 1;
-                                    }
-                                }
-                                e => s.push(e),
-                            }
-                        }
-                        c => s.push(c),
-                    }
-                }
-                Some(Sx::Str(String::from_utf8_lossy(&s).into_owned()))
-            }
-            b'\'' | b'`' | b',' => {
-                self.i += 1;
-                if c == b',' && self.peek() == Some(b'@') {
-                    self.i += 1;
-                }
-                let q = match c {
-                    b'\'' => "quote",
-                    b'`' => "quasiquote",
-                    _ => "unquote",
-                };
-                Some(Sx::List(vec![Sx::Sym(q.into()), self.datum()?]))
-            }
-            b'#' => match self.b.get(self.i + 1) {
-                Some(b'(') => {
-                    self.i += 2;
-                    self.items().map(Sx::List)
-                }
-                Some(b'v') if self.b[self.i..].starts_with(b"#vu8(") => {
-                    self.i += 5;
-                    let items = self.items()?;
-                    items
-                        .iter()
-                        .map(|x| {
-                            if let Sx::Num(n) = x {
-                                n.parse::<u8>().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Option<Vec<u8>>>()
-                        .map(Sx::Bytes)
-                }
-                _ => match self.atom().as_str() {
-                    "#t" | "#true" => Some(Sx::Bool(true)),
-                    "#f" | "#false" => Some(Sx::Bool(false)),
-                    other => Some(Sx::Sym(other.to_string())),
-                },
-            },
-            _ => {
-                let a = self.atom();
-                if a.is_empty() {
-                    return None;
-                }
-                let digits = a.strip_prefix(['-', '+']).unwrap_or(&a);
-                Some(if digits.starts_with(|c: char| c.is_ascii_digit()) {
-                    Sx::Num(a)
-                } else {
-                    Sx::Sym(a)
-                })
+        if self.eat("\"") {
+            return self.string().map(Sx::Str);
+        }
+        if self.eat("(") || self.eat("[") || self.eat("#(") {
+            return self.items().map(Sx::List);
+        }
+        if self.eat("#vu8(") {
+            let items = self.items()?;
+            let byte = |item: &Sx| match item {
+                Sx::Num(n) => n.parse().ok(),
+                _ => None,
+            };
+            return items.iter().map(byte).collect::<Option<_>>().map(Sx::Bytes);
+        }
+        for (mark, name) in QUOTES {
+            if self.eat(mark) {
+                return Some(Sx::List(vec![Sx::Sym(name.into()), self.datum()?]));
             }
         }
+        self.atom()
+    }
+
+    /// The items up to the closing bracket, which is taken.  Either kind
+    /// closes a list, whichever opened it.
+    fn items(&mut self) -> Option<Vec<Sx>> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_space();
+            if self.eat(")") || self.eat("]") {
+                return Some(items);
+            }
+            items.push(self.datum()?);
+        }
+    }
+
+    /// A string, from after its opening quote.
+    fn string(&mut self) -> Option<String> {
+        // autorewritten
+        let mut s = String::new();
+        loop {
+            s.push_str(self.take_until(|c| c == '"' || c == '\\'));
+            if self.next_char()? == '"' {
+                return Some(s);
+            }
+            match self.next_char()? {
+                'n' => s.push('\n'),
+                't' => s.push('\t'),
+                'r' => s.push('\r'),
+                'a' => s.push('\x07'),
+                '0' => s.push('\0'),
+                'x' => s.push(self.hex_escape()?),
+                // The string goes on in the next line, after its indent.
+                '\n' => {
+                    self.take_until(|c| c != ' ' && c != '\t');
+                }
+                itself => s.push(itself),
+            }
+        }
+    }
+
+    /// The character of a `\xHH;` (R6RS, Guile's write), from after the `x`.
+    /// The `;` may be missing.
+    fn hex_escape(&mut self) -> Option<char> {
+        let digits = self.take_until(|c| !c.is_ascii_hexdigit());
+        self.eat(";");
+        char::from_u32(u32::from_str_radix(digits, 16).ok()?)
+    }
+
+    /// A boolean, number or symbol: all up to white space, a bracket, a
+    /// string or a comment.  None when that is nothing.
+    fn atom(&mut self) -> Option<Sx> {
+        // autorewritten
+        let atom = self.take_until(|c| {
+            c.is_ascii_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '"' | ';')
+        });
+        let unsigned = atom.strip_prefix(['-', '+']).unwrap_or(atom);
+        Some(match atom {
+            "" => return None,
+            "#t" | "#true" => Sx::Bool(true),
+            "#f" | "#false" => Sx::Bool(false),
+            _ if unsigned.starts_with(|c: char| c.is_ascii_digit()) => Sx::Num(atom.into()),
+            _ => Sx::Sym(atom.into()),
+        })
     }
 }
 

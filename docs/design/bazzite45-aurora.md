@@ -5,8 +5,8 @@
 done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
 P3 is done too ("What P3 found"): its restore tests passed on all three systems,
 and the user approved the restore comparison on 2026-12-28. P4 has registered
-`kinoite45` ("What P4 did"): HoltTest2 passes; SticTest2 and GuestTest2 wait for
-the user to accept known limits and log lines. This document extends
+`kinoite45` and is done ("What P4 did"): HoltTest2, SticTest2 and GuestTest2 all
+pass. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -502,22 +502,24 @@ only `holt:kinoite45`).
 
 2026-12-28. **State: `kinoite45` is registered beside `kinoite44`. Its corpus dump
 and golden plan are in, and the guest is published to vm-store as
-`i5def7af1ec31c421`, on all six hosts. HoltTest2 passes. SticTest2 and GuestTest2
-don't count as passed yet.** Merged into `main` as ccd9fc0de.
+`i5def7af1ec31c421`, on all six hosts. P4 is done:
+HoltTest2, SticTest2 and GuestTest2 all pass.** Merged into `main` as ccd9fc0de.
 
 **The first runs (2026-12-28)**
 
 - **HoltTest2:** PASS on Cinqcent, in the RAM disk (`t2h-20261228T1912-4e86`,
   12 min 51 s). 0 differences in the files and in the dumps, and the restored
   rollback boots. Peaks: 9.1 GiB of RAM disk and 3.9 GiB of memory.
-- **SticTest2's check, by hand:** the first trial's pass was false ("The false
-  pass", below). With the fix, trial `p4t2` on Cinqcent gave 64 PASS, 8 LIMIT and
-  0 FAIL on Kinoite 45 and on Kinoite 44, need for need the same. Two of the
-  limits, both on ext4, aren't in `limits.json`: the user is asked.
-- **GuestTest2:** TO-CLASS on Chopin (`t2v-20261228T1913-c307`). Every check of the
-  system passed or gave a known limit. 24 log lines are new for this guest: 23 are
-  accepted for `kinoite44`, and the other is `systemd-tmpfiles[N]: fchmod() of /
-  failed: Read-only file system`. The user is asked.
+- **SticTest2:** PASS on Clementi (`t2s-20261228T2050-0cf4`, round rel22), and
+  `kinoite44` again on Cage, as the fix below changed its check too. Before that, by
+  hand: the first trial's pass was false ("The false pass", below), and trial
+  `p4t2`, with the fix, gave 64 PASS, 8 LIMIT and 0 FAIL on both, need for need the
+  same.
+- **GuestTest2:** PASS on Cage (`t2v-20261228T2049-90d1`). The first run
+  (`t2v-20261228T1913-c307`, Chopin) found no fault, but 24 log lines were new for
+  this guest. 23 are accepted for `kinoite44`; the other is `systemd-tmpfiles[N]:
+  fchmod() of / failed: Read-only file system`. The user accepted all 24 on
+  2026-12-28.
 
 **Registered**
 
@@ -558,7 +560,7 @@ don't count as passed yet.** Merged into `main` as ccd9fc0de.
 - HoltTest2's (1400 s) is measured, but on a busy host's SSD. In a RAM disk it
   should be shorter.
 
-**Known limits carried over, not seen on 45 yet**
+**Known limits carried over from `kinoite44`**
 
 - GuestTest2: the four that `kinoite44` has. P1 and P3 saw two of them on 45: the
   failed `systemd-remount-fs`, and so the state "degraded". P3 also saw one error
@@ -567,9 +569,8 @@ don't count as passed yet.** Merged into `main` as ccd9fc0de.
 - SticTest2: `kinoite44`'s four btrfs and three FAT limits. One of them, the
   restore onto `compress=zstd:1`, stays listed although `kinoite44`'s own runs have
   always passed it. The trial's records pass it too.
-- **Left out:** `kinoite44`'s two ext4 limits (birth times; project IDs). The trial's
-  records show both on Kinoite 45. So the first SticTest2 run will report both as
-  new limits, and someone must then accept them.
+- **Added after the trial:** `kinoite44`'s two ext4 limits (birth times; project
+  IDs), which the user accepted for 45 on 2026-12-28.
 
 **Not registered, on purpose**
 

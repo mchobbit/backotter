@@ -122,21 +122,29 @@ pub const ORPHAN_BYTES_MOST: u64 = 8 << 20;
 
 /// Whether some mke2fs, asked for `orphan_file` and no size, makes one that
 /// `ORPHAN_BLOCKS_MOST` refuses, on an ext of BLOCKS blocks of `BLOCK_SIZE`
-/// bytes, RATIO of them a cluster (1 without bigalloc).  Its own size, in
-/// blocks (lib/ext2fs/orphan.c `ext2fs_default_orphan_file_blocks`): 32 under
-/// 2^17 blocks; under 2^21 a 4096th of them, or in 1.47.4 their number over
-/// the block size, which is past 512 with blocks of 1024 and 2048 bytes;
-/// from there on 512, or in 1.47.4 2; each rounded up to a whole cluster.
+/// bytes, RATIO of them a cluster (1 without bigalloc).
+///
+/// Its own size, in blocks (lib/ext2fs/orphan.c
+/// `ext2fs_default_orphan_file_blocks`), each rounded up to a whole cluster:
+/// - under 2^17 blocks: 32;
+/// - under 2^21: a 4096th of them, or in 1.47.4 their number over the block
+///   size, which is past 512 with blocks of 1024 and 2048 bytes;
+/// - from there on: 512, or in 1.47.4 2.
 ///
 /// `ORPHAN_BYTES_MOST` isn't looked at: with blocks of 32 or 64 KiB and over
 /// 32 GiB, mke2fs 1.47.0 to 1.47.3 makes more than that, which Linux 6.18
 /// refuses, but later kernels don't, nor does the Linux image make it.
 pub fn orphan_file_too_big(blocks: u64, block_size: u64, ratio: u64) -> bool {
-    let own = match blocks {
-        0..=0x1_ffff => 32,
-        0x2_0000..=0x1f_ffff => blocks / block_size.clamp(1, 4096),
-        _ => ORPHAN_BLOCKS_MOST,
+    // autorewritten
+    // The larger of the sizes the versions make.
+    let own = if blocks < 1 << 17 {
+        32
+    } else if blocks < 1 << 21 {
+        blocks / block_size.clamp(1, 4096)
+    } else {
+        512
     };
+    // A damaged superblock can give a RATIO of 0: never too big.
     own.div_ceil(ratio.max(1)).saturating_mul(ratio) > ORPHAN_BLOCKS_MOST
 }
 

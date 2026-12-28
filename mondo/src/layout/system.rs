@@ -341,14 +341,13 @@ impl Likely {
 
 /// Why no os-release says what system it is; `None` if one does.
 fn lacking(facts: &Facts) -> Option<String> {
+    // autorewritten
     match &facts.os_release {
-        Found::Here(os) => {
-            let get = |k| os.get(k).filter(|v| !v.is_empty());
-            let name = own_name(facts).map_or_else(String::new, |n| {
-                format!(", but the name {}", show(n.as_bytes()))
-            });
-            get("ID").is_none().then(|| format!("it has no ID{name}"))
-        }
+        Found::Here(os) if os.get("ID").is_some_and(|v| !v.is_empty()) => None,
+        Found::Here(_) => Some(match own_name(facts) {
+            Some(name) => format!("it has no ID, but the name {}", show(name.as_bytes())),
+            None => "it has no ID".into(),
+        }),
         Found::Absent => Some("it isn't in the backup".into()),
         Found::Bad(Bad::Unreadable { why, .. }) => Some(why.clone()),
         Found::Bad(b) => Some(Refusal::from(b.clone()).text),
@@ -357,29 +356,27 @@ fn lacking(facts: &Facts) -> Option<String> {
 
 /// The refusal where nothing says what system it is, with the way to say it.
 pub(super) fn unknown(facts: &Facts) -> Option<Refusal> {
+    // autorewritten
     let why = lacking(facts)?;
+    let none = "the backup has no os-release that can be read, so it can't be told what system \
+                this is";
     let (code, start) = match &facts.os_release {
         Found::Bad(Bad::NotUnderstood(_)) => ("not_understood", why),
-        found => {
-            let why = Some(why).filter(|_| !matches!(found, Found::Absent));
-            let why = why.map_or_else(String::new, |w| format!(": {w}"));
-            let text = "the backup has no os-release that can be read, so it can't be told what \
-                        system this is";
-            ("os_unknown", format!("{text}{why}"))
-        }
+        Found::Absent => ("os_unknown", none.into()),
+        _ => ("os_unknown", format!("{none}: {why}")),
     };
     let likely = likely(facts);
-    let all = || {
+    let any = || {
         let all = offers(&SYSTEMS);
         format!("give --set os=ID:VERSION, which can be {all}")
     };
     let way = match (likely.text("By"), &likely.fits[..]) {
-        (Some(it), []) => format!("{it}.  If you know that it is one, {}", all()),
+        (None, _) => format!("If you know it, {}", any()),
+        (Some(it), []) => format!("{it}.  If you know that it is one, {}", any()),
         (Some(it), [one]) => format!("{it}: if that is so, give --set os={}", offer(one)),
         (Some(it), _) => {
             format!("{it}: if you know that it is one of these, give --set os=ID:VERSION")
         }
-        (None, _) => format!("If you know it, {}", all()),
     };
     Some(Refusal::new(code, format!("{start}.  {way}")))
 }
@@ -397,30 +394,28 @@ fn not_it(given: &str, why: &str) -> Refusal {
 ///
 /// `usage`.
 pub(super) fn ruled_out(facts: &Facts, family: Family) -> Result<(), Refusal> {
+    // autorewritten
     let Some(set) = &facts.os_set else {
         return Ok(());
     };
     if !signs(facts, family).is_empty() {
         return Ok(());
     }
-    let (other, own, others) = match family {
-        Family::Debian => (Family::RedHat, DEBIAN, RED_HATS),
-        Family::RedHat => (Family::Debian, RED_HATS, DEBIAN),
+    let debian = "only Debian and the systems made from it";
+    let red_hat = "Fedora, Red Hat's and the systems made from them";
+    let (own, other, others) = match family {
+        Family::Debian => (debian, Family::RedHat, red_hat),
+        Family::RedHat => (red_hat, Family::Debian, debian),
     };
     let against = signs(facts, other).join(" and ");
     let why = if against.is_empty() {
         format!("the backup has nothing that {own} have")
     } else {
-        format!(
-            "the backup has {}, as {others} have",
-            show(against.as_bytes())
-        )
+        let against = show(against.as_bytes());
+        format!("the backup has {against}, as {others} have")
     };
     Err(not_it(&set.answer, &why))
 }
-
-const DEBIAN: &str = "only Debian and the systems made from it";
-const RED_HATS: &str = "Fedora, Red Hat's and the systems made from them";
 
 /// FACTS with the system that the user names, where no os-release does.
 ///

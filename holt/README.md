@@ -932,9 +932,12 @@ allow` permits are set once the files are there.  Files can take more room
 than on the source, where they were written before `compression` or `copies`
 was changed: a quota they are over already isn't set, and `load` says so.
 A cache device, hot spare or part of a mirror that was dead or empty when the
-dump was made is left out of the new pool, and said.  A raidz with a device
+dump was made is left out of the new pool, and said; a hot spare that was
+standing in for a dead device takes its place for good.  A raidz with a device
 missing, and special, dedup and draid vdevs, are refused before anything is
-erased; `dump` warns of that too.
+erased; `dump` warns of that too.  A property whose value came with `zfs
+receive` keeps the value, but as one set on that dataset (`zfs get` then says
+"local", not "received").
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with

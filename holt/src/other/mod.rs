@@ -897,6 +897,7 @@ pub fn frame(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn_refused(w.0, w.1);
     }
+    geom::warn_unknown(sys, &out);
     crate::load::bootarea::warn(sys, &out);
     crate::load::sizes::warn(sys, &out);
     // A number load refuses the layout for (report.rs build_with).

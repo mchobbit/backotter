@@ -1250,6 +1250,15 @@ pub fn report_only(
                     extra.put("boot_code", code);
                 }
             }
+            if let Some(s) = src.as_ref().filter(|_| f.contents.is_empty()) {
+                let part = OffsetSource {
+                    inner: s,
+                    start: f.start,
+                    len: f.size,
+                };
+                let ty = f.field("type").unwrap_or_default();
+                extra.put_some("unrecognised", super::geom::unrecognised(ty, &part));
+            }
             if f.contents.first().is_some_and(|c| c.kind == "ufs") {
                 ufs_facts(&f.name, &f.contents[0], &mut extra);
             }
@@ -2616,13 +2625,168 @@ pub(super) mod tests {
         assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
     }
 
+    /// `only_copy_problems` of a restore of L onto the disks of T, mapped as
+    /// PAIRS, with IMG on vtbd1 now.
+    fn only_copies(
+        t: &crate::testutil::Tree,
+        answers: &std::collections::HashMap<String, String>,
+        l: &crate::load::layout::Layout,
+        img: &[u8],
+        pairs: &[(&str, &str)],
+        more: &[&str],
+    ) -> Vec<crate::load::codes::Problem> {
+        use crate::load::{Parsed, commands, target::Mapping, unbacked};
+        t.file("/dev/vtbd1", img.to_vec());
+        t.file("/dev/vtbd1p1", img[40 * 512..8151 * 512].to_vec());
+        if img.iter().all(|b| *b == 0) {
+            std::fs::remove_file(t.p("/dev/vtbd1p1")).unwrap();
+        }
+        let mut r = crate::sys::FakeRunner::default();
+        r.answers.clone_from(answers);
+        let sys = Sys::new(t.root(), Box::new(r.with("mount -p", "")), true);
+        let mut args = vec!["l.json".to_string()];
+        for (from, to) in pairs {
+            args.extend(["--map".into(), format!("{from}={to}"), "--erase".into(), (*to).into()]);
+        }
+        args.extend(more.iter().map(|a| (*a).to_string()));
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        let pairs = pairs.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect();
+        let m = Mapping { pairs, ..Mapping::default() };
+        let b = commands::build(l, &o, &m);
+        assert!(!b.problems.iter().any(|p| p.contains("--accept-empty")), "{:?}", b.problems);
+        let system = crate::other::load::scan(&sys, Family::FreeBsd, &o, &[]);
+        unbacked::only_copy_problems(Some(Family::FreeBsd), l, &o, &sys, &system, &m, &b)
+    }
+
+    /// The last review: what the dump doesn't recognise (Windows' BitLocker,
+    /// Apple's file systems) had no warning, and no refusal onto its own disk.
+    /// Not what holds no files by its type, nor a blank partition.
+    #[test]
+    fn the_only_copy_of_what_the_dump_does_not_know() {
+        let head = |at: usize, x: &[u8]| {
+            let mut b = vec![0u8; 4096];
+            b[at..at + x.len()].copy_from_slice(x);
+            b
+        };
+        const DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+        const MSR: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+        let other = "something that bko-holt doesn't recognise";
+        for (ty, on, holds) in [
+            (DATA, head(3, b"-FVE-FS-"), Some("BitLocker")),
+            (APFS, head(32, b"NXSB"), Some("APFS")),
+            (APFS, head(1024, b"H+\0\x04"), Some("HFS+")),
+            (UFS_T, vec![0x5a; 8192], Some(other)),
+            (UFS_T, vec![0; 512], None),
+            (MSR, vec![0x5a; 8192], None),
+            (FREEBSD_BOOT, vec![0x5a; 8192], None),
+            ("516e7cb5-6ecf-11d6-8ff8-00022d09712b", vec![0x5a; 8192], None),
+        ] {
+            let mut img = gpt_disk(1, &[(ty, 40, 8150)]);
+            img[40 * 512..40 * 512 + on.len()].copy_from_slice(&on);
+            let (t, r, _) = uefi_ufs("fbsd-unknown", "/dev/vtbd0p2", Some((img.clone(), "")));
+            t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+            let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+            let answers = r.answers.clone();
+            let (v, b, _) = dump_and_plan(&t, r);
+            let of = |all: &[Value]| -> Vec<String> {
+                let all = all.iter().filter_map(Value::as_str);
+                all.filter(|w| w.starts_with("vtbd1p1: ")).map(str::to_string).collect()
+            };
+            let w = of(v.arr_at(&["warnings"]));
+            let n: Vec<_> = b.notes.iter().filter(|n| n.starts_with("vtbd1p1: WARNING: ")).collect();
+            let l = crate::load::layout::Layout::from_json(v).unwrap();
+            let said = |img: &[u8], pairs: &[(&str, &str)], more: &[&str]| {
+                only_copies(&t, &answers, &l, img, pairs, more)
+            };
+            let own = [("vtbd1", "vtbd1")];
+            let p = said(&img, &own, &[]);
+            let Some(holds) = holds else {
+                assert!(p.is_empty() && w.is_empty() && n.is_empty(), "{ty}: {p:?} {w:?} {n:?}");
+                // Something is there since the dump: it isn't what that held.
+                let mut later = img.clone();
+                later[40 * 512..8151 * 512].fill(0x5a);
+                let p = said(&later, &own, &[]);
+                if ty != UFS_T {
+                    assert!(p.is_empty(), "{ty}: {p:?}");
+                    continue;
+                }
+                let starts = "vtbd1p1: the dump names nothing on it, but something is on /dev/vtbd1p1, its place, now; ";
+                assert!(p.len() == 1 && p[0].starts_with(starts) && !p[0].contains("held"), "{p:?}");
+                assert!(said(&later, &own, &["--accept-empty", "vtbd1p1"]).is_empty());
+                continue;
+            };
+            assert!(w.len() == 1 && w[0].starts_with(&format!("vtbd1p1: it holds {holds}: ")), "{w:?}");
+            assert!(n.len() == 1 && n[0].contains(&format!("it holds {holds}, and comes back EMPTY")), "{n:?}");
+            assert_eq!(p.len(), 1, "{holds}: {p:?}");
+            let starts = format!("vtbd1p1: it held {holds}, and /dev/vtbd1p1, its place, isn't blank right now, but ");
+            assert!(p[0].starts_with(&starts) && p[0].contains("--accept-empty vtbd1p1"), "{p:?}");
+            assert!(said(&img, &own, &["--accept-empty", "vtbd1p1"]).is_empty());
+            // An earlier restore's, whose partition is empty; a new disk; and
+            // another disk (by its serial number) with something there.
+            let mut empty = img.clone();
+            empty[40 * 512..8151 * 512].fill(0);
+            assert!(said(&empty, &own, &[]).is_empty());
+            assert!(said(&vec![0; img.len()], &own, &[]).is_empty());
+            assert!(said(&img, &[("vtbd1", "vtbd0")], &[]).is_empty());
+            // The two disks swapped.
+            assert_eq!(said(&img, &[("vtbd0", "vtbd1"), ("vtbd1", "vtbd0")], &[]).len(), 1);
+        }
+    }
+
+    /// The last review: a GELI provider that nothing had attached, on a disk
+    /// that --map gives to another one of the source, went with only a warning:
+    /// it has no UUID, and was looked for on its own disk's target alone.
+    #[test]
+    fn the_only_copy_of_a_geli_provider_on_swapped_disks() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        let geli = probe::geli::sample::guest((8150 - 40 + 1) * 512);
+        img[40 * 512..8151 * 512].copy_from_slice(&geli);
+        let (t, r, _) = uefi_ufs("fbsd-swapped", "/dev/vtbd0p2", Some((img.clone(), "")));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+        let answers = r.answers.clone();
+        let (v, _, _) = dump_and_plan(&t, r);
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let said = |pairs: &[(&str, &str)]| only_copies(&t, &answers, &l, &img, pairs, &[]);
+        let p = said(&[("vtbd0", "vtbd1"), ("vtbd1", "vtbd0")]);
+        assert!(p.len() == 1 && p[0].starts_with("vtbd1p1: its GELI provider is on /dev/vtbd1p1 right now"), "{p:?}");
+        assert_eq!(said(&[("vtbd1", "vtbd1")]).len(), 1);
+        assert!(said(&[("vtbd1", "vtbd0")]).is_empty());
+    }
+
+    /// The saved dumps of healthy FreeBSD, GhostBSD and HardenedBSD systems
+    /// have nothing of that kind.
+    #[test]
+    fn saved_dumps_hold_nothing_unknown() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let mut n = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path().join("src.json");
+            let Some(v) = std::fs::read_to_string(&p).ok().and_then(|t| crate::json::parse(&t).ok()) else {
+                continue;
+            };
+            if Family::of_layout(&v) == Some(Family::FreeBsd) {
+                n += 1;
+                let unknown = crate::other::geom::unknown(&v);
+                let unknown: Vec<_> = unknown.iter().map(|(x, ..)| &x.dev).collect();
+                let lost = crate::other::geom::lost(&v);
+                let lost: Vec<_> = lost.iter().map(|(x, ..)| &x.dev).collect();
+                assert!(unknown.is_empty() && lost.is_empty(), "{}: {unknown:?} {lost:?}", p.display());
+            }
+        }
+        assert!(n >= 8, "{n}");
+    }
+
     /// The second review: a FreeBSD beside a Linux, restored onto its own disk
     /// with --erase: the only copy of the Linux went with only a warning.  And a
     /// UFS, a FAT or a GELI provider that nothing had mounted.  Onto a new disk
     /// that has nothing of it the plan only warns.
     #[test]
     fn the_only_copy_on_the_sources_own_disk() {
-        use crate::load::{Parsed, commands, layout::Layout, target::Mapping, unbacked};
+        use crate::load::layout::Layout;
         const ID: &str = "11111111-2222-4333-8444-555555555555";
         let mut ntfs = vec![0u8; 65536];
         ntfs[3..11].copy_from_slice(b"NTFS    ");
@@ -2658,25 +2822,8 @@ pub(super) mod tests {
             assert_eq!(its.and_then(Value::as_str), Some(what));
             let l = Layout::from_json(v).unwrap();
             // The disk now: as it was, or new and empty.
-            let said = |img: &[u8], more: &[&str]| -> Vec<crate::load::codes::Problem> {
-                t.file("/dev/vtbd1", img.to_vec());
-                if img.iter().all(|b| *b == 0) {
-                    std::fs::remove_file(t.p("/dev/vtbd1p1")).unwrap();
-                }
-                let mut r = crate::sys::FakeRunner::default();
-                r.answers.clone_from(&answers);
-                let sys = Sys::new(t.root(), Box::new(r.with("mount -p", "")), true);
-                let args = ["l.json", "--map", "vtbd1=vtbd1", "--erase", "vtbd1"].iter().chain(more).map(|a| (*a).to_string());
-                let Ok(Parsed::Run(o)) = crate::load::parse_args(&args.collect::<Vec<_>>()) else {
-                    unreachable!()
-                };
-                let pairs = vec![("vtbd1".to_string(), "vtbd1".to_string())];
-                let m = Mapping { pairs, ..Mapping::default() };
-                let b = commands::build(&l, &o, &m);
-                assert!(!b.problems.iter().any(|p| p.contains("--accept-empty")), "{:?}", b.problems);
-                let fam = Some(Family::FreeBsd);
-                let system = crate::other::load::scan(&sys, Family::FreeBsd, &o, &[]);
-                unbacked::only_copy_problems(fam, &l, &o, &sys, &system, &m, &b)
+            let said = |img: &[u8], more: &[&str]| {
+                only_copies(&t, &answers, &l, img, &[("vtbd1", "vtbd1")], more)
             };
             let p = said(&img, &[]);
             assert_eq!(p.len(), usize::from(refused), "{what}: {p:?}");

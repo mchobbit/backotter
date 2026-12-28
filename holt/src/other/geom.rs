@@ -334,6 +334,89 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
         .collect()
 }
 
+/// Whether a partition of type PTYPE holds no files, whatever is in it: one
+/// with nothing to back up, or the boot code of `FreeBSD` or `MidnightBSD`.
+fn no_files(ptype: &str) -> bool {
+    super::freebsd::boot_type(ptype).is_some()
+        || crate::parttable::NOTHING_TO_BACK_UP
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(ptype))
+}
+
+/// What HEAD, the start of a partition no probe knows, says it is: Windows'
+/// `BitLocker` and `ReFS`, Apple's APFS and HFS+.
+fn known_by_head(head: &[u8]) -> Option<&'static str> {
+    let at = |o: usize, x: &[u8]| head.get(o..o + x.len()) == Some(x);
+    let (hfs, hfsx) = (at(1024, b"H+\0\x04"), at(1024, b"HX\0\x05"));
+    [
+        (at(3, b"-FVE-FS-"), "BitLocker"),
+        (at(3, b"ReFS\0"), "ReFS"),
+        (at(32, b"NXSB"), "APFS"),
+        (hfs || hfsx, "HFS+"),
+    ]
+    .into_iter()
+    .find_map(|(is, name)| is.then_some(name))
+}
+
+/// The dump's `unrecognised` for a partition of type PTYPE whose bytes SRC are,
+/// and in which no probe knows anything: what it is, if its first bytes say,
+/// and null where they don't.  None where it is blank, or holds no files.
+pub(super) fn unrecognised(ptype: &str, src: &dyn crate::bytes::ByteSource) -> Option<Value> {
+    if no_files(ptype) || crate::load::apart::blank(src) {
+        return None;
+    }
+    let ty = known_by_head(&src.read_at(0, 2048));
+    Some(crate::json::Obj::new().set("type", ty).build())
+}
+
+/// The partitions of V, a `FreeBSD` dump, on which it recognised nothing and
+/// that nothing in it uses, whose type is one that may hold files: each for
+/// `only_copy`, with what it is said to hold, and whether the dump saw
+/// something there (an older one doesn't say).
+pub(crate) fn unknown(v: &Value) -> Vec<(Unbacked, String, bool)> {
+    if super::Family::of_layout(v) != Some(super::Family::FreeBsd) {
+        return vec![];
+    }
+    let mounts = v.arr_at(&["storage", "mounts"]);
+    let used = |n: &str| {
+        let on = |m: &Value| m.arr_at(&["stands_on"]).iter().any(|x| x.as_str() == Some(n));
+        mounts.iter().any(|m| m.get_str("device") == Some(n) || on(m))
+            || ["fstab", "swaps"].into_iter().any(|k| {
+                let mut all = v.arr_at(&["storage", k]).iter();
+                all.any(|e| [e.get_str("resolves_to"), e.get_str("device")].contains(&Some(n)))
+            })
+    };
+    let set = |p: &Value, k: &str| p.get(k).is_some_and(|x| !x.is_null());
+    let parts = v.arr_at(&["storage", "disks"]).iter();
+    parts
+        .flat_map(|d| d.arr_at(&["partitions"]))
+        .filter(|p| {
+            let ty = p.get_str("type").unwrap_or_default();
+            p.get("content").is_some_and(Value::is_null)
+                && !["boot_code", "esp_image", "raw_partition", "geli", "label_partitions"]
+                    .iter()
+                    .any(|k| set(p, k))
+                && !no_files(ty)
+        })
+        .filter_map(|p| {
+            let dev = p.get_str("name").filter(|n| !used(n))?;
+            let named = p.str_at(&["unrecognised", "type"]);
+            let lost = Unbacked {
+                dev: dev.to_string(),
+                mount: String::new(),
+                lack: Lack::Unmounted,
+                why: "nothing had it mounted when the dump was made, so no backup of files has what is on it".into(),
+                copy: "its only copy",
+                then: "erase it and leave its place EMPTY".into(),
+                way: None,
+                accepted: "with its place left empty",
+            };
+            let is = named.unwrap_or("something that bko-holt doesn't recognise");
+            Some((lost, is.to_string(), set(p, "unrecognised")))
+        })
+        .collect()
+}
+
 /// The `unmounted` of V, a `FreeBSD` dump, for `only_copy`: each with what it
 /// is ("ufs \"old\""), and whether it is another system's.  None of any other's.
 pub(crate) fn lost(v: &Value) -> Vec<(Unbacked, String, bool)> {
@@ -373,6 +456,13 @@ pub(crate) fn lost(v: &Value) -> Vec<(Unbacked, String, bool)> {
         (lost, u.is, u.foreign)
     })
     .collect()
+}
+
+/// `dump`'s warning of the `unknown` of V, the whole dump.
+pub(super) fn warn_unknown(sys: &Sys, v: &Value) {
+    for (x, is, _) in unknown(v).into_iter().filter(|(.., seen)| *seen) {
+        sys.warn(format!("{}: it holds {is}: a backup made here doesn't have what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", x.dev));
+    }
 }
 
 /// `dump`'s warning of the `unmounted` of STORAGE: at the restore it is too
@@ -588,6 +678,25 @@ impl crate::load::commands::Builder<'_> {
                 },
                 None => on.is_some() && !needed && self.fstab_real_mount_point(e, file).is_none(),
             }
+    }
+
+    /// Notes of the `unknown` partitions that the dump saw something on; their
+    /// names.
+    pub(crate) fn unknown_beside_freebsd(&mut self) -> Vec<String> {
+        let all = unknown(&self.layout.v).into_iter();
+        let all = all.filter(|(x, _, seen)| *seen && self.names.dev(&x.dev).is_some());
+        let mut out = Vec::new();
+        for (x, is, _) in all.collect::<Vec<_>>() {
+            let src = x.dev;
+            let text = format!("{src}: WARNING: it holds {is}, and comes back EMPTY: a backup made on FreeBSD doesn't have what was on it, and whatever the target holds there is erased. If it holds data, back it up from its own system before restoring onto that disk");
+            self.coded_note(
+                Note::new(NoteCode::NotRestored, text)
+                    .with("device", src.as_str())
+                    .with("what", "unmounted_fs"),
+            );
+            out.push(src);
+        }
+        out
     }
 
     /// Whether SRC, with content of type TY, is another system's on a
@@ -855,6 +964,53 @@ pub(super) fn by_serial(e: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::sys::FakeRunner;
+
+    /// Leftovers in a partition whose type holds no files aren't an only copy,
+    /// neither for `dump` nor for `load`: each GPT and MBR type of them.
+    #[test]
+    fn types_that_hold_no_files_are_never_unknown() {
+        let junk = crate::bytes::MemSource(vec![0x5a; 8192]);
+        let plan = |ty: &str| {
+            let v = format!(
+                r#"{{"os": {{"family": "freebsd"}}, "storage": {{"disks": [{{"name": "ada0", "partitions": [
+                    {{"name": "ada0p1", "type": "{ty}", "content": null, "unrecognised": {{"type": null}}}}]}}]}}}}"#
+            );
+            unknown(&crate::json::parse(&v).unwrap()).len()
+        };
+        for ty in [
+            // MidnightBSD's data; ZFS on Solaris (/usr); an MBR's NTFS.
+            "85d5e45a-237c-11e1-b4b3-e89a8f7fc3a7",
+            "6a898cc3-1dd2-11b2-99a6-080020736631",
+            "0x07",
+        ] {
+            assert!(unrecognised(ty, &junk).is_some() && plan(ty) == 1, "{ty}");
+        }
+        for ty in [
+            // BIOS boot, PReP (GPT, MBR), Microsoft's reserved, ZFS's reserved.
+            "21686148-6449-6e6f-744e-656564454649",
+            "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
+            "0x41",
+            "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+            "6a945a3b-1dd2-11b2-99a6-080020736631",
+            // Swap: Linux (GPT, MBR), FreeBSD, MidnightBSD, NetBSD, Solaris.
+            "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+            "0x82",
+            "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
+            "85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7",
+            "49f48d32-b10e-11dc-b99b-0019d1879648",
+            "6a87c46f-1dd2-11b2-99a6-080020736631",
+            // An MBR's extended ones; FreeBSD's and MidnightBSD's boot.
+            "0x05",
+            "0x0f",
+            "0x85",
+            "83bd6b9d-7f41-11dc-be0b-001560b84f0f",
+            "85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7",
+        ] {
+            assert!(unrecognised(ty, &junk).is_none() && plan(ty) == 0, "{ty}");
+            let upper = ty.to_uppercase().replace("0X", "0x");
+            assert!(unrecognised(&upper, &junk).is_none(), "{upper}");
+        }
+    }
 
     /// `kern.geom.conftxt` as FreeBSD 15.1 printed it (2026-12-28): two disks
     /// with a mirror per partition, a disk with an MBR and a BSD disklabel in

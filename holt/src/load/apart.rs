@@ -304,7 +304,7 @@ pub(crate) fn on_disk(layout: &Layout, n: &str) -> Option<String> {
 
 /// Whether DEV has nothing but zeroes (or an erased flash's ones) where the
 /// partition stage clears a new partition, or can't be read there.
-fn blank(dev: &dyn ByteSource) -> bool {
+pub(crate) fn blank(dev: &dyn ByteSource) -> bool {
     const STEP: u64 = 64 << 10;
     let size = dev.size();
     let head = 0..size.min(ZERO_HEAD);

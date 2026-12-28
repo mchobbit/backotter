@@ -1694,7 +1694,9 @@ pub(crate) fn only_copy_problems(
 ) -> Vec<Problem> {
     let (mut out, mut lvs) = (Vec::new(), Vec::new());
     let beside = crate::other::geom::lost(&layout.v);
-    if built.unbacked.is_empty() && built.closed.is_empty() && beside.is_empty() {
+    let unknown = crate::other::geom::unknown(&layout.v);
+    let none = built.unbacked.is_empty() && built.closed.is_empty();
+    if none && beside.is_empty() && unknown.is_empty() {
         return out;
     }
     let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
@@ -1709,6 +1711,11 @@ pub(crate) fn only_copy_problems(
         let said = built.closed.contains(&x.dev) || opts.accept_empty.contains(&x.dev);
         if !said && !super::left_out::is(layout, &x.dev) {
             out.extend(freebsd_lost(fam, layout, sys, &wiped, wipes, (x, is, *foreign)));
+        }
+    }
+    for (x, is, seen) in unknown.iter().filter(|_| wipes) {
+        if !opts.accept_empty.contains(&x.dev) && !super::left_out::is(layout, &x.dev) {
+            out.extend(freebsd_unknown(layout, sys, &wiped, (x, is, *seen)));
         }
     }
     let apart = apart::all(layout);
@@ -1784,6 +1791,76 @@ pub(crate) fn only_copy_problems(
     out
 }
 
+/// Where SRC, source disk D or a partition of it, was, on each target of WIPED
+/// that may be D itself: D's own target, unless that is known to be another
+/// disk, and any that is known to be D (two disks that `--map` swaps).
+fn own_places<'a>(
+    (d, src): (&Disk, &str),
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+) -> Vec<(&'a TargetDisk, &'a BlockDev)> {
+    use super::target::{known_same, other_disk};
+    let part = d.parts.iter().find(|p| p.name == src);
+    let begins = part.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
+    wiped
+        .iter()
+        .filter(|(o, t)| known_same(d, &t.b) || o.name == d.name && !other_disk(d, &t.b))
+        .filter_map(|(_, t)| {
+            let at = match begins {
+                None => Some(&t.b),
+                Some(_) => t.parts.iter().find(|p| p.start_sectors == begins),
+            };
+            Some((*t, at?))
+        })
+        .collect()
+}
+
+/// `only_copy_problems`' problem for X, a partition of a `FreeBSD` dump that
+/// holds IS (`geom::unknown`), where its place on its own disk (`own_places`)
+/// isn't blank, or can't be read.  SEEN: the dump saw something there; else it
+/// was blank then (an older dump doesn't say), and what is there is newer.
+fn freebsd_unknown(
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    (x, is, seen): (&Unbacked, &str, bool),
+) -> Option<Problem> {
+    let (dev, accepted) = (&x.dev, x.accepted);
+    own_places((disk_of(layout, dev)?, dev), wiped).into_iter().find_map(|(t, b)| {
+        let (blank, why) = super::target::read_dev(sys, b, |f| apart::blank(f));
+        let on = t.path();
+        let (text, why) = if blank == Some(false) {
+            let now = if seen {
+                format!("it held {is}, and /dev/{}, its place, isn't blank right now, but", b.name)
+            } else {
+                format!("the dump names nothing on it, but something is on /dev/{}, its place, now;", b.name)
+            };
+            let text = format!(
+                "{dev}: {now} {}; {}",
+                x.reason(false),
+                x.todo(dev, &on, false)
+            );
+            (text, None)
+        } else {
+            let why = why?;
+            let what = if seen {
+                format!("what it held ({is}) is still")
+            } else {
+                "something is there now,".to_string()
+            };
+            let text = format!(
+                "{dev}: {why}, so it isn't known whether {what} on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+                x.reason(false)
+            );
+            (text, Some(why))
+        };
+        let p = x.problem(text, dev, t, "");
+        Some(match why {
+            Some(why) => p.with("unread", why.as_str()),
+            None => p.with("undated", true),
+        })
+    })
+}
+
 /// `only_copy_problems`' problem for X of a `FreeBSD` dump (`geom::lost`: what
 /// it IS, whether it is FOREIGN), where a target of WIPED holds it right now,
 /// or its place there can't be read.  By its type and UUID; what has none (a
@@ -1819,13 +1896,18 @@ fn freebsd_lost(
         }
         as_dumped(&ty, x.lack, false, c, &here.to_json(), f)
     });
-    let begins = d.parts.iter().find(|p| p.name == *src);
-    let begins = begins.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
-    let there = |t: &TargetDisk, n: &str| {
-        let part = t.parts.iter().find(|p| p.name == n);
-        !super::target::other_disk(d, &t.b) && part.and_then(|p| p.start_sectors) == begins
-    };
-    let held = held.into_iter().find(|(t, n, _)| uuid.is_some() || there(t, n));
+    let held = held.into_iter().next().filter(|_| uuid.is_some());
+    // (What has no UUID: at its own place.)
+    let held = held.or_else(|| {
+        let mut own = own_places((d, src), wiped).into_iter().filter(|_| uuid.is_none());
+        own.find_map(|(t, b)| {
+            let (there, _) = super::target::read_dev(sys, b, |f| {
+                crate::probe::probe_all(f).iter().any(|c| c.kind == ty)
+            });
+            let is = if foreign { FOUND } else { UNSURE };
+            (there == Some(true)).then(|| (t, b.name.clone(), is))
+        })
+    });
     let held = held.or_else(|| {
         let id = uuid.as_ref().filter(|_| !known.get())?;
         let mut all = wiped.iter().filter(|(o, _)| o.name == d.name || !twin(o));
@@ -2436,6 +2518,7 @@ impl Builder<'_> {
                 .any(|x| x.made && x.names.iter().any(|n| n == dev))
             || super::seeds::is_seed(&self.layout.v, dev)
             || crate::other::geom::lost(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
+            || crate::other::geom::unknown(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
     }
 
     /// The same of what is beside an own tree.

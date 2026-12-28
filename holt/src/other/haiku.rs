@@ -435,99 +435,106 @@ pub fn parse_df_volume(text: &str, target: &str) -> Option<(u64, u64, u64)> {
     Some((total.checked_mul(block)?, free, free))
 }
 
+/// `bko-holt dump` on Haiku.
 pub fn report(
     sys: &Sys,
     fam: Family,
     os: Option<&crate::osrel::OsRelease>,
     generated: &str,
 ) -> Value {
+    // autorewritten
     let hostname = sys.run("hostname", &[]).map(|s| s.trim().to_string());
     let df = parse_df(&super::listed(sys, "df", &[], super::NO_MOUNTS));
-    let dev_name = |dev: &str| -> Option<String> {
-        let (dir, idx) = dev.rsplit_once('/')?;
-        Some(format!("{}_{idx}", name_of(dir)))
-    };
-    let mounted_at = |name: &str| -> Vec<String> {
-        df.iter()
-            .filter(|m| dev_name(&m.2).as_deref() == Some(name))
-            .map(|m| m.0.clone())
-            .collect()
-    };
-    let mut all: Vec<(RawDisk, Option<Table>, Vec<Value>)> = Vec::new();
-    for d in disks(sys) {
-        let Ok(src) = FileSource::open_sized(&sys.p(&d.path), d.size) else {
-            sys.warn(format!("{}: can't read the disk", d.path));
-            continue;
-        };
-        let (t, found) = read_disk(&src, &d, &|n, t| part_name(&d, n, t));
-        sys.warn_unread(&d.path, &src);
-        // An ESP not mounted (so not in the backup) is kept as its bytes,
-        // as the other systems' dumps keep theirs (super::esp_image): load
-        // writes it back with the table instead of formatting it empty.
-        let parts: Vec<Value> = found
-            .iter()
-            .map(|f| {
-                let mut extra = Obj::new();
-                super::esp_image(&src, f, &mounted_at(&f.name), &mut extra);
-                found_json(f, mounted_at(&f.name), extra)
-            })
-            .collect();
-        all.push((d, t, parts));
-    }
-    let mut disks_json = Vec::new();
-    for (d, t, parts) in all {
-        let mut o = super::disk_obj(&d, "disk", Obj::new())
-            .set("partition_table", super::table_json(t.as_ref(), &d))
-            .set("partitions", parts);
-        if let Some(t) = &t {
-            o.put("boot_code", super::boot_code_json(t));
-        }
-        o.put("mounted_at", mounted_at(&d.name));
-        disks_json.push(o.build());
-    }
-    let mut mounts_json: Vec<Value> = df
+    let disks: Vec<Value> = disks(sys)
         .iter()
-        .map(|m| {
+        .filter_map(|d| disk_json(sys, d, &df))
+        .collect();
+    let mut mounts: Vec<Value> = df
+        .iter()
+        .map(|(mount_point, fstype, device)| {
             Obj::new()
-                .set("target", m.0.as_str())
-                .set("source", m.2.as_str())
-                .set("fstype", m.1.as_str())
-                .set("device", dev_name(&m.2))
+                .set("target", mount_point.as_str())
+                .set("source", device.as_str())
+                .set("fstype", fstype.as_str())
+                .set("device", mounted_name(device))
                 .build()
         })
         .collect();
     // Each mount's size and space used (RT10m).
-    super::add_usage(&mut mounts_json, |t| usage(sys, t));
+    super::add_usage(&mut mounts, |target| usage(sys, target));
     // The boot volume, mounted at /boot, is the restored system's /.
     let fstab: Vec<Value> = df
         .iter()
-        .filter(|m| m.0 == "/boot" && m.1 == "bfs")
-        .map(|m| {
+        .filter(|(mount_point, fstype, _)| mount_point == "/boot" && fstype == "bfs")
+        .map(|(_, _, device)| {
             Obj::new()
-                .set("spec", m.2.as_str())
+                .set("spec", device.as_str())
                 .set("file", "/")
                 .set("type", "bfs")
                 .set("options", "")
                 .set("freq", 0)
                 .set("passno", 0)
-                .set("resolves_to", dev_name(&m.2))
+                .set("resolves_to", mounted_name(device))
                 .set("made_up", true)
                 .build()
         })
         .collect();
     let storage = Obj::new()
-        .set("disks", disks_json)
-        .set("mounts", mounts_json)
+        .set("disks", disks)
+        .set("mounts", mounts)
         .set("swaps", Vec::<Value>::new())
         .set("fstab", fstab);
-    let boot = Obj::new().set(
-        "loader",
-        Obj::new().set("name", "haiku").set("firmware", "bios").set(
-            "evidence",
-            vec!["Haiku's MBR and BFS boot block (makebootable)".to_string()],
-        ),
-    );
+    let evidence = vec!["Haiku's MBR and BFS boot block (makebootable)".to_string()];
+    let loader = Obj::new()
+        .set("name", "haiku")
+        .set("firmware", "bios")
+        .set("evidence", evidence);
+    let boot = Obj::new().set("loader", loader);
     super::frame(sys, fam, os, generated, hostname, "bios", storage, boot)
+}
+
+/// Disk `d`'s part of the report, with where DF (`parse_df`) has it and its
+/// partitions mounted.  None, with a warning, when it can't be opened.
+fn disk_json(sys: &Sys, d: &RawDisk, df: &[(String, String, String)]) -> Option<Value> {
+    // autorewritten
+    let Ok(src) = FileSource::open_sized(&sys.p(&d.path), d.size) else {
+        sys.warn(format!("{}: can't read the disk", d.path));
+        return None;
+    };
+    let (table, found) = read_disk(&src, d, &|n, t| part_name(d, n, t));
+    sys.warn_unread(&d.path, &src);
+    let mounted_at = |name: &str| -> Vec<String> {
+        df.iter()
+            .filter(|(_, _, device)| mounted_name(device).as_deref() == Some(name))
+            .map(|(mount_point, _, _)| mount_point.clone())
+            .collect()
+    };
+    let partitions: Vec<Value> = found
+        .iter()
+        .map(|f| {
+            let mounted_at = mounted_at(&f.name);
+            // An ESP not mounted (so not in the backup) is kept as its bytes,
+            // as the other systems' dumps keep theirs (super::esp_image): load
+            // writes it back with the table instead of formatting it empty.
+            let mut esp = Obj::new();
+            super::esp_image(&src, f, &mounted_at, &mut esp);
+            found_json(f, mounted_at, esp)
+        })
+        .collect();
+    let json = super::disk_obj(d, "disk", Obj::new())
+        .set("partition_table", super::table_json(table.as_ref(), d))
+        .set("partitions", partitions)
+        .set_some("boot_code", table.as_ref().map(super::boot_code_json))
+        .set("mounted_at", mounted_at(&d.name));
+    Some(json.build())
+}
+
+/// The name of a mount's device in df, a partition's as `part_name` gives
+/// it.  Unlike `dev_name` it has one for a device outside /dev/disk too:
+/// `_dev_x` for /dev/x.
+fn mounted_name(device: &str) -> Option<String> {
+    let (disk, node) = device.rsplit_once('/')?;
+    Some(format!("{}_{node}", name_of(disk)))
 }
 
 #[cfg(test)]

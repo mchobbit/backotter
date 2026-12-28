@@ -349,80 +349,12 @@ impl Builder<'_> {
     /// What version 1 doesn't restore on ostree (plan problems), and what
     /// it restores untested (notes).
     fn ostree_problems(&mut self, o: &Value) {
-        let get = |p: &[&str]| o.at(p).and_then(Value::as_str).map(str::to_string);
-        let unread: Vec<&str> = o
-            .get("unread")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        if !unread.is_empty() {
-            self.notes.push(format!("ostree: the dump couldn't read {}, so whether fs-verity is asked for can't be told; the archiver doesn't keep it: if it is, the restored system won't boot, or ostree won't take its restored objects", unread.join(" and ")));
-        }
-        match get(&["prepare_root", "composefs"]).as_deref() {
-            Some(m @ ("verity" | "signed")) => self.problems.push(format!(
-                "ostree: prepare-root.conf has composefs enabled = {m}, which needs fs-verity on the repository's objects; the archiver doesn't keep fs-verity, so the restored system wouldn't boot"
-            )),
-            None if unread.iter().any(|f| f.ends_with("/prepare-root.conf")) => {}
-            Some("maybe") | None => self.notes.push(
-                "ostree: composefs is enabled = maybe (or left to ostree's default): the restored objects have no fs-verity, so composefs mounts without it".into(),
-            ),
-            _ => {}
-        }
-        match o.at(&["repo", "ex_fsverity"]) {
-            Some(v) if v.get("required").and_then(Value::as_str) == Some("true") => self.problems.push(
-                "ostree: the repository's config has [ex-fsverity] required=true; the archiver doesn't keep fs-verity, so ostree would refuse the restored objects".into(),
-            ),
-            Some(v) if v.as_object().is_some() => self.notes.push("ostree: the repository's config has an [ex-fsverity] section; the restored objects have no fs-verity".into()),
-            _ => {}
-        }
+        // autorewritten
+        self.ostree_fsverity_problems(o);
         if !self.layout.uefi() {
             self.problems.push("ostree with BIOS boot isn't restored yet: bootupd's core.img is in the BIOS boot partition, which isn't copied".into());
         }
-        // LUKS and LVM: restored only on openKylin, which makes its own
-        // initramfs into ostree's bootcsum directory (its ostree-aware
-        // update-initramfs, boot.ostree.update_initramfs_ostree): its
-        // crypttab, cryptroot and LVM's config are inside that image, which
-        // comes back byte for byte with /boot and opens what the restore
-        // made with the source's UUIDs.  Elsewhere (Fedora's atomic
-        // desktops, Bazzite: the image's own dracut initramfs, rd.luks.uuid=
-        // and rd.lvm.lv= in the BLS options; another ostree system with an
-        // update-initramfs like kylin's) it's untested, and refused.
-        let own_initramfs = o.get("update_initramfs_ostree") == Some(&Value::Bool(true));
-        let ith = own_initramfs && self.layout.str_at(&["os", "id"]) == Some(OPENKYLIN);
-        // That image, made by initramfs-tools with MODULES=dep, has the
-        // drivers of the disk it was made on only, and nothing remakes it.
-        if own_initramfs && self.layout.str_at(&["boot", "initramfs", "modules"]) == Some("dep") {
-            self.ostree_modules_dep_problems();
-        }
-        let crypttab = self
-            .layout
-            .arr(&["storage", "crypttab"])
-            .iter()
-            .any(|e| e.get("name").is_some());
-        if any_content(self.layout, "crypto_LUKS") || crypttab {
-            if ith {
-                self.ostree_luks_problems();
-            } else {
-                self.problems.push("ostree with LUKS isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
-            }
-        }
-        if any_content(self.layout, "LVM2_member")
-            || !self
-                .layout
-                .arr(&["storage", "lvm", "volume_groups"])
-                .is_empty()
-        {
-            if ith {
-                self.notes.push("ostree with LVM: the volume groups are made again with their names and UUIDs; LVM's config (and a devices file, if any) comes back as restored, in the deployments' etc and inside the initramfs, which nothing remakes".into());
-            } else {
-                self.problems.push(
-                    "ostree with LVM isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its devices file is in a deployment's etc"
-                        .into(),
-                );
-            }
-        }
+        self.ostree_storage_problems(o);
         let absent = absent_mount_points(self.layout);
         if !absent.is_empty() {
             self.notes.push(format!(
@@ -430,20 +362,87 @@ impl Builder<'_> {
                 absent.join(", ")
             ));
         }
-        let fstab = |f: &str| {
-            self.layout
-                .arr(&["storage", "fstab"])
-                .iter()
-                .any(|e| e.get("file").and_then(Value::as_str) == Some(f))
-        };
-        if !fstab("/") {
+        let fstab = self.layout.arr(&["storage", "fstab"]);
+        let mounts = |file: &str| fstab.iter().any(|e| e.get_str("file") == Some(file));
+        if !mounts("/") {
             self.problems.push("ostree without `/` in fstab (bootc install to-disk, Fedora CoreOS) isn't restored: the physical root can't be told".into());
         }
-        if !fstab("/boot") {
+        if !mounts("/boot") {
             self.problems.push("ostree without a separate /boot in fstab isn't restored yet: the loader entries' paths are then inside the physical root".into());
         }
-        if o.get("bootupd_state") != Some(&Value::Bool(true)) {
+        if o.get_bool("bootupd_state") != Some(true) {
             self.notes.push("ostree: no /boot/bootupd-state.json, so this /boot and ESP weren't written by bootupd; they're restored as they were, but only bootupd's layout is tested".into());
+        }
+    }
+
+    /// fs-verity, which the archiver doesn't keep: asked for by
+    /// prepare-root.conf's composefs or by the repository's config, or
+    /// perhaps by a file the dump couldn't read.
+    fn ostree_fsverity_problems(&mut self, o: &Value) {
+        // autorewritten
+        let unread: Vec<&str> = o
+            .arr_at(&["unread"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if !unread.is_empty() {
+            self.notes.push(format!("ostree: the dump couldn't read {}, so whether fs-verity is asked for can't be told; the archiver doesn't keep it: if it is, the restored system won't boot, or ostree won't take its restored objects", unread.join(" and ")));
+        }
+        match o.str_at(&["prepare_root", "composefs"]) {
+            Some(mode @ ("verity" | "signed")) => self.problems.push(format!(
+                "ostree: prepare-root.conf has composefs enabled = {mode}, which needs fs-verity on the repository's objects; the archiver doesn't keep fs-verity, so the restored system wouldn't boot"
+            )),
+            // Which it is can't be told: the note above says so.
+            None if unread.iter().any(|f| f.ends_with("/prepare-root.conf")) => {}
+            Some("maybe") | None => self.notes.push(
+                "ostree: composefs is enabled = maybe (or left to ostree's default): the restored objects have no fs-verity, so composefs mounts without it".into(),
+            ),
+            Some(_) => {}
+        }
+        match o.at(&["repo", "ex_fsverity"]) {
+            Some(section) if section.get_str("required") == Some("true") => self.problems.push(
+                "ostree: the repository's config has [ex-fsverity] required=true; the archiver doesn't keep fs-verity, so ostree would refuse the restored objects".into(),
+            ),
+            Some(Value::Obj(_)) => self.notes.push("ostree: the repository's config has an [ex-fsverity] section; the restored objects have no fs-verity".into()),
+            _ => {}
+        }
+    }
+
+    /// LUKS and LVM: restored only on openKylin, which makes its own
+    /// initramfs into ostree's bootcsum directory (its ostree-aware
+    /// update-initramfs, `boot.ostree.update_initramfs_ostree`): its
+    /// crypttab, cryptroot and LVM's config are inside that image, which
+    /// comes back byte for byte with /boot and opens what the restore
+    /// made with the source's UUIDs.  Elsewhere (Fedora's atomic
+    /// desktops, Bazzite: the image's own dracut initramfs, rd.luks.uuid=
+    /// and rd.lvm.lv= in the BLS options; another ostree system with an
+    /// update-initramfs like kylin's) it's untested, and refused.
+    fn ostree_storage_problems(&mut self, o: &Value) {
+        // autorewritten
+        let layout = self.layout;
+        let own_initramfs = o.get_bool("update_initramfs_ostree") == Some(true);
+        // That image, made by initramfs-tools with MODULES=dep, has the
+        // drivers of the disk it was made on only, and nothing remakes it.
+        if own_initramfs && layout.str_at(&["boot", "initramfs", "modules"]) == Some("dep") {
+            self.ostree_modules_dep_problems();
+        }
+        let restored = own_initramfs && layout.str_at(&["os", "id"]) == Some(OPENKYLIN);
+
+        let crypttab = layout.arr(&["storage", "crypttab"]);
+        let luks = any_content(layout, "crypto_LUKS")
+            || crypttab.iter().any(|entry| entry.get("name").is_some());
+        if luks && restored {
+            self.ostree_luks_problems();
+        } else if luks {
+            self.problems.push("ostree with LUKS isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
+        }
+
+        let groups = layout.arr(&["storage", "lvm", "volume_groups"]);
+        let lvm = any_content(layout, "LVM2_member") || !groups.is_empty();
+        if lvm && restored {
+            self.notes.push("ostree with LVM: the volume groups are made again with their names and UUIDs; LVM's config (and a devices file, if any) comes back as restored, in the deployments' etc and inside the initramfs, which nothing remakes".into());
+        } else if lvm {
+            self.problems.push("ostree with LVM isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its devices file is in a deployment's etc".into());
         }
     }
 
@@ -465,70 +464,33 @@ impl Builder<'_> {
     /// (`crypttab_spec_kept`): the image's crypttab
     /// names it as the source's hardware had it.
     fn ostree_luks_problems(&mut self) {
-        if let Some((file, ..)) = self.layout.encrypt_hook_key() {
+        // autorewritten
+        let layout = self.layout;
+        if let Some((file, ..)) = layout.encrypt_hook_key() {
             self.problems.push(format!("ostree: mkinitcpio's encrypt hook opens the root container with {file} (FILES=); on ostree only a passphrase is restored: the boot stage adds no keyslot for it"));
         }
-        let lvs = lv_paths(self.layout);
-        for e in self.layout.arr(&["storage", "crypttab"]).to_vec() {
-            let name = e
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("?")
-                .to_string();
-            let spec = e.get("device").and_then(Value::as_str).unwrap_or("");
-            if !crypttab_spec_kept(spec, &lvs) {
-                self.problems.push(format!(
-                    "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID=, PARTLABEL=, LABEL= or a logical volume's path) is restored: a device path names the source's hardware"
-                ));
-            }
-            if let Some(k) = e
-                .get("key_file")
-                .and_then(Value::as_str)
-                .filter(|k| !matches!(*k, "none" | "-" | ""))
-            {
-                self.problems.push(format!(
-                    "ostree: crypttab's {name} opens with the key file {k:?}; on ostree only a passphrase (key field none) is restored: the boot stage adds no keyslot for a key file, which is in a deployment's etc, not at its path in the restored tree"
-                ));
-            }
-            let opts: Vec<String> = e
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            if let Some(o) = opts.iter().find(|o| {
-                ["tpm2-device", "fido2-device", "pkcs11-uri"]
-                    .iter()
-                    .any(|k| o.split('=').next() == Some(*k))
-            }) {
-                self.problems.push(format!(
-                    "ostree: crypttab's {name} has {o}; a token's unlocking on ostree is untested"
-                ));
-            }
+        let lvs = lv_paths(layout);
+        for entry in layout.arr(&["storage", "crypttab"]) {
+            self.ostree_crypttab_problems(entry, &lvs);
         }
-        for c in all_devices(&self.layout.v)
-            .filter_map(|x| x.get("content"))
-            .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
+        for luks in all_devices(&layout.v)
+            .filter_map(|device| device.get("content"))
+            .filter(|content| content.get_str("type") == Some("crypto_LUKS"))
         {
-            let types: Vec<&str> = c
-                .get("tokens")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|t| t.get("type").and_then(Value::as_str))
+            let tokens: Vec<&str> = luks
+                .arr_at(&["tokens"])
+                .iter()
+                .filter_map(|token| token.get_str("type"))
                 .collect();
-            if !types.is_empty() {
+            if !tokens.is_empty() {
                 self.problems.push(format!(
                     "ostree: the LUKS2 container {} has tokens ({}); a token's unlocking on ostree is untested",
-                    c.get("uuid").and_then(Value::as_str).unwrap_or("?"),
-                    types.join(", ")
+                    luks.get_str("uuid").unwrap_or("?"),
+                    tokens.join(", ")
                 ));
             }
         }
-        if self
-            .layout
+        if layout
             .v
             .at(&["boot", "packages", "cryptsetup-initramfs"])
             .is_none_or(Value::is_null)
@@ -536,6 +498,36 @@ impl Builder<'_> {
             self.problems.push("ostree with LUKS: no cryptsetup-initramfs among the packages, so the restored initramfs has no cryptroot bko-holt knows to unlock the container with".into());
         }
         self.notes.push("ostree with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot by the initramfs restored as it was (initramfs-tools' cryptroot, with its crypttab and any keyscript inside it); nothing is remade".into());
+    }
+
+    /// What of a crypttab ENTRY the restored initramfs couldn't use: its
+    /// device, its key file, its token (`ostree_luks_problems`).  LVS as
+    /// `crypttab_spec_kept`'s.
+    fn ostree_crypttab_problems(&mut self, entry: &Value, lvs: &[String]) {
+        // autorewritten
+        let name = entry.get_str("name").unwrap_or("?");
+        let spec = entry.get_str("device").unwrap_or("");
+        if !crypttab_spec_kept(spec, lvs) {
+            self.problems.push(format!(
+                "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID=, PARTLABEL=, LABEL= or a logical volume's path) is restored: a device path names the source's hardware"
+            ));
+        }
+        let key = entry.get_str("key_file").unwrap_or("none");
+        if !matches!(key, "none" | "-" | "") {
+            self.problems.push(format!(
+                "ostree: crypttab's {name} opens with the key file {key:?}; on ostree only a passphrase (key field none) is restored: the boot stage adds no keyslot for a key file, which is in a deployment's etc, not at its path in the restored tree"
+            ));
+        }
+        let is_token = |option: &&str| {
+            let word = option.split('=').next();
+            matches!(word, Some("tpm2-device" | "fido2-device" | "pkcs11-uri"))
+        };
+        let mut options = entry.arr_at(&["options"]).iter().filter_map(Value::as_str);
+        if let Some(option) = options.find(is_token) {
+            self.problems.push(format!(
+                "ostree: crypttab's {name} has {option}; a token's unlocking on ostree is untested"
+            ));
+        }
     }
 
     /// initramfs-tools' MODULES=dep on an ostree system that makes its own
@@ -549,36 +541,36 @@ impl Builder<'_> {
     /// controller's driver (ahci or `ata_piix`, uas or usb-storage, an HBA's)
     /// the dump doesn't record: a note says so.
     fn ostree_modules_dep_problems(&mut self) {
-        let disks = self.layout.arr(&["storage", "disks"]).to_vec();
+        // autorewritten
+        let why = "initramfs.conf has MODULES=dep, so the restored initramfs (remade by nothing on ostree) has the storage drivers of the source's disk only";
+        let fix = "restore to a disk on the source's transport, or set MODULES=most on the source, run update-initramfs -u and back up again";
+        let layout = self.layout;
         let mapping = self.names.mapping;
         for (src, tgt) in &mapping.pairs {
-            if !self.layout.disk(src).is_some_and(|d| d.used) {
+            if !layout.disk(src).is_some_and(|disk| disk.used) {
                 continue;
             }
-            let from = disks
+            let from = layout
+                .arr(&["storage", "disks"])
                 .iter()
-                .find(|d| d.get("name").and_then(Value::as_str) == Some(src.as_str()))
-                .and_then(|d| d.get("transport"))
-                .and_then(Value::as_str)
-                .filter(|x| !x.is_empty());
-            let why = "initramfs.conf has MODULES=dep, so the restored initramfs (remade by nothing on ostree) has the storage drivers of the source's disk only";
-            let fix = "restore to a disk on the source's transport, or set MODULES=most on the source, run update-initramfs -u and back up again";
+                .find(|disk| disk.get_str("name") == Some(src.as_str()))
+                .and_then(|disk| disk.get_str("transport"))
+                .filter(|transport| !transport.is_empty());
             match (from, mapping.transport_of(tgt)) {
                 (None, _) => self.problems.push(format!(
                     "ostree: {why}, and the dump doesn't say which transport {src} hangs off: {fix}"
                 )),
-                (Some(f), None) => self.problems.push(format!(
-                    "ostree: {why} ({src}: {f}), and the transport (driver) of /dev/{tgt} can't be told here: {fix}"
+                (Some(from), None) => self.problems.push(format!(
+                    "ostree: {why} ({src}: {from}), and the transport (driver) of /dev/{tgt} can't be told here: {fix}"
                 )),
-                (Some(f), Some(t)) if f != t => self.problems.push(format!(
-                    "ostree: {why} ({src}: {f}), and /dev/{tgt} is {t}: it wouldn't find its root there; {fix}"
+                (Some(from), Some(to)) if from != to => self.problems.push(format!(
+                    "ostree: {why} ({src}: {from}), and /dev/{tgt} is {to}: it wouldn't find its root there; {fix}"
                 )),
-                (Some(f), Some(_)) if !matches!(f, "nvme" | "virtio" | "virtio-scsi" | "xen") => {
-                    self.notes.push(format!(
-                        "ostree: initramfs.conf has MODULES=dep: {src} and /dev/{tgt} are both {f}, but the host controller's driver isn't in the dump; if it differs, the restored initramfs (remade by nothing on ostree) won't find its root"
-                    ));
-                }
-                _ => {}
+                // The same transport, which names the driver.
+                (Some("nvme" | "virtio" | "virtio-scsi" | "xen"), Some(_)) => {}
+                (Some(bus), Some(_)) => self.notes.push(format!(
+                    "ostree: initramfs.conf has MODULES=dep: {src} and /dev/{tgt} are both {bus}, but the host controller's driver isn't in the dump; if it differs, the restored initramfs (remade by nothing on ostree) won't find its root"
+                )),
             }
         }
     }

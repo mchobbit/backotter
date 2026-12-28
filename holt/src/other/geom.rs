@@ -375,6 +375,52 @@ impl crate::load::commands::Builder<'_> {
     }
 }
 
+/// The driver a disk's name is of: "ada" of ada0; nvd is NVMe's nda.
+fn driver(disk: &str) -> &str {
+    match disk.trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "nvd" => "nda",
+        d => d,
+    }
+}
+
+/// `load`'s warning of the lines of FSTAB that name a partition by a disk of
+/// another driver than the new one's (PAIRS, source and target): /dev/ada0p2
+/// on what is nda0 now.  FreeBSD's installer writes such lines, and nothing
+/// finds the root by them after a change from SATA to NVMe.
+pub(super) fn renamed_disks(fstab: &[Value], pairs: &[(String, String)]) -> Option<String> {
+    let other = |e: &Value| -> Option<(String, String, String)> {
+        let (file, spec, on) = (
+            e.get_str("file")?,
+            e.get_str("spec")?,
+            e.get_str("resolves_to")?,
+        );
+        let (old, new) = pairs.iter().find(|(old, new)| {
+            let rest = on.strip_prefix(old.as_str());
+            rest.is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
+                && driver(old) != driver(new.trim_start_matches("/dev/"))
+        })?;
+        let name = spec.strip_prefix("/dev/")?;
+        // (By the disk's own name, or NVMe's other one.)
+        let by_disk = driver(name.split(['p', 's', '.']).next()?) == driver(old);
+        let starts = !e
+            .get_str("options")
+            .unwrap_or_default()
+            .split(',')
+            .any(|o| matches!(o, "noauto" | "failok"));
+        let new = new.trim_start_matches("/dev/").to_string();
+        (by_disk && starts && file.starts_with('/')).then(|| (file.to_string(), old.clone(), new))
+    };
+    let all: Vec<_> = fstab.iter().filter_map(other).collect();
+    let (_, old, new) = all.first()?;
+    let files: Vec<String> = all.iter().map(|(f, ..)| f.clone()).collect();
+    let stop = if files.iter().any(|f| f == "/") {
+        "stops at a `mountroot>` prompt"
+    } else {
+        "stops in single-user mode"
+    };
+    Some(format!("/etc/fstab names {} by the old disk's name, {old}, and the new disk is another kind of disk, {new} here: the restored system finds no {old} and {stop}. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name {old}. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)", crate::load::plan::and_list(&files)))
+}
+
 /// What `load` says of an fstab line FILE, SPEC, OPTIONS whose device the
 /// dump found on none of its disks: FreeBSD's rc(8) stops in single-user mode
 /// when such a line can't be mounted, unless it is noauto or failok.  None
@@ -453,6 +499,43 @@ mod tests {
             "{w:?}"
         );
         assert!(w[1].starts_with("/old is mounted from /dev/vtbd3a, a partition of the BSD disklabel on vtbd3: bko-holt load doesn't make that again; "), "{w:?}");
+    }
+
+    /// Bsd-night U: the installer's fstab, restored from SATA to NVMe.
+    #[test]
+    fn lines_by_the_name_of_another_kind_of_disk() {
+        let fstab = |lines: &[(&str, &str, &str, &str)]| -> Vec<Value> {
+            lines
+                .iter()
+                .map(|(spec, file, opts, on)| {
+                    crate::json::Obj::new()
+                        .set("spec", *spec)
+                        .set("file", *file)
+                        .set("options", *opts)
+                        .set("resolves_to", *on)
+                        .build()
+                })
+                .collect()
+        };
+        let all = fstab(&[
+            ("/dev/ada0p2", "/", "rw", "ada0p2"),
+            ("/dev/gpt/efiboot0", "/boot/efi", "rw", "ada0p1"),
+            ("/dev/ada0p3", "none", "sw", "ada0p3"),
+            ("/dev/ada0p4.eli", "/home", "rw", "ada0p4"),
+            ("/dev/ada0p5", "/usb", "rw,noauto", "ada0p5"),
+        ]);
+        let to = |old: &str, new: &str| vec![(old.to_string(), new.to_string())];
+        let w = renamed_disks(&all, &to("ada0", "nda0")).unwrap();
+        assert!(w.starts_with("/etc/fstab names / and /home by the old disk's name, ada0, and the new disk is another kind of disk, nda0 here: the restored system finds no ada0 and stops at a `mountroot>` prompt. "), "{w}");
+        assert_eq!(renamed_disks(&all, &to("ada0", "ada3")), None);
+        assert_eq!(renamed_disks(&all, &to("ada01", "nda0")), None);
+        let nvme = fstab(&[("/dev/nvd0p2", "/", "rw", "nda0p2")]);
+        assert_eq!(renamed_disks(&nvme, &to("nda0", "/dev/nda1")), None);
+        let w = renamed_disks(&nvme, &to("nda0", "/dev/vtbd1")).unwrap();
+        assert!(w.contains("the old disk's name, nda0, "), "{w}");
+        let data = fstab(&[("/dev/da1", "/data", "rw", "da1")]);
+        let w = renamed_disks(&data, &to("da1", "ada1")).unwrap();
+        assert!(w.contains("stops in single-user mode"), "{w}");
     }
 
     /// Bsd-night U: what a later mount covers is in no backup.

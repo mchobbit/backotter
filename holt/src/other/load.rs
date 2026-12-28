@@ -1482,6 +1482,11 @@ impl Builder<'_> {
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
+        if fam == Family::FreeBsd {
+            let fstab = self.layout.arr(&["storage", "fstab"]);
+            let named = super::geom::renamed_disks(fstab, &self.names.mapping.pairs);
+            self.notes.extend(named.map(|w| format!("WARNING: {w}")));
+        }
         for e in self.layout.arr(&["storage", "fstab"]) {
             let (Some(file), Some(spec)) = (s(e, "file"), s(e, "spec")) else {
                 continue;

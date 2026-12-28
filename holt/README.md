@@ -419,6 +419,11 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
 - A line by diskid/ holds the old disk's serial number, which a new disk
   hasn't: `dump` and `plan` warn that the restored system may stop in
   single-user mode until that line is changed.
+- fstab, rc.conf and loader.conf come back as they were.  A line that names a
+  partition by its disk (`/dev/ada0p2`, as FreeBSD's installer writes for UFS)
+  finds nothing when the new disk is of another kind (SATA's ada, NVMe's nda,
+  USB's and SCSI's da, virtio's vtbd): `plan` warns, and the lines have to be
+  changed before the first start.  GPT labels (`/dev/gpt/...`) hold on any disk.
 - A line of fstab that wasn't mounted when the dump was made (`noauto`, say)
   isn't mounted for the restore either: what the backup has at that place
   belongs to the file system below it.  Its own files aren't in the backup.

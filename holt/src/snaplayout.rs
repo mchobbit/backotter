@@ -146,44 +146,86 @@ pub struct Ask {
 /// nothing left in OUT (or, when a file appeared there after the check,
 /// that file left as it is).
 pub fn copy(ask: &Ask, out: &Path) -> Result<Value, (E, String)> {
+    // autorewritten
     let f = &ask.fetch;
     let argv = f.argv_path(SYSTEM_PATH);
-    let path = dumped_path(&argv);
-    // What the archiver's dump was given: SNAPSHOT:PATH, or SNAPSHOT PATH.
-    let from = argv
-        .iter()
-        .rposition(|a| a == "dump")
-        .map(|i| argv[i + 1..].join(" "))
-        .unwrap_or_default();
-    let in_snap = format!("snapshot {}'s {SYSTEM_PATH}", f.snapshot);
-    let env = f.env();
-    let body = match crate::luksfetch::run_dump(
-        &argv,
-        &env,
-        SNAPSHOT_SYSTEM_MAX,
-        f.stdin_null,
-        f.asks(),
-    ) {
-        Ok(b) => b,
-        Err(DumpFailed::TooBig(_)) => {
-            return Err((
-                E::SystemRefused,
-                format!(
-                    "{in_snap} ({from}) is bigger than the {} MiB a system.json may be",
-                    SNAPSHOT_SYSTEM_MAX >> 20
-                ),
-            ));
-        }
-        Err(DumpFailed::Fetch { why, said }) => {
-            if says_missing(&said, path) {
-                return Err((
-                    E::NoSystemJson,
-                    format!(
-                        "snapshot {} holds no {SYSTEM_PATH}: a backup made before the backup tool kept the machine's system.json in each snapshot, so its own layout isn't in it (the archiver said: {said})",
-                        f.snapshot
-                    ),
-                ));
-            }
+    let body =
+        crate::luksfetch::run_dump(&argv, &f.env(), SNAPSHOT_SYSTEM_MAX, f.stdin_null, f.asks())
+            .map_err(|failed| not_fetched(f, &argv, failed))?;
+
+    let in_snap = in_snapshot(f);
+    let refused = |why: &str| (E::SystemRefused, format!("{in_snap} {why}"));
+    let system = std::str::from_utf8(&body)
+        .ok()
+        .and_then(|t| crate::json::parse(t).ok())
+        .ok_or_else(|| refused("isn't JSON"))?;
+    let id = machine_of(&system, ask.install_id.as_deref()).map_err(|why| refused(&why))?;
+    let (text, headers) = layout_of(&system, &in_snap)?;
+
+    crate::recoverycmd::write_new(out, text.as_bytes()).map_err(|e| {
+        // O_EXCL: a file there now isn't this one's, and is left as it is.
+        let left = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "something is there now, left as it is"
+        } else {
+            "nothing left there"
+        };
+        (E::CopyFailed, format!("{}: {e} ({left})", out.display()))
+    })?;
+
+    let written = system
+        .get_str("written")
+        .filter(|when| when.len() <= crate::stick::FIELD_MAX);
+    Ok(jsonout::header("bko-holt-snapshot-layout")
+        .set("snapshot", f.snapshot.as_str())
+        .set("from", dump_args(&argv).join(" "))
+        .set("install_id", id)
+        .set("sequence", system.get_u64("sequence"))
+        .set("written", written)
+        .set("out", out.display().to_string())
+        .set("bytes", text.len())
+        .set("sha256", crate::bytes::sha256_hex(text.as_bytes()))
+        .set("system_sha256", crate::bytes::sha256_hex(&body))
+        .set("luks_headers", headers)
+        .build())
+}
+
+/// What ARGV (`Fetch::argv_path`'s) has the archiver dump, the arguments
+/// after `dump`: rustic-bko's one, `SNAPSHOT:PATH`, or restic-bko's two,
+/// SNAPSHOT and PATH.  The last `dump`: a file named so may stand before it.
+fn dump_args(argv: &[String]) -> &[String] {
+    match argv.iter().rposition(|a| a == "dump") {
+        Some(i) => &argv[i + 1..],
+        None => &[],
+    }
+}
+
+/// The file, as the refusals name it.
+fn in_snapshot(f: &Fetch) -> String {
+    format!("snapshot {}'s {SYSTEM_PATH}", f.snapshot)
+}
+
+/// The refusal for ARGV's dump that FAILED: a snapshot without the file is
+/// told from everything else.
+fn not_fetched(f: &Fetch, argv: &[String], failed: DumpFailed) -> (E, String) {
+    // autorewritten
+    let in_snap = in_snapshot(f);
+    let from = dump_args(argv).join(" ");
+    match failed {
+        DumpFailed::TooBig(_) => (
+            E::SystemRefused,
+            format!(
+                "{in_snap} ({from}) is bigger than the {} MiB a system.json may be",
+                SNAPSHOT_SYSTEM_MAX >> 20
+            ),
+        ),
+        DumpFailed::Fetch { said, .. } if says_missing(&said, dumped_path(argv)) => (
+            E::NoSystemJson,
+            format!(
+                "snapshot {} holds no {SYSTEM_PATH}: a backup made before the backup tool kept the machine's system.json in each snapshot, so its own layout isn't in it (the archiver said: {said})",
+                f.snapshot
+            ),
+        ),
+        DumpFailed::Fetch { why, said } => {
             // The archiver's words went to the terminal, unread (it may
             // ask for the password there): they alone tell a missing file.
             let unread = if said.is_empty() && f.asks() {
@@ -191,66 +233,53 @@ pub fn copy(ask: &Ask, out: &Path) -> Result<Value, (E, String)> {
             } else {
                 ""
             };
-            return Err((
+            (
                 E::SystemFetchFailed,
                 format!("{in_snap} couldn't be read ({from}): {why}{unread}"),
-            ));
+            )
         }
-    };
-    let v = std::str::from_utf8(&body)
-        .ok()
-        .and_then(|t| crate::json::parse(t).ok())
-        .ok_or_else(|| (E::SystemRefused, format!("{in_snap} isn't JSON")))?;
-    if v.get_str("format") != Some("backotter-system") {
-        return Err((
-            E::SystemRefused,
-            format!("{in_snap} isn't a backotter-system document"),
+    }
+}
+
+/// The install ID, in small letters, of the machine SYSTEM is of: a
+/// backotter-system document of a schema this bko-holt reads, and WANT's
+/// when one is asked for.  Else what is wrong with it.
+fn machine_of(system: &Value, want: Option<&str>) -> Result<String, String> {
+    // autorewritten
+    if system.get_str("format") != Some("backotter-system") {
+        return Err("isn't a backotter-system document".into());
+    }
+    let schema = system.get_u64("schema").ok_or("gives no schema")?;
+    let known = crate::stick::SYSTEM_SCHEMAS;
+    if !known.contains(&schema) {
+        let known: Vec<String> = known.iter().map(u64::to_string).collect();
+        return Err(format!(
+            "is of schema {schema}; this bko-holt reads schema {}: a newer image's bko-holt reads it",
+            known.join(", ")
         ));
     }
-    match v.get_u64("schema") {
-        Some(s) if crate::stick::SYSTEM_SCHEMAS.contains(&s) => {}
-        Some(s) => {
-            return Err((
-                E::SystemRefused,
-                format!(
-                    "{in_snap} is of schema {s}; this bko-holt reads {}: a newer image's bko-holt reads it",
-                    schemas()
-                ),
-            ));
-        }
-        None => {
-            return Err((E::SystemRefused, format!("{in_snap} gives no schema")));
-        }
+    let id = system
+        .str_at(&["machine", "install_id"])
+        .ok_or("names no install ID (machine.install_id)")?;
+    if !crate::stick::is_uuid(id) {
+        return Err("names an install ID that isn't a UUID".into());
     }
-    let id = match v.str_at(&["machine", "install_id"]) {
-        Some(x) if crate::stick::is_uuid(x) => x.to_ascii_lowercase(),
-        Some(_) => {
-            return Err((
-                E::SystemRefused,
-                format!("{in_snap} names an install ID that isn't a UUID"),
-            ));
-        }
-        None => {
-            return Err((
-                E::SystemRefused,
-                format!("{in_snap} names no install ID (machine.install_id)"),
-            ));
-        }
-    };
-    if let Some(want) = &ask.install_id {
-        if !want.eq_ignore_ascii_case(&id) {
-            return Err((
-                E::SystemRefused,
-                format!(
-                    "{in_snap} is machine {id}'s, not {}'s: a backup of another machine in the same repository",
-                    want.to_ascii_lowercase()
-                ),
-            ));
-        }
+    let id = id.to_ascii_lowercase();
+    match want.map(str::to_ascii_lowercase) {
+        Some(want) if want != id => Err(format!(
+            "is machine {id}'s, not {want}'s: a backup of another machine in the same repository"
+        )),
+        _ => Ok(id),
     }
+}
+
+/// The layout SYSTEM carries, one `load` takes, as OUT holds it, and how
+/// many LUKS2 headers it kept.  Else the refusal, SYSTEM named as `IN_SNAP`.
+fn layout_of(system: &Value, in_snap: &str) -> Result<(String, usize), (E, String)> {
+    // autorewritten
     let key = crate::stick::LAYOUT_KEY;
-    let layout = match v.get(key) {
-        Some(l @ Value::Obj(_)) => l,
+    let layout = match system.get(key) {
+        Some(dump @ Value::Obj(_)) => dump,
         Some(_) => {
             return Err((
                 E::NoLayout,
@@ -268,68 +297,26 @@ pub fn copy(ask: &Ask, out: &Path) -> Result<Value, (E, String)> {
             ));
         }
     };
-    if let Err(e) = crate::load::layout::Layout::from_json(layout.clone()) {
-        return Err((
-            E::LayoutRefused,
-            format!("{in_snap}'s {key} isn't a layout bko-holt load takes: {e}"),
-        ));
-    }
-    let headers = match crate::luksfetch::entries(layout) {
-        Ok(l) => l.len(),
-        Err(e) => {
-            return Err((
-                E::LayoutRefused,
-                format!(
-                    "{in_snap}'s {key} kept LUKS2 headers bko-holt can't fetch from the backup: {e}"
-                ),
-            ));
-        }
-    };
+    let refused = |why: String| (E::LayoutRefused, format!("{in_snap}'s {key} {why}"));
+    // Only a check, of a copy: from_json changes what it is given, and OUT
+    // is the dump as it was made.
+    crate::load::layout::Layout::from_json(layout.clone())
+        .map_err(|e| refused(format!("isn't a layout bko-holt load takes: {e}")))?;
+    let headers = crate::luksfetch::entries(layout)
+        .map_err(|e| {
+            refused(format!(
+                "kept LUKS2 headers bko-holt can't fetch from the backup: {e}"
+            ))
+        })?
+        .len();
     let text = layout.pretty();
     if text.len() as u64 > crate::LAYOUT_MAX {
-        return Err((
-            E::LayoutRefused,
-            format!(
-                "{in_snap}'s {key} is bigger than the {} MiB load reads",
-                crate::LAYOUT_MAX >> 20
-            ),
-        ));
+        return Err(refused(format!(
+            "is bigger than the {} MiB load reads",
+            crate::LAYOUT_MAX >> 20
+        )));
     }
-    if let Err(e) = crate::recoverycmd::write_new(out, text.as_bytes()) {
-        // O_EXCL: a file there now isn't this one's, and is left as it is.
-        let left = if e.kind() == std::io::ErrorKind::AlreadyExists {
-            "something is there now, left as it is"
-        } else {
-            "nothing left there"
-        };
-        return Err((E::CopyFailed, format!("{}: {e} ({left})", out.display())));
-    }
-    let short = |k: &str| -> Value {
-        match v.get_str(k) {
-            Some(t) if t.len() <= crate::stick::FIELD_MAX => Value::from(t),
-            _ => Value::Null,
-        }
-    };
-    Ok(jsonout::header("bko-holt-snapshot-layout")
-        .set("snapshot", f.snapshot.as_str())
-        .set("from", from)
-        .set("install_id", id)
-        .set("sequence", v.get_u64("sequence"))
-        .set("written", short("written"))
-        .set("out", out.display().to_string())
-        .set("bytes", text.len())
-        .set("sha256", crate::bytes::sha256_hex(text.as_bytes()))
-        .set("system_sha256", crate::bytes::sha256_hex(&body))
-        .set("luks_headers", headers)
-        .build())
-}
-
-fn schemas() -> String {
-    let v: Vec<String> = crate::stick::SYSTEM_SCHEMAS
-        .iter()
-        .map(u64::to_string)
-        .collect();
-    format!("schema {}", v.join(", "))
+    Ok((text, headers))
 }
 
 /// `bko-holt snapshot-layout ARGS`: the exit status.

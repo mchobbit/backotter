@@ -177,37 +177,39 @@ impl Role {
 pub(crate) fn parse_conf(text: &str) -> Vec<(String, String)> {
     text.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let i = l.find([':', '='])?;
-            Some((l[..i].trim().to_string(), l[i + 1..].trim().to_string()))
-        })
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once([':', '=']))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
         .collect()
 }
 
-fn conf_get<'a>(c: &'a [(String, String)], k: &str) -> Option<&'a str> {
-    c.iter()
-        .rev()
-        .find(|(x, _)| x == k)
-        .map(|(_, v)| v.as_str())
+/// A conf's value of KEY: the last, if it is there twice.
+fn conf_get<'a>(conf: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    let (_, value) = conf.iter().rfind(|(k, _)| k == key)?;
+    Some(value)
+}
+
+/// A conf's number: 0 when it isn't there, or isn't one.
+fn conf_number(conf: &[(String, String)], key: &str) -> u64 {
+    conf_get(conf, key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
 }
 
 /// A conf's flag: set when it is a number other than 0.
-fn conf_flag(c: &[(String, String)], k: &str) -> bool {
-    conf_get(c, k)
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| n != 0)
+fn conf_flag(conf: &[(String, String)], key: &str) -> bool {
+    conf_number(conf, key) != 0
 }
 
 /// Whether B begins a program steamcl starts (`bootload.c`
 /// `valid_efi_binary`): 512 bytes or more, MZ, a PE header before 0x180, for
 /// x86-64.
 pub(crate) fn efi_program(b: &[u8]) -> bool {
-    let Some(h) = b.get(..512).filter(|h| h.starts_with(b"MZ")) else {
+    let Some(head) = b.first_chunk::<512>() else {
         return false;
     };
-    let at = u32::from_le_bytes([h[0x3c], h[0x3d], h[0x3e], h[0x3f]]) as usize;
-    at < 0x180 && h[at..at + 6] == *b"PE\0\0\x64\x86"
+    let pe = u32::from_le_bytes([head[0x3c], head[0x3d], head[0x3e], head[0x3f]]) as usize;
+    head.starts_with(b"MZ") && pe < 0x180 && head[pe..].starts_with(b"PE\0\0\x64\x86")
 }
 
 /// The path, on the slot's own efi partition, of the loader a boot record
@@ -216,19 +218,20 @@ pub(crate) fn efi_program(b: &[u8]) -> bool {
 /// which is taken for no program.
 pub(crate) fn loader_path(v: &str) -> Option<String> {
     let v = v.replace('\\', "/");
-    let p = if v.starts_with('/') {
+    let path = if v.starts_with('/') {
         v.trim_start_matches('/').to_string()
     } else {
         format!("SteamOS/{v}")
     };
-    (!p.is_empty() && !p.split('/').any(|w| w == "..")).then_some(p)
+    let usable = !path.is_empty() && path.split('/').all(|name| name != "..");
+    usable.then_some(path)
 }
 
 /// The loader of its own a boot record names (`loader`), which steamcl takes
 /// before the slot's GRUB when it is a program (`efi_program`), else passes
 /// over.
-fn conf_loader(c: &[(String, String)]) -> Option<&str> {
-    conf_get(c, "loader").filter(|v| !v.is_empty())
+fn conf_loader(conf: &[(String, String)]) -> Option<&str> {
+    conf_get(conf, "loader").filter(|v| !v.is_empty())
 }
 
 /// The slot steamcl boots, by its rule (steamos-efi `bootload.c`,
@@ -241,21 +244,20 @@ fn conf_loader(c: &[(String, String)]) -> Option<&str> {
 /// last one walked (the oldest), and true.  None when there is no conf.  A
 /// slot with no loader is no candidate: the caller leaves it out.
 pub(crate) fn selected(confs: &[(&str, Vec<(String, String)>)]) -> Option<(String, bool)> {
-    let mut order: Vec<&(&str, Vec<(String, String)>)> = confs.iter().collect();
-    let stamp = |c: &[(String, String)]| {
-        conf_get(c, "boot-requested-at")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    order.sort_by(|a, b| {
-        conf_flag(&b.1, "image-invalid")
-            .cmp(&conf_flag(&a.1, "image-invalid"))
-            .then(stamp(&a.1).cmp(&stamp(&b.1)))
+    // autorewritten
+    let mut order: Vec<_> = confs.iter().collect();
+    order.sort_by_key(|(_, conf)| {
+        let valid = !conf_flag(conf, "image-invalid");
+        (valid, conf_number(conf, "boot-requested-at"))
     });
-    if let Some(c) = order.iter().rev().find(|c| !conf_flag(&c.1, "boot-other")) {
-        return Some((c.0.to_string(), false));
-    }
-    order.first().map(|c| (c.0.to_string(), true))
+    let (oldest, _) = order.first()?;
+    let taken = order
+        .iter()
+        .rfind(|(_, conf)| !conf_flag(conf, "boot-other"));
+    Some(match taken {
+        Some((slot, _)) => ((*slot).to_string(), false),
+        None => ((*oldest).to_string(), true),
+    })
 }
 
 /// What a slot's grub.cfg says: its first `search` (kind: `fs-uuid`,

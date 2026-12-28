@@ -1882,8 +1882,8 @@ fn cache_pools(
 }
 
 /// `freebsd_efi_check`: for each ESP, $1 its directory, $2 its partition and $3
-/// that's GUID.
-const FREEBSD_EFI: &str = r#"d=$1 p=$2; while [ $# -ge 3 ]; do for f in "$1"/[Ee][Ff][Ii]/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt]*.[Ee][Ff][Ii]; do [ ! -f "$f" ] || exit 0; done; [ -z "$3" ] || ! efibootmgr -v 2>/dev/null | grep -qiF "$3" || exit 0; shift 3; done; l=$(cd "$d" && find . -type f -name '[Ll][Oo][Aa][Dd][Ee][Rr]*.[Ee][Ff][Ii]' | head -n 1); echo "warning: this PC's firmware won't start the restored system by itself: its EFI partition ($p) has no EFI/BOOT/BOOTX64.EFI, and the firmware no entry for it. Make one, from this rescue system with that partition mounted: efibootmgr -a -c -l $p:${l#.} -L FreeBSD" >&2"#;
+/// that's GUID.  Silent where there is no loader to start.
+const FREEBSD_EFI: &str = r#"d=$1 p=$2; while [ $# -ge 3 ]; do for f in "$1"/[Ee][Ff][Ii]/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt]*.[Ee][Ff][Ii]; do [ ! -f "$f" ] || exit 0; done; [ -z "$3" ] || ! efibootmgr -v 2>/dev/null | grep -qiF "$3" || exit 0; shift 3; done; l=$(cd "$d" && find . -type f -name '[Ll][Oo][Aa][Dd][Ee][Rr]*.[Ee][Ff][Ii]' | head -n 1); [ -n "$l" ] || exit 0; echo "warning: this PC's firmware won't start the restored system by itself: its EFI partition ($p) has no EFI/BOOT/BOOTX64.EFI, and the firmware no entry for it. Make one, from this rescue system with that partition mounted: efibootmgr -a -c -l $p:${l#.} -L FreeBSD" >&2"#;
 
 /// `newfs_msdos`'s words for FAT content C on DEV (FreeBSD, NetBSD,
 /// OpenBSD and `DragonFly` read them alike): the source's FAT size, volume
@@ -3245,7 +3245,7 @@ mod tests {
         let t = std::env::temp_dir().join(format!("bko-bsd-efi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
         std::fs::create_dir_all(t.join("bin")).unwrap();
-        for d in ["a/efi/freebsd", "b/EFI/Boot"] {
+        for d in ["a/efi/freebsd", "b/EFI/Boot", "c"] {
             std::fs::create_dir_all(t.join(d)).unwrap();
         }
         std::fs::write(t.join("a/efi/freebsd/loader.efi"), "x").unwrap();
@@ -3267,6 +3267,8 @@ mod tests {
         let w = said(&[("a", "11111111-0258-11f2-9483-84a9389f6652")]);
         assert!(w.starts_with("warning: ") && w.ends_with("efibootmgr -a -c -l nda0p1:/efi/freebsd/loader.efi -L FreeBSD\n"), "{w}");
         assert_eq!(said(&[("a", "CC06EE16-0258-11F2-9483-84A9389F6652")]), "");
+        // (No loader at all: nothing to make an entry for.)
+        assert_eq!(said(&[("c", "11111111-0258-11f2-9483-84a9389f6652")]), "");
         assert_eq!(said(&[("b", "11111111-0258-11f2-9483-84a9389f6652")]), "");
         assert_eq!(said(&[("a", "11111111-0258-11f2-9483-84a9389f6652"), ("b", "2222")]), "");
         std::fs::remove_dir_all(&t).unwrap();

@@ -138,41 +138,47 @@ fn other(mondo: &Value, facts: &Facts) -> Result<(), Stop> {
     Err(Refusal::new("layout_other_backup", text).into())
 }
 
-/// Where V has a key twice.
+/// Where V has a key twice.  Also where it is too deep to look any further.
 fn twice(v: &Value, path: &str, depth: u32) -> Option<String> {
+    // autorewritten
     if depth > 64 {
         return Some(path.into());
     }
-    for (i, v) in v.as_array().into_iter().flatten().enumerate() {
-        if let Some(p) = twice(v, &format!("{path}/{i}"), depth + 1) {
-            return Some(p);
+    match v {
+        Value::Arr(all) => {
+            let mut all = all.iter().enumerate();
+            all.find_map(|(i, v)| twice(v, &format!("{path}/{i}"), depth + 1))
         }
+        Value::Obj(all) => {
+            let mut seen = std::collections::BTreeSet::new();
+            all.iter().find_map(|(k, v)| {
+                let path = format!("{path}/{}", pointer(k));
+                if seen.insert(k) {
+                    twice(v, &path, depth + 1)
+                } else {
+                    Some(path)
+                }
+            })
+        }
+        _ => None,
     }
-    let keys = v.as_object().map_or(&[][..], |o| o);
-    let mut seen = std::collections::BTreeSet::new();
-    for (k, v) in keys {
-        let path = format!("{path}/{}", pointer(k));
-        if !seen.insert(k) {
-            return Some(path);
-        }
-        if let Some(p) = twice(v, &path, depth + 1) {
-            return Some(p);
-        }
-    }
-    None
 }
 
 /// Where V has a number like `1e999`.  `twice` has seen to the depth.
 fn endless(v: &Value, path: &str) -> Option<String> {
-    if matches!(v, Value::Float(n) if !n.is_finite()) {
-        return Some(path.into());
+    // autorewritten
+    match v {
+        Value::Float(n) if !n.is_finite() => Some(path.into()),
+        Value::Arr(all) => {
+            let mut all = all.iter().enumerate();
+            all.find_map(|(i, v)| endless(v, &format!("{path}/{i}")))
+        }
+        Value::Obj(all) => {
+            let mut all = all.iter();
+            all.find_map(|(k, v)| endless(v, &format!("{path}/{}", pointer(k))))
+        }
+        _ => None,
     }
-    let list = v.as_array().into_iter().flatten().enumerate();
-    let mut list = list.map(|(i, v)| (i.to_string(), v));
-    let keys = v.as_object().into_iter().flatten();
-    let mut keys = keys.map(|(k, v)| (pointer(k), v));
-    let of = |(k, v): (String, &Value)| endless(v, &format!("{path}/{k}"));
-    list.find_map(of).or_else(|| keys.find_map(of))
 }
 
 /// V without its `mondo` block and its format.  That one only says whether

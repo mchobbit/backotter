@@ -207,6 +207,45 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     })
 }
 
+/// The current metadata text from the metadata area at OFF, which the PV
+/// header says is SIZE bytes long (0: it doesn't say).
+fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, String> {
+    // autorewritten
+    let header = src
+        .read_exact_at(off, MDA_HEADER_SIZE as usize)
+        .ok_or("metadata area unreadable")?;
+    if sub(&header, 4, 16) != MDA_MAGIC {
+        return Err("no metadata area header".into());
+    }
+    let area_size = le64(&header, 32);
+    let (text_at, text_size) = (le64(&header, 40), le64(&header, 48));
+    let ignored = le32(&header, 60) & 1 != 0;
+    if text_at == 0 || text_size == 0 {
+        return Err(EMPTY.into());
+    }
+    if ignored {
+        return Err(IGNORED.into());
+    }
+    let in_range = text_size <= MAX_METADATA
+        && (size == 0 || area_size <= size)
+        && (MDA_HEADER_SIZE..area_size).contains(&text_at)
+        // Every offset below is within the area.
+        && off.checked_add(area_size).is_some();
+    if !in_range {
+        return Err("metadata location out of range".into());
+    }
+    let first = text_size.min(area_size - text_at);
+    let mut text = src.read_at(off + text_at, first as usize);
+    if first < text_size {
+        // The area is a ring buffer after its header: wrap around.
+        text.extend(src.read_at(off + MDA_HEADER_SIZE, (text_size - first) as usize));
+    }
+    if text.len() as u64 != text_size {
+        return Err("metadata text truncated".into());
+    }
+    Ok(crate::bytes::cstr(&text))
+}
+
 /// The PVs among DEVS (a dump's devices) whose metadata couldn't be read,
 /// each with why, where none of VGS (`storage.lvm.volume_groups`) has the PV:
 /// their volume groups aren't in the dump.  Each PV once, though an LV's
@@ -257,44 +296,6 @@ pub fn unread_pvs<'a>(
         }
     }
     out
-}
-
-/// The current metadata text from the metadata area at `off`.
-fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, String> {
-    let h = src
-        .read_exact_at(off, MDA_HEADER_SIZE as usize)
-        .ok_or("metadata area unreadable")?;
-    if sub(&h, 4, 16) != MDA_MAGIC {
-        return Err("no metadata area header".into());
-    }
-    let area_size = le64(&h, 32);
-    let (loc_off, loc_size, flags) = (le64(&h, 40), le64(&h, 48), le32(&h, 60));
-    if loc_off == 0 || loc_size == 0 {
-        return Err(EMPTY.into());
-    }
-    if flags & 1 != 0 {
-        return Err(IGNORED.into());
-    }
-    if loc_size > MAX_METADATA
-        || area_size <= MDA_HEADER_SIZE
-        || (size != 0 && area_size > size)
-        || loc_off >= area_size
-        || loc_off < MDA_HEADER_SIZE
-        // Every offset below is within the area.
-        || off.checked_add(area_size).is_none()
-    {
-        return Err("metadata location out of range".into());
-    }
-    let first = loc_size.min(area_size - loc_off);
-    let mut text = src.read_at(off + loc_off, first as usize);
-    if first < loc_size {
-        // The area is a ring buffer after its header: wrap around.
-        text.extend(src.read_at(off + MDA_HEADER_SIZE, (loc_size - first) as usize));
-    }
-    if text.len() as u64 != loc_size {
-        return Err("metadata text truncated".into());
-    }
-    Ok(crate::bytes::cstr(&text))
 }
 
 // --- LVM's configuration syntax ---------------------------------------------

@@ -1887,13 +1887,18 @@ fn freebsd_lost(
         }
         as_dumped(&ty, x.lack, false, c, &here.to_json(), f)
     });
-    let begins = d.parts.iter().find(|p| p.name == *src);
-    let begins = begins.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
-    let there = |t: &TargetDisk, n: &str| {
-        let part = t.parts.iter().find(|p| p.name == n);
-        !super::target::other_disk(d, &t.b) && part.and_then(|p| p.start_sectors) == begins
-    };
-    let held = held.into_iter().find(|(t, n, _)| uuid.is_some() || there(t, n));
+    let held = held.into_iter().next().filter(|_| uuid.is_some());
+    // (What has no UUID: at its own place.)
+    let held = held.or_else(|| {
+        let mut own = own_places((d, src), wiped).into_iter().filter(|_| uuid.is_none());
+        own.find_map(|(t, b)| {
+            let (there, _) = super::target::read_dev(sys, b, |f| {
+                crate::probe::probe_all(f).iter().any(|c| c.kind == ty)
+            });
+            let is = if foreign { FOUND } else { UNSURE };
+            (there == Some(true)).then(|| (t, b.name.clone(), is))
+        })
+    });
     let held = held.or_else(|| {
         let id = uuid.as_ref().filter(|_| !known.get())?;
         let mut all = wiped.iter().filter(|(o, _)| o.name == d.name || !twin(o));

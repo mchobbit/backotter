@@ -2399,6 +2399,27 @@ pub(super) mod tests {
         }
     }
 
+    /// The last review: a GELI provider that nothing had attached, on a disk
+    /// that --map gives to another one of the source, went with only a warning:
+    /// it has no UUID, and was looked for on its own disk's target alone.
+    #[test]
+    fn the_only_copy_of_a_geli_provider_on_swapped_disks() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        let geli = probe::geli::sample::guest((8150 - 40 + 1) * 512);
+        img[40 * 512..8151 * 512].copy_from_slice(&geli);
+        let (t, r, _) = uefi_ufs("fbsd-swapped", "/dev/vtbd0p2", Some((img.clone(), "")));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+        let answers = r.answers.clone();
+        let (v, _, _) = dump_and_plan(&t, r);
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let said = |pairs: &[(&str, &str)]| only_copies(&t, &answers, &l, &img, pairs, &[]);
+        let p = said(&[("vtbd0", "vtbd1"), ("vtbd1", "vtbd0")]);
+        assert!(p.len() == 1 && p[0].starts_with("vtbd1p1: its GELI provider is on /dev/vtbd1p1 right now"), "{p:?}");
+        assert_eq!(said(&[("vtbd1", "vtbd1")]).len(), 1);
+        assert!(said(&[("vtbd1", "vtbd0")]).is_empty());
+    }
+
     /// The saved dumps of healthy FreeBSD, GhostBSD and HardenedBSD systems
     /// have nothing of that kind.
     #[test]

@@ -575,18 +575,23 @@ impl Pc for Real {
             std::fs::File::open("/dev/random")?.read_exact(&mut block)?;
             let mut f = private(&p)?;
             let start = Instant::now();
-            for _ in 0..N {
-                if sys::stop_taken() {
-                    break;
+            let mut n = 0;
+            while n < N && !sys::stop_taken() {
+                match f.write_all(&block).and_then(|()| f.sync_data()) {
+                    Ok(()) => n += 1,
+                    // (Little room: measured by less.)
+                    Err(e) if n > 0 && e.kind() == std::io::ErrorKind::StorageFull => break,
+                    Err(e) => return Err(e),
                 }
-                f.write_all(&block)?;
-                f.sync_data()?;
             }
             let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            Ok::<u64, std::io::Error>((N << 20) * 1000 / ms.max(1))
+            Ok::<u64, std::io::Error>((n << 20) * 1000 / ms.max(1))
         })();
         let _ = std::fs::remove_file(&p);
-        r.map_err(|e| format!("the stick can't be written to: {e}"))
+        r.map_err(|e| match e.kind() {
+            std::io::ErrorKind::StorageFull => "the stick is full.  Use a larger stick".into(),
+            _ => format!("the stick can't be written to: {e}"),
+        })
     }
 
     fn keep_password(&mut self, p: &str) -> R<()> {

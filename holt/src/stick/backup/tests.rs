@@ -54,6 +54,8 @@ struct Lab {
     /// first.
     packs: Vec<(String, Vec<u8>, u64)>,
     console: bool,
+    /// What fills the stick: nothing can be written while it is there.
+    fills: Option<PathBuf>,
     stopped: bool,
     source: Value,
     layout: Value,
@@ -122,6 +124,7 @@ impl Lab {
             late: false,
             packs: Vec::new(),
             console: false,
+            fills: None,
             stopped: false,
             source: source(),
             layout: crate::json::parse(LAYOUT).unwrap(),
@@ -384,6 +387,9 @@ impl Pc for Lab {
     }
     fn speed(&mut self) -> R<u64> {
         self.call("speed")?;
+        if self.fills.as_ref().is_some_and(|p| p.exists()) {
+            return Err("No space left on device".into());
+        }
         Ok(self.speed)
     }
     fn keep_password(&mut self, p: &str) -> R<()> {
@@ -890,6 +896,7 @@ fn w13_n10_a_first_run_that_filled_the_stick_makes_room_for_the_next() {
         l.failed("the stick is full");
         l.packs.clear();
         next(&mut l, free);
+        l.fills = (!stays).then(|| l.top.p(&at));
         assert_eq!(l.go(&args), End::Partial, "{:#?}", l.did);
         assert_eq!(l.said("is removed, to make room"), !stays);
         assert_eq!(l.top.p(&at).exists(), stays);

@@ -1012,6 +1012,11 @@ impl Run<'_> {
         let now = self.pc.now();
         let st = store::Store::open(&self.pc.top(), now)?;
         let m = st.machine(&self.f.id)?;
+        if self.f.anew {
+            // (First: there may be no room even for what comes next.)
+            m.start_anew()?;
+            m.new_repo()?;
+        }
         let stamp = snaps::stamp(now);
         self.logs = Some(m.new_log(&stamp)?);
         self.keep("layout.json", &self.f.layout.pretty());
@@ -1019,9 +1024,6 @@ impl Run<'_> {
         self.how_long()?;
         let repo = m.repo_path();
         // (Partition 4 may have been made anew, or taken over, since.)
-        if self.f.anew {
-            m.start_anew()?;
-        }
         if m.repo_or_room()? {
             self.use_again(&repo)?;
         } else {

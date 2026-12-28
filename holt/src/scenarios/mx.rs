@@ -20,6 +20,8 @@ use super::vitruvian::{
 use super::{LINUX, MIB, efi_load_option, plan_text, put, run, s, set_at};
 use crate::json::Value;
 use crate::load::Stage;
+use crate::load::commands::tests::fakes;
+use crate::load::commands::{Cmd, GRUB_DEBIAN_STUB};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{ext, fat};
@@ -32,12 +34,18 @@ const PARTUUIDS: [&str; 2] = [
     "8aa04359-c52a-4927-9097-e10308059c07",
     "b4d2d65d-a12a-42dd-9ab4-f344c707a771",
 ];
+const THIRD_PARTUUID: &str = "0c1f2f5e-6c05-4c3c-9a6d-2f3e0f1a7b11";
 const ROOT: &str = "c7e0167e-045d-4460-8ff8-afa22f901778";
 /// The other Debian's /boot, on no disk of the backup.
 const GONE: &str = "11112222-3333-4444-5555-666677778888";
+/// The same as a ZFS pool's UUID in a grub.cfg, which load doesn't look for.
+const GONE_POOL: &str = "1122334455667788";
 /// Each partition's start and size in sectors.
 const GEOM: [(u64, u64); 2] = [(2048, 71680), (73728, 65536)];
 const DISK_SECTORS: u64 = 73728 + 65536 + 2048;
+/// The other Debian's /boot on the same disk (`with_debians_boot`), after
+/// `GEOM`'s partitions.
+const DEBIANS_BOOT: (u64, u64) = (73728 + 65536, 65536);
 const OS_RELEASE: &str = "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.8\nID=debian\n";
 /// Debian 13's own `GRUB_DISTRIBUTOR` line.
 const DEBIANS_NAME: &str = "GRUB_DISTRIBUTOR=`( . /etc/os-release && echo ${NAME} )`\n";
@@ -158,21 +166,29 @@ fn named(t: &Tree, distributor: &str, titles: &[&str]) {
 /// The machine OS's installer leaves, alone on its disk and running: the
 /// fallback path has copies of its loaders, EFI/debian its grub.cfg alone.
 fn machine(os: Os) -> Tree {
+    machine_on(os, None)
+}
+
+/// `machine`, with an ext4 of UUID THIRD on `DEBIANS_BOOT`, mounted nowhere.
+fn machine_on(os: Os, third: Option<&str>) -> Tree {
     let t = Tree::new(&format!("scn-mx-{os:?}"));
-    let mut img = vec![0u8; DISK_SECTORS as usize * 512];
-    assert_eq!(img.len(), 69 * MIB);
+    let more = third.map_or(0, |_| DEBIANS_BOOT.1);
+    let mut img = vec![0u8; (DISK_SECTORS + more) as usize * 512];
+    assert_eq!(img.len(), (69 + more as usize / 2048) * MIB);
     let part = |i: usize, ty| {
         let (start, n) = GEOM[i];
         (ty, PARTUUIDS[i], start, start + n - 1, 0, "")
     };
-    write_gpt(
-        &mut img,
-        512,
-        &GptSpec {
-            disk_guid: DISK_GUID,
-            parts: vec![part(0, ESP), part(1, LINUX)],
-        },
-    );
+    let mut parts = vec![part(0, ESP), part(1, LINUX)];
+    let (start, n) = DEBIANS_BOOT;
+    if third.is_some() {
+        parts.push((LINUX, THIRD_PARTUUID, start, start + n - 1, 0, ""));
+    }
+    let spec = GptSpec {
+        disk_guid: DISK_GUID,
+        parts,
+    };
+    write_gpt(&mut img, 512, &spec);
     let esp = fat::sample::fat32(GEOM[0].1 as u32, 0xfddd_6866, "EFI-SYSTEM");
     put(&mut img, GEOM[0].0 as usize, &esp);
     let mut root = ext::sample::image(
@@ -183,8 +199,13 @@ fn machine(os: Os) -> Tree {
     );
     root[1024 + 104..1024 + 120].copy_from_slice(&uuid_bytes(ROOT));
     put(&mut img, GEOM[1].0 as usize, &root);
+    if let Some(uuid) = third {
+        root[1024 + 104..1024 + 120].copy_from_slice(&uuid_bytes(uuid));
+        put(&mut img, DEBIANS_BOOT.0 as usize, &root);
+    }
     t.disk("vda", "253:0", &img, 512);
-    for (i, (start, n)) in GEOM.iter().enumerate() {
+    let all = GEOM.iter().chain(third.map(|_| &DEBIANS_BOOT));
+    for (i, (start, n)) in all.enumerate() {
         let i = i as u32 + 1;
         let (name, dev) = (format!("vda{i}"), format!("253:{i}"));
         t.partition("vda", &name, &dev, i, *start, *n, &img);
@@ -288,13 +309,38 @@ fn dumps(t: &Tree) -> [Value; 2] {
     [older(&v), v]
 }
 
+fn is_stub_step(c: &Cmd) -> bool {
+    c.argv.iter().any(|a| a == GRUB_DEBIAN_STUB)
+}
+
 /// V's plan with EXTRA, which must have no problem: its boot stage's
-/// commands and its notes.
+/// commands, but for the step that may correct EFI/debian/grub.cfg
+/// (`stub_args`), and its notes.
 fn planned(v: &Value, extra: &[&str]) -> (String, Vec<String>) {
     let b = plan_of(v, extra);
     assert!(b.problems.is_empty(), "{extra:?}: {:?}", b.problems);
-    (commands(&stage(&b, Stage::Boot)), b.notes)
+    let steps = b.stage(Stage::Boot).iter().filter(|c| !is_stub_step(c));
+    (
+        commands(&steps.map(Cmd::shell).collect::<String>()),
+        b.notes,
+    )
 }
+
+/// The arguments of the step that may correct EFI/debian/grub.cfg in V's plan
+/// with EXTRA: at most one, after the last that installs GRUB.
+fn stub_args(v: &Value, extra: &[&str]) -> Option<Vec<String>> {
+    let b = plan_of(v, extra);
+    let steps = b.stage(Stage::Boot);
+    let at = steps.iter().position(is_stub_step)?;
+    assert_eq!(steps.iter().filter(|c| is_stub_step(c)).count(), 1);
+    let grub = |c: &Cmd| c.shell().contains("--bootloader-id=");
+    assert!(steps[..at].iter().any(grub) && !steps[at + 1..].iter().any(grub));
+    assert_eq!(steps[at].argv[..4], ["sh", "-c", GRUB_DEBIAN_STUB, "sh"]);
+    assert!(steps[at].warns);
+    Some(steps[at].argv[4..].to_vec())
+}
+
+const ESP_HERE: &str = "/mnt/bko-target/boot/efi";
 
 /// The boot orders and the entries that started the source, tried below:
 /// none that names a loader; Debian's started it, comes first, comes last,
@@ -704,16 +750,14 @@ fn both(t: &Tree, extra: &[&str]) -> [(String, Vec<String>); 2] {
 
 /// The other Debian's menu isn't in the backup, by EFI/debian/grub.cfg: the
 /// system's own entry goes first, a new one where it had none, as for any
-/// system beside another.  That is enough, and nothing says otherwise: a GRUB
-/// started from EFI/MX reads the grub.cfg that grub-install writes there.  So
-/// for a directory of the user's own.
+/// system beside another.  That is enough: a GRUB 2.12 started from EFI/MX
+/// reads the grub.cfg that grub-install writes there.  So for a directory of
+/// the user's own, where nothing touches EFI/debian.
 #[test]
 fn an_entry_for_their_own_directory_needs_no_debian() {
     let debians = ("debian".to_string(), DEBIANS.to_string());
     let quiet = |notes: &[String]| {
         assert!(warnings(notes).is_empty(), "{notes:?}");
-        let cfg = notes.iter().any(|n| n.contains("grub.cfg"));
-        assert!(!cfg, "{notes:?}");
     };
     for os in [Mx, Antix] {
         let t = beside_debian(os, OTHER, GONE);
@@ -740,13 +784,14 @@ fn an_entry_for_their_own_directory_needs_no_debian() {
         for (bt, notes) in both(&t, &[]) {
             assert!(bt.contains(&grub_install("mine")), "{bt}");
             quiet(&notes);
+            assert!(!notes.iter().any(|n| n.contains("grub.cfg")), "{notes:?}");
         }
     }
 }
 
 /// Where the fallback starts the machine, its signed GRUB, their own, finds no
-/// grub.cfg in EFI/BOOT and reads EFI/debian's, whose menu isn't in the backup:
-/// a WARNING, with the command for the entry that needs no EFI/debian.  With no
+/// grub.cfg in EFI/BOOT and reads EFI/debian's, whose menu isn't in the backup,
+/// and which load can't correct, not knowing what it names: a WARNING, with the command for the entry that needs no EFI/debian.  With no
 /// entry, with none made (--no-nvram), and with one for EFI/BOOT.  With
 /// shim's fallback program there, it is that which may start EFI/debian's.
 #[test]
@@ -754,7 +799,7 @@ fn their_own_fallback_that_reads_debians_file_is_warned() {
     let reads = "with no grub.cfg in EFI/BOOT it reads EFI/debian/grub.cfg, left as restored, and its menu is on the filesystem";
     let picks = "starts EFI/BOOT/fbx64.efi, which makes a boot entry for each directory that has a BOOTX64.CSV";
     for os in [Mx, Antix] {
-        let t = beside_debian(os, OTHER, GONE);
+        let t = beside_debian(os, OTHER, GONE_POOL);
         let nvram: &[&str] = &["--no-nvram"];
         let removable: &[&str] = &["--removable"];
         let one = |extra: &[&str], says: &[&str]| {
@@ -778,7 +823,7 @@ fn their_own_fallback_that_reads_debians_file_is_warned() {
                 (&[1, 3], nvram),
             ] {
                 with_entries(&t, os, order, order[0]);
-                one(extra, &[says, GONE, &make]);
+                one(extra, &[says, GONE_POOL, &make]);
             }
             // (An entry for EFI/BOOT.)
             with_entries(&t, os, &[4, 3], 3);
@@ -787,7 +832,7 @@ fn their_own_fallback_that_reads_debians_file_is_warned() {
                 &[],
                 &[
                     says,
-                    GONE,
+                    GONE_POOL,
                     "starts anything is for EFI/BOOT",
                     "put it first",
                 ],
@@ -804,7 +849,7 @@ fn their_own_fallback_that_reads_debians_file_is_warned() {
         t.file("/boot/efi/EFI/debian/grub.cfg", stub(ROOT));
         none(&[]);
         // Nor for an unsigned GRUB, which has its menu's place in itself.
-        t.file("/boot/efi/EFI/debian/grub.cfg", stub(GONE))
+        t.file("/boot/efi/EFI/debian/grub.cfg", stub(GONE_POOL))
             .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![3u8; 400]);
         std::fs::remove_file(t.p(&format!("/boot/efi/EFI/{}/shimx64.efi", os.id()))).unwrap();
         one(&[], &[reads]);
@@ -819,14 +864,14 @@ fn their_own_fallback_that_reads_debians_file_is_warned() {
 }
 
 /// No entry names a loader, so the firmware starts the fallback, which is
-/// Debian's shim, and Debian's menu isn't in the backup: nothing starts the
-/// system.  One WARNING, with the command, whether its own GRUB has a shim or
+/// Debian's shim, and Debian's menu isn't in the backup, nor can load correct
+/// EFI/debian/grub.cfg: nothing starts the system.  One WARNING, with the command, whether its own GRUB has a shim or
 /// not.
 #[test]
 fn mx_that_only_debians_fallback_starts_is_warned() {
     for os in [Mx, Antix] {
         let own = os.id();
-        let t = beside_debian(os, OTHER, GONE);
+        let t = beside_debian(os, OTHER, GONE_POOL);
         t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![OTHER; 300]);
         with_entries(&t, os, &[2], 2);
         let makes = format!("--label {own} --loader '{}'", os.loader());
@@ -853,7 +898,7 @@ fn mx_that_only_debians_fallback_starts_is_warned() {
                 assert!(
                     w[0].starts_with("WARNING: this system may not start by itself")
                         && w[0].contains("a copy of EFI/debian's loader, another system's")
-                        && w[0].contains(GONE)
+                        && w[0].contains(GONE_POOL)
                         && w[0].contains(&says),
                     "{w:?}"
                 );
@@ -1012,4 +1057,541 @@ fn the_limits_that_only_a_warning_covers() {
     assert!(bt.contains(&grub_install("debian")), "{bt}");
     let w = warnings(&notes);
     assert!(w.len() == 1 && w[0].contains("may be MX Linux"), "{w:?}");
+}
+
+/// Every plan for MX and antiX beside another system has the step that may
+/// correct EFI/debian/grub.cfg, with the ESP and their directory as the ESP
+/// spells it, whatever the entries and the options: the script decides.
+/// No plan has it for one alone, for a directory of the user's own, nor for a
+/// real Debian.
+#[test]
+fn only_a_shared_mx_or_antix_may_correct_debians_file() {
+    for os in [Mx, Antix] {
+        let want = Some(vec![ESP_HERE.to_string(), os.id().to_string()]);
+        for menu in [ROOT, GONE, GONE_POOL] {
+            let t = beside_debian(os, OTHER, menu);
+            for (order, current) in ENTRIES.into_iter().step_by(3) {
+                with_entries(&t, os, order, current);
+                for v in dumps(&t) {
+                    for extra in OPTIONS {
+                        assert_eq!(stub_args(&v, extra), want, "{menu} {order:?} {extra:?}");
+                    }
+                }
+            }
+        }
+        let t = beside_debian(os, OTHER, GONE);
+        let lower = os.id().to_lowercase();
+        let dir = |d: &str| t.p(&format!("/boot/efi/EFI/{d}"));
+        std::fs::rename(dir(os.id()), dir(&lower)).unwrap();
+        with_entries(&t, os, &[1, 2], 1);
+        assert_eq!(stub_args(&dump(&t), &[]).unwrap()[1], lower);
+
+        // The user's own directory; a real Debian; a system in doubt.
+        let t = beside_debian(os, OTHER, GONE);
+        t.file("/boot/efi/EFI/mine/grubx64.efi", vec![9u8; 400]);
+        with_entries(&t, os, &[4, 1, 3], 4);
+        assert_eq!(stub_args(&dump(&t), &[]), None);
+        with_entries(&t, os, &[1, 2], 1);
+        assert!(stub_args(&dump(&t), &[]).is_some());
+        named(&t, DEBIANS_NAME, &["Debian GNU/Linux"]);
+        assert_eq!(stub_args(&older(&dump(&t)), &[]), None);
+        // Alone, with an EFI/debian/grub.cfg that leads anywhere.
+        for menu in [ROOT, GONE] {
+            let t = machine(os);
+            t.file("/boot/efi/EFI/debian/grub.cfg", stub(menu));
+            for (order, current) in ENTRIES.into_iter().step_by(3) {
+                with_entries(&t, os, order, current);
+                for v in dumps(&t) {
+                    for extra in OPTIONS {
+                        assert_eq!(stub_args(&v, extra), None);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the plan says where EFI/debian/grub.cfg leads to a filesystem that
+/// isn't restored: a note, no WARNING, however the machine starts, since every
+/// signed GRUB then starts this system.  Nothing where it leads to one that is.
+#[test]
+fn a_file_that_load_corrects_needs_no_warning() {
+    for os in [Mx, Antix] {
+        let own = os.id();
+        let says = format!(
+            "EFI/debian/grub.cfg: its menu is on the filesystem {GONE}, which load doesn't make. After grub-install it gets the content of EFI/{own}/grub.cfg"
+        );
+        let noted = |notes: &[String]| notes.iter().filter(|n| n.starts_with(&says)).count();
+        for debians_fallback in [false, true] {
+            let t = beside_debian(os, OTHER, GONE);
+            if debians_fallback {
+                t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![OTHER; 300]);
+            }
+            for (order, current) in ENTRIES.into_iter().step_by(2) {
+                with_entries(&t, os, order, current);
+                for extra in OPTIONS {
+                    for (_, notes) in both(&t, extra) {
+                        let what = format!("{order:?} {extra:?}: {notes:?}");
+                        assert!(warnings(&notes).is_empty(), "{what}");
+                        assert_eq!(noted(&notes), 1, "{what}");
+                        let first = notes.iter().find(|n| n.contains("is made first"));
+                        assert!(
+                            first.is_none_or(|n| n.ends_with(
+                                "EFI/debian's files left as they are, but for its grub.cfg"
+                            )),
+                            "{what}"
+                        );
+                    }
+                }
+            }
+            t.file("/boot/efi/EFI/debian/grub.cfg", stub(ROOT));
+            for (_, notes) in both(&t, &[]) {
+                assert_eq!(noted(&notes), 0, "{notes:?}");
+            }
+        }
+        // Debian's GRUB without its shim may not be the signed one, which has
+        // its menu's place in itself: the WARNING stays.
+        let t = beside_debian(os, OTHER, GONE);
+        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![OTHER + 1; 400]);
+        with_entries(&t, os, &[2], 2);
+        for (_, notes) in both(&t, &[]) {
+            assert_eq!((warnings(&notes).len(), noted(&notes)), (1, 1), "{notes:?}");
+        }
+    }
+}
+
+/// The usual dual boot: the other Debian's /boot is on the same disk and was
+/// mounted nowhere, so load makes it empty, with its UUID.  The step gets both,
+/// so that it doesn't take that one for Debian's.  One that was mounted is in
+/// the backup, and isn't given.
+#[test]
+fn a_debian_that_load_makes_empty_isnt_restored() {
+    for os in [Mx, Antix] {
+        let t = machine_on(os, Some(GONE));
+        debians_loaders(&t, "debian", GONE, OTHER);
+        with_entries(&t, os, &[1, 2], 1);
+        let both_args = [ESP_HERE, os.id()].map(String::from);
+        let mut made = both_args.to_vec();
+        made.extend([GONE.to_string(), "/dev/vda3".to_string()]);
+        for v in dumps(&t) {
+            assert_eq!(stub_args(&v, &[]), Some(made.clone()));
+            let (_, notes) = planned(&v, &[]);
+            assert!(warnings(&notes).is_empty(), "{notes:?}");
+            assert!(
+                notes.iter().any(|n| n
+                    .starts_with("EFI/debian/grub.cfg: its menu was on vda3 (ext4), made empty")),
+                "{notes:?}"
+            );
+        }
+        let info = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file(
+            "/proc/self/mountinfo",
+            info + "30 26 253:3 / /mnt/debian rw,noatime shared:4 - ext4 /dev/vda3 rw\n",
+        );
+        for v in dumps(&t) {
+            assert_eq!(stub_args(&v, &[]), Some(both_args.to_vec()));
+            let (_, notes) = planned(&v, &[]);
+            assert!(!notes.iter().any(|n| n.starts_with("EFI/debian/grub.cfg")));
+        }
+    }
+}
+
+/// Debian 12's signed GRUB, 2.06, reads EFI/debian/grub.cfg alone, whatever
+/// started it (MX 23, antiX 23): their own entry isn't enough then.  Where load
+/// corrects the file there is no WARNING; where it can't, there is one, with
+/// the copy to make, and for a version that the dump doesn't have too.
+#[test]
+fn an_older_grub_needs_debians_file_from_anywhere() {
+    let status = |version: Option<&str>| -> String {
+        PACKAGES
+            .iter()
+            .filter_map(|(n, v)| match (*n, version) {
+                ("grub-efi-amd64-signed", None) => None,
+                ("grub-efi-amd64-signed", Some(v)) => Some((*n, v)),
+                _ => Some((*n, *v)),
+            })
+            .map(|(n, v)| format!("Package: {n}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n\n"))
+            .collect()
+    };
+    for os in [Mx, Antix] {
+        for (version, old) in [
+            (Some("1+2.06+13+deb12u1"), true),
+            (None, true),
+            (Some("1+2.12+9"), false),
+            (Some("1+2.12+9+deb13u4"), false),
+            (Some("1+2.14+1"), false),
+        ] {
+            for menu in [GONE, GONE_POOL, ROOT] {
+                let t = beside_debian(os, OTHER, menu);
+                t.file("/var/lib/dpkg/status", status(version));
+                for order in [[3u8, 1], [1, 2]] {
+                    with_entries(&t, os, &order, order[0]);
+                    let (_, notes) = planned(&dump(&t), &[]);
+                    let what = format!("{version:?} {menu} {order:?}: {notes:?}");
+                    let w = warnings(&notes);
+                    assert_eq!(w.len(), usize::from(old && menu == GONE_POOL), "{what}");
+                    let copy = format!("copy EFI/{}/grub.cfg over it", os.id());
+                    assert!(
+                        w.iter()
+                            .all(|w| w.contains(&copy) && w.contains("only EFI/debian/grub.cfg")),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `GRUB_DEBIAN_STUB` run by sh as the plan has it, on an ESP in a scratch
+/// directory whose path needs quoting, with a blkid and a sysfs that show DISKS
+/// (UUID, device, type, whether something is open on it).
+struct Esp {
+    dir: crate::testutil::TempDir,
+    argv: Vec<String>,
+    disks: Vec<(&'static str, &'static str, &'static str, bool)>,
+}
+
+/// A LUKS container that the other Debian's /boot is in.
+const LUKS: &str = "aaaabbbb-cccc-dddd-eeee-ffff00001111";
+/// More of the fakes: MV and CP replace those programs.
+#[derive(Default)]
+struct With<'a> {
+    mv: Option<&'a str>,
+    cp: Option<&'a str>,
+    blkid: Option<&'a str>,
+}
+
+impl Esp {
+    /// EFI/debian/grub.cfg being FILE; MADE: what load made empty.
+    fn new(file: &str, made: &[&str]) -> Self {
+        let dir = crate::testutil::TempDir::new("mxstub");
+        let esp = dir.path().join("it's a \"$HOME\" `esp` *");
+        let mut argv = ["sh", "-c", GRUB_DEBIAN_STUB, "sh"]
+            .map(String::from)
+            .to_vec();
+        argv.extend([esp.to_str().unwrap().to_string(), "MX".to_string()]);
+        argv.extend(made.iter().map(ToString::to_string));
+        for d in ["debian", "MX", "BOOT"] {
+            std::fs::create_dir_all(esp.join("EFI").join(d)).unwrap();
+        }
+        let e = Self {
+            dir,
+            argv,
+            disks: vec![(ROOT, "/dev/vda2", "ext4", false)],
+        };
+        e.write("debian/grub.cfg", file);
+        for f in [
+            "debian/shimx64.efi",
+            "debian/grubx64.efi",
+            "BOOT/grubx64.efi",
+        ] {
+            e.write(f, f);
+        }
+        e.write("MX/grub.cfg", &stub(ROOT));
+        e
+    }
+
+    fn at(&self, f: &str) -> std::path::PathBuf {
+        std::path::Path::new(&self.argv[4]).join("EFI").join(f)
+    }
+
+    fn write(&self, f: &str, text: &str) {
+        std::fs::write(self.at(f), text).unwrap();
+    }
+
+    fn debians(&self) -> String {
+        std::fs::read_to_string(self.at("debian/grub.cfg")).unwrap()
+    }
+
+    /// Every file below EFI/ but EFI/debian/grub.cfg, with its content.
+    fn rest(&self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for d in std::fs::read_dir(self.at("")).unwrap().flatten() {
+            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                let p = f.path();
+                if p != self.at("debian/grub.cfg") {
+                    let text = std::fs::read(&p).unwrap_or_default();
+                    out.push((p.to_str().unwrap().to_string(), text));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Runs the step: its exit status, standard output and standard error.
+    fn run(&self, with: &With<'_>) -> (Option<i32>, String, String) {
+        let table: String = self
+            .disks
+            .iter()
+            .map(|(u, d, ty, _)| format!("{u} {d} {ty}\n"))
+            .collect();
+        let open: String = self
+            .disks
+            .iter()
+            .filter(|(.., open)| *open)
+            .map(|(_, d, ..)| {
+                format!(
+                    "/sys/class/block/{}/holders|",
+                    d.rsplit('/').next().unwrap()
+                )
+            })
+            .collect();
+        let blkid = format!(
+            "t='{table}'\n[ \"$1 $2\" = '-c /dev/null' ] || exit 4\ncase \"$3 $4 $5\" in '-o device -t') r=$(printf %s \"$t\" | awk -v u=\"${{6#UUID=}}\" '$1 == u {{ print $2 }}'); [ -n \"$r\" ] || exit 2; echo \"$r\" ;; '-s TYPE ') printf %s \"$t\" | awk '{{ print $2 \": TYPE=\\\"\" $3 \"\\\"\" }}' ;; *) exit 4 ;; esac"
+        );
+        let mut all = vec![
+            ("blkid", with.blkid.map_or(blkid, String::from)),
+            (
+                "ls",
+                format!("case '{open}' in *\"$2|\"*) echo dm-0 ;; esac"),
+            ),
+        ];
+        all.extend(with.mv.map(|x| ("mv", x.to_string())));
+        all.extend(with.cp.map(|x| ("cp", x.to_string())));
+        let bin = fakes(self.dir.path(), &all);
+        let o = std::process::Command::new("/bin/sh")
+            .args(&self.argv[1..])
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.code(), text(&o.stdout), text(&o.stderr))
+    }
+
+    /// Runs it, and it leaves every file as it was: SAYS is in its warning, or
+    /// with QUIET in what goes to the log alone.
+    fn leaves_all(&self, quiet: bool, says: &str) {
+        let (file, rest) = (self.debians(), self.rest());
+        let (st, out, err) = self.run(&With::default());
+        assert_eq!(st, Some(0), "{out}{err}");
+        assert_eq!(err.is_empty(), quiet, "{says}: {out}{err}");
+        assert!(
+            quiet || err.starts_with("warning: ") && err.lines().count() == 1,
+            "{err}"
+        );
+        assert!([out, err].concat().contains(says), "{says}");
+        assert_eq!((self.debians(), self.rest()), (file, rest), "{says}");
+    }
+
+    /// Runs it, and EFI/debian/grub.cfg alone changes, to EFI/MX's.
+    fn corrects(&self) {
+        let rest = self.rest();
+        let (st, out, err) = self.run(&With::default());
+        assert_eq!(st, Some(0), "{out}{err}");
+        assert!(
+            err.contains("it now has the content of EFI/MX/grub.cfg"),
+            "{out}{err}"
+        );
+        assert_eq!((self.debians(), self.rest()), (stub(ROOT), rest));
+        // Again: nothing to do.
+        self.leaves_all(true, "is the same as EFI/MX/grub.cfg");
+    }
+}
+
+/// The step on each kind of file and disks: what it replaces and what it
+/// leaves byte for byte.
+#[test]
+fn debians_file_is_corrected_only_where_its_debian_is_gone() {
+    // On no disk; in upper case; as other GRUBs write it; behind a LUKS
+    // container that is on no disk either.
+    let luks = LUKS.replace('-', "");
+    for file in [
+        stub(GONE),
+        stub(&GONE.replace('1', "A")),
+        stub(GONE).replace(" root ", " root hd0,gpt2 "),
+        stub(GONE).replace('\n', "\r\n"),
+        format!(
+            "# by hand\n\nsearch --no-floppy --fs-uuid --set=root --hint-bios=hd0,gpt3 {GONE}\nset prefix=($root)/grub\nconfigfile $prefix/grub.cfg\n"
+        ),
+        format!("cryptomount -u {luks}\n{}", stub(GONE)),
+    ] {
+        Esp::new(&file, &[]).corrects();
+    }
+    // Load made it, or the container that it is in, with nothing in it.
+    let mut e = Esp::new(&stub(GONE), &[LUKS, "/dev/vda4", GONE, "/dev/vda3"]);
+    e.disks.push((GONE, "/dev/vda3", "ext4", false));
+    e.corrects();
+    let locked = format!("cryptomount -u {luks}\n{}", stub(GONE));
+    let mut e = Esp::new(&locked, &[LUKS, "/dev/vda4"]);
+    e.disks.push((LUKS, "/dev/vda4", "crypto_LUKS", false));
+    e.corrects();
+    // Volumes and arrays that are open hide nothing.
+    let mut e = Esp::new(&stub(GONE), &[]);
+    e.disks.extend([
+        ("a", "/dev/vda5", "LVM2_member", true),
+        ("b", "/dev/vda6", "linux_raid_member", true),
+        ("c", "/dev/vda7", "zfs_member", false),
+    ]);
+    e.corrects();
+
+    // Its filesystem is there: restored, this system's own, or on another disk
+    // of the machine, also beside an empty one that load made.
+    Esp::new(&(stub(ROOT) + "\n"), &[]).leaves_all(true, "which is on /dev/vda2: left as restored");
+    let mut e = Esp::new(&stub(GONE), &[GONE, "/dev/vda3"]);
+    e.disks.push((GONE, "/dev/sdb2", "ext4", false));
+    e.leaves_all(true, "which is on /dev/sdb2: left as restored");
+    e.disks.push((GONE, "/dev/vda3", "ext4", false));
+    e.leaves_all(true, "which is on /dev/sdb2: left as restored");
+    // So is the container that it is in, locked.
+    let mut e = Esp::new(&locked, &[]);
+    e.disks.push((LUKS, "/dev/sdb3", "crypto_LUKS", false));
+    e.leaves_all(true, "which is on /dev/sdb3: left as restored");
+
+    // It can't be told.
+    for (ty, at) in [
+        ("LVM2_member", "/dev/sdb4"),
+        ("linux_raid_member", "/dev/sdb5"),
+        ("bcache", "/dev/sdb6"),
+    ] {
+        let mut e = Esp::new(&stub(GONE), &[]);
+        e.disks.push(("a", at, ty, false));
+        e.leaves_all(false, &format!("the array on {at}, which aren't open"));
+    }
+    let half = stub(GONE);
+    for file in [
+        "",
+        "\n",
+        "set timeout=5\n",
+        // Half a file, a pool's UUID, two filesystems, one of them unknown, a
+        // menu of the user's, and a partition by its number.
+        &half[..half.len() - 20],
+        &half[..30],
+        &stub(GONE_POOL),
+        &format!("search.fs_uuid ABCD-1234 root\n{half}"),
+        &format!("{half}menuentry 'mine' {{\n}}\n"),
+        "set root=(hd0,gpt2)\nset prefix=($root)/grub\nconfigfile $prefix/grub.cfg\n",
+        "set prefix=($root)/grub\nconfigfile $prefix/grub.cfg\n",
+    ] {
+        Esp::new(file, &[]).leaves_all(false, "isn't as grub-install writes it");
+    }
+}
+
+/// The step where a file isn't what it should be, or a tool isn't there: it
+/// writes nothing, and never makes EFI/debian or its grub.cfg.
+#[test]
+fn debians_file_is_never_made_nor_a_link_followed() {
+    use std::os::unix::fs::symlink;
+    let quiet = "none is made";
+    let e = Esp::new(&stub(GONE), &[]);
+    std::fs::remove_file(e.at("debian/grub.cfg")).unwrap();
+    let rest = e.rest();
+    let (st, out, err) = e.run(&With::default());
+    assert!(
+        st == Some(0) && out.contains(quiet) && err.is_empty(),
+        "{out}{err}"
+    );
+    assert!(!e.at("debian/grub.cfg").exists() && e.rest() == rest);
+    std::fs::remove_dir_all(e.at("debian")).unwrap();
+    let (st, out, _) = e.run(&With::default());
+    assert!(st == Some(0) && out.contains(quiet) && !e.at("debian").exists());
+
+    // Links: the file (also to nothing), each directory, the new content.
+    for (link, inside) in [
+        ("debian/grub.cfg", ""),
+        ("debian", "/grub.cfg"),
+        ("MX", "/grub.cfg"),
+        ("MX/grub.cfg", ""),
+    ] {
+        let e = Esp::new(&stub(GONE), &[]);
+        let real = e.dir.path().join("elsewhere");
+        std::fs::rename(e.at(link), &real).unwrap();
+        symlink(&real, e.at(link)).unwrap();
+        e.leaves_all(false, "is a symbolic link");
+        assert!(e.at(link).is_symlink(), "{link}{inside}");
+    }
+    let e = Esp::new(&stub(GONE), &[]);
+    std::fs::remove_file(e.at("debian/grub.cfg")).unwrap();
+    symlink("/nowhere/at/all", e.at("debian/grub.cfg")).unwrap();
+    let (_, _, err) = e.run(&With::default());
+    assert!(err.contains("is a symbolic link"), "{err}");
+    let e = Esp::new(&stub(GONE), &[]);
+    std::fs::remove_file(e.at("debian/grub.cfg")).unwrap();
+    std::fs::create_dir(e.at("debian/grub.cfg")).unwrap();
+    let (_, _, err) = e.run(&With::default());
+    assert!(err.contains("no ordinary file"), "{err}");
+
+    // EFI/MX/grub.cfg: none, half of one, one that leads nowhere.
+    let e = Esp::new(&stub(GONE), &[]);
+    std::fs::remove_file(e.at("MX/grub.cfg")).unwrap();
+    e.leaves_all(false, "there is no EFI/MX/grub.cfg");
+    // (An unsigned GRUB's directory has none, and that is no fault.)
+    e.write("debian/grub.cfg", &(stub(ROOT) + "\n"));
+    e.leaves_all(true, "which is on /dev/vda2: left as restored");
+    for own in ["", "search.fs_uuid ", &*stub(GONE_POOL), &*stub(LUKS)] {
+        let e = Esp::new(&stub(GONE), &[]);
+        e.write("MX/grub.cfg", own);
+        e.leaves_all(
+            false,
+            "doesn't find the filesystem that EFI/MX/grub.cfg leads to",
+        );
+    }
+    // A blkid that finds nothing at all, or fails.
+    let e = Esp::new(&stub(GONE), &[]);
+    let fails = format!("case \"$6\" in UUID={ROOT}) echo /dev/vda2 ;; *) exit 8 ;; esac");
+    for (blkid, says) in [
+        ("exit 2", "blkid doesn't find"),
+        (&fails, "blkid can't say"),
+    ] {
+        let with = With {
+            blkid: Some(blkid),
+            ..With::default()
+        };
+        let (st, _, err) = e.run(&with);
+        assert!(st == Some(0) && err.contains(says), "{err}");
+        assert_eq!(e.debians(), stub(GONE));
+    }
+}
+
+/// Stopped at any point and run again, the step ends as if it hadn't been:
+/// EFI/debian/grub.cfg is the old one or the new one, never a part, and the
+/// file it is made in, half written or whole, goes.  A write that fails leaves
+/// the old one, and the boot stage goes on.
+#[test]
+fn debians_file_after_a_killed_or_failed_run() {
+    let old = stub(GONE);
+    let half = "head -c 20 \"$1\" > \"$2\"";
+    let kill = "kill -9 $PPID";
+    for (cp, mv, after) in [
+        (Some(format!("{half}; {kill}")), None, false),
+        (None, Some(kill.to_string()), false),
+        (None, Some(format!("/bin/mv \"$@\"; {kill}")), true),
+    ] {
+        let e = Esp::new(&old, &[]);
+        let rest = e.rest();
+        let with = With {
+            cp: cp.as_deref(),
+            mv: mv.as_deref(),
+            blkid: None,
+        };
+        let (st, ..) = e.run(&with);
+        assert_eq!(st, None, "killed");
+        assert_eq!(e.debians(), if after { stub(ROOT) } else { old.clone() });
+        let names = std::fs::read_dir(e.at("debian")).unwrap().count();
+        assert_eq!(names, 3, "nothing else in EFI/debian");
+        // (grub-install writes EFI/MX/grub.cfg again first.)
+        e.write("MX/grub.cfg", &stub(ROOT));
+        let (st, out, err) = e.run(&With::default());
+        assert_eq!(st, Some(0), "{out}{err}");
+        assert_eq!((e.debians(), e.rest()), (stub(ROOT), rest));
+    }
+    for (cp, mv) in [
+        (Some(format!("{half}; exit 1")), None),
+        (Some(half.to_string()), None),
+        (None, Some("exit 1")),
+    ] {
+        let e = Esp::new(&old, &[]);
+        let rest = e.rest();
+        let with = With {
+            cp: cp.as_deref(),
+            mv,
+            blkid: None,
+        };
+        let (st, _, err) = e.run(&with);
+        assert!(
+            st == Some(0) && err.contains("couldn't be written"),
+            "{err}"
+        );
+        assert_eq!((e.debians(), e.rest()), (old.clone(), rest));
+    }
 }

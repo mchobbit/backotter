@@ -3113,6 +3113,108 @@ echo \"$d: GRUB exited $r with that superblock back on the disk (NILFS2 wrote it
 /// `writes_efi_vars`).
 pub(crate) const GRUB_KEEP_FALLBACK: &str = "case \"$(\"$1\" --help 2>&1)\" in *--no-extra-removable*) set -- \"$@\" --no-extra-removable ;; esac; exec \"$@\"";
 
+/// EFI/debian/grub.cfg of a shared ESP given the content of EFI/ID/grub.cfg,
+/// which grub-install just wrote for MX or antiX, where the menu that it leads
+/// to isn't restored (`Builder::gazelle_stub`; docs/design/mx.md).  Run as
+/// `sh -c GRUB_DEBIAN_STUB sh ESP ID [UUID DEVICE]...`: the ESP here, their
+/// directory, and each filesystem or closed LUKS container that load made with
+/// nothing in it, by its UUID and its device here.
+///
+/// It goes by the restored file.  Only one with nothing but what grub-install
+/// writes is understood: `cryptomount -u`, `search` by a UUID in the usual
+/// form, `set prefix`, `configfile`.  It is replaced if none of its UUIDs is on
+/// a disk of the machine now, those that load made empty aside.  Anything else
+/// leaves it byte for byte, with a `warning:` where that is because it can't be
+/// told: another file, a symbolic link, no blkid, or volumes or an array that
+/// aren't open.  EFI/ID/grub.cfg must lead to a filesystem that blkid finds, or
+/// blkid's word is worth nothing.
+///
+/// The new file is made in EFI/ID and renamed over the old one, so that a run
+/// that is killed leaves the old one or the new one, never a part, and nothing
+/// else in EFI/debian; run again, it comes to the same.
+pub(crate) const GRUB_DEBIAN_STUB: &str = r#"e=$1/EFI id=$2; shift 2
+f=$e/debian/grub.cfg own=EFI/$id/grub.cfg mine=$e/$id/grub.cfg; new=$mine.bko-new
+left() {
+  how=; [ ! -f "$mine" ] || how=". If it leads to no system of this machine, copy $own over it, on the ESP"
+  echo "warning: EFI/debian/grub.cfg is left as restored: $1$how" >&2
+  exit 0
+}
+ids() {
+  tr -d '\r' <"$1" | awk '
+    function id(u) {
+      u = tolower(u)
+      if (u ~ /^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/ && length(u) == 36) return u
+      bad = 1
+    }
+    function hex(u) {
+      gsub(/-/, "", u)
+      return id(substr(u, 1, 8) "-" substr(u, 9, 4) "-" substr(u, 13, 4) "-" substr(u, 17, 4) "-" substr(u, 21))
+    }
+    NF == 0 || /^[ \t]*#/ { next }
+    $1 == "search.fs_uuid" && $3 == "root" { all = all " " id($2); n++; next }
+    $1 == "search" && / --fs-uuid / && / --set=root / { all = all " " id($NF); n++; next }
+    $1 == "cryptomount" && $2 == "-u" && NF == 3 { all = all " " hex($3); next }
+    $1 == "set" && $2 ~ /^prefix=/ || $1 == "insmod" && NF == 2 { next }
+    $1 == "configfile" { menu = 1; next }
+    { bad = 1 }
+    END { if (bad || !n || !menu) exit 1; print substr(all, 2) }'
+}
+at() { blkid -c /dev/null -o device -t "UUID=$1"; }
+made() {
+  u=$1 d=$(readlink -f "$2"); shift 2
+  while [ $# -ge 2 ]; do
+    [ "$1" != "$u" ] || [ "$(readlink -f "$2")" != "$d" ] || return 0
+    shift 2
+  done
+  return 1
+}
+if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo "no EFI/debian/grub.cfg on the ESP, and none is made"; exit 0; fi
+for x in "$e" "$e/debian" "$f" "$e/$id" "$mine"; do
+  if [ -L "$x" ]; then left "$x is a symbolic link"; fi
+done
+[ -f "$f" ] || left "it is no ordinary file"
+rm -f "$new"
+if cmp -s "$mine" "$f"; then echo "EFI/debian/grub.cfg is the same as $own"; exit 0; fi
+command -v blkid >/dev/null || left "blkid isn't installed here, to look for what it leads to"
+to=$(ids "$f") || left "where it leads can't be told, as it isn't as grub-install writes it"
+for x in $to; do
+  on=$(at "$x")
+  case $? in 0 | 2) ;; *) left "blkid can't say whether $x is on a disk here" ;; esac
+  for d in $on; do
+    made "$x" "$d" "$@" || { echo "EFI/debian/grub.cfg leads to $x, which is on $d: left as restored"; exit 0; }
+  done
+done
+[ -f "$mine" ] || left "it leads to $to, which isn't restored, but there is no $own to put there"
+for x in $(ids "$mine" || echo none); do
+  [ -n "$(at "$x")" ] || left "blkid doesn't find the filesystem that $own leads to"
+done
+for d in $(blkid -c /dev/null -s TYPE | sed -n '/"zfs_member"/d; s/^\(.*\): TYPE="[^"]*_member".*/\1/p; s/^\(.*\): TYPE="bcache".*/\1/p'); do
+  n=$(readlink -f "$d")
+  [ -n "$(ls -A "/sys/class/block/${n##*/}/holders" 2>/dev/null)" ] || left "it leads to $to, which may be in the volumes or the array on $d, which aren't open"
+done
+if cp "$mine" "$new" && sync "$new" && cmp -s "$mine" "$new" && mv -f "$new" "$f"; then
+  sync -f "$f" || sync
+  echo "warning: EFI/debian/grub.cfg led to $to, which isn't restored: it now has the content of $own, and starts this system" >&2
+else
+  rm -f "$new"
+  left "it couldn't be written"
+fi"#;
+
+/// The form of UUID that `GRUB_DEBIAN_STUB` looks for.
+fn is_plain_uuid(u: &str) -> bool {
+    let lens: Vec<usize> = u.split('-').map(str::len).collect();
+    lens == [8, 4, 4, 4, 12] && u.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
+/// Whether Debian's signed GRUB of package version V ("1+2.12+9+deb13u4":
+/// the packaging's, then GRUB's) reads the grub.cfg of the directory that it
+/// was started from: 2.12 does, 2.06 (Debian 12's) reads EFI/debian's alone.
+fn signed_grub_reads_own_dir(v: &str) -> bool {
+    v.split_once('+')
+        .and_then(|(_, grub)| super::reformat::package_version(grub))
+        .is_some_and(|v| v >= (2, 12))
+}
+
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
 /// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by
 /// a name the restored machine gives it too; `PCLinuxOS`'s likewise
@@ -14759,6 +14861,7 @@ impl Builder<'_> {
                 self.notes
                     .extend(self.gazelle_old_grub(&first_owns, written));
                 self.notes.extend(self.gazelle_start(&first_owns, written));
+                self.notes.extend(self.gazelle_stub_note(&id));
                 self.notes.extend(first);
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
@@ -14870,6 +14973,7 @@ impl Builder<'_> {
                 if self.opts.removable && !debian {
                     out.push(self.grub_removable_copy(&t, &esp, &id, via_shim));
                 }
+                out.extend(self.gazelle_stub(&t, &esp, &id));
                 self.remake_grub_cfg(&t, &mut out);
             }
             // Through shim (openSUSE's sdbootutil): the ESP's shim, its
@@ -17140,20 +17244,127 @@ impl Builder<'_> {
         (debians && !shim).then(|| format!("WARNING: --reformat: the first entry in the boot order that starts anything starts {file}, left as restored. If that is this system's own GRUB (a plain grub-install puts it in EFI/debian where GRUB_DISTRIBUTOR says Debian), it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {}", own_first_fix(own)))
     }
 
+    /// GRUB's ESP, as the dump has it.
+    fn grub_esp_value(&self) -> Option<&Value> {
+        let i = self.grub_esp().parse::<usize>().ok()?;
+        self.layout.arr(&["boot", "esps"]).get(i)
+    }
+
+    /// For MX and antiX beside another system: why the menu that EFI/debian's
+    /// grub.cfg on GRUB's ESP leads to isn't restored, where the dump shows
+    /// that (`menu_not_restored`).  Not one on a raw volume, which comes back.
+    fn debians_menu_lost(&self) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        let esp = self.grub_esp_value()?;
+        let (why, _) = self
+            .menu_not_restored("debian", esp)
+            .filter(|(_, known)| *known)?;
+        let on = esp
+            .at(&["contents", "debian_grub_stub", "search_uuids"])?
+            .as_array()?;
+        let named = |c: &Value| {
+            s(c, "uuid").is_some_and(|u| {
+                on.iter()
+                    .filter_map(Value::as_str)
+                    .any(|x| x.eq_ignore_ascii_case(&u))
+            })
+        };
+        let raw = self
+            .leaves()
+            .iter()
+            .any(|(n, c)| named(c) && self.is_raw_volume(n));
+        (!raw).then_some(why)
+    }
+
+    /// Whether the boot stage may give EFI/debian/grub.cfg the content of
+    /// EFI/ID's (`gazelle_stub`): ID, where GRUB goes, is MX's or antiX's own
+    /// directory beside another system's.
+    fn may_correct_stub(&self, id: &str) -> bool {
+        self.gazelle_efi_dir()
+            .is_some_and(|d| d.eq_ignore_ascii_case(id))
+    }
+
+    /// The step for MX and antiX beside another system, after grub-install:
+    /// EFI/debian/grub.cfg on the ESP at ESP leads to this system where the
+    /// Debian that it leads to isn't restored (user, 2026-12-28), as after
+    /// their installer, which copies EFI/ID/grub.cfg there.  Debian's signed
+    /// GRUB, which is theirs, reads it from EFI/BOOT, and before 2.12 from any
+    /// directory.  The script decides, by the restored file and the disks that
+    /// are there then (`GRUB_DEBIAN_STUB`).
+    fn gazelle_stub(&self, t: &str, esp: &str, id: &str) -> Option<Cmd> {
+        if !self.may_correct_stub(id) {
+            return None;
+        }
+        let mut args = vec![format!("{t}{esp}"), id.to_string()];
+        for (n, c) in self.leaves() {
+            let ty = s(&c, "type").unwrap_or_default();
+            let filled = match ty.as_str() {
+                "crypto_LUKS" => self
+                    .layout
+                    .arr(&["storage", "dm_devices"])
+                    .iter()
+                    .filter_map(|d| s(d, "name"))
+                    .any(|d| self.sits_on(&d, &n, 0)),
+                ty => MADE_BY_ASSEMBLE.contains(&ty) || self.has_files(&n, &c),
+            };
+            if filled || self.is_raw_volume(&n) {
+                continue;
+            }
+            let uuid = s(&c, "uuid").map(|u| u.to_ascii_lowercase());
+            if let (Some(u), Some(dev)) = (uuid.filter(|u| is_plain_uuid(u)), self.names.dev(&n)) {
+                args.extend([u, dev]);
+            }
+        }
+        Some(
+            Cmd::script(GRUB_DEBIAN_STUB, &args)
+                .why(format!("EFI/debian/grub.cfg gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, if what it leads to isn't restored and is on no other disk of the machine; else it stays as it is", gazelle_called(self.gazelle().unwrap_or(id))))
+                .warns()
+                .may_lack(&["blkid"]),
+        )
+    }
+
+    /// Whether `gazelle_stub`'s step for ID corrects EFI/debian/grub.cfg by
+    /// what the dump shows: then why.  (What the file says after all, and
+    /// another disk of the machine, can still keep it as it is.)
+    fn stub_corrected(&self, id: &str) -> Option<String> {
+        let why = self
+            .debians_menu_lost()
+            .filter(|_| self.may_correct_stub(id))?;
+        let stub = self
+            .grub_esp_value()?
+            .at(&["contents", "debian_grub_stub"])?;
+        let on = stub.get("search_uuids")?.as_array()?;
+        let understood = on.iter().all(|u| u.as_str().is_some_and(is_plain_uuid))
+            && s(stub, "configfile").is_some();
+        understood.then_some(why)
+    }
+
+    /// The note for `stub_corrected`.
+    fn gazelle_stub_note(&self, id: &str) -> Option<String> {
+        let why = self.stub_corrected(id)?;
+        Some(format!(
+            "EFI/debian/grub.cfg: {why}. After grub-install it gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, so that a GRUB that reads it starts this system; not if another disk of the machine has that filesystem then. Everything else in EFI/debian stays as restored",
+            gazelle_called(self.gazelle()?)
+        ))
+    }
+
     /// For MX and antiX beside another system, their directories OWNS: a
-    /// WARNING where what the restored machine starts is the loader in
-    /// EFI/BOOT, as no entry is made that starts anything or the first that
-    /// does is for it, and it may stop with no menu.
+    /// WARNING where what the restored machine starts may stop with no menu.
     ///
-    /// Debian's signed GRUB reads the grub.cfg of the directory it was started
-    /// from, and only with none there EFI/debian/grub.cfg (booted, MX and
-    /// antiX, 2.12-9+deb13u4 and u2: docs/design/mx.md).  In EFI/OWNS[0]
-    /// grub-install writes it with the signed GRUB (an unsigned one has its
-    /// menu's place in itself), so an entry for that directory needs no
-    /// EFI/debian.  EFI/BOOT has none, whoever's GRUB it is: this system's, by
-    /// WRITTEN or as a copy, or another's (`menu_not_restored`).  Behind a
-    /// shim an fbx64.efi there goes before GRUB: it makes an entry for each
-    /// directory with a BOOTX64.CSV, and starts one.
+    /// Debian's signed GRUB 2.12 reads the grub.cfg of the directory it was
+    /// started from, and only with none there EFI/debian/grub.cfg; 2.06
+    /// (Debian 12's) reads that one alone (all booted: docs/design/mx.md).  In
+    /// EFI/OWNS[0] grub-install writes it with the signed GRUB (an unsigned one
+    /// has its menu's place in itself), so with 2.12 an entry for that
+    /// directory needs no EFI/debian.  EFI/BOOT has none, whoever's GRUB it is:
+    /// this system's, by WRITTEN or as a copy, or another's
+    /// (`menu_not_restored`).  Behind a shim an fbx64.efi there goes before
+    /// GRUB: it makes an entry for each directory with a BOOTX64.CSV, in the
+    /// ESP's order, and starts the first.
+    ///
+    /// Not where EFI/debian/grub.cfg is corrected (`stub_corrected`): every one
+    /// of these GRUBs then starts this system, but for another system's that
+    /// doesn't read it.
     fn gazelle_start(&self, owns: &[String], written: bool) -> Option<String> {
         self.gazelle_efi_dir()?;
         let (own, n) = (&owns[0], self.boot_names());
@@ -17177,34 +17388,53 @@ impl Builder<'_> {
                 .iter()
                 .any(|f| s(f, "path").is_some_and(|x| x.eq_ignore_ascii_case(p)))
         };
-        if start.as_ref().is_some_and(|f| norm(f) != norm(n.fallback)) || has("EFI/BOOT/grub.cfg") {
+        let copies = |d: &str, f: &str| self.esp_files_same(n.fallback, &format!("EFI/{d}/{f}"));
+        let by_fallback = start.as_ref().is_none_or(|f| norm(f) == norm(n.fallback));
+        let mine = written || owns.iter().any(|d| copies(d, n.shim) || copies(d, n.grub));
+        // (grub-install uses the packages that are installed.)
+        let package = |p: &str| self.layout.str_at(&["boot", "packages", p]);
+        let own_shim =
+            dir_has(files, own, &format!("/{}", n.shim)) || package("shim-signed").is_some();
+        let shim = if written || !by_fallback {
+            own_shim
+        } else {
+            owns.iter().any(|d| copies(d, n.shim))
+        };
+        let version = package(&format!("grub-efi-{}-signed", n.debian));
+        let signed = shim || version.is_some();
+        let corrected = self.stub_corrected(own).is_some();
+        let lost = self.debians_menu_lost().filter(|_| signed && !corrected);
+
+        let starts_own = start
+            .as_ref()
+            .and_then(|f| efi_dir_of(&norm(f)))
+            .is_some_and(|d| d.eq_ignore_ascii_case(own));
+        if !version.is_some_and(signed_grub_reads_own_dir) && (starts_own || by_fallback && mine) {
+            let why = lost?;
+            let which = version.map_or("of a version that the dump doesn't have".into(), |v| {
+                format!("version {v}")
+            });
+            return Some(format!(
+                "WARNING: this system may not start by itself on the restored machine: its signed GRUB, {which}, may read only EFI/debian/grub.cfg, even when it is started from EFI/{own} (2.12 and later look in their own directory first). That file is left as restored, and {why}. After the restore, copy EFI/{own}/grub.cfg over it, on the ESP, as this system's installer does"
+            ));
+        }
+        if !by_fallback || has("EFI/BOOT/grub.cfg") {
             return None;
         }
-        let copies = |d: &str, f: &str| self.esp_files_same(n.fallback, &format!("EFI/{d}/{f}"));
-        let mine = written || owns.iter().any(|d| copies(d, n.shim) || copies(d, n.grub));
         if !mine {
             // (An entry for another system's is `put_own_first`'s.)
             let Loader::Other(d, esp) = self.fallback_loader(owns, written)? else {
                 return None;
             };
             self.menu_not_restored(&d, esp)?;
+            if corrected && d.eq_ignore_ascii_case("debian") && copies(&d, n.shim) {
+                return None;
+            }
             return start
                 .is_none()
                 .then(|| self.may_not_start(owns, &self.fallback_kept(owns)));
         }
-        // (grub-install uses the packages that are installed.)
-        let package = |p: &str| self.layout.str_at(&["boot", "packages", p]).is_some();
-        let shim = if written {
-            dir_has(files, own, &format!("/{}", n.shim)) || package("shim-signed")
-        } else {
-            owns.iter().any(|d| copies(d, n.shim))
-        };
-        let signed = shim || package(&format!("grub-efi-{}-signed", n.debian));
-        let esps = self.layout.arr(&["boot", "esps"]);
-        let esp = esps.get(self.grub_esp().parse::<usize>().ok()?)?;
-        let (why, _) = self
-            .menu_not_restored("debian", esp)
-            .filter(|(_, known)| *known && signed)?;
+        let why = lost?;
         let (fb, fbx) = (n.fallback, format!("fb{}.efi", n.efi));
         let csv = format!("BOOT{}.CSV", n.efi.to_ascii_uppercase());
         let stops = if !shim || !has(&format!("EFI/BOOT/{fbx}")) {
@@ -17213,7 +17443,7 @@ impl Builder<'_> {
             )
         } else if has(&format!("EFI/debian/{csv}")) {
             format!(
-                "the fallback {fb} starts EFI/BOOT/{fbx}, which makes a boot entry for each directory that has a {csv}, and starts one of them: it may be EFI/debian's loader, and {why}"
+                "the fallback {fb} starts EFI/BOOT/{fbx}, which makes a boot entry for each directory that has a {csv}, and starts the first in the ESP's order: it may be EFI/debian's loader, and {why}"
             )
         } else {
             return None;
@@ -17920,7 +18150,14 @@ impl Builder<'_> {
         if self.opts.no_nvram {
             return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}"));
         }
-        let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are");
+        let but = if other.eq_ignore_ascii_case("debian") && self.gazelle_stub_note(own).is_some() {
+            ", but for its grub.cfg"
+        } else {
+            ""
+        };
+        let note = format!(
+            "{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are{but}"
+        );
         self.own_first = Some((entry, format!("{what}, first: {head}")));
         Some(note)
     }

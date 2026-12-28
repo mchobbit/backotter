@@ -25,6 +25,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "awk",
     "basename",
     "bioctl",
+    "blkid",
     "blockdev",
     "btrfs",
     "cat",

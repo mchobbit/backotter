@@ -437,7 +437,9 @@ unchanged. antiX says `ID=debian`, so beside a real Debian on the same ESP load 
 write antiX's GRUB over Debian's. Since 2026-12-28 it goes to `EFI/antiX`. Load knows
 antiX by `DISTRIB_ID=antiX`, which `dump` now records as `os.distrib_id`, or, in an
 older dump, by GRUB's menu ("antiX-26.1 ...") and a `GRUB_DISTRIBUTOR` that reads
-`/etc/lsb-release`. **The restore output awaits the user's approval.** The rules, the
+`/etc/lsb-release`. If `EFI/debian/grub.cfg` leads to a Debian that isn't restored, it
+gets the content of `EFI/antiX/grub.cfg`, as antiX's installer gives it (user,
+2026-12-28). **The restore output awaits the user's approval.** The rules, the
 WARNINGs and the limits are MX's: docs/design/mx.md, "An ESP shared with a real
 Debian".
 

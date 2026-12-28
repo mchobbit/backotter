@@ -97,6 +97,7 @@ fn bytes_of_size(line: &str) -> Option<u64> {
 }
 
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
+    // autoreviewed: original kept
     // diskinfo, killed when it runs out of time (sys.rs), can still hang
     // in the kernel and leave nothing (the rescuer, cinqcent 2026-11-21:
     // `diskinfo -Hp` stuck for two hours just after a restore, while
@@ -151,6 +152,7 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
 /// a target two disks of the layout share: a name is one disk, the first
 /// line's, and a second size for it is said.
 fn raw_disks(sys: &Sys, found: Vec<(String, u64, String)>) -> Vec<RawDisk> {
+    // autoreviewed: original kept
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
     found
         .into_iter()
@@ -419,31 +421,67 @@ fn zfs_json(sys: &Sys, slices: &[Vec<Found>], mnttab: &Mnttab) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::{Family, RawDisk};
+    use super::{disks, parse_diskinfo, parse_iostat_en, parse_mnttab, report, slice_name};
+    use crate::json::Value;
+    use crate::sys::{FakeRunner, Runner, Sys};
+    use crate::testutil::Tree;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // --- the tools' listings ---
+
+    fn disk(name: &str, size: u64, model: &str) -> (String, u64, String) {
+        (name.into(), size, model.into())
+    }
 
     #[test]
-    fn parsers() {
+    fn diskinfo_lines() {
+        // autorewritten
+        let one = |line: &str| parse_diskinfo(line).pop();
         assert_eq!(
-            parse_diskinfo("-\tc3t0d0\tVirtio\tBlock Device\t17179869184\tno\tno\n"),
-            vec![(
-                "c3t0d0".into(),
-                17_179_869_184,
-                "Virtio Block Device".into()
-            )]
+            one("-\tc3t0d0\tVirtio\tBlock Device\t17179869184\tno\tno\n"),
+            Some(disk("c3t0d0", GIB16, "Virtio Block Device"))
         );
-        let m = parse_mnttab(
-            "rpool/ROOT/omnios-r151058y\t/\tzfs\tdev=4310002\t0\n/devices\t/devices\tdevfs\tdev=8980000\t1793913084\n",
+        // Five fields will do, with spaces around all but the name.
+        assert_eq!(
+            one("\tc1t0d0\t V \t P \t 9 "),
+            Some(disk("c1t0d0", 9, "V P"))
+        );
+        // No vendor, no product, no size: a disk all the same.
+        assert_eq!(
+            one("-\tc1t0d0\t\tP\t9\tno\tno"),
+            Some(disk("c1t0d0", 9, " P"))
         );
         assert_eq!(
-            m[0],
-            (
-                "rpool/ROOT/omnios-r151058y".into(),
-                "/".into(),
-                "zfs".into(),
-                "dev=4310002".into()
-            )
+            one("-\tc1t0d0\t\t\t0\tno\tno"),
+            Some(disk("c1t0d0", 0, " "))
         );
-        assert_eq!(slice_name("c3t0d0", 2), "c3t0d0s1");
+        // Too few fields, or a size that is no number.
+        assert_eq!(one("-\tc1t0d0\tV\t9"), None);
+        assert_eq!(one("-\tc1t0d0\tV\tP\t-\tno\tno"), None);
+        assert_eq!(one("-\tc1t0d0\tV\tP\t18446744073709551616\tno\tno"), None);
+    }
+
+    #[test]
+    fn mnttab_rows() {
+        // autorewritten
+        let row = |special: &str, at: &str, fstype: &str, options: &str| {
+            (special.into(), at.into(), fstype.into(), options.into())
+        };
+        assert_eq!(
+            parse_mnttab(
+                "rpool/ROOT/omnios-r151058y\t/\tzfs\tdev=4310002\t0\n\
+                 /devices\t/devices\tdevfs\tdev=8980000\t1793913084\n\
+                 too\tfew\tfields\n\
+                 no time\t/a b \tpcfs\t\n"
+            ),
+            vec![
+                row("rpool/ROOT/omnios-r151058y", "/", "zfs", "dev=4310002"),
+                row("/devices", "/devices", "devfs", "dev=8980000"),
+                row("no time", "/a b ", "pcfs", ""),
+            ]
+        );
     }
 
     const IOSTAT_EN: &str = "c1t0d0           Soft Errors: 0 Hard Errors: 0 Transport Errors: 0 \n\
@@ -459,172 +497,218 @@ Illegal Request: 0 Predictive Failure Analysis: 0 \n\
 c3t0d0           Soft Errors: 0 Hard Errors: 0 Transport Errors: 0 \n\
 Model: INTEL SSDPE2KX010T8 Revision: VDV10131 Serial No: PHLJ0001 \n\
 Size: 1000.20GB <1000204886016 bytes>\n";
+    const GIB16: u64 = 17_179_869_184;
+    const TB1: u64 = 1_000_204_886_016;
 
     #[test]
     fn iostat_en_lists_disks_with_media() {
+        // autorewritten
         assert_eq!(
             parse_iostat_en(IOSTAT_EN),
             vec![
-                (
-                    "c2t0d0".into(),
-                    17_179_869_184,
-                    "Virtio Block Device".into()
-                ),
-                (
-                    "c3t0d0".into(),
-                    1_000_204_886_016,
-                    "INTEL SSDPE2KX010T8".into()
-                )
+                disk("c2t0d0", GIB16, "Virtio Block Device"),
+                disk("c3t0d0", TB1, "INTEL SSDPE2KX010T8"),
             ]
         );
+        // The last device can be the empty drive.
+        let drive_last = "c1t0d0 Soft Errors: 0\nVendor: V Product: P\nSize: 0.00GB <0 bytes>\n";
+        assert_eq!(parse_iostat_en(drive_last), vec![]);
     }
 
-    /// diskinfo failing (or timed out: `RealRunner` says None either way)
-    /// twice: the disks are iostat -En's, with a warning; nothing from
-    /// either: a warning that says so.  A diskinfo that answers: its disks,
-    /// and no iostat.
+    /// What the lines after a device's first say of it.
     #[test]
-    fn disks_without_diskinfo() {
-        use crate::sys::FakeRunner;
-        let names = |s: &Sys| {
-            disks(s)
-                .into_iter()
-                .map(|d| (d.name, d.path, d.size))
-                .collect::<Vec<_>>()
+    fn iostat_en_details() {
+        // autorewritten
+        let of = |details: &str| {
+            let text =
+                format!("Size: 1 <1 bytes>\nc1t0d0 Soft Errors: 0\nSize: 9 <9 bytes>\n{details}");
+            let found = parse_iostat_en(&text);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].0, "c1t0d0");
+            (found[0].1, found[0].2.clone())
         };
-        let s = Sys::new(
-            "/",
-            Box::new(FakeRunner::default().with("iostat -En", IOSTAT_EN)),
-            true,
-        );
-        assert_eq!(
-            names(&s),
-            vec![
-                ("c2t0d0".into(), "/dev/rdsk/c2t0d0p0".into(), 17_179_869_184),
-                (
-                    "c3t0d0".into(),
-                    "/dev/rdsk/c3t0d0p0".into(),
-                    1_000_204_886_016
-                )
-            ]
-        );
-        assert_eq!(
-            s.warnings(),
-            vec![
-                "`diskinfo -Hp` failed or ran out of time twice: the disks are `iostat -En`'s"
-                    .to_string()
-            ]
-        );
-        let s = Sys::new("/", Box::new(FakeRunner::default()), true);
-        assert!(names(&s).is_empty());
-        assert!(
-            s.warnings()[0].starts_with("no disk listing: "),
-            "{:?}",
-            s.warnings()
-        );
-        let s = Sys::new(
-            "/",
-            Box::new(
-                FakeRunner::default()
-                    .with(
-                        "diskinfo -Hp",
-                        "-\tc5t0d0\tVirtio\tBlock Device\t1048576\tno\tno\n",
-                    )
-                    .with("iostat -En", IOSTAT_EN),
-            ),
-            true,
-        );
-        assert_eq!(
-            names(&s),
-            vec![("c5t0d0".into(), "/dev/rdsk/c5t0d0p0".into(), 1_048_576)]
-        );
-        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+        for (details, size, model) in [
+            ("", 9, ""),
+            // An indented line is no new device.
+            ("  c2t0d0 Soft Errors: 0 Model: M", 9, "M"),
+            ("Vendor: V Product: P Serial No: 1 Revision: 2", 9, "V P"),
+            ("Vendor: V Product: P Model: M", 9, "V P Model: M"),
+            ("Model: M Vendor: V Product: P Revision: 2", 9, "V P"),
+            ("Vendor: Product: P", 9, "P"),
+            ("Vendor: V Revision: 2", 9, "V Revision: 2"),
+            ("Model: M Serial No: 1 Revision: 2", 9, "M"),
+            ("Model: M\nVendor: V Product: P", 9, "V P"),
+            ("Vendor: V Product: P\nModel: M", 9, "M"),
+            ("Model: M Size: 7 <7 bytes>", 7, "M Size: 7 <7 bytes>"),
+            // Not the exact size: the one before stands.
+            ("Size: 7\nSize: 7 <7>\nSize: 7 <x bytes>", 9, ""),
+        ] {
+            assert_eq!(of(details), (size, model.into()), "{details:?}");
+        }
     }
 
-    /// `diskinfo -Hp`'s listings in turn (the last one over and over), and
-    /// iostat's; devfsadm says nothing.  `asked` counts diskinfo's runs.
+    // --- the disks ---
+
+    /// diskinfo's answers in turn (the last one over and over), and
+    /// iostat's; devfsadm says nothing.  Every command is noted in `calls`.
     struct Listings {
-        diskinfo: Vec<String>,
+        diskinfo: Vec<Option<String>>,
         iostat: Option<String>,
-        asked: std::rc::Rc<std::cell::Cell<usize>>,
+        calls: Rc<RefCell<Vec<String>>>,
     }
 
-    impl crate::sys::Runner for Listings {
-        fn run(&self, prog: &str, _: &[&str]) -> Option<String> {
-            match prog {
-                "diskinfo" => {
-                    let n = self.asked.replace(self.asked.get() + 1);
-                    self.diskinfo
-                        .get(n)
-                        .or_else(|| self.diskinfo.last())
-                        .cloned()
+    impl Runner for Listings {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            // autorewritten
+            let call = format!("{prog} {}", args.join(" "));
+            let asked = self.calls.borrow().iter().filter(|c| **c == call).count();
+            self.calls.borrow_mut().push(call.clone());
+            match call.as_str() {
+                "diskinfo -Hp" => {
+                    let last = self.diskinfo.len().checked_sub(1)?;
+                    self.diskinfo[asked.min(last)].clone()
                 }
-                "iostat" => self.iostat.clone(),
+                "iostat -En" => self.iostat.clone(),
                 _ => None,
             }
         }
     }
 
-    /// The disks' names and sizes, the warnings, and diskinfo's runs, when
-    /// diskinfo lists LISTS in turn (names and sizes), and iostat IOSTAT.
-    fn listed(
-        lists: &[&[(&str, u64)]],
-        iostat: Option<String>,
-    ) -> (Vec<(String, u64)>, Vec<String>, usize) {
-        let asked = std::rc::Rc::default();
-        let r = Listings {
-            diskinfo: lists
-                .iter()
-                .map(|l| {
-                    l.iter()
-                        .map(|(n, s)| format!("-\t{n}\tVirtio\tBlock Device\t{s}\tno\tno\n"))
-                        .collect()
-                })
-                .collect(),
-            iostat,
-            asked: std::rc::Rc::clone(&asked),
-        };
-        let s = Sys::new("/", Box::new(r), true);
-        let d = disks(&s).into_iter().map(|d| (d.name, d.size)).collect();
-        (d, s.warnings(), asked.get())
+    /// A disk's name and size.
+    type Disk<'a> = (&'a str, u64);
+
+    /// `diskinfo -Hp`'s text for DISKS.
+    fn diskinfo(disks: &[Disk<'_>]) -> String {
+        let lines = disks
+            .iter()
+            .map(|(name, size)| format!("-\t{name}\tVirtio\tBlock Device\t{size}\tno\tno"));
+        lines.collect::<Vec<_>>().join("\n")
     }
 
-    const GIB16: u64 = 17_179_869_184;
+    /// The machine whose diskinfo lists each of LISTS in turn (None: fails)
+    /// and whose iostat says IOSTAT, and the commands it was asked.
+    fn machine(
+        lists: &[Option<&[Disk<'_>]>],
+        iostat: Option<&str>,
+    ) -> (Sys, Rc<RefCell<Vec<String>>>) {
+        // autorewritten
+        let calls = Rc::default();
+        let runner = Listings {
+            diskinfo: lists.iter().map(|l| l.map(diskinfo)).collect(),
+            iostat: iostat.map(str::to_string),
+            calls: Rc::clone(&calls),
+        };
+        (Sys::new("/", Box::new(runner), true), calls)
+    }
+
+    /// What `disks` makes of a machine's listings.
+    #[derive(Debug, PartialEq)]
+    struct Listed {
+        disks: Vec<(String, u64)>,
+        warnings: Vec<String>,
+        calls: String,
+    }
+
+    fn listed(lists: &[Option<&[Disk<'_>]>], iostat: Option<&str>) -> Listed {
+        let (sys, calls) = machine(lists, iostat);
+        Listed {
+            disks: disks(&sys).into_iter().map(|d| (d.name, d.size)).collect(),
+            warnings: sys.warnings(),
+            calls: calls.borrow().join(", "),
+        }
+    }
+
+    /// `Listed` where diskinfo was asked TIMES times, iostat never, and
+    /// nothing was warned of.
+    fn asked(times: usize, disks: &[Disk<'_>]) -> Listed {
+        Listed {
+            disks: disks.iter().map(|&(n, s)| (n.into(), s)).collect(),
+            warnings: vec![],
+            calls: vec!["diskinfo -Hp"; times].join(", devfsadm -c disk, "),
+        }
+    }
+
+    const A: Disk<'_> = ("c2t0d0", GIB16);
+    const B: Disk<'_> = ("c1t0d0", 1_048_576);
+
+    #[test]
+    fn a_disk_and_its_slices() {
+        // autorewritten
+        let (sys, _) = machine(&[Some(&[A])], None);
+        assert_eq!(
+            disks(&sys),
+            vec![RawDisk {
+                name: "c2t0d0".into(),
+                path: "/dev/rdsk/c2t0d0p0".into(),
+                size: GIB16,
+                sector: 512,
+                model: Some("Virtio Block Device".into()),
+                serial: None,
+            }]
+        );
+        assert_eq!(slice_name("c3t0d0", 2), "c3t0d0s1");
+        assert_eq!(slice_name("c3t0d0", 1), "c3t0d0s0");
+        assert_eq!(slice_name("c3t0d0", 0), "c3t0d0s0");
+    }
+
+    /// diskinfo failing (or timed out: `RealRunner` says None either way)
+    /// twice: the disks are iostat -En's, with a warning; nothing from
+    /// either: a warning that says so, and the dump stops.  A diskinfo that
+    /// answers, at once or the second time: its disks, if any, and no iostat.
+    #[test]
+    fn disks_without_diskinfo() {
+        // autorewritten
+        let iostat_too = "diskinfo -Hp, devfsadm -c disk, diskinfo -Hp, iostat -En";
+        assert_eq!(
+            listed(&[], Some(IOSTAT_EN)),
+            Listed {
+                disks: vec![("c2t0d0".into(), GIB16), ("c3t0d0".into(), TB1)],
+                warnings: vec![
+                    "`diskinfo -Hp` failed or ran out of time twice: the disks are `iostat -En`'s"
+                        .into()
+                ],
+                calls: iostat_too.into(),
+            }
+        );
+
+        let why = "`diskinfo -Hp` failed or ran out of time twice, and `iostat -En` listed no disk";
+        let empty_drive = "c1t0d0 Soft Errors: 0\nSize: 0.00GB <0 bytes>\n";
+        for iostat in [None, Some(empty_drive)] {
+            let (sys, calls) = machine(&[], iostat);
+            assert_eq!(disks(&sys), vec![]);
+            assert_eq!(sys.warnings(), vec![format!("no disk listing: {why}")]);
+            assert_eq!(sys.disks_unlisted().as_deref(), Some(why));
+            assert_eq!(calls.borrow().join(", "), iostat_too);
+        }
+
+        let with_iostat = |lists: &[Option<&[Disk<'_>]>]| listed(lists, Some(IOSTAT_EN));
+        assert_eq!(with_iostat(&[Some(&[B])]), asked(2, &[B]));
+        assert_eq!(with_iostat(&[None, Some(&[B])]), asked(3, &[B]));
+        assert_eq!(with_iostat(&[Some(&[])]), asked(2, &[]));
+        assert_eq!(with_iostat(&[Some(&[B]), None]), asked(2, &[B]));
+    }
 
     /// A disk listed twice (oi2610, 2026-12-02) is one, its first line's
     /// place and size kept: diskinfo's lines and iostat's.
     #[test]
     fn a_disk_listed_twice_is_one() {
-        let (b, a): ((&str, u64), (&str, u64)) = (("c2t0d0", GIB16), ("c1t0d0", 1_048_576));
-        assert_eq!(
-            listed(&[&[b, a, b]], None),
-            (vec![(b.0.into(), b.1), (a.0.into(), a.1)], vec![], 2)
-        );
-        let (d, w, _) = listed(&[], Some(format!("{IOSTAT_EN}{IOSTAT_EN}")));
-        assert_eq!(
-            d,
-            vec![
-                ("c2t0d0".into(), GIB16),
-                ("c3t0d0".into(), 1_000_204_886_016)
-            ]
-        );
-        assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].ends_with("the disks are `iostat -En`'s"), "{w:?}");
+        assert_eq!(listed(&[Some(&[A, B, A])], None), asked(2, &[A, B]));
+        let twice = format!("{IOSTAT_EN}{IOSTAT_EN}");
+        assert_eq!(listed(&[], Some(&twice)), listed(&[], Some(IOSTAT_EN)));
     }
 
-    /// Two sizes for one name: the first, with a warning.
+    /// Two sizes for one name: the first, with a warning for each other one.
     #[test]
     fn a_disk_listed_with_two_sizes_is_said() {
+        // autorewritten
+        let found = listed(&[Some(&[A, ("c2t0d0", 5), ("c2t0d0", 6), A])], None);
+        assert_eq!(found.disks, asked(2, &[A]).disks);
         assert_eq!(
-            listed(&[&[("c2t0d0", GIB16), ("c2t0d0", 1_048_576)]], None),
-            (
-                vec![("c2t0d0".into(), GIB16)],
-                vec![
-                    "c2t0d0: listed twice, with 17179869184 and 1048576 bytes: taken to have 17179869184"
-                        .into()
-                ],
-                2
-            )
+            found.warnings,
+            [
+                "c2t0d0: listed twice, with 17179869184 and 5 bytes: taken to have 17179869184",
+                "c2t0d0: listed twice, with 17179869184 and 6 bytes: taken to have 17179869184",
+            ]
         );
     }
 
@@ -633,14 +717,397 @@ Size: 1000.20GB <1000204886016 bytes>\n";
     /// had as many lines.
     #[test]
     fn a_repeat_is_no_disk_found() {
-        let (a, b) = (("c2t0d0", GIB16), ("c3t0d0", GIB16));
         assert_eq!(
-            listed(&[&[a], &[a, a], &[a, b]], None),
-            (vec![(a.0.into(), a.1)], vec![], 2)
+            listed(&[Some(&[A]), Some(&[A, A]), Some(&[A, B])], None),
+            asked(2, &[A])
         );
         assert_eq!(
-            listed(&[&[a, a], &[a, b]], None),
-            (vec![(a.0.into(), a.1), (b.0.into(), b.1)], vec![], 3)
+            listed(&[Some(&[A, A]), Some(&[A, B])], None),
+            asked(3, &[A, B])
+        );
+    }
+
+    /// While each listing has a disk more, diskinfo is asked up to five
+    /// times again; the last such listing stands alone.
+    #[test]
+    fn diskinfo_is_asked_until_it_finds_no_more() {
+        let all = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"].map(|name| (name, 9));
+        let growing: Vec<_> = (1..=8).map(|n| Some(&all[..n])).collect();
+        assert_eq!(listed(&growing[..3], None), asked(4, &all[..3]));
+        assert_eq!(listed(&growing, None), asked(6, &all[..6]));
+        assert_eq!(
+            listed(&[Some(&[A]), Some(&all[..2])], None),
+            asked(3, &all[..2])
+        );
+    }
+
+    // --- the report ---
+
+    /// The dump of the machine whose files T has and whose tools RUNNER has.
+    fn dump(t: &Tree, runner: FakeRunner) -> Value {
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        report(&sys, Family::Illumos, None, "x")
+    }
+
+    /// What V has at PATH ("storage disks 0 name"), as text.
+    fn text(v: &Value, path: &str) -> String {
+        match v.at(&path.split(' ').collect::<Vec<_>>()) {
+            Some(Value::Str(s)) => s.clone(),
+            Some(other) => other.compact(),
+            None => "absent".into(),
+        }
+    }
+
+    /// For each object of V's list at PATH, the `text` of its KEYS.
+    fn rows(v: &Value, path: &str, keys: &str) -> Vec<String> {
+        let row = |o: &Value| keys.split(' ').map(|k| text(o, k)).collect::<Vec<_>>();
+        v.arr_at(&path.split(' ').collect::<Vec<_>>())
+            .iter()
+            .map(|o| row(o).join(" "))
+            .collect()
+    }
+
+    /// The dump's warnings that start with one of ABOUT.
+    fn warnings(v: &Value, about: &[&str]) -> Vec<String> {
+        v.arr_at(&["warnings"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|w| about.iter().any(|a| w.starts_with(a)))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// c3t0d0: an MBR disk with an ESP of 4 MiB (entry 1) and an illumos
+    /// slice of 1 MiB at `SLICE_1` (entry 2), neither formatted.
+    fn mbr_disk() -> Vec<u8> {
+        use crate::parttable::build::mbr_entry;
+        let mut img = vec![0u8; 6 << 20];
+        mbr_entry(&mut img[..512], 0, 0x80, 0xef, 64, 8192);
+        mbr_entry(&mut img[..512], 1, 0, 0xbf, 8256, 2048);
+        img
+    }
+    const MBR_DISK: Disk<'_> = ("c3t0d0", 6 << 20);
+    const SLICE_1: usize = 8256 * 512;
+
+    #[test]
+    fn disks_in_the_dump() {
+        // autorewritten
+        let t = Tree::new("illumos-disks");
+        t.file("/dev/rdsk/c3t0d0p0", mbr_disk())
+            .file("/dev/rdsk/c1t0d0p0", vec![0u8; 4096])
+            .file(
+                "/etc/mnttab",
+                "/dev/dsk/c3t0d0s1\t/z\tpcfs\trw\t0\n\
+                 /dev/dsk/c3t0d0s1\t/a\tpcfs\trw\t0\n\
+                 /dev/dsk/c1t0d0\t/whole\tudfs\trw\t0\n",
+            );
+        let blank = ("c1t0d0", 4096);
+        let v = dump(
+            &t,
+            FakeRunner::default().with("diskinfo -Hp", &diskinfo(&[MBR_DISK, blank])),
+        );
+        assert_eq!(
+            rows(&v, "storage disks", "path kind model mounted_at"),
+            [
+                "/dev/rdsk/c3t0d0p0 disk Virtio Block Device []",
+                "/dev/rdsk/c1t0d0p0 disk Virtio Block Device [\"/whole\"]",
+            ]
+        );
+        // The ESP isn't mounted: its image is kept (all zeros, no chunk).
+        assert_eq!(
+            rows(
+                &v,
+                "storage disks 0 partitions",
+                "name esp_image mounted_at"
+            ),
+            ["c3t0d0s0 [] []", "c3t0d0s1 absent [\"/a\",\"/z\"]"]
+        );
+        // A disk without a table has no boot code either.
+        assert_eq!(text(&v, "storage disks 1 partition_table"), "null");
+        let keys_from_model = |disk: &str| -> Vec<String> {
+            let disk = v.at(&["storage", "disks", disk]).and_then(Value::as_object);
+            let keys = disk.unwrap().iter().map(|(key, _)| key.clone());
+            keys.skip_while(|key| key != "model").collect()
+        };
+        assert_eq!(
+            keys_from_model("0").join(" "),
+            "model partition_table partitions boot_code mounted_at"
+        );
+        assert_eq!(
+            keys_from_model("1").join(" "),
+            "model partition_table partitions mounted_at"
+        );
+    }
+
+    /// A mounted ESP has no image in the dump: the backup has its files.
+    /// (Mounted twice at one place: said twice.)
+    #[test]
+    fn a_mounted_esp_is_not_imaged() {
+        // autorewritten
+        let t = Tree::new("illumos-esp");
+        let mount = "/dev/dsk/c3t0d0s0\t/esp\tpcfs\trw\t0\n";
+        t.file("/dev/rdsk/c3t0d0p0", mbr_disk())
+            .file("/etc/mnttab", mount.repeat(2));
+        let v = dump(
+            &t,
+            FakeRunner::default().with("diskinfo -Hp", &diskinfo(&[MBR_DISK])),
+        );
+        assert_eq!(
+            rows(
+                &v,
+                "storage disks 0 partitions",
+                "name esp_image mounted_at"
+            )[0],
+            "c3t0d0s0 absent [\"/esp\",\"/esp\"]"
+        );
+    }
+
+    /// A slice with a pool's label is a member of that pool in the dump.
+    #[test]
+    fn a_pool_label_names_its_slice() {
+        // autorewritten
+        let t = Tree::new("illumos-label");
+        let label = crate::json::parse(
+            r#"{"name": "rpool", "pool_guid": 4242, "vdev_tree": {"type": "disk", "id": 0, "guid": 2}}"#,
+        );
+        let vdev = crate::probe::zfs::pack::vdev(1 << 20, &label.unwrap());
+        let mut img = mbr_disk();
+        img[SLICE_1..][..vdev.len()].copy_from_slice(&vdev);
+        t.file("/dev/rdsk/c3t0d0p0", img).file("/etc/mnttab", "");
+        let v = dump(
+            &t,
+            FakeRunner::default().with("diskinfo -Hp", &diskinfo(&[MBR_DISK])),
+        );
+        assert_eq!(
+            rows(&v, "storage zfs pools_from_labels", "name member_devices"),
+            ["rpool [\"c3t0d0s1\"]"]
+        );
+    }
+
+    /// What can't be read is said, in the order it is asked for, and the
+    /// rest is dumped.  A sector that only the ESP's image has to have
+    /// isn't in the warnings: the slice says it (`esp_image_error`).
+    #[test]
+    fn unreadable_files_and_disks_are_said() {
+        // autorewritten
+        let t = Tree::new("illumos-unreadable");
+        // (A directory opens, and every read of it fails.)
+        t.dir("/dev/rdsk/c2t0d0p0")
+            .dir("/etc/vfstab")
+            .file("/dev/rdsk/c3t0d0p0", mbr_disk());
+        crate::bytes::fail_read(&t.p("/dev/rdsk/c3t0d0p0"), 3_000_000);
+        let disks = [("c1t0d0", 4096), ("c2t0d0", 4096), MBR_DISK];
+        let v = dump(
+            &t,
+            FakeRunner::default().with("diskinfo -Hp", &diskinfo(&disks)),
+        );
+        let said = warnings(&v, &["/etc/", "/dev/"]);
+        let starts = [
+            "/etc/mnttab can't be read: this dump doesn't say what is mounted, so make a new one",
+            "/dev/rdsk/c1t0d0p0: can't read the disk",
+            "/dev/rdsk/c2t0d0p0: can't be read at byte 0 (",
+            "/etc/vfstab can't be read (",
+        ];
+        assert_eq!(said.len(), starts.len(), "{said:?}");
+        for (w, start) in said.iter().zip(starts) {
+            assert!(w.starts_with(start), "{w}");
+        }
+        assert_eq!(rows(&v, "storage disks", "name"), ["c2t0d0", "c3t0d0"]);
+        let esp = text(&v, "storage disks 1 partitions 0 esp_image_error");
+        assert!(esp.starts_with("reading stopped at "), "{esp}");
+    }
+
+    /// The mounts, but for the kernel's file systems and lofs, each with its
+    /// device and, where df answers, its usage.
+    #[test]
+    fn mounts_in_the_dump() {
+        // autorewritten
+        let t = Tree::new("illumos-mounts");
+        let left_out = [
+            "proc", "mntfs", "devfs", "dev", "ctfs", "objfs", "sharefs", "fd", "bootfs", "lofs",
+        ];
+        let left_out = left_out.map(|fstype| format!("{fstype}\t/{fstype}\t{fstype}\tro\t0\n"));
+        let kept = "rpool/home\t/home\tzfs\trw,dev=1\t0\n\
+                    swap\t/tmp\ttmpfs\txattr\t0\n\
+                    auto\t/net\tautofs\trw\t0\n\
+                    nas:/x\t/nas\tnfs\trw\t0\n\
+                    /dev/dsk/c3t0d0s1\t/slice\tpcfs\trw\t0\n";
+        t.file("/etc/mnttab", left_out.concat() + kept);
+        let df = format!("df -Pk {}", t.p("/home").display());
+        let v = dump(
+            &t,
+            FakeRunner::default().with(
+                &df,
+                "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 x 1000 400 500 45% /home\n",
+            ),
+        );
+        assert_eq!(
+            rows(
+                &v,
+                "storage mounts",
+                "target source fstype options device used_bytes"
+            ),
+            [
+                "/home rpool/home zfs rw,dev=1 null 409600",
+                "/tmp swap tmpfs xattr null absent",
+                "/net auto autofs rw null absent",
+                "/nas nas:/x nfs rw null absent",
+                "/slice /dev/dsk/c3t0d0s1 pcfs rw c3t0d0s1 absent",
+            ]
+        );
+    }
+
+    const ZFS_LIST: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
+
+    /// A dataset's name, mountpoint and `mounted`.
+    type Dataset<'a> = (&'a str, &'a str, &'a str);
+
+    /// The tools of a machine with one pool, rpool, of DATASETS: every
+    /// rpool/ROOT/NAME is a boot environment, and rpool/ROOT/new the bootfs.
+    fn with_rpool(datasets: &[Dataset<'_>]) -> FakeRunner {
+        // autorewritten
+        let list = datasets.iter().map(|(name, mountpoint, mounted)| {
+            format!("{name}\tfilesystem\t1000\t2000\t96\t{mountpoint}\tnoauto\t{mounted}\toff\t-\tnone\tnone\t-\t-\ton\t131072\t-\t-\t-\ton\t-\tnone\toff\tsensitive\ton\t-\t1")
+        });
+        let bes = datasets.iter().filter(|(name, ..)| {
+            name.strip_prefix("rpool/ROOT/")
+                .is_some_and(|be| !be.contains('/'))
+        });
+        let uuids = bes.map(|(name, ..)| format!("{name}\torg.opensolaris.libbe:uuid\tu\tlocal"));
+        FakeRunner::default()
+            .with("zpool list -H -o name", "rpool\n")
+            .with(
+                "zpool get -H -p -o property,value,source all rpool",
+                "size\t47781511168\t-\nbootfs\trpool/ROOT/new\tlocal\n",
+            )
+            .with(ZFS_LIST, &list.collect::<Vec<_>>().join("\n"))
+            .with_zfs_props(&uuids.collect::<Vec<_>>().join("\n"))
+    }
+
+    /// The tools' answers and the files that the dump takes over.
+    #[test]
+    fn what_the_tools_say() {
+        // autorewritten
+        let t = Tree::new("illumos-tools");
+        t.file("/etc/mnttab", "")
+            .file("/etc/vfstab", "#device\n")
+            .file("/etc/zfs/zpool.cache", "no cache");
+        let runner = with_rpool(&[("rpool/home", "/home", "yes")])
+            .with("hostname", " oi2610 \n")
+            .with("prtconf -v", "x\n  name='efi-systab' type=int64\n")
+            .with("beadm list -H", "new;u;NR;/;1;static;1\n")
+            .with("bootadm list-menu", "0 * new\n")
+            .with(
+                "zfs get -H -p -t filesystem,volume -o name,value logicalreferenced",
+                "rpool/home\t96\n",
+            );
+        let v = dump(&t, runner);
+        for (path, value) in [
+            ("host hostname", "oi2610"),
+            ("firmware mode", "uefi"),
+            ("boot loader name", "illumos"),
+            ("boot loader firmware", "uefi"),
+            ("boot loader evidence 0", "illumos' loader (installboot)"),
+            ("boot boot_environments", "new;u;NR;/;1;static;1\n"),
+            ("boot menu", "0 * new\n"),
+            ("storage vfstab", "#device\n"),
+            (
+                "storage zfs tools datasets 0 space logical_referenced_bytes",
+                "96",
+            ),
+        ] {
+            assert_eq!(text(&v, path), value, "{path}");
+        }
+        // (It isn't one, and the dump says so.)
+        assert_ne!(text(&v, "storage zfs zpool_cache error"), "absent");
+    }
+
+    /// The dump of a machine with MNTTAB and rpool's DATASETS.
+    fn dump_rpool(mnttab: &str, datasets: &[Dataset<'_>]) -> Value {
+        let t = Tree::new("illumos-rpool");
+        t.file("/etc/mnttab", mnttab);
+        dump(&t, with_rpool(datasets))
+    }
+
+    /// The backup's sources, by path: the datasets where they are mounted,
+    /// each once, and the boot environment that isn't booted, which was
+    /// mounted for a backup and is recorded as not mounted.
+    #[test]
+    fn backup_sources_by_path() {
+        // autorewritten
+        let v = dump_rpool(
+            "rpool/ROOT/new\t/\tzfs\trw\t0\n\
+             swap\t/var/run\ttmpfs\trw\t0\n\
+             rpool/z\t/z\tzfs\trw\t0\n\
+             rpool/home\t/home2\tzfs\trw\t0\n\
+             rpool/under\t/home\tzfs\trw\t0\n\
+             rpool/home\t/home\tzfs\trw\t0\n\
+             rpool/under\t/home\tlofs\trw\t0\n\
+             rpool/home@snap\t/home\tzfs\tro\t0\n\
+             rpool/ROOT/old\t/var/run/bko-be/old\tzfs\tro\t0\n\
+             rpool/under\t/var/run/bko-be/other\tzfs\tro\t0\n",
+            &[
+                ("rpool/ROOT/new", "/", "yes"),
+                ("rpool/ROOT/old", "/", "yes"),
+                ("rpool/ROOT/old/opt", "/opt", "-"),
+                ("rpool/home", "/home", "yes"),
+                ("rpool/under", "/home", "yes"),
+                ("rpool/z", "/z", "yes"),
+            ],
+        );
+        assert_eq!(
+            rows(&v, "storage backup_sources", "path source from"),
+            [
+                "/ rpool/ROOT/new /",
+                "/home rpool/home /home",
+                "/var/run/bko-be/old rpool/ROOT/old null",
+                "/var/run/bko-be/old/opt rpool/ROOT/old/opt null",
+                "/z rpool/z /z",
+            ]
+        );
+        assert_eq!(
+            text(&v, "storage backup_sources 1 note"),
+            "ZFS dataset rpool/home is also mounted at /home2: backed up here only, once"
+        );
+        assert_eq!(
+            rows(&v, "storage zfs tools datasets", "name mounted"),
+            [
+                "rpool/ROOT/new yes",
+                "rpool/ROOT/old no",
+                "rpool/ROOT/old/opt null",
+                "rpool/home yes",
+                "rpool/under yes",
+                "rpool/z yes",
+            ]
+        );
+    }
+
+    /// A boot environment that isn't booted and that someone mounted
+    /// elsewhere: no source, neither its own nor a live one, and a warning.
+    /// With nothing else to back up the dump has no list of sources at all.
+    #[test]
+    fn a_busy_boot_environment_is_no_source() {
+        // autorewritten
+        let mnttab = "rpool/ROOT/new\t/\tzfs\trw\t0\nrpool/ROOT/old\t/mnt\tzfs\trw\t0\n";
+        let (new, old) = (
+            ("rpool/ROOT/new", "/", "yes"),
+            ("rpool/ROOT/old", "/", "yes"),
+        );
+        let v = dump_rpool(mnttab, &[new, old]);
+        assert_eq!(
+            rows(&v, "storage backup_sources", "path source"),
+            ["/ rpool/ROOT/new"]
+        );
+        let busy = "ZFS boot environment old is mounted (rpool/ROOT/old at /mnt)";
+        assert_eq!(warnings(&v, &[busy]).len(), 1);
+
+        // (zfs doesn't list the root's dataset.)
+        let v = dump_rpool(mnttab, &[old]);
+        assert_eq!(text(&v, "storage backup_sources"), "absent");
+        assert_eq!(
+            rows(&v, "storage zfs tools datasets", "name mounted"),
+            ["rpool/ROOT/old no"]
         );
     }
 
@@ -649,58 +1116,37 @@ Size: 1000.20GB <1000204886016 bytes>\n";
     /// section says so.  A prtconf without efi-systab: bios, nothing said.
     #[test]
     fn missing_tools_are_said() {
-        use crate::sys::FakeRunner;
-        let t = crate::testutil::Tree::new("illumos-notools");
+        // autorewritten
+        let t = Tree::new("illumos-notools");
         t.file("/etc/mnttab", "rpool/ROOT/omnios\t/\tzfs\tdev=4310002\t0\n");
-        let v = report(
-            &Sys::new(
-                t.root(),
-                Box::new(FakeRunner::default().without("prtconf").without("zpool")),
-                true,
-            ),
-            Family::Illumos,
-            None,
-            "x",
-        );
+
+        let runner = FakeRunner::default().without("prtconf").without("zpool");
+        let v = dump(&t, runner);
+        assert_eq!(text(&v, "firmware mode"), "unknown");
+        assert_eq!(text(&v, "boot loader firmware"), "unknown");
         assert_eq!(
-            (
-                v.at(&["firmware", "mode"]).and_then(Value::as_str),
-                v.at(&["boot", "loader", "firmware"])
-                    .and_then(Value::as_str)
-            ),
-            (Some("unknown"), Some("unknown"))
+            warnings(&v, &["the firmware mode"]),
+            [
+                "the firmware mode (UEFI or BIOS) can't be told: prtconf isn't installed; the dump says unknown, and bko-holt load refuses it"
+            ]
         );
-        let e = v
-            .at(&["storage", "zfs", "tools", "error"])
-            .and_then(Value::as_str)
-            .unwrap();
+        let e = text(&v, "storage zfs tools error");
         assert!(
             e.starts_with("ZFS file systems are mounted, but zpool isn't installed, "),
             "{e}"
         );
-        let w = v.get("warnings").and_then(Value::as_array).unwrap();
-        assert!(w.contains(&Value::from("the firmware mode (UEFI or BIOS) can't be told: prtconf isn't installed; the dump says unknown, and bko-holt load refuses it")), "{w:?}");
-        let r = FakeRunner::default()
+        assert_eq!(text(&v, "storage backup_sources"), "absent");
+        assert_eq!(text(&v, "host hostname"), "null");
+
+        let runner = FakeRunner::default()
             .with("prtconf -v", "System Configuration:  illumos  i86pc\n")
             .with("zpool list -H -o name", "");
-        let v = report(
-            &Sys::new(t.root(), Box::new(r), true),
-            Family::Illumos,
-            None,
-            "x",
-        );
-        assert_eq!(
-            v.at(&["firmware", "mode"]).and_then(Value::as_str),
-            Some("bios")
-        );
-        assert_eq!(v.at(&["storage", "zfs", "tools", "error"]), None);
-        assert!(
-            v.get("warnings")
-                .and_then(Value::as_array)
-                .unwrap()
-                .iter()
-                .filter_map(Value::as_str)
-                .all(|w| !w.contains("firmware") && !w.contains("zpool"))
-        );
+        let v = dump(&t, runner);
+        assert_eq!(text(&v, "firmware mode"), "bios");
+        assert_eq!(text(&v, "boot loader firmware"), "bios");
+        assert_eq!(text(&v, "storage zfs tools error"), "absent");
+        for w in warnings(&v, &[""]) {
+            assert!(!w.contains("firmware") && !w.contains("zpool"), "{w}");
+        }
     }
 }

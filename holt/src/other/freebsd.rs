@@ -139,6 +139,12 @@ pub(super) fn tunefs_of(sys: &Sys, dev: &str) -> Option<Value> {
     Some(o.build())
 }
 
+/// `snapshots_said` of the UFS C, mounted at PLACE, when it has any.
+pub(super) fn snapshots_warning(c: &Content, place: &str) -> Option<String> {
+    let (_, n) = c.details.0.iter().find(|(k, _)| k == "snapshots")?;
+    Some(snapshots_said(place, n.as_u64()?))
+}
+
 /// What a UFS's N snapshots, mounted at PLACE, are to a backup and to a
 /// restore of it: ordinary files, each as big as all that the UFS held.
 pub(super) fn snapshots_said(place: &str, n: u64) -> String {
@@ -962,9 +968,8 @@ pub fn report_only(
                 )),
             );
         }
-        let snapshots = c.details.0.iter().find(|(k, _)| k == "snapshots");
-        if let (Some(n), Some(m)) = (snapshots.and_then(|(_, n)| n.as_u64()), mount) {
-            sys.warn(snapshots_said(&m.file, n));
+        if let Some(w) = mount.and_then(|m| snapshots_warning(c, &m.file)) {
+            sys.warn(w);
         }
         // One mounted by its disk's diskid name has no node of its own while
         // it is (GEOM takes da1p1 away once diskid/DISK-Xp1 is open for
@@ -1105,7 +1110,7 @@ pub fn report_only(
                 .iter()
                 .find(|u| u.file == m.file && u.spec == m.spec);
             o.put_some("not_on_disks", on.map(|u| u.what.clone()));
-            super::geli::mark(o.build(), &m.spec)
+            super::geli::mark(o.build(), &real_spec(sys, &m.spec))
         })
         .collect();
     // Each mount's size and space used (RT10m).
@@ -1120,7 +1125,10 @@ pub fn report_only(
                         sys.warn(w);
                     }
                 })
-                .map(|e| super::geli::mark(e.to_json(device(&e.spec).as_deref()), &e.spec))
+                .map(|e| {
+                    let on = device(&e.spec);
+                    super::geli::mark(e.to_json(on.as_deref()), &real_spec(sys, &e.spec))
+                })
                 .collect(),
         ),
         None => Value::Null,

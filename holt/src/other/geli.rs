@@ -355,13 +355,16 @@ pub fn dump_partition(
             if let Some(mp) = mounts
                 .iter()
                 .find(|e| {
-                    e.spec == dev
-                        || (e.spec.ends_with(".eli")
-                            && freebsd::resolve(&freebsd::real_spec(sys, &e.spec), seen).as_deref()
-                                == Some(f.name.as_str()))
+                    let on = freebsd::real_spec(sys, &e.spec);
+                    on == dev
+                        || (on.ends_with(".eli")
+                            && freebsd::resolve(&on, seen).as_deref() == Some(f.name.as_str()))
                 })
                 .map(|e| e.file.clone())
             {
+                if let Some(w) = freebsd::snapshots_warning(&inner[0], &mp) {
+                    sys.warn(w);
+                }
                 part_extra.put(
                     "snap_dir",
                     sys.is_dir(&format!(
@@ -3226,6 +3229,40 @@ pub(crate) mod tests {
             "GELI on the whole of vtbd1 lacks {missing:?}; plan problems {:?}, notes {:?}, commands on the new disk {on_disk:#?}",
             b.problems,
             b.notes
+        );
+    }
+
+    /// Bsd-night U, e02: fstab names the UFS inside GELI by its label
+    /// (/dev/ufs/private): load mounted the provider's disk, not the
+    /// provider, after the wipe.
+    #[test]
+    fn a_ufs_inside_geli_by_its_label() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let by_label = |s: &str| s.replace("/dev/vtbd1.eli\t/data", "/dev/ufs/private\t/data");
+        let fstab = by_label(&std::fs::read_to_string(t.p("/etc/fstab")).unwrap());
+        t.file("/etc/fstab", fstab);
+        let mount = by_label(&r.answers["mount -p"]);
+        let tree = concat!(
+            "0 DISK vtbd1 4194304 512 hd 16 sc 63\n",
+            "1 ELI vtbd1.eli 4190208 4096\n",
+            "2 LABEL ufs/private 4190208 4096 i 0 o 0\n",
+        );
+        let r = r
+            .with("mount -p", &mount)
+            .with("sysctl -n kern.geom.conftxt", tree);
+        let (v, _, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let want = "/dev/vtbd5.eli /mnt/bko-target/data";
+        assert!(
+            lines.iter().any(|l| l.contains("mount -t ufs") && l.contains(want)),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "geli", "content", "type"])
+                .and_then(Value::as_str),
+            Some("ufs")
         );
     }
 

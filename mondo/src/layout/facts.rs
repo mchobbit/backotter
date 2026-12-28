@@ -485,6 +485,77 @@ fn lvm_devices(text: &[u8]) -> Parsed<Vec<LvmDevice>> {
 }
 
 impl Source<'_> {
+    /// A `grub.cfg`.
+    fn menu(&self, path: &str) -> Found<GrubFacts> {
+        self.file(path, |text| grubcfg::scan(&format!("/{path}"), text))
+    }
+
+    fn grub_cfg(&self) -> BTreeMap<String, Found<GrubFacts>> {
+        ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"]
+            .into_iter()
+            .filter(|path| self.0.files.contains_key(*path))
+            .map(|path| (format!("/{path}"), self.menu(path)))
+            .collect()
+    }
+
+    /// A link leads to the ESP, which no such block is on.
+    fn env_block(&self) -> Found<String> {
+        // autorewritten
+        let own = |path: &&str| self.0.files.get(*path).is_some_and(|f| !is_link(f));
+        let Some(path) = GRUBENV.into_iter().find(own) else {
+            return Found::Absent;
+        };
+        let found = self.file(path, |text| {
+            let mut lines = text.split(|b| *b == b'\n');
+            let block = lines.find_map(|line| line.strip_prefix(b"env_block="));
+            Ok(block.map(conf::legible).unwrap_or_default())
+        });
+        match found {
+            Found::Here(block) if block.is_empty() => Found::Absent,
+            found => found,
+        }
+    }
+
+    fn esps(&self) -> Vec<Esp> {
+        // autorewritten
+        let names = &self.0.names;
+        let mut esps: BTreeMap<&str, Esp> = BTreeMap::new();
+        for name in names.kept.keys() {
+            let Some((mount, path)) = esp(name) else {
+                continue;
+            };
+            if has_children(names, name) || self.0.dirs.contains(name) {
+                continue;
+            }
+            let esp = esps.entry(mount).or_insert_with(|| Esp {
+                mount: format!("/{mount}"),
+                ..Esp::default()
+            });
+            let (size, sha256) = self.0.loaders.get(name).cloned().unzip();
+            esp.files.push(EspFile {
+                path: path.into(),
+                size,
+                sha256,
+            });
+            // FAT doesn't tell `GRUB.CFG` from `grub.cfg`.
+            match vendor(path) {
+                Some((dir, file)) if file.eq_ignore_ascii_case("bootx64.csv") => {
+                    let csv = self.file(name, conf::boot_csv);
+                    esp.csv.insert(dir.into(), csv);
+                }
+                Some((dir, file)) if file.eq_ignore_ascii_case("grub.cfg") => {
+                    esp.stubs.insert(dir.into(), self.menu(name));
+                }
+                _ => {}
+            }
+        }
+        // In the order they are looked for.
+        ["boot/efi", "efi", "boot"]
+            .iter()
+            .filter_map(|mount| esps.remove(mount))
+            .collect()
+    }
+
     /// The second copy of what was taken from another file is only missed if
     /// somebody says so.
     fn unread(&self) -> Vec<(String, String)> {
@@ -571,73 +642,6 @@ impl Source<'_> {
             add(&what, text, kind);
         }
         all
-    }
-
-    fn grub_cfg(&self) -> BTreeMap<String, Found<GrubFacts>> {
-        let paths = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"];
-        let there = paths.into_iter().filter(|p| self.0.files.contains_key(*p));
-        there
-            .map(|p| {
-                let name = format!("/{p}");
-                let found = self.file(p, |t| grubcfg::scan(&name, t));
-                (name, found)
-            })
-            .collect()
-    }
-
-    /// A link leads to the ESP, which no such block is on.
-    fn env_block(&self) -> Found<String> {
-        let block = |t: &[u8]| {
-            let mut lines = t.split(|b| *b == b'\n');
-            let block = lines.find_map(|l| l.strip_prefix(b"env_block="));
-            Ok(block.map_or_else(String::new, conf::legible))
-        };
-        let link = |w: &Small| matches!(w, Small::Unreadable(why) if why == IS_LINK);
-        let mut there = GRUBENV
-            .iter()
-            .filter(|p| self.0.files.get(**p).is_some_and(|f| !link(f)));
-        match there.next().map(|p| self.file(p, block)) {
-            Some(Found::Here(b)) if b.is_empty() => Found::Absent,
-            found => found.unwrap_or(Found::Absent),
-        }
-    }
-
-    fn esps(&self) -> Vec<Esp> {
-        let names = &self.0.names;
-        let mut esps: BTreeMap<&str, Esp> = BTreeMap::new();
-        for name in names.kept.keys() {
-            let Some((mount, path)) = esp(name) else {
-                continue;
-            };
-            if has_children(names, name) || self.0.dirs.contains(name) {
-                continue;
-            }
-            let e = esps.entry(mount).or_insert_with(|| Esp {
-                mount: format!("/{mount}"),
-                ..Esp::default()
-            });
-            let loader = self.0.loaders.get(name);
-            e.files.push(EspFile {
-                path: path.into(),
-                size: loader.map(|l| l.0),
-                sha256: loader.map(|l| l.1.clone()),
-            });
-            let Some((dir, file)) = vendor(path) else {
-                continue;
-            };
-            if file.eq_ignore_ascii_case("bootx64.csv") {
-                e.csv.insert(dir.into(), self.file(name, conf::boot_csv));
-            } else if file.eq_ignore_ascii_case("grub.cfg") {
-                let what = format!("/{name}");
-                let found = self.file(name, |t| grubcfg::scan(&what, t));
-                e.stubs.insert(dir.into(), found);
-            }
-        }
-        // In the order they are looked for.
-        ["boot/efi", "efi", "boot"]
-            .iter()
-            .filter_map(|m| esps.remove(m))
-            .collect()
     }
 }
 

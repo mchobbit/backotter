@@ -175,40 +175,37 @@ impl Names {
 }
 
 /// The machine SYS runs on, as `uname -m` names it: the kernel's
-/// /proc/sys/kernel/arch, else `uname -m`.  A fake system (a tree other
-/// than /) that has neither is `x86_64`, as every one before A3; the running
-/// system, this binary's own architecture.
+/// /proc/sys/kernel/arch, else `uname -m`.  Where neither says, a fake system
+/// (a tree other than /) is `x86_64`, as every one was before A3, and the
+/// running system is of this binary's own architecture.
 pub(crate) fn machine(sys: &Sys) -> String {
-    sys.read_trim("/proc/sys/kernel/arch")
-        .filter(|m| !m.is_empty())
-        .or_else(|| {
-            sys.run("uname", &["-m"])
-                .map(|o| o.trim().to_string())
-                .filter(|m| !m.is_empty())
-        })
-        .unwrap_or_else(|| {
-            if sys.root() == std::path::Path::new("/") {
-                std::env::consts::ARCH
-            } else {
-                "x86_64"
-            }
-            .to_string()
-        })
+    // autorewritten
+    if let Some(name) = sys.read_trim("/proc/sys/kernel/arch") {
+        return name;
+    }
+    let uname = sys.run("uname", &["-m"]).unwrap_or_default();
+    match uname.trim() {
+        "" if sys.root() == std::path::Path::new("/") => std::env::consts::ARCH,
+        "" => "x86_64",
+        name => name,
+    }
+    .to_string()
 }
 
-/// The names for the machine SYS runs on (`x86_64`'s when it is neither).
+/// The names for the machine SYS runs on (`x86_64`'s for one bko-holt
+/// doesn't know).
 pub(crate) fn names_of(sys: &Sys) -> &'static Names {
     Arch::parse(&machine(sys)).unwrap_or(Arch::X86_64).names()
 }
 
 /// UEFI's name for the firmware of a MACHINE whose
-/// /`sys/firmware/efi/fw_platform_size` is `PLATFORM_SIZE`: an `x86_64` kernel
-/// on 32-bit firmware (mixed mode) has ia32's.
+/// `/sys/firmware/efi/fw_platform_size` is `PLATFORM_SIZE`; None for a
+/// machine bko-holt doesn't know.
 pub(crate) fn efi_arch(machine: &str, platform_size: Option<u64>) -> Option<&'static str> {
-    match (Arch::parse(machine), platform_size) {
-        (Some(Arch::X86_64), Some(32)) => Some("ia32"),
-        (Some(a), _) => Some(a.names().efi),
-        (None, _) => None,
+    match (Arch::parse(machine)?, platform_size) {
+        // Mixed mode: an x86_64 kernel on 32-bit firmware.
+        (Arch::X86_64, Some(32)) => Some("ia32"),
+        (arch, _) => Some(arch.names().efi),
     }
 }
 

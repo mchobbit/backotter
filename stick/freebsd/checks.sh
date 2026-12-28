@@ -83,6 +83,7 @@ check rescue-tty 'test -x /usr/local/bin/bko-rescue || { echo "no bko-rescue on 
 check rescue-profile 'sh /tmp/bko-rp.sh'
 check dump-schemas 'sh /tmp/bko-ds.sh'
 check holt-features 'sh /tmp/bko-hf.sh'
+check boot-screen 'cd /boot/lua && for f in local backotter backotter-picture backotter-places; do /usr/libexec/flua -e "assert(loadfile(\"$f.lua\"))" || exit 1; done; n=$(ls /boot/images/backotter | wc -l); test $n -gt 200 && echo $n pictures'
 check zfs-no-autoimport 'test "$(sysrc -n zfs_enable)" = NO && ! kldstat -q -n zfs.ko && echo "zfs_enable is NO, zfs.ko not loaded"'
 check ro-boot-graid 'v=$(sysctl -n kern.geom.raid.enable) || exit 1; echo "kern.geom.raid.enable: $v"; test "$v" = 0'
 check geli-module 'geli load || { echo "geli load failed"; exit 1; }; kldstat -q -m g_eli || { echo "geli load ran, no g_eli module"; exit 1; }; echo "geli load: g_eli loaded"'

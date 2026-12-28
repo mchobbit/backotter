@@ -485,6 +485,8 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 # once console= is the serial port), without terminal escapes; its countdown's seconds.
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
+# The first screen of BackOtter's menu in FreeBSD's loader (stick/freebsd/loader/backotter.lua).
+LOADER_ROWS = ("[B] Start BackOtter", "[O] Other Options...", "[R] Restart")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
 # --boot-env's first boot, under BIOS and UEFI (NOISE_MODES; amd64): what a COM port with nothing
 # on it may bring while GRUB counts down (a break read as a NUL, a stray space).  Never a key that
@@ -1128,6 +1130,21 @@ def serial_stream_check(log: bytes) -> tuple[str, bool, str]:
             f"GRUB's countdown from {n if n is not None else '(none seen)'} s; the kernel's first line "
             + ("not seen" if k is None else repr(k[0].decode(errors="replace")))
             + ("" if m is None or k is None or k.start() < m.start() else ", after the console"))
+
+
+def loader_menu_check(log: bytes) -> tuple[str, bool, str]:
+    """loader-menu (docs/design/freebsd-boot-screen.md): FreeBSD's loader shows BackOtter's menu on the
+    serial line, not its own.  A BIOS boot of a release image writes neither there: the loader's
+    own lines tell."""
+    m = KERNEL_START.search(log) or MENU.search(log) or LOGIN.search(log)
+    g = ESCAPES.sub(b"", log[:m.start()] if m else log)
+    if b"Welcome to FreeBSD" in g or b"BackOtter's boot screen" in g:
+        return "loader-menu", False, "FreeBSD's own menu on the serial line, not BackOtter's"
+    if not re.search(rb"Loading /boot/|/boot/kernel/kernel text=", g):
+        return "loader-menu", True, "the loader isn't on the serial line: its menu isn't looked at"
+    missing = [t for t in LOADER_ROWS if t.encode() not in g]
+    return ("loader-menu", not missing, "not on the serial line: " + ", ".join(missing) if missing
+            else "BackOtter's menu on the serial line, in the place of FreeBSD's")
 
 
 def splash_shutdown(con: "Console", proc: subprocess.Popen, screens: "Screens", platform: str) -> tuple[str, bool, str]:
@@ -2281,6 +2298,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             # live system's.
             if shape:
                 host.append(grub_serial_check(log_contents(log_path)))
+            if platform == "freebsd":
+                host.append(loader_menu_check(log_contents(log_path)))
             if shape and not screen and arch == "amd64":
                 host.append(serial_stream_check(log_contents(log_path)))
             if countdown:

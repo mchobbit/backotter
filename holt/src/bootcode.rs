@@ -196,44 +196,52 @@ impl BootCode {
 
 #[cfg(test)]
 pub(crate) mod samples {
+    /// A sector of zeros with each of `parts` written at its offset.
+    pub(super) fn sector(parts: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut s = vec![0u8; 512];
+        for &(at, bytes) in parts {
+            s[at..][..bytes.len()].copy_from_slice(bytes);
+        }
+        s
+    }
+
     /// A sector shaped like GRUB 2's boot.img: jump to 0x65, kernel sector
     /// at 0x5c, boot drive at 0x64, and its message strings.
     pub(crate) fn grub2_boot_img(core_lba: u64) -> Vec<u8> {
-        let mut s = vec![0u8; 512];
-        s[0] = 0xeb;
-        s[1] = 0x63;
-        s[2] = 0x90;
-        s[0x5c..0x64].copy_from_slice(&core_lba.to_le_bytes());
-        s[0x64] = 0xff;
-        s[0x65..0x70].copy_from_slice(&[
-            0xfa, 0x90, 0x90, 0xf6, 0xc2, 0x80, 0x74, 0x05, 0xf6, 0xc2, 0x70,
-        ]);
-        let msg = b"GRUB \0Geom\0Hard Disk\0Read\0 Error\r\n\0";
-        s[0x180..0x180 + msg.len()].copy_from_slice(msg);
-        s[510] = 0x55;
-        s[511] = 0xaa;
-        s
+        // autorewritten
+        sector(&[
+            (0, &[0xeb, 0x63, 0x90]),
+            (0x5c, &core_lba.to_le_bytes()),
+            (0x64, &[0xff]),
+            (
+                0x65,
+                &[
+                    0xfa, 0x90, 0x90, 0xf6, 0xc2, 0x80, 0x74, 0x05, 0xf6, 0xc2, 0x70,
+                ],
+            ),
+            (0x180, b"GRUB \0Geom\0Hard Disk\0Read\0 Error\r\n\0"),
+            (510, &[0x55, 0xaa]),
+        ])
     }
 
     /// The start of LILO 24.2's first stage as Slackware 15.0's /sbin/lilo
     /// writes it to the MBR: cli, jmp, size, "LILO", version 24.2.
     pub(crate) fn lilo_first_stage() -> Vec<u8> {
-        let mut s = vec![0u8; 512];
-        s[..16].copy_from_slice(&[
-            0xfa, 0xeb, 0x31, 0x13, 0, 0, b'L', b'I', b'L', b'O', 0x18, 0x02, 0x10, 0, 0x01, 0,
-        ]);
-        s[0x1c..0x20].copy_from_slice(&[0x5e, 0xac, 0x08, 0xc0]);
-        s[510] = 0x55;
-        s[511] = 0xaa;
-        s
+        sector(&[
+            (0, &[0xfa, 0xeb, 0x31, 0x13, 0, 0]),
+            (6, b"LILO"),
+            (10, &[0x18, 0x02, 0x10, 0, 0x01, 0]),
+            (0x1c, &[0x5e, 0xac, 0x08, 0xc0]),
+            (510, &[0x55, 0xaa]),
+        ])
     }
 
+    /// A sector shaped like GRUB 2's diskboot.img, the first of core.img.
     pub(crate) fn grub2_diskboot_img() -> Vec<u8> {
-        let mut s = vec![0u8; 512];
-        s[0] = 0x52;
-        let msg = b"loading\0.\0\r\n\0Geom\0Read\0 Error\0";
-        s[0x100..0x100 + msg.len()].copy_from_slice(msg);
-        s
+        sector(&[
+            (0, &[0x52]),
+            (0x100, b"loading\0.\0\r\n\0Geom\0Read\0 Error\0"),
+        ])
     }
 }
 
@@ -242,69 +250,141 @@ mod tests {
     use super::samples::*;
     use super::*;
     use crate::bytes::MemSource;
+    use std::cell::RefCell;
+
+    const ISOLINUX: &[u8] = b"isolinux.bin missing or corrupt";
+    const SYSLINUX: &[u8] = b"Missing operating system.";
+    const SYSLINUX_LOAD: &[u8] = b"Operating system load error";
+    const WINDOWS_TABLE: &[u8] = b"Invalid partition table";
+    const WINDOWS_MISSING: &[u8] = b"Missing operating system";
+
+    /// A disk that writes down every read: offset and length.
+    struct Recorder {
+        disk: MemSource,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl Recorder {
+        fn new(disk: Vec<u8>) -> Self {
+            Self {
+                disk: MemSource(disk),
+                reads: RefCell::default(),
+            }
+        }
+    }
+
+    impl ByteSource for Recorder {
+        fn size(&self) -> u64 {
+            self.disk.size()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            self.reads.borrow_mut().push((offset, len));
+            self.disk.read_at(offset, len)
+        }
+    }
+
+    fn kind(parts: &[(usize, &[u8])]) -> BootKind {
+        identify(&sector(parts)).kind
+    }
+
+    /// GRUB Legacy's stage1: its jump, its version and its messages.
+    fn grub_legacy_stage1() -> Vec<u8> {
+        sector(&[
+            (0, &[0xeb, 0x48, 0x90]),
+            (0x3e, &[3, 2]),
+            (0x17e, b"GRUB \0Geom\0Hard Disk\0Read\0 Error\0"),
+        ])
+    }
 
     #[test]
     fn kind_names() {
+        // autorewritten
         // RustAudit1 H2-07: the names the report writes, unchanged.
-        let all = [
-            BootKind::None,
-            BootKind::Grub2,
-            BootKind::GrubLegacy,
-            BootKind::Syslinux,
-            BootKind::Lilo,
-            BootKind::Isohybrid,
-            BootKind::Windows,
-            BootKind::Unknown,
-        ];
-        let names: Vec<&str> = all.iter().map(|k| k.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "none",
-                "grub2",
-                "grub-legacy",
-                "syslinux",
-                "lilo",
-                "isohybrid",
-                "windows",
-                "unknown"
-            ]
-        );
-        assert_eq!(
-            Value::from(BootKind::GrubLegacy),
-            Value::from("grub-legacy")
-        );
-        assert_eq!(BootKind::Lilo.to_string(), "lilo");
-        assert_eq!(
-            partition_boot_code(&MemSource(grub2_boot_img(1))),
-            Some("grub2")
-        );
-        assert_eq!(partition_boot_code(&MemSource(vec![0u8; 512])), None);
+        for (kind, name) in [
+            (BootKind::None, "none"),
+            (BootKind::Grub2, "grub2"),
+            (BootKind::GrubLegacy, "grub-legacy"),
+            (BootKind::Syslinux, "syslinux"),
+            (BootKind::Lilo, "lilo"),
+            (BootKind::Isohybrid, "isohybrid"),
+            (BootKind::Windows, "windows"),
+            (BootKind::Unknown, "unknown"),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(format!("{kind:>20}"), name, "a width is ignored");
+            assert_eq!(Value::from(kind), Value::from(name));
+        }
     }
 
     #[test]
     fn empty_and_unknown() {
-        assert_eq!(identify(&[0u8; 512]).kind, BootKind::None);
-        assert_eq!(identify(&[]).kind, BootKind::None);
-        let mut s = vec![0u8; 512];
-        s[0] = 0x33;
-        s[1] = 0xc0;
-        let b = identify(&s);
+        // autorewritten
+        let b = identify(&[]);
+        assert_eq!((b.kind, b.first_bytes.as_str()), (BootKind::None, ""));
+        let b = identify(&[0; 512]);
+        assert_eq!(b.kind, BootKind::None);
+        assert_eq!(b.first_bytes, "0".repeat(32));
+
+        let b = identify(&sector(&[(0, &[0x33, 0xc0]), (15, &[0xAB, 0xcd])]));
         assert_eq!(b.kind, BootKind::Unknown);
-        assert_eq!(b.first_bytes, "33c00000000000000000000000000000");
-        // The partition table and signature don't count as code.
-        let mut t = vec![0u8; 512];
-        t[446..].fill(0x11);
-        assert_eq!(identify(&t).kind, BootKind::None);
+        assert_eq!(b.first_bytes, "33c000000000000000000000000000ab");
+        assert_eq!((b.grub_core_lba, b.grub_boot_drive), (None, None));
+    }
+
+    #[test]
+    fn only_the_first_440_bytes_are_code() {
+        // autorewritten
+        // The disk signature, the partition table and 0x55AA aren't.
+        assert_eq!(kind(&[(439, &[1])]), BootKind::Unknown);
+        assert_eq!(kind(&[(440, &[0x11; 72])]), BootKind::None);
+
+        // A sector cut short has no code at all, not the part that is there.
+        let grub = grub2_boot_img(1);
+        assert_eq!(identify(&grub[..440]), identify(&grub));
+        let cut = identify(&grub[..439]);
+        assert_eq!((cut.kind, cut.first_bytes.as_str()), (BootKind::None, ""));
+        assert_eq!((cut.grub_core_lba, cut.grub_boot_drive), (None, None));
+
+        // A message counts if it ends with the code, not if it runs past it.
+        let messages: [(&[u8], &[u8], BootKind); 7] = [
+            (b"GRUB ", b"Geom", BootKind::Grub2),
+            (b"Geom", b"GRUB ", BootKind::Grub2),
+            (ISOLINUX, b"", BootKind::Isohybrid),
+            (SYSLINUX, b"", BootKind::Syslinux),
+            (SYSLINUX_LOAD, b"", BootKind::Syslinux),
+            (WINDOWS_TABLE, WINDOWS_MISSING, BootKind::Windows),
+            (WINDOWS_MISSING, WINDOWS_TABLE, BootKind::Windows),
+        ];
+        for (last, other, loader) in messages {
+            let name = last.escape_ascii();
+            let at = 440 - last.len();
+            assert_eq!(kind(&[(0x80, other), (at, last)]), loader, "{name}");
+            assert_eq!(
+                kind(&[(0x80, other), (at + 1, last)]),
+                BootKind::Unknown,
+                "{name}"
+            );
+        }
     }
 
     #[test]
     fn grub2() {
+        // autorewritten
         let b = identify(&grub2_boot_img(1));
         assert_eq!(b.kind, BootKind::Grub2);
         assert_eq!(b.grub_core_lba, Some(1));
         assert_eq!(b.grub_boot_drive, Some(0xff));
-        assert!(b.first_bytes.starts_with("eb6390"));
+        assert_eq!(b.first_bytes, "eb639000000000000000000000000000");
+
+        // All eight bytes of the LBA, the low one first.
+        let b = identify(&grub2_boot_img(0x0102_0304_0506_0708));
+        assert_eq!(b.grub_core_lba, Some(0x0102_0304_0506_0708));
+
+        // Zeros are numbers too.
+        let b = identify(&sector(&[(0x100, b"Geom GRUB ")]));
+        assert_eq!(b.kind, BootKind::Grub2);
+        assert_eq!((b.grub_core_lba, b.grub_boot_drive), (Some(0), Some(0)));
     }
 
     /// Mageia 10's real boot.img (docs/design/mageia.md, F10), not kept here
@@ -317,6 +397,7 @@ mod tests {
     #[test]
     #[ignore = "needs BKO_MAGEIA_BOOT_IMG"]
     fn mageia_real_boot_img() {
+        // autorewritten
         let path = std::env::var("BKO_MAGEIA_BOOT_IMG").expect("BKO_MAGEIA_BOOT_IMG");
         let real = std::fs::read(path).unwrap();
         assert_eq!(real.len(), 512);
@@ -342,108 +423,254 @@ mod tests {
 
     #[test]
     fn grub_legacy() {
-        let mut s = vec![0u8; 512];
-        s[0] = 0xeb;
-        s[1] = 0x48;
-        s[2] = 0x90;
-        s[0x3e] = 3;
-        s[0x3f] = 2;
-        let msg = b"GRUB \0Geom\0Hard Disk\0Read\0 Error\0";
-        s[0x17e..0x17e + msg.len()].copy_from_slice(msg);
-        assert_eq!(identify(&s).kind, BootKind::GrubLegacy);
+        // autorewritten
+        let stage1 = grub_legacy_stage1();
+        let b = identify(&stage1);
+        assert_eq!(b.kind, BootKind::GrubLegacy);
+        assert_eq!((b.grub_core_lba, b.grub_boot_drive), (None, None));
+
+        // Its jump and its version, or it's GRUB 2.
+        for at in [0, 1, 0x3e, 0x3f] {
+            let mut s = stage1.clone();
+            s[at] ^= 1;
+            assert_eq!(identify(&s).kind, BootKind::Grub2, "byte {at:#x}");
+        }
     }
 
     #[test]
     fn other_loaders() {
-        let with = |m: &[u8]| {
-            let mut s = vec![0u8; 512];
-            s[0] = 0xfa;
-            s[0x100..0x100 + m.len()].copy_from_slice(m);
-            identify(&s).kind
-        };
-        assert_eq!(
-            with(b"Missing operating system.\r\n\0Operating system load error.\r\n"),
-            BootKind::Syslinux
-        );
-        assert_eq!(
-            with(b"isolinux.bin missing or corrupt.\r\n"),
-            BootKind::Isohybrid
-        );
-        assert_eq!(with(b"Invalid partition table\0Error loading operating system\0Missing operating system"), BootKind::Windows);
-        // Strings past the 440 bytes of code are not code.
-        let mut s = vec![0u8; 512];
-        s[0] = 1;
-        s[446..446 + 5].copy_from_slice(b"GRUB ");
-        assert_eq!(identify(&s).kind, BootKind::Unknown);
+        // autorewritten
+        let with = |message: &[u8]| kind(&[(0, &[0xfa]), (0x100, message)]);
+        for (message, loader) in [
+            (
+                &b"Missing operating system.\r\n\0Operating system load error.\r\n"[..],
+                BootKind::Syslinux,
+            ),
+            (SYSLINUX, BootKind::Syslinux),
+            (SYSLINUX_LOAD, BootKind::Syslinux),
+            (b"isolinux.bin missing or corrupt.\r\n", BootKind::Isohybrid),
+            (
+                b"Invalid partition table\0Error loading operating system\0\
+                  Missing operating system",
+                BootKind::Windows,
+            ),
+            // The dot makes it syslinux's message.
+            (
+                b"Invalid partition table\0Missing operating system.",
+                BootKind::Syslinux,
+            ),
+            // Half of a pair names nobody, and case counts.
+            (b"GRUB ", BootKind::Unknown),
+            (b"Geom", BootKind::Unknown),
+            (b"GRUB\0Geom", BootKind::Unknown),
+            (b"GRUB geom", BootKind::Unknown),
+            (WINDOWS_TABLE, BootKind::Unknown),
+            (WINDOWS_MISSING, BootKind::Unknown),
+            (b"missing operating system.", BootKind::Unknown),
+        ] {
+            assert_eq!(with(message), loader, "{}", message.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn the_first_match_wins() {
+        // autorewritten
+        // Every loader's marks in one sector, in the order they are asked for:
+        // without the first ones, the next one has it.
+        let marks: [(usize, &[u8]); 6] = [
+            (6, b"LILO"),
+            (0x70, b"GRUB Geom"),
+            (0x90, ISOLINUX),
+            (0xc0, SYSLINUX_LOAD),
+            (0x100, b"Invalid partition table\0Missing operating system"),
+            (0x150, b"other code"),
+        ];
+        let winners = [
+            BootKind::Lilo,
+            BootKind::Grub2,
+            BootKind::Isohybrid,
+            BootKind::Syslinux,
+            BootKind::Windows,
+            BootKind::Unknown,
+        ];
+        for (gone, winner) in winners.into_iter().enumerate() {
+            assert_eq!(kind(&marks[gone..]), winner);
+        }
     }
 
     #[test]
     fn lilo() {
         let b = identify(&lilo_first_stage());
         assert_eq!(b.kind, BootKind::Lilo);
-        assert!(b.first_bytes.starts_with("faeb3113"), "{}", b.first_bytes);
+        assert_eq!(b.first_bytes, "faeb311300004c494c4f180210000100");
+        assert_eq!((b.grub_core_lba, b.grub_boot_drive), (None, None));
         // Not "LILO" elsewhere in the code.
-        let mut s = vec![0u8; 512];
-        s[0] = 0xfa;
-        s[0x100..0x104].copy_from_slice(b"LILO");
-        assert_eq!(identify(&s).kind, BootKind::Unknown);
-    }
-
-    #[test]
-    fn core_present_and_gap() {
-        let mut img = vec![0u8; 512 * 4096];
-        img[..512].copy_from_slice(&grub2_boot_img(1));
-        img[512..1024].copy_from_slice(&grub2_diskboot_img());
-        img[1024..1024 + 100].fill(0x5a);
-        let src = MemSource(img);
-        assert!(grub_core_present(&src, 1, 512));
-        assert!(!grub_core_present(&src, 5, 512));
-        assert!(!grub_core_present(&src, u64::MAX, 512));
-        let b = identify(&src.read_at(0, 512));
-        let j = b.to_json(Some(&src), 512, Some(2048));
-        assert_eq!(j.get("kind").and_then(Value::as_str), Some("grub2"));
-        assert_eq!(j.get("grub_core_lba").and_then(Value::as_u64), Some(1));
-        assert_eq!(
-            j.get("grub_boot_drive").and_then(Value::as_str),
-            Some("0xff")
-        );
-        assert_eq!(j.get("grub_core_present"), Some(&Value::Bool(true)));
-        assert_eq!(
-            j.get("grub_core_in").and_then(Value::as_str),
-            Some("post-mbr-gap")
-        );
-        assert_eq!(
-            j.at(&["post_mbr_gap", "sectors"]).and_then(Value::as_u64),
-            Some(2047)
-        );
-        assert_eq!(
-            j.at(&["post_mbr_gap", "nonzero_sectors_in_first_mib"])
-                .and_then(Value::as_u64),
-            Some(2)
-        );
-        // GPT with a BIOS boot partition: core lives in a partition.
-        let b = identify(&grub2_boot_img(34));
-        let j = b.to_json(None, 512, Some(34));
-        assert_eq!(
-            j.get("grub_core_in").and_then(Value::as_str),
-            Some("partition")
-        );
-        assert!(j.get("grub_core_present").unwrap().is_null());
-        assert!(j.get("post_mbr_gap").is_none());
+        for at in [5, 7, 0x100] {
+            assert_eq!(kind(&[(0, &[0xfa]), (at, b"LILO")]), BootKind::Unknown);
+        }
     }
 
     #[test]
     fn partition_sectors() {
+        // autorewritten
+        let fat = sector(&[
+            (0, &[0xeb, 0x3c]),
+            (3, b"mkfs.fat"),
+            (0x80, b"This is not a bootable dis"),
+        ]);
+        let windows = sector(&[(0x80, WINDOWS_TABLE), (0x100, WINDOWS_MISSING)]);
+        for (first_sector, name) in [
+            (grub2_boot_img(100), Some("grub2")),
+            (grub2_boot_img(100)[..440].to_vec(), Some("grub2")),
+            (grub2_boot_img(100)[..439].to_vec(), None),
+            (grub_legacy_stage1(), Some("grub-legacy")),
+            (sector(&[(0x80, SYSLINUX)]), Some("syslinux")),
+            (lilo_first_stage(), None),
+            (sector(&[(0x80, ISOLINUX)]), None),
+            (windows, None),
+            (fat, None),
+            (vec![0; 512], None),
+        ] {
+            let src = Recorder::new(first_sector);
+            assert_eq!(partition_boot_code(&src), name);
+            assert_eq!(src.reads.take(), [(0, 512)]);
+        }
+    }
+
+    #[test]
+    fn core_present() {
+        // autorewritten
+        let mut img = vec![0u8; 3 * 4096];
+        img[512..1024].copy_from_slice(&grub2_diskboot_img());
+        img[4096..4608].copy_from_slice(&grub2_diskboot_img());
+        let src = Recorder::new(img);
+        assert!(grub_core_present(&src, 1, 512));
+        assert!(!grub_core_present(&src, 2, 512));
+        assert!(!grub_core_present(&src, 500, 512), "past the end");
+        // 512 bytes, whatever the sector size.
+        assert!(grub_core_present(&src, 1, 4096));
         assert_eq!(
-            partition_boot_code(&MemSource(grub2_boot_img(100))),
-            Some("grub2")
+            src.reads.take(),
+            [(512, 512), (1024, 512), (256_000, 512), (4096, 512)]
         );
-        assert_eq!(partition_boot_code(&MemSource(vec![0u8; 512])), None);
-        let mut fat = vec![0u8; 512];
-        fat[0] = 0xeb;
-        fat[1] = 0x3c;
-        fat[3..11].copy_from_slice(b"mkfs.fat");
-        fat[0x80..0x80 + 26].copy_from_slice(b"This is not a bootable dis");
-        assert_eq!(partition_boot_code(&MemSource(fat)), None);
+        // An offset past u64 is not read.
+        assert!(!grub_core_present(&src, u64::MAX, 512));
+        assert_eq!(src.reads.take(), []);
+
+        // Both messages, in LBA 0 and in a short read too; case counts.
+        let has_core = |sector: &[u8]| grub_core_present(&MemSource(sector.to_vec()), 0, 512);
+        assert!(has_core(b"Geom loading"));
+        assert!(!has_core(b"loading"));
+        assert!(!has_core(b"Geom"));
+        assert!(!has_core(b"Loading Geom"));
+        assert!(!has_core(b"loading geom"));
+    }
+
+    #[test]
+    fn json_of_a_grub_disk() {
+        // autorewritten
+        let mut img = vec![0u8; 512 * 4096];
+        img[..512].copy_from_slice(&grub2_boot_img(1));
+        img[512..1024].copy_from_slice(&grub2_diskboot_img());
+        img[1024..1124].fill(0x5a);
+        let src = Recorder::new(img);
+        let b = identify(&src.disk.read_at(0, 512));
+        assert_eq!(
+            b.to_json(Some(&src), 512, Some(2048)).compact(),
+            concat!(
+                r#"{"kind":"grub2","first_bytes":"eb639000000000000000000000000000","#,
+                r#""grub_core_lba":1,"grub_boot_drive":"0xff","#,
+                r#""grub_core_present":true,"grub_core_in":"post-mbr-gap","#,
+                r#""post_mbr_gap":{"sectors":2047,"nonzero_sectors_in_first_mib":2}}"#,
+            )
+        );
+        // The core's sector, then the gap.
+        assert_eq!(src.reads.take(), [(512, 512), (512, 2047 * 512)]);
+
+        // GPT with a BIOS boot partition: core lives in a partition.  With no
+        // disk to look at, whether it's there is null, not false.
+        let b = BootCode {
+            grub_boot_drive: Some(0),
+            ..identify(&grub2_boot_img(34))
+        };
+        assert_eq!(
+            b.to_json(None, 512, Some(34)).compact(),
+            concat!(
+                r#"{"kind":"grub2","first_bytes":"eb639000000000000000000000000000","#,
+                r#""grub_core_lba":34,"grub_boot_drive":"0x00","#,
+                r#""grub_core_present":null,"grub_core_in":"partition"}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn where_the_core_is() {
+        // autorewritten
+        for (core, first_partition, place) in [
+            (0, Some(2048), "partition"),
+            (1, Some(2048), "post-mbr-gap"),
+            (2047, Some(2048), "post-mbr-gap"),
+            (2048, Some(2048), "partition"),
+            (1, None, "partition"),
+        ] {
+            let j = identify(&grub2_boot_img(core)).to_json(None, 512, first_partition);
+            assert_eq!(j.get_str("grub_core_in"), Some(place), "{core}");
+        }
+    }
+
+    #[test]
+    fn json_without_grub() {
+        // autorewritten
+        let j = |first| {
+            let src = Recorder::new(vec![0; 4096]);
+            let j = identify(&[]).to_json(Some(&src), 512, first);
+            (j.compact(), src.reads.take())
+        };
+        let bare = r#"{"kind":"none","first_bytes":""}"#;
+        // No partition known, or no room before it: nothing is read.
+        for first in [None, Some(0), Some(1)] {
+            assert_eq!(j(first), (bare.to_string(), vec![]), "{first:?}");
+        }
+        // A disk with no boot code has a gap all the same.
+        let gap = r#","post_mbr_gap":{"sectors":1,"nonzero_sectors_in_first_mib":0}}"#;
+        assert_eq!(j(Some(2)), (bare.replace('}', gap), vec![(512, 512)]));
+    }
+
+    #[test]
+    fn the_gap_after_the_mbr() {
+        // autorewritten
+        const MIB: usize = 1 << 20;
+        // A disk of `len` bytes, all in use: the gap's sectors, those of them
+        // that hold anything, and the one read.
+        let gap = |len: usize, ss: u64, first: u64| {
+            let src = Recorder::new(vec![0xff; len]);
+            let j = identify(&[]).to_json(Some(&src), ss, Some(first));
+            let gap = j.get("post_mbr_gap").map(|gap| {
+                let number = |key| gap.get_u64(key).unwrap();
+                (number("sectors"), number("nonzero_sectors_in_first_mib"))
+            });
+            (gap, src.reads.take())
+        };
+        // Up to 1 MiB is looked at; the gap's own size is told in full.
+        let disk = 3 * MIB;
+        assert_eq!(gap(disk, 512, 2049), (Some((2048, 2048)), vec![(512, MIB)]));
+        assert_eq!(gap(disk, 512, 5000), (Some((4999, 2048)), vec![(512, MIB)]));
+        assert_eq!(
+            gap(disk, 4096, 256),
+            (Some((255, 255)), vec![(4096, MIB - 4096)])
+        );
+        assert_eq!(
+            gap(disk, 4096, 5000),
+            (Some((4999, 256)), vec![(4096, MIB)])
+        );
+        // A disk that ends in the gap: what came counts, a part of a sector as one.
+        assert_eq!(gap(1024, 512, 9), (Some((8, 1)), vec![(512, 4096)]));
+        assert_eq!(gap(1025, 512, 9), (Some((8, 2)), vec![(512, 4096)]));
+        assert_eq!(gap(512, 512, 9), (Some((8, 0)), vec![(512, 4096)]));
+        // A sector of 1 MiB still fits, a larger one doesn't.
+        let mib = MIB as u64;
+        assert_eq!(gap(disk, mib, 9), (Some((8, 1)), vec![(mib, MIB)]));
+        assert_eq!(gap(disk, mib + 1, 9), (None, vec![]));
+        assert_eq!(gap(disk, u64::MAX, u64::MAX), (None, vec![]));
     }
 }

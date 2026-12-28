@@ -12,8 +12,9 @@ same day that led to the decision; it recommended Lilidog alone.
 |---|---|
 | Design document | This file |
 | Images | Four, release 26.12.08, on Cinqcent in `/bkoscratch/rebuild-inputs/lilidog-26.12.08`. See "The images" |
-| `bko-holt`'s rows, tests and scenario; review | In work |
-| Private guests (the rehearsal), HoltTest1, restore comparison | Not started. The user asked for a pause before this step |
+| `bko-holt`'s rows, tests and scenario; review | Done 2026-12-28. Two review findings, both fixed. The full test suites of holt and mondo pass. See "The code" |
+| Guest builder `testvm/make-lilidog.sh`; review | Done 2026-12-28. Its own test passes |
+| Private guests (the rehearsal), HoltTest1, restore comparison | Not started. The user gave the go-ahead for both on 2026-12-28 |
 | BackShot1 on a laptop | Not started. Needs the user's word and a named laptop |
 | Row in bs1-all.md, memory note | Not started |
 
@@ -21,14 +22,16 @@ same day that led to the decision; it recommended Lilidog alone.
 
 They come from https://sourceforge.net/projects/lilidog/files/Releases/. There
 is no signature. The MD5 sums are the ones in SourceForge's RSS feed for that
-folder: they show that a download is intact, not who made the image.
+folder: they show that a download is intact, not who made the image. All four
+downloads match them. The SHA-256 sums are our own, and `make-lilidog.sh` checks
+them before each build.
 
-| Image | Bytes | MD5 |
-|---|---|---|
-| `Lilidog-Trixie-26.12.08-amd64.hybrid.iso` | 2174648320 | `5f1e9677d8aa8dba03d1b07ff143b544` |
-| `Beardog-Trixie-26.12.08-amd64.hybrid.iso` | 1884717056 | `1f6cc6ff574426cf8db83f22d521bc60` |
-| `Waydog-Trixie-26.12.08-amd64.hybrid.iso` | 1942355968 | `4c4934ac6565d72dc3582e3b3a3b80bb` |
-| `Waydog-Trixie-Noctalia-26.12.08-amd64.hybrid.iso` | 1962934272 | `06e5e53177ff43cc2fcd9ae5b748b0ab` |
+| Image | Bytes | MD5 | SHA-256 |
+|---|---|---|---|
+| `Lilidog-Trixie-26.12.08-amd64.hybrid.iso` | 2174648320 | `5f1e9677d8aa8dba03d1b07ff143b544` | `c8a00c425f493a726182c98d5680b6f3671a43e09d493976b75655bf638b6d95` |
+| `Beardog-Trixie-26.12.08-amd64.hybrid.iso` | 1884717056 | `1f6cc6ff574426cf8db83f22d521bc60` | `7686f021384734f577aa91c12fd136032868fa05977817f00db4211b97058ff5` |
+| `Waydog-Trixie-26.12.08-amd64.hybrid.iso` | 1942355968 | `4c4934ac6565d72dc3582e3b3a3b80bb` | `1f90d92aa87f7ac53d545a873fbdc446b7dc7cd41b20f042fb8a5fc1c437edd3` |
+| `Waydog-Trixie-Noctalia-26.12.08-amd64.hybrid.iso` | 1962934272 | `06e5e53177ff43cc2fcd9ae5b748b0ab` | `ae3c37961d6226bb0ea60a44257b433598036f863eb9b3044ec29e91d1b48c8f` |
 
 Read from the images' own files, without starting them (2026-12-28):
 
@@ -54,6 +57,25 @@ Read from the images' own files, without starting them (2026-12-28):
 - **The image's own package pool** has what the installer adds: grub-efi-amd64
   and its signed GRUB, shim-signed 16.1, lvm2, cryptsetup and mdadm. It has no
   openssh-server.
+- **An installed system has the image's own package versions.** The images lack
+  `apt-mirror-setup`, so the installer's own upgrade step sees only the image.
+  Debian's mirrors are set up at the very end.
+
+### The code
+
+- **Rows** `Lilidog 13`, `Beardog 13` and `Waydog 13` in `holt/src/osrel.rs`.
+  `is_lilidog()` takes the three IDs in upper or lower case, in case the author
+  corrects them.
+- **GRUB's directory:** a source that says which edition it is keeps its own.
+  EFI/debian and the other editions' directories count as other systems'. This
+  rests on the directory being NAME's first word, which a guest has yet to show.
+- **A Lilidog that says `ID=debian`** is treated as before. If it was started
+  through another system's boot entry, `load` can't tell which directory is its
+  own.
+- **The two Waydogs** share the ID `waydog`, and are expected to share
+  EFI/waydog. On one machine `bko-holt` can't tell them apart there.
+- **`bko-mondo`** refuses all of them, and says that `bko-holt` can restore them.
+- No other system's restore plan changes: the golden plans pass unchanged.
 
 ## The study in short
 

@@ -251,28 +251,6 @@ fn tag_tracked(
     }
 }
 
-/// The IDs a whole read names: every snapshot not tagged `bko-damaged`
-/// (open question 19: a damaged one's missing blobs would fail every such
-/// read while it is kept), each backup once (`decide::leftovers`).
-/// Empty when there is none: then `check` reads
-/// every snapshot, which only `check --repair` does.
-pub fn whole_read_ids(snaps: &[Snapshot]) -> Vec<String> {
-    decide::each_once(snaps)
-        .into_iter()
-        .filter(|s| !s.has_tag(DAMAGED_TAG))
-        .map(|s| s.id.clone())
-        .collect()
-}
-
-/// The whole read: `check --read-data` of `whole_read_ids`.
-///
-/// # Errors
-///
-/// It couldn't check.
-pub fn whole_read(r: &Rustic, snaps: &[Snapshot]) -> Result<Checked, rustic::Failed> {
-    r.check(&whole_read_ids(snaps), ReadData::All)
-}
-
 /// `bko-read-owed` removed from each snapshot IDS names (their new IDs
 /// found by the driver), then `read-all` and `read-packs`.
 ///
@@ -299,6 +277,158 @@ fn settled_at(
     }
     at(Point::Untagged)?;
     clear(dir).map_err(|e| failed("the state", e))
+}
+
+/// The IDs a whole read names: every snapshot not tagged `bko-damaged`
+/// (open question 19: a damaged one's missing blobs would fail every such
+/// read while it is kept), each backup once (`decide::leftovers`).
+/// Empty when there is none: then `check` reads
+/// every snapshot, which only `check --repair` does.
+pub fn whole_read_ids(snaps: &[Snapshot]) -> Vec<String> {
+    // Each backup once first: a damaged one's leftover copy may lack the
+    // tag, and would be named in its place.
+    decide::each_once(snaps)
+        .into_iter()
+        .filter(|s| !s.has_tag(DAMAGED_TAG))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// The whole read: `check --read-data` of `whole_read_ids`.
+///
+/// # Errors
+///
+/// It couldn't check.
+pub fn whole_read(r: &Rustic, snaps: &[Snapshot]) -> Result<Checked, rustic::Failed> {
+    r.check(&whole_read_ids(snaps), ReadData::All)
+}
+
+/// The outcome of an owed read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paid {
+    /// Nothing was owed, or the named packs were read.
+    Packs,
+    /// The whole repository was read: it stands for the run's own check.
+    Whole,
+}
+
+/// Run step 11's first read: what a prune or a repair left owed, before
+/// the new snapshot's own check.  SNAPS the repository's snapshots now.
+///
+/// # Errors
+///
+/// A damaged pack (exit 6, marked), or a read that failed or couldn't run
+/// (exit 1; the tag and the state's files stay for the next run).
+pub fn pay(
+    r: &Rustic,
+    dir: &Path,
+    repository_id: &str,
+    snaps: &[Snapshot],
+    say: &mut dyn FnMut(&str),
+) -> Result<Paid, Stop> {
+    // autorewritten
+    let st = load(dir).map_err(|e| failed("the state", e))?;
+    // The packs matter only while a snapshot is tagged: most runs owe
+    // nothing and list none.
+    let packs = if snaps.iter().any(|s| s.has_tag(READ_OWED)) {
+        r.list_packs().map_err(|e| rfailed("the owed read", &e))?
+    } else {
+        Vec::new()
+    };
+    match decide::owed(snaps, st.read_all, st.read_packs.as_deref(), &packs) {
+        Owed::Nothing { stale } => {
+            if stale {
+                say(
+                    "the state's read-all or read-packs is stale (no snapshot carries bko-read-owed): removed",
+                );
+                clear(dir).map_err(|e| failed("the state", e))?;
+            }
+            Ok(Paid::Packs)
+        }
+        Owed::Packs { ids, tagged } => {
+            say(&format!(
+                "a read is owed: the {} pack(s) a prune or a repair wrote, read in full",
+                ids.len()
+            ));
+            pay_packs(r, dir, repository_id, &tagged, say)
+        }
+        Owed::All { tagged, why } => {
+            say(&format!(
+                "a whole read is owed ({why}): the whole repository is read"
+            ));
+            pay_whole(r, dir, repository_id, &tagged, &mut Tracked::default(), say)
+        }
+    }
+}
+
+/// The packs `read-packs` names read in full, then the snapshots TAGGED
+/// settled.
+fn pay_packs(
+    r: &Rustic,
+    dir: &Path,
+    repository_id: &str,
+    tagged: &[String],
+    say: &mut dyn FnMut(&str),
+) -> Result<Paid, Stop> {
+    // autorewritten
+    let checked = r
+        .check_packs(tagged, &dir.join(READ_PACKS))
+        .map_err(|e| rfailed("the owed read of the packs", &e))?;
+    match decide::verdict(&checked) {
+        Verdict::Passed => {
+            settled(r, dir, tagged)?;
+            say("the owed read passed");
+            Ok(Paid::Packs)
+        }
+        Verdict::Damaged(packs) => {
+            let found_by = "the owed read";
+            Err(mark_damaged(r, dir, repository_id, &packs, found_by, say))
+        }
+        Verdict::NotIndexed(packs) => {
+            say(&format!(
+                "pack(s) {} named to be read aren't in the index: the whole repository is read instead",
+                packs.join(", ")
+            ));
+            pay_whole(r, dir, repository_id, tagged, &mut Tracked::default(), say)
+        }
+        Verdict::Failed(lines) => Err(failed(
+            "the owed read of the packs failed (the read stays owed)",
+            lines.join("; "),
+        )),
+    }
+}
+
+/// The whole repository read, then the snapshots TAGGED settled, TRACK
+/// following C (no `Point` is asked here).
+fn pay_whole(
+    r: &Rustic,
+    dir: &Path,
+    repository_id: &str,
+    tagged: &[String],
+    track: &mut Tracked,
+    say: &mut dyn FnMut(&str),
+) -> Result<Paid, Stop> {
+    // autorewritten
+    // The tagged IDs may have changed since (none here does it), so the
+    // snapshots are listed again for the read's own IDs.
+    let snaps = r.snapshots().map_err(|e| rfailed("the whole read", &e))?;
+    let checked = whole_read(r, &snaps).map_err(|e| rfailed("the whole read", &e))?;
+    match decide::verdict(&checked) {
+        Verdict::Passed => {
+            settled_at(r, dir, tagged, track, &mut |_| Ok(()))?;
+            say("the whole read passed");
+            Ok(Paid::Whole)
+        }
+        Verdict::Damaged(packs) => {
+            let found_by = "the whole read";
+            Err(mark_damaged(r, dir, repository_id, &packs, found_by, say))
+        }
+        // No wider read is left to fall back on.
+        Verdict::NotIndexed(found) | Verdict::Failed(found) => Err(failed(
+            "the whole read failed (the read stays owed)",
+            found.join("; "),
+        )),
+    }
 }
 
 /// The points of Run step 14's items 1-6 at which a run may stop (a
@@ -338,123 +468,6 @@ impl Point {
         Point::ReadAllRemoved,
         Point::Untagged,
     ];
-}
-
-/// The outcome of an owed read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Paid {
-    /// Nothing was owed, or the named packs were read.
-    Packs,
-    /// The whole repository was read: it stands for the run's own check.
-    Whole,
-}
-
-/// Run step 11's first read: what a prune or a repair left owed, before
-/// the new snapshot's own check.  SNAPS the repository's snapshots now.
-///
-/// # Errors
-///
-/// A damaged pack (exit 6, marked), or a read that failed or couldn't run
-/// (exit 1; the tag and the state's files stay for the next run).
-pub fn pay(
-    r: &Rustic,
-    dir: &Path,
-    repository_id: &str,
-    snaps: &[Snapshot],
-    say: &mut dyn FnMut(&str),
-) -> Result<Paid, Stop> {
-    let st = load(dir).map_err(|e| failed("the state", e))?;
-    let tagged = snaps.iter().any(|s| s.has_tag(READ_OWED));
-    let packs = if tagged {
-        r.list_packs().map_err(|e| rfailed("the owed read", &e))?
-    } else {
-        Vec::new()
-    };
-    match decide::owed(snaps, st.read_all, st.read_packs.as_deref(), &packs) {
-        Owed::Nothing { stale } => {
-            if stale {
-                say(
-                    "the state's read-all or read-packs is stale (no snapshot carries bko-read-owed): removed",
-                );
-                clear(dir).map_err(|e| failed("the state", e))?;
-            }
-            Ok(Paid::Packs)
-        }
-        Owed::Packs { ids, tagged } => {
-            say(&format!(
-                "a read is owed: the {} pack(s) a prune or a repair wrote, read in full",
-                ids.len()
-            ));
-            let c = r
-                .check_packs(&tagged, &dir.join(READ_PACKS))
-                .map_err(|e| rfailed("the owed read of the packs", &e))?;
-            match decide::verdict(&c) {
-                Verdict::Passed => {
-                    settled(r, dir, &tagged)?;
-                    say("the owed read passed");
-                    Ok(Paid::Packs)
-                }
-                Verdict::Damaged(p) => Err(mark_damaged(
-                    r,
-                    dir,
-                    repository_id,
-                    &p,
-                    "the owed read",
-                    say,
-                )),
-                Verdict::NotIndexed(p) => {
-                    say(&format!(
-                        "pack(s) {} named to be read aren't in the index: the whole repository is read instead",
-                        p.join(", ")
-                    ));
-                    pay_whole(r, dir, repository_id, &tagged, &mut Tracked::default(), say)
-                }
-                Verdict::Failed(lines) => Err(failed(
-                    "the owed read of the packs failed (the read stays owed)",
-                    lines.join("; "),
-                )),
-            }
-        }
-        Owed::All { tagged, why } => {
-            say(&format!(
-                "a whole read is owed ({why}): the whole repository is read"
-            ));
-            pay_whole(r, dir, repository_id, &tagged, &mut Tracked::default(), say)
-        }
-    }
-}
-
-fn pay_whole(
-    r: &Rustic,
-    dir: &Path,
-    repository_id: &str,
-    tagged: &[String],
-    track: &mut Tracked,
-    say: &mut dyn FnMut(&str),
-) -> Result<Paid, Stop> {
-    // The tagged IDs may have changed since (none here does it), so the
-    // snapshots are listed again for the read's own IDs.
-    let snaps = r.snapshots().map_err(|e| rfailed("the whole read", &e))?;
-    let c = whole_read(r, &snaps).map_err(|e| rfailed("the whole read", &e))?;
-    match decide::verdict(&c) {
-        Verdict::Passed => {
-            settled_at(r, dir, tagged, track, &mut |_| Ok(()))?;
-            say("the whole read passed");
-            Ok(Paid::Whole)
-        }
-        Verdict::Damaged(p) => Err(mark_damaged(
-            r,
-            dir,
-            repository_id,
-            &p,
-            "the whole read",
-            say,
-        )),
-        Verdict::NotIndexed(p) | Verdict::Failed(p) => Err(failed(
-            "the whole read failed (the read stays owed)",
-            p.join("; "),
-        )),
-    }
 }
 
 /// Run step 14's items 1-6 around ACTION (anything that may write packs:

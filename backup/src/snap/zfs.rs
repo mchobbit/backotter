@@ -240,26 +240,30 @@ fn ds_facts(props: &BTreeMap<&str, &str>) -> Option<DsFacts> {
 /// The properties `parse_get` reads.
 pub const GET_PROPS: &str = "used,quota,keystatus,refreservation,referenced";
 
+/// Whether PART is at least PCT percent of WHOLE, exactly: no rounding, and
+/// no overflow (`u128`).
+fn at_least(part: u64, whole: u64, pct: u64) -> bool {
+    u128::from(part) * 100 >= u128::from(whole) * u128::from(pct)
+}
+
 /// Whether R leaves at least PCT percent of the pool free.
 pub fn pool_room_ok(r: &PoolRoom, pct: u64) -> bool {
-    u128::from(r.free) * 100 >= u128::from(r.size) * u128::from(pct)
+    at_least(r.free, r.size, pct)
 }
 
 /// Whether a QUOTA with USED bytes of it used has at least PCT percent
 /// left (no quota: yes).
 pub fn quota_ok(used: u64, quota: u64, pct: u64) -> bool {
-    quota == 0
-        || u128::from(quota.saturating_sub(used)) * 100 >= u128::from(quota) * u128::from(pct)
+    quota == 0 || at_least(quota.saturating_sub(used), quota, pct)
 }
 
 /// Whether DS is a plain dataset name `zfs` won't take for an option or a
 /// snapshot.  ZFS allows spaces in it, at its start and end too.
 pub fn plain(ds: &str) -> bool {
-    !ds.is_empty()
-        && !ds.starts_with(['-', '/'])
-        && !ds.ends_with('/')
+    !ds.starts_with('-')
         && !ds.contains(['@', '#', '\0', '\n', '\t'])
-        && !ds.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+        // An empty part: no name at all, or a `/` first, last or doubled.
+        && !ds.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 /// The longest name ZFS takes (a snapshot's with its dataset's), bytes.
@@ -268,6 +272,7 @@ const NAME_MAX: usize = 255;
 /// Why `zfs_live.rs` makes no snapshot of a dataset named DS, or None: the
 /// plan reads such a one live, or its name would fail every run.
 pub fn refused(ds: &str) -> Option<&'static str> {
+    // autorewritten
     // As long as a run's name gets (its stamp, maybe `-N`).
     let snap = crate::sweep::snap_name("20261216-101500-99");
     if !plain(ds) {
@@ -279,8 +284,10 @@ pub fn refused(ds: &str) -> Option<&'static str> {
     }
 }
 
-/// Why dataset DS can't be snapshotted, or None.
+/// Why dataset DS can't be snapshotted, or None.  (Its pool's room, which
+/// the pool's datasets share, is `plan`'s to judge.)
 fn blocked(ds: &str, facts: &Facts, quota_pct: u64) -> Option<String> {
+    // autorewritten
     if let Some(why) = refused(ds) {
         return Some(why.into());
     }
@@ -290,23 +297,23 @@ fn blocked(ds: &str, facts: &Facts, quota_pct: u64) -> Option<String> {
     if !own.key_loaded {
         return Some("it is encrypted and its key isn't loaded".into());
     }
-    for a in lineage(ds) {
-        let Some(f) = facts.datasets.get(&a) else {
-            return Some(format!("the room of {a}, above it, couldn't be read"));
+    // A snapshot counts against every quota from the dataset up.
+    lineage(ds).iter().find_map(|d| {
+        let Some(DsFacts { used, quota, .. }) = facts.datasets.get(d) else {
+            return Some(format!("the room of {d}, above it, couldn't be read"));
         };
-        if !quota_ok(f.used, f.quota, quota_pct) {
-            let whose = if a == ds {
-                "its quota".to_string()
-            } else {
-                format!("the quota of {a}, above it,")
-            };
-            return Some(format!(
-                "{whose} has less than {quota_pct}% left ({} of {} bytes used; a snapshot counts against it)",
-                f.used, f.quota
-            ));
+        if quota_ok(*used, *quota, quota_pct) {
+            return None;
         }
-    }
-    None
+        let whose = if d == ds {
+            "its quota".to_string()
+        } else {
+            format!("the quota of {d}, above it,")
+        };
+        Some(format!(
+            "{whose} has less than {quota_pct}% left ({used} of {quota} bytes used; a snapshot counts against it)"
+        ))
+    })
 }
 
 /// The ZFS reading of ENTRIES (the tree's zfs entries that could be

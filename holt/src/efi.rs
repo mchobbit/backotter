@@ -377,41 +377,6 @@ pub(crate) fn machine_is_uefi(
     }
 }
 
-/// EFI_BOOT (`boot_json`) as a dump in a source the stick opened keeps it:
-/// what the stick's own boot set is dropped (BootCurrent; the loader
-/// interface's volatile variables, LoaderInfo, LoaderDevicePartUUID,
-/// LoaderImageIdentifier, LoaderEntrySelected, StubInfo; shim's runtime
-/// copies, Mok*RT and the like), so nothing reads them as the system's.
-/// NVRAM's persistent variables stay: the boot entries and order, and
-/// what bootctl stored (LoaderEntryDefault, LoaderConfigTimeout,
-/// LoaderEntryOneShot, LoaderSystemToken).  On the running system, or with
-/// no boot entries read: EFI_BOOT as it is.
-pub(crate) fn offline_boot(sys: &Sys, mut efi_boot: Value) -> Value {
-    if !sys.offline_source() || !matches!(efi_boot, Value::Obj(_)) {
-        return efi_boot;
-    }
-    if let Some(v) = efi_boot.get_mut("boot_current") {
-        *v = Value::Null;
-    }
-    if let Some(li) = efi_boot.get_mut("loader_interface") {
-        for k in [
-            "loader_info",
-            "loader_device_partuuid",
-            "loader_image_identifier",
-            "loader_entry_selected",
-            "stub_info",
-        ] {
-            if let Some(v) = li.get_mut(k) {
-                *v = Value::Null;
-            }
-        }
-    }
-    if let Some(Value::Arr(a)) = efi_boot.get_mut("shim_variables") {
-        a.retain(|v| v.as_str().is_some_and(|s| !s.ends_with("RT")));
-    }
-    efi_boot
-}
-
 /// The firmware section of the system as it booted (the tests' word for
 /// `firmware_json_as` on the running system).
 #[cfg(test)]
@@ -468,157 +433,200 @@ pub(crate) fn firmware_json_as(sys: &Sys, uefi: bool) -> Value {
 
 /// The boot manager's entries and the loader's own variables.
 pub(crate) fn boot_json(sys: &Sys, partuuid_to_dev: &dyn Fn(&str) -> Option<String>) -> Value {
+    // autorewritten
     if !is_uefi(sys) {
         return Value::Null;
     }
     let order: Vec<u16> = var(sys, "BootOrder", GLOBAL)
-        .map(|b| b.chunks_exact(2).map(|c| le16(c, 0)).collect())
-        .unwrap_or_default();
-    let current = var(sys, "BootCurrent", GLOBAL)
-        .filter(|b| b.len() >= 2)
-        .map(|b| le16(&b, 0));
-    let next = var(sys, "BootNext", GLOBAL)
-        .filter(|b| b.len() >= 2)
-        .map(|b| le16(&b, 0));
-    let timeout = var(sys, "Timeout", GLOBAL)
-        .filter(|b| b.len() >= 2)
-        .map(|b| le16(&b, 0));
-    let mut nums: Vec<u16> = sys
-        .list(EFIVARS)
-        .iter()
-        .filter_map(|n| n.strip_suffix(&format!("-{GLOBAL}")))
-        .filter_map(|n| n.strip_prefix("Boot"))
-        .filter(|n| n.len() == 4 && n.chars().all(|c| c.is_ascii_hexdigit()))
-        .filter_map(|n| u16::from_str_radix(n, 16).ok())
+        .unwrap_or_default()
+        .chunks_exact(2)
+        .map(|n| le16(n, 0))
         .collect();
-    nums.sort_unstable();
+    let current = var_u16(sys, "BootCurrent");
+    let next = var_u16(sys, "BootNext");
+    let timeout = var_u16(sys, "Timeout");
     let mut entries = Vec::new();
-    for n in nums {
-        let name = format!("Boot{n:04X}");
-        let Some(raw) = var(sys, &name, GLOBAL) else {
-            continue;
-        };
-        let mut o = Obj::new().set("number", format!("{n:04X}"));
-        // The whole load option as the firmware stores it (attributes,
-        // description, device path, optional data), so an entry whose
-        // path isn't a plain HD/File pair can be written back as it was.
-        o.put("load_option_hex", hex(&raw));
-        match parse_load_option(&raw) {
-            Some(lo) => {
-                o.put("description", lo.description.as_str());
-                o.put("active", lo.attributes & 1 != 0);
-                o.put("hidden", lo.attributes & 8 != 0);
-                o.put(
-                    "category",
-                    if lo.attributes & 0x1f00 == 0x100 {
-                        "app"
-                    } else {
-                        "boot"
-                    },
-                );
-                o.put("in_boot_order", order.iter().position(|&x| x == n));
-                o.put("device_path", lo.text());
-                if let Some(Node::HardDrive {
-                    partition,
-                    start,
-                    size,
-                    signature,
-                    format,
-                }) = lo.hard_drive()
-                {
-                    o.put(
-                        "partition",
-                        Obj::new()
-                            .set("number", *partition)
-                            .set("table", if *format == 2 { "gpt" } else { "dos" })
-                            .set("uuid", signature.as_str())
-                            .set("start_lba", *start)
-                            .set("sectors", *size)
-                            .set(
-                                "device",
-                                match *format {
-                                    2 => partuuid_to_dev(signature),
-                                    // MBR: the kernel's PARTUUID of a
-                                    // primary partition, SIGNATURE-NN.  A
-                                    // logical one (5 on) isn't looked up:
-                                    // the firmware's and the kernel's
-                                    // numbers of those needn't agree.  Nor
-                                    // is a zero signature, which names no
-                                    // one disk.
-                                    1 if signature.len() == 8
-                                        && signature != "00000000"
-                                        && (1..=4).contains(partition) =>
-                                    {
-                                        partuuid_to_dev(&format!("{signature}-{partition:02x}"))
-                                    }
-                                    _ => None,
-                                },
-                            ),
-                    );
-                }
-                o.put("file", lo.file());
-                o.put("optional_data_bytes", lo.optional_data);
-            }
-            None => o.put("error", "unparsable load option"),
+    for number in entry_numbers(sys) {
+        if let Some(raw) = var(sys, &format!("Boot{number:04X}"), GLOBAL) {
+            entries.push(entry_json(number, &raw, &order, partuuid_to_dev));
         }
-        entries.push(o.build());
     }
-    let shim_vars: Vec<String> = sys
-        .list(EFIVARS)
-        .iter()
-        .filter_map(|n| n.strip_suffix(&format!("-{SHIM}")).map(str::to_string))
-        .collect();
     Obj::new()
-        .set("boot_current", current.map(|c| format!("{c:04X}")))
-        .set("boot_next", next.map(|c| format!("{c:04X}")))
+        .set("boot_current", current.map(four_digits))
+        .set("boot_next", next.map(four_digits))
         .set(
             "boot_order",
-            order.iter().map(|n| format!("{n:04X}")).collect::<Vec<_>>(),
+            order.into_iter().map(four_digits).collect::<Vec<_>>(),
         )
         .set("timeout_seconds", timeout)
         .set("entries", entries)
-        .set(
-            "loader_interface",
-            Obj::new()
-                .set("loader_info", var_utf16(sys, "LoaderInfo", LOADER))
-                .set(
-                    "loader_device_partuuid",
-                    var_utf16(sys, "LoaderDevicePartUUID", LOADER).map(|s| s.to_lowercase()),
-                )
-                .set(
-                    "loader_image_identifier",
-                    var_utf16(sys, "LoaderImageIdentifier", LOADER),
-                )
-                .set(
-                    "loader_entry_selected",
-                    var_utf16(sys, "LoaderEntrySelected", LOADER),
-                )
-                .set(
-                    "loader_entry_default",
-                    var_utf16(sys, "LoaderEntryDefault", LOADER),
-                )
-                .set("stub_info", var_utf16(sys, "StubInfo", LOADER))
-                // Only when set, so a dump without them is as before: the
-                // hidden menu's timeout (KDE Linux's auto-hide-bootloader
-                // sets it to 0), a one-shot entry, and whether systemd-boot
-                // has a system token for its random seed
-                // (docs/design/kde-linux.md, "dump").  None is restored.
-                .set_some(
-                    "loader_config_timeout",
-                    var_utf16(sys, "LoaderConfigTimeout", LOADER),
-                )
-                .set_some(
-                    "loader_entry_oneshot",
-                    var_utf16(sys, "LoaderEntryOneShot", LOADER),
-                )
-                .set_some(
-                    "loader_system_token",
-                    sys.exists(&format!("{EFIVARS}/LoaderSystemToken-{LOADER}"))
-                        .then_some(true),
-                ),
-        )
-        .set("shim_variables", shim_vars)
+        .set("loader_interface", loader_interface(sys))
+        .set("shim_variables", names_of(sys, SHIM))
         .build()
+}
+
+/// A 16-bit number among UEFI's own variables.
+fn var_u16(sys: &Sys, name: &str) -> Option<u16> {
+    let data = var(sys, name, GLOBAL)?;
+    (data.len() >= 2).then(|| le16(&data, 0))
+}
+
+/// A boot entry's number as its variable's name has it (`Boot001A`).
+fn four_digits(number: u16) -> String {
+    format!("{number:04X}")
+}
+
+/// The names of VENDOR's variables, sorted.
+fn names_of(sys: &Sys, vendor: &str) -> Vec<String> {
+    let suffix = format!("-{vendor}");
+    sys.list(EFIVARS)
+        .iter()
+        .filter_map(|file| file.strip_suffix(&suffix))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The numbers of the Boot#### variables, sorted.
+fn entry_numbers(sys: &Sys) -> Vec<u16> {
+    // autorewritten
+    let mut numbers: Vec<u16> = names_of(sys, GLOBAL)
+        .iter()
+        .filter_map(|name| name.strip_prefix("Boot"))
+        // from_str_radix alone would take "+123" too.
+        .filter(|digits| digits.len() == 4 && digits.bytes().all(|c| c.is_ascii_hexdigit()))
+        .filter_map(|digits| u16::from_str_radix(digits, 16).ok())
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+/// Boot entry NUMBER, whose variable holds RAW.
+fn entry_json(
+    number: u16,
+    raw: &[u8],
+    order: &[u16],
+    partuuid_to_dev: &dyn Fn(&str) -> Option<String>,
+) -> Value {
+    // autorewritten
+    let entry = Obj::new()
+        .set("number", four_digits(number))
+        // The whole load option as the firmware stores it (attributes,
+        // description, device path, optional data), so an entry whose
+        // path isn't a plain HD/File pair can be written back as it was.
+        .set("load_option_hex", hex(raw));
+    let Some(option) = parse_load_option(raw) else {
+        return entry.set("error", "unparsable load option").build();
+    };
+    let is_app = option.attributes & 0x1f00 == 0x100;
+    let partition = option
+        .hard_drive()
+        .and_then(|node| partition_json(node, partuuid_to_dev));
+    entry
+        .set("description", option.description.as_str())
+        .set("active", option.attributes & 1 != 0)
+        .set("hidden", option.attributes & 8 != 0)
+        .set("category", if is_app { "app" } else { "boot" })
+        .set("in_boot_order", order.iter().position(|&n| n == number))
+        .set("device_path", option.text())
+        .set_some("partition", partition)
+        .set("file", option.file())
+        .set("optional_data_bytes", option.optional_data)
+        .build()
+}
+
+/// The partition a `HardDrive` node names, and its device here.
+fn partition_json(node: &Node, partuuid_to_dev: &dyn Fn(&str) -> Option<String>) -> Option<Obj> {
+    // autorewritten
+    let Node::HardDrive {
+        partition,
+        start,
+        size,
+        signature,
+        format,
+    } = node
+    else {
+        return None;
+    };
+    // MBR: the kernel's PARTUUID of a primary partition, SIGNATURE-NN.  A
+    // logical one (5 on) isn't looked up: the firmware's and the kernel's
+    // numbers of those needn't agree.  Nor is a zero signature, which names
+    // no one disk.
+    let mbr_known = signature.len() == 8 && signature != "00000000" && (1..=4).contains(partition);
+    let device = match format {
+        2 => partuuid_to_dev(signature),
+        1 if mbr_known => partuuid_to_dev(&format!("{signature}-{partition:02x}")),
+        _ => None,
+    };
+    Some(
+        Obj::new()
+            .set("number", *partition)
+            .set("table", if *format == 2 { "gpt" } else { "dos" })
+            .set("uuid", signature.as_str())
+            .set("start_lba", *start)
+            .set("sectors", *size)
+            .set("device", device),
+    )
+}
+
+/// What the boot loader left by systemd's Boot Loader Interface.
+fn loader_interface(sys: &Sys) -> Obj {
+    // autorewritten
+    let text = |name| var_utf16(sys, name, LOADER);
+    Obj::new()
+        .set("loader_info", text("LoaderInfo"))
+        .set(
+            "loader_device_partuuid",
+            text("LoaderDevicePartUUID").map(|id| id.to_lowercase()),
+        )
+        .set("loader_image_identifier", text("LoaderImageIdentifier"))
+        .set("loader_entry_selected", text("LoaderEntrySelected"))
+        .set("loader_entry_default", text("LoaderEntryDefault"))
+        .set("stub_info", text("StubInfo"))
+        // Only when set, so a dump without them is as before: the hidden
+        // menu's timeout (KDE Linux's auto-hide-bootloader sets it to 0), a
+        // one-shot entry, and whether systemd-boot has a system token for
+        // its random seed (docs/design/kde-linux.md, "dump").  None is
+        // restored.
+        .set_some("loader_config_timeout", text("LoaderConfigTimeout"))
+        .set_some("loader_entry_oneshot", text("LoaderEntryOneShot"))
+        .set_some(
+            "loader_system_token",
+            sys.exists(&format!("{EFIVARS}/LoaderSystemToken-{LOADER}"))
+                .then_some(true),
+        )
+}
+
+/// EFI_BOOT (`boot_json`) as a dump in a source the stick opened keeps it:
+/// what the stick's own boot set is dropped (BootCurrent; the loader
+/// interface's volatile variables, LoaderInfo, LoaderDevicePartUUID,
+/// LoaderImageIdentifier, LoaderEntrySelected, StubInfo; shim's runtime
+/// copies, Mok*RT and the like), so nothing reads them as the system's.
+/// NVRAM's persistent variables stay: the boot entries and order, and
+/// what bootctl stored (LoaderEntryDefault, LoaderConfigTimeout,
+/// LoaderEntryOneShot, LoaderSystemToken).  On the running system, or with
+/// no boot entries read: EFI_BOOT as it is.
+pub(crate) fn offline_boot(sys: &Sys, mut efi_boot: Value) -> Value {
+    // autorewritten
+    if !sys.offline_source() {
+        return efi_boot;
+    }
+    let of_the_sticks_boot: [&[&str]; 6] = [
+        &["boot_current"],
+        &["loader_interface", "loader_info"],
+        &["loader_interface", "loader_device_partuuid"],
+        &["loader_interface", "loader_image_identifier"],
+        &["loader_interface", "loader_entry_selected"],
+        &["loader_interface", "stub_info"],
+    ];
+    for path in of_the_sticks_boot {
+        if let Some(value) = efi_boot.at_mut(path) {
+            *value = Value::Null;
+        }
+    }
+    if let Some(Value::Arr(names)) = efi_boot.get_mut("shim_variables") {
+        names.retain(|name| name.as_str().is_some_and(|s| !s.ends_with("RT")));
+    }
+    efi_boot
 }
 
 #[cfg(test)]

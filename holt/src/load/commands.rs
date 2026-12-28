@@ -17194,8 +17194,9 @@ impl Builder<'_> {
     /// stale EFI/debian (docs/design/lilidog.md).  But for a source whose ID
     /// says which of Lilidog's editions it is, the other editions'
     /// directories are other systems', and so is EFI/debian: its GRUB's own
-    /// is NAME's first word (expected of its installer).  For `VitruvianOS`
-    /// any but its own counts as one (`vitruvian_efi_dir`, `whose_dir`).
+    /// is NAME's first word (so on installs of every edition).  For
+    /// `VitruvianOS` any but its own counts as one (`vitruvian_efi_dir`,
+    /// `whose_dir`).
     fn others_vendor_dir(&self, dir: &str) -> bool {
         if let Some(own) = self.vitruvian_efi_dir() {
             return !own.eq_ignore_ascii_case(dir);

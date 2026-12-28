@@ -314,9 +314,10 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("vanilla", "3", "Vanilla OS 3"),
     // Lilidog (Debian 13 trixie underneath, ID_LIKE=debian, VERSION_ID="13",
     // by Debian's own installer) boots as Debian 13 does: initramfs-tools,
-    // GRUB 2.12, through shim where the installer put it in, update-grub;
-    // but GRUB is in a directory of its own name, EFI/lilidog
-    // (docs/design/lilidog.md).  Each edition by its ID, spelled as shipped;
+    // GRUB 2.12, update-grub; but GRUB is in a directory of its own name,
+    // EFI/lilidog, and starts without shim, as the image's installs have no
+    // grub-efi-amd64-signed (seen on installs of every edition,
+    // docs/design/lilidog.md).  Each edition by its ID, spelled as shipped;
     // is_lilidog takes the other case.  waydog is both Waydogs, Noctalia's
     // too.  Not a 14 until one is checked; the Debian 12 edition says
     // ID=debian, and the Debian rows take it.
@@ -1750,8 +1751,8 @@ IMAGE_VERSION="45.20261222.1"
         }
     }
 
-    /// Lilidog's /usr/lib/os-release, as the 26.12.08 image's squashfs has it
-    /// (docs/design/lilidog.md).
+    /// Lilidog's /usr/lib/os-release, as the 26.12.08 image's squashfs and an
+    /// install of it have it (docs/design/lilidog.md).
     pub(crate) const LILIDOG: &str = "ANSI_COLOR=\"0;34\"\nPRETTY_NAME=\"Lilidog GNU/Linux (trixie)\"\nNAME=\"Lilidog GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=\"trixie\"\nID=\"Lilidog\"\nID_LIKE=\"debian\"\nHOME_URL=\"https://sourceforge.net/projects/lilidog/\"\nSUPPORT_URL=\"https://sourceforge.net/p/lilidog/discussion/\"\nBUG_REPORT_URL=\"https://sourceforge.net/p/lilidog/discussion/\"\n";
 
     /// The other editions', from their own 26.12.08 images: the same text but

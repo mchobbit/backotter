@@ -48,17 +48,19 @@ pub struct Udev {
 }
 
 impl Udev {
+    /// The property K; the first, should the record have it twice.
     pub fn get(&self, k: &str) -> Option<&str> {
         self.props
             .iter()
             .find(|(key, _)| key == k)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, value)| value.as_str())
     }
 }
 
-/// /run/udev/data/bMAJ:MIN: "E:KEY=VALUE" properties and "S:link" symlinks
-/// (relative to /dev).
+/// /run/udev/data/bMAJ:MIN: "E:KEY=VALUE" properties, "S:link" symlinks
+/// (relative to /dev) and the links' priority, "L:N".
 pub(crate) fn parse_udev(text: &str) -> Udev {
+    // autorewritten
     let mut u = Udev::default();
     for line in text.lines() {
         if let Some(e) = line.strip_prefix("E:") {

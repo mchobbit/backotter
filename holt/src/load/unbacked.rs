@@ -988,6 +988,9 @@ const ON_LVM: Is =
 const ON_MD: Is = sure(", on the md array that the dump found");
 const ON_SOME_MD: Is =
     unsure(", on md (or one that a restore has made there since: it doesn't show which)");
+/// Of the GELI provider that it is in, whose metadata has no ID.
+const IN_GELI: Is =
+    unsure(", in GELI (or one that a restore has made there since: it doesn't show which)");
 /// It is a FAT beside an own tree, where a restore puts nothing.
 const WITH_FILES: Is = sure(", with files on it");
 /// It is a partition's content that no probe knows.
@@ -1262,27 +1265,32 @@ fn look_everywhere<'a, T>(
 /// content of a disk or partition in the dump: an md member's superblock, a
 /// LUKS header) as the dump found it: the same type and UUID, and made at
 /// the same time where both say when (an md member's `creation_time`, a
-/// LUKS header's `format_id`).  REMADE: load makes that container again
-/// under the source's UUID, so an earlier restore's carries it too; then
-/// the time is needed (not said: can't be told, false).
-pub(super) fn same_container(c: &Value, here: &Value, remade: bool) -> bool {
+/// LUKS header's `format_id`).
+pub(super) fn same_container(c: &Value, here: &Value) -> bool {
+    which_container(c, here).is_some()
+}
+
+/// The same, and whether that is sure: load makes a container again under the
+/// source's UUID, so an earlier restore's carries it too, and only the time
+/// tells them apart.
+fn which_container(c: &Value, here: &Value) -> Option<Is> {
     let (Some(ty), Some(uuid)) = (s(c, "type"), s(c, "uuid")) else {
-        return false;
+        return None;
     };
     if s(here, "type").as_deref() != Some(ty.as_str())
         || !s(here, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
     {
-        return false;
+        return None;
     }
     let when = match ty.as_str() {
         "linux_raid_member" => "creation_time",
         "crypto_LUKS" => "format_id",
-        _ => return !remade,
+        _ => return Some(UNSURE),
     };
     let at = |v: &Value| v.get(when).filter(|x| !x.is_null()).cloned();
     match (at(c), at(here)) {
-        (Some(a), Some(b)) => a == b,
-        _ => !remade,
+        (Some(a), Some(b)) => (a == b).then_some(FOUND),
+        _ => Some(UNSURE),
     }
 }
 
@@ -1304,7 +1312,7 @@ pub(super) fn array_runs(layout: &Layout, src: &str) -> bool {
 /// The disks and partitions whose content right now tells whether DEV's
 /// container (an md array, a LUKS container's crypt device, or DEV itself
 /// when it is a disk or partition) is the one the dump found, each by
-/// `same_container`: an md array's members (an earlier restore's
+/// `which_container`: an md array's members (an earlier restore's
 /// `mdadm --create` gives them another creation time); a LUKS container's
 /// device (luksFormat gives it another `format_id`), or the array it is
 /// on.  None for a LUKS header the dump kept (luksHeaderRestore puts the
@@ -1417,7 +1425,7 @@ fn or_leave_out(
     let others: Vec<_> = others.copied().collect();
     if disks.is_empty()
         || !on_theirs
-        || held_now(None, layout, sys, &others, &on, false).is_some()
+        || held_now(None, layout, sys, &others, &on).is_some()
         || disks.iter().any(|d| out.contains(d))
         || !layout.leave_out_disks(&disks).problems.is_empty()
     {
@@ -1447,10 +1455,10 @@ pub(crate) fn refusable(layout: &Layout, dev: &str) -> bool {
 }
 
 /// Where `held_now` found a container: the target's device that holds it
-/// (its node in /dev, or the name only the scan has, `scanned`), or why its
-/// place there can't be read.
+/// (its node in /dev, or the name only the scan has, `scanned`), and whether that
+/// is the one the dump found; or why its place there can't be read.
 enum Place {
-    At(String),
+    At(String, Is),
     Unread(String),
 }
 
@@ -1460,22 +1468,20 @@ fn at_name(at: &str) -> &str {
 }
 
 /// Where one of LEAVES (source disks or partitions) holds its container
-/// right now as the dump found it (`same_container`, REMADE), on a target
+/// right now as the dump found it (`which_container`), on a target
 /// this run wipes (WIPED, `wiped`: the leaf's own disk's, or another source
 /// disk's, `look_everywhere`): the leaf, the target disk, `Place::At` the
 /// device, the container's type and UUID.  Where none does, the first leaf
 /// whose place on its own disk's target can't be read, with nothing of the
 /// container's type and UUID recognised there (`look_for`): `Place::Unread`,
 /// why.  FAM: the system load runs on (None: Linux); off Linux also by what
-/// the scan read (`scanned`), which doesn't say when a container was made,
-/// so not where REMADE needs that.
+/// the scan read (`scanned`), which doesn't say when a container was made.
 fn held_now<'a>(
     fam: Option<Family>,
     layout: &Layout,
     sys: &Sys,
     wiped: &[(&'a Disk, &'a TargetDisk)],
     leaves: &[String],
-    remade: bool,
 ) -> Option<(String, &'a TargetDisk, Place, String, String)> {
     let mut unread = None;
     let found = leaves.iter().find_map(|leaf| {
@@ -1488,27 +1494,29 @@ fn held_now<'a>(
                 .uuid
                 .as_deref()
                 .is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
-            (x.kind == ty && same).then(|| same_container(c, &x.to_json(), remade))
+            (x.kind == ty && same).then(|| which_container(c, &x.to_json()))
         });
-        let at = held.iter().find(|(.., same)| *same);
-        let at = at.map(|(t, n, _)| (*t, format!("/dev/{n}")));
+        let at = held
+            .iter()
+            .filter_map(|(t, n, is)| Some((*t, format!("/dev/{n}"), (*is)?)));
+        let at = at.min_by_key(|(.., is)| !is.sure);
         let at = at.or_else(|| {
-            if fam.is_none() || remade || !held.is_empty() {
+            if fam.is_none() || !held.is_empty() {
                 return None;
             }
             // (Its own disk's target first, as `look_everywhere`.)
             let own = wiped.iter().filter(|(o, _)| o.name == d.name);
             let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
             let mut all = own.chain(others);
-            all.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?)))
+            all.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?, UNSURE)))
         });
-        let Some((t, at)) = at else {
+        let Some((t, at, is)) = at else {
             if let Some((t, why)) = why {
                 unread.get_or_insert((leaf.clone(), t, Place::Unread(why), ty, uuid));
             }
             return None;
         };
-        Some((leaf.clone(), t, Place::At(at), ty, uuid))
+        Some((leaf.clone(), t, Place::At(at, is), ty, uuid))
     });
     found.or(unread)
 }
@@ -1849,7 +1857,9 @@ fn held_of<'a>(
 /// Where a target of WIPED has one of ON, the devices of an imported pool, right
 /// now, as `held_of` has it: the pool's label, or what that is in or on.  FAM: the
 /// system load runs on (None: Linux); off Linux the scan's word counts too, which
-/// has no more than the pool's GUID (`scanned`).
+/// has no more than the pool's GUID (`scanned`).  Of a device that the dump doesn't
+/// say enough of to look for, it isn't known (`unread`), where its disk's target
+/// isn't blank or known to be another disk.
 pub(super) fn pool_now<'a>(
     fam: Option<Family>,
     layout: &Layout,
@@ -1858,12 +1868,26 @@ pub(super) fn pool_now<'a>(
     on: &[String],
 ) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
     let mut all = Vec::new();
-    for on in on.iter().flat_map(|d| under(layout, d)) {
-        let (Some(d), Some(shows)) = (disk_of(layout, &on), layout.content(&on)) else {
-            continue;
-        };
-        let (Some(ty), Some(uuid)) = (s(shows, "type"), s(shows, "uuid")) else {
-            continue;
+    for on in on.iter().flat_map(|d| places(layout, d)) {
+        let d = disk_of(layout, &on);
+        let shows = layout.content(&on).filter(|_| d.is_some());
+        let shows = shows.and_then(|x| Some((x, s(x, "type")?, s(x, "uuid"))));
+        let (d, (shows, ty, uuid)) = match (d, shows) {
+            (Some(d), Some((shows, ty, Some(uuid)))) => (d, (shows, ty, uuid)),
+            (Some(d), Some((shows, ty, None))) if ty == "geli" => {
+                all.extend(in_geli(fam, sys, wiped, (d, &on), shows));
+                continue;
+            }
+            // (Not known what to look for, or where: asked about, not passed over.)
+            _ => {
+                let t = wiped.iter().find(|(o, t)| {
+                    let its = d.map_or(!super::target::other_disk(o, &t.b), |d| is_its(d, o, t));
+                    its && !super::left_out::blank(sys, t)
+                });
+                let why = format!("the dump doesn't say how to find what is on {on}");
+                all.extend(t.map(|(_, t)| (*t, Err(why))));
+                continue;
+            }
         };
         let kept = crate::luksheader::kept(&layout.v, &on).is_some();
         let twin = |o: &Disk| had(layout, o, shows);
@@ -1873,7 +1897,16 @@ pub(super) fn pool_now<'a>(
                     .uuid
                     .as_ref()
                     .is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
-            same.then(|| as_dumped(&ty, Lack::Unmounted, kept, shows, &here.to_json(), f))
+            same.then(|| {
+                let is = as_dumped(&ty, Lack::Unmounted, kept, shows, &here.to_json(), f);
+                // (A pool that came into it since an earlier restore is asked about
+                // too, as one straight on a partition is.)
+                is.or(match ty.as_str() {
+                    "crypto_LUKS" => Some(IN_LUKS),
+                    "linux_raid_member" => Some(ON_SOME_MD),
+                    _ => None,
+                })
+            })
         });
         let found = held.len();
         let held = held.into_iter();
@@ -1891,6 +1924,67 @@ pub(super) fn pool_now<'a>(
         }
     }
     all.into_iter().min_by_key(|(_, x)| rank(x))
+}
+
+/// The disks and partitions that tell whether a target has DEV, a device of a
+/// pool (`under`): that of a GELI provider, and the slice that ZFS is on where
+/// illumos names the disk.  DEV itself, if the dump has none.
+pub(crate) fn places(layout: &Layout, dev: &str) -> Vec<String> {
+    let all = layout.disks.iter();
+    let mut all = all.flat_map(|d| std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)));
+    let provider = |n: &String| {
+        let geli = layout
+            .device(n)
+            .and_then(|d| d.str_at(&["geli", "provider"]));
+        geli == Some(dev)
+    };
+    let geli = all.find(|n| provider(n)).cloned();
+    let on = under(layout, geli.as_deref().unwrap_or(dev));
+    if on.is_empty() {
+        return vec![dev.to_string()];
+    }
+    let slices = |n: String| {
+        let disk = layout.disk(&n).filter(|_| layout.content(&n).is_none());
+        let parts = disk.into_iter().flat_map(|d| &d.parts);
+        let zfs = parts.filter(|p| p.content.get_str("type") == Some("zfs_member"));
+        let zfs: Vec<String> = zfs.map(|p| p.name.clone()).collect();
+        if zfs.is_empty() { vec![n] } else { zfs }
+    };
+    on.into_iter().flat_map(slices).collect()
+}
+
+/// Whether T, the target of source disk O, is D, or may be: D's own target, but
+/// one that is known to be another disk, or any that is D by its identity.
+fn is_its(d: &Disk, o: &Disk, t: &TargetDisk) -> bool {
+    o.name == d.name && !super::target::other_disk(d, &t.b) || super::target::same_identity(d, &t.b)
+}
+
+/// Where a target of WIPED has the GELI provider on ON, disk D or a partition of it,
+/// whose metadata SHOWS has: by its size and cipher on what may be that disk, as it
+/// has no ID.
+fn in_geli<'a>(
+    fam: Option<Family>,
+    sys: &Sys,
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+    (d, on): (&Disk, &str),
+    shows: &Value,
+) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
+    let mut its = wiped.iter().filter(|(o, t)| is_its(d, o, t));
+    its.find_map(|(_, t)| {
+        let (held, unread) = look_for(fam, sys, (d, on), t, |here, _| {
+            let here = here.to_json();
+            let same = |k: &&str| here.get(k) == shows.get(k);
+            let all = ["type", "provsize", "sectorsize", "ealgo", "keylen"];
+            all.iter().all(same).then_some(())
+        });
+        // (Off Linux the scan's word counts too, as in `pool_now`.)
+        let seen = |x: &String| Some(x.split_once(": geli")?.0.to_string());
+        let scan = fam.and_then(|_| t.signatures.iter().find_map(seen));
+        let held = held.into_iter().next().map(|(n, ())| n);
+        let at = held.or(scan.filter(|n| n == on || unread.is_none()));
+        let at = at.map(|n| Ok((format!("/dev/{n}"), IN_GELI)));
+        Some((*t, at.or(unread.map(Err))?))
+    })
 }
 
 /// How sure X is, as `held_of` and `pool_now` have it: the surest first.
@@ -1923,13 +2017,12 @@ fn rank(x: &Result<(String, Is), String>) -> u8 {
 /// A filesystem on an md array or in a LUKS container (audit list A item
 /// 8, A27's md and LUKS exclusions) by the container under it
 /// (`marked_under`): refused where a target holds that container right now
-/// as the dump found it, made at the same time (`same_container`; an
-/// earlier restore's is made anew).  On an LV, or in a LUKS container whose
+/// as the dump found it, made at the same time (`which_container`; an
+/// earlier restore's is made anew), or where that isn't said (`undated`: a dump
+/// from before `format_id`, or one made without root).  On an LV, or in a LUKS container whose
 /// header the dump kept, by what is under it, which an earlier restore's has
 /// too (`unmarked`, `held_of`; the user, 2026-12-25): the text says so, and
-/// those on LVs are one problem (`as_one`).  Not for a LUKS header from a dump
-/// that doesn't say which luksFormat made it (`format_id`): the note alone.
-/// Beside an own tree those are refused too.
+/// those on LVs are one problem (`as_one`).
 ///
 /// And a container the dump found closed, which load makes nothing on
 /// (BUILT's `closed`: a LUKS container no crypt device was open on, crypto-1;
@@ -2167,17 +2260,18 @@ fn stacked_only_copy(
     let src = &x.dev;
     let leaves = marked_under(layout, src, 0);
     // (Linux alone, as `held_of`.)
-    let (leaf, t, place, cty, uuid) = held_now(None, layout, sys, wiped, &leaves, true)?;
+    let (leaf, t, place, cty, uuid) = held_now(None, layout, sys, wiped, &leaves)?;
     let label = s(c, "label")
         .map(|l| format!(" \"{l}\""))
         .unwrap_or_default();
     let what = container_words(&cty);
     let path = t.path();
     let text = match &place {
-        Place::At(at) => format!(
-            "{src}: its {ty}{label} is on {src}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now, as the dump found it, but {}; {}",
-            x.reason(true),
-            x.todo(src, &path, true)
+        Place::At(at, is) => format!(
+            "{src}: its {ty}{label} is on {src}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now{}, but {}; {}",
+            is.says,
+            x.reason(is.sure),
+            x.todo(src, &path, is.sure)
         ),
         Place::Unread(why) => format!(
             "{src}: {why}, so it isn't known whether the {what} {leaf} (UUID {uuid}) under its {ty}{label} is still on {path}; {}; copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore {}",
@@ -2187,7 +2281,10 @@ fn stacked_only_copy(
     };
     let p = x.problem(text, src, t, ty).with("container", cty.as_str());
     let p = match place {
-        Place::At(at) => p.with("container_at", at_name(&at)),
+        Place::At(at, is) => {
+            let p = p.with("container_at", at_name(&at));
+            if is.sure { p } else { p.with("undated", true) }
+        }
         Place::Unread(why) => p.with("unread", why),
     };
     Some(or_leave_out((layout, sys), &[src], wiped, p))
@@ -2310,14 +2407,15 @@ fn closed_problems(
             sure = !marked.is_empty();
             if sure { marked } else { under(layout, src) }
         };
-        let Some((leaf, t, place, cty, cuuid)) = held_now(fam, layout, sys, wiped, &leaves, false)
-        else {
+        let Some((leaf, t, place, cty, cuuid)) = held_now(fam, layout, sys, wiped, &leaves) else {
             continue;
         };
         let uuid = s(c, "uuid").unwrap_or_default();
         let path = t.path();
         if !parts.is_empty() {
-            let undated = !sure && matches!(place, Place::At(_));
+            // (A member without a time in the dump doesn't show it either.)
+            let sure = sure && !matches!(&place, Place::At(_, is) if !is.sure);
+            let undated = !sure && matches!(place, Place::At(..));
             let member = (container_words(&cty), leaf.as_str(), cuuid.as_str());
             let is = if sure { FOUND } else { UNSURE };
             let way = match parts.len() {
@@ -2390,7 +2488,7 @@ fn closed_problems(
             ),
         };
         let text = match &place {
-            Place::At(at) => format!(
+            Place::At(at, _) => format!(
                 "{src}: {what}, and {under} is on {at} right now, as the dump found it; the dump couldn't see inside it, so no backup of files has what is in it: this is its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); {way} give --accept-empty {src} to restore with it erased"
             ),
             Place::Unread(why) => format!(
@@ -2419,7 +2517,7 @@ fn at_place(
         .with("mount", "")
         .with("container", cty);
     match place {
-        Place::At(at) => p.with("container_at", at_name(&at)),
+        Place::At(at, _) => p.with("container_at", at_name(&at)),
         Place::Unread(why) => p.with("unread", why),
     }
 }
@@ -2458,7 +2556,7 @@ fn md_partitions_text(
     let member = format!("the {kind} {leaf} (UUID {uuid})");
     let may = "and the restore may erase it (load makes the array anew, without partitions)";
     match place {
-        Place::At(at) => {
+        Place::At(at, _) => {
             let is = if found.sure { "is" } else { "may be" };
             let todo = match own {
                 None => format!(
@@ -2767,11 +2865,11 @@ fn stacked_stale_problem(
     z: &StalePool,
 ) -> Option<Problem> {
     let leaves = erased_under(layout, &z.dev, 0);
-    let (leaf, t, place, ty, uuid) = held_now(fam, layout, sys, wiped, &leaves, false)?;
+    let (leaf, t, place, ty, uuid) = held_now(fam, layout, sys, wiped, &leaves)?;
     let what = container_words(&ty);
     let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
     let at = match place {
-        Place::At(at) => at,
+        Place::At(at, _) => at,
         Place::Unread(why) => {
             return Some(
                 Problem::new(

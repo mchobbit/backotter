@@ -99,7 +99,7 @@ pub(crate) mod vgname;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
-pub(crate) mod zfslost;
+pub mod zfslost;
 pub mod zfsmount;
 pub mod zimaos;
 

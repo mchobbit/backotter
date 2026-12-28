@@ -1148,7 +1148,18 @@ fn a27_an_unmounted_filesystem_on_md_or_luks_is_not_erased_in_place() {
     let (src0, v0) = container_source("only-copy-in-luks-bare", &bare, "");
     let vb = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
     let t = rescue_of(&src0, "rescue-in-luks-bare", &mbr_disk(&bare));
-    assert!(only_copy_of(&vb, &t, &[], "dm-9").is_empty());
+    let p = only_copy_of(&vb, &t, &[], "dm-9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
+    assert!(
+        p[0].text.contains(
+            "which is on /dev/vdc1 right now (or one that a restore has made there since"
+        ),
+        "{}",
+        p[0].text
+    );
+    assert!(p[0].text.contains("may be its only copy"), "{}", p[0].text);
+    assert!(only_copy_of(&vb, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
 
     // An LV over sdk1, whose PV isn't there (it is: not_in_backup/on_lvm.rs).
     let pv = crate::json::parse(

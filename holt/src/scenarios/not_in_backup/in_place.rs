@@ -535,7 +535,8 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
         let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
         assert_eq!(p.len(), 0, "{os}: {p:?}");
     }
-    // Elsewhere one that is open but not mounted has the note alone, as ever.
+    // Elsewhere one that is open but not mounted has its note, and where the dump
+    // doesn't say which luksFormat made it, the plan can't tell and asks.
     let t = machine("not-in-backup-luks", "", "");
     data_disk(&t, "sdk", (8, 160), &mbr_disk(&header(ID)));
     let dm = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
@@ -548,7 +549,8 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
     );
     let disks = [("sda", "vdc"), ("sdk", "vdd")];
     let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
-    assert_eq!(p.len(), 0, "{p:?}");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
 }
 
 /// A FAT that has no volume ID can't be told on a target.  Where its place

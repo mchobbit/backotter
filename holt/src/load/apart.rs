@@ -463,7 +463,7 @@ pub(crate) fn found(
         same_kind.any(|c| {
             let shows = c.to_json();
             if id(&p.content) && id(&shows) {
-                unbacked::same_container(&p.content, &shows, false)
+                unbacked::same_container(&p.content, &shows)
             } else {
                 here
             }

@@ -201,15 +201,11 @@ fn failed(what: &str, e: impl std::fmt::Display) -> Stop {
 /// (or the stop flag kept it from starting), so `status` shows the real
 /// cause; else `failed`'s.
 fn rfailed(what: &str, e: &rustic::Failed) -> Stop {
-    if e.interrupted() {
-        Stop::new(
-            Exit::Failed,
-            "interrupted",
-            format!("stopped by a signal: {what}: {e}"),
-        )
-    } else {
-        failed(what, e)
+    if !e.interrupted() {
+        return failed(what, e);
     }
+    let text = format!("stopped by a signal: {what}: {e}");
+    Stop::new(Exit::Failed, "interrupted", text)
 }
 
 /// Step 14's C, the snapshot tagged `bko-read-owed` around the action, and
@@ -230,7 +226,8 @@ pub struct Tracked {
     pub unsure: bool,
 }
 
-/// One tag change on ID, TRACK following C's ID through it.
+/// One tag change on ID (WHAT says it in an error): its new ID.  TRACK
+/// follows when ID is C's.
 fn tag_tracked(
     r: &Rustic,
     id: &str,
@@ -238,18 +235,17 @@ fn tag_tracked(
     what: &str,
     track: &mut Tracked,
 ) -> Result<String, Stop> {
+    // autorewritten
     let is_c = track.id.as_deref() == Some(id);
     match r.tag(id, change) {
-        Ok(s) => {
+        Ok(saved) => {
             if is_c {
-                track.id = Some(s.id.clone());
+                track.id = Some(saved.id.clone());
             }
-            Ok(s.id)
+            Ok(saved.id)
         }
         Err(e) => {
-            if is_c {
-                track.unsure = true;
-            }
+            track.unsure |= is_c;
             Err(rfailed(what, &e))
         }
     }
@@ -296,14 +292,10 @@ fn settled_at(
     track: &mut Tracked,
     at: &mut dyn FnMut(Point) -> Result<(), Stop>,
 ) -> Result<(), Stop> {
+    // autorewritten
+    let untag = TagChange::Remove(vec![READ_OWED.into()]);
     for id in ids {
-        tag_tracked(
-            r,
-            id,
-            &TagChange::Remove(vec![READ_OWED.into()]),
-            "removing bko-read-owed",
-            track,
-        )?;
+        tag_tracked(r, id, &untag, "removing bko-read-owed", track)?;
     }
     at(Point::Untagged)?;
     clear(dir).map_err(|e| failed("the state", e))

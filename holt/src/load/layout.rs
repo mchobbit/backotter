@@ -89,12 +89,6 @@ impl Disk {
         }
         s + ")"
     }
-
-    /// Whether it has a ZFS pool's label, on itself or on a partition.
-    fn has_pool_label(&self) -> bool {
-        let mut on = std::iter::once(&self.content).chain(self.parts.iter().map(|p| &p.content));
-        on.any(|c| c.get_str("type") == Some("zfs_member"))
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1489,12 +1483,16 @@ pub struct LeftOut {
     pub problems: Vec<String>,
     /// The disks left out, as the dump has them.
     pub disks: Vec<Disk>,
+    /// What keeps a disk from being left out though nothing on it is in use on a
+    /// kept disk too: a ZFS pool's device that the dump lacks, or an old part of
+    /// a pool, there or on a kept disk; within a sentence (`cant_leave_out`).
+    pub why: Vec<String>,
 }
 
 impl Layout {
     /// Whether DEV is on one of DISKS: a disk of them, a partition of one
     /// (its BSD disklabel's too), or what sits on one (md, device-mapper: its
-    /// slaves).
+    /// slaves, and those of the one that it is a partition of).
     pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
         let mut label = disks
             .iter()
@@ -1514,12 +1512,18 @@ impl Layout {
             && self
                 .slaves(dev)
                 .iter()
+                .chain(&super::unbacked::array_of_partition(self, dev))
                 .any(|s| self.on_disks(s, disks, depth + 1))
     }
 
     /// DISK and the disks that can only be left out with it: something is on
     /// both that `drop_disks` or `drop_pools` can't do half of.
     pub(crate) fn tied_disks(&self, disk: &str) -> Vec<String> {
+        self.tied(&[disk.to_string()])
+    }
+
+    /// `tied_disks` of several, which come first.
+    pub(crate) fn tied(&self, disks: &[String]) -> Vec<String> {
         use super::commands::{aux_label, pool_devices};
         let mut spans: Vec<Vec<String>> = Vec::new();
         for (list, devs) in [
@@ -1544,7 +1548,7 @@ impl Layout {
             on.filter_map(Value::as_str).map(str::to_string).collect()
         }));
         let on = |devs: &[String], disks: &[String]| devs.iter().any(|d| self.on_disks(d, disks, 0));
-        let mut out = vec![disk.to_string()];
+        let mut out = disks.to_vec();
         loop {
             let more = self.disks.iter().map(|d| &d.name).find(|n| {
                 let it = std::slice::from_ref(*n);
@@ -1656,14 +1660,6 @@ impl Layout {
         }
     }
 
-    /// Whether a ZFS pool's label on D keeps load from leaving it out
-    /// (`leave_out_disks`): not where the backup has an image of what is beside
-    /// it, as without that no option would restore such a backup.
-    pub(crate) fn label_keeps(&self, d: &Disk) -> bool {
-        let devs = super::unbacked::source_devices(self);
-        d.has_pool_label() && super::unbacked::holds_no_source(self, &devs, &d.name)
-    }
-
     /// Where the datasets of the ZFS pool NAME were mounted.
     pub(crate) fn pool_mounts(&self, name: &str) -> Vec<String> {
         let mounts = self.arr(&["storage", "mounts"]).iter();
@@ -1678,17 +1674,22 @@ impl Layout {
     /// imported or known by their labels alone, and adds their volumes (zdN)
     /// to OUT, for `drop_disks`.  Only where the backup is the system's own
     /// tree, and so has no pool's files: NOTES say that they aren't in it.  A
-    /// pool with a device elsewhere too is a problem, and stays.
+    /// pool with a device elsewhere too is a problem, and stays; so is an
+    /// imported one with a device that the dump lacks, as that may be a kept
+    /// disk's under another name, a kept pool's old part, which has the GUID
+    /// that load gives the new one, and one whose old part is on a kept disk.
+    /// WHY has the last three.
     fn drop_pools(
         &self,
         v: &mut Value,
         out: &mut Vec<String>,
         notes: &mut Vec<String>,
         problems: &mut Vec<String>,
+        why: &mut Vec<String>,
     ) {
         use super::commands::{LabelPool, label_pool, pool_devices, zvols_of};
-        let mut split = |name: &str, kept: &[String]| {
-            problems.push(format!("--leave-out-disk: the ZFS pool {name} is on kept and left-out disks (it is on {} too); bko-holt load can't do half of it", kept.join(", ")));
+        let split = |name: &str, kept: &[String]| {
+            format!("--leave-out-disk: the ZFS pool {name} is on kept and left-out disks (it is on {} too); bko-holt load can't do half of it", kept.join(", "))
         };
         let mut note = |name: &str, on: &[String], at: &[String]| {
             let at = if at.is_empty() {
@@ -1706,16 +1707,25 @@ impl Layout {
             .map(|p| (p, pool_devices(self, p)))
             .collect();
         let mut gone: Vec<Value> = Vec::new();
+        let mut halved: Vec<String> = Vec::new();
         // (Again for each pool found: one may be on a volume of another.)
         while let Some(i) = pools
             .iter()
             .position(|(_, (on, _))| on.iter().any(|d| is_out(d, out)))
         {
-            let (p, (on, mut kept)) = pools.remove(i);
+            let (p, (on, unknown)) = pools.remove(i);
             let name = s(p, "name").unwrap_or_default();
-            kept.extend(on.iter().filter(|d| !is_out(d, out)).cloned());
-            if !kept.is_empty() {
-                split(&name, &kept);
+            let mut kept = on.clone();
+            kept.retain(|d| !is_out(d, out));
+            if !kept.is_empty() || !unknown.is_empty() {
+                if kept.is_empty() {
+                    let what = format!("the ZFS pool {name} has a device that the dump doesn't have ({})", unknown.join(", "));
+                    problems.push(format!("--leave-out-disk: {what}, so whether all of it is on left-out disks isn't known; bko-holt load leaves out only a whole pool"));
+                    why.push(what);
+                } else {
+                    problems.push(split(&name, &[unknown, kept].concat()));
+                }
+                halved.push(name);
                 continue;
             }
             note(&name, &on, &self.pool_mounts(&name));
@@ -1741,7 +1751,21 @@ impl Layout {
                     on.map(str::to_string).partition(|d| is_out(d, out));
                 let name = s(l, "name").unwrap_or_default();
                 match label_pool(l, &stay) {
-                    LabelPool::Imported => return true,
+                    LabelPool::Imported => {
+                        // (One that the pool no longer had is a part of it too.)
+                        let leaf = |d: &String| super::unbacked::is_leaf(self, d);
+                        if there.iter().any(leaf) && !halved.contains(&name) {
+                            let of = |p: &&Value| s(p, "name").as_deref() == Some(&name);
+                            let on = stay.iter().find(of).map(|p| pool_devices(self, p));
+                            let (on, unknown) = on.unwrap_or((kept, Vec::new()));
+                            // (It may be the one that the dump lacks by its name.)
+                            let part = if unknown.is_empty() { "an old part" } else { "a part" };
+                            let what = format!("{} has {part} of the ZFS pool {name}, which is on {}", there.join(", "), [unknown, on].concat().join(", "));
+                            problems.push(format!("--leave-out-disk: {what} and isn't left out; bko-holt load leaves out only a whole pool"));
+                            why.push(what);
+                        }
+                        return true;
+                    }
                     // One record has the spares and caches of every pool.
                     LabelPool::Aux => {
                         let some = there.is_empty() || !kept.is_empty();
@@ -1761,8 +1785,18 @@ impl Layout {
                     return true;
                 }
                 if !kept.is_empty() {
-                    split(&name, &kept);
-                    return true;
+                    // (All that the pool itself is on goes, or it would stay.)
+                    let is = |p: &&Value| matches!(label_pool(l, std::slice::from_ref(*p)), LabelPool::Imported);
+                    let Some(p) = gone.iter().find(is) else {
+                        problems.push(split(&name, &kept));
+                        return true;
+                    };
+                    let kept = kept.join(", ");
+                    let part = format!("has an old part of the ZFS pool {name}, which is on {}", pool_devices(self, p).0.join(", "));
+                    problems.push(format!("--leave-out-disk: {kept} (not left out) {part}; bko-holt load leaves out only a whole pool"));
+                    why.push(format!("{kept} {part} (if that old part isn't wanted, clear the labels on {kept} first, with `zpool labelclear -f`)"));
+                    // (With its pool gone it would be said not to have been imported.)
+                    return false;
                 }
                 if !matches!(of, LabelPool::Imported) {
                     note(&name, &there, &[]);
@@ -1782,8 +1816,8 @@ impl Layout {
     /// disk that holds none of it (`holds_no_source`), a raw volume aside, or
     /// that a restore isn't to make all the same (`outside`); any other's, a disk
     /// whose table load can't make and the system doesn't need
-    /// (load/unmakeable.rs).  Not one that a ZFS pool's label keeps
-    /// (`label_keeps`); a pool on any other goes with it (`drop_pools`).
+    /// (load/unmakeable.rs).  A ZFS pool on them goes with them
+    /// (`drop_pools`), if none of it is elsewhere.
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
@@ -1803,7 +1837,7 @@ impl Layout {
                 continue;
             };
             let mut then = String::from("; its files aren't in the backup, and lines of the restored fstab that mount it stay");
-            let os = match (st, own) {
+            match (st, own) {
                 (Some(st), _) => {
                     let holds = super::steamos::roles_on(st, d);
                     if !holds.is_empty() {
@@ -1813,7 +1847,6 @@ impl Layout {
                         ));
                         continue;
                     }
-                    "SteamOS"
                 }
                 (None, Some((os, _))) => {
                     if !super::unbacked::holds_no_source(self, &tree_devs, n)
@@ -1835,13 +1868,9 @@ impl Layout {
                         continue;
                     }
                     then = super::unbacked::images_stay(self, n) + &then;
-                    os
                 }
                 (None, None) => match super::unmakeable::leave_out(self, n) {
-                    Some(Ok(said)) => {
-                        then = said;
-                        "this system"
-                    }
+                    Some(Ok(said)) => then = said,
                     Some(Err(need)) => {
                         problems.push(format!("--leave-out-disk {n}: {need}"));
                         continue;
@@ -1851,13 +1880,6 @@ impl Layout {
                         continue;
                     }
                 },
-            };
-            // DECISION(own-tree-pool-disk-stays): a disk with a ZFS pool's label can't be left out;
-            // a pool under an older GPT, or in LUKS, goes with its disks. Alternative: leave it out
-            // where the whole pool goes. Default, not asked.
-            if self.label_keeps(d) {
-                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
-                continue;
             }
             notes.push(format!(
                 "--leave-out-disk: source disk {} gets no target and isn't made{then}",
@@ -1866,10 +1888,25 @@ impl Layout {
             left.push(d.clone());
         }
         let mut out: Vec<String> = left.iter().map(|d| d.name.clone()).collect();
+        let before = problems.len();
+        let mut why = Vec::new();
+        // DECISION(leave-out-pool-disk): a disk with a ZFS pool's label may be left out, if the whole pool is on left-out disks.
+        // Alternative: leave out no such disk (the rule from 2026-12-03 on).  User, 2026-12-28.
         if st.is_some() || own.is_some() {
-            self.drop_pools(&mut v, &mut out, &mut notes, &mut problems);
+            self.drop_pools(&mut v, &mut out, &mut notes, &mut problems, &mut why);
         }
         self.drop_disks(&mut v, &out, "--leave-out-disk", &mut problems);
+        if before == 0 && !problems.is_empty() {
+            // (Of all that go together none ties another: this ends.)
+            let all = self.tied(names);
+            let more: Vec<&str> = all[names.len()..].iter().map(String::as_str).collect();
+            if !more.is_empty() && self.leave_out_disks(&all).problems.is_empty() {
+                let more = more.join(" --leave-out-disk ");
+                for p in &mut problems {
+                    *p += &format!("; give --leave-out-disk {more} too");
+                }
+            }
+        }
         let layout = match Self::from_json(v) {
             Ok(l) => l,
             Err(e) => {
@@ -1882,6 +1919,7 @@ impl Layout {
             notes,
             problems,
             disks: left,
+            why,
         }
     }
 

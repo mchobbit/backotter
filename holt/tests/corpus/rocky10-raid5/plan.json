@@ -58,6 +58,7 @@
         "sector": 512,
         "table": "dos",
         "mounts": ["/", "/boot"],
+        "system": true,
         "largest": {
           "partition": "vda2",
           "size_bytes": 16105078784,
@@ -99,6 +100,7 @@
         "sector": 512,
         "table": "dos",
         "mounts": ["/", "/boot"],
+        "system": true,
         "largest": {
           "partition": "vdb2",
           "size_bytes": 16105078784,
@@ -140,6 +142,7 @@
         "sector": 512,
         "table": "dos",
         "mounts": ["/", "/boot"],
+        "system": true,
         "largest": {
           "partition": "vdc2",
           "size_bytes": 16105078784,

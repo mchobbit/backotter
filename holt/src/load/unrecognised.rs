@@ -628,9 +628,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
             );
             (text, accept)
         })
-        // (No option answers these: bko-rescue and the stick don't offer
-        // --leave-out-disk for a table load can't make.)
-        .chain(super::unmakeable::dump_warnings(v).into_iter().map(|t| (t, None)))
+        .chain(super::unmakeable::dump_warnings(v))
         .chain(md_warnings(v).into_iter().map(|t| (t, None)))
         .collect()
 }

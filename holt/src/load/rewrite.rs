@@ -20,6 +20,9 @@
 //! old type (its UUID next to its name, its tools' configuration) is listed
 //! as warnings.
 //!
+//! A folder that either looks into and can't read is an error: the rest is
+//! still done, and the exit is 1.  One that isn't there is empty.
+//!
 //! Both work the change out again from LAYOUT and the --reformats
 //! (`reformat::work_out`), exactly as load did.
 
@@ -540,10 +543,10 @@ pub fn grub_stub(text: &str, uuid: &str, map: impl Fn(&str, bool) -> Option<Stri
 }
 
 /// The ESPs' GRUB stubs: each EFI/*/grub.cfg on a boot directory.
-fn grub_stubs(run: &Run<'_>, layout: &Value) -> Vec<PathBuf> {
+fn grub_stubs(run: &mut Run<'_>, layout: &Value) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = boot_dirs(layout)
         .iter()
-        .flat_map(|d| read_dir(&run.at(&format!("{d}/EFI"))))
+        .flat_map(|d| run.read_dir(&run.at(&format!("{d}/EFI"))))
         .filter(|p| is_dir(p))
         .map(|p| p.join("grub.cfg"))
         .filter(|p| is_file(p))
@@ -600,14 +603,35 @@ pub(crate) fn bsdtar_list_script() -> String {
 
 // ---- running it ------------------------------------------------------------
 
-fn read_dir(p: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(p)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+/// The paths in the folder P, sorted, of what `std::fs::read_dir` GOT, and
+/// what to say where it couldn't read the folder or one of its entries.  A
+/// folder that isn't there has none, and nothing is said.
+fn listed(
+    p: &Path,
+    got: std::io::Result<impl Iterator<Item = std::io::Result<PathBuf>>>,
+) -> (Vec<PathBuf>, Option<String>) {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let (mut v, mut unread) = (Vec::new(), None);
+    match got {
+        Ok(entries) => {
+            for e in entries {
+                match e {
+                    Ok(x) => v.push(x),
+                    Err(e) => unread = Some(e),
+                }
+            }
+        }
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+        Err(e) => unread = Some(e),
+    }
     v.sort();
-    v
+    let say = |e| {
+        format!(
+            "{}: can't read all of this folder, so files in it may not be ready for the new filesystem: {e}",
+            p.display()
+        )
+    };
+    (v, unread.map(say))
 }
 
 fn is_file(p: &Path) -> bool {
@@ -1206,6 +1230,22 @@ impl Run<'_> {
         PathBuf::from(format!("{}{p}", self.t))
     }
 
+    /// The paths in the folder P, sorted (`listed`).
+    fn read_dir(&mut self, p: &Path) -> Vec<PathBuf> {
+        let got = std::fs::read_dir(p).map(|d| d.map(|e| e.map(|e| e.path())));
+        let (v, unread) = listed(p, got);
+        // DECISION(unread-folder): a folder or an entry that can't be read is
+        // an error: the rest goes on, and the exit is 1.  Alternative: a
+        // warning only.  User, 2026-12-28.
+        if let Some(e) = unread {
+            // (Several edits and checks read the same folder.)
+            if !self.errors.contains(&e) {
+                self.errors.push(e);
+            }
+        }
+        v
+    }
+
     /// The text of the file at PATH in the target, its symlinks followed
     /// inside it (`resolve_in_target`); None if it isn't there or a link
     /// leads out.  Read for the checks only, so each byte that isn't UTF-8
@@ -1321,7 +1361,8 @@ impl Run<'_> {
             self.edit(&g, |t| Ok(default_grub(t, c)));
             self.edit(&lim, |t| Ok(default_limine(t, c)));
             // mkinitcpio's and kernel-install's command line drop-ins.
-            for p in read_dir(&self.at("/etc/cmdline.d"))
+            for p in self
+                .read_dir(&self.at("/etc/cmdline.d"))
                 .into_iter()
                 .filter(|p| p.extension().is_some_and(|x| x == "conf"))
             {
@@ -1338,7 +1379,8 @@ impl Run<'_> {
                 });
             }
             for d in boot_dirs(layout) {
-                for e in read_dir(&self.at(&format!("{d}/loader/entries")))
+                for e in self
+                    .read_dir(&self.at(&format!("{d}/loader/entries")))
                     .into_iter()
                     .filter(|p| p.extension().is_some_and(|x| x == "conf"))
                 {
@@ -1349,7 +1391,7 @@ impl Run<'_> {
                     self.at(&format!("{d}/grub/grubenv")),
                 ];
                 envs.extend(
-                    read_dir(&self.at(&format!("{d}/EFI")))
+                    self.read_dir(&self.at(&format!("{d}/EFI")))
                         .into_iter()
                         .map(|p| p.join("grubenv")),
                 );
@@ -1369,7 +1411,7 @@ impl Run<'_> {
                 // refind.conf's manual stanzas on the ESP.
                 let mut refind_files = vec![self.at(&format!("{d}/refind_linux.conf"))];
                 refind_files.extend(
-                    read_dir(&self.at(&format!("{d}/EFI")))
+                    self.read_dir(&self.at(&format!("{d}/EFI")))
                         .into_iter()
                         .map(|p| p.join("refind.conf")),
                 );
@@ -1419,7 +1461,8 @@ impl Run<'_> {
                 });
             }
         }
-        for u in read_dir(&self.at("/etc/systemd/system"))
+        for u in self
+            .read_dir(&self.at("/etc/systemd/system"))
             .into_iter()
             .filter(|p| is_file(p) && p.extension().is_some_and(|x| x == "mount"))
         {
@@ -1437,7 +1480,7 @@ impl Run<'_> {
         if c.from == "btrfs" && !btrfs_left {
             let mut confs = vec![self.at("/etc/mkinitcpio.conf")];
             confs.extend(
-                read_dir(&self.at("/etc/mkinitcpio.conf.d"))
+                self.read_dir(&self.at("/etc/mkinitcpio.conf.d"))
                     .into_iter()
                     .filter(|p| p.extension().is_some_and(|x| x == "conf")),
             );
@@ -1449,12 +1492,12 @@ impl Run<'_> {
 
     /// The BLS entries (`loader/entries/*.conf` of a boot directory) on
     /// change C's filesystem (`reformat::holds`): not the ESP's.
-    fn bls_entries_on(&self, c: &Change, layout: &Value) -> Vec<PathBuf> {
+    fn bls_entries_on(&mut self, c: &Change, layout: &Value) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = boot_dirs(layout)
             .iter()
             .map(|d| format!("{d}/loader/entries"))
             .filter(|d| reformat::holds(layout, c, d))
-            .flat_map(|d| read_dir(&self.at(&d)))
+            .flat_map(|d| self.read_dir(&self.at(&d)))
             .filter(|p| p.extension().is_some_and(|x| x == "conf") && is_file(p))
             .collect();
         v.sort();
@@ -1619,7 +1662,7 @@ impl Run<'_> {
         let mut images: Vec<PathBuf> = Vec::new();
         for d in boot_dirs(layout) {
             let dir = self.at(&d);
-            for p in read_dir(&dir) {
+            for p in self.read_dir(&dir) {
                 let n = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1632,9 +1675,9 @@ impl Run<'_> {
                     images.push(p);
                 } else if is_dir(&p) {
                     // kernel-install's ENTRY-TOKEN/KVER/initrd.
-                    for k in read_dir(&p).into_iter().filter(|k| is_dir(k)) {
+                    for k in self.read_dir(&p).into_iter().filter(|k| is_dir(k)) {
                         // limine-mkinitcpio-hook's MACHINE-ID/KERNEL/initramfs.
-                        images.extend(read_dir(&k).into_iter().filter(|f| {
+                        images.extend(self.read_dir(&k).into_iter().filter(|f| {
                             is_file(f)
                                 && f.file_name().is_some_and(|n| {
                                     n.to_string_lossy().starts_with("initrd")
@@ -1893,7 +1936,7 @@ impl Run<'_> {
         }
         for d in boot_dirs(layout) {
             let dir = self.at(&d);
-            for p in read_dir(&dir) {
+            for p in self.read_dir(&dir) {
                 let n = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1905,12 +1948,13 @@ impl Run<'_> {
                 }
             }
             // ELILO's copies, EFI/DIR/initrd.gz (eliloconfig's).
-            for e in read_dir(&self.at(&format!("{d}/EFI")))
+            for e in self
+                .read_dir(&self.at(&format!("{d}/EFI")))
                 .into_iter()
                 .filter(|e| is_dir(e))
             {
                 images.extend(
-                    read_dir(&e)
+                    self.read_dir(&e)
                         .into_iter()
                         .filter(|f| is_file(f) && f.file_name().is_some_and(|n| n == "initrd.gz")),
                 );
@@ -2001,7 +2045,7 @@ impl Run<'_> {
             let mut stack = vec![self.at(&d)];
             while let Some(p) = stack.pop() {
                 if is_dir(&p) {
-                    stack.extend(read_dir(&p));
+                    stack.extend(self.read_dir(&p));
                     continue;
                 }
                 if !is_file(&p)
@@ -2084,17 +2128,18 @@ impl Run<'_> {
         }
         if c.from == "btrfs" {
             let mut tools = Vec::new();
-            if !read_dir(&self.at("/etc/snapper/configs")).is_empty() {
+            if !self.read_dir(&self.at("/etc/snapper/configs")).is_empty() {
                 tools.push("snapper's configs (/etc/snapper/configs)".to_string());
             }
             if is_file(&self.at("/etc/grub.d/41_snapshots-btrfs")) {
                 tools.push("grub-btrfs (/etc/grub.d/41_snapshots-btrfs)".into());
             }
-            for w in read_dir(&self.at("/etc/systemd/system"))
+            for w in self
+                .read_dir(&self.at("/etc/systemd/system"))
                 .into_iter()
                 .filter(|p| p.to_string_lossy().ends_with(".wants"))
             {
-                for u in read_dir(&w) {
+                for u in self.read_dir(&w) {
                     let n = u
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -5078,5 +5123,112 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         )));
         assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
         assert_eq!(std::fs::read(&at).unwrap(), env);
+    }
+
+    /// A folder that can't be read (here its link leads to itself, which root
+    /// can't read either) is an error, once, and the rest of the rewrite goes
+    /// on; one that isn't there, or is no folder, is empty.  The command's
+    /// exit goes by it.
+    #[test]
+    fn an_unread_folder_fails_the_rewrite() {
+        const U: &str = "bc000000-0000-4000-8000-000000000006";
+        let layout = format!(
+            r#"{{"os": {{"id": "anduinos"}},
+  "boot": {{"esps": [{{"device": "vda2", "mounted_at": "/boot/efi"}}], "kernels": {{"installed": [{{"version": "7.0.0-43-generic"}}]}}, "packages": {{"e2fsprogs": "1.47.2-3"}}}},
+  "storage": {{"disks": [{{"name": "vda", "partitions": [{{"name": "vda2", "content": {{"type": "vfat", "uuid": "34CD-367E"}}}}, {{"name": "vda4", "content": {{"type": "btrfs", "uuid": "{U}"}}}}]}}],
+    "btrfs": [{{"uuid": "{U}", "devices": ["vda4"], "default_subvolume": {{"id": 5}}, "subvolumes": [{{"id": 256, "path": "<FS_TREE>/@root"}}]}}],
+    "fstab": [{{"file": "/", "type": "btrfs", "options": "subvol=@root", "resolves_to": "vda4"}},
+              {{"file": "/boot/efi", "type": "vfat", "options": "defaults", "resolves_to": "vda2"}}]}}}}"#
+        );
+        let t = crate::testutil::TempDir::new("rewrite-unread");
+        let target = format!("{}/target", t.path().display());
+        let w = |p: &str, s: &str| {
+            let f = format!("{target}{p}");
+            std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        let l = format!("{}/l.json", t.path().display());
+        std::fs::write(&l, &layout).unwrap();
+        let old = format!("options root=UUID={U} rw rootflags=subvol=@root\n");
+        let set_up = || {
+            w(
+                "/etc/fstab",
+                &format!("UUID={U} / btrfs subvol=@root 0 0\n"),
+            );
+            w("/boot/efi/loader/entries/e.conf", &old);
+        };
+        set_up();
+        w("/etc/cmdline.d", "no folder");
+        let args = [l.as_str(), &target, "--reformat", "/=ext4"].map(str::to_string);
+        assert_eq!(main(&args), 0);
+
+        set_up();
+        let entries = format!("{target}/boot/loader/entries");
+        std::fs::create_dir_all(format!("{target}/boot/loader")).unwrap();
+        std::os::unix::fs::symlink("entries", &entries).unwrap();
+        assert_eq!(main(&args), 1);
+
+        set_up();
+        let v = crate::json::parse(&layout).unwrap();
+        let r = reformat::work_out(&v, &[("/".to_string(), "ext4".to_string())]);
+        assert!(r.problems.is_empty(), "{:?}", r.problems);
+        let mut run = run_at(&target);
+        run.rewrite(&r.changes[0], &v, false);
+        assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with(&format!("{entries}: can't read all of this folder")),
+            "{:?}",
+            run.errors
+        );
+        let read = |p: &str| std::fs::read_to_string(format!("{target}{p}")).unwrap();
+        assert!(
+            read("/etc/fstab").contains("ext4"),
+            "{}",
+            read("/etc/fstab")
+        );
+        assert_eq!(
+            read("/boot/efi/loader/entries/e.conf"),
+            format!("options root=UUID={U} rw\n")
+        );
+    }
+
+    /// The search for leftovers says which folder it couldn't look into.
+    #[test]
+    fn leftovers_name_an_unread_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::sys::euid() == 0 {
+            return; // Root reads it all the same.
+        }
+        let t = crate::testutil::TempDir::new("rewrite-unread-etc");
+        let target = t.path().to_string_lossy().into_owned();
+        let dir = format!("{target}/etc/closed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let mut run = run_at(&target);
+        run.leftovers(&change(), &Value::Obj(Vec::new()));
+        mode(0o700);
+        assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with(&format!("{dir}: ")),
+            "{:?}",
+            run.errors
+        );
+    }
+
+    /// One entry that can't be read: the others count, and it is said.
+    #[test]
+    fn an_unread_entry_is_said() {
+        let of = |v: Vec<std::io::Result<PathBuf>>| listed(Path::new("/x"), Ok(v.into_iter()));
+        let (b, a) = (PathBuf::from("/x/b"), PathBuf::from("/x/a"));
+        let bad = Err(std::io::Error::other("Input/output error"));
+        let (v, unread) = of(vec![Ok(b.clone()), bad, Ok(a.clone())]);
+        assert_eq!(v, [a.clone(), b]);
+        let unread = unread.unwrap();
+        assert!(
+            unread.starts_with("/x: ") && unread.ends_with(": Input/output error"),
+            "{unread}"
+        );
+        assert_eq!(of(vec![Ok(a.clone())]), (vec![a], None));
     }
 }

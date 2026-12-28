@@ -2497,6 +2497,9 @@ fn cant_resize_says_the_space_used_where_the_plan_gives_it() {
     let (row, why) = super::disks::size_line_for_test(&src, &disk(size(Some(41_700_000_000))), true);
     assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here; 41.7 GB in use at the backup"));
     assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  /: 41.7 GB in use at the backup.  Choose another disk."));
+    // bko-holt's reasons mostly have no full stop of their own.
+    let why_of = |w: &str| super::disks::size_line_for_test(&src, &disk(plan::Size { why: Some(w.into()), ..size(None) }), true).1;
+    assert_eq!(why_of("SteamOS with --fit isn't restored in version 1").as_deref(), Some("SteamOS with --fit isn't restored in version 1.  Choose another disk."));
     let (row, why) = super::disks::size_line_for_test(&src, &disk(size(None)), true);
     assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here"));
     assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  Choose another disk."));
@@ -4540,7 +4543,7 @@ fn a_disk_with_none_of_the_backup_is_left_out_on_a_yes() {
     let title = "Leave a disk out?";
     assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 1, "asked once: {:?}", ui.titles());
     let q = ui.flat(title, 0);
-    assert!(q.contains("The backup of this Ubuntu Core system holds the system's own files only.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
+    assert!(q.contains("The backup of this Ubuntu Core system holds only what is on the system's own partitions.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
     assert!(q.contains("nothing is erased or written for it") && q.contains("Leave it out of the restore?"), "{q}");
     // No is the default: Enter and Esc say no.
     assert!(q.contains("Enter: No | Esc: no"), "{q}");
@@ -4821,6 +4824,23 @@ fn own_system_disk(_: usize, doc: String) -> String {
         wdc.get_mut("source").unwrap().put("mounts", Value::Arr(vec!["/".into()]));
     }
     v.compact()
+}
+
+/// A disk is called the system by bko-holt's word for it, also where nothing on
+/// it was mounted at `/` (Ubuntu Core, Tiny Hat), and by `/` alone from an older
+/// bko-holt.
+#[test]
+fn a_disk_of_the_systems_backup_is_the_system() {
+    let role = |mounts: &[&str], system: Option<bool>| {
+        let system = system.map_or(String::new(), |x| format!(r#", "system": {x}"#));
+        let doc = format!(r#"{{"schema": 1, "plan_sha256": "{:064}", "disks": [{{"source": {{"name": "sda", "mounts": {mounts:?}{system}}}}}]}}"#, 0);
+        let v = crate::json::parse(&doc).unwrap();
+        super::disks::role(&plan::read_plan(&v).unwrap().disks[0])
+    };
+    assert_eq!(role(&["/run/mnt/data", "/writable"], Some(true)), s::ROLE_SYSTEM);
+    assert_eq!(role(&["/"], None), s::ROLE_SYSTEM);
+    assert_eq!(role(&["/media/photos"], Some(false)), "/media/photos");
+    assert_eq!(role(&[], Some(false)), s::ROLE_NOTHING);
 }
 
 /// An own disk that held `/` is its machine's "own system disk", on Disks

@@ -124,6 +124,7 @@ fn bko_store_and_bko_rescue_find_the_store() {
             }],
             at_setup: None,
             layouts_since: None,
+            since_unread: false,
             password_hint: None,
         })
         .unwrap();

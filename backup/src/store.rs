@@ -828,8 +828,12 @@ pub struct Logs {
     dir: Dir,
 }
 
-/// A run's folder: its name, and its `result.json` when it has one.
-pub type RunFolder = (String, Option<Vec<u8>>);
+/// A run's folder: its name, and its `result.json` when it has one; why it
+/// can't be read, when it is there and can't.
+pub type RunFolder = (String, Result<Option<Vec<u8>>, String>);
+
+/// A run's result, in its folder.
+const RESULT: &str = "result.json";
 
 impl Logs {
     /// The folder at P (0700 when made; its parent must be there).
@@ -905,11 +909,24 @@ impl Logs {
             if !d.has_file(RUN_MARK) {
                 continue;
             }
-            let result = d.read("result.json", 1 << 20).ok().flatten();
+            let result = d.read(RESULT, 1 << 20);
             out.push((n, result));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+
+    /// BYTES as the `result.json` of the run's folder NAME: whole, or not
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// It couldn't be written.
+    pub fn write_result(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.dir
+            .sub_existing(name)?
+            .ok_or_else(|| format!("{} isn't there", self.run_path(name).display()))?
+            .write(RESULT, bytes, 0o600)
     }
 
     /// The path of the run's folder NAME.

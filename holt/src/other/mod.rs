@@ -312,9 +312,19 @@ pub fn diskinfo(sys: &Sys, args: &[&str], name: &str) -> Option<String> {
     })
 }
 
-/// `swapctl -l`, asked twice; None without an answer.  FreeBSD's says "no
-/// swap" with its header alone; others may fail to say it.
+/// The active swap, `swapctl -l`'s list (illumos: `swap -l`'s, whose lines
+/// begin with the device or file too), asked twice; None without an answer.
+/// FreeBSD's says "no swap" with its header alone; others may fail to say
+/// it: illumos' swap says so on standard error and exits 1, and exits 2
+/// when it can't tell.
 pub fn swapctl(fam: Family, sys: &Sys) -> Option<String> {
+    if fam == Family::Illumos {
+        return sys.twice("swap", || match sys.run_code("swap", &["-l"])? {
+            (list, 0) => Some(list),
+            (_, 1) => Some(String::new()),
+            _ => None,
+        });
+    }
     if fam == Family::FreeBsd {
         return sys.ask("swapctl", &["-l"]);
     }

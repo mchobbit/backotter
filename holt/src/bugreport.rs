@@ -1138,28 +1138,58 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         c.seal()
     };
 
-    // The plan and status, run against the redacted layout: what a
-    // developer gets from the bundle's own layout.  The plan of the
-    // original, mapped through the pseudonyms, must be the same.
+    // The plan, made of the redacted layout: what a developer gets from the
+    // bundle's own layout.  The plan of the original, mapped through the
+    // pseudonyms, must be the same.  Its exit status is the original's, and
+    // so is the status: load compares the layout's identifiers with those on
+    // the disks here, where no pseudonym is.
     if let (Some((path, v, text)), Some(o)) = (&layout, &run_opts) {
         let red = r.value(v);
         let red_text = red.pretty();
-        let ro = redacted_opts(o, &r);
+        let mut ro = redacted_opts(o, &r);
+        // A disk without --map, load matched by WWID or serial, which the
+        // redacted layout's pseudonyms match nowhere: the original's pair as
+        // --map instead.  (Where this panics, the plan has too, and says why.)
+        let (mut pairs, known) = if a.no_redact {
+            (Vec::new(), false)
+        } else {
+            load::caught(|| load::disk_pairs(o, text, sys)).unwrap_or_default()
+        };
+        pairs.retain(|(src, _)| !o.maps.iter().any(|(m, _)| m == src));
+        for (src, _) in &mut pairs {
+            *src = r.text(src);
+        }
+        ro.maps.extend(pairs.iter().cloned());
         let (code, out, err) = load::run_or_panicked(&ro, &red_text, sys);
         let shown_args = plan_args(&shown);
+        let (code0, out0, err0) = if a.no_redact {
+            (code, out.clone(), err.clone())
+        } else {
+            load::run_or_panicked(o, text, sys)
+        };
         let mut body = format!(
-            "bko-holt load {} -- exit {code}\n",
+            "bko-holt load {} -- exit {code0}\n",
             shown_args
                 .iter()
                 .map(|x| load::shell_quote(x))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        let (code0, out0, err0) = if a.no_redact {
-            (code, out.clone(), err.clone())
-        } else {
-            load::run_or_panicked(o, text, sys)
-        };
+        if let Some(e) = run.as_ref().and_then(|r| r.exit).filter(|e| *e != u64::from(code0)) {
+            body += &format!(
+                "(the run itself ended with exit {e}; this is its plan made again now, with the disks as they are)\n"
+            );
+        }
+        if !pairs.is_empty() {
+            body += &format!(
+                "(the run matched disks by WWID or serial; for the redacted layout, add {})\n",
+                pairs
+                    .iter()
+                    .map(|(s, t)| format!("--map {s}={t}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
         if a.no_redact {
             body += &(out + &err);
         } else if code0 == code && r.unredact(&out) == out0 && r.unredact(&err) == err0 {
@@ -1173,47 +1203,37 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
             // load sorts datasets and mount points by name, and pseudonyms
             // sort differently.
             body += "(checked: the plan of the redacted layout runs the same commands, in another order because pseudonyms sort\ndifferently; this is the original's, redacted)\n";
-            body += &(out0 + &err0);
+            body += &r.text_beside(&(out0 + &err0), &(out + &err));
+        } else if known {
+            // Nothing to ask the user to say: no redacted layout can have
+            // this plan.
+            body += "(the redacted layout's plan isn't the same: a target disk holds this layout's own partitions, from an earlier\nstage or from the source system, and load knows them only by the real identifiers; this is the original's)\n";
+            body += &r.text_beside(&(out0 + &err0), &(out + &err));
         } else {
             // The original's plan, redacted as text: what a developer
             // reruns from the bundle won't match it exactly.
             body += "(warning: the plan of the redacted layout differs from the original's beyond the pseudonyms; this is the original's)\n";
             notes.push("the redacted layout's plan differs from the original's: please say so in the issue".into());
-            body += &(out0 + &err0);
+            body += &r.text_beside(&(out0 + &err0), &(out + &err));
         }
         parts.push(Part {
             title: format!("plan for that run, of {path}"),
             body: Body::Text(body),
         });
-        let mut so = ro.clone();
-        so.only = Some(load::Stage::Status);
-        so.through = None;
-        // With no --map, load matched the disks by WWID or serial, which the
-        // redacted layout's pseudonyms match nowhere: the original's pairs
-        // as --map instead.
-        let mut how = String::new();
-        if so.maps.is_empty() && !a.no_redact {
-            // (Where this panics, the plan above has, and says why.)
-            so.maps = load::caught(|| load::disk_pairs(o, text, sys))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(src, t)| (r.text(&src), t))
-                .collect();
-            if !so.maps.is_empty() {
-                how = format!(
-                    "(the run matched its disks by WWID or serial; given here as {})\n",
-                    so.maps
-                        .iter()
-                        .map(|(s, t)| format!("--map {s}={t}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
-            }
+        let status = |o: &Options, text: &str| {
+            let mut so = o.clone();
+            so.only = Some(load::Stage::Status);
+            so.through = None;
+            let (code, out, err) = load::run_or_panicked(&so, text, sys);
+            (code, out + &err)
+        };
+        let (code, mut said) = status(o, text);
+        if !a.no_redact {
+            said = r.text_beside(&said, &status(&ro, &red_text).1);
         }
-        let (code, out, err) = load::run_or_panicked(&so, &red_text, sys);
         parts.push(Part {
             title: "status of the target disks (--only status)".into(),
-            body: Body::Text(format!("exit {code}\n{how}{out}{err}")),
+            body: Body::Text(format!("exit {code}\n{said}")),
         });
         parts.push(Part {
             title: format!("layout: {path} (the dump that run loaded)"),
@@ -3232,9 +3252,220 @@ mod tests {
             .split("\n==== ")
             .next()
             .unwrap();
-        assert!(st.contains("given here as --map vda=vdb"), "{st}");
         assert!(!st.contains("has no target"), "{st}");
+        assert!(b.text.contains("for the redacted layout, add --map vda=vdb)"), "{}", b.text);
         assert!(!b.text.contains("ALICE-SER-77"), "{}", b.text);
+    }
+
+    /// Alice's computer: the sample's disk and a data disk, vdx, each with its
+    /// names, serial and WWID; `abc` is a label too short to be replaced
+    /// wherever it stands, and `disk` a serial that is a word of the dump's.
+    fn alices_layout() -> String {
+        let (disk, rest) = load::layout::sample::bios_mbr()
+            .replace("\"deb13\"", "\"alice-pc\"")
+            .replacen("\"label\": null", "\"label\": \"abc\"", 1)
+            .replace(
+                "0003\", \"label\": null",
+                "0003\", \"label\": \"alices-files\"",
+            )
+            .replacen(
+                "\"model\": null, \"serial\": null, \"wwid\": null",
+                "\"model\": \"QEMU HARDDISK\", \"serial\": \"ALICE-SER-77\", \"wwid\": \"naa.5000c500a1b2c3d4\"",
+                1,
+            )
+            .split_once("    \"md_arrays\"")
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .unwrap();
+        let disk = disk.trim_end().strip_suffix("],").unwrap().to_string();
+        let mut data = load::layout::sample::bios_mbr();
+        let (a, b) = (data.find("\"content\": {\"type\": \"ext4\"").unwrap(), data.find("}},").unwrap() + 1);
+        data = data[a..b]
+            .replace("0b0e2c6e-1111-4222-8333-444455556666", "0b0e2c6e-1111-4222-8333-444455557777")
+            .replace("9a6c1c0e-aaaa", "9a6c1c0e-bbbb")
+            .replacen("\"label\": null", "\"label\": \"bobs-photos\"", 1);
+        format!(
+            r#"{disk}, {{"name": "vdx", "kind": "disk", "size_bytes": 4294967296, "logical_sector_size": 512,
+              "model": "QEMU HARDDISK", "serial": "disk", "wwid": "naa.5000c500a1b2c3d5",
+              "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "1f2e3d4d"}},
+              "partitions": [{{"name": "vdx1", "number": 1, "start_lba": 2048, "sectors": 8386560, "type": "0x83", "bootable": false, {data}}}],
+              "content": null, "boot_code": null}}],
+    "md_arrays"{rest}"#
+        )
+        .replace(
+            "\"resolves_to\": \"vda2\"}",
+            r#""resolves_to": "vda2"},
+      {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455557777", "file": "/srv", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vdx1"}"#,
+        )
+    }
+
+    /// Every name and identifier in the layout V.
+    fn identifiers(v: &Value, out: &mut Vec<String>) {
+        const KEYS: [&str; 7] = ["hostname", "serial", "wwid", "label", "uuid", "hash_seed", "disk_signature"];
+        match v {
+            Value::Arr(a) => a.iter().for_each(|x| identifiers(x, out)),
+            Value::Obj(kv) => {
+                for (k, x) in kv {
+                    match x {
+                        Value::Str(s) if KEYS.contains(&k.as_str()) => out.push(s.clone()),
+                        _ => identifiers(x, out),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Load's answers for real disks, vdb and vdy, are in the report as they
+    /// are (the run's exit status, the stages done), and the names and
+    /// identifiers that load knows the disks by aren't: matched by WWID or
+    /// serial, named with --map while a disk holds what was restored, one of
+    /// each, and after a restore that stopped once it had formatted.
+    #[test]
+    fn the_real_exit_and_status_without_the_names() {
+        let layout = alices_layout();
+        let v = crate::json::parse(&layout).unwrap();
+        let mut ids = Vec::new();
+        identifiers(&v, &mut ids);
+        assert!(ids.len() > 14 && ids.iter().any(|i| i == "bobs-photos"), "{ids:?}");
+        let both = ["--map", "vda=vdb", "--map", "vdx=vdy"];
+        // What it is, the run's arguments, whether the disks here are Alice's
+        // own by what they say of themselves, whether vdb and vdy were
+        // partitioned, and formatted too.
+        for (what, args, own, partitioned, formatted) in [
+            ("no --map", &[][..], true, false, false),
+            ("holds the partitions", &both, false, true, false),
+            ("one --map", &both[..2], true, false, false),
+            ("stopped after format", &both, false, true, true),
+        ] {
+            let t = Tree::new("report-bug-real-disks");
+            t.debian13();
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            for p in [
+                "wipefs", "dd", "sfdisk", "udevadm", "mke2fs", "tune2fs", "mkswap", "mkfs.btrfs",
+                "btrfs", "mkdir", "mount", "umount", "chroot", "cp", "sh", "bash", "grub-install",
+                "update-grub",
+            ] {
+                t.file(&format!("/usr/sbin/{p}"), "");
+            }
+            t.bko_holt();
+            let table = |id: u32, parts: &[(u32, u32)]| {
+                let mut b = vec![0u8; 512];
+                b[440..444].copy_from_slice(&id.to_le_bytes());
+                for (i, (start, n)) in parts.iter().enumerate() {
+                    crate::parttable::build::mbr_entry(&mut b, i, 0, 0x83, *start, *n);
+                }
+                b
+            };
+            let vda = table(0x1f2e_3d4c, &[(2048, 1_953_792), (1_955_840, 3_905_536), (5_861_376, 27_693_056)]);
+            let vdx = table(0x1f2e_3d4d, &[(2048, 8_386_560)]);
+            for (n, no, size, image, serial, wwid) in [
+                ("vdb", "253:16", 33_554_432, vda, "ALICE-SER-77", "naa.5000c500a1b2c3d4"),
+                ("vdy", "253:32", 8_388_608, vdx, "disk", "naa.5000c500a1b2c3d5"),
+            ] {
+                t.disk(n, no, if partitioned { &image } else { &[] }, 512)
+                    .file(&format!("/sys/block/{n}/size"), format!("{size}\n"));
+                if own {
+                    t.file(&format!("/sys/block/{n}/device/model"), "QEMU HARDDISK\n")
+                        .file(&format!("/sys/block/{n}/device/serial"), format!("{serial}\n"))
+                        .file(&format!("/sys/block/{n}/device/wwid"), format!("{wwid}\n"));
+                }
+            }
+            if formatted {
+                let made = |dev: &str, mut img: Vec<u8>, at: usize, uuid: &str| {
+                    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+                    for i in 0..16 {
+                        img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+                    }
+                    t.file(dev, img);
+                };
+                let ext = || crate::probe::ext::sample::image(0, 0, 0, "");
+                made("/dev/vdb1", ext(), 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666");
+                made("/dev/vdb2", crate::probe::misc::sample::swap(16, ""), 1036, "5e5e5e5e-0000-4000-8000-000000000002");
+                made("/dev/vdb3", crate::probe::btrfs::sample::image("", 0), 0x10020, "b7b7b7b7-0000-4000-8000-000000000003");
+                made("/dev/vdy1", ext(), 1024 + 104, "0b0e2c6e-1111-4222-8333-444455557777");
+            }
+            t.file("/srv/l/layout.json", &layout);
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let run_args = [&s(&["/srv/l/layout.json"])[..], &s(args)].concat();
+            let Ok(Parsed::Run(mut o)) = load::parse_args(&run_args) else {
+                unreachable!()
+            };
+            if partitioned {
+                // The partition stage's own record of each disk, of this session.
+                let l = load::layout::Layout::from_json(v.clone()).unwrap();
+                let records = load::target::prepare(&l, &o, &sys).mapping.records;
+                assert_eq!(records.len(), 2, "{what}");
+                for (path, text) in &records {
+                    t.file(path, text.as_str());
+                }
+            }
+            let (code, out, err) = load::run(&o, &layout, &sys);
+            assert_eq!(code, 0, "{what}: {out}{err}");
+            o.only = Some(load::Stage::Status);
+            let (code, status, err) = load::run(&o, &layout, &sys);
+            assert_eq!(code, 0, "{what}: {status}{err}");
+            let exit = u8::from(formatted);
+            let last = load_run_record(&run_args, exit, "", "/srv/l", None);
+            t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+
+            let b = build(&sys, &Args::default(), "2026-12-28T12:00:00Z");
+            let part = |title: &str| {
+                let (_, x) = b.text.split_once(title).unwrap_or_else(|| panic!("{what}: no {title}"));
+                x.split("\n==== ").next().unwrap().to_string()
+            };
+            let plan = part("==== plan for that run");
+            assert!(plan.contains("-- exit 0\n"), "{what}: {plan}");
+            assert_eq!(plan.contains("(the run itself ended with exit 1;"), formatted, "{what}: {plan}");
+            assert!(!plan.contains("(warning") && !plan.contains("# Problems"), "{what}: {plan}");
+            assert!(!b.notes.iter().any(|n| n.contains("say so")), "{what}: {:?}", b.notes);
+            let said = part("==== status of the target disks (--only status)\n");
+            assert!(said.starts_with("exit 0\n"), "{what}: {said}");
+            assert_eq!(said.trim_end(), format!("exit 0\n{status}").trim_end(), "{what}");
+            if formatted {
+                for stage in ["partition", "format"] {
+                    let row = said.lines().find(|l| l.starts_with(stage)).unwrap();
+                    assert_eq!(row.split_whitespace().nth(1), Some("done"), "{what}: {said}");
+                }
+            }
+            // `disk` is the report's own word too: as a serial it isn't there.
+            let low = b.text.to_ascii_lowercase();
+            for id in &ids {
+                let id = id.to_ascii_lowercase();
+                if id == "disk" {
+                    assert!(!low.contains("serial disk") && !low.contains("\"serial\": \"disk\""), "{what}");
+                    continue;
+                }
+                let bare = id.replace('-', "");
+                let whole = |x: &str| {
+                    low.match_indices(x).any(|(i, _)| {
+                        let edge = |c: Option<&u8>| !c.is_some_and(u8::is_ascii_alphanumeric);
+                        edge(i.checked_sub(1).map(|j| &low.as_bytes()[j])) && edge(low.as_bytes().get(i + x.len()))
+                    })
+                };
+                assert!(!whole(&id) && !whole(&bare), "{what}: {id} in:\n{}", b.text);
+            }
+        }
+    }
+
+    /// The status of disks that load can't match names them in a sentence: a
+    /// name that is replaced elsewhere only as a value (a serial that is a word
+    /// of the dump's, a short one) isn't shown there either.
+    #[test]
+    fn a_refused_status_shows_no_name_either() {
+        let t = Tree::new("report-bug-refused-status");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.file("/srv/l/layout.json", alices_layout().replace("\"serial\": \"disk\"", "\"serial\": \"label\""));
+        let last = load_run_record(&s(&["/srv/l/layout.json"]), 4, "", "/srv/l", None);
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let b = build(&sys, &Args::default(), "2026-12-28T12:00:00Z");
+        let (_, said) = b.text.split_once("==== status of the target disks").unwrap();
+        let said = said.split("\n==== ").next().unwrap();
+        assert!(said.contains("exit 4\n") && said.contains("source disk vdx (4 GiB, QEMU HARDDISK, serial serial"), "{said}");
+        assert!(!b.text.contains("serial label") && !b.text.contains("ALICE"), "{}", b.text);
     }
 
     /// Home directories under /var/home (ostree) and /usr/home (FreeBSD

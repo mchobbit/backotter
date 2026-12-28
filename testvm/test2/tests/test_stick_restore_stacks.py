@@ -1030,6 +1030,45 @@ class KeysTokens(unittest.TestCase):
         r = stacks("tokens", self.t / "p.json", self.t / "l.json")
         self.assertEqual(r.stdout.splitlines(), ["cryptold\tluks1-keyslots:2\tno"])
 
+    def test_tokens_not_of_a_disk_left_out(self):
+        # vdb has no target in the plan: what is on it stays as it is, a
+        # LUKS1 container's other keyslots and a kept header's enrolment (on
+        # a partition, on an LV or an array there, and on an LV on a partition
+        # of that array) alike.
+        def luks2(kind):
+            return {"type": "crypto_LUKS", "version": "2", "tokens": [{"type": kind}]}
+
+        def disk(n):
+            return {"name": n, "partitions": [
+                {"name": n + "1", "content": {"type": "crypto_LUKS", "version": "1", "keyslots_active": 2}},
+                {"name": n + "2", "content": luks2("systemd-tpm2")}]}
+
+        layout = {"storage": {
+            "luks_headers": [{"device": x, "file": x + ".img", "label": None}
+                             for x in ("vda2", "vdb2", "dm-1", "md0", "dm-0", "dm-2")],
+            "disks": [disk("vda"), disk("vdb")],
+            "md_arrays": [{"name": "md0", "md": {"members": [{"device": "vdb3"}, {"device": "vdb2"}]},
+                           "content": luks2("clevis"), "partitions": [{"name": "md0p1"}]}],
+            # (The LV on the array comes before it.)
+            "dm_devices": [{"name": "dm-1", "slaves": ["md0"], "dm": {"target": "linear"}, "content": luks2("clevis")},
+                           {"name": "dm-0", "slaves": ["vda3"], "dm": {"target": "linear"},
+                            "content": luks2("systemd-fido2")},
+                           {"name": "dm-2", "slaves": ["md0p1"], "dm": {"target": "linear"},
+                            "content": luks2("systemd-tpm2")}]}}
+        plan = {"disks": [{"source": {"name": "vda"}, "target": {"node": "sda"}},
+                          {"source": {"name": "vdb"}, "target": {"node": "sdb"}}]}
+
+        def said():
+            (self.t / "p.json").write_text(json.dumps(plan))
+            (self.t / "l.json").write_text(json.dumps(layout))
+            r = stacks("tokens", self.t / "p.json", self.t / "l.json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return sorted(ln.split("\t")[0] for ln in r.stdout.splitlines())
+
+        self.assertEqual(said(), ["dm-0", "dm-1", "dm-2", "md0", "vda1", "vda2", "vdb1", "vdb2"])
+        plan["disks"][1]["target"] = None
+        self.assertEqual(said(), ["dm-0", "vda1", "vda2"])
+
     @unittest.skipUnless((CORPUS / "ubuntu26-luks" / "src.json").exists(), "needs the holt corpus")
     def test_needs_keys(self):
         for guest, want in (("ubuntu26-luks", 0), ("ubuntu26-raid", 1), ("void-zbm-enc", 0), ("rocky10-lvm", 1)):
@@ -1390,7 +1429,7 @@ for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
         self.plan({"code": "key_needed", "text": "x"}, self.PROBLEM)
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
-        self.assertIn("The backup of this Ubuntu Core holds the system's own files only.  The backup's disk sdk (4.0 GiB, no serial) holds none of them", r.stdout)
+        self.assertIn("The backup of this Ubuntu Core holds only what is on the system's own partitions.  The backup's disk sdk (4.0 GiB, no serial) holds none of them", r.stdout)
         self.assertEqual(self.calls()[-1], f"load {self.t}/layout.json --target /mnt/bko-target --json", "a plan: nothing mapped, nothing written")
         self.assertIn("left out (--leave-out-disk): sdk", (self.t / "work" / "run.log").read_text())
 
@@ -1437,7 +1476,7 @@ for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
         self.assertIn(
-            "The backup of this Ubuntu Core holds the system's own files.  Of the backup's disk sdk (4.0 GiB, no serial) it has only the image of the volume nas/blob, and none of its files, so restoring it would erase the disk it goes to and write nothing back but that image.\n"
+            "The backup of this Ubuntu Core holds what is on the system's own partitions.  Of the backup's disk sdk (4.0 GiB, no serial) it has only the image of the volume nas/blob, and none of its files, so restoring it would erase the disk it goes to and write nothing back but that image.\n"
             "Left out, it gets no disk here: nothing is erased or written for it, so not that image either, which stays in the backup, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore.\n", r.stdout)
         self.assertIn("\nLeft out: the backup's disk sdk.  The backup has only the image of the volume nas/blob from it, and none of its files: no disk here is erased or written for it, so that image isn't written either (it stays in the backup), and the restored system comes back without its files.\n", r.stdout)
         for false in ("nothing on it is in the backup", "holds none of"):

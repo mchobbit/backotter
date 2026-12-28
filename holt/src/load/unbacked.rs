@@ -148,6 +148,11 @@ pub(crate) fn own_tree_id(id: Option<&str>) -> bool {
     id.is_some_and(|id| ids.contains(&id))
 }
 
+/// What the dump says to do for a filesystem on another disk of such a system:
+/// mounting it, or starting what it is on, gets it into no backup.
+pub(crate) const ANOTHER_WAY: &str =
+    "back it up another way, as the backup of this system is its own partitions only";
+
 /// The devices the backup's sources are on (`storage.backup_sources`'
 /// `device`s).
 pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
@@ -186,9 +191,10 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 ///   - those whose only sources are raw volumes (a virtual machine's disk on
 ///     LVM), where a filesystem beside them was mounted, or a ZFS pool
 ///     imported: it would come back empty.  With neither there, what a
-///     backup of that disk can have is in this one, and it is made; what
+///     backup of that disk can have is in this one, and it is made (what
 ///     nothing had mounted or open on an LV there is refused where a target
-///     holds it (`has_own_rule`).
+///     holds it, `has_own_rule`); or where such a volume is on a partition of
+///     an array, which load doesn't make.
 ///
 /// Disks that can only be left out together (`Layout::tied_disks`) are named
 /// together.  With one of the tree's own among them there is no way out:
@@ -201,8 +207,10 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let lost = mounted_outside(layout, false);
     let empty = |d: &str| {
         let d = [d.to_string()];
+        let unmade = |x: &String| on_arrays_part(layout, x, 0) && layout.on_disks(x, &d, 0);
         holds_no_source(layout, &devs, &d[0])
             || lost.iter().any(|x| layout.on_disks(&x.on[0], &d, 0))
+            || devs.iter().any(unmade)
     };
     let used: Vec<&str> = layout
         .disks
@@ -223,6 +231,13 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
         .filter(|d| holds_no_source(layout, &devs, d) || refused(d))
         .map(str::to_string)
         .collect()
+}
+
+/// Whether DEV is on a partition of an md array (or of a mapped device),
+/// however many layers up.
+fn on_arrays_part(layout: &Layout, dev: &str, depth: usize) -> bool {
+    let up = |x: &String| on_arrays_part(layout, x, depth + 1);
+    array_of_partition(layout, dev).is_some() || (depth < 8 && layout.slaves(dev).iter().any(up))
 }
 
 /// The used disks of an own-tree system that a restore isn't to make
@@ -277,22 +292,47 @@ pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> 
     Some((text, accept))
 }
 
+/// The used disks of such a system or of `SteamOS` that load refuses, and the
+/// others.  None: it isn't one, or has none of either.
+fn beside(layout: &Layout) -> Option<(Vec<String>, Vec<String>)> {
+    let Some(st) = super::steamos::of(&layout.v) else {
+        own_tree(&layout.v)?;
+        let (others, system) = other_disks(layout)?;
+        return Some((others.into_iter().map(|(n, _)| n).collect(), system));
+    };
+    let used = layout.disks.iter().filter(|d| d.used);
+    let (system, others): (Vec<_>, Vec<_>) =
+        used.partition(|d| !super::steamos::roles_on(st, d).is_empty());
+    let names = |l: Vec<&Disk>| -> Vec<String> { l.iter().map(|d| d.name.clone()).collect() };
+    (!system.is_empty() && !others.is_empty()).then(|| (names(others), names(system)))
+}
+
+/// What load and dump say of the disk N of such a system or of `SteamOS`,
+/// whose table load can't make: the disks to leave out together, which load
+/// takes, or what to do as it takes none (`cant_leave_out`; None: the backup
+/// has something of N).  None: it is no such system.
+pub(crate) fn way_without(l: &Layout, n: &str) -> Option<Result<Vec<String>, Option<String>>> {
+    if super::steamos::of(&l.v).is_none() && own_tree(&l.v).is_none() {
+        return None;
+    }
+    let with = l.tied_disks(n);
+    if l.leave_out_disks(&with).problems.is_empty() {
+        return Some(Ok(with));
+    }
+    let of = beside(l).filter(|(others, _)| others.iter().any(|d| d == n));
+    Some(Err(of.and_then(|(_, system)| {
+        let mut out = with;
+        out.retain(|d| !system.contains(d));
+        cant_leave_out(l, &out, &system)
+    })))
+}
+
 /// LAYOUT without the disks that load refuses it for until --leave-out-disk
 /// names them, which the dump says with that option (`dump_warning`, and
 /// `SteamOS`'s own): nothing on those is refused for anything else then.  None:
 /// it has none, or load can't leave them out.
 pub(crate) fn without_outside(layout: &Layout) -> Option<Layout> {
-    let names: Vec<String> = if let Some(st) = super::steamos::of(&layout.v) {
-        let other = |d: &&Disk| d.used && super::steamos::roles_on(st, d).is_empty();
-        let others: Vec<&Disk> = layout.disks.iter().filter(other).collect();
-        if others.len() == layout.disks.iter().filter(|d| d.used).count() {
-            return None;
-        }
-        others.into_iter().map(|d| d.name.clone()).collect()
-    } else {
-        own_tree(&layout.v)?;
-        other_disks(layout)?.0.into_iter().map(|(n, _)| n).collect()
-    };
+    let (names, _) = beside(layout)?;
     let left = layout.leave_out_disks(&names);
     (!names.is_empty() && left.problems.is_empty()).then_some(left.layout)
 }
@@ -441,20 +481,22 @@ fn lost_text(layout: &Layout, Lost { on, at, pool }: &Lost) -> String {
 }
 
 /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
-/// where load can't leave them out (`Layout::leave_out_disks`: one has a
-/// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
-/// alone; within a sentence.  None: it can.
+/// where load can't leave them out (`Layout::leave_out_disks`: a pool of
+/// theirs is on another disk too, as the system's own, or on one that the dump
+/// lacks): why, and to dump again with the system's, SYSTEM, alone; within a
+/// sentence.  None: it can.
 pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) -> Option<String> {
-    if l.leave_out_disks(names).problems.is_empty() {
+    let left = l.leave_out_disks(names);
+    if left.problems.is_empty() {
         return None;
     }
-    let of = |d: &&Disk| names.contains(&d.name) && l.label_keeps(d);
-    let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
-    let zfs: Vec<&str> = zfs.collect();
-    let why = if zfs.is_empty() {
+    let too = &l.tied(names)[names.len()..];
+    let why = if !left.why.is_empty() {
+        format!(", as {}", left.why.join(" and "))
+    } else if too.is_empty() {
         String::new()
     } else {
-        format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
+        format!(", as what is there is partly on {}", too.join(" and "))
     };
     // (dump --only-disk refuses to leave out a volume group in use.)
     let on = |g: &&Value| {
@@ -495,8 +537,8 @@ pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) ->
 }
 
 /// Adds to OUT the disks and partitions that DEVS, a pool's devices, are on,
-/// through a volume of another pool and a partition of an array too (which
-/// `Layout::on_disks` doesn't follow).  Whether load makes all that is between:
+/// through a volume of another pool too (which `Layout::on_disks` doesn't
+/// follow).  Whether load makes all that is between:
 /// no partition of an array or of a volume, and no mapping but an LV and a LUKS
 /// container (commands.rs `items`).
 fn pool_is_on(layout: &Layout, devs: &[String], depth: usize, out: &mut Vec<String>) -> bool {
@@ -629,7 +671,7 @@ fn under(layout: &Layout, src: &str) -> Vec<String> {
 /// Whether SRC is a disk or partition of the disk that the tree of a system is
 /// on that has partitions of the user's own beside it (`has_extra`), or what
 /// is on one, however many layers up.
-fn on_the_trees_disk(layout: &Layout, src: &str) -> bool {
+pub(crate) fn on_the_trees_disk(layout: &Layout, src: &str) -> bool {
     if has_extra(&layout.v).is_none() {
         return false;
     }
@@ -1299,15 +1341,10 @@ fn or_leave_out(layout: &Layout, srcs: &[&str]) -> String {
     if own_tree(&layout.v).is_none() {
         return String::new();
     }
-    let mut disks: Vec<String> = Vec::new();
-    for x in srcs.iter().flat_map(|x| under(layout, x)) {
-        for d in disk_of(layout, &x).map_or_else(Vec::new, |d| layout.tied_disks(&d.name)) {
-            if !disks.contains(&d) {
-                disks.push(d);
-            }
-        }
-    }
-    let out = outside(layout);
+    let on: Vec<String> = srcs.iter().flat_map(|x| under(layout, x)).collect();
+    let its = layout.disks.iter().filter(|d| on.iter().any(|x| is_on(d, x)));
+    let its: Vec<String> = its.map(|d| d.name.clone()).collect();
+    let (disks, out) = (layout.tied(&its), outside(layout));
     if disks.is_empty()
         || disks.iter().any(|d| out.contains(d))
         || !layout.leave_out_disks(&disks).problems.is_empty()
@@ -2302,7 +2339,7 @@ fn scanned(t: &TargetDisk, ty: &str, uuid: &str) -> Option<String> {
 }
 
 /// Whether DEV is one of LAYOUT's disks or partitions.
-fn is_leaf(layout: &Layout, dev: &str) -> bool {
+pub(crate) fn is_leaf(layout: &Layout, dev: &str) -> bool {
     layout
         .disks
         .iter()
@@ -2356,7 +2393,7 @@ fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
 
 /// The md array or device-mapper device whose partition DEV is (md9p1:
 /// ZFS partitions an md device it is given whole).
-fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
+pub(crate) fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
     ["md_arrays", "dm_devices"].iter().find_map(|sect| {
         layout
             .v

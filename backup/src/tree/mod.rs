@@ -2610,7 +2610,7 @@ pub(crate) mod tests {
                 .put("luks_headers", Value::Arr(Vec::new()));
             // Refused in v1 before the plan (special.rs), or not Linux.
             let refused = match name.as_str() {
-                "gnomeos51" | "gnomeos51-tpm" => Some("raw_source"),
+                "gnomeos51" | "gnomeos51-tpm" | "qubes43" => Some("raw_source"),
                 "oi2610" | "omnios60" | "omnios60-mirror" => Some("layout"),
                 "proxmox9" | "proxmox9-mirror" | "truenas25" => Some("uncovered"),
                 "tinyhat64" | "uc24" | "uc24-fde" => Some("no_root"),

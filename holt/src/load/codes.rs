@@ -655,6 +655,35 @@ mod tests {
             .collect();
         let ours: Vec<&str> = FailureCode::ALL.iter().map(|c| c.as_str()).collect();
         assert_eq!(table, ours);
+        // `source open` and `close` have no enum of their refusals: a code is
+        // the first thing that each of these is given.
+        let list = section(
+            "- Refusals, exit 1, everything opened closed again",
+            "### `bko-holt-recovery`",
+        );
+        let mut seen = Vec::new();
+        for src in [
+            include_str!("../source/close.rs"),
+            include_str!("../source/deepin.rs"),
+            include_str!("../source/extra.rs"),
+            include_str!("../source/mod.rs"),
+            include_str!("../source/open.rs"),
+        ] {
+            let calls = ["refuse(", "refuse_dev(", "must(", "twice(", "mount_at(", "code: ", "\"code\", "];
+            for x in calls.iter().flat_map(|c| src.split(c).skip(1)) {
+                let Some((code, _)) = x.trim_start().strip_prefix('"').and_then(|x| x.split_once('"')) else {
+                    continue;
+                };
+                assert!(
+                    list.contains(&format!("`{code}`")),
+                    "source's {code} isn't in holt-json.md's refusals"
+                );
+                seen.push(code);
+            }
+        }
+        for c in ["zimaos", "lvm_failed", "state_unreadable", "btrfs_copies"] {
+            assert!(seen.contains(&c), "{c} isn't found in holt/src/source: {seen:?}");
+        }
     }
 
     /// Every reason fit.rs and reformat.rs give by name is in their list

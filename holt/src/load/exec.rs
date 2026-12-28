@@ -1589,6 +1589,12 @@ fn wipe_secret_files(sys: &Sys, files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What `run_core` returns where it fails with TEXT: after ERR, which has the
+/// warnings of the commands before, as the terminal gets them only from here.
+fn fail_with(out: String, err: String, text: &str) -> (u8, String, String) {
+    (EXIT_FAILED, out, err + &format!("bko-holt load: {text}\n"))
+}
+
 fn run_core(
     layout: &Layout,
     opts: &Options,
@@ -1613,11 +1619,7 @@ fn run_core(
     // holds one (J8): the shell is one key away from a detached load.
     if !opts.json && opts.commit {
         if let Some(holder) = lock_holder(sys) {
-            return (
-                EXIT_FAILED,
-                out,
-                format!("bko-holt load: {}\n", lock_held_text(holder)),
-            );
+            return fail_with(out, err, &lock_held_text(holder));
         }
     }
     // Under --json a --commit run takes the lock before its checks, so
@@ -1654,7 +1656,7 @@ fn run_core(
                 .set("pid", holder),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+            return fail_with(out, err, &text);
         }
         Some(Err(LockErr::Io(text))) => {
             ev.fail(
@@ -1669,7 +1671,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+            return fail_with(out, err, &text);
         }
         None => {}
     }
@@ -1706,7 +1708,7 @@ fn run_core(
             ),
             t0,
         );
-        return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+        return fail_with(out, err, &text);
     }
     let mut log = None;
     if opts.commit {
@@ -1834,7 +1836,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                return fail_with(out, err, &format!("{}: {e}", s.name()));
             }
         }
         // --through skips what's done already; --only does what it's told.
@@ -1900,7 +1902,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+            return fail_with(out, err, &text);
         }
         if let Some(boot) = ev.boot().filter(|_| opts.commit && s > Stage::Partition) {
             if status::partitioned_this_boot(sys, &boot) == status::ThisBoot::Yes {
@@ -1940,7 +1942,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+            return fail_with(out, err, &format!("boot: {text}"));
         }
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
@@ -2171,7 +2173,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, err + &format!("bko-holt load: {}: {e}\n", s.name()));
+                return fail_with(out, err, &format!("{}: {e}", s.name()));
             }
         }
         // Assemble or format makes what the copy is in anew (a text run with
@@ -2200,7 +2202,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: format: {e}\n"));
+                return fail_with(out, err, &format!("format: {e}"));
             }
         }
         // A new tree needs its own boot stage.
@@ -2234,12 +2236,70 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: restore: {e}\n"));
+                    return fail_with(out, err, &format!("restore: {e}"));
                 }
             }
         }
+        // A partition, assemble or format stage under way isn't done until
+        // its end, whatever the disks show after a stop or a failure part
+        // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
+        // over an earlier attempt of it that didn't end (AGAIN), format
+        // first takes off what that one left mounted in RUN_DIR.
+        // Partition's names each target's size and kernel identity too,
+        // for the erase gate's rerun exemption (Batch 6 concern 2).
+        let unfinishing = s.makes();
+        // Format's row as close begins, with what's open still open (once
+        // closed, pools and volumes can't be looked into, and format's row
+        // reads partly after any close): `closed_before_made`.
+        let format_before = (s == Stage::Close && opts.commit)
+            .then(|| state_of(layout, opts, sys, Stage::Format).0);
+        let umark = match s {
+            Stage::Partition => {
+                status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
+            }
+            Stage::Assemble => status::assemble_unfinished_text(layout, &p.mapping, &began),
+            _ => mark.clone(),
+        };
+        let again = unfinishing
+            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
+        if s == Stage::Format && again {
+            let _ = unmount_leftovers(s, layout, sys, &mut log);
+        }
+        if unfinishing {
+            // What it makes anew isn't as the last one left it.
+            for f in status::disk_marked(asmade::MADE, &p.mapping, &p.system, sys) {
+                if let Err(e) = forget_mark(sys, &f) {
+                    log_line(&mut log, &format!("note: {e}"));
+                }
+            }
+            // DECISION(unfinished-mark): without the mark the stage doesn't
+            // begin, in text mode either.  Alternative: say so and go on.
+            // User, 2026-12-28.
+            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
+                let text = format!(
+                    "{e}; without this mark a half-done {0} could pass for a finished one, so {0} wasn't started",
+                    s.name()
+                );
+                log_line(&mut log, &format!("FAILED: {text}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &text,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return fail_with(out, err, &format!("{}: {text}", s.name()));
+            }
+        }
         // A table load wrote is recorded only once the stage has run: until
-        // then, with --erase, a rerun takes the disk as it finds it.
+        // then, with --erase, a rerun takes the disk as it finds it.  (Only
+        // now that partition.unfinished is written: a stage that is refused
+        // for want of it leaves an earlier half-done restore's marks.)
         if s == Stage::Partition {
             for (path, _) in &p.mapping.records {
                 let _ = std::fs::remove_file(sys.p(path));
@@ -2276,63 +2336,12 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                    return fail_with(out, err, &format!("partition: {e}"));
                 }
             }
             if opts.json {
                 let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
                 let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
-            }
-        }
-        // A partition, assemble or format stage under way isn't done until
-        // its end, whatever the disks show after a stop or a failure part
-        // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
-        // over an earlier attempt of it that didn't end (AGAIN), format
-        // first takes off what that one left mounted in RUN_DIR.
-        // Partition's names each target's size and kernel identity too,
-        // for the erase gate's rerun exemption (Batch 6 concern 2).
-        let unfinishing = s.makes();
-        // Format's row as close begins, with what's open still open (once
-        // closed, pools and volumes can't be looked into, and format's row
-        // reads partly after any close): `closed_before_made`.
-        let format_before = (s == Stage::Close && opts.commit)
-            .then(|| state_of(layout, opts, sys, Stage::Format).0);
-        let umark = match s {
-            Stage::Partition => {
-                status::partition_unfinished_text(layout, &p.mapping, &p.system, sys)
-            }
-            Stage::Assemble => status::assemble_unfinished_text(layout, &p.mapping, &began),
-            _ => mark.clone(),
-        };
-        let again = unfinishing
-            && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
-        if s == Stage::Format && again {
-            let _ = unmount_leftovers(s, layout, sys, &mut log);
-        }
-        if unfinishing {
-            // What it makes anew isn't as the last one left it.
-            for f in status::disk_marked(asmade::MADE, &p.mapping, &p.system, sys) {
-                if let Err(e) = forget_mark(sys, &f) {
-                    log_line(&mut log, &format!("note: {e}"));
-                }
-            }
-            if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
-                if opts.json {
-                    log_line(&mut log, &format!("FAILED: {e}"));
-                    ev.fail(
-                        jsonout::failed_event(
-                            Some(s.name()),
-                            None,
-                            FailureCode::WriteFailed,
-                            None,
-                            &FailFacts::default(),
-                            &e,
-                            log_at,
-                        ),
-                        t0,
-                    );
-                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
-                }
             }
         }
         // A boot stage run again isn't done until its end either: the
@@ -2363,7 +2372,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, err + &format!("bko-holt load: boot: {e}\n"));
+                return fail_with(out, err, &format!("boot: {e}"));
             }
         }
         // Close's commands take the mounts down, and umount reports no
@@ -2384,11 +2393,11 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (
-                    EXIT_FAILED,
+                return fail_with(
                     out,
-                    format!(
-                        "bko-holt load: close: {e}\nbko-holt load: the log is {RUN_DIR}/log/load.log\n"
+                    err,
+                    &format!(
+                        "close: {e}\nbko-holt load: the log is {RUN_DIR}/log/load.log"
                     ),
                 );
             }
@@ -2425,7 +2434,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                    return fail_with(out, err, &format!("{}: {e}", s.name()));
                 }
             }
         }
@@ -2653,7 +2662,7 @@ fn run_core(
                                 ),
                                 t0,
                             );
-                            return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+                            return fail_with(out, err, &format!("boot: {text}"));
                         }
                     }
                 }
@@ -2776,7 +2785,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, err + &format!("bko-holt load: restore: {e}\n"));
+                    return fail_with(out, err, &format!("restore: {e}"));
                 }
             }
         }
@@ -2832,11 +2841,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (
-                EXIT_FAILED,
-                out,
-                format!("bko-holt load: {}: {e}\n", s.name()),
-            );
+            return fail_with(out, err, &format!("{}: {e}", s.name()));
         }
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
@@ -2871,7 +2876,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                return fail_with(out, err, &format!("partition: {e}"));
             }
         }
         if s == Stage::Boot {
@@ -2890,7 +2895,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+                return fail_with(out, err, &format!("boot: {text}"));
             }
             if let Err(e) = kept::not_begun(sys) {
                 log_line(&mut log, &format!("note: {e}"));
@@ -2975,7 +2980,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {msg}\n"));
+            return fail_with(out, err, &msg);
         }
         // Haiku (RT14): format.began again once the disks show format
         // done, with what format made on each target, which ties it to the
@@ -3038,7 +3043,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: open: {e}\n"));
+                return fail_with(out, err, &format!("open: {e}"));
             }
             for (path, _) in &adopt {
                 log_line(&mut log, &format!("adopted: {path} (an earlier session's restore, opened)"));
@@ -3074,7 +3079,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: restore: {e}\n"));
+                    return fail_with(out, err, &format!("restore: {e}"));
                 }
             }
         }
@@ -11905,6 +11910,144 @@ mod tests {
             // Its end shows that the tree is the one they were of.
             t.file(&format!("{RUN_DIR}/atimes.before.gz"), "x");
             assert!(!s.read(KEPT_FOR).unwrap().contains("since"), "{name}");
+        }
+    }
+
+    /// A partition, assemble or format stage whose "unfinished" mark can't be
+    /// written (a directory in its place) doesn't begin, in text mode either:
+    /// half done, it could pass for finished.
+    #[test]
+    fn a_stage_without_its_unfinished_mark_does_not_begin() {
+        for stage in [Stage::Partition, Stage::Assemble, Stage::Format] {
+            for json in [false, true] {
+                let name = format!("{}-{json}", stage.name());
+                let (t, s, l) =
+                    restored(&format!("load-exec-unmarked-{name}"), "/usr/sbin/rustic-bko");
+                t.file("/usr/sbin/rustic-bko", "");
+                let mark = status::unfinished_marker(stage);
+                std::fs::create_dir_all(t.p(&mark).join("x")).unwrap();
+                let mut a = vec![
+                    "--map", "vda=vdb", "--erase", "/dev/vdb", "--only", stage.name(), "--commit",
+                ];
+                if json {
+                    a.push("--json");
+                }
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    panic!("{name}: it ran {}", c.shell())
+                };
+                let (code, out, err) =
+                    run_with(&layout_of(&l), &opts_of(&a), &s, &[stage], &step);
+                assert_eq!(code, EXIT_FAILED, "{name}: {out}{err}");
+                assert!(
+                    err.starts_with(&format!("bko-holt load: {}: ", stage.name()))
+                        && err.contains(&format!("{mark}: "))
+                        && err.contains(&format!("{} wasn't started", stage.name())),
+                    "{name}: {err}"
+                );
+                let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+                assert!(
+                    log.lines().any(|l| l.contains("FAILED: ") && l.contains(&mark)),
+                    "{name}: {log}"
+                );
+            }
+        }
+    }
+
+    /// Such a refused partition stage leaves what an earlier restore that
+    /// didn't end left: its marks, so that it doesn't read as finished, and
+    /// the record of the disk's table.
+    #[test]
+    fn a_refused_partition_stage_leaves_a_half_done_restore_half_done() {
+        for json in [false, true] {
+            let (t, s, a, _) = two_restores(&format!("load-exec-unmarked-half-{json}"));
+            let stop = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Err("stopped".into());
+            let (code, out, err) = stage_with(&s, &a, Stage::Restore, &stop);
+            assert_eq!(code, EXIT_FAILED, "{out}{err}");
+            let format = status::unfinished_marker(Stage::Format);
+            t.file(&format, "an earlier format");
+            std::fs::create_dir_all(t.p(&status::unfinished_marker(Stage::Partition)).join("x"))
+                .unwrap();
+            let mut args = vec!["--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "partition"];
+            args.push("--commit");
+            if json {
+                args.push("--json");
+            }
+            let o = opts_of(&args);
+            let restore = || state_of(&a, &o, &s, Stage::Restore).0;
+            assert_eq!(restore(), State::Partly);
+            let records = super::super::target::prepare(&a, &o, &s).mapping.records;
+            assert!(!records.is_empty() && records.iter().all(|(f, _)| t.p(f).exists()));
+
+            let (code, out, err) = run_with(&a, &o, &s, &[Stage::Partition], &stop);
+            assert_eq!(code, EXIT_FAILED, "{out}{err}");
+            assert!(err.contains("partition wasn't started"), "{err}");
+            assert_eq!(restore(), State::Partly, "json {json}");
+            assert!(t.p(&status::restore_started_marker()).exists());
+            assert!(t.p(&format).exists());
+            assert!(records.iter().all(|(f, _)| t.p(f).exists()));
+        }
+    }
+
+    /// A run that fails says its commands' earlier warnings too: at the
+    /// restore's read-back, where a mark can't be written (a directory in its
+    /// place), and in a stage after the one that warned.
+    #[test]
+    fn a_failure_keeps_the_warnings_before_it() {
+        let restore = [Stage::Restore, Stage::Boot];
+        let made = [Stage::Partition, Stage::Format];
+        let done = status::restore_done_marker();
+        for (what, stages, json, blocked, says) in [
+            ("read-back", &restore[..1], false, None, "the disks don't show it done"),
+            ("copy mark", &restore[..1], true, Some(done), "restore.done: "),
+            ("boot mark", &restore[..], false, Some(status::boot_marker()), "boot.done: "),
+            (
+                "next stage",
+                &made[..],
+                false,
+                Some(status::unfinished_marker(Stage::Format)),
+                "format wasn't started",
+            ),
+        ] {
+            let (t, s, a, _) = two_restores(&format!("load-exec-warned-{}", what.replace(' ', "-")));
+            if let Some(m) = &blocked {
+                std::fs::create_dir_all(t.p(m).join("x")).unwrap();
+            } else {
+                std::fs::remove_file(t.p("/mnt/bko-target/etc/fstab")).unwrap();
+            }
+            let first = stages[0];
+            if first == Stage::Partition {
+                t.file("/proc/self/mountinfo", "");
+            }
+            let mut args = vec![
+                "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r", "--password-file",
+                "/k/pw", "--only", first.name(), "--commit",
+            ];
+            if json {
+                args.push("--json");
+            }
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                Ok(vec!["warning: an earlier one".to_string()])
+            };
+            let (code, out, err) = run_with(&a, &opts_of(&args), &s, stages, &step);
+            assert_eq!(code, EXIT_FAILED, "{what}: {out}{err}");
+            let warned = format!("bko-holt load: {}: warning: an earlier one\n", first.name());
+            assert!(err.starts_with(&warned), "{what}: {err}");
+            assert!(err.lines().last().unwrap().contains(says), "{what}: {err}");
+        }
+    }
+
+    /// The same of every other place where `run_core` fails: each returns
+    /// what was said before (by `fail_with`, or `err` itself).
+    #[test]
+    fn every_failure_returns_what_was_said_before() {
+        let core = include_str!("exec.rs").split_once("\nfn run_core(").unwrap().1;
+        let core = core.split_once("\n}\n").unwrap().0;
+        let words = core.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ends = words.split("return ").skip(1).filter_map(|r| r.split(';').next());
+        let ends: Vec<&str> = ends.filter(|e| e.contains("EXIT_")).collect();
+        assert!(ends.len() > 5, "{ends:?}");
+        for e in ends {
+            assert!(e.contains(", out, err"), "drops the earlier warnings: {e}");
         }
     }
 

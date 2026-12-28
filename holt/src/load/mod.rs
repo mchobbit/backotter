@@ -1381,22 +1381,29 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
 
 /// The source-to-target disk pairs `plan` makes of `LAYOUT_TEXT` here, with
 /// OPTS's --map or else by WWID or serial (report-bug gives them as --map to
-/// a run on the redacted layout, whose serials match no disk).
-pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> Vec<(String, String)> {
+/// a run on the redacted layout, whose serials match no disk), and none for a
+/// disk that --leave-out-disk or --pools leaves out; and whether a target
+/// holds what load knows by the layout's identifiers: an earlier stage's work,
+/// or the source system itself.
+pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> (Vec<(String, String)>, bool) {
     let Some(layout) = crate::json::parse(layout_text)
         .ok()
         .and_then(|j| layout::Layout::from_json(j).ok())
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     // Disk names that don't resolve: no pairs, as load itself would refuse
     // to go on (exit 2) rather than map with them unresolved.
     let Ok(chosen) = target::choose_disks(sys, opts) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let opts = &chosen;
-    let system = target::scan(sys, opts, &target::layout_pools(&layout));
-    target::map(&layout, opts, &system, sys).pairs
+    let p = target::prepare(&layout, &chosen, sys);
+    let uuids = target::layout_uuids(&p.layout);
+    let known = p.mapping.pairs.iter().any(|(src, tgt)| {
+        matches!((p.layout.disk(src), p.system.disk(tgt)), (Some(d), Some(t))
+            if t.is_ours(d, &uuids) || target::load_wrote(&p.layout, d, t, sys))
+    });
+    (p.mapping.pairs, known)
 }
 
 /// What `dump` warns of in the report V as load refuses V for it.  A layout

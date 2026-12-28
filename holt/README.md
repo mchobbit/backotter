@@ -945,7 +945,9 @@ dead device, and special, dedup and draid vdevs, are refused before anything
 is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
 "local", not "received").  A file system of an older ZFS `version` is made at
-the newest.  Properties set on a pool's devices (`zpool set
+the newest.  One whose `xattr` was never set gets the default of the system it
+is restored with (attributes in the files' own records, or in directories):
+the files and their attributes stay the same.  Properties set on a pool's devices (`zpool set
 PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
 
 FreeBSD reads no path of 1,024 bytes or more.  A backup reads the files below

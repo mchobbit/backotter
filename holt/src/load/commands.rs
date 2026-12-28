@@ -3891,16 +3891,23 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     }
     for (k, word, class) in [("l2cache", "cache device", "cache"), ("spares", "hot spare", "spare")] {
         if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
-            let mut left = Vec::new();
+            // (A label of such a device may have no pool's name.)
+            let unproven = |n: &str, v: &Value| {
+                let src = names.src_of_path(&path(n, v)).filter(|_| !vdev_gone(names, v, n));
+                src.and_then(|d| names.layout.content(&d)).is_some_and(|c| c.get_str("type") == Some("zfs_member"))
+            };
+            let mut left = [Vec::new(), Vec::new()];
             kids.retain(|(n, v)| {
                 let g = gone(n, v);
                 if g {
-                    left.push(path(n, v));
+                    left[usize::from(unproven(n, v))].push(path(n, v));
                 }
                 !g
             });
-            if !left.is_empty() {
-                said.push(format!("ZFS pool {pool}: its {word} {} was gone or empty when the dump was made, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+            for (left, was) in left.iter().zip([GONE, "was not in use when the dump was made and is not proven to be this pool's"]) {
+                if !left.is_empty() {
+                    said.push(format!("ZFS pool {pool}: its {word} {} {was}, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+                }
             }
         }
     }

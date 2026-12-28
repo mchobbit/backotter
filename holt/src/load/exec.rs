@@ -142,6 +142,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     let mut open = got.len();
     let mut seen = 0;
     let mut silence = Silence::new();
+    let mut disks = Watched::new(sys, c.archiver);
     let waited = wait_passing_term(&mut child.child, &mut || {
         for (is_err, piece) in rx.try_iter() {
             silence.broken();
@@ -154,6 +155,10 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             for l in outage_lines(&got[1], &mut seen) {
                 eprintln!("bko-holt load: {l}");
             }
+        }
+        if let Some(text) = disks.gone() {
+            log_line(log, &text);
+            eprintln!("bko-holt load: {text}");
         }
         if let Some(secs) = silence.due() {
             let text = silent_text(c, secs);
@@ -343,6 +348,60 @@ fn outage_lines(err: &[u8], seen: &mut usize) -> Vec<String> {
         .filter(|l| l.contains("the repository doesn't answer") || l.contains("the repository answers again"))
         .map(|l| plan::text_repo_redacted(l.trim_end()).into_owned())
         .collect()
+}
+
+/// The disks this session's load wrote, watched while a command runs: a ZFS
+/// pool whose disk is pulled out waits for it for good, and the archiver or
+/// a boot step with it, which not even SIGKILL ends (FreeBSD 15.1).  Nothing
+/// said why nothing came any more.
+struct Watched {
+    nodes: Vec<(String, std::path::PathBuf)>,
+    looked: Instant,
+    /// How many looks in a row must miss one: with the archiver, one; with
+    /// another command, three, as it may stop an array and make it again.
+    looks: u32,
+    missed: u32,
+}
+
+/// How often `Watched` looks.
+const WATCH: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+impl Watched {
+    /// Those with a partition record and a node in /dev now.
+    fn new(sys: &Sys, archiver: bool) -> Self {
+        let records = std::fs::read_dir(sys.p(&super::target::table_record("")));
+        let names = records.into_iter().flatten().flatten();
+        let nodes = names
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .map(|n| (sys.p(&format!("/dev/{n}")), n))
+            .filter(|(p, _)| p.exists())
+            .map(|(p, n)| (n, p))
+            .collect();
+        Self {
+            nodes,
+            looked: Instant::now(),
+            looks: if archiver { 1 } else { 3 },
+            missed: 0,
+        }
+    }
+
+    /// What to say of one that isn't there any more, once.
+    fn gone(&mut self) -> Option<String> {
+        if self.nodes.is_empty() || self.looked.elapsed() < WATCH {
+            return None;
+        }
+        self.looked = Instant::now();
+        let Some(i) = self.nodes.iter().position(|(_, p)| !p.exists()) else {
+            self.missed = 0;
+            return None;
+        };
+        self.missed += 1;
+        if self.missed < self.looks {
+            return None;
+        }
+        let (name, _) = self.nodes.remove(i);
+        Some(format!("the target disk {name} isn't there any more: it was pulled out, or it failed.  If this doesn't end by itself within a minute, restart this system (with the power button if need be), check the disk, then start again"))
+    }
 }
 
 /// Waits for CHILD, `run_cmd`'s command, with TICK at each look.  A SIGTERM
@@ -963,6 +1022,7 @@ fn run_cmd_json_out(
     // When the child was seen to have ended.
     let mut ended: Option<Instant> = None;
     let mut silence = Silence::new();
+    let mut disks = Watched::new(sys, c.archiver);
     // Standard output's lines in order, each marked when it is one of the
     // archiver's status lines; standard error as it came.
     let mut stdout: Vec<(Vec<u8>, bool)> = Vec::new();
@@ -1040,6 +1100,19 @@ fn run_cmd_json_out(
                 stderr.extend_from_slice(&l);
             }
             None => {}
+        }
+        if let Some(text) = disks.gone() {
+            log_line(log, &text);
+            ev.emit(
+                jsonout::event("warning")
+                    .set("stage", stage)
+                    .set("n", at.n)
+                    .set("source", "cmd")
+                    .set("text", text)
+                    .set("item", Value::Null)
+                    .set("now", true)
+                    .build(),
+            );
         }
         if let Some(p) = pending {
             if sent.is_none_or(|t| t.elapsed() >= progress_every(t0.elapsed())) {
@@ -7648,6 +7721,31 @@ mod tests {
         assert!(outage_lines(&err, &mut seen).is_empty());
     }
 
+    /// A disk pulled out while the archiver runs is said at once, once.
+    #[test]
+    fn a_target_disk_that_goes_away_is_said_while_the_copy_runs() {
+        let t = crate::testutil::Tree::new("load-exec-watched");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        for d in ["vdb", "vdc", "old"] {
+            t.file(&super::super::target::table_record(d), "");
+        }
+        t.file("/dev/vdb", "").file("/dev/vdc", "");
+        let mut other = Watched::new(&s, false);
+        let mut w = Watched::new(&s, true);
+        assert_eq!(w.nodes.len(), 2);
+        assert_eq!(w.gone(), None);
+        std::fs::remove_file(t.p("/dev/vdc")).unwrap();
+        assert!(w.gone().unwrap().starts_with("the target disk vdc isn't there any more"));
+        assert_eq!(w.gone(), None);
+        // Another command than the archiver may stop an array and make it again.
+        assert_eq!((other.gone(), other.gone()), (None, None));
+        t.file("/dev/vdc", "");
+        assert_eq!(other.gone(), None);
+        std::fs::remove_file(t.p("/dev/vdc")).unwrap();
+        assert_eq!((other.gone(), other.gone()), (None, None));
+        assert!(other.gone().unwrap().contains("vdc"));
+    }
+
     /// The target disk fails or is pulled out in the middle of the copy:
     /// FreeBSD unmounts its UFS, and the backup isn't to blame.
     #[test]
@@ -7677,6 +7775,29 @@ mod tests {
                 && e.contains("The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more."),
             "{e}"
         );
+    }
+
+    /// Ubuntu Core and Tiny Hat mount nothing at --target itself: a copy
+    /// that fails there with everything mounted isn't the disk's fault.
+    #[test]
+    fn a_failed_copy_without_a_mount_at_the_target_is_not_the_disks() {
+        for guest in ["uc24", "tinyhat64"] {
+            let p = format!("{}/tests/corpus/{guest}/src.json", env!("CARGO_MANIFEST_DIR"));
+            let l = Layout::from_json(crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+            let (t, s) = blank_rescue(&format!("load-exec-gone-{guest}"), 1 << 28);
+            let o = opts_of(&["--map", &format!("{}=vdb", l.disks[0].name)]);
+            let points = {
+                let p = super::super::target::prepare(&l, &o, &s);
+                super::super::commands::build(&p.layout, &o, &p.mapping).mount_points
+            };
+            assert!(!points.is_empty() && !points.contains(&o.target), "{guest}: {points:?}");
+            let line = |i: usize, p: &String| format!("{} 1 0:{} / {p} rw - tmpfs none rw\n", 50 + i, 50 + i);
+            let all: String = points.iter().enumerate().map(|(i, p)| line(i, p)).collect();
+            t.file("/proc/self/mountinfo", all.as_str());
+            assert_eq!(target_gone(&l, &o, &s), None, "{guest}");
+            t.file("/proc/self/mountinfo", "");
+            assert!(target_gone(&l, &o, &s).is_some(), "{guest}");
+        }
     }
 
     /// A copy with the targets' file systems not mounted (the mount stage
@@ -7777,29 +7898,6 @@ mod tests {
         let ran: RefCell<Vec<String>> = RefCell::new(Vec::new());
         // (sfdisk's table as the reguid test writes it, for partition's
         // read-back; and at Haiku's raw node, for the restart mark's heads.)
-    /// Ubuntu Core and Tiny Hat mount nothing at --target itself: a copy
-    /// that fails there with everything mounted isn't the disk's fault.
-    #[test]
-    fn a_failed_copy_without_a_mount_at_the_target_is_not_the_disks() {
-        for guest in ["uc24", "tinyhat64"] {
-            let p = format!("{}/tests/corpus/{guest}/src.json", env!("CARGO_MANIFEST_DIR"));
-            let l = Layout::from_json(crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
-            let (t, s) = blank_rescue(&format!("load-exec-gone-{guest}"), 1 << 28);
-            let o = opts_of(&["--map", &format!("{}=vdb", l.disks[0].name)]);
-            let points = {
-                let p = super::super::target::prepare(&l, &o, &s);
-                super::super::commands::build(&p.layout, &o, &p.mapping).mount_points
-            };
-            assert!(!points.is_empty() && !points.contains(&o.target), "{guest}: {points:?}");
-            let line = |i: usize, p: &String| format!("{} 1 0:{} / {p} rw - tmpfs none rw\n", 50 + i, 50 + i);
-            let all: String = points.iter().enumerate().map(|(i, p)| line(i, p)).collect();
-            t.file("/proc/self/mountinfo", all.as_str());
-            assert_eq!(target_gone(&l, &o, &s), None, "{guest}");
-            t.file("/proc/self/mountinfo", "");
-            assert!(target_gone(&l, &o, &s).is_some(), "{guest}");
-        }
-    }
-
         let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
             ran.borrow_mut().push(c.argv.join(" "));
             if c.argv.first().is_some_and(|p| p == "sfdisk") {

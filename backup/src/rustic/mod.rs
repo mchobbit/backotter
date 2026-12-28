@@ -31,6 +31,7 @@ pub use argv::{AddFile, Backup, Cache, Glob, ReadData, TagChange, UNCHECKED};
 pub use exec::End;
 pub use parse::{Findings, PackFinding, PackTrouble, PruneSaid, RepoConfig, Snapshot};
 
+use crate::program::Program;
 use exec::{Call, Ran};
 use local::{Drive, LocalDrive, PackRead};
 use redact::Redactor;
@@ -325,7 +326,7 @@ pub enum Probe {
 
 /// The driver: one rustic-bko, one repository, one password.
 pub struct Rustic {
-    exe: PathBuf,
+    exe: Program,
     globals: argv::Globals,
     repo: Repo,
     /// The drive a local repository is on.
@@ -349,8 +350,8 @@ impl std::fmt::Debug for Rustic {
 }
 
 impl Rustic {
-    /// The driver for EXE (the bundle's rustic-bko), its empty profile
-    /// made in `WORK_DIR` (the run's private directory, made 0700 when it
+    /// The driver for EXE (the bundle's rustic-bko, its checked copy), its
+    /// empty profile made in `WORK_DIR` (the run's private directory, made 0700 when it
     /// isn't there; its parent must be), `PASSWORD_FILE` read by rustic-bko
     /// (never here), REPO and CACHE.
     ///
@@ -358,17 +359,17 @@ impl Rustic {
     ///
     /// A path that can't be given, or the profile can't be made.
     pub fn new(
-        exe: impl Into<PathBuf>,
+        exe: impl Into<Program>,
         work_dir: &Path,
         password_file: impl Into<PathBuf>,
         repo: Repo,
         cache: Cache,
     ) -> Result<Self, String> {
         let exe = exe.into();
-        if !exe.is_absolute() {
+        if !exe.name().is_absolute() {
             return Err(format!(
                 "rustic-bko {}: not an absolute path",
-                exe.display()
+                exe.name().display()
             ));
         }
         crate::state::write_file(work_dir, PROFILE, b"")?;
@@ -447,8 +448,9 @@ impl Rustic {
         &self.repo
     }
 
+    /// What starts it.
     pub fn exe(&self) -> &Path {
-        &self.exe
+        self.exe.start()
     }
 
     fn env(&self, with_repo: bool) -> Vec<(String, String)> {

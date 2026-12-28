@@ -1,0 +1,266 @@
+//! Where the bundle is installed (docs/design/distribution.md, build step
+//! DI1): one of two known folders, never another.
+//!
+//! - `/usr/local/lib/backotter`: `bko-backup setup`, run from an unpacked
+//!   tarball, copies the bundle there.
+//! - `/usr/libexec/backotter`: a `.deb` or `.rpm` owns it.
+//!
+//! A command uses the bundle of the folder its own program is in.  A
+//! program that runs from elsewhere (an unpacked tarball, a build under
+//! test) uses the installed bundle, and says so when it is of another
+//! version; where both folders
+//! hold one, it is refused, since neither is the plain answer.  `setup`
+//! takes the package's bundle where it is, or puts its own in
+//! `/usr/local/lib/backotter`; it refuses to work with both, or to add the
+//! second.
+
+use super::bundle::{HOLT, RUSTIC, SUMS};
+use crate::exit::{Exit, Stop};
+use crate::setup::install::BACKUP;
+use std::path::{Path, PathBuf};
+
+/// Where setup installs the tarball's bundle (decision 4, open question 2).
+pub const LOCAL: &str = "/usr/local/lib/backotter";
+/// The package's bundle.
+pub const PACKAGE: &str = "/usr/libexec/backotter";
+/// Where setup links the tarball's bko-backup, for people to type (the
+/// package has a link of its own, `/usr/sbin/bko-backup`).
+pub const SBIN: &str = "/usr/local/sbin";
+
+/// Whose bundle a folder holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Setup's, from a tarball.
+    Local,
+    /// A package manager's.
+    Package,
+}
+
+/// The two folders (a test gives its own).
+#[derive(Debug, Clone)]
+pub struct Places {
+    pub local: PathBuf,
+    pub package: PathBuf,
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Places {
+            local: LOCAL.into(),
+            package: PACKAGE.into(),
+        }
+    }
+}
+
+/// Whether DIR holds an installed bundle, or a part of one.
+fn there(dir: &Path) -> bool {
+    [BACKUP, HOLT, RUSTIC, SUMS].iter().any(|n| {
+        !matches!(std::fs::symlink_metadata(dir.join(n)), Err(e)
+            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+    })
+}
+
+/// The folder beside DIR that setup writes a new bundle in, and that holds
+/// the earlier one, on its way out, once the two have changed places.
+pub fn beside(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    Some(dir.with_file_name(format!(".{name}.new")))
+}
+
+/// DIR, the links on its way resolved, DIR itself there or not.
+fn resolved(dir: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dir).ok().or_else(|| {
+        Some(
+            std::fs::canonicalize(dir.parent()?)
+                .ok()?
+                .join(dir.file_name()?),
+        )
+    })
+}
+
+fn refused(code: &'static str, text: String) -> Stop {
+    Stop::new(Exit::Refused, code, text)
+}
+
+impl Places {
+    /// Which of the two folders EXE, a running program's file, is in, links
+    /// resolved (`/usr/local` may be one).  Its name isn't looked at: the
+    /// file may have been replaced since it started, by a setup in the
+    /// folder `beside` too.
+    pub fn kind_of(&self, exe: &Path) -> Option<Kind> {
+        let folder = exe.parent()?;
+        let real = resolved(folder);
+        let is = |known: &Path| folder == known || (real.is_some() && resolved(known) == real);
+        if is(&self.package) {
+            Some(Kind::Package)
+        } else if is(&self.local) || beside(&self.local).is_some_and(|b| is(&b)) {
+            Some(Kind::Local)
+        } else {
+            None
+        }
+    }
+
+    pub fn folder(&self, k: Kind) -> &Path {
+        match k {
+            Kind::Local => &self.local,
+            Kind::Package => &self.package,
+        }
+    }
+
+    /// The bundle's folder for every command but setup, run as EXE, and
+    /// whether EXE is that bundle's own.  With none installed, the
+    /// tarball's: its check then says what to do.
+    ///
+    /// # Errors
+    ///
+    /// Exit 3: EXE is in neither folder, and both hold a bundle.
+    pub fn for_command(&self, exe: &Path) -> Result<(PathBuf, bool), Stop> {
+        if let Some(k) = self.kind_of(exe) {
+            return Ok((self.folder(k).to_path_buf(), true));
+        }
+        // DECISION(bundle-from-elsewhere): a bko-backup that isn't an installed one uses the
+        // one installed bundle, and says so when it is another version's; with two
+        // installed it is refused.
+        // Alternative: refuse it always (a build under test then needs an install).
+        // Default, not asked.
+        match (there(&self.local), there(&self.package)) {
+            (true, true) => Err(refused(
+                "two_bundles",
+                format!(
+                    "{} isn't an installed bko-backup, and two are: run {} or {}",
+                    exe.display(),
+                    self.local.join(BACKUP).display(),
+                    self.package.join(BACKUP).display()
+                ),
+            )),
+            (false, true) => Ok((self.package.clone(), false)),
+            _ => Ok((self.local.clone(), false)),
+        }
+    }
+
+    /// Whose bundle setup, run as EXE, sets up.
+    ///
+    /// # Errors
+    ///
+    /// Exit 3: both folders hold a bundle; or EXE isn't the package's, and
+    /// the package's is there.
+    pub fn for_setup(&self, exe: &Path) -> Result<Kind, Stop> {
+        let kind = self.kind_of(exe).unwrap_or(Kind::Local);
+        let (local, package) = (self.local.display(), self.package.display());
+        if !there(&self.package) {
+            return Ok(kind);
+        }
+        // DECISION(one-bundle): setup takes neither when both are installed, nor adds the
+        // second; the message says how to keep either. Alternative: remove the other one.
+        // User, 2026-12-28.
+        if there(&self.local) {
+            return Err(refused(
+                "two_bundles",
+                format!(
+                    "BackOtter is installed twice: a tarball's in {local}, a package's in {package}. Keep one. \
+                     The package's: remove {local} and the link {SBIN}/{BACKUP}, then run `{package}/{BACKUP} setup`. \
+                     The tarball's: remove the package with the system's package manager, then run setup again. \
+                     Setup keeps the settings, and has the daily runs start the one kept"
+                ),
+            ));
+        }
+        if kind == Kind::Local {
+            return Err(refused(
+                "package_installed",
+                format!(
+                    "BackOtter's package is installed, in {package}: this setup would add a second one in {local}. \
+                     Run `{package}/{BACKUP} setup`, or remove the package first"
+                ),
+            ));
+        }
+        Ok(kind)
+    }
+}
+
+/// What to do about a bundle in DIR that isn't whole.
+pub fn install_again(dir: &Path) -> &'static str {
+    if dir == Path::new(PACKAGE) {
+        "install the backotter package again"
+    } else {
+        "install the bundle (`bko-backup setup`, run from its unpacked tarball)"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+
+    #[test]
+    fn which_folder() {
+        let t = bko_holt::testutil::TempDir::new("bkob-place");
+        let d = std::fs::canonicalize(t.path()).unwrap();
+        // /usr/local a link, as an ostree system's.
+        std::fs::create_dir_all(d.join("var/usrlocal/lib/backotter")).unwrap();
+        std::os::unix::fs::symlink("var/usrlocal", d.join("local")).unwrap();
+        let p = Places {
+            local: d.join("local/lib/backotter"),
+            package: d.join("libexec/backotter"),
+        };
+        let real = d.join("var/usrlocal/lib/backotter/bko-backup");
+        assert_eq!(p.kind_of(&real), Some(Kind::Local));
+        assert_eq!(p.kind_of(&p.local.join("bko-backup")), Some(Kind::Local));
+        // Replaced, or gone with its folder, since it started.
+        let gone = p.package.join("bko-backup (deleted)");
+        assert_eq!(p.kind_of(&gone), Some(Kind::Package));
+        // The earlier bundle's, which a setup has just replaced.
+        let old = d.join("var/usrlocal/lib/.backotter.new/bko-backup (deleted)");
+        assert_eq!(p.kind_of(&old), Some(Kind::Local));
+        for other in ["", "/", "/bko-backup"] {
+            assert_eq!(p.kind_of(Path::new(other)), None, "{other}");
+        }
+        let elsewhere = d.join("unpacked/linux-amd64/bko-backup");
+        put(elsewhere.parent().unwrap(), "bko-backup");
+        assert_eq!(p.kind_of(&elsewhere), None);
+        assert_eq!(p.kind_of(&d.join("libexec/bko-backup")), None);
+
+        // None installed: the tarball's folder, for setup too.
+        let local = || (p.local.clone(), false);
+        assert_eq!(p.for_command(&elsewhere).unwrap(), local());
+        assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
+        // The tarball's alone.
+        put(&p.local, SUMS);
+        assert_eq!(p.for_command(&elsewhere).unwrap(), local());
+        assert_eq!(p.for_command(&real).unwrap(), (p.local.clone(), true));
+        assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
+        assert_eq!(p.for_setup(&real).unwrap(), Kind::Local);
+        // An empty folder a package left is none.
+        std::fs::create_dir_all(&p.package).unwrap();
+        assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
+        // Both, one of them in part.
+        put(&p.package, "bko-holt");
+        let theirs = p.package.join("bko-backup");
+        for exe in [&elsewhere, &real, &theirs] {
+            let e = p.for_setup(exe).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "two_bundles"));
+            for part in [&p.local, &p.package] {
+                assert!(e.text.contains(&part.display().to_string()), "{e:?}");
+            }
+        }
+        let e = p.for_command(&elsewhere).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Refused, "two_bundles"));
+        // An installed one's own runs go on with its own.
+        assert_eq!(p.for_command(&real).unwrap(), (p.local.clone(), true));
+        assert_eq!(p.for_command(&theirs).unwrap(), (p.package.clone(), true));
+        // The package's alone.
+        std::fs::remove_file(p.local.join(SUMS)).unwrap();
+        assert_eq!(p.for_setup(&theirs).unwrap(), Kind::Package);
+        let there = (p.package.clone(), false);
+        assert_eq!(p.for_command(&elsewhere).unwrap(), there);
+        for exe in [&elsewhere, &real] {
+            let e = p.for_setup(exe).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "package_installed"));
+            let run = format!("`{} setup`", theirs.display());
+            assert!(e.text.contains(&run), "{e:?}");
+        }
+    }
+}

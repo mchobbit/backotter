@@ -3923,6 +3923,72 @@ fn an_only_copy_of_several_lvs_asks_about_each() {
     }
 }
 
+/// Those beside a system that is backed up as its own partitions (2026-12-28, on
+/// KDE Linux): mounted they are in no backup either, so nothing says to mount
+/// them.  Each has its way through.
+#[test]
+fn an_only_copy_of_several_lvs_beside_an_own_tree_has_a_way_through() {
+    let own = |dev: &str, ty: &str| {
+        format!(r#"{{"code": "only_copy", "text": "x", "dev": "{dev}", "target": "sdb", "type": "{ty}", "mount": "", "why": "unmounted", "way": null, "undated": true}}"#)
+    };
+    let all = [own("nas/vault", "crypto_LUKS"), own("nas/member", "linux_raid_member"), own("nas/data", "ext4")];
+    let json = all[0].replace(r#""undated""#, &format!(r#""lvs": [{}], "undated""#, all.join(", ")));
+    let p = plan::problem(&crate::json::parse(&json).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes, Reply::Yes, Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+    assert!(help.contains(&one_spaced(s::ONLY_COPY_LVS_APART_TODO)) && !help.contains("mount them"), "{help}");
+    for (n, dev) in ["nas/vault", "nas/member", "nas/data"].into_iter().enumerate() {
+        let q = one_spaced(&ui.flat("Erase its only copy?", n));
+        assert!(q.contains(&format!("Erase {dev} and restore it empty?")) && q.contains("Enter: No | Esc: no"), "{q}");
+        assert!(q.contains("a new backup of this system wouldn't have them, mounted or not") && !q.contains("mount it and"), "{q}");
+    }
+    assert_eq!(t.app.accept_empty, ["nas/vault", "nas/member", "nas/data"]);
+}
+
+/// One whose old disk may be left out instead (`disks`, 2026-12-28): a second fix
+/// asks that, saying that the raw volume's image isn't written then, and a yes
+/// goes on every load.  Without `disks` there is no such fix.
+#[test]
+fn an_only_copys_disk_may_be_left_out_instead() {
+    let one = r#"{"code": "only_copy", "text": "nas/vault: its LUKS container is on /dev/sdb1; or give --leave-out-disk sdb", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "", "why": "unmounted", "way": null, "disks": ["sdb"], "os": "KDE Linux", "images": [{"name": "nas/blob", "disks": ["sdb"]}]}"#;
+    let own = r#"{"code": "only_copy", "text": "x", "dev": "nas/vault", "target": "sdb", "why": "unmounted", "way": null, "disks": ["sdb"]}"#;
+    let several = one.replace(r#""way": null"#, &format!(r#""way": null, "lvs": [{own}, {}]"#, own.replace("vault", "data")));
+    let title = "Problem: the plan has a problem";
+    for json in [one, &several] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(21), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let help = one_spaced(&ui.whole(title, 0));
+            let buttons = ui.flat(title, 0);
+            assert!(buttons.contains("< It may be erased >") && buttons.contains("< Leave the disk out >"), "{buttons}");
+            assert!(help.contains(&one_spaced(s::OR_LEAVE_OUT_TODO)), "{help}");
+            let q = one_spaced(&ui.flat("Leave a disk out?", 0));
+            assert!(q.contains("The backup of this KDE Linux system") && q.contains("only the image of the volume nas/blob"), "{q}");
+            assert!(q.contains("so not that image either, which stays in the backup.") && q.contains("Enter: No | Esc: no"), "{q}");
+            assert_eq!(t.app.leave_out, if yes { vec!["sdb"] } else { vec![] });
+            assert!(t.app.accept_empty.is_empty());
+        }
+        // The first fix is as it was.
+        let mut t = disks_t("app-lovelace", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::No]]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+        ui.done();
+        assert!(ui.titles().iter().any(|x| x == "Erase its only copy?"), "{:?}", ui.titles());
+    }
+    let p = plan::problem(&crate::json::parse(&one.replace(r#""disks": ["sdb"], "os""#, r#""os""#)).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::No]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    let help = one_spaced(&ui.whole(title, 0));
+    assert!(!ui.flat(title, 0).contains("Leave the disk out") && !help.contains("Or leave the old disk out"), "{help}");
+}
+
 /// An md array with a partition that nothing mounted (`partitions`), and a closed
 /// container on an LV (2026-12-28): each is asked about by its name, and a yes
 /// accepts it.  The array's question names the partition and not that the array

@@ -148,7 +148,8 @@ fn rc_flags_var(provider: &str) -> Option<String> {
 
 /// The key files that unlock a provider known by any of `names`, in order:
 /// loader.conf's `geli_X_keyfileN_name` (N's order, for a boot provider), then
-/// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`); and
+/// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`, or in
+/// fstab: `Source::read`); and
 /// whether rc.d/geli attaches it with -p (no passphrase).
 pub fn keyfiles(
     names: &[String],
@@ -246,6 +247,20 @@ impl Source {
                 rc.retain(|(x, _): &(String, String)| *x != k);
                 rc.push((k, v));
             }
+        }
+        // rc.subr's geli_make_list: the providers fstab mounts at each start,
+        // then geli_devices.  (Not the root's, which the loader opens.)
+        let fstab = crate::mounts::parse_fstab(&sys.read("/etc/fstab").unwrap_or_default());
+        let mut devices: Vec<String> = fstab
+            .iter()
+            .filter(|e| e.spec.ends_with(".eli") && e.vfstype != "swap" && e.file != "/")
+            .filter(|e| e.options != "sw" && !e.options.contains("noauto"))
+            .map(|e| e.spec.clone())
+            .collect();
+        if !devices.is_empty() {
+            let set = rc.iter().position(|(k, _)| k == "geli_devices");
+            devices.extend(set.map(|i| rc.remove(i).1));
+            rc.push(("geli_devices".into(), devices.join(" ")));
         }
         Self {
             attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
@@ -3129,7 +3144,6 @@ pub(crate) mod tests {
     /// provider only fstab names is attached with its `geli_X_flags`' -k
     /// too: the dump records that key file, and load sets it.
     #[test]
-    #[ignore = "other-3: a provider-only GELI key file is not set back"]
     fn key_files_of_a_provider_only_fstab_lists() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file("/etc/rc.conf", "geli_vtbd1p1_flags=\"-k /root/data.key\"\n");

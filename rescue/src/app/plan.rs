@@ -547,32 +547,7 @@ pub struct PlanCmd {
     pub stdin_bytes: Option<u64>,
 }
 
-/// How far a disk may differ before the screens stop offering a change by
-/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
-/// up to this, an offer; beyond it, the user's decision (smaller) or the
-/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
-pub const OFFER_PCT: f64 = 10.0;
-
-/// The verdicts this knows (holt-json.md, "Disks of another size").
-pub const VERDICTS: &[&str] = &[
-    "same",
-    "smaller_slack",
-    "smaller",
-    "bigger",
-    "data_wont_fit",
-    "cant_resize",
-    "beyond_limit",
-];
-
-fn f64_of(v: &Value, k: &str) -> Option<f64> {
-    match v.get(k)? {
-        Value::Float(f) => Some(*f),
-        Value::UInt(u) => Some(*u as f64),
-        Value::Int(i) => Some(*i as f64),
-        _ => None,
-    }
-}
-
+/// What the screens show of a plan document.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub ok: bool,
@@ -608,21 +583,15 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// This computer's disk of that kernel name.
     pub fn candidate(&self, node: &str) -> Option<&Disk> {
         self.candidates.iter().find(|c| c.node == node)
     }
 
     /// The disk this plan puts old disk `source` on.
     pub fn target_of(&self, source: &str) -> Option<&Disk> {
-        let node = self
-            .disks
-            .iter()
-            .find(|p| p.source.name == source)?
-            .target
-            .as_ref()?
-            .node
-            .clone();
-        self.candidate(&node)
+        let pair = self.disks.iter().find(|p| p.source.name == source)?;
+        self.candidate(&pair.target.as_ref()?.node)
     }
 
     /// `NOT_IN_BACKUP`'s problem, when it names a disk.
@@ -637,7 +606,7 @@ impl Plan {
     pub fn room_notes(&self) -> impl Iterator<Item = &Problem> {
         ["live_may_not_fit", "snapshots_may_not_fit"]
             .into_iter()
-            .flat_map(|c| self.notes.iter().filter(move |n| n.code == c))
+            .flat_map(|code| self.notes.iter().filter(move |n| n.code == code))
     }
 
     /// The problems of these codes.
@@ -650,269 +619,288 @@ impl Plan {
 
 /// The plan document, once it is one this reads.
 pub fn read_plan(v: &Value) -> Result<Plan, String> {
+    // autorewritten
+    // Of several errors the first is given, so these four stay in this order.
     if v.get_u64("schema") != Some(PLAN_SCHEMA) {
-        return Err(format!(
-            "a plan of schema {:?}",
-            v.get("schema").map(Value::compact)
-        ));
+        let schema = v.get("schema").map(Value::compact);
+        return Err(format!("a plan of schema {schema:?}"));
     }
-    let size = |x: &Value| -> Size {
-        Size {
-            source: st(x, "source").unwrap_or_default(),
-            verdict: st(x, "verdict").unwrap_or_default(),
-            fit_pct: x.get_u64("fit_pct"),
-            change_pct: f64_of(x, "change_pct"),
-            partition: st(x, "partition"),
-            mount: st(x, "mount"),
-            old_bytes: x.get_u64("old_bytes"),
-            new_bytes: x.get_u64("new_bytes"),
-            used_bytes: x.get_u64("used_bytes"),
-            needed_bytes: x.get_u64("needed_bytes"),
-            most_bytes: x.get_u64("most_bytes"),
-            data_fits: x.get_bool("data_fits"),
-            reason: st(x, "reason"),
-            why: st(x, "why"),
-            grow_to: x
-                .get("grow")
-                .filter(|g| g.get_bool("possible") == Some(true))
-                .and_then(|g| g.get_u64("to_bytes")),
-            grow_why: x
-                .get("grow")
-                .filter(|g| g.get_bool("possible") == Some(false))
-                .and_then(|g| st(g, "why")),
-            grow_stays: x
-                .get("grow")
-                .filter(|g| g.get_bool("possible") == Some(true))
-                .and_then(|g| st(g, "mount_stays")),
-            grow_unused: x
-                .get("grow")
-                .filter(|g| g.get_bool("possible") == Some(true))
-                .and_then(|g| g.get_u64("unused_bytes"))
-                .unwrap_or(0),
-            grow_lv: x
-                .get("grow")
-                .filter(|g| g.get_bool("possible") == Some(true))
-                .and_then(|g| g.get("lv"))
-                .filter(|l| l.as_object().is_some())
-                .map(|l| GrowLv {
-                    possible: l.get_bool("possible") == Some(true),
-                    name: st(l, "name"),
-                    mount: st(l, "mount"),
-                    old_bytes: l.get_u64("old_bytes"),
-                    to_bytes: l.get_u64("to_bytes"),
-                    why: st(l, "why"),
-                    luks: l.get_bool("luks") == Some(true),
-                }),
-            fill: x.get_bool("fill") == Some(true),
-        }
-    };
-    let disk = |x: &Value| -> Result<Disk, String> {
-        let node = st(x, "node")
-            .filter(|n| !n.is_empty())
-            .ok_or("a disk with no node")?;
-        Ok(Disk {
-            path: st(x, "path").unwrap_or_else(|| format!("/dev/{node}")),
-            node,
-            by_id: st(x, "by_id"),
-            size_bytes: x.get_u64("size_bytes").unwrap_or(0),
-            model: st(x, "model"),
-            serial: st(x, "serial").filter(|s| !s.trim().is_empty()),
-            serial_shared: x.get_bool("serial_shared") == Some(true),
-            target_of: st(x, "target_of"),
-            blank: x.get_bool("blank") == Some(true),
-            unread: st(x, "unread"),
-            contents: x
-                .arr_at(&["contents"])
-                .iter()
-                .map(|c| Content {
-                    dev: st(c, "dev").unwrap_or_default(),
-                    kind: st(c, "type"),
-                    label: st(c, "label"),
-                    size_bytes: c.get_u64("size_bytes"),
-                    used_bytes: c.get_u64("used_bytes"),
-                })
-                .collect(),
-            // A refusal whose shape isn't known refuses all the same.
-            refused: match x.get("refused") {
-                None | Some(Value::Null) => None,
-                Some(r) => Some((
-                    st(r, "code").unwrap_or_else(|| "unknown".into()),
-                    st(r, "text").unwrap_or_default(),
-                )),
-            },
-            sizes: x.arr_at(&["sizes"]).iter().map(size).collect(),
-        })
-    };
-    let mut disks = Vec::new();
-    for p in v.arr_at(&["disks"]) {
-        let s = p.get("source").ok_or("a disk with no source")?;
-        let largest = s
-            .get("largest")
-            .filter(|l| !matches!(l, Value::Null))
-            .map(|l| Largest {
-                partition: st(l, "partition"),
-                size_bytes: l.get_u64("size_bytes"),
-                mount: st(l, "mount"),
-                used_bytes: l.get_u64("used_bytes"),
-            });
-        let source = Source {
-            name: st(s, "name")
-                .filter(|n| !n.is_empty())
-                .ok_or("an old disk with no name")?,
-            size_bytes: s.get_u64("size_bytes").unwrap_or(0),
-            model: st(s, "model"),
-            serial: st(s, "serial").filter(|x| !x.trim().is_empty()),
-            mounts: strs(s, "mounts"),
-            system: s.get_bool("system").unwrap_or(false),
-            largest,
-        };
-        let target = match p.get("target") {
-            None | Some(Value::Null) => None,
-            Some(t) => Some(Target {
-                node: st(t, "node").ok_or("a target with no node")?,
-                matched_by: st(t, "matched_by").unwrap_or_default(),
-                same_identity: t.get_bool("same_identity") == Some(true),
-                // Missing is written: the serials are asked for it.
-                will_erase: t.get_bool("will_erase") != Some(false),
-                writes: strs(t, "writes"),
-            }),
-        };
-        disks.push(Pair { source, target });
-    }
-    let candidates = v
-        .arr_at(&["candidates"])
-        .iter()
-        .map(disk)
-        .collect::<Result<Vec<_>, _>>()?;
-    let keys = v
-        .arr_at(&["keys"])
-        .iter()
-        .map(|k| Key {
-            group: st(k, "group").unwrap_or_default(),
-            kind: st(k, "kind").unwrap_or_default(),
-            names: strs(k, "names"),
-            devices: strs(k, "devices"),
-            holds: strs(k, "holds"),
-            unlock: st(k, "unlock").unwrap_or_default(),
-            new_ok: k.get_bool("new_ok") == Some(true),
-            min_bytes: k.get_u64("min_bytes").unwrap_or(1),
-            max_bytes: k.get_u64("max_bytes").unwrap_or(512),
-        })
-        .collect();
-    let reformat = v
-        .arr_at(&["reformat"])
-        .iter()
-        .map(|r| Reformat {
-            mount: st(r, "mount").unwrap_or_default(),
-            kind: st(r, "type").unwrap_or_default(),
-            to: match r.get("to") {
-                Some(Value::Obj(kv)) => kv
-                    .iter()
-                    .map(|(t, why)| match why {
-                        Value::Null => (t.clone(), None),
-                        w => (
-                            t.clone(),
-                            Some(st(w, "text").unwrap_or_else(|| "bko-holt refuses it".into())),
-                        ),
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
-        })
-        .collect();
-    let fit = v
-        .arr_at(&["fit"])
-        .iter()
-        .map(|f| {
-            let part = f.get("partition").filter(|p| !matches!(p, Value::Null));
-            Fitted {
-                disk: st(f, "disk").unwrap_or_default(),
-                target: st(f, "target").unwrap_or_default(),
-                sector: f.get_u64("sector").unwrap_or(512),
-                old_sectors: part.and_then(|p| p.get_u64("old_sectors")),
-                new_sectors: part.and_then(|p| p.get_u64("new_sectors")),
-                lv: f
-                    .get("lv")
-                    .filter(|l| l.as_object().is_some())
-                    .and_then(|l| {
-                        Some(FittedLv {
-                            name: st(l, "name")?,
-                            mount: st(l, "mount"),
-                            old_bytes: l.get_u64("old_bytes")?,
-                            new_bytes: l.get_u64("new_bytes")?,
-                        })
-                    }),
-            }
-        })
-        .collect();
-    let coded = |k: &str| -> Vec<Problem> { v.arr_at(&[k]).iter().map(problem).collect() };
-    let source = v.get("source");
+    let disks = each(v, "disks", pair)?;
+    let candidates = each(v, "candidates", disk)?;
+    let plan_sha256 = st(v, "plan_sha256")
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("no plan_sha256")?;
+
+    let source = v.get("source").unwrap_or(&Value::Null);
+    let here = v.get("here").unwrap_or(&Value::Null);
     Ok(Plan {
         ok: v.get_bool("ok") == Some(true),
-        plan_sha256: st(v, "plan_sha256")
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("no plan_sha256")?,
-        hostname: source.and_then(|s| st(s, "hostname")),
-        os_name: source.and_then(|s| {
-            s.at(&["os", "name"])
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        }),
-        family: source.and_then(|s| st(s, "family")),
-        reformat_possible: source.and_then(|s| s.get_bool("reformat_possible")) == Some(true),
-        same_machine: v.at(&["here", "same_machine"]).and_then(Value::as_bool) == Some(true),
+        plan_sha256,
+        hostname: st(source, "hostname"),
+        os_name: source.str_at(&["os", "name"]).map(str::to_string),
+        family: st(source, "family"),
+        reformat_possible: source.get_bool("reformat_possible") == Some(true),
+        same_machine: here.get_bool("same_machine") == Some(true),
         disks,
         candidates,
-        keys,
-        tokens: v
-            .arr_at(&["tokens"])
-            .iter()
-            .map(|t| {
-                (
-                    st(t, "container").unwrap_or_default(),
-                    st(t, "kind").unwrap_or_default(),
-                )
-            })
-            .collect(),
-        efivars: v.at(&["here", "efivars"]).and_then(Value::as_bool),
-        boot_mode: v
-            .at(&["here", "boot_mode"])
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        keys: all(v, "keys", key),
+        tokens: all(v, "tokens", |t| {
+            let of = |k| st(t, k).unwrap_or_default();
+            (of("container"), of("kind"))
+        }),
+        efivars: here.get_bool("efivars"),
+        boot_mode: st(here, "boot_mode"),
         assemble: v
             .arr_at(&["stages"])
             .iter()
-            .filter(|x| x.get_str("name") == Some("assemble"))
-            .flat_map(|x| x.arr_at(&["commands"]).iter())
-            .filter_map(|c| {
-                c.arr_at(&["argv"])
-                    .first()
-                    .and_then(Value::as_str)
-                    .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
-            })
+            .filter(|stage| stage.get_str("name") == Some("assemble"))
+            .flat_map(|stage| stage.arr_at(&["commands"]))
+            .filter_map(program)
             .collect(),
-        reformat,
-        fit,
-        problems: coded("problems"),
-        notes: coded("notes"),
+        reformat: all(v, "reformat", reformat),
+        fit: all(v, "fit", fitted),
+        problems: all(v, "problems", problem),
+        notes: all(v, "notes", problem),
         text: st(v, "text").unwrap_or_default(),
-        open: match v.get("open") {
-            Some(Value::Arr(a)) => Some(
-                a.iter()
-                    .map(|c| PlanCmd {
-                        kind: st(c, "kind").unwrap_or_default(),
-                        argv: strs(c, "argv"),
-                        why: st(c, "why"),
-                        path: st(c, "path"),
-                        dev: st(c, "dev"),
-                        stdin_bytes: c.get_u64("stdin_bytes"),
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        },
+        open: v
+            .get_arr("open")
+            .map(|commands| commands.iter().map(plan_cmd).collect()),
     })
 }
+
+/// The array at key K, each entry as OF reads it; none where there is no array.
+fn all<T>(v: &Value, k: &str, of: impl Fn(&Value) -> T) -> Vec<T> {
+    v.arr_at(&[k]).iter().map(of).collect()
+}
+
+/// `all`, up to the first entry that can't be taken: its error.
+fn each<T>(v: &Value, k: &str, of: impl Fn(&Value) -> Result<T, String>) -> Result<Vec<T>, String> {
+    v.arr_at(&[k]).iter().map(of).collect()
+}
+
+/// What is at key K, whatever its kind; null is as good as missing.
+fn given<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.get(k).filter(|x| !x.is_null())
+}
+
+/// The number at key K, whole or not.
+fn f64_of(v: &Value, k: &str) -> Option<f64> {
+    match *v.get(k)? {
+        Value::Float(f) => Some(f),
+        Value::UInt(u) => Some(u as f64),
+        Value::Int(i) => Some(i as f64),
+        _ => None,
+    }
+}
+
+/// A disk's serial number; one of spaces alone is none.
+fn serial(disk: &Value) -> Option<String> {
+    st(disk, "serial").filter(|s| !s.trim().is_empty())
+}
+
+fn pair(p: &Value) -> Result<Pair, String> {
+    Ok(Pair {
+        source: source(p.get("source").ok_or("a disk with no source")?)?,
+        target: given(p, "target").map(target).transpose()?,
+    })
+}
+
+fn source(s: &Value) -> Result<Source, String> {
+    // autorewritten
+    Ok(Source {
+        name: st(s, "name")
+            .filter(|n| !n.is_empty())
+            .ok_or("an old disk with no name")?,
+        size_bytes: s.get_u64("size_bytes").unwrap_or(0),
+        model: st(s, "model"),
+        serial: serial(s),
+        mounts: strs(s, "mounts"),
+        system: s.get_bool("system") == Some(true),
+        largest: given(s, "largest").map(|l| Largest {
+            partition: st(l, "partition"),
+            size_bytes: l.get_u64("size_bytes"),
+            mount: st(l, "mount"),
+            used_bytes: l.get_u64("used_bytes"),
+        }),
+    })
+}
+
+fn target(t: &Value) -> Result<Target, String> {
+    Ok(Target {
+        node: st(t, "node").ok_or("a target with no node")?,
+        matched_by: st(t, "matched_by").unwrap_or_default(),
+        same_identity: t.get_bool("same_identity") == Some(true),
+        // Missing is written: the serials are asked for it.
+        will_erase: t.get_bool("will_erase") != Some(false),
+        writes: strs(t, "writes"),
+    })
+}
+
+fn disk(d: &Value) -> Result<Disk, String> {
+    // autorewritten
+    let node = st(d, "node")
+        .filter(|n| !n.is_empty())
+        .ok_or("a disk with no node")?;
+    Ok(Disk {
+        path: st(d, "path").unwrap_or_else(|| format!("/dev/{node}")),
+        node,
+        by_id: st(d, "by_id"),
+        size_bytes: d.get_u64("size_bytes").unwrap_or(0),
+        model: st(d, "model"),
+        serial: serial(d),
+        serial_shared: d.get_bool("serial_shared") == Some(true),
+        target_of: st(d, "target_of"),
+        blank: d.get_bool("blank") == Some(true),
+        unread: st(d, "unread"),
+        contents: all(d, "contents", |c| Content {
+            dev: st(c, "dev").unwrap_or_default(),
+            kind: st(c, "type"),
+            label: st(c, "label"),
+            size_bytes: c.get_u64("size_bytes"),
+            used_bytes: c.get_u64("used_bytes"),
+        }),
+        // A refusal whose shape isn't known refuses all the same.
+        refused: given(d, "refused").map(|r| {
+            let code = st(r, "code").unwrap_or_else(|| "unknown".into());
+            (code, st(r, "text").unwrap_or_default())
+        }),
+        sizes: all(d, "sizes", size),
+    })
+}
+
+fn size(s: &Value) -> Size {
+    // autorewritten
+    // Where `grow` doesn't say whether it is possible, nothing of it is taken.
+    let grow_where = |possible| {
+        s.get("grow")
+            .filter(|g| g.get_bool("possible") == Some(possible))
+            .unwrap_or(&Value::Null)
+    };
+    let (grows, stuck) = (grow_where(true), grow_where(false));
+    Size {
+        source: st(s, "source").unwrap_or_default(),
+        verdict: st(s, "verdict").unwrap_or_default(),
+        fit_pct: s.get_u64("fit_pct"),
+        change_pct: f64_of(s, "change_pct"),
+        partition: st(s, "partition"),
+        mount: st(s, "mount"),
+        old_bytes: s.get_u64("old_bytes"),
+        new_bytes: s.get_u64("new_bytes"),
+        used_bytes: s.get_u64("used_bytes"),
+        needed_bytes: s.get_u64("needed_bytes"),
+        most_bytes: s.get_u64("most_bytes"),
+        data_fits: s.get_bool("data_fits"),
+        reason: st(s, "reason"),
+        why: st(s, "why"),
+        grow_to: grows.get_u64("to_bytes"),
+        grow_why: st(stuck, "why"),
+        grow_stays: st(grows, "mount_stays"),
+        grow_unused: grows.get_u64("unused_bytes").unwrap_or(0),
+        grow_lv: grows
+            .get("lv")
+            .filter(|lv| lv.as_object().is_some())
+            .map(grow_lv),
+        fill: s.get_bool("fill") == Some(true),
+    }
+}
+
+fn grow_lv(lv: &Value) -> GrowLv {
+    // autorewritten
+    GrowLv {
+        possible: lv.get_bool("possible") == Some(true),
+        name: st(lv, "name"),
+        mount: st(lv, "mount"),
+        old_bytes: lv.get_u64("old_bytes"),
+        to_bytes: lv.get_u64("to_bytes"),
+        why: st(lv, "why"),
+        luks: lv.get_bool("luks") == Some(true),
+    }
+}
+
+fn key(k: &Value) -> Key {
+    // autorewritten
+    Key {
+        group: st(k, "group").unwrap_or_default(),
+        kind: st(k, "kind").unwrap_or_default(),
+        names: strs(k, "names"),
+        devices: strs(k, "devices"),
+        holds: strs(k, "holds"),
+        unlock: st(k, "unlock").unwrap_or_default(),
+        new_ok: k.get_bool("new_ok") == Some(true),
+        min_bytes: k.get_u64("min_bytes").unwrap_or(1),
+        max_bytes: k.get_u64("max_bytes").unwrap_or(512),
+    }
+}
+
+fn reformat(r: &Value) -> Reformat {
+    // autorewritten
+    let refusal = |no: &Value| st(no, "text").unwrap_or_else(|| "bko-holt refuses it".into());
+    let types = r.get("to").and_then(Value::as_object);
+    Reformat {
+        mount: st(r, "mount").unwrap_or_default(),
+        kind: st(r, "type").unwrap_or_default(),
+        to: types
+            .into_iter()
+            .flatten()
+            .map(|(kind, no)| (kind.clone(), (!no.is_null()).then(|| refusal(no))))
+            .collect(),
+    }
+}
+
+fn fitted(f: &Value) -> Fitted {
+    Fitted {
+        disk: st(f, "disk").unwrap_or_default(),
+        target: st(f, "target").unwrap_or_default(),
+        sector: f.get_u64("sector").unwrap_or(512),
+        old_sectors: f.u64_at(&["partition", "old_sectors"]),
+        new_sectors: f.u64_at(&["partition", "new_sectors"]),
+        lv: f.get("lv").and_then(fitted_lv),
+    }
+}
+
+/// The LV that grew too; one without its name or a size is none.
+fn fitted_lv(lv: &Value) -> Option<FittedLv> {
+    Some(FittedLv {
+        name: st(lv, "name")?,
+        mount: st(lv, "mount"),
+        old_bytes: lv.get_u64("old_bytes")?,
+        new_bytes: lv.get_u64("new_bytes")?,
+    })
+}
+
+/// The program a stage's command runs, without its directory.
+fn program(command: &Value) -> Option<String> {
+    let path = command.arr_at(&["argv"]).first()?.as_str()?;
+    path.rsplit('/').next().map(str::to_string)
+}
+
+fn plan_cmd(c: &Value) -> PlanCmd {
+    PlanCmd {
+        kind: st(c, "kind").unwrap_or_default(),
+        argv: strs(c, "argv"),
+        why: st(c, "why"),
+        path: st(c, "path"),
+        dev: st(c, "dev"),
+        stdin_bytes: c.get_u64("stdin_bytes"),
+    }
+}
+
+/// How far a disk may differ before the screens stop offering a change by
+/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
+/// up to this, an offer; beyond it, the user's decision (smaller) or the
+/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
+pub const OFFER_PCT: f64 = 10.0;
+
+/// The verdicts this knows (holt-json.md, "Disks of another size").
+pub const VERDICTS: &[&str] = &[
+    "same",
+    "smaller_slack",
+    "smaller",
+    "bigger",
+    "data_wont_fit",
+    "cant_resize",
+    "beyond_limit",
+];
 
 /// What a candidate is for one old disk, by the screens' rule.
 #[derive(Clone, Debug, PartialEq)]

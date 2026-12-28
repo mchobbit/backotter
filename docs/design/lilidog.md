@@ -14,7 +14,9 @@ same day that led to the decision; it recommended Lilidog alone.
 | Images | Four, release 26.12.08, on Cinqcent in `/bkoscratch/rebuild-inputs/lilidog-26.12.08`. See "The images" |
 | `bko-holt`'s rows, tests and scenario; review | Done 2026-12-28. Two review findings, both fixed. The full test suites of holt and mondo pass. See "The code" |
 | Guest builder `testvm/make-lilidog.sh`; review | Done 2026-12-28. Its own test passes |
-| Private guests (the rehearsal), HoltTest1, restore comparison | Not started. The user gave the go-ahead for both on 2026-12-28 |
+| Private guests (the rehearsal) | Done 2026-12-28. Five, on Cinqcent in `/bkoscratch/lilidog-wt/vms`. See "The guests" |
+| HoltTest1 | PASS on all five, 2026-12-28, run `lili1` (`bko-holt` 0007c897ae9d) |
+| Restore comparison | Done. Waits for the user's approval. See "HoltTest1" |
 | BackShot1 on a laptop | Not started. Needs the user's word and a named laptop |
 | Row in bs1-all.md, memory note | Not started |
 
@@ -68,14 +70,44 @@ Read from the images' own files, without starting them (2026-12-28):
   corrects them.
 - **GRUB's directory:** a source that says which edition it is keeps its own.
   EFI/debian and the other editions' directories count as other systems'. This
-  rests on the directory being NAME's first word, which a guest has yet to show.
+  rests on the directory being NAME's first word, which all five guests confirm.
 - **A Lilidog that says `ID=debian`** is treated as before. If it was started
   through another system's boot entry, `load` can't tell which directory is its
   own.
-- **The two Waydogs** share the ID `waydog`, and are expected to share
-  EFI/waydog. On one machine `bko-holt` can't tell them apart there.
+- **The two Waydogs** share the ID `waydog` and the directory EFI/waydog. On one machine `bko-holt` can't tell them apart there.
 - **`bko-mondo`** refuses all of them, and says that `bko-holt` can restore them.
 - No other system's restore plan changes: the golden plans pass unchanged.
+
+### The guests
+
+Built by `testvm/make-lilidog.sh` with Debian's installer: guided encrypted LVM,
+UEFI, no Secure Boot. An install takes 6 to 11 minutes and 5 to 6 GB on disk.
+`lilidog-debian` is a Lilidog whose os-release was turned back to Debian's, as
+older installs' may be. All five are alike but for their names:
+
+- **Identity:** the installed system says what the image says.
+- **Disk:** a 976 MiB ESP, an ext4 `/boot` of its own, then LUKS2 with LVM on it
+  (ext4 root, and swap). crypttab's options are `luks,discard,x-initrd.attach`.
+- **ESP:** `EFI/lilidog`, `EFI/beardog` or `EFI/waydog` (both Waydogs), each with
+  `grubx64.efi` only. `EFI/BOOT/BOOTX64.EFI` is there too. No `EFI/debian`.
+- **Shim isn't used.** `shim-signed` is installed, but `grub-efi-amd64-signed`
+  isn't, because the image leaves out recommended packages. The boot entry
+  starts GRUB directly. So a default install shouldn't start with Secure Boot
+  on (not tried). A BackShot1 laptop needs it off.
+
+### HoltTest1
+
+Each guest was backed up, restored to a blank disk and started from it, by its
+own boot entry. The comparison is the same for all five:
+
+| Compared | Result |
+|---|---|
+| Files (about 168,550 paths in Lilidog) | 0 unexplained differences; 337 that the boot stage makes |
+| `bko-holt`'s dumps before and after (838 to 841 fields) | 0 differences; 15 fields ignored by rule |
+
+The 337: `bko-holt`'s own log and its folder (2), the rebuilt initramfs (1), and
+the times of boot files (328) and their folders (6), as GRUB and the initramfs
+are installed again.
 
 ## The study in short
 
@@ -192,7 +224,7 @@ What that means for the disk:
 |---|---|---|
 | Boot loader | Debian's GRUB, 2.12-9+deb13u4 | packages.debian.org |
 | Directory on the ESP | **`EFI/lilidog`**, not `EFI/debian`. grub-install names it after the first word of `NAME` in os-release, in lower case | GRUB's `debian/default/grub` and `postinst.in`, on salsa.debian.org |
-| Secure Boot | Should work. Debian's installer always tries to add `shim-signed` on amd64, and the kernel is Debian's | `grub-installer` source |
+| Secure Boot | Not with a default install: the signed GRUB isn't installed (see "The guests"). The study expected it to work, as Debian's installer adds `shim-signed` on amd64 | `grub-installer` source |
 | The signed GRUB's menu | It should be found. The signed GRUB is built for `EFI/debian`, but Debian's patch `add-fw_path-variable-to-detect-config-file-on-efi` makes it look first in the directory it started from | GRUB 2.12-9+deb13u4 `debian/patches` |
 | BIOS | Supported too, with `grub-pc` | `grub-installer` source |
 | Initramfs | initramfs-tools (`update-initramfs` in the author's `swapid` script) | `SKEL/usr/local/bin/swapid` |
@@ -214,16 +246,14 @@ What that means for the disk:
 
 ### Not confirmed
 
-1. The os-release of an installed system. (The four images' own is confirmed:
-   see "The images".)
-2. The ESP directory, and whether shim is really installed.
-3. The installer's default partition sizes in trixie, and whether it makes a
-   separate `/boot`. Its development version now does.
+1. (Settled: an installed system's os-release is the image's. See "The guests".)
+2. (Settled: `EFI/<edition>`; shim isn't used.)
+3. (Settled: "The guests" has the layout, with a separate `/boot`.)
 4. Whether `base-files` updates really renamed older installs.
 5. The DistroWatch rank. The site refused our request (HTTP 403).
 6. Who made the image. SourceForge gives an MD5 sum (see "The images"), but
    the project publishes no checksum file and no signature.
-7. The size of an installed system. The review says 10 GB of disk at least.
+7. (Settled: about 4.7 GB used on Lilidog's root.)
 
 ## 2. What `bko-holt` does with it today
 

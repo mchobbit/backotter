@@ -157,8 +157,7 @@ const SYS: (&str, &str) = ("nvme0n1", "vdc");
 const SDK: (&str, &str) = ("sdk", "vdd");
 
 /// One on a partition beside the volume group's: refused too, and its disk can
-/// be left out, though the pool's label is on it: no other option would restore
-/// a backup that is there already.  A disk with a pool alone still can't be.
+/// be left out.
 #[test]
 fn a_pool_on_a_partition_beside_a_raw_volume_is_refused() {
     let t = kde_sdk2(&label(777, 0, "sdk2"));
@@ -175,8 +174,8 @@ fn a_pool_on_a_partition_beside_a_raw_volume_is_refused() {
     assert!(ok && !text.contains("zpool create"), "{text}");
 }
 
-/// So on `SteamOS`, where the dump names the option as load does; beside a disk
-/// with a pool alone, which keeps load from leaving out either, neither does.
+/// So on `SteamOS`, where the dump names the option as load does; also beside a
+/// disk with a pool alone, which goes too.
 #[test]
 fn a_steamos_dump_says_what_load_does_of_a_disk_with_a_pool() {
     let st = steamos::Steam::default();
@@ -188,39 +187,165 @@ fn a_steamos_dump_says_what_load_does_of_a_disk_with_a_pool() {
         let v = run(&t, true, with_tank(steamos::steamos_runner(st), "sdk2"));
         let p = refused_disks(&planned_on(&v, "vda"));
         assert_eq!(p.len(), 1, "{p:?}");
-        let (disks, option) = if alone {
-            (vec![], None)
-        } else {
-            (vec!["sdk"], Some("--leave-out-disk"))
-        };
+        let disks = &["sdk", "sdl"][..if alone { 2 } else { 1 }];
         assert_eq!(disks_in(&p[0], "disks"), disks);
         let said = refusals(&v);
-        let of_sdk = |(w, _): &&(String, _)| w.starts_with("SteamOS: disk sdk isn't the system's");
-        let of_sdk: Vec<_> = said.iter().filter(of_sdk).collect();
-        assert_eq!(of_sdk.len(), 1, "{said:?}");
-        let (w, accept) = of_sdk[0];
-        assert_eq!(accept.as_deref(), option, "{w}");
-        assert_eq!(w.contains("--leave-out-disk sdk"), !alone, "{w}");
+        for d in disks {
+            let of = format!("SteamOS: disk {d} isn't the system's");
+            let of: Vec<_> = said.iter().filter(|(w, _)| w.starts_with(&of)).collect();
+            assert_eq!(of.len(), 1, "{said:?}");
+            assert_eq!(of[0].1.as_deref(), Some(LEAVE), "{said:?}");
+            assert!(of[0].0.contains(&format!("{LEAVE} {d}")), "{said:?}");
+        }
+        let disks: Vec<String> = disks.iter().map(ToString::to_string).collect();
+        let left = Layout::from_json(v).unwrap().leave_out_disks(&disks);
+        assert_eq!(left.problems, Vec::<String>::new());
     }
 }
 
-/// Where load can't leave the disks out, load and dump say the same way out,
-/// with the pool to export; followed but for that, dump says what is left.
+/// On `ZimaOS` too: a raw volume whose image is in the backup, and a pool beside
+/// it, imported or not.  The image isn't written then.
+#[test]
+fn a_pool_beside_a_raw_volume_on_zimaos() {
+    for live in [true, false] {
+        let t = with_sdk2(own_machine("ZimaOS"), &label(777, 0, "sdk2"));
+        let more = if live {
+            imported("tank", 777, "sdk2")
+        } else {
+            FakeRunner::default()
+        };
+        let v = own_dump_with("ZimaOS", &t, &[], more).unwrap();
+        let p = refused_disks(&planned_on(&v, "vda"));
+        assert_eq!(p.len(), 1, "{live}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), ["sdk"], "{live}");
+        assert_eq!(images_in(&p[0]), one_image("nas/blob", "sdk"), "{live}");
+        let left = Layout::from_json(v)
+            .unwrap()
+            .leave_out_disks(&["sdk".to_string()]);
+        assert_eq!(left.problems, Vec::<String>::new(), "{live}");
+        assert!(left.notes[0].contains("isn't written, and stays in the backup"));
+        let without = own_dump("ZimaOS", &own_machine("ZimaOS"), &[]).unwrap();
+        as_without("ZimaOS", &left.layout, &without, "vda");
+    }
+}
+
+/// What load says against leaving DISKS of V out.
+fn against(v: &Value, disks: &[&str]) -> Vec<String> {
+    let disks: Vec<String> = disks.iter().map(ToString::to_string).collect();
+    let l = Layout::from_json(v.clone()).unwrap();
+    l.leave_out_disks(&disks).problems
+}
+
+/// KDE Linux with a part of the pool tank on sdk1, and another, OTHER, on sdl1;
+/// ZPOOL has it imported, or not.
+fn on_two(other: &[u8], zpool: FakeRunner) -> (Tree, Value) {
+    let t = kdelinux::kdelinux_tree(true);
+    pool_disk(&t, "sdk", (8, 160), &pool("tank", 777, 0, "sdk1"));
+    data_disk(&t, "sdl", (8, 176), &mbr_disk(other));
+    let v = run(&t, true, kde_and(zpool));
+    (t, v)
+}
+
+/// The label of a hot spare (STATE 3) or a cache device (4), which has no
+/// pool's name.
+fn aux(state: u64) -> Vec<u8> {
+    let cfg = format!(r#"{{"version": 5000, "state": {state}, "guid": 5}}"#);
+    zfs::pack::vdev(64 * MIB, &crate::json::parse(&cfg).unwrap())
+}
+
+/// A pool on two data disks, a mirror or with its log, cache or spare on the
+/// other: both are to be left out, and load takes that; one alone is refused,
+/// and the other named.  Of one not imported too, as its labels have it.
+#[test]
+fn a_pool_on_two_disks_is_left_out_with_both() {
+    let more = |class: &str| {
+        let more = format!(r#", "{class}": {{{}}}"#, vdev("sdl1"));
+        imported_with("tank", 777, "sdk1", &more)
+    };
+    let half = || label(777, 0, "sdl1");
+    for (what, other, zpool) in [
+        ("mirror", half(), paired("mirror", "sdk1", "sdl1")),
+        ("log", half(), more("logs")),
+        ("cache", aux(4), more("l2cache")),
+        ("spare", aux(3), more("spares")),
+        ("exported", half(), FakeRunner::default()),
+        // (An offlined half, or one that was detached: its label alone has it.)
+        ("lost", half(), imported("tank", 777, "sdk1")),
+    ] {
+        let (t, v) = on_two(&other, zpool);
+        let p = refused_disks(&planned_on(&v, "nvme0n1"));
+        assert_eq!(p.len(), 1, "{what}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"], "{what}");
+        for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
+            let no = against(&v, &[one]);
+            assert_eq!(no.len(), 1, "{what} {one}: {no:?}");
+            let says = format!("ZFS pool tank is on kept and left-out disks (it is on {other}1 too)");
+            let way = format!("; give --leave-out-disk {other} too");
+            assert!(no[0].contains(&says) && no[0].ends_with(&way), "{what}: {no:?}");
+            assert!(!takes(&v, &t, &[SYS], &[LEAVE, one]).0, "{what} {one}");
+        }
+        let (ok, text) = takes(&v, &t, &[SYS], &[LEAVE, "sdk", LEAVE, "sdl"]);
+        assert!(ok && !text.contains("zpool create"), "{what}: {text}");
+        // Nor does the system go onto one of them.
+        let args = in_place(&[("nvme0n1", "vdd")]);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend([LEAVE, "sdk", LEAVE, "sdl"]);
+        let (code, text) = load(&v, &itself(&t, &[SDK]), &args);
+        let says = "the target is sdk, which --leave-out-disk leaves untouched; refused";
+        assert!(code == EXIT_PLAN_PROBLEMS && text.contains(says), "{what}: {text}");
+    }
+    // Nothing tells whose a spare is, if its pool isn't imported: each disk may
+    // be left out alone, and the other is still refused for itself.
+    let (t, v) = on_two(&aux(3), FakeRunner::default());
+    for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
+        assert_eq!(against(&v, &[one]), Vec::<String>::new());
+        let rest = Layout::from_json(v.clone())
+            .unwrap()
+            .leave_out_disks(&[one.to_string()]);
+        let p = refused_disks(&plan_on(&rest.layout, &[("nvme0n1", "vdc")]));
+        assert_eq!(p.len(), 1, "{one}");
+        assert_eq!(disks_in(&p[0], "disks"), [other], "{one}");
+    }
+    assert!(takes(&v, &t, &[SYS], &[LEAVE, "sdk", LEAVE, "sdl"]).0);
+}
+
+/// One with a part on the system's own disk, imported or not: its data disk
+/// can't be left out, and neither load nor dump says that it can.
+#[test]
+fn a_pool_partly_on_the_systems_disk_is_not_left_out() {
+    for live in [true, false] {
+        let t = kdelinux::kdelinux_tree(true);
+        pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
+        let p = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &label(777, 0, "x"));
+        let r = if live {
+            paired("mirror", "sdl1", &p)
+        } else {
+            FakeRunner::default()
+        };
+        let v = run(&t, true, kde_and(r));
+        let no = against(&v, &["sdl"]);
+        assert_eq!(no.len(), 1, "{live}: {no:?}");
+        let says = format!("(it is on {p} too); bko-holt load can't do half of it");
+        assert!(no[0].ends_with(&says), "{live}: {no:?}");
+        let refused = refused_disks(&planned(&v));
+        assert_eq!(refused.len(), 1, "{live}: {refused:?}");
+        assert_eq!(disks_in(&refused[0], "disks"), Vec::<String>::new());
+        let way = "; load can't leave it out, as what is there is partly on nvme0n1: dump again with --only-disk nvme0n1";
+        assert!(refused[0].text.contains(way), "{live}: {}", refused[0].text);
+        for (w, accept) in refusals(&v) {
+            assert!(!w.contains(LEAVE) && accept.as_deref() != Some(LEAVE), "{live}: {w}");
+        }
+        assert!(!takes(&v, &t, &[SYS], &[LEAVE, "sdl"]).0, "{live}");
+    }
+}
+
+/// A pool still imported on a disk that --only-disk left out: load refuses the
+/// dump, which says to export it first.
 #[test]
 fn a_pool_to_export_before_the_disks_are_left_out_of_a_dump() {
     let t = kdelinux::kdelinux_tree(true);
-    share_disk(&t, true);
     pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
-    let r = || with_tank(kdelinux::kdelinux_runner(), "sdl1");
-    let v = run(&t, true, r());
-    let way = "load can't leave them out, as a ZFS pool's vdev is on sdl: dump again with --only-disk nvme0n1 once no ZFS pool or volume group there is in use (`zpool export tank`, then `vgchange -an nas`)";
-    let p = refused_disks(&planned_on(&v, "nvme0n1"));
-    assert!(p.len() == 1 && p[0].text.ends_with(way), "{p:?}");
-    let (w, accept) = dump_warning(&v).unwrap();
-    assert!(accept.is_none() && w.ends_with(way), "{w}");
-    let t = kdelinux::kdelinux_tree(true);
-    pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
-    let v = dump_of(&t, r(), &["nvme0n1"], &[]);
+    let v = dump_of(&t, kde_and(imported("tank", 777, "sdl1")), &["nvme0n1"], &[]);
     let said = "KDE Linux: the ZFS pool tank is imported, but the dump has no device for its /dev/sdl1: bko-holt load refuses this layout; its files aren't in the backup, so export it (`zpool export tank`), then dump and back up again";
     assert_eq!(refusals(&v), [(said.to_string(), None)]);
     assert!(!takes(&v, &t, &[SYS], &[]).0);

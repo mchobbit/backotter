@@ -1079,7 +1079,10 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
             }
             Some(_) => {}
             None if here.unknown() => sys.warn_refused(here.unknown_pool(p), None),
-            None => sys.warn_refused(here.idle_pool(p), None),
+            None => {
+                let out = here.leaves_out(p).map(|_| "--leave-out-disk");
+                sys.warn_refused(here.idle_pool(p), out);
+            }
         }
     }
 }
@@ -1227,7 +1230,7 @@ impl Here<'_> {
         }
         let state = p.get_u64("state");
         let destroyed = state == Some(2);
-        let refuses = self.refuses();
+        let refuses = self.refuses(p);
         let used = self.used(&on);
         if !used.is_empty() {
             return self.reused(&who, &on, &used, &disks, &refuses);
@@ -1995,9 +1998,17 @@ impl Here<'_> {
     /// That load refuses the dump, and its option that leaves the pools that
     /// aren't imported alone, with all of their disks (`Layout::only_pools`):
     /// where it has pools to keep, and those disks have nothing the system
-    /// needs.
-    fn refuses(&self) -> String {
+    /// needs.  Or the one that leaves out the disks of the pool P
+    /// (`leaves_out`).
+    fn refuses(&self, p: &Value) -> String {
         let refuses = "bko-holt load refuses this dump as it stands".to_string();
+        if let Some(out) = self.leaves_out(p) {
+            let those = if out.len() == 1 { "that disk" } else { "those disks" };
+            return format!(
+                "{refuses} (--leave-out-disk {} leaves {those} out of the restore instead)",
+                out.join(" --leave-out-disk ")
+            );
+        }
         let pools: Vec<String> = self
             .v
             .arr_at(&["storage", "zfs", "tools", "imported_pools"])
@@ -2036,6 +2047,18 @@ impl Here<'_> {
             crate::load::shell_quote(&pools.join(",")),
             only.disks.join(", ")
         )
+    }
+
+    /// The disks that load leaves out with the pool P of the labels, on a
+    /// system whose backup is its own tree.
+    fn leaves_out(&self, p: &Value) -> Option<Vec<String>> {
+        crate::covered::tree_of(self.v)?;
+        let l = crate::load::layout::Layout::from_json(self.v.clone()).ok()?;
+        let on = members(p);
+        let on = |d: &&str| on.iter().any(|m| l.on_disks(m, &[(*d).to_string()], 0));
+        let first = l.disks.iter().map(|d| d.name.as_str()).find(on)?;
+        let out = l.tied_disks(first);
+        l.leave_out_disks(&out).problems.is_empty().then_some(out)
     }
 
     /// How to dump again without DISKS, which leaves out this run's own

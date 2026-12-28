@@ -1931,7 +1931,7 @@ fn zimaos_a_pool_on_several_disks() {
         let l = crate::load::layout::Layout::from_json(v).unwrap();
         for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
             let left = l.leave_out_disks(&[one.to_string()]);
-            let said = format!("tank is on kept and left-out disks (it is on {other} too)");
+            let said = format!("tank is on kept and left-out disks (it is on {other} too); bko-holt load can't do half of it; give --leave-out-disk {other} too");
             assert!(
                 left.problems.len() == 1 && left.problems[0].contains(&said),
                 "{what}: {:?}",
@@ -1998,31 +1998,24 @@ fn zimaos_a_pool_in_luks() {
     }
 }
 
-/// A data disk that is a pool's, with no table: load leaves no such disk out,
-/// so dump's mark names no option, and says what is left to do.
+/// A data disk that is a pool's, with no table: dump's mark names the option
+/// that leaves it out, as for any other data disk, and load takes that.
 #[test]
 fn zimaos_a_pools_disk() {
     use super::wholeitself::{SIZE, vdev};
     let t = live_tree(false);
     t.disk("sdk", "8:160", &vdev(vec![0u8; SIZE]), 512);
-    let (v, _) = live_run(&t);
-    let marks = super::refusals(&v);
-    let (said, accept) = marks
-        .iter()
-        .find(|m| m.0.contains("nothing of the backup's tree"))
-        .unwrap();
-    assert_eq!(accept, &None);
-    assert!(
-        said.ends_with("bko-holt load refuses this layout; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again with --only-disk vda"),
-        "{said}"
-    );
-    // With one that can be left out, there is a choice.
-    let t = live_tree(false);
-    super::audit_r2bugreport::add_data_disk(&t, "/media/data");
-    let marks = super::refusals(&live_run(&t).0);
+    let v = live_run(&t).0;
+    left_out_with_tank("whole", &v, &["sdk"], "sdk");
+    let plain = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&plain, "/media/data");
     let end =
         "refuses this layout unless given --leave-out-disk sdk; or dump again with --only-disk vda";
-    assert!(marks.iter().any(|m| m.0.ends_with(end)), "{marks:?}");
+    for v in [v, live_run(&plain).0] {
+        assert_eq!(marked(&v).as_deref(), Some("--leave-out-disk"));
+        let marks = super::refusals(&v);
+        assert!(marks.iter().any(|m| m.0.ends_with(end)), "{marks:?}");
+    }
 }
 
 /// A data disk with LVM: vg0's `root` is a mounted ext4, and its `swap_1`,

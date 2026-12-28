@@ -724,9 +724,9 @@ fn put_back(sys: &Sys, devs: &mut [Dev], took: &mut Vec<Took>) {
 }
 
 /// Gives each of TOOK that has a pool's label its table in DEVS again, on a
-/// system whose backup is its own tree: load makes no other disk there and
-/// leaves it out, but none that has such a label in the dump
-/// (`Layout::leave_out_disks`), whether the pool is imported or not.
+/// system whose backup is its own tree: load makes no other disk there, and
+/// leaves it out with its pool by either (`Layout::leave_out_disks`), whether
+/// that is imported or not.
 fn put_back_pools(devs: &mut [Dev], took: &mut Vec<Took>) {
     took.retain_mut(|t| {
         let on = devs.get(t.at).map_or(&[][..], |d| &d.contents);

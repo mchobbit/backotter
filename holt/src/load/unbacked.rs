@@ -435,20 +435,18 @@ fn lost_text(layout: &Layout, Lost { on, at, pool }: &Lost) -> String {
 }
 
 /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
-/// where load can't leave them out (`Layout::leave_out_disks`: one has a
-/// ZFS pool's label): why, and to dump again with the system's, SYSTEM,
-/// alone; within a sentence.  None: it can.
+/// where load can't leave them out (`Layout::leave_out_disks`: a pool of
+/// theirs is on another disk too, as the system's own): why, and to dump again
+/// with the system's, SYSTEM, alone; within a sentence.  None: it can.
 pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) -> Option<String> {
     if l.leave_out_disks(names).problems.is_empty() {
         return None;
     }
-    let of = |d: &&Disk| names.contains(&d.name) && l.label_keeps(d);
-    let zfs = l.disks.iter().filter(of).map(|d| d.name.as_str());
-    let zfs: Vec<&str> = zfs.collect();
-    let why = if zfs.is_empty() {
+    let too = &l.tied(names)[names.len()..];
+    let why = if too.is_empty() {
         String::new()
     } else {
-        format!(", as a ZFS pool's vdev is on {}", zfs.join(" and on "))
+        format!(", as what is there is partly on {}", too.join(" and "))
     };
     // (dump --only-disk refuses to leave out a volume group in use.)
     let on = |g: &&Value| {
@@ -2145,7 +2143,7 @@ fn scanned(t: &TargetDisk, ty: &str, uuid: &str) -> Option<String> {
 }
 
 /// Whether DEV is one of LAYOUT's disks or partitions.
-fn is_leaf(layout: &Layout, dev: &str) -> bool {
+pub(crate) fn is_leaf(layout: &Layout, dev: &str) -> bool {
     layout
         .disks
         .iter()

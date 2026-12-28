@@ -1003,324 +1003,36 @@ mod tests {
     use super::super::fdisk::TableKind;
     use super::super::gather::fixture;
     use super::super::mountlist::RowSize;
-    use super::super::testing::*;
-    use super::super::{Small, facts};
+    use super::super::testing::{data_group as second_group, *};
+    use super::super::{NotUnderstood, Small, facts};
     use super::*;
     use crate::json;
 
     const VG: &str = "rl_rocky10-lvm";
+    const PV2: &str = "aaaaaa-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9";
+    /// The layout's first group.
+    const FIRST: &str = "/storage/lvm/volume_groups/0";
 
-    #[test]
-    fn device_mappers_names_go_both_ways() {
-        for (vg, lv, dm) in [
-            ("rl_rocky10-lvm", "root", "rl_rocky10--lvm-root"),
-            ("a", "b", "a-b"),
-            ("a-b", "c-d", "a--b-c--d"),
-            ("a--b", "c", "a----b-c"),
-        ] {
-            assert_eq!(dm_name(vg, lv), dm);
-            assert_eq!(undo(dm), Some((vg.into(), lv.into())), "{dm}");
-        }
-        // A name that ends in one: the odd one is the last of the run.
-        assert_eq!(undo("a---b"), Some(("a-".into(), "b".into())));
-        for no in ["luks", "a--b", "-a", "a-", ""] {
-            assert_eq!(undo(no), None, "{no}");
-        }
-    }
-
-    #[test]
-    fn the_file_is_taken_when_every_size_agrees() {
-        let v = made(&rlvm(), &[]);
-        assert_eq!(open(&v), ["xfs_features"]);
-        let pv = at(&v, "/storage/lvm/volume_groups/0/physical_volumes/0");
-        assert_eq!(pv.get_str("device"), Some("vda3"));
-        let dm = v.arr_at(&["storage", "dm_devices"]);
-        assert_eq!(dm[0].str_at(&["dm", "lv"]), Some("root"));
-        assert_eq!(dm[1].str_at(&["dm", "lv"]), Some("swap"));
-        let c = at(&v, "/storage/disks/0/partitions/2/content");
-        assert_eq!(c.get_str("uuid"), Some(PV));
-    }
-
-    #[test]
-    fn dm_numbers_are_the_sources_where_the_size_tells() {
-        let mut f = rlvm();
-        let n = here(&mut f.partitions);
-        n[5].0 = "dm-1".into();
-        n[6].0 = "dm-0".into();
-        here(&mut f.swaps).clear();
-        let v = made(&f, &[]);
-        assert_eq!(at(&v, "/storage/dm_devices/0/dm/lv").as_str(), Some("swap"));
-        // Without them, in the order of the file.
-        f.partitions = Found::Absent;
-        let v = made(&f, &[]);
-        assert_eq!(at(&v, "/storage/dm_devices/0/dm/lv").as_str(), Some("swap"));
-        assert_eq!(at(&v, "/storage/dm_devices/0/name").as_str(), Some("dm-0"));
-    }
-
-    type Change = fn(&mut Facts);
-
-    #[test]
-    fn a_file_older_than_the_disks_is_refused() {
-        let cases: Vec<(Change, &str)> = vec![
-            (|f| here(&mut f.fdisk)[2].bytes += 4 << 20, "in the log"),
-            (
-                |f| here(&mut f.fdisk).push(no_table("/dev/mapper/rl_rocky10--lvm-new", 1 << 30)),
-                "it lacks new, which the log has",
-            ),
-            (
-                |f| {
-                    row(f, "/dev/mapper/rl_rocky10--lvm-new /srv xfs lvm");
-                },
-                "which the mountlist has",
-            ),
-            (
-                |f| here(&mut f.lvm_commands).volumes.push(volume("new")),
-                "which i-want-my-lvm has",
-            ),
-            (
-                |f| here(&mut f.lvm_commands).volumes[1].size = Some(LvmSize::Extents(3428)),
-                "isn't i-want-my-lvm's size",
-            ),
-            (
-                |f| here(&mut f.lvm_commands).volumes[1].size = Some(LvmSize::Percent(50)),
-                "isn't i-want-my-lvm's size",
-            ),
-            (
-                |f| {
-                    set(
-                        group(f),
-                        "/physical_volumes/0/dev_size_bytes",
-                        16_102_980_000u64,
-                    );
-                },
-                "but the partition has",
-            ),
-            (
-                |f| set(group(f), "/physical_volumes/0/pe_count", 3840u64),
-                "extents don't fit",
-            ),
-            (
-                |f| set(group(f), "/logical_volumes/1/segments/0/stripes/1", 409u64),
-                "aren't free",
-            ),
-            (
-                |f| set(group(f), "/logical_volumes/1/segments/0/stripes/1", 411u64),
-                "aren't free",
-            ),
-            (
-                |f| {
-                    let id = "aaaaaa-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9";
-                    set(group(f), "/physical_volumes/0/id", id);
-                },
-                "has no physical volume aaaaaa",
-            ),
-        ];
-        for (change, text) in cases {
-            let mut f = rlvm();
-            change(&mut f);
-            refused(&f, &[], "lvm_stale", text);
-        }
-        // Inside a sector of 4096 bytes: the kernel makes no volume there.
-        let mut f = rlvm();
-        let disk = &mut here(&mut f.fdisk)[0];
-        disk.sector_size = Some(4096);
-        for p in &mut disk.parts {
-            (p.start, p.sectors) = (p.start / 8, p.sectors / 8);
-        }
-        made(&f, &[]);
-        set(
-            group(&mut f),
-            "/physical_volumes/0/pe_start_bytes",
-            (1u64 << 20) - 512,
-        );
-        refused(&f, &[], "lvm_stale", "begin inside a sector");
-        let start = "/physical_volumes/0/pe_start_bytes";
-        let mut f = rlvm();
-        set(group(&mut f), start, 2048u64);
-        refused(&f, &[], "lvm_stale", "LVM has its own label on vda3");
-        // The right percent, rounded down.
-        let mut f = rlvm();
-        here(&mut f.lvm_commands).volumes[1].size = Some(LvmSize::Percent(89));
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
-    }
-
-    /// Only that it is an odd one can show that it is wrong.
-    #[test]
-    fn a_group_that_begins_where_lvm_has_none_begin_is_told_of() {
-        let at = "/storage/lvm/volume_groups/0/physical_volumes/0/pe_start_bytes";
-        // As a flipped bit has it, as LVM had it before 2010, and the least.
-        for start in [2008 * 512, 384 * 512, 4096u64] {
-            let mut f = rlvm();
-            set(group(&mut f), "/physical_volumes/0/pe_start_bytes", start);
-            let v = made(&f, &[]);
-            assert_eq!(open(&v), ["lvm_start", "xfs_features"]);
-            assert_eq!(super::super::testing::at(&v, at).as_u64(), Some(start));
-            let text = told(&v, "lvm_start", "what");
-            let want = format!("on vda3 begins {start} bytes from its start, as /etc/lvm/backup/");
-            assert!(text.contains(&want), "{text}");
-            let v = v.arr_at(&["mondo", "open"]).iter();
-            let mut v = v.filter(|o| o.get_str("code") == Some("lvm_start"));
-            assert_eq!(v.next().unwrap().arr_at(&["paths"]), [Value::from(at)]);
-        }
-        assert_eq!(open(&made(&rlvm(), &[])), ["xfs_features"]);
-    }
-
-    #[test]
-    fn two_groups_on_one_pv_are_refused() {
-        let mut f = rlvm();
-        here(&mut f.lvm_commands).groups[0].name = "rm_rocky10-lvm".into();
-        refused(
-            &f,
-            &[],
-            "records_disagree",
-            "/dev/vda3 is a part of the volume group",
-        );
-    }
-
-    #[test]
-    fn a_file_that_nothing_confirms_is_a_guess() {
+    /// `rlvm` where the log has no volume, so that nothing proves the file.
+    fn unproven() -> Facts {
         let mut f = rlvm();
         here(&mut f.fdisk).truncate(2);
-        assert_eq!(open(&made(&f, &[])), ["lvm_unchecked", "xfs_features"]);
-        here(&mut f.lvm_commands).volumes[1].size = Some(LvmSize::Extents(3429));
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+        f
     }
 
-    /// LVM 2.02.66 wrote no `metadata_copies`.
-    #[test]
-    fn a_file_of_an_old_lvm_is_taken() {
-        let mut b = fixture::load("rlvm");
-        let path = format!("etc/lvm/backup/{VG}");
-        let Some(Small::Bytes(t)) = b.files.get_mut(&path) else {
-            panic!();
-        };
-        let text = String::from_utf8(t.clone()).unwrap();
-        let old = text.replace("metadata_copies = 0", "");
-        assert_ne!(old, text);
-        *t = old.into();
-        let (v, new) = (
-            made(&facts::read(&b), &[]),
-            made(&facts::read(&fixture::load("rlvm")), &[]),
-        );
-        assert_eq!(v.get("storage"), new.get("storage"));
-        assert_eq!(open(&v), open(&new));
-        assert!(notes(&v).contains(&"lvm_old") && !notes(&new).contains(&"lvm_old"));
-    }
-
-    #[test]
-    fn other_kinds_of_volume_and_odd_files_are_refused() {
-        let mut f = rlvm();
-        if let Some(Found::Here(t)) = f.lvm_backups.values_mut().next() {
-            t.odd = vec![("root".into(), "thin".into())];
-        }
-        refused(
-            &f,
-            &[],
-            "lvm_segment",
-            "rl_rocky10-lvm/root is of the type thin",
-        );
-        let mut f = rlvm();
-        let n = super::super::NotUnderstood {
-            what: "/etc/lvm/backup/rl_rocky10-lvm".into(),
-            line: 7,
-            text: "?".into(),
-        };
-        f.lvm_backups
-            .insert(VG.into(), Found::Bad(Bad::NotUnderstood(n)));
-        refused(&f, &[], "not_understood", "line 7");
-        let mut f = rlvm();
-        set(group(&mut f), "/extent_size_bytes", 1000u64);
-        refused(&f, &[], "not_understood", "extents of 1000 bytes");
-    }
-
-    #[test]
-    fn without_the_file_the_group_is_made_up() {
-        for gone in [Found::Absent, bad("set 3 is damaged")] {
-            let mut f = rlvm();
-            f.lvm_backups = BTreeMap::from([(VG.into(), gone)]);
-            let v = made(&f, &[]);
-            assert_eq!(open(&v), ["lvm_layout", "lvm_uuids", "xfs_features"]);
-            let g = at(&v, "/storage/lvm/volume_groups/0");
-            assert_eq!(g.get_u64("extent_size_bytes"), Some(4 << 20));
-            // Known from the mountlist, so it stays.
-            assert_eq!(g.arr_at(&["physical_volumes"])[0].get_str("id"), Some(PV));
-            let lvs = g.arr_at(&["logical_volumes"]);
-            assert_eq!(lvs[0].get_str("name"), Some("swap"));
-            assert_eq!(lvs[1].get_u64("size_bytes"), Some(14_382_268_416));
-            assert!(is_lvm_id(lvs[1].get_str("id").unwrap()));
-            assert_eq!(v, made(&f, &[]));
-            // Each new one is named, and no other.
-            let ids = v.arr_at(&["mondo", "open"]).iter();
-            let mut ids = ids.filter(|o| o.get_str("code") == Some("lvm_uuids"));
-            let what = ids.next().unwrap().get_str("what").unwrap();
-            let id = |o: &Value| o.get_str("id").unwrap().to_string();
-            let want = format!(
-                "new LVM ids: {VG} {}; swap {}; root {}.  LVM will show {VG} and its volumes as \
-                 made by bko-mondo at the time 0, in version 1",
-                id(g),
-                id(&lvs[0]),
-                id(&lvs[1])
-            );
-            assert_eq!(what, want);
-        }
-    }
-
-    #[test]
-    fn a_volume_without_a_size_is_asked_for() {
-        let mut f = no_log(rlvm());
-        f.lvm_backups.clear();
-        here(&mut f.lvm_commands).volumes[1].size = Some(LvmSize::Percent(89));
-        let s = stopped(&f, &[]);
-        assert_eq!(s.why.code, "needs_answer");
-        let names: Vec<&str> = s.needs.iter().map(|n| n.name.as_str()).collect();
-        assert_eq!(
-            names,
-            ["rl_rocky10-lvm/swap.extents", "rl_rocky10-lvm/root.extents"]
-        );
-        assert_eq!(s.needs[1].offer.as_deref(), Some("3455"));
-        let two = [
-            "rl_rocky10-lvm/swap.extents=410",
-            "rl_rocky10-lvm/root.extents=3429",
-        ];
-        let v = made(&f, &two);
-        let g = at(&v, "/storage/lvm/volume_groups/0");
-        assert_eq!(
-            g.arr_at(&["logical_volumes"])[1].get_u64("size_bytes"),
-            Some(14_382_268_416)
-        );
-        let much = [
-            "rl_rocky10-lvm/swap.extents=410",
-            "rl_rocky10-lvm/root.extents=3430",
-        ];
-        refused(&f, &much, "records_disagree", "bigger than its disks");
-
-        // Against the log's size it is an answer to accept.
+    /// `rlvm` without the file.
+    fn no_file() -> Facts {
         let mut f = rlvm();
         f.lvm_backups.clear();
-        let v = made(&f, &["rl_rocky10-lvm/root.extents=3000"]);
-        assert!(open(&v).contains(&"overruled"));
-        // With the file there is nothing to set.
-        refused(
-            &rlvm(),
-            &["rl_rocky10-lvm/root.extents=3000"],
-            "usage",
-            "nothing",
-        );
+        f
     }
-
-    const PV2: &str = "aaaaaa-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9";
 
     /// `rlvm` with a second PV on vdb; root goes on there.
     fn two_pvs() -> Facts {
+        // autorewritten
         let mut f = rlvm();
         row(&mut f, &format!("/dev/vdb1 lvm lvm 1048576 {PV2}"));
-        here(&mut f.fdisk)[1] = disk(
-            "/dev/vdb",
-            10_737_418_240,
-            TableKind::Dos,
-            "11223344",
-            &["1 2048 2097152 8e"],
-        );
+        small_vdb(&mut f);
         here(&mut f.fdisk)[2].bytes += 10 << 22;
         here(&mut f.partitions)[5].1 += 10 << 12;
         let g = group(&mut f);
@@ -1329,140 +1041,212 @@ mod tests {
              "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255,
              "status": ["ALLOCATABLE"]}}"#
         );
-        let pvs = g.at_mut(&["physical_volumes"]).unwrap();
-        pvs.as_array_mut().unwrap().push(json::parse(&pv).unwrap());
+        add(g, &["physical_volumes"], &pv);
         let segment = r#"{"start_extent": 3429, "extent_count": 10, "type": "striped",
              "stripe_count": 1, "stripes": ["pv1", 0]}"#;
-        let segments = g.at_mut(&["logical_volumes", "1", "segments"]).unwrap();
-        segments
-            .as_array_mut()
-            .unwrap()
-            .push(json::parse(segment).unwrap());
+        add(g, &["logical_volumes", "1", "segments"], segment);
         set(g, "/logical_volumes/1/size_bytes", 3439u64 << 22);
         f
     }
 
-    #[test]
-    fn a_group_brings_all_its_disks() {
-        let v = made(&two_pvs(), &[]);
-        assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
-        assert_eq!(open(&v), ["xfs_features"]);
-        // By the id, not by the file's hint.
-        let pv = at(&v, "/storage/lvm/volume_groups/0/physical_volumes/1");
-        assert_eq!(pv.get_str("device"), Some("vdb1"));
-        assert_eq!(
-            at(&v, "/storage/dm_devices/0/slaves").compact(),
-            r#"["vda3","vdb1"]"#
-        );
-        refused(&two_pvs(), &["vdb.use=no"], "usage", "vdb");
-
-        // Without the file: over both in their order.
-        let mut f = two_pvs();
-        f.lvm_backups.clear();
-        here(&mut f.lvm_commands).groups[0].pvs = vec!["/dev/vda3".into(), "/dev/vdb1".into()];
-        here(&mut f.fdisk)[2].bytes = 3600 << 22;
-        here(&mut f.partitions)[5].1 = 3600 << 12;
-        let v = made(&f, &[]);
-        let lvs = at(
-            &v,
-            "/storage/lvm/volume_groups/0/logical_volumes/1/segments",
-        );
-        assert_eq!(lvs.as_array().unwrap().len(), 2);
-        assert_eq!(
-            at(&v, "/storage/dm_devices/0/slaves").compact(),
-            r#"["vda3","vdb1"]"#
-        );
-    }
-
-    #[test]
-    fn a_pv_on_a_whole_disk_is_refused() {
-        // Mindi leaves it out of the mountlist: only the file has it.
-        let mut f = two_pvs();
-        here(&mut f.mountlist).pop();
-        here(&mut f.fdisk)[1] = no_table("/dev/vdb", 10_737_418_240);
-        set(group(&mut f), "/physical_volumes/1/device_hint", "/dev/vdb");
-        refused(&f, &[], "whole_disk", "/dev/vdb");
-        // By vgcreate's line.
-        let mut f = rlvm();
-        f.lvm_backups.clear();
-        here(&mut f.lvm_commands).groups[0].pvs = vec!["/dev/vda3".into(), "/dev/vdb".into()];
-        refused(&f, &[], "whole_disk", "/dev/vdb");
-        // No record says where it is.
-        let mut f = rlvm();
-        f.lvm_backups.clear();
-        f.lvm_commands = Found::Absent;
-        here(&mut f.mountlist).remove(0);
-        refused(&f, &[], "disk_unreadable", "none says which disks");
-    }
-
-    /// `deb` with a group on vdb that holds /data.
+    /// `deb` with a group on vdb that holds /data, with so many FILES.
     fn data_group(files: u64) -> Facts {
+        // autorewritten
         let mut f = deb();
         row(&mut f, &format!("/dev/vdb1 lvm lvm 1048576 {PV2}"));
         let id = "11111111-2222-3333-4444-555555555555";
         row(&mut f, &format!("/dev/mapper/data-all /data ext4 lvm {id}"));
         line(&mut f, "/dev/data/all /data ext4 defaults 2");
         below(&mut f, "data", files);
-        here(&mut f.fdisk)[1] = disk(
-            "/dev/vdb",
-            12_884_901_888,
-            TableKind::Dos,
-            "11223344",
-            &["1 2048 2097152 8e"],
-        );
+        small_vdb(&mut f);
         here(&mut f.fdisk).push(no_table("/dev/mapper/data-all", 200 << 22));
         f
     }
 
+    /// F with the group `data` on vdb too, and its volumes LVS, of one size.  It
+    /// comes before F's own, and nothing in it is needed.
+    fn with_data(mut f: Facts, lvs: &[&str]) -> Facts {
+        second_group(&mut f, "data", lvs);
+        let groups = &mut here(&mut f.lvm_commands).groups;
+        groups.push(vgcreate("data", &["/dev/vdb1"]));
+        f
+    }
+
+    /// Gives vdb one partition, of 1 GiB.
+    fn small_vdb(f: &mut Facts) {
+        let vdb = &mut here(&mut f.fdisk)[1];
+        let part = ["1 2048 2097152 8e"];
+        *vdb = disk("/dev/vdb", vdb.bytes, TableKind::Dos, "11223344", &part);
+    }
+
+    /// Adds what JSON says to the list at PATH.
+    fn add(v: &mut Value, path: &[&str], json: &str) {
+        let list = v.at_mut(path).and_then(Value::as_array_mut).unwrap();
+        list.push(json::parse(json).unwrap());
+    }
+
+    fn vgcreate(name: &str, pvs: &[&str]) -> LvmGroup {
+        LvmGroup {
+            name: name.into(),
+            extent_bytes: None,
+            pvs: pvs.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn sized(f: &mut Facts, volume: usize, size: LvmSize) {
+        here(&mut f.lvm_commands).volumes[volume].size = Some(size);
+    }
+
+    /// The paths of V's open point CODE.
+    fn paths<'a>(v: &'a Value, code: &str) -> Vec<&'a str> {
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let point = all.find(|o| o.get_str("code") == Some(code)).unwrap();
+        let paths = point.arr_at(&["paths"]).iter();
+        paths.filter_map(Value::as_str).collect()
+    }
+
+    /// V's `dm_devices`, each as `NAME LV`.
+    fn numbered(v: &Value) -> Vec<String> {
+        let all = v.arr_at(&["storage", "dm_devices"]).iter();
+        let one = |d: &Value| {
+            let lv = d.str_at(&["dm", "lv"]).unwrap();
+            format!("{} {lv}", d.get_str("name").unwrap())
+        };
+        all.map(one).collect()
+    }
+
+    /// The groups of F, each as `NAME: PVS`.
+    fn live(f: &Facts) -> Vec<String> {
+        let one = |g: &Group<'_>| format!("{}: {}", g.name, g.pvs.join(" "));
+        groups(f).iter().map(one).collect()
+    }
+
+    // Names.
+
     #[test]
-    fn a_data_group_without_files_stays_out_with_its_disk() {
-        let v = made(&data_group(9), &[]);
-        assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
-        assert_eq!(
-            at(&v, "/storage/fstab/5/resolves_to").as_str(),
-            Some("dm-0")
-        );
-
-        let v = made(&data_group(0), &[]);
-        assert_eq!(v.arr_at(&["storage", "disks"]).len(), 1);
-        assert_eq!(v.arr_at(&["storage", "lvm", "volume_groups"]).len(), 0);
-        assert_eq!(open(&v), ["disk_left_out", "ext_features"]);
-        let v = made(&data_group(0), &["vdb.use=yes"]);
-        assert!(open(&v).contains(&"mount_empty"));
-
-        // One that no record has a disk of.
-        let mut f = data_group(0);
-        here(&mut f.mountlist).remove(3);
-        assert_eq!(open(&made(&f, &[])), ["disk_left_out", "ext_features"]);
+    fn device_mappers_names_go_both_ways() {
+        // autorewritten
+        let long = "x".repeat(127);
+        for (vg, lv, dm) in [
+            (VG, "root", "rl_rocky10--lvm-root"),
+            ("a", "b", "a-b"),
+            ("a-b", "c-d", "a--b-c--d"),
+            ("a--b", "c", "a----b-c"),
+            // The odd one is the last of its run: no LV's name starts with one.
+            ("a-", "b", "a---b"),
+            (&long, &long, &format!("{long}-{long}")),
+        ] {
+            assert_eq!(dm_name(vg, lv), dm);
+            assert_eq!(undo(dm), Some((vg.into(), lv.into())), "{dm}");
+        }
+        // LVM makes neither, but the first odd run is where they are parted.
+        assert_eq!(undo("a-b-c"), Some(("a".into(), "b-c".into())));
+        assert_eq!(undo("a-b---c"), Some(("a".into(), "b--c".into())));
+        for no in ["luks", "a--b", "-a", "a-", "a---", "--a-b", "a-..", ""] {
+            assert_eq!(undo(no), None, "{no}");
+        }
+        assert_eq!(undo(&format!("{long}x-a")), None);
+        assert_eq!(undo(&format!("a-{long}x")), None);
     }
 
     #[test]
-    fn a_volume_that_nothing_mounts_is_made_empty() {
+    fn a_volume_is_the_same_by_each_of_its_paths() {
+        // autorewritten
+        let link = format!("{BY_NAME}a--b-c");
+        assert_eq!(unlinked(&link), "/dev/mapper/a--b-c");
+        assert_eq!(unlinked("/dev/vda1"), "/dev/vda1");
+        let all = ["/dev/a-b/c", "/dev/mapper/a--b-c", &link];
+        for a in all {
+            assert_eq!(lv_of(a), Some(("a-b".into(), "c".into())), "{a}");
+            assert_eq!(one_name(a), ("a-b".into(), "c".into()), "{a}");
+            assert!(all.iter().all(|b| same(a, b)), "{a}");
+            assert!(!same(a, "/dev/a-b/d") && !same(a, "/dev/vda1"), "{a}");
+        }
+        let luks = format!("{BY_NAME}luks");
+        for no in [
+            "/dev/vda1",
+            "/dev/mapper/luks",
+            "/dev/a/b/c",
+            "/dev/-a/b",
+            "a/b",
+            &luks,
+        ] {
+            assert_eq!(lv_of(no), None, "{no}");
+            assert_eq!(one_name(no), (String::new(), no.into()));
+            assert!(same(no, no) && !same(no, "/dev/vda2"), "{no}");
+        }
+    }
+
+    /// LVM's alphabet for ids has `!` and `#` too.
+    #[test]
+    fn an_id_can_have_every_character_lvm_takes() {
+        // autorewritten
+        let id = "Kz85h6-WNR2-UxAH-wJ!T-jz#A-43Kh-iCVpV8";
+        assert!(is_lvm_id(id));
+        let odd = [id.replace('!', "?"), id.replace('-', ""), format!("{id}-")];
+        assert!(!odd.iter().any(|no| is_lvm_id(no)));
+        assert!(!is_lvm_id(&id[1..]) && !is_lvm_id(""));
         let mut f = rlvm();
-        here(&mut f.mountlist).pop();
-        here(&mut f.fstab).pop();
-        f.swaps = Found::Here(Vec::new());
-        assert_eq!(open(&made(&f, &[])), ["empty_lv", "xfs_features"]);
+        set(group(&mut f), "/logical_volumes/0/id", id);
+        let path = format!("{FIRST}/logical_volumes/0/id");
+        assert_eq!(at(&made(&f, &[]), &path).as_str(), Some(id));
+    }
+
+    // What the records say.
+
+    #[test]
+    fn a_file_makes_a_group_only_where_nothing_else_does() {
+        // autorewritten
+        let mut f = rlvm();
+        let same_pv = f.lvm_backups[VG].clone();
+        f.lvm_backups.insert("old".into(), same_pv);
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3"]);
+        // By its volumes in the mountlist alone.
+        f.lvm_commands = Found::Absent;
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3"]);
+        // By a PV in it: one group, though two files have it.
+        here(&mut f.mountlist).truncate(1);
+        assert_eq!(live(&f), ["old: vda3"]);
+        set(group(&mut f), "/physical_volumes/0/id", PV2);
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3"]);
+        here(&mut f.mountlist).clear();
+        assert!(live(&f).is_empty());
     }
 
     #[test]
-    fn stripes_count_as_one_segment() {
+    fn a_groups_disks_are_the_files_then_the_commands() {
+        // autorewritten
+        let hint = "/physical_volumes/1/device_hint";
         let mut f = two_pvs();
-        let g = group(&mut f);
-        let lv = r#"[{"start_extent": 0, "extent_count": 410, "type": "striped",
-             "stripe_count": 2, "stripe_size": 128, "stripes": ["pv0", 0, "pv1", 20]}]"#;
-        set(g, "/logical_volumes/0/segments", json::parse(lv).unwrap());
-        let v = made(&f, &[]);
-        assert_eq!(
-            at(&v, "/storage/dm_devices/1/slaves").compact(),
-            r#"["vda3","vdb1"]"#
-        );
-        set(
-            group(&mut f),
-            "/logical_volumes/0/segments/0/extent_count",
-            411u64,
-        );
-        refused(&f, &[], "not_understood", "the segments of swap");
+        here(&mut f.lvm_commands).groups = vec![vgcreate(VG, &["/dev/vdc1", "/dev/vda3"])];
+        set(group(&mut f), hint, "/dev/vdb");
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3 vdb1 vdc1"]);
+        // The hint is for what Mindi leaves out, a device without a number.
+        here(&mut f.mountlist).pop();
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3 vdb vdc1"]);
+        set(group(&mut f), hint, "/dev/vdb1");
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3 vdc1"]);
+
+        // With neither every PV is the only group's, but not one of two groups'.
+        let mut f = no_file();
+        here(&mut f.lvm_commands).groups = vec![vgcreate(VG, &[])];
+        assert_eq!(live(&f), ["rl_rocky10-lvm: vda3"]);
+        here(&mut f.lvm_commands).groups.push(vgcreate("a", &[]));
+        assert_eq!(live(&f), ["a: ", "rl_rocky10-lvm: "]);
+    }
+
+    #[test]
+    fn every_record_can_name_a_volume() {
+        // autorewritten
+        let mut f = rlvm();
+        here(&mut f.lvm_commands).volumes = vec![volume("listed")];
+        row(&mut f, "/dev/data/all /data ext4 lvm");
+        // Its size says that this is none.
+        row(&mut f, "/dev/data/part /part ext4 4");
+        let known: Vec<String> = known(&f).iter().map(|(g, l)| format!("{g}/{l}")).collect();
+        let own = ["listed", "root", "swap"].map(|lv| format!("{VG}/{lv}"));
+        assert_eq!(known[0], "data/all");
+        assert_eq!(known[1..], own);
     }
 
     #[test]
@@ -1473,15 +1257,692 @@ mod tests {
         assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
     }
 
-    /// LVM's alphabet for ids has `!` and `#` too.
+    // The group from its file.
+
     #[test]
-    fn an_id_can_have_every_character_lvm_takes() {
-        let id = "Kz85h6-WNR2-UxAH-wJ!T-jz#A-43Kh-iCVpV8";
-        assert!(is_lvm_id(id) && !is_lvm_id(&id.replace('!', "?")));
+    fn the_file_is_taken_when_every_size_agrees() {
+        // autorewritten
+        let v = made(&rlvm(), &[]);
+        assert_eq!(open(&v), ["xfs_features"]);
+        let pv = at(&v, &format!("{FIRST}/physical_volumes/0"));
+        assert_eq!(pv.get_str("device"), Some("vda3"));
+        let keys = pv.as_object().unwrap().iter().map(|(k, _)| k.as_str());
+        let keys: Vec<&str> = keys.collect();
+        assert_eq!(keys[..4], ["name", "id", "device_hint", "device"]);
+        assert_eq!(numbered(&v), ["dm-0 root", "dm-1 swap"]);
+        let c = at(&v, "/storage/disks/0/partitions/2/content");
+        assert_eq!(c.get_str("uuid"), Some(PV));
+    }
+
+    type Change = fn(&mut Facts);
+
+    #[test]
+    fn a_file_older_than_the_disks_is_refused() {
+        // autorewritten
+        let cases: &[(Change, &str)] = &[
+            (
+                |f| here(&mut f.fdisk)[2].bytes += 4 << 20,
+                "there root has 14382268416 bytes, but in the log 14386462720",
+            ),
+            (
+                |f| here(&mut f.fdisk).push(no_table("/dev/mapper/rl_rocky10--lvm-new", 1 << 30)),
+                "it lacks new, which the log has",
+            ),
+            (
+                |f| row(f, "/dev/mapper/rl_rocky10--lvm-new /srv xfs lvm"),
+                "it lacks rl_rocky10-lvm/new, which the mountlist has",
+            ),
+            (
+                |f| here(&mut f.lvm_commands).volumes.push(volume("new")),
+                "it lacks new, which i-want-my-lvm has",
+            ),
+            (
+                |f| sized(f, 1, LvmSize::Extents(3428)),
+                "there root has 3429 extents, which isn't i-want-my-lvm's size",
+            ),
+            (
+                |f| sized(f, 1, LvmSize::Percent(90)),
+                "isn't i-want-my-lvm's size",
+            ),
+            // In whole KiB.
+            (
+                |f| {
+                    let size = 16_102_981_632u64 + 1024;
+                    set(group(f), "/physical_volumes/0/dev_size_bytes", size);
+                },
+                "there vda3 has 16102982656 bytes, but the partition has 16102981632",
+            ),
+            (
+                |f| set(group(f), "/physical_volumes/0/pe_count", 3840u64),
+                "its extents don't fit on vda3",
+            ),
+            (
+                |f| set(group(f), "/physical_volumes/0/pe_start_bytes", 2048u64),
+                "its extents begin where LVM has its own label on vda3",
+            ),
+            (
+                |f| set(group(f), "/physical_volumes/0/id", PV2),
+                "the mountlist has no physical volume aaaaaa",
+            ),
+            // Nor has any other record a disk of it.
+            (
+                |f| {
+                    here(&mut f.mountlist).remove(0);
+                    f.lvm_commands = Found::Absent;
+                },
+                "the mountlist has no physical volume Opv0gf",
+            ),
+            (
+                |f| set(group(f), "/logical_volumes/1/segments/0/stripes/0", "pv1"),
+                "root is on extents that aren't free",
+            ),
+        ];
+        for (change, text) in cases {
+            let mut f = rlvm();
+            change(&mut f);
+            refused(&f, &[], "lvm_stale", text);
+        }
         let mut f = rlvm();
-        set(group(&mut f), "/logical_volumes/0/id", id);
+        let size = 16_102_981_632u64 + 1023;
+        set(group(&mut f), "/physical_volumes/0/dev_size_bytes", size);
+        // The right percent, rounded down.
+        sized(&mut f, 1, LvmSize::Percent(89));
+        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+    }
+
+    /// The kernel makes no volume there.
+    #[test]
+    fn extents_that_begin_inside_a_sector_are_refused() {
+        // autorewritten
+        let mut f = rlvm();
+        let disk = vda(&mut f);
+        disk.sector_size = Some(4096);
+        for p in &mut disk.parts {
+            (p.start, p.sectors) = (p.start / 8, p.sectors / 8);
+        }
+        made(&f, &[]);
+        let start = (1u64 << 20) - 512;
+        set(group(&mut f), "/physical_volumes/0/pe_start_bytes", start);
+        refused(&f, &[], "lvm_stale", "begin inside a sector of vda3");
+    }
+
+    #[test]
+    fn no_two_volumes_have_one_extent() {
+        // autorewritten
+        // Where swap, of 410 extents, and root, of 3429, begin on 3839.
+        for (swap, root, free) in [
+            (0u64, 410u64, true),
+            (3429, 0, true),
+            (0, 409, false),
+            (0, 411, false),
+            (3429, 1, false),
+            (3430, 0, false),
+            (100, 0, false),
+            (0, u64::MAX, false),
+        ] {
+            let mut f = rlvm();
+            let g = group(&mut f);
+            set(g, "/logical_volumes/0/segments/0/stripes/1", swap);
+            set(g, "/logical_volumes/1/segments/0/stripes/1", root);
+            if free {
+                assert_eq!(open(&made(&f, &[])), ["xfs_features"], "{swap} {root}");
+            } else {
+                refused(&f, &[], "lvm_stale", "is on extents that aren't free");
+            }
+        }
+    }
+
+    #[test]
+    fn stripes_count_as_one_segment() {
+        // autorewritten
+        let striped = |count: u64, stripes: &str| {
+            let mut f = two_pvs();
+            let segments = format!(
+                r#"[{{"start_extent": 0, "extent_count": {count}, "type": "striped",
+                 "stripe_count": 2, "stripe_size": 128, "stripes": {stripes}}}]"#
+            );
+            let segments = json::parse(&segments).unwrap();
+            set(group(&mut f), "/logical_volumes/0/segments", segments);
+            f
+        };
+        let two = r#"["pv0", 0, "pv1", 20]"#;
+        let v = made(&striped(410, two), &[]);
+        assert_eq!(
+            at(&v, "/storage/dm_devices/1/slaves").compact(),
+            r#"["vda3","vdb1"]"#
+        );
+        for (count, stripes) in [
+            (411, two),
+            (0, two),
+            (410, "[]"),
+            (410, r#"["pv0"]"#),
+            (410, r#"["pv0", 0, "pv1"]"#),
+            (410, r#"["pv0", "pv1"]"#),
+            (410, "[0, 0]"),
+        ] {
+            let f = striped(count, stripes);
+            refused(&f, &[], "not_understood", "the segments of swap");
+        }
+    }
+
+    #[test]
+    fn other_kinds_of_volume_and_odd_files_are_refused() {
+        // autorewritten
+        let mut f = rlvm();
+        if let Some(Found::Here(t)) = f.lvm_backups.get_mut(VG) {
+            t.odd = vec![("root".into(), "thin".into())];
+        }
+        let text = "rl_rocky10-lvm/root is of the type thin";
+        refused(&f, &[], "lvm_segment", text);
+
+        let mut f = rlvm();
+        let n = NotUnderstood {
+            what: "/etc/lvm/backup/rl_rocky10-lvm".into(),
+            line: 7,
+            text: "?".into(),
+        };
+        let bad = Found::Bad(Bad::NotUnderstood(n));
+        f.lvm_backups.insert(VG.into(), bad);
+        refused(&f, &[], "not_understood", "line 7");
+
+        for (path, text) in [
+            ("/extent_size_bytes", "rl_rocky10-lvm has no usable extent"),
+            ("/physical_volumes/0/pe_count", "pv0 has no usable pe_count"),
+            (
+                "/logical_volumes/1/segments/0/extent_count",
+                "rl_rocky10-lvm has no usable extent_count",
+            ),
+        ] {
+            let mut f = rlvm();
+            set(group(&mut f), path, "?");
+            refused(&f, &[], "not_understood", text);
+        }
+        let mut f = rlvm();
+        set(group(&mut f), "/extent_size_bytes", 1000u64);
+        refused(&f, &[], "not_understood", "extents of 1000 bytes");
+        for right in [1024, 4096, 128 << 10, 384 << 10, 4 << 20] {
+            assert!(extent_size(right), "{right}");
+        }
+        for wrong in [0, 512, 1025, 3 << 10, (128 << 10) + 1, 192 << 10] {
+            assert!(!extent_size(wrong), "{wrong}");
+        }
+    }
+
+    /// LVM 2.02.66 wrote no `metadata_copies`.
+    #[test]
+    fn a_file_of_an_old_lvm_is_taken() {
+        // autorewritten
+        let new = fixture::load("rlvm");
+        let mut old = fixture::load("rlvm");
+        let path = format!("etc/lvm/backup/{VG}");
+        let Some(Small::Bytes(file)) = old.files.get_mut(&path) else {
+            panic!();
+        };
+        let text = String::from_utf8(file.clone()).unwrap();
+        *file = text.replace("metadata_copies = 0", "").into();
+        assert_ne!(*file, text.into_bytes());
+        let [old, new] = [old, new].map(|b| made(&facts::read(&b), &[]));
+        assert_eq!(old.get("storage"), new.get("storage"));
+        assert_eq!(open(&old), open(&new));
+        assert!(notes(&old).contains(&"lvm_old") && !notes(&new).contains(&"lvm_old"));
+    }
+
+    // Whether the file is as new as the disks.
+
+    #[test]
+    fn a_file_that_nothing_confirms_is_a_guess() {
+        // autorewritten
+        let mut f = unproven();
         let v = made(&f, &[]);
-        let path = "/storage/lvm/volume_groups/0/logical_volumes/0/id";
-        assert_eq!(at(&v, path).as_str(), Some(id));
+        assert_eq!(open(&v), ["lvm_unchecked", "xfs_features"]);
+        assert_eq!(paths(&v, "lvm_unchecked"), [FIRST]);
+        assert_eq!(
+            told(&v, "lvm_unchecked", "what"),
+            "the volumes of rl_rocky10-lvm are as /etc/lvm/backup/rl_rocky10-lvm has them: \
+             swap 1.6 GiB, 410 extents, from extent 0 of vda3; \
+             root 13.4 GiB, 3429 extents, from extent 410 of vda3"
+        );
+        // A percent is too coarse for it.
+        sized(&mut f, 1, LvmSize::Percent(89));
+        assert_eq!(open(&made(&f, &[])), ["lvm_unchecked", "xfs_features"]);
+        sized(&mut f, 1, LvmSize::Extents(3429));
+        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+    }
+
+    #[test]
+    fn a_volume_on_two_disks_is_told_of_with_both() {
+        let mut f = two_pvs();
+        here(&mut f.fdisk).truncate(2);
+        let v = made(&f, &[]);
+        let text = told(&v, "lvm_unchecked", "what");
+        let root = "3439 extents, 3429 from extent 410 of vda3 and 10 from extent 0 of vdb1";
+        assert!(text.ends_with(root), "{text}");
+    }
+
+    #[test]
+    fn a_block_of_the_log_that_is_not_understood_says_nothing() {
+        // autorewritten
+        let fault = || {
+            Some(NotUnderstood {
+                what: "the log's fdisk section".into(),
+                line: 1,
+                text: "?".into(),
+            })
+        };
+        let mut f = rlvm();
+        let root = &mut here(&mut f.fdisk)[2];
+        (root.bytes, root.fault) = (1, fault());
+        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+        here(&mut f.fdisk)[3].fault = fault();
+        assert_eq!(open(&made(&f, &[])), ["lvm_unchecked", "xfs_features"]);
+    }
+
+    /// Only that it is an odd one can show that it is wrong.
+    #[test]
+    fn a_group_that_begins_where_lvm_has_none_begin_is_told_of() {
+        // autorewritten
+        let path = "/physical_volumes/0/pe_start_bytes";
+        // As a flipped bit has it, as LVM had it before 2010, and the least.
+        for start in [2008 * 512, 384 * 512, 4096u64] {
+            let mut f = rlvm();
+            set(group(&mut f), path, start);
+            let v = made(&f, &[]);
+            assert_eq!(open(&v), ["lvm_start", "xfs_features"]);
+            let path = format!("{FIRST}{path}");
+            assert_eq!(at(&v, &path).as_u64(), Some(start));
+            assert_eq!(paths(&v, "lvm_start"), [path]);
+            let what = format!(
+                "LVM's room for volumes on vda3 begins {start} bytes from its start, as \
+                 /etc/lvm/backup/rl_rocky10-lvm has it"
+            );
+            assert_eq!(told(&v, "lvm_start", "what"), what);
+        }
+    }
+
+    // The group without its file.
+
+    #[test]
+    fn without_the_file_the_group_is_made_up() {
+        // autorewritten
+        for gone in [Found::Absent, bad("set 3 is damaged")] {
+            let mut f = rlvm();
+            f.lvm_backups = BTreeMap::from([(VG.into(), gone)]);
+            let v = made(&f, &[]);
+            assert_eq!(v, made(&f, &[]));
+            assert_eq!(open(&v), ["lvm_layout", "lvm_uuids", "xfs_features"]);
+            let g = at(&v, FIRST);
+            assert_eq!(g.get_u64("extent_size_bytes"), Some(4 << 20));
+            // Known from the mountlist, so it stays.
+            assert_eq!(g.arr_at(&["physical_volumes"])[0].get_str("id"), Some(PV));
+            let lvs = g.arr_at(&["logical_volumes"]);
+            assert_eq!(lvs[0].get_str("name"), Some("swap"));
+            assert_eq!(lvs[1].get_u64("size_bytes"), Some(14_382_268_416));
+            // Each new id is named, and no other.
+            let id = |o: &Value| o.get_str("id").unwrap().to_string();
+            let (group, swap, root) = (id(g), id(&lvs[0]), id(&lvs[1]));
+            assert!([&group, &swap, &root].iter().all(|id| is_lvm_id(id)));
+            assert!(group != swap && swap != root);
+            assert_eq!(
+                told(&v, "lvm_uuids", "what"),
+                format!(
+                    "new LVM ids: {VG} {group}; swap {swap}; root {root}.  LVM will show {VG} and \
+                     its volumes as made by bko-mondo at the time 0, in version 1"
+                )
+            );
+            assert_eq!(
+                told(&v, "lvm_layout", "what"),
+                "the volumes of rl_rocky10-lvm lie one after the other, with the sizes that are \
+                 known, in extents of 4 MiB: swap 1.6 GiB, 410 extents, from extent 0 of vda3; \
+                 root 13.4 GiB, 3429 extents, from extent 410 of vda3.  vda3 holds 3839 extents, \
+                 from 1 MiB on"
+            );
+            let lists = ["physical_volumes", "logical_volumes"].map(|k| format!("{FIRST}/{k}"));
+            assert_eq!(paths(&v, "lvm_layout"), lists);
+        }
+    }
+
+    #[test]
+    fn every_value_that_is_made_up_is_named() {
+        // autorewritten
+        // No id of LVM's: the PV gets a new one too.
+        let mut f = no_file();
+        here(&mut f.mountlist)[0].id = Some("short".into());
+        let v = made(&f, &[]);
+        let id = at(&v, &format!("{FIRST}/physical_volumes/0/id")).as_str();
+        let id = id.filter(|id| is_lvm_id(id)).unwrap();
+        let what = told(&v, "lvm_uuids", "what");
+        assert!(what.contains(&format!("; vda3 {id}; swap ")), "{what}");
+        let all = [
+            "id",
+            "physical_volumes/0/id",
+            "logical_volumes/0/id",
+            "logical_volumes/1/id",
+            "logical_volumes/0/creation_host",
+            "logical_volumes/0/creation_time",
+            "logical_volumes/1/creation_host",
+            "logical_volumes/1/creation_time",
+            "creation_host",
+            "creation_time",
+            "seqno",
+        ];
+        assert_eq!(paths(&v, "lvm_uuids"), all.map(|p| format!("{FIRST}/{p}")));
+    }
+
+    /// The ids too: they are the same each time.
+    #[test]
+    fn a_made_up_group_is_written_as_the_file_would_be() {
+        // autorewritten
+        let v = made(&no_file(), &[]);
+        assert_eq!(
+            at(&v, FIRST).compact(),
+            concat!(
+                r#"{"name":"rl_rocky10-lvm","id":"neQwvB-aoPe-elUp-Ab93-HSZA-xnpG-B4Z3Qt","#,
+                r#""seqno":1,"format":"lvm2","status":["RESIZEABLE","READ","WRITE"],"#,
+                r#""flags":[],"extent_size_bytes":4194304,"max_lv":0,"max_pv":0,"#,
+                r#""metadata_copies":0,"physical_volumes":["#,
+                r#"{"name":"pv0","id":"Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9","#,
+                r#""device_hint":"/dev/vda3","device":"vda3","dev_size_bytes":16102981632,"#,
+                r#""pe_start_bytes":1048576,"pe_count":3839,"status":["ALLOCATABLE"]}],"#,
+                r#""logical_volumes":["#,
+                r#"{"name":"swap","id":"66nj5S-dthN-0OLZ-l5Q4-bfUK-cKeK-QPDcdN","#,
+                r#""status":["READ","WRITE","VISIBLE"],"flags":[],"size_bytes":1719664640,"#,
+                r#""creation_host":"bko-mondo","creation_time":0,"segments":["#,
+                r#"{"start_extent":0,"extent_count":410,"type":"striped","#,
+                r#""stripe_count":1,"stripes":["pv0",0]}]},"#,
+                r#"{"name":"root","id":"bl7YOw-VT70-Iqnq-AKAr-MX5h-3z3p-xyguT2","#,
+                r#""status":["READ","WRITE","VISIBLE"],"flags":[],"size_bytes":14382268416,"#,
+                r#""creation_host":"bko-mondo","creation_time":0,"segments":["#,
+                r#"{"start_extent":0,"extent_count":3429,"type":"striped","#,
+                r#""stripe_count":1,"stripes":["pv0",410]}]}],"#,
+                r#""creation_host":"bko-mondo","creation_time":0}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_made_up_group_has_the_extents_of_its_vgcreate() {
+        // autorewritten
+        // The last is no size LVM takes.
+        for (recorded, taken) in [(1 << 20, 1 << 20), (512, 4 << 20)] {
+            let mut f = no_file();
+            here(&mut f.lvm_commands).groups[0].extent_bytes = Some(recorded);
+            let g = made(&f, &[]);
+            let g = at(&g, FIRST);
+            assert_eq!(g.get_u64("extent_size_bytes"), Some(taken));
+            let root = &g.arr_at(&["logical_volumes"])[1];
+            assert_eq!(root.get_u64("size_bytes"), Some(14_382_268_416));
+        }
+    }
+
+    #[test]
+    fn a_volume_without_a_size_is_asked_for() {
+        // autorewritten
+        let swap = "rl_rocky10-lvm/swap.extents=410";
+        let mut f = no_log(no_file());
+        sized(&mut f, 1, LvmSize::Percent(89));
+        let s = stopped(&f, &[]);
+        assert_eq!(s.why.code, "needs_answer");
+        let names: Vec<&str> = s.needs.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["rl_rocky10-lvm/swap.extents", "rl_rocky10-lvm/root.extents"]
+        );
+        assert_eq!(s.needs[0].offer, None);
+        assert_eq!(s.needs[1].offer.as_deref(), Some("3455"));
+        assert_eq!(
+            s.needs[1].why,
+            "how many extents of 4194304 bytes rl_rocky10-lvm/root had, only that it had 89% of \
+             the group's 3839"
+        );
+        let v = made(&f, &[swap, "rl_rocky10-lvm/root.extents=3429"]);
+        let root = format!("{FIRST}/logical_volumes/1/size_bytes");
+        assert_eq!(at(&v, &root).as_u64(), Some(14_382_268_416));
+        assert_eq!(from(&v, &root), "user");
+        let much = [swap, "rl_rocky10-lvm/root.extents=3430"];
+        refused(&f, &much, "records_disagree", "bigger than its disks");
+        // The commands' own number will do.
+        sized(&mut f, 0, LvmSize::Extents(410));
+        sized(&mut f, 1, LvmSize::Extents(3429));
+        assert_eq!(at(&made(&f, &[]), &root).as_u64(), Some(14_382_268_416));
+    }
+
+    #[test]
+    fn what_a_first_group_lacks_does_not_hide_what_a_second_one_does() {
+        // autorewritten
+        let mut f = with_data(no_file(), &["a", "b"]);
+        f.lvm_backups.clear();
+        for lv in ["a", "b"] {
+            row(&mut f, &format!("/dev/data/{lv} /{lv} xfs lvm"));
+        }
+        here(&mut f.fdisk).retain(|d| !d.device.starts_with("/dev/mapper/"));
+        let s = stopped(&f, &["vdb.use=yes"]);
+        let names: Vec<&str> = s.needs.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "data/a.extents",
+                "data/b.extents",
+                "rl_rocky10-lvm/swap.extents",
+                "rl_rocky10-lvm/root.extents"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_logs_size_goes_before_the_commands_and_an_answer_before_both() {
+        // autorewritten
+        let root = format!("{FIRST}/logical_volumes/1/size_bytes");
+        let mut f = no_file();
+        sized(&mut f, 1, LvmSize::Extents(5));
+        let v = made(&f, &[]);
+        assert_eq!(at(&v, &root).as_u64(), Some(14_382_268_416));
+        // Against the log's size it is an answer to accept.
+        let answer = ["rl_rocky10-lvm/root.extents=3000"];
+        let v = made(&f, &answer);
+        assert_eq!(at(&v, &root).as_u64(), Some(3000 << 22));
+        assert_eq!(paths(&v, "overruled"), [root]);
+        let what = told(&v, "overruled", "what");
+        assert!(what.ends_with("the backup says 3429"), "{what}");
+        // With the file there is nothing to set.
+        refused(&rlvm(), &answer, "usage", "nothing");
+        // A part of an extent takes a whole one.
+        here(&mut f.fdisk)[2].bytes += 1;
+        let text = "root needs 3430 extents of 4194304 bytes, and the group has 3839";
+        refused(&f, &[], "records_disagree", text);
+    }
+
+    // The groups, their disks and their numbers.
+
+    #[test]
+    fn dm_numbers_are_the_sources_where_the_size_tells() {
+        // autorewritten
+        let mut f = rlvm();
+        let n = here(&mut f.partitions);
+        (n[5].0, n[6].0) = ("dm-1".into(), "dm-0".into());
+        here(&mut f.swaps).clear();
+        let v = made(&f, &[]);
+        assert_eq!(numbered(&v), ["dm-0 swap", "dm-1 root"]);
+        assert_eq!(from(&v, "/storage/dm_devices/0/name"), "derived");
+        // Without them, in the order of the file.
+        f.partitions = Found::Absent;
+        assert_eq!(numbered(&made(&f, &[])), ["dm-0 swap", "dm-1 root"]);
+
+        // Two of one size, and a size that two numbers have, tell nothing.
+        for (lvs, numbers, want) in [
+            ("a", "dm-5", "dm-5 a"),
+            ("a", "dm-5 dm-6", "dm-2 a"),
+            ("a b", "dm-5", "dm-2 a, dm-3 b"),
+        ] {
+            let lvs: Vec<&str> = lvs.split(' ').collect();
+            let mut f = with_data(rlvm(), &lvs);
+            let numbers = numbers.split(' ').map(|n| (n.to_string(), 100 << 12));
+            here(&mut f.partitions).extend(numbers);
+            let all = numbered(&made(&f, &["vdb.use=yes"]));
+            assert_eq!(all[..2], ["dm-0 root", "dm-1 swap"]);
+            assert_eq!(all[2..].join(", "), want);
+        }
+    }
+
+    #[test]
+    fn a_place_among_the_groups_counts_only_those_that_are_made() {
+        // autorewritten
+        let mut f = with_data(rlvm(), &["a"]);
+        f.lvm_backups.remove(VG);
+        let second = "/storage/lvm/volume_groups/1";
+        for (set, group) in [(&[][..], FIRST), (&["vdb.use=yes"], second)] {
+            let v = made(&f, set);
+            assert_eq!(at(&v, group).get_str("name"), Some(VG));
+            assert_eq!(paths(&v, "lvm_uuids")[0], format!("{group}/id"));
+            let pvs = format!("{group}/physical_volumes");
+            assert_eq!(paths(&v, "lvm_layout")[0], pvs);
+        }
+    }
+
+    #[test]
+    fn a_second_groups_file_is_told_of_at_its_own_place() {
+        let v = made(&with_data(unproven(), &["a"]), &["vdb.use=yes"]);
+        let second = "/storage/lvm/volume_groups/1";
+        assert_eq!(paths(&v, "lvm_unchecked"), [second]);
+        assert_eq!(at(&v, second).get_str("name"), Some(VG));
+    }
+
+    #[test]
+    fn a_group_without_volumes_needs_no_proof() {
+        let v = made(&with_data(rlvm(), &[]), &["vdb.use=yes"]);
+        assert_eq!(at(&v, FIRST).get_str("name"), Some("data"));
+        assert!(!open(&v).contains(&"lvm_unchecked"));
+    }
+
+    #[test]
+    fn a_group_brings_all_its_disks() {
+        // autorewritten
+        let both = r#"["vda3","vdb1"]"#;
+        let v = made(&two_pvs(), &[]);
+        assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
+        assert_eq!(open(&v), ["xfs_features"]);
+        // By the id, not by the file's hint.
+        let pv = at(&v, &format!("{FIRST}/physical_volumes/1"));
+        assert_eq!(pv.get_str("device"), Some("vdb1"));
+        assert_eq!(at(&v, "/storage/dm_devices/0/slaves").compact(), both);
+        refused(&two_pvs(), &["vdb.use=no"], "usage", "vdb");
+
+        // Without the file: over both in their order.
+        let mut f = two_pvs();
+        f.lvm_backups.clear();
+        here(&mut f.lvm_commands).groups = vec![vgcreate(VG, &["/dev/vda3", "/dev/vdb1"])];
+        here(&mut f.fdisk)[2].bytes = 3600 << 22;
+        here(&mut f.partitions)[5].1 = 3600 << 12;
+        let v = made(&f, &[]);
+        assert_eq!(
+            at(&v, &format!("{FIRST}/logical_volumes/1/segments")).compact(),
+            concat!(
+                r#"[{"start_extent":0,"extent_count":3429,"type":"striped","#,
+                r#""stripe_count":1,"stripes":["pv0",410]},"#,
+                r#"{"start_extent":3429,"extent_count":171,"type":"striped","#,
+                r#""stripe_count":1,"stripes":["pv1",0]}]"#
+            )
+        );
+        assert_eq!(at(&v, "/storage/dm_devices/0/slaves").compact(), both);
+    }
+
+    #[test]
+    fn a_disk_with_two_runs_of_a_volume_is_named_once() {
+        // autorewritten
+        let mut f = rlvm();
+        let g = group(&mut f);
+        set(g, "/logical_volumes/1/segments/0/extent_count", 3000u64);
+        let rest = r#"{"start_extent": 3000, "extent_count": 429, "type": "striped",
+             "stripe_count": 1, "stripes": ["pv0", 3410]}"#;
+        add(g, &["logical_volumes", "1", "segments"], rest);
+        let v = made(&f, &[]);
+        let slaves = at(&v, "/storage/dm_devices/0/slaves");
+        assert_eq!(slaves.compact(), r#"["vda3"]"#);
+    }
+
+    #[test]
+    fn two_groups_on_one_pv_are_refused() {
+        // autorewritten
+        let text = "/dev/vda3 is a part of the volume group rl_rocky10-lvm by one record, but of \
+                    rm_rocky10-lvm by another";
+        let mut f = rlvm();
+        here(&mut f.lvm_commands).groups[0].name = "rm_rocky10-lvm".into();
+        refused(&f, &[], "records_disagree", text);
+        // Also on a disk that isn't made.
+        let mut f = data_group(0);
+        here(&mut f.lvm_commands).groups = ["data", "two"]
+            .map(|vg| vgcreate(vg, &["/dev/vdb1"]))
+            .into();
+        refused(&f, &[], "records_disagree", "/dev/vdb1 is a part of");
+    }
+
+    #[test]
+    fn a_pv_on_a_whole_disk_is_refused() {
+        // autorewritten
+        // Mindi leaves it out of the mountlist: only the file has it.
+        let mut f = two_pvs();
+        here(&mut f.mountlist).pop();
+        here(&mut f.fdisk)[1] = no_table("/dev/vdb", 10_737_418_240);
+        set(group(&mut f), "/physical_volumes/1/device_hint", "/dev/vdb");
+        refused(&f, &[], "whole_disk", "/dev/vdb");
+        // The first disk of an old RAID controller: no plain name.
+        let mut f = rlvm();
+        f.lvm_commands = Found::Absent;
+        here(&mut f.mountlist).remove(0);
+        set(
+            group(&mut f),
+            "/physical_volumes/0/device_hint",
+            "/dev/cciss/c0d0",
+        );
+        refused(&f, &[], "whole_disk", "/dev/cciss/c0d0 is a whole disk");
+        // By vgcreate's line.
+        let mut f = no_file();
+        here(&mut f.lvm_commands).groups = vec![vgcreate(VG, &["/dev/vda3", "/dev/vdb"])];
+        refused(&f, &[], "whole_disk", "/dev/vdb");
+    }
+
+    #[test]
+    fn a_data_group_without_files_stays_out_with_its_disk() {
+        // autorewritten
+        let v = made(&data_group(9), &[]);
+        assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
+        let device = at(&v, "/storage/fstab/5/resolves_to");
+        assert_eq!(device.as_str(), Some("dm-0"));
+
+        let v = made(&data_group(0), &[]);
+        assert_eq!(v.arr_at(&["storage", "disks"]).len(), 1);
+        assert_eq!(v.arr_at(&["storage", "lvm", "volume_groups"]).len(), 0);
+        assert_eq!(open(&v), ["disk_left_out", "ext_features"]);
+        let v = made(&data_group(0), &["vdb.use=yes"]);
+        assert!(open(&v).contains(&"mount_empty"));
+    }
+
+    #[test]
+    fn a_group_that_no_record_has_a_disk_of_is_left_out_if_it_can_be() {
+        // autorewritten
+        let mut f = data_group(0);
+        here(&mut f.mountlist).remove(3);
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["disk_left_out", "ext_features"]);
+        // The line of fstab that has no device for it.
+        assert_eq!(paths(&v, "disk_left_out"), ["/storage/fstab/5/resolves_to"]);
+
+        let mut f = data_group(9);
+        here(&mut f.mountlist).remove(3);
+        let text = "the volume group data, with /data, but none says which disks it is on";
+        refused(&f, &[], "disk_unreadable", text);
+        let mut f = no_file();
+        f.lvm_commands = Found::Absent;
+        here(&mut f.mountlist).remove(0);
+        let text = "the volume group rl_rocky10-lvm, with /, but none says which disks";
+        refused(&f, &[], "disk_unreadable", text);
+    }
+
+    #[test]
+    fn a_volume_that_nothing_mounts_is_made_empty() {
+        let mut f = rlvm();
+        here(&mut f.mountlist).pop();
+        here(&mut f.fstab).pop();
+        f.swaps = Found::Here(Vec::new());
+        assert_eq!(open(&made(&f, &[])), ["empty_lv", "xfs_features"]);
     }
 }

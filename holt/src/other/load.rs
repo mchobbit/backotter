@@ -1088,7 +1088,7 @@ impl Builder<'_> {
             if self.opts.erase.iter().any(|e| e == &dev || e == &tgt) || fam.on_linux() {
                 match fam {
                     Family::Redox | Family::Genode => out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!("{src} -> {dev}: clear the old table and signatures"))),
-                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table")).may_lack(&["gpart"])),
+                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; set -- $(diskinfo {qdev}); dd if=/dev/zero of={qdev} bs=$2 seek=$(($4 - 1048576 / $2)) count=$((1048576 / $2)) 2>/dev/null; true")]).why(format!("--erase {dev}: its old table, and its last 1 MiB (a GPT's backup, the metadata of GELI and gmirror, a ZFS pool's end labels)")).may_lack(&["gpart"])),
                     Family::DragonFly => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
                     Family::Illumos => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&format!("/dev/rdsk/{tgt}p0")))]).why(format!("--erase {tgt}: its old label"))),
                     Family::Haiku => {
@@ -1103,6 +1103,13 @@ impl Builder<'_> {
                         out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1m count=1 2>/dev/null; true", q(&raw))]).why(format!("--erase {dev}: its old table and label")));
                     }
                 }
+            }
+            // What an earlier system had where the new partitions go would
+            // show on them again: an old pool's labels, which newfs leaves,
+            // read as ZFS after format, and the restore stopped there, with
+            // the disk erased; GELI's metadata would ask for a passphrase.
+            if fam == Family::FreeBsd {
+                out.extend(crate::load::commands::zero_parts(&d, &dev));
             }
             let (node, size) = match fam {
                 Family::Redox | Family::Genode => {

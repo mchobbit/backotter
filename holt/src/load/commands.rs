@@ -3244,7 +3244,7 @@ pub(super) fn lv_ends(vg: &Value, pv: &Value, head: u64) -> Vec<(String, u64, u6
 /// old partitions' content is all still there; wipefs saw only the disk's).
 /// A partition inside the disk's first 4 MiB is zeroed already; the
 /// extended partition holds only the EBRs sfdisk writes.
-fn zero_parts(d: &Disk, dev: &str) -> Vec<Cmd> {
+pub(crate) fn zero_parts(d: &Disk, dev: &str) -> Vec<Cmd> {
     let ss = d.sector_size;
     let (head, tail) = (ZERO_HEAD / ss, ZERO_TAIL / ss);
     let mut parts: Vec<&Part> = d

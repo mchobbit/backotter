@@ -793,6 +793,29 @@ mod tests {
         );
     }
 
+    /// A disk used before: an old pool's labels at the new UFS's place outlast
+    /// newfs, and stopped the restore after the wipe.
+    #[test]
+    fn freebsd_what_a_used_disk_held_is_zeroed_first() {
+        let v = corpus("hardenedbsd15");
+        let b = plan(&v, &["--erase", "sdq"]);
+        let part: Vec<String> = b.stage(Stage::Partition).iter().map(|c| c.shell()).collect();
+        let at = |w: &str| {
+            let n = part.iter().position(|c| c.contains(w));
+            n.unwrap_or_else(|| panic!("{w}: {part:#?}"))
+        };
+        for p in &Layout::from_json(v).unwrap().disks[0].parts {
+            let zeros = |seek: u64, count: u64| {
+                at(&format!("dd if=/dev/zero of=/dev/sdq bs=512 seek={seek} count={count} "))
+            };
+            let head = zeros(p.start_lba, p.sectors.min(8192));
+            assert!(at("gpart destroy -F sdq") < head && head < at(" write-table "), "{part:#?}");
+            if p.sectors > 8192 + 2048 {
+                zeros(p.start_lba + p.sectors - 2048, 2048);
+            }
+        }
+    }
+
     /// No dump there is says anything of its boot areas.
     #[test]
     fn a_whole_dump_says_nothing() {

@@ -13,7 +13,7 @@
 //!   only: the other systems' fstabs are read by their own code.
 //! - records-1: a FAT label is in the OEM code page, which the dump doesn't
 //!   record; it reads it as UTF-8 (bytes.rs `label`), and mkfs.fat, run
-//!   with LC_ALL=C, refuses any label that isn't ASCII, after the wipe.
+//!   with `LC_ALL=C`, refuses any label that isn't ASCII, after the wipe.
 //!   Refused wherever the format stage would pass such a label to mkfs.fat.
 //! - records-7: a label (ext, XFS, btrfs, swap and the rest) or an fstab
 //!   mount point that isn't UTF-8 is read with U+FFFD in it, so it is made,
@@ -45,45 +45,51 @@ use crate::json::Value;
 const LOST: char = '\u{fffd}';
 
 /// The filesystem types an fstab line's type field can be on Linux:
-/// those the kernel and mount(8) know, the FUSE ones (`fuse.*`), the
-/// pseudo and network ones, and `auto`, `none`, `bind`.
+/// those the kernel and mount(8) know, the FUSE ones (`fuse.*` too, see
+/// `known_types`), the pseudo and network ones, and `auto`, `none`, `bind`.
+#[rustfmt::skip] // (It would give each name a line.)
 const KNOWN_TYPES: &[&str] = &[
     // On a device.
-    "ext2", "ext3", "ext4", "ext4dev", "xfs", "btrfs", "vfat", "fat", "msdos", "umsdos", "exfat",
-    "ntfs", "ntfs3", "ntfs-3g", "lowntfs-3g", "exfat-fuse", "f2fs", "jfs", "reiserfs", "reiser4",
-    "nilfs2", "bcachefs", "hfs", "hfsplus", "apfs", "udf", "iso9660", "squashfs", "erofs",
-    "cramfs", "romfs", "minix", "ufs", "zfs", "gfs2", "ocfs2", "qnx4", "qnx6", "sysv", "befs",
-    "adfs", "affs", "hpfs", "omfs", "vxfs", "zonefs", "fuseblk", "swap", "hammer2", "redoxfs",
+    "ext2", "ext3", "ext4", "ext4dev", "xfs", "btrfs", "vfat", "fat", "msdos",
+    "umsdos", "exfat", "ntfs", "ntfs3", "ntfs-3g", "lowntfs-3g", "exfat-fuse",
+    "f2fs", "jfs", "reiserfs", "reiser4", "nilfs2", "bcachefs", "hfs",
+    "hfsplus", "apfs", "udf", "iso9660", "squashfs", "erofs", "cramfs",
+    "romfs", "minix", "ufs", "zfs", "gfs2", "ocfs2", "qnx4", "qnx6", "sysv",
+    "befs", "adfs", "affs", "hpfs", "omfs", "vxfs", "zonefs", "fuseblk",
+    "swap", "hammer2", "redoxfs",
     // Memory, the kernel's own views, overlays and binds.
-    "tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devpts", "securityfs", "cgroup", "cgroup2",
-    "pstore", "efivarfs", "bpf", "debugfs", "tracefs", "configfs", "fusectl", "mqueue",
-    "hugetlbfs", "autofs", "binfmt_misc", "rpc_pipefs", "nfsd", "nsfs", "selinuxfs", "xenfs",
-    "overlay", "overlayfs", "aufs", "bind", "rbind", "none", "auto", "ignore",
+    "tmpfs", "ramfs", "proc", "sysfs", "devtmpfs", "devpts", "securityfs",
+    "cgroup", "cgroup2", "pstore", "efivarfs", "bpf", "debugfs", "tracefs",
+    "configfs", "fusectl", "mqueue", "hugetlbfs", "autofs", "binfmt_misc",
+    "rpc_pipefs", "nfsd", "nsfs", "selinuxfs", "xenfs", "overlay", "overlayfs",
+    "aufs", "bind", "rbind", "none", "auto", "ignore",
     // The network and the host's shares.
-    "nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre", "afs", "coda",
-    "9p", "virtiofs", "vboxsf", "vmhgfs", "davfs", "sshfs", "fuse", "fuse3", "ecryptfs",
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "lustre",
+    "afs", "coda", "9p", "virtiofs", "vboxsf", "vmhgfs", "davfs", "sshfs",
+    "fuse", "fuse3", "ecryptfs",
 ];
 
 /// Whether fstab's type field TY names filesystem types only (mount(8)
 /// takes a list: `udf,iso9660`).
 pub(crate) fn known_types(ty: &str) -> bool {
-    !ty.is_empty()
-        && ty.split(',').all(|t| {
-            KNOWN_TYPES.contains(&t) || t.starts_with("fuse.") || t.starts_with("fuse3.")
-        })
+    ty.split(',')
+        .all(|t| KNOWN_TYPES.contains(&t) || t.starts_with("fuse.") || t.starts_with("fuse3."))
 }
 
 /// Whether SPEC is a disk's kernel name (/dev/sda1, /dev/vdb, /dev/nvme0n1p2,
 /// /dev/mmcblk0p1): the names that depend on the order the kernel found
 /// the disks in.
 pub(crate) fn kernel_disk_name(spec: &str) -> bool {
-    let Some(n) = spec.trim_matches('"').strip_prefix("/dev/") else {
+    // autorewritten
+    // (fstab's spec can stand in quotes.)
+    let Some(name) = spec.trim_matches('"').strip_prefix("/dev/") else {
         return false;
     };
-    !n.contains('/')
+    let numbered = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphanumeric());
+    !name.contains('/')
         && ["sd", "vd", "hd", "xvd", "nvme", "mmcblk"]
             .iter()
-            .any(|p| n.strip_prefix(p).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphanumeric())))
+            .any(|driver| name.strip_prefix(driver).is_some_and(numbered))
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -105,7 +111,8 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 /// a comma or a colon (crypttab's `DEV:PATH` key).
 fn names_label(text: &str, l: &str) -> bool {
     let end = |rest: &str| {
-        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '"' | ',' | ':'))
+        rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '"' | ',' | ':'))
     };
     for key in ["LABEL=", "LABEL=\"", "by-label/"] {
         let pat = format!("{key}{l}");
@@ -194,9 +201,12 @@ impl Builder<'_> {
     /// with the stages before it, MOUNT the mount stage).
     pub(crate) fn misread_problems(&mut self, made: &[&[Cmd]], mount: &[Cmd]) {
         let used = |text: &str| {
-            made.iter()
-                .flat_map(|st| st.iter())
-                .any(|c| c.argv.iter().chain(c.stdin.iter()).any(|a| a.contains(text)))
+            made.iter().flat_map(|st| st.iter()).any(|c| {
+                c.argv
+                    .iter()
+                    .chain(c.stdin.iter())
+                    .any(|a| a.contains(text))
+            })
         };
         let mut labels: Vec<(String, String, String)> = Vec::new();
         for d in all_devices(&self.layout.v) {
@@ -422,9 +432,16 @@ mod tests {
         );
         let b = built(&j);
         assert_eq!(misread(&b), ["fs_type"], "{:?}", b.problems);
-        assert!(b.problems.iter().any(|p| p.contains("/srv/a") && p.contains("dump again")));
+        assert!(
+            b.problems
+                .iter()
+                .any(|p| p.contains("/srv/a") && p.contains("dump again"))
+        );
         // A line the mount stage doesn't mount isn't looked at.
-        let j = j.replace(r#""passno": 2, "resolves_to": "vda1""#, r#""passno": 2, "resolves_to": null"#);
+        let j = j.replace(
+            r#""passno": 2, "resolves_to": "vda1""#,
+            r#""passno": 2, "resolves_to": null"#,
+        );
         assert!(misread(&built(&j)).is_empty());
     }
 
@@ -437,10 +454,16 @@ mod tests {
         assert_eq!(misread(&b), ["label"], "{:?}", b.problems);
         let b = built(&boot(l, &format!("/dev/disk/by-label/{l}"), "/boot"));
         assert_eq!(misread(&b), ["label"], "{:?}", b.problems);
-        let b = built(&boot(l, "UUID=0b0e2c6e-1111-4222-8333-444455556666", "/boot"));
+        let b = built(&boot(
+            l,
+            "UUID=0b0e2c6e-1111-4222-8333-444455556666",
+            "/boot",
+        ));
         assert!(misread(&b).is_empty(), "{:?}", b.problems);
         assert!(
-            b.notes.iter().any(|n| n.contains("isn't UTF-8") && n.contains("vda1")),
+            b.notes
+                .iter()
+                .any(|n| n.contains("isn't UTF-8") && n.contains("vda1")),
             "{:?}",
             b.notes
         );
@@ -475,17 +498,29 @@ mod tests {
         let root = r#""spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3""#;
         assert!(j.contains(root));
         // Right: the name is where / was.
-        let ok = j.replace(root, &root.replace("UUID=b7b7b7b7-0000-4000-8000-000000000003", "/dev/vda3"));
+        let ok = j.replace(
+            root,
+            &root.replace("UUID=b7b7b7b7-0000-4000-8000-000000000003", "/dev/vda3"),
+        );
         assert!(misread(&built(&ok)).is_empty());
         // Wrong: the name is another disk's partition here.
-        let bad = ok.replace(r#""passno": 0, "resolves_to": "vda3""#, r#""passno": 0, "resolves_to": "vda1""#);
+        let bad = ok.replace(
+            r#""passno": 0, "resolves_to": "vda3""#,
+            r#""passno": 0, "resolves_to": "vda1""#,
+        );
         let b = built(&bad);
         assert_eq!(misread(&b), ["root_line"], "{:?}", b.problems);
         // Nothing here: the mount stage mounts / from what was mounted there.
-        let none = ok.replace(r#""passno": 0, "resolves_to": "vda3""#, r#""passno": 0, "resolves_to": null"#);
+        let none = ok.replace(
+            r#""passno": 0, "resolves_to": "vda3""#,
+            r#""passno": 0, "resolves_to": null"#,
+        );
         assert!(misread(&built(&none)).is_empty());
         // A UUID is never misread so.
-        let uuid = j.replace(r#""passno": 0, "resolves_to": "vda3""#, r#""passno": 0, "resolves_to": "vda1""#);
+        let uuid = j.replace(
+            r#""passno": 0, "resolves_to": "vda3""#,
+            r#""passno": 0, "resolves_to": "vda1""#,
+        );
         assert!(misread(&built(&uuid)).is_empty());
     }
 
@@ -501,7 +536,11 @@ mod tests {
         let end = r#""blocks": 244224}"#;
         let z = j[a..].find(end).expect("its end") + a + end.len();
         for ty in ["vfat", "msdos"] {
-            for (l, refused) in [("DONNEES", false), ("DONN\\u00c9ES", true), ("DONN\\ufffdES", true)] {
+            for (l, refused) in [
+                ("DONNEES", false),
+                ("DONN\\u00c9ES", true),
+                ("DONN\\ufffdES", true),
+            ] {
                 let fat = format!(
                     r#""content": {{"type": "{ty}", "usage": "filesystem", "uuid": "0B0E-2C6E", "label": "{l}", "fat_bits": 32}}"#
                 );
@@ -524,16 +563,45 @@ mod tests {
 
     #[test]
     fn types_and_kernel_names() {
-        for t in ["ext4", "udf,iso9660", "fuse.sshfs", "fuse3.rclone", "none", "bind", "9p", "virtiofs", "zfs", "overlay", "auto", "lowntfs-3g", "exfat-fuse"] {
+        for t in [
+            "ext4",
+            "udf,iso9660",
+            "fuse.sshfs",
+            "fuse3.rclone",
+            "none",
+            "bind",
+            "9p",
+            "virtiofs",
+            "zfs",
+            "overlay",
+            "auto",
+            "lowntfs-3g",
+            "exfat-fuse",
+        ] {
             assert!(known_types(t), "{t}");
         }
         for t in ["b", "", "ext4,b", "srv"] {
             assert!(!known_types(t), "{t}");
         }
-        for n in ["/dev/sda1", "/dev/vdb", "/dev/nvme0n1p2", "/dev/mmcblk0p1", "/dev/xvda1", "/dev/hda1"] {
+        for n in [
+            "/dev/sda1",
+            "/dev/vdb",
+            "/dev/nvme0n1p2",
+            "/dev/mmcblk0p1",
+            "/dev/xvda1",
+            "/dev/hda1",
+        ] {
             assert!(kernel_disk_name(n), "{n}");
         }
-        for n in ["/dev/mapper/root", "/dev/md0", "/dev/disk/by-uuid/x", "UUID=x", "/dev/vg/root", "/dev/sr0x/y", "/dev/dm-0"] {
+        for n in [
+            "/dev/mapper/root",
+            "/dev/md0",
+            "/dev/disk/by-uuid/x",
+            "UUID=x",
+            "/dev/vg/root",
+            "/dev/sr0x/y",
+            "/dev/dm-0",
+        ] {
             assert!(!kernel_disk_name(n), "{n}");
         }
     }

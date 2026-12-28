@@ -336,7 +336,8 @@ pub fn layout_problems(l: &Layout) -> Vec<Problem> {
 
 /// df's volumes: (mount point, file system type, device).
 pub fn parse_df(text: &str) -> Vec<(String, String, String)> {
-    parse_df_lines(text.lines().map(strip_escapes).collect())
+    let lines: Vec<String> = text.lines().map(strip_escapes).collect();
+    parse_df_lines(&lines)
 }
 
 /// `parse_df`, a mount point longer than df's column (17 characters) read
@@ -352,44 +353,48 @@ pub fn parse_df(text: &str) -> Vec<(String, String, String)> {
 /// `parse_df`'s reading for now, as a change there would change the
 /// layout a backup records (restore fidelity: the user's call).
 pub fn parse_df_wrapped(text: &str) -> Vec<(String, String, String)> {
-    parse_df_lines(
-        text.lines()
-            .map(strip_escapes)
-            .filter(|l| !l.trim().is_empty())
-            .collect(),
-    )
+    let mut lines: Vec<String> = text.lines().map(strip_escapes).collect();
+    lines.retain(|l| !l.trim().is_empty());
+    parse_df_lines(&lines)
 }
 
-fn strip_escapes(s: &str) -> String {
-    let mut o = String::new();
-    let mut esc = false;
-    for c in s.chars() {
-        if c == '\u{1b}' {
-            esc = true;
-        } else if esc {
-            if c.is_ascii_alphabetic() {
-                esc = false;
-            }
-        } else {
-            o.push(c);
+/// LINE without its terminal escapes (df prints a mount point in bold), each
+/// of which ends with a letter.
+fn strip_escapes(line: &str) -> String {
+    // autorewritten
+    let mut plain = String::new();
+    let mut in_escape = false;
+    for c in line.chars() {
+        match c {
+            '\u{1b}' => in_escape = true,
+            _ if in_escape => in_escape = !c.is_ascii_alphabetic(),
+            _ => plain.push(c),
         }
     }
-    o
+    plain
 }
 
-fn parse_df_lines(lines: Vec<String>) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    for w in lines.windows(2) {
-        let mp = w[0].trim();
-        if !mp.starts_with('/') || w[0].starts_with(' ') {
+/// The volumes in df's table, two lines each: the mount point, then, set in
+/// by blanks, the type, the figures and the device.  One with no device
+/// (packagefs) is left out.
+fn parse_df_lines(lines: &[String]) -> Vec<(String, String, String)> {
+    // autorewritten
+    let mut volumes = Vec::new();
+    for (first, second) in lines.iter().zip(lines.iter().skip(1)) {
+        let target = first.trim();
+        if first.starts_with(' ') || !target.starts_with('/') {
             continue;
         }
-        let f: Vec<&str> = w[1].split_whitespace().collect();
-        if let (Some(ty), Some(dev)) = (f.first(), f.last().filter(|d| d.starts_with("/dev/"))) {
-            out.push((mp.to_string(), ty.to_string(), dev.to_string()));
+        let mut words = second.split_whitespace();
+        let Some(fstype) = words.next() else {
+            continue;
+        };
+        let device = words.next_back().unwrap_or(fstype);
+        if device.starts_with("/dev/") {
+            volumes.push((target.into(), fstype.into(), device.into()));
         }
     }
-    out
+    volumes
 }
 
 /// The size, free and available bytes of the volume mounted at TARGET
@@ -407,27 +412,27 @@ pub fn usage(sys: &Sys, target: &str) -> Option<(u64, u64, u64)> {
 
 /// `usage`'s parse of `df PATH`'s detailed form, for the volume at TARGET.
 pub fn parse_df_volume(text: &str, target: &str) -> Option<(u64, u64, u64)> {
-    let field = |name: &str| -> Option<&str> {
+    // autorewritten
+    let field = |name: &str| {
         text.lines()
             .find_map(|l| l.trim_start().strip_prefix(name)?.strip_prefix(':'))
             .map(str::trim)
     };
     // The figure in brackets: "(2048 byte)", "(8388096 blocks)".
     let exact = |name: &str| -> Option<u64> {
-        let v = field(name)?;
-        let inner = &v[v.rfind('(')? + 1..];
+        let (_, inner) = field(name)?.rsplit_once('(')?;
         inner.split_whitespace().next()?.parse().ok()
     };
     if field("Mounted at")? != target {
         return None;
     }
-    let bs = exact("Block Size")?;
-    let (blocks, free) = (exact("Total Blocks")?, exact("Free Blocks")?);
-    if bs == 0 || free > blocks {
+    let block = exact("Block Size")?;
+    let (total, free) = (exact("Total Blocks")?, exact("Free Blocks")?);
+    if block == 0 || free > total {
         return None;
     }
-    let (total, free) = (blocks.checked_mul(bs)?, free.checked_mul(bs)?);
-    Some((total, free, free))
+    let free = free.checked_mul(block)?;
+    Some((total.checked_mul(block)?, free, free))
 }
 
 pub fn report(

@@ -6,6 +6,7 @@
 
 use crate::json::Value;
 use crate::load::codes::{Problem, ProblemCode};
+use crate::load::commands::Cmd;
 use crate::mounts::FstabEntry;
 use crate::sys::Sys;
 
@@ -213,6 +214,59 @@ impl crate::load::commands::Builder<'_> {
             );
         }
         names
+    }
+}
+
+impl crate::load::commands::Builder<'_> {
+    /// `FreeBSD`: the mount stage's mounts of what the source had mounted
+    /// where no fstab line mounts anything (by hand, by a script), on a
+    /// partition whose file system load makes again; added to MS.  Without
+    /// them that file system comes back empty, its files in the one above.
+    /// (Linux's: load/unlisted.rs.)
+    pub(crate) fn by_hand_mounts(&mut self, ms: &mut Vec<(String, Cmd)>) {
+        for m in self.layout.arr(&["storage", "mounts"]).to_vec() {
+            let (Some(at), Some(kind), Some(src)) = (
+                m.get_str("target"),
+                m.get_str("fstype"),
+                m.get_str("device"),
+            ) else {
+                continue;
+            };
+            let src = super::geli::fstab_src(self.layout, &m, src.to_string());
+            let listed = self
+                .layout
+                .arr(&["storage", "fstab"])
+                .iter()
+                .any(|e| e.get_str("file") == Some(at));
+            let Some(dev) = self.names.dev(&src) else {
+                continue;
+            };
+            if at == "/"
+                || listed
+                || !matches!(kind, "ufs" | "msdosfs")
+                || !self.filesystems.iter().any(|(d, ..)| *d == dev)
+                || !crate::load::commands::safe_target_subpath(at)
+                || ms.iter().any(|(p, c)| p == at || c.argv.contains(&dev))
+            {
+                continue;
+            }
+            // (ACLs that only its mount turned on: files' can't be set
+            // without.)
+            let options = m.get_str("options").unwrap_or_default();
+            let mut o = vec!["rw"];
+            o.extend(
+                options
+                    .split(',')
+                    .filter(|x| matches!(*x, "acls" | "nfsv4acls")),
+            );
+            self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, though fstab has no line for it: mounted there for the restore, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't"));
+            let dir = format!("{}{at}", self.opts.target);
+            ms.push((
+                at.to_string(),
+                Cmd::new(&["mount", "-t", kind, "-o", &o.join(","), &dev, &dir])
+                    .why(format!("{src}: mounted at {at} by no fstab line")),
+            ));
+        }
     }
 }
 

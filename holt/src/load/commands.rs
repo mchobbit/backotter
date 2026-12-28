@@ -12567,6 +12567,9 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        if self.fam == Some(crate::other::Family::FreeBsd) {
+            self.by_hand_mounts(&mut ms);
+        }
         self.mount_hidden_esps(&mut ms);
         // The NTFS and exFAT lines not mounted: what the backup has under
         // them left out of the restore, unless a mount point of the tree is

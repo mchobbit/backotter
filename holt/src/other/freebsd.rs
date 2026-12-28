@@ -2079,6 +2079,23 @@ pub(super) mod tests {
         assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
     }
 
+    /// Bsd-night U: a UFS mounted by hand came back empty, its files in the
+    /// root's /data, and nothing said so.
+    #[test]
+    fn a_mount_by_hand_gets_its_files_back() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd1p1\t/data\tufs\trw,acls";
+        let (t, r, _) = uefi_ufs("fbsd-hand", "/dev/vtbd0p2", Some((img, line)));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let (_, b, lines) = dump_and_plan(&t, r);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = "mount -t ufs -o rw,acls /dev/vtbd5p1 /mnt/bko-target/data";
+        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+        let said = "the ufs on vtbd1p1 was mounted at /data when the dump was made, though fstab has no line for it";
+        assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+    }
+
     /// Bsd-night U, b02: `mksnap_ffs`'s snapshots came back as files as big as
     /// the file system's content, and nothing said so.
     #[test]

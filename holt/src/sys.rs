@@ -1668,7 +1668,9 @@ impl Sys {
         self.twice(prog, || self.run_any(prog, args))
     }
 
-    fn twice(&self, prog: &str, run: impl Fn() -> Option<String>) -> Option<String> {
+    /// RUN's answer, asked once more a moment later when there is none and
+    /// PROG, which it runs, is installed.
+    pub(crate) fn twice<T>(&self, prog: &str, run: impl Fn() -> Option<T>) -> Option<T> {
         run().or_else(|| {
             if !self.runs_commands || !self.installed(prog) {
                 return None;

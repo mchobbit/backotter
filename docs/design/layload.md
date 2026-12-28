@@ -424,7 +424,7 @@ Checks, in this order, and reports all failures at once:
    too, and the layout is fitted to it (see "Fitting a disk of another size").
 3. No target disk is in use, and each is named with `--erase` unless it's
    blank (see "Safety").  Off Linux the system's tools say what is in use
-   (`mount`, `swapctl`, `zpool`, ...): one that gives no answer, asked
+   (`mount`, `swapctl` or illumos' `swap`, `zpool`, ...): one that gives no answer, asked
    twice, isn't "nothing".  The disks it leaves in doubt are refused, with
    `--erase` too (`TargetDisk::use_unknown`): all of them without the mounts
    or swap; only those that may hold a vdev (ZFS, GELI, LUKS or unreadable

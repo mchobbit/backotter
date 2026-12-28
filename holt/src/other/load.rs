@@ -568,8 +568,13 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         })
         .collect();
     let swapctl = super::swapctl(fam, sys);
+    let tool = if fam == Family::Illumos {
+        "swap"
+    } else {
+        "swapctl"
+    };
     let no_swaps =
-        (swapctl.is_none() && sys.installed("swapctl")).then(|| no_answer_from("swapctl", &["-l"]));
+        (swapctl.is_none() && sys.installed(tool)).then(|| no_answer_from(tool, &["-l"]));
     let swaps: Vec<String> = swapctl
         .unwrap_or_default()
         .lines()
@@ -814,7 +819,11 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         }
         for sw in &swaps {
             if let Some(dev) = freebsd::resolve(sw, &rseen)
-                .or_else(|| sw.strip_prefix("/dev/").map(str::to_string))
+                .or_else(|| {
+                    sw.strip_prefix("/dev/dsk/")
+                        .or_else(|| sw.strip_prefix("/dev/"))
+                        .map(str::to_string)
+                })
                 .filter(|x| mine(x))
                 .or_else(|| deep(sw).then(|| sw.trim_start_matches("/dev/").to_string()))
             {
@@ -4195,6 +4204,44 @@ mod tests {
         let unknown = crate::load::codes::ProblemCode::UseUnknown;
         let p = m.problems.iter().find(|p| p.code == unknown).unwrap();
         assert!(p.text.starts_with("vda -> /dev/vtbd0: `mount -p` doesn't say what is mounted at /, so it isn't known whether this disk is in use "), "{}", p.text);
+    }
+
+    /// illumos lists its swap with `swap -l`: a disk with a slice in use as
+    /// swap is refused.  A volume's or a file's swap is no disk's; no swap
+    /// (exit 1) leaves no disk in doubt, no answer leaves all of them.
+    #[test]
+    fn illumos_swap_is_in_use() {
+        const HEAD: &str = "swapfile             dev    swaplo   blocks     free\n";
+        let t = Tree::new("other-load-illumos-swap");
+        for d in ["c1t0d0", "c1t1d0"] {
+            t.file(&format!("/dev/rdsk/{d}p0"), vec![0u8; 2048 * 512]);
+        }
+        t.file("/etc/mnttab", "/devices/ramdisk:a\t/\tufs\trw\t0\n");
+        let disks = "SCSI\tc1t0d0\tQEMU\tHARDDISK\t1048576\tno\tno\nSCSI\tc1t1d0\tQEMU\tHARDDISK\t1048576\tno\tno\n";
+        let got = |swap: Result<&str, i32>| {
+            let r = FakeRunner::default()
+                .with("diskinfo -Hp", disks)
+                .with("zpool list -H -o name,altroot", "");
+            let r = match swap {
+                Ok(lines) => r.with("swap -l", &format!("{HEAD}{lines}")),
+                Err(code) => r.exits("swap -l", code),
+            };
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let got = refusals_with_repo(&s, Family::Illumos, "/tmp/repo");
+            let (code, uses) = code_of(&got, "c1t0d0");
+            (code, uses.to_vec(), code_of(&got, "c1t1d0").0)
+        };
+        let slice = "/dev/dsk/c1t0d0s1   102,1         8  2097144  2097144\n";
+        let volume = "/dev/zvol/dsk/rpool/swap 90,1         8  2097144  2097144\n";
+        let file = "/export/swapfile       -         8   204792   204792\n";
+        let used = vec!["c1t0d0s1 is in use as swap".to_string()];
+        assert_eq!(got(Ok(slice)), (Some("in_use"), used.clone(), None));
+        let all = format!("{volume}{file}{slice}");
+        assert_eq!(got(Ok(&all)), (Some("in_use"), used, None));
+        assert_eq!(got(Ok(&format!("{volume}{file}"))), (None, vec![], None));
+        assert_eq!(got(Err(1)), (None, vec![], None));
+        let unknown = Some("use_unknown");
+        assert_eq!(got(Err(2)), (unknown, vec![], unknown));
     }
 
     /// OpenBSD's softraid volumes are disks here themselves: without

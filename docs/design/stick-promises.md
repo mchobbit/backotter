@@ -14,7 +14,7 @@ column here and the same promises.
 
 Written 2026-12-27, from the code of that day.  The FreeBSD stick is being
 built (freebsd-stick-backup.md): its backup side is there since 2026-12-28
-(step 5), on a branch; its menus and README are step 6.
+(step 5), and so are its menus and README (step 6), on branches.
 
 ## 1. The promises
 
@@ -151,7 +151,11 @@ is `holt/src/source/open.rs`.  *plain*, *stacks*, *store*, *raw*, *p4* are
 each named after its promise; *fsource* is
 `holt/src/source/freebsd/tests.rs`; **[B name]** is a case of
 `testvm/realworld/freebsd-backup-qemu.py`, run on 2026-12-28 (results in
-freebsd-stick-backup.md).  "Step" is a build step in
+freebsd-stick-backup.md).  *readme* is
+`testvm/test2/tests/test_freebsd_stick_backup.py`; *scan* is
+`holt/src/stick/slice4/tests/scan.rs`; *found* is
+`rescue/src/app/tests/found.rs`; **[M name]** is a case of
+`testvm/realworld/freebsd-menus-qemu.py`, run on 2026-12-28.  "Step" is a build step in
 freebsd-stick-backup.md.  Line numbers are those of
 2026-12-27.
 
@@ -176,7 +180,7 @@ freebsd-stick-backup.md.  Line numbers are those of
 | **W17** | **Partly.**  They are saved (`holt/src/source/extra.rs` 717) [code]; tests 2789-3105 there [test].  One that can't be saved is only a note, and the run ends PASS [code]. | **Kept** as a name and PARTIAL; they aren't saved (D2, section 4 row 14).  *run* `w2_w4_w17_...` [test] |
 | **W18** | **Kept.**  backup 1678-1703 [code]; [Q8]. | **Kept.**  *run* `w18_...` (2 tests) [test], [B wrong] |
 | **W19** | **Kept.**  One folder a PC (backup, `MDIR`) [code]; store 452 [test]; [Q3]. | **Kept.**  *run* `w6_w19_n10_...`, `w19_...` (2 tests) [test], [B two] |
-| **W20** | **Not kept.**  Partition 4 starts right after the image's own partitions (backup 1350), so a larger image can write over its start.  The program then refuses, says the old backups are still there and how to copy them off; only `--wipe-old-backups` goes on (backup 1352-1379) [code], [Q12], [Q20].  They are never used again on that stick. | Built, not merged: slice4 tests 815, 797 |
+| **W20** | **Not kept.**  Partition 4 starts right after the image's own partitions (backup 1350), so a larger image can write over its start.  The program then refuses, says the old backups are still there and how to copy them off; only `--wipe-old-backups` goes on (backup 1352-1379) [code], [Q12], [Q20].  They are never used again on that stick. | Built, not merged: slice4 tests 815, 797.  bko-rescue lists them also before the partition is added again, and writes nothing for that: *scan* `w20_a_new_image_over_the_stick_keeps_the_older_backups_for_a_restore` [test], [M older].  An image over 4 GiB isn't built: *readme* `test_w20_the_image_ends_before_the_backups_start` [test] |
 | **W21** | **Kept.**  backup 2349-2426 [code]; store 300-343, stacks 760-777 [test]. | **Kept.**  *run* `w21_the_stick_has_a_list_and_the_way_to_restore` [test], [B full]: the image's restic-bko reads the repository |
 | **W22** | **Not kept.**  No time and no word on a slow stick were found. | **Kept.**  *run* `w22_the_time_and_a_slow_stick_are_said` [test].  The time is "at most": it is worked out for the largest amount it may write |
 
@@ -186,9 +190,9 @@ freebsd-stick-backup.md.  Line numbers are those of
 |---|---|---|
 | **W9** | **Partly.**  A run killed in the middle leaves a sound repository, and the next run passes [Q9], [Q11].  When btrfs won't mount it says "can't mount" and stops (backup 1402) [code]: right, but it doesn't say that partition 4 is damaged and can't be repaired. | Quick recovery built, not merged; when that isn't enough it says that partition 4 is damaged and can't be repaired, and stops (slice4 `when_the_quick_repair_gives_up_it_says_so_and_stops`) |
 | **W8** | **Kept.**  `holt/src/load/rootmeta.rs`; backup 2084-2093; restore 2562 [code]; store 164, 926; rootmeta.rs 1578, 1959, 2151 [test]; [Q40].  A few ZFS-only file flags aren't kept. | Built, not merged (`feat/fsb-root`); the user sees the comparison first |
-| **W23** | **Partly.**  The newest checked backup is the default (restore 1951-2010) [code]; store 394 [test]; [Q33].  But when none was checked, bko-stick-restore says so and still makes the newest the default [code].  bko-rescue chooses none: `rescue/src/app/tests.rs` 6294, 6353 [test]. | Kept by the same bko-rescue, once step 6 lets it find slice 4 |
-| **W24** | **Kept.**  `ERASE` typed (restore 2522) [code].  bko-rescue asks for the last six characters of each disk's serial: `rescue/src/app/review.rs` 1510, `tests.rs` 3523, 3552 [test]. | Kept by the same bko-rescue, as W23 |
-| **W25** | **Partly.**  bko-stick-restore does it (restore 2543-2592) [code], [Q40].  In bko-rescue, the program a normal start opens, I found no such comparison. | **Not planned**: it has only bko-rescue |
+| **W23** | **Partly.**  The newest checked backup is the default (restore 1951-2010) [code]; store 394 [test]; [Q33].  But when none was checked, bko-stick-restore says so and still makes the newest the default [code].  bko-rescue chooses none: `rescue/src/app/tests.rs` 6294, 6353 [test]. | **Kept** by the same bko-rescue.  It finds partition 4 by `bko-holt store scan`: *found* `w23_the_freebsd_sticks_own_backups_are_listed_by_computer`, and Linux's tests [test], [M full] |
+| **W24** | **Kept.**  `ERASE` typed (restore 2522) [code].  bko-rescue asks for the last six characters of each disk's serial: `rescue/src/app/review.rs` 1510, `tests.rs` 3523, 3552 [test]. | **Kept** by the same bko-rescue, and Linux's tests [test], [M full] |
+| **W25** | **Partly.**  bko-stick-restore does it (restore 2543-2592) [code], [Q40].  In bko-rescue, the program a normal start opens, I found no such comparison. | **Not kept**: it has only bko-rescue.  What it takes: section 4, row 10 |
 | **W26** | **Partly.**  LUKS2: the headers are kept (backup 1541-1551) [code]; stacks 1009 [test].  LUKS1: made anew, so a second passphrase is lost. | Comes with GELI, step 8; the plan doesn't say it |
 
 ### The stick won't
@@ -201,13 +205,13 @@ freebsd-stick-backup.md.  Line numbers are those of
 | **N4** | **Partly.**  A device that isn't here, or `/` under another name, is refused (open 4713, 5320) [code]; `holt/src/source/tests.rs` 9268 [test].  But another fstab line with a name like `/dev/sdb1` is read in the stick's own numbering, with a note (open 4691; test 9204).  On plain partitions there isn't even a note (lib 742-767) [code]. | Planned, step 2 |
 | **N5** | **Kept.**  LUKS and ZFS passphrases are asked for, three tries (lib 1561); a disk that only a TPM2, FIDO2 or clevis opens is refused by name (lib 1508) [code]; stacks 868-922 [test]; [Q5], [Q38], [Q39]. | Refuses by name: **an open gap**, see section 4 |
 | **N6** | **Kept.**  RAM file, mode 600, no echo, removed at the end (backup 1233, 1681; lib 1537) [code]; stacks 1046 [test]. | Planned, step 5 |
-| **N7** | **Not kept.**  The README says nothing about this feature. | Planned, step 6 |
+| **N7** | **Kept.**  The README on the stick's config partition: *readme* `test_n7_what_the_person_must_check` [test] | **Kept**, the same file and test |
 | **N8** | **Kept.**  lib 652-684 [code]; plain 69-102; `holt/src/source/tests.rs` 1995 [test]; [Q13]. | Planned, step 2 |
 | **N9** | **Kept.**  lib 46-55, 426-470 [code]; [Q14], [Q16]-[Q19].  Two different sticks are allowed when the start says which one was used. | **Kept.**  Two sticks: always refused (slice4 test `two_sticks_are_refused`).  Twice at once: the second is refused, exit 2 [B dry]; also while a command of a killed run still works |
 | **N10** | **Kept** by the code: nothing removes a finished backup [code]; [Q3] counts them. | **Kept.**  Nothing removes a backup.  *run* `w6_w19_n10_...` [test], [B full, stops] |
 | **N11** | **BROKEN** (a damaged partition 4, below).  Otherwise another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7]. | **BROKEN**, the same fault.  Otherwise built, not merged (slice4 tests 887-958) |
-| **N12** | **Kept** for the stick: `rescue/src/app/strings.rs` 646 [code]; `rescue/src/app/tests.rs` 2229 [test].  For another disk that holds the backup (strings.rs 647): **untested**. | Kept by the same bko-rescue, once it knows slice 4 [inferred] |
-| **N13** | **Partly.**  It attempts no repair [code]; no README says so. | The same: nothing beyond the quick recovery; README in step 6 |
+| **N12** | **Kept** for the stick: `rescue/src/app/strings.rs` 646 [code]; `rescue/src/app/tests.rs` 2229 [test].  For another disk that holds the backup (strings.rs 647): **untested**. | **Kept**, also with a second console, and after a new image: `holt/src/other/load.rs` `n12_a_restore_never_goes_onto_the_freebsd_stick` [test].  bko-rescue lists it as "this stick, never a target" [M full] |
+| **N13** | **Kept.**  It attempts no repair [code].  The README says so and advises a second copy: *readme* `test_n13_no_repair_and_a_second_copy` [test] | **Kept**: nothing beyond the quick recovery; the same README and test.  bko-rescue says that partition 4 is damaged, not that there are no backups: *found* `n13_a_damaged_partition_4_is_said_and_not_taken_for_no_backups` [test] |
 
 ### PASS, PARTIAL and FAIL on Linux
 
@@ -312,9 +316,8 @@ output changes, so the user decides first.
 | 4 | Linux | **PASS, PARTIAL and FAIL mean the same** (W3, W4, W17): the table in section 2.  Q10, Q31 and some unit tests change with it, and bko-rescue then calls such a backup incomplete. | medium | behaviour |
 | 5 | Linux | **Say what is missing before the `YES`** (W1, W2, W4, W5, N4): snapshots, holds, bookmarks, sockets; skipped fstab lines on plain partitions; read-only disks.  Look into `noauto` datasets.  Refuse an fstab disk name that could mean another disk. | medium | N4 only: it refuses more PCs |
 | 6 | Linux | **`YES` is always typed** (W7), also after the two menus. | small | behaviour |
-| 8 | both | **The README** says these promises in plain words (N7): Linux now, FreeBSD in step 6. | small | no |
 | 9 | Linux | **A new image keeps the older backups** (W20): partition 4 starts at a fixed 4 GiB on new sticks.  The cost is up to 3 GiB of the stick.  Sticks in use stay as they are. | medium | behaviour |
-| 10 | both | **bko-rescue compares the restored metadata with the backup** (W25), as bko-stick-restore does. | medium | no: it reads only |
+| 10 | both | **bko-rescue compares the restored metadata with the backup** (W25), as bko-stick-restore does.  Not built in step 6, as it is more than a moderate change: see "W25 in bko-rescue" below. | medium | no: it reads only |
 | 12 | FreeBSD | **GELI** (N5, W26): FreeBSD can open it, so refusing it is a temporary gap.  Step 8 closes it.  The user accepted that for the first version (D3). | medium | a new restore output |
 | 13 | FreeBSD | **ZFS's own encryption** (N5).  Planned "after GELI", but no step has it. | medium | a new restore output |
 | 14 | FreeBSD | **Other boot environments** (W17).  The user accepted for the first version that they are named and end PARTIAL (D2).  No step has them. | large | restore output |
@@ -322,6 +325,24 @@ output changes, so the user decides first.
 | 16 | Linux | **eMMC**: a PC whose own disk is eMMC is backed up, not taken for an SD card (N3, W1). | small | behaviour |
 | 17 | Linux | **LUKS1 passphrases** (W26): keep the header, or say before the erase which passphrases are lost. | medium | restore output |
 | 18 | FreeBSD | **The loader's question** on a BIOS PC with GELI: try a loader built without it. | small to try | no |
+
+**W25 in bko-rescue.**  bko-stick-restore compares between two runs of
+`bko-holt load`: after the files are restored and before the boot loader is
+set up, which changes files on purpose.  bko-rescue starts one run that does
+both.  So it takes:
+
+1. a compare step inside `bko-holt load`, between those two, asked for by an
+   option.  It joins the backup's list of files with the restored system's
+   list, both from `rustic-bko ls`.  This is `meta_compare` and `compare()` of
+   *lib*, about 300 lines, with their list of expected differences, in Rust;
+2. BSD's own cases for that list: UFS and ZFS file flags, ZFS datasets that
+   load mounts, FAT;
+3. its result in load's JSON events and status (holt-json.md), and a result
+   screen in bko-rescue: the restore is done, but these files differ;
+4. runs for the time it adds: it lists every file twice.
+
+It is one change for every platform's restore, so it needs its own review and
+a round of restore tests.
 
 Limits accepted for both sticks alike: ZFS snapshots, holds, bookmarks and the
 contents of ZFS volumes aren't saved (W5).  backup-all-zfs-snapshots.md is the

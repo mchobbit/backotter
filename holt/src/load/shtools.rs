@@ -515,106 +515,291 @@ fn literal(w: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn of(script: &str) -> Vec<String> {
-        programs(&Cmd::new(&["sh", "-c", script]))
+    /// What a step with this argv runs, in one line.
+    fn step(argv: &[&str]) -> String {
+        programs(&Cmd::new(argv)).join(" ")
+    }
+
+    /// Each script, and the commands found in it.  Cut off anywhere, it is no
+    /// script a shell takes, and is read to its end all the same.
+    fn check(scripts: &[(&str, &str)]) {
+        for (script, want) in scripts {
+            assert_eq!(step(&["sh", "-c", script]), *want, "{script}");
+            for (cut, _) in script.char_indices() {
+                step(&["sh", "-c", &script[..cut]]);
+            }
+        }
     }
 
     #[test]
-    fn a_scripts_commands() {
-        for (script, want) in [
-            ("a 'b; c' \"d; e\" f\\;g", "a"),
+    fn commands_and_what_ends_them() {
+        // autorewritten
+        check(&[
+            ("", ""),
+            ("a b\tc", "a"),
             ("a | b && c || d; e & f\ng", "a b c d e f g"),
+            ("a|b&&c&d;e\tf;\tg<h>i", "a b c d e g"),
+            ("a # b; c\nd#e; f $# g; h", "a d#e f h"),
+            ("(a; b) c; d", "a b d"),
+            ("a ) b", "a"),
+            // Assignments stand before a command, or alone.
             ("X=1 Y=$(a b) c x=$(d)", "a c d"),
-            ("[ \"$(a x | b)\" = \"$((c - 1))\" ] || { d; }", "[ a b d"),
+            ("_a1='b c' d; e=; f", "d f"),
+            ("1a=b; =c; a+=d; a-b=e; é=f", "1a=b =c a+=d a-b=e é=f"),
+        ]);
+    }
+
+    #[test]
+    fn compound_commands() {
+        // autorewritten
+        check(&[
             (
                 "if a; then b; elif ! c; then d; else e; fi; f",
                 "a b c d e f",
             ),
-            (
-                "until a; b; do c; done <\"$f\" >&2 2>/dev/null; d",
-                "a b c d",
-            ),
+            ("while a; do b; done; until c; d; do e; done", "a b c d e"),
+            ("{ a; } b; exec c d; 'if' e", "a c if"),
+            ("if a; then b; fi c; done d; e", "a b e"),
             ("for i in a \"$(b)\" 'c'; do d; done", "b d"),
+            ("for i in a b\ndo c; done", "c"),
             (
                 "case $(a) in x|y) b;; 'z z') c ;; *) d; esac; e",
                 "a b c d e",
             ),
-            ("f() { a; }; f; b", "a b"),
-            ("trap 'a \"$x\"' EXIT; exec b", "a trap b"),
-            ("a <<E\nb\nE\nc # d; e", "a c"),
-            ("a <(b | c) > d; (e; f)", "a b c e f"),
-            ("a \"${x:-$(b)}\" ${y#*$'\\t'} \"it's\"; c", "a b c"),
-            ("chroot /t sh -c 'a; b' && c", "chroot c"),
             (
-                "'a' b; \"$l\" c; /usr/gnu/bin/stat d",
-                "a \"$l\" /usr/gnu/bin/stat",
+                "case x in\n  (a | b) c;;\n  $(d)) e\n;;\n\tesac f; g",
+                "c d e g",
             ),
-        ] {
-            assert_eq!(of(script).join(" "), want, "{script}");
+            ("case x\tin\n\ty)a;;\t*)b;;esac; c", "a b c"),
+            ("case x in esac; a", "a"),
+        ]);
+    }
+
+    /// A script's own functions are no programs, wherever they are defined.
+    #[test]
+    fn functions() {
+        check(&[
+            ("f() { a; }; f; b", "a b"),
+            ("f; f() { a; }; g", "a g"),
+            ("a $(f() { b; }); f", "a b"),
+            ("f()ab; c", "ab c"),
+            // Load's scripts have no blank there: with one, `f` is a command.
+            ("f () { a; }; f", "f f"),
+        ]);
+    }
+
+    /// A trap's code is a script in the script.
+    #[test]
+    fn traps() {
+        check(&[
+            ("trap 'a \"$x\"' EXIT; exec b", "a trap b"),
+            ("trap \"a \\\"b c\\\"; d\" EXIT; e", "a d trap e"),
+            ("trap '' INT; trap - EXIT; trap a EXIT", "trap trap trap"),
+            ("trap 'f() { a; }' EXIT; f; b", "a trap b"),
+            // `a` is run now, and what it prints is the trap's code.
+            ("trap \"$(a)\" EXIT", "a a $(a) trap"),
+        ]);
+    }
+
+    #[test]
+    fn redirections() {
+        // autorewritten
+        check(&[
+            ("a <\"$f\" >&2 2>/dev/null b; c", "a c"),
+            (">a b; 2>c d; 0<e f; >>g h; </i j", "b d f h j"),
+            ("a >|b c", "a"),
+            ("> a2 b; > 2>c d", "b d"),
+            // The 2 stands alone, so it's no descriptor.
+            ("2 >a b", "2"),
+            ("a <(b | c) > d; (e; f)", "a b c e f"),
+            ("> >(a); b < <(c); d", "a b c d"),
+            ("> <(a); b", "a b"),
+        ]);
+    }
+
+    #[test]
+    fn here_documents() {
+        // autorewritten
+        check(&[
+            ("a <<E\nb\nE\nc # d; e", "a c"),
+            ("a <<E; b\nc\nE\nd", "a b d"),
+            ("a <<'E' <<\"F\"\nb\nF\nE\nc\nF\nd", "a d"),
+            ("a <<- E\nb\n\t\tE\nc", "a c"),
+            // Not quite the end.
+            ("a <<E\nE \n E\nEE\nb\nE\nc", "a c"),
+            ("a <<$E\nE\nb\n$E\nc", "a c"),
+            ("a <<E\nb", "a"),
+            ("a $(b <<E\nc\nE\nd); e", "a b d e"),
+        ]);
+    }
+
+    #[test]
+    fn words() {
+        // autorewritten
+        check(&[
+            ("a 'b; c' \"d; e\" f\\;g", "a"),
+            // A command is named as the shell sees it, or as it is written
+            // where that depends on a variable.
+            ("'a' b; \"c\"d e; f\\ 'g'; \"h\\\"'\"", "a cd f g h\"'"),
+            (
+                "\"$l\" c; $m; ${n}/o; '$p'; \\$q; \"`r`\"",
+                "\"$l\" $m ${n}/o $p $q \"`r`\"",
+            ),
+            // What a word runs comes before the command it belongs to.
+            ("\"$(a b)\" c; $(d)/e", "a \"$(a b)\" d $(d)/e"),
+            ("[ \"$(a x | b)\" = \"$((c - 1))\" ] || { d; }", "[ a b d"),
+            ("a $((b * (c + 1) )) d; e", "a e"),
+            ("a $( (b); c) d; e", "a b c e"),
+            ("a \"${x:-$(b)}\" ${y#*$'\\t'} \"it's\"; c", "a b c"),
+            ("a ${x#'}; b'} \"$'; c\"; d", "a d"),
+            ("a ${x:-\\}; b} '\\'; c", "a c"),
+            ("a ${x:-${y}; b}; c \"$'\"; d $''; e", "a c d e"),
+            ("a \"\\\"; b\" $'; c'; d", "a d"),
+            ("a '$(b)' \\$(c)", "a c"),
+        ]);
+    }
+
+    /// Text no shell takes: odd words, but it ends.
+    #[test]
+    fn odd_text() {
+        // autorewritten
+        check(&[
+            ("'", ""),
+            ("\\", ""),
+            ("\"a; b", "a; b"),
+            ("\"$(a", "a \"$(a"),
+            ("${a; b", "${a; b"),
+            ("$((a; b", "$((a; b"),
+            ("a <<", "a"),
+            (")", ""),
+            ("for", ""),
+            ("trap", "trap"),
+            ("case x in", ""),
+            ("case x in y", ""),
+            ("a\0b; \0; c", "a\0b \0 c"),
+        ]);
+    }
+
+    #[test]
+    fn the_shell_of_a_step() {
+        // autorewritten
+        for sh in ["sh", "bash", "/bin/sh"] {
+            for c in ["-c", "-ec"] {
+                assert_eq!(step(&[sh, c, "a; b"]), "a b", "{sh} {c}");
+            }
         }
-        // Text no shell takes is read to its end all the same.
-        for odd in ["'", "\"$(", "case x in", "${", "a <<", ")", "for", "\\"] {
-            of(odd);
+        // Behind another program: only the script's commands.
+        let c = "mount x && exec chroot /t a";
+        assert_eq!(step(&["unshare", "--mount", "sh", "-c", c]), "mount chroot");
+        // The first shell's script is the step's.
+        assert_eq!(step(&["sh", "-c", "a", "sh", "-c", "b"]), "a");
+        // What runs in the restored system isn't this one's.
+        assert_eq!(
+            step(&["sh", "-c", "chroot /t sh -c 'a; b' && c"]),
+            "chroot c"
+        );
+        assert_eq!(step(&["chroot", "/t", "sh", "-c", "a; b"]), "");
+        assert_eq!(step(&["a", "chroot", "sh", "-c", "b"]), "");
+        // No shell, or no script.
+        for argv in [
+            &[][..],
+            &["a"],
+            &["a", "-c", "b"],
+            &["sh", "a"],
+            &["cp", "sh", "-c"],
+        ] {
+            assert_eq!(step(argv), "", "{argv:?}");
         }
     }
 
     #[test]
     fn a_scripts_arguments() {
-        let c = Cmd::script(
-            "d=$1; shift; blockdev \"$d\"; \"$@\"",
-            &["/dev/vda", "chroot", "/t", "grub-install"],
+        // autorewritten
+        let run = |script, args: &[&str]| programs(&Cmd::script(script, args)).join(" ");
+        assert_eq!(
+            run("\"$@\" 2>e; cat e", &["rustic-bko", "restore"]),
+            "rustic-bko cat"
         );
-        assert_eq!(programs(&c), ["shift", "blockdev", "chroot"]);
-        let c = Cmd::script("\"$@\" 2>e; cat e", &["rustic-bko", "restore"]);
-        assert_eq!(programs(&c), ["rustic-bko", "cat"]);
-        // Behind another program, and in the restored system.
-        let c = Cmd::new(&[
-            "unshare",
-            "--mount",
-            "sh",
-            "-c",
-            "mount x && exec chroot /t a",
-        ]);
-        assert_eq!(programs(&c), ["mount", "chroot"]);
-        let c = Cmd::new(&["chroot", "/t", "sh", "-c", "a; b"]);
-        assert!(programs(&c).is_empty());
-        assert!(programs(&Cmd::new(&["cp", "sh", "-c"])).is_empty());
+        assert_eq!(run("a \"$@\"; $@", &["b"]), "a $@");
+        // Behind what the script takes off them first.
+        let script = "d=$1; shift; blockdev \"$d\"; \"$@\"";
+        assert_eq!(
+            run(script, &["/dev/vda", "chroot", "/t", "grub-install"]),
+            "shift blockdev chroot"
+        );
+        assert_eq!(run("\"$@\"", &["/dev/vda", RUN, "a", "b"]), "a");
+        assert_eq!(run("\"$@\"", &["chroot", RUN, "a", "chroot"]), "a");
+        // It may be a shell with a script of its own.
+        assert_eq!(
+            run("\"$@\"; a", &["sh", "-c", "b; \"$@\"", "sh", "c"]),
+            "sh b c a"
+        );
+        // The outer script's functions are not the inner one's.
+        assert_eq!(run("f() { a; }; \"$@\"; f", &["sh", "-c", "f"]), "a sh f");
+        // None there.
+        assert_eq!(run("\"$@\"; a", &[]), "a");
+        assert_eq!(run("\"$@\"; a", &["b", RUN]), "a");
+        assert_eq!(step(&["sh", "-c", "\"$@\"; a"]), "a");
     }
 
     #[test]
     fn needed_tools() {
+        // autorewritten
         let c = Cmd::new(&[
             "sh",
             "-c",
-            "flock 9; modprobe zfs; zpool list; zpool create x",
+            "flock 9; echo; modprobe zfs; newtool; zpool list; flock 8; zpool create x",
         ]);
         assert_eq!(needed(&c), ["flock", "modprobe", "zpool"]);
         assert_eq!(needed(&c.may_lack(&["flock", "modprobe"])), ["zpool"]);
+        // Not the step's own program: the plan looks for that by itself.
+        assert!(needed(&Cmd::new(&["mount", "x"])).is_empty());
+
+        // Each of them, in this order.
+        assert_eq!(needed(&Cmd::new(&["sh", "-c", &TOOLS.join("\n")])), TOOLS);
     }
 
     /// A script too long for an argument, in a file: read as the others are.
     #[test]
     fn a_written_scripts_tools() {
-        let script = format!("blockdev x; {}gzip y", ": z\n".repeat(40_000));
-        let mut out = Vec::new();
-        let c = Cmd::sh(&script, &mut out);
+        // autorewritten
+        let script = format!("blockdev x; {}gzip y; \"$@\"", ": z\n".repeat(40_000));
+        let mut steps = Vec::new();
+        let c = Cmd::sh(&script, &mut steps);
         assert_eq!(c.argv.len(), 2);
-        out.push(c);
-        let found: Vec<_> = out.iter().flat_map(needed).collect();
+        steps.push(c);
+        let found: Vec<_> = steps.iter().flat_map(needed).collect();
         assert_eq!(found, ["blockdev", "gzip"]);
+        // Any other file's text is no script.
+        assert!(needed(&Cmd::write_file("/etc/fstab", script)).is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn declared_programs() {
+        // autorewritten
+        let exe = std::env::current_exe().unwrap();
+        for script in [
+            ". a; :; [ b ]; break; cd; command; continue; echo; exit; false; printf; pwd",
+            "read a; return; set; shift; test; trap; true; umask",
+            "dd if=/x; rustic-bko dump; f() { :; }; f",
+            "$l a; \"$l\" a; \"${BKO_HOLT:-bko-holt}\" a; \"$holt\" a",
+            &format!("'/{}' a", exe.display()),
+        ] {
+            assert_declared(&Cmd::new(&["sh", "-c", script]), "rustic-bko");
+        }
+        assert_declared(&Cmd::new(&["newtool"]), "rustic-bko");
     }
 
     /// What every test that plans a step does: a tool nobody named in
-    /// `TOOLS` stops it.
+    /// `TOOLS` stops it, the first one there is.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "`newtool` in a step's script")]
+    #[should_panic(
+        expected = "`newtool` in a step's script: name it in load/shtools.rs TOOLS, so that a plan says when it isn't installed: [\"sh\", \"-c\", \"dd && newtool -f; newer\"]"
+    )]
     fn a_tool_nobody_declared() {
-        let ok = Cmd::new(&["sh", "-c", "dd if=/x; rustic-bko dump; \"$l\" y"]);
-        assert_declared(&ok, "rustic-bko");
-        assert_declared(
-            &Cmd::new(&["sh", "-c", "dd if=/x && newtool -f"]),
-            "rustic-bko",
-        );
+        let c = Cmd::new(&["sh", "-c", "dd && newtool -f; newer"]);
+        assert_declared(&c, "rustic-bko");
     }
 }

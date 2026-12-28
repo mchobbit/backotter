@@ -438,6 +438,33 @@ class Units(unittest.TestCase):
                       '        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf"', text)
         self.assertIn("${t%s} -gt 17", text)
 
+    def test_a_pc_thermald_cannot_manage_leaves_no_failed_unit(self):
+        # thermald's status 1 there ("Failure visibility"); never a "-" or a mask: a crash still
+        # fails the unit, and a PC it can manage gets it.
+        conf = UNITS / "thermald.service.d" / "60-backotter-unsupported-pc.conf"
+        lines = [ln for ln in conf.read_text().splitlines() if ln and not ln.startswith("#")]
+        self.assertEqual(lines, ["[Service]", "SuccessExitStatus=1 2"])
+        self.assertEqual(oct(conf.stat().st_mode & 0o111), "0o0")
+        self.assertNotIn("thermald", re.search(r"^MASK_UNITS=\((.*?)^\)", BUILD.read_text(), re.M | re.S).group(1))
+
+    def test_the_build_checks_thermalds_drop_in_only_with_thermald(self):
+        text = BUILD.read_text()
+        m = re.search(r"^if \[\[ -e \$root/usr/lib/systemd/system/thermald\.service \]\]; then\n.*?^fi\n", text, re.M | re.S)
+        self.assertTrue(m)
+        real = (UNITS / "thermald.service.d" / "60-backotter-unsupported-pc.conf").read_text()
+        for unit, conf, ok in ((True, real, True), (True, None, False), (True, "[Service]\n", False),
+                               (False, None, True)):       # arm64's base: no thermald
+            with self.subTest(unit=unit, conf=conf), tempfile.TemporaryDirectory() as d:
+                if unit:
+                    os.makedirs(f"{d}/usr/lib/systemd/system")
+                    Path(d, "usr/lib/systemd/system/thermald.service").write_text("[Service]\n")
+                if conf is not None:
+                    os.makedirs(f"{d}/etc/systemd/system/thermald.service.d")
+                    Path(d, "etc/systemd/system/thermald.service.d/60-backotter-unsupported-pc.conf").write_text(conf)
+                r = subprocess.run([BASH, "-euo", "pipefail", "-c", 'die() { echo "$*" >&2; exit 1; }\nroot=$1\n' + m.group(0)
+                                    + "echo went on", "bash", d], capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout), (0, "went on\n") if ok else (1, ""), r.stderr)
+
 
 def shell_words(body):
     """The first word of each simple command in BODY (sh, one command list a line, no

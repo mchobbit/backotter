@@ -190,6 +190,7 @@ impl Session {
     /// The file isn't the run's own, doesn't parse, or can't be rewritten:
     /// exit 1, nothing run past that point.
     pub fn run_pending(&self, rep: &mut Report) -> Result<(), Stop> {
+        // autorewritten
         let bad = |e: String| {
             Stop::new(
                 Exit::Failed,
@@ -204,68 +205,116 @@ impl Session {
             return Ok(());
         };
         for e in &left {
-            let Some(g) = e.group else { continue };
-            let (killed, still) = exec::end_group(g);
-            let pids = |p: &[i32]| {
-                p.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            if !killed.is_empty() {
-                rep.note(format!(
-                    "hook {}'s pre was still running when run {} was killed: what it left (process group {}: {}) killed before anything else",
-                    e.name,
-                    e.run,
-                    g.pgid,
-                    pids(&killed)
-                ));
-            }
-            if !still.is_empty() {
-                rep.note(format!(
-                    "hook {}'s pre of run {}: process(es) {} of its group still there after SIGKILL",
-                    e.name,
-                    e.run,
-                    pids(&still)
-                ));
-            }
+            Self::end_left_pre(e, rep);
         }
-        let all = left.len();
+
+        // An entry with no post was there for its pre's group alone.
+        let read = left.len();
         left.retain(|e| e.post.is_some());
-        if left.is_empty() || left.len() != all {
+        if left.is_empty() || left.len() < read {
             pending::write(&self.file, &left).map_err(bad)?;
         }
         if left.is_empty() {
             return Ok(());
         }
+
+        let whose: Vec<String> = left
+            .iter()
+            .map(|e| format!("{}, of run {}", e.name, e.run))
+            .collect();
         rep.note(format!(
             "{} post hook(s) a killed run left ({}): run first",
             left.len(),
-            left.iter()
-                .map(|e| format!("{}, of run {}", e.name, e.run))
-                .collect::<Vec<_>>()
-                .join("; ")
+            whose.join("; ")
         ));
         while let Some(e) = left.pop() {
-            let post = e.post.clone().unwrap_or_default();
-            let o = self.call(&e.name, Stage::Post, &post, e.timeout_s, &e.run, None);
-            let r = Ran {
-                name: e.name.clone(),
-                stage: Stage::Post,
-                pending: true,
-                end: o.end,
-                secs: o.secs,
-                tail: o.tail,
-            };
-            if r.end.ok() {
-                rep.say(&r.line());
-            } else {
-                rep.note(format!("{} (struck all the same)", r.line()));
-            }
-            rep.hooks.push(r);
+            Self::tell_post(self.run_post(&e, true), rep);
             pending::write(&self.file, &left).map_err(bad)?;
         }
         Ok(())
+    }
+
+    /// Kills what the `pre` of E, an entry a killed run left, still has
+    /// running.
+    fn end_left_pre(e: &Entry, rep: &mut Report) {
+        // autorewritten
+        let Some(group) = e.group else { return };
+        let (killed, still) = exec::end_group(group);
+        let list = |pids: &[i32]| {
+            let pids: Vec<String> = pids.iter().map(ToString::to_string).collect();
+            pids.join(" ")
+        };
+        if !killed.is_empty() {
+            rep.note(format!(
+                "hook {}'s pre was still running when run {} was killed: what it left (process group {}: {}) killed before anything else",
+                e.name,
+                e.run,
+                group.pgid,
+                list(&killed)
+            ));
+        }
+        if !still.is_empty() {
+            rep.note(format!(
+                "hook {}'s pre of run {}: process(es) {} of its group still there after SIGKILL",
+                e.name,
+                e.run,
+                list(&still)
+            ));
+        }
+    }
+
+    /// Run step 7, and every way out: the `post`s owed, in reverse order,
+    /// each struck (from the list, then the file) once it ended, so one
+    /// whose call never returned (a panic) is still owed; none stopped by
+    /// the stop flag (only by its timeout).  A failure is said; the run
+    /// goes on.
+    pub fn posts(&mut self, rep: &mut Report) {
+        // autorewritten
+        while let Some(e) = self.owed.last().cloned() {
+            if e.post.is_none() {
+                self.owed.pop();
+                continue;
+            }
+            let ran = self.run_post(&e, false);
+            self.owed.pop();
+            Self::tell_post(ran, rep);
+            if let Err(why) = pending::write(&self.file, &self.owed) {
+                rep.note(format!(
+                    "{} couldn't be rewritten ({why}): the next run runs hook {}'s post again",
+                    self.file.display(),
+                    e.name
+                ));
+            }
+        }
+    }
+
+    /// Runs E's `post`, with the stamp of the run that started its `pre`.
+    fn run_post(&self, e: &Entry, pending: bool) -> Ran {
+        // autorewritten
+        let argv = e.post.as_deref().unwrap_or_default();
+        let o = self.call(&e.name, Stage::Post, argv, e.timeout_s, &e.run, None);
+        Ran {
+            name: e.name.clone(),
+            stage: Stage::Post,
+            pending,
+            end: o.end,
+            secs: o.secs,
+            tail: o.tail,
+        }
+    }
+
+    /// Tells how a `post` ended: a failure is kept for the result too.
+    fn tell_post(ran: Ran, rep: &mut Report) {
+        // autorewritten
+        let line = ran.line();
+        if ran.end.ok() {
+            rep.say(&line);
+        } else if ran.pending {
+            rep.note(format!("{line} (struck all the same)"));
+        } else {
+            rep.note(line);
+        }
+        rep.hooks.push(ran);
     }
 
     /// Run step 5: HOOKS' `pre`s in order, each `post` recorded first, the
@@ -425,43 +474,6 @@ impl Session {
             }
         }
         Ok(())
-    }
-
-    /// Run step 7, and every way out: the `post`s owed, in reverse order,
-    /// each struck (from the list, then the file) once it ended, so one
-    /// whose call never returned (a panic) is still owed; none stopped by
-    /// the stop flag (only by its timeout).  A failure is said; the run
-    /// goes on.
-    pub fn posts(&mut self, rep: &mut Report) {
-        while let Some(e) = self.owed.last().cloned() {
-            let Some(post) = &e.post else {
-                self.owed.pop();
-                continue;
-            };
-            let o = self.call(&e.name, Stage::Post, post, e.timeout_s, &e.run, None);
-            self.owed.pop();
-            let r = Ran {
-                name: e.name.clone(),
-                stage: Stage::Post,
-                pending: false,
-                end: o.end,
-                secs: o.secs,
-                tail: o.tail,
-            };
-            if r.end.ok() {
-                rep.say(&r.line());
-            } else {
-                rep.note(r.line());
-            }
-            rep.hooks.push(r);
-            if let Err(why) = pending::write(&self.file, &self.owed) {
-                rep.note(format!(
-                    "{} couldn't be rewritten ({why}): the next run runs hook {}'s post again",
-                    self.file.display(),
-                    e.name
-                ));
-            }
-        }
     }
 }
 

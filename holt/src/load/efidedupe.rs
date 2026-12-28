@@ -59,94 +59,82 @@ pub fn norm_path(p: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The Boot#### entries in `efibootmgr -v`'s output.
+pub fn parse_verbose(out: &str) -> Vec<Entry> {
+    out.lines().filter_map(boot_entry).collect()
+}
+
+/// The entry on LINE: `Boot0003* debian<tab>HD(...)/...`, the `*` only when
+/// it is active.  `BootCurrent`, `BootOrder`, Timeout and the like, and 18's
+/// indented `dp:`/`data:` lines, aren't entries.
+fn boot_entry(line: &str) -> Option<Entry> {
+    // autorewritten
+    let (number, rest) = line.strip_prefix("Boot")?.split_at_checked(4)?;
+    let rest = rest.strip_prefix('*').unwrap_or(rest);
+    if !number.chars().all(|c| c.is_ascii_hexdigit())
+        || !(rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        return None;
+    }
+    // The label and the device path are separated by a tab; without one, the
+    // path starts at its hard-drive node.
+    let (label, path) = rest
+        .split_once('\t')
+        .unwrap_or_else(|| rest.split_at(rest.find("HD(").unwrap_or(rest.len())));
+    let (disk, file) = path
+        .split_once("HD(")
+        .and_then(|(_, hd)| hd.split_once(')'))
+        .map_or((None, None), |(args, after)| {
+            (hd_disk(args), path_after(after))
+        });
+    Some(Entry {
+        number: number.to_ascii_uppercase(),
+        label: label.trim().to_string(),
+        disk,
+        file,
+    })
+}
+
 /// HD(...)'s arguments (`1,GPT,0b1c...,0x800,0x100000`) as a Disk.
 fn hd_disk(args: &str) -> Option<Disk> {
-    let a: Vec<&str> = args.split(',').map(str::trim).collect();
-    let part: u32 = a.first()?.parse().ok()?;
-    let sig = a.get(2)?;
-    match a.get(1)?.to_ascii_uppercase().as_str() {
-        "GPT" => Some(Disk::Gpt(sig.to_ascii_lowercase())),
-        "MBR" => u32::from_str_radix(sig.trim_start_matches("0x").trim_start_matches("0X"), 16)
-            .ok()
-            .map(|s| Disk::Mbr(s, part)),
+    // autorewritten
+    let mut args = args.split(',').map(str::trim);
+    let part = args.next()?.parse().ok()?;
+    let table = args.next()?.to_ascii_uppercase();
+    let signature = args.next()?;
+    match table.as_str() {
+        "GPT" => Some(Disk::Gpt(signature.to_ascii_lowercase())),
+        "MBR" => {
+            let digits = signature.trim_start_matches("0x").trim_start_matches("0X");
+            Some(Disk::Mbr(u32::from_str_radix(digits, 16).ok()?, part))
+        }
         _ => None,
     }
 }
 
 /// The loader path just after a hard-drive node, from what follows its
-/// `)`: `/File(\EFI\x.efi)...` or `/\EFI\x.efi...`.  The optional data
-/// efibootmgr prints straight after an unwrapped path (18's hex) is cut off
-/// at the end of the last `.efi` in its file name (a directory's `.efi`, as
-/// in `\EFI\systemd.efi.d\`, isn't one); a path without one ends at white
-/// space.
+/// `)`: `/File(\EFI\x.efi)...` or `/\EFI\x.efi...`.
 fn path_after(rest: &str) -> Option<String> {
-    let rest = rest.strip_prefix('/')?;
-    if let Some(r) = rest.strip_prefix("File(") {
-        return r
-            .find(')')
-            .map(|i| r[..i].to_string())
-            .filter(|p| !p.is_empty());
+    // autorewritten
+    let node = rest.strip_prefix('/')?;
+    if let Some(wrapped) = node.strip_prefix("File(") {
+        let (path, _) = wrapped.split_once(')')?;
+        return (!path.is_empty()).then(|| path.to_string());
     }
-    if !rest.starts_with(['\\', '/']) {
+    if !node.starts_with(['\\', '/']) {
         return None;
     }
-    // Match the last `.efi` inside the final path component so directories
-    // containing `.efi` (such as `\EFI\systemd.efi.d\...`) aren't truncated.
-    let tok = rest.split(char::is_whitespace).next().unwrap_or("");
-    let base = tok.rfind(['\\', '/']).map_or(0, |i| i + 1);
-    let low = tok[base..].to_ascii_lowercase();
-    let tok = match low.rfind(".efi") {
-        Some(i) => &tok[..base + i + 4],
-        None => tok,
+    // Nothing marks where an unwrapped path ends: efibootmgr prints the
+    // optional data (18's hex) straight after it.  So it ends with the last
+    // `.efi` in its file name (a directory's `.efi`, as in
+    // `\EFI\systemd.efi.d\`, isn't one), or without one at white space.
+    let path = node.split(char::is_whitespace).next()?;
+    let name = path.rfind(['\\', '/'])? + 1;
+    let end = match path[name..].to_ascii_lowercase().rfind(".efi") {
+        Some(dot) => name + dot + ".efi".len(),
+        None => path.len(),
     };
-    (!tok.is_empty()).then(|| tok.to_string())
-}
-
-/// The Boot#### entries in `efibootmgr -v`'s output.  `BootCurrent`,
-/// `BootOrder`, Timeout and the like, and 18's indented `dp:`/`data:` lines,
-/// aren't entries.
-pub fn parse_verbose(out: &str) -> Vec<Entry> {
-    let mut v = Vec::new();
-    for line in out.lines() {
-        let Some(r) = line.strip_prefix("Boot") else {
-            continue;
-        };
-        let Some(num) = r
-            .get(..4)
-            .filter(|n| n.chars().all(|c| c.is_ascii_hexdigit()))
-        else {
-            continue;
-        };
-        let r = &r[4..];
-        let r = r.strip_prefix('*').unwrap_or(r);
-        if !r.is_empty() && !r.starts_with([' ', '\t']) {
-            continue;
-        }
-        // The label and the device path are separated by a tab; without
-        // one, the path starts where its first node does.
-        let (label, path) = match r.split_once('\t') {
-            Some((l, p)) => (l.trim().to_string(), p),
-            None => match r.find("HD(") {
-                Some(i) => (r[..i].trim().to_string(), &r[i..]),
-                None => (r.trim().to_string(), ""),
-            },
-        };
-        let (mut disk, mut file) = (None, None);
-        if let Some(i) = path.find("HD(") {
-            let hd = &path[i + 3..];
-            if let Some(j) = hd.find(')') {
-                disk = hd_disk(&hd[..j]);
-                file = path_after(&hd[j + 1..]);
-            }
-        }
-        v.push(Entry {
-            number: num.to_ascii_uppercase(),
-            label,
-            disk,
-            file,
-        });
-    }
-    v
+    Some(path[..end].to_string())
 }
 
 /// The entry in the load option RAW (a Boot#### variable's data, without

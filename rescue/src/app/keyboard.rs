@@ -199,42 +199,36 @@ pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
 
 /// The layout the machine's start-up prompt takes the disk passphrase in
 /// (`keyboard.boot_prompt`, RT10l; rescue-screens.md, "The keyboard at
-/// start-up"): the dump's own answer in XKB's names (`xkb`) when it gives
-/// one; else US where no map is loaded there (`us_fallback`, and
-/// FreeBSD's loader and OpenBSD's boot, which are US by nature), the
-/// console's own layout where the prompt loads one (`native` named);
-/// None where the dump doesn't say (`where` `none`: nothing is asked at
-/// start-up; a builder bko-holt doesn't know; two prompts in different
-/// layouts, holt-json.md's open question 34; every dump before RT10l), or
-/// says US from too little (`guessed_us`).
-/// `where` `system` (a container the running system opens) gives its
-/// `xkb`, the console's map.
+/// start-up").  The first of these that applies:
+/// - None where the dump says US from too little (`guessed_us`);
+/// - the dump's own answer in XKB's names (`xkb`).  `where` `system` (a
+///   container the running system opens) gives the console's map there;
+/// - US where no map is loaded (`us_fallback`, and FreeBSD's loader and
+///   OpenBSD's boot, which are US by nature);
+/// - the console's own layout where the prompt loads one (`native` named);
+/// - None: the dump doesn't say (`where` `none`: nothing is asked at
+///   start-up; a builder bko-holt doesn't know; two prompts in different
+///   layouts, holt-json.md's open question 34; every dump before RT10l).
 pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
-    let b = kb?.get("boot_prompt").filter(|b| !b.is_null())?;
-    if b.get_str("where") == Some("initramfs") && kb.is_some_and(guessed_us) {
+    // autorewritten
+    let kb = kb?;
+    let prompt = kb.get("boot_prompt")?;
+    let place = prompt.get_str("where");
+    if place == Some("initramfs") && guessed_us(kb) {
         return None;
     }
-    if let Some(x) = b.get("xkb") {
-        if let Some(layout) = x.get_str("layout").filter(|l| xkb_name(l)) {
-            let variant = x
-                .get_str("variant")
-                .filter(|v| xkb_name(v))
-                .map(str::to_string);
-            return Some(Xkb {
-                layout: layout.to_string(),
-                variant,
-            });
-        }
+    if let Some(told) = prompt.get("xkb").and_then(xkb_from) {
+        return Some(told);
     }
-    if b.get_bool("us_fallback") == Some(true)
-        || matches!(b.get_str("where"), Some("loader" | "boot"))
-    {
+    if prompt.get_bool("us_fallback") == Some(true) || matches!(place, Some("loader" | "boot")) {
         return Some(Xkb::of(&US));
     }
-    if b.get("native").is_some_and(|n| !n.is_null()) {
-        return canonical(kb);
+    let loads_a_map = prompt.get("native").is_some_and(|n| !n.is_null());
+    if loads_a_map {
+        canonical(Some(kb))
+    } else {
+        None
     }
-    None
 }
 
 /// Whether a US initramfs prompt in KB is one bko-holt gave Debian's
@@ -245,20 +239,21 @@ pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
 /// before it, `why` is GRUB's, and any US there may be right: it isn't known
 /// on a machine of Debian's family whose own layout is another.
 fn guessed_us(kb: &Value) -> bool {
-    const CONF: Option<&str> = Some("/etc/default/keyboard");
-    let own = canonical(Some(kb));
-    let us = Xkb::of(&US);
+    // autorewritten
+    // The file Debian's family sets the console's layout in.
+    let from_debians_file =
+        |section| kb.str_at(&[section, "source"]) == Some("/etc/default/keyboard");
+    let own_is_us = canonical(Some(kb)).map(|own| own == Xkb::of(&US));
     match kb.str_at(&["boot_prompt", "builder"]) {
         Some("initramfs-tools") => {
-            let guess = kb
+            let from_conf_alone = kb
                 .str_at(&["boot_prompt", "why"])
-                .and_then(|w| w.split_once("initramfs.conf KEYMAP="))
-                .is_some_and(|(_, k)| !k.starts_with(['y', 'Y']));
-            guess && !(own == Some(us) && kb.str_at(&["xkb", "source"]) == CONF)
+                .and_then(|why| why.split_once("initramfs.conf KEYMAP="))
+                .is_some_and(|(_, keymap)| !keymap.starts_with(['y', 'Y']));
+            let console_is_us = own_is_us == Some(true) && from_debians_file("xkb");
+            from_conf_alone && !console_is_us
         }
-        Some("grub") => {
-            kb.str_at(&["console", "source"]) == CONF && own.is_some_and(|own| own != us)
-        }
+        Some("grub") => own_is_us == Some(false) && from_debians_file("console"),
         _ => false,
     }
 }
@@ -284,63 +279,42 @@ pub enum At {
 /// (holt-json.md's open question 34): the dump's `prompts` entries of its
 /// kind (a kept header's is `luks`) that name one of its `names` or sit on
 /// one of its `devices`.  A dump without `prompts` (before it, or null:
-/// not known) gives `boot_prompt`'s one answer, as before.  A list that
-/// names none of them says no start-up prompt asks it (review of open
-/// question 34).  One entry whose layout isn't known (`guessed_us` too)
-/// makes it unknown.
+/// not known) gives `boot_prompt`'s one answer.  A list that names none of
+/// them says no start-up prompt asks it (review of open question 34).  One
+/// entry whose layout isn't known (`guessed_us` too) makes it unknown.
 pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[String]) -> At {
-    let kind = if kind == "luks_kept_header" {
-        "luks"
-    } else {
-        kind
-    };
-    let Some(listed) = kb.and_then(|k| k.get("prompts")).and_then(Value::as_array) else {
+    // autorewritten
+    let Some(prompts) = kb.and_then(|k| k.get("prompts")?.as_array()) else {
         return boot_prompt(kb).map_or(At::Unknown, At::Layout);
     };
-    let mine: Vec<&Value> = listed
-        .iter()
-        .filter(|e| e.get_str("kind") == Some(kind))
-        .filter(|e| {
-            e.get_str("name")
-                .is_some_and(|n| names.iter().any(|x| x == n))
-                || e.get_str("device")
-                    .is_some_and(|d| devices.iter().any(|x| x == d))
-        })
-        .collect();
-    if mine.is_empty() {
-        return At::NotAtStart;
-    }
-    let mut seen: Vec<Xkb> = Vec::new();
-    for e in mine {
-        let Some(layout) = e
-            .get("xkb")
-            .and_then(|x| x.get_str("layout"))
-            .filter(|l| xkb_name(l))
-        else {
+    let kind = match kind {
+        "luks_kept_header" => "luks",
+        other => other,
+    };
+    let is_one_of =
+        |s: Option<&str>, list: &[String]| s.is_some_and(|s| list.iter().any(|x| x == s));
+    let asks_it = |p: &&Value| {
+        p.get_str("kind") == Some(kind)
+            && (is_one_of(p.get_str("name"), names) || is_one_of(p.get_str("device"), devices))
+    };
+
+    let mut layouts = Vec::new();
+    for prompt in prompts.iter().filter(asks_it) {
+        let Some(x) = prompt.get("xkb").and_then(xkb_from) else {
             return At::Unknown;
         };
-        let x = Xkb {
-            layout: layout.to_string(),
-            variant: e
-                .get("xkb")
-                .and_then(|x| x.get_str("variant"))
-                .filter(|v| xkb_name(v))
-                .map(str::to_string),
-        };
-        if e.get_str("where") == Some("initramfs")
-            && x == Xkb::of(&US)
-            && kb.is_some_and(guessed_us)
-        {
+        let us_in_initramfs = prompt.get_str("where") == Some("initramfs") && x == Xkb::of(&US);
+        if us_in_initramfs && kb.is_some_and(guessed_us) {
             return At::Unknown;
         }
-        if !seen.contains(&x) {
-            seen.push(x);
+        if !layouts.contains(&x) {
+            layouts.push(x);
         }
     }
-    if seen.len() == 1 {
-        At::Layout(seen.remove(0))
-    } else {
-        At::Differ(seen)
+    match layouts.len() {
+        0 => At::NotAtStart,
+        1 => At::Layout(layouts.remove(0)),
+        _ => At::Differ(layouts),
     }
 }
 

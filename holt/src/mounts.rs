@@ -774,6 +774,7 @@ impl DmcryptEntry {
 }
 
 pub fn parse_swaps(text: &str) -> Vec<Swap> {
+    // autoreviewed: original kept
     text.lines()
         .skip(1)
         .filter_map(|l| {
@@ -792,6 +793,7 @@ pub fn parse_swaps(text: &str) -> Vec<Swap> {
 /// mdadm.conf: its ARRAY lines (device, then key=value words, which may
 /// continue on lines starting with white space), plus the other keywords.
 pub fn parse_mdadm_conf(text: &str) -> Value {
+    // autoreviewed: original kept
     // Join continuation lines first.
     let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
@@ -839,26 +841,76 @@ pub fn parse_mdadm_conf(text: &str) -> Value {
 mod tests {
     use super::*;
 
-    /// The end of the kernel's options, whatever is in it.
+    // Escapes, options and paths.
+
     #[test]
-    fn kernel_subvol_is_the_rest() {
-        for (opts, sv) in [
-            ("rw,subvolid=256,subvol=/a,b", Some("/a,b")),
-            ("rw,subvol=/a\\040b,subvol=c", Some("/a\\040b,subvol=c")),
-            ("subvol=/", Some("/")),
-            ("rw,subvolid=5", None),
+    fn escapes() {
+        // autorewritten
+        for (written, meant) in [
+            ("plain", "plain"),
+            ("", ""),
+            (r"a\040b\011c\012d\134e", "a b\tc\nd\\e"),
+            (r"/mnt/my\040dir", "/mnt/my dir"),
+            // As the last 4 bytes too (a path that ends in a space).
+            (r"/mnt/trailing\040", "/mnt/trailing "),
+            (r"\040", " "),
+            (r"\040\040\011\134", "  \t\\"),
+            // Cut off, not octal, or past a byte: it stays.
+            (r"/mnt/cut\04", r"/mnt/cut\04"),
+            (r"/mnt/cut\0", r"/mnt/cut\0"),
+            (r"/mnt/cut\", r"/mnt/cut\"),
+            (r"\04", r"\04"),
+            (r"\999", r"\999"),
+            (r"\048\084\800", r"\048\084\800"),
+            (r"\400\777", r"\400\777"),
+            // What comes after it is read all the same.
+            (r"\400\040", r"\400 "),
+            (r"\\040", r"\ "),
+            (r"a\134\040", r"a\ "),
+            // Once: what an escape gives begins no other.
+            (r"\134040", r"\040"),
+            // They are bytes, not characters.
+            (r"\303\251", "é"),
+            (r"\377", "\u{fffd}"),
+            (r"\é\04é", r"\é\04é"),
         ] {
-            assert_eq!(kernel_subvol(opts), sv, "{opts}");
+            assert_eq!(unescape(written), meant, "{written}");
+        }
+    }
+
+    #[test]
+    fn options_split_as_mount_does() {
+        // autorewritten
+        for (opts, all, unclosed) in [
+            ("", vec![""], None),
+            ("ro", vec!["ro"], None),
+            ("ro,,k=a,", vec!["ro", "", "k=a", ""], None),
+            (
+                r#"ro,k="b,c",x"d,"e,f"#,
+                vec!["ro", r#"k="b,c""#, r#"x"d,"e"#, "f"],
+                None,
+            ),
+            (r#"ro,k="b,c"#, vec!["ro"], Some(r#"k="b,c"#)),
+            (r#"""#, vec![], Some(r#"""#)),
+            // No backslash hides a quote.
+            (r#"k="a\",b"#, vec![r#"k="a\""#, "b"], None),
+        ] {
+            assert_eq!(split_options(opts), (all, unclosed), "{opts}");
         }
     }
 
     /// As mount 2.41.5 has them.
     #[test]
     fn last_value_as_mount_has_it() {
+        // autorewritten
         for (opts, value) in [
             ("ro,k=a", Some("a")),
             ("k=a,k=b", Some("b")),
+            ("k=a,k=", Some("")),
+            ("ro,xk=a", None),
             (r#"k=a,k="b,c",ro"#, Some("b,c")),
+            (r#"k=a,k="""#, Some("")),
+            (r#"k=a"b,c""#, Some(r#"a"b,c""#)),
             (r#"k=a,k="b"#, Some("a")),
             (r#"k=a,k="b,k=c"#, Some("a")),
             (r#"k=a,x="b,k=c"#, Some("a")),
@@ -868,225 +920,99 @@ mod tests {
         ] {
             assert_eq!(last_value(opts, "k="), value, "{opts}");
         }
+        assert_eq!(last_value("rw,ro", "ro"), Some(""));
     }
 
-    const MOUNTINFO: &str = "22 1 0:21 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
+    /// The end of the kernel's options, whatever is in it.
+    #[test]
+    fn kernel_subvol_is_the_rest() {
+        // autorewritten
+        for (opts, subvol) in [
+            ("rw,subvolid=256,subvol=/a,b", Some("/a,b")),
+            (r"rw,subvol=/a\040b,subvol=c", Some(r"/a\040b,subvol=c")),
+            ("subvol=/", Some("/")),
+            ("subvol=/a,subvol=/b", Some("/a,subvol=/b")),
+            ("rw,subvol=", Some("")),
+            ("rw,subvolid=5", None),
+            ("rw,xsubvol=/a", None),
+            ("", None),
+        ] {
+            assert_eq!(kernel_subvol(opts), subvol, "{opts}");
+        }
+    }
+
+    #[test]
+    fn bare_subvolumes() {
+        // autorewritten
+        for (subvol, name) in [
+            ("/", ""),
+            ("/@home", "@home"),
+            (r"//a//b\040c/", "a//b c"),
+            // A slash is one, escaped or not.
+            (r"\057a/\057", "a"),
+        ] {
+            assert_eq!(bare(subvol), name, "{subvol}");
+        }
+    }
+
+    #[test]
+    fn mount_points() {
+        // autorewritten
+        for (path, kernels) in [
+            ("/", "/"),
+            ("///", "/"),
+            ("/.", "/"),
+            ("/home/", "/home"),
+            ("//home/./a//b/.", "/home/a/b"),
+            ("/a/../b/", "/a/../b"),
+            ("/.a/...", "/.a/..."),
+            (r"/a\040b", r"/a\040b"),
+            // Not paths.
+            ("none", "none"),
+            ("home//a/", "home//a/"),
+            ("./a", "./a"),
+            ("", ""),
+        ] {
+            assert_eq!(mount_point(path), kernels, "{path}");
+        }
+    }
+
+    #[test]
+    fn what_is_below() {
+        // autorewritten
+        for (dir, path) in [
+            ("/", "/a"),
+            ("/", "none"),
+            ("/a", "/a/b"),
+            ("/a", "/a/b/c"),
+            ("/a", "/a/"),
+            ("", "/a"),
+        ] {
+            assert!(below(dir, path), "{path} is below {dir}");
+        }
+        for (dir, path) in [
+            ("/", "/"),
+            ("/a", "/a"),
+            ("/a", "/ab"),
+            ("/a/b", "/a"),
+            ("/a/", "/a/b"),
+            ("/a", "/"),
+        ] {
+            assert!(!below(dir, path), "{path} isn't below {dir}");
+        }
+    }
+
+    // A mount.
+
+    const MOUNTINFO: &str = r"22 1 0:21 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
 26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme1n1p2 rw,errors=remount-ro
 27 26 259:1 / /boot/efi rw,relatime shared:2 - vfat /dev/nvme1n1p1 rw,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro
 28 26 0:30 /@home /home rw,relatime shared:3 - btrfs /dev/vda5 rw,space_cache=v2,subvolid=257,subvol=/@home
-29 26 0:40 / /mnt/my\\040disk rw master:1 propagate_from:2 - xfs /dev/sdb1 rw
+29 26 0:40 / /mnt/my\040disk rw master:1 propagate_from:2 - xfs /dev/sdb1 rw
 30 26 0:41 / /tmp rw - tmpfs tmpfs rw
 bogus line
 31 x 0:1 / / - ext4 a b
 ";
-
-    #[test]
-    fn mountinfo() {
-        let m = parse_mountinfo(MOUNTINFO);
-        assert_eq!(m.len(), 6);
-        assert_eq!(m[1].target, "/");
-        assert_eq!(m[1].devno, "259:2");
-        assert_eq!(m[1].source, "/dev/nvme1n1p2");
-        assert_eq!(m[1].super_options, "rw,errors=remount-ro");
-        assert_eq!(m[3].root, "/@home");
-        assert_eq!(m[3].btrfs_subvol().as_deref(), Some("/@home"));
-        assert_eq!(m[1].btrfs_subvol(), None);
-        // Optional fields before the "-" are skipped, escapes undone.
-        assert_eq!(m[4].target, "/mnt/my disk");
-        assert_eq!(m[4].fstype, "xfs");
-        let layout: Vec<&str> = m
-            .iter()
-            .filter(|x| is_layout_mount(x))
-            .map(|x| x.target.as_str())
-            .collect();
-        assert_eq!(layout, vec!["/", "/boot/efi", "/home", "/mnt/my disk"]);
-        let j = m[1].to_json(Some("nvme1n1p2"), Some((100, 40, 30)));
-        assert_eq!(j.get("used_bytes").and_then(Value::as_u64), Some(60));
-        assert_eq!(j.get("available_bytes").and_then(Value::as_u64), Some(30));
-        assert_eq!(j.get("device").and_then(Value::as_str), Some("nvme1n1p2"));
-        assert!(m[0].to_json(None, None).get("size_bytes").is_none());
-    }
-
-    /// Which mounts can be reached (audit exec-2-only): B's tree (40, 41)
-    /// with A's root mounted over it (50) and A's ESP on that (51); a disk
-    /// over A's /data (61 on 60); a /srv mount (71) that a later mount at
-    /// /srv's parent covers (72, on the same parent).
-    #[test]
-    fn hidden_mounts() {
-        let m = parse_mountinfo(
-            "22 22 0:1 / / rw - ext4 /dev/sda1 rw
-30 22 0:30 / /mnt rw - tmpfs tmpfs rw
-40 30 253:34 / /mnt/bko-target rw - ext4 /dev/vdc2 rw
-41 40 253:33 / /mnt/bko-target/boot/efi rw - vfat /dev/vdc1 rw
-50 40 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw
-51 50 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw
-60 50 253:19 / /mnt/bko-target/data rw - ext4 /dev/vdb3 rw
-61 60 253:49 / /mnt/bko-target/data rw - ext4 /dev/vdd1 rw
-71 50 253:50 / /mnt/bko-target/srv/www rw - ext4 /dev/vde1 rw
-72 50 253:51 / /mnt/bko-target/srv rw - ext4 /dev/vde2 rw
-",
-        );
-        let hid: Vec<u32> = m.iter().filter(|x| hidden(&m, x)).map(|x| x.id).collect();
-        assert_eq!(hid, [40, 41, 60, 71]);
-        // The kernel's order isn't needed: the same list backwards.
-        let r: Vec<Mount> = m.iter().rev().cloned().collect();
-        let hid: Vec<u32> = r.iter().filter(|x| hidden(&r, x)).map(|x| x.id).collect();
-        assert_eq!(hid, [71, 60, 41, 40]);
-        // A list with no mount IDs (the BSDs') hides nothing; nor does an
-        // ordinary system's.
-        let bsd: Vec<Mount> = m
-            .iter()
-            .map(|x| Mount {
-                id: 0,
-                parent: 0,
-                ..x.clone()
-            })
-            .collect();
-        assert!(!bsd.iter().any(|x| hidden(&bsd, x)));
-        let plain = parse_mountinfo(MOUNTINFO);
-        assert!(!plain.iter().any(|x| hidden(&plain, x)));
-        let ostree = parse_mountinfo(OSTREE);
-        assert!(!ostree.iter().any(|x| hidden(&ostree, x)));
-    }
-
-    /// Who hides a mount: the top of the stack at its place, or of the
-    /// stack over a directory above it; of several, the one nearest the
-    /// root, which is what a look-up of the path meets.
-    #[test]
-    fn covering_mounts() {
-        let m = parse_mountinfo(
-            "22 1 8:1 / / rw - ext4 /dev/sda1 rw
-30 22 8:17 / /srv rw - ext4 /dev/sdb1 rw
-31 30 8:33 / /srv rw - ext4 /dev/sdc1 rw
-32 31 0:50 / /srv rw - tmpfs tmpfs rw
-40 22 8:49 / /a/b/c rw - ext4 /dev/sdd1 rw
-41 40 8:50 / /a/b/c/d rw - ext4 /dev/sdd2 rw
-42 41 0:51 / /a/b/c/d rw - tmpfs inner rw
-43 22 8:65 / /a/b rw - ext4 /dev/sde1 rw
-44 22 8:81 / /a rw - ext4 /dev/sdf1 rw
-45 44 0:52 / /a rw - tmpfs outer rw
-50 22 8:97 / /ab rw - ext4 /dev/sdg1 rw
-",
-        );
-        let by = |id: u32| {
-            let x = m.iter().find(|x| x.id == id).unwrap();
-            covered_by(&m, x).map(|c| c.id)
-        };
-        assert_eq!([22, 30, 31, 32].map(by), [None, Some(32), Some(32), None]);
-        // /a's stack covers all below it, whatever else is over them; not /ab.
-        assert_eq!([40, 41, 42, 43].map(by), [Some(45); 4]);
-        assert_eq!([44, 45, 50].map(by), [Some(45), None, None]);
-        let seen = |at: &str| seen_at(&m, at).map(|x| x.id);
-        assert_eq!(
-            ["/", "/srv", "/a", "/a/b", "/ab", "/none"].map(seen),
-            [Some(22), Some(32), Some(45), None, Some(50), None]
-        );
-        // With no mount IDs the last at a place is seen, and none is hidden.
-        let bsd: Vec<Mount> = m
-            .iter()
-            .map(|x| Mount {
-                id: 0,
-                parent: 0,
-                ..x.clone()
-            })
-            .collect();
-        assert!(bsd.iter().all(|x| covered_by(&bsd, x).is_none()));
-        assert_eq!(
-            seen_at(&bsd, "/srv").map(|x| x.source.as_str()),
-            Some("tmpfs")
-        );
-    }
-
-    /// Whether a visible mount shows what another one does: the same
-    /// filesystem from the same directory or one above it, with nothing
-    /// else mounted over that directory there.
-    #[test]
-    fn mounts_that_show_another() {
-        let m = parse_mountinfo(
-            "22 1 0:30 /@ / rw - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
-23 22 0:30 /@home /home rw - btrfs /dev/sda2 rw,subvolid=257,subvol=/@home
-24 22 0:30 / /mnt/top rw - btrfs /dev/sda2 rw,subvolid=5,subvol=/
-25 24 8:17 / /mnt/top/@srv rw - ext4 /dev/sdb1 rw
-26 22 0:30 /@srv /srv rw - btrfs /dev/sda2 rw,subvolid=258,subvol=/@srv
-27 22 0:30 /@/var/pool/ct1 /var/pool/ct1 rw - btrfs /dev/sda2 rw,subvolid=300,subvol=/@/var/pool/ct1
-28 22 0:30 /@/var/pool /var/pool rw - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
-40 22 8:33 / /data rw - ext4 /dev/sdc1 rw
-41 40 8:33 / /data rw - ext4 /dev/sdc1 rw
-42 22 8:33 /sub /data2 rw - ext4 /dev/sdc1 rw
-50 22 8:49 / /usr rw - ext4 /dev/sdd1 rw
-51 50 0:60 / /usr ro - overlay sysext ro,lowerdir=/run/ext/usr:/usr,volatile
-",
-        );
-        let of = |id: u32| m.iter().find(|x| x.id == id).unwrap();
-        let shows = |v: u32, x: u32| shows(&m, of(v), of(x));
-        // The top level shows @home; not @srv, another disk being mounted
-        // over it there; a subvolume shows nothing of its neighbour.
-        assert!(shows(24, 23) && !shows(24, 26) && !shows(22, 23));
-        // / shows ct1, though a bind of the directory above it on itself is
-        // mounted there: that shows it too.
-        assert!(shows(22, 27) && shows(28, 27) && !shows(27, 28));
-        // A bind of the whole on itself, and one of a directory of it.
-        assert!(shows(41, 40) && !shows(42, 40) && shows(41, 42));
-        // systemd-sysext's overlay: /usr is a layer of it.
-        assert!(shows(51, 50) && !shows(51, 40) && !shows(50, 51));
-        let other = Mount {
-            super_options: "ro,lowerdir=/run/ext/usr:/usr2".into(),
-            ..of(51).clone()
-        };
-        assert!(!super::shows(&m, &other, of(50)));
-    }
-
-    /// A mount that is a view of its own mount point.
-    #[test]
-    fn views_of_their_own_place() {
-        let views = |target: &str, rest: &str| {
-            parse_mountinfo(&format!("51 50 0:60 / {target} ro - {rest}\n"))[0].views_its_place()
-        };
-        assert!(views("/usr", "overlay sysext ro,lowerdir=/run/a:/usr"));
-        assert!(views(
-            "/usr",
-            "overlay sysext ro,lowerdir+=/run/a,lowerdir+=/usr/"
-        ));
-        assert!(views(
-            "/etc",
-            "overlay overlay rw,lowerdir=/run/a,upperdir=/etc,workdir=/w"
-        ));
-        assert!(views("/a:b", "overlay o ro,lowerdir=/x:/a\\134:b"));
-        assert!(views("/home/bob", "ecryptfs /home/bob rw"));
-        // A union's branches; not a share's path on its server.
-        assert!(views("/srv", "fuse.mergerfs /mnt/b:/srv rw"));
-        assert!(views("/srv", "fuse.mhddfs /srv;/mnt/b rw"));
-        assert!(views("/a:/b", "fuse.bindfs /a:/b rw"));
-        assert!(!views("/srv", "fuse.mergerfs srv:mnt/b rw"));
-        assert!(!views("/srv", "fuse.mergerfs /srv/a:/srv/b rw"));
-        assert!(!views("/srv", "fuse.sshfs me@nas:/srv rw"));
-        assert!(!views("/srv", "fuse.rclone :local:/srv rw"));
-        assert!(!views("/srv", "nfs4 nas:/srv rw"));
-        assert!(!views(
-            "/usr",
-            "overlay sysext ro,lowerdir=/run/a:/usr/share"
-        ));
-        assert!(!views(
-            "/usr",
-            "overlay overlay rw,lowerdir=/run/a,workdir=/usr"
-        ));
-        assert!(!views("/home/bob", "ecryptfs /home/.ecryptfs/bob rw"));
-        assert!(!views("/", "tmpfs tmpfs rw"));
-        // Of a directory there, or below.
-        let within = |rest: &str| {
-            parse_mountinfo(&format!("51 50 0:60 / /srv rw - {rest}\n"))[0].views_in("/srv")
-        };
-        assert!(within("overlay overlay rw,lowerdir=/a:/srv/base"));
-        assert!(within("overlay overlay rw,lowerdir=/a,upperdir=/srv"));
-        assert!(within("fuse.bindfs /srv/base rw"));
-        assert!(within("fuse.mergerfs /mnt/b:/srv/a rw"));
-        assert!(!within("fuse.mergerfs /mnt/b:/srv2 rw"));
-        assert!(!within(
-            "overlay overlay rw,lowerdir=/srv2:/a,workdir=/srv/w"
-        ));
-        assert!(!within("ext4 /dev/sdb1 rw"));
-        assert_eq!(lower_dirs(r"/a:/b\:c:/d\\e"), ["/a", "/b:c", r"/d\e"]);
-    }
 
     /// kinoite44's mountinfo (B1): the /etc bind comes before /sysroot.
     const OSTREE: &str = "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,seclabel,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on
@@ -1101,67 +1027,587 @@ bogus line
 132 51 253:9 /only /lone rw - ext4 /dev/vdb1 rw
 ";
 
+    /// The one mount of LINE.
+    fn mount(line: &str) -> Mount {
+        let [m] = <[Mount; 1]>::try_from(parse_mountinfo(line)).unwrap();
+        m
+    }
+
+    /// The mount of ALL with the ID.
+    fn by_id(all: &[Mount], id: u32) -> &Mount {
+        all.iter().find(|m| m.id == id).unwrap()
+    }
+
+    /// ALL as the BSDs' and illumos' lists have them.
+    fn without_ids(all: &[Mount]) -> Vec<Mount> {
+        let mut all = all.to_vec();
+        for m in &mut all {
+            (m.id, m.parent) = (0, 0);
+        }
+        all
+    }
+
+    #[test]
+    fn mountinfo() {
+        // autorewritten
+        let all = parse_mountinfo(MOUNTINFO);
+        let ids: Vec<u32> = all.iter().map(|m| m.id).collect();
+        assert_eq!(ids, [22, 26, 27, 28, 29, 30]);
+        assert_eq!(
+            all[1],
+            Mount {
+                id: 26,
+                parent: 1,
+                devno: "259:2".into(),
+                root: "/".into(),
+                target: "/".into(),
+                options: "rw,relatime".into(),
+                fstype: "ext4".into(),
+                source: "/dev/nvme1n1p2".into(),
+                super_options: "rw,errors=remount-ro".into(),
+            }
+        );
+        assert_eq!(all[3].root, "/@home");
+        assert_eq!(all[3].btrfs_subvol().as_deref(), Some("/@home"));
+        assert_eq!(all[1].btrfs_subvol(), None);
+        // The optional fields, two of them here, are skipped.
+        assert_eq!(all[4].target, "/mnt/my disk");
+        assert_eq!(all[4].fstype, "xfs");
+    }
+
+    /// Which fields lose their escapes, and what a line can do without.
+    #[test]
+    fn mountinfo_fields() {
+        // autorewritten
+        assert_eq!(
+            mount(r"+1 2 0:\060 /r\040 /t\040 rw\054 - f\040s s\040 o\040 more"),
+            Mount {
+                id: 1,
+                parent: 2,
+                devno: r"0:\060".into(),
+                root: "/r ".into(),
+                target: "/t ".into(),
+                options: r"rw\054".into(),
+                fstype: r"f\040s".into(),
+                source: "s ".into(),
+                super_options: r"o\040".into(),
+            }
+        );
+        // A source can be empty, and the last field missing.
+        let m = mount("30 26 0:41 / /tmp rw - tmpfs  rw\r\n");
+        assert_eq!((m.source.as_str(), m.super_options.as_str()), ("", "rw"));
+        let m = mount("30 26 0:41 / /tmp rw - tmpfs tmpfs");
+        assert_eq!((m.source.as_str(), m.super_options.as_str()), ("tmpfs", ""));
+        for line in [
+            "",
+            "-1 26 0:41 / /tmp rw - tmpfs tmpfs rw",
+            "30 4294967296 0:41 / /tmp rw - tmpfs tmpfs rw",
+            // A field too few, before the first `-` or after it.
+            "30 26 0:41 / /tmp - tmpfs tmpfs rw - ext4 a rw",
+            "30 26 0:41 / /tmp rw - tmpfs",
+            "30 26 0:41 / /tmp rw -",
+            "30 26 0:41 / /tmp rw tmpfs tmpfs rw",
+            // Only one space is between two fields, and nothing else.
+            "30  26 0:41 / /tmp rw - tmpfs tmpfs rw",
+            "30\t26 0:41 / /tmp rw - tmpfs tmpfs rw",
+        ] {
+            assert_eq!(parse_mountinfo(line), [], "{line}");
+        }
+    }
+
+    #[test]
+    fn layout_mounts() {
+        // autorewritten
+        let targets = |all: &[Mount]| -> Vec<String> {
+            let layout = all.iter().filter(|m| is_layout_mount(m));
+            layout.map(|m| m.target.clone()).collect()
+        };
+        assert_eq!(
+            targets(&parse_mountinfo(MOUNTINFO)),
+            ["/", "/boot/efi", "/home", "/mnt/my disk"]
+        );
+        let of = |target: &str, fstype: &str| {
+            let m = mount(&format!("30 26 0:41 / {target} rw - {fstype} x rw"));
+            (is_layout_mount(&m), is_pmxcfs(&m))
+        };
+        assert_eq!(of("/etc/pve", "fuse"), (false, true));
+        assert_eq!(of("/etc/pve", "ext4"), (true, false));
+        assert_eq!(of("/mnt", "fuse"), (true, false));
+        assert_eq!(of("/mnt", "fuse.sshfs"), (true, false));
+        assert_eq!(of("/mnt", "fuse.lxcfs"), (false, false));
+        assert_eq!(of("/usr", "erofs"), (true, false));
+        assert_eq!(of("/usr", "squashfs"), (false, false));
+    }
+
+    #[test]
+    fn mount_json() {
+        // autorewritten
+        let m = mount(r"26 1 259:2 /r /a\040b rw shared:1 - ext4 /dev/sda2 rw,x");
+        assert_eq!(
+            m.to_json(None, None).compact(),
+            concat!(
+                r#"{"target":"/a b","source":"/dev/sda2","fstype":"ext4","devno":"259:2","#,
+                r#""device":null,"root":"/r","options":"rw","super_options":"rw,x"}"#
+            )
+        );
+        assert_eq!(
+            m.to_json(Some("sda2"), Some((100, 40, 30))).compact(),
+            concat!(
+                r#"{"target":"/a b","source":"/dev/sda2","fstype":"ext4","devno":"259:2","#,
+                r#""device":"sda2","root":"/r","options":"rw","super_options":"rw,x","#,
+                r#""size_bytes":100,"used_bytes":60,"available_bytes":30}"#
+            )
+        );
+        // More free than there is in all: nothing used, not a panic.
+        let j = m.to_json(None, Some((40, 100, 30)));
+        assert_eq!(j.get("used_bytes").and_then(Value::as_u64), Some(0));
+    }
+
     #[test]
     fn aliases() {
-        let m = parse_mountinfo(OSTREE);
-        let all: Vec<&Mount> = m.iter().filter(|x| is_layout_mount(x)).collect();
-        assert_eq!(all.len(), 9);
-        let alias = |t: &str| {
-            alias_of(all.iter().find(|x| x.target == t).unwrap(), &all).map(|a| a.target.as_str())
-        };
-        assert_eq!(alias("/etc"), Some("/sysroot"));
-        assert_eq!(
-            alias("/sysroot/ostree/deploy/default/var"),
-            Some("/sysroot")
-        );
-        // Subvolumes' own roots, the top level among them, never are.
-        for t in ["/sysroot", "/var", "/var/home", "/mnt/top"] {
-            assert_eq!(alias(t), None, "{t}");
+        // autorewritten
+        let all = parse_mountinfo(OSTREE);
+        let layout: Vec<&Mount> = all.iter().filter(|m| is_layout_mount(m)).collect();
+        assert_eq!(layout.len(), 9);
+        for (target, alias) in [
+            ("/etc", Some("/sysroot")),
+            ("/sysroot/ostree/deploy/default/var", Some("/sysroot")),
+            // Subvolumes' own roots, the top level among them, never are.
+            ("/sysroot", None),
+            ("/var", None),
+            ("/var/home", None),
+            ("/mnt/top", None),
+            ("/boot", None),
+            ("/data", Some("/boot")),
+            // A directory of a filesystem mounted nowhere else is all there is of it.
+            ("/lone", None),
+        ] {
+            let m = layout.iter().find(|m| m.target == target).unwrap();
+            let of = alias_of(m, &layout);
+            assert_eq!(of.map(|o| o.target.as_str()), alias, "{target}");
         }
-        assert_eq!(alias("/boot"), None);
-        assert_eq!(alias("/data"), Some("/boot"));
-        // A directory of a filesystem mounted nowhere else is all there is of it.
-        assert_eq!(alias("/lone"), None);
-        assert!(m[2].is_subvolume_root());
-        assert!(!m[1].is_subvolume_root());
-        assert!(strictly_under("/a/b", "/"));
-        assert!(!strictly_under("/", "/"));
-        assert!(!strictly_under("/ab", "/a"));
+        assert!(by_id(&all, 52).is_subvolume_root());
+        assert!(!by_id(&all, 48).is_subvolume_root());
     }
 
+    /// The deepest of several, the first of equals; never one of another
+    /// filesystem, or a btrfs mount that is a directory itself.
     #[test]
-    fn escapes() {
-        assert_eq!(unescape("a\\040b\\011c\\012d\\134e"), "a b\tc\nd\\e");
-        assert_eq!(unescape("\\04"), "\\04");
-        assert_eq!(unescape("\\999"), "\\999");
-        assert_eq!(unescape("\\400"), "\\400");
-        assert_eq!(unescape("plain"), "plain");
-        assert_eq!(unescape("end\\"), "end\\");
-    }
-
-    /// A complete escape as the field's last 4 bytes decodes (a path that
-    /// ends in a space); a cut-off one stays as it is.
-    #[test]
-    fn escape_at_the_end() {
-        assert_eq!(unescape("/mnt/trailing\\040"), "/mnt/trailing ");
-        assert_eq!(unescape("\\040"), " ");
-        assert_eq!(unescape("/mnt/my\\040dir"), "/mnt/my dir");
-        assert_eq!(unescape("/mnt/cut\\04"), "/mnt/cut\\04");
-        assert_eq!(unescape("/mnt/cut\\0"), "/mnt/cut\\0");
-        assert_eq!(unescape("/mnt/cut\\"), "/mnt/cut\\");
-        assert_eq!(unescape("\\040\\040\\011\\134"), "  \t\\");
-        assert_eq!(unescape("a\\134\\040"), "a\\ ");
-        let m = parse_mountinfo("30 26 0:40 / /mnt/a\\040b\\040 rw - tmpfs tmpfs\\040x rw\n");
+    fn alias_of_the_deepest() {
+        // autorewritten
+        let all = parse_mountinfo(
+            "1 0 8:1 / /top rw - ext4 a rw
+2 0 8:1 /a /a1 rw - ext4 a rw
+3 0 8:1 /a /a2 rw - ext4 a rw
+4 0 8:1 /a/b/c /m rw - ext4 a rw
+5 0 8:2 /a/b /other-device rw - ext4 a rw
+6 0 8:1 /a/b /other-type rw - ext3 a rw
+7 0 8:1 /a/b/cd /beside rw - ext4 a rw
+11 0 0:30 / /b/top rw - btrfs b rw,subvol=/
+12 0 0:30 /@/x /b/x rw - btrfs b rw,subvol=/@
+13 0 0:30 /@/x/y /b/y rw - btrfs b rw,subvol=/@
+",
+        );
+        let list: Vec<&Mount> = all.iter().collect();
+        let alias = |id: u32| alias_of(by_id(&all, id), &list).map(|o| o.id);
+        assert_eq!([4, 7, 2, 1].map(alias), [Some(2), Some(2), Some(1), None]);
+        assert_eq!([12, 13, 11].map(alias), [Some(11), Some(11), None]);
+        // The mount asked about may be a copy; its own ID is never the answer.
         assert_eq!(
-            (m[0].target.as_str(), m[0].source.as_str()),
-            ("/mnt/a b ", "tmpfs x")
+            alias_of(&by_id(&all, 4).clone(), &list).map(|o| o.id),
+            Some(2)
+        );
+        let bsd = without_ids(&all);
+        let list: Vec<&Mount> = bsd.iter().collect();
+        assert!(bsd.iter().all(|m| alias_of(m, &list).is_none()));
+    }
+
+    #[test]
+    fn strict_subdirectories() {
+        // autorewritten
+        for (root, anc, under) in [
+            ("/a/b", "/", true),
+            ("/a/b/", "/a/", true),
+            ("/", "/", false),
+            ("/a/", "/a", false),
+            ("/ab", "/a", false),
+            ("/", "/a", false),
+        ] {
+            assert_eq!(strictly_under(root, anc), under, "{root} under {anc}");
+        }
+    }
+
+    #[test]
+    fn subvolume_roots() {
+        // autorewritten
+        for (root, options, is_root) in [
+            ("/@home", "rw,subvol=/@home", true),
+            ("/@home/bob", "rw,subvol=/@home", false),
+            // The kernel escapes both; FSROOT has lost its escapes by now.
+            (r"/my\040home", r"rw,subvol=/my\040home", true),
+            (r"/a\134040", r"rw,subvol=/a\134040", true),
+            ("/any", "rw,subvolid=257", true),
+            ("/", "rw,subvol=/", true),
+        ] {
+            let m = mount(&format!("1 0 0:30 {root} /m rw - btrfs b {options}"));
+            assert_eq!(m.is_subvolume_root(), is_root, "{root} {options}");
+        }
+        let m = mount(r"1 0 0:30 / /m rw - btrfs b rw,subvol=/my\040home");
+        assert_eq!(m.btrfs_subvol().as_deref(), Some(r"/my\040home"));
+    }
+
+    #[test]
+    fn sources_that_are_directories() {
+        // autorewritten
+        for (fstype, source, dirs) in [
+            ("ecryptfs", "/home/bob", vec!["/home/bob"]),
+            ("fuse.bindfs", "/a", vec!["/a"]),
+            ("ext4", "/dev/sda1", vec![]),
+            ("none", "/dev", vec!["/dev"]),
+            ("tmpfs", "tmpfs", vec![]),
+            ("tmpfs", "", vec![]),
+            // A union's, each with its whole path, after the source itself.
+            ("fuse.mergerfs", "/a:/b", vec!["/a:/b", "/a", "/b"]),
+            ("fuse.mhddfs", "/a;/b", vec!["/a;/b", "/a", "/b"]),
+            ("fuse", "/a,/b", vec!["/a,/b", "/a", "/b"]),
+            // Not one unless every part is a directory.
+            ("fuse.mergerfs", "/a:", vec!["/a:"]),
+            ("fuse.mergerfs", "/a:/b:c", vec!["/a:/b:c"]),
+            ("fuse.mergerfs", "/a:/dev/b", vec!["/a:/dev/b"]),
+            ("fuse.mergerfs", "a:/b", vec![]),
+            // Not by FUSE.
+            ("ecryptfs", "/a:/b", vec!["/a:/b"]),
+            ("fuseblk", "/a:/b", vec!["/a:/b"]),
+        ] {
+            assert_eq!(source_dirs(fstype, source), dirs, "{fstype} {source}");
+            let m = mount(&format!("1 0 0:60 / /m rw - {fstype} {source} rw"));
+            assert_eq!(m.is_union(), dirs.len() > 1, "{fstype} {source}");
+        }
+    }
+
+    #[test]
+    fn lowerdirs() {
+        // autorewritten
+        for (list, dirs) in [
+            (r"/a:/b\:c:/d\\e", vec!["/a", "/b:c", r"/d\e"]),
+            ("/a::/b:", vec!["/a", "", "/b", ""]),
+            ("", vec![""]),
+            (r"/a\", vec!["/a"]),
+            (r"/\é", vec!["/é"]),
+        ] {
+            assert_eq!(lower_dirs(list), dirs, "{list}");
+        }
+    }
+
+    /// A mount that is a view of its own mount point.
+    #[test]
+    fn views_of_their_own_place() {
+        // autorewritten
+        let views = |target: &str, rest: &str| {
+            mount(&format!("51 50 0:60 / {target} ro - {rest}")).views_its_place()
+        };
+        for (target, rest) in [
+            ("/usr", "overlay sysext ro,lowerdir=/run/a:/usr"),
+            ("/usr", "overlay sysext ro,lowerdir+=/run/a,lowerdir+=/usr/"),
+            (
+                "/etc",
+                "overlay overlay rw,lowerdir=/run/a,upperdir=/etc,workdir=/w",
+            ),
+            // A colon that is the name's: escaped in lowerdir=, not in the
+            // others, which are one path each.
+            ("/a:b", r"overlay o ro,lowerdir=/x:/a\134:b"),
+            ("/a:b", "overlay o ro,lowerdir+=/a:b"),
+            ("/a:b", "overlay o ro,upperdir=/a:b"),
+            // A comma is escaped by the kernel, and splits nothing.
+            ("/a,b", r"overlay o ro,lowerdir=/x:/a\054b"),
+            ("/", "overlay o ro,lowerdir=/"),
+            ("/home/bob", "ecryptfs /home/bob rw"),
+            // A union's branches.
+            ("/srv", "fuse.mergerfs /mnt/b:/srv rw"),
+            ("/srv", "fuse.mhddfs /srv;/mnt/b rw"),
+            // One directory with such a name.
+            ("/a:/b", "fuse.bindfs /a:/b rw"),
+        ] {
+            assert!(views(target, rest), "{target} {rest}");
+        }
+        for (target, rest) in [
+            ("/srv", "fuse.mergerfs srv:mnt/b rw"),
+            ("/srv", "fuse.mergerfs /srv/a:/srv/b rw"),
+            // A share's path on its server.
+            ("/srv", "fuse.sshfs me@nas:/srv rw"),
+            ("/srv", "fuse.rclone :local:/srv rw"),
+            ("/srv", "nfs4 nas:/srv rw"),
+            ("/usr", "overlay sysext ro,lowerdir=/run/a:/usr/share"),
+            ("/usr", "overlay overlay rw,lowerdir=/run/a,workdir=/usr"),
+            ("/usr", "overlay overlay rw,lowerdir+=/run/a,datadir+=/usr"),
+            // An overlay's source is only a name.
+            ("/usr", "overlay /usr rw,lowerdir=/run/a"),
+            ("/home/bob", "ecryptfs /home/.ecryptfs/bob rw"),
+            ("/", "tmpfs tmpfs rw"),
+        ] {
+            assert!(!views(target, rest), "{target} {rest}");
+        }
+    }
+
+    /// A mount that is a view of a directory at /srv, or below.
+    #[test]
+    fn views_within_a_place() {
+        // autorewritten
+        for (rest, within) in [
+            ("overlay overlay rw,lowerdir=/a:/srv/base", true),
+            ("overlay overlay rw,lowerdir=/a,upperdir=/srv", true),
+            ("fuse.bindfs /srv/base rw", true),
+            ("fuse.mergerfs /mnt/b:/srv/a rw", true),
+            ("fuse.mergerfs /mnt/b:/srv2 rw", false),
+            ("overlay overlay rw,lowerdir=/srv2:/a,workdir=/srv/w", false),
+            ("ext4 /dev/sdb1 rw", false),
+        ] {
+            let m = mount(&format!("51 50 0:60 / /srv rw - {rest}"));
+            assert_eq!(m.views_in("/srv"), within, "{rest}");
+        }
+    }
+
+    // Covered mounts.
+
+    /// Which mounts can be reached (audit exec-2-only): B's tree (40, 41)
+    /// with A's root mounted over it (50) and A's ESP on that (51); a disk
+    /// over A's /data (61 on 60); a /srv mount (71) that a later mount at
+    /// /srv's parent covers (72, on the same parent).
+    #[test]
+    fn hidden_mounts() {
+        // autorewritten
+        let hidden_ids = |all: &[Mount]| -> Vec<u32> {
+            let hid = all.iter().filter(|m| hidden(all, m));
+            hid.map(|m| m.id).collect()
+        };
+        let mut all = parse_mountinfo(
+            "22 22 0:1 / / rw - ext4 /dev/sda1 rw
+30 22 0:30 / /mnt rw - tmpfs tmpfs rw
+40 30 253:34 / /mnt/bko-target rw - ext4 /dev/vdc2 rw
+41 40 253:33 / /mnt/bko-target/boot/efi rw - vfat /dev/vdc1 rw
+50 40 253:18 / /mnt/bko-target rw - ext4 /dev/vdb2 rw
+51 50 253:17 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb1 rw
+60 50 253:19 / /mnt/bko-target/data rw - ext4 /dev/vdb3 rw
+61 60 253:49 / /mnt/bko-target/data rw - ext4 /dev/vdd1 rw
+71 50 253:50 / /mnt/bko-target/srv/www rw - ext4 /dev/vde1 rw
+72 50 253:51 / /mnt/bko-target/srv rw - ext4 /dev/vde2 rw
+",
+        );
+        assert_eq!(hidden_ids(&all), [40, 41, 60, 71]);
+        // The kernel's order isn't needed: the same list backwards.
+        all.reverse();
+        assert_eq!(hidden_ids(&all), [71, 60, 41, 40]);
+        // A list with no mount IDs (the BSDs') hides nothing; nor does an
+        // ordinary system's.
+        for all in [
+            without_ids(&all),
+            parse_mountinfo(MOUNTINFO),
+            parse_mountinfo(OSTREE),
+        ] {
+            assert_eq!(hidden_ids(&all), []);
+        }
+    }
+
+    /// Who hides a mount: the top of the stack at its place, or of the
+    /// stack over a directory above it; of several, the one nearest the
+    /// root, which is what a look-up of the path meets.
+    #[test]
+    fn covering_mounts() {
+        // autorewritten
+        let all = parse_mountinfo(
+            "22 1 8:1 / / rw - ext4 /dev/sda1 rw
+30 22 8:17 / /srv rw - ext4 /dev/sdb1 rw
+31 30 8:33 / /srv rw - ext4 /dev/sdc1 rw
+32 31 0:50 / /srv rw - tmpfs tmpfs rw
+40 22 8:49 / /a/b/c rw - ext4 /dev/sdd1 rw
+41 40 8:50 / /a/b/c/d rw - ext4 /dev/sdd2 rw
+42 41 0:51 / /a/b/c/d rw - tmpfs inner rw
+43 22 8:65 / /a/b rw - ext4 /dev/sde1 rw
+44 22 8:81 / /a rw - ext4 /dev/sdf1 rw
+45 44 0:52 / /a rw - tmpfs outer rw
+50 22 8:97 / /ab rw - ext4 /dev/sdg1 rw
+",
+        );
+        let by = |id: u32| covered_by(&all, by_id(&all, id)).map(|c| c.id);
+        assert_eq!([22, 30, 31, 32].map(by), [None, Some(32), Some(32), None]);
+        // /a's stack covers all below it, whatever else is over them; not /ab.
+        assert_eq!([40, 41, 42, 43].map(by), [Some(45); 4]);
+        assert_eq!([44, 45, 50].map(by), [Some(45), None, None]);
+        let seen = |at: &str| seen_at(&all, at).map(|m| m.id);
+        assert_eq!(
+            ["/", "/srv", "/a", "/a/b", "/ab", "/none"].map(seen),
+            [Some(22), Some(32), Some(45), None, Some(50), None]
+        );
+        // With no mount IDs the last at a place is seen, and none is hidden.
+        let bsd = without_ids(&all);
+        assert!(bsd.iter().all(|m| covered_by(&bsd, m).is_none()));
+        let seen = seen_at(&bsd, "/srv").unwrap();
+        assert_eq!(seen.source, "tmpfs");
+    }
+
+    /// Each mount's ID, parent and place; and who covers it.
+    fn covers(all: &[(u32, u32, &str)]) -> Vec<Option<u32>> {
+        // autorewritten
+        let mount = |&(id, parent, target): &(u32, u32, &str)| Mount {
+            id,
+            parent,
+            target: target.into(),
+            ..Mount::default()
+        };
+        let all: Vec<Mount> = all.iter().map(mount).collect();
+        let by = |m| covered_by(&all, m).map(|c| c.id);
+        all.iter().map(by).collect()
+    }
+
+    /// Lists the kernel doesn't make, or hardly.
+    #[test]
+    fn covers_in_odd_lists() {
+        // autorewritten
+        // Two at a place on the same parent don't hide each other, but both
+        // hide what is below; the first is taken.
+        assert_eq!(
+            covers(&[(1, 0, "/"), (2, 1, "/a"), (3, 1, "/a"), (4, 1, "/a/b")]),
+            [None, None, None, Some(2)]
+        );
+        // Two stacked on one: the first too.
+        assert_eq!(
+            covers(&[(1, 0, "/"), (2, 1, "/a"), (4, 2, "/a"), (3, 2, "/a")]),
+            [None, Some(4), None, None]
+        );
+        // The parent isn't listed, or is the mount itself.
+        assert_eq!(
+            covers(&[(2, 9, "/a/b"), (3, 9, "/a"), (4, 4, "/a")]),
+            [None; 3]
+        );
+        // On a listed mount whose ID is 0 one can be covered; that one can't.
+        assert_eq!(
+            covers(&[(0, 0, "/"), (1, 0, "/a/b"), (2, 0, "/a"), (3, 0, "/")]),
+            [None, Some(2), None, None]
         );
     }
+
+    /// Parents that go round in a circle: the search ends, and with the same
+    /// answer.
+    #[test]
+    fn covers_in_a_circle_of_parents() {
+        assert_eq!(covers(&[(1, 2, "/a"), (2, 1, "/a")]), [Some(2), Some(1)]);
+        assert_eq!(
+            covers(&[(1, 4, "/a/b"), (2, 1, "/a/b"), (3, 4, "/a"), (4, 1, "/a")]),
+            [Some(2), Some(2), Some(3), Some(3)]
+        );
+    }
+
+    /// Whether a visible mount shows what another one does: the same
+    /// filesystem from the same directory or one above it, with nothing
+    /// else mounted over that directory there.
+    #[test]
+    fn mounts_that_show_another() {
+        // autorewritten
+        let all = parse_mountinfo(
+            "22 1 0:30 /@ / rw - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
+23 22 0:30 /@home /home rw - btrfs /dev/sda2 rw,subvolid=257,subvol=/@home
+24 22 0:30 / /mnt/top rw - btrfs /dev/sda2 rw,subvolid=5,subvol=/
+25 24 8:17 / /mnt/top/@srv rw - ext4 /dev/sdb1 rw
+26 22 0:30 /@srv /srv rw - btrfs /dev/sda2 rw,subvolid=258,subvol=/@srv
+27 22 0:30 /@/var/pool/ct1 /var/pool/ct1 rw - btrfs /dev/sda2 rw,subvolid=300,subvol=/@/var/pool/ct1
+28 22 0:30 /@/var/pool /var/pool rw - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
+40 22 8:33 / /data rw - ext4 /dev/sdc1 rw
+41 40 8:33 / /data rw - ext4 /dev/sdc1 rw
+42 22 8:33 /sub /data2 rw - ext4 /dev/sdc1 rw
+50 22 8:49 / /usr rw - ext4 /dev/sdd1 rw
+51 50 0:60 / /usr ro - overlay sysext ro,lowerdir=/run/ext/usr:/usr,volatile
+",
+        );
+        let shows = |v: u32, m: u32| shows(&all, by_id(&all, v), by_id(&all, m));
+        // The top level shows @home; not @srv, another disk being mounted
+        // over it there; a subvolume shows nothing of its neighbour.
+        assert!(shows(24, 23) && !shows(24, 26) && !shows(22, 23));
+        // / shows itself, whatever is mounted on it.
+        assert!(shows(22, 22));
+        // / shows ct1, though a bind of the directory above it on itself is
+        // mounted there: that shows it too.
+        assert!(shows(22, 27) && shows(28, 27) && !shows(27, 28));
+        // A bind of the whole on itself, and one of a directory of it.
+        assert!(shows(41, 40) && !shows(42, 40) && shows(41, 42));
+        // systemd-sysext's overlay: /usr is a layer of it.
+        assert!(shows(51, 50) && !shows(51, 40) && !shows(50, 51));
+        let other = Mount {
+            super_options: "ro,lowerdir=/run/ext/usr:/usr2".into(),
+            ..by_id(&all, 51).clone()
+        };
+        assert!(!super::shows(&all, &other, by_id(&all, 50)));
+        // Without IDs none is known to be over @srv, or under the overlay.
+        let bsd = without_ids(&all);
+        assert!(super::shows(&bsd, &bsd[2], &bsd[4]));
+        assert!(!super::shows(&bsd, &bsd[11], &bsd[10]));
+    }
+
+    /// What is over the directory: the one nearest the root, on top of its
+    /// stack, asked in its turn.
+    #[test]
+    fn mounts_over_what_another_shows() {
+        // autorewritten
+        let list = |over: &str| {
+            parse_mountinfo(&format!(
+                "1 0 8:1 / /m rw - ext4 a rw\n2 0 8:1 /a/b /x rw - ext4 a rw\n{over}"
+            ))
+        };
+        for (over, shown) in [
+            // Beside it, or below.
+            ("3 1 8:2 / /m/ab rw - ext4 b rw\n", true),
+            ("3 1 8:2 / /m/a/b/c rw - ext4 b rw\n", true),
+            ("3 1 8:2 / /m/a/b rw - ext4 b rw\n", false),
+            ("3 1 8:2 / /m/a rw - ext4 b rw\n", false),
+            // The same filesystem, but not that directory; then that one.
+            ("3 1 8:1 /ab /m/a/b rw - ext4 a rw\n", false),
+            ("3 1 8:1 /a /m/a rw - ext4 a rw\n", true),
+            // Of the same device number, but another type.
+            ("3 1 8:1 /a /m/a rw - ext3 a rw\n", false),
+            (
+                "3 1 8:2 / /m/a/b rw - ext4 b rw\n4 1 8:1 /a /m/a rw - ext4 a rw\n",
+                true,
+            ),
+            (
+                "3 1 8:1 /a /m/a rw - ext4 a rw\n4 3 8:2 / /m/a rw - ext4 b rw\n",
+                false,
+            ),
+            // Two at one place: the first.
+            (
+                "3 1 8:1 /a /m/a rw - ext4 a rw\n4 1 8:2 / /m/a rw - ext4 b rw\n",
+                true,
+            ),
+        ] {
+            let all = list(over);
+            assert_eq!(shows(&all, &all[0], &all[1]), shown, "{over}");
+        }
+        // Over a directory of the root's own mount.
+        let all = parse_mountinfo(
+            "1 0 8:1 / / rw - ext4 a rw
+2 1 8:2 / /a rw - ext4 b rw
+3 1 8:1 /a /x rw - ext4 a rw
+4 1 0:60 / /usr rw - overlay o rw,lowerdir=/usr
+",
+        );
+        assert!(!shows(&all, &all[0], &all[2]));
+        // An overlay of a directory of the mount it is on, not of a mount.
+        assert!(!shows(&all, &all[3], &all[0]));
+        // Overlays of their own places, each the other's parent: it ends.
+        let all = parse_mountinfo(
+            "1 2 0:60 / /m rw - overlay o rw,lowerdir=/m
+2 1 0:61 / /m rw - overlay o rw,lowerdir=/m
+3 0 8:1 / /x rw - ext4 a rw
+",
+        );
+        assert!(!shows(&all, &all[0], &all[2]));
+    }
+
+    // fstab and crypttab.
 
     #[test]
     fn fstab() {
-        let f = parse_fstab(
-            "# /etc/fstab: static file system information.
+        // autorewritten
+        let entries = parse_fstab(
+            r"# /etc/fstab: static file system information.
 #
 # <file system> <mount point>   <type>  <options>       <dump>  <pass>
 # / was on /dev/vda3 during installation
@@ -1170,20 +1616,68 @@ UUID=2f1c0c47-3a54-4b3e-9e7c-1d2b3c4d5e6f /               btrfs   defaults,subvo
 UUID=0d6e... /boot           ext4    defaults        0       2
 /dev/mapper/vg0-swap none swap sw 0 0
 /dev/sr0        /media/cdrom0   udf,iso9660 user,noauto     0       0
-LABEL=My\\040Data /data xfs
+LABEL=My\040Data /data xfs
 short line
 ",
         );
-        assert_eq!(f.len(), 5);
-        assert_eq!(f[0].options, "defaults,subvol=@rootfs");
-        assert_eq!(f[1].passno, 2);
-        assert_eq!(f[2].file, "none");
-        assert_eq!(f[4].spec, "LABEL=My Data");
-        assert_eq!(f[4].options, "defaults");
-        assert_eq!(f[4].freq, 0);
-        let j = f[1].to_json(Some("vda1"));
-        assert_eq!(j.get("resolves_to").and_then(Value::as_str), Some("vda1"));
-        assert_eq!(j.get("type").and_then(Value::as_str), Some("ext4"));
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].options, "defaults,subvol=@rootfs");
+        assert_eq!(entries[1].passno, 2);
+        assert_eq!(entries[2].file, "none");
+        assert_eq!(
+            entries[4],
+            FstabEntry {
+                spec: "LABEL=My Data".into(),
+                file: "/data".into(),
+                vfstype: "xfs".into(),
+                options: "defaults".into(),
+                freq: 0,
+                passno: 0,
+            }
+        );
+        assert_eq!(
+            entries[1].to_json(Some("vda1")).compact(),
+            concat!(
+                r#"{"spec":"UUID=0d6e...","file":"/boot","type":"ext4","options":"defaults","#,
+                r#""freq":0,"passno":2,"resolves_to":"vda1"}"#
+            )
+        );
+        let j = entries[1].to_json(None);
+        assert!(j.get("resolves_to").unwrap().is_null());
+    }
+
+    #[test]
+    fn fstab_lines() {
+        // autorewritten
+        // Only the spec and the mount point lose their escapes; a `#` that
+        // isn't the line's first is a field's.
+        for (line, fields) in [
+            (
+                r"a\040 /b\040 c\040 d\040",
+                ("a ", "/b ", r"c\040", r"d\040", 0, 0),
+            ),
+            ("\t a /b c #x 1 2 3\r", ("a", "/b", "c", "#x", 1, 2)),
+            ("a#b /b c", ("a#b", "/b", "c", "defaults", 0, 0)),
+            // What isn't a number, or is too large, is 0.
+            ("a /b c d x -1", ("a", "/b", "c", "d", 0, 0)),
+            (
+                "a /b c d 4294967295 4294967296",
+                ("a", "/b", "c", "d", u32::MAX, 0),
+            ),
+        ] {
+            let all = parse_fstab(line);
+            assert_eq!(all.len(), 1, "{line}");
+            let e = &all[0];
+            let (freq, passno) = (e.freq, e.passno);
+            assert_eq!(
+                (&*e.spec, &*e.file, &*e.vfstype, &*e.options, freq, passno),
+                fields,
+                "{line}"
+            );
+        }
+        for line in ["", " \t", "\u{c}#a /b c", " # a /b c", "a /b", "#a /b c"] {
+            assert_eq!(parse_fstab(line), [], "{line}");
+        }
     }
 
     /// Audit r2names-1: fstab(5)'s fields are separated by spaces and tabs
@@ -1191,12 +1685,13 @@ short line
     /// character of the label or mount point it's in.
     #[test]
     fn audit_r2names1_fstab_splits_on_space_and_tab_only() {
-        let f = parse_fstab(
+        // autorewritten
+        let entries = parse_fstab(
             "LABEL=Mes\u{a0}photos /data ext4 defaults 0 2\nUUID=x\t/mnt/a\u{3000}b\text4 defaults 0 2\n",
         );
-        let got: Vec<(&str, &str, &str)> = f
+        let got: Vec<(&str, &str, &str)> = entries
             .iter()
-            .map(|e| (e.spec.as_str(), e.file.as_str(), e.vfstype.as_str()))
+            .map(|e| (&*e.spec, &*e.file, &*e.vfstype))
             .collect();
         assert_eq!(
             got,
@@ -1211,161 +1706,434 @@ short line
     /// has everything that is compared with fstab's.
     #[test]
     fn fstab_mount_points_are_the_kernels() {
-        let f = parse_fstab(
-            "a / ext4\nb // ext4\nc /home/ ext4\nd //home ext4\ne /./home/. ext4\nf /a//b\\040c/ ext4\ng /a/../b/ ext4\nh none swap\ni swap/ swap\n",
-        );
-        let got: Vec<&str> = f.iter().map(|e| e.file.as_str()).collect();
-        assert_eq!(
-            got,
-            [
-                "/", "/", "/home", "/home", "/home", "/a/b c", "/a/../b", "none", "swap/"
-            ]
-        );
+        // autorewritten
+        for (written, kernels) in [
+            ("/", "/"),
+            ("//", "/"),
+            ("/home/", "/home"),
+            ("//home", "/home"),
+            ("/./home/.", "/home"),
+            (r"/a//b\040c/", "/a/b c"),
+            (r"\057a\057", "/a"),
+            ("/a/../b/", "/a/../b"),
+            ("none", "none"),
+            ("swap/", "swap/"),
+        ] {
+            let entries = parse_fstab(&format!("x {written} ext4\n"));
+            assert_eq!(entries[0].file, kernels, "{written}");
+        }
     }
 
-    /// crypttab's fields too: a no-break space is the name's.
     #[test]
-    fn crypttab_splits_on_ascii_white_space_only() {
-        let c = parse_crypttab("data\u{a0}2 UUID=abcd none luks\r\n");
-        assert_eq!(c.len(), 1);
-        assert_eq!(
-            (
-                c[0].name.as_str(),
-                c[0].device.as_str(),
-                c[0].options.as_str()
-            ),
-            ("data\u{a0}2", "UUID=abcd", "luks")
+    fn automounts_that_wait() {
+        // autorewritten
+        let mi = parse_mountinfo(
+            "1 0 8:1 / / rw - autofs systemd-1 rw
+2 1 0:40 / /waits rw - autofs systemd-1 rw
+3 1 0:41 / /mounted rw - autofs systemd-1 rw
+4 3 8:17 / /mounted rw - ext4 /dev/sdb1 rw
+5 1 8:18 / /plain rw - ext4 /dev/sdb2 rw
+6 1 0:42 / none rw - autofs systemd-1 rw
+",
         );
+        for (at, only) in [
+            ("/waits", true),
+            ("/", true),
+            ("/mounted", false),
+            ("/plain", false),
+            ("/waits/", false),
+            ("/nothing", false),
+        ] {
+            assert_eq!(only_autofs(&mi, at), only, "{at}");
+        }
+        let waits = |file: &str, options: &str| {
+            let entry = FstabEntry {
+                spec: "UUID=x".into(),
+                file: file.into(),
+                vfstype: "ext4".into(),
+                options: options.into(),
+                freq: 0,
+                passno: 0,
+            };
+            entry.waiting_at(&mi).map(str::to_string)
+        };
+        let auto = "noauto,x-systemd.automount";
+        assert_eq!(waits("/waits", auto).as_deref(), Some("/waits"));
+        assert_eq!(waits("/waits//", auto).as_deref(), Some("/waits"));
+        assert_eq!(waits("/", auto).as_deref(), Some("/"));
+        assert_eq!(waits("//", auto), None);
+        assert_eq!(waits("/mounted", auto), None);
+        assert_eq!(waits("none", auto), None);
+        assert_eq!(waits("/waits", "defaults"), None);
+        assert_eq!(waits("/waits", "x-systemd.automount=1"), None);
+        // systemd's split, not mount's: quotes hold nothing together.
+        let quoted = r#"x="a,x-systemd.automount,b""#;
+        assert_eq!(waits("/waits", quoted).as_deref(), Some("/waits"));
     }
 
     #[test]
     fn crypttab() {
-        let c = parse_crypttab(
-            "# <target name> <source device> <key file> <options>\nvda5_crypt UUID=abcd none luks,discard\nhome /dev/sdb1 /etc/keys/home.key luks\nswap /dev/sdc1 /dev/urandom swap,cipher=aes-xts-plain64\nlonely\nnokey UUID=x\n",
+        // autorewritten
+        let entries = parse_crypttab(
+            "# <target name> <source device> <key file> <options>
+vda5_crypt UUID=abcd none luks,discard
+home /dev/sdb1 /etc/keys/home.key luks
+swap /dev/sdc1 /dev/urandom swap,cipher=aes-xts-plain64
+lonely
+nokey UUID=x
+",
         );
-        assert_eq!(c.len(), 4);
-        let j = c[0].to_json(Some("vda5"));
-        assert!(j.get("key_file").unwrap().is_null());
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["vda5_crypt", "home", "swap", "nokey"]);
         assert_eq!(
-            j.get("options"),
-            Some(&Value::from(vec!["luks", "discard"]))
+            entries[0].to_json(Some("vda5")).compact(),
+            concat!(
+                r#"{"name":"vda5_crypt","device":"UUID=abcd","key_file":null,"#,
+                r#""options":["luks","discard"],"resolves_to":"vda5"}"#
+            )
         );
         assert_eq!(
-            c[1].to_json(None).get("key_file").and_then(Value::as_str),
-            Some("/etc/keys/home.key")
+            entries[1].to_json(None).compact(),
+            concat!(
+                r#"{"name":"home","device":"/dev/sdb1","key_file":"/etc/keys/home.key","#,
+                r#""options":["luks"],"resolves_to":null}"#
+            )
         );
-        assert_eq!(c[3].key, "none");
-        assert_eq!(c[3].to_json(None).get("options"), Some(&Value::Arr(vec![])));
+        assert_eq!(
+            entries[3],
+            CrypttabEntry {
+                name: "nokey".into(),
+                device: "UUID=x".into(),
+                key: "none".into(),
+                options: String::new(),
+            }
+        );
+        let j = entries[3].to_json(None);
+        assert_eq!(j.get("options"), Some(&Value::Arr(vec![])));
     }
+
+    /// crypttab's fields too: a no-break space is the name's.  Nothing in them
+    /// is an escape, and an empty option is none.
+    #[test]
+    fn crypttab_splits_on_ascii_white_space_only() {
+        // autorewritten
+        let entries =
+            parse_crypttab("data\u{a0}2 UUID=abcd none luks\r\n\t a\\040b\t/d\\040 - ,#x,,y, z\n");
+        let fields: Vec<[&str; 4]> = entries
+            .iter()
+            .map(|e| [&*e.name, &*e.device, &*e.key, &*e.options])
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ["data\u{a0}2", "UUID=abcd", "none", "luks"],
+                [r"a\040b", r"/d\040", "-", ",#x,,y,"],
+            ]
+        );
+        let j = entries[1].to_json(None);
+        assert!(j.get("key_file").unwrap().is_null());
+        assert_eq!(j.get("options"), Some(&Value::from(vec!["#x", "y"])));
+    }
+
+    // dmcrypt.
 
     #[test]
     fn dmcrypt() {
-        let (e, other) = parse_dmcrypt(
-            "# /etc/conf.d/dmcrypt\n#dmcrypt_retries=5\ndmcrypt_key_timeout=1\nsource='/dev/sdz9'\n\n\
-             target=crypthome\nsource='UUID=1111-2222'\nkey='/etc/keys/home.key'\n\
-             target=\"cryptdata\"  # the data volume\nsource=/dev/sdb1\nkey='/root/k.gpg:gpg'\noptions='--readonly'\n\
-             swap=crypt-swap\nsource='/dev/sda2'\nkey=/dev/urandom\nwait=5\n\
-             target=usb\nsource='LABEL=data'\nkey='/keys/usb.key'\nremdev='LABEL=KEYS'\n\
-             target=bad\nsource=/dev/sdc1\nkey='/keys/usb.key:remdev'\n\
-             target=plain\nsource=/dev/sdc2\nkey='/k:reg'\n\
-             swap=s2\nsource=/dev/sdc3\n\
-             if [ -e /x ]; then target=y; fi\nkey=\"$HOME/k\"\nfoo=bar\n",
+        // autorewritten
+        let (entries, other) = parse_dmcrypt(
+            r#"# /etc/conf.d/dmcrypt
+#dmcrypt_retries=5
+dmcrypt_key_timeout=1
+source='/dev/sdz9'
+
+target=crypthome
+source='UUID=1111-2222'
+key='/etc/keys/home.key'
+target="cryptdata"  # the data volume
+source=/dev/sdb1
+key='/root/k.gpg:gpg'
+options='--readonly'
+swap=crypt-swap
+source='/dev/sda2'
+key=/dev/urandom
+wait=5
+target=usb
+source='LABEL=data'
+key='/keys/usb.key'
+remdev='LABEL=KEYS'
+target=bad
+source=/dev/sdc1
+key='/keys/usb.key:remdev'
+target=plain
+source=/dev/sdc2
+key='/k:reg'
+swap=s2
+source=/dev/sdc3
+if [ -e /x ]; then target=y; fi
+key="$HOME/k"
+foo=bar
+"#,
         );
-        assert_eq!(e.len(), 7, "{e:?}");
+        let some = |v: &str| Some(v.to_string());
+        let entry = |name: &str, source: &str, key: &str| DmcryptEntry {
+            name: name.into(),
+            source: some(source),
+            key: some(key),
+            ..DmcryptEntry::default()
+        };
         assert_eq!(
-            e[0],
-            DmcryptEntry {
-                name: "crypthome".into(),
-                source: Some("UUID=1111-2222".into()),
-                key: Some("/etc/keys/home.key".into()),
-                ..DmcryptEntry::default()
-            }
-        );
-        assert_eq!(e[0].key_path_mode(), Some(("/etc/keys/home.key", "reg")));
-        assert_eq!(e[1].name, "cryptdata");
-        assert_eq!(e[1].key_path_mode(), Some(("/root/k.gpg", "gpg")));
-        assert_eq!(e[1].options.as_deref(), Some("--readonly"));
-        assert!(e[2].swap);
-        // remdev= is where key='s path is, not a mode: a reg key there,
-        // written as crypttab's path:device.
-        assert_eq!(e[3].key_path_mode(), Some(("/keys/usb.key", "reg")));
-        assert_eq!(e[3].remdev.as_deref(), Some("LABEL=KEYS"));
-        assert!(e[3].key_mode_known());
-        let j = e[3].to_json(None, None);
-        assert_eq!(
-            j.get("key_file").and_then(Value::as_str),
-            Some("/keys/usb.key:LABEL=KEYS")
-        );
-        assert_eq!(
-            j.get("key_path").and_then(Value::as_str),
-            Some("/keys/usb.key")
-        );
-        assert_eq!(j.get("key_mode").and_then(Value::as_str), Some("reg"));
-        // `:remdev` is a mode dmcrypt refuses; `:reg` is the plain path.
-        assert_eq!(e[4].key_path_mode(), Some(("/keys/usb.key", "remdev")));
-        assert!(!e[4].key_mode_known());
-        assert_eq!(
-            e[4].to_json(None, None)
-                .get("key_file")
-                .and_then(Value::as_str),
-            Some("/keys/usb.key:remdev")
-        );
-        assert_eq!(
-            e[5].to_json(None, None)
-                .get("key_file")
-                .and_then(Value::as_str),
-            Some("/k")
-        );
-        assert!(e[6].swap && e[6].key.is_none() && e[6].key_mode_known());
-        assert!(
-            e[6].to_json(None, None)
-                .get("key_file")
-                .is_some_and(Value::is_null)
+            entries,
+            [
+                entry("crypthome", "UUID=1111-2222", "/etc/keys/home.key"),
+                DmcryptEntry {
+                    options: some("--readonly"),
+                    ..entry("cryptdata", "/dev/sdb1", "/root/k.gpg:gpg")
+                },
+                DmcryptEntry {
+                    swap: true,
+                    ..entry("crypt-swap", "/dev/sda2", "/dev/urandom")
+                },
+                DmcryptEntry {
+                    remdev: some("LABEL=KEYS"),
+                    ..entry("usb", "LABEL=data", "/keys/usb.key")
+                },
+                entry("bad", "/dev/sdc1", "/keys/usb.key:remdev"),
+                entry("plain", "/dev/sdc2", "/k:reg"),
+                DmcryptEntry {
+                    name: "s2".into(),
+                    swap: true,
+                    source: some("/dev/sdc3"),
+                    ..DmcryptEntry::default()
+                },
+            ]
         );
         // A source= before any target=, shell, a $ value, an unknown name.
         assert_eq!(
             other,
-            vec![
+            [
                 "source='/dev/sdz9'",
                 "if [ -e /x ]; then target=y; fi",
                 "key=\"$HOME/k\"",
                 "foo=bar"
             ]
         );
-        let j = e[0].to_json(Some("vda2"), Some(true));
-        assert_eq!(
-            j.get("device").and_then(Value::as_str),
-            Some("UUID=1111-2222")
-        );
-        assert_eq!(
-            j.get("key_file").and_then(Value::as_str),
-            Some("/etc/keys/home.key")
-        );
-        assert_eq!(j.get("options"), Some(&Value::Arr(vec![])));
-        assert_eq!(j.get("key_present").and_then(Value::as_bool), Some(true));
-        let j = e[2].to_json(None, None);
-        assert_eq!(j.get("type").and_then(Value::as_str), Some("swap"));
-        assert_eq!(j.get("options"), Some(&Value::from(vec!["swap"])));
-        assert!(j.get("resolves_to").unwrap().is_null());
+    }
+
+    /// What a value may be; one that isn't is left as the line it was, and
+    /// what an earlier line set stands.
+    #[test]
+    fn dmcrypt_values() {
+        // autorewritten
+        for (value, read) in [
+            ("a", "a"),
+            ("  a  ", "a"),
+            ("a # it's \"$x", "a"),
+            ("a\u{a0}#b", "a"),
+            ("a#b", "a#b"),
+            (" #x", "#x"),
+            // Only as the first character is a quote one here.
+            ("a\"b", "a\"b"),
+            ("a'", "a'"),
+            ("'a b'", "a b"),
+            ("'a'#c", "a"),
+            ("\"a b\" \t# c", "a b"),
+            ("\"a'b\"", "a'b"),
+            ("'a\"b'", "a\"b"),
+            // Nothing is shell's in single quotes.
+            (r"'$a`b\'", r"$a`b\"),
+        ] {
+            let (entries, other) = parse_dmcrypt(&format!("target=t\nkey=old\nkey={value}\n"));
+            assert_eq!(entries[0].key.as_deref(), Some(read), "{value}");
+            assert_eq!(other, [""; 0], "{value}");
+        }
+        for value in [
+            "a b",
+            " # x",
+            "'a'b",
+            "'a' b",
+            "\"a\"\"b\"",
+            "'a",
+            "\"a",
+            "'",
+            "$a",
+            "a`b`",
+            r"a\b",
+            "\"$a\"",
+            r#""a\"b""#,
+        ] {
+            let line = format!("key={value}");
+            let (entries, other) = parse_dmcrypt(&format!("target=t\nkey=old\n \t{line}\r\n"));
+            assert_eq!(entries[0].key.as_deref(), Some("old"), "{value}");
+            assert_eq!(other, [line.trim()], "{value}");
+        }
     }
 
     #[test]
-    fn swaps() {
-        let s = parse_swaps(
-            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n/dev/zram0                              partition\t16777212\t0\t\t100\n/dev/nvme0n1p1                          partition\t4194300\t\t0\t\t10\n/swap\\040file file 1024 0 -2\nbad\n",
+    fn dmcrypt_lines() {
+        // autorewritten
+        // Every setting has its own field; the last line of one counts, and
+        // an empty value takes the setting back.
+        let (entries, other) = parse_dmcrypt(
+            "target=t\nsource=1\nkey=2\nheader=3\nloop_file=4\nremdev=5\noptions=6\n\
+             swap=\nsource=a\nsource=b\nkey=a\nkey=\nheader=a\nheader=''\n",
         );
-        assert_eq!(s.len(), 3);
-        assert_eq!(s[0].file, "/dev/zram0");
-        assert_eq!(s[0].priority, 100);
-        assert_eq!(s[1].size_kib, 4_194_300);
-        assert_eq!(s[2].file, "/swap file");
-        assert_eq!(s[2].priority, -2);
-        assert!(parse_swaps("").is_empty());
+        let some = |v: &str| Some(v.to_string());
+        assert_eq!(
+            entries,
+            [
+                DmcryptEntry {
+                    name: "t".into(),
+                    swap: false,
+                    source: some("1"),
+                    key: some("2"),
+                    header: some("3"),
+                    loop_file: some("4"),
+                    remdev: some("5"),
+                    options: some("6"),
+                },
+                DmcryptEntry {
+                    swap: true,
+                    source: some("b"),
+                    ..DmcryptEntry::default()
+                },
+            ]
+        );
+        assert_eq!(other, [""; 0]);
+        // Settings that change nothing about the volumes.
+        let quiet = "dmcrypt_key_timeout=1\ndmcrypt_max_timeout=1\ndmcrypt_retries=5\n\
+                     gpg_options='-q'\npre_mount=x\npost_mount=x\nwait=5\nrc_need=\"a b\"\n\u{a0}\n #x\n";
+        assert_eq!(parse_dmcrypt(quiet), (vec![], vec![]));
+        // Lines that are none, the whole of each, in their order: a value that
+        // is shell even where the name says nothing, a name that is no name or
+        // not dmcrypt's, a setting (an empty one too) with no entry to be of.
+        let lines = [
+            "wait=$a",
+            "rc_need=a b",
+            "rc_a b=1",
+            "source=/dev/sda1",
+            "key=",
+            "source",
+            "key =x",
+            "export key=1",
+            "=x",
+            "Target=x",
+            "target=$x",
+            "foo=1",
+        ];
+        assert_eq!(
+            parse_dmcrypt(&lines.join("\n")),
+            (vec![], lines.map(str::to_string).to_vec())
+        );
+    }
+
+    /// The path and mode of `key=`, whether dmcrypt knows the mode, and
+    /// `key_file` as crypttab would have it: with no removable device, and
+    /// with one.  `:reg` is the plain path; `remdev` is a mode dmcrypt refuses:
+    /// that is where the path is, and remdev= says so.
+    #[test]
+    fn dmcrypt_keys() {
+        // autorewritten
+        for (key, path, mode, known, plain, on_device) in [
+            ("/k", "/k", "reg", true, "/k", "/k:LABEL=K"),
+            ("/k:", "/k", "reg", true, "/k", "/k:LABEL=K"),
+            ("/k:reg", "/k", "reg", true, "/k", "/k:LABEL=K"),
+            ("/k:gpg", "/k", "gpg", true, "/k:gpg", "/k:LABEL=K"),
+            ("/k:remdev", "/k", "remdev", false, "/k:remdev", "/k:remdev"),
+            ("/k:GPG", "/k", "GPG", false, "/k:GPG", "/k:GPG"),
+            ("/a:b:gpg", "/a:b", "gpg", true, "/a:b:gpg", "/a:b:LABEL=K"),
+            (":", "", "reg", true, "", ":LABEL=K"),
+        ] {
+            let mut e = DmcryptEntry {
+                key: Some(key.into()),
+                ..DmcryptEntry::default()
+            };
+            assert_eq!(e.key_path_mode(), Some((path, mode)), "{key}");
+            assert_eq!(e.key_mode_known(), known, "{key}");
+            let key_file = |e: &DmcryptEntry| {
+                let j = e.to_json(None, None);
+                j.get("key_file")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            assert_eq!(key_file(&e).as_deref(), Some(plain), "{key}");
+            e.remdev = Some("LABEL=K".into());
+            assert_eq!(key_file(&e).as_deref(), Some(on_device), "{key}");
+        }
+        let none = DmcryptEntry {
+            remdev: Some("LABEL=K".into()),
+            ..DmcryptEntry::default()
+        };
+        assert_eq!(none.key_path_mode(), None);
+        assert!(none.key_mode_known());
+        let j = none.to_json(None, None);
+        assert!(j.get("key_file").unwrap().is_null());
+    }
+
+    #[test]
+    fn dmcrypt_json() {
+        // autorewritten
+        let (entries, _) = parse_dmcrypt(
+            "target=t\nsource=UUID=1\nkey=/k:gpg\nheader=/h\nloop_file=/l\nremdev=/dev/r\noptions=-r\nswap=s\n",
+        );
+        assert_eq!(
+            entries[0].to_json(Some("vda2"), Some(true)).compact(),
+            concat!(
+                r#"{"name":"t","type":"target","device":"UUID=1","key_file":"/k:/dev/r","#,
+                r#""key_path":"/k","key_mode":"gpg","key_present":true,"header":"/h","#,
+                r#""loop_file":"/l","remdev":"/dev/r","cryptsetup_options":"-r","#,
+                r#""options":[],"resolves_to":"vda2"}"#
+            )
+        );
+        assert_eq!(
+            entries[1].to_json(None, None).compact(),
+            concat!(
+                r#"{"name":"s","type":"swap","device":null,"key_file":null,"#,
+                r#""key_path":null,"key_mode":null,"key_present":null,"header":null,"#,
+                r#""loop_file":null,"remdev":null,"cryptsetup_options":null,"#,
+                r#""options":["swap"],"resolves_to":null}"#
+            )
+        );
+    }
+
+    // Swaps and mdadm.conf.
+
+    #[test]
+    fn swaps() {
+        // autorewritten
+        let swaps = parse_swaps(
+            "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/zram0                              partition\t16777212\t0\t\t100
+/dev/nvme0n1p1                          partition\t4194300\t\t12\t\t10
+/swap\\040file file\\040 1024 0 -2
+/odd file 18446744073709551616 -1 x more
+bad
+/four file 1 2
+",
+        );
+        let got: Vec<(&str, &str, u64, u64, i64)> = swaps
+            .iter()
+            .map(|s| (&*s.file, &*s.kind, s.size_kib, s.used_kib, s.priority))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("/dev/zram0", "partition", 16_777_212, 0, 100),
+                ("/dev/nvme0n1p1", "partition", 4_194_300, 12, 10),
+                ("/swap file", r"file\040", 1024, 0, -2),
+                // What isn't a number, or is too large, is 0.
+                ("/odd", "file", 0, 0, 0),
+            ]
+        );
+        assert_eq!(parse_swaps(""), []);
+        // The first line is the heading, whatever it is.
+        assert_eq!(parse_swaps("/a file 1 2 3\n"), []);
+        assert_eq!(parse_swaps("\n/a\u{a0}file\u{a0}1 2 3\n").len(), 1);
     }
 
     #[test]
     fn mdadm_conf() {
-        let v = parse_mdadm_conf(
+        // autorewritten
+        let conf = parse_mdadm_conf(
             "# mdadm.conf
 HOMEHOST <system>
 MAILADDR root
@@ -1375,37 +2143,56 @@ ARRAY /dev/md1 level=raid1 num-devices=2 UUID=00000000:11111111:22222222:3333333
 ",
         );
         assert_eq!(
-            v.at(&["arrays", "0", "device"]).and_then(Value::as_str),
-            Some("/dev/md/0")
+            conf.compact(),
+            concat!(
+                r#"{"arrays":[{"device":"/dev/md/0","metadata":"1.2","#,
+                r#""uuid":"a1b2c3d4:e5f6a7b8:c9d0e1f2:a3b4c5d6","name":"cinqcent:0"},"#,
+                r#"{"device":"/dev/md1","level":"raid1","num-devices":"2","#,
+                r#""uuid":"00000000:11111111:22222222:33333333"}],"#,
+                r#""settings":{"homehost":"<system>","mailaddr":"root"}}"#
+            )
         );
-        assert_eq!(
-            v.at(&["arrays", "0", "metadata"]).and_then(Value::as_str),
-            Some("1.2")
-        );
-        assert_eq!(
-            v.at(&["arrays", "0", "name"]).and_then(Value::as_str),
-            Some("cinqcent:0")
-        );
-        assert_eq!(
-            v.at(&["arrays", "1", "level"]).and_then(Value::as_str),
-            Some("raid1")
-        );
-        assert_eq!(
-            v.at(&["arrays", "1", "uuid"]).and_then(Value::as_str),
-            Some("00000000:11111111:22222222:33333333")
-        );
-        assert_eq!(
-            v.at(&["settings", "homehost"]).and_then(Value::as_str),
-            Some("<system>")
-        );
-        assert_eq!(
-            v.at(&["settings", "mailaddr"]).and_then(Value::as_str),
-            Some("root")
-        );
-        let e = parse_mdadm_conf("   orphan continuation\n");
-        assert_eq!(
-            e.at(&["settings", "orphan"]).and_then(Value::as_str),
-            Some("continuation")
-        );
+    }
+
+    #[test]
+    fn mdadm_conf_lines() {
+        // autorewritten
+        for (conf, arrays, settings) in [
+            ("", "[]", "{}"),
+            // Nothing before it to go on with: a line of its own.
+            ("   orphan line\n", "[]", r#"{"orphan":"line"}"#),
+            // A comment and a blank line between don't matter; a tab or a
+            // space continues, no other white space does.
+            (
+                "A 1\n\n# x\n \t\n\u{a0}\n\t2 # y\n  3\n\u{a0}B  4 5\n\u{c}C",
+                "[]",
+                r#"{"a":"1 2 3","b":"4 5","c":""}"#,
+            ),
+            // A comment begins in a word too.
+            ("array a=1#b c=2", r#"[{"a":"1"}]"#, "{}"),
+            // ARRAY in any case, but the whole word.
+            (
+                "aRRay Name=X\nARRAYS x",
+                r#"[{"name":"X"}]"#,
+                r#"{"arrays":"x"}"#,
+            ),
+            // A repeated name stays where it was, with its last value.
+            (
+                "ARRAY /a UUID=1 b=2 uuid=3 /c =z d==e",
+                r#"[{"device":"/c","uuid":"3","b":"2","":"z","d":"=e"}]"#,
+                "{}",
+            ),
+            (
+                "DEVICE a\nHOMEHOST h\ndevice b  c\n",
+                "[]",
+                r#"{"device":"b c","homehost":"h"}"#,
+            ),
+        ] {
+            assert_eq!(
+                parse_mdadm_conf(conf).compact(),
+                format!(r#"{{"arrays":{arrays},"settings":{settings}}}"#),
+                "{conf}"
+            );
+        }
     }
 }

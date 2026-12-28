@@ -193,12 +193,13 @@ pub fn disks(sys: &Sys, also: Option<&str>) -> Vec<Disk> {
 /// and all of the system's when that is another namespace.
 fn mounts_that_count(sys: &Sys) -> Vec<Mount> {
     // autorewritten
+    let ours = sys.readlink("/proc/self/ns/mnt");
+    let the_systems = sys.readlink("/proc/1/ns/mnt");
     let table = |path| parse_mountinfo(&sys.read(path).unwrap_or_default());
     let mut mounts = table("/proc/self/mountinfo");
     mounts.retain(|m| !own_mount(&m.target));
-    let ours = sys.readlink("/proc/self/ns/mnt");
     // Not known to be the same: the system's table is read too.
-    if ours.is_none() || ours != sys.readlink("/proc/1/ns/mnt") {
+    if ours.is_none() || ours != the_systems {
         mounts.extend(table("/proc/1/mountinfo"));
     }
     mounts
@@ -221,16 +222,17 @@ fn disk(sys: &Sys, name: String, mounts: &[Mount], swaps: &[String]) -> Option<D
     let base = format!("/sys/block/{name}");
     let devno = sys.read_trim(&format!("{base}/dev"))?;
     let parts = partitions(sys, &base);
-    let mut nodes = vec![Node {
-        dev: format!("/dev/{name}"),
-        devno: &devno,
-        sysfs: base.clone(),
-    }];
-    nodes.extend(parts.iter().map(|p| Node {
-        dev: format!("/dev/{}", p.name),
-        devno: &p.devno,
-        sysfs: format!("{base}/{}", p.name),
-    }));
+    let node = |its_name: &str, devno| Node {
+        dev: format!("/dev/{its_name}"),
+        devno,
+        sysfs: if its_name == name {
+            base.clone()
+        } else {
+            format!("{base}/{its_name}")
+        },
+    };
+    let mut nodes = vec![node(&name, &devno)];
+    nodes.extend(parts.iter().map(|p| node(&p.name, &p.devno)));
     let in_use = uses(sys, &nodes, mounts, swaps);
     let udev_trimmed = |key| {
         udev(sys, &devno, key)
@@ -313,6 +315,8 @@ fn uses(sys: &Sys, nodes: &[Node<'_>], mounts: &[Mount], swaps: &[String]) -> Ve
             why.push(format!("{dev} is part of a ZFS pool"));
         }
     }
+    // Two holders' names that aren't UTF-8 can read the same.
+    why.dedup();
     why
 }
 
@@ -658,12 +662,12 @@ fn stick_json_of(vol: &Volume<'_>, m: &Marker) -> Result<Option<String>, BadConf
         ),
         stick_json_only,
     };
+    // Written again alone only as a file in a `backotter/` that is there.
+    let folder = matches!(vol.find(DIR), Ok(Some(d)) if d.dir);
     let file = vol
         .find(STICK_JSON)
         .map_err(|e| damaged(false, format!("can't be read ({e})")))?;
     let Some(file) = file else {
-        // Written again alone only into a `backotter/` that is there.
-        let folder = matches!(vol.find(DIR), Ok(Some(d)) if d.dir);
         return Err(damaged(folder, format!("has no {STICK_JSON}")));
     };
     if file.dir {
@@ -673,8 +677,7 @@ fn stick_json_of(vol: &Volume<'_>, m: &Marker) -> Result<Option<String>, BadConf
         ));
     }
 
-    // A file, so its folder is there: from here on it alone is bad.
-    let bad = |what: String| damaged(true, format!("has a {STICK_JSON} {what}"));
+    let bad = |what: String| damaged(folder, format!("has a {STICK_JSON} {what}"));
     let bytes = vol
         .read_file(&file, SMALL_MAX)
         .map_err(|e| bad(format!("that can't be read ({e})")))?;
@@ -734,7 +737,8 @@ fn names(s: &Stick, want: &str) -> bool {
     let want = want.trim();
     let is_id = |id: &str| id.eq_ignore_ascii_case(want);
     s.stick_id.as_deref().is_some_and(is_id)
-        || want.strip_prefix("/dev/").unwrap_or(want) == s.disk.name
+        || want == s.disk.name
+        || want.strip_prefix("/dev/") == Some(s.disk.name.as_str())
         || s.disk.serial.as_deref() == Some(want)
 }
 
@@ -773,9 +777,11 @@ mod tests {
     use super::*;
     use crate::stick::StickJsonStep;
     use crate::stick::fixture::{self, BadFat, Busy, Fixture, StickKind};
+    use bko_holt::bytes::MemSource;
     use bko_holt::fatfs::Kind;
     use bko_holt::fatfs::testimg::{Geometry, Node, dir, fat, file};
     use bko_holt::testutil::Tree;
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
 
     /// The fixture's first stick as said, plugged in as sdc.
@@ -1057,6 +1063,21 @@ mod tests {
                 "/dev/sdb2 is part of a ZFS pool",
             ]
         );
+    }
+
+    #[test]
+    fn a_partition_with_its_disks_name() {
+        // autorewritten
+        let (tree, sys) = sdb();
+        partition_of(&tree, "sdb", "sdb", (3, "8:19"));
+        // The same reason twice running is said once.
+        tree.file("/proc/swaps", "Filename Type\n/dev/sdb partition\n");
+        assert_eq!(the_disk(&sys).in_use, ["/dev/sdb is swap in use"]);
+        // The folder looked in for its holders is the disk's.
+        tree.dir("/sys/block/sdb/holders/dm-9")
+            .dir("/sys/block/sdb/sdb/holders/md0");
+        let (held, swap) = ("/dev/sdb is held by dm-9", "/dev/sdb is swap in use");
+        assert_eq!(the_disk(&sys).in_use, [held, swap, held, swap]);
     }
 
     #[test]
@@ -1721,6 +1742,42 @@ mod tests {
         }
     }
 
+    /// A device that can fail to give its next read, and only that one.
+    struct Flaky {
+        image: MemSource,
+        fails_next: Cell<bool>,
+    }
+
+    impl ByteSource for Flaky {
+        fn size(&self) -> u64 {
+            self.image.size()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            if self.fails_next.take() {
+                return Vec::new();
+            }
+            self.image.read_at(offset, len)
+        }
+    }
+
+    #[test]
+    fn the_folder_is_looked_for_before_stick_json() {
+        // autorewritten
+        let device = Flaky {
+            image: MemSource(holding(b"{}")),
+            fails_next: Cell::new(false),
+        };
+        let vol = Volume::open(&device).unwrap();
+        let marker = bko_holt::stick::parse_marker(&fixture::marker()).unwrap();
+        let look = || stick_json_of(&vol, &marker).unwrap_err();
+        assert!(look().stick_json_only);
+        // Not known to be there, though its stick.json is read a moment later.
+        device.fails_next.set(true);
+        let e = look();
+        assert!(!e.stick_json_only);
+        assert!(e.text.contains("isn't a backotter-stick document"), "{e:?}");
+    }
+
     #[test]
     fn stick_json_up_to_its_limit() {
         // autorewritten
@@ -1832,6 +1889,10 @@ mod tests {
             assert!(!names(&s, want), "{want:?}");
         }
         assert!(!names(&stick("sdd", None, None), ""));
+        // Even a name that itself begins with /dev/.
+        let odd = stick("/dev/sdd", None, None);
+        assert!(names(&odd, "/dev/sdd") && names(&odd, "/dev//dev/sdd"));
+        assert!(!names(&odd, "sdd"));
     }
 
     #[test]

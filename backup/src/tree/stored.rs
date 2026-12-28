@@ -293,24 +293,24 @@ impl<'a> Cut<'a> {
 /// where the dump has it (not on a disk that isn't recorded), and what every
 /// run only says, as setup has no question for it.
 fn not_in_backup(layout: &Value, devs: &[Dev], out: &Out<'_>, setup: &Setup<'_>) -> Vec<String> {
+    // autorewritten
     let mut list = Vec::new();
     for l in setup.left_out {
-        let named = |d: &&Dev| setup.naming(d).any(|x| x == l);
-        if matches!(l.id, LeftOutId::Pool { .. }) || !devs.iter().any(|d| named(&d)) {
+        let named = devs.iter().filter(|d| setup.naming(d).any(|x| x == l));
+        let named: Vec<&Dev> = named.collect();
+        if named.is_empty() || matches!(l.id, LeftOutId::Pool { .. }) {
             list.push(l.path.clone().unwrap_or_else(|| l.shown()));
-            continue;
+        } else {
+            // (Not what the system has since been given.)
+            let left = named.iter().filter(|d| out.devices.contains(&d.name));
+            list.extend(left.map(|d| coverage::shown(d)));
         }
-        // (Not what the system has since been given.)
-        let left = devs.iter().filter(|d| out.devices.contains(&d.name));
-        list.extend(left.filter(named).map(coverage::shown));
     }
     let unnamed = |d: &&Dev| coverage::unnamed(d, devs) && !out.gone(d);
     list.extend(devs.iter().filter(unnamed).map(coverage::shown));
-    let said = coverage::only_said(layout, devs).into_iter();
-    list.extend(
-        said.filter(|n| !out.dataset(n))
-            .map(|n| format!("ZFS dataset {n}")),
-    );
+    let mut datasets = coverage::only_said(layout, devs);
+    datasets.retain(|n| !out.dataset(n));
+    list.extend(datasets.iter().map(|n| format!("ZFS dataset {n}")));
     list
 }
 

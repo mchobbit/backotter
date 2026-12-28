@@ -1,7 +1,64 @@
-# AV Linux: should BackOtter support it? (study)
+# AV Linux 25 in BackOtter
 
-2026-12-28. A study only: no code was changed, no image was downloaded and
-nothing was run. The user hasn't decided whether to support AV Linux.
+**Status (2026-12-28):** the user chose full support, by docs/os-branches.md,
+on branch `os/avlinux`. The image was downloaded with the user's OK, and its
+checksum and signature are good. It was read, not run. **Its os-release is
+Debian 13's, word for word, so bko-holt accepts AV Linux today and needs no
+row.** The scripts and tests come next. The QEMU rehearsal and the HoltTest wait
+for the user's go-ahead, and so does any laptop.
+
+## The image, as read on 2026-12-28
+
+`cinqcent:/bkoscratch/rebuild-inputs/avlinux2531/AVL_MXe-25.3.1-E-XFCE4_x64.iso`
+(size and sha256: "The image" below). `sha256sum -c` says OK. The `.sig` is a
+good signature by `81280128CAC09F2BBADB4A775DBC090C710C87B3` (Glen MacArthur),
+made 2026-12-05. Its tree is unpacked in `cinqcent:/bkoscratch/avlinux-wt/iso`,
+with a listing of the squashfs in `ll.txt` and its packages in `pk.txt` beside
+it. A file is read with `unsquashfs -cat iso/antiX/linuxfs PATH`.
+
+| What | AV Linux 25.3.1 | MX 25.4 (mx.md) |
+|---|---|---|
+| `/version`, `/etc/mx-version` | `AVL_MXe-25.3.1-E-XFCE4_x64 Ease December 5, 2026` | MX's own |
+| os-release | Debian's: `ID=debian`, `VERSION_ID="13"`, 13.8 | the same |
+| lsb-release | `DISTRIB_ID=AVL_MXe`, `DISTRIB_RELEASE=25.3.1-` (with the hyphen), `PRETTY_NAME="AVL_MXe 25.3.1- Ease"` | `DISTRIB_ID=MX` |
+| Installer | mx-installer 26.11mx25. `/usr/bin/minstall`, `minstall-launcher` and `mx-dkms-newkey` are **the same files, by sha256** | the same |
+| Its settings | gazelle-installer-data-mx 26.11.01mx25: `Name = MX Linux`, `ShortName = MX`, `Version = 25`. So **`EFI/MX`, the firmware entry "MX Linux" and the label `rootMX25`, as on MX** | 26.12.01mx25 |
+| `live-to-installed` | the version before MX 25.4's: without the step for Ventoy's udev rules. The image has neither of those two rules | newer |
+| Init | **systemd only** (257.13-1~deb13u1). `/usr/sbin/init` links to `../lib/systemd/systemd`. No sysvinit init, no `init-systemd` or `init-sysvinit` link, so live-to-installed changes nothing there | both, sysvinit by default |
+| Kernel | `7.3.6-1-liquorix-amd64`, package version `7.3-8mx25ahs`. ext4, NVMe and AES are built in. **It isn't signed** (`sbverify`: no signature table), so Secure Boot must be off | 6.12, Debian's |
+| Built-in command line | `CONFIG_CMDLINE="audit=0 intel_pstate=disable amd_pstate=disable split_lock_detect=off "`, not overriding. The kernel puts it **before** GRUB's words in `/proc/cmdline` | none |
+| Initramfs | initramfs-tools 0.148.4, `MODULES=most`, zstd: 227,342,089 bytes in the image. /boot is 1 GiB | much smaller |
+| cryptsetup-initramfs, keyutils, plymouth | 2.7.5-2, 1.6.3-6, 24.004.60-5 (theme `Spinfinit_E`) | the same but the theme |
+| GRUB, shim | 2.12-9+deb13u4 (grub-pc, grub-efi-amd64-signed), shim-signed 16.1 | the same |
+| `/etc/default/grub` | `GRUB_CMDLINE_LINUX_DEFAULT="quiet threadirqs splash"`, `GRUB_DISABLE_RECOVERY="true"`, a theme in `/boot/grub/themes/AVL-MXe`, `GRUB_DISTRIBUTOR` from lsb-release's `PRETTY_NAME`. `/etc/default/grub.d` is there and empty. Memtest86+ is in the menu | `quiet splash` |
+| Live boot's words | `quiet threadirqs splasht nosplash` | `quiet splasht nosplash` |
+| Network | ConnMan 1.44-3. No NetworkManager | NetworkManager |
+| ufw | installed, **off** (`ENABLED=no`) | on |
+| SSH | openssh-client only | the same |
+| zram | `PERCENT=50` in the image. The unit `zramswap.service` is masked (`/dev/null`), so under systemd zram very probably stays off, whatever the installer writes. To be seen in the rehearsal | on, by the init script |
+| Units for a live session | `live-*.service` and `persist-autosave` are enabled. `live-setup` has a condition on `/live/linux` | not looked at |
+| Login | LightDM, `autologin-user=demo`. The live user is `demo`, uid 1000 | the same |
+| 12-hour clock | the skel's `xfce4-panel.xml` has no `%H`, so the installer's edit changes nothing | changes one line |
+| Files missing from the image | `/etc/default/rcS`, `/etc/papersize`, `/etc/defaultdomain` | not looked at |
+| Modules built by dkms | `broadcom-sta` (`wl.ko.zst`), with `mok.key` | more |
+| Size | 331,065 inodes, 10.6 GiB of files | 285,000 paths |
+
+**The layout for the tests is the installer's own encrypted default, with the
+slider untouched at 100 %:** an ESP of 256 MiB, a plain ext4 `/boot` of 1024
+MiB, and one LUKS2 volume with ext4 `/`, `/home` inside it. crypttab has one
+line, without a keyscript. MX has never been tested with that one (mx.md,
+"Not covered").
+
+Still not known: how AV Linux behaves with Secure Boot on (its kernel is
+unsigned, so it shouldn't start), and its place on DistroWatch.
+
+---
+
+# The study of 2026-12-28, as written before the image was read
+
+A study only: when it was written, no code had been changed, no image
+downloaded and nothing run. The table above answers most of what it calls "not
+confirmed". The user chose approach F, full support, over its recommendation.
 
 **Recommendation: rely on the Debian 13 row, as MX Linux and antiX do, and
 check that this is right. Don't add a row, a farm guest or a laptop run.**

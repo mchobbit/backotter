@@ -225,6 +225,17 @@ fn letters(buttons: &[Button], taken: &[char]) -> Vec<Opt> {
     opts
 }
 
+/// `letters` for every button but OK, which a row's number or the text
+/// typed stands for.
+fn letters_but_ok(buttons: &[Button], taken: &[char]) -> Vec<Opt> {
+    let others: Vec<Button> = buttons
+        .iter()
+        .filter(|b| b.act != Act::Ok)
+        .cloned()
+        .collect();
+    letters(&others, taken)
+}
+
 /// A button's label as a choice: "Use recovery key instead" reads "use
 /// recovery key instead"; "OK" stays as it is.
 fn lower_first(label: &Clean) -> Clean {
@@ -522,50 +533,6 @@ impl<L: Line> Plain<L> {
         }
     }
 
-    fn passphrase_inner(&mut self, d: &ui::Passphrase) -> io::Result<Answer<Vec<Secret>>> {
-        self.header(&d.chrome)?;
-        self.say(&d.text)?;
-        self.say(&d.after)?;
-        if let Some(n) = &d.notice {
-            self.say(n)?;
-        }
-        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
-        'again: loop {
-            let mut got = Vec::new();
-            for l in &d.labels {
-                self.line.quiet(true)?;
-                let prompt = format!("{} ", self.shown(l));
-                if let Err(e) = self.out(&prompt) {
-                    let _ = self.line.quiet(false);
-                    return Err(e);
-                }
-                let s = self.read_secret();
-                let back = self.line.quiet(false);
-                let s = s?;
-                back?;
-                self.out("\n")?;
-                match s {
-                    None => return Ok(Answer::Quit),
-                    Some((_, true)) => {
-                        self.out(&format!(
-                            "That's longer than {} bytes: type it again.\n",
-                            crate::secret::CAP
-                        ))?;
-                        continue 'again;
-                    }
-                    Some((s, false)) if s.is_empty() && got.is_empty() && has_others => {
-                        if let Some(a) = self.other_choices(&d.buttons)? {
-                            return Ok(a);
-                        }
-                        continue 'again;
-                    }
-                    Some((s, false)) => got.push(s),
-                }
-            }
-            return Ok(Answer::Ok(got));
-        }
-    }
-
     fn review_inner(&mut self, d: &ui::Review, typed: &mut Vec<String>) -> io::Result<Answer<()>> {
         self.header(&d.chrome)?;
         self.say(&d.plain)?;
@@ -726,128 +693,6 @@ impl<L: Line> Plain<L> {
         })
     }
 
-    /// A list and a field in one (`Choose`): the rows numbered, `t` to
-    /// type instead, the other buttons' letters.  An empty line takes the
-    /// row chosen; after `t`, an empty line asks again.
-    fn choose_inner(&mut self, d: &ui::Choose) -> io::Result<Answer<ui::Chosen>> {
-        const TYPE: usize = usize::MAX - 1;
-        self.header(&d.chrome)?;
-        self.say(&d.text)?;
-        let mut s = String::new();
-        for (i, r) in d.items.iter().enumerate() {
-            s.push_str(&format!("  {}) {}\n", i + 1, self.shown(r)));
-        }
-        self.out(&s)?;
-        self.say(&d.between)?;
-        self.say(&d.after)?;
-        let others: Vec<Button> = d
-            .buttons
-            .iter()
-            .filter(|b| b.act != Act::Ok)
-            .cloned()
-            .collect();
-        let mut opts = vec![Opt {
-            key: 't',
-            label: Clean::ours("type the address"),
-            act: Act::Other(TYPE),
-        }];
-        opts.extend(letters(&others, &['t']));
-        loop {
-            match self.choose_flow(
-                &[],
-                d.items.len(),
-                &opts,
-                d.chosen.filter(|&i| i < d.items.len()),
-            )? {
-                Pick::Num(i) => return Ok(Answer::Ok(ui::Chosen::Row(i))),
-                Pick::Choice(i) if opts[i].act == Act::Other(TYPE) => {
-                    self.out("> ")?;
-                    match self.read_line(None)? {
-                        Read::Eof => return Ok(Answer::Quit),
-                        Read::Line(t)
-                            if !t.trim().is_empty() && t.chars().count() <= ui::INPUT_MAX =>
-                        {
-                            return Ok(Answer::Ok(ui::Chosen::Typed(t)));
-                        }
-                        _ => {}
-                    }
-                }
-                Pick::Choice(i) => return Ok(Plain::<L>::act(opts[i].act)),
-                Pick::Quit => return Ok(Answer::Quit),
-            }
-        }
-    }
-
-    fn input_inner(&mut self, d: &ui::Input) -> io::Result<Answer<String>> {
-        self.header(&d.chrome)?;
-        self.say(&d.text)?;
-        self.say(&d.after)?;
-        if let Some(n) = &d.notice {
-            self.say(n)?;
-        }
-        let max = d.max.min(ui::INPUT_MAX);
-        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
-        loop {
-            self.out("> ")?;
-            match self.read_line(None)? {
-                Read::Eof => return Ok(Answer::Quit),
-                Read::Timeout => continue,
-                Read::TooLong => self.out(&format!(
-                    "That's longer than {max} characters: type it again.\n"
-                ))?,
-                Read::Line(s) if s.is_empty() && has_others => {
-                    if let Some(a) = self.other_choices(&d.buttons)? {
-                        return Ok(a);
-                    }
-                }
-                Read::Line(s) if s.chars().count() > max => self.out(&format!(
-                    "That's longer than {max} characters: type it again.\n"
-                ))?,
-                Read::Line(s) => return Ok(Answer::Ok(s)),
-            }
-        }
-    }
-
-    fn password_inner(&mut self, d: &ui::Password) -> io::Result<Answer<Secret>> {
-        self.header(&d.chrome)?;
-        self.say(&d.text)?;
-        self.say(&d.after)?;
-        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
-        loop {
-            // Quiet before the prompt, so nothing typed after it echoes.
-            self.line.quiet(true)?;
-            if let Err(e) = self.out("> ") {
-                let _ = self.line.quiet(false);
-                return Err(e);
-            }
-            let got = self.read_secret();
-            // Echo back on whatever happened, then the newline the
-            // unechoed Enter didn't print.
-            let back = self.line.quiet(false);
-            let got = got?;
-            back?;
-            self.out("\n")?;
-            match got {
-                None => return Ok(Answer::Quit),
-                Some((_, true)) => self.out(&format!(
-                    "That's longer than {} bytes: type it again.\n",
-                    crate::secret::CAP
-                ))?,
-                Some((s, false)) if s.is_empty() && has_others => {
-                    if let Some(a) = self.other_choices(&d.buttons)? {
-                        return Ok(a);
-                    }
-                }
-                Some((s, false)) => {
-                    if s.non_ascii() {
-                        self.out("That has a character that isn't plain ASCII: the keyboard must match the password's.\n")?;
-                    }
-                    return Ok(Answer::Ok(s));
-                }
-            }
-        }
-    }
-
     /// Text and buttons: Enter alone when OK is the only one.
     fn buttons_only(&mut self, buttons: &[Button]) -> io::Result<Answer<()>> {
         if buttons.len() <= 1 {
@@ -872,6 +717,294 @@ impl<L: Line> Plain<L> {
             Pick::Choice(i) => Plain::<L>::act(opts[i].act),
             Pick::Num(_) | Pick::Quit => Answer::Quit,
         })
+    }
+
+    fn out_too_long(&mut self, max: usize, unit: &str) -> io::Result<()> {
+        self.out(&format!(
+            "That's longer than {max} {unit}: type it again.\n"
+        ))
+    }
+
+    fn input_inner(&mut self, d: &ui::Input) -> io::Result<Answer<String>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        self.say(&d.after)?;
+        if let Some(n) = &d.notice {
+            self.say(n)?;
+        }
+        let max = d.max.min(ui::INPUT_MAX);
+        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
+        loop {
+            self.out("> ")?;
+            match self.read_line(None)? {
+                Read::Eof => return Ok(Answer::Quit),
+                Read::Timeout => {}
+                Read::Line(s) if s.is_empty() && has_others => {
+                    if let Some(a) = self.other_choices(&d.buttons)? {
+                        return Ok(a);
+                    }
+                }
+                Read::Line(s) if s.chars().count() <= max => return Ok(Answer::Ok(s)),
+                Read::Line(_) | Read::TooLong => self.out_too_long(max, "characters")?,
+            }
+        }
+    }
+
+    /// A list and a field in one (`Choose`): the rows numbered, `t` to
+    /// type instead, the other buttons' letters.  An empty line takes the
+    /// row chosen; after `t`, an empty line asks again.
+    fn choose_inner(&mut self, d: &ui::Choose) -> io::Result<Answer<ui::Chosen>> {
+        // autorewritten
+        const TYPE: Act = Act::Other(usize::MAX - 1);
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        self.out_rows(&d.items)?;
+        self.say(&d.between)?;
+        self.say(&d.after)?;
+        let mut opts = vec![Opt {
+            key: 't',
+            label: Clean::ours("type the address"),
+            act: TYPE,
+        }];
+        opts.extend(letters_but_ok(&d.buttons, &['t']));
+        let chosen = d.chosen.filter(|&i| i < d.items.len());
+        loop {
+            match self.choose_flow(&[], d.items.len(), &opts, chosen)? {
+                Pick::Num(i) => return Ok(Answer::Ok(ui::Chosen::Row(i))),
+                Pick::Choice(i) if opts[i].act == TYPE => {}
+                Pick::Choice(i) => return Ok(Self::act(opts[i].act)),
+                Pick::Quit => return Ok(Answer::Quit),
+            }
+            self.out("> ")?;
+            match self.read_line(None)? {
+                Read::Eof => return Ok(Answer::Quit),
+                Read::Line(s) if !s.trim().is_empty() && s.chars().count() <= ui::INPUT_MAX => {
+                    return Ok(Answer::Ok(ui::Chosen::Typed(s)));
+                }
+                // No address in it: back to the choices.
+                Read::Line(_) | Read::TooLong | Read::Timeout => {}
+            }
+        }
+    }
+
+    /// Rows, a numbered line each, never wrapped.
+    fn out_rows(&mut self, rows: &[Clean]) -> io::Result<()> {
+        let mut s = String::new();
+        for (i, r) in rows.iter().enumerate() {
+            s.push_str(&format!("  {}) {}\n", i + 1, self.shown(r)));
+        }
+        self.out(&s)
+    }
+
+    /// PROMPT, then `read_secret` with echo off.
+    fn ask_secret(&mut self, prompt: &str) -> io::Result<Option<(Secret, bool)>> {
+        // autorewritten
+        // Quiet before the prompt, so nothing typed after it echoes.
+        self.line.quiet(true)?;
+        let got = self.out(prompt).and_then(|()| self.read_secret());
+        // Echo back on whatever happened, then the newline the unechoed
+        // Enter didn't print.
+        let back = self.line.quiet(false);
+        let got = got?;
+        back?;
+        self.out("\n")?;
+        Ok(got)
+    }
+
+    fn password_inner(&mut self, d: &ui::Password) -> io::Result<Answer<Secret>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        self.say(&d.after)?;
+        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
+        loop {
+            match self.ask_secret("> ")? {
+                None => return Ok(Answer::Quit),
+                Some((_, true)) => self.out_too_long(crate::secret::CAP, "bytes")?,
+                Some((s, false)) if s.is_empty() && has_others => {
+                    if let Some(a) = self.other_choices(&d.buttons)? {
+                        return Ok(a);
+                    }
+                }
+                Some((s, false)) => {
+                    if s.non_ascii() {
+                        self.out("That has a character that isn't plain ASCII: the keyboard must match the password's.\n")?;
+                    }
+                    return Ok(Answer::Ok(s));
+                }
+            }
+        }
+    }
+
+    /// A secret per label.  One too long, or the other choices left with
+    /// `t`, starts again from the first label.
+    fn passphrase_inner(&mut self, d: &ui::Passphrase) -> io::Result<Answer<Vec<Secret>>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        self.say(&d.after)?;
+        if let Some(n) = &d.notice {
+            self.say(n)?;
+        }
+        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
+        'again: loop {
+            let mut got = Vec::new();
+            for label in &d.labels {
+                let prompt = self.shown(label) + " ";
+                match self.ask_secret(&prompt)? {
+                    None => return Ok(Answer::Quit),
+                    Some((_, true)) => {
+                        self.out_too_long(crate::secret::CAP, "bytes")?;
+                        continue 'again;
+                    }
+                    Some((s, false)) if s.is_empty() && got.is_empty() && has_others => {
+                        if let Some(a) = self.other_choices(&d.buttons)? {
+                            return Ok(a);
+                        }
+                        continue 'again;
+                    }
+                    Some((s, false)) => got.push(s),
+                }
+            }
+            return Ok(Answer::Ok(got));
+        }
+    }
+
+    /// The recovery key on one line, read back numbered, then tried or
+    /// typed again (rescue-screens.md, "Plain mode").  The words echo:
+    /// they are read off paper, and shown in clear on the screen too.
+    fn words_inner(&mut self, d: &ui::Words) -> io::Result<Answer<Secret>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(if d.plain.is_empty() {
+            &d.text
+        } else {
+            &d.plain
+        })?;
+        self.say(&d.after)?;
+        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
+        let mut opts = vec![
+            Opt {
+                key: 'y',
+                label: Clean::ours("these are right, try them"),
+                act: Act::Ok,
+            },
+            Opt {
+                key: 'n',
+                label: Clean::ours("type them again"),
+                act: Act::Other(usize::MAX),
+            },
+        ];
+        opts.extend(letters_but_ok(&d.buttons, &['y', 'n']));
+        loop {
+            self.out("> ")?;
+            let typed = match self.read_secret()? {
+                None => return Ok(Answer::Quit),
+                Some((_, true)) => {
+                    self.out_too_long(crate::secret::CAP, "bytes")?;
+                    continue;
+                }
+                Some((s, false)) => s,
+            };
+            if typed.is_empty() {
+                if has_others {
+                    if let Some(a) = self.other_choices(&d.buttons)? {
+                        return Ok(a);
+                    }
+                }
+                continue;
+            }
+            let words = match self.whole_words(typed) {
+                Ok(words) => words,
+                Err(why) => {
+                    self.out(&why)?;
+                    continue;
+                }
+            };
+            self.out_words(&words)?;
+            match self.choose(0, &opts)? {
+                Pick::Choice(0) => {
+                    let mut key = Secret::new();
+                    for (i, w) in words.iter().enumerate() {
+                        if i > 0 {
+                            key.push_byte(b' ');
+                        }
+                        for b in w.bytes() {
+                            key.push_byte(b);
+                        }
+                    }
+                    return Ok(Answer::Ok(key));
+                }
+                Pick::Choice(1) => {}
+                Pick::Choice(i) => return Ok(Self::act(opts[i].act)),
+                Pick::Num(_) | Pick::Quit => return Ok(Answer::Quit),
+            }
+        }
+    }
+
+    /// The key's words from what was typed, each completed; or a line
+    /// that says what is wrong: the first word that is none, else how
+    /// many there are.
+    fn whole_words(&self, typed: Secret) -> Result<Vec<&'static str>, String> {
+        // autorewritten
+        use crate::bip39::{self, COUNT, Typed};
+        // Split at white space and commas, lower case, as bko-holt reads
+        // them; numbers before a word are left out (and the nothing
+        // between two blanks).
+        let parts = typed
+            .expose()
+            .split(|b| b.is_ascii_whitespace() || *b == b',')
+            .filter(|w| !w.iter().all(u8::is_ascii_digit));
+        let mut words = Vec::new();
+        let mut wrong = None;
+        for (i, part) in parts.enumerate() {
+            let part = String::from_utf8_lossy(part).to_lowercase();
+            match bip39::typed(&part) {
+                Typed::Whole(w) | Typed::Completes(w) => words.push(w),
+                _ => {
+                    wrong.get_or_insert_with(|| self.wrong_word(i + 1, &part));
+                }
+            }
+            crate::secret::wipe(&mut part.into_bytes());
+        }
+        drop(typed);
+        match wrong {
+            Some(why) => Err(why),
+            None if words.len() == COUNT => Ok(words),
+            None => Err(format!(
+                "That's {} words; the key has {COUNT}.  Type them again.\n",
+                words.len()
+            )),
+        }
+    }
+
+    fn wrong_word(&self, n: usize, word: &str) -> String {
+        let shown = self.shown(&Clean::line(word, 16));
+        let starting = crate::bip39::starting(word);
+        if starting.is_empty() {
+            return format!("Word {n}, {shown}, isn't the start of any recovery word.\n");
+        }
+        let some = starting[..starting.len().min(3)].join(", ");
+        format!("Word {n}, {shown}, is the start of more than one word: {some}.\n")
+    }
+
+    /// The words read back, numbered, four to a line.
+    fn out_words(&mut self, words: &[&str]) -> io::Result<()> {
+        // autorewritten
+        let mut s = String::from("You typed:\n");
+        for (row, four) in words.chunks(4).enumerate() {
+            for (i, w) in four.iter().enumerate() {
+                s.push_str(&format!("{:>3} {w:<9}", row * 4 + i + 1));
+            }
+            s.truncate(s.trim_end().len());
+            s.push('\n');
+        }
+        // Shown in clear by design, but not left in memory after, even
+        // when it couldn't be written.
+        let written = self.out(&s);
+        crate::secret::wipe(&mut s.into_bytes());
+        written
     }
 
     fn progress_inner(
@@ -961,139 +1094,6 @@ impl<L: Line> Plain<L> {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    /// The recovery key on one line, read back numbered, then tried or
-    /// typed again (rescue-screens.md, "Plain mode").  The words echo:
-    /// they are read off paper, and shown in clear on the screen too.
-    fn words_inner(&mut self, d: &ui::Words) -> io::Result<Answer<Secret>> {
-        use crate::bip39::{self, COUNT, Typed};
-        self.header(&d.chrome)?;
-        self.say(if d.plain.is_empty() {
-            &d.text
-        } else {
-            &d.plain
-        })?;
-        self.say(&d.after)?;
-        let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
-        loop {
-            self.out("> ")?;
-            let got = match self.read_secret()? {
-                None => return Ok(Answer::Quit),
-                Some((_, true)) => {
-                    self.out(&format!(
-                        "That's longer than {} bytes: type it again.\n",
-                        crate::secret::CAP
-                    ))?;
-                    continue;
-                }
-                Some((s, false)) => s,
-            };
-            if got.is_empty() {
-                if has_others {
-                    if let Some(a) = self.other_choices(&d.buttons)? {
-                        return Ok(a);
-                    }
-                }
-                continue;
-            }
-            // Split at white space and commas, lower case, as bko-holt
-            // reads them; numbers before a word are left out.
-            let mut full: Vec<&'static str> = Vec::new();
-            let mut wrong: Option<String> = None;
-            let typed: Vec<String> = got
-                .expose()
-                .split(|b| b.is_ascii_whitespace() || *b == b',')
-                .filter(|w| !w.is_empty() && !w.iter().all(u8::is_ascii_digit))
-                .map(|w| String::from_utf8_lossy(w).to_lowercase())
-                .collect();
-            drop(got);
-            for (i, w) in typed.iter().enumerate() {
-                let shown = self.shown(&Clean::line(w, 16));
-                match bip39::typed(w) {
-                    Typed::Whole(x) | Typed::Completes(x) => full.push(x),
-                    Typed::Partial => {
-                        let some: Vec<&str> = bip39::starting(w).iter().take(3).copied().collect();
-                        wrong.get_or_insert(format!(
-                            "Word {}, {shown}, is the start of more than one word: {}.",
-                            i + 1,
-                            some.join(", ")
-                        ));
-                    }
-                    _ => {
-                        wrong.get_or_insert(format!(
-                            "Word {}, {shown}, isn't the start of any recovery word.",
-                            i + 1
-                        ));
-                    }
-                }
-            }
-            for t in typed {
-                let mut v = t.into_bytes();
-                crate::secret::wipe(&mut v);
-            }
-            if let Some(w) = wrong {
-                self.out(&format!("{w}\n"))?;
-                continue;
-            }
-            if full.len() != COUNT {
-                self.out(&format!(
-                    "That's {} words; the key has {COUNT}.  Type them again.\n",
-                    full.len()
-                ))?;
-                continue;
-            }
-            let mut s = String::from("You typed:\n");
-            for row in full.chunks(4).enumerate() {
-                let mut l = String::new();
-                for (j, w) in row.1.iter().enumerate() {
-                    l.push_str(&format!("{:>3} {:<9}", row.0 * 4 + j + 1, w));
-                }
-                s.push_str(l.trim_end());
-                s.push('\n');
-            }
-            // Shown in clear by design, but not left in memory after.
-            let shown = self.out(&s);
-            let mut b = s.into_bytes();
-            crate::secret::wipe(&mut b);
-            shown?;
-            let mut opts = vec![
-                Opt {
-                    key: 'y',
-                    label: Clean::ours("these are right, try them"),
-                    act: Act::Ok,
-                },
-                Opt {
-                    key: 'n',
-                    label: Clean::ours("type them again"),
-                    act: Act::Other(usize::MAX),
-                },
-            ];
-            let others: Vec<Button> = d
-                .buttons
-                .iter()
-                .filter(|b| b.act != Act::Ok)
-                .cloned()
-                .collect();
-            opts.extend(letters(&others, &['y', 'n']));
-            match self.choose(0, &opts)? {
-                Pick::Choice(0) => {
-                    let mut out = Secret::new();
-                    for (i, w) in full.iter().enumerate() {
-                        if i > 0 {
-                            out.push_byte(b' ');
-                        }
-                        for b in w.bytes() {
-                            out.push_byte(b);
-                        }
-                    }
-                    return Ok(Answer::Ok(out));
-                }
-                Pick::Choice(1) => continue,
-                Pick::Choice(i) => return Ok(Plain::<L>::act(opts[i].act)),
-                Pick::Num(_) | Pick::Quit => return Ok(Answer::Quit),
             }
         }
     }

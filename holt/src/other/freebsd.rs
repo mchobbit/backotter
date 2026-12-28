@@ -733,19 +733,40 @@ pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
 }
 
 /// Gives each ZFS volume of ZFS that a line of LINES, the mounts and fstab,
-/// has as a UFS, /dev/zvol/VOLUME, its `ufs`: the `newfs` that makes it again
-/// and its `tunefs` settings, as a partition's.
+/// has as a UFS, by /dev/zvol/VOLUME or by the UFS's label or ID
+/// (/dev/ufs/NAME, /dev/ufsid/ID), its `ufs`: the `newfs` that makes it again
+/// and its `tunefs` settings, as a partition's, those `names`, and the ID.
 fn add_zvol_ufs<'e>(sys: &Sys, zfs: &mut Value, lines: impl Iterator<Item = &'e mounts::FstabEntry>) {
-    let vols: Vec<&str> = lines.filter(|m| m.vfstype == "ufs").filter_map(|m| m.spec.strip_prefix("/dev/zvol/")).collect();
+    let mut geom = None;
+    let mut vols: Vec<(String, Option<&str>)> = Vec::new();
+    for m in lines.filter(|m| m.vfstype == "ufs") {
+        if let Some(n) = m.spec.strip_prefix("/dev/zvol/") {
+            vols.push((n.to_string(), None));
+        } else if m.spec.starts_with("/dev/ufs/") || m.spec.starts_with("/dev/ufsid/") {
+            let geom = geom.get_or_insert_with(|| sys.run("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
+            let on = under_label(geom, m.spec.trim_start_matches("/dev/"));
+            vols.extend(on.and_then(|n| Some((n.strip_prefix("zvol/")?.to_string(), Some(m.spec.as_str())))));
+        }
+    }
     let list = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut);
     for d in list.into_iter().flatten() {
-        let Some(name) = d.get_str("name").filter(|n| vols.contains(n)) else {
+        let Some(name) = d.get_str("name").filter(|n| vols.iter().any(|(v, _)| v == n)) else {
             continue;
         };
+        let mut names: Vec<&str> = vols.iter().filter(|(v, _)| v == name).filter_map(|(_, n)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        let id = names.iter().find_map(|n| n.strip_prefix("/dev/ufsid/"));
         let dev = format!("/dev/zvol/{name}");
         let newfs = sys.run("dumpfs", &["-m", &dev]).and_then(|t| newfs_of(&t, &dev));
         if let Some(newfs) = newfs {
-            let ufs = Obj::new().set("newfs", newfs).set("tunefs", tunefs_of(sys, &dev));
+            let mut ufs = Obj::new().set("newfs", newfs).set("tunefs", tunefs_of(sys, &dev));
+            if !names.is_empty() {
+                ufs = ufs.set("names", names.clone());
+            }
+            if let Some(id) = id {
+                ufs = ufs.set("content", Obj::new().set("uuid", id));
+            }
             d.put("ufs", ufs);
         }
     }
@@ -1513,6 +1534,26 @@ pub(super) mod tests {
                 None
             ]
         );
+    }
+
+    /// The coordinator's review of BSD night Z: a UFS on a ZFS volume that
+    /// fstab names by its label or its ID.
+    #[test]
+    fn a_ufs_on_a_volume_is_found_by_its_label_and_id() {
+        let t = crate::testutil::Tree::new("zvol-ufs");
+        let geom = "0 DISK vtbd0 100 512 hd 1 sc 1\n1 PART vtbd0p2 50 512 i 2\n2 LABEL ufs/other 50 512 i 0\n0 ZFS::ZVOL zvol/vm/a 100 512\n1 LABEL ufs/vola 100 512 i 0\n1 LABEL ufsid/68aa00112233aabb 100 512 i 0\n0 ZFS::ZVOL zvol/vm/b 100 512\n";
+        let r = crate::sys::FakeRunner::default()
+            .with("sysctl -n kern.geom.conftxt", geom)
+            .with("dumpfs -m /dev/zvol/vm/a", "# newfs command for x\nnewfs -L vola -O 2 -U /dev/zvol/vm/a \n");
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut zfs = crate::json::parse(r#"{"tools": {"datasets": [{"name": "vm/a"}, {"name": "vm/b"}]}}"#).unwrap();
+        let lines = crate::mounts::parse_fstab("/dev/ufs/vola /a ufs rw 2 2\n/dev/ufsid/68aa00112233aabb /a2 ufs ro 0 0\n/dev/ufs/other /o ufs rw 2 2\n");
+        add_zvol_ufs(&sys, &mut zfs, lines.iter());
+        let of = |i: usize| zfs.arr_at(&["tools", "datasets"])[i].get("ufs").cloned();
+        let a = of(0).unwrap();
+        assert_eq!(a.get("names").unwrap().compact(), r#"["/dev/ufs/vola","/dev/ufsid/68aa00112233aabb"]"#);
+        assert_eq!(a.at(&["content", "uuid"]).and_then(Value::as_str), Some("68aa00112233aabb"));
+        assert_eq!(of(1), None);
     }
 
     /// cnames-3 edges, against `g_label.c`'s `g_label_mangle_name`,

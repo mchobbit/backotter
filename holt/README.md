@@ -922,8 +922,11 @@ or by `bectl mount`.  Not in the backup, and so:
   blocks were shared with another's (`cp` on ZFS 2.2 and newer).
 - What another mount hid, mounted later at the same place or on a directory
   above it: it comes back empty.  `dump` warns of it, and `load` says it.
-- What a ZFS volume holds, other than a UFS that the source had mounted from
-  /dev/zvol: the volume comes back empty, and `load` says so.
+- What a ZFS volume holds, other than a UFS that the source had mounted, by
+  /dev/zvol/VOLUME or by its label (/dev/ufs/NAME): the volume comes back
+  empty, and `load` says so.  A UFS that wasn't mounted, but is in fstab, is
+  made again empty.  Not made again: a partition table on a volume, and what
+  is on its partitions.
 - `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
   the files of every snapshot again.  `load` leaves them out.
 

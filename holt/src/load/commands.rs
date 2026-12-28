@@ -11631,7 +11631,7 @@ impl Builder<'_> {
                     ""
                 };
                 self.notes.push(if ds.get("ufs").is_some_and(|u| !u.is_null()) {
-                    format!("ZFS volume {name}: its UFS is made again on it, and has the files the backup has of it, if it was mounted")
+                    self.zvol_ufs_said(&ds, &name)
                 } else {
                     format!("ZFS volume {name}: made empty; archivers back up files, not zvols{pve}")
                 });

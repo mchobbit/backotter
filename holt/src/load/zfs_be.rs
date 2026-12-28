@@ -815,10 +815,27 @@ impl Builder<'_> {
     /// The ZFS volume whose UFS SPEC, /dev/zvol/VOLUME, is, where the dump has
     /// what it takes to make it again (`ufs`).
     pub(crate) fn zvol_ufs(&self, spec: &str) -> Option<String> {
-        let name = spec.strip_prefix("/dev/zvol/")?;
         let all = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
-        let v = all.iter().find(|d| s(d, "name").as_deref() == Some(name))?;
-        v.get("ufs").filter(|u| !u.is_null()).map(|_| name.to_string())
+        let own = spec.strip_prefix("/dev/zvol/");
+        let is = |d: &&Value| {
+            let named = |u: &Value| u.arr_at(&["names"]).iter().any(|n| n.as_str() == Some(spec));
+            let ufs = d.get("ufs").filter(|u| !u.is_null());
+            ufs.is_some_and(|u| own.is_some_and(|n| d.get_str("name") == Some(n)) || named(u))
+        };
+        all.iter().find(is).and_then(|d| s(d, "name"))
+    }
+
+    /// What becomes of the ZFS volume NAME (DS), which has a UFS.
+    pub(crate) fn zvol_ufs_said(&self, ds: &Value, name: &str) -> String {
+        let is = |m: &Value| {
+            let (at, spec) = (s(m, "target").unwrap_or_default(), s(m, "source").unwrap_or_default());
+            self.zvol_ufs(&spec).as_deref() == s(ds, "name").as_deref() && !self.was_hidden(&spec, &at)
+        };
+        if self.layout.arr(&["storage", "mounts"]).iter().any(is) {
+            format!("ZFS volume {name}: its UFS is made again on it, and gets its files back")
+        } else {
+            format!("ZFS volume {name}: its UFS is made again on it, but comes back empty: it wasn't mounted when the dump was made, so the backup has none of its files (to have them, mount it, then dump and back up again)")
+        }
     }
 
     /// The UFSes on ZFS volumes the source had mounted, where it had them.

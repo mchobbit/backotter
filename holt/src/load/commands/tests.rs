@@ -25545,6 +25545,22 @@ fn a_ufs_on_a_zfs_volume_is_made_again() {
     assert!(m.contains("mount -t ufs /dev/zvol/zroot/vol /mnt/bko-target/vol"), "{m}");
     assert!(!b.notes.iter().any(|n| n.contains("isn't on the layout's disks")), "{:?}", b.notes);
     assert!(b.notes.iter().any(|n| n.starts_with("ZFS volume zroot/raw: made empty")), "{:?}", b.notes);
+    for n in ["ZFS volume zroot/vol: its UFS is made again on it, and gets its files back", "ZFS volume zroot/idle: its UFS is made again on it, but comes back empty: it wasn't mounted"] {
+        assert!(b.notes.iter().any(|x| x.starts_with(n)), "{n}: {:?}", b.notes);
+    }
+
+    // Named by its label, as `newfs -L` gives it.
+    let mut named = crate::json::parse(&v.compact().replace("/dev/zvol/zroot/vol", "/dev/ufs/volufs")).unwrap();
+    for d in at_mut(&mut named, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("name") == Some("zroot/vol") {
+            d.at_mut(&["ufs"]).unwrap().put("names", vec!["/dev/ufs/volufs"]);
+        }
+    }
+    let b = freebsd_plan(&named);
+    let m = words(&b, Stage::Mount);
+    assert!(m.contains("mount -t ufs /dev/zvol/zroot/vol /mnt/bko-target/vol"), "{m}");
+    assert!(!b.notes.iter().any(|n| n.contains("isn't on the layout's disks")), "{:?}", b.notes);
+    assert!(b.notes.iter().any(|n| n.starts_with("ZFS volume zroot/vol: its UFS is made again on it, and gets its files back")), "{:?}", b.notes);
 }
 
 /// BSD night Z: a dataset that a file system mounted after it hid (a UFS with

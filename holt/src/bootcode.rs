@@ -58,6 +58,7 @@ impl From<BootKind> for Value {
     }
 }
 
+/// What [`identify`] reads from a boot sector.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BootCode {
     pub kind: BootKind,
@@ -66,58 +67,68 @@ pub(crate) struct BootCode {
     /// GRUB 2: the BIOS drive number it boots from (0xff: whatever the BIOS
     /// passed in).
     pub grub_boot_drive: Option<u8>,
+    /// The first 16 bytes of the code in hex; empty if the sector is too short.
     pub first_bytes: String,
 }
 
 /// Identifies the code in the first 440 bytes of a boot sector.
 pub(crate) fn identify(sector: &[u8]) -> BootCode {
+    // autorewritten
+    // All 440 bytes or none: a sector cut short has no code.
     let code = sub(sector, 0, 440);
-    let first_bytes = hex(sub(code, 0, 16));
-    let none = |kind| BootCode {
+    let kind = kind_of(code);
+    let is_grub2 = kind == BootKind::Grub2;
+    BootCode {
         kind,
-        grub_core_lba: None,
-        grub_boot_drive: None,
-        first_bytes: first_bytes.clone(),
-    };
-    if code.is_empty() || is_zero(code) {
-        return none(BootKind::None);
+        grub_core_lba: is_grub2.then(|| le64(code, 0x5c)),
+        grub_boot_drive: is_grub2.then(|| u8_at(code, 0x64)),
+        first_bytes: hex(sub(code, 0, 16)),
     }
-    // LILO's first stage (first.S): cli, a short jump over its header, the
-    // header's size word, then "LILO" at offset 6 and its version (24.2 is
-    // 0x18 0x02).  Read from the two first stages Slackware 15.0's
-    // /sbin/lilo (24.2) carries; it has no strings to go by.
-    if sub(code, 6, 4) == b"LILO" {
-        return none(BootKind::Lilo);
-    }
-    if contains(code, b"GRUB ") && contains(code, b"Geom") {
+}
+
+/// Which loader `code` is, by the bytes and messages it carries.  The order
+/// matters: some loaders share a message, and the first match wins.
+fn kind_of(code: &[u8]) -> BootKind {
+    // autorewritten
+    let has = |message: &[u8]| contains(code, message);
+
+    if is_zero(code) {
+        BootKind::None
+    } else if sub(code, 6, 4) == b"LILO" {
+        // LILO's first stage (first.S): cli, a short jump over its header, the
+        // header's size word, then "LILO" at offset 6 and its version (24.2 is
+        // 0x18 0x02).  Read from the two first stages Slackware 15.0's
+        // /sbin/lilo (24.2) carries; it has no strings to go by.
+        BootKind::Lilo
+    } else if has(b"GRUB ") && has(b"Geom") {
         // GRUB Legacy's stage1 keeps its version (3.2) right after the BPB;
         // GRUB 2's boot.img jumps further, past its own data at 0x5a.
-        if u8_at(code, 0) == 0xeb
-            && u8_at(code, 1) == 0x48
-            && u8_at(code, 0x3e) == 3
-            && u8_at(code, 0x3f) == 2
-        {
-            return none(BootKind::GrubLegacy);
+        if code.starts_with(&[0xeb, 0x48]) && sub(code, 0x3e, 2) == [3, 2] {
+            BootKind::GrubLegacy
+        } else {
+            BootKind::Grub2
         }
-        return BootCode {
-            kind: BootKind::Grub2,
-            grub_core_lba: Some(le64(code, 0x5c)),
-            grub_boot_drive: Some(u8_at(code, 0x64)),
-            first_bytes,
-        };
+    } else if has(b"isolinux.bin missing or corrupt") {
+        BootKind::Isohybrid
+    } else if has(b"Missing operating system.") || has(b"Operating system load error") {
+        // With its dot, the first message is syslinux's; Windows has none.
+        BootKind::Syslinux
+    } else if has(b"Invalid partition table") && has(b"Missing operating system") {
+        BootKind::Windows
+    } else {
+        BootKind::Unknown
     }
-    if contains(code, b"isolinux.bin missing or corrupt") {
-        return none(BootKind::Isohybrid);
+}
+
+/// The name of the loader in a partition's first sector: GRUB ("grub-install
+/// --force" onto a partition, or a chainloaded setup) or syslinux.  None for
+/// everything else: there the first sector is filesystem data or a FAT/NTFS
+/// boot stub.
+pub(crate) fn partition_boot_code(src: &dyn ByteSource) -> Option<&'static str> {
+    match identify(&src.read_at(0, 512)).kind {
+        kind @ (BootKind::Grub2 | BootKind::GrubLegacy | BootKind::Syslinux) => Some(kind.as_str()),
+        _ => None,
     }
-    if contains(code, b"Missing operating system.")
-        || contains(code, b"Operating system load error")
-    {
-        return none(BootKind::Syslinux);
-    }
-    if contains(code, b"Invalid partition table") && contains(code, b"Missing operating system") {
-        return none(BootKind::Windows);
-    }
-    none(BootKind::Unknown)
 }
 
 /// Whether the sector at `lba` looks like GRUB 2's diskboot.img, the first
@@ -174,18 +185,6 @@ impl BootCode {
             }
         }
         o.build()
-    }
-}
-
-/// GRUB's boot sector in a partition's first sector ("grub-install --force"
-/// onto a partition, or a chainloaded setup).  None unless it's GRUB or
-/// syslinux: everything else's first sector is filesystem data or a FAT/NTFS
-/// boot stub.
-pub(crate) fn partition_boot_code(src: &dyn ByteSource) -> Option<&'static str> {
-    let s = src.read_at(0, 512);
-    match identify(&s).kind {
-        k @ (BootKind::Grub2 | BootKind::GrubLegacy | BootKind::Syslinux) => Some(k.as_str()),
-        _ => None,
     }
 }
 

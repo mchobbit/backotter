@@ -205,13 +205,18 @@ fn foreign(ty: &str) -> bool {
     !own.contains(&ty)
 }
 
+/// Whether the content C, of a dump of the family FAM, is another system's
+/// beside `FreeBSD`: load makes nothing on it.
+pub(crate) fn is_foreign(fam: Option<super::Family>, c: &Value) -> bool {
+    fam == Some(super::Family::FreeBsd) && c.get_str("type").is_some_and(foreign)
+}
+
 /// The type of what another system has on D, a disk or partition of V, a
 /// `FreeBSD` dump; None on any other's.
 pub(crate) fn foreign_on<'a>(v: &Value, d: &'a Value) -> Option<&'a str> {
-    if super::Family::of_layout(v) != Some(super::Family::FreeBsd) {
-        return None;
-    }
-    d.at(&["content", "type"])?.as_str().filter(|t| foreign(t))
+    let c = d.get("content")?;
+    let its = is_foreign(super::Family::of_layout(v), c);
+    c.get_str("type").filter(|_| its)
 }
 
 /// The mount of MOUNTS (a dump's) that is seen at FILE: the last one there.

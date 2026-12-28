@@ -1037,7 +1037,8 @@ mod tests {
         }
         // What format makes nothing of for its kind: NTFS and exFAT, swap on
         // a system other than Linux, and the FAT of an ESP kept as bytes
-        // (over which it makes any other filesystem the dump found there).
+        // (over which it makes any other filesystem the dump found there), and
+        // another system's beside FreeBSD.
         // Each is held to its size, a number of it no device has to nothing.
         let esp = r#", "esp_image": []"#;
         let freebsd = r#", "os": {"family": "freebsd"}"#;
@@ -1048,7 +1049,10 @@ mod tests {
             ("swap", "", freebsd, false),
             ("vfat", "", "", true),
             ("vfat", esp, "", false),
-            ("xfs", esp, freebsd, true),
+            ("ufs", esp, freebsd, true),
+            ("xfs", esp, "", true),
+            ("xfs", esp, freebsd, false),
+            ("ext4", "", freebsd, false),
         ] {
             for (size, n) in [(536_870_912, 0), (1_073_741_824, 1)] {
                 let c = format!(r#"{{"type": "{kind}", "size_bytes": {size}, "offset": 1152921504606846976}}"#);

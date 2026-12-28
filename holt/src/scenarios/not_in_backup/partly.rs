@@ -222,3 +222,71 @@ fn in_place_an_ntfs_with_only_a_bind_of_it_mounted_is_refused() {
         "{named:?}"
     );
 }
+
+/// The mount of a btrfs subvolume SV of `bios_btrfs`, its directory DIR, at AT.
+fn sv(id: u32, sv: &str, dir: &str, at: &str) -> String {
+    format!(
+        "{id} 26 0:25 /{sv}{dir} {at} rw - btrfs /dev/vda6 rw,space_cache=v2,subvolid={id},subvol=/{sv}"
+    )
+}
+
+/// `bios_btrfs` with these mounts more, and fstab's line for @media: its dump
+/// (with the subvolumes @rootfs, @old and @media), and what a restore in place
+/// is refused for.
+fn of_btrfs(mounts: &[String]) -> (Value, Vec<Problem>) {
+    let t = super::super::bios_btrfs();
+    for m in mounts {
+        mounted(&t, m);
+    }
+    let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap();
+    let root = fstab.lines().find(|l| l.contains(" / btrfs ")).unwrap();
+    let id = root.split(' ').next().unwrap();
+    t.file(
+        "/etc/fstab",
+        format!("{fstab}{id} /media btrfs noauto,subvol=@media 0 0\n"),
+    );
+    let all = "btrfs subvolume list -a -p -u -q /";
+    let list = subvolume_list(&["@rootfs", "@old", "@media"]);
+    let v = run(&t, true, super::super::bios_btrfs_runner().with(all, &list));
+    let disks = [("vda", "vdc")];
+    let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
+    (v, p)
+}
+
+/// The mount point is the subvolume's, not the root's, whose loss bko-rescue
+/// doesn't ask about.
+#[test]
+fn a_part_of_a_subvolume_has_its_own_line_of_fstab() {
+    let (_, p) = of_btrfs(&[sv(41, "@media", "/films", "/mnt/films")]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("mount"), Some("/media"));
+}
+
+/// One answer gives up both: a subvolume that was hidden and one of which only
+/// a directory was mounted.
+#[test]
+fn a_hidden_subvolume_and_a_part_of_another_are_both_named() {
+    let (v, p) = of_btrfs(&[
+        sv(40, "@old", "", "/mnt/old"),
+        "95 40 0:77 / /mnt/old rw - tmpfs tmpfs rw".into(),
+        sv(41, "@media", "/films", "/mnt/films"),
+    ]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let (why, way) = why_and_way(&p[0]);
+    assert_eq!(why, "hidden_part");
+    assert!(
+        way.unwrap()
+            .ends_with(" and mount its subvolume @media whole"),
+        "{way:?}"
+    );
+    for says in [
+        "its subvolume @old was hidden when the dump was made, mounted at /mnt/old, with ",
+        ", and its subvolume @media was mounted at /mnt/films (only its directory /@media/films), and the files beside that nowhere, so a backup of files has only part of what is on those: this may be the only copy of the rest",
+    ] {
+        assert!(p[0].text.contains(says), "{}", p[0].text);
+    }
+    assert_eq!(hidden_warnings(&v).len(), 1);
+    let said = part_warnings(&v);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(" whose subvolume @media is mounted at /mnt/films "));
+}

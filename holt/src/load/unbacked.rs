@@ -2849,14 +2849,21 @@ impl Builder<'_> {
     /// made (`covered::only_parts`; the dump warns of it: `part_warnings`).  Its
     /// note is load/unlisted.rs's.
     fn partly_mounted(&self, src: &str) -> Option<Unbacked> {
-        let parts = covered::only_parts(&self.dumped.v, src, self.is_hidden(src));
-        parts.first()?;
+        // (`only_copy_of` says it with what was hidden.)
+        let parts = self.only_parts(src);
+        if parts.is_empty() || self.is_hidden(src) {
+            return None;
+        }
+        // (Of a btrfs the subvolume's line, not the first of its device.)
+        let v = &self.dumped.v;
+        let mut fstab = v.arr_at(&["storage", "fstab"]).iter();
+        let line = fstab.find(|l| parts.iter().any(|e| covered::names(v, l, e)));
         // DECISION(partly-read-disk): a restore in place over a disk of which only a directory was
         // mounted at the backup is refused until --accept-empty. Alternative: only a note.
         // User, 2026-12-25.
         Some(Unbacked {
             dev: src.to_string(),
-            mount: fstab_line(self.layout, src).1,
+            mount: line.and_then(|l| s(l, "file")).unwrap_or_default(),
             lack: Lack::Part,
             why: format!(
                 "it was mounted {} when the dump was made, and the files beside that nowhere, so no backup of files has those",

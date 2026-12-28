@@ -840,9 +840,13 @@ pub(crate) fn directory(e: &Value) -> String {
 
 /// The mounts of the filesystem on DEV that show only directories of it (of a
 /// btrfs: of a subvolume), binds, where no mount of dump V shows what those are
-/// in: a backup of files has nothing beside them.  None of one that another
-/// mount hid (HIDDEN), of an ESP, nor beside an own tree.
-pub(crate) fn only_parts<'a>(v: &'a Value, dev: &str, hidden: bool) -> Vec<&'a Value> {
+/// in: a backup of files has nothing beside them.  None of what another mount
+/// hid (HIDDEN, `groups`'), of an ESP, nor beside an own tree.
+pub(crate) fn only_parts<'a>(
+    v: &'a Value,
+    dev: &str,
+    hidden: &[Vec<(&Value, &Cover)>],
+) -> Vec<&'a Value> {
     let its = v.arr_at(&["storage", "mounts"]).iter();
     let its = its.filter(|e| devices(v, e).contains(&dev));
     let (whole, mut parts): (Vec<&Value>, Vec<&Value>) = its.partition(|e| directory(e).is_empty());
@@ -852,9 +856,10 @@ pub(crate) fn only_parts<'a>(v: &'a Value, dev: &str, hidden: bool) -> Vec<&'a V
     let from: Vec<&str> = from.filter_map(|b| b.get_str("device")).collect();
     let read = |e: &Value| devices(v, e).iter().any(|d| from.contains(d));
     let first = parts.first().copied();
-    if hidden || tree_of(v).is_some() || first.is_none_or(|e| is_esp(v, e) || !read(e)) {
+    if tree_of(v).is_some() || first.is_none_or(|e| is_esp(v, e) || !read(e)) {
         parts.clear();
     }
+    parts.retain(|e| !hidden.iter().any(|g| identity(g[0].0) == identity(e)));
     parts
 }
 
@@ -877,10 +882,9 @@ pub(crate) fn part_warnings(v: &Value) -> Vec<String> {
     let entries = v.arr_at(&["storage", "mounts"]);
     let found = Hidden::of(v).found;
     let hidden = groups(entries, &found);
-    let hidden: Vec<&str> = hidden.iter().flat_map(|g| devices(v, g[0].0)).collect();
     let warning = |e: &Value| {
         let dev = e.get_str("device").filter(refused)?;
-        let mut parts = only_parts(v, dev, hidden.contains(&dev));
+        let mut parts = only_parts(v, dev, &hidden);
         parts.retain(|p| identity(p) == identity(e));
         std::ptr::eq(*parts.first()?, e).then(|| format!(
             "{} mounted {}, and the files beside that nowhere: no backup of files has those, and a restore won't bring them back; if there are any, mount it whole, then dump and back up again, or back them up another way",

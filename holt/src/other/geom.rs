@@ -150,6 +150,29 @@ pub(super) fn unplaced(
         .collect()
 }
 
+/// `dump`'s warning of each file system of MOUNTS (`mount -p`'s, in the order
+/// they were mounted) that a later one covers: no backup of files reads it.
+pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
+    let below = |file: &str, top: &str| {
+        file == top
+            || file
+                .strip_prefix(top)
+                .is_some_and(|r| r.starts_with('/') || top == "/")
+    };
+    for (i, m) in mounts.iter().enumerate() {
+        if !matches!(m.vfstype.as_str(), "ufs" | "zfs" | "msdosfs" | "ext2fs") {
+            continue;
+        }
+        // (unionfs shows what is below it.)
+        let over = mounts[i + 1..]
+            .iter()
+            .find(|o| o.vfstype != "unionfs" && below(&m.file, &o.file));
+        if let Some(o) = over {
+            sys.warn(format!("{} is mounted at {}, and {} was mounted over it at {} later: a backup doesn't have what is on {}. Unmount what covers it, then dump and back up again", m.spec, m.file, o.spec, o.file, m.spec));
+        }
+    }
+}
+
 /// Whether FILE is mounted at every start: an fstab line without noauto.
 fn at_start(fstab: &[Value], file: &str) -> bool {
     fstab.iter().any(|e| {
@@ -386,6 +409,31 @@ mod tests {
             "{w:?}"
         );
         assert!(w[1].starts_with("/old is mounted from /dev/vtbd3a, a partition of the BSD disklabel on vtbd3: bko-holt load doesn't make that again; "), "{w:?}");
+    }
+
+    /// Bsd-night U: what a later mount covers is in no backup.
+    #[test]
+    fn a_covered_mount_is_said() {
+        let t = crate::testutil::Tree::new("geom-covered");
+        let r = crate::sys::FakeRunner::default();
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let table = concat!(
+            "/dev/vtbd0p2\t/\tufs\trw\t1 1\n",
+            "devfs\t/dev\tdevfs\trw\t0 0\n",
+            "/dev/vtbd0p4\t/data\tufs\trw\t2 2\n",
+            "/dev/vtbd0p5\t/data/sub\tufs\trw\t2 2\n",
+            "/dev/vtbd0p6\t/data2\tufs\trw\t2 2\n",
+            "/home\t/data2\tunionfs\trw\t0 0\n",
+            "/dev/vtbd1p1\t/data\tufs\trw\t2 2\n",
+        );
+        warn_covered(&sys, &crate::mounts::parse_fstab(table));
+        let w = sys.warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("/dev/vtbd0p4 is mounted at /data, and /dev/vtbd1p1 was mounted over it at /data later: "), "{w:?}");
+        assert!(
+            w[1].starts_with("/dev/vtbd0p5 is mounted at /data/sub, and "),
+            "{w:?}"
+        );
     }
 
     /// Bsd-night U: newfs -L on a whole disk, or inside GELI: the label is

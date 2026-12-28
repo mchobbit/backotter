@@ -1174,6 +1174,7 @@ pub fn report_only(
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
     super::geom::warn_unplaced(sys, &unplaced, &fstab);
+    super::geom::warn_covered(sys, &mount_list);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)

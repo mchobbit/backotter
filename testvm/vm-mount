@@ -1960,7 +1960,6 @@ if [[ -n $ostree_dep ]] && osr=$(guest_file "$mp/$ostree_dep" /usr/lib/os-releas
     echo "vm-mount: RakuOS: the EFI partition ${esps[0]} at /boot/efi (not in fstab)"
 fi
 # t2-only-end
-
 # Solus (docs/design/solus.md): the ESP is /boot, but not in fstab
 # (clr-boot-manager mounts it when it needs it), so mount it there as the
 # running system would: the image's one ESP by GPT type.

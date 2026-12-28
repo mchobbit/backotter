@@ -6350,7 +6350,6 @@ EOF
     ;;
 esac
 # t2-only-end
-
 # t2-only: uc24-fde
 # uc24-fde's rows: how many lines its blocks above and judge.py's say, so that a check that
 # never ran can't pass.

@@ -2790,7 +2790,7 @@ choice.
 
 ### One load at a time (J8)
 
-Under `--json`, a writing run takes `RUN_DIR/load.lock` (`O_EXCL`, its pid
+A writing run takes `RUN_DIR/load.lock` (`O_EXCL`, its pid
 and start time inside, removed at `end`; a lock whose pid is gone, or
 alive with another start time, is taken over).  On Haiku, where no start
 time tells a reused pid and `RUN_DIR` outlives a restart, the lock also
@@ -2805,10 +2805,11 @@ A restarted bko-rescue knows a load is still running, and which events file
 to follow, from its own `/run/bko-rescue/run.json` (load's pid and that
 path), not from the lock: load takes the lock only once it has read the
 layout.  Plan and status don't take it.  A text-mode
-`--commit` run doesn't take it either, but refuses while a live lock is
-held (exit 1, "another bko-holt load is running: pid N"), since the Shell
-is one key away from a detached JSON load; no test rig makes a lock, so
-the rigs see nothing new.
+`--commit` run takes it as well since 2026-12-28 (J8 had it only refuse
+while a live one was held): two of them started from two terminals on one
+target wiped and wrote into each other, and both could end with "close
+done".  The second is refused (exit 1, "another bko-holt load is running:
+pid N") before anything is written.
 
 ### The copy marks (J10)
 
@@ -3702,7 +3703,7 @@ Unchanged, by construction:
   `--expect-plan`, or `BKO_HOLT_NO_COMMIT`.  None is used by OtterGrind1,
   HoltTest, BackShot or Test2.  The one text-mode change is J8's: a
   `--commit` run refuses while a live `load.lock` is held, which only a
-  `--json` run makes.
+  `--json` run makes (a text-mode one too since 2026-12-28).
 - The sink refactor of `exec::run` (`ui.md`: the stages write to a sink)
   keeps a text sink that builds the same `String` the code builds today,
   printed at the end as now; printing text as it goes is a separate,

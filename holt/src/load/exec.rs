@@ -1660,8 +1660,8 @@ fn run_core(
             layout.str_at(&["generated"]).map(str::to_string),
         ));
     });
-    // Text mode takes no lock, but a --commit refuses while a --json load
-    // holds one (J8): the shell is one key away from a detached load.
+    // Refused before the checks while another load holds the lock (J8): the
+    // shell is one key away from a detached load.
     if !opts.json && opts.commit {
         if let Some(holder) = lock_holder(sys) {
             return (
@@ -1671,9 +1671,10 @@ fn run_core(
             );
         }
     }
-    // Under --json a --commit run takes the lock before its checks, so
-    // they read disks no other load is writing.
-    let lock = (opts.json && opts.commit && commit_ok).then(|| Lock::take(sys));
+    // A --commit run takes the lock before its checks, so they read disks
+    // no other load is writing.  In text mode too: two of them on one
+    // target, started from two terminals, wiped and wrote into each other.
+    let lock = (opts.commit && commit_ok).then(|| Lock::take(sys));
     let p = plan::check(layout, opts, sys);
     let counts: Vec<(&str, usize)> = stages
         .iter()
@@ -7594,8 +7595,7 @@ mod tests {
         assert!(!t.p(&lock_path()).exists());
     }
 
-    /// The target disk fails or is pulled out in the middle of the copy:
-    /// FreeBSD unmounts its UFS, and the backup isn't to blame.
+    /// A text-mode run holds the lock while it writes, and only then.
     #[test]
     fn a_target_gone_in_the_middle_of_the_copy_is_named() {
     #[test]

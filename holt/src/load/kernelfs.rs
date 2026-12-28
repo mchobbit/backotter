@@ -468,43 +468,56 @@ struct Made<'a> {
     dev: &'a str,
     ty: &'a str,
     content: &'a Value,
-    /// Where load mounts it.
+    /// Where load mounts it: one or more.
     dirs: Vec<&'a str>,
+}
+
+impl<'a> Made<'a> {
+    /// Its mount point in the restored system, whose root is TARGET here.
+    fn mount_point(&self, target: &str) -> &'a str {
+        let in_target = self.dirs.iter().filter_map(|d| d.strip_prefix(target));
+        // Of a btrfs mounted more than once, the mount nearest the root.
+        match in_target.min_by_key(|d| d.len()) {
+            Some("") => "/",
+            Some(d) => d,
+            None => self.dirs.last().copied().unwrap_or_default(),
+        }
+    }
 }
 
 /// The filesystems in BUILT that format makes (each has its read-back) and
 /// that a mount command names: one load never mounts can't fail to.
 fn made(built: &Built) -> Vec<Made<'_>> {
+    // autorewritten
+    let mounts: Vec<&[String]> = built
+        .stages
+        .iter()
+        .flat_map(|(_, cmds)| cmds)
+        .filter_map(Cmd::mount_argv)
+        .collect();
     let mut out = Vec::new();
-    let mut prev: &[String] = &[];
+    let mut last_mkfs: &[String] = &[];
     for c in built.stage(Stage::Format) {
         let Some((dev, content)) = &c.check else {
-            if c.argv
-                .first()
-                .is_some_and(|p| p.starts_with("mkfs.") || p == "mke2fs" || p == "bcachefs")
-            {
-                prev = &c.argv;
+            if is_mkfs(&c.argv) {
+                last_mkfs = &c.argv;
             }
             continue;
         };
         // A btrfs of several devices can be mounted by any of them.
-        let mut devs = vec![dev.as_str()];
-        if prev.contains(dev) {
-            devs.extend(
-                prev.iter()
-                    .map(String::as_str)
-                    .filter(|a| a.starts_with("/dev/")),
-            );
+        let mut devs = vec![dev];
+        if last_mkfs.contains(dev) {
+            devs.extend(last_mkfs.iter().filter(|a| a.starts_with("/dev/")));
         }
-        let dirs: Vec<&str> = built
-            .stages
+        let dirs: Vec<&str> = mounts
             .iter()
-            .flat_map(|(_, cmds)| cmds)
-            .filter_map(Cmd::mount_argv)
-            .filter(|m| m.iter().any(|a| devs.contains(&a.as_str())))
+            .filter(|m| m.iter().any(|a| devs.contains(&a)))
             .filter_map(|m| m.last().map(String::as_str))
             .collect();
-        if let (Some(ty), false) = (content.get("type").and_then(Value::as_str), dirs.is_empty()) {
+        if dirs.is_empty() {
+            continue;
+        }
+        if let Some(ty) = content.get_str("type") {
             out.push(Made {
                 dev,
                 ty,
@@ -515,6 +528,15 @@ fn made(built: &Built) -> Vec<Made<'_>> {
     }
     out
 }
+
+fn is_mkfs(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|p| p.starts_with("mkfs.") || p == "mke2fs" || p == "bcachefs")
+}
+
+/// The trials made so far, by unshare's arguments: one for all the
+/// filesystems it's the same for.
+type Trials = std::collections::HashMap<Vec<String>, Verdict>;
 
 /// What is said of M on KERNEL.
 struct Finding<'a> {
@@ -530,112 +552,119 @@ impl Finding<'_> {
     }
 
     fn problem(&self, features: &[&Feature], needs: &str, why: &str) -> Problem {
+        // autorewritten
+        let text = format!(
+            "{}: this system's kernel ({}) {why}: start a rescue system with {needs}",
+            self.what(),
+            self.kernel
+        );
         let features: Vec<&str> = features.iter().map(|f| f.name).collect();
-        Problem::new(
-            ProblemCode::KernelCannotMount,
-            format!(
-                "{}: this system's kernel ({}) {why}: start a rescue system with {needs}",
-                self.what(),
-                self.kernel
-            ),
-        )
-        .with("dev", self.m.dev)
-        .with("type", self.m.ty)
-        .with("mount", self.dir)
-        .with("features", features)
-        .with("kernel", self.kernel)
-        .with("needs", needs)
+        Problem::new(ProblemCode::KernelCannotMount, text)
+            .with("dev", self.m.dev)
+            .with("type", self.m.ty)
+            .with("mount", self.dir)
+            .with("features", features)
+            .with("kernel", self.kernel)
+            .with("needs", needs)
     }
 
     /// Nothing is refused for it, but what wasn't checked is said: CODE in
     /// a word, WHY in some.
     fn unchecked(&self, features: &[&Feature], code: &str, why: &str) -> Note {
+        // autorewritten
         let ty = self.m.ty;
         let of = if features.is_empty() {
             ty.to_string()
         } else {
             format!("{ty} with {}", names(features))
         };
+        let text = format!(
+            "{}: whether this system's kernel ({}) can mount {of} wasn't checked: {why}; \
+             if it can't, the mount stage fails, after the format",
+            self.what(),
+            self.kernel
+        );
         let features: Vec<&str> = features.iter().map(|f| f.name).collect();
-        Note::new(
-            NoteCode::KernelMountUnchecked,
-            format!(
-                "{}: whether this system's kernel ({}) can mount {of} wasn't checked: {why}; if it can't, the mount stage fails, after the format",
-                self.what(),
-                self.kernel
-            ),
-        )
-        .with("dev", self.m.dev)
-        .with("type", ty)
-        .with("features", features)
-        .with("kernel", self.kernel)
-        .with("why", code)
+        Note::new(NoteCode::KernelMountUnchecked, text)
+            .with("dev", self.m.dev)
+            .with("type", ty)
+            .with("features", features)
+            .with("kernel", self.kernel)
+            .with("why", code)
     }
 
     /// Whether the kernel has M's driver at all; NOTES, where that can't be
     /// told.
     fn driver(&self, sys: &Sys, notes: &mut Notes) -> Option<Problem> {
+        // autorewritten
         let ty = self.m.ty;
         if !DRIVERS.contains(&ty) {
             return None;
         }
         match has_driver(sys, ty, self.kernel) {
+            Some(true) => None,
             Some(false) => {
-                return Some(self.problem(&[], &format!("a kernel that has {ty}"), &format!("has no {ty} (not in /proc/filesystems, no such module, and modprobe fs-{ty} brought none), so it couldn't mount what load would make")));
+                let why = format!(
+                    "has no {ty} (not in /proc/filesystems, no such module, and modprobe fs-{ty} \
+                     brought none), so it couldn't mount what load would make"
+                );
+                Some(self.problem(&[], &format!("a kernel that has {ty}"), &why))
             }
-            None if sys.exists("/proc/filesystems") => notes.push(self.unchecked(
-                &[],
-                "driver",
-                &format!(
-                    "{ty} isn't in /proc/filesystems, and the kernel's module list couldn't be read"
-                ),
-            )),
-            _ => {}
+            None => {
+                // Without the list itself there's nothing to go by, or to say.
+                if sys.exists("/proc/filesystems") {
+                    let why = format!(
+                        "{ty} isn't in /proc/filesystems, and the kernel's module list couldn't \
+                         be read"
+                    );
+                    notes.push(self.unchecked(&[], "driver", &why));
+                }
+                None
+            }
         }
-        None
     }
 
-    /// Whether the kernel mounts it with its features, TRIED the trials
-    /// made so far (one for all the filesystems it's the same for).
-    fn features(
-        &self,
-        sys: &Sys,
-        tried: &mut Vec<(Vec<String>, Verdict)>,
-        notes: &mut Notes,
-    ) -> Option<Problem> {
-        let (ty, c) = (self.m.ty, self.m.content);
-        let doubts = doubtful(ty, c, self.kernel);
-        let argv = probe(sys, ty, c, &doubts)?;
+    /// Whether the kernel mounts it with its features; NOTES, where that
+    /// can't be told.
+    fn features(&self, sys: &Sys, trials: &mut Trials, notes: &mut Notes) -> Option<Problem> {
+        // autorewritten
+        let doubts = doubtful(self.m.ty, self.m.content, self.kernel);
+        let argv = probe(sys, self.m.ty, self.m.content, &doubts)?;
         if !enough_memory(sys) {
-            notes.push(self.unchecked(
-                &doubts,
-                "memory",
-                &format!("under {FREE_MIB} MiB of memory is available for the trial"),
-            ));
+            let why = format!("under {FREE_MIB} MiB of memory is available for the trial");
+            notes.push(self.unchecked(&doubts, "memory", &why));
             return None;
         }
-        if !tried.iter().any(|(a, _)| *a == argv) {
+        let verdict = trials.entry(argv).or_insert_with_key(|argv| {
             let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let said = sys.run_any("unshare", &args);
-            tried.push((argv.clone(), verdict(said.as_deref())));
-        }
-        match &tried.iter().find(|(a, _)| *a == argv)?.1 {
+            verdict(sys.run_any("unshare", &args).as_deref())
+        });
+        match verdict {
             Verdict::Mounts => None,
+            Verdict::Cannot(n) => Some(self.cannot(doubts.get(..*n).unwrap_or(&doubts))),
             Verdict::Unknown(why) => {
                 notes.push(self.unchecked(&doubts, "trial", why));
                 None
             }
-            Verdict::Cannot(n) => {
-                let f = doubts.get(..*n).unwrap_or(&doubts);
-                let whose = if c.get("reformatted_from").is_some() {
-                    "--reformat makes it with"
-                } else {
-                    "the source's has"
-                };
-                let them = if f.len() == 1 { "it" } else { "them" };
-                Some(self.problem(f, &needs(f), &format!("can't mount {ty} with {}, which {whose} (tried on an image in memory: with {them} the mount fails, without {them} it doesn't)", names(f))))
-            }
         }
+    }
+
+    /// The trial's mount failed with FEATURES, and only with them.
+    fn cannot(&self, features: &[&Feature]) -> Problem {
+        // autorewritten
+        let whose = if self.m.content.get("reformatted_from").is_some() {
+            "--reformat makes it with"
+        } else {
+            "the source's has"
+        };
+        let them = if features.len() == 1 { "it" } else { "them" };
+        let why = format!(
+            "can't mount {} with {}, which {whose} (tried on an image in memory: \
+             with {them} the mount fails, without {them} it doesn't)",
+            self.m.ty,
+            names(features)
+        );
+        self.problem(features, &needs(features), &why)
     }
 }
 
@@ -653,6 +682,7 @@ pub fn problems(
     built: &Built,
     notes: &mut Notes,
 ) -> Vec<Problem> {
+    // autorewritten
     let mut out = Vec::new();
     if opts.sysroot.is_some()
         || !sys.privileged
@@ -665,32 +695,20 @@ pub fn problems(
     let Some(kernel) = sys.read_trim("/proc/sys/kernel/osrelease") else {
         return out;
     };
-    let mut tried = Vec::new();
+    let mut trials = Trials::new();
     for m in made(built) {
         if mounted(sys, m.ty, &m.dirs) {
             continue;
         }
-        // Of a btrfs mounted more than once, the mount nearest the root.
-        let in_tree = m.dirs.iter().filter(|d| d.starts_with(&opts.target));
-        let dir = in_tree
-            .min_by_key(|d| d.len())
-            .or(m.dirs.last())
-            .copied()
-            .unwrap_or_default();
-        let dir = match dir.strip_prefix(opts.target.as_str()) {
-            Some("") => "/",
-            Some(d) => d,
-            None => dir,
-        };
-        let f = Finding {
+        let finding = Finding {
             m: &m,
-            dir,
+            dir: m.mount_point(&opts.target),
             kernel: &kernel,
         };
-        let found = f
+        let problem = finding
             .driver(sys, notes)
-            .or_else(|| f.features(sys, &mut tried, notes));
-        out.extend(found);
+            .or_else(|| finding.features(sys, &mut trials, notes));
+        out.extend(problem);
     }
     out
 }

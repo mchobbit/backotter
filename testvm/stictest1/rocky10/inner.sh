@@ -60,6 +60,14 @@ newfs nr
 # uid 4321 can't reach /root (0550): the binaries go where it can.
 install -d -m 755 /usr/local/bko && install -m 755 $RESTIC $RUSTIC /usr/local/bko/
 FSMETA_DIR=$B timeout 400 sh $B/nonroot-inner.sh /mnt/nr /usr/local/bko/restic-bko /usr/local/bko/rustic-bko >$L/nonroot.log 2>&1; st nonroot $?
-python3 $B/judge.py $L
+# judge.py says PASS, FAIL or LIMIT of each need and exits 0, whatever it says.  One that
+# crashed or said nothing judged nothing: a FAIL of its own, not a few needs less.
+out=$(python3 $B/judge.py $L); rc=$?
+[[ -z $out ]] || printf '%s\n' "$out"
+if [[ $rc -ne 0 ]]; then
+    echo "FAIL harness: judge.py exited $rc, so its needs aren't all judged (its error is in check.out)"
+elif ! grep -qE "^(PASS|FAIL|LIMIT) " <<<"$out"; then
+    echo "FAIL harness: judge.py gave no result line"
+fi
 # The logs for the host (the guest has no tar).
 python3 -c 'import tarfile; t = tarfile.open("/root/bk/logs.tar", "w"); t.add("/mnt/bkw/logs", arcname="."); t.close()'

@@ -84,5 +84,17 @@ newfs btrfs nr
 # uid 4321 can't reach /root (0550): the binaries go where it can.
 install -d -m 755 /usr/local/bko && install -m 755 $RESTIC $RUSTIC /usr/local/bko/
 FSMETA_DIR=$B timeout 400 sh $B/nonroot-inner.sh /mnt/nr /usr/local/bko/restic-bko /usr/local/bko/rustic-bko >$L0/nonroot.log 2>&1; echo "nonroot $?" >>$L0/status
-for FS in btrfs ext4; do python3 $B/judge.py $L0 $FS; done
+# judge.py says PASS, FAIL or LIMIT of each need and exits 0, whatever it says.  One that
+# crashed or said nothing judged nothing: a FAIL of its own, not a few needs less.
+judged() {  # FSTYPE
+    local out rc
+    out=$(python3 $B/judge.py $L0 $1); rc=$?
+    [[ -z $out ]] || printf '%s\n' "$out"
+    if [[ $rc -ne 0 ]]; then
+        echo "FAIL harness: [$1] judge.py exited $rc, so its needs aren't all judged (its error is in check.out)"
+    elif ! grep -qE "^(PASS|FAIL|LIMIT) \[$1\] " <<<"$out"; then
+        echo "FAIL harness: [$1] judge.py gave no result line"
+    fi
+}
+for FS in btrfs ext4; do judged $FS; done
 python3 -c 'import tarfile; t = tarfile.open("/root/bk/logs.tar", "w"); t.add("/mnt/bkw/logs", arcname="."); t.close()'

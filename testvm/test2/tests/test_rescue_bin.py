@@ -747,14 +747,17 @@ class Refresh(unittest.TestCase):
             self.built(p, tests="ok 486" if p == "linux" else "none")
         os.makedirs(os.path.join(self.w, "images"))
 
-    def built(self, p, commit=R40, sum=None, tests="none"):
+    FLAG = " -C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/rust-fault-164297.md)
+
+    def built(self, p, commit=R40, sum=None, tests="none", rust=f"rust=rustc 1.95.0 (x){FLAG}\n"):
         """P's bko-rescue.built, as build-holt.sh writes it."""
         wr(os.path.join(self.src, p, "bko-rescue.built"),
-           f"commit={commit}\nsha256={sum or sha(f'rescue {p}' + chr(10))}\ntests={tests}\n")
+           f"commit={commit}\nsha256={sum or sha(f'rescue {p}' + chr(10))}\ntests={tests}\n{rust}")
 
     def run_it(self, *plats, **env):
         e = dict(os.environ, BKO_WORK=self.w, RESCUE_BUILD=self.src)
         e.pop("RESCUE_BIN", None)
+        e.pop("BKO_ALLOW_NO_UNROLL_FIX", None)
         e.pop("T2_HOST_ROOT", None)
         e.update(env)
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-rescue.sh"), R40] + list(plats or ("netbsd",)),
@@ -831,6 +834,14 @@ class Refresh(unittest.TestCase):
         self.refused("was built from commit bbbbbbbbbbbb, not", way)
         os.remove(os.path.join(self.src, "netbsd", "bko-rescue.built"))
         self.refused("nothing says which commit", way)
+
+    def test_a_build_without_the_flag_of_164297_refuses(self):
+        for rust in ("", "rust=rustc 1.98.1 (x)\n"):              # (an older build-holt.sh's record; one of no flag)
+            self.built("netbsd", rust=rust)
+            self.refused("netbsd/bko-rescue's record names no -unroll-runtime=false", "Rust issue 164297")
+        r = self.run_it(BKO_ALLOW_NO_UNROLL_FIX="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("netbsd/bko-rescue is without the flag against Rust issue 164297: taken anyway", r.stderr)
 
     def test_a_binary_its_build_did_not_record_refuses(self):
         wr(os.path.join(self.src, "netbsd", "bko-rescue"), "an older one\n", 0o755)

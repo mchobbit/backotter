@@ -795,7 +795,8 @@ class RefreshAsks(unittest.TestCase):
     def built(self, commit=C, tests="ok 486", binary="a build\n"):
         """build-holt.sh's .built record: the commit its tree names, its own tests' result and the BINARY it built."""
         world.write(self.src, "linux/bko-rescue.built",
-                    f"commit={commit}\nsha256={keys.sha256_hex(binary)}\ntests={tests}\n")
+                    f"commit={commit}\nsha256={keys.sha256_hex(binary)}\ntests={tests}\n"
+                    "rust=rustc 1.95.0 (x) -C llvm-args=-unroll-runtime=false\n")   # (Rust issue 164297)
 
     def record(self, code, binary="a build\n"):
         """build-holt.sh's .code record: the BINARY it built from the sources of digest CODE."""

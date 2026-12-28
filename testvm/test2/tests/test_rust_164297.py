@@ -15,7 +15,11 @@ DOC = "docs/rust-fault-164297.md"
 # What builds a release with cargo.  A script that isn't here fails test_no_build_without_it.
 BUILDERS = {"stick/build-rustic-native.sh", "stick/dragonfly/build-rustic.sh", "stick/haiku/build-rustic.sh",
             "testvm/holttest1d/build-holt.sh", "testvm/holttest1d/holt-cross.sh", "testvm/bko-backup-proof/build.sh",
-            "testvm/og2/fuzz/og2-fuzz", "testvm/og2/og2lib/faultguest.py", "testvm/og2/og2lib/layouts.py"}
+            "testvm/og2/fuzz/og2-fuzz", "testvm/og2/og2lib/faultguest.py", "testvm/og2/og2lib/layouts.py",
+            "testvm/backshot2/bs2all"}
+# Release builds, or words about one, that go without the flag.
+EXCEPT = {"stick/zig-tools.sh": "cargo-zigbuild, a build tool that isn't ours and isn't shipped",
+          "testvm/backshot2/bs2-host": "a hint in a message; its README.md has the whole command"}
 # These hold the flag's text themselves (faultguest.py and layouts.py take local.py's).
 HOLDERS = {f for f in BUILDERS if not f.endswith(".py")} | {"stick/build-round.sh", "testvm/og2/og2lib/local.py"}
 GUESTS = {"stick/build-rustic-native.sh": 1, "stick/haiku/build-rustic.sh": 1, "testvm/holttest1d/build-holt.sh": 2}
@@ -26,17 +30,28 @@ def rd(rel):
         return f.read()
 
 
+WORDS = {"build", "b", "zigbuild", "rustc", "run", "r", "test", "t", "install", "bench"}
+
+
+def released(args):
+    """Whether cargo with ARGS, in any order, makes a release build (install and bench do by themselves)."""
+    does = WORDS & set(args)
+    return bool(does & {"install", "bench"} or does and (
+        {"--release", "-r", "--profile=release"} & set(args) or "--profile release" in " ".join(args)))
+
+
 def commands(text):
-    """Each command of TEXT that runs a release `cargo build`: a script's line with those it goes on
-    in, or a Python list's, to its runner's timeout=.  Comments and log messages are none."""
+    """Each command of TEXT that makes a release build with cargo: a script's line with those it goes
+    on in, or a Python list's, to its runner's timeout=.  Comments and log messages are none."""
     out = []
     for c in text.replace("\\\n", " ").splitlines():
-        if re.match(r"\s*(#|watch_line|echo)", c):
+        if re.match(r"\s*(#|(watch_line|echo|die)\b)", c):
             continue
-        if re.search(r'cargo"? (-v |\+\S+ )?(build|zigbuild|rustc)\b.*--release', c):
+        if any(released(re.sub("[\"'`]", " ", a).split()) for a in re.findall(r"""(?i)\bcargo\b["'}]*\s([^;|&)]*)""", c)):
             out.append(c)
-    for m in re.finditer(r'\["cargo", "(?:build|rustc)"[^\]]*"--release".*?timeout=', text, re.S):
-        out.append(m.group(0))
+    for m in re.finditer(r'\[\s*"?cargo"?,([^\]]*)\].*?(?:timeout=|\n\n|\Z)', text, re.S):
+        if released(re.findall(r'"([^"]*)"', m.group(1))):
+            out.append(m.group(0))
     return out
 
 
@@ -58,15 +73,40 @@ class EveryBuild(unittest.TestCase):
                     if n.endswith((".md", ".json", ".tsv", ".txt", ".rs")) or os.path.islink(p) or os.path.getsize(p) > 4 << 20:
                         continue
                     rel = os.path.relpath(p, WT)
+                    if rel in EXCEPT:
+                        continue
                     for c in commands(rd(rel)):
                         found.add(rel)
                         self.assertIn("UNROLL_FIX", c, f"{rel}: a release build without the flag ({DOC})")
         self.assertEqual(found, BUILDERS)
 
+    def test_what_counts_as_a_release_build(self):
+        for c in ("cargo build --release", "cargo build -r", "cargo --locked build --release", "cargo +1.95.0 b -r",
+                  "(cd x && cargo test --no-run --release)", '"$cargo" zigbuild --locked --release', "cargo install x",
+                  "vm_ssh 'cd x && cargo build --release'",
+                  "cargo build \\\n  --profile release", "${CARGO} run --profile=release",
+                  'r.cmd(["cargo", "test", "-r"], env={})', 'a = ["cargo", "--locked", "build",\n "--release"]\nr(a, timeout=1)'):
+            self.assertEqual(len(commands(c)), 1, c)
+        for c in ("cargo build", "# cargo build --release", "cargo metadata; x --release", "cargo test -- --release-x",
+                  'die "cargo build --release failed"', "CARGO_TARGET_DIR=x bs1 test --release", '["cargo", "test"]\n\n["-r"]'):
+            self.assertEqual(commands(c), [], c)
+
+    def test_the_search_word_finds_every_place(self):
+        """The document says that `git grep 164297` finds all of them: each file with the flag has the word."""
+        for top in ("stick", "testvm", "holt", "mondo", "rescue", "backup", "rescue-gui"):
+            for dp, dns, fns in os.walk(os.path.join(WT, top)):
+                dns[:] = [d for d in dns if d not in ("target", "__pycache__", "node_modules")]
+                for n in fns:
+                    p = os.path.join(dp, n)
+                    if os.path.isfile(p) and not os.path.islink(p) and os.path.getsize(p) <= 4 << 20:
+                        text = rd(os.path.relpath(p, WT))
+                        if "UNROLL_FIX" in text or "unroll-runtime" in text:
+                            self.assertTrue("164297" in text, f"{p}: has the flag, but not the word 164297")
+
     def test_the_commands_that_people_copy(self):
-        for f, n in (("holt/README.md", 2), ("mondo/README.md", 1)):
+        for f, n in (("holt/README.md", 2), ("mondo/README.md", 1), ("testvm/backshot2/README.md", 1)):
             text = re.sub(r"\s+", " ", rd(f))
-            got = re.findall(r'(?:RUSTFLAGS=(?:"[^"]*"|\'[^\']*\') )?cargo build --release', text)
+            got = re.findall(r'(?:RUSTFLAGS=(?:"[^"]*"|\'[^\']*\') )?cargo (?:build|test) --release', text)
             self.assertEqual(len(got), n, f)
             for c in got:
                 self.assertIn(FLAG, c, f)

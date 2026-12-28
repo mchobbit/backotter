@@ -85,8 +85,9 @@ HARNESS), as every by-hand run on a fixed port did until 2026-11-30.
 Each host needs, once:
 
 - `/bkoscratch/backshot2/bin/`: `bko-holt` (the build under test: a static
-  build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (`cargo test
-  --release --no-run --test bs2_plan`'s binary) and `caps.json` (`bs2-host caps`);
+  build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (the binary of
+  `RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo test --release --no-run
+  --test bs2_plan`; the flag: `docs/rust-fault-164297.md`) and `caps.json` (`bs2-host caps`);
   the same on every host (`bs2 bin FROM` copies one host's to the others).
   bin/ is copied by hand, so it falls behind: a preparation and a tier 0
   sweep say so when bin/'s bko-holt (no `BS2_HOLT`) is another build, more

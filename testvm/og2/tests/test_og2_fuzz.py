@@ -283,11 +283,13 @@ class StableToolchain(og2test.Og2Case):
         self.write("holt/src/lib.rs", OVERLAY, tree)
         self.write("rescue/src/lib.rs", OVERLAY, tree)
         self.write("holt/Cargo.toml", "", tree)
-        seen = []
+        seen, released = [], []
 
         class Rec:
             def cmd(self, argv, cwd=None, env=None, timeout=None):
                 seen.append((argv[:2], (env or {}).get("RUSTUP_TOOLCHAIN")))
+                if "--release" in argv:                    # (Rust issue 164297: docs/rust-fault-164297.md)
+                    released.append((argv[1], env.get("RUSTFLAGS")))
                 return 1, "error"
         r, base = Rec(), os.path.join(self.tmp, "b")
         builds = (lambda: LC.replay_bin(tree, r, base), lambda: LC.cargo_test(tree, "holt", "test", "x", r, base),
@@ -305,6 +307,7 @@ class StableToolchain(og2test.Og2Case):
                 self.assertGreater(len(seen), n)
             self.assertEqual({tc for _, tc in seen}, {LC.STABLE}, seen)
             self.assertEqual({a[0] for a, _ in seen}, {"cargo"})
+            self.assertEqual(released, [(w, LC.UNROLL_FIX) for w in ("test", "build", "build")])
             cb = os.path.join(self.tmp, "cb")              # rustup's cargo, not /usr/bin's, which ignores the pin
             self.write("cargo", "", cb)
             with mock.patch.dict(os.environ, {"OG2_CARGO_BIN": cb, "PATH": "/usr/bin"}):

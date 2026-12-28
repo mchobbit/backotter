@@ -41,9 +41,9 @@ UNROLL_FIX = "-C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/r
 RUSTIC = "c" * 40 + " (local)\nrustic_core " + "d" * 40 + " (local)\n"
 
 
-def build_note(data, commit=B40, version="0.1.0"):
+def build_note(data, commit=B40, version="0.1.0", flag=" " + UNROLL_FIX):
     """build-holt.sh's NAME.build beside a binary of the bytes DATA."""
-    return f"sha256 {sha(data)}\ncommit {commit}\nversion {version}\nrust unknown {UNROLL_FIX}\n"
+    return f"sha256 {sha(data)}\ncommit {commit}\nversion {version}\nrust unknown{flag}\n"
 
 THREE = ("bko-backup", "bko-holt", "rustic-bko")
 ELF = {"linux": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\x3e\0",
@@ -256,7 +256,7 @@ class SetCase(unittest.TestCase):
 
     def env(self, **over):
         e = dict(os.environ, BKO_WORK=self.w, BACKUP_BUILD=self.src, PATH=self.bin + os.pathsep + os.environ["PATH"])
-        for k in ("BACKUP_BIN", "HOLT_BIN", "BKO_BIN", "BKO_IMG_DIR", "T2_HOST_ROOT", "SOURCE_DATE_EPOCH"):
+        for k in ("BACKUP_BIN", "HOLT_BIN", "BKO_BIN", "BKO_IMG_DIR", "T2_HOST_ROOT", "SOURCE_DATE_EPOCH", "BKO_ALLOW_NO_UNROLL_FIX"):
             e.pop(k, None)
         e.update(over)
         return e
@@ -296,6 +296,15 @@ class Refresh(SetCase):
         self.assertNotIn("note:", r.stderr)
         # Never inside holt-bin, which is as it was.
         self.assertEqual(sorted(os.listdir(os.path.join(self.w, "holt-bin"))), ["SHA256SUMS", "linux", "linux-arm64"])
+
+    def test_a_build_without_the_flag_of_164297_refuses(self):
+        data, note = program("bko-backup", "linux"), os.path.join(self.src, "linux", "bko-backup.build")
+        for text in (build_note(data, flag=""), "".join(build_note(data).splitlines(True)[:3])):   # (no rust line: an older script's)
+            wr(note, text)
+            self.refused(self.refresh(), "linux/bko-backup's record names no -unroll-runtime=false", "Rust issue 164297")
+        r = self.refresh(BKO_ALLOW_NO_UNROLL_FIX="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("linux/bko-backup is without the flag against Rust issue 164297: taken anyway", r.stderr)
 
     def test_one_architecture_keeps_the_others_lines(self):
         self.assertEqual(self.refresh().returncode, 0)
@@ -611,7 +620,8 @@ class RefreshHoltArm64(unittest.TestCase):
         for rel in rels:
             wr(os.path.join(self.src, rel), rel + "\n", 0o755)
         wr(os.path.join(self.src, "SHA256SUMS"), "".join(f"{sha(rel + chr(10))}  {rel}\n" for rel in self.builds))
-        wr(os.path.join(self.src, "BUILD-INFO"), f"bko-holt code {self.CODE} (holt {H40[:7]}), HoltTest2's builds\n")
+        wr(os.path.join(self.src, "BUILD-INFO"), f"bko-holt code {self.CODE} (holt {H40[:7]}), HoltTest2's builds\n" +
+           "".join(f"sha256 {sha(rel + chr(10))} {rel} rustc 1.95.0 {UNROLL_FIX} host x\n" for rel in self.builds))
 
     def run_it(self, *plats):
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-holt.sh"), H40, self.CODE] + list(plats),
@@ -640,7 +650,8 @@ class RefreshHoltArm64(unittest.TestCase):
     def test_a_binary_of_unknown_source_refuses(self):
         for note, say in ((None, "bko-holt.build: HoltTest2 doesn't build linux-arm64's"),
                           (build_note("another", H40), "bko-holt.build says"),
-                          (build_note("linux-arm64/bko-holt\n", B40), "was built from commit " + B40)):
+                          (build_note("linux-arm64/bko-holt\n", B40), "was built from commit " + B40),
+                          (build_note("linux-arm64/bko-holt\n", H40, flag=""), "names no -unroll-runtime=false")):
             with self.subTest(say=say):
                 os.remove(self.note) if note is None else wr(self.note, note)
                 r = self.run_it("linux", "linux-arm64")

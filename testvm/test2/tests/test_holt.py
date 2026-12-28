@@ -2508,7 +2508,7 @@ class BuildHoltHaikuFloor(unittest.TestCase):
             p = subprocess.run(["bash", "-euc", m.group(0) + '\nprintf %s "$no_floor"'], capture_output=True, text=True,
                                env=dict(os.environ, PLATFORM=plat), timeout=10)
             self.assertEqual((p.returncode, p.stdout), (0, want), plat)
-        for d in ("/tmp/rescue/rescue", "/tmp/holt"):
+        for d in ("/tmp/rescue/rescue", "/tmp/holt"):   # (UNROLL_FIX: Rust issue 164297)
             self.assertIn(f"cd {d} && env RUSTFLAGS='$UNROLL_FIX' cargo build --release --offline$no_floor 2>&1", text)
 
 

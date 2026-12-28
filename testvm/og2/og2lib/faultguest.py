@@ -190,6 +190,7 @@ def plain_holt(tree, job, runner=None):
         lock = ["--locked"] if os.path.isfile(os.path.join(src, "Cargo.lock")) else []
         rc, log = runner.cmd(["cargo", "build", "--release", "--offline", *lock, "--manifest-path",
                               os.path.join(src, "Cargo.toml"), "--bin", "bko-holt"],
+                             # (RUSTFLAGS: Rust issue 164297)
                              env={"CARGO_TARGET_DIR": os.path.join(d, "target"), "RUSTFLAGS": LC.UNROLL_FIX,
                                   **LC.stable_env()},
                              timeout=LC.BUILD_TIMEOUT_S)

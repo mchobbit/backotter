@@ -92,14 +92,14 @@ pub enum Glob {
 /// S with the characters a rustic glob gives a meaning to escaped by a
 /// backslash (bko-stick-backup's `sed 's/[][*?{}\\!]/\\&/g'`).
 pub fn glob_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut escaped = String::with_capacity(s.len());
     for c in s.chars() {
         if matches!(c, '[' | ']' | '*' | '?' | '{' | '}' | '\\' | '!') {
-            out.push('\\');
+            escaped.push('\\');
         }
-        out.push(c);
+        escaped.push(c);
     }
-    out
+    escaped
 }
 
 /// A system path as the globs and tags take it: absolute, plain (no `.`,
@@ -128,37 +128,36 @@ impl Glob {
     ///
     /// # Errors
     ///
-    /// The path isn't plain and absolute, or is `/` (that would leave out
-    /// everything).
+    /// The path isn't plain and absolute, is `/` (that would leave out
+    /// everything), or ends in white space that can't be escaped.
     pub fn arg(&self, tree: &str) -> Result<String, String> {
-        let (p, tail) = match self {
-            Glob::Contents(p) => (p, "/*"),
-            Glob::ContentsOfEach(p) => (p, "/*/*"),
-            Glob::Whole(p) => (p, ""),
+        // autorewritten
+        let (path, tail) = match self {
+            Glob::Contents(path) => (path, "/*"),
+            Glob::ContentsOfEach(path) => (path, "/*/*"),
+            Glob::Whole(path) => (path, ""),
         };
-        plain_abs(p, "an exclude")?;
-        if p == "/" {
+        plain_abs(path, "an exclude")?;
+        if path == "/" {
             return Err("an exclude of / would leave out everything".into());
         }
-        let base = if tree == "/" {
-            String::new()
-        } else {
-            tree.to_string()
-        };
-        let mut line = format!("!{}{tail}", glob_escape(&format!("{base}{p}")));
-        // rustic reads a glob as a gitignore line, which loses its
-        // trailing white space unless it ends in "\\ ": a path that ends in
-        // a space gets that escape; one that ends in other white space is
-        // refused (only `Whole` ends in the path itself).
-        if line.ends_with(' ') {
-            line.pop();
-            line.push_str("\\ ");
-        } else if line.ends_with(char::is_whitespace) {
+
+        // PATH brings its own slash.
+        let tree = if tree == "/" { "" } else { tree };
+        let mut arg = format!("--glob=!{}{}{tail}", glob_escape(tree), glob_escape(path));
+
+        // rustic reads a glob as a gitignore line, which loses its trailing
+        // white space, but for a space with a backslash before it. So a last
+        // space gets one, which keeps those before it too; other white space
+        // is refused. (Only `Whole` ends in the path itself.)
+        if arg.ends_with(' ') {
+            arg.insert(arg.len() - 1, '\\');
+        } else if arg.ends_with(char::is_whitespace) {
             return Err(format!(
-                "an exclude {p:?}: white space at its end other than a space"
+                "an exclude {path:?}: white space at its end other than a space"
             ));
         }
-        Ok(format!("--glob={line}"))
+        Ok(arg)
     }
 }
 
@@ -170,6 +169,20 @@ pub struct AddFile {
     pub at: String,
     /// Where it is read from (in RAM, outside the tree).
     pub file: PathBuf,
+}
+
+impl AddFile {
+    /// The `--add-file` value. rustic splits it at the first `=`, so only
+    /// FILE may hold one.
+    fn arg(&self) -> Result<String, String> {
+        let at = &self.at;
+        plain_abs(at, "an added file's path")?;
+        if at == "/" || at.contains('=') {
+            return Err(format!("an added file's path {at:?} can't be given"));
+        }
+        let file = path_arg(&self.file, "an added file")?;
+        Ok(format!("--add-file={at}={file}"))
+    }
 }
 
 /// A snapshot tag: rustic splits `--tag` at commas, so a tag can't hold
@@ -216,48 +229,34 @@ impl Backup {
     ///
     /// A tree, exclude, tag, host or added file that can't be given.
     pub fn args(&self) -> Result<Vec<String>, String> {
+        // autorewritten
         let tree = path_arg(&self.tree, "the tree")?;
         plain_abs(&tree, "the tree")?;
-        if self.host.is_empty() || self.host.chars().any(|c| c.is_control() || c == ',') {
+        let host = &self.host;
+        if host.is_empty() || host.contains(|c: char| c == ',' || c.is_control()) {
             return Err(format!(
-                "the host name {:?} can't be given to rustic-bko",
-                self.host
+                "the host name {host:?} can't be given to rustic-bko"
             ));
         }
-        let mut a: Vec<String> = [
-            "backup",
-            "--json",
-            "--set-atime",
-            "yes",
-            "--group-by",
-            "host,label",
-            "--as-path",
-            "/",
-        ]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-        a.push(format!("--host={}", self.host));
-        a.push(format!("--tag={UNCHECKED}"));
-        for t in &self.tags {
-            tag_ok(t)?;
-            if t != UNCHECKED {
-                a.push(format!("--tag={t}"));
+
+        let fixed = "backup --json --set-atime yes --group-by host,label --as-path /";
+        let mut args: Vec<String> = fixed.split(' ').map(String::from).collect();
+        args.push(format!("--host={host}"));
+        args.push(format!("--tag={UNCHECKED}"));
+        for tag in &self.tags {
+            tag_ok(tag)?;
+            if tag != UNCHECKED {
+                args.push(format!("--tag={tag}"));
             }
         }
-        for g in &self.globs {
-            a.push(g.arg(&tree)?);
+        for glob in &self.globs {
+            args.push(glob.arg(&tree)?);
         }
-        for f in &self.add_files {
-            plain_abs(&f.at, "an added file's path")?;
-            if f.at == "/" || f.at.contains('=') {
-                return Err(format!("an added file's path {:?} can't be given", f.at));
-            }
-            let file = path_arg(&f.file, "an added file")?;
-            a.push(format!("--add-file={}={file}", f.at));
+        for added in &self.add_files {
+            args.push(added.arg()?);
         }
-        a.push(tree);
-        Ok(a)
+        args.push(tree);
+        Ok(args)
     }
 }
 

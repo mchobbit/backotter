@@ -491,6 +491,7 @@ fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Optio
 ///
 /// `stick_changed` (3), with what differs; `in_use` (3).
 pub fn again(m: &mut dyn Media, s: &Stick, level: Level) -> Result<(), Stop> {
+    // autorewritten
     let changed = |what: String| {
         Stop::new(
             Exit::Refused,
@@ -501,41 +502,47 @@ pub fn again(m: &mut dyn Media, s: &Stick, level: Level) -> Result<(), Stop> {
             ),
         )
     };
+
     let name = s.disk.name.as_str();
-    let Some(disk) = disks(m.sys(), Some(name))
+    let disk = disks(m.sys(), Some(name))
         .into_iter()
-        .find(|x| x.name == name)
-    else {
-        return Err(changed(format!("/dev/{name} is gone")));
-    };
-    if (&disk.devno, &disk.serial, disk.removable, disk.usb)
-        != (&s.disk.devno, &s.disk.serial, s.disk.removable, s.disk.usb)
-    {
+        .find(|d| d.name == name)
+        .ok_or_else(|| changed(format!("/dev/{name} is gone")))?;
+    let same_disk = disk.devno == s.disk.devno
+        && disk.serial == s.disk.serial
+        && disk.removable == s.disk.removable
+        && disk.usb == s.disk.usb;
+    if !same_disk {
         return Err(changed(format!(
             "/dev/{name} is another disk now ({})",
             disk.words()
         )));
     }
+
     let number = s.marker.number;
-    let part = |x: &Disk| {
-        x.parts
-            .iter()
-            .find(|p| p.number == number)
-            .map(|p| (p.devno.clone(), p.bytes))
+    let config_part = |d: &Disk| {
+        let part = d.parts.iter().find(|p| p.number == number)?;
+        Some((part.devno.clone(), part.bytes))
     };
-    if part(&disk).is_none() || part(&disk) != part(&s.disk) {
-        return Err(changed(format!(
-            "its partition {number} isn't the one found"
-        )));
-    }
-    let marker = match iso_partition(m.sys(), &disk).map(|p1| m.marker(&p1)) {
-        Some(Ok(Some(t))) => bko_holt::stick::parse_marker(&t).ok(),
-        _ => None,
+    let config_devno = match (config_part(&s.disk), config_part(&disk)) {
+        (Some(found), Some(now)) if found == now => now.0,
+        _ => {
+            return Err(changed(format!(
+                "its partition {number} isn't the one found"
+            )));
+        }
     };
+
+    let marker = iso_partition(m.sys(), &disk)
+        .and_then(|p1| m.marker(&p1).ok().flatten())
+        .and_then(|text| bko_holt::stick::parse_marker(&text).ok());
     if marker.as_ref() != Some(&s.marker) {
         return Err(changed("its image marker isn't the one found".into()));
     }
-    let allow = (!(s.disk.removable || s.disk.usb)).then(|| format!("/dev/{name}"));
+
+    // A fixed disk passed because it was named: it still is.
+    let fixed = !(s.disk.removable || s.disk.usb);
+    let allow = fixed.then(|| format!("/dev/{name}"));
     let now = judge(
         m.sys(),
         disk,
@@ -544,18 +551,19 @@ pub fn again(m: &mut dyn Media, s: &Stick, level: Level) -> Result<(), Stop> {
         allow.as_deref(),
         level,
     );
-    if let Some(r) = now.refused {
-        return Err(Stop::new(Exit::Refused, r.code, r.why));
+    if let Some(refused) = now.refused {
+        return Err(Stop::new(Exit::Refused, refused.code, refused.why));
     }
     // At repair, fsck may just have made a stick.json readable again.
-    if now.config_dev != s.config_dev || (level == Level::Write && now.stick_id != s.stick_id) {
+    let same_id = level == Level::Repair || now.stick_id == s.stick_id;
+    if now.config_dev != s.config_dev || !same_id {
         return Err(changed(format!(
             "its {STICK_JSON} names stick {}",
             now.stick_id.as_deref().unwrap_or("(none yet)")
         )));
     }
-    let devno = part(&s.disk).map(|p| p.0).unwrap_or_default();
-    m.claim(&s.config_dev, &devno).map_err(|e| {
+
+    m.claim(&s.config_dev, &config_devno).map_err(|e| {
         Stop::new(
             Exit::Refused,
             "in_use",

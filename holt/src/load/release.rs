@@ -61,29 +61,28 @@ pub struct Release {
 /// The whole disks NAME sits on, through partitions, md arrays and
 /// device-mapper (its slaves, all the way down).
 pub fn bases(all: &[BlockDev], name: &str) -> Vec<String> {
+    // autorewritten
     fn walk(all: &[BlockDev], name: &str, depth: usize, out: &mut Vec<String>) {
+        // autorewritten
         // Match both the sysfs kernel name (`dm-N`) and `dm_name` so mdev
         // systems where `/dev/mapper/<dm_name>` is a standalone block node
         // still trace through device-mapper slaves.
-        let Some(b) = all
+        let dev = all
             .iter()
-            .find(|b| b.name == name || b.dm_name.as_deref() == Some(name))
-        else {
-            if !out.iter().any(|o| o == name) {
-                out.push(name.to_string());
+            .find(|b| b.name == name || b.dm_name.as_deref() == Some(name));
+        match dev {
+            Some(BlockDev {
+                parent: Some(disk), ..
+            }) => walk(all, disk, depth + 1, out),
+            // Slaves in a loop would never end: this deep, it's a base itself.
+            Some(b) if depth <= 16 && !b.slaves.is_empty() => {
+                for slave in &b.slaves {
+                    walk(all, slave, depth + 1, out);
+                }
             }
-            return;
-        };
-        if let Some(p) = &b.parent {
-            walk(all, p, depth + 1, out);
-        } else if b.slaves.is_empty() || depth > 16 {
-            if !out.contains(&b.name) {
-                out.push(b.name.clone());
-            }
-        } else {
-            for s in &b.slaves {
-                walk(all, s, depth + 1, out);
-            }
+            Some(b) if !out.contains(&b.name) => out.push(b.name.clone()),
+            None if !out.iter().any(|o| o == name) => out.push(name.to_string()),
+            _ => {}
         }
     }
     let mut out = Vec::new();
@@ -94,30 +93,28 @@ pub fn bases(all: &[BlockDev], name: &str) -> Vec<String> {
 /// DISK, its partitions, and everything stacked on them (their holders, all
 /// the way up).
 pub fn stack(all: &[BlockDev], disk: &str) -> Vec<String> {
-    let mut out: Vec<String> = std::iter::once(disk.to_string())
-        .chain(
-            all.iter()
-                .filter(|b| b.parent.as_deref() == Some(disk))
-                .map(|b| b.name.clone()),
-        )
-        .collect();
-    let mut i = 0;
-    while i < out.len() {
-        if let Some(b) = all.iter().find(|b| b.name == out[i]) {
-            for h in &b.holders {
-                if !out.contains(h) {
-                    out.push(h.clone());
+    // autorewritten
+    let partitions = all.iter().filter(|b| b.parent.as_deref() == Some(disk));
+    let mut out = vec![disk.to_string()];
+    out.extend(partitions.map(|b| b.name.clone()));
+    let mut next = 0;
+    while let Some(name) = out.get(next) {
+        if let Some(b) = all.iter().find(|b| b.name == *name) {
+            for holder in &b.holders {
+                if !out.contains(holder) {
+                    out.push(holder.clone());
                 }
             }
         }
-        i += 1;
+        next += 1;
     }
     out
 }
 
+/// B as the messages name it: "dm-0 (vg0-root)", or "md127".
 pub(super) fn describe(b: &BlockDev) -> String {
     match &b.dm_name {
-        Some(n) => format!("{} ({n})", b.name),
+        Some(dm_name) => format!("{} ({dm_name})", b.name),
         None => b.name.clone(),
     }
 }

@@ -7084,6 +7084,10 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
         for cut in (0..).step_by(step) {
             let _ = std::fs::remove_dir_all(&top);
             std::fs::create_dir_all(&top).unwrap();
+            // A new btrfs: its UUIDs are in no list (here they are inode numbers, which ext4 uses again).
+            for list in ["whole", "begun", "made"] {
+                let _ = std::fs::remove_file(t.path().join(format!("run/btrfs.{list}")));
+            }
             let (ok, e) = run(&format, 0);
             assert!(ok, "{what}: {e}\n{format}");
             let (mut ok, mut e) = restored(cut);

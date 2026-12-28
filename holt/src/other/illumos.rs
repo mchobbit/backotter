@@ -5,7 +5,6 @@
 
 use super::{Family, Found, RawDisk, found_json, open, read_disk};
 use crate::json::{Obj, Value};
-use crate::probe::Content;
 use crate::report::{BackupSource, zfs_mounted_twice};
 use crate::sys::Sys;
 use crate::zfs_be::{self, BootEnv};
@@ -273,12 +272,24 @@ fn of_other_be(dataset: &str, bes: &[BootEnv]) -> bool {
     bes.iter().any(|be| be.inactive() && be.holds(dataset))
 }
 
+/// mnttab's rows (`parse_mnttab`): special, mount point, type, options.
+type Mnttab = [(String, String, String, String)];
+
+/// The file systems that `storage.mounts` leaves out: the kernel's own, and
+/// lofs, a second view of files that are mounted elsewhere.
+const NOT_IN_MOUNTS: [&str; 10] = [
+    "proc", "mntfs", "devfs", "dev", "ctfs", "objfs", "sharefs", "fd", "bootfs", "lofs",
+];
+
+/// This system's dump.  The order in which things are asked here is the
+/// order of the dump's warnings.
 pub fn report(
     sys: &Sys,
     fam: Family,
     os: Option<&crate::osrel::OsRelease>,
     generated: &str,
 ) -> Value {
+    // autorewritten
     let hostname = sys.run("hostname", &[]).map(|s| s.trim().to_string());
     let firmware = match sys.run("prtconf", &["-v"]) {
         Some(t) if t.contains("efi-systab") => "uefi",
@@ -289,89 +300,16 @@ pub fn report(
         sys.warn(format!("/etc/mnttab can't be read: {}", super::NO_MOUNTS));
         String::new()
     }));
-    let resolve =
-        |spec: &str| -> Option<String> { spec.strip_prefix("/dev/dsk/").map(str::to_string) };
-    let mounted_at = |name: &str| -> Vec<String> {
-        let mut t: Vec<String> = mnttab
-            .iter()
-            .filter(|m| resolve(&m.0).as_deref() == Some(name))
-            .map(|m| m.1.clone())
-            .collect();
-        t.sort();
-        t
-    };
-    let mut disks_json = Vec::new();
-    let mut members: Vec<(String, Content)> = Vec::new();
-    for d in disks(sys) {
-        let Some(src) = open(sys, &d) else {
-            sys.warn(format!("{}: can't read the disk", d.path));
-            continue;
-        };
-        let name = d.name.clone();
-        let (table, found): (_, Vec<Found>) = read_disk(&src, &d, &|n, _| slice_name(&name, n));
-        sys.warn_unread(&d.path, &src);
-        let mut parts = Vec::new();
-        for f in &found {
-            let mut extra = Obj::new();
-            super::esp_image(&src, f, &mounted_at(&f.name), &mut extra);
-            for c in &f.contents {
-                members.push((f.name.clone(), c.clone()));
-            }
-            parts.push(found_json(f, mounted_at(&f.name), extra));
-        }
-        let mut o = super::disk_obj(&d, "disk", Obj::new())
-            .set("model", d.model.clone())
-            .set("partition_table", super::table_json(table.as_ref(), &d))
-            .set("partitions", parts);
-        if let Some(t) = &table {
-            o.put("boot_code", super::boot_code_json(t));
-        }
-        o.put("mounted_at", mounted_at(&d.name));
-        disks_json.push(o.build());
-    }
-    let mut mounts_json: Vec<Value> = mnttab
+    let (disks_json, slices): (Vec<Value>, Vec<Vec<Found>>) = disks(sys)
         .iter()
-        .filter(|m| {
-            !matches!(
-                m.2.as_str(),
-                "proc"
-                    | "mntfs"
-                    | "devfs"
-                    | "dev"
-                    | "ctfs"
-                    | "objfs"
-                    | "sharefs"
-                    | "fd"
-                    | "bootfs"
-                    | "lofs"
-            )
-        })
-        .map(|m| {
-            Obj::new()
-                .set("target", m.1.as_str())
-                .set("source", m.0.as_str())
-                .set("fstype", m.2.as_str())
-                .set("options", m.3.as_str())
-                .set("device", resolve(&m.0))
-                .build()
-        })
-        .collect();
-    // Each mount's size and space used (RT10m).
-    super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
-    let member_refs: Vec<(String, &Content)> =
-        members.iter().map(|(n, c)| (n.clone(), c)).collect();
-    let mut zfs = crate::report::zfs_section(
-        sys,
-        &member_refs,
-        &["/etc/zfs/zpool.cache"],
-        mnttab.iter().any(|m| m.2 == "zfs"),
-        &[],
-    );
-    crate::report::add_zfs_sizes(sys, &mut zfs, false);
-    let sources = backup_sources(sys, &mounts_json, &mut zfs, &mnttab);
+        .filter_map(|d| disk_json(sys, d, &mnttab))
+        .unzip();
+    let mounts = mounts_json(sys, &mnttab);
+    let mut zfs = zfs_json(sys, &slices, &mnttab);
+    let sources = backup_sources(sys, &mounts, &mut zfs, &mnttab);
     let storage = Obj::new()
         .set("disks", disks_json)
-        .set("mounts", mounts_json)
+        .set("mounts", mounts)
         .set("swaps", Vec::<Value>::new())
         // vfstab names no filesystem of these disks (ZFS mounts the root
         // pool's datasets): load mounts the pool's.
@@ -382,20 +320,101 @@ pub fn report(
         )
         .set("zfs", zfs)
         .set_some("backup_sources", sources);
+    let loader = Obj::new()
+        .set("name", "illumos")
+        .set("firmware", firmware)
+        .set("evidence", vec!["illumos' loader (installboot)"]);
     let boot = Obj::new()
-        .set(
-            "loader",
-            Obj::new()
-                .set("name", "illumos")
-                .set("firmware", firmware)
-                .set(
-                    "evidence",
-                    vec!["illumos' loader (installboot)".to_string()],
-                ),
-        )
+        .set("loader", loader)
         .set("boot_environments", sys.run("beadm", &["list", "-H"]))
         .set("menu", sys.run("bootadm", &["list-menu"]));
     super::frame(sys, fam, os, generated, hostname, firmware, storage, boot)
+}
+
+/// The disk D's part of the report, and the slices found on it.  None, with
+/// a warning, for a disk that can't be opened.
+fn disk_json(sys: &Sys, d: &RawDisk, mnttab: &Mnttab) -> Option<(Value, Vec<Found>)> {
+    // autorewritten
+    let Some(src) = open(sys, d) else {
+        sys.warn(format!("{}: can't read the disk", d.path));
+        return None;
+    };
+    let (table, found) = read_disk(&src, d, &|n, _| slice_name(&d.name, n));
+    sys.warn_unread(&d.path, &src);
+    let partitions: Vec<Value> = found
+        .iter()
+        .map(|f| {
+            let at = mounted_at(mnttab, &f.name);
+            let mut extra = Obj::new();
+            super::esp_image(&src, f, &at, &mut extra);
+            found_json(f, at, extra)
+        })
+        .collect();
+    let json = super::disk_obj(d, "disk", Obj::new())
+        .set("model", d.model.clone())
+        .set("partition_table", super::table_json(table.as_ref(), d))
+        .set("partitions", partitions)
+        .set_some("boot_code", table.as_ref().map(super::boot_code_json))
+        .set("mounted_at", mounted_at(mnttab, &d.name))
+        .build();
+    Some((json, found))
+}
+
+/// The name of the disk or slice whose block device SPECIAL is; None for a
+/// dataset or anything else mnttab has there.
+fn device_of(special: &str) -> Option<&str> {
+    special.strip_prefix("/dev/dsk/")
+}
+
+/// Where the disk or slice NAME is mounted, sorted.
+fn mounted_at(mnttab: &Mnttab, name: &str) -> Vec<String> {
+    let mut at: Vec<String> = mnttab
+        .iter()
+        .filter(|(special, ..)| device_of(special) == Some(name))
+        .map(|(_, at, ..)| at.clone())
+        .collect();
+    at.sort();
+    at
+}
+
+/// `storage.mounts`, each mount with its size and space used (`RT10m`).
+fn mounts_json(sys: &Sys, mnttab: &Mnttab) -> Vec<Value> {
+    // autorewritten
+    let mut mounts: Vec<Value> = mnttab
+        .iter()
+        .filter(|(_, _, fstype, _)| !NOT_IN_MOUNTS.contains(&fstype.as_str()))
+        .map(|(special, at, fstype, options)| {
+            Obj::new()
+                .set("target", at)
+                .set("source", special)
+                .set("fstype", fstype)
+                .set("options", options)
+                .set("device", device_of(special))
+                .build()
+        })
+        .collect();
+    super::add_usage(&mut mounts, |target| sys.df_usage(target));
+    mounts
+}
+
+/// `storage.zfs`: the pools whose labels are on SLICES (each disk's),
+/// zpool.cache's, and what zpool and zfs say, with the datasets' sizes.
+fn zfs_json(sys: &Sys, slices: &[Vec<Found>], mnttab: &Mnttab) -> Value {
+    // autorewritten
+    let members: Vec<_> = slices
+        .iter()
+        .flatten()
+        .flat_map(|f| f.contents.iter().map(|c| (f.name.clone(), c)))
+        .collect();
+    let mut zfs = crate::report::zfs_section(
+        sys,
+        &members,
+        &["/etc/zfs/zpool.cache"],
+        mnttab.iter().any(|(_, _, fstype, _)| fstype == "zfs"),
+        &[],
+    );
+    crate::report::add_zfs_sizes(sys, &mut zfs, false);
+    zfs
 }
 
 #[cfg(test)]

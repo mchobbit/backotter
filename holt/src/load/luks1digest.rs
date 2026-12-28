@@ -44,9 +44,9 @@ const HEADER: usize = 592; // the whole header, its key slots included
 /// stage for hours (ext-audit 013).
 pub const ITERATIONS_MAX: u32 = 10_000_000;
 
-/// Key material, wiped (`crate::recovery::zeroize_bytes`) when it goes,
-/// however its function returns (ext-audit 006): the volume key as read,
-/// an HMAC key's block and its pads.  As luksfetch.rs wipes its buffers.
+/// Key material (the volume key as read, an HMAC key's block and its pads),
+/// wiped with `crate::recovery::zeroize_bytes` when it goes, however its
+/// function returns (ext-audit 006).  As luksfetch.rs wipes its buffers.
 struct Wiped<T: AsMut<[u8]>>(T);
 
 impl<T: AsMut<[u8]>> Drop for Wiped<T> {
@@ -67,37 +67,40 @@ struct Hmac {
 
 impl Hmac {
     fn new(key: &[u8]) -> Self {
-        let mut k = Wiped([0u8; 64]);
+        // autorewritten
+        // The key filled up with zeros to SHA-256's block of 64 bytes; of a
+        // longer key, its hash.
+        let mut block = Wiped([0; 64]);
         if key.len() > 64 {
-            let mut h = Sha256::new();
-            h.update(key);
-            let d = Wiped(h.finish());
-            k.0[..32].copy_from_slice(&d.0);
+            let mut hash = Sha256::new();
+            hash.update(key);
+            block.0[..32].copy_from_slice(&Wiped(hash.finish()).0);
         } else {
-            k.0[..key.len()].copy_from_slice(key);
+            block.0[..key.len()].copy_from_slice(key);
         }
-        let mut pad = Wiped([0u8; 64]);
-        let mut keyed = |x: u8| {
-            for (p, b) in pad.0.iter_mut().zip(k.0.iter()) {
-                *p = b ^ x;
-            }
-            let mut h = Sha256::new();
-            h.update(&pad.0);
-            h
-        };
         Self {
-            inner: keyed(0x36),
-            outer: keyed(0x5c),
+            inner: Self::keyed(&block.0, 0x36),
+            outer: Self::keyed(&block.0, 0x5c),
         }
     }
 
+    /// A hash that has taken in KEY, each of its bytes XOR PAD.
+    fn keyed(key: &[u8; 64], pad: u8) -> Sha256 {
+        let mut padded = Wiped([pad; 64]);
+        for (p, k) in padded.0.iter_mut().zip(key) {
+            *p ^= k;
+        }
+        let mut hash = Sha256::new();
+        hash.update(&padded.0);
+        hash
+    }
+
     fn mac(&self, msg: &[u8]) -> [u8; 32] {
-        let mut h = self.inner.clone();
-        h.update(msg);
-        let ih = h.finish();
-        let mut h = self.outer.clone();
-        h.update(&ih);
-        h.finish()
+        let mut inner = self.inner.clone();
+        inner.update(msg);
+        let mut outer = self.outer.clone();
+        outer.update(&inner.finish());
+        outer.finish()
     }
 }
 
@@ -106,24 +109,23 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     Hmac::new(key).mac(msg)
 }
 
-/// PBKDF2-HMAC-SHA-256 (RFC 8018), LEN bytes.
+/// PBKDF2-HMAC-SHA-256 (RFC 8018), LEN bytes.  0 iterations are done as 1.
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
-    let mac = Hmac::new(password);
-    let mut out = Vec::with_capacity(len);
-    let mut block = 1u32;
-    while out.len() < len {
-        let mut m = salt.to_vec();
-        m.extend(block.to_be_bytes());
-        let mut u = mac.mac(&m);
-        let mut t = u;
-        for _ in 1..iterations.max(1) {
-            u = mac.mac(&u);
-            for (x, y) in t.iter_mut().zip(u) {
-                *x ^= y;
+    // autorewritten
+    let hmac = Hmac::new(password);
+    let mut out = vec![0; len];
+    // Each 32 bytes are the XOR of a chain of MACs, which starts from the
+    // salt and the block's number, counted from 1.
+    for (number, block) in (1u32..).zip(out.chunks_mut(32)) {
+        let mut link = hmac.mac(&[salt, &number.to_be_bytes()].concat());
+        let mut sum = link;
+        for _ in 1..iterations {
+            link = hmac.mac(&link);
+            for (s, l) in sum.iter_mut().zip(link) {
+                *s ^= l;
             }
         }
-        out.extend_from_slice(&t[..(len - out.len()).min(32)]);
-        block += 1;
+        block.copy_from_slice(&sum[..block.len()]);
     }
     out
 }

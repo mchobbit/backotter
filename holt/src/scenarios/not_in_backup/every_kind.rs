@@ -116,7 +116,6 @@ fn each_type_of_content_has_a_row() {
     iso[0x8001..0x8006].copy_from_slice(b"CD001");
     let pool = zfs::pack::vdev(64 * MIB, &pool("old", 9, 0, "sdk1"));
     let array = md::sample::v1(64 * MIB, 4096, "h:0", 1, 0, 0);
-    let only_noted = "only a note says that it comes back empty: asked of the user, 2026-12-28";
     let rows: Vec<(&str, Vec<u8>, What)> = vec![
         ("ext2", ext(0, 0), Refused),
         ("ext3", ext(4, 0), Refused),
@@ -160,8 +159,8 @@ fn each_type_of_content_has_a_row() {
             Stopped(Code::Unsupported),
         ),
         ("vfat", fat::sample::fat32(1 << 17, 1, "FAT"), Refused),
-        ("ntfs", ntfs(), Gap(only_noted)),
-        ("exfat", exfat(), Gap(only_noted)),
+        ("ntfs", ntfs(), Refused),
+        ("exfat", exfat(), Refused),
         ("iso9660", iso, Stopped(Code::Unsupported)),
         ("swap", misc::sample::swap(64, ""), Exempt("swap")),
         (

@@ -133,18 +133,18 @@ fn empties(v: &Value, dev: &str) -> Vec<String> {
     n
 }
 
-/// Each kind of device: what the dump says, what the plan of a restore in place
-/// refuses, by which names it goes on, and what isn't refused: another disk, a
-/// blank one, what an earlier restore left, and a dump that has no name for it.
-#[test]
-fn what_only_udev_names_is_refused_in_place_on_any_system() {
-    type Case = (
-        On,
-        &'static str,
-        &'static [&'static str],
-        [&'static str; 3],
-        &'static str,
-    );
+/// A place, its device's name and each that `--accept-empty` takes, what becomes of it
+/// (by the dump, by the plan's problem, once accepted), and what is known of it (empty: it
+/// is the dump's).
+type Case = (
+    On,
+    &'static str,
+    &'static [&'static str],
+    [&'static str; 3],
+    &'static str,
+);
+
+fn places() -> [Case; 4] {
     const LEFT: [&str; 3] = [
         "a restore leaves its partition empty",
         "erase it and leave its partition EMPTY",
@@ -160,13 +160,164 @@ fn what_only_udev_names_is_refused_in_place_on_any_system() {
         "erase it and leave its LUKS container EMPTY",
         "with its LUKS container left empty",
     ];
-    let cases: [Case; 4] = [
+    [
         (Part, "sdk1", &["sdk1"], LEFT, ""),
         (Luks, "dm-42", &["dm-42", "mine"], LOCKED, ""),
         (LuksOnLv, "dm-42", &["dm-42", "mine"], LOCKED, " may"),
         (Md, "md0", &["md0"], SOME, ""),
-    ];
-    for (on, name, names, [left, then, accepted], unsure) in cases {
+    ]
+}
+
+/// An NTFS or exFAT that nothing had mounted (the user, 2026-12-28), wherever it can be:
+/// refused in place, with no word of mounting it or making it anew, as load doesn't make
+/// one.  Not on a blank disk, nor after an earlier restore, which left the place empty.
+#[test]
+fn an_idle_ntfs_or_exfat_is_refused_in_place_on_any_system() {
+    for (on, name, names, [left, then, accepted], unsure) in places() {
+        for (ty, mut fs) in [("ntfs", ntfs()), ("exfat", exfat())] {
+            // (As small as each place is.)
+            if ty == "ntfs" {
+                fs[0x28..0x30].copy_from_slice(&81_919u64.to_le_bytes());
+            } else {
+                fs[72..80].copy_from_slice(&81_920u64.to_le_bytes());
+            }
+            let what = format!("{on:?} {ty}");
+            let (t, v) = dumped(on, &fs, ty);
+            let called = if name == "dm-42" {
+                "dm-42 (mine)"
+            } else {
+                name
+            };
+            assert_eq!(
+                warned(&v, called),
+                [format!(
+                    "{called} holds {ty} that nothing had mounted: no backup of files has what is on it, and {left}; if it holds data, back it up another way"
+                )],
+                "{what}"
+            );
+            let (it, args) = (itself(&t, &DISKS), in_place(&DISKS));
+            let p = only_copies(&v, &it, &args, &[]);
+            assert_eq!(p.len(), 1, "{what}: {p:?}");
+            let copy = if unsure.is_empty() { "is" } else { "may be" };
+            let says = format!(
+                "but {NOWHERE}: this {copy} its only copy, and the restore would {then}; back it up another way (or copy off what it holds), then give --accept-empty {name} to restore onto /dev/vdd {accepted}"
+            );
+            assert!(p[0].text.ends_with(&says), "{what}: {}", p[0].text);
+            assert!(p[0].text.contains(&format!("its {ty} is on ")), "{what}");
+            let field = |k: &str| p[0].str_field(k).unwrap_or("none");
+            assert_eq!(["dev", "type", "target"].map(field), [name, ty, "vdd"]);
+            assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{what}");
+            assert_eq!(p[0].field("left_empty"), Some(&Value::Bool(true)));
+            assert_eq!(p[0].field("unrecognised"), None);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(load(&v, &it, &args).0, EXIT_PLAN_PROBLEMS, "{what}");
+            let blank = rescue(&["vdc", "vdd"]);
+            let on_blank = load(&v, &blank, &args);
+            assert_eq!(on_blank.0, EXIT_OK, "{what}: {}", on_blank.1);
+            // (By `mine` only where it is on LVM, as any filesystem.)
+            for n in names.iter().filter(|n| on != Luks || **n == name) {
+                let accept = [&args[..], &["--accept-empty", n]].concat();
+                for t in [&it, &blank] {
+                    let (code, text) = load(&v, t, &accept);
+                    assert_eq!(code, EXIT_OK, "{what} {n}: {text}");
+                }
+            }
+            // An older dump goes by its mounts.
+            let mut old = v.clone();
+            if let Some(Value::Obj(kv)) = old.at_mut(&["storage"]) {
+                kv.retain(|(k, _)| k != "backup_sources");
+            }
+            let owned = in_place(&DISKS);
+            assert_eq!(only_copies(&old, &it, &owned, &[]).len(), 1, "{what}");
+            // (Which LVM it is can't be told, so that one is asked about again.)
+            if on != LuksOnLv {
+                let after = match on {
+                    Part => vec![0u8; 64 * MIB],
+                    Luks => container(8),
+                    _ => member(1_800_000_000),
+                };
+                std::fs::write(it.p("/dev/vdd1"), after).unwrap();
+                assert_eq!(only_copies(&v, &it, &owned, &[]).len(), 0, "{what}");
+            }
+        }
+    }
+}
+
+/// One on an LV is in the backup byte for byte; on a partition of an md array the array
+/// is refused; under a partition type of an ESP it is no ESP; and what was mounted is as
+/// it was: not refused, and a note says that its place comes back empty.
+#[test]
+fn an_ntfs_on_an_lv_or_an_arrays_partition_or_mounted() {
+    let args = in_place(&DISKS);
+    let of = |t: &Tree| {
+        let v = run(t, true, FakeRunner::default());
+        let p = only_copies(&v, &itself(t, &DISKS), &args, &[]);
+        (v, p)
+    };
+    let new = || machine("not-in-backup-ntfs", "", "");
+    let t = new();
+    Lv.put(&t, &ntfs(), "ntfs");
+    let (v, p) = of(&t);
+    assert_eq!((p.len(), warned(&v, "nas/old").len()), (0, 0), "{p:?}");
+
+    let t = new();
+    MdPart.put(&t, &ntfs(), "ntfs");
+    let (v, p) = of(&t);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(p[0].text.contains("md0p1 (ntfs)"), "{}", p[0].text);
+    assert_eq!(
+        warned(&v, "md0p1"),
+        [
+            "md0p1 holds ntfs that nothing had mounted: no backup of files has what is on it, and a restore puts nothing of it back; if it holds data, back it up another way"
+        ]
+    );
+
+    let t = new();
+    let mut esp = mbr_disk(&ntfs());
+    esp[446 + 4] = 0xef;
+    data_disk(&t, "sdk", (8, 160), &esp);
+    assert_eq!(of(&t).1.len(), 1);
+
+    // (ntfs-3g's mount has no device number of the disk's.)
+    for mount in ["8:161 / /srv rw - ntfs3", "0:90 / /srv rw - fuseblk"] {
+        let t = new();
+        Part.put(&t, &ntfs(), "ntfs");
+        mounted(&t, &format!("990 1 {mount} /dev/sdk1 rw"));
+        let (v, p) = of(&t);
+        assert_eq!((p.len(), warned(&v, "sdk1").len()), (0, 0), "{p:?}");
+        let notes = planned(&v).notes;
+        let says = "sdk1: ntfs isn't restored by BackOtter; the partition is left empty";
+        assert!(notes.iter().any(|n| n.starts_with(says)), "{notes:?}");
+    }
+}
+
+/// The other systems' dumps say too what was mounted; but not of which device a mount by
+/// `FreeBSD`'s FUSE (ntfs-3g) is, so there it isn't known.
+#[test]
+fn an_idle_ntfs_off_linux_is_one_too() {
+    for name in ["freebsd15", "netbsd11", "openbsd8"] {
+        let mut v = super::super::corpus_dump(name);
+        let part = v.at_mut(&["storage", "disks", "0", "partitions", "0"]);
+        let part = part.unwrap();
+        let ntfs = r#"{"type": "ntfs", "uuid": "0123456789ABCDEF"}"#;
+        part.put("content", crate::json::parse(ntfs).unwrap());
+        let dev = part.get_str("name").unwrap().to_string();
+        let lost = |v: &Value| planned(v).unbacked.iter().any(|x| x.dev == dev);
+        assert!(lost(&v), "{name} {dev}");
+        let fuse = r#"{"target": "/mnt/win", "source": "/dev/fuse", "fstype": "fusefs"}"#;
+        let mounts = v.at_mut(&["storage", "mounts"]);
+        let mounts = mounts.and_then(Value::as_array_mut).unwrap();
+        mounts.push(crate::json::parse(fuse).unwrap());
+        assert!(!lost(&v), "{name} {dev}");
+    }
+}
+
+/// Each kind of device: what the dump says, what the plan of a restore in place
+/// refuses, by which names it goes on, and what isn't refused: another disk, a
+/// blank one, what an earlier restore left, and a dump that has no name for it.
+#[test]
+fn what_only_udev_names_is_refused_in_place_on_any_system() {
+    for (on, name, names, [left, then, accepted], unsure) in places() {
         for (ty, fs) in [("BitLocker", bitlocker()), ("reiserfs", reiserfs())] {
             // (On a volume its boot sector reads as a broken MBR, which load
             // refuses anywhere.)

@@ -1371,7 +1371,7 @@ pub fn is_erased(at: &str) -> String {
 pub fn boot_area_change(dev: &str) -> String {
     format!("{dev}: its boot files or boot code aren't restored, as the backup has no copy of them.")
 }
-/// An accepted one that bko-holt doesn't recognise (Review's changes).
+/// An accepted one that bko-holt doesn't recognise, or doesn't restore (Review's changes).
 pub fn is_gone(dev: &str) -> String {
     format!("{dev} is erased: what is on it isn't in the backup.")
 }
@@ -1699,15 +1699,17 @@ pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, way: Option<&str>, 
     )
 }
 /// `only_copy` of what bko-holt knows by its name alone (`unrecognised`): BitLocker,
-/// ReiserFS.  The restore makes nothing in its place.
-pub const UNKNOWN_CONTENT_TODO: &str = "If you can do without what is on it, let the restore erase it.  Else stop here: copy off what it holds, or back it up another way.";
-/// LACK: why the backup hasn't it; DEV: the device; TY: that name; DISK, UNREAD,
-/// UNDATED: as `pool_data`'s.
-pub fn unknown_content(lack: Lack, dev: &str, ty: Option<&str>, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+/// ReiserFS; or of a type that it doesn't restore (`left_empty`), NTFS or exFAT.  The
+/// restore makes nothing in its place.
+pub const UNMADE_CONTENT_TODO: &str = "If you can do without what is on it, let the restore erase it.  Else stop here: copy off what it holds, or back it up another way.";
+/// LACK: why the backup hasn't it; DEV: the device; TY: that name; KNOWN: it is of such
+/// a type; DISK, UNREAD, UNDATED: as `pool_data`'s.
+pub fn unmade_content(lack: Lack, dev: &str, ty: Option<&str>, known: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
     let (ty, it) = (ty.map(|t| format!(" ({t})")).unwrap_or_default(), "what is on it");
     let on = disk.unwrap_or("a disk this restore erases");
     let is = match unread {
         Some(why) => format!("It isn't known whether {it} is still on {on}: {why}.  This may be its only copy."),
+        None if undated && known => format!("Something like that is on {on} right now, and this may be its only copy."),
         None if undated => format!("Something that bko-holt doesn't recognise is on {on} right now, and this may be its only copy."),
         None => format!("It is on {on} right now, and that is its only copy."),
     };
@@ -1715,8 +1717,9 @@ pub fn unknown_content(lack: Lack, dev: &str, ty: Option<&str>, disk: Option<&st
         Lack::Unmounted | Lack::UnmountedApart => ", and nothing had it mounted or open when the backup was made, so the backup has nothing of it".to_string(),
         _ => format!(".  {}", lacks(lack, dev).0),
     };
+    let held = if known { "is a filesystem that BackOtter doesn't restore" } else { "held something that bko-holt doesn't recognise" };
     format!(
-        "{dev}{ty} held something that bko-holt doesn't recognise{why}.  {is}\n\n\
+        "{dev}{ty} {held}{why}.  {is}\n\n\
          If you go on, the restore erases it and puts nothing of it back.  Nothing can give it back after that.  To keep it, say No and copy off what it holds, or back it up another way.\n\n\
          Erase {it}?"
     )

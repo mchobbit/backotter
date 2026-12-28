@@ -552,7 +552,8 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     mounted nowhere or hidden by another mount: the pool is
                     made anew with those empty.  Or a partition, array or
                     container, mounted nowhere, whose content bko-holt knows
-                    by its name alone (BitLocker, ReiserFS): erased, and
+                    by its name alone (BitLocker, ReiserFS), or that it
+                    doesn't make (NTFS, exFAT): erased, and
                     nothing is made there.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:

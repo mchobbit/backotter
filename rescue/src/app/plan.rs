@@ -135,6 +135,13 @@ impl Problem {
     }
 }
 
+impl Problem {
+    /// Whether it is an `only_copy` of what the restore makes nothing in place of.
+    pub fn is_unmade(&self) -> bool {
+        self.code == "only_copy" && (self.unrecognised || self.left_empty) && self.seed_of.is_none()
+    }
+}
+
 impl Lack {
     /// (A bko-holt that says no `why` is from before it refused the others.)
     pub fn of(p: &Problem) -> Lack {
@@ -461,6 +468,8 @@ pub struct Problem {
     /// `only_copy`'s: bko-holt doesn't know what is there but by its name
     /// (BitLocker, ReiserFS), so the restore makes nothing in its place.
     pub unrecognised: bool,
+    /// `only_copy`'s: an NTFS or exFAT, which the restore doesn't make either.
+    pub left_empty: bool,
     /// `only_copy`'s, where it is of several LVs: each one's own, the first
     /// being the one that the other fields are of.
     pub lvs: Vec<Problem>,
@@ -529,6 +538,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
         unrecognised: p.get_bool("unrecognised") == Some(true),
+        left_empty: p.get_bool("left_empty") == Some(true),
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         partitions: strs(p, "partitions"),
         datasets: p.arr_at(&["datasets"]).iter().filter_map(|d| st(d, "name")).collect(),

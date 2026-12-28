@@ -650,6 +650,10 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
     let mut v = plain.clone();
     let list = vec!["sdk1 (ntfs, UUID 0123456789ABCDEF)", "/data"];
     v.at_mut(&["storage"]).unwrap().put("left_out", list);
+    // (It marks the device too.)
+    let disks = v.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+    let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", true);
 
     let on = |v: &Value, t: &Tree, extra: &[&str]| -> Vec<String> {
         let p = only_copy(v, t, extra);
@@ -673,7 +677,9 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
         // (The system's old disk is on vdb.)
         let all = if asks { vec!["/dev/vdb", "/dev/vdc"] } else { vec!["/dev/vdb"] };
         assert_eq!(on(&v, &t, &[]), all, "{name}");
-        assert_eq!(on(&plain, &t, &[]), [""; 0], "{name}");
+        // (Without the list, what nothing had mounted is asked about by itself.)
+        let itself = if name == "its" { vec!["sdk1"] } else { vec![] };
+        assert_eq!(on(&plain, &t, &[]), itself, "{name}");
         assert_eq!(on(&v, &t, &["--accept-empty", "/dev/vdb"]), all[1..], "{name}");
         let both = ["--accept-empty", "/dev/vdb", "--accept-empty", "/dev/vdc"];
         assert_eq!(on(&v, &t, &both), [""; 0], "{name}");

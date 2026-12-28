@@ -1104,8 +1104,8 @@ impl App {
                 if apart { s::ONLY_COPY_LVS_APART_TODO } else { s::ONLY_COPY_LVS_TODO }.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
-            } else if fs.is_some() && x.code == "only_copy" && x.unrecognised {
-                s::UNKNOWN_CONTENT_TODO.to_string()
+            } else if fs.is_some() && x.is_unmade() {
+                s::UNMADE_CONTENT_TODO.to_string()
             } else if fs.is_some() && x.code == "only_copy" {
                 s::only_copy_todo(lack, way_of(x).as_deref())
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -1201,7 +1201,7 @@ impl App {
         let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
         if (!plan::Lack::of(x).empties() || !x.partitions.is_empty()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_part.push(dev.to_string());
-        } else if x.unrecognised && x.seed_of.is_none() && self.accept_empty.iter().any(|d| d == dev) {
+        } else if x.is_unmade() && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_gone.push(dev.to_string());
         }
         g
@@ -1241,9 +1241,9 @@ impl App {
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
             let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref(), x.undated, lack.apart());
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
-        } else if x.unrecognised && x.code == "only_copy" && x.seed_of.is_none() {
+        } else if x.is_unmade() {
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            (s::ONLY_COPY_TITLE, s::unknown_content(lack, &dev, ty.as_deref(), disk().as_deref(), why.as_deref(), x.undated), s::BTN_ERASE_IT)
+            (s::ONLY_COPY_TITLE, s::unmade_content(lack, &dev, ty.as_deref(), x.left_empty, disk().as_deref(), why.as_deref(), x.undated), s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));

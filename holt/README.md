@@ -676,7 +676,9 @@ hand, then `--only boot`.
   on it (BitLocker, ReiserFS) and nothing had it in use: `dump` warns that no
   backup has that, and `load` refuses to erase it on the source's own disk
   until `--accept-empty` names it.  A whole disk needs no target, so only a
-  restore of another disk onto it is refused.
+  restore of another disk onto it is refused.  An NTFS or exFAT (Windows'
+  partition) that nothing had mounted is warned of and refused in the same way:
+  `load` doesn't make those, and leaves their place empty.
 - What no backup of files has of an imported ZFS pool: its volumes (a Proxmox
   virtual machine's disk) and the datasets that nothing had mounted, or that
   another mount hid.  A restore destroys the pool and makes it anew, so onto

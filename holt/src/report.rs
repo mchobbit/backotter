@@ -2624,6 +2624,37 @@ fn warn_unknown(sys: &Sys, ctx: &Ctx<'_>, out: &mut Value) {
     }
 }
 
+/// A warning for each NTFS and exFAT in OUT, the report, that nothing had mounted, as
+/// load refuses to erase it in place (`unbacked::idle_left_empty`).  Not of what
+/// `warn_unmounted` has said, beside an own tree.
+fn warn_idle_left_empty(sys: &Sys, out: &Value) {
+    use crate::load::{apart, layout::Layout, unbacked};
+    let lists = ["disks", "md_arrays", "dm_devices"].into_iter();
+    let devs = lists.flat_map(|k| out.arr_at(&["storage", k]));
+    let devs = devs.flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"])));
+    let of = |d: &Value, k: &str| d.str_at(&["content", k]).map(str::to_string);
+    let is = |d: &&Value| of(d, "type").is_some_and(|t| unbacked::LEFT_EMPTY.contains(&&*t));
+    let all: Vec<&Value> = devs.filter(is).collect();
+    let layout = (!all.is_empty()).then(|| Layout::from_json(out.clone()).ok());
+    let Some(l) = layout.flatten() else {
+        return;
+    };
+    for d in all {
+        let n = d.get_str("name").unwrap_or_default();
+        if !unbacked::idle_left_empty(&l, n) || unbacked::extra_unmounted(&l, n).is_some() {
+            continue;
+        }
+        let label = of(d, "label").map(|l| format!(" \"{l}\""));
+        sys.warn(format!(
+            "{} holds {}{} that nothing had mounted: no backup of files has what is on it, and {}; if it holds data, back it up another way",
+            apart::shown(&l, n),
+            of(d, "type").unwrap_or_default(),
+            label.unwrap_or_default(),
+            unbacked::left(&l, n)
+        ));
+    }
+}
+
 /// A warning for the disks that have one WWN: one disk by two paths (and no
 /// multipath map over them), a copy, or two that were given one.  Nothing
 /// tells these apart for sure, so the dump has them all: a disk left out of
@@ -4914,6 +4945,7 @@ pub fn build_with(
     warn_over_gpt(sys, &ctx, &out, &unshown);
     warn_unknown_disks(sys, &ctx, &mut out);
     warn_unknown(sys, &ctx, &mut out);
+    warn_idle_left_empty(sys, &out);
     // Gentoo's grub-install would go to the wrong place without the ESP: load
     // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
     // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.

@@ -152,30 +152,6 @@ fn an_unmounted_esp_without_files_beside_an_own_tree_is_not_refused() {
     }
 }
 
-/// On an ordinary system an unmounted NTFS is left as it was: the plan's note
-/// says that its partition is left empty, and nothing else is said of it.
-#[test]
-fn an_unmounted_ntfs_elsewhere_is_said_by_the_plan_alone() {
-    let t = machine("not-in-backup-ntfs", "", "");
-    data_disk(&t, "sdk", (8, 160), &mbr_disk(&ntfs()));
-    let v = run(&t, true, FakeRunner::default());
-    assert_eq!(warned(&v, "sdk1"), Vec::<String>::new());
-    let disks = [("sda", "vdc"), ("sdk", "vdd")];
-    let (on, args) = (itself(&t, &disks), in_place(&disks));
-    assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0);
-    let p = problems(&v, &on, &args, &["--accept-empty", "sdk1"]);
-    assert!(
-        p.iter()
-            .any(|p| p.text.starts_with("--accept-empty sdk1: "))
-    );
-    let notes = planned(&v).notes;
-    let notes: Vec<&String> = notes.iter().filter(|n| n.starts_with("sdk1")).collect();
-    assert_eq!(
-        notes,
-        ["sdk1: ntfs isn't restored by BackOtter; the partition is left empty"]
-    );
-}
-
 /// The system's own ESP isn't taken for another's, wherever it is mounted, or
 /// if it isn't, and whatever else is: a mounted ESP is then the one that the
 /// dump took for the system's.  Nothing is said to come back empty of it, by

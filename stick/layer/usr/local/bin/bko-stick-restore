@@ -59,8 +59,9 @@
 #                         dataset that was mounted nowhere, or hidden by
 #                         another mount (only_copy): DEV is its device or
 #                         name, or that volume or dataset; one with content
-#                         that bko-holt knows by its name alone, BitLocker
-#                         (only_copy): erased, and nothing is made there; one
+#                         that bko-holt knows by its name alone (BitLocker) or
+#                         doesn't restore (NTFS, exFAT), only_copy: erased,
+#                         and nothing is made there; one
 #                         that the system mounts and bko-holt recognises
 #                         nothing on (fs_unrecognised, never /); an LV that
 #                         wasn't active (lv_unread) and a raw volume that
@@ -926,14 +927,16 @@ for p in problems:
         keep = "copy off what %s, or back %s up another way: a new backup of this system wouldn'"'"'t have %s, mounted or not" % (hold, them, them) if apart else "mount %s, then back up again, or copy off what %s" % (them, hold)
         said[dev] = "%s  %s their only copy.  The restore makes %s anew without partitions, and may erase what was on %s.  To keep those files, answer no, %s." % (has, where, dev, them, keep)
         continue
-    # What bko-holt knows by its name alone (BitLocker, ReiserFS): the restore
-    # makes nothing in its place.
-    if code == "only_copy" and p.get("unrecognised") is True and not c(p.get("seed_of")):
+    # What bko-holt knows by its name alone (BitLocker, ReiserFS), or doesn'"'"'t restore
+    # (left_empty: NTFS, exFAT): the restore makes nothing in its place.
+    known = p.get("left_empty") is True
+    if code == "only_copy" and (p.get("unrecognised") is True or known) and not c(p.get("seed_of")):
         gone.add(dev)
         on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
         where = "It isn'"'"'t known whether that is still on %s: %s.  This may be" % (on, c(p.get("unread"), 200)) if p.get("unread") else "Something like that is on %s now, and this may be" % on if p.get("undated") is True else "It is on %s now, and that is" % on
         none = ", and nothing had it mounted or open when the backup was made, so the backup has nothing of it" if why == "unmounted" else ".  " + lacks(why, dev, "none of its files")
-        said[dev] = "%s%s held something that bko-holt doesn'"'"'t recognise%s.  %s its only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds, or back it up another way." % (dev, " (%s)" % ty if ty else "", none, where)
+        held = "is a filesystem that BackOtter doesn'"'"'t restore" if known else "held something that bko-holt doesn'"'"'t recognise"
+        said[dev] = "%s%s %s%s.  %s its only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds, or back it up another way." % (dev, " (%s)" % ty if ty else "", held, none, where)
         continue
     several = len(c(p.get("seed_of"), 4096).split()) > 1
     built = "%s is a seed device: %s again" % (dev, "several btrfs are built on it, and the restore does not build those" if several else "another btrfs is built on it, and the restore does not build that")

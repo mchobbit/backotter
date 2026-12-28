@@ -1729,6 +1729,13 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertTrue(w.endswith(end), w)
         self.assertNotIn("anew", w)
 
+    def test_a_type_that_backotter_does_not_restore_in_plain_words(self):
+        """only_copy with left_empty (NTFS, exFAT; the user, 2026-12-28)."""
+        self.plan({"code": "only_copy", "text": "x", "dev": "sda3", "target": "sdb", "type": "ntfs", "mount": "", "why": "unmounted", "way": None, "left_empty": True})
+        r = self.run_bash(["sda3"], "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")
+        self.assertEqual(self.words(r), ["sda3 (ntfs) is a filesystem that BackOtter doesn't restore, and nothing had it mounted or open when the backup was made, so the backup has nothing of it.  It is on /dev/sdb now, and that is its only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds, or back it up another way."], r.stdout + r.stderr)
+        self.assertIn("Erased (--accept-empty): sda3 (ntfs)", r.stdout)
+
     def test_a_seed_device_in_plain_words(self):
         """only_copy with seed_of (QA 66), a btrfs's seed device: the backup
         has the files, as the btrfs built on it shows them."""

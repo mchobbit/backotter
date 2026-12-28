@@ -21,8 +21,8 @@ A kind or list that is written in another way isn't seen. For a list, the row on
 what it is for: it proves nothing of a restore. And there is one place for each kind (a
 partition of a data disk on an ordinary system), not each combination.
 
-**Known gaps** (also in the table): an unmounted NTFS or exFAT on an ordinary system (the
-question at the end), and an unmounted RedoxFS, where the rescue system has `redoxfs-mkfs`.
+**Known gap** (also in the table): an unmounted RedoxFS, where the rescue system has
+`redoxfs-mkfs`.
 
 ## 1. The rule
 
@@ -198,6 +198,26 @@ warns. In place, that is refused:
 - An older dump has no such record, so nothing changes for it: a note says that the
   partition comes back empty.
 
+**NTFS and exFAT** (`DECISION(only-copy-ntfs-exfat)`; user, 2026-12-28: refuse them
+too). BackOtter recognises these but doesn't make them: a restore leaves their partition
+or LUKS container empty. So one that nothing had mounted, and that no backup source has, is
+refused in place on any system but SteamOS, as it was beside an own tree before: on a
+partition, a whole disk, an md array or in open LUKS (`idle_left_empty` in unbacked.rs).
+On an LV it is in the backup byte for byte. A partition of an md array is refused by its
+array, as any type is.
+- The dump warns of it, in the words for BitLocker.
+- What to do is "back it up another way (or copy off what it holds)", never "mount it".
+  The problem has `left_empty`: true, so that bko-rescue and the stick don't say that it is
+  made anew.
+- An older dump has the type already, so this works with old backups too. A second restore
+  isn't refused: the place is blank then.
+- The BSDs' dumps say what was mounted too, but only Linux's dump warns. A FUSE mount on
+  FreeBSD (ntfs-3g) doesn't say of which device it is: with one there, only the note.
+- **Mounted, it is as before:** the backup has its files, and a note says that its
+  partition is left empty. A restore in place isn't refused, puts nothing of it back, and
+  mounts nothing there: what the backup has of it is to be restored by hand. On a system
+  whose backup is its own tree the files aren't in the backup, and it is refused.
+
 **Older dumps:** without `backup_sources` the mounts decide; without what was mounted
 (Sculpt's too), nothing is refused, as today; without `vdev_guid`, `undated`. So too what is
 in a LUKS container or md array whose `format_id` or creation time the dump lacks: before,
@@ -246,11 +266,3 @@ Tests:
 - In a closed LUKS container on md on an LV nothing is refused: the restore doesn't
   clear it.
 - Scripts that restore a Proxmox server in place will stop until they accept it.
-
-**Question for the user.** On an ordinary system an unmounted NTFS or exFAT partition is
-still erased in place with only a note ("ntfs isn't restored by BackOtter; the partition
-is left empty"), and the dump doesn't warn of it. Beside an own tree it is refused. By the
-rule it should be refused everywhere: Windows without BitLocker is as lost as Windows with
-it. It wasn't among the types named for step 5, and a test says that the note alone is
-meant, so it isn't changed. No recorded machine has one. Suggested: refuse it too. The
-code for it is there (`LEFT_EMPTY` in unbacked.rs).

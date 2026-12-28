@@ -873,6 +873,41 @@ pub(crate) fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str
     }
 }
 
+/// Whether SRC holds an NTFS or exFAT that nothing had mounted when the dump was made,
+/// and that is in no backup: not as a source, nor byte for byte (a raw volume or
+/// partition).  Not where something sits on it, or it has partitions (its table is what
+/// counts), nor on `SteamOS`, which says it itself.
+pub(crate) fn idle_left_empty(layout: &Layout, src: &str) -> bool {
+    // DECISION(only-copy-ntfs-exfat): a restore in place over an NTFS or exFAT that nothing had
+    // mounted, on any system, is refused until --accept-empty, as over any filesystem. Alternative:
+    // only a note, as before. User, 2026-12-28.
+    let there = |d: &Value| {
+        let ty = d.str_at(&["content", "type"]);
+        let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+        let nowhere = d.get("mounted_at").and_then(Value::as_array);
+        ty.is_some_and(|t| LEFT_EMPTY.contains(&t))
+            && nowhere.is_some_and(Vec::is_empty)
+            && ["holders", "partitions"]
+                .iter()
+                .all(|k| d.arr_at(&[k]).is_empty())
+            && !["raw_volume", "raw_partition", "esp_image"]
+                .iter()
+                .any(|k| set(k))
+    };
+    let recorded = |k: &str| layout.v.at(&["storage", k]).and_then(Value::as_array);
+    // (`FreeBSD`'s mounts by FUSE, as ntfs-3g makes, don't say of which device.)
+    let fuse = |m: &Value| m.get_str("source") == Some("/dev/fuse");
+    let known = match recorded("mounts") {
+        Some(m) if m.iter().any(fuse) => false,
+        Some(m) if !m.is_empty() => true,
+        _ => recorded("backup_sources").is_some(),
+    };
+    known
+        && layout.device(src).is_some_and(there)
+        && !source_devices(layout).iter().any(|x| x == src)
+        && super::steamos::of(&layout.v).is_none()
+}
+
 /// What a restore does to SRC, which load makes nothing on, as the dump says
 /// it.
 pub(crate) fn left(layout: &Layout, src: &str) -> &'static str {
@@ -1692,8 +1727,11 @@ impl Unbacked {
     fn nowhere(layout: &Layout, src: &str, unread: &str) -> Self {
         let (then, accepted) = becomes(layout, src);
         let (line, mount) = fstab_line(layout, src);
-        // (Mounted, one beside an own tree is in no backup either: `extra`.)
+        // (Mounted, one beside an own tree is in no backup either: `extra`.  And load
+        // doesn't make an NTFS again.)
         let tree = own_tree(&layout.v);
+        let ty = layout.content(src).and_then(|c| s(c, "type"));
+        let made = ty.is_none_or(|t| !LEFT_EMPTY.contains(&t.as_str()));
         let and = tree.map_or_else(String::new, |(os, tree)| {
             format!(", and the backup of {os} is its own tree, {tree}")
         });
@@ -1704,7 +1742,7 @@ impl Unbacked {
             why: format!("{unread}{line}{and}, so no backup of files has what is on it"),
             copy: "its only copy",
             then: then.to_string(),
-            way: tree.is_none().then(|| "mount it".to_string()),
+            way: (tree.is_none() && made).then(|| "mount it".to_string()),
             accepted,
         }
     }
@@ -2100,7 +2138,7 @@ pub(crate) fn only_copy_problems(
         if disk_of(layout, src).is_none() && !beside_the_tree(layout, src) && !unmarked {
             let c = c.unwrap_or(&Value::Null);
             let p = stacked_only_copy(layout, sys, &wiped, x, (c, &ty));
-            out.extend(p.map(|p| marked(p, holds)));
+            out.extend(p.map(|p| marked(p, holds, &ty)));
             continue;
         }
         let Some((t, held)) = held_of(layout, sys, &wiped, x, c, holds) else {
@@ -2136,7 +2174,7 @@ pub(crate) fn only_copy_problems(
                 )
             }
         };
-        let mut p = marked(x.problem(text, &dev, t, &ty), holds);
+        let mut p = marked(x.problem(text, &dev, t, &ty), holds, &ty);
         match &held {
             Ok((_, is)) if !is.sure => p = p.with("undated", true),
             Ok(_) => {}
@@ -2153,11 +2191,15 @@ pub(crate) fn only_copy_problems(
     out
 }
 
-/// P, with `unrecognised` where it HOLDS what no probe knows: no filesystem is
-/// made there again, and mounting it may not help.
-fn marked(p: Problem, holds: Option<&Holds>) -> Problem {
+/// P, of a filesystem of type TY, with `unrecognised` where it HOLDS what no probe
+/// knows, or `left_empty` where load doesn't make that type: no filesystem is made there
+/// again, and mounting it may not help.
+fn marked(p: Problem, holds: Option<&Holds>, ty: &str) -> Problem {
     match holds {
         Some(Holds::Unknown(_)) => p.with("unrecognised", true),
+        _ if LEFT_EMPTY.contains(&ty) && p.field("way").is_none_or(Value::is_null) => {
+            p.with("left_empty", true)
+        }
         _ => p,
     }
 }
@@ -2942,6 +2984,7 @@ impl Builder<'_> {
                 };
                 let lost = self.unbacked(n, c);
                 lost.is_some_and(|(_, _, mounted)| !mounted)
+                    || idle_left_empty(self.layout, n)
                     || self.lost_lv(n, c).is_some()
                     || hidden()
             })
@@ -3369,7 +3412,10 @@ impl Builder<'_> {
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
         self.unbacked.extend(self.partly_mounted(src));
         if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
-            self.unbacked.extend(Unbacked::beside(self.layout, src));
+            let idle = || idle_left_empty(self.layout, src);
+            let lost = Unbacked::beside(self.layout, src);
+            let lost = lost.or_else(|| idle().then(|| Unbacked::unmounted(self.layout, src)));
+            self.unbacked.extend(lost);
             return;
         }
         let Some((devs, at, mounted)) = self.unbacked(src, c) else {

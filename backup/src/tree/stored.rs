@@ -1378,7 +1378,8 @@ mod tests {
     /// file manager when the run dumped.  Restored onto the machine's own disks
     /// the plan asks before it wipes them, as it does when nothing had it
     /// mounted, and load makes nothing of it.  So with what setup left out on a
-    /// disk that it doesn't record, which no run's dump has.
+    /// disk that it doesn't record, which no run's dump has: then the list
+    /// doesn't name the Windows, and load asks about that too.
     #[test]
     fn what_was_left_out_is_not_wiped_unasked() {
         let two = |name: &str, a: &str, b: &str, mountinfo: &str| {
@@ -1422,7 +1423,11 @@ mod tests {
             let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
             let kept = stored(&l, &setup);
             assert_eq!(texts(kept.arr_at(LEFT_OUT)), [says]);
-            assert_eq!(only_copies(&kept, &here, args), ["/dev/vdb", "/dev/vdc"]);
+            let mut asks = vec!["/dev/vdb", "/dev/vdc"];
+            if path.is_some() {
+                asks.insert(0, "sdb1");
+            }
+            assert_eq!(only_copies(&kept, &here, args), asks, "{says}");
         }
     }
 

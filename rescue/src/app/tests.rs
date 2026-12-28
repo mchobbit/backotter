@@ -4144,7 +4144,7 @@ fn what_bko_holt_does_not_recognise_is_erased_only_on_a_yes() {
             }
             assert!(!q.contains("anew"), "{q}");
             let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
-            let todo = if p.unread.is_some() { s::UNREAD_TODO } else { s::UNKNOWN_CONTENT_TODO };
+            let todo = if p.unread.is_some() { s::UNREAD_TODO } else { s::UNMADE_CONTENT_TODO };
             assert!(help.contains(&one_spaced(todo)), "{help}");
             let accepted = if yes { vec!["sda3"] } else { vec![] };
             assert_eq!(t.app.accept_empty, accepted);
@@ -4166,6 +4166,27 @@ fn what_bko_holt_does_not_recognise_is_erased_only_on_a_yes() {
     let mut seen = t.app.changes(&plan::Plan::default());
     seen.retain(|c| c.contains("sda3"));
     assert_eq!(seen, ["sda3 is erased: what is on it isn't in the backup."]);
+}
+
+/// An NTFS or exFAT (the user, 2026-12-28) isn't made anew either, and nothing says to
+/// mount it.
+#[test]
+fn what_backotter_does_not_restore_is_erased_only_on_a_yes() {
+    let json = r#"{"code": "only_copy", "text": "x", "dev": "sda3", "target": "sdb", "type": "ntfs", "mount": "", "why": "unmounted", "way": null, "left_empty": true}"#;
+    let maybe = json.replace(r#""left_empty""#, r#""undated": true, "left_empty""#);
+    for (json, says) in [(json, "right now, and that is its only copy."), (&maybe, "Something like that is on")] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        let mut t = disks_t("app-lovelace", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+        ui.done();
+        let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+        for s in ["sda3 (ntfs) is a filesystem that BackOtter doesn't restore, and nothing had it mounted or open", says, "erases it and puts nothing of it back", "copy off what it holds"] {
+            assert!(q.contains(s), "{s:?}: {q}");
+        }
+        assert!(!q.contains("anew") && !q.contains("recognise") && !q.contains("mount it"), "{q}");
+        assert_eq!(t.app.accept_empty_gone, ["sda3"]);
+    }
 }
 
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has

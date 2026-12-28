@@ -132,16 +132,21 @@ impl Chrome {
     }
 }
 
-/// A list of things to do: Enter picks the row with the focus.  Each
-/// item is a tag and a description, the tags lined up.
-/// An item's tag may hold newlines: it then takes a row a line (the Disks
-/// overview's old disks).  Enter on the list picks the row with the focus
-/// (`Answer::Ok`), whatever the buttons.
+/// What OK says on a list with nothing chosen yet.
+const PICK_FIRST: &str = "Pick one first: move to it with the arrows.";
+
+/// A list of things to do.  Enter on the list picks the row with the
+/// focus (`Answer::Ok`), whatever the buttons.
+///
+/// Each item is a tag and a description, the tags lined up.  A tag may
+/// hold newlines: it then takes a row a line (the Disks overview's old
+/// disks).
 #[derive(Clone, Debug)]
 pub struct Menu {
     pub chrome: Chrome,
     pub text: Clean,
     pub items: Vec<(Clean, Clean)>,
+    /// The row the focus starts on.
     pub start: usize,
     /// The focus starts on this button instead of the list.
     pub focus_button: Option<usize>,
@@ -158,6 +163,7 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(chrome: Chrome, text: Clean, items: Vec<(Clean, Clean)>) -> Menu {
+        // autorewritten
         Menu {
             chrome,
             text,
@@ -175,13 +181,14 @@ impl Menu {
 
 /// A list of one choice, where the choice follows the focus: the row
 /// with the focus is the one marked `(*)` (rescue-screens.md,
-/// "Conventions").  With `chosen` None nothing is marked until an arrow
-/// moves the focus onto a row, and OK says `none` until then.
+/// "Conventions").
 #[derive(Clone, Debug)]
 pub struct Radio {
     pub chrome: Chrome,
     pub text: Clean,
     pub items: Vec<Clean>,
+    /// The row marked at first.  With None nothing is marked until an
+    /// arrow moves the focus onto a row, and OK says `none` until then.
     pub chosen: Option<usize>,
     pub none: Clean,
     pub after: Clean,
@@ -203,12 +210,13 @@ pub struct Radio {
 
 impl Radio {
     pub fn new(chrome: Chrome, text: Clean, items: Vec<Clean>, chosen: Option<usize>) -> Radio {
+        // autorewritten
         Radio {
             chrome,
             text,
             items,
             chosen,
-            none: Clean::ours("Pick one first: move to it with the arrows."),
+            none: Clean::ours(PICK_FIRST),
             after: Clean::default(),
             try_it: None,
             blocked: Vec::new(),
@@ -222,11 +230,11 @@ impl Radio {
 /// A list of one choice and a field to type instead, in one dialog (Type
 /// a location with backups found: rescue-screens.md, "Type a location").
 /// The list is a radio list as `Radio`'s; `between` comes after it, then
-/// the field, then `after`.  The focus starts on the list (in the field
-/// with `focus_field`).  OK, or Enter
-/// on the field, answers what was typed when the field holds something
-/// and the focus isn't on the list; else the row chosen (`none` when
-/// there is none).
+/// the field, then `after`.
+///
+/// OK, or Enter on the field, answers what was typed when the field holds
+/// something and the focus isn't on the list; else the row chosen (it
+/// says `none` when there is none).
 #[derive(Clone, Debug)]
 pub struct Choose {
     pub chrome: Chrome,
@@ -237,7 +245,8 @@ pub struct Choose {
     pub between: Clean,
     /// What the field starts with.
     pub value: String,
-    /// The focus starts in the field (what was typed wasn't taken).
+    /// The focus starts in the field (what was typed wasn't taken), not
+    /// on the list.
     pub focus_field: bool,
     pub after: Clean,
     pub buttons: Vec<Button>,
@@ -245,12 +254,13 @@ pub struct Choose {
 
 impl Choose {
     pub fn new(chrome: Chrome, text: Clean, items: Vec<Clean>, chosen: Option<usize>) -> Choose {
+        // autorewritten
         Choose {
             chrome,
             text,
             items,
             chosen,
-            none: Clean::ours("Pick one first: move to it with the arrows."),
+            none: Clean::ours(PICK_FIRST),
             between: Clean::default(),
             value: String::new(),
             focus_field: false,
@@ -265,6 +275,36 @@ impl Choose {
 pub enum Chosen {
     Row(usize),
     Typed(String),
+}
+
+/// A row of a list whose Space cycles its choices (Advanced's
+/// filesystems): the first choice is what it was.
+#[derive(Clone, Debug)]
+pub struct CycleRow {
+    /// Before the choice: `/          ext4    ->  `.
+    pub label: Clean,
+    pub choices: Vec<Clean>,
+    /// The choice it starts on.
+    pub start: usize,
+    /// Shown under the list while the row has the focus (why a type
+    /// can't be had), wrapped.
+    pub note: Clean,
+}
+
+/// A list of such rows; OK answers each one's choice.
+#[derive(Clone, Debug)]
+pub struct Cycle {
+    pub chrome: Chrome,
+    pub text: Clean,
+    pub rows: Vec<CycleRow>,
+    pub after: Clean,
+    /// A row's state in words: on its first choice.
+    pub as_was: Clean,
+    /// The same, on another choice.
+    pub changed: Clean,
+    /// The same, with no other choice to have.
+    pub cant: Clean,
+    pub buttons: Vec<Button>,
 }
 
 /// The most a text box takes, in characters.
@@ -426,32 +466,6 @@ pub fn matches(typed: &str, expect: &str) -> bool {
     };
     let e = norm(expect);
     !e.is_empty() && norm(typed) == e
-}
-
-/// A row of a list whose Space cycles its choices (Advanced's
-/// filesystems): the first choice is what it was.
-#[derive(Clone, Debug)]
-pub struct CycleRow {
-    /// Before the choice: `/          ext4    ->  `.
-    pub label: Clean,
-    pub choices: Vec<Clean>,
-    pub start: usize,
-    /// Shown under the list while the row has the focus (why a type
-    /// can't be had), wrapped.
-    pub note: Clean,
-}
-
-#[derive(Clone, Debug)]
-pub struct Cycle {
-    pub chrome: Chrome,
-    pub text: Clean,
-    pub rows: Vec<CycleRow>,
-    pub after: Clean,
-    /// Each row's state in words: its first choice, another, none to have.
-    pub as_was: Clean,
-    pub changed: Clean,
-    pub cant: Clean,
-    pub buttons: Vec<Button>,
 }
 
 /// Yes or no.  `buttons` are any more after the two (a Back, a Shell).

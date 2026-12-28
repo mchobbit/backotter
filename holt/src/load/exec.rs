@@ -1589,6 +1589,12 @@ fn wipe_secret_files(sys: &Sys, files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What `run_core` returns where it fails with TEXT: after ERR, which has the
+/// warnings of the commands before, as the terminal gets them only from here.
+fn fail_with(out: String, err: String, text: &str) -> (u8, String, String) {
+    (EXIT_FAILED, out, err + &format!("bko-holt load: {text}\n"))
+}
+
 fn run_core(
     layout: &Layout,
     opts: &Options,
@@ -1613,11 +1619,7 @@ fn run_core(
     // holds one (J8): the shell is one key away from a detached load.
     if !opts.json && opts.commit {
         if let Some(holder) = lock_holder(sys) {
-            return (
-                EXIT_FAILED,
-                out,
-                format!("bko-holt load: {}\n", lock_held_text(holder)),
-            );
+            return fail_with(out, err, &lock_held_text(holder));
         }
     }
     // Under --json a --commit run takes the lock before its checks, so
@@ -1654,7 +1656,7 @@ fn run_core(
                 .set("pid", holder),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+            return fail_with(out, err, &text);
         }
         Some(Err(LockErr::Io(text))) => {
             ev.fail(
@@ -1669,7 +1671,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+            return fail_with(out, err, &text);
         }
         None => {}
     }
@@ -1706,7 +1708,7 @@ fn run_core(
             ),
             t0,
         );
-        return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+        return fail_with(out, err, &text);
     }
     let mut log = None;
     if opts.commit {
@@ -1834,7 +1836,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                return fail_with(out, err, &format!("{}: {e}", s.name()));
             }
         }
         // --through skips what's done already; --only does what it's told.
@@ -1900,7 +1902,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {text}\n"));
+            return fail_with(out, err, &text);
         }
         if let Some(boot) = ev.boot().filter(|_| opts.commit && s > Stage::Partition) {
             if status::partitioned_this_boot(sys, &boot) == status::ThisBoot::Yes {
@@ -1940,7 +1942,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+            return fail_with(out, err, &format!("boot: {text}"));
         }
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
@@ -2171,7 +2173,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, err + &format!("bko-holt load: {}: {e}\n", s.name()));
+                return fail_with(out, err, &format!("{}: {e}", s.name()));
             }
         }
         // Assemble or format makes what the copy is in anew (a text run with
@@ -2200,7 +2202,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: format: {e}\n"));
+                return fail_with(out, err, &format!("format: {e}"));
             }
         }
         // A new tree needs its own boot stage.
@@ -2234,7 +2236,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: restore: {e}\n"));
+                    return fail_with(out, err, &format!("restore: {e}"));
                 }
             }
         }
@@ -2276,7 +2278,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                    return fail_with(out, err, &format!("partition: {e}"));
                 }
             }
             if opts.json {
@@ -2331,7 +2333,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                    return fail_with(out, err, &format!("{}: {e}", s.name()));
                 }
             }
         }
@@ -2363,7 +2365,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, err + &format!("bko-holt load: boot: {e}\n"));
+                return fail_with(out, err, &format!("boot: {e}"));
             }
         }
         // Close's commands take the mounts down, and umount reports no
@@ -2384,11 +2386,11 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (
-                    EXIT_FAILED,
+                return fail_with(
                     out,
-                    format!(
-                        "bko-holt load: close: {e}\nbko-holt load: the log is {RUN_DIR}/log/load.log\n"
+                    err,
+                    &format!(
+                        "close: {e}\nbko-holt load: the log is {RUN_DIR}/log/load.log"
                     ),
                 );
             }
@@ -2425,7 +2427,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: {}: {e}\n", s.name()));
+                    return fail_with(out, err, &format!("{}: {e}", s.name()));
                 }
             }
         }
@@ -2653,7 +2655,7 @@ fn run_core(
                                 ),
                                 t0,
                             );
-                            return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+                            return fail_with(out, err, &format!("boot: {text}"));
                         }
                     }
                 }
@@ -2776,7 +2778,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, err + &format!("bko-holt load: restore: {e}\n"));
+                    return fail_with(out, err, &format!("restore: {e}"));
                 }
             }
         }
@@ -2832,11 +2834,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (
-                EXIT_FAILED,
-                out,
-                format!("bko-holt load: {}: {e}\n", s.name()),
-            );
+            return fail_with(out, err, &format!("{}: {e}", s.name()));
         }
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
@@ -2871,7 +2869,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: partition: {e}\n"));
+                return fail_with(out, err, &format!("partition: {e}"));
             }
         }
         if s == Stage::Boot {
@@ -2890,7 +2888,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: boot: {text}\n"));
+                return fail_with(out, err, &format!("boot: {text}"));
             }
             if let Err(e) = kept::not_begun(sys) {
                 log_line(&mut log, &format!("note: {e}"));
@@ -2975,7 +2973,7 @@ fn run_core(
                 ),
                 t0,
             );
-            return (EXIT_FAILED, out, format!("bko-holt load: {msg}\n"));
+            return fail_with(out, err, &msg);
         }
         // Haiku (RT14): format.began again once the disks show format
         // done, with what format made on each target, which ties it to the
@@ -3038,7 +3036,7 @@ fn run_core(
                     ),
                     t0,
                 );
-                return (EXIT_FAILED, out, format!("bko-holt load: open: {e}\n"));
+                return fail_with(out, err, &format!("open: {e}"));
             }
             for (path, _) in &adopt {
                 log_line(&mut log, &format!("adopted: {path} (an earlier session's restore, opened)"));
@@ -3074,7 +3072,7 @@ fn run_core(
                         ),
                         t0,
                     );
-                    return (EXIT_FAILED, out, format!("bko-holt load: restore: {e}\n"));
+                    return fail_with(out, err, &format!("restore: {e}"));
                 }
             }
         }
@@ -11905,6 +11903,58 @@ mod tests {
             // Its end shows that the tree is the one they were of.
             t.file(&format!("{RUN_DIR}/atimes.before.gz"), "x");
             assert!(!s.read(KEPT_FOR).unwrap().contains("since"), "{name}");
+        }
+    }
+
+    /// A run that fails says its commands' earlier warnings too: at the
+    /// restore's read-back, where a mark can't be written (a directory in its
+    /// place), and in a stage after the one that warned.
+    #[test]
+    fn a_failure_keeps_the_warnings_before_it() {
+        let restore = [Stage::Restore, Stage::Boot];
+        let done = status::restore_done_marker();
+        for (what, stages, json, blocked, says) in [
+            ("read-back", &restore[..1], false, None, "the disks don't show it done"),
+            ("copy mark", &restore[..1], true, Some(done), "restore.done: "),
+            ("boot mark", &restore[..], false, Some(status::boot_marker()), "boot.done: "),
+        ] {
+            let (t, s, a, _) = two_restores(&format!("load-exec-warned-{}", what.replace(' ', "-")));
+            if let Some(m) = &blocked {
+                std::fs::create_dir_all(t.p(m).join("x")).unwrap();
+            } else {
+                std::fs::remove_file(t.p("/mnt/bko-target/etc/fstab")).unwrap();
+            }
+            let first = stages[0];
+            let mut args = vec![
+                "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r", "--password-file",
+                "/k/pw", "--only", first.name(), "--commit",
+            ];
+            if json {
+                args.push("--json");
+            }
+            let step = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                Ok(vec!["warning: an earlier one".to_string()])
+            };
+            let (code, out, err) = run_with(&a, &opts_of(&args), &s, stages, &step);
+            assert_eq!(code, EXIT_FAILED, "{what}: {out}{err}");
+            let warned = format!("bko-holt load: {}: warning: an earlier one\n", first.name());
+            assert!(err.starts_with(&warned), "{what}: {err}");
+            assert!(err.lines().last().unwrap().contains(says), "{what}: {err}");
+        }
+    }
+
+    /// The same of every other place where `run_core` fails: each returns
+    /// what was said before (by `fail_with`, or `err` itself).
+    #[test]
+    fn every_failure_returns_what_was_said_before() {
+        let core = include_str!("exec.rs").split_once("\nfn run_core(").unwrap().1;
+        let core = core.split_once("\n}\n").unwrap().0;
+        let words = core.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ends = words.split("return ").skip(1).filter_map(|r| r.split(';').next());
+        let ends: Vec<&str> = ends.filter(|e| e.contains("EXIT_")).collect();
+        assert!(ends.len() > 5, "{ends:?}");
+        for e in ends {
+            assert!(e.contains(", out, err"), "drops the earlier warnings: {e}");
         }
     }
 

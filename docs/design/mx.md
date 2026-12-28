@@ -353,7 +353,8 @@ emptied or gone, and another mode, owner or attribute still fail.
 
 ## bko-holt
 
-No change is expected in `holt/src`. os-release is Debian 13's, so the
+No change was needed in `holt/src` for this run. (Later, for an ESP shared with
+another system: the next section.) os-release is Debian 13's, so the
 `("debian", "13")` row takes it, as it took 25.3.
 
 New since 25.3 is the ESP's `iocharset=ascii,utf8`. load mounts with fstab's
@@ -365,6 +366,119 @@ ext4 superblock's check interval, on /boot, / and /home. load's mke2fs doesn't
 keep it, so a restored system has no check by time. This holds for every ext
 source with an interval. antix.md on `os/antix` has the details. Nothing in
 holt changes for this run (2026-12-24).
+
+## An ESP shared with a real Debian
+
+2026-12-28, at the user's request, for MX and for antiX. **The restore output
+awaits the user's approval**, with the comparison below.
+
+**The fault:** MX and antiX say `ID=debian` in os-release, as Debian does. With a
+real Debian on the same ESP, load could run `grub-install --bootloader-id=debian`.
+That writes MX's GRUB over Debian's and leaves `EFI/MX` old. It happened when no
+boot entry named a loader, and when Debian's entry started the source or came first.
+VitruvianOS had the same fault (docs/design/vitruvian.md).
+
+**The rule now:** if the source is MX or antiX, and another system's loader is on an
+ESP too, GRUB goes to `EFI/MX` (`EFI/antiX`), spelled as the ESP spells it.
+
+| | What load does |
+|---|---|
+| `grub-install` | `--bootloader-id=MX` (`antiX`) |
+| `EFI/debian`, with its `grub.cfg` | left as the backup has it |
+| A boot entry for another installer's directory (Debian's, Ubuntu's, Windows's) | doesn't decide where GRUB goes; it is made again as it was |
+| A boot entry for a directory of the user's own (`EFI/mine`) | followed, as before |
+| `EFI/BOOT/BOOTX64.EFI` | the rules for every system: written anew only if it was a copy of MX's own GRUB, or with `--removable` |
+| Debian's entry is first and its menu isn't in the backup | MX's entry goes first, a new one if it had none (docs/design/sparky.md) |
+
+**If the ESP isn't shared, nothing changes.** A lone MX has an `EFI/debian` too, but
+with a `grub.cfg` alone. The installer copies it there from `EFI/MX`, because
+Debian's signed GRUB looks for it there. So only a file that ends in `.efi` counts
+as another system's.
+
+### How load knows MX and antiX
+
+`dump` now records `DISTRIB_ID` from `/etc/lsb-release` as `os.distrib_id`, for every
+system that has one. A plain Debian has no such file. The field is left out if
+there is none. An older bko-holt doesn't look at the field.
+
+| The dump | Load takes the source for MX (antiX) if |
+|---|---|
+| has `os.distrib_id` | it is `MX` (`antiX`); unless a fixed `GRUB_DISTRIBUTOR` says Debian, or that or the first name in GRUB's menu says the other of the two |
+| hasn't (an older dump) | the first name in GRUB's menu starts with the word "MX" ("antiX"), **and** `GRUB_DISTRIBUTOR` reads `/etc/lsb-release` or starts with that word itself |
+
+An older dump needs both, because a real Debian can have MX in its menu: os-prober
+puts it there, after Debian's own entries. A first entry that os-prober made
+("(on /dev/...)") doesn't count.
+
+### The plan's WARNINGs
+
+- **It may be MX.** Something in the dump speaks for MX, but the table's conditions
+  aren't met, or an older dump has a name of the user's own. If GRUB then goes over a
+  loader in `EFI/debian`, and `EFI/MX` has one too, the plan says so and what to do.
+  The commands are what they were. A real Debian whose user gave it a name of their
+  own gets this WARNING too, if it is beside an MX.
+- **No loader in `EFI/MX`, but one in `EFI/debian`.** Load can't tell whose that is.
+  It still writes there, as before, and the plan says so.
+- **Debian's menu isn't in the backup, and `EFI/debian/grub.cfg` names it.** MX's
+  signed GRUB reads that same file, also when it starts from `EFI/MX`, so it can stop
+  with no menu. Before the fix, grub-install rewrote the file, over Debian's. Now the
+  plan gives the way out: copy `EFI/MX/grub.cfg` over it on the restored ESP, which is
+  what MX's installer does. This applies if `EFI/MX` has a shim.
+
+What the signed GRUB reads was looked up in Debian's `grubx64.efi` of a 2.12 build:
+its built-in path is `/EFI/debian`, and its built-in files have no `grub.cfg`. That
+grub-install writes `grub.cfg` to `EFI/MX` alone is taken from MX's installer, which
+copies the file to `EFI/debian` itself. The comparison has to show it.
+
+### The comparison (HoltTest1)
+
+Not run yet. It needs a shared ESP in both forms (no boot entry; Debian's entry
+first), each restored with the `bko-holt` from before the fix and with the fix.
+
+| File on the ESP | no entry, before | no entry, fixed | Debian first, before | Debian first, fixed |
+|---|---|---|---|---|
+| `EFI/debian/shimx64.efi`, `grubx64.efi` | | | | |
+| `EFI/debian/grub.cfg` | | | | |
+| `EFI/MX/grubx64.efi`, `grub.cfg` | | | | |
+| `EFI/BOOT` | | | | |
+
+### Checked without a machine
+
+2026-12-28. The same inputs were planned by the code before the fix and with it, and
+the commands and the notes compared.
+
+| Inputs | Number | Commands differ | Only notes differ |
+|---|---|---|---|
+| All unit tests that make a plan | 21,159 | 10 | 11 |
+| The golden plans (`golden_plans`) | 141 | 0 | 0 |
+| Made-up ESPs: a lone MX or antiX | 3,276 | 0 | 0 |
+| Made-up ESPs: VitruvianOS | 23,868 | 0 | 0 |
+| Made-up ESPs: Debian and five other systems | 167,076 | 0 | 0 |
+| Made-up ESPs: MX or antiX beside another system | 68,328 | 17,736 | 16,806 |
+
+- The 21 that differ in the unit tests are all from this fix's own tests.
+- The made-up ESPs vary the directories, the fallback, the boot entries with their order,
+  the entry that started the source, `EFI/debian/grub.cfg` and the options.
+- Where the directory stays the same and the commands differ, the source's own boot
+  entry now goes first, because Debian's menu isn't in the backup.
+- A few unit test inputs have random values and couldn't be paired: 5 before the fix, 12
+  with it, none of them of MX or antiX. The rest that have no pair (836) are from this
+  fix's own tests, which stop early on the old code.
+
+Of the 11 new tests, 7 fail with the old planning, and one because the old dump has no
+`os.distrib_id`. The other 3 say what must not change (a lone MX, a real Debian beside
+MX, `EFI/mine`); each fails when that part of the fix is broken on purpose.
+
+### Known limits
+
+- An antiX or MX that starts from a directory that a plain `grub-install` made
+  (`EFI/antix-26.1`) keeps it, as one of the user's own.
+- A leftover boot entry whose loader is on no ESP is still followed on an ESP that
+  isn't shared, as before.
+- If the ESP wasn't mounted when the dump was made, the dump has no list of its files,
+  and load does what it did before.
+- No antiX has been installed on UEFI here. Its rules are from its installer's source
+  and the unit tests.
 
 ## Rehearsal
 

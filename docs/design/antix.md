@@ -376,7 +376,8 @@ for these reasons:
   Debian lists (DEBIAN_GRUB_IDS and the rest) don't know. It would also
   change `supported_names()`' test string, which every OS branch touches.
 
-The only `holt/src` changes are:
+The `holt/src` changes for this run were only (a later one, for a shared ESP, is
+under "An ESP shared with a real Debian"):
 
 - `holt/src/osrel.rs`: a three-line comment on the `("debian", "13")` row,
   saying antiX 26 is taken by it. No behaviour changes.
@@ -399,7 +400,7 @@ The only `holt/src` changes are:
       fallback: the debconf note is in the plan, the same grub-install is
       planned with the MBR's GRUB taken out of the layout, and a by-id name
       nothing resolves then plans none.
-  - `antix_is_planned_as_debian_13`: the same machine without
+  - `antix_is_planned_as_debian_13`: the same BIOS machine without
     `/etc/lsb-release` and `/etc/antix-version` gets the same plan and
     notes.
 
@@ -428,6 +429,17 @@ fsmeta/judge comparison.
 The plan's note "debconf's grub-pc/install_devices still names the source's
 disks" is harmless on the A100: BackShot1 restores to the same disk, whose
 by-id link is the same.
+
+## An ESP shared with a real Debian
+
+This is about antiX on UEFI. A BIOS install, as here, has no ESP and its plan is
+unchanged. antiX says `ID=debian`, so beside a real Debian on the same ESP load could
+write antiX's GRUB over Debian's. Since 2026-12-28 it goes to `EFI/antiX`. Load knows
+antiX by `DISTRIB_ID=antiX`, which `dump` now records as `os.distrib_id`, or, in an
+older dump, by GRUB's menu ("antiX-26.1 ...") and a `GRUB_DISTRIBUTOR` that reads
+`/etc/lsb-release`. **The restore output awaits the user's approval.** The rules, the
+WARNINGs and the limits are MX's: docs/design/mx.md, "An ESP shared with a real
+Debian".
 
 ## Rehearsal (QEMU, on a KVM host)
 

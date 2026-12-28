@@ -52,6 +52,7 @@ mod mdwhole;
 mod mint27;
 mod mocaccino;
 mod mountviews;
+mod mx;
 mod neon;
 pub(crate) mod nitrux;
 mod nobara;

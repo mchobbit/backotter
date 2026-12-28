@@ -214,7 +214,9 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // antiX 26 too: its os-release is Debian 13's verbatim (antiX says so
     // only in /etc/lsb-release), runit with no systemd, BIOS GRUB on an MBR;
-    // restored by Debian 13's path, nothing told apart (docs/design/antix.md).
+    // restored by Debian 13's path (docs/design/antix.md).  MX Linux 25 the
+    // same way (docs/design/mx.md).  Both are told apart only for GRUB's
+    // directory on an ESP shared with another system.
     // VitruvianOS (V\OS) 0.7.0's trixie build the same way: its os-release is
     // Debian 13's verbatim (only the package vos, /etc/vos and /system tell
     // it apart), its GRUB in EFI/Vitruvian (docs/design/vitruvian.md; its
@@ -768,6 +770,15 @@ pub fn check_supported(os: Option<&OsRelease>) -> Result<(), String> {
     ))
 }
 
+/// `DISTRIB_ID` of /etc/lsb-release ("Ubuntu", "MX"), which many systems
+/// have beside os-release, and a plain Debian doesn't.
+fn distrib_id(sys: &Sys) -> Option<String> {
+    let lsb = parse(&sys.read("/etc/lsb-release")?);
+    lsb.get("DISTRIB_ID")
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+}
+
 pub fn to_json(sys: &Sys, os: Option<&OsRelease>) -> Value {
     let g = |k: &str| os.and_then(|o| o.get(k)).map(str::to_string);
     Obj::new()
@@ -776,6 +787,9 @@ pub fn to_json(sys: &Sys, os: Option<&OsRelease>) -> Value {
         .set("version_codename", g("VERSION_CODENAME"))
         .set("pretty_name", g("PRETTY_NAME"))
         .set("debian_version", sys.read_trim("/etc/debian_version"))
+        // MX Linux and antiX say what they are only here (load's
+        // `Builder::gazelle`).  Left out where there is none.
+        .set_some("distrib_id", distrib_id(sys))
         .set(
             "kernel_release",
             sys.read_trim("/proc/sys/kernel/osrelease"),

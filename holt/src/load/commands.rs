@@ -63,12 +63,45 @@ const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 /// Directories under EFI/ that an installer names after its system, beside
 /// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's
 /// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
-/// os-release says debian, so EFI/MX can be such a "debian"'s own.
+/// os-release says debian, so EFI/MX can be such a "debian"'s own
+/// (`GAZELLE_EFI_DIRS`).
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 
 /// The directory under EFI/ that `VitruvianOS`'s installer puts its GRUB in,
 /// and the name it gives it in `GRUB_DISTRIBUTOR` (`Builder::is_vitruvian`).
 const VITRUVIAN_EFI_DIR: &str = "Vitruvian";
+
+/// The systems by gazelle-installer whose os-release is a Debian's verbatim,
+/// MX Linux and antiX (`Builder::gazelle`): the installer's `ShortName`,
+/// which is the directory under EFI/ that it puts their loader in, the
+/// `DISTRIB_ID` of their /etc/lsb-release and the first word of their GRUB
+/// menu's names (docs/design/mx.md, antix.md).
+const GAZELLE_EFI_DIRS: [&str; 2] = ["MX", "antiX"];
+
+/// The one of `GAZELLE_EFI_DIRS` that TEXT, a menu entry's title or a name,
+/// starts with, as a word: "MX 25.4 Infinity", "antiX-26.1 Stephen Kapos".
+fn gazelle_named(text: &str) -> Option<&'static str> {
+    GAZELLE_EFI_DIRS.into_iter().find(|n| {
+        let (head, rest) = (text.get(..n.len()), text.get(n.len()..));
+        head.is_some_and(|h| h.eq_ignore_ascii_case(n))
+            && !rest.is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric()))
+    })
+}
+
+/// Whether EFI/DIR is positively another system's beside NAME, one of
+/// `GAZELLE_EFI_DIRS`: an installer's name for its own, EFI/debian too.
+fn not_gazelles(name: &str, dir: &str) -> bool {
+    let twins = GAZELLE_EFI_DIRS.iter().chain([&VITRUVIAN_EFI_DIR]);
+    installers_efi_dir(dir)
+        || twins
+            .filter(|t| **t != name)
+            .any(|t| t.eq_ignore_ascii_case(dir))
+}
+
+/// What people call NAME, one of `GAZELLE_EFI_DIRS`.
+fn gazelle_called(name: &str) -> &str {
+    if name == "MX" { "MX Linux" } else { name }
+}
 
 /// A closer's script, for a device just let go of (an LV, a LUKS mapping,
 /// an md array, a pool): udev probes a device when the last writer closes
@@ -14616,8 +14649,12 @@ impl Builder<'_> {
                 // passed over, not whether EFI/ID has a shim to copy.  Nor
                 // does it for V\OS, which has no shim: another system's
                 // started it.
+                // Nor where, with no entry, the ESP scan's directory gave way
+                // to MX's or antiX's own.
                 let vitruvian = self.is_vitruvian();
-                let via_shim = if passed_over || vitruvian {
+                let gave_way = self.entry_bootloader_id().is_none()
+                    && !self.found_bootloader_id().eq_ignore_ascii_case(&id);
+                let via_shim = if passed_over || vitruvian || gave_way {
                     dir_has(self.grub_esp_files(), &id, &format!("/{}", n.shim))
                 } else {
                     via_shim
@@ -14718,6 +14755,7 @@ impl Builder<'_> {
                     }
                 }
                 self.notes.extend(self.maybe_vitruvian(&id));
+                self.notes.extend(self.gazelle_warning(&id));
                 self.notes.extend(first);
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
@@ -16904,10 +16942,7 @@ impl Builder<'_> {
     /// os-release ID and the boot entries say.
     fn vitruvian_efi_dir(&self) -> Option<String> {
         self.is_vitruvian().then(|| {
-            self.grub_esp_files()
-                .iter()
-                .filter_map(|f| efi_dir_of(&s(f, "path")?))
-                .find(|d| d.eq_ignore_ascii_case(VITRUVIAN_EFI_DIR))
+            self.grub_esp_dir(VITRUVIAN_EFI_DIR)
                 .unwrap_or_else(|| VITRUVIAN_EFI_DIR.into())
         })
     }
@@ -16930,6 +16965,163 @@ impl Builder<'_> {
             && has("debian")
             && has(VITRUVIAN_EFI_DIR))
         .then(|| format!("WARNING: GRUB is written to EFI/{id}, but this system may be VitruvianOS, whose os-release is Debian's too: the ESP has a GRUB in EFI/debian and in EFI/{VITRUVIAN_EFI_DIR}, and GRUB_DISTRIBUTOR, by which load tells the two apart, is {name:?}. If it is VitruvianOS, EFI/debian is another system's: set GRUB_DISTRIBUTOR=\"{VITRUVIAN_EFI_DIR}\" in its /etc/default/grub, dump and back up again"))
+    }
+
+    /// Which of MX Linux and antiX the source is, whose os-release is a
+    /// Debian's verbatim: by `DISTRIB_ID` in its /etc/lsb-release, which a
+    /// Debian doesn't have (`os.distrib_id`), unless GRUB's menu or a literal
+    /// `GRUB_DISTRIBUTOR` names another; in a dump without it (an older
+    /// one), by GRUB's menu, whose first entry has its name, together with
+    /// `GRUB_DISTRIBUTOR`, which takes that name from /etc/lsb-release or is
+    /// it.  Both, since a Debian's menu can have MX's entries (os-prober's,
+    /// after its own).  Never by the ESP, which a real Debian may share.
+    /// None in doubt: load goes by the ID, as for a Debian
+    /// (`gazelle_warning` says so).
+    fn gazelle(&self) -> Option<&'static str> {
+        if self.layout.str_at(&["os", "id"]) != Some("debian") || self.is_vitruvian() {
+            return None;
+        }
+        let menu = self.gazelle_menu();
+        let literal = self.literal_distributor().filter(|d| !d.trim().is_empty());
+        if let Some(d) = self.layout.str_at(&["os", "distrib_id"]) {
+            let name = GAZELLE_EFI_DIRS
+                .into_iter()
+                .find(|n| n.eq_ignore_ascii_case(d))?;
+            let debians = literal
+                .and_then(|l| l.split_whitespace().next())
+                .is_some_and(|w| w.eq_ignore_ascii_case("debian"));
+            let another = |n: Option<&str>| n.is_some_and(|n| n != name);
+            return (!debians && !another(menu) && !another(literal.and_then(gazelle_named)))
+                .then_some(name);
+        }
+        let name = menu?;
+        (self.distributor_reads_lsb_release() || literal.and_then(gazelle_named) == Some(name))
+            .then_some(name)
+    }
+
+    /// The one of `GAZELLE_EFI_DIRS` that the first entry of the source's
+    /// GRUB menu names.  Not an os-prober's entry, for a system elsewhere.
+    fn gazelle_menu(&self) -> Option<&'static str> {
+        self.layout
+            .arr(&["boot", "grub", "grub_cfg", "entries"])
+            .first()
+            .and_then(Value::as_str)
+            .filter(|t| !t.contains("(on /dev/"))
+            .and_then(gazelle_named)
+    }
+
+    /// Whether the source's `GRUB_DISTRIBUTOR` is a command that reads
+    /// /etc/lsb-release, as MX's and antiX's /etc/default/grub have it.
+    /// (Debian's runs `lsb_release` or reads os-release.)
+    fn distributor_reads_lsb_release(&self) -> bool {
+        self.layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .is_some_and(|d| d.contains(['$', '`']) && d.contains("/etc/lsb-release"))
+    }
+
+    /// Whether GRUB's ESP has a shim or GRUB in EFI/DIR.
+    fn esp_dir_has_loader(&self, dir: &str) -> bool {
+        let n = self.boot_names();
+        [n.shim, n.grub]
+            .iter()
+            .any(|f| dir_has(self.grub_esp_files(), dir, &format!("/{f}")))
+    }
+
+    /// EFI/NAME on GRUB's ESP, spelled as the ESP spells it.
+    fn grub_esp_dir(&self, name: &str) -> Option<String> {
+        self.grub_esp_files()
+            .iter()
+            .filter_map(|f| efi_dir_of(&s(f, "path")?))
+            .find(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    /// MX's or antiX's own directory under EFI/, spelled as GRUB's ESP
+    /// spells it, where the source is one (`gazelle`), its loader is there,
+    /// and another system's directory with a loader is on an ESP of the
+    /// source's too (`not_gazelles`): EFI/debian is a real Debian's then,
+    /// whatever the os-release ID and the boot entries say.  None: load goes
+    /// by the ID, the entries and the ESP as for any Debian.  (A lone MX has
+    /// an EFI/debian too, but with a grub.cfg alone: its installer puts it
+    /// there, for Debian's signed GRUB.)
+    fn gazelle_efi_dir(&self) -> Option<String> {
+        let name = self.gazelle().filter(|n| self.esp_dir_has_loader(n))?;
+        let shared = self
+            .layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .filter_map(|e| e.at(&["contents", "files"])?.as_array())
+            .flatten()
+            .filter_map(|f| s(f, "path"))
+            .filter(|p| p.to_ascii_lowercase().ends_with(".efi"))
+            .filter_map(|p| efi_dir_of(&p))
+            .any(|d| not_gazelles(name, &d));
+        self.grub_esp_dir(name).filter(|_| shared)
+    }
+
+    /// The WARNING for a source that is, or may be, MX Linux or antiX, with
+    /// GRUB written to EFI/ID, where that can hurt another system or this
+    /// one: no loader is in its own directory, so whose the one in EFI/ID is
+    /// can't be told; or the dump leaves in doubt whether it is one, and both
+    /// directories have a loader; or GRUB goes to its own, but its signed
+    /// image reads the menu that EFI/debian/grub.cfg names, which is known
+    /// not to come back.
+    fn gazelle_warning(&self, id: &str) -> Option<String> {
+        let Some(name) = self.gazelle() else {
+            return self.maybe_gazelle(id);
+        };
+        let called = gazelle_called(name);
+        if !self.esp_dir_has_loader(name) {
+            return (not_gazelles(name, id) && self.esp_dir_has_loader(id)).then(|| format!("WARNING: GRUB is written to EFI/{id}, over the loader that is there, but this system is {called}, whose installer uses EFI/{name}, and the dump lists no loader in that directory on the ESP: whose the one in EFI/{id} is can't be told. If it is another system's, run grub-install --bootloader-id={name} on the source, then dump and back up again before you restore; or copy EFI/{id} back from the backup after the restore"));
+        }
+        let own = self.gazelle_efi_dir()?;
+        let shim = dir_has(
+            self.grub_esp_files(),
+            &own,
+            &format!("/{}", self.boot_names().shim),
+        );
+        if !own.eq_ignore_ascii_case(id) || !shim || !self.esp_dir_has_loader("debian") {
+            return None;
+        }
+        let esps = self.layout.arr(&["boot", "esps"]);
+        let esp = esps.get(self.grub_esp().parse::<usize>().ok()?)?;
+        let (why, _) = self
+            .menu_not_restored("debian", esp)
+            .filter(|(_, known)| *known)?;
+        Some(format!(
+            "WARNING: {called}'s signed GRUB in EFI/{own} is Debian's, which reads EFI/debian/grub.cfg on the ESP and no other. That file is left as restored, and {why}: EFI/{own}'s loader too can stop there with nothing to start. If this system doesn't start, copy EFI/{own}/grub.cfg over EFI/debian/grub.cfg on the restored ESP, in the rescue system"
+        ))
+    }
+
+    /// `gazelle_warning`'s, for a source that says it is Debian and that
+    /// `gazelle` doesn't take for MX Linux or antiX, though something in the
+    /// dump speaks for it, or, in a dump with no `DISTRIB_ID`, GRUB has a name
+    /// of the user's own.
+    fn maybe_gazelle(&self, id: &str) -> Option<String> {
+        if self.layout.str_at(&["os", "id"]) != Some("debian") || self.is_vitruvian() {
+            return None;
+        }
+        let distrib = self.layout.str_at(&["os", "distrib_id"]);
+        let first = self
+            .literal_distributor()
+            .and_then(|d| d.split_whitespace().next());
+        let named = self.literal_distributor().and_then(gazelle_named);
+        let users_own = first.is_some_and(|w| !w.eq_ignore_ascii_case("debian")) && named.is_none();
+        let speaks = |n: &str| {
+            distrib.is_some_and(|d| d.eq_ignore_ascii_case(n))
+                || self.gazelle_menu() == Some(n)
+                || named == Some(n)
+                || (distrib.is_none() && (self.distributor_reads_lsb_release() || users_own))
+        };
+        let name = GAZELLE_EFI_DIRS.into_iter().find(|n| {
+            not_gazelles(n, id)
+                && self.esp_dir_has_loader(id)
+                && self.esp_dir_has_loader(n)
+                && speaks(n)
+        })?;
+        let called = gazelle_called(name);
+        Some(format!(
+            "WARNING: GRUB is written to EFI/{id}, but this system may be {called}, whose os-release is Debian's too: the ESP has a loader in EFI/{id} and in EFI/{name}, and the dump's DISTRIB_ID, GRUB_DISTRIBUTOR and GRUB menu, by which load tells the two apart, don't settle it. If it is {called}, EFI/{id} is another system's: see that its /etc/lsb-release has DISTRIB_ID={name} and that its /etc/default/grub names no other system, then dump and back up again with this version of bko-holt"
+        ))
     }
 
     /// Whether the source's grub-install is Ubuntu's, by its package's
@@ -17016,7 +17208,10 @@ impl Builder<'_> {
     /// `GRUB_DISTRIBUTOR` can differ (elementary's EFI/ubuntu and
     /// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux), and the
     /// fallback can be a copy of either's loader.  `VitruvianOS`'s is its
-    /// own alone, not the ID's "debian" (`vitruvian_efi_dir`).
+    /// own alone, not the ID's "debian" (`vitruvian_efi_dir`).  Nor is
+    /// "debian" MX's or antiX's beside another system: its own goes before
+    /// one that is another's, and one of the user's choosing stays
+    /// (`gazelle_efi_dir`).
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         if let Some(own) = self.vitruvian_efi_dir() {
             return vec![own];
@@ -17027,7 +17222,7 @@ impl Builder<'_> {
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']));
         let lmde = self.is_lmde();
-        let names: Vec<String> = [
+        let mut names: Vec<String> = [
             distributor
                 .filter(|d| d.contains([' ', '/', '(', ')']))
                 .map(calamares_efi_label),
@@ -17042,6 +17237,15 @@ impl Builder<'_> {
         .into_iter()
         .flatten()
         .collect();
+        if let Some(own) = self.gazelle_efi_dir() {
+            names.retain(|n| !self.others_vendor_dir(n));
+            if self.others_vendor_dir(id) {
+                return std::iter::once(own).chain(names).collect();
+            }
+            if own.eq_ignore_ascii_case(id) {
+                names.push(own);
+            }
+        }
         if names.iter().any(|n| n.eq_ignore_ascii_case(id)) {
             return std::iter::once(id.to_string()).chain(names).collect();
         }
@@ -17084,9 +17288,14 @@ impl Builder<'_> {
     /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
     /// directory, and one by that name is a chosen one.  For `VitruvianOS`
     /// any but its own counts as one (`vitruvian_efi_dir`, `whose_dir`).
+    /// For MX and antiX beside another system EFI/debian does too
+    /// (`gazelle_efi_dir`).
     fn others_vendor_dir(&self, dir: &str) -> bool {
         if let Some(own) = self.vitruvian_efi_dir() {
             return !own.eq_ignore_ascii_case(dir);
+        }
+        if let Some(name) = self.gazelle().filter(|_| self.gazelle_efi_dir().is_some()) {
+            return not_gazelles(name, dir);
         }
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
@@ -18151,15 +18360,25 @@ impl Builder<'_> {
     }
 
     /// With no boot entry (`entry_bootloader_id`), the directory the ESP
-    /// says (`esp_loader_dirs`): the one holding the shim or GRUB image; of
-    /// several, by the steps below, never another system's directory when
-    /// the source's is named (user, 2026-12-13).  Spelled as the ESP
-    /// spells it.
+    /// says: `VitruvianOS`'s own ahead of all, since its ID names a real
+    /// Debian's; `found_bootloader_id`'s, but MX's or antiX's own where that
+    /// is another system's (`gazelle_efi_dir`).
     fn esp_bootloader_id(&self) -> String {
-        // V\OS's own, ahead of all: its ID names a real Debian's.
         if let Some(own) = self.vitruvian_efi_dir() {
             return own;
         }
+        let found = self.found_bootloader_id();
+        match self.gazelle_efi_dir() {
+            Some(own) if self.others_vendor_dir(&found) => own,
+            _ => found,
+        }
+    }
+
+    /// The directory the ESP says (`esp_loader_dirs`): the one holding the
+    /// shim or GRUB image; of several, by the steps below, never another
+    /// system's directory when the source's is named (user, 2026-12-13).
+    /// Spelled as the ESP spells it.
+    fn found_bootloader_id(&self) -> String {
         let (found, fallback, _) = self.esp_loader_dirs();
         let Some((first_found, _)) = found.first() else {
             return "debian".into();

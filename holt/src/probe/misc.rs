@@ -9,72 +9,63 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, be32, le32, le64, sub, uuid};
-use crate::json::{Obj, Value};
+use crate::bytes::{ByteSource, be32, is_zero, label, le32, le64, sub, uuid};
+use crate::json::Obj;
 
 /// Page sizes a Linux swap header may be built for.
-const PAGE_SIZES: &[u64] = &[4096, 8192, 16384, 65536];
+const PAGE_SIZES: [u64; 4] = [4096, 8192, 16384, 65536];
+
+/// What a hibernation image puts in place of the magic of the swap area it
+/// is in, whose header stays.
+const HIBERNATED: [&str; 4] = ["S1SUSPEND", "S2SUSPEND", "ULSUSPEND", "LINHIB0001"];
 
 /// How to read the numbers of the swap header H: a version 1 in the other
 /// byte order (a big-endian machine's `mkswap`) makes it one in that order,
 /// as for the kernel.
 fn header_reader(h: &[u8]) -> fn(&[u8], usize) -> u32 {
-    if le32(h, 0) != 1 && be32(h, 0) == 1 {
-        be32
-    } else {
-        le32
-    }
+    if be32(h, 0) == 1 { be32 } else { le32 }
 }
 
 pub fn swap(src: &dyn ByteSource) -> Option<Content> {
-    for &ps in PAGE_SIZES {
-        let Some(magic) = src.read_exact_at(ps - 10, 10) else {
-            continue;
-        };
-        // v1 headers ("SWAPSPACE2", or a hibernation image's signature in
-        // its place) have a UUID and label; the ancient v0 has neither.
-        let (v1, hibernation) = match &magic[..] {
-            b"SWAPSPACE2" => (true, None),
-            b"SWAP-SPACE" => (false, None),
-            m if m.starts_with(b"S1SUSPEND") => (true, Some("S1SUSPEND")),
-            m if m.starts_with(b"S2SUSPEND") => (true, Some("S2SUSPEND")),
-            m if m.starts_with(b"ULSUSPEND") => (true, Some("ULSUSPEND")),
-            m if m.starts_with(b"LINHIB0001") => (true, Some("LINHIB0001")),
-            _ => continue,
-        };
-        let h = src.read_at(1024, 512);
-        // (The ancient v0 has no header.)
-        let read = if v1 { header_reader(&h) } else { le32 };
+    PAGE_SIZES.into_iter().find_map(|page_size| {
+        let magic = src.read_exact_at(page_size - 10, 10)?;
+        swap_with(src, page_size, &magic)
+    })
+}
+
+/// The swap area on SRC, if MAGIC, the end of its first page of `PAGE_SIZE`
+/// bytes, is that of one.
+fn swap_with(src: &dyn ByteSource, page_size: u64, magic: &[u8]) -> Option<Content> {
+    // autorewritten
+    let hibernated = HIBERNATED
+        .into_iter()
+        .find(|signature| magic.starts_with(signature.as_bytes()));
+    // The ancient v0 has no header, so no UUID and label either.
+    let v0 = magic == b"SWAP-SPACE";
+    if !v0 && magic != b"SWAPSPACE2" && hibernated.is_none() {
+        return None;
+    }
+
+    let h = src.read_at(1024, 512);
+    let number = if v0 { le32 } else { header_reader(&h) };
+    let last_page = u64::from(number(&h, 4));
+    let id = sub(&h, 12, 16);
+    Some(Content {
+        kind: "swap".into(),
+        usage: "other",
+        uuid: (!v0 && !is_zero(id)).then(|| uuid(id)),
+        label: if v0 { None } else { label(sub(&h, 28, 16)) },
         // blkid's VERSION is the header's own version field (1), not the
         // "2" in the magic.
-        let version = if v1 {
-            read(&h, 0).to_string()
-        } else {
-            "0".to_string()
-        };
-        let last_page = u64::from(read(&h, 4));
-        let mut d = Obj::new()
-            .set("page_size", ps)
+        version: Some(if v0 { 0 } else { number(&h, 0) }.to_string()),
+        details: Obj::new()
+            .set("page_size", page_size)
             .set("last_page", last_page)
-            .set("size_bytes", (last_page + 1) * ps);
-        d.put("bad_pages", read(&h, 8));
-        d.put_some("hibernation_image", hibernation);
-        let uuid_bytes = sub(&h, 12, 16);
-        return Some(Content {
-            kind: "swap".into(),
-            usage: "other",
-            uuid: (v1 && uuid_bytes.iter().any(|&b| b != 0)).then(|| uuid(uuid_bytes)),
-            label: if v1 {
-                crate::bytes::label(sub(&h, 28, 16))
-            } else {
-                None
-            },
-            version: Some(version),
-            details: d,
-            extra: None,
-        });
-    }
-    None
+            .set("size_bytes", (last_page + 1) * page_size)
+            .set("bad_pages", number(&h, 8))
+            .set_some("hibernation_image", hibernated),
+        extra: None,
+    })
 }
 
 /// Whether the swap area C, which `swap` found on SRC, a disk or array as a
@@ -83,19 +74,19 @@ pub fn swap(src: &dyn ByteSource) -> Option<Content> {
 /// (mm/swapfile.c, `read_swap_header`).  A GPT written over one made for
 /// 64 KiB pages leaves its magic, and has entries where its header was.
 pub fn swap_fits(src: &dyn ByteSource, c: &Content) -> bool {
-    let v = c.to_json();
-    let Some(page) = v.get("page_size").and_then(Value::as_u64) else {
+    // autorewritten
+    let Some(page_size) = c.to_json().get_u64("page_size") else {
         return false;
     };
-    // (The ancient v0 has no header.)
-    if src.read_at(page.saturating_sub(10), 10) == b"SWAP-SPACE" {
+    // The ancient v0 has no header to check.
+    if src.read_at(page_size.saturating_sub(10), 10) == b"SWAP-SPACE" {
         return true;
     }
     let h = src.read_at(1024, 8);
-    let read = header_reader(&h);
-    let last = u64::from(read(&h, 4));
-    let pages = src.size().checked_div(page).unwrap_or(0);
-    read(&h, 0) == 1 && last > 0 && last < pages
+    let number = header_reader(&h);
+    let (version, last_page) = (number(&h, 0), u64::from(number(&h, 4)));
+    let pages = src.size().checked_div(page_size).unwrap_or(0);
+    version == 1 && last_page > 0 && last_page < pages
 }
 
 pub fn iso9660(src: &dyn ByteSource) -> Option<Content> {
@@ -106,10 +97,10 @@ pub fn iso9660(src: &dyn ByteSource) -> Option<Content> {
     let blocks = u64::from(le32(&b, 80));
     let block_size = u64::from(crate::bytes::le16(&b, 128));
     let d = Obj::new()
-        .set("system_id", crate::bytes::label(sub(&b, 8, 32)))
-        .set("publisher", crate::bytes::label(sub(&b, 318, 128)))
+        .set("system_id", label(sub(&b, 8, 32)))
+        .set("publisher", label(sub(&b, 318, 128)))
         .set("size_bytes", blocks * block_size)
-        .set("creation_time", crate::bytes::label(sub(&b, 813, 16)));
+        .set("creation_time", label(sub(&b, 813, 16)));
     // blkid's UUID for ISO9660 is the creation time, digits only.
     let created = String::from_utf8_lossy(sub(&b, 813, 16)).to_string();
     let uuid = (created.len() == 16
@@ -131,7 +122,7 @@ pub fn iso9660(src: &dyn ByteSource) -> Option<Content> {
         kind: "iso9660".into(),
         usage: "filesystem",
         uuid,
-        label: crate::bytes::label(sub(&b, 40, 32)),
+        label: label(sub(&b, 40, 32)),
         version: None,
         details: d,
         extra: None,
@@ -146,9 +137,9 @@ pub fn jfs(src: &dyn ByteSource) -> Option<Content> {
     let version = le32(&b, 4);
     let bsize = u64::from(le32(&b, 16));
     let label = if version == 1 {
-        crate::bytes::label(sub(&b, 101, 11))
+        label(sub(&b, 101, 11))
     } else {
-        crate::bytes::label(sub(&b, 152, 16))
+        label(sub(&b, 152, 16))
     };
     let d = Obj::new()
         .set("block_size", bsize)
@@ -266,7 +257,7 @@ pub fn erofs(src: &dyn ByteSource) -> Option<Content> {
         kind: "erofs".into(),
         usage: "filesystem",
         uuid: u.iter().any(|&x| x != 0).then(|| uuid(u)),
-        label: crate::bytes::label(sub(&b, 64, 16)),
+        label: label(sub(&b, 64, 16)),
         version: None,
         details: d,
         extra: None,
@@ -285,7 +276,7 @@ pub fn verity_hash(src: &dyn ByteSource) -> Option<Content> {
     let version = le32(&b, 8);
     let d = Obj::new()
         .set("hash_type", le32(&b, 12))
-        .set("algorithm", crate::bytes::label(sub(&b, 32, 32)))
+        .set("algorithm", label(sub(&b, 32, 32)))
         .set("data_block_size", le32(&b, 64))
         .set("hash_block_size", le32(&b, 68))
         .set("data_blocks", le64(&b, 72));

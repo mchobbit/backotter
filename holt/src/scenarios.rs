@@ -18,6 +18,7 @@ mod antix;
 mod audit_md_probe;
 mod audit_probe;
 mod audit_r2bugreport;
+mod avlinux;
 mod b5_boot_code;
 mod biglinux;
 mod btrfs_seed;

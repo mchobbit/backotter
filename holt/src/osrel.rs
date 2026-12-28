@@ -219,6 +219,9 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Debian 13's verbatim (only the package vos, /etc/vos and /system tell
     // it apart), its GRUB in EFI/Vitruvian (docs/design/vitruvian.md; its
     // scenario is `scenarios/vitruvian.rs`).
+    // AV Linux 25 the same way, as MX Linux 25 which it is made from: Debian
+    // 13's os-release verbatim, GRUB in EFI/AVL-MXe, a Liquorix kernel
+    // (docs/design/av-linux.md; its scenario is `scenarios/avlinux.rs`).
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,

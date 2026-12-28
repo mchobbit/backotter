@@ -6,7 +6,7 @@ use crate::codec::{Codec, Tools};
 use crate::entry::{RelPath, Time};
 use crate::md5::Md5;
 use crate::media::{Media, Place};
-use crate::set::{DataEnd, DataError, DataSink, SinkError, push};
+use crate::set::{DataError, DataSink, SinkError, push};
 use crate::source::Range;
 use std::sync::Arc;
 
@@ -342,33 +342,20 @@ pub fn copy(
     tools: &Tools,
     out: &mut dyn DataSink,
 ) -> Result<BigEnd, DataError> {
+    // autorewritten
     let mut out = Summed {
         out,
         md5: Md5::new(),
         bytes: 0,
     };
     for (part, n) in big.parts.iter().zip(1u64..) {
-        // Which slice it was is the only place there is for damage.
-        let bad = |e: String| DataError::Bad(format!("slice {n}: {e}"));
-        let place = Place {
-            medium: part.medium,
-            rel: part.rel.clone(),
-        };
-        let src = media.file(&place).map_err(|e| bad(e.to_string()))?;
-        let mut range = Range::whole(Arc::new(src));
-        let done = match part.codec {
-            Some(c) => unpack(range, c, tools, &mut out),
-            None => push(&mut range, &mut out).map(|bytes| DataEnd {
-                bytes,
-                ..DataEnd::default()
-            }),
-        };
-        match done {
-            Ok(_) => {}
-            Err(DataError::Bad(e)) => return Err(bad(e)),
-            Err(e) => return Err(e),
-        }
+        copy_part(media, part, tools, &mut out).map_err(|e| match e {
+            // Which slice it was is the only place there is for damage.
+            DataError::Bad(why) => DataError::Bad(format!("slice {n}: {why}")),
+            DataError::Sink(_) => e,
+        })?;
     }
+    // Only here, so that what there is of the file is in OUT.
     if let Some(why) = &big.cut {
         return Err(DataError::Bad(why.clone()));
     }
@@ -376,6 +363,30 @@ pub fn copy(
         bytes: out.bytes,
         md5: out.md5.finish(),
     })
+}
+
+/// One slice into OUT, unpacked.
+fn copy_part(
+    media: &Media,
+    part: &Part,
+    tools: &Tools,
+    out: &mut dyn DataSink,
+) -> Result<(), DataError> {
+    // autorewritten
+    let place = Place {
+        medium: part.medium,
+        rel: part.rel.clone(),
+    };
+    let file = media
+        .file(&place)
+        .map_err(|e| DataError::Bad(e.to_string()))?;
+    let mut data = Range::whole(Arc::new(file));
+    if let Some(codec) = part.codec {
+        unpack(data, codec, tools, out)?;
+    } else {
+        push(&mut data, out)?;
+    }
+    Ok(())
 }
 
 /// A sink that sums what goes through it.

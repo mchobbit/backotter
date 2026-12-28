@@ -110,6 +110,7 @@ fn skip_string(bytes: &mut impl Iterator<Item = u8>) {
     }
 }
 
+/// Every entry of a volume counts, whatever it is.
 const SEGMENTS_MAX: usize = 65536;
 /// What `vg_summary` turns extents into.
 const SECTOR: u64 = 512;
@@ -117,21 +118,40 @@ const SECTOR: u64 = 512;
 /// Everything `vg_summary` would pass over in silence, and every number it
 /// multiplies.  What comes back is `VgText::odd`.
 fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
-    let mut group = None;
+    let vg = only_group(name, cfg)?;
+    let mut ids = BTreeSet::new();
+    let extent = group(name, vg, &mut ids)?;
+    let pvs = physical_volumes(vg, extent, &mut ids)?;
+    if pvs.is_empty() {
+        return Err(format!("{name} has no physical volume"));
+    }
+    logical_volumes(vg, extent, &pvs, &mut ids)
+}
+
+/// The section of the group NAME, in a file with nothing else of note.
+fn only_group<'a>(name: &str, cfg: &'a Value) -> Result<&'a Value, String> {
+    // autorewritten
     made(cfg, "the file")?;
     if cfg.get("creation_time").is_none() {
         return Err("the file has no creation_time".into());
     }
+    let mut group = None;
     for (key, v) in fields(cfg, "the file")? {
-        match (key.as_str(), v) {
-            ("contents", _) if v.as_str() == Some("Text Format Volume Group") => {}
-            ("version", _) if v.as_u64() == Some(1) => {}
-            ("description" | "creation_host" | "creation_time", _) => {}
-            (_, Value::Obj(_)) if key == name && group.is_none() => group = Some(v),
+        match key.as_str() {
+            "contents" if v.as_str() == Some("Text Format Volume Group") => {}
+            "version" if v.as_u64() == Some(1) => {}
+            "description" | "creation_host" | "creation_time" => {}
+            _ if key == name && v.as_object().is_some() => group = Some(v),
             _ => return Err(format!("{key} isn't known")),
         }
     }
-    let vg = group.ok_or("the group isn't in it")?;
+    group.ok_or_else(|| "the group isn't in it".into())
+}
+
+/// Checks what the group VG says of itself, and returns the sectors of an
+/// extent.
+fn group<'a>(name: &str, vg: &'a Value, ids: &mut BTreeSet<&'a str>) -> Result<u64, String> {
+    // autorewritten
     known(vg, name, &VG_KEYS)?;
     flags(vg, name, &["RESIZEABLE", "READ", "WRITE"])?;
     // `load` makes its volumes and writes to them.
@@ -141,13 +161,10 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
     if !name_ok(name) || text_of(vg, name, "format")? != "lvm2" {
         return Err(format!("{name} isn't a volume group"));
     }
-    let mut ids = BTreeSet::new();
-    ids.insert(id(vg, name)?);
+    new_id(vg, name, ids)?;
     // A shared group needs a lock manager that isn't there afterwards.
-    if vg
-        .get("lock_type")
-        .is_some_and(|t| t.as_str() != Some("none"))
-    {
+    let lock = vg.get("lock_type");
+    if lock.is_some_and(|t| t.as_str() != Some("none")) {
         return Err(format!("{name} is shared between machines"));
     }
     for key in ["seqno", "max_lv", "max_pv"] {
@@ -159,51 +176,64 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
         number(vg, name, "metadata_copies")?;
     }
     let extent = number(vg, name, "extent_size")?;
-    let bytes = |sectors: u64| sectors.checked_mul(SECTOR);
     if extent == 0 || bytes(extent).is_none() {
         return Err(format!("{name} has no extent size"));
     }
+    Ok(extent)
+}
+
+/// The extents of each PV, by its name.
+fn physical_volumes<'a>(
+    vg: &'a Value,
+    extent: u64,
+    ids: &mut BTreeSet<&'a str>,
+) -> Result<BTreeMap<&'a str, u64>, String> {
+    // autorewritten
     let mut pvs = BTreeMap::new();
-    let volumes = |key| vg.get(key).map_or(Ok(&[][..]), |v| fields(v, key));
-    for (pv, v) in volumes("physical_volumes")? {
+    for (pv, v) in volumes(vg, "physical_volumes")? {
         known(v, pv, &PV_KEYS)?;
         flags(v, pv, &["ALLOCATABLE"])?;
         if !name_ok(pv) {
             return Err(format!("{pv} isn't a name for a physical volume"));
         }
-        if !ids.insert(id(v, pv)?) {
-            return Err(format!("{pv}'s id is there twice"));
-        }
+        new_id(v, pv, ids)?;
         text_of(v, pv, "device")?;
         let count = number(v, pv, "pe_count")?;
-        let end = count.checked_mul(extent);
-        let end = end.and_then(|e| e.checked_add(number(v, pv, "pe_start").ok()?));
+        let start = v.get_u64("pe_start");
+        let end = count.checked_mul(extent).zip(start);
+        let end = end.and_then(|(all, start)| all.checked_add(start));
         if end.and_then(bytes).is_none() || bytes(number(v, pv, "dev_size")?).is_none() {
             return Err(format!("{pv} is too big"));
         }
         pvs.insert(pv.as_str(), count);
     }
-    if pvs.is_empty() {
-        return Err(format!("{name} has no physical volume"));
-    }
-    let mut odd = Vec::new();
-    let mut most = 0;
-    let lvs = volumes("logical_volumes")?;
+    Ok(pvs)
+}
+
+/// Checks every LV, and returns those of another type than `volume` knows.
+fn logical_volumes<'a>(
+    vg: &'a Value,
+    extent: u64,
+    pvs: &BTreeMap<&str, u64>,
+    ids: &mut BTreeSet<&'a str>,
+) -> Result<Vec<(String, String)>, String> {
+    // autorewritten
+    let lvs = volumes(vg, "logical_volumes")?;
     if lvs.len() > VOLUMES_MAX {
         return Err("it has too many volumes".into());
     }
     let any_odd = lvs.iter().any(|(_, v)| odd_type(v).is_some());
+    let mut odd = Vec::new();
+    let mut entries = 0;
     for (lv, v) in lvs {
-        most += v.as_object().map_or(0, Vec::len);
-        if most > SEGMENTS_MAX {
+        entries += v.as_object().map_or(0, Vec::len);
+        if entries > SEGMENTS_MAX {
             return Err("it has too many segments".into());
         }
         if !name_ok(lv) {
             return Err(format!("{lv} isn't a name for a volume"));
         }
-        if !ids.insert(id(v, lv)?) {
-            return Err(format!("{lv}'s id is there twice"));
-        }
+        new_id(v, lv, ids)?;
         made(v, lv)?;
         let kind = odd_type(v);
         // The parts of a pool, a cache or a RAID volume are hidden, and it is
@@ -212,16 +242,16 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
         let extents = if part || kind.is_some() {
             // Its flags and segments say things only LVM's own type knows, but
             // `vg_summary` adds up its extents too.
-            odd.extend(kind.map(|k| (lv.clone(), k)));
-            let mut all = segments(v).map(|(_, s)| s.get("extent_count").and_then(Value::as_u64));
-            all.try_fold(0u64, |sum, n| sum.checked_add(n.unwrap_or(0)))
-                .ok_or_else(|| format!("{lv} is too big"))?
+            let mut all = segments(v).map(|(_, s)| s.get_u64("extent_count").unwrap_or(0));
+            all.try_fold(0, u64::checked_add)
         } else {
-            volume(lv, v, &pvs, extent)?
+            Some(volume(lv, v, pvs, extent)?)
         };
-        if extents.checked_mul(extent).and_then(bytes).is_none() {
+        let sectors = extents.and_then(|n| n.checked_mul(extent));
+        if sectors.and_then(bytes).is_none() {
             return Err(format!("{lv} is too big"));
         }
+        odd.extend(kind.map(|kind| (lv.clone(), kind)));
     }
     Ok(odd)
 }
@@ -260,8 +290,25 @@ const PV_KEYS: [&str; 12] = [
     "ba_size",
 ];
 
-/// LVM itself takes no group with more volumes than its limit (`vg_validate`); 0 is
-/// none.
+/// The volumes under KEY.  A new group has no `logical_volumes`.
+fn volumes<'a>(vg: &'a Value, key: &str) -> Result<&'a [(String, Value)], String> {
+    vg.get(key).map_or(Ok(&[]), |v| fields(v, key))
+}
+
+/// Adds the id of V to IDS, those of everything before it.
+fn new_id<'a>(v: &'a Value, of: &str, ids: &mut BTreeSet<&'a str>) -> Result<(), String> {
+    if !ids.insert(id(v, of)?) {
+        return Err(format!("{of}'s id is there twice"));
+    }
+    Ok(())
+}
+
+fn bytes(sectors: u64) -> Option<u64> {
+    sectors.checked_mul(SECTOR)
+}
+
+/// LVM itself takes no group with more volumes than its limit
+/// (`vg_validate`); 0 is none.
 fn limit(name: &str, vg: &Value) -> Result<(), String> {
     let most = number(vg, name, "max_lv")?;
     let all = vg.get("logical_volumes").and_then(Value::as_object);

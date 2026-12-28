@@ -51,6 +51,11 @@ struct Object {
 const OBJECT: usize = 256;
 const NAME: usize = 176;
 
+/// The two maps share one copy of the path.
+fn name_cost(path: &RelPath) -> usize {
+    NAME + path.bytes().len()
+}
+
 /// The names of this set's files, and of the objects of all sets whose ACLs
 /// wait.  The caller says how much more memory it may take: what no longer
 /// fits isn't remembered.
@@ -97,6 +102,7 @@ impl Links {
     }
 
     fn add_object(&mut self, path: &RelPath, file: Option<u64>) -> u64 {
+        // autoreviewed: original kept
         let id = self.key();
         let object = Object {
             file,
@@ -127,6 +133,7 @@ impl Links {
     }
 
     fn drop_object(&mut self, id: u64) {
+        // autoreviewed: original kept
         while let Some((&key, path)) = self.names.range((id, 0)..=(id, u64::MAX)).next() {
             self.cost -= NAME + path.bytes().len();
             self.paths.remove(path);
@@ -140,6 +147,7 @@ impl Links {
 
     /// No later name is to be linked to this object.
     fn unlist(&mut self, id: u64) {
+        // autoreviewed: original kept
         let Some(file) = self.objects.get(&id).and_then(|o| o.file) else {
             return;
         };
@@ -154,6 +162,7 @@ impl Links {
     /// Another set begins, or the big files: `Entry::file` counts anew.  Only
     /// the objects whose ACLs wait stay.
     pub fn next_set(&mut self) {
+        // autoreviewed: original kept
         self.files.clear();
         self.lacks = false;
         let ids: Vec<u64> = self.objects.range(self.first..).map(|(&i, _)| i).collect();
@@ -187,6 +196,7 @@ impl Links {
     /// isn't remembered and an ACL waits for the object.
     #[must_use]
     pub fn linked(&mut self, path: &RelPath, to: &RelPath, room: usize) -> bool {
+        // autoreviewed: original kept
         self.forget(path);
         let Some(&(id, _)) = self.paths.get(to) else {
             self.lacks = true;
@@ -245,8 +255,8 @@ impl Links {
     /// PATH's object is a copy, as it couldn't be linked to the file's other
     /// names.
     pub fn copied(&mut self, path: &RelPath) {
-        if let Some(o) = self.object_mut(path) {
-            o.is_copy = true;
+        if let Some(object) = self.object_mut(path) {
+            object.is_copy = true;
         }
     }
 
@@ -257,8 +267,8 @@ impl Links {
     /// CODES are on the report about PATH's object.  One that isn't
     /// remembered gets no more names, so there is nothing to keep.
     pub fn faulty(&mut self, path: &RelPath, codes: Vec<Code>) {
-        if let Some(o) = self.object_mut(path) {
-            o.faults = codes;
+        if let Some(object) = self.object_mut(path) {
+            object.faults = codes;
         }
     }
 
@@ -266,25 +276,30 @@ impl Links {
         self.object(path).map_or(&[], |o| &o.faults)
     }
 
-    /// ACLS wait for PATH's object; none is fine.  False if they don't fit
-    /// into ROOM.
+    /// ACLS wait for PATH's object, in place of those before; none is fine
+    /// and changes nothing.  False if they don't fit into ROOM, all of them:
+    /// what those before took isn't counted off.
     #[must_use]
     pub fn acls(&mut self, path: &RelPath, acls: Acls, room: usize) -> bool {
+        // autorewritten
         if acls.is_empty() {
             return true;
         }
-        let known = self.paths.get(path).map(|p| p.0);
-        let more = known.map_or(OBJECT + NAME + path.bytes().len(), |_| 0);
+        let known = self.paths.get(path).map(|&(object, _)| object);
         let cost = acls.cost();
-        if cost.saturating_add(more) > room {
+        let mut needed = cost;
+        if known.is_none() {
+            needed += OBJECT + name_cost(path);
+        }
+        if needed > room {
             return false;
         }
         let id = known.unwrap_or_else(|| self.add_object(path, None));
-        if let Some(o) = self.objects.get_mut(&id) {
-            let old = o.acls.replace(Box::new(acls));
-            let old = old.map_or(0, |a| a.cost());
-            o.cost = o.cost + cost - old;
-            self.cost = self.cost + cost - old;
+        if let Some(object) = self.objects.get_mut(&id) {
+            self.cost -= object.cost;
+            object.cost = OBJECT + cost;
+            self.cost += object.cost;
+            object.acls = Some(Box::new(acls));
         }
         true
     }
@@ -293,12 +308,11 @@ impl Links {
         self.object(path).is_some_and(|o| o.acls.is_some())
     }
 
-    /// Each object whose ACLs wait, in the order they came, with its names.
+    /// Each object whose ACLs wait, in the order they were made, with its
+    /// names, the oldest first.
     pub fn waiting(&self) -> impl Iterator<Item = (&Acls, impl Iterator<Item = &RelPath>)> {
-        let with = |(&id, o): (&u64, &'_ Object)| o.acls.is_some().then_some(id);
-        let ids: Vec<u64> = self.objects.iter().filter_map(with).collect();
-        ids.into_iter().filter_map(|id| {
-            let acls = self.objects.get(&id)?.acls.as_deref()?;
+        self.objects.iter().filter_map(|(&id, object)| {
+            let acls = object.acls.as_deref()?;
             Some((acls, self.names_of(id)))
         })
     }
@@ -325,6 +339,7 @@ mod tests {
 
     #[test]
     fn a_file_is_found_by_any_name_it_still_has() {
+        // autoreviewed: original kept
         let mut l = Links::default();
         let f = Some(7);
         l.made(&rel("a"), f, ROOM);
@@ -359,6 +374,7 @@ mod tests {
 
     #[test]
     fn an_acl_waits_for_the_file_under_the_names_it_has_left() {
+        // autoreviewed: original kept
         let mut l = Links::default();
         l.made(&rel("a"), Some(1), ROOM);
         assert!(l.acls(&rel("a"), acl(), ROOM) && l.acls(&rel("a"), Acls::default(), 0));
@@ -391,6 +407,7 @@ mod tests {
 
     /// The work for one file with N names.
     fn work(n: usize) -> u64 {
+        // autoreviewed: original kept
         let names: Vec<_> = (0..n).map(|i| rel(&i.to_string())).collect();
         let mut l = Links::default();
         let start = busy();
@@ -417,6 +434,7 @@ mod tests {
 
     #[test]
     fn what_does_not_fit_is_not_remembered_and_that_is_known() {
+        // autoreviewed: original kept
         let mut l = Links::default();
         l.made(&rel("a"), Some(1), ROOM);
         assert!(l.linked(&rel("b"), &rel("a"), 0) && l.lacks_some());

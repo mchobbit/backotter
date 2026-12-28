@@ -9938,6 +9938,9 @@ impl Builder<'_> {
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
+            if self.beside_freebsd(&src, &ty) {
+                continue;
+            }
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
                 // (One beside an own tree is among `apart_notes`' already.)
                 let said = self.unbacked.iter().any(|x| x.dev == src);

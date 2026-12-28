@@ -65,6 +65,9 @@ pub(crate) struct Named {
     /// A GELI provider whose contents the dump doesn't tell of: an older
     /// bko-holt's, of GELI on a whole disk.
     pub untold: bool,
+    /// Another system's file system that `FreeBSD` had mounted (ext4): its
+    /// type.  load can't make it there.
+    pub foreign: Option<String>,
     /// An md array, not a disk (told apart only with `gpt`).
     pub array: bool,
 }
@@ -308,7 +311,13 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
         let gpt =
             (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
         let untold = device_in(v, dev).is_some_and(|d| untold_geli(d, e));
-        let Some(d) = device_in(v, dev).filter(|d| gpt || untold || blank(d, whole)) else {
+        // (One that wasn't mounted is left empty: `beside_freebsd`.)
+        let mounted = |x: &Value| s(x, "device") == Some(dev);
+        let mounted = arr(v, &["storage", "mounts"]).iter().any(mounted);
+        let foreign = device_in(v, dev).filter(|_| mounted);
+        let foreign = foreign.and_then(|d| crate::other::geom::foreign_on(v, d));
+        let known = |d: &&Value| gpt || untold || foreign.is_some() || blank(d, whole);
+        let Some(d) = device_in(v, dev).filter(known) else {
             return;
         };
         // A noauto line on a whole disk with nothing on it (a card reader,
@@ -346,6 +355,7 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             unmounted: by == By::Fstab,
             detached: d.get("attached").and_then(Value::as_bool) == Some(false),
             untold,
+            foreign: foreign.map(str::to_string),
             array: gpt && array,
         });
     };
@@ -608,6 +618,14 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
         .map(|n| {
             let accept = (!n.root()).then_some("--accept-empty");
             let flag = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
+            if let Some(ty) = &n.foreign {
+                let text = format!(
+                    "{}: its {ty} is another system's, and FreeBSD can't make one, though {}: bko-holt load refuses this layout{flag}; move those files to a UFS or a FAT, then dump and back up again{root}",
+                    n.name,
+                    n.how()
+                );
+                return (text, accept);
+            }
             if n.detached {
                 let text = format!(
                     "{}: its GELI provider isn't attached, so what is on it isn't known, though {}: bko-holt load refuses this layout{flag}; attach it (geli attach), then dump and back up again{root}",
@@ -838,6 +856,12 @@ impl Builder<'_> {
             let text = if n.untold {
                 format!(
                     "{}: the dump is by an older bko-holt, which didn't tell what is in GELI on a whole disk, but {}: load would make no filesystem there, and that mount would fail after the disks were rewritten; dump again with a newer bko-holt (the backup itself may stay){or}",
+                    n.name,
+                    n.how()
+                )
+            } else if let Some(ty) = &n.foreign {
+                format!(
+                    "{}: its {ty} is another system's, and FreeBSD can't make one, but {}: load would make no filesystem there, and {would}; move those files to a UFS or a FAT, then dump and back up again{or}",
                     n.name,
                     n.how()
                 )

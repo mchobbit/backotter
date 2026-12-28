@@ -199,6 +199,22 @@ pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
     }
 }
 
+/// Whether TY, a content's type, is another system's: neither `FreeBSD` nor
+/// its rescue image has what makes it (`mke2fs`, `mkfs.xfs`, `cryptsetup`).
+fn foreign(ty: &str) -> bool {
+    let own = ["ufs", "vfat", "msdos", "swap", "geli", "zfs_member"];
+    !own.contains(&ty)
+}
+
+/// The type of what another system has on D, a disk or partition of V, a
+/// `FreeBSD` dump; None on any other's.
+pub(crate) fn foreign_on<'a>(v: &Value, d: &'a Value) -> Option<&'a str> {
+    if super::Family::of_layout(v) != Some(super::Family::FreeBsd) {
+        return None;
+    }
+    d.at(&["content", "type"])?.as_str().filter(|t| foreign(t))
+}
+
 /// The mount of MOUNTS (a dump's) that is seen at FILE: the last one there.
 fn top<'a>(mounts: &'a [Value], file: &str) -> Option<&'a Value> {
     let there = |m: &&Value| m.get_str("target") == Some(file);
@@ -207,14 +223,16 @@ fn top<'a>(mounts: &'a [Value], file: &str) -> Option<&'a Value> {
 
 /// A UFS or FAT that load makes again and that was mounted nowhere when the
 /// dump was made, or was covered by another at its place or above (`warn_covered`
-/// warns of that), or a GELI provider that wasn't attached: no backup of files
-/// has what is on it.
+/// warns of that), or a GELI provider that wasn't attached, or what another
+/// system has beside `FreeBSD`: no backup of files has what is on it.
 pub(super) struct Unmounted {
     pub dev: String,
     /// Its type, and its label where it has one.
     is: String,
     /// A GELI provider that wasn't attached.
     shut: bool,
+    /// Another system's: load makes nothing on it.
+    foreign: bool,
     covered: bool,
     /// Its line of fstab: the mount point, and ", noauto" where it is that.
     line: Option<(String, &'static str)>,
@@ -248,7 +266,10 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
                 c = inside;
             }
             let ty = c.get_str("type")?;
-            let files = ty == "ufs" || ty == "vfat" && !crate::load::unbacked::is_esp(d);
+            // (On a whole disk with partitions: a leftover.)
+            let foreign = foreign(ty) && d.arr_at(&["partitions"]).is_empty();
+            let files =
+                ty == "ufs" || foreign || ty == "vfat" && !crate::load::unbacked::is_esp(d);
             let ours = shut || known && files;
             // (On a mirror's disk, its UFS is the mirror's: `unplaced`.)
             let holds = |m: &Value| m.arr_at(&["stands_on"]).iter().any(|x| x.as_str() == Some(dev));
@@ -280,6 +301,7 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
                 dev: dev.to_string(),
                 is,
                 shut,
+                foreign,
                 covered,
                 line: line.and_then(|e| {
                     let opts = e.get_str("options").unwrap_or_default();
@@ -295,6 +317,10 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
 /// late.
 pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
     for u in unmounted(storage).into_iter().filter(|u| !u.covered) {
+        if u.foreign {
+            sys.warn(format!("{}: its {} is another system's: a backup made here doesn't have what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", u.dev, u.is));
+            continue;
+        }
         let (isnt, then) = if u.shut {
             ("attached", "attach and mount it")
         } else {
@@ -495,6 +521,26 @@ impl crate::load::commands::Builder<'_> {
                 Some(m) => m.get_str("device").is_some_and(|d| d != on),
                 None => !needed && self.fstab_real_mount_point(e, file).is_none(),
             }
+    }
+
+    /// Whether SRC, with content of type TY, is another system's on a
+    /// `FreeBSD` disk, which `format` makes nothing on; says so (of a mounted
+    /// one, load/unrecognised.rs does).
+    pub(crate) fn beside_freebsd(&mut self, src: &str, ty: &str) -> bool {
+        if self.fam != Some(super::Family::FreeBsd) || !foreign(ty) {
+            return false;
+        }
+        let storage = self.layout.v.get("storage").cloned().unwrap_or(Value::Null);
+        let its = unmounted(&storage).into_iter().find(|u| u.dev == src);
+        if let Some(u) = its.filter(|u| u.foreign) {
+            let text = format!("{src}: WARNING: its {} is another system's, and comes back EMPTY: a backup made on FreeBSD doesn't have what was on it, FreeBSD can't make one, and whatever the target holds there is erased. If it holds data, back it up from its own system before restoring onto that disk", u.is);
+            self.coded_note(
+                Note::new(NoteCode::NotRestored, text)
+                    .with("device", src)
+                    .with("what", "unmounted_fs"),
+            );
+        }
+        true
     }
 
     /// `FreeBSD`'s `unbacked_note` (load/unbacked.rs, whose words these are) for
@@ -842,6 +888,7 @@ mod tests {
                 r#"da0: vfat "STICK""#,
                 r#"ada0p3: ufs "old""#,
                 "ada0p4: ufs (fstab's line for /usb, noauto)",
+                "ada0p5: ntfs",
                 "ada0p6: GELI provider",
                 "ada0p7: ufs"
             ]
@@ -972,6 +1019,53 @@ mod tests {
         assert!(w[2].starts_with("/etc/rc.conf names the old disk, ada1 (geli_devices and geli_ada1p1_flags),"), "{w:?}");
         assert!(to("ada").is_empty());
         assert_eq!(disk_settings(&sys, ["ada2"].into_iter()).map(|v| v.len()), None);
+    }
+
+    /// Bsd-night U, u01: a FreeBSD beside a Linux couldn't be restored:
+    /// `mke2fs isn't installed here`, or "apfs isn't a filesystem bko-holt load
+    /// can make", with no way on; and the dump said nothing.
+    #[test]
+    fn what_another_system_has_on_the_disk() {
+        use crate::other::freebsd::tests::{beside, plan_of};
+        for ty in [
+            "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "jfs", "nilfs2", "crypto_LUKS",
+            "LVM2_member", "linux_raid_member", "ntfs", "exfat", "apfs", "hfsplus", "BitLocker",
+            "bcache", "squashfs", "befs", "hammer2", "iso9660",
+        ] {
+            let (v, b, lines) = beside(ty);
+            assert!(b.problems.is_empty(), "{ty}: {:?}", b.problems);
+            // (The table's lines name the disk.)
+            let on: Vec<&String> = lines.iter().filter(|l| l.contains("/dev/vtbd5p1")).collect();
+            assert!(on.is_empty(), "{ty}: {on:?}");
+            let its = format!("vtbd1p1: WARNING: its {ty} \"theirs\" is another system's, and comes back EMPTY: ");
+            let n: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("vtbd1p1: ")).collect();
+            assert!(n.len() == 1 && n[0].starts_with(&its), "{ty}: {n:?}");
+            let sys = Sys::new("/nonexistent", Box::new(FakeRunner::default()), true);
+            warn_unmounted(&sys, v.get("storage").unwrap());
+            let w = sys.warnings();
+            let its = format!("vtbd1p1: its {ty} \"theirs\" is another system's: ");
+            assert!(w.len() == 1 && w[0].starts_with(&its), "{ty}: {w:?}");
+        }
+        // Linux swap needs nothing made; and a mounted ext4 has files in the
+        // backup, so that is refused, with a way on.
+        let (_, b, _) = beside("swap");
+        assert!(b.problems.is_empty() && !b.notes.iter().any(|n| n.contains("WARNING")), "{:?}", b.notes);
+        let (mut v, _, _) = beside("ext4");
+        for (list, x) in [
+            ("mounts", r#"{"target": "/linux", "source": "/dev/vtbd1p1", "device": "vtbd1p1", "fstype": "ext2fs", "options": "rw"}"#),
+            ("fstab", r#"{"spec": "/dev/vtbd1p1", "file": "/linux", "type": "ext2fs", "options": "rw", "resolves_to": "vtbd1p1"}"#),
+        ] {
+            let l = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
+            l.unwrap().push(crate::json::parse(x).unwrap());
+        }
+        let (b, _) = plan_of(&v, &[]);
+        assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+        assert!(b.problems[0].starts_with("vtbd1p1: its ext4 is another system's, and FreeBSD can't make one, but fstab mounts /linux (ext2fs) from it: "), "{:?}", b.problems);
+        let w = crate::load::unrecognised::dump_warnings(&v);
+        assert!(w.len() == 1 && w[0].0.contains("refuses this layout unless given --accept-empty vtbd1p1"), "{w:?}");
+        let (b, lines) = plan_of(&v, &["--accept-empty", "vtbd1p1"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(!lines.iter().any(|l| l.contains("/dev/vtbd5p1") || l.contains("bko-target/linux")), "{lines:#?}");
     }
 
     /// A line of fstab as a dump has it.

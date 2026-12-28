@@ -459,6 +459,12 @@ below):
 - A UFS or FAT that nothing had mounted (another FreeBSD's on the same disk, a
   data disk), or a GELI provider that wasn't attached, is in no backup of files
   and is made anew, empty.  `dump` and `plan` both warn of each by name.
+- What another system has on the disk (Linux's ext4, btrfs, XFS, LUKS and LVM,
+  Windows' NTFS and BitLocker, APFS) comes back as an empty partition of the
+  same place, size and type: a backup made on FreeBSD hasn't its files, and
+  FreeBSD can't make it.  `dump` and `plan` warn of each by name: back it up from its own
+  system.  One that FreeBSD had mounted (ext4 by `ext2fs`) is refused, unless
+  `--accept-empty NAME` leaves it out.
 - What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
   volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
   partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.

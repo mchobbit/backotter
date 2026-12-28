@@ -15,7 +15,7 @@ pub mod bsdlabel;
 pub mod dfly;
 pub mod freebsd;
 pub mod geli;
-mod geom;
+pub(crate) mod geom;
 pub mod haiku;
 pub mod illumos;
 pub mod labelled;

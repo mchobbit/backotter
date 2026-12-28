@@ -583,23 +583,6 @@ pub(crate) fn zone_bes(tools: &Value, bes: &[BootEnv]) -> Vec<(String, Option<St
         .collect()
 }
 
-/// The options of a backup's read-only mount of a BE's dataset: mount.zfs
-/// wants `zfsutil` for a dataset whose mountpoint isn't `legacy` (the
-/// children's `/usr`, `ZFSBootMenu`'s `/`), and refuses it for a legacy one
-/// (`TrueNAS`'s roots).
-pub(crate) fn ro_options(legacy: bool) -> String {
-    if legacy {
-        "ro,nodev,nosuid,noexec".to_string()
-    } else {
-        "ro,zfsutil,nodev,nosuid,noexec".to_string()
-    }
-}
-
-/// The note each inactive BE's backup sources carry.
-pub(crate) fn note(name: &str) -> String {
-    format!("ZFS boot environment {name} (not booted): a backup mounts it read-only here")
-}
-
 /// The dump's side, on the system FAM (None: Linux): every BE, the backup
 /// sources of the inactive ones and the warnings.  Nothing elsewhere:
 /// FreeBSD's bectl BEs come back empty, and illumos' have a function of
@@ -608,6 +591,7 @@ pub(crate) fn dump_sources(
     fam: Option<Family>,
     tools: &Value,
 ) -> (Vec<BootEnv>, Vec<BackupSource>, Vec<String>) {
+    // autorewritten
     if fam.is_some() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
@@ -623,10 +607,12 @@ pub(crate) fn dump_sources(
 pub(crate) fn dump_sources_illumos(
     storage: &Value,
 ) -> (Vec<BootEnv>, Vec<BackupSource>, Vec<String>) {
+    // autorewritten
     let bes = list_for(Some(Family::Illumos), storage);
     let (mut src, mut warnings) = backup_sources(&bes);
     if !src.is_empty() && !var_run_is_tmpfs(storage) {
         src.clear();
+        // (The locked and busy ones have their own warnings.)
         let names: Vec<&str> = bes
             .iter()
             .filter(|b| b.inactive() && !b.locked && b.busy.is_none())
@@ -639,8 +625,8 @@ pub(crate) fn dump_sources_illumos(
     }
     warnings.extend(pending_warning(&bes, &src));
     if let Some(tools) = storage.at(&["zfs", "tools"]) {
-        for (ds, be) in zone_bes(tools, &bes) {
-            let of = be.map_or_else(String::new, |n| format!(" of boot environment {n}"));
+        for (ds, global) in zone_bes(tools, &bes) {
+            let of = global.map_or_else(String::new, |n| format!(" of boot environment {n}"));
             warnings.push(format!(
                 "zone boot environment {ds}{of} isn't mounted: a backup has no source for it, and load makes it empty"
             ));
@@ -649,9 +635,29 @@ pub(crate) fn dump_sources_illumos(
     (bes, src, warnings)
 }
 
-/// The mount a backup makes of BE's dataset DS at PATH.
-fn hint(be: &BootEnv, ds: &str, legacy: bool, path: &str) -> MountHint {
-    let beadm = be.rule == Rule::Beadm;
+/// The options of a backup's read-only mount of a BE's dataset: mount.zfs
+/// wants `zfsutil` for a dataset whose mountpoint isn't `legacy` (the
+/// children's `/usr`, `ZFSBootMenu`'s `/`), and refuses it for a legacy one
+/// (`TrueNAS`'s roots).
+pub(crate) fn ro_options(legacy: bool) -> String {
+    let options = if legacy {
+        "ro,nodev,nosuid,noexec"
+    } else {
+        "ro,zfsutil,nodev,nosuid,noexec"
+    };
+    options.to_string()
+}
+
+/// The note each inactive BE's backup sources carry.
+pub(crate) fn note(name: &str) -> String {
+    format!("ZFS boot environment {name} (not booted): a backup mounts it read-only here")
+}
+
+/// The mount a backup makes of a dataset DS, found by RULE, at PATH.
+fn hint(rule: Rule, ds: &str, legacy: bool, path: &str) -> MountHint {
+    // autorewritten
+    let beadm = rule == Rule::Beadm;
+    let zfs_mount = || ["bko-holt", "zfs-mount", "-r", ds, path].map(str::to_string);
     MountHint {
         device: ds.to_string(),
         fstype: "zfs".into(),
@@ -661,11 +667,7 @@ fn hint(be: &BootEnv, ds: &str, legacy: bool, path: &str) -> MountHint {
             ro_options(legacy)
         },
         // (illumos' mount won't take a dataset that isn't legacy.)
-        command: (beadm && !legacy).then(|| {
-            ["bko-holt", "zfs-mount", "-r", ds, path]
-                .map(str::to_string)
-                .to_vec()
-        }),
+        command: (beadm && !legacy).then(|| zfs_mount().to_vec()),
     }
 }
 
@@ -676,20 +678,20 @@ fn hint(be: &BootEnv, ds: &str, legacy: bool, path: &str) -> MountHint {
 /// dataset with the one on top of it.  A backup holds only the top one's
 /// files, and a restore puts them back there.
 pub(crate) fn shadowed(be: &BootEnv) -> Vec<(String, String)> {
-    let mut kids: Vec<(&str, &str)> = be
+    // autorewritten
+    let mut mounts: Vec<(&str, &str)> = be
         .children
         .iter()
-        .filter_map(|c| c.path.as_deref().map(|p| (c.dataset.as_str(), p)))
+        .filter_map(|c| Some((c.path.as_deref()?, c.dataset.as_str())))
         .collect();
-    kids.sort_by(|a, b| a.1.cmp(b.1));
-    kids.iter()
-        .enumerate()
-        .filter_map(|(i, (ds, p))| {
-            kids[i + 1..]
+    mounts.sort_by_key(|(path, _)| *path);
+    mounts
+        .chunk_by(|(a, _), (b, _)| a == b)
+        .filter_map(<[_]>::split_last)
+        .flat_map(|((_, top), hidden)| {
+            hidden
                 .iter()
-                .rev()
-                .find(|(_, q)| q == p)
-                .map(|(top, _)| ((*ds).to_string(), (*top).to_string()))
+                .map(|(_, ds)| ((*ds).to_string(), (*top).to_string()))
         })
         .collect()
 }
@@ -699,42 +701,44 @@ pub(crate) fn shadowed(be: &BootEnv) -> Vec<(String, String)> {
 /// loaded, or on illumos it's mounted elsewhere), and for a `TrueNAS`
 /// bootfs that isn't the booted BE.  No two places nest (`build`).
 pub(crate) fn backup_sources(bes: &[BootEnv]) -> (Vec<BackupSource>, Vec<String>) {
-    let mut out = Vec::new();
+    // autorewritten
+    let mut src = Vec::new();
     let mut warnings = bootfs_refusals(bes);
     for be in bes.iter().filter(|b| b.inactive()) {
+        let (name, dataset) = (&be.name, &be.dataset);
         if be.locked {
             warnings.push(format!(
-                "ZFS boot environment {} ({}) is encrypted and its key isn't loaded, so a backup can't read it; load makes its datasets empty (`zfs load-key -r {}` and dump again to back it up)",
-                be.name, be.dataset, be.dataset
+                "ZFS boot environment {name} ({dataset}) is encrypted and its key isn't loaded, so a backup can't read it; load makes its datasets empty (`zfs load-key -r {dataset}` and dump again to back it up)"
             ));
             continue;
         }
         if let Some((ds, at)) = &be.busy {
             warnings.push(format!(
-                "ZFS boot environment {} is mounted ({ds} at {at}), so a backup can't mount it under {ILLUMOS_BE_DIR}: it has no source, and load makes its datasets empty (unmount it, `beadm unmount {}`, and dump again to back it up)",
-                be.name, be.name
+                "ZFS boot environment {name} is mounted ({ds} at {at}), so a backup can't mount it under {ILLUMOS_BE_DIR}: it has no source, and load makes its datasets empty (unmount it, `beadm unmount {name}`, and dump again to back it up)"
             ));
             continue;
         }
-        let hinted = |path: &str, ds: &str, legacy: bool| BackupSource {
-            path: path.to_string(),
-            from: None,
-            device: None,
-            fstype: "zfs".into(),
-            source: ds.to_string(),
-            subvol: None,
-            mount: Some(hint(be, ds, legacy, path)),
-            note: Some(note(&be.name)),
+        let mut add = |path: &str, ds: &str, legacy: bool| {
+            src.push(BackupSource {
+                path: path.to_string(),
+                from: None,
+                device: None,
+                fstype: "zfs".into(),
+                source: ds.to_string(),
+                subvol: None,
+                mount: Some(hint(be.rule, ds, legacy, path)),
+                note: Some(note(name)),
+            });
         };
-        out.push(hinted(&be.path, &be.dataset, be.legacy()));
-        for c in &be.children {
-            if let Some(p) = &c.path {
-                out.push(hinted(p, &c.dataset, c.legacy()));
+        add(&be.path, dataset, be.legacy());
+        for child in &be.children {
+            if let Some(path) = &child.path {
+                add(path, &child.dataset, child.legacy());
             }
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    (out, warnings)
+    src.sort_by(|a, b| a.path.cmp(&b.path));
+    (src, warnings)
 }
 
 #[cfg(test)]

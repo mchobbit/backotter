@@ -20393,6 +20393,50 @@ fn a_grub_passphrase_after_crypttabs_key_file_keeps_its_own_pbkdf2_cost() {
     }
 }
 
+/// There the hash is copied only when GRUB knows it: sha256, or the volume
+/// key digest's, which GRUB checked on the source.  Another keyslot's may be
+/// a second key file's (i: the passphrase's is too cheap and left out), or
+/// the key file may hold the typed passphrase (ii): PBKDF2 is measured then,
+/// with the digest's hash, and a note says why.
+#[test]
+fn a_grub_passphrase_after_crypttabs_key_file_gets_no_hash_grub_may_not_know() {
+    let key = "/etc/keys/root.key";
+    let p = |i: u32, n: u64, hash: &str| keyslot(i, "pbkdf2", n).replace("sha256", hash);
+    let plan = |slots: &[String], grub: Option<&str>, digest: Option<&str>| {
+        let j = grub_luks_layout(&slots.join(", "), Some(key), grub);
+        let digest = digest.map_or(String::new(), |d| format!(r#", "digest_hashes": ["{d}"]"#));
+        let more = format!(r#""tokens": []{digest}{}}}, "x""#, tab_record(key, 0));
+        let b = built_from(&swapped(&j, r#""tokens": []}, "x""#, &more), &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        (root_passphrase(&b), pbkdf_notes(&b))
+    };
+    let second_key_file = [p(0, 2_000_000, "sha256"), p(1, 50_000, "sha256"), p(2, 500_000, "sha512")];
+    let passphrase_in_key_file = [p(0, 2_000_000, "sha256"), p(1, 1_000_000, "sha512")];
+    let all_sha512 = [p(0, 2_000_000, "sha512"), p(1, 1_000_000, "sha512")];
+    for grub in [GRUB_212, GRUB_214] {
+        for (slots, digest) in [
+            (&second_key_file[..], Some("sha256")),
+            (&passphrase_in_key_file[..], Some("sha256")),
+            (&passphrase_in_key_file[..], None),
+        ] {
+            let (c, notes) = plan(slots, grub, digest);
+            assert!(c.contains("--pbkdf=pbkdf2 ") && !c.contains("--pbkdf-force-iterations") && !c.contains("sha512"), "{c}");
+            assert_eq!(c.contains("--hash=sha256 "), digest.is_some(), "{c}");
+            assert!(notes.len() == 1 && notes[0].contains("whose hash (sha512) is neither sha256 nor known to be"), "{notes:?}");
+        }
+        // GRUB read a sha512 container on the source: copied, no note.
+        for slots in [&all_sha512[..], &passphrase_in_key_file[..]] {
+            let (c, notes) = plan(slots, grub, Some("sha512"));
+            assert!(c.contains("--pbkdf=pbkdf2 --pbkdf-force-iterations=1000000 --hash=sha512 "), "{c}");
+            assert_eq!(notes, Vec::<String>::new());
+        }
+        // sha256 is copied whatever the digest's.
+        let (c, notes) = plan(&[p(0, 2_000_000, "sha512"), p(1, 1_000_000, "sha256")], grub, Some("sha512"));
+        assert!(c.contains("--pbkdf=pbkdf2 --pbkdf-force-iterations=1000000 --hash=sha256 "), "{c}");
+        assert_eq!(notes, Vec::<String>::new());
+    }
+}
+
 /// The boot key step's test of one keyslot (`luks_key_test_slot`), run by
 /// sh with a `cryptsetup` that exits CODE: 0 runs "opens"; 1 (that keyslot
 /// is empty) and 2 (it holds another key) run "not"; anything else fails

@@ -2299,6 +2299,10 @@ The JSON records how each container was made but never a key.
      rest, and 4 doesn't look at it, however many iterations it has.  Left
      out too are the PBKDF2 ones under 100000 iterations, a random key's;
      where only such ones are left, nothing is copied, and a note says so.
+     Nor is it when the one to copy has a hash that is neither sha256 nor
+     the source's volume key digest's, which GRUB checked: the one GRUB
+     opened may be among those left out, and GRUB may not know this hash.
+     The benchmarked keyslot's hash is the digest's then.
      (Where it is the only keyslot no token names, it stays, as in 2.)
 
   Known limits: an older GRUB with argon2 patched in is taken for the
@@ -2560,7 +2564,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   under 100000 iterations, a random key's, unless the key file's own has
   fewer still; in LUKS2 a keyslot whose key has another size than the volume
   key (`luksAddKey --unbound`; one of the same size can't be told, and lends
-  its cost); in LUKS1 one that clevis holds.  With none left, the cost is the
+  its cost); in LUKS1 one that clevis holds.  Where several other keyslots
+  are left, the passphrase takes the first usable one's cost, since the dump
+  can't tell whose it is.  With none left, the cost is the
   key file's, as before: the key file may hold the passphrase itself.  LUKS1's
   is the record's `other_iterations`, which the dump has only where the key
   file's slot is the first active one.  Where GRUB reads /boot through a LUKS2

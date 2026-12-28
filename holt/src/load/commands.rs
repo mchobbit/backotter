@@ -19476,19 +19476,32 @@ pub(crate) fn luks_grub_passphrase_keyslot(
 
 /// The same where crypttab's key file has the first keyslot, which PAST is
 /// without (`Builder::past_key_file`): what the key file's cost is doesn't
-/// matter.  With too few iterations for a passphrase, none is copied.
+/// matter.  With too few iterations for a passphrase, none is copied; nor
+/// with a hash that GRUB may not know: PAST doesn't show that the key file's
+/// keyslot, or a cheap one, has another, and GRUB may have opened that one.
 fn luks_grub_keyslot_past_key_file(past: &Value, argon2: Option<&str>) -> Result<Value, KeyslotDoubt> {
     let k = luks_grub_passphrase_keyslot(past, past, argon2)?;
-    match num(&k, "kdf_iterations").filter(|&n| n < WEAK_PASSPHRASE_ITERATIONS) {
-        None => Ok(k),
-        Some(n) => Err(KeyslotDoubt {
-            why: vec![format!(
-                "beside crypttab's key file's keyslot, the source's PBKDF2 keyslot with the most iterations is {}, whose {n} are too few for a typed passphrase (under {WEAK_PASSPHRASE_ITERATIONS}) and aren't copied",
-                keyslots_called(std::slice::from_ref(&k))
-            )],
-            hash: None,
-            first: k,
-        }),
+    let most = format!(
+        "beside crypttab's key file's keyslot, the source's PBKDF2 keyslot with the most iterations is {}",
+        keyslots_called(std::slice::from_ref(&k))
+    );
+    let mut why = Vec::new();
+    if let Some(n) = num(&k, "kdf_iterations").filter(|&n| n < WEAK_PASSPHRASE_ITERATIONS) {
+        why.push(format!("{most}, whose {n} are too few for a typed passphrase (under {WEAK_PASSPHRASE_ITERATIONS}) and aren't copied"));
+    }
+    // (The digest's hash is one GRUB knows: it checked it, whatever keyslot
+    // it opened.)
+    let hash = s(&k, "kdf_hash");
+    if hash.as_deref() != Some("sha256") && (hash.is_none() || hash != luks2_digest_hash(past)) {
+        why.push(format!(
+            "{most}, whose hash ({}) is neither sha256 nor known to be the volume key digest's: the passphrase may have opened another keyslot, and GRUB may not know this one's hash, so neither a hash nor iterations are copied",
+            hash.as_deref().unwrap_or("not recorded")
+        ));
+    }
+    if why.is_empty() {
+        Ok(k)
+    } else {
+        Err(KeyslotDoubt { why, hash: None, first: k })
     }
 }
 

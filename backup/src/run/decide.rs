@@ -27,15 +27,6 @@ pub const DAMAGED_TAG: &str = "bko-damaged";
 /// same repository (bko-stick-backup's, which writes the same layout).
 pub const OWN_TAG: &str = "bko-backup";
 
-/// The ISO weekday (1 Monday to 7 Sunday) of SECS since 1970, UTC: Run
-/// step 11's N of `--read-data-subset N/7` while the state records none
-/// (`owed::next_share`).
-pub fn iso_weekday(secs: i64) -> u32 {
-    // 1970-01-01 was a Thursday (4).
-    let wd = (secs.div_euclid(86_400) + 3).rem_euclid(7) + 1;
-    u32::try_from(wd).unwrap_or(1)
-}
-
 /// The group's newest checked snapshot (Run step 11's C): of HOST, no
 /// label (the run's `--group-by host,label` group), without
 /// `bko-unchecked` or `bko-damaged`, and not EXCEPT (the run's own); each
@@ -180,10 +171,21 @@ pub fn each_once(snaps: &[Snapshot]) -> Vec<&Snapshot> {
         .collect()
 }
 
+/// The ISO weekday (1 Monday to 7 Sunday) of SECS since 1970, UTC: Run
+/// step 11's N of `--read-data-subset N/7` while the state records none
+/// (`owed::next_share`).
+pub fn iso_weekday(secs: i64) -> u32 {
+    let days = secs.div_euclid(86_400);
+    // Day 0, 1970-01-01, was a Thursday: 3 days after a Monday.
+    let since_monday = (days + 3).rem_euclid(7);
+    u32::try_from(since_monday + 1).unwrap_or(1)
+}
+
 /// Run step 11's read of the new snapshot: with a checked snapshot C in
 /// its group, the packs it adds over C in full and of the rest those
 /// `SHARE/7` chooses; with none, all of it (open question 4).
 pub fn read_plan(c: Option<&str>, share: u32) -> ReadData {
+    // autorewritten
     // DECISION(read-back-share): after each backup, its new packs and a seventh of the older ones
     // are read back. Alternative: read all, or only the new ones. User, 2026-12-14.
     match c {
@@ -200,12 +202,12 @@ pub fn read_plan(c: Option<&str>, share: u32) -> ReadData {
 /// `partial:N` added when N files couldn't be read, then `bko-unchecked`
 /// removed (rustic-bko can't add and remove in one call).
 pub fn pass_tags(partial: usize) -> Vec<TagChange> {
-    let mut t = Vec::new();
+    let mut changes = Vec::new();
     if partial > 0 {
-        t.push(TagChange::Add(vec![format!("partial:{partial}")]));
+        changes.push(TagChange::Add(vec![format!("partial:{partial}")]));
     }
-    t.push(TagChange::Remove(vec![UNCHECKED.to_string()]));
-    t
+    changes.push(TagChange::Remove(vec![UNCHECKED.to_string()]));
+    changes
 }
 
 /// What a read the state or the repository says is owed comes to (Run
@@ -230,7 +232,8 @@ pub enum Owed {
 /// white space, at least one; None when it isn't such a list.
 pub fn read_packs_ids(text: &str) -> Option<Vec<String>> {
     let ids: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-    (!ids.is_empty() && ids.iter().all(|i| crate::rustic::parse::is_id(i))).then_some(ids)
+    let whole = |id: &String| crate::rustic::parse::is_id(id);
+    (!ids.is_empty() && ids.iter().all(whole)).then_some(ids)
 }
 
 /// Run step 11's owed read: SNAPS the repository's snapshots, `READ_ALL` and
@@ -244,6 +247,7 @@ pub fn owed(
     read_packs: Option<&str>,
     packs: &[String],
 ) -> Owed {
+    // autorewritten
     let tagged: Vec<String> = snaps
         .iter()
         .filter(|s| s.has_tag(READ_OWED))
@@ -254,25 +258,32 @@ pub fn owed(
             stale: read_all || read_packs.is_some(),
         };
     }
-    let all = |why: &str| Owed::All {
-        tagged: tagged.clone(),
-        why: why.to_string(),
-    };
+    match packs_owed(read_all, read_packs, packs) {
+        Ok(ids) => Owed::Packs { ids, tagged },
+        Err(why) => Owed::All { tagged, why },
+    }
+}
+
+/// The packs an owed read can be kept to (arguments as `owed`'s), or why it
+/// takes the whole repository.
+fn packs_owed(
+    read_all: bool,
+    read_packs: Option<&str>,
+    packs: &[String],
+) -> Result<Vec<String>, String> {
+    // autorewritten
     if read_all {
-        return all("the state's read-all is set");
+        return Err("the state's read-all is set".into());
     }
-    let Some(text) = read_packs else {
-        return all("the state has no read-packs");
-    };
-    let Some(ids) = read_packs_ids(text) else {
-        return all("the state's read-packs isn't a list of whole pack IDs");
-    };
-    if let Some(gone) = ids.iter().find(|i| !packs.contains(i)) {
-        return all(&format!(
+    let text = read_packs.ok_or("the state has no read-packs")?;
+    let ids =
+        read_packs_ids(text).ok_or("the state's read-packs isn't a list of whole pack IDs")?;
+    match ids.iter().find(|id| !packs.contains(id)) {
+        Some(gone) => Err(format!(
             "the state's read-packs names pack {gone}, which the repository no longer has"
-        ));
+        )),
+        None => Ok(ids),
     }
-    Owed::Packs { ids, tagged }
 }
 
 /// What a check found, as the run takes it.

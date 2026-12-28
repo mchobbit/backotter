@@ -1379,6 +1379,26 @@ pub(crate) fn read_as<'a>(
         m.due = m.is_failure() && (m.due || !tree_up && sys.exists(&boot_marker()));
     }
     let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
+    // Text mode's `--only open` of an earlier session's restore (a power cut
+    // in the copy, then a restart): its files are there, how many can't be
+    // seen, and `--through` went on to the boot stage with some missing.  The
+    // archiver copies only what isn't there; without --repo it was the user
+    // who restored, by hand, and the row stays done.
+    let opened_row = (!opts.json
+        && copy_marks
+        && !booted
+        && sys.read(&opened_marker()).is_some_and(|m| m == restore_mark_text(layout, &mapping))
+        && !copy_marked(&restore_done_marker(), layout, &mapping, sys)
+        // (Not over what this session made after it opened that.)
+        && !anew::here(&mapping, &system, sys))
+    .then(|| {
+        let why = "opened here, with no record that its copy ended";
+        if opts.repo.is_some() {
+            (Stage::Restore, State::Partly, format!("{why}: the stage copies what is missing"))
+        } else {
+            (Stage::Restore, State::Done, format!("{why}: with --repo, --only restore copies what is missing"))
+        }
+    });
     if let Some((snap, sure)) = other.flatten() {
         out.push((
             Stage::Restore,
@@ -1402,6 +1422,8 @@ pub(crate) fn read_as<'a>(
             State::Partly,
             "this session's restore stage began and didn't end".into(),
         ));
+    } else if let Some(row) = opened_row.filter(|_| restored) {
+        out.push(row);
     } else if let Some(m) = missing.as_ref().filter(|m| m.due) {
         // Whatever is mounted now: the tree can't show it.
         out.push((Stage::Restore, State::Partly, m.text()));
@@ -1899,9 +1921,9 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     // (After a boot stage here, a repair without a copy: nothing to say.)
     let unsure = next.is_none()
         && !copy_marked(&restore_done_marker(), layout, &r.mapping, sys)
-        && !sys.exists(&boot_marker());
+        && !boot_done_here(layout, &r.mapping, sys);
     if unsure {
-        out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, start again: --only partition with --erase, then --through close\n";
+        out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
     }
     match next {
         None if unsure => out += "next: nothing that can be seen from here\n",
@@ -3440,6 +3462,35 @@ mod tests {
             strs(&v, &["resume", "why"])[0],
             "the disks can't all be matched to the layout"
         );
+    }
+
+    /// Text mode after a power cut in the copy and a restart: `--only open`
+    /// and `mount`, then `--through close` took the files there for the whole
+    /// copy, ran the boot stage and ended well, with files missing.
+    #[test]
+    fn an_opened_restore_without_a_record_of_its_copy_is_copied_again() {
+        let t = rescue_j("status-opened-cut", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        formatted(&t);
+        mounted(&t);
+        let m = mark(&sample::bios_mbr(), &s);
+        let row = |a: &[&str]| {
+            let o = opts_j(&[&["--map", "vda=vdb"], a].concat());
+            let (rows, _) = rows(&l, &o, &s);
+            rows.into_iter().find(|r| r.0 == Stage::Restore).map(|r| (r.1, r.2)).unwrap()
+        };
+        let repo = ["--repo", "/srv/r", "--password-file", "/k/pw"];
+        assert_eq!(row(&repo).0, State::Done);
+        t.file(&opened_marker(), m.as_str());
+        let (st, why) = row(&repo);
+        assert!(st == State::Partly && why.contains("no record that its copy ended"), "{st:?} {why}");
+        // Without --repo it was restored by hand: said, and done.
+        let (st, why) = row(&[]);
+        assert!(st == State::Done && why.contains("no record that its copy ended"), "{st:?} {why}");
+        // The copy ended here: done.
+        t.file(&restore_done_marker(), m.as_str());
+        assert_eq!(row(&repo).0, State::Done);
     }
 
     /// Under --json the restore row needs this session's complete mark

@@ -1,0 +1,152 @@
+# MiniOS 6, native install: the specification
+
+The user chose on 2026-12-28 to support MiniOS, native install first. The stick
+style is refused with a clear message for now. Work is on `os/minios`.
+The study behind this, with the reasons for and against, is
+`docs/design/minios.md` (on `main`). This document replaces its steps, because
+the real image showed some of its guesses to be wrong or incomplete.
+
+Status: specification. No guest has been built and no restore has been run.
+
+## 1. What the image and the installer say
+
+Sources: `minios-trixie-xfce-standard-amd64-6.0.5.iso` (SHA-256 checked, read
+without running anything), and `minios-installer` 3.11.0 at `cd7d857`, which is
+the version in the image. "Read" means seen in one of these. "Not checked" means
+it needs a guest.
+
+| Fact | How sure |
+|---|---|
+| `/usr/lib/os-release` is Debian 13's word for word: `ID=debian`, `VERSION_ID="13"` | Read |
+| `/etc/minios-release` holds `NAME="MiniOS Linux"`, `VERSION="6.0.5"`, `EDITION="standard"` | Read |
+| No package owns that file, and the installer doesn't remove it, so it stays after a native install | Read; not checked on a guest |
+| `dracut-core` 106 and `minios-native-dracut` 3.11.0 are installed; `dracut` and `initramfs-tools` aren't | Read |
+| `dracut --force --kver K` writes `/boot/initrd.img-K`: the name is dracut's own default there | Read |
+| `lsinitrd` and `cpio` are there | Read |
+| The image has no GRUB package at all. The installer downloads what it needs, if the user lets it | Read |
+| `bootx64.efi` is a shim signed by Microsoft's 2011 key; `grubx64.efi` is Debian 13's signed GRUB 2.12, whose built-in directory is `/EFI/debian` | Read |
+| Root is ext4, ext2 or btrfs without subvolumes (ext3 too, by hand); no LUKS and no LVM | Read |
+
+### The boot variants the installer makes
+
+| | Firmware, placement | Packages downloaded | How it boots |
+|---|---|---|---|
+| V1 | UEFI, new ESP | yes: `grub-common`, `efibootmgr` | `EFI/boot/` (shim, GRUB, 32-bit too). The same small `grub.cfg` in `EFI/boot`, `EFI/debian`, `EFI/ubuntu` and `EFI/minios`. No firmware entry: the fallback path starts it. `/boot/grub/grub.cfg` from `grub-mkconfig` |
+| V2 | UEFI, new ESP | no | As V1, but there are no GRUB tools at all, and `/boot/grub/grub.cfg` is a fixed text of one entry, with `root=UUID=` |
+| V3 | UEFI, an ESP that was there | yes: V1's, and `os-prober` | The loaders and `grub.cfg` in `EFI/minios/`; `EFI/debian/grub.cfg` only says `configfile ($root)/EFI/minios/grub.cfg`; a firmware entry "MiniOS" for `\EFI\minios\bootx64.efi` |
+| V4 | BIOS, whole disk | yes: `grub-pc` | Ordinary Debian: `grub-install --target=i386-pc` |
+| V5 | BIOS, whole disk | no | EXTLINUX in `/boot/extlinux`, its MBR code, no GRUB |
+| V6 | BIOS, beside another system | yes: `grub-pc-bin`, `grub2-common` | The other system's GRUB, through an entry in its `custom.cfg`. MiniOS owns no boot code |
+
+The small `grub.cfg` is three lines: `search --no-floppy --fs-uuid --set=root
+UUID`, `set prefix=($root)/boot/grub` (or `/grub` with a separate `/boot`), and
+`configfile $prefix/grub.cfg`.
+
+### What bko-holt would do wrong today
+
+- **Any variant:** `dump` takes it as Debian 13 and says nothing. `load` refuses,
+  as it knows no initramfs generator.
+- **V1, V3:** `grub-install --target=x86_64-efi` isn't there. **Nor is
+  `update-grub`**: it comes in `grub2-common`, and the installer adds only
+  `grub-common`, which has `grub-mkconfig`. The study missed this.
+- **V2:** neither tool is there.
+
+## 2. What we support
+
+- **MiniOS 6, amd64, native install, V1 to V4.**
+- **Refused by `dump`, each with its own text:** the stick style; V5; V6; any
+  major version but 6.
+
+Why V5 and V6 are refused: `load` can't write EXTLINUX, and V6's boot code is
+another system's. The user's rule is to refuse a rare setup and explain it, not
+to guess. V5 has an easy way out that the text names: install `grub-pc`.
+
+## 3. The design
+
+The guiding rule: **on UEFI, MiniOS's loaders are files on the ESP. The restore
+brings them back, and nothing runs `grub-install` over them.** AnduinOS works the
+same way (`anduinos_signed_grub`).
+
+### `dump`
+
+1. **New module `holt/src/minios.rs`.** It reads `/etc/minios-release` and
+   nothing else to tell that this is MiniOS. `NAME` must be `MiniOS Linux`.
+2. **Refusals**, in `dump_with()`, beside Tiny Hat's:
+   - **Stick style:** `/` is an overlay or aufs mount. "MiniOS started from its
+     modules (a stick, or a live install on a disk) isn't supported: `/` is a
+     merged view, not a file system on a disk. Use MiniOS's own session export,
+     or copy the whole device while MiniOS isn't running. bko-holt supports
+     MiniOS 6 installed in native (Classic) mode."
+   - **Another major version**, or none that can be read.
+   - **V5:** BIOS, `/boot/extlinux/extlinux.conf` there, and `grub-pc` not
+     installed.
+   - **V6:** BIOS, and neither `grub-pc` nor V5's file. The text says that
+     another system's GRUB starts it.
+3. **`os.minios`** in the dump: `{version, edition}`. It is written for MiniOS
+   only, so no other dump changes. `load` tells MiniOS by it.
+4. **`boot.initramfs.generator`** is `dracut` where `minios-native-dracut` is
+   installed. That package goes on the list of recorded packages.
+   `dracut-core` doesn't, as that would change other systems' dumps.
+   With `initramfs-tools` in its place, the system is an ordinary Debian there,
+   and nothing special is needed.
+5. **`boot.loader`:** a firmware entry for `\EFI\minios\bootx64.efi` or
+   `bootia32.efi` is shim, which loads GRUB. Only on MiniOS.
+
+### `load`
+
+1. **Initramfs:** the existing dracut step. No new code.
+2. **UEFI (V1, V2, V3):** an arm of its own in `boot_stage`, beside AnduinOS's:
+   - no `grub-install`; a note says that shim and GRUB are the restored ones;
+   - `/boot/grub/grub.cfg` is remade with `grub-mkconfig -o`, if the dump has
+     `grub-common` (V1, V3). `os-prober` is off for that, as for any system;
+   - with no GRUB package (V2), the restored `grub.cfg` stays, and a note says
+     so. It names the kernel by path and the root by UUID, and both are the
+     same after a restore.
+3. **A check before anything is written:** the ESP must hold MiniOS's GRUB, in
+   `EFI/boot` or `EFI/minios`, and its small `grub.cfg` must name the file
+   system that holds `/boot`. If not, that is a plan problem. We don't guess
+   whose loader it is.
+   The signed GRUB reads `EFI/debian/grub.cfg` first, so the check starts there:
+   it is either the small file itself (V1, V2), or V3's one line that hands over
+   to `EFI/minios/grub.cfg`. The dump already records the first
+   (`debian_grub_stub`); for MiniOS only, it records the second too.
+4. **BIOS (V4):** Debian's path. No new code, but a test.
+5. **Boot entry:** made again only if the source had one (V3). `load` does this
+   already; a test holds it.
+
+### Points for the writer to settle by reading the code
+
+- Which options give the root or `/boot` a new UUID or another place
+  (`anew.rs`, `reformat.rs`, `landing.rs`)? `rewrite.rs` (`grub_stubs`) already
+  covers every `EFI/*/grub.cfg` on an ESP. Check V2's fixed `grub.cfg` too, as
+  nothing remakes it. If it isn't covered, load must refuse that option for V2.
+- What runs after the arm: does any step copy a loader to the fallback path, or
+  add an entry, on a system whose only loader is there?
+- What `dump --sysroot` and `dump --disk` see. A native MiniOS on a disk that
+  isn't running must be accepted; one in stick style must be refused.
+
+## 4. Tests
+
+- **Scenario `holt/src/scenarios/minios.rs`:** V1, V2, V3 and V4, each from dump
+  to plan, with the real os-release and the real file names. Each plan is checked
+  for what it must run and must not run.
+- **Refusals:** stick style with overlay and with aufs; V5; V6; version 5; an
+  ESP whose small `grub.cfg` names another file system.
+- **No change elsewhere:** a real Debian 13 is still accepted, and every stored
+  dump gives the plan it gave before.
+- **Guests, later, after the user's go-ahead:** V1 with Secure Boot on, and V4.
+  Then HoltTest and a comparison, by `docs/os-branches.md`.
+
+## 5. Size
+
+About 200 lines of code beside the tests. If it grows past 400, stop and look for
+a simpler rule.
+
+## 6. Open points
+
+- That `/etc/minios-release` is still there after a native install. Read from
+  the code, not seen on a guest.
+- That a restored V1 starts with Secure Boot on.
+- The stick style, later: the user may add it.
+- A general refusal where `/` isn't on a disk. It would protect other live
+  systems too, but it touches every Linux dump. It isn't part of this branch.

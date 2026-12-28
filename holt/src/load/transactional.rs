@@ -221,12 +221,43 @@ impl<'a> MenuKey<'a> {
     }
 }
 
-/// The shell function both scripts use: whether a path is a btrfs
-/// subvolume's root (`btrfs subvolume show` refuses anything else), and its
-/// ID.
+/// For a script that says every mismatch before it fails: `err` keeps one in
+/// `$errs` and counts it in `$nbad`.
+const ERR_FN: &str = r#"err() { errs="${errs}transactional: $*
+"; nbad=$((nbad + 1)); }"#;
+
+/// The ID of the btrfs subvolume whose root a path is (`btrfs subvolume show`
+/// refuses anything else), and whether it is one.
 const SUBVOL_FNS: &str = r#"subid() { btrfs subvolume show "$1" 2>/dev/null | awk '$1 == "Subvolume" && $2 == "ID:" { print $3; exit }'; }
-issub() { [ -n "$(subid "$1")" ]; }
-"#;
+issub() { [ -n "$(subid "$1")" ]; }"#;
+
+/// `check_script`'s own.  `lacks SUBVOLUME FILE`: whether SUBVOLUME, which FILE
+/// boots, is one of `$old` and isn't there or is empty, which it warns of.
+/// `uuids FILE`: those of its `search --fs-uuid`, `root=UUID=` and
+/// `rd.luks.uuid=`.  `chk_uuids FILE`: each of them is one of `$kept`.
+const CHECK_FNS: &str = r#"lacks() {
+  issub "$top/$1" && [ -n "$(ls -A "$top/$1")" ] && return 1
+  case $old in *" $1 "*) echo "warning: transactional: $2 boots $1, a snapshot that isn't restored" >&2 ;; *) return 1 ;; esac
+}
+uuids() { awk '
+  $1 == "search" { for (i = 2; i < NF; i++) if ($i == "--fs-uuid" || $i == "-u") { print $NF; break } }
+  { for (i = 1; i <= NF; i++) { w = $i; if (w ~ /^root=UUID=/) { sub(/^root=UUID=/, "", w); print w } else if (w ~ /^rd\.luks\.uuid=/) { sub(/^rd\.luks\.uuid=/, "", w); sub(/^luks-/, "", w); print w } } }' "$1" | sort -u; }
+chk_uuids() {
+  for u in $(uuids "$1"); do
+    l=$(printf %s "$u" | tr A-Z a-z)
+    case $kept in *" $l "*) ;; *) err "${1#$t/} names the filesystem $u, which load doesn't make" ;; esac
+  done
+}"#;
+
+/// Every `rootflags=subvol=` of the BLS entry `$f`, as it is written there.
+const ENTRY_SUBVOLS: &str = r#"$(awk '$1 == "options" { for (i = 2; i <= NF; i++) if ($i ~ /^rootflags=/) { r = $i; sub(/^rootflags=/, "", r); m = split(r, o, ","); for (j = 1; j <= m; j++) if (o[j] ~ /^subvol=/) { v = o[j]; sub(/^subvol=/, "", v); print v } } }' "$f")"#;
+
+/// WORDS as one word of the shell with a space at each end, so that a `case`
+/// finds one of them as `*" $x "*`.  Quoted whole: they are the dump's, and a
+/// LUKS header's UUID is any text.
+fn word_list(words: &[String]) -> String {
+    shell_quote(&format!(" {} ", words.join(" ")))
+}
 
 /// The consistency check of a restored tree at T, its btrfs's top level
 /// mounted at TOP, as a shell script.  MODE is the dump's `loader_mode`.
@@ -241,29 +272,18 @@ issub() { [ -n "$(subid "$1")" ]; }
 /// (`/@/.snapshots/N/snapshot`) is a subvolume.  BLS: each
 /// loader/entries/*.conf on the ESP has a linux line, its linux and initrd
 /// files are on the ESP, and its rootflags=subvol= is a subvolume.  One of OLD
-/// (`Builder::old_slots`) that isn't there, or is empty, is only a warning.  Every other
-/// mismatch is said and fails the stage (the errors last, with a count, so
-/// the last lines of a failure name what failed): nothing is regenerated
-/// to cover it.
+/// (`Builder::old_slots`) that isn't there, or is empty, is only a warning.
+/// Every other mismatch is said and fails the stage (the errors last, with a
+/// count, so the last lines of a failure name what failed): nothing is
+/// regenerated to cover it.
 pub fn check_script(t: &str, top: &str, mode: &str, kept: &[String], old: &[String]) -> String {
+    // autorewritten
     let kept: Vec<String> = kept.iter().map(|u| u.to_ascii_lowercase()).collect();
     format!(
         r#"t=$(readlink -f {t}) || exit 1; top={top}; kept={kept}; old={old}; errs=; nbad=0; n=0
-err() {{ errs="${{errs}}transactional: $*
-"; nbad=$((nbad + 1)); }}
-{SUBVOL_FNS}lacks() {{
-  issub "$top/$1" && [ -n "$(ls -A "$top/$1")" ] && return 1
-  case $old in *" $1 "*) echo "warning: transactional: $2 boots $1, a snapshot that isn't restored" >&2 ;; *) return 1 ;; esac
-}}
-uuids() {{ awk '
-  $1 == "search" {{ for (i = 2; i < NF; i++) if ($i == "--fs-uuid" || $i == "-u") {{ print $NF; break }} }}
-  {{ for (i = 1; i <= NF; i++) {{ w = $i; if (w ~ /^root=UUID=/) {{ sub(/^root=UUID=/, "", w); print w }} else if (w ~ /^rd\.luks\.uuid=/) {{ sub(/^rd\.luks\.uuid=/, "", w); sub(/^luks-/, "", w); print w }} }} }}' "$1" | sort -u; }}
-chk_uuids() {{
-  for u in $(uuids "$1"); do
-    l=$(printf %s "$u" | tr A-Z a-z)
-    case $kept in *" $l "*) ;; *) err "${{1#$t/}} names the filesystem $u, which load doesn't make" ;; esac
-  done
-}}
+{ERR_FN}
+{SUBVOL_FNS}
+{CHECK_FNS}
 if [ {mode} = bls ]; then
   e=$t/boot/efi/loader/entries
   [ -d "$e" ] || err "boot/efi/loader/entries isn't on the restored ESP"
@@ -274,7 +294,7 @@ if [ {mode} = bls ]; then
     for p in $(awk '$1 == "linux" || $1 == "initrd" {{ print $2 }}' "$f"); do
       [ -f "$t/boot/efi$p" ] || err "$b: $p isn't on the restored ESP"
     done
-    for s in $(awk '$1 == "options" {{ for (i = 2; i <= NF; i++) if ($i ~ /^rootflags=/) {{ r = $i; sub(/^rootflags=/, "", r); m = split(r, o, ","); for (j = 1; j <= m; j++) if (o[j] ~ /^subvol=/) {{ v = o[j]; sub(/^subvol=/, "", v); print v }} }} }}' "$f"); do
+    for s in {ENTRY_SUBVOLS}; do
       lacks "${{s#/}}" "$b" || issub "$top/${{s#/}}" || err "$b: rootflags=subvol=$s isn't a subvolume of the restored filesystem"
     done
     chk_uuids "$f"
@@ -300,9 +320,8 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
 "#,
         t = shell_quote(t),
         top = shell_quote(top),
-        // The dump's, so quoted whole: a LUKS header's UUID is any text.
-        kept = shell_quote(&format!(" {} ", kept.join(" "))),
-        old = shell_quote(&format!(" {} ", old.join(" "))),
+        kept = word_list(&kept),
+        old = word_list(old),
         mode = shell_quote(mode),
     )
 }
@@ -320,16 +339,16 @@ echo "transactional: {mode}: $n snapshot entries lead to restored kernels and su
 /// there is `check_script`'s warning, no more.  Mismatches fail the stage, the
 /// errors last with a count, as `check_script`'s.
 pub fn bls_slots_script(t: &str, top: &str, default: &str, booted: &str, old: &[String]) -> String {
+    // autorewritten
     format!(
         r#"t=$(readlink -f {t}) || exit 1; top={top}; def={default}; boot={booted}; old={old}; errs=; nbad=0; has_def=; has_boot=
-err() {{ errs="${{errs}}transactional: $*
-"; nbad=$((nbad + 1)); }}
+{ERR_FN}
 for f in "$t"/boot/efi/loader/entries/*.conf; do
   [ -f "$f" ] || continue
   b=${{f##*/}}
   id=$(printf %s "$b" | sed -e 's/[.]conf$//' -e 's/+[0-9][0-9]*\(-[0-9][0-9]*\)\{{0,1\}}$//')
   kvs=$(awk '$1 == "linux" {{ m = split($2, c, "/"); if (m == 4 && c[1] == "" && c[4] ~ /^linux-/) print c[3] }}' "$f")
-  for s in $(awk '$1 == "options" {{ for (i = 2; i <= NF; i++) if ($i ~ /^rootflags=/) {{ r = $i; sub(/^rootflags=/, "", r); m = split(r, o, ","); for (j = 1; j <= m; j++) if (o[j] ~ /^subvol=/) {{ v = o[j]; sub(/^subvol=/, "", v); print v }} }} }}' "$f"); do
+  for s in {ENTRY_SUBVOLS}; do
     s=${{s#/}}; s=${{s%/}}
     [ "$s" != "$def" ] || has_def="$has_def $id"
     [ "$s" != "$boot" ] || has_boot="$has_boot $id"
@@ -350,7 +369,7 @@ echo "transactional: bls: each entry's kernel has its modules in the slot it boo
         top = shell_quote(top),
         default = shell_quote(default.trim_matches('/')),
         booted = shell_quote(booted.trim_matches('/')),
-        old = shell_quote(&format!(" {} ", old.join(" "))),
+        old = word_list(old),
     )
 }
 
@@ -369,34 +388,36 @@ echo "transactional: bls: each entry's kernel has its modules in the slot it boo
 /// names the copy, which may be the only good one, and leaves both.  Nor
 /// does it go on with a copy that isn't whole.
 pub fn hc_script(t: &str, top: &str) -> String {
-    let f = shell_quote(&format!("{t}{}", crate::transactional::HC_STATE));
-    let k = super::kept::health_check();
+    // autorewritten
+    use crate::transactional::HC_STATE;
+    let copy = super::kept::health_check();
     format!(
         r#"f={f}; top={top}
-{SUBVOL_FNS}[ -f "$f" ] || {{ echo "transactional: {hc} isn't in the restored /var" >&2; exit 1; }}
+{SUBVOL_FNS}
+[ -f "$f" ] || {{ echo "transactional: {HC_STATE} isn't in the restored /var" >&2; exit 1; }}
 o=$f; noid() {{ sed 's/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=/' "$1"; }}
-if [ -e {k} ] || [ -L {k} ]; then
-  [ -f {k} ] && [ ! -L {k} ] && grep -q '^LAST_WORKING_SNAPSHOT=.' {k} || {{ echo "transactional: {k}, where an earlier run kept a copy of {hc}, isn't whole or isn't a file: nothing is changed. Restore again (--only restore, then --only boot), or, if {hc} in the restored system is right, run rm -rf {k}, then this again" >&2; exit 1; }}
-  a=$(noid {k}) && b=$(noid "$f") || exit 1
+if [ -e {copy} ] || [ -L {copy} ]; then
+  [ -f {copy} ] && [ ! -L {copy} ] && grep -q '^LAST_WORKING_SNAPSHOT=.' {copy} || {{ echo "transactional: {copy}, where an earlier run kept a copy of {HC_STATE}, isn't whole or isn't a file: nothing is changed. Restore again (--only restore, then --only boot), or, if {HC_STATE} in the restored system is right, run rm -rf {copy}, then this again" >&2; exit 1; }}
+  a=$(noid {copy}) && b=$(noid "$f") || exit 1
   case $a in
-  "$b"*) o={k}; echo "transactional: {hc}: an earlier run stopped while it changed it: made again from the copy kept then" ;;
-  *) echo "transactional: {hc} isn't the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove {k}, the copy of the other as restored; then run this again. Or restore again (--only restore, then --only boot)" >&2; exit 1 ;;
+  "$b"*) o={copy}; echo "transactional: {HC_STATE}: an earlier run stopped while it changed it: made again from the copy kept then" ;;
+  *) echo "transactional: {HC_STATE} isn't the file that an earlier run was changing when it stopped: another /var is mounted, or the file was changed since. Nothing is changed. Mount the right /var, or, if this file is right, remove {copy}, the copy of the other as restored; then run this again. Or restore again (--only restore, then --only boot)" >&2; exit 1 ;;
   esac
 fi
 p=$(sed -n 's/^LAST_WORKING_SNAPSHOT=//p' "$o" | tail -n 1); p=${{p#\"}}; p=${{p%\"}}; p=${{p#\'}}; p=${{p%\'}}
-[ -n "$p" ] || {{ echo "transactional: {hc} has no LAST_WORKING_SNAPSHOT" >&2; exit 1; }}
+[ -n "$p" ] || {{ echo "transactional: {HC_STATE} has no LAST_WORKING_SNAPSHOT" >&2; exit 1; }}
 old=$(sed -n 's/^LAST_WORKING_BTRFS_ID=//p' "$o" | tail -n 1)
 new=$(subid "$top/${{p#/}}")
-[ -n "$new" ] || {{ echo "transactional: {hc}'s LAST_WORKING_SNAPSHOT=$p isn't a subvolume of the restored filesystem: health-checker's rollback would set a default that isn't there" >&2; exit 1; }}
+[ -n "$new" ] || {{ echo "transactional: {HC_STATE}'s LAST_WORKING_SNAPSHOT=$p isn't a subvolume of the restored filesystem: health-checker's rollback would set a default that isn't there" >&2; exit 1; }}
 if [ "$o" = "$f" ]; then
-  if [ "$old" = "$new" ]; then rm -f {k}.new; echo "transactional: {hc}: LAST_WORKING_BTRFS_ID=$new is $p's ID here too; kept"; exit 0; fi
-  cat "$f" > {k}.new && touch -r "$f" {k}.new && mv {k}.new {k} || exit 1
+  if [ "$old" = "$new" ]; then rm -f {copy}.new; echo "transactional: {HC_STATE}: LAST_WORKING_BTRFS_ID=$new is $p's ID here too; kept"; exit 0; fi
+  cat "$f" > {copy}.new && touch -r "$f" {copy}.new && mv {copy}.new {copy} || exit 1
 fi
-sed "s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=$new/" {k} > "$f" && touch -m -r {k} "$f" && rm -f {k} || exit 1
-echo "transactional: {hc}: LAST_WORKING_BTRFS_ID $old -> $new ($p's ID here)"
+sed "s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=$new/" {copy} > "$f" && touch -m -r {copy} "$f" && rm -f {copy} || exit 1
+echo "transactional: {HC_STATE}: LAST_WORKING_BTRFS_ID $old -> $new ($p's ID here)"
 "#,
+        f = shell_quote(&format!("{t}{HC_STATE}")),
         top = shell_quote(top),
-        hc = crate::transactional::HC_STATE,
     )
 }
 

@@ -171,8 +171,10 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
     }
 }
 
-/// Unmounts SOURCE, mounted at TARGET as FSID (empty: an open that was killed
-/// didn't get to record it), and nothing else that is mounted there.
+/// Unmounts SOURCE, the file system with FSID (empty: an open that was killed
+/// didn't get to record it), from TARGET, and nothing else that is mounted
+/// there.  (The same one, unmounted and mounted there again by a person, can't
+/// be told from the open's: it is unmounted too.)
 fn undo_mount(h: &dyn Host, target: &str, source: &str, fsid: &str) -> Result<(), String> {
     let at = mount_point(target);
     let there = || -> Result<Vec<Mounted>, String> {

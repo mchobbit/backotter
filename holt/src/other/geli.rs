@@ -3414,7 +3414,7 @@ pub(crate) mod tests {
     /// -p` can't show it, `mount` does (its words are FreeBSD 15.1's).
     #[test]
     fn close_finds_names_with_a_space_or_an_accent() {
-        const SAID: &str = "/dev/ufs/STICK on / (ufs, local, read-only)\nzroot/ROOT/default on /mnt/bko-target (zfs, local, noatime, nfsv4acls)\nzroot/My Files on /mnt/bko-target/files (zfs, local, nfsv4acls)\nzroot/books on /mnt/bko-target/Bücher é (zfs, local, nfsv4acls)\n/dev/vtbd1p1 on /mnt/bko-target/My Disk (1) (ufs, local, soft-updates)\n/tmp/c on /mnt/bko-target2 (nullfs, local)\n";
+        const SAID: &str = "/dev/ufs/STICK on / (ufs, local, read-only)\nzroot/ROOT/default on /mnt/bko-target (zfs, local, noatime, nfsv4acls)\nzroot/My Files on /mnt/bko-target/files (zfs, local, nfsv4acls)\nzroot/sp on /mnt/bko-target/sp  (zfs, local, nfsv4acls)\nzroot/books on /mnt/bko-target/Bücher é (zfs, local, nfsv4acls)\n/dev/vtbd1p1 on /mnt/bko-target/My Disk (1) (ufs, local, soft-updates)\n/tmp/c on /mnt/bko-target2 (nullfs, local)\n";
         let text = std::fs::read_to_string(format!(
             "{}/tests/corpus/freebsd15/src.json",
             env!("CARGO_MANIFEST_DIR")
@@ -3428,6 +3428,28 @@ pub(crate) mod tests {
         };
         // Without such a name the words are the old ones.
         assert!(script(j(&text)).starts_with("mount -p | "));
+        // Each name counts alone: mount -p has the source's in its first column.
+        let zfs = ["storage", "zfs", "tools"];
+        for (path, key) in [
+            (&["storage", "mounts", "0"][..], "target"),
+            (&["storage", "mounts", "0"], "source"),
+            (&["storage", "fstab", "0"], "file"),
+            (&["storage", "fstab", "0"], "spec"),
+            (&[zfs[0], zfs[1], zfs[2], "imported_pools", "0"], "name"),
+            (&[zfs[0], zfs[1], zfs[2], "datasets", "3"], "name"),
+            (&[zfs[0], zfs[1], zfs[2], "datasets", "3"], "mountpoint"),
+        ] {
+            let mut v = j(&text);
+            let at = at_mut(&mut v, path);
+            let old = at.get_str(key).unwrap().to_string();
+            put(at, key, Value::from(format!("{old}/My Files")));
+            let s = script(v);
+            assert!(s.starts_with("mount | sed") && s.contains("while IFS= read -r m"), "{path:?} {key}: {s}");
+        }
+        let b = plan(j(&text), &["--target", "/mnt/My Target"]);
+        let close = b.stage(crate::load::Stage::Close);
+        let sh = close.iter().find(|c| c.argv[0] == "sh").unwrap();
+        assert!(sh.argv[2].contains("mount | sed"), "{}", sh.argv[2]);
         let mut v = j(&text);
         let mounts = at_mut(&mut v, &["storage", "mounts"]);
         let one = j(r#"{"target": "/My Disk (1)", "source": "/dev/vtbd1p1", "fstype": "ufs", "options": "rw", "device": null}"#);
@@ -3443,7 +3465,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&o.stdout),
-            "</mnt/bko-target/files>\n</mnt/bko-target/My Disk (1)>\n</mnt/bko-target/Bücher é>\n</mnt/bko-target>\n"
+            "</mnt/bko-target/sp >\n</mnt/bko-target/files>\n</mnt/bko-target/My Disk (1)>\n</mnt/bko-target/Bücher é>\n</mnt/bko-target>\n"
         );
     }
 

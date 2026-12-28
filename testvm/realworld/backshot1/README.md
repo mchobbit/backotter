@@ -672,7 +672,8 @@ Then:
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
 `verify`, and stops at the first failure.  After each `verify`, passed or
-failed, it does `save-run` ("A run's copy on the controller"): a copy that
+failed, and after a `phase2` that failed, it does `save-run` ("A run's copy on
+the controller"): a copy that
 fails is a warning, and the round's result stands.  `--phase1` in place of
 NAME takes a new backup first, with `phase1 --detach`, and the rounds restore
 that run (the refusals below then read its baseline).  `--erase-serial`, the
@@ -3074,7 +3075,8 @@ more are left out, and it says so, also in the copy (`backshot1-left-out`).  A c
 never written over: the new one goes beside it.  A run whose repository is on
 the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
 found before the first boot, which nothing can make again): `cycle` adds it to
-the copy after each `verify`, passed or failed; after a restore by hand,
+the copy after each `verify`, passed or failed, and after a `phase2` that
+failed; after a restore by hand,
 `save-run NAME` does.  `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
@@ -4346,26 +4348,54 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
-**It is a note to the restore so far**: what it finds, or that it couldn't be
-made, is printed, again among the restore's last lines, and stops nothing
-there.  `verify` reads `strict.txt`: an entry `restored wrong` (below) is a
-failed check, and anything else it found, or that it couldn't be made, was
-left out or isn't there, is said, again just before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
-difference, or none being made, fail the restore, before the boot loader is
-redone.
+**It is a check since 2026-12-28** (`STRICT=check` at the top of
+`bs1-restore`): any difference, or that it couldn't be made, stops the
+restore.  Then the disk is wiped and its files are restored, but the boot loader
+isn't redone and no boot is set, so the system may not start: leave the machine
+on the stick.  `phase2` ends with what it found and these steps:
 
-It has run on a real machine three times, all on the A100 (Linux, UEFI,
-LUKS2, ext4), and neither it nor the layout comparison (below) found a
+1. Look at `strict.txt` and `strict.err` in the run's newest `restores/STAMP/`.
+   The restored tree is still mounted at `/mnt/bko-target`.  A line `restored
+   wrong` (below) is the restore's fault: mend that, then restore again.
+2. Before any new restore, let go of the disk: the last lines have the command
+   (`bko-holt load ... --only close --commit`), for a root shell on the stick.
+   (`bs1-d7 install` does it by itself.)
+3. If the difference is no fault of the restore's, restore again with
+   `BS1_STRICT_NOTE=1`, and the options `phase2` had:
+
+       BS1_STRICT_NOTE=1 backshot1 --on x13 phase2 NAME
+
+   It wipes and restores again, with the comparison as a note
+   (`bs1-restore --strict-note`), and the log says so; `bs1-d7 install` takes
+   it the same way.  Then go on by hand with `reboot`, `wait-host` and `verify`,
+   also after a `cycle` or a row that `bs1-all` parked: `cycle` starts from the
+   installed system, which isn't up.  There is no way to go on from where the
+   restore stopped.
+
+As a note it is printed, again among the restore's last lines, and stops
+nothing.  `verify` then reads `strict.txt`: an entry `restored wrong` is a failed
+check, and anything else it found, or that it couldn't be made, was left out or
+isn't there, is said, again just before the `RESULT`.
+
+The user's condition for the change (2026-12-27) was one clean btrfs run and one
+clean ZFS or FreeBSD run, as a false difference leaves a machine that can't
+boot.  In these runs neither it nor the layout comparison (below) found a
 difference:
 
+- Parrot 7.5, LUKS1 and btrfs, `parrot-7.5-20261227-112214` on g3 and
+  `parrot-7.5-20261227-165640` on the A100 (docs/design/parrot.md);
+- MidnightBSD 4.1 on UFS, from the FreeBSD stick,
+  `midnightbsd-4.1.0-20261228-002911` on the X13 (docs/design/midnightbsd.md);
 - MX Linux 25.4, `debian-13-20261225-091458` (docs/design/mx.md);
 - Mageia 10 with `--luks`, `mageia-10-20261226-202611`
   (docs/design/mageia.md, "What F21 found");
 - LMDE 7, `linuxmint-7-20261227-055550` (docs/design/lmde.md).
 
-Both become `check` after one clean btrfs run and one clean ZFS or FreeBSD
-run (the user, 2026-12-27): a false difference under `STRICT=check` leaves a
-machine that can't boot.
+MidnightBSD on ZFS (`midnightbsd-4.1.0-20261228-005955`) had no strict
+difference, and three in the layout: `objects`, the number of files in a
+dataset that isn't mounted, which only the `bko-holt` that restored it recorded.
+Both the field and its line in `judge.py`'s `NEW_FIELDS` are on the branch
+`fix/bsd-night`, so `bs1-layout` needs no rule.
 
 The source keeps running between its baseline and its backup, a minute or
 more, and what it changed meanwhile is no fault.  The snapshot's own metadata
@@ -4408,11 +4438,11 @@ disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
 500 characters it has only the part around the first difference, marked
 `(cut: ...)`, and the two dumps have the whole.
 
-**It is a note so far**: what it finds, or that it couldn't be made, is
-printed, again just before the `RESULT`, and stops nothing.  Its clean runs on
-real machines, and when it becomes `check`, are the strict comparison's
-(above).  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
-check.
+**It is a check since 2026-12-28** (`LAYOUT=check` at the top of `bs1-verify`):
+a difference, or that it couldn't be made, is a `FAIL`, said again just before
+the `RESULT`, and the checks after it still run.  Its clean runs on real
+machines are the strict comparison's (above).  With `LAYOUT=note` it stops
+nothing.
 
 `judge.py` knows what two boots of one virtual machine may differ in.  A real
 machine changes more that isn't the layout's, and `bs1-layout` takes that out
@@ -4421,7 +4451,9 @@ of both dumps first, by a rule each (`RULES`), saying which it used
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
 stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
-one it had installed; a ZFS vdev's other name; a swap with a random key.  A
+one it had installed; a ZFS vdev's other name; a swap with a random key;
+VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:
+docs/design/vitruvian.md).  A
 rule has its condition, and the same field in any other state is a difference.
 A new one is a fault until its cause is known; then it gets a rule, with a test
 of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The
@@ -4461,9 +4493,9 @@ machine's doing:
 - the loader at the removable path, shim where the source had GRUB (KDE neon),
   and btrfs's `metadata_uuid` (Omarchy).
 
-No pair is of FreeBSD, SteamOS, GNOME OS or KDE Linux.  It can be made a check
-once real runs with today's `bko-holt` have said `no differences` for each main
-kind: LUKS2, LVM, ZFS, btrfs, FreeBSD, a sysupdate image and ABRoot.
+No pair is of FreeBSD, SteamOS, GNOME OS or KDE Linux, and none of the clean
+runs above has ZFS, a sysupdate image or ABRoot: a difference there may be the
+first of its kind.
 
 ## Rehearsal
 

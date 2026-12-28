@@ -2343,7 +2343,9 @@ listing; those documents are refused by `password_needed` or
 `repo_has_password` anyway),
 `snapshot_unchecked` (the run goes on with this session's copy, and nothing
 says whether that is of `--snapshot`'s, as one of the two is a word such as
-`latest` and the archiver didn't say which snapshot it is; J10),
+`latest` and the archiver didn't say which snapshot it is; J10; or,
+2026-12-28, the run goes on with a restore opened after a restart, which
+left no record of the snapshot),
 `duplicate_name` (`spec`, `mount` or `name`, `devices`, `picked`,
 `picked_by`, `link`: an fstab or crypttab tag, or udev's link of one,
 that more than one filesystem, LUKS header, swap area or partition held on

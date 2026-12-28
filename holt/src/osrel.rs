@@ -440,6 +440,12 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // (docs/design/mocaccino.md).  Rolling: no VERSION_ID (CPE_NAME says
     // rolling), so "*".
     ("mocaccinoos", "*", "MocaccinoOS"),
+    // A bootc image on ostree (ID_LIKE=fedora, Fedora 45's packages, no
+    // OSTREE_VERSION), every edition with this ID: its own installer's
+    // automatic layout only, whose fstab lacks / and the ESP (crate::rakuos,
+    // docs/design/rakuos-support.md).  By the major: 44 had another installer
+    // and other package layers.
+    ("rakuos", "45", "RakuOS 45"),
     // ostree-based, on Fedora's atomic desktops (Kinoite): ID=bazzite,
     // VERSION_ID the Fedora release.  Fedora's own ostree editions
     // (Silverblue, Kinoite and the rest) say fedora, so the Fedora rows take
@@ -918,6 +924,7 @@ pub(crate) mod tests {
         assert!(supported("chimera", "20261101"));
         assert!(supported("gentoo", "2.18"));
         assert!(supported("mocaccinoos", ""));
+        assert!(supported("rakuos", "45"));
         assert!(supported("bazzite", "44"));
         assert!(supported("bazzite", "45"));
         assert!(supported("aurora", "45"));

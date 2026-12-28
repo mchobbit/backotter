@@ -3904,9 +3904,20 @@ pub fn build_with(
     // overlayroot's rewrite; the installer's, crypttab and dmcrypt are the
     // real root's, at /media/root-ro.
     let real_etc = |p: &str| crate::nitrux::real_path(os, &mountinfo, p);
-    let fstab_entries = sys
+    let mut fstab_entries = sys
         .read_or_warn(&real_etc("/etc/fstab"), mounts::FSTAB_SAYS)
         .map(|t| mounts::parse_fstab(&t));
+    // RakuOS's root and ESP, which its fstab leaves out (crate::rakuos):
+    // after the system's own lines, each with where it comes from.
+    let own_lines = fstab_entries.as_ref().map_or(0, Vec::len);
+    let mut derived_from: Vec<String> = Vec::new();
+    if let Some(entries) = &mut fstab_entries {
+        let uuid = |m: &Mount| ctx.dev(&mount_dev(m)?)?.fs_uuid();
+        for (e, from) in crate::rakuos::derive(sys, os, &mountinfo, entries, &uuid) {
+            entries.push(e);
+            derived_from.push(from);
+        }
+    }
     // Each entry's device, and why where more than one holds its name: the
     // one `resolves_to` and the backup sources both go by.
     let fstab_noted: Vec<(&mounts::FstabEntry, Option<String>, Option<Ambiguous>)> = fstab_entries
@@ -3923,7 +3934,14 @@ pub fn build_with(
         Some(_) => Value::Arr(
             fstab_noted
                 .iter()
-                .map(|(e, to, why)| with_ambiguous(e.to_json(to.as_deref()), why.as_ref()))
+                .enumerate()
+                .map(|(i, (e, to, why))| {
+                    let mut v = with_ambiguous(e.to_json(to.as_deref()), why.as_ref());
+                    if let Some(from) = i.checked_sub(own_lines).and_then(|i| derived_from.get(i)) {
+                        v.put("derived", from.as_str());
+                    }
+                    v
+                })
                 .collect(),
         ),
         None => Value::Null,
@@ -4821,6 +4839,8 @@ pub fn build_with(
     let boot = crate::sysupdate::add_to_boot(boot, sysupdate.as_ref());
     let boot = crate::deepin::add_to_boot(boot, deepin.as_ref());
     let boot = crate::nitrux::add_to_boot(boot, nitrux.as_ref());
+    let phys = physical_root.as_deref().unwrap_or(crate::ostree::SYSROOT);
+    let boot = crate::rakuos::add_to_boot(boot, crate::rakuos::read(sys, os, &mountinfo, phys));
     let boot = cbm_esps(boot, &ctx, sys, &packages, &fstab_resolved);
     let boot = mark_gpt_auto_esps(boot, sys, &packages, &fstab_resolved);
     // The keyboard and the time zone (crate::keyboard, crate::tz; RT10l).
@@ -4943,6 +4963,12 @@ pub fn build_with(
         .chain(crate::load::unbacked::pool_warnings(&out))
     {
         sys.warn_refused(w.0, w.1);
+    }
+    // (Those that stop the dump are said by that: rakuos::refusal.)
+    for r in crate::rakuos::refusals(&out) {
+        if !r.stops_dump {
+            sys.warn_refused(r.text, None);
+        }
     }
     // A size load refuses the layout for (a virtual device past 64 PiB, a
     // misread): the layout is written all the same.

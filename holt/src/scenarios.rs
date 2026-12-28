@@ -71,6 +71,7 @@ mod pikaos;
 mod proxmox;
 mod puppy;
 mod qubes;
+pub(crate) mod rakuos;
 mod rawpart;
 mod rawvol;
 mod records;

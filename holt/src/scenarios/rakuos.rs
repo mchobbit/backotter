@@ -1,0 +1,749 @@
+//! `RakuOS` 45 (docs/design/rakuos-support.md), as its installer's source and
+//! bootc's lay it out: nobody had seen one when this was written.
+
+use super::ostree::{kinoite_ostree, kinoite_runner};
+use super::{LINUX, MIB, arr, put, refusals, run, s, set_in};
+use crate::json::Value;
+use crate::parttable::ESP;
+use crate::parttable::build::{GptSpec, write_gpt};
+use crate::probe::{btrfs, ext, fat, luks};
+use crate::sys::{FakeRunner, Sys};
+use crate::testutil::Tree;
+
+const CSUM: &str = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
+const BOOTCSUM: &str = "1cc099369334fad8952283b3221e6d78fd79263e6dedc35ce40302458681d413";
+const KERNEL: &str = "7.3.10-rakuos1.fc45.x86_64";
+/// The samples' file systems, and the container.
+const ROOT: &str = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+const BOOT: &str = "10111213-1415-1617-1819-1a1b1c1d1e1f";
+const LUKS: &str = "4a4b4c4d-0000-4000-8000-00000000a0b0";
+
+/// The KDE edition's, from rakuos-release.spec.
+const OS_RELEASE: &str = "NAME=\"RakuOS KDE\"\nVERSION=\"45 (Chojiro)\"\nID=rakuos\nID_LIKE=\"fedora\"\nVERSION_ID=45\nPRETTY_NAME=\"RakuOS KDE 45 (Chojiro)\"\nPLATFORM_ID=\"platform:f45\"\nVARIANT=\"bootc\"\nVARIANT_ID=kde\n";
+const ESP_MOUNT: &str = "220 120 253:1 / /boot/efi ro,relatime shared:221 - vfat /dev/vda1 ro,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=mixed,errors=remount-ro\n";
+/// The words that every install's entries have, and an encrypted one's.
+const PLAIN: &str = "rd.luks.options=discard";
+const ENCRYPTED: &str = "rd.luks.options=discard rd.luks.name=4a4b4c4d-0000-4000-8000-00000000a0b0=root rd.luks.options=4a4b4c4d-0000-4000-8000-00000000a0b0=discard";
+
+/// The two deployments' entries, the options after `ostree=` being OPTIONS.
+fn entries(t: &Tree, options: &str) {
+    for (n, serial) in [(1, 1), (2, 0)] {
+        t.file(
+            &format!("/boot/loader.1/entries/ostree-{n}.conf"),
+            format!(
+                "title RakuOS KDE 45 (Chojiro) (ostree:{serial})\nversion {n}\noptions ostree=/ostree/boot.1/default/{BOOTCSUM}/{serial} {options}\nlinux /ostree/default-{BOOTCSUM}/vmlinuz-{KERNEL}\ninitrd /ostree/default-{BOOTCSUM}/initramfs-{KERNEL}.img\n"
+            ),
+        );
+    }
+}
+
+fn edit(t: &Tree, path: &str, change: impl Fn(String) -> String) {
+    let text = std::fs::read_to_string(t.p(path)).unwrap();
+    t.file(path, change(text));
+}
+
+/// The automatic layout with the EFI partition mounted for the dump, on
+/// `kinoite_ostree`'s disk; on LUKS2, opened as `root`, if ENCRYPTED.
+pub(crate) fn rakuos_tree(encrypted: bool) -> Tree {
+    let t = kinoite_ostree();
+    for d in ["/usr/lib/modules", "/boot/ostree"] {
+        std::fs::remove_dir_all(t.p(d)).unwrap();
+    }
+    std::fs::remove_file(t.p("/etc/crypttab")).unwrap();
+    // (Without Kinoite's label, `fedora`, which redaction takes for the user's.)
+    let image = btrfs::sample::image("", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    let root = if encrypted {
+        t.file("/dev/vda3", luks::sample::luks2_plain(LUKS, ""))
+            .file("/sys/block/vda/vda3/holders/dm-0", "")
+            .disk("dm-0", "252:0", &image, 512)
+            .file("/sys/block/dm-0/dm/name", "root\n")
+            .file(
+                "/sys/block/dm-0/dm/uuid",
+                format!("CRYPT-LUKS2-{}-root\n", LUKS.replace('-', "")),
+            )
+            .file("/sys/block/dm-0/slaves/vda3", "")
+            .symlink("/dev/mapper/root", "../dm-0");
+        "/dev/mapper/root"
+    } else {
+        t.file("/dev/vda3", &image);
+        "/dev/vda3"
+    };
+    let btrfs = format!(
+        "btrfs {root} rw,compress=zstd:1,discard=async,space_cache=v2,subvolid=256,subvol=/@"
+    );
+    let words = if encrypted { ENCRYPTED } else { PLAIN };
+    let options = format!("root=UUID={ROOT} rootflags=subvol=/@ rw {words}");
+    entries(&t, &options);
+    t.file("/usr/lib/os-release", OS_RELEASE)
+        .file("/etc/fstab", format!("UUID={BOOT} /boot auto ro 0 2\n"))
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+        .file("/proc/cmdline", format!("BOOT_IMAGE=(hd0,gpt2)/ostree/default-{BOOTCSUM}/vmlinuz-{KERNEL} ostree=/ostree/boot.1/default/{BOOTCSUM}/0 {options}\n"))
+        .file("/proc/sys/kernel/osrelease", format!("{KERNEL}\n"))
+        .file("/proc/sys/kernel/hostname", "rakuos45\n")
+        .dir(&format!("/usr/lib/modules/{KERNEL}/kernel"))
+        .file(&format!("/boot/ostree/default-{BOOTCSUM}/vmlinuz-{KERNEL}"), vec![0u8; 19])
+        .file(&format!("/boot/ostree/default-{BOOTCSUM}/initramfs-{KERNEL}.img"), vec![0u8; 24])
+        // The composefs `/`, the user's packages over /usr, and directories
+        // of the root bound where ostree has them.
+        .file(
+            "/proc/self/mountinfo",
+            format!(
+                "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on
+48 51 0:37 /@/ostree/deploy/default/deploy/{CSUM}.1/etc /etc rw,relatime shared:2 - {btrfs}
+52 51 0:37 /@ /sysroot ro,relatime shared:3 - {btrfs}
+53 52 0:37 /@/ostree/deploy/default/var /sysroot/ostree/deploy/default/var rw,relatime shared:4 - {btrfs}
+54 51 0:43 / /usr ro,relatime shared:6 - overlay overlay ro,lowerdir=/run/rakuos/layers/user:/usr
+42 51 0:9 / /dev rw,nosuid shared:5 - devtmpfs devtmpfs rw
+125 51 0:37 /@/ostree/deploy/default/var /var rw,relatime shared:215 - {btrfs}
+120 51 253:2 / /boot ro,relatime shared:209 - ext4 /dev/vda2 rw
+{ESP_MOUNT}"
+            ),
+        );
+    t
+}
+
+pub(crate) fn rakuos_runner() -> FakeRunner {
+    kinoite_runner()
+        .with("btrfs subvolume list -a -p -u -q /sysroot", "ID 256 gen 113 parent 5 top level 5 parent_uuid - uuid 6c8a1b2c-0000-4000-8000-000000000256 path @\nID 257 gen 9 parent 5 top level 5 parent_uuid - uuid 6c8a1b2c-0000-4000-8000-000000000257 path @home\nID 258 gen 9 parent 5 top level 5 parent_uuid - uuid 6c8a1b2c-0000-4000-8000-000000000258 path @snapshots\n")
+}
+
+/// The dump of `rakuos_tree`.
+pub(crate) fn rakuos_dump(encrypted: bool) -> Value {
+    run(&rakuos_tree(encrypted), true, rakuos_runner())
+}
+
+/// `bko-holt dump` of T, with the refusals that stop it.
+fn dumped(t: &Tree) -> Result<Value, String> {
+    crate::dump(&Sys::new(t.root(), Box::new(rakuos_runner()), true))
+}
+
+/// What `rakuos::refusals` says of V.
+fn said(v: &Value) -> Vec<String> {
+    let all = crate::rakuos::refusals(v).into_iter();
+    all.map(|r| r.text).collect()
+}
+
+/// What it says of V with the value at PATH set to X.
+fn said_with(v: &Value, path: &[&str], x: impl Into<Value>) -> Vec<String> {
+    let mut v = v.clone();
+    set_in(&mut v, path, x.into());
+    said(&v)
+}
+
+fn json(text: &str) -> Value {
+    crate::json::parse(text).unwrap()
+}
+
+/// V with what TEXT holds added to the list at PATH.
+fn with_one_more(v: &Value, path: &[&str], text: &str) -> Value {
+    let mut list = arr(v, path).clone();
+    list.push(json(text));
+    let mut v = v.clone();
+    set_in(&mut v, path, list.into());
+    v
+}
+
+const M3: &str = "RakuOS: only the layout of the installer's automatic partitioning is restored so far (an EFI partition, /boot, and a btrfs root in subvolume @), and here ";
+const M4_END: &str = ". The restored system starts from its boot entries, so bko-holt load refuses this layout; correct or remove that entry, then dump and back up again";
+
+#[test]
+fn rakuos_installs() {
+    for encrypted in [false, true] {
+        let t = rakuos_tree(encrypted);
+        let v = dumped(&t).unwrap();
+        assert_eq!(said(&v), Vec::<String>::new());
+        let v = run(&t, true, rakuos_runner());
+        // (What these two hold isn't measured here; on a real one, nothing.)
+        let warnings = arr(&v, &["warnings"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0]
+                .as_str()
+                .unwrap()
+                .contains(": its subvolumes @home, @snapshots were mounted nowhere: ")
+        );
+        assert_eq!(refusals(&v), []);
+        assert_eq!(s(&v, &["os", "id"]), "rakuos");
+
+        let root = if encrypted { "dm-0" } else { "vda3" };
+        let st = v.get("storage").unwrap();
+        let fstab: Vec<String> = arr(st, &["fstab"]).iter().map(Value::compact).collect();
+        assert_eq!(
+            fstab,
+            [
+                format!(r#"{{"spec":"UUID={BOOT}","file":"/boot","type":"auto","options":"ro","freq":0,"passno":2,"resolves_to":"vda2"}}"#),
+                format!(r#"{{"spec":"UUID={ROOT}","file":"/","type":"btrfs","options":"subvol=/@","freq":0,"passno":0,"resolves_to":"{root}","derived":"mounted at /sysroot"}}"#),
+                r#"{"spec":"UUID=1E3B-F9F2","file":"/boot/efi","type":"vfat","options":"umask=0077","freq":0,"passno":0,"resolves_to":"vda1","derived":"mounted at /boot/efi"}"#.to_string(),
+            ]
+        );
+        assert_eq!(s(st, &["physical_root"]), "/sysroot");
+        let sources: Vec<[&str; 3]> = arr(st, &["backup_sources"])
+            .iter()
+            .map(|x| [s(x, &["path"]), s(x, &["from"]), s(x, &["device"])])
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                ["/", "/sysroot", root],
+                ["/boot", "/boot", "vda2"],
+                ["/boot/efi", "/boot/efi", "vda1"]
+            ]
+        );
+        assert_eq!(
+            v.at(&["boot", "rakuos"]).unwrap().compact(),
+            format!(r#"{{"boot_uuid":"{BOOT}","fsverity":null}}"#)
+        );
+        // Redacted for a bug report, it is still one that load restores.
+        assert_eq!(said(&crate::redact::redact(&v).0), Vec::<String>::new());
+    }
+}
+
+/// Only this system, running, gets the lines: Fedora with the same files
+/// has none, and load refuses that one as before.
+#[test]
+fn no_line_for_another_system() {
+    let t = rakuos_tree(false);
+    t.file("/usr/lib/os-release", crate::osrel::tests::KINOITE45);
+    let v = run(&t, true, rakuos_runner());
+    assert_eq!(arr(&v, &["storage", "fstab"]).len(), 1);
+    assert!(v.at(&["boot", "rakuos"]).is_none());
+    assert!(v.at(&["storage", "physical_root"]).unwrap().is_null());
+    assert!(
+        refusals(&v)[0]
+            .0
+            .starts_with("ostree: /etc/fstab has no `/`")
+    );
+    assert_eq!(said(&v), Vec::<String>::new());
+    // Nor without an fstab that could be read.
+    let t = rakuos_tree(false);
+    std::fs::remove_file(t.p("/etc/fstab")).unwrap();
+    let v = run(&t, true, rakuos_runner());
+    assert!(v.at(&["storage", "fstab"]).unwrap().is_null());
+    assert_eq!(said(&v), [format!("{M3}fstab couldn't be read")]);
+    // And a dump that isn't of a running one is refused.
+    assert_eq!(
+        said(&json(r#"{"os": {"id": "rakuos"}, "boot": {}}"#)),
+        [format!("{M3}the dump isn't of a running ostree system")]
+    );
+}
+
+/// The system's own line for the EFI partition is used.
+#[test]
+fn the_users_line_for_the_efi_partition() {
+    let t = rakuos_tree(false);
+    edit(&t, "/etc/fstab", |f| {
+        f + "UUID=1E3B-F9F2 /boot/efi vfat noauto,umask=0077 0 0\n"
+    });
+    let v = dumped(&t).unwrap();
+    let lines = arr(&v, &["storage", "fstab"]);
+    assert_eq!(lines.len(), 3);
+    assert!(lines[1].get("derived").is_none());
+    assert_eq!(s(&lines[2], &["file"]), "/");
+    assert_eq!(s(&lines[2], &["derived"]), "mounted at /sysroot");
+    assert_eq!(said(&v), Vec::<String>::new());
+}
+
+/// M1 and M2 stop the dump.
+#[test]
+fn the_efi_partition_must_be_mounted() {
+    let t = rakuos_tree(false);
+    edit(&t, "/proc/self/mountinfo", |m| m.replace(ESP_MOUNT, ""));
+    assert_eq!(
+        dumped(&t).unwrap_err(),
+        "RakuOS never mounts its EFI partition, which holds the boot loader, so a backup would lack it. Mount it and dump again: mount -o ro,umask=0077 /dev/vda1 /boot/efi. Leave it mounted until the backup is done, then unmount it"
+    );
+    let wrong = |why: &str| {
+        format!(
+            "RakuOS: /dev/vda1, mounted at /boot/efi, isn't the EFI partition RakuOS starts from: {why}. Unmount it, mount the right one there, and dump again"
+        )
+    };
+    // A Windows one, say.
+    let t = rakuos_tree(false);
+    std::fs::rename(t.p("/boot/efi/EFI/fedora"), t.p("/boot/efi/EFI/Microsoft")).unwrap();
+    assert_eq!(
+        dumped(&t).unwrap_err(),
+        wrong("it has no EFI/fedora/shim*.efi")
+    );
+    // An older install's.
+    let t = rakuos_tree(false);
+    let old = "aaaa1213-1415-1617-1819-1a1b1c1d1e1f";
+    t.file(
+        "/boot/efi/EFI/fedora/bootuuid.cfg",
+        format!("set BOOT_UUID=\"{old}\"\n"),
+    );
+    assert_eq!(
+        dumped(&t).unwrap_err(),
+        wrong(&format!(
+            "its EFI/fedora/bootuuid.cfg names the file system {old}, and /boot is {BOOT}"
+        ))
+    );
+    std::fs::remove_file(t.p("/boot/efi/EFI/fedora/bootuuid.cfg")).unwrap();
+    assert!(
+        dumped(&t)
+            .unwrap_err()
+            .contains("names the file system (none), and /boot is")
+    );
+
+    let v = rakuos_dump(false);
+    let mounts = arr(&v, &["storage", "mounts"]);
+    let at = mounts
+        .iter()
+        .position(|m| s(m, &["target"]) == "/boot/efi")
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        said_with(&v, &["storage", "mounts", &at, "fstype"], "ext4")[0],
+        wrong("it is ext4, not vfat")
+    );
+    assert_eq!(
+        said_with(
+            &v,
+            &["storage", "disks", "0", "partitions", "0", "type"],
+            LINUX
+        )[0],
+        wrong("its partition isn't of the EFI type")
+    );
+}
+
+/// A disk of its own, `vdb`, with one partition.
+fn second_disk(t: &Tree, ty: &str, image: &[u8]) {
+    let mut img = vec![0u8; 40 * MIB];
+    let id = "77770000-0000-4000-8000-000000000001";
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "77770000-0000-4000-8000-000000000000",
+            parts: vec![(ty, id, 2048, 79871, 0, "")],
+        },
+    );
+    put(&mut img, 2048, image);
+    t.disk("vdb", "253:16", &img, 512)
+        .partition("vdb", "vdb1", "253:17", 1, 2048, 77824, &img);
+}
+
+/// An EFI partition that no backup has would come back empty.
+#[test]
+fn another_efi_partition() {
+    let t = rakuos_tree(false);
+    second_disk(&t, ESP, &fat::sample::fat32(77824, 0x7777_0001, ""));
+    let v = dumped(&t).unwrap();
+    let want = format!(
+        "{M3}vdb1 on another disk is an EFI partition too, which no backup has: dump again with --only-disk vda"
+    );
+    assert_eq!(said(&v), [want.clone()]);
+    assert_eq!(refusals(&v).iter().filter(|r| r.0 == want).count(), 1);
+    let only = |t: &Tree| {
+        let sys = Sys::new(t.root(), Box::new(rakuos_runner()), true);
+        crate::dump_only(&sys, &["vda".to_string()])
+    };
+    assert_eq!(said(&only(&t).unwrap()), Vec::<String>::new());
+
+    // It, mounted in the other's place.
+    edit(&t, "/proc/self/mountinfo", |m| {
+        m.replace("253:1 / /boot/efi", "253:17 / /boot/efi")
+            .replace("vfat /dev/vda1", "vfat /dev/vdb1")
+    });
+    assert!(
+        dumped(&t)
+            .unwrap_err()
+            .starts_with("RakuOS: /dev/vdb1, mounted at /boot/efi, isn't the EFI partition RakuOS starts from: it isn't on the disk that holds /boot. ")
+    );
+
+    // Two on /boot's disk, one mounted and none; and no EFI partition.
+    let v = rakuos_dump(false);
+    let parts = ["storage", "disks", "0", "partitions"];
+    let two = with_one_more(
+        &v,
+        &parts,
+        &format!(r#"{{"name": "vda4", "type": "{ESP}"}}"#),
+    );
+    let more = |x: &str| {
+        format!("{M3}/boot's disk has more than one EFI partition, and no backup has {x}")
+    };
+    assert_eq!(said(&two), [more("vda4")]);
+    let mut unmounted = two.clone();
+    let mut mounts = arr(&v, &["storage", "mounts"]).clone();
+    mounts.retain(|m| s(m, &["target"]) != "/boot/efi");
+    set_in(&mut unmounted, &["storage", "mounts"], mounts.into());
+    assert_eq!(said(&unmounted), [more("vda1 and vda4")]);
+    set_in(&mut unmounted, &parts, arr(&v, &parts)[1..].to_vec().into());
+    assert_eq!(
+        said(&unmounted),
+        [format!("{M3}/boot's disk has no EFI partition")]
+    );
+}
+
+/// Each of M3's other reasons.
+#[test]
+fn another_layout() {
+    let v = rakuos_dump(false);
+    let m3 = |why: &str| vec![format!("{M3}{why}")];
+    let bios = said_with(&v, &["firmware", "mode"], "bios");
+    assert_eq!(bios, m3("it started by BIOS"));
+    let line = |k: &'static str, x: &str| said_with(&v, &["storage", "fstab", "1", k], x);
+    assert_eq!(line("type", "ext4"), m3("the root is ext4"));
+    assert_eq!(line("options", "subvol=@"), Vec::<String>::new());
+    assert_eq!(
+        line("options", "subvol=/root")[0],
+        m3("the root is in subvolume root")[0]
+    );
+    assert_eq!(
+        line("options", "defaults")[0],
+        m3("the root is the top level of its btrfs")[0]
+    );
+    let part = ["storage", "disks", "0", "partitions"];
+    let set = |rest: &[&str], x: Value| said_with(&v, &[&part[..], rest].concat(), x);
+    assert_eq!(
+        set(&["2", "content", "num_devices"], 2u64.into()),
+        m3("the root is a btrfs of several devices")
+    );
+    assert_eq!(
+        set(&["1", "content", "type"], "xfs".into()),
+        m3("/boot is xfs, not ext4")
+    );
+
+    // The lines of fstab and what is mounted.
+    let mut no_boot = arr(&v, &["storage", "fstab"]).clone();
+    no_boot.remove(0);
+    assert_eq!(
+        said_with(&v, &["storage", "fstab"], no_boot),
+        m3("fstab has no line for /boot")
+    );
+    let again = arr(&v, &["storage", "fstab"])[0].compact();
+    assert_eq!(
+        said(&with_one_more(&v, &["storage", "fstab"], &again)),
+        m3("fstab has 2 lines for /boot")
+    );
+    let mut sources = arr(&v, &["storage", "backup_sources"]).clone();
+    sources.remove(2);
+    assert_eq!(
+        said_with(&v, &["storage", "backup_sources"], sources),
+        m3("/boot/efi isn't in storage.backup_sources")
+    );
+    assert_eq!(
+        said_with(&v, &["storage", "fstab", "2", "resolves_to"], "vda9"),
+        m3("vda1 is mounted at /boot/efi, and fstab's line names vda9")
+    );
+
+    // A root on LVM, or on another disk than /boot.
+    let mut lvm = with_one_more(
+        &v,
+        &["storage", "dm_devices"],
+        r#"{"name": "dm-1", "slaves": ["vda3"], "dm": {"target": "lvm"}, "content": {"type": "btrfs"}}"#,
+    );
+    for (list, i) in [("fstab", "1"), ("backup_sources", "0")] {
+        let k = if list == "fstab" {
+            "resolves_to"
+        } else {
+            "device"
+        };
+        set_in(&mut lvm, &["storage", list, i, k], "dm-1".into());
+    }
+    assert_eq!(said(&lvm), m3("the root is on LVM"));
+    let mut far = with_one_more(
+        &v,
+        &["storage", "disks"],
+        r#"{"name": "vdb", "partitions": [{"name": "vdb1", "content": {"type": "btrfs"}}]}"#,
+    );
+    set_in(
+        &mut far,
+        &["storage", "fstab", "1", "resolves_to"],
+        "vdb1".into(),
+    );
+    set_in(
+        &mut far,
+        &["storage", "backup_sources", "0", "device"],
+        "vdb1".into(),
+    );
+    assert_eq!(
+        said(&far),
+        m3("the root isn't on a partition, encrypted by LUKS or not, of /boot's disk")
+    );
+
+    // Several are said at once.
+    let mut both = far.clone();
+    set_in(&mut both, &["firmware", "mode"], "bios".into());
+    assert_eq!(
+        said(&both),
+        m3(
+            "it started by BIOS; the root isn't on a partition, encrypted by LUKS or not, of /boot's disk"
+        )
+    );
+}
+
+/// An older install: Anaconda's fstab, which has its own `/`.
+#[test]
+fn anacondas_fstab() {
+    let t = kinoite_ostree();
+    t.file("/usr/lib/os-release", OS_RELEASE);
+    let v = run(&t, true, kinoite_runner());
+    let lines = arr(&v, &["storage", "fstab"]);
+    assert!(lines.len() == 5 && lines.iter().all(|l| l.get("derived").is_none()));
+    let want =
+        format!("{M3}fstab has a line for / (an older install, made with Anaconda, has one)");
+    assert_eq!(said(&v), [want.clone()]);
+    assert_eq!(refusals(&v), [(want, None)]);
+}
+
+/// Another file system: a /var/home of its own, and a data disk, by hand and
+/// in fstab.
+#[test]
+fn another_file_system() {
+    const HOME: &str =
+        "126 125 0:37 /@home /var/home rw - btrfs /dev/vda3 rw,subvolid=257,subvol=/@home\n";
+    let t = rakuos_tree(false);
+    edit(&t, "/proc/self/mountinfo", |m| m + HOME);
+    let home = format!("{M3}there is another file system, at /var/home (vda3)");
+    assert_eq!(said(&dumped(&t).unwrap()), [home.clone()]);
+    edit(&t, "/etc/fstab", |f| {
+        format!("{f}UUID={ROOT} /var/home btrfs subvol=@home 0 0\n")
+    });
+    assert_eq!(said(&dumped(&t).unwrap()), [home]);
+
+    let t = rakuos_tree(false);
+    let mut data = ext::sample::image(0x4 | 0x1000, 0x2 | 0x40 | 0x80 | 0x200, 0x1 | 0x400, "data");
+    data[1024 + 104] = 0xda;
+    second_disk(&t, LINUX, &data);
+    let on = |at: &str| {
+        format!(
+            "{M3}there is another file system, at {at} (vdb1): unmount {at} and take its line out of fstab, or leave its disk out with --only-disk"
+        )
+    };
+    let line = "UUID=da111213-1415-1617-1819-1a1b1c1d1e1f /srv/data ext4 noauto 0 0\n";
+    edit(&t, "/etc/fstab", |f| f + line);
+    assert_eq!(said(&dumped(&t).unwrap()), [on("/srv/data")]);
+    edit(&t, "/etc/fstab", |f| f.replace(line, ""));
+    edit(&t, "/proc/self/mountinfo", |m| {
+        m + "127 125 253:17 / /run/media/me/data rw - ext4 /dev/vdb1 rw\n"
+    });
+    let v = dumped(&t).unwrap();
+    assert_eq!(said(&v), [on("/run/media/me/data")]);
+    assert!(refusals(&v).contains(&(on("/run/media/me/data"), None)));
+    let sys = Sys::new(t.root(), Box::new(rakuos_runner()), true);
+    let v = crate::dump_only(&sys, &["vda".to_string()]).unwrap();
+    assert_eq!(said(&v), Vec::<String>::new());
+    // Swap is none, nor is one that isn't on a disk of the dump.
+    let v = rakuos_dump(false);
+    for ok in [
+        r#"{"file": "none", "type": "swap", "options": "defaults", "resolves_to": "vda3"}"#,
+        r#"{"file": "/mnt/nas", "type": "nfs", "options": "defaults", "resolves_to": null}"#,
+    ] {
+        assert_eq!(
+            said(&with_one_more(&v, &["storage", "fstab"], ok)),
+            Vec::<String>::new()
+        );
+    }
+}
+
+/// M4: each entry must start the root that is mounted.
+#[test]
+fn boot_entries() {
+    let t = rakuos_tree(false);
+    let of = |options: &str| {
+        entries(&t, options);
+        said(&dumped(&t).unwrap())
+    };
+    let good = format!("root=UUID={ROOT} rootflags=subvol=@ rw {PLAIN}");
+    assert_eq!(of(&good), Vec::<String>::new());
+    let m4 =
+        |why: &str| [1, 2].map(|n| format!("RakuOS: the boot entry ostree-{n}.conf {why}{M4_END}"));
+    assert_eq!(of("rootflags=subvol=@ rw"), m4("has no root="));
+    assert_eq!(of(&format!("root=UUID={ROOT} rw")), m4("has no rootflags="));
+    assert_eq!(
+        of(&format!("{good} root=/dev/vda9")),
+        m4("has root= 2 times")
+    );
+    assert_eq!(
+        of("root=UUID=0000 rootflags=subvol=@"),
+        m4(&format!("has root=UUID=0000, and the root is UUID={ROOT}"))
+    );
+    assert_eq!(
+        of(&format!(
+            "root=UUID={ROOT} rootflags=subvol=@old,compress=zstd:1"
+        )),
+        m4("has rootflags=subvol=@old,compress=zstd:1, and the root is in subvolume @")
+    );
+    assert_eq!(
+        of(&format!("root=UUID={ROOT} rootflags=compress=zstd:1")),
+        m4("has rootflags=compress=zstd:1, and the root is in subvolume @")
+    );
+    // One without ostree= is no deployment's.
+    entries(&t, &good);
+    t.file(
+        "/boot/loader.1/entries/rescue.conf",
+        "title Rescue\noptions root=/dev/vda9\n",
+    );
+    assert_eq!(said(&dumped(&t).unwrap()), Vec::<String>::new());
+    // The running deployment has one.
+    let none = "RakuOS: no boot entry in /boot/loader/entries starts the deployment that is running. The restored system starts from its boot entries, so bko-holt load refuses this layout; correct them, then dump and back up again";
+    std::fs::remove_file(t.p("/boot/loader.1/entries/ostree-2.conf")).unwrap();
+    assert_eq!(said(&dumped(&t).unwrap()), [none]);
+    std::fs::remove_dir_all(t.p("/boot/loader.1")).unwrap();
+    let v = dumped(&t).unwrap();
+    assert_eq!(said(&v), [none]);
+    assert!(refusals(&v).contains(&(none.to_string(), None)));
+}
+
+/// M5: what opens the container.
+#[test]
+fn encrypted_by_more_than_a_passphrase() {
+    let v = rakuos_dump(true);
+    let m5 = |why: &str| {
+        format!(
+            "RakuOS: the encrypted disk /dev/vda3 {why}. Only a LUKS2 disk opened by a passphrase alone is restored"
+        )
+    };
+    let content = ["storage", "disks", "0", "partitions", "2", "content"];
+    let with = |k: &str, x: Value| said_with(&v, &[&content[..], &[k]].concat(), x);
+    let tpm = r#"{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}"#;
+    let todo = ". Check that a passphrase opens it (cryptsetup open --test-passphrase /dev/vda3), remove the TPM's key (systemd-cryptenroll --wipe-slot=tpm2 /dev/vda3), then dump and back up again";
+    let by_tpm = m5("has a key in the computer's TPM (systemd-tpm2)") + todo;
+    assert_eq!(with("tokens", json(&format!("[{tpm}]"))), [by_tpm.clone()]);
+    assert_eq!(
+        with("tokens", json(&format!("[{tpm}, {tpm}]"))),
+        [by_tpm.clone()]
+    );
+    assert_eq!(
+        with("tokens", json(r#"[{"id": "0", "type": "systemd-fido2"}]"#)),
+        [m5("has a token (systemd-fido2)")]
+    );
+    assert_eq!(with("version", "1".into()), [m5("isn't LUKS2")]);
+    let unread = m5("has a header that couldn't be read whole, so what opens it isn't known");
+    assert_eq!(with("json_error", "bad at 3".into()), [unread.clone()]);
+    assert_eq!(with("tokens", Value::Null), [unread]);
+    assert_eq!(
+        with(
+            "key_files",
+            json(r#"[{"key_file": "/etc/key", "slot": 1}]"#)
+        ),
+        [m5("is opened by the key file /etc/key too")]
+    );
+    let second = with_one_more(
+        &v,
+        &["storage", "disks"],
+        r#"{"name": "vdb", "path": "/dev/vdb", "content": {"type": "crypto_LUKS", "version": "2", "tokens": []}}"#,
+    );
+    assert_eq!(
+        said(&second),
+        [m5("isn't the root's").replace("vda3", "vdb")]
+    );
+
+    // From a real header with a TPM's token, by dump.
+    let t = rakuos_tree(true);
+    t.file("/dev/vda3", luks::sample::luks2(LUKS, ""));
+    let v = dumped(&t).unwrap();
+    assert_eq!(said(&v), [by_tpm.clone()]);
+    assert!(refusals(&v).contains(&(by_tpm, None)));
+}
+
+/// M6, and an encrypted root that an entry doesn't open (M4).
+#[test]
+fn luks_words() {
+    let t = rakuos_tree(true);
+    let root = format!("root=UUID={ROOT} rootflags=subvol=/@ rw");
+    let of = |t: &Tree, words: &str| {
+        entries(t, &format!("{root} {words}"));
+        said(&dumped(t).unwrap())
+    };
+    let m6 = |w: &str| {
+        [1, 2].map(|n| {
+            format!("RakuOS: the boot entry ostree-{n}.conf has {w}, which isn't restored: only a passphrase is")
+        })
+    };
+    assert_eq!(
+        of(&t, &format!("rd.luks.name={LUKS}=root")),
+        Vec::<String>::new()
+    );
+    let missing =
+        format!("has no rd.luks.name={LUKS}=root, which opens the encrypted disk{M4_END}");
+    assert_eq!(
+        of(&t, PLAIN),
+        [1, 2].map(|n| format!("RakuOS: the boot entry ostree-{n}.conf {missing}"))
+    );
+    for bad in [
+        format!("rd.luks.options={LUKS}=discard,tpm2-device=auto"),
+        "rd.luks.options=tpm2-device=auto".into(),
+        format!("rd.luks.key={LUKS}=/key"),
+        format!("rd.luks.uuid={LUKS}"),
+        format!("rd.luks.name={LUKS}=other"),
+        "rd.luks.name=0000=root".into(),
+        format!("luks.name={LUKS}=root"),
+        "rd.luks.crypttab=no".into(),
+    ] {
+        assert_eq!(of(&t, &format!("{ENCRYPTED} {bad}")), m6(&bad));
+    }
+    // Not encrypted, only the word that every install has.
+    let t = rakuos_tree(false);
+    assert_eq!(of(&t, PLAIN), Vec::<String>::new());
+    let name = format!("rd.luks.name={LUKS}=root");
+    assert_eq!(of(&t, &name), m6(&name));
+}
+
+/// M7: each setting that asks for fs-verity.
+#[test]
+fn fsverity() {
+    let t = rakuos_tree(false);
+    let config = std::fs::read_to_string(t.p("/sysroot/ostree/repo/config")).unwrap();
+    let m7 = |file: &str, word: &str| {
+        vec![format!(
+            "RakuOS: {file} asks for fs-verity ({word}), which a backup doesn't keep, so the restored system wouldn't start"
+        )]
+    };
+    let repo = "/sysroot/ostree/repo/config";
+    for (set, word) in [
+        ("[ex-integrity]\nfsverity=no\n", None),
+        ("[ex-integrity]\nfsverity=maybe\n", None),
+        (
+            "[ex-integrity]\nfsverity=yes\n",
+            Some("[ex-integrity] fsverity=yes"),
+        ),
+        (
+            "[ex-integrity]\nfsverity=true\n",
+            Some("[ex-integrity] fsverity=true"),
+        ),
+        (
+            "[ex-fsverity]\nrequired=true\n",
+            Some("[ex-fsverity] required=true"),
+        ),
+    ] {
+        t.file(repo, format!("{config}\n{set}"));
+        let want = word.map_or_else(Vec::new, |w| m7(repo, w));
+        assert_eq!(said(&dumped(&t).unwrap()), want, "{set}");
+    }
+    t.file(repo, config);
+    for x in ["verity", "signed"] {
+        t.file(
+            "/etc/ostree/prepare-root.conf",
+            format!("[composefs]\nenabled = {x}\n"),
+        );
+        let v = dumped(&t).unwrap();
+        let want = m7(
+            "/etc/ostree/prepare-root.conf",
+            &format!("[composefs] enabled={x}"),
+        );
+        assert_eq!(said(&v), want);
+        assert!(refusals(&v).contains(&(want[0].clone(), None)));
+    }
+}
+
+/// The row: 45 of every edition; not 44, nor by its likeness to Fedora.
+#[test]
+fn supported_release() {
+    use crate::osrel::{SUPPORTED, check_supported, parse};
+    assert!(
+        SUPPORTED
+            .iter()
+            .any(|r| (r.0, r.1, r.2) == ("rakuos", "45", "RakuOS 45"))
+    );
+    let ok = |t: &str| check_supported(Some(&parse(t))).is_ok();
+    assert!(ok(OS_RELEASE));
+    assert!(ok(
+        &OS_RELEASE.replace("VARIANT_ID=kde", "VARIANT_ID=niri-staging")
+    ));
+    for v in ["44", "46"] {
+        assert!(!ok(
+            &OS_RELEASE.replace("VERSION_ID=45", &format!("VERSION_ID={v}"))
+        ));
+    }
+}

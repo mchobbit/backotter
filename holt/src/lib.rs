@@ -58,6 +58,7 @@ pub mod parttable;
 pub mod probe;
 pub mod puppy;
 pub(crate) mod qubes;
+pub(crate) mod rakuos;
 pub mod rawpart;
 pub mod recovery;
 pub mod recoverycmd;
@@ -224,7 +225,7 @@ pub fn dump_with(
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
     let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks)?;
     // What the report found that a backup can't follow (Solus's ESP, not
-    // mounted: report::refusal).
+    // mounted: report::refusal; RakuOS's: rakuos::refusal).
     match snapcore::refusal(&v)
         .or_else(|| tinyhat::refusal(&v))
         .or_else(|| puppy::refusal(&v))
@@ -234,6 +235,7 @@ pub fn dump_with(
         .or_else(|| steamos::refusal(&v))
         .or_else(|| deepin::refusal(&v))
         .or_else(|| nitrux::refusal(&v))
+        .or_else(|| rakuos::refusal(&v))
         .or_else(|| report::refusal(&v))
         .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))
     {

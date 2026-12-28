@@ -548,6 +548,7 @@ mod tests {
             ("bazzite", "44"),
             ("bazzite", "45"),
             ("aurora", "45"),
+            ("rakuos", "45"),
             ("steamos", "3.8"),
             ("kde-linux", "20261201"),
             ("org.gnome.os", "51"),

@@ -196,7 +196,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
   `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
-  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44 and 45, Aurora 45, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44 and 45, Aurora 45, RakuOS 45 (its own installer's automatic layout with UEFI boot only, unencrypted or LUKS2 with a passphrase; mount its EFI partition at /boot/efi before the dump and until the backup is done; `src/rakuos.rs`, docs/design/rakuos-support.md), Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), OpenMandriva Lx ROME (any VERSION_ID, which follows the rolling snapshot, with VERSION_CODENAME=rome, not Rock; GRUB 2 without shim, dracut with libarchive's bsdcpio; docs/design/openmandriva.md), openSUSE
   Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
   docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
   Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
@@ -236,7 +236,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   container, or on plain GPT partitions from its installer's custom
   mode: XFS physical root, btrfs /data, ext4 /srv and noauto /backup;
   docs/design/openkylin.md, openkylin-custom.md);
-- ostree (image-mode) systems among them: Bazzite 44 and 45, Aurora 45,
+- ostree (image-mode) systems among them: Bazzite 44 and 45, Aurora 45, RakuOS 45,
   Fedora's atomic desktops at 44 and 45 (Silverblue and Kinoite, which say
   `fedora`; `dump` takes any Fedora with an `OSTREE_VERSION` at those
   releases, but only Kinoite has been looked at), and openKylin 3.0, told apart
@@ -743,13 +743,21 @@ hand, then `--only boot`.
   or the top-level `cryptsetup_key_type`, and a container with one
   (gpg's) needs --key-file.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
-  Aurora, openKylin): the booted deployment, every deployment, the loader entries
+  Aurora, RakuOS, openKylin): the booted deployment, every deployment, the loader entries
   and the deployment each leads to, composefs's and the repository's
   settings, bootupd's state file, whether `update-initramfs` writes under
   /boot/ostree (`update_initramfs_ostree`), grubenv's boot counting keys,
   and bootc's image; on openKylin, the backup sources' mount points the
   physical root lacks (`mount_points_absent`: /data, which the installer
   makes in the deployment only).
+- `boot.rakuos`, on RakuOS: the UUID of the file system that the EFI
+  partition's `EFI/fedora/bootuuid.cfg` names, /boot's (`boot_uuid`), and
+  ostree's `[ex-integrity] fsverity` setting (`fsverity`), which
+  `boot.ostree` doesn't have.  RakuOS's fstab lacks `/` and the EFI
+  partition, so `storage.fstab` there has a line for each that isn't in the
+  file: `derived` says where it is from (`mounted at /sysroot`).  dump stops
+  while the EFI partition isn't mounted at /boot/efi, and warns of any layout
+  but the installer's automatic one (`src/rakuos.rs`).
 
 ## What load does
 

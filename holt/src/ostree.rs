@@ -118,7 +118,11 @@ pub(crate) fn parse_ini(text: &str) -> Vec<(String, String, String)> {
     out
 }
 
-fn ini_get<'a>(ini: &'a [(String, String, String)], section: &str, key: &str) -> Option<&'a str> {
+pub(crate) fn ini_get<'a>(
+    ini: &'a [(String, String, String)],
+    section: &str,
+    key: &str,
+) -> Option<&'a str> {
     ini.iter()
         .rev()
         .find(|(s, k, _)| s == section && k == key)

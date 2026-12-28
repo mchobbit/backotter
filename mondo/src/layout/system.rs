@@ -157,36 +157,6 @@ fn of_kernel(release: &str) -> Option<(Family, Vec<&'static System>)> {
     Some((Family::Debian, all))
 }
 
-/// The name in an os-release that has no ID.
-fn own_name(facts: &Facts) -> Option<&str> {
-    let os = facts.os_release.here()?;
-    let get = |k| os.get(k).filter(|v| !v.is_empty());
-    Some(get("PRETTY_NAME").or_else(|| get("NAME"))?)
-}
-
-/// What the files that say what system it is leave: each, with its words.
-fn of_files(facts: &Facts) -> Vec<(String, Vec<&'static System>)> {
-    let own = own_name(facts).and_then(|n| {
-        let what = format!("the name in its os-release, {},", show(n.as_bytes()));
-        Some((what, of_name(n, true)?))
-    });
-    let others = facts.releases.iter().filter_map(|(path, text)| {
-        let text = text.trim();
-        let (is, all) = match path.as_str() {
-            "/etc/debian_version" => (text, of_debian(text)?),
-            "/etc/lsb-release" => {
-                let mut lines = text.lines();
-                let name = lines.find_map(|l| l.strip_prefix("DISTRIB_DESCRIPTION="))?;
-                let name = name.trim_matches('"');
-                (name, of_name(name, false)?)
-            }
-            _ => (text, of_name(text, false)?),
-        };
-        Some((format!("{path}, {},", show(is.as_bytes())), all))
-    });
-    own.into_iter().chain(others).collect()
-}
-
 /// S as `--set os=` takes it: `ubuntu:24.04`.
 fn offer((id, own, _, name): &System) -> String {
     if *own == "*" {
@@ -227,19 +197,56 @@ pub(super) fn form(value: &str) -> Result<String, String> {
     Err(format!("{why}.  It takes {}", offers(&SYSTEMS)))
 }
 
+/// The name in an os-release that has no ID.
+fn own_name(facts: &Facts) -> Option<&str> {
+    let os = facts.os_release.here()?;
+    let get = |k| os.get(k).filter(|v| !v.is_empty());
+    get("PRETTY_NAME")
+        .or_else(|| get("NAME"))
+        .map(String::as_str)
+}
+
+/// What the files that say what system it is leave: each, with its words.
+fn of_files(facts: &Facts) -> Vec<(String, Vec<&'static System>)> {
+    // autorewritten
+    let own = own_name(facts)
+        .and_then(|name| Some(("the name in its os-release", name, of_name(name, true)?)));
+    let others = facts.releases.iter().filter_map(|(path, text)| {
+        let text = text.trim();
+        let (words, fits) = match path.as_str() {
+            "/etc/debian_version" => (text, of_debian(text)),
+            "/etc/lsb-release" => {
+                let mut lines = text.lines();
+                let name = lines.find_map(|l| l.strip_prefix("DISTRIB_DESCRIPTION="))?;
+                let name = name.trim_matches('"');
+                (name, of_name(name, false))
+            }
+            _ => (text, of_name(text, false)),
+        };
+        Some((path.as_str(), words, fits?))
+    });
+    let told = |(file, words, fits): (&str, &str, _)| {
+        let what = format!("{file}, {},", show(words.as_bytes()));
+        (what, fits)
+    };
+    own.into_iter().chain(others).map(told).collect()
+}
+
 /// What the systems of FAMILY have, and none of the other has, as far as the backup
 /// has it.
 fn signs(facts: &Facts, family: Family) -> Vec<String> {
+    // autorewritten
     let files: &[&str] = match family {
         Family::Debian => &[DEBIAN_LOADER, DPKG[0], DPKG[1]],
         Family::RedHat => &["boot/grub2/grub.cfg"],
     };
     let there = files.iter().filter(|n| facts.names.kept.contains_key(**n));
-    let mut all: Vec<String> = there.map(|n| format!("/{n}")).collect();
-    let own = |k: &String| of_kernel(k).is_some_and(|(f, _)| f == family);
-    let kernel = kernels(facts).into_iter().rev().find(own);
-    all.extend(kernel.map(|k| format!("the kernel {k}")));
-    all
+    let of_it = |k: &String| of_kernel(k).is_some_and(|(f, _)| f == family);
+    let newest = kernels(facts).into_iter().rfind(of_it);
+    there
+        .map(|n| format!("/{n}"))
+        .chain(newest.map(|k| format!("the kernel {k}")))
+        .collect()
 }
 
 /// The systems that the other files leave, and which files say so.
@@ -249,64 +256,76 @@ struct Likely {
 }
 
 fn likely(facts: &Facts) -> Likely {
+    // autorewritten
     let mut out = Likely {
         fits: SYSTEMS.iter().collect(),
         by: Vec::new(),
     };
-    for (what, all) in of_files(facts) {
-        out.only(what, true, &|s| all.contains(&s));
+    for (what, fits) in of_files(facts) {
+        out.only(what, true, |s| fits.contains(&s));
     }
     // After an upgrade the older ones are the last release's.
-    let newest = kernels(facts).into_iter().rev();
-    let mut newest = newest.filter_map(|k| Some((of_kernel(&k)?.1, k)));
-    if let Some((fits, k)) = newest.next() {
-        let k = show(k.as_bytes());
-        let what = format!("the name of its newest kernel, {k},");
-        out.only(what, true, &|s| fits.contains(&s));
+    let mut newest_first = kernels(facts).into_iter().rev();
+    let newest = newest_first.find_map(|k| Some((of_kernel(&k)?.1, k)));
+    if let Some((fits, kernel)) = newest {
+        let kernel = show(kernel.as_bytes());
+        let what = format!("the name of its newest kernel, {kernel},");
+        out.only(what, true, |s| fits.contains(&s));
     }
     if facts.names.kept.contains_key(MX) {
         let what = "/etc/mx-version, as MX Linux has it, which calls itself Debian,";
-        out.only(what.into(), false, &|s| s.0 == "debian");
+        out.only(what.into(), false, |s| s.0 == "debian");
     }
     // There can be another system's beside its own.
     let on_esp = facts.names.kept.keys().filter_map(|n| names::esp(n));
     let dirs: BTreeSet<&str> = on_esp.filter_map(|(_, p)| p.split('/').nth(1)).collect();
-    let of_dir = |d: &str, s: &System| {
-        let shared = [&UBUNTU[..], &FEDORA].into_iter().find(|l| l[0] == d);
-        shared.map_or(s.0.eq_ignore_ascii_case(d), |l| l.contains(&s.0))
-    };
-    let known = |d: &&&str| SYSTEMS.iter().any(|s| of_dir(d, s));
-    let known: Vec<&str> = dirs.iter().filter(known).copied().collect();
-    let what = format!("what is in EFI/ ({})", known.join(", "));
-    out.only(what, false, &|s| known.iter().any(|d| of_dir(d, s)));
-    for (family, other) in [
-        (Family::Debian, Family::RedHat),
-        (Family::RedHat, Family::Debian),
-    ] {
-        let own = signs(facts, family);
-        if let (Some(n), true) = (own.first(), signs(facts, other).is_empty()) {
-            out.only(n.clone(), false, &|s| s.2 == family);
-        }
+    let known = |d: &&str| SYSTEMS.iter().any(|s| has_dir(s, d));
+    let dirs: Vec<&str> = dirs.into_iter().filter(known).collect();
+    let what = format!("what is in EFI/ ({})", dirs.join(", "));
+    out.only(what, false, |s| dirs.iter().any(|d| has_dir(s, d)));
+    // Signs of both say nothing.
+    let debian = signs(facts, Family::Debian);
+    let red_hat = signs(facts, Family::RedHat);
+    match (debian.first(), red_hat.first()) {
+        (Some(sign), None) => out.only(sign.clone(), false, |s| s.2 == Family::Debian),
+        (None, Some(sign)) => out.only(sign.clone(), false, |s| s.2 == Family::RedHat),
+        _ => {}
     }
     out
+}
+
+/// Whether SYSTEM can have the directory DIR in `EFI/`.  Most of those that are made
+/// from Ubuntu and Fedora have the directory of these.
+fn has_dir(system: &System, dir: &str) -> bool {
+    match dir {
+        "ubuntu" => UBUNTU.contains(&system.0),
+        "fedora" => FEDORA.contains(&system.0),
+        _ => system.0.eq_ignore_ascii_case(dir),
+    }
 }
 
 impl Likely {
     /// WHAT leaves those that IS says.  What would leave none says nothing: MX Linux can
     /// have a kernel of others.  But the first can say that it is a system which isn't
     /// taken, if it is SURE.
-    fn only(&mut self, what: String, sure: bool, is: &dyn Fn(&System) -> bool) {
-        let left: Vec<_> = self.fits.iter().copied().filter(|s| is(s)).collect();
-        let none = left.is_empty() && !(sure && self.by.is_empty());
-        if !none && left.len() < self.fits.len() {
+    fn only(&mut self, what: String, sure: bool, is: impl Fn(&System) -> bool) {
+        let mut left = self.fits.clone();
+        left.retain(|s| is(s));
+        let counts = !left.is_empty() || sure && self.by.is_empty();
+        if counts && left.len() < self.fits.len() {
             self.fits = left;
             self.by.push(what);
         }
     }
 
     /// `By the name of its newest kernel, 6.1.0-58-amd64, it looks like Debian 12`.
+    /// `None`: nothing says anything.
     fn text(&self, by: &str) -> Option<String> {
-        let what = Some(self.by.join(" and ")).filter(|b| !b.is_empty())?;
+        // autorewritten
+        if self.by.is_empty() {
+            return None;
+        }
+        let what = self.by.join(" and ");
         let is = match &self.fits[..] {
             [] => "looks like none that can be restored from a Mondo backup".into(),
             [one] => format!("looks like {}", one.3),

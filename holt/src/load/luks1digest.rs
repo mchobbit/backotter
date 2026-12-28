@@ -1,4 +1,5 @@
-//! `bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS` (not in the
+//! `bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS`: gives a LUKS1
+//! header the volume key digest iterations its source had (not in the
 //! usage: run by load's assemble stage after a LUKS1 luksFormat,
 //! commands.rs `luks()`).
 //!
@@ -10,28 +11,31 @@
 //! whenever the keyslot's count is forced, and no option names it.  So a
 //! LUKS1 container load makes again would have 1000 where the source had
 //! its own count (Guix's 394795: docs/design/guix.md "guix15-luks", run
-//! glk3's judge).  This sets mkDigestIterations to ITERATIONS and the
-//! digest to match, from the volume key load gave luksFormat
-//! (`--volume-key-file`), in place: header bytes 112..132 (mkDigest) and
-//! 164..168 (mkDigestIterations), nothing else.  First it checks that the
-//! key is the header's (its digest with the header's own count), and after
-//! writing it reads the header back; a header already at ITERATIONS is left
-//! as it is.  SHA-256 headers only (cryptsetup's LUKS1 default since 1.7);
-//! load doesn't run it for another hash.
+//! glk3's judge).
+//!
+//! This sets mkDigestIterations to ITERATIONS and the digest to match, from
+//! the volume key load gave luksFormat (`--volume-key-file`), in place:
+//! header bytes 112..132 (mkDigest) and 164..168 (mkDigestIterations),
+//! nothing else.  First it checks that the key is the header's (its digest
+//! with the header's own count), and after writing it reads the header
+//! back; a header already at ITERATIONS is left as it is.  SHA-256 headers
+//! only (cryptsetup's LUKS1 default since 1.7); load doesn't run it for
+//! another hash.
 
 use crate::bytes::Sha256;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-const MAGIC: &[u8] = b"LUKS\xba\xbe";
-const HEADER: usize = 592;
-const DIGEST: usize = 112;
+// A LUKS1 header's fields, by their byte offsets; its numbers are big-endian.
+const MAGIC: &[u8] = b"LUKS\xba\xbe"; // then the version, two bytes
+const HASH: usize = 72; // hashSpec: 32 bytes, the name up to a NUL
+const KEY_BYTES: usize = 108; // keyBytes
+const DIGEST: usize = 112; // mkDigest
 const DIGEST_LEN: usize = 20;
-const SALT: usize = 132;
+const SALT: usize = 132; // mkDigestSalt
 const SALT_LEN: usize = 32;
-const ITER: usize = 164;
-const KEY_BYTES: usize = 108;
-const HASH: usize = 72;
+const ITER: usize = 164; // mkDigestIterations
+const HEADER: usize = 592; // the whole header, its key slots included
 
 /// The most iterations a digest is made with: cryptsetup benchmarks its
 /// own to an eighth of a second, about 100000 to 1000000 (Guix's 394795).

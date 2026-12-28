@@ -400,8 +400,10 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
   label/, msdosfs/, ext2fs/ or diskid/.  newfs draws a new ID, and no tool of
   FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
   copies.
-- GELI's key files are those that loader.conf and rc.conf name for a provider
-  in `geli_devices` or in fstab.
+- GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
+  /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
+  its label.  The key files are those that loader.conf and rc.conf name for a
+  provider in `geli_devices` or in fstab.
 - A UFS or a FAT that was mounted when the dump was made, though fstab has no
   line for it, is mounted at that place for the restore too, with a note.
 - A path may have up to 1,023 bytes on FreeBSD.  One longer than about 1,000

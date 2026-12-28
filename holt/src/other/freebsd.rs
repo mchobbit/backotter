@@ -315,8 +315,13 @@ pub(crate) fn own_name(name: &str) -> Option<String> {
 }
 
 /// The device spec SPEC by its disk's own name, where /dev has the other one
-/// as a link to it: /dev/nda0p2 for /dev/nvd0p2 (.eli too); else SPEC.
+/// as a link to it: /dev/nda0p2 for /dev/nvd0p2 (.eli too); the provider by
+/// its own name, for the label of what is inside GELI or on a whole disk
+/// (`geom::labelled`); else SPEC.
 pub(super) fn real_spec(sys: &Sys, spec: &str) -> String {
+    if let Some(on) = super::geom::labelled(sys, spec) {
+        return on;
+    }
     let (dev, eli) = spec
         .strip_suffix(".eli")
         .map_or((spec, ""), |d| (d, ".eli"));
@@ -383,13 +388,12 @@ pub fn resolve(
             .map(|(p, _)| p.name.clone());
     }
     if s.starts_with("label/") {
-        return parts()
-            .find(|(p, g)| {
-                g.iter().any(|(n, gl)| {
-                    *n == p.name && glabel_node("label/", gl.as_bytes()).as_deref() == Some(s)
-                })
-            })
-            .map(|(p, _)| p.name.clone());
+        // (A whole disk's too.)
+        return disks
+            .iter()
+            .flat_map(|(_, _, g)| g)
+            .find(|(_, gl)| glabel_node("label/", gl.as_bytes()).as_deref() == Some(s))
+            .map(|(n, _)| n.clone());
     }
     if let Some(u) = s.strip_prefix("ufsid/") {
         return parts()
@@ -821,6 +825,9 @@ pub fn report_only(
                 labels.push((f.name.clone(), l));
             }
         }
+        if let (None, Some(l)) = (&table, glabel(&src)) {
+            labels.push((d.name.clone(), l));
+        }
         whole.push(if table.is_none() {
             probe::probe_all(&src)
         } else {
@@ -1061,6 +1068,26 @@ pub fn report_only(
         if let Some(c) = whole[i].first().filter(|c| c.kind == "ufs") {
             ufs_facts(&d.name, c, &mut o);
         }
+        // (`geli init /dev/da1`, as the Handbook has it.)
+        let gl = labels.iter().find(|(n, _)| *n == d.name);
+        let gl = gl.map(|(_, l)| l.as_str());
+        o.put_some("glabel", gl);
+        let on_disk = Found {
+            name: d.name.clone(),
+            number: 0,
+            start: 0,
+            size: d.size,
+            json: Obj::new(),
+            contents: whole[i].clone(),
+        };
+        members.extend(super::geli::dump_partition(
+            sys,
+            &on_disk,
+            gl,
+            &seen,
+            &mount_list,
+            &mut o,
+        ));
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
     }

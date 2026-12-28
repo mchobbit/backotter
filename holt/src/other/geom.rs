@@ -48,6 +48,21 @@ fn stack<'a>(conftxt: &'a str, name: &str) -> Vec<Provider<'a>> {
     Vec::new()
 }
 
+/// The provider that SPEC, a label (/dev/ufs/X, /dev/ufsid/X, /dev/label/X),
+/// is of, when that is a GELI one or a whole disk, whose contents the
+/// partitions' names (`freebsd::resolve`) don't show: /dev/ada1p4.eli.
+pub(super) fn labelled(sys: &Sys, spec: &str) -> Option<String> {
+    let name = spec.strip_prefix("/dev/")?;
+    let of_content = ["ufs/", "ufsid/", "msdosfs/", "ext2fs/"];
+    if !of_content.iter().any(|d| name.starts_with(d)) {
+        return None;
+    }
+    let conftxt = sys.run("sysctl", &["-n", "kern.geom.conftxt"])?;
+    let on = stack(&conftxt, name);
+    let under = on.iter().find(|p| p.class != "LABEL")?;
+    matches!(under.class, "ELI" | "DISK").then(|| format!("/dev/{}", under.name))
+}
+
 /// What of STACK (`stack`'s) `load` doesn't make, for a message: "on
 /// mirror/gm0, a gmirror(8) volume".
 fn unmade(stack: &[Provider<'_>]) -> Option<String> {
@@ -371,6 +386,32 @@ mod tests {
             "{w:?}"
         );
         assert!(w[1].starts_with("/old is mounted from /dev/vtbd3a, a partition of the BSD disklabel on vtbd3: bko-holt load doesn't make that again; "), "{w:?}");
+    }
+
+    /// Bsd-night U: newfs -L on a whole disk, or inside GELI: the label is
+    /// that provider's.
+    #[test]
+    fn a_label_of_a_whole_disk_or_inside_geli() {
+        let tree = concat!(
+            "0 DISK vtbd1 1048576 512 hd 16 sc 63\n",
+            "1 LABEL ufs/backup 1048576 512 i 0 o 0\n",
+            "0 DISK vtbd0 4194304 512 hd 16 sc 63\n",
+            "1 PART vtbd0p2 1048576 512 i 2 o 20480 ty freebsd-ufs xs GPT xt 516e7cb6\n",
+            "2 LABEL ufsid/6b31c18a36fb7b6b 1048576 512 i 0 o 0\n",
+            "1 PART vtbd0p4 1048576 512 i 4 o 1069056 ty freebsd-ufs xs GPT xt 516e7cb6\n",
+            "2 ELI vtbd0p4.eli 1044480 4096\n",
+            "3 LABEL ufs/homefs 1044480 4096 i 0 o 0\n",
+        );
+        let t = crate::testutil::Tree::new("geom-labelled");
+        let r = crate::sys::FakeRunner::default().with("sysctl -n kern.geom.conftxt", tree);
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let on = |s: &str| labelled(&sys, s);
+        assert_eq!(on("/dev/ufs/backup").as_deref(), Some("/dev/vtbd1"));
+        assert_eq!(on("/dev/ufs/homefs").as_deref(), Some("/dev/vtbd0p4.eli"));
+        // (A partition's: `resolve` finds it.)
+        assert_eq!(on("/dev/ufsid/6b31c18a36fb7b6b"), None);
+        assert_eq!(on("/dev/ufs/none"), None);
+        assert_eq!(on("/dev/vtbd1"), None);
     }
 
     #[test]

@@ -1447,12 +1447,17 @@ impl Builder<'_> {
             let Some(d) = self.layout.disk(&src).cloned() else {
                 continue;
             };
-            for p in &d.parts {
-                if let Some(l) = self.layout.device(&p.name).and_then(|v| s(v, "glabel")) {
-                    let node = part_node(Family::FreeBsd, &d, &tgt, p.number);
+            let parts = d
+                .parts
+                .iter()
+                .map(|p| (&p.name, part_node(Family::FreeBsd, &d, &tgt, p.number)));
+            // (One on the whole disk, which has no table then.)
+            let whole = std::iter::once((&d.name, format!("/dev/{tgt}")));
+            for (name, node) in whole.chain(parts) {
+                if let Some(l) = self.layout.device(name).and_then(|v| s(v, "glabel")) {
                     out.push(
                         Cmd::new(&["glabel", "label", &l, &node])
-                            .why(format!("{}: GEOM label {l}, as the source's", p.name))
+                            .why(format!("{name}: GEOM label {l}, as the source's"))
                             .made_on(vec![src.clone()]),
                     );
                 }

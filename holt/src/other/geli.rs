@@ -3178,7 +3178,6 @@ pub(crate) mod tests {
     /// load makes the file system inside it, mounts that and sets the key
     /// file back.
     #[test]
-    #[ignore = "other-5: GELI on a whole disk is not recorded or remade"]
     fn geli_on_a_whole_disk_is_recorded_and_remade() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file(

@@ -9,7 +9,7 @@ use super::make::{Words, Work, guid, made_guid, made_hex, signature};
 use super::mountlist::{MountRow, RowSize};
 use super::{Level, Whence, refs, refuse, show};
 use crate::report::Refusal;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const MIB: u64 = 1 << 20;
@@ -47,6 +47,9 @@ struct Wanted {
 
 /// The disk NAME, of which fdisk's block D has no table that can be used.
 ///
+/// A need goes on with a stand-in: `make` reports all needs at once, and
+/// before any refusal.
+///
 /// # Errors
 ///
 /// `needs_log` where nothing can be worked out, or an answer that can't be.
@@ -57,42 +60,29 @@ pub(super) fn disk(
     at: usize,
     boot: &Starts,
 ) -> Result<Disk, Refusal> {
+    // autorewritten
     let facts = work.facts;
     let path = format!("/storage/disks/{at}");
-    let known = d
-        .and_then(|d| d.sector_size)
-        .filter(|s| matches!(s, 512 | 4096));
-    let backup = known.map(|s| (u64::from(s), FDISK));
-    let sector = disks::answer_sector(work, name, &path, backup).or(known.map(Into::into));
-    let sector = sector.unwrap_or_else(|| {
-        let path = format!("{path}/logical_sector_size");
-        work.nolog.add("sector_size", path, name.into());
-        512
-    });
-    let starts_here = disks::boot_name(facts).as_deref() == Some(name);
-    let is_boot = !work.uefi && boot.name.as_ref().map_or(starts_here, |b| b == name);
+    let sector = sector_size(work, d, name, &path);
     let gpt = table(work, d, name, &path, boot.recorded.as_deref() == Some(name))?;
+
+    let is_boot = !work.uefi
+        && match &boot.name {
+            Some(b) => b == name,
+            None => disks::boot_name(facts).as_deref() == Some(name),
+        };
     let mut wanted = wanted(facts, name, work.uefi, gpt, is_boot);
-    if !gpt {
-        // Where a logical one lies can't be told from anything.
-        let extended = |w: &Wanted| w.number > 4 || w.bytes == 1024;
-        if wanted.iter().any(extended) {
-            return Err(needs_log(&format!(
-                "the disk {name} has logical partitions"
-            )));
-        }
+    // Where a logical one lies can't be told from anything.  An extended one
+    // has 1 KiB.
+    if !gpt && wanted.iter().any(|w| w.number > 4 || w.bytes == 1024) {
+        return Err(needs_log(&format!(
+            "the disk {name} has logical partitions"
+        )));
     }
-    if is_boot && gpt && !wanted.iter().any(|w| w.kind == Some(BIOS_BOOT)) {
-        let have: BTreeSet<u32> = wanted.iter().map(|w| w.number).collect();
-        let number = (1..=u32::MAX).find(|n| !have.contains(n)).unwrap_or(1);
-        wanted.push(Wanted {
-            number,
-            bytes: MIB,
-            kind: Some(BIOS_BOOT),
-            from: None,
-        });
-        wanted.sort_by_key(|w| w.number);
+    if gpt && is_boot {
+        add_bios_boot(&mut wanted);
     }
+
     let parts = place(work, &wanted, name, &path, (gpt, sector))?;
     let bytes = size(work, d, name, &path, (sector, gpt, &parts))?;
     if !gpt && bytes / sector > u64::from(u32::MAX) {
@@ -110,15 +100,7 @@ pub(super) fn disk(
         grub: false,
     };
     if !gpt && !work.uefi {
-        let row = |m: &str| rows(facts, name).find(|(_, r)| r.mount == m);
-        let number = row("/boot").or_else(|| row("/")).map(|(n, _)| n);
-        for (j, p) in disk.parts.iter_mut().enumerate() {
-            if Some(p.number) == number {
-                p.active = true;
-                let path = format!("{path}/partitions/{j}/bootable");
-                work.nolog.add("bootable", path, p.name.clone());
-            }
-        }
+        set_active(work, &mut disk, &path);
     }
     Ok(disk)
 }
@@ -133,17 +115,66 @@ fn needs_log(why: &str) -> Refusal {
     )
 }
 
+/// The bytes in a sector: as answered, else fdisk's, else the usual 512.
+fn sector_size(work: &mut Work<'_>, d: Option<&fdisk::Disk>, name: &str, path: &str) -> u64 {
+    // autorewritten
+    let known = d
+        .and_then(|d| d.sector_size)
+        .filter(|s| matches!(s, 512 | 4096))
+        .map(u64::from);
+    let given = disks::answer_sector(work, name, path, known.map(|s| (s, FDISK)));
+    given.or(known).unwrap_or_else(|| {
+        let path = format!("{path}/logical_sector_size");
+        work.nolog.add("sector_size", path, name.into());
+        512
+    })
+}
+
+/// A place for GRUB's core, with the first free number, if none of WANTED is
+/// one.
+fn add_bios_boot(wanted: &mut Vec<Wanted>) {
+    // autorewritten
+    if wanted.iter().any(|w| w.kind == Some(BIOS_BOOT)) {
+        return;
+    }
+    let mut number = 1;
+    // They are in the order of their numbers.
+    for w in &*wanted {
+        if w.number == number {
+            number += 1;
+        }
+    }
+    wanted.push(Wanted {
+        number,
+        bytes: MIB,
+        kind: Some(BIOS_BOOT),
+        from: None,
+    });
+    wanted.sort_by_key(|w| w.number);
+}
+
+/// Gives the active flag to the partition with `/boot`, else to that with `/`.
+fn set_active(work: &mut Work<'_>, disk: &mut Disk, path: &str) {
+    // autorewritten
+    let row = |mount: &str| rows(work.facts, &disk.name).find(|(_, r)| r.mount == mount);
+    let Some((number, _)) = row("/boot").or_else(|| row("/")) else {
+        return;
+    };
+    if let Some(j) = disk.parts.iter().position(|p| p.number == number) {
+        let part = &mut disk.parts[j];
+        part.active = true;
+        let path = format!("{path}/partitions/{j}/bootable");
+        work.nolog.add("bootable", path, part.name.clone());
+    }
+}
+
 /// The rows of the mountlist on the disk NAME, by their partition's number.
 fn rows<'a>(facts: &'a Facts, name: &'a str) -> impl Iterator<Item = (u32, &'a MountRow)> {
-    facts
-        .mountlist
-        .here()
-        .into_iter()
-        .flatten()
-        .filter_map(move |r| {
-            let (disk, n) = disks::split(r.device.strip_prefix("/dev/")?)?;
-            (disk == name).then_some((n, r))
-        })
+    let all = facts.mountlist.here().into_iter().flatten();
+    all.filter_map(move |r| {
+        let (disk, number) = disks::split(r.device.strip_prefix("/dev/")?)?;
+        (disk == name).then_some((number, r))
+    })
 }
 
 /// Whether the table is GPT.

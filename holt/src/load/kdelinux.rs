@@ -385,100 +385,108 @@ impl Builder<'_> {
     /// What version 1 doesn't restore on KDE Linux (plan problems), and
     /// what the plan should say (notes).
     fn kdelinux_problems(&mut self, k: &Value) {
-        for r in strs(k.get("refusals")) {
+        self.kdelinux_unknown_source(k);
+        self.kdelinux_half_versions(k);
+        self.kdelinux_untried();
+        self.kdelinux_fit(k);
+        self.kdelinux_full_qgroups(k);
+        self.kdelinux_luks_name();
+        self.kdelinux_loader_variables();
+    }
+
+    /// A source that isn't the one version 1 knows.
+    fn kdelinux_unknown_source(&mut self, k: &Value) {
+        // autorewritten
+        for refusal in strs(k.get("refusals")) {
             self.problems
-                .push(format!("the dump refused this system: {r}"));
+                .push(format!("the dump refused this system: {refusal}"));
         }
-        if k.get("restored_marker_present") == Some(&Value::Bool(false)) {
+        // Only a plain `false` counts: a dump that doesn't say is taken.
+        if k.get_bool("restored_marker_present") == Some(false) {
             self.problems.push(format!(
-                "KDE Linux: the source has no {MARKER}, the file the boot stage's gate and `load status` take to mean the restore is done: a layout bko-holt hasn't seen"
+                "KDE Linux: the source has no {MARKER}, the file the boot stage's gate and \
+                 `load status` take to mean the restore is done: a layout bko-holt hasn't seen"
             ));
         }
-        if s(k, "layout").as_deref() != Some(LAYOUT_V1) {
+        let layout = k.get_str("layout");
+        if layout != Some(LAYOUT_V1) {
             self.problems.push(format!(
-                "KDE Linux: version 1 restores the RootFSv3 layout with etc-mstack only (a btrfs top level holding @system, etc.mstack.v and the image files); the dump's layout is {}",
-                s(k, "layout").unwrap_or_else(|| "not one it recognised".into())
+                "KDE Linux: version 1 restores the RootFSv3 layout with etc-mstack only (a btrfs \
+                 top level holding @system, etc.mstack.v and the image files); the dump's layout \
+                 is {}",
+                layout.unwrap_or("not one it recognised")
             ));
         }
-        let variant = s(k, "variant_id").unwrap_or_default();
-        if !crate::sysupdate::checks::KDE_VARIANTS.contains(&variant.as_str()) {
+        let editions = crate::sysupdate::checks::KDE_VARIANTS;
+        let variant = k.get_str("variant_id").unwrap_or_default();
+        if !editions.contains(&variant) {
             self.problems.push(format!(
-                "KDE Linux: version 1 restores the {} edition only; this is {variant:?} (VARIANT_ID)",
-                crate::sysupdate::checks::KDE_VARIANTS.join(", ")
+                "KDE Linux: version 1 restores the {} edition only; this is {variant:?} \
+                 (VARIANT_ID)",
+                editions.join(", ")
             ));
         }
-        for h in objs(k.get("half_versions")) {
-            let v = s(h, "version").unwrap_or_default();
-            let missing = s(h, "missing").unwrap_or_default();
-            if h.get("booted") == Some(&Value::Bool(true)) {
-                self.problems.push(format!("KDE Linux: the booted version {v} was half there on the source (no {missing}): the restored system would boot nothing; back up again once it boots whole"));
+    }
+
+    /// The versions with a UKI and no image, or the reverse: a problem only
+    /// when it is the one the system boots.
+    fn kdelinux_half_versions(&mut self, k: &Value) {
+        // autorewritten
+        for half in objs(k.get("half_versions")) {
+            let version = half.get_str("version").unwrap_or_default();
+            let missing = half.get_str("missing").unwrap_or_default();
+            if half.get_bool("booted") == Some(true) {
+                self.problems.push(format!(
+                    "KDE Linux: the booted version {version} was half there on the source (no \
+                     {missing}): the restored system would boot nothing; back up again once it \
+                     boots whole"
+                ));
             } else {
-                self.notes.push(format!("KDE Linux: version {v} was half there on the source (no {missing}: an interrupted update), restored as it was; the next `updatectl update` finishes or replaces it"));
+                self.notes.push(format!(
+                    "KDE Linux: version {version} was half there on the source (no {missing}: an \
+                     interrupted update), restored as it was; the next `updatectl update` \
+                     finishes or replaces it"
+                ));
             }
         }
+    }
+
+    /// What the machine, the flags or the homes ask for that version 1
+    /// doesn't do.
+    fn kdelinux_untried(&mut self) {
+        // autorewritten
         if !self.layout.uefi() {
             self.problems
                 .push("KDE Linux with BIOS boot isn't restored: it boots UEFI only".into());
         }
         if self.opts.new_uuids {
-            self.problems.push("KDE Linux with --new-uuids isn't restored in version 1: nothing names a UUID (gpt-auto finds the root and the ESP by partition type), but no test has tried it yet".into());
+            self.problems.push(
+                "KDE Linux with --new-uuids isn't restored in version 1: nothing names a UUID \
+                 (gpt-auto finds the root and the ESP by partition type), but no test has tried \
+                 it yet"
+                    .into(),
+            );
         }
         if self.opts.fitting() {
-            let flag = self.opts.fit_flags();
-            self.problems.push(not_fitted(&flag));
+            self.problems.push(not_fitted(self.opts.fit_flags()));
         }
-        let homed: Vec<String> = self
+        let homed: Vec<&str> = self
             .layout
             .arr(&["storage", "mounts"])
             .iter()
-            .filter(|m| s(m, "source").is_some_and(|x| x.starts_with(checks::HOMED_MAPPER_PREFIX)))
-            .filter_map(|m| s(m, "target"))
+            .filter(|m| {
+                m.get_str("source")
+                    .is_some_and(|x| x.starts_with(checks::HOMED_MAPPER_PREFIX))
+            })
+            .filter_map(|m| m.get_str("target"))
             .collect();
         if !homed.is_empty() {
-            self.problems.push(format!("KDE Linux: {} {} an active systemd-homed home (its LUKS image mapped and mounted), which version 1 doesn't restore", homed.join(", "), if homed.len() == 1 { "is" } else { "are" }));
-        }
-        self.kdelinux_fit(k);
-        if let Some(fs) = self.kdelinux_fs(k) {
-            if !self.btrfs_squota(&fs)
-                && fs.get("quota_enabled").and_then(Value::as_bool) == Some(true)
-            {
-                self.notes.push("KDE Linux: the source's btrfs has full qgroups, not simple quotas (kde-linux-btrfs.service turns simple quotas on at every boot): restored as the source had them".into());
-            }
-        }
-        // LUKS without crypttab: gpt-auto names the volume; the restore
-        // opens it by the dump's name (luks(), the dm device's own).
-        if self.layout.arr(&["storage", "crypttab"]).is_empty() {
-            for d in self.layout.arr(&["storage", "dm_devices"]) {
-                if d.at(&["dm", "target"]).and_then(Value::as_str) != Some("crypt") {
-                    continue;
-                }
-                let name = d
-                    .at(&["dm", "dm_name"])
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let g = checks::GPT_AUTO_LUKS_NAME;
-                if name == g {
-                    self.notes.push(format!("KDE Linux: the LUKS volume (gpt-auto's {g}, no crypttab) gets a new header with the source's UUID, label and parameters, and is opened as {g} for the restore; its passphrase is asked for anew (no TPM2 or FIDO2 token is lost: the installer enrols none)"));
-                } else {
-                    self.notes.push(format!("KDE Linux: the LUKS volume was open as {name}, not gpt-auto's {g}: the restore opens it as {name}; the restored system's gpt-auto opens it as {g}"));
-                }
-            }
-        }
-        // The loader's variables load doesn't restore (efi.rs records them).
-        let li = self
-            .layout
-            .v
-            .at(&["boot", "efi", "loader_interface"])
-            .cloned()
-            .unwrap_or(Value::Null);
-        if let Some(d) = s(&li, "loader_entry_default").filter(|d| !d.is_empty()) {
-            self.notes.push(format!("KDE Linux: the source's systemd-boot default was set to {d} (LoaderEntryDefault, `bootctl set-default`), which isn't restored: the restored machine boots the newest version until it's set again"));
-        }
-        if s(&li, "loader_config_timeout").is_some() {
-            self.notes.push("KDE Linux: LoaderConfigTimeout (the hidden boot menu) isn't restored: the restored machine shows the menu for loader.conf's timeout until its first clean shutdown after a blessed boot hides it again".into());
-        }
-        if li.get("loader_system_token") == Some(&Value::Bool(true)) {
-            self.notes.push("KDE Linux: LoaderSystemToken isn't restored: systemd-boot doesn't credit the restored loader/random-seed until the restored system sets a token of its own (harmless)".into());
+            self.problems.push(format!(
+                "KDE Linux: {} {} an active systemd-homed home (its LUKS image mapped and \
+                 mounted), which version 1 doesn't restore",
+                homed.join(", "),
+                if homed.len() == 1 { "is" } else { "are" }
+            ));
         }
     }
 
@@ -487,39 +495,111 @@ impl Builder<'_> {
     /// Sizes past 2^64 bytes (a crafted dump's) are the most there is, not
     /// wrapped round.
     fn kdelinux_fit(&mut self, k: &Value) {
-        let total: u64 = objs(k.get("images"))
+        // autorewritten
+        let images: u64 = objs(k.get("images"))
             .iter()
-            .filter_map(|i| i.get("size").and_then(Value::as_u64))
+            .filter_map(|i| i.get_u64("size"))
             .fold(0, u64::saturating_add);
-        let Some(mut dev) = s(k, "top_device").map(|d| self.kname(&d)) else {
+        let layout = self.layout;
+        let partition_bytes = |name: &str| {
+            layout.disks.iter().find_map(|disk| {
+                let part = disk.parts.iter().find(|p| p.name == name)?;
+                Some(part.sectors.saturating_mul(disk.sector_size.max(512)))
+            })
+        };
+        // From the top level's device (LUKS's, say) down to the partition it
+        // is on, four steps at most: a crafted dump's may go round.
+        let top = k.get_str("top_device").map(|d| self.kname(d));
+        let partition = std::iter::successors(top, |d| layout.slaves(d).into_iter().next())
+            .take(5)
+            .find_map(|d| partition_bytes(&d).map(|bytes| (d, bytes)));
+        let Some((partition, bytes)) = partition else {
             return;
         };
-        for _ in 0..4 {
-            if self
-                .layout
-                .disks
-                .iter()
-                .any(|d| d.parts.iter().any(|p| p.name == dev))
-            {
-                break;
-            }
-            match self.layout.slaves(&dev).first() {
-                Some(u) => dev.clone_from(u),
-                None => return,
-            }
-        }
-        let part = self.layout.disks.iter().find_map(|d| {
-            d.parts
-                .iter()
-                .find(|p| p.name == dev)
-                .map(|p| p.sectors.saturating_mul(d.sector_size.max(512)))
-        });
-        if let Some(p) = part.filter(|&p| total > p) {
+        if images > bytes {
             self.problems.push(format!(
-                "KDE Linux: the image files take {} ({total} bytes), more than the btrfs's partition {dev} holds here ({})",
-                crate::report::human(total),
-                crate::report::human(p)
+                "KDE Linux: the image files take {} ({images} bytes), more than the btrfs's \
+                 partition {partition} holds here ({})",
+                crate::report::human(images),
+                crate::report::human(bytes)
             ));
+        }
+    }
+
+    fn kdelinux_full_qgroups(&mut self, k: &Value) {
+        // autorewritten
+        let Some(fs) = self.kdelinux_fs(k) else {
+            return;
+        };
+        if fs.get_bool("quota_enabled") == Some(true) && !self.btrfs_squota(&fs) {
+            self.notes.push(
+                "KDE Linux: the source's btrfs has full qgroups, not simple quotas \
+                 (kde-linux-btrfs.service turns simple quotas on at every boot): restored as the \
+                 source had them"
+                    .into(),
+            );
+        }
+    }
+
+    /// LUKS without crypttab: gpt-auto names the volume; the restore
+    /// opens it by the dump's name (`luks()`, the dm device's own).
+    fn kdelinux_luks_name(&mut self) {
+        // autorewritten
+        if !self.layout.arr(&["storage", "crypttab"]).is_empty() {
+            return;
+        }
+        let gpt_auto = checks::GPT_AUTO_LUKS_NAME;
+        for d in self.layout.arr(&["storage", "dm_devices"]) {
+            if d.str_at(&["dm", "target"]) != Some("crypt") {
+                continue;
+            }
+            let name = d.str_at(&["dm", "dm_name"]).unwrap_or_default();
+            self.notes.push(if name == gpt_auto {
+                format!(
+                    "KDE Linux: the LUKS volume (gpt-auto's {name}, no crypttab) gets a new \
+                     header with the source's UUID, label and parameters, and is opened as {name} \
+                     for the restore; its passphrase is asked for anew (no TPM2 or FIDO2 token is \
+                     lost: the installer enrols none)"
+                )
+            } else {
+                format!(
+                    "KDE Linux: the LUKS volume was open as {name}, not gpt-auto's {gpt_auto}: \
+                     the restore opens it as {name}; the restored system's gpt-auto opens it as \
+                     {gpt_auto}"
+                )
+            });
+        }
+    }
+
+    /// The loader's variables load doesn't restore (efi.rs records them).
+    fn kdelinux_loader_variables(&mut self) {
+        // autorewritten
+        let Some(vars) = self.layout.v.at(&["boot", "efi", "loader_interface"]) else {
+            return;
+        };
+        let default = vars.get_str("loader_entry_default").unwrap_or_default();
+        if !default.is_empty() {
+            self.notes.push(format!(
+                "KDE Linux: the source's systemd-boot default was set to {default} \
+                 (LoaderEntryDefault, `bootctl set-default`), which isn't restored: the restored \
+                 machine boots the newest version until it's set again"
+            ));
+        }
+        if vars.get_str("loader_config_timeout").is_some() {
+            self.notes.push(
+                "KDE Linux: LoaderConfigTimeout (the hidden boot menu) isn't restored: the \
+                 restored machine shows the menu for loader.conf's timeout until its first clean \
+                 shutdown after a blessed boot hides it again"
+                    .into(),
+            );
+        }
+        if vars.get_bool("loader_system_token") == Some(true) {
+            self.notes.push(
+                "KDE Linux: LoaderSystemToken isn't restored: systemd-boot doesn't credit the \
+                 restored loader/random-seed until the restored system sets a token of its own \
+                 (harmless)"
+                    .into(),
+            );
         }
     }
 

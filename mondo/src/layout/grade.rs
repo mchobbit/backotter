@@ -110,66 +110,85 @@ const SAME: [(&str, &str); 4] = [
 /// How the disks of the layout in WORK are, by `WORDS`.  A file system that has
 /// no word there is one that no restore was ever proven with.
 fn disks<'a>(work: &'a Work<'_>) -> BTreeSet<&'a str> {
-    let mut all = BTreeSet::from([if work.uefi { "uefi" } else { "bios" }]);
+    // autorewritten
+    let mut words = BTreeSet::from([if work.uefi { "uefi" } else { "bios" }]);
     for d in &work.disks {
-        all.insert(if d.gpt { "gpt" } else { "mbr" });
+        words.insert(if d.gpt { "gpt" } else { "mbr" });
         if d.sector != 512 {
-            all.insert("4k");
+            words.insert("4k");
         }
         if !d.gpt && d.parts.iter().any(|p| p.number > 4) {
-            all.insert("logical");
+            words.insert("logical");
         }
     }
     if work.disks.len() > 1 {
-        all.insert("several");
+        words.insert("several");
     }
     if !work.volumes.groups.is_empty() {
-        all.insert("lvm");
+        words.insert("lvm");
     }
     if work.volumes.groups.iter().any(striped) {
-        all.insert("stripes");
+        words.insert("stripes");
     }
     let boot = work.boot_device();
-    for (name, c) in &work.contents {
-        let kind = c.kind.as_str();
-        match ROOTS.iter().find(|r| r.0 == kind) {
-            Some((_, on_it, other)) => {
-                all.insert(if c.is_at("/") { kind } else { *other });
-                all.extend((boot == Some(name.as_str())).then_some(*on_it));
+    for (device, content) in &work.contents {
+        let kind = content.kind.as_str();
+        match ROOTS.iter().find(|(root, ..)| *root == kind) {
+            Some((root, with_boot, elsewhere)) => {
+                words.insert(if content.is_at("/") { root } else { elsewhere });
+                if boot == Some(device.as_str()) {
+                    words.insert(with_boot);
+                }
             }
             // Its group was looked at.
             None if kind == "LVM2_member" => {}
             None => {
-                all.insert(kind);
+                words.insert(kind);
             }
         }
     }
-    let at_top = |t: &btrfs::Tree| {
-        let path = t.listed.get("/").or_else(|| t.shown.get("/"));
-        path.is_some_and(String::is_empty)
-    };
-    all.extend(work.trees.iter().any(at_top).then_some("btrfs_top"));
-    all
+    if work.trees.iter().any(root_at_top) {
+        words.insert("btrfs_top");
+    }
+    words
 }
 
+/// Whether a volume of GROUP lies in more than one stripe.
 fn striped(group: &Value) -> bool {
-    let lvs = group.arr_at(&["logical_volumes"]).iter();
-    let mut segments = lvs.flat_map(|l| l.arr_at(&["segments"]));
+    let volumes = group.arr_at(&["logical_volumes"]).iter();
+    let mut segments = volumes.flat_map(|v| v.arr_at(&["segments"]));
     segments.any(|s| s.get_u64("stripe_count").is_some_and(|n| n > 1))
 }
 
-/// What of HAVE a restore of PROVEN's disks says nothing about, in the order
-/// of `WORDS`.
+/// Whether `/` is in TREE's top level, whose path is empty.  What was mounted
+/// counts only where fstab has no `/`.
+fn root_at_top(tree: &btrfs::Tree) -> bool {
+    let path = tree.listed.get("/").or_else(|| tree.shown.get("/"));
+    path.is_some_and(String::is_empty)
+}
+
+/// What of HAVE a restore of PROVEN's disks says nothing about: what is new, in
+/// the order of `WORDS`; then each kind without a word, even one that PROVEN
+/// has; then what must be on both and is only on PROVEN's.
 fn untested(have: &BTreeSet<&str>, proven: &BTreeSet<&str>) -> Vec<String> {
-    let new = |w: &str| have.contains(w) && !proven.contains(w);
-    let gone = |w: &str| proven.contains(w) && !have.contains(w);
-    let known = WORDS.iter().filter(|(w, _)| new(w));
-    let known = known.map(|(_, name)| (*name).to_string());
-    let odd = have.iter().filter(|h| WORDS.iter().all(|(w, _)| w != *h));
-    let odd = odd.map(|h| show(h.as_bytes()));
-    let less = SAME.iter().filter(|(w, _)| gone(w));
-    let less = less.map(|(_, name)| (*name).to_string());
-    known.chain(odd).chain(less).collect()
+    // autorewritten
+    let mut all = Vec::new();
+    for (word, name) in WORDS {
+        if have.contains(word) && !proven.contains(word) {
+            all.push(name.to_string());
+        }
+    }
+    for kind in have {
+        if WORDS.iter().all(|(word, _)| word != kind) {
+            all.push(show(kind.as_bytes()));
+        }
+    }
+    for (word, without) in SAME {
+        if proven.contains(word) && !have.contains(word) {
+            all.push(without.to_string());
+        }
+    }
+    all
 }
 
 /// Whether the system of the row R, `Ubuntu 24.04`, is the release VERSION: a

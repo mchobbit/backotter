@@ -1524,7 +1524,12 @@ def parrot_greeter_ok(label, rel, old, new, users):
 # has the same rule, approved by the user on 2026-12-28).  So that one file,
 # empty in the baseline, may be gone, while its directory is still there.
 # Nothing else of dracut's may.
+#
+# On UEFI its shim, its GRUB and their small grub.cfg files are on the ESP only;
+# load runs no grub-install and changes none of them (section 3 there), so they
+# must come back byte for byte.  They are in these four directories.
 MINIOS_SOURCE = "etc/minios-release"
+MINIOS_KEPT = [f"boot/efi/EFI/{d}{s}" for d in ("boot", "debian", "minios", "ubuntu") for s in ("", "/*")]
 MINIOS_NULL = "var/lib/dracut/console-setup-dir/etc/console-setup/null"
 
 
@@ -4189,6 +4194,10 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         missing_held = [p for p in held if p not in old]
         if missing_held:
             print(f"AnduinOS: the baseline lacks {' '.join(missing_held)}")
+    if MINIOS_SOURCE in old:
+        minios_esp = [ci_pattern(p) for p in MINIOS_KEPT]
+        held = held + minios_esp
+        print(f"MiniOS: {sum(1 for p in old if kept(p, minios_esp))} paths of its loaders on the ESP held to the baseline's bytes")
     solus = any(fnmatch.fnmatch(p, pat) for pat in SOLUS_SOURCE for p in old)
     lacks = solus_lacks(old) if solus else []
     present = SOLUS_PRESENT if solus else []

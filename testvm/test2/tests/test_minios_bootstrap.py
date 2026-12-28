@@ -166,8 +166,9 @@ class Texts(unittest.TestCase):
 class Order(unittest.TestCase):
     def test_steps(self):
         marks = ['[[ $EUID -eq 0 ]]', 'sum=$(sha256sum "$ISO"', "\nfind_disk\nrefuse_disk\n", "\ntrap cleanup EXIT", 'losetup --find --show --read-only "$ISO"',
-                 "\ncheck_namespaces\n", "session minios-deploy plan", "from package_preflight import prepare_package_cache", "apt downloaded no $p",
-                 'step "erasing', "\nerase_disk\n", "\nsame_disk\nnot_in_use\n", 'session minios-deploy "${ARGS[@]}"', '! fell_back "$W/installer.log" || die',
+                 "\ncheck_namespaces\n", "\nARGS=(install ", "session minios-deploy plan", 'session minios-deploy "${ARGS[@]}" --dry-run </dev/null',
+                 "\n_check_native_download(", "\nprepare_package_cache(", "apt downloaded no $p",
+                 'step "erasing', "\nerase_disk\n", "\nsame_disk\nnot_in_use\n", 'session minios-deploy "${ARGS[@]}" </dev/null', '! fell_back "$W/installer.log" || die',
                  'step "checking what the installer made"', "\nsshd_text >", "systemctl enable ssh.service", "\nteardown ||", "\ndrop_iso ||", "\ntrap - EXIT",
                  "((${#bad[@]} == 0)) || die", "echo BKO-MINIOS-INSTALL-OK"]
         at = [CODE.index(m) for m in marks]
@@ -207,36 +208,43 @@ class SharedWithVitruvian(unittest.TestCase):
 class CleanUp(unittest.TestCase):
     """drop_iso and cleanup, with fake tools."""
 
-    def run_it(self, body, dm="exit 0", lo="exit 0", mounted=""):
+    def run_it(self, body, dm="exit 0", mounted=""):
         with tempfile.TemporaryDirectory() as t:
             b, w = Path(t, "bin"), Path(t, "w")
             b.mkdir()
             w.mkdir()
             for n, text in (("findmnt", f"case $* in *TARGET*) echo '{mounted and w}' ;; *) exit 1 ;; esac"),
-                            ("dmsetup", f"echo \"dmsetup $*\" >>'{t}/calls'\n{dm}"), ("losetup", f"echo \"losetup $*\" >>'{t}/calls'\n{lo}")):
+                            ("dmsetup", f"echo \"dmsetup $*\" >>'{t}/calls'\n{dm}")):
                 (b / n).write_text(f"#!/bin/sh\n{text}\n")
                 (b / n).chmod(0o755)
             # The device's node, as a file of the test's.
             Path(t, "dm").touch()
             fns = "".join(function(n) for n in ("in_chroot_procs", "teardown", "drop_iso", "cleanup")).replace("/dev/mapper/$DM", f"{t}/dm")
-            r = bash(f"W='{w}' DM=bko-minios-iso LOOP=/dev/loop9\n{fns}{body}", env={"PATH": f"{b}:/usr/bin:/bin"})
+            r = bash(f"W='{w}' DM=bko-minios-iso\n{fns}{body}", env={"PATH": f"{b}:/usr/bin:/bin"})
             calls = Path(t, "calls")
             return r, calls.read_text().splitlines() if calls.exists() else [], w.exists()
 
-    BOTH = ["dmsetup remove --retry bko-minios-iso", "losetup -d /dev/loop9"]
+    GONE = ["dmsetup remove --retry bko-minios-iso"]
 
-    def test_both_devices_go_in_order(self):
+    def test_the_device_goes(self):
         r, calls, _ = self.run_it("drop_iso && echo gone")
-        self.assertEqual((r.stdout, calls), ("gone\n", self.BOTH))
+        self.assertEqual((r.stdout, calls), ("gone\n", self.GONE))
 
     def test_a_device_that_stays_is_said(self):
-        for kw, n in (({"dm": "exit 1"}, 1), ({"lo": "exit 1"}, 2)):
-            r, calls, _ = self.run_it("drop_iso || echo stays", **kw)
-            self.assertEqual((r.stdout, len(calls)), ("stays\n", n))
+        r, _, _ = self.run_it("drop_iso || echo stays", dm="exit 1")
+        self.assertEqual(r.stdout, "stays\n")
+        r, _, _ = self.run_it("trap cleanup EXIT\nexit 1", dm="exit 1")
+        self.assertIn("still holds the ISO: dmsetup remove bko-minios-iso", r.stderr)
+
+    def test_the_loop_device_goes_with_it(self):
+        # Told to go while the device-mapper device holds it: the kernel drops
+        # it with that one, also after a run that was killed.
+        at = [CODE.index(m) for m in ('LOOP=$(losetup --find', 'dmsetup create "$DM"', '\nlosetup -d "$LOOP"\n', "mount -t iso9660")]
+        self.assertEqual(at, sorted(at))
 
     def test_after_a_failure(self):
         r, calls, left = self.run_it("trap cleanup EXIT\nexit 1")
-        self.assertEqual((r.returncode, calls, left), (1, self.BOTH, False), r.stderr)
+        self.assertEqual((r.returncode, calls, left), (1, self.GONE, False), r.stderr)
 
     def test_the_devices_stay_under_mounts(self):
         r, calls, left = self.run_it("trap cleanup EXIT\nexit 1", mounted="yes")

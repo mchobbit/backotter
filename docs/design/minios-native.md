@@ -284,10 +284,18 @@ ISO's loop device. The installer copies the modules, not the tree that runs, so
 none of this reaches the disk.
 
 **What can fail comes before the erase.** The script checks the ISO's SHA-256,
-the disk, the network and the installer's own plan. It also downloads the
-packages with the installer's own function. An apt hook in the live tree then
-gives them to the installer, which asks for them only after the erase. If the
-installer still falls back to V2, the script fails.
+the disk, and the installer's own plan. It then runs the installer's dry run
+(`minios-deploy install … --dry-run`), which makes the installer's other checks
+and writes nothing: the medium, its own overlay of the modules, and the kernel.
+A dry run skips the check of the package servers, so the script calls that
+function itself. It also downloads the packages with the installer's own
+function. An apt hook in the live tree then gives them to the installer, which
+asks for them only after the erase. If the installer still falls back to V2, the
+script fails.
+
+One risk stays: the installer asks the package servers again after the erase. If
+the network fails just then, the disk is erased and nothing is installed. Run
+the script again.
 
 **What differs from a person's install:**
 
@@ -297,17 +305,32 @@ installer still falls back to V2, the script fails.
   by key, the fixed host key, and a random password for `tester`, kept in
   `/root/tester-password`.
 
-**BackShot1's own scripts.** One change was needed: `bs1-manifest` now has the
-rule that `judge.py` got for dracut's empty file `null` (section 7), for a
-baseline with `/etc/minios-release` only. We read the other scripts: they already
-handle a system with dracut, without `update-grub`, without LUKS, and with its
-loader only at `EFI/boot`. `bko-holt` must be built from this branch until it is
-merged.
+**BackShot1's own scripts.** Two changes were needed, both in `bs1-manifest` and
+only for a baseline with `/etc/minios-release`:
+
+- the rule that `judge.py` got for dracut's empty file `null` (section 7);
+- the loaders on the ESP (`EFI/boot`, `debian`, `minios` and `ubuntu`) must come
+  back byte for byte. For other systems, changes on the ESP are expected.
+
+We read the other scripts: they already handle a system with dracut, without
+`update-grub`, without LUKS, and with its loader only at `EFI/boot`. `bko-holt`
+must be built from this branch until it is merged.
+
+**A false alarm that can happen:** `bs1-verify` may say `changed: etc/hosts`
+after a good restore. MiniOS's script for NetworkManager, `90-minios-network`,
+tests at each network event whether `minios.dev`, `github.com` and a few related
+sites answer. If one answers only at another address, the script puts a block of
+addresses at the top of `/etc/hosts`, and takes it out at the next event. That
+needs a network fault, so it is rare, and we made no rule for it. If the only
+difference is the time, or the lines between `# BEGIN MINIOS NETWORK OVERRIDES`
+and `# END MINIOS NETWORK OVERRIDES`, the restore was right.
 
 **Tried on Copland on 2026-12-28, without a disk:** the part before the erase
 (but for the disk's checks and the installer's plan). The live tree starts, the
 installer's functions accept the medium, and 30 packages are downloaded. With no
-network, the installer's function then takes all 30 from the hook.
+network, the installer's function then takes all 30 from the hook. The checks
+that the dry run makes of the medium, the overlay and the kernel pass too, called
+one by one. The dry run itself needs a disk, so the rehearsal is its first test.
 
 **The rehearsal,** on Copland, under a reservation, with a copy of this branch in
 `~/backotter-work/minios-wt`:

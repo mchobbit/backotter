@@ -38,6 +38,12 @@
 # the live tree puts them in the target's cache when the installer asks.  A
 # result without GRUB's tools fails.
 #
+# The installer's other checks (the medium, its own overlay of the modules, the
+# kernel, the package servers) also run before the erase: "minios-deploy install
+# --dry-run", which writes nothing, and the function for the servers, which a dry
+# run skips.  The installer asks the servers again after the erase, so a network
+# that fails just then still leaves an erased disk: run this script again.
+#
 # The disk: GPT; p1 the ESP, 100 MiB, FAT32, /boot/efi; p2 ext4, /, to 1 MiB
 # before the end; no swap.  The loader is MiniOS's signed shim and GRUB at
 # EFI/boot only, with no firmware boot entry: Secure Boot may be on or off.
@@ -371,13 +377,9 @@ teardown() {
     umount -R -l "$W" || true
     return 1
 }
-# drop_iso: the ISO's two devices gone, once nothing is mounted from them.
-LOOP=
-drop_iso() {
-    [[ ! -e /dev/mapper/$DM ]] || dmsetup remove --retry "$DM" || return 1
-    [[ -z $LOOP ]] || losetup -d "$LOOP" || return 1
-    LOOP=
-}
+# drop_iso: the ISO's device gone, once nothing is mounted from it.  Its loop
+# device goes with it (below).
+drop_iso() { [[ ! -e /dev/mapper/$DM ]] || dmsetup remove --retry "$DM"; }
 cleanup() {
     # A reader of our output that is gone must not stop this half-way.
     trap '' PIPE
@@ -387,7 +389,7 @@ cleanup() {
         echo "minios-bootstrap: $W still has mounts; left in place" >&2
     else
         rmdir "$W" 2>/dev/null
-        drop_iso
+        drop_iso || echo "minios-bootstrap: /dev/mapper/$DM still holds the ISO: dmsetup remove $DM" >&2
     fi
 }
 [[ ! -e $W ]] || { findmnt -rn "$W" >/dev/null && die "$W is mounted: another run, or a failed one (umount -R $W)"; rmdir "$W" 2>/dev/null || die "$W is in the way"; }
@@ -399,7 +401,10 @@ mount --make-private "$W"
 M=$W/memory L=$W/live T=$W/target
 mkdir -p "$M"/{data,bundles,changes/tmp} "$W"/{upper,work} "$L" "$T"
 LOOP=$(losetup --find --show --read-only "$ISO") || die "no loop device for $ISO"
-dmsetup create "$DM" --readonly --table "0 $(blockdev --getsz "$LOOP") linear $LOOP 0"
+dmsetup create "$DM" --readonly --table "0 $(blockdev --getsz "$LOOP") linear $LOOP 0" ||
+    { losetup -d "$LOOP"; die "no device-mapper device for $ISO"; }
+# In use, so it only goes when $DM does, even after a run that was killed.
+losetup -d "$LOOP"
 udevadm settle
 mount -t iso9660 -o ro "/dev/mapper/$DM" "$M/data"
 LOWER='' BUNDLES=()
@@ -436,14 +441,18 @@ done
 live minios-dpkg-state compose /var/lib/dpkg/status "${BUNDLES[@]}" || die "the live root's package list couldn't be made"
 echo "image: $(tr '\n' ' ' <"$L/etc/minios-release")kernel $KVER"
 
-step "before the erase: the namespaces, the installer's plan, the packages"
+step "before the erase: the namespaces, the installer's plan and dry run, the packages"
 check_namespaces
 OPTIONS=(--mode native --placement erase_all --filesystem ext4)
+ARGS=(install "$DISK" "${OPTIONS[@]}" --download-packages --yes --hostname "$HOST" --username "$USERNAME" --enable-services ssh)
 session minios-deploy plan "$DISK" "${OPTIONS[@]}" </dev/null | sed 's/^/    plan: /' || die "the installer refuses $DISK (above)"
+session minios-deploy "${ARGS[@]}" --dry-run </dev/null 2>&1 | sed 's/^/    dry run: /' || die "the installer's dry run fails (above); nothing was erased"
 # shellcheck disable=SC2086  # one word each
 session python3 -I -c 'import sys
 sys.path.insert(0, "/usr/lib/minios-installer")
+from native_deploy import _check_native_download
 from package_preflight import prepare_package_cache
+_check_native_download(sys.argv[2:], "/", print)
 prepare_package_cache(sys.argv[2:], sys.argv[1])' "$CACHE" $PACKAGES </dev/null >"$W/apt.log" 2>&1 ||
     { tail -n 20 "$W/apt.log" | sed 's/^/    apt: /'; die "the packages couldn't be downloaded; nothing was erased"; }
 for p in $PACKAGES; do
@@ -461,7 +470,6 @@ erase_disk
 
 # --- The installer ----------------------------------------------------------------------
 step "MiniOS's installer"
-ARGS=(install "$DISK" "${OPTIONS[@]}" --download-packages --yes --hostname "$HOST" --username "$USERNAME" --enable-services ssh)
 echo "running: minios-deploy ${ARGS[*]}"
 same_disk
 not_in_use

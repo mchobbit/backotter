@@ -292,6 +292,7 @@ grep -E '^(udevadm settle |downloaded: |note: |the installer took |  FAIL )' "$W
 tail -n 3 "$W/bootstrap.log"
 check "minios-bootstrap.sh ran to the end" grep -qx BKO-MINIOS-INSTALL-OK "$W/bootstrap.log"
 check "udevadm settle worked in the live root" grep -qE '^udevadm settle in the live root: exit 0 ' "$W/bootstrap.log"
+check "the installer's dry run passed before the erase" grep -qF 'dry run: P: 100% Dry run complete.' "$W/bootstrap.log"
 check "the installer used the packages downloaded before the erase" grep -qF 'installer: bko: the packages downloaded' "$W/bootstrap.log"
 check "nothing of the target is still mounted" on backotter "! findmnt -rn -o SOURCE | grep -q '$TDEV'"
 check "nothing of the bootstrap's /run/bko-minios is left" on backotter "! findmnt -rn -o TARGET | grep -q '^/run/bko-minios' && ! test -e /run/bko-minios"

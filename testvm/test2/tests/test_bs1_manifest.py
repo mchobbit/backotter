@@ -2055,7 +2055,7 @@ class MiniosNull(unittest.TestCase):
     def test_still_there(self):
         rc, out = self.compare(lambda: None)
         self.assertEqual(rc, 0, out)
-        self.assertNotIn("MiniOS:", out)
+        self.assertNotIn(f"MiniOS: {self.NULL}", out)
 
     def test_another_system(self):
         (self.root / "etc/minios-release").unlink()
@@ -2092,7 +2092,64 @@ class MiniosNull(unittest.TestCase):
 
     def test_held(self):
         with mock.patch.object(M, "KEPT", [*M.KEPT, "var/lib/dracut/*"]):
-            self.assertNotIn("MiniOS:", self.refused(self.restored, self.NULL))
+            self.assertNotIn(f"MiniOS: {self.NULL}", self.refused(self.restored, self.NULL))
+
+
+class MiniosLoaders(unittest.TestCase):
+    """MiniOS's loaders on the ESP come back byte for byte; another system's
+    may change, and so may the rest of MiniOS's ESP."""
+
+    LOADERS = ("EFI/boot/bootx64.efi", "EFI/boot/grubx64.efi", "EFI/boot/grub.cfg", "EFI/debian/grub.cfg", "EFI/minios/grub.cfg",
+               "EFI/ubuntu/grub.cfg")
+
+    def compare(self, change, minios=True):
+        t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t)
+        root, a, b = t / "root", t / "a.tsv", t / "b.tsv"
+        put(root, "etc/minios-release" if minios else "etc/hostname", "x")
+        for p in (*self.LOADERS, "NvVars"):
+            put(root, f"boot/efi/{p}", "old")
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(root), str(a))
+            change(root / "boot/efi")
+            M.write(str(root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def test_unchanged(self):
+        rc, out = self.compare(lambda esp: None)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MiniOS: 10 paths of its loaders on the ESP held", out)
+
+    def test_each_changed_or_gone(self):
+        for p in self.LOADERS:
+            with self.subTest(p=p):
+                rc, out = self.compare(lambda esp: (esp / p).write_text("new"))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"changed: boot/efi/{p}", out)
+                rc, out = self.compare(lambda esp: (esp / p).unlink())
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"missing: boot/efi/{p}", out)
+
+    def test_one_added(self):
+        rc, out = self.compare(lambda esp: put(esp, "EFI/debian/shimx64.efi", "new"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("added: boot/efi/EFI/debian/shimx64.efi", out)
+
+    def test_written_again_with_the_same_bytes(self):
+        rc, out = self.compare(lambda esp: os.utime(esp / self.LOADERS[0], (1, 1)))
+        self.assertEqual(rc, 0, out)
+
+    def test_the_rest_of_the_esp(self):
+        rc, out = self.compare(lambda esp: (esp / "NvVars").write_text("new"))
+        self.assertEqual(rc, 0, out)
+
+    def test_another_system(self):
+        rc, out = self.compare(lambda esp: (esp / self.LOADERS[1]).write_text("new"), minios=False)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("MiniOS", out)
 
 
 class SnapperFilelist(unittest.TestCase):

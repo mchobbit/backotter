@@ -278,6 +278,15 @@ class HandlerFlow(FuzzBase):
 class StableToolchain(og2test.Og2Case):
     """§7.2: every stable build of og2's names Rust 1.95.0, whatever the host's default is."""
 
+    def test_the_callers_encoded_flags_dont_beat_ours(self):
+        """cargo takes CARGO_ENCODED_RUSTFLAGS, even an empty one, instead of RUSTFLAGS (Rust issue 164297)."""
+        show = ["sh", "-c", 'echo "${RUSTFLAGS-none}|${CARGO_ENCODED_RUSTFLAGS-none}"']
+        for v in ("", "-Cdebuginfo=1"):
+            with mock.patch.dict(os.environ, {"CARGO_ENCODED_RUSTFLAGS": v}):
+                self.assertEqual(LC.Runner().cmd(show, env={"RUSTFLAGS": LC.UNROLL_FIX}), (0, LC.UNROLL_FIX + "|none\n"))
+                self.assertEqual(LC.Runner().cmd(show, env={"RUSTFLAGS": ""}), (0, "|none\n"))
+                self.assertEqual(LC.Runner().cmd(show)[1].split("|")[1], v + "\n")   # (another command keeps it)
+
     def test_every_stable_build_is_pinned(self):
         tree = os.path.join(self.tmp, "t")
         self.write("holt/src/lib.rs", OVERLAY, tree)

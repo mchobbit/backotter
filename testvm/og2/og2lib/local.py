@@ -68,8 +68,11 @@ class Runner:
         self.timeout = timeout
 
     def cmd(self, argv, cwd=None, env=None, timeout=None):
+        full = dict(os.environ, **(env or {}))
+        if "RUSTFLAGS" in (env or {}):
+            full.pop("CARGO_ENCODED_RUSTFLAGS", None)   # (cargo would take it instead of RUSTFLAGS)
         try:
-            r = subprocess.run(argv, cwd=cwd, env=dict(os.environ, **(env or {})), stdout=subprocess.PIPE,
+            r = subprocess.run(argv, cwd=cwd, env=full, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                timeout=timeout or self.timeout or RUN_TIMEOUT_S)
         except FileNotFoundError as e:

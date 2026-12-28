@@ -80,6 +80,16 @@ class EveryBuild(unittest.TestCase):
                         self.assertIn("UNROLL_FIX", c, f"{rel}: a release build without the flag ({DOC})")
         self.assertEqual(found, BUILDERS)
 
+    def test_the_callers_encoded_flags_dont_beat_ours(self):
+        """cargo takes CARGO_ENCODED_RUSTFLAGS, even an empty one, instead of RUSTFLAGS: a script that builds on
+        the host clears it first.  (Builds in a guest don't get the host's; local.py's Runner: test_og2_fuzz.py.)"""
+        for f in sorted(f for f in BUILDERS - set(GUESTS) if not f.endswith(".py")) + ["testvm/holttest1d/build-holt.sh"]:
+            with self.subTest(file=f):
+                text = rd(f).replace("\\\n", " ")
+                m = re.search(r"^[^#\n]*\bunset CARGO_ENCODED_RUSTFLAGS\b", text, re.M)
+                self.assertTrue(m, f"{f}: cargo may take the caller's CARGO_ENCODED_RUSTFLAGS ({DOC})")
+                self.assertLess(m.end(), min(text.index(c) + c.rindex("cargo") for c in commands(text)))
+
     def test_what_counts_as_a_release_build(self):
         for c in ("cargo build --release", "cargo build -r", "cargo --locked build --release", "cargo +1.95.0 b -r",
                   "(cd x && cargo test --no-run --release)", '"$cargo" zigbuild --locked --release', "cargo install x",

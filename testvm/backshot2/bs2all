@@ -149,6 +149,7 @@ rm -rf $D/bin.new && mkdir -p $D/bin.new $D/build-log
 # Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
 # Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
 UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 WEAR_TAG=bs2all:build ~/backotter-work/cmp-run.sh --reserve 6 4 bash -c "
   set -euo pipefail; mkdir -p $B; cd $W
   HOLT_SRC=$W/holt HOLT_OUT=$D/bin.new HOLT_LOGS=$D/build-log HOLT_INFO=$D/bin.new/build.json \

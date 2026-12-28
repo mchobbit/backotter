@@ -82,37 +82,25 @@ fn size_change(now: Option<u64>, was: u64) -> String {
 /// in the order snapd made them, with its model on the seed): the one the
 /// device was installed from.
 pub fn recover_system(sc: &Value) -> Result<(String, String), String> {
-    let good = strs(sc.at(&["modeenv", "good_recovery_systems"]));
-    let systems: Vec<&Value> = sc
-        .at(&["seed", "systems"])
-        .and_then(Value::as_array)
+    // autorewritten
+    let on_seed = sc.arr_at(&["seed", "systems"]);
+    let (label, system) = strs(sc.at(&["modeenv", "good_recovery_systems"]))
         .into_iter()
-        .flatten()
-        .collect();
-    let sys_of = |l: &str| {
-        systems
-            .iter()
-            .find(|x| x.get("label").and_then(Value::as_str) == Some(l))
-            .copied()
-    };
-    let usable: Vec<(&String, &Value)> = good
-        .iter()
-        .filter_map(|l| {
-            sys_of(l)
-                .filter(|x| x.get("model") == Some(&Value::Bool(true)))
-                .map(|x| (l, x))
+        .find_map(|label| {
+            let system = on_seed
+                .iter()
+                .find(|system| system.get_str("label") == Some(label.as_str()))?;
+            (system.get_bool("model") == Some(true)).then_some((label, system))
         })
-        .collect();
-    let Some((first, fx)) = usable.first() else {
-        return Err("Ubuntu Core: --new-machine needs a good recovery system on the seed (modeenv's good_recovery_systems, with its model), and the dump has none".into());
-    };
+        .ok_or("Ubuntu Core: --new-machine needs a good recovery system on the seed (modeenv's good_recovery_systems, with its model), and the dump has none")?;
+    let kernel = system
+        .get_str("kernel")
+        .map(|k| format!(" (kernel {})", k.trim_start_matches("/snaps/")))
+        .unwrap_or_default();
     let why = format!(
-        "{first}, the first good recovery system{}: its kernel's initramfs is the one that made the LUKS2 keyslots, and asks for the recovery key in recover mode on a new TPM (a system made later by a newer snapd boots recover mode with ubuntu-data locked: its snap-bootstrap tries the recovery key only on keyslots with LUKS2 tokens)",
-        s(fx, "kernel")
-            .map(|k| format!(" (kernel {})", k.trim_start_matches("/snaps/")))
-            .unwrap_or_default()
+        "{label}, the first good recovery system{kernel}: its kernel's initramfs is the one that made the LUKS2 keyslots, and asks for the recovery key in recover mode on a new TPM (a system made later by a newer snapd boots recover mode with ubuntu-data locked: its snap-bootstrap tries the recovery key only on keyslots with LUKS2 tokens)"
     );
-    Ok(((*first).clone(), why))
+    Ok((label, why))
 }
 
 /// The check of a restored tree at T, as a shell script: modeenv says
@@ -127,7 +115,8 @@ pub fn recover_system(sc: &Value) -> Result<(String, String), String> {
 /// taken across a refresh) is a warning, since the tree's own files are
 /// what boots.
 pub fn check_script(t: &str, want_kernels: &str, want_systems: &str) -> String {
-    let q = super::shell_quote;
+    // autorewritten
+    let [t, wk, ws] = [t, want_kernels, want_systems].map(super::shell_quote);
     format!(
         r#"t=$(readlink -f {t}) || exit 1; wk={wk}; ws={ws}; errs=; nbad=0
 err() {{ errs="${{errs}}snapcore: $*
@@ -159,10 +148,7 @@ for k in base gadget; do x=$(v $k); [ -z "$x" ] || [ -f "$data/system-data/var/l
 [ "$rs" = "$ws" ] || echo "snapcore: warning: the restored recovery systems ($rs) aren't the dump's ($ws)" >&2
 [ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "snapcore: $nbad mismatches between modeenv and the restored ubuntu-boot, ubuntu-seed and ubuntu-data" >&2; exit 1; }}
 echo "snapcore: run mode boots $rk; recovery systems $rs"
-"#,
-        t = q(t),
-        wk = q(want_kernels),
-        ws = q(want_systems),
+"#
     )
 }
 

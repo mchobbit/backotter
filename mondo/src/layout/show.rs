@@ -12,22 +12,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-/// Where a line is broken: a console has 80 columns.
-const WIDTH: usize = 78;
-/// Where the texts of an open point start.
-const TEXTS: usize = 17;
-
-/// The open points whose answers under `change it` say what is used already.
-/// Those of the others say something else.
-pub(super) const USED: [&str; 6] = [
-    "disk_id",
-    "disk_size",
-    "starts",
-    "types",
-    "fs_uuid",
-    "lvm_layout",
-];
-
 /// LAYOUT, its open points and notes; with JUDGED the edits too, and the open
 /// points are those of the layout made again.
 ///
@@ -35,9 +19,10 @@ pub(super) const USED: [&str; 6] = [
 ///
 /// OUT can't be written.
 pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io::Result<()> {
+    // autorewritten
     let said = judged.map_or(layout, |j| &j.made);
     let open = said.arr_at(&["mondo", "open"]);
-    let guessed: BTreeSet<&str> = open
+    let guessed = open
         .iter()
         .filter(|o| o.get_str("kind") == Some("guess"))
         .flat_map(|o| o.arr_at(&["paths"]))
@@ -51,52 +36,97 @@ pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io:
     page.head(out)?;
     page.disks(out)?;
     page.volumes(out)?;
+    print_answers(said.arr_at(&["mondo", "answers"]), out)?;
+    if let Some(j) = judged {
+        print_edits(j, out)?;
+    }
+    print_open(open, out)?;
+    print_notes(said.arr_at(&["mondo", "notes"]), out)
+}
 
-    let answers = said.arr_at(&["mondo", "answers"]);
-    if !answers.is_empty() {
-        writeln!(out, "\nGiven by you:")?;
-        for a in answers.iter().filter_map(Value::as_str) {
-            writeln!(out, "  {}", plain(a))?;
-        }
+fn print_answers(answers: &[Value], out: &mut dyn Write) -> io::Result<()> {
+    if answers.is_empty() {
+        return Ok(());
     }
-    if let Some(j) = judged.filter(|j| !j.edits.is_empty()) {
-        writeln!(out, "\nChanged in the file ({}):", j.edits.len())?;
-        for e in &j.edits {
-            let side = |v: Option<&Value>| match v {
-                Some(v) => plain(&v.compact()),
-                None => "nothing".into(),
-            };
-            let (made, file) = (side(e.made.as_ref()), side(e.file.as_ref()));
-            writeln!(out, "! {}: {file}, made as {made}", plain(&e.path))?;
-        }
+    writeln!(out, "\nGiven by you:")?;
+    for a in answers.iter().filter_map(Value::as_str) {
+        writeln!(out, "  {}", plain(a))?;
     }
-    if !open.is_empty() {
-        writeln!(out)?;
-        wrap(out, "", "", &intro(open))?;
+    Ok(())
+}
+
+fn print_edits(judged: &Judged, out: &mut dyn Write) -> io::Result<()> {
+    // autorewritten
+    if judged.edits.is_empty() {
+        return Ok(());
     }
+    let value = |v: &Option<Value>| match v {
+        Some(v) => plain(&v.compact()),
+        None => "nothing".into(),
+    };
+    writeln!(out, "\nChanged in the file ({}):", judged.edits.len())?;
+    for e in &judged.edits {
+        let (path, file, made) = (plain(&e.path), value(&e.file), value(&e.made));
+        writeln!(out, "! {path}: {file}, made as {made}")?;
+    }
+    Ok(())
+}
+
+/// The OPEN points by level, the worst first.
+fn print_open(open: &[Value], out: &mut dyn Write) -> io::Result<()> {
+    // autorewritten
+    if open.is_empty() {
+        return Ok(());
+    }
+    paragraph(&intro(open), out)?;
     if open.iter().any(|o| o.get_str("why") == Some(ONLY_LOG)) {
-        writeln!(out)?;
-        wrap(out, "", "", NO_LOG)?;
+        paragraph(NO_LOG, out)?;
     }
     for level in Level::ALL {
         let mut of_it = open.iter().filter(|o| level_of(o) == level).peekable();
         if of_it.peek().is_some() {
-            writeln!(out)?;
-            wrap(out, "", "", level.heading())?;
+            paragraph(level.heading(), out)?;
         }
         for o in of_it {
             point(o, out)?;
         }
     }
-    let notes = said.arr_at(&["mondo", "notes"]);
-    if !notes.is_empty() {
-        writeln!(out, "\nNotes ({}):", notes.len())?;
-        for n in notes {
-            wrap(out, "  ", "    ", &plain(n.get_str("text").unwrap_or("")))?;
-        }
+    Ok(())
+}
+
+fn print_notes(notes: &[Value], out: &mut dyn Write) -> io::Result<()> {
+    if notes.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "\nNotes ({}):", notes.len())?;
+    for n in notes {
+        wrap(out, "  ", "    ", &plain(n.get_str("text").unwrap_or("")))?;
     }
     Ok(())
 }
+
+/// TEXT from the margin on, after an empty line.
+fn paragraph(text: &str, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(out)?;
+    wrap(out, "", "", text)
+}
+
+/// Where a line is broken: a console has 80 columns.
+const WIDTH: usize = 78;
+
+/// Where the texts of an open point start.
+const TEXTS: usize = 17;
+
+/// The open points whose answers under `change it` say what is used already.
+/// Those of the others say something else.
+pub(super) const USED: [&str; 6] = [
+    "disk_id",
+    "disk_size",
+    "starts",
+    "types",
+    "fs_uuid",
+    "lvm_layout",
+];
 
 /// Said once, and not at each of the points that come from it.
 const NO_LOG: &str = "Mondo's log is missing or can't be used.  What only the log has of the \

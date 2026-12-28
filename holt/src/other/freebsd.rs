@@ -2495,10 +2495,14 @@ pub(super) mod tests {
             if let Some(x) = fstab {
                 t.file("/etc/fstab", x);
             }
-            let (_, b, lines) = dump_and_plan(&t, r);
+            let (v, b, lines) = dump_and_plan(&t, r);
             assert!(b.problems.is_empty(), "{fstab:?}: {:?}", b.problems);
             let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target ";
             assert!(lines.iter().any(|l| l.contains(want)), "{fstab:?}: {lines:#?}");
+            // (What the look into the backup before the wipe asks for, and
+            // the look into the tree after the copy: a file it has.)
+            let marker = if fstab.is_some_and(|x| !x.is_empty()) { "etc/fstab" } else { "etc/rc" };
+            assert_eq!(crate::other::restored_marker(&v), marker);
             let said = "fstab has no line for /: vtbd0p2, ";
             assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
         }

@@ -301,12 +301,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   kernel had such a name mounted, that `nda0p2` is on its disks and that
   `nvd0p2` isn't; else the line stays without a device, as before.  Such a
   dump doesn't say whether a UFS had a `.snap`, and the plan notes it.  (Also
-  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`.  A UFS's
-  soft-updates journal (`.sujournal`, FreeBSD's default) is made anew by
-  `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
-  over the new one while the kernel writes to it, it can spoil other files.
-  When you restore a UFS by hand, leave it out too (restic: `--exclude
-  /.sujournal`; rustic: `--glob '!/.sujournal'`));
+  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`.)
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
   Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists
@@ -425,6 +420,11 @@ below):
   otherwise it warns.  A restore onto a second disk with the old disk still in
   the PC gives both the same ID (and the same labels), so FreeBSD may mount the
   old one: take the old disk out before the first start.
+- A UFS's soft-updates journal (`.sujournal`, FreeBSD's default) is made anew by
+  `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
+  over the new one while the kernel writes to it, it can spoil other files.
+  When you restore a UFS by hand, leave it out too (restic: `--exclude
+  /.sujournal`; rustic: `--glob '!/.sujournal'`).
 - GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
   /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
   its label.  The key files are those that loader.conf and rc.conf name for a
@@ -462,9 +462,9 @@ below):
 - What another system has on the disk (Linux's ext4, btrfs, XFS, LUKS and LVM,
   Windows' NTFS and BitLocker, APFS) comes back as an empty partition of the
   same place, size and type: a backup made on FreeBSD hasn't its files, and
-  FreeBSD can't make it.  `dump` and `plan` warn of each by name: back it up from its own
-  system.  One that FreeBSD had mounted (ext4 by `ext2fs`) is refused, unless
-  `--accept-empty NAME` leaves it out.
+  FreeBSD can't make it.  `dump` and `plan` warn of each by name: back it
+  up from its own system.  One that FreeBSD had mounted (ext4 by
+  `ext2fs`) is refused, unless `--accept-empty NAME` leaves it out.
 - What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
   volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
   partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.
@@ -1087,10 +1087,12 @@ anything; but only if the backup's own list of files says so too, and never
 for a dump without the figures.  Reading that list takes 2 minutes at most; if
 it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
 refusal a warning.  Copies whose blocks the source shared (`cp` on btrfs, or
-on ZFS, the default from 2.3; a ZFS clone) are written out in full, so a system that
-has many may not fit a disk of the same size.  It warns too when the live
+on ZFS, the default from 2.3; a ZFS clone) are written out in full, so a system
+that has many may not fit a disk of the same size.  It warns too when the live
 system may not fit, and names the btrfs snapshots that may be missing at the
-end: they alone never stop a restore.
+end: they alone never stop a restore.  Not looked at: a ZFS pool on whole
+disks, without partitions; and that warning leaves out the datasets with
+`dedup` on, as how much they will share here isn't known.
 
 ## Reporting a bug
 

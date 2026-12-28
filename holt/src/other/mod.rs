@@ -412,7 +412,7 @@ pub fn node_path(sys: &Sys, node: &str) -> String {
 /// `ZimaOS` p7's upper_etc or p8's .log (load/zimaos.rs), or on
 /// EasyOS the working directory's initrd (load/easyos.rs), or on deepin
 /// status.list on `/persistent` (load/deepin.rs: its raw `/` has the
-/// etc/fstab, but not the rest).
+/// etc/fstab, but not the rest), or on a `FreeBSD` without an fstab /etc/rc.
 pub fn restored_marker(layout: &Value) -> &'static str {
     if crate::load::deepin::of(layout).is_some() {
         return crate::load::deepin::MARKER;
@@ -452,6 +452,9 @@ pub fn restored_marker(layout: &Value) -> &'static str {
         Some(Family::Illumos) => "etc/vfstab",
         Some(Family::Redox) => "etc/hostname",
         Some(Family::Genode) => "boot",
+        // (One that says in loader.conf where / is may have no fstab: rc(8)'s
+        // own script, which every FreeBSD has.)
+        Some(Family::FreeBsd) if layout.arr_at(&["storage", "fstab"]).is_empty() => "etc/rc",
         _ => "etc/fstab",
     }
 }

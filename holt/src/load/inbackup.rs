@@ -7,7 +7,7 @@
 //!
 //! One question to the archiver: `ls` of the file that the restore stage's
 //! read-back looks for in the restored tree (`other::restored_marker`:
-//! /etc/fstab on most systems; of the snapshot's top directory for an
+//! /etc/fstab on most systems, /etc/rc on a FreeBSD without one; of the snapshot's top directory for an
 //! image-based one, which has another).  Not asked:
 //!
 //! - in a run that erases nothing (a stage of its own on disks partitioned
@@ -50,7 +50,7 @@ pub(crate) fn check(
         return;
     }
     let marker = match crate::other::restored_marker(&layout.v) {
-        m @ ("etc/fstab" | "etc/vfstab" | "etc/hostname" | "system" | "boot") => format!("/{m}"),
+        m @ ("etc/fstab" | "etc/rc" | "etc/vfstab" | "etc/hostname" | "system" | "boot") => format!("/{m}"),
         // An image-based system's: only whether the snapshot can be read.
         _ => "/".into(),
     };
@@ -171,6 +171,11 @@ mod tests {
     /// What the archiver is asked for a run with A, and the problems and notes
     /// of its ANSWER.
     fn asked(a: &[&str], answer: Result<&str, &str>) -> (Vec<String>, Vec<String>, Vec<String>) {
+        asked_of(true, a, answer)
+    }
+
+    /// `asked`, of a dump with an fstab, or without.
+    fn asked_of(fstab: bool, a: &[&str], answer: Result<&str, &str>) -> (Vec<String>, Vec<String>, Vec<String>) {
         let t = Tree::new("load-inbackup");
         let exe = "/usr/sbin/rustic-bko";
         t.file(exe, "").file("/k/pw", "pw");
@@ -186,7 +191,10 @@ mod tests {
             unreachable!()
         };
         let dump = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/freebsd15/src.json");
-        let v = crate::json::parse(&std::fs::read_to_string(dump).unwrap()).unwrap();
+        let mut v = crate::json::parse(&std::fs::read_to_string(dump).unwrap()).unwrap();
+        if !fstab {
+            v.at_mut(&["storage", "fstab"]).unwrap().as_array_mut().unwrap().clear();
+        }
         let lay = Layout::from_json(v).unwrap();
         let (mut problems, mut notes) = (Problems::default(), Vec::new());
         check(&sys, &lay, &o, Some(exe), &mut problems, &mut notes);
@@ -214,6 +222,15 @@ mod tests {
         assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
         let (q, p, _) = asked(&with(&["--snapshot", "1e2a93c1:/tmp/src"]), Ok("fstab\n"));
         assert!(q[0].ends_with(" ls 1e2a93c1:/tmp/src/etc/fstab"), "{q:?}");
+        assert!(p.is_empty(), "{p:?}");
+    }
+
+    /// A FreeBSD that has no /etc/fstab (loader.conf says where / is): its
+    /// good backup was refused for want of one.
+    #[test]
+    fn a_freebsd_without_an_fstab_is_asked_for_etc_rc() {
+        let (q, p, _) = asked_of(false, PW, Ok("rc\n"));
+        assert!(q[0].ends_with(" ls latest:/etc/rc"), "{q:?}");
         assert!(p.is_empty(), "{p:?}");
     }
 

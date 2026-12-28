@@ -1063,7 +1063,10 @@ receive` keeps the value, but as one set on that dataset (`zfs get` then says
 "local", not "received").  A file system of an older ZFS `version` is made at
 the newest.  One whose `xattr` was never set gets the default of the system it
 is restored with (attributes in the files' own records, or in directories):
-the files and their attributes stay the same.  Properties set on a pool's
+the files and their attributes stay the same.  `xattr=on` means directories in
+ZFS 2.2 and older, and comes back as `xattr=dir`; in 2.3 and newer it means the
+files' own records (`sa`), and stays `on`, which a rescue system with ZFS 2.2 or
+older would take for directories.  Properties set on a pool's
 devices (`zpool set PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names
 them.
 

@@ -25520,15 +25520,49 @@ fn a_pools_user_properties_are_set_once_it_is_made() {
 }
 
 /// BSD night Z's n68: MidnightBSD's OpenZFS 2.1 calls xattr=dir "on", and the
-/// rescue system's 2.4 takes "on" for `sa`: the dataset came back so.
+/// rescue system's 2.4 takes "on" for `sa`: the dataset came back so.  But
+/// 2.3 (Debian 13, TrueNAS 25) says "on" and means `sa`.
 #[test]
-fn xattr_on_is_attributes_in_directories() {
-    let v = freebsd_zfs_with(&[], &[("zroot/on", &[], &[("xattr", "on")]), ("zroot/sa", &[], &[("xattr", "sa")]), ("zroot/off", &[], &[("xattr", "off")])]);
-    let f = words(&freebsd_plan(&v), Stage::Format);
-    for (ds, want) in [("zroot/on", "xattr=dir"), ("zroot/sa", "xattr=sa"), ("zroot/off", "xattr=off")] {
+fn xattr_on_is_what_the_sources_zfs_meant() {
+    // By the newest features of the source's ZFS; 2.2's are the oldest here.
+    let since = |features: &[&str]| {
+        let mut v = xattr_on();
+        let f = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).get_mut("features").unwrap();
+        let Value::Obj(f) = f else { panic!("{f:?}") };
+        f.retain(|(k, _)| !matches!(k.as_str(), "raidz_expansion" | "fast_dedup" | "longname" | "large_microzap" | "dynamic_gang_header" | "physical_rewrite"));
+        f.extend(features.iter().map(|k| (k.to_string(), Value::from("disabled"))));
+        v
+    };
+    let made = |v: &Value, ds: &str| {
+        let f = words(&freebsd_plan(v), Stage::Format);
         let l = f.lines().find(|l| l.starts_with("zfs create") && l.ends_with(ds)).unwrap_or_else(|| panic!("{ds}: {f}"));
-        assert!(l.contains(want), "{l}");
+        l.split(' ').find(|w| w.starts_with("xattr=")).unwrap().to_string()
+    };
+    let (v23, v24) = (["raidz_expansion", "fast_dedup", "longname", "large_microzap"], ["fast_dedup", "longname", "dynamic_gang_header"]);
+    for (which, v, on) in [
+        ("2.2", since(&[]), "xattr=dir"),
+        ("2.3", since(&v23), "xattr=on"),
+        ("2.4", since(&v24), "xattr=on"),
+    ] {
+        assert_eq!(made(&v, "zroot/on"), on, "{which}");
+        for (ds, want) in [("zroot/sa", "xattr=sa"), ("zroot/off", "xattr=off"), ("zroot/dir", "xattr=dir")] {
+            assert_eq!(made(&v, ds), want, "{which}");
+        }
     }
+    // 2.1 knew fewer still; and no features listed: not known, so as it is.
+    let mut v = since(&[]);
+    let pool = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]);
+    let Some(Value::Obj(f)) = pool.get_mut("features") else { panic!() };
+    f.retain(|(k, _)| !matches!(k.as_str(), "block_cloning" | "vdev_zaps_v2" | "head_errlog" | "blake3" | "zilsaxattr" | "redaction_list_spill"));
+    assert_eq!(made(&v, "zroot/on"), "xattr=dir");
+    for none in [Value::Obj(Vec::new()), Value::Null] {
+        at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("features", none);
+        assert_eq!(made(&v, "zroot/on"), "xattr=on");
+    }
+}
+
+fn xattr_on() -> Value {
+    freebsd_zfs_with(&[], &[("zroot/on", &[], &[("xattr", "on")]), ("zroot/sa", &[], &[("xattr", "sa")]), ("zroot/off", &[], &[("xattr", "off")]), ("zroot/dir", &[], &[("xattr", "dir")])])
 }
 
 /// BSD night Z's z15: five copies by `cp` share their blocks, the restore wrote

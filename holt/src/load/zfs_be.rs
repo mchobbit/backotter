@@ -919,6 +919,22 @@ impl Builder<'_> {
 
     /// `Mounted`, worked out once: each dataset asks, and a server has
     /// thousands.
+    /// Whether the source's OpenZFS meant attributes in directories by
+    /// `xattr=on` of DS: 2.2 and older do; 2.3 and newer mean `sa` (2.3 even
+    /// says "on" of a dataset set to `sa`, 2.4 says "sa").  The dump has no
+    /// version, but the features that the source's ZFS knew, set or not: that
+    /// change came after `fast_dedup`, and both first in 2.3.0.  No features
+    /// (none listed): not known, so false, and "on" stays "on".
+    pub(crate) fn xattr_on_was_dir(&self, ds: &str) -> bool {
+        let pool = ds.split('/').next().unwrap_or_default();
+        let pools = self.layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        let features = pools
+            .iter()
+            .find(|p| p.get_str("name") == Some(pool))
+            .and_then(|p| p.get("features")?.as_object());
+        features.is_some_and(|f| !f.is_empty() && !f.iter().any(|(k, _)| k == "fast_dedup"))
+    }
+
     /// The source's mounts but those of a disk left out: they cover nothing
     /// here, as the restore puts their files where they would be seen.
     pub(crate) fn mounts_here(&self) -> Vec<Value> {

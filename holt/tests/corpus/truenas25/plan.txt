@@ -44,7 +44,7 @@ udevadm settle
 
 # ---- assemble ----
 # ZFS pool boot-pool, with the source's feature flags only
-zpool create -f -d -o cachefile=none -o ashift=12 -o compatibility=grub2 -o feature@async_destroy=enabled -o feature@empty_bpobj=enabled -o feature@lz4_compress=enabled -o feature@spacemap_histogram=enabled -o feature@enabled_txg=enabled -o feature@hole_birth=enabled -o feature@extensible_dataset=enabled -o feature@embedded_data=enabled -o feature@bookmarks=enabled -o feature@filesystem_limits=enabled -o feature@large_blocks=enabled -o feature@userobj_accounting=enabled -o feature@project_quota=enabled -o feature@zpool_checkpoint=enabled -o feature@spacemap_v2=enabled -o feature@allocation_classes=enabled -o feature@resilver_defer=enabled -o feature@log_spacemap=enabled -o feature@livelist=enabled -o feature@device_rebuild=enabled -o feature@zilsaxattr=enabled -o feature@block_cloning=enabled -O mountpoint=none -O compression=on -O devices=off -O canmount=off -O xattr=dir -O acltype=off -O relatime=on -O normalization=formD -O utf8only=on -R /mnt/bko-target boot-pool /dev/sdq3
+zpool create -f -d -o cachefile=none -o ashift=12 -o compatibility=grub2 -o feature@async_destroy=enabled -o feature@empty_bpobj=enabled -o feature@lz4_compress=enabled -o feature@spacemap_histogram=enabled -o feature@enabled_txg=enabled -o feature@hole_birth=enabled -o feature@extensible_dataset=enabled -o feature@embedded_data=enabled -o feature@bookmarks=enabled -o feature@filesystem_limits=enabled -o feature@large_blocks=enabled -o feature@userobj_accounting=enabled -o feature@project_quota=enabled -o feature@zpool_checkpoint=enabled -o feature@spacemap_v2=enabled -o feature@allocation_classes=enabled -o feature@resilver_defer=enabled -o feature@log_spacemap=enabled -o feature@livelist=enabled -o feature@device_rebuild=enabled -o feature@zilsaxattr=enabled -o feature@block_cloning=enabled -O mountpoint=none -O compression=on -O devices=off -O canmount=off -O xattr=on -O acltype=off -O relatime=on -O normalization=formD -O utf8only=on -R /mnt/bko-target boot-pool /dev/sdq3
 # the source pool's GUID (vdev GUIDs can't be kept)
 zpool reguid -g 1000000000000000001 boot-pool
 # mount mounts every dataset in order
@@ -54,13 +54,13 @@ sh -c '[ "$(zfs get -H -o value mounted boot-pool)" != yes ] || zfs unmount boot
 # vda2: vfat "EFI"
 mkfs.fat -F 32 -i BC000001 -n EFI -S 512 -s 1 -f 2 -R 32 -h 6144 -M 0xf8 /dev/sdq2
 # check: /dev/sdq2 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system/configs-ae32c386e13840b2bf9c0083275e7941
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system/cores
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o canmount=noauto -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system/netdata-ae32c386e13840b2bf9c0083275e7941
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system/nfs
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system/samba4
-zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=dir -o normalization=formD -o utf8only=on boot-pool/.system/vm
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system/configs-ae32c386e13840b2bf9c0083275e7941
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system/cores
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o canmount=noauto -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system/netdata-ae32c386e13840b2bf9c0083275e7941
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system/nfs
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system/samba4
+zfs create -u -o mountpoint=legacy -o readonly=off -o snapdir=hidden -o xattr=on -o normalization=formD -o utf8only=on boot-pool/.system/vm
 zfs create -u -o canmount=off -o org.zectl:bootloader=grub -o normalization=formD -o utf8only=on boot-pool/ROOT
 zfs create -u -o mountpoint=legacy -o truenas:kernel_version=6.12.99-production+truenas -o zectl:keep=True -o normalization=formD -o utf8only=on boot-pool/ROOT/25.10.6
 zfs create -u -o mountpoint=/audit -o atime=off -o devices=off -o exec=off -o setuid=off -o readonly=off -o aclmode=discard -o canmount=noauto -o acltype=off -o 'org.zectl:bootloader=""' -o org.freenas:refquota_warning=75 -o org.freenas:refquota_critical=95 -o normalization=formD -o utf8only=on boot-pool/ROOT/25.10.6/audit

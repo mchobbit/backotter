@@ -37,7 +37,7 @@ pub(crate) fn not_with(flag: &str) -> String {
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
 fn objs(v: Option<&Value>) -> Vec<&Value> {
@@ -45,15 +45,19 @@ fn objs(v: Option<&Value>) -> Vec<&Value> {
 }
 
 fn strs(v: Option<&Value>) -> Vec<String> {
-    objs(v)
-        .into_iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
+    let texts = objs(v).into_iter().filter_map(Value::as_str);
+    texts.map(str::to_string).collect()
 }
 
+/// Whether PATH says true: false, null, missing and any other value don't.
 fn yes(v: &Value, path: &[&str]) -> bool {
-    v.at(path) == Some(&Value::Bool(true))
+    v.bool_at(path) == Some(true)
+}
+
+/// Whether V has anything at PATH.  Nothing, or null: the dump looked and
+/// found none, or it didn't look.
+fn present(v: &Value, path: &[&str]) -> bool {
+    v.at(path).is_some_and(|x| !x.is_null())
 }
 
 /// The dump's booted slot, A or B.
@@ -63,9 +67,69 @@ fn self_slot(st: &Value) -> Option<String> {
 
 /// The partition role named LABEL.
 fn role<'a>(st: &'a Value, label: &str) -> Option<&'a Value> {
-    objs(st.get("roles"))
-        .into_iter()
-        .find(|r| r.get("partlabel").and_then(Value::as_str) == Some(label))
+    let mut roles = st.arr_at(&["roles"]).iter();
+    roles.find(|r| r.get_str("partlabel") == Some(label))
+}
+
+/// Slot X's part of the dump.
+fn slot<'a>(st: &'a Value, x: &str) -> Option<&'a Value> {
+    let mut slots = st.arr_at(&["slots"]).iter();
+    slots.find(|v| v.get_str("slot") == Some(x))
+}
+
+/// Slot X's boot record's own loader, as the dump found it: the value, and
+/// whether it was a program on that slot's efi partition (None: the record
+/// names none, or the dump is from before bko-holt looked).
+fn own_loader(st: &Value, x: &str) -> Option<(String, bool)> {
+    let l = slot(st, x)?.get("loader")?;
+    Some((s(l, "value")?, yes(l, &["efi_program"])))
+}
+
+/// What the dump found missing of slot X's GRUB on its efi partition, which
+/// is restored so.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Lacks {
+    /// No grubx64.efi.
+    grub: bool,
+    /// A grubx64.efi that steamcl passes over: not a valid program.
+    program: bool,
+    /// No grub.cfg.
+    cfg: bool,
+}
+
+impl Lacks {
+    /// The same in words, after "slot X had"; None: nothing is missing.
+    fn words(self) -> Option<&'static str> {
+        // autorewritten
+        if self.grub && self.cfg {
+            // The system image's never-updated B has only the partsets.
+            Some("no GRUB on the source (never installed or updated)")
+        } else if self.grub {
+            Some("no EFI/steamos/grubx64.efi on the source")
+        } else if self.program {
+            Some(
+                "an EFI/steamos/grubx64.efi on the source that isn't a valid x86-64 EFI program, so steamcl passes over it",
+            )
+        } else if self.cfg {
+            Some("no EFI/steamos/grub.cfg on the source")
+        } else {
+            None
+        }
+    }
+}
+
+/// Slot X's `Lacks`; none when its efi partition wasn't read (a problem).
+fn lacks(st: &Value, x: &str) -> Lacks {
+    // autorewritten
+    let Some(v) = slot(st, x).filter(|v| yes(v, &["read", "efi"])) else {
+        return Lacks::default();
+    };
+    Lacks {
+        grub: !present(v, &["grubx64_efi"]),
+        // An older dump doesn't say: taken for a program.
+        program: v.bool_at(&["grubx64_efi", "efi_program"]) == Some(false),
+        cfg: !present(v, &["grub_cfg"]),
+    }
 }
 
 /// Whether E, a line of the dump's fstab, is one of the eight partitions at
@@ -95,13 +159,6 @@ pub fn is_rootfs_of(st: &Value, fs: &Value) -> bool {
             .and_then(|r| s(r, "device"))
             .is_some_and(|d| strs(fs.get("devices")).contains(&d))
     })
-}
-
-/// Slot X's part of the dump.
-fn slot<'a>(st: &'a Value, x: &str) -> Option<&'a Value> {
-    objs(st.get("slots"))
-        .into_iter()
-        .find(|v| v.get("slot").and_then(Value::as_str) == Some(x))
 }
 
 /// The partitions boot.steamos ST has as not read (dump warns of them too).
@@ -157,59 +214,6 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
         (format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {only} doesn't list it"), accept)
     });
     said.collect()
-}
-
-/// Slot X's boot record's own loader, as the dump found it: the value, and
-/// whether it was a program on that slot's efi partition (None: the record
-/// names none, or the dump is from before bko-holt looked).
-fn own_loader(st: &Value, x: &str) -> Option<(String, bool)> {
-    let l = slot(st, x)?.get("loader")?;
-    Some((s(l, "value")?, yes(l, &["efi_program"])))
-}
-
-/// What the dump found missing of slot X's GRUB on its efi partition, which
-/// is restored so.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-struct Lacks {
-    /// No grubx64.efi.
-    grub: bool,
-    /// A grubx64.efi that steamcl passes over: not a valid program.
-    program: bool,
-    /// No grub.cfg.
-    cfg: bool,
-}
-
-impl Lacks {
-    /// The same in words, after "slot X had"; None: nothing is missing.
-    fn words(self) -> Option<&'static str> {
-        match self {
-            // The system image's never-updated B has only the partsets.
-            Self {
-                grub: true,
-                cfg: true,
-                ..
-            } => Some("no GRUB on the source (never installed or updated)"),
-            Self { grub: true, .. } => Some("no EFI/steamos/grubx64.efi on the source"),
-            Self { program: true, .. } => Some(
-                "an EFI/steamos/grubx64.efi on the source that isn't a valid x86-64 EFI program, so steamcl passes over it",
-            ),
-            Self { cfg: true, .. } => Some("no EFI/steamos/grub.cfg on the source"),
-            _ => None,
-        }
-    }
-}
-
-/// Slot X's `Lacks`; none when its efi partition wasn't read (a problem).
-fn lacks(st: &Value, x: &str) -> Lacks {
-    let Some(v) = slot(st, x).filter(|v| yes(v, &["read", "efi"])) else {
-        return Lacks::default();
-    };
-    let none = |k: &str| v.get(k).is_none_or(Value::is_null);
-    Lacks {
-        grub: none("grubx64_efi"),
-        program: v.at(&["grubx64_efi", "efi_program"]) == Some(&Value::Bool(false)),
-        cfg: none("grub_cfg"),
-    }
 }
 
 /// One of the eight partitions, as the check wants it on the target.
@@ -870,7 +874,13 @@ impl Builder<'_> {
         };
         let exe = std::env::current_exe()
             .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-        let at = |p: &str| if p == "/" { t.clone() } else { format!("{t}{p}") };
+        let at = |p: &str| {
+            if p == "/" {
+                t.clone()
+            } else {
+                format!("{t}{p}")
+            }
+        };
         SLOTS
             .iter()
             .filter_map(|x| {

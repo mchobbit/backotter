@@ -442,151 +442,174 @@ fn check_first_partition(dev: &str, want: u64) -> Result<(), String> {
 /// One write snapcore-boot-areas makes: (offset, bytes, what).
 pub type Write = (u64, Vec<u8>, &'static str);
 
-/// The layout's boot areas: Ubuntu Core's, else Tiny Hat's.
+/// The bytes of the gap after the MBR on the images of Tiny Hat and `EasyOS`:
+/// from sector 1 to their first partition.
+const GAP_BYTES: u64 = (crate::tinyhat::P1_START - 1) * 512;
+
+/// The layout's boot areas: Ubuntu Core's, else Tiny Hat's, else `EasyOS`'s.
 fn areas(v: &Value) -> Option<&Value> {
     of(v)
         .or_else(|| super::tinyhat::of(v))
         .or_else(|| super::easyos::of(v))
-        .and_then(|x| x.get("boot_areas"))
+        .and_then(|system| system.get("boot_areas"))
         .filter(|a| !a.is_null())
 }
 
+/// The sector the dump's first partition started at (boot areas A): 0, where
+/// none can, when the dump doesn't say.
+fn first_partition(a: &Value) -> u64 {
+    a.get_u64("first_partition_lba").unwrap_or(0)
+}
+
 /// Where the first partition starts (in sectors) when the layout's boot
-/// areas have a gap to write (Tiny Hat's): what the target's own table must
-/// say before the gap is written.
+/// areas have a gap to write (Tiny Hat's, `EasyOS`'s): what the target's own
+/// table must say before the gap is written.
 pub fn gap_first_partition(v: &Value) -> Option<u64> {
     let a = areas(v)?;
     a.get("gap").filter(|g| !g.is_null())?;
-    Some(
-        a.get("first_partition_lba")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    )
+    Some(first_partition(a))
 }
 
 /// The lowest start (in sectors) of an MBR's primary partitions that are
 /// in use, from sector 0 as read: no 55AA signature, or no partition, is
 /// an error.
 pub fn mbr_first_start(mbr: &[u8]) -> Result<u64, String> {
+    // autorewritten
     if mbr.len() < 512 || mbr[510..512] != [0x55, 0xaa] {
         return Err("its first sector has no MBR (no 55AA signature)".into());
     }
-    (0..4)
-        .map(|i| &mbr[446 + 16 * i..446 + 16 * (i + 1)])
-        .filter(|e| e[4] != 0)
-        .map(|e| u64::from(u32::from_le_bytes([e[8], e[9], e[10], e[11]])))
-        .filter(|&s| s > 0)
+    // An entry's byte 4 is the partition's type (0: not in use), bytes 8 to
+    // 11 its first sector.
+    mbr[446..510]
+        .chunks_exact(16)
+        .filter(|entry| entry[4] != 0)
+        .map(|entry| u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]))
+        .filter(|&start| start != 0)
         .min()
+        .map(u64::from)
         .ok_or_else(|| "its MBR has no partition".into())
 }
 
 /// Why `boot_area_writes` wouldn't write BYTES, which the dump calls WHAT:
 /// the MBR's boot code, or with GAP (their record) the sectors after the
-/// MBR.  The plans of Tiny Hat and EasyOS ask it, so that such a dump is
+/// MBR.  The plans of Tiny Hat and `EasyOS` ask it, so that such a dump is
 /// refused before a disk is written.
 pub(super) fn area_fault(what: &str, bytes: &[u8], gap: Option<&Value>) -> Option<String> {
-    let Some(g) = gap else {
-        return (bytes.len() > 440).then(|| format!("{what} in the dump is over 440 bytes"));
+    // autorewritten
+    let n = bytes.len();
+    let Some(gap) = gap else {
+        return (n > 440).then(|| format!("{what} in the dump is over 440 bytes"));
     };
-    let p1 = crate::tinyhat::P1_START;
-    if g.get("first_sector").and_then(Value::as_u64) != Some(1) || bytes.len() % 512 != 0 {
+    if gap.get_u64("first_sector") != Some(1) || n % 512 != 0 {
         return Some(format!(
             "{what} in the dump doesn't start at sector 1 in whole sectors"
         ));
     }
-    (512 + bytes.len() as u64 > p1 * 512).then(|| {
+    (n as u64 > GAP_BYTES).then(|| {
         format!(
-            "{what} ({} bytes from sector 1) would reach the first partition at sector {p1}",
-            bytes.len()
+            "{what} ({n} bytes from sector 1) would reach the first partition at sector {}",
+            crate::tinyhat::P1_START
         )
     })
 }
 
-/// The writes snapcore-boot-areas makes.  An empty BIOS Boot (the UC24 pc
-/// gadget's: it is UEFI only, and its MBR code says "Please boot in EFI
-/// mode") writes nothing there.  Tiny Hat's gap (sectors 1 up to its last
-/// non-zero one, GRUB's core.img) is written at sector 1, and the sectors
-/// after it up to the first partition with zeros, as the source had them:
-/// refused unless that partition started at sector 2048 and the gap ends
-/// before it.
+/// The writes snapcore-boot-areas makes, in order, each area's only when the
+/// dump has its bytes.
 pub fn boot_area_writes(v: &Value, disk: &str) -> Result<Vec<Write>, String> {
+    // autorewritten
     let a =
         areas(v).ok_or("the layout has no boot.snapcore.boot_areas nor boot.tinyhat.boot_areas")?;
-    if a.get("disk").and_then(Value::as_str) != Some(disk) {
+    let from = a.get_str("disk");
+    if from != Some(disk) {
         return Err(format!(
             "the layout's boot areas are {}'s, not {disk}'s",
-            a.get("disk").and_then(Value::as_str).unwrap_or("no disk")
+            from.unwrap_or("no disk")
         ));
     }
-    let bytes =
-        |b64: Option<&Value>, sha: Option<&Value>, what: &str| -> Result<Option<Vec<u8>>, String> {
-            let Some(t) = b64.and_then(Value::as_str) else {
-                return Ok(None);
-            };
-            let b = crate::bytes::unbase64(t).ok_or(format!("{what}: not base64"))?;
-            if sha.and_then(Value::as_str) != Some(crate::bytes::sha256_hex(&b).as_str()) {
-                return Err(format!("{what}: its bytes aren't the dump's (SHA-256)"));
-            }
-            Ok(Some(b))
-        };
-    let mut out = Vec::new();
-    if let Some(code) = bytes(
-        a.get("mbr_code_b64"),
-        a.get("mbr_code_sha256"),
-        "the MBR's boot code",
-    )? {
-        if code.len() > 440 {
-            return Err("the MBR's boot code is over 440 bytes".into());
-        }
-        out.push((0, code, "the MBR's boot code"));
+    let writes = [mbr_code_write(a)?, bios_boot_write(a)?, gap_write(a)?];
+    Ok(writes.into_iter().flatten().collect())
+}
+
+/// The bytes the dump holds as base64 TEXT, WHAT in messages: refused unless
+/// their SHA-256 is SHA.
+fn dumped(text: Option<&str>, sha: Option<&str>, what: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let bytes = crate::bytes::unbase64(text).ok_or_else(|| format!("{what}: not base64"))?;
+    if sha != Some(crate::bytes::sha256_hex(&bytes).as_str()) {
+        return Err(format!("{what}: its bytes aren't the dump's (SHA-256)"));
     }
-    if let Some(b) = a.get("bios_boot").filter(|b| !b.is_null()) {
-        if let Some(img) = bytes(b.get("image_b64"), b.get("sha256"), "BIOS Boot's core.img")?
-            .filter(|i| !i.is_empty())
-        {
-            let start = b
-                .get("start_bytes")
-                .and_then(Value::as_u64)
-                .ok_or("BIOS Boot has no start")?;
-            let size = b.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-            if img.len() as u64 > size || start < 512 {
-                return Err("BIOS Boot's core.img doesn't fit where it was".into());
-            }
-            out.push((start, img, "BIOS Boot's core.img"));
-        }
+    Ok(Some(bytes))
+}
+
+/// The MBR's boot code, at the disk's start: never past byte 440, where the
+/// disk id and the partition table are.
+fn mbr_code_write(a: &Value) -> Result<Option<Write>, String> {
+    // autorewritten
+    let what = "the MBR's boot code";
+    let text = a.get_str("mbr_code_b64");
+    let Some(code) = dumped(text, a.get_str("mbr_code_sha256"), what)? else {
+        return Ok(None);
+    };
+    if code.len() > 440 {
+        return Err(format!("{what} is over 440 bytes"));
     }
-    if let Some(g) = a.get("gap").filter(|g| !g.is_null()) {
-        if let Some(img) = bytes(g.get("image_b64"), g.get("sha256"), "the gap's core.img")? {
-            let first = a
-                .get("first_partition_lba")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if first != crate::tinyhat::P1_START {
-                return Err(format!(
-                    "the first partition started at sector {first}, not at {}: the gap after the MBR isn't the one Tiny Hat's image has, and isn't written",
-                    crate::tinyhat::P1_START
-                ));
-            }
-            if g.get("first_sector").and_then(Value::as_u64) != Some(1) || img.len() % 512 != 0 {
-                return Err("the gap's core.img doesn't start at sector 1 in whole sectors".into());
-            }
-            let end = first * 512;
-            if 512 + img.len() as u64 > end {
-                return Err(format!(
-                    "the gap's core.img ({} bytes from sector 1) would reach the first partition at sector {first}",
-                    img.len()
-                ));
-            }
-            let mut b = img;
-            b.resize((end - 512) as usize, 0);
-            out.push((
-                512,
-                b,
-                "the gap's core.img (sectors 1 to the first partition)",
-            ));
-        }
+    Ok(Some((0, code, what)))
+}
+
+/// BIOS Boot's core.img, at the partition's start.  An empty one (the UC24 pc
+/// gadget's: it is UEFI only, and its MBR code says "Please boot in EFI
+/// mode") writes nothing there.
+fn bios_boot_write(a: &Value) -> Result<Option<Write>, String> {
+    // autorewritten
+    let what = "BIOS Boot's core.img";
+    let text = a.str_at(&["bios_boot", "image_b64"]);
+    let img = dumped(text, a.str_at(&["bios_boot", "sha256"]), what)?;
+    let Some(img) = img.filter(|i| !i.is_empty()) else {
+        return Ok(None);
+    };
+    let start = a
+        .u64_at(&["bios_boot", "start_bytes"])
+        .ok_or("BIOS Boot has no start")?;
+    let size = a.u64_at(&["bios_boot", "size_bytes"]).unwrap_or(0);
+    if img.len() as u64 > size || start < 512 {
+        return Err(format!("{what} doesn't fit where it was"));
     }
-    Ok(out)
+    Ok(Some((start, img, what)))
+}
+
+/// The gap of Tiny Hat (sectors 1 up to its last non-zero one, GRUB's
+/// core.img) and of `EasyOS` (Limine's stage 2), written at sector 1, and the
+/// sectors after it up to the first partition with zeros, as the source had
+/// them: refused unless that partition started at sector 2048 and the gap
+/// ends before it.
+fn gap_write(a: &Value) -> Result<Option<Write>, String> {
+    // autorewritten
+    let what = "the gap's core.img";
+    let text = a.str_at(&["gap", "image_b64"]);
+    let Some(mut img) = dumped(text, a.str_at(&["gap", "sha256"]), what)? else {
+        return Ok(None);
+    };
+    let (first, p1) = (first_partition(a), crate::tinyhat::P1_START);
+    if first != p1 {
+        return Err(format!(
+            "the first partition started at sector {first}, not at {p1}: the gap after the MBR \
+             isn't the one Tiny Hat's image has, and isn't written"
+        ));
+    }
+    let n = img.len();
+    if a.u64_at(&["gap", "first_sector"]) != Some(1) || n % 512 != 0 {
+        return Err(format!("{what} doesn't start at sector 1 in whole sectors"));
+    }
+    if n as u64 > GAP_BYTES {
+        return Err(format!(
+            "{what} ({n} bytes from sector 1) would reach the first partition at sector {p1}"
+        ));
+    }
+    img.resize(GAP_BYTES as usize, 0);
+    let what = "the gap's core.img (sectors 1 to the first partition)";
+    Ok(Some((512, img, what)))
 }
 
 #[cfg(test)]
@@ -595,6 +618,7 @@ mod tests {
     use crate::testutil::Tree;
 
     fn run(script: &str) -> (bool, String, String) {
+        // autoreviewed: original kept
         let o = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -611,6 +635,7 @@ mod tests {
     /// a backtick and a newline is still one word; a plain one stays bare.
     #[test]
     fn boot_areas_script_quotes_its_words() {
+        // autoreviewed: original kept
         assert_eq!(
             boot_areas_script(
                 "/usr/local/bin/bko-holt",
@@ -638,6 +663,7 @@ mod tests {
 
     /// A restored tree as uc24-fde's: one kernel, two recovery systems.
     fn tree() -> Tree {
+        // autoreviewed: original kept
         let t = Tree::new("snapcore-check");
         let m = "/run/mnt/data/system-data/var/lib/snapd";
         t.file(
@@ -673,6 +699,7 @@ mod tests {
 
     #[test]
     fn check_passes_and_fails() {
+        // autoreviewed: original kept
         let root = |t: &Tree| t.root().to_string_lossy().into_owned();
         let t = tree();
         let (ok, out, err) = run(&check_script(
@@ -742,6 +769,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn atimes_cover_run_mnt() {
+        // autoreviewed: original kept
         let t = Tree::new("snapcore-atimes");
         t.file("/run/mnt/data/system-data/var/lib/snapd/modeenv", "m")
             .file("/run/other/x", "x")
@@ -777,6 +805,7 @@ mod tests {
 
     #[test]
     fn recover_system_choice() {
+        // autoreviewed: original kept
         let v = sc(
             r#"{"modeenv": {"good_recovery_systems": ["20240603", "bko-20261114"]}, "seed": {"systems": [
             {"label": "20240603", "model": true, "kernel": "/snaps/pc-kernel_1803.snap"},
@@ -803,6 +832,7 @@ mod tests {
 
     #[test]
     fn boot_areas() {
+        // autoreviewed: original kept
         let code = vec![0xebu8; 440];
         let core = vec![0x52u8; 1024];
         let v = sc(&format!(

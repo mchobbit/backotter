@@ -2635,12 +2635,15 @@ class BuildHoltStdin(unittest.TestCase):
         os.makedirs(os.path.dirname(cargo))
         wr(cargo, f'#!/bin/sh\ncat >"{seen}"\necho "no build here" >&2\nexit 1\n')
         os.chmod(cargo, 0o755)
+        readelf = os.path.join(d, "bin", "readelf")   # (build-holt.sh wants one; a Mac has none)
+        wr(readelf, "#!/bin/sh\n")
+        os.chmod(readelf, 0o755)
         tmp = os.path.join(d, "tmp")
         os.makedirs(tmp)
         for crate in ("holt", "rescue"):
             with self.subTest(crate=crate):
                 e = {k: v for k, v in os.environ.items() if k not in ("T2_HOST_ROOT", "HOLT_CRATE", "HOLT_INFO")}
-                e.update(CARGO=cargo, TMPDIR=tmp, HOLT_CRATE=crate,
+                e.update(CARGO=cargo, TMPDIR=tmp, HOLT_CRATE=crate, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"],
                          HOLT_SRC=os.path.join(WT, "holt") if crate == "holt" else WT,
                          HOLT_OUT=os.path.join(d, crate, "out"), HOLT_LOGS=os.path.join(d, crate, "logs"))
                 script = f'"{self.BUILD_HOLT}" linux; echo "build rc=$?"\necho "the line after"\n'

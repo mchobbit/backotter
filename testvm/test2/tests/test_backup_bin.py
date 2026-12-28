@@ -104,8 +104,8 @@ class BuildHolt(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no " + src + "/stick/config-partition/settings.json", r.stderr)
 
-    def fake_build(self, plat, crate, commit, src=None):
-        """PLAT's build by a cargo that writes a program answering --version, readelf saying it is static."""
+    def fake_build(self, plat, crate, commit, src=None, readelf="nothing dynamic"):
+        """PLAT's build by a cargo that writes a program answering --version, readelf saying READELF of it."""
         rel = {"backup": "backup-target", "holt": "holt-target"}[crate]
         t = {"linux": "x86_64", "linux-arm64": "aarch64"}[plat] + "-unknown-linux-gnu"
         name = {"backup": "bko-backup", "holt": "bko-holt"}[crate]
@@ -113,7 +113,7 @@ class BuildHolt(unittest.TestCase):
         wr(os.path.join(b, "cargo"), f"#!/bin/sh\nmkdir -p '{self.d}/{rel}/{t}/release'\n"
            f"printf '#!/bin/sh\\necho {name} 1.2.3\\n' >'{self.d}/{rel}/{t}/release/{name}'\n"
            f"chmod 755 '{self.d}/{rel}/{t}/release/{name}'\n", 0o755)
-        wr(os.path.join(b, "readelf"), "#!/bin/sh\necho nothing dynamic\n", 0o755)
+        wr(os.path.join(b, "readelf"), f"#!/bin/sh\necho '{readelf}'\n", 0o755)
         wr(os.path.join(b, "uname"), "#!/bin/sh\n[ \"$1\" = -n ] && exec /usr/bin/uname -n\n"
            f"echo {'aarch64' if plat == 'linux-arm64' else 'x86_64'}\n", 0o755)
         for f in ("backup/Cargo.toml", "holt/Cargo.toml", "holt/Cargo.lock", "holt/LICENSE", "holt/src/x.rs",
@@ -135,6 +135,34 @@ class BuildHolt(unittest.TestCase):
                 out = os.path.join(self.d, "out")
                 self.assertEqual(rd(os.path.join(out, name + ".build")),
                                  build_note(rd(os.path.join(out, name), "rb"), version="1.2.3"))
+
+    @unittest.skipUnless(LINUX, "needs GNU realpath")
+    def test_a_bko_holt_that_is_not_static_does_not_land(self):
+        for plat in ("linux", "linux-arm64"):
+            for says, why in (("INTERP 0x01", "asks for a program interpreter"), ("0x01 (NEEDED) [libc.so.6]", "needs shared libraries")):
+                with self.subTest(plat=plat, says=says):
+                    r = self.fake_build(plat, "holt", B40, readelf=says)
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn(why + ": not static", r.stderr)
+                    self.assertEqual(os.listdir(os.path.join(self.d, "out")), [])
+
+    @unittest.skipUnless(LINUX, "needs GNU realpath")
+    def test_no_readelf_no_build(self):
+        """Said before cargo starts, for bko-holt and bko-rescue as for bko-backup."""
+        b = os.path.join(self.d, "few")          # every tool of this PATH but readelf
+        os.makedirs(b)
+        for p in reversed(os.environ["PATH"].split(os.pathsep)):
+            for n in os.listdir(p) if os.path.isdir(p) else ():
+                if n != "readelf":
+                    if os.path.lexists(os.path.join(b, n)):
+                        os.unlink(os.path.join(b, n))
+                    os.symlink(os.path.join(p, n), os.path.join(b, n))
+        for crate in ("holt", "rescue", "backup"):
+            with self.subTest(crate=crate):
+                r = self.run_bh("linux", HOLT_CRATE=crate, HOLT_SRC=os.path.join(WT, "holt") if crate == "holt" else WT,
+                                CARGO="/bin/false", PATH=b)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("build-holt: linux: no readelf (binutils), for bko-" + crate + "'s static check", r.stderr)
 
     @unittest.skipUnless(LINUX, "needs GNU realpath")
     def test_a_tree_of_no_commit_says_none(self):

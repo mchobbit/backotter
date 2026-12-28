@@ -724,6 +724,7 @@ if [[ -n $FREEBSD ]]; then
     target_mounts=$(bsd_mounts | awk '$2 == "/mnt/bko-target" || index($2, "/mnt/bko-target/") == 1 { print $2, $4 }')
     while read -r m _; do
         [[ -n $m ]] || continue
+        m=$(bsd_path "$m")
         mount -u -o noatime "$m" || say "couldn't make $m noatime: the boot stage will take longer"
     done <<<"$target_mounts"
 else
@@ -747,6 +748,7 @@ if [[ -n $FREEBSD ]]; then
     while read -r m opts; do
         [[ -n $m ]] || continue
         case ,$opts, in *,noatime,*) continue ;; esac
+        m=$(bsd_path "$m")
         mount -u -o atime "$m" || say "couldn't put $m back to atime"
     done <<<"$target_mounts"
 else

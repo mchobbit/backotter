@@ -237,8 +237,23 @@ removable_loader() {
 }
 
 # mount -p: "SOURCE<tab>TARGET<tab>FSTYPE<tab>OPTIONS<tab>0<tab>0".
-bsd_mounts() { mount -p 2>/dev/null; }
-bsd_mounted() { bsd_mounts | awk -v m="$1" '$2 == m { f = 1 } END { exit !f }'; }
+# MidnightBSD 4.1's writes a space in SOURCE or TARGET as it is, so its line has
+# more than six words, and "/srv/My Files" read as /srv/My of type "Files": left
+# out of the tree, unsaid.  Here such a space is \040, as in fstab; bsd_path
+# puts it back.
+bsd_mounts() {
+    mount -p 2>/dev/null | awk '
+        NF <= 6 { print; next }
+        match($0, /[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[0-9]+[ \t]+[0-9]+[ \t]*$/) {
+            rest = substr($0, RSTART); names = substr($0, 1, RSTART - 1)
+            i = index(names, "\t/"); if (!i) i = index(names, " /")
+            src = substr(names, 1, i - 1); at = substr(names, i + 1)
+            sub(/[ \t]+$/, "", src); gsub(/ /, "\\040", src); gsub(/ /, "\\040", at)
+            print src "\t" at rest
+        }'
+}
+bsd_path() { printf '%s\n' "${1//\\040/ }"; }
+bsd_mounted() { bsd_mounts | awk -v m="${1// /\\\\040}" '$2 == m { f = 1 } END { exit !f }'; }
 root_source() { bsd_mounts | awk '$2 == "/" { s = $1 } END { print s }'; }
 
 # hold_snapshotters: nothing snapshots on a FreeBSD base system.
@@ -327,6 +342,7 @@ internal_mounts() {
     bsd_mounts | while read -r src target fs _; do
         [[ $fs =~ ^($REAL_FS)$ ]] || continue
         on_disk "$src" "$disk" || continue
+        src=$(bsd_path "$src") target=$(bsd_path "$target")
         printf '%s\t%s\t%s\t%s\n' "$target" "$target" "$fs" "$([[ $fs == zfs ]] && printf '%s' "$src")"
     done | LC_ALL=C sort | awk -F'\t' '$4 != "" && seen[$4]++ { next } { print $1 "\t" $2 "\t" $3 }'
 }
@@ -413,6 +429,11 @@ check_coverage() {
         esac
     done < <(bsd_all_parts "$1")
     for pool in $(bsd_pools "$1"); do
+        # bko-holt makes a volume empty again, and the tree hasn't got what is on it.
+        while read -r name fs _; do
+            [[ $name != "/dev/zvol/$pool/"* ]] ||
+                die "$(bsd_path "$fs") is on the ZFS volume $(bsd_path "${name#/dev/zvol/}"), which would come back empty: unmount it if you can do without what it holds"
+        done < <(bsd_mounts)
         while IFS=$'\t' read -r ds mnt can mp ref; do
             [[ $mnt == yes ]] && continue
             (( ref < 1048576 )) && continue
@@ -580,7 +601,7 @@ make_tree() {
 drop_tree() {
     local m
     bsd_mounts | awk -v t="$TREE" -v r="$RO_MOUNTS" '$2 == t || index($2, t "/") == 1 || index($2, r "/") == 1 { print $2 }' |
-        LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+        LC_ALL=C sort -r | while read -r m; do umount "$(bsd_path "$m")"; done
     sync
 }
 

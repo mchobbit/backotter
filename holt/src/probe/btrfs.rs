@@ -9,7 +9,8 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, le16, le32, le64, sub, uuid};
+use crate::boot::parse_grubenv;
+use crate::bytes::{ByteSource, label, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
 
 const SB: u64 = 0x10000;
@@ -64,73 +65,85 @@ fn names(mask: u64, table: &[(u64, &str)], prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// The incompat bit of a btrfs whose UUID was changed without rewriting its
+/// metadata (`btrfstune -m`): that still bears the UUID in `metadata_uuid`.
+const METADATA_UUID: u64 = 0x400;
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
-    let b = src.read_exact_at(SB, 4096)?;
-    if sub(&b, 0x40, 8) != b"_BHRfS_M" {
+    // autorewritten
+    let sb = src.read_exact_at(SB, 4096)?;
+    if sub(&sb, 0x40, 8) != b"_BHRfS_M" {
         return None;
     }
-    let sectorsize = le32(&b, 0x90);
-    let nodesize = le32(&b, 0x94);
-    if !sectorsize.is_power_of_two() || !nodesize.is_power_of_two() || sectorsize < 512 {
+    let sector_size = le32(&sb, 0x90);
+    let node_size = le32(&sb, 0x94);
+    if sector_size < 512 || !sector_size.is_power_of_two() || !node_size.is_power_of_two() {
         return None;
     }
-    let incompat = le64(&b, 0xbc);
-    let compat_ro = le64(&b, 0xb4);
-    let csum = match le16(&b, 0xc4) {
-        0 => "crc32c",
-        1 => "xxhash64",
-        2 => "sha256",
-        3 => "blake2b",
-        _ => "unknown",
-    };
-    let mut d = Obj::new()
-        .set("total_bytes", le64(&b, 0x70))
-        .set("bytes_used", le64(&b, 0x78))
-        .set("num_devices", le64(&b, 0x88))
-        .set("sector_size", sectorsize)
-        .set("node_size", nodesize)
-        .set("stripe_size", le32(&b, 0x9c))
-        .set("checksum", csum)
-        .set("generation", le64(&b, 0x48))
+    let flags = le64(&sb, 0x38);
+    let compat_ro = le64(&sb, 0xb4);
+    let incompat = le64(&sb, 0xbc);
+    // The device these bytes are on; a btrfs can have several.
+    let device = Obj::new()
+        .set("devid", le64(&sb, 0xc9))
+        .set("uuid", uuid(sub(&sb, 0x10b, 16)))
+        .set("total_bytes", le64(&sb, 0xd1))
+        .set("bytes_used", le64(&sb, 0xd9));
+    let mut details = Obj::new()
+        .set("total_bytes", le64(&sb, 0x70))
+        .set("bytes_used", le64(&sb, 0x78))
+        .set("num_devices", le64(&sb, 0x88))
+        .set("sector_size", sector_size)
+        .set("node_size", node_size)
+        .set("stripe_size", le32(&sb, 0x9c))
+        .set("checksum", checksum_name(le16(&sb, 0xc4)))
+        .set("generation", le64(&sb, 0x48))
         .set("features", names(incompat, INCOMPAT, "incompat"))
         .set(
             "compat_ro_features",
             names(compat_ro, COMPAT_RO, "compat_ro"),
         )
-        .set(
-            "device",
-            Obj::new()
-                .set("devid", le64(&b, 0xc9))
-                .set("uuid", uuid(sub(&b, 0x10b, 16)))
-                .set("total_bytes", le64(&b, 0xd1))
-                .set("bytes_used", le64(&b, 0xd9)),
-        );
-    if incompat & 0x400 != 0 {
-        d.put("metadata_uuid", uuid(sub(&b, 0x23b, 16)));
+        .set("device", device);
+    if incompat & METADATA_UUID != 0 {
+        details.put("metadata_uuid", uuid(sub(&sb, 0x23b, 16)));
     }
-    if le64(&b, 0x38) & SEEDING != 0 {
-        d.put("seeding", true);
+    // Only ever true: the report asks whether the key is there.
+    if flags & SEEDING != 0 {
+        details.put("seeding", true);
     }
-    // Its variables (none, often: GRUB writes next_entry there and clears it).
-    if let Some(e) = src
-        .read_exact_at(GRUB_ENV_BLOCK, GRUB_ENV_SIZE)
-        .filter(|e| e.starts_with(GRUB_ENV_SIGNATURE))
-    {
-        let mut vars = Obj::new();
-        for (k, v) in crate::boot::parse_grubenv(&String::from_utf8_lossy(&e)) {
-            vars.put(&k, v);
-        }
-        d.put("grub_env_block", vars);
-    }
+    details.put_some("grub_env_block", grub_env(src));
     Some(Content {
         kind: "btrfs".into(),
         usage: "filesystem",
-        uuid: Some(uuid(sub(&b, 0x20, 16))),
-        label: crate::bytes::label(sub(&b, 0x12b, 256)),
+        uuid: Some(uuid(sub(&sb, 0x20, 16))),
+        label: label(sub(&sb, 0x12b, 256)),
         version: None,
-        details: d,
+        details,
         extra: None,
     })
+}
+
+fn checksum_name(csum_type: u16) -> &'static str {
+    match csum_type {
+        0 => "crc32c",
+        1 => "xxhash64",
+        2 => "sha256",
+        3 => "blake2b",
+        _ => "unknown",
+    }
+}
+
+/// The variables in GRUB's environment block, if there is one (none, often:
+/// GRUB writes `next_entry` there and clears it).
+fn grub_env(src: &dyn ByteSource) -> Option<Obj> {
+    let block = src
+        .read_exact_at(GRUB_ENV_BLOCK, GRUB_ENV_SIZE)
+        .filter(|b| b.starts_with(GRUB_ENV_SIGNATURE))?;
+    let mut vars = Obj::new();
+    for (name, value) in parse_grubenv(&String::from_utf8_lossy(&block)) {
+        vars.put(&name, value);
+    }
+    Some(vars)
 }
 
 #[cfg(test)]

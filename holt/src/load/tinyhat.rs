@@ -44,15 +44,6 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
-fn strs(v: Option<&Value>) -> Vec<String> {
-    v.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
-}
-
 /// boot.tinyhat's partition of ROLE (esp, boot, data).
 pub fn part<'a>(th: &'a Value, role: &str) -> Option<&'a Value> {
     th.get("partitions")
@@ -229,29 +220,43 @@ impl Builder<'_> {
     /// What load doesn't restore on Tiny Hat (plan problems), and what the
     /// plan should say (notes).
     fn tinyhat_problems(&mut self, th: &Value) {
-        for r in strs(th.get("refusals")) {
+        // autorewritten
+        for refusal in th.arr_at(&["refusals"]).iter().filter_map(Value::as_str) {
             self.problems
-                .push(format!("the dump refused this system: {r}"));
+                .push(format!("the dump refused this system: {refusal}"));
         }
         if self.opts.new_uuids {
             self.problems.push("Tiny Hat with --new-uuids isn't restored: its initramfs looks for the disk id 0x7417a700, and GRUB and the initramfs find TINYHAT and THDATA by label (TINYHAT's UUID is the same on every Tiny Hat disk)".into());
         }
-        // The 32-bit image only from an offline dump (`dump --disk` from the
-        // 64-bit rescue image): a dump that doesn't say it was offline is
-        // taken for a live one.
-        let offline = th.get("live").and_then(Value::as_bool) == Some(false);
+        self.tinyhat_arch_problems(th);
+        self.tinyhat_geometry_problems(th);
         let i686 = arch_of(th) == Some("i686");
-        match arch_of(th) {
-            Some("x86_64") => {}
-            Some("i686") if offline => {}
-            Some("i686") => self.problems.push("Tiny Hat i686 (the 32-bit image): this dump says it was made live, on the running system: load restores the 32-bit image only from an offline dump (`bko-holt dump --disk` from BackOtter's 64-bit rescue image), as bko-holt, a 64-bit program, can't run on its 32-bit kernel".into()),
-            a => self.problems.push(format!(
+        self.tinyhat_area_problems(th, i686);
+        self.tinyhat_notes(th, i686);
+    }
+
+    /// The 64-bit image is restored from any dump, the 32-bit one only from
+    /// an offline dump (`dump --disk` from the 64-bit rescue image): a dump
+    /// that doesn't say it was offline is taken for a live one.
+    fn tinyhat_arch_problems(&mut self, th: &Value) {
+        // autorewritten
+        let offline = th.get_bool("live") == Some(false);
+        let problem = match arch_of(th) {
+            Some("x86_64") => return,
+            Some("i686") if offline => return,
+            Some("i686") => "Tiny Hat i686 (the 32-bit image): this dump says it was made live, on the running system: load restores the 32-bit image only from an offline dump (`bko-holt dump --disk` from BackOtter's 64-bit rescue image), as bko-holt, a 64-bit program, can't run on its 32-bit kernel".into(),
+            other => format!(
                 "Tiny Hat: arch.cfg says tinyhat_arch={}: load restores the x86_64 image, and the 32-bit (i686) one dumped offline, only",
-                a.unwrap_or("(nothing)")
-            )),
-        }
-        // The image's geometry: p1 and p2 as they were, only THDATA may
-        // change size (--fit-largest), and p1 where the gap ends.
+                other.unwrap_or("(nothing)")
+            ),
+        };
+        self.problems.push(problem);
+    }
+
+    /// The image's geometry: p1 and p2 as they were, only THDATA may change
+    /// size (--fit-largest), and p1 where the gap ends.
+    fn tinyhat_geometry_problems(&mut self, th: &Value) {
+        // autorewritten
         for (role, what, _) in ROLES {
             let Some(p) = part(th, role) else {
                 self.problems
@@ -261,29 +266,96 @@ impl Builder<'_> {
             if role == "data" {
                 continue;
             }
-            let dev = s(p, "device").unwrap_or_default();
-            let dv = self.layout.device(&dev);
-            let now = dv.and_then(|v| v.get("size_bytes")).and_then(Value::as_u64);
-            if let Some(was) = p.get("size_bytes").and_then(Value::as_u64) {
-                if now != Some(was) {
-                    self.problems.push(format!(
-                        "Tiny Hat: {what} ({dev}) would be {} bytes instead of the image's {was}: only THDATA (p3) may change size (--fit-largest or --fit)",
-                        now.map_or_else(|| "of no size the layout says".into(), |n| n.to_string())
-                    ));
-                }
+            let dev = p.get_str("device").unwrap_or_default();
+            let planned = self.layout.device(dev);
+            let size = planned.and_then(|d| d.get_u64("size_bytes"));
+            let start = planned.and_then(|d| d.get_u64("start_bytes"));
+            if let Some(was) = p.get_u64("size_bytes").filter(|&was| size != Some(was)) {
+                self.problems.push(format!(
+                    "Tiny Hat: {what} ({dev}) would be {} bytes instead of the image's {was}: only THDATA (p3) may change size (--fit-largest or --fit)",
+                    size.map_or_else(|| "of no size the layout says".into(), |n| n.to_string())
+                ));
             }
-            let start = dv
-                .and_then(|v| v.get("start_bytes"))
-                .and_then(Value::as_u64);
-            if let (Some(was), Some(now)) = (p.get("start_bytes").and_then(Value::as_u64), start) {
+            if let (Some(was), Some(now)) = (p.get_u64("start_bytes"), start) {
                 if was != now {
                     self.problems.push(format!("Tiny Hat: {what} ({dev}) would start at byte {now} instead of the image's {was}"));
                 }
             }
         }
-        self.tinyhat_area_problems(th, i686);
-        let disk = s(th, "disk").unwrap_or_default();
-        if self.names.mapping.bigger.contains(&disk) && self.opts.fit_by(&disk).is_none() {
+    }
+
+    /// The boot areas' problems: what `bko-holt boot-areas` would refuse,
+    /// said at plan time.  I686: the 32-bit image, which boots by them only.
+    fn tinyhat_area_problems(&mut self, th: &Value, i686: bool) {
+        // autorewritten
+        let Some(areas) = th.get("boot_areas").filter(|a| !a.is_null()) else {
+            if th.get("boot_areas_error").is_some() {
+                // The dump couldn't read them: load/bootarea.rs says it.
+            } else if i686 {
+                self.problems.push("Tiny Hat i686 (the 32-bit image): the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it, and the image boots by BIOS only (its kernel has no EFI): the restored disk wouldn't boot".into());
+            } else {
+                self.notes.push("Tiny Hat: the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it, so the restored disk boots by UEFI only".into());
+            }
+            return;
+        };
+
+        let disk = areas.get_str("disk").unwrap_or_default();
+        let p1 = crate::tinyhat::P1_START;
+        let had = areas.get_u64("first_partition_lba");
+        // The first partition on the table the partition stage writes.
+        let first = self
+            .layout
+            .disks
+            .iter()
+            .find(|d| d.name == disk)
+            .and_then(|d| d.parts.iter().map(|p| p.start_lba).min());
+        if had != Some(p1) || first != Some(p1) {
+            let sector = |lba: Option<u64>| lba.map_or_else(|| "?".into(), |n| n.to_string());
+            self.problems.push(format!(
+                "Tiny Hat: the first partition of {disk} started at sector {} and would start at {}, not at {p1} as in Tiny Hat's image: the gap after the MBR, where GRUB's core.img is, isn't written over a partition",
+                sector(had),
+                sector(first)
+            ));
+            return;
+        }
+
+        let code = (
+            "the MBR's boot code",
+            areas.get_str("mbr_code_b64"),
+            areas.get_str("mbr_code_sha256"),
+            None,
+        );
+        let gap = (
+            "the gap's core.img",
+            areas.str_at(&["gap", "image_b64"]),
+            areas.str_at(&["gap", "sha256"]),
+            areas.get("gap"),
+        );
+        for (what, b64, sha, gap) in [code, gap] {
+            let Some(b64) = b64 else {
+                continue; // the dump doesn't have it
+            };
+            let fault = match crate::bytes::unbase64(b64) {
+                None => Some(format!("{what} in the dump isn't base64")),
+                Some(bytes) if sha != Some(crate::bytes::sha256_hex(&bytes).as_str()) => {
+                    Some(format!(
+                        "{what} in the dump isn't what its SHA-256 says: the dump was changed or cut short, and the bytes aren't written"
+                    ))
+                }
+                Some(bytes) => super::snapcore::area_fault(what, &bytes, gap),
+            };
+            if let Some(fault) = fault {
+                self.problems.push(format!("Tiny Hat: {fault}"));
+            }
+        }
+    }
+
+    /// What the user should know of the restored disk.
+    fn tinyhat_notes(&mut self, th: &Value, i686: bool) {
+        // autorewritten
+        let disk = th.get_str("disk").unwrap_or_default();
+        let bigger = self.names.mapping.bigger.iter().any(|d| d == disk);
+        if bigger && self.opts.fit_by(disk).is_none() {
             self.notes.push(format!("Tiny Hat: the target is bigger than {disk}; Tiny Hat itself grows THDATA (p3) over the free space at its first boot when 64 MiB or more follows it (tinyhat-persist's grow: sfdisk, then xfs_growfs at the next mount)"));
         }
         if self.opts.no_nvram || self.opts.removable {
@@ -294,74 +366,10 @@ impl Builder<'_> {
             });
         }
         self.notes.push("Tiny Hat: boot the restored disk with the source's disk detached: every Tiny Hat disk has the same disk id, TINYHAT label and UUID, and THDATA label, and GRUB and the initramfs take the first they find".into());
-        if i686 {
-            if th.get("boot_areas").is_some_and(|a| !a.is_null()) {
-                self.notes.push("Tiny Hat i686 (the 32-bit image): boots by BIOS only (its kernel has no EFI): what boots it is the MBR's boot code and GRUB's core.img in the gap, which the boot stage writes back; boot the target machine by BIOS (legacy or CSM)".into());
-            }
-        } else {
+        if !i686 {
             self.notes.push("Tiny Hat: under Secure Boot a new machine needs the image's certificate (TINY_HAT_SECURE_BOOT.cer on the ESP) enrolled in MokManager first: the enrolment is in the machine's NVRAM, not on the disk".into());
-        }
-    }
-
-    /// The boot areas' problems: what `bko-holt boot-areas` would refuse,
-    /// said at plan time.  I686: the 32-bit image, which boots by them only.
-    fn tinyhat_area_problems(&mut self, th: &Value, i686: bool) {
-        let Some(a) = th.get("boot_areas").filter(|a| !a.is_null()) else {
-            // The dump couldn't read them: load/bootarea.rs says it.
-            if th.get("boot_areas_error").is_some() {
-                return;
-            }
-            if i686 {
-                self.problems.push("Tiny Hat i686 (the 32-bit image): the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it, and the image boots by BIOS only (its kernel has no EFI): the restored disk wouldn't boot".into());
-            } else {
-                self.notes.push("Tiny Hat: the dump has neither the MBR's boot code nor GRUB's core.img in the gap after it, so the restored disk boots by UEFI only".into());
-            }
-            return;
-        };
-        let disk = s(a, "disk").unwrap_or_default();
-        // The first partition on the table the partition stage writes.
-        let first = self
-            .layout
-            .disks
-            .iter()
-            .find(|d| d.name == disk)
-            .and_then(|d| d.parts.iter().map(|p| p.start_lba).min());
-        let had = a.get("first_partition_lba").and_then(Value::as_u64);
-        let p1 = crate::tinyhat::P1_START;
-        if had != Some(p1) || first != Some(p1) {
-            self.problems.push(format!(
-                "Tiny Hat: the first partition of {disk} started at sector {} and would start at {}, not at {p1} as in Tiny Hat's image: the gap after the MBR, where GRUB's core.img is, isn't written over a partition",
-                had.map_or_else(|| "?".into(), |x| x.to_string()),
-                first.map_or_else(|| "?".into(), |x| x.to_string())
-            ));
-            return;
-        }
-        let mut checks = vec![("mbr_code_b64", "mbr_code_sha256", "the MBR's boot code")];
-        if a.get("gap").is_some_and(|g| !g.is_null()) {
-            checks.push(("gap", "gap", "the gap's core.img"));
-        }
-        for (b64, sha, what) in checks {
-            let (b, h) = if b64 == "gap" {
-                (a.at(&["gap", "image_b64"]), a.at(&["gap", "sha256"]))
-            } else {
-                (a.get(b64), a.get(sha))
-            };
-            let Some(text) = b.and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(bytes) = crate::bytes::unbase64(text) else {
-                self.problems
-                    .push(format!("Tiny Hat: {what} in the dump isn't base64"));
-                continue;
-            };
-            if h.and_then(Value::as_str) != Some(crate::bytes::sha256_hex(&bytes).as_str()) {
-                self.problems.push(format!("Tiny Hat: {what} in the dump isn't what its SHA-256 says: the dump was changed or cut short, and the bytes aren't written"));
-                continue;
-            }
-            let gap = a.get("gap").filter(|_| b64 == "gap");
-            if let Some(why) = super::snapcore::area_fault(what, &bytes, gap) {
-                self.problems.push(format!("Tiny Hat: {why}"));
-            }
+        } else if th.get("boot_areas").is_some_and(|a| !a.is_null()) {
+            self.notes.push("Tiny Hat i686 (the 32-bit image): boots by BIOS only (its kernel has no EFI): what boots it is the MBR's boot code and GRUB's core.img in the gap, which the boot stage writes back; boot the target machine by BIOS (legacy or CSM)".into());
         }
     }
 

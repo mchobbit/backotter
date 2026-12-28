@@ -4,8 +4,10 @@
 # rustic_core's commit), or local rustic and rustic_core trees (SRC).
 #
 # Why cross-compile: DragonFly's own Rust (dports, 6.4 and the development
-# repository alike) is 1.85.1, and rustic needs 1.91, so the native build the
-# other BSDs get isn't possible.  x86_64-unknown-dragonfly is a tier-3 Rust
+# repository alike) was 1.85.1 when this was written, too old for rustic, so the
+# native build the other BSDs get wasn't possible.  It is 1.98.1 now (the
+# dragonfly6 guest's repository, 2026-12-28), new enough, but no native build
+# has been tried.  x86_64-unknown-dragonfly is a tier-3 Rust
 # target, with no std from rustup, so this builds with a pinned nightly and
 # -Zbuild-std; the C code in the dependencies (ring, zstd-sys, aws-lc-sys,
 # mimalloc, ...) and the link go through clang and lld, against a sysroot

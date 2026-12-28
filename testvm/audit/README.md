@@ -48,8 +48,9 @@ and rustic, each tool's output kept only where the line is ours.
   clippy as the separate `rust-clippy` package, which `install_tools` in
   `stick/openbsd/build-rustic.sh` doesn't add); Haiku's `rust_bin` (whether
   it carries `cargo-clippy` is not checked); DragonFly has no native build at
-  all (dports' Rust is 1.85.1, too old for rustic; `stick/dragonfly/
-  build-rustic.sh` cross-builds with the same nightly).  A native mode would
+  all (dports' Rust was 1.85.1, too old for rustic, and is 1.98.1 now, but no
+  native build has been tried; `stick/dragonfly/build-rustic.sh`
+  cross-builds with the same nightly).  A native mode would
   need clippy added to those guests' build images (`--setup`) and a lint
   step in `stick/build-rustic-native.sh` and `stick/haiku/build-rustic.sh`,
   which only build and smoke-test; the nightly check build above reads the

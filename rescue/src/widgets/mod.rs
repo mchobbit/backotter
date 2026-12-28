@@ -629,136 +629,136 @@ impl Dialog {
 
     /// The whole 80x24 screen.
     pub fn canvas(&mut self) -> Canvas {
+        // autorewritten
         self.layout();
         let mut c = Canvas::standard();
-        let o = Clean::ours;
-        c.text(0, 0, &o(" BackOtter rescue"), BACKGROUND);
+        self.draw_title_line(&mut c);
+        let h = self.box_h();
+        let top = AREA_TOP + (AREA_H - h) / 2;
+        self.draw_box(&mut c, top, h);
+        let first_row = top + 1 + u16::from(!self.is_view());
+        let border = top + h - 1;
+        if self.buttons.is_empty() {
+            self.draw_parts(&mut c, first_row, border);
+        } else {
+            let (notice_row, buttons_row) = (border - 2, border - 1);
+            self.draw_parts(&mut c, first_row, notice_row);
+            if let Some(n) = self.notice.clone().or_else(|| self.hint()) {
+                c.text_in(notice_row, TEXT_COL, TEXT_W, &n, NOTE);
+            }
+            self.draw_buttons(&mut c, buttons_row);
+        }
+        let keys = match &self.chrome.keys {
+            Some(keys) if !self.on_text() => keys.clone(),
+            _ => self.key_line(),
+        };
+        let keys = Clean::ours(" ").join("", &keys);
+        let keys = keys.truncate(usize::from(COLS) - 1);
+        c.text(ROWS - 1, 0, &keys, BACKGROUND);
+        c
+    }
+
+    /// The program's name, the banner, and the screen's name at the
+    /// right, in the room they leave it.
+    fn draw_title_line(&self, c: &mut Canvas) {
+        // autorewritten
+        c.text(0, 0, &Clean::ours(" BackOtter rescue"), BACKGROUND);
         let mut room = 56;
         if !self.chrome.banner.is_empty() {
-            let b = self
-                .chrome
-                .banner
-                .truncate(usize::from(COLS) - BANNER_COL as usize - 12);
-            c.text(0, BANNER_COL, &b, BACKGROUND);
-            room = usize::from(COLS) - BANNER_COL as usize - b.width() - 2;
+            let after = usize::from(COLS - BANNER_COL);
+            // At least 10 cells of the name stay, two spaces before them.
+            let banner = self.chrome.banner.truncate(after - 12);
+            c.text(0, BANNER_COL, &banner, BACKGROUND);
+            room = after - banner.width() - 2;
         }
         let name = self.chrome.screen.truncate(room);
         c.text(0, COLS - name.width() as u16, &name, BACKGROUND);
-        let h = self.box_h().min(AREA_H);
-        let top = AREA_TOP + (AREA_H - h) / 2;
+    }
+
+    /// The empty box, its title in the middle of the top border.
+    fn draw_box(&self, c: &mut Canvas, top: u16, h: u16) {
+        // autorewritten
         c.frame(top, BOX_LEFT, h, BOX_W, DIALOG);
         c.shadow(top, BOX_LEFT, h, BOX_W);
         if !self.chrome.title.is_empty() {
-            let t = Clean::ours(" ")
-                .join("", &self.chrome.title.truncate(usize::from(BOX_W) - 6))
-                .join(" ", &Clean::default());
-            c.text(top, BOX_LEFT + (BOX_W - t.width() as u16) / 2, &t, DIALOG);
+            let title = self.chrome.title.truncate(usize::from(BOX_W) - 6);
+            let title = Clean::ours(" ")
+                .join("", &title)
+                .join("", &Clean::ours(" "));
+            let col = BOX_LEFT + (BOX_W - title.width() as u16) / 2;
+            c.text(top, col, &title, DIALOG);
         }
-        // The parts.
-        let last = top + h - 1;
-        let bottom = if self.buttons.is_empty() {
-            last
-        } else {
-            last - 2
-        };
-        let mut row = top + 1 + u16::from(!self.is_view());
-        for (i, p) in self.parts.iter().enumerate() {
-            let ph = self.heights[i];
+    }
+
+    /// The parts from `row` on, those that start above `bottom`: fixed
+    /// rows may be more than fit.
+    fn draw_parts(&self, c: &mut Canvas, mut row: u16, bottom: u16) {
+        // autorewritten
+        for (i, (part, &height)) in self.parts.iter().zip(&self.heights).enumerate() {
             if row >= bottom {
                 break;
             }
             let focused = self.focus == Focus::Part(i);
-            match p {
+            match part {
                 Part::Text(t) => {
-                    let w = text::wrap(t, usize::from(TEXT_W));
-                    let shown = usize::from(ph).min(w.len());
-                    for (k, l) in w.iter().take(shown).enumerate() {
-                        let r = row + k as u16;
-                        if r >= bottom {
-                            break;
-                        }
+                    let mut lines = text::wrap(t, usize::from(TEXT_W));
+                    if lines.len() > usize::from(height) {
                         // Text cut by the layout ends in CUT.
-                        if k + 1 == shown && shown < w.len() {
-                            let cut = l
-                                .truncate(usize::from(TEXT_W) - 2)
-                                .join(" ", &Clean::ours(&CUT.to_string()));
-                            c.text(r, TEXT_COL, &cut, DIALOG);
-                        } else {
-                            c.text(r, TEXT_COL, l, DIALOG);
+                        lines.truncate(usize::from(height));
+                        if let Some(l) = lines.last_mut() {
+                            let mark = Clean::ours(&CUT.to_string());
+                            *l = l.truncate(usize::from(TEXT_W) - 2).join(" ", &mark);
                         }
+                    }
+                    for (r, l) in (row..bottom).zip(&lines) {
+                        c.text(r, TEXT_COL, l, DIALOG);
                     }
                 }
                 Part::Gap(_) => {}
-                Part::List(l) => l.draw(&mut c, row, focused),
-                Part::Field(f) => f.draw(&mut c, row, focused),
-                Part::View(v) => v.draw(&mut c, row, focused),
-                Part::Gauge(g) => g.draw(&mut c, row),
-                Part::Words(w) => w.draw(&mut c, row, focused),
-                Part::Serials(x) => x.draw(&mut c, row, focused),
-                Part::Cycle(x) => x.draw(&mut c, row, focused),
+                Part::List(l) => l.draw(c, row, focused),
+                Part::Field(f) => f.draw(c, row, focused),
+                Part::View(v) => v.draw(c, row, focused),
+                Part::Gauge(g) => g.draw(c, row),
+                Part::Words(w) => w.draw(c, row, focused),
+                Part::Serials(s) => s.draw(c, row, focused),
+                Part::Cycle(x) => x.draw(c, row, focused),
             }
-            row += ph;
+            row += height;
         }
-        // The notice, on the row above the buttons.
-        if let Some(n) = self.notice.clone().or_else(|| self.hint()) {
-            if !self.buttons.is_empty() && last >= 3 {
-                c.text_in(last - 2, TEXT_COL, TEXT_W, &n, NOTE);
-            }
-        }
-        if !self.buttons.is_empty() {
-            self.draw_buttons(&mut c, last - 1);
-        }
-        let keys = self
-            .chrome
-            .keys
-            .clone()
-            .filter(|_| !self.on_text())
-            .unwrap_or_else(|| self.key_line());
-        c.text(
-            ROWS - 1,
-            0,
-            &o(" ").join("", &keys).truncate(usize::from(COLS) - 1),
-            BACKGROUND,
-        );
-        c
     }
 
     /// A notice that comes from a part's state: a password with a
     /// character that isn't ASCII.
     fn hint(&self) -> Option<Clean> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Field(f) if f.non_ascii() => Some(Clean::ours(
-                "A key typed isn't plain ASCII: the keyboard must match the password's.",
-            )),
-            _ => None,
+        let odd = |p: &Part| matches!(p, Part::Field(f) if f.non_ascii());
+        self.parts.iter().any(odd).then(|| {
+            Clean::ours("A key typed isn't plain ASCII: the keyboard must match the password's.")
         })
     }
 
+    /// The buttons, in the middle of `row`.
     fn draw_buttons(&self, c: &mut Canvas, row: u16) {
+        // autorewritten
         let alone = self.buttons.len() == 1;
         let texts: Vec<Clean> = self
             .buttons
             .iter()
             .map(|b| button_text(&b.label.truncate(40), alone))
             .collect();
-        let widths: u16 = texts.iter().map(|t| t.width() as u16).sum::<u16>();
-        let between = texts.len() as u16 - 1;
+        let widths: u16 = texts.iter().map(|t| t.width() as u16).sum();
+        let total = |gap: u16| widths + gap * (texts.len() as u16 - 1);
         // Many buttons: the gaps narrow until the row fits inside the box.
         let gap = (1..=BUTTON_GAP)
             .rev()
-            .find(|g| widths + g * between <= BOX_W - 4)
+            .find(|&gap| total(gap) <= TEXT_W)
             .unwrap_or(1);
-        let total = widths + gap * between;
-        let mut col = BOX_LEFT + BOX_W.saturating_sub(total) / 2;
+        let mut col = BOX_LEFT + BOX_W.saturating_sub(total(gap)) / 2;
         for (i, t) in texts.iter().enumerate() {
-            let a = if self.focus == Focus::Button(i) {
-                DIALOG.focus()
-            } else {
-                DIALOG
-            };
-            c.text(row, col, t, a);
             if self.focus == Focus::Button(i) {
+                c.text(row, col, t, DIALOG.focus());
                 c.cursor = Some((row, col + 1));
+            } else {
+                c.text(row, col, t, DIALOG);
             }
             col += t.width() as u16 + gap;
         }

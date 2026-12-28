@@ -50,7 +50,11 @@
 //!     is one that the backup has only raw volumes' images of, where a
 //!     filesystem beside them was mounted (the user's call of 2026-12-24;
 //!     `outside`), or a ZFS pool there was imported, with a dataset of it
-//!     mounted or not (the user, 2026-12-25);
+//!     mounted or not (the user, 2026-12-25).  Where nothing beside them was
+//!     mounted or imported, that disk is made, and what is on another LV there
+//!     (a filesystem mounted nowhere, a closed LUKS container, an md member) is
+//!     `only_copy` as on any system, until `--accept-empty` or
+//!     `--leave-out-disk` (`has_own_rule`; the user, 2026-12-28);
 //!   - on an own-tree system, an imported ZFS pool whose disk can't be left
 //!     out, as one on the system's own disk (a partition, an LV or a LUKS
 //!     container there): a plan problem on any target, `disk_not_in_backup`
@@ -156,7 +160,7 @@ pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
 
 /// The devices of the backup's sources but for the raw volumes: on an
 /// own-tree system, its tree's.
-fn tree_devices(layout: &Layout) -> Vec<String> {
+pub(crate) fn tree_devices(layout: &Layout) -> Vec<String> {
     let raw = raw_volumes(layout);
     let mut devs = source_devices(layout);
     devs.retain(|d| !raw.contains(d));
@@ -182,7 +186,9 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 ///   - those whose only sources are raw volumes (a virtual machine's disk on
 ///     LVM), where a filesystem beside them was mounted, or a ZFS pool
 ///     imported: it would come back empty.  With neither there, what a
-///     backup of that disk can have is in this one, and it is made.
+///     backup of that disk can have is in this one, and it is made; what
+///     nothing had mounted or open on an LV there is refused where a target
+///     holds it (`has_own_rule`).
 ///
 /// Disks that can only be left out together (`Layout::tied_disks`) are named
 /// together.  With one of the tree's own among them there is no way out:
@@ -1257,14 +1263,67 @@ fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
 /// filesystem on SRC (`marked_under`): on an LV, or in a LUKS container on an
 /// LV, or on a disk or partition whose header the dump kept.  Then `only_copy`
 /// goes by what is under it (`held_of`), and may ask again after a restore (the
-/// user, 2026-12-25 and 28).  An own tree has its own rule.
+/// user, 2026-12-25 and 28).
 fn unmarked(layout: &Layout, src: &str) -> bool {
     let kept = |x: &String| is_leaf(layout, x) && crate::luksheader::kept(&layout.v, x).is_some();
     let on_lv = |x: &str| lv_name(layout, x).is_some();
     let luks = in_luks(layout, src);
     let mut under = layout.slaves(src).into_iter();
-    covered::tree_of(&layout.v).is_none()
-        && (on_lv(src) || under.any(|x| kept(&x) || luks && on_lv(&x)))
+    (on_lv(src) || under.any(|x| kept(&x) || luks && on_lv(&x))) && !has_own_rule(layout, src)
+}
+
+/// Whether what is on SRC is refused, or not, by a rule of its system's own
+/// rather than by any system's: on `SteamOS` (load/steamos.rs); on the disk of
+/// an own tree (`beside_the_tree`); and on another disk of such a system that
+/// has to be left out (`outside`).
+fn has_own_rule(layout: &Layout, src: &str) -> bool {
+    if own_tree(&layout.v).is_none() {
+        return covered::tree_of(&layout.v).is_some();
+    }
+    // DECISION(idle-lv-beside-own-tree): where the backup is the system's own tree, a data disk of
+    // which it has a raw volume's image is restored in place over what nothing had mounted or open
+    // on another LV there: refuse, until --accept-empty or --leave-out-disk. Alternative: only a
+    // note. User, 2026-12-28.
+    let left_out = || {
+        let (out, on) = (outside(layout), under(layout, src));
+        on.iter().any(|x| layout.on_disks(x, &out, 0))
+    };
+    beside_the_tree(layout, src) || left_out()
+}
+
+/// What a refusal of what is on SRCS says of the other way, on a system whose
+/// backup is its own tree: to leave the disks out that they are on, with those
+/// that go with them.  Empty: load can't, or refuses those disks for more than
+/// that (`outside`), and says it there.
+fn or_leave_out(layout: &Layout, srcs: &[&str]) -> String {
+    if own_tree(&layout.v).is_none() {
+        return String::new();
+    }
+    let mut disks: Vec<String> = Vec::new();
+    for x in srcs.iter().flat_map(|x| under(layout, x)) {
+        for d in disk_of(layout, &x).map_or_else(Vec::new, |d| layout.tied_disks(&d.name)) {
+            if !disks.contains(&d) {
+                disks.push(d);
+            }
+        }
+    }
+    let out = outside(layout);
+    if disks.is_empty()
+        || disks.iter().any(|d| out.contains(d))
+        || !layout.leave_out_disks(&disks).problems.is_empty()
+    {
+        return String::new();
+    }
+    let that = match disks.len() {
+        1 => "that disk",
+        _ => "those disks",
+    };
+    let images = raw_images_on(layout, &disks);
+    let images = images.map_or_else(String::new, |(i, _)| format!(", so not the {i} either"));
+    format!(
+        "; or give --leave-out-disk {} to leave {that} out (no target, nothing erased or written there{images})",
+        disks.join(" --leave-out-disk ")
+    )
 }
 
 /// Whether `only_copy_problems` can refuse a filesystem on DEV.
@@ -1782,6 +1841,7 @@ pub(crate) fn only_copy_problems(
                 )
             }
         };
+        let text = text + &or_leave_out(layout, &[src]);
         let mut p = x.problem(text, &dev, t, &ty);
         match &held {
             Ok((_, is)) if !is.sure => p = p.with("undated", true),
@@ -1795,7 +1855,7 @@ pub(crate) fn only_copy_problems(
             out.push(p);
         }
     }
-    out.extend(as_one(lvs));
+    out.extend(as_one(layout, lvs));
     out
 }
 
@@ -1814,7 +1874,7 @@ struct LostLv<'a> {
 
 /// The problems of LVS: one for all that a target holds, or may hold, alike,
 /// with the first one's fields, and each one's own problem in `lvs`.
-fn as_one(lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
+fn as_one(layout: &Layout, lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
     let how = |l: &LostLv<'_>| l.held.clone().map(|(_, is)| is);
     let mut groups: Vec<Vec<LostLv<'_>>> = Vec::new();
     for l in lvs {
@@ -1827,15 +1887,17 @@ fn as_one(lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
         [only] => only.p.clone(),
         all => {
             let own = all.iter().map(|l| l.p.to_json()).collect();
-            let text = lvs_text(all);
+            let on: Vec<&str> = all.iter().map(|l| l.x.dev.as_str()).collect();
+            let text = lvs_text(all, own_tree(&layout.v).is_some()) + &or_leave_out(layout, &on);
             Problem { text, ..all[0].p.clone() }.with("lvs", Value::Arr(own))
         }
     };
     groups.into_iter().map(one).collect()
 }
 
-/// What the problem of LVS, several, says.
-fn lvs_text(lvs: &[LostLv<'_>]) -> String {
+/// What the problem of LVS, several, says.  OWN: no backup of the system ever
+/// has them, mounted or not.
+fn lvs_text(lvs: &[LostLv<'_>], own: bool) -> String {
     let each = |of: &dyn Fn(&LostLv<'_>) -> String| {
         let mut all: Vec<String> = Vec::new();
         for l in lvs.iter().map(of) {
@@ -1874,8 +1936,17 @@ fn lvs_text(lvs: &[LostLv<'_>]) -> String {
         (" (or ones that a restore has made there since: it doesn't show which)", "may be")
     };
     let at = each(&|l| l.held.as_ref().map_or(String::new(), |(at, _)| at.clone()));
+    let todo = if own {
+        format!(
+            "back them up another way (or copy off what they hold), then give {flags} to restore onto {on} without those files"
+        )
+    } else {
+        format!(
+            "mount those that are this system's own, then dump and back up again (or copy off what they hold) before restoring onto {on}, or give {flags} to restore without those files"
+        )
+    };
     format!(
-        "{what} are on {} right now{says}: {list}; this {be} the only copy of those files, and the restore would erase them; mount those that are this system's own, then dump and back up again (or copy off what they hold) before restoring onto {on}, or give {flags} to restore without those files",
+        "{what} are on {} right now{says}: {list}; this {be} the only copy of those files, and the restore would erase them; {todo}",
         at.join(" and ")
     )
 }
@@ -2829,8 +2900,10 @@ impl Builder<'_> {
                 "crypto_LUKS" => "open it (cryptsetup open)",
                 _ => "assemble its array (mdadm --assemble)",
             };
+            // (Opened, one beside an own tree is in no backup either.)
+            let way = own_tree(&self.layout.v).is_none();
             Unbacked {
-                way: Some(format!("{open} and mount it")),
+                way: way.then(|| format!("{open} and mount it")),
                 ..Unbacked::nowhere(self.layout, src, "it was closed when the dump was made")
             }
         })

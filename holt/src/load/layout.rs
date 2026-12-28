@@ -1779,8 +1779,8 @@ impl Layout {
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
-    /// disk that holds none of it (`holds_no_source`) or that a restore isn't
-    /// to make all the same (`outside`); any other's, a disk
+    /// disk that holds none of it (`holds_no_source`), a raw volume aside, or
+    /// that a restore isn't to make all the same (`outside`); any other's, a disk
     /// whose table load can't make and the system doesn't need
     /// (load/unmakeable.rs).  Not one that a ZFS pool's label keeps
     /// (`label_keeps`); a pool on any other goes with it (`drop_pools`).
@@ -1793,7 +1793,8 @@ impl Layout {
         // The other systems whose backup is their own tree (load/unbacked.rs):
         // a disk none of the tree is on, likewise.
         let own = super::unbacked::own_tree(&self.v);
-        let tree_devs = super::unbacked::source_devices(self);
+        // (Not a raw volume: its image stays in the backup, `images_stay`.)
+        let tree_devs = super::unbacked::tree_devices(self);
         let outside = own.map(|_| super::unbacked::outside(self));
         let outside = outside.unwrap_or_default();
         for n in names {

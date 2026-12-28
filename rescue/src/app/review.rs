@@ -1041,7 +1041,8 @@ impl App {
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
-                s::ONLY_COPY_LVS_TODO.to_string()
+                let apart = x.lvs.iter().all(|l| plan::Lack::of(l) == plan::Lack::UnmountedApart);
+                if apart { s::ONLY_COPY_LVS_APART_TODO } else { s::ONLY_COPY_LVS_TODO }.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
             } else if fs.is_some() && x.code == "only_copy" {

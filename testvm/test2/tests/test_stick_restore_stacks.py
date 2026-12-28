@@ -1802,6 +1802,22 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertIn("It was mounted nowhere when the backup was made, so the backup has none of its files", w)
         self.assertIn("--accept-empty nas/vault\n", r.stdout)
 
+    def test_only_copy_of_lvs_beside_an_own_tree(self):
+        """On KDE Linux and its like (2026-12-28), beside a virtual machine's
+        volume: a LUKS container, an md member and an ext4, in one problem."""
+        lv = {"code": "only_copy", "text": "x", "target": "sdb", "mount": "", "why": "unmounted", "way": None, "undated": True}
+        lvs = [dict(lv, dev="nas/vault", type="crypto_LUKS"), dict(lv, dev="nas/member", type="linux_raid_member"),
+               dict(lv, dev="nas/data", type="ext4")]
+        self.plan(dict(lvs[0], lvs=lvs))
+        names = [x["dev"] for x in lvs]
+        r = self.run_bash(names, "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for x, w in zip(lvs, self.words(r), strict=True):
+            self.assertTrue(w.startswith(f"{x['dev']} ({x['type']}) is on /dev/sdb now."), w)
+            self.assertIn("It was mounted nowhere when the backup was made, so the backup has none of its files", w)
+            self.assertNotIn("then back up again", w)
+        self.assertIn("--accept-empty nas/vault --accept-empty nas/member --accept-empty nas/data\n", r.stdout)
+
     def test_only_copy_of_an_older_bko_holt_says_what_was_said(self):
         w, screen, _ = self.only_copy()
         self.assertEqual(w, self.ON + self.NOWHERE + self.EMPTY)

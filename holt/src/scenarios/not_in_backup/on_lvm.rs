@@ -354,9 +354,6 @@ fn in_place_lvs_on_two_disks_are_one_problem() {
 fn no_recorded_machine_is_asked_about_an_lv() {
     for name in recorded() {
         let v = super::super::corpus_dump(&name);
-        if crate::covered::tree_of(&v).is_some() {
-            continue;
-        }
         let layout = Layout::from_json(v.clone()).unwrap();
         let lv = |d: &str| crate::load::unbacked::lv_name(&layout, d);
         let all = planned(&v).unbacked;

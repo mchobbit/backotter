@@ -3920,6 +3920,31 @@ fn an_only_copy_of_several_lvs_asks_about_each() {
     }
 }
 
+/// Those beside a system that is backed up as its own partitions (2026-12-28, on
+/// KDE Linux): mounted they are in no backup either, so nothing says to mount
+/// them.  Each has its way through.
+#[test]
+fn an_only_copy_of_several_lvs_beside_an_own_tree_has_a_way_through() {
+    let own = |dev: &str, ty: &str| {
+        format!(r#"{{"code": "only_copy", "text": "x", "dev": "{dev}", "target": "sdb", "type": "{ty}", "mount": "", "why": "unmounted", "way": null, "undated": true}}"#)
+    };
+    let all = [own("nas/vault", "crypto_LUKS"), own("nas/member", "linux_raid_member"), own("nas/data", "ext4")];
+    let json = all[0].replace(r#""undated""#, &format!(r#""lvs": [{}], "undated""#, all.join(", ")));
+    let p = plan::problem(&crate::json::parse(&json).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes, Reply::Yes, Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+    assert!(help.contains(&one_spaced(s::ONLY_COPY_LVS_APART_TODO)) && !help.contains("mount them"), "{help}");
+    for (n, dev) in ["nas/vault", "nas/member", "nas/data"].into_iter().enumerate() {
+        let q = one_spaced(&ui.flat("Erase its only copy?", n));
+        assert!(q.contains(&format!("Erase {dev} and restore it empty?")) && q.contains("Enter: No | Esc: no"), "{q}");
+        assert!(q.contains("a new backup of this system wouldn't have them, mounted or not") && !q.contains("mount it and"), "{q}");
+    }
+    assert_eq!(t.app.accept_empty, ["nas/vault", "nas/member", "nas/data"]);
+}
+
 /// An md array with a partition that nothing mounted (`partitions`), and a closed
 /// container on an LV (2026-12-28): each is asked about by its name, and a yes
 /// accepts it.  The array's question names the partition and not that the array

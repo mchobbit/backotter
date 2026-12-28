@@ -238,47 +238,197 @@ pub struct Entry {
 mod tests {
     use super::*;
 
-    fn clean(s: &[u8]) -> Vec<u8> {
-        RelPath::clean(s).unwrap().bytes().to_vec()
+    fn clean(name: &[u8]) -> RelPath {
+        RelPath::clean(name).unwrap()
     }
+
+    /// Why NAME is refused.
+    fn refused(name: &[u8]) -> String {
+        RelPath::clean(name).unwrap_err()
+    }
+
+    const EMPTY: &str = "an empty name";
+    const NUL: &str = "a name with a NUL byte";
+    const DOT_DOT: &str = "a name with a \"..\" component";
+    const LONG_PART: &str = "a name with a component over 255 bytes";
+    const LONG: &str = "a name of 4096 bytes or more";
 
     #[test]
     fn a_name_loses_what_does_not_change_the_file_it_names() {
-        assert_eq!(clean(b"/etc/fstab"), b"etc/fstab");
-        assert_eq!(clean(b"./a//b/./c/"), b"a/b/c");
-        assert_eq!(clean(b"a\n\xff b"), b"a\n\xff b");
-        for root in [&b"."[..], b"/", b"./", b"///"] {
-            assert!(RelPath::clean(root).unwrap().is_root());
+        // autorewritten
+        for (name, want) in [
+            (&b"/etc/fstab"[..], &b"etc/fstab"[..]),
+            (b"./a//b/./c/", b"a/b/c"),
+            (b"///a/.", b"a"),
+        ] {
+            assert_eq!(clean(name).bytes(), want);
         }
-        assert_eq!(clean(b"..a/b.."), b"..a/b..");
+        // Names like any other, though they have dots, blanks or odd bytes.
+        for same in [&b"..a/b.."[..], b".../.a", b" /. / .", b"a\n\xff b"] {
+            assert_eq!(clean(same).bytes(), same);
+        }
+    }
+
+    #[test]
+    fn the_root_is_what_has_no_component_left() {
+        for root in [&b"."[..], b"/", b"./", b"///", b"/./."] {
+            assert_eq!(clean(root), RelPath::default());
+        }
+        assert!(RelPath::default().is_root());
+        assert_eq!(RelPath::default().bytes(), b"");
+        assert!(!clean(b"a").is_root());
     }
 
     #[test]
     fn a_name_that_could_leave_the_tree_or_cannot_be_made_is_refused() {
-        for bad in [&b""[..], b"..", b"/../etc", b"a/../b", b"a/..", b"a\0b"] {
-            assert!(RelPath::clean(bad).is_err(), "{bad:?}");
+        assert_eq!(refused(b""), EMPTY);
+        for name in [&b"\0"[..], b"a\0b", b"a/\0"] {
+            assert_eq!(refused(name), NUL);
         }
-        assert!(RelPath::clean(&[b'a'; NAME_MAX]).is_ok());
-        assert!(RelPath::clean(&[b'a'; NAME_MAX + 1]).is_err());
-        assert!(RelPath::clean(&b"ab/".repeat(PATH_MAX / 3)).is_ok());
-        assert!(RelPath::clean(&b"ab/".repeat(PATH_MAX / 3 + 1)).is_err());
+        for name in [&b".."[..], b"/../etc", b"a/../b", b"a/..", b"./.."] {
+            assert_eq!(refused(name), DOT_DOT);
+        }
+    }
+
+    /// A name of LEN bytes in short components, with nothing to clean.
+    fn long(len: usize) -> Vec<u8> {
+        let mut name = b"a/".repeat(len / 2);
+        name.truncate(len - 1);
+        name.push(b'b');
+        name
+    }
+
+    #[test]
+    fn the_limits_are_linux_s_and_of_the_cleaned_name() {
+        // autorewritten
+        assert_eq!(clean(&[b'a'; 255]).bytes(), [b'a'; 255]);
+        assert_eq!(refused(&[b'a'; 256]), LONG_PART);
+
+        let most = long(4095);
+        assert_eq!(clean(&most).bytes(), most);
+        assert_eq!(refused(&long(4096)), LONG);
+        // What goes doesn't count, wherever it is.
+        let slashes = b"/".repeat(5000);
+        for name in [[&slashes, &most[..]], [&most, &slashes], [&most, b"//./"]] {
+            assert_eq!(clean(&name.concat()).bytes(), most);
+        }
+    }
+
+    #[test]
+    fn of_two_faults_a_nul_is_told_or_else_the_first() {
+        // autorewritten
+        let part = &[b'a'; 256][..];
+        for (name, want) in [
+            ([b"../", part, b"/\0"], NUL),
+            ([&long(4096), b"", b"\0"], NUL),
+            ([b"../", part, b""], DOT_DOT),
+            ([part, b"/", b".."], LONG_PART),
+            // The length is looked at after each component, not at the end.
+            ([&long(4095), b"/", b".."], DOT_DOT),
+            ([&long(4096), b"/", b".."], LONG),
+            ([&long(4000), b"/", part], LONG_PART),
+            ([&long(4000), b"/", &part[1..]], LONG),
+            ([&long(4096), b"/", part], LONG),
+        ] {
+            assert_eq!(refused(&name.concat()), want);
+        }
     }
 
     #[test]
     fn split_gives_the_directory_and_the_last_component() {
-        let p = |s: &[u8]| RelPath::clean(s).unwrap();
-        assert_eq!(p(b"a/b/c").split(), Some((&b"a/b"[..], &b"c"[..])));
-        assert_eq!(p(b"a").split(), Some((&b""[..], &b"a"[..])));
-        assert_eq!(p(b"/").split(), None);
+        assert_eq!(clean(b"a/b/cd").split(), Some((&b"a/b"[..], &b"cd"[..])));
+        assert_eq!(clean(b"a").split(), Some((&b""[..], &b"a"[..])));
+        assert_eq!(clean(b"/").split(), None);
+    }
+
+    /// So a directory comes before what is in it.
+    #[test]
+    fn paths_are_in_the_order_of_their_bytes() {
+        let sorted = [&b"/"[..], b"a", b"a.b", b"a/b", b"a0", b"b"].map(clean);
+        assert!(sorted.is_sorted_by(|a, b| a < b));
     }
 
     #[test]
     fn a_shown_name_cannot_forge_a_line_or_another_name() {
-        assert_eq!(show(b"a\nb\x1b\\\xff"), "a\\012b\\033\\\\\\377");
-        assert_eq!(show("caf\u{e9}\u{85}".as_bytes()), "caf\u{e9}\\302\\205");
-        assert_eq!(RelPath::clean(b"/").unwrap().show(), "/");
-        // Written from right to left, and one without a width.
-        let name = "a\u{202e}b\u{200b}".as_bytes();
-        assert_eq!(show(name), "a\\342\\200\\256b\\342\\200\\213");
+        // autorewritten
+        for (name, want) in [
+            (&b""[..], ""),
+            (b"a\nb\x1b\\\xff", r"a\012b\033\\\377"),
+            // Always three digits: the last 1 is the name's own.
+            (b"\x011\x7f", r"\0011\177"),
+            // Of what isn't UTF-8 only the bad bytes: one at the start, one
+            // cut off, a surrogate, a slash spelled too long.
+            (b"\xc3(", r"\303("),
+            (b"a\xe2\x80", r"a\342\200"),
+            (b"\xed\xa0\x80", r"\355\240\200"),
+            (b"\xc0\xaf", r"\300\257"),
+        ] {
+            assert_eq!(show(name), want);
+        }
+        // A control character past ASCII, one written from right to left, one
+        // without a width, and one of four bytes.
+        let name = "\u{e9}\u{85}\u{202e}b\u{200b}\u{e0001}";
+        let want = "\u{e9}\\302\\205\\342\\200\\256b\\342\\200\\213\\363\\240\\200\\201";
+        assert_eq!(show(name.as_bytes()), want);
+        // What can be seen stays, U+FFFD too: it isn't a bad byte.
+        let seen = "a \"b\"'\u{a0}e\u{300}\u{fffc}\u{fffd}\u{e000}\u{1f600}";
+        assert_eq!(show(seen.as_bytes()), seen);
+    }
+
+    #[test]
+    fn a_path_is_shown_absolute_and_escaped() {
+        assert_eq!(clean(b"/").show(), "/");
+        assert_eq!(clean(b"./a\n/b\\").show(), r"/a\012/b\\");
+    }
+
+    #[test]
+    fn unseen_has_these_characters_and_no_others() {
+        // autorewritten
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for c in ('\0'..=char::MAX).filter(|&c| unseen(c)).map(u32::from) {
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == c => *last = c,
+                _ => runs.push((c, c)),
+            }
+        }
+        let want = [
+            (0xad, 0xad),
+            (0x34f, 0x34f),
+            (0x61c, 0x61c),
+            (0x115f, 0x1160),
+            (0x17b4, 0x17b5),
+            (0x180b, 0x180f),
+            (0x200b, 0x200f),
+            (0x2028, 0x202e),
+            (0x2060, 0x206f),
+            (0x3164, 0x3164),
+            (0xfe00, 0xfe0f),
+            (0xfeff, 0xfeff),
+            (0xffa0, 0xffa0),
+            (0xfff0, 0xfffb),
+            (0xe0000, 0xe0fff),
+        ];
+        assert_eq!(runs, want);
+    }
+
+    #[test]
+    fn no_slash_takes_the_leading_slashes_only() {
+        // autorewritten
+        for (path, want) in [
+            (&b"///a//b/"[..], &b"a//b/"[..]),
+            (b"/a", b"a"),
+            (b"./a", b"./a"),
+            (b"//", b""),
+            (b"", b""),
+        ] {
+            assert_eq!(no_slash(path), want);
+        }
+    }
+
+    #[test]
+    fn acl_tags_are_in_the_kernel_s_order() {
+        use AclTag::{Group, GroupObj, Mask, Other, User, UserObj};
+        let sorted = [UserObj, User, GroupObj, Group, Mask, Other];
+        assert!(sorted.is_sorted_by(|a, b| a < b));
     }
 }

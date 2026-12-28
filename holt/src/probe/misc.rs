@@ -125,32 +125,36 @@ fn iso9660_uuid(created: &[u8]) -> Option<String> {
     Some(parts.map(|part| &digits[part]).join("-"))
 }
 
+/// The superblock's flag for a log inside the filesystem.
+const JFS_INLINE_LOG: u32 = 0x0000_0800;
+
 pub fn jfs(src: &dyn ByteSource) -> Option<Content> {
+    // autorewritten
     let b = src.read_exact_at(0x8000, 256)?;
     if sub(&b, 0, 4) != b"JFS1" {
         return None;
     }
     let version = le32(&b, 4);
-    let bsize = u64::from(le32(&b, 16));
-    let label = if version == 1 {
-        label(sub(&b, 101, 11))
+    // Version 1's label is in an older, shorter field.
+    let name = if version == 1 {
+        sub(&b, 101, 11)
     } else {
-        label(sub(&b, 152, 16))
+        sub(&b, 152, 16)
     };
-    let d = Obj::new()
-        .set("block_size", bsize)
-        .set("size_bytes", le64(&b, 8) * u64::from(le32(&b, 24)))
-        .set(
-            "external_log",
-            le32(&b, 36) & 0x0000_0800 == 0 && le32(&b, 64) != 0,
-        );
+    let inline_log = le32(&b, 36) & JFS_INLINE_LOG != 0;
+    let log_device = le32(&b, 64);
     Some(Content {
         kind: "jfs".into(),
         usage: "filesystem",
         uuid: Some(uuid(sub(&b, 136, 16))),
-        label,
+        label: label(name),
         version: Some(version.to_string()),
-        details: d,
+        details: Obj::new()
+            .set("block_size", le32(&b, 16))
+            // A damaged count overflows here in a debug build (H2-03): d9.rs
+            // and testvm/og2/known.tsv know the line by its text.
+            .set("size_bytes", le64(&b, 8) * u64::from(le32(&b, 24)))
+            .set("external_log", !inline_log && log_device != 0),
         extra: None,
     })
 }

@@ -342,6 +342,7 @@ impl<C: Code> Coded<C> {
     }
 }
 
+/// The text alone, byte for byte: a width or a precision changes nothing.
 impl<C: Code> fmt::Display for Coded<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text)
@@ -363,47 +364,36 @@ impl<C: Code> std::ops::Deref for Coded<C> {
     }
 }
 
+/// For a slice's `join`.
 impl<C: Code> std::borrow::Borrow<str> for Coded<C> {
     fn borrow(&self) -> &str {
         &self.text
     }
 }
 
-impl<C: Code> From<String> for Coded<C> {
-    fn from(text: String) -> Self {
-        Self::new(C::OTHER, text)
-    }
+/// A site not yet coded gives its text alone: an `other`.
+macro_rules! from_text {
+    ($($text:ty),*) => {$(
+        impl<C: Code> From<$text> for Coded<C> {
+            fn from(text: $text) -> Self {
+                Self::new(C::OTHER, text)
+            }
+        }
+    )*};
 }
+from_text!(String, &str, &String);
 
-impl<C: Code> From<&str> for Coded<C> {
-    fn from(text: &str) -> Self {
-        Self::new(C::OTHER, text)
-    }
+/// Against a plain text, the code and the fields don't count.
+macro_rules! equals_text {
+    ($($text:ty),*) => {$(
+        impl<C: Code> PartialEq<$text> for Coded<C> {
+            fn eq(&self, text: &$text) -> bool {
+                self.text == *text
+            }
+        }
+    )*};
 }
-
-impl<C: Code> From<&String> for Coded<C> {
-    fn from(text: &String) -> Self {
-        Self::new(C::OTHER, text.as_str())
-    }
-}
-
-impl<C: Code> PartialEq<str> for Coded<C> {
-    fn eq(&self, o: &str) -> bool {
-        self.text == o
-    }
-}
-
-impl<C: Code> PartialEq<&str> for Coded<C> {
-    fn eq(&self, o: &&str) -> bool {
-        self.text == *o
-    }
-}
-
-impl<C: Code> PartialEq<String> for Coded<C> {
-    fn eq(&self, o: &String) -> bool {
-        self.text == *o
-    }
-}
+equals_text!(str, &str, String);
 
 /// A list of problems or notes: a Vec that takes a String as readily as a
 /// coded one, so a site not yet coded pushes as it always has.

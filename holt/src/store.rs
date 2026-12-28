@@ -375,22 +375,26 @@ impl<'a> Reader<'a> {
 /// inputs, search paths, properties) is left alone.  Unknown versions are
 /// read the same way.
 pub(crate) fn parse_manifest(text: &str) -> Vec<(String, String, String, String)> {
-    let mut out = Vec::new();
-    let Some(m) = parse_sexps(text)
+    // autorewritten
+    let manifest = parse_sexps(text)
         .into_iter()
-        .find(|d| d.list().and_then(|l| l.first()).and_then(Sx::sym) == Some("manifest"))
-    else {
-        return out;
+        .find(|datum| matches!(datum.list(), Some([Sx::Sym(head), ..]) if head == "manifest"));
+    let Some([Sx::List(packages), ..]) = manifest.as_ref().and_then(|m| m.field("packages")) else {
+        return Vec::new();
     };
-    let Some([Sx::List(pkgs), ..]) = m.field("packages") else {
-        return out;
-    };
-    for p in pkgs {
-        if let Some([Sx::Str(n), Sx::Str(v), Sx::Str(o), Sx::Str(path), ..]) = p.list() {
-            out.push((n.clone(), v.clone(), o.clone(), path.clone()));
-        }
-    }
-    out
+    packages
+        .iter()
+        .filter_map(|entry| match entry.list()? {
+            [
+                Sx::Str(name),
+                Sx::Str(version),
+                Sx::Str(output),
+                Sx::Str(path),
+                ..,
+            ] => Some((name.clone(), version.clone(), output.clone(), path.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether the dump's root is a Guix System: a store, Guix's state
@@ -408,26 +412,34 @@ fn resolve(sys: &Sys, abs: &str) -> Option<String> {
     crate::ostree::resolve(sys, "", abs)
 }
 
-/// The current generation's packages, from its profile's manifest
-/// (/var/guix/profiles/system/profile/manifest, resolved under the dump's
-/// root, never through /run).  Each with arch "": the profile has no
-/// architecture; an output other than "out" is NAME:OUTPUT, as `guix
-/// package -I` prints it.
+/// The current generation's manifest (/var/guix/profiles/system/profile/manifest,
+/// resolved under the dump's root, never through /run), as `parse_manifest`
+/// has it; empty when it can't be read.
+fn system_manifest(sys: &Sys) -> Vec<(String, String, String, String)> {
+    resolve(sys, &format!("{GUIX_SYSTEM_PROFILE}/profile/manifest"))
+        .and_then(|path| sys.read(&path))
+        .map(|text| parse_manifest(&text))
+        .unwrap_or_default()
+}
+
+/// The current generation's packages, from its profile's manifest.  Each
+/// with arch "": the profile has no architecture; an output other than
+/// "out" is NAME:OUTPUT, as `guix package -I` prints it.
 pub(crate) fn guix_packages(sys: &Sys) -> Vec<crate::boot::Package> {
-    let Some(m) =
-        resolve(sys, &format!("{GUIX_SYSTEM_PROFILE}/profile/manifest")).and_then(|p| sys.read(&p))
-    else {
-        return Vec::new();
-    };
-    let mut out: Vec<crate::boot::Package> = parse_manifest(&m)
+    // autorewritten
+    let mut packages: Vec<_> = system_manifest(sys)
         .into_iter()
-        .map(|(n, v, o, _)| {
-            crate::boot::Package::new(if o == "out" { n } else { format!("{n}:{o}") }, v, "")
+        .map(|(name, version, output, _)| {
+            let name = match output.as_str() {
+                "out" => name,
+                _ => format!("{name}:{output}"),
+            };
+            crate::boot::Package::new(name, version, "")
         })
         .collect();
-    out.sort();
-    out.dedup();
-    out
+    packages.sort();
+    packages.dedup();
+    packages
 }
 
 // --- Guix: generations and their boot parameters ------------------------------------------

@@ -668,10 +668,23 @@ hand, then `--only boot`.
   null), which a blank partition hasn't.  (A partition of swap's or a reserved
   type has it only where udev names what is there; closed LUKS on one is
   refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
-  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system a whole disk without
-  a partition table has `unrecognised` too, where udev names what is on it:
-  `dump` warns that no backup has that, and a restore needs no target for the
-  disk, so it doesn't erase it.
+  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system but
+  SteamOS a partition, an md array, an open LUKS container and a whole disk
+  without a partition table have `unrecognised` too, where udev names what is
+  on it (BitLocker, ReiserFS) and nothing had it in use: `dump` warns that no
+  backup has that, and `load` refuses to erase it on the source's own disk
+  until `--accept-empty` names it.  A whole disk needs no target, so only a
+  restore of another disk onto it is refused.
+- What no backup of files has of an imported ZFS pool: its volumes (a Proxmox
+  virtual machine's disk) and the datasets that nothing had mounted, or that
+  another mount hid.  A restore destroys the pool and makes it anew, so onto
+  the pool's own disks `load` refuses (exit 4), and names each, until
+  `--accept-empty POOL` (or a device of the pool) gives up all of it, or
+  `--accept-empty POOL/DATASET` that one and what is below it.  A restore of
+  a Proxmox server in place, from a script too, needs that.  Copy the volumes
+  off first (`zfs send`; vzdump).  Not refused: a blank or other disk, a
+  dataset of 256 KiB or less, a clone with next to nothing of its own (a note
+  names those), and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,

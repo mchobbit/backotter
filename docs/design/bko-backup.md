@@ -2143,11 +2143,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   coverage judged (Run step 4).  A LUKS2 volume left out, or only there
   while something left out is open, has no header in it, so the snapshot
   hasn't its header either: the read-back asks for the layout's.
-  `storage.left_out`, absent where there is nothing, lists in words what
+  `storage.left_out`, empty where there is nothing (absent then in layouts
+  from before 2026-12-29), lists in words what
   isn't in the backup: what setup left out, also on a disk it doesn't record,
   and what every run only says, as setup has no question for it (a volume or
   a disk with nothing recognised on it, datasets and ZFS volumes; Run step
-  4).  Where that list is, load asks (load/left_out.rs).  Each device of it
+  4).  Where that list has something, load asks (load/left_out.rs).  Each device of it
   that the layout has is marked too, `"left_out": true`, so that load has no
   other note or question about it.
   What load would look into or refuse (LUKS, md, LVM or ZFS members, GELI,

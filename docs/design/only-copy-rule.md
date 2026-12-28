@@ -8,8 +8,14 @@ Decided by the user on 2026-12-28. Measured on the 118 recorded machines in
 built. The places that find candidates are 26 functions, 835 lines in four files, and
 they need seven pieces of the plan's own state. So "it reads only the layout" is wrong,
 and moving them would be bigger and riskier than planned. Steps 2 to 5 are built on the
-code as it was. What is missing is the guard: a new kind of device that nobody thought
-of doesn't fail a test.
+code as it was. The guard is a table of tests (`not_in_backup/every_kind.rs`): each type
+of content that a prober has, each device-mapper target and each list of devices in a dump
+has a row that says "refused", "stopped by another problem", "exempt: why" or "known gap".
+A kind without a row fails. It covers one place for each kind (a partition of a data disk
+on an ordinary system), not each combination.
+
+**Known gaps** (also in the table): an unmounted NTFS or exFAT on an ordinary system (the
+question at the end), and an unmounted RedoxFS, where the rescue system has `redoxfs-mkfs`.
 
 ## 1. The rule
 
@@ -23,7 +29,7 @@ its disk out. Onto a blank or other disk, a note.
 | Left out on purpose | mounted on an ordinary system, yet no source (`not_backed_up`); bko-backup's `left_out` has its own question |
 | Snapshots | LVM and btrfs: as today (`is_snapshot`). ZFS: the dump doesn't list them |
 | A ZFS clone with nothing of its own | `origin` is set and `used` is at most 1 MiB: it is a snapshot in all but name. A note names it |
-| Swap | content `swap`, `swaps`, crypttab's `swap`; for a ZFS volume also a swap line of fstab or vfstab that names `/dev/zvol/[dsk/]NAME` |
+| Swap | content `swap`, `swaps`, crypttab's `swap`; for a ZFS volume also `storage.swaps` or a swap line of fstab or vfstab that names `/dev/zvol/[dsk/]NAME` (FreeBSD: also with `.eli`) |
 | illumos' crash dump volume | illumos and the name `POOL/dump`. The dump has no `dumpadm` record, so the name is all there is |
 | Known to be empty, or as good as | ZFS dataset: `referenced` at most 256 KiB (empty ones on the recorded machines have 24 to 196 KiB). A note names it, as it may hold a few small files: see 6. btrfs subvolume: `has_files` false. Never a ZFS volume: see 3 |
 | Made again by the restore | ESPs left to the boot stage. Ubuntu's `rpool/keystore`, if the dump had it open: load makes the volume, its LUKS and its ext4 again, and `keystores()` writes the pool's new key into it (checked in the code) |
@@ -78,20 +84,29 @@ its devices (`zfs_member` with the dump's pool GUID; a pool on LUKS, md or LVM b
 is under it). load gives the new pool the source's pool GUID (`zpool reguid -g`), but
 can't keep the devices' GUIDs. So:
 - one device with the dump's `vdev_guid`: it is the source's pool;
-- none the same, or a dump without them: `undated`. Refused too, as for LVM (user,
+- none the same, or a dump without them: `undated`; so too in a LUKS container or md array
+  that was made at another time, and in GELI, which has no ID (its size and cipher tell).
+  Refused too, as for LVM (user,
   2026-12-25): a restored server's new VM disks are in no backup either. (illumos can't
   set the pool GUID, so there an earlier restore's pool isn't found.)
 
 **What is lost in it.** Each volume, and each dataset (another boot environment is one)
-that is `mounted` "no" and no source, less the exemptions. Boot environments that the
+that is `mounted` "no" and no source, or that another mount hid, less the exemptions. Boot environments that the
 backup reads (`zfs_be.rs`) are sources. A volume counts whole: one with only some of its
 partitions in the backup is lost.
+
+**Where it is on.** illumos names the whole disk, and the pool's label is on a slice: that
+is looked at. If the dump doesn't say how to find a device of the pool, a pool that would
+lose something is refused as `unread`, but not on a blank target, or on one that is known
+to be another disk.
 
 **One refusal for each pool**, whose text names everything given up, with sizes and
 without a cut-off. `--accept-empty NAME` covers NAME and all below it, so `rpool`
 answers for all, `rpool/data` for the VM disks, and `rpool/data/vm-100-disk-0` for one.
 A device of the pool (`vda3`) also means all, as for `zfs_stale_pool`. What isn't
-covered yet stays refused, by name. If a device or an LV has the same name as a pool,
+covered yet stays refused, by name. A name with a space can't be given: the name of what
+it is in, the pool or a device answers for it. The problem's `names` has every device name
+that does. If a device or an LV has the same name as a pool,
 dataset or volume, the name answers for the device or LV alone; the pool's device does
 for the pool.
 
@@ -102,12 +117,23 @@ images today (`qubes::raw_volumes`), never ZFS volumes. If that comes, "in the b
 covers it. **Snapshots of volumes** aren't in the dump, so the text says "with their
 snapshots".
 
-**bko-backup's layouts** list what isn't in the backup (`storage.left_out`), and that
-question covers each target that isn't blank (left_out.rs). So the pool's question isn't
-asked there too. bko-backup says of each such volume and unmounted dataset "not in the
-backup: a restore makes it empty, and asks first if the disk isn't blank"
-(`coverage.rs`). No new check: it would stop every Proxmox backup, and VM disks are for vzdump or
-Proxmox Backup Server (proxmox.md, non-goals).
+**Who made the layout.** The rescue stick and bko-backup both write `snapshot_root`. Only
+the stick has its pools under an `altroot` (`/mnt/bko-src`), so that tells them apart.
+- **The stick** reads what the system mounts itself. All else is asked about, another boot
+  environment's own datasets too.
+- **bko-backup** also reads an unmounted dataset with `canmount=on`, a path and its key. It
+  makes no backup if it can't, unless that dataset is left out. Such a dataset has no entry
+  in `backup_sources`, so it goes by these properties.
+- **Its list** (`storage.left_out`) says what isn't in the backup, and that question covers
+  each target that isn't blank (left_out.rs), so the pool's isn't asked for those too. The
+  list is always written now, also when it is empty. An older bko-backup said nothing of a
+  dataset of up to 1 MiB that it couldn't read: that is asked about here. Now its limit is
+  256 KiB too.
+
+bko-backup says of each such volume and unmounted dataset "not in the backup: a restore
+makes it empty, and asks first if the disk isn't blank" (`coverage.rs`). No new check: it
+would stop every Proxmox backup, and VM disks are for vzdump or Proxmox Backup Server
+(proxmox.md, non-goals).
 
 ## 4. Texts and fields
 
@@ -118,9 +144,11 @@ problem has `dev` (its first device), `type` `zfs`, `pool`, `guid`, `target`, `w
 - `why`: `datasets`. An older bko-rescue or stick has words for a `why` it doesn't know
   ("none of its files, or not all of them"), which are true here. With `unmounted` it
   would say that the whole pool comes back empty.
-- `datasets`: a list of `name`, `kind` (`volume`, `filesystem`), `bytes`.
+- `datasets`: a list of `name`, `kind` (`volume`, `filesystem`), `bytes`, and `hidden`
+  where another mount hid it. And `names`: the device names that answer for the pool.
 
-bko-rescue: one question for each pool, No the default, with the list (it scrolls), and
+bko-rescue: one question for each pool, No the default, with the list after the warning
+and the question, so that hundreds of names cut nothing off (it scrolls), and
 `--accept-empty` with `dev`. bko-stick-restore says what each name that it was given
 covers.
 
@@ -149,7 +177,9 @@ warns. In place, that is refused:
   partition comes back empty.
 
 **Older dumps:** without `backup_sources` the mounts decide; without what was mounted
-(Sculpt's too), nothing is refused, as today; without `vdev_guid`, `undated`.
+(Sculpt's too), nothing is refused, as today; without `vdev_guid`, `undated`. So too what is
+in a LUKS container or md array whose `format_id` or creation time the dump lacks: before,
+it had a note alone.
 
 ## 5. Steps, each with green tests
 
@@ -165,7 +195,7 @@ warns. In place, that is refused:
 5. What only udev has a name for (section 4), with `DECISION(only-copy-unknown-type)`.
 
 Tests:
-- **The table** (not built, as it needs step 1's list): plain, LUKS, md, md partition, LV, LUKS on LV, md on LV, LUKS on md on
+- **The table** (built smaller, see the top; this one needs step 1's list): plain, LUKS, md, md partition, LV, LUKS on LV, md on LV, LUKS on md on
   LV, ZFS dataset, ZFS volume; each mounted, unmounted and hidden; each on an ordinary
   system, KDE Linux and SteamOS. Each row says "refused", "exempt: why" or "in the
   backup". A kind without a row fails.
@@ -192,8 +222,7 @@ Tests:
   is a read-only mount at a private place, which needs the key. With either, "empty" is
   known, and the limit goes.
 - In a closed LUKS container on md on an LV nothing is refused: the restore doesn't
-  clear it. A closed LUKS container whose header has no `format_id` in the dump (older
-  dumps) has a note alone, as before.
+  clear it.
 - Scripts that restore a Proxmox server in place will stop until they accept it.
 
 **Question for the user.** On an ordinary system an unmounted NTFS or exFAT partition is

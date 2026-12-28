@@ -1,9 +1,9 @@
 # Spec: getting BackOtter to users (kotter.dev)
 
-Status: draft 2026-12-27. The user agreed the direction that day: the website
-hosts packages, tarballs and rescue images, and one script downloads,
-installs, upgrades and caches them. The decisions in "Decisions for the
-user" are open. Nothing is built.
+Status: D1-D8 approved by the user 2026-12-28, all as recommended. The user
+agreed the direction on 2026-12-27: the website hosts packages, tarballs and
+rescue images, and one script downloads, installs, upgrades and caches them.
+DI1 is started; nothing else is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -272,7 +272,7 @@ These need an answer from someone qualified; this spec only names them.
 DI1, DI3 and DI5 don't depend on each other. DI2 needs DI1. DI4 needs DI1 to
 DI3. DI7 can come later.
 
-## Decisions for the user
+## Decisions (all approved as recommended, 2026-12-28)
 
 | | Question | Recommended |
 |---|---|---|

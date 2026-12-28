@@ -304,29 +304,31 @@ pub enum Verdict {
 /// The verdict of check C.  Damage first: a damaged pack takes Run step
 /// 13's path whatever else was found.
 pub fn verdict(c: &Checked) -> Verdict {
+    // autorewritten
+    let owned = |ids: Vec<&str>| -> Vec<String> { ids.into_iter().map(str::to_string).collect() };
     let damaged = c.findings.damaged();
     if !damaged.is_empty() {
-        return Verdict::Damaged(damaged.iter().map(|s| (*s).to_string()).collect());
+        return Verdict::Damaged(owned(damaged));
     }
     if c.passed {
         return Verdict::Passed;
     }
     let not_indexed = c.findings.not_indexed();
+    // The errors that aren't about those packs.
     let other: Vec<String> = c
         .findings
         .errors
         .iter()
-        .filter(|e| !not_indexed.iter().any(|p| e.contains(p)))
+        .filter(|e| !not_indexed.iter().any(|id| e.contains(id)))
         .take(10)
         .cloned()
         .collect();
-    if !not_indexed.is_empty() && other.is_empty() {
-        return Verdict::NotIndexed(not_indexed.iter().map(|s| (*s).to_string()).collect());
-    }
-    if other.is_empty() {
-        Verdict::Failed(vec!["rustic-bko check found errors".into()])
-    } else {
+    if !other.is_empty() {
         Verdict::Failed(other)
+    } else if !not_indexed.is_empty() {
+        Verdict::NotIndexed(owned(not_indexed))
+    } else {
+        Verdict::Failed(vec!["rustic-bko check found errors".into()])
     }
 }
 
@@ -338,26 +340,26 @@ pub fn verdict(c: &Checked) -> Verdict {
 ///
 /// A name no pack in LIST starts with, or more than one does.
 pub fn whole_packs(short: &[String], list: &[String]) -> Result<Vec<String>, String> {
+    // autorewritten
     let mut out: Vec<String> = Vec::new();
     for s in short {
         let hits: Vec<&String> = list.iter().filter(|p| p.starts_with(s.as_str())).collect();
-        match hits.as_slice() {
-            [one] => {
-                if !out.contains(one) {
-                    out.push((*one).clone());
-                }
-            }
+        let whole = match hits[..] {
+            [one] => one,
             [] => {
                 return Err(format!(
                     "pack {s}: no pack in the repository's list has that ID"
                 ));
             }
-            many => {
+            _ => {
                 return Err(format!(
                     "pack {s}: {} packs in the repository's list start with it",
-                    many.len()
+                    hits.len()
                 ));
             }
+        };
+        if !out.contains(whole) {
+            out.push(whole.clone());
         }
     }
     Ok(out)

@@ -335,8 +335,8 @@ pub(crate) mod tests {
     }
 
     /// The guest's own dump (load/transactional.rs's fixture, redacted):
-    /// its storage gives back its boot.transactional, but for what the tree
-    /// here has otherwise (the tools and transactional-update's state).
+    /// its storage and `guest`'s files give back its boot.transactional.
+    /// Left out: `tools` and `transactional_update_state`.
     #[test]
     fn the_guests_dump() {
         // autorewritten
@@ -545,7 +545,7 @@ pub(crate) mod tests {
             ),
             (r#"{"id": 5}"#, "null", "false"),
             // A line of `btrfs subvolume get-default` that wasn't understood.
-            (r#""ID 5 (FS_TREE)""#, "null", "false"),
+            (r#""garbage""#, "null", "false"),
             ("null", "null", "null"),
         ] {
             let v = record(&t, FSTAB, &edited(&guests_btrfs(), DEFAULT, dumped));

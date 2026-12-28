@@ -75,116 +75,94 @@ pub fn parse_wedges(text: &str) -> Vec<(String, String, u64)> {
 
 /// dumpfs's superblock fields, "name value" pairs, NetBSD's and OpenBSD's.
 pub fn dumpfs_fields(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    // autorewritten
+    let mut fields = Vec::new();
+    // The superblock comes first; the cylinder groups after it aren't wanted.
     for line in text.lines().take(40) {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        let mut i = 0;
-        while i + 1 < w.len() {
-            if w[i].chars().all(|c| c.is_ascii_alphabetic() || c == '_')
-                && !w[i + 1].starts_with('(')
-            {
-                out.push((w[i].to_string(), w[i + 1].to_string()));
-                i += 2;
-            } else {
-                i += 1;
+        let mut words = line.split_whitespace().peekable();
+        while let Some(name) = words.next() {
+            if !name.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
+                continue;
+            }
+            // What is in brackets is a remark ("19540119 (FFS2)"), no value.
+            if let Some(value) = words.next_if(|w| !w.starts_with('(')) {
+                fields.push((name.to_string(), value.to_string()));
             }
         }
     }
-    out
+    fields
 }
 
 /// newfs's options for the FFS dumpfs describes: version, block and
 /// fragment sizes, inodes per group (as bytes per inode), free space and
 /// optimisation, and the size, in sectors.
 pub fn newfs_from_dumpfs(fam: Family, text: &str) -> Option<String> {
-    let f = dumpfs_fields(text);
-    let get = |k: &str| {
-        f.iter()
-            .find(|(n, _)| n == k)
-            .map(|(_, v)| v.trim_end_matches('%').to_string())
+    // autorewritten
+    let fields = dumpfs_fields(text);
+    let word = |name: &str| {
+        let (_, value) = fields.iter().find(|(n, _)| n == name)?;
+        Some(value.trim_end_matches('%'))
     };
-    let v2 = text.contains("FFSv2")
-        || text.contains("(FFS2)")
-        || get("magic").as_deref() == Some("19540119");
-    let bsize: u64 = get("bsize")?.parse().ok()?;
-    let fsize: u64 = get("fsize")?.parse().ok()?;
-    let fpg: u64 = get("fpg")?.parse().ok()?;
-    let ipg: u64 = get("ipg")?.parse().ok()?;
-    let size: u64 = get("size")?.parse().ok()?;
-    let mut a = vec![
-        "newfs".to_string(),
-        "-O".into(),
-        if v2 { "2" } else { "1" }.into(),
-    ];
-    a.extend([
-        "-b".into(),
-        bsize.to_string(),
-        "-f".into(),
-        fsize.to_string(),
-    ]);
+    let number = |name: &str| word(name)?.parse::<u64>().ok();
+
+    let v2 = text.contains("FFSv2") || text.contains("(FFS2)") || word("magic") == Some("19540119");
+    let block = number("bsize")?;
+    let fragment = number("fsize")?;
+    let fragments_per_group = number("fpg")?;
+    let inodes_per_group = number("ipg")?;
+    let fragments = number("size")?;
+    let groups = number("ncg").unwrap_or(0);
+
+    let version = if v2 { 2 } else { 1 };
+    let mut newfs = format!("newfs -O {version} -b {block} -f {fragment}");
     // NetBSD's newfs takes the inode count itself (-n), which gives the
     // source's inodes per group exactly; OpenBSD's only bytes per inode.
-    let ncg: u64 = get("ncg").and_then(|n| n.parse().ok()).unwrap_or(0);
-    if fam == Family::NetBsd && ipg > 0 && ncg > 0 {
-        a.extend(["-n".into(), (ipg * ncg).to_string()]);
-    } else if ipg > 0 {
-        a.extend(["-i".into(), (fpg * fsize / ipg).to_string()]);
+    if inodes_per_group > 0 {
+        newfs.push_str(&if fam == Family::NetBsd && groups > 0 {
+            format!(" -n {}", inodes_per_group * groups)
+        } else {
+            format!(" -i {}", fragments_per_group * fragment / inodes_per_group)
+        });
     }
-    if let Some(m) = get("minfree") {
-        a.extend(["-m".into(), m]);
+    if let Some(percent) = word("minfree") {
+        newfs.push_str(&format!(" -m {percent}"));
     }
-    if let Some(o) = get("optim") {
-        a.extend(["-o".into(), o]);
+    if let Some(goal) = word("optim") {
+        newfs.push_str(&format!(" -o {goal}"));
     }
-    if fam == Family::NetBsd {
-        if let Some(n) = get("maxbpg") {
-            a.extend(["-e".into(), n]);
-        }
+    if let Some(blocks) = word("maxbpg").filter(|_| fam == Family::NetBsd) {
+        newfs.push_str(&format!(" -e {blocks}"));
     }
     // size is in fragments; newfs's -s is in sectors.
-    a.extend([
-        "-s".into(),
-        (size * fsize / 512).to_string(),
-        "DEVICE".into(),
-    ]);
-    Some(a.join(" "))
+    newfs.push_str(&format!(" -s {} DEVICE", fragments * fragment / 512));
+    Some(newfs)
 }
 
 /// newfs's options from the superblock bko-holt read itself: version
 /// (`FFSv2` with extended attributes is NetBSD's -O 2ea), block and fragment
 /// sizes, the inode count, free space and optimisation; the whole partition.
 pub fn newfs_from_probe(fam: Family, d: &Value) -> Option<String> {
-    let g = |k: &str| d.get(k).and_then(Value::as_u64);
-    let ea = d.get("extended_attributes").and_then(Value::as_bool) == Some(true);
-    let mut a = vec![
-        "newfs".to_string(),
-        "-O".into(),
-        if ea && fam == Family::NetBsd {
-            "2ea"
-        } else {
-            "2"
-        }
-        .into(),
-    ];
-    a.extend([
-        "-b".into(),
-        g("block_size")?.to_string(),
-        "-f".into(),
-        g("fragment_size")?.to_string(),
-    ]);
-    if let (Some(ipg), Some(ncg)) = (g("inodes_per_group"), g("cylinder_groups")) {
-        if fam == Family::NetBsd {
-            a.extend(["-n".into(), (ipg * ncg).to_string()]);
-        }
+    // autorewritten
+    let number = |key: &str| d.get(key).and_then(Value::as_u64);
+    let netbsd = fam == Family::NetBsd;
+    let attributes = d.get("extended_attributes") == Some(&Value::Bool(true));
+
+    let version = if netbsd && attributes { "2ea" } else { "2" };
+    let block = number("block_size")?;
+    let fragment = number("fragment_size")?;
+    let mut newfs = format!("newfs -O {version} -b {block} -f {fragment}");
+    let inodes = number("inodes_per_group").zip(number("cylinder_groups"));
+    if let Some((per_group, groups)) = inodes.filter(|_| netbsd) {
+        newfs.push_str(&format!(" -n {}", per_group * groups));
     }
-    if let Some(m) = g("minfree") {
-        a.extend(["-m".into(), m.to_string()]);
+    if let Some(percent) = number("minfree") {
+        newfs.push_str(&format!(" -m {percent}"));
     }
-    if let Some(o) = d.get("optimization").and_then(Value::as_str) {
-        a.extend(["-o".into(), o.to_string()]);
+    if let Some(goal) = d.get("optimization").and_then(Value::as_str) {
+        newfs.push_str(&format!(" -o {goal}"));
     }
-    a.push("DEVICE".into());
-    Some(a.join(" "))
+    newfs.push_str(" DEVICE");
+    Some(newfs)
 }
 
 /// A disk as report reads it: its table, partitions and disklabel.

@@ -380,39 +380,235 @@ fn copies(facts: &Facts, section: &Value, out: &mut Unknown) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::conf::Shell;
+    use super::super::facts::{Esp, Facts};
+    use super::super::fdisk::TableKind;
     use super::super::gather::fixture;
     use super::super::testing::*;
-    use super::super::{Answers, Small, facts, make};
-    use super::*;
+    use super::super::{Found, Small, facts};
+    use crate::json::Value;
 
-    /// The parts of the open point, and its paths.
-    fn said(f: &Facts) -> (Vec<String>, Vec<String>) {
-        let v = make::make(f, &Answers::default()).unwrap();
-        let all = v.arr_at(&["mondo", "open"]);
-        let one = all.iter().find(|o| o.get_str("code") == Some("not_known"));
-        let Some(o) = one else {
-            return Default::default();
-        };
-        let what = o.get_str("what").unwrap().strip_prefix("not known: ");
-        let what = what.unwrap().split("; ").map(Into::into).collect();
-        let paths = o.arr_at(&["paths"]).iter().filter_map(Value::as_str);
-        (what, paths.map(Into::into).collect())
+    const CRYPTODISK: &str = "GRUB_ENABLE_CRYPTODISK";
+    const MENU: &str = "/boot/grub/grub.cfg";
+
+    /// The open point of a layout.  Others of the same code have another source.
+    fn point(v: &Value) -> Option<&Value> {
+        let source = "the files and parts of the log that are named";
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        all.find(|o| o.get_str("source") == Some(source))
     }
 
-    fn is(f: &Facts, what: &str, paths: &[&str]) {
-        assert_eq!(
-            said(f),
-            (
-                vec![what.to_string()],
-                paths.iter().map(|p| (*p).into()).collect()
-            )
-        );
+    /// The open point's texts and its paths, each in their order.
+    #[track_caller]
+    fn says_with(f: &Facts, set: &[&str], texts: &[&str], paths: &[&str]) {
+        // autorewritten
+        let v = made(f, set);
+        let Some(o) = point(&v) else {
+            assert_eq!((texts, paths), (&[][..], &[][..]), "nothing is said");
+            return;
+        };
+        let what = format!("not known: {}", texts.join("; "));
+        assert_eq!(o.get_str("what"), Some(&what[..]));
+        let all = o.arr_at(&["paths"]).iter();
+        let all: Vec<&str> = all.filter_map(Value::as_str).collect();
+        assert_eq!(all, paths);
+    }
+
+    #[track_caller]
+    fn says(f: &Facts, text: &str, path: &str) {
+        says_with(f, &[], &[text], &[path]);
+    }
+
+    #[track_caller]
+    fn silent(f: &Facts) {
+        says_with(f, &[], &[], &[]);
+    }
+
+    /// A changed one: `with(deb, |f| ..)`.
+    fn with(machine: fn() -> Facts, change: impl FnOnce(&mut Facts)) -> Facts {
+        let mut f = machine();
+        change(&mut f);
+        f
+    }
+
+    fn drop_in(f: &mut Facts, name: &str, file: Found<Shell>) {
+        f.grub_drop_ins.insert(name.into(), file);
+    }
+
+    /// `vdb`, with PART alone on it.
+    fn second_disk(f: &mut Facts, part: &str) {
+        let id = "aaaaaaaa-cf12-462e-ac15-9e95ec9245a6";
+        here(&mut f.partitions).push(("vdb1".into(), 781_312));
+        here(&mut f.fdisk)[1] = disk("/dev/vdb", 10 << 30, TableKind::Gpt, id, &[part]);
+    }
+
+    #[test]
+    fn a_whole_backup_lacks_nothing() {
+        for f in [deb(), ubuefi(), rlvm()] {
+            silent(&f);
+        }
+    }
+
+    /// Something of every kind at once: one point, in the order of the sources.
+    #[test]
+    fn all_of_it_is_one_open_point() {
+        // autorewritten
+        let mut f = ubuefi();
+        f.hostname = bad("damaged");
+        here(&mut f.os_release).remove("VERSION_CODENAME");
+        f.default_grub = bad("damaged");
+        f.grub_cfg.insert(MENU.into(), bad("damaged"));
+        f.resume = bad("damaged");
+        f.mounts = bad("damaged");
+        f.swaps = Found::Absent;
+        f.df = Found::Absent;
+        f.esps[0].files[0].sha256 = None;
+        let files = [
+            "the machine's name (/etc/hostname can't be used)",
+            "the name of the system's version, VERSION_CODENAME (/etc/os-release doesn't say)",
+            "what GRUB's menu calls the system, GRUB_DISTRIBUTOR (/etc/default/grub can't be used)",
+            "whether GRUB can open encrypted disks, GRUB_ENABLE_CRYPTODISK (/etc/default/grub \
+             can't be used)",
+            "the language of GRUB's menu, which will be English (/boot/grub/grub.cfg can't be used)",
+            "where a hibernated system is looked for, RESUME (/etc/initramfs-tools/conf.d/resume \
+             can't be used)",
+        ];
+        let log = [
+            "with which options the file systems were mounted, so `load` goes by /etc/fstab's \
+             alone (the list of mounts in Mondo's log can't be used)",
+            "which swap was in use (the list of swaps in Mondo's log isn't in the backup)",
+            "how full vda2 was, so `load` can't tell beforehand whether the files fit on a \
+             smaller disk (the list of `df` in Mondo's log isn't in the backup)",
+            "how much of vda2 is kept for root: 5 % now, as mke2fs does it (the list of `df` in \
+             Mondo's log isn't in the backup)",
+            "how the FAT on vda1 was made, so mkfs.fat decides on the size of its clusters (`df` \
+             in Mondo's log doesn't tell)",
+        ];
+        let copies = "which loaders on /boot/efi are copies of each other (EFI/BOOT/BOOTX64.EFI \
+                      can't be read)";
+        // GRUB's two settings have one path.
+        let paths = [
+            "/host/hostname",
+            "/os/version_codename",
+            "/boot/grub/default_grub",
+            "/boot/grub/grub_cfg/lang",
+            "/boot/initramfs/resume",
+            "/storage/mounts",
+            "/storage/swaps",
+            "/storage/disks/0/partitions/1/content/free_blocks",
+            "/storage/disks/0/partitions/1/content/reserved_blocks",
+            "/storage/disks/0/partitions/0/content/sectors_per_cluster",
+            "/boot/esps/0/contents/files",
+        ];
+        says_with(&f, &[], &[&files[..], &log, &[copies]].concat(), &paths);
+
+        let v = made(&f, &[]);
+        let own = point(&v).unwrap();
+        assert_eq!(own.get_str("code"), Some("not_known"));
+        let why = "nothing else in the backup says it";
+        assert_eq!(own.get_str("why"), Some(why));
+    }
+
+    /// That there is no log is said elsewhere, once.
+    #[test]
+    fn without_any_log_its_parts_are_not_blamed() {
+        // autorewritten
+        let v = made(&no_log(deb()), &[]);
+        let what = point(&v).unwrap().get_str("what").unwrap();
+        let texts: Vec<&str> = what.split("; ").collect();
+        let want = [
+            "not known: with which options the file systems were mounted, so `load` goes by \
+             /etc/fstab's alone",
+            "which swap was in use",
+            "how full vda1, vda3 were, so `load` can't tell beforehand whether the files fit on a \
+             smaller disk",
+            "how much of vda1, vda3 is kept for root: 5 % now, as mke2fs does it",
+        ];
+        assert_eq!(texts, want);
+    }
+
+    #[test]
+    fn the_machines_name() {
+        let what = "the machine's name (/etc/hostname isn't in the backup)";
+        let f = with(deb, |f| f.hostname = Found::Absent);
+        says(&f, what, "/host/hostname");
+    }
+
+    #[test]
+    fn the_systems_version() {
+        // autorewritten
+        let (key, path) = ("VERSION_CODENAME", "/os/version_codename");
+        let what = "the name of the system's version, VERSION_CODENAME (/etc/os-release doesn't \
+                    say)";
+        let mut f = deb();
+        here(&mut f.os_release).remove(key);
+        says(&f, what, path);
+        // The line is there, and empty.
+        here(&mut f.os_release).insert(key.into(), String::new());
+        says(&f, what, path);
+
+        // All others are refused without this one.
+        let (key, path) = ("VERSION_ID", "/os/version_id");
+        let what = "the system's version, VERSION_ID (/etc/os-release doesn't say)";
+        let mut f = deb();
+        here(&mut f.os_release).insert("ID".into(), "kali".into());
+        silent(&f);
+        here(&mut f.os_release).remove(key);
+        says(&f, what, path);
+        here(&mut f.os_release).insert(key.into(), String::new());
+        says(&f, what, path);
+
+        // The user has named the system: what `os_release` has then is no file's.
+        let f = with(deb, |f| f.os_release = Found::Absent);
+        let what = "the name of the system's version, VERSION_CODENAME (no os-release says it)";
+        says_with(&f, &["os=debian:12"], &[what], &["/os/version_codename"]);
+    }
+
+    #[test]
+    fn what_grubs_menu_calls_the_system() {
+        // autorewritten
+        let says = |f: &Facts, why: &str| {
+            let what = format!("what GRUB's menu calls the system, GRUB_DISTRIBUTOR ({why})");
+            says(f, &what, "/boot/grub/default_grub");
+        };
+        let mut f = ubuefi();
+        here(&mut f.default_grub).remove("GRUB_DISTRIBUTOR");
+        says(&f, "/etc/default/grub doesn't say");
+        // The main file is blamed, also where there is only another one.
+        f.default_grub = Found::Absent;
+        drop_in(&mut f, "a.cfg", shell(&[]));
+        says(&f, "/etc/default/grub isn't in the backup");
+        drop_in(&mut f, "a.cfg", shell(&[("GRUB_DISTRIBUTOR", "Mint")]));
+        silent(&f);
+        // An empty name is one too.
+        f.default_grub = shell(&[("GRUB_DISTRIBUTOR", "")]);
+        f.grub_drop_ins.clear();
+        silent(&f);
+    }
+
+    /// A file that can't be used, and is read after the one with a setting, could have
+    /// another.
+    #[test]
+    fn a_later_file_of_grubs_that_can_not_be_used() {
+        // autorewritten
+        let distributor = "what GRUB's menu calls the system, GRUB_DISTRIBUTOR";
+        let cryptodisk = "whether GRUB can open encrypted disks, GRUB_ENABLE_CRYPTODISK";
+        let mut f = ubuefi();
+        drop_in(&mut f, "a.cfg", bad("damaged"));
+        drop_in(&mut f, "b.cfg", shell(&[("GRUB_DISTRIBUTOR", "Mint")]));
+        let path = "/boot/grub/default_grub";
+        let what = format!("{cryptodisk} (/etc/default/grub.d/a.cfg can't be used)");
+        says(&f, &what, path);
+        drop_in(&mut f, "c\\d.cfg", bad("damaged"));
+        let why = r"(/etc/default/grub.d/c\\d.cfg can't be used)";
+        let what = [distributor, cryptodisk].map(|w| format!("{w} {why}"));
+        says_with(&f, &[], &[&what[0], &what[1]], &[path]);
     }
 
     /// A line that isn't understood takes a value away only if the file has it.
     #[test]
     fn a_setting_of_grubs_in_a_line_that_is_not_understood_is_told() {
-        const KEY: &str = "GRUB_ENABLE_CRYPTODISK";
+        // autorewritten
         let of = |main: &str, over: &str| {
             let mut b = fixture::load("ubuefi");
             for (name, text) in [
@@ -422,132 +618,266 @@ mod tests {
                 b.names.kept.insert(name.into(), Some(1));
                 b.files.insert(name.into(), Small::Bytes(text.into()));
             }
-            let v = make::make(&facts::read(&b), &Answers::default()).unwrap();
-            let own = v.at(&["boot", "grub", "default_grub"]).unwrap().clone();
-            let all = v.arr_at(&["mondo", "open"]).iter();
-            let mut texts = all.filter(|o| o.get_str("code") == Some("not_known"));
-            let text = texts.next().and_then(|o| o.get_str("what"));
-            (own.compact(), text.unwrap_or_default().to_string())
+            let v = made(&facts::read(&b), &[]);
+            let text = point(&v).and_then(|o| o.get_str("what"));
+            let text = text.unwrap_or_default().to_string();
+            (at(&v, "/boot/grub/default_grub").compact(), text)
         };
-        let (main, over) = ("GRUB_DISTRIBUTOR=Mint\n", format!("{KEY}=y \\\n"));
-        let (own, text) = of(main, &over);
+        let main = "GRUB_DISTRIBUTOR=Mint\n";
+        let (own, text) = of(main, &format!("{CRYPTODISK}=y \\\n"));
         assert_eq!(own, r#"{"GRUB_DISTRIBUTOR":"Mint"}"#);
         let want = "not known: whether GRUB can open encrypted disks, GRUB_ENABLE_CRYPTODISK \
                     (/etc/default/grub.d/x.cfg can't be used)";
         assert_eq!(text, want);
+
         // Another setting of that file, or a comment, is no reason to drop it.
-        let main = format!("{main}{KEY}=y\n");
-        for over in [
-            "GRUB_TIMEOUT=5 \\\n".to_string(),
-            format!("#{KEY}=n\nGRUB_X=1 \\\n"),
-        ] {
+        let main = format!("{main}{CRYPTODISK}=y\n");
+        let odd_timeout = "GRUB_TIMEOUT=5 \\\n".to_string();
+        let comment = format!("#{CRYPTODISK}=n\nGRUB_X=1 \\\n");
+        for over in [odd_timeout, comment] {
             let (own, text) = of(&main, &over);
-            assert_eq!(
-                own,
-                r#"{"GRUB_DISTRIBUTOR":"Mint","GRUB_ENABLE_CRYPTODISK":"y"}"#
-            );
-            assert_eq!(text, "");
+            let want = r#"{"GRUB_DISTRIBUTOR":"Mint","GRUB_ENABLE_CRYPTODISK":"y"}"#;
+            assert_eq!((&own[..], &text[..]), (want, ""));
         }
+
         // The first file itself; what is after it has the last word.
-        let odd = format!("{main}{KEY}=y \\\n");
-        assert!(of(&odd, "").1.contains("(/etc/default/grub can't be used)"));
-        let (own, text) = of(&odd, &format!("GRUB_DISTRIBUTOR=Mint\n{KEY}=n\n"));
-        assert_eq!(
-            (own.contains(r#""GRUB_ENABLE_CRYPTODISK":"n""#), &text[..]),
-            (true, "")
-        );
+        let odd = format!("{main}{CRYPTODISK}=y \\\n");
+        let (_, text) = of(&odd, "");
+        assert!(text.contains("(/etc/default/grub can't be used)"), "{text}");
+        let (own, text) = of(&odd, &format!("GRUB_DISTRIBUTOR=Mint\n{CRYPTODISK}=n\n"));
+        assert!(own.contains(r#""GRUB_ENABLE_CRYPTODISK":"n""#), "{own}");
+        assert_eq!(text, "");
     }
 
     #[test]
-    fn a_whole_backup_lacks_nothing() {
-        for f in [deb(), ubuefi(), rlvm()] {
-            assert_eq!(said(&f).0, [""; 0]);
+    fn the_language_of_grubs_menu() {
+        // autorewritten
+        let says = |f: &Facts, why: &str| {
+            let what = format!(
+                "the language of GRUB's menu, which will be English (/boot/grub/grub.cfg {why})"
+            );
+            says(f, &what, "/boot/grub/grub_cfg/lang");
+        };
+        let mut f = ubuefi();
+        f.grub_cfg.insert(MENU.into(), bad("damaged"));
+        says(&f, "can't be used");
+        // There is a line for it, but its language can't be used.
+        let mut f = ubuefi();
+        let menu = here(f.grub_cfg.get_mut(MENU).unwrap());
+        (menu.lang, menu.lang_odd) = (None, true);
+        says(&f, "doesn't say");
+    }
+
+    /// Without the file nothing was set; with it, something was.
+    #[test]
+    fn where_a_hibernated_system_is_looked_for() {
+        // autorewritten
+        silent(&with(deb, |f| f.resume = Found::Absent));
+        for (resume, why) in [
+            (shell(&[("RESUME", "")]), "doesn't say"),
+            (shell(&[]), "doesn't say"),
+            (bad("damaged"), "can't be used"),
+        ] {
+            let what = format!(
+                "where a hibernated system is looked for, RESUME \
+                 (/etc/initramfs-tools/conf.d/resume {why})"
+            );
+            let f = with(deb, |f| f.resume = resume);
+            says(&f, &what, "/boot/initramfs/resume");
         }
     }
 
-    #[test]
-    fn what_a_file_would_say() {
-        let mut f = deb();
-        f.hostname = Found::Absent;
-        let what = "the machine's name (/etc/hostname isn't in the backup)";
-        is(&f, what, &["/host/hostname"]);
-        let mut f = ubuefi();
-        here(&mut f.default_grub).remove("GRUB_DISTRIBUTOR");
-        let what = "what GRUB's menu calls the system, GRUB_DISTRIBUTOR (/etc/default/grub \
-                    doesn't say)";
-        is(&f, what, &["/boot/grub/default_grub"]);
-        // A file that is read after it could have another one.
-        let mut f = ubuefi();
-        let own = shell(&[("GRUB_DISTRIBUTOR", "Mint")]);
-        f.grub_drop_ins = [("b.cfg".into(), own), ("a.cfg".into(), bad("damaged"))].into();
-        let what = "whether GRUB can open encrypted disks, GRUB_ENABLE_CRYPTODISK \
-                    (/etc/default/grub.d/a.cfg can't be used)";
-        is(&f, what, &["/boot/grub/default_grub"]);
-        f.grub_drop_ins.insert("c.cfg".into(), bad("damaged"));
-        let what = [
-            "what GRUB's menu calls the system, GRUB_DISTRIBUTOR (/etc/default/grub.d/c.cfg \
-             can't be used)",
-            &what.replace("a.cfg", "c.cfg"),
-        ];
-        let paths = vec!["/boot/grub/default_grub".to_string()];
-        assert_eq!(said(&f), (what.map(String::from).to_vec(), paths));
-        let mut f = ubuefi();
-        *f.grub_cfg.get_mut("/boot/grub/grub.cfg").unwrap() = bad("damaged");
-        let (what, paths) = said(&f);
-        assert!(what[0].starts_with("the language of GRUB's menu, which will be English"));
-        assert_eq!(paths, ["/boot/grub/grub_cfg/lang"]);
-        // Only Debian's family has the name of a version.
-        let mut f = deb();
-        here(&mut f.os_release).remove("VERSION_CODENAME");
-        let what = "the name of the system's version, VERSION_CODENAME (/etc/os-release \
-                    doesn't say)";
-        is(&f, what, &["/os/version_codename"]);
-        // The line is there, and empty.
-        here(&mut f.os_release).insert("VERSION_CODENAME".into(), String::new());
-        is(&f, what, &["/os/version_codename"]);
-        // All others are refused without it.
-        let mut f = deb();
-        here(&mut f.os_release).insert("ID".into(), "kali".into());
-        assert_eq!(said(&f).0, [""; 0]);
-        here(&mut f.os_release).remove("VERSION_ID");
-        let what = "the system's version, VERSION_ID (/etc/os-release doesn't say)";
-        is(&f, what, &["/os/version_id"]);
-        here(&mut f.os_release).insert("VERSION_ID".into(), String::new());
-        is(&f, what, &["/os/version_id"]);
-        // Without the file nothing was set; with it, something was.
-        let mut f = deb();
-        f.resume = Found::Absent;
-        assert_eq!(said(&f).0, [""; 0]);
-        f.resume = shell(&[("RESUME", "")]);
-        let what = "where a hibernated system is looked for, RESUME \
-                    (/etc/initramfs-tools/conf.d/resume doesn't say)";
-        is(&f, what, &["/boot/initramfs/resume"]);
+    #[track_caller]
+    fn not_mounted(f: &Facts, what: &str) {
+        let text = format!(
+            "with which options these were mounted: {what} (Mondo's log doesn't have them so)"
+        );
+        says(f, &text, "/storage/mounts");
+    }
+
+    fn unmount(f: &mut Facts, target: &str) {
+        here(&mut f.mounts).retain(|m| m.target != target);
     }
 
     #[test]
-    fn what_the_log_would_say() {
+    fn a_file_system_that_was_not_mounted() {
+        // autorewritten
         let mut f = deb();
-        here(&mut f.mounts).retain(|m| m.target != "/boot");
-        let what = "with which options these were mounted: vda1 at /boot (Mondo's log doesn't \
-                    have them so)";
-        is(&f, what, &["/storage/mounts"]);
+        unmount(&mut f, "/boot");
+        not_mounted(&f, "vda1 at /boot");
         // Nobody asked for it, so it wasn't mounted.
+        for (options, by_hand) in [("rw,noauto", true), ("noautox", false), ("x-noauto", false)] {
+            here(&mut f.fstab)[1].options = options.into();
+            if by_hand {
+                silent(&f);
+            } else {
+                not_mounted(&f, "vda1 at /boot");
+            }
+        }
+        // It was, but at another place.
         here(&mut f.fstab)[1].options = "noauto".into();
-        assert_eq!(said(&f).0, [""; 0]);
+        mount(&mut f, "/dev/vda1 /mnt/a\\1 ext4 rw");
+        mount(&mut f, "/dev/vda1 /mnt/b ext4 rw");
+        not_mounted(&f, r"vda1 at /boot, but at /mnt/a\\1, /mnt/b");
 
+        // A list without a line is one all the same.
+        let f = with(rlvm, |f| f.mounts = Found::Here(Vec::new()));
+        not_mounted(&f, "rl_rocky10-lvm/root at /, vda2 at /boot");
+    }
+
+    /// Each subvolume of a btrfs is mounted for itself.
+    #[test]
+    fn a_subvolume_that_was_not_mounted() {
+        let of = |options: &str| {
+            on_btrfs(&[
+                ("/", "subvol=@", "subvolid=256,subvol=/@"),
+                ("/data\\1", options, ""),
+            ])
+        };
+        silent(&of("subvol=@data,noauto"));
+        not_mounted(&of("subvol=@data"), r"vda3 at /data\\1, but at /");
+    }
+
+    #[track_caller]
+    fn idle_swap(f: &Facts, what: &str, has: &str) {
+        let text = format!("whether {what} was in use as swap (Mondo's log has {has})");
+        says(f, &text, "/storage/swaps");
+    }
+
+    #[test]
+    fn a_swap_device_that_was_not_in_use() {
+        // autorewritten
         let mut f = deb();
         here(&mut f.swaps)[0].path = "/dev/vdx2".into();
-        let what = "whether /dev/vda2 was in use as swap (Mondo's log has the partition \
-                    /dev/vdx2)";
-        is(&f, what, &["/storage/swaps"]);
+        idle_swap(&f, "/dev/vda2", "the partition /dev/vdx2");
+        here(&mut f.swaps).clear();
+        idle_swap(&f, "/dev/vda2", "none");
+        // Its line in fstab is for the same device, which is told once.
+        here(&mut f.fstab)[2].spec = "/dev/vda2".into();
+        idle_swap(&f, "/dev/vda2", "none");
 
+        // One on a disk that isn't made is of no interest.
         let mut f = deb();
-        f.df = Found::Absent;
-        let (what, paths) = said(&f);
-        assert!(what[0].starts_with("how full vda1, vda3 were"), "{what:?}");
-        assert!(what[1].starts_with("how much of vda1, vda3 is kept for root: 5 % now"));
-        let at = |n: u8, key: &str| format!("/storage/disks/0/partitions/{n}/content/{key}");
-        let of = |key: &str| [at(0, key), at(2, key)];
-        assert_eq!(paths, [of("free_blocks"), of("reserved_blocks")].concat());
+        row(&mut f, "/dev/vdb1 swap swap 781312");
+        second_disk(&mut f, "1 2048 1562624 Linux swap");
+        says_with(&f, &["vdb.use=no"], &[], &[]);
+
+        // The log can have another name for it.
+        let mut f = rlvm();
+        here(&mut f.swaps)[0].path = "/dev/rl_rocky10-lvm/swap".into();
+        silent(&f);
+    }
+
+    #[test]
+    fn a_swap_file_that_was_not_in_use() {
+        // autorewritten
+        let mut f = ubuefi();
+        // Neither is a device of the layout, and that doesn't make them the same.
+        here(&mut f.swaps)[0].path = "/other\\1".into();
+        idle_swap(&f, "/swap.img", r"the file /other\\1");
+        line(&mut f, "/more\\1 none swap sw");
+        idle_swap(&f, r"/swap.img, /more\\1", r"the file /other\\1");
+        here(&mut f.fstab).pop();
+        here(&mut f.fstab).last_mut().unwrap().options = "sw,noauto".into();
+        silent(&f);
+        // What is bound to another place is a path too, and no swap.
+        let mut f = ubuefi();
+        line(&mut f, "/srv /export none bind");
+        silent(&f);
+    }
+
+    const DF: &str = "(the list of `df` in Mondo's log isn't in the backup)";
+
+    fn how_full(on: &str) -> String {
+        format!(
+            "how full {on}, so `load` can't tell beforehand whether the files fit on a smaller \
+             disk {DF}"
+        )
+    }
+
+    fn kept_for_root(on: &str) -> String {
+        format!("how much of {on} is kept for root: 5 % now, as mke2fs does it {DF}")
+    }
+
+    #[test]
+    fn how_full_the_file_systems_were() {
+        // autorewritten
+        let f = with(deb, |f| f.df = Found::Absent);
+        let paths = [
+            "/storage/disks/0/partitions/0/content/free_blocks",
+            "/storage/disks/0/partitions/2/content/free_blocks",
+            "/storage/disks/0/partitions/0/content/reserved_blocks",
+            "/storage/disks/0/partitions/2/content/reserved_blocks",
+        ];
+        let (full, kept) = (how_full("vda1, vda3 were"), kept_for_root("vda1, vda3"));
+        says_with(&f, &[], &[&full, &kept], &paths);
+        // Of a new size the old numbers say nothing.
+        let (full, kept) = (how_full("vda1 was"), kept_for_root("vda1"));
+        let set = ["vda3.sectors=26000000"];
+        says_with(&f, &set, &[&full, &kept], &[paths[0], paths[2]]);
+
+        // XFS keeps nothing for root.
+        let f = with(rlvm, |f| f.df = Found::Absent);
+        let full = how_full("rl_rocky10-lvm/root, vda2 were");
+        let paths = [
+            "/storage/dm_devices/0/content/free_blocks",
+            "/storage/disks/0/partitions/1/content/free_blocks",
+        ];
+        says_with(&f, &[], &[&full], &paths);
+    }
+
+    #[test]
+    fn how_a_fat_was_made() {
+        // autorewritten
+        let what = "how the FAT on vda1 was made, so mkfs.fat decides on the size of its clusters \
+                    (`df` in Mondo's log doesn't tell)";
+        let bits = "/storage/disks/0/partitions/0/content/fat_bits";
+        let cluster = "/storage/disks/0/partitions/0/content/sectors_per_cluster";
+        let mut f = ubuefi();
+        here(&mut f.df).retain(|r| r.target != "/boot/efi");
+        says(&f, what, cluster);
+        // Of a new size too, and one too small for a guess has no bits either.
+        let set = ["vda1.sectors=100000"];
+        says_with(&f, &set, &[what], &[bits, cluster]);
+    }
+
+    /// `ubuefi` with another ESP at `/efi`, that stands first in the facts and second in
+    /// the layout.
+    fn two_esps() -> Facts {
+        // autorewritten
+        let mut f = ubuefi();
+        row(&mut f, "/dev/vdb1 /efi vfat 781312 AF75-11F7");
+        line(&mut f, "UUID=AF75-11F7 /efi vfat defaults");
+        mount(&mut f, "/dev/vdb1 /efi vfat rw");
+        free(&mut f, "/dev/vdb1", "/efi", 779_748, 6288, 773_460);
+        inodes(&mut f, "/dev/vdb1", 0, 0);
+        below(&mut f, "efi", 8);
+        second_disk(&mut f, "1 2048 1562624 EFI System");
+        let second = Esp {
+            mount: "/efi".into(),
+            files: vec![loader("EFI/a\\b/grubx64.efi", 1, "00")],
+            ..Esp::default()
+        };
+        f.esps.insert(0, second);
+        f
+    }
+
+    #[test]
+    fn loaders_that_can_not_be_read() {
+        // autorewritten
+        // Files that are no loaders are never read.
+        let mut f = two_esps();
+        silent(&f);
+        let first = "which loaders on /boot/efi are copies of each other (EFI/ubuntu/grubx64.efi, \
+                     EFI/ubuntu/shimx64.efi can't be read)";
+        // A size alone tells no copy.
+        f.esps[1].files[5].sha256 = None;
+        f.esps[1].files[7].sha256 = None;
+        says(&f, first, "/boot/esps/0/contents/files");
+        f.esps[0].files[0].sha256 = None;
+        let second = "which loaders on /efi are copies of each other (EFI/a\\\\b/grubx64.efi can't \
+                      be read)";
+        let paths = [0, 1].map(|k| format!("/boot/esps/{k}/contents/files"));
+        says_with(&f, &[], &[first, second], &[&paths[0], &paths[1]]);
     }
 }

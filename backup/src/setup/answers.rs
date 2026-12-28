@@ -107,38 +107,50 @@ fn bad(text: impl Into<String>) -> Stop {
     Stop::new(Exit::Usage, "bad_answers", text)
 }
 
+// AT is where V is in the file (`disks.record[0]`): an error says it.
+// A key whose value is null is there: only one left out has its default.
+
+/// V is an object with ALLOWED keys only.
 fn keys(v: &Value, at: &str, allowed: &[&str]) -> Result<(), String> {
     let Some(o) = v.as_object() else {
         return Err(format!("{at}: not an object"));
     };
-    for (k, _) in o {
-        if !allowed.contains(&k.as_str()) {
-            return Err(format!("{at}: unknown key {k:?}"));
-        }
+    match o.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
+        Some((k, _)) => Err(format!("{at}: unknown key {k:?}")),
+        None => Ok(()),
     }
-    Ok(())
 }
 
+/// V: a string, not empty, no control characters.  Taken as it is: spaces
+/// around it stay.
 fn text(v: &Value, at: &str) -> Result<String, String> {
-    match v.as_str() {
-        Some(s) if !s.is_empty() && !s.chars().any(char::is_control) => Ok(s.to_string()),
-        Some("") => Err(format!("{at}: empty")),
-        Some(s) => Err(format!("{at}: a control character in {s:?}")),
-        None => Err(format!("{at}: not a string")),
+    // autorewritten
+    let Some(s) = v.as_str() else {
+        return Err(format!("{at}: not a string"));
+    };
+    if s.is_empty() {
+        return Err(format!("{at}: empty"));
     }
+    if s.contains(char::is_control) {
+        return Err(format!("{at}: a control character in {s:?}"));
+    }
+    Ok(s.to_string())
 }
 
+/// V: a list of strings, each as `text` takes it and there once.  No V (its
+/// key left out) is an empty list.
 fn strings(v: Option<&Value>, at: &str) -> Result<Vec<String>, String> {
+    // autorewritten
     let Some(v) = v else {
         return Ok(Vec::new());
     };
-    let Some(a) = v.as_array() else {
+    let Some(items) = v.as_array() else {
         return Err(format!("{at}: not a list"));
     };
-    let out = a
+    let out = items
         .iter()
         .enumerate()
-        .map(|(i, s)| text(s, &format!("{at}[{i}]")))
+        .map(|(i, item)| text(item, &format!("{at}[{i}]")))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, s) in out.iter().enumerate() {
         if out[..i].contains(s) {
@@ -148,6 +160,7 @@ fn strings(v: Option<&Value>, at: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// V's KEY: true or false, DEFAULT when left out.
 fn flag(v: &Value, key: &str, default: bool) -> Result<bool, String> {
     match v.get(key) {
         None => Ok(default),
@@ -156,17 +169,16 @@ fn flag(v: &Value, key: &str, default: bool) -> Result<bool, String> {
     }
 }
 
+/// V's KEY: an absolute path, None when left out.
 fn path(v: &Value, key: &str) -> Result<Option<PathBuf>, String> {
-    match v.get(key) {
-        None => Ok(None),
-        Some(p) => {
-            let p = text(p, key)?;
-            if !p.starts_with('/') {
-                return Err(format!("{key}: {p:?} isn't an absolute path"));
-            }
-            Ok(Some(PathBuf::from(p)))
-        }
+    let Some(p) = v.get(key) else {
+        return Ok(None);
+    };
+    let p = text(p, key)?;
+    if !p.starts_with('/') {
+        return Err(format!("{key}: {p:?} isn't an absolute path"));
     }
+    Ok(Some(p.into()))
 }
 
 impl Answers {

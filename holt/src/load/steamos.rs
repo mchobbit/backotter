@@ -75,6 +75,11 @@ fn slot<'a>(st: &'a Value, x: &str) -> Option<&'a Value> {
     slots.find(|v| v.get_str("slot") == Some(x))
 }
 
+/// Whether slot X's part of the dump has `true` at PATH.
+fn slot_says(st: &Value, x: &str, path: &[&str]) -> bool {
+    slot(st, x).is_some_and(|v| yes(v, path))
+}
+
 /// Slot X's boot record's own loader, as the dump found it: the value, and
 /// whether it was a program on that slot's efi partition (None: the record
 /// names none, or the dump is from before bko-holt looked).
@@ -571,128 +576,68 @@ impl Builder<'_> {
     /// What version 1 doesn't restore on `SteamOS` (plan problems), and
     /// what the plan should say (notes).
     fn steamos_problems(&mut self, st: &Value) {
-        let slf = self_slot(st).unwrap_or_default();
-        let missing: Vec<&str> = LABELS
-            .iter()
-            .copied()
-            .filter(|l| role(st, l).is_none())
-            .collect();
+        // autorewritten
+        self.steamos_role_problems(st);
+        self.steamos_unread_problems(st);
+        self.steamos_layout_problems(st);
+        self.steamos_state_problems(st);
+        self.steamos_option_problems();
+        self.steamos_selected_problems(st);
+        for x in SLOTS {
+            self.steamos_grub_problems(st, x);
+            self.steamos_read_only_problems(st, x);
+        }
+        if yes(st, &["pending", "sync_trigger"]) {
+            self.notes.push("SteamOS: an update waited for its reboot when the dump was made, and the shutdown would have copied the running slot's /var changes into the other slot's once more: the restored other slot has its /var as it was before that".into());
+        }
+        let mut entries = self.layout.arr(&["boot", "efi", "entries"]).iter();
+        let steamcl = entries.any(|e| {
+            e.get_str("file")
+                .is_some_and(|f| f.to_ascii_lowercase().ends_with("steamcl.efi"))
+        });
+        if !steamcl && !self.opts.no_nvram {
+            self.notes.push("SteamOS: the source's firmware had no entry for steamcl.efi, so none is made: the restored disk boots by the ESP's efi/boot/bootx64.efi, as the source did".into());
+        }
+    }
+
+    /// A partition or its PARTUUID missing; dm-verity.
+    fn steamos_role_problems(&mut self, st: &Value) {
+        // autorewritten
+        let mut missing = LABELS.to_vec();
+        missing.retain(|l| role(st, l).is_none());
         if !missing.is_empty() {
             self.problems.push(format!("SteamOS: the source's disk has no partition named {}: version 1 restores the whole layout of two slots only (not the recovery image's single slot)", missing.join(", ")));
         }
         for l in LABELS {
-            if role(st, l).is_some_and(|r| s(r, "partuuid").is_none_or(|u| u.is_empty())) {
+            let Some(r) = role(st, l) else { continue };
+            if r.get_str("partuuid").unwrap_or_default().is_empty() {
                 self.problems.push(format!(
                     "SteamOS: the dump has no PARTUUID of {l}, which the partsets name"
                 ));
             }
         }
-        let verity: Vec<String> = strs(st.get("other_partitions"))
-            .into_iter()
-            .filter(|l| l.starts_with("verity-"))
-            .collect();
-        let hashed: Vec<String> = SLOTS
-            .iter()
-            .filter(|x| slot(st, x).is_some_and(|v| yes(v, &["roothash"])))
-            .map(|x| format!("efi-{x}'s SteamOS/roothash"))
-            .collect();
-        if !verity.is_empty() || !hashed.is_empty() {
-            self.problems.push(format!("SteamOS with dm-verity ({}) isn't restored in version 1: a rootfs restored as files has another hash", [verity, hashed].concat().join(", ")));
+        let mut verity = strs(st.get("other_partitions"));
+        verity.retain(|l| l.starts_with("verity-"));
+        for x in SLOTS {
+            if slot_says(st, x, &["roothash"]) {
+                verity.push(format!("efi-{x}'s SteamOS/roothash"));
+            }
         }
+        if !verity.is_empty() {
+            self.problems.push(format!("SteamOS with dm-verity ({}) isn't restored in version 1: a rootfs restored as files has another hash", verity.join(", ")));
+        }
+    }
+
+    /// What the dump didn't read.  While an update ran it left the other
+    /// slot out by itself, so that alone is said then.
+    fn steamos_unread_problems(&mut self, st: &Value) {
         if yes(st, &["mounts_skipped"]) || yes(st, &["pending", "rauc_active"]) {
             self.problems.push("SteamOS: an update was being written when the dump was made (rauc.service was active): the other slot was half-written and wasn't read; dump and back up again once it has finished".into());
-        } else {
-            let unread = unread(st);
-            if !unread.is_empty() {
-                self.problems.push(format!("SteamOS: the dump couldn't read {} (not run as root, or its read-only mount failed), so the plan can't tell whether the system can be restored; dump again as root", unread.join(", ")));
-            }
+            return;
         }
-        self.steamos_layout_problems(st);
-        if yes(st, &["esp", "factory_reset"]) {
-            self.problems.push(format!("SteamOS: a factory reset was asked for on the source ({} in the ESP's {}): the restored system would erase itself at its first boot; boot the source, or remove the request, and back up again", strs(st.at(&["esp", "factory_reset_files"])).join(", "), crate::steamos::FACTORY_RESET));
-        }
-        let dirlock: Vec<String> = SLOTS
-            .iter()
-            .filter(|x| slot(st, x).is_some_and(|v| yes(v, &["dirlock"])))
-            .map(|x| format!("var-{x}"))
-            .collect();
-        if !dirlock.is_empty() {
-            self.problems.push(format!("SteamOS: dirlock has policies ({}): a home encrypted with fscrypt isn't restored in version 1 (a backup of files loses its encryption policy)", dirlock.join(", ")));
-        }
-        let fsid = |x: &str| role(st, &format!("rootfs-{x}")).and_then(|r| s(r, "uuid"));
-        if let (Some(a), Some(b)) = (fsid("A"), fsid("B")) {
-            if a.eq_ignore_ascii_case(&b) {
-                self.problems.push(format!("SteamOS: rootfs-A and rootfs-B have one fsid ({a}): GRUB's search finds either, and no backup can tell them apart; update the source once (it writes the other slot anew), and back up again"));
-            }
-        }
-        if !self.layout.uefi() {
-            self.problems
-                .push("SteamOS with BIOS boot isn't restored: it boots UEFI only".into());
-        }
-        let opt = [
-            ("--new-uuids", self.opts.new_uuids),
-            ("--fit-largest", self.opts.fit_largest.is_some()),
-            ("--fit", !self.opts.fits.is_empty()),
-            ("--new-machine", self.opts.new_machine),
-        ];
-        for (o, _) in opt.iter().filter(|(_, on)| *on) {
-            self.problems.push(not_with(o));
-        }
-        if slot(st, &slf).is_some_and(|v| {
-            yes(v, &["read", "rootfs"]) && v.get("manifest").is_none_or(Value::is_null)
-        }) {
-            self.problems.push(format!("SteamOS: the source has no /{MARKER}, the file the boot stage's gate and `load status` take to mean the restore is done: a layout bko-holt hasn't seen"));
-        }
-        let selected = st
-            .at(&["esp", "selected"])
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        match selected.as_deref() {
-            None if SLOTS.iter().any(|x| st.at(&["esp", "confs", x]).is_some_and(|c| !c.is_null())) => self.problems.push("SteamOS: no slot has both a boot record and a loader (a valid EFI program: EFI/steamos/grubx64.efi on its efi partition, or the record's own), so steamcl boots nothing on the source".into()),
-            None if st.get("esp").is_some_and(|e| !e.is_null()) => self.problems.push("SteamOS: the dump found no boot records (SteamOS/conf/A.conf and B.conf on the ESP), which steamcl boots by".into()),
-            Some(x) if x != slf => self.notes.push(format!("SteamOS: the source's boot records select slot {x}, not {slf}, the slot it was running (an update had finished and not been rebooted into, or a switch of slots was asked for): the restored system boots {x} first, as the source would have")),
-            _ => {}
-        }
-        for x in SLOTS {
-            if let Some(lack) = lacks(st, x).words() {
-                let own = own_loader(st, x).is_some_and(|l| l.1);
-                let boots = selected.as_deref() == Some(x);
-                if boots && !own {
-                    self.problems.push(format!("SteamOS: steamcl boots slot {x}, which had {lack}: the restored system would boot nothing"));
-                } else if own {
-                    self.notes.push(format!("SteamOS: slot {x} had {lack}: restored so; it boots by its boot record's own loader only"));
-                } else {
-                    self.notes.push(format!("SteamOS: slot {x} had {lack}: restored so; it boots nothing until the next update writes it"));
-                }
-            }
-            match own_loader(st, x) {
-                Some((l, true)) => self.notes.push(format!("SteamOS: WARNING: slot {x}'s boot record names its own loader ({l}), a valid EFI program on the source: steamcl starts it, not GRUB, and the boot stage checks only that it is still one")),
-                Some((l, false)) => self.notes.push(format!("SteamOS: the loader slot {x}'s boot record names ({l}) wasn't a valid x86-64 EFI program on efi-{x}: steamcl passes over it, as it did on the source")),
-                None => {}
-            }
-            // Read-only or not, as the source was (boot_tail).
-            let dev = role(st, &format!("rootfs-{x}")).and_then(|r| s(r, "device"));
-            let read = slot(st, x).is_some_and(|v| yes(v, &["read", "rootfs"]));
-            let ro = dev
-                .and_then(|d| self.btrfs_fs_on(&d))
-                .and_then(|f| f.at(&["top_level", "readonly"]).and_then(Value::as_bool));
-            match ro {
-                Some(false) => self.notes.push(format!("SteamOS: rootfs-{x} was writable on the source (holo-readonly disable, or developer mode): restored writable, as it was")),
-                None if read => self.problems.push(format!("SteamOS: the dump doesn't say whether rootfs-{x} was read-only (its btrfs tools failed): dump again")),
-                _ => {}
-            }
-        }
-        if yes(st, &["pending", "sync_trigger"]) {
-            self.notes.push("SteamOS: an update waited for its reboot when the dump was made, and the shutdown would have copied the running slot's /var changes into the other slot's once more: the restored other slot has its /var as it was before that".into());
-        }
-        let entry = self
-            .layout
-            .arr(&["boot", "efi", "entries"])
-            .iter()
-            .filter_map(|e| s(e, "file"))
-            .any(|f| f.to_ascii_lowercase().ends_with("steamcl.efi"));
-        if !entry && !self.opts.no_nvram {
-            self.notes.push("SteamOS: the source's firmware had no entry for steamcl.efi, so none is made: the restored disk boots by the ESP's efi/boot/bootx64.efi, as the source did".into());
+        let unread = unread(st);
+        if !unread.is_empty() {
+            self.problems.push(format!("SteamOS: the dump couldn't read {} (not run as root, or its read-only mount failed), so the plan can't tell whether the system can be restored; dump again as root", unread.join(", ")));
         }
     }
 
@@ -701,90 +646,203 @@ impl Builder<'_> {
     /// card) or another partition of the system's, whose files are in no
     /// backup (dump leaves them out).
     fn steamos_layout_problems(&mut self, st: &Value) {
+        // autorewritten
         for l in LABELS {
-            let want = match l.split('-').next() {
-                Some("esp" | "efi") => "vfat",
-                Some("rootfs") => "btrfs",
+            let want = match l {
+                "esp" | "efi-A" | "efi-B" => "vfat",
+                "rootfs-A" | "rootfs-B" => "btrfs",
                 _ => "ext4",
             };
+            let fstype = role(st, l).and_then(|r| r.get_str("fstype"));
             // An empty one: steamos_mounts says it.
-            if let Some(ty) = role(st, l)
-                .and_then(|r| s(r, "fstype"))
-                .filter(|ty| !ty.is_empty() && ty != want)
-            {
+            if let Some(ty) = fstype.filter(|ty| !ty.is_empty() && *ty != want) {
                 self.problems.push(format!("SteamOS: {l} holds {ty}, not {want}: version 1 restores SteamOS's own layout only"));
             }
         }
-        let roles: Vec<String> = LABELS
-            .iter()
-            .filter_map(|l| role(st, l).and_then(|r| s(r, "device")))
-            .collect();
-        let mut others = Vec::new();
+        let layout = self.layout;
+        let (mut system, mut others) = (Vec::new(), Vec::new());
         // The user's partitions beside the eight: those that format makes anew,
         // and those that load makes nothing on.
         let (mut anew, mut left) = (Vec::new(), Vec::new());
-        let apart = super::apart::all(self.layout);
-        let mut system = Vec::new();
-        for d in self.layout.disks.iter().filter(|d| d.used) {
-            if !d.parts.iter().any(|p| roles.contains(&p.name)) {
+        let apart = super::apart::all(layout);
+        let eight: Vec<&str> = LABELS
+            .iter()
+            .filter_map(|l| role_str(st, l, "device"))
+            .collect();
+        for d in layout.disks.iter().filter(|d| d.used) {
+            if roles_on(st, d).is_empty() {
                 others.push((d.name.clone(), d.describe()));
                 continue;
             }
             system.push(d.name.clone());
-            for p in d.parts.iter().filter(|p| !roles.contains(&p.name)) {
-                // The verity ones are refused above.
-                let unknown = || super::apart::unknown(self.layout, &p.name);
-                if let Some(ty) = s(&p.content, "type")
-                    .or_else(unknown)
-                    .filter(|ty| ty != "swap")
-                {
-                    let nothing = super::unbacked::LEFT_EMPTY.contains(&ty.as_str())
-                        || apart.iter().any(|a| a.dev == p.name);
-                    let to = if nothing { &mut left } else { &mut anew };
-                    to.push(format!("{} ({ty})", p.name));
+            for p in &d.parts {
+                if eight.contains(&p.name.as_str()) {
+                    continue;
                 }
+                // The verity ones are refused above.
+                let unknown = || super::apart::unknown(layout, &p.name);
+                let ty = s(&p.content, "type").or_else(unknown);
+                let Some(ty) = ty.filter(|ty| ty != "swap") else {
+                    continue;
+                };
+                let nothing = super::unbacked::LEFT_EMPTY.contains(&ty.as_str())
+                    || apart.iter().any(|a| a.dev == p.name);
+                let list = if nothing { &mut left } else { &mut anew };
+                list.push(format!("{} ({ty})", p.name));
             }
         }
-        // The user's call (2026-12-03): offered, never done by itself.
         if !others.is_empty() && !system.is_empty() {
-            let names: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
-            let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
-            let stuck = super::unbacked::cant_leave_out(self.layout, &names, &system);
-            let tree = "the eight SteamOS partitions only";
-            let text = self.images_text("SteamOS", tree, &others, stuck.as_deref());
-            let text = text.unwrap_or_else(|| {
-                let todo = stuck.clone().unwrap_or_else(|| format!("to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", names.join(" --leave-out-disk "), system.join(" --only-disk ")));
-                format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}", what.join("; "))
-            });
-            // Coded as the own-tree systems' (load/unbacked.rs
-            // `other_disk_problems`): bko-rescue offers to leave them out.
-            // (Not where load can't.)
-            let images = super::unbacked::images_on(self.layout, &names);
-            let names = if stuck.is_some() { Vec::new() } else { names };
-            self.coded(
-                super::codes::Problem::new(super::codes::ProblemCode::DiskNotInBackup, text)
-                    .with("disks", names)
-                    .with("system", system.clone())
-                    .with("os", "SteamOS")
-                    .with("images", images),
-            );
+            self.steamos_other_disks(&others, system);
         }
-        let mut note = |parts: &[String], [one, more]: [&str; 2]| {
+        let empty = "made anew and EMPTY on the target";
+        for (parts, one, more) in [
+            (anew, empty, empty),
+            (
+                left,
+                "load makes nothing on it, so its partition comes back EMPTY",
+                "load makes nothing on them, so their partitions come back EMPTY",
+            ),
+        ] {
             let (are, back) = match parts.len() {
-                0 => return,
+                0 => continue,
                 1 => ("is", one),
                 _ => ("are", more),
             };
             self.notes.push(format!("SteamOS: WARNING: {} of the system's disk {are} not in the backup, which is the eight SteamOS partitions only: {back}, and whatever the target holds there is erased", parts.join(", ")));
-        };
-        note(&anew, ["made anew and EMPTY on the target"; 2]);
-        note(
-            &left,
-            [
-                "load makes nothing on it, so its partition comes back EMPTY",
-                "load makes nothing on them, so their partitions come back EMPTY",
-            ],
+        }
+    }
+
+    /// The disks OTHERS (name, description) beside the SYSTEM's.  To leave
+    /// them out is the user's call (2026-12-03): offered, never done by itself.
+    fn steamos_other_disks(&mut self, others: &[(String, String)], system: Vec<String>) {
+        // autorewritten
+        use super::codes::{Problem, ProblemCode};
+        let names: Vec<String> = others.iter().map(|(name, _)| name.clone()).collect();
+        let stuck = super::unbacked::cant_leave_out(self.layout, &names, &system);
+        let tree = "the eight SteamOS partitions only";
+        let text = self.images_text("SteamOS", tree, others, stuck.as_deref());
+        let text = text.unwrap_or_else(|| {
+            let what: Vec<&str> = others.iter().map(|(_, d)| d.as_str()).collect();
+            let todo = stuck.clone().unwrap_or_else(|| format!("to leave it out (no target, nothing erased or written there), give load --leave-out-disk {}; or dump again with --only-disk {}", names.join(" --leave-out-disk "), system.join(" --only-disk ")));
+            format!("SteamOS: the dump has {} too, which isn't the system's disk: its files aren't in the backup ({tree}), so a restore would erase its target and leave it empty; {todo}", what.join("; "))
+        });
+        let images = super::unbacked::images_on(self.layout, &names);
+        // Coded as the own-tree systems' (load/unbacked.rs
+        // `other_disk_problems`): bko-rescue offers to leave them out.
+        // (Not where load can't.)
+        let offered = if stuck.is_some() { Vec::new() } else { names };
+        self.coded(
+            Problem::new(ProblemCode::DiskNotInBackup, text)
+                .with("disks", offered)
+                .with("system", system)
+                .with("os", "SteamOS")
+                .with("images", images),
         );
+    }
+
+    /// What else of the source's own state a restore can't bring back, or
+    /// shouldn't.
+    fn steamos_state_problems(&mut self, st: &Value) {
+        // autorewritten
+        if yes(st, &["esp", "factory_reset"]) {
+            let files = strs(st.at(&["esp", "factory_reset_files"])).join(", ");
+            self.problems.push(format!("SteamOS: a factory reset was asked for on the source ({files} in the ESP's {}): the restored system would erase itself at its first boot; boot the source, or remove the request, and back up again", crate::steamos::FACTORY_RESET));
+        }
+        let locked = SLOTS.into_iter().filter(|x| slot_says(st, x, &["dirlock"]));
+        let locked: Vec<String> = locked.map(|x| format!("var-{x}")).collect();
+        if !locked.is_empty() {
+            self.problems.push(format!("SteamOS: dirlock has policies ({}): a home encrypted with fscrypt isn't restored in version 1 (a backup of files loses its encryption policy)", locked.join(", ")));
+        }
+        let fsid = |label| role(st, label).and_then(|r| r.get_str("uuid"));
+        if let (Some(a), Some(b)) = (fsid("rootfs-A"), fsid("rootfs-B")) {
+            if a.eq_ignore_ascii_case(b) {
+                self.problems.push(format!("SteamOS: rootfs-A and rootfs-B have one fsid ({a}): GRUB's search finds either, and no backup can tell them apart; update the source once (it writes the other slot anew), and back up again"));
+            }
+        }
+        if !self.layout.uefi() {
+            self.problems
+                .push("SteamOS with BIOS boot isn't restored: it boots UEFI only".into());
+        }
+    }
+
+    /// The options that change a partition's name or size.
+    fn steamos_option_problems(&mut self) {
+        // autorewritten
+        for (flag, given) in [
+            ("--new-uuids", self.opts.new_uuids),
+            ("--fit-largest", self.opts.fit_largest.is_some()),
+            ("--fit", !self.opts.fits.is_empty()),
+            ("--new-machine", self.opts.new_machine),
+        ] {
+            if given {
+                self.problems.push(not_with(flag));
+            }
+        }
+    }
+
+    /// The slot the source ran, and the one its boot records select.
+    fn steamos_selected_problems(&mut self, st: &Value) {
+        // autorewritten
+        let slf = self_slot(st).unwrap_or_default();
+        let manifest = slot(st, &slf).is_some_and(|v| present(v, &["manifest"]));
+        if slot_says(st, &slf, &["read", "rootfs"]) && !manifest {
+            self.problems.push(format!("SteamOS: the source has no /{MARKER}, the file the boot stage's gate and `load status` take to mean the restore is done: a layout bko-holt hasn't seen"));
+        }
+        let records = SLOTS.iter().any(|x| present(st, &["esp", "confs", x]));
+        match st.str_at(&["esp", "selected"]) {
+            Some(x) if x != slf => self.notes.push(format!("SteamOS: the source's boot records select slot {x}, not {slf}, the slot it was running (an update had finished and not been rebooted into, or a switch of slots was asked for): the restored system boots {x} first, as the source would have")),
+            None if records => self.problems.push("SteamOS: no slot has both a boot record and a loader (a valid EFI program: EFI/steamos/grubx64.efi on its efi partition, or the record's own), so steamcl boots nothing on the source".into()),
+            None if present(st, &["esp"]) => self.problems.push("SteamOS: the dump found no boot records (SteamOS/conf/A.conf and B.conf on the ESP), which steamcl boots by".into()),
+            _ => {}
+        }
+    }
+
+    /// What steamcl finds to start in slot X: its GRUB, or its boot record's
+    /// own loader.
+    fn steamos_grub_problems(&mut self, st: &Value, x: &str) {
+        // autorewritten
+        let own = own_loader(st, x);
+        if let Some(lack) = lacks(st, x).words() {
+            if matches!(own, Some((_, true))) {
+                self.notes.push(format!("SteamOS: slot {x} had {lack}: restored so; it boots by its boot record's own loader only"));
+            } else if st.str_at(&["esp", "selected"]) == Some(x) {
+                self.problems.push(format!("SteamOS: steamcl boots slot {x}, which had {lack}: the restored system would boot nothing"));
+            } else {
+                self.notes.push(format!("SteamOS: slot {x} had {lack}: restored so; it boots nothing until the next update writes it"));
+            }
+        }
+        match own {
+            Some((l, true)) => self.notes.push(format!("SteamOS: WARNING: slot {x}'s boot record names its own loader ({l}), a valid EFI program on the source: steamcl starts it, not GRUB, and the boot stage checks only that it is still one")),
+            Some((l, false)) => self.notes.push(format!("SteamOS: the loader slot {x}'s boot record names ({l}) wasn't a valid x86-64 EFI program on efi-{x}: steamcl passes over it, as it did on the source")),
+            None => {}
+        }
+    }
+
+    /// Slot X's rootfs read-only or not, as the source was (`boot_tail`).
+    fn steamos_read_only_problems(&mut self, st: &Value, x: &str) {
+        // autorewritten
+        let fs =
+            role_str(st, &format!("rootfs-{x}"), "device").and_then(|dev| self.btrfs_fs_on(dev));
+        match fs.and_then(|f| f.bool_at(&["top_level", "readonly"])) {
+            Some(true) => {}
+            Some(false) => self.notes.push(format!("SteamOS: rootfs-{x} was writable on the source (holo-readonly disable, or developer mode): restored writable, as it was")),
+            // (A rootfs that wasn't read at all is said above.)
+            None => {
+                if slot_says(st, x, &["read", "rootfs"]) {
+                    self.problems.push(format!("SteamOS: the dump doesn't say whether rootfs-{x} was read-only (its btrfs tools failed): dump again"));
+                }
+            }
+        }
+    }
+
+    /// `SteamOS` (os-release's ID) whose dump has no boot.steamos: `/` isn't
+    /// on a partition named rootfs-A or rootfs-B.  The generic boot stage
+    /// would write into its image, so it is refused.
+    pub(crate) fn steamos_unrecognised(&mut self) {
+        let steamos = self.layout.str_at(&["os", "id"]) == Some(crate::steamos::OS_ID);
+        if steamos && of(&self.layout.v).is_none() {
+            self.problems.push("SteamOS: / wasn't on a partition named rootfs-A or rootfs-B when the dump was made: version 1 restores SteamOS's own layout only".into());
+        }
     }
 
     /// The check's expectations, from boot.steamos and the target's disks.
@@ -942,17 +1000,6 @@ impl Builder<'_> {
                 )
             })
             .collect()
-    }
-
-    /// `SteamOS` (os-release's ID) whose dump has no boot.steamos: `/` isn't
-    /// on a partition named rootfs-A or rootfs-B.  The generic boot stage
-    /// would write into its image, so it is refused.
-    pub(crate) fn steamos_unrecognised(&mut self) {
-        if self.layout.str_at(&["os", "id"]) == Some(crate::steamos::OS_ID)
-            && of(&self.layout.v).is_none()
-        {
-            self.problems.push("SteamOS: / wasn't on a partition named rootfs-A or rootfs-B when the dump was made: version 1 restores SteamOS's own layout only".into());
-        }
     }
 
     /// The boot stage on `SteamOS` (docs/design/steamos.md, "load").

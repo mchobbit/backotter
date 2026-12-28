@@ -1533,7 +1533,7 @@ impl<'a> Opener<'a> {
                 "luks_machine_only",
                 dev,
                 format!(
-                    "{dev} (LUKS1) has no keyslot a passphrase opens (enabled: {}; clevis holds: {}): add a passphrase keyslot on the installed system first (D5)",
+                    "{dev} (LUKS1) has no keyslot a passphrase opens (enabled: {}; clevis holds: {}): add a passphrase keyslot on the installed system first (D5){}",
                     if slots.is_empty() {
                         "none".into()
                     } else {
@@ -1543,6 +1543,11 @@ impl<'a> Opener<'a> {
                         "none".into()
                     } else {
                         clevis.join(" ")
+                    },
+                    if clevis.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; if a passphrase does open keyslot N of those, luksmeta's entry for it is outdated: remove it there with luksmeta wipe -d {dev} -s N")
                     }
                 ),
             );

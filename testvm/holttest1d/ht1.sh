@@ -3021,6 +3021,24 @@ kylin_lacks_check() {
     fi
 }
 # t2-only-end
+# t2-only: ro-boot
+# Anaconda 45 writes /boot with `ro` in the fstab of every ostree or bootc
+# install (docs/design/bazzite45-aurora.md, "New on 45"), so grub2-editenv
+# can't write grubenv there: both commands first remount /boot rw when it is
+# ro, and ro again as they end, whatever they end with.  The names are of
+# Kinoite 45 and of overlays of it.  (A t2-only block, which keys no
+# HoltTest cell: a kinoite45 cell needs an only: item for it, as openkylin's
+# has for kylin.)
+case $G in
+kinoite45*)
+OSTREE_RW='case ",$(findmnt -no OPTIONS /boot | head -n 1)," in
+*,ro,*) mount -o remount,rw /boot || exit 1
+    trap "r=\$?; sync; mount -o remount,ro /boot || r=1; exit \$r" EXIT ;;
+esac
+'
+OSTREE_OTHER=$OSTREE_RW$OSTREE_OTHER OSTREE_UNSET=$OSTREE_RW$OSTREE_UNSET ;;
+esac
+# t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
 # the dump, with grubenv as it was.  The rollback reboots in the same QEMU,

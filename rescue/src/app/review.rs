@@ -270,19 +270,25 @@ impl App {
         if let Some(k) = keys.iter().find(|k| !ASKED.contains(&k.unlock.as_str())) {
             return self.key_blocked(ui, k);
         }
-        // Key files from an earlier plan whose groups are gone.
-        let groups: Vec<String> = keys.iter().map(|k| k.group.clone()).collect();
+        self.drop_unasked(&keys);
+        if keys.is_empty() {
+            return self.after_keys(ui);
+        }
+        Go::To(Step::Passphrase(0))
+    }
+
+    /// Key files from an earlier plan whose groups are gone from KEYS; whether
+    /// there were any.
+    fn drop_unasked(&mut self, keys: &[Key]) -> bool {
+        let had = self.keys.len();
         self.keys.retain(|(g, _, p)| {
-            let keep = groups.contains(g);
+            let keep = keys.iter().any(|k| k.group == *g);
             if !keep {
                 sys::wipe_file(p);
             }
             keep
         });
-        if keys.is_empty() {
-            return self.after_keys(ui);
-        }
-        Go::To(Step::Passphrase(0))
+        self.keys.len() < had
     }
 
     /// A key this stick can't ask for: say so, never skip it.
@@ -628,6 +634,15 @@ impl App {
             Err(g) => return g,
         };
         self.plan = Some(p.clone());
+        // A disk left out here, after the passphrases: those typed for it go,
+        // and the plan is made again, as this one was given their files.  (One with
+        // a problem may name no keys for that alone.)
+        if !self.leave_out.is_empty() && self.key_retry.is_none() && p.problems.is_empty() {
+            let keys = self.asked_keys();
+            if self.drop_unasked(&keys) {
+                return Go::Stay;
+            }
+        }
         let open = self.status.as_ref().is_none_or(|st| st.open);
         // What still blocks the run.  Start again's `--only close` comes
         // first when anything is open, and lets go of what `ours_busy`
@@ -1012,7 +1027,13 @@ impl App {
         if out.is_some() {
             self.know_images(x);
         }
-        let fixes = match x.code.as_str() {
+        // An only copy beside a raw volume, whose old disks may be left out
+        // instead (2026-12-28): the same question, by a fix of its own.
+        let or_out = Some(x.disks.clone()).filter(|d| x.code == "only_copy" && !d.is_empty());
+        if or_out.is_some() {
+            self.know_images(x);
+        }
+        let mut fixes = match x.code.as_str() {
             "lv_unread" | "raw_image_missing" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" | "zfs_not_imported" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
@@ -1029,7 +1050,10 @@ impl App {
             "remake_after_restore" | "other_snapshot" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
             _ => Vec::new(),
         };
-        let p = super::Problem {
+        if or_out.is_some() {
+            fixes.push((s::BTN_TO_LEAVE_OUT.to_string(), Go::BackTo(Step::Review)));
+        }
+        let mut p = super::Problem {
             code: "plan_problem",
             screen: s::SCR_REVIEW,
             title: s::REVIEW_PROBLEM_TITLE.to_string(),
@@ -1046,11 +1070,12 @@ impl App {
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.partitions.is_empty() {
-                s::MD_PARTITIONS_TODO.to_string()
+                if lack == plan::Lack::UnmountedApart { s::MD_PARTITIONS_APART_TODO } else { s::MD_PARTITIONS_TODO }.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
-                s::ONLY_COPY_LVS_TODO.to_string()
+                let apart = x.lvs.iter().all(|l| matches!(plan::Lack::of(l), plan::Lack::UnmountedApart | plan::Lack::OwnTree));
+                if apart { s::ONLY_COPY_LVS_APART_TODO } else { s::ONLY_COPY_LVS_TODO }.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
             } else if fs.is_some() && x.code == "only_copy" {
@@ -1072,7 +1097,13 @@ impl App {
             again: true,
             back: None,
         };
+        if or_out.is_some() {
+            p.todo = format!("{}  {}", p.todo, s::OR_LEAVE_OUT_TODO);
+        }
         let go = self.problem(ui, p);
+        if let Some(d) = or_out.filter(|_| go == Go::BackTo(Step::Review)) {
+            return self.leave_out_question(ui, s::SCR_REVIEW, x.os.as_deref(), &d).map_or_else(|g| g, |_| Go::Stay);
+        }
         if let (Go::Swap(Step::Review), Some(dev)) = (&go, &luks) {
             return self.luks_defaults_question(ui, dev);
         }
@@ -1173,7 +1204,7 @@ impl App {
         } else if !x.partitions.is_empty() {
             let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref());
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref(), x.undated, lack == plan::Lack::UnmountedApart);
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
@@ -1203,7 +1234,8 @@ impl App {
         }
     }
 
-    /// Keep what X, `plan::NOT_IN_BACKUP`, says of the images on its disks.
+    /// Keep what X, `plan::NOT_IN_BACKUP` or an only copy whose disks may be left
+    /// out, says of the images on its disks.
     pub(crate) fn know_images(&mut self, x: &plan::Problem) {
         self.leave_out_images.retain(|i| !x.images.iter().any(|n| n.name == i.name));
         self.leave_out_images.extend(x.images.iter().cloned());
@@ -1219,7 +1251,7 @@ impl App {
     }
 
     /// Whether the old disks DISKS, of which the backup has no files
-    /// (`plan::NOT_IN_BACKUP`, audit 2026-12-14 A6), are left out of the
+    /// (`plan::NOT_IN_BACKUP`, audit 2026-12-14 A6; or an only copy), are left out of the
     /// restore: asked on its own, the focus on No, Esc No.  Ok(true): left
     /// out (`--leave-out-disk` on every load from now on; their choices on
     /// Disks and the serials go); Ok(false): No or Back, nothing changed.
@@ -1243,6 +1275,14 @@ impl App {
         q.esc_no = true;
         match ui.yes_no(&q) {
             Answer::Ok(true) => {
+                // Nor is their target one that the status read before should
+                // name: Try again compares a new one with it (`Seen::holds`).
+                let gone: Vec<String> = self.map.iter().filter(|(src, _, _)| disks.contains(src)).map(|(_, node, _)| node.clone()).collect();
+                if let Some(st) = &mut self.status {
+                    for on in [&mut st.ours, &mut st.earlier, &mut st.recorded, &mut st.partitioned] {
+                        on.retain(|n| !gone.contains(n));
+                    }
+                }
                 for d in disks {
                     if !self.leave_out.contains(d) {
                         self.leave_out.push(d.clone());

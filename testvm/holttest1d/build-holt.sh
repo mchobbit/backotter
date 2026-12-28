@@ -19,7 +19,10 @@
 # and CARGO_HOME from its row when unset (rustup_home, cargo_home); on an
 # x86_64 host it is refused.  It lands in /bkoscratch/holttest1d/bin/
 # linux-arm64/bko-holt, beside the BSDs' PLATFORM directories (linux's
-# bin/bko-holt is unchanged).  Linux builds with rustup's HOLT_RUST_TOOLCHAIN
+# bin/bko-holt is unchanged).  Every Linux build, bko-rescue's too, is checked
+# static before it lands (readelf: no program interpreter, no shared library);
+# one that isn't doesn't land, exit 1, and without readelf (binutils) nothing
+# is built, exit 1.  Linux builds with rustup's HOLT_RUST_TOOLCHAIN
 # (default 1.94.1: the release holt-bin's shipped builds have used), named in
 # RUSTUP_TOOLCHAIN, never the host's rustup default, which a reinstall can
 # change unseen (Chopin's went from 1.94.1 to 1.85.1), so that every build
@@ -128,10 +131,8 @@
 # (default /bkoscratch/backup-build/bin/PLATFORM, linux's too), the logs in
 # HOLT_LOGS (default /bkoscratch/backup-build/build-PLATFORM), under the
 # same refusals as bko-rescue's, ~/backotter-work/backup-bin among them (the
-# set stick/img-refresh-backup.sh writes).  It is checked static before it
-# lands (readelf: no program interpreter, no shared library); one that isn't
-# doesn't land, exit 1.  HOLT_INFO's JSON adds "crate".  --reserved's
-# WEAR_TAG is backup:RUN:build-PLATFORM.
+# set stick/img-refresh-backup.sh writes).  HOLT_INFO's JSON adds "crate".
+# --reserved's WEAR_TAG is backup:RUN:build-PLATFORM.
 #
 # What it was built from goes beside it, HOLT_OUT/bko-backup.build, and
 # beside linux-arm64's bko-holt, HOLT_OUT/bko-holt.build: three lines,
@@ -365,8 +366,6 @@ elif [[ $CRATE == mondo ]]; then
 else
 [[ -f $SRC/Cargo.toml ]] || { echo "build-holt: no $SRC/Cargo.toml" >&2; exit 1; }
 fi
-! linux_only || command -v readelf >/dev/null ||
-    { echo "build-holt: HOLT_CRATE=$CRATE: no readelf (binutils), for the static check" >&2; exit 1; }
 refuse_shipped   # (again, just before the first write)
 refuse_pinned
 mkdir -p "$OUT" "$LOGS"
@@ -473,6 +472,8 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
             mapfile -t job < <(hosts_job_prefix "$(uname -n)")
         fi
     fi
+    command -v readelf >/dev/null ||
+        { echo "build-holt: $PLATFORM: no readelf (binutils), for $BIN's static check" >&2; exit 1; }
     if [[ -n ${CARGO:-} ]]; then
         cargo=$CARGO
         [[ -x $cargo ]] || { echo "build-holt: no $cargo" >&2; exit 1; }
@@ -518,7 +519,7 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         fi
         b=$TMPDIR/$CRATE-target/$t/release/$BIN
         "$b" --version
-        ! linux_only || is_static "$b" || exit 1
+        is_static "$b" || exit 1
         cp "$b" "$OUT/$BIN.part"
         chmod 755 "$OUT/$BIN.part"
         ! linux_only || drop_build
@@ -571,6 +572,7 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
     fi
     b=$TMPDIR/holt-target/$t/release/bko-holt
     "$b" --version
+    is_static "$b" || exit 1
     cp "$b" "$OUT/bko-holt.part"
     chmod 755 "$OUT/bko-holt.part"
     [[ $PLATFORM != linux-arm64 ]] || drop_build

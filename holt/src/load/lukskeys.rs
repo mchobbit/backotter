@@ -264,6 +264,34 @@ impl Builder<'_> {
             .unwrap_or_else(|| c.clone())
     }
 
+    /// The LUKS2 content VIEW without N, the keyslot of crypttab's key file,
+    /// where the passphrase's cost would be read from it: the passphrase's
+    /// comes after it.  Left out too: a keyslot whose key has another size,
+    /// which isn't of the volume key (cryptsetup's --unbound, or a
+    /// reencryption's), and one of PBKDF2 with too few iterations for a
+    /// passphrase, a random key's (`too_cheap`).  None when the choice
+    /// doesn't fall on N, or no keyslot is left that no token holds.  With
+    /// GRUB reading /boot through it, the cheap ones stay where there are
+    /// no others: whoever asks then has the cost measured.
+    pub(crate) fn past_key_file(view: &Value, n: u64, grub: bool) -> Option<Value> {
+        // DECISION(passphrase-keeps-its-own-cost): where crypttab's key file is in an earlier
+        // keyslot than the passphrase, the new passphrase's keyslot costs what the next one did
+        // that is dear enough for a passphrase. Alternative: what the first did, the key file's.
+        // User, 2026-12-28.
+        let file = Some(super::commands::luks_passphrase_keyslot(view)).filter(|k| k.get_u64_lenient("id") == Some(n))?;
+        let pbkdf2 = |k: &Value| (k.get_str("kdf") == Some("pbkdf2")).then(|| k.get_u64_lenient("kdf_iterations")).flatten();
+        let floor = pbkdf2(&file).filter(|_| !grub);
+        let size = |k: &Value| k.get_u64_lenient("key_bits");
+        let without = |out: &dyn Fn(&Value) -> bool| {
+            let slots = view.get("keyslots").and_then(Value::as_array).into_iter().flatten();
+            let ids: Vec<u64> = slots.filter(|k| out(k)).filter_map(|k| k.get_u64_lenient("id")).chain([n]).collect();
+            Self::without_keyslots(view, &ids)
+        };
+        let other = |k: &Value| size(k) != size(&file);
+        let cheap = |k: &Value| pbkdf2(k).is_some_and(|i| crate::lukskeys::too_cheap(i, floor));
+        without(&|k| other(k) || cheap(k)).or_else(|| grub.then(|| without(&other)).flatten())
+    }
+
     /// The LUKS2 content C without the keyslots FILES; None when there are
     /// none to leave out, or no keyslot is left that no token holds.
     fn without_keyslots(c: &Value, files: &[u64]) -> Option<Value> {
@@ -294,7 +322,23 @@ impl Builder<'_> {
     /// without the record, or with one that doesn't fit: the plan of an older
     /// dump.
     pub(crate) fn dmcrypt_key(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<(u64, Option<u64>)> {
-        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file").filter(|k| restorable_key_file(k))?;
+        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file")?;
+        self.found_key(name, k)
+    }
+
+    /// The same for the key file crypttab gives it.  None where crypttab's
+    /// `key-slot=` (PIN) names another slot than the record.
+    pub(crate) fn crypttab_key(&self, name: &str, open_as: &str, uuid: Option<&str>, pin: Option<u64>) -> Option<(u64, Option<u64>)> {
+        let e = self.layout.crypttab_entry(open_as, uuid).filter(|e| Self::keyctl_key(e).is_none())?;
+        self.found_key(name, e.get_str("key_file")?).filter(|(n, _)| pin.is_none_or(|p| p == *n))
+    }
+
+    /// The slot that the dump found the key file K of the container NAME
+    /// opening, and the record's `other_iterations`.
+    fn found_key(&self, name: &str, k: &str) -> Option<(u64, Option<u64>)> {
+        if !restorable_key_file(k) {
+            return None;
+        }
         let slot = self.tabbed_key(name, k, None, false)?.0?;
         let other = self
             .luks_content(name)?

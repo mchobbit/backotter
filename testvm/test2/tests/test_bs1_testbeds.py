@@ -103,7 +103,9 @@ case $l in
     echo "RUN=$RUN"; if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
 *'grep -qx STICK_SWITCH'*) [ ! -e "$T/old-stage" ] || exit 1 ;;
 *bs1-to-stick*) [ ! -e "$T/stays" ] || exit 0; mv "$M" "$T/m/192.0.2.54" ;;
-*restore.exit*) echo 0 ;;
+# With T/restore-rc, the restore failed, and with T/strict left its strict.txt.
+*restore.exit*) [ ! -e "$T/restore-rc" ] || { cat "$T/restore-rc"; [ ! -e "$T/strict" ] || { n=$T/drive/backshot1/runs/$RUN/restores/stopped; mkdir "$n"; echo "found it" >"$n/strict.txt"; }; exit 0; }
+    echo 0 ;;
 # With T/strict, a round's restore left its strict.txt on the drive.
 *bs1-verify*) [ ! -e "$T/strict" ] || { n=$(ls "$T/drive/backshot1/runs/$RUN/restores" | wc -l | tr -d ' ')
         mkdir "$T/drive/backshot1/runs/$RUN/restores/r$n"; echo "found $n" >"$T/drive/backshot1/runs/$RUN/restores/r$n/strict.txt"; }
@@ -1455,6 +1457,29 @@ class Saved(Case):
         self.assertNotIn("PASS", r.stdout)
         self.assertEqual(self.files(self.copy), {**self.want, "restores/r1/strict.txt": "found 1\n"})
         self.assertEqual(len([ln for ln in log if ln.endswith(" save")]), 1)
+
+    def test_a_restore_that_failed_is_saved_too(self):
+        """Its strict comparison may be what stopped it; nothing boots the disk."""
+        self.phase1()
+        (self.t / "restore-rc").write_text("1")
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at phase2")
+        self.assertEqual(self.files(self.copy), {**self.want, "restores/stopped/strict.txt": "found it\n"})
+        self.assertEqual([ln for ln in log if "systemctl reboot" in ln or "bs1-verify" in ln], [])
+
+    def test_the_strict_comparison_as_a_note(self):
+        """BS1_STRICT_NOTE=1, and no other value, through cycle too."""
+        self.phase1()
+        for env, want in (({}, False), ({"BS1_STRICT_NOTE": "0"}, False), ({"BS1_STRICT_NOTE": "1"}, True)):
+            with self.subTest(env):
+                (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+                (self.t / "restored-as").write_text("a100.local")
+                r, log = self.go("cycle", RUN, "1", "--erase-serial", A100, **env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                restore, = [ln for ln in log if "bs1-restore" in ln and "--detach" in ln]
+                self.assertEqual("--detach --strict-note " in restore, want, restore)
+                self.assertEqual([ln for ln in log if "--plan-only" in ln and "--strict-note" in ln], [])
 
     def test_a_save_that_fails_after_a_verify_only_warns(self):
         self.phase1()

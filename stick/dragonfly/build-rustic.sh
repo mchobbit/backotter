@@ -22,8 +22,8 @@
 #   SRC=DIR   build DIR/rustic and DIR/rustic_core (checkouts of the forks, or
 #             copies without .git) instead of the pushed branch:
 #             ../prep-rustic-src.sh points rustic's [patch.crates-io] at that
-#             rustic_core, and at walkdir (vendored in rustic_core), and
-#             refreshes Cargo.lock for those two before the --locked build,
+#             rustic_core (and all else it takes from the fork), and
+#             refreshes Cargo.lock for them before the --locked build,
 #             as the native builds do.  rustic-commit says "local,
 #             unpushed"; RUSTIC_COMMIT and RUSTIC_CORE_COMMIT give the commits
 #             when the trees have no .git (else they're "unknown").

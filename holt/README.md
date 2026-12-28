@@ -175,10 +175,12 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
   antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md;
   MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md;
-  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md),
+  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md;
+  Voyager 13.7 on 13, by Debian's own os-release, not tested itself, docs/design/voyager.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
-  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04
+  (Voyager 26.04.1 on 26.04, by Ubuntu's own os-release, not tested itself, docs/design/voyager.md), Linux Mint 22,
   Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
   encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
   LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:
@@ -648,7 +650,10 @@ hand, then `--only boot`.
   is all that a backup has of a data disk: where a filesystem was mounted
   beside the LV, or a ZFS pool imported, `load` refuses that disk, as it would
   come back empty, until `--leave-out-disk` names it; the image isn't written
-  then (`src/load/unbacked.rs`).  A pool on the system's own disk, wholly or
+  then (`src/load/unbacked.rs`).  What nothing had mounted or open on another
+  LV there (a filesystem, a closed LUKS container, a member of an md array)
+  `load` refuses only on the source's own disk, until `--accept-empty VG/LV`
+  or `--leave-out-disk`.  A pool on the system's own disk, wholly or
   with one device, can't be left out: `load` refuses it, on new disks too,
   until `--accept-empty` with one of its devices has it made empty (one that
   `load` can't make, as on plain dm-crypt, it refuses for that).  A partition of your own on the system's disk
@@ -810,6 +815,10 @@ dump doesn't record luksmeta, which says so.  Where crypttab has a key file, no
 instead: only the key file's keyslot comes back (its code in `--json` is
 `other`).  A LUKS2 header kept by `dump --keep-luks-header` brings them all
 back, but for one with a requirement that load refuses (above).
+
+Where crypttab's key file came before the passphrase in the source's header,
+the new passphrase's keyslot still costs what the passphrase's did there, not
+what the key file's did (docs/design/layload.md, "Keys follow the original system").
 
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of

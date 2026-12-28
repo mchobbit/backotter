@@ -766,12 +766,18 @@ fn held_by(layout: &Layout, d: &Disk) -> (Vec<String>, bool) {
     }
 
     // A system whose backup is its own tree may have had no `/` on a disk (Tiny
-    // Hat, Ubuntu Core, ZimaOS): all that is backed up there is the system's.
+    // Hat, Ubuntu Core, ZimaOS): all files backed up there are the system's.  An
+    // image of a raw volume or partition may be a data disk's.
     let own = covered::tree_of(&layout.v).is_some();
     let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
     let system = out.iter().any(|m| m == "/")
         || sources.any(|b| {
-            (own || b.get_str("path") == Some("/")) && b.get_str("device").is_some_and(on)
+            let of_it = if own {
+                b.get_str("fstype") != Some("raw")
+            } else {
+                b.get_str("path") == Some("/")
+            };
+            of_it && b.get_str("device").is_some_and(on)
         });
     (out, system)
 }
@@ -2080,6 +2086,27 @@ mod tests {
         let mounts = r#"[{"target": "/", "source": "/dev/sd1a", "device": "sd1a", "fstype": "ffs"}]"#;
         storage.put("mounts", crate::json::parse(mounts).unwrap());
         assert_eq!(held(v), [("sd0".to_string(), s(&["/"]), true)]);
+    }
+
+    /// Where the backup is the system's own tree, a data disk that it has only an
+    /// image from, of a raw volume or of a raw partition, isn't the system's.
+    #[test]
+    fn a_raw_image_beside_an_own_tree_isnt_the_system() {
+        let mut v = dump("tinyhat64");
+        for (at, new) in [
+            ("disks", r#"{"name": "sdy", "size_bytes": 1000204886016, "content": {"type": "LVM2_member"}}"#),
+            ("disks", r#"{"name": "sdz", "size_bytes": 1000204886016, "partition_table": {"type": "gpt"}, "partitions": [{"name": "sdz1"}]}"#),
+            ("dm_devices", r#"{"name": "dm-9", "slaves": ["sdy"], "raw_volume": {"image": "/.bko-holt/raw/nas/blob.img"}}"#),
+            ("backup_sources", r#"{"path": "/.bko-holt/raw/nas/blob.img", "device": "dm-9", "fstype": "raw"}"#),
+            ("backup_sources", r#"{"path": "/.bko-holt/rawpart/x.img", "device": "sdz1", "fstype": "raw"}"#),
+        ] {
+            let new = crate::json::parse(new).unwrap();
+            let all = v.at_mut(&["storage", at]).and_then(Value::as_array_mut);
+            all.unwrap().push(new);
+        }
+        let system: Vec<(String, bool)> = held(v).into_iter().map(|(d, _, s)| (d, s)).collect();
+        let want = [("vda", true), ("sdy", false), ("sdz", false)];
+        assert_eq!(system, want.map(|(d, s)| (d.to_string(), s)));
     }
 
     /// A data disk is told from the system's: by what was mounted from it without

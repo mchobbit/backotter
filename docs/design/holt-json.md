@@ -909,7 +909,8 @@ Field by field:
   points.  `source.system` (since 2026-12-28; no such field: go by `/` in
   `mounts`) is true for a disk that held the system: `/`, or, where the backup
   is the system's own tree (Tiny Hat, Ubuntu Core, ZimaOS and others), any
-  part of that tree.  `largest` is the partition `--fit-largest`
+  part of that tree (not the image of a raw volume or partition, which may be
+  a data disk's).  `largest` is the partition `--fit-largest`
   would change (fit.rs's choice), with what it holds and the space used,
   or null where fit can't choose one.  `target` is null when the disk has
   none.  `matched_by` is `map`, `wwid` or `serial` (how map_disks found

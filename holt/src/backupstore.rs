@@ -59,6 +59,14 @@ const REPO_NEW: &str = "repo.new";
 pub const BACKUPS_TXT: &str = "backups.txt";
 pub const EXCLUDED_TXT: &str = "excluded.txt";
 pub const LOGS: &str = "logs";
+/// What the last run was to save, and how far it came: `LastRun`.
+pub const LAST_RUN: &str = "last-run.json";
+/// Packs of a run that was cut off, which aren't whole.
+pub const CUT_OFF: &str = "cut-off";
+/// The log of a backup's read-back check, in its run's folder in `logs/`.
+pub const CHECK_LOG: &str = "rustic-check.log";
+/// At the top of the file system: the last checked backup on it.
+pub const RESTORABLE: &str = "restorable.json";
 /// store.json's `format` and `schema`.
 pub const FORMAT: &str = "backotter-store";
 pub const SCHEMA: u64 = 1;
@@ -382,6 +390,60 @@ Each backup carries this machine's disk layout, at /.bko-holt/system.json.
 
 To restore this machine (it ERASES the disks it restores onto):";
 
+/// What a run noted as it began, and as it ended: how the next one knows what
+/// a run that was cut off left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastRun {
+    /// The folders whose contents it left out.
+    pub left_out: Vec<String>,
+    /// The newest snapshot there was: what is newer was stored by runs that
+    /// were cut off since.
+    pub after: Option<String>,
+    /// The bytes of that which runs with another choice of folders stored.
+    pub other: u64,
+    /// It ended because the stick was full.
+    pub full: bool,
+    /// There was a backup in the repository, or it saved one.
+    pub backup: bool,
+}
+
+impl LastRun {
+    const FORMAT: &str = "backotter-last-run";
+
+    fn text(&self) -> String {
+        Obj::new()
+            .set("format", Self::FORMAT)
+            .set("schema", 1)
+            .set("left_out", self.left_out.clone())
+            .set("after", self.after.clone())
+            .set("other_bytes", self.other)
+            .set("full", self.full)
+            .set("backup", self.backup)
+            .build()
+            .pretty()
+    }
+
+    /// None unless V says all of it.
+    fn read(v: &json::Value) -> Option<Self> {
+        if v.get_str("format") != Some(Self::FORMAT) || v.get_u64("schema") != Some(1) {
+            return None;
+        }
+        let out = v.get("left_out")?.as_array()?.iter();
+        Some(Self {
+            left_out: out
+                .map(|p| p.as_str().map(str::to_string))
+                .collect::<Option<_>>()?,
+            after: match v.get("after")? {
+                json::Value::Null => None,
+                a => Some(a.as_str()?.to_string()),
+            },
+            other: v.get_u64("other_bytes")?,
+            full: v.get_bool("full")?,
+            backup: v.get_bool("backup")?,
+        })
+    }
+}
+
 /// A machine's folder in a store.
 #[derive(Debug)]
 pub struct Machine {
@@ -436,15 +498,185 @@ impl Machine {
                 let e = e.map_err(cant)?;
                 if !e.file_type().map_err(cant)?.is_dir() {
                     return Err(format!(
-                        "{STORE}/{MACHINES}/{}/{REPO} on the stick holds something of this PC's backups ({}), but its file config is missing.  They can't be opened for now, and nothing is written over them.  To start anew and keep them, rename that folder on another computer",
+                        "{STORE}/{MACHINES}/{}/{REPO} on the stick holds something of this PC's backups ({}), but its file config is missing.  They can't be opened for now, and nothing is written over them.  {}",
                         self.id,
-                        e.path().strip_prefix(&repo).unwrap_or(&e.path()).display()
+                        e.path().strip_prefix(&repo).unwrap_or(&e.path()).display(),
+                        self.set_aside()
                     ));
                 }
                 left.push(e.path());
             }
         }
         Ok(false)
+    }
+
+    /// The file system that the store is on.
+    fn top(&self) -> &Path {
+        self.path.ancestors().nth(3).unwrap_or(&self.path)
+    }
+
+    /// How a person starts anew without losing what is there: the commands
+    /// for the rescue stick's own shell, a line each after the first.
+    fn set_aside(&self) -> String {
+        let top = self.top();
+        let store = top.join(STORE);
+        let mut to = store.join(format!("{}.set-aside", self.id));
+        for n in 2..100 {
+            if std::fs::symlink_metadata(&to).is_err() {
+                break;
+            }
+            to = store.join(format!("{}.set-aside-{n}", self.id));
+        }
+        let (at, to) = (top.display(), to.display());
+        let mut t = format!(
+            "To start anew and keep them, type these commands in the stick's shell, and then run this again:\n  mount /dev/ufs/{} {at}\n  mv {} {to}",
+            crate::stick::slice4::NAME,
+            self.path.display()
+        );
+        if !matches!(self.in_restorable(), Ok(false)) {
+            t.push_str(&format!("\n  mv {at}/{RESTORABLE} {to}/"));
+        }
+        t.push_str(&format!("\n  umount {at}"));
+        t
+    }
+
+    /// Whether `RESTORABLE` names a backup of this machine.
+    fn in_restorable(&self) -> Result<bool, String> {
+        let p = self.top().join(RESTORABLE);
+        let Some(b) = files::read(&p, FILE_MAX)? else {
+            return Ok(false);
+        };
+        let t = String::from_utf8_lossy(&b);
+        let v = json::parse(&t).map_err(|e| format!("{RESTORABLE} can't be read: {e}"))?;
+        let m = v
+            .get_str("machine")
+            .ok_or_else(|| format!("{RESTORABLE} names no machine"))?;
+        Ok(m.rsplit('/').next() == Some(self.id.as_str()))
+    }
+
+    /// What says, outside the repository, that a backup was made in it: each
+    /// such thing's name.  A file that can't be read may say so, and counts.
+    ///
+    /// # Errors
+    ///
+    /// A folder can't be read.
+    pub fn traces(&self) -> Result<Vec<String>, String> {
+        let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        let mut out: Vec<String> = [BACKUPS_TXT, README, EXCLUDED_TXT]
+            .iter()
+            .filter(|f| there(&self.path.join(f)))
+            .map(ToString::to_string)
+            .collect();
+        if !matches!(self.in_restorable(), Ok(false)) {
+            out.push(RESTORABLE.into());
+        }
+        if self.last_run().is_some_and(|r| r.backup) {
+            out.push(LAST_RUN.into());
+        }
+        let logs = self.path.join(LOGS);
+        if files::is_dir(&logs)? {
+            let cant = |e| format!("{} can't be read: {e}", logs.display());
+            for e in std::fs::read_dir(&logs).map_err(cant)? {
+                let e = e.map_err(cant)?;
+                if there(&e.path().join(CHECK_LOG)) {
+                    let n = e.file_name();
+                    out.push(format!("{LOGS}/{}/{CHECK_LOG}", n.to_string_lossy()));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Refuses a repository that has lost backups: SNAPS, what it holds, lacks
+    /// one that backups.txt names, or is empty while `traces` has something.
+    ///
+    /// # Errors
+    ///
+    /// The refusal, or it can't be told.
+    pub fn none_lost(&self, snaps: &[Snapshot]) -> Result<(), String> {
+        let at = format!("{STORE}/{MACHINES}/{}", self.id);
+        let damaged = "The files of this PC's backups on the stick are damaged.  Damaged backups can't be repaired for now, and nothing of them is touched";
+        if snaps.is_empty() {
+            let t = self.traces()?;
+            if t.is_empty() {
+                return Ok(());
+            }
+            return Err(format!(
+                "{at}/{REPO} holds no backup any more, but there was one, by {}.  {damaged}.  {}",
+                t.join(", "),
+                self.set_aside()
+            ));
+        }
+        let p = self.path.join(BACKUPS_TXT);
+        let b = files::read(&p, FILE_MAX)?.unwrap_or_default();
+        let is = |s: &Snapshot, id: &str| {
+            s.id.starts_with(id) || s.original.as_deref().is_some_and(|o| o.starts_with(id))
+        };
+        let lost: Vec<String> = String::from_utf8_lossy(&b)
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut w = l.split_whitespace();
+                Some((w.next()?.to_string(), w.nth(2)?.to_string()))
+            })
+            .filter(|(_, id)| !snaps.iter().any(|s| is(s, id)))
+            .map(|(name, id)| format!("{name} ({id})"))
+            .collect();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{at}/{REPO} lacks a backup that {BACKUPS_TXT} there names: {}.  {damaged}.  (If you removed it yourself, delete {at}/{BACKUPS_TXT}: the next backup writes it anew.)  {}",
+            lost.join(", "),
+            self.set_aside()
+        ))
+    }
+
+    /// What the last run noted; None when there is nothing, or nothing that
+    /// can be relied on.
+    pub fn last_run(&self) -> Option<LastRun> {
+        let b = files::read(&self.path.join(LAST_RUN), FILE_MAX).ok()??;
+        LastRun::read(&json::parse(&String::from_utf8_lossy(&b)).ok()?)
+    }
+
+    /// R noted, in place of what the last run did.
+    ///
+    /// # Errors
+    ///
+    /// It can't be written; the old one is then as it was.
+    pub fn note_run(&self, r: &LastRun) -> Result<(), String> {
+        let t = r.text();
+        files::write(&self.path.join(LAST_RUN), t.as_bytes(), 0o644)
+    }
+
+    /// The packs in `CUT_OFF` that aren't whole removed, and it too once it is
+    /// empty: how many.  For after a backup that is read back whole.
+    ///
+    /// # Errors
+    ///
+    /// One can't be removed.
+    pub fn drop_cut_off(&self) -> Result<usize, String> {
+        let d = self.path.join(CUT_OFF);
+        if !files::is_dir(&d)? {
+            return Ok(0);
+        }
+        let cant = |e| format!("{}: {e}", d.display());
+        let mut n = 0;
+        for e in std::fs::read_dir(&d).map_err(cant)? {
+            let p = e.map_err(cant)?.path();
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if snaps::is_id(&name)
+                && files::is_file(&p)?
+                && crate::bytes::sha256_file(&p).is_ok_and(|h| h != name)
+            {
+                std::fs::remove_file(&p).map_err(cant)?;
+                n += 1;
+            }
+        }
+        // (Something else in it stays, and so does it.)
+        let _ = std::fs::remove_dir(&d);
+        Ok(n)
     }
 
     /// Whether the repository holds no backup at all: its first one was cut
@@ -468,8 +700,12 @@ impl Machine {
     ///
     /// It may hold one, and is as it was; or it can't be moved.
     pub fn start_anew(&self) -> Result<(), String> {
-        if !self.no_backup_yet()? {
-            return Err("there may be a backup in this PC's store".into());
+        let traces = self.traces()?;
+        if !self.no_backup_yet()? || !traces.is_empty() {
+            return Err(format!(
+                "there may be a backup in this PC's store ({})",
+                traces.join(", ")
+            ));
         }
         let new = self.new_repo()?;
         std::fs::rename(self.repo_path(), &new).map_err(|e| format!("{}: {e}", new.display()))?;
@@ -668,6 +904,22 @@ mod tests {
 
     fn text(p: &Path) -> String {
         std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn only_packs_that_are_not_whole_are_dropped() {
+        let t = TempDir::new("bs-cutoff");
+        let m = Store::open(t.path(), 0).unwrap().machine("x").unwrap();
+        assert_eq!(m.drop_cut_off(), Ok(0));
+        let d = m.path().join(CUT_OFF);
+        std::fs::create_dir(&d).unwrap();
+        let whole = d.join(crate::bytes::sha256_hex(b"all of it"));
+        std::fs::write(&whole, "all of it").unwrap();
+        std::fs::write(d.join("a".repeat(64)), "a part").unwrap();
+        std::fs::write(d.join("notes"), "a person's").unwrap();
+        assert_eq!(m.drop_cut_off(), Ok(1));
+        assert!(whole.exists() && d.join("notes").exists());
+        assert!(!d.join("a".repeat(64)).exists());
     }
 
     #[test]

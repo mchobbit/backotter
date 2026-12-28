@@ -248,7 +248,7 @@ impl Lab {
 
     fn new_id(&mut self) -> String {
         self.made += 1;
-        format!("{:064x}", self.made)
+        format!("{:08x}{:056x}", self.made, 0)
     }
 }
 
@@ -271,6 +271,7 @@ fn ran(code: i32, out: &str, err: &str) -> Ran {
         code: Some(code),
         out: out.into(),
         err: err.into(),
+        cut: false,
     }
 }
 
@@ -278,6 +279,10 @@ impl Pc for Lab {
     fn say(&mut self, l: &str) {
         self.did.push(format!("say {l}"));
         self.log(l);
+    }
+    fn progress(&mut self, far: Option<archive::Far>) {
+        let l = far.map_or("the end".into(), |f| f.says());
+        self.did.push(format!("progress {l}"));
     }
     fn log(&mut self, l: &str) {
         self.log.push_str(l);
@@ -377,7 +382,9 @@ impl Pc for Lab {
     }
     fn flush(&mut self) -> R<()> {
         assert!(!self.mounted);
-        self.call("flush")
+        let r = self.call("flush");
+        self.gone |= r.as_ref().is_err_and(|e| e.contains("not configured"));
+        r
     }
     fn stick_gone(&self) -> bool {
         self.gone
@@ -913,6 +920,270 @@ fn w13_n10_a_first_run_that_filled_the_stick_makes_room_for_the_next() {
     assert_eq!(l.snaps.len(), 2);
 }
 
+const ID: &str = "root-1000000000000000001";
+
+/// The commands that keep what is there and start anew are said, a line each.
+fn aside(l: &Lab) {
+    let top = l.top.root().display().to_string();
+    let to = format!("{top}/backotter/{ID}.set-aside");
+    let cmds = [
+        format!("  mount /dev/ufs/BKOBACKUP {top}"),
+        format!("  mv {top}/backotter/machines/{ID} {to}"),
+        format!("  mv {top}/restorable.json {to}/"),
+        format!("  umount {top}"),
+    ];
+    let i = l.at(&format!("say {}", cmds[0])).expect("no commands");
+    assert!(l.did[i - 1].ends_with("and then run this again:"));
+    let said: Vec<&str> = l.did[i..i + 4].iter().map(|d| &d[4..]).collect();
+    assert_eq!(said, cmds);
+}
+
+/// The same stick and PC, for one more run, with FREE bytes on it.
+fn once_more(l: &mut Lab, free: u64) {
+    (l.stop_in, l.stopped) = (None, false);
+    l.did.clear();
+    l.log.clear();
+    l.ends.clear();
+    l.packs.clear();
+    l.stick.backups = true;
+    l.stick.new_free = None;
+    l.free.bytes = free;
+    l.password = None;
+    l.answers = [Some("YES".into())].into();
+    l.secrets = [Some(PW.into())].into();
+}
+
+const ANEW: [&str; 3] = ["--try-anyway", "--exclude", "/data"];
+
+/// A checked backup whose snapshot file is lost: whatever still names it is
+/// enough to leave all of it alone.
+#[test]
+fn n10_n13_a_store_that_lost_its_snapshots_is_never_touched() {
+    let m = format!("/backotter/machines/{ID}");
+    let traces = [
+        "README.txt",
+        "backups.txt",
+        "last-run.json",
+        "logs",
+        "../../../restorable.json",
+    ];
+    for keep in [None].into_iter().chain(traces.map(Some)) {
+        let mut l = Lab::second("n13lost");
+        let dir = l.top.p(&m);
+        let snaps = dir.join("repo/snapshots");
+        std::fs::remove_dir_all(&snaps).unwrap();
+        std::fs::create_dir(&snaps).unwrap();
+        l.snaps.clear();
+        let data = dir.join("repo/data/ab/pack");
+        l.top.file(&format!("{m}/repo/data/ab/pack"), "x");
+        for t in traces.iter().filter(|t| keep.is_some_and(|k| k != **t)) {
+            let p = dir.join(t);
+            match p.is_dir() {
+                true => std::fs::remove_dir_all(&p).unwrap(),
+                false => std::fs::remove_file(&p).unwrap(),
+            }
+        }
+        // (Only what a run that was cut off says too.)
+        if keep.is_some_and(|k| k != "last-run.json") {
+            let r = LastRun {
+                full: true,
+                ..Default::default()
+            };
+            l.top.file(&format!("{m}/last-run.json"), noted(&r));
+        }
+        once_more(&mut l, 1000);
+        l.refused(&ANEW, "holds no backup any more, but there was one");
+        assert!(l.said("are damaged.  Damaged backups can't be repaired for now, and nothing of them is touched"));
+        assert!(
+            data.exists() && dir.join("repo/config").exists(),
+            "{keep:?}"
+        );
+        if keep.is_none() {
+            aside(&l);
+        }
+    }
+    // One of two: the same.
+    let mut l = Lab::second("n13one");
+    assert_eq!(l.go(&[]), End::Pass);
+    let first = l.snaps.remove(0);
+    once_more(&mut l, 55 * GIB);
+    l.refused(&[], &format!("({})", &first.id[..8]));
+    // The whole repository.
+    let mut l = Lab::second("n13all");
+    std::fs::remove_dir_all(l.top.p(&format!("{m}/repo"))).unwrap();
+    l.refused(&[], "holds no backup any more");
+}
+
+fn noted(r: &LastRun) -> String {
+    let t = crate::testutil::Tree::new("noted");
+    let st = store::Store::open(t.root(), 0).unwrap();
+    let m = st.machine("x").unwrap();
+    m.note_run(r).unwrap();
+    assert_eq!(m.last_run().as_ref(), Some(r));
+    std::fs::read_to_string(m.path().join("last-run.json")).unwrap()
+}
+
+/// What a first run stored goes only when the folders left out differ from
+/// that run's, or it filled the stick; and only when that is noted.
+#[test]
+fn n10_d22_good_work_is_never_thrown_away() {
+    let m = format!("/backotter/machines/{ID}");
+    let p = pack(300_000, 1);
+    let at = format!("{m}/repo/data/{}/{}", &p.0[..2], p.0);
+    let cut = |tag: &str, args: &[&str]| {
+        let mut l = Lab::new(tag);
+        l.packs = vec![p.clone()];
+        l.stop_in = Some("backup");
+        assert!(matches!(l.go(args), End::Fail(_)));
+        once_more(&mut l, 1000);
+        l
+    };
+    // The same choice, killed and run again: kept, and used.
+    let mut l = cut("d22same", &ANEW);
+    assert_eq!(l.go(&ANEW), End::Partial, "{:#?}", l.did);
+    assert!(!l.said("is removed") && l.said("is used again"));
+    assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
+    // Less left out than then: all of it is still wanted.
+    let mut l = cut("d22less", &ANEW);
+    assert_eq!(l.go(&["--try-anyway"]), End::Pass);
+    assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
+    // More left out: it may be just that.
+    let mut l = cut("d22more", &["--try-anyway"]);
+    assert_eq!(l.go(&ANEW), End::Partial);
+    assert!(!l.top.p(&at).exists() && l.at("rustic init").is_some());
+    // The same, and nothing noted, or nothing that makes sense.
+    for bad in [
+        None,
+        Some("{"),
+        Some("{\"format\": \"backotter-last-run\"}"),
+    ] {
+        let mut l = cut("d22none", &["--try-anyway"]);
+        std::fs::remove_file(l.top.p(&format!("{m}/last-run.json"))).unwrap();
+        if let Some(b) = bad {
+            l.top.file(&format!("{m}/last-run.json"), b);
+        }
+        assert_eq!(l.go(&ANEW), End::Partial);
+        assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
+    }
+    // Nor when it would fit then.
+    let mut l = cut("d22none2", &["--try-anyway"]);
+    l.free.bytes = 15 * GIB - 100_000;
+    std::fs::remove_file(l.top.p(&format!("{m}/last-run.json"))).unwrap();
+    assert_eq!(l.go(&["--try-anyway"]), End::Pass);
+    assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
+    // The same choice filled the stick: only when it then fits.
+    let need = 4 * GIB + 11 * GIB - 300_000;
+    for (free, goes) in [(need, true), (need - 1, false)] {
+        let mut l = Lab::new("d22full");
+        l.packs = vec![p.clone()];
+        l.ends
+            .push(("backup", ran(1, "", "error: No space left on device")));
+        l.failed("the stick is full");
+        once_more(&mut l, free);
+        // (What it stored was another choice's.)
+        let r = LastRun {
+            other: 300_000,
+            full: true,
+            ..Default::default()
+        };
+        l.top.file(&format!("{m}/last-run.json"), noted(&r));
+        assert_eq!(l.go(&["--try-anyway"]), End::Pass);
+        assert_eq!(l.at("rustic init").is_some(), goes, "{:#?}", l.did);
+    }
+}
+
+/// What a cut-off run stored is taken off only while it is what this one
+/// saves too.
+#[test]
+fn w13_another_choice_of_folders_asks_for_the_room_again() {
+    let p = pack(300_000, 1);
+    let mut l = Lab::second("w13other");
+    l.packs = vec![p];
+    l.stop_in = Some("backup");
+    l.failed("stopped by SIGINT");
+    let need = 4 * GIB + 10 * GIB / 20;
+    let stored = 300_000;
+    for (args, asks) in [
+        (&[][..], need - stored),
+        // (/data was saved then: a little less now, and none of it new.)
+        (&["--exclude", "/data"][..], need - stored),
+    ] {
+        once_more(&mut l, asks - 200_000);
+        l.answers = [None].into();
+        l.refused(args, "no number");
+    }
+    once_more(&mut l, need - stored);
+    l.answers = [None].into();
+    l.refused(&[], "YES wasn't typed");
+    // That run with /data left out, cut off too: what is stored counts for
+    // neither, but what it stored itself.
+    once_more(&mut l, 55 * GIB);
+    l.packs = vec![pack(200_000, 3)];
+    l.stop_in = Some("backup");
+    assert!(matches!(l.go(&["--exclude", "/data"]), End::Fail(_)));
+    let r: String = l.machine("last-run.json").unwrap();
+    let r = crate::json::parse(&r).unwrap();
+    assert_eq!(r.get_u64("other_bytes"), Some(300_000));
+    assert_eq!(r.get_bool("backup"), Some(true));
+    let mut f = Found {
+        used: 10 * GIB,
+        last: Some(10 * GIB),
+        stored: Free {
+            bytes: 10 * GIB,
+            inodes: 9,
+        },
+        noted: Some(LastRun::default()),
+        ..Default::default()
+    };
+    let data = [Excluded::new("/data", 0).unwrap()];
+    assert_eq!(f.adds_without(&[]).need(), 64 << 20);
+    assert_eq!(f.adds_without(&data).need(), need);
+    f.noted.as_mut().unwrap().other = 4 * GIB;
+    assert_eq!(f.adds_without(&[]).stored, 6 * GIB);
+    f.newest = Some("later".into());
+    assert_eq!(f.adds_without(&[]).stored, 0);
+}
+
+/// The last backup left /data out, and this one doesn't: all of it is new,
+/// though the PC's files take no more than before.
+#[test]
+fn w13_a_folder_that_was_left_out_and_is_saved_now_is_new() {
+    let e = |p: &str, n: u64| Excluded::new(p, n * GIB).unwrap();
+    let f = Found {
+        used: 10 * GIB,
+        last: Some(10 * GIB),
+        last_out: vec![e("/data", 6)],
+        ..Default::default()
+    };
+    let twentieth = |n: u64| n * GIB / 20;
+    let grows = |out: &[Excluded]| f.adds_without(out).bytes();
+    assert_eq!(grows(&[]), 6 * GIB + twentieth(10));
+    assert_eq!(grows(&[e("/data", 6)]), twentieth(4));
+    // A part of it still left out.
+    assert_eq!(grows(&[e("/data/a", 2)]), 4 * GIB + twentieth(8));
+    // What is left out now for the first time hides no growth.
+    let f = Found {
+        last_out: Vec::new(),
+        last: Some(8 * GIB),
+        ..f
+    };
+    let out = [e("/data", 6)];
+    assert_eq!(f.adds_without(&out).bytes(), 2 * GIB + twentieth(4));
+    // The run itself: system.json says what was left out.
+    let mut l = Lab::new("w13fresh");
+    let args = ["--exclude", "/data"];
+    assert_eq!(l.go(&args), End::Partial);
+    let j = crate::json::parse(&l.json).unwrap();
+    assert_eq!(system::left_out(&j), ["/data"]);
+    once_more(&mut l, 0);
+    l.terminal = false;
+    l.refused(&["--password-file", "/x"], "it may not fit");
+    let asked = l.did.iter().find(|d| d.contains("It may not fit")).unwrap();
+    // (4 GiB and a twentieth of 10 are 4.50; /data has 2 MB.)
+    assert!(asked.contains("4.5"), "{asked}");
+    assert!(l.said("Measuring the folders that the last backup left out"));
+}
+
 /// One inside another is left out with it: named and counted once.
 #[test]
 fn w12_a_folder_inside_another_counts_once() {
@@ -1015,7 +1286,15 @@ fn w12_a_pattern_means_only_itself() {
 
 #[test]
 fn w13_the_estimate_is_linuxs() {
-    let need = |used, last, stored| Adds { used, last, stored }.need();
+    let need = |used, last, stored| {
+        Adds {
+            used,
+            last,
+            stored,
+            fresh: 0,
+        }
+        .need()
+    };
     assert_eq!(need(10 * GIB, None, 0), 15 * GIB);
     assert_eq!(need(20 * GIB, Some(15 * GIB), 0), 10 * GIB);
     assert_eq!(need(20 * GIB, Some(25 * GIB), 0), 5 * GIB);
@@ -1093,7 +1372,17 @@ fn w13_w6_a_run_that_was_cut_off_goes_on_where_it_was() {
     let at = |p: &str| m.join(p).exists();
     assert!(at(&format!("repo/data/{}/{}", &good.0[..2], good.0)));
     assert!(!at(&format!("repo/data/{}/{}", &bad.0[..2], bad.0)));
-    assert!(at(&format!("cut-off/{}", bad.0)));
+    // Moved away, and gone once a backup is read back whole.
+    assert!(l.log.contains(&format!("{} isn't whole: moved to", bad.0)));
+    assert!(
+        l.log
+            .contains("cut-off: 1 packs that weren't whole, removed")
+    );
+    assert!(!at("cut-off"));
+    // Looking through them takes time: it is counted, and shows.
+    assert!(l.said("looking through the 488 KiB that an earlier run stored, and saving up to"));
+    let i = l.at("progress   0% (0 B of 488 KiB)").unwrap();
+    assert!(l.did[i + 1].contains("0% (") && l.did[i + 2] == "progress the end");
     // Nothing was cut off since: nothing to look for.
     again(&mut l, 55 * GIB);
     l.answers = [Some("YES".into())].into();
@@ -1343,6 +1632,20 @@ fn w3_a_file_that_can_not_be_read_is_named_and_makes_it_partial() {
     assert_eq!(l.tags(), ["partial:1"]);
 }
 
+/// A file that is missing may be named in what wasn't kept.
+#[test]
+fn w3_a_log_that_was_cut_short_is_partial() {
+    let mut l = Lab::new("w3cut");
+    let r = Ran {
+        cut: true,
+        ..ran(0, "", "[INFO] all well\n")
+    };
+    l.ends.push(("backup", r));
+    assert_eq!(l.go(&[]), End::Partial);
+    assert!(l.said("more files may be missing than are named here"));
+    assert!(l.tags().contains(&"partial:1".to_string()));
+}
+
 #[test]
 fn the_archivers_words() {
     let at = "/mnt/bko-src";
@@ -1576,9 +1879,30 @@ fn w3_the_stick_writes_out_its_own_memory() {
     let (off, flush) = (l.at("close_stick").unwrap(), l.at("flush").unwrap());
     assert!(off < flush && flush < l.at("say You can turn this PC off now").unwrap());
     let mut l = Lab::new("w3flush2");
-    l.fails.push(("flush", "the stick didn't answer".into()));
+    // A stick that can't: no warning, and one plain line.
+    l.fails
+        .push(("flush", "Input/output error (os error 5)".into()));
     assert_eq!(l.go(&[]), End::Pass);
-    assert!(l.said("WARNING: the stick didn't answer"));
+    assert!(!l.said("WARNING") && !l.said("os error"));
+    let n = l
+        .did
+        .iter()
+        .filter(|d| d.contains("its own memory"))
+        .count();
+    assert_eq!(n, 1, "{:#?}", l.did);
+    assert!(l.said("Leave it in for 10 more seconds."));
+    assert!(l.log.contains("Input/output error"));
+    // Taken out just then: a warning.
+    let mut l = Lab::new("w3flush4");
+    l.fails
+        .push(("flush", "Device not configured (os error 6)".into()));
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("WARNING: the stick was taken out before"));
+    // A stick that couldn't be unmounted is still a FAIL.
+    let mut l = Lab::new("w3flush3");
+    l.fails.push(("close_stick", "Device busy".into()));
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert_eq!(l.at("flush"), None);
 }
 
 /// Keys or data without a config: backups may be in it.
@@ -1593,6 +1917,7 @@ fn n10_a_repository_without_its_config_is_never_written_over() {
             "x",
         );
         l.refused(&[], "its file config is missing");
+        aside(&l);
         assert_eq!(l.at("rustic init"), None);
         assert!(repo.join(left).exists());
     }

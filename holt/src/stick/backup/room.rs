@@ -2,7 +2,7 @@
 //! (stick-promises.md, W12 and W13).
 
 use super::super::slice4::Free;
-use crate::backupstore::snaps;
+use crate::backupstore::{Excluded, snaps};
 use crate::sys::Sys;
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -20,7 +20,10 @@ const SPARE: u64 = 64 * MIB;
 pub(super) struct Adds {
     /// What the files it saves take on the PC's disks.
     pub used: u64,
-    /// The same of the newest backup, as it was then; none on a first run.
+    /// Of that, what the newest backup left out by choice: all of it is new.
+    pub fresh: u64,
+    /// What the files that both save took at the newest backup; none on a
+    /// first run.
     pub last: Option<u64>,
     /// What a run that was cut off left on the stick, and this one uses.
     pub stored: u64,
@@ -30,7 +33,10 @@ impl Adds {
     fn grown(self) -> u64 {
         match self.last {
             None => self.used.saturating_add(self.used / 10),
-            Some(l) => (self.used.saturating_sub(l)).saturating_add(self.used / 20),
+            Some(l) => (self.used.saturating_sub(self.fresh))
+                .saturating_sub(l)
+                .saturating_add(self.fresh)
+                .saturating_add(self.used / 20),
         }
     }
 
@@ -46,6 +52,24 @@ impl Adds {
         let all = self.grown().saturating_add(4 * GIB);
         all.saturating_sub(self.stored).max(SPARE)
     }
+}
+
+/// Whether leaving out OUT saves less than leaving out WAS did: then what
+/// was stored with WAS may be of no use.
+pub(super) fn leaves_more(out: &[Excluded], was: &[String]) -> bool {
+    out.iter().any(|e| !was.iter().any(|w| within(e.path(), w)))
+}
+
+/// OUT and MORE, without a folder that is inside another.
+pub(super) fn joined(out: &[Excluded], more: &[Excluded]) -> Vec<Excluded> {
+    let mut l: Vec<Excluded> = Vec::new();
+    for e in out.iter().chain(more) {
+        if !l.iter().any(|o| within(e.path(), o.path())) {
+            l.retain(|o| !within(o.path(), e.path()));
+            l.push(e.clone());
+        }
+    }
+    l
 }
 
 /// The packs that no backup in the repository REPO uses, with their sizes:
@@ -213,7 +237,7 @@ pub(super) fn folders(sys: &Sys, mounts: &[String]) -> Vec<Folder> {
 
 /// What the files in the folder P take on the disk, a file with several names
 /// once: what is mounted below it too, as leaving P out leaves that out.
-fn holds(p: &Path) -> u64 {
+pub(super) fn holds(p: &Path) -> u64 {
     let mut seen = BTreeSet::new();
     let mut left = vec![p.to_path_buf()];
     let mut n = 0u64;

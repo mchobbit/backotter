@@ -30,6 +30,7 @@ pub(super) struct Boot {
 /// The versions of the kernels in `/boot` that have their modules, oldest
 /// first.
 pub(super) fn kernels(facts: &Facts) -> Vec<String> {
+    // autoreviewed: original kept
     let kept = &facts.names.kept;
     let mut all: Vec<String> = kept
         .keys()
@@ -48,6 +49,7 @@ pub(super) fn kernels(facts: &Facts) -> Vec<String> {
 
 /// Numbers by their value, all else by its letters.
 fn by_number(a: &str, b: &str) -> Ordering {
+    // autoreviewed: original kept
     let next = |s: &str| {
         let digits = s.starts_with(|c: char| c.is_ascii_digit());
         s.find(|c: char| c.is_ascii_digit() != digits)
@@ -171,6 +173,7 @@ fn installed(work: &mut Work<'_>) -> (Vec<Value>, Option<String>) {
 /// of them: whether it was that one.  IMAGE is what the log calls it, where that
 /// is no version.
 fn newest(work: &mut Work<'_>, all: &[String], image: Option<&str>) -> Option<String> {
+    // autoreviewed: original kept
     let (newest, older) = all.split_last()?;
     let name = |v: &String| show(v.as_bytes());
     let mut what = format!(
@@ -213,6 +216,7 @@ const KERNELS_MAX: usize = 100;
 /// leaves its modules or `config-` behind; the latter counts only where the
 /// menu doesn't tell.  WHOLE are those the layout goes by.
 fn parts(work: &mut Work<'_>, ran: Option<&str>, whole: &[String]) {
+    // autoreviewed: original kept
     let facts = work.facts;
     let kept = &facts.names.kept;
     let menus = facts.grub_cfg.values().chain(facts.loader_entries.values());
@@ -289,6 +293,7 @@ fn parts(work: &mut Work<'_>, ran: Option<&str>, whole: &[String]) {
 /// they are in the backup.  grub2-mkconfig doesn't make them.  WHOLE are the
 /// kernels.
 fn entries(work: &mut Work<'_>, whole: &[String]) {
+    // autoreviewed: original kept
     let facts = work.facts;
     let files = &facts.loader_entries;
     let set = facts.grub_setting("GRUB_ENABLE_BLSCFG");
@@ -675,6 +680,7 @@ fn file<'a>(esp: &'a Esp, path: &str) -> Option<&'a EspFile> {
 
 /// The directories in `EFI/` with a shim or a GRUB of their own.
 fn directories(esp: &Esp) -> Vec<String> {
+    // autoreviewed: original kept
     let mut all: Vec<String> = Vec::new();
     for f in &esp.files {
         let mut parts = f.path.split('/');
@@ -694,6 +700,7 @@ fn directories(esp: &Esp) -> Vec<String> {
 
 /// `boot.esps`, `boot.efi`, and whether shim comes first.
 fn firmware_files(work: &mut Work<'_>) -> Result<(Vec<Value>, Value, bool), Refusal> {
+    // autoreviewed: original kept
     let facts = work.facts;
     let mut esps = Vec::new();
     // The one with the system's own loader, in the order of the usual places.
@@ -757,6 +764,7 @@ fn firmware_files(work: &mut Work<'_>) -> Result<(Vec<Value>, Value, bool), Refu
 }
 
 fn files(esp: &Esp) -> Vec<Value> {
+    // autoreviewed: original kept
     let twin = |f: &EspFile| {
         let of = |o: &&EspFile| o.path != f.path && f.sha256.is_some() && o.sha256 == f.sha256;
         esp.files.iter().find(of).map(|o| o.path.as_str())
@@ -1040,21 +1048,92 @@ fn fallback(work: &mut Work<'_>, esp: &Esp, dirs: &[String], own: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::facts::EspFile;
+    use super::super::NotUnderstood as Odd;
     use super::super::fdisk::{PartKind, TableKind};
     use super::super::testing::*;
-    use super::super::{Found, NotUnderstood as Odd};
+    use super::super::{Bad, Found};
     use super::*;
+
+    const DEB_CFG: &str = "/boot/grub/grub.cfg";
+    const FILE: &str = "/boot/efi/entries/0/file";
+    const LABEL: &str = "/boot/efi/entries/0/description";
+
+    /// The open point CODE of V.
+    fn point<'a>(v: &'a Value, code: &str) -> &'a Value {
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let found = all.find(|o| o.get_str("code") == Some(code));
+        found.unwrap_or_else(|| panic!("no {code}"))
+    }
+
+    fn list<'a>(v: &'a Value, key: &str) -> Vec<&'a str> {
+        v.arr_at(&[key]).iter().filter_map(Value::as_str).collect()
+    }
+
+    fn paths<'a>(v: &'a Value, code: &str) -> Vec<&'a str> {
+        list(point(v, code), "paths")
+    }
+
+    /// The `--set` that CODE's open point offers.
+    fn change<'a>(v: &'a Value, code: &str) -> Vec<&'a str> {
+        list(point(v, code), "change")
+    }
+
+    /// The text of V's note CODE.
+    fn note<'a>(v: &'a Value, code: &str) -> Option<&'a str> {
+        let mut all = v.arr_at(&["mondo", "notes"]).iter();
+        all.find(|n| n.get_str("code") == Some(code))?
+            .get_str("text")
+    }
+
+    /// Path, whence and source of the values this file gives, in their order.
+    fn sources(v: &Value) -> Vec<[&str; 3]> {
+        let ours = ["/boot/", "/os/", "/host/", "/firmware/"];
+        let all = v.arr_at(&["mondo", "values"]).iter();
+        let all = all.map(|o| ["path", "from", "source"].map(|k| o.get_str(k).unwrap()));
+        all.filter(|[path, ..]| ours.iter().any(|p| path.starts_with(p)))
+            .collect()
+    }
+
+    /// Kernels with their modules.
+    fn whole(f: &mut Facts, versions: &[&str]) {
+        for v in versions {
+            keep(f, &format!("boot/vmlinuz-{v} usr/lib/modules/{v}"));
+        }
+    }
+
+    /// A `deb` started with LINE.
+    fn started(line: &str) -> Facts {
+        let mut f = deb();
+        f.cmdline = Found::Here(cmdline(line));
+        f
+    }
+
+    fn release(v: &Value) -> Option<&str> {
+        v.str_at(&["os", "kernel_release"])
+    }
+
+    fn running(v: &Value) -> Vec<&str> {
+        let all = v.arr_at(&["boot", "kernels", "installed"]).iter();
+        all.filter(|k| k.get_bool("running") == Some(true))
+            .filter_map(|k| k.get_str("version"))
+            .collect()
+    }
+
+    fn made_with(v: &Value) -> &str {
+        v.str_at(&["boot", "initramfs", "generator"]).unwrap()
+    }
+
+    // The kernels.
 
     #[test]
     fn kernels_need_their_modules_and_are_sorted_by_number() {
-        let f = rlvm();
+        // autorewritten
         let want = [
             "6.12.0-55.12.1.el10_0.x86_64",
             "6.12.0-211.73.1.el10_2.x86_64",
             "6.12.0-264.25.1.el10_3.x86_64",
         ];
-        assert_eq!(kernels(&f), want);
+        assert_eq!(kernels(&rlvm()), want);
         let mut f = deb();
         f.names.kept.remove("usr/lib/modules/6.1.0-57-amd64");
         assert_eq!(kernels(&f), ["6.1.0-58-amd64"]);
@@ -1064,32 +1143,69 @@ mod tests {
     }
 
     #[test]
+    fn versions_are_compared_by_their_numbers() {
+        // autorewritten
+        for (a, b, want) in [
+            ("6.9", "6.10", Ordering::Less),
+            ("6.1.0-rc2", "6.1.0-rc10", Ordering::Less),
+            ("6.1-a", "6.1-b", Ordering::Less),
+            // More behind the same start.
+            ("6.1", "6.1.1", Ordering::Less),
+            ("6.1", "6.1-rt", Ordering::Less),
+            ("6.01", "6.1", Ordering::Equal),
+            // No number of 64 bits: by its letters.
+            ("5", "18446744073709551616", Ordering::Greater),
+        ] {
+            assert_eq!(by_number(a, b), want, "{a} {b}");
+            assert_eq!(by_number(b, a), want.reverse(), "{b} {a}");
+        }
+    }
+
+    #[test]
     fn the_running_kernel_is_the_command_lines() {
+        // autorewritten
         let v = made(&rlvm(), &[]);
-        let all = v.arr_at(&["boot", "kernels", "installed"]);
-        let running: Vec<_> = all
-            .iter()
-            .filter(|k| k.get_bool("running") == Some(true))
-            .collect();
-        assert_eq!(running.len(), 1);
-        let want = Some("6.12.0-264.25.1.el10_3.x86_64");
-        assert_eq!(running[0].get_str("version"), want);
-        assert_eq!(v.str_at(&["os", "kernel_release"]), want);
+        let want = "6.12.0-264.25.1.el10_3.x86_64";
+        assert_eq!(running(&v), [want]);
+        assert_eq!(release(&v), Some(want));
+        // What is after the last `vmlinuz-`.
+        let v = made(
+            &started("BOOT_IMAGE=/vmlinuz-a/vmlinuz-6.1.0-57-amd64"),
+            &[],
+        );
+        assert_eq!(running(&v), ["6.1.0-57-amd64"]);
+        assert_eq!(release(&v), Some("6.1.0-57-amd64"));
+        // One that isn't in the backup: none of the others was running.
+        let v = made(&started("BOOT_IMAGE=/vmlinuz-6.1.0-56-amd64"), &[]);
+        assert!(running(&v).is_empty());
+        assert_eq!(release(&v), Some("6.1.0-58-amd64"));
+        assert_eq!(open(&v), ["ext_features", "kernel_missing"]);
+    }
+
+    #[test]
+    fn without_the_command_line_it_is_guessed_to_be_the_newest() {
+        // autorewritten
         let mut f = deb();
         f.cmdline = Found::Absent;
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features", "running_kernel"]);
-        let is = at(&v, "/boot/kernels/installed/1/running");
-        assert_eq!(is.as_bool(), Some(true));
-        assert_eq!(v.str_at(&["os", "kernel_release"]), Some("6.1.0-58-amd64"));
+        assert_eq!(running(&v), ["6.1.0-58-amd64"]);
+        assert_eq!(release(&v), Some("6.1.0-58-amd64"));
         // Each could have been the one.
-        for i in 0..2 {
-            let path = format!("/boot/kernels/installed/{i}/running");
-            assert_eq!(from(&v, &path), "derived", "{path}");
+        let want = [
+            "/boot/kernels/installed/0/running",
+            "/boot/kernels/installed/1/running",
+            "/os/kernel_release",
+        ];
+        assert_eq!(paths(&v, "running_kernel"), want);
+        for path in want {
+            assert_eq!(from(&v, path), "derived", "{path}");
         }
         let text = "6.1.0-58-amd64, the newest kernel, is taken for the one that was running; it \
                     may have been 6.1.0-57-amd64";
         assert_eq!(told(&v, "running_kernel", "what"), text);
+        let why = "Mondo's log doesn't say which it was";
+        assert_eq!(told(&v, "running_kernel", "why"), why);
         f.names.kept.remove("boot/vmlinuz-6.1.0-57-amd64");
         let v = made(&f, &[]);
         assert!(told(&v, "running_kernel", "what").ends_with("the one that was running"));
@@ -1098,73 +1214,534 @@ mod tests {
     /// Red Hat's rescue entry, and a damaged name.
     #[test]
     fn a_running_kernel_without_a_version_is_a_guess() {
+        // autorewritten
         for image in ["0-rescue-0123456789abcdef", "&.1.0-58-amd64"] {
-            let mut f = deb();
-            f.cmdline = Found::Here(cmdline(&format!("BOOT_IMAGE=/vmlinuz-{image} ro quiet")));
-            let v = made(&f, &[]);
+            let v = made(
+                &started(&format!("BOOT_IMAGE=/vmlinuz-{image} ro quiet")),
+                &[],
+            );
             assert_eq!(open(&v), ["ext_features", "running_kernel"], "{image}");
             let want = format!(
                 "Mondo's log has vmlinuz-{image} for it, which isn't the version of a kernel"
             );
             assert_eq!(told(&v, "running_kernel", "why"), want);
-            let is = at(&v, "/boot/kernels/installed/1/running");
-            assert_eq!(is.as_bool(), Some(true));
+            assert_eq!(running(&v), ["6.1.0-58-amd64"]);
         }
+        // The first such word counts, also without a value.
+        let v = made(
+            &started("BOOT_IMAGE BOOT_IMAGE=/vmlinuz-6.1.0-57-amd64"),
+            &[],
+        );
+        assert_eq!(running(&v), ["6.1.0-58-amd64"]);
     }
 
     /// kali-old-kernel: the restored system started another one.
     #[test]
     fn a_newer_kernel_than_the_one_that_ran_is_told_of() {
-        let note = |ran: &str| {
-            let mut f = deb();
-            f.cmdline = Found::Here(cmdline(&format!("BOOT_IMAGE=/vmlinuz-{ran} ro quiet")));
-            let v = made(&f, &[]);
-            let all = v.arr_at(&["mondo", "notes"]).iter();
-            let mut all = all.filter(|n| n.get_str("code") == Some("newer_kernel"));
-            all.next().map(|n| n.get_str("text").unwrap().to_string())
-        };
-        let text = note("6.1.0-57-amd64").unwrap();
-        assert!(
-            text.starts_with("6.1.0-57-amd64 was running, but 6.1.0-58-amd64 is newer"),
-            "{text}"
-        );
-        assert_eq!(note("6.1.0-58-amd64"), None);
-        // One that isn't in the backup is an open point.
-        assert_eq!(note("6.1.0-56-amd64"), None);
+        // autorewritten
+        let v = made(&started("BOOT_IMAGE=/vmlinuz-6.1.0-57-amd64 ro quiet"), &[]);
+        let text = note(&v, "newer_kernel").unwrap();
+        let want = "6.1.0-57-amd64 was running, but 6.1.0-58-amd64 is newer";
+        assert!(text.starts_with(want), "{text}");
+        // The newest, and one that isn't in the backup: that is an open point.
+        for ran in ["6.1.0-58-amd64", "6.1.0-56-amd64"] {
+            let v = made(
+                &started(&format!("BOOT_IMAGE=/vmlinuz-{ran} ro quiet")),
+                &[],
+            );
+            assert_eq!(note(&v, "newer_kernel"), None, "{ran}");
+        }
+        // Another name of the same number is no newer one.
+        let mut f = started("BOOT_IMAGE=/vmlinuz-7.01");
+        whole(&mut f, &["7.01", "7.1"]);
+        assert_eq!(note(&made(&f, &[]), "newer_kernel"), None);
     }
 
     #[test]
-    fn the_real_esp_and_its_entry() {
-        let v = made(&ubuefi(), &[]);
-        let files = v.arr_at(&["boot", "esps", "0", "contents", "files"]);
-        assert_eq!(files[0].get_str("same_as"), Some("EFI/ubuntu/shimx64.efi"));
-        assert_eq!(files[7].get_str("same_as"), Some("EFI/BOOT/BOOTX64.EFI"));
-        assert_eq!(files[5].get_u64("size"), Some(2_660_232));
-        let e = at(&v, "/boot/efi/entries/0");
-        assert_eq!(e.get_str("description"), Some("Ubuntu"));
-        assert_eq!(e.get_str("file"), Some("\\EFI\\ubuntu\\shimx64.efi"));
-        assert_eq!(e.u64_at(&["partition", "sectors"]), Some(1_562_624));
-        assert_eq!(v.bool_at(&["boot", "loader", "via_shim"]), Some(true));
+    fn a_kernel_that_is_not_whole_is_told() {
+        // autorewritten
+        // The one that was running, which the log names.
+        let mut f = deb();
+        f.names.kept.remove("boot/vmlinuz-6.1.0-58-amd64");
+        let v = made(&f, &[]);
         assert_eq!(
-            v.str_at(&["boot", "grub", "grub_cfg", "lang"]),
-            Some("en_US")
+            told(&v, "kernel_missing", "what"),
+            "kernels that aren't whole in the backup: 6.1.0-58-amd64, which was running, has no \
+             /boot/vmlinuz-6.1.0-58-amd64.  The layout goes by 6.1.0-57-amd64"
         );
+        let want = ["/boot/kernels/installed", "/os/kernel_release"];
+        assert_eq!(paths(&v, "kernel_missing"), want);
+        // One that only GRUB's menu still has.
+        let mut f = ubuefi();
+        let menu = here(f.grub_cfg.get_mut(DEB_CFG).unwrap());
+        menu.kernels.insert("6.8.0-1-generic".into());
+        let v = made(&f, &[]);
+        assert_eq!(
+            told(&v, "kernel_missing", "what"),
+            "kernels that aren't whole in the backup: 6.8.0-1-generic has no \
+             /boot/vmlinuz-6.8.0-1-generic and no /usr/lib/modules/6.8.0-1-generic"
+        );
+        assert_eq!(paths(&v, "kernel_missing"), want[..1]);
+        // Its modules can be in the place before /usr was merged.
+        keep(&mut f, "lib/modules/6.8.0-1-generic");
+        let v = made(&f, &[]);
+        let what = told(&v, "kernel_missing", "what");
+        assert!(what.ends_with(" has no /boot/vmlinuz-6.8.0-1-generic"));
+        // One that only an entry's file has.
+        let mut f = ubuefi();
+        let mut entry = f.grub_cfg[DEB_CFG].clone();
+        here(&mut entry).kernels.insert("6.8.0-2-generic".into());
+        f.loader_entries.insert("a.conf".into(), entry);
+        let v = made(&f, &[]);
+        let what = told(&v, "kernel_missing", "what");
+        assert!(what.contains(": 6.8.0-2-generic has no "), "{what}");
+        // Modules that a removed one left behind, and a copy of one, are none.
+        let mut f = deb();
+        keep(
+            &mut f,
+            "usr/lib/modules/6.1.0-9-amd64 boot/vmlinuz-6.1.0-58-amd64.old",
+        );
+        assert_eq!(open(&made(&f, &[])), ["ext_features"]);
+        // But one that only starts as another does is one.
+        keep(&mut f, "boot/vmlinuz-6.1.0-58-amd64-rt");
+        assert_eq!(open(&made(&f, &[])), ["ext_features", "kernel_missing"]);
+    }
+
+    /// On Ubuntu `config-` and `System.map-` stay behind with a removed
+    /// kernel: they are of another package than the image.
+    #[test]
+    fn what_a_removed_kernel_leaves_is_no_kernel() {
+        // autorewritten
+        let missing = |f: &Facts| open(&made(f, &[])).contains(&"kernel_missing");
+        let mut f = ubuefi();
+        here(f.grub_cfg.get_mut(DEB_CFG).unwrap()).kernels =
+            ["6.8.0-139-generic", "6.8.0-149-generic"]
+                .map(Into::into)
+                .into();
+        for left in [
+            "boot/config-6.8.0-1-generic",
+            "boot/System.map-6.8.0-1-generic",
+        ] {
+            let mut f = f.clone();
+            keep(&mut f, left);
+            assert!(!missing(&f), "{left}");
+            // Without the whole menu nobody can say.
+            let mut one = f.clone();
+            one.grub_cfg.insert(DEB_CFG.into(), bad("set 3 is damaged"));
+            assert!(missing(&one), "{left}");
+            let mut one = f.clone();
+            let second = "/boot/grub2/grub.cfg".into();
+            one.grub_cfg.insert(second, bad("set 3 is damaged"));
+            assert!(missing(&one), "{left}");
+            here(f.grub_cfg.get_mut(DEB_CFG).unwrap()).kernels.clear();
+            assert!(missing(&f), "{left}");
+        }
+        // An image without its modules is one that the new menu will have.
+        keep(&mut f, "boot/vmlinuz-6.8.0-1-generic");
+        assert!(missing(&f));
+    }
+
+    #[test]
+    fn an_open_point_names_no_more_than_100_kernels() {
+        // autorewritten
+        assert_eq!(KERNELS_MAX, 100);
+        // Beside the newest there is one more of its own.
+        let mut f = deb();
+        f.cmdline = Found::Absent;
+        let more: Vec<String> = (1..100).map(|i| format!("5.{i}.0")).collect();
+        whole(&mut f, &more.iter().map(String::as_str).collect::<Vec<_>>());
+        let names = |f: &Facts| {
+            let v = made(f, &[]);
+            let what = told(&v, "running_kernel", "what");
+            (
+                what.matches(" or ").count() + 1,
+                what.ends_with(" or an older one"),
+            )
+        };
+        assert_eq!(names(&f), (100, false));
+        whole(&mut f, &["5.0.0"]);
+        assert_eq!(names(&f), (101, true));
+
+        let mut f = deb();
+        for i in 0..100 {
+            keep(&mut f, &format!("boot/vmlinuz-5.{i}.0"));
+        }
+        let names = |f: &Facts| {
+            let v = made(f, &[]);
+            let what = told(&v, "kernel_missing", "what");
+            (
+                what.matches(" has no ").count(),
+                what.ends_with("; and more"),
+            )
+        };
+        assert_eq!(names(&f), (100, false));
+        keep(&mut f, "boot/vmlinuz-5.100.0");
+        assert_eq!(names(&f), (100, true));
+    }
+
+    /// Rocky's grub.cfg has no kernels: `blscfg` reads them from files.
+    #[test]
+    fn a_menu_without_its_entries_is_told() {
+        // autorewritten
+        let v = made(&rlvm(), &[]);
+        assert_eq!(note(&v, "no_entry"), None);
+        let cfg = "/boot/grub2/grub.cfg";
+        let mut none = rlvm();
+        none.loader_entries.clear();
+        let v = made(&none, &[]);
+        assert_eq!(open(&v), ["no_entries", "xfs_features"]);
+        let what = "/boot/loader/entries has no files in the backup";
+        assert_eq!(told(&v, "no_entries", "what"), what);
+        let why = "GRUB's menu is made of them, by grub.cfg";
+        assert_eq!(told(&v, "no_entries", "why"), why);
+        // By its setting, which has that one word for it.
+        here(none.grub_cfg.get_mut(cfg).unwrap()).bls = false;
+        assert_eq!(open(&made(&none, &[])), ["xfs_features"]);
+        let mut set = none.clone();
+        for (word, told) in [("true", true), ("false", false), ("True", false)] {
+            here(&mut set.default_grub).insert("GRUB_ENABLE_BLSCFG".into(), word.into());
+            let v = made(&set, &[]);
+            assert_eq!(open(&v).contains(&"no_entries"), told, "{word}");
+            if told {
+                let why = point(&v, "no_entries").get_str("why").unwrap();
+                assert!(why.ends_with("by /etc/default/grub"), "{why}");
+            }
+        }
+        // Where nothing tells.
+        none.grub_cfg.insert(cfg.into(), bad("set 3 is damaged"));
+        assert!(open(&made(&none, &[])).contains(&"no_entries"));
+        // Debian's menu is made anew from the images.
+        let mut f = deb();
+        f.grub_cfg.insert(DEB_CFG.into(), bad("set 3 is damaged"));
+        assert!(!open(&made(&f, &[])).contains(&"no_entries"));
+    }
+
+    #[test]
+    fn a_kernel_without_its_entry_is_noted() {
+        // autorewritten
+        // One of three.
+        let mut f = rlvm();
+        let gone = f.loader_entries.remove("6.12.0-55.12.1.el10_0.x86_64.conf");
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["xfs_features"]);
+        let want = "GRUB's menu won't have 6.12.0-55.12.1.el10_0.x86_64: no file in \
+                    /boot/loader/entries is for it";
+        assert_eq!(note(&v, "no_entry"), Some(want));
+        // The machine's id stands before the version, and any name will do for
+        // a file that has the kernel in it.
+        let mut entry = gone.unwrap();
+        let mut by_name = f.clone();
+        let name = "a5d0a11e-6.12.0-55.12.1.el10_0.x86_64.conf";
+        by_name.loader_entries.insert(name.into(), entry.clone());
+        assert_eq!(note(&made(&by_name, &[]), "no_entry"), None);
+        here(&mut entry)
+            .kernels
+            .insert("6.12.0-55.12.1.el10_0.x86_64".into());
+        f.loader_entries.insert("old.conf".into(), entry);
+        assert_eq!(note(&made(&f, &[]), "no_entry"), None);
+    }
+
+    // What the user is told.
+
+    /// The layout has them in this order, and `accept` knows it by its hash.
+    #[test]
+    fn the_values_come_in_their_order_with_their_sources() {
+        // autorewritten
+        let esp = "the files of the EFI system partition";
+        let os = "/etc/os-release";
+        let want = [
+            ["/boot/grub/grub_cfg/lang", "file", DEB_CFG],
+            ["/boot/grub/dir", "file", "the names in /boot"],
+            ["/boot/initramfs/generator", "file", "the names in /usr"],
+            ["/boot/package_db", "file", "the names in /var"],
+            ["/boot/efi/entries/0", "derived", "EFI/ubuntu/BOOTX64.CSV"],
+            [FILE, "user", "--set"],
+            ["/boot/esps/0/contents/files", "file", esp],
+            ["/boot/kernels/installed", "file", "the names in /boot"],
+            ["/firmware/mode", "record", "boot-type"],
+            ["/host/hostname", "file", "/etc/hostname"],
+            ["/os/id", "file", os],
+            ["/os/version_id", "file", os],
+            ["/os/version_codename", "file", os],
+            ["/os/kernel_release", "derived", "the installed kernels"],
+        ];
+        assert_eq!(sources(&made(&ubuefi(), &["boot.entry=ubuntu"])), want);
+        let v = made(&ubuefi(), &[]);
+        let unasked: Vec<_> = want.into_iter().filter(|w| w[0] != FILE).collect();
+        assert_eq!(sources(&v), unasked);
+    }
+
+    #[test]
+    fn the_notes_come_in_their_order() {
+        // autorewritten
+        let mut f = started("BOOT_IMAGE=/vmlinuz-6.1.0-57-amd64 resume_offset=1");
+        keep(&mut f, "etc/multipath.conf");
+        here(&mut f.config).xattrs = false;
+        let v = made(&f, &[]);
+        let all = v.arr_at(&["mondo", "notes"]).iter();
+        let all: Vec<_> = all.filter_map(|n| n.get_str("code")).collect();
+        let want = [
+            "disk_left_out",
+            "newer_kernel",
+            "resume_offset",
+            "debconf_device",
+            "multipath_conf",
+            "no_attributes",
+            "no_label",
+            "left_out",
+        ];
+        assert_eq!(all, want);
+    }
+
+    #[test]
+    fn the_open_points_come_in_their_order() {
+        // autorewritten
+        let mut f = lacking(&["grub.cfg"]);
+        f.names.kept.remove(DPKG[1]);
+        f.os_copy = Some("set 2 is damaged".into());
+        f.cmdline = Found::Absent;
+        keep(&mut f, "boot/vmlinuz-6.8.0-1-generic");
+        let files = &mut f.esps[0].files;
+        files[0] = loader("EFI/BOOT/BOOTX64.EFI", 5, &"e".repeat(64));
+        files.push(plain("EFI/Microsoft/Boot/bootmgfw.efi"));
+        let want = [
+            "generator",
+            "efi_entry",
+            "efi_grub",
+            "efi_fallback_owner",
+            "kernel_missing",
+            "running_kernel",
+            "os_release_copy",
+        ];
+        let v = made(&f, &[]);
+        let all = v.arr_at(&["mondo", "open"]).iter();
+        let mut all: Vec<_> = all.filter_map(|o| o.get_str("code")).collect();
+        all.retain(|code| want.contains(code));
+        assert_eq!(all, want);
+    }
+
+    #[test]
+    fn the_notes_of_the_real_machines() {
+        // autorewritten
+        let want = ["debconf_device", "disk_left_out", "left_out", "no_label"];
+        assert_eq!(notes(&made(&deb(), &[])), want);
+        let want = [
+            "disk_left_out",
+            "left_out",
+            "multipath_conf",
+            "no_label",
+            "not_recorded",
+        ];
+        assert_eq!(notes(&made(&ubuefi(), &[])), want);
+        let want = [
+            "disk_left_out",
+            "left_out",
+            "lvm_devices",
+            "no_label",
+            "not_recorded",
+            "pmbr_active",
+        ];
+        let v = made(&rlvm(), &[]);
+        assert_eq!(notes(&v), want);
+        // Swap can have a label, a physical volume can't.
+        let want = "nothing in the backup names a label of rl_rocky10-lvm/root, \
+                    rl_rocky10-lvm/swap, vda2: if there was one, it is lost";
+        assert_eq!(note(&v, "no_label"), Some(want));
+    }
+
+    /// GRUB is on the first disk, which has an MBR.
+    #[test]
+    fn the_active_flag_matters_only_where_grub_is() {
+        // autorewritten
+        let mut f = deb();
+        here(&mut f.fdisk)[1] = disk(
+            "/dev/vdb",
+            12_884_901_888,
+            TableKind::Gpt,
+            "aaaaaaaa-1ce1-4f69-b7fd-dc78158014ff",
+            &["1 2048 20967424 Linux filesystem"],
+        );
+        here(&mut f.partitions).push(("vdb1".into(), 10_483_712));
+        row(&mut f, &format!("/dev/vdb1 /srv ext4 10483712 {UROOT}"));
+        line(&mut f, &format!("UUID={UROOT} /srv ext4 defaults 2"));
+        mount(&mut f, "/dev/vdb1 /srv ext4 rw,relatime");
+        free(&mut f, "/dev/vdb1", "/srv", 10_218_772, 24, 9_678_000);
+        below(&mut f, "srv", 1);
+        let v = made(&f, &[]);
+        let text = note(&v, "not_recorded").unwrap();
+        assert!(text.contains("names on vdb, which"), "{text}");
+        assert_eq!(note(&v, "pmbr_active"), None);
+    }
+
+    #[test]
+    fn selinux_without_labels_is_an_open_point() {
+        // autorewritten
+        let mut f = rlvm();
+        here(&mut f.config).xattrs = false;
+        here(&mut f.config).star = false;
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["no_labels", "xfs_features"]);
+        let what = "the files come back without their SELinux labels";
+        assert_eq!(told(&v, "no_labels", "what"), what);
+        assert!(told(&v, "no_labels", "why").ends_with("and SELinux is enforcing"));
+        // In the rescue system / is another one.
+        assert!(told(&v, "no_labels", "risk").contains("`touch /mnt/bko-target/.autorelabel`"));
+        for off in ["permissive", "disabled"] {
+            f.selinux = shell(&[("SELINUX", off)]);
+            assert_eq!(open(&made(&f, &[])), ["xfs_features"], "{off}");
+        }
+        // Neither one that can't be used, nor one that is missing or has another
+        // word or none, says that it is off.
+        for (selinux, why) in [
+            (bad("set 0 is damaged"), "can't be used"),
+            (shell(&[("SELINUX", "enforcinc")]), "doesn't say"),
+            (shell(&[]), "doesn't say"),
+            (Found::Absent, "isn't in the backup"),
+        ] {
+            f.selinux = selinux;
+            let v = made(&f, &[]);
+            assert_eq!(open(&v), ["no_labels", "xfs_features"], "{why}");
+            assert!(told(&v, "no_labels", "why").ends_with(why), "{why}");
+        }
+    }
+
+    /// Mondo has star keep the attributes in any case, but not those of big
+    /// files.
+    #[test]
+    fn a_star_backup_without_attributes_lacks_those_of_big_files() {
+        // autorewritten
+        let mut f = rlvm();
+        assert_eq!(note(&made(&f, &[]), "no_attributes"), None);
+        here(&mut f.config).xattrs = false;
+        for (bigs, whose, come_back) in [
+            (
+                4,
+                "the 4 big files, which Mondo keeps by themselves",
+                "come back without their SELinux labels",
+            ),
+            (
+                1,
+                "the one big file, which Mondo keeps by itself",
+                "comes back without its SELinux label",
+            ),
+        ] {
+            f.names.bigs = [("srv".into(), bigs)].into();
+            let v = made(&f, &[]);
+            let want = format!("{whose}, {come_back}");
+            assert_eq!(told(&v, "no_labels", "what"), want);
+            let want = format!(
+                "made without Mondo's `-z`, so not in the backup: file capabilities and other \
+                 extended attributes of {whose}"
+            );
+            assert_eq!(note(&v, "no_attributes"), Some(&want[..]));
+        }
+        // Without any all is there, but for what star left out.
+        f.names.bigs.clear();
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["xfs_features"]);
+        assert_eq!(note(&v, "no_attributes"), None);
+        here(&mut f.config).acls = false;
+        let want = "made without Mondo's `-z`, so not in the backup: some files' ACLs";
+        assert_eq!(note(&made(&f, &[]), "no_attributes"), Some(want));
+    }
+
+    /// Debian has no labels, but `ping` has a capability.
+    #[test]
+    fn lost_attributes_are_noted() {
+        // autorewritten
+        let mut f = deb();
+        assert_eq!(note(&made(&f, &[]), "no_attributes"), None);
+        here(&mut f.config).xattrs = false;
+        let want = "made without Mondo's `-z`, so not in the backup: file capabilities and other \
+                    extended attributes of the files";
+        assert_eq!(note(&made(&f, &[]), "no_attributes"), Some(want));
+        here(&mut f.config).acls = false;
+        let want = "made without Mondo's `-z`, so not in the backup: ACLs, file capabilities and \
+                    other extended attributes of the files";
+        let v = made(&f, &[]);
+        assert_eq!(note(&v, "no_attributes"), Some(want));
+        assert_eq!(open(&v), ["ext_features"]);
+    }
+
+    #[test]
+    fn hibernation_is_passed_on() {
+        // autorewritten
+        let offset = "/boot/cmdline/storage/resume_offset";
+        let mut f = ubuefi();
+        let words = format!("root=UUID={UROOT} resume=UUID={UROOT} resume_offset=34816");
+        f.cmdline = Found::Here(cmdline(&words));
+        let v = made(&f, &[]);
+        assert_eq!(at(&v, offset).as_str(), Some("34816"));
+        let text = note(&v, "resume_offset").unwrap();
+        assert!(text.starts_with("resume_offset=34816: "), "{text}");
+        // The first such word counts, also without a value.
+        let v = made(&started("resume_offset resume_offset=1"), &[]);
+        assert!(at(&v, offset).is_null());
+        assert_eq!(note(&v, "resume_offset"), None);
+
+        let resume = "/boot/initramfs/resume";
+        let mut f = deb();
+        let want = format!("UUID={SWAP}");
+        assert_eq!(at(&made(&f, &[]), resume).as_str(), Some(&want[..]));
+        f.resume = shell(&[("RESUME", "")]);
+        assert!(at(&made(&f, &[]), resume).is_null());
+    }
+
+    // The system and its packages.
+
+    #[test]
+    fn the_system_is_os_releases_or_the_users() {
+        // autorewritten
+        let of = |v: &Value, key: &str| {
+            let path = format!("/os/{key}");
+            let is = sources(v).into_iter().filter(|s| s[0] == path);
+            is.map(|s| s[2].to_string()).collect::<Vec<_>>()
+        };
+        // The user's word counts only for what the file hasn't got.
+        let mut f = deb();
+        f.os_release = shell(&[("ID", ""), ("VERSION_CODENAME", "bookworm")]);
+        let v = made(&f, &["os=debian:12"]);
+        assert_eq!(v.str_at(&["os", "id"]), Some("debian"));
+        assert_eq!(of(&v, "id"), ["--set"]);
+        assert_eq!(of(&v, "version_id"), ["--set"]);
+        assert_eq!(of(&v, "version_codename"), ["/etc/os-release"]);
+        // An empty one is none.
+        here(&mut f.os_release).insert("VERSION_CODENAME".into(), String::new());
+        let v = made(&f, &["os=debian:12"]);
+        assert!(at(&v, "/os/version_codename").is_null());
+        assert!(of(&v, "version_codename").is_empty());
+
+        // Its copy is taken, and that is said once more at each value.
+        let mut f = deb();
+        f.os_copy = Some("set 2 is damaged".into());
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["ext_features", "os_release_copy"]);
+        let what = "the system is taken to be debian 12 bookworm";
+        assert_eq!(told(&v, "os_release_copy", "what"), what);
+        let why = "/etc/os-release can't be used (set 2 is damaged)";
+        assert_eq!(told(&v, "os_release_copy", "why"), why);
+        let want = ["/os/id", "/os/version_id", "/os/version_codename"];
+        assert_eq!(paths(&v, "os_release_copy"), want);
+        for key in ["id", "version_id", "version_codename"] {
+            assert_eq!(of(&v, key), ["/usr/lib/os-release"; 2], "{key}");
+        }
     }
 
     /// Another manager's database is a tool's, and no reason to name that one.
     #[test]
     fn whose_packages_goes_by_the_family_and_its_own_database() {
+        // autorewritten
         let db = |f: &Facts, set: &[&str]| {
             let v = made(f, set);
-            let named = v.arr_at(&["mondo", "values"]).iter();
-            let named = named.filter(|e| e.get_str("path") == Some("/boot/package_db"));
             let db = v.at(&["boot", "package_db"]).map(|d| d.as_str().unwrap());
-            assert_eq!(named.count(), usize::from(db.is_some()));
+            let named = sources(&v).into_iter();
+            let named = named.filter(|s| s[0] == "/boot/package_db").count();
+            assert_eq!(named, usize::from(db.is_some()));
             db.map(str::to_string)
         };
-        for (f, own, name, other) in [
-            (deb(), &[DPKG_DB][..], "dpkg", &RPM_DB[..]),
-            (rlvm(), &RPM_DB[..], "rpm", &[DPKG_DB][..]),
+        for (f, own, name, other, id) in [
+            (deb(), &[DPKG_DB][..], "dpkg", &RPM_DB[..], "os=debian:12"),
+            (rlvm(), &RPM_DB[..], "rpm", &[DPKG_DB][..], "os=rocky:10"),
         ] {
             let mut none = f.clone();
             for n in own.iter().chain(other) {
@@ -1179,11 +1756,6 @@ mod tests {
                 assert_eq!(db(&f, &[]).as_deref(), Some(name), "{n} and {other:?}");
                 // By the user's word for the system as well.
                 f.os_release = Found::Absent;
-                let id = if name == "dpkg" {
-                    "os=debian:12"
-                } else {
-                    "os=rocky:10"
-                };
                 assert_eq!(db(&f, &[id]).as_deref(), Some(name), "{id}");
             }
             keep(&mut none, &other.join(" "));
@@ -1206,109 +1778,176 @@ mod tests {
         }
     }
 
+    // GRUB, and what makes the initramfs.
+
     #[test]
-    fn a_label_that_cannot_be_used_gives_way_to_the_directory() {
-        let long = "x".repeat(65);
-        for label in ["", " ", "a\nb", &long] {
-            let mut f = ubuefi();
-            f.esps[0].csv = [(
-                "ubuntu".to_string(),
-                Found::Here(vec![("SHIMX64.EFI".into(), label.into())]),
-            )]
-            .into();
-            let v = made(&f, &[]);
-            let e = at(&v, "/boot/efi/entries/0/description");
-            assert_eq!(e.as_str(), Some("ubuntu"));
+    fn only_grub_2_is_a_loader() {
+        // autorewritten
+        let named = |mut f: Facts, name: Option<&str>| {
+            here(&mut f.config).loader_name = name.map(Into::into);
+            f
+        };
+        refused(&named(deb(), Some("LILO")), &[], "loader", "is LILO");
+        for none in [None, Some("")] {
+            refused(&named(deb(), none), &[], "loader", "names none");
         }
-        // Without shim it is GRUB itself.
-        let mut f = ubuefi();
-        f.esps[0].files.pop();
-        let v = made(&f, &[]);
-        let e = at(&v, "/boot/efi/entries/0/file");
-        assert_eq!(e.as_str(), Some("\\EFI\\ubuntu\\grubx64.efi"));
-        assert_eq!(v.bool_at(&["boot", "loader", "via_shim"]), Some(false));
-    }
-
-    /// With another system's shim in `EFI/debian`.
-    fn two_loaders(fallback: &str) -> Facts {
-        let mut f = ubuefi();
-        let files = &mut f.esps[0].files;
-        files.push(loader("EFI/debian/shimx64.efi", 5, &"d".repeat(64)));
-        files[0] = loader("EFI/BOOT/BOOTX64.EFI", 5, fallback);
-        f
+        made(&named(deb(), Some("grub")), &[]);
+        // GRUB 1 has a menu.lst.
+        let mut f = deb();
+        f.names.kept.remove("boot/grub/grub.cfg");
+        keep(&mut f, "boot/grub/menu.lst");
+        refused(&f, &[], "loader", "no /boot/grub/grub.cfg");
+        // UEFI goes by the files: Mondo writes GRUB whatever it is.
+        let v = made(&named(ubuefi(), Some("ELILO")), &[]);
+        assert_eq!(open(&v), ["efi_entry", "ext_features"]);
     }
 
     #[test]
-    fn two_loaders_need_an_answer() {
-        let f = two_loaders(&"d".repeat(64));
+    fn grubs_settings_are_passed_on() {
+        // autorewritten
+        let distributor = |f: &Facts| {
+            let v = made(f, &[]);
+            let v = at(&v, "/boot/grub/default_grub/GRUB_DISTRIBUTOR");
+            v.as_str().unwrap().to_string()
+        };
+        let mut f = deb();
+        let set = |value| shell(&[("GRUB_DISTRIBUTOR", value)]);
+        f.default_grub = set("a\tb");
+        assert_eq!(distributor(&f), "a b");
+        f.grub_drop_ins.insert("a.cfg".into(), set("c"));
+        assert_eq!(distributor(&f), "c");
+        // One that can't be read may have another.
+        f.grub_drop_ins
+            .insert("b.cfg".into(), bad("set 3 is damaged"));
+        let v = made(&f, &[]);
+        let all = at(&v, "/boot/grub/default_grub");
+        assert!(all.get("GRUB_DISTRIBUTOR").is_none());
+        assert_eq!(v.str_at(&["boot", "grub", "dir"]), Some("/boot/grub"));
+        let v = made(&rlvm(), &[]);
+        assert_eq!(v.str_at(&["boot", "grub", "dir"]), Some("/boot/grub2"));
+    }
+
+    #[test]
+    fn what_makes_the_initramfs() {
+        // autorewritten
+        const DRACUT: &str = "boot.generator=dracut";
+        const TOOLS: &str = "boot.generator=initramfs-tools";
+        let sure = |f: &Facts, set: &[&str], want: &str| {
+            let v = made(f, set);
+            assert_eq!(made_with(&v), want);
+            assert_eq!(open(&v), ["ext_features"]);
+        };
+        let guessed = |f: &Facts, want: &str, why: &str, other: &[&str]| {
+            let v = made(f, &[]);
+            assert_eq!(made_with(&v), want);
+            assert_eq!(open(&v), ["ext_features", "generator"]);
+            assert_eq!(told(&v, "generator", "why"), why);
+            assert_eq!(change(&v, "generator"), other);
+        };
+        let both = "dracut and initramfs-tools are both installed";
+        let mut f = deb();
+        f.names.kept.remove(DPKG[1]);
+        keep(&mut f, "usr/bin/dracut");
+        guessed(&f, "dracut", both, &[TOOLS]);
+        sure(&f, &[TOOLS], "initramfs-tools");
+        sure(&f, &[DRACUT], "dracut");
+        // Against what alone is there: `load` would find nothing to run.
+        refused(&deb(), &[DRACUT], "usage", "isn't installed");
+
+        // Neither is there.
+        let mut f = deb();
+        f.names
+            .kept
+            .retain(|n, _| !n.contains("mkinitramfs") && !n.contains("initramfs-tools"));
         let s = stopped(&f, &[]);
         assert_eq!(s.why.code, "needs_answer");
-        assert_eq!(s.needs[0].name, "boot.entry");
-        assert_eq!(s.needs[0].offer.as_deref(), Some("ubuntu"));
-        let v = made(&f, &["boot.entry=ubuntu"]);
-        assert_eq!(open(&v), ["efi_entry", "ext_features"]);
-        // The fallback is the other system's: `load` sees that by this.
-        let first = at(&v, "/boot/esps/0/contents/files/0/same_as");
-        assert_eq!(first.as_str(), Some("EFI/debian/shimx64.efi"));
-        let v = made(&f, &["boot.entry=debian"]);
-        let e = at(&v, "/boot/efi/entries/0/file");
-        assert_eq!(e.as_str(), Some("\\EFI\\debian\\shimx64.efi"));
-        refused(&f, &["boot.entry=fedora"], "usage", "no such directory");
+        assert_eq!(s.needs[0].name, "boot.generator");
+        assert_eq!(s.needs[0].offer.as_deref(), Some("initramfs-tools"));
+        sure(&f, &[DRACUT], "dracut");
+        keep(&mut f, "usr/bin/dracut");
+        let why = "initramfs-tools is usual on this system, but isn't installed";
+        guessed(&f, "dracut", why, &[]);
 
-        // A fallback that is a copy of neither.
-        let v = made(&two_loaders(&"e".repeat(64)), &["boot.entry=ubuntu"]);
-        assert_eq!(
-            open(&v),
-            ["efi_entry", "efi_fallback_owner", "ext_features"]
-        );
-        // One that couldn't be read is no better, with Windows beside it.
-        let mut f = ubuefi();
-        f.esps[0].files[0] = plain("EFI/BOOT/BOOTX64.EFI");
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["efi_entry", "ext_features", "not_known"]);
-        f.esps[0]
-            .files
-            .push(plain("EFI/Microsoft/Boot/bootmgfw.efi"));
-        assert_eq!(
-            open(&made(&f, &[])),
-            [
-                "efi_entry",
-                "efi_fallback_owner",
-                "ext_features",
-                "not_known"
-            ]
-        );
+        // Ubuntu 26.04 has initramfs-tools-core beside dracut, and any system can
+        // have dracut-core: the package that uses it decides.
+        let mut f = deb();
+        f.names.kept.remove(DPKG[1]);
+        keep(&mut f, &format!("usr/bin/dracut {}", DPKG[0]));
+        sure(&f, &[], "dracut");
+        let source = "the names in /usr and /var/lib/dpkg";
+        let want = ["/boot/initramfs/generator", "file", source];
+        assert!(sources(&made(&f, &[])).contains(&want));
+        // Against dpkg's word.
+        let v = made(&f, &[TOOLS]);
+        assert_eq!(made_with(&v), "initramfs-tools");
+        assert_eq!(open(&v), ["ext_features", "overruled"]);
+        // Its tool is lost.
+        f.names.kept.remove("usr/bin/dracut");
+        guessed(&f, "dracut", both, &[TOOLS]);
+        let mut f = deb();
+        keep(&mut f, &format!("usr/bin/dracut {}", DPKG[1]));
+        sure(&f, &[], "initramfs-tools");
+        keep(&mut f, DPKG[0]);
+        guessed(&f, "dracut", both, &[TOOLS]);
+        // All of dracut is lost: the core of initramfs-tools proves nothing.
+        let mut f = deb();
+        f.names.kept.remove(DPKG[1]);
+        let why = "of initramfs-tools the backup has only the program, and not dpkg's list";
+        guessed(&f, "initramfs-tools", why, &[]);
+        let mut f = deb();
+        f.names.kept.remove("usr/sbin/mkinitramfs");
+        f.names.kept.remove("usr/share/initramfs-tools/hooks");
+        let why = "of initramfs-tools the backup has only dpkg's list, and not its program";
+        guessed(&f, "initramfs-tools", why, &[]);
     }
 
+    /// Its `load` runs dracut alone, whatever else is there.
     #[test]
-    fn a_fallback_alone_gets_no_entry() {
-        let mut f = ubuefi();
-        f.esps[0].files.retain(|f| f.path.starts_with("EFI/BOOT/"));
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["efi_fallback", "ext_features"]);
-        assert!(at(&v, "/boot/efi").is_null());
-        // systemd-boot, and none at all.
-        f.esps[0].files = vec![plain("EFI/systemd/systemd-bootx64.efi")];
-        refused(&f, &[], "loader", "systemd-boot");
-        f.esps[0].files = vec![plain("EFI/x/y.efi")];
-        refused(&f, &[], "loader", "no loader was found");
+    fn red_hats_initramfs_is_dracuts() {
+        // autorewritten
+        let tools = &["boot.generator=initramfs-tools"];
+        refused(&rlvm(), tools, "usage", "isn't installed");
+        let mut f = rlvm();
+        keep(&mut f, "usr/sbin/mkinitramfs");
+        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+        f.names.kept.retain(|n, _| !n.contains("dracut"));
+        let s = stopped(&f, &[]);
+        assert_eq!(s.needs[0].name, "boot.generator");
+        assert_eq!(s.needs[0].offer.as_deref(), Some("dracut"));
+        refused(&f, tools, "usage", "isn't installed");
+        assert_eq!(made_with(&made(&f, &["boot.generator=dracut"])), "dracut");
     }
 
+    // The EFI system partition.
+
     #[test]
-    fn a_directory_that_could_not_go_into_an_entry() {
-        let mut f = ubuefi();
-        let files = &mut f.esps[0].files;
-        files.retain(|f| !f.path.contains("ubuntu"));
-        files.push(EspFile {
-            path: "EFI/a\"b/shimx64.efi".into(),
-            size: None,
-            sha256: None,
-        });
-        refused(&f, &[], "not_understood", "a directory in EFI/");
+    fn the_real_esp_and_its_entry() {
+        // autorewritten
+        let v = made(&ubuefi(), &[]);
+        let files = v.arr_at(&["boot", "esps", "0", "contents", "files"]);
+        assert_eq!(files[0].get_str("same_as"), Some("EFI/ubuntu/shimx64.efi"));
+        assert_eq!(files[7].get_str("same_as"), Some("EFI/BOOT/BOOTX64.EFI"));
+        assert_eq!(files[5].get_u64("size"), Some(2_660_232));
+        // A copy of nothing, and one that wasn't read.
+        assert!(files[5].get("same_as").is_none());
+        assert!(files[1].get("same_as").is_none());
+        let e = at(&v, "/boot/efi/entries/0");
+        assert_eq!(e.get_str("description"), Some("Ubuntu"));
+        assert_eq!(e.get_str("file"), Some("\\EFI\\ubuntu\\shimx64.efi"));
+        let part = at(e, "/partition");
+        assert_eq!(part.get_u64("number"), Some(1));
+        assert_eq!(part.get_str("table"), Some("gpt"));
+        assert_eq!(part.get_str("device"), Some("vda1"));
+        assert_eq!(part.get_u64("start_lba"), Some(2048));
+        assert_eq!(part.get_u64("sectors"), Some(1_562_624));
+        assert_eq!(v.bool_at(&["boot", "loader", "via_shim"]), Some(true));
+        let lang = at(&v, "/boot/grub/grub_cfg/lang");
+        assert_eq!(lang.as_str(), Some("en_US"));
     }
 
     #[test]
     fn the_esp_is_fat_on_a_partition_of_its_type() {
+        // autorewritten
         let mut f = ubuefi();
         vda(&mut f).parts[0].kind = PartKind::Gpt("Linux filesystem".into());
         refused(&f, &[], "esp", "--set vda1.type=c12a7328");
@@ -1325,6 +1964,7 @@ mod tests {
 
     #[test]
     fn uefi_from_an_mbr() {
+        // autorewritten
         let mut f = ubuefi();
         *vda(&mut f) = disk(
             "/dev/vda",
@@ -1333,204 +1973,282 @@ mod tests {
             "11223344",
             &["1 2048 1562624 ef", "2 1564672 31987712 83"],
         );
+        // It names the module of the other table.
         for g in f.grub_cfg.values_mut() {
-            if let Found::Here(g) = g {
-                g.modules.clear();
-            }
+            here(g).modules.clear();
         }
         let v = made(&f, &[]);
         let table = at(&v, "/boot/efi/entries/0/partition/table");
         assert_eq!(table.as_str(), Some("dos"));
         assert_eq!(open(&v), ["efi_entry", "ext_features"]);
+        vda(&mut f).parts[0].kind = PartKind::Mbr(0x0c);
+        refused(&f, &[], "esp", "--set vda1.type=0xef");
     }
 
-    #[test]
-    fn only_grub_2_is_a_loader() {
-        let name = |f: &mut Facts, n: Option<&str>| {
-            if let Found::Here(c) = &mut f.config {
-                c.loader_name = n.map(Into::into);
-            }
-        };
-        let mut f = deb();
-        name(&mut f, Some("LILO"));
-        refused(&f, &[], "loader", "the loader is LILO");
-        name(&mut f, None);
-        refused(&f, &[], "loader", "names none");
-        // GRUB 1 has a menu.lst.
-        let mut f = deb();
-        f.names.kept.remove("boot/grub/grub.cfg");
-        keep(&mut f, "boot/grub/menu.lst");
-        refused(&f, &[], "loader", "no /boot/grub/grub.cfg");
-        // UEFI goes by the files: Mondo writes GRUB whatever it is.
+    /// A `ubuefi` with a second ESP at MOUNT, on a disk of its own, listed first.
+    fn two_esps(mount_at: &str, files: Vec<EspFile>) -> Facts {
+        // autorewritten
         let mut f = ubuefi();
-        name(&mut f, Some("ELILO"));
-        assert_eq!(open(&made(&f, &[])), ["efi_entry", "ext_features"]);
-    }
-
-    #[test]
-    fn what_makes_the_initramfs() {
-        let mut f = deb();
-        f.names.kept.remove(DPKG[1]);
-        keep(&mut f, "usr/bin/dracut");
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features", "generator"]);
-        let got = |v: &Value| {
-            v.str_at(&["boot", "initramfs", "generator"])
-                .unwrap()
-                .to_string()
-        };
-        assert_eq!(got(&v), "dracut");
-        let v = made(&f, &["boot.generator=initramfs-tools"]);
-        assert_eq!(
-            (got(&v).as_str(), open(&v)),
-            ("initramfs-tools", vec!["ext_features"])
+        here(&mut f.fdisk)[1] = disk(
+            "/dev/vdb",
+            10_737_418_240,
+            TableKind::Gpt,
+            "aaaaaaaa-1ce1-4f69-b7fd-dc78158014ff",
+            &["1 2048 1562624 EFI System"],
         );
-        // Against what alone is there: `load` would find nothing to run.
-        refused(
-            &deb(),
-            &["boot.generator=dracut"],
-            "usage",
-            "isn't installed",
-        );
-
-        let mut f = deb();
-        f.names
-            .kept
-            .retain(|n, _| !n.contains("mkinitramfs") && !n.contains("initramfs-tools"));
-        let s = stopped(&f, &[]);
-        assert_eq!(
-            (s.why.code, s.needs[0].name.as_str()),
-            ("needs_answer", "boot.generator")
-        );
-        assert_eq!(
-            open(&made(&f, &["boot.generator=dracut"])),
-            ["ext_features"]
-        );
-        keep(&mut f, "usr/bin/dracut");
-        assert_eq!(open(&made(&f, &[])), ["ext_features", "generator"]);
-
-        // Ubuntu 26.04 has initramfs-tools-core beside dracut, and any system can
-        // have dracut-core: the package that uses it decides.
-        let mut f = deb();
-        f.names.kept.remove(DPKG[1]);
-        keep(&mut f, &format!("usr/bin/dracut {}", DPKG[0]));
-        let v = made(&f, &[]);
-        assert_eq!(
-            (got(&v).as_str(), open(&v)),
-            ("dracut", vec!["ext_features"])
-        );
-        // Its tool is lost.
-        f.names.kept.remove("usr/bin/dracut");
-        let v = made(&f, &[]);
-        assert_eq!(got(&v), "dracut");
-        assert_eq!(open(&v), ["ext_features", "generator"]);
-        let mut f = deb();
-        keep(&mut f, &format!("usr/bin/dracut {}", DPKG[1]));
-        let v = made(&f, &[]);
-        let want = ("initramfs-tools", vec!["ext_features"]);
-        assert_eq!((got(&v).as_str(), open(&v)), want);
-        keep(&mut f, DPKG[0]);
-        assert_eq!(open(&made(&f, &[])), ["ext_features", "generator"]);
-        // All of dracut is lost: the core of initramfs-tools proves nothing.
-        let mut f = deb();
-        f.names.kept.remove(DPKG[1]);
-        let v = made(&f, &[]);
-        assert_eq!(got(&v), "initramfs-tools");
-        assert_eq!(open(&v), ["ext_features", "generator"]);
-
-        // Red Hat's `load` runs dracut alone, whatever else is there.
-        let tools = &["boot.generator=initramfs-tools"];
-        refused(&rlvm(), tools, "usage", "isn't installed");
-        let mut f = rlvm();
-        keep(&mut f, "usr/sbin/mkinitramfs");
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
-        f.names.kept.retain(|n, _| !n.contains("dracut"));
-        let s = stopped(&f, &[]);
-        let needs = (s.needs[0].name.as_str(), s.needs[0].offer.as_deref());
-        assert_eq!(needs, ("boot.generator", Some("dracut")));
-        refused(&f, tools, "usage", "isn't installed");
-        made(&f, &["boot.generator=dracut"]);
-    }
-
-    /// WHAT of the open point CODE, and its paths.
-    fn said(v: &Value, code: &str) -> (String, Vec<String>) {
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let o = all.find(|o| o.get_str("code") == Some(code)).unwrap();
-        let paths = o.arr_at(&["paths"]).iter().filter_map(Value::as_str);
-        (
-            o.get_str("what").unwrap().into(),
-            paths.map(Into::into).collect(),
-        )
-    }
-
-    #[test]
-    fn a_kernel_that_is_not_whole_is_told() {
-        // The one that was running, which the log names.
-        let mut f = deb();
-        f.names.kept.remove("boot/vmlinuz-6.1.0-58-amd64");
-        let v = made(&f, &[]);
-        let (what, paths) = said(&v, "kernel_missing");
-        assert_eq!(
-            what,
-            "kernels that aren't whole in the backup: 6.1.0-58-amd64, which was running, has no \
-             /boot/vmlinuz-6.1.0-58-amd64.  The layout goes by 6.1.0-57-amd64"
-        );
-        assert_eq!(paths, ["/boot/kernels/installed", "/os/kernel_release"]);
-        // One that only GRUB's menu still has.
-        let mut f = ubuefi();
-        let menu = here(f.grub_cfg.get_mut("/boot/grub/grub.cfg").unwrap());
-        menu.kernels.insert("6.8.0-1-generic".into());
-        let (what, paths) = said(&made(&f, &[]), "kernel_missing");
-        assert_eq!(
-            what,
-            "kernels that aren't whole in the backup: 6.8.0-1-generic has no \
-             /boot/vmlinuz-6.8.0-1-generic and no /usr/lib/modules/6.8.0-1-generic"
-        );
-        assert_eq!(paths, ["/boot/kernels/installed"]);
-        // Modules that a removed one left behind, and a copy of one, are none.
-        let mut f = deb();
-        keep(
+        here(&mut f.partitions).push(("vdb1".into(), 781_312));
+        row(
             &mut f,
-            "usr/lib/modules/6.1.0-9-amd64 boot/vmlinuz-6.1.0-58-amd64.old",
+            &format!("/dev/vdb1 {mount_at} vfat 781312 AA75-11F7"),
         );
-        assert_eq!(open(&made(&f, &[])), ["ext_features"]);
+        line(&mut f, &format!("UUID=AA75-11F7 {mount_at} vfat defaults"));
+        mount(&mut f, &format!("/dev/vdb1 {mount_at} vfat rw"));
+        free(&mut f, "/dev/vdb1", mount_at, 779_748, 6288, 773_460);
+        let second = Esp {
+            mount: mount_at.into(),
+            files,
+            ..Esp::default()
+        };
+        f.esps.insert(0, second);
+        f
     }
 
-    /// On Ubuntu `config-` and `System.map-` stay behind with a removed
-    /// kernel: they are of another package than the image.
     #[test]
-    fn what_a_removed_kernel_leaves_is_no_kernel() {
-        let left = "boot/config-6.8.0-1-generic boot/System.map-6.8.0-1-generic";
-        let cfg = "/boot/grub/grub.cfg";
-        let of = |f: &Facts| open(&made(f, &[])).contains(&"kernel_missing");
+    fn of_two_esps_the_one_with_the_systems_own_loader_counts() {
+        // autorewritten
+        let entry_on = |v: &Value| {
+            let device = at(v, "/boot/efi/entries/0/partition/device");
+            device.as_str().unwrap().to_string()
+        };
+        let mounts = |v: &Value| {
+            let all = v.arr_at(&["boot", "esps"]).iter();
+            let all = all.map(|e| ["mounted_at", "device"].map(|k| e.get_str(k).unwrap().into()));
+            all.collect::<Vec<[String; 2]>>()
+        };
+        let own = || vec![plain("EFI/other/grubx64.efi")];
+        // Both have one: the usual places have their order.
+        let f = two_esps("/efi", own());
+        let v = made(&f, &[]);
+        let want = [["/boot/efi", "vda1"], ["/efi", "vdb1"]];
+        assert_eq!(mounts(&v), want);
+        assert_eq!(entry_on(&v), "vda1");
+        let path = "/boot/esps/1/contents/files";
+        assert_eq!(from(&v, path), "file");
+        // A fallback alone is no loader of the system's own.
+        let mut f = two_esps("/efi", own());
+        f.esps[1].files.retain(|f| f.path.starts_with("EFI/BOOT/"));
+        let v = made(&f, &[]);
+        assert_eq!(mounts(&v), want);
+        assert_eq!(entry_on(&v), "vdb1");
+        // Both must be right, and the first is told of.
+        let wrong = || PartKind::Gpt("Linux filesystem".into());
+        here(&mut f.fdisk)[1].parts[0].kind = wrong();
+        refused(&f, &[], "esp", "/efi has a partition of another type");
+        vda(&mut f).parts[0].kind = wrong();
+        refused(&f, &[], "esp", "/boot/efi has a partition of another type");
+    }
+
+    // The entry for the firmware.
+
+    fn labelled(dir: &str, file: &str, label: &str) -> Facts {
         let mut f = ubuefi();
-        keep(&mut f, left);
-        here(f.grub_cfg.get_mut(cfg).unwrap()).kernels = ["6.8.0-139-generic", "6.8.0-149-generic"]
-            .map(Into::into)
-            .into();
-        assert!(!of(&f));
-        // An image without its modules is one that the new menu will have.
-        let mut one = f.clone();
-        keep(&mut one, "boot/vmlinuz-6.8.0-1-generic");
-        assert!(of(&one));
-        // Without the menu nobody can say.
-        let mut one = f.clone();
-        one.grub_cfg.insert(cfg.into(), bad("set 3 is damaged"));
-        assert!(of(&one));
-        here(f.grub_cfg.get_mut(cfg).unwrap()).kernels.clear();
-        assert!(of(&f));
+        let rows = vec![
+            ("other.efi".into(), "Other".into()),
+            (file.into(), label.into()),
+        ];
+        f.esps[0].csv = [(dir.to_string(), Found::Here(rows))].into();
+        f
+    }
+
+    #[test]
+    fn a_label_that_cannot_be_used_gives_way_to_the_directory() {
+        // autorewritten
+        let long = "x".repeat(65);
+        for label in ["", " ", "a\nb", &long] {
+            let v = made(&labelled("ubuntu", "SHIMX64.EFI", label), &[]);
+            assert_eq!(at(&v, LABEL).as_str(), Some("ubuntu"));
+            let source = "the files of the EFI system partition";
+            let want = ["/boot/efi/entries/0", "derived", source];
+            assert!(sources(&v).contains(&want));
+        }
+        // 64 letters, of two bytes each.
+        let long = "\u{e9}".repeat(64);
+        for (label, want) in [(" My Linux ", "My Linux"), (&long, &long)] {
+            let v = made(&labelled("UBUNTU", "SHIMX64.EFI", label), &[]);
+            assert_eq!(at(&v, LABEL).as_str(), Some(want));
+        }
+    }
+
+    #[test]
+    fn without_shim_the_entry_is_for_grub() {
+        let mut f = labelled("ubuntu", "grubx64.efi", "GRUB's");
+        f.esps[0].files.pop();
+        let v = made(&f, &[]);
+        assert_eq!(at(&v, FILE).as_str(), Some("\\EFI\\ubuntu\\grubx64.efi"));
+        assert_eq!(at(&v, LABEL).as_str(), Some("GRUB's"));
+        assert_eq!(v.bool_at(&["boot", "loader", "via_shim"]), Some(false));
+    }
+
+    /// With another system's shim in `EFI/debian`.
+    fn two_loaders(fallback: &str) -> Facts {
+        let mut f = ubuefi();
+        let files = &mut f.esps[0].files;
+        files.push(loader("EFI/debian/shimx64.efi", 5, &"d".repeat(64)));
+        files[0] = loader("EFI/BOOT/BOOTX64.EFI", 5, fallback);
+        f
+    }
+
+    #[test]
+    fn two_loaders_need_an_answer() {
+        // autorewritten
+        let mut f = two_loaders(&"d".repeat(64));
+        let s = stopped(&f, &[]);
+        assert_eq!(s.why.code, "needs_answer");
+        assert_eq!(s.needs[0].name, "boot.entry");
+        let why = "which directory in EFI/ is this system's (ubuntu, debian)";
+        assert_eq!(s.needs[0].why, why);
+        assert_eq!(s.needs[0].offer.as_deref(), Some("ubuntu"));
+        let v = made(&f, &["boot.entry=ubuntu"]);
+        assert_eq!(open(&v), ["efi_entry", "ext_features"]);
+        assert_eq!(change(&v, "efi_entry"), ["boot.entry=debian"]);
+        // The fallback is the other system's: `load` sees that by this.
+        let first = at(&v, "/boot/esps/0/contents/files/0/same_as");
+        assert_eq!(first.as_str(), Some("EFI/debian/shimx64.efi"));
+        // One that can't go into an entry is no answer.
+        let mut odd = f.clone();
+        odd.esps[0].files.push(plain("EFI/a\"b/shimx64.efi"));
+        let v = made(&odd, &["boot.entry=ubuntu"]);
+        assert_eq!(change(&v, "efi_entry"), ["boot.entry=debian"]);
+        // The offer is the system's own, wherever it stands.
+        odd.esps[0].files.reverse();
+        let s = stopped(&odd, &[]);
+        assert_eq!(s.needs[0].offer.as_deref(), Some("ubuntu"));
+        // FAT doesn't tell the cases apart; the entry has the ESP's.
+        for given in ["boot.entry=debian", "boot.entry=DEBIAN"] {
+            let v = made(&f, &[given]);
+            assert_eq!(at(&v, FILE).as_str(), Some("\\EFI\\debian\\shimx64.efi"));
+        }
+        refused(&f, &["boot.entry=fedora"], "usage", "no such directory");
+        // Both answers that are missing are asked for at once.
+        f.names.kept.retain(|n, _| !n.contains("initramfs"));
+        let names = stopped(&f, &[]).needs.into_iter().map(|n| n.name);
+        let names: Vec<String> = names.collect();
+        assert_eq!(names, ["boot.generator", "boot.entry"]);
+        // With BIOS there is no entry that it could set.
+        let set = &["boot.entry=debian"];
+        refused(&deb(), set, "usage", "nothing it could set");
+    }
+
+    /// What Windows or the fallback has in its directory is no system's own.
+    #[test]
+    fn the_directories_of_others_are_no_choice() {
+        // autorewritten
+        let mut f = ubuefi();
+        for path in [
+            "EFI/boot/grubx64.efi",
+            "EFI/microsoft/shimx64.efi",
+            "EFI/UBUNTU/GRUBX64.EFI",
+            "EFI/debian/mmx64.efi",
+            "EFI/debian/old/shimx64.efi",
+        ] {
+            f.esps[0].files.push(plain(path));
+        }
+        let v = made(&f, &[]);
+        assert_eq!(at(&v, FILE).as_str(), Some("\\EFI\\ubuntu\\shimx64.efi"));
+        assert!(change(&v, "efi_entry").is_empty());
+    }
+
+    #[test]
+    fn a_fallback_that_could_be_another_systems_is_told() {
+        // autorewritten
+        let owner = "efi_fallback_owner";
+        // A copy of neither.
+        let v = made(&two_loaders(&"e".repeat(64)), &["boot.entry=ubuntu"]);
+        assert_eq!(open(&v), ["efi_entry", owner, "ext_features"]);
+        let what = "EFI/BOOT/BOOTX64.EFI is taken for the one of EFI/ubuntu";
+        assert_eq!(told(&v, owner, "what"), what);
+        assert_eq!(change(&v, owner), ["boot.entry=debian"]);
+        // Another file beside it with the same bytes doesn't say whose it is.
+        let mut f = two_loaders(&"e".repeat(64));
+        let twin = loader("EFI/Boot/fbx64.efi", 5, &"e".repeat(64));
+        f.esps[0].files[1] = twin;
+        assert!(open(&made(&f, &["boot.entry=ubuntu"])).contains(&owner));
+        // One that couldn't be read is no better, with Windows beside it.
+        let mut f = ubuefi();
+        f.esps[0].files[0] = plain("EFI/BOOT/BOOTX64.EFI");
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["efi_entry", "ext_features", "not_known"]);
+        let windows = plain("EFI/Microsoft/Boot/bootmgfw.efi");
+        f.esps[0].files.push(windows);
+        let want = ["efi_entry", owner, "ext_features", "not_known"];
+        assert_eq!(open(&made(&f, &[])), want);
+    }
+
+    #[test]
+    fn a_fallback_alone_gets_no_entry() {
+        // autorewritten
+        let mut f = ubuefi();
+        f.esps[0].files.retain(|f| f.path.starts_with("EFI/BOOT/"));
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["efi_fallback", "ext_features"]);
+        let want = ["/boot/efi", "/boot/loader/via_shim"];
+        assert_eq!(paths(&v, "efi_fallback"), want);
+        assert!(at(&v, "/boot/efi").is_null());
+        assert_eq!(v.bool_at(&["boot", "loader", "via_shim"]), Some(false));
+        // systemd-boot, and none at all.
+        f.esps[0].files = vec![plain("EFI/systemd/systemd-bootx64.efi")];
+        refused(&f, &[], "loader", "systemd-boot");
+        f.esps[0].files = vec![plain("EFI/x/y.efi")];
+        refused(&f, &[], "loader", "no loader was found");
+    }
+
+    #[test]
+    fn a_directory_that_could_not_go_into_an_entry() {
+        let mut f = ubuefi();
+        let files = &mut f.esps[0].files;
+        files.retain(|f| !f.path.contains("ubuntu"));
+        files.push(plain("EFI/a\"b/shimx64.efi"));
+        refused(&f, &[], "not_understood", "a directory in EFI/");
+    }
+
+    #[test]
+    fn shim_that_is_missing_is_told() {
+        // autorewritten
+        let lost = |f: &Facts| all_open(&made(f, &[])).contains(&"efi_shim");
+        let mut f = ubuefi();
+        f.esps[0].files.retain(|f| !f.path.ends_with("shimx64.efi"));
+        let v = made(&f, &[]);
+        let what = told(&v, "efi_shim", "what");
+        assert!(what.starts_with("EFI/ubuntu/shimx64.efi isn't in the backup"));
+        assert_eq!(paths(&v, "efi_shim"), ["/boot/loader/via_shim", FILE]);
+        // Either of the two alone tells of it.
+        let mut csv = labelled("UBUNTU", "SHIMX64.EFI", "Ubuntu");
+        csv.esps[0].files = f.esps[0].files.clone();
+        csv.esps[0].files.retain(|f| !f.path.ends_with("mmx64.efi"));
+        assert!(lost(&csv));
+        f.esps[0].csv.clear();
+        assert!(lost(&f));
+        // Nothing says that it ever was there.
+        f.esps[0].files.retain(|f| !f.path.ends_with("mmx64.efi"));
+        assert!(!lost(&f));
+    }
+
+    /// A `ubuefi` whose `EFI/ubuntu` lacks the files NAMES.
+    fn lacking(names: &[&str]) -> Facts {
+        let mut f = ubuefi();
+        let gone: Vec<String> = names.iter().map(|n| format!("EFI/ubuntu/{n}")).collect();
+        f.esps[0].files.retain(|f| !gone.contains(&f.path));
+        f
+    }
+
+    fn lacks_grub(f: &Facts, set: &[&str]) -> bool {
+        all_open(&made(f, set)).contains(&"efi_grub")
     }
 
     /// shim starts the GRUB beside it, and nothing else does.
     #[test]
     fn grub_that_is_missing_beside_shim_is_told() {
-        let without = |names: &[&str]| {
-            let mut f = ubuefi();
-            f.esps[0]
-                .files
-                .retain(|f| !names.iter().any(|n| f.path == format!("EFI/ubuntu/{n}")));
-            f
-        };
+        // autorewritten
         let both = ["grubx64.efi", "grub.cfg"];
         for (names, what) in [
             (&both[..1], "EFI/ubuntu/grubx64.efi isn't in the backup"),
@@ -1540,265 +2258,104 @@ mod tests {
                 "EFI/ubuntu/grubx64.efi and EFI/ubuntu/grub.cfg aren't in the backup",
             ),
         ] {
-            let mut f = without(names);
+            let mut f = lacking(names);
+            // Its own directory is no second one.
+            keep(&mut f, "boot/efi/EFI/ubuntu");
             let v = made(&f, &[]);
-            assert_eq!(said(&v, "efi_grub").0, what);
-            assert!(risk(&v, "efi_grub").contains("install GRUB again"));
+            assert_eq!(told(&v, "efi_grub", "what"), what);
+            let risk = told(&v, "efi_grub", "risk");
+            assert!(risk.contains("install GRUB again"), "{risk}");
+            assert!(risk.ends_with("before the first start"), "{risk}");
             // grub2-install isn't run there with UEFI.
             red_hat(&mut f);
-            let risk = risk(&made(&f, &[]), "efi_grub");
+            let v = made(&f, &[]);
+            let risk = told(&v, "efi_grub", "risk");
             assert!(risk.contains("the restore doesn't put"), "{risk}");
         }
         // What only some firmware or a menu of its own wants.
         for name in ["mmx64.efi", "BOOTX64.CSV"] {
-            assert!(!open(&made(&without(&[name]), &[])).contains(&"efi_grub"));
+            assert!(!lacks_grub(&lacking(&[name]), &[]), "{name}");
         }
-        // KDE neon has its own directory, and Ubuntu's for its GRUB.
+        // GRUB alone has all in itself.
+        let mut f = lacking(&["shimx64.efi", "grub.cfg", "mmx64.efi"]);
+        f.esps[0].csv.clear();
+        assert!(!lacks_grub(&f, &[]));
+    }
+
+    /// KDE neon has its own directory, and Ubuntu's for its GRUB.
+    #[test]
+    fn ubuntus_grub_cfg_is_missed_where_ubuntus_grub_reads_it() {
+        // autorewritten
+        let copy = "EFI/ubuntu/grub.cfg";
+        let what = "EFI/ubuntu/grub.cfg isn't in the backup";
+        let is = |f: &mut Facts, key: &str, value: &str| {
+            here(&mut f.os_release).insert(key.into(), value.into());
+        };
         let mut f = ubuefi();
         for file in &mut f.esps[0].files {
             file.path = file.path.replace("EFI/ubuntu", "EFI/neon");
         }
         f.esps[0].csv = [("neon".into(), f.esps[0].csv["ubuntu"].clone())].into();
-        assert!(!open(&made(&f, &[])).contains(&"efi_grub"));
-        let what = "EFI/ubuntu/grub.cfg isn't in the backup";
+        assert!(!lacks_grub(&f, &[]));
         let mut neon = f.clone();
-        here(&mut neon.os_release).insert("ID".into(), "neon".into());
+        is(&mut neon, "ID", "neon");
         let v = made(&neon, &[]);
-        assert_eq!(said(&v, "efi_grub").0, what);
+        assert_eq!(told(&v, "efi_grub", "what"), what);
         let end = "If EFI/ubuntu/grub.cfg isn't there then, copy EFI/neon/grub.cfg to it";
-        assert!(risk(&v, "efi_grub").ends_with(end));
+        assert!(told(&v, "efi_grub", "risk").ends_with(end));
         // Of another one by the directory that is left.
-        f.names.kept.insert("boot/efi/EFI/ubuntu".into(), Some(1));
-        assert_eq!(said(&made(&f, &[]), "efi_grub").0, what);
+        keep(&mut f, "boot/efi/EFI/ubuntu");
+        assert_eq!(told(&made(&f, &[]), "efi_grub", "what"), what);
+        // Where only GRUB is gone, nothing is to be copied.
+        let mut there = f.clone();
+        there.esps[0].files.push(plain(copy));
+        assert!(!lacks_grub(&there, &[]));
+        there.esps[0]
+            .files
+            .retain(|f| f.path != "EFI/neon/grubx64.efi");
+        let v = made(&there, &[]);
+        assert!(told(&v, "efi_grub", "risk").ends_with("before the first start"));
+
         // Debian's GRUB doesn't look there: another system left it.
         let mut debian = f.clone();
-        let os = here(&mut debian.os_release);
-        os.remove("ID_LIKE");
-        os.remove("UBUNTU_CODENAME");
-        os.insert("ID".into(), "debian".into());
-        os.insert("VERSION_ID".into(), "13".into());
-        assert!(!all_open(&made(&debian, &[])).contains(&"efi_grub"));
-        for (key, value) in [("ID_LIKE", "debian ubuntu"), ("UBUNTU_CODENAME", "noble")] {
+        here(&mut debian.os_release).remove("UBUNTU_CODENAME");
+        is(&mut debian, "ID", "debian");
+        is(&mut debian, "VERSION_ID", "13");
+        for (key, value, made_from_it) in [
+            ("ID_LIKE", "debian", false),
+            ("ID_LIKE", "xubuntu", false),
+            ("ID_LIKE", "debian ubuntu", true),
+            ("UBUNTU_CODENAME", "noble", true),
+            ("UBUNTU_CODENAME", "", true),
+        ] {
             let mut of_it = debian.clone();
-            here(&mut of_it.os_release).insert(key.into(), value.into());
-            assert_eq!(said(&made(&of_it, &[]), "efi_grub").0, what, "{key}");
+            is(&mut of_it, key, value);
+            assert_eq!(lacks_grub(&of_it, &[]), made_from_it, "{key}={value}");
         }
         // One that only the user has named is made from Ubuntu all the same.
-        let mut nameless = f.clone();
-        nameless.os_release = Found::Absent;
-        for (set, there) in [("os=zorin:18", true), ("os=debian:13", false)] {
-            let v = made(&nameless, &[set]);
-            assert_eq!(all_open(&v).contains(&"efi_grub"), there, "{set}");
-        }
-        f.esps[0].files.push(EspFile {
-            path: "EFI/ubuntu/grub.cfg".into(),
-            size: None,
-            sha256: None,
-        });
-        assert!(!open(&made(&f, &[])).contains(&"efi_grub"));
-        // GRUB alone has all in itself.
-        let mut f = without(&["shimx64.efi", "grub.cfg", "mmx64.efi"]);
-        f.esps[0].csv.clear();
-        assert!(!open(&made(&f, &[])).contains(&"efi_grub"));
+        f.os_release = Found::Absent;
+        assert!(lacks_grub(&f, &["os=zorin:18"]));
+        assert!(!lacks_grub(&f, &["os=debian:13"]));
     }
 
-    fn risk(v: &Value, code: &str) -> String {
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let o = all.find(|o| o.get_str("code") == Some(code)).unwrap();
-        o.get_str("risk").unwrap().into()
-    }
-
-    /// Rocky's grub.cfg has no kernels: `blscfg` reads them from files.
-    #[test]
-    fn a_menu_without_its_entries_is_told() {
-        let f = rlvm();
-        let v = made(&f, &[]);
-        assert!(!notes(&v).contains(&"no_entry"));
-        let cfg = "/boot/grub2/grub.cfg";
-        let mut none = f.clone();
-        none.loader_entries.clear();
-        let v = made(&none, &[]);
-        assert_eq!(open(&v), ["no_entries", "xfs_features"]);
-        let what = "/boot/loader/entries has no files in the backup";
-        assert_eq!(said(&v, "no_entries").0, what);
-        // By its setting, and where nothing tells.
-        here(none.grub_cfg.get_mut(cfg).unwrap()).bls = false;
-        assert_eq!(open(&made(&none, &[])), ["xfs_features"]);
-        let mut set = none.clone();
-        here(&mut set.default_grub).insert("GRUB_ENABLE_BLSCFG".into(), "true".into());
-        assert_eq!(open(&made(&set, &[])), ["no_entries", "xfs_features"]);
-        none.grub_cfg.insert(cfg.into(), bad("set 3 is damaged"));
-        assert!(open(&made(&none, &[])).contains(&"no_entries"));
-        // One of three.
-        let mut one = f.clone();
-        one.loader_entries
-            .remove("6.12.0-55.12.1.el10_0.x86_64.conf");
-        let v = made(&one, &[]);
-        assert_eq!(open(&v), ["xfs_features"]);
-        let mut all = v.arr_at(&["mondo", "notes"]).iter();
-        let n = all.find(|n| n.get_str("code") == Some("no_entry")).unwrap();
-        let want = "GRUB's menu won't have 6.12.0-55.12.1.el10_0.x86_64: no file in \
-                    /boot/loader/entries is for it";
-        assert_eq!(n.get_str("text"), Some(want));
-        // Debian's menu is made anew from the images.
-        let mut f = deb();
-        f.grub_cfg
-            .insert("/boot/grub/grub.cfg".into(), bad("set 3 is damaged"));
-        assert!(!open(&made(&f, &[])).contains(&"no_entries"));
-    }
-
-    #[test]
-    fn shim_that_is_missing_is_told() {
-        let mut f = ubuefi();
-        f.esps[0].files.retain(|f| !f.path.ends_with("shimx64.efi"));
-        let v = made(&f, &[]);
-        let (what, paths) = said(&v, "efi_shim");
-        assert!(what.starts_with("EFI/ubuntu/shimx64.efi isn't in the backup"));
-        assert_eq!(paths, ["/boot/loader/via_shim", "/boot/efi/entries/0/file"]);
-        // Nothing says that it ever was there.
-        f.esps[0].files.retain(|f| !f.path.ends_with("mmx64.efi"));
-        f.esps[0].csv.clear();
-        assert!(!open(&made(&f, &[])).contains(&"efi_shim"));
-    }
-
-    #[test]
-    fn selinux_without_labels_is_an_open_point() {
-        let mut f = rlvm();
-        here(&mut f.config).xattrs = false;
-        here(&mut f.config).star = false;
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["no_labels", "xfs_features"]);
-        let what = "the files come back without their SELinux labels";
-        assert_eq!(said(&v, "no_labels").0, what);
-        // In the rescue system / is another one.
-        assert!(risk(&v, "no_labels").contains("`touch /mnt/bko-target/.autorelabel`"));
-        f.selinux = shell(&[("SELINUX", "permissive")]);
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
-        // One that can't be used may say so too.
-        f.selinux = bad("set 0 is damaged");
-        assert_eq!(open(&made(&f, &[])), ["no_labels", "xfs_features"]);
-        // Nor does one that is missing, or has another word, say that it is off.
-        f.selinux = shell(&[("SELINUX", "enforcinc")]);
-        assert_eq!(open(&made(&f, &[])), ["no_labels", "xfs_features"]);
-        f.selinux = Found::Absent;
-        assert_eq!(open(&made(&f, &[])), ["no_labels", "xfs_features"]);
-    }
-
-    /// The note of a backup made without `-z`.
-    fn lost(f: &Facts) -> Option<String> {
-        let v = made(f, &[]);
-        let mut all = v.arr_at(&["mondo", "notes"]).iter();
-        let n = all.find(|n| n.get_str("code") == Some("no_attributes"))?;
-        n.get_str("text").map(Into::into)
-    }
-
-    /// Mondo has star keep the attributes in any case, but not those of big
-    /// files.
-    #[test]
-    fn a_star_backup_without_attributes_lacks_those_of_big_files() {
-        let mut f = rlvm();
-        assert_eq!(lost(&f), None);
-        here(&mut f.config).xattrs = false;
-        let labels = |f: &Facts| said(&made(f, &[]), "no_labels").0;
-        let want = "the 4 big files, which Mondo keeps by themselves, come back without their \
-                    SELinux labels";
-        assert_eq!(labels(&f), want);
-        let want = "made without Mondo's `-z`, so not in the backup: file capabilities and other \
-                    extended attributes of the 4 big files, which Mondo keeps by themselves";
-        assert_eq!(lost(&f).as_deref(), Some(want));
-        f.names.bigs = [("srv".into(), 1)].into();
-        let want = "the one big file, which Mondo keeps by itself, comes back without its \
-                    SELinux label";
-        assert_eq!(labels(&f), want);
-        // Without any all is there, but for what star left out.
-        f.names.bigs.clear();
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
-        assert_eq!(lost(&f), None);
-        here(&mut f.config).acls = false;
-        let want = "made without Mondo's `-z`, so not in the backup: some files' ACLs";
-        assert_eq!(lost(&f).as_deref(), Some(want));
-    }
-
-    /// Debian has no labels, but `ping` has a capability.
-    #[test]
-    fn lost_attributes_are_noted() {
-        let mut f = deb();
-        assert_eq!(lost(&f), None);
-        here(&mut f.config).xattrs = false;
-        let want = "made without Mondo's `-z`, so not in the backup: file capabilities and other \
-                    extended attributes of the files";
-        assert_eq!(lost(&f).as_deref(), Some(want));
-        here(&mut f.config).acls = false;
-        let want = "made without Mondo's `-z`, so not in the backup: ACLs, file capabilities and \
-                    other extended attributes of the files";
-        assert_eq!(lost(&f).as_deref(), Some(want));
-        assert_eq!(open(&made(&f, &[])), ["ext_features"]);
-    }
-
-    #[test]
-    fn the_notes_of_the_real_machines() {
-        let all = |f: Facts| made(&f, &[]);
-        let deb = all(deb());
-        assert_eq!(
-            notes(&deb),
-            ["debconf_device", "disk_left_out", "left_out", "no_label"]
-        );
-        let ubuefi = all(ubuefi());
-        assert_eq!(
-            notes(&ubuefi),
-            [
-                "disk_left_out",
-                "left_out",
-                "multipath_conf",
-                "no_label",
-                "not_recorded"
-            ]
-        );
-        let rlvm = all(rlvm());
-        assert_eq!(
-            notes(&rlvm),
-            [
-                "disk_left_out",
-                "left_out",
-                "lvm_devices",
-                "no_label",
-                "not_recorded",
-                "pmbr_active"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_swap_files_offset_is_passed_on() {
-        let mut f = ubuefi();
-        let words = format!("root=UUID={UROOT} resume=UUID={UROOT} resume_offset=34816");
-        f.cmdline = Found::Here(cmdline(&words));
-        let v = made(&f, &[]);
-        let offset = at(&v, "/boot/cmdline/storage/resume_offset");
-        assert_eq!(offset.as_str(), Some("34816"));
-        assert!(notes(&v).contains(&"resume_offset"));
-    }
+    // Neither BIOS nor UEFI.
 
     #[test]
     fn a_firmware_that_is_neither_is_not_understood() {
+        // autorewritten
         let mut f = deb();
-        if let Found::Here(c) = &mut f.config {
-            c.boot_type = Some("MIXED".into());
-        }
+        here(&mut f.config).boot_type = Some("MIXED".into());
         refused(&f, &[], "not_understood", "MIXED");
         // That it isn't there is said as what it means.
         let want = "the backup doesn't say whether the machine started with BIOS or UEFI: \
-                    mondorestore.cfg ";
+                    mondorestore.cfg";
         here(&mut f.config).boot_type = None;
-        refused(
-            &f,
-            &[],
-            "not_understood",
-            &format!("{want}has no boot-type.  "),
-        );
+        let no_type = format!("{want} has no boot-type.  ");
+        refused(&f, &[], "not_understood", &no_type);
         f.config = Found::Absent;
-        refused(&f, &[], "not_understood", &format!("{want}isn't in it.  "));
-        f.config = Found::Bad(super::super::Bad::NotUnderstood(Odd {
+        let no_file = format!("{want} isn't in it.  ");
+        refused(&f, &[], "not_understood", &no_file);
+        f.config = Found::Bad(Bad::NotUnderstood(Odd {
             what: "mondorestore.cfg".into(),
             line: 4,
             text: "?".into(),

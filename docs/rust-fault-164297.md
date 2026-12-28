@@ -219,8 +219,8 @@ If a record doesn't name the flag, treat the build as one without it.
 Five scripts check this:
 
 - `stick/build-round.sh` reads the line `RUSTFLAGS for TARGET: ...` that the
-  rustic fork's `build-backotter.sh` prints. If the line is missing, or
-  doesn't have the flag, the build counts as failed.
+  rustic fork's `build-backotter.sh` prints from 0.12.0+backotter.19 on. If
+  the line is missing, or doesn't have the flag, the build counts as failed.
 - `stick/bko-bin-install.sh` refuses a set of programs in which a rustic-bko
   has no such record. To go back to an older set on purpose, set
   `BKO_ALLOW_NO_UNROLL_FIX=1`. It then installs the set and prints a warning.
@@ -299,8 +299,10 @@ and illumos are full "lto=fat" builds without the flag.
   The builds that make the library themselves give the flag to all of it:
   DragonFly's rustic-bko, and holt-cross.sh for OpenBSD and DragonFly.
 - **The flag doesn't reach C code** (zstd, ring, the system's C library),
-  because a C compiler makes it. Build scripts and macros don't get it either
-  when there is a `--target`; they run only during the build and aren't shipped.
+  because a C compiler makes it. For DragonFly's rustic-bko that is clang, and
+  which version depends on the build host (see "What we don't know"). Build
+  scripts and macros don't get it either when there is a `--target`; they run
+  only during the build and aren't shipped.
 - **HoltTest2 looks for a ready-made bko-holt by its source code only.** A
   build of the same source without the flag looks the same to it, and it would
   use that one. So this change must be in place before the first HoltTest2 run
@@ -311,6 +313,12 @@ and illumos are full "lto=fat" builds without the flag.
   with a native build (E2) again.
 
 ## How to remove the flag
+
+To have Claude look at it, give it this prompt:
+
+```
+Remove the workaround for Rust issue 164297 (-C llvm-args=-unroll-runtime=false), if it is safe. Read docs/rust-fault-164297.md first, then find every use with git grep -E "164297|unroll-runtime" in backotter and the rustic fork. On each builder, run rustc -vV. Only LLVM 23.1.5 or newer is safe; ignore the Rust version number and a passing example. Tell me which builders still block it, and the cheapest way out, such as building with Rust 1.101 while 1.95 stays the minimum. Check OpenBSD separately. Change nothing until I agree.
+```
 
 Removing it is safe only when **every** builder in the table has a compiler
 without the fault. One that is left behind makes the risk come back, and
@@ -401,8 +409,11 @@ we could measure.
 - How ARM behaves. All tests ran on x86-64.
 - Whether the C code in our programs is damaged. A C compiler that uses LLVM
   has the same faulty step, and the flag doesn't reach it. DragonFly's zstd is
-  built by such a compiler, clang 19, and LLVM's own test fails with that
-  version. FreeBSD and OpenBSD use clang too; we did not look at theirs. We
-  don't know whether zstd's code is hit. gcc doesn't use LLVM.
+  built by such a compiler, clang. Which version depends on the build host:
+  `stick/dragonfly/build-rustic.sh` takes the newest clang there, or fetches
+  one that fits the newest LLVM library there. The DragonFly rustic-bko in
+  `rel22` has clang 22.1.8. LLVM 19 and LLVM 22 both have the fault. FreeBSD
+  and OpenBSD use clang too; we did not look at theirs. We don't know whether
+  zstd's code is hit. gcc doesn't use LLVM.
 - How old the fault is. LLVM 19 has it; we did not look further back.
 - Whether the flag costs speed on other systems than Linux.

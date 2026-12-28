@@ -109,6 +109,19 @@ fn assignment(l: &str) -> Option<(&str, &str)> {
     (rest.is_empty() || rest.starts_with('#')).then_some((k, v))
 }
 
+/// Whether the loaders don't agree on L, a line that matters here: up to
+/// FreeBSD 14.3, and `MidnightBSD`'s, a value goes on to the line's last quote,
+/// since 15.0 to the next one.
+fn two_ways(l: &str) -> bool {
+    let k = l.split_once('=').map_or("", |(k, _)| k.trim());
+    let command = ["_before", "_after", "_error"];
+    l.matches('"').count() > 2
+        && (k == "exec"
+            || ROOTS.contains(&k)
+            || LISTS.contains(&k)
+            || command.iter().any(|c| k.ends_with(c)) && !k.starts_with('#'))
+}
+
 /// The words of a list: its names are printable ASCII.
 fn names(list: &str) -> impl Iterator<Item = &str> {
     list.split(|c: char| !c.is_ascii_graphic())
@@ -147,6 +160,12 @@ impl Reading<'_> {
     }
 
     fn parse(&mut self, file: &str, text: &str) {
+        for l in text.lines().filter(|l| two_ways(l)) {
+            self.unsure.insert(format!(
+                "{file} has a line with more than two quotes, which not every version of the loader reads alike ({})",
+                l.trim()
+            ));
+        }
         for (k, v) in text.lines().filter_map(assignment) {
             if k == "exec" {
                 self.command(file, v);
@@ -461,6 +480,19 @@ mod tests {
                 "set loader_conf_files=/boot/x",
             ),
             ("exec=\"include /boot/x\"\n", "include /boot/x"),
+            // One value up to FreeBSD 14.3, a malformed line since.
+            (
+                "exec=\"set vfs.root.mountfrom=\\\"zfs:a\\\"\"\n",
+                "more than two quotes",
+            ),
+            (" rootdev = \"disk1p2\" # \"b\"\n", "more than two quotes"),
+            (
+                "loader_conf_files=\"/boot/a\" \"/boot/b\"\n",
+                "more than two quotes",
+            ),
+            ("a_before=\"set b=\\\"c\\\"\"\n", "more than two quotes"),
+            ("a_after=\"set b=\\\"c\\\"\"\n", "more than two quotes"),
+            ("a_error=\"set b=\\\"c\\\"\"\n", "more than two quotes"),
             (
                 "exec=\"autoboot 3\"\nvfs.root.mountfrom=\"zfs:a\"\n",
                 "/boot/loader.conf starts it (autoboot)",
@@ -500,7 +532,7 @@ mod tests {
             assert!(l.unsure.iter().all(|u| u.contains(what)), "{:?}", l.unsure);
         }
         // Commands that choose nothing, and those of a module that stays out.
-        let text = "exec=\"set hw.foo=1\"\nexec=\"autoboot 3\"\nexec=\"lsdev\"\nexec=\"unset hw.bar\"\na_load=\"YES\"\na_before=\"set b=2\"\nc_load=\"NO\"\nc_before=\"set currdev=disk1p2\"\n";
+        let text = "exec=\"set hw.foo=1\"\nexec=\"autoboot 3\"\nexec=\"lsdev\"\nexec=\"unset hw.bar\"\na_load=\"YES\"\na_before=\"set b=2\"\nc_load=\"NO\"\nc_before=\"set currdev=disk1p2\"\nd=\"\\\"e\\\"\"\n#exec=\"set \\\"f\\\"\"\n# a_before=\"\" \"\"\n";
         let (_t, sys) = with(
             "loader-exec",
             "",

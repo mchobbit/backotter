@@ -26,7 +26,8 @@
 
 use crate::abroot::Coded;
 use crate::json::{Obj, Value};
-use crate::report::{BackupSource, MountHint};
+use crate::ovlorigin::{self, Paired, Unpaired, UpperWalk};
+use crate::report::{BackupSource, MountHint, Record, btrfs_allocation, top_level_json};
 use crate::sys::{RUN_DIR, RoMountWords, Sys, safe_name};
 
 /// os-release's ID.
@@ -385,22 +386,14 @@ pub(crate) struct Dump {
     /// while it's mounted, and no mount reaches its top level after): to
     /// `crate::report::btrfs_json`, so load's mkfs.btrfs gets its -d/-m and
     /// its ro comes back.
-    pub btrfs_profiles: Vec<crate::report::Record>,
-    pub btrfs_top_levels: Vec<crate::report::Record>,
+    pub btrfs_profiles: Vec<Record>,
+    pub btrfs_top_levels: Vec<Record>,
 }
 
 const ROOT_NOTE: &str = "SteamOS's booted rootfs, the btrfs top level: its /etc is an overlay (upper /var/lib/overlays/etc/upper), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
 const AUTOMOUNT_NOTE: &str = "SteamOS: an automount that unmounts after a minute idle; a backup holds it mounted while it reads it (a read-only bind of it into the backup tree keeps it busy), or mounts it read-only here as `mount` says";
 const HINT_NOTE: &str = "SteamOS's other slot, not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for the btrfs and ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
 const PLAIN_NOTE: &str = "SteamOS: one of the eight partitions, at its path in the backup tree; mount it read-only here as `mount` says where nothing mounts it";
-
-/// What dump reads of one slot.
-struct SlotRead {
-    json: Obj,
-    kernels: Vec<Value>,
-    profiles: Option<crate::report::Record>,
-    top_level: Option<crate::report::Record>,
-}
 
 /// The eight partitions on the disk holding `/`, from the dump's disks:
 /// (the roles found, by partlabel; the disk's other partlabels).  None when
@@ -679,6 +672,149 @@ fn var_json(sys: &Sys, base: &str, o: &mut Obj) {
     o.put("dirlock", !sys.list(&join(base, DIRLOCK)).is_empty());
 }
 
+/// What dump reads of one slot.
+struct SlotRead {
+    json: Obj,
+    kernels: Vec<Value>,
+    profiles: Option<Record>,
+    top_level: Option<Record>,
+}
+
+/// Slot S, whose partitions ROLE finds and whose boot record names LOADER.
+fn read_slot<'a>(
+    sys: &Sys,
+    s: &str,
+    booted: bool,
+    role: &dyn Fn(&str) -> Option<&'a Role>,
+    may_mount: bool,
+    said: &Coded,
+    loader: Option<&str>,
+) -> SlotRead {
+    // autorewritten
+    let mut o = Obj::new().set("slot", s).set("booted", booted);
+    let efi = role(&format!("efi-{s}")).and_then(|r| {
+        with_mounted(sys, r, may_mount, said, |base| {
+            efi_json(sys, base, loader, &mut o);
+        })
+    });
+
+    let rootfs = role(&format!("rootfs-{s}"));
+    // Whether something has the rootfs's fsid mounted already (its twin, the
+    // booted slot): dump's mount then gets a temporary one, and what sysfs
+    // has under this one is the twin's.  Asked before that mount.
+    let held = rootfs
+        .and_then(|r| r.uuid.as_deref())
+        .is_some_and(|u| !sys.list(&format!("/sys/fs/btrfs/{u}/devices")).is_empty());
+
+    // var first: its /etc upper's entries with an origin, paired below
+    // with the rootfs's /etc while that is mounted (the other slot's two
+    // are dump's own mounts, one at a time).  Its fields go after the
+    // rootfs's.
+    let var = role(&format!("var-{s}")).and_then(|r| {
+        with_mounted(sys, r, may_mount, said, |base| {
+            let mut fields = Obj::new();
+            var_json(sys, base, &mut fields);
+            (fields, sys.overlay_upper(&join(base, ETC_UPPER)))
+        })
+    });
+    let var_read = var.is_some();
+    let (var_fields, upper) = var.unwrap_or_default();
+
+    let dir = if booted { "/boot" } else { "/var/mnt/boot" };
+    let rootfs = rootfs.and_then(|r| {
+        with_mounted(sys, r, may_mount, said, |base| {
+            let kernels = rootfs_json(sys, base, s, dir, &mut o);
+            if let Some(upper) = &upper {
+                put_etc_origins(sys, base, r, upper, &mut o);
+            }
+            let (profiles, top_level) = own_mount_records(sys, base, r, held);
+            (kernels, profiles, top_level)
+        })
+    });
+    let read = Obj::new()
+        .set("efi", efi.is_some())
+        .set("rootfs", rootfs.is_some())
+        .set("var", var_read);
+    let (kernels, profiles, top_level) = rootfs.unwrap_or_default();
+
+    o.0.extend(var_fields.0);
+    o.put("read", read);
+    SlotRead {
+        json: o,
+        kernels,
+        profiles,
+        top_level,
+    }
+}
+
+/// Which of the copied-up entries of UPPER, a slot's /etc upper, carry an
+/// origin that names their own lower file, in the /etc of its rootfs R at
+/// BASE (`crate::ovlorigin::pair`): load rewrites those to the restored
+/// file's handle.  Left out where it can't be told.
+fn put_etc_origins(sys: &Sys, base: &str, r: &Role, upper: &UpperWalk, o: &mut Obj) {
+    // autorewritten
+    let pairing = if upper.absent {
+        // No upper at all (ENOENT): nothing copied up, nothing to pair,
+        // nothing missed.
+        Some((Vec::new(), Vec::new()))
+    } else {
+        let uuid = r.uuid.as_deref().and_then(ovlorigin::uuid_bytes);
+        sys.overlay_pair(&upper.entries, base, "etc", uuid)
+    };
+    let Some((paired, unpaired)) = pairing else {
+        return;
+    };
+    let paired: Vec<Value> = paired.iter().map(Paired::json).collect();
+    o.put("etc_origins", paired);
+    o.put("etc_origins_unpaired", unpaired.len());
+    // The entries it saw and left, and why: bs1-manifest tells them from
+    // ones copied up after this read.
+    let seen: Vec<Value> = unpaired.iter().map(Unpaired::json).collect();
+    o.put("etc_origins_seen_unpaired", seen);
+    // What the walk may have missed: its errors (each an entry or a subtree;
+    // bs1-manifest gives such a slot no leniency, bs1-steamos preflight
+    // stops), and when it started (an entry it never saw whose upper inode's
+    // ctime is before this was there to be seen).
+    o.put("etc_origins_walk_errors", upper.errors.len());
+    o.put("etc_origins_walk_started", upper.started.as_str());
+    // The note that there was no upper to walk (a fresh install's other
+    // slot, before it boots).
+    if upper.absent {
+        o.put("etc_origins_upper_absent", true);
+    }
+}
+
+/// The allocation profiles and the top level of a rootfs R that dump itself
+/// mounted at BASE (the other slot's), read while sysfs and the mount are
+/// there.  HELD: something else has its fsid mounted, so sysfs doesn't
+/// speak of this one.
+fn own_mount_records(
+    sys: &Sys,
+    base: &str,
+    r: &Role,
+    held: bool,
+) -> (Option<Record>, Option<Record>) {
+    // autorewritten
+    let (None, Some("btrfs"), Some(uuid)) = (&r.mounted_at, r.fstype.as_deref(), r.uuid.as_deref())
+    else {
+        return (None, None);
+    };
+    let mut profiles = None;
+    let mut features = None;
+    if !held {
+        profiles = btrfs_allocation(sys, uuid);
+        let sysfs = format!("/sys/fs/btrfs/{uuid}/features");
+        features = sys.is_dir(&sysfs).then(|| sys.list(&sysfs));
+    }
+    let top_level = top_level_json(sys, base, features.as_deref());
+    let record = |value| Record {
+        uuid: uuid.to_string(),
+        dev: r.dev.clone(),
+        value,
+    };
+    (profiles.map(record), Some(record(top_level)))
+}
+
 /// Whether systemd says UNIT is active, or being started; None when it gives
 /// no answer (where commands run and there is a systemctl).
 fn active(sys: &Sys, unit: &str) -> Option<bool> {
@@ -868,137 +1004,6 @@ pub(crate) fn read(
         btrfs_profiles: profiles,
         btrfs_top_levels: tops,
     })
-}
-
-fn read_slot<'a>(
-    sys: &Sys,
-    s: &str,
-    booted: bool,
-    role: &dyn Fn(&str) -> Option<&'a Role>,
-    may_mount: bool,
-    said: &Coded,
-    loader: Option<&str>,
-) -> SlotRead {
-    let mut o = Obj::new().set("slot", s).set("booted", booted);
-    let mut read = Obj::new();
-    let efi = role(&format!("efi-{s}"));
-    read.put(
-        "efi",
-        efi.and_then(|r| {
-            with_mounted(sys, r, may_mount, said, |b| {
-                efi_json(sys, b, loader, &mut o);
-            })
-        })
-        .is_some(),
-    );
-    let dir = if booted { "/boot" } else { "/var/mnt/boot" };
-    let mut kernels = Vec::new();
-    let mut profiles = None;
-    let mut top_level = None;
-    let rootfs = role(&format!("rootfs-{s}"));
-    // Whether something has the rootfs's fsid mounted already (its twin, the
-    // booted slot): dump's mount then gets a temporary one, and what sysfs
-    // has under this one is the twin's.
-    let held = rootfs
-        .and_then(|r| r.uuid.as_deref())
-        .is_some_and(|u| !sys.list(&format!("/sys/fs/btrfs/{u}/devices")).is_empty());
-    // var first: its /etc upper's entries with an origin, paired below
-    // with the rootfs's /etc while that is mounted (the other slot's two
-    // are dump's own mounts, one at a time).  Its fields go after the
-    // rootfs's.
-    let var = role(&format!("var-{s}"));
-    let mut vo = Obj::new();
-    let mut upper = None;
-    let var_read = var
-        .and_then(|r| {
-            with_mounted(sys, r, may_mount, said, |b| {
-                var_json(sys, b, &mut vo);
-                upper = sys.overlay_upper(&join(b, ETC_UPPER));
-            })
-        })
-        .is_some();
-    let rootfs_read = rootfs.and_then(|r| {
-        with_mounted(sys, r, may_mount, said, |b| {
-            kernels = rootfs_json(sys, b, s, dir, &mut o);
-            // Which of the upper's copied-up entries carry an origin that
-            // names their own lower file (crate::ovlorigin::pair): load
-            // rewrites those to the restored file's handle.  Left out
-            // where it can't be told.
-            if let Some(up) = &upper {
-                let uuid = r.uuid.as_deref().and_then(crate::ovlorigin::uuid_bytes);
-                // No upper at all (ENOENT): nothing copied up, nothing to
-                // pair, nothing missed.
-                let paired = if up.absent {
-                    Some((Vec::new(), Vec::new()))
-                } else {
-                    sys.overlay_pair(&up.entries, b, "etc", uuid)
-                };
-                if let Some((p, n)) = paired {
-                    o.put(
-                        "etc_origins",
-                        p.iter()
-                            .map(crate::ovlorigin::Paired::json)
-                            .collect::<Vec<_>>(),
-                    );
-                    o.put("etc_origins_unpaired", n.len() as u64);
-                    // The entries it saw and left, and why: bs1-manifest
-                    // tells them from ones copied up after this read.
-                    o.put(
-                        "etc_origins_seen_unpaired",
-                        n.iter()
-                            .map(crate::ovlorigin::Unpaired::json)
-                            .collect::<Vec<_>>(),
-                    );
-                    // What the walk may have missed: its errors (each an
-                    // entry or a subtree; bs1-manifest gives such a slot no
-                    // leniency, bs1-steamos preflight stops), and when it
-                    // started (an entry it never saw whose upper inode's
-                    // ctime is before this was there to be seen).
-                    o.put("etc_origins_walk_errors", up.errors.len() as u64);
-                    o.put("etc_origins_walk_started", up.started.as_str());
-                    // The note that there was no upper to walk (a fresh
-                    // install's other slot, before it boots).
-                    if up.absent {
-                        o.put("etc_origins_upper_absent", true);
-                    }
-                }
-            }
-            // The other rootfs, mounted by dump itself: its allocation
-            // profiles and top level while sysfs and the mount are there.
-            if r.mounted_at.is_none() && r.fstype.as_deref() == Some("btrfs") {
-                if let Some(u) = r.uuid.as_deref() {
-                    let record = |value| crate::report::Record {
-                        uuid: u.to_string(),
-                        dev: r.dev.clone(),
-                        value,
-                    };
-                    profiles = (!held)
-                        .then(|| crate::report::btrfs_allocation(sys, u))
-                        .flatten()
-                        .map(record);
-                    let sysfs = format!("/sys/fs/btrfs/{u}/features");
-                    let features = (!held && sys.is_dir(&sysfs)).then(|| sys.list(&sysfs));
-                    top_level = Some(record(crate::report::top_level_json(
-                        sys,
-                        b,
-                        features.as_deref(),
-                    )));
-                }
-            }
-        })
-    });
-    read.put("rootfs", rootfs_read.is_some());
-    for (k, v) in vo.0 {
-        o.put(&k, v);
-    }
-    read.put("var", var_read);
-    o.put("read", read);
-    SlotRead {
-        json: o,
-        kernels,
-        profiles,
-        top_level,
-    }
 }
 
 /// Why a dump can't be used, when it's `SteamOS`'s and refused.

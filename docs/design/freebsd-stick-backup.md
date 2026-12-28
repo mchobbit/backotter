@@ -707,14 +707,20 @@ file changes, except that bko-rescue calls the new scan where there is no
 **Room.**  As Linux: a first run needs the used space plus 10% and 4 GiB; a
 later one 4 GiB, plus growth, plus 5% of the used space.  UFS keeps 8% back
 by default; free space is counted without it.  If it doesn't fit, the person
-can leave folders out, as on Linux, or use a larger stick.
+can leave folders out, as on Linux, or use a larger stick.  "Growth" compares
+like with like: each backup notes what its files took on the PC's disks
+(`backup.used_bytes` in system.json), as rustic-bko's own count of a snapshot
+is uncompressed and ZFS's isn't.
+
+What a run that was cut off stored stays, and is used again (D22): it is taken
+off the estimate, and `rustic-bko repair index` lists it before the backup.
 
 **Time.**  The user's stick wrote 4.4 MB/s on 2026-12-27.  At that speed
 10 GB takes about 40 minutes and 100 GB over 6 hours.  So:
 
 - after the `YES` the program writes a 64 MiB test file, times it, deletes it,
-  and says how long the most it may have to write takes; how far it is and
-  what is left show as it goes;
+  and says about how long writing takes, for the most it should have to write;
+  how far it is and what is left show as it goes;
 - under 10 MB/s it says a USB 3 stick or drive would be much faster;
 - a stronger compression could save writing time.  In the lab 979.5 MiB of
   new data became 365.1 MiB at the default level.  Other levels weren't
@@ -723,7 +729,9 @@ can leave folders out, as on Linux, or use a larger stick.
 **Password.**  Typed without echo, kept in a RAM file of mode 600, never on a
 command line or in a log.  A later run opens the repository with it before
 any write, so a wrong one stops there.  A lost password can't be recovered;
-the first run says so.
+the first run says so.  At the PC's own screen it says that the keyboard is the
+US layout, as Linux does.  What is typed must be UTF-8, or it is refused:
+changed, it would be a password that nobody knows.
 
 **Backup and check.**  `rustic-bko backup --set-atime yes --as-path /` with
 `RUSTIC_STRICT_EXIT=true`, the layout as `/.bko-holt/system.json`, tag
@@ -731,6 +739,16 @@ the first run says so.
 compared byte for byte, and `bko-holt snapshot-layout`.  Only then does the
 tag go.  The slice is unmounted and mounted again before the check, so that
 it reads the stick and not memory **[inferred to be enough]**.
+
+rustic-bko ends with 0 when a folder has a name whose file isn't there, and
+only warns.  So its warnings are read as well: that one is a file missing by
+name, those known to mean nothing are passed over, and any other makes the
+backup PARTIAL in its own words.
+
+After the last unmount the stick is told to write out what it has in its own
+memory (`DIOCGFLUSH` on slice 4).  FreeBSD does that by itself only when the
+whole disk is closed, and the stick's own system still runs from it.  Then it
+says that the PC can be turned off.
 
 **The command** (`bko-holt stick-backup`; `bko-stick-backup` on the stick):
 
@@ -784,7 +802,12 @@ system needs.
 
 **Errors.**
 
-- *Stick full*: FAIL, naming the space needed; older backups stay.
+- *Stick full*: FAIL; older backups stay, and what was stored stays (D22).
+- *A stop or a failure at the last tag change*: the list of snapshots is looked
+  at.  A backup that is marked as checked counts; "don't rely on this backup"
+  is never said of it, unless the stick can't be unmounted.
+- *`repo/` with keys or data but no `config`*: it stops before the `YES` and
+  names the folder (D23).
 - *Stick pulled out or failing*: FAIL; the next run repairs with `fsck -p`.
   The program speaks of damage only when `fsck_ffs` itself ran on the stick and
   gave up, and names no device that may be another disk's by then.
@@ -933,7 +956,51 @@ user's own FreeBSD: ask again before anything erases it.
   for `/` itself, so its mode, owner, flags, times, ACLs and extended
   attributes would be lost.  The backup records them (`snapshot_root`, as on
   Linux) and `bko-holt load` puts them back on FreeBSD.  This changes restore
-  output: the user sees the comparison before it goes into `main`.
+  output; the user has approved it (2026-12-28, as the coordinating session
+  reports).
+
+Taken while building step 5 (2026-12-28), for the user to confirm.  Until then
+each is the choice that protects the data best.
+
+- **D10.** On ZFS the PC's folder on the stick is named by the pool's GUID,
+  not the root dataset's as on Linux: an update that starts another boot
+  environment must not make it another PC.
+- **D11.** A partition that can't be saved stops the run until the person names
+  it with `--leave-empty`.  The backup is then always PARTIAL, with the tag
+  `left-empty:NAME`, whatever the partition held.
+- **D12.** A mirror without one of its disks is saved, and ends PARTIAL: load
+  refuses to make it without that disk.  Said before the `YES`, with the
+  repair.
+- **D13.** Every menu comes before the confirm screen, and `YES` is typed after
+  it whatever was chosen.
+- **D14.** Backups that a new image left without a table entry are opened
+  read-only (gnop) before the `YES`, so that a wrong password writes nothing.
+- **D15.** Too few free inodes count as "it may not fit".
+- **D16.** Only listed folders may be left out, never the system's own.  One
+  inside another that is left out too is named and counted once, with it.
+- **D17.** A new password is asked for only once the backup may fit, or the
+  person has chosen to try anyway.
+- **D18.** If bko-holt is killed, its rustic-bko ends with it.
+- **D19.** When the PC's disks can't be closed after a good backup, that is a
+  warning.  When the stick can't be unmounted, it is a FAIL.  When the stick
+  doesn't answer to the order to write out its own memory, it is a warning.
+- **D20.** The stick's speed is measured with a 64 MiB file, right after the
+  `YES`; the first write to partition 4 but for making it.
+- **D21.** Left out, and still a PASS: `/.bko-holt` (a restore makes its own),
+  `.zfs`, UFS's `.snap`, and datasets that hold no files.  Said on the screen
+  before the `YES`: the folder by name, the snapshots, and how many such
+  datasets there are; the log names them.
+- **D22.** What a run that was cut off stored stays on the stick, and the next
+  one uses it.  A pack that isn't whole is moved to `cut-off/` beside `repo/`.
+  When the stick is full, the run removes the packs that it was just writing
+  and couldn't finish, as nothing can use them.  One case goes further: this
+  PC has no backup on the stick yet, folders are left out now, and there is
+  little room.  Then the store without a backup is made anew, which the screen
+  says before the `YES`.  Otherwise nothing is ever taken away: after a full
+  stick, what no later backup uses stays until the stick is made anew (N10).
+- **D23.** `repo/` that holds anything but no `config` stops the run, and
+  nothing is written over it: backups may be in it.  A new store is made
+  beside it and renamed, so that a first run that is cut off can't leave one.
 
 - **D1.** Partition 4 will be FreeBSD's own file system, UFS, so a Linux or
   Windows PC can't be relied on to open it.  Is that all right?
@@ -1028,10 +1095,12 @@ disks, and that nothing of the PC is left open.
 | Case | What is done | Result |
 |---|---|---|
 | `full` | dry run, a backup, the PC used and backed up again, a third backup without `/data`; the image's restic-bko reads it all (`check --read-data`); the second backup restored to a blank disk by the words of README.txt, compared, and booted alone | PASS for the seven systems in the next table |
-| `dry` | dry runs with right and wrong options; a second run at the same time | the stick is the same byte for byte; the second run is refused |
+| `dry` | dry runs with right and wrong options; a second run at the same time; "yes" for `YES` | the whole stick is the same byte for byte; the second run is refused |
 | `small` | a stick of 4.2 GiB, and one of 8.1 GiB that is too full | the first is refused; the second gets the menu of W13 |
 | `wrong` | a wrong password, also after a new image | the stick is the same byte for byte; then a good backup |
 | `unread` | a file on a bad block | named, PARTIAL |
+| `gone` | a folder with a name whose file isn't there | named, PARTIAL, though rustic-bko ends with 0 |
+| `fullstick` | a first run fills the stick; then `/data` is left out.  A run that had room by the estimate is killed after 45 s, and run again | FAIL, and why; then a good backup (PARTIAL).  The killed run's stored files are used, and it isn't called too large |
 | `partial` | another boot environment and a ZFS volume | both named before the `YES`, PARTIAL |
 | `degraded` | a mirror without one of its disks | the warning, the repair, and that load refuses it: PARTIAL |
 | `two` | a UFS PC and a ZFS PC on one stick; an external disk | two stores; the disk is listed and unchanged |

@@ -368,7 +368,7 @@ pub fn report(
         // vfstab names no filesystem of these disks (ZFS mounts the root
         // pool's datasets): load mounts the pool's.
         .set("fstab", Vec::<Value>::new())
-        .set("vfstab", sys.read("/etc/vfstab"))
+        .set("vfstab", sys.read_or_warn("/etc/vfstab", crate::mounts::FSTAB_SAYS))
         .set("zfs", zfs)
         .set_some("backup_sources", sources);
     let boot = Obj::new()

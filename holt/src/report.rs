@@ -3897,7 +3897,7 @@ pub fn build_with(
     // real root's, at /media/root-ro.
     let real_etc = |p: &str| crate::nitrux::real_path(os, &mountinfo, p);
     let fstab_entries = sys
-        .read(&real_etc("/etc/fstab"))
+        .read_or_warn(&real_etc("/etc/fstab"), mounts::FSTAB_SAYS)
         .map(|t| mounts::parse_fstab(&t));
     // Each entry's device, and why where more than one holds its name: the
     // one `resolves_to` and the backup sources both go by.
@@ -4413,6 +4413,8 @@ pub fn build_with(
             }
         }
     }
+    let encrypted = "which encrypted devices the system opens when it starts";
+    let crypttab_text = sys.read_or_warn(&real_etc("/etc/crypttab"), encrypted);
     let kdelinux = sysupdate.as_ref().filter(|d| d.kdelinux.is_some());
     let extra = kdelinux.is_some() || tinyhat.is_some() || snapcore.is_some() || steamos.is_some();
     let beside = extra.then(|| {
@@ -4423,7 +4425,7 @@ pub fn build_with(
         let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
         let lines = fstab_resolved.iter();
         let lines: Vec<Value> = lines.map(|(e, d)| e.to_json(d.as_deref())).collect();
-        let tab = mounts::parse_crypttab(&sys.read(&real_etc("/etc/crypttab")).unwrap_or_default());
+        let tab = mounts::parse_crypttab(crypttab_text.as_deref().unwrap_or_default());
         let tab = tab.iter();
         let tab: Vec<Value> = tab
             .map(|e| e.to_json(ctx.resolve(sys, &e.device).as_deref()))
@@ -4478,7 +4480,7 @@ pub fn build_with(
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
-    let crypttab: Value = match sys.read(&real_etc("/etc/crypttab")) {
+    let crypttab: Value = match crypttab_text {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
                 .iter()
@@ -4503,7 +4505,7 @@ pub fn build_with(
     // removable device, or under a key mode dmcrypt refuses, isn't looked
     // for), and what wasn't a plain setting.  Left out when
     // the file has nothing but comments (the package's stock file).
-    let dmcrypt: Option<Value> = sys.read(&real_etc("/etc/conf.d/dmcrypt")).and_then(|t| {
+    let dmcrypt: Option<Value> = sys.read_or_warn(&real_etc("/etc/conf.d/dmcrypt"), encrypted).and_then(|t| {
         let (entries, other) = mounts::parse_dmcrypt(&t);
         if entries.is_empty() && other.is_empty() {
             return None;
@@ -6427,6 +6429,37 @@ mod tests {
                 "origin {origin}: {}",
                 v.pretty()
             );
+        }
+    }
+
+    /// An fstab, crypttab or dmcrypt that is there but can't be read (here a
+    /// folder) is warned of by name, with the reason; a missing one isn't.
+    #[test]
+    fn a_table_that_cant_be_read_is_warned_of() {
+        let warnings = |unreadable: Option<&str>| {
+            let t = crate::testutil::Tree::new("unreadable-tab");
+            t.file("/etc/issue", "");
+            if let Some(f) = unreadable {
+                t.dir(f);
+            }
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let v = build_only(&s, None, "2026-12-28T00:00:00Z", &[]);
+            let w = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
+            w.filter_map(Value::as_str)
+                .filter(|w| w.starts_with("/etc/") && w.contains(" can't be read ("))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(warnings(None), [""; 0]);
+        for (file, says) in [
+            ("/etc/fstab", "which file systems the system mounts"),
+            ("/etc/crypttab", "which encrypted devices the system opens"),
+            ("/etc/conf.d/dmcrypt", "which encrypted devices the system opens"),
+        ] {
+            let w = warnings(Some(file));
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].starts_with(&format!("{file} can't be read (Is a directory")), "{w:?}");
+            assert!(w[0].contains(&format!("so this dump doesn't say {says} when it starts: a restore can't check")), "{w:?}");
         }
     }
 

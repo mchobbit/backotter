@@ -662,7 +662,10 @@ root).*  Where this section left it open:
   The lock's holder is read from `/proc/locks`; the lock is never tried,
   so a run that starts just then doesn't find it taken.  The run whose
   `run.log` the holder has open is "running now" (code `running`); any
-  other without a result.json was stopped before its end.  A `check`,
+  other without a result.json was stopped before its end or couldn't write
+  its result (`no_result`).  A result.json that is there and can't be read
+  is `result_unread`; where the runs' folders can't be, `runs` is empty and
+  `runs_error` says why (else null).  A `check`,
   `prune`, `setup`, `stick` or dry run that holds it is named (`running`
   in the JSON: its `command`, and its `run`, null when it makes none).
   A local target's repository is shown as `backotter/machines/ID/repo
@@ -2406,6 +2409,9 @@ Where this spec left it open:
   mark are never pruned: a machine folder bko-stick-backup also writes
   keeps its runs, whose `layout.json` and `RESULT` are how
   bko-stick-restore finds the machine's disks.
+  result.json is written to a new file, then renamed: whole, or not
+  there.  One that can't be written, and old logs that can't be deleted,
+  are noted with the reason; how the run ended doesn't change.
 - The machine's README.txt carries bko-stick-backup's `Last backup:
   YYYYMMDD-HHMMSS (UTC)` line (the checked snapshot's time, and its
   backups.txt name), which bko-stick-restore shows as the newest backup.

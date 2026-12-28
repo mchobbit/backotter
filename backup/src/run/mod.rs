@@ -2512,22 +2512,29 @@ fn finish(
         return done;
     };
     let dir = logs.run_path(&name);
-    let _ = std::fs::write(
-        dir.join("result.json"),
-        report::run_doc(rep, &done).pretty(),
-    );
+    // Said, never failed: the backup is what it is without it.
+    let doc = report::run_doc(rep, &done).pretty();
+    if let Err(e) = logs.write_result(&name, doc.as_bytes()) {
+        rep.note(format!(
+            "this run's result couldn't be written ({e}): `bko-backup status` won't know how the run ended, which the line above says"
+        ));
+    }
     if let Some(m) = &ctx.machine {
         match m.logs() {
             Ok(store_logs) => {
                 if let Err(e) = store_logs.copy_run(&dir) {
                     rep.say(&format!("the log wasn't copied to the store: {e}"));
                 }
-                let _ = store_logs.prune(store::LOGS_KEPT, &name);
+                if let Err(e) = store_logs.prune(store::LOGS_KEPT, &name) {
+                    rep.note(format!("old logs in the store weren't deleted: {e}"));
+                }
             }
             Err(e) => rep.say(&format!("the store's logs/: {e}")),
         }
     }
-    let _ = logs.prune(store::LOGS_KEPT, &name);
+    if let Err(e) = logs.prune(store::LOGS_KEPT, &name) {
+        rep.note(format!("old logs weren't deleted: {e}"));
+    }
     if ctx.machine.is_some() {
         // The log just copied.
         if let Some(e) = h.sync_target() {

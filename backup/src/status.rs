@@ -30,8 +30,9 @@ pub const RUNS_SHOWN: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
     pub name: String,
-    /// None: no result.json, or one that doesn't parse (a run going on,
-    /// or killed before its end: `last_runs` tells which).
+    /// None: no result.json (a run going on, or killed before its end, or
+    /// one that couldn't write it: `last_runs` tells the first), or one
+    /// that can't be read.
     pub exit: Option<u64>,
     pub code: String,
     pub text: String,
@@ -47,9 +48,27 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
         .rev()
         .take(RUNS_SHOWN)
         .map(|(name, doc)| {
-            let v = doc
-                .as_ref()
-                .and_then(|b| std::str::from_utf8(b).ok())
+            let none = |code: &str, text: String| RunResult {
+                name: name.clone(),
+                exit: None,
+                code: code.into(),
+                text,
+                dry_run: false,
+                snapshot: None,
+                capture_line: None,
+            };
+            let bytes = match doc {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return none(
+                        "no_result",
+                        "no result.json: the run was stopped before its end, or couldn't write its result".into(),
+                    );
+                }
+                Err(e) => return none("result_unread", format!("its result can't be read: {e}")),
+            };
+            let v = std::str::from_utf8(bytes)
+                .ok()
                 .and_then(|t| bko_holt::json::parse(t).ok())
                 .filter(|v| v.get_str("format") == Some("bko-backup-run"));
             match v {
@@ -65,15 +84,10 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
                         .filter(|l| !l.is_empty() && !l.starts_with("0 of 0 "))
                         .map(str::to_string),
                 },
-                None => RunResult {
-                    name: name.clone(),
-                    exit: None,
-                    code: "no_result".into(),
-                    text: "no result.json: the run was stopped before its end".into(),
-                    dry_run: false,
-                    snapshot: None,
-                    capture_line: None,
-                },
+                None => none(
+                    "result_unread",
+                    "its result can't be read: result.json is damaged or cut short".into(),
+                ),
             }
         })
         .collect()
@@ -134,18 +148,17 @@ fn running(pid: i64) -> Option<Running> {
     })
 }
 
-/// The runs' folders in LOGS.
-fn folders(logs: &Path) -> Vec<store::RunFolder> {
-    if !logs.is_dir() {
-        return Vec::new();
+/// The runs' folders in LOGS; none when it isn't there.
+fn folders(logs: &Path) -> Result<Vec<store::RunFolder>, String> {
+    match logs.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", logs.display())),
+        Ok(_) => store::Logs::open(logs).and_then(|l| l.runs()),
     }
-    store::Logs::open(logs)
-        .and_then(|l| l.runs())
-        .unwrap_or_default()
 }
 
-/// The last runs' results (LOGS their folders), and what the run lock's
-/// holder does (HOLDER asks for its pid).
+/// The last runs' results (LOGS their folders; or why those can't be
+/// read), and what the run lock's holder does (HOLDER asks for its pid).
 ///
 /// The folders first, then the lock: a run writes its result before it
 /// lets go of the lock, so one with neither was stopped.  But it may have
@@ -154,12 +167,12 @@ fn folders(logs: &Path) -> Vec<store::RunFolder> {
 pub fn last_runs(
     logs: &Path,
     holder: &dyn Fn() -> Option<i64>,
-) -> (Vec<RunResult>, Option<Running>) {
+) -> (Result<Vec<RunResult>, String>, Option<Running>) {
     let look = || {
-        let mut runs = run_results(&folders(logs));
+        let mut runs = folders(logs).map(|f| run_results(&f));
         let now = holder().and_then(running);
         let going = now.as_ref().and_then(|n| n.run.as_ref());
-        for r in &mut runs {
+        for r in runs.iter_mut().flatten() {
             if r.exit.is_none() && going == Some(&r.name) {
                 r.code = RUNNING.into();
                 r.text = String::new();
@@ -168,7 +181,8 @@ pub fn last_runs(
         (runs, now)
     };
     let seen = look();
-    if seen.0.iter().any(|r| r.exit.is_none() && r.code != RUNNING) {
+    let stopped = |r: &RunResult| r.exit.is_none() && r.code != RUNNING;
+    if seen.0.iter().flatten().any(stopped) {
         look()
     } else {
         seen
@@ -261,7 +275,8 @@ pub fn sticks_behind(st: &State, sequence: Option<u64>) -> Vec<(state::StickWrit
 pub struct Status {
     pub install_id: String,
     pub repository_id: String,
-    pub runs: Vec<RunResult>,
+    /// The last ones, or why their folders can't be read.
+    pub runs: Result<Vec<RunResult>, String>,
     pub running: Option<Running>,
     pub backups: Result<Backups, Stop>,
     pub damaged_mark: bool,
@@ -355,39 +370,44 @@ pub fn human(s: &Status) -> String {
         s.install_id, s.repository_id
     ));
     if let Some(n) = &s.running {
-        if !s.runs.iter().any(|r| n.run.as_ref() == Some(&r.name)) {
+        if !s
+            .runs
+            .iter()
+            .flatten()
+            .any(|r| n.run.as_ref() == Some(&r.name))
+        {
             o.push(match n.command {
                 Some(c) => format!("running now: `bko-backup {c}`"),
                 None => "running now: another program, which holds the run lock".into(),
             });
         }
     }
-    if s.runs.is_empty() {
-        o.push("no run yet".into());
-    } else {
-        o.push("last runs, newest first:".into());
-        for r in &s.runs {
-            let what = match r.exit {
-                Some(0) => "checked".to_string(),
-                Some(e) => format!("exit {e}, {}", r.code),
-                None if r.code == RUNNING => "running now".into(),
-                None => r.code.clone(),
-            };
-            let mut l = format!(
-                "  {}{}: {what}",
-                r.name,
-                if r.dry_run { " (dry run)" } else { "" }
-            );
-            if let Some(id) = &r.snapshot {
-                let _ = write!(l, ", snapshot {id}");
-            }
-            if !r.text.is_empty() && r.exit != Some(0) {
-                let _ = write!(l, ": {}", r.text.lines().next().unwrap_or(""));
-            }
-            o.push(l);
-            if let Some(c) = &r.capture_line {
-                o.push(format!("    {c}"));
-            }
+    match &s.runs {
+        Err(e) => o.push(format!("the last runs' results can't be read: {e}")),
+        Ok(runs) if runs.is_empty() => o.push("no run yet".into()),
+        Ok(_) => o.push("last runs, newest first:".into()),
+    }
+    for r in s.runs.iter().flatten() {
+        let what = match r.exit {
+            Some(0) => "checked".to_string(),
+            Some(e) => format!("exit {e}, {}", r.code),
+            None if r.code == RUNNING => "running now".into(),
+            None => r.code.clone(),
+        };
+        let mut l = format!(
+            "  {}{}: {what}",
+            r.name,
+            if r.dry_run { " (dry run)" } else { "" }
+        );
+        if let Some(id) = &r.snapshot {
+            let _ = write!(l, ", snapshot {id}");
+        }
+        if !r.text.is_empty() && r.exit != Some(0) {
+            let _ = write!(l, ": {}", r.text.lines().next().unwrap_or(""));
+        }
+        o.push(l);
+        if let Some(c) = &r.capture_line {
+            o.push(format!("    {c}"));
         }
     }
     match &s.backups {
@@ -469,6 +489,7 @@ pub fn doc(s: &Status) -> Value {
     let runs: Vec<Value> = s
         .runs
         .iter()
+        .flatten()
         .map(|r| {
             Obj::new()
                 .set("name", r.name.as_str())
@@ -566,6 +587,7 @@ pub fn doc(s: &Status) -> Value {
         .set("install_id", s.install_id.as_str())
         .set("repository_id", s.repository_id.as_str())
         .set("runs", Value::Arr(runs))
+        .set("runs_error", opt(&s.runs.as_ref().err().cloned()))
         .set("running", running)
         .set("repository", repo)
         .set("damaged", s.damaged_mark)
@@ -607,10 +629,11 @@ mod tests {
         let runs: Vec<store::RunFolder> = (1..=7)
             .map(|i| {
                 let doc = match i {
-                    7 => None,
-                    6 => Some(bad.to_vec()),
-                    5 => Some(b"not json".to_vec()),
-                    _ => Some(ok.to_vec()),
+                    7 => Ok(None),
+                    6 => Ok(Some(bad.to_vec())),
+                    5 => Ok(Some(b"not json".to_vec())),
+                    4 => Err("result.json: no right to read it".into()),
+                    _ => Ok(Some(ok.to_vec())),
                 };
                 (format!("2026122{i}T000000Z"), doc)
             })
@@ -620,10 +643,16 @@ mod tests {
         assert_eq!(r[0].name, "20261227T000000Z");
         assert_eq!((r[0].exit, r[0].code.as_str()), (None, "no_result"));
         assert_eq!((r[1].exit, r[1].dry_run), (Some(4), true));
-        assert_eq!(r[2].code, "no_result");
-        assert_eq!(r[3].snapshot.as_deref(), Some("abc"));
+        assert_eq!(
+            r[0].text,
+            "no result.json: the run was stopped before its end, or couldn't write its result"
+        );
+        assert_eq!(r[2].code, "result_unread");
+        assert_eq!((r[3].exit, r[3].code.as_str()), (None, "result_unread"));
+        assert!(r[3].text.contains("no right to read it"), "{}", r[3].text);
+        assert_eq!(r[4].snapshot.as_deref(), Some("abc"));
         assert!(
-            r[3].capture_line
+            r[4].capture_line
                 .as_deref()
                 .is_some_and(|c| c.starts_with("2 of 3 "))
         );
@@ -631,7 +660,7 @@ mod tests {
         let s = Status {
             install_id: "i".into(),
             repository_id: "r".into(),
-            runs: r,
+            runs: Ok(r),
             running: None,
             backups: Err(Stop::new(
                 crate::exit::Exit::Deferred,
@@ -668,11 +697,12 @@ mod tests {
         assert_eq!(d.get("running"), Some(&Value::Null));
         // The newest goes on.
         let mut s = s;
-        s.runs[0].code = RUNNING.into();
-        s.runs[0].text = String::new();
+        let newest = &mut s.runs.as_mut().unwrap()[0];
+        newest.code = RUNNING.into();
+        newest.text = String::new();
         s.running = Some(Running {
             command: Some("run"),
-            run: Some(s.runs[0].name.clone()),
+            run: Some(newest.name.clone()),
         });
         let h = human(&s);
         assert!(
@@ -696,6 +726,19 @@ mod tests {
         let d = doc(&s);
         assert_eq!(d.str_at(&["running", "command"]), Some("check --repair"));
         assert_eq!(d.at(&["running", "run"]), Some(&Value::Null));
+        assert_eq!(d.get("runs_error"), Some(&Value::Null));
+        // The runs' folders can't be read: not "no run yet".
+        let t = bko_holt::testutil::TempDir::new("bkob-status-logs");
+        let logs = t.path().join("logs");
+        assert_eq!(last_runs(&logs, &|| None).0, Ok(Vec::new()));
+        std::fs::write(&logs, b"").unwrap();
+        s.runs = last_runs(&logs, &|| None).0;
+        let h = human(&s);
+        assert!(
+            h.contains("\nthe last runs' results can't be read: ") && !h.contains("no run yet"),
+            "{h}"
+        );
+        assert!(doc(&s).get_str("runs_error").is_some());
     }
 
     #[test]
@@ -730,8 +773,11 @@ mod tests {
         let logs = store::Logs::open(&folders).unwrap();
         let locks = t.path().join("backotter");
         let holder = || run::busy::flock_holder(&locks.join(lock::LOCK_FILE));
-        let codes = |s: &(Vec<RunResult>, Option<Running>)| {
-            s.0.iter().map(|r| r.code.clone()).collect::<Vec<_>>()
+        let codes = |s: &(Result<Vec<RunResult>, String>, Option<Running>)| {
+            s.0.iter()
+                .flatten()
+                .map(|r| r.code.clone())
+                .collect::<Vec<_>>()
         };
         // Killed: its folder has no result, and no one holds the lock.
         let killed = logs.new_run("20261222-020000").unwrap();
@@ -879,7 +925,7 @@ mod tests {
             Status {
                 install_id: "i".into(),
                 repository_id: "r".into(),
-                runs: Vec::new(),
+                runs: Ok(Vec::new()),
                 running: None,
                 backups: Ok(Backups {
                     checked: checked.map(|s| (s.id.clone(), s.time.clone(), None)),

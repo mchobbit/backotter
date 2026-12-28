@@ -763,16 +763,17 @@ fn whole_setup() {
     #[cfg(target_os = "linux")]
     {
         let s = t.during.take().unwrap();
-        assert_eq!(s.runs.len(), 1);
-        assert_eq!(s.runs[0].code, bko_backup::status::RUNNING);
-        assert_eq!(s.running.unwrap().run.as_ref(), Some(&s.runs[0].name));
+        let runs = s.runs.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].code, bko_backup::status::RUNNING);
+        assert_eq!(s.running.unwrap().run.as_ref(), Some(&runs[0].name));
     }
     t.lock = None;
     let s = bko_backup::status::gather(&mut t).unwrap();
     assert_eq!(s.running, None);
     assert_eq!(s.install_id, id.to_string());
-    assert_eq!(s.runs.len(), 1);
-    assert_eq!(s.runs[0].exit, Some(0));
+    let runs = s.runs.as_ref().unwrap();
+    assert_eq!((runs.len(), runs[0].exit), (1, Some(0)));
     let b = s.backups.as_ref().unwrap();
     assert_eq!(b.snapshots, 1);
     assert!(b.checked.is_some() && b.unchecked.is_empty());
@@ -1087,10 +1088,8 @@ exit 1
     }
     assert_eq!(files(&t), before);
     let s = bko_backup::status::gather(&mut t).unwrap();
-    assert_eq!(
-        (s.runs[0].exit, s.runs[0].code.as_str()),
-        (Some(3), "old_setup")
-    );
+    let newest = &s.runs.as_ref().unwrap()[0];
+    assert_eq!((newest.exit, newest.code.as_str()), (Some(3), "old_setup"));
     let h = bko_backup::status::human(&s);
     assert!(h.contains("run `bko-backup setup` again"), "{h}");
 

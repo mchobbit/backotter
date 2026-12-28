@@ -19,7 +19,7 @@
 
 use super::anew;
 use super::asmade;
-use super::codes::{FailureCode, Problems};
+use super::codes::{FailureCode, Problem, ProblemCode, Problems};
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
 use super::kept;
@@ -2024,6 +2024,25 @@ fn run_core(
                 if again.is_empty() {
                     let there = super::target::prepare(layout, opts, sys).system;
                     again = anew::copy_problems(opts, &there, sys, m, b);
+                }
+                // A copy into a tree that isn't mounted (mount failed, or this
+                // system started again since) would go into this system's own
+                // memory or disk.
+                if again.is_empty() {
+                    if let (State::NotDone | State::Partly, why) =
+                        state_of(layout, opts, sys, Stage::Mount)
+                    {
+                        again.push(
+                            Problem::new(
+                                ProblemCode::TreeNotTargets,
+                                format!(
+                                    "the target's file systems aren't all mounted ({why}): the copy would go into this system's own"
+                                ),
+                            )
+                            .with("target", opts.target.as_str()),
+                        );
+                        way = "--only mount first".into();
+                    }
                 }
                 "copied"
             }
@@ -7516,6 +7535,34 @@ mod tests {
             (Some(4), Some(4))
         );
         assert!(!t.p(&lock_path()).exists());
+    }
+
+    /// A copy with the targets' file systems not mounted (the mount stage
+    /// failed, or the system started again) went into the rescue system's own
+    /// memory, all of it, and only then said that nothing was restored.
+    #[test]
+    fn no_copy_into_an_unmounted_tree() {
+        let (t, s, l) = restored("load-exec-unmounted", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/proc/self/mountinfo", "");
+        let lay = layout_of(&l);
+        let (code, evs, err) = events_with(
+            &lay,
+            &["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit", "--json"],
+            &s,
+            &[Stage::Restore],
+            &|_, _, _, _, _| panic!("nothing runs"),
+            &|| false,
+        );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{err}");
+        assert_eq!(names(&evs), ["start", "stage", "problems", "end"], "{err}");
+        let p = &evs[2].get_arr("problems").unwrap()[0];
+        assert_eq!(p.get_str("code"), Some("tree_not_targets"));
+        assert!(
+            err.contains("the target's file systems aren't all mounted (not mounted: /mnt/bko-target")
+                && err.ends_with("nothing was copied; run --only mount first\n"),
+            "{err}"
+        );
     }
 
     /// The checks asked again as a stage's turn comes give `problems` too,

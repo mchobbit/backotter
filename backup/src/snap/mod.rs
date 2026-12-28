@@ -2,17 +2,18 @@
 //! and 10; build step BB8): how each file system of the tree is read,
 //! decided before anything is made, and the capture table it comes to.
 //!
-//! - `plan`: per tree entry, `snapshot` (its kind's group), `quiescent` (a
-//!   hint's, a dataset nothing mounts, a file system whose superblock is
-//!   read-only) or `live` (why, when it is a kind that snapshots); and
-//!   whether it is listed before and after (a boot file system or one
-//!   under `SMALL_MAX`, read live: `live-unchanged` when its listing
-//!   didn't change, and a boot file system must not change).
+//! - `plan`: each tree entry is read from its kind's group (`snapshot`),
+//!   `quiescent` (a hint's, a dataset nothing mounts, a file system whose
+//!   superblock is read-only) or `live` (why, when it is of a kind that
+//!   snapshots).  One read from the system's mount is listed before and
+//!   after when it is a boot file system, which must not change, or under
+//!   `SMALL_MAX`: read live, it is `live-unchanged` when its listing didn't
+//!   change.
 //! - Each kind is a `Group` with a planner (pure, from the dump and
-//!   `Facts`) and a maker (Linux) giving back `View`s for `apply`: `btrfs`
-//!   (btrfs.rs, made by `btrfs_live.rs`; BB8's first part) and `ZFS`
-//!   (zfs.rs, made by `zfs_live.rs`; its second) and LVM (lvm.rs, made
-//!   and watched by `lvm_live.rs`; its third).
+//!   `Facts`) and a maker (Linux) giving back `View`s for `apply`: btrfs
+//!   (btrfs.rs, made by `btrfs_live.rs`; BB8's first part), ZFS (zfs.rs,
+//!   made by `zfs_live.rs`; its second) and LVM (lvm.rs, made and watched
+//!   by `lvm_live.rs`; its third).
 //! - `apply`: the tree's plan with each snapshotted entry bound from its
 //!   view, and each nested subvolume's view bound at its path.
 //! - `capture`: the capture table, as system.json says it (written before
@@ -79,7 +80,8 @@ pub enum Read {
     },
 }
 
-/// Whether an entry read live is listed before and after.
+/// Whether an entry read from the system's mount is listed before and
+/// after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listed {
     No,
@@ -106,6 +108,7 @@ pub struct EntryRead {
 /// A group of snapshots made together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Group {
+    /// One btrfs's subvolumes, one after another.
     Btrfs(btrfs::FsPlan),
     /// One pool's datasets, in one `zfs snapshot`.
     Zfs(zfs::PoolPlan),
@@ -124,50 +127,43 @@ impl Group {
 
     /// What is said when it is made.
     pub fn shown(&self) -> String {
+        // autorewritten
         match self {
             Group::Btrfs(p) => format!(
-                "btrfs {} ({}): {} subvolume snapshot{}",
+                "btrfs {} ({}): {}",
                 p.uuid,
                 p.entries.join(", "),
-                p.snapshots.len(),
-                if p.snapshots.len() == 1 { "" } else { "s" }
+                counted(p.snapshots.len(), "subvolume snapshot")
             ),
             Group::Zfs(p) => format!(
-                "ZFS pool {} ({}): one snapshot of {} dataset{}",
+                "ZFS pool {} ({}): one snapshot of {}",
                 p.pool,
                 zfs::shown(&p.paths()),
-                p.names().len(),
-                if p.names().len() == 1 { "" } else { "s" }
+                counted(p.names().len(), "dataset")
             ),
             Group::Lvm(p) => {
-                let thin = p
-                    .snaps
-                    .iter()
-                    .filter(|s| matches!(s.how, lvm::How::Thin { .. }))
-                    .count();
+                let is_thin = |s: &&lvm::Snap| matches!(s.how, lvm::How::Thin { .. });
+                let thin = p.snaps.iter().filter(is_thin).count();
                 let classic = p.snaps.len() - thin;
-                let mut kinds = Vec::new();
-                if classic > 0 {
-                    kinds.push(format!(
-                        "{classic} snapshot{}",
-                        if classic == 1 { "" } else { "s" }
-                    ));
-                }
-                if thin > 0 {
-                    kinds.push(format!(
-                        "{thin} thin snapshot{}",
-                        if thin == 1 { "" } else { "s" }
-                    ));
-                }
+                let made: Vec<String> = [(classic, "snapshot"), (thin, "thin snapshot")]
+                    .into_iter()
+                    .filter(|(n, _)| *n > 0)
+                    .map(|(n, what)| counted(n, what))
+                    .collect();
                 format!(
                     "LVM volume group {} ({}): {}",
                     p.vg,
                     zfs::shown(&p.paths()),
-                    kinds.join(" and ")
+                    made.join(" and ")
                 )
             }
         }
     }
+}
+
+/// N of WHAT: `1 dataset`, `2 datasets`.
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The run's snapshots, listed before anything is made.

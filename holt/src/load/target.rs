@@ -3541,11 +3541,9 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // mounted.  (Of the whole dump: a mount shows its disk is left out.)
     let out = left.iter().flat_map(|o| &o.disks);
     let out: Vec<&str> = out.map(|d| d.name.as_str()).collect();
-    mapping.problems.extend(crate::other::dfly::layout_problems(
-        all,
-        &out,
-        &mapping.pairs,
-    ));
+    mapping
+        .problems
+        .extend(crate::other::dfly::layout_problems(all, &out));
     // A filesystem bigger than its device: the dump is inconsistent, and
     // nothing is planned to fit it (sizes.rs).  Checked on the source's
     // sizes, before --fit-largest changes them.

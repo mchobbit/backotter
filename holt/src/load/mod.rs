@@ -630,7 +630,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     disk is a problem; give every stage the same.  An image
                     the backup has of an LV on it isn't written either.  Any
                     other system's: a disk whose partition table load can't
-                    make (the plan says so) and that the system doesn't need
+                    make, or on DragonFly one with a mount load refuses (a
+                    backup drive; the plan says so), and that the system
+                    doesn't need
   --only-disk DISK  a disk attached here that load may use (repeat for
                     more); every other disk here is left alone: never a
                     target, never written.  --only-disk nvme0n1

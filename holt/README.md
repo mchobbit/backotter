@@ -803,11 +803,26 @@ and `load` refuses the layout, when a filesystem is mounted:
   `/dev/mapper`, vinum, ccd or LVM volume, a disklabel32, or a HAMMER1; or
 - from a partition that no line of `/etc/fstab` mounts at that place, such as
   an ESP mounted by hand.  Unmount it, or give it a line, then dump and back
-  up again.  This doesn't matter if that disk isn't restored.
+  up again; or
+- from another HAMMER2 PFS than fstab's line for that place names.
+
+**A backup drive** that was mounted for the dump is refused by the same rule.
+Unmount it for the dump, or leave it out at the restore with
+`--leave-out-disk DISK`.  `load` accepts that only for a disk that the system
+itself isn't on.  If the backup has files from it, they go into the filesystem
+above, and the plan says so.
 
 CDs, null mounts, and network and memory filesystems don't count.  For an
-image file's device (`vn`), and for swap that can't be made again, `dump` and
-the plan only tell you.
+image file's device (`vn`), a FUSE filesystem, and swap that can't be made
+again, `dump` and the plan only tell you.  A FUSE filesystem may be on a disk
+(ntfs-3g), but its mount doesn't show that.
+
+**When you restore on DragonFly,** `load` finds the disks under an opened
+`/dev/mapper` volume (LUKS, LVM) with `dmsetup`, and those under a HAMMER2 on
+several volumes, and never writes to them.  If it can't tell which disk
+something in use is on, it refuses every target.  That is so for a mounted
+HAMMER1, and for a HAMMER2 mounted by its label alone (`@DATA`): mount that
+one by its device's full name.
 
 ## What load does
 

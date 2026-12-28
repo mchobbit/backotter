@@ -167,7 +167,6 @@ fn resolve(spec: &str, names: &[String]) -> Option<String> {
 /// `resolve`, by devfs's other names too (`MORE_NAMES`): device nodes of
 /// their own, with the device number of the partition they are.
 pub(crate) fn resolve_node(sys: &Sys, spec: &str, names: &[String]) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     if let Some(n) = resolve(spec, names) {
         return Some(n);
     }
@@ -176,12 +175,112 @@ pub(crate) fn resolve_node(sys: &Sys, spec: &str, names: &[String]) -> Option<St
     if !MORE_NAMES.iter().any(|d| s.starts_with(d)) {
         return None;
     }
-    let number = |n: &str| {
-        let m = std::fs::metadata(sys.p(&format!("/dev/{n}"))).ok()?;
-        Some(m.rdev()).filter(|&r| r != 0)
+    let want = number(sys, s)?;
+    let mut names = names.iter();
+    names.find(|n| number(sys, n) == Some(want)).cloned()
+}
+
+/// The device number of /dev/N.
+fn number(sys: &Sys, n: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(sys.p(&format!("/dev/{n}"))).ok()?;
+    Some(m.rdev()).filter(|&r| r != 0)
+}
+
+/// The minor number in the device number R: all but its second byte.
+fn minor(r: u64) -> u64 {
+    r & 0xffff_00ff
+}
+
+/// The devices that a mount's or swap's SPEC is on, each with /dev/: a
+/// HAMMER2's volumes (/dev/da1s1d:/dev/da2s1d@DATA), and for a volume of the
+/// device mapper, by whatever name, that and all that is under it.  None:
+/// the volume's can't be told.
+pub(crate) fn devices(sys: &Sys, spec: &str, hammer2: bool) -> Option<Vec<String>> {
+    let volumes: Vec<String> = sys
+        .list("/dev/mapper")
+        .iter()
+        .filter(|n| *n != "control")
+        .map(|n| format!("mapper/{n}"))
+        .collect();
+    let own: Vec<&str> = if hammer2 {
+        spec.split('@')
+            .next()
+            .unwrap_or_default()
+            .split(':')
+            .collect()
+    } else {
+        vec![spec]
     };
-    let want = number(s)?;
-    names.iter().find(|n| number(n) == Some(want)).cloned()
+    let mut out = Vec::new();
+    for dev in own {
+        let n = dev.strip_prefix("/dev/").unwrap_or(dev);
+        let its = number(sys, n);
+        let volume = volumes
+            .iter()
+            .find(|v| *v == n || (its.is_some() && number(sys, v) == its));
+        let named = n.starts_with("mapper/").then_some(n);
+        if let Some(v) = volume.map(String::as_str).or(named) {
+            below(sys, v, &volumes, &mut out)?;
+        } else {
+            out.push(dev.to_string());
+        }
+    }
+    Some(out)
+}
+
+/// Puts the device mapper's volume V, of VOLUMES, and the devices under it
+/// in OUT, through stacked ones.  `dmsetup deps` has their minor numbers, but
+/// 0 for each major one (6.4.2), and da1, vbd1 and mapper's second volume
+/// all have the same minor.  So the one that `dmsetup table` names is it, and
+/// where that has the number only (LVM's), each device with it may be.
+fn below(sys: &Sys, v: &str, volumes: &[String], out: &mut Vec<String>) -> Option<()> {
+    let path = format!("/dev/{v}");
+    if out.contains(&path) {
+        return Some(());
+    }
+    out.push(path.clone());
+    let deps = parse_deps(&sys.ask("dmsetup", &["deps", &path])?)?;
+    let table = sys.ask("dmsetup", &["table", &path])?;
+    let named: Vec<String> = table
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("/dev/").map(str::to_string))
+        .collect();
+    let disks = super::sysctl_disks(sys, "kern.disks");
+    let on_disk = |n: &String| disks.split_whitespace().any(|d| is_on(n, d));
+    let every = sys.list("/dev").into_iter().filter(on_disk);
+    let every: Vec<String> = every.chain(volumes.to_vec()).collect();
+    for m in deps {
+        let with = |names: &[String]| -> Vec<String> {
+            let has = |n: &&String| number(sys, n).map(minor) == Some(m);
+            names.iter().filter(has).cloned().collect()
+        };
+        let mut at = with(&named);
+        if at.is_empty() {
+            at = with(&every);
+        }
+        if at.is_empty() {
+            return None;
+        }
+        for n in at {
+            if volumes.contains(&n) {
+                below(sys, &n, volumes, out)?;
+            } else {
+                out.push(format!("/dev/{n}"));
+            }
+        }
+    }
+    Some(())
+}
+
+/// The minor numbers in `dmsetup deps`'s answer, "2 dependencies	: (0,
+/// 504430607) (0, 131091)": as many as it says, and at least one.
+fn parse_deps(text: &str) -> Option<Vec<u64>> {
+    let (count, list) = text.split_once(':')?;
+    let count: usize = count.split_whitespace().next()?.parse().ok()?;
+    let minor = |d: &str| d.split(')').next()?.split_once(',')?.1.trim().parse().ok();
+    let all: Option<Vec<u64>> = list.split('(').skip(1).map(minor).collect();
+    all.filter(|a| !a.is_empty() && a.len() == count)
 }
 
 /// The drivers of `DragonFly`'s disks, by the names in kern.disks.
@@ -218,7 +317,10 @@ enum Why {
     /// Mounted from a partition of the dump, but where no line of fstab
     /// mounts it, and load goes by those.
     NoLine,
-    /// Mounted from an image file or memory.
+    /// Mounted from a partition of the dump, but where fstab's line names
+    /// another PFS of that HAMMER2.
+    OtherPfs,
+    /// Mounted from an image file, memory or a FUSE program.
     Image,
     /// Swap, on no partition of the dump.
     Swap,
@@ -229,7 +331,7 @@ enum Why {
 impl Why {
     /// Whether load refuses the layout for it.
     fn refused(self) -> bool {
-        matches!(self, Self::NoPartition | Self::NoLine)
+        matches!(self, Self::NoPartition | Self::NoLine | Self::OtherPfs)
     }
 }
 
@@ -278,12 +380,14 @@ fn lost(v: &Value) -> Vec<Lost> {
         let d = e.get_str(key).filter(|d| !disk(d));
         d.map(str::to_string)
     };
-    // vbd1s1d of /dev/vbd1s1d@DATA; all of @DATA.
-    let bare = |spec: &str| {
+    // vbd1s1d of a HAMMER2's /dev/vbd1s1d@DATA; all of @DATA.
+    let bare = |spec: &str, ty: &str| {
         let s = spec.strip_prefix("/dev/").unwrap_or(spec);
-        let dev = s.split('@').next().filter(|d| !d.is_empty());
+        let dev = s.split('@').next();
+        let dev = dev.filter(|d| ty == "hammer2" && !d.is_empty());
         dev.unwrap_or(s).to_string()
     };
+    let fuse = |ty: &str| ty == "fuse" || ty.starts_with("fuse.");
     let image = |n: &str| {
         ["vn", "md"].iter().any(|p| {
             n.strip_prefix(p)
@@ -313,16 +417,33 @@ fn lost(v: &Value) -> Vec<Lost> {
         }
         let (name, why) = if let Some(d) = part(m, "device") {
             let end = |p: &str| p.trim_end_matches('/').to_string();
-            if list("fstab").any(|e| {
-                e.get_str("resolves_to") == Some(&d)
-                    && e.get_str("file").is_some_and(|f| end(f) == end(at))
-            }) {
+            let lines: Vec<&Value> = list("fstab")
+                .filter(|e| {
+                    e.get_str("resolves_to") == Some(&d)
+                        && e.get_str("file").is_some_and(|f| end(f) == end(at))
+                })
+                .collect();
+            let pfs = |e: &Value, key: &str| {
+                let spec = e.get_str(key).filter(|_| ty == "hammer2")?;
+                spec.split_once('@').map(|(_, l)| l.to_string())
+            };
+            let own = pfs(m, "source");
+            let same = |e: &&Value| {
+                let its = pfs(e, "spec");
+                own.is_none() || its.is_none() || own == its
+            };
+            if lines.iter().any(same) {
                 continue;
             }
-            (d, Why::NoLine)
+            let why = if lines.is_empty() {
+                Why::NoLine
+            } else {
+                Why::OtherPfs
+            };
+            (d, why)
         } else {
-            let n = bare(m.get_str("source").unwrap_or_default());
-            let why = if image(&n) {
+            let n = bare(m.get_str("source").unwrap_or_default(), ty);
+            let why = if image(&n) || fuse(ty) {
                 Why::Image
             } else {
                 Why::NoPartition
@@ -335,15 +456,15 @@ fn lost(v: &Value) -> Vec<Lost> {
     let mut swaps: Vec<String> = Vec::new();
     for e in list("swaps").filter(|e| part(e, "device").is_none()) {
         let file = e.get_str("file").unwrap_or_default();
-        let n = bare(file);
+        let n = bare(file, "swap");
         // (Not a file's.)
         if (file.starts_with("/dev/") || disk(&n)) && !image(&n) {
             swaps.push(n);
         }
     }
     for e in list("fstab").filter(|e| part(e, "resolves_to").is_none()) {
-        let n = bare(e.get_str("spec").unwrap_or_default());
         let (file, ty) = (e.get_str("file"), e.get_str("type").unwrap_or_default());
+        let n = bare(e.get_str("spec").unwrap_or_default(), ty);
         let noauto = e
             .get_str("options")
             .is_some_and(|o| o.split(',').any(|o| o == "noauto"));
@@ -360,6 +481,25 @@ fn lost(v: &Value) -> Vec<Lost> {
         add(n, Why::Swap, None);
     }
     out
+}
+
+/// The disk of V that the device N is, or is on; none for a HAMMER2's
+/// several (vbd1s1d:/dev/vbd2s1d), which one disk left out wouldn't settle.
+fn disk_of<'a>(v: &'a Value, n: &str) -> Option<&'a str> {
+    let disks = v.arr_at(&["storage", "disks"]).iter();
+    let mut names = disks.filter_map(|d| d.get_str("name"));
+    names.find(|d| is_on(n, d) && !n.contains(':'))
+}
+
+/// Whether the disk N of L may be left out.
+fn may_leave(l: &Layout, n: &str) -> bool {
+    matches!(crate::load::unmakeable::leave_out(l, n), Some(Ok(_)))
+}
+
+/// Whether the disk N of L has something mounted that load refuses L for.
+pub(crate) fn has_refused(l: &Layout, n: &str) -> bool {
+    let mut lost = lost(&l.v).into_iter().filter(|x| x.why.refused());
+    lost.any(|x| disk_of(&l.v, &x.name) == Some(n))
 }
 
 /// `dump`'s warnings of what is in use in the report V as load refuses V for
@@ -380,14 +520,24 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         d.any(|d| uses_mbr(d) && d.get_str("name").is_some_and(|d| is_on(n, d)))
     };
     let lost = lost(v);
+    let layout = Layout::from_json(v.clone()).ok();
     let lost = lost
         .iter()
         .filter(|l| l.why.refused() && !of_mbr(&l.name))
         .map(|l| {
             let what = l.mounted(false);
+            let leave = layout.as_ref().and_then(|x| Some((x, disk_of(v, &l.name)?)));
+            let leave = leave.filter(|(x, d)| may_leave(x, d)).map_or(String::new(), |(_, d)| {
+                format!("; if it is the backup drive, unmount it for the dump, or leave it out at the restore (bko-holt load --leave-out-disk {d})")
+            });
             if l.why == Why::NoPartition {
                 return format!(
-                    "{what}, but it is no partition that bko-holt can make again: bko-holt load refuses this layout; move its files to a partition bko-holt finds, or unmount it if they aren't wanted, then dump and back up again"
+                    "{what}, but it is no partition that bko-holt can make again: bko-holt load refuses this layout; move its files to a partition bko-holt finds, or unmount it if they aren't wanted, then dump and back up again{leave}"
+                );
+            }
+            if l.why == Why::OtherPfs {
+                return format!(
+                    "{what}, but the line of /etc/fstab for that place names another PFS of it, so a restore would put its files into that one: bko-holt load refuses this layout; make the line name the PFS that is mounted, or mount the one it names, then dump and back up again{leave}"
                 );
             }
             let todo = if l.at.iter().all(|(_, t)| t == "msdos") {
@@ -396,7 +546,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
                 "give it a line there, or unmount it if its files aren't wanted"
             };
             format!(
-                "{what}, but no line of /etc/fstab mounts it there, so a restore would make it again empty and put its files into the filesystem above: bko-holt load refuses this layout; {todo}, then dump and back up again"
+                "{what}, but no line of /etc/fstab mounts it there, so a restore would make it again empty and put its files into the filesystem above: bko-holt load refuses this layout; {todo}, then dump and back up again{leave}"
             )
         });
     mbrs.chain(lost).collect()
@@ -408,9 +558,9 @@ fn lost_notes(v: &Value, was: bool) -> Vec<String> {
     lost(v)
         .iter()
         .filter_map(|l| match l.why {
-            Why::NoPartition | Why::NoLine => None,
+            Why::NoPartition | Why::NoLine | Why::OtherPfs => None,
             Why::Image => Some(format!(
-                "{}, the device of an image file or of memory: a restore doesn't make it, and puts its files into the filesystem above",
+                "{}, the device of an image file, of memory or of a FUSE program: a restore makes nothing of what is behind it, a disk's partition perhaps, and puts its files into the filesystem above",
                 l.mounted(was)
             )),
             Why::Swap => Some(format!(
@@ -446,9 +596,8 @@ fn mounted_fats(v: &Value) -> Vec<(String, String)> {
 /// mounted, but that a restore wouldn't make again and mount, so that its
 /// files, which the backup has, would go into the filesystem above; and a
 /// disk that wasn't read right (`unread`).  Not of a disk that
-/// --leave-out-disk leaves out (OUT), nor, of a partition no fstab line
-/// mounts, one that PAIRS (source, target) has no target for.
-pub fn layout_problems(l: &Layout, out: &[&str], pairs: &[(String, String)]) -> Vec<Problem> {
+/// --leave-out-disk leaves out (OUT).
+pub fn layout_problems(l: &Layout, out: &[&str]) -> Vec<Problem> {
     // DECISION(dfly-lost-mount): what was mounted, and load wouldn't make again and mount, is
     // refused, by hand or by fstab; not an image file's or a CD, nor swap or what only fstab names:
     // no file of the backup is on those alone.
@@ -460,10 +609,6 @@ pub fn layout_problems(l: &Layout, out: &[&str], pairs: &[(String, String)]) -> 
     // than the first is refused on DragonFly, whose kernel uses that MBR's partitions.
     // Alternative: read those. Default, not asked.
     let disks = l.arr(&["storage", "disks"]);
-    let disk_of = |n: &str| {
-        let mut names = disks.iter().filter_map(|d| d.get_str("name"));
-        names.find(|d| is_on(n, d))
-    };
     let bad: Vec<(&str, &str)> = disks
         .iter()
         .filter_map(|d| Some((d.get_str("name")?, unread(&l.v, d)?)))
@@ -476,32 +621,31 @@ pub fn layout_problems(l: &Layout, out: &[&str], pairs: &[(String, String)]) -> 
         .iter()
         .filter(|x| x.why.refused())
         .filter(|x| {
-            disk_of(&x.name).is_none_or(|d| {
-                !out.contains(&d)
-                    && !bad.iter().any(|(b, _)| *b == d)
-                    && (x.why == Why::NoPartition || pairs.iter().any(|(s, _)| s == d))
-            })
+            disk_of(&l.v, &x.name)
+                .is_none_or(|d| !out.contains(&d) && !bad.iter().any(|(b, _)| *b == d))
         })
         .map(|x| {
             let what = x.mounted(true);
-            let text = if x.why == Why::NoPartition {
-                format!(
-                    "{what}, but the dump has no such partition, so it wouldn't be made again, and its files would go into the filesystem above: dump again with this bko-holt, which finds it or says what to do, and back up again; {BY_HAND}"
-                )
-            } else {
-                format!(
-                    "{what}, but no line of the source's /etc/fstab mounts it there, so it would be made again empty, and its files would go into the filesystem above: unmount it on the source or give it such a line (dump says more), then dump and back up again; {BY_HAND}"
-                )
+            let why = match x.why {
+                Why::NoPartition => "but the dump has no such partition, so it wouldn't be made again, and its files would go into the filesystem above: dump again with this bko-holt, which finds it or says what to do, and back up again",
+                Why::OtherPfs => "but the line of the source's /etc/fstab for that place names another PFS of it, so its files would go into that one: make the line name the PFS that was mounted, then dump and back up again",
+                _ => "but no line of the source's /etc/fstab mounts it there, so it would be made again empty, and its files would go into the filesystem above: unmount it on the source or give it such a line (dump says more), then dump and back up again",
             };
+            let leave = disk_of(&l.v, &x.name).filter(|d| may_leave(l, d));
+            let leave = leave.map_or(String::new(), |d| {
+                format!(
+                    "; or leave its disk out, a backup drive say (--leave-out-disk {d}): the plan then tells where what the backup has of it goes"
+                )
+            });
+            let text = format!("{what}, {why}{leave}; {BY_HAND}");
             problem(&x.name, text)
         })
         .collect();
     problems.extend(bad.iter().map(|(d, why)| {
-        let leave = match crate::load::unmakeable::leave_out(l, d) {
-            Some(Ok(_)) => {
-                format!(" if nothing on it is wanted, leave it out (--leave-out-disk {d});")
-            }
-            _ => String::new(),
+        let leave = if may_leave(l, d) {
+            format!(" if nothing on it is wanted, leave it out (--leave-out-disk {d});")
+        } else {
+            String::new()
         };
         problem(d, format!("{d}: {why};{leave} {BY_HAND}"))
     }));
@@ -1365,10 +1509,8 @@ mod tests {
         );
     }
 
-    /// `layout_problems` with every disk restored.
     fn problems(l: &Layout) -> Vec<Problem> {
-        let pair = |d: &crate::load::layout::Disk| (d.name.clone(), "x".to_string());
-        layout_problems(l, &[], &l.disks.iter().map(pair).collect::<Vec<_>>())
+        layout_problems(l, &[])
     }
 
     /// What a disk that dump reads no label of leaves out: a filesystem
@@ -1469,6 +1611,7 @@ mod tests {
             ("/dev/mapper/data", "hammer2", None),
             ("@GONE", "hammer2", None),
             ("DATA", "hammer", None),
+            ("/dev/vbd0s1e:/dev/vbd1s1d@TWO", "hammer2", None),
             ("/dev/by-label/X", "ufs", None),
             ("/dev/vinum/v1", "ufs", None),
             ("/dev/vg0/lv", "ext2fs", None),
@@ -1488,11 +1631,17 @@ mod tests {
             ("/dev/cd0", "/cd", "cd9660", None),
             ("/dev/cd0", "/dvd", "udf", None),
             ("/dev/vn0s1a", "/img", "ufs", None),
+            ("/dev/fuse0", "/ntfs", "fuse", None),
+            ("me@nas:/data", "/s3", "fuse.s3fs", None),
+            ("/dev/fuse1", "/ssh", "fuse.sshfs", None),
         ]);
         assert_eq!(dump_warnings(&v), Vec::<String>::new());
         let notes = lost_notes(&v, false);
-        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(notes[0].starts_with("vn0s1a: /img (ufs) is mounted from it"));
+        // A FUSE program's own name for its mount isn't cut at an @.
+        assert!(notes[1].starts_with("fuse0: /ntfs (fuse) is"));
+        assert!(notes[2].starts_with("me@nas:/data: /s3 (fuse.s3fs) is"));
         assert_eq!(problems(&Layout::from_json(v).unwrap()).len(), 0);
     }
 
@@ -1604,9 +1753,107 @@ mod tests {
         let p = problems(&l);
         assert_eq!(p.len(), 2, "{p:?}");
         assert!(p.iter().all(|p| p.code == ProblemCode::LayoutInconsistent));
-        let pairs = vec![("vbd0".to_string(), "x".to_string())];
-        assert_eq!(layout_problems(&l, &[], &[]).len(), 0);
-        assert_eq!(layout_problems(&l, &["vbd0"], &pairs).len(), 0);
+        assert_eq!(layout_problems(&l, &["vbd0"]).len(), 0);
+    }
+
+    /// A HAMMER2 where fstab's line names another PFS of it (a system started
+    /// from a snapshot): its files would go into that one.  Refused, but not
+    /// where the line names none.
+    #[test]
+    fn a_pfs_that_fstab_does_not_name() {
+        let with = |spec: &str| {
+            let mut v = with_mounts(&[]);
+            assert_eq!(
+                v.str_at(&["storage", "mounts", "0", "source"]),
+                Some("vbd0s1d@ROOT")
+            );
+            v.at_mut(&["storage", "mounts", "0"])
+                .unwrap()
+                .put("source", spec);
+            v
+        };
+        assert_eq!(dump_warnings(&with("vbd0s1d")), Vec::<String>::new());
+        let v = with("vbd0s1d@ROOT.1");
+        let says = "vbd0s1d: / (hammer2) is mounted from it, but the line of /etc/fstab for that place names another PFS";
+        let warned = dump_warnings(&v);
+        assert_eq!(warned.len(), 1);
+        assert!(warned[0].starts_with(says), "{warned:?}");
+        assert!(!warned[0].contains("--leave-out-disk"), "{warned:?}");
+        let p = problems(&Layout::from_json(v).unwrap());
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.contains("names another PFS of it"), "{p:?}");
+        assert!(!p[0].text.contains("--leave-out-disk"), "{p:?}");
+    }
+
+    /// A backup drive that was mounted by hand for the dump, with a partition
+    /// or whole: refused, but it can be left out, as both messages say, and
+    /// the plan tells where the backup's files of it go.  Not the system's
+    /// own disk.
+    #[test]
+    fn a_backup_drive_can_be_left_out() {
+        for (dev, img) in [
+            ("vbd1s3", gpt_disk(crate::parttable::MS_BASIC_DATA)),
+            ("vbd1", vec![0; 16 << 20]),
+        ] {
+            let t = crate::testutil::Tree::new("dfly-usb");
+            let fstab = "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\n";
+            let runner = dfly_runner(&t, crate::sys::FakeRunner::default())
+                .with("sysctl -n kern.disks", "vbd0 vbd1\n")
+                .with(
+                    "diskinfo /dev/vbd1",
+                    "/dev/vbd1 blksize=512 offset=0x0 size=0x1000000\n",
+                )
+                .with(
+                    "mount -p",
+                    &format!("{fstab}/dev/{dev}\t/mnt/usb\tufs\trw\t0 0\n"),
+                );
+            t.file("/dev/vbd1", img);
+            t.file("/etc/fstab", fstab);
+            let v = dfly_report(&Sys::new(t.root(), Box::new(runner), true));
+            let warned = dump_warnings(&v);
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(warned[0].contains("unmount it for the dump, or leave it out at the restore (bko-holt load --leave-out-disk vbd1)"), "{warned:?}");
+            let l = Layout::from_json(v).unwrap();
+            let p = problems(&l);
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert!(p[0].text.contains("(--leave-out-disk vbd1)"), "{p:?}");
+            // (Not where a second disk has the rest of it.)
+            assert_eq!(disk_of(&l.v, "vbd1s1d:/dev/vbd2s1d"), None);
+            let left = l.leave_out_disks(&["vbd1".to_string()]);
+            assert_eq!(left.problems, Vec::<String>::new());
+            assert!(
+                left.notes[0].contains(
+                    "what the backup has under /mnt/usb is restored into the filesystem above"
+                ),
+                "{:?}",
+                left.notes
+            );
+            assert_eq!(layout_problems(&l, &["vbd1"]).len(), 0);
+            let own = l.leave_out_disks(&["vbd0".to_string()]);
+            assert_eq!(own.problems.len(), 1);
+        }
+    }
+
+    /// `dmsetup deps` as 6.4.2 prints it, and the numbers its stat(1) has for
+    /// the devices: the minor one is the same, the major one isn't.
+    #[test]
+    fn dmsetups_deps() {
+        let deps = "1 dependencies\t: (0, 504430607)\n";
+        assert_eq!(parse_deps(deps), Some(vec![504_430_607]));
+        // /dev/vbd1, mapper/bk and vbd2s1d.
+        assert_eq!(minor(504_437_263), 504_430_607);
+        assert_eq!(minor(504_439_559), 504_430_599);
+        assert_eq!(minor(0x1a13 | 0x20000), 131_091);
+        let two = "2 dependencies\t: (0, 131091) (0, 7)\n";
+        assert_eq!(parse_deps(two), Some(vec![131_091, 7]));
+        for bad in [
+            "",
+            "0 dependencies\t:\n",
+            "2 dependencies\t: (0, 7)\n",
+            "1 dependencies\t: (vbd1)\n",
+        ] {
+            assert_eq!(parse_deps(bad), None, "{bad}");
+        }
     }
 
     /// An old filesystem's signature under a slice's disklabel64 is no
@@ -1683,7 +1930,7 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].text.starts_with(says), "{p:?}");
         assert!(p[0].text.contains("--leave-out-disk vbd1"), "{p:?}");
-        assert_eq!(layout_problems(&l, &["vbd1"], &[]).len(), 0);
+        assert_eq!(layout_problems(&l, &["vbd1"]).len(), 0);
     }
 
     /// Started by UEFI, but no answer from efibootmgr: a warning and the
@@ -2263,7 +2510,7 @@ mod tests {
         let left = l.leave_out_disks(&["vbd1".to_string()]);
         assert_eq!(left.problems, Vec::<String>::new());
         assert_eq!(left.layout.disks.len(), 1);
-        assert_eq!(layout_problems(&l, &["vbd1"], &[]).len(), 0);
+        assert_eq!(layout_problems(&l, &["vbd1"]).len(), 0);
     }
 
     /// An unmounted ESP too big to keep comes back empty, as nothing puts

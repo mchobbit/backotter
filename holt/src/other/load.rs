@@ -457,38 +457,83 @@ fn no_disks_own(spec: &str) -> bool {
     })
 }
 
-/// What is mounted or swap on `DragonFly` from a disk, but from none that scan
-/// found it on (PLACED): a name with no device number here, a HAMMER1's label,
-/// a volume.  Of /dev/mapper/NAME, a disk of its own there, nothing says which
-/// disks are under it.
-fn dfly_stray(
-    mounts: &[mounts::FstabEntry],
-    swaps: &[String],
-    placed: &[String],
-) -> Option<String> {
-    // DECISION(dfly-use-unknown): on DragonFly, something in use that no disk here is found for
-    // (an opened /dev/mapper volume always) refuses every target, with --erase too: any may hold it.
-    // Alternative: go on, or guess the disk by what is on it. Default, not asked.
-    let stray = |spec: &str| {
-        let dev = spec.split('@').next().unwrap_or(spec);
-        !no_disks_own(dev)
-            && (!placed.iter().any(|p| p == dev)
-                || dev.trim_start_matches("/dev/").starts_with("mapper/"))
-    };
-    let on_a_disk = |ty: &str| {
-        crate::load::unrecognised::needs_fs(ty)
-            && !matches!(ty, "cd9660" | "udf")
-            && !ty.starts_with("fuse")
-    };
-    let mounted = mounts
-        .iter()
-        .find(|m| on_a_disk(&m.vfstype) && stray(&m.spec))
-        .map(|m| format!("{} is mounted at {}", m.spec, m.file));
-    let swap = swaps.iter().find(|s| s.starts_with("/dev/") && stray(s));
-    let what = mounted.or_else(|| swap.map(|s| format!("{s} is in use as swap")))?;
-    Some(format!(
-        "{what}, and bko-holt can't tell which disk that is on (take it out of use, or use it by its disk's own name)"
-    ))
+/// What is in use on `DragonFly`, by device.
+struct DflyUse {
+    mounts: Vec<mounts::FstabEntry>,
+    swaps: Vec<String>,
+    /// A device of each mount and swap from a disk, and what to say where
+    /// that is on no disk here.
+    from: Vec<(String, String)>,
+    /// The same of the first whose devices can't be told.
+    unknown: Option<String>,
+}
+
+impl DflyUse {
+    /// MOUNTS and SWAPS, each once for every device it is on
+    /// (`dfly::devices`).
+    fn read(sys: &Sys, mounts: &[mounts::FstabEntry], swaps: &[String]) -> Self {
+        let on_a_disk = |ty: &str| {
+            crate::load::unrecognised::needs_fs(ty)
+                && !matches!(ty, "cd9660" | "udf")
+                && !ty.starts_with("fuse")
+        };
+        let mut out = Self {
+            mounts: Vec::new(),
+            swaps: Vec::new(),
+            from: Vec::new(),
+            unknown: None,
+        };
+        let mut split = |spec: &str, ty: &str, used: String| -> Vec<String> {
+            let todo = if spec.starts_with('@') {
+                "mount it by its device's full name, such as /dev/da1s1d@LABEL"
+            } else if ty == "hammer" {
+                "unmount it: a HAMMER1's mount shows only its label"
+            } else {
+                "take it out of use, or use it by its disk's own name"
+            };
+            let says =
+                format!("{spec} is {used}, and bko-holt can't tell which disk that is on ({todo})");
+            let Some(devices) = super::dfly::devices(sys, spec, ty == "hammer2") else {
+                out.unknown.get_or_insert(says);
+                return vec![spec.to_string()];
+            };
+            let from = devices.iter().map(|d| (d.clone(), says.clone()));
+            out.from.extend(from);
+            devices
+        };
+        for m in mounts {
+            if !on_a_disk(&m.vfstype) {
+                out.mounts.push(m.clone());
+                continue;
+            }
+            let on = split(&m.spec, &m.vfstype, format!("mounted at {}", m.file));
+            out.mounts.extend(
+                on.into_iter()
+                    .map(|spec| mounts::FstabEntry { spec, ..m.clone() }),
+            );
+        }
+        for s in swaps {
+            if s.starts_with("/dev/") {
+                out.swaps.extend(split(s, "swap", "in use as swap".into()));
+            } else {
+                out.swaps.push(s.clone());
+            }
+        }
+        out
+    }
+
+    /// Why the use of every disk here is unknown, if it is: something in use
+    /// whose disk isn't known, as none that scan found it on (PLACED).
+    fn stray(self, placed: &[String]) -> Option<String> {
+        // DECISION(dfly-use-unknown): on DragonFly, something in use that no disk here is found for
+        // (a HAMMER1, whose mount shows its label; a /dev/mapper volume where dmsetup gives no
+        // answer) refuses every target, with --erase too: any may hold it.
+        // Alternative: go on, or guess the disk by what is on it. Default, not asked.
+        let mut from = self.from.into_iter();
+        let stray = |d: &str| !no_disks_own(d) && !placed.iter().any(|p| p == d);
+        self.unknown
+            .or_else(|| from.find(|(d, _)| stray(d)).map(|(_, says)| says))
+    }
 }
 
 /// Whether W is the unit PREFIX followed by its number (cgd0, raid1).
@@ -630,6 +675,10 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
     }
     let mut stacked = Stacked::read(sys, fam);
     let mut no_listing = stacked.no_answer.take();
+    let dfly = (fam == Family::DragonFly).then(|| DflyUse::read(sys, &mount_list, &swaps));
+    let (on_disks, swap_on) = dfly
+        .as_ref()
+        .map_or((&mount_list, &swaps), |u| (&u.mounts, &u.swaps));
     // The mounted devices and swap that a disk here holds.
     let mut placed: Vec<String> = Vec::new();
     let mut seen: Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)> = Vec::new();
@@ -810,7 +859,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         let mut in_use = Vec::new();
         let mut holds_root = false;
         let mut mounted = Vec::new();
-        for m in &mount_list
+        for m in &on_disks
             .iter()
             .map(|m| {
                 // DragonFly's HAMMER2 PFS (vbd0s1d@ROOT) is its device's; Haiku
@@ -859,7 +908,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 in_use.push(format!("{dev} is mounted at {}", m.file));
             }
         }
-        for sw in &swaps {
+        for sw in swap_on {
             if let Some(dev) = freebsd::resolve(sw, &rseen)
                 .or_else(|| {
                     sw.strip_prefix("/dev/dsk/")
@@ -935,9 +984,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         .chain(pool_paths.iter().flat_map(|(_, v)| v).map(String::as_str));
     let adrift =
         used.any(|s| s.starts_with("/dev/") && !no_disks_own(s) && !placed.iter().any(|p| p == s));
-    let stray = (fam == Family::DragonFly)
-        .then(|| dfly_stray(&mount_list, &swaps, &placed))
-        .flatten();
+    let stray = dfly.and_then(|u| u.stray(&placed));
     let every = no_mounts
         .or(no_swaps)
         .or(stray)
@@ -4290,6 +4337,134 @@ mod tests {
             assert_eq!(da2.0, Some("use_unknown"), "{mount}");
         }
         assert_eq!(scan("", "", disks), (free.clone(), free));
+    }
+
+    /// What `DragonFly` 6.4.2 has of volumes on several devices, for a backup
+    /// at /mnt/usb: the disks under it are in use, and the others are free.
+    /// The formats of dmsetup's answers are a real system's; the nodes are
+    /// links to real devices, for their numbers.
+    #[test]
+    fn dragonfly_disks_under_a_volume() {
+        use std::os::unix::fs::MetadataExt;
+        let deps = |real: &str| {
+            let r = std::fs::metadata(real).unwrap().rdev() & 0xffff_00ff;
+            (r, format!("1 dependencies\t: (0, {r})\n"))
+        };
+        let scan = |mounts: &str, dm: &[(&str, &str)]| {
+            let t = Tree::new("other-load-dm");
+            // (da3's number is da1's, as another driver's first disk has.)
+            t.symlink("/dev/da1s1", "/dev/null")
+                .symlink("/dev/da3s1", "/dev/null")
+                .symlink("/dev/da2s1d", "/dev/zero")
+                .symlink("/dev/mapper/bk", "/dev/full")
+                .symlink("/dev/vg/lv", "/dev/random")
+                .symlink("/dev/mapper/vg-lv", "/dev/random");
+            let disks = "mapper/bk mapper/vg-lv vbd0 da1 da2 da3 da4";
+            let mut r = FakeRunner::default()
+                .with("sysctl -n kern.disks", disks)
+                .with("swapctl -l", "")
+                .with(
+                    "mount -p",
+                    &format!("/dev/vbd0s1a\t/\tufs\trw\t0 0\n{mounts}"),
+                );
+            for n in disks.split_whitespace() {
+                r = r.with(
+                    &format!("diskinfo /dev/{n}"),
+                    &format!("/dev/{n} blksize=512 offset=0x0 size=0x100000\n"),
+                );
+            }
+            for (cmd, out) in dm {
+                r = r.with(cmd, out);
+            }
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let got = refusals_with_repo(&s, Family::DragonFly, "/mnt/usb/repo");
+            ["da1", "da2", "da3", "da4"].map(|d| code_of(&got, d).0)
+        };
+        let (drive, unknown) = (Some("backup_drive"), Some("use_unknown"));
+        let bk = "/dev/mapper/bk\t/mnt/usb\tufs\trw\t0 0\n";
+        let (null, on_da1) = deps("/dev/null");
+        let crypt = "0 4192248 crypt aes-cbc-essiv:sha256 0000 0 /dev/da1s1 2056\n";
+        let bk_deps = ("dmsetup deps /dev/mapper/bk", on_da1.as_str());
+        let bk_table = ("dmsetup table /dev/mapper/bk", crypt);
+        // LUKS: the table names the device.
+        assert_eq!(scan(bk, &[bk_deps, bk_table]), [drive, None, None, None]);
+        // LVM's table has only the number, here two disks': both.
+        let linear = format!("0 1024000 linear 0:{null} 384\n");
+        let by_number = [bk_deps, ("dmsetup table /dev/mapper/bk", &linear)];
+        assert_eq!(scan(bk, &by_number), [drive, None, drive, None]);
+        // A volume of LVM's by its link, on that LUKS one.
+        let lv = "/dev/vg/lv@DATA\t/mnt/usb\thammer2\trw\t0 0\n";
+        let (full, on_bk) = deps("/dev/full");
+        let linear = format!("0 1024000 linear 0:{full} 384\n");
+        let stacked = [
+            bk_deps,
+            bk_table,
+            ("dmsetup deps /dev/mapper/vg-lv", &on_bk),
+            ("dmsetup table /dev/mapper/vg-lv", &linear),
+        ];
+        assert_eq!(scan(lv, &stacked), [drive, None, None, None]);
+        // No answer, or a device that is on no disk here: any may be under it.
+        assert_eq!(scan(bk, &[]), [unknown; 4]);
+        let gone = [
+            ("dmsetup deps /dev/mapper/bk", "1 dependencies\t: (0, 99)\n"),
+            bk_table,
+        ];
+        assert_eq!(scan(bk, &gone), [unknown; 4]);
+        // A HAMMER2 on two disks, and one of whose disks isn't here.
+        for two in ["/dev/da1s1:/dev/da2s1d@DATA", "da1s1:da2s1d@DATA"] {
+            let two = format!("{two}\t/mnt/usb\thammer2\trw\t0 0\n");
+            assert_eq!(scan(&two, &[]), [drive, drive, None, None]);
+        }
+        let two = "/dev/da1s1:/dev/da9s1d@DATA\t/mnt/usb\thammer2\trw\t0 0\n";
+        assert_eq!(scan(two, &[])[1..], [unknown; 3]);
+    }
+
+    /// The refusal for a HAMMER2 mounted by its label alone says how to mount
+    /// it.
+    #[test]
+    fn dragonfly_a_label_alone_is_refused_with_the_way_out() {
+        let t = Tree::new("other-load-label");
+        let r = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vbd0 da1")
+            .with(
+                "diskinfo /dev/vbd0",
+                "/dev/vbd0 blksize=512 offset=0x0 size=0x100000\n",
+            )
+            .with(
+                "diskinfo /dev/da1",
+                "/dev/da1 blksize=512 offset=0x0 size=0x100000\n",
+            )
+            .with("swapctl -l", "")
+            .with(
+                "mount -p",
+                "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\n@HOME\t/h\thammer2\trw\t0 0\n",
+            );
+        let o = match crate::load::parse_args(&["l.json".into()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let s = scan(
+            &Sys::new(t.root(), Box::new(r), true),
+            Family::DragonFly,
+            &o,
+            &[],
+        );
+        let why = s.disk("da1").unwrap().use_unknown.clone().unwrap();
+        assert!(why.starts_with("@HOME is mounted at /h, and"), "{why}");
+        assert!(why.contains("mount it by its device's full name"), "{why}");
+        // A HAMMER1 has no such name.
+        let m = mounts::FstabEntry {
+            spec: "DATA".into(),
+            file: "/h".into(),
+            vfstype: "hammer".into(),
+            options: String::new(),
+            freq: 0,
+            passno: 0,
+        };
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let why = DflyUse::read(&sys, &[m], &[]).stray(&[]).unwrap();
+        assert!(why.starts_with("DATA is mounted at /h, and"), "{why}");
+        assert!(why.contains("(unmount it: a HAMMER1's"), "{why}");
     }
 
     /// A listing without an answer isn't "nothing is in use" (audit

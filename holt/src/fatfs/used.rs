@@ -41,15 +41,19 @@ pub struct Used {
     pub spans: Vec<(u64, u64)>,
 }
 
+/// A bit for each cluster, by its number.
 struct Bits(Vec<u64>);
 
 impl Bits {
+    /// Bits 0 to N - 1, all clear.
     fn new(n: usize) -> Self {
         Self(vec![0; n.div_ceil(64)])
     }
+
     fn get(&self, i: usize) -> bool {
         self.0.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 == 1)
     }
+
     fn set(&mut self, i: usize) {
         if let Some(w) = self.0.get_mut(i / 64) {
             *w |= 1 << (i % 64);
@@ -58,27 +62,26 @@ impl Bits {
 }
 
 /// Cluster C's entry in FAT (one copy's bytes): None past its end.
-/// FAT32's top 4 bits are reserved, and masked off.
 fn entry(kind: Kind, fat: &[u8], c: usize) -> Option<u32> {
+    // autorewritten
+    let word = |at: usize| {
+        let bytes = fat.get(at..)?.first_chunk()?;
+        Some(u32::from(u16::from_le_bytes(*bytes)))
+    };
     match kind {
-        Kind::Fat12 => {
-            let o = c.checked_add(c / 2)?;
-            let x = u32::from(*fat.get(o)?) | (u32::from(*fat.get(o.checked_add(1)?)?) << 8);
-            Some(if c % 2 == 0 { x & 0xfff } else { x >> 4 })
-        }
-        Kind::Fat16 => {
-            let o = c.checked_mul(2)?;
-            Some(u32::from(*fat.get(o)?) | (u32::from(*fat.get(o.checked_add(1)?)?) << 8))
-        }
+        // Two entries share three bytes: the even one has the low 12 bits.
+        Kind::Fat12 if c % 2 == 0 => Some(word(c + c / 2)? & 0xfff),
+        Kind::Fat12 => Some(word(c + c / 2)? >> 4),
+        Kind::Fat16 => word(c * 2),
         Kind::Fat32 => {
-            let o = c.checked_mul(4)?;
-            let b: [u8; 4] = fat.get(o..o.checked_add(4)?)?.try_into().ok()?;
-            Some(u32::from_le_bytes(b) & 0x0fff_ffff)
+            let bytes = fat.get(c * 4..)?.first_chunk()?;
+            // The top 4 bits are reserved.
+            Some(u32::from_le_bytes(*bytes) & 0x0fff_ffff)
         }
     }
 }
 
-/// The bad-cluster mark and the least end-of-chain value.
+/// The bad-cluster mark and the least end-of-chain mark.
 fn marks(kind: Kind) -> (u32, u32) {
     match kind {
         Kind::Fat12 => (0xff7, 0xff8),
@@ -87,24 +90,23 @@ fn marks(kind: Kind) -> (u32, u32) {
     }
 }
 
-/// FAT copy K of V (its first NEED bytes), read in `STEP` reads.
+/// The first NEED bytes of V's FAT copy K (from 0), read in `STEP`s.
 fn read_fat(v: &Volume<'_>, k: u64, need: u64) -> Result<Vec<u8>, String> {
-    let at = k
-        .checked_mul(v.fat_bytes)
-        .and_then(|o| o.checked_add(v.fat_start))
-        .ok_or("its FAT's offset overflows")?;
-    let mut out = Vec::with_capacity(need as usize);
-    let mut off = 0u64;
-    while off < need {
-        let n = STEP.min(need - off);
-        let b = v
+    // autorewritten
+    // Can't overflow: at most 4 copies, of a 32-bit number of sectors each.
+    let start = v.fat_start + k * v.fat_bytes;
+    let mut fat = Vec::with_capacity(need as usize);
+    let mut done = 0;
+    while done < need {
+        let len = STEP.min(need - done);
+        let piece = v
             .src
-            .read_exact_at(at + off, n as usize)
+            .read_exact_at(start + done, len as usize)
             .ok_or_else(|| format!("FAT {k} can't be read"))?;
-        out.extend_from_slice(&b);
-        off += n;
+        fat.extend_from_slice(&piece);
+        done += len;
     }
-    Ok(out)
+    Ok(fat)
 }
 
 /// SRC's used spans, or why it isn't a FAT volume this can tell them of.

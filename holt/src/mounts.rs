@@ -600,7 +600,7 @@ pub struct Swap {
     pub priority: i64,
 }
 
-/// One entry of OpenRC's /etc/conf.d/dmcrypt (sys-fs/cryptsetup's
+/// One entry of `OpenRC`'s /etc/conf.d/dmcrypt (sys-fs/cryptsetup's
 /// `dmcrypt` service, Gentoo's and Alpine's): a `target=` (or `swap=`)
 /// line and the settings after it, up to the next one.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -626,7 +626,8 @@ pub struct DmcryptEntry {
 }
 
 /// The settings dmcrypt reads that change nothing about the volumes
-/// (timeouts, gpg's options, mount hooks, OpenRC's own `rc_` ones).
+/// (timeouts, gpg's options, mount hooks); `OpenRC`'s own `rc_` ones don't
+/// either.
 const DMCRYPT_OTHER: &[&str] = &[
     "dmcrypt_key_timeout",
     "dmcrypt_max_timeout",
@@ -637,80 +638,74 @@ const DMCRYPT_OTHER: &[&str] = &[
     "wait",
 ];
 
-/// A shell word's value: quotes taken off, a trailing comment after an
-/// unquoted value dropped.  None for what isn't one plain word (`$`,
-/// backquotes, an unclosed quote): dmcrypt evals each line, and that is
-/// shell this reader won't guess at.
-fn shell_value(v: &str) -> Option<String> {
-    let v = v.trim();
-    let (body, rest) = match v.chars().next() {
-        Some(q @ ('\'' | '"')) => {
-            let end = v[1..].find(q)? + 1;
-            (&v[1..end], v[end + 1..].trim())
-        }
-        _ => match v.find(char::is_whitespace) {
-            Some(i) => (&v[..i], v[i..].trim()),
-            None => (v, ""),
-        },
-    };
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return None;
-    }
-    if v.starts_with('\'') {
-        return Some(body.to_string());
-    }
-    (!body.contains(['$', '`', '\\'])).then(|| body.to_string())
-}
-
 /// /etc/conf.d/dmcrypt, read as dmcrypt reads it (one line at a time, a
 /// `target=` or `swap=` line starting an entry) but never run: the
 /// entries, and the lines that are neither blank, a comment, nor one of
 /// the plain settings dmcrypt knows (said, not guessed at).
 pub fn parse_dmcrypt(text: &str) -> (Vec<DmcryptEntry>, Vec<String>) {
-    let mut out: Vec<DmcryptEntry> = Vec::new();
+    // autorewritten
+    let mut entries = Vec::new();
     let mut other = Vec::new();
-    for line in text.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parsed = l
-            .split_once('=')
-            .filter(|(k, _)| {
-                !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-            })
-            .and_then(|(k, v)| shell_value(v).map(|v| (k, v)));
-        let Some((k, v)) = parsed else {
-            other.push(l.to_string());
-            continue;
-        };
-        let v = (!v.is_empty()).then_some(v);
-        match k {
-            "target" | "swap" => out.push(DmcryptEntry {
-                name: v.unwrap_or_default(),
-                swap: k == "swap",
-                ..DmcryptEntry::default()
-            }),
-            "source" | "key" | "header" | "loop_file" | "remdev" | "options" => {
-                let Some(e) = out.last_mut() else {
-                    other.push(l.to_string());
-                    continue;
-                };
-                let slot = match k {
-                    "source" => &mut e.source,
-                    "key" => &mut e.key,
-                    "header" => &mut e.header,
-                    "loop_file" => &mut e.loop_file,
-                    "remdev" => &mut e.remdev,
-                    _ => &mut e.options,
-                };
-                *slot = v;
-            }
-            _ if DMCRYPT_OTHER.contains(&k) || k.starts_with("rc_") => {}
-            _ => other.push(l.to_string()),
+        if take_setting(line, &mut entries).is_none() {
+            other.push(line.to_string());
         }
     }
-    (out, other)
+    (entries, other)
+}
+
+/// Takes LINE's setting into ENTRIES.  None, and nothing done, for a line that
+/// isn't a plain setting dmcrypt knows, or is one of an entry before there is
+/// any.
+fn take_setting(line: &str, entries: &mut Vec<DmcryptEntry>) -> Option<()> {
+    // autorewritten
+    let (name, value) = line.split_once('=')?;
+    if !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return None;
+    }
+    // An empty value is as good as none, and undoes an earlier one.
+    let value = Some(shell_value(value)?).filter(|v| !v.is_empty());
+    let slot = match name {
+        "target" | "swap" => {
+            entries.push(DmcryptEntry {
+                name: value.unwrap_or_default(),
+                swap: name == "swap",
+                ..DmcryptEntry::default()
+            });
+            return Some(());
+        }
+        "source" => &mut entries.last_mut()?.source,
+        "key" => &mut entries.last_mut()?.key,
+        "header" => &mut entries.last_mut()?.header,
+        "loop_file" => &mut entries.last_mut()?.loop_file,
+        "remdev" => &mut entries.last_mut()?.remdev,
+        "options" => &mut entries.last_mut()?.options,
+        _ if DMCRYPT_OTHER.contains(&name) || name.starts_with("rc_") => return Some(()),
+        _ => return None,
+    };
+    *slot = value;
+    Some(())
+}
+
+/// A shell word's value: quotes taken off, a trailing comment dropped.  None
+/// for what isn't one plain word (`$`, backquotes, an unclosed quote): dmcrypt
+/// evals each line, and that is shell this reader won't guess at.
+fn shell_value(v: &str) -> Option<String> {
+    // autorewritten
+    let v = v.trim();
+    let quote = v.chars().next().filter(|c| matches!(c, '\'' | '"'));
+    let (word, rest) = match quote {
+        Some(q) => v[1..].split_once(q)?,
+        None => v.split_at(v.find(char::is_whitespace).unwrap_or(v.len())),
+    };
+    let rest = rest.trim_start();
+    let alone = rest.is_empty() || rest.starts_with('#');
+    // In single quotes the shell takes every character as it is.
+    let plain = quote == Some('\'') || !word.contains(['$', '`', '\\']);
+    (alone && plain).then(|| word.to_string())
 }
 
 impl DmcryptEntry {
@@ -720,18 +715,18 @@ impl DmcryptEntry {
     /// after it.  dmcrypt knows only `reg` and `gpg` (`key_mode_known`);
     /// a key on a removable device is `remdev=`'s, not a mode.
     pub fn key_path_mode(&self) -> Option<(&str, &str)> {
-        let k = self.key.as_deref()?;
-        Some(match k.rsplit_once(':') {
-            Some((p, "")) => (p, "reg"),
-            Some((p, m)) => (p, m),
-            None => (k, "reg"),
+        let key = self.key.as_deref()?;
+        Some(match key.rsplit_once(':') {
+            None => (key, "reg"),
+            Some((path, "")) => (path, "reg"),
+            Some(path_mode) => path_mode,
         })
     }
 
     /// Whether dmcrypt knows `key=`'s mode (no key: nothing to know).
     pub fn key_mode_known(&self) -> bool {
         self.key_path_mode()
-            .is_none_or(|(_, m)| matches!(m, "reg" | "gpg"))
+            .is_none_or(|(_, mode)| matches!(mode, "reg" | "gpg"))
     }
 
     /// `key_file` in crypttab's shape: the path of a `reg` key on the
@@ -740,13 +735,12 @@ impl DmcryptEntry {
     /// mode dmcrypt refuses as written.  Only the first is a file the
     /// restore makes a keyslot of: the others hold a `:`.
     fn crypttab_key(&self) -> Option<String> {
-        let k = self.key.as_deref()?;
-        let (p, m) = self.key_path_mode()?;
-        Some(match (m, self.remdev.as_deref()) {
-            ("reg" | "gpg", Some(r)) => format!("{p}:{r}"),
-            ("reg", None) => p.to_string(),
-            _ => k.to_string(),
-        })
+        let (path, mode) = self.key_path_mode()?;
+        match (mode, &self.remdev) {
+            ("reg" | "gpg", Some(device)) => Some(format!("{path}:{device}")),
+            ("reg", None) => Some(path.to_string()),
+            _ => self.key.clone(),
+        }
     }
 
     /// The entry as crypttab's are (`name`, `device`, `key_file`,
@@ -759,13 +753,15 @@ impl DmcryptEntry {
     /// `key_file` is `crypttab_key`'s.  `options` is `swap` for a `swap=`
     /// entry, as crypttab's would say.
     pub fn to_json(&self, resolves_to: Option<&str>, key_present: Option<bool>) -> Value {
+        // autorewritten
+        let (key_path, key_mode) = self.key_path_mode().unzip();
         Obj::new()
             .set("name", self.name.as_str())
             .set("type", if self.swap { "swap" } else { "target" })
             .set("device", self.source.as_deref())
             .set("key_file", self.crypttab_key())
-            .set("key_path", self.key_path_mode().map(|(p, _)| p))
-            .set("key_mode", self.key_path_mode().map(|(_, m)| m))
+            .set("key_path", key_path)
+            .set("key_mode", key_mode)
             .set("key_present", key_present)
             .set("header", self.header.as_deref())
             .set("loop_file", self.loop_file.as_deref())

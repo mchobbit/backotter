@@ -357,62 +357,61 @@ type Numbers = [Option<u64>; 4];
 /// words in a row that are some, the last with a `%`, and have a path after
 /// them.
 fn df_row(line: &str) -> Option<(&str, Numbers, &str)> {
-    let number = |w: &str| match w {
+    // autorewritten
+    // Each word, and where it starts.
+    let mut words = Vec::new();
+    let mut at = 0;
+    // `[' ']` is quicker than `' '`, whose search takes long to start: words are short.
+    for word in line.split([' ']) {
+        if !word.is_empty() {
+            words.push((at, word));
+        }
+        at += word.len() + 1;
+    }
+    let number = |word: &str, unit: &str| match word {
         "-" => Some(None),
-        _ => w.parse().ok().map(Some),
+        _ => word.strip_suffix(unit)?.parse().ok().map(Some),
     };
-    let mut starts = Vec::new();
-    let mut before = ' ';
-    for (i, c) in line.char_indices() {
-        if before == ' ' && c != ' ' {
-            starts.push(i);
-        }
-        before = c;
-    }
-    let word = |k: usize| line[starts[k]..].split(' ').next().unwrap_or_default();
-    for k in 1..starts.len().saturating_sub(4) {
-        let numbers = (number(word(k)), number(word(k + 1)), number(word(k + 2)));
-        let (Some(a), Some(b), Some(c)) = numbers else {
-            continue;
+    // The first word is the device's.
+    words.windows(5).skip(1).find_map(|five| {
+        let &[(start, all), (_, used), (_, free), (_, percent), (end, _)] = five else {
+            return None;
         };
-        let share = word(k + 3);
-        let digits = share.strip_suffix('%').unwrap_or_default();
-        let percent = digits.parse::<u64>().ok();
-        let target = &line[starts[k + 4]..];
-        if (share == "-" || percent.is_some()) && target.starts_with('/') {
-            let numbers = [a, b, c, percent];
-            return Some((line[..starts[k]].trim_end(), numbers, target));
-        }
-    }
-    None
+        let numbers = [
+            number(all, "")?,
+            number(used, "")?,
+            number(free, "")?,
+            number(percent, "%")?,
+        ];
+        let (head, target) = (line[..start].trim_end(), &line[end..]);
+        target.starts_with('/').then_some((head, numbers, target))
+    })
 }
 
-/// The rows of either `df`, as F takes them.  Its header is in the language
-/// of whoever made the backup, so it is told by not being a row; but it has one
-/// of UNITS in any, if there are some.
+/// The rows of either `df`, as F takes them: `None` is an error, `Some(None)`
+/// a row to leave out.  The header is in the language of whoever made the
+/// backup, so it is told by not being a row; HEADER looks for what it has in
+/// any language.
 fn df_rows<T>(
     what: &str,
     text: &[u8],
-    units: &[&str],
+    header: impl Fn(&str) -> bool,
     f: impl Fn(&str, Numbers, &str) -> Option<Option<T>>,
 ) -> Result<Vec<T>, NotUnderstood> {
+    // autorewritten
+    // What it couldn't look at (a FUSE mount of a user's).
+    let complaint = |line: &str| line.starts_with("df: ");
+    let mut rows = lines(what, text).filter(|row| !matches!(row, Ok((_, line)) if complaint(line)));
+    if let Some(first) = rows.next() {
+        let (n, line) = first?;
+        if df_row(line).is_some() || !header(line) {
+            return Err(bad(what, n, line));
+        }
+    }
     let mut out = Vec::new();
-    let mut header = false;
-    for row in lines(what, text) {
+    for row in rows {
         let (n, line) = row?;
-        // What it couldn't look at (a FUSE mount of a user's).
-        if line.starts_with("df: ") {
-            continue;
-        }
-        let row = df_row(line);
-        if !header {
-            header = true;
-            if row.is_some() || !units.is_empty() && !units.iter().any(|u| line.contains(u)) {
-                return Err(bad(what, n, line));
-            }
-            continue;
-        }
-        let row = row.and_then(|(head, numbers, target)| f(head, numbers, target));
+        let row = df_row(line).and_then(|(head, numbers, target)| f(head, numbers, target));
         out.extend(row.ok_or_else(|| bad(what, n, line))?);
     }
     few(what, out)
@@ -422,16 +421,23 @@ fn df_rows<T>(
 /// of it and what is available, rounded up.  EXACT: nothing is kept from the
 /// users, so the two are the whole, but for so many KiB.
 fn adds_up([total, used, available, percent]: [u64; 4], exact: Option<u64>) -> bool {
-    let all = used.saturating_add(available);
-    let used = used.saturating_mul(100);
-    let share = used.div_ceil(all.max(1));
+    // autorewritten
+    let both = used.saturating_add(available);
+    // Of nothing, 0 % is used.
+    let whole = both.max(1);
+    let hundredfold = used.saturating_mul(100);
+    let rounded = hundredfold.div_ceil(whole);
     // `df` counts in the file system's own blocks, which are whole KiB everywhere but in
     // a FAT.  The one of the uutils works with fractions, and can round a whole number up.
-    let off = match exact {
-        Some(1) => share.abs_diff(percent) <= 1,
-        _ => percent == share || percent == share + 1 && used % all.max(1) == 0,
+    let percent_fits = match exact {
+        Some(1) => percent.abs_diff(rounded) <= 1,
+        _ => percent == rounded || percent == rounded + 1 && hundredfold % whole == 0,
     };
-    off && exact.map_or(all <= total, |by| all.abs_diff(total) <= by)
+    let total_fits = match exact {
+        Some(off) => both.abs_diff(total) <= off,
+        None => both <= total,
+    };
+    percent_fits && total_fits
 }
 
 /// Rows without numbers aren't in it (`-`, as systemd's automounts), nor those
@@ -443,35 +449,30 @@ fn adds_up([total, used, available, percent]: [u64; 4], exact: Option<u64>) -> b
 ///
 /// As `fstab`.
 pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
-    let units = ["1K", "1024"];
-    df_rows(
-        "the log's df section",
-        text,
-        &units,
-        |head, numbers, target| {
-            let (device, kind) = head.rsplit_once(' ')?;
-            let [Some(total), Some(used), Some(available), Some(percent)] = numbers else {
-                return Some(None);
-            };
-            let exact = match kind {
-                "xfs" => Some(0),
-                // Clusters can be of 512 bytes, and `df` rounds each number up.
-                "vfat" => Some(1),
-                _ => None,
-            };
-            if !adds_up([total, used, available, percent], exact) {
-                return Some(None);
-            }
-            Some(Some(DfRow {
-                device: device.trim_end().into(),
-                kind: kind.into(),
-                target: target.into(),
-                total,
-                used,
-                available,
-            }))
-        },
-    )
+    // autorewritten
+    let what = "the log's df section";
+    let in_kib = |header: &str| header.contains("1K") || header.contains("1024");
+    df_rows(what, text, in_kib, |head, numbers, target| {
+        let (device, kind) = head.rsplit_once(' ')?;
+        let [Some(total), Some(used), Some(available), Some(percent)] = numbers else {
+            return Some(None);
+        };
+        let exact = match kind {
+            "xfs" => Some(0),
+            // Clusters can be of 512 bytes, and `df` rounds each number up.
+            "vfat" => Some(1),
+            _ => None,
+        };
+        let row = || DfRow {
+            device: device.trim_end().into(),
+            kind: kind.into(),
+            target: target.into(),
+            total,
+            used,
+            available,
+        };
+        Some(adds_up([total, used, available, percent], exact).then(row))
+    })
 }
 
 /// Each device and all its inodes; 0 where the file system has no count.
@@ -481,24 +482,22 @@ pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
 ///
 /// As `fstab`.
 pub fn df_inodes(text: &[u8]) -> Result<Vec<InodeRow>, NotUnderstood> {
-    df_rows(
-        "the log's df -i section",
-        text,
-        &[],
-        |head, numbers, target| {
-            let row = |all, used| InodeRow {
-                device: head.into(),
-                target: target.into(),
-                all,
-                used,
-            };
-            let [all, Some(used), Some(free), _] = numbers else {
-                return Some(numbers[0].map(|all| row(all, None)));
-            };
-            let all = all.filter(|all| used.checked_add(free) == Some(*all));
-            Some(all.map(|all| row(all, Some(used))))
-        },
-    )
+    // autorewritten
+    let what = "the log's df -i section";
+    let any = |_: &str| true;
+    df_rows(what, text, any, |device, [all, used, free, _], target| {
+        let fits = |all: &u64| match (used, free) {
+            (Some(used), Some(free)) => used.checked_add(free) == Some(*all),
+            _ => true,
+        };
+        Some(all.filter(fits).map(|all| InodeRow {
+            device: device.into(),
+            target: target.into(),
+            all,
+            // Without the free ones there is nothing to check it by.
+            used: free.and(used),
+        }))
+    })
 }
 
 /// `/proc/partitions`: names without `/dev/`, and KiB.

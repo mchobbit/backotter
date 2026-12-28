@@ -5604,7 +5604,7 @@ impl Builder<'_> {
         }
         if !rest.is_empty() {
             self.notes.push(format!(
-                "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so {} won't come back (nothing mounts a filesystem from them, and the backup doesn't have them)",
+                "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so it doesn't make {} again (nothing mounts a filesystem from them, and the backup doesn't have them); on the source's own disks they may still be there afterwards, but don't count on that",
                 rest.join(", ")
             ));
         }
@@ -11062,8 +11062,8 @@ impl Builder<'_> {
             // its own path inside /, which load mounts nowhere:
             // load/unlisted.rs), nor one that holds subvolumes the backup
             // has (openSUSE's @, all of whose content is @/home, @/var...;
-            // a container with files of its own besides is left out too,
-            // since the layout doesn't tell), nor that of a line that
+            // one with files of its own besides is said where the dump
+            // knows of them, `has_files`), nor that of a line that
             // isn't mounted, whose own note says it's made empty
             // (`line_unmounted`).
             let read: BTreeSet<String> = self
@@ -11074,14 +11074,18 @@ impl Builder<'_> {
                 .filter_map(|e| crate::covered::source_subvol(&self.layout.v, e))
                 .collect();
             let backed = |p: &str| !unbacked(p, &mounts, &others) || read.contains(p);
+            // (One that holds such others, only where the dump knows of files in it.)
+            let lost = devs.iter().next().map(|d| self.lost_subvolumes(d));
+            let lost = lost.unwrap_or_default();
             let empty: Vec<String> = subs
                 .iter()
                 .filter(|x| !backed(&x.path))
                 .filter(|x| {
                     let inner = format!("{}/", x.path);
-                    !subs
-                        .iter()
-                        .any(|y| y.path.starts_with(&inner) && backed(&y.path))
+                    lost.contains(&x.path)
+                        || !subs
+                            .iter()
+                            .any(|y| y.path.starts_with(&inner) && backed(&y.path))
                 })
                 .filter(|x| !unmounted.iter().any(|u| u.subvol == x.path))
                 .map(

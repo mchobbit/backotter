@@ -894,11 +894,12 @@ pub(crate) fn part_warnings(v: &Value) -> Vec<String> {
 }
 
 /// The subvolumes of dump V's btrfs on DEV that no mount shows: no backup of
-/// files has what is in them, and load makes them empty.  Not one that holds a
-/// subvolume that is shown (openSUSE's @ has its mount points alone), nor one
-/// known to be empty; nor a snapshot (`is_snapshot`, nobara-updater's), nor what
-/// is said already: what is in one that another mount hid (HIDDEN, `groups`') or
-/// that is among `only_parts`; nor beside an own tree.
+/// files has what is in them, and load makes them empty.  Not one that the dump
+/// knows to hold directories alone (`has_files`), nor, where it doesn't know,
+/// one that holds a subvolume that is shown (openSUSE's @ has its mount points
+/// alone); nor a snapshot (`is_snapshot`, nobara-updater's), nor what is said
+/// already: what is in one that another mount hid (HIDDEN, `groups`') or that is
+/// among `only_parts`; nor beside an own tree.
 pub(crate) fn lost_subvolumes(
     v: &Value,
     dev: &str,
@@ -931,25 +932,36 @@ pub(crate) fn lost_subvolumes(
     let within = |p: &str, dir: &str| dir.is_empty() || under_dir(p, dir);
     // (Null: no mount reaches it.)
     let shown = |x: &Value| x.get("properties").is_none_or(|p| !p.is_null());
-    let is_empty = |x: &Value| x.at(&["space", "full_bytes"]).and_then(Value::as_u64) == Some(0);
+    let is_spared = |x: &Value, s: &Sub| {
+        let measured = x.at(&["space", "has_files"]).and_then(Value::as_bool);
+        let holds_one = || {
+            subs.iter()
+                .any(|(y, o)| shown(y) && under_dir(&o.path, &s.path))
+        };
+        measured.map_or_else(holds_one, |files| !files)
+    };
     let lost = subs.iter().filter(|(x, s)| {
         !shown(x)
-            && !is_empty(x)
+            && !is_spared(x, s)
             && !said.iter().any(|dir| within(&s.path, dir))
-            && !subs
-                .iter()
-                .any(|(y, o)| shown(y) && under_dir(&o.path, &s.path))
             && !is_snapshot(s, &all)
             && nobara_job_path(&s.path).is_none()
     });
     lost.map(|(_, s)| s.path.clone()).collect()
 }
 
-/// SUBS, `lost_subvolumes`, within a sentence, and whether they are several.
+/// SUBS, `lost_subvolumes`, each by its name within a sentence, and whether they
+/// are several.
 pub(crate) fn name_subvolumes(subs: &[String]) -> (String, bool) {
     let s = if subs.len() > 1 { "s" } else { "" };
-    let names = crate::report::btrfs::some_of(subs);
-    (format!("its subvolume{s} {names}"), subs.len() > 1)
+    let names = format!("its subvolume{s} {}", subs.join(", "));
+    (names, subs.len() > 1)
+}
+
+/// The same, short: the first five, and how many more.
+pub(crate) fn first_subvolumes(subs: &[String]) -> String {
+    let s = if subs.len() > 1 { "s" } else { "" };
+    format!("its subvolume{s} {}", crate::report::btrfs::some_of(subs))
 }
 
 /// A warning for each btrfs of dump V with `lost_subvolumes`.
@@ -960,8 +972,8 @@ pub(crate) fn subvolume_warnings(v: &Value) -> Vec<String> {
         let dev = fs.arr_at(&["devices"]).first()?.as_str()?;
         let subs = lost_subvolumes(v, dev, &hidden);
         subs.first()?;
-        let (names, many) = name_subvolumes(&subs);
-        let (was, it) = if many {
+        let names = first_subvolumes(&subs);
+        let (was, it) = if subs.len() > 1 {
             ("were", "them")
         } else {
             ("was", "it")

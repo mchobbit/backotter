@@ -1278,7 +1278,10 @@ impl Builder<'_> {
             {
                 "an LVM physical volume of no volume group in the dump"
             }
-            "linux_raid_member" if !named("md_arrays", false) => {
+            // (Not a stale member of an array that the dump has.)
+            "linux_raid_member"
+                if !named("md_arrays", false) && !super::unbacked::array_runs(self.layout, src) =>
+            {
                 "a member of an md array that wasn't running when the dump was made"
             }
             _ => return,

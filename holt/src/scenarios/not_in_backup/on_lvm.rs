@@ -249,6 +249,29 @@ fn in_place_a_container_on_an_lv_is_refused_until_accepted() {
     }
 }
 
+/// Not an md member that was kicked out of an array that was running without it:
+/// a stale copy of what that has.
+#[test]
+fn a_stale_md_member_on_an_lv_is_no_only_copy() {
+    let member = crate::probe::md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    let t = machine("not-in-backup-stale-on-lvm", "", "");
+    lvm_disk(&t, &[("vault", 16, member)]);
+    let mut v = run(&t, true, FakeRunner::default());
+    let (it, args) = (itself(&t, &DISKS[..2]), in_place(&DISKS[..2]));
+    let notes = |v: &Value| {
+        let all = planned(v).notes;
+        all.iter().filter(|n| n.contains("nas/vault")).count()
+    };
+    assert_eq!((only_copies(&v, &it, &args, &[]).len(), notes(&v)), (1, 1));
+    let dms = v.arr_at(&["storage", "dm_devices"]).iter();
+    let mut its = dms.filter(|d| d.get_str("name") == Some("dm-21"));
+    let id = its.next().unwrap().str_at(&["content", "uuid"]).unwrap();
+    let array = format!(r#"[{{"name": "md7", "md": {{"uuid": "{id}"}}}}]"#);
+    let arrays = crate::json::parse(&array).unwrap();
+    v.at_mut(&["storage"]).unwrap().put("md_arrays", arrays);
+    assert_eq!((only_copies(&v, &it, &args, &[]).len(), notes(&v)), (0, 0));
+}
+
 /// As on Proxmox: two running containers' volumes, one of the host's own that
 /// is mounted, swap, and a virtual machine's disk, which the backup has an image
 /// of.  One problem names the two; each takes its own --accept-empty.

@@ -106,6 +106,8 @@ pub(crate) struct Held {
     pub sure: u64,
     /// Something in it is marked for compression, so a restore marks it too.
     pub compressed: bool,
+    /// It holds something other than directories: a file of any size, a link...
+    pub files: bool,
 }
 
 /// Why a walk ended before its end.
@@ -315,7 +317,9 @@ impl<'a> Walk<'a> {
                 }
                 match k.ty {
                     INODE_ITEM => {
-                        let Some(i) = inode(item) else { return true };
+                        let i = inode(item);
+                        held.files |= i.as_ref().is_none_or(|i| !i.directory && i.links > 0);
+                        let Some(i) = i else { return true };
                         held.compressed |= i.flags & FLAG_COMPRESS != 0;
                         if i.regular && i.links > 0 && !hidden.contains(&k.objectid) {
                             file = Some(File {
@@ -411,14 +415,17 @@ struct Inode {
     size: u64,
     links: u32,
     regular: bool,
+    directory: bool,
     flags: u64,
 }
 
 fn inode(b: &[u8]) -> Option<Inode> {
+    let kind = u32_at(b, 52)? & 0o170_000;
     Some(Inode {
         size: u64_at(b, 16)?,
         links: u32_at(b, 40)?,
-        regular: u32_at(b, 52)? & 0o170_000 == 0o100_000,
+        regular: kind == 0o100_000,
+        directory: kind == 0o040_000,
         flags: u64_at(b, 64)?,
     })
 }
@@ -933,7 +940,15 @@ pub(crate) mod fake {
             );
         }
 
-        fn inode(&mut self, tree: u64, ino: u64, size: u64, mode: u32, links: u32, flags: u64) {
+        pub(crate) fn inode(
+            &mut self,
+            tree: u64,
+            ino: u64,
+            size: u64,
+            mode: u32,
+            links: u32,
+            flags: u64,
+        ) {
             let mut b = vec![0; 160];
             b[16..24].copy_from_slice(&size.to_le_bytes());
             b[40..44].copy_from_slice(&links.to_le_bytes());
@@ -1072,6 +1087,39 @@ mod tests {
         let mut f = Fake::default();
         f.file(256, 257, 40 * KIB, &[X::Plain(A, 200)]);
         assert_eq!((live(&f).full, live(&f).sure), (kib(160, 160), 160 * KIB));
+    }
+
+    /// Small files are in the metadata and a link has no data: no bytes, and yet
+    /// something to lose.
+    #[test]
+    fn whatever_isnt_a_directory_is_told_from_an_empty_subvolume() {
+        let dirs = |f: &mut Fake| {
+            f.dir(256, 256, 0, &[("a", 257, false), ("home", 300, true)]);
+            f.dir(256, 257, 0, &[]);
+        };
+        let mut f = Fake::default();
+        dirs(&mut f);
+        assert_eq!(live(&f), Held::default());
+        let (link, fifo) = (0o120_777, 0o010_644);
+        for (what, holds) in [
+            ("key", true),
+            ("link", true),
+            ("fifo", true),
+            ("deleted", false),
+        ] {
+            let mut f = Fake::default();
+            dirs(&mut f);
+            match what {
+                "key" => {
+                    f.file(256, 258, 0, &[X::Inline(1)]);
+                }
+                "link" => f.inode(256, 258, 9, link, 1, 0),
+                "fifo" => f.inode(256, 258, 0, fifo, 1, 0),
+                _ => f.inode(256, 258, 9, 0o100_600, 0, 0),
+            }
+            let h = live(&f);
+            assert_eq!((h.full.data, h.files), (0, holds), "{what}");
+        }
     }
 
     #[test]

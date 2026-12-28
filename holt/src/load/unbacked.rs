@@ -1973,15 +1973,15 @@ fn closed_problems(
         let ty = s(c, "type")
             .filter(|_| parts.is_empty())
             .unwrap_or_default();
-        // On a disk or partition, itself; on an md array (a closed LUKS
-        // container there, or a partition table), its members, where the
-        // stage zeroes the array's start.
+        // On a disk or partition, itself; on an md array its members: with a
+        // closed LUKS container there where the stage zeroes the array's
+        // start, with a partition table anyway.
         let leaves = if is_leaf(layout, src) {
             vec![src.clone()]
         } else {
             let members = layout.slaves(src);
             if layout.device(src).and_then(|d| d.at(&["md", "members"])).is_none()
-                || !md_front_zeroed(layout, &members)
+                || parts.is_empty() && !md_front_zeroed(layout, &members)
             {
                 continue;
             }
@@ -1992,24 +1992,14 @@ fn closed_problems(
             continue;
         };
         let uuid = s(c, "uuid").unwrap_or_default();
-        // DECISION(md-partition-not-in-backup): a restore in place over an md array with a
-        // partition that was mounted nowhere: refuse, unless --accept-empty. Alternative: only a
-        // note. User, 2026-12-28.
-        let (what, gone, way) = if !parts.is_empty() {
-            let (its, were) = if parts.len() > 1 {
-                ("partitions", "were")
-            } else {
-                ("partition", "was")
-            };
-            (
-                format!(
-                    "its {its} {} {were} mounted nowhere when the dump was made",
-                    parts.join(", ")
-                ),
-                "its partition table",
-                "",
-            )
-        } else if ty == "crypto_LUKS" {
+        let path = t.path();
+        if !parts.is_empty() {
+            let text = md_partitions_text((src, &parts), (&leaf, &cuuid), &path, &place);
+            let p = Problem::new(ProblemCode::OnlyCopy, text).with("partitions", parts);
+            out.push(at_place(p, (src, "", &cty), t, place));
+            continue;
+        }
+        let (what, gone, way) = if ty == "crypto_LUKS" {
             let tab = layout
                 .arr(&["storage", "crypttab"])
                 .iter()
@@ -2045,18 +2035,8 @@ fn closed_problems(
                 container_words(&cty)
             )
         };
-        let path = t.path();
         // (Opened, no backup of such a system has it either.)
-        let them = if parts.len() > 1 { "them" } else { "it" };
-        let unseen = if parts.is_empty() {
-            "the dump couldn't see inside it, so no backup of files has what is in it".to_string()
-        } else {
-            format!("no backup of files has what is in {them}")
-        };
         let way = match crate::covered::tree_of(&layout.v) {
-            None if !parts.is_empty() => format!(
-                "mount {them}, then dump and back up again (or copy off what is in {them}) before restoring onto {path}, or"
-            ),
             None => format!(
                 "{way} and mount what it holds, then dump and back up again (or copy off what it holds) before restoring onto {path}, or"
             ),
@@ -2066,24 +2046,67 @@ fn closed_problems(
         };
         let text = match &place {
             Place::At(at) => format!(
-                "{src}: {what}, and {under} is on {at} right now, as the dump found it; {unseen}: this is its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); {way} give --accept-empty {src} to restore with it erased"
+                "{src}: {what}, and {under} is on {at} right now, as the dump found it; the dump couldn't see inside it, so no backup of files has what is in it: this is its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); {way} give --accept-empty {src} to restore with it erased"
             ),
             Place::Unread(why) => format!(
-                "{src}: {what}, and {why}, so it isn't known whether {under} is still on {path}; {unseen}: this may be its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore with it erased"
+                "{src}: {what}, and {why}, so it isn't known whether {under} is still on {path}; the dump couldn't see inside it, so no backup of files has what is in it: this may be its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore with it erased"
             ),
         };
-        let p = Problem::new(ProblemCode::OnlyCopy, text)
-            .with("dev", src.as_str())
-            .with("target", t.b.name.as_str())
-            .with("type", ty.as_str())
-            .with("mount", "")
-            .with("container", cty.as_str());
-        out.push(match place {
-            Place::At(at) => p.with("container_at", at_name(&at)),
-            Place::Unread(why) => p.with("unread", why),
-        });
+        let p = Problem::new(ProblemCode::OnlyCopy, text);
+        out.push(at_place(p, (src, &ty, &cty), t, place));
     }
     out
+}
+
+/// P with the fields of `closed_problems`' SRC, of the type TY, whose container
+/// CTY is at PLACE on T.
+fn at_place(
+    p: Problem,
+    (src, ty, cty): (&str, &str, &str),
+    t: &TargetDisk,
+    place: Place,
+) -> Problem {
+    let p = p
+        .with("dev", src)
+        .with("target", t.b.name.as_str())
+        .with("type", ty)
+        .with("mount", "")
+        .with("container", cty);
+    match place {
+        Place::At(at) => p.with("container_at", at_name(&at)),
+        Place::Unread(why) => p.with("unread", why),
+    }
+}
+
+/// What `closed_problems` says of the md array SRC with the `lost_md_partitions`
+/// PARTS, whose member LEAF (its array's UUID) is at PLACE on the disk PATH.
+fn md_partitions_text(
+    (src, parts): (&str, &[String]),
+    (leaf, uuid): (&str, &str),
+    path: &str,
+    place: &Place,
+) -> String {
+    // DECISION(md-partition-not-in-backup): a restore in place over an md array with a partition
+    // that was mounted nowhere: refuse, unless --accept-empty, also where the restore may leave
+    // the partitions as they are. Alternative: only a note. User, 2026-12-28.
+    let (its, was, them) = match parts.len() {
+        1 => ("partition", "was", "it"),
+        _ => ("partitions", "were", "them"),
+    };
+    let what = format!(
+        "{src}: its {its} {} {was} mounted nowhere when the dump was made, so no backup of files has what is in {them}",
+        parts.join(", ")
+    );
+    let member = format!("the md array member {leaf} (UUID {uuid})");
+    let may = "and the restore may erase it (load makes the array anew, without partitions)";
+    match place {
+        Place::At(at) => format!(
+            "{what}; {member} is on {at} right now, as the dump found it: this is its only copy, {may}; mount {them}, then dump and back up again (or copy off what is in {them}) before restoring onto {path}, or give --accept-empty {src} to restore without {them}"
+        ),
+        Place::Unread(why) => format!(
+            "{what}; {why}, so it isn't known whether {member} is still on {path}: this may be its only copy, {may}; copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore without {them}"
+        ),
+    }
 }
 
 /// A device of an exported ZFS pool that has an imported pool's name but
@@ -2773,7 +2796,9 @@ impl Builder<'_> {
         let (vg, lv) = name.split_once('/')?;
         let layer = |n: &str| self.layout.device(n).and_then(|d| d.str_at(&["dm", "lv_layer"]));
         let snapshot = || self.layout.slaves(src).iter().any(|x| layer(x) == Some("cow"));
+        // (A stale member of an array that the dump has is no only copy.)
         let shut = ["crypto_LUKS", "linux_raid_member"].contains(&ty.as_str())
+            && !array_runs(self.layout, src)
             && !["dm_devices", "md_arrays"].iter().any(|k| {
                 let mut on = self
                     .layout
@@ -2980,7 +3005,7 @@ impl Builder<'_> {
             why.push(format!(
                 "{names} {was} mounted nowhere when the dump was made"
             ));
-            ways.push(format!("mount {names}"));
+            ways.push(format!("mount {}", covered::first_subvolumes(&subs)));
         }
         let what = match (parts.is_empty(), subs.len()) {
             (false, _) => "those",

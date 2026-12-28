@@ -428,7 +428,7 @@ impl Builder<'_> {
             if nowhere.is_empty() {
                 w
             } else {
-                format!("{w} and mount {names}")
+                format!("{w} and mount {}", covered::first_subvolumes(&nowhere))
             }
         };
         let way = way.map(too);

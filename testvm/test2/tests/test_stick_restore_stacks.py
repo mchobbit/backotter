@@ -1772,6 +1772,36 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
                     self.assertIn("\nComes back without the files the backup doesn't have (--accept-empty): sdb2 (ext4", "\n" + screen)
                     self.assertTrue(log.endswith("--accept-empty: restoring without the files the backup doesn't have of sdb2, those files lost"), log)
 
+    def test_only_copy_of_an_md_array_names_its_partitions(self):
+        """Those that were mounted nowhere; the backup may have the others."""
+        md = {"code": "only_copy", "text": "x", "dev": "md0", "target": "sdb", "type": "", "mount": "", "container": "linux_raid_member"}
+        for parts, more, says in (
+            (["md0p2 (ext4)"], {"container_at": "sdb1"},
+             "md0 is an md (software RAID) array.  Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.  "
+             "md0 is on /dev/sdb now, and that is their only copy.  The restore makes md0 anew without partitions, and may erase what was on it.  "
+             "To keep those files, answer no, mount it, then back up again, or copy off what it holds."),
+            (["md0p2 (ext4)", "md0p3 (xfs)"], {"unread": "sdb1 can't be read"},
+             "md0 is an md (software RAID) array.  Its partitions md0p2 (ext4), md0p3 (xfs) were mounted nowhere when the backup was made, so the backup has none of the files on them.  "
+             "It isn't known whether md0 is still on /dev/sdb: sdb1 can't be read.  This may be their only copy.  The restore makes md0 anew without partitions, and may erase what was on them.  "
+             "To keep those files, answer no, mount them, then back up again, or copy off what they hold."),
+        ):
+            self.plan(dict(md, partitions=parts, **more))
+            r = self.run_bash(["md0"], "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(self.words(r), [says])
+            self.assertIn("\nComes back without the files the backup doesn't have (--accept-empty): md0 is an md", "\n" + r.stdout)
+            self.assertIn("--accept-empty md0\n", r.stdout)
+
+    def test_only_copy_of_a_closed_container_on_an_lv(self):
+        self.plan({"code": "only_copy", "text": "x", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "",
+                   "why": "unmounted", "way": "open it (cryptsetup open) and mount it", "undated": True})
+        r = self.run_bash(["nas/vault"], "y\n", then="accept_empty_words; accept_empty_confirm")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [w] = self.words(r)
+        self.assertTrue(w.startswith("nas/vault (crypto_LUKS) is on /dev/sdb now.  It can't be told whether that is the old one"), w)
+        self.assertIn("It was mounted nowhere when the backup was made, so the backup has none of its files", w)
+        self.assertIn("--accept-empty nas/vault\n", r.stdout)
+
     def test_only_copy_of_an_older_bko_holt_says_what_was_said(self):
         w, screen, _ = self.only_copy()
         self.assertEqual(w, self.ON + self.NOWHERE + self.EMPTY)

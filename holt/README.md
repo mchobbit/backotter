@@ -498,8 +498,8 @@ hand, then `--only boot`.
   (`src/covered.rs`, `src/load/covered.rs`).  `dump` warns too of a filesystem
   of which only a directory was mounted, a bind: `load` refuses to erase the
   files beside that.  And it warns of a mounted btrfs's subvolumes that no mount
-  shows, but for snapshots and empty ones: `load` makes those empty, and refuses
-  to erase them likewise.  Of two mounts at one place
+  shows, but for snapshots and those with directories alone: `load` makes those
+  empty, and refuses to erase them likewise.  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where no other mount has it, one that was
   seen, and mounted elsewhere too, has null if the order of the mounts makes

@@ -383,236 +383,284 @@ pub(crate) fn pass_copy(from: &str, to: &str) -> String {
     )
 }
 
+/// A volume nothing speaks against making, and what its steps need.
+struct NewVolume<'a> {
+    vol: &'a Vol,
+    /// Its one chunk's name on the source (sd0a), and that chunk's node
+    /// here (/dev/sd2a).
+    chunk: String,
+    node: String,
+    duid: &'a str,
+    disklabel: &'a str,
+    /// Whether the source's had an MBR of its own.
+    has_mbr: bool,
+}
+
+impl NewVolume<'_> {
+    /// Its chunk as bioctl lists it (sd2a).
+    fn at(&self) -> &str {
+        self.node.trim_start_matches("/dev/")
+    }
+
+    /// What messages call it, as only bioctl decides which sdN it is.
+    fn shown(&self) -> String {
+        format!("<volume of {}>", self.at())
+    }
+}
+
 impl Builder<'_> {
     /// Each softraid CRYPTO volume, once its chunk's disk is partitioned:
     /// bioctl makes it on the chunk, then its own MBR and the source's
     /// disklabel go on it, its DUID with it; what's in it is named by that
-    /// DUID from here on.  Its closer detaches it.
+    /// DUID from here on.
     pub(crate) fn softraid_assemble(&mut self) -> Vec<Cmd> {
+        // autorewritten
         let mut out = Vec::new();
         let mut on = OnMark::at(0);
         for v in volumes(self.layout) {
-            let level = v.str("level");
-            let chunks = v.chunks();
-            let disks: Vec<String> =
-                chunks
-                    .iter()
-                    .flat_map(|c| self.disks_under(c))
-                    .fold(Vec::new(), |mut a, d| {
-                        if !a.contains(&d) {
-                            a.push(d);
-                        }
-                        a
-                    });
+            let mut disks: Vec<String> = Vec::new();
+            for d in v.chunks().iter().flat_map(|c| self.disks_under(c)) {
+                if !disks.contains(&d) {
+                    disks.push(d);
+                }
+            }
             on.next(&mut out, disks.clone());
-            let nodes: Vec<Option<String>> = chunks.iter().map(|c| self.names.dev(c)).collect();
-            if chunks.is_empty() || nodes.iter().any(Option::is_none) {
-                let missing: Vec<&str> = chunks
-                    .iter()
-                    .zip(&nodes)
-                    .filter(|(_, n)| n.is_none())
-                    .map(|(c, _)| c.as_str())
-                    .collect();
-                let on = if chunks.is_empty() {
-                    "chunks the dump doesn't name".to_string()
-                } else {
-                    missing.join(", ")
-                };
-                self.problems.push(format!("{}: the softraid {level} volume sits on {on}, which nothing in this layout makes (an unmapped disk?)", v.name));
-                continue;
-            }
-            if self.fam != Some(Family::OpenBsd) {
-                self.problems.push(format!(
-                    "{}: softraid is OpenBSD's; bko-holt load makes it only on OpenBSD",
-                    v.name
-                ));
-                continue;
-            }
-            let Some(duid) = v.duid.clone() else {
-                self.problems.push(format!("{}: the softraid volume's disklabel has no DUID, which load names its partitions by", v.name));
-                continue;
-            };
-            // What's in it is planned either way: a refusal is the volume's
-            // own problem.
-            for (n, letter) in &v.parts {
-                self.names
-                    .made
-                    .insert(n.clone(), format!("{duid}.{letter}"));
-                self.under.insert(n.clone(), disks.clone());
-            }
-            let on = chunks.join(", ");
-            if level != "CRYPTO" {
-                self.problems.push(format!("{}: a softraid {level} volume (on {on}); bko-holt load makes softraid CRYPTO volumes only", v.name));
-                continue;
-            }
-            if v.str("key") == "keydisk" {
-                let kd = s(&v.sr, "key_disk")
-                    .map(|k| format!(" ({k})"))
-                    .unwrap_or_default();
-                self.problems.push(format!("{}: a softraid CRYPTO volume a key disk{kd} unlocks; bko-holt load makes passphrase ones only", v.name));
-                continue;
-            }
-            if chunks.len() != 1 {
-                self.problems.push(format!(
-                    "{}: a softraid CRYPTO volume on {} chunks ({on}); CRYPTO has one",
-                    v.name,
-                    chunks.len()
-                ));
-                continue;
-            }
-            let Some(label) = s(&v.rec, "disklabel") else {
-                self.problems.push(format!(
-                    "{}: the dump has no disklabel for the softraid volume",
-                    v.name
-                ));
-                continue;
-            };
-            let table = v
-                .rec
-                .at(&["partition_table", "type"])
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if table.as_deref().is_some_and(|t| t != "dos") {
-                self.problems.push(format!(
-                    "{}: the softraid volume holds a {} table; load makes the MBR fdisk -i makes",
-                    v.name,
-                    table.unwrap_or_default()
-                ));
-                continue;
-            }
-            let node = nodes[0].clone().unwrap_or_default();
-            let at = node.trim_start_matches("/dev/").to_string();
-            let shown = format!("<volume of {at}>");
-            self.notes.push(format!("softraid CRYPTO volume {} (on {}): --key-file takes {}, {duid}; it is {shown} until bioctl makes it", v.name, chunks[0], v.name));
-            let given = self
-                .opts
-                .key_file(&v.name)
-                .or_else(|| self.opts.key_file(&duid))
-                .map(str::to_string);
-            // The question it is (holt-json.md, the plan's keys), and under
-            // --json, where nothing prompts, a problem when nobody gave it.
-            self.key_asks.push(crate::load::commands::KeyAsk {
-                kind: "softraid",
-                group: v.name.clone(),
-                names: vec![v.name.clone(), duid.clone()],
-                devices: chunks.clone(),
-                provides: vec![v.name.clone()],
-                unlock: "passphrase",
-                given: given.is_some(),
-                min_bytes: 1,
-                max_bytes: SOFTRAID_PASS_MAX,
-            });
-            if self.opts.json && given.is_none() {
-                self.coded(
-                    crate::load::codes::Problem::new(crate::load::codes::ProblemCode::KeyNeeded, format!("{}: give the softraid CRYPTO volume's new passphrase with --key-file {}=FILE", v.name, v.name))
-                        .with("name", v.name.as_str())
-                        .with("group", v.name.as_str())
-                        .with("kind", "softraid"),
-                );
-            }
-            let mut a: Vec<String> = ["bioctl", "-C", "force", "-c", "C", "-l", &node]
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            let rounds = v.sr.get("kdf_rounds").and_then(Value::as_u64);
-            let kdf = match (v.str("kdf").as_str(), rounds) {
-                ("bcrypt_pbkdf", Some(r)) => {
-                    a.extend(["-r".into(), r.to_string()]);
-                    format!("bcrypt_pbkdf, {r} rounds as the source's")
+            match self.softraid_checked(&v, &disks) {
+                Ok(new) => {
+                    let key_file = self.softraid_key(&new);
+                    self.softraid_create(&new, key_file.as_deref(), &mut out);
+                    self.softraid_label(&new, &mut out);
                 }
-                ("pbkdf2", _) => {
-                    self.notes.push(format!("{}: the source's softraid KDF is PBKDF2; bioctl makes bcrypt_pbkdf, with its own rounds", v.name));
-                    "bcrypt_pbkdf, bioctl's rounds".to_string()
-                }
-                _ => "bcrypt_pbkdf, bioctl's rounds (the source's weren't read)".to_string(),
-            };
-            let why = match &given {
-                Some(f) => {
-                    let p = pass_file(&v.name);
-                    out.push(Cmd::new(&[
-                        "mkdir",
-                        "-p",
-                        "-m",
-                        "700",
-                        &format!("{RUN_DIR}/keys"),
-                    ]));
-                    out.push(Cmd::new(&["sh", "-c", &pass_copy(f, &p)]).why(format!("bioctl -p takes a passphrase file owned by root, mode 600, its first line ending in a newline: {f}'s, copied, the newline added if it has none")));
-                    a.extend(["-p".into(), p.clone()]);
-                    self.closers.push(Cmd::new(&["rm", "-f", &p]));
-                    format!(
-                        "{}: softraid CRYPTO on {node} ({} on the source), {kdf}; the passphrase in {f}",
-                        v.name, chunks[0]
-                    )
-                }
-                None => format!(
-                    "{}: softraid CRYPTO on {node} ({} on the source), {kdf}; bioctl asks for the new passphrase, twice",
-                    v.name, chunks[0]
-                ),
-            };
-            a.push("softraid0".into());
-            out.push(Cmd {
-                argv: a,
-                why: Some(why),
-                ..Cmd::default()
-            });
-            // open (load/open.rs): attached from its metadata, the same
-            // passphrase file made the same way, never made.
-            let pf = pass_file(&v.name);
-            self.open_softraid(&v.name, &node, given.as_deref().map(|f| (f, pf.as_str())));
-            if given.is_some() {
-                out.push(Cmd::new(&["rm", "-f", &pass_file(&v.name)]).why(format!(
-                    "{}'s passphrase is in the volume's metadata now",
-                    v.name
-                )));
+                Err(why) => self.problems.push(format!("{}: {why}", v.name)),
             }
-            let find = find_volume(&at);
-            // Not detached at close: softraid's bioctl -d (deleteraid)
-            // rewrites the volume's flags to NOAUTOASSEMBLE alone, clearing
-            // BIOC_SCBOOTABLE that installboot set (OpenBSD 8.0: 0x0c ->
-            // 0x04), and /boot then won't boot it (sr0 isn't the boot
-            // volume: it tries hd0a:/bsd).  The volume stays attached, as
-            // install.sub leaves it, and the rescue system's shutdown saves
-            // its metadata as it is.
-            self.closers.push(Cmd::note(format!("{shown}, the softraid volume, stays attached: bioctl -d would clear the bootable flag installboot set; shut the rescue system down (or reboot) to detach it")));
-            if table.is_some() {
-                if !default_mbr(&v.rec) {
-                    self.notes.push(format!("{}: the softraid volume's own MBR isn't the one fdisk -i makes; it's made as fdisk -i makes it", v.name));
-                }
-                out.push(Cmd::new(&["sh", "-c", &format!("{find}fdisk -iy \"$v\"")]).why(format!("{shown}: the new volume, bioctl softraid0's Device for <{at}>; its own MBR, as the source's")));
-            }
-            let proto = format!(
-                "{RUN_DIR}/{}.disklabel",
-                super::safe_run_token(&v.name, "vol")
-            );
-            out.push(Cmd::write_file(&proto, label));
-            out.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "{find}disklabel -R \"$v\" {}",
-                        crate::load::shell_quote(&proto)
-                    ),
-                ])
-                .why(format!("{}'s disklabel, on {shown}", v.name)),
-            );
-            out.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "{find}printf 'i\\n%s\\nw\\nq\\n' {} | disklabel -E \"$v\" >/dev/null",
-                        crate::load::shell_quote(&duid)
-                    ),
-                ])
-                .why(format!(
-                    "{}'s disklabel UID, {duid}: its partitions are {duid}.a and so on from here",
-                    v.name
-                )),
-            );
         }
         on.done(&mut out);
         out
+    }
+
+    /// V, which sits on DISKS, as load can make it, or why it can't.
+    fn softraid_checked<'v>(
+        &mut self,
+        v: &'v Vol,
+        disks: &[String],
+    ) -> Result<NewVolume<'v>, String> {
+        // autorewritten
+        let level = v.str("level");
+        let chunks = v.chunks();
+        let nodes: Vec<Option<String>> = chunks.iter().map(|c| self.names.dev(c)).collect();
+        let missing: Vec<&str> = chunks
+            .iter()
+            .zip(&nodes)
+            .filter(|(_, node)| node.is_none())
+            .map(|(chunk, _)| chunk.as_str())
+            .collect();
+        let nothing_makes = |on: &str| {
+            format!(
+                "the softraid {level} volume sits on {on}, which nothing in this layout makes (an unmapped disk?)"
+            )
+        };
+        if chunks.is_empty() {
+            return Err(nothing_makes("chunks the dump doesn't name"));
+        }
+        if !missing.is_empty() {
+            return Err(nothing_makes(&missing.join(", ")));
+        }
+        if self.fam != Some(Family::OpenBsd) {
+            return Err("softraid is OpenBSD's; bko-holt load makes it only on OpenBSD".into());
+        }
+        let Some(duid) = v.duid.as_deref() else {
+            return Err(
+                "the softraid volume's disklabel has no DUID, which load names its partitions by"
+                    .into(),
+            );
+        };
+        // What's in it is planned either way: a refusal from here on is the
+        // volume's own problem.
+        for (part, letter) in &v.parts {
+            let node = format!("{duid}.{letter}");
+            self.names.made.insert(part.clone(), node);
+            self.under.insert(part.clone(), disks.to_vec());
+        }
+        let on = chunks.join(", ");
+        if level != "CRYPTO" {
+            return Err(format!(
+                "a softraid {level} volume (on {on}); bko-holt load makes softraid CRYPTO volumes only"
+            ));
+        }
+        if v.str("key") == "keydisk" {
+            let disk = v.sr.get_str("key_disk");
+            let disk = disk.map(|d| format!(" ({d})")).unwrap_or_default();
+            return Err(format!(
+                "a softraid CRYPTO volume a key disk{disk} unlocks; bko-holt load makes passphrase ones only"
+            ));
+        }
+        let ([chunk], [Some(node)]) = (chunks.as_slice(), nodes.as_slice()) else {
+            return Err(format!(
+                "a softraid CRYPTO volume on {} chunks ({on}); CRYPTO has one",
+                chunks.len()
+            ));
+        };
+        let Some(disklabel) = v.rec.get_str("disklabel") else {
+            return Err("the dump has no disklabel for the softraid volume".into());
+        };
+        let table = v.rec.str_at(&["partition_table", "type"]);
+        if let Some(other) = table.filter(|t| *t != "dos") {
+            return Err(format!(
+                "the softraid volume holds a {other} table; load makes the MBR fdisk -i makes"
+            ));
+        }
+        Ok(NewVolume {
+            vol: v,
+            chunk: chunk.clone(),
+            node: node.clone(),
+            duid,
+            disklabel,
+            has_mbr: table.is_some(),
+        })
+    }
+
+    /// Asks for NEW's passphrase (holt-json.md, the plan's keys), and gives
+    /// --key-file's FILE for it, if there is one.
+    fn softraid_key(&mut self, new: &NewVolume<'_>) -> Option<String> {
+        // autorewritten
+        use crate::load::codes::{Problem, ProblemCode};
+        let (name, duid, chunk) = (&new.vol.name, new.duid, &new.chunk);
+        let shown = new.shown();
+        self.notes.push(format!(
+            "softraid CRYPTO volume {name} (on {chunk}): --key-file takes {name}, {duid}; it is {shown} until bioctl makes it"
+        ));
+        let given = self
+            .opts
+            .key_file(name)
+            .or_else(|| self.opts.key_file(duid))
+            .map(str::to_string);
+        self.key_asks.push(crate::load::commands::KeyAsk {
+            kind: "softraid",
+            group: name.clone(),
+            names: vec![name.clone(), duid.to_string()],
+            devices: vec![chunk.clone()],
+            provides: vec![name.clone()],
+            unlock: "passphrase",
+            given: given.is_some(),
+            min_bytes: 1,
+            max_bytes: SOFTRAID_PASS_MAX,
+        });
+        // Under --json nothing prompts: a problem when nobody gave it.
+        if self.opts.json && given.is_none() {
+            let text = format!(
+                "{name}: give the softraid CRYPTO volume's new passphrase with --key-file {name}=FILE"
+            );
+            self.coded(
+                Problem::new(ProblemCode::KeyNeeded, text)
+                    .with("name", name.as_str())
+                    .with("group", name.as_str())
+                    .with("kind", "softraid"),
+            );
+        }
+        given
+    }
+
+    /// bioctl makes NEW on its chunk, with --key-file's passphrase or one it
+    /// asks for; the open stage's step attaches it again.
+    fn softraid_create(&mut self, new: &NewVolume<'_>, key_file: Option<&str>, out: &mut Vec<Cmd>) {
+        // autorewritten
+        let (name, node, chunk) = (&new.vol.name, &new.node, &new.chunk);
+        let mut bioctl = ["bioctl", "-C", "force", "-c", "C", "-l", node]
+            .map(str::to_string)
+            .to_vec();
+
+        let rounds = new.vol.sr.get_u64("kdf_rounds");
+        let kdf = match (new.vol.str("kdf").as_str(), rounds) {
+            ("bcrypt_pbkdf", Some(r)) => {
+                bioctl.extend(["-r".into(), r.to_string()]);
+                format!("bcrypt_pbkdf, {r} rounds as the source's")
+            }
+            ("pbkdf2", _) => {
+                self.notes.push(format!(
+                    "{name}: the source's softraid KDF is PBKDF2; bioctl makes bcrypt_pbkdf, with its own rounds"
+                ));
+                "bcrypt_pbkdf, bioctl's rounds".to_string()
+            }
+            _ => "bcrypt_pbkdf, bioctl's rounds (the source's weren't read)".to_string(),
+        };
+
+        let copy = pass_file(name);
+        let passphrase = if let Some(file) = key_file {
+            out.push(Cmd::new(&[
+                "mkdir",
+                "-p",
+                "-m",
+                "700",
+                &format!("{RUN_DIR}/keys"),
+            ]));
+            out.push(Cmd::new(&["sh", "-c", &pass_copy(file, &copy)]).why(format!(
+                "bioctl -p takes a passphrase file owned by root, mode 600, its first line ending in a newline: {file}'s, copied, the newline added if it has none"
+            )));
+            bioctl.extend(["-p".into(), copy.clone()]);
+            self.closers.push(Cmd::new(&["rm", "-f", &copy]));
+            format!("the passphrase in {file}")
+        } else {
+            "bioctl asks for the new passphrase, twice".to_string()
+        };
+
+        bioctl.push("softraid0".into());
+        out.push(Cmd::new(&bioctl).why(format!(
+            "{name}: softraid CRYPTO on {node} ({chunk} on the source), {kdf}; {passphrase}"
+        )));
+        // open (load/open.rs): attached from its metadata, the same
+        // passphrase file made the same way, never made.
+        self.open_softraid(name, node, key_file.map(|file| (file, copy.as_str())));
+        if key_file.is_some() {
+            out.push(Cmd::new(&["rm", "-f", &copy]).why(format!(
+                "{name}'s passphrase is in the volume's metadata now"
+            )));
+        }
+    }
+
+    /// NEW's own MBR, and the source's disklabel with its DUID.
+    fn softraid_label(&mut self, new: &NewVolume<'_>, out: &mut Vec<Cmd>) {
+        // autorewritten
+        let (name, duid, at) = (&new.vol.name, new.duid, new.at());
+        let shown = new.shown();
+        let find = find_volume(at);
+        let on_volume = |script: &str| Cmd::new(&["sh", "-c", &format!("{find}{script}")]);
+
+        // Not detached at close: softraid's bioctl -d (deleteraid)
+        // rewrites the volume's flags to NOAUTOASSEMBLE alone, clearing
+        // BIOC_SCBOOTABLE that installboot set (OpenBSD 8.0: 0x0c ->
+        // 0x04), and /boot then won't boot it (sr0 isn't the boot
+        // volume: it tries hd0a:/bsd).  The volume stays attached, as
+        // install.sub leaves it, and the rescue system's shutdown saves
+        // its metadata as it is.
+        self.closers.push(Cmd::note(format!(
+            "{shown}, the softraid volume, stays attached: bioctl -d would clear the bootable flag installboot set; shut the rescue system down (or reboot) to detach it"
+        )));
+
+        if new.has_mbr {
+            if !default_mbr(&new.vol.rec) {
+                self.notes.push(format!(
+                    "{name}: the softraid volume's own MBR isn't the one fdisk -i makes; it's made as fdisk -i makes it"
+                ));
+            }
+            out.push(on_volume(r#"fdisk -iy "$v""#).why(format!(
+                "{shown}: the new volume, bioctl softraid0's Device for <{at}>; its own MBR, as the source's"
+            )));
+        }
+
+        let proto = format!("{RUN_DIR}/{}.disklabel", super::safe_run_token(name, "vol"));
+        out.push(Cmd::write_file(&proto, new.disklabel.to_string()));
+        let quoted = crate::load::shell_quote(&proto);
+        out.push(
+            on_volume(&format!(r#"disklabel -R "$v" {quoted}"#))
+                .why(format!("{name}'s disklabel, on {shown}")),
+        );
+
+        // The editor's commands: i, the new DUID, w, q.
+        let quoted = crate::load::shell_quote(duid);
+        let set_duid = format!(r#"printf 'i\n%s\nw\nq\n' {quoted} | disklabel -E "$v" >/dev/null"#);
+        out.push(on_volume(&set_duid).why(format!(
+            "{name}'s disklabel UID, {duid}: its partitions are {duid}.a and so on from here"
+        )));
     }
 
     /// For a root in a softraid volume load makes: the shell prefix that
@@ -621,12 +669,11 @@ impl Builder<'_> {
     pub(crate) fn softraid_of(&self, src: &str) -> Option<String> {
         let v = volumes(self.layout)
             .into_iter()
-            .find(|v| v.parts.iter().any(|(n, _)| n == src))?;
+            .find(|v| v.parts.iter().any(|(part, _)| part == src))?;
         if !self.names.made.contains_key(src) {
             return None;
         }
-        let chunk = v.chunks().into_iter().next()?;
-        let node = self.names.dev(&chunk)?;
+        let node = self.names.dev(v.chunks().first()?)?;
         Some(find_volume(node.trim_start_matches("/dev/")))
     }
 }

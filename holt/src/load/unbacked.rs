@@ -2455,7 +2455,7 @@ impl Builder<'_> {
             .cloned()
             .collect();
         // DECISION(pool-not-imported): a ZFS pool that wasn't imported at the backup is refused
-        // until --accept-empty. Alternative: only a note. Default, not asked.
+        // until --accept-empty. Alternative: only a note. User, 2026-12-25.
         if asked.is_empty() {
             let dev = on.first().map_or("", String::as_str);
             self.coded(

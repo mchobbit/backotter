@@ -472,7 +472,9 @@ root).*  Where this section left it open:
   repository is judged and made (a setup that stops before removes it,
   the earlier bundle untouched), and the state
   written last, as one change (every file staged, then renamed in turn,
-  config.json last; one that fails puts the earlier files back; an
+  config.json last; one that fails puts the earlier files back, and says
+  so; one that can't be put back stays as `NAME.old`, is named with what to
+  do, and the next setup puts it back before it changes anything; an
   earlier password or REST URL zeroed once replaced).  A setup that stops
   before a new repository is made leaves none, nor a words file (one it
   wrote is zeroed and removed); one that stops after says so and leaves

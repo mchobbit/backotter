@@ -652,12 +652,16 @@ fn staged(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
 }
 
 /// P zeroed (when SECRET) and removed; nothing when it isn't there.
-fn drop_file(p: &Path, secret: bool) {
-    if let Ok(m) = std::fs::symlink_metadata(p) {
-        if secret && m.is_file() {
-            crate::run::zero_file(p, m.len());
+fn drop_file(p: &Path, secret: bool) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) => {
+            if secret && m.is_file() {
+                crate::run::zero_file(p, m.len());
+            }
+            std::fs::remove_file(p)
         }
-        let _ = std::fs::remove_file(p);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -672,28 +676,61 @@ fn drop_file(p: &Path, secret: bool) {
 ///
 /// # Errors
 ///
-/// Why not; the files are then as they were.
+/// Why not; the files are then as they were, but for those the error names
+/// (a file that can't be put back stays as `NAME.old`, and the next call
+/// puts it back first), and but for a last sync that fails, when they are
+/// the new ones.
 pub fn replace_all(dir: &Path, changes: &[(&str, Change)], secrets: &[&str]) -> Result<(), String> {
+    replace_all_by(dir, changes, secrets, &|from, to| std::fs::rename(from, to))
+}
+
+/// `replace_all`, its files moved by RENAME (a test's can fail).
+fn replace_all_by(
+    dir: &Path,
+    changes: &[(&str, Change)],
+    secrets: &[&str],
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     ensure_dir(dir)?;
     let secret = |n: &str| secrets.contains(&n);
-    // Leftovers of a setup that was killed between its renames: a held
-    // copy that is still the file itself (killed before its rename) is
-    // only unlinked, never zeroed.
+    // Whether NAME's held copy is there and is another file than NAME.
+    let differs = |name: &str| {
+        let live = std::fs::symlink_metadata(dir.join(name)).ok();
+        std::fs::symlink_metadata(staged(dir, name).1)
+            .is_ok_and(|a| live.is_none_or(|b| a.ino() != b.ino() || a.dev() != b.dev()))
+    };
+    // Leftovers of a setup that was killed between its renames, or that
+    // couldn't put a file back.  The held copies are the earlier files that
+    // count, and go back, unless the last change was made too: its own held
+    // copy, removed last, then still tells.  One that is still the file
+    // itself (killed before its rename) is only unlinked, never zeroed.
+    let made = changes.last().is_some_and(|(name, _)| differs(name));
     for (name, _) in changes {
         let (st, old) = staged(dir, name);
-        drop_file(&st, true);
-        let live = std::fs::symlink_metadata(dir.join(name)).ok();
-        let same = std::fs::symlink_metadata(&old)
-            .ok()
-            .zip(live)
-            .is_some_and(|(a, b)| a.ino() == b.ino() && a.dev() == b.dev());
-        drop_file(&old, !same);
+        let _ = drop_file(&st, true);
+        if !differs(name) {
+            let _ = drop_file(&old, false);
+        } else if made {
+            let _ = drop_file(&old, true);
+        } else {
+            let p = dir.join(name);
+            rename(&old, &p).map_err(|e| {
+                format!(
+                    "{} is the earlier {name}, kept by a setup that stopped, and can't be put back ({e}): rename it to {}, then run setup again",
+                    old.display(),
+                    p.display()
+                )
+            })?;
+        }
     }
     let clean = |upto: usize| {
         for (name, _) in &changes[..upto] {
             let (st, old) = staged(dir, name);
-            drop_file(&st, secret(name));
-            let _ = std::fs::remove_file(&old);
+            let _ = drop_file(&st, secret(name));
+            // One that is another file than NAME couldn't be put back.
+            if !differs(name) {
+                let _ = std::fs::remove_file(&old);
+            }
         }
     };
     for (i, (name, c)) in changes.iter().enumerate() {
@@ -728,7 +765,7 @@ pub fn replace_all(dir: &Path, changes: &[(&str, Change)], secrets: &[&str]) -> 
         let (st, _) = staged(dir, name);
         let p = dir.join(name);
         let r = match c {
-            Change::Write(_) => std::fs::rename(&st, &p),
+            Change::Write(_) => rename(&st, &p),
             Change::Remove => match std::fs::remove_file(&p) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 r => r,
@@ -737,27 +774,51 @@ pub fn replace_all(dir: &Path, changes: &[(&str, Change)], secrets: &[&str]) -> 
         if let Err(e) = r {
             // Back as they were: each earlier file, or none where there
             // was none.
+            let mut not_back = Vec::new();
             for (name, _) in &changes[..i] {
                 let (_, old) = staged(dir, name);
                 let p = dir.join(name);
-                if old.exists() {
-                    let _ = std::fs::rename(&old, &p);
-                } else {
-                    drop_file(&p, secret(name));
+                if old.symlink_metadata().is_ok() {
+                    if let Err(e) = rename(&old, &p) {
+                        not_back.push(format!(
+                            "the earlier {name} couldn't be put back ({e}) and is kept as {}: rename it to {}",
+                            old.display(),
+                            p.display()
+                        ));
+                    }
+                } else if let Err(e) = drop_file(&p, secret(name)) {
+                    not_back.push(format!(
+                        "{} is new and couldn't be removed ({e}): remove it",
+                        p.display()
+                    ));
                 }
             }
             clean(changes.len());
-            let _ = sync();
+            if let Err(e) = sync() {
+                not_back.push(format!("{} couldn't be synced ({e})", dir.display()));
+            }
             return Err(format!(
-                "can't put {} in place: {e}; the earlier files are back",
-                p.display()
+                "can't put {} in place: {e}; {}",
+                p.display(),
+                if not_back.is_empty() {
+                    "the earlier files are back".to_string()
+                } else {
+                    format!(
+                        "not all is as it was, and runs may fail until it is: {}",
+                        not_back.join("; ")
+                    )
+                }
             ));
         }
     }
     sync().map_err(|e| format!("{}: {e}", dir.display()))?;
-    for (name, _) in changes {
-        let (_, old) = staged(dir, name);
-        drop_file(&old, secret(name));
+    // The last change's held copy stays when another does: it tells the
+    // next call that those left aren't to go back.
+    let mut left = false;
+    for (i, (name, _)) in changes.iter().enumerate() {
+        if !left || i + 1 < changes.len() {
+            left |= drop_file(&staged(dir, name).1, secret(name)).is_err();
+        }
     }
     sync().map_err(|e| format!("{}: {e}", dir.display()))
 }
@@ -900,6 +961,89 @@ mod tests {
                 .is_none_or(|e| e != "old" && e != "staged")),
             "{names:?}"
         );
+    }
+
+    /// A file that can't be put back is kept, and named with what to do;
+    /// the next setup puts it back before it changes anything.
+    #[test]
+    fn a_file_that_cant_be_put_back_is_kept() {
+        let t = bko_holt::testutil::TempDir::new("bkob-state-kept");
+        let d = set_up(&t);
+        std::fs::write(d.join(PASSWORD), b"old horse").unwrap();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        let config = read(CONFIG);
+        let new = |pw: &str| {
+            [
+                (REST_URL, Change::Write(b"rest:http://u:p@h/x".to_vec())),
+                (PASSWORD, Change::Write(pw.as_bytes().to_vec())),
+                (CONFIG, Change::Write(b"{}".to_vec())),
+            ]
+        };
+        let secrets = [PASSWORD, REST_URL];
+        // config.json can't be put in place; the rest goes back.
+        let eio = || Err(std::io::Error::other("a bad disk"));
+        let e = replace_all_by(&d, &new("new horse"), &secrets, &|from, to| {
+            if to.ends_with(CONFIG) {
+                return eio();
+            }
+            std::fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(e.ends_with("a bad disk; the earlier files are back"), "{e}");
+        assert_eq!((read(PASSWORD), read(CONFIG)), ("old horse".into(), config));
+        assert!(!d.join(REST_URL).exists() && !d.join("password.old").exists());
+        // Nor can the password be put back, nor the new rest-url (a folder
+        // now) be removed.
+        let broken = |from: &Path, to: &Path| {
+            if to.ends_with(CONFIG) {
+                std::fs::remove_file(d.join(REST_URL)).unwrap();
+                std::fs::create_dir(d.join(REST_URL)).unwrap();
+                return eio();
+            }
+            if from.ends_with("password.old") {
+                return eio();
+            }
+            std::fs::rename(from, to)
+        };
+        let e = replace_all_by(&d, &new("new horse"), &secrets, &broken).unwrap_err();
+        assert!(!e.contains("the earlier files are back"), "{e}");
+        let (old, p) = (d.join("password.old"), d.join(PASSWORD));
+        let rename = format!("kept as {}: rename it to {}", old.display(), p.display());
+        assert!(e.contains(&rename), "{e}");
+        let rest = format!(
+            "{} is new and couldn't be removed",
+            d.join(REST_URL).display()
+        );
+        assert!(e.contains(&rest), "{e}");
+        assert_eq!(read("password.old"), "old horse");
+        assert!(!d.join("config.json.old").exists());
+        std::fs::remove_dir(d.join(REST_URL)).unwrap();
+        // Setup again: still not to be put back, so nothing is changed.
+        let e = replace_all_by(&d, &new("third horse"), &secrets, &broken).unwrap_err();
+        assert!(e.contains("rename it to"), "{e}");
+        assert_eq!(read("password.old"), "old horse");
+        // Put back first: a setup that fails too leaves it in place.
+        let e = replace_all_by(&d, &new("third horse"), &secrets, &|from, to| {
+            if to.ends_with(CONFIG) {
+                return eio();
+            }
+            std::fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(e.ends_with("the earlier files are back"), "{e}");
+        assert_eq!(read(PASSWORD), "old horse");
+        // One killed once all was in place: the held copies only go.
+        std::fs::write(d.join("password.old"), b"older").unwrap();
+        std::fs::write(d.join("config.json.old"), b"older").unwrap();
+        let e = replace_all_by(&d, &new("third horse"), &secrets, &|_, _| eio()).unwrap_err();
+        assert!(e.ends_with("the earlier files are back"), "{e}");
+        assert_eq!(read(PASSWORD), "old horse");
+        replace_all(&d, &new("third horse"), &secrets).unwrap();
+        assert_eq!(
+            (read(PASSWORD), read(CONFIG)),
+            ("third horse".into(), "{}".into())
+        );
+        assert!(!d.join("password.old").exists());
     }
 
     #[test]

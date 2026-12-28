@@ -22,6 +22,11 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     }
 }
 
+/// The ID of a FAT or an exFAT, as blkid writes it: `1A2B-3C4D`.
+fn volume_id(serial: u32) -> String {
+    format!("{:04X}-{:04X}", serial >> 16, serial & 0xffff)
+}
+
 fn vfat(src: &dyn ByteSource, b: &[u8]) -> Option<Content> {
     if b[510] != 0x55 || b[511] != 0xaa {
         // mkfs.fat always writes the signature; very old DOS disks may not,
@@ -158,48 +163,48 @@ fn root_dir_label(dir: &[u8]) -> Option<String> {
 }
 
 fn exfat(b: &[u8]) -> Option<Content> {
-    let bps_shift = u8_at(b, 108);
-    let spc_shift = u8_at(b, 109);
-    if !(9..=12).contains(&bps_shift) || spc_shift > 25 {
+    // autorewritten
+    // Both sizes are powers of two, stored as the exponent.
+    let sector_shift = u8_at(b, 108);
+    let cluster_shift = u8_at(b, 109); // in sectors
+    if !matches!(sector_shift, 9..=12) || cluster_shift > 25 {
         return None;
     }
-    let serial = le32(b, 100);
-    let d = Obj::new()
-        .set("bytes_per_sector", 1u64 << bps_shift)
-        .set("cluster_size", 1u64 << (bps_shift + spc_shift))
-        .set("size_bytes", le64(b, 72) << bps_shift)
+    let details = Obj::new()
+        .set("bytes_per_sector", 1u64 << sector_shift)
+        .set("cluster_size", 1u64 << (sector_shift + cluster_shift))
+        // A damaged length may lose its top bits here, but can't panic.
+        .set("size_bytes", le64(b, 72) << sector_shift)
         .set("revision", format!("{}.{}", u8_at(b, 105), u8_at(b, 104)));
     Some(Content {
         kind: "exfat".into(),
         usage: "filesystem",
-        uuid: Some(format!("{:04X}-{:04X}", serial >> 16, serial & 0xffff)),
+        uuid: Some(volume_id(le32(b, 100))),
         label: None,
         version: None,
-        details: d,
+        details,
         extra: None,
     })
 }
 
 fn ntfs(b: &[u8]) -> Option<Content> {
-    let bps = u64::from(le16(b, 11));
-    let spc_raw = u8_at(b, 13);
-    if !matches!(bps, 256..=4096) || !bps.is_power_of_two() {
+    // autorewritten
+    let bytes_per_sector = u64::from(le16(b, 11));
+    if !matches!(bytes_per_sector, 256 | 512 | 1024 | 2048 | 4096) {
         return None;
     }
-    // Values above 0x80 encode a cluster size of 2^(256 - n) bytes.
-    let cluster = if spc_raw > 0x80 {
-        1u64 << (256 - u32::from(spc_raw)).min(31)
-    } else {
-        u64::from(spc_raw) * bps
+    let cluster_size = match u8_at(b, 13) {
+        0 => return None,
+        sectors @ ..=0x80 => u64::from(sectors) * bytes_per_sector,
+        // Values above 0x80 encode a cluster size of 2^(256 - n) bytes
+        // (taken as 2^31 at most).
+        n => 1 << (256 - u32::from(n)).min(31),
     };
-    if cluster == 0 {
-        return None;
-    }
     let sectors = le64(b, 0x28);
-    let d = Obj::new()
-        .set("bytes_per_sector", bps)
-        .set("cluster_size", cluster)
-        .set("size_bytes", sectors.saturating_mul(bps))
+    let details = Obj::new()
+        .set("bytes_per_sector", bytes_per_sector)
+        .set("cluster_size", cluster_size)
+        .set("size_bytes", sectors.saturating_mul(bytes_per_sector))
         .set("mft_cluster", le64(b, 0x30));
     Some(Content {
         kind: "ntfs".into(),
@@ -207,7 +212,7 @@ fn ntfs(b: &[u8]) -> Option<Content> {
         uuid: Some(format!("{:016X}", le64(b, 0x48))),
         label: None,
         version: None,
-        details: d,
+        details,
         extra: None,
     })
 }

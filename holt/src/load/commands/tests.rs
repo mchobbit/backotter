@@ -25425,6 +25425,38 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
 }
 
+/// BSD night Z: a UFS on a ZFS volume that fstab mounts. The volume came back
+/// empty, and the restored system stopped at its start: "Automatic file
+/// system check failed", single-user mode.  It is made again, and mounted for
+/// the restore where the source had it; the one that wasn't mounted is made.
+#[test]
+fn a_ufs_on_a_zfs_volume_is_made_again() {
+    let vol: &[(&str, &str)] = &[("type", "volume"), ("volsize", "536870912"), ("mounted", "-"), ("mountpoint", "-")];
+    let mut v = freebsd_zfs_with(&[], &[("zroot/vol", vol, &[]), ("zroot/idle", vol, &[]), ("zroot/raw", vol, &[])]);
+    for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if matches!(s(d, "name").as_deref(), Some("zroot/vol" | "zroot/idle")) {
+            d.put("ufs", crate::json::parse(r#"{"newfs": "newfs -L volufs -O 2 -U -j -s 1048576 DEVICE", "tunefs": {"-a": "disabled", "-L": "volufs"}}"#).unwrap());
+        }
+    }
+    let line = |ds: &str, at: &str| crate::json::Obj::new().set("spec", format!("/dev/zvol/{ds}")).set("source", format!("/dev/zvol/{ds}")).set("file", at).set("target", at).set("type", "ufs").set("fstype", "ufs").set("options", "rw").build();
+    let ms = at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap();
+    ms.push(line("zroot/vol", "/vol"));
+    let fstab = at_mut(&mut v, &["storage", "fstab"]).as_array_mut().unwrap();
+    fstab.extend([line("zroot/vol", "/vol"), line("zroot/idle", "/idle")]);
+    let b = freebsd_plan(&v);
+    let f = words(&b, Stage::Format);
+    assert_eq!(f.matches(" DEVICE").count(), 0, "{f}");
+    for l in ["-s 1048576 /dev/zvol/zroot/vol", "-s 1048576 /dev/zvol/zroot/idle"] {
+        assert!(f.lines().any(|x| x.starts_with("newfs ") && x.ends_with(l)), "{l}: {f}");
+    }
+    assert!(!f.contains("/dev/zvol/zroot/raw"), "{f}");
+    let m = words(&b, Stage::Mount);
+    assert_eq!(m.matches("mount -t ufs /dev/zvol/").count(), 1, "{m}");
+    assert!(m.contains("mount -t ufs /dev/zvol/zroot/vol /mnt/bko-target/vol"), "{m}");
+    assert!(!b.notes.iter().any(|n| n.contains("isn't on the layout's disks")), "{:?}", b.notes);
+    assert!(b.notes.iter().any(|n| n.starts_with("ZFS volume zroot/raw: made empty")), "{:?}", b.notes);
+}
+
 /// BSD night Z: a dataset that a file system mounted after it hid (a UFS with
 /// `late` in fstab, on a directory above it).  The backup has what hid it at
 /// its path; mounted for the restore, the dataset would take those files.

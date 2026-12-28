@@ -1200,7 +1200,28 @@ impl Builder<'_> {
     /// target device's sectors, and the tunefs settings newfs doesn't take.
     pub(crate) fn other_newfs(&mut self, src: &str, dev: &str) -> Vec<Cmd> {
         let p = self.layout.device(src).cloned().unwrap_or(Value::Null);
-        let Some(cmd) = s(&p, "newfs") else {
+        self.newfs_of(src, &p, dev)
+    }
+
+    /// The UFS on the source's ZFS volume DS (the dump's `ufs` of it, FreeBSD's
+    /// only), made on it here, HERE: an fstab line for one that has none stops
+    /// the restored system at its start, in single-user mode.
+    pub(crate) fn zvol_newfs(&mut self, ds: &Value, here: &str) -> Vec<Cmd> {
+        let (Some(name), Some(p)) = (s(ds, "name"), ds.get("ufs").filter(|p| !p.is_null()).cloned()) else {
+            return vec![];
+        };
+        let dev = format!("/dev/zvol/{here}");
+        let mut out = vec![Cmd::script(
+            r#"i=0; while [ ! -c "$1" ]; do i=$((i+1)); [ $i -le 100 ] || { echo "$1 didn't appear" >&2; exit 1; }; sleep 0.1; done"#,
+            &[dev.as_str()],
+        )];
+        out.extend(self.newfs_of(&format!("ZFS volume {name}"), &p, &dev));
+        out
+    }
+
+    /// `other_newfs`, with P the dump's record of the UFS on SRC.
+    fn newfs_of(&mut self, src: &str, p: &Value, dev: &str) -> Vec<Cmd> {
+        let Some(cmd) = s(p, "newfs") else {
             self.problems.push(format!(
                 "{src}: UFS, but the dump has no newfs command for it (dumpfs -m)"
             ));
@@ -1242,7 +1263,7 @@ impl Builder<'_> {
             }
         } else if self.fam == Some(Family::FreeBsd) {
             if let Some(said) =
-                newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, &p))
+                newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, p))
             {
                 why += &format!("; {said}");
             }

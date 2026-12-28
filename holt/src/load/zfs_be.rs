@@ -796,6 +796,27 @@ impl Builder<'_> {
         out
     }
 
+    /// The ZFS volume whose UFS SPEC, /dev/zvol/VOLUME, is, where the dump has
+    /// what it takes to make it again (`ufs`).
+    pub(crate) fn zvol_ufs(&self, spec: &str) -> Option<String> {
+        let name = spec.strip_prefix("/dev/zvol/")?;
+        let all = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
+        let v = all.iter().find(|d| s(d, "name").as_deref() == Some(name))?;
+        v.get("ufs").filter(|u| !u.is_null()).map(|_| name.to_string())
+    }
+
+    /// The UFSes on ZFS volumes the source had mounted, where it had them.
+    pub(crate) fn zvol_mounts(&self) -> Vec<(String, Cmd)> {
+        let t = &self.opts.target;
+        let one = |m: &Value| {
+            let (at, spec) = (s(m, "target")?, s(m, "source")?);
+            let name = self.zvol_ufs(&spec).filter(|_| safe_target_subpath(&at) && !self.was_hidden(&spec, &at))?;
+            let dev = format!("/dev/zvol/{}", self.zname(&name));
+            Some((at.clone(), Cmd::new(&["mount", "-t", "ufs", &dev, &format!("{t}{at}")])))
+        };
+        self.layout.arr(&["storage", "mounts"]).iter().filter_map(one).collect()
+    }
+
     /// Whether a later mount hid what the `FreeBSD` source had of SOURCE, a
     /// device or a dataset, at AT (`freebsd::hidden_mounts`): what the backup
     /// has there is the other's, so it isn't mounted there for the restore.

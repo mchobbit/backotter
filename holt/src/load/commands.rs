@@ -11583,9 +11583,11 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
-                self.notes.push(format!(
-                    "ZFS volume {name}: made empty; archivers back up files, not zvols{pve}"
-                ));
+                self.notes.push(if ds.get("ufs").is_some_and(|u| !u.is_null()) {
+                    format!("ZFS volume {name}: its UFS is made again on it, and has the files the backup has of it, if it was mounted")
+                } else {
+                    format!("ZFS volume {name}: made empty; archivers back up files, not zvols{pve}")
+                });
             } else if self.fam != Some(crate::other::Family::Illumos) {
                 a.push("-u".into());
             }
@@ -11618,6 +11620,8 @@ impl Builder<'_> {
                 let qhere = shell_quote(&here);
                 out.push(Cmd::new(&["sh", "-c", &format!("[ \"$(zfs get -H -o value mounted {qhere})\" != yes ] || zfs unmount {qhere}")]));
             }
+            let newfs = self.zvol_newfs(&ds, &here);
+            out.extend(newfs);
             self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             self.datasets.push(here);
         }
@@ -12243,6 +12247,8 @@ impl Builder<'_> {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
                     ));
+                } else if self.zvol_ufs(&s(e, "spec").unwrap_or_default()).is_some() {
+                    // (`zvol_mounts` has it, if the source had it mounted.)
                 } else if ty == "zfs" && !legacy_source && self.fam == Some(crate::other::Family::FreeBsd) {
                     // (`legacy_mounts` has those the source had mounted.)
                     let ds = s(e, "spec").unwrap_or_default();
@@ -12614,6 +12620,8 @@ impl Builder<'_> {
         // their sources' paths (load/zfs_be.rs).
         let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
         let extra = self.legacy_mounts(&have);
+        ms.extend(extra);
+        let extra = self.zvol_mounts();
         ms.extend(extra);
         let extra = self.be_mount_cmds();
         // (illumos' aren't `mount`s: zfs-mount makes no directory.)

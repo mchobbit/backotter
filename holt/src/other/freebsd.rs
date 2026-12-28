@@ -706,6 +706,25 @@ pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
     )
 }
 
+/// Gives each ZFS volume of ZFS that a line of LINES, the mounts and fstab,
+/// has as a UFS, /dev/zvol/VOLUME, its `ufs`: the `newfs` that makes it again
+/// and its `tunefs` settings, as a partition's.
+fn add_zvol_ufs<'e>(sys: &Sys, zfs: &mut Value, lines: impl Iterator<Item = &'e mounts::FstabEntry>) {
+    let vols: Vec<&str> = lines.filter(|m| m.vfstype == "ufs").filter_map(|m| m.spec.strip_prefix("/dev/zvol/")).collect();
+    let list = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut);
+    for d in list.into_iter().flatten() {
+        let Some(name) = d.get_str("name").filter(|n| vols.contains(n)) else {
+            continue;
+        };
+        let dev = format!("/dev/zvol/{name}");
+        let newfs = sys.run("dumpfs", &["-m", &dev]).and_then(|t| newfs_of(&t, &dev));
+        if let Some(newfs) = newfs {
+            let ufs = Obj::new().set("newfs", newfs).set("tunefs", tunefs_of(sys, &dev));
+            d.put("ufs", ufs);
+        }
+    }
+}
+
 /// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
 /// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
 /// device (`unknown_vdevs`, load's own check).  And of what else load
@@ -1165,6 +1184,8 @@ pub fn report_only(
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
     crate::report::add_zfs_rules(sys, &mut zfs);
+    let lines = sys.read("/etc/fstab").map(|t| mounts::parse_fstab(&t)).unwrap_or_default();
+    add_zvol_ufs(sys, &mut zfs, mount_list.iter().chain(&lines));
     // (Said now, while the source is there to mount them.)
     let root = mount_list.iter().find(|m| m.file == "/" && m.vfstype == "zfs").map(|m| m.spec.as_str());
     for w in crate::report::unmounted_data(zfs.arr_at(&["tools", "datasets"]), root) {

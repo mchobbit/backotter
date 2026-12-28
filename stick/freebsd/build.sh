@@ -326,7 +326,9 @@ EOF
 # (GEOM_RAID, in GENERIC) doesn't taste at boot: tasting started the internal
 # disks' RAID volumes and rebuilt a dirty one, writing metadata and data
 # (docs/design/ro-boot-other.md).  `sysctl kern.geom.raid.enable=1` and a
-# retaste bring them back for a user who wants one.
+# retaste bring them back for a user who wants one.  The kernel's messages on
+# the screen have the dark slate behind them that the Linux image's boot
+# screen has, not black (vt(4); a BIOS PC's text screen stays black).
 {
     echo '# BackOtter rescue stick.'
     echo 'vfs.mountroot.timeout="10"'
@@ -334,9 +336,18 @@ EOF
     echo 'boot_multicons="YES"'
     echo 'hint.uart.0.baud="115200"'
     echo "$GRAID_OFF"
+    echo 'kern.vt.color.0.rgb="#1F2937"'
     cat "in/boot-tail.$([ "${TEST:-0}" = 1 ] && echo test || echo release)"
 } >root/boot/loader.conf
 grep -qxF "$GRAID_OFF" root/boot/loader.conf || die "root/boot/loader.conf lacks $GRAID_OFF"
+
+# BackOtter's boot screen in the place of the loader's menu.  loader.lua reads
+# local.lua if there is one; none of FreeBSD's own files changes.
+[ ! -e root/boot/lua/local.lua ] || die "the memstick has a /boot/lua/local.lua of its own"
+grep -qF 'try_include("local")' root/boot/lua/loader.lua || die "loader.lua doesn't read local.lua any more"
+mkdir -p root/boot/images/backotter
+install -m 444 in/*.lua root/boot/lua/
+install -m 444 in/*.png root/boot/images/backotter/
 
 # BackOtter's console on ttyv0 and the serial console, logged in as root
 # by getty itself, as agetty --autologin --login-program does on Linux; ttyv1

@@ -355,6 +355,8 @@ pub fn scan(host: &mut dyn Host, base: &Path, mount: bool) -> Result<Value, Stri
     let all = host.file_systems()?;
     if mount {
         make_private(base)?;
+        // (A new look: what a restore kept here is chosen anew.)
+        let _ = std::fs::remove_file(base.join(KEPT));
     }
     let (root, base) = (&real(&host.scan_root()), &real(base));
     for fs in &all {
@@ -444,8 +446,12 @@ pub enum Released {
     Busy(String),
 }
 
+/// In a base folder: a restore reads the repository its last `release` kept
+/// there.  The next scan or `release` there takes it away.
+pub const KEPT: &str = ".kept";
+
 /// Unmounts what `scan` left mounted in BASE, but the file system KEEP (a
-/// path, the chosen repository's) is in.
+/// path, the chosen repository's) is in: `KEPT` then says that it is in use.
 ///
 /// # Errors
 ///
@@ -479,7 +485,65 @@ pub fn release(
         };
         out.push((top, did));
     }
+    let mark = base.join(KEPT);
+    if out.iter().any(|(_, d)| *d == Released::Kept) {
+        std::fs::write(&mark, b"").map_err(|e| format!("{}: {e}", mark.display()))?;
+    } else {
+        let _ = std::fs::remove_file(&mark);
+    }
     Ok(out)
+}
+
+/// Unmounts what every console's scan left mounted, for a program that needs
+/// those file systems for itself: `scan_root`'s own mounts and each folder's
+/// in it.  Nothing is unmounted while one of them is a restore's (`KEPT`).
+///
+/// # Errors
+///
+/// A restore reads one, HOST can't tell what is mounted, or something is
+/// still mounted.
+pub fn release_all(host: &mut dyn Host) -> Result<Vec<PathBuf>, String> {
+    let root = real(&host.scan_root());
+    let there = |host: &mut dyn Host| -> Result<Vec<PathBuf>, String> {
+        let mut b: Vec<PathBuf> = host
+            .mounts()?
+            .into_iter()
+            .filter(|m| m.at.starts_with(&root) && m.at != root)
+            .filter_map(|m| m.at.parent().map(Path::to_path_buf))
+            .collect();
+        b.sort();
+        b.dedup();
+        Ok(b)
+    };
+    let bases = there(host)?;
+    if let Some(b) = bases.iter().find(|b| b.join(KEPT).exists()) {
+        let on = b
+            .strip_prefix(&root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|n| !n.is_empty())
+            .map_or(String::new(), |n| format!(" on {n}"));
+        return Err(format!(
+            "bko-rescue{on} is restoring from this stick's backups, or was: leave it there first (or start the PC again)"
+        ));
+    }
+    let (mut out, mut busy) = (Vec::new(), Vec::new());
+    // One console's mount can stand on another's: again, while it helps.
+    for _ in 0..=bases.len() {
+        busy.clear();
+        for b in there(host)? {
+            for (top, did) in release(host, &b, None)? {
+                match did {
+                    Released::Released | Released::Kept => out.push(top),
+                    Released::Busy(why) => busy.push(format!("{}: {why}", top.display())),
+                }
+            }
+        }
+        if busy.is_empty() {
+            return Ok(out);
+        }
+    }
+    Err(format!("still in use: {}", busy.join("; ")))
 }
 
 #[cfg(test)]

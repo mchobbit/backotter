@@ -14,10 +14,12 @@ menu from there, and back.  No host, no VM."""
 import importlib.util
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -120,6 +122,47 @@ class LoopCases:
         self.assertEqual(log, ["run ", "stty sane", "run ", "stty sane", "run ", "stty sane", "menu failed 2",
                                "run ", "stty sane", "menu failed 2", "run ", "stty sane", "menu left"], r.stderr)
 
+    def test_an_enter_typed_during_a_run_doesnt_answer_the_result_screen(self):
+        # A whole line and half a one, typed on a terminal while the backup (Linux: the restore too)
+        # runs: after a PASS that Enter would power the PC off.
+        if self.SCRIPT not in (LINUX, BSD):
+            return
+        for screen in ("result_screen 0",) + (("restore_result_screen 0 any",) if self.SCRIPT == LINUX else ()):
+            lib = self.lib()
+            # Linux: no program is run, as after a restore the stick's may be unreadable.
+            bare = "PATH=/nonexistent; " if self.SCRIPT == LINUX else ""
+            stubs = "".join(f'{c}() {{ echo "END {c}"; }}\n' for c in ("shutdown", "systemctl", "hard_reboot", "hard_poweroff"))
+            body = f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n{stubs}echo WORKING; sleep 1; {bare}{screen}; echo BACK'
+            ours, theirs = os.openpty()
+            p = subprocess.Popen([self.SHELL, "-c", body], stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True)
+            os.close(theirs)
+            got = b""
+
+            def upto(mark):
+                nonlocal got
+                end = time.monotonic() + 20
+                while mark not in got and time.monotonic() < end:
+                    if select.select([ours], [], [], 0.2)[0]:
+                        try:
+                            got += os.read(ours, 4096)
+                        except OSError:   # Linux: the other end is closed.
+                            return
+            try:
+                upto(b"WORKING")
+                os.write(ours, b"\nr")
+                upto(b"m: menu ")
+                time.sleep(0.5)
+                os.write(ours, b"m\n")
+                upto(b"BACK\r\n")
+                p.wait(20)
+            finally:
+                p.kill()
+                p.wait()
+                os.close(ours)
+            self.assertIn(b"BACK", got, screen)
+            self.assertNotIn(b"not found", got, screen)
+            self.assertNotIn(b"END", got, screen)
+
     def test_a_slow_failure_counts_and_an_end_with_0_resets_the_count(self):
         # However long each ran (the stub's clock is gone: a crash on a key press, long after
         # the start, counts as one that came at once).
@@ -157,7 +200,7 @@ class LoopCases:
         lib = self.lib()
         body = 'show_status() { :; }\nclear() { :; }\nmenu WHY; echo returned\n'
         whys = (("nested", True), ("left", True), ("failed 3", True), ("", False))
-        if self.SCRIPT == LINUX:
+        if self.SCRIPT in (LINUX, BSD):
             whys += (("busy", True), ("boot", True))
         for why, returned in whys:
             r = subprocess.run([self.SHELL, "-c", f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n' + body.replace("WHY", why)],
@@ -168,7 +211,7 @@ class LoopCases:
                 self.assertIn("bko-rescue ended (status 3) 3 times in a row: this menu instead.", r.stdout)
                 self.assertIn("  Enter: start bko-rescue again", r.stdout)
             elif why == "busy":
-                self.assertIn("  Enter: start bko-rescue, once that run has ended\n", r.stdout)
+                self.assertRegex(r.stdout, "  Enter: start bko-rescue, once that (run )?has ended\n")
             elif why == "boot":
                 self.assertIn("  Enter: start bko-rescue\n", r.stdout)
             elif why:
@@ -525,6 +568,121 @@ def bsd_case(shell):
                                          ("NetBSD", "ttyE0", "", [])):
                 r, log = lib.run(body.format(os=os_, tty=tty, kenv=kenv), env={"SIZE": "67 240"})
                 self.assertEqual(log, want, (os_, tty, kenv, r.stderr))
+
+        # ---- FreeBSD's backup to the stick (docs/design/freebsd-stick-backup.md, step 6) ----
+
+        def fbsd(self, lib, os_="FreeBSD", asked="1", tty="ttyv0", console="ttyv0,ttyu0,/ttyv0,ttyu0,", held=False,
+                 backup=0, release=0):
+            """Stubs of a FreeBSD console: what kenv, sysctl and the lock say, bko-stick-backup's
+            and bko-holt's exit statuses."""
+            b, h, lock = (os.path.join(lib.dir, n) for n in ("bko-stick-backup", "bko-holt", "stick.lock"))
+            for path, code, name in ((b, backup, "backup"), (h, release, "holt")):
+                with open(path, "w") as f:
+                    f.write(f'#!/bin/sh\necho "{name} $*" >>"{lib.log}"\nexit {code}\n')
+                os.chmod(path, 0o755)
+            open(lock, "w").close()
+            return (f'uname() {{ echo {os_}; }}\nkenv() {{ [ "$*" = "-q bko.stick-backup" ] && echo "{asked}"; }}\n'
+                    f'sysctl() {{ echo "{console}"; }}\nthis_tty() {{ echo {tty}; }}\n'
+                    f'lockf() {{ return {75 if held else 0}; }}\nshutdown() {{ echo "shutdown $*" >>"$LOG"; }}\n'
+                    f'BACKUP="{b}"; HOLT="{h}"; STICK_LOCK="{lock}"\n')
+
+        def real_busy(self):
+            """The console's own stick_busy_elsewhere, which Lib's stubs replace."""
+            with open(BSD) as f:
+                return re.search(r"^stick_busy_elsewhere\(\) \{.*?^\}\n", f.read(), re.M | re.S)[0]
+
+        def test_the_loaders_entry_backs_up_once_per_boot_and_enter_powers_off(self):
+            lib = self.lib()
+            pre = self.fbsd(lib)
+            r, log = lib.run(pre + 'main', codes=(0,), stdin="\n")
+            self.assertEqual([x for x in log if not x.startswith("stty")],
+                             ["holt store release --all", "backup ", "shutdown -p now", "menu boot", "run ", "menu left"],
+                             r.stderr)
+            self.assertIn("Enter: power off   r: reboot   m: menu", r.stdout)
+            self.assertIn("just press Enter there", r.stdout)
+            # getty starts the script again: no second run.
+            r, log = lib.run(pre + 'main', codes=(0,), stdin="\n")
+            self.assertEqual([x for x in log if not x.startswith("stty")], ["run ", "menu left"], r.stderr)
+
+        def test_the_boots_backup_runs_on_the_primary_console_only(self):
+            for kw, runs in (({}, True), ({"tty": "ttyu0"}, False), ({"asked": ""}, False), ({"asked": "0"}, False),
+                             ({"tty": "ttyu0", "console": "ttyu0,/ttyv0,ttyu0,"}, True),
+                             ({"console": ""}, True), ({"os_": "NetBSD"}, False), ({"os_": "SunOS"}, False)):
+                lib = self.lib()
+                r, _ = lib.run(self.fbsd(lib, **kw) + 'boot_run_here && echo HERE; boot_run_here && echo TWICE; :')
+                self.assertEqual(r.stdout.split(), ["HERE"] if runs else [], (kw, r.stderr))
+
+        def test_the_result_screens_keys(self):
+            # PASS: Enter powers off.  PARTIAL (3), FAIL (1) or a kill: Enter is the menu.
+            for code, keys, want in ((0, "\n", ["shutdown -p now"]), (0, "r\n", ["shutdown -r now"]), (0, "x\nm\n", []),
+                                     (3, "\n", []), (1, "\n", []), (137, "\n", []), (3, "p\n", ["shutdown -p now"]),
+                                     (1, "r\n", ["shutdown -r now"])):
+                lib = self.lib()
+                r, log = lib.run(self.fbsd(lib, backup=code) + 'run_backup; echo BACK', stdin=keys)
+                self.assertEqual([x for x in log if x.startswith("shutdown")], want, (code, keys, r.stderr))
+                self.assertIn("BACK", r.stdout, (code, keys))
+
+        def test_no_backup_starts_while_a_restore_reads_the_stick(self):
+            lib = self.lib()
+            r, log = lib.run(self.fbsd(lib, release=1) + 'run_backup', stdin="\n")
+            self.assertEqual([x for x in log if not x.startswith("stty")], ["holt store release --all"])
+            self.assertIn("The backup wasn't started.  Nothing was written.", r.stdout)
+            self.assertIn("Enter: menu   r: reboot   p: power off", r.stdout)
+
+        def test_the_menus_items_5_and_6_are_freebsds_only(self):
+            show = 'menu() { :; }\n'
+            with open(BSD) as f:
+                real = re.search(r"^menu\(\) \{.*?^\}\n", f.read(), re.M | re.S)[0]
+            for kw, six in (({}, True), ({"os_": "NetBSD"}, False), ({"os_": "OpenBSD"}, False),
+                            ({"os_": "DragonFly"}, False), ({"os_": "SunOS"}, False)):
+                lib = self.lib()
+                pre = self.fbsd(lib, **kw) + show + real + 'show_status() { :; }\nrun_backup() { echo BACKUP; }\n'
+                r, _ = lib.run(pre + 'menu left; echo BACK', stdin="5\n6\n\n")
+                for t in ("  5) Back up this PC to this stick\n  6) Restore a backup\n", "Choose [1-6]: ", "BACKUP"):
+                    self.assertEqual(t in r.stdout, six, (kw, t, r.stdout, r.stderr))
+                self.assertEqual("Choose [1-4]: " in r.stdout, not six, kw)
+                self.assertIn("BACK\n", r.stdout)
+            # A FreeBSD image from before, with no bko-stick-backup: as the others.
+            lib = self.lib()
+            pre = self.fbsd(lib) + show + real + 'show_status() { :; }\nBACKUP=/nonexistent\n'
+            r, _ = lib.run(pre + 'menu left', stdin="\n")
+            self.assertIn("Choose [1-4]: ", r.stdout)
+            # Item 6 goes to bko-rescue: from its own shell, by "exit".
+            lib = self.lib()
+            pre = self.fbsd(lib) + show + real + 'show_status() { :; }\n'
+            r, _ = lib.run(pre + 'menu nested; echo BACK', stdin="6\n")
+            self.assertIn('Type "exit" to go back to bko-rescue', r.stdout)
+            self.assertIn("BACK", r.stdout)
+
+        def test_another_consoles_backup_keeps_bko_rescue_away(self):
+            for kw, busy in (({"asked": ""}, False), ({"asked": "", "held": True}, True), ({"tty": "ttyu0"}, True),
+                             ({}, False), ({"os_": "NetBSD", "held": True, "tty": "ttyu0"}, False)):
+                lib = self.lib()
+                r, _ = lib.run(self.fbsd(lib, **kw) + self.real_busy() + 'stick_busy_elsewhere && echo BUSY; :')
+                self.assertEqual("BUSY" in r.stdout, busy, (kw, r.stderr))
+            # The boot's, on the primary console: started, ended, and died before its end.
+            lib = self.lib()
+            pre = self.fbsd(lib, tty="ttyu0") + self.real_busy()
+            state = 'mkdir -p "$RUN/boot-backup"; {}\nstick_busy_elsewhere && echo BUSY; backup_status'
+            for do, busy, says in (('echo $$ >"$RUN/boot-backup/pid"', True, "The backup is running on ttyv0."),
+                                   ('echo 999999999 >"$RUN/boot-backup/pid"', False, "stopped before its end"),
+                                   (': >"$RUN/boot-backup/ended"', False, "has ended; its result is there")):
+                r, _ = lib.run(pre + state.format(do))
+                self.assertEqual("BUSY" in r.stdout, busy, (do, r.stderr))
+                self.assertIn(says, r.stdout)
+            # A look for backups holds the same lock, so neither is named alone.
+            r, _ = lib.run(self.fbsd(lib, asked="", held=True) + 'backup_status')
+            self.assertIn("A backup, or another look for backups, is running on another console", r.stdout)
+            # The loop shows the menu instead.
+            r, log = lib.run(self.fbsd(lib, asked="") + 'stick_busy_elsewhere() { return 0; }\nlaunch')
+            self.assertEqual(log, ["menu busy"], r.stderr)
+
+        def test_each_freebsd_console_has_its_own_folder_for_the_scan(self):
+            lib = self.lib()
+            for kw, want in (({}, "/var/run/bko-store/ttyv0"), ({"tty": "pts/3"}, "/var/run/bko-store/pts-3"),
+                             ({"os_": "OpenBSD"}, "")):
+                r, _ = lib.run(self.fbsd(lib, **kw) + 'unset BKO_STORE_BASE\nstore_base; echo "B=${BKO_STORE_BASE:-}"')
+                self.assertEqual(r.stdout.strip(), f"B={want}", (kw, r.stderr))
 
     BsdLoop.__name__ = BsdLoop.__qualname__ = "BsdLoop_" + re.sub(r"\W", "_", os.path.basename(shell))
     return BsdLoop

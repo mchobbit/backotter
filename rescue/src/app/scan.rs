@@ -31,14 +31,20 @@
 //! all there is, as before.  A scan that fails lists nothing too, but Type
 //! a location says so and why, and < Look again > scans once more; the
 //! same with nothing found, when the scan names filesystems it couldn't
-//! look in (its `skipped`).  The scan is Linux's.
+//! look in (its `skipped`).
+//!
+//! The FreeBSD stick has no `bko-store`: there `bko-holt store scan` and
+//! `store release` do the same with the same document, for the stick's own
+//! partition 4 alone (freebsd-stick-backup.md, step 6).  FreeBSD can't mount
+//! that for a backup while a scan's mount is there, so it is given back
+//! sooner: before a shell, and at the session's end (App::release_at_end).
 //!
 //! A typed address may name a machine's folder in a store
 //! (`.../backotter/machines/ID`, as README.txt and the store's own
 //! README.txt name it, backup-store.md's open question 3): its `repo/` is
 //! the repository.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::json::Value;
 use crate::text::{cap, Clean};
@@ -154,22 +160,53 @@ fn path_ok(p: &str) -> bool {
     p.starts_with('/') && !p.chars().any(char::is_control)
 }
 
-/// The variable the Linux console sets for each bko-rescue it starts: its
-/// own folder for the scan's mounts, `/run/bko-store/<tty>` (rescue-tui.md,
+/// The variable the Linux and BSD consoles set for each bko-rescue they start:
+/// its own folder for the scan's mounts, `/run/bko-store/<tty>` (rescue-tui.md,
 /// "What RT13 built").  tty1 and the serial console each run a bko-rescue;
 /// with one folder between them, one's scan or release would unmount what
 /// the other reads or kept.
 pub const BASE_VAR: &str = "BKO_STORE_BASE";
-/// Where every scan's folder is (bko-store's SCAN_ROOT).
-const BASE_ROOT: &str = "/run/bko-store/";
 
-/// `--base DIR` for BASE, when it is a folder of its own in /run/bko-store
-/// (one name, no control characters, not `.` or `..`); else nothing, and
-/// bko-store's default, /run/bko-store.
-fn base_args(base: Option<&str>) -> Vec<std::ffi::OsString> {
-    match base.and_then(|b| b.strip_prefix(BASE_ROOT)) {
+/// The program that looks for the backups here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Looker {
+    /// The Linux stick's bko-store: every disk of this computer.
+    Store(PathBuf),
+    /// The FreeBSD stick's bko-holt: the stick alone.
+    Holt(PathBuf),
+}
+
+impl Looker {
+    /// Where every scan's folder is (bko-store's SCAN_ROOT, bko-holt's
+    /// `backupstore::scan::SCAN_ROOT`).
+    fn root(&self) -> &'static str {
+        match self {
+            Looker::Store(_) => "/run/bko-store/",
+            Looker::Holt(_) => "/var/run/bko-store/",
+        }
+    }
+
+    /// Whether it looks on the stick only.
+    pub fn stick_only(&self) -> bool {
+        matches!(self, Looker::Holt(_))
+    }
+
+    /// The program and its arguments so far: WHAT.
+    fn start(&self, what: &str) -> (&Path, Vec<std::ffi::OsString>) {
+        match self {
+            Looker::Store(p) => (p, vec![what.into()]),
+            Looker::Holt(p) => (p, vec!["store".into(), what.into()]),
+        }
+    }
+}
+
+/// `--base DIR` for BASE, when it is a folder of its own in ROOT, the
+/// program's (one name, no control characters, not `.` or `..`); else
+/// nothing, and the program's default, ROOT itself.
+fn base_args(root: &str, base: Option<&str>) -> Vec<std::ffi::OsString> {
+    match base.and_then(|b| b.strip_prefix(root)) {
         Some(n) if !n.is_empty() && n != "." && n != ".." && !n.contains('/') && !n.chars().any(char::is_control) => {
-            vec!["--base".into(), format!("{BASE_ROOT}{n}").into()]
+            vec!["--base".into(), format!("{root}{n}").into()]
         }
         _ => Vec::new(),
     }
@@ -180,9 +217,10 @@ fn base_env() -> Option<String> {
 }
 
 /// `bko-store scan --json [--base DIR]`.
-pub fn cmd(prog: &Path) -> Cmd {
-    let mut args: Vec<std::ffi::OsString> = vec!["scan".into(), "--json".into()];
-    args.extend(base_args(base_env().as_deref()));
+pub fn cmd(by: &Looker) -> Cmd {
+    let (prog, mut args) = by.start("scan");
+    args.push("--json".into());
+    args.extend(base_args(by.root(), base_env().as_deref()));
     let mut c = Cmd::new(prog, args);
     c.stdout_max = super::DOC_MAX;
     c.timeout_ms = SCAN_MS;
@@ -191,9 +229,9 @@ pub fn cmd(prog: &Path) -> Cmd {
 
 /// `bko-store release [--base DIR] [--keep PATH]`: the scan's mounts
 /// unmounted, but the one PATH (the chosen repository, a local path) is in.
-pub fn release_cmd(prog: &Path, keep: Option<&str>) -> Cmd {
-    let mut args: Vec<std::ffi::OsString> = vec!["release".into()];
-    args.extend(base_args(base_env().as_deref()));
+pub fn release_cmd(by: &Looker, keep: Option<&str>) -> Cmd {
+    let (prog, mut args) = by.start("release");
+    args.extend(base_args(by.root(), base_env().as_deref()));
     if let Some(k) = keep {
         args.push("--keep".into());
         args.push(k.into());
@@ -421,14 +459,29 @@ mod tests {
 
     #[test]
     fn a_consoles_own_base_and_nothing_else() {
-        let a = |b: &str| base_args(Some(b)).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let a = |b: &str| base_args("/run/bko-store/", Some(b)).iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert_eq!(a("/run/bko-store/tty1"), ["--base", "/run/bko-store/tty1"]);
         assert_eq!(a("/run/bko-store/ttyS0"), ["--base", "/run/bko-store/ttyS0"]);
         for bad in ["", "/run/bko-store", "/run/bko-store/", "/run/bko-store/..", "/run/bko-store/.", "/run/bko-store/a/b",
                     "/tmp/x", "/run/bko-store/a\nb", "run/bko-store/tty1"] {
             assert!(a(bad).is_empty(), "{bad:?}");
         }
-        assert!(base_args(None).is_empty());
+        assert!(base_args("/run/bko-store/", None).is_empty());
+        // The FreeBSD stick's root is another, and Linux's isn't one there.
+        let holt = Looker::Holt("/usr/local/bin/bko-holt".into());
+        assert_eq!(base_args(holt.root(), Some("/var/run/bko-store/ttyv0")).len(), 2);
+        assert!(base_args(holt.root(), Some("/run/bko-store/ttyv0")).is_empty());
+    }
+
+    #[test]
+    fn each_sticks_own_program_looks() {
+        let line = |c: Cmd| c.line();
+        let (store, holt) = (Looker::Store("/b/bko-store".into()), Looker::Holt("/b/bko-holt".into()));
+        assert!(line(cmd(&store)).starts_with("/b/bko-store scan --json"));
+        assert!(line(cmd(&holt)).starts_with("/b/bko-holt store scan --json"));
+        assert!(line(release_cmd(&store, None)).starts_with("/b/bko-store release"));
+        assert!(line(release_cmd(&holt, Some("/x"))).ends_with("--keep /x"));
+        assert!(holt.stick_only() && !store.stick_only());
     }
 
     /// holt-json.md's open question 46, as `bko-store q46` picks them.

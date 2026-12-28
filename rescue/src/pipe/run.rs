@@ -104,11 +104,16 @@ pub fn session<W: Wire>(pipe: &mut Pipe<W>, opts: Opts, base: impl FnOnce() -> R
     let real = sys::RealSys::new(base, scratch);
     let mut app = App::new(Box::new(real), session, opts, Where { os, ssh: false, serial: false });
     let ending = drive(&mut app, pipe);
-    // As `run`: the scan's mounts but the chosen repository's, then the
-    // session's files, wiped; only then the bye.
-    app.release_stores();
+    // As `run`: the scan's mounts, then the session's files, wiped; only
+    // then the bye.
+    end(&mut app);
     drop(app);
     say_bye(pipe, ending)
+}
+
+/// What `run` does at its end, too: the scan's mounts given back.
+pub fn end(app: &mut App) {
+    app.release_at_end();
 }
 
 fn say_bye<W: Wire>(pipe: &mut Pipe<W>, e: Ending) -> i32 {

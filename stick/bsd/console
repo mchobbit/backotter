@@ -22,6 +22,16 @@
 # good when the image has no bko-rescue; and from bko-rescue's shell, as
 # "menu" (an alias from $ENV) or "$BKO_MENU" (console --menu).  Enter alone
 # there goes (back) to bko-rescue.
+#
+# FreeBSD's stick can also back the PC up to itself
+# (docs/design/freebsd-stick-backup.md).  The loader's entry "Back up this PC
+# to this stick" sets bko.stick-backup=1 in the kernel's environment; the
+# primary console then runs bko-stick-backup once per boot, before anything
+# else, and shows its result.  Menu item 5 runs the same, and item 6 starts
+# bko-rescue.  While a backup runs, the other consoles show the menu and not
+# bko-rescue, whose look for backups would get in its way.  Each console's
+# bko-rescue gets a folder of its own for that look's mounts (BKO_STORE_BASE).
+# All of it is FreeBSD's only: the others have no bko-stick-backup.
 
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 # illumos: POSIX grep (-E) first.
@@ -36,6 +46,11 @@ RESCUE=/usr/local/bin/bko-rescue
 RUN=/var/run/backotter                   # remote-access's note is here too
 FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 VT_FONTS=/usr/share/vt/fonts
+# FreeBSD's:
+BACKUP=/usr/local/bin/bko-stick-backup
+HOLT=/usr/local/bin/bko-holt
+STICK_LOCK=/var/run/bko-holt/stick-backup.lock  # bko-holt's: held while a backup runs
+STORE_ROOT=/var/run/bko-store            # bko-holt store scan's mounts: a folder per console in it
 
 disks() {
     case $(uname -s) in
@@ -60,7 +75,167 @@ show_status() {
         echo
         cat $RUN/remote-access
     fi
+    backup_status
     echo
+}
+
+# Whether this stick can back the PC up to itself: FreeBSD's.
+has_backup() { [ "$(uname -s)" = FreeBSD ] && [ -x "$BACKUP" ]; }
+
+# Whether the loader's backup entry started this system.
+boot_run_asked() {
+    [ "$(uname -s)" = FreeBSD ] || return 1
+    case $(kenv -q bko.stick-backup 2>/dev/null) in 1 | [Yy][Ee][Ss]) return 0 ;; esac
+    return 1
+}
+
+# The kernel's primary console: the first in kern.console's list of those in
+# use ("ttyv0,ttyu0,/ttyv0,ttyu0,").  The screen where it doesn't say.
+primary_console() {
+    p=$(sysctl -n kern.console 2>/dev/null)
+    p=${p%%/*}
+    p=${p%%,*}
+    echo "${p:-ttyv0}"
+}
+
+# Whether this console starts the boot's backup: asked for, the primary
+# console, and the first time in this boot (getty restarts this script
+# whenever it exits).  It leaves its pid in the mark, for boot_run_going.
+boot_run_here() {
+    boot_run_asked || return 1
+    [ "$(this_tty)" = "$(primary_console)" ] || return 1
+    { [ -d $RUN ] || mkdir -m 700 $RUN; } 2>/dev/null
+    mkdir -m 700 "$RUN/boot-backup" 2>/dev/null || return 1
+    { echo $$ >"$RUN/boot-backup/pid.new" && mv -f "$RUN/boot-backup/pid.new" "$RUN/boot-backup/pid"; } 2>/dev/null
+    return 0
+}
+
+# Whether the boot's backup is still to end: no "ended" in its mark, and the
+# script that started it is alive, or not known yet (no mark so far).
+boot_run_going() {
+    [ ! -e "$RUN/boot-backup/ended" ] || return 1
+    [ -e "$RUN/boot-backup/pid" ] || return 0
+    read -r pid 2>/dev/null <"$RUN/boot-backup/pid"
+    case $pid in '' | *[!0-9]*) return 0 ;; esac
+    kill -0 "$pid" 2>/dev/null
+}
+
+# Whether a backup runs now: its lock is held.  A look for backups holds it
+# too, for a moment (longer on a slow stick, so the texts say both), so it is
+# asked for 3 seconds.  (bko-holt waits longer than
+# this holds it.)
+stick_run_going() {
+    [ -e "$STICK_LOCK" ] || return 1
+    lockf -k -s -t 3 "$STICK_LOCK" true 2>/dev/null
+    [ $? -eq 75 ]                        # EX_TEMPFAIL: held
+}
+
+# Whether a backup runs on another console: the boot's, or one that a menu or
+# a shell started there.
+stick_busy_elsewhere() {
+    has_backup || return 1
+    if boot_run_asked && [ "$(this_tty)" != "$(primary_console)" ] && boot_run_going; then
+        return 0
+    fi
+    stick_run_going
+}
+
+# backup_status: the status screen's lines about a backup on another console.
+backup_status() {
+    has_backup || return 0
+    said=no
+    if boot_run_asked; then
+        p=$(primary_console)
+        if [ "$(this_tty)" != "$p" ]; then
+            echo
+            if [ -e "$RUN/boot-backup/ended" ]; then
+                echo "The backup started at boot on $p has ended; its result is there."
+            elif boot_run_going; then
+                echo "The backup is running on $p."
+                said=yes
+            else
+                echo "The backup started at boot on $p stopped before its end."
+            fi
+        fi
+    fi
+    if [ $said = no ] && stick_run_going; then
+        echo
+        echo "A backup, or another look for backups, is running on another console: don't"
+        echo "reboot or power off now."
+    fi
+}
+
+# run_backup [boot]: bko-stick-backup in the foreground on this terminal (it
+# asks for the password and YES), then its result screen.  "boot": the boot's
+# run, whose end the other consoles are told.  The mounts that looks for
+# backups left go first: partition 4 can't be written while it is mounted.
+run_backup() {
+    clear 2>/dev/null
+    echo "BackOtter: backing this PC up to this stick."
+    echo
+    echo "If you were asked for a disk's passphrase before the stick's first menu came"
+    echo "up: it isn't needed.  Next time just press Enter there."
+    echo
+    trap ':' INT
+    if "$HOLT" store release --all >/dev/null; then
+        "$BACKUP"
+        rc=$?
+    else
+        echo "The backup wasn't started.  Nothing was written."
+        rc=1
+    fi
+    trap - INT
+    stty sane 2>/dev/null
+    [ "${1:-}" != boot ] || : >"$RUN/boot-backup/ended"
+    result_screen $rc
+}
+
+# drop_typed: forget what was typed while a command ran, whole lines and
+# half ones, so that an Enter pressed too early doesn't answer the next
+# question (after a PASS it powers the PC off).
+drop_typed() {
+    [ -t 0 ] || return 0
+    was=$(stty -g 2>/dev/null) || return 0
+    stty -icanon min 0 time 1 2>/dev/null
+    dd bs=1024 count=64 of=/dev/null 2>/dev/null
+    stty "$was" 2>/dev/null
+}
+
+# result_screen STATUS: what next.  After a PASS Enter powers off; after
+# anything else the backup's last lines stay on screen and Enter goes to the
+# menu, so the person can read the reason or open a shell.
+result_screen() {
+    echo
+    drop_typed
+    while :; do
+        if [ "$1" -eq 0 ]; then
+            printf 'Enter: power off   r: reboot   m: menu '
+            read -r k || exit 0
+            case $k in
+                "") shutdown -p now; return ;;
+                r | R) shutdown -r now; return ;;
+                m | M) return ;;
+            esac
+        else
+            printf 'Enter: menu   r: reboot   p: power off '
+            read -r k || exit 0
+            case $k in
+                "") return ;;
+                r | R) shutdown -r now; return ;;
+                p | P) shutdown -p now; return ;;
+            esac
+        fi
+    done
+}
+
+# BKO_STORE_BASE: this console's own folder for the mounts of bko-rescue's
+# look for backups (bko-rescue passes it to bko-holt store scan as --base).
+store_base() {
+    [ "$(uname -s)" = FreeBSD ] || return 0
+    t=$(this_tty)
+    [ -n "$t" ] || return 0
+    BKO_STORE_BASE=$STORE_ROOT/$(echo "$t" | tr / -)
+    export BKO_STORE_BASE
 }
 
 # The terminal's name without /dev/: ttyE0, tty00, term/a, console.
@@ -155,20 +330,26 @@ console_setup() {
     fix_size
     set_font
     shell_env
+    store_base
 }
 
 # menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
 # up, and with it Enter alone returns (to bko-rescue): nested (from
-# bko-rescue's shell, console --menu), left (bko-rescue ended with 0) or
-# failed (bko-rescue's failures in a row; STATUS its last exit status).  With
-# none (no bko-rescue) it never returns.  No terminal to read from: exit,
+# bko-rescue's shell, console --menu), left (bko-rescue ended with 0), busy
+# (a backup on another console: the loop asks again), boot (after the boot's
+# backup) or failed (bko-rescue's failures in a row; STATUS its last exit
+# status).  With none (no bko-rescue) it never returns.  No terminal to read from: exit,
 # and getty (svc.startd on illumos) starts a fresh console.
 menu() {
     case ${1:-} in
         nested | left) back="  Enter: back to bko-rescue" ;;
+        busy) back="  Enter: start bko-rescue, once that has ended" ;;
+        boot) back="  Enter: start bko-rescue" ;;
         failed) back="  Enter: start bko-rescue again" ;;
         *) back= ;;
     esac
+    most=4
+    ! has_backup || most=6
     while :; do
         clear 2>/dev/null
         show_status
@@ -180,11 +361,16 @@ menu() {
         echo "  2) Allow remote access (SSH)"
         echo "  3) Reboot"
         echo "  4) Power off"
+        if [ $most -eq 6 ]; then
+            echo "  5) Back up this PC to this stick"
+            echo "  6) Restore a backup"
+        fi
         [ -z "$back" ] || echo "$back"
         echo
         # printf, not read -p: OpenBSD's ksh takes -p as a coprocess.
-        printf 'Choose [1-4]: '
+        printf 'Choose [1-%s]: ' $most
         read -r choice || exit 0
+        if [ $most -eq 4 ]; then case $choice in 5 | 6) continue ;; esac; fi
         case $choice in
             # DragonFly's sh has no -l (a login shell).
             1) if [ "$(uname -s)" = DragonFly ]; then /bin/sh -i; else /bin/sh -l; fi ;;
@@ -192,6 +378,15 @@ menu() {
             # illumos' shutdown has neither: its reboot and poweroff do the same.
             3) if [ "$(uname -s)" = SunOS ]; then reboot; else shutdown -r now; fi ;;
             4) if [ "$(uname -s)" = SunOS ]; then poweroff; else shutdown -p now; fi ;;
+            5) run_backup ;;
+            6) if [ -z "$back" ]; then
+                   printf "This stick has no bko-rescue.  Press Enter to continue. "; read -r _
+               elif [ "${1:-}" = nested ]; then
+                   echo "Type \"exit\" to go back to bko-rescue: it lists the backups."
+                   return 0
+               else
+                   return 0
+               fi ;;
             "") [ -z "$back" ] || return 0 ;;
         esac
     done
@@ -220,6 +415,8 @@ launch() {
             menu failed $rc
             # One more failure brings the menu back.
             fails=$((FAILS_MAX - 1))
+        elif stick_busy_elsewhere; then
+            menu busy
         else
             run_rescue
             rc=$?
@@ -239,6 +436,11 @@ main() {
         exit 0
     fi
     console_setup
+    if boot_run_here; then
+        run_backup boot
+        # Its result screen's "menu" is this menu; Enter starts bko-rescue.
+        [ ! -x "$RESCUE" ] || menu boot
+    fi
     launch
 }
 

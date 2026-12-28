@@ -380,6 +380,18 @@ install -m 755 in/bko-holt root/usr/local/bin/
 install -m 755 in/bko-rescue root/usr/local/bin/
 install -m 755 in/bko-stick-backup root/usr/local/bin/
 install -m 644 in/backotter.json root/.disk/
+# The loader menu's entry "Back up this PC to this stick": loader.lua loads
+# local.lua by itself.  The menu it adds to must be the one it was written for.
+grep -q '^try_include("local")' root/boot/lua/loader.lua && grep -q '^menu.welcome = {' root/boot/lua/menu.lua ||
+    die "the loader's menu isn't the one local.lua adds an entry to"
+[ ! -e root/boot/lua/local.lua ] || die "the memstick has a /boot/lua/local.lua already"
+install -m 444 in/local.lua root/boot/lua/
+# What the backup and bko-rescue's look for backups run (bko-holt's stick/slice4).
+for f in sbin/gpart sbin/newfs sbin/fsck_ffs sbin/tunefs sbin/mount sbin/umount sbin/mount_nullfs \
+    sbin/gnop sbin/zfs sbin/zpool sbin/kldload bin/df bin/kenv usr/bin/lockf \
+    boot/kernel/geom_nop.ko boot/kernel/nullfs.ko boot/kernel/zfs.ko; do
+    [ -e "root/$f" ] || die "the memstick has no /$f"
+done
 
 # /etc, /root and /home in memory (see the top).  rc.initdiskless copies each
 # md_size along, and DIR.remove lists what to delete after copying.
@@ -421,5 +433,11 @@ mdconfig -d -u "$md"; md=
 mkimg -s mbr -b root/boot/mbr -p efi:=efi.img \
     -p freebsd:-"mkimg -s bsd -b root/boot/boot -p freebsd-ufs:=root.ufs" \
     -p fat16b:=in/config.img -a 2 -o out/image.img
+# The backups start at 4 GiB (bko-holt's slice4.rs, START), so that a new image
+# written over a stick leaves them there.
+size=$(stat -f %z out/image.img)
+[ "$size" -le $((4 * 1024 * 1024 * 1024)) ] ||
+    die "the image is $size bytes: over 4 GiB, where a stick's backups start"
+echo "Size: $((size / 1048576)) MiB of the 4096 before a stick's backups"
 md2=$(mdconfig -a -t vnode -o readonly -f out/image.img)
 gpart show "$md2" "${md2}s2"

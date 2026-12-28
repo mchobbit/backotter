@@ -598,14 +598,13 @@ fn nvram_entry(tdev: &str) -> [Cmd; 2] {
 /// BYTES in words: "about N GiB" (tenths under 10 GiB), MiB under a tenth
 /// of a GiB.
 pub fn about(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     let tenths = bytes.saturating_mul(10).saturating_add(GIB / 2) / GIB;
-    if tenths == 0 {
-        format!("about {} MiB", (bytes.saturating_add(1 << 19) >> 20).max(1))
-    } else if tenths >= 100 {
-        format!("about {} GiB", (tenths + 5) / 10)
-    } else {
-        format!("about {}.{} GiB", tenths / 10, tenths % 10)
+    match tenths {
+        0 => format!("about {} MiB", ((bytes + MIB / 2) / MIB).max(1)),
+        1..100 => format!("about {}.{} GiB", tenths / 10, tenths % 10),
+        _ => format!("about {} GiB", (tenths + 5) / 10),
     }
 }
 
@@ -636,15 +635,17 @@ pub struct Checked {
 /// SHA-256 of LEN bytes of SRC at START, read 4 MiB at a time; None where
 /// they can't all be read.
 fn sha256_at(src: &dyn ByteSource, start: u64, len: u64) -> Option<String> {
-    let mut h = crate::bytes::Sha256::new();
-    let mut at = 0u64;
-    while at < len {
-        let n = (len - at).min(4 << 20);
-        let b = src.read_exact_at(start.checked_add(at)?, usize::try_from(n).ok()?)?;
-        h.update(&b);
-        at += n;
+    // autorewritten
+    const PIECE: u64 = 4 << 20;
+    let mut hash = crate::bytes::Sha256::new();
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(PIECE);
+        let piece = src.read_exact_at(start.checked_add(done)?, usize::try_from(n).ok()?)?;
+        hash.update(&piece);
+        done += n;
     }
-    Some(h.hex())
+    Some(hash.hex())
 }
 
 /// The check of a restored `ZimaOS` disk (`bko-holt zimaos-check`): SRC is
@@ -670,16 +671,16 @@ pub fn check(layout: &Value, src: &dyn ByteSource, ss: u64) -> Checked {
 /// them itself, so both remedies, each under its condition; with the NVRAM
 /// entry's command (on CX's disk) where the boot stage makes one.
 fn remedy(differ: &[String], n_raw: usize, cx: &Context) -> String {
+    // autorewritten
     let (list, verb) = match differ {
+        [] => ("disk".into(), "isn't"),
         [one] => (one.clone(), "isn't"),
         [init @ .., last] => (format!("{} and {last}", init.join(", ")), "aren't"),
-        [] => ("disk".into(), "isn't"),
     };
     let nvram = if cx.nvram {
-        let disk = if cx.disk.is_empty() {
-            "DISK"
-        } else {
-            cx.disk.as_str()
+        let disk = match cx.disk.as_str() {
+            "" => "DISK",
+            disk => disk,
         };
         format!(
             "; make ZimaOS's NVRAM entry by hand, which this stage would have made: efibootmgr --create --disk {disk} --part 1 --label {NVRAM_LABEL} --loader '{NVRAM_LOADER}' (first delete the old \"{NVRAM_LABEL}\" entries efibootmgr lists, each with efibootmgr -b NNNN -B)"
@@ -695,68 +696,101 @@ fn remedy(differ: &[String], n_raw: usize, cx: &Context) -> String {
 /// `check`, knowing CX (the disk's node, whether the plan makes the NVRAM
 /// entry, progress lines): where a raw partition isn't the dump's (or p1's
 /// grubenv, GRUB.CFG, FAT serial or label, or loader aren't), `remedy`.
-#[allow(clippy::too_many_lines)]
 pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> Checked {
-    let mut c = Checked::default();
+    // autorewritten
+    let only = |error: String| Checked {
+        errors: vec![error],
+        ..Checked::default()
+    };
     let Some(z) = of(layout) else {
-        c.errors
-            .push("the layout has no boot.zimaos (not a ZimaOS dump)".into());
-        return c;
+        return only("the layout has no boot.zimaos (not a ZimaOS dump)".into());
     };
     let Some(gpt) = crate::parttable::read_gpt(src, ss) else {
-        c.errors.push(format!(
+        return only(format!(
             "the target has no GPT that could be read ({ss}-byte sectors)"
         ));
-        return c;
     };
-    let mut extents: [Option<(u64, u64)>; 8] = [None; 8];
-    for i in 0..8 {
-        let n = i as u32 + 1;
-        let Some(e) = gpt.parts.iter().find(|p| p.number == n) else {
-            c.errors.push(format!(
-                "the restored GPT has no partition {n} ({})",
-                NAMES[i]
-            ));
+
+    let mut errors = Vec::new();
+    let extents = check_gpt(&gpt, z, ss, &mut errors);
+    let mut differ = check_raw(layout, z, src, &extents, cx.progress, &mut errors);
+    let p1 = extents[0]
+        .map(|extent| check_p1(z, src, extent, &gpt))
+        .unwrap_or_default();
+    // p1 is raw, so a fault in its files is a differing SHA-256 too, unless
+    // the dump has none: `remedy` names it either way, and once.
+    let boot = numbered(0);
+    if !p1.errors.is_empty() && !differ.contains(&boot) {
+        differ.insert(0, boot);
+    }
+    errors.extend(p1.errors);
+    errors.extend(p1.gpt_errors);
+    let n_raw = raw_n(z);
+    Checked {
+        errors,
+        summary: p1.summary.map_or_else(String::new, |p1| {
+            format!("zimaos: the restored GPT has the installer's eight as the dump has them; p1-p{n_raw} are the dump's byte for byte (SHA-256); {p1}")
+        }),
+        remedy: (!differ.is_empty()).then(|| remedy(&differ, n_raw, cx)),
+    }
+}
+
+/// Partition I (0 for p1) as the check names a raw one: `casaos-boot (p1)`.
+fn numbered(i: usize) -> String {
+    format!("{} (p{})", NAMES[i], i + 1)
+}
+
+/// The restored GPT (in SS-byte sectors) held to the installer's eight and
+/// to the dump's starts and sizes (Z; p8's size is the plan's), each fault
+/// put in ERRORS.  Where each of the eight is, (start, length) in bytes,
+/// also of one with a fault.
+fn check_gpt(
+    gpt: &crate::parttable::Gpt,
+    z: &Value,
+    ss: u64,
+    errors: &mut Vec<String>,
+) -> [Option<(u64, u64)>; 8] {
+    // autorewritten
+    let bytes = |x: Option<u64>| x.map_or("?".into(), |x| x.to_string());
+    let mut extents = [None; 8];
+    for (i, extent) in extents.iter_mut().enumerate() {
+        let (n, name) = (i + 1, NAMES[i]);
+        let Some(p) = gpt.parts.iter().find(|p| p.number as usize == n) else {
+            errors.push(format!("the restored GPT has no partition {n} ({name})"));
             continue;
         };
-        if e.name != NAMES[i]
-            || e.uuid.to_ascii_lowercase() != GUIDS[i]
-            || e.type_guid.to_ascii_lowercase() != TYPES[i]
-        {
-            c.errors.push(format!(
-                "the restored GPT's partition {n} is named {:?}, of type {}, PARTUUID {}: the installer's is {}, {}, {}",
-                e.name,
-                e.type_guid.to_ascii_lowercase(),
-                e.uuid.to_ascii_lowercase(),
-                NAMES[i],
-                TYPES[i],
-                GUIDS[i]
+
+        let ptype = p.type_guid.to_ascii_lowercase();
+        let uuid = p.uuid.to_ascii_lowercase();
+        if p.name != name || ptype != TYPES[i] || uuid != GUIDS[i] {
+            errors.push(format!(
+                "the restored GPT's partition {n} is named {:?}, of type {ptype}, PARTUUID {uuid}: the installer's is {name}, {}, {}",
+                p.name, TYPES[i], GUIDS[i]
             ));
         }
-        let want = |k: &str| part(z, i).and_then(|p| p.get(k)).and_then(Value::as_u64);
-        let start = e.first_lba.checked_mul(ss);
-        let size = e
-            .last_lba
-            .checked_sub(e.first_lba)
-            .and_then(|x| x.checked_add(1))
-            .and_then(|x| x.checked_mul(ss));
+
+        let want = |key: &str| part(z, i)?.get_u64(key);
+        let start = p.first_lba.checked_mul(ss);
         if start.is_none() || start != want("start_bytes") {
-            c.errors.push(format!(
-                "the restored {} starts at byte {}, the dump's at {}",
-                NAMES[i],
-                start.map_or("?".into(), |x| x.to_string()),
-                want("start_bytes").map_or("?".into(), |x| x.to_string())
+            errors.push(format!(
+                "the restored {name} starts at byte {}, the dump's at {}",
+                bytes(start),
+                bytes(want("start_bytes"))
             ));
         }
-        if i < 7 && (size.is_none() || size != want("size_bytes")) {
-            c.errors.push(format!(
-                "the restored {} is {} bytes, the dump's {}",
-                NAMES[i],
-                size.map_or("?".into(), |x| x.to_string()),
-                want("size_bytes").map_or("?".into(), |x| x.to_string())
+        let size = p
+            .last_lba
+            .checked_sub(p.first_lba)
+            .and_then(|sectors| sectors.checked_add(1))
+            .and_then(|sectors| sectors.checked_mul(ss));
+        if n < 8 && (size.is_none() || size != want("size_bytes")) {
+            errors.push(format!(
+                "the restored {name} is {} bytes, the dump's {}",
+                bytes(size),
+                bytes(want("size_bytes"))
             ));
         }
-        extents[i] = start.zip(size);
+        *extent = start.zip(size);
     }
     let extra: Vec<String> = gpt
         .parts
@@ -765,47 +799,58 @@ pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> 
         .map(|p| format!("{} ({:?})", p.number, p.name))
         .collect();
     if !extra.is_empty() {
-        c.errors.push(format!(
+        errors.push(format!(
             "the restored GPT has partitions besides the eight: {}",
             extra.join(", ")
         ));
     }
-    // The raw partitions, byte for byte: a restore whose raw writes broke
-    // off (its marker restored by the archiver before them) stops here.
+    extents
+}
+
+/// The raw partitions of SRC (at EXTENTS) held to the dump's images byte for
+/// byte, each fault put in ERRORS: a restore whose raw writes broke off (its
+/// marker restored by the archiver before them) stops here.  The names of
+/// those that differ.
+fn check_raw(
+    layout: &Value,
+    z: &Value,
+    src: &dyn ByteSource,
+    extents: &[Option<(u64, u64)>; 8],
+    progress: bool,
+    errors: &mut Vec<String>,
+) -> Vec<String> {
+    // autorewritten
     let wants = raw_wants(layout);
-    let n_raw = raw_n(z);
-    let mut differ: Vec<String> = Vec::new();
-    for i in 0..n_raw {
-        let what = format!("{} (p{})", NAMES[i], i + 1);
-        let Some((_, size, sha)) = wants.iter().find(|(k, ..)| *k == i) else {
-            c.errors
-                .push(format!("the dump has no raw image of {what}"));
+    let mut differ = Vec::new();
+    for (i, extent) in extents.iter().enumerate().take(raw_n(z)) {
+        let what = numbered(i);
+        let Some((_, size, sha)) = wants.iter().find(|(of, ..)| *of == i) else {
+            errors.push(format!("the dump has no raw image of {what}"));
             continue;
         };
-        let (Some(size), Some(sha)) = (*size, sha.as_deref()) else {
-            c.errors.push(format!(
+        let (Some(size), Some(sha)) = (*size, sha) else {
+            errors.push(format!(
                 "the dump gives no size or SHA-256 of {what}'s raw image"
             ));
             continue;
         };
-        let Some((start, len)) = extents[i] else {
-            continue; // the GPT's fault, said
+        // Not there, or smaller than the image: the GPT's fault, said (the
+        // dump's size of p1-p7 is their images').
+        let Some((start, _)) = extent.filter(|(_, len)| *len >= size) else {
+            continue;
         };
-        if len < size {
-            continue; // its size, said
-        }
-        if cx.progress {
+        if progress {
             eprintln!(
                 "zimaos-check: reading the restored {what}, {} ({size} bytes), for its SHA-256",
                 about(size)
             );
         }
         match sha256_at(src, start, size) {
-            None => c.errors.push(format!(
+            None => errors.push(format!(
                 "the restored {what} can't be read ({size} bytes at byte {start})"
             )),
             Some(got) if !got.eq_ignore_ascii_case(sha) => {
-                c.errors.push(format!(
+                errors.push(format!(
                     "the restored {what} isn't the dump's byte for byte (SHA-256 {got}, the dump's {sha})"
                 ));
                 differ.push(what);
@@ -813,143 +858,154 @@ pub fn check_in(layout: &Value, src: &dyn ByteSource, ss: u64, cx: &Context) -> 
             Some(_) => {}
         }
     }
-    // p1's files, read; a fault in them (p1 is raw: its SHA-256 differs
-    // too, unless the dump has none) is p1's for `remedy`.  A GRUB.CFG
-    // root=PARTUUID that no partition of the restored GPT has is the
-    // GPT's (said after, no remedy: the restore stage doesn't write the
-    // table), not p1's (review M-b).
-    let before = c.errors.len();
-    let gpt_faults = check_p1(&mut c, z, src, &gpt, extents[0], n_raw);
-    if c.errors.len() > before && !differ.iter().any(|d| d.ends_with("(p1)")) {
-        differ.insert(0, format!("{} (p1)", NAMES[0]));
-    }
-    c.errors.extend(gpt_faults);
-    if !differ.is_empty() {
-        c.remedy = Some(remedy(&differ, n_raw, cx));
-    }
-    c
+    differ
 }
 
-/// The restored p1 at EXTENT of SRC (GPT its table), read with
-/// `crate::fatfs` (never mounted): its FAT serial and label, grubenv's
-/// keys, GRUB.CFG and its `root=PARTUUID`s, and the loader, held to the
-/// dump's (Z); the summary, where they agree.  p1's faults go to C; those
-/// of GPT (a GRUB.CFG `root=PARTUUID` none of its partitions has) are
-/// returned, for C after p1's are counted.
-#[allow(clippy::too_many_lines)]
+/// What `check_p1` found.
+#[derive(Default)]
+struct P1 {
+    /// p1's own faults.
+    errors: Vec<String>,
+    /// Its GRUB.CFG's `root=PARTUUID`s that no partition of the restored GPT
+    /// has.  The GPT's faults, not p1's (review M-b): said after p1's, and
+    /// no remedy, as the restore stage doesn't write the table.
+    gpt_errors: Vec<String>,
+    /// The summary's words on p1, where it could be opened.
+    summary: Option<String>,
+}
+
+/// The restored p1 at (START, LEN) of SRC, read with `crate::fatfs` (never
+/// mounted): its FAT serial and label, grubenv's keys, GRUB.CFG and its
+/// `root=PARTUUID`s (GPT the restored table), and the loader, held to the
+/// dump's (Z).
 fn check_p1(
-    c: &mut Checked,
     z: &Value,
     src: &dyn ByteSource,
+    (start, len): (u64, u64),
     gpt: &crate::parttable::Gpt,
-    extent: Option<(u64, u64)>,
-    n_raw: usize,
-) -> Vec<String> {
-    let mut gpt_faults = Vec::new();
-    let Some((start, len)) = extent else {
-        return gpt_faults;
-    };
-    let part1 = crate::bytes::OffsetSource {
+) -> P1 {
+    // autorewritten
+    let mut p1 = P1::default();
+    let window = crate::bytes::OffsetSource {
         inner: src,
         start,
         len,
     };
-    let vol = match crate::fatfs::Volume::open(&part1) {
-        Ok(v) => v,
+    let vol = match crate::fatfs::Volume::open(&window) {
+        Ok(vol) => vol,
         Err(e) => {
-            c.errors.push(format!(
+            p1.errors.push(format!(
                 "the restored p1 isn't a FAT file system this reads: {e}"
             ));
-            return gpt_faults;
+            return p1;
         }
     };
-    let b = z.get("boot").cloned().unwrap_or(Value::Null);
-    let bs = |path: &[&str]| b.at(path).and_then(Value::as_str).map(str::to_string);
     for (what, got, want) in [
-        ("FAT serial", vol.serial_text(), bs(&["fat_serial"])),
-        ("FAT label", vol.dir_label(), bs(&["fat_label"])),
+        ("FAT serial", vol.serial_text(), "fat_serial"),
+        ("FAT label", vol.dir_label(), "fat_label"),
     ] {
-        if want.is_some() && got != want {
-            c.errors.push(format!(
-                "the restored p1's {what} is {}, the dump's {}",
-                got.unwrap_or_else(|| "none".into()),
-                want.unwrap_or_default()
+        let Some(want) = z.str_at(&["boot", want]) else {
+            continue;
+        };
+        if got.as_deref() != Some(want) {
+            p1.errors.push(format!(
+                "the restored p1's {what} is {}, the dump's {want}",
+                got.as_deref().unwrap_or("none")
             ));
         }
     }
-    let file = |path: &str, max: u64| match vol.find(path) {
-        Ok(Some(e)) if !e.dir => vol.read_file(&e, max).ok(),
-        _ => None,
-    };
-    let mut said_env = String::new();
-    match file(GRUBENV, 64 << 10).map(|x| crate::snapcore::parse_grubenv(&x)) {
-        None => c.errors.push(format!(
+
+    let file = |path: &str| vol.find(path).ok().flatten().filter(|e| !e.dir);
+    let contents = |path: &str, max: u64| vol.read_file(&file(path)?, max).ok();
+    let mut env_said = String::new();
+    if let Some(grubenv) = contents(GRUBENV, 64 << 10) {
+        env_said = check_grubenv(z, &grubenv, &mut p1.errors);
+    } else {
+        p1.errors.push(format!(
             "the restored p1 has no {GRUBENV} that could be read"
-        )),
-        Some(env) => {
-            let mut kv = Vec::new();
-            for k in GRUBENV_KEYS {
-                let want = bs(&["grubenv", "vars", k]);
-                let got = env.get(k).map(str::to_string);
-                if got != want {
-                    c.errors.push(format!(
-                        "the restored grubenv's {k} is {}, the dump's {}",
-                        got.map_or("unset".into(), |g| format!("{g:?}")),
-                        want.map_or("unset".into(), |w| format!("{w:?}"))
-                    ));
-                }
-                kv.push(format!("{k}={}", env.get(k).unwrap_or("")));
-            }
-            said_env = kv.join(" ");
-        }
+        ));
     }
-    let want_uuids: Vec<String> = strs(b.at(&["grub_cfg", "partuuids"]));
-    match file(GRUB_CFG, 1 << 20) {
-        None => c.errors.push(format!(
+    let roots = strs(z.at(&["boot", "grub_cfg", "partuuids"]));
+    if let Some(cfg) = contents(GRUB_CFG, 1 << 20) {
+        check_grub_cfg(z, &cfg, &roots, gpt, &mut p1);
+    } else {
+        p1.errors.push(format!(
             "the restored p1 has no {GRUB_CFG} that could be read"
-        )),
-        Some(cfg) => {
-            let sha = crate::bytes::sha256_hex(&cfg);
-            if let Some(w) = bs(&["grub_cfg", "sha256"]).filter(|w| *w != sha) {
-                c.errors.push(format!(
-                    "the restored {GRUB_CFG}'s SHA-256 is {sha}, the dump's {w}"
-                ));
-            }
-            let mut got: Vec<String> =
-                crate::zimaos::grub_cfg_entries(&String::from_utf8_lossy(&cfg))
-                    .into_iter()
-                    .map(|e| e.partuuid)
-                    .collect();
-            got.sort();
-            got.dedup();
-            if got != want_uuids {
-                c.errors.push(format!(
-                    "the restored {GRUB_CFG} boots root=PARTUUID {}, the dump's {}",
-                    got.join(", "),
-                    want_uuids.join(", ")
-                ));
-            }
-            for u in &got {
-                if !gpt.parts.iter().any(|p| p.uuid.eq_ignore_ascii_case(u)) {
-                    gpt_faults.push(format!(
-                        "the restored {GRUB_CFG} boots root=PARTUUID={u}, which no partition of the restored GPT has"
-                    ));
-                }
-            }
-        }
+        ));
     }
-    if b.get("fallback") == Some(&Value::Bool(true))
-        && !matches!(vol.find(FALLBACK), Ok(Some(e)) if !e.dir)
-    {
-        c.errors.push(format!(
+    if z.bool_at(&["boot", "fallback"]) == Some(true) && file(FALLBACK).is_none() {
+        p1.errors.push(format!(
             "the restored p1 has no {FALLBACK}, the loader the NVRAM entry boots"
         ));
     }
-    c.summary = format!(
-        "zimaos: the restored GPT has the installer's eight as the dump has them; p1-p{n_raw} are the dump's byte for byte (SHA-256); p1's grubenv ({said_env}), {GRUB_CFG} (root=PARTUUID {}) and FAT serial are the dump's",
-        want_uuids.join(", ")
-    );
-    gpt_faults
+    p1.summary = Some(format!(
+        "p1's grubenv ({env_said}), {GRUB_CFG} (root=PARTUUID {}) and FAT serial are the dump's",
+        roots.join(", ")
+    ));
+    p1
+}
+
+/// The keys GRUB.CFG reads and saves in the restored GRUBENV, held to the
+/// dump's (Z), each fault put in ERRORS; those keys as `KEY=VALUE`s.
+fn check_grubenv(z: &Value, grubenv: &[u8], errors: &mut Vec<String>) -> String {
+    // autorewritten
+    let env = crate::snapcore::parse_grubenv(grubenv);
+    // A key set to nothing isn't an unset one.
+    let said = |value: Option<&str>| value.map_or("unset".into(), |v| format!("{v:?}"));
+    for k in GRUBENV_KEYS {
+        let (got, want) = (env.get(k), z.str_at(&["boot", "grubenv", "vars", k]));
+        if got != want {
+            errors.push(format!(
+                "the restored grubenv's {k} is {}, the dump's {}",
+                said(got),
+                said(want)
+            ));
+        }
+    }
+    GRUBENV_KEYS
+        .map(|k| format!("{k}={}", env.get(k).unwrap_or("")))
+        .join(" ")
+}
+
+/// The restored GRUB.CFG held to the dump's: its SHA-256 (Z's), and its
+/// `root=PARTUUID`s, which are to be WANT and partitions of GPT.  Faults go
+/// to P1.
+fn check_grub_cfg(
+    z: &Value,
+    cfg: &[u8],
+    want: &[String],
+    gpt: &crate::parttable::Gpt,
+    p1: &mut P1,
+) {
+    // autorewritten
+    let sha = crate::bytes::sha256_hex(cfg);
+    if let Some(dumped) = z.str_at(&["boot", "grub_cfg", "sha256"]) {
+        if sha != dumped {
+            p1.errors.push(format!(
+                "the restored {GRUB_CFG}'s SHA-256 is {sha}, the dump's {dumped}"
+            ));
+        }
+    }
+    let mut roots: Vec<String> = crate::zimaos::grub_cfg_entries(&String::from_utf8_lossy(cfg))
+        .into_iter()
+        .map(|e| e.partuuid)
+        .collect();
+    roots.sort();
+    roots.dedup();
+    if roots != want {
+        p1.errors.push(format!(
+            "the restored {GRUB_CFG} boots root=PARTUUID {}, the dump's {}",
+            roots.join(", "),
+            want.join(", ")
+        ));
+    }
+    for root in &roots {
+        if !gpt.parts.iter().any(|p| p.uuid.eq_ignore_ascii_case(root)) {
+            p1.gpt_errors.push(format!(
+                "the restored {GRUB_CFG} boots root=PARTUUID={root}, which no partition of the restored GPT has"
+            ));
+        }
+    }
 }
 
 /// The logical sector size sysfs under ROOT gives the block device NAME

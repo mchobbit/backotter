@@ -295,55 +295,17 @@ fn grade(s: &System<'_>, disks: &BTreeSet<&str>, logged: bool) -> (&'static str,
 
 /// `mondo.grade`; all but the best is an open point too.
 pub(super) fn plan(work: &mut Work<'_>) -> Value {
-    let facts = work.facts;
-    let (id, major) = work.system;
-    let version = facts.os_release.here().and_then(|o| o.get("VERSION_ID"));
-    let version = version.map_or("", |v| v);
-    let codename = facts.os_release.here();
-    let codename = codename.and_then(|o| o.get("VERSION_CODENAME"));
-    let codename = codename.map(String::as_str).filter(|c| !c.is_empty());
-    let system = System {
-        id,
-        major,
-        version,
-        mx: facts.names.kept.contains_key(MX),
-    };
-    let own = if system.mx {
-        "This is MX Linux, though it calls itself Debian.  "
-    } else {
-        ""
-    };
-    let (name, line) = if facts.os_copy.is_some() || facts.os_set.is_some() {
-        // It may be one that was made from the one that was tested.  And of the
-        // user's word nothing can be held against the release's codename.
-        (
-            "unsure",
-            "It isn't sure which system this is, so nothing can be said of tests with it.".into(),
-        )
-    } else if codename_of(id, version).is_some_and(|c| codename != Some(c)) {
-        let codename = codename.map_or("no codename".into(), |c| {
-            format!("the codename {}", show(c.as_bytes()))
-        });
-        let text = format!(
-            "{own}Its os-release has the version {} with {codename}, which don't belong together, \
-             so nothing can be said of tests with it.",
-            show(version.as_bytes())
-        );
-        ("unsure", text)
-    } else {
-        let logged = facts.fdisk.here().is_some_and(|d| !d.is_empty());
-        let (name, line) = grade(&system, &disks(work), logged);
-        (name, format!("{own}{line}"))
-    };
+    // autorewritten
+    let (name, text) = name_and_text(work);
     if name != "proven" {
-        let mut tested: Vec<&str> = Vec::new();
+        let mut tested = Vec::new();
         for r in matrix().filter(|r| r.grade == "proven") {
             if !tested.contains(&r.system) {
                 tested.push(r.system);
             }
         }
         let words = Words {
-            what: line.clone(),
+            what: text.clone(),
             why: format!(
                 "every system and every kind of disk has its own ways; restored in tests were {}",
                 tested.join(", ")
@@ -352,15 +314,58 @@ pub(super) fn plan(work: &mut Work<'_>) -> Value {
             ..Words::default()
         };
         let from = (Whence::Derived, "the list of tests in bko-mondo");
-        work.marks.open(
-            "system_unproven",
-            OpenKind::Unproven,
-            Vec::new(),
-            from,
-            words,
-        );
+        let kind = OpenKind::Unproven;
+        work.marks
+            .open("system_unproven", kind, Vec::new(), from, words);
     }
-    Obj::new().set("name", name).set("text", line).build()
+    Obj::new().set("name", name).set("text", text).build()
+}
+
+/// The grade of the system in WORK, or `unsure` where it may be another one.
+fn name_and_text(work: &Work<'_>) -> (&'static str, String) {
+    // autorewritten
+    let facts = work.facts;
+    // It may be one that was made from the one that was tested.  And of the
+    // user's word nothing can be held against the release's codename.
+    if facts.os_copy.is_some() || facts.os_set.is_some() {
+        let text = "It isn't sure which system this is, so nothing can be said of tests with it.";
+        return ("unsure", text.into());
+    }
+    let os_release = |key: &str| {
+        let value = facts.os_release.here().and_then(|o| o.get(key));
+        value.map_or("", String::as_str)
+    };
+    let version = os_release("VERSION_ID");
+    let codename = os_release("VERSION_CODENAME");
+    let (id, major) = work.system;
+    let mx = facts.names.kept.contains_key(MX);
+    let mx_first = if mx {
+        "This is MX Linux, though it calls itself Debian.  "
+    } else {
+        ""
+    };
+    if codename_of(id, version).is_some_and(|own| own != codename) {
+        let version = show(version.as_bytes());
+        let codename = if codename.is_empty() {
+            "no codename".into()
+        } else {
+            format!("the codename {}", show(codename.as_bytes()))
+        };
+        let text = format!(
+            "{mx_first}Its os-release has the version {version} with {codename}, which don't belong \
+             together, so nothing can be said of tests with it."
+        );
+        return ("unsure", text);
+    }
+    let system = System {
+        id,
+        major,
+        version,
+        mx,
+    };
+    let logged = facts.fdisk.here().is_some_and(|disks| !disks.is_empty());
+    let (name, text) = grade(&system, &disks(work), logged);
+    (name, format!("{mx_first}{text}"))
 }
 
 #[cfg(test)]

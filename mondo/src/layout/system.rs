@@ -24,8 +24,9 @@ pub struct Set {
     pub why: String,
 }
 
-// Each `of_...` gives the systems of `SYSTEMS` that a name can mean.  `None`: it says
-// nothing.  An empty list: it is another release, one that isn't taken.
+// `of_name`, `of_debian` and, next to the family, `of_kernel` give the systems of
+// `SYSTEMS` that a name can mean.  `None`: it says nothing.  An empty list: it is
+// another release, one that isn't taken.
 
 /// Ubuntu and those with its kernels, and for most with its directory on the ESP.
 const UBUNTU: [&str; 6] = [
@@ -963,7 +964,8 @@ mod tests {
                 "debian, ubuntu",
                 format!("{debians}, {ubuntus}, {like}"),
             ),
-            // Only this spelling is what Ubuntu's GRUB makes for the others too.
+            // Ubuntu's GRUB makes `ubuntu`, for those made from it too.  In this spelling
+            // it counts for Ubuntu alone.
             ("efi/EFI/Ubuntu/x", "Ubuntu", ubuntus.into()),
             // Those of no system here aren't told of.
             (

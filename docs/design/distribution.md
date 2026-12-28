@@ -3,7 +3,8 @@
 Status: D1-D8 approved by the user 2026-12-28, all as recommended. The user
 agreed the direction on 2026-12-27: the website hosts packages, tarballs and
 rescue images, and one script downloads, installs, upgrades and caches them.
-DI1 is built, its QEMU proof still to come; nothing else is built.
+DI1 is built, and its QEMU proof passed on debian13 and fedora44. Nothing else
+is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -278,8 +279,19 @@ DI3. DI7 can come later.
 Code: backup/src/run/place.rs (which folder), program.rs (a program's checked
 copy), run/bundle.rs (`open`), setup/install.rs (`in_place`). Tests:
 their unit tests, tests/prune_whole.rs, run_whole.rs and setup_whole.rs, and as
-root tests/place_root.rs. The QEMU run with the bundle swapped halfway is still
-to do.
+root tests/place_root.rs.
+
+QEMU runs (`di1`, testvm/bko-backup-proof), 2026-12-28:
+
+- At 1fb5336ab, debian13 passed. On fedora44, SELinux refused the timer's run
+  from the tarball's folder (below, "SELinux").
+- With the cure, debian13 (run di1b) and fedora44 with SELinux enforcing (di1g)
+  passed: the bundle swapped halfway in both folders, the timer's runs from
+  both, and a half-replaced package. No denial named BackOtter. The backup made
+  during the swap in the package's folder was restored, compared and booted;
+  the tarball's was checked, not restored.
+- No real `.deb` or `.rpm` was installed: `di1` puts the files where a package
+  would, and replaces them as dpkg and rpm do. DI2 tests real ones.
 
 **Which bundle.**
 
@@ -318,6 +330,14 @@ to do.
 - `/usr/local/sbin` comes before `/usr/sbin` on PATH. So setup from the package
   says when a `bko-backup` there is a dead link or another program. It doesn't
   remove it: switching is DI2's and DI4's work.
+- SELinux: files in `/usr/local/lib` have the label for libraries (`lib_t`). A
+  program that systemd starts from there stays in systemd's own domain
+  (`init_t`), which may not use the disks or the backup drive. So the service
+  starts bko-backup through `/usr/bin/env`, from both folders. It then runs in
+  `unconfined_service_t`: `di1` shows it on fedora44 from both folders. By hand,
+  it was also tried from the tarball's folder on rocky10 and leap16, all
+  enforcing. Setup sets no label and no policy rule. A machine
+  set up before this gets the new service file when setup runs again.
 
 **No mixed versions.**
 
@@ -342,13 +362,14 @@ to do.
   bko-backup and its check, the command stops with exit 4 (`upgraded`): that
   bko-backup is older than the programs it would start. (`status` says it and
   exits 0, as above.)
-- [A2] holds in the root test, on Debian. [A1] still needs the Fedora guest
-  (DI2).
+- [A2] holds in the root test, on Debian. [A1] holds on fedora44
+  (`di1`).
 
-**Before the next backup-bin release.** Tarball installs start the copies in
-`/run` too, so SELinux can't wait for DI2. A run started by the timer, on a
-guest with SELinux enforcing, must first show that SELinux lets a run start
-them.
+**Before the next backup-bin release.** The condition was that a run started by
+the timer, with SELinux enforcing, may start the copies in `/run`. It is met:
+`di1` on fedora44, 2026-12-28. The 0.1.0 tarballs of 2026-12-27 have the old
+service file, and a published file never changes, so the cure needs a new
+version number.
 
 **Known limit: fapolicyd.** This service, on some RHEL and Fedora systems, lets
 only trusted programs start, and it trusts a file by its path. So the copies in

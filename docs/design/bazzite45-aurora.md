@@ -4,7 +4,9 @@
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
 done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
 P3 is done too ("What P3 found"): its restore tests passed on all three systems,
-and the user approved the restore comparison on 2026-12-28. This document extends
+and the user approved the restore comparison on 2026-12-28. P4 has registered
+`kinoite45` ("What P4 did"): HoltTest2 passes; SticTest2 and GuestTest2 wait for
+the user to accept known limits and log lines. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -483,7 +485,8 @@ refused by dump with exit 3 and the message P2 wrote.
 which failed on the first Kinoite run (`p3k1`) because 45 mounts /boot `ro`.
 For guests named `kinoite45*` it now makes /boot writable for that one command
 and then `ro` again. The judge and its lists are unchanged. The code is a
-`# t2-only: ro-boot` block in `ht1.sh`, which keys no HoltTest cell.
+`# t2-only: ro-boot` block in `ht1.sh`, which keyed no HoltTest cell then (since P4,
+only `holt:kinoite45`).
 
 **What later pieces should know**
 
@@ -494,3 +497,81 @@ and then `ro` again. The judge and its lists are unchanged. The code is a
   5.0 GiB, for Bazzite.
 - Not tested: Bazzite's or Aurora's own installer's layout (P5, P6), and the
   shipped bko-holt in `holt-bin`, which P3 didn't use.
+
+## What P4 did
+
+2026-12-28. **State: `kinoite45` is registered beside `kinoite44`. Its corpus dump
+and golden plan are in, and the guest is published to vm-store as
+`i5def7af1ec31c421`, on all six hosts. HoltTest2 passes. SticTest2 and GuestTest2
+don't count as passed yet.** Merged into `main` as ccd9fc0de.
+
+**The first runs (2026-12-28)**
+
+- **HoltTest2:** PASS on Cinqcent, in the RAM disk (`t2h-20261228T1912-4e86`,
+  12 min 51 s). 0 differences in the files and in the dumps, and the restored
+  rollback boots. Peaks: 9.1 GiB of RAM disk and 3.9 GiB of memory.
+- **SticTest2's check, by hand:** the first trial's pass was false ("The false
+  pass", below). With the fix, trial `p4t2` on Cinqcent gave 64 PASS, 8 LIMIT and
+  0 FAIL on Kinoite 45 and on Kinoite 44, need for need the same. Two of the
+  limits, both on ext4, aren't in `limits.json`: the user is asked.
+- **GuestTest2:** TO-CLASS on Chopin (`t2v-20261228T1913-c307`). Every check of the
+  system passed or gave a known limit. 24 log lines are new for this guest: 23 are
+  accepted for `kinoite44`, and the other is `systemd-tmpfiles[N]: fchmod() of /
+  failed: Read-only file system`. The user is asked.
+
+**Registered**
+
+- **Test2:** a HoltTest2 source in family 1F, a GuestTest2 guest and a SticTest2
+  check. Nothing is held (`holds.json`), because its dump is in the corpus.
+- **HoltTest1:** families, `holttest1all.batch`, the RAM-disk size (14 GiB, and
+  5 GiB of memory) and RescueGrind1's list. The size is measured: the peaks of
+  P3's run `p3k2`, by `ram-size.sh`'s rule. It is one run, on an SSD.
+- **The `ro-boot` block** in `ht1.sh` now keys `holt:kinoite45`, and only that.
+  A second block of that name makes HoltTest1 fail if the report lacks the
+  restored rollback's boot, as it does for `kinoite44`.
+- **SticTest1:** `testvm/stictest1/kinoite45/check.sh`. All that runs in the guest,
+  and the judge, are `kinoite44`'s files. Two of them changed after the trial.
+- **Corpus:** the dump of `p3k2`, collected and redacted by the usual tools. The
+  golden plan differs from `kinoite44`'s only in what newer dumps say of FAT,
+  btrfs and ext4's orphan file size (`orphan_file_size=128`).
+- **bko-mondo:** a row that says Mondo can't back it up, as for `kinoite44`.
+- **`rebuild-one.sh`** can build it again. It takes what the `:45` tag names then.
+
+**The false pass (trial run `p4t1` on Cinqcent, 2026-12-28)**
+
+- **What happened:** the check passed with one result, the non-root backup. The
+  judge had crashed for btrfs, ext4 and vfat, so nothing had judged them.
+- **Cause:** Fedora 45 has Python 3.15, which no longer has `load_module()`.
+  `kinoite44`'s `judge.py` loaded `fsmeta.py` with it. `inner.sh` ignored the crash,
+  and `check.sh` looked only for FAIL lines.
+- **Fix:** `judge.py` loads `fsmeta.py` in a way that Python 3.13 to 3.15 all have. A
+  judge that crashes or gives no result is now a FAIL for its file system, in
+  both Kinoite checks, and `NEED_FILTER` can't hide it. Unit tests cover both.
+- **What the trial's records say:** the fixed judge, run on the Mac on a copy of
+  them, gives no FAIL: 65 passes and 8 limits with the non-root line, as many as
+  `kinoite44` has. This doesn't replace a new run.
+
+**Estimates, not measurements**
+
+- SticTest2's time (404 s) and GuestTest2's (951 s) are `kinoite44`'s. The 951 s is
+  the median of its 57 measured runs, passed or not.
+- HoltTest2's (1400 s) is measured, but on a busy host's SSD. In a RAM disk it
+  should be shorter.
+
+**Known limits carried over, not seen on 45 yet**
+
+- GuestTest2: the four that `kinoite44` has. P1 and P3 saw two of them on 45: the
+  failed `systemd-remount-fs`, and so the state "degraded". P3 also saw one error
+  from `findmnt --verify`, but not its text. The fourth, `/` shown as full, is
+  expected of composefs.
+- SticTest2: `kinoite44`'s four btrfs and three FAT limits. One of them, the
+  restore onto `compress=zstd:1`, stays listed although `kinoite44`'s own runs have
+  always passed it. The trial's records pass it too.
+- **Left out:** `kinoite44`'s two ext4 limits (birth times; project IDs). The trial's
+  records show both on Kinoite 45. So the first SticTest2 run will report both as
+  new limits, and someone must then accept them.
+
+**Not registered, on purpose**
+
+- BackShot2: `kinoite45` is in its `EXCLUDE` list, as "later". The user chose to
+  keep `kinoite44` whole there; that choice is still to be made for this one.

@@ -1838,6 +1838,7 @@ pub(crate) mod tests {
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
             .with_stderr("tunefs -p /dev/vtbd1p1", "tunefs: volume label: (-L)                                 BS1LANE\n")
+            .with("dumpfs -m /dev/vtbd1p1", "newfs -O 2 -U /dev/vtbd1p1 \n")
             .with(
                 "mount -p",
                 concat!(

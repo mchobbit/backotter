@@ -899,6 +899,32 @@ pub fn report_only(
     let mut disks_json = Vec::new();
     let mut members: Vec<(String, Content)> = Vec::new();
     let mut boot_blocks = Vec::new();
+    // What newfs and tunefs made the UFS on NAME with, a partition or a whole
+    // disk.
+    let ufs_facts = |name: &str, extra: &mut Obj| {
+        let dev = format!("/dev/{name}");
+        let mount = mount_list
+            .iter()
+            .find(|m| device(&m.spec).as_deref() == Some(name));
+        // Whether it has /.snap (newfs -U makes one; installers may
+        // remove it), where it's mounted.
+        if let Some(mp) = mount.map(|m| m.file.clone()) {
+            extra.put(
+                "snap_dir",
+                sys.is_dir(&format!(
+                    "{}/.snap",
+                    if mp == "/" { "" } else { mp.as_str() }
+                )),
+            );
+        }
+        let newfs = sys.run("dumpfs", &["-m", &dev]);
+        let newfs = newfs.map(|t| newfs_of(&t, &dev));
+        if newfs.as_ref().is_none_or(Option::is_none) && sys.runs_commands() {
+            sys.warn_refused(format!("{dev}: `dumpfs -m` doesn't say how this UFS was made, so bko-holt load can't make it again and refuses this layout"), None);
+        }
+        extra.put_some("newfs", newfs);
+        extra.put_some("tunefs", tunefs_of(sys, &dev));
+    };
     for (i, (d, found, labels)) in seen.iter().enumerate() {
         if left_out.contains(&d.name) {
             continue;
@@ -944,26 +970,7 @@ pub fn report_only(
                 }
             }
             if f.contents.first().is_some_and(|c| c.kind == "ufs") {
-                let dev = format!("/dev/{}", f.name);
-                // Whether it has /.snap (newfs -U makes one; installers may
-                // remove it), where it's mounted.
-                if let Some(mp) = mount_list
-                    .iter()
-                    .find(|m| device(&m.spec).as_deref() == Some(f.name.as_str()))
-                    .map(|m| m.file.clone())
-                {
-                    extra.put(
-                        "snap_dir",
-                        sys.is_dir(&format!(
-                            "{}/.snap",
-                            if mp == "/" { "" } else { mp.as_str() }
-                        )),
-                    );
-                }
-                if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
-                    extra.put("newfs", newfs_of(&t, &dev));
-                }
-                extra.put_some("tunefs", tunefs_of(sys, &dev));
+                ufs_facts(&f.name, &mut extra);
             }
             let gl = labels
                 .iter()
@@ -997,6 +1004,10 @@ pub fn report_only(
             members.push((d.name.clone(), c.clone()));
         }
         o.put("content", probe::content_json(&whole[i]));
+        // (A UFS on a disk without a table: `newfs /dev/da1`.)
+        if whole[i].first().is_some_and(|c| c.kind == "ufs") {
+            ufs_facts(&d.name, &mut o);
+        }
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
     }
@@ -1918,6 +1929,33 @@ pub(super) mod tests {
             }
         }
         assert!(dropped.is_empty(), "{dropped:#?}");
+    }
+
+    /// Bsd-night U, b05: `newfs /dev/vtbd1`, a UFS on a disk without a table.
+    /// The dump had no newfs command for it, and load refused the layout.
+    #[test]
+    fn a_ufs_on_a_whole_disk_is_made_again() {
+        let mut img = vec![0u8; 8192 * 512];
+        put_ufs(&mut img, 0);
+        let (t, r, _) = uefi_ufs(
+            "fbsd-whole",
+            "/dev/vtbd0p2",
+            Some((img, "/dev/vtbd1\t/data\tufs\trw")),
+        );
+        let r = r.with(
+            "dumpfs -m /dev/vtbd1",
+            "# newfs command for /dev/vtbd1 (/dev/vtbd1)\nnewfs -O 2 -U /dev/vtbd1 \n",
+        );
+        let (v, b, lines) = dump_and_plan(&t, r);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "newfs"]).and_then(Value::as_str),
+            Some("newfs -O 2 -U DEVICE")
+        );
+        let has = |x: &str| lines.iter().any(|l| l.contains(x));
+        assert!(has("newfs -O 2 -U /dev/vtbd5"), "{lines:#?}");
+        assert!(has(" ufs-id /dev/vtbd5 6a1b2c3d01020304"), "{lines:#?}");
+        assert!(has("/mnt/bko-target/data"), "{lines:#?}");
     }
 
     /// Bsd-night U, b03: a root that fstab mounts `ro` (an appliance's):

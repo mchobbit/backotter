@@ -35,73 +35,6 @@ pub const ID_MIN: usize = 8;
 /// its options in the environment (`sftp_env`).
 pub const SFTP_REPOSITORY: &str = "opendal:sftp";
 
-/// What rustic-bko's standard error says, matched in this order, case
-/// aside: the first code whose words are in it.  rustic_core's wrong
-/// password is its error C002 ("No suitable key found for the given
-/// password"); the others are ssh's, opendal's and the OS's words.
-pub const MARKERS: &[(Code, &[&str])] = &[
-    (
-        Code::WrongPassword,
-        &["c002", "no suitable key found", "incorrect password"],
-    ),
-    (
-        Code::LoginFailed,
-        &[
-            "host key verification failed",
-            "remote host identification has changed",
-            "permission denied",
-            "authentication failed",
-            "too many authentication failures",
-            "no matching host key",
-        ],
-    ),
-    (
-        Code::Unreachable,
-        &[
-            "connection refused",
-            "no route to host",
-            "network is unreachable",
-            "connection timed out",
-            "could not resolve hostname",
-            "name or service not known",
-            "temporary failure in name resolution",
-            "nodename nor servname",
-        ],
-    ),
-    (
-        Code::NotFound,
-        &[
-            "no repository config file found",
-            "no such file or directory",
-            "not found",
-        ],
-    ),
-];
-
-/// bko-rescue's own problem codes from the repository.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Code {
-    Unreachable,
-    NotFound,
-    LoginFailed,
-    WrongPassword,
-    IdMismatch,
-    Error,
-}
-
-impl Code {
-    pub fn name(self) -> &'static str {
-        match self {
-            Code::Unreachable => "repo_unreachable",
-            Code::NotFound => "repo_not_found",
-            Code::LoginFailed => "repo_login_failed",
-            Code::WrongPassword => "wrong_password",
-            Code::IdMismatch => "repo_id_mismatch",
-            Code::Error => "repo_error",
-        }
-    }
-}
-
 /// Where the backups are, from an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -326,6 +259,73 @@ pub fn cmd(
     c
 }
 
+/// What rustic-bko's standard error says, matched in this order, case
+/// aside: the first code whose words are in it.  rustic_core's wrong
+/// password is its error C002 ("No suitable key found for the given
+/// password"); the others are ssh's, opendal's and the OS's words.
+pub const MARKERS: &[(Code, &[&str])] = &[
+    (
+        Code::WrongPassword,
+        &["c002", "no suitable key found", "incorrect password"],
+    ),
+    (
+        Code::LoginFailed,
+        &[
+            "host key verification failed",
+            "remote host identification has changed",
+            "permission denied",
+            "authentication failed",
+            "too many authentication failures",
+            "no matching host key",
+        ],
+    ),
+    (
+        Code::Unreachable,
+        &[
+            "connection refused",
+            "no route to host",
+            "network is unreachable",
+            "connection timed out",
+            "could not resolve hostname",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+        ],
+    ),
+    (
+        Code::NotFound,
+        &[
+            "no repository config file found",
+            "no such file or directory",
+            "not found",
+        ],
+    ),
+];
+
+/// bko-rescue's own problem codes from the repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    Unreachable,
+    NotFound,
+    LoginFailed,
+    WrongPassword,
+    IdMismatch,
+    Error,
+}
+
+impl Code {
+    pub fn name(self) -> &'static str {
+        match self {
+            Code::Unreachable => "repo_unreachable",
+            Code::NotFound => "repo_not_found",
+            Code::LoginFailed => "repo_login_failed",
+            Code::WrongPassword => "wrong_password",
+            Code::IdMismatch => "repo_id_mismatch",
+            Code::Error => "repo_error",
+        }
+    }
+}
+
 /// Why an sftp login failed, from ssh's words in rustic-bko's error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginWhy {
@@ -340,20 +340,18 @@ pub enum LoginWhy {
 
 /// ssh's words, matched in this order, case aside.
 pub fn login_why(o: &Output) -> LoginWhy {
-    let e = o.stderr_text().to_lowercase();
-    if e.contains("remote host identification has changed")
-        || (e.contains("host key for") && e.contains("has changed"))
+    // autorewritten
+    let err = o.stderr_text().to_lowercase();
+    let says = |words: &str| err.contains(words);
+    if says("remote host identification has changed")
+        || (says("host key for") && says("has changed"))
     {
         LoginWhy::KeyChanged
-    } else if e.contains("host key is known for") || e.contains("host key verification failed") {
+    } else if says("host key is known for") || says("host key verification failed") {
         LoginWhy::KeyUnknown
-    } else if [
-        "permission denied",
-        "authentication failed",
-        "too many authentication failures",
-    ]
-    .iter()
-    .any(|w| e.contains(w))
+    } else if says("permission denied")
+        || says("authentication failed")
+        || says("too many authentication failures")
     {
         LoginWhy::Refused
     } else {
@@ -363,22 +361,23 @@ pub fn login_why(o: &Output) -> LoginWhy {
 
 /// Why a run failed, by its exit and text; None when it didn't.
 pub fn classify(o: &Output) -> Option<Code> {
-    if o.code == Some(0) && !o.too_big && o.not_started.is_none() {
+    // autorewritten
+    let no_answer = o.not_started.is_some() || o.too_big;
+    if o.code == Some(0) && !no_answer {
         return None;
     }
     if o.timed_out {
         return Some(Code::Unreachable);
     }
-    if o.not_started.is_some() || o.too_big {
+    // A missing rustic-bko isn't a missing repository: its text says nothing.
+    if no_answer {
         return Some(Code::Error);
     }
-    let e = o.stderr_text().to_lowercase();
-    for (code, words) in MARKERS {
-        if words.iter().any(|w| e.contains(w)) {
-            return Some(*code);
-        }
-    }
-    Some(Code::Error)
+    let err = o.stderr_text().to_lowercase();
+    let marker = MARKERS
+        .iter()
+        .find(|(_, words)| words.iter().any(|w| err.contains(w)));
+    Some(marker.map_or(Code::Error, |(code, _)| *code))
 }
 
 /// The repository's ID from `cat config`'s JSON.

@@ -476,13 +476,13 @@ impl DataSink for Watched<'_> {
 
 /// One item a name, since each is a path that isn't as on the source.
 fn split_link(names: &[RelPath], nlink: u64, report: &mut Report) {
+    let text = format!(
+        "a hard link: {} of its {nlink} names are together in the backup, the others are \
+         separate files or weren't backed up",
+        names.len()
+    );
     for name in names {
-        let text = format!(
-            "a hard link: {} of its {nlink} names are together in the backup, the others are \
-             separate files or weren't backed up",
-            names.len()
-        );
-        report.note(Item::about(Code::SplitLink, name.bytes(), text));
+        report.note(Item::about(Code::SplitLink, name.bytes(), text.as_str()));
     }
 }
 
@@ -496,14 +496,18 @@ pub(crate) struct Same {
     uid: u32,
     gid: u32,
     mode: u32,
-    mtime: (i64, u32),
-    ctime: (i64, u32),
+    mtime: Time,
+    ctime: Time,
     md5: [u8; 16],
 }
 
 impl Same {
+    /// `None`: it has no other name, or nothing shows that another is the same file.
     pub(crate) fn of(i: &Slice0) -> Option<Self> {
-        let time = |t: Time| (t.sec, t.nsec);
+        // autorewritten
+        if i.nlink < 2 {
+            return None;
+        }
         Some(Self {
             dev: i.dev,
             ino: i.ino,
@@ -511,9 +515,9 @@ impl Same {
             uid: i.uid,
             gid: i.gid,
             mode: i.mode,
-            mtime: time(i.mtime),
-            ctime: time(i.ctime),
-            md5: i.md5.filter(|_| i.nlink > 1)?,
+            mtime: i.mtime,
+            ctime: i.ctime,
+            md5: i.md5?,
         })
     }
 }
@@ -528,11 +532,13 @@ struct Bigs {
 }
 
 impl Bigs {
+    /// `Entry::file` for the file of I: its other names get the same.
     fn file(&mut self, i: &Slice0) -> Option<u64> {
         let next = self.files.len() as u64;
         Some(*self.files.entry(Same::of(i)?).or_insert(next))
     }
 
+    /// The file of I was made at PATH.
     fn add(&mut self, i: &Slice0, path: &RelPath) {
         if i.nlink < 2 {
             return;
@@ -544,13 +550,15 @@ impl Bigs {
         }
     }
 
+    /// Notes the files that have fewer names here than on the source.
     fn split(self, report: &mut Report) {
-        let mut all: Vec<_> = self.names.into_values().collect();
-        all.sort_by(|a, b| a.1.cmp(&b.1));
-        for (nlink, names) in all {
-            if (names.len() as u64) < nlink {
-                split_link(&names, nlink, report);
-            }
+        let all = self.names.into_values();
+        let mut split: Vec<_> = all
+            .filter(|(nlink, names)| (names.len() as u64) < *nlink)
+            .collect();
+        split.sort_by(|(_, a), (_, b)| a.cmp(b));
+        for (nlink, names) in split {
+            split_link(&names, nlink, report);
         }
     }
 }

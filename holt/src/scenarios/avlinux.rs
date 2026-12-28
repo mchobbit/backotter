@@ -189,7 +189,10 @@ fn avlinux(dir: &str) -> Tree {
         .file(&efi(&format!("{dir}/mmx64.efi")), &mm)
         .file(&efi(&format!("{dir}/fbx64.efi")), &fb)
         .file(&efi(&format!("{dir}/grub.cfg")), &stub)
-        .file(&efi(&format!("{dir}/BOOTX64.CSV")), "shimx64.efi,MX Linux,,This is the boot entry for MX Linux\n")
+        .file(
+            &efi(&format!("{dir}/BOOTX64.CSV")),
+            "shimx64.efi,MX Linux,,This is the boot entry for MX Linux\n",
+        )
         .file(&efi("BOOT/BOOTX64.EFI"), &shim)
         .file(&efi("BOOT/grubx64.efi"), &grub)
         .file(&efi("BOOT/mmx64.efi"), &mm)

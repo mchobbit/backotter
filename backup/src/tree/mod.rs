@@ -245,18 +245,19 @@ impl Item {
     /// Whether answer entry E names it (a UUID in any case).
     pub fn named(&self, e: &str) -> bool {
         match &self.id {
-            LeftOutId::Uuid(x) | LeftOutId::Partuuid(x) | LeftOutId::Held { partuuid: x, .. } => {
-                e.eq_ignore_ascii_case(x)
+            LeftOutId::Uuid(u) | LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => {
+                e.eq_ignore_ascii_case(u)
             }
-            LeftOutId::Dataset(x) => e == x,
+            LeftOutId::Dataset(name) => e == name,
             LeftOutId::Pool { name, guid } => e == name || e == guid,
         }
     }
 }
 
 impl Refusals {
+    /// TEXT, unless it is said already, under whatever code.
     pub fn add(&mut self, code: &'static str, text: String) {
-        if !self.list.iter().any(|(_, t)| *t == text) {
+        if self.list.iter().all(|(_, t)| *t != text) {
             self.list.push((code, text));
         }
     }
@@ -271,33 +272,23 @@ impl Refusals {
         todo: &str,
         way_out: Result<LeftOut, String>,
     ) {
-        let first = |then: &str| match todo {
-            "" => String::new(),
-            t => format!("{t}{then}"),
-        };
-        match way_out {
-            Ok(LeftOut { id, path }) => {
-                // The other names are in WHY.
-                let by = match &id {
-                    LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => {
-                        format!(" (PARTUUID {u})")
-                    }
-                    LeftOutId::Uuid(_) | LeftOutId::Dataset(_) | LeftOutId::Pool { .. } => {
-                        String::new()
-                    }
-                };
-                self.add(
-                    code,
-                    format!("{why}: {}leave it out with setup{by}", first(", or ")),
-                );
-                if !self.items.iter().any(|i| i.id == id) {
-                    self.items.push(Item { id, path, why });
-                }
+        // autorewritten
+        let (or, setup) = match way_out.as_ref().map(|l| &l.id) {
+            Ok(LeftOutId::Partuuid(p) | LeftOutId::Held { partuuid: p, .. }) => {
+                (", or ", format!("leave it out with setup (PARTUUID {p})"))
             }
-            Err(no) => self.add(
-                code,
-                format!("{why}: {}setup can't leave it out: {no}", first("; ")),
-            ),
+            // The other names are in WHY.
+            Ok(LeftOutId::Uuid(_) | LeftOutId::Dataset(_) | LeftOutId::Pool { .. }) => {
+                (", or ", "leave it out with setup".to_string())
+            }
+            Err(no) => ("; ", format!("setup can't leave it out: {no}")),
+        };
+        let or = if todo.is_empty() { "" } else { or };
+        self.add(code, format!("{why}: {todo}{or}{setup}"));
+        if let Ok(LeftOut { id, path }) = way_out {
+            if self.items.iter().all(|i| i.id != id) {
+                self.items.push(Item { id, path, why });
+            }
         }
     }
 
@@ -308,13 +299,11 @@ impl Refusals {
     ///
     /// There are reasons.
     pub fn result(self) -> Result<(), Stop> {
-        match self.list.first() {
-            None => Ok(()),
-            Some((code, _)) => {
-                let texts: Vec<String> = self.list.iter().map(|(_, t)| t.clone()).collect();
-                Err(Stop::new(Exit::Refused, code, texts.join("\n")))
-            }
-        }
+        let Some((code, _)) = self.list.first() else {
+            return Ok(());
+        };
+        let texts: Vec<&str> = self.list.iter().map(|(_, t)| t.as_str()).collect();
+        Err(Stop::new(Exit::Refused, code, texts.join("\n")))
     }
 }
 

@@ -1,12 +1,13 @@
 //! What the machine had and nothing in the backup says: one open point for
 //! all of it, so that none of it is missing from the layout in silence.
 
+use super::btrfs;
 use super::facts::Facts;
 use super::grubcfg::GrubFacts;
 use super::make::{Words, Work};
 use super::names::is_loader;
 use super::refuse::Family;
-use super::tables::FstabLine;
+use super::tables::{FstabLine, Swap};
 use super::{Found, Whence};
 use crate::entry::show;
 use crate::json::Value;
@@ -184,7 +185,8 @@ fn by_hand(l: &FstabLine) -> bool {
 /// The devices whose file system's mount point `mount` doesn't have in the
 /// log, and where it has them.
 fn mounted(work: &Work<'_>, mounts: &[Value], out: &mut Unknown) {
-    let path = || ["/storage/mounts".to_string()];
+    // autorewritten
+    let path = "/storage/mounts";
     let facts = work.facts;
     if facts.mounts.here().is_none() {
         let why = log_lacks(facts, "list of mounts", &facts.mounts);
@@ -192,79 +194,91 @@ fn mounted(work: &Work<'_>, mounts: &[Value], out: &mut Unknown) {
             "with which options the file systems were mounted, so `load` goes by /etc/fstab's \
              alone{why}"
         );
-        return out.add(path(), text);
+        return out.add([path.into()], text);
     }
-    let mut on: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+
+    let mut targets: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for m in mounts {
-        if let (Some(d), Some(t)) = (m.get_str("device"), m.get_str("target")) {
-            on.entry(d).or_default().push(t);
+        if let (Some(device), Some(target)) = (m.get_str("device"), m.get_str("target")) {
+            targets.entry(device).or_default().push(target);
         }
     }
-    let mut all = Vec::new();
-    let each = work.contents.iter();
-    for (name, c, mount) in each.flat_map(|(n, c)| c.mounts().map(move |m| (n, c, m))) {
-        let on = on.get(name.as_str()).map_or(&[][..], |o| o);
+    let left_to_the_user = |place: &str| {
         let mut lines = facts.fstab.here().into_iter().flatten();
+        lines.any(|l| l.file == place && by_hand(l))
+    };
+
+    let mut missing = Vec::new();
+    for (name, content) in &work.contents {
+        let targets = targets.get(name.as_str()).map_or(&[][..], Vec::as_slice);
         // Each subvolume of a btrfs is mounted for itself.
-        let none = on.is_empty() || c.kind == super::btrfs::KIND;
-        let away = none && lines.any(|l| l.file == *mount && by_hand(l));
-        if away || on.contains(&mount.as_str()) {
-            continue;
+        let can_be_idle = targets.is_empty() || content.kind == btrfs::KIND;
+        for place in content.mounts() {
+            if targets.contains(&place.as_str()) || can_be_idle && left_to_the_user(place) {
+                continue;
+            }
+            let but = if targets.is_empty() {
+                String::new()
+            } else {
+                let elsewhere: Vec<_> = targets.iter().map(|t| show(t.as_bytes())).collect();
+                format!(", but at {}", elsewhere.join(", "))
+            };
+            let (device, place) = (work.called(name), show(place.as_bytes()));
+            missing.push(format!("{device} at {place}{but}"));
         }
-        let elsewhere: Vec<String> = on.iter().map(|t| show(t.as_bytes())).collect();
-        let but = if elsewhere.is_empty() {
-            String::new()
-        } else {
-            format!(", but at {}", elsewhere.join(", "))
-        };
-        let (name, mount) = (work.called(name), show(mount.as_bytes()));
-        all.push(format!("{name} at {mount}{but}"));
     }
-    if !all.is_empty() {
+    if !missing.is_empty() {
         let text = format!(
             "with which options these were mounted: {} (Mondo's log doesn't have them so)",
-            all.join(", ")
+            missing.join(", ")
         );
-        out.add(path(), text);
+        out.add([path.into()], text);
     }
 }
 
 /// The swaps that fstab or the mountlist has, and the log not in use.
 fn swaps(work: &Work<'_>, out: &mut Unknown) {
-    let path = || ["/storage/swaps".to_string()];
+    // autorewritten
+    let path = "/storage/swaps";
     let facts = work.facts;
     let Some(used) = facts.swaps.here() else {
         let why = log_lacks(facts, "list of swaps", &facts.swaps);
-        return out.add(path(), format!("which swap was in use{why}"));
+        return out.add([path.into()], format!("which swap was in use{why}"));
     };
-    let is = |a: &str, b: &str| a == b || work.device(a).is_some_and(|d| work.device(b) == Some(d));
-    let in_use = |p: &str| used.iter().any(|s| is(&s.path, p));
+
+    // The log can have another name for the same device.
+    let used_devices: Vec<String> = used.iter().filter_map(|s| work.device(&s.path)).collect();
+    let is_idle = |path: &str| {
+        let device = work.device(path);
+        device.is_some_and(|d| !used_devices.contains(&d))
+    };
     let rows = facts.mountlist.here().into_iter().flatten();
-    let rows = rows.filter(|r| r.mount == "swap" && work.device(&r.device).is_some());
-    let lines = || facts.fstab.here().into_iter().flatten();
-    // A line for a device is a row of the mountlist too.
-    let files = lines().filter(|l| l.fstype == "swap" && l.spec.starts_with('/'));
-    let files = files.filter(|l| !l.spec.starts_with("/dev/") && !by_hand(l));
-    let idle: Vec<String> = rows
-        .map(|r| &r.device)
-        .chain(files.map(|l| &l.spec))
-        .filter(|p| !in_use(p))
-        .map(|p| show(p.as_bytes()))
-        .collect();
+    let devices = rows
+        .filter(|r| r.mount == "swap" && is_idle(&r.device))
+        .map(|r| &r.device);
+
+    // A line for a device is a row of the mountlist too.  A file has only its path.
+    let is_file = |spec: &str| spec.starts_with('/') && !spec.starts_with("/dev/");
+    let lines = facts.fstab.here().into_iter().flatten();
+    let files = lines
+        .filter(|l| l.fstype == "swap" && is_file(&l.spec) && !by_hand(l))
+        .map(|l| &l.spec)
+        .filter(|file| used.iter().all(|s| s.path != **file));
+
+    let idle: Vec<String> = devices.chain(files).map(|p| show(p.as_bytes())).collect();
     if idle.is_empty() {
         return;
     }
-    let used = used.iter();
-    let used: Vec<String> = used
-        .map(|s| format!("the {} {}", s.kind, show(s.path.as_bytes())))
-        .collect();
+
     let has = if used.is_empty() {
-        "Mondo's log has none".into()
+        "none".into()
     } else {
-        format!("Mondo's log has {}", used.join(", "))
+        let the = |s: &Swap| format!("the {} {}", s.kind, show(s.path.as_bytes()));
+        used.iter().map(the).collect::<Vec<_>>().join(", ")
     };
-    let text = format!("whether {} was in use as swap ({has})", idle.join(", "));
-    out.add(path(), text);
+    let idle = idle.join(", ");
+    let text = format!("whether {idle} was in use as swap (Mondo's log has {has})");
+    out.add([path.into()], text);
 }
 
 /// How much of each file system was free, and kept for root.

@@ -78,137 +78,128 @@ fn slot(path: &str, id: Option<u64>) -> Value {
 /// boot.transactional for this system, or None when it isn't one.  FSTAB
 /// and BTRFS are the dump's storage.fstab and storage.btrfs.
 pub(crate) fn read(sys: &Sys, fstab: &Value, btrfs: &Value) -> Option<Value> {
-    let root = fstab
-        .as_array()?
-        .iter()
-        .find(|e| e.get("file").and_then(Value::as_str) == Some("/"))?;
-    let root_opts = root
-        .get("options")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if root.get("type").and_then(Value::as_str) != Some("btrfs") || !ro_in_fstab(&root_opts) {
+    // autorewritten
+    let fstab = fstab.as_array()?;
+    let root = fstab.iter().find(|e| e.get_str("file") == Some("/"))?;
+    let root_options = root.get_str("options").unwrap_or("");
+    if root.get_str("type") != Some("btrfs") || !ro_in_fstab(root_options) {
         return None;
     }
     let tools: Vec<&str> = TOOLS.into_iter().filter(|t| sys.is_file(t)).collect();
     if tools.is_empty() {
         return None;
     }
-    // The btrfs mounted at /, and the subvolume there.
-    let (fs, booted) = btrfs.as_array()?.iter().find_map(|fs| {
-        let m = fs
-            .get("mounted_subvolumes")?
-            .as_array()?
-            .iter()
-            .find(|m| m.get("target").and_then(Value::as_str) == Some("/"))?;
-        Some((fs, crate::covered::bare(m.get_str("subvol")?)))
-    })?;
+    let (fs, booted) = btrfs
+        .as_array()?
+        .iter()
+        .find_map(|fs| Some((fs, mounted_at_root(fs)?)))?;
     crate::load::shared::snapper_slot(&booted)?;
-    let subs: Vec<&Value> = fs
-        .get("subvolumes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .collect();
-    let sub = |p: &str| {
-        subs.iter()
-            .find(|v| v.get("path").and_then(Value::as_str).map(norm).as_deref() == Some(p))
-            .copied()
-    };
-    let booted_sub = sub(&booted)?;
+    let booted_subvolume = subvolume(fs, &booted)?;
     // Null: it couldn't be read, and what's above says enough.
-    if booted_sub.get("readonly").and_then(Value::as_bool) == Some(false) {
+    if booted_subvolume.get_bool("readonly") == Some(false) {
         return None;
     }
-    let default_path = fs
-        .at(&["default_subvolume", "path"])
-        .and_then(Value::as_str)
-        .map(norm);
-    let default_id = fs.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
-    // /etc: a subvolume nested in the slot (transactional-update 5.0 and
-    // later), or the old overlay, which fstab mounts.
-    let overlay = fstab.as_array().into_iter().flatten().any(|e| {
-        e.get("file").and_then(Value::as_str) == Some("/etc")
-            && e.get("type").and_then(Value::as_str) == Some("overlay")
-    });
-    let etc = if overlay {
-        "overlay"
-    } else if sub(&format!("{booted}/etc")).is_some() {
-        "subvolume"
-    } else {
-        "directory"
-    };
+
+    // It is one.  Only from here on may anything be warned of.
+    let etc = kind_of_etc(fstab, fs, &booted);
     if etc == "overlay" {
         sys.warn_refused("transactional-update: /etc is an overlay (a system from before transactional-update 5.0): bko-holt load restores only systems whose /etc is a subvolume in each snapshot; `transactional-update migrate-etc` or a fresh install moves it", None);
     }
-    let tu = sys.read(TU_STATE).map(|t| {
-        let mut o = Obj::new();
-        for (k, v) in parse_state(&t) {
-            o.put(&k, v);
-        }
-        o.build()
-    });
-    let hc = sys.read(HC_STATE).map(|t| {
-        let kv = parse_state(&t);
-        let get = |k: &str| {
-            kv.iter()
-                .rev()
-                .find(|(x, _)| x == k)
-                .map(|(_, v)| v.clone())
-        };
-        let id = get("LAST_WORKING_BTRFS_ID");
-        Obj::new()
-            .set(
-                "last_working_btrfs_id",
-                id.as_deref().and_then(|i| i.parse::<u64>().ok()),
-            )
-            .set("last_working_btrfs_id_raw", id)
-            .set(
-                "last_working_snapshot",
-                get("LAST_WORKING_SNAPSHOT").map(|p| norm(&p)),
-            )
-            .build()
-    });
-    let pending = default_path.as_deref().is_some_and(|d| d != booted);
-    // Only when fde-tools' file is there (Aeon's LUKS2 with TPM2): any other
-    // system's dump is as it was, without the key.
-    let pcrs = sys.read(FDE_TOOLS).and_then(|t| {
-        parse_state(&t)
-            .into_iter()
-            .rev()
-            .find(|(k, _)| k == "FDE_SEAL_PCR_LIST")
-            .map(|(_, v)| v)
-    });
-    let mut o = Obj::new()
-        .set("filesystem", fs.get("uuid").cloned().unwrap_or(Value::Null))
-        .set("fstab_root_options", root_opts)
+    let tu_state = sys.read(TU_STATE).map(|text| tu_state_json(&text));
+    let hc_state = sys.read(HC_STATE).map(|text| hc_state_json(&text));
+    let pcrs = sys
+        .read(FDE_TOOLS)
+        .and_then(|text| last_value(&parse_state(&text), "FDE_SEAL_PCR_LIST"));
+    let loader_mode = if sys.is_dir(BLS_ENTRIES) {
+        "bls"
+    } else {
+        "grub"
+    };
+
+    let default = fs.get("default_subvolume");
+    let default_path = default.and_then(|d| d.get_str("path")).map(norm);
+    let default_id = default.and_then(|d| d.get_u64("id"));
+    let pending_update = match default {
+        // It couldn't be read.
+        Some(Value::Null) => None,
+        _ => Some(default_path.as_ref().is_some_and(|path| *path != booted)),
+    };
+
+    let transactional = Obj::new()
+        .set("filesystem", fs.get("uuid").cloned())
+        .set("fstab_root_options", root_options)
         .set("tools", tools)
-        .set(
-            "booted",
-            slot(&booted, booted_sub.get("id").and_then(Value::as_u64)),
-        )
-        .set(
-            "default",
-            default_path.as_deref().map(|d| slot(d, default_id)),
-        )
-        .set(
-            "pending_update",
-            // Null: the default couldn't be read.
-            (fs.get("default_subvolume") != Some(&Value::Null)).then_some(pending),
-        )
+        .set("booted", slot(&booted, booted_subvolume.get_u64("id")))
+        .set("default", default_path.map(|path| slot(&path, default_id)))
+        .set("pending_update", pending_update)
         .set("etc", etc)
-        .set(
-            "loader_mode",
-            if sys.is_dir(BLS_ENTRIES) {
-                "bls"
-            } else {
-                "grub"
-            },
-        )
-        .set("transactional_update_state", tu)
-        .set("health_check_state", hc);
-    o.put_some("fde_seal_pcr_list", pcrs);
-    Some(o.build())
+        .set("loader_mode", loader_mode)
+        .set("transactional_update_state", tu_state)
+        .set("health_check_state", hc_state)
+        // Only when fde-tools' file is there (Aeon's LUKS2 with TPM2): any
+        // other system's dump is as it was, without the key.
+        .set_some("fde_seal_pcr_list", pcrs);
+    Some(transactional.build())
+}
+
+/// The path of the subvolume that this btrfs has mounted at /, if it has one
+/// there.
+fn mounted_at_root(fs: &Value) -> Option<String> {
+    let mounts = fs.get_arr("mounted_subvolumes")?;
+    let root = mounts.iter().find(|m| m.get_str("target") == Some("/"))?;
+    Some(crate::covered::bare(root.get_str("subvol")?))
+}
+
+/// What this btrfs lists of the subvolume at PATH.
+fn subvolume<'a>(fs: &'a Value, path: &str) -> Option<&'a Value> {
+    fs.get_arr("subvolumes")?
+        .iter()
+        .find(|s| s.get_str("path").is_some_and(|p| norm(p) == path))
+}
+
+/// What /etc is: a subvolume nested in the slot (transactional-update 5.0
+/// and later), or the old overlay, which fstab mounts.
+fn kind_of_etc(fstab: &[Value], fs: &Value, booted: &str) -> &'static str {
+    // autorewritten
+    let is_overlay =
+        |e: &Value| e.get_str("file") == Some("/etc") && e.get_str("type") == Some("overlay");
+    if fstab.iter().any(is_overlay) {
+        "overlay"
+    } else if subvolume(fs, &format!("{booted}/etc")).is_some() {
+        "subvolume"
+    } else {
+        "directory"
+    }
+}
+
+/// transactional-update's state: every key as the file has it.
+fn tu_state_json(text: &str) -> Value {
+    let mut state = Obj::new();
+    for (key, value) in parse_state(text) {
+        state.put(&key, value);
+    }
+    state.build()
+}
+
+/// health-checker's state: the slot it would roll back to.  The ID also as
+/// the file has it, for one that is no number.
+fn hc_state_json(text: &str) -> Value {
+    // autorewritten
+    let state = parse_state(text);
+    let raw_id = last_value(&state, "LAST_WORKING_BTRFS_ID");
+    let id = raw_id.as_ref().and_then(|id| id.parse::<u64>().ok());
+    let snapshot = last_value(&state, "LAST_WORKING_SNAPSHOT").map(|path| norm(&path));
+    Obj::new()
+        .set("last_working_btrfs_id", id)
+        .set("last_working_btrfs_id_raw", raw_id)
+        .set("last_working_snapshot", snapshot)
+        .build()
+}
+
+/// KEY's value as a shell that sources the file has it: the last one set.
+fn last_value(state: &[(String, String)], key: &str) -> Option<String> {
+    let (_, value) = state.iter().rfind(|(k, _)| k == key)?;
+    Some(value.clone())
 }
 
 /// BOOT (the dump's boot section) with boot.transactional in it.

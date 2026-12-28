@@ -1425,7 +1425,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  A ZFS pool on it goes with it, if the
   whole pool is on left-out disks (2026-12-28); not one that was imported
-  with a device that the dump doesn't have.  Without the
+  with a device that the dump doesn't have, or that a kept disk has an old
+  part of (a detached half's labels).  Without the
   flag such a disk is a plan problem, which names it.  So is, since 2026-12-24, one that the backup has a
   raw volume's image of (an LV that is a virtual machine's disk) but not the
   files that were mounted beside it, or (2026-12-25) of a ZFS pool that was

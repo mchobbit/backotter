@@ -521,7 +521,8 @@ keeps today's behaviour.
   with a ZFS pool can be left out where the whole pool is on left-out disks
   (2026-12-28, the user; steamos.md): the pool goes with it.  Not one that
   was imported with a device that the dump doesn't have, nor an old part of
-  a pool that is kept: the problem says so.  Where a pool, an array, a
+  a pool that is kept, nor a pool that a kept disk has an old part of: the
+  problem says so.  Where a pool, an array, a
   volume group or a btrfs is on a kept disk too, the problem names the
   disks to leave out as well.  SRC is the disk's `name` in the layout (`disk/by-id/ata-X` where `dump --disk` was
   given a link), checked as `--accept-empty`'s is: never a /dev path, no

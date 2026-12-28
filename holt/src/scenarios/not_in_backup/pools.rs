@@ -279,11 +279,10 @@ fn a_pool_on_two_disks_is_left_out_with_both() {
         for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
             let no = against(&v, &[one]);
             assert_eq!(no.len(), 1, "{what} {one}: {no:?}");
-            // (Leaving out the pool's own disk leaves an old part of it.)
-            let says = if (what, one) == ("lost", "sdl") {
-                "sdl1 has an old part of the ZFS pool tank, which is on sdk1 and isn't left out".to_string()
-            } else {
-                format!("ZFS pool tank is on kept and left-out disks (it is on {other}1 too)")
+            let says = match (what, one) {
+                ("lost", "sdl") => "sdl1 has an old part of the ZFS pool tank, which is on sdk1 and isn't left out".to_string(),
+                ("lost", _) => "sdl1 (not left out) has an old part of the ZFS pool tank, which is on sdk1; bko-holt".to_string(),
+                _ => format!("ZFS pool tank is on kept and left-out disks (it is on {other}1 too)"),
             };
             let way = format!("; give --leave-out-disk {other} too");
             assert!(no[0].contains(&says) && no[0].ends_with(&way), "{what}: {no:?}");
@@ -432,6 +431,30 @@ fn an_old_part_of_a_pool_that_stays_is_not_left_out() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     let way = format!("load can't leave it out, as {why}: dump again with --only-disk vda");
     assert!(refused[0].text.contains(&way), "{}", refused[0].text);
+}
+
+/// The other way round: all of the pool is on a data disk, and the system's own
+/// has an old half of it.  The disk isn't left out; load and dump say that it is
+/// an old part, and nothing says that the pool wasn't imported.
+#[test]
+fn a_pool_with_an_old_part_on_the_systems_disk_is_not_left_out() {
+    let t = kdelinux::kdelinux_tree(true);
+    pool_disk(&t, "sdk", (8, 160), &pool("tank", 777, 0, "sdk1"));
+    let p = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &label(777, 0, "x"));
+    let v = run(&t, true, kde_and(imported("tank", 777, "sdk1")));
+    let part = "has an old part of the ZFS pool tank, which is on sdk1";
+    let no = format!("--leave-out-disk: {p} (not left out) {part}; bko-holt load leaves out only a whole pool");
+    assert_eq!(against(&v, &["sdk"]), [no.clone()]);
+    let (ok, text) = takes(&v, &t, &[SYS], &[LEAVE, "sdk"]);
+    assert!(!ok && text.contains(&no), "{text}");
+    assert!(!text.contains("wasn't imported"), "{text}");
+    let refused = refused_disks(&planned_on(&v, "nvme0n1"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(disks_in(&refused[0], "disks"), Vec::<String>::new());
+    let way = format!("load can't leave it out, as {p} {part} (if that old part isn't wanted, clear the labels on {p} first, with `zpool labelclear -f`): dump again with --only-disk nvme0n1 once no ZFS pool there is in use (`zpool export tank`)");
+    assert!(refused[0].text.contains(&way), "{}", refused[0].text);
+    let (w, accept) = dump_warning(&v).unwrap();
+    assert!(w.contains(&way) && accept.is_none(), "{w}");
 }
 
 /// A pool still imported on a disk that --only-disk left out: load refuses the

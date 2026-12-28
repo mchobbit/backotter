@@ -1483,9 +1483,9 @@ pub struct LeftOut {
     pub problems: Vec<String>,
     /// The disks left out, as the dump has them.
     pub disks: Vec<Disk>,
-    /// What keeps a disk from being left out though no kept disk has a part of
-    /// what is on it: a ZFS pool's device that the dump lacks, or an old part of
-    /// a kept pool; within a sentence (`cant_leave_out`).
+    /// What keeps a disk from being left out though nothing on it is in use on a
+    /// kept disk too: a ZFS pool's device that the dump lacks, or an old part of
+    /// a pool, there or on a kept disk; within a sentence (`cant_leave_out`).
     pub why: Vec<String>,
 }
 
@@ -1676,8 +1676,9 @@ impl Layout {
     /// tree, and so has no pool's files: NOTES say that they aren't in it.  A
     /// pool with a device elsewhere too is a problem, and stays; so is an
     /// imported one with a device that the dump lacks, as that may be a kept
-    /// disk's under another name, and a kept pool's old part, which has the
-    /// GUID that load gives the new one.  WHY has the last two.
+    /// disk's under another name, a kept pool's old part, which has the GUID
+    /// that load gives the new one, and one whose old part is on a kept disk.
+    /// WHY has the last three.
     fn drop_pools(
         &self,
         v: &mut Value,
@@ -1784,8 +1785,18 @@ impl Layout {
                     return true;
                 }
                 if !kept.is_empty() {
-                    problems.push(split(&name, &kept));
-                    return true;
+                    // (All that the pool itself is on goes, or it would stay.)
+                    let is = |p: &&Value| matches!(label_pool(l, std::slice::from_ref(*p)), LabelPool::Imported);
+                    let Some(p) = gone.iter().find(is) else {
+                        problems.push(split(&name, &kept));
+                        return true;
+                    };
+                    let kept = kept.join(", ");
+                    let part = format!("has an old part of the ZFS pool {name}, which is on {}", pool_devices(self, p).0.join(", "));
+                    problems.push(format!("--leave-out-disk: {kept} (not left out) {part}; bko-holt load leaves out only a whole pool"));
+                    why.push(format!("{kept} {part} (if that old part isn't wanted, clear the labels on {kept} first, with `zpool labelclear -f`)"));
+                    // (With its pool gone it would be said not to have been imported.)
+                    return false;
                 }
                 if !matches!(of, LabelPool::Imported) {
                     note(&name, &there, &[]);

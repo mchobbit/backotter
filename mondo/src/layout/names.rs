@@ -18,8 +18,8 @@ pub struct Names {
     /// How many sets there are, by the directories of `below` that have names of
     /// theirs.  Not the last one, which can be as small as it likes.
     pub sets: BTreeMap<Vec<String>, u64>,
-    /// How much room the big files take, by the same directories; one with several
-    /// names once.
+    /// How much room the big files take, by the same directories as `bigs`.  One
+    /// with several names counts once.
     pub big_bytes: BTreeMap<String, u64>,
 }
 
@@ -31,7 +31,8 @@ impl Names {
 }
 
 const MIB: u64 = 1 << 20;
-/// The loaders on the ESP, all together.
+
+/// The most bytes that are read of the loaders on the ESP, all together.
 pub(super) const LOADERS_MAX: u64 = 16 * MIB;
 
 /// What stands at the top of the file tree of every system that was seen here.  A
@@ -108,10 +109,12 @@ pub(super) const MARKS: [(&str, &str); 7] = [
 ];
 pub(super) const BACKUP_SERVER: &str = "Proxmox Backup Server";
 pub(super) const MAIL_GATEWAY: &str = "Proxmox Mail Gateway";
-/// What tells MX Linux, which has Debian's name too: `grade` asks for it.
+
+/// What tells MX Linux, which has Debian's name too: `system` and `grade` ask
+/// for it.
 pub(super) const MX: &str = "etc/mx-version";
 
-/// And for what is in them.
+/// Names that are wanted for what is in them.
 pub(super) const SMALL: [&str; 16] = [
     "etc/fstab",
     "etc/os-release",
@@ -130,6 +133,7 @@ pub(super) const SMALL: [&str; 16] = [
     GRUBENV[0],
     GRUBENV[1],
 ];
+
 /// Where GRUB keeps what it notes at a start.
 pub(super) const GRUBENV: [&str; 2] = ["boot/grub/grubenv", "boot/grub2/grubenv"];
 

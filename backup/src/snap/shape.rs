@@ -19,6 +19,7 @@
 //!   makes to replay a log into;
 //! - its mounts under `/run/bko-backup`.
 
+use crate::sweep::{holt_pid, is_our_lv};
 use crate::tree::sources;
 use bko_holt::json::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,40 +80,43 @@ fn add(s: &mut Shape, key: String, scope: &str, value: String) {
     );
 }
 
-/// Whether a device-mapper device is one a run's own LVM snapshot makes.
-fn own_dm(d: &Value) -> bool {
-    let name = d
+/// Whether a device-mapper device is one a run's own LVM snapshot makes, or
+/// `bko-holt ro-mount`'s throwaway one.
+fn own_dm(dev: &Value) -> bool {
+    // autorewritten
+    let lv = dev.str_at(&["dm", "lv"]).unwrap_or("");
+    let name = dev
         .str_at(&["dm", "dm_name"])
-        .or_else(|| d.get_str("name"))
+        .or_else(|| dev.get_str("name"))
         .unwrap_or("");
-    let lv = d.str_at(&["dm", "lv"]).unwrap_or("");
-    crate::sweep::is_our_lv(lv)
-        || crate::sweep::holt_pid(name).is_some()
+    is_our_lv(lv)
+        || holt_pid(name).is_some()
         || name.ends_with("-real")
         || name.ends_with("-cow")
+        // LVM doubles an LV name's dashes in its device's name.
         || name.contains("bko--backup--")
 }
 
 /// Whether an LV of the metadata is a classic snapshot's own `snapshotN`
 /// whose copy-on-write store is one of the run's LVs.
 fn own_snapshot_lv(lv: &Value) -> bool {
-    lv.arr_at(&["segments"]).iter().any(|s| {
-        s.get_str("type") == Some("snapshot")
-            && s.get_str("cow_store").is_some_and(crate::sweep::is_our_lv)
+    lv.arr_at(&["segments"]).iter().any(|seg| {
+        seg.get_str("type") == Some("snapshot") && seg.get_str("cow_store").is_some_and(is_our_lv)
     })
 }
 
 /// LV without its thin pool segments' `transaction_id` (a counter: every
 /// thin snapshot made or removed moves it).
 fn lv_without_counters(lv: &Value) -> Value {
+    // autorewritten
     let mut lv = lv.clone();
-    if let Some(segs) = lv.get_mut("segments").and_then(Value::as_array_mut) {
-        for s in segs {
-            if s.get_str("type") == Some("thin-pool") {
-                if let Value::Obj(o) = s {
-                    o.retain(|(k, _)| k != "transaction_id");
-                }
-            }
+    let segments = lv.get_mut("segments").and_then(Value::as_array_mut);
+    for seg in segments.into_iter().flatten() {
+        if seg.get_str("type") != Some("thin-pool") {
+            continue;
+        }
+        if let Value::Obj(fields) = seg {
+            fields.retain(|(key, _)| key != "transaction_id");
         }
     }
     lv
@@ -257,7 +261,7 @@ pub fn shape(layout: &Value) -> Shape {
             let Some(ln) = lv.get_str("name") else {
                 continue;
             };
-            if crate::sweep::is_our_lv(ln) || own_snapshot_lv(lv) {
+            if is_our_lv(ln) || own_snapshot_lv(lv) {
                 continue;
             }
             add(

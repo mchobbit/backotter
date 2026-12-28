@@ -70,7 +70,7 @@ impl Field {
         matches!(self.value, Value::Secret(_))
     }
 
-    /// Characters typed.
+    /// Characters in it.
     pub fn count(&self) -> usize {
         match &self.value {
             Value::Text(s) => s.chars().count(),
@@ -86,16 +86,22 @@ impl Field {
         }
     }
 
-    /// The password, the field left empty.
+    /// The password, the field left empty (an empty one for a text box,
+    /// which keeps its value).
     pub fn take_secret(&mut self) -> Secret {
         match &mut self.value {
-            Value::Secret(s) => std::mem::take(s),
             Value::Text(_) => Secret::new(),
+            Value::Secret(s) => std::mem::take(s),
         }
     }
 
+    /// Whether a password holds more than ASCII, which its dialog warns
+    /// of.  False for a text box.
     pub fn non_ascii(&self) -> bool {
-        matches!(&self.value, Value::Secret(s) if s.non_ascii())
+        match &self.value {
+            Value::Text(_) => false,
+            Value::Secret(s) => s.non_ascii(),
+        }
     }
 
     /// A character, Space or Backspace; true when the value changed.

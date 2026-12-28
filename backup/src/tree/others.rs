@@ -1,19 +1,22 @@
 //! File systems on the machine's other disks (docs/design/bko-backup.md,
-//! Run step 4, third rule; Setup step 3): every file system the system
+//! Run step 4, third rule; Setup step 3).  Every file system the system
 //! mounts, or fstab mounts without `nofail` (and not `noauto`), on an
 //! internal disk that isn't recorded must be left out by setup (said in
 //! the result), else the run is refused: a disk added after setup needs
-//! setup again (planted fault F15).  One on several disks (a btrfs or
-//! bcachefs, a ZFS pool, an md array) has all its internal ones recorded,
-//! or none: load can't make it from some of them, left out or not.  A disk
-//! is internal when it is neither removable nor on USB (nor an SD card), or
-//! when fstab names a file system of it without `nofail` (the restored
-//! system would wait for it at boot).  The target's own file system and
-//! the tool's own mounts are never judged; nor are file systems with no
-//! block device (network ones).  A mounted file system on a removable disk
-//! isn't judged either, but said: not in the backup, or, when its other
-//! disks are recorded, that a restore can't make it without that one.  So
-//! is one on no disk of the machine (a network block device, nbd).
+//! setup again (planted fault F15).
+//!
+//! - One on several disks (a btrfs or bcachefs, a ZFS pool, an md array)
+//!   has all its internal ones recorded, or none: load can't make it from
+//!   some of them, left out or not.
+//! - A disk is internal when it is neither removable nor on USB (nor an SD
+//!   card), or when fstab names a file system of it without `nofail` (the
+//!   restored system would wait for it at boot).
+//! - One on a removable disk isn't judged, but said: not in the backup, or,
+//!   when its other disks are recorded, that a restore can't make it without
+//!   that one.  So is one on no disk of the machine (a network block device,
+//!   nbd).
+//! - Never judged nor said: the target's own file system, the tool's own
+//!   mounts, and file systems with no block device (network ones).
 //!
 //! Pure: the machine's facts are gathered by `facts.rs`.
 
@@ -30,32 +33,32 @@ pub struct Disk {
     /// An SD card (`mmcblkN` whose device type is `SD`).
     pub sd: bool,
     pub model: Option<String>,
+    /// The serial shown.
     pub serial: Option<String>,
     /// The others bko-holt reads for it, which `--only-disk` takes too
     /// (udev's; `disksel::linux_serials`).
     pub other_serials: Vec<String>,
+    /// 0 when it isn't known.
     pub size_bytes: u64,
 }
 
 impl Disk {
     /// Every serial `--only-disk` takes it by, the one shown first.
     pub fn serials(&self) -> Vec<String> {
-        self.serial
-            .iter()
-            .chain(&self.other_serials)
-            .cloned()
-            .collect()
+        let shown = self.serial.iter();
+        shown.chain(&self.other_serials).cloned().collect()
     }
 }
 
-/// What the machine shows, gathered once (`facts::gather`).
+/// What the machine shows, gathered once (`facts::gather`).  Devices and
+/// disks go by their kernel names (`vda2`, `dm-0`; `vda`).
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     /// The mount table (the tool's own namespace).
     pub mounts: Vec<Mount>,
     pub fstab: Vec<FstabEntry>,
-    /// A mount's source, an fstab spec, or a `MAJ:MIN`, to the kernel name
-    /// of its block device.
+    /// The block device a mount's source, an fstab spec or a `MAJ:MIN`
+    /// stands for.
     pub resolve: BTreeMap<String, String>,
     /// Each block device's whole disks, through partitions and stacks.
     pub disks_of: BTreeMap<String, Vec<String>>,
@@ -66,7 +69,7 @@ pub struct Facts {
     pub disks: BTreeMap<String, Disk>,
     /// A block device's file system UUID.
     pub uuid_of: BTreeMap<String, String>,
-    /// Each imported pool's vdevs, by kernel name.
+    /// Each imported pool's vdevs.
     pub pools: BTreeMap<String, Vec<String>>,
     /// Each imported pool's GUID.
     pub pool_guids: BTreeMap<String, String>,

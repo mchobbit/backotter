@@ -44,10 +44,6 @@ pub enum Way {
     Offset,
 }
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
 // Howard Hinnant's algorithm, both ways.  Its years start on March 1, so
 // February 29 is a year's last day, and it counts them in eras of 400
 // years, which are all 146,097 days long.  From March on, every five
@@ -149,17 +145,25 @@ fn after_fraction(rest: &[u8]) -> Option<&[u8]> {
     (end > 0).then(|| &fraction[end..])
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The date (year, month, day) and the clock (hours, minutes, seconds)
+/// of a time.
+fn date_and_clock(t: i64) -> ((i64, u32, u32), (i64, i64, i64)) {
+    let secs = t.rem_euclid(86_400);
+    (
+        civil_from_days(t.div_euclid(86_400)),
+        (secs / 3600, secs / 60 % 60, secs % 60),
+    )
+}
+
 /// `22 Nov 2026 02:00` for a time at `offset` seconds east of UTC.
 pub fn civil(t: i64, offset: i32) -> String {
-    let l = t + i64::from(offset);
-    let (y, m, d) = civil_from_days(l.div_euclid(86_400));
-    let s = l.rem_euclid(86_400);
-    format!(
-        "{d:02} {} {y} {:02}:{:02}",
-        MONTHS[(m - 1) as usize],
-        s / 3600,
-        (s % 3600) / 60
-    )
+    let ((y, m, d), (hour, min, _)) = date_and_clock(t + i64::from(offset));
+    let month = MONTHS[m as usize - 1];
+    format!("{d:02} {month} {y} {hour:02}:{min:02}")
 }
 
 /// `UTC+01:00`, `UTC-05:30`, `UTC` for 0.
@@ -168,33 +172,21 @@ pub fn offset_name(offset: i32) -> String {
         return "UTC".to_string();
     }
     let sign = if offset < 0 { '-' } else { '+' };
-    let a = offset.unsigned_abs();
-    format!("UTC{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
+    let mins = offset.unsigned_abs() / 60;
+    format!("UTC{sign}{:02}:{:02}", mins / 60, mins % 60)
 }
 
 /// `20261123-142630`, UTC, for file names (report-bug's own default).
 pub fn stamp(t: i64) -> String {
-    let (y, m, d) = civil_from_days(t.div_euclid(86_400));
-    let s = t.rem_euclid(86_400);
-    format!(
-        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
-        s / 3600,
-        (s % 3600) / 60,
-        s % 60
-    )
+    let ((y, m, d), (hour, min, sec)) = date_and_clock(t);
+    format!("{y:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}")
 }
 
 /// `20261123T141812Z`, UTC, for restore logs (stick-config.md, "Restore
 /// logs": `restore-logs/<UTC timestamp>.log.gz`).
 pub fn stamp_z(t: i64) -> String {
-    let (y, m, d) = civil_from_days(t.div_euclid(86_400));
-    let s = t.rem_euclid(86_400);
-    format!(
-        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
-        s / 3600,
-        (s % 3600) / 60,
-        s % 60
-    )
+    let ((y, m, d), (hour, min, sec)) = date_and_clock(t);
+    format!("{y:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z")
 }
 
 /// When a POSIX rule's change happens in a year.

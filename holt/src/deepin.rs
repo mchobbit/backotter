@@ -133,25 +133,32 @@ pub struct Deployment {
     pub opt_lower: String,
 }
 
+/// Whether a setting's VALUE is `default` or `default:<id>`, a deployment's
+/// own directory.  A layer's name that starts so counts too, but deepin's
+/// are hashes in hex.
+fn is_default(value: &str) -> bool {
+    value.starts_with("default")
+}
+
 impl Deployment {
     /// The deployment ID in TREE; Err says what isn't as deepin leaves it.
     pub fn read(tree: &Tree<'_>, id: &str) -> Result<Self, String> {
+        // autorewritten
         if !safe_id(id) {
             return Err(format!(
                 "{STATUS_LIST} names a deployment \"{}\", which is no deployment's id",
                 id.escape_default()
             ));
         }
-        let at = format!("{DATA}/{id}");
-        let config = (tree.read)(&format!("{at}/config"))
-            .ok_or_else(|| format!("{at}/config can't be read"))?;
-        let parent = format!("{at}/checkout/{OSTREE_PARENT}");
-        let base = (tree.read)(&parent)
-            .map(|t| t.trim().to_string())
-            .ok_or_else(|| format!("{parent} can't be read"))?;
-        if !safe_id(&base) {
+        let config_file = format!("{DATA}/{id}/config");
+        let parent_file = format!("{DATA}/{id}/checkout/{OSTREE_PARENT}");
+        let read = |file: &str| (tree.read)(file).ok_or_else(|| format!("{file} can't be read"));
+        let config = read(&config_file)?;
+        let parent = read(&parent_file)?;
+        let base = parent.trim();
+        if !safe_id(base) {
             return Err(format!(
-                "{parent} holds \"{}\", which is no deployment's id",
+                "{parent_file} holds \"{}\", which is no deployment's id",
                 base.escape_default()
             ));
         }
@@ -160,28 +167,50 @@ impl Deployment {
                 "its base deployment {BASES}/{base} isn't there, or has no usr"
             ));
         }
-        let get = |k: &str, default: &str| setting(&config, k).unwrap_or_else(|| default.into());
+
+        let get =
+            |key: &str, default: &str| setting(&config, key).unwrap_or_else(|| default.to_string());
         let upper = get("upper", "default");
         let lower = get("lower", "none");
-        let d = Deployment {
+        let d = Self {
             id: id.to_string(),
-            base,
+            base: base.to_string(),
             opt_upper: get("opt_upper", &upper),
             opt_lower: get("opt_lower", &lower),
             upper,
             lower,
         };
-        for (k, r) in [
-            ("upper", &d.upper),
-            ("lower", &d.lower),
-            ("opt_upper", &d.opt_upper),
-            ("opt_lower", &d.opt_lower),
-        ] {
-            if let Err(e) = d.layer_dir(r) {
-                return Err(format!("{at}/config: {k}={r}: {e}"));
-            }
+        for (key, value) in d.settings() {
+            d.layer_dir(value)
+                .map_err(|e| format!("{config_file}: {key}={value}: {e}"))?;
         }
         Ok(d)
+    }
+
+    /// `config`'s settings, each with its key.
+    fn settings(&self) -> [(&'static str, &str); 4] {
+        [
+            ("upper", &self.upper),
+            ("lower", &self.lower),
+            ("opt_upper", &self.opt_upper),
+            ("opt_lower", &self.opt_lower),
+        ]
+    }
+
+    /// The directory a setting's VALUE names (`none`: none).
+    fn layer_dir(&self, value: &str) -> Result<Option<String>, &'static str> {
+        // autorewritten
+        let deployment = match value {
+            "none" => return Ok(None),
+            "default" => Some(self.id.as_str()),
+            _ => value.strip_prefix("default:"),
+        };
+        match deployment {
+            Some(id) if safe_id(id) => Ok(Some(format!("{OVERLAY}/{id}"))),
+            Some(_) => Err("not a deployment's id"),
+            None if safe_id(value) => Ok(Some(format!("{OVERLAY}/layer-{value}"))),
+            None => Err("not a layer's name"),
+        }
     }
 
     /// The layers `config` names by their hash that aren't in TREE.  That's
@@ -192,84 +221,67 @@ impl Deployment {
     /// boot makes, lacks its upper until it is booted.  The running
     /// deployment has all of its.
     pub fn absent_layers(&self, tree: &Tree<'_>) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for r in [&self.upper, &self.lower, &self.opt_upper, &self.opt_lower] {
-            if let Ok(Some(p)) = self.layer_dir(r) {
-                if !r.starts_with("default") && !(tree.is_dir)(&p) && !out.contains(&p) {
-                    out.push(p);
+        // autorewritten
+        let mut absent = Vec::new();
+        for (_, value) in self.settings() {
+            if is_default(value) {
+                continue;
+            }
+            if let Ok(Some(layer)) = self.layer_dir(value) {
+                // Twice where /opt has no settings of its own.
+                if !(tree.is_dir)(&layer) && !absent.contains(&layer) {
+                    absent.push(layer);
                 }
             }
         }
-        out
-    }
-
-    /// The directory a setting's value names (`none`: none).
-    fn layer_dir(&self, r: &str) -> Result<Option<String>, String> {
-        let id = match r {
-            "none" => return Ok(None),
-            "default" => self.id.as_str(),
-            _ => match r.strip_prefix("default:") {
-                Some(i) => i,
-                None if safe_id(r) => return Ok(Some(format!("{OVERLAY}/layer-{r}"))),
-                None => return Err("not a layer's name".into()),
-            },
-        };
-        if safe_id(id) {
-            Ok(Some(format!("{OVERLAY}/{id}")))
-        } else {
-            Err("not a deployment's id".into())
-        }
+        absent
     }
 
     /// The directories of the overlay at DIR (`usr`, `etc` or `opt`) when
     /// this deployment runs, the upper first, those that are in TREE.
     pub fn stack(&self, tree: &Tree<'_>, dir: &str) -> Vec<String> {
-        let (upper, lower) = if dir == "opt" {
-            (&self.opt_upper, &self.opt_lower)
+        // autorewritten
+        let settings = if dir == "opt" {
+            [&self.opt_upper, &self.opt_lower]
         } else {
-            (&self.upper, &self.lower)
+            [&self.upper, &self.lower]
         };
-        let mut out: Vec<String> = Vec::new();
-        for r in [upper, lower] {
-            if let Ok(Some(p)) = self.layer_dir(r) {
-                out.push(if r.starts_with("default") {
-                    format!("{p}/{dir}-upper")
-                } else {
-                    format!("{p}/{dir}")
-                });
+        let mut stack = Vec::new();
+        for value in settings {
+            if let Ok(Some(layer)) = self.layer_dir(value) {
+                let suffix = if is_default(value) { "-upper" } else { "" };
+                stack.push(format!("{layer}/{dir}{suffix}"));
             }
         }
-        out.push(format!("{DATA}/{}/checkout/{dir}", self.id));
-        out.push(format!("{BASES}/{}/{dir}", self.base));
-        let mut seen: Vec<String> = Vec::new();
-        out.retain(|p| {
-            let new = !seen.contains(p);
-            seen.push(p.clone());
-            new && (tree.is_dir)(p)
-        });
-        out
+        // An upper and a lower that are the same are one layer.
+        stack.dedup();
+        stack.push(format!("{DATA}/{}/checkout/{dir}", self.id));
+        stack.push(format!("{BASES}/{}/{dir}", self.base));
+        stack.retain(|path| (tree.is_dir)(path));
+        stack
     }
 
     /// The work deepin's next boot or cleanup still has to do on it, in
     /// words, by the flag files EXISTS finds.
     fn pending(&self, exists: &dyn Fn(&str) -> bool) -> Vec<String> {
+        // autorewritten
         [
             (
-                format!("{DATA}/{}/merge_modification_flag", self.id),
+                DATA,
+                "merge_modification_flag",
                 "a merge of its modifications is pending",
             ),
+            (DATA, "pending_clean_flag", "its cleanup is pending"),
             (
-                format!("{DATA}/{}/pending_clean_flag", self.id),
-                "its cleanup is pending",
-            ),
-            (
-                format!("{OVERLAY}/{}/var_upper_confirm_rollback_flag", self.id),
+                OVERLAY,
+                "var_upper_confirm_rollback_flag",
                 "a confirmed rollback's /var is still to be merged",
             ),
         ]
         .into_iter()
-        .filter(|(f, _)| exists(f))
-        .map(|(f, what)| format!("{what} ({f})"))
+        .map(|(under, flag, work)| (format!("{under}/{}/{flag}", self.id), work))
+        .filter(|(file, _)| exists(file))
+        .map(|(file, work)| format!("{work} ({file})"))
         .collect()
     }
 }

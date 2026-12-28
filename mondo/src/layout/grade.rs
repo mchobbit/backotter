@@ -242,52 +242,55 @@ struct System<'a> {
 /// The grade of the system S with DISKS, and its line on the page.  LOGGED:
 /// Mondo's log has the disks, as in every backup that was restored in a test.
 fn grade(s: &System<'_>, disks: &BTreeSet<&str>, logged: bool) -> (&'static str, String) {
-    let of_it = |r: &Row| {
+    // autorewritten
+    let is_system = |r: &Row| {
         r.id == s.id
             && (r.major == s.major || r.major == "*")
             && r.system.starts_with("MX Linux") == s.mx
     };
-    let rows: Vec<Row> = matrix().filter(of_it).collect();
+    let rows: Vec<Row> = matrix().filter(is_system).collect();
     let proven = rows.iter().filter(|r| r.grade == "proven");
+    let proven = proven.filter(|r| is_release(r, s.version));
+    // One restore must have had it all: two aren't added up.
     let nearest = proven
-        .filter(|r| is_release(r, s.version))
         .map(|r| untested(disks, &r.disks))
         .min_by_key(Vec::len);
-    match nearest {
-        Some(new) if new.is_empty() && logged => (
-            "proven",
-            "Restores of this system from Mondo backups have been tested.".into(),
-        ),
-        Some(new) => {
-            let mut but = Vec::new();
-            if !new.is_empty() {
-                but.push(format!("not with disks like these ({})", new.join(", ")));
-            }
-            if !logged {
-                but.push("not from a backup without a usable log of Mondo's".into());
-            }
-            let name = if new.is_empty() {
-                "proven_other_records"
-            } else {
-                "proven_other_disks"
-            };
-            let but = but.join(", and ");
-            let text = format!("Restores of this system have been tested, but {but}.");
-            (name, text)
-        }
-        None if rows.iter().any(|r| r.grade == "records") => (
-            "records",
-            "No Mondo backup of this system has been restored in a test yet; only its records \
-             were tested."
-                .into(),
-        ),
-        None => (
-            "modelled",
-            "No Mondo backup of this system has been tested.  Keep the old disk until the \
-             restored system has started."
-                .into(),
-        ),
+    let Some(new) = nearest else {
+        return if rows.iter().any(|r| r.grade == "records") {
+            (
+                "records",
+                "No Mondo backup of this system has been restored in a test yet; only its \
+                 records were tested."
+                    .into(),
+            )
+        } else {
+            (
+                "modelled",
+                "No Mondo backup of this system has been tested.  Keep the old disk until the \
+                 restored system has started."
+                    .into(),
+            )
+        };
+    };
+    let mut but = Vec::new();
+    if !new.is_empty() {
+        but.push(format!("not with disks like these ({})", new.join(", ")));
     }
+    if !logged {
+        but.push("not from a backup without a usable log of Mondo's".into());
+    }
+    if but.is_empty() {
+        let text = "Restores of this system from Mondo backups have been tested.";
+        return ("proven", text.into());
+    }
+    let name = if new.is_empty() {
+        "proven_other_records"
+    } else {
+        "proven_other_disks"
+    };
+    let but = but.join(", and ");
+    let text = format!("Restores of this system have been tested, but {but}.");
+    (name, text)
 }
 
 /// `mondo.grade`; all but the best is an open point too.

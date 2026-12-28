@@ -619,8 +619,209 @@ mod tests {
         s.here().unwrap()
     }
 
+    fn fault(what: &str, line: u32, text: &str) -> NotUnderstood {
+        NotUnderstood {
+            what: what.into(),
+            line,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn lines_end_as_unix_or_dos_has_it() {
+        // autorewritten
+        let all = |text: &str| -> Vec<_> {
+            let all = lines("x", text.as_bytes()).map(|l| l.map(|(n, l)| (n, l.to_owned())));
+            all.collect()
+        };
+        let good = |n, line: &str| Ok((n, line.to_owned()));
+        assert_eq!(all(""), []);
+        assert_eq!(all("\n"), []);
+        assert_eq!(all("\n\n"), [good(1, ""), good(2, "")]);
+        assert_eq!(all(" a \r\n#b\r"), [good(1, " a "), good(2, "#b")]);
+        // What can't be read is a fault of its line only.
+        assert_eq!(
+            all("a\r\r\nb\tc\nd\u{85}\ne"),
+            [
+                Err(fault("x", 1, "a\r")),
+                good(2, "b\tc"),
+                Err(fault("x", 3, "d\u{85}")),
+                good(4, "e"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_are_neither_blank_nor_comments() {
+        // autorewritten
+        let text = b"\n# caf\xe9 \x1b\n \t\r\n\x0c\n  a b\t\r\n\t#\n\xc2\xa0\n";
+        let all: Result<Vec<_>, _> = rows("x", text).collect();
+        assert_eq!(all.unwrap(), [(5, "a b"), (7, "\u{a0}")]);
+        for bad in [" a\u{7} ", "\u{c} a", "\u{b}", "a\u{7f}"] {
+            let text = format!("\n{bad}\nb");
+            let mut all = rows("x", text.as_bytes());
+            assert_eq!(all.next().unwrap().unwrap_err(), fault("x", 2, bad));
+            assert_eq!(all.next().unwrap().unwrap(), (3, "b"));
+            assert!(all.next().is_none());
+        }
+    }
+
+    #[test]
+    fn what_is_shown_of_a_line_has_a_limit() {
+        assert_eq!(bad("x", 7, b"a\xff"), fault("x", 7, "a\u{fffd}"));
+        let long = format!("UUID=a {}", "x".repeat(1 << 20));
+        assert_eq!(fstab(long.as_bytes()).unwrap_err().text, long[..200]);
+        // It can be in the middle of a character.
+        let text = bad("x", 1, format!("a{}", "\u{e9}".repeat(200))).text;
+        assert_eq!(text, format!("a{}\u{fffd}", "\u{e9}".repeat(99)));
+    }
+
+    #[test]
+    fn a_table_has_a_limit() {
+        // autorewritten
+        fn check<T>(
+            parse: fn(&[u8]) -> Result<Vec<T>, NotUnderstood>,
+            what: &str,
+            head: &str,
+            row: &str,
+        ) {
+            // autorewritten
+            let text = |n| format!("{head}{}", row.repeat(n));
+            assert!(parse(text(ROWS_MAX).as_bytes()).is_ok(), "{what}");
+            let many = text(ROWS_MAX + 1);
+            let error = |text: &str| parse(text.as_bytes()).err().unwrap();
+            assert_eq!(error(&many), fault(what, 0, "it has more than 4096 rows"));
+            // Every line is read before the rows are counted.
+            let line = u32::try_from(many.lines().count()).unwrap() + 1;
+            assert_eq!(error(&format!("{many}\0")), fault(what, line, "\0"));
+        }
+        let (df_head, inodes_head) = ("Filesystem 1K\n", "Filesystem Inodes\n");
+        let row = "/dev/vda1 ext4 9 5 4 56% /\n";
+        let inodes_row = "/dev/vda1 9 5 4 56% /\n";
+        check(mdstat, "the log's mdstat section", "", "md0 : active\n");
+        check(
+            mounts,
+            "the log's mount section",
+            "",
+            "/dev/vda1 on / type ext4 (rw)\n",
+        );
+        check(df, "the log's df section", df_head, row);
+        check(
+            df_inodes,
+            "the log's df -i section",
+            inodes_head,
+            inodes_row,
+        );
+        check(
+            partitions,
+            "the log's partitions section",
+            "major minor  #blocks  name\n",
+            " 8 0 5 vda\n",
+        );
+        // Also where all of them are one.
+        check(
+            swaps,
+            "the log's swaps section",
+            "Filename Type Size Used Priority\n",
+            "/a file 5 0 -2\n",
+        );
+
+        // Rows that are left out don't count.
+        let left_out = "/dev/vda1 ext4 9 5 4 99% /\n";
+        let text = [df_head, &row.repeat(ROWS_MAX), left_out].concat();
+        assert_eq!(df(text.as_bytes()).unwrap().len(), ROWS_MAX);
+
+        // fstab stops at the first row too many.
+        let row = "UUID=a / ext4\n";
+        let full = format!("# x\n{}", row.repeat(ROWS_MAX));
+        assert_eq!(
+            fstab(format!("{full}\n# x\n").as_bytes()).unwrap().len(),
+            ROWS_MAX
+        );
+        let many = format!("{full}{row}\0");
+        assert_eq!(
+            fstab(many.as_bytes()).unwrap_err(),
+            fault("/etc/fstab", 4098, "UUID=a / ext4")
+        );
+        for parse in [crypttab, mdadm, raidtab] {
+            let many = "ARRAY x\n".repeat(ROWS_MAX + 1);
+            assert_eq!(parse(many.as_bytes()).unwrap().len(), ROWS_MAX + 1);
+        }
+    }
+
+    #[test]
+    fn shares_are_told_by_kind_or_source() {
+        // autorewritten
+        for (source, kind) in [
+            ("x", "9p"),
+            ("x", "nfs4"),
+            ("/x", "vmhgfs-fuse"),
+            ("x", "fuse.sshfs"),
+            ("box:/srv", "ext4"),
+            ("//box/srv", "ext4"),
+            (":/x", "ext4"),
+            ("LABEL=a:/", "ext4"),
+        ] {
+            assert!(share(source, kind), "{source} {kind}");
+        }
+        for (source, kind) in [
+            ("/dev/sda1", "ext4"),
+            ("/a:/b", "ext4"),
+            ("/a//b", "ext4"),
+            ("box:srv", "ext4"),
+            ("x", "NFS"),
+            ("x", "nfs5"),
+            ("x", "fuse.fuse.sshfs"),
+            ("x", "fuseblk"),
+            ("", ""),
+        ] {
+            assert!(!share(source, kind), "{source} {kind}");
+        }
+    }
+
+    #[test]
+    fn escapes_are_three_octal_digits() {
+        // autorewritten
+        for (text, want) in [
+            ("a\\040b\\011\\134", "a b\t\\"),
+            ("\\303\\251", "\u{e9}"),
+            // Once, from the left.
+            ("\\134040", "\\040"),
+            ("\\\\040", "\\ "),
+            ("\\0401", " 1"),
+        ] {
+            assert_eq!(unescape(text).unwrap(), want, "{text}");
+        }
+        for same in ["", "\u{e9}", "\\400", "\\080", "\\008", "\\04", "\\"] {
+            assert_eq!(unescape(same).unwrap(), same);
+        }
+        for bad in ["\\377", "\\303", "\\012", "\\000", "\\302\\205", "a\u{7f}"] {
+            assert_eq!(unescape(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mount_point_has_one_name() {
+        // autorewritten
+        for (text, want) in [
+            ("/", "/"),
+            ("//.", "/"),
+            ("/boot/", "/boot"),
+            ("//srv//x/./", "/srv/x"),
+            ("/a\\057b\\040c", "/a/b c"),
+            ("\\057a", "/a"),
+            ("/.../..a/.b", "/.../..a/.b"),
+        ] {
+            assert_eq!(mount_point(text).unwrap(), want, "{text}");
+        }
+        for bad in ["", "a", "./a", "/..", "/a/../b", "/a/\\056\\056", "/\\377"] {
+            assert_eq!(mount_point(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn fstab_reads_as_holts_does() {
+        // autorewritten
         let mut texts: Vec<_> = fixture::ALL
             .iter()
             .map(|n| record(n, "etc/fstab"))
@@ -657,18 +858,7 @@ mod tests {
 
     #[test]
     fn fstab_is_stricter_where_holt_passes_over_a_line() {
-        let one = |l: &str| fstab(l.as_bytes()).map(|mut v| v.remove(0));
-        let file = |l: &str| one(l).unwrap().file;
-        assert_eq!(file("UUID=a /boot/ ext4"), "/boot");
-        assert_eq!(file("UUID=a //srv//x/./ ext4"), "/srv/x");
-        assert_eq!(file("UUID=a / ext4"), "/");
-        assert_eq!(file("UUID=a swap swap"), "swap");
-        assert_eq!(file("UUID=a - swap"), "none");
-        assert_eq!(
-            one("UUID=a / ext4 defaults 0 1 # the root").unwrap().passno,
-            1
-        );
-        assert_eq!(one("\n# x\nUUID=a / ext4").unwrap().line, 3);
+        // autorewritten
         for bad in [
             "UUID=a",
             "UUID=a /",
@@ -681,61 +871,110 @@ mod tests {
             "UUID=a / ext4 defaults yes 0",
             "UUID=a / ext4 defaults 0 -1",
             "UUID=a / ext4 defaults 0 4294967296",
+            // Too early for a comment.
+            "UUID=a / ext4 defaults # c",
+            "UUID=a /a/../b swap",
             "UUID=a / ext4\0",
         ] {
-            let e = one(&format!("# x\n{bad}")).unwrap_err();
-            assert_eq!((&e.what[..], e.line, &e.text[..]), ("/etc/fstab", 2, bad));
+            let text = format!("# x\n{bad}\nUUID=b");
+            let error = fstab(text.as_bytes()).unwrap_err();
+            assert_eq!(error, fault("/etc/fstab", 2, bad));
         }
-        assert!(fstab(b"# caf\xe9\nUUID=a / ext4\n").is_ok());
-        assert!(fstab(b"UUID=a /caf\xe9 ext4\n").is_err());
-        let rows = |head: &str, row: &str, n| format!("{head}\n{}", row.repeat(n)).into_bytes();
-        for n in [ROWS_MAX, ROWS_MAX + 1] {
-            let ok = n == ROWS_MAX;
-            let mount = "/dev/vda1 on / type ext4 (rw)\n".repeat(n);
-            assert_eq!(mounts(mount.as_bytes()).is_ok(), ok);
-            let text = rows("Filesystem 1K", "/dev/vda1 ext4 9 5 4 56% /\n", n);
-            assert_eq!(df(&text).is_ok(), ok);
-            let text = rows("major minor  #blocks  name", " 8 0 5 vda\n", n);
-            assert_eq!(partitions(&text).is_ok(), ok);
-            let text = rows("Filename Type Size Used Priority", "/a file 5 0 -2\n", n);
-            assert_eq!(swaps(&text).is_ok(), ok);
-            assert_eq!(mdstat("md0 : active\n".repeat(n).as_bytes()).is_ok(), ok);
+        // Without the blanks around it, if it is text.
+        let error = fstab(b" UUID=a \r\n").unwrap_err();
+        assert_eq!(error, fault("/etc/fstab", 1, "UUID=a"));
+        let error = fstab(b" UUID=a /caf\xe9 ext4\n").unwrap_err();
+        assert_eq!(error, fault("/etc/fstab", 1, " UUID=a /caf\u{fffd} ext4"));
+    }
+
+    #[test]
+    fn a_line_of_fstab() {
+        // autorewritten
+        let one = |l: &str| fstab(l.as_bytes()).unwrap().remove(0);
+        assert_eq!(
+            one("\n# x\nLABEL=a\\040b /c\\040d ext4 ro\\040 +1 4294967295 # the root"),
+            FstabLine {
+                spec: "LABEL=a b".into(),
+                file: "/c d".into(),
+                fstype: "ext4".into(),
+                options: "ro\\040".into(),
+                freq: 1,
+                passno: u32::MAX,
+                line: 3,
+            }
+        );
+        let short = one("UUID=a / ext4");
+        assert_eq!(
+            (&short.options[..], short.freq, short.passno),
+            ("defaults", 0, 0)
+        );
+        assert_eq!(one("UUID=a / ext4 #").options, "#");
+
+        for (line, file) in [
+            ("UUID=a / ext4", "/"),
+            ("UUID=a /boot/ ext4", "/boot"),
+            ("UUID=a //srv//x/./ ext4", "/srv/x"),
+            ("UUID=a none ext4", "none"),
+            ("UUID=a swap ext4", "swap"),
+            ("UUID=a swap swap", "swap"),
+            ("UUID=a - swap", "none"),
+            ("UUID=a \\377 swap", "none"),
+            ("UUID=a /a/ swap", "/a"),
+        ] {
+            assert_eq!(one(line).file, file, "{line}");
         }
-        let many = "UUID=a / ext4\n".repeat(ROWS_MAX + 1);
-        assert_eq!(fstab(many.as_bytes()).unwrap_err().line, 4097);
-        // What is shown of a line has a limit too.
-        let long = format!("UUID=a {}", "x".repeat(1 << 20));
-        assert_eq!(fstab(long.as_bytes()).unwrap_err().text.len(), 200);
     }
 
     #[test]
     fn encryption_and_raid_are_seen() {
-        assert_eq!(
-            crypttab(b"# <target name>\t<source device>\n\n").unwrap(),
-            [""; 0]
-        );
-        assert_eq!(crypttab(b"\n luks-1 UUID=x none\n").unwrap(), ["luks-1"]);
+        // autorewritten
+        let none = b"# <target name>\t<source device>\n\n";
+        assert_eq!(crypttab(none).unwrap(), [""; 0]);
+        let two = b"\n luks-1 UUID=x none\nmy\\040luks\n";
+        assert_eq!(crypttab(two).unwrap(), ["luks-1", "my\\040luks"]);
+
         let stock = b"HOMEHOST <system>\n# ARRAY of none\nMAILADDR root\n";
         assert_eq!(mdadm(stock).unwrap(), [""; 0]);
-        let two = b"ARRAY /dev/md/0 metadata=1.2\narr /dev/md1\narrays x\nar x\n";
-        assert_eq!(mdadm(two).unwrap(), ["/dev/md/0", "/dev/md1"]);
-        assert_eq!(
-            raidtab(b"# x\n\nraiddev /dev/md0\n").unwrap(),
-            ["raiddev /dev/md0"]
-        );
+        let some = b"ARRAY /dev/md/0 metadata=1.2\narr /dev/md1\nArra x\nARRAY\narrays x\nar x\n";
+        assert_eq!(mdadm(some).unwrap(), ["/dev/md/0", "/dev/md1", "x", ""]);
 
+        let raid = b"# x\n\n raiddev  /dev/md0 \n";
+        assert_eq!(raidtab(raid).unwrap(), ["raiddev  /dev/md0"]);
+
+        for (parse, what) in [
+            (crypttab as fn(&[u8]) -> _, "/etc/crypttab"),
+            (mdadm, "mdadm.conf"),
+            (raidtab, "/etc/raidtab"),
+        ] {
+            assert_eq!(parse(b"x\n \0").unwrap_err(), fault(what, 2, " \0"));
+        }
+    }
+
+    #[test]
+    fn arrays_that_ran() {
+        // autorewritten
         let none = b"Personalities : [raid1] [linear] \nunused devices: <none>\n";
         assert_eq!(mdstat(none).unwrap(), [""; 0]);
         let some = b"Personalities : [raid1] \nmd127 : active raid1 vdb1[1] vda1[0]\n      \
-            1046528 blocks super 1.2 [2/2] [UU]\n      \n\
+            1046528 blocks super 1.2 [2/2] [UU]\n      \n\tx\n\xc2\xa0\n\
             md_d0 : inactive sda[0](S)\nunused devices: <none>\n";
         assert_eq!(mdstat(some).unwrap(), ["md127", "md_d0"]);
-        assert_eq!(mdstat(b"bash: no such file").unwrap_err().line, 1);
+        for bad in [
+            "bash: no such file",
+            "md0 active",
+            "Personalities",
+            "unused: md0",
+            "      \u{7}",
+        ] {
+            let error = mdstat(format!("md0:\n{bad}\nx").as_bytes()).unwrap_err();
+            assert_eq!(error, fault("the log's mdstat section", 2, bad));
+        }
     }
 
     /// See tests/fixtures/mondo-test/README.
     #[test]
     fn raid_in_the_samples_of_mondos_own_tests() {
+        // autorewritten
         let raid = include_bytes!("../../tests/fixtures/mondo-test/raidtab-md.txt");
         let lines = raidtab(raid).unwrap();
         let of = |l: &&String| l.starts_with("raiddev ");
@@ -755,49 +994,82 @@ mod tests {
 
     #[test]
     fn mounts_are_split_from_the_right() {
+        // autorewritten
         let log = fixture::load("rlvm").log;
         let all = mounts(section(&log.mounts)).unwrap();
         let root = all.iter().find(|m| m.target == "/").unwrap();
         assert_eq!(root.source, "/dev/mapper/rl_rocky10--lvm-root");
         assert_eq!((&root.fstype[..], &root.options[..3]), ("xfs", "rw,"));
 
-        let one = |l: &str| mounts(l.as_bytes()).map(|mut v| v.remove(0));
-        let m = one("/dev/sdb1 on /mnt/a type b (c) on /d type vfat (rw,x=(y))").unwrap();
-        assert_eq!(m.target, "/mnt/a type b (c) on /d");
-        assert_eq!((&m.fstype[..], &m.options[..]), ("vfat", "rw,x=(y)"));
-        let m = one("//srv/my share on /mnt type cifs (rw)").unwrap();
-        assert_eq!((&m.source[..], &m.target[..]), ("//srv/my share", "/mnt"));
+        for (line, [source, target, fstype, options]) in [
+            (
+                "/dev/sdb1 on /mnt/a type b (c) on /d type vfat (rw,x=(y))",
+                ["/dev/sdb1", "/mnt/a type b (c) on /d", "vfat", "rw,x=(y)"],
+            ),
+            (
+                "//srv/my share on /mnt type cifs (rw)",
+                ["//srv/my share", "/mnt", "cifs", "rw"],
+            ),
+            // As it is written.
+            ("  on //a\\040/ type c ()", [" ", "//a\\040/", "c", ""]),
+        ] {
+            let want = Mounted {
+                source: source.into(),
+                target: target.into(),
+                fstype: fstype.into(),
+                options: options.into(),
+            };
+            assert_eq!(mounts(line.as_bytes()).unwrap(), [want]);
+        }
         for bad in [
             "x",
             "",
             "a on /b type c",
+            "a on /b type c (rw) ",
             "a on b type c (rw)",
             " on /b type c (rw)",
             "a on /b type  (rw)",
+            "a on /b type c d (rw)",
+            "a on /b type c\td (rw)",
         ] {
-            assert!(one(&format!("{bad}\nz")).is_err(), "{bad}");
+            let error = mounts(format!("a on /b type c (rw)\n{bad}\nz").as_bytes()).unwrap_err();
+            assert_eq!(error, fault("the log's mount section", 2, bad));
         }
     }
 
-    #[test]
-    fn df_goes_by_place() {
-        let log = fixture::load("deb").log;
-        let all = df(section(&log.df)).unwrap();
-        let row = |device: &str, target: &str, total, used, available| DfRow {
+    fn space_row(device: &str, kind: &str, target: &str, numbers: [u64; 3]) -> DfRow {
+        // autorewritten
+        let [total, used, available] = numbers;
+        DfRow {
             device: device.into(),
-            kind: if device.starts_with("//") {
-                "cifs"
-            } else {
-                "ext4"
-            }
-            .into(),
+            kind: kind.into(),
             target: target.into(),
             total,
             used,
             available,
-        };
-        assert!(all.contains(&row("/dev/vda3", "/", 13_453_016, 1_932_948, 10_814_892)));
-        assert!(all.contains(&row("/dev/vda1", "/boot", 964_900, 93_608, 804_940)));
+        }
+    }
+
+    fn inode_row(device: &str, target: &str, all: u64, used: Option<u64>) -> InodeRow {
+        InodeRow {
+            device: device.into(),
+            target: target.into(),
+            all,
+            used,
+        }
+    }
+
+    #[test]
+    fn df_in_a_real_log() {
+        // autorewritten
+        let log = fixture::load("deb").log;
+        let all = df(section(&log.df)).unwrap();
+        for (device, target, numbers) in [
+            ("/dev/vda3", "/", [13_453_016, 1_932_948, 10_814_892]),
+            ("/dev/vda1", "/boot", [964_900, 93_608, 804_940]),
+        ] {
+            assert!(all.contains(&space_row(device, "ext4", target, numbers)));
+        }
         // `-` for every number.
         assert!(!all.iter().any(|r| r.device == "systemd-1"));
         let inodes = df_inodes(section(&log.df_inodes)).unwrap();
@@ -805,32 +1077,57 @@ mod tests {
             let own = |i: &InodeRow| (&i.device[..], i.all) == all && i.used.is_some();
             assert!(inodes.iter().any(own), "{all:?}");
         }
+    }
 
-        let german = "Dateisystem Typ 1K-Blöcke Benutzt Verfügbar Verw% Eingehängt auf\n\
+    #[test]
+    fn df_goes_by_place() {
+        // autorewritten
+        let german = "df: /root/x: Keine Berechtigung\n\
+                      Dateisystem Typ 1K-Blöcke Benutzt Verfügbar Verw% Eingehängt auf\n\
                       df: /run/user/1000/doc: Operation not permitted\n\
                       //srv/my share cifs 10 4 6 40% /mnt/12 3 4 5% /x\n\
-                      /dev/sdb1 vfat 10 4 6 40% /mnt/my 1 2 3 4% disk\n";
-        let rows = df(german.as_bytes()).unwrap();
+                      /dev/sdb1   vfat  10 4 6 40% /mnt/my 1 2 3 4% disk \n \
+                      ext4 10 4 6 40% /\n\
+                      a - 1 2 ext4 10 +4 6 +40% /b\n\
+                      systemd-1 autofs - - - - /c\n\
+                      5 ext4 10 4 6 - /d\n";
+        let numbers = [10, 4, 6];
         assert_eq!(
-            rows[0],
-            row("//srv/my share", "/mnt/12 3 4 5% /x", 10, 4, 6)
+            df(german.as_bytes()).unwrap(),
+            [
+                space_row("//srv/my share", "cifs", "/mnt/12 3 4 5% /x", numbers),
+                space_row("/dev/sdb1", "vfat", "/mnt/my 1 2 3 4% disk ", numbers),
+                space_row("", "ext4", "/", numbers),
+                space_row("a - 1 2", "ext4", "/b", numbers),
+            ]
         );
-        assert_eq!(rows[1].target, "/mnt/my 1 2 3 4% disk");
-        for bad in [
-            "/dev/sda1 ext4 10 4 6 40% /\n",
-            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 10 4 6 40%\n",
-            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 10 4 6 40 /\n",
-            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 10 4 -6 40% /\n",
-            "Filesystem Type 1K-blocks\n/dev/sda1 10 4 6 40% /\n",
-            "Filesystem Type 1K-blocks\n/dev/sda1 ext4 99999999999999999999 4 6 40% /\n",
-        ] {
-            assert!(df(bad.as_bytes()).is_err(), "{bad}");
-        }
         assert_eq!(df(b"").unwrap(), []);
+        assert_eq!(df(b"df: x\n").unwrap(), []);
+
+        for bad in [
+            "/dev/sda1 ext4 10 4 6 40%",
+            "/dev/sda1 ext4 10 4 6 40 /",
+            "/dev/sda1 ext4 10 4 6 40% x",
+            "/dev/sda1 ext4 10 4 -6 40% /",
+            "/dev/sda1 ext4 10 4\t6 40% /",
+            "/dev/sda1 ext4 99999999999999999999 4 6 40% /",
+            // No kind, whatever the numbers are.
+            "/dev/sda1 10 4 6 40% /",
+            "/dev/sda1 - - - - /",
+            "10 4 6 40% /",
+            "",
+            "df:x",
+            "df: \u{7}",
+        ] {
+            let text = format!("Filesystem Type 1K-blocks\n{bad}\nx");
+            let error = df(text.as_bytes()).unwrap_err();
+            assert_eq!(error, fault("the log's df section", 2, bad));
+        }
     }
 
     #[test]
     fn df_counts_in_kib_or_isnt_read() {
+        // autorewritten
         // LC_ALL, BLOCK_SIZE and POSIXLY_CORRECT are root's own.
         for (header, good) in [
             ("Filesystem Type 1K-blocks", true),
@@ -839,104 +1136,82 @@ mod tests {
             ("Filesystem Type 1M-blocks", false),
             ("Filesystem Type 512B-blocks", false),
             ("Filesystem Type Size", false),
+            ("", false),
+            // A row, so there is no header.
+            ("/dev/sda1 ext4 10 4 6 40% /", false),
+            ("/dev/sda1 ext4 10 4 6 40% /1K", false),
         ] {
             let text = format!("{header}\n/dev/sda1 ext4 10 4 6 40% /\n");
-            assert_eq!(df(text.as_bytes()).is_ok(), good, "{header}");
+            let got = df(text.as_bytes()).map(|rows| rows.len());
+            let want = Err(fault("the log's df section", 1, header));
+            assert_eq!(got, if good { Ok(1) } else { want });
         }
-        assert!(df_inodes(b"Filesystem Inodes\n/dev/sda1 10 4 6 40% /\n").is_ok());
+    }
+
+    #[test]
+    fn inodes() {
+        // autorewritten
+        let text = "Filesystem Inodes\n\
+                    /dev/a 10 4 6 40% /\n\
+                    /dev/b 10 4 5 40% /b\n \
+                    my share 10 4 6 99% /c d\n\
+                    /dev/e 0 0 0 - /e\n\
+                    /dev/f 10 - 6 40% /f\n\
+                    /dev/g 10 4 - - /g\n\
+                    /dev/h - 4 6 40% /h\n\
+                    /dev/i - - - - /i\n\
+                    /dev/j 0 18446744073709551615 1 40% /j\n";
+        assert_eq!(
+            df_inodes(text.as_bytes()).unwrap(),
+            [
+                inode_row("/dev/a", "/", 10, Some(4)),
+                inode_row(" my share", "/c d", 10, Some(4)),
+                inode_row("/dev/e", "/e", 0, Some(0)),
+                inode_row("/dev/f", "/f", 10, None),
+                inode_row("/dev/g", "/g", 10, None),
+            ]
+        );
+        let row = "/dev/a 10 4 6 40% /";
+        for (text, line, bad) in [
+            (format!("{row}\n{row}"), 1, row),
+            ("Filesystem Inodes\n/dev/a\n".into(), 2, "/dev/a"),
+            // No device.
+            (
+                "Filesystem Inodes\n10 4 6 40% /\n".into(),
+                2,
+                "10 4 6 40% /",
+            ),
+        ] {
+            let error = df_inodes(text.as_bytes()).unwrap_err();
+            assert_eq!(error, fault("the log's df -i section", line, bad));
+        }
     }
 
     /// A digit that is wrong would be a size nobody can check else.
     #[test]
     fn rows_of_df_that_contradict_themselves_are_left_out() {
-        let there = |row: &str| {
+        // autorewritten
+        for (row, good) in [
+            ("ext4 100 40 50 45%", true),
+            ("ext4 100 0 0 0%", true),
+            ("xfs 100 40 60 40%", true),
+            ("vfat 100 40 61 40%", true),
+            ("ext4 100 40 70 37%", false),
+            ("ext4 100 40 50 55%", false),
+            ("xfs 100 40 59 41%", false),
+            ("vfat 100 40 58 41%", false),
+            // Not a FAT by its name.
+            ("VFAT 100 40 61 40%", false),
+        ] {
             let text = format!("Filesystem Type 1K-blocks\n/dev/a {row} /\n");
-            df(text.as_bytes()).unwrap().len() == 1
-        };
-        for good in [
-            "ext4 100 40 50 45%",
-            "ext4 100 0 0 0%",
-            "xfs 100 40 60 40%",
-            "vfat 100 40 61 40%",
-        ] {
-            assert!(there(good), "{good}");
-        }
-        for bad in [
-            "ext4 100 40 70 37%",
-            "ext4 100 40 50 55%",
-            "xfs 100 40 59 41%",
-            "vfat 100 40 58 41%",
-        ] {
-            assert!(!there(bad), "{bad}");
-        }
-        let text = b"Filesystem Inodes\n/dev/a 10 4 6 40% /\n/dev/b 10 4 5 40% /b\n";
-        let one = InodeRow {
-            device: "/dev/a".into(),
-            target: "/".into(),
-            all: 10,
-            used: Some(4),
-        };
-        assert_eq!(df_inodes(text).unwrap(), [one]);
-    }
-
-    #[test]
-    fn what_proc_says() {
-        let log = fixture::load("rlvm").log;
-        let of = partitions(section(&log.partitions)).unwrap();
-        for p in [
-            ("vda3", 15_725_568),
-            ("dm-0", 14_045_184),
-            ("dm-1", 1_679_360),
-        ] {
-            assert!(of.contains(&(p.0.into(), p.1)));
-        }
-        let swap = |path: &str, kind: &str, kib| Swap {
-            path: path.into(),
-            kind: kind.into(),
-            kib,
-        };
-        let real = swaps(section(&log.swaps)).unwrap();
-        assert_eq!(real, [swap("/dev/dm-1", "partition", 1_679_356)]);
-        let head = "Filename Type Size Used Priority\n";
-        let one = |row: &str| swaps(format!("{head}{row}").as_bytes());
-        assert_eq!(
-            one("/my\\040swap file 8 0 -2").unwrap(),
-            [swap("/my swap", "file", 8)]
-        );
-        for bad in [
-            "/x file 8 0",
-            "/x disk 8 0 -2",
-            "/x file -8 0 -2",
-            "/x\\040(deleted) file 8 0 -2 3",
-        ] {
-            assert_eq!(one(bad).unwrap_err().line, 2, "{bad}");
-        }
-        assert!(swaps(b"/x file 8 0 -2").is_err());
-        assert!(partitions(b"major minor  #blocks  name\n\n 8 0 5 sda x\n").is_err());
-    }
-
-    #[test]
-    fn the_boot_sector() {
-        let deb = mbr(&record("deb", "BOOTLOADER.MBR")).unwrap();
-        assert_eq!(
-            (deb.signature, deb.core_sector, deb.grub),
-            (0x6fbf_c5db, 1, true)
-        );
-        let rlvm = mbr(&record("rlvm", "BOOTLOADER.MBR")).unwrap();
-        assert_eq!(
-            (rlvm.signature, rlvm.core_sector, rlvm.grub),
-            (0, 2048, true)
-        );
-        let empty = mbr(&[0; 446]).unwrap();
-        assert_eq!((empty.signature, empty.grub), (0, false));
-        for n in [0, 0x5c, 443] {
-            assert!(mbr(&vec![0; n]).is_err(), "{n}");
+            assert_eq!(df(text.as_bytes()).unwrap().len() == 1, good, "{row}");
         }
     }
 
     /// A percentage that is off by one is a damaged digit, but for what a `df` does.
     #[test]
     fn the_percentage_is_rounded_as_df_rounds_it() {
+        // autorewritten
         // 10.4 % of it.
         let boot = |percent| [999_320, 93_608, 804_940, percent];
         let half = |percent| [1000, 500, 500, percent];
@@ -954,8 +1229,136 @@ mod tests {
             (half(49), Some(1), true),
             (half(51), Some(1), true),
             (half(52), Some(1), false),
+            (half(48), Some(1), false),
+            // An empty one.
+            ([0, 0, 0, 0], None, true),
+            ([0, 0, 0, 1], None, true),
+            ([0, 0, 0, 2], None, false),
+            // The most it can be off.
+            ([1004, 500, 500, 50], Some(4), true),
+            ([996, 500, 500, 50], Some(4), true),
+            ([1005, 500, 500, 50], Some(4), false),
+            ([999, 500, 500, 50], None, false),
+            ([1, 1, 0, 100], None, true),
+            // Damaged numbers can be any; what is too much for an u64 is its highest.
+            ([u64::MAX, u64::MAX, u64::MAX, 1], None, true),
+            ([1 << 60, 1 << 60, 0, 16], None, true),
         ] {
             assert_eq!(adds_up(row, exact), want, "{row:?} {exact:?}");
+        }
+    }
+
+    #[test]
+    fn partitions_of_the_kernel() {
+        // autorewritten
+        let log = fixture::load("rlvm").log;
+        let all = partitions(section(&log.partitions)).unwrap();
+        for (name, kib) in [
+            ("vda3", 15_725_568),
+            ("dm-0", 14_045_184),
+            ("dm-1", 1_679_360),
+        ] {
+            assert!(all.contains(&(name.into(), kib)));
+        }
+        let head = "major minor  #blocks  name";
+        assert_eq!(
+            partitions(format!("\n{head}\n\n 8 0 5 a\\040\n \t\n").as_bytes()).unwrap(),
+            [("a\\040".into(), 5)]
+        );
+        assert_eq!(partitions(b" \n\n").unwrap(), []);
+        for bad in [
+            " 8 0 5 sda x",
+            " 8 0 5",
+            " x 0 5 sda",
+            " 8 -1 5 sda",
+            " 4294967296 0 5 sda",
+            " 8 0 18446744073709551616 sda",
+            // Once is enough.
+            head,
+        ] {
+            let error = partitions(format!("{head}\n\n{bad}\nx").as_bytes()).unwrap_err();
+            assert_eq!(error, fault("the log's partitions section", 3, bad));
+        }
+        for bad in [
+            " 8 0 5 sda",
+            "major minor #blocks",
+            "major minor #blocks name x",
+        ] {
+            let error = partitions(format!("\n{bad}\n{head}").as_bytes()).unwrap_err();
+            assert_eq!(error, fault("the log's partitions section", 2, bad));
+        }
+    }
+
+    #[test]
+    fn swaps_of_the_kernel() {
+        // autorewritten
+        let swap = |path: &str, kind: &str, kib| Swap {
+            path: path.into(),
+            kind: kind.into(),
+            kib,
+        };
+        let log = fixture::load("rlvm").log;
+        assert_eq!(
+            swaps(section(&log.swaps)).unwrap(),
+            [swap("/dev/dm-1", "partition", 1_679_356)]
+        );
+        let below =
+            |rows: &str| swaps(format!("Filename Type Size Used Priority\n{rows}").as_bytes());
+        // Each once, in the order of the first ones.
+        let rows = "/my\\040swap file 8 0 -2\n/a file 8 0 -3\n\n/my\\040swap\tfile 8 zz zz\n\
+                    /a partition 8 0 -2\n/a file 9 0 -2\n/a file 8 0 -2\n";
+        assert_eq!(
+            below(rows).unwrap(),
+            [
+                swap("/my swap", "file", 8),
+                swap("/a", "file", 8),
+                swap("/a", "partition", 8),
+                swap("/a", "file", 9),
+            ]
+        );
+        for bad in [
+            "/x file 8 0",
+            "/x disk 8 0 -2",
+            "/x file -8 0 -2",
+            "/x\\040(deleted) file 8 0 -2 3",
+            " /x\\012 file 8 0 -2",
+        ] {
+            let error = below(bad).unwrap_err();
+            assert_eq!(error, fault("the log's swaps section", 2, bad));
+        }
+        assert!(swaps(b"/x file 8 0 -2").is_err());
+    }
+
+    #[test]
+    fn the_boot_sector() {
+        // autorewritten
+        for (name, signature, core_sector) in [("deb", 0x6fbf_c5db, 1), ("rlvm", 0, 2048)] {
+            let want = Mbr {
+                signature,
+                core_sector,
+                grub: true,
+            };
+            assert_eq!(mbr(&record(name, "BOOTLOADER.MBR")).unwrap(), want);
+        }
+        // Each byte in its place, without GRUB too.
+        let bytes: Vec<u8> = (0..=250).cycle().take(444).collect();
+        let mut want = Mbr {
+            signature: 0xc0bf_bebd,
+            core_sector: 0x6362_6160_5f5e_5d5c,
+            grub: false,
+        };
+        assert_eq!(mbr(&bytes).unwrap(), want);
+        want.grub = true;
+        assert_eq!(
+            mbr(&[&bytes[..], &[0; 100], b"GRUB"].concat()).unwrap(),
+            want
+        );
+        for n in [0, 0x5c, 443] {
+            let text = format!("it has {n} bytes");
+            assert_eq!(
+                mbr(&vec![0; n]).unwrap_err(),
+                fault("BOOTLOADER.MBR", 0, &text)
+            );
         }
     }
 }

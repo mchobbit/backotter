@@ -543,7 +543,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
             .collect(),
         _ => sys
             .ask("mount", &["-p"])
-            .map(|t| mounts::parse_fstab(&t))
+            .map(|t| mounts::parse_mount_p(&t))
             .unwrap_or_default(),
     };
     // Something is always mounted at / (Haiku lists its /boot).

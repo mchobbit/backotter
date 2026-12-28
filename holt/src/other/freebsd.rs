@@ -520,7 +520,7 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
             out.push((d, why));
         }
     };
-    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_fstab(&t)) else {
+    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_mount_p(&t)) else {
         return any("`mount -p` doesn't say what is mounted on it");
     };
     let mut pools: Option<Vec<(String, Vec<String>)>> = None;
@@ -794,7 +794,7 @@ pub fn report_only(
         tables.push(table);
         seen.push((d, found, labels));
     }
-    let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
+    let mount_list = mounts::parse_mount_p(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     // The partition a mount, an fstab line or a swap is on.
     let device = |spec: &str| resolve(&real_spec(sys, spec), &seen);
     // What --only-disk leaves out: the devices (disks and partitions) of

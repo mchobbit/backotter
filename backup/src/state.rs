@@ -674,7 +674,8 @@ fn drop_file(p: &Path, secret: bool) -> std::io::Result<()> {
 /// those before it (the earlier files back).  The held copies go last,
 /// zeroed first when NAME is in SECRETS (an earlier password's blocks
 /// aren't left as they were).  Put the file that makes the others count
-/// (config.json) last.
+/// (config.json), one that is written, last: while its new file is still
+/// staged, the next call takes the changes for unfinished.
 ///
 /// # Errors
 ///
@@ -702,17 +703,20 @@ fn replace_all_by(
             .is_ok_and(|a| live.is_none_or(|b| a.ino() != b.ino() || a.dev() != b.dev()))
     };
     // Leftovers of a setup that was killed between its renames, or that
-    // couldn't put a file back.  The held copies are the earlier files that
-    // count, and go back, unless the last change was made too: its own held
-    // copy, removed last, then still tells.  One that is still the file
-    // itself (killed before its rename) is only unlinked, never zeroed.
-    let made = changes.last().is_some_and(|(name, _)| differs(name));
+    // couldn't put a file back.  While the last change's new file is still
+    // staged, that change wasn't made: the held copies are the earlier files
+    // that count, and go back.  Else all was made, and they only go.  One
+    // that is still the file itself (killed before its rename) is only
+    // unlinked, never zeroed.
+    let unfinished = changes
+        .last()
+        .is_some_and(|(name, _)| staged(dir, name).0.symlink_metadata().is_ok());
     for (name, _) in changes {
         let (st, old) = staged(dir, name);
         let _ = drop_file(&st, true);
         if !differs(name) {
             let _ = drop_file(&old, false);
-        } else if made {
+        } else if !unfinished {
             let _ = drop_file(&old, true);
         } else {
             let p = dir.join(name);
@@ -762,7 +766,10 @@ fn replace_all_by(
         }
     }
     let sync = || std::fs::File::open(dir).and_then(|d| d.sync_all());
-    sync().map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Err(e) = sync() {
+        clean(changes.len());
+        return Err(format!("{}: {e}", dir.display()));
+    }
     for (i, (name, c)) in changes.iter().enumerate() {
         let (st, _) = staged(dir, name);
         let p = dir.join(name);
@@ -795,7 +802,9 @@ fn replace_all_by(
                     ));
                 }
             }
-            clean(changes.len());
+            // The last change's new file stays when a file couldn't be put
+            // back: it tells the next call to do that.
+            clean(changes.len() - usize::from(!not_back.is_empty()));
             if let Err(e) = sync() {
                 not_back.push(format!("{} couldn't be synced ({e})", dir.display()));
             }
@@ -814,13 +823,9 @@ fn replace_all_by(
         }
     }
     sync().map_err(|e| format!("{}: {e}", dir.display()))?;
-    // The last change's held copy stays when another does: it tells the
-    // next call that those left aren't to go back.
-    let mut left = false;
-    for (i, (name, _)) in changes.iter().enumerate() {
-        if !left || i + 1 < changes.len() {
-            left |= drop_file(&staged(dir, name).1, secret(name)).is_err();
-        }
+    // One that can't be removed now goes at the next call.
+    for (name, _) in changes {
+        let _ = drop_file(&staged(dir, name).1, secret(name));
     }
     sync().map_err(|e| format!("{}: {e}", dir.display()))
 }
@@ -1018,7 +1023,7 @@ mod tests {
         );
         assert!(e.contains(&rest), "{e}");
         assert_eq!(read("password.old"), "old horse");
-        assert!(!d.join("config.json.old").exists());
+        assert!(d.join("config.json.staged").exists());
         std::fs::remove_dir(d.join(REST_URL)).unwrap();
         // Setup again: still not to be put back, so nothing is changed.
         let e = replace_all_by(&d, &new("third horse"), &secrets, &broken).unwrap_err();
@@ -1034,6 +1039,7 @@ mod tests {
         .unwrap_err();
         assert!(e.ends_with("the earlier files are back"), "{e}");
         assert_eq!(read(PASSWORD), "old horse");
+        assert!(!d.join("config.json.staged").exists());
         // One killed once all was in place: the held copies only go.
         std::fs::write(d.join("password.old"), b"older").unwrap();
         std::fs::write(d.join("config.json.old"), b"older").unwrap();
@@ -1046,6 +1052,45 @@ mod tests {
             ("third horse".into(), "{}".into())
         );
         assert!(!d.join("password.old").exists());
+    }
+
+    /// With no config.json before: a change that was complete isn't undone
+    /// by the next setup, one that wasn't is.
+    #[test]
+    fn a_first_config_tells_too() {
+        let t = bko_holt::testutil::TempDir::new("bkob-state-first");
+        let d = set_up(&t);
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        let new = |pw: &str| {
+            [
+                (PASSWORD, Change::Write(pw.as_bytes().to_vec())),
+                (CONFIG, Change::Write(b"{}".to_vec())),
+            ]
+        };
+        let fails = |pw: &str| {
+            replace_all_by(&d, &new(pw), &[PASSWORD], &|from, to| {
+                if to.ends_with(CONFIG) {
+                    return Err(std::io::Error::other("a bad disk"));
+                }
+                std::fs::rename(from, to)
+            })
+            .unwrap_err()
+        };
+        // Killed once all was in place, the earlier password still held
+        // (or zeroed already).
+        std::fs::remove_file(d.join(CONFIG)).unwrap();
+        replace_all(&d, &new("new horse"), &[PASSWORD]).unwrap();
+        std::fs::write(d.join("password.old"), b"\0\0\0").unwrap();
+        let e = fails("third horse");
+        assert!(e.ends_with("the earlier files are back"), "{e}");
+        assert_eq!(read(PASSWORD), "new horse");
+        // Killed before config.json was in place: the earlier one is back.
+        std::fs::remove_file(d.join(CONFIG)).unwrap();
+        std::fs::write(d.join("password.old"), b"old horse").unwrap();
+        std::fs::write(d.join("config.json.staged"), b"{}").unwrap();
+        fails("third horse");
+        assert_eq!(read(PASSWORD), "old horse");
+        assert!(!d.join(CONFIG).exists() && !d.join("config.json.staged").exists());
     }
 
     #[test]

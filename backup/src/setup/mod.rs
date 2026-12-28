@@ -1605,29 +1605,12 @@ fn steps(
     // REST URL zeroed once replaced.
     stopped(stop).map_err(|e| with_made(e, made_ref))?;
     let sdir = &paths.state;
-    let mut changes: Vec<(&str, state::Change)> = Vec::new();
-    if prev.id.as_ref() != Some(&install_id) {
-        changes.push((
-            state::INSTALL_ID,
-            state::Change::Write(format!("{install_id}\n").into_bytes()),
-        ));
-    }
-    changes.push((
-        state::PASSWORD,
-        state::Change::Write(pw.as_str().as_bytes().to_vec()),
-    ));
-    changes.push((
-        state::REST_URL,
-        rest_url.as_ref().map_or(state::Change::Remove, |u| {
-            state::Change::Write(u.as_slice().to_vec())
-        }),
-    ));
-    // Setup again is the word that a thin pool a run stopped at has room.
-    changes.push((state::LVM_LIVE, state::Change::Remove));
-    changes.push((
-        state::CONFIG,
-        state::Change::Write(cfg.to_json().pretty().into_bytes()),
-    ));
+    let mut changes = state_changes(
+        &install_id,
+        pw.as_str().as_bytes(),
+        rest_url.as_ref().map(|u| u.as_slice()),
+        &cfg.to_json().pretty(),
+    );
     let written = state::replace_all(sdir, &changes, &[state::PASSWORD, state::REST_URL]);
     for (_, c) in &mut changes {
         if let state::Change::Write(b) = c {
@@ -1674,6 +1657,29 @@ fn steps(
         repository_id: cfg_id,
         first_run,
     })
+}
+
+/// What setup writes in the state, for `state::replace_all`.  Every name is
+/// in it at each setup, an install ID that stays too: only a name that is in
+/// it has a copy that an earlier setup left put back or removed.
+fn state_changes(
+    id: &InstallId,
+    pw: &[u8],
+    rest_url: Option<&[u8]>,
+    config: &str,
+) -> [(&'static str, state::Change); 5] {
+    use state::Change::{Remove, Write};
+    [
+        (state::INSTALL_ID, Write(format!("{id}\n").into_bytes())),
+        (state::PASSWORD, Write(pw.to_vec())),
+        (
+            state::REST_URL,
+            rest_url.map_or(Remove, |u| Write(u.to_vec())),
+        ),
+        // Setup again is the word that a thin pool a run stopped at has room.
+        (state::LVM_LIVE, Remove),
+        (state::CONFIG, Write(config.as_bytes().to_vec())),
+    ]
 }
 
 /// A hint as setup keeps it: one line, at most `config::HINT_MAX`
@@ -1818,6 +1824,49 @@ mod tests {
             ),
         );
         l
+    }
+
+    /// An earlier install ID that a stopped setup left as `install-id.old`
+    /// goes at the next setup, though that one keeps the ID: a later setup
+    /// that fails doesn't put it over the newer one.
+    #[test]
+    fn a_left_install_id_goes_at_the_next_setup() {
+        let t = bko_holt::testutil::TempDir::new("bkob-setup-left-id");
+        let d = t.path().join("backotter");
+        let id =
+            |n: u8| InstallId::parse(&format!("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f{n}")).unwrap();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        let secrets = [state::PASSWORD, state::REST_URL];
+        // A setup with a new ID, killed before its password was in place.
+        state::write_install_id(&d, &id(2)).unwrap();
+        for (n, b) in [
+            ("install-id.old", format!("{}\n", id(1))),
+            (state::PASSWORD, "old horse".into()),
+            (state::CONFIG, "{}".into()),
+            ("config.json.staged", "{}".into()),
+        ] {
+            state::write_file(&d, n, b.as_bytes()).unwrap();
+        }
+        // The next reads that ID as the earlier one, and keeps it.
+        state::replace_all(
+            &d,
+            &state_changes(&id(2), b"new horse", None, "{}"),
+            &secrets,
+        )
+        .unwrap();
+        assert!(!d.join("install-id.old").exists());
+        // A later one with another ID fails: config.json's place is a folder.
+        std::fs::remove_file(d.join(state::CONFIG)).unwrap();
+        std::fs::create_dir(d.join(state::CONFIG)).unwrap();
+        let e = state::replace_all(
+            &d,
+            &state_changes(&id(3), b"third horse", None, "{}"),
+            &secrets,
+        )
+        .unwrap_err();
+        assert!(e.contains(state::CONFIG), "{e}");
+        assert_eq!(read(state::INSTALL_ID), format!("{}\n", id(2)));
+        assert_eq!(read(state::PASSWORD), "new horse");
     }
 
     fn partuuid(n: u32) -> String {

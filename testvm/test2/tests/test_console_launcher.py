@@ -129,8 +129,10 @@ class LoopCases:
             return
         for screen in ("result_screen 0",) + (("restore_result_screen 0 any",) if self.SCRIPT == LINUX else ()):
             lib = self.lib()
+            # Linux: no program is run, as after a restore the stick's may be unreadable.
+            bare = "PATH=/nonexistent; " if self.SCRIPT == LINUX else ""
             stubs = "".join(f'{c}() {{ echo "END {c}"; }}\n' for c in ("shutdown", "systemctl", "hard_reboot", "hard_poweroff"))
-            body = f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n{stubs}echo WORKING; sleep 1; {screen}; echo BACK'
+            body = f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n{stubs}echo WORKING; sleep 1; {bare}{screen}; echo BACK'
             ours, theirs = os.openpty()
             p = subprocess.Popen([self.SHELL, "-c", body], stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True)
             os.close(theirs)
@@ -158,6 +160,7 @@ class LoopCases:
                 p.wait()
                 os.close(ours)
             self.assertIn(b"BACK", got, screen)
+            self.assertNotIn(b"not found", got, screen)
             self.assertNotIn(b"END", got, screen)
 
     def test_a_slow_failure_counts_and_an_end_with_0_resets_the_count(self):

@@ -247,8 +247,9 @@ as Linux": Linux ends PASS there.
 
 **BROKEN on both sticks: W6 and N11.**  Known fault, not being fixed for now
 (user, 2026-12-27).  Until it is: if the stick says that partition 4 holds
-nothing, or that a stopped run left it unfinished, and it should hold backups,
-don't type `YES`.
+nothing, that a stopped run left it unfinished, or (FreeBSD, after a new
+image) "Partition 4 will be added", and it should hold backups, don't type
+`YES`.
 
 On Linux:
 

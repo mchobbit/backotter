@@ -154,7 +154,8 @@ it for empty or unfinished.  If the screen says that, and you know that there
 are backups on the stick, DON'T type YES: that would erase them.  On the
 FreeBSD stick, after you wrote a newer image to it, the words can also be
 "Partition 4 will be added": for a stick with backups they should be "This
-stick has older backups".
+stick has older backups".  The rescue program then lists none of them, and
+can say "none has been backed up to it".
 
 How to restore
 

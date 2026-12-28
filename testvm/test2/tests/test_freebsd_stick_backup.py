@@ -43,7 +43,9 @@ class Readme(unittest.TestCase):
     def test_w6_n11_the_known_fault_is_said(self):
         self.says("A known fault: if the beginning of partition 4 is damaged, the stick can take it for empty",
                   "DON'T type YES: that would erase them",
-                  'the words can also be "Partition 4 will be added"', 'they should be "This stick has older backups"')
+                  'the words can also be "Partition 4 will be added"', 'they should be "This stick has older backups"',
+                  'lists none of them, and can say "none has been backed up to it"')
+        self.assertIn("none has been backed up to it", rd("rescue", "src", "app", "strings.rs"))
         slice4 = rd("holt", "src", "stick", "slice4.rs")
         self.assertIn("This stick has older backups", slice4)
         self.assertRegex(slice4, r"Partition 4 [^\n]*will be added")

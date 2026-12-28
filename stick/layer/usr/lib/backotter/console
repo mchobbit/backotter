@@ -182,12 +182,13 @@ run_backup() {
 # drop_typed: forget what was typed while a command ran, whole lines and
 # half ones, so that an Enter pressed too early doesn't answer the next
 # question (after a PASS it powers the PC off, or starts the restored system).
+# By bash alone, as hard_reboot: after a restore nothing is read from the
+# stick, and bash itself puts the terminal back.  -N takes half lines too;
+# it ends after 0.2 s.
 drop_typed() {
-    local was
-    [[ -t 0 ]] && was=$(stty -g 2>/dev/null) || return 0
-    stty -icanon min 0 time 1 2>/dev/null
-    dd bs=1024 count=64 of=/dev/null 2>/dev/null
-    stty "$was" 2>/dev/null
+    local typed
+    [[ ! -t 0 ]] || read -rs -t 0.2 -N 65536 typed 2>/dev/null
+    return 0
 }
 
 # result_screen STATUS: what next.  After a PASS Enter powers off; after

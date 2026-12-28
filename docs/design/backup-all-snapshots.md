@@ -518,6 +518,7 @@ first seen in.  `btrfs filesystem du` can't count in an order.
 | Field | In | Meaning |
 |---|---|---|
 | `full_bytes`, `full_disk_bytes` | each subvolume's `space` | its data as files hold it, each by itself, and as compressed on the source; no holes |
+| `has_files` | each subvolume's `space` | whether it holds anything but directories (small files and links have no data of their own in the figures above) |
 | `adds_bytes`, `adds_disk_bytes` | each not live | of each file the extents that neither the live system nor one before it has |
 | `adds_most_bytes`, `adds_most_disk_bytes` | each not live | the whole of every file that load writes: not one with the same inode and extents in the snapshot's base, nor one whose extents a file of its clone source has |
 | `only_most_bytes`, `only_most_disk_bytes` | each not live | of these, the files no later one has either |

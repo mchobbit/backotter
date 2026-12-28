@@ -452,6 +452,9 @@ pub struct Problem {
     /// `only_copy`'s, where it is of several LVs: each one's own, the first
     /// being the one that the other fields are of.
     pub lvs: Vec<Problem>,
+    /// `only_copy`'s of an md array: its partitions that nothing mounted, each
+    /// with its type, in words (`md0p2 (ext4)`).  The backup may have the others.
+    pub partitions: Vec<String>,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -506,6 +509,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
+        partitions: strs(p, "partitions"),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),

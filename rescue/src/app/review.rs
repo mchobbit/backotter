@@ -1036,6 +1036,8 @@ impl App {
                 s::LEFT_OUT_TODO.to_string()
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
+            } else if fs.is_some() && !x.partitions.is_empty() {
+                s::MD_PARTITIONS_TODO.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
@@ -1129,7 +1131,7 @@ impl App {
     fn only_copy_question(&mut self, ui: &mut dyn Ui, x: &plan::Problem, dev: &str) -> Go {
         let (title, text, yes) = self.accept_empty_words(x, dev);
         let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
-        if !plan::Lack::of(x).empties() && self.accept_empty.iter().any(|d| d == dev) {
+        if (!plan::Lack::of(x).empties() || !x.partitions.is_empty()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_part.push(dev.to_string());
         }
         g
@@ -1159,6 +1161,11 @@ impl App {
         if let Some(things) = x.left_out.as_deref().filter(|_| x.code == "only_copy") {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
+        } else if !x.partitions.is_empty() {
+            let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
+            let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref());
+            (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));

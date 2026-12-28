@@ -1614,6 +1614,24 @@ pub fn only_copy_undated(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<
          Erase {dev} and restore it {end}?"
     )
 }
+/// `only_copy` of an md array with partitions that nothing mounted (its
+/// `partitions`): which the restore makes without them.
+pub const MD_PARTITIONS_TODO: &str = "If you can do without what is on the partitions that the backup lacks, go on without them.  Else stop here: mount them and back up again, or copy off what they hold.";
+/// DEV: the array; PARTS: those partitions, MANY or one; DISK: the disk a member
+/// is on now; UNREAD: why that can't be read.
+pub fn md_partitions(dev: &str, parts: &str, many: bool, disk: Option<&str>, unread: Option<&str>) -> String {
+    let (its, was, them, their, hold) = if many { ("partitions", "were", "them", "their", "they hold") } else { ("partition", "was", "it", "its", "it holds") };
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether {dev} is still on {on}: {why}.  This may be {their} only copy."),
+        None => format!("{dev} is on {on} right now, and that is {their} only copy."),
+    };
+    format!(
+        "{dev} is an md (software RAID) array.  Its {its} {parts} {was} mounted nowhere when the backup was made, so the backup has none of the files on {them}.  {is}\n\n\
+         If you go on, the restore makes {dev} anew without partitions, and may erase what was on {them}.  Nothing can give those files back after that.  To keep them, say No, mount {them} and back up again, or copy off what {hold}.\n\n\
+         Restore {dev} without {them}?"
+    )
+}
 /// The same for DISK here, which isn't blank and may hold THINGS, what
 /// bko-backup left out: everything on it is erased, only on an explicit yes.
 pub const LEFT_OUT_TODO: &str = "If you can do without what is on that disk, let the restore erase it.  Else stop here, and copy off what it holds.";
@@ -2773,6 +2791,8 @@ mod tests {
             only_copy_seed_todo(false, true),
             seed_comes_back_empty("sdb2", false),
             seed_comes_back_empty("sdb2", true),
+            md_partitions("md0", "md0p2 (ext4)", false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
+            md_partitions("md0", "md0p2 (ext4), md0p3 (xfs)", true, None, Some("sdb1 can't be read")),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),

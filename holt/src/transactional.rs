@@ -203,14 +203,11 @@ fn last_value(state: &[(String, String)], key: &str) -> Option<String> {
 }
 
 /// BOOT (the dump's boot section) with boot.transactional in it.
-pub(crate) fn add_to_boot(boot: Value, t: Option<Value>) -> Value {
-    match (t, boot) {
-        (Some(t), Value::Obj(mut o)) => {
-            o.push(("transactional".into(), t));
-            Value::Obj(o)
-        }
-        (_, b) => b,
+pub(crate) fn add_to_boot(mut boot: Value, t: Option<Value>) -> Value {
+    if let (Value::Obj(keys), Some(t)) = (&mut boot, t) {
+        keys.push(("transactional".into(), t));
     }
+    boot
 }
 
 #[cfg(test)]

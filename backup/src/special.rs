@@ -51,6 +51,9 @@ pub fn refused(layout: &Value, live: &Live) -> Option<(&'static str, String, &'s
     if let Some(c) = &live.container {
         return Some(("container", format!("a container ({c})"), "not a machine"));
     }
+    // DECISION(unusual-systems-refused): containers, ostree, SteamOS, deepin's immutable system and
+    // the like are refused at setup. Alternative: back up their files, with a warning.
+    // User, 2026-12-14.
     let named: Option<(&'static str, &str, &'static str)> = if deepin {
         Some((
             "deepin",
@@ -132,9 +135,14 @@ pub fn refused(layout: &Value, live: &Live) -> Option<(&'static str, String, &'s
         .chain(devices_with(layout, "raw_partition"))
         .collect();
     if !raw.is_empty() {
+        let what = if id == "qubes" {
+            format!("Qubes OS ({} raw volumes, its qubes' disks)", raw.len())
+        } else {
+            format!("a system with raw volumes ({})", raw.join(", "))
+        };
         return Some((
             "raw_volume",
-            format!("a system with raw volumes ({})", raw.join(", ")),
+            what,
             "streaming and merging them isn't ported yet",
         ));
     }
@@ -212,6 +220,7 @@ mod tests {
             ("kinoite44", Some("ostree")),
             ("gnomeos51", Some("sysupdate")),
             ("proxmox9", Some("proxmox_boot")),
+            ("qubes43", Some("raw_volume")),
             ("debian13", None),
             ("void-zbm-enc", None),
             ("solus49", None),
@@ -268,6 +277,13 @@ mod tests {
         assert_eq!(
             (r.0, r.1.as_str()),
             ("raw_volume", "a system with raw volumes (dm-4)")
+        );
+        // Qubes OS by its name: its 23 dm-N say nothing to its user.
+        assert_eq!(
+            check(&corpus("qubes43"), &Live::default())
+                .unwrap_err()
+                .text,
+            "Qubes OS (23 raw volumes, its qubes' disks) isn't backed up by this bko-backup: streaming and merging them isn't ported yet"
         );
     }
 }

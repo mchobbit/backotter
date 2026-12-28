@@ -1278,7 +1278,10 @@ impl Builder<'_> {
             {
                 "an LVM physical volume of no volume group in the dump"
             }
-            "linux_raid_member" if !named("md_arrays", false) => {
+            // (Not a stale member of an array that the dump has.)
+            "linux_raid_member"
+                if !named("md_arrays", false) && !super::unbacked::array_runs(self.layout, src) =>
+            {
                 "a member of an md array that wasn't running when the dump was made"
             }
             _ => return,
@@ -1310,9 +1313,12 @@ impl Builder<'_> {
             return;
         }
         let note = format!(
-            "{vg}/{lv}: it holds {what}, so load makes nothing on it and its content doesn't come back: the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
+            "{vg}/{lv}: it holds {what}, so load makes nothing on it and nothing puts its content back (on the source's own disk some of it may be left, but don't count on that): the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
         );
         self.notes.push(note);
+        // (Refused where a target holds it.)
+        let lost = self.layout.content(src).and_then(|c| self.lost_lv(src, c));
+        self.unbacked.extend(lost);
     }
 
     /// `closed_lv_note`'s note for SRC, a partition, whole disk or md array

@@ -1,0 +1,34 @@
+#!/bin/bash
+# list-decisions [NAME]: print the design decisions marked in the source, one a
+# line: FILE:LINE, name, text.  With NAME, only those whose name contains it.
+# A marker is a comment (`//`, or `#` in shell and Python) above the line that
+# takes the decision, and ends with who decided:
+#   DECISION[name]: what is done. Alternative: the other way. User, 2026-12-25.
+# with round brackets, or with "Default, not asked." at its end.  Exits 1 when
+# two markers have one name and not the same text, or one has no such end.
+cd "$(dirname "$0")/.." || exit 2
+git grep -lzE 'DECISION\([a-z0-9-]+\): ' -- . ':!*.md' | xargs -0 awk -v want="${1-}" '
+function done_with(whole) {
+    if (name == "") return
+    if (!whole) { print at ": " name ": no \"User, DATE.\" or \"Default, not asked.\" at its end" > "/dev/stderr"; bad = 1 }
+    if ((name in seen) && seen[name] != text) { print at ": " name ": another text than at " first[name] > "/dev/stderr"; bad = 1 }
+    if (!(name in seen)) { seen[name] = text; first[name] = at }
+    if (index(name, want)) print at "  " name ": " text
+    name = ""
+}
+FNR == 1 { done_with(0) }
+{ line = $0 }
+match(line, /DECISION\([a-z0-9-]+\): /) {
+    done_with(0)
+    name = substr(line, RSTART + 9, RLENGTH - 12); at = FILENAME ":" FNR; text = ""
+    line = substr(line, RSTART + RLENGTH)
+}
+name != "" {
+    if (text != "" && !sub(/^[ \t]*(\/\/|#)[ \t]*/, "", line)) { done_with(0); next }
+    text = text (text == "" ? "" : " ") line
+    if (match(text, /(User, [0-9]+-[0-9]+-[0-9]+|Default, not asked)\./)) { text = substr(text, 1, RSTART + RLENGTH - 1); done_with(1) }
+}
+END { done_with(0); exit bad }'
+st=$?
+[ "$st" -ne 123 ] || st=1  # GNU xargs makes 123 of awk's 1; BSD's passes the 1 on
+exit "$st"

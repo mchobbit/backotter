@@ -1753,7 +1753,7 @@ impl App {
             Some(e @ (End::Done | End::Step { .. })) if self.other_open().is_some() => self.end_elsewhere(ui, &e),
             Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
             Some(End::Done) => self.done(ui),
-            Some(End::Failed { code, what, .. }) if code == "may_run" => self.may_be_running(ui, &what, false),
+            Some(End::Failed { code, what, .. }) if code == "may_run" => self.may_be_running(ui, s::MAY_RUN_TITLE, &what, false),
             Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
             Some(End::Step { known }) => self.step_done(ui, known),
             Some(e) => self.failure(ui, e),
@@ -2226,9 +2226,10 @@ impl App {
     /// `may_run`'s screen: only Shell and Leave, nothing that starts another
     /// restore or turns the computer off.  Shell has the focus, so that an
     /// Enter typed while systemd was asked doesn't leave.  At a start
-    /// (`earlier_run`) AGAIN: < Look again > first, which asks once more.
-    fn may_be_running(&mut self, ui: &mut dyn Ui, text: &str, again: bool) -> Go {
-        let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(s::MAY_RUN_TITLE), cap::LINE)), Clean::text(text, cap::PROBLEM));
+    /// (`earlier_run`) AGAIN: < Look again > first, which asks once more;
+    /// there it is also for one that can't be followed (TITLE).
+    fn may_be_running(&mut self, ui: &mut dyn Ui, title: &str, text: &str, again: bool) -> Go {
+        let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(title), cap::LINE)), Clean::text(text, cap::PROBLEM));
         m.buttons = vec![Button::shell(), Button::other(s::BTN_LEAVE, None, B_LEAVE)];
         if again {
             m.buttons.insert(0, Button::other(s::BTN_LOOK_AGAIN, None, B_LOOK));
@@ -2277,6 +2278,9 @@ impl App {
     /// never a run.  `--erase` only when that Review erased them (not Go
     /// on's).
     fn try_again(&mut self, ui: &mut dyn Ui) -> Go {
+        // DECISION(try-again-starts-again): until the confirmed erase has ended, Try again starts
+        // again from the erase, and asks for the disks anew if they changed. Alternative: go on
+        // with the restore that was there. Default, not asked.
         let redo = self.wipe != Wipe::Past;
         // Review's runs read the backup, with secrets that may be gone.
         if redo && self.secrets_wiped {
@@ -2756,7 +2760,7 @@ impl App {
             match self.unit_runs(ui, u) {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => unit = None,
-                Ok(None) => return Some(self.may_be_running(ui, &s::may_run_yet(&host, u), true)),
+                Ok(None) => return Some(self.may_be_running(ui, s::MAY_RUN_TITLE, &s::may_run_yet(&host, u), true)),
                 Err(g) => return Some(g),
             }
         } else if unsaid {
@@ -2786,7 +2790,16 @@ impl App {
         }
         self.restore = None;
         self.warned = Warned::default();
-        self.follow_run(&f, unit).ok()?;
+        if let Err(why) = self.follow_run(&f, unit) {
+            // It runs, or is open there, all the same: the first screens
+            // would lead to another.
+            let why = Clean::line(&why, cap::PROBLEM);
+            let text = match open.filter(|_| !runs) {
+                Some(p) => s::cant_follow_open(&host, p, why.as_str()),
+                None => s::cant_follow(&host, why.as_str()),
+            };
+            return Some(self.may_be_running(ui, s::CANT_FOLLOW_TITLE, &text, true));
+        }
         self.first = Step::Restore;
         Some(Go::Swap(Step::Restore))
     }

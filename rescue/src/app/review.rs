@@ -121,6 +121,9 @@ pub fn confirm_by(c: &plan::Disk) -> (String, bool) {
             let v: Vec<char> = x.chars().filter(|c| !c.is_whitespace()).collect();
             (v[v.len().saturating_sub(SERIAL_TAIL)..].iter().collect(), true)
         }
+        // DECISION(no-serial-confirmation): a disk without a serial of its own is confirmed by its
+        // size and kernel name. Alternative: size and model, as rescue-screens.md says, or a plain
+        // yes. Default, not asked.
         None => (format!("{} {}", gb(c.size_bytes), Clean::line(&c.node, NODE_MAX).as_str()), false),
     }
 }
@@ -187,16 +190,25 @@ pub fn review_row(word: &str, size: &str, name: &str, tail: &str, width: u16) ->
 
 /// The disks key K's containers are on, here: `the system disk
 /// (CT1000P3PSSD8)`, found by the mount points they held among each old
-/// disk's; empty when any can't be.
+/// disk's; empty when any can't be.  A disk is named once, by `/` if it had that,
+/// else by the first of them, and of a ZFS mirror each disk is.
 fn key_disks(p: &Plan, k: &Key) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    for h in k.holds.iter().take(6) {
-        let Some(pair) = p.disks.iter().find(|d| d.source.mounts.iter().any(|m| m == h)) else { return Vec::new() };
-        let Some(c) = pair.target.as_ref().and_then(|t| p.candidate(&t.node)) else { return Vec::new() };
-        let role = if h == "/" { s::ROLE_SYSTEM_SHORT.to_string() } else { Clean::line(h, 64).as_str().to_string() };
-        let d = s::role_disk(&role, &disk_name(c.model.as_deref(), &c.node));
-        if !v.contains(&d) {
-            v.push(d);
+    let (mut v, mut named) = (Vec::new(), Vec::new());
+    let most = if k.kind == "zfs" { p.disks.len() } else { 1 };
+    let (root, rest): (Vec<_>, Vec<_>) = k.holds.iter().partition(|h| *h == "/");
+    for h in root.into_iter().chain(rest).take(6) {
+        let on: Vec<_> = p.disks.iter().filter(|d| d.source.mounts.iter().any(|m| m == h)).take(most).collect();
+        if on.is_empty() {
+            return Vec::new();
+        }
+        for pair in on {
+            let Some(c) = pair.target.as_ref().and_then(|t| p.candidate(&t.node)) else { return Vec::new() };
+            if named.contains(&&c.node) {
+                continue;
+            }
+            named.push(&c.node);
+            let role = if h == "/" { s::ROLE_SYSTEM_SHORT.to_string() } else { Clean::line(h, 64).as_str().to_string() };
+            v.push(s::role_disk(&role, &disk_name(c.model.as_deref(), &c.node)));
         }
     }
     v
@@ -988,6 +1000,8 @@ impl App {
         // A LUKS2 volume whose metadata the backup couldn't read: made with
         // cryptsetup's defaults on a yes, and not asked again.
         let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
+        // DECISION(only-confirmed-disks): a plan that would touch a disk that wasn't chosen stops
+        // until that disk is unplugged. Alternative: offer to go on. User, 2026-12-09.
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             // Its way on is a disk unplugged (or one pulled by mistake):
             // whatever its answer, every confirmation is typed again.
@@ -1031,6 +1045,8 @@ impl App {
                 s::LEFT_OUT_TODO.to_string()
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
+            } else if fs.is_some() && !x.partitions.is_empty() {
+                s::MD_PARTITIONS_TODO.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
@@ -1124,7 +1140,7 @@ impl App {
     fn only_copy_question(&mut self, ui: &mut dyn Ui, x: &plan::Problem, dev: &str) -> Go {
         let (title, text, yes) = self.accept_empty_words(x, dev);
         let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
-        if !plan::Lack::of(x).empties() && self.accept_empty.iter().any(|d| d == dev) {
+        if (!plan::Lack::of(x).empties() || !x.partitions.is_empty()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_part.push(dev.to_string());
         }
         g
@@ -1154,6 +1170,11 @@ impl App {
         if let Some(things) = x.left_out.as_deref().filter(|_| x.code == "only_copy") {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
+        } else if !x.partitions.is_empty() {
+            let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
+            let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref());
+            (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
@@ -1465,6 +1486,23 @@ pub fn commands_text(p: &Plan, opens: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key names each disk it opens once, whatever was mounted from it, and both
+    /// disks of a ZFS mirror.  The disk with `/` is the system's, wherever `/` comes.
+    #[test]
+    fn a_key_names_each_disk_once() {
+        let pair = |src: &str, node: &str| plan::Pair {
+            source: plan::Source { name: src.into(), mounts: vec!["/".into(), "/home".into()], ..Default::default() },
+            target: Some(plan::Target { node: node.into(), ..Default::default() }),
+        };
+        let disk = |node: &str, model: &str| plan::Disk { node: node.into(), model: Some(model.into()), ..Default::default() };
+        let p = Plan { disks: vec![pair("vda", "sda"), pair("vdb", "sdb")], candidates: vec![disk("sda", "One"), disk("sdb", "Two")], ..Default::default() };
+        for holds in [["/", "/home"], ["/home", "/"]] {
+            let key = |kind: &str| Key { kind: kind.into(), holds: holds.map(String::from).into(), ..Default::default() };
+            assert_eq!(key_disks(&p, &key("zfs")), ["the system disk (One)", "the system disk (Two)"]);
+            assert_eq!(key_disks(&p, &key("luks")), ["the system disk (One)"]);
+        }
+    }
 
     /// Commands (holt-json.md's open question 38): open's commands first
     /// on a Go on that opens, under their own heading; one line where the

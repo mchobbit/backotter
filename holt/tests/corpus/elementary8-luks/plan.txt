@@ -117,7 +117,7 @@ mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_
 tune2fs -r 13107 /dev/sdq2
 # check: /dev/sdq2 is ext4 with the source's features (read back by bko-holt's own probe)
 # dm-1: ext4
-mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000008 -b 4096 -I 256 -N 964768 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000009,desc_size=64,resize=2151677952 /dev/mapper/data-root 15421440k
+mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000008 -b 4096 -I 256 -N 964768 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000009,desc_size=64,resize=2151677952,orphan_file_size=512 /dev/mapper/data-root 15421440k
 tune2fs -r 192768 /dev/mapper/data-root
 # check: /dev/mapper/data-root is ext4 with the source's features (read back by bko-holt's own probe)
 # dm-2: swap

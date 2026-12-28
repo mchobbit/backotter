@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": ["/boot/efi"],
+        "mounts": ["/boot/efi", "/", "/home"],
+        "system": true,
         "largest": {
           "partition": "vda2",
           "size_bytes": 16631447040,

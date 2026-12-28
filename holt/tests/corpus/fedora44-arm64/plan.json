@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/boot", "/boot/efi"],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 14401142784,

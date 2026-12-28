@@ -472,13 +472,20 @@ root).*  Where this section left it open:
   repository is judged and made (a setup that stops before removes it,
   the earlier bundle untouched), and the state
   written last, as one change (every file staged, then renamed in turn,
-  config.json last; one that fails puts the earlier files back; an
+  config.json last; one that fails puts the earlier files back, and says
+  so; one that can't be put back stays as `NAME.old`, is named with what to
+  do, and the next setup puts it back before it changes anything; an
   earlier password or REST URL zeroed once replaced).  A setup that stops
   before a new repository is made leaves none, nor a words file (one it
   wrote is zeroed and removed); one that stops after says so and leaves
-  `setup-made` (`{"install_id", "repository_id", "recovery_key"}`) in
-  `/var/lib/backotter`, so setup again takes that repository, empty, as
-  this machine's without asking, under its install ID.
+  `setup-made` (`{"install_id", "repository_id", "recovery_key",
+  "made"}`) in `/var/lib/backotter`, so setup again takes that repository,
+  empty, as this machine's without asking, under its install ID.  A setup
+  that added a recovery key to a repository that was there already leaves it
+  too, with `made` false: setup again then knows of the key, and nothing
+  more.  A write of it that fails after the key was added is said.  Setup
+  says that only the password opens a repository only of one it just made:
+  of another, an earlier setup may have added a key that it doesn't know of.
 - Signals: SIGINT, SIGTERM or SIGHUP at a prompt ends setup at once
   (the terminal's echo put back; nothing is written while a prompt
   waits).  Between prompts it stops setup before the next step that
@@ -660,7 +667,10 @@ root).*  Where this section left it open:
   The lock's holder is read from `/proc/locks`; the lock is never tried,
   so a run that starts just then doesn't find it taken.  The run whose
   `run.log` the holder has open is "running now" (code `running`); any
-  other without a result.json was stopped before its end.  A `check`,
+  other without a result.json was stopped before its end or couldn't write
+  its result (`no_result`).  A result.json that is there and can't be read
+  is `result_unread`; where the runs' folders can't be, `runs` is empty and
+  `runs_error` says why (else null).  A `check`,
   `prune`, `setup`, `stick` or dry run that holds it is named (`running`
   in the JSON: its `command`, and its `run`, null when it makes none).
   A local target's repository is shown as `backotter/machines/ID/repo
@@ -873,7 +883,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     bko-unchecked` (each tag change gives a new ID; the tool finds it again,
     the snapshot that wasn't there before with the same first ID, and
     logs both IDs); `layouts-since` set
-    if it had none.  A local drive is synced (`syncfs`) before the tags
+    if it had none (and none that an earlier backup may say was left
+    unread: "system.json").  A local drive is synced (`syncfs`) before the tags
     and after them, after step 14, and before the result is written: one
     that can't be has dropped out, and the run fails (exit 1), its result
     `checked: true` only when the sync after the tags had passed.
@@ -2154,7 +2165,15 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
 - `layouts_since`: the earliest of the state file's (for this
   `repository_id`), the stick's copy's, and the newest own system.json
   among the snapshots; absent until the first read-back passes
-  (stick-config.md, "A snapshot whose read-back failed", step 4).
+  (stick-config.md, "A snapshot whose read-back failed", step 4).  A
+  checked snapshot whose system.json can't be read is noted in the run's
+  result.  When the state has none, the checked ones before the newest are
+  then read too, however many, until one says it (`decide::carried`).
+  With none that does, and one unread, this backup says none and the state
+  is left without one, so that a later run looks again: never the run's own
+  time.  This backup then has `layouts_since_unread: true`, so that bko-stick-backup,
+  which reads only the newest checked one, doesn't take it for the first
+  (stick-config.md, step 4).
 - `password_hint` when set.
 
 The snapshot's copy always has `layout`; only the stick's may have
@@ -2404,6 +2423,9 @@ Where this spec left it open:
   mark are never pruned: a machine folder bko-stick-backup also writes
   keeps its runs, whose `layout.json` and `RESULT` are how
   bko-stick-restore finds the machine's disks.
+  result.json is written to a new file, then renamed: whole, or not
+  there.  One that can't be written, and old logs that can't be deleted,
+  are noted with the reason; how the run ended doesn't change.
 - The machine's README.txt carries bko-stick-backup's `Last backup:
   YYYYMMDD-HHMMSS (UTC)` line (the checked snapshot's time, and its
   backups.txt name), which bko-stick-restore shows as the newest backup.
@@ -3511,7 +3533,8 @@ the same sets go out with that round's images.
     run continues; hardware that alternates (the newest snapshot's DMI
     UUID differs from this machine's while an earlier snapshot of the
     last 30 days has this machine's) is refused, exit 3, "two machines
-    share this repository: `setup --new-id` on one".
+    share this repository: `setup --new-id` on one".  A snapshot whose
+    system.json can't be read is skipped, and that is noted.
 12. **bcachefs snapshots.**  *Recommendation:* live in v1; its snapshot
     support joins BB8's kinds once a fidelity proof passes.
 13. **sftp targets.**  *Recommendation:* after v1; bko-holt and bko-rescue

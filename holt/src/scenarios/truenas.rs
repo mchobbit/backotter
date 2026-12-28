@@ -4,7 +4,7 @@ use crate::load::RUN_DIR;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::parttable::{BIOS_BOOT, ESP};
 use crate::probe::{fat, zfs};
-use crate::sys::FakeRunner;
+use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
 // ---- TrueNAS Community Edition 25.10 --------------------------------------
@@ -1196,4 +1196,49 @@ fn truenas_bootfs_and_targets() {
         },
     );
     assert!(b.problems.iter().any(|p| p == "TrueNAS: vdb holds a boot-pool vdev but has no target, so GRUB can't be installed on it"), "{:?}", b.problems);
+}
+
+/// A disk that --pools leaves untouched, with a LUKS partition beside its
+/// pool: the plan's `tokens` don't have the enrolment on it, which stays, and
+/// report-bug's pairs don't have the disk, though it is recognised here.
+#[test]
+fn a_pools_disk_left_out_has_no_enrolment_and_no_pair() {
+    let (t, runner) = truenas(true);
+    let mut v = run(&t, true, runner);
+    let Some(Value::Arr(disks)) = v.at_mut(&["storage", "disks"]) else {
+        panic!("disks")
+    };
+    let vdc = disks.iter_mut().find(|d| s(d, &["name"]) == "vdc").unwrap();
+    vdc.put("model", "NAS DISK");
+    vdc.put("serial", "NAS-77");
+    let Some(Value::Arr(parts)) = vdc.at_mut(&["partitions"]) else {
+        panic!("partitions")
+    };
+    let mut luks = parts[0].clone();
+    luks.put("name", "vdc9");
+    luks.put("number", 9u64);
+    let content = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "a1a1a1a1-0000-4000-8000-000000000002", "label": null, "version": "2", "tokens": [{"type": "systemd-tpm2"}]}"#;
+    luks.put("content", crate::json::parse(content).unwrap());
+    parts.push(luks);
+    let text = v.pretty();
+    let here = Tree::new("scn-truenas-pools-luks");
+    here.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    here.disk("sdd", "8:48", &[0; 4096], 512)
+        .file("/sys/block/sdd/device/model", "NAS DISK\n")
+        .file("/sys/block/sdd/device/serial", "NAS-77\n");
+    let sys = Sys::new(here.root(), Box::new(FakeRunner::default()), true);
+    for (extra, tokens, pairs) in [
+        (&[][..], 1, vec![("vdc".to_string(), "sdd".to_string())]),
+        (&["--pools", "boot-pool"][..], 0, vec![]),
+    ] {
+        let a: Vec<String> = ["l.json", "--json"].iter().chain(extra).map(ToString::to_string).collect();
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&a) else {
+            unreachable!()
+        };
+        let (_, out, _) = crate::load::run(&o, &text, &sys);
+        let plan = crate::json::parse(&out).unwrap();
+        assert_eq!(plan.arr_at(&["tokens"]).len(), tokens, "{extra:?}");
+        assert_eq!(crate::load::disk_pairs(&o, &text, &sys).0, pairs, "{extra:?}");
+    }
 }

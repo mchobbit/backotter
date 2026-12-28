@@ -1971,6 +1971,8 @@ impl App {
             self.host_checked.push(hp);
             return None;
         };
+        // DECISION(sftp-host-key): an unknown sftp server's key is shown, and must be accepted.
+        // Alternative: trust it on first use. User, 2026-12-09.
         let mut q = Question::new(Chrome::ours(s::SCR_REPOSITORY, &s::hostkey_title(host.as_str())), Clean::text(&s::hostkey_text(host.as_str(), &fp, best.server_file()), cap::PROBLEM));
         q.yes = o(s::BTN_THEY_MATCH);
         q.no = o(s::BTN_DONT);

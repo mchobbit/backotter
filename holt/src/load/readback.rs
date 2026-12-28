@@ -367,8 +367,9 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
             }
         }
     }
-    // The orphan file's size, where mke2fs was given one: a bigger one the
-    // kernel may refuse to mount.  The probe reads it only where it matters.
+    // The orphan file's size, where mke2fs was given one: the source's, and
+    // not one that the kernel may refuse to mount.  What the probe can't read
+    // is left to the mount.
     if ext {
         let made = got.get("orphan_file_blocks").and_then(Value::as_u64);
         if let (Some(w), Some(g)) = (ext_orphan_blocks(want), made) {
@@ -546,8 +547,9 @@ mod tests {
             )
             .is_empty()
         );
-        // The orphan file's size is held to what mke2fs was asked for, where
-        // it was: the source's, or 512 blocks.  Elsewhere it isn't asked.
+        // The orphan file's size is held to what mke2fs was asked for: the
+        // source's, up to 512 blocks, or 512 where the dump doesn't say and
+        // mke2fs's own may be wrong.  Elsewhere it isn't asked.
         let new = content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root"));
         let sized = |c: &Value, blocks: u64, orphan: Option<u64>| {
             let c = with(&with(c, "block_size", 1024u64.into()), "blocks", blocks.into());
@@ -561,7 +563,16 @@ mod tests {
             (999_424, None, Some(976), Some(512)),
             // The probe couldn't read it: the mount says.
             (999_424, Some(244), None, None),
-            (400_000, Some(244), Some(97), None),
+            (400_000, Some(97), Some(97), None),
+            (400_000, Some(244), Some(97), Some(244)),
+            (400_000, None, Some(97), None),
+            // From 2^21 blocks on, where mke2fs 1.47.4 makes 2.
+            (2_097_152, Some(512), Some(512), None),
+            (2_097_152, Some(512), Some(2), Some(512)),
+            (2_097_152, Some(2), Some(2), None),
+            (2_097_152, Some(2), Some(512), Some(2)),
+            (2_097_152, None, Some(2), Some(512)),
+            (2_097_152, None, Some(512), None),
         ] {
             let d = differences("/dev/vdb2", &sized(&new, n, had), &sized(&new, n, made));
             let want: Vec<String> = asked

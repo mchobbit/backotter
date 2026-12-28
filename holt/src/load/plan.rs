@@ -135,6 +135,8 @@ fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
         (!groups.is_empty()).then_some("version"),
         steps("lvcreate").next().map(|_| "segtypes"),
     ];
+    // DECISION(failed-lvm-or-zfs-tool): an LVM or ZFS tool that fails here is refused before the
+    // erase, and no option goes on. Alternative: go on with a warning. User, 2026-12-22.
     let failed = asked
         .into_iter()
         .flatten()
@@ -758,6 +760,8 @@ pub struct JsonFacts {
     /// exec would run them (with --through close when the run names no
     /// stage).
     pub writes: Vec<(String, Vec<&'static str>)>,
+    /// The enrolments to make again (`jsonout::tokens_json`).
+    pub tokens: Vec<crate::json::Value>,
 }
 
 /// The --json run's checks of its own arguments (holt-json.md, "Secrets"):
@@ -1382,7 +1386,8 @@ fn check_listed(
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
         remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
-        JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
+        let tokens = super::jsonout::tokens_json(layout);
+        JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes, tokens }
     });
     // Nothing copied over another snapshot's copy, nor over files copied by
     // hand, in text mode either, nor made anew that a restore may be in,

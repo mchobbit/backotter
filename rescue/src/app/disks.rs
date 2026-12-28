@@ -51,7 +51,7 @@ pub fn serial_of(serial: Option<&str>) -> Option<String> {
 
 /// What an old disk held: the system, or its mount points.
 pub fn role(p: &Pair) -> String {
-    if p.source.mounts.iter().any(|m| m == "/") {
+    if p.source.system || p.source.mounts.iter().any(|m| m == "/") {
         return s::ROLE_SYSTEM.to_string();
     }
     match p.source.mounts.first() {
@@ -969,6 +969,8 @@ impl App {
                     rows.push(o(&s::grow_lv_row(&m, lm, name, &gb(*to), unused.is_some())));
                 }
             }
+            // DECISION(bigger-disk-keeps-sizes): on a much bigger disk, keeping the old sizes is
+            // chosen at first. Alternative: Grow is. User, 2026-11-24.
             let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, title), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
             r.plain_items = rows;
             r.empty_takes = true;

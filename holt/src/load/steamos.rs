@@ -29,6 +29,13 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_some())
 }
 
+/// Why load doesn't take FLAG, which changes a partition's name or size.
+pub(crate) fn not_with(flag: &str) -> String {
+    format!(
+        "SteamOS with {flag} isn't restored in version 1: the partsets name every partition by its PARTUUID, and home's size is SteamOS's own to grow at its first boot"
+    )
+}
+
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
@@ -623,7 +630,7 @@ impl Builder<'_> {
             ("--new-machine", self.opts.new_machine),
         ];
         for (o, _) in opt.iter().filter(|(_, on)| *on) {
-            self.problems.push(format!("SteamOS with {o} isn't restored in version 1: the partsets name every partition by its PARTUUID, and home's size is SteamOS's own to grow at its first boot"));
+            self.problems.push(not_with(o));
         }
         if slot(st, &slf).is_some_and(|v| {
             yes(v, &["read", "rootfs"]) && v.get("manifest").is_none_or(Value::is_null)
@@ -1054,7 +1061,6 @@ mod tests {
     /// A restored tree that passes, with `sfdisk` and `btrfs` in /bin that
     /// answer as the target's GPT and superblocks do.
     fn tree() -> Tree {
-        use std::os::unix::fs::PermissionsExt;
         let t = Tree::new("steamos-check");
         for (x, at, k) in [
             (0, "/t/var/mnt", "linux-neptune-616"),
@@ -1092,7 +1098,7 @@ mod tests {
                 format!("#!/bin/sh\ncase \"$1 $2 $3\" in\n'inspect-internal dump-super /dev/vdb4') u={} ;;\n'inspect-internal dump-super /dev/vdb5') u={} ;;\n*) exit 1 ;;\nesac\nprintf 'superblock: bytenr=65536\\ncsum_type\\t\\t0 (crc32c)\\nfsid\\t\\t\\t%s\\nmetadata_uuid\\t\\t\\t00000000-0000-0000-0000-000000000000\\n' $u\n", FS[0], FS[1]),
             );
         for f in ["/bin/sfdisk", "/bin/btrfs"] {
-            std::fs::set_permissions(t.p(f), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(t.p(f));
         }
         t
     }

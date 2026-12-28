@@ -215,6 +215,10 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // antiX 26 too: its os-release is Debian 13's verbatim (antiX says so
     // only in /etc/lsb-release), runit with no systemd, BIOS GRUB on an MBR;
     // restored by Debian 13's path, nothing told apart (docs/design/antix.md).
+    // VitruvianOS (V\OS) 0.7.0's trixie build the same way: its os-release is
+    // Debian 13's verbatim (only the package vos, /etc/vos and /system tell
+    // it apart), its GRUB in EFI/Vitruvian (docs/design/vitruvian.md; its
+    // scenario is `scenarios/vitruvian.rs`).
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,
@@ -495,6 +499,11 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     ("freebsd", "15", "FreeBSD 15"),
     ("hardenedbsd", "15", "HardenedBSD 15"),
     ("ghostbsd", "26", "GhostBSD 26"),
+    // FreeBSD 13 underneath, with GPT partition types of its own
+    // (other/freebsd.rs): VERSION_ID is the point release (4.1.0), taken by
+    // its major.  A 5 may have another base and gets a row of its own
+    // (docs/design/midnightbsd.md).
+    ("midnightbsd", "4", "MidnightBSD 4"),
     ("netbsd", "11", "NetBSD 11"),
     ("alpinebsd", "1", "AlpineBSD 1"),
     ("openbsd", "8", "OpenBSD 8"),
@@ -925,6 +934,7 @@ pub(crate) mod tests {
         assert!(supported("freebsd", "15.0"));
         assert!(supported("hardenedbsd", "15.0"));
         assert!(supported("ghostbsd", "26.01"));
+        assert!(supported("midnightbsd", "4.1.0"));
         assert!(supported("netbsd", "11.0"));
         assert!(supported("alpinebsd", "1"));
         assert!(supported("openbsd", "8.0"));
@@ -1208,6 +1218,30 @@ pub(crate) mod tests {
         ] {
             assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
         }
+    }
+
+    /// `MidnightBSD`'s /etc/os-release as its rc.d/os-release writes it (the
+    /// `midnightbsd41` guest's, read 2026-12-26; docs/design/midnightbsd.md).
+    pub(crate) const MIDNIGHTBSD: &str = "NAME=MidnightBSD\nVERSION=4.1.0\nVERSION_ID=4.1.0\nID=midnightbsd\nANSI_COLOR=\"0;31\"\nPRETTY_NAME=\"MidnightBSD 4.1.0\"\nCPE_NAME=cpe:/o:midnightbsd:midnightbsd:4.1.0\nHOME_URL=https://www.MidnightBSD.org/\nBUG_REPORT_URL=https://bugreport.MidnightBSD.org/\n";
+
+    /// Every `MidnightBSD` 4, not 3 or 5, whose base is another.
+    #[test]
+    fn midnightbsd() {
+        let o = parse(MIDNIGHTBSD);
+        assert_eq!(o.get("ID"), Some("midnightbsd"));
+        assert_eq!(o.get("VERSION_ID"), Some("4.1.0"));
+        assert_eq!(o.get("ID_LIKE"), None);
+        assert_eq!(o.get("PRETTY_NAME"), Some("MidnightBSD 4.1.0"));
+        assert!(check_supported(Some(&o)).is_ok());
+        for v in ["4", "4.0.5", "4.1.0"] {
+            assert!(supported("midnightbsd", v), "{v}");
+        }
+        for v in ["", "3.2.4", "5.0", "40.1"] {
+            assert!(!supported("midnightbsd", v), "{v}");
+            let t = MIDNIGHTBSD.replace("VERSION_ID=4.1.0", &format!("VERSION_ID={v}"));
+            assert!(check_supported(Some(&parse(&t))).is_err(), "{v}");
+        }
+        assert!(supported_names().contains("GhostBSD 26, MidnightBSD 4, NetBSD 11"));
     }
 
     /// openmamba's /usr/lib/os-release (/etc/os-release links to it), as

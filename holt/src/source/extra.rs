@@ -189,6 +189,8 @@ impl Opener<'_> {
     pub(super) fn extra_filesystems(&mut self, root: &Root) -> R<()> {
         self.abroot_init(root)?;
         self.inactive_bes()?;
+        // DECISION(unmounted-boot-filesystems): an ESP that the system never mounts but starts from
+        // is backed up. Alternative: leave it out, and say so. User, 2026-12-08.
         let mut esps = self.unmounted_esps();
         if esps.is_empty() {
             return Ok(());
@@ -727,6 +729,9 @@ impl Opener<'_> {
                 return Ok(());
             }
         };
+        // DECISION(inactive-boot-environments): ZFS boot environments that aren't booted are backed
+        // up and restored too, as full copies. Alternative: only the booted one, as
+        // --no-inactive-bes does at the restore. User, 2026-12-16.
         let bes: Vec<crate::zfs_be::BootEnv> = crate::zfs_be::list(&tools)
             .into_iter()
             .filter(crate::zfs_be::BootEnv::inactive)

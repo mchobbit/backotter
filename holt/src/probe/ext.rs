@@ -119,6 +119,18 @@ pub const ORPHAN_BLOCKS_MOST: u64 = 512;
 /// The most bytes: Linux 6.18's limit, past which mke2fs 1.47.4 makes a file
 /// of 8 blocks instead.  Under 512 blocks only with blocks over 16 KiB.
 pub const ORPHAN_BYTES_MOST: u64 = 8 << 20;
+/// From how many blocks of a file system on every mke2fs makes an
+/// `orphan_file` of 512 by itself, but 1.47.4, which makes 2: its macro for
+/// 2 MiB, `2 << 20`, has no brackets, and it divides that by the block size.
+pub const ORPHAN_FULL_FROM: u64 = 1 << 21;
+
+/// The most blocks of `BLOCK_SIZE` bytes every kernel mounts an `orphan_file`
+/// of, and every mke2fs makes when asked.
+pub fn orphan_most(block_size: u64) -> u64 {
+    ORPHAN_BLOCKS_MOST
+        .min(ORPHAN_BYTES_MOST / block_size.max(1))
+        .max(1)
+}
 
 /// Whether some mke2fs, asked for `orphan_file` and no size, makes one that
 /// `ORPHAN_BLOCKS_MOST` refuses, on an ext of BLOCKS blocks of `BLOCK_SIZE`
@@ -226,7 +238,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let blocks = block_count(&b, 4, 336);
 
     let mut d = details(&b, blocks, block_size);
-    add_optional(&mut d, src, &b, blocks, block_size);
+    add_optional(&mut d, src, &b, block_size);
     let kind = version(le32(&b, 92), le32(&b, 96), le32(&b, 100));
     Some(Content {
         kind: kind.to_string(),
@@ -306,7 +318,7 @@ fn details(b: &[u8], blocks: u64, block_size: u64) -> Obj {
 }
 
 /// Adds to D what only an ext with the feature, or with the field set, has.
-fn add_optional(d: &mut Obj, src: &dyn ByteSource, b: &[u8], blocks: u64, block_size: u64) {
+fn add_optional(d: &mut Obj, src: &dyn ByteSource, b: &[u8], block_size: u64) {
     // autorewritten
     const COMPAT_HAS_JOURNAL: u32 = 0x0004;
     const COMPAT_ORPHAN_FILE: u32 = 0x1000;
@@ -332,17 +344,11 @@ fn add_optional(d: &mut Obj, src: &dyn ByteSource, b: &[u8], blocks: u64, block_
     if stripe != 0 {
         d.put("raid_stripe_width", stripe);
     }
-    let blocks_per_cluster = if ro & RO_BIGALLOC != 0 {
-        let cluster_size = 1024u64 << le32(b, 28).min(30);
-        d.put("cluster_size", cluster_size);
-        cluster_size / block_size
-    } else {
-        1
-    };
-    // Only where load gives mke2fs a size (`orphan_file_too_big`).
-    if compat & COMPAT_ORPHAN_FILE != 0
-        && orphan_file_too_big(blocks, block_size, blocks_per_cluster)
-    {
+    if ro & RO_BIGALLOC != 0 {
+        d.put("cluster_size", 1024u64 << le32(b, 28).min(30));
+    }
+    // Load makes it as big again (commands.rs `ext_orphan_blocks`).
+    if compat & COMPAT_ORPHAN_FILE != 0 {
         d.put_some("orphan_file_blocks", orphan_file_blocks(src, b, block_size));
     }
     if ro & RO_EXTRA_ISIZE != 0 {
@@ -400,7 +406,7 @@ pub mod sample {
 #[cfg(test)]
 mod tests {
     use super::sample::image;
-    use super::{Content, feature_names, orphan_file_too_big, probe};
+    use super::{Content, feature_names, orphan_file_too_big, orphan_most, probe};
     use crate::bytes::{ByteSource, MemSource};
     use crate::json::{Value, parse};
     use std::cell::RefCell;
@@ -802,6 +808,17 @@ mod tests {
     fn where_mke2fs_makes_too_big_an_orphan_file() {
         // autorewritten
         // Each tried with mke2fs 1.47.4 on Linux 7.3 (2026-12-27).
+        for (bs, most) in [
+            (1024, 512),
+            (4096, 512),
+            (16384, 512),
+            (32768, 256),
+            (65536, 128),
+            (0, 512),
+            (u64::MAX, 1),
+        ] {
+            assert_eq!(orphan_most(bs), most, "{bs}");
+        }
         for (bs, ratio, n, big) in [
             (1024, 1, 131_071, false),
             (1024, 1, 525_311, false),
@@ -890,10 +907,13 @@ mod tests {
         // In the second group, as tune2fs may put it, and past 4 GiB.
         assert_eq!(of(999_424, 2048 + 12, 249_856), Some(244));
         assert_eq!(of(999_424, 12, 5 << 30), Some(5 << 20));
-        // Only where mke2fs's own size may be too big.
-        assert_eq!(of(525_311, 12, 131_072), None);
+        // Whatever the file system's size: where mke2fs's own would do too,
+        // and the 2 blocks that 1.47.4 makes from 2^21 blocks on.
+        assert_eq!(of(65_536, 12, 32_768), Some(32));
+        assert_eq!(of(525_311, 12, 131_072), Some(128));
         assert_eq!(of(525_312, 12, 131_072), Some(128));
-        assert_eq!(of(2_097_152, 12, 524_288), None);
+        assert_eq!(of(2_097_152, 12, 524_288), Some(512));
+        assert_eq!(of(2_097_152, 12, 2048), Some(2));
         // Nothing to go by, and no harm: no inode, an empty file, a part of a
         // block.
         assert_eq!(of(999_424, 0, 249_856), None);
@@ -969,7 +989,13 @@ mod tests {
         // In the second group, to see how far apart the descriptors are.
         let disk = || with_orphan_file(999_424, 2048 + 12, 249_856);
         assert_eq!(disk().reads(), [SUPERBLOCK, (2048 + 64, 64), INODE]);
-        assert_eq!(disk().sb32(4, 16384).reads(), [SUPERBLOCK]);
+        // The same whatever the file system's size, but not without the feature.
+        for blocks in [16384, 2_097_152] {
+            let disk = disk().sb32(4, blocks);
+            assert_eq!(disk.reads(), [SUPERBLOCK, (2048 + 64, 64), INODE]);
+        }
+        let no_feature = T_COMPAT & !0x1000;
+        assert_eq!(disk().sb32(92, no_feature).reads(), [SUPERBLOCK]);
         assert_eq!(disk().sb32(0x280, 0).reads(), [SUPERBLOCK]);
         assert_eq!(disk().sb32(40, 0).reads(), [SUPERBLOCK]);
 
@@ -982,11 +1008,9 @@ mod tests {
         assert_eq!(desc(disk().sb16(254, 1025)), None); // larger than a block
         let no_64bit = T_INCOMPAT & !0x0080;
         assert_eq!(desc(disk().sb32(96, no_64bit)), Some((2048 + 32, 32)));
-        // They start a block after the superblock's.  (Clusters of 4 MiB, so
-        // that the file is looked for with any block size.)
+        // They start a block after the superblock's.
         for (log, at) in [(0, 2048), (1, 2048), (2, 4096), (6, 65536)] {
-            let disk = disk().sb32(100, T_RO | 0x0200).sb32(28, 16).sb32(24, log);
-            assert_eq!(desc(disk), Some((at + 64, 64)), "{log}");
+            assert_eq!(desc(disk().sb32(24, log)), Some((at + 64, 64)), "{log}");
         }
 
         // The table's block has a high half in a descriptor of 64 bytes; at

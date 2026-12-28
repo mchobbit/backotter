@@ -9,7 +9,7 @@
 
 use bko_holt::json::Value;
 use bko_holt::testutil::TempDir;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,7 +97,7 @@ fn geli_setkey_reads_key_files_inside_the_target() {
     std::fs::create_dir_all(&bin).unwrap();
     let log = d.path().join("geli.log");
     std::fs::write(bin.join("geli"), format!("#!/bin/sh\necho \"geli $*\" >> {}\n", log.display())).unwrap();
-    std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    bko_holt::testutil::executable(bin.join("geli"));
     let script = boot_script("freebsd15-geli-ufs", "geli setkey");
     let k = "/etc/geli/keyfile1.key";
     let holt = holt();

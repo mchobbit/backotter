@@ -209,6 +209,8 @@ pub(crate) fn flags_refs() -> [String; 3] {
 /// running flag" (BackShot1's bs1-restore and bs1-verify read those in the
 /// restored load.log).
 pub(crate) fn flags_cmd(root: &str, dir: &str, shown: &str) -> String {
+    // DECISION(easyos-running-flags): EasyOS's "running" flags are cleared, so the first boot runs
+    // no file system check. Alternative: restore them as they were. User, 2026-12-12.
     let [dt, xt, _] = flags_refs();
     flags_script(root, dir, shown, &dt, &xt)
 }
@@ -613,15 +615,19 @@ impl Builder<'_> {
             ));
             return;
         }
-        for (b, h, what) in [
-            (a.get("mbr_code_b64"), a.get("mbr_code_sha256"), "the MBR's boot code"),
-            (a.at(&["gap", "image_b64"]), a.at(&["gap", "sha256"]), "the gap's Limine stage 2"),
+        for (b, h, what, gap) in [
+            (a.get("mbr_code_b64"), a.get("mbr_code_sha256"), "the MBR's boot code", None),
+            (a.at(&["gap", "image_b64"]), a.at(&["gap", "sha256"]), "the gap's Limine stage 2", a.get("gap")),
         ] {
             let Some(text) = b.and_then(Value::as_str) else {
                 continue;
             };
             match crate::bytes::unbase64(text) {
-                Some(bytes) if h.and_then(Value::as_str) == Some(crate::bytes::sha256_hex(&bytes).as_str()) => {}
+                Some(bytes) if h.and_then(Value::as_str) == Some(crate::bytes::sha256_hex(&bytes).as_str()) => {
+                    if let Some(why) = super::snapcore::area_fault(what, &bytes, gap) {
+                        self.problems.push(format!("EasyOS: {why}"));
+                    }
+                }
                 Some(_) => self.problems.push(format!("EasyOS: {what} in the dump isn't what its SHA-256 says: the dump was changed or cut short, and the bytes aren't written")),
                 None => self.problems.push(format!("EasyOS: {what} in the dump isn't base64")),
             }

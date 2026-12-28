@@ -911,7 +911,8 @@ pub(super) const NEVER: [(&str, &str); 9] = [
          content/fsinfo_sector content/heads content/hidden_sectors \
          content/inodes_per_group content/sectors_per_track \
          content/journal_inode content/label_sector content/last_page content/log_blocks \
-         content/metadata_areas content/oem_name content/reserved_gdt_blocks \
+         content/metadata_areas content/oem_name content/orphan_file_blocks \
+         content/reserved_gdt_blocks \
          content/root_cluster content/total_sectors content/log_incompat_features \
          content/segments content/segment_count",
     ),

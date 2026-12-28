@@ -338,6 +338,7 @@ fn schema(v: &Value) -> Vec<String> {
                     ("sector", T::U64),
                     ("table", T::OptStr),
                     ("mounts", T::Arr),
+                    ("system", T::Bool),
                     ("largest", T::OptObj),
                 ],
                 &mut e,
@@ -708,6 +709,8 @@ fn corpus_size_verdicts_are_fits() {
                             ));
                         }
                     }
+                    // (load refuses these two systems' --fit, not fit.)
+                    ("cant_resize", _) if ["steamos3", "kdelinux"].contains(&g.as_str()) => {}
                     ("data_wont_fit" | "cant_resize", _) => {
                         if fit(&v, std::slice::from_ref(&t), bko_holt::load::FIT_MAX)
                             .problems

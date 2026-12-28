@@ -461,6 +461,8 @@ impl super::commands::Builder<'_> {
             Cmd::new(&args.chain(dirs.iter().copied()).collect::<Vec<_>>()).warns()
         };
         let dirs = dirs.join(" and ");
+        // DECISION(no-selinux-label-stays): what had no SELinux label in /boot and /etc/kernel ends
+        // without one again. Alternative: keep the label that setfiles gives it. User, 2026-12-27.
         out.push(step("back").why(format!(
             "{dirs}: what was restored without a SELinux label has none again"
         )));

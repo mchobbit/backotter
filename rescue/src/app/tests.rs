@@ -2497,6 +2497,9 @@ fn cant_resize_says_the_space_used_where_the_plan_gives_it() {
     let (row, why) = super::disks::size_line_for_test(&src, &disk(size(Some(41_700_000_000))), true);
     assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here; 41.7 GB in use at the backup"));
     assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  /: 41.7 GB in use at the backup.  Choose another disk."));
+    // bko-holt's reasons mostly have no full stop of their own.
+    let why_of = |w: &str| super::disks::size_line_for_test(&src, &disk(plan::Size { why: Some(w.into()), ..size(None) }), true).1;
+    assert_eq!(why_of("SteamOS with --fit isn't restored in version 1").as_deref(), Some("SteamOS with --fit isn't restored in version 1.  Choose another disk."));
     let (row, why) = super::disks::size_line_for_test(&src, &disk(size(None)), true);
     assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here"));
     assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  Choose another disk."));
@@ -3793,6 +3796,14 @@ fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
             change: comes_without,
             golden: None,
         },
+        // A btrfs with a subvolume that was mounted nowhere.
+        Case {
+            problem: Some(|p| only_copy_as(p, "part", Some("mount its subvolume @old"), "its subvolume @old was mounted nowhere when the dump was made, so no backup of files has the files in it: this is their only copy")),
+            title: part,
+            says: ["only part of it was mounted.  This is the only copy of the files the backup doesn't have.", "mount its subvolume @old, then back up again, or copy off what it holds.", without],
+            change: comes_without,
+            golden: None,
+        },
         // No simple way to have it in the next backup.
         Case {
             problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),
@@ -3908,6 +3919,40 @@ fn an_only_copy_of_several_lvs_asks_about_each() {
         assert!(q.contains("pve/vm-100-disk-0 (ext4) is on") && q.contains("or one that an earlier restore made, empty.") && q.contains("Enter: No | Esc: no"), "{q}");
         if yes == 0 {
             ui.golden("Problem: the plan has a problem", 0, "help-only-copy-lvs");
+        }
+    }
+}
+
+/// An md array with a partition that nothing mounted (`partitions`), and a closed
+/// container on an LV (2026-12-28): each is asked about by its name, and a yes
+/// accepts it.  The array's question names the partition and not that the array
+/// was mounted nowhere, which another partition of it may have been.
+#[test]
+fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
+    let md = r#"{"code": "only_copy", "text": "md0: its partition md0p2 (ext4) was mounted nowhere", "dev": "md0", "target": "sdb", "type": "", "mount": "", "container": "linux_raid_member", "container_at": "sdb1", "partitions": ["md0p2 (ext4)"]}"#;
+    let unread = md.replace(r#""container_at": "sdb1""#, r#""unread": "sdb1 can't be read at byte 0""#);
+    let lv = r#"{"code": "only_copy", "text": "nas/vault: its LUKS container is on /dev/sdb1", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "", "why": "unmounted", "way": "open it (cryptsetup open) and mount it", "undated": true}"#;
+    let part = "Erase what the backup lacks?";
+    let its = "Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.";
+    for (json, dev, title, says) in [
+        (md, "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
+        (&unread, "md0", part, [its, "It isn't known whether md0 is still on", "Restore md0 without it?"]),
+        (lv, "nas/vault", "Erase its only copy?", ["nas/vault (crypto_LUKS) is on", "or one that an earlier restore made, empty.", "Erase nas/vault and restore it empty?"]),
+    ] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let q = one_spaced(&ui.flat(title, 0));
+            for s in says {
+                assert!(q.contains(s), "{s:?}: {q}");
+            }
+            assert!(q.contains("Enter: No | Esc: no") && !q.contains("md0 was mounted nowhere"), "{q}");
+            let accepted = if yes { vec![dev] } else { vec![] };
+            assert_eq!(t.app.accept_empty, accepted);
+            assert_eq!(t.app.accept_empty_part, if dev == "md0" { accepted } else { vec![] });
         }
     }
 }
@@ -4473,7 +4518,7 @@ fn a_disk_with_none_of_the_backup_is_left_out_on_a_yes() {
     let title = "Leave a disk out?";
     assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 1, "asked once: {:?}", ui.titles());
     let q = ui.flat(title, 0);
-    assert!(q.contains("The backup of this Ubuntu Core system holds the system's own files only.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
+    assert!(q.contains("The backup of this Ubuntu Core system holds only what is on the system's own partitions.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
     assert!(q.contains("nothing is erased or written for it") && q.contains("Leave it out of the restore?"), "{q}");
     // No is the default: Enter and Esc say no.
     assert!(q.contains("Enter: No | Esc: no"), "{q}");
@@ -4754,6 +4799,23 @@ fn own_system_disk(_: usize, doc: String) -> String {
         wdc.get_mut("source").unwrap().put("mounts", Value::Arr(vec!["/".into()]));
     }
     v.compact()
+}
+
+/// A disk is called the system by bko-holt's word for it, also where nothing on
+/// it was mounted at `/` (Ubuntu Core, Tiny Hat), and by `/` alone from an older
+/// bko-holt.
+#[test]
+fn a_disk_of_the_systems_backup_is_the_system() {
+    let role = |mounts: &[&str], system: Option<bool>| {
+        let system = system.map_or(String::new(), |x| format!(r#", "system": {x}"#));
+        let doc = format!(r#"{{"schema": 1, "plan_sha256": "{:064}", "disks": [{{"source": {{"name": "sda", "mounts": {mounts:?}{system}}}}}]}}"#, 0);
+        let v = crate::json::parse(&doc).unwrap();
+        super::disks::role(&plan::read_plan(&v).unwrap().disks[0])
+    };
+    assert_eq!(role(&["/run/mnt/data", "/writable"], Some(true)), s::ROLE_SYSTEM);
+    assert_eq!(role(&["/"], None), s::ROLE_SYSTEM);
+    assert_eq!(role(&["/media/photos"], Some(false)), "/media/photos");
+    assert_eq!(role(&[], Some(false)), s::ROLE_NOTHING);
 }
 
 /// An own disk that held `/` is its machine's "own system disk", on Disks

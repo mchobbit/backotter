@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "dos",
         "mounts": ["/", "/boot", "/home"],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 13957595136,

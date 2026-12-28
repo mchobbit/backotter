@@ -167,6 +167,9 @@ which the layout records (`boot.kernels`, `boot.packages`):
   `-c options=`.
 - **ext4**: the features the restored system's `e2fsprogs` version makes by
   default (its fsck has to know them).  `plan` names the list it uses.
+  With `orphan_file` on 8 GiB or more, `mke2fs` is asked for the 512 blocks
+  that every version but 1.47.4, the image's, makes there (layload.md, "The
+  size of ext4's orphan file").
 - **btrfs**: `mkfs.btrfs -O` with the features that version of `btrfs-progs`
   makes by default.
 - **The tools themselves**: the restored system must have the new type's
@@ -358,7 +361,9 @@ come along to a filesystem without it.
   onto XFS with rustic-bko 0.11.4+backotter.6 and .8, strict exit or not.
 - `bko-holt rewrite` makes the edits in the table, and with `--check` lists
   each initramfs image and fails on a missing module or a command line still
-  asking for a subvolume.  The leftovers and the old type's tools are
+  asking for a subvolume.  Both fail (exit 1) where a folder they look in
+  can't be read, once the rest is done; one that isn't there is empty.  The
+  leftovers and the old type's tools are
   listed in load.log, not yet in `status`.  The `grub.d` exception is waiting
   for a case that needs it.
 - The oldest kernel is the lowest of `boot.kernels.installed` and
@@ -534,8 +539,10 @@ the restore.  Fixed:
 - **judge.py `--reformat MOUNT=TYPE`**, both forms, which ht1.sh passes from
   `HT_REFORMAT`.  The dump form (`reformat_expect`) edits the source's dump
   into what load predicts, as reformat.rs and rewrite.rs work it out: the
-  filesystem's record compared by type, UUID, usage and label only (XFS's
-  label cut to 12 bytes); its btrfs record gone; every other fstab mount of
+  filesystem's record compared by type, UUID, usage and label only (a label
+  too long for the new type cut as load cuts it, in udev's by-label links
+  too, and fstab's `LABEL=` and the root's `root=LABEL=` by the UUID:
+  `reformat_cut_labels`); its btrfs record gone; every other fstab mount of
   it folded (fstab, mounts, `mounted_at`, backup sources); MOUNT's fstab entry
   with the new type, the generic options and the pass (1 for an ext4 `/`, 2
   for another ext4, else 0); its mounts' root `/`; and for `/`, every kernel

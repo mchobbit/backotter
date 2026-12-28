@@ -1,0 +1,2 @@
+This file tells GRUB's menu and check-theme.py that the first screen's rows are pictures in
+theme.txt, so that the design needs no icons/ directory.  (hello_layout.py writes it.)

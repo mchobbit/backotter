@@ -2175,6 +2175,45 @@
    "prompts": 1
   },
   {
+   "id": "bs-vitruvian",
+   "os": "VitruvianOS 0.7.0",
+   "stack": "its own install helper replayed: BIOS boot partition, 512 MiB ESP, ext4 root, swap as big as the RAM; GRUB in EFI/Vitruvian and the fallback, no boot entry; Debian 13 underneath; no LUKS",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "vitruvian-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:vos-0.7.0-trixie-amd64-uefi.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "vos-0.7.0-trixie-amd64-uefi.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/vitruvian070"
+      ]
+     }
+    ],
+    "ok": "BKO-VITRUVIAN-INSTALL-OK",
+    "limit_min": 60
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": false,
+   "unlock": "none",
+   "extra_checks": [],
+   "est_min": 35,
+   "notes": "First run on g3 2026-12-27 (run debian-13-20261227-171420, I and R; B not run yet; docs/design/vitruvian.md \"Real run\"): install 5 with the ISO copy, phase1 2, the restore 3, 0 unexpected. Runs are named debian-13: its os-release is Debian's. The desktop needs a monitor, and g3 shows none. est: install 5, first boot + stage + adopt + restart 5, R 8, B 12, margin 5.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false
+  },
+  {
    "id": "bs-q4os",
    "os": "Q4OS 6.11",
    "stack": "Calamares replay, LUKS1 ext4 + LUKS1 swap, GRUB cryptodisk; family A",

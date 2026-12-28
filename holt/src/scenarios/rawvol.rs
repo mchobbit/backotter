@@ -110,7 +110,7 @@ fn closed_lv_is_said_to_stay_empty() {
         assert_eq!(
             closed_notes(&w),
             vec![format!(
-                "qubes_dom0/{VAULT}: it holds {what}, so load makes nothing on it and its content doesn't come back: the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
+                "qubes_dom0/{VAULT}: it holds {what}, so load makes nothing on it and nothing puts its content back (on the source's own disk some of it may be left, but don't count on that): the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
             )]
         );
         // What was open, or a member, when the dump was made: a device

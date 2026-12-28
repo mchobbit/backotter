@@ -1,0 +1,242 @@
+# BackOtter's GRUB theme "Golden River", inside "Other Options..." (theme.txt's comment first).
+# make-img.sh's submenu sets $theme to this file; GRUB drops that with the submenu, so Esc
+# brings theme.txt back.  The same picture, with a card on it and the entries' own titles in
+# "GNU Unifont Regular 16", the only font Secure Boot allows.  It is also the first screen's
+# theme when one of its row pictures is missing.
+#
+# The card holds 11 rows of 24 pixels, all that the menu has, on 640x480 too; the scrollbar
+# comes only with more.  It lies between the greeting (its bottom at 22.6% of the height) and
+# the key line.  scrollbar_slice "center" takes the bar's width from the list.
+
+title-text: ""
+desktop-image: "river.jpg"
+desktop-image-scale-method: "crop"
+desktop-color: "#F9B765"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#FFF7E4"
+message-bg-color: "#43200F"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# The countdown, as in theme.txt.
++ progress_bar {
+    id = "__timeout__"
+    left = 50%-110
+    top = 91%-32
+    width = 220
+    height = 28
+    font = "GNU Unifont Regular 16"
+    text_color = "#FFF7E4"
+    bar_style = "count_*.png"
+    text = "Starting in %d s"
+}
+
+# Not 0 for the icons: the first screen's entries have one, and when this theme stands in for
+# theme.txt GRUB would stop at "requested to scale to a size w/ a zero dimension".
++ boot_menu {
+    left = 50%-290
+    top = 30%-46
+    width = 580
+    height = 330
+    menu_pixmap_style = "card_*.png"
+    item_font = "GNU Unifont Regular 16"
+    selected_item_font = "GNU Unifont Regular 16"
+    item_color = "#43200F"
+    selected_item_color = "#FFF7E4"
+    selected_item_pixmap_style = "bar_*.png"
+    item_height = 22
+    item_spacing = 2
+    item_padding = 0
+    icon_width = 1
+    icon_height = 1
+    item_icon_space = 0
+    scrollbar = true
+    scrollbar_slice = "center"
+    scrollbar_width = 6
+    scrollbar_left_pad = 6
+    scrollbar_frame = "scroll_*.png"
+    scrollbar_thumb = "thumb_*.png"
+}
+
+# The menus: one of them shows (written by stick/art/grub_menus.py)
+
+# 400 to 622 lines
++ canvas { left = 0 top = 0 width = 100% height = 627
+    + canvas { left = 0 top = 0 width = 100% height = -5200%+32966
+        + canvas { left = 0 top = 0 width = 100% height = 5200%-20400
+            + canvas { left = 0 top = 0 width = 100% height = 5200%-20400
+                + boot_menu {
+                    left = 50%-303
+                    top = 100%-42
+                    width = 575
+                    height = 42
+                    item_font = "GNU Unifont Regular 16"
+                    selected_item_pixmap_style = "keys-other75_*.png"
+                    item_height = 33
+                    item_spacing = 0
+                    item_padding = 0
+                    icon_width = 1
+                    icon_height = 1
+                    item_icon_space = 10000
+                    scrollbar = false
+                    scrollbar_left_pad = 0
+                }
+            }
+        }
+    }
+}
+
+# 627 to 800 lines, 790 columns and more
++ canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1580 height = 805
+                + canvas { left = 0 top = 0 width = 300%-1580 height = -4000%+32800
+                    + canvas { left = 0 top = 0 width = 300%-1580 height = 4000%-24453
+                        + canvas { left = 0 top = 0 width = 300%-1580 height = 4000%-24453
+                            + boot_menu {
+                                left = 50%-394
+                                top = 100%-60
+                                width = 756
+                                height = 60
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys-other100_*.png"
+                                item_height = 44
+                                item_spacing = 0
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 805 to 1252 lines, 790 columns and more
++ canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1580 height = 1270
+            + canvas { left = 0 top = 0 width = 300%-1580 height = -2500%+32552
+                + canvas { left = 0 top = 0 width = 300%-1580 height = 2500%-19320
+                    + canvas { left = 0 top = 0 width = 300%-1580 height = 2500%-19320
+                        + canvas { left = 0 top = 0 width = 300%-1580 height = 2500%-19320
+                            + boot_menu {
+                                left = 50%-394
+                                top = 100%-60
+                                width = 756
+                                height = 60
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys-other100_*.png"
+                                item_height = 44
+                                item_spacing = 0
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1270 lines and more, 1336 columns and more
++ canvas { left = 0 top = 0 width = 300%-2672 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2672 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2672 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                    + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                        + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                            + boot_menu {
+                                left = 50%-665
+                                top = 100%-105
+                                width = 1299
+                                height = 105
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys-other175_*.png"
+                                item_height = 77
+                                item_spacing = 0
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 627 lines and more, 480 to 782 columns
++ canvas { left = 0 top = 0 width = 790 height = 700%-3762
+    + canvas { left = 0 top = 0 width = -4100%+32844 height = 700%-3762
+        + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+            + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+                + boot_menu {
+                    left = 50%-303
+                    top = 100%-42
+                    width = 575
+                    height = 42
+                    item_font = "GNU Unifont Regular 16"
+                    selected_item_pixmap_style = "keys-other75_*.png"
+                    item_height = 33
+                    item_spacing = 0
+                    item_padding = 0
+                    icon_width = 1
+                    icon_height = 1
+                    item_icon_space = 10000
+                    scrollbar = false
+                    scrollbar_left_pad = 0
+                }
+            }
+        }
+    }
+}
+
+# 1270 lines and more, 790 to 1314 columns
++ canvas { left = 0 top = 0 width = 1336 height = 100%
+    + canvas { left = 0 top = 0 width = -2400%+32850 height = 700%-7620
+        + canvas { left = 0 top = 0 width = 2400%-18170 height = 700%-7620
+            + canvas { left = 0 top = 0 width = 2400%-18170 height = 700%-7620
+                + canvas { left = 0 top = 0 width = 2400%-18170 height = 700%-7620
+                    + boot_menu {
+                        left = 50%-394
+                        top = 100%-60
+                        width = 756
+                        height = 60
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "keys-other100_*.png"
+                        item_height = 44
+                        item_spacing = 0
+                        item_padding = 0
+                        icon_width = 1
+                        icon_height = 1
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+            }
+        }
+    }
+}

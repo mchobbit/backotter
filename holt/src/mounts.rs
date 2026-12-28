@@ -473,6 +473,9 @@ fn place_on(v: &Mount, m: &Mount) -> Option<String> {
         .then(|| format!("{}{inside}", v.target.trim_end_matches('/')))
 }
 
+/// What a dump doesn't say without the fstab (`Sys::read_or_warn`).
+pub const FSTAB_SAYS: &str = "which file systems the system mounts when it starts";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FstabEntry {
     pub spec: String,

@@ -406,6 +406,16 @@ class Snapshots(Base):
         self.assertEqual(self.cli("layouts-since", p, sysj, sid(1)).stdout.strip(), "2026-12-01T00:00:00Z",
                          "the first snapshot that held one: its time, whole seconds rounded down")
         self.assertEqual(self.cli("layouts-since", p, "-", "none").stdout.strip(), "")
+        # bko-backup's, made while a backup that may say the time couldn't be
+        # read: it isn't the first, and the next backup says the same.
+        sysj.write_text(json.dumps({"format": "backotter-system", "layouts_since_unread": True}))
+        self.assertEqual(self.cli("layouts-since", p, sysj, sid(1)).stdout.strip(), "unread")
+        dump, out = self.t / "dump.json", self.t / "out.json"
+        dump.write_text(json.dumps({"format": "bko-holt", "schema": 1}))
+        self.cli("system-json", "--dump", dump, "--install-id", UUID, "--out", out, "--layouts-since", "unread")
+        d = json.loads(out.read_text())
+        self.assertIs(d["layouts_since_unread"], True)
+        self.assertNotIn("layouts_since", d)
 
 
 class Store(Base):

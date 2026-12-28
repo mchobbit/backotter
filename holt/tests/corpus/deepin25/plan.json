@@ -58,6 +58,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/persistent", "/boot", "/boot/efi"],
+        "system": true,
         "largest": {
           "partition": "nvme0n1p3",
           "size_bytes": 81288740352,

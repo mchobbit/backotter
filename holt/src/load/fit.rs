@@ -919,7 +919,9 @@ fn mounts(v: &Value) -> impl Iterator<Item = (&Value, bool)> {
 /// The dump's mount of what's on source device DEV (vda3), or else of what
 /// sits on it (a LUKS mapping, an LV, an array), nearest first and the
 /// shortest mount point of those, one that was hidden last, and whether it was:
-/// None where nothing on it was mounted.
+/// None where nothing on it was mounted.  A second view of a directory
+/// (`alias_of`: `SteamOS`'s /nix is one of /home) comes after the mounts
+/// themselves, as its name says little of what is there.
 fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<(&'a Value, bool)> {
     let mounts: Vec<(&Value, bool)> = mounts(v).collect();
     let mut level = vec![dev.to_string()];
@@ -927,7 +929,10 @@ fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<(&'a Value, bool)> {
         let here = mounts
             .iter()
             .filter(|(m, _)| s(m, "device").is_some_and(|d| level.contains(&d)))
-            .min_by_key(|(m, hidden)| (*hidden, s(m, "target").map_or(usize::MAX, |t| t.len())));
+            .min_by_key(|(m, hidden)| {
+                let len = s(m, "target").map_or(usize::MAX, |t| t.len());
+                (*hidden, m.get("alias_of").is_some(), len)
+            });
         if let Some(m) = here {
             return Some(*m);
         }
@@ -1251,18 +1256,23 @@ fn change_pct(old: u64, new: u64) -> Option<f64> {
     (old > 0).then(|| ((old.abs_diff(new) as f64) * 1000.0 / old as f64).round() / 10.0)
 }
 
-/// What `--fit SRC=fill` makes of the pair T, a bigger disk: the largest
-/// partition's new size, or why it doesn't grow (fit's own words: another
-/// system's layout, no table, a stack fit refuses, an MBR entry's reach).
-fn grow(v: &Value, t: &Target) -> Grow {
-    let no = |why: String| Grow {
+/// The largest partition doesn't grow, and WHY.
+fn no_growth(why: String) -> Grow {
+    Grow {
         possible: false,
         to_bytes: None,
         why: Some(why),
         mount_stays: None,
         unused_bytes: 0,
         lv: None,
-    };
+    }
+}
+
+/// What `--fit SRC=fill` makes of the pair T, a bigger disk: the largest
+/// partition's new size, or why it doesn't grow (fit's own words: another
+/// system's layout, no table, a stack fit refuses, an MBR entry's reach).
+fn grow(v: &Value, t: &Target) -> Grow {
+    let no = no_growth;
     match one_by(v, t, By::Fill) {
         Ok(Outcome::Fitted(d)) => match &d.part {
             Some(p) => Grow {
@@ -1325,9 +1335,21 @@ fn grow_lv(v: &Value, t: &Target, part: &str) -> Option<GrowLv> {
     })
 }
 
+/// Why no `--fit` is taken for V's system, whatever the disk: load refuses the
+/// flag for these two (load/steamos.rs, kdelinux.rs), so the size verdicts
+/// must not offer it.
+fn never_fits(v: &Value) -> Option<String> {
+    if super::steamos::of(v).is_some() {
+        Some(super::steamos::not_with("--fit"))
+    } else {
+        super::kdelinux::of(v).map(|_| super::kdelinux::not_fitted("--fit"))
+    }
+}
+
 /// The verdict for source disk DISK of V onto a disk NODE of `SIZE_BYTES`
 /// bytes: `one()` for the single pair at increasing percentages (fit's own
-/// rule, so the plan that follows agrees), the figures fit computes.
+/// rule, so the plan that follows agrees), the figures fit computes.  A system
+/// that load fits to no disk (`never_fits`) keeps its sizes.
 pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
     let t = Target {
         disk: disk.to_string(),
@@ -1368,6 +1390,18 @@ pub fn verdict(v: &Value, disk: &str, node: &str, size_bytes: u64) -> Verdict {
         why: None,
     };
     if new == src {
+        return out;
+    }
+    if let Some(why) = never_fits(v) {
+        if new > src {
+            out.verdict = "bigger";
+            out.data_fits = Some(true);
+            out.grow = Some(no_growth(why));
+        } else {
+            out.verdict = "cant_resize";
+            out.reason = Some("other".into());
+            out.why = Some(why);
+        }
         return out;
     }
     // A shrinking filesystem's figures, fit's: the room it wants beside the
@@ -2777,6 +2811,9 @@ impl<'a> One<'a> {
         size: u64,
         shrink: u64,
     ) -> Result<(), Why> {
+        // DECISION(fit-spare-room): shrinking onto a smaller disk must leave 1 GiB or 5 % of the
+        // used space free, the larger. Alternative: 10 % and 2 GiB, as rescue-screens.md proposes.
+        // Default, not asked.
         let Some((used, free)) = self.usage(dev, c) else {
             let text = format!(
                 "--fit-largest: {dev} ({kind}) would shrink by {}, and the dump doesn't say how much of it is used, so there's no telling the data would still fit",
@@ -8374,6 +8411,51 @@ mod tests {
             n("size=").unwrap().div_ceil(n("agsize=").unwrap())
         });
         assert!(groups >= 2, "one allocation group: {}", cmd.join(" "));
+    }
+
+    fn corpus(name: &str) -> Value {
+        let at = env!("CARGO_MANIFEST_DIR");
+        let p = format!("{at}/tests/corpus/{name}/src.json");
+        crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// A partition is named by where it was mounted, not by a shorter second view
+    /// of one of its directories, unless there is nothing else.
+    #[test]
+    fn a_second_view_doesnt_name_the_partition() {
+        let mut v = corpus("steamos3");
+        assert_eq!(mount_of(&v, "nvme0n1p8").as_deref(), Some("/home"));
+        assert_eq!(mount_of(&corpus("tinyhat64"), "vda3").as_deref(), Some("/persist"));
+        assert_eq!(mount_of(&corpus("uc24"), "vda5").as_deref(), Some("/writable"));
+        let mounts = v.at_mut(&["storage", "mounts"]).and_then(Value::as_array_mut);
+        mounts.unwrap().retain(|m| m.get("alias_of").is_some());
+        assert_eq!(mount_of(&v, "nvme0n1p8").as_deref(), Some("/nix"));
+    }
+
+    /// load takes no --fit for `SteamOS` and KDE Linux, so the size verdicts offer
+    /// none: a bigger disk keeps the sizes, a smaller one can't be taken.
+    #[test]
+    fn systems_that_refuse_fit_are_offered_none() {
+        for (name, disk, says) in [
+            ("steamos3", "nvme0n1", "SteamOS with --fit isn't restored in version 1: the partsets"),
+            ("kdelinux", "vda", "KDE Linux with --fit isn't restored in version 1: no test"),
+        ] {
+            let v = corpus(name);
+            let size = source_size(&v, disk);
+            assert_eq!(verdict(&v, disk, "sdb", size).verdict, "same");
+            for bigger in [size + (1 << 20), size * 21 / 20, size * 4] {
+                let z = verdict(&v, disk, "sdb", bigger);
+                assert_eq!((z.verdict, z.fit_pct), ("bigger", None), "{name}");
+                let g = z.grow.unwrap();
+                assert!(!g.possible && g.to_bytes.is_none(), "{name}");
+                assert!(g.why.unwrap().starts_with(says), "{name}");
+            }
+            for smaller in [size - (1 << 20), size * 19 / 20, size / 2] {
+                let z = verdict(&v, disk, "sdb", smaller);
+                assert_eq!((z.verdict, z.fit_pct, z.fill), ("cant_resize", None, false), "{name}");
+                assert!(z.why.unwrap().starts_with(says), "{name}");
+            }
+        }
     }
 
     /// og2 7a06a2b590d77187: a dump whose source disk is smaller than its own

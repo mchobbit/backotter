@@ -1,5 +1,5 @@
-//! bko-holt on systems other than Linux: FreeBSD (and `HardenedBSD` and
-//! `GhostBSD`, which are FreeBSD underneath), NetBSD, OpenBSD, `DragonFly`,
+//! bko-holt on systems other than Linux: FreeBSD (and `HardenedBSD`,
+//! `GhostBSD` and `MidnightBSD`, which are FreeBSD underneath), NetBSD, OpenBSD, `DragonFly`,
 //! illumos and Haiku.  None has /sys, /proc or udev: the disks come from the
 //! system's own tools (kern.disks, hw.disknames, diskinfo, ...), and the
 //! partition tables and superblocks are read off the raw disk devices with
@@ -238,7 +238,7 @@ pub fn colon_pairs(text: &str) -> Vec<(String, String)> {
 }
 
 /// The os section: os-release where the system has one (FreeBSD, `GhostBSD`,
-/// `HardenedBSD`, illumos), else uname's name and release.
+/// `HardenedBSD`, `MidnightBSD`, illumos), else uname's name and release.
 pub fn os_json(sys: &Sys, fam: Family, os: Option<&crate::osrel::OsRelease>) -> Value {
     let g = |k: &str| os.and_then(|o| o.get(k)).map(str::to_string);
     let uname = |a: &str| sys.run("uname", &[a]).map(|s| s.trim().to_string());
@@ -312,9 +312,19 @@ pub fn diskinfo(sys: &Sys, args: &[&str], name: &str) -> Option<String> {
     })
 }
 
-/// `swapctl -l`, asked twice; None without an answer.  FreeBSD's says "no
-/// swap" with its header alone; others may fail to say it.
+/// The active swap, `swapctl -l`'s list (illumos: `swap -l`'s, whose lines
+/// begin with the device or file too), asked twice; None without an answer.
+/// FreeBSD's says "no swap" with its header alone; others may fail to say
+/// it: illumos' swap says so on standard error and exits 1, and exits 2
+/// when it can't tell.
 pub fn swapctl(fam: Family, sys: &Sys) -> Option<String> {
+    if fam == Family::Illumos {
+        return sys.twice("swap", || match sys.run_code("swap", &["-l"])? {
+            (list, 0) => Some(list),
+            (_, 1) => Some(String::new()),
+            _ => None,
+        });
+    }
     if fam == Family::FreeBsd {
         return sys.ask("swapctl", &["-l"]);
     }
@@ -1299,6 +1309,21 @@ mod tests {
             ))
             .is_none()
         );
+        // MidnightBSD's kernel gives its own name, not FreeBSD's.
+        let midnight = Sys::new(
+            t.root(),
+            Box::new(
+                crate::sys::FakeRunner::default()
+                    .with("uname -s", "MidnightBSD\n")
+                    .with("uname -r", "4.1.0\n"),
+            ),
+            true,
+        );
+        let o = os_release(&midnight).unwrap();
+        assert_eq!(o.get("ID"), Some("midnightbsd"));
+        assert_eq!(o.get("VERSION_ID"), Some("4.1.0"));
+        assert_eq!(o.get("PRETTY_NAME"), Some("MidnightBSD 4.1.0"));
+        assert!(crate::osrel::check_supported(Some(&o)).is_ok());
         t.file("/usr/lib/os-release", "ID=omnios\nVERSION_ID=r151058\n");
         let o = os_release(&sys).unwrap();
         assert_eq!(o.get("ID"), Some("omnios"));

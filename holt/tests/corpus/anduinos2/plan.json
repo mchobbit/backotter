@@ -54,6 +54,7 @@
           "/var/lib/libvirt/images",
           "/boot/efi"
         ],
+        "system": true,
         "largest": {
           "partition": "vda4",
           "size_bytes": 23618125824,

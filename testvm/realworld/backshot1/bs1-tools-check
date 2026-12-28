@@ -44,7 +44,10 @@ end=$(awk 'END { if ($1 == "end") print $2 }' "$m")
 
 # Base: what the root's binaries need from the system, as the stick's base
 # must have it (the stick and the install share the memstick's base, D6).
-miss=$(awk '$1 == "base" { print $2 }' "$m" | while read -r p; do
+# Not asked on MidnightBSD, whose base is another: only the stick runs the
+# root, and is asked there.
+miss=
+[ "$(uname -s)" = MidnightBSD ] || miss=$(awk '$1 == "base" { print $2 }' "$m" | while read -r p; do
     [ -e "$SYSROOT$p" ] || echo "$p"
 done)
 [ -z "$miss" ] || fail "needs base libraries this system hasn't: $(echo "$miss" | tr '\n' ' ')(built for another FreeBSD)"

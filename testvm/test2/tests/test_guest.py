@@ -22,6 +22,9 @@ from t2lib import run as runmod  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 FX = os.path.join(HERE, "fixtures", "guest")
 _tmp, _saved = None, {}
+# How long a test waits for a thread before it says that it hangs.  A sound run never waits it out, however
+# busy the machine (load 20 to 45 on Bigfoot in a self-test: 5 and 10 s could be too short to be scheduled in).
+HANG_S = 60
 ENV = ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_COPY_ROOT", "T2_LEDGER", "T2_WORK")
 
 
@@ -620,7 +623,7 @@ class FakeJobs:
         if self.began and on_began:
             on_began()
         if self.hold:
-            self.ev.wait(20)
+            self.ev.wait(2 * HANG_S)
         with self.mu:
             self.running[host] -= 1
         return 0, hostjob.job_dir(env, name, attempt, subdir), {"submitted": 1, "began": 2, "ended": 3, "exit": 0}, None
@@ -639,7 +642,7 @@ def make(cells, io=None, jobs=None, word=None, hosts=("chopin", "cinqcent"), **k
 
 
 class Pool(unittest.TestCase):
-    def wait_for(self, fn, t=5):
+    def wait_for(self, fn, t=HANG_S):
         t0 = time.time()
         while not fn():
             self.assertLess(time.time() - t0, t, "timed out")
@@ -662,7 +665,7 @@ class Pool(unittest.TestCase):
         time.sleep(0.05)
         self.assertEqual(len(jobs.calls), 3)
         jobs.release()
-        th.join(10)
+        th.join(HANG_S)
         self.assertEqual(jobs.peak["chopin"], 3)
         self.assertEqual(len(jobs.calls), 8)
 
@@ -685,7 +688,7 @@ class Pool(unittest.TestCase):
         self.wait_for(lambda: len(jobs.calls) >= 3)
         jobs.calls[2]["began"]()
         jobs.release()
-        th.join(10)
+        th.join(HANG_S)
 
     def test_big_jobs_one_at_a_time(self):
         names = ["zorin18", "pop24", "debian12"]
@@ -703,7 +706,7 @@ class Pool(unittest.TestCase):
         self.assertEqual(len(started & {"zorin18", "pop24"}), 1)   # zorin18 13, pop24 12: both big
         self.assertIn("debian12", started)
         jobs.release()
-        th.join(10)
+        th.join(HANG_S)
         self.assertEqual(len(jobs.calls), 3)
 
     def test_d_and_m(self):
@@ -1068,7 +1071,7 @@ class Reruns(unittest.TestCase):
             done = threading.Event()
             t = threading.Thread(target=lambda: (r.run(), done.set()), daemon=True)
             t.start()
-            self.assertTrue(done.wait(10), "the run never ended")
+            self.assertTrue(done.wait(HANG_S), "the run never ended")
         self.assertEqual(r.line["chopin"], 0)
         self.assertEqual([c["guest"] for c in jobs.calls], ["arch"])
 
@@ -2351,7 +2354,7 @@ class Identity(unittest.TestCase):
 
     def test_the_hosts_are_asked_at_once(self):
         io_, rs = FakeIO(), RS(Word(all_=True), hosts=("chopin", "cinqcent", "copland"))
-        both = threading.Barrier(3, timeout=10)
+        both = threading.Barrier(3, timeout=HANG_S)
         real = io_.script
 
         def script(host, script, data, timeout=120):
@@ -3154,9 +3157,8 @@ class RunnerBlocks(unittest.TestCase):
                 pass
 
         def lost_soon(f):
-            for _ in range(200):
-                if f.lost():
-                    break
+            t0 = time.monotonic()
+            while not f.lost() and time.monotonic() - t0 < HANG_S:
                 time.sleep(0.01)
             return f.lost()
 
@@ -3507,25 +3509,50 @@ class ParallelHashing(unittest.TestCase):
             self.assertEqual({k: got[p] for k, p in self.paths.items()}, self.want)
             self.assertIsNone(got[missing])
 
-    def test_the_pool_reads_at_once(self):
-        live, peak, mu = [0], [0], threading.Lock()
-        real = tool_guest.sha256_file
+    def most_readers(self, spins):
+        """The most files hash_files reads at once, of the three.  No reader is done before each file's
+        thread has come: to read too, or to a lock that another holds.  So the count hangs on no
+        thread's speed; a pool that never sends all three costs HANG_S, and the count stands."""
+        real, mu, all_here = tool_guest.sha256_file, threading.Lock(), threading.Event()
+        come, live, peak = set(), [0], [0]
 
-        def slow(p):
+        def here():
+            come.add(threading.get_ident())
+            if len(come) == len(self.paths):
+                all_here.set()
+
+        class Lock:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    with mu:
+                        here()
+                    self.lock.acquire()
+
+            def __exit__(self, *_):
+                self.lock.release()
+
+        def read(p):
             with mu:
                 live[0] += 1
                 peak[0] = max(peak[0], live[0])
-            time.sleep(0.05)
+                here()
+            if not all_here.wait(HANG_S):
+                all_here.set()         # the other readers needn't wait as long again
             with mu:
                 live[0] -= 1
             return real(p)
-        with mock.patch.object(tool_guest, "sha256_file", slow), mock.patch.object(tool_guest, "rotational", lambda dev: False):
-            tool_guest.hash_files(list(self.paths.values()), jobs=4)
-        self.assertGreater(peak[0], 1)
-        peak[0] = 0
-        with mock.patch.object(tool_guest, "sha256_file", slow), mock.patch.object(tool_guest, "rotational", lambda dev: True):
-            tool_guest.hash_files(list(self.paths.values()), jobs=4)
-        self.assertEqual(peak[0], 1)   # one disk that spins: one reader
+        with mock.patch.object(tool_guest, "sha256_file", read), mock.patch.object(tool_guest, "rotational", lambda dev: spins), \
+                mock.patch.object(tool_guest, "threading", mock.Mock(wraps=threading, Lock=Lock)):
+            got = tool_guest.hash_files(list(self.paths.values()), jobs=4)
+        self.assertEqual({k: got[p] for k, p in self.paths.items()}, self.want)
+        return peak[0]
+
+    def test_the_pool_reads_at_once(self):
+        self.assertEqual(self.most_readers(spins=False), 3)
+        self.assertEqual(self.most_readers(spins=True), 1)   # one disk that spins: one reader
 
     def test_identities_over_guests_as_identity_of_each(self):
         with mock.patch.object(tool_guest, "qemu_info", lambda p: {"ok": True}):

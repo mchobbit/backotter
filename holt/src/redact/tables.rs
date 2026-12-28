@@ -47,7 +47,7 @@ pub(super) const WELL_KNOWN: [&str; 15] = [
     crate::zimaos::GUIDS[7],
 ];
 /// Hostnames installers give and live systems use: they identify no one.
-pub(super) const GENERIC_HOSTS: [&str; 44] = [
+pub(super) const GENERIC_HOSTS: [&str; 45] = [
     "",
     "(none)",
     "localhost",
@@ -64,6 +64,7 @@ pub(super) const GENERIC_HOSTS: [&str; 44] = [
     "alpine",
     "nixos",
     "freebsd",
+    "midnightbsd",
     "openbsd",
     "netbsd",
     "dragonfly",
@@ -108,7 +109,7 @@ pub(super) const GENERIC_HOSTS: [&str; 44] = [
 ];
 /// Labels (lower case, trailing digits and '*' dropped) that installers
 /// and partitioners write: kept, because they help and identify no one.
-pub(super) const GENERIC_LABELS: [&str; 109] = [
+pub(super) const GENERIC_LABELS: [&str; 114] = [
     "",
     "efi",
     "esp",
@@ -156,6 +157,11 @@ pub(super) const GENERIC_LABELS: [&str; 109] = [
     "freebsd-zfs",
     "freebsd-swap",
     "freebsd-ufs",
+    "midnightbsd",
+    "mnbsd-boot",
+    "mnbsd-zfs",
+    "mnbsd-swap",
+    "mnbsd-ufs",
     "haiku",
     "redox",
     "genode",

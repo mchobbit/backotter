@@ -568,8 +568,13 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         })
         .collect();
     let swapctl = super::swapctl(fam, sys);
+    let tool = if fam == Family::Illumos {
+        "swap"
+    } else {
+        "swapctl"
+    };
     let no_swaps =
-        (swapctl.is_none() && sys.installed("swapctl")).then(|| no_answer_from("swapctl", &["-l"]));
+        (swapctl.is_none() && sys.installed(tool)).then(|| no_answer_from(tool, &["-l"]));
     let swaps: Vec<String> = swapctl
         .unwrap_or_default()
         .lines()
@@ -814,7 +819,11 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         }
         for sw in &swaps {
             if let Some(dev) = freebsd::resolve(sw, &rseen)
-                .or_else(|| sw.strip_prefix("/dev/").map(str::to_string))
+                .or_else(|| {
+                    sw.strip_prefix("/dev/dsk/")
+                        .or_else(|| sw.strip_prefix("/dev/"))
+                        .map(str::to_string)
+                })
                 .filter(|x| mine(x))
                 .or_else(|| deep(sw).then(|| sw.trim_start_matches("/dev/").to_string()))
             {
@@ -1455,8 +1464,13 @@ impl Builder<'_> {
         let t = self.opts.target.clone();
         let pairs = &self.names.mapping.pairs;
         let disks: Vec<&str> = pairs.iter().map(|(s, _)| s.as_str()).collect();
+        let boot = if freebsd::is_midnightbsd(&self.layout.v) {
+            "mnbsd-boot"
+        } else {
+            "freebsd-boot"
+        };
         let mut out = vec![Cmd::note(format!(
-            "the boot code (MBR, freebsd-boot) was written with the partition table{}",
+            "the boot code (MBR, {boot}) was written with the partition table{}",
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
@@ -1469,13 +1483,26 @@ impl Builder<'_> {
             if !crate::load::commands::safe_target_subpath(&file) {
                 continue;
             }
-            if self
+            let snap_dir = self
                 .layout
                 .device(&src)
                 .and_then(|v| v.get("snap_dir"))
-                .and_then(Value::as_bool)
-                == Some(false)
+                .and_then(Value::as_bool);
+            // (`lines_by_a_disks_other_name`: a mounted UFS the dump gave no
+            // device.  A dump of today says it for each mounted one.)
+            let by_other_name = s(&e, "spec").is_some_and(|x| {
+                let x = x.strip_prefix("/dev/").unwrap_or_default();
+                super::freebsd::own_name(x.strip_suffix(".eli").unwrap_or(x)).as_ref() == Some(&src)
+            });
+            let ufs_on = |m: &Value| s(m, "device").as_ref() == Some(&src) && s(m, "fstype").as_deref() == Some("ufs");
+            if snap_dir.is_none()
+                && by_other_name
+                && self.layout.arr(&["storage", "mounts"]).iter().any(ufs_on)
             {
+                let snap = format!("{}/.snap", file.trim_end_matches('/'));
+                self.notes.push(format!("{file} ({src}): this older dump doesn't say whether the source had {snap}; newfs makes that directory, and it stays (if the source had none, `rmdir {snap}` on the restored system)"));
+            }
+            if snap_dir == Some(false) {
                 let top = format!("{t}{}", if file == "/" { "" } else { file.as_str() });
                 let (snap, top) = (q(&format!("{top}/.snap")), q(&top));
                 let r = format!("{RUN_DIR}/snapref");
@@ -4179,6 +4206,44 @@ mod tests {
         assert!(p.text.starts_with("vda -> /dev/vtbd0: `mount -p` doesn't say what is mounted at /, so it isn't known whether this disk is in use "), "{}", p.text);
     }
 
+    /// illumos lists its swap with `swap -l`: a disk with a slice in use as
+    /// swap is refused.  A volume's or a file's swap is no disk's; no swap
+    /// (exit 1) leaves no disk in doubt, no answer leaves all of them.
+    #[test]
+    fn illumos_swap_is_in_use() {
+        const HEAD: &str = "swapfile             dev    swaplo   blocks     free\n";
+        let t = Tree::new("other-load-illumos-swap");
+        for d in ["c1t0d0", "c1t1d0"] {
+            t.file(&format!("/dev/rdsk/{d}p0"), vec![0u8; 2048 * 512]);
+        }
+        t.file("/etc/mnttab", "/devices/ramdisk:a\t/\tufs\trw\t0\n");
+        let disks = "SCSI\tc1t0d0\tQEMU\tHARDDISK\t1048576\tno\tno\nSCSI\tc1t1d0\tQEMU\tHARDDISK\t1048576\tno\tno\n";
+        let got = |swap: Result<&str, i32>| {
+            let r = FakeRunner::default()
+                .with("diskinfo -Hp", disks)
+                .with("zpool list -H -o name,altroot", "");
+            let r = match swap {
+                Ok(lines) => r.with("swap -l", &format!("{HEAD}{lines}")),
+                Err(code) => r.exits("swap -l", code),
+            };
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let got = refusals_with_repo(&s, Family::Illumos, "/tmp/repo");
+            let (code, uses) = code_of(&got, "c1t0d0");
+            (code, uses.to_vec(), code_of(&got, "c1t1d0").0)
+        };
+        let slice = "/dev/dsk/c1t0d0s1   102,1         8  2097144  2097144\n";
+        let volume = "/dev/zvol/dsk/rpool/swap 90,1         8  2097144  2097144\n";
+        let file = "/export/swapfile       -         8   204792   204792\n";
+        let used = vec!["c1t0d0s1 is in use as swap".to_string()];
+        assert_eq!(got(Ok(slice)), (Some("in_use"), used.clone(), None));
+        let all = format!("{volume}{file}{slice}");
+        assert_eq!(got(Ok(&all)), (Some("in_use"), used, None));
+        assert_eq!(got(Ok(&format!("{volume}{file}"))), (None, vec![], None));
+        assert_eq!(got(Err(1)), (None, vec![], None));
+        let unknown = Some("use_unknown");
+        assert_eq!(got(Err(2)), (unknown, vec![], unknown));
+    }
+
     /// OpenBSD's softraid volumes are disks here themselves: without
     /// bioctl's answer, the disks with a chunk are in doubt.
     #[test]
@@ -4250,8 +4315,7 @@ mod tests {
                 format!("#!/bin/sh\n[ \"$1\" = sd1 ] || exit 1\nprintf 'bytes/sector: 512\\ntotal sectors: {total}\\nboundstart: 64\\n'\n"),
             )
             .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&fake);
             let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
             assert_eq!(c.argv[..2], ["sh", "-c"]);
             let ok = std::process::Command::new("sh")
@@ -4285,6 +4349,7 @@ mod tests {
         assert_eq!(got, src);
         // No count read: it stops, the prototype as it was.
         std::fs::write(format!("{bin}/disklabel"), "#!/bin/sh\nexit 1\n").unwrap();
+        crate::testutil::executable(format!("{bin}/disklabel"));
         let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
         let ok = std::process::Command::new("sh")
             .arg("-c")

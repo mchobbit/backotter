@@ -301,6 +301,8 @@ impl Builder<'_> {
         if self.opts.new_machine && !encrypted {
             self.problems.push("--new-machine is for an encrypted Ubuntu Core: this one isn't, and boots on any machine as it is".into());
         }
+        // DECISION(ubuntu-core-new-machine): an encrypted Ubuntu Core starts in recover mode only
+        // with --new-machine. Alternative: do so by itself where the PC differs. User, 2026-11-14.
         if encrypted && self.opts.new_machine {
             match recover_system(sc) {
                 Ok((_, why)) => self.notes.push(format!(
@@ -494,6 +496,28 @@ pub fn mbr_first_start(mbr: &[u8]) -> Result<u64, String> {
         .ok_or_else(|| "its MBR has no partition".into())
 }
 
+/// Why `boot_area_writes` wouldn't write BYTES, which the dump calls WHAT:
+/// the MBR's boot code, or with GAP (their record) the sectors after the
+/// MBR.  The plans of Tiny Hat and EasyOS ask it, so that such a dump is
+/// refused before a disk is written.
+pub(super) fn area_fault(what: &str, bytes: &[u8], gap: Option<&Value>) -> Option<String> {
+    let Some(g) = gap else {
+        return (bytes.len() > 440).then(|| format!("{what} in the dump is over 440 bytes"));
+    };
+    let p1 = crate::tinyhat::P1_START;
+    if g.get("first_sector").and_then(Value::as_u64) != Some(1) || bytes.len() % 512 != 0 {
+        return Some(format!(
+            "{what} in the dump doesn't start at sector 1 in whole sectors"
+        ));
+    }
+    (512 + bytes.len() as u64 > p1 * 512).then(|| {
+        format!(
+            "{what} ({} bytes from sector 1) would reach the first partition at sector {p1}",
+            bytes.len()
+        )
+    })
+}
+
 /// The writes snapcore-boot-areas makes.  An empty BIOS Boot (the UC24 pc
 /// gadget's: it is UEFI only, and its MBR code says "Please boot in EFI
 /// mode") writes nothing there.  Tiny Hat's gap (sectors 1 up to its last
@@ -621,11 +645,7 @@ mod tests {
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done\n",
         )
         .unwrap();
-        std::process::Command::new("chmod")
-            .arg("755")
-            .arg(&exe)
-            .status()
-            .unwrap();
+        crate::testutil::executable(&exe);
         let layout = format!("{dir}/l a.json");
         let (ok, out, err) = run(&boot_areas_script(&exe, &layout, "vda", "/dev/vdb"));
         assert!(ok, "{err}");

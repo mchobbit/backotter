@@ -2782,6 +2782,9 @@ pub fn erase_gate(
         // A source disk with no table: the disk must hold nothing but what
         // load puts there (`as_load_left_tableless`; review-today P-8).
         let known = has_kernel_identity(sys, t);
+        // DECISION(erase-non-blank-target): a target that isn't blank must be named with --erase,
+        // the source's own disk too. Alternative: no flag for a disk that carries the backup's own
+        // identifiers. User, 2026-11-24.
         if t.blank()
             || is_erased(opts, t, sys)
             || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(layout, d, t, sys)))
@@ -3548,7 +3551,7 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     if let Some(o) = &left {
         mapping.problems.extend(o.problems.iter().cloned());
         mapping.notes.extend(o.notes.iter().cloned());
-        let p = left_out_disk_problems(opts, o, &mapping, &system);
+        let p = left_out_disk_problems(opts, o, &mapping, &system, sys);
         mapping.problems.extend(p);
     }
     let mut fit = Fit::default();
@@ -3782,13 +3785,15 @@ pub fn left_out_pool_problems(
 }
 
 /// --leave-out-disk's refusals: a --map of a disk left out, and a target
-/// here that is one: its WWID or serial, its partition table's identifier or
-/// a filesystem of it (none of them the layout's remaining disks' too).
+/// here that is one: its WWID or serial, its partition table's identifier,
+/// a filesystem of it, or a spare or cache device of a ZFS pool, whose label has
+/// a GUID of its own alone (none of them the layout's remaining disks' too).
 pub fn left_out_disk_problems(
     opts: &Options,
     left: &crate::load::layout::LeftOut,
     m: &Mapping,
     system: &System,
+    sys: &Sys,
 ) -> Vec<Problem> {
     let mut out = Vec::new();
     for (src, dst) in &opts.maps {
@@ -3818,6 +3823,24 @@ pub fn left_out_disk_problems(
             .map(|i| i.to_ascii_lowercase())
             .filter(|i| i != "0x00000000")
     };
+    let spares = |d: &Disk| -> Vec<String> {
+        std::iter::once(&d.content)
+            .chain(d.parts.iter().map(|p| &p.content))
+            .filter(|c| c.get_str("type") == Some("zfs_member") && c.get_str("uuid").is_none())
+            .filter_map(|c| c.get_str("vdev_guid"))
+            .map(str::to_string)
+            .collect()
+    };
+    let kept_spares: Vec<String> = left.layout.disks.iter().flat_map(spares).collect();
+    let has_vdev = |t: &TargetDisk, guids: &[String]| {
+        let found = std::iter::once(&t.b)
+            .chain(&t.parts)
+            .filter_map(|b| read_dev(sys, b, |src| crate::probe::probe_all(src)).0);
+        found.flatten().filter(|c| c.kind == "zfs_member").any(|c| {
+            let mut has = c.details.0.iter().filter(|(k, _)| k == "vdev_guid");
+            has.any(|(_, g)| g.as_str().is_some_and(|g| guids.iter().any(|x| x == g)))
+        })
+    };
     let kept = layout_uuids(&left.layout);
     let kept_ids: Vec<String> = left.layout.disks.iter().filter_map(id).collect();
     for (src, tgt) in &m.pairs {
@@ -3837,7 +3860,9 @@ pub fn left_out_disk_problems(
             let fs = uuids(d)
                 .iter()
                 .any(|u| !kept.contains(u) && t.uuids.contains(u));
-            if same || table || fs {
+            let mut spare = spares(d);
+            spare.retain(|g| !kept_spares.contains(g));
+            if same || table || fs || (!spare.is_empty() && has_vdev(t, &spare)) {
                 out.push(
                     Problem::new(
                         ProblemCode::Other,
@@ -7798,8 +7823,9 @@ mod tests {
                 notes: vec![],
                 problems: vec![],
                 disks: vec![d],
+                why: vec![],
             };
-            left_out_disk_problems(&o, &left, &m, &system).len()
+            left_out_disk_problems(&o, &left, &m, &system, &s).len()
         };
         assert_eq!(other(&|_| {}), 0);
         let fs = |d: &mut Disk| {
@@ -7831,8 +7857,9 @@ mod tests {
             notes: vec![],
             problems: vec![],
             disks: vec![d],
+            why: vec![],
         };
-        let p = left_out_disk_problems(&o, &left, &m, &with_fs);
+        let p = left_out_disk_problems(&o, &left, &m, &with_fs, &s);
         assert_eq!(p.len(), 1, "{p:?}");
         assert_eq!(p[0].str_field("target"), Some("vdb"));
     }

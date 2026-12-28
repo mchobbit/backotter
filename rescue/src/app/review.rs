@@ -80,6 +80,23 @@ fn way_of(x: &plan::Problem) -> Option<String> {
     x.way.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string())
 }
 
+/// How much of a question may be names; the text before them is never cut off.
+const NAMES_MAX: usize = 64 * 1024;
+
+/// NAMES in a row, and how many more there are where they are too much for any screen.
+fn named(names: &[String]) -> String {
+    let mut s = String::new();
+    for (i, n) in names.iter().enumerate() {
+        let n = Clean::line(n, cap::LINE);
+        if s.len() + n.as_str().len() > NAMES_MAX - cap::LINE {
+            return format!("{s} and {} more", names.len() - i);
+        }
+        s.push_str(if i == 0 { "" } else { ", " });
+        s.push_str(n.as_str());
+    }
+    s
+}
+
 fn o(s: &str) -> Clean {
     Clean::ours(s)
 }
@@ -911,7 +928,7 @@ impl App {
 
     /// Review's "Changes:" lines, from bko-holt's plan: fit's new sizes,
     /// the filesystems chosen, the passphrases.
-    fn changes(&self, p: &Plan) -> Vec<String> {
+    pub(super) fn changes(&self, p: &Plan) -> Vec<String> {
         let mut v = Vec::new();
         for f in &p.fit {
             let (Some(a), Some(b)) = (f.old_sectors, f.new_sectors) else { continue };
@@ -962,7 +979,9 @@ impl App {
         let (boot, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_boot.iter().any(|b| b.0 == **d));
         let (pools, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
         let (seeds, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_seeds.iter().any(|x| x.0 == **d));
-        let (part, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_part.contains(d));
+        let (part, rest): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_part.contains(d));
+        let (gone, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_gone.contains(d));
+        v.extend(gone.iter().map(|d| s::is_gone(Clean::line(d, cap::LINE).as_str())));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
         let (here, empty): (Vec<&String>, Vec<&String>) = empty.into_iter().partition(|d| d.starts_with("/dev/"));
         v.extend(here.iter().map(|d| s::is_erased(Clean::line(d, cap::LINE).as_str())));
@@ -1057,7 +1076,12 @@ impl App {
             code: "plan_problem",
             screen: s::SCR_REVIEW,
             title: s::REVIEW_PROBLEM_TITLE.to_string(),
-            what: s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str()),
+            // (A pool's names are the question's: here they would be cut off, and the end with them.)
+            what: if !x.datasets.is_empty() && x.text.chars().count() > cap::PROBLEM {
+                s::pool_problem_what(x.pool.as_deref().map(|p| Clean::line(p, 64).as_str().to_string()).as_deref(), x.datasets.len())
+            } else {
+                s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str())
+            },
             why: if plan::ERASE_CODES.contains(&x.code.as_str()) { s::ERASE_PROBLEM_WHY.to_string() } else { s::REVIEW_PROBLEM_WHY.to_string() },
             todo: if lv.is_some() && x.code == "raw_image_missing" {
                 s::RAW_MISSING_TODO.to_string()
@@ -1070,13 +1094,13 @@ impl App {
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.datasets.is_empty() {
-                if x.way.is_some() { s::POOL_DATASETS_TODO } else { s::POOL_VOLUMES_TODO }.to_string()
+                s::pool_todo(way_of(x).as_deref())
             } else if fs.is_some() && !x.partitions.is_empty() {
-                if lack == plan::Lack::UnmountedApart { s::MD_PARTITIONS_APART_TODO } else { s::MD_PARTITIONS_TODO }.to_string()
+                if lack.apart() { s::MD_PARTITIONS_APART_TODO } else { s::MD_PARTITIONS_TODO }.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
-                let apart = x.lvs.iter().all(|l| matches!(plan::Lack::of(l), plan::Lack::UnmountedApart | plan::Lack::OwnTree));
+                let apart = x.lvs.iter().all(|l| plan::Lack::of(l).apart());
                 if apart { s::ONLY_COPY_LVS_APART_TODO } else { s::ONLY_COPY_LVS_TODO }.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
@@ -1177,6 +1201,8 @@ impl App {
         let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
         if (!plan::Lack::of(x).empties() || !x.partitions.is_empty()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_part.push(dev.to_string());
+        } else if x.unrecognised && x.seed_of.is_none() && self.accept_empty.iter().any(|d| d == dev) {
+            self.accept_empty_gone.push(dev.to_string());
         }
         g
     }
@@ -1206,18 +1232,18 @@ impl App {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
         } else if !x.datasets.is_empty() {
-            let sets = Clean::line(&x.datasets.join(", "), cap::PROBLEM);
+            let sets = named(&x.datasets);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            let text = s::pool_data(word(&x.pool).as_deref(), sets.as_str(), x.datasets.len() > 1, x.way.is_none(), disk().as_deref(), why.as_deref(), x.undated);
+            let text = s::pool_data(word(&x.pool).as_deref(), &sets, x.datasets.len() > 1, way_of(x).as_deref(), x.hides, disk().as_deref(), why.as_deref(), x.undated);
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if !x.partitions.is_empty() {
             let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref(), x.undated, lack == plan::Lack::UnmountedApart);
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref(), x.undated, lack.apart());
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
-        } else if x.unrecognised && lack == plan::Lack::UnmountedApart {
+        } else if x.unrecognised && x.code == "only_copy" && x.seed_of.is_none() {
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            (s::ONLY_COPY_TITLE, s::unknown_content(&dev, ty.as_deref(), disk().as_deref(), why.as_deref(), x.undated), s::BTN_ERASE_IT)
+            (s::ONLY_COPY_TITLE, s::unknown_content(lack, &dev, ty.as_deref(), disk().as_deref(), why.as_deref(), x.undated), s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));
@@ -1311,6 +1337,7 @@ impl App {
                 self.accept_empty.clear();
                 self.accept_empty_pools.clear();
                 self.accept_empty_part.clear();
+                self.accept_empty_gone.clear();
                 self.accept_empty_seeds.clear();
                 self.accept_empty_boot.clear();
                 self.accept_luks_defaults.clear();
@@ -1361,7 +1388,7 @@ impl App {
     /// then on): TEXT asked on its own, YES its yes, the focus on No, Esc
     /// No.  Review plans again either way.
     fn accept_empty(&mut self, ui: &mut dyn Ui, dev: String, title: &str, text: &str, yes: &str) -> Go {
-        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, title), Clean::text(text, cap::PROBLEM));
+        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, title), Clean::text(text, NAMES_MAX + 2 * cap::PROBLEM));
         q.yes = o(yes);
         q.no = o(s::BTN_DONT);
         q.no_first = true;

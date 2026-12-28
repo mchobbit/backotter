@@ -155,6 +155,11 @@ impl Lack {
     pub fn empties(self) -> bool {
         matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
     }
+
+    /// Whether no backup of the system ever has it, mounted or not.
+    pub fn apart(self) -> bool {
+        matches!(self, Lack::UnmountedApart | Lack::OwnTree)
+    }
 }
 
 /// A LUKS2 volume bko-holt would make anew whose header metadata the
@@ -466,6 +471,8 @@ pub struct Problem {
     /// datasets that nothing mounted, by name.  No backup has them.  With a
     /// volume there is no `way`.
     pub datasets: Vec<String>,
+    /// Whether another mount hid one of those datasets.
+    pub hides: bool,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -523,6 +530,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         partitions: strs(p, "partitions"),
         datasets: p.arr_at(&["datasets"]).iter().filter_map(|d| st(d, "name")).collect(),
+        hides: p.arr_at(&["datasets"]).iter().any(|d| d.get_bool("hidden") == Some(true)),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),

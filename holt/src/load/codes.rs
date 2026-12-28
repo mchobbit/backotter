@@ -293,22 +293,22 @@ impl<C: Code> Coded<C> {
         }
     }
 
-    /// Adds the subject field KEY (replacing one given before).
+    /// Adds the subject field KEY (replacing one given before, in its place).
     pub fn with(mut self, key: &str, v: impl Into<Value>) -> Self {
         let v = v.into();
         match self.fields.iter_mut().find(|(k, _)| k == key) {
-            Some(slot) => slot.1 = v,
+            Some((_, old)) => *old = v,
             None => self.fields.push((key.to_string(), v)),
         }
         self
     }
 
     pub fn field(&self, key: &str) -> Option<&Value> {
-        self.fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     pub fn str_field(&self, key: &str) -> Option<&str> {
-        self.field(key).and_then(Value::as_str)
+        self.field(key)?.as_str()
     }
 
     /// `{"code", "text", fields...}`, as the documents carry it.
@@ -324,22 +324,21 @@ impl<C: Code> Coded<C> {
 
     /// `to_json`'s object read back (a plain string is an `other`, as
     /// before codes); a code this bko-holt doesn't know is `other` too.
+    /// None without a text.
     pub fn from_json(v: &Value) -> Option<Self> {
-        if let Some(t) = v.as_str() {
-            return Some(t.into());
+        // autorewritten
+        if let Some(text) = v.as_str() {
+            return Some(text.into());
         }
-        let kv = v.as_object()?;
-        let text = v.get("text")?.as_str()?;
-        let code = v
-            .get("code")
-            .and_then(Value::as_str)
-            .and_then(C::parse)
-            .unwrap_or(C::OTHER);
-        let mut x = Self::new(code, text);
-        for (k, f) in kv.iter().filter(|(k, _)| k != "code" && k != "text") {
-            x = x.with(k, f.clone());
+        let text = v.get_str("text")?;
+        let code = v.get_str("code").and_then(C::parse).unwrap_or(C::OTHER);
+        let mut coded = Self::new(code, text);
+        for (k, v) in v.as_object()? {
+            if k != "code" && k != "text" {
+                coded = coded.with(k, v.clone());
+            }
         }
-        Some(x)
+        Some(coded)
     }
 }
 

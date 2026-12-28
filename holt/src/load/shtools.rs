@@ -201,7 +201,11 @@ fn run_by(args: &[String]) -> &[String] {
 #[derive(Default)]
 struct Reader {
     text: Vec<char>,
+    /// The next character's place; past the text's end once something is
+    /// left open there.
     at: usize,
+    /// The words in a command's place, the script's own functions with them:
+    /// one may be used before the reader comes to its definition.
     words: Vec<String>,
     functions: Vec<String>,
     /// The here-documents begun on this line: their end's words.
@@ -209,20 +213,50 @@ struct Reader {
 }
 
 impl Reader {
+    /// Reads SCRIPT.  The one it stands in (a trap's code does) goes on
+    /// where it was.
     fn read(&mut self, script: &str) {
-        let (text, at) = (std::mem::take(&mut self.text), self.at);
-        self.text = script.chars().collect();
-        self.at = 0;
+        let text = std::mem::replace(&mut self.text, script.chars().collect());
+        let at = std::mem::take(&mut self.at);
         self.list();
         (self.text, self.at) = (text, at);
     }
 
+    /// The character N behind the next one; NUL past the end.  A script may
+    /// hold a NUL too, so only `at` tells whether the text is over.
     fn peek(&self, n: usize) -> char {
         self.text.get(self.at + n).copied().unwrap_or('\0')
     }
 
     fn on(&self, s: &str) -> bool {
         s.chars().enumerate().all(|(n, c)| self.peek(n) == c)
+    }
+
+    /// Past the characters that come next, as long as IS holds for them.
+    fn skip_while(&mut self, is: impl Fn(char) -> bool) {
+        let rest = self.text.iter().skip(self.at);
+        self.at += rest.take_while(|c| is(**c)).count();
+    }
+
+    fn blanks(&mut self) {
+        self.skip_while(|c| matches!(c, ' ' | '\t' | '\n'));
+    }
+
+    /// Past the here-documents the line just ended began.
+    fn skip_here(&mut self) {
+        // autorewritten
+        for end in std::mem::take(&mut self.here) {
+            while self.at < self.text.len() {
+                let from = self.at;
+                self.skip_while(|c| c != '\n');
+                let line = self.text[from..self.at].iter().copied();
+                self.at += 1;
+                // Tabs before the end's word are `<<-`'s.
+                if line.skip_while(|c| *c == '\t').eq(end.chars()) {
+                    break;
+                }
+            }
+        }
     }
 
     /// Commands up to the text's end, or past the `)` that ends them.
@@ -342,12 +376,6 @@ impl Reader {
         }
     }
 
-    fn blanks(&mut self) {
-        while matches!(self.peek(0), ' ' | '\t' | '\n') {
-            self.at += 1;
-        }
-    }
-
     /// Past a case's next pattern and its `)` (true), or its `esac`.
     fn pattern(&mut self) -> bool {
         self.blanks();
@@ -442,22 +470,6 @@ impl Reader {
             self.single();
         } else {
             self.at += 1;
-        }
-    }
-
-    /// Past the here-documents the line just ended began.
-    fn skip_here(&mut self) {
-        for end in std::mem::take(&mut self.here) {
-            while self.at < self.text.len() {
-                let line: String = self.text[self.at..]
-                    .iter()
-                    .take_while(|c| **c != '\n')
-                    .collect();
-                self.at += line.chars().count() + 1;
-                if line.trim_start_matches('\t') == end {
-                    break;
-                }
-            }
         }
     }
 }

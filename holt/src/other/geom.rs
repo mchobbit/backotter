@@ -7,6 +7,7 @@
 use crate::json::Value;
 use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
 use crate::load::commands::Cmd;
+use crate::load::unbacked::{Lack, Unbacked};
 use crate::mounts::FstabEntry;
 use crate::sys::Sys;
 
@@ -326,6 +327,47 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
         .collect()
 }
 
+/// The `unmounted` of V, a `FreeBSD` dump, for `only_copy`: each with what it
+/// is ("ufs \"old\""), and whether it is another system's.  None of any other's.
+pub(crate) fn lost(v: &Value) -> Vec<(Unbacked, String, bool)> {
+    let storage = v.get("storage").filter(|_| {
+        super::Family::of_layout(v) == Some(super::Family::FreeBsd)
+    });
+    let all = storage.map(unmounted).unwrap_or_default().into_iter();
+    all.map(|u| {
+        let (was, way) = if u.foreign {
+            ("it is another system's", None)
+        } else if u.shut {
+            ("it wasn't attached when the dump was made", Some("attach and mount it"))
+        } else if u.covered {
+            ("another mount covered it when the dump was made", Some("unmount what covers it"))
+        } else {
+            ("it was mounted nowhere when the dump was made", Some("mount it"))
+        };
+        let lost = Unbacked {
+            why: format!("{was}{}, so no backup of files has what is on it", u.line_said()),
+            mount: u.line.map(|(file, _)| file).unwrap_or_default(),
+            dev: u.dev,
+            lack: if u.covered { Lack::Hidden } else { Lack::Unmounted },
+            copy: "its only copy",
+            then: if u.foreign {
+                "erase it and leave its place EMPTY"
+            } else {
+                "erase it and make it anew, EMPTY"
+            }
+            .into(),
+            way: way.map(str::to_string),
+            accepted: if u.foreign {
+                "with its place left empty"
+            } else {
+                "with it made anew empty"
+            },
+        };
+        (lost, u.is, u.foreign)
+    })
+    .collect()
+}
+
 /// `dump`'s warning of the `unmounted` of STORAGE: at the restore it is too
 /// late.
 pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
@@ -540,6 +582,10 @@ impl crate::load::commands::Builder<'_> {
     pub(crate) fn beside_freebsd(&mut self, src: &str, ty: &str) -> bool {
         if self.fam != Some(super::Family::FreeBsd) || !foreign(ty) {
             return false;
+        }
+        // (For `only_copy`, as `format` has them.)
+        if self.closed_container(src) && !self.closed.iter().any(|x| x == src) {
+            self.closed.push(src.to_string());
         }
         let storage = self.layout.v.get("storage").cloned().unwrap_or(Value::Null);
         let its = unmounted(&storage).into_iter().find(|u| u.dev == src);
@@ -1175,6 +1221,14 @@ mod tests {
         };
         assert_eq!(unmounted(&storage("")).len(), 1);
         assert!(unmounted(&storage(r#", "stands_on": ["vtbd1p3", "vtbd0p3"]"#)).is_empty());
+        // One of whole disks, with the GPT in it: its partition's.
+        let whole = |from: &str| storage(&format!(r#", "source": "{from}", "stands_on": ["vtbd1", "vtbd0"]"#));
+        assert!(unmounted(&whole("/dev/mirror/gm0p3")).is_empty());
+        assert!(unmounted(&whole("/dev/ufs/root")).is_empty());
+        assert_eq!(unmounted(&whole("/dev/mirror/gm0p2")).len(), 1);
+        // Another partition's mirror stands on that disk too.
+        let other = r#", "source": "/dev/ufs/root", "stands_on": ["vtbd0p2", "vtbd0"]"#;
+        assert_eq!(unmounted(&storage(other)).len(), 1);
     }
 
     #[test]
@@ -1199,11 +1253,3 @@ mod tests {
         );
     }
 }
-        // One of whole disks, with the GPT in it: its partition's.
-        let whole = |from: &str| storage(&format!(r#", "source": "{from}", "stands_on": ["vtbd1", "vtbd0"]"#));
-        assert!(unmounted(&whole("/dev/mirror/gm0p3")).is_empty());
-        assert!(unmounted(&whole("/dev/ufs/root")).is_empty());
-        assert_eq!(unmounted(&whole("/dev/mirror/gm0p2")).len(), 1);
-        // Another partition's mirror stands on that disk too.
-        let other = r#", "source": "/dev/ufs/root", "stands_on": ["vtbd0p2", "vtbd0"]"#;
-        assert_eq!(unmounted(&storage(other)).len(), 1);

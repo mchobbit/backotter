@@ -437,9 +437,14 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
 - What another system has on the disk (Linux's ext4, btrfs, XFS, LUKS and LVM,
   Windows' NTFS and BitLocker, APFS) comes back as an empty partition of the
   same place, size and type: a backup made on FreeBSD hasn't its files, and
-  FreeBSD can't make it.  `dump` and `plan` warn of each by name: back it up from its own
-  system.  One that FreeBSD had mounted (ext4 by `ext2fs`) is refused, unless
-  `--accept-empty NAME` leaves it out.
+  FreeBSD can't make it.  `dump` and `plan` warn of each by name: back it up
+  from its own system.  One that FreeBSD had mounted (ext4 by `ext2fs`) is
+  refused, unless `--accept-empty NAME` leaves it out.
+- Onto the source's own disk, `load` refuses to erase the only copy of any of
+  those (what another system has, a UFS or FAT that nothing had mounted, a GELI
+  provider that wasn't attached) before it writes anything, unless
+  `--accept-empty NAME` says that it may go.  A UFS, FAT or GELI provider that an
+  earlier restore made there is asked about too, since it looks the same.
 - What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
   volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
   partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.

@@ -2244,6 +2244,81 @@ pub(super) mod tests {
         }
     }
 
+    /// The second review: a FreeBSD beside a Linux, restored onto its own disk
+    /// with --erase: the only copy of the Linux went with only a warning.  And a
+    /// UFS, a FAT or a GELI provider that nothing had mounted.  Onto a new disk
+    /// that has nothing of it the plan only warns.
+    #[test]
+    fn the_only_copy_on_the_sources_own_disk() {
+        use crate::load::{Parsed, commands, layout::Layout, target::Mapping, unbacked};
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        let mut ntfs = vec![0u8; 65536];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+        ntfs[13] = 8;
+        ntfs[0x28..0x30].copy_from_slice(&8000u64.to_le_bytes());
+        ntfs[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        ntfs[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let size = (8150 - 40 + 1) * 512;
+        for (what, on, refused) in [
+            ("ext4", probe::ext::sample::image(4, 0x40, 0, "linux"), true),
+            ("xfs", probe::xfs::sample::image("linux"), true),
+            ("btrfs", probe::btrfs::sample::image("linux", 1), true),
+            ("ntfs", ntfs, true),
+            ("crypto_LUKS", probe::luks::sample::luks2_plain(ID, ""), true),
+            ("linux_raid_member", probe::md::sample::v1(1 << 20, 4096, "pc:0", 1, 0, 0), true),
+            ("LVM2_member", probe::lvm::sample::pv(4096, 1 << 20), true),
+            ("ufs", probe::ufs::sample::image("old"), true),
+            ("geli", probe::geli::sample::guest(size), true),
+            ("swap", probe::misc::sample::swap(256, ""), false),
+        ] {
+            let mut img = gpt_disk(1, &[("0fc63daf-8483-4772-8e79-3d69d8477de4", 40, 8150)]);
+            let n = on.len().min(size);
+            img[40 * 512..40 * 512 + n].copy_from_slice(&on[..n]);
+            let part = img[40 * 512..8151 * 512].to_vec();
+            let (t, r, _) = uefi_ufs("fbsd-own", "/dev/vtbd0p2", Some((img.clone(), "")));
+            t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+            t.file("/dev/vtbd1p1", part);
+            let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+            let answers = r.answers.clone();
+            let (v, _, _) = dump_and_plan(&t, r);
+            let its = v.at(&["storage", "disks", "1", "partitions", "0", "content", "type"]);
+            assert_eq!(its.and_then(Value::as_str), Some(what));
+            let l = Layout::from_json(v).unwrap();
+            // The disk now: as it was, or new and empty.
+            let said = |img: &[u8], more: &[&str]| -> Vec<crate::load::codes::Problem> {
+                t.file("/dev/vtbd1", img.to_vec());
+                if img.iter().all(|b| *b == 0) {
+                    std::fs::remove_file(t.p("/dev/vtbd1p1")).unwrap();
+                }
+                let mut r = crate::sys::FakeRunner::default();
+                r.answers.clone_from(&answers);
+                let sys = Sys::new(t.root(), Box::new(r.with("mount -p", "")), true);
+                let args = ["l.json", "--map", "vtbd1=vtbd1", "--erase", "vtbd1"].iter().chain(more).map(|a| (*a).to_string());
+                let Ok(Parsed::Run(o)) = crate::load::parse_args(&args.collect::<Vec<_>>()) else {
+                    unreachable!()
+                };
+                let pairs = vec![("vtbd1".to_string(), "vtbd1".to_string())];
+                let m = Mapping { pairs, ..Mapping::default() };
+                let b = commands::build(&l, &o, &m);
+                assert!(!b.problems.iter().any(|p| p.contains("--accept-empty")), "{:?}", b.problems);
+                let fam = Some(Family::FreeBsd);
+                let system = crate::other::load::scan(&sys, Family::FreeBsd, &o, &[]);
+                unbacked::only_copy_problems(fam, &l, &o, &sys, &system, &m, &b)
+            };
+            let p = said(&img, &[]);
+            assert_eq!(p.len(), usize::from(refused), "{what}: {p:?}");
+            for p in &p {
+                assert!(p.starts_with("vtbd1p1: ") && p.contains("/dev/vtbd1p1 right now"), "{what}: {p}");
+                assert!(p.contains("only copy") && p.contains("--accept-empty vtbd1p1"), "{what}: {p}");
+            }
+            if refused {
+                assert!(said(&img, &["--accept-empty", "vtbd1p1"]).is_empty(), "{what}");
+            }
+            assert!(said(&vec![0; img.len()], &[]).is_empty(), "{what}");
+        }
+    }
+
     /// A data disk mounted by hand where fstab has a noauto line for the ESP:
     /// its files went onto the ESP.  With nothing mounted there, the ESP is
     /// (the boot stage needs it).

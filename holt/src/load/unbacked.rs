@@ -1693,7 +1693,8 @@ pub(crate) fn only_copy_problems(
     built: &Built,
 ) -> Vec<Problem> {
     let (mut out, mut lvs) = (Vec::new(), Vec::new());
-    if built.unbacked.is_empty() && built.closed.is_empty() {
+    let beside = crate::other::geom::lost(&layout.v);
+    if built.unbacked.is_empty() && built.closed.is_empty() && beside.is_empty() {
         return out;
     }
     let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
@@ -1703,6 +1704,12 @@ pub(crate) fn only_copy_problems(
     let wiped = wiped(layout, sys, system, mapping);
     if wipes {
         out.extend(closed_problems(fam, layout, opts, sys, &wiped, built));
+    }
+    for (x, is, foreign) in &beside {
+        let said = built.closed.contains(&x.dev) || opts.accept_empty.contains(&x.dev);
+        if !said && !super::left_out::is(layout, &x.dev) {
+            out.extend(freebsd_lost(fam, layout, sys, &wiped, wipes, (x, is, *foreign)));
+        }
     }
     let apart = apart::all(layout);
     for x in &built.unbacked {
@@ -1775,6 +1782,76 @@ pub(crate) fn only_copy_problems(
     }
     out.extend(as_one(lvs));
     out
+}
+
+/// `only_copy_problems`' problem for X of a `FreeBSD` dump (`geom::lost`: what
+/// it IS, whether it is FOREIGN), where a target of WIPED holds it right now,
+/// or its place there can't be read.  By its type and UUID; what has none (a
+/// GELI provider, BitLocker) by its place on its own disk, unless that is known
+/// to be another.  Load makes nothing that is FOREIGN, so that is what the dump
+/// found; a UFS or a GELI provider may be an earlier restore's.  WIPES: the
+/// partition stage runs, else format alone.
+fn freebsd_lost(
+    fam: Option<Family>,
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    wipes: bool,
+    (x, is, foreign): (&Unbacked, &str, bool),
+) -> Option<Problem> {
+    let src = &x.dev;
+    let c = layout.content(src)?;
+    let (ty, uuid) = (s(c, "type")?, s(c, "uuid"));
+    if !(wipes || matches!(ty.as_str(), "ufs" | "vfat" | "msdos")) {
+        return None;
+    }
+    let d = disk_of(layout, src)?;
+    let same_id = |here: &str| uuid.as_ref().is_none_or(|u| u.eq_ignore_ascii_case(here));
+    let twin = |o: &Disk| uuid.is_none() || had(layout, o, c);
+    let known = std::cell::Cell::new(false);
+    let (held, unread) = look_everywhere(fam, sys, (d, src), wiped, twin, |here, f| {
+        if here.kind != ty || !same_id(here.uuid.as_deref().unwrap_or_default()) {
+            return None;
+        }
+        known.set(true);
+        if foreign {
+            return Some(FOUND);
+        }
+        as_dumped(&ty, x.lack, false, c, &here.to_json(), f)
+    });
+    let begins = d.parts.iter().find(|p| p.name == *src);
+    let begins = begins.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
+    let there = |t: &TargetDisk, n: &str| {
+        let part = t.parts.iter().find(|p| p.name == n);
+        !super::target::other_disk(d, &t.b) && part.and_then(|p| p.start_sectors) == begins
+    };
+    let held = held.into_iter().find(|(t, n, _)| uuid.is_some() || there(t, n));
+    let held = held.or_else(|| {
+        let id = uuid.as_ref().filter(|_| !known.get())?;
+        let mut all = wiped.iter().filter(|(o, _)| o.name == d.name || !twin(o));
+        let (t, n) = all.find_map(|(_, t)| Some((*t, scanned(t, &ty, id)?)))?;
+        Some((t, n, if foreign { FOUND } else { UNSURE }))
+    });
+    let (dev, accepted) = (src, x.accepted);
+    Some(if let Some((t, n, found)) = held {
+        let on = t.path();
+        let text = format!(
+            "{dev}: its {is} is on /dev/{n} right now{}, but {}; {}",
+            found.says,
+            x.reason(found.sure),
+            x.todo(dev, &on, found.sure)
+        );
+        let p = x.problem(text, dev, t, &ty);
+        if found.sure { p } else { p.with("undated", true) }
+    } else {
+        let (t, why) = unread.filter(|_| !known.get())?;
+        let on = t.path();
+        let text = format!(
+            "{dev}: {why}, so it isn't known whether its {is} is still on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+            x.reason(false)
+        );
+        x.problem(text, dev, t, &ty).with("unread", why.as_str())
+    })
 }
 
 /// An LV that `only_copy_problems` refuses.
@@ -1978,7 +2055,11 @@ fn closed_problems(
         };
         let path = t.path();
         // (Opened, no backup of such a system has it either.)
+        let foreign = layout.device(src).and_then(|x| crate::other::geom::foreign_on(&layout.v, x));
         let way = match crate::covered::tree_of(&layout.v) {
+            _ if foreign.is_some() => format!(
+                "it is another system's: back up what it holds from there (or copy it off) before restoring onto {path}, or restore onto another disk, or"
+            ),
             None => format!(
                 "{way} and mount what it holds, then dump and back up again (or copy off what it holds) before restoring onto {path}, or"
             ),
@@ -2354,6 +2435,7 @@ impl Builder<'_> {
                 .iter()
                 .any(|x| x.made && x.names.iter().any(|n| n == dev))
             || super::seeds::is_seed(&self.layout.v, dev)
+            || crate::other::geom::lost(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
     }
 
     /// The same of what is beside an own tree.

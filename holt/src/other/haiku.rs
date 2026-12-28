@@ -275,71 +275,63 @@ pub fn target_path(d: &Disk, t: &str, n: u32) -> String {
 /// Haiku has other names for them, on a disk with an entry it doesn't count
 /// before a used one, or with logical partitions.
 fn misnumbered(v: &Value, d: &Disk) -> bool {
+    // autorewritten
     let Some(table) = &d.table else {
         return false;
     };
-    let said =
+    // The dump keeps an odd boot flag only in its table's problems, in
+    // parttable.rs's words.
+    let problems =
         device_in(v, &d.name).map_or(&[][..], |x| x.arr_at(&["partition_table", "problems"]));
-    let flag = |n: u32| {
+    let sound_flag = |n: u32| {
         let odd = format!("entry {n} has boot flag ");
-        !said
+        !problems
             .iter()
-            .any(|p| p.as_str().is_some_and(|p| p.starts_with(&odd)))
+            .filter_map(Value::as_str)
+            .any(|p| p.starts_with(&odd))
     };
     let (gpt, end) = (table.kind == TableKind::Gpt, d.size_bytes / d.sector_size);
     let entries = layout_entries(d, |p| {
-        shown(gpt, p.start_lba, p.sectors, flag(p.number), end)
+        shown(gpt, p.start_lba, p.sectors, sound_flag(p.number), end)
     });
-    let all = |leaf: &dyn Fn(u32) -> String| -> Vec<String> {
-        let parts = d.parts.iter();
-        parts
-            .map(|p| format!("{}_{}", d.name, leaf(p.number)))
-            .collect()
-    };
-    let older = all(&|n| n.saturating_sub(1).to_string());
-    let haikus = all(&|n| leaf(&entries, n).unwrap_or_else(|| format!("part{n}")));
-    older != haikus && d.parts.iter().zip(&older).all(|(p, n)| p.name == *n)
+    let older = |p: &Part| p.number.saturating_sub(1).to_string();
+    let named_so = |p: &Part| p.name == format!("{}_{}", d.name, older(p));
+    let wrong = |p: &Part| leaf(&entries, p.number) != Some(older(p));
+    d.parts.iter().all(named_so) && d.parts.iter().any(wrong)
 }
 
 /// The plan's problems with a Haiku dump's partitions: an older bko-holt's
 /// wrong names (`misnumbered`); and / on a logical partition: write-table
 /// writes none, and would stop with the disk wiped.
 pub fn layout_problems(l: &Layout) -> Vec<Problem> {
+    // autorewritten
     if Family::of_layout(&l.v) != Some(Family::Haiku) {
         return Vec::new();
     }
     let root = l
         .arr(&["storage", "fstab"])
         .iter()
-        .find(|e| e.get("file").and_then(Value::as_str) == Some("/"))
-        .and_then(|e| e.get("resolves_to")?.as_str());
-    let mut out = Vec::new();
-    for d in &l.disks {
+        .find(|e| e.get_str("file") == Some("/"))
+        .and_then(|e| e.get_str("resolves_to"));
+    let problem = |d: &Disk| {
         if misnumbered(&l.v, d) {
-            out.push(
-                Problem::new(
-                    ProblemCode::LayoutInconsistent,
-                    format!(
-                        "{}: an older bko-holt made this dump and misnumbered this disk's partitions: dump and back up again with this bko-holt; if the machine is gone, the files are still in the backup and can be restored by hand",
-                        d.name
-                    ),
-                )
-                .with("dev", &d.name),
+            let text = format!(
+                "{}: an older bko-holt made this dump and misnumbered this disk's partitions: dump and back up again with this bko-holt; if the machine is gone, the files are still in the backup and can be restored by hand",
+                d.name
             );
-        } else if let Some(p) = d.parts.iter().find(|p| p.logical && root == Some(&p.name)) {
-            out.push(
-                Problem::new(
-                    ProblemCode::Unsupported,
-                    format!(
-                        "{}: Haiku is on a logical partition ({}), and load can't make an extended one on Haiku, so the restore would stop there with the disk wiped: move Haiku to a primary partition, then dump and back up again",
-                        d.name, p.name
-                    ),
-                )
-                .with("disk", &d.name),
-            );
+            return Some(Problem::new(ProblemCode::LayoutInconsistent, text).with("dev", &d.name));
         }
-    }
-    out
+        let p = d
+            .parts
+            .iter()
+            .find(|p| p.logical && root == Some(&p.name))?;
+        let text = format!(
+            "{}: Haiku is on a logical partition ({}), and load can't make an extended one on Haiku, so the restore would stop there with the disk wiped: move Haiku to a primary partition, then dump and back up again",
+            d.name, p.name
+        );
+        Some(Problem::new(ProblemCode::Unsupported, text).with("disk", &d.name))
+    };
+    l.disks.iter().filter_map(problem).collect()
 }
 
 /// df's volumes: (mount point, file system type, device).

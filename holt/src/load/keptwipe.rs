@@ -60,26 +60,38 @@ pub(crate) fn ends(s: Stage, mounted: bool) -> bool {
 /// Assemble's first step where it clears any of KEPT: all of them are
 /// looked at before the first is touched.  One that is open (a holder in
 /// SYSFS, /sys but in tests) stops the stage, and so does one that has a
-/// LUKS header, unless MARK (`emptied_marker`) is there.  It relies on the
-/// partition stage zeroing each partition's first 4 MiB: after it there's
-/// no header until assemble writes one, and only an assemble that failed
-/// leaves one beside MARK.  What isn't there yet (on an md array or an LV
-/// this stage makes) is passed over.
+/// LUKS header, unless MARK (`emptied_marker`) is there.
+///
+/// It relies on the partition stage zeroing each partition's first 4 MiB:
+/// after it there's no header until assemble writes one, and only an
+/// assemble that failed leaves one beside MARK.
 pub(crate) fn guard(kept: &[KeptWipe], sysfs: &str, mark: &str) -> Cmd {
+    // autorewritten
     let devs: Vec<String> = kept.iter().map(|k| shell_quote(&k.dev)).collect();
-    let (sysfs, mark) = (shell_quote(sysfs), shell_quote(mark));
-    Cmd::new(&[
-        "sh",
-        "-c",
-        &format!(
-            "for d in {}; do [ -e \"$d\" ] || continue; b=$(basename \"$(readlink -f \"$d\")\"); \
-for h in {sysfs}/class/block/\"$b\"/holders/*; do [ ! -e \"$h\" ] || {{ echo \"$d is open (${{h##*/}}): no container was cleared\" >&2; exit 1; }}; done; \
-[ -e {mark} ] || [ \"$(dd if=\"$d\" bs=4 count=1 2>/dev/null | tr -d '\\0')\" != LUKS ] || {{ echo \"$d has a LUKS header, and {} isn't there to say that nothing was restored into it: no container was cleared\" >&2; exit 1; }}; done",
-            devs.join(" "),
-            mark.replace('\'', ""),
+    let mark = shell_quote(mark);
+    let script = format!(
+        concat!(
+            "for d in {devs}; do ",
+            // What isn't there yet (on an md array or an LV this stage makes)
+            // is passed over.
+            r#"[ -e "$d" ] || continue; "#,
+            // The holders are under the kernel's name: dm-N for a
+            // /dev/mapper link.  (With none, the glob names no file.)
+            r#"b=$(basename "$(readlink -f "$d")"); "#,
+            r#"for h in {sysfs}/class/block/"$b"/holders/*; do "#,
+            r#"[ ! -e "$h" ] || {{ echo "$d is open (${{h##*/}}): no container was cleared" >&2; exit 1; }}; "#,
+            "done; ",
+            r#"[ -e {mark} ] || [ "$(dd if="$d" bs=4 count=1 2>/dev/null | tr -d '\0')" != LUKS ] || "#,
+            r#"{{ echo "$d has a LUKS header, and {mark_name} isn't there to say that nothing was restored into it: no container was cleared" >&2; exit 1; }}; "#,
+            "done",
         ),
-    ])
-    .why("the containers whose header is kept: all of them closed, and emptied by the partition stage, before any is cleared")
+        devs = devs.join(" "),
+        sysfs = shell_quote(sysfs),
+        mark = mark,
+        // (It stands in double quotes there.)
+        mark_name = mark.replace('\'', ""),
+    );
+    Cmd::new(&["sh", "-c", &script]).why("the containers whose header is kept: all of them closed, and emptied by the partition stage, before any is cleared")
 }
 
 /// Why a run that would run WOULD may not run assemble over the containers

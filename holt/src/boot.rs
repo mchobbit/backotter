@@ -11,6 +11,7 @@ use crate::sys::Sys;
 mod gentoo_bls;
 mod packages;
 pub(crate) use packages::*;
+pub(crate) mod soplos;
 
 // --- Shell-ish text -------------------------------------------------------------
 
@@ -1828,6 +1829,24 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
     o.set("evidence", why).build()
 }
 
+/// The file that the last start booted, by `EFI_BOOT` (`crate::efi::boot_json`):
+/// that of `BootCurrent`'s entry.  In a source the stick opened, the firmware
+/// booted the stick: what its boot left (`BootCurrent`, `LoaderInfo`, shim's
+/// MOK variables) isn't the system's.  NVRAM's boot entries for the system's
+/// own ESPs are (`offline_boot_file`).
+fn started_file(sys: &Sys, efi_boot: &Value, esp_devs: &[String]) -> Option<String> {
+    if sys.offline_source() {
+        return offline_boot_file(efi_boot, esp_devs);
+    }
+    let cur = efi_boot.get("boot_current").and_then(Value::as_str)?;
+    efi_boot
+        .get("entries")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|e| e.get("number").and_then(Value::as_str) == Some(cur))
+        .and_then(|e| e.get("file").and_then(Value::as_str).map(str::to_string))
+}
+
 /// The file of the first boot entry in NVRAM's `BootOrder` (EFI_BOOT,
 /// `crate::efi::boot_json`) whose partition is one of ESP_DEVS, the
 /// system's own ESPs: in a source the stick opened, what the firmware
@@ -2081,27 +2100,9 @@ pub(crate) fn boot_json(
         sd_boot = systemd_boot_json(sys, "/boot");
         sd_boot_at = sd_boot.as_ref().map(|_| "/boot".to_string());
     }
-    let current_file = efi_boot
-        .get("boot_current")
-        .and_then(Value::as_str)
-        .and_then(|cur| {
-            efi_boot
-                .get("entries")
-                .and_then(Value::as_array)?
-                .iter()
-                .find(|e| e.get("number").and_then(Value::as_str) == Some(cur))
-                .and_then(|e| e.get("file").and_then(Value::as_str).map(str::to_string))
-        });
-    // In a source the stick opened, the firmware booted the stick: what
-    // its boot left (BootCurrent, LoaderInfo, shim's MOK variables) isn't
-    // the system's.  NVRAM's boot entries for the system's own ESPs are.
     let offline = sys.offline_source();
     let esp_devs: Vec<String> = esps.iter().map(|(d, _)| d.clone()).collect();
-    let current_file = if offline {
-        offline_boot_file(&efi_boot, &esp_devs)
-    } else {
-        current_file
-    };
+    let current_file = started_file(sys, &efi_boot, &esp_devs);
     let ev = Evidence {
         uefi: crate::efi::machine_is_uefi(sys, &efi_boot, &mbr_codes, &esp_devs),
         current_file,

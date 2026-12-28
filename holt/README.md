@@ -191,7 +191,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   Nitrux 7 (its Calamares layout with UEFI boot, NX Overlayroot on or off: the real XFS root read
   where overlayroot mounts it, never the tmpfs upper, restored with nothing regenerated;
   refused while NUTS applies an update; `src/nitrux.rs`, `src/load/nitrux.rs`, docs/design/nitrux.md),
-  Gentoo Linux, MocaccinoOS (luet, mocaccino-dracut, GRUB from a LUKS1 root), PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
+  Gentoo Linux, MocaccinoOS (luet, mocaccino-dracut, GRUB from a LUKS1 root), PikaOS 4, Kali Linux,
+  Soplos Linux (every edition, Debian testing underneath: dracut, with GRUB, systemd-boot or Limine, plain or a LUKS2 root;
+  written from its sources, not yet tested on an install; `src/boot/soplos.rs`, docs/design/soplos-support.md), KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
   docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
   docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
   erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
@@ -742,6 +744,18 @@ hand, then `--only boot`.
   so load re-keys them as crypttab's; `key_type` is the container's own
   or the top-level `cryptsetup_key_type`, and a container with one
   (gpg's) needs --key-file.
+- `boot.soplos`, on Soplos Linux only (`src/boot/soplos.rs`): `refused`,
+  why `load` refuses its boot loader's setup (the text is in
+  `restore_refused` too; null when it doesn't); `images`, the initramfs
+  images `load` remakes, /boot's `initrd.img-K` first, then those on the FAT
+  that systemd-boot's entries or Limine use: `version`, `path`, `fat` (on a
+  FAT), `modules` (the kernel's are there) and `copy_of` (/boot's image, when
+  it is the same byte for byte); and `limine`, with Limine only: the `fat`'s
+  mount point, the system's folder there (`name`), its `conf`, and by BIOS
+  the `disk` the FAT is on, its BIOS boot partition's number (`bios_part`,
+  GPT) and the disk's name in install.conf (`conf_disk`), which can be out of
+  date.  `boot.loader` is then the loader that Soplos's own files and the last
+  start say.
 - `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite,
   Aurora, openKylin): the booted deployment, every deployment, the loader entries
   and the deployment each leads to, composefs's and the repository's

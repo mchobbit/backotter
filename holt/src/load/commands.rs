@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
 /// with Debian's --force-extra-removable).
-const DEBIAN_GRUB_IDS: [&str; 11] = [
+const DEBIAN_GRUB_IDS: [&str; 12] = [
     "debian",
     "ubuntu",
     "linuxmint",
@@ -39,6 +39,7 @@ const DEBIAN_GRUB_IDS: [&str; 11] = [
     "peppermint",
     // TUXEDO OS 24.04 (docs/design/tuxedo.md): Ubuntu 24.04's GRUB 2.12.
     "tuxedo",
+    "soplos",
 ];
 
 /// Of those, the ones whose GRUB is Ubuntu's, for a dump that has no
@@ -1332,7 +1333,7 @@ fn efi_dir_of(f: &str) -> Option<String> {
 
 /// Whether FILES, an ESP's file list in the dump, has a file under EFI/DIR
 /// whose path ends in END (lower case).
-fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
+pub(super) fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
     files.iter().filter_map(|f| s(f, "path")).any(|p| {
         p.to_ascii_lowercase().ends_with(end)
             && efi_dir_of(&p).is_some_and(|d| d.eq_ignore_ascii_case(dir))
@@ -1350,12 +1351,12 @@ fn installers_efi_dir(dir: &str) -> bool {
 }
 
 /// What to do when this system, its directory EFI/OWN, doesn't start.
-fn own_first_fix(own: &str) -> String {
+pub(super) fn own_first_fix(own: &str) -> String {
     format!("choose EFI/{own}'s entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)")
 }
 
 /// Whose loader a boot entry starts (`Builder::loader_of`).
-enum Loader<'a> {
+pub(super) enum Loader<'a> {
     /// This system's.
     Own,
     /// The one in this directory under EFI/, another system's, on this ESP.
@@ -2752,7 +2753,7 @@ pub(crate) const DRACUT_ONE_IMAGE: &str = dracut_one_image!("", "");
 /// dracut writes its image under its umask 077, so it comes out 0600 where
 /// the restored one (installkernel's) was 0644.  Only a regular file IMAGE
 /// (not a link) is read; with none, dracut's mode stays.  A failed chown or
-/// chmod is the script's failure.  Gentoo's alone (`gentoo_initramfs`):
+/// chmod is the script's failure.  Gentoo's (`gentoo_initramfs`) and Soplos's:
 /// the other users of `DRACUT_ONE_IMAGE` keep it as it is.
 pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str = dracut_one_image!(
     "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
@@ -14334,7 +14335,14 @@ impl Builder<'_> {
         let openmandriva = self.is_openmandriva();
         let solus = self.solus_cbm();
         let truenas = self.truenas().is_some();
-        if let Some(why) = self.foreign_package_list() {
+        let soplos = self.is_soplos();
+        let refused = self.soplos_refused();
+        if soplos && refused.is_none() {
+            self.soplos_notes();
+        }
+        if let Some(why) = &refused {
+            self.problems.push(why.clone());
+        } else if let Some(why) = self.foreign_package_list() {
             self.problems.push(why);
         } else if truenas {
             // Each boot environment's initrd came back with it (the truenas
@@ -14361,6 +14369,9 @@ impl Builder<'_> {
             out.extend(cmds);
         } else if store.is_none() && self.mkinitrd_rh_images_of_dracut() {
             let cmds = self.dracut_initrd_images(&t);
+            out.extend(cmds);
+        } else if soplos && self.layout.str_at(&["boot", "initramfs", "generator"]) == Some("dracut") {
+            let cmds = self.soplos_images(&t);
             out.extend(cmds);
         } else if let Some(why) = self.no_initramfs_generator().filter(|_| store.is_none()) {
             self.problems.push(why);
@@ -14391,6 +14402,13 @@ impl Builder<'_> {
             .and_then(Value::as_bool)
             == Some(true);
         match (loader.as_str(), uefi) {
+            // A Soplos that load refuses (said above): no loader.
+            _ if refused.is_some() => {}
+            // Soplos's other two loaders (load/soplos.rs); its GRUB is Debian's.
+            ("systemd-boot", true) | ("limine", _) if soplos => {
+                let cmds = self.soplos_loader(&t, &loader);
+                out.extend(cmds);
+            }
             // Proxmox VE on ZFS root: proxmox-boot-tool owns the ESPs, which
             // nothing mounts and the archive doesn't hold; it rebuilds them
             // (docs/design/proxmox.md, decision 3), whatever the loader.
@@ -16928,7 +16946,7 @@ impl Builder<'_> {
     }
 
     /// The files of GRUB's ESP (`grub_esp`), as the dump listed them.
-    fn grub_esp_files(&self) -> &[Value] {
+    pub(super) fn grub_esp_files(&self) -> &[Value] {
         self.layout
             .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
     }
@@ -17107,7 +17125,8 @@ impl Builder<'_> {
     /// fallback's directory is picked when no name tells (elementary's,
     /// `esp_bootloader_id`).  The names, in its order: Calamares's label,
     /// the os-release ID (for LMDE "debian" ahead of it: its GRUB doesn't
-    /// work from a stale EFI/linuxmint, `esp_bootloader_id`),
+    /// work from a stale EFI/linuxmint, `esp_bootloader_id`; for Soplos its
+    /// edition's, `soplos_efi_dir`),
     /// `GRUB_DISTRIBUTOR`'s first word; and "ubuntu" for `EFI_UBUNTU_IDS`
     /// but LMDE.  After it, the names themselves, there or not: the
     /// installer's directory and the one grub-install makes of
@@ -17130,6 +17149,7 @@ impl Builder<'_> {
                 .filter(|d| d.contains([' ', '/', '(', ')']))
                 .map(calamares_efi_label),
             lmde.then(|| "debian".to_string()),
+            self.soplos_efi_dir(),
             os.map(str::to_string),
             distributor
                 .and_then(|d| d.split_whitespace().next())
@@ -17188,6 +17208,8 @@ impl Builder<'_> {
         }
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
+            // Its own: Debian's EFI/debian is another system's to it.
+            Some("soplos") => &["soplos"],
             Some("artix" | "cachyos" | "endeavouros" | "garuda" | "manjaro") => &["arch"],
             _ if self.grub_install_is_ubuntus() => &["ubuntu"],
             _ if self.grub_install_is_debians() => &["debian"],
@@ -17209,15 +17231,16 @@ impl Builder<'_> {
 
     /// Whose loader the boot entry E starts on the restored machine, by its
     /// partition and path.  OWNS: this system's directories
-    /// (`own_efi_dirs`); load writes GRUB to the first, on GRUB's ESP, and,
-    /// if WRITTEN, to the fallback there.  Any other file goes by the list of
+    /// (`own_efi_dirs`); load writes GRUB to the first, on GRUB's ESP (but
+    /// not where `soplos_loader_kept`), and, if WRITTEN, to the fallback
+    /// there.  Any other file goes by the list of
     /// the entry's own ESP: by its directory, or for one in EFI/BOOT by the
     /// directories that have a byte copy of it.  None: the entry's ESP
     /// doesn't have the file, so the firmware goes on to the next; load
     /// doesn't make the entry again (its partition is on no disk); or a disk
     /// that holds something has no target (the plan is refused), so what is
     /// restored, another system's menu too, isn't known yet.
-    fn loader_of(&self, e: &Value, owns: &[String], written: bool) -> Option<Loader<'_>> {
+    pub(super) fn loader_of(&self, e: &Value, owns: &[String], written: bool) -> Option<Loader<'_>> {
         let norm = super::efidedupe::norm_path;
         let path = norm(&s(e, "file")?);
         let part = e.at(&["partition", "device"])?.as_str()?;
@@ -17232,7 +17255,7 @@ impl Builder<'_> {
         let esps = self.layout.arr(&["boot", "esps"]);
         let i = esps.iter().position(on);
         if i.is_some_and(|i| i.to_string() == self.grub_esp())
-            && (efi_dir_of(&path).is_some_and(|d| d.eq_ignore_ascii_case(&owns[0]))
+            && (efi_dir_of(&path).is_some_and(|d| d.eq_ignore_ascii_case(&owns[0]) && !self.soplos_loader_kept())
                 || (written && path == norm(self.boot_names().fallback)))
         {
             return Some(Loader::Own);
@@ -17367,14 +17390,19 @@ impl Builder<'_> {
     /// The boot entry load would make for this system's own loader,
     /// EFI/OWN's shim (GRUB with no shim there) on GRUB's ESP, labelled OWN
     /// as grub-install labels it; its loader; and the command that makes it,
-    /// first in the boot order.  None: GRUB's ESP is no partition of the
-    /// layout's disks (an md array).
-    fn own_entry(&self, own: &str) -> Option<(Value, String, String)> {
+    /// first in the boot order.  For Soplos's other two loaders, theirs
+    /// (`soplos_loader_file`).  None: GRUB's ESP is no partition of the
+    /// layout's disks (an md array), or hasn't that file.
+    pub(super) fn own_entry(&self, own: &str) -> Option<(Value, String, String)> {
         let (disk, p) = self.grub_esp_part()?;
         let (part, num) = (&p.name, p.number);
         let names = self.boot_names();
         let shim = dir_has(self.grub_esp_files(), own, &format!("/{}", names.shim));
-        let img = if shim { names.shim } else { names.grub };
+        let kept = self.soplos_loader_file(own);
+        let img = kept.unwrap_or(if shim { names.shim } else { names.grub });
+        if kept.is_some_and(|f| !dir_has(self.grub_esp_files(), own, &format!("/{}", f.to_ascii_lowercase()))) {
+            return None;
+        }
         let path = format!("\\EFI\\{own}\\{img}");
         let str = |x: &str| Value::Str(x.to_string());
         let made = Value::Obj(vec![
@@ -17390,7 +17418,7 @@ impl Builder<'_> {
     /// Whose the fallback loader on GRUB's ESP is, as `loader_of` has it for
     /// a boot entry that names it.  None: there is none, or that ESP is no
     /// partition of the layout's.
-    fn fallback_loader(&self, owns: &[String], written: bool) -> Option<Loader<'_>> {
+    pub(super) fn fallback_loader(&self, owns: &[String], written: bool) -> Option<Loader<'_>> {
         let esps = self.layout.arr(&["boot", "esps"]);
         let part = s(esps.get(self.grub_esp().parse::<usize>().ok()?)?, "device")?;
         let entry = Value::Obj(vec![
@@ -17613,7 +17641,7 @@ impl Builder<'_> {
     /// firmware starts then, is such a loader.  This part isn't from the
     /// user's decision above (docs/design/vitruvian.md).  Where it is only a
     /// "may", `vitruvian_start` warns.
-    fn put_own_first(&mut self, owns: &[String], written: bool, passed_over: bool) -> Option<String> {
+    pub(super) fn put_own_first(&mut self, owns: &[String], written: bool, passed_over: bool) -> Option<String> {
         let own = &owns[0];
         let entries = self.layout_entries();
         let numbered = |n: &str| entries.iter().copied().find(|e| s(e, "number").as_deref() == Some(n));
@@ -17947,7 +17975,7 @@ impl Builder<'_> {
         })
     }
 
-    fn store_removable(&self, img: &str) -> Vec<Cmd> {
+    pub(super) fn store_removable(&self, img: &str) -> Vec<Cmd> {
         if !self.opts.removable {
             return Vec::new();
         }
@@ -18140,7 +18168,7 @@ impl Builder<'_> {
     }
 
     /// The source's `BootOrder`.
-    fn boot_order(&self) -> Vec<String> {
+    pub(super) fn boot_order(&self) -> Vec<String> {
         self.layout
             .arr(&["boot", "efi", "boot_order"])
             .iter()
@@ -18149,7 +18177,7 @@ impl Builder<'_> {
     }
 
     /// The source's boot entries on the layout's own disks.
-    fn layout_entries(&self) -> Vec<&Value> {
+    pub(super) fn layout_entries(&self) -> Vec<&Value> {
         let on_layout = |e: &&Value| {
             e.at(&["partition", "device"])
                 .and_then(Value::as_str)
@@ -18263,7 +18291,7 @@ impl Builder<'_> {
         }
         let (found, fallback, _) = self.esp_loader_dirs();
         let Some((first_found, _)) = found.first() else {
-            return "debian".into();
+            return self.soplos_efi_dir().unwrap_or_else(|| "debian".into());
         };
         if found.len() == 1 {
             return first_found.clone();
@@ -18332,6 +18360,11 @@ impl Builder<'_> {
         //    is stale, and an EFI/ubuntu another system's, with that file
         //    or without.
         if let Some(id) = named(&all, "debian").filter(|_| self.is_lmde()) {
+            return id;
+        }
+        //    Soplos's is its edition's name; EFI/soplos beside it is what a
+        //    grub-install without --bootloader-id made.
+        if let Some(id) = self.soplos_efi_dir().and_then(|e| named(&all, &e)) {
             return id;
         }
         if let Some(id) = self

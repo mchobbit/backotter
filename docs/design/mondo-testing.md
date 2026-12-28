@@ -79,8 +79,8 @@ That is 62 restores and about 39 hours of guest time.  Allow twice that for
 failures.  Mostly two run at once, one each on chopin and cinqcent: only small
 guests fit the other hosts.
 
-**What Mondo can back up**, of the 69 Linux systems bko-holt supports, by
-reading its source: 37 as it is, 14 with a workaround, 18 not at all.  The 18
+**What Mondo can back up**, of the 72 Linux systems bko-holt supports, by
+reading its source: 38 as it is, 14 with a workaround, 20 not at all.  The 20
 stay refused, with a text that says why.
 
 **Not in this plan**: bko-rescue's screens (step 4 of "Order of work" in
@@ -564,8 +564,8 @@ after the restore: anyone who has the disk can read it.`
 
 ## 2. The systems
 
-69 of the 82 rows in `SUPPORTED` (`holt/src/osrel.rs`) are Linux (seen, 2026-12-27).
-All 69 are below.
+72 of the 86 rows in `SUPPORTED` (`holt/src/osrel.rs`) are Linux (seen, 2026-12-28).
+All 72 are below.
 
 **Mondo** says whether Mondo can make a backup there:
 
@@ -659,7 +659,7 @@ The variants `mint22-ext4` and `zorin18-ext4` have the disks most users of these
 have.  `testvm/mondo/made.sh` copies the system of `mint22` and `zorin18` onto ext4 that
 their own `mkfs` makes ("Counting guesses").  They aren't added as guests.
 
-### 25 more with GRUB 2
+### 26 more with GRUB 2
 
 Refused today by name (`os_unsupported`), whatever their disks.  The first
 guest is the one restored; those after "Later" give records only.
@@ -691,10 +691,12 @@ guest is the one restored; those after "Later" give records only.
 | OpenMandriva ROME | none; its installer makes UEFI, LUKS1, ext4, `/boot` in it | native | dracut without shim |
 | openmamba | `openmamba` (cinqcent only): UEFI, LUKS1, btrfs, `/boot` in it; no dump | native | dracut with `/boot/grub` |
 | MocaccinoOS | none; its installer makes UEFI, LUKS1, ext4, `/boot` in it | native | its kernel's name, `kernel-vanilla-x86_64-VERSION-mocaccino` |
+| Soplos Linux | none; its installer makes UEFI, btrfs, 2 sv, ext4 `/boot`, swap; systemd-boot or Limine if chosen | native | the Debian family's, with dracut |
 
-The last six joined bko-holt's list after this plan was written, and were added from
-their design documents, LMDE 7 on 2026-12-27 and the others on 2026-12-26.  Mondo never
-ran on them, and the plan's 19 cells and hours of stage 6 don't count them.
+The last seven joined bko-holt's list after this plan was written, and were added from
+their design documents, Soplos on 2026-12-28, LMDE 7 on 2026-12-27 and the others on
+2026-12-26.  Mondo never ran on them, and the plan's 19 cells and hours of stage 6 don't
+count them.
 
 Kernel names: `layout` takes only `/boot/vmlinuz-V` where V is a version and
 `/usr/lib/modules/V` is there (seen, `boot.rs`).  (1) has no version in the name
@@ -725,7 +727,7 @@ BIOS Slackware are "workaround".
 
 Target: proven, in stage 7, if the user wants it (decision 2).
 
-### 18 that Mondo can't have backed up
+### 20 that Mondo can't have backed up
 
 Mondo is installed into the running system, reads `/etc/fstab`, and restores
 files into file systems it made itself.  None of that fits these.  That no
@@ -766,8 +768,8 @@ ZFS alone would get it refused, and the test would prove nothing.  Backup Server
 Mail Gateway and a Debian with Backup Server's client are modelled on `debian13-4kn`
 by the names of their packages; the first two must be refused, the third made.
 
-**Counted**: 19 + 25 + 7 + 18 = 69.  By the column "Mondo", for each system's
-first guest: 37 native (19 + 17 + 1), 14 workaround (0 + 8 + 6), 18 no.
+**Counted**: 19 + 26 + 7 + 20 = 72.  By the column "Mondo", for each system's
+first guest: 38 native (19 + 18 + 1), 14 workaround (0 + 8 + 6), 20 no.
 
 ## 3. What else varies
 

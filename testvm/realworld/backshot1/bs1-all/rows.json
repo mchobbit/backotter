@@ -2134,6 +2134,34 @@
    "waiting": "os/openmamba is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
   },
   {
+   "id": "bs-soplos",
+   "os": "Soplos Linux 2027.01",
+   "stack": "Soplos Linux Installer 3.0.1-6, its helper run unchanged: btrfs @ and @home (LUKS2 or plain), ext4 /boot, random-key swap; GRUB, systemd-boot or Limine; dracut",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "soplos-bootstrap.sh",
+    "args": [],
+    "inputs": [],
+    "ok": "",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "g3",
+   "attended": true,
+   "unlock": "attended",
+   "extra_checks": [],
+   "est_min": 0,
+   "notes": "",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": false,
+   "waiting": "os/soplos isn't merged; soplos-bootstrap.sh was never rehearsed (no image was downloaded) and needs the 2027.01 image, with its name, size and SHA-256 in the environment (SOPLOS_ISO_NAME, _BYTES, _SHA256), which bs1-all doesn't pass yet; the user picks the testbed and the loader (docs/design/soplos-support.md, decision 3: lane g3 is only a placeholder); the row isn't filled in yet (script args, inputs, ok marker, est.)"
+  },
+  {
    "id": "bs-parrot",
    "os": "Parrot OS 7.5 home",
    "stack": "Calamares replay: 300M ESP at /boot/efi, LUKS1 btrfs (@ and @home) with /boot inside, no swap, GRUB cryptodisk, initramfs-tools with a key file in the image; family A",

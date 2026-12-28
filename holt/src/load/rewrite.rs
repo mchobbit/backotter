@@ -1419,6 +1419,11 @@ impl Run<'_> {
                     self.edit(&p, |t| Ok(refind(t, c)));
                 }
             }
+            // Soplos's Limine: beside its loader, EFI/tyron/BOOTX64.EFI.
+            let conf = layout.str_at(&["boot", "soplos", "limine", "conf"]);
+            if let Some(p) = conf.filter(|p| crate::load::commands::safe_target_subpath(p)) {
+                self.edit(&self.at(p), |t| Ok(limine(t, c)));
+            }
         }
         // BLS entries on the old btrfs: their kernel and initramfs paths
         // out of the subvolume.
@@ -1659,6 +1664,15 @@ impl Run<'_> {
     /// `PCLinuxOS`'s bootloader-config), which load doesn't remake, are
     /// logged and left out.
     fn initramfs_images(&mut self, layout: &Value) -> Vec<PathBuf> {
+        // Soplos: those that load remade.  (kernel-install can leave one that
+        // no entry names beside the one named: it stays as restored.)
+        if let Some(Value::Arr(images)) = layout.at(&["boot", "soplos", "images"]) {
+            let paths = images.iter().filter_map(|i| i.get_str("path"));
+            return paths
+                .filter(|p| crate::load::commands::safe_target_subpath(p))
+                .map(|p| self.at(p))
+                .collect();
+        }
         let mut images: Vec<PathBuf> = Vec::new();
         for d in boot_dirs(layout) {
             let dir = self.at(&d);
@@ -3094,6 +3108,54 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             assert_eq!(is == conf, keeps, "{ty} {content}: {is}");
             assert_eq!(is.contains("btrfs"), keeps, "{ty} {content}: {is}");
         }
+    }
+
+    /// Soplos: limine.conf beside its Limine in the edition's folder, which
+    /// only the dump names; and the images checked are those load remade, not
+    /// one that no entry names.
+    #[test]
+    fn rewrite_edits_the_named_limine_conf() {
+        let t = crate::testutil::TempDir::new("rewrite-soplos");
+        let root = t.path().to_string_lossy().into_owned();
+        let w = |p: &str, s: &str| {
+            let f = format!("{root}{p}");
+            std::fs::create_dir_all(Path::new(&f).parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        let (conf, others) = (
+            "/boot/efi/EFI/tyron/limine.conf",
+            "/boot/efi/EFI/other/limine.conf",
+        );
+        let menu = "/Soplos Linux Tyron\n    path: boot():/tyron/vmlinuz-7.4.1\n    cmdline: root=UUID=1b64a017-659b-4484-bf36-b97f639c3c35 ro rootflags=subvol=@ quiet\n";
+        w("/etc/fstab", EOS_FSTAB);
+        w(conf, menu);
+        w(others, menu);
+        w("/boot/initrd.img-7.4.1", "x");
+        w("/boot/efi/tyron/7.4.1/initrd", "x");
+        w(
+            "/boot/efi/tyron/7.4.1/initrd.img-7.4.1",
+            "no entry names it",
+        );
+        let layout = crate::json::parse(&format!(
+            r#"{{"boot": {{"esps": [{{"mounted_at": "/boot/efi"}}], "soplos": {{"limine": {{"conf": "{conf}"}},
+  "images": [{{"path": "/boot/initrd.img-7.4.1"}}, {{"path": "/boot/efi/tyron/7.4.1/initrd"}}]}}}}}}"#
+        ))
+        .unwrap();
+        let mut run = Run {
+            t: &root,
+            log: String::new(),
+            errors: vec![],
+        };
+        run.rewrite(&change(), &layout, false);
+        assert_eq!(run.errors, [""; 0]);
+        let read = |p: &str| std::fs::read_to_string(format!("{root}{p}")).unwrap();
+        assert_eq!(read(conf), menu.replace(" rootflags=subvol=@", ""));
+        assert_eq!(read(others), menu);
+        assert_eq!(
+            run.initramfs_images(&layout),
+            ["/boot/initrd.img-7.4.1", "/boot/efi/tyron/7.4.1/initrd"]
+                .map(|p| Path::new(&format!("{root}{p}")).to_path_buf())
+        );
     }
 
     #[test]

@@ -177,7 +177,7 @@
                         "testvm/vm-mount-vg-wait-test.sh",
                         "testvm/make-debian-hostile.sh", "testvm/make-deepin.sh",
                         "testvm/make-midnightbsd.sh", "testvm/make-nobara.sh", "testvm/make-peppermint.sh",
-                        "testvm/make-sparky.sh", "testvm/make-foreign-fallback.sh", "testvm/holttest1d/boot-on-load-nvram.sh",
+                        "testvm/make-soplos.sh", "testvm/make-sparky.sh", "testvm/make-foreign-fallback.sh", "testvm/holttest1d/boot-on-load-nvram.sh",
                         "testvm/make-unlisted-mount.sh", "testvm/holttest1d/check-unlisted-mount.sh",
                         "testvm/holttest1d/rescue-again.*",
                         "testvm/make-linuxlite.sh", "testvm/make-lmde.sh",

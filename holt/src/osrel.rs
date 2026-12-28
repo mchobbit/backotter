@@ -463,6 +463,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // archive: VERSION_ID is the snapshot's year.release (2026.3), as
     // AerynOS's is, so every snapshot (docs/design/kali.md, decision 2).
     ("kali", "*", "Kali Linux"),
+    // Soplos Linux (Debian testing underneath, ID_LIKE=debian, so the Debian
+    // rows don't take it), rolling: VERSION_ID is the image's year.month
+    // (2027.01), so every one, and every edition (VERSION_CODENAME: tyron,
+    // tyson, boro or sway).  dracut, with GRUB, systemd-boot or Limine; a
+    // setup of theirs that load can't restore is refused by dump
+    // (crate::boot::soplos, docs/design/soplos-support.md).
+    ("soplos", "*", "Soplos Linux"),
     // Parrot OS 7 "echo" (Debian 13 trixie underneath, ID_LIKE=debian, its
     // own archive deb.parrotsec.io): VERSION_ID is the point release
     // ("7.5"), taken by its major, so every 7.x, all on trixie.  An 8 (a new
@@ -924,6 +931,7 @@ pub(crate) mod tests {
         assert!(supported("pika", "4"));
         assert!(supported("anduinos", "2"));
         assert!(supported("kali", "2026.4"));
+        assert!(supported("soplos", "2027.01"));
         assert!(supported("parrot", "7.5"));
         assert!(supported("nitrux", "7.0.0"));
         assert!(supported("kde-linux", "202611"));
@@ -1771,6 +1779,36 @@ IMAGE_VERSION="45.20261222.1"
             .replace("NAME=\"AnduinOS\"", "NAME=\"Remix\"");
         assert!(check_supported(Some(&parse(&lookalike))).is_err());
         assert!(check_supported(Some(&parse("ID=resolute-desktop\nID_LIKE=debian\nVERSION_ID=\"2.0.5\"\nUBUNTU_CODENAME=resolute\n"))).is_err());
+    }
+
+    /// Soplos Tyron's os-release, as the project's image builder writes it
+    /// (docs/design/soplos.md): read in its source, not on a machine.
+    pub(crate) const SOPLOS: &str = "PRETTY_NAME=\"Soplos Linux Tyron\"\nNAME=\"Soplos Linux Tyron\"\nVERSION=\"Tyron\"\nVERSION_ID=\"2027.01\"\nVERSION_CODENAME=tyron\nID=soplos\nID_LIKE=debian\n";
+
+    #[test]
+    fn soplos() {
+        assert!(check_supported(Some(&parse(SOPLOS))).is_ok());
+        // Another image, another edition, and no VERSION_ID at all.
+        for (from, to) in [
+            ("2027.01", "2026.11"),
+            ("=tyron", "=sway"),
+            ("VERSION_ID=\"2027.01\"\n", ""),
+        ] {
+            assert!(
+                check_supported(Some(&parse(&SOPLOS.replace(from, to)))).is_ok(),
+                "{to}"
+            );
+        }
+        assert!(supported_names().contains("Kali Linux, Soplos Linux, "));
+        // Not by its likeness: neither Soplos by Debian's rows, nor a system
+        // that is only like Debian, or like Soplos, by this one.
+        for like in ["debian", "\"soplos debian\""] {
+            let remix = SOPLOS
+                .replace("ID=soplos\n", "ID=soplos-remix\n")
+                .replace("ID_LIKE=debian", &format!("ID_LIKE={like}"));
+            let e = check_supported(Some(&parse(&remix))).unwrap_err();
+            assert!(e.contains("(ID=soplos-remix, VERSION_ID=2027.01)"), "{e}");
+        }
     }
 
     /// Kali 2026.3's /usr/lib/os-release (base-files 2026.3.1, the kali

@@ -78,6 +78,7 @@ pub(crate) mod shtools;
 pub mod sizes;
 pub mod snapcore;
 pub(crate) mod snapid;
+pub mod soplos;
 pub(crate) mod space;
 pub mod snapshots;
 pub mod status;

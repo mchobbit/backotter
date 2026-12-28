@@ -4858,6 +4858,7 @@ pub fn build_with(
     let mut out = out.build();
     warn_over_gpt(sys, &ctx, &out, &unshown);
     warn_unknown_disks(sys, &ctx, &mut out);
+    crate::boot::soplos::settle(sys, &mut out);
     // Gentoo's grub-install would go to the wrong place without the ESP: load
     // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
     // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.

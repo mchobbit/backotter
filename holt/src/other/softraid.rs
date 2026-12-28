@@ -52,47 +52,59 @@ pub struct Volume {
     pub key_disk: Option<String>,
 }
 
-fn is_sd(w: &str) -> bool {
-    w.strip_prefix("sd")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-}
-
 /// `bioctl softraid0`: a volume line ("softraid0 0 Online 17179566080 sd1
 /// CRYPTO"), then a line per chunk ("0 Online 17179566080 0:0.0 noencl
 /// <sd0a>").
 pub fn parse_bioctl(text: &str) -> Vec<Volume> {
-    let mut out: Vec<Volume> = Vec::new();
+    // autorewritten
+    let mut volumes: Vec<Volume> = Vec::new();
     for line in text.lines() {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if let Some(c) = w
-            .iter()
-            .rev()
-            .find(|x| x.len() > 2 && x.starts_with('<') && x.ends_with('>'))
-        {
-            let Some(v) = out.last_mut() else { continue };
-            let dev = c[1..c.len() - 1].to_string();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let Some(chunk) = words.iter().rev().find_map(|w| in_brackets(w)) {
+            let Some(volume) = volumes.last_mut() else {
+                continue;
+            };
             if line.contains("key disk") {
-                v.key_disk = Some(dev);
+                volume.key_disk = Some(chunk.to_string());
             } else {
-                v.chunks.push(dev);
+                volume.chunks.push(chunk.to_string());
             }
-            continue;
+        } else {
+            volumes.extend(volume_line(&words));
         }
-        // The volume's line: its device, after status and size.
-        let Some(i) = w.iter().position(|x| is_sd(x)).filter(|&i| i >= 2) else {
-            continue;
-        };
-        out.push(Volume {
-            controller: (i >= 4).then(|| w[i - 4].to_string()),
-            id: i.checked_sub(3).and_then(|j| w[j].parse().ok()),
-            status: w[i - 2].to_string(),
-            size: w[i - 1].parse().ok(),
-            device: w[i].to_string(),
-            level: w.get(i + 1).map(ToString::to_string).unwrap_or_default(),
-            ..Volume::default()
-        });
     }
-    out
+    volumes
+}
+
+/// The chunk that a word like `<sd0a>` names.
+fn in_brackets(word: &str) -> Option<&str> {
+    word.strip_prefix('<')?
+        .strip_suffix('>')
+        .filter(|chunk| !chunk.is_empty())
+}
+
+/// The volume whose line these words are.  They are told by where they stand
+/// from its device, the first sdN: size and status, which must be there,
+/// then id and controller to its left, the level to its right.
+fn volume_line(words: &[&str]) -> Option<Volume> {
+    // autorewritten
+    let (left, right) = words.split_at(words.iter().position(|w| is_sd(w))?);
+    let (mut left, mut right) = (left.iter().copied().rev(), right.iter().copied());
+    Some(Volume {
+        size: left.next()?.parse().ok(),
+        status: left.next()?.to_string(),
+        id: left.next().and_then(|id| id.parse().ok()),
+        controller: left.next().map(str::to_string),
+        device: right.next()?.to_string(),
+        level: right.next().unwrap_or_default().to_string(),
+        ..Volume::default()
+    })
+}
+
+/// Whether a word is a disk's name: sd and its number.
+fn is_sd(word: &str) -> bool {
+    word.strip_prefix("sd")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Where a chunk's softraid metadata starts: `SR_META_OFFSET`, 16 blocks of
@@ -1284,11 +1296,18 @@ mod tests {
                 pass_copy("/media/k/pass", &p)
             )
         );
-        assert!(!o.iter().any(|x| x.contains("-C force") || x.contains("-r 242")), "{o:?}");
+        assert!(
+            !o.iter()
+                .any(|x| x.contains("-C force") || x.contains("-r 242")),
+            "{o:?}"
+        );
         // Attended: bioctl asks.
         let o = stage(&plan(dump(), &[]), Stage::Open);
         assert_eq!(o.len(), 1, "{o:?}");
-        assert!(o[0].contains("bioctl -c C -l /dev/sd2a softraid0; fi"), "{o:?}");
+        assert!(
+            o[0].contains("bioctl -c C -l /dev/sd2a softraid0; fi"),
+            "{o:?}"
+        );
     }
 
     /// close's unmount on a softraid layout: -f only when umount fails and

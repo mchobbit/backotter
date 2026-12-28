@@ -26,25 +26,26 @@ pub const ROW_W: u16 = 66;
 
 /// Which of `n` items show in `h` rows with `sel` selected, `top` the
 /// first shown before: (first, how many, "^ more above", "v more below").
-/// The markers take a row each, only when there is more that way.
+/// The markers take a row each, only when there is more that way.  At the
+/// list's end "how many" is the room there is, which may be more than the
+/// items left.
 pub fn list_window(n: usize, h: usize, sel: usize, top: usize) -> (usize, usize, bool, bool) {
+    // autorewritten
     if n <= h {
         return (0, n, false, false);
     }
+    // Room for both markers and an item between them.
     let h = h.max(3);
     let mut top = top.min(sel);
     loop {
         let above = top > 0;
-        let mut avail = h - usize::from(above);
-        let below = top + avail < n;
-        if below {
-            avail -= 1;
+        let room = h - usize::from(above);
+        let below = top + room < n;
+        let count = room - usize::from(below);
+        if sel < top + count {
+            return (top, count, above, below);
         }
-        if sel >= top + avail {
-            top += 1;
-            continue;
-        }
-        return (top, avail, above, below);
+        top += 1;
     }
 }
 
@@ -96,7 +97,12 @@ pub fn items_window(hs: &[usize], h: usize, sel: usize, top: usize) -> (usize, u
 /// with the markers around it: all the items' rows, when that is fewer.
 pub fn items_need(hs: &[usize]) -> usize {
     let n = hs.len();
-    let one = hs.iter().enumerate().map(|(i, h)| h + usize::from(i > 0) + usize::from(i + 1 < n)).max().unwrap_or(0);
+    let one = hs
+        .iter()
+        .enumerate()
+        .map(|(i, h)| h + usize::from(i > 0) + usize::from(i + 1 < n))
+        .max()
+        .unwrap_or(0);
     one.min(hs.iter().sum())
 }
 
@@ -126,12 +132,24 @@ impl List {
             })
             .collect();
         let cur = (!items.is_empty()).then(|| start.min(items.len() - 1));
-        List { rows, radio: false, cur, top: 0, window: 1 }
+        List {
+            rows,
+            radio: false,
+            cur,
+            top: 0,
+            window: 1,
+        }
     }
 
     pub fn radio(items: &[Clean], chosen: Option<usize>) -> List {
         let cur = chosen.filter(|&c| c < items.len());
-        List { rows: items.iter().map(Clean::lines).collect(), radio: true, cur, top: 0, window: 1 }
+        List {
+            rows: items.iter().map(Clean::lines).collect(),
+            radio: true,
+            cur,
+            top: 0,
+            window: 1,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -184,7 +202,8 @@ impl List {
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
         c.frame(row, FRAME_COL, self.window + 2, FRAME_W, DIALOG);
         let sel = self.cur.unwrap_or(self.top);
-        let (first, count, above, below) = items_window(&self.heights(), usize::from(self.window), sel, self.top);
+        let (first, count, above, below) =
+            items_window(&self.heights(), usize::from(self.window), sel, self.top);
         let mut r = row + 1;
         let end = row + 1 + self.window;
         if above {
@@ -248,7 +267,11 @@ mod tests {
                     for top in 0..n {
                         // list_window may count rows past the last item.
                         let (f, c, a, b) = list_window(n, h, sel, top);
-                        assert_eq!(items_window(&vec![1; n], h, sel, top), (f, c.min(n - f), a, b), "n {n} h {h} sel {sel} top {top}");
+                        assert_eq!(
+                            items_window(&vec![1; n], h, sel, top),
+                            (f, c.min(n - f), a, b),
+                            "n {n} h {h} sel {sel} top {top}"
+                        );
                     }
                 }
             }
@@ -266,19 +289,33 @@ mod tests {
     fn the_selected_item_always_shows() {
         for n in 1..=5usize {
             for code in 0..4usize.pow(n as u32) {
-                let hs: Vec<usize> = (0..n as u32).map(|i| code / 4usize.pow(i) % 4 + 1).collect();
+                let hs: Vec<usize> = (0..n as u32)
+                    .map(|i| code / 4usize.pow(i) % 4 + 1)
+                    .collect();
                 // The rows items f to e take, with their markers.
-                let taken = |f: usize, e: usize| hs[f..e].iter().sum::<usize>() + usize::from(f > 0) + usize::from(e < n);
+                let taken = |f: usize, e: usize| {
+                    hs[f..e].iter().sum::<usize>() + usize::from(f > 0) + usize::from(e < n)
+                };
                 for h in 1..=12usize {
                     // The layout gives a list 3 rows, or all it has.
                     let rows = h.max(3);
-                    let whole = |sel: usize| (0..=sel).any(|f| (sel + 1..=n).any(|e| taken(f, e) <= rows));
-                    assert_eq!(items_need(&hs) <= rows, (0..n).all(whole), "items_need: {hs:?} window {h}");
+                    let whole =
+                        |sel: usize| (0..=sel).any(|f| (sel + 1..=n).any(|e| taken(f, e) <= rows));
+                    assert_eq!(
+                        items_need(&hs) <= rows,
+                        (0..n).all(whole),
+                        "items_need: {hs:?} window {h}"
+                    );
                     for sel in 0..n {
                         let fits = whole(sel);
                         for top in 0..n {
                             let (f, c, above, below) = items_window(&hs, h, sel, top);
-                            let at = || format!("{hs:?} window {h} sel {sel} top {top}: {:?}", (f, c, above, below));
+                            let at = || {
+                                format!(
+                                    "{hs:?} window {h} sel {sel} top {top}: {:?}",
+                                    (f, c, above, below)
+                                )
+                            };
                             assert!(f <= sel && sel < f + c && f + c <= n, "not shown: {}", at());
                             assert_eq!((above, below), (f > 0, f + c < n), "the markers: {}", at());
                             if fits {
@@ -305,13 +342,22 @@ mod tests {
                 l.window = window;
                 for want in [0, 1, 2, 3, 3, 2, 1, 0] {
                     while l.cur != Some(want) {
-                        l.key(if l.cur < Some(want) { Key::Down } else { Key::Up });
+                        l.key(if l.cur < Some(want) {
+                            Key::Down
+                        } else {
+                            Key::Up
+                        });
                     }
                     let mut c = Canvas::new(8, 80, DIALOG);
                     l.draw(&mut c, 0, true);
                     let d = c.dump(Lines::Ascii, true);
-                    let row = d.lines().position(|r| r.contains(&format!("(*) disk{want}")));
-                    assert!(row.is_some(), "disk{want} of {lines:?} in {window} rows: {d}");
+                    let row = d
+                        .lines()
+                        .position(|r| r.contains(&format!("(*) disk{want}")));
+                    assert!(
+                        row.is_some(),
+                        "disk{want} of {lines:?} in {window} rows: {d}"
+                    );
                     assert_eq!(c.cursor.map(|(r, _)| usize::from(r)), row, "{d}");
                 }
             }
@@ -325,14 +371,31 @@ mod tests {
         let mut c = Canvas::new(8, 80, DIALOG);
         l.draw(&mut c, 0, true);
         let d = c.dump(Lines::Ascii, true);
-        assert!(d.contains("( ) disk a") && d.contains("      blank") && d.contains("(*) disk b") && d.contains("      has data"), "{d}");
-        assert_eq!(c.cursor, Some((3, ROW_COL)), "on the chosen item's first row");
+        assert!(
+            d.contains("( ) disk a")
+                && d.contains("      blank")
+                && d.contains("(*) disk b")
+                && d.contains("      has data"),
+            "{d}"
+        );
+        assert_eq!(
+            c.cursor,
+            Some((3, ROW_COL)),
+            "on the chosen item's first row"
+        );
         assert_eq!(l.lines_len(), 4);
     }
 
     #[test]
     fn menu_tags_line_up() {
-        let l = List::menu(&[(o("a"), o("first")), (o("longer"), o("second")), (o("x"), o(""))], 9);
+        let l = List::menu(
+            &[
+                (o("a"), o("first")),
+                (o("longer"), o("second")),
+                (o("x"), o("")),
+            ],
+            9,
+        );
         assert_eq!(l.rows[0][0].as_str(), "a       first");
         assert_eq!(l.rows[1][0].as_str(), "longer  second");
         assert_eq!(l.rows[2][0].as_str(), "x");
@@ -353,7 +416,10 @@ mod tests {
         let mut c = Canvas::new(8, 80, DIALOG);
         l.draw(&mut c, 0, true);
         let d = c.dump(Lines::Ascii, true);
-        assert!(d.contains("( ) a") && d.contains("( ) b") && d.contains("(*) c"), "{d}");
+        assert!(
+            d.contains("( ) a") && d.contains("( ) b") && d.contains("(*) c"),
+            "{d}"
+        );
         assert_eq!(c.cursor, Some((3, ROW_COL)));
         // Out of range: nothing chosen.
         assert_eq!(List::radio(&[o("a")], Some(4)).cur, None);
@@ -372,7 +438,10 @@ mod tests {
         let mut c = Canvas::new(8, 80, DIALOG);
         l.draw(&mut c, 0, false);
         let d = c.dump(Lines::Ascii, true);
-        assert!(d.contains("^ more above") && !d.contains("v more below") && d.contains("r9"), "{d}");
+        assert!(
+            d.contains("^ more above") && !d.contains("v more below") && d.contains("r9"),
+            "{d}"
+        );
         // Not focused: the menu's row is bold, the cursor not parked.
         assert_eq!(c.get(4, ROW_COL).map(|x| x.attr), Some(NOTE));
         assert_eq!(c.cursor, None);

@@ -74,6 +74,10 @@ class Case(ST.Case):
     def setUp(self):
         super().setUp()
         exe(self.t / "bin/ssh", ssh_text())
+        # A LAN always has a neighbour, here no testbed's.  With none at all
+        # arp_an, on a Mac, asks the real launchd for the Mac's own ARP table,
+        # and its short sleeps for the answer would count as waits below.
+        exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp" 2>/dev/null || echo "? (192.0.2.1) at 02:00:00:00:00:01 [ether] on eth0"\n')
         exe(self.t / "on-sleep", '#!/bin/sh\necho x >>"$T/sleeps"\nrm -f "$T/penalty" "$T/penalty-on"\n'
                                  '[ ! -x "$T/then" ] || "$T/then"\n')
         (self.t / "restored-as").write_text("gone")

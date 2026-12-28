@@ -266,63 +266,54 @@ pub(crate) fn parse_device_paths(b: &[u8]) -> Vec<Vec<Node>> {
     paths
 }
 
+/// A boot entry's variable (`EFI_LOAD_OPTION`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LoadOption {
     pub attributes: u32,
     pub description: String,
     pub paths: Vec<Vec<Node>>,
+    /// How many bytes follow the paths (what the loader is passed).
     pub optional_data: usize,
 }
 
+/// The attributes (4 bytes), the paths' length (2), the description (UTF-16,
+/// ended by a NUL), the paths, the optional data.
 pub(crate) fn parse_load_option(b: &[u8]) -> Option<LoadOption> {
-    if b.len() < 6 {
-        return None;
-    }
-    let attributes = le32(b, 0);
-    let fpl = le16(b, 4) as usize;
-    let mut i = 6;
-    let mut units = Vec::new();
-    loop {
-        if i + 2 > b.len() {
-            return None;
-        }
-        let u = le16(b, i);
-        i += 2;
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    let description = String::from_utf16_lossy(&units);
-    let end = i.checked_add(fpl).filter(|&e| e <= b.len())?;
+    // autorewritten
+    let (header, rest) = b.split_at_checked(6)?;
+    // A description that never ends is a damaged option.
+    let nul = rest.chunks_exact(2).position(|unit| unit == [0, 0])?;
+    let (description, rest) = rest.split_at(2 * nul + 2);
+    let (paths, optional) = rest.split_at_checked(le16(header, 4).into())?;
     Some(LoadOption {
-        attributes,
-        description,
-        paths: parse_device_paths(&b[i..end]),
-        optional_data: b.len() - end,
+        attributes: le32(header, 0),
+        description: utf16le(description),
+        paths: parse_device_paths(paths),
+        optional_data: optional.len(),
     })
 }
 
 impl LoadOption {
+    /// The first partition any of the paths names.
     pub(crate) fn hard_drive(&self) -> Option<&Node> {
-        self.paths
-            .iter()
-            .flatten()
-            .find(|n| matches!(n, Node::HardDrive { .. }))
+        let mut nodes = self.paths.iter().flatten();
+        nodes.find(|node| matches!(node, Node::HardDrive { .. }))
     }
+
+    /// The first file any of the paths names.
     pub(crate) fn file(&self) -> Option<&str> {
-        self.paths.iter().flatten().find_map(|n| {
-            if let Node::File(p) = n {
-                Some(p.as_str())
-            } else {
-                None
-            }
+        let mut nodes = self.paths.iter().flatten();
+        nodes.find_map(|node| match node {
+            Node::File(path) => Some(path.as_str()),
+            _ => None,
         })
     }
+
+    /// Each path's text, its nodes joined by "/".
     pub(crate) fn text(&self) -> Vec<String> {
         self.paths
             .iter()
-            .map(|p| p.iter().map(Node::text).collect::<Vec<_>>().join("/"))
+            .map(|path| path.iter().map(Node::text).collect::<Vec<_>>().join("/"))
             .collect()
     }
 }

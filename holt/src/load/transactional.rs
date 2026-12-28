@@ -713,143 +713,136 @@ impl Builder<'_> {
     /// slot without one, boot counters and the default systemd-boot picks on
     /// a new machine (notes).
     fn bls_problems(&mut self, x: &Value, uuid: &str) {
-        let entries = self
-            .layout
-            .arr(&["boot", "systemd_boot", "entries"])
-            .to_vec();
-        let slot = |k: &str| {
-            x.at(&[k, "path"])
-                .and_then(Value::as_str)
-                .map(|p| p.trim_matches('/').to_string())
-        };
-        let num = |p: &str| {
-            crate::load::shared::snapper_slot(p)
-                .map_or_else(|| "?".to_string(), |(_, n)| n.to_string())
-        };
-        let (def, booted) = (slot("default"), slot("booted"));
+        // autorewritten
+        let layout = self.layout;
+        let entries = layout.arr(&["boot", "systemd_boot", "entries"]);
         if entries.is_empty() {
             self.problems.push("transactional-update (BLS): the dump has no loader entry (boot.systemd_boot.entries): nothing is regenerated (no sdbootutil), so the restored machine would have nothing to boot".into());
             return;
         }
-        let esp: Vec<String> = self
-            .layout
-            .arr(&["boot", "esps"])
-            .iter()
-            .flat_map(|e| {
-                e.at(&["contents", "files"])
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .filter_map(|f| s(&f, "path").map(|p| p.to_ascii_lowercase()))
+
+        // In lower case: FAT finds a file by its name in any.
+        let esps = layout.arr(&["boot", "esps"]).iter();
+        let on_esp: BTreeSet<String> = esps
+            .flat_map(|esp| esp.arr_at(&["contents", "files"]))
+            .filter_map(|file| file.get_str("path"))
+            .map(str::to_ascii_lowercase)
             .collect();
-        let mut counted = Vec::new();
-        for e in &entries {
-            let file = s(e, "file").unwrap_or_default();
-            if s(e, "linux").is_none() {
-                self.problems.push(format!("transactional-update (BLS): {file} has no linux line, which the boot stage's check refuses"));
-            }
-            // Every initrd line (initrds, when the entry has several; an
-            // older dump has only the last one's, initrd).
-            let initrds: Vec<String> = match e.get("initrds").and_then(Value::as_array) {
-                Some(a) => a
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect(),
-                None => s(e, "initrd").into_iter().collect(),
-            };
-            for (k, p) in s(e, "linux")
-                .map(|p| ("linux", p))
-                .into_iter()
-                .chain(initrds.into_iter().map(|p| ("initrd", p)))
-            {
-                if !esp.contains(&p.trim_start_matches('/').to_ascii_lowercase()) {
-                    self.problems.push(format!("transactional-update (BLS): {file}'s {k} {p} isn't on the source's ESP (boot.esps' files): nothing is regenerated, so the restored entry would boot nothing"));
-                }
-            }
-            match entry_slot(&s(e, "options").unwrap_or_default()) {
-                Some(p) if self.planned_id(uuid, &p).is_none() => self.problems.push(format!("transactional-update (BLS): {file} boots rootflags=subvol={p}, which isn't a subvolume in the layout")),
-                Some(_) => {}
-                None => self.problems.push(format!("transactional-update (BLS): {file} has no rootflags=subvol= to tell its slot by")),
-            }
-            if let (_, Some((l, d))) = bls_counter(&file) {
-                counted.push(format!("{file} ({l} tries left, {d} done)"));
-            }
+        for entry in entries {
+            self.bls_entry_problems(entry, &on_esp, uuid);
         }
-        let of = |p: &Option<String>| -> Vec<String> {
-            entries
-                .iter()
-                .filter(|e| entry_slot(&s(e, "options").unwrap_or_default()) == *p)
-                .filter_map(|e| s(e, "file"))
-                .collect()
+
+        let slot = |k| x.str_at(&[k, "path"]).map(|p| p.trim_matches('/'));
+        let (default, booted) = (slot("default"), slot("booted"));
+        let entries_of = |slot: Option<&str>| -> Vec<&str> {
+            let boots_it = |e: &&Value| Self::slot_of(e).as_deref() == slot;
+            let its = entries.iter().filter(boots_it);
+            its.filter_map(|e| e.get_str("file")).collect()
         };
-        let (def_entries, booted_entries) = (of(&def), of(&booted));
-        if let Some(d) = &def {
-            if def_entries.is_empty() {
-                self.problems.push(format!("transactional-update (BLS): no loader entry boots the default slot, snapshot {} ({d}; no rootflags=subvol= names it): nothing is regenerated (no sdbootutil), so the restored machine couldn't boot it", num(d)));
+        let default_entries = entries_of(default);
+        if let Some(d) = default {
+            if default_entries.is_empty() {
+                self.problems.push(format!("transactional-update (BLS): no loader entry boots the default slot, snapshot {} ({d}; no rootflags=subvol= names it): nothing is regenerated (no sdbootutil), so the restored machine couldn't boot it", Self::snapshot_number(d)));
             }
         }
-        if let Some(b) = booted.as_ref().filter(|b| Some(*b) != def.as_ref()) {
-            if booted_entries.is_empty() {
-                self.notes.push(format!("transactional-update (BLS): no loader entry boots snapshot {} ({b}), the slot the source had booted, so it isn't in the restored machine's boot menu either; the restored machine boots the default", num(b)));
+        if let Some(b) = booted {
+            if booted != default && entries_of(booted).is_empty() {
+                self.notes.push(format!("transactional-update (BLS): no loader entry boots snapshot {} ({b}), the slot the source had booted, so it isn't in the restored machine's boot menu either; the restored machine boots the default", Self::snapshot_number(b)));
             }
         }
+
+        let counted: Vec<String> = entries
+            .iter()
+            .filter_map(|e| {
+                let file = e.get_str("file")?;
+                let (left, done) = bls_counter(file).1?;
+                Some(format!("{file} ({left} tries left, {done} done)"))
+            })
+            .collect();
         if !counted.is_empty() {
             self.notes.push(format!(
                 "systemd-boot's boot counting: {} come back as restored, the counters in their names: systemd-boot counts a try down at each boot of one on the restored machine, and systemd-bless-boot renames it without the counter once a boot of it is good (an entry with +0 tries left is tried last, as bad)",
                 counted.join(", ")
             ));
         }
-        if let Some(bad) = def_entries
-            .iter()
-            .find(|f| bls_counter(f).1.is_some_and(|(l, _)| l == 0))
-        {
+        let out_of_tries = |file: &&&str| matches!(bls_counter(file).1, Some((0, _)));
+        if let Some(bad) = default_entries.iter().find(out_of_tries) {
             self.notes.push(format!("systemd-boot: the default slot's entry {bad} has no tries left (systemd-boot found its boots bad on the source): it sorts it last and boots another first, as the source would have"));
         }
-        if !self.layout.uefi() {
-            return;
+        if layout.uefi() {
+            self.loader_entry_default_note(bls_sorted(entries)[0], default);
         }
-        // The default systemd-boot boots: LoaderEntryDefault (an EFI
-        // variable, which sdbootutil set-default-snapshot sets), else
-        // loader.conf's default, else the first in its order.
-        let led = self
-            .layout
-            .str_at(&["boot", "efi", "loader_interface", "loader_entry_default"])
-            .map(str::to_string);
-        let conf = self
-            .layout
-            .str_at(&["boot", "systemd_boot", "loader_conf", "default"])
-            .map(str::to_string);
-        let first = bls_sorted(&entries).first().map(|e| {
-            (
-                s(e, "file").unwrap_or_default(),
-                entry_slot(&s(e, "options").unwrap_or_default()),
-            )
-        });
-        let source = match &led {
-            Some(l) => format!("the source's is {l}"),
+    }
+
+    /// The slot that ENTRY boots.
+    fn slot_of(entry: &Value) -> Option<String> {
+        entry_slot(entry.get_str("options")?)
+    }
+
+    /// The number of snapper's snapshot at PATH, for the plan's text.
+    fn snapshot_number(path: &str) -> String {
+        crate::load::shared::snapper_slot(path).map_or_else(|| "?".into(), |(_, n)| n.to_string())
+    }
+
+    /// What ENTRY needs to boot and the restore won't have: its kernel and
+    /// initrds among `ON_ESP`, the ESP's files, and its slot in the layout.
+    fn bls_entry_problems(&mut self, entry: &Value, on_esp: &BTreeSet<String>, uuid: &str) {
+        // autorewritten
+        let file = entry.get_str("file").unwrap_or_default();
+        let linux = entry.get_str("linux");
+        if linux.is_none() {
+            self.problems.push(format!("transactional-update (BLS): {file} has no linux line, which the boot stage's check refuses"));
+        }
+        // Every initrd line (initrds, when the entry has several; an
+        // older dump has only the last one's, initrd).
+        let initrds: Vec<&str> = match entry.get_arr("initrds") {
+            Some(all) => all.iter().filter_map(Value::as_str).collect(),
+            None => entry.get_str("initrd").into_iter().collect(),
+        };
+        let linux = linux.into_iter().map(|p| ("linux", p));
+        for (line, p) in linux.chain(initrds.into_iter().map(|p| ("initrd", p))) {
+            if !on_esp.contains(&p.trim_start_matches('/').to_ascii_lowercase()) {
+                self.problems.push(format!("transactional-update (BLS): {file}'s {line} {p} isn't on the source's ESP (boot.esps' files): nothing is regenerated, so the restored entry would boot nothing"));
+            }
+        }
+        match Self::slot_of(entry) {
+            None => self.problems.push(format!("transactional-update (BLS): {file} has no rootflags=subvol= to tell its slot by")),
+            Some(p) if self.planned_id(uuid, &p).is_none() => self.problems.push(format!("transactional-update (BLS): {file} boots rootflags=subvol={p}, which isn't a subvolume in the layout")),
+            Some(_) => {}
+        }
+    }
+
+    /// The default systemd-boot boots: `LoaderEntryDefault` (an EFI
+    /// variable, which sdbootutil set-default-snapshot sets), else
+    /// loader.conf's default, else FIRST, the first entry in its order.
+    /// DEFAULT is the default slot, which that one may not boot.
+    fn loader_entry_default_note(&mut self, first: &Value, default: Option<&str>) {
+        // autorewritten
+        let layout = self.layout;
+        let set = layout.str_at(&["boot", "efi", "loader_interface", "loader_entry_default"]);
+        let source = match set {
+            Some(id) => format!("the source's is {id}"),
             None => "the source had none set".into(),
         };
-        let fallback = match (&conf, &first) {
-            (Some(c), _) => format!("loader.conf's `default {c}` (restored) picks the entry"),
-            (None, Some((f, Some(p)))) if Some(p) == def.as_ref() => format!(
-                "it boots the entry it sorts first, {f}, which boots the default slot (snapshot {}), as on the source",
-                num(p)
+        let conf = layout.str_at(&["boot", "systemd_boot", "loader_conf", "default"]);
+        let file = first.get_str("file").unwrap_or_default();
+        let without_it = match (conf, Self::slot_of(first).as_deref()) {
+            (Some(name), _) => format!("loader.conf's `default {name}` (restored) picks the entry"),
+            (None, Some(p)) if default == Some(p) => format!(
+                "it boots the entry it sorts first, {file}, which boots the default slot (snapshot {}), as on the source",
+                Self::snapshot_number(p)
             ),
-            (None, Some((f, p))) => {
-                let p = p.clone().unwrap_or_default();
-                let fix = def.as_deref().map(|d| format!(": `sdbootutil set-default-snapshot {}` on the restored machine puts it right", num(d))).unwrap_or_default();
+            (None, p) => {
+                let p = p.unwrap_or_default();
+                let fix = default.map(|d| format!(": `sdbootutil set-default-snapshot {}` on the restored machine puts it right", Self::snapshot_number(d)));
                 format!(
-                    "it boots the entry it sorts first, {f}, which boots snapshot {} ({p}), not the default slot{fix}",
-                    num(&p)
+                    "it boots the entry it sorts first, {file}, which boots snapshot {} ({p}), not the default slot{}",
+                    Self::snapshot_number(p),
+                    fix.unwrap_or_default()
                 )
             }
-            (None, None) => "it boots the entry it sorts first".into(),
         };
-        self.notes.push(format!(
-            "systemd-boot (sdbootutil): its default entry is the EFI variable LoaderEntryDefault ({source}), which `sdbootutil set-default-snapshot` sets and load doesn't restore; the same machine's firmware keeps it, but on a new machine (or any whose NVRAM lacks it; --no-nvram writes none either) {fallback}"
-        ));
+        self.notes.push(format!("systemd-boot (sdbootutil): its default entry is the EFI variable LoaderEntryDefault ({source}), which `sdbootutil set-default-snapshot` sets and load doesn't restore; the same machine's firmware keeps it, but on a new machine (or any whose NVRAM lacks it; --no-nvram writes none either) {without_it}"));
     }
 
     /// The boot stage on a transactional-update system (docs/design/aeon.md,

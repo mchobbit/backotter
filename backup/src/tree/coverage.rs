@@ -39,6 +39,7 @@ use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
 use bko_holt::load::commands::Taken;
+use bko_holt::load::zfslost::SMALL;
 use bko_holt::parttable;
 use bko_holt::report::{human, system_mount};
 use std::collections::{BTreeMap, BTreeSet};
@@ -156,7 +157,9 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         .collect();
     let pools = label_pools(layout);
     // (An imported pool's other devices are its own all the same.)
-    let old = pools.iter().filter(|p| p.taken.is_some() && p.imported.is_none());
+    let old = pools
+        .iter()
+        .filter(|p| p.taken.is_some() && p.imported.is_none());
     let mut old: BTreeSet<String> = old.flat_map(|p| p.on.iter().cloned()).collect();
     old.extend(labels_taken(layout).into_iter().flatten().map(|t| t.dev));
     let units = units(layout, &pools);
@@ -1031,7 +1034,8 @@ pub fn pools(
 ) {
     let left_out = left_out(devs, setup);
     // (`filesystems` refuses an array that doesn't run, with its way out.)
-    let stopped = |d: &Dev| d.fstype.as_deref() == Some("linux_raid_member") && d.holders.is_empty();
+    let stopped =
+        |d: &Dev| d.fstype.as_deref() == Some("linux_raid_member") && d.holders.is_empty();
     let refused = |t: &Taken| {
         !left_out.contains(&t.dev) && !devs.iter().any(|d| d.name == t.dev && stopped(d))
     };
@@ -1276,7 +1280,8 @@ pub struct Dataset {
     pub mounted: bool,
     /// Its key isn't loaded (`keystatus` `unavailable`).
     pub locked: bool,
-    /// It holds more than one with no files does (load's `unmounted_note`).
+    /// It holds more than one with no files does, or little more: load names those
+    /// in a note, and asks about none.
     pub files: bool,
 }
 
@@ -1316,7 +1321,7 @@ pub fn datasets(layout: &Value) -> Vec<Dataset> {
                 canmount: d.get_str("canmount").unwrap_or("on").to_string(),
                 mounted: d.get_str("mounted") == Some("yes"),
                 locked: d.get_str("keystatus") == Some("unavailable"),
-                files: d.get("referenced").and_then(Value::as_u64) > Some(1 << 20),
+                files: d.get("referenced").and_then(Value::as_u64) > Some(SMALL),
                 name,
             })
         })
@@ -1499,21 +1504,21 @@ pub fn zfs(
         let named = some(&names);
         said.push(match names.len() {
             1 => format!(
-                "ZFS dataset {named} ({why}) isn't mounted, so not in the backup: a restore makes it empty"
+                "ZFS dataset {named} ({why}) isn't mounted, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank"
             ),
             _ => format!(
-                "ZFS datasets {named} ({why}) aren't mounted, so not in the backup: a restore makes them empty"
+                "ZFS datasets {named} ({why}) aren't mounted, so not in the backup: a restore makes them empty, and asks first if the disk isn't blank"
             ),
         });
     }
     match shut.len() {
         0 => {}
         1 => said.push(format!(
-            "ZFS volume {} has no device, so not in the backup: a restore makes it empty",
+            "ZFS volume {} has no device, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank",
             some(shut)
         )),
         _ => said.push(format!(
-            "ZFS volumes {} have no device, so not in the backup: a restore makes them empty",
+            "ZFS volumes {} have no device, so not in the backup: a restore makes them empty, and asks first if the disk isn't blank",
             some(shut)
         )),
     }
@@ -1964,10 +1969,10 @@ mod tests {
         );
         assert!(
             said.ends_with(&[
-                "ZFS dataset z/received/a (canmount=off) isn't mounted, so not in the backup: a restore makes it empty".to_string(),
-                "ZFS datasets z/legacy, z/legacy2 (mountpoint=legacy) aren't mounted, so not in the backup: a restore makes them empty".to_string(),
-                "ZFS dataset z/received (mountpoint=none) isn't mounted, so not in the backup: a restore makes it empty".to_string(),
-                "ZFS volume z/vm has no device, so not in the backup: a restore makes it empty".to_string(),
+                "ZFS dataset z/received/a (canmount=off) isn't mounted, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank".to_string(),
+                "ZFS datasets z/legacy, z/legacy2 (mountpoint=legacy) aren't mounted, so not in the backup: a restore makes them empty, and asks first if the disk isn't blank".to_string(),
+                "ZFS dataset z/received (mountpoint=none) isn't mounted, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank".to_string(),
+                "ZFS volume z/vm has no device, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank".to_string(),
             ]),
             "{said:?}"
         );

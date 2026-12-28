@@ -74,11 +74,6 @@ pub fn started_slots(v: &Value) -> BTreeSet<String> {
     .collect()
 }
 
-/// V's text at the key K.
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get_str(k).map(str::to_string)
-}
-
 /// A BLS entry file's name split as systemd-boot's boot counting has it:
 /// `ID+LEFT-DONE.conf` (or `ID+LEFT.conf`) is the entry `ID` with LEFT
 /// tries left and DONE done; `ID.conf` has no counter.  A Type #2 entry,
@@ -848,138 +843,141 @@ impl Builder<'_> {
     /// The boot stage on a transactional-update system (docs/design/aeon.md,
     /// "The transactional arm").
     pub(crate) fn transactional_boot(&mut self, x: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.transactional_problems(x);
-        let t = self.opts.target.clone();
-        let uuid = s(x, "filesystem").unwrap_or_default();
-        let mode = s(x, "loader_mode").unwrap_or_else(|| "grub".into());
+        let t = &self.opts.target;
+        let uuid = x.get_str("filesystem").unwrap_or_default();
+        // (One that the dump lacks is a problem already; GRUB's check will do.)
+        let mode = x.get_str("loader_mode").unwrap_or("grub");
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/etc/fstab is the restored system's (its / matches the layout's)"
         ))];
-        out.extend(self.restored_key_files(&t));
-        out.push(self.atimes_cmd(&t, "if-missing"));
+        out.extend(self.restored_key_files(t));
+        out.push(self.atimes_cmd(t, "if-missing"));
         out.push(Cmd::note("transactional-update: no initramfs, grub2-mkconfig, grub2-install, shim-install, sdbootutil or relabel of the root, and no chroot"));
-        let fs = self
-            .layout
-            .arr(&["storage", "btrfs"])
-            .iter()
-            .find(|f| s(f, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(&uuid)))
-            .cloned();
-        let Some(dev) = self.btrfs_dev(&uuid, fs.as_ref()) else {
+
+        let is_it = |u: &str| u.eq_ignore_ascii_case(uuid);
+        let mut btrfs = self.layout.arr(&["storage", "btrfs"]).iter();
+        let fs = btrfs.find(|fs| fs.get_str("uuid").is_some_and(is_it));
+        let Some(dev) = self.btrfs_dev(uuid, fs) else {
+            // (It has said why: a problem.)
             return out;
         };
-        let top = btrfs_top(&uuid);
+        let top = btrfs_top(uuid);
         out.push(Cmd::new(&["mkdir", "-p", &top]));
-        out.push(
-            Cmd::new(&[
-                "mount",
-                "-t",
-                "btrfs",
-                "-o",
-                "subvolid=5,noatime",
-                &dev,
-                &top,
-            ])
-            .why(format!(
-                "btrfs {uuid}: its subvolumes, by path, for the checks and health-checker's ID"
-            )),
-        );
-        let (kept, old) = (self.kept_uuids(), self.old_slots(&uuid));
-        let why = if mode == "bls" {
-            "each BLS entry's kernel, initrd and rootflags=subvol= are in the restored tree, and every filesystem UUID it names is one load made"
-        } else {
-            "the ESP's stub, the booted slot's grub.cfg and each grub-snapshot.cfg lead to restored kernels and subvolumes, and every filesystem UUID they name is one load made"
-        };
-        out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, &top, &mode, &kept, &old)])
-                .why(why)
-                .warns(),
-        );
-        if mode == "bls" {
-            let (def, booted) = (
-                x.at(&["default", "path"])
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                x.at(&["booted", "path"])
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
-            out.push(Cmd::new(&["sh", "-c", &bls_slots_script(&t, &top, def, booted, &old)]).why("an entry boots the default slot (whatever its boot counter), and each entry's kernel has its modules in the slot it boots").warns());
-        }
+        let mount = [
+            "mount",
+            "-t",
+            "btrfs",
+            "-o",
+            "subvolid=5,noatime",
+            &dev,
+            &top,
+        ];
+        out.push(Cmd::new(&mount).why(format!(
+            "btrfs {uuid}: its subvolumes, by path, for the checks and health-checker's ID"
+        )));
+        out.extend(self.slot_checks(x, uuid, mode, &top));
         if x.get("health_check_state").is_some_and(|v| !v.is_null()) {
-            out.push(Cmd::new(&["sh", "-c", &hc_script(&t, &top)]).why("health-checker's LAST_WORKING_BTRFS_ID, from LAST_WORKING_SNAPSHOT's path: the ID its rollback sets as the default"));
+            out.push(Cmd::new(&["sh", "-c", &hc_script(t, &top)]).why("health-checker's LAST_WORKING_BTRFS_ID, from LAST_WORKING_SNAPSHOT's path: the ID its rollback sets as the default"));
         }
-        // The booted slot's fstab mount points, under its mounts (MP_LABEL_PY).
-        if let Some(b) = booted_root(&self.layout.v) {
-            let mut mps: Vec<String> = self
-                .layout
-                .arr(&["storage", "fstab"])
-                .iter()
-                .filter(|e| {
-                    s(e, "type").is_some_and(|t| t != "swap" && t != "none")
-                        && !s(e, "options")
-                            .unwrap_or_default()
-                            .split(',')
-                            .any(|o| o == "bind")
-                })
-                .filter_map(|e| s(e, "file"))
-                .filter(|f| f.starts_with('/') && f != "/")
-                .collect();
-            mps.sort();
-            mps.dedup();
-            if !mps.is_empty() {
-                let mut args = vec![
-                    "python3".to_string(),
-                    "-c".into(),
-                    MP_LABEL_PY.into(),
-                    format!("{top}/{b}"),
-                    t.clone(),
-                ];
-                args.extend(mps);
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                out.push(Cmd::new(&refs).why("the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's"));
-            }
-        }
+        out.extend(self.slot_label_cmd(&top));
         out.push(Cmd::new(&["umount", &top]));
-        // A disk that boots by BIOS too (MicroOS's kvm-and-xen image: GRUB's
-        // core in the BIOS boot partition, boot.img in the MBR), which the
-        // archive doesn't hold.  The source's own images are in the restored
-        // /boot/grub2/i386-pc (the writable @/boot/grub2/i386-pc, not a
-        // snapshot), as grub2-install left them, and grub2-bios-setup writes
-        // them to the new disk, patching their sector addresses, as for Guix
-        // System: the source's own grub2-bios-setup (its GRUB's version) run
-        // from the restored tree by its own dynamic loader and libraries,
-        // without a chroot, else the rescue system's.  It reads the images
-        // and writes the disk's boot areas only; nothing in the target.
-        let dir = shell_quote(&format!("{t}{}/i386-pc", self.grub_dir()));
-        let tq = shell_quote(&t);
-        for d in self.grub_core_partition_devices() {
-            out.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "d={dir}; t={tq}; [ -f \"$d/boot.img\" ] && [ -f \"$d/core.img\" ] || {{ echo \"transactional: $d has no boot.img or core.img (the source's, restored with @/boot/grub2/i386-pc) to write to {d}\" >&2; exit 1; }}
-l=; for x in \"$t/usr/lib64/ld-linux-x86-64.so.2\" \"$t/lib64/ld-linux-x86-64.so.2\"; do [ -x \"$x\" ] && l=$x && break; done
-if [ -n \"$l\" ] && [ -x \"$t/usr/sbin/grub2-bios-setup\" ]; then echo \"the source's grub2-bios-setup ($($l --library-path \"$t/usr/lib64:$t/lib64\" \"$t/usr/sbin/grub2-bios-setup\" --version 2>&1))\"; \"$l\" --library-path \"$t/usr/lib64:$t/lib64\" \"$t/usr/sbin/grub2-bios-setup\" --directory=\"$d\" {d}
-elif command -v grub-bios-setup >/dev/null; then echo \"the rescue system's grub-bios-setup\"; grub-bios-setup --directory=\"$d\" {d}
-else echo \"transactional: neither the source nor the rescue system has a grub-bios-setup, to write the source's BIOS GRUB to {d}\" >&2; exit 1; fi"
-                    ),
-                ])
-                .why(format!("the source's own BIOS GRUB (boot.img and core.img in {}/i386-pc) to the MBR and BIOS boot partition of {d}, by grub2-bios-setup", self.grub_dir()))
-                .may_lack(&["grub-bios-setup"]),
-            );
-        }
+
+        out.extend(self.source_bios_grub());
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }
-        let log = format!("{t}/var/log/bko-holt");
-        out.push(log_copy(&t, &log).why("this restore's log, on the restored system (in @/var)"));
-        out.push(
-            Cmd::new(&["python3", "-c", super::ostree::LABEL_PY, "security.selinux", &format!("{t}/var/log"), &log, &t])
-                .why("the log's SELinux label: /var/log's (every other file kept its own from the backup; nothing in a snapshot is relabelled)"),
-        );
-        out.extend(self.boot_tail(&t));
+        let logs = format!("{t}/var/log");
+        let log = format!("{logs}/bko-holt");
+        out.push(log_copy(t, &log).why("this restore's log, on the restored system (in @/var)"));
+        let label = [
+            "python3",
+            "-c",
+            super::ostree::LABEL_PY,
+            "security.selinux",
+            &logs,
+            &log,
+            t,
+        ];
+        out.push(Cmd::new(&label).why("the log's SELinux label: /var/log's (every other file kept its own from the backup; nothing in a snapshot is relabelled)"));
+        out.extend(self.boot_tail(t));
         out
+    }
+
+    /// The restored files checked against the btrfs UUID, its top level at TOP:
+    /// they lead to kernels and slots that are there.
+    fn slot_checks(&self, x: &Value, uuid: &str, mode: &str, top: &str) -> Vec<Cmd> {
+        // autorewritten
+        let t = &self.opts.target;
+        let (kept, old) = (self.kept_uuids(), self.old_slots(uuid));
+        let check = Cmd::new(&["sh", "-c", &check_script(t, top, mode, &kept, &old)]).warns();
+        if mode != "bls" {
+            return vec![check.why("the ESP's stub, the booted slot's grub.cfg and each grub-snapshot.cfg lead to restored kernels and subvolumes, and every filesystem UUID they name is one load made")];
+        }
+        let slot = |which: &str| x.str_at(&[which, "path"]).unwrap_or_default();
+        let slots = bls_slots_script(t, top, slot("default"), slot("booted"), &old);
+        vec![
+            check.why("each BLS entry's kernel, initrd and rootflags=subvol= are in the restored tree, and every filesystem UUID it names is one load made"),
+            Cmd::new(&["sh", "-c", &slots]).warns().why("an entry boots the default slot (whatever its boot counter), and each entry's kernel has its modules in the slot it boots"),
+        ]
+    }
+
+    /// The booted slot's fstab mount points, under its mounts, labelled
+    /// (`MP_LABEL_PY`), if it has any.
+    fn slot_label_cmd(&self, top: &str) -> Option<Cmd> {
+        // autorewritten
+        let slot = format!("{top}/{}", booted_root(&self.layout.v)?);
+        let mount_points: BTreeSet<&str> = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter(|line| {
+                let options = line.get_str("options").unwrap_or_default();
+                let kind = line.get_str("type");
+                kind.is_some_and(|k| k != "swap" && k != "none")
+                    && options.split(',').all(|o| o != "bind")
+            })
+            .filter_map(|line| line.get_str("file"))
+            .filter(|file| file.starts_with('/') && *file != "/")
+            .collect();
+        if mount_points.is_empty() {
+            return None;
+        }
+        let mut argv = vec!["python3", "-c", MP_LABEL_PY, &slot, &self.opts.target];
+        argv.extend(mount_points);
+        Some(Cmd::new(&argv).why("the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's"))
+    }
+
+    /// A disk that boots by BIOS too (`MicroOS`'s kvm-and-xen image: GRUB's
+    /// core in the BIOS boot partition, boot.img in the MBR), which the
+    /// archive doesn't hold.  The source's own images are in the restored
+    /// /boot/grub2/i386-pc (the writable @/boot/grub2/i386-pc, not a
+    /// snapshot), as grub2-install left them, and grub2-bios-setup writes
+    /// them to the new disk, patching their sector addresses, as for Guix
+    /// System: the source's own grub2-bios-setup (its GRUB's version) run
+    /// from the restored tree by its own dynamic loader and libraries,
+    /// without a chroot, else the rescue system's.  It reads the images
+    /// and writes the disk's boot areas only; nothing in the target.
+    fn source_bios_grub(&mut self) -> Vec<Cmd> {
+        // autorewritten
+        let images = format!("{}/i386-pc", self.grub_dir());
+        let t = shell_quote(&self.opts.target);
+        let dir = shell_quote(&format!("{}{images}", self.opts.target));
+        let setup_on = |disk: String| {
+            let script = format!(
+                r#"d={dir}; t={t}; [ -f "$d/boot.img" ] && [ -f "$d/core.img" ] || {{ echo "transactional: $d has no boot.img or core.img (the source's, restored with @/boot/grub2/i386-pc) to write to {disk}" >&2; exit 1; }}
+l=; for x in "$t/usr/lib64/ld-linux-x86-64.so.2" "$t/lib64/ld-linux-x86-64.so.2"; do [ -x "$x" ] && l=$x && break; done
+if [ -n "$l" ] && [ -x "$t/usr/sbin/grub2-bios-setup" ]; then echo "the source's grub2-bios-setup ($($l --library-path "$t/usr/lib64:$t/lib64" "$t/usr/sbin/grub2-bios-setup" --version 2>&1))"; "$l" --library-path "$t/usr/lib64:$t/lib64" "$t/usr/sbin/grub2-bios-setup" --directory="$d" {disk}
+elif command -v grub-bios-setup >/dev/null; then echo "the rescue system's grub-bios-setup"; grub-bios-setup --directory="$d" {disk}
+else echo "transactional: neither the source nor the rescue system has a grub-bios-setup, to write the source's BIOS GRUB to {disk}" >&2; exit 1; fi"#
+            );
+            Cmd::new(&["sh", "-c", &script])
+                .why(format!("the source's own BIOS GRUB (boot.img and core.img in {images}) to the MBR and BIOS boot partition of {disk}, by grub2-bios-setup"))
+                .may_lack(&["grub-bios-setup"])
+        };
+        let disks = self.grub_core_partition_devices();
+        disks.into_iter().map(setup_on).collect()
     }
 }
 
@@ -1003,6 +1001,7 @@ mod tests {
     /// whatever its boot counter, or loader.conf, or else the first in its order.
     #[test]
     fn the_slot_that_systemd_boot_starts() {
+        // autoreviewed: original kept
         let v = |efi: &str, conf: &str| {
             let entry = |n: u32, file: &str| {
                 format!(
@@ -1037,6 +1036,7 @@ mod tests {
     }
 
     fn plan(v: &Value, extra: &[&str]) -> crate::load::commands::Built {
+        // autoreviewed: original kept
         let l = Layout::from_json(v.clone()).unwrap();
         let mut a = vec!["l.json".to_string()];
         a.extend(extra.iter().map(ToString::to_string));
@@ -1056,6 +1056,7 @@ mod tests {
     }
 
     fn set_at(v: &mut Value, path: &[&str], x: Value) {
+        // autoreviewed: original kept
         let (k, rest) = path.split_first().unwrap();
         let child = match v {
             Value::Obj(kv) => match kv.iter().position(|(key, _)| key == k) {
@@ -1086,6 +1087,7 @@ mod tests {
     /// The source's subvolume list, its default and boot.transactional's
     /// slots, with SUBS added (a pending update's slot 3).
     fn with_subvolumes(v: &mut Value, subs: &[&str]) {
+        // autoreviewed: original kept
         let mut list = v
             .at(&["storage", "btrfs", "0", "subvolumes"])
             .and_then(Value::as_array)
@@ -1100,6 +1102,7 @@ mod tests {
     }
 
     fn uuid_of(v: &Value, path: &str) -> String {
+        // autoreviewed: original kept
         v.at(&["storage", "btrfs", "0", "subvolumes"])
             .and_then(Value::as_array)
             .unwrap()
@@ -1118,6 +1121,7 @@ mod tests {
 
     #[test]
     fn microos_plan() {
+        // autoreviewed: original kept
         let v = microos();
         assert!(of(&v).is_some());
         assert_eq!(booted_root(&v).as_deref(), Some("@/.snapshots/2/snapshot"));
@@ -1311,6 +1315,7 @@ mod tests {
     /// made, which load doesn't make and so doesn't refuse.
     #[test]
     fn microos_kept_uuids_are_one_quoted_word() {
+        // autoreviewed: original kept
         let kept = |uuid: Option<&str>| {
             let mut v = microos();
             if let Some(u) = uuid {
@@ -1357,6 +1362,7 @@ mod tests {
     /// (sfdisk's, parted's) writes nothing.
     #[test]
     fn microos_pmbr_signature() {
+        // autoreviewed: original kept
         let p = text(plan(&microos(), &["--repo", "/srv/repo"]).stage(Stage::Partition));
         let sfdisk = pos(&p, "sfdisk --wipe always");
         let sig = pos(&p, "\\330\\234\\053\\222");
@@ -1392,6 +1398,7 @@ mod tests {
     /// and read-only set last.  Format makes 2, then 2's /etc in it.
     #[test]
     fn microos_nested_etc_order() {
+        // autoreviewed: original kept
         let b = plan(&microos(), &["--repo", "/srv/repo"]);
         let t = top();
         let f = text(b.stage(Stage::Format));
@@ -1472,6 +1479,7 @@ mod tests {
     /// before 2's /etc (a snapshot of 1's) is made there.
     #[test]
     fn microos_copy_rmdirs_the_empty_etc() {
+        // autoreviewed: original kept
         let b = plan(
             &microos(),
             &["--repo", "/srv/repo", "--btrfs-snapshots", "copy"],
@@ -1517,6 +1525,7 @@ mod tests {
     /// the restored machine boots 3.
     #[test]
     fn microos_pending_update() {
+        // autoreviewed: original kept
         let mut v = microos();
         let (u2, u2e) = (
             uuid_of(&v, "@/.snapshots/2/snapshot"),
@@ -1590,6 +1599,7 @@ mod tests {
     /// notes say what was taken.
     #[test]
     fn microos_unread_slot_and_default() {
+        // autoreviewed: original kept
         let read = microos();
         let mut v = read.clone();
         set_at(
@@ -1643,6 +1653,7 @@ mod tests {
     /// the note gives both IDs; one that isn't in the layout is a problem.
     #[test]
     fn health_check_ids() {
+        // autoreviewed: original kept
         let mut v = microos();
         set_at(
             &mut v,
@@ -1669,6 +1680,7 @@ mod tests {
 
     #[test]
     fn problems() {
+        // autoreviewed: original kept
         let mut v = microos();
         set_at(
             &mut v,
@@ -1708,6 +1720,7 @@ mod tests {
     /// shim; and / is fstab's, the default subvolume.
     #[test]
     fn tumbleweed_and_leap_keep_their_arms() {
+        // autoreviewed: original kept
         let mut v = microos();
         set_at(&mut v, &["boot", "transactional"], Value::Null);
         set_at(
@@ -1759,6 +1772,7 @@ mod tests {
     }
 
     fn sh(script: &str, path: &str) -> (bool, String, String) {
+        // autoreviewed: original kept
         let o = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1775,6 +1789,7 @@ mod tests {
     /// A fake `btrfs subvolume show`: a directory with a .subvol file
     /// holding its ID is a subvolume.
     fn fake_btrfs(t: &crate::testutil::Tree) -> String {
+        // autoreviewed: original kept
         let bin = t.p("/fakebin");
         std::fs::create_dir_all(&bin).unwrap();
         let f = bin.join("btrfs");
@@ -1792,6 +1807,7 @@ mod tests {
     /// A restored tree as the guest's: the ESP's stub, slot 2's grub.cfg,
     /// both slots' grub-snapshot.cfg (grub2-snapper-plugin's) and grub.cfg.
     fn grub_tree() -> (crate::testutil::Tree, String, String) {
+        // autoreviewed: original kept
         let t = crate::testutil::Tree::new("tu-check");
         let cfg = format!(
             "set btrfs_relative_path=\"y\"\nmenuentry 'openSUSE MicroOS' {{\n\tinsmod btrfs\n\tsearch --no-floppy --fs-uuid --set=root {RU}\n\tlinux\t/boot/vmlinuz-7.3.3-1-default root=UUID={RU}  ${{extra_cmdline}} quiet\n\tinitrd\t/boot/initrd-7.3.3-1-default\n}}\n"
@@ -1819,6 +1835,7 @@ mod tests {
 
     #[test]
     fn grub_check_runs() {
+        // autoreviewed: original kept
         let (t, tt, top) = grub_tree();
         let path = fake_btrfs(&t);
         // (A UUID with a quote in it is a word of the list like any other.)
@@ -1870,6 +1887,7 @@ mod tests {
     /// in /DIR/KVER/, each slot with its modules.
     #[test]
     fn bls_check_runs() {
+        // autoreviewed: original kept
         let t = crate::testutil::Tree::new("tu-bls");
         let lu = "c0000000-1111-2222-3333-444444444444";
         let e = |n: u32| {
@@ -2001,6 +2019,7 @@ mod tests {
     /// fails, and so does an old one's that is there without its files.
     #[test]
     fn an_old_slot_that_isnt_there_is_a_warning() {
+        // autoreviewed: original kept
         let (t, tt, top) = grub_tree();
         let path = fake_btrfs(&t);
         let (s1, s2) = ("@/.snapshots/1/snapshot", "@/.snapshots/2/snapshot");
@@ -2073,6 +2092,7 @@ mod tests {
     /// a path that isn't a subvolume fails.
     #[test]
     fn health_check_rewrite_runs() {
+        // autoreviewed: original kept
         let t = crate::testutil::Tree::new("tu-hc");
         let f = crate::transactional::HC_STATE;
         t.file(
@@ -2152,6 +2172,7 @@ mod tests {
     /// TPM2 and the recovery key don't come back.
     #[test]
     fn aeon_plan() {
+        // autoreviewed: original kept
         let v = aeon();
         assert_eq!(booted_root(&v).as_deref(), Some("@/.snapshots/1/snapshot"));
         let b = plan(
@@ -2353,6 +2374,7 @@ mod tests {
     /// via-shim systemd-boot arm, which the transactional one goes before.
     #[test]
     fn aeon_before_the_via_shim_arm() {
+        // autoreviewed: original kept
         let mut v = aeon();
         set_at(&mut v, &["boot", "transactional"], Value::Null);
         set_at(
@@ -2378,6 +2400,7 @@ mod tests {
     /// token needs on a new machine.  Without --key-file: a problem.
     #[test]
     fn aeon_kept_header() {
+        // autoreviewed: original kept
         let t = crate::testutil::Tree::new("tu-aeon-hdr");
         let hdr = b"LUKS\xba\xbe\x00\x02 the header, not a real one".to_vec();
         let file = "luks2-header-bc000000-0000-4000-8000-000000000004.img";
@@ -2466,6 +2489,7 @@ mod tests {
     /// kernel update whose boots failed: `+0-3`) and 3 (pending: `+3`, made
     /// the default), 1 booted.
     fn aeon_slots(default: u64) -> Value {
+        // autoreviewed: original kept
         let mut v = aeon();
         let (u1, u1e) = (
             uuid_of(&v, "@/.snapshots/1/snapshot"),
@@ -2537,6 +2561,7 @@ mod tests {
 
     #[test]
     fn aeon_counted_entries() {
+        // autoreviewed: original kept
         let key = ["--repo", "/srv/repo", "--key-file", "aeon_root=/run/pw"];
         // Pending update: 3 the default, its entry sorted first.
         let b = plan(&aeon_slots(3), &key);
@@ -2628,6 +2653,7 @@ mod tests {
     /// in the layout; the booted slot without one is a note.
     #[test]
     fn aeon_problems() {
+        // autoreviewed: original kept
         let key = ["--repo", "/srv/repo", "--key-file", "aeon_root=/run/pw"];
         let mut v = aeon_slots(3);
         let mut entries = v
@@ -2737,6 +2763,7 @@ mod tests {
 
     #[test]
     fn bls_helpers() {
+        // autoreviewed: original kept
         assert_eq!(
             bls_counter("aeon-7.3.3-1-default-1.conf"),
             ("aeon-7.3.3-1-default-1".into(), None)
@@ -2823,6 +2850,7 @@ mod tests {
     /// contradicts itself), the one a dump's own list, by name, gives.
     #[test]
     fn boot_entries_of_one_id_have_one_order() {
+        // autoreviewed: original kept
         let e = |f: &str| crate::json::Obj::new().set("file", f).build();
         let mut names: Vec<String> = (1..=30).rev().map(|n| format!("aeon+{n}.conf")).collect();
         names.push("aeon.conf".into());
@@ -2842,6 +2870,7 @@ mod tests {
     /// MicroOS with slot 1 and its nested /etc as the source had them
     /// read-only or not.
     fn microos_ro(slot: bool, etc: bool) -> Value {
+        // autoreviewed: original kept
         let mut v = microos();
         for (path, ro) in [
             ("@/.snapshots/1/snapshot", slot),
@@ -2871,6 +2900,7 @@ mod tests {
     /// leaves it out.
     #[test]
     fn mutation_a_read_only_child_is_read_only_again() {
+        // autoreviewed: original kept
         let t = top();
         let set = format!("btrfs property set -ts {t}/@/.snapshots/1/snapshot/etc ro true\n");
         for slot in [true, false] {

@@ -457,32 +457,27 @@ fn first_of<'a>(kv: &'a [(String, String)], key: &str) -> Option<&'a str> {
 pub(crate) fn update_initramfs_ostree(sys: &Sys) -> bool {
     ["/usr/sbin/update-initramfs", "/sbin/update-initramfs"]
         .iter()
-        .find_map(|p| sys.read(p))
-        .is_some_and(|t| t.contains("/boot/ostree"))
+        .find_map(|file| sys.read(file))
+        .is_some_and(|script| script.contains("/boot/ostree"))
 }
 
 /// The booted image as `bootc status --json` names it, when bootc is there.
 fn bootc_image(sys: &Sys) -> Value {
-    let Some(out) = sys.run("bootc", &["status", "--json"]) else {
+    // autorewritten
+    let status = sys
+        .run("bootc", &["status", "--json"])
+        .and_then(|out| crate::json::parse(&out).ok());
+    let Some(image) = status
+        .as_ref()
+        .and_then(|s| s.at(&["status", "booted", "image"]))
+    else {
         return Value::Null;
     };
-    let Ok(v) = crate::json::parse(&out) else {
-        return Value::Null;
-    };
-    let img = v.at(&["status", "booted", "image"]);
-    let s = |p: &[&str]| {
-        img.and_then(|i| i.at(p))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    if img.is_none() {
-        return Value::Null;
-    }
     Obj::new()
-        .set("image", s(&["image", "image"]))
-        .set("transport", s(&["image", "transport"]))
-        .set("digest", s(&["imageDigest"]))
-        .set("version", s(&["version"]))
+        .set("image", image.str_at(&["image", "image"]))
+        .set("transport", image.str_at(&["image", "transport"]))
+        .set("digest", image.get_str("imageDigest"))
+        .set("version", image.get_str("version"))
         .build()
 }
 

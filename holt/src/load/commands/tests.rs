@@ -25541,6 +25541,7 @@ fn xattr_on_is_what_the_sources_zfs_meant() {
     let (v23, v24) = (["raidz_expansion", "fast_dedup", "longname", "large_microzap"], ["fast_dedup", "longname", "dynamic_gang_header"]);
     for (which, v, on) in [
         ("2.2", since(&[]), "xattr=dir"),
+        ("TrueNAS 24.10's 2.2.99", since(&["raidz_expansion", "fast_dedup"]), "xattr=dir"),
         ("2.3", since(&v23), "xattr=on"),
         ("2.4", since(&v24), "xattr=on"),
     ] {

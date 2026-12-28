@@ -547,78 +547,62 @@ pub fn decide(f: &Facts) -> Profile {
 /// `bko-rescue --profile`: what was decided and why, one `key value` a
 /// line, for checks.sh and bug reports.
 pub fn describe(f: &Facts, p: &Profile, size: Size) -> Vec<String> {
-    let or_none = |o: &Option<String>| o.clone().unwrap_or_else(|| "(none)".to_string());
-    let mut v = vec![
+    // autorewritten
+    let none = "(none)";
+    let terminal = |yes: bool| if yes { "terminal" } else { "not a terminal" };
+
+    let speed = match f.baud {
+        Some(b) => format!("{b} baud"),
+        None => "(unknown)".to_string(),
+    };
+    let locale = f
+        .locale
+        .as_ref()
+        .map(|(name, value)| format!("{name}={value}"));
+    let assumed = if size.assumed {
+        " (0x0 or unknown, taken as 80x24)"
+    } else {
+        ""
+    };
+    let mode = match &p.plain {
+        Some(why) => format!("mode plain ({why})"),
+        None => "mode full-screen".to_string(),
+    };
+    let colour = if p.colour { "on" } else { "off" };
+    let sgr = if p.caps.joined_sgr {
+        "joined"
+    } else {
+        "one-each"
+    };
+    let cursor = if p.caps.hide_cursor { "hide" } else { "park" };
+    let clear = if p.caps.clear { "2J" } else { "spaces" };
+
+    let mut said = vec![
         format!("os {}", f.os.name()),
-        format!("tty {}", or_none(&f.tty)),
-        format!(
-            "speed {}",
-            f.baud
-                .map_or_else(|| "(unknown)".to_string(), |b| format!("{b} baud"))
-        ),
-        format!("term {}", or_none(&f.term)),
-        format!(
-            "locale {}",
-            f.locale
-                .as_ref()
-                .map(|(k, v)| format!("{k}={v}"))
-                .unwrap_or_else(|| "(none)".into())
-        ),
-        format!(
-            "stdin {}",
-            if f.stdin_tty {
-                "terminal"
-            } else {
-                "not a terminal"
-            }
-        ),
-        format!(
-            "stdout {}",
-            if f.stdout_tty {
-                "terminal"
-            } else {
-                "not a terminal"
-            }
-        ),
-        if size.assumed {
-            format!(
-                "size {}x{} (0x0 or unknown, taken as 80x24)",
-                size.cols, size.rows
-            )
-        } else {
-            format!("size {}x{}", size.cols, size.rows)
-        },
-        match &p.plain {
-            Some(why) => format!("mode plain ({why})"),
-            None => "mode full-screen".to_string(),
-        },
+        format!("tty {}", f.tty.as_deref().unwrap_or(none)),
+        format!("speed {speed}"),
+        format!("term {}", f.term.as_deref().unwrap_or(none)),
+        format!("locale {}", locale.as_deref().unwrap_or(none)),
+        format!("stdin {}", terminal(f.stdin_tty)),
+        format!("stdout {}", terminal(f.stdout_tty)),
+        format!("size {}x{}{assumed}", size.cols, size.rows),
+        mode,
         format!("rule {}", p.rule),
         format!("lines {} ({})", p.lines.name(), p.lines_why),
         format!("draws {}", p.draws.names()),
-        format!(
-            "colour {} ({})",
-            if p.colour { "on" } else { "off" },
-            p.colour_why
-        ),
-        format!(
-            "caps sgr={} cursor={} clear={}",
-            if p.caps.joined_sgr {
-                "joined"
-            } else {
-                "one-each"
-            },
-            if p.caps.hide_cursor { "hide" } else { "park" },
-            if p.caps.clear { "2J" } else { "spaces" }
-        ),
+        format!("colour {colour} ({})", p.colour_why),
+        format!("caps sgr={sgr} cursor={cursor} clear={clear}"),
         format!("esc {}ms", p.esc_ms),
         format!("refresh {}s", p.refresh_s),
     ];
-    for i in &f.ignored {
-        v.push(format!("ignored {i} (not understood)"));
-    }
+    said.extend(
+        f.ignored
+            .iter()
+            .map(|i| format!("ignored {i} (not understood)")),
+    );
     // TERM, the locale, the tty's name and the ignored values come from
     // outside, and this goes to a console.
-    v.into_iter().map(|l| text::ascii(&l)).collect()
+    said.into_iter().map(|line| text::ascii(&line)).collect()
 }
 
 #[cfg(test)]

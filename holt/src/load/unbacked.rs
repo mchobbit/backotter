@@ -281,22 +281,47 @@ pub(crate) fn dump_warning(v: &Value) -> Option<(String, Option<&'static str>)> 
     Some((text, accept))
 }
 
+/// The used disks of such a system or of `SteamOS` that load refuses, and the
+/// others.  None: it isn't one, or has none of either.
+fn beside(layout: &Layout) -> Option<(Vec<String>, Vec<String>)> {
+    let Some(st) = super::steamos::of(&layout.v) else {
+        own_tree(&layout.v)?;
+        let (others, system) = other_disks(layout)?;
+        return Some((others.into_iter().map(|(n, _)| n).collect(), system));
+    };
+    let used = layout.disks.iter().filter(|d| d.used);
+    let (system, others): (Vec<_>, Vec<_>) =
+        used.partition(|d| !super::steamos::roles_on(st, d).is_empty());
+    let names = |l: Vec<&Disk>| -> Vec<String> { l.iter().map(|d| d.name.clone()).collect() };
+    (!system.is_empty() && !others.is_empty()).then(|| (names(others), names(system)))
+}
+
+/// What load and dump say of the disk N of such a system or of `SteamOS`,
+/// whose table load can't make: the disks to leave out together, which load
+/// takes, or what to do as it takes none (`cant_leave_out`; None: the backup
+/// has something of N).  None: it is no such system.
+pub(crate) fn way_without(l: &Layout, n: &str) -> Option<Result<Vec<String>, Option<String>>> {
+    if super::steamos::of(&l.v).is_none() && own_tree(&l.v).is_none() {
+        return None;
+    }
+    let with = l.tied_disks(n);
+    if l.leave_out_disks(&with).problems.is_empty() {
+        return Some(Ok(with));
+    }
+    let of = beside(l).filter(|(others, _)| others.iter().any(|d| d == n));
+    Some(Err(of.and_then(|(_, system)| {
+        let mut out = with;
+        out.retain(|d| !system.contains(d));
+        cant_leave_out(l, &out, &system)
+    })))
+}
+
 /// LAYOUT without the disks that load refuses it for until --leave-out-disk
 /// names them, which the dump says with that option (`dump_warning`, and
 /// `SteamOS`'s own): nothing on those is refused for anything else then.  None:
 /// it has none, or load can't leave them out.
 pub(crate) fn without_outside(layout: &Layout) -> Option<Layout> {
-    let names: Vec<String> = if let Some(st) = super::steamos::of(&layout.v) {
-        let other = |d: &&Disk| d.used && super::steamos::roles_on(st, d).is_empty();
-        let others: Vec<&Disk> = layout.disks.iter().filter(other).collect();
-        if others.len() == layout.disks.iter().filter(|d| d.used).count() {
-            return None;
-        }
-        others.into_iter().map(|d| d.name.clone()).collect()
-    } else {
-        own_tree(&layout.v)?;
-        other_disks(layout)?.0.into_iter().map(|(n, _)| n).collect()
-    };
+    let (names, _) = beside(layout)?;
     let left = layout.leave_out_disks(&names);
     (!names.is_empty() && left.problems.is_empty()).then_some(left.layout)
 }

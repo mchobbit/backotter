@@ -712,6 +712,82 @@ fn what_is_on_an_arrays_partition_is_left_out_with_its_disks() {
     }
 }
 
+/// A data disk with a table that load can't make, a partition of which starts at
+/// sector 0: load and dump name all the disks to leave out together, those that
+/// bko-rescue is given, say no word of files of theirs in the backup, and load
+/// then takes it.  With a part of it on the system's disk neither says to.
+#[test]
+fn a_table_load_cant_make_names_every_disk_to_leave_out() {
+    let at_0 = |t: &Tree, name: &str, minor: u32, on: &[u8]| {
+        let mut img = vec![0u8; 66 * MIB];
+        put(&mut img, 0, on);
+        mbr_entry(&mut img[..512], 0, 0, 0x83, 0, 135_168);
+        t.disk(name, &format!("8:{minor}"), &img, 512)
+            .partition(name, &format!("{name}1"), &format!("8:{}", minor + 1), 1, 0, 135_168, &img);
+    };
+    let kde = || kdelinux::kdelinux_tree(true);
+    let zeros = [0u8; 512];
+    let md = {
+        let t = kde();
+        at_0(&t, "sdk", 160, &zeros);
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&zeros));
+        array(&t, "1.2", &["sdk1", "sdl1"], &ext4_of_48(0x44, "data"));
+        mounted(&t, "94 1 9:0 / /media/data rw - ext4 /dev/md0 rw");
+        (t, FakeRunner::default())
+    };
+    let btrfs = {
+        let t = kde();
+        at_0(&t, "sdk", 160, &btrfs_of_two(1));
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&btrfs_of_two(2)));
+        let fs = "/sys/fs/btrfs/e0e1e2e3-e4e5-e6e7-e8e9-eaebecedeeef";
+        for d in ["sdk1", "sdl1"] {
+            t.file(&format!("{fs}/devices/{d}"), "");
+        }
+        mounted(&t, "94 1 0:77 / /media/data rw - btrfs /dev/sdk1 rw,subvolid=5,subvol=/");
+        (t, FakeRunner::default())
+    };
+    let zfs = {
+        let t = kde();
+        at_0(&t, "sdk", 160, &label(777, 0, "sdk1"));
+        (t, imported("tank", 777, "sdk1"))
+    };
+    for (what, (t, r), disks) in [
+        ("md", md, &["sdk", "sdl"][..]),
+        ("btrfs", btrfs, &["sdk", "sdl"]),
+        ("zfs", zfs, &["sdk"]),
+    ] {
+        let v = run(&t, true, kde_and(r));
+        let flags = format!("{LEAVE} {}", disks.join(&format!(" {LEAVE} ")));
+        let b = planned_on(&v, "nvme0n1");
+        let p: Vec<_> = b.problems.iter().filter(|p| p.contains("can't make such a table")).collect();
+        assert_eq!(p.len(), 1, "{what}: {:?}", b.problems);
+        assert!(p[0].contains(&format!("give load {flags} to restore without")), "{what}: {}", p[0]);
+        assert_eq!(disks_in(&refused_disks(&b)[0], "disks"), disks, "{what}");
+        let said = refusals(&v);
+        let w: Vec<_> = said.iter().filter(|(w, _)| w.contains("can't make such a table")).collect();
+        assert_eq!(w.len(), 1, "{what}: {said:?}");
+        assert!(w[0].0.contains(&format!("({flags})")), "{what}: {}", w[0].0);
+        assert_eq!(w[0].1.as_deref(), Some(LEAVE), "{what}");
+        for text in [p[0].as_str(), &w[0].0] {
+            assert!(!text.contains("filesystem above") && !text.contains("by hand"), "{what}: {text}");
+        }
+        let args: Vec<&str> = disks.iter().flat_map(|d| [LEAVE, *d]).collect();
+        let (ok, text) = takes(&v, &t, &[SYS], &args);
+        assert!(ok, "{what}: {text}");
+    }
+    let t = kde();
+    at_0(&t, "sdk", 160, &label(777, 0, "sdk1"));
+    let p = extra_of(&t, "nvme0n1", None, [ZFS, "zfs"], &label(777, 0, "x"));
+    let v = run(&t, true, kde_and(paired("mirror", "sdk1", &p)));
+    let b = planned_on(&v, "nvme0n1");
+    let said = refusals(&v).into_iter().map(|(w, _)| w);
+    let said = said.chain(b.problems.iter().cloned());
+    let said: Vec<String> = said.filter(|w| w.contains("can't make such a table")).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    let way = "load can't leave it out, as what is there is partly on nvme0n1: dump again with --only-disk nvme0n1";
+    assert!(said.iter().all(|w| w.contains(way) && !w.contains(LEAVE)), "{said:?}");
+}
+
 /// One on the system's disk that load can't make, whatever it is told, isn't
 /// said to come back empty with --accept-empty: load has its own refusal, and
 /// the dump names no option.

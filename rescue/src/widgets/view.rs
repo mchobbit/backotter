@@ -63,36 +63,45 @@ impl View {
         (self.top, self.left)
     }
 
-    /// The lines that fit at `top`, and the two markers.
+    /// The window's rows; one of none still shows a line.
+    fn rows(&self) -> usize {
+        usize::from(self.window).max(1)
+    }
+
+    /// How many lines show from `top` on, and whether `^ more above` and
+    /// `v more below` do.
     fn shown(&self, top: usize) -> (usize, bool, bool) {
-        let w = usize::from(self.window).max(1);
-        let n = self.lines.len();
-        if n <= w {
+        // autorewritten
+        let (n, rows) = (self.len(), self.rows());
+        if n <= rows {
             return (n, false, false);
         }
-        if w == 2 {
+        match rows {
+            // The line itself takes the only row.
+            1 => (1, false, false),
             // Room for one marker: the way on, else the way back.
-            let below = top + 1 < n;
-            return (1, !below, below);
+            2 => {
+                let below = top + 1 < n;
+                (1, !below, below)
+            }
+            _ => {
+                let above = top > 0;
+                let room = rows - usize::from(above);
+                let below = top + room < n;
+                (room - usize::from(below), above, below)
+            }
         }
-        let above = top > 0 && w > 1;
-        let mut rows = w - usize::from(above);
-        let below = top + rows < n && rows > 1;
-        if below {
-            rows -= 1;
-        }
-        (rows, above, below)
     }
 
     /// The last `top` that still fills the window.
     fn max_top(&self) -> usize {
-        let w = usize::from(self.window).max(1);
-        let n = self.lines.len();
-        if n <= w {
+        let (n, rows) = (self.len(), self.rows());
+        if n <= rows {
             return 0;
         }
-        // At the end only the "more above" marker shows.
-        n - (w - usize::from(w > 1))
+        // At the end only the "more above" marker shows, and not even
+        // that in a window of one row.
+        n - (rows - 1).max(1)
     }
 
     fn widest(&self) -> usize {

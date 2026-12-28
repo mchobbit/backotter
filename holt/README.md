@@ -390,18 +390,23 @@ mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
 (installboot, makebootable), and restores with rustic-bko built for that
 system.
 
-FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/load/ufsid.rs`):
+FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
+`src/load/ufsid.rs`):
 
 - A UFS comes back on a partition of a GPT, on a slice of an MBR, or on a whole
   disk without a table, with the settings that `dumpfs -m` and `tunefs -p`
   print, its label, and its ID, so an fstab line may name it in any of GEOM's
-  ways: the partition itself, gpt/, gptid/, ufs/ (UFS2), ufsid/ or label/.  newfs draws a new ID, and no tool of
+  ways: the partition itself, gpt/, gptid/, ufs/ (UFS1 and UFS2), ufsid/,
+  label/, msdosfs/, ext2fs/ or diskid/.  newfs draws a new ID, and no tool of
   FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
   copies.
 - Snapshots of a UFS (`mksnap_ffs`, `dump -L`) aren't made again.  A backup
   that has them holds each as an ordinary file with all that the UFS held when
   it was made, and it comes back as that: `dump` and `plan` warn of them, for
   the room they take.
+- A line by diskid/ holds the old disk's serial number, which a new disk
+  hasn't: `dump` and `plan` warn that the restored system may stop in
+  single-user mode until that line is changed.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from

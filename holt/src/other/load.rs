@@ -1478,9 +1478,12 @@ impl Builder<'_> {
         ))];
         out.extend(self.geli_boot());
         for e in self.layout.arr(&["storage", "fstab"]) {
-            let Some(file) = s(e, "file") else {
+            let (Some(file), Some(spec)) = (s(e, "file"), s(e, "spec")) else {
                 continue;
             };
+            if let Some(w) = super::geom::by_serial(&file, &spec) {
+                self.notes.push(format!("WARNING: {w}"));
+            }
             let snapshots = s(e, "resolves_to")
                 .and_then(|d| self.layout.content(&d)?.get_u64("snapshots"));
             if let Some(n) = snapshots {

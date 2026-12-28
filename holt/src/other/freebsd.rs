@@ -327,8 +327,17 @@ pub(super) fn real_spec(sys: &Sys, spec: &str) -> String {
     }
 }
 
+/// The directories of /dev that GEOM puts a file system's own label in, and
+/// the types of the file systems whose label it is.
+const FS_LABELS: [(&str, &[&str]); 3] = [
+    ("ufs/", &["ufs"]),
+    ("msdosfs/", &["vfat", "msdos"]),
+    ("ext2fs/", &["ext2", "ext3", "ext4"]),
+];
+
 /// The partition a device spec names: /dev/vtbd0p2, /dev/gpt/LABEL,
-/// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL;
+/// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL
+/// (`FS_LABELS`), /dev/diskid/DISK-SERIALp2;
 /// and `DragonFly`'s /dev/part-by-label/NAME.LETTER, the partition LETTER of
 /// the slice whose disklabel64 is named NAME.  Each disk's list of names
 /// holds its GEOM labels (FreeBSD) or its slices' disklabel64 names
@@ -387,13 +396,29 @@ pub fn resolve(
             .find(|(p, _)| p.contents.first().and_then(|c| c.uuid.as_deref()) == Some(u))
             .map(|(p, _)| p.name.clone());
     }
-    if s.starts_with("ufs/") {
+    // A disk by its serial number, or a partition of it.
+    if s.starts_with("diskid/") {
+        return disks.iter().find_map(|(d, found, _)| {
+            let node = glabel_node("diskid/DISK-", d.serial.as_deref()?.as_bytes())?;
+            let name = format!("{}{}", d.name, s.strip_prefix(&node)?);
+            (name == d.name || found.iter().any(|p| p.name == name)).then_some(name)
+        });
+    }
+    // A file system's own label (glabel(8)): ufs/, msdosfs/ and ext2fs/.
+    if let Some((dir, kinds)) = FS_LABELS.iter().find(|(d, _)| s.starts_with(d)) {
         return parts()
             .find(|(p, _)| {
                 p.contents
                     .first()
-                    .and_then(|c| c.label.as_deref())
-                    .and_then(|l| glabel_node("ufs/", l.as_bytes()))
+                    .filter(|c| kinds.contains(&c.kind.as_str()))
+                    .and_then(|c| {
+                        // (A FAT's: its boot sector's first, as
+                        // g_label_msdosfs.c takes it.)
+                        let boot = c.details.0.iter().find(|(k, _)| k == "boot_sector_label");
+                        let boot = boot.and_then(|(_, v)| v.as_str());
+                        boot.or(c.label.as_deref())
+                    })
+                    .and_then(|l| glabel_node(dir, l.as_bytes()))
                     .as_deref()
                     == Some(s)
             })
@@ -915,7 +940,7 @@ pub fn report_only(
     // What newfs and tunefs made the UFS on NAME with, a partition or a whole
     // disk.
     let ufs_facts = |name: &str, c: &Content, extra: &mut Obj| {
-        let dev = format!("/dev/{name}");
+        let mut dev = format!("/dev/{name}");
         let mount = mount_list
             .iter()
             .find(|m| device(&m.spec).as_deref() == Some(name));
@@ -934,7 +959,18 @@ pub fn report_only(
         if let (Some(n), Some(m)) = (snapshots.and_then(|(_, n)| n.as_u64()), mount) {
             sys.warn(snapshots_said(&m.file, n));
         }
-        let newfs = sys.run("dumpfs", &["-m", &dev]);
+        // One mounted by its disk's diskid name has no node of its own while
+        // it is (GEOM takes da1p1 away once diskid/DISK-Xp1 is open for
+        // writing).
+        let mut newfs = sys.run("dumpfs", &["-m", &dev]);
+        if let (None, Some(m)) = (&newfs, mount) {
+            if m.spec != dev {
+                newfs = sys.run("dumpfs", &["-m", &m.spec]);
+                if newfs.is_some() {
+                    dev.clone_from(&m.spec);
+                }
+            }
+        }
         let newfs = newfs.map(|t| newfs_of(&t, &dev));
         if newfs.as_ref().is_none_or(Option::is_none) && sys.runs_commands() {
             sys.warn_refused(format!("{dev}: `dumpfs -m` doesn't say how this UFS was made, so bko-holt load can't make it again and refuses this layout"), None);
@@ -1050,6 +1086,11 @@ pub fn report_only(
             mounts::parse_fstab(&t)
                 .iter()
                 .filter(|e| !on_out(&e.spec))
+                .inspect(|e| {
+                    if let Some(w) = super::geom::by_serial(&e.file, &e.spec) {
+                        sys.warn(w);
+                    }
+                })
                 .map(|e| super::geli::mark(e.to_json(device(&e.spec).as_deref()), &e.spec))
                 .collect(),
         ),
@@ -1342,6 +1383,50 @@ pub(super) mod tests {
                 vec![],
             ),
         ]
+    }
+
+    /// A file system's own label: a UFS's, a FAT's (its boot sector's before
+    /// its root directory's, as GEOM has it) and an ext4's; never one of
+    /// another file system's.
+    #[test]
+    fn file_system_labels_resolve() {
+        let c = |kind: &str, label: &str, boot: Option<&str>| {
+            let mut d = Obj::new();
+            d.put("boot_sector_label", boot.map(str::to_string));
+            vec![Content {
+                kind: kind.into(),
+                usage: "filesystem",
+                uuid: None,
+                label: Some(label.into()),
+                version: None,
+                details: d,
+                extra: None,
+            }]
+        };
+        let parts = vec![
+            found("da0p1", 1, c("vfat", "EFISYS", None)),
+            found("da0p2", 2, c("ufs", "root", None)),
+            found("da0p3", 3, c("ext4", "my linux", None)),
+            found("da0p4", 4, c("vfat", "NEW", Some("OLD"))),
+        ];
+        let mut da0 = raw("da0");
+        da0.serial = Some("S3 X".into());
+        let disks = vec![(da0, parts, vec![])];
+        for (spec, part) in [
+            ("/dev/msdosfs/EFISYS", Some("da0p1")),
+            ("/dev/ufs/root", Some("da0p2")),
+            ("/dev/ext2fs/my%20linux", Some("da0p3")),
+            ("/dev/msdosfs/OLD", Some("da0p4")),
+            ("/dev/msdosfs/NEW", None),
+            ("/dev/msdosfs/root", None),
+            ("/dev/ufs/EFISYS", None),
+            ("/dev/diskid/DISK-S3%20Xp2", Some("da0p2")),
+            ("/dev/diskid/DISK-S3%20X", Some("da0")),
+            ("/dev/diskid/DISK-S3%20Xp5", None),
+            ("/dev/diskid/DISK-S3p2", None),
+        ] {
+            assert_eq!(resolve(spec, &disks).as_deref(), part, "{spec}");
+        }
     }
 
     /// OG4 C-NAMES: glabel (sys/geom/label/g_label.c, `g_label_create`)

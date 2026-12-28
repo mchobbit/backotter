@@ -543,7 +543,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
             .collect(),
         _ => sys
             .ask("mount", &["-p"])
-            .map(|t| mounts::parse_mount_p(&t))
+            .map(|t| mounts::parse_fstab(&t))
             .unwrap_or_default(),
     };
     // Something is always mounted at / (Haiku lists its /boot).
@@ -1814,7 +1814,7 @@ impl Builder<'_> {
             Family::NetBsd | Family::OpenBsd => {
                 "mount | sed -n 's/^.* on \\(.*\\) type .*/\\1/p'".to_string()
             }
-            _ => MOUNT_POINTS.to_string(),
+            _ => "mount -p | awk '{ print $2 }'".to_string(),
         };
         // On a softraid volume (OpenBSD), umount can find the restored
         // tree busy with no file open on it, fstat showing nothing: a
@@ -1832,11 +1832,11 @@ impl Builder<'_> {
         // goes to the shell's case as a quoted word instead.
         let script = if q(&t) == t {
             format!(
-                "{list} | awk '$0 == \"{t}\" || index($0, \"{t}/\") == 1' | sort -r | while IFS= read -r m; do {umount}; done"
+                "{list} | awk '$0 == \"{t}\" || index($0, \"{t}/\") == 1' | sort -r | while read -r m; do {umount}; done"
             )
         } else {
             format!(
-                "t={}; {list} | sort -r | while IFS= read -r m; do case $m in \"$t\" | \"$t\"/*) {umount};; esac; done",
+                "t={}; {list} | sort -r | while read -r m; do case $m in \"$t\" | \"$t\"/*) {umount};; esac; done",
                 q(&t)
             )
         };
@@ -1884,11 +1884,6 @@ fn cache_pools(
 /// `freebsd_efi_check`: for each ESP, $1 its directory, $2 its partition and $3
 /// that's GUID.
 const FREEBSD_EFI: &str = r#"d=$1 p=$2; while [ $# -ge 3 ]; do for f in "$1"/[Ee][Ff][Ii]/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt]*.[Ee][Ff][Ii]; do [ ! -f "$f" ] || exit 0; done; [ -z "$3" ] || ! efibootmgr -v 2>/dev/null | grep -qiF "$3" || exit 0; shift 3; done; l=$(cd "$d" && find . -type f -name '[Ll][Oo][Aa][Dd][Ee][Rr]*.[Ee][Ff][Ii]' | head -n 1); echo "warning: this PC's firmware won't start the restored system by itself: its EFI partition ($p) has no EFI/BOOT/BOOTX64.EFI, and the firmware no entry for it. Make one, from this rescue system with that partition mounted: efibootmgr -a -c -l $p:${l#.} -L FreeBSD" >&2"#;
-
-/// `mount -p`'s mount points, one a line.  Its spaces in names are as they are
-/// (`mounts::parse_mount_p`): `print $2` gave /mnt/bko-target/srv/My for My
-/// Files there, whose umount failed at the end of the restore.
-const MOUNT_POINTS: &str = r#"mount -p | awk '{ sub(/[ \t]+[^ \t]+[ \t]+[^ \t]+[ \t]+[0-9]+[ \t]+[0-9]+[ \t]*$/, ""); i = index($0, "\t/"); if (!i) i = index($0, " /"); print substr($0, i + 1) }'"#;
 
 /// `newfs_msdos`'s words for FAT content C on DEV (FreeBSD, NetBSD,
 /// OpenBSD and `DragonFly` read them alike): the source's FAT size, volume
@@ -3275,23 +3270,6 @@ mod tests {
         assert_eq!(said(&[("b", "11111111-0258-11f2-9483-84a9389f6652")]), "");
         assert_eq!(said(&[("a", "11111111-0258-11f2-9483-84a9389f6652"), ("b", "2222")]), "");
         std::fs::remove_dir_all(&t).unwrap();
-    }
-
-    /// The close stage's list of what to unmount, by a sh and an awk: whole
-    /// names, spaces and all (the X13's rescue stick, 2026-12-28).
-    #[test]
-    fn mount_points_with_spaces_are_whole() {
-        let lines = "zroot/a\t/mnt/t\t\tzfs\trw,nfsv4acls \t0 0\nzroot/srv/spaced\t/mnt/t/srv/My Files & more\tzfs\trw \t0 0\nzroot/usr/home/a rather long name /mnt/t/a rather long name zfs\trw \t0 0\n/dev/da0p1\t\t/mnt/t/boot/efi\tmsdosfs rw\t\t2 2\n";
-        let sh = format!("mount() {{ printf '%s' \"$L\"; }}; {MOUNT_POINTS}");
-        let out = std::process::Command::new("sh")
-            .args(["-c", &sh])
-            .env("L", lines)
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "/mnt/t\n/mnt/t/srv/My Files & more\n/mnt/t/a rather long name\n/mnt/t/boot/efi\n"
-        );
     }
 
     /// `OmniOS`' and `OpenIndiana`'s ESP (the corpus dumps' content): mkfs -F

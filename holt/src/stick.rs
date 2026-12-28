@@ -3201,7 +3201,7 @@ fn root_spec(sys: &Sys, fam: Family) -> Option<(&'static str, String)> {
             .filter_map(crate::other::bsdlabel::parse_mount_line)
             .find(|x| x.1 == "/")
             .map(|x| ("/", x.0)),
-        _ => crate::mounts::parse_mount_p(&sys.run("mount", &["-p"])?)
+        _ => crate::mounts::parse_fstab(&sys.run("mount", &["-p"])?)
             .into_iter()
             .find(|x| x.file == "/")
             .map(|x| ("/", x.spec)),

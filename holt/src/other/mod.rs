@@ -725,7 +725,7 @@ pub fn esp_image(disk: &dyn ByteSource, f: &Found, mounted_at: &[String], extra:
 
 /// The fstab-format lines of `mount -p` as mount entries.
 pub fn mounts_from_p(text: &str) -> Vec<mounts::FstabEntry> {
-    mounts::parse_mount_p(text)
+    mounts::parse_fstab(text)
 }
 
 /// File systems whose figures say nothing of a disk's space: kernel views,

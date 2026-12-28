@@ -127,7 +127,7 @@ pub fn report(
     let hostname = sys.run("hostname", &[]).map(|s| s.trim().to_string());
     let mut raw = disks(sys);
     raw.sort_by(|a, b| crate::sys::natural_cmp(&a.name, &b.name));
-    let mount_list = mounts::parse_mount_p(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
+    let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     #[derive(Debug)]
     struct Seen {
         d: RawDisk,

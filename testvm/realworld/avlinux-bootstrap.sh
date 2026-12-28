@@ -847,9 +847,12 @@ grep "^Boot$entry" <<<"$nvram" | grep -qi "$partuuid" || die "boot entry $entry 
 order=$(sed -n 's/^BootOrder: //p' <<<"$nvram")
 [[ ${order%%,*} == "$entry" ]] || die "boot entry $entry isn't first in the boot order ($order)"
 # The passphrase in no file of the new system's /etc, /root or /boot (read
-# by grep from the key file: never a command line).
-leaks=$(grep -rlaF -f "$KEY" "$T/etc" "$T/root" "$T/boot" 2>/dev/null || true)
-[[ -z $leaks ]] || die "the passphrase is in $(paste -sd ' ' - <<<"$leaks")"
+# by grep from the key file: never a command line).  Only grep's status 1,
+# all searched and nothing found, is a pass.
+rc=0
+leaks=$(grep -rlaF -f "$KEY" "$T/etc" "$T/root" "$T/boot") || rc=$?
+(( rc < 2 )) || die "the search for the passphrase failed (grep: $rc)${leaks:+; it is in $(paste -sd ' ' - <<<"$leaks")}"
+(( rc == 1 )) || die "the passphrase is in $(paste -sd ' ' - <<<"$leaks")"
 
 step "facts"
 lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTLABEL,UUID "$DISK"

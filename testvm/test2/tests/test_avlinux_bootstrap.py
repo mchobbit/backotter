@@ -518,6 +518,35 @@ class Passphrase(Tmp):
             self.assertIn(want, out)
             self.assertNotIn(p.decode("latin-1").strip(), out.replace("avlinux-bootstrap:", ""))
 
+    def test_the_last_search_fails_closed(self):
+        # The script's own lines: a clean system passes, a leak doesn't, nor
+        # does a search that grep couldn't make.
+        lines = CODE[CODE.index("rc=0\nleaks="):CODE.index('step "facts"')]
+        key = self.file("key", "abcdefghij0123456789")
+        for d in ("etc", "root", "boot"):
+            self.file(f"T/{d}/f", "nothing\n")
+
+        def search():
+            rc, out, err = self.sh(f"T={self.t}/T KEY={key}\n{lines}echo passed\n")
+            self.assertNotIn("abcdefghij", out + err)
+            return rc, out + err
+
+        self.assertEqual(search(), (0, "passed\n"))
+        leak = self.file("T/etc/x/crypttab", "a b abcdefghij0123456789 luks\n")
+        rc, out = search()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"the passphrase is in {leak}", out)
+        leak.unlink()
+        shutil.rmtree(self.t / "T/boot")
+        rc, out = search()
+        self.assertEqual(rc, 1, "a directory that isn't there")
+        self.assertIn("the search for the passphrase failed", out)
+        self.file("T/boot/f", "nothing\n")
+        key.unlink()
+        rc, out = search()
+        self.assertEqual(rc, 1, "no key file")
+        self.assertIn("the search for the passphrase failed", out)
+
 
 class Guards(Tmp):
     """The erase's and the writes' guards."""

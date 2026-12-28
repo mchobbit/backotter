@@ -63,16 +63,38 @@ The console menu also gets `6) Restore a backup`, which starts bko-rescue.
 - On a BIOS PC whose own disk is encrypted for booting (GELIBOOT), the
   stick's loader first asks for that disk's passphrase, before our menu.
   Pressing Enter on an empty answer goes on **[lab]**.  The README and the
-  first screen say so.  A UEFI boot didn't stop there **[lab]**.
+  backup's first screen say so.  A UEFI boot didn't stop there **[lab]**.
 
 ### How the menu entry works
 
-The loader entry sets a kernel environment variable, `bko.stick-backup=1`.
-`stick/bsd/console` reads it with `kenv` and starts the backup once per boot,
-on the primary console only, as stick-backup-boot.md does on Linux.  The
-default entry stays the plain rescue.  FreeBSD's loader menu is Lua, and a
-`/boot/lua/local.lua` is the place to add an entry without changing base
-files **[inferred]**.  Items 5 and 6 appear on FreeBSD only.
+Built in step 6 (2026-12-28).
+
+- **The loader entry** is `stick/freebsd/local.lua`, installed as
+  `/boot/lua/local.lua`.  The image's `/boot/lua/loader.lua` loads that file
+  by itself, after `loader.conf` and before the menu.  The entry is the second
+  line, key `P`.  It sets `bko.stick-backup=1` in the kernel's environment and
+  boots.  The first line stays the default, by Enter or when the countdown
+  ends, and is now called "Boot BackOtter rescue".  If anything in the file
+  fails, FreeBSD's own menu comes up without the entry.
+- **The console** (`stick/bsd/console`) reads the variable with `kenv` and
+  starts the backup once per boot, on the primary console only: the first name
+  in the sysctl `kern.console`.  The release image's is the screen (`ttyv0`).
+- **The first screen** of bko-rescue also shows the stick's backups when the
+  stick knows other machines: a row below those.
+- **What was typed during a backup** is forgotten before the result's
+  question, on the Linux stick too: after PASS, Enter powers the PC off.
+- **The other consoles** show the menu while a backup runs, and say on which
+  console.  They don't start bko-rescue, whose look for backups would mount
+  partition 4.  A backup is known by its lock.  A look for backups takes the
+  same lock, so the texts name both.
+- **Before a backup** the console runs `bko-holt store release --all`.  It
+  puts away the mounts that looks for backups left, and refuses while a
+  restore reads one.  Then the backup isn't started.
+- **Items 5 and 6** are there where the system is FreeBSD and has
+  `bko-stick-backup`.  All the other sticks keep `Choose [1-4]`.
+- After PASS: Enter powers off, `r` reboots, `m` opens the menu.  After
+  PARTIAL or FAIL: Enter opens the menu, `r` reboots, `p` powers off.
+- **bko-rescue** lists the backups by `bko-holt store scan`: backup-store.md.
 
 ## 2. Partition 4's file system
 
@@ -180,7 +202,8 @@ So the next run looks at 4 GiB, and:
 
 - a UFS2 labelled `BKOBACKUP`: "This stick has older backups.  They will be
   kept."  After `YES` it writes the entry back and gives the marker the new
-  `stick_id`.  bko-rescue offers the same before a restore;
+  `stick_id`.  bko-rescue needs no entry and writes none: it reads the
+  backups through a `gnop` device at that place (backup-store.md);
 - any other file system: refused, unless `--wipe-old-backups` is given, which
   the confirm screen names;
 - a `BKOBACKUP` with another signature beside it, or larger than its place:
@@ -910,6 +933,21 @@ restore output goes to the user.
 with a real stick, including pulling the stick out during a backup.  QEMU
 can't show what a cheap stick's own cache loses.
 
+**The menus** (step 6): `testvm/realworld/freebsd-menus-qemu.py` drives the
+loader's menu, the console and bko-rescue's own screens on a private image.
+Its cases are run by name; the results of 2026-12-28:
+
+| Case | What it shows | Result |
+|---|---|---|
+| `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
+| `screen:bios`, `screen:uefi` | The same with the release image's settings, on the screen | PASS, screenshots looked at |
+| `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
+| `full:freebsd15:uefi` | The same with ZFS | PASS |
+| `older` | After a new image over the stick: the older backups are listed, and one is restored and boots, without a write to the partition table | PASS |
+
+`full` and `older` also show that a backup's start gets
+partition 4 back while the other console's bko-rescue reads it.
+
 **An image round** is needed for the programs, the menu entry and the console
 to reach users' sticks.  Only the user starts one.  Until then tests use a
 private image.
@@ -1016,6 +1054,27 @@ each is the choice that protects the data best.
   them clearly, with GELI as the next step?  *Recommended: yes.*
 - **D4.** Which testbed may be erased for the one real run?  *Recommended:
   x13*, if it still runs FreeBSD then.
+
+### Step 6's choices, for the user to confirm
+
+Taken while building (2026-12-28), each as the safer or simpler choice:
+
+- **M1.** After a new image, a restore reads the older backups without putting
+  partition 4 back in the table.  A restore writes nothing to the stick.
+- **M2.** bko-rescue doesn't run the quick repair on partition 4 before it
+  reads it.  UFS can be read as a power cut left it.  If a backup then says
+  that partition 4 was left unfinished, or will be added, and the stick had
+  backups, type no `YES`: that would format it (stick-promises.md, W6).
+- **M3.** While bko-rescue holds a chosen backup open for a restore, a backup
+  isn't started on another console.
+- **M4.** A backup from the loader's entry runs on the first console only.  On
+  the release image that is the screen, also for a PC driven over a serial
+  line; there, use item 5.
+- **M5.** The loader's first line reads "Boot BackOtter rescue", not "Boot
+  Multi user".
+- **M6.** The README's part about backups to the stick is on every stick's
+  settings partition, the other BSDs' too.  It says which two sticks do it.
+- **M7.** W25 isn't built (stick-promises.md, "W25 in bko-rescue").
 
 ## What was checked, 2026-12-27
 

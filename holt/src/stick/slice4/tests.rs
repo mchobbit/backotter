@@ -2,6 +2,8 @@
 //! answer as 15.1's did in QEMU and change that file as the real ones do.
 //! `Lab::cut` stops everything after any write, as a power cut does.
 
+mod scan;
+
 use super::tasks::Write;
 use super::*;
 use crate::bytes::MemSource;
@@ -98,6 +100,9 @@ const GAVE_UP: &str = "/dev/da0s4: DIRECTORY CORRUPTED  I=33792  OWNER=root MODE
 ";
 impl Fake {
     fn path(&self, abs: &str) -> PathBuf {
+        if Path::new(abs).starts_with(&self.root) {
+            return abs.into();
+        }
         self.root.join(abs.trim_start_matches('/'))
     }
 
@@ -262,7 +267,10 @@ impl Fake {
         };
         let rw = opts.split(',').any(|o| o == "rw");
         let files = match (*ty, *dev) {
-            ("ufs", "/dev/da0s4") => {
+            ("ufs", "/dev/da0s4" | "/dev/da0.nop") => {
+                if self.mounts.iter().any(|m| m.0 == *dev) {
+                    return (1, format!("mount: {dev}: Device busy"));
+                }
                 if probe::probe_all(&MemSource(self.read("da0", START * 512, 131_072))).is_empty() {
                     return (1, format!("mount: {dev}: Invalid argument"));
                 }
@@ -278,6 +286,7 @@ impl Fake {
                 self.slice4.clone()
             }
             ("msdosfs", "/dev/da0s3") => self.config.clone(),
+            ("nullfs", from) if self.mounts.iter().any(|m| m.1 == from) => self.taken(from),
             _ => panic!("mount of {dev} as {ty}"),
         };
         for (p, b) in &files {
@@ -456,6 +465,17 @@ impl Fake {
                 ok(s)
             }
             ("mount", _) => self.mount(args),
+            ("kldload", ["-n", "geom_nop"]) => ok(String::new()),
+            ("gnop", ["create", "-o", "4294967296", "-s", n, "da0"]) => {
+                let room = self.disks[0].2 - (4 << 30);
+                assert_eq!(n.parse::<u64>().unwrap(), room, "not to the stick's end");
+                std::fs::write(self.path("/dev/da0.nop"), "").unwrap();
+                ok(String::new())
+            }
+            ("gnop", ["destroy", "da0.nop"]) => {
+                std::fs::remove_file(self.path("/dev/da0.nop")).unwrap();
+                ok(String::new())
+            }
             ("umount", [at]) => {
                 let i = self.mounts.iter().position(|m| m.1 == *at)?;
                 let (rw, s4) = (self.mounts[i].3, self.mounts[i].0 == "/dev/da0s4");

@@ -263,6 +263,8 @@ pub struct App {
     /// The file systems that scan couldn't read read-only (its
     /// `skipped`): a machine's drive among them is said (drive.rs).
     pub(crate) found_skipped: Vec<scan::Skipped>,
+    /// The FreeBSD stick's partition 4 may be mounted by our scan.
+    stick_mounted: bool,
     /// The row of `found` chosen.
     pub(crate) found_pick: Option<usize>,
     /// The store chosen there, while it is the target (kept when the
@@ -499,6 +501,7 @@ impl App {
             found: None,
             found_failed: None,
             found_skipped: Vec::new(),
+            stick_mounted: false,
             found_pick: None,
             store: None,
             store_machine: None,
@@ -636,6 +639,7 @@ impl App {
                 }
                 Go::Stay => {}
                 Go::Shell => {
+                    self.release_for_shell();
                     // What Shell does to the disks can't be seen from
                     // here: Review asks for every confirmation again.
                     self.serials.clear();
@@ -861,12 +865,30 @@ impl App {
                 items.push(o(&s::machine_row(n.as_str(), os.as_str(), &self.machine_when(m))));
             }
         }
+        // The FreeBSD stick's own backups are rows here too: behind Type a
+        // location nobody would look for them.
+        let mut stores = Vec::new();
+        if self.looks_on_stick() {
+            if let Some(g) = self.scan(ui) {
+                return g;
+            }
+            stores = self.found.clone().unwrap_or_default();
+        }
+        for st in &stores {
+            let names: Vec<String> = st.machines.iter().map(|m| m.name().as_str().to_string()).collect();
+            items.push(Clean::line(&s::machine_row_stick(&names), cap::LINE));
+        }
         let here = ms.iter().position(|m| m.this_computer && m.ok());
-        let chosen = self.machine_focus.take().or(self.machine).or(here);
-        let text = match here {
+        let on_stick = self.found_pick.filter(|&i| self.store.is_some() && i < stores.len()).map(|i| ms.len() + i);
+        let chosen = self.machine_focus.take().or(self.machine).or(on_stick).or(here);
+        let mut text = match here {
             Some(h) => o(&s::machine_here(names[h].as_str(), &self.machine_when(&ms[h]))),
             None => o(s::MACHINE_NONE_HERE),
         };
+        let unsure = self.unsure_of_stick(&stores);
+        if let Some(u) = &unsure {
+            text = text.join("\n\n", &Clean::text(u, cap::PROBLEM));
+        }
         let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::MACHINE_TITLE).first(), text, items, chosen);
         r.none = o(s::MACHINE_PICK_FIRST);
         r.blocked = blocked;
@@ -876,6 +898,9 @@ impl App {
         }
         r.after = after;
         r.buttons = vec![Button::ok(), Button::other(s::BTN_TYPE_LOCATION, None, B_LOCATION)];
+        if unsure.is_some() {
+            r.buttons.push(Button::other(s::BTN_LOOK_AGAIN, None, B_TRY));
+        }
         if self.keyboard.can_change {
             r.buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
         }
@@ -896,10 +921,16 @@ impl App {
                 self.forget_store();
                 self.on_to_repository()
             }
+            Answer::Ok(i) if i >= ms.len() => self.pick_store(i - ms.len()),
             Answer::Ok(_) => Go::Stay,
             Answer::Button(B_LOCATION) => {
                 self.location_why = None;
                 Go::To(Step::Location)
+            }
+            Answer::Button(B_TRY) => {
+                // What a scan cut short left mounted goes first.
+                self.release_stores();
+                Go::Stay
             }
             Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             // No Back: this is the first screen.
@@ -1101,6 +1132,19 @@ impl App {
 
     // ---- Type a location ----
 
+    /// What looks for backups here: the stick's bko-store, or the FreeBSD
+    /// stick's bko-holt.  None: nothing does, and typing is all there is.
+    fn looker(&self) -> Option<scan::Looker> {
+        if let Some(p) = self.sys.which(scan::PROGRAM) {
+            return Some(scan::Looker::Store(p));
+        }
+        self.holt.clone().filter(|_| self.wh.os == Os::FreeBsd).map(scan::Looker::Holt)
+    }
+
+    fn looks_on_stick(&self) -> bool {
+        self.looker().is_some_and(|l| l.stick_only())
+    }
+
     /// The backups on this computer's disks, looked for once (scan.rs):
     /// none when the helper isn't on this stick, and none when its answer
     /// can't be read, but then `found_failed` says why.
@@ -1108,12 +1152,15 @@ impl App {
         if self.found.is_some() {
             return None;
         }
-        let Some(prog) = self.sys.which(scan::PROGRAM) else {
+        let Some(by) = self.looker() else {
             self.found = Some(Vec::new());
             return None;
         };
         let raw = std::mem::take(&mut self.raw);
-        let r = self.run_job(ui, s::SCR_MACHINE, s::SCAN_TITLE, o(s::SCANNING), scan::cmd(&prog));
+        // (From now on: a scan that is stopped can leave its mount too.)
+        self.stick_mounted = by.stick_only();
+        let text = if by.stick_only() { s::SCANNING_STICK } else { s::SCANNING };
+        let r = self.run_job(ui, s::SCR_MACHINE, s::SCAN_TITLE, o(text), scan::cmd(&by));
         self.raw = raw;
         let out = match r {
             Ok(x) => x,
@@ -1145,12 +1192,41 @@ impl App {
         if self.found.is_none() {
             return;
         }
-        let Some(prog) = self.sys.which(scan::PROGRAM) else { return };
-        let picked = self.store.as_ref().map(|st| st.device.clone());
         let keep = self.target().map(|t| t.place).filter(|p| p.host.is_none() && p.url.starts_with('/')).map(|p| p.url);
+        self.release(keep);
+    }
+
+    /// The same at the session's end, and there the chosen repository's too
+    /// on the FreeBSD stick (a backup can't start while it is mounted), unless
+    /// a restore left running reads it.
+    pub(crate) fn release_at_end(&mut self) {
+        if self.stick_mounted && self.session.keep.is_none() {
+            self.release(None);
+        } else {
+            self.release_stores();
+        }
+    }
+
+    /// Before a shell on the FreeBSD stick: what is there may be the backup.
+    /// While a location is still being chosen nothing is kept.
+    fn release_for_shell(&mut self) {
+        if !self.stick_mounted {
+            return;
+        }
+        if matches!(self.step, Step::Machine | Step::Location) {
+            self.release(None);
+        } else {
+            self.release_stores();
+        }
+    }
+
+    fn release(&mut self, keep: Option<String>) {
+        let Some(by) = self.looker() else { return };
+        let picked = self.store.as_ref().map(|st| st.device.clone());
         // What it couldn't unmount stays as it was: a target's partition
         // then says it is in use, as it would for any other mount.
-        let _ = wait(self.sys.start(scan::release_cmd(&prog, keep.as_deref())), &mut *self.sys);
+        let _ = wait(self.sys.start(scan::release_cmd(&by, keep.as_deref())), &mut *self.sys);
+        self.stick_mounted &= keep.is_some();
         // A machine's drive found, its mount not the one kept: looked for
         // again when it is next the target.
         if self.drive_at.as_ref().is_some_and(|a| keep.as_deref() != Some(a.place.url.as_str())) {
@@ -1200,6 +1276,30 @@ impl App {
         self.on_to_repository()
     }
 
+    /// The look on the FreeBSD stick failed, or couldn't read partition 4:
+    /// said beside what the screen has.
+    fn unsure_of_stick(&self, stores: &[scan::Store]) -> Option<String> {
+        if !self.looks_on_stick() || !stores.is_empty() {
+            return None;
+        }
+        self.unsure()
+    }
+
+    /// Nothing listed, and the scan failed or couldn't look everywhere: said,
+    /// never passed off as "no backups".  The reason is cut short: the screen
+    /// has the field and its help to show too.
+    fn unsure(&self) -> Option<String> {
+        if let Some(w) = &self.found_failed {
+            let w = Clean::line(w, 120);
+            Some(if self.looks_on_stick() { s::scan_failed_stick(w.as_str()) } else { s::scan_failed(w.as_str()) })
+        } else if !self.found_skipped.is_empty() {
+            let names: Vec<String> = self.found_skipped.iter().map(|k| Clean::line(k.device.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
+            Some(s::scan_skipped(&names))
+        } else {
+            None
+        }
+    }
+
     /// Type a location: with backups found, one dialog with their list
     /// (a row per disk, the first chosen) and the field; else the field
     /// alone.
@@ -1210,22 +1310,14 @@ impl App {
         }
         let stores = self.found.clone().unwrap_or_default();
         let mut text = Clean::default();
-        if let Some(w) = self.location_why.filter(|_| by_itself) {
+        let here = self.looks_on_stick();
+        let unsure = if stores.is_empty() { self.unsure() } else { None };
+        // (The stick knows no machine, and has backups on its partition 4, or
+        // may have some.)
+        let none_yet = |w: &&str| here && (!stores.is_empty() || unsure.is_some()) && *w == s::LOCATION_EMPTY;
+        if let Some(w) = self.location_why.filter(|w| by_itself && !none_yet(w)) {
             text = o(w).join("\n\n", &Clean::default());
         }
-        // Nothing listed, and the scan failed or couldn't look everywhere:
-        // said, never passed off as "no backups".  The reason is cut short:
-        // the screen has the field and its help to show too.
-        let unsure = if !stores.is_empty() {
-            None
-        } else if let Some(w) = &self.found_failed {
-            Some(s::scan_failed(Clean::line(w, 120).as_str()))
-        } else if !self.found_skipped.is_empty() {
-            let names: Vec<String> = self.found_skipped.iter().map(|k| Clean::line(k.device.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
-            Some(s::scan_skipped(&names))
-        } else {
-            None
-        };
         if let Some(u) = &unsure {
             text = text.join("", &Clean::text(u, cap::PROBLEM)).join("\n\n", &Clean::default());
         }
@@ -1274,7 +1366,7 @@ impl App {
         }
         let items: Vec<Clean> = stores.iter().map(|st| Clean::line(&st.row(), cap::LINE)).collect();
         let chosen = self.found_pick.filter(|&i| i < stores.len()).unwrap_or(0);
-        let mut c = Choose::new(chrome, text.join("", &o(s::FOUND_TEXT)), items, Some(chosen));
+        let mut c = Choose::new(chrome, text.join("", &o(if here { s::FOUND_TEXT_STICK } else { s::FOUND_TEXT })), items, Some(chosen));
         c.none = o(s::FOUND_PICK_FIRST);
         c.between = ask;
         c.value = self.typed.clone();
@@ -1304,7 +1396,8 @@ impl App {
         if self.drive_at.is_some() {
             return Go::Swap(Step::Repository);
         }
-        let can_look = self.sys.which(scan::PROGRAM).is_some();
+        // The FreeBSD stick looks at itself only: Look again would never find it.
+        let can_look = self.looker().is_some_and(|l| !l.stick_only());
         if let Some(g) = self.scan(ui) {
             return g;
         }
@@ -3251,7 +3344,7 @@ pub fn run(p: &Profile, f: &Facts, opts: Opts) -> i32 {
     // The scan's mounts but the chosen repository's (a restore left
     // running reads it), then the session's files, wiped here, before a
     // signal ends it.
-    app.release_stores();
+    app.release_at_end();
     drop(app);
     crate::term::tty::keep_signals_caught(false);
     ffi::default(SIGS);

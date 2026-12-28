@@ -31,6 +31,7 @@
 //!
 //! Nothing here is FreeBSD's by `cfg`: the tests run it on a made-up stick.
 
+pub mod scan;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -676,6 +677,17 @@ impl BootStick {
         let Some(all) = mounts(sys) else {
             return refuse("mounted", "`mount -p` gives no answer");
         };
+        // The older backups, read with no entry in the table (`scan`, `Task`).
+        let nop = format!("/dev/{}.nop", self.disk.name);
+        if let Some(m) = all.iter().find(|m| m.spec == nop) {
+            return refuse(
+                "mounted",
+                format!(
+                    "the stick's older backups (partition 4's place) are mounted at {f}: run `umount {f}` first",
+                    f = m.file
+                ),
+            );
+        }
         for n in [3, 4] {
             let s = self.slice(n);
             let named = |spec: &str| {
@@ -748,6 +760,9 @@ impl BootStick {
     }
 }
 
+/// How a refusal names them; the scan's words look for it.
+const LINUX_BACKUPS: &str = "a Linux BackOtter stick's backups";
+
 /// The backups of a Linux `BackOtter` stick this FreeBSD image was written
 /// over: the backup GPT at the stick's end still names them.
 fn linux_backups(src: &dyn ByteSource) -> Option<String> {
@@ -760,7 +775,7 @@ fn linux_backups(src: &dyn ByteSource) -> Option<String> {
     };
     let c = probe::probe_all(&part).into_iter().next()?;
     Some(format!(
-        "a Linux BackOtter stick's backups ({}, {})",
+        "{LINUX_BACKUPS} ({}, {})",
         content_words(&c),
         gib(part.len)
     ))

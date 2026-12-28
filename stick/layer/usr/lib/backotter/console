@@ -179,12 +179,25 @@ run_backup() {
     result_screen "$rc"
 }
 
+# drop_typed: forget what was typed while a command ran, whole lines and
+# half ones, so that an Enter pressed too early doesn't answer the next
+# question (after a PASS it powers the PC off, or starts the restored system).
+# By bash alone, as hard_reboot: after a restore nothing is read from the
+# stick, and bash itself puts the terminal back.  -N takes half lines too;
+# it ends after 0.2 s.
+drop_typed() {
+    local typed
+    [[ ! -t 0 ]] || read -rs -t 0.2 -N 65536 typed 2>/dev/null
+    return 0
+}
+
 # result_screen STATUS: what next.  After a PASS Enter powers off; after
 # anything else bko-stick-backup's last lines stay on screen, and Enter goes
 # to the menu, so the person can read the reason or open a shell.
 result_screen() {
     local k
     echo
+    drop_typed
     while :; do
         if [[ $1 -eq 0 ]]; then
             read -r -p "Enter: power off   r: reboot   m: menu " k || exit 0
@@ -273,6 +286,7 @@ restore_result_screen() {
         echo "$where"
         echo
     fi
+    drop_typed
     while :; do
         if [[ $1 -eq 0 ]]; then
             echo "Take the stick out, then press Enter to start the restored system."

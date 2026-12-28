@@ -1,8 +1,8 @@
-//! `bko-holt store`: the store by hand, for tests.  Not in bko-holt's usage:
-//! the backup itself (`stick-backup`) and bko-rescue's list of backups come
-//! with the design's steps 5 and 6, which give `run` a system's own `Host`.
+//! `bko-holt store`: the store by hand, and `scan` and `release` for
+//! bko-rescue on a system that gives `run` its own `Host` (`FreeBSD`'s stick:
+//! `crate::stick::slice4::scan`).  Not in bko-holt's usage.
 
-use super::scan::{Disk, FileSystem, Host, Mount, Released, SCAN_ROOT, release, scan};
+use super::scan::{Disk, FileSystem, Host, Mount, Released, SCAN_ROOT, release, release_all, scan};
 use super::{Store, snaps};
 use crate::json::{self, Value};
 use crate::load::jsonout;
@@ -12,6 +12,7 @@ const USAGE: &str = "Usage: bko-holt store init TOP
        bko-holt store record TOP ID SNAPSHOTS [--hostname NAME]
        bko-holt store scan --json [--base DIR] [--no-mount] [--file-systems FILE]
        bko-holt store release [--base DIR] [--keep PATH]
+       bko-holt store release --all
 
 The backup store, backotter/ at the top of a file system.
 
@@ -23,7 +24,8 @@ The backup store, backotter/ at the top of a file system.
             mounted, read-only, in DIR (/run/bko-store, on a BSD
             /var/run/bko-store)
   release   unmounts what scan left mounted in DIR, but the file system PATH
-            is in
+            is in; --all: what every console's scan left, unless a restore
+            reads it (then nothing, and exit status 1)
 
   --file-systems FILE
             look in the file systems FILE lists, all of them mounted: a JSON
@@ -81,12 +83,7 @@ fn listed(text: &str) -> Result<Listed, String> {
         .ok_or_else(|| "it isn't an array of file systems, each with a device".into())
 }
 
-/// `bko-holt store ARGS`: its exit status.
-pub fn main(args: &[String]) -> u8 {
-    run(args, None)
-}
-
-/// `main`, with HOST the system to scan; None: only `--file-systems`'.
+/// `bko-holt store ARGS`: its exit status.  With HOST the system to scan; None: only `--file-systems`'.
 pub fn run(args: &[String], host: Option<&mut dyn Host>) -> u8 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
@@ -111,7 +108,7 @@ fn command(args: &[String], host: Option<&mut dyn Host>) -> Result<u8, Failed> {
     let failed = |why: String| (1, why);
     let mut words: Vec<&str> = Vec::new();
     let (mut base, mut keep, mut file, mut hostname) = (None, None, None, None);
-    let (mut mount, mut as_json) = (true, false);
+    let (mut mount, mut as_json, mut every) = (true, false, false);
     let mut it = args.iter().map(String::as_str);
     while let Some(a) = it.next() {
         let slot = match a {
@@ -127,6 +124,10 @@ fn command(args: &[String], host: Option<&mut dyn Host>) -> Result<u8, Failed> {
                 as_json = true;
                 continue;
             }
+            "--all" => {
+                every = true;
+                continue;
+            }
             _ if a.starts_with('-') => return Err(usage(format!("unknown argument {a:?}"))),
             _ => {
                 words.push(a);
@@ -137,6 +138,9 @@ fn command(args: &[String], host: Option<&mut dyn Host>) -> Result<u8, Failed> {
             it.next()
                 .ok_or_else(|| usage(format!("{a} needs a value")))?,
         );
+    }
+    if every && (words != ["release"] || base.is_some() || keep.is_some()) {
+        return Err(usage("--all is for release, alone".into()));
     }
     let root = host
         .as_ref()
@@ -177,6 +181,11 @@ fn command(args: &[String], host: Option<&mut dyn Host>) -> Result<u8, Failed> {
             jsonout::write_stdout(&doc.map_err(failed)?.pretty());
         }
         ["scan"] => return Err(usage("scan needs --json".into())),
+        ["release"] if every => {
+            for top in release_all(host.ok_or_else(no_host)?).map_err(failed)? {
+                println!("released {}", top.display());
+            }
+        }
         ["release"] => {
             let did = release(host.ok_or_else(no_host)?, base, keep.map(Path::new));
             let mut code = 0;
@@ -225,6 +234,8 @@ mod tests {
             &["scan", "--json", "--base"],
             &["scan", "--json", "--base", "rel"],
             &["scan", "--what"],
+            &["scan", "--json", "--all"],
+            &["release", "--all", "--keep", "/x"],
         ] {
             assert_eq!(go(bad).unwrap_err().0, 2, "{bad:?}");
         }

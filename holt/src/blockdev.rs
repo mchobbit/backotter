@@ -22,6 +22,7 @@ pub enum Kind {
 
 impl Kind {
     pub fn name(self) -> &'static str {
+        // autoreviewed: original kept
         match self {
             Self::Disk => "disk",
             Self::Partition => "partition",
@@ -195,6 +196,7 @@ pub(crate) fn is_md(name: &str) -> bool {
 }
 
 pub(crate) fn kind_of(name: &str) -> Kind {
+    // autoreviewed: original kept
     let prefix = |p: &str| {
         name.starts_with(p)
             && name[p.len()..]
@@ -412,6 +414,7 @@ pub(crate) fn scan(sys: &Sys) -> Vec<BlockDev> {
 /// Splits a device-mapper name the way LVM builds it: "vg-lv" with dashes
 /// inside each name doubled.
 pub(crate) fn split_lvm_dm_name(dm: &str) -> Option<(String, String)> {
+    // autoreviewed: original kept
     let mut vg = String::new();
     let b: Vec<char> = dm.chars().collect();
     let mut i = 0;
@@ -440,255 +443,546 @@ mod tests {
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 
-    #[test]
-    fn udev_db_parsing() {
-        let u = parse_udev(
-            "S:disk/by-id/ata-X\nS:disk/by-path/pci-0000:00:1f.2-ata-1\nW:4\nI:123\nE:ID_FS_TYPE=ext4\nE:ID_FS_UUID=abc\nE:ID_PATH=pci-0000\nE:NOEQUALS\nG:systemd\nQ:systemd\nV:1\n",
-        );
-        assert_eq!(u.get("ID_FS_TYPE"), Some("ext4"));
-        assert_eq!(u.get("NOEQUALS"), None);
-        assert_eq!(
-            u.links,
-            vec![
-                "/dev/disk/by-id/ata-X",
-                "/dev/disk/by-path/pci-0000:00:1f.2-ata-1"
-            ]
-        );
-        assert!(parse_udev("").props.is_empty());
+    /// 1 MiB, the contents of the disks here.
+    const IMAGE: &[u8] = &[0; 1 << 20];
+
+    fn sys(t: &Tree) -> Sys {
+        Sys::new(t.root(), Box::new(FakeRunner::default()), false)
+    }
+
+    fn names(devs: &[BlockDev]) -> Vec<&str> {
+        devs.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    fn named<'a>(devs: &'a [BlockDev], name: &str) -> &'a BlockDev {
+        devs.iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
     }
 
     #[test]
     fn kinds() {
-        assert_eq!(kind_of("sda"), Kind::Disk);
-        assert_eq!(kind_of("nvme0n1"), Kind::Disk);
-        assert_eq!(kind_of("vda"), Kind::Disk);
-        assert_eq!(kind_of("dm-0"), Kind::Dm);
-        assert_eq!(kind_of("md127"), Kind::Md);
-        assert_eq!(kind_of("md_home"), Kind::Md);
-        assert_eq!(kind_of("md_d0"), Kind::Md);
-        assert_eq!(kind_of("mdx"), Kind::Disk);
-        assert_eq!(kind_of("loop7"), Kind::Loop);
-        assert_eq!(kind_of("zram0"), Kind::Zram);
-        assert_eq!(kind_of("sr0"), Kind::Rom);
-        assert_eq!(kind_of("fd0"), Kind::Floppy);
-        assert_eq!(kind_of("nbd3"), Kind::Nbd);
-        assert_eq!(kind_of("ram0"), Kind::Ram);
-        assert_eq!(kind_of("mmcblk0"), Kind::Disk);
-        for k in [
-            Kind::Disk,
-            Kind::Partition,
-            Kind::Dm,
-            Kind::Md,
-            Kind::Loop,
-            Kind::Zram,
-            Kind::Rom,
-            Kind::Floppy,
-            Kind::Nbd,
-            Kind::Ram,
+        // autorewritten
+        for (name, kind) in [
+            ("sda", Kind::Disk),
+            ("vda", Kind::Disk),
+            ("nvme0n1", Kind::Disk),
+            ("mmcblk0", Kind::Disk),
+            ("dm-0", Kind::Dm),
+            ("md127", Kind::Md),
+            ("md_d0", Kind::Md),
+            ("md_home", Kind::Md),
+            ("loop7", Kind::Loop),
+            ("zram0", Kind::Zram),
+            ("sr0", Kind::Rom),
+            ("fd0", Kind::Floppy),
+            ("nbd3", Kind::Nbd),
+            ("nbd0p1", Kind::Nbd),
+            ("ram0", Kind::Ram),
+            // The prefix alone doesn't make the kind.
+            ("mdx", Kind::Disk),
+            ("md", Kind::Disk),
+            ("dm-", Kind::Disk),
+            ("loop-control", Kind::Disk),
+            ("ramdisk", Kind::Disk),
+            ("xloop0", Kind::Disk),
         ] {
-            assert!(!k.name().is_empty());
+            assert_eq!(kind_of(name), kind, "{name}");
+            assert_eq!(is_md(name), kind == Kind::Md, "{name}");
+        }
+        assert_eq!(Kind::default(), Kind::Disk);
+    }
+
+    /// The names go into the dump.
+    #[test]
+    fn kind_names() {
+        // autorewritten
+        for (kind, name) in [
+            (Kind::Disk, "disk"),
+            (Kind::Partition, "partition"),
+            (Kind::Dm, "dm"),
+            (Kind::Md, "md"),
+            (Kind::Loop, "loop"),
+            (Kind::Zram, "zram"),
+            (Kind::Rom, "rom"),
+            (Kind::Floppy, "floppy"),
+            (Kind::Nbd, "nbd"),
+            (Kind::Ram, "ram"),
+        ] {
+            assert_eq!(kind.name(), name);
         }
     }
 
     #[test]
     fn lvm_names() {
-        assert_eq!(
-            split_lvm_dm_name("vg0-root"),
-            Some(("vg0".into(), "root".into()))
+        // autorewritten
+        for (dm, vg, lv) in [
+            ("vg0-root", "vg0", "root"),
+            ("my--vg-lv--a", "my-vg", "lv-a"),
+            ("debian--vg-swap_1", "debian-vg", "swap_1"),
+            ("vg-thin-tpool", "vg", "thin-tpool"),
+            // Of an odd run of dashes, the last one parts the names.
+            ("a---b", "a-", "b"),
+            ("é-ü", "é", "ü"),
+        ] {
+            let split = split_lvm_dm_name(dm);
+            assert_eq!(split, Some((vg.into(), lv.into())), "{dm}");
+        }
+        for dm in ["nodash", "only--pairs", "-lv", "vg-", "-", ""] {
+            assert_eq!(split_lvm_dm_name(dm), None, "{dm}");
+        }
+    }
+
+    #[test]
+    fn udev_records() {
+        // autorewritten
+        let u = parse_udev(
+            "S:disk/by-path/pci-0000:00:1f.2-ata-1\nS:disk/by-id/ata-X\nW:4\nI:123\nL:-100\nE:ID_FS_TYPE=ext4\nE:ID_FS_TYPE=xfs\nE:ID_FS_LABEL= a=b \nE:NOEQUALS\nG:systemd\nQ:systemd\nV:1\n",
         );
+        assert_eq!(u.get("ID_FS_TYPE"), Some("ext4"));
+        assert_eq!(u.get("ID_FS_LABEL"), Some(" a=b "));
+        assert_eq!(u.get("NOEQUALS"), None);
+        assert_eq!(u.props.len(), 3);
         assert_eq!(
-            split_lvm_dm_name("my--vg-lv--a"),
-            Some(("my-vg".into(), "lv-a".into()))
+            u.links,
+            [
+                "/dev/disk/by-id/ata-X",
+                "/dev/disk/by-path/pci-0000:00:1f.2-ata-1"
+            ]
         );
+        assert_eq!(u.link_priority, Some(-100));
+
+        let nothing = parse_udev("");
+        assert!(nothing.props.is_empty() && nothing.links.is_empty());
+        assert_eq!(nothing.link_priority, None);
+    }
+
+    #[test]
+    fn the_last_link_priority_counts() {
+        for (record, priority) in [
+            ("L: 50 \n", Some(50)),
+            ("L:1\nL:2\n", Some(2)),
+            ("L:1\nL:x\n", None),
+            ("L:4294967296\n", None),
+        ] {
+            assert_eq!(parse_udev(record).link_priority, priority, "{record}");
+        }
+    }
+
+    /// `wwn` of the disk `sda`, whose directory in sysfs has FILES.
+    fn wwn_with(files: &[(&str, &str)]) -> Option<String> {
+        let read = |path: &str| {
+            let file = path.strip_prefix("/sys/block/sda/")?;
+            let (_, text) = files.iter().find(|(name, _)| *name == file)?;
+            Some((*text).to_string())
+        };
+        wwn(read, "sda")
+    }
+
+    #[test]
+    fn a_wwn_is_one_no_two_disks_should_have() {
+        // autorewritten
+        for (wwid, id) in [
+            (" NAA.5000C500A1B2C3D4\n", "naa.5000c500a1b2c3d4"),
+            ("eui.0025384361a08d76\n", "eui.0025384361a08d76"),
+            // Two digits that aren't 0 are enough.
+            ("eui.0100000000000200", "eui.0100000000000200"),
+            (
+                "uuid.6c1f4b7e-0d52-4f0e-9a63-1b7d5e2c8f90",
+                "uuid.6c1f4b7e-0d52-4f0e-9a63-1b7d5e2c8f90",
+            ),
+        ] {
+            assert_eq!(wwn_with(&[("wwid", wwid)]).as_deref(), Some(id));
+        }
+        for wwid in [
+            "t10.ATA     QEMU HARDDISK   QM00001",
+            "naa.3000c500a1b2c3d4",
+            "eui.0000000000000000",
+            "eui.0100000000000000",
+            "eui.1111111111111111",
+            "uuid.-11111111-1111-1111-1111-111111111111",
+            // Without its first digit, the kind of NAA name, it is all 6s.
+            "naa.5666666666666666",
+            "naa.",
+            "naa.é00",
+            "eui",
+        ] {
+            assert_eq!(wwn_with(&[("wwid", wwid)]), None, "{wwid}");
+        }
+    }
+
+    #[test]
+    fn the_wwid_is_the_disks_own_else_its_drivers() {
+        // autorewritten
+        let driver = ("device/wwid", "naa.5000c500a1b2c3d4\n");
+        let drivers = Some("naa.5000c500a1b2c3d4".to_string());
+        assert_eq!(wwn_with(&[driver]), drivers);
+        assert_eq!(wwn_with(&[("wwid", " \n"), driver]), drivers);
         assert_eq!(
-            split_lvm_dm_name("debian--vg-swap_1"),
-            Some(("debian-vg".into(), "swap_1".into()))
+            wwn_with(&[("wwid", "eui.0025384361a08d76"), driver]).as_deref(),
+            Some("eui.0025384361a08d76")
         );
-        assert_eq!(split_lvm_dm_name("nodash"), None);
-        assert_eq!(split_lvm_dm_name("-lv"), None);
-        assert_eq!(split_lvm_dm_name("vg-"), None);
-        assert_eq!(
-            split_lvm_dm_name("vg-thin-tpool"),
-            Some(("vg".into(), "thin-tpool".into()))
-        );
+        // One that is there but of no use is still the disk's.
+        assert_eq!(wwn_with(&[("wwid", "t10.X"), driver]), None);
+        assert_eq!(wwn_with(&[]), None);
     }
 
     #[test]
     fn a_hidden_device_has_no_wwn_of_its_own() {
-        let of = |hidden: Option<&str>| {
-            wwn(
-                |p| match p.rsplit('/').next() {
-                    Some("wwid") => Some("eui.0025384361a08d76\n".to_string()),
-                    Some("hidden") => hidden.map(str::to_string),
-                    _ => None,
-                },
-                "nvme0c0n1",
-            )
-        };
-        assert!(of(None).is_some() && of(Some("0\n")).is_some());
-        assert_eq!(of(Some("1\n")), None);
+        // autorewritten
+        let id = ("wwid", "eui.0025384361a08d76\n");
+        assert!(wwn_with(&[id]).is_some());
+        assert!(wwn_with(&[id, ("hidden", "0\n")]).is_some());
+        assert!(wwn_with(&[id, ("hidden", "\n")]).is_some());
+        assert_eq!(wwn_with(&[id, ("hidden", "1\n")]), None);
+
+        let read = |path: &str| (path == "/sys/block/nvme0c0n1/hidden").then(|| "1\n".to_string());
+        assert!(hidden(read, "nvme0c0n1"));
+        assert!(!hidden(read, "nvme0n1"));
     }
 
     #[test]
     fn scans_fake_sysfs() {
+        // autorewritten
         let t = Tree::new("blockdev");
-        let img = vec![0u8; 1 << 20];
-        t.disk("vda", "254:0", &img, 512)
-            .partition("vda", "vda1", "254:1", 1, 2048, 1024, &img)
-            .partition("vda", "vda2", "254:2", 2, 4096, 2048, &img)
-            .partition("vda", "vda10", "254:10", 10, 8192, 100, &img)
+        t.disk("vda", "254:0", IMAGE, 512)
+            .partition("vda", "vda1", "254:1", 1, 2048, 1024, IMAGE)
+            .partition("vda", "vda2", "254:2", 2, 4096, 2048, IMAGE)
+            .partition("vda", "vda10", "254:10", 10, 8192, 0, IMAGE)
             .file("/sys/block/vda/vda2/holders/dm-0", "")
-            .disk("dm-0", "253:0", &img[..65536], 512)
+            .file("/sys/block/vda/no-partition/size", "8\n")
+            .disk("dm-0", "253:0", &IMAGE[..65536], 512)
             .file("/sys/block/dm-0/dm/name", "vg0-root\n")
             .file("/sys/block/dm-0/dm/uuid", "LVM-abc\n")
             .file("/sys/block/dm-0/slaves/vda2", "")
             .disk("loop0", "7:0", &[], 512)
-            .disk("sr0", "11:0", &[], 2048)
-            .file("/sys/block/vda/device/model", "QEMU HARDDISK   \n")
-            .file("/sys/block/vda/queue/discard_max_bytes", "2147483136\n")
-            .file("/run/udev/data/b254:0", "S:disk/by-path/virtio-pci-0000:00:04.0\nE:ID_SERIAL_SHORT=SER123\nE:ID_PATH=pci-0000:00:04.0\n");
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        let devs = scan(&s);
-        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["dm-0", "vda", "vda1", "vda2", "vda10"]);
-        let vda = &devs[1];
-        assert_eq!(vda.kind, Kind::Disk);
-        assert_eq!(vda.size_bytes, 1 << 20);
-        assert_eq!(vda.model.as_deref(), Some("QEMU HARDDISK"));
-        assert_eq!(vda.serial.as_deref(), Some("SER123"));
-        assert_eq!(vda.transport().as_deref(), Some("virtio"));
-        assert_eq!(vda.discard_max_bytes, Some(2_147_483_136));
-        assert_eq!(vda.removable, Some(false));
+            .disk("loop1", "7:1", IMAGE, 512)
+            .file("/sys/block/loop1/loop/backing_file", "/srv/a.img\n")
+            .disk("sr0", "11:0", &[], 2048);
+        let devs = scan(&sys(&t));
+        // Not the empty loop0 and sr0; an empty partition is one all the same.
         assert_eq!(
-            vda.udev.links,
-            vec!["/dev/disk/by-path/virtio-pci-0000:00:04.0"]
+            names(&devs),
+            ["dm-0", "loop1", "vda", "vda1", "vda2", "vda10"]
         );
-        let vda2 = &devs[3];
-        assert_eq!(vda2.kind, Kind::Partition);
+
+        let vda = named(&devs, "vda");
+        assert_eq!((vda.kind, vda.devno.as_str()), (Kind::Disk, "254:0"));
+        assert_eq!((vda.parent.as_deref(), vda.partition_number), (None, None));
+        assert_eq!(vda.size_bytes, 1 << 20);
+        assert_eq!(vda.removable, Some(false));
+        assert_eq!(vda.dev_path(), "/dev/vda");
+
+        let vda2 = named(&devs, "vda2");
+        assert_eq!((vda2.kind, vda2.devno.as_str()), (Kind::Partition, "254:2"));
         assert_eq!(vda2.parent.as_deref(), Some("vda"));
         assert_eq!(vda2.partition_number, Some(2));
         assert_eq!(vda2.start_sectors, Some(4096));
         assert_eq!(vda2.size_bytes, 2048 * 512);
-        assert_eq!(vda2.holders, vec!["dm-0"]);
-        assert_eq!(vda2.logical_block_size, 512);
-        assert_eq!(vda2.model, None);
-        assert_eq!(vda2.removable, None);
+        assert_eq!(vda2.holders, ["dm-0"]);
         assert_eq!(vda2.sysfs(), "/sys/block/vda/vda2");
         assert_eq!(vda2.dev_path(), "/dev/vda2");
-        let dm = &devs[0];
+
+        let dm = named(&devs, "dm-0");
         assert_eq!(dm.kind, Kind::Dm);
         assert_eq!(dm.dm_name.as_deref(), Some("vg0-root"));
         assert_eq!(dm.dm_uuid.as_deref(), Some("LVM-abc"));
-        assert_eq!(dm.slaves, vec!["vda2"]);
+        assert_eq!(dm.slaves, ["vda2"]);
         assert_eq!(dm.sysfs(), "/sys/block/dm-0");
+
+        let backing_file = named(&devs, "loop1").loop_backing_file.as_deref();
+        assert_eq!(backing_file, Some("/srv/a.img"));
+    }
+
+    /// The queue is the disk's, for its partitions too; the driver's
+    /// attributes are the disk's alone, even where a partition's directory
+    /// or udev record has them.
+    #[test]
+    fn what_a_partition_has_of_its_disk() {
+        // autorewritten
+        let t = Tree::new("blockdev-attributes");
+        t.disk("sda", "8:0", IMAGE, 512)
+            .partition("sda", "sda1", "8:1", 1, 2048, 1024, IMAGE)
+            .file("/sys/block/sda/queue/logical_block_size", "4096\n")
+            .file("/sys/block/sda/queue/physical_block_size", "8192\n")
+            .file("/sys/block/sda/queue/rotational", "1\n")
+            .file("/sys/block/sda/queue/discard_max_bytes", "2147483136\n")
+            .file("/sys/block/sda/sda1/ro", "1\n");
+        for dir in ["/sys/block/sda", "/sys/block/sda/sda1"] {
+            t.file(&format!("{dir}/removable"), "1\n")
+                .file(&format!("{dir}/device/model"), "QEMU HARDDISK   \n")
+                .file(&format!("{dir}/device/vendor"), "ATA     \n")
+                .file(&format!("{dir}/device/rev"), "2.5+\n");
+        }
+        for record in ["/run/udev/data/b8:0", "/run/udev/data/b8:1"] {
+            t.file(
+                record,
+                "S:disk/by-id/ata-X\nE:ID_SERIAL_SHORT=SER123\nE:ID_WWN=0x5000c500\n",
+            );
+        }
+        let devs = scan(&sys(&t));
+        let (disk, part) = (named(&devs, "sda"), named(&devs, "sda1"));
+
+        for dev in [disk, part] {
+            assert_eq!(dev.logical_block_size, 4096);
+            assert_eq!(dev.physical_block_size, 8192);
+            assert_eq!(dev.rotational, Some(true));
+            assert_eq!(dev.discard_max_bytes, Some(2_147_483_136));
+            assert_eq!(dev.udev.get("ID_WWN"), Some("0x5000c500"));
+            assert_eq!(dev.udev.links, ["/dev/disk/by-id/ata-X"]);
+        }
+        // sysfs counts in 512 bytes, whatever the disk's own block size.
+        assert_eq!((disk.size_bytes, part.size_bytes), (1 << 20, 1024 * 512));
+        assert_eq!((disk.read_only, part.read_only), (Some(false), Some(true)));
+
+        assert_eq!(disk.removable, Some(true));
+        assert_eq!(disk.model.as_deref(), Some("QEMU HARDDISK"));
+        assert_eq!(disk.vendor.as_deref(), Some("ATA"));
+        assert_eq!(disk.firmware.as_deref(), Some("2.5+"));
+        assert_eq!(disk.serial.as_deref(), Some("SER123"));
+        assert_eq!(disk.wwid.as_deref(), Some("0x5000c500"));
+
+        assert_eq!(part.removable, None);
+        for text in [
+            &part.model,
+            &part.vendor,
+            &part.firmware,
+            &part.serial,
+            &part.wwid,
+        ] {
+            assert_eq!(*text, None);
+        }
+    }
+
+    /// A disk with nothing in sysfs but its size, or nothing of use.
+    #[test]
+    fn missing_and_bad_attributes() {
+        // autorewritten
+        let t = Tree::new("blockdev-missing");
+        t.file("/sys/block/sda/size", "8\n")
+            .file("/sys/block/sdb/size", "8\n")
+            .file("/sys/block/sdb/ro", "2\n")
+            .file("/sys/block/sdb/removable", "\n")
+            .file("/sys/block/sdb/queue/logical_block_size", "x\n")
+            .file("/sys/block/sdb/queue/physical_block_size", "0\n")
+            .file("/sys/block/sdc/size", "x\n");
+        let devs = scan(&sys(&t));
+        assert_eq!(names(&devs), ["sda", "sdb"]);
+
+        let bare = &devs[0];
+        assert_eq!(bare.devno, "");
+        assert_eq!(bare.logical_block_size, 512);
+        assert_eq!(bare.physical_block_size, 512);
+        assert_eq!(bare.start_sectors, None);
+        assert_eq!(bare.discard_max_bytes, None);
+        assert_eq!(
+            [bare.rotational, bare.removable, bare.read_only],
+            [None, None, None]
+        );
+
+        let bad = &devs[1];
+        assert_eq!(bad.logical_block_size, 512);
+        assert_eq!(bad.physical_block_size, 0);
+        assert_eq!((bad.read_only, bad.removable), (Some(false), None));
     }
 
     /// Open question 43: a virtio-blk disk's serial is in the block
     /// device's own `serial` (no device/serial, no udev record); a disk
     /// with none, or an empty one, has none; a partition never has one.
+    /// The driver's comes first, then udev's.
     #[test]
-    fn a_virtio_disks_own_serial() {
-        let t = Tree::new("blockdev-virtio-serial");
-        let img = vec![0u8; 1 << 20];
-        t.disk("vda", "254:0", &img, 512)
-            .partition("vda", "vda1", "254:1", 1, 2048, 1024, &img)
+    fn whose_serial() {
+        // autorewritten
+        let t = Tree::new("blockdev-serial");
+        t.disk("vda", "254:0", IMAGE, 512)
+            .partition("vda", "vda1", "254:1", 1, 2048, 1024, IMAGE)
             .file("/sys/block/vda/serial", "  BKO-SRC-1 \n")
-            .disk("vdb", "254:16", &img, 512)
-            .disk("vdc", "254:32", &img, 512)
+            .file("/sys/block/vda/vda1/serial", "BKO-SRC-1\n")
+            .disk("vdb", "254:16", IMAGE, 512)
+            .disk("vdc", "254:32", IMAGE, 512)
             .file("/sys/block/vdc/serial", "\n")
-            .disk("sda", "8:0", &img, 512)
+            .disk("sda", "8:0", IMAGE, 512)
             .file("/sys/block/sda/device/serial", "DRIVER-SN\n")
             .file("/sys/block/sda/serial", "OWN-SN\n")
-            .file("/run/udev/data/b8:0", "E:ID_SERIAL_SHORT=UDEV-SN\n");
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        let devs = scan(&s);
-        let serial = |n: &str| {
-            devs.iter()
-                .find(|d| d.name == n)
-                .and_then(|d| d.serial.clone())
-        };
-        assert_eq!(serial("vda").as_deref(), Some("BKO-SRC-1"));
-        assert_eq!(serial("vda1"), None);
-        assert_eq!(serial("vdb"), None);
-        assert_eq!(serial("vdc"), None);
-        // The driver's comes first.
-        assert_eq!(serial("sda").as_deref(), Some("DRIVER-SN"));
+            .file("/run/udev/data/b8:0", "E:ID_SERIAL_SHORT=UDEV-SN\n")
+            .disk("sdb", "8:16", IMAGE, 512)
+            .file("/sys/block/sdb/serial", "OWN-SN\n")
+            .file("/run/udev/data/b8:16", "E:ID_SERIAL_SHORT= UDEV-SN \n")
+            .disk("sdc", "8:32", IMAGE, 512)
+            .file("/sys/block/sdc/serial", "OWN-SN\n")
+            .file("/run/udev/data/b8:32", "E:ID_SERIAL_SHORT= \n");
+        let devs = scan(&sys(&t));
+        for (name, serial) in [
+            ("vda", Some("BKO-SRC-1")),
+            ("vda1", None),
+            ("vdb", None),
+            ("vdc", None),
+            ("sda", Some("DRIVER-SN")),
+            ("sdb", Some("UDEV-SN")),
+            ("sdc", Some("OWN-SN")),
+        ] {
+            assert_eq!(named(&devs, name).serial.as_deref(), serial, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_drivers_wwid_and_nvme_firmware_come_first() {
+        // autorewritten
+        let t = Tree::new("blockdev-wwid");
+        t.disk("sda", "8:0", IMAGE, 512)
+            .file("/sys/block/sda/device/wwid", "naa.5000c500\n")
+            .file("/run/udev/data/b8:0", "E:ID_WWN=0x5000c500\n")
+            .file("/sys/block/sda/device/firmware_rev", "4B2QJXD7\n")
+            .file("/sys/block/sda/device/rev", "2.5+\n");
+        let devs = scan(&sys(&t));
+        assert_eq!(devs[0].wwid.as_deref(), Some("naa.5000c500"));
+        assert_eq!(devs[0].firmware.as_deref(), Some("4B2QJXD7"));
     }
 
     #[test]
     fn transports() {
-        let mk = |name: &str, props: &[(&str, &str)]| BlockDev {
-            name: name.into(),
-            kind: Kind::Disk,
-            devno: String::new(),
-            size_bytes: 1,
-            parent: None,
-            partition_number: None,
-            start_sectors: None,
-            holders: vec![],
-            slaves: vec![],
-            logical_block_size: 512,
-            physical_block_size: 512,
-            rotational: None,
-            removable: None,
-            read_only: None,
-            discard_max_bytes: None,
-            model: None,
-            vendor: None,
-            serial: None,
-            wwid: None,
-            firmware: None,
-            dm_name: None,
-            dm_uuid: None,
-            loop_backing_file: None,
-            udev: Udev {
-                props: props
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-                links: vec![],
-                link_priority: None,
-            },
-        };
-        assert_eq!(mk("nvme0n1", &[]).transport().as_deref(), Some("nvme"));
-        assert_eq!(mk("mmcblk0", &[]).transport().as_deref(), Some("mmc"));
-        assert_eq!(mk("xvda", &[]).transport().as_deref(), Some("xen"));
-        assert_eq!(
-            mk("sda", &[("ID_BUS", "ata")]).transport().as_deref(),
-            Some("sata")
-        );
-        assert_eq!(
-            mk("sda", &[("ID_BUS", "usb")]).transport().as_deref(),
-            Some("usb")
-        );
-        assert_eq!(
-            mk(
+        // autorewritten
+        for (name, record, transport) in [
+            // The name tells more than udev.
+            ("nvme0n1", "E:ID_BUS=scsi", Some("nvme")),
+            ("mmcblk0", "", Some("mmc")),
+            ("vda", "", Some("virtio")),
+            ("xvda", "", Some("xen")),
+            ("sda", "E:ID_BUS=ata", Some("sata")),
+            ("sda", "E:ID_BUS=usb", Some("usb")),
+            ("sda", "E:ID_BUS=ieee1394", Some("ieee1394")),
+            ("sda", "E:ID_BUS=scsi", Some("scsi")),
+            (
                 "sda",
-                &[
-                    ("ID_BUS", "scsi"),
-                    ("ID_PATH", "pci-0000:00:05.0-scsi-0:0:0:0")
-                ]
-            )
-            .transport()
-            .as_deref(),
-            Some("scsi")
-        );
-        assert_eq!(
-            mk(
+                "E:ID_BUS=scsi\nE:ID_PATH=pci-0000:00:05.0-scsi-0:0:0:0",
+                Some("scsi"),
+            ),
+            (
                 "sda",
-                &[
-                    ("ID_BUS", "scsi"),
-                    ("ID_PATH", "virtio-pci-0000:00:05.0-scsi-0:0:0:0")
-                ]
-            )
-            .transport()
-            .as_deref(),
-            Some("virtio-scsi")
-        );
+                "E:ID_BUS=scsi\nE:ID_PATH=virtio-pci-0000:00:05.0-scsi-0:0:0:0",
+                Some("virtio-scsi"),
+            ),
+            (
+                "sda",
+                "E:ID_BUS=scsi\nE:ID_PATH=pci-0000:00:05.0-virtio-scsi",
+                Some("virtio-scsi"),
+            ),
+            ("sda", "E:ID_PATH=virtio-pci-0000:00:05.0", None),
+            ("sda", "", None),
+        ] {
+            let dev = BlockDev {
+                name: name.into(),
+                udev: parse_udev(record),
+                ..Default::default()
+            };
+            assert_eq!(dev.transport().as_deref(), transport, "{name} {record}");
+        }
+    }
+
+    /// The disk NAME stacked on SLAVES, each of which gets it as a holder.
+    fn stacked(t: &Tree, name: &str, slaves: &[&str]) {
+        t.disk(name, "", IMAGE, 512);
+        for slave in slaves {
+            t.file(&format!("/sys/block/{name}/slaves/{slave}"), "")
+                .file(&format!("/sys/block/{slave}/holders/{name}"), "");
+        }
+    }
+
+    /// The snapshot NAME of MEMBER as source open makes one, its
+    /// copy-on-write space on COW.
+    fn md_snapshot(t: &Tree, name: &str, member: &str, cow: &str) {
+        stacked(t, name, &[member, cow]);
+        let uuid = format!("{MD_SNAPSHOT_UUID}{member}\n");
+        t.file(&format!("/sys/block/{name}/dm/uuid"), uuid);
+    }
+
+    #[test]
+    fn a_md_snapshots_origin() {
+        // autorewritten
+        // source open makes them by these names.
+        assert_eq!(MD_SNAPSHOT_NAME, "bko-src-md-");
+        assert_eq!(MD_SNAPSHOT_UUID, "BKO-SRC-MD-");
+
+        let t = Tree::new("blockdev-md-origin");
+        md_snapshot(&t, "dm-0", "sda", "loop0");
+        stacked(&t, "dm-1", &["sda"]);
+        t.file("/sys/block/dm-1/dm/uuid", "LVM-sda\n");
+        stacked(&t, "dm-2", &["sda10"]);
+        t.file("/sys/block/dm-2/dm/uuid", "BKO-SRC-MD-sda1\n");
+        let s = sys(&t);
+        assert_eq!(md_snapshot_origin(&s, "dm-0").as_deref(), Some("sda"));
+        for other in ["dm-1", "dm-2", "sda"] {
+            assert_eq!(md_snapshot_origin(&s, other), None, "{other}");
+        }
+    }
+
+    /// An array of two disks, assembled from their snapshots, is shown as
+    /// assembled from the disks.
+    #[test]
+    fn md_snapshots_are_left_out() {
+        // autorewritten
+        let t = Tree::new("blockdev-md-snapshots");
+        for disk in ["loop0", "loop1", "sda", "sdb"] {
+            stacked(&t, disk, &[]);
+        }
+        md_snapshot(&t, "dm-0", "sdb", "loop0");
+        md_snapshot(&t, "dm-1", "sda", "loop1");
+        stacked(&t, "md127", &["dm-0", "dm-1"]);
+        let devs = scan(&sys(&t));
+        assert_eq!(names(&devs), ["md127", "sda", "sdb"]);
+        assert_eq!(named(&devs, "md127").slaves, ["sda", "sdb"]);
+        assert_eq!(named(&devs, "sda").holders, ["md127"]);
+        assert_eq!(named(&devs, "sdb").holders, ["md127"]);
+    }
+
+    /// Beside the snapshots, what else uses the same devices stays: only a
+    /// loop device that nothing but snapshots holds goes with them.
+    #[test]
+    fn what_stays_beside_md_snapshots() {
+        // autorewritten
+        let t = Tree::new("blockdev-md-beside");
+        for disk in ["loop0", "loop2", "loop3", "loop4", "loop10", "sda", "sdb"] {
+            stacked(&t, disk, &[]);
+        }
+        // Two snapshots of one member; an array may be on a loop device.
+        md_snapshot(&t, "dm-0", "sda", "loop0");
+        md_snapshot(&t, "dm-1", "sda", "sdb");
+        md_snapshot(&t, "dm-2", "loop10", "loop2");
+        stacked(&t, "md2", &["dm-0", "dm-1", "dm-2", "loop3"]);
+        // Others on the member and on a copy-on-write space.
+        stacked(&t, "dm-10", &["sda", "loop2"]);
+        stacked(&t, "md10", &["sda"]);
+        let devs = scan(&sys(&t));
         assert_eq!(
-            mk("sda", &[("ID_BUS", "ieee1394")]).transport().as_deref(),
-            Some("ieee1394")
+            names(&devs),
+            [
+                "dm-10", "loop2", "loop3", "loop4", "loop10", "md2", "md10", "sda", "sdb"
+            ]
         );
-        assert_eq!(mk("sda", &[]).transport(), None);
+        // In natural order, and md2 once.
+        assert_eq!(named(&devs, "sda").holders, ["dm-10", "md2", "md10"]);
+        assert_eq!(named(&devs, "md2").slaves, ["loop3", "loop10", "sda"]);
+        assert_eq!(named(&devs, "loop10").holders, ["md2"]);
+        // Their space isn't under the array.
+        assert_eq!(named(&devs, "loop2").holders, ["dm-10"]);
+        assert!(named(&devs, "sdb").holders.is_empty());
+    }
+
+    /// Neither a uuid that names no slave nor another device's makes one.
+    #[test]
+    fn what_is_no_md_snapshot() {
+        // autorewritten
+        let t = Tree::new("blockdev-md-none");
+        for disk in ["loop0", "sda", "sdb"] {
+            stacked(&t, disk, &[]);
+        }
+        stacked(&t, "dm-0", &["loop0", "sda"]);
+        t.file("/sys/block/dm-0/dm/uuid", "BKO-SRC-MD-sdb\n");
+        stacked(&t, "dm-1", &["sdb"]);
+        t.file("/sys/block/dm-1/dm/uuid", "LVM-sdb\n");
+        let devs = scan(&sys(&t));
+        assert_eq!(names(&devs), ["dm-0", "dm-1", "loop0", "sda", "sdb"]);
+        assert_eq!(named(&devs, "sda").holders, ["dm-0"]);
+        assert_eq!(named(&devs, "dm-0").slaves, ["loop0", "sda"]);
     }
 }

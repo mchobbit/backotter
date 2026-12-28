@@ -698,20 +698,25 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
 /// unionfs over one may show its files: not said.)
 pub(crate) fn hidden_mounts(mounts: &[Value]) -> Vec<(&Value, &Value)> {
     let ty = |m: &Value| m.get_str("fstype").unwrap_or_default().to_string();
-    let at = |m: &Value| m.get_str("target").unwrap_or_default().trim_end_matches('/').to_string();
-    let over = |t: &str, x: &Value| {
-        let up = at(x);
-        !up.is_empty() && t.strip_prefix(&up).is_some_and(|r| r.is_empty() || r.starts_with('/'))
-    };
     let mut out = Vec::new();
-    for (i, m) in mounts.iter().enumerate() {
-        let (t, source) = (at(m), m.get_str("source").unwrap_or_default());
-        if !matches!(ty(m).as_str(), "zfs" | "ufs" | "msdosfs" | "ext2fs") || t.is_empty() || source.contains('@') {
+    // From the last: the last mount at each path so far.
+    let mut later: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, m) in mounts.iter().enumerate().rev() {
+        let (ty, source) = (ty(m), m.get_str("source").unwrap_or_default());
+        let t = m.get_str("target").unwrap_or_default().trim_end_matches('/');
+        if t.is_empty() {
             continue;
         }
-        let by = mounts[i + 1..].iter().rfind(|x| !matches!(ty(x).as_str(), "nullfs" | "unionfs") && over(&t, x));
-        out.extend(by.map(|x| (m, x)));
+        if matches!(ty.as_str(), "zfs" | "ufs" | "msdosfs" | "ext2fs") && !source.contains('@') {
+            let above = std::iter::successors(Some(t), |p| p.rsplit_once('/').map(|(up, _)| up));
+            let by = above.filter_map(|p| later.get(p)).max();
+            out.extend(by.map(|x| (m, &mounts[*x])));
+        }
+        if !matches!(ty.as_str(), "nullfs" | "unionfs") {
+            later.entry(t).or_insert(i);
+        }
     }
+    out.reverse();
     out
 }
 

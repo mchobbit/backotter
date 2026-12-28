@@ -220,6 +220,15 @@ pub(crate) fn rule_cmds(ds: &Value, here: &str) -> Vec<Cmd> {
     out
 }
 
+/// What the source had mounted of ZFS (`Builder::mounted`).
+pub(crate) struct Mounted {
+    /// (Source, path) of each mount that a later one hid.
+    hidden: std::collections::HashSet<(String, String)>,
+    /// `Builder::legacy_sources`, and its paths by dataset.
+    sources: Vec<(String, String)>,
+    at: std::collections::HashMap<String, Vec<String>>,
+}
+
 impl Builder<'_> {
     fn illumos(&self) -> bool {
         self.fam == Some(Family::Illumos)
@@ -755,7 +764,7 @@ impl Builder<'_> {
         let fs_flag = if self.illumos() { "-F" } else { "-t" };
         let mut out: Vec<(String, Cmd)> = Vec::new();
         let mut done: Vec<(String, String)> = Vec::new();
-        for (path, ds) in self.legacy_sources() {
+        for (path, ds) in self.legacy_sources().to_vec() {
             if path == "/" || !path.starts_with('/') {
                 continue;
             }
@@ -821,10 +830,31 @@ impl Builder<'_> {
     /// device or a dataset, at AT (`freebsd::hidden_mounts`): what the backup
     /// has there is the other's, so it isn't mounted there for the restore.
     pub(crate) fn was_hidden(&self, source: &str, at: &str) -> bool {
-        self.fam == Some(crate::other::Family::FreeBsd)
-            && crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]))
-                .iter()
-                .any(|(m, _)| s(m, "source").as_deref() == Some(source) && s(m, "target").as_deref() == Some(at))
+        self.mounted().hidden.contains(&(source.to_string(), at.to_string()))
+    }
+
+    /// `Mounted`, worked out once: each dataset asks, and a server has
+    /// thousands.
+    fn mounted(&self) -> &Mounted {
+        self.zfs_mounted.get_or_init(|| {
+            let mut hidden = std::collections::HashSet::new();
+            if self.fam == Some(crate::other::Family::FreeBsd) {
+                // (What a disk left out had mounted covers nothing here:
+                // the restore puts its files where they would be seen.)
+                let mounts: Vec<Value> = self.layout.arr(&["storage", "mounts"]).iter()
+                    .filter(|m| s(m, "device").is_none_or(|d| self.names.src_of_path(&d).is_some()))
+                    .cloned().collect();
+                for (m, _) in crate::other::freebsd::hidden_mounts(&mounts) {
+                    hidden.extend(s(m, "source").zip(s(m, "target")));
+                }
+            }
+            let sources = self.zfs_sources(&hidden);
+            let mut at: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+            for (p, ds) in &sources {
+                at.entry(ds.clone()).or_default().push(p.clone());
+            }
+            Mounted { hidden, sources, at }
+        })
     }
 
     /// (Path, dataset) of the ZFS file systems the backup has at the path
@@ -832,12 +862,18 @@ impl Builder<'_> {
     /// `FreeBSD`, whose dump lists none, its mounts (fstab's `zroot/data
     /// /data zfs`, a jail's, one mounted by hand).  Not a mounted snapshot
     /// (`zroot/data@old`), which is no dataset to restore into.
-    pub(crate) fn legacy_sources(&self) -> Vec<(String, String)> {
+    pub(crate) fn legacy_sources(&self) -> &[(String, String)] {
+        &self.mounted().sources
+    }
+
+    fn zfs_sources(&self, hidden: &std::collections::HashSet<(String, String)>) -> Vec<(String, String)> {
         let of = |v: &Value, path: &str| Some((s(v, path)?, s(v, "source")?));
         let zfs = |v: &&Value| s(v, "fstype").as_deref() == Some("zfs");
         if self.fam == Some(crate::other::Family::FreeBsd) {
             let mounts = self.layout.arr(&["storage", "mounts"]);
-            let seen = |(p, ds): &(String, String)| !ds.contains('@') && !self.was_hidden(ds, p);
+            let seen = |(p, ds): &(String, String)| {
+                safe_target_subpath(p) && !ds.contains('@') && !hidden.contains(&(ds.clone(), p.clone()))
+            };
             return mounts.iter().filter(zfs).filter_map(|m| of(m, "target")).filter(seen).collect();
         }
         let sources = self.layout.arr(&["storage", "backup_sources"]);
@@ -1051,7 +1087,7 @@ impl Builder<'_> {
         let name = s(ds, "name")?;
         let jailed = ds.at(&["properties", "jailed", "value"]).or_else(|| ds.at(&["properties", "zoned", "value"]));
         let jailed = jailed.and_then(Value::as_str) == Some("on");
-        let at: Vec<String> = self.legacy_sources().into_iter().filter(|(_, d)| *d == name).map(|(p, _)| p).collect();
+        let at = self.mounted().at.get(&name)?;
         let first = at.iter().find(|p| *p == mp).or_else(|| at.first())?;
         (first.starts_with('/') && first != "/" && (jailed || first != mp)).then(|| first.clone())
     }

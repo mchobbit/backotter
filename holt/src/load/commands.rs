@@ -1628,6 +1628,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -1838,6 +1839,8 @@ pub(crate) struct Builder<'a> {
     /// at the end of the boot stage: a quota set earlier would count what the
     /// restore writes.
     pub(crate) rules_later: Vec<Cmd>,
+    /// What the source had mounted of ZFS, and where (`Builder::mounted`).
+    pub(crate) zfs_mounted: std::cell::OnceCell<super::zfs_be::Mounted>,
     /// The inactive ZFS boot environments' datasets the dump has backup
     /// sources for, and those BEs (`load/zfs_be.rs`), worked out once.
     pub(crate) be_mounts: Vec<super::zfs_be::BeMount>,
@@ -12295,7 +12298,7 @@ impl Builder<'_> {
                 } else if ty == "zfs" && !legacy_source && self.fam == Some(crate::other::Family::FreeBsd) {
                     // (`legacy_mounts` has those the source had mounted.)
                     let ds = s(e, "spec").unwrap_or_default();
-                    if !self.legacy_sources().contains(&(file.clone(), ds.clone())) {
+                    if !self.legacy_sources().iter().any(|(p, d)| *p == file && *d == ds) {
                         self.notes.push(format!(
                             "fstab's {file} is the ZFS dataset {ds}, which wasn't mounted there when the dump was made; not mounted for the restore"
                         ));

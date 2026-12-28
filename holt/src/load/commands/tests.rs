@@ -8541,6 +8541,7 @@ fn leap16_uefi_grub_through_shim() {
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -11566,6 +11567,7 @@ fn zfs_create_time_properties() {
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -12602,6 +12604,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -25465,6 +25468,24 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     at_mut(&mut v, &["storage", "disks", "1"]).put("partition_table", crate::json::parse(r#"{"type": "gpt", "sector_size": 512}"#).unwrap());
     let said = vdev_refusals(&Layout::from_json(v.clone()).unwrap(), &v.arr_at(&["storage", "zfs", "tools", "imported_pools"])[0]);
     assert_eq!(said, want);
+}
+
+/// The coordinator's review of BSD night Z: planning took time by the third
+/// power of the mounted datasets, 48 s for 100 (a debug build).  With 1,000
+/// it is some seconds now, and was hours.
+#[test]
+fn a_thousand_mounted_datasets_are_planned_in_time() {
+    let names: Vec<(String, String)> = (0..1000).map(|i| (format!("/srv/d{i}"), format!("zroot/d{i}"))).collect();
+    let mounts: Vec<(&str, &str)> = names.iter().map(|(at, ds)| (at.as_str(), ds.as_str())).collect();
+    let fields: Vec<[(&str, &str); 1]> = names.iter().map(|(at, _)| [("mountpoint", at.as_str())]).collect();
+    let sets: Vec<(&str, &[(&str, &str)], &[(&str, &str)])> = names.iter().zip(&fields).map(|((_, ds), f)| (ds.as_str(), &f[..], &[][..])).collect();
+    let v = freebsd_zfs_with(&mounts, &sets);
+    let began = std::time::Instant::now();
+    let b = freebsd_plan(&v);
+    let took = began.elapsed();
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(words(&b, Stage::Mount).lines().filter(|l| l.starts_with("zfs mount zroot/d")).count(), 1000);
+    assert!(took.as_secs() < 120, "{took:?}");
 }
 }
 

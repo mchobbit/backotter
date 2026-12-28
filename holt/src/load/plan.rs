@@ -1176,6 +1176,9 @@ fn check_listed(
         _ => Stage::WRITING.to_vec(),
     };
     problems.extend(missing_tools(sys, &built, &scripts));
+    if wipes && crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
+        problems.extend(geom_held(sys, &mapping));
+    }
     // The backup itself, while the disks still hold what they held.
     if wipes {
         super::inbackup::check(
@@ -1500,6 +1503,36 @@ pub struct WouldRun {
     pub copies: bool,
     /// Per target, the stages that would make something anew on it.
     pub writes: Vec<(String, Vec<&'static str>)>,
+}
+
+/// Targets that GEOM keeps open (`freebsd::geom_holders`): the partition stage
+/// can't write them, and said so only as "Operation not permitted".
+fn geom_held(sys: &Sys, mapping: &target::Mapping) -> Vec<Problem> {
+    let Some(tree) = sys.ask("sysctl", &["-n", "kern.geom.conftxt"]) else {
+        return Vec::new();
+    };
+    let one = |(src, tgt): &(String, String)| {
+        let held = crate::other::freebsd::geom_holders(&tree, tgt);
+        if held.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = held.iter().map(|h| format!("/dev/{}", h.0)).collect();
+        let stops: Vec<&str> = held.iter().map(|h| h.1.as_str()).collect();
+        Some(
+            Problem::new(
+                ProblemCode::InUse,
+                format!(
+                    "{src} -> /dev/{tgt}: the target is in use ({} stands on it), so it can't be written: let go of it first (`{}`), then run this again",
+                    names.join(", "),
+                    stops.join("`, `")
+                ),
+            )
+            .with("disk", src.as_str())
+            .with("target", tgt.as_str())
+            .with("uses", names),
+        )
+    };
+    mapping.pairs.iter().filter_map(one).collect()
 }
 
 pub(crate) fn would_run(

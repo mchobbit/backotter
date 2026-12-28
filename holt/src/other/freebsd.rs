@@ -445,6 +445,49 @@ pub fn geom_disks(conftxt: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// What `kern.geom.conftxt` (CONFTXT) shows on the whole disk DISK that keeps
+/// it, or a partition of it, open for writing while it is there, so that
+/// nothing else can write the disk: each GEOM provider, with the command that
+/// lets go of it.  An old disk's gmirror comes up by itself where the kernel
+/// has `geom_mirror`, and again as soon as something has written the disk, so
+/// a stop alone doesn't last: its own metadata goes too, from this disk only; the others are attached by hand.  (gconcat and gstripe
+/// open their disks only while something uses theirs.)
+pub fn geom_holders(conftxt: &str, disk: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut here = false;
+    // The provider at each depth, for the one a class stands on.
+    let mut above: Vec<&str> = Vec::new();
+    for l in conftxt.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let (Some(depth), Some(class), Some(name)) = (w.first(), w.get(1), w.get(2)) else {
+            continue;
+        };
+        let Ok(deep) = depth.parse::<usize>() else {
+            continue;
+        };
+        above.truncate(deep);
+        let on = above.last().copied().unwrap_or(disk);
+        above.push(name);
+        if *depth == "0" {
+            here = *class == "DISK" && *name == disk;
+            continue;
+        }
+        let short = name.rsplit('/').next().unwrap_or(name);
+        let stop = match *class {
+            "ELI" => format!("geli detach {name}"),
+            "MIRROR" => format!("gmirror stop {short}; gmirror clear {on}"),
+            "RAID3" => format!("graid3 stop {short}; graid3 clear {on}"),
+            "RAID" => format!("graid stop {short}"),
+            "JOURNAL" => format!("gjournal stop {name}; gjournal clear {on}"),
+            _ => continue,
+        };
+        if here && !out.iter().any(|(n, _)| n == name) {
+            out.push(((*name).to_string(), stop));
+        }
+    }
+    out
+}
+
 /// A disk as `resolve` takes it: the disk, its partitions, its GEOM
 /// labels.
 type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);
@@ -1143,6 +1186,30 @@ pub(super) mod tests {
     /// /var on a gmirror over ada2 and ada3, /home by its diskid name on
     /// ada4.  ada1 holds a pool also named zroot, not imported: it is no
     /// reason to keep ada1.
+    /// FreeBSD 15.1's own listing (2026-12-28): a mirror, a GELI provider and
+    /// labels, which hold nothing open.
+    #[test]
+    fn what_keeps_a_disk_open() {
+        let t = "0 DISK vtbd6 17179869184 512 hd 16 sc 63\n\
+                 1 PART vtbd6p3 15031820288 512 i 3 o 2148028416 ty freebsd-ufs xs GPT xt 516e7cb6-6ecf-11d6-8ff8-00022d09712b\n\
+                 2 LABEL gptid/ed0c9af2-d686-11f1-b8e3-a565e46fe720 524288 512 i 0 o 0\n\
+                 0 DISK vtbd4 25769803776 512 hd 16 sc 63\n\
+                 1 MIRROR mirror/old 25769803264 512\n\
+                 2 LABEL ufsid/6b31b2daffc086b0 25769803264 512 i 0 o 0\n\
+                 0 DISK vtbd3 1073741824 512 hd 16 sc 63\n\
+                 1 ELI vtbd3.eli 1073741312 512\n";
+        let one = |n: &str, c: &str| vec![(n.to_string(), c.to_string())];
+        assert_eq!(geom_holders(t, "vtbd4"), one("mirror/old", "gmirror stop old; gmirror clear vtbd4"));
+        // One on a partition: its metadata is there.
+        let p = "0 DISK ada0 17179869184 512 hd 16 sc 63\n\
+                 1 PART ada0p2 1073741824 512 i 2 o 20480 ty freebsd-swap xs GPT xt 516e7cb5-6ecf-11d6-8ff8-00022d09712b\n\
+                 2 MIRROR mirror/swap 1073741312 512\n";
+        assert_eq!(geom_holders(p, "ada0"), one("mirror/swap", "gmirror stop swap; gmirror clear ada0p2"));
+        assert_eq!(geom_holders(t, "vtbd3"), one("vtbd3.eli", "geli detach vtbd3.eli"));
+        assert_eq!(geom_holders(t, "vtbd6"), []);
+        assert_eq!(geom_holders(t, "vtbd"), []);
+    }
+
     #[test]
     fn needed_through_geom_and_imported_pools() {
         use crate::parttable::build::{GptSpec, write_gpt};

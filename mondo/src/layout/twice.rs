@@ -10,9 +10,6 @@ use crate::entry::show;
 use crate::media::Media;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Where a system has its ESP.
-const PLACES: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
-
 /// A place where the ESP was mounted too.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Second {
@@ -55,41 +52,48 @@ fn seen<'a>(
     }
 }
 
-/// What may be a second place.  MOUNTS are in the order in which they were made: of
-/// two at one place the later one is what was seen.  LISTED are the rows of
-/// `mountlist.txt`, which come from fstab: `load` mounts them.
+/// Where a system has its ESP.
+const PLACES: [&str; 3] = ["/boot/efi", "/efi", "/boot"];
+
+/// What may be a second place, by MOUNTS, in the order in which they were made, and
+/// LISTED, the rows of `mountlist.txt`.  Those come from fstab and `load` mounts them,
+/// so none of them is a second place.
 ///
 /// The file lists have to tell the rest, `copied`.  A directory of the ESP that is
 /// bound somewhere has the same line in `mount` as the whole ESP.  And where only
 /// systemd's automount is left, the ESP can have been there before the log: it takes
 /// one that nobody uses off again after two minutes.
 fn places(mounts: &[Row<'_>], listed: &[MountRow]) -> Vec<Second> {
-    let last: BTreeMap<&str, &Row<'_>> = mounts.iter().map(|m| (m.at, m)).collect();
+    // autorewritten
+    // Of two at one place the later one stays in the map, and it is what was seen.
+    let mounted: BTreeMap<&str, &Row<'_>> = mounts.iter().map(|m| (m.at, m)).collect();
     let listed: BTreeMap<&str, &str> = listed
         .iter()
         .map(|r| (r.mount.as_str(), r.device.as_str()))
         .collect();
-    let mut all = Vec::new();
+    let is_automount =
+        |m: &Row<'_>| m.kind == "autofs" && m.device == "systemd-1" && PLACES.contains(&m.at);
+
+    let mut seconds = Vec::new();
     for own in PLACES {
         let Some(&device) = listed.get(own) else {
             continue;
         };
-        let esp = |m: &Row<'_>| m.device == device && matches!(m.kind, "vfat" | "msdos");
-        if !last.get(own).is_some_and(|m| esp(m)) {
+        let is_esp = |m: &Row<'_>| m.device == device && matches!(m.kind, "vfat" | "msdos");
+        if !mounted.get(own).is_some_and(|m| is_esp(m)) {
             continue;
         }
-        for (&at, m) in last.iter().filter(|(at, _)| !listed.contains_key(*at)) {
-            let waits = m.kind == "autofs" && m.device == "systemd-1" && PLACES.contains(&at);
-            if esp(m) || waits {
-                all.push(Second {
-                    at: at.into(),
+        for m in mounted.values() {
+            if !listed.contains_key(m.at) && (is_esp(m) || is_automount(m)) {
+                seconds.push(Second {
+                    at: m.at.into(),
                     own: own.into(),
                     device: device.into(),
                 });
             }
         }
     }
-    all
+    seconds
 }
 
 /// NAME from DIR on, where it is below that.  NAME has no slash at its start.

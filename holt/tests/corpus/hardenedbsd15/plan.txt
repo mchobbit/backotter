@@ -3,6 +3,9 @@
 #
 # Disks:
 #   vtbd0 (16 GiB) -> /dev/sdq
+#
+# Notes:
+#   - WARNING: /etc/fstab names / by the old disk's name, vtbd0, and the new disk is another kind of disk, sdq here: the restored system finds no vtbd0 and stops at a `mountroot>` prompt. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name vtbd0. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)
 
 # ---- partition ----
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly

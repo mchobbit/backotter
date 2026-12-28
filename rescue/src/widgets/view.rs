@@ -11,7 +11,7 @@
 
 use crate::screen::{Canvas, DIALOG};
 use crate::term::keys::Key;
-use crate::text::{self, Clean, CUT};
+use crate::text::{self, CUT, Clean};
 
 use super::{TEXT_COL, TEXT_W};
 
@@ -20,7 +20,9 @@ pub const SIDEWAYS: usize = 8;
 
 pub struct View {
     lines: Vec<Clean>,
+    /// The first line shown.
     top: usize,
+    /// Columns scrolled past at the left.
     left: usize,
     /// Rows shown, set by the dialog's layout.
     pub window: u16,
@@ -31,13 +33,21 @@ pub struct View {
 impl View {
     /// Newlines inside a line start lines of their own.
     pub fn new(lines: Vec<Clean>) -> View {
-        let lines = lines.iter().flat_map(|l| l.lines()).collect();
-        View { lines, top: 0, left: 0, window: 1, text: false }
+        View {
+            lines: lines.iter().flat_map(Clean::lines).collect(),
+            top: 0,
+            left: 0,
+            window: 1,
+            text: false,
+        }
     }
 
     /// A dialog's text, wrapped as it is where it fits.
     pub fn of_text(t: &Clean) -> View {
-        View { text: true, ..View::new(text::wrap(t, usize::from(TEXT_W))) }
+        View {
+            text: true,
+            ..View::new(text::wrap(t, usize::from(TEXT_W)))
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -114,10 +124,22 @@ impl View {
         let w = usize::from(TEXT_W);
         // Text shares the box, so a marker shows its focus: the way on,
         // else the way back.
-        let marker = |here: bool| if self.text && focused && here { DIALOG.focus() } else { DIALOG };
+        let marker = |here: bool| {
+            if self.text && focused && here {
+                DIALOG.focus()
+            } else {
+                DIALOG
+            }
+        };
         let mut r = row;
         if above {
-            c.text_in(r, TEXT_COL, TEXT_W, &Clean::ours("^ more above"), marker(!below));
+            c.text_in(
+                r,
+                TEXT_COL,
+                TEXT_W,
+                &Clean::ours("^ more above"),
+                marker(!below),
+            );
             r += 1;
         }
         for l in self.lines.iter().skip(self.top).take(rows) {
@@ -135,7 +157,13 @@ impl View {
             r += 1;
         }
         if below {
-            c.text_in(r, TEXT_COL, TEXT_W, &Clean::ours("v more below"), marker(true));
+            c.text_in(
+                r,
+                TEXT_COL,
+                TEXT_W,
+                &Clean::ours("v more below"),
+                marker(true),
+            );
         }
         if focused {
             c.cursor = Some((if self.text && below { r } else { row }, TEXT_COL));
@@ -157,22 +185,35 @@ mod tests {
     fn shown(v: &View) -> Vec<String> {
         let mut c = Canvas::new(v.window, 80, DIALOG);
         v.draw(&mut c, 0, true);
-        c.dump(Lines::Ascii, false).lines().take(usize::from(v.window)).map(|l| l[4..].trim_end().to_string()).collect()
+        c.dump(Lines::Ascii, false)
+            .lines()
+            .take(usize::from(v.window))
+            .map(|l| l[4..].trim_end().to_string())
+            .collect()
     }
 
     #[test]
     fn lines_pages_and_the_ends() {
         let mut v = view(20, 5);
-        assert_eq!(shown(&v), ["line 0", "line 1", "line 2", "line 3", "v more below"]);
+        assert_eq!(
+            shown(&v),
+            ["line 0", "line 1", "line 2", "line 3", "v more below"]
+        );
         assert!(!v.key(Key::Up), "already at the top");
         v.key(Key::Down);
-        assert_eq!(shown(&v), ["^ more above", "line 1", "line 2", "line 3", "v more below"]);
+        assert_eq!(
+            shown(&v),
+            ["^ more above", "line 1", "line 2", "line 3", "v more below"]
+        );
         v.key(Key::Space);
         assert_eq!(v.at().0, 3, "a page is the rows shown less one");
         for _ in 0..30 {
             v.key(Key::Down);
         }
-        assert_eq!(shown(&v), ["^ more above", "line 16", "line 17", "line 18", "line 19"]);
+        assert_eq!(
+            shown(&v),
+            ["^ more above", "line 16", "line 17", "line 18", "line 19"]
+        );
         assert!(!v.key(Key::Space), "already at the end");
         v.key(Key::Backspace);
         assert_eq!(v.at().0, 13);
@@ -183,7 +224,12 @@ mod tests {
     #[test]
     fn two_rows_show_a_line_and_the_way_on() {
         let mut v = view(4, 2);
-        for want in [["line 0", "v more below"], ["line 1", "v more below"], ["line 2", "v more below"], ["^ more above", "line 3"]] {
+        for want in [
+            ["line 0", "v more below"],
+            ["line 1", "v more below"],
+            ["line 2", "v more below"],
+            ["^ more above", "line 3"],
+        ] {
             assert_eq!(shown(&v), want);
             v.key(Key::Down);
         }

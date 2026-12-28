@@ -166,7 +166,7 @@ fn resolve(spec: &str, names: &[String]) -> Option<String> {
 
 /// `resolve`, by devfs's other names too (`MORE_NAMES`): device nodes of
 /// their own, with the device number of the partition they are.
-fn resolve_node(sys: &Sys, spec: &str, names: &[String]) -> Option<String> {
+pub(crate) fn resolve_node(sys: &Sys, spec: &str, names: &[String]) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     if let Some(n) = resolve(spec, names) {
         return Some(n);

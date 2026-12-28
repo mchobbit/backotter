@@ -2258,7 +2258,7 @@ lists every one.
 | `sector_size` | target.rs `check_target` | `disk`, `target`, `here`, `source` | another disk |
 | `read_only` | target.rs `check_target` | `disk`, `target` | another disk |
 | `in_use` | target.rs `check_target` (mounted, swap; or, 2026-12-22, a target this session's restore wrote that is held by something not told for the restore's own: never `held`, whose `--erase` would wipe the restore); `release_holders`, for a target with a killed run's mount in `RUN_DIR` that is mounted elsewhere or swap too: `uses` has only those others, which close leaves | `disk`, `target`, `uses` | another disk, or the shell |
-| `use_unknown` | target.rs `check_target`: a listing of what is mounted, swap or an imported pool's gives no answer, asked twice (`--erase` doesn't help; a disk this session's load wrote itself passes) | `disk`, `target`, `why` | disconnect a disk that is failing, or restart, then try again |
+| `use_unknown` | target.rs `check_target`: a listing of what is mounted, swap or an imported pool's gives no answer, asked twice; or, on DragonFly, something mounted or swap is on no disk found here (a HAMMER1's label, an opened `/dev/mapper` volume), and `why` names it (`--erase` doesn't help; a disk this session's load wrote itself passes) | `disk`, `target`, `why` | disconnect a disk that is failing, or restart, then try again |
 | `held` | target.rs `check_target` (without `--erase`) | `disk`, `target`, `uses` | `--erase` (Review's typed serial) |
 | `not_blank` | target.rs `check_target` (not of a target this session's restore wrote: that is `other`, with no `--erase`) | `disk`, `target`, `contents` | `--erase` (Review's typed serial) |
 | `held_unreleasable` | target.rs `release_holders` | `disk`, `target`, `why` | the shell |

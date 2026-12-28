@@ -278,8 +278,13 @@ impl crate::load::commands::Builder<'_> {
                     .split(',')
                     .filter(|x| matches!(*x, "acls" | "nfsv4acls")),
             );
-            self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, though fstab has no line for it: mounted there for the restore, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't"));
-            let dir = format!("{}{at}", self.opts.target);
+            let dir = if at == "/" {
+                self.notes.push(format!("fstab has no line for /: {src}, which it was mounted from when the dump was made, is mounted there for the restore; the restored system has to find it as the source did (by vfs.root.mountfrom in its loader.conf, as a rule)"));
+                self.opts.target.clone()
+            } else {
+                self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, though fstab has no line for it: mounted there for the restore, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't"));
+                format!("{}{at}", self.opts.target)
+            };
             ms.push((
                 at,
                 Cmd::new(&["mount", "-t", &kind, "-o", &o.join(","), &dev, &dir])
@@ -299,8 +304,7 @@ impl crate::load::commands::Builder<'_> {
             let (at, kind) = (m.get_str("target")?, m.get_str("fstype")?);
             let src = super::geli::fstab_src(self.layout, m, m.get_str("device")?.to_string());
             let dev = self.names.dev(&src)?;
-            let ours = at != "/"
-                && matches!(kind, "ufs" | "msdosfs")
+            let ours = matches!(kind, "ufs" | "msdosfs")
                 && !listed.iter().any(|e| {
                     // (Its line may name the place through a link.)
                     e.get_str("file") == Some(at) || e.get_str("resolves_to") == m.get_str("device")

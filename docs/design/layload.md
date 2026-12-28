@@ -2208,7 +2208,9 @@ The JSON records how each container was made but never a key.
   size, sector size, data offset (`--offset`), header and keyslot area sizes,
   label, subsystem and UUID, and the KDF (argon2id, argon2i or pbkdf2) and
   cost of the source's passphrase keyslot: on deepin the one its own
-  `usec-full-crypt` token names, else the first that no token names.  With
+  `usec-full-crypt` token names, else the first that no token names and
+  that isn't known to be a key file's (crypttab's: "Keys follow the original
+  system", below).  With
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
   default, benchmarked on this machine.  A LUKS2 container GRUB reads /boot
   through has a rule of its own, next.  The keys follow how the original
@@ -2230,7 +2232,9 @@ The JSON records how each container was made but never a key.
      PBKDF2's, and another keyslot's isn't the passphrase's.
   2. Else the passphrase's is one of the keyslots no token names, and none
      that is known to be a key file's: one the dump found a key file
-     opening, or that crypttab's `key-slot=` names for its key file.  (When
+     opening (crypttab's own key file: only where its keyslot is the first,
+     since 2026-12-28), or that crypttab's `key-slot=` names for its key
+     file.  (When
      all of them are known ones, none is left out.  With no key file named
      in crypttab, `key-slot=` leaves none out, and its keyslot isn't the
      typed passphrase's for sure: systemd tries
@@ -2241,8 +2245,9 @@ The JSON records how each container was made but never a key.
      - when one of them is argon2 and the source's GRUB is 2.14 or later, or
        the dump doesn't give its version: the passphrase's may be that one,
        and every PBKDF2 one a key file's, whose cost can be far below what a
-       typed passphrase needs (the dump doesn't try crypttab's key file, nor
-       one only the initramfs knows of);
+       typed passphrase needs (crypttab's key file counts as unknown after
+       the first keyslot, and the dump doesn't try one only the initramfs
+       knows of);
      - when the PBKDF2 ones don't all have the same hash: the one with the
        most iterations may be a key file's, and GRUB may not open a keyslot
        by its hash (`grub-install` and the like take a LUKS2 container to
@@ -2528,8 +2533,21 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   iterations), and its PBKDF2's hash or else the volume key digest's, as
   without the record.  The other keys keep out of its number as for a
   recorded `key_files` slot, above: the temporary key takes the highest
-  other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest;
-  their costs stay as they were.  Where the source had that one slot only
+  other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest.
+  Their cost is the first keyslot's that no token holds, or, where that is
+  the key file's, the next one's: the passphrase keeps its own (the user's
+  decision, 2026-12-28; until then it got the key file's, which can be far
+  too low for a passphrase).  LUKS2: passed over too is a keyslot whose key
+  has another size than the volume key (`luksAddKey --unbound`; one of the
+  same size can't be told, and lends its cost).  LUKS1: the record's
+  `other_iterations`, which the dump has only where the key file's slot is
+  the first active one, and never takes from a slot clevis holds.  Where
+  crypttab's `key-slot=` names the key file's keyslot, that is known without
+  the record (LUKS2 only).  Where the key file has the only keyslot, or no
+  token-free one is left, the cost is the key file's, as before: the source
+  had no passphrase to go by.  Where GRUB reads /boot through it, the rule
+  above decides, with the key file's keyslot a known one: PBKDF2 always.
+  Where the source had that one slot only
   and `--key-file` gives a key, that key has slot 0 and the file
   cryptsetup's choice.  crypttab's `key-slot=` decides the numbers where it
   is there.  With no record, or one that doesn't fit, all is as in the next

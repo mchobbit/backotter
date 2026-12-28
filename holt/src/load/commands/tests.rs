@@ -20204,7 +20204,8 @@ fn crypttabs_key_file_gets_its_recorded_slot_back() {
 /// the one neither that file nor another recorded one opened; with no such
 /// keyslot that no token holds, the other file's, which holds the
 /// passphrase then.  crypttab's key file with the same records: the first
-/// keyslot `key_files` hasn't, as before.
+/// keyslot `key_files` hasn't, or where that is the file's own the next one,
+/// if there is one that no token holds.
 #[test]
 fn the_passphrases_cost_is_no_key_files_beside_dmcrypts() {
     let slot = |i: u32, t: u32| ARGON2_SLOT0.replace(r#""id": "0""#, &format!(r#""id": "{i}""#)).replace(r#""kdf_time": 4"#, &format!(r#""kdf_time": {t}"#));
@@ -20230,9 +20231,131 @@ fn the_passphrases_cost_is_no_key_files_beside_dmcrypts() {
         cost.split(' ').next().unwrap().to_string()
     };
     let held = r#"[{"id": "0", "type": "systemd-tpm2", "keyslots": ["2"]}]"#;
-    for (tokens, own, want, before) in [("[]", 1, "6", "5"), ("[]", 2, "5", "5"), (held, 1, "4", "5")] {
+    for (tokens, own, want, tab) in [("[]", 1, "6", "6"), ("[]", 2, "5", "5"), (held, 1, "4", "5")] {
         assert_eq!(plan(tokens, own, true), want, "{tokens} {own}");
-        assert_eq!(plan(tokens, own, false), before, "{tokens} {own}");
+        assert_eq!(plan(tokens, own, false), tab, "{tokens} {own}");
+    }
+}
+
+/// A LUKS2 keyslot ID of argon2id at time T, 1 GiB, 4 threads.
+fn argon2_at(id: u32, t: u32) -> String {
+    keyslot(id, "argon2id", 1_048_576).replace(r#""kdf_time": 4"#, &format!(r#""kdf_time": {t}"#))
+}
+
+/// The record of the key file K in SLOT (`content.crypttab_key_file`).
+fn tab_record(k: &str, slot: u32) -> String {
+    format!(r#", "crypttab_key_file": {{"key_file": "{k}", "slot": {slot}}}"#)
+}
+
+/// The user's decision, 2026-12-28: with crypttab's key file in an earlier
+/// keyslot than the passphrase, --key-file's key gets the cost of the next
+/// keyslot, not the key file's, which keeps its own.  Which one that is, of
+/// several: the first, as without a key file, but never a token's nor one
+/// whose key isn't the volume key's (another size).  With no such keyslot,
+/// and wherever the key file's isn't the first, the cost is the one it was
+/// without the dump's record.
+#[test]
+fn a_passphrase_after_crypttabs_key_file_keeps_its_own_cost() {
+    let key = "/etc/keys/data.key";
+    let argon2 = |t: u32| format!("--pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations={t} ");
+    let pbkdf2 = |n: u32| format!("--pbkdf=pbkdf2 --pbkdf-force-iterations={n} --hash=sha256 ");
+    let plan = |slots: &[String], tokens: &str, more: &str, opts: &[&str]| {
+        let h = format!(r#", "keyslots": [{}], "tokens": [{tokens}]{more}"#, slots.join(", "));
+        let b = built_from(&data_luks(&h, Some(key), opts), GIVEN);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let format = every_command(&b).lines().find(|l| l.contains("luksFormat")).unwrap().to_string();
+        assert!(format.contains("--key-size=512 "), "{format}");
+        (format, boot_key_adds(&b)[0].clone())
+    };
+    let weak = || keyslot(0, "pbkdf2", 1000);
+    let token = |kind: &str, n: u32| format!(r#"{{"id": "0", "type": "{kind}", "keyslots": ["{n}"]}}"#);
+    let unbound = keyslot(1, "pbkdf2", 1000).replace("512", "256");
+    let luks = &["luks"][..];
+    for (what, slots, tokens, own, want, file) in [
+        ("c4", vec![argon2_at(0, 5), argon2_at(1, 6)], String::new(), 0, argon2(6), argon2(5)),
+        ("c8", vec![weak(), argon2_at(1, 6)], String::new(), 0, argon2(6), pbkdf2(1000)),
+        ("the first of several", vec![weak(), argon2_at(1, 7), keyslot(2, "pbkdf2", 3000)], String::new(), 0, argon2(7), pbkdf2(1000)),
+        ("a token's is passed over", vec![argon2_at(0, 5), keyslot(1, "pbkdf2", 1000), argon2_at(2, 6)], token("systemd-tpm2", 1), 0, argon2(6), argon2(5)),
+        ("a token's before both", vec![weak(), argon2_at(1, 5), argon2_at(2, 6)], token("systemd-fido2", 0), 1, argon2(6), argon2(5)),
+        ("an unbound one is passed over", vec![argon2_at(0, 5), unbound.clone(), argon2_at(2, 6)], String::new(), 0, argon2(6), argon2(5)),
+    ] {
+        let more = tab_record(key, own);
+        let (format, add) = plan(&slots, &tokens, &more, luks);
+        assert!(format.contains(&want), "{what}: {format}");
+        assert!(add.contains(&format!("{file}--key-slot={own} /dev/vdb2 ")) || add.contains(&format!("{} --key-slot={own} /dev/vdb2 ", file.trim_end())), "{what}: {add}");
+    }
+    // As it was: the key file's alone, or beside keyslots that aren't a
+    // passphrase's; the key file's after the passphrase's, a third or not.
+    for (what, slots, tokens, own, want) in [
+        ("alone", vec![argon2_at(0, 5)], String::new(), 0, argon2(5)),
+        ("beside a recovery key's", vec![argon2_at(0, 5), keyslot(1, "pbkdf2", 1000)], token("systemd-recovery", 1), 0, argon2(5)),
+        ("beside an unbound one", vec![argon2_at(0, 5), unbound], String::new(), 0, argon2(5)),
+        ("second", vec![argon2_at(0, 6), argon2_at(1, 5)], String::new(), 1, argon2(6)),
+        ("second of three", vec![keyslot(0, "pbkdf2", 3000), argon2_at(1, 5), argon2_at(2, 6)], String::new(), 1, pbkdf2(3000)),
+    ] {
+        let (format, _) = plan(&slots, &tokens, &tab_record(key, own), luks);
+        assert!(format.contains(&want), "{what}: {format}");
+        let (old, _) = plan(&slots, &tokens, "", luks);
+        assert_eq!(format.replace(" --key-slot=1", ""), old, "{what}");
+    }
+    // No record: crypttab's key-slot= says which is the key file's; with
+    // neither, an older dump's plan.
+    let two = [weak(), argon2_at(1, 6)];
+    assert!(plan(&two, "", "", &["luks", "key-slot=0"]).0.contains(&argon2(6)));
+    assert!(plan(&two, "", "", &["luks", "key-slot=1"]).0.contains(&pbkdf2(1000)));
+    assert!(plan(&two, "", "", luks).0.contains(&pbkdf2(1000)));
+}
+
+/// The same in LUKS1, where the header's record has the first active slot's
+/// count only: the dump's `other_iterations` is the passphrase's.  Without
+/// it, the first's, as before.
+#[test]
+fn a_luks1_passphrase_after_crypttabs_key_file_keeps_its_own_count() {
+    let key = "/etc/keys/data.key";
+    let plan = |more: &str| {
+        let r = format!(r#", "crypttab_key_file": {{"key_file": "{key}", "slot": 0, "iterations": 1075462{more}}}"#);
+        let b = built_from(&data_luks1(2, Some(key), &r), GIVEN);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let format = every_command(&b).lines().find(|l| l.contains("luksFormat")).unwrap().to_string();
+        assert!(boot_key_adds(&b)[0].contains(" --pbkdf-force-iterations=1075462 --key-slot=0 "), "{:?}", boot_key_adds(&b));
+        format
+    };
+    assert!(plan(r#", "other_iterations": 1500000"#).contains(" --pbkdf-force-iterations=1500000 "));
+    for none in ["", r#", "other_iterations": 999"#, r#", "other_iterations": 4294967296"#] {
+        assert!(plan(none).contains(" --pbkdf-force-iterations=1075462 "), "{none}");
+    }
+}
+
+/// Where GRUB reads /boot through the container, crypttab's key file in the
+/// first keyslot counts as a known key file's (`luks_grub_passphrase_keyslot`,
+/// rules 2 to 4): the passphrase's own PBKDF2 cost is copied; never argon2,
+/// nor the key file's cost.  After the passphrase's, the plan as without
+/// the record.
+#[test]
+fn a_grub_passphrase_after_crypttabs_key_file_keeps_its_own_pbkdf2_cost() {
+    let key = "/etc/keys/root.key";
+    let plan = |slots: &[String], grub: Option<&str>, own: Option<u32>| {
+        let j = grub_luks_layout(&slots.join(", "), Some(key), grub);
+        let more = own.map_or(String::new(), |n| tab_record(key, n));
+        grub_passphrase_cost(&built_from(&swapped(&j, r#""tokens": []}, "x""#, &format!(r#""tokens": []{more}}}, "x""#)), &[]))
+    };
+    let p = |i: u32, n: u64| keyslot(i, "pbkdf2", n);
+    for grub in [GRUB_212, GRUB_214] {
+        // Its own cost, not the key file's higher one.
+        assert_eq!(plan(&[p(0, 2_000_000), p(1, 1_500_000)], grub, Some(0)), (Some(1_500_000), vec![]));
+        assert_eq!(plan(&[p(0, 1000), p(1, 1_500_000)], grub, Some(0)), (Some(1_500_000), vec![]));
+        // The key file's argon2, or the passphrase's: PBKDF2 still, the
+        // latter's cost benchmarked, and a note.
+        assert_eq!(plan(&[argon2_at(0, 5), p(1, 1_500_000)], grub, Some(0)), (Some(1_500_000), vec![]));
+        let (cost, notes) = plan(&[p(0, 1000), argon2_at(1, 6)], grub, Some(0));
+        assert!(cost.is_none() && notes.len() == 1 && notes[0].contains("no PBKDF2 keyslot of the passphrase's"), "{notes:?}");
+        // More than twice the passphrase's: rule 4, benchmarked, a note.
+        let (cost, notes) = plan(&[p(0, 5_000_000), p(1, 1_500_000)], grub, Some(0));
+        assert!(cost.is_none() && notes.len() == 1 && notes[0].contains("more than twice the iterations"), "{notes:?}");
+        // The key file's comes after, or is the only one: as before.
+        for (slots, own) in [(vec![p(0, 1_500_000), p(1, 2_000_000)], 1), (vec![argon2_at(0, 6), p(1, 2_000_000)], 1), (vec![p(0, 2_000_000)], 0)] {
+            assert_eq!(plan(&slots, grub, Some(own)), plan(&slots, grub, None), "{slots:?}");
+        }
     }
 }
 

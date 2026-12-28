@@ -5166,7 +5166,7 @@ impl Builder<'_> {
 
     /// crypttab line E's key field when it has `keyscript=decrypt_keyctl`
     /// (the name the key is kept under at boot), else None.
-    fn keyctl_key(e: &Value) -> Option<String> {
+    pub(crate) fn keyctl_key(e: &Value) -> Option<String> {
         let opts: Vec<&str> = match e.get("options") {
             Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
             Some(Value::Str(o)) => o.split(',').collect(),
@@ -6070,6 +6070,10 @@ impl Builder<'_> {
         // OpenRC's dmcrypt opens it with a key file whose slot the dump
         // found: never the passphrase's cost.
         let dmcrypt_key = self.dmcrypt_key(&name, &open_as, s(&c, "uuid").as_deref());
+        // Likewise the slot of the key file crypttab opens it with: never
+        // the passphrase's cost, where that slot is the first.
+        let pin = self.crypttab_key_file_slot(&open_as, &c, &version);
+        let tab_file = self.crypttab_key(&name, &open_as, s(&c, "uuid").as_deref(), pin);
         if version == "1" {
             if let Some(ci) = s(&c, "cipher") {
                 a.push(format!("--cipher={ci}"));
@@ -6087,8 +6091,9 @@ impl Builder<'_> {
             // (no benchmark), as LUKS2's below: GRUB's cryptomount (Guix,
             // whose installer makes LUKS1) takes as long to open it as it
             // did there.  Where the dump found the first to be dmcrypt's
-            // key file's, the passphrase's own, as far as it could tell.
-            let own = dmcrypt_key.and_then(|(_, other)| other);
+            // or crypttab's key file's, the passphrase's own, as far as it
+            // could tell.
+            let own = dmcrypt_key.or(tab_file).and_then(|(_, other)| other);
             if let Some(t) = own.or_else(|| num(&c, "keyslot_iterations")).filter(|&t| t > 0) {
                 a.push(format!("--pbkdf-force-iterations={t}"));
             }
@@ -6106,7 +6111,8 @@ impl Builder<'_> {
             // decision, 2026-12-14).
             // A keyslot the dump found a key file opening
             // (`content.key_files`) isn't the passphrase's: left out of
-            // the choice while another is left (load/lukskeys.rs).
+            // the choice while another is left (load/lukskeys.rs).  So too
+            // crypttab's key file's, where it is the first.
             // When GRUB reads /boot through it, GRUB's cryptomount asks for
             // the passphrase first, and GRUB before 2.14 opens PBKDF2
             // keyslots only: the keyslot is PBKDF2 always, at the cost
@@ -6114,8 +6120,8 @@ impl Builder<'_> {
             // decision, 2026-12-21), or benchmarked here where the dump
             // leaves that in doubt, and a note says why.
             let grub = self.grub_reads_boot_through(&name);
-            let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
-            let view = self.passphrase_cost_view(&name, &c, file_slot, dmcrypt_key.map(|(n, _)| n));
+            let slot = |k: Option<(u64, Option<u64>)>| k.map(|(n, _)| n);
+            let view = self.passphrase_cost_view(&name, &c, pin.filter(|_| grub), slot(dmcrypt_key), slot(tab_file));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             // DECISION(luks-passphrase-cost): a new passphrase's keyslot costs what the source's
             // did, and is PBKDF2 where GRUB opens it. Alternative: let cryptsetup measure this PC.
@@ -6728,17 +6734,17 @@ impl Builder<'_> {
         self.reaches(dev, name)
     }
 
-    /// The keyslot crypttab's `key-slot=` names for its key file of the
-    /// LUKS2 container opened as OPEN_AS (its LUKS content C).  None where
+    /// The keyslot crypttab's `key-slot=` names for its key file of the LUKS
+    /// VERSION container opened as OPEN_AS (its LUKS content C).  None where
     /// crypttab gives no key file (keyctl's key name is a passphrase's):
     /// the keyslot isn't the typed passphrase's for that, as systemd tries
     /// /etc/cryptsetup-keys.d/NAME.key in it by itself, and Debian a
     /// keyscript's key.
-    fn crypttab_key_file_slot(&self, open_as: &str, c: &Value) -> Option<u64> {
+    fn crypttab_key_file_slot(&self, open_as: &str, c: &Value, version: &str) -> Option<u64> {
         let e = self.layout.crypttab_entry(open_as, s(c, "uuid").as_deref())?;
         let file = Self::keyctl_key(e).is_none()
             && s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""));
-        if file { crypttab_key_slot(e, "2").ok().flatten() } else { None }
+        if file { crypttab_key_slot(e, version).ok().flatten() } else { None }
     }
 
     /// The source's GRUB's version, in a note's words, when it may open

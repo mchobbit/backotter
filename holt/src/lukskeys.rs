@@ -22,7 +22,10 @@
 //! Where crypttab names a key file, load adds its slot by itself, and the
 //! dump tries that one file on that one container, for the slot's number
 //! and cost alone (`content.crypttab_key_file`, the same three fields; one
-//! object): load otherwise takes the cheapest slot's cost.  Not tried, so
+//! object): load otherwise takes the cheapest slot's cost.  LUKS1's has
+//! `other_iterations` too where that slot is the first active one, whose
+//! cost the header's record has: the next one's that clevis doesn't hold,
+//! which is the passphrase's as far as the dump can tell.  Not tried, so
 //! nothing recorded and load's rule as it was: a file that isn't plain
 //! (below), one crypttab reads a part of (`keyfile-offset=`,
 //! `keyfile-size=`), a test that costs too much (`affordable`), and those
@@ -192,8 +195,9 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
 /// the `key_files` entries), else the first.  None when N is the only one,
 /// and when another comes before it: `keyslot_iterations` isn't the key
 /// file's then, and stays the passphrase's, as without a key file (a slot
-/// that no key file opened may be anyone's, and cost far less).
-fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value]) -> Option<u64> {
+/// that no key file opened may be anyone's, and cost far less).  HELD:
+/// slots that aren't a passphrase's, never taken.
+fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]) -> Option<u64> {
     let opened = |i: u64| found.iter().any(|e| e.get("slot").and_then(Value::as_u64) == Some(i));
     let others: Vec<(u64, u64)> = (0..LUKS1_SLOTS)
         .filter(|&i| i != n)
@@ -202,7 +206,20 @@ fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value]) -> Option<u6
     if others.first().is_some_and(|(i, _)| *i < n) {
         return None;
     }
-    others.iter().find(|(i, _)| !opened(*i)).or_else(|| others.first()).map(|(_, c)| *c)
+    let mut own = others.iter().filter(|(i, _)| !held.contains(i));
+    own.clone().find(|(i, _)| !opened(*i)).or_else(|| own.next()).map(|(_, c)| *c)
+}
+
+/// The slots that clevis holds in the LUKS1 header on NODE (luksmeta, in
+/// the gap before the data): random keys, at a cost too low for a
+/// passphrase.  None when the header can't be read.
+fn clevis_slots(sys: &Sys, node: &str) -> Option<Vec<u64>> {
+    use crate::bytes::{ByteSource, be32};
+    let src = sys.open_dev(node)?;
+    let sectors = be32(&src.read_exact_at(0, 4096)?, 104);
+    let len = usize::try_from(u64::from(sectors) * 512).ok()?.min(16 << 20);
+    let slots = crate::source::parse::luksmeta_clevis(&src.read_exact_at(0, len)?);
+    Some(slots.unwrap_or_default().iter().filter_map(|s| s.parse().ok()).collect())
 }
 
 /// What `test_key` found of a key file on a LUKS device.
@@ -462,7 +479,12 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
         // key steps cover it, and only which slot the file opens is asked.
         if let Some((k, whole)) = Line::key_of(&tab, &name) {
             if let Some(n) = own_slot(k, whole, 0) {
-                let e = entry(k, Some(n), &version, &node);
+                let mut e = entry(k, Some(n), &version, &node);
+                if version == "1" {
+                    if let Some(i) = clevis_slots(sys, &node).and_then(|held| other_iterations(sys, &node, n, &[], &held)) {
+                        e.put("other_iterations", i);
+                    }
+                }
                 if let Some(c) = d.get_mut("content") {
                     c.put("crypttab_key_file", e);
                 }
@@ -484,7 +506,7 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
         if let Some((k, n)) = own {
             let mut e = entry(k, Some(n), &version, &node);
             if version == "1" {
-                if let Some(i) = other_iterations(sys, &node, n, &found) {
+                if let Some(i) = other_iterations(sys, &node, n, &found, &[]) {
                     e.put("other_iterations", i);
                 }
             }
@@ -945,9 +967,53 @@ mod tests {
         t.file("/dev/vda3", h);
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let found = [Obj::new().set("key_file", "/k").set("slot", 1u64).build()];
-        assert_eq!(other_iterations(&sys, "/dev/vda2", 0, &found), Some(2000));
-        assert_eq!(other_iterations(&sys, "/dev/vda2", 1, &[]), None);
-        assert_eq!(other_iterations(&sys, "/dev/vda3", 1, &[]), None);
+        assert_eq!(other_iterations(&sys, "/dev/vda2", 0, &found, &[]), Some(2000));
+        assert_eq!(other_iterations(&sys, "/dev/vda2", 1, &[], &[]), None);
+        assert_eq!(other_iterations(&sys, "/dev/vda3", 1, &[], &[]), None);
+    }
+
+    /// LUKS1 with crypttab's key file in the first active slot: the next
+    /// one's count is the passphrase's, but not a slot's that clevis holds
+    /// (luksmeta); with another before it, or no other left, no count.
+    #[test]
+    fn crypttabs_first_luks1_slot_has_the_passphrases_count_too() {
+        let other = |slots: &[(usize, u32)], clevis: &[usize], file: u32| {
+            let t = tree("lukskeys-tab-other");
+            t.file("/etc/keys/x.key", vec![1u8; 64]);
+            t.file("/proc/meminfo", "MemAvailable:    4000000 kB\n");
+            let mut h = crate::lukscopy::sample_device();
+            h.resize(h.len().max(16384), 0);
+            h[..8].copy_from_slice(b"LUKS\xba\xbe\0\x01");
+            h[104..108].copy_from_slice(&32_u32.to_be_bytes());
+            for (i, n) in slots {
+                let at = 208 + 48 * i;
+                h[at..at + 4].copy_from_slice(&0x00ac_71f3_u32.to_be_bytes());
+                h[at + 4..at + 8].copy_from_slice(&n.to_be_bytes());
+            }
+            if !clevis.is_empty() {
+                h[8192..8200].copy_from_slice(b"LUKSMETA");
+            }
+            for i in clevis {
+                let at = 8192 + 16 + 28 * i;
+                h[at..at + 16].copy_from_slice(&crate::source::parse::CLEVIS_UUID);
+            }
+            t.file("/dev/vda2", h);
+            let test = format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/x.key {}", on("vda2"));
+            let r = FakeRunner::default().with(&test, &format!("Key slot {file} unlocked.\n"));
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut d = vec![disk(vec![luks("vda2", "1", "null")])];
+            d[0].at_mut(&["partitions", "0", "content"]).unwrap().put("keyslots_active", slots.len() as u64);
+            record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/x.key"))]), &Value::Null, &[]);
+            let e = d[0].at(&["partitions", "0", "content", "crypttab_key_file"]).unwrap();
+            assert_eq!(e.get_u64("slot"), Some(u64::from(file)));
+            e.get_u64("other_iterations")
+        };
+        assert_eq!(other(&[(0, 5000), (1, 6000)], &[], 0), Some(6000));
+        assert_eq!(other(&[(2, 5000), (4, 6000), (5, 7000)], &[], 2), Some(6000));
+        assert_eq!(other(&[(0, 5000), (1, 1000), (2, 7000)], &[1], 0), Some(7000));
+        assert_eq!(other(&[(0, 5000), (1, 1000)], &[1], 0), None);
+        assert_eq!(other(&[(0, 5000), (1, 6000)], &[], 1), None);
+        assert_eq!(other(&[(3, 5000)], &[], 3), None);
     }
 
     /// A crypttab line giving a device a key (by its device, resolved):

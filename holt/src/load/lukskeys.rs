@@ -254,14 +254,30 @@ impl Builder<'_> {
     /// opens it with (`dmcrypt_key`), is left out too, and before
     /// `key_files`' where those are all the others: the file in one of them
     /// holds the passphrase then (`gentoo-luks`: crypttab's key file for the
-    /// root is the passphrase of both containers).
-    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>, dmcrypt: Option<u64>) -> Value {
+    /// root is the passphrase of both containers).  FIRST, the slot of
+    /// crypttab's key file (`crypttab_key`), is left out where the choice
+    /// would fall on it: it comes before the passphrase's.
+    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>, dmcrypt: Option<u64>, first: Option<u64>) -> Value {
         let (rec, _) = self.recorded_key_files(name, "", None);
         let own: Vec<u64> = tab.into_iter().chain(dmcrypt).collect();
         let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(own.iter().copied()).collect();
-        Self::without_keyslots(c, &files)
+        let view = Self::without_keyslots(c, &files)
             .or_else(|| dmcrypt.and_then(|_| Self::without_keyslots(c, &own)))
-            .unwrap_or_else(|| c.clone())
+            .unwrap_or_else(|| c.clone());
+        // DECISION(passphrase-keeps-its-own-cost): where crypttab's key file is in an earlier
+        // keyslot than the passphrase, the new passphrase's keyslot costs what the next one did.
+        // Alternative: what the first did, the key file's. User, 2026-12-28.
+        let chosen = super::commands::luks_passphrase_keyslot(&view);
+        let Some(n) = first.filter(|&n| chosen.get_u64_lenient("id") == Some(n)) else {
+            return view;
+        };
+        // (One whose key has another size isn't of the volume key: made with
+        // cryptsetup's --unbound, or a reencryption's.)
+        let bits = |k: &Value| k.get_u64_lenient("key_bits");
+        let slots = view.get("keyslots").and_then(Value::as_array).into_iter().flatten();
+        let mut out: Vec<u64> = slots.filter(|k| bits(k) != bits(&chosen)).filter_map(|k| k.get_u64_lenient("id")).collect();
+        out.push(n);
+        Self::without_keyslots(&view, &out).unwrap_or(view)
     }
 
     /// The LUKS2 content C without the keyslots FILES; None when there are
@@ -294,7 +310,27 @@ impl Builder<'_> {
     /// without the record, or with one that doesn't fit: the plan of an older
     /// dump.
     pub(crate) fn dmcrypt_key(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<(u64, Option<u64>)> {
-        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file").filter(|k| restorable_key_file(k))?;
+        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file")?;
+        self.found_key(name, k)
+    }
+
+    /// The same for the key file crypttab gives it.  PIN, the slot
+    /// crypttab's `key-slot=` names for that file, stands where the dump's
+    /// record doesn't fit or names another.
+    pub(crate) fn crypttab_key(&self, name: &str, open_as: &str, uuid: Option<&str>, pin: Option<u64>) -> Option<(u64, Option<u64>)> {
+        let e = self.layout.crypttab_entry(open_as, uuid)?;
+        let k = e.get_str("key_file").filter(|_| Self::keyctl_key(e).is_none());
+        k.and_then(|k| self.found_key(name, k))
+            .filter(|(n, _)| pin.is_none_or(|p| p == *n))
+            .or_else(|| pin.map(|p| (p, None)))
+    }
+
+    /// The slot that the dump found the key file K of the container NAME
+    /// opening, and the record's `other_iterations`.
+    fn found_key(&self, name: &str, k: &str) -> Option<(u64, Option<u64>)> {
+        if !restorable_key_file(k) {
+            return None;
+        }
         let slot = self.tabbed_key(name, k, None, false)?.0?;
         let other = self
             .luks_content(name)?

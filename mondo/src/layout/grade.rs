@@ -194,9 +194,15 @@ fn untested(have: &BTreeSet<&str>, proven: &BTreeSet<&str>) -> Vec<String> {
 /// Whether the system of the row R, `Ubuntu 24.04`, is the release VERSION: a
 /// number after the dot counts where the name has one.
 fn is_release(r: &Row, version: &str) -> bool {
-    let own = r.system.rsplit(' ').next().unwrap_or("");
-    let next = version.strip_prefix(own);
-    !own.contains('.') || next.is_some_and(|n| n.is_empty() || n.starts_with('.'))
+    let release = r.system.rsplit(' ').next().unwrap_or("");
+    !release.contains('.') || is_or_refines(version, release)
+}
+
+/// Whether VERSION is RELEASE, or goes on with a dot: `24.04.5` is 24.04, but
+/// `24.040` isn't.
+fn is_or_refines(version: &str, release: &str) -> bool {
+    let rest = version.strip_prefix(release);
+    rest.is_some_and(|r| r.is_empty() || r.starts_with('.'))
 }
 
 /// The codenames of the releases that were proven and have one, by `ID` and
@@ -218,11 +224,9 @@ const CODENAMES: [(&str, &str, &str); 10] = [
 
 /// The codename of the release VERSION of the system ID, if it was proven.
 fn codename_of(id: &str, version: &str) -> Option<&'static str> {
-    let of_it = |c: &&(&str, &str, &str)| {
-        let point = version.strip_prefix(c.1);
-        c.0 == id && point.is_some_and(|p| p.is_empty() || p.starts_with('.'))
-    };
-    CODENAMES.iter().find(of_it).map(|c| c.2)
+    let mut all = CODENAMES.iter();
+    let own = all.find(|(system, release, _)| *system == id && is_or_refines(version, release));
+    own.map(|(.., codename)| *codename)
 }
 
 /// The system as the grade goes by it.

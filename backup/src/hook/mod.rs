@@ -327,9 +327,9 @@ impl Session {
     /// fail` (`hook_failed`), the stop flag (`interrupted`), or a `post`
     /// couldn't be recorded (`hooks_pending`, that `pre` not started).  The
     /// `post`s owed then run on the way out (`posts`).
-    #[allow(clippy::too_many_lines, reason = "step 5, hook after hook")]
     pub fn pres(&mut self, hooks: &[Hook], rep: &mut Report) -> Result<(), Stop> {
-        if let Some(why) = refused(hooks).into_iter().next() {
+        // autorewritten
+        if let Some(why) = refused(hooks).first() {
             return Err(Stop::new(
                 Exit::Failed,
                 "hook_failed",
@@ -339,7 +339,7 @@ impl Session {
         for h in hooks {
             if self
                 .stop
-                .is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
             {
                 return Err(Stop::new(
                     Exit::Failed,
@@ -347,140 +347,165 @@ impl Session {
                     "stopped by a signal before the hooks were done: nothing saved",
                 ));
             }
-            if let Some(post) = &h.post {
-                self.owed.push(Entry {
-                    name: h.name.clone(),
-                    post: Some(post.clone()),
-                    timeout_s: h.timeout_s,
-                    run: self.stamp.clone(),
-                    group: None,
-                });
-                if let Err(e) = pending::write(&self.file, &self.owed) {
-                    self.owed.pop();
-                    // The rename may be done when the error came (the
-                    // folder's sync): the file put back as it was, so no
-                    // run runs a post whose pre never started.
-                    let _ = pending::write(&self.file, &self.owed);
-                    return Err(Stop::new(
-                        Exit::Failed,
-                        "hooks_pending",
-                        format!(
-                            "hook {}'s post couldn't be recorded ({e}), so its pre wasn't run: nothing saved",
-                            h.name
-                        ),
-                    ));
-                }
+            if h.post.is_some() {
+                self.owe_post(h)?;
             }
-            let Some(pre) = &h.pre else {
+            if let Some(pre) = &h.pre {
+                self.ran_pre = true;
+                let ran = self.run_pre(h, pre, rep);
+                self.judge_pre(h, ran, rep)?;
+            } else {
                 rep.say(&format!(
                     "hook {} has no pre: its post runs after the snapshots",
                     h.name
                 ));
-                self.covered.extend(h.covers.iter().cloned());
-                continue;
-            };
-            self.ran_pre = true;
-            // Its group in the file while it runs: should this run be
-            // killed, the next ends what it left before its post.
-            let told: std::cell::Cell<Option<Result<(), String>>> = std::cell::Cell::new(None);
-            let record = |g: Group| {
-                let mut list = self.owed.clone();
-                match list.last_mut().filter(|_| h.post.is_some()) {
-                    Some(last) => last.group = Some(g),
-                    None => list.push(Entry {
-                        name: h.name.clone(),
-                        post: None,
-                        timeout_s: h.timeout_s,
-                        run: self.stamp.clone(),
-                        group: Some(g),
-                    }),
-                }
-                told.set(Some(pending::write(&self.file, &list)));
-            };
-            let o = self.call(
-                &h.name,
-                Stage::Pre,
-                pre,
-                h.timeout_s,
-                &self.stamp,
-                Some(&record),
-            );
-            match told.take() {
-                Some(Ok(())) => {
-                    if let Err(why) = pending::write(&self.file, &self.owed) {
-                        rep.note(format!(
-                            "{} couldn't be rewritten once hook {}'s pre ended ({why}): should this run be killed, the next ends what that pre left",
-                            self.file.display(),
-                            h.name
-                        ));
-                    }
-                }
-                Some(Err(why)) => rep.note(format!(
-                    "hook {}'s process group couldn't be recorded in {} ({why})",
-                    h.name,
-                    self.file.display()
-                )),
-                None => {}
-            }
-            let r = Ran {
-                name: h.name.clone(),
-                stage: Stage::Pre,
-                pending: false,
-                end: o.end,
-                secs: o.secs,
-                tail: o.tail,
-            };
-            let line = r.line();
-            let end = r.end.clone();
-            rep.hooks.push(r);
-            if end.ok() {
-                rep.say(&line);
-                self.covered.extend(h.covers.iter().cloned());
-                continue;
-            }
-            let verdict = pre_verdict(&end, h.on_fail);
-            if verdict != PreVerdict::Stopped {
-                self.failed.push((h.name.clone(), h.covers.clone()));
-            }
-            match verdict {
-                PreVerdict::Go => {}
-                PreVerdict::Warn => rep.note(format!(
-                    "{line}; its hook says on_fail warn: the run goes on{}",
-                    if h.covers.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", {} not covered by it", h.covers.join(", "))
-                    }
-                )),
-                PreVerdict::Stopped => {
-                    rep.say(&line);
-                    return Err(Stop::new(
-                        Exit::Failed,
-                        "interrupted",
-                        format!(
-                            "stopped by a signal during hook {}'s pre: nothing saved",
-                            h.name
-                        ),
-                    ));
-                }
-                PreVerdict::Fail => {
-                    rep.say(&line);
-                    return Err(Stop::new(
-                        Exit::Failed,
-                        "hook_failed",
-                        format!("{line}: nothing saved (its hook says on_fail fail)"),
-                    ));
-                }
+                self.covered.extend_from_slice(&h.covers);
             }
         }
         Ok(())
     }
+
+    /// H as the file of owed `post`s holds it, no process group in it.
+    fn entry_of(&self, h: &Hook) -> Entry {
+        Entry {
+            name: h.name.clone(),
+            post: h.post.clone(),
+            timeout_s: h.timeout_s,
+            run: self.stamp.clone(),
+            group: None,
+        }
+    }
+
+    /// H's `post` owed from here on, and recorded in the file.
+    fn owe_post(&mut self, h: &Hook) -> Result<(), Stop> {
+        // autorewritten
+        self.owed.push(self.entry_of(h));
+        let Err(why) = pending::write(&self.file, &self.owed) else {
+            return Ok(());
+        };
+        self.owed.pop();
+        // The rename may be done when the error came (the folder's sync):
+        // the file put back as it was, so no run runs a post whose pre
+        // never started.
+        let _ = pending::write(&self.file, &self.owed);
+        Err(Stop::new(
+            Exit::Failed,
+            "hooks_pending",
+            format!(
+                "hook {}'s post couldn't be recorded ({why}), so its pre wasn't run: nothing saved",
+                h.name
+            ),
+        ))
+    }
+
+    /// Runs H's `pre`, PRE, its process group in the file while it runs:
+    /// should this run be killed, the next ends what it left before its
+    /// `post`.
+    fn run_pre(&self, h: &Hook, pre: &[String], rep: &mut Report) -> Ran {
+        // autorewritten
+        // What became of recording the group; None: never started.
+        let recorded = std::cell::Cell::new(None);
+        let record = |group: Group| {
+            let mut entries = self.owed.clone();
+            if h.post.is_none() {
+                // Nothing is owed for H: an entry of its own, for the group.
+                entries.push(self.entry_of(h));
+            }
+            if let Some(last) = entries.last_mut() {
+                last.group = Some(group);
+            }
+            recorded.set(Some(pending::write(&self.file, &entries)));
+        };
+        let done = self.call(
+            &h.name,
+            Stage::Pre,
+            pre,
+            h.timeout_s,
+            &self.stamp,
+            Some(&record),
+        );
+        match recorded.take() {
+            Some(Ok(())) => {
+                if let Err(why) = pending::write(&self.file, &self.owed) {
+                    rep.note(format!(
+                        "{} couldn't be rewritten once hook {}'s pre ended ({why}): should this run be killed, the next ends what that pre left",
+                        self.file.display(),
+                        h.name
+                    ));
+                }
+            }
+            Some(Err(why)) => rep.note(format!(
+                "hook {}'s process group couldn't be recorded in {} ({why})",
+                h.name,
+                self.file.display()
+            )),
+            None => {}
+        }
+        Ran {
+            name: h.name.clone(),
+            stage: Stage::Pre,
+            pending: false,
+            end: done.end,
+            secs: done.secs,
+            tail: done.tail,
+        }
+    }
+
+    /// Tells RAN, H's `pre`, and what it leads to (`pre_verdict`): H's units
+    /// covered or not, the run going on or stopped.
+    fn judge_pre(&mut self, h: &Hook, ran: Ran, rep: &mut Report) -> Result<(), Stop> {
+        // autorewritten
+        let line = ran.line();
+        let verdict = pre_verdict(&ran.end, h.on_fail);
+        rep.hooks.push(ran);
+        if matches!(verdict, PreVerdict::Warn | PreVerdict::Fail) {
+            self.failed.push((h.name.clone(), h.covers.clone()));
+        }
+        match verdict {
+            PreVerdict::Go => {
+                rep.say(&line);
+                self.covered.extend_from_slice(&h.covers);
+                Ok(())
+            }
+            PreVerdict::Warn => {
+                let uncovered = if h.covers.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} not covered by it", h.covers.join(", "))
+                };
+                rep.note(format!(
+                    "{line}; its hook says on_fail warn: the run goes on{uncovered}"
+                ));
+                Ok(())
+            }
+            PreVerdict::Stopped => {
+                rep.say(&line);
+                Err(Stop::new(
+                    Exit::Failed,
+                    "interrupted",
+                    format!(
+                        "stopped by a signal during hook {}'s pre: nothing saved",
+                        h.name
+                    ),
+                ))
+            }
+            PreVerdict::Fail => {
+                rep.say(&line);
+                Err(Stop::new(
+                    Exit::Failed,
+                    "hook_failed",
+                    format!("{line}: nothing saved (its hook says on_fail fail)"),
+                ))
+            }
+        }
+    }
 }
 
 /// The hooks among HOOKS whose `pre` or `post` command others than root
-/// could change (`exec::unsafe_command`): a run refuses them before any
-/// `pre` runs, as each would run as root.
+/// could change (`exec::unsafe_command`), a line for each command: a run
+/// refuses them before any `pre` runs, as each would run as root.
 pub fn refused(hooks: &[Hook]) -> Vec<String> {
+    // autorewritten
     let mut out = Vec::new();
     for h in hooks {
         for (stage, argv) in [("pre", &h.pre), ("post", &h.post)] {
@@ -498,7 +523,7 @@ pub fn refused(hooks: &[Hook]) -> Vec<String> {
     out
 }
 
-/// What a `pre` that didn't pass leads to.
+/// What the end of a `pre` leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreVerdict {
     /// It passed.
@@ -515,7 +540,7 @@ pub enum PreVerdict {
 /// Run step 5's rule for a `pre` that ended END.
 pub fn pre_verdict(end: &End, on_fail: OnFail) -> PreVerdict {
     match (end, on_fail) {
-        (e, _) if e.ok() => PreVerdict::Go,
+        _ if end.ok() => PreVerdict::Go,
         (End::Stopped, _) => PreVerdict::Stopped,
         (_, OnFail::Warn) => PreVerdict::Warn,
         (_, OnFail::Fail) => PreVerdict::Fail,

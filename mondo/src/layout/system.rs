@@ -519,32 +519,14 @@ pub(super) fn say(work: &mut Work<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::conf::Shell;
     use super::super::testing::*;
     use super::super::{Answers, NotUnderstood};
     use super::*;
     use crate::json::Value;
 
-    /// A line without a value is as good as none.
-    #[test]
-    fn an_empty_codename_is_no_codename() {
-        // autoreviewed: original kept
-        for os in [
-            &[("VERSION_CODENAME", "")][..],
-            &[("NAME", "Kali GNU/Linux"), ("VERSION_CODENAME", "")],
-            &[("NAME", "Kali GNU/Linux")],
-        ] {
-            let v = made(&with(deb(), shell(os)), &["os=kali"]);
-            assert_eq!(at(&v, "/os/version_codename"), &Value::from("kali-rolling"));
-            assert_eq!(
-                told(&v, "os_answered", "what"),
-                "the system is kali, as you say"
-            );
-        }
-    }
-
     /// F, whose os-release is FOUND.
-    fn with(f: Facts, found: Found<super::super::conf::Shell>) -> Facts {
-        let mut f = f;
+    fn with(mut f: Facts, found: Found<Shell>) -> Facts {
         f.os_release = found;
         f
     }
@@ -553,40 +535,85 @@ mod tests {
         with(f, Found::Absent)
     }
 
+    /// Debian 12 with ALL as its whole os-release.
+    fn deb_with(all: &[(&str, &str)]) -> Facts {
+        with(deb(), shell(all))
+    }
+
+    /// F with these kernels alone.
+    fn with_kernels(mut f: Facts, all: &[&str]) -> Facts {
+        let of_one = |n: &str| n.starts_with("boot/vmlinuz-") || n.starts_with("usr/lib/modules/");
+        f.names.kept.retain(|n, _| !of_one(n));
+        for k in all {
+            keep(&mut f, &format!("boot/vmlinuz-{k} usr/lib/modules/{k}"));
+        }
+        f
+    }
+
+    fn release(f: &mut Facts, path: &str, text: &str) {
+        f.releases.insert(path.into(), text.into());
+    }
+
+    /// What is said where nothing says which system F is.
     fn asks(f: &Facts) -> String {
         let s = stopped(f, &[]);
         assert_eq!(s.why.code, "os_unknown", "{}", s.why.text);
         s.why.text
     }
 
-    fn point(v: &Value) -> &Value {
+    #[track_caller]
+    fn has(text: &str, part: &str) {
+        assert!(text.contains(part), "{part:?} isn't in: {text}");
+    }
+
+    /// The `why` of the open point, if F is what SET says.
+    fn reason(f: &Facts, set: &str) -> String {
+        told(&made(f, &[set]), "os_answered", "why").into()
+    }
+
+    /// The other answer that the open point offers.
+    fn change(v: &Value) -> &[Value] {
         let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let it = all.find(|o| o.get_str("code") == Some("os_answered"));
-        it.expect("no os_answered")
+        let point = all.find(|o| o.get_str("code") == Some("os_answered"));
+        point.expect("no os_answered").arr_at(&["change"])
     }
 
     #[test]
     fn the_answer_is_a_system_that_layout_takes() {
-        // autoreviewed: original kept
+        // autorewritten
         for s in &SYSTEMS {
             let a = offer(s);
             assert_eq!(form(&a), Ok(a.clone()));
             assert_eq!(named(&a), Some(s), "{a}");
         }
+        for value in ["debian:12.4", "ubuntu:24", "kali:2026.4", "kali:12345678"] {
+            assert_eq!(form(value), Ok(value.into()));
+        }
+        let bad_form = "it needs ID:VERSION, such as debian:12";
         for (value, text) in [
             ("debian", "the version too: debian:12, debian:13, debian:14"),
-            ("debian:", "such as debian:12"),
-            ("debian:twelve", "such as debian:12"),
-            ("debian:12:1", "such as debian:12"),
+            ("debian:", bad_form),
+            ("debian:twelve", bad_form),
+            ("debian:12:1", bad_form),
+            ("debian:12.", bad_form),
+            ("debian:12..1", bad_form),
+            // Whatever the ID is.
+            ("kali:", bad_form),
+            ("kali:123456789", bad_form),
+            ("arch:x", bad_form),
             ("", "It takes debian:12,"),
             ("debian:11", "can't restore this release"),
+            ("debian:012", "can't restore this release"),
             ("ubuntu:22.04", "can't restore this release"),
             ("rocky:9", "It takes debian:12,"),
+            (
+                "Debian:12",
+                "bko-holt can't restore it.  It takes debian:12,",
+            ),
             ("arch", "not from a Mondo backup yet"),
             ("freebsd:15", "Mondo Rescue is for Linux alone"),
         ] {
-            let why = form(value).unwrap_err();
-            assert!(why.contains(text), "{value}: {why}");
+            has(&form(value).expect_err(value), text);
         }
         assert!(Answers::parse(&["os=ubuntu:24.04"]).is_ok());
         assert!(Answers::parse(&["os.id=ubuntu"]).is_err());
@@ -594,11 +621,11 @@ mod tests {
 
     #[test]
     fn a_kernels_name_says_whose_it_is() {
-        // autoreviewed: original kept
+        // autorewritten
         let names = |release: &str| {
             let (family, all) = of_kernel(release)?;
             assert!(all.iter().all(|s| s.2 == family), "{release}");
-            Some(offers(all))
+            Some((family, offers(all)))
         };
         let ubuntu = "ubuntu:24.04, ubuntu:26.04, linuxmint:22, zorin:18, neon:24, elementary:8, \
                       tuxedo:24.04";
@@ -610,21 +637,36 @@ mod tests {
             ("6.18.9+kali-amd64", "kali"),
             ("6.8.0-149-generic", ubuntu),
             ("6.17.0-1-tuxedo", "tuxedo:24.04"),
-            (
-                "6.12.0-55.12.1.el10_0.x86_64",
-                "rocky:10, almalinux:10, centos:10",
-            ),
-            ("7.0.4-200.fc44.x86_64", "fedora:44, nobara:44"),
-            ("7.0.4-200.fc45.x86_64", "fedora:45, ultramarine:45"),
             // Of releases that aren't taken.
             ("5.10.0-30-amd64", ""),
             ("5.15.0-91-generic", ""),
+        ] {
+            let want = Some((Family::Debian, all.into()));
+            assert_eq!(names(release), want, "{release}");
+        }
+        let el10 = "rocky:10, almalinux:10, centos:10";
+        for (release, all) in [
+            ("6.12.0-55.12.1.el10_0.x86_64", el10),
+            ("7.0.4-200.fc44.x86_64", "fedora:44, nobara:44"),
+            ("7.0.4-200.fc45.x86_64", "fedora:45, ultramarine:45"),
+            // A tag without a number is none.
+            ("6.1.el.fc44", "fedora:44, nobara:44"),
             ("5.14.0-503.el9.x86_64", ""),
             ("6.9.4-100.fc43.x86_64", ""),
         ] {
-            assert_eq!(names(release).as_deref(), Some(all), "{release}");
+            let want = Some((Family::RedHat, all.into()));
+            assert_eq!(names(release), want, "{release}");
         }
-        for release in ["6.12.8-1-liquorix-amd64", "6.6.15-amd64", "6.9.0", "x", ""] {
+        for release in [
+            "6.12.8-1-liquorix-amd64",
+            "6.6.15-amd64",
+            "6.6.15--amd64",
+            "6.9.0",
+            "6-generic",
+            "x-generic",
+            "x",
+            "",
+        ] {
             assert_eq!(names(release), None, "{release}");
         }
     }
@@ -632,7 +674,7 @@ mod tests {
     /// The names as they were seen, in os-release and in the other files.
     #[test]
     fn a_systems_name_says_which_it_is() {
-        // autoreviewed: original kept
+        // autorewritten
         let names = |text: &str, own: bool| of_name(text, own).map(offers);
         for (text, all) in [
             ("Debian GNU/Linux 12 (bookworm)", "debian:12"),
@@ -640,43 +682,65 @@ mod tests {
             ("Debian GNU/Linux 11 (bullseye)", ""),
             ("Devuan GNU/Linux 6 (excalibur)", "devuan:6"),
             ("Kali GNU/Linux Rolling", "kali"),
+            ("Kali GNU/Linux 2026.4", "kali"),
             ("Ubuntu 24.04.5 LTS", "ubuntu:24.04"),
+            ("Ubuntu LTS 24.04", "ubuntu:24.04"),
             ("Linux Mint 22.3 Zena", "linuxmint:22"),
             ("Zorin OS 18.1", "zorin:18"),
             ("KDE neon User Edition", "neon:24"),
             ("KDE neon 6.8", "neon:24"),
             ("elementary OS 8", "elementary:8"),
             ("TUXEDO OS", "tuxedo:24.04"),
+            ("TUXEDO OS 4", "tuxedo:24.04"),
             ("Rocky Linux 10.3 (Red Quartz)", "rocky:10"),
             ("Rocky Linux release 9.4 (Blue Onyx)", ""),
             ("CentOS Stream 10 (Coughlan)", "centos:10"),
             ("AlmaLinux release 10.1 (Heliotrope Lion)", "almalinux:10"),
             ("Fedora Linux 44 (Server Edition)", "fedora:44"),
+            ("Fedora 44x", ""),
+            ("Nobara Linux 44 (KDE)", "nobara:44"),
             ("Ultramarine 45", "ultramarine:45"),
         ] {
             assert_eq!(names(text, true).as_deref(), Some(all), "{text}");
         }
-        let beside = [
+        for (text, all) in [
             ("MX 25.3 Infinity", "debian:12, debian:13, debian:14"),
             ("Ubuntu 24.04.5 LTS", "ubuntu:24.04, tuxedo:24.04"),
+            ("Fedora release 44 (x)", "fedora:44, nobara:44"),
             ("Fedora release 45 (x)", "fedora:45, ultramarine:45"),
-        ];
-        for (text, all) in beside {
+        ] {
             assert_eq!(names(text, false).as_deref(), Some(all), "{text}");
         }
-        for text in ["Odd OS 3", "Ubuntuish 24.04", "Debian", "", "MXL"] {
+        for text in [
+            "Odd OS 3",
+            "Ubuntuish 24.04",
+            "Ubuntu\t24.04",
+            "Debian",
+            "",
+            "MXL",
+        ] {
             assert_eq!(names(text, true), None, "{text}");
         }
-        let of = "ubuntu:24.04, linuxmint:22, zorin:18, neon:24, elementary:8, tuxedo:24.04";
+    }
+
+    #[test]
+    fn debian_version_says_which_it_is() {
+        // autorewritten
+        let noble = "ubuntu:24.04, linuxmint:22, zorin:18, neon:24, elementary:8, tuxedo:24.04";
         for (text, all) in [
             ("12.11", Some("debian:12")),
             ("13.8", Some("debian:13, devuan:6")),
+            ("14", Some("debian:14")),
             ("11.7", Some("")),
-            ("trixie/sid", Some(of)),
+            ("trixie/sid", Some(noble)),
             ("forky/sid", Some("debian:14, ubuntu:26.04")),
             ("bookworm/sid", Some("")),
+            ("bullseye/sid", Some("")),
+            ("buster/sid", Some("")),
             ("kali-rolling", Some("kali")),
             ("odd/sid", None),
+            ("12.1/sid", None),
+            ("trixie", None),
             ("", None),
         ] {
             assert_eq!(of_debian(text).map(offers).as_deref(), all, "{text}");
@@ -685,26 +749,20 @@ mod tests {
 
     #[test]
     fn the_files_that_name_a_release_come_before_the_kernel() {
-        // autoreviewed: original kept
-        let release = |f: &mut Facts, path: &str, text: &str| {
-            f.releases.insert(path.into(), text.into());
-        };
+        // autorewritten
         // The kernel is Debian 12's.
         let mut f = nameless(deb());
         release(&mut f, "/etc/debian_version", "11.7\n");
-        let text = asks(&f);
-        let none = "By /etc/debian_version, 11.7, it looks like none that can be restored";
-        assert!(text.contains(none), "{text}");
+        let none = "By /etc/debian_version, 11.7, it looks like none that can be restored from a \
+                    Mondo backup.  If you know that it is one, give --set os=ID:VERSION, which \
+                    can be debian:12, debian:13, ";
+        has(&asks(&f), none);
         let v = made(&f, &["os=debian:12"]);
-        let why = point(&v).get_str("why").unwrap();
-        assert!(
-            why.contains(".  But by /etc/debian_version, 11.7, it"),
-            "{why}"
-        );
-        assert!(point(&v).arr_at(&["change"]).is_empty());
+        let against = ".  But by /etc/debian_version, 11.7, it";
+        has(told(&v, "os_answered", "why"), against);
+        assert!(change(&v).is_empty());
         release(&mut f, "/etc/debian_version", "12.11\n");
-        let v = made(&f, &["os=debian:12"]);
-        let why = point(&v).get_str("why").unwrap();
+        let why = reason(&f, "os=debian:12");
         let own = ".  By /etc/debian_version, 12.11, it looks like Debian 12";
         assert!(why.ends_with(own), "{why}");
 
@@ -713,102 +771,218 @@ mod tests {
         release(&mut f, "/etc/debian_version", "trixie/sid\n");
         let mint = "DISTRIB_ID=LinuxMint\nDISTRIB_DESCRIPTION=\"Linux Mint 22.3 Zena\"\n";
         release(&mut f, "/etc/lsb-release", mint);
-        let text = asks(&f);
         let own = "By /etc/debian_version, trixie/sid, and /etc/lsb-release, Linux Mint 22.3 \
                    Zena, it looks like Linux Mint 22: if";
-        assert!(text.contains(own), "{text}");
+        has(&asks(&f), own);
         let mut f = nameless(rlvm());
-        release(
-            &mut f,
-            "/etc/redhat-release",
-            "Rocky Linux release 10.3 (Red Quartz)\n",
+        let rocky = "Rocky Linux release 10.3 (Red Quartz)\n";
+        release(&mut f, "/etc/redhat-release", rocky);
+        has(&asks(&f), "(Red Quartz), it looks like Rocky Linux 10: if");
+    }
+
+    /// TUXEDO OS can have Ubuntu's name in the other files, but not in os-release.
+    #[test]
+    fn a_name_in_os_release_is_the_systems_own() {
+        // autorewritten
+        let mut f = nameless(ubuefi());
+        let text = "DISTRIB_DESCRIPTION=\"Ubuntu 24.04.5 LTS\"\n";
+        release(&mut f, "/etc/lsb-release", text);
+        assert_eq!(offers(likely(&f).fits), "ubuntu:24.04, tuxedo:24.04");
+        made(&f, &["os=tuxedo:24.04"]);
+        f.os_release = shell(&[("NAME", "Ubuntu 24.04")]);
+        let l = likely(&f);
+        assert_eq!(offers(l.fits), "ubuntu:24.04");
+        assert_eq!(l.by, ["the name in its os-release, Ubuntu 24.04,"]);
+        let text = "this isn't TUXEDO OS 24.04: its os-release has the name Ubuntu 24.04";
+        refused(&f, &["os=tuxedo:24.04"], USAGE, text);
+    }
+
+    #[test]
+    fn a_file_of_a_release_is_told_as_it_is() {
+        // autorewritten
+        // Only the first description counts, understood or not.
+        let mut f = nameless(deb());
+        let two = "DISTRIB_DESCRIPTION=\"Odd OS\"\nDISTRIB_DESCRIPTION=\"Ubuntu 24.04\"\n";
+        release(&mut f, "/etc/lsb-release", two);
+        assert!(!asks(&f).contains("lsb-release"));
+        // What can't be seen, or is a line of its own, can't forge anything.
+        release(&mut f, "/etc/redhat-release", "Fedora 44 \x1b[2J\nmore\n");
+        let odd = "By /etc/redhat-release, Fedora 44 \\033[2J\\012more, it can be Fedora 44 \
+                   (fedora:44), Nobara 44 (nobara:44): if you know that it is one of these, give \
+                   --set os=ID:VERSION.  The files";
+        has(&asks(&f), odd);
+        // Its own name comes before all of them.
+        f.os_release = shell(&[("NAME", "Debian GNU/Linux 12 \x07")]);
+        let text = asks(&f);
+        has(
+            &text,
+            ": it has no ID, but the name Debian GNU/Linux 12 \\007.",
         );
-        let own = "(Red Quartz), it looks like Rocky Linux 10: if";
-        assert!(asks(&f).contains(own));
+        let own = "By the name in its os-release, Debian GNU/Linux 12 \\007, it looks like Debian";
+        has(&text, own);
     }
 
     #[test]
     fn an_answer_against_the_name_in_os_release_is_refused() {
-        // autoreviewed: original kept
-        let named = |n: &str| with(deb(), shell(&[("PRETTY_NAME", n)]));
-        let f = named("Debian GNU/Linux 11 (bullseye)");
-        let text =
-            "this isn't Debian 12: its os-release has the name Debian GNU/Linux 11 (bullseye)";
+        // autorewritten
+        let f = deb_with(&[("PRETTY_NAME", "Debian GNU/Linux 11 (bullseye)")]);
+        let text = "--set os=debian:12: this isn't Debian 12: its os-release has the name Debian \
+                    GNU/Linux 11 (bullseye)";
         refused(&f, &["os=debian:12"], USAGE, text);
-        let text = asks(&f);
-        assert!(
-            text.contains("it looks like none that can be restored"),
-            "{text}"
-        );
-        for n in [
+        has(&asks(&f), "it looks like none that can be restored");
+        for name in [
             "Debian GNU/Linux 12 (bookworm)",
             "Debian GNU/Linux",
             "Odd OS 3",
         ] {
-            made(&named(n), &["os=debian:12"]);
+            made(&deb_with(&[("PRETTY_NAME", name)]), &["os=debian:12"]);
         }
-        let f = with(deb(), shell(&[("NAME", "Ubuntu")]));
+        let f = deb_with(&[("PRETTY_NAME", ""), ("NAME", "Ubuntu")]);
         refused(&f, &["os=debian:12"], USAGE, "has the name Ubuntu");
+        let f = deb_with(&[("PRETTY_NAME", "Debian GNU/Linux"), ("NAME", "Ubuntu")]);
+        made(&f, &["os=debian:12"]);
+    }
+
+    #[test]
+    fn an_answer_against_the_version_in_os_release_is_refused() {
+        // autorewritten
+        // Both are wrong: the version is told.
+        let f = deb_with(&[("VERSION_ID", "12.1"), ("NAME", "Ubuntu")]);
+        let text = "this isn't Debian 13: its os-release has VERSION_ID=12.1";
+        refused(&f, &["os=debian:13"], USAGE, text);
+        let v = made(&deb_with(&[("VERSION_ID", "12")]), &["os=debian:12.4"]);
+        assert_eq!(at(&v, "/os/version_id"), &"12.4".into());
+        made(&deb_with(&[("VERSION_ID", "")]), &["os=debian:12"]);
+        // An answer without one leaves the old, which isn't the user's then.
+        let v = made(&deb_with(&[("VERSION_ID", "2026.4")]), &["os=kali"]);
+        assert_eq!(at(&v, "/os/version_id"), &"2026.4".into());
+        assert_eq!(from(&v, "/os/version_id"), "file");
     }
 
     #[test]
     fn the_refusal_says_what_the_other_files_say() {
-        // autoreviewed: original kept
+        // autorewritten
         let text = asks(&nameless(deb()));
-        let own = "By the name of its newest kernel, 6.1.0-";
-        assert!(text.contains(own), "{text}");
-        let one = "it looks like Debian 12: if that is so, give --set os=debian:12.  The files";
-        assert!(text.contains(one), "{text}");
+        let all = "the backup has no os-release that can be read, so it can't be told what system \
+                   this is.  By the name of its newest kernel, 6.1.0-58-amd64, it looks like \
+                   Debian 12: if that is so, give --set os=debian:12.  The files";
+        assert!(text.starts_with(all), "{text}");
         let text = asks(&nameless(ubuefi()));
-        assert!(text.contains("KDE neon (neon:24), "), "{text}");
+        has(&text, "KDE neon (neon:24), ");
         assert!(!text.contains("Debian 12"), "{text}");
         let mut f = nameless(rlvm());
-        assert!(asks(&f).contains("CentOS Stream 10 (centos:10): if you know that it"));
+        has(
+            &asks(&f),
+            "CentOS Stream 10 (centos:10): if you know that it",
+        );
         // The directory on the EFI system partition is its own.
         keep(&mut f, "boot/efi/EFI/rocky/grubx64.efi");
-        let text = asks(&f);
-        assert!(text.contains("it looks like Rocky Linux 10:"), "{text}");
+        has(
+            &asks(&f),
+            " and what is in EFI/ (rocky) it looks like Rocky Linux 10:",
+        );
 
-        // One without ID can have a name still.
-        let f = with(deb(), shell(&[("PRETTY_NAME", "Odd OS 3")]));
-        assert!(asks(&f).contains(": it has no ID, but the name Odd OS 3.  By"));
-        assert!(asks(&with(deb(), bad("set 3 is damaged"))).contains(": set 3 is damaged.  By"));
-
-        // A kernel of nobody's: only the family is left, and then MX's own file.
-        let mut f = nameless(deb());
-        f.names.kept.retain(|n, _| !n.contains("6.1.0"));
-        let own = "boot/vmlinuz-6.12.8-1-liquorix-amd64 usr/lib/modules/6.12.8-1-liquorix-amd64";
-        keep(&mut f, own);
-        let l = likely(&f);
-        assert!(l.fits.iter().all(|s| s.2 == Family::Debian), "{:?}", l.fits);
-        assert!(l.fits.len() > 5);
-        assert_eq!(l.by, [format!("/{DEBIAN_LOADER}")]);
-        keep(&mut f, "etc/mx-version");
-        let l = likely(&f);
-        assert!(l.fits.iter().all(|s| s.0 == "debian"), "{:?}", l.fits);
+        // One without ID can have a name still, and an empty ID is none.
+        let odd = [("ID", ""), ("PRETTY_NAME", "Odd OS 3")];
+        let own = "system this is: it has no ID, but the name Odd OS 3.  By";
+        has(&asks(&deb_with(&odd)), own);
+        has(&asks(&deb_with(&[])), "system this is: it has no ID.  By");
+        let f = with(deb(), bad("set 3 is damaged"));
+        has(&asks(&f), "system this is: set 3 is damaged.  By");
     }
 
     #[test]
-    fn two_systems_on_one_efi_partition_are_both_named() {
-        // autoreviewed: original kept
-        let mut f = nameless(ubuefi());
-        f.names.kept.retain(|n, _| !n.contains("-generic"));
-        keep(
-            &mut f,
-            "boot/efi/EFI/debian/grubx64.efi boot/efi/EFI/ubuntu/grubx64.efi",
+    fn only_the_newest_kernel_that_says_something_counts() {
+        // autorewritten
+        let of_both = ["6.1.0-58-amd64", "6.12.9+deb13-amd64", "6.13.1_1"];
+        let f = with_kernels(nameless(deb()), &of_both);
+        let l = likely(&f);
+        assert_eq!(offers(l.fits), "debian:13, devuan:6");
+        let own = "the name of its newest kernel, 6.12.9+deb13-amd64,";
+        assert_eq!(l.by, [own]);
+        // It says so too where it is of a release that isn't taken, and then nothing
+        // can be offered.
+        let f = with_kernels(nameless(rlvm()), &["5.14.0-503.el9.x86_64"]);
+        has(
+            &asks(&f),
+            "it looks like none that can be restored from a Mondo backup",
         );
-        let all = offers(likely(&f).fits);
-        assert!(
-            all.starts_with("debian:12, ") && all.contains("ubuntu:24.04"),
-            "{all}"
+        // But not against a file that has named a release: MX has kernels of others.
+        let mut f = with_kernels(nameless(deb()), &["7.0.4-200.fc44.x86_64"]);
+        release(&mut f, "/etc/debian_version", "13.8");
+        let l = likely(&f);
+        assert_eq!(offers(l.fits), "debian:13, devuan:6");
+        assert_eq!(l.by, ["/etc/debian_version, 13.8,"]);
+    }
+
+    /// Of a kernel of nobody's only the family is left, and then MX's own file.
+    #[test]
+    fn without_a_name_the_family_is_left() {
+        // autorewritten
+        let mut f = with_kernels(nameless(deb()), &["6.12.8-1-liquorix-amd64"]);
+        let l = likely(&f);
+        let debians = SYSTEMS.iter().filter(|s| s.2 == Family::Debian);
+        assert_eq!(offers(l.fits), offers(debians));
+        assert_eq!(l.by, [format!("/{DEBIAN_LOADER}")]);
+        // With something of the other family it is neither.
+        keep(&mut f, "boot/grub2/grub.cfg");
+        let l = likely(&f);
+        assert_eq!((l.fits.len(), l.by.len()), (SYSTEMS.len(), 0));
+        f.names.kept.remove("boot/grub2/grub.cfg");
+        keep(&mut f, "etc/mx-version");
+        let l = likely(&f);
+        assert_eq!(offers(l.fits), "debian:12, debian:13, debian:14");
+        let own = "/etc/mx-version, as MX Linux has it, which calls itself Debian,";
+        assert_eq!(l.by, [own]);
+
+        let l = likely(&with_kernels(nameless(rlvm()), &[]));
+        assert!(l.fits.iter().all(|s| s.2 == Family::RedHat));
+        assert_eq!(
+            (l.fits.len(), &l.by[..]),
+            (7, &["/boot/grub2/grub.cfg".into()][..])
         );
-        assert!(!all.contains("kali") && !all.contains("rocky"), "{all}");
+    }
+
+    #[test]
+    fn the_directories_on_the_efi_partition_say_which_it_can_be() {
+        // autorewritten
+        let debians = "debian:12, debian:13, debian:14";
+        let ubuntus = "ubuntu:24.04, ubuntu:26.04";
+        let like = "linuxmint:22, zorin:18, neon:24, elementary:8, tuxedo:24.04";
+        for (names, dirs, all) in [
+            // Two systems on one partition are both named.
+            (
+                "boot/efi/EFI/ubuntu/grubx64.efi boot/efi/EFI/debian/grubx64.efi",
+                "debian, ubuntu",
+                format!("{debians}, {ubuntus}, {like}"),
+            ),
+            // Only this spelling is what Ubuntu's GRUB makes for the others too.
+            ("efi/EFI/Ubuntu/x", "Ubuntu", ubuntus.into()),
+            // Those of no system here aren't told of.
+            (
+                "boot/EFI/BOOT/x boot/EFI/Microsoft/x boot/EFI/Debian/x",
+                "Debian",
+                debians.into(),
+            ),
+            (
+                "boot/efi/EFI/fedora/shimx64.efi",
+                "fedora",
+                "fedora:44, fedora:45, nobara:44, ultramarine:45".into(),
+            ),
+        ] {
+            let mut f = with_kernels(nameless(deb()), &[]);
+            f.names.kept.remove(DEBIAN_LOADER);
+            keep(&mut f, names);
+            let l = likely(&f);
+            assert_eq!(offers(l.fits), all, "{names}");
+            assert_eq!(l.by[0], format!("what is in EFI/ ({dirs})"));
+        }
     }
 
     /// Nothing changes but who says it, and what follows from that.
     #[test]
     fn with_the_right_answer_the_disks_are_the_same() {
-        // autoreviewed: original kept
+        // autorewritten
         for (f, given) in [
             (deb(), "os=debian:12"),
             (ubuefi(), "os=ubuntu:24.04"),
@@ -823,87 +997,96 @@ mod tests {
                 assert_eq!(at(&v, "/os/id"), at(&was, "/os/id"));
                 assert_eq!(from(&v, "/os/id"), "user");
                 assert_eq!(from(&v, "/os/version_id"), "user");
-                let o = point(&v);
-                assert_eq!(o.get_str("level"), Some("start"));
-                assert_eq!(o.get_str("kind"), Some("answer"));
-                assert!(o.arr_at(&["change"]).is_empty());
-                let why = o.get_str("why").unwrap();
-                assert!(why.contains(".  By the name of its newest kernel"), "{why}");
+                assert_eq!(told(&v, "os_answered", "level"), "start");
+                assert_eq!(told(&v, "os_answered", "kind"), "answer");
+                assert!(change(&v).is_empty());
+                let why = told(&v, "os_answered", "why");
+                has(why, ".  By the name of its newest kernel");
                 assert_eq!(at(&v, "/mondo/grade/name"), &"unsure".into());
             }
         }
     }
 
     #[test]
+    fn the_open_point_says_whose_word_it_is() {
+        // autorewritten
+        let v = made(&nameless(deb()), &["os=debian:12"]);
+        let told = |key| told(&v, "os_answered", key);
+        assert_eq!(told("what"), "the system is debian 12, as you say");
+        let why = "no os-release says it (it isn't in the backup), and you gave --set \
+                   os=debian:12.  By the name of its newest kernel, 6.1.0-58-amd64, it looks like \
+                   Debian 12";
+        assert_eq!(told("why"), why);
+        let risk = "GRUB is put back in the way of the system that you named, and another one may \
+                    not start with that.  The restored system has no os-release that says what it \
+                    is, until the package with that file is installed again";
+        assert_eq!(told("risk"), risk);
+        // Signs of both families, and no more.
+        let mut f = with_kernels(nameless(deb()), &["6.12.30_1"]);
+        keep(&mut f, "boot/grub2/grub.cfg");
+        let why = reason(&f, "os=debian:12");
+        let nothing = ".  Nothing else in the backup says which it is";
+        assert!(why.ends_with(nothing), "{why}");
+    }
+
+    #[test]
     fn a_name_that_only_the_user_knows_is_never_tested() {
-        // autoreviewed: original kept
+        // autorewritten
         let v = made(&nameless(deb()), &["os=debian:13"]);
         assert_eq!(at(&v, "/mondo/grade/name"), &"unsure".into());
         // Its kernel says another: that is told, and what it would be.
-        let o = point(&v);
-        let why = o.get_str("why").unwrap();
-        assert!(
-            why.contains(".  But by the name of its newest kernel"),
-            "{why}"
-        );
-        assert_eq!(o.arr_at(&["change"]), ["os=debian:12".into()]);
+        let why = told(&v, "os_answered", "why");
+        has(why, ".  But by the name of its newest kernel");
+        assert_eq!(change(&v), ["os=debian:12".into()]);
         // What the answer doesn't say isn't blamed on a file that is there.
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let unknown = all.find(|o| o.get_str("code") == Some("not_known"));
-        let what = unknown.unwrap().get_str("what").unwrap();
-        assert!(
-            what.contains("VERSION_CODENAME (no os-release says it)"),
-            "{what}"
-        );
-        // Where the kernel is of a release that isn't taken, nothing can be offered.
-        let mut f = nameless(rlvm());
-        let el9 = |n: &String| n.replace(".el10", ".el9");
-        f.names.kept = f.names.kept.iter().map(|(n, s)| (el9(n), *s)).collect();
-        f.names.below = f.names.below.iter().map(|(n, s)| (el9(n), *s)).collect();
-        assert!(asks(&f).contains("it looks like none that can be restored from a Mondo backup"));
+        let what = told(&v, "not_known", "what");
+        has(what, "VERSION_CODENAME (no os-release says it)");
+        // Of several none is offered.
+        let v = made(&nameless(ubuefi()), &["os=debian:12"]);
+        has(told(&v, "os_answered", "why"), ".  But by the name of its");
+        assert!(change(&v).is_empty());
     }
 
     #[test]
     fn an_answer_that_the_files_rule_out_is_refused() {
-        // autoreviewed: original kept
-        let no = |f: &Facts, set: &str, text: &str| refused(f, &[set], USAGE, text);
-        no(&nameless(deb()), "os=rocky:10", "this isn't Rocky Linux 10");
-        no(
-            &nameless(deb()),
-            "os=fedora:44",
-            "/usr/lib/x86_64-linux-gnu/",
-        );
-        no(
-            &nameless(rlvm()),
-            "os=debian:12",
-            "as Fedora, Red Hat's and the systems made from them have",
-        );
-        let own = with(deb(), shell(&[("VERSION_ID", "12")]));
-        no(&own, "os=debian:13", "its os-release has VERSION_ID=12");
-        assert_eq!(
-            at(&made(&own, &["os=debian:12.4"]), "/os/version_id"),
-            &"12.4".into()
-        );
+        // autorewritten
+        let no = |f: Facts, set: &str, text: &str| refused(&nameless(f), &[set], USAGE, text);
+        no(deb(), "os=rocky:10", "this isn't Rocky Linux 10");
+        // Of its kernels the newest is enough.
+        let text = "this isn't Fedora 44: the backup has \
+                    /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 and \
+                    /var/lib/dpkg/info/initramfs-tools.md5sums and the kernel 6.1.0-58-amd64, as \
+                    only Debian and the systems made from it have";
+        no(deb(), "os=fedora:44", text);
+        let text = "this isn't Debian 12: the backup has /boot/grub2/grub.cfg and the kernel \
+                    6.12.0-264.25.1.el10_3.x86_64, as Fedora, Red Hat's and the systems made from \
+                    them have";
+        no(rlvm(), "os=debian:12", text);
+        let odd = with_kernels(deb(), &["6.12.9\x07+deb13-amd64"]);
+        no(odd, "os=rocky:10", "the kernel 6.12.9\\007+deb13-amd64, as");
     }
 
     /// As Void is, say: a loader and GRUB where others have them too, and a kernel
     /// whose name says nothing.
     #[test]
     fn a_system_of_neither_family_is_not_called_one_and_can_not_be_named_so() {
-        // autoreviewed: original kept
-        let mut f = nameless(deb());
-        let other = |n: &String| !n.contains("6.1.0") && !n.contains("dpkg") && *n != DEBIAN_LOADER;
-        f.names.kept.retain(|n, _| other(n));
-        let own = "boot/vmlinuz-6.12.30_1 usr/lib/modules/6.12.30_1 usr/lib64/ld-linux-x86-64.so.2";
-        keep(&mut f, own);
-        let text = asks(&f);
-        assert!(
-            text.contains("system this is.  If you know it, give"),
-            "{text}"
-        );
+        // autorewritten
+        let mut f = with_kernels(nameless(deb()), &["6.12.30_1"]);
+        let debians = |n: &str| n.contains("dpkg") || n == DEBIAN_LOADER;
+        f.names.kept.retain(|n, _| !debians(n));
+        keep(&mut f, "usr/lib64/ld-linux-x86-64.so.2");
+        let any =
+            "system this is.  If you know it, give --set os=ID:VERSION, which can be debian:12,";
+        has(&asks(&f), any);
         for (set, why) in [
-            ("os=debian:12", "nothing that only Debian and"),
-            ("os=rocky:10", "nothing that Fedora, Red Hat's and"),
+            (
+                "os=debian:12",
+                "the backup has nothing that only Debian and the systems made from it have",
+            ),
+            (
+                "os=rocky:10",
+                "the backup has nothing that Fedora, Red Hat's and the systems made from them have",
+            ),
         ] {
             refused(&f, &[set], USAGE, why);
         }
@@ -911,13 +1094,12 @@ mod tests {
 
     #[test]
     fn it_is_no_way_round_what_os_release_says() {
-        // autoreviewed: original kept
-        let unused = "nothing it could set";
+        // autorewritten
         for f in [deb(), rlvm()] {
             refused(&f, &["os=debian:12"], USAGE, "os");
-            assert!(stopped(&f, &["os=debian:12"]).why.text.contains(unused));
+            refused(&f, &["os=debian:12"], USAGE, "nothing it could set");
         }
-        let arch = with(deb(), shell(&[("ID", "arch")]));
+        let arch = deb_with(&[("ID", "arch")]);
         refused(&arch, &["os=debian:12"], "os_unsupported", "arch");
         // Nor round what is no Debian, or what isn't taken for another reason.
         for (keeps, text) in [
@@ -936,21 +1118,68 @@ mod tests {
 
     #[test]
     fn an_os_release_that_is_not_understood_can_be_answered_for() {
-        // autoreviewed: original kept
+        // autorewritten
         let odd = Bad::NotUnderstood(NotUnderstood {
             what: "/etc/os-release".into(),
             line: 2,
             text: "?".into(),
         });
         let f = with(deb(), Found::Bad(odd));
-        refused(&f, &[], "not_understood", "give --set os=debian:12");
-        let v = made(&f, &["os=debian:12"]);
-        let why = point(&v).get_str("why").unwrap();
-        assert!(why.contains("line 2"), "{why}");
+        let s = stopped(&f, &[]);
+        assert_eq!(s.why.code, "not_understood");
+        let start = "/etc/os-release, line 2 isn't understood: ?.  By the name";
+        assert!(s.why.text.starts_with(start), "{}", s.why.text);
+        has(&s.why.text, "give --set os=debian:12");
+        has(&reason(&f, "os=debian:12"), "line 2");
         // Of a system without releases only the name.
         let v = made(&f, &["os=kali"]);
         assert_eq!(from(&v, "/os/id"), "user");
         assert_eq!(from(&v, "/os/version_codename"), "user");
         assert!(v.at(&["os", "version_id"]).is_none_or(Value::is_null));
+    }
+
+    /// The GRUB of all that are made from Ubuntu looks into its directory, `EFI/ubuntu`.
+    #[test]
+    fn one_that_is_named_is_made_from_ubuntu_all_the_same() {
+        // autorewritten
+        let mut f = nameless(ubuefi());
+        for file in &mut f.esps[0].files {
+            file.path = file.path.replace("EFI/ubuntu", "EFI/neon");
+        }
+        f.esps[0].csv.clear();
+        keep(&mut f, "boot/efi/EFI/ubuntu");
+        for (set, asks_for_it) in [
+            ("os=ubuntu:24.04", true),
+            ("os=linuxmint:22", true),
+            ("os=zorin:18", true),
+            ("os=neon:24", true),
+            ("os=elementary:8", true),
+            ("os=tuxedo:24.04", true),
+            ("os=debian:13", false),
+            ("os=kali", false),
+        ] {
+            let v = made(&f, &[set]);
+            assert_eq!(all_open(&v).contains(&"efi_grub"), asks_for_it, "{set}");
+        }
+    }
+
+    /// A line without a value is as good as none.
+    #[test]
+    fn an_empty_codename_is_no_codename() {
+        // autorewritten
+        for os in [
+            &[("VERSION_CODENAME", "")][..],
+            &[("NAME", "Kali GNU/Linux"), ("VERSION_CODENAME", "")],
+            &[("NAME", "Kali GNU/Linux")],
+        ] {
+            let v = made(&deb_with(os), &["os=kali"]);
+            assert_eq!(at(&v, "/os/version_codename"), &"kali-rolling".into());
+            let what = "the system is kali, as you say";
+            assert_eq!(told(&v, "os_answered", "what"), what);
+        }
+        // One with a value stays, and is the file's.
+        let v = made(&deb_with(&[("VERSION_CODENAME", "own")]), &["os=kali"]);
+        assert_eq!(at(&v, "/os/version_codename"), &"own".into());
+        assert_eq!(from(&v, "/os/version_codename"), "file");
     }
 }

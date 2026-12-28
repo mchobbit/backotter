@@ -6,7 +6,7 @@ use super::facts::Facts;
 use super::fdisk::Disk;
 use super::lvm::{LvmGroup, LvmSize, LvmVolume, VgText};
 use super::make::{MADE_UP, Words, Work, device as is_device, lvm_name, made_hex};
-use super::mountlist::MountRow;
+use super::mountlist::{MountRow, RowSize};
 use super::{Bad, Found, Whence, refs, refuse, show::size};
 use crate::entry::show;
 use crate::json::{Obj, Value};
@@ -87,6 +87,127 @@ pub(super) struct Group<'a> {
     commands: Option<&'a LvmGroup>,
 }
 
+impl Group<'_> {
+    /// Whether the device at PATH is an LV of this group.
+    pub(super) fn has(&self, path: &str) -> bool {
+        lv_of(path).is_some_and(|(vg, _)| vg == self.name)
+    }
+}
+
+fn rows(facts: &Facts) -> &[MountRow] {
+    facts.mountlist.here().map_or(&[], Vec::as_slice)
+}
+
+fn is_pv(r: &MountRow) -> bool {
+    r.mount == "lvm"
+}
+
+/// The rows of the mountlist that are LVs.  Their size says so.
+fn lv_rows(facts: &Facts) -> impl Iterator<Item = (String, String)> {
+    let lvs = rows(facts)
+        .iter()
+        .filter(|r| r.size == RowSize::Lvm && !is_pv(r));
+    lvs.filter_map(|r| lv_of(&r.device))
+}
+
+/// The LVs `i-want-my-lvm` names.
+fn listed(facts: &Facts) -> &[LvmVolume] {
+    facts.lvm_commands.here().map_or(&[], |c| &c.volumes)
+}
+
+/// The LVs fdisk lists, and their bytes.
+fn seen(facts: &Facts) -> BTreeMap<String, u64> {
+    let lv = |d: &Disk| Some((d.device.strip_prefix("/dev/mapper/")?.to_string(), d.bytes));
+    let disks = facts.fdisk.here().into_iter().flatten();
+    disks.filter(|d| d.fault.is_none()).filter_map(lv).collect()
+}
+
+/// Every LV some record names, by group and name.
+pub(super) fn known(facts: &Facts) -> BTreeSet<(String, String)> {
+    // autorewritten
+    let mut all: BTreeSet<_> = lv_rows(facts).collect();
+    let listed = listed(facts).iter();
+    all.extend(listed.map(|v| (v.group.clone(), v.name.clone())));
+    for (vg, file) in &facts.lvm_backups {
+        let Some(text) = file.here() else { continue };
+        let lvs = text.group.arr_at(&["logical_volumes"]).iter();
+        let names = lvs.filter_map(|lv| lv.get_str("name"));
+        all.extend(names.map(|lv| (vg.clone(), lv.to_string())));
+    }
+    all
+}
+
+/// The live groups.  A file in `/etc/lvm/backup` alone doesn't make one: it
+/// stays when the group is gone.
+pub(super) fn groups(facts: &Facts) -> Vec<Group<'_>> {
+    // autorewritten
+    static ABSENT: Found<VgText> = Found::Absent;
+    let commands = facts.lvm_commands.here().map_or(&[][..], |c| &c.groups);
+    let mut names: BTreeSet<String> = commands.iter().map(|g| g.name.clone()).collect();
+    names.extend(lv_rows(facts).map(|(vg, _)| vg));
+    if names.is_empty() {
+        // Then the first file does with a PV that is still there.
+        let live = |file| pvs_in(file).iter().any(|pv| row_of(facts, pv).is_some());
+        let mut files = facts.lvm_backups.iter();
+        names.extend(files.find(|(_, file)| live(file)).map(|(vg, _)| vg.clone()));
+    }
+    let only = names.len() == 1;
+    let group = |name: String| {
+        let file = facts.lvm_backups.get(&name).unwrap_or(&ABSENT);
+        let commands = commands.iter().find(|g| g.name == name);
+        Group {
+            pvs: devices(facts, file, commands, only),
+            name,
+            file,
+            commands,
+        }
+    };
+    names.into_iter().map(group).collect()
+}
+
+/// The PVs of a group by their devices, each once: those of its FILE, then
+/// those of its COMMANDS.  If neither has one, all there are, if it is the ONLY
+/// group.
+fn devices(
+    facts: &Facts,
+    file: &Found<VgText>,
+    commands: Option<&LvmGroup>,
+    only: bool,
+) -> Vec<String> {
+    // autorewritten
+    let mut all: Vec<&str> = Vec::new();
+    for pv in pvs_in(file) {
+        let row = row_of(facts, pv).map(|r| r.device.as_str());
+        // Mindi leaves out a device without a number in its name.
+        let hint = pv.get_str("device_hint");
+        let hint = hint.and_then(|h| h.strip_prefix("/dev/"));
+        let whole = hint.filter(|h| is_device(h) && split(h).is_none());
+        all.extend(row.or(whole));
+    }
+    all.extend(commands.iter().flat_map(|c| &c.pvs).map(String::as_str));
+    if all.is_empty() && only {
+        all.extend(pv_rows(facts).map(|r| r.device.as_str()));
+    }
+    let names = all.into_iter().map(|d| d.trim_start_matches("/dev/"));
+    let mut once = BTreeSet::new();
+    names.filter(|d| once.insert(*d)).map(Into::into).collect()
+}
+
+fn pvs_in(file: &Found<VgText>) -> &[Value] {
+    file.here()
+        .map_or(&[], |text| text.group.arr_at(&["physical_volumes"]))
+}
+
+fn pv_rows(facts: &Facts) -> impl Iterator<Item = &MountRow> {
+    rows(facts).iter().filter(|r| is_pv(r))
+}
+
+/// The row of the mountlist for PV, one of a file, by its id.
+fn row_of<'a>(facts: &'a Facts, pv: &Value) -> Option<&'a MountRow> {
+    let id = pv.get_str("id")?;
+    pv_rows(facts).find(|r| r.id.as_deref().unwrap_or_default() == id)
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Volumes {
     /// `storage.lvm.volume_groups[]`.
@@ -105,114 +226,6 @@ pub(super) struct Lv {
     pub bytes: u64,
     /// The PVs it lies on.
     pub slaves: Vec<String>,
-}
-
-fn rows(facts: &Facts) -> &[MountRow] {
-    facts.mountlist.here().map_or(&[], |r| r)
-}
-
-fn is_pv(r: &MountRow) -> bool {
-    r.mount == "lvm"
-}
-
-/// The rows of the mountlist that are LVs.  Their size says so.
-fn lv_rows(facts: &Facts) -> impl Iterator<Item = (String, String)> {
-    let lvm = |r: &&MountRow| r.size == super::mountlist::RowSize::Lvm && !is_pv(r);
-    rows(facts)
-        .iter()
-        .filter(lvm)
-        .filter_map(|r| lv_of(&r.device))
-}
-
-fn listed(facts: &Facts) -> &[LvmVolume] {
-    facts.lvm_commands.here().map_or(&[], |c| &c.volumes)
-}
-
-/// The LVs fdisk lists, and their bytes.
-fn seen(facts: &Facts) -> BTreeMap<String, u64> {
-    let lv = |d: &Disk| Some((d.device.strip_prefix("/dev/mapper/")?.to_string(), d.bytes));
-    let disks = facts.fdisk.here().into_iter().flatten();
-    disks.filter(|d| d.fault.is_none()).filter_map(lv).collect()
-}
-
-/// Every LV some record names, by group and name.
-pub(super) fn known(facts: &Facts) -> BTreeSet<(String, String)> {
-    let mut all: BTreeSet<_> = lv_rows(facts).collect();
-    all.extend(
-        listed(facts)
-            .iter()
-            .map(|v| (v.group.clone(), v.name.clone())),
-    );
-    for (vg, text) in &facts.lvm_backups {
-        for lv in text
-            .here()
-            .into_iter()
-            .flat_map(|t| t.group.arr_at(&["logical_volumes"]))
-        {
-            all.extend(lv.get_str("name").map(|lv| (vg.clone(), lv.to_string())));
-        }
-    }
-    all
-}
-
-/// The live groups.  A file in `/etc/lvm/backup` alone doesn't make one: it
-/// stays when the group is gone.
-pub(super) fn groups(facts: &Facts) -> Vec<Group<'_>> {
-    static ABSENT: Found<VgText> = Found::Absent;
-    let commands = facts.lvm_commands.here().map_or(&[][..], |c| &c.groups);
-    let mut names: BTreeSet<String> = commands.iter().map(|g| g.name.clone()).collect();
-    names.extend(lv_rows(facts).map(|(vg, _)| vg));
-    let pvs: Vec<&MountRow> = rows(facts).iter().filter(|r| is_pv(r)).collect();
-    let id_of = |r: &MountRow| r.id.clone().unwrap_or_default();
-    for (name, text) in &facts.lvm_backups {
-        let ids = text
-            .here()
-            .map_or(&[][..], |t| t.group.arr_at(&["physical_volumes"]));
-        let mine = |r: &&&MountRow| ids.iter().any(|p| p.get_str("id") == Some(&id_of(r)));
-        if names.is_empty() && pvs.iter().any(|r| mine(&r)) {
-            names.insert(name.clone());
-        }
-    }
-    let device = |r: &MountRow| r.device.trim_start_matches("/dev/").to_string();
-    let only = names.len() == 1;
-    let of = |name: String| {
-        let file = facts.lvm_backups.get(&name).unwrap_or(&ABSENT);
-        let commands = commands.iter().find(|g| g.name == name);
-        let mut mine: Vec<String> = Vec::new();
-        if let Some(t) = file.here() {
-            for p in t.group.arr_at(&["physical_volumes"]) {
-                let row = pvs.iter().find(|r| p.get_str("id") == Some(&id_of(r)));
-                // Mindi leaves out a device without a number in its name.
-                let hint = p
-                    .get_str("device_hint")
-                    .and_then(|h| h.strip_prefix("/dev/"));
-                let whole = hint.filter(|h| is_device(h) && split(h).is_none());
-                mine.extend(row.map(|r| device(r)).or(whole.map(Into::into)));
-            }
-        }
-        for p in commands.iter().flat_map(|c| &c.pvs) {
-            mine.push(p.trim_start_matches("/dev/").to_string());
-        }
-        if mine.is_empty() && only {
-            mine.extend(pvs.iter().map(|r| device(r)));
-        }
-        let mut once = BTreeSet::new();
-        mine.retain(|p| once.insert(p.clone()));
-        Group {
-            name,
-            pvs: mine,
-            file,
-            commands,
-        }
-    };
-    names.into_iter().map(of).collect()
-}
-
-impl Group<'_> {
-    /// Whether the device at PATH is an LV of this group.
-    pub(super) fn has(&self, path: &str) -> bool {
-        lv_of(path).is_some_and(|(vg, _)| vg == self.name)
-    }
 }
 
 fn stale(group: &str, why: &str) -> Refusal {

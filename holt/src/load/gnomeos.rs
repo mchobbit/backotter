@@ -54,7 +54,7 @@ pub const RESEAL: [&str; 3] = [
 pub fn of(layout: &Value) -> Option<&Value> {
     layout
         .at(&["boot", "sysupdate", "gnomeos"])
-        .filter(|v| v.as_object().is_some())
+        .filter(|g| g.as_object().is_some())
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -65,6 +65,7 @@ fn objs(v: Option<&Value>) -> Vec<&Value> {
     v.and_then(Value::as_array).into_iter().flatten().collect()
 }
 
+/// The strings of a list (what else is in it is left out).
 fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
@@ -77,36 +78,27 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 /// A GNOME OS UKI's version, from its file name (the boot counter left
 /// out): `gnomeos_51.1-66+3-0.efi` is 51.1-66.
 pub fn uki_version(name: &str) -> Option<String> {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    let (bare, _) = crate::sysupdate::counter(base);
-    bare.strip_suffix(".efi")?
-        .strip_prefix(UKI_PREFIX)
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
+    let file = name.rsplit('/').next().unwrap_or(name);
+    let (file, _tries) = crate::sysupdate::counter(file);
+    let version = file.strip_prefix(UKI_PREFIX)?.strip_suffix(".efi")?;
+    (!version.is_empty()).then(|| version.to_string())
 }
 
 /// Where the ESP is in the backup's tree: the backup source of its device
 /// (gpt-auto's automount, `/boot` on GN1's guests), else where the dump
 /// found it mounted.
 pub fn esp_at(layout: &Value) -> Option<String> {
-    let g = of(layout)?;
-    let dev = g.at(&["esp", "device"]).and_then(Value::as_str)?;
+    // autorewritten
+    let esp = of(layout)?.get("esp")?;
+    let dev = esp.get_str("device")?;
     layout
-        .at(&["storage", "backup_sources"])
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|b| {
-            b.get("device").and_then(Value::as_str) == Some(dev)
-                && b.get("fstype").and_then(Value::as_str) != Some("raw")
-        })
-        .and_then(|b| s(b, "path"))
-        .or_else(|| {
-            g.at(&["esp", "mounted_at"])
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .filter(|p| p.starts_with('/') && p.len() > 1)
+        .arr_at(&["storage", "backup_sources"])
+        .iter()
+        .find(|b| b.get_str("device") == Some(dev) && b.get_str("fstype") != Some("raw"))
+        .and_then(|b| b.get_str("path"))
+        .or_else(|| esp.get_str("mounted_at"))
+        .filter(|at| at.starts_with('/') && at.len() > 1)
+        .map(str::to_string)
 }
 
 /// The dm-verity devices the layout has over raw partitions (GNOME OS's
@@ -118,8 +110,9 @@ pub fn verity_devices(layout: &super::layout::Layout) -> Vec<(String, Vec<String
     layout
         .arr(&["storage", "dm_devices"])
         .iter()
-        .filter(|d| d.at(&["dm", "target"]).and_then(Value::as_str) == Some("verity"))
-        .filter_map(|d| s(d, "name").map(|n| (n.clone(), layout.slaves(&n))))
+        .filter(|d| d.str_at(&["dm", "target"]) == Some("verity"))
+        .filter_map(|d| d.get_str("name"))
+        .map(|name| (name.to_string(), layout.slaves(name)))
         .collect()
 }
 

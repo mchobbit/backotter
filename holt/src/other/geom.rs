@@ -224,30 +224,11 @@ impl crate::load::commands::Builder<'_> {
     /// them that file system comes back empty, its files in the one above.
     /// (Linux's: load/unlisted.rs.)
     pub(crate) fn by_hand_mounts(&mut self, ms: &mut Vec<(String, Cmd)>) {
-        for m in self.layout.arr(&["storage", "mounts"]).to_vec() {
-            let (Some(at), Some(kind), Some(src)) = (
-                m.get_str("target"),
-                m.get_str("fstype"),
-                m.get_str("device"),
-            ) else {
-                continue;
-            };
-            let src = super::geli::fstab_src(self.layout, &m, src.to_string());
-            let listed = self
-                .layout
-                .arr(&["storage", "fstab"])
-                .iter()
-                .any(|e| e.get_str("file") == Some(at));
+        for (at, kind, src, m) in self.no_fstab_line() {
             let Some(dev) = self.names.dev(&src) else {
                 continue;
             };
-            if at == "/"
-                || listed
-                || !matches!(kind, "ufs" | "msdosfs")
-                || !self.filesystems.iter().any(|(d, ..)| *d == dev)
-                || !crate::load::commands::safe_target_subpath(at)
-                || ms.iter().any(|(p, c)| p == at || c.argv.contains(&dev))
-            {
+            if ms.iter().any(|(p, c)| *p == at || c.argv.contains(&dev)) {
                 continue;
             }
             // (ACLs that only its mount turned on: files' can't be set
@@ -262,11 +243,53 @@ impl crate::load::commands::Builder<'_> {
             self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, though fstab has no line for it: mounted there for the restore, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't"));
             let dir = format!("{}{at}", self.opts.target);
             ms.push((
-                at.to_string(),
-                Cmd::new(&["mount", "-t", kind, "-o", &o.join(","), &dev, &dir])
-                    .why(format!("{src}: mounted at {at} by no fstab line")),
+                at,
+                Cmd::new(&["mount", "-t", &kind, "-o", &o.join(","), &dev, &dir])
+                    .why(format!("{src}: mounted by no fstab line")),
             ));
         }
+    }
+
+    /// `by_hand_mounts`'s mounts: mount point, type, device, the dump's
+    /// record.
+    fn no_fstab_line(&self) -> Vec<(String, String, String, Value)> {
+        if self.fam != Some(super::Family::FreeBsd) {
+            return vec![];
+        }
+        let listed = self.layout.arr(&["storage", "fstab"]);
+        let of = |m: &Value| {
+            let (at, kind) = (m.get_str("target")?, m.get_str("fstype")?);
+            let src = super::geli::fstab_src(self.layout, m, m.get_str("device")?.to_string());
+            let dev = self.names.dev(&src)?;
+            let ours = at != "/"
+                && matches!(kind, "ufs" | "msdosfs")
+                && !listed.iter().any(|e| {
+                    // (Its line may name the place through a link.)
+                    e.get_str("file") == Some(at) || e.get_str("resolves_to") == m.get_str("device")
+                })
+                && self.filesystems.iter().any(|(d, ..)| *d == dev)
+                && crate::load::commands::safe_target_subpath(at);
+            ours.then(|| (at.to_string(), kind.to_string(), src, m.clone()))
+        };
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        mounts
+            .iter()
+            .enumerate()
+            // (One that a later one covers has no files in the backup.)
+            .filter(|(i, m)| {
+                let at = m.get_str("target");
+                mounts[i + 1..].iter().all(|x| x.get_str("target") != at)
+            })
+            .filter_map(|(_, m)| of(m))
+            .collect()
+    }
+
+    /// The mount points of those that are FATs (`msdosfs_roots_spared`).
+    pub(crate) fn by_hand_fats(&self) -> Vec<String> {
+        let all = self.no_fstab_line().into_iter();
+        all.filter(|(_, kind, ..)| kind == "msdosfs")
+            .map(|(at, ..)| at)
+            .collect()
     }
 }
 

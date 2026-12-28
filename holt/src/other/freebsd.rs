@@ -2096,6 +2096,31 @@ pub(super) mod tests {
         assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
     }
 
+    /// Bsd-night U, b07: a FAT mounted by hand too; its root takes no mode
+    /// or times, which must not fail the restore.
+    #[test]
+    fn a_fat_mounted_by_hand_gets_its_files_back() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd0p1\t/fat\tmsdosfs\trw,noatime";
+        let (t, r, _) = uefi_ufs("fbsd-handfat", "/dev/vtbd0p2", Some((img, line)));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let more = ["--snapshot", "latest", "--repo", "/r"];
+        let (v, ..) = dump_and_plan(&t, r);
+        let (b, lines) = plan_of(&v, &more);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = "mount -t msdosfs -o rw /dev/vtbd4p1 /mnt/bko-target/fat";
+        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+        let restore = b.stage(crate::load::Stage::Restore);
+        let spared = "[WARN] restore fat: chmod failed.\n";
+        assert!(
+            restore
+                .iter()
+                .any(|c| c.stdin.as_deref().is_some_and(|i| i.contains(spared))),
+            "{restore:#?}"
+        );
+    }
+
     /// Bsd-night U, b02: `mksnap_ffs`'s snapshots came back as files as big as
     /// the file system's content, and nothing said so.
     #[test]

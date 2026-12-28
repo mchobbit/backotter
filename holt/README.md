@@ -402,6 +402,9 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
   copies.
 - A UFS or a FAT that was mounted when the dump was made, though fstab has no
   line for it, is mounted at that place for the restore too, with a note.
+- A path may have up to 1,023 bytes on FreeBSD.  One longer than about 1,000
+  fits the running system but not below `/mnt/bko-target`: the restore stops at
+  it.  `load --target /t` leaves it more room.
 - Snapshots of a UFS (`mksnap_ffs`, `dump -L`) aren't made again.  A backup
   that has them holds each as an ordinary file with all that the UFS held when
   it was made, and it comes back as that: `dump` and `plan` warn of them, for

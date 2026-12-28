@@ -55,29 +55,33 @@ pub enum Os {
 }
 
 impl Os {
+    /// The platform this program was built for.
     pub fn this() -> Os {
+        // autorewritten
         match ffi::OS {
-            "linux" => Os::Linux,
-            "freebsd" => Os::FreeBsd,
-            "netbsd" => Os::NetBsd,
-            "openbsd" => Os::OpenBsd,
-            "dragonfly" => Os::DragonFly,
-            "illumos" => Os::Illumos,
-            "macos" => Os::MacOs,
-            _ => Os::Haiku,
+            "linux" => Linux,
+            "freebsd" => FreeBsd,
+            "netbsd" => NetBsd,
+            "openbsd" => OpenBsd,
+            "dragonfly" => DragonFly,
+            "illumos" => Illumos,
+            "macos" => MacOs,
+            // ffi.rs builds for no other.
+            _ => Haiku,
         }
     }
 
     pub fn name(self) -> &'static str {
+        // autorewritten
         match self {
-            Os::Linux => "linux",
-            Os::FreeBsd => "freebsd",
-            Os::NetBsd => "netbsd",
-            Os::OpenBsd => "openbsd",
-            Os::DragonFly => "dragonfly",
-            Os::Illumos => "illumos",
-            Os::Haiku => "haiku",
-            Os::MacOs => "macos",
+            Linux => "linux",
+            FreeBsd => "freebsd",
+            NetBsd => "netbsd",
+            OpenBsd => "openbsd",
+            DragonFly => "dragonfly",
+            Illumos => "illumos",
+            Haiku => "haiku",
+            MacOs => "macos",
         }
     }
 }

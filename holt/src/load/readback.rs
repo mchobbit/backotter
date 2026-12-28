@@ -185,42 +185,38 @@ pub fn luks2_flags(dev: &str, want: &Value, got: &Value) -> Vec<String> {
 
 /// The step's line in the plan.
 pub fn line(dev: &str, content: &Value) -> String {
+    // autorewritten
     if is_flags_check(content) {
         return format!(
             "# check: {dev}'s LUKS2 header has exactly the source's persistent flags ({}) (read back by bko-holt's own probe)\n",
             listed(&flag_set(content))
         );
     }
-    let ty = content.get("type").and_then(Value::as_str).unwrap_or("?");
+    let ty = content.get_str("type").unwrap_or("?");
     // The open stage's read-back of a container's member (load/open.rs).
     if super::open::is_container(ty) {
-        let what = match (
-            content.get("uuid").and_then(Value::as_str),
-            content.get("label").and_then(Value::as_str),
-        ) {
-            (Some(u), _) => format!(" {u}"),
-            (None, Some(l)) => format!(" named {l}"),
-            _ => String::new(),
+        let which = match (content.get_str("uuid"), content.get_str("label")) {
+            (Some(uuid), _) => format!(" {uuid}"),
+            (None, Some(label)) => format!(" named {label}"),
+            (None, None) => String::new(),
         };
         return format!(
-            "# check: {dev} is still the layout's {ty}{what} (read back by bko-holt's own probe), before it is opened\n"
+            "# check: {dev} is still the layout's {ty}{which} (read back by bko-holt's own probe), before it is opened\n"
         );
     }
-    let what = match ty {
+    let held = match ty {
         "vfat" | "msdos" if content.get("mbr").is_some() => {
-            "with the source's FAT size, sector count, sector and cluster size"
+            "FAT size, sector count, sector and cluster size"
         }
-        "vfat" | "msdos" => "with the source's FAT size, sector and cluster size",
-        "swap" => "with the source's UUID, label and page size",
-        "jfs" => "with the source's UUID, label and version",
-        "bcachefs" => "with the source's UUID, label and on-disk version",
+        "vfat" | "msdos" => "FAT size, sector and cluster size",
+        "swap" => "UUID, label and page size",
+        "jfs" => "UUID, label and version",
+        "bcachefs" => "UUID, label and on-disk version",
         // --reformat (reformat.rs): a new type, with the features it chose.
-        _ if content.get("reformatted_from").is_some() => {
-            "with the source's UUID and the features --reformat chose"
-        }
-        _ => "with the source's features",
+        _ if content.get("reformatted_from").is_some() => "UUID and the features --reformat chose",
+        _ => "features",
     };
-    format!("# check: {dev} is {ty} {what} (read back by bko-holt's own probe)\n")
+    format!("# check: {dev} is {ty} with the source's {held} (read back by bko-holt's own probe)\n")
 }
 
 fn shown(v: Option<&Value>) -> String {

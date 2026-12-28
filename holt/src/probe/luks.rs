@@ -13,7 +13,7 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, be16, be32, be64, sub};
+use crate::bytes::{ByteSource, be16, be32, be64, cstr, sub};
 use crate::json::{self, Obj, Value};
 
 const MAGIC: &[u8] = b"LUKS\xba\xbe";
@@ -32,44 +32,37 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 }
 
 fn luks1(b: &[u8]) -> Content {
+    // autorewritten
+    let cipher = cstr(sub(b, 8, 32));
+    let mode = cstr(sub(b, 40, 32));
     // Eight key slots of 48 bytes from offset 208: active (0x00ac71f3),
     // PBKDF2 iterations, salt, key material offset, stripes.
-    let mut active = 0;
-    let mut first_iterations = None;
-    for i in 0..8 {
-        if be32(b, 208 + 48 * i) == 0x00ac_71f3 {
-            active += 1;
-            first_iterations.get_or_insert(u64::from(be32(b, 212 + 48 * i)));
-        }
-    }
-    let payload_sectors = u64::from(be32(b, 104));
-    let mut d = Obj::new()
-        .set(
-            "cipher",
-            format!(
-                "{}-{}",
-                crate::bytes::cstr(sub(b, 8, 32)),
-                crate::bytes::cstr(sub(b, 40, 32))
-            ),
-        )
-        .set("hash", crate::bytes::cstr(sub(b, 72, 32)))
+    let active_iterations: Vec<u32> = sub(b, 208, 8 * 48)
+        .chunks_exact(48)
+        .filter(|slot| be32(slot, 0) == 0x00ac_71f3)
+        .map(|slot| be32(slot, 4))
+        .collect();
+    let details = Obj::new()
+        .set("cipher", format!("{cipher}-{mode}"))
+        .set("hash", cstr(sub(b, 72, 32)))
+        // On disk the key's size is in bytes, the data's offset in sectors.
         .set("key_bits", u64::from(be32(b, 108)) * 8)
-        .set("data_offset_bytes", payload_sectors * 512)
-        .set("keyslots_active", active)
-        .set("mk_iterations", be32(b, 164));
-    // The first active slot's PBKDF2 iterations: what a passphrase costs to
-    // try, and what GRUB's cryptomount spends opening it (Guix's installer
-    // makes LUKS1 that GRUB opens, docs/design/guix.md "guix15-luks").
-    d.put_some("keyslot_iterations", first_iterations);
-    // The volume key digest's salt (mkDigestSalt).
-    d.put_some("format_id", format_id(sub(b, 132, 32)));
+        .set("data_offset_bytes", u64::from(be32(b, 104)) * 512)
+        .set("keyslots_active", active_iterations.len())
+        .set("mk_iterations", be32(b, 164))
+        // The first active slot's PBKDF2 iterations: what a passphrase costs to
+        // try, and what GRUB's cryptomount spends opening it (Guix's installer
+        // makes LUKS1 that GRUB opens, docs/design/guix.md "guix15-luks").
+        .set_some("keyslot_iterations", active_iterations.first().copied())
+        // The volume key digest's salt (mkDigestSalt).
+        .set_some("format_id", format_id(sub(b, 132, 32)));
     Content {
         kind: "crypto_LUKS".into(),
         usage: "crypto",
-        uuid: Some(crate::bytes::cstr(sub(b, 168, 40))),
+        uuid: Some(cstr(sub(b, 168, 40))),
         label: None,
         version: Some("1".into()),
-        details: d,
+        details,
         extra: None,
     }
 }
@@ -80,13 +73,13 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
         .set("header_size", hdr_size)
         .set("sequence_id", be64(b, 16));
     d.put_some("subsystem", crate::bytes::label(sub(b, 208, 48)));
-    d.put("checksum_algorithm", crate::bytes::cstr(sub(b, 72, 32)));
+    d.put("checksum_algorithm", cstr(sub(b, 72, 32)));
     // The primary binary header's salt (for its checksum).
     d.put_some("format_id", format_id(sub(b, 104, 64)));
     // The JSON area follows the 4 KiB binary header, up to hdr_size.
     if (16384..=4 << 20).contains(&hdr_size) {
         let area = src.read_at(4096, (hdr_size - 4096) as usize);
-        let text = crate::bytes::cstr(&area);
+        let text = cstr(&area);
         match json::parse(&text) {
             Ok(v) => summarize(&v, &mut d),
             Err(e) => d.put("json_error", format!("{} at {}", e.message, e.offset)),
@@ -99,7 +92,7 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
     Content {
         kind: "crypto_LUKS".into(),
         usage: "crypto",
-        uuid: Some(crate::bytes::cstr(sub(b, 168, 40))),
+        uuid: Some(cstr(sub(b, 168, 40))),
         label: crate::bytes::label(sub(b, 24, 48)),
         version: Some("2".into()),
         details: d,
@@ -264,12 +257,19 @@ pub mod sample {
     /// (time 9), no token.
     pub fn luks2_two(uuid: &str) -> Vec<u8> {
         let slot = |id: u32, time: u32| {
-            format!(r#""{id}":{{"type":"luks2","key_size":64,"af":{{"type":"luks1","stripes":4000,"hash":"sha256"}},"area":{{"type":"raw","offset":"{}","size":"258048","encryption":"aes-xts-plain64","key_size":64}},"kdf":{{"type":"argon2id","time":{time},"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}}}"#, 32768 + 258_048 * id)
+            format!(
+                r#""{id}":{{"type":"luks2","key_size":64,"af":{{"type":"luks1","stripes":4000,"hash":"sha256"}},"area":{{"type":"raw","offset":"{}","size":"258048","encryption":"aes-xts-plain64","key_size":64}},"kdf":{{"type":"argon2id","time":{time},"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}}}"#,
+                32768 + 258_048 * id
+            )
         };
         with_json(
             uuid,
             "",
-            &format!(r#"{{"keyslots":{{{},{}}},"tokens":{{}},"segments":{{"0":{{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}}}},"digests":{{"0":{{"type":"pbkdf2","keyslots":["0","1"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}}}},"config":{{"json_size":"12288","keyslots_size":"16744448"}}}}"#, slot(0, 10), slot(1, 9)),
+            &format!(
+                r#"{{"keyslots":{{{},{}}},"tokens":{{}},"segments":{{"0":{{"type":"crypt","offset":"16777216","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}}}},"digests":{{"0":{{"type":"pbkdf2","keyslots":["0","1"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"eA==","digest":"eA=="}}}},"config":{{"json_size":"12288","keyslots_size":"16744448"}}}}"#,
+                slot(0, 10),
+                slot(1, 9)
+            ),
         )
     }
 

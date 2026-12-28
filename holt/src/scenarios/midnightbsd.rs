@@ -489,7 +489,7 @@ fn midnightbsd_on_ufs() {
         made,
         [
             "newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 29359024 -t /dev/vtbd1p3",
-            "ufs-id /dev/vtbd1p3 6a1b2c3d01020304"
+            "ufs-id --may-fail /dev/vtbd1p3 6a1b2c3d01020304"
         ]
     );
     written_back(&t, &v, &UFS_PARTS, 1);

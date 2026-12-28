@@ -399,7 +399,10 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
   ways: the partition itself, gpt/, gptid/, ufs/ (UFS1 and UFS2), ufsid/,
   label/, msdosfs/, ext2fs/ or diskid/.  newfs draws a new ID, and no tool of
   FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
-  copies.
+  copies.  Where that fails, the restore stops only if fstab names the ID;
+  otherwise it warns.  A restore onto a second disk with the old disk still in
+  the PC gives both the same ID (and the same labels), so FreeBSD may mount the
+  old one: take the old disk out before the first start.
 - GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
   /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
   its label.  The key files are those that loader.conf and rc.conf name for a

@@ -1301,10 +1301,16 @@ impl Builder<'_> {
         }) {
             let exe = std::env::current_exe()
                 .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-            out.push(
-                Cmd::new(&[exe.as_str(), "ufs-id", dev, id])
-                    .why(format!("{src}: the source's ID (/dev/ufsid/{id})")),
-            );
+            // (Only a line of fstab by it needs it: no other restore stops
+            // where it can't be set, after the wipe.)
+            let node = format!("/dev/ufsid/{id}");
+            let fstab = self.layout.arr(&["storage", "fstab"]);
+            let named = fstab.iter().any(|e| e.get_str("spec") == Some(&node));
+            let mut argv = vec![exe.as_str(), "ufs-id"];
+            argv.extend((!named).then_some("--may-fail"));
+            argv.extend([dev, id]);
+            let c = Cmd::new(&argv).why(format!("{src}: the source's ID ({node})"));
+            out.push(if named { c } else { c.warns() });
         }
         out
     }

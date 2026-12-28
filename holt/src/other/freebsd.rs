@@ -2026,6 +2026,8 @@ pub(super) mod tests {
             b.problems,
             b.notes
         );
+        // This line needs it: a failure stops load (else it is a warning).
+        assert!(lines.iter().any(|l| l.contains(" ufs-id /dev/")), "{lines:#?}");
     }
 
     /// Audit other-4: a data file system fstab mounts from a device the
@@ -2101,7 +2103,7 @@ pub(super) mod tests {
         );
         let has = |x: &str| lines.iter().any(|l| l.contains(x));
         assert!(has("newfs -O 2 -U /dev/vtbd5"), "{lines:#?}");
-        assert!(has(" ufs-id /dev/vtbd5 6a1b2c3d01020304"), "{lines:#?}");
+        assert!(has(" ufs-id --may-fail /dev/vtbd5 6a1b2c3d01020304"), "{lines:#?}");
         assert!(has("/mnt/bko-target/data"), "{lines:#?}");
     }
 

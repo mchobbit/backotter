@@ -1,7 +1,8 @@
-//! `bko-holt ufs-id DEV ID`: gives the UFS on DEV (unmounted) the ID, 16
-//! hexadecimal digits, that GEOM names it by: /dev/ufsid/ID, which an fstab
-//! line may mount it from (pfSense's and older installers' do, a user's own
-//! may).  newfs(8) makes a new one each time, and no `FreeBSD` tool sets it.
+//! `bko-holt ufs-id [--may-fail] DEV ID`: gives the UFS on DEV (unmounted)
+//! the ID, 16 hexadecimal digits, that GEOM names it by: /dev/ufsid/ID, which
+//! an fstab line may mount it from (pfSense's and older installers' do, a
+//! user's own may).  newfs(8) makes a new one each time, and no `FreeBSD` tool
+//! sets it.  With --may-fail, one that can't be set is only a warning.
 //!
 //! The ID is `fs_id` in the superblock, first word first as
 //! `g_label_ufs.c` prints it.  Each cylinder group has a copy of the
@@ -150,12 +151,14 @@ pub fn parse_id(s: &str) -> Option<(u32, u32)> {
 }
 
 pub fn main(args: &[String]) -> u8 {
+    let may_fail = args.first().is_some_and(|a| a == "--may-fail");
+    let args = &args[usize::from(may_fail)..];
     let (Some(dev), Some(id), None) = (
         args.first().filter(|d| !d.starts_with('-')),
         args.get(1).and_then(|a| parse_id(a)),
         args.get(2),
     ) else {
-        eprintln!("usage: bko-holt ufs-id DEV ID (16 hexadecimal digits)");
+        eprintln!("usage: bko-holt ufs-id [--may-fail] DEV ID (16 hexadecimal digits)");
         return 2;
     };
     let r = OpenOptions::new()
@@ -167,6 +170,10 @@ pub fn main(args: &[String]) -> u8 {
     match r {
         Ok(n) => {
             println!("ufs-id: {dev}: {:08x}{:08x} in {n} superblocks", id.0, id.1);
+            0
+        }
+        Err(e) if may_fail => {
+            eprintln!("warning: bko-holt ufs-id: {dev}: {e}: this UFS keeps the new ID newfs gave it (no line of the source's fstab names the old one)");
             0
         }
         Err(e) => {
@@ -341,9 +348,13 @@ mod tests {
             &["/dev/x", "1"],
             &["-h"],
             &["/dev/x", "6b31b9f2a3e33a84", "y"],
+            &["--may-fail", "/dev/x"],
         ] {
             let a: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(main(&a), 2, "{a:?}");
         }
+        // One that can't be set stops load only where fstab needs it.
+        let a = ["--may-fail", "/nonexistent/dev", "6b31b9f2a3e33a84"].map(String::from);
+        assert_eq!((main(&a), main(&a[1..])), (0, 1));
     }
 }

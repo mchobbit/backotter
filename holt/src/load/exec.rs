@@ -477,9 +477,7 @@ fn failed_text(
             ));
         }
         if is_full.is_none() {
-            text.push_str(
-                "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.",
-            );
+            text.push_str(CHECK_REPO);
         }
         return text;
     }
@@ -1427,6 +1425,23 @@ fn writes_efi_vars(c: &Cmd) -> bool {
 /// `restore --help`, commands.rs's for btrfs's snapshots and aliases).
 fn asks_restore_help(c: &Cmd) -> bool {
     c.argv.iter().any(|a| a.contains(" restore --help > "))
+}
+
+/// What a copy that left files without contents says to do.
+const CHECK_REPO: &str = "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.";
+
+/// After a copy that failed: the target tree isn't mounted any more, though
+/// it was as the copy began.  FreeBSD unmounts a UFS whose disk stops
+/// answering (pulled out, or a bad block under a directory), and the
+/// archiver goes on into the empty directory: this system's own memory.
+fn target_gone(layout: &Layout, opts: &Options, sys: &Sys) -> Option<String> {
+    let (State::NotDone | State::Partly, why) = state_of(layout, opts, sys, Stage::Mount) else {
+        return None;
+    };
+    Some(format!(
+        "\n    The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more ({why}). `dmesg` may say more. What was copied after that is in this system's own {}: check the disk, restart this system, then start again.",
+        opts.target
+    ))
 }
 
 /// Close's read-back after a stop before everything was made: close's row
@@ -2682,6 +2697,12 @@ fn run_core(
                     if let Some((l, lacks)) = c.late.as_ref().and_then(|l| Some((l, l.lacks()?))) {
                         let advice = late.advice(l, &f.text, f.exit());
                         f.text = format!("{lacks}: {}\n    {advice}", f.text);
+                    }
+                    if s == Stage::Restore && c.archiver && !asks_restore_help(c) {
+                        if let Some(gone) = target_gone(layout, opts, sys) {
+                            f.text = f.text.replace(CHECK_REPO, "");
+                            f.text.push_str(&gone);
+                        }
                     }
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
@@ -7535,6 +7556,37 @@ mod tests {
             (Some(4), Some(4))
         );
         assert!(!t.p(&lock_path()).exists());
+    }
+
+    /// The target disk fails or is pulled out in the middle of the copy:
+    /// FreeBSD unmounts its UFS, and the backup isn't to blame.
+    #[test]
+    fn a_target_gone_in_the_middle_of_the_copy_is_named() {
+        let (t, s, l) = restored("load-exec-gone", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit", "--json"];
+        let run = |gone: bool| {
+            let (code, _, err) = events_with(&lay, &args, &s, &[Stage::Restore], &|c, _, _, _, _| {
+                if !c.archiver || asks_restore_help(c) {
+                    return Ok(vec![]);
+                }
+                if gone {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                Err(StepFail::of_text(format!("rustic-bko failed (exit status: 1): 1 file{CHECK_REPO}")))
+            }, &|| false);
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            err
+        };
+        let e = run(false);
+        assert!(e.contains(CHECK_REPO) && !e.contains("pulled out"), "{e}");
+        let e = run(true);
+        assert!(
+            !e.contains(CHECK_REPO)
+                && e.contains("The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more (not mounted: /mnt/bko-target"),
+            "{e}"
+        );
     }
 
     /// A copy with the targets' file systems not mounted (the mount stage

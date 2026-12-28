@@ -24,9 +24,7 @@ pub(crate) const SYSROOT: &str = "/sysroot";
 /// on the kernel command line.
 pub(crate) fn detect(sys: &Sys, mounts: &[Mount]) -> bool {
     sys.exists("/run/ostree-booted")
-        || mounts
-            .iter()
-            .any(|m| m.target == "/" && m.fstype == "overlay" && m.source == "composefs")
+        || root_overlays(mounts).any(|source| source == "composefs")
         || sys
             .read("/proc/cmdline")
             .is_some_and(|c| karg(&c).is_some())
@@ -50,15 +48,14 @@ pub(crate) fn composefs_backend(
     mounts: &[Mount],
     os: Option<&OsRelease>,
 ) -> Option<String> {
-    let mounted = mounts.iter().any(|m| {
+    // autorewritten
+    let mounted_by_digest = root_overlays(mounts).any(|source| {
         // `transient:` where / takes writes until the next boot (from
         // bootc's source; not seen on a running system).
-        let source = m.source.strip_prefix("transient:").unwrap_or(&m.source);
-        m.target == "/"
-            && m.fstype == "overlay"
-            && (source.starts_with("composefs:") || source.starts_with("composefs="))
+        let image = source.strip_prefix("transient:").unwrap_or(source);
+        image.starts_with("composefs:") || image.starts_with("composefs=")
     });
-    let sign = if mounted {
+    let sign = if mounted_by_digest {
         "its / is mounted from a composefs image by digest"
     } else if !sys.offline_source()
         && !detect(sys, mounts)
@@ -70,31 +67,47 @@ pub(crate) fn composefs_backend(
     } else {
         return None;
     };
-    let get = |k: &str| os.and_then(|o| o.get(k)).unwrap_or("");
-    let name = Some(get("PRETTY_NAME").trim())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("a system");
+
+    let field = |key: &str| os.and_then(|os| os.get(key)).unwrap_or("");
+    let name = match field("PRETTY_NAME").trim() {
+        "" => "a system",
+        name => name,
+    };
     Some(format!(
         "this is {name} (ID={}, VERSION_ID={}), installed with bootc's own composefs backend and not with ostree ({sign}), and bko-holt dump doesn't support that backend: it can require fs-verity on the system's files, which a backup doesn't keep, so the restored system may not start",
-        get("ID"),
-        get("VERSION_ID")
+        field("ID"),
+        field("VERSION_ID")
     ))
+}
+
+/// The sources of the overlays mounted at `/`.
+fn root_overlays(mounts: &[Mount]) -> impl Iterator<Item = &str> {
+    mounts
+        .iter()
+        .filter(|m| m.target == "/" && m.fstype == "overlay")
+        .map(|m| m.source.as_str())
 }
 
 /// Whether a kernel command line has a word that names the image of bootc's
 /// composefs backend.
 fn composefs_karg(cmdline: &str) -> bool {
-    crate::boot::shell_words(cmdline.trim())
+    cmdline_words(cmdline)
         .iter()
         .any(|w| w.starts_with("composefs=") || w.starts_with("composefs.digest="))
 }
 
-/// The `ostree=` word of a kernel command line (/proc/cmdline's trailing
-/// newline trimmed, so a last `ostree=` word doesn't keep it).
+/// The value of a kernel command line's first `ostree=` word.
 pub(crate) fn karg(cmdline: &str) -> Option<String> {
+    cmdline_words(cmdline)
+        .iter()
+        .find_map(|w| w.strip_prefix("ostree="))
+        .map(str::to_string)
+}
+
+/// The words of a kernel command line, /proc/cmdline's trailing newline
+/// trimmed: the last word would keep it.
+fn cmdline_words(cmdline: &str) -> Vec<String> {
     crate::boot::shell_words(cmdline.trim())
-        .into_iter()
-        .find_map(|w| w.strip_prefix("ostree=").map(str::to_string))
 }
 
 /// A `GLib` key file (ostree's repository config, prepare-root.conf, an

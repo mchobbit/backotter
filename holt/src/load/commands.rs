@@ -1330,6 +1330,22 @@ fn efi_dir_of(f: &str) -> Option<String> {
     .then(|| parts[1].to_string())
 }
 
+/// `Builder::grub_esp`'s index in ESPS (the dump's boot.esps), which dump
+/// takes `MiniOS`'s loader from too.
+pub(crate) fn grub_esp_index(esps: &[Value]) -> usize {
+    // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
+    // and removes those first.  With only those, none (as a running
+    // dump of the same system, which lists no ESP).
+    esps.iter()
+        .position(|e| s(e, "mounted_at").as_deref() == Some("/boot/efi"))
+        .or_else(|| {
+            esps.iter().position(|e| {
+                !s(e, "mounted_at").is_some_and(|m| super::espdir::is_tree_esp_path(&m))
+            })
+        })
+        .unwrap_or(esps.len())
+}
+
 /// Whether FILES, an ESP's file list in the dump, has a file under EFI/DIR
 /// whose path ends in END (lower case).
 fn dir_has(files: &[Value], dir: &str, end: &str) -> bool {
@@ -16922,19 +16938,7 @@ impl Builder<'_> {
     /// the source's mount order, which its boot decides: a second ESP (a
     /// copy at /boot/efi2, for the other disk) may come first.
     pub(crate) fn grub_esp(&self) -> String {
-        let esps = self.layout.arr(&["boot", "esps"]);
-        // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
-        // and removes those first.  With only those, none (as a running
-        // dump of the same system, which lists no ESP).
-        esps.iter()
-            .position(|e| s(e, "mounted_at").as_deref() == Some("/boot/efi"))
-            .or_else(|| {
-                esps.iter().position(|e| {
-                    !s(e, "mounted_at").is_some_and(|m| super::espdir::is_tree_esp_path(&m))
-                })
-            })
-            .unwrap_or(if esps.is_empty() { 0 } else { esps.len() })
-            .to_string()
+        grub_esp_index(self.layout.arr(&["boot", "esps"])).to_string()
     }
 
     /// The files of GRUB's ESP (`grub_esp`), as the dump listed them.

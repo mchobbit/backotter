@@ -125,7 +125,12 @@ same way (`anduinos_signed_grub`).
    `minios-native-dracut`.
    The exception: GRUB is only in `EFI/BOOT`, and the fallback loader there is a
    copy of another loader on the ESP. Nothing starts that GRUB then. The other
-   loader is named, and `load` refuses it.
+   loader is named, and `load` refuses it. A copy of shim is not another loader:
+   shim is told by its own name (`shimx64.efi`) in any directory, or by
+   `bootx64.efi` in `EFI/minios` only. Limine may be kept as
+   `EFI/limine/BOOTX64.EFI`.
+   All this looks at one ESP only, the one `load` uses: `/boot/efi`, else the
+   first. What another disk's mounted ESP holds changes nothing.
    The name must be right in the dump, as `load` uses it for more than its own
    check: under GRUB, `--reformat` makes only ext4 of the file system with
    `/boot`, and under another name it would allow xfs.
@@ -194,9 +199,11 @@ same way (`anduinos_signed_grub`).
   for what it must run and must not run.
 - **Started from another menu** (rEFInd, systemd-boot, Limine): V1, V2 and V3,
   and V3 with `initramfs-tools`. With the menu on another disk, the plan is the
-  same as without it. With the menu on the same ESP, its boot entry is made
-  again too.
-- **Another loader in shim's place in `EFI/BOOT`** (V1): refused by `load`.
+  same as without it, also when that disk's ESP is mounted and its fallback
+  loader is a copy of the menu. With the menu on the same ESP, its boot entry is
+  made again too.
+- **Another loader in shim's place in `EFI/BOOT`** (V1), also Limine kept as
+  `EFI/limine/BOOTX64.EFI`: refused by `load`.
 - **V3 on a shared ESP:** another system's GRUB in `EFI/BOOT`; no boot entry;
   32-bit firmware.
 - **Refusals:** stick style with overlay and with aufs; V5, also with `grub-pc`

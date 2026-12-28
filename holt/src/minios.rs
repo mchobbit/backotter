@@ -43,10 +43,12 @@ pub(crate) fn esp_grub<'f>(
         let want = format!("{dir}/{}", n.grub);
         files.iter().find(|f| f.eq_ignore_ascii_case(&want))
     };
-    let is_shim = |f: &str| {
-        let name = |p: &str| p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-        [name(n.fallback), name(n.shim)].contains(&name(f))
-    };
+    // Shim by its own name, or by the fallback loader's in `ESP_DIR`, where
+    // MiniOS's installer names it so: elsewhere that name may be any loader's
+    // (EFI/limine/BOOTX64.EFI).
+    let name = |p: &str| p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let own_shim = format!("{ESP_DIR}/{}", name(n.fallback));
+    let is_shim = |f: &str| name(f) == name(n.shim) || f.eq_ignore_ascii_case(&own_shim);
     find(ESP_DIR)
         .or_else(|| find("EFI/BOOT").filter(|_| fallback_copy_of.is_none_or(is_shim)))
         .map(String::as_str)

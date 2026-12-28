@@ -31,6 +31,8 @@ const ROOT_PARTUUID: &str = "8d5e2b90-44c7-4d0b-8a26-71f0e3c6d502";
 const ROOT: &str = "5b0f9c1e-2d7a-4c38-9e64-0a1b2c3d4e5f";
 /// A file system that isn't in the dump.
 const GONE: &str = "11112222-3333-4444-5555-666677778888";
+/// The ESP of another disk (`second_esp`).
+const SECOND_PARTUUID: &str = "e2d4c6b8-0a1c-4e3f-8b5d-7f9e1c3a5b60";
 /// The ESP's and the root's start and size in sectors; on BIOS the root is
 /// the only partition, at the same place.
 const GEOM: [(u64, u64); 2] = [(2048, 71680), (73728, 65536)];
@@ -515,6 +517,29 @@ fn started_by(t: &Tree, i: Install, other: Vec<u8>, info: &str) {
     }
 }
 
+/// Another disk in T, its ESP mounted at /mnt/esp.
+fn second_esp(t: &Tree) {
+    let (start, n) = GEOM[0];
+    let mut img = vec![0u8; (start + n + 2048) as usize * 512];
+    write_gpt(
+        &mut img,
+        512,
+        &GptSpec {
+            disk_guid: "7a90c3f1-1d24-4b8e-9c07-5e6f7a8b9c0d",
+            parts: vec![(ESP, SECOND_PARTUUID, start, start + n - 1, 0, "")],
+        },
+    );
+    let esp = fat::sample::fat32(n as u32, 0x5ec0_0002, "");
+    put(&mut img, start as usize, &esp);
+    t.disk("sdb", "8:16", &img, 512)
+        .partition("sdb", "sdb1", "8:17", 1, start, n, &img);
+    let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file(
+        "/proc/self/mountinfo",
+        format!("{m}28 26 8:17 / /mnt/esp rw,relatime shared:3 - vfat /dev/sdb1 rw\n"),
+    );
+}
+
 /// What a plan says and does.
 fn whole(b: &Built) -> (String, Vec<String>, Vec<String>) {
     (plan_text(b), b.notes.clone(), b.problems.clone())
@@ -561,6 +586,37 @@ fn minios_started_from_another_menu() {
             assert_eq!(whole(&plan_of(&v, &[])), plan, "{i:?} {file}");
             assert_eq!(xfs(&v), xfs(&own), "{i:?} {file}");
 
+            // That disk's ESP is mounted too, its fallback loader a copy of
+            // the menu's or not: the same plan.
+            let beside = |fallback: u8| {
+                let t = tree();
+                second_esp(&t);
+                t.file(
+                    &file.replace('\\', "/").replace("/EFI", "/mnt/esp/EFI"),
+                    vec![9u8; 400],
+                )
+                .file("/mnt/esp/EFI/BOOT/BOOTX64.EFI", vec![fallback; 400]);
+                let other = efi_load_option("Other", 1, start, n, SECOND_PARTUUID, file);
+                started_by(&t, i, other, info);
+                dump(&t)
+            };
+            let (v, plain) = (beside(9), beside(10));
+            let esps = arr(&v, &["boot", "esps"]);
+            assert_eq!(esps.len(), 2);
+            assert!(
+                arr(&esps[1], &["contents", "files"])
+                    .iter()
+                    .any(|f| f.get("same_as").is_some())
+            );
+            assert_eq!(s(&v, &["boot", "loader", "name"]), "grub", "{i:?} {file}");
+            let b = plan_of(&v, &[]);
+            assert!(
+                !b.problems.iter().any(|p| p.starts_with("MiniOS")),
+                "{i:?} {file} {:?}",
+                b.problems
+            );
+            assert_eq!(whole(&b), whole(&plan_of(&plain, &[])), "{i:?} {file}");
+
             let t = tree();
             t.file(
                 &file.replace('\\', "/").replace("/EFI", "/boot/efi/EFI"),
@@ -578,10 +634,15 @@ fn minios_started_from_another_menu() {
 }
 
 /// Another loader took shim's place in EFI/BOOT: nothing starts V1's GRUB
-/// there, so it isn't its loader, and load refuses it.
+/// there, so it isn't its loader, and load refuses it.  A copy of shim is
+/// still shim.
 #[test]
 fn minios_whose_fallback_loader_is_another() {
-    for ((file, info), name) in MENUS.into_iter().zip(["refind", "systemd-boot", "limine"]) {
+    // Limine under the fallback loader's name in its own directory too.
+    let menus = MENUS
+        .into_iter()
+        .chain([("\\EFI\\limine\\BOOTX64.EFI", "Limine 12.9.6")]);
+    for ((file, info), name) in menus.zip(["refind", "systemd-boot", "limine", "limine"]) {
         let t = minios(V1);
         t.file(
             &file.replace('\\', "/").replace("/EFI", "/boot/efi/EFI"),
@@ -598,6 +659,15 @@ fn minios_whose_fallback_loader_is_another() {
             "{:?}",
             b.problems
         );
+    }
+    for shim in ["minios/bootx64.efi", "ubuntu/shimx64.efi"] {
+        let t = minios(V1);
+        t.file(&format!("/boot/efi/EFI/{shim}"), vec![1u8; 300]);
+        let v = dump(&t);
+        let files = arr(&v, &["boot", "esps", "0", "contents", "files"]);
+        assert!(files.iter().any(|f| f.get("same_as").is_some()), "{shim}");
+        assert_eq!(s(&v, &["boot", "loader", "name"]), "grub", "{shim}");
+        boot_stage(&plan_of(&v, &[]));
     }
 }
 

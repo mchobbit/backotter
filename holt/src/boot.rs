@@ -556,6 +556,21 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
     o.build()
 }
 
+/// Of an ESP's inventory INV: its files' paths, and the one its fallback
+/// loader is a byte copy of (`same_as`), if any.
+fn esp_loaders(inv: &Value, n: &crate::arch::Names) -> (Vec<String>, Option<String>) {
+    let files = inv.get("files").and_then(Value::as_array);
+    let text = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
+    let path = |f: &Value| text(f, "path");
+    let copy_of = files
+        .into_iter()
+        .flatten()
+        .find(|f| path(f).is_some_and(|p| p.eq_ignore_ascii_case(n.fallback)))
+        .and_then(|f| text(f, "same_as"));
+    let paths = files.into_iter().flatten().filter_map(path).collect();
+    (paths, copy_of)
+}
+
 /// How many files `esp_inventory` lists of one ESP at most.
 pub(crate) const ESP_INVENTORY_CAP: usize = 500;
 /// How deep below EFI/ and loader/ it lists (EFI/ itself is 0).
@@ -1570,6 +1585,7 @@ pub(crate) struct Evidence<'a> {
     /// The ESP file the fallback path (EFI/BOOT/BOOTX64.EFI, or ARM64's
     /// BOOTAA64.EFI) is a byte copy of, if any
     /// (`esp_inventory`'s `same_as)`: shim's, when the fallback path is shim.
+    /// On `MiniOS`, this and `esp_files` are of the ESP load looks at alone.
     pub fallback_copy_of: Option<String>,
     /// The ESP paths of the `ZFSBootMenu` images on mounted ESPs
     /// (`crate::zfsbootmenu::find_images`), `EFI/ZBM/VMLINUZ.EFI`.
@@ -2062,26 +2078,9 @@ pub(crate) fn boot_json(
         crate::zfsbootmenu::root_is_be(&crate::zfs_be::list(zfs_tools)),
     );
     for (dev, mnt, inv, sd) in read {
-        if let Some(files) = inv.get("files").and_then(Value::as_array) {
-            esp_files.extend(
-                files
-                    .iter()
-                    .filter_map(|f| f.get("path").and_then(Value::as_str))
-                    .map(str::to_string),
-            );
-            fallback_copy_of = fallback_copy_of.or_else(|| {
-                files
-                    .iter()
-                    .find(|f| {
-                        f.get("path")
-                            .and_then(Value::as_str)
-                            .is_some_and(|p| p.eq_ignore_ascii_case(names.fallback))
-                    })
-                    .and_then(|f| f.get("same_as"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        }
+        let (files, copy_of) = esp_loaders(&inv, names);
+        esp_files.extend(files);
+        fallback_copy_of = fallback_copy_of.or(copy_of);
         if sd_boot.is_none() {
             sd_boot_at = mnt.clone().filter(|_| sd.is_some());
             sd_boot = sd;
@@ -2093,6 +2092,15 @@ pub(crate) fn boot_json(
                 .set("contents", inv)
                 .build(),
         );
+    }
+    let minios = crate::minios::is_minios(sys);
+    if minios {
+        // Only the ESP load looks at: another disk's says nothing of it.
+        (esp_files, fallback_copy_of) = esp_list
+            .get(crate::load::commands::grub_esp_index(&esp_list))
+            .and_then(|e| e.get("contents"))
+            .map(|inv| esp_loaders(inv, names))
+            .unwrap_or_default();
     }
     if sd_boot.is_none() && ostree.is_none() {
         // systemd-boot can also keep its entries on an XBOOTLDR at /boot.
@@ -2144,7 +2152,7 @@ pub(crate) fn boot_json(
         fallback_copy_of,
         zbm_images: zbm_images.iter().map(|i| i.path.clone()).collect(),
         offline,
-        minios: crate::minios::is_minios(sys),
+        minios,
     };
     let mut loader = detect_loader_on(&ev, names);
     if let (Some(m), Value::Obj(o)) = (mok_json(sys, packages), &mut loader) {

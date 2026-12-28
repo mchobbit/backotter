@@ -3891,16 +3891,23 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     }
     for (k, word, class) in [("l2cache", "cache device", "cache"), ("spares", "hot spare", "spare")] {
         if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
-            let mut left = Vec::new();
+            // (A label of such a device may have no pool's name.)
+            let unproven = |n: &str, v: &Value| {
+                let src = names.src_of_path(&path(n, v)).filter(|_| !vdev_gone(names, v, n));
+                src.and_then(|d| names.layout.content(&d)).is_some_and(|c| c.get_str("type") == Some("zfs_member"))
+            };
+            let mut left = [Vec::new(), Vec::new()];
             kids.retain(|(n, v)| {
                 let g = gone(n, v);
                 if g {
-                    left.push(path(n, v));
+                    left[usize::from(unproven(n, v))].push(path(n, v));
                 }
                 !g
             });
-            if !left.is_empty() {
-                said.push(format!("ZFS pool {pool}: its {word} {} was gone or empty when the dump was made, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+            for (left, was) in left.iter().zip([GONE, "was not in use when the dump was made and is not proven to be this pool's"]) {
+                if !left.is_empty() {
+                    said.push(format!("ZFS pool {pool}: its {word} {} {was}, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+                }
             }
         }
     }
@@ -3937,6 +3944,24 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     (p, said)
 }
 
+/// Whether PROBLEM is `leaf`'s with a device of pool P that has vanished: that
+/// the layout doesn't know, and that the pool didn't use (by its state, or it
+/// is named by its GUID alone).  One in use that the dump left out has other
+/// words (`unbacked`, `rawvol`).
+pub(crate) fn vanished(p: &Value, problem: &str) -> bool {
+    fn any(v: &Value, name: &str, of: &dyn Fn(&str) -> bool) -> bool {
+        let path = v.get_str("path").unwrap_or(name);
+        let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+        let closed = matches!(v.get_str("state"), Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
+        let here = (guid_only || closed || v.get("not_present").is_some()) && of(path);
+        let kids = v.get("vdevs").and_then(Value::as_object);
+        here || kids.into_iter().flatten().any(|(n, k)| any(k, n, of))
+    }
+    let of = |path: &str| problem.contains(&format!("{VDEV}{path}{UNKNOWN}"));
+    let trees = ["vdevs", "logs", "l2cache", "spares"].map(|k| p.at(&["vdevs", k]).and_then(Value::as_object));
+    trees.into_iter().flatten().flatten().any(|(n, v)| any(v, n, &of))
+}
+
 /// Whether device SRC of layout L, or what GELI on it holds, has a label of
 /// the pool POOL (GUID, where the dump has it).
 fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
@@ -3954,7 +3979,7 @@ fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
 
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
-pub(crate) const UNKNOWN: &str = " isn't a device the layout knows";
+const UNKNOWN: &str = " isn't a device the layout knows";
 pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that
@@ -7773,8 +7798,7 @@ impl Builder<'_> {
         }
         self.aside_notes(&name, aside);
         self.left_labels(&name, p, &leaves);
-        let all = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
-        self.notes.extend(super::zfs_be::wont_fit(p, all).map(|w| format!("WARNING: {w}")));
+        self.notes.extend(super::zfs_be::wont_fit(p, &self.layout.v).map(|w| format!("WARNING: {w}")));
         // zpool refuses a device named twice ("one or more vdevs refer to
         // the same device"), at assemble, after the wipe: a gone device's
         // old name that another device has now, say (audit lead-2).

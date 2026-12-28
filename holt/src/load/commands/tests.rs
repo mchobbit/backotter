@@ -25492,7 +25492,10 @@ fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
     d.put("default_quotas", crate::json::parse(r#"[{"property": "defaultuserquota", "value": 700}]"#).unwrap());
     let b = freebsd_plan(&v);
     let w = words(&b, Stage::Boot);
-    assert_eq!(w.matches("zfs set userquota@1500=9 defaultuserquota=700 zroot\n").count(), 1, "{w}");
+    assert_eq!(w.matches("zfs set userquota@1500=9 zroot\n").count(), 1, "{w}");
+    // By itself, and no more than a warning where ZFS doesn't know it.
+    let c: Vec<_> = b.stage(Stage::Boot).iter().filter(|c| c.argv.iter().any(|a| a == "defaultuserquota=700")).collect();
+    assert!(c.len() == 1 && c[0].warns && c[0].argv.iter().any(|a| a.contains("|| printf")), "{c:?}");
     assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 
@@ -25538,13 +25541,16 @@ fn a_pool_too_small_for_its_shared_files_is_said() {
         at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("size", size);
         let b = freebsd_plan(&v);
         assert!(b.problems.is_empty(), "{:?}", b.problems);
-        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files share room")).count()
+        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files may share room")).count()
     };
     assert_eq!(said(20_000_000_000, &[], &[]), 1);
     assert_eq!(said(90_000_000_000, &[], &[]), 0);
     // Comes back empty, or shares again.
     assert_eq!(said(20_000_000_000, &[("mounted", "no")], &[]), 0);
     assert_eq!(said(20_000_000_000, &[], &[("dedup", "on")]), 0);
+    // A start environment that `bectl mount` has mounted.
+    assert_eq!(said(20_000_000_000, &[("canmount", "noauto"), ("mountpoint", "/")], &[]), 0);
+    assert_eq!(said(20_000_000_000, &[("canmount", "noauto"), ("mountpoint", "/c")], &[]), 1);
 }
 
 /// A dataset that only a disk left out hid isn't hidden here: no note says

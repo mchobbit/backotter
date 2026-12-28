@@ -162,9 +162,6 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
         unmounted_bes(&mut datasets, &src.tree_bes);
     }
     clone_key_warnings(sys, &datasets);
-    for w in pools.iter().filter_map(|p| crate::load::zfs_be::wont_fit(p, &datasets)) {
-        sys.warn(w);
-    }
     Obj::new()
         .set("imported_pools", pools)
         .set("datasets", datasets)
@@ -1130,7 +1127,7 @@ fn dead_vdev_warnings(sys: &Sys, v: &Value, pools: &[Value]) {
         }
         let mut refused = crate::load::commands::vdev_refusals(&l, p);
         // (`zpool status -j` has no path of one that isn't there any more.)
-        refused.retain(|r| r.contains(crate::load::commands::GONE) || r.contains(crate::load::commands::UNKNOWN));
+        refused.retain(|r| r.contains(crate::load::commands::GONE) || crate::load::commands::vanished(p, r));
         if !refused.is_empty() {
             let n = p.get_str("name").unwrap_or("?");
             sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Replace the device (`zpool replace {n}`), then dump and back up again", refused.join("; ")), None);
@@ -1175,6 +1172,9 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     use crate::load::commands::{imported_guid, label_pool, LabelPool};
     let zfs = v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
     let pools = zfs.arr_at(&["tools", "imported_pools"]);
+    for w in pools.iter().filter_map(|p| crate::load::zfs_be::wont_fit(p, v)) {
+        sys.warn(w);
+    }
     // (FreeBSD's says more: `freebsd::warn_split_pools`.)
     if fam != Some(Family::FreeBsd) {
         dead_vdev_warnings(sys, v, pools);
@@ -2581,11 +2581,13 @@ mod tests {
             dead_vdev_warnings(&s, &v, v.at(&["storage", "zfs", "tools", "imported_pools"]).and_then(Value::as_array).unwrap());
             s.warnings()
         };
-        for last in [leaf("5990407340329938835", ""), leaf("/dev/sdz", r#", "state": "OFFLINE""#), leaf("/dev/sdz", "")] {
+        for last in [leaf("5990407340329938835", ""), leaf("/dev/sdz", r#", "state": "OFFLINE""#), leaf("/dev/sdz", r#", "state": "UNAVAIL""#)] {
             let w = warned(last.clone());
             assert!(w.iter().any(|w| w.starts_with("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool t: ")), "{last}: {w:?}");
         }
         assert_eq!(warned(leaf("/dev/sdb", "")), Vec::<String>::new());
+        // (One in use that the dump left out has a warning of its own.)
+        assert_eq!(warned(leaf("/dev/sdz", r#", "state": "ONLINE""#)), Vec::<String>::new());
     }
 
     /// Tools that fail where load then refuses the dump (its tools error, or

@@ -1028,7 +1028,7 @@ or by `bectl mount`.  Not in the backup, and so:
 - Snapshots, clones, holds and bookmarks: what was a clone comes back as a
   dataset of its own, and needs the room of one.  So does a file whose
   blocks were shared with another's (`cp`, where ZFS shares blocks: the default
-  from 2.3).  Where that is surely more than the pool has, `dump` warns, and
+  from 2.3).  Where that may be more than the pool has, `dump` warns, and
   `load`'s plan says it.
 - What another mount hid, mounted later at the same place or on a directory
   above it: it comes back empty.  `dump` warns of it, and `load` says it.
@@ -1058,8 +1058,11 @@ dead device, and special, dedup and draid vdevs, are refused before anything
 is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
 "local", not "received").  A file system of an older ZFS `version` is made at
-the newest.  Properties set on a pool's devices (`zpool set
-PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
+the newest.  One whose `xattr` was never set gets the default of the system it
+is restored with (attributes in the files' own records, or in directories):
+the files and their attributes stay the same.  Properties set on a pool's
+devices (`zpool set PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names
+them.
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with

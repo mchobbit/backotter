@@ -1,32 +1,38 @@
 //! Every bko-holt command line bko-rescue runs is built here, and only
-//! here (rescue-tui.md, "Dry run", lock 1, as J6 amended it): in dry-run
-//! mode this can't add `--commit`, whatever the caller asks.  It may add
-//! `--erase` (J6: without `--commit` nothing is written, and J19 makes a
-//! used disk need it even in a dry run).  The second lock is bko-holt's
-//! own: `env` gives `BKO_HOLT_NO_COMMIT=1` in dry-run mode, and bko-holt
-//! then refuses `--commit` itself (exit 2).
+//! here.  That makes it lock 1 of the dry run (rescue-tui.md, "Dry run", as
+//! J6 amended it): in dry-run mode this can't add `--commit`, whatever the
+//! caller asks.  It may add `--erase` (J6: without `--commit` nothing is
+//! written, and J19 makes a used disk need it even in a dry run).  Lock 2
+//! is bko-holt's own: `env` gives `BKO_HOLT_NO_COMMIT=1` in dry-run mode,
+//! and bko-holt then refuses `--commit` itself (exit 2).
 //!
-//! RT11 runs `--version --json`, `stick --json`, `recovery-words OUT
-//! --json` and `report-bug`; RT12 `stick --copy INSTALL_ID OUT --json`
-//! (the layout, holt-json.md's open question 8), `luks-headers LAYOUT DIR
-//! --repo URL --password-file FILE --snapshot ID --json` (the LUKS2
-//! headers a dump kept, from the backup: open question 12), `snapshot-layout
-//! OUT --repo URL --password-file FILE --snapshot ID [--install-id ID]
-//! --json` (the layout the chosen snapshot's own system.json carries: open
-//! question 15), the plans and status of Disks,
-//! Passphrases, Resume and Review, and builds Restore's run from Review's
-//! (rescue-screens.md, "The full argument list": the plan reviewed is the
-//! run made, with `--through close --commit --expect-plan` in its stage's
-//! place).  From Review's plan on, every load names each disk confirmed
-//! there with `--only-disk` (approved 2026-12-09 by the user), so bko-holt
-//! leaves every other disk attached alone and refuses a plan that would
-//! touch one (`bystander_touched`).  Every run that reaches an sftp
-//! repository (luks-headers, snapshot-layout, a load with `--repo`) passes
-//! the session's copy of the key given on Log in as `--ssh-key FILE`
-//! (holt-json.md's open question 49): bko-holt gives it to rustic-bko as
-//! opendal's key, as repo.rs does for bko-rescue's own runs.  `needs`
-//! names the api features a command line needs (holt-json.md's open
-//! question 50): `App::holt_cmd` never runs one the bko-holt here lacks.
+//! RT11 runs `--version --json`, `stick --json`, `recovery-words OUT --json`
+//! and `report-bug`.  RT12 runs (the open questions are holt-json.md's):
+//!
+//! - `stick --copy INSTALL_ID OUT --json`: the layout (open question 8).
+//! - `luks-headers LAYOUT DIR --repo URL --password-file FILE --snapshot ID
+//!   --json`: the LUKS2 headers a dump kept, from the backup (open
+//!   question 12).
+//! - `snapshot-layout OUT --repo URL --password-file FILE --snapshot ID
+//!   [--install-id ID] --json`: the layout the chosen snapshot's own
+//!   system.json carries (open question 15).
+//! - `load`: the plans and status of Disks, Passphrases, Resume and Review,
+//!   and Restore's run, built from Review's (rescue-screens.md, "The full
+//!   argument list": the plan reviewed is the run made, with `--through
+//!   close --commit --expect-plan` in its stage's place).
+//!
+//! From Review's plan on, every load names each disk confirmed there with
+//! `--only-disk` (approved 2026-12-09 by the user), so bko-holt leaves every
+//! other disk attached alone and refuses a plan that would touch one
+//! (`bystander_touched`).
+//!
+//! Every run that reaches an sftp repository (luks-headers, snapshot-layout,
+//! a load with `--repo`) passes the session's copy of the key given on Log
+//! in as `--ssh-key FILE` (open question 49): bko-holt gives it to
+//! rustic-bko as opendal's key, as repo.rs does for bko-rescue's own runs.
+//!
+//! `needs` names the api features a command line needs (open question 50):
+//! `App::holt_cmd` never runs one the bko-holt here lacks.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -34,6 +40,15 @@ use std::path::{Path, PathBuf};
 /// The variable bko-holt refuses `--commit` under (holt-json.md, "The
 /// dry run, end to end").
 pub const NO_COMMIT: &str = "BKO_HOLT_NO_COMMIT";
+
+/// What bko-holt's small environment adds: lock 2 in a dry run.
+pub fn env(dry_run: bool) -> Vec<(String, String)> {
+    if dry_run {
+        vec![(NO_COMMIT.to_string(), "1".to_string())]
+    } else {
+        Vec::new()
+    }
+}
 
 /// Which part of load to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,9 +236,27 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
     match cmd {
         HoltCmd::Version => vec![os("--version"), os("--json")],
         HoltCmd::Stick => vec![os("stick"), os("--json")],
-        HoltCmd::StickCopy { install_id, out } => vec![os("stick"), os("--copy"), os(install_id), out.as_os_str().to_owned(), os("--json")],
-        HoltCmd::LuksHeaders { layout, dir, repo, repo_file, password_file, ssh_key, snapshot } => {
-            let mut v = vec![os("luks-headers"), layout.as_os_str().to_owned(), dir.as_os_str().to_owned()];
+        HoltCmd::StickCopy { install_id, out } => vec![
+            os("stick"),
+            os("--copy"),
+            os(install_id),
+            out.as_os_str().to_owned(),
+            os("--json"),
+        ],
+        HoltCmd::LuksHeaders {
+            layout,
+            dir,
+            repo,
+            repo_file,
+            password_file,
+            ssh_key,
+            snapshot,
+        } => {
+            let mut v = vec![
+                os("luks-headers"),
+                layout.as_os_str().to_owned(),
+                dir.as_os_str().to_owned(),
+            ];
             v.extend(repo_args(repo, *repo_file));
             v.extend([os("--password-file"), password_file.as_os_str().to_owned()]);
             if let Some(k) = ssh_key {
@@ -235,7 +268,15 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             v.push(os("--json"));
             v
         }
-        HoltCmd::SnapshotLayout { out, repo, repo_file, password_file, ssh_key, snapshot, install_id } => {
+        HoltCmd::SnapshotLayout {
+            out,
+            repo,
+            repo_file,
+            password_file,
+            ssh_key,
+            snapshot,
+            install_id,
+        } => {
             let mut v = vec![os("snapshot-layout"), out.as_os_str().to_owned()];
             v.extend(repo_args(repo, *repo_file));
             v.extend([os("--password-file"), password_file.as_os_str().to_owned()]);
@@ -249,8 +290,17 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
             v.push(os("--json"));
             v
         }
-        HoltCmd::RecoveryWords { out } => vec![os("recovery-words"), out.as_os_str().to_owned(), os("--json")],
-        HoltCmd::ReportBug { out, no_redact, strip, attach } => {
+        HoltCmd::RecoveryWords { out } => vec![
+            os("recovery-words"),
+            out.as_os_str().to_owned(),
+            os("--json"),
+        ],
+        HoltCmd::ReportBug {
+            out,
+            no_redact,
+            strip,
+            attach,
+        } => {
             let mut v = vec![os("report-bug"), os("--output"), out.as_os_str().to_owned()];
             if *no_redact {
                 v.push(os("--no-redact"));
@@ -345,8 +395,18 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
 pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
     let mut v = Vec::new();
     match cmd {
-        HoltCmd::LuksHeaders { repo_file: Some(_), .. } | HoltCmd::SnapshotLayout { repo_file: Some(_), .. } => v.push("repo_file"),
-        HoltCmd::LuksHeaders { ssh_key: Some(_), .. } | HoltCmd::SnapshotLayout { ssh_key: Some(_), .. } => v.push("ssh_key"),
+        HoltCmd::LuksHeaders {
+            repo_file: Some(_), ..
+        }
+        | HoltCmd::SnapshotLayout {
+            repo_file: Some(_), ..
+        } => v.push("repo_file"),
+        HoltCmd::LuksHeaders {
+            ssh_key: Some(_), ..
+        }
+        | HoltCmd::SnapshotLayout {
+            ssh_key: Some(_), ..
+        } => v.push("ssh_key"),
         HoltCmd::Load(l) => {
             if l.ssh_key.is_some() {
                 v.push("ssh_key");
@@ -372,15 +432,6 @@ pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
     v
 }
 
-/// What bko-holt's small environment adds: lock 2 in a dry run.
-pub fn env(dry_run: bool) -> Vec<(String, String)> {
-    if dry_run {
-        vec![(NO_COMMIT.to_string(), "1".to_string())]
-    } else {
-        Vec::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,12 +441,41 @@ mod tests {
         vec![
             HoltCmd::Version,
             HoltCmd::Stick,
-            HoltCmd::StickCopy { install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90", out: p },
-            HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas.local/backotter/lovelace", repo_file: None, password_file: p, ssh_key: Some(p), snapshot: Some("1a2b3c4d") },
-            HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas.local/backotter/lovelace", repo_file: None, password_file: p, ssh_key: Some(p), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") },
+            HoltCmd::StickCopy {
+                install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90",
+                out: p,
+            },
+            HoltCmd::LuksHeaders {
+                layout: p,
+                dir: p,
+                repo: "sftp://nas.local/backotter/lovelace",
+                repo_file: None,
+                password_file: p,
+                ssh_key: Some(p),
+                snapshot: Some("1a2b3c4d"),
+            },
+            HoltCmd::SnapshotLayout {
+                out: p,
+                repo: "sftp://nas.local/backotter/lovelace",
+                repo_file: None,
+                password_file: p,
+                ssh_key: Some(p),
+                snapshot: "1a2b3c4d",
+                install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90"),
+            },
             HoltCmd::RecoveryWords { out: p },
-            HoltCmd::ReportBug { out: p, no_redact: false, strip: Some(p), attach: &[] },
-            HoltCmd::ReportBug { out: p, no_redact: true, strip: None, attach: &[] },
+            HoltCmd::ReportBug {
+                out: p,
+                no_redact: false,
+                strip: Some(p),
+                attach: &[],
+            },
+            HoltCmd::ReportBug {
+                out: p,
+                no_redact: true,
+                strip: None,
+                attach: &[],
+            },
             HoltCmd::Load(load),
         ]
     }
@@ -404,12 +484,20 @@ mod tests {
         let mut v = Vec::new();
         // Every stage a run is made with: Start again's close and
         // partition too.
-        for stage in [Stage::Plan, Stage::Status, Stage::Through("close".into()), Stage::Only("boot".into()), Stage::Only("partition".into()), Stage::Only("close".into())] {
+        for stage in [
+            Stage::Plan,
+            Stage::Status,
+            Stage::Through("close".into()),
+            Stage::Only("boot".into()),
+            Stage::Only("partition".into()),
+            Stage::Only("close".into()),
+        ] {
             let mut l = Load::new(Path::new("/run/bko-rescue/layout.json"), stage);
             l.repo = Some("sftp://nas.local/backotter/lovelace".into());
             l.password_file = Some("/run/bko-rescue/s-1-0/password".into());
             l.ssh_key = Some("/run/bko-rescue/s-1-0/ssh-key".into());
-            l.key_files.push(("cryptroot".into(), "/run/bko-rescue/s-1-0/k0".into()));
+            l.key_files
+                .push(("cryptroot".into(), "/run/bko-rescue/s-1-0/k0".into()));
             l.map.push(("sda".into(), "nvme0n1".into()));
             l.erase.push("nvme0n1".into());
             l.only_disk.push("nvme0n1".into());
@@ -435,7 +523,10 @@ mod tests {
         for l in loads() {
             for c in every(&l) {
                 let a = argv(&c, true);
-                assert!(!a.iter().any(|x| x.to_string_lossy().contains("--commit")), "{a:?}");
+                assert!(
+                    !a.iter().any(|x| x.to_string_lossy().contains("--commit")),
+                    "{a:?}"
+                );
             }
             // It may add --erase (J6).
             assert!(argv(&HoltCmd::Load(&l), true).contains(&os("--erase")));
@@ -446,11 +537,18 @@ mod tests {
     #[test]
     fn restores_run_is_reviews_with_its_stage_commit_and_hash() {
         let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
-        review.map.push(("sda".into(), "/dev/disk/by-id/nvme-X".into()));
+        review
+            .map
+            .push(("sda".into(), "/dev/disk/by-id/nvme-X".into()));
         review.erase.push("/dev/disk/by-id/nvme-X".into());
         review.only_disk.push("/dev/disk/by-id/nvme-X".into());
         review.fit.push(("sda".into(), Fit::Pct(39)));
-        let words = |l: &Load, dry: bool| argv(&HoltCmd::Load(l), dry).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>();
+        let words = |l: &Load, dry: bool| {
+            argv(&HoltCmd::Load(l), dry)
+                .iter()
+                .map(|x| x.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        };
         let r = words(&review, false);
         assert_eq!(&r[3..5], &["--through".to_string(), "plan".to_string()]);
         let run = review.run_of(Stage::Through("close".into()), &"cd".repeat(32));
@@ -476,7 +574,10 @@ mod tests {
         l.commit = false;
         assert!(!argv(&HoltCmd::Load(&l), false).contains(&os("--commit")));
         assert!(env(false).is_empty());
-        let words: Vec<String> = argv(&HoltCmd::Load(&l), false).iter().map(|x| x.to_string_lossy().to_string()).collect();
+        let words: Vec<String> = argv(&HoltCmd::Load(&l), false)
+            .iter()
+            .map(|x| x.to_string_lossy().to_string())
+            .collect();
         assert_eq!(
             words.join(" "),
             format!(
@@ -498,11 +599,24 @@ mod tests {
         // --wipe-secret only where it is passed (committing, not dry).
         let mut l = all[2].clone();
         l.wipe_secrets.push("/run/bko-rescue/s-1-0/password".into());
-        assert_eq!(needs(&HoltCmd::Load(&l), false), ["ssh_key", "only_disk", "fit_per_disk", "wipe_secret"]);
-        assert_eq!(needs(&HoltCmd::Load(&l), true), ["ssh_key", "only_disk", "fit_per_disk"], "a dry run passes no --wipe-secret");
+        assert_eq!(
+            needs(&HoltCmd::Load(&l), false),
+            ["ssh_key", "only_disk", "fit_per_disk", "wipe_secret"]
+        );
+        assert_eq!(
+            needs(&HoltCmd::Load(&l), true),
+            ["ssh_key", "only_disk", "fit_per_disk"],
+            "a dry run passes no --wipe-secret"
+        );
         for dry in [false, true] {
-            let words = argv(&HoltCmd::Load(&l), dry).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>();
-            assert_eq!(words.contains(&"--wipe-secret".to_string()), needs(&HoltCmd::Load(&l), dry).contains(&"wipe_secret"));
+            let words = argv(&HoltCmd::Load(&l), dry)
+                .iter()
+                .map(|x| x.to_string_lossy().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                words.contains(&"--wipe-secret".to_string()),
+                needs(&HoltCmd::Load(&l), dry).contains(&"wipe_secret")
+            );
         }
         l.fit.push(("sdc".into(), Fit::FillLv));
         assert!(needs(&HoltCmd::Load(&l), true).contains(&"fit_fill_lv"));
@@ -513,10 +627,40 @@ mod tests {
         assert!(needs(&HoltCmd::Load(&d), false).is_empty());
         let p = Path::new("/r/o");
         for (key, want) in [(Some(p), vec!["ssh_key"]), (None, vec![])] {
-            assert_eq!(needs(&HoltCmd::LuksHeaders { layout: p, dir: p, repo: "sftp://nas/bko", repo_file: None, password_file: p, ssh_key: key, snapshot: None }, false), want);
-            assert_eq!(needs(&HoltCmd::SnapshotLayout { out: p, repo: "sftp://nas/bko", repo_file: None, password_file: p, ssh_key: key, snapshot: "1a2b3c4d", install_id: None }, false), want);
+            assert_eq!(
+                needs(
+                    &HoltCmd::LuksHeaders {
+                        layout: p,
+                        dir: p,
+                        repo: "sftp://nas/bko",
+                        repo_file: None,
+                        password_file: p,
+                        ssh_key: key,
+                        snapshot: None
+                    },
+                    false
+                ),
+                want
+            );
+            assert_eq!(
+                needs(
+                    &HoltCmd::SnapshotLayout {
+                        out: p,
+                        repo: "sftp://nas/bko",
+                        repo_file: None,
+                        password_file: p,
+                        ssh_key: key,
+                        snapshot: "1a2b3c4d",
+                        install_id: None
+                    },
+                    false
+                ),
+                want
+            );
         }
-        assert!(needs(&HoltCmd::Version, false).is_empty() && needs(&HoltCmd::Stick, false).is_empty());
+        assert!(
+            needs(&HoltCmd::Version, false).is_empty() && needs(&HoltCmd::Stick, false).is_empty()
+        );
     }
 
     /// The old disks the user agreed to leave out (`disk_not_in_backup`,
@@ -525,13 +669,32 @@ mod tests {
     #[test]
     fn a_disk_left_out_is_named_on_every_load() {
         let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
-        review.map.push(("vda".into(), "/dev/disk/by-id/nvme-X".into()));
+        review
+            .map
+            .push(("vda".into(), "/dev/disk/by-id/nvme-X".into()));
         review.leave_out_disk = vec!["vdb".into(), "mmcblk0".into()];
-        let words = |l: &Load| argv(&HoltCmd::Load(l), false).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>().join(" ");
-        assert_eq!(words(&review), "load /run/bko-rescue/s-1-0/layout.json --json --through plan --map vda=/dev/disk/by-id/nvme-X --leave-out-disk vdb --leave-out-disk mmcblk0");
-        for stage in [Stage::Through("close".into()), Stage::Only("partition".into()), Stage::Status] {
+        let words = |l: &Load| {
+            argv(&HoltCmd::Load(l), false)
+                .iter()
+                .map(|x| x.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            words(&review),
+            "load /run/bko-rescue/s-1-0/layout.json --json --through plan --map vda=/dev/disk/by-id/nvme-X --leave-out-disk vdb --leave-out-disk mmcblk0"
+        );
+        for stage in [
+            Stage::Through("close".into()),
+            Stage::Only("partition".into()),
+            Stage::Status,
+        ] {
             let run = review.run_of(stage, &"cd".repeat(32));
-            assert!(words(&run).contains(" --leave-out-disk vdb --leave-out-disk mmcblk0"), "{}", words(&run));
+            assert!(
+                words(&run).contains(" --leave-out-disk vdb --leave-out-disk mmcblk0"),
+                "{}",
+                words(&run)
+            );
         }
         // None agreed: never passed.
         review.leave_out_disk.clear();
@@ -541,37 +704,136 @@ mod tests {
     #[test]
     fn the_other_commands() {
         let p = Path::new("/r/o");
-        let s = |c: HoltCmd| argv(&c, false).iter().map(|x| x.to_string_lossy().to_string()).collect::<Vec<_>>().join(" ");
+        let s = |c: HoltCmd| {
+            argv(&c, false)
+                .iter()
+                .map(|x| x.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         assert_eq!(s(HoltCmd::Version), "--version --json");
         assert_eq!(s(HoltCmd::Stick), "stick --json");
-        assert_eq!(s(HoltCmd::StickCopy { install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90", out: p }), "stick --copy 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 /r/o --json");
-        assert_eq!(s(HoltCmd::RecoveryWords { out: p }), "recovery-words /r/o --json");
-        let (l, h, pw) = (Path::new("/r/layout.json"), Path::new("/r/h"), Path::new("/r/password"));
         assert_eq!(
-            s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "sftp://nas/bko", repo_file: None, password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: Some("1a2b3c4d") }),
+            s(HoltCmd::StickCopy {
+                install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90",
+                out: p
+            }),
+            "stick --copy 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 /r/o --json"
+        );
+        assert_eq!(
+            s(HoltCmd::RecoveryWords { out: p }),
+            "recovery-words /r/o --json"
+        );
+        let (l, h, pw) = (
+            Path::new("/r/layout.json"),
+            Path::new("/r/h"),
+            Path::new("/r/password"),
+        );
+        assert_eq!(
+            s(HoltCmd::LuksHeaders {
+                layout: l,
+                dir: h,
+                repo: "sftp://nas/bko",
+                repo_file: None,
+                password_file: pw,
+                ssh_key: Some(Path::new("/r/ssh-key")),
+                snapshot: Some("1a2b3c4d")
+            }),
             "luks-headers /r/layout.json /r/h --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --json"
         );
         // A login's address: its file, in --repo's place.
         let url = "rest:https://m@nas/bko";
         let f = Some(Path::new("/r/repo-url"));
-        let lh = || HoltCmd::LuksHeaders { layout: l, dir: h, repo: url, repo_file: f, password_file: pw, ssh_key: None, snapshot: None };
-        let sl = || HoltCmd::SnapshotLayout { out: l, repo: url, repo_file: f, password_file: pw, ssh_key: None, snapshot: "1a2b3c4d", install_id: None };
-        assert_eq!(s(lh()), "luks-headers /r/layout.json /r/h --repo-file /r/repo-url --password-file /r/password --json");
-        assert_eq!(s(sl()), "snapshot-layout /r/layout.json --repo-file /r/repo-url --password-file /r/password --snapshot 1a2b3c4d --json");
+        let lh = || HoltCmd::LuksHeaders {
+            layout: l,
+            dir: h,
+            repo: url,
+            repo_file: f,
+            password_file: pw,
+            ssh_key: None,
+            snapshot: None,
+        };
+        let sl = || HoltCmd::SnapshotLayout {
+            out: l,
+            repo: url,
+            repo_file: f,
+            password_file: pw,
+            ssh_key: None,
+            snapshot: "1a2b3c4d",
+            install_id: None,
+        };
+        assert_eq!(
+            s(lh()),
+            "luks-headers /r/layout.json /r/h --repo-file /r/repo-url --password-file /r/password --json"
+        );
+        assert_eq!(
+            s(sl()),
+            "snapshot-layout /r/layout.json --repo-file /r/repo-url --password-file /r/password --snapshot 1a2b3c4d --json"
+        );
         let mut ld = Load::new(l, Stage::Plan);
         ld.repo = Some(url.into());
         ld.repo_file = f.map(Path::to_path_buf);
-        assert_eq!(s(HoltCmd::Load(&ld)), "load /r/layout.json --json --through plan --repo-file /r/repo-url");
+        assert_eq!(
+            s(HoltCmd::Load(&ld)),
+            "load /r/layout.json --json --through plan --repo-file /r/repo-url"
+        );
         for c in [lh(), sl(), HoltCmd::Load(&ld)] {
             assert_eq!(needs(&c, false), ["repo_file"]);
         }
-        assert_eq!(s(HoltCmd::LuksHeaders { layout: l, dir: h, repo: "/srv/r", repo_file: None, password_file: pw, ssh_key: None, snapshot: None }), "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json");
         assert_eq!(
-            s(HoltCmd::SnapshotLayout { out: l, repo: "sftp://nas/bko", repo_file: None, password_file: pw, ssh_key: Some(Path::new("/r/ssh-key")), snapshot: "1a2b3c4d", install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") }),
+            s(HoltCmd::LuksHeaders {
+                layout: l,
+                dir: h,
+                repo: "/srv/r",
+                repo_file: None,
+                password_file: pw,
+                ssh_key: None,
+                snapshot: None
+            }),
+            "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json"
+        );
+        assert_eq!(
+            s(HoltCmd::SnapshotLayout {
+                out: l,
+                repo: "sftp://nas/bko",
+                repo_file: None,
+                password_file: pw,
+                ssh_key: Some(Path::new("/r/ssh-key")),
+                snapshot: "1a2b3c4d",
+                install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90")
+            }),
             "snapshot-layout /r/layout.json --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json"
         );
-        assert_eq!(s(HoltCmd::SnapshotLayout { out: l, repo: "/srv/r", repo_file: None, password_file: pw, ssh_key: None, snapshot: "1a2b3c4d", install_id: None }), "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json");
-        assert_eq!(s(HoltCmd::ReportBug { out: p, no_redact: false, strip: Some(Path::new("/r/s")), attach: &[] }), "report-bug --output /r/o --strip-file /r/s");
-        assert_eq!(s(HoltCmd::ReportBug { out: p, no_redact: true, strip: Some(Path::new("/r/s")), attach: &[] }), "report-bug --output /r/o --no-redact", "--strip-file means nothing there");
+        assert_eq!(
+            s(HoltCmd::SnapshotLayout {
+                out: l,
+                repo: "/srv/r",
+                repo_file: None,
+                password_file: pw,
+                ssh_key: None,
+                snapshot: "1a2b3c4d",
+                install_id: None
+            }),
+            "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json"
+        );
+        assert_eq!(
+            s(HoltCmd::ReportBug {
+                out: p,
+                no_redact: false,
+                strip: Some(Path::new("/r/s")),
+                attach: &[]
+            }),
+            "report-bug --output /r/o --strip-file /r/s"
+        );
+        assert_eq!(
+            s(HoltCmd::ReportBug {
+                out: p,
+                no_redact: true,
+                strip: Some(Path::new("/r/s")),
+                attach: &[]
+            }),
+            "report-bug --output /r/o --no-redact",
+            "--strip-file means nothing there"
+        );
     }
 }

@@ -98,6 +98,6 @@ screen shows only the logo, for good, `?` and Enter bring nothing, and the seria
 
 ## Changing the pictures
 
-`stick/art/make-freebsd-art.py` draws all of them again and writes the digests. It needs the modules of the GRUB design Hello;
-until those are in `stick/art/` too, `--hello DIR` says where they are. When the rows change, change them in
+`stick/art/make-freebsd-art.py` draws all of them again and writes the digests. It uses the modules of the GRUB design Hello,
+which are in `stick/art/` too; `--hello DIR` takes them from another directory. When the rows change, change them in
 `backotter.lua` (`M.first`, `M.options`) and in the script (`FIRST`, `OPTIONS`); the tests compare the two.

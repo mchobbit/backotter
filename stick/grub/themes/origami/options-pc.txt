@@ -1,0 +1,805 @@
+# BackOtter's GRUB theme "Origami", "Other Options..." with a BIOS PC's rows
+# (theme.txt's comment first).  The rows' words are pictures, drawn for these titles.  When the
+# menu that make-img.sh writes has other rows, it leaves this file out of the image, and the
+# menu takes options.txt, which shows the entries' own titles:
+# row: Restore this PC (serial console ttyS0)
+# row: Back up this PC (serial console ttyS0)
+# row: BackOtter menu
+# row: BackOtter menu (safe graphics)
+# row: BackOtter menu (serial console ttyS0)
+# row: BackOtter menu (run from RAM)
+# row: BackOtter menu (run from RAM, serial console ttyS0)
+# row: BackOtter rescue (dry run)
+# row: Reboot
+
+title-text: ""
+desktop-image: "options.png"
+desktop-image-scale-method: "crop"
+desktop-color: "#2C2F39"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#FFFFFF"
+message-bg-color: "#2C2F39"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# The countdown, a tab at the top of the screen: hidden until GRUB counts down (a release image waits
+# with no timeout).  GRUB draws its two ends beside its width, so it is 232 wide.
++ progress_bar {
+    id = "__timeout__"
+    left = 50%-116
+    top = 0
+    width = 200
+    height = 26
+    font = "GNU Unifont Regular 16"
+    text_color = "#2B2417"
+    bar_style = "count_*.png"
+    text = "Starting in %d s"
+}
+
+# The folded corners above, the larger ones over the smaller.
+
+# 1700 columns and more
++ canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                    + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                        + canvas { left = 0 top = 0 width = 300%-3400 height = 100%
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "fold-left-large.png"
+                                    left = 0
+                                    top = 0
+                                    width = 12%+6
+                                    height = 7%+84
+                                }
+                                + image {
+                                    file = "fold-right-large.png"
+                                    left = 88%-6
+                                    top = 0
+                                    width = 12%+8
+                                    height = 7%+84
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
++ image {
+    file = "fold-left-small.png"
+    left = 0
+    top = 0
+    width = 8%+60
+    height = 7%+84
+}
++ image {
+    file = "fold-right-small.png"
+    left = 92%-60
+    top = 0
+    width = 8%+62
+    height = 7%+84
+}
+
+# Over the lines and the column that a size which is off still shows.
++ image {
+    file = "ground.png"
+    left = 0
+    top = 0
+    width = 100%
+    height = 32
+}
++ image {
+    file = "ground.png"
+    left = 0
+    top = 0
+    width = 1
+    height = 50%+90
+}
+
+# The key line, and the menu, in each size.  What comes first is painted on top.
+
+# 1790 lines and more, 1500 columns and more
++ canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                    + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                        + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-10740
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys-other200.png"
+                                    left = 50%-521
+                                    top = 96%-57
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 lines and more, 1040 columns and more
++ canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2080 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                    + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                        + canvas { left = 0 top = 0 width = 300%-2080 height = 700%-7608
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys-other133.png"
+                                    left = 50%-346
+                                    top = 96%-38
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 lines and more, 780 columns and more
++ canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1560 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                    + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                        + canvas { left = 0 top = 0 width = 300%-1560 height = 700%-5226
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + image {
+                                    file = "keys-other100.png"
+                                    left = 50%-260
+                                    top = 96%-29
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 400 lines and more
++ canvas { left = 0 top = 0 width = 100% height = 700%-2400
+    + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+        + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+            + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + image {
+                        file = "keys-other75.png"
+                        left = 50%-195
+                        top = 96%-22
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1790 lines and more, 2550 columns and more
++ canvas { left = 0 top = 0 width = 300%-5100 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-5100 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-5100 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-5100 height = 100%
+                + canvas { left = 0 top = 0 width = 300%-5100 height = 700%-10740
+                    + canvas { left = 0 top = 0 width = 300%-5100 height = 700%-10740
+                        + canvas { left = 0 top = 0 width = 300%-5100 height = 700%-10740
+                            + canvas { left = 0 top = 0 width = 300%-5100 height = 700%-10740
+                                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                    + canvas { left = 0 top = 0 width = 50%+640 height = 100%
+                                        + boot_menu {
+                                            left = 100%-1280
+                                            top = 16%-98
+                                            width = 1280
+                                            height = 984
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "slim200_*.png"
+                                            item_height = 152
+                                            item_spacing = -48
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "title200.png"
+                                        left = 50%-640
+                                        top = 16%-238
+                                    }
+                                    + image {
+                                        file = "tools200.png"
+                                        left = 50%-612
+                                        top = 16%-70
+                                    }
+                                    + image {
+                                        file = "sheet.png"
+                                        left = 50%-640
+                                        top = 16%-238
+                                        width = 1280
+                                        height = 1128
+                                    }
+                                    + image {
+                                        file = "sheet-shade.png"
+                                        left = 50%-688
+                                        top = 16%-286
+                                        width = 1376
+                                        height = 1272
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-688
+                                        top = 0
+                                        width = 1376
+                                        height = 16%-118
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 3000 lines and more, 1500 columns and more
++ canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3000 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-18000
+            + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-18000
+                + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-18000
+                    + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-18000
+                        + canvas { left = 0 top = 0 width = 300%-3000 height = 700%-18000
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 50%+640 height = 100%
+                                    + boot_menu {
+                                        left = 100%-1280
+                                        top = 16%-98
+                                        width = 1280
+                                        height = 984
+                                        item_font = "GNU Unifont Regular 16"
+                                        selected_item_pixmap_style = "slim200_*.png"
+                                        item_height = 152
+                                        item_spacing = -48
+                                        item_padding = 0
+                                        icon_width = 1
+                                        icon_height = 1
+                                        item_icon_space = 10000
+                                        scrollbar = false
+                                        scrollbar_left_pad = 0
+                                    }
+                                }
+                                + image {
+                                    file = "title200.png"
+                                    left = 50%-640
+                                    top = 16%-238
+                                }
+                                + image {
+                                    file = "tools200.png"
+                                    left = 50%-612
+                                    top = 16%-70
+                                }
+                                + image {
+                                    file = "sheet.png"
+                                    left = 50%-640
+                                    top = 16%-238
+                                    width = 1280
+                                    height = 1128
+                                }
+                                + image {
+                                    file = "sheet-shade.png"
+                                    left = 50%-688
+                                    top = 16%-286
+                                    width = 1376
+                                    height = 1272
+                                }
+                                + image {
+                                    file = "ground.png"
+                                    left = 50%-688
+                                    top = 0
+                                    width = 1376
+                                    height = 16%-118
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 lines and more, 1680 columns and more
++ canvas { left = 0 top = 0 width = 300%-3360 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3360 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3360 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-3360 height = 700%-7608
+                + canvas { left = 0 top = 0 width = 300%-3360 height = 700%-7608
+                    + canvas { left = 0 top = 0 width = 300%-3360 height = 700%-7608
+                        + canvas { left = 0 top = 0 width = 300%-3360 height = 700%-7608
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+425 height = 100%
+                                        + boot_menu {
+                                            left = 100%-851
+                                            top = 18%-101
+                                            width = 851
+                                            height = 653
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "slim133_*.png"
+                                            item_height = 101
+                                            item_spacing = -32
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "title133.png"
+                                        left = 50%-426
+                                        top = 18%-194
+                                    }
+                                    + image {
+                                        file = "tools133.png"
+                                        left = 50%-407
+                                        top = 18%-82
+                                    }
+                                    + image {
+                                        file = "sheet.png"
+                                        left = 50%-426
+                                        top = 18%-194
+                                        width = 851
+                                        height = 750
+                                    }
+                                    + image {
+                                        file = "sheet-shade.png"
+                                        left = 50%-458
+                                        top = 18%-226
+                                        width = 915
+                                        height = 846
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-458
+                                        top = 0
+                                        width = 915
+                                        height = 18%-114
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 2000 lines and more, 1060 columns and more
++ canvas { left = 0 top = 0 width = 300%-2120 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2120 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2120 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2120 height = 700%-12000
+                + canvas { left = 0 top = 0 width = 300%-2120 height = 700%-12000
+                    + canvas { left = 0 top = 0 width = 300%-2120 height = 700%-12000
+                        + canvas { left = 0 top = 0 width = 300%-2120 height = 700%-12000
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+425 height = 100%
+                                        + boot_menu {
+                                            left = 100%-851
+                                            top = 18%-101
+                                            width = 851
+                                            height = 653
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "slim133_*.png"
+                                            item_height = 101
+                                            item_spacing = -32
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "title133.png"
+                                        left = 50%-426
+                                        top = 18%-194
+                                    }
+                                    + image {
+                                        file = "tools133.png"
+                                        left = 50%-407
+                                        top = 18%-82
+                                    }
+                                    + image {
+                                        file = "sheet.png"
+                                        left = 50%-426
+                                        top = 18%-194
+                                        width = 851
+                                        height = 750
+                                    }
+                                    + image {
+                                        file = "sheet-shade.png"
+                                        left = 50%-458
+                                        top = 18%-226
+                                        width = 915
+                                        height = 846
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-458
+                                        top = 0
+                                        width = 915
+                                        height = 18%-114
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 lines and more, 1270 columns and more
++ canvas { left = 0 top = 0 width = 300%-2540 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2540 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2540 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2540 height = 700%-5226
+                + canvas { left = 0 top = 0 width = 300%-2540 height = 700%-5226
+                    + canvas { left = 0 top = 0 width = 300%-2540 height = 700%-5226
+                        + canvas { left = 0 top = 0 width = 300%-2540 height = 700%-5226
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+320 height = 100%
+                                        + boot_menu {
+                                            left = 100%-640
+                                            top = 18%-53
+                                            width = 640
+                                            height = 492
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "slim100_*.png"
+                                            item_height = 76
+                                            item_spacing = -24
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "title100.png"
+                                        left = 50%-320
+                                        top = 18%-123
+                                    }
+                                    + image {
+                                        file = "tools100.png"
+                                        left = 50%-306
+                                        top = 18%-39
+                                    }
+                                    + image {
+                                        file = "sheet.png"
+                                        left = 50%-320
+                                        top = 18%-123
+                                        width = 640
+                                        height = 564
+                                    }
+                                    + image {
+                                        file = "sheet-shade.png"
+                                        left = 50%-344
+                                        top = 18%-147
+                                        width = 688
+                                        height = 636
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-344
+                                        top = 0
+                                        width = 688
+                                        height = 18%-63
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1580 lines and more, 800 columns and more
++ canvas { left = 0 top = 0 width = 300%-1600 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1600 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1600 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1600 height = 700%-9480
+                + canvas { left = 0 top = 0 width = 300%-1600 height = 700%-9480
+                    + canvas { left = 0 top = 0 width = 300%-1600 height = 700%-9480
+                        + canvas { left = 0 top = 0 width = 300%-1600 height = 700%-9480
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+320 height = 100%
+                                        + boot_menu {
+                                            left = 100%-640
+                                            top = 18%-53
+                                            width = 640
+                                            height = 492
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "slim100_*.png"
+                                            item_height = 76
+                                            item_spacing = -24
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "title100.png"
+                                        left = 50%-320
+                                        top = 18%-123
+                                    }
+                                    + image {
+                                        file = "tools100.png"
+                                        left = 50%-306
+                                        top = 18%-39
+                                    }
+                                    + image {
+                                        file = "sheet.png"
+                                        left = 50%-320
+                                        top = 18%-123
+                                        width = 640
+                                        height = 564
+                                    }
+                                    + image {
+                                        file = "sheet-shade.png"
+                                        left = 50%-344
+                                        top = 18%-147
+                                        width = 688
+                                        height = 636
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-344
+                                        top = 0
+                                        width = 688
+                                        height = 18%-63
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 627 lines and more, 940 columns and more
++ canvas { left = 0 top = 0 width = 300%-1880 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1880 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1880 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1880 height = 700%-3762
+                + canvas { left = 0 top = 0 width = 300%-1880 height = 700%-3762
+                    + canvas { left = 0 top = 0 width = 300%-1880 height = 700%-3762
+                        + canvas { left = 0 top = 0 width = 300%-1880 height = 700%-3762
+                            + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                                + canvas { left = 0 top = 0 width = 100% height = 2600
+                                    + canvas { left = 0 top = 0 width = 50%+240 height = 100%
+                                        + boot_menu {
+                                            left = 100%-480
+                                            top = 4%+61
+                                            width = 480
+                                            height = 369
+                                            item_font = "GNU Unifont Regular 16"
+                                            selected_item_pixmap_style = "slim75_*.png"
+                                            item_height = 57
+                                            item_spacing = -18
+                                            item_padding = 0
+                                            icon_width = 1
+                                            icon_height = 1
+                                            item_icon_space = 10000
+                                            scrollbar = false
+                                            scrollbar_left_pad = 0
+                                        }
+                                    }
+                                    + image {
+                                        file = "title75.png"
+                                        left = 50%-240
+                                        top = 4%+8
+                                    }
+                                    + image {
+                                        file = "tools75.png"
+                                        left = 50%-230
+                                        top = 4%+71
+                                    }
+                                    + image {
+                                        file = "sheet.png"
+                                        left = 50%-240
+                                        top = 4%+8
+                                        width = 480
+                                        height = 423
+                                    }
+                                    + image {
+                                        file = "sheet-shade.png"
+                                        left = 50%-258
+                                        top = 4%-10
+                                        width = 516
+                                        height = 477
+                                    }
+                                    + image {
+                                        file = "ground.png"
+                                        left = 50%-258
+                                        top = 0
+                                        width = 516
+                                        height = 4%+53
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1000 lines and more, 700 columns and more
++ canvas { left = 0 top = 0 width = 300%-1400 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1400 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1400 height = 700%-6000
+            + canvas { left = 0 top = 0 width = 300%-1400 height = 700%-6000
+                + canvas { left = 0 top = 0 width = 300%-1400 height = 700%-6000
+                    + canvas { left = 0 top = 0 width = 300%-1400 height = 700%-6000
+                        + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                            + canvas { left = 0 top = 0 width = 100% height = 2600
+                                + canvas { left = 0 top = 0 width = 50%+240 height = 100%
+                                    + boot_menu {
+                                        left = 100%-480
+                                        top = 4%+61
+                                        width = 480
+                                        height = 369
+                                        item_font = "GNU Unifont Regular 16"
+                                        selected_item_pixmap_style = "slim75_*.png"
+                                        item_height = 57
+                                        item_spacing = -18
+                                        item_padding = 0
+                                        icon_width = 1
+                                        icon_height = 1
+                                        item_icon_space = 10000
+                                        scrollbar = false
+                                        scrollbar_left_pad = 0
+                                    }
+                                }
+                                + image {
+                                    file = "title75.png"
+                                    left = 50%-240
+                                    top = 4%+8
+                                }
+                                + image {
+                                    file = "tools75.png"
+                                    left = 50%-230
+                                    top = 4%+71
+                                }
+                                + image {
+                                    file = "sheet.png"
+                                    left = 50%-240
+                                    top = 4%+8
+                                    width = 480
+                                    height = 423
+                                }
+                                + image {
+                                    file = "sheet-shade.png"
+                                    left = 50%-258
+                                    top = 4%-10
+                                    width = 516
+                                    height = 477
+                                }
+                                + image {
+                                    file = "ground.png"
+                                    left = 50%-258
+                                    top = 0
+                                    width = 516
+                                    height = 4%+53
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 400 lines and more
++ canvas { left = 0 top = 0 width = 100% height = 700%-2400
+    + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+        + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+            + canvas { left = 0 top = 0 width = 100% height = 700%-2400
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + canvas { left = 0 top = 0 width = 100% height = 2600
+                        + canvas { left = 0 top = 0 width = 50%+160 height = 100%
+                            + boot_menu {
+                                left = 100%-320
+                                top = 7%+35
+                                width = 320
+                                height = 246
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "slim50_*.png"
+                                item_height = 38
+                                item_spacing = -12
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                        + image {
+                            file = "title50.png"
+                            left = 50%-160
+                            top = 7%+0
+                        }
+                        + image {
+                            file = "tools50.png"
+                            left = 50%-153
+                            top = 7%+42
+                        }
+                        + image {
+                            file = "sheet.png"
+                            left = 50%-160
+                            top = 7%+0
+                            width = 320
+                            height = 282
+                        }
+                        + image {
+                            file = "sheet-shade.png"
+                            left = 50%-172
+                            top = 7%-12
+                            width = 344
+                            height = 318
+                        }
+                        + image {
+                            file = "ground.png"
+                            left = 50%-172
+                            top = 0
+                            width = 344
+                            height = 7%+30
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

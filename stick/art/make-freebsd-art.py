@@ -90,6 +90,9 @@ def draw(where):
     """{path in LOADER: bytes} of everything, with Hello's modules from the directory WHERE."""
     sys.path.insert(0, where)
     try:
+        # Python looks in this script's directory too, so it would draw with another hello.py than the one asked for.
+        if not os.path.isfile(os.path.join(where, "hello.py")):
+            raise ImportError(f"there is no hello.py in {where}")
         import numpy as np
         from PIL import Image, ImageFilter
 

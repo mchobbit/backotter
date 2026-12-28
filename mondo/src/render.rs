@@ -6,7 +6,7 @@ use crate::layout::Stop;
 use crate::layout::room::{Fill, WHY};
 use crate::layout::show::afterwards;
 use crate::media::Media;
-use crate::report::{EXIT_INCOMPLETE, Item, List, Report};
+use crate::report::{Counts, EXIT_INCOMPLETE, Item, List, Report};
 use crate::room::Fits;
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -42,7 +42,34 @@ pub struct Run<'a> {
 ///
 /// OUT's.
 pub fn text(run: &Run<'_>, out: &mut dyn Write) -> io::Result<()> {
-    let m = run.media;
+    // autorewritten
+    let (bad, done) = if run.command == "check" {
+        ("Damaged or missing", "Read")
+    } else {
+        ("Not as in the backup", "Restored")
+    };
+    backup(out, run.media)?;
+    if let Some(target) = run.target {
+        writeln!(out, "Target: {}", show(target.as_os_str().as_bytes()))?;
+    }
+    list(out, bad, run.report.incomplete_list())?;
+    list(out, "Notes", run.report.note_list())?;
+    if !run.dry_run {
+        writeln!(out, "\n{done}: {}", totals(&run.report.counts))?;
+    }
+    if let Some(fills) = run.room {
+        room(out, fills)?;
+    }
+    if let Some(points) = run.look_at.filter(|p| !p.is_empty()) {
+        writeln!(out, "\nCheck these now:")?;
+        afterwards(points, out)?;
+    }
+    writeln!(out, "\n{}", verdict(run))
+}
+
+/// The first line: which backup it is.
+fn backup(out: &mut dyn Write, m: &Media) -> io::Result<()> {
+    // autorewritten
     write!(
         out,
         "Mondo backup: {}, {}, {}",
@@ -53,63 +80,75 @@ pub fn text(run: &Run<'_>, out: &mut dyn Write) -> io::Result<()> {
     if let Some(made) = &m.records.made {
         write!(out, ", made {}", plain(made))?;
     }
-    writeln!(out)?;
-    if let Some(t) = run.target {
-        writeln!(out, "Target: {}", show(t.as_os_str().as_bytes()))?;
+    writeln!(out)
+}
+
+fn list(out: &mut dyn Write, title: &str, l: &List) -> io::Result<()> {
+    // autorewritten
+    if l.is_empty() {
+        return Ok(());
     }
-    let bad = if run.command == "check" {
-        "Damaged or missing"
-    } else {
-        "Not as in the backup"
-    };
-    list(out, bad, run.report.incomplete_list())?;
-    list(out, "Notes", run.report.note_list())?;
-    if !run.dry_run {
-        let c = &run.report.counts;
-        let all = [
-            (c.sets, "set", "sets"),
-            (c.files, "file", "files"),
-            (c.big_files, "big file", "big files"),
-            (c.dirs, "directory", "directories"),
-            (c.symlinks, "symbolic link", "symbolic links"),
-            (c.hard_links, "hard link", "hard links"),
-            (c.devices, "device", "devices"),
-            (c.specials, "FIFO or socket", "FIFOs and sockets"),
-            (c.xattrs, "extended attribute", "extended attributes"),
-            (c.acls, "ACL", "ACLs"),
-            (c.bytes, "byte", "bytes"),
-        ]
-        .map(|(n, one, many)| count(n, one, many));
-        let what = if run.command == "check" {
-            "Read"
-        } else {
-            "Restored"
-        };
-        writeln!(out, "\n{what}: {}", all.join(", "))?;
-    }
-    if let Some(all) = run.room {
-        writeln!(out, "\nRoom for the files:")?;
-        for f in all {
-            writeln!(out, "  {}", f.text())?;
+    let n = (l.items().len() as u64).saturating_add(l.unlisted());
+    writeln!(out, "\n{title} ({n}):")?;
+    for i in l.items() {
+        write!(out, "  ")?;
+        if let Some(path) = &i.path {
+            write!(out, "/{}: ", show(path))?;
         }
-        let short: Vec<&Fill> = all.iter().filter(|f| f.fits() != Fits::Yes).collect();
-        if !short.is_empty() {
-            writeln!(
-                out,
-                "  That can be more than on the old machine, since {WHY}."
-            )?;
+        write!(out, "{}", plain(&i.text))?;
+        if let Some(set) = i.set {
+            write!(out, " (set {set})")?;
         }
-        for f in short {
-            if let Some(remedy) = f.remedy() {
-                writeln!(out, "  What to do: {remedy}.")?;
-            }
-        }
+        writeln!(out)?;
     }
-    if let Some(points) = run.look_at.filter(|p| !p.is_empty()) {
-        writeln!(out, "\nCheck these now:")?;
-        afterwards(points, out)?;
+    if l.unlisted() > 0 {
+        writeln!(out, "  and {} more, too many to list", l.unlisted())?;
     }
-    writeln!(out, "\n{}", verdict(run))
+    Ok(())
+}
+
+fn totals(c: &Counts) -> String {
+    // autorewritten
+    [
+        count(c.sets, "set", "sets"),
+        count(c.files, "file", "files"),
+        count(c.big_files, "big file", "big files"),
+        count(c.dirs, "directory", "directories"),
+        count(c.symlinks, "symbolic link", "symbolic links"),
+        count(c.hard_links, "hard link", "hard links"),
+        count(c.devices, "device", "devices"),
+        count(c.specials, "FIFO or socket", "FIFOs and sockets"),
+        count(c.xattrs, "extended attribute", "extended attributes"),
+        count(c.acls, "ACL", "ACLs"),
+        count(c.bytes, "byte", "bytes"),
+    ]
+    .join(", ")
+}
+
+fn count(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A line for each file system, then what to do about those that the files may not
+/// fit on.
+fn room(out: &mut dyn Write, fills: &[Fill]) -> io::Result<()> {
+    // autorewritten
+    writeln!(out, "\nRoom for the files:")?;
+    for f in fills {
+        writeln!(out, "  {}", f.text())?;
+    }
+    // Only where it isn't certain that they fit is there a remedy.
+    let remedies: Vec<String> = fills.iter().filter_map(Fill::remedy).collect();
+    if !remedies.is_empty() {
+        writeln!(
+            out,
+            "  That can be more than on the old machine, since {WHY}."
+        )?;
+    }
+    for remedy in remedies {
+        writeln!(out, "  What to do: {remedy}.")?;
+    }
+    Ok(())
 }
 
 fn verdict(run: &Run<'_>) -> String {
@@ -162,33 +201,6 @@ fn checked(run: &Run<'_>) -> String {
         "the files fit on the layout's file systems"
     };
     format!("Backup: {backup}.\nRoom: {room}.")
-}
-
-fn count(n: u64, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-
-fn list(out: &mut dyn Write, title: &str, l: &List) -> io::Result<()> {
-    if l.is_empty() {
-        return Ok(());
-    }
-    let n = (l.items().len() as u64).saturating_add(l.unlisted());
-    writeln!(out, "\n{title} ({n}):")?;
-    for i in l.items() {
-        write!(out, "  ")?;
-        if let Some(p) = &i.path {
-            write!(out, "/{}: ", show(p))?;
-        }
-        write!(out, "{}", plain(&i.text))?;
-        match i.set {
-            Some(n) => writeln!(out, " (set {n})")?,
-            None => writeln!(out)?,
-        }
-    }
-    if l.unlisted() > 0 {
-        writeln!(out, "  and {} more, too many to list", l.unlisted())?;
-    }
-    Ok(())
 }
 
 /// A reason with nothing in it that moves the cursor or starts a line, should

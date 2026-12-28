@@ -1,23 +1,27 @@
 # Voyager: should bko-holt support it?
 
-2026-12-28. A study only: no code was written, no image was downloaded and
-nothing ran on a test machine. The user hasn't decided whether to support
-Voyager.
+2026-12-28. This began as a study. The user then asked for Voyager support and
+approved downloading two images, which confirmed the study's main assumption.
+
+**Status: bko-holt accepts Voyager 26.04.1 as Ubuntu 26.04 and Voyager 13.7 as
+Debian 13.** Unit tests in `holt/src/osrel.rs` pin both os-release texts. No
+Voyager system has been installed, backed up or restored in a test. "What the
+two images show" below has the findings; where another section calls the same
+point inferred or not confirmed, that section came first.
 
 ## In short
 
 **Recommendation: rely on the support for Ubuntu and Debian. Add no row, no
-farm guest and no BackShot1 run.** First, spend a few minutes reading
-Voyager's real os-release text. If it is the parent's, pin it with one small
-unit test and a comment, as was done for Linux Lite 8.2.
+farm guest and no BackShot1 run.** Pin Voyager's os-release text with small unit
+tests and a comment, as was done for Linux Lite 8.2.
 
 - Voyager is a desktop theme and a choice of applications on top of stock
   Ubuntu or stock Debian. Its author says it has no package repositories of its
   own.
 - The parts that a restore depends on (kernel, initramfs, boot loader,
   installer) appear to be the parent's. bko-holt already restores those.
-- Its os-release is **not confirmed**. If it is the parent's, bko-holt accepts
-  Voyager today. If it says `ID=voyager`, bko-holt refuses it today.
+- Its os-release is the parent's on the two images read (26.04.1 flatpak and
+  13.7 Debian): only `PRETTY_NAME` names Voyager. So bko-holt accepts them.
 - The project is one main developer, publishes only SHA-1 sums, and appears to
   replace images under the same file name. A pinned test image would be hard to
   trust and to keep.
@@ -33,6 +37,49 @@ unit test and a comment, as was done for Linux Lite 8.2.
 All web pages were read on 2026-12-28. DistroWatch, SourceForge, Debian's
 source browser, linux-hardware.org and two forums refused automated reading, so
 nothing here rests on having read them.
+
+- **Image**: read inside Voyager's own image, 2026-12-28.
+
+## What the two images show
+
+Both were downloaded from SourceForge to Cage,
+`/bkoscratch/rebuild-inputs/voyager/`, and read as data: nothing was mounted or
+started. Both SHA-1 sums match the site's. `SHA256SUMS` beside them holds our
+own SHA-256 sums:
+
+| Image | Bytes | SHA-256 |
+|---|---|---|
+| `Voyager-26.04.1-lts-flatpak-amd64.iso` | 3,070,707,712 | `046d9d0702404f696073a91a80ed4af42c83e84b24ec493762f32bfd666733dc` |
+| `Voyager-13.7-debian-amd64.iso` | 4,173,447,168 | `7c42426bb04897fc65521f794f8bd7703b5246747093c84516460c4f82326046` |
+
+| | 26.04.1 flatpak | 13.7 Debian |
+|---|---|---|
+| `ID`, `VERSION_ID` | `ubuntu`, `26.04` | `debian`, `13` |
+| `VERSION_CODENAME` | `resolute` | `trixie` |
+| `PRETTY_NAME` | `Voyager 26.04.1 LTS` | `Voyager 13.7 debian` |
+| `/etc/os-release` | a link to `/usr/lib/os-release` | a file of its own, with `IMAGE_ID=live` and `BUILD_ID` added |
+| Taken by bko-holt's row | `("ubuntu", "26")` | `("debian", "13")` |
+| Kernel | 7.0.0-38-generic | 6.12.107+deb13-amd64 |
+| Initramfs tool | initramfs-tools 0.151ubuntu1; no dracut | initramfs-tools |
+| Boot loader | GRUB 2.14 and shim-signed 1.59, Ubuntu's | GRUB 2.12 and shim-signed, Debian's, installed from the image's own package pool |
+| `GRUB_DISTRIBUTOR` | os-release's `NAME`, so Ubuntu | `/etc/default/grub` is made during the install |
+| Installer | Ubiquity 26.04.1 | Calamares with Debian's own `calamares-settings-debian` 13.0.13 |
+| Extra package sources | a Canonical team's PPA, Mozilla's PPA and Boot-Repair's PPA; none of Voyager's | Mozilla's; none of Voyager's |
+
+What this means for a restore:
+
+- **Debian edition.** The installer's settings are the ones that SparkyLinux,
+  Q4OS and Peppermint start from: an encrypted install has `/boot` inside the
+  encrypted root, a key file, and `keyscript=/bin/cat` in crypttab. bko-holt
+  handles that layout (docs/design/sparky.md, peppermint.md, q4os.md). The
+  installer removes the live system's packages, which include a wrapper around
+  `update-initramfs`.
+- **Ubuntu flatpak edition.** It has the initramfs tool that Linux Lite 8.2 and
+  Linux Mint 27 use on the same Ubuntu, not Ubuntu 26.04's dracut. `load` uses
+  the tool that it finds. Ubiquity with encryption on 26.04 is still untested.
+
+Still not read: the "snap" editions, 26.10, 24.04 and "14 testing". They come
+from the same author and most likely follow the same habit.
 
 ## 1. Facts
 
@@ -280,6 +327,10 @@ release it is built on. BackOtter's tests cover those, not Voyager itself."
 
 ### Decisions for the user
 
+**Settled on 2026-12-28.** The user asked for the support and chose 1b. The work
+follows approach A. 2 to 4 can still be changed: C or D would go on a branch
+`os/voyager`.
+
 1. **How to read the os-release text.**
    - *a (recommended first):* the user opens Voyager on
      https://distrosea.com/select/voyager/, which runs it in a browser, and
@@ -294,10 +345,9 @@ release it is built on. BackOtter's tests cover those, not Voyager itself."
    their parent's name.
 4. **Whether to test Ubiquity on 26.04 or later,** as an Ubuntu matter.
 
-**Images, if the user approves a download.** None was downloaded. All are linked
+**Images.** The first two were downloaded; the others need the user's approval. All are linked
 from https://voyagerlive.org to https://sourceforge.net/projects/voyagerlive/files/.
-The sizes are the site's rounded figures, because exact byte counts couldn't be
-read. The only check offered is a SHA-1 sum, with no signature.
+The sizes are the site's rounded figures. The only check offered is a SHA-1 sum, with no signature.
 
 | File | Size | SHA-1 on the site, 2026-12-28 |
 |---|---|---|
@@ -310,10 +360,7 @@ read. The only check offered is a SHA-1 sum, with no signature.
 
 ## Not confirmed
 
-- The os-release text of every edition.
-- That Voyager leaves the kernel, GRUB, shim, `/etc/default/grub` and the
-  initramfs settings as the parent made them.
-- The initramfs tool of the flatpak edition.
+- The os-release text of the editions that weren't read.
 - The layouts each installer really makes on Voyager's images.
 - Secure Boot, on any edition.
 - The report about owners under `/usr`.

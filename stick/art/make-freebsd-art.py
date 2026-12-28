@@ -41,7 +41,7 @@ LOADER = os.path.join(os.path.dirname(HERE), "freebsd", "loader")
 DIGESTS = os.path.join(HERE, "freebsd-boot.sha256")
 PLACES = "backotter-places.lua"
 
-FIRST = (("play", "Start BackOtter", "Back up or restore this PC"),
+FIRST = (("play", "Start BackOtter", "Restore this PC from a backup"),
          ("options", "Other Options...", "More ways to start"),
          ("reboot", "Restart", "Restart this PC"))
 # Letter, icon, title, what stands at its right: backotter.lua has the same rows.
@@ -331,7 +331,7 @@ RULES = (
     (870, 1259, 1270, None, 100, 100, 12, -97, 30, -217, 100),
     (1260, 1709, 1300, None, 133, 133, 9, -50, 30, -298, 133),
     (1710, None, 2500, None, 200, 200, 14, -272, 30, -448, 200),
-    # Upright screens and nearly square ones: in the middle, above the otter.
+    # Upright screens (backotter-picture.lua takes these only for a screen higher than wide): in the middle, above the otter.
     (625, None, 480, 795, 50, 75, 50, -160, 3, 24, 75),
     (870, None, 796, 1300, 75, 75, 50, -240, 3, 30, 75),
     (1260, None, 1300, 2499, 100, 100, 50, -320, 3, 40, 100),

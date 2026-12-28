@@ -1011,25 +1011,20 @@ fn check_grub_cfg(
 /// The logical sector size sysfs under ROOT gives the block device NAME
 /// (`ROOT/sys/block/NAME/queue/logical_block_size`).
 pub fn sysfs_sector_size(root: &std::path::Path, name: &str) -> Option<u64> {
-    std::fs::read_to_string(root.join(format!("sys/block/{name}/queue/logical_block_size")))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n >= 512 && n.is_power_of_two())
+    let file = root.join(format!("sys/block/{name}/queue/logical_block_size"));
+    let size: u64 = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+    (size >= 512 && size.is_power_of_two()).then_some(size)
 }
 
 /// An image file's sector size, by where its GPT header is: 512 or 4096
 /// bytes in; 512 where neither.
 pub fn image_sector_size(src: &dyn ByteSource) -> u64 {
-    [512u64, 4096]
-        .into_iter()
-        .find(|&ss| src.read_at(ss, 8) == b"EFI PART")
-        .unwrap_or(512)
+    let has_header = |ss: &u64| src.read_at(*ss, 8) == b"EFI PART";
+    [512, 4096].into_iter().find(has_header).unwrap_or(512)
 }
 
 /// The target DEV's logical sector size: a block device's from sysfs under
-/// SYSFS_ROOT (its kernel name, the node's links followed), an image
+/// `SYSFS_ROOT` (its kernel name, the node's links followed), an image
 /// file's by `image_sector_size`.  Never the dump's: the target's GPT is in
 /// its own sectors.
 fn target_sector_size(
@@ -1037,16 +1032,15 @@ fn target_sector_size(
     src: &dyn ByteSource,
     sysfs_root: &std::path::Path,
 ) -> Result<u64, String> {
+    // autorewritten
     use std::os::unix::fs::FileTypeExt;
-    let meta = std::fs::metadata(dev).map_err(|e| format!("{}: {e}", dev.display()))?;
+    let failed = |e: std::io::Error| format!("{}: {e}", dev.display());
+    let meta = std::fs::metadata(dev).map_err(failed)?;
     if !meta.file_type().is_block_device() {
         return Ok(image_sector_size(src));
     }
-    let real = std::fs::canonicalize(dev).map_err(|e| format!("{}: {e}", dev.display()))?;
-    let name = real
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let node = std::fs::canonicalize(dev).map_err(failed)?;
+    let name = node.file_name().unwrap_or_default().to_string_lossy();
     sysfs_sector_size(sysfs_root, &name).ok_or_else(|| {
         format!(
             "{}: its logical sector size can't be read (/sys/block/{name}/queue/logical_block_size)",
@@ -1072,57 +1066,70 @@ pub fn main(args: &[String]) -> u8 {
 
 /// `main`, sysfs read under `SYSFS_ROOT`.
 pub fn main_with(args: &[String], sysfs_root: &std::path::Path) -> u8 {
+    // autorewritten
     let (layout, dev, nvram) = match args {
-        [l, d] => (l, d, false),
-        [l, d, f] if f == "--nvram" => (l, d, true),
+        [layout, dev] => (layout, dev, false),
+        [layout, dev, flag] if flag == "--nvram" => (layout, dev, true),
         _ => {
             eprintln!("usage: bko-holt zimaos-check LAYOUT DEVICE [--nvram]");
             return 2;
         }
     };
-    let run = || -> Result<Checked, String> {
-        let text =
-            crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
-                .map_err(|e| format!("{layout}: {e}"))?;
-        let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
-        let l = Layout::from_json(v).map_err(|e| format!("{layout}: {e}"))?;
-        of(&l.v).ok_or_else(|| format!("{layout}: no boot.zimaos (not a ZimaOS dump)"))?;
-        let path = std::path::Path::new(dev);
-        // Past the disk's cache: raw-write wrote (and synced) through the
-        // partitions' nodes, and the disk's cache can still hold the zeros
-        // the partition stage wrote (BackShot1 on g3, 2026-12-14).
-        let src = crate::bytes::FileSource::open_direct(path).map_err(|e| format!("{dev}: {e}"))?;
-        let ss = target_sector_size(path, &src, sysfs_root)?;
-        let cx = Context {
-            disk: dev.clone(),
-            nvram,
-            progress: true,
-        };
-        Ok(check_in(&l.v, &src, ss, &cx))
+    let cx = Context {
+        disk: dev.clone(),
+        nvram,
+        progress: true,
     };
-    match run() {
-        Ok(c) if c.errors.is_empty() => {
-            println!("{}", c.summary);
-            0
-        }
-        Ok(c) => {
-            for e in &c.errors {
-                eprintln!("zimaos: {e}");
-            }
-            eprintln!(
-                "zimaos: {} mismatches between the dump, the restored GPT, the raw partitions and the restored p1",
-                c.errors.len()
-            );
-            if let Some(r) = &c.remedy {
-                eprintln!("zimaos: {r}");
-            }
-            1
-        }
+    let found = match check_files(layout, dev, &cx, sysfs_root) {
+        Ok(found) => found,
         Err(e) => {
             eprintln!("bko-holt zimaos-check: {e}");
-            3
+            return 3;
         }
+    };
+    if found.errors.is_empty() {
+        println!("{}", found.summary);
+        return 0;
     }
+    for e in &found.errors {
+        eprintln!("zimaos: {e}");
+    }
+    eprintln!(
+        "zimaos: {} mismatches between the dump, the restored GPT, the raw partitions and the restored p1",
+        found.errors.len()
+    );
+    if let Some(remedy) = &found.remedy {
+        eprintln!("zimaos: {remedy}");
+    }
+    1
+}
+
+/// `check_in` of the disk (or image) DEV against the dump in the file
+/// LAYOUT; Err where either can't be read.
+fn check_files(
+    layout: &str,
+    dev: &str,
+    cx: &Context,
+    sysfs_root: &std::path::Path,
+) -> Result<Checked, String> {
+    // autorewritten
+    let text =
+        crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
+            .map_err(|e| format!("{layout}: {e}"))?;
+    let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
+    let v = Layout::from_json(v)
+        .map_err(|e| format!("{layout}: {e}"))?
+        .v;
+    if of(&v).is_none() {
+        return Err(format!("{layout}: no boot.zimaos (not a ZimaOS dump)"));
+    }
+    let path = std::path::Path::new(dev);
+    // Past the disk's cache: raw-write wrote (and synced) through the
+    // partitions' nodes, and the disk's cache can still hold the zeros
+    // the partition stage wrote (BackShot1 on g3, 2026-12-14).
+    let src = crate::bytes::FileSource::open_direct(path).map_err(|e| format!("{dev}: {e}"))?;
+    let ss = target_sector_size(path, &src, sysfs_root)?;
+    Ok(check_in(&v, &src, ss, cx))
 }
 
 #[cfg(test)]

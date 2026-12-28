@@ -340,107 +340,155 @@ pub fn main(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// --label's match: the label, or the label and more after white space.
-    #[test]
-    fn labelled_as_dobootpart_matches() {
-        let e = |n: &str, l: &str| Entry {
-            number: n.into(),
-            label: l.into(),
-            disk: None,
-            file: None,
-        };
-        let all = [
-            e("0001", "Puppy Linux - Grub2"),
-            e("0002", "Puppy Linux"),
-            e("0003", "Puppy Linuxes"),
-            e("0004", "debian"),
-            e("0005", "Puppy Linux\tx"),
-        ];
-        let got: Vec<&str> = labelled(&all, "Puppy Linux")
-            .iter()
-            .map(|e| e.number.as_str())
-            .collect();
-        assert_eq!(got, ["0001", "0002", "0005"]);
-        assert_eq!(
-            main(&["a".into(), "1".into(), "x".into(), "--label".into()]),
-            2
-        );
-        assert_eq!(
-            main(&[
-                "a".into(),
-                "1".into(),
-                "x".into(),
-                "--other".into(),
-                "y".into()
-            ]),
-            2
-        );
-    }
+    use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+    use crate::testutil::TempDir;
 
     const ESP: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
     const OTHER: &str = "9a8b7c6d-5e4f-3a2b-1c0d-ffeeddccbbaa";
     const WIN: &str = "4d3c2b1a-0f9e-8d7c-6b5a-493827161504";
 
-    fn nums(v: Vec<&Entry>) -> Vec<String> {
-        v.into_iter().map(|e| e.number.clone()).collect()
+    const SHIM: &str = r"\EFI\debian\shimx64.efi";
+    const WINDOWS: &str = r"\EFI\Microsoft\Boot\bootmgfw.efi";
+
+    fn gpt(guid: &str) -> Disk {
+        Disk::Gpt(guid.to_string())
     }
+
+    fn entry(number: &str, label: &str, disk: Option<Disk>, file: Option<&str>) -> Entry {
+        Entry {
+            number: number.to_string(),
+            label: label.to_string(),
+            disk,
+            file: file.map(str::to_string),
+        }
+    }
+
+    fn numbers<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<&'a str> {
+        entries.into_iter().map(|e| e.number.as_str()).collect()
+    }
+
+    // ---- entries and matching
+
+    #[test]
+    fn paths_are_compared_without_case_separator_and_leading_slash() {
+        // autorewritten
+        for (path, want) in [
+            (r"\EFI\debian\shimx64.efi", r"efi\debian\shimx64.efi"),
+            ("/EFI/Debian/SHIMX64.EFI", r"efi\debian\shimx64.efi"),
+            (r"EFI/debian\shimx64.efi", r"efi\debian\shimx64.efi"),
+            // White space goes before the slashes, and only at the ends; a
+            // doubled separator inside stays.
+            (" \\/EFI//My Dir/x.efi\t\n", r"efi\\my dir\x.efi"),
+            (r"\ x", " x"),
+            // Only ASCII letters are lowered.
+            ("/\u{c9}FI", "\u{c9}fi"),
+            (" / ", ""),
+            ("", ""),
+        ] {
+            assert_eq!(norm_path(path), want, "{path:?}");
+        }
+    }
+
+    /// The partition and the loader must both be the ones asked for; what
+    /// matches stays in order, repeated numbers too.
+    #[test]
+    fn matching_wants_partition_and_loader() {
+        // autorewritten
+        let all = [
+            entry("0007", "a", Some(gpt(ESP)), Some("/efi/DEBIAN/shimx64.efi")),
+            entry("0001", "a", Some(gpt(OTHER)), Some(SHIM)),
+            entry("0002", "a", Some(gpt(ESP)), Some(WINDOWS)),
+            entry("0003", "a", Some(gpt(ESP)), None),
+            entry("0004", "a", None, Some(SHIM)),
+            entry("0005", "a", Some(Disk::Mbr(7, 1)), Some(SHIM)),
+            entry("0006", "a", Some(gpt(ESP)), Some("")),
+            entry("0007", "b", Some(gpt(ESP)), Some(SHIM)),
+            entry("0000", "b", Some(gpt(ESP)), Some(SHIM)),
+        ];
+        let found = |disk: Disk, loader| numbers(matching(&all, &disk, loader));
+        for loader in [
+            SHIM,
+            "/EFI/debian/shimx64.efi",
+            r"EFI\Debian\shimx64.efi",
+            " /EFI/debian/shimx64.efi ",
+        ] {
+            assert_eq!(found(gpt(ESP), loader), ["0007", "0007", "0000"]);
+        }
+        assert_eq!(found(gpt(OTHER), SHIM), ["0001"]);
+        assert_eq!(found(gpt(ESP), WINDOWS), ["0002"]);
+        assert_eq!(found(gpt(ESP), "/"), ["0006"]);
+        assert_eq!(found(Disk::Mbr(7, 1), SHIM), ["0005"]);
+        assert!(found(Disk::Mbr(7, 2), SHIM).is_empty());
+        assert!(found(Disk::Mbr(8, 1), SHIM).is_empty());
+        assert!(found(gpt(WIN), SHIM).is_empty());
+        assert!(found(gpt(ESP), r"\EFI\debian\mmx64.efi").is_empty());
+        assert!(matching(&[], &gpt(ESP), SHIM).is_empty());
+    }
+
+    /// --label's match: the label, or the label and more after white space.
+    #[test]
+    fn labelled_as_dobootpart_matches() {
+        // autorewritten
+        let all = [
+            entry("0009", "Puppy Linux - Grub2", None, None),
+            entry("0002", "Puppy Linux", Some(gpt(ESP)), Some(SHIM)),
+            entry("0003", "Puppy Linuxes", None, None),
+            entry("0004", "debian", None, None),
+            entry("0005", "Puppy Linux\tx", None, None),
+            entry("0006", "puppy linux", None, None),
+            entry("0007", "My Puppy Linux", None, None),
+            entry("0008", "Puppy Linux\u{a0}x", None, None),
+            entry("0002", "Puppy Linux", None, None),
+        ];
+        assert_eq!(
+            numbers(labelled(&all, "Puppy Linux")),
+            ["0009", "0002", "0005", "0008", "0002"]
+        );
+    }
+
+    // ---- efibootmgr's text
 
     /// Debian 12, efibootmgr 17: File(...) around the path, optional data
     /// straight after it, OVMF's own entries without an HD node.
     #[test]
     fn debian12_efibootmgr17() {
+        // autorewritten
+        let upper = ESP.to_ascii_uppercase();
         let out = format!(
-            "BootCurrent: 0003\nTimeout: 0 seconds\nBootOrder: 0003,0005,0001,0000,0002\n\
-             Boot0000* UiApp\tFvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)\n\
-             Boot0001* UEFI QEMU DVD-ROM QM00003 \tPciRoot(0x0)/Pci(0x1f,0x2)/Sata(1,65535,0)N.....YM....R,Y.\n\
-             Boot0002* EFI Internal Shell\tFvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(7c04a583-9e3e-4f1c-ad65-e05268d0b4d1)\n\
-             Boot0003* debian\tHD(1,GPT,{},0x800,0x100000)/File(\\EFI\\debian\\shimx64.efi)\n\
-             Boot0004* debian\tHD(1,GPT,{},0x800,0x100000)/File(\\EFI\\DEBIAN\\SHIMX64.EFI)\n\
-             Boot0005* debian\tHD(1,GPT,{},0x800,0x100000)/File(\\EFI\\debian\\shimx64.efi)\n\
-             Boot0006* grub\tHD(1,GPT,{},0x800,0x100000)/File(\\EFI\\debian\\grubx64.efi)\n\
-             Boot0007  Linux\tHD(1,GPT,{},0x800,0x100000)/File(\\EFI\\debian\\shimx64.efi)\\.r.o.o.t.=./.d.e.v./.s.d.a.2.\n",
-            ESP.to_ascii_uppercase(),
-            ESP,
-            OTHER,
-            ESP,
-            ESP
-        );
-        let v = parse_verbose(&out);
-        assert_eq!(v.len(), 8, "{v:?}");
-        assert!(v.iter().all(|e| e.number.len() == 4));
-        assert_eq!(v[0].disk, None);
+            r"BootCurrent: 0003
+Timeout: 0 seconds
+BootOrder: 0003,0005,0001,0000,0002
+Boot0000* UiApp<TAB>FvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)
+Boot0001* UEFI QEMU DVD-ROM QM00003 <TAB>PciRoot(0x0)/Pci(0x1f,0x2)/Sata(1,65535,0)N.....YM....R,Y.
+Boot0002* EFI Internal Shell<TAB>FvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(7c04a583-9e3e-4f1c-ad65-e05268d0b4d1)
+Boot0003* debian<TAB>HD(1,GPT,{upper},0x800,0x100000)/File(\EFI\debian\shimx64.efi)
+Boot0004* debian<TAB>HD(1,GPT,{ESP},0x800,0x100000)/File(\EFI\DEBIAN\SHIMX64.EFI)
+Boot0005* debian<TAB>HD(1,GPT,{OTHER},0x800,0x100000)/File(\EFI\debian\shimx64.efi)
+Boot0006* grub<TAB>HD(1,GPT,{ESP},0x800,0x100000)/File(\EFI\debian\grubx64.efi)
+Boot0007  Linux<TAB>HD(1,GPT,{ESP},0x800,0x100000)/File(\EFI\debian\shimx64.efi)\.r.o.o.t.=./.d.e.v./.s.d.a.2.
+"
+        )
+        .replace("<TAB>", "\t");
+        let entries = parse_verbose(&out);
+        let shim_upper = r"\EFI\DEBIAN\SHIMX64.EFI";
+        let grub = r"\EFI\debian\grubx64.efi";
         assert_eq!(
-            v[3],
-            Entry {
-                number: "0003".into(),
-                label: "debian".into(),
-                disk: Some(Disk::Gpt(ESP.into())),
-                file: Some("\\EFI\\debian\\shimx64.efi".into())
-            }
+            entries,
+            [
+                entry("0000", "UiApp", None, None),
+                entry("0001", "UEFI QEMU DVD-ROM QM00003", None, None),
+                entry("0002", "EFI Internal Shell", None, None),
+                entry("0003", "debian", Some(gpt(ESP)), Some(SHIM)),
+                entry("0004", "debian", Some(gpt(ESP)), Some(shim_upper)),
+                entry("0005", "debian", Some(gpt(OTHER)), Some(SHIM)),
+                entry("0006", "grub", Some(gpt(ESP)), Some(grub)),
+                entry("0007", "Linux", Some(gpt(ESP)), Some(SHIM)),
+            ]
         );
-        assert_eq!(v[7].file.as_deref(), Some("\\EFI\\debian\\shimx64.efi"));
-        let d = Disk::Gpt(ESP.into());
-        // An upper-case GUID and an upper-case path match; another disk's
-        // GUID and another loader don't.
         assert_eq!(
-            nums(matching(&v, &d, "\\EFI\\debian\\shimx64.efi")),
+            numbers(matching(&entries, &gpt(ESP), SHIM)),
             ["0003", "0004", "0007"]
         );
-        assert_eq!(
-            nums(matching(&v, &d, "/EFI/debian/shimx64.efi")),
-            ["0003", "0004", "0007"]
-        );
-        assert_eq!(
-            nums(matching(&v, &d, "EFI\\Debian\\shimx64.efi")),
-            ["0003", "0004", "0007"]
-        );
-        assert_eq!(
-            nums(matching(&v, &d, "\\EFI\\debian\\grubx64.efi")),
-            ["0006"]
-        );
-        assert!(matching(&v, &Disk::Gpt(OTHER.into()), "\\EFI\\debian\\grubx64.efi").is_empty());
-        assert!(matching(&v, &d, "\\EFI\\debian\\mmx64.efi").is_empty());
     }
 
     /// Debian 12 backports and Chimera, efibootmgr 18 (efivar 38's text): no
@@ -448,55 +496,43 @@ mod tests {
     /// `dp:` and `data:` lines under each entry.
     #[test]
     fn efibootmgr18() {
+        // autorewritten
+        let upper = ESP.to_ascii_uppercase();
         let out = format!(
-            "BootCurrent: 0001\nTimeout: 3 seconds\nBootOrder: 0001,0004,0000\n\
-             Boot0000* UiApp\tFvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)\n\
-             \x20     dp: 04 07 14 00 c9 bd b8 7c eb f8 34 4f aa ea 3e e4 af 65 16 a1 / 04 06 14 00 21 aa 2c 46 14 76 03 45 83 6e 8a b6 f4 66 23 31 / 7f ff 04 00\n\
-             Boot0001* Linux Boot Manager\tHD(1,GPT,{},0x800,0x100000)/\\EFI\\systemd\\systemd-bootx64.efi\n\
-             \x20     dp: 04 01 2a 00 01 00 00 00 00 08 00 00 00 00 00 00 00 00 10 00 00 00 00 00 / 7f ff 04 00\n\
-             Boot0002* Linux Boot Manager\tHD(1,GPT,{},0x800,0x100000)/\\EFI\\systemd\\systemd-bootx64.efi\n\
-             Boot0003* Linux Boot Manager\tHD(1,GPT,{},0x800,0x100000)/\\EFI\\SYSTEMD\\SYSTEMD-BOOTX64.EFI6b0065007200\n\
-             \x20   data: 6b 00 65 00 72 00\n\
-             Boot0004* chimera\tHD(1,GPT,{},0x800,0x100000)/\\EFI\\chimera\\grubx64.efi\n\
-             Boot0005* Windows Boot Manager\tHD(2,GPT,{},0x100800,0x32000)/\\EFI\\Microsoft\\Boot\\bootmgfw.efi57494e444f5753000100000088000000\n",
-            ESP,
-            OTHER,
-            ESP.to_ascii_uppercase(),
-            ESP,
-            WIN
-        );
-        let v = parse_verbose(&out);
+            r"BootCurrent: 0001
+Timeout: 3 seconds
+BootOrder: 0001,0004,0000
+Boot0000* UiApp<TAB>FvVol(7cb8bdc9-f8eb-4f34-aaea-3ee4af6516a1)/FvFile(462caa21-7614-4503-836e-8ab6f4662331)
+      dp: 04 07 14 00 c9 bd b8 7c eb f8 34 4f aa ea 3e e4 af 65 16 a1 / 04 06 14 00 21 aa 2c 46 14 76 03 45 83 6e 8a b6 f4 66 23 31 / 7f ff 04 00
+Boot0001* Linux Boot Manager<TAB>HD(1,GPT,{ESP},0x800,0x100000)/\EFI\systemd\systemd-bootx64.efi
+      dp: 04 01 2a 00 01 00 00 00 00 08 00 00 00 00 00 00 00 00 10 00 00 00 00 00 / 7f ff 04 00
+Boot0002* Linux Boot Manager<TAB>HD(1,GPT,{OTHER},0x800,0x100000)/\EFI\systemd\systemd-bootx64.efi
+Boot0003* Linux Boot Manager<TAB>HD(1,GPT,{upper},0x800,0x100000)/\EFI\SYSTEMD\SYSTEMD-BOOTX64.EFI6b0065007200
+    data: 6b 00 65 00 72 00
+Boot0004* chimera<TAB>HD(1,GPT,{ESP},0x800,0x100000)/\EFI\chimera\grubx64.efi
+Boot0005* Windows Boot Manager<TAB>HD(2,GPT,{WIN},0x100800,0x32000)/\EFI\Microsoft\Boot\bootmgfw.efi57494e444f5753000100000088000000
+"
+        )
+        .replace("<TAB>", "\t");
+        let entries = parse_verbose(&out);
+        let systemd = r"\EFI\systemd\systemd-bootx64.efi";
+        let systemd_upper = r"\EFI\SYSTEMD\SYSTEMD-BOOTX64.EFI";
+        let chimera = r"\EFI\chimera\grubx64.efi";
+        let [linux, windows] = ["Linux Boot Manager", "Windows Boot Manager"];
         assert_eq!(
-            v.iter().map(|e| e.number.as_str()).collect::<Vec<_>>(),
-            ["0000", "0001", "0002", "0003", "0004", "0005"]
+            entries,
+            [
+                entry("0000", "UiApp", None, None),
+                entry("0001", linux, Some(gpt(ESP)), Some(systemd)),
+                entry("0002", linux, Some(gpt(OTHER)), Some(systemd)),
+                entry("0003", linux, Some(gpt(ESP)), Some(systemd_upper)),
+                entry("0004", "chimera", Some(gpt(ESP)), Some(chimera)),
+                entry("0005", windows, Some(gpt(WIN)), Some(WINDOWS)),
+            ]
         );
         assert_eq!(
-            v[3].file.as_deref(),
-            Some("\\EFI\\SYSTEMD\\SYSTEMD-BOOTX64.EFI")
-        );
-        assert_eq!(
-            v[5].file.as_deref(),
-            Some("\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
-        );
-        let d = Disk::Gpt(ESP.into());
-        assert_eq!(
-            nums(matching(&v, &d, "\\EFI\\systemd\\systemd-bootx64.efi")),
+            numbers(matching(&entries, &gpt(ESP), systemd)),
             ["0001", "0003"]
-        );
-        assert_eq!(
-            nums(matching(&v, &d, "\\EFI\\chimera\\grubx64.efi")),
-            ["0004"]
-        );
-        assert!(matching(&v, &Disk::Gpt(OTHER.into()), "\\EFI\\chimera\\grubx64.efi").is_empty());
-        assert_eq!(v[5].disk, Some(Disk::Gpt(WIN.into())));
-        assert!(matching(&v, &d, "\\EFI\\Microsoft\\Boot\\bootmgfw.efi").is_empty());
-        assert_eq!(
-            nums(matching(
-                &v,
-                &Disk::Gpt(WIN.into()),
-                "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
-            )),
-            ["0005"]
         );
     }
 
@@ -504,112 +540,271 @@ mod tests {
     /// sometimes printed without the tab, and an MBR disk's entry.
     #[test]
     fn alpine() {
+        // autorewritten
         let out = format!(
-            "BootCurrent: 0002\nBootOrder: 0002,0003\n\
-             Boot0002* alpine HD(1,GPT,{ESP},0x800,0x80000)/\\EFI\\alpine\\grubx64.efi\n\
-             Boot0003* alpine\tHD(1,GPT,{OTHER},0x800,0x80000)/\\EFI\\alpine\\grubx64.efi\n\
-             Boot0004* old\tHD(1,MBR,0x1a2b3c4d,0x800,0x80000)/\\EFI\\alpine\\grubx64.efi\n\
-             Boot0005  Hidden\n"
-        );
-        let v = parse_verbose(&out);
-        assert_eq!(v.len(), 4, "{v:?}");
-        assert_eq!(v[0].label, "alpine");
+            r"BootCurrent: 0002
+BootOrder: 0002,0003
+Boot0002* alpine HD(1,GPT,{ESP},0x800,0x80000)/\EFI\alpine\grubx64.efi
+Boot0003* alpine<TAB>HD(1,GPT,{OTHER},0x800,0x80000)/\EFI\alpine\grubx64.efi
+Boot0004* old<TAB>HD(1,MBR,0x1a2b3c4d,0x800,0x80000)/\EFI\alpine\grubx64.efi
+Boot0005  Hidden
+"
+        )
+        .replace("<TAB>", "\t");
+        let grub = Some(r"\EFI\alpine\grubx64.efi");
         assert_eq!(
-            v[3],
-            Entry {
-                number: "0005".into(),
-                label: "Hidden".into(),
-                disk: None,
-                file: None
-            }
+            parse_verbose(&out),
+            [
+                entry("0002", "alpine", Some(gpt(ESP)), grub),
+                entry("0003", "alpine", Some(gpt(OTHER)), grub),
+                entry("0004", "old", Some(Disk::Mbr(0x1a2b_3c4d, 1)), grub),
+                entry("0005", "Hidden", None, None),
+            ]
         );
-        assert_eq!(
-            nums(matching(
-                &v,
-                &Disk::Gpt(ESP.into()),
-                "\\EFI\\alpine\\grubx64.efi"
-            )),
-            ["0002"]
-        );
-        assert_eq!(
-            nums(matching(
-                &v,
-                &Disk::Mbr(0x1a2b_3c4d, 1),
-                "/efi/alpine/grubx64.efi"
-            )),
-            ["0004"]
-        );
-        assert!(matching(&v, &Disk::Mbr(0x1a2b_3c4d, 2), "/efi/alpine/grubx64.efi").is_empty());
     }
 
-    /// No entries, and lines that only look like them.
+    /// Which lines are entries, and where their label ends.
     #[test]
-    fn nothing_to_match() {
-        assert!(parse_verbose("").is_empty());
-        assert!(parse_verbose("BootCurrent: 0001\nBootOrder: 0001\nBootNext: 0002\nTimeout: 1 seconds\nMirrored percentage above 4G: 0.00\n").is_empty());
-        assert!(matching(&[], &Disk::Gpt(ESP.into()), "\\EFI\\debian\\shimx64.efi").is_empty());
+    fn entry_lines() {
+        // autorewritten
+        for (line, number, label) in [
+            ("Boot0001* debian", "0001", "debian"),
+            ("Boot0001  debian \t", "0001", "debian"),
+            ("Boot0001*\tdebian", "0001", ""),
+            ("Boot00aF* debian\r\n", "00AF", "debian"),
+            ("Boot0001*", "0001", ""),
+            ("Boot0001", "0001", ""),
+            // With a tab, the label may hold anything but a tab.
+            ("Boot0001* my HD(1) \tPci(0x0)\tx", "0001", "my HD(1)"),
+            ("Boot0001* my HD(1)", "0001", "my"),
+        ] {
+            assert_eq!(
+                parse_verbose(line),
+                [entry(number, label, None, None)],
+                "{line:?}"
+            );
+        }
+        for line in [
+            "",
+            "BootCurrent: 0001",
+            "BootOrder: 0001",
+            "BootNext: 0002",
+            "Timeout: 1 seconds",
+            "Mirrored percentage above 4G: 0.00",
+            " Boot0001* debian",
+            "boot0001* debian",
+            "Boot001* debian",
+            "Boot001",
+            "Boot00011* debian",
+            "Boot000g* debian",
+            "Boot000\u{e9}* debian",
+            "Boot0001** debian",
+            "Boot0001*debian",
+            "Boot0001:",
+            "Boot0001\u{a0}debian",
+        ] {
+            assert_eq!(parse_verbose(line), [], "{line:?}");
+        }
+        let repeated = "Boot0002* a\nBoot0001* b\n\nBoot0002* c\n";
+        assert_eq!(numbers(&parse_verbose(repeated)), ["0002", "0001", "0002"]);
     }
 
-    /// From efivarfs: a real load option (ubuntu26-uefi's dump, redacted).
+    /// The hard-drive node's arguments.  A bad one doesn't lose the file.
+    #[test]
+    fn hard_drive_arguments() {
+        // autorewritten
+        for (args, want) in [
+            ("1,GPT,ABCD-ef,0x800,0x100", Some(gpt("abcd-ef"))),
+            (" 1 , gpt , abcd ", Some(gpt("abcd"))),
+            ("1,GPT,", Some(gpt(""))),
+            ("12,MBR,0x1a2B3c4d,0x800", Some(Disk::Mbr(0x1a2b_3c4d, 12))),
+            ("1,mbr,0X1f", Some(Disk::Mbr(0x1f, 1))),
+            ("1,MBR,ffffffff", Some(Disk::Mbr(u32::MAX, 1))),
+            ("1,MBR,0x100000000", None),
+            ("1,MBR,", None),
+            ("1,MBR,xyz", None),
+            ("1,?,abcd", None),
+            ("1,GPT", None),
+            ("x,GPT,abcd", None),
+            ("-1,GPT,abcd", None),
+            ("", None),
+        ] {
+            let line = format!("Boot0001* x\tHD({args})/File(\\x.efi)");
+            assert_eq!(
+                parse_verbose(&line),
+                [entry("0001", "x", want, Some(r"\x.efi"))],
+                "{args:?}"
+            );
+        }
+        // Other nodes may stand before the hard drive's; the first one counts.
+        let two = format!("Boot0001* x\tPci(0x0)/HD(1,GPT,{ESP})/\\a.efi,HD(2,GPT,{WIN})/\\b.efi");
+        assert_eq!(parse_verbose(&two)[0].disk, Some(gpt(ESP)));
+        let unclosed = format!("Boot0001* x\tHD(1,GPT,{ESP}/\\a.efi");
+        assert_eq!(parse_verbose(&unclosed), [entry("0001", "x", None, None)]);
+    }
+
+    /// The loader's path, by what stands behind the hard-drive node.
+    #[test]
+    fn loader_paths() {
+        // autorewritten
+        for (after, want) in [
+            // 17's, with what follows the bracket ignored.
+            (r"/File(\EFI\x.efi)", Some(r"\EFI\x.efi")),
+            (r"/File(\My Dir\x.EFI)a.efi)", Some(r"\My Dir\x.EFI")),
+            (r"/File(\EFI\x)y.efi", Some(r"\EFI\x")),
+            ("/File()", None),
+            (r"/File(\EFI\x.efi", None),
+            // 18's: up to white space, or the last `.efi` of the file's name.
+            (r"/\EFI\x.efi", Some(r"\EFI\x.efi")),
+            ("//EFI/x.efi6b00", Some("/EFI/x.efi")),
+            (r"/\EFI\x.EfI00", Some(r"\EFI\x.EfI")),
+            (r"/\a.efi.efi00", Some(r"\a.efi.efi")),
+            (r"/\EFI\systemd.efi.d\x", Some(r"\EFI\systemd.efi.d\x")),
+            (r"/\EFI\y.efi.d\z.efi00", Some(r"\EFI\y.efi.d\z.efi")),
+            (r"/\EFI/y.efi.d/z", Some(r"\EFI/y.efi.d/z")),
+            (r"/\EFI\vmlinuz data", Some(r"\EFI\vmlinuz")),
+            (r"/\EFI\My Dir\x.efi", Some(r"\EFI\My")),
+            // A letter whose lower case is longer doesn't move the cut.
+            ("/\\\u{130}.efi00", Some("\\\u{130}.efi")),
+            (r"/\", Some(r"\")),
+            // Not a file.
+            (r"\EFI\x.efi", None),
+            ("/EFI/x.efi", None),
+            (r"/Pci(0x0)/File(\x.efi)", None),
+            ("/", None),
+            ("", None),
+        ] {
+            let line = format!("Boot0001* x\tHD(1,GPT,{ESP}){after}");
+            assert_eq!(
+                parse_verbose(&line),
+                [entry("0001", "x", Some(gpt(ESP)), want)],
+                "{after:?}"
+            );
+        }
+    }
+
+    // ---- efivarfs
+
+    const UBUNTU_GUID: &str = "bc000000-0000-4000-8000-000000000002";
+    const UBUNTU_FILE: &str = r"\EFI\ubuntu\shimx64.efi";
+
+    /// A real load option (ubuntu26-uefi's dump, redacted).
+    fn ubuntu() -> Vec<u8> {
+        let hex = "0100000062005500620075006e0074007500000004012a0001000000000800000000000000d8170000000000000000bc0000004080000000000000020202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400";
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
     #[test]
     fn load_option() {
-        let hex = "0100000062005500620075006e0074007500000004012a0001000000000800000000000000d8170000000000000000bc0000004080000000000000020202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400";
-        let raw: Vec<u8> = (0..hex.len() / 2)
-            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
-            .collect();
-        let e = from_load_option("0006", &raw).unwrap();
+        // autorewritten
+        let ubuntu = ubuntu();
+        let read = [from_load_option("00a6", &ubuntu).unwrap()];
         assert_eq!(
-            e,
-            Entry {
-                number: "0006".into(),
-                label: "Ubuntu".into(),
-                disk: Some(Disk::Gpt("bc000000-0000-4000-8000-000000000002".into())),
-                file: Some("\\EFI\\ubuntu\\shimx64.efi".into())
-            }
+            read,
+            [entry(
+                "00A6",
+                "Ubuntu",
+                Some(gpt(UBUNTU_GUID)),
+                Some(UBUNTU_FILE)
+            )]
         );
-        let v = [e];
-        assert_eq!(
-            matching(
-                &v,
-                &Disk::Gpt("BC000000-0000-4000-8000-000000000002".to_ascii_lowercase()),
-                "/EFI/Ubuntu/shimx64.efi"
-            )
-            .len(),
-            1
-        );
-        assert!(
-            matching(
-                &v,
-                &Disk::Gpt("bc000000-0000-4000-8000-000000000003".into()),
-                "\\EFI\\ubuntu\\shimx64.efi"
-            )
-            .is_empty()
-        );
+        let found = |guid| matching(&read, &gpt(guid), "/EFI/Ubuntu/shimx64.efi").len();
+        assert_eq!(found(UBUNTU_GUID), 1);
+        assert_eq!(found("bc000000-0000-4000-8000-000000000003"), 0);
+
+        assert_eq!(from_load_option("0006", &ubuntu[..40]), None);
+        assert_eq!(from_load_option("0006", &[]), None);
+    }
+
+    /// The partition by the hard-drive node's table format (1 MBR, 2 GPT) and
+    /// kind of signature (0 none, 1 an MBR's, 2 a GUID).
+    #[test]
+    fn load_option_partitions() {
+        // autorewritten
+        // Where the node has the partition's number, the format and the kind.
+        const PARTITION: usize = 24;
+        const FORMAT: usize = 60;
+        const KIND: usize = 61;
+        for (format, kind, want) in [
+            (2, 2, Some(gpt(UBUNTU_GUID))),
+            (2, 0, None),
+            (1, 1, Some(Disk::Mbr(0xbc00_0000, 3))),
+            (1, 2, None),
+            (1, 0, None),
+            (0, 2, None),
+        ] {
+            let mut raw = ubuntu();
+            raw[PARTITION] = 3;
+            raw[FORMAT] = format;
+            raw[KIND] = kind;
+            assert_eq!(
+                from_load_option("0006", &raw),
+                Some(entry("0006", "Ubuntu", want, Some(UBUNTU_FILE))),
+                "format {format}, signature {kind}"
+            );
+        }
     }
 
     /// efivarfs read from a directory: each Boot#### file is the 4-byte
-    /// attributes and the load option.
+    /// attributes and the load option.  The entries come by file name, whose
+    /// case counts (`000a` after `000B`).
     #[test]
     fn efivars_dir() {
-        let dir = std::env::temp_dir().join(format!("bko-holt-efidedupe-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let hex = "0100000062005500620075006e0074007500000004012a0001000000000800000000000000d8170000000000000000bc0000004080000000000000020202040434005c004500460049005c007500620075006e00740075005c007300680069006d007800360034002e0065006600690000007fff0400";
-        let mut raw = vec![7u8, 0, 0, 0];
-        raw.extend(
-            (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()),
-        );
-        std::fs::write(dir.join(format!("Boot000A-{}", efi::GLOBAL)), &raw).unwrap();
-        std::fs::write(
-            dir.join(format!("BootOrder-{}", efi::GLOBAL)),
-            [7u8, 0, 0, 0, 10, 0],
-        )
-        .unwrap();
-        std::fs::write(dir.join(format!("Boot0001-{}", efi::LOADER)), &raw).unwrap();
-        let v = efivars_entries(&dir);
-        std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(v.len(), 1, "{v:?}");
-        assert_eq!(v[0].number, "000A");
-        assert_eq!(v[0].file.as_deref(), Some("\\EFI\\ubuntu\\shimx64.efi"));
+        // autorewritten
+        let t = TempDir::new("efidedupe-efivars");
+        let var = |name: &str, vendor: &str, data: &[u8]| {
+            std::fs::write(t.path().join(format!("{name}-{vendor}")), data).unwrap();
+        };
+        let good = [&[7, 0, 0, 0], &ubuntu()[..]].concat();
+        let padded = |size| {
+            let mut data = good.clone();
+            data.resize(size, 0);
+            data
+        };
+        for name in ["Boot000a", "Boot000B", "Boot0002", "Boot000A"] {
+            var(name, efi::GLOBAL, &good);
+        }
+        var("Boot0010", efi::GLOBAL, &padded(1 << 20));
+        // Not the firmware's entries.
+        var("Boot0001", efi::LOADER, &good);
+        var("Boot0001", &efi::GLOBAL.to_ascii_uppercase(), &good);
+        var("BootOrder", efi::GLOBAL, &[7, 0, 0, 0, 10, 0]);
+        for name in ["boot0001", "Boot001", "Boot00001", "Boot000g", "xBoot0001"] {
+            var(name, efi::GLOBAL, &good);
+        }
+        // Entries that can't be read are left out, and the others stay.
+        var("Boot0003", efi::GLOBAL, &[7, 0, 0]);
+        var("Boot0004", efi::GLOBAL, &good[..40]);
+        var("Boot0005", efi::GLOBAL, &padded((1 << 20) + 1));
+        std::fs::create_dir(t.path().join(format!("Boot0006-{}", efi::GLOBAL))).unwrap();
+
+        let want = ["0002", "000A", "000B", "000A", "0010"]
+            .map(|n| entry(n, "Ubuntu", Some(gpt(UBUNTU_GUID)), Some(UBUNTU_FILE)));
+        assert_eq!(efivars_entries(t.path()), want);
+        assert_eq!(efivars_entries(&t.path().join("missing")), []);
+    }
+
+    // ---- the target partition
+
+    /// A disk with sectors of SS bytes, whose GPT has an ESP and a root
+    /// partition, 1 and 2.
+    fn gpt_disk(ss: usize) -> Vec<u8> {
+        // autorewritten
+        const ESP_TYPE: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        const LINUX_TYPE: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        let mut img = vec![0; 4 << 20];
+        let spec = GptSpec {
+            disk_guid: OTHER,
+            parts: vec![
+                (ESP_TYPE, ESP, 40, 99, 0, "EFI"),
+                (LINUX_TYPE, WIN, 100, 199, 0, "root"),
+            ],
+        };
+        write_gpt(&mut img, ss, &spec);
+        img
     }
 
     /// The entry's partition as the table on the target disk names it now:
@@ -619,60 +814,113 @@ mod tests {
     /// that can't be opened are errors (main warns and goes on).
     #[test]
     fn the_target_disks_partition() {
-        use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
-        let t = crate::testutil::TempDir::new("efidedupe-target");
-        let path = |n: &str| t.path().join(n).to_string_lossy().into_owned();
-        const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
-        const ESP_TYPE: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
-        for ss in [512usize, 4096] {
-            let mut img = vec![0u8; 4 << 20];
-            write_gpt(
-                &mut img,
-                ss,
-                &GptSpec {
-                    disk_guid: OTHER,
-                    parts: vec![
-                        (
-                            ESP_TYPE,
-                            "0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0",
-                            40,
-                            99,
-                            0,
-                            "EFI",
-                        ),
-                        (LINUX, WIN, 100, 199, 0, "root"),
-                    ],
-                },
-            );
-            let gpt = path(&format!("gpt{ss}.img"));
-            std::fs::write(&gpt, &img).unwrap();
-            assert_eq!(target_disk(&gpt, 1), Ok(Disk::Gpt(ESP.to_string())), "{ss}");
-            assert_eq!(target_disk(&gpt, 2), Ok(Disk::Gpt(WIN.to_string())), "{ss}");
-            assert_eq!(
-                target_disk(&gpt, 3),
-                Err(format!("{gpt}'s GPT has no partition 3")),
-                "{ss}"
-            );
+        // autorewritten
+        let t = TempDir::new("efidedupe-target");
+        let disk = |name: &str, img: &[u8]| {
+            let path = t.path().join(name);
+            std::fs::write(&path, img).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        for ss in [512, 4096] {
+            let dev = disk(&format!("gpt{ss}.img"), &gpt_disk(ss));
+            assert_eq!(target_disk(&dev, 1), Ok(gpt(ESP)), "{ss}");
+            assert_eq!(target_disk(&dev, 2), Ok(gpt(WIN)), "{ss}");
+            let lacks = format!("{dev}'s GPT has no partition 3");
+            assert_eq!(target_disk(&dev, 3), Err(lacks), "{ss}");
         }
-        let mut img = vec![0u8; 1 << 20];
-        mbr_entry(&mut img[..512], 0, 0x80, 0xef, 2048, 4096);
-        mbr_entry(&mut img[..512], 1, 0, 0x83, 6144, 4096);
+
+        // The protective MBR has a partition 1, this GPT none.
+        let mut img = vec![0; 1 << 20];
+        let no_parts = GptSpec {
+            disk_guid: OTHER,
+            parts: Vec::new(),
+        };
+        write_gpt(&mut img, 512, &no_parts);
+        let dev = disk("empty.img", &img);
+        let lacks = format!("{dev}'s GPT has no partition 1");
+        assert_eq!(target_disk(&dev, 1), Err(lacks));
+
+        // 2 is an extended partition, and 5 the logical one in it.
+        let mut img = vec![0; 1 << 20];
+        mbr_entry(&mut img, 0, 0x80, 0xef, 256, 256);
+        mbr_entry(&mut img, 1, 0, 0x05, 1024, 512);
+        mbr_entry(&mut img[1024 * 512..], 0, 0, 0x83, 64, 128);
         img[440..444].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
-        let mbr = path("mbr.img");
-        std::fs::write(&mbr, &img).unwrap();
-        assert_eq!(target_disk(&mbr, 1), Ok(Disk::Mbr(0x1234_abcd, 1)));
-        assert_eq!(target_disk(&mbr, 2), Ok(Disk::Mbr(0x1234_abcd, 2)));
-        assert_eq!(
-            target_disk(&mbr, 4),
-            Err(format!("{mbr} has no partition table with a partition 4"))
-        );
-        let blank = path("blank.img");
-        std::fs::write(&blank, vec![0u8; 1 << 20]).unwrap();
-        assert_eq!(
-            target_disk(&blank, 1),
-            Err(format!("{blank} has no partition table with a partition 1"))
-        );
-        let gone = path("gone.img");
-        assert!(target_disk(&gone, 1).is_err_and(|e| e.starts_with(&format!("{gone}: "))));
+        let dev = disk("mbr.img", &img);
+        for part in [1, 2, 5] {
+            assert_eq!(target_disk(&dev, part), Ok(Disk::Mbr(0x1234_abcd, part)));
+        }
+        let lacks = format!("{dev} has no partition table with a partition 4");
+        assert_eq!(target_disk(&dev, 4), Err(lacks));
+
+        let dev = disk("blank.img", &vec![0; 1 << 20]);
+        let lacks = format!("{dev} has no partition table with a partition 1");
+        assert_eq!(target_disk(&dev, 1), Err(lacks));
+
+        let dev = t.path().join("gone.img").to_string_lossy().into_owned();
+        let error = target_disk(&dev, 1).unwrap_err();
+        assert!(error.starts_with(&format!("{dev}: ")), "{error}");
+    }
+
+    /// A sector size that sysfs gives is the only one tried.  The images are
+    /// named as one of this machine's own disks, for sysfs goes by the name;
+    /// where there is none, there's nothing to check.
+    #[test]
+    fn the_sector_size_sysfs_gives() {
+        // autorewritten
+        let known = std::fs::read_dir("/sys/class/block")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|disk| {
+                let size = disk.path().join("queue/logical_block_size");
+                let size = std::fs::read_to_string(size).ok()?.trim().parse().ok()?;
+                Some((disk.file_name(), size))
+            });
+        let Some((name, ss @ (512 | 4096))) = known else {
+            return;
+        };
+        let t = TempDir::new("efidedupe-sysfs");
+        let path = t.path().join(name);
+        let dev = path.to_string_lossy();
+        std::fs::write(&path, gpt_disk(ss)).unwrap();
+        assert_eq!(target_disk(&dev, 2), Ok(gpt(WIN)));
+        let other = if ss == 512 { 4096 } else { 512 };
+        std::fs::write(&path, gpt_disk(other)).unwrap();
+        let lacks = format!("{dev} has no partition table with a partition 2");
+        assert_eq!(target_disk(&dev, 2), Err(lacks));
+    }
+
+    // ---- the command
+
+    /// Bad usage gives 2; a disk that can't be read or lacks the partition
+    /// gives 0.  Only what stops before NVRAM: past that, `main` would delete
+    /// this machine's own entries.
+    #[test]
+    fn exit_codes() {
+        // autorewritten
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            main(&args)
+        };
+        let t = TempDir::new("efidedupe-main");
+        let gone = t.path().join("gone.img");
+        let gone = gone.to_str().unwrap();
+        let disk = t.path().join("disk.img");
+        std::fs::write(&disk, gpt_disk(512)).unwrap();
+        let disk = disk.to_str().unwrap();
+
+        assert_eq!(run(&[]), 2);
+        assert_eq!(run(&[gone, "1"]), 2);
+        assert_eq!(run(&[gone, "1", SHIM, "--label"]), 2);
+        assert_eq!(run(&[gone, "1", SHIM, "--label", ""]), 2);
+        assert_eq!(run(&[gone, "1", SHIM, "--other", "y"]), 2);
+        assert_eq!(run(&[gone, "1", SHIM, "--label", "y", "z"]), 2);
+        assert_eq!(run(&[gone, "one", SHIM]), 2);
+        assert_eq!(run(&[gone, "-1", SHIM]), 2);
+
+        assert_eq!(run(&[gone, "1", SHIM]), 0);
+        assert_eq!(run(&[gone, "1", SHIM, "--label", "Puppy Linux"]), 0);
+        assert_eq!(run(&[disk, "3", SHIM]), 0);
     }
 }

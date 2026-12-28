@@ -70,6 +70,11 @@ pub(crate) fn be_dir(fam: Option<Family>) -> Option<&'static str> {
     }
 }
 
+/// Whether PATH is illumos' BE directory or under it.
+pub(crate) fn in_illumos_be_dir(path: &str) -> bool {
+    at_or_under(path, ILLUMOS_BE_DIR)
+}
+
 /// Which rule found a BE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rule {
@@ -136,7 +141,7 @@ impl BootEnv {
 
     /// Whether DS is the BE's root or one of its descendants.
     pub(crate) fn holds(&self, ds: &str) -> bool {
-        ds == self.dataset || ds.starts_with(&format!("{}/", self.dataset))
+        at_or_under(ds, &self.dataset)
     }
 }
 
@@ -453,12 +458,6 @@ pub(crate) fn bootfs_warning(tools: &Value, root: &str, src: &[BackupSource]) ->
     Some(format!(
         "ZFS pool {pool}: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key) and dump again to keep it the bootfs"
     ))
-}
-
-/// Whether PATH is illumos' BE directory or under it.
-pub(crate) fn in_illumos_be_dir(path: &str) -> bool {
-    path.strip_prefix(ILLUMOS_BE_DIR)
-        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// illumos' BEs, the booted one too, at paths under DIR; none when mnttab

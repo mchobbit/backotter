@@ -16,13 +16,10 @@ use std::os::unix::fs::FileExt;
 /// A raw device's size, where it reports none (Haiku's raw disks stat as
 /// empty): the end of what reads, found by halving.
 pub fn probe_size(path: &std::path::Path) -> Option<u64> {
-    let f = std::fs::File::open(path).ok()?;
+    let disk = std::fs::File::open(path).ok()?;
     probe_size_by(|sector| {
-        let mut b = [0u8; 512];
-        let at = sector
-            .checked_mul(512)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        f.read_at(&mut b, at).map(|n| n == 512)
+        let mut buf = [0; 512];
+        Ok(disk.read_at(&mut buf, sector * 512)? == buf.len())
     })
 }
 
@@ -32,27 +29,29 @@ pub fn probe_size(path: &std::path::Path) -> Option<u64> {
 /// sector further on reads: then it was a bad sector below the end, and the
 /// halving goes on from the one that read (`RustAudit1` H9-10).
 fn probe_size_by(reads: impl Fn(u64) -> std::io::Result<bool>) -> Option<u64> {
-    if !reads(0).unwrap_or(false) {
+    // autorewritten
+    let is_sound = |sector: u64| reads(sector).unwrap_or(false);
+    if !is_sound(0) {
         return None;
     }
-    let (mut lo, mut hi) = (0u64, 1u64 << 40);
-    while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2;
-        let next = match reads(mid) {
-            Ok(true) => Some(mid),
-            Ok(false) => None,
+    // `last` reads; `end` doesn't, or is past any disk (512 TiB).
+    let (mut last, mut end) = (0u64, 1u64 << 40);
+    while last + 1 < end {
+        let mid = last.midpoint(end);
+        let sound = match reads(mid) {
+            Ok(whole) => whole.then_some(mid),
             // Bad sectors come in runs: look 1, 2, 4, ... sectors on.
             Err(_) => (0..32)
-                .map(|k| mid + (1u64 << k))
-                .take_while(|s| *s < hi)
-                .find(|s| reads(*s).unwrap_or(false)),
+                .map(|k| mid + (1 << k))
+                .take_while(|&sector| sector < end)
+                .find(|&sector| is_sound(sector)),
         };
-        match next {
-            Some(s) => lo = s,
-            None => hi = mid,
+        match sound {
+            Some(sector) => last = sector,
+            None => end = mid,
         }
     }
-    Some((lo + 1) * 512)
+    Some((last + 1) * 512)
 }
 
 /// Where Haiku publishes disks that are no disk of this machine's: RAM
@@ -137,7 +136,9 @@ pub fn dev_name(spec: &str) -> Option<String> {
     let rest = rest.strip_suffix("/raw").unwrap_or(rest);
     if rest.is_empty()
         || rest == "raw"
-        || rest.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+        || rest
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
     {
         return None;
     }
@@ -619,7 +620,9 @@ mod tests {
         assert_eq!(parse_df(t).len(), 1);
         let got = parse_df_wrapped(t);
         assert_eq!(
-            got.iter().map(|m| (m.0.as_str(), m.2.as_str())).collect::<Vec<_>>(),
+            got.iter()
+                .map(|m| (m.0.as_str(), m.2.as_str()))
+                .collect::<Vec<_>>(),
             [
                 ("/boot", "/dev/disk/scsi/2/0/0/0"),
                 ("/boot/system/cache/tmp/bko-repo", "/dev/disk/scsi/2/3/0/0"),
@@ -638,8 +641,14 @@ mod tests {
             Some((8_388_096 * 2048, 7_038_887 * 2048, 7_038_887 * 2048))
         );
         assert_eq!(parse_df_volume(t, "/Data"), None);
-        assert_eq!(parse_df_volume(&t.replace("(7038887 blocks)", "(9388096 blocks)"), "/boot"), None);
-        assert_eq!(parse_df_volume(&t.replace(" Total Blocks", " Blocks"), "/boot"), None);
+        assert_eq!(
+            parse_df_volume(&t.replace("(7038887 blocks)", "(9388096 blocks)"), "/boot"),
+            None
+        );
+        assert_eq!(
+            parse_df_volume(&t.replace(" Total Blocks", " Blocks"), "/boot"),
+            None
+        );
         assert_eq!(parse_df_volume("", "/boot"), None);
     }
 

@@ -350,8 +350,9 @@ impl<'a> Reader<'a> {
         char::from_u32(u32::from_str_radix(digits, 16).ok()?)
     }
 
-    /// A boolean, number or symbol: all up to white space, a bracket, a
-    /// string or a comment.  None when that is nothing.
+    /// A boolean, number or symbol: all up to white space, a bracket, a `"`
+    /// or a `;`.  A `#` ends none: `a#|b|#` is one symbol, without a comment.
+    /// None when that is nothing.
     fn atom(&mut self) -> Option<Sx> {
         // autorewritten
         let atom = self.take_until(|c| {

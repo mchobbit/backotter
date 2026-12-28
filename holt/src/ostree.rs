@@ -234,8 +234,9 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
     let stateroot = booted.as_deref().and_then(deployment_of).map(|(s, _)| s);
 
     // The order in which the dump looks at the system is fixed.  It is the
-    // warnings' too: each of these but `boot_links` may warn of a file too
-    // large to read.
+    // warnings' too: `deployments`, `loader_entries` and `grubenv` may warn of
+    // a file too large to read; what `prepare_root` and `repo_config` can't
+    // read is in `unread`, warned of after them.
     let deployments = deployments(sys, phys, booted.as_deref());
     let entries = loader_entries(sys, phys);
     let boot_links = boot_links(sys, phys);

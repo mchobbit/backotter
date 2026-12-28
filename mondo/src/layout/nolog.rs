@@ -381,7 +381,8 @@ fn place(
 ) -> Result<Vec<Part>, Refusal> {
     // autorewritten
     let too_big = || needs_log(&format!("the sizes on {disk} are too big for any disk"));
-    // Each starts on a multiple of 1 MiB, the first at 1 MiB.
+    // Without an answer, each starts on the next multiple of 1 MiB after the
+    // one before it, the first at 1 MiB.  An answered start is taken as it is.
     let step = MIB / sector;
     let mut next = step;
     let mut before = 0;

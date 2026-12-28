@@ -54,6 +54,8 @@ pub const STORE_JSON: &str = "store.json";
 pub const README: &str = "README.txt";
 pub const MACHINES: &str = "machines";
 pub const REPO: &str = "repo";
+/// A repository being made.
+const REPO_NEW: &str = "repo.new";
 pub const BACKUPS_TXT: &str = "backups.txt";
 pub const EXCLUDED_TXT: &str = "excluded.txt";
 pub const LOGS: &str = "logs";
@@ -410,6 +412,101 @@ impl Machine {
     pub fn has_repo(&self) -> Result<bool, String> {
         let repo = self.repo_path();
         Ok(files::is_dir(&repo)? && files::is_file(&repo.join("config"))?)
+    }
+
+    /// `has_repo`, for a caller that makes one where there is none.
+    ///
+    /// # Errors
+    ///
+    /// `has_repo`'s; or there is no `config`, and the folder holds something
+    /// else of a repository: backups may be in it, and a new one made there
+    /// would end them.
+    pub fn repo_or_room(&self) -> Result<bool, String> {
+        if self.has_repo()? {
+            return Ok(true);
+        }
+        let repo = self.repo_path();
+        if !files::is_dir(&repo)? {
+            return Ok(false);
+        }
+        let mut left = vec![repo.clone()];
+        while let Some(d) = left.pop() {
+            let cant = |e| format!("{} can't be read: {e}", d.display());
+            for e in std::fs::read_dir(&d).map_err(cant)? {
+                let e = e.map_err(cant)?;
+                if !e.file_type().map_err(cant)?.is_dir() {
+                    return Err(format!(
+                        "{STORE}/{MACHINES}/{}/{REPO} on the stick holds something of this PC's backups ({}), but its file config is missing.  They can't be opened for now, and nothing is written over them.  To start anew and keep them, rename that folder on another computer",
+                        self.id,
+                        e.path().strip_prefix(&repo).unwrap_or(&e.path()).display()
+                    ));
+                }
+                left.push(e.path());
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the repository holds no backup at all: its first one was cut
+    /// off.
+    ///
+    /// # Errors
+    ///
+    /// It can't be told.
+    pub fn no_backup_yet(&self) -> Result<bool, String> {
+        let d = self.repo_path().join("snapshots");
+        if !files::is_dir(&d)? {
+            return Ok(false);
+        }
+        let mut l = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        Ok(l.next().is_none())
+    }
+
+    /// Away with a repository that holds no backup: `new_repo` clears it.
+    ///
+    /// # Errors
+    ///
+    /// It may hold one, and is as it was; or it can't be moved.
+    pub fn start_anew(&self) -> Result<(), String> {
+        if !self.no_backup_yet()? {
+            return Err("there may be a backup in this PC's store".into());
+        }
+        let new = self.new_repo()?;
+        std::fs::rename(self.repo_path(), &new).map_err(|e| format!("{}: {e}", new.display()))?;
+        files::sync_dir(&self.path)
+    }
+
+    /// Where a new repository is made, before `keep_new_repo`: what a run
+    /// that was cut off left there holds no backup, and goes.
+    ///
+    /// # Errors
+    ///
+    /// It can't be cleared.
+    pub fn new_repo(&self) -> Result<PathBuf, String> {
+        let p = self.path.join(REPO_NEW);
+        if files::is_dir(&p)? {
+            std::fs::remove_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        Ok(p)
+    }
+
+    /// The one made at `new_repo` in its place, whole: `repo/` never has keys
+    /// and no config.
+    ///
+    /// # Errors
+    ///
+    /// It isn't whole, or can't be moved.
+    pub fn keep_new_repo(&self) -> Result<(), String> {
+        let (new, repo) = (self.path.join(REPO_NEW), self.repo_path());
+        if !files::is_file(&new.join("config"))? {
+            return Err("the new store has no config".into());
+        }
+        if files::is_dir(&repo)? {
+            // (Folders without a file: `repo_or_room` has looked.)
+            std::fs::remove_dir_all(&repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+        }
+        std::fs::rename(&new, &repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+        files::sync_dir(&self.path)
     }
 
     /// backups.txt, written anew from the repository's SNAPS.  HOSTNAME: the

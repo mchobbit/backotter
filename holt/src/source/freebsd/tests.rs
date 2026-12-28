@@ -866,6 +866,8 @@ fn a_degraded_pool_is_opened_with_a_warning() {
         (d.get_str("kind"), d.get_str("name"), d.get_str("health")),
         (Some("zfs"), Some("zroot"), Some("DEGRADED"))
     );
+    // (The stick's backup reads it: stick/backup/tests.rs.)
+    crate::testutil::golden_json("source-freebsd", "degraded", d);
     let v = &d.arr_at(&["vdevs"])[1];
     assert_eq!(
         (v.get_str("vdev"), v.get_str("state")),

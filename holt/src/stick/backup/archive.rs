@@ -11,7 +11,35 @@ pub(super) struct Unread {
     /// It isn't in the backup at all; else only some of its metadata is
     /// missing.
     pub lost: bool,
+    /// rustic-bko doesn't count it, and ends with 0 all the same.
+    pub uncounted: bool,
 }
+
+/// What stands for the path when rustic-bko names none.
+const UNNAMED: &str = "(a file rustic-bko didn't name)";
+/// The same for a warning that this program doesn't know.
+const WARNS: &str = "rustic-bko warns";
+/// The starts of the warnings that mean nothing is missing: about the
+/// backups on the stick, which are only looked at for what needn't be stored
+/// again, the names of owners (their numbers are saved), the clock, or what
+/// an error of its own follows.  Every other warning counts as something
+/// missing: one that isn't known must never end in a PASS.
+const HARMLESS: &[&str] = &[
+    "using no ",
+    "error determining backup size",
+    "error getting group from gid ",
+    "error getting user from uid ",
+    "error: archival ",
+    "error: scan ",
+    "Error in cache backend ",
+    "ignoring error reading parent snapshot",
+    "ignoring error when loading parent tree ",
+    "ignoring parent node ",
+    "missing blobs in index for unchanged file ",
+    "couldn't get elapsed time ",
+    "no system time zone",
+    "paths of PATH_MAX bytes or more can't be reached",
+];
 
 /// What rustic-bko's standard error ERR, under --json-progress, says it
 /// couldn't read of the tree at AT.
@@ -22,30 +50,36 @@ pub(super) fn unread(err: &str, at: &str) -> Vec<Unread> {
             Ok(v) if v.get_str("message_type") == Some("error") => {
                 let said = v.str_at(&["error", "message"]).unwrap_or("");
                 let item = v.get_str("item").unwrap_or("");
-                Some((item.to_string(), last_cause(said), true))
+                Some(Unread {
+                    path: item.to_string(),
+                    why: last_cause(said),
+                    lost: true,
+                    uncounted: false,
+                })
             }
             Ok(_) => None,
             Err(_) => warned(l),
         };
-        let Some((path, why, lost)) = one else {
+        let Some(mut u) = one else {
             continue;
         };
-        let path = match path.strip_prefix(at) {
+        u.path = match u.path.strip_prefix(at) {
             Some("") => "/".to_string(),
             Some(r) if r.starts_with('/') => r.to_string(),
-            _ if path.is_empty() => "(a file rustic-bko didn't name)".into(),
+            _ if u.path.is_empty() => UNNAMED.into(),
             // (A folder above the tree: nothing of the backup's.)
-            _ if at.starts_with(path.trim_end_matches('/')) => continue,
-            _ => path,
+            _ if !u.lost && at.starts_with(u.path.trim_end_matches('/')) => continue,
+            _ => u.path,
         };
-        let why: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
-        match out.iter_mut().find(|u| u.path == path) {
-            Some(u) if lost && !u.lost => (u.why, u.lost) = (why, true),
-            Some(u) if u.lost == lost && !u.why.contains(&why) => {
-                u.why = format!("{}; {why}", u.why);
+        u.why = u.why.split_whitespace().collect::<Vec<_>>().join(" ");
+        let named = u.path != UNNAMED && u.path != WARNS;
+        match out.iter_mut().find(|o| named && o.path == u.path) {
+            Some(o) if u.lost && !o.lost => *o = u,
+            Some(o) if o.lost == u.lost && !o.why.contains(&u.why) => {
+                o.why = format!("{}; {}", o.why, u.why);
             }
             Some(_) => {}
-            None => out.push(Unread { path, why, lost }),
+            None => out.push(u),
         }
     }
     out
@@ -59,26 +93,72 @@ fn last_cause(said: &str) -> String {
     s.trim().to_string()
 }
 
-/// A line of the log about metadata that wasn't saved: the path, and why.
-fn warned(line: &str) -> Option<(String, String, bool)> {
+/// A `[WARN]` line of the log: what it says is missing, if anything.
+fn warned(line: &str) -> Option<Unread> {
     let l = line.split_once("[WARN] ")?.1;
+    let l = l.strip_prefix("- ").unwrap_or(l);
+    if let Some(u) = vanished(l) {
+        return Some(u);
+    }
+    if let Some((path, why)) = metadata(l) {
+        return Some(Unread {
+            path,
+            why,
+            lost: false,
+            uncounted: false,
+        });
+    }
+    let harmless = HARMLESS.iter().any(|h| l.starts_with(h)) || l.contains("times are in UTC");
+    (!harmless).then(|| Unread {
+        path: WARNS.into(),
+        why: l.to_string(),
+        lost: false,
+        uncounted: true,
+    })
+}
+
+/// A name in a folder of which rustic-bko then found no file: it says so,
+/// saves nothing of it, and ends with 0.  On a system in use that is a file
+/// just deleted; here nothing is, so its folder is damaged.
+fn vanished(l: &str) -> Option<Unread> {
+    let r = l.strip_prefix("ignoring error: ")?;
+    let named = [
+        ("directory entry `", "` to a backup source entry"),
+        ("source path `", "`. (kind:"),
+    ]
+    .iter()
+    .find_map(|(a, b)| Some(r.split_once(a)?.1.split_once(b)?.0));
+    Some(Unread {
+        path: named.unwrap_or("").to_string(),
+        why: if r.contains("(os error 2)") {
+            "its folder has the name, and there is no such file".into()
+        } else {
+            r.to_string()
+        },
+        lost: true,
+        uncounted: true,
+    })
+}
+
+/// A line about metadata that wasn't saved: the path, and why.
+fn metadata(l: &str) -> Option<(String, String)> {
     let split = |s: &str| {
         s.split_once(": ")
             .map(|(p, w)| (p.to_string(), w.to_string()))
     };
     if let Some(r) = l.strip_suffix(", saved without its metadata") {
         let (p, w) = split(r)?;
-        return Some((p, format!("saved without its metadata: {w}"), false));
+        return Some((p, format!("saved without its metadata: {w}")));
     }
     if let Some(p) = l.strip_suffix(" is not a directory, saved without its metadata") {
         let w = "saved without its metadata: it isn't a folder";
-        return Some((p.to_string(), w.into(), false));
+        return Some((p.to_string(), w.into()));
     }
     if let Some(r) = l.strip_prefix("ignoring extended attribute ") {
         let (name, rest) = r.split_once(" of /")?;
         let (p, w) = split(rest)?;
         let w = format!("saved without its extended attribute {name}: {w}");
-        return Some((format!("/{p}"), w, false));
+        return Some((format!("/{p}"), w));
     }
     if let Some(r) = l.strip_prefix("ignoring error obtaining xargs: ") {
         // Error getting xattrs for `"PATH"`: `Os { ... message: "..." }`
@@ -86,12 +166,12 @@ fn warned(line: &str) -> Option<(String, String, bool)> {
         let w = r.rsplit_once("message: \"").map_or(r, |(_, m)| m);
         let w = w.trim_end_matches(['`', '}', ' ', '"']);
         let w = format!("saved without its extended attributes: {w}");
-        return Some((p.replace("\\\"", "\"").replace("\\\\", "\\"), w, false));
+        return Some((p.replace("\\\"", "\"").replace("\\\\", "\\"), w));
     }
     for what in ["file flags", "attributes"] {
         if let Some(r) = l.strip_prefix(&format!("ignoring {what} of ")) {
             let (p, w) = split(r)?;
-            return Some((p, format!("saved without its {what}: {w}"), false));
+            return Some((p, format!("saved without its {what}: {w}")));
         }
     }
     None
@@ -104,30 +184,6 @@ pub(super) fn saved(out: &str) -> Option<String> {
         .filter_map(|l| json::parse(l).ok())
         .rfind(|v| v.get_str("message_type") == Some("summary"))
         .and_then(|v| v.get_str("snapshot_id").map(str::to_string))
-}
-
-/// The newest snapshot's size in OUT, `snapshots --json`'s output.
-pub(super) fn last_size(out: &str) -> Option<u64> {
-    fn walk<'a>(v: &'a Value, best: &mut Option<(&'a str, u64)>) {
-        if let (Some(t), Some(n)) = (
-            v.get_str("time"),
-            v.u64_at(&["summary", "total_bytes_processed"]),
-        ) {
-            if best.is_none_or(|(b, _)| t > b) {
-                *best = Some((t, n));
-            }
-        }
-        for x in v.as_array().into_iter().flatten() {
-            walk(x, best);
-        }
-        for (_, x) in v.as_object().into_iter().flatten() {
-            walk(x, best);
-        }
-    }
-    let v = json::parse(out).ok()?;
-    let mut best = None;
-    walk(&v, &mut best);
-    best.map(|(_, n)| n)
 }
 
 /// How many entries the snapshot ID in OUT lacks something of, by its own

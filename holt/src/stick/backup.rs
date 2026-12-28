@@ -16,11 +16,12 @@ mod room;
 mod tests;
 
 use super::slice4::{Free, WIPE_FLAG};
+use crate::backupstore::snaps::Snapshot;
 use crate::backupstore::{self as store, Excluded, Machine, snaps, system};
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
 use archive::Unread;
-use room::Folder;
+use room::{Adds, Folder};
 use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "Usage: bko-stick-backup [--dry-run] [--exclude FOLDER]...
@@ -156,6 +157,8 @@ impl Ran {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Show<'a> {
     No,
+    /// Nor stopped by a stop signal: a short look after one.
+    Last,
     Yes,
     /// It reads the PC's tree, but for what is in these folders, and doesn't
     /// say how much that is.
@@ -175,7 +178,15 @@ trait Pc {
     /// A line typed after PROMPT; None at its end, or once a stop came.
     fn ask(&mut self, prompt: &str) -> Option<String>;
     /// The same, never shown or logged.
-    fn ask_secret(&mut self, prompt: &str) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// It isn't UTF-8, as rustic-bko wants a password: changed, it would be
+    /// another one.
+    fn ask_secret(&mut self, prompt: &str) -> Result<Option<String>, String>;
+    /// Whether the person types on this PC's own screen, with the stick's
+    /// keyboard layout.
+    fn on_console(&self) -> bool;
     /// The stop signal that came.
     fn stopped(&self) -> Option<&'static str>;
     fn now(&self) -> u64;
@@ -207,6 +218,8 @@ trait Pc {
     fn reopen(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
+    /// After it: what the stick has still in its own memory, written.
+    fn flush(&mut self) -> Result<(), String>;
     /// Whether the stick was pulled out.
     fn stick_gone(&self) -> bool;
     /// Where partition 4 is mounted.
@@ -306,14 +319,23 @@ struct Found {
     /// Why a restore refuses this layout, and what it asks.
     refused: Vec<String>,
     asks: Vec<String>,
+    /// Datasets that hold no files.
+    empty: usize,
+    /// What the PC's files take.
     used: u64,
     free: Option<Free>,
     /// The PC has backups on the stick already.
     again: bool,
     /// `snapshots --json` before this run.
     before: String,
-    /// The newest snapshot's size.
+    /// What the newest backup's files took.
     last: Option<u64>,
+    /// What a run that was cut off stored.
+    stored: u64,
+    /// It was this PC's first: there is no backup yet.
+    none_yet: bool,
+    /// So all of it goes, to make room.
+    anew: bool,
     since: Option<String>,
     home: String,
     exclude: Vec<Excluded>,
@@ -334,11 +356,15 @@ impl Default for Found {
             degraded: Vec::new(),
             refused: Vec::new(),
             asks: Vec::new(),
+            empty: 0,
             used: 0,
             free: None,
             again: false,
             before: String::new(),
             last: None,
+            stored: 0,
+            none_yet: false,
+            anew: false,
             since: None,
             home: String::new(),
             exclude: Vec::new(),
@@ -363,6 +389,10 @@ struct Run<'a> {
     f: Found,
     /// Partition 4 has been written to.
     wrote: bool,
+    /// The files are being stored.
+    storing: bool,
+    /// The backup is read back, and marked as checked.
+    marked: bool,
     /// This run's folder on the stick.
     logs: Option<PathBuf>,
     /// What the finished backup lacks, a line each, beside `exclude`.
@@ -378,6 +408,8 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
         o,
         f: Found::default(),
         wrote: false,
+        storing: false,
+        marked: false,
         logs: None,
         missing: Vec::new(),
         warnings: Vec::new(),
@@ -441,6 +473,17 @@ impl Run<'_> {
         self.look_at_store()?;
         self.go_on()?;
         self.leave_out()?;
+        // What the first run stored may be just what is left out now: with
+        // little room it goes, as nothing else ever takes it away.
+        let all = Adds {
+            stored: 0,
+            ..self.adds()
+        };
+        let f = &mut self.f;
+        f.anew = f.none_yet
+            && f.stored > 0
+            && !f.exclude.is_empty()
+            && f.free.is_some_and(|n| room::short(n, all).is_some());
         // (After it: a stick that is too small says so first.)
         if !self.f.again && !self.o.dry {
             self.new_password()?;
@@ -480,15 +523,19 @@ impl Run<'_> {
         }
         for u in d.arr_at(&["unmounted"]) {
             let s = |k| u.get_str(k).unwrap_or("").to_string();
-            let g = Gap {
+            let mut g = Gap {
                 kind: s("kind"),
                 name: s("name"),
                 why: s("why"),
                 bytes: u.get_u64("size_bytes").filter(|n| *n > 0),
                 partial: u.get_bool("partial") == Some(true),
             };
+            // (W15: whatever the opener thinks of a partition, one that the
+            // person had to name makes the backup PARTIAL.)
+            g.partial |= g.kind == "partition";
             if g.kind == "dataset" && !g.partial {
                 // (Nothing is missing: it holds no files, such as zroot/usr.)
+                f.empty += 1;
                 self.pc.log(&format!("not mounted: {}: {}", g.name, g.why));
             } else {
                 f.gaps.push(g);
@@ -596,18 +643,20 @@ impl Run<'_> {
     fn in_store(&mut self) -> R<()> {
         let m = store::Store::look(&self.pc.top(), &self.f.id)?;
         let Some(m) = m else { return Ok(()) };
-        if !m.has_repo()? {
+        if !m.repo_or_room()? {
             return Ok(());
         }
         self.f.again = true;
         self.f.exclude = m.excluded().unwrap_or_default();
         let p = match &self.o.password_file {
             Some(p) => self.pc.password_of(p)?,
-            None => self
-                .pc
-                .ask_secret("The password of this PC's backups on the stick: ")
-                .filter(|p| !p.is_empty())
-                .ok_or("no password was typed")?,
+            None => {
+                self.keyboard();
+                self.pc
+                    .ask_secret("The password of this PC's backups on the stick: ")?
+                    .filter(|p| !p.is_empty())
+                    .ok_or("no password was typed")?
+            }
         };
         self.pc.keep_password(&p)?;
         self.pc.say("Opening this PC's backups with it");
@@ -625,15 +674,37 @@ impl Run<'_> {
             });
         }
         let list = snaps::parse(&ran.out)?;
-        self.f.last = archive::last_size(&ran.out);
         self.f.before = ran.out;
+        self.f.stored = room::cut_off(&repo).iter().map(|(_, n)| n).sum();
+        self.f.none_yet = list.is_empty() && m.no_backup_yet()?;
         if let Some(s) = snaps::newest_checked(&list) {
-            let arg = format!("{}:/.bko-holt/system.json", s.id);
-            let ran = self.pc.rustic(&repo, &["dump".into(), arg], Show::No);
-            let doc = (ran.code == Some(0)).then(|| crate::json::parse(&ran.out).ok());
-            self.f.since = system::layouts_since(&list, doc.flatten().as_ref(), &s.id);
+            let doc = self.system_of(&repo, &s.id);
+            self.f.since = system::layouts_since(&list, doc.as_ref(), &s.id);
+        }
+        // (What rustic-bko counted in a snapshot is no measure for what the
+        // files take: on ZFS they are compressed.  Without the size noted, the
+        // room for a whole backup is asked for.)
+        if let Some(s) = list.last() {
+            let doc = self.system_of(&repo, &s.id);
+            self.f.last = doc.as_ref().and_then(system::used);
         }
         Ok(())
+    }
+
+    /// The snapshot ID's system.json.
+    fn system_of(&mut self, repo: &Path, id: &str) -> Option<Value> {
+        let arg = format!("{id}:/.bko-holt/system.json");
+        let ran = self.pc.rustic(repo, &["dump".into(), arg], Show::No);
+        let doc = (ran.code == Some(0)).then(|| crate::json::parse(&ran.out).ok());
+        doc.flatten()
+    }
+
+    /// Which keys the password is typed with, as Linux's stick says it.
+    fn keyboard(&mut self) {
+        if self.pc.on_console() {
+            self.pc
+                .say("The keyboard is the US layout (type the password with it).");
+        }
     }
 
     fn new_password(&mut self) -> R<()> {
@@ -646,12 +717,13 @@ impl Run<'_> {
             .say("Choose a password for this PC's backups.  They are encrypted with it.");
         self.pc
             .say("If you lose it, nobody can read them, and nobody can recover it.");
+        self.keyboard();
         for _ in 0..3 {
             let mut ask = |p: &str| {
                 self.pc
-                    .ask_secret(p)
+                    .ask_secret(p)?
                     .filter(|p| !p.is_empty())
-                    .ok_or("no password was typed")
+                    .ok_or("no password was typed".to_string())
             };
             let a = ask("New password: ")?;
             if a == ask("The same again: ")? {
@@ -691,7 +763,10 @@ impl Run<'_> {
                 ));
             };
             let e = Excluded::new(&f.path, f.bytes)?;
-            if !self.f.exclude.contains(&e) {
+            // One inside another goes with it, and is counted once.
+            let in_one = |a: &Excluded, b: &Excluded| room::within(a.path(), b.path());
+            if !self.f.exclude.iter().any(|o| in_one(&e, o)) {
+                self.f.exclude.retain(|o| !in_one(o, &e));
                 self.f.exclude.push(e);
             }
         }
@@ -723,9 +798,7 @@ impl Run<'_> {
         let Some(free) = self.f.free else {
             return Err("how much room the stick has can't be told".into());
         };
-        let out = |s: &Self| s.f.exclude.iter().map(Excluded::bytes).sum::<u64>();
-        while let Some(why) = room::short(free, self.f.used.saturating_sub(out(self)), self.f.last)
-        {
+        while let Some(why) = room::short(free, self.adds()) {
             self.pc.say(&format!("It may not fit: {why}."));
             self.pc
                 .say("(What compression saves isn't counted, so it may fit all the same.)");
@@ -734,18 +807,18 @@ impl Run<'_> {
                 break;
             }
             let all = list(self);
-            let used = self.f.used.saturating_sub(out(self));
+            let without = |f: &Folder| Adds {
+                used: self.saves().saturating_sub(f.bytes),
+                ..self.adds()
+            };
             let taken = |f: &Folder| {
-                let within = |a: &str, b: &str| {
-                    a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
-                };
                 (self.f.exclude.iter())
-                    .any(|e| within(&f.path, e.path()) || within(e.path(), &f.path))
+                    .any(|e| room::within(&f.path, e.path()) || room::within(e.path(), &f.path))
             };
             let fits: Vec<Folder> = all
                 .iter()
                 .filter(|f| !taken(f))
-                .filter(|f| room::short(free, used.saturating_sub(f.bytes), self.f.last).is_none())
+                .filter(|f| room::short(free, without(f)).is_none())
                 .cloned()
                 .collect();
             let names: Vec<String> = fits
@@ -808,6 +881,7 @@ impl Run<'_> {
 
     /// The confirm screen (W1, W2, W4, W5, W12 to W14, W16, W17, N3).
     fn confirm(&mut self) {
+        let old_restore = self.pc.tree().exists("/.bko-holt");
         let f = &self.f;
         let mut t: Vec<String> = vec![
             String::new(),
@@ -842,18 +916,29 @@ impl Run<'_> {
         } else {
             "This is this PC's first backup on this stick."
         };
-        list(
-            "",
-            vec![
-                kind.into(),
-                format!(
-                    "This PC's files take {}; the stick has room for {}.",
-                    size(f.used),
-                    f.free.map_or("?".into(), |f| size(f.bytes))
-                ),
-                "How long it takes depends on the stick: that is measured first, and said.".into(),
-            ],
+        let mut about = vec![
+            kind.into(),
+            format!(
+                "This PC's files take {}; the stick has room for {}.",
+                size(f.used),
+                f.free.map_or("?".into(), |f| size(f.bytes))
+            ),
+        ];
+        if f.anew {
+            about.push(format!(
+                "This PC's first backup was cut off, so there is none yet.  The {} that it stored is removed, to make room.",
+                size(f.stored)
+            ));
+        } else if f.stored > 0 {
+            about.push(format!(
+                "An earlier backup was cut off.  The {} that it stored is used again.",
+                size(f.stored)
+            ));
+        }
+        about.push(
+            "How long it takes depends on the stick: that is measured first, and said.".into(),
         );
+        list("", about);
         let warn: Vec<String> = f
             .degraded
             .iter()
@@ -878,6 +963,18 @@ impl Run<'_> {
         let mut never: Vec<String> = (f.gaps.iter().filter(|g| !g.partial))
             .map(|g| format!("{} ({})", g.why, g.name))
             .collect();
+        match f.empty {
+            0 => {}
+            1 => never.push(
+                "1 ZFS dataset that isn't mounted and holds no files (the log names it)".into(),
+            ),
+            n => never.push(format!(
+                "{n} ZFS datasets that aren't mounted and hold no files (the log names them)"
+            )),
+        }
+        if old_restore {
+            never.push("the folder /.bko-holt, which an older backup or restore left on this PC (a restore makes its own)".into());
+        }
         never.push("sockets, and what is in swap".into());
         list("Never saved, and that is no fault:", never);
         list(
@@ -922,17 +1019,24 @@ impl Run<'_> {
         self.how_long()?;
         let repo = m.repo_path();
         // (Partition 4 may have been made anew, or taken over, since.)
-        if !m.has_repo()? {
-            if self.f.again {
+        if self.f.anew {
+            m.start_anew()?;
+        }
+        if m.repo_or_room()? {
+            self.use_again(&repo)?;
+        } else {
+            if self.f.again && !self.f.anew {
                 return Err("this PC's backups aren't where they were a moment ago".into());
             }
             self.pc
                 .say("Making the encrypted store for this PC's backups");
-            self.must(&repo, "init", "the store can't be made")?;
+            let new = m.new_repo()?;
+            self.must(&new, "init", "the store can't be made")?;
+            m.keep_new_repo()?;
         }
         let json = self.system_json(&m, now)?;
         let first = self.save(&repo, &json)?;
-        let list = self.list(&repo)?;
+        let list = self.list(&repo, Show::No)?;
         m.record_unchecked(&list, &first, self.f.host.as_deref())?;
         self.keep_log();
         self.check(&repo, &first, &json)?;
@@ -940,14 +1044,47 @@ impl Run<'_> {
         Ok(end)
     }
 
+    /// What a run that was cut off stored, made fit for use: rustic-bko lists
+    /// packs every few minutes only, and stores again what isn't listed.
+    fn use_again(&mut self, repo: &Path) -> R<()> {
+        let left = room::cut_off(repo);
+        if left.is_empty() {
+            return Ok(());
+        }
+        let n = size(left.iter().map(|(_, n)| n).sum());
+        self.pc.say(&format!("An earlier backup was cut off: looking through the {n} that it stored, to use them again"));
+        for (p, _) in &left {
+            self.go_on()?;
+            if room::whole(p) {
+                continue;
+            }
+            // Not finished: out of the way, where nothing takes it for good.
+            let name = p.file_name().unwrap_or_default();
+            let aside = repo.with_file_name("cut-off");
+            let r =
+                std::fs::create_dir_all(&aside).and_then(|()| std::fs::rename(p, aside.join(name)));
+            let what = format!("{} isn't whole", p.display());
+            match r {
+                Ok(()) => self
+                    .pc
+                    .log(&format!("{what}: moved to {}", aside.display())),
+                Err(e) => return Err(format!("{what}, and can't be moved away: {e}")),
+            }
+        }
+        // (It only adds them to the list.  Should it fail, they are stored
+        // again, as without it.)
+        self.pc.rustic(repo, &words("repair index"), Show::No);
+        self.go_on()
+    }
+
     /// The stick's speed, and what it means (W22).
     fn how_long(&mut self) -> R<()> {
         self.pc.say("Measuring how fast the stick writes");
         let speed = self.pc.speed()?.max(1);
         self.go_on()?;
-        let new = room::need(self.saves(), self.f.last) - 4 * room::GIB;
+        let new = self.adds().bytes();
         self.pc.say(&format!(
-            "The stick writes {} a second: saving up to {} takes at most about {}.  Then all of it is read back, which takes more time.",
+            "The stick writes {} a second: saving up to {} takes about {}.  Then all of it is read back, which takes more time.",
             size(speed),
             size(new),
             archive::time(new / speed)
@@ -962,6 +1099,14 @@ impl Run<'_> {
     fn saves(&self) -> u64 {
         let out: u64 = self.f.exclude.iter().map(Excluded::bytes).sum();
         self.f.used.saturating_sub(out)
+    }
+
+    fn adds(&self) -> Adds {
+        Adds {
+            used: self.saves(),
+            last: self.f.last,
+            stored: if self.f.anew { 0 } else { self.f.stored },
+        }
     }
 
     fn system_json(&mut self, m: &Machine, now: u64) -> R<String> {
@@ -995,6 +1140,7 @@ impl Run<'_> {
                 repo_url: &url,
                 repo_id: conf.get_str("id"),
                 sequence: count + 1,
+                used: Some(self.saves()),
                 layouts_since: f.since.as_deref(),
                 written: now,
                 written_by: &by,
@@ -1053,7 +1199,7 @@ impl Run<'_> {
             }
         }
         if tree.exists("/.bko-holt") {
-            self.pc.say("Note: this PC has a folder /.bko-holt of its own, left by an older backup or restore.  It is left out, as a restore leaves it out.");
+            // (The confirm screen says so.)
             globs.push(lit("/.bko-holt"));
         }
         for g in globs {
@@ -1075,12 +1221,15 @@ impl Run<'_> {
         skip.push(PathBuf::from(format!("{at}/.bko-holt")));
         // (On FreeBSD it doesn't count them first: on a system in use that
         // would change the access times that it saves.  Here all is read-only.)
+        let before = room::cut_off(repo);
+        self.storing = true;
         let ran = self.pc.rustic(repo, &a, Show::Tree(&skip));
         self.keep("rustic-backup.log", &ran.err);
         self.go_on()?;
         if !matches!(ran.code, Some(0 | 3)) {
-            return Err(self.why_failed(&ran));
+            return Err(self.why_failed(&ran, repo, &before));
         }
+        self.storing = false;
         let unread = archive::unread(&ran.err, &at);
         let id = archive::saved(&ran.out)
             .filter(|i| snaps::is_id(i))
@@ -1091,18 +1240,25 @@ impl Run<'_> {
         Ok(id)
     }
 
-    /// Why a backup failed, with what to do about it.
-    fn why_failed(&mut self, ran: &Ran) -> String {
+    /// Why a backup failed, with what to do about it.  BEFORE: the packs that
+    /// no backup uses, from before this run.
+    fn why_failed(&mut self, ran: &Ran, repo: &Path, before: &[(PathBuf, u64)]) -> String {
         let full = self
             .pc
             .free()
             .is_some_and(|f| f.bytes < 64 << 20 || f.inodes < 16)
             || ran.err.contains("No space left on device");
         if full {
-            let n = size(room::need(self.saves(), self.f.last));
-            return format!(
-                "the stick is full.  This backup may need {n}.  Use a larger stick, or leave a folder out (--exclude FOLDER)"
-            );
+            // The packs this run couldn't finish: of no use to any backup, and
+            // the next run needs some room to begin at all.
+            let new = room::cut_off(repo);
+            for p in new.iter().filter(|p| !before.contains(p)).map(|(p, _)| p) {
+                if room::unfinished(p) && std::fs::remove_file(p).is_ok() {
+                    self.pc
+                        .log(&format!("{}: not finished, removed", p.display()));
+                }
+            }
+            return "the stick is full.  Use a larger stick, or run this again and leave a folder out (--exclude FOLDER)".into();
         }
         format!("saving the files failed: rustic-bko: {}", ran.why())
     }
@@ -1118,10 +1274,11 @@ impl Run<'_> {
             .collect();
         self.keep("unreadable.txt", &text);
         let ran = self.pc.rustic(repo, &words("snapshots --json"), Show::No);
-        let n = archive::incomplete(&ran.out, id).max(all.len() as u64);
+        let more = all.iter().filter(|u| u.uncounted).count() as u64;
+        let n = (archive::incomplete(&ran.out, id) + more).max(all.len() as u64);
         for u in all.iter().take(20) {
             self.missing.push(if u.lost {
-                format!("{} couldn't be read: {}", u.path, u.why)
+                format!("{} isn't in the backup: {}", u.path, u.why)
             } else {
                 format!("{}: {}", u.path, u.why)
             });
@@ -1175,10 +1332,22 @@ impl Run<'_> {
         let mut id = first.to_string();
         // What it lacks is on it before it counts as checked.
         if n > 0 {
-            id = self.tag(repo, first, &id, &["--add", &format!("partial:{n}")])?;
+            let l = self.tag(repo, first, &id, &format!("partial:{n}"), true)?;
+            id = l.last().map(|s| s.id.clone()).unwrap_or(id);
+            self.go_on()?;
         }
-        id = self.tag(repo, first, &id, &["--remove", snaps::UNCHECKED])?;
-        let list = self.list(repo)?;
+        let new = self.tag(repo, first, &id, snaps::UNCHECKED, false)?;
+        self.marked = true;
+        // It is done, but for the texts on the stick.  A stop comes too late.
+        if let Some(s) = self.pc.stopped() {
+            self.warnings.push(format!(
+                "{s} came when the backup was already checked and marked: it counts"
+            ));
+        }
+        // (A tag change that was cut off may leave the unmarked one too.)
+        let mut list = self.list(repo, Show::Last)?;
+        list.retain(|s| !of(s, first) || new.contains(s));
+        let id = new.last().map_or(id, |s| s.id.clone());
         let mut lacks = self.missing.clone();
         if !self.f.refused.is_empty() {
             lacks.push("a restore will refuse it as it is (this run's log says why)".into());
@@ -1221,27 +1390,47 @@ impl Run<'_> {
         Ok(if partial { End::Partial } else { End::Pass })
     }
 
-    /// The snapshot first saved as FIRST, now ID, with a tag changed: the ID it
-    /// has then.
-    fn tag(&mut self, repo: &Path, first: &str, id: &str, how: &[&str]) -> R<String> {
-        let mut a = vec!["tag".to_string()];
-        a.extend(how.iter().map(ToString::to_string));
-        a.push(id.to_string());
+    /// The tag TAG added to (ADD) or taken from the snapshot first saved as
+    /// FIRST, now ID: what it is then.  Whatever came of the command, a stop
+    /// or a failure, what counts is what the list says after it.
+    fn tag(
+        &mut self,
+        repo: &Path,
+        first: &str,
+        id: &str,
+        tag: &str,
+        add: bool,
+    ) -> R<Vec<Snapshot>> {
+        let how = if add { "--add" } else { "--remove" };
+        let a = ["tag", how, tag, id].map(str::to_string);
         let ran = self.pc.rustic(repo, &a, Show::No);
-        self.go_on()?;
-        if ran.code != Some(0) {
-            return Err(format!("the backup can't be marked: {}", ran.why()));
+        let list = self.list(repo, Show::Last);
+        let done = |s: &Snapshot| of(s, first) && s.tags.iter().any(|t| t == tag) == add;
+        match list {
+            Ok(l) if l.iter().any(done) => Ok(l.into_iter().filter(done).collect()),
+            l => {
+                self.go_on()?;
+                Err(match (ran.code, l) {
+                    (Some(0), Ok(_)) => "the backup isn't there after it was marked".into(),
+                    (Some(0), Err(e)) => e,
+                    _ => format!("the backup can't be marked: {}", ran.why()),
+                })
+            }
         }
-        let list = self.list(repo)?;
-        let s = snaps::renamed(&list, first);
-        Ok(s.ok_or("the backup isn't there after it was marked")?
-            .id
-            .clone())
     }
 
-    fn list(&mut self, repo: &Path) -> R<Vec<snaps::Snapshot>> {
-        let t = self.must(repo, "snapshots --json", "the backups can't be listed")?;
-        snaps::parse(&t)
+    fn list(&mut self, repo: &Path, show: Show<'_>) -> R<Vec<Snapshot>> {
+        let ran = self.pc.rustic(repo, &words("snapshots --json"), show);
+        if show != Show::Last {
+            self.go_on()?;
+        }
+        match ran.code {
+            Some(0) => snaps::parse(&ran.out),
+            _ => Err(format!(
+                "the backups can't be listed: rustic-bko: {}",
+                ran.why()
+            )),
+        }
     }
 
     /// rustic-bko with the words A; its output.
@@ -1283,8 +1472,16 @@ impl Run<'_> {
             self.pc.log(&l);
         }
         self.keep_log();
-        match (self.pc.close_stick(), end) {
-            (Ok(()), end) => end,
+        let closed = self.pc.close_stick();
+        // (Until it is closed, some of it may be in memory only.)
+        self.marked &= closed.is_ok();
+        match (closed, end) {
+            (Ok(()), end) => {
+                if let Err(e) = self.pc.flush() {
+                    self.warnings.push(e);
+                }
+                end
+            }
             (Err(e), End::Fail(w)) => End::Fail(format!("{w}.  Also: {e}")),
             (Err(e), _) => End::Fail(format!(
                 "the backup is made, but the stick can't be let go: {e}"
@@ -1310,8 +1507,15 @@ impl Run<'_> {
                 t.push(format!("STOPPED: {}.", bare(w)));
                 t.push("Nothing was written: the stick and this PC's disks are as they were.".into());
             }
+            End::Fail(w) if self.marked => {
+                t.push(format!("RESULT: FAIL, but the backup itself is good: it was read back from the stick, and is marked as checked.  What failed after it: {}.", bare(w)));
+                t.push("Nothing was written to this PC's disks.".into());
+            }
             End::Fail(w) => {
                 t.push(format!("RESULT: FAIL.  Don't rely on this backup: {}.", bare(w)));
+                if self.storing {
+                    t.push("What it stored so far stays on the stick.  The next backup of this PC uses what it can of it, and so may need less room and time.".into());
+                }
                 let old = if self.o.wipe {
                     ""
                 } else {
@@ -1351,6 +1555,11 @@ impl Found {
     }
 }
 
+/// Whether S is the snapshot first saved as FIRST: a tag change saves it anew.
+fn of(s: &Snapshot, first: &str) -> bool {
+    s.id == first || s.original.as_deref() == Some(first)
+}
+
 fn words(s: &str) -> Vec<String> {
     s.split(' ').map(str::to_string).collect()
 }
@@ -1376,7 +1585,7 @@ fn vdev_words(v: &Value) -> String {
     let s = |k: &str| v.get_str(k).unwrap_or("");
     match v.as_str() {
         Some(t) => t.to_string(),
-        None => format!("{} {}", s("name"), s("state")).trim().to_string(),
+        None => format!("{} {}", s("vdev"), s("state")).trim().to_string(),
     }
 }
 

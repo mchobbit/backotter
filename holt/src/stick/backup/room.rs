@@ -2,6 +2,7 @@
 //! (stick-promises.md, W12 and W13).
 
 use super::super::slice4::Free;
+use crate::backupstore::snaps;
 use crate::sys::Sys;
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -11,15 +12,72 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 
-/// The estimate, as on Linux.  USED: what the system's files take.  LAST: how
-/// much the newest snapshot holds; none on a first run.  Compression and
-/// what the backups share aren't counted.
-pub(super) fn need(used: u64, last: Option<u64>) -> u64 {
-    let of = |last| match last {
-        None => used.saturating_add(used / 10),
-        Some(l) => used.saturating_sub(l).saturating_add(used / 20),
-    };
-    of(last).saturating_add(4 * GIB)
+/// The least room to ask for, however much of the backup is there already.
+const SPARE: u64 = 64 * MIB;
+
+/// What a backup may add to the stick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Adds {
+    /// What the files it saves take on the PC's disks.
+    pub used: u64,
+    /// The same of the newest backup, as it was then; none on a first run.
+    pub last: Option<u64>,
+    /// What a run that was cut off left on the stick, and this one uses.
+    pub stored: u64,
+}
+
+impl Adds {
+    fn grown(self) -> u64 {
+        match self.last {
+            None => self.used.saturating_add(self.used / 10),
+            Some(l) => (self.used.saturating_sub(l)).saturating_add(self.used / 20),
+        }
+    }
+
+    /// The most it should write.
+    pub(super) fn bytes(self) -> u64 {
+        self.grown().saturating_sub(self.stored)
+    }
+
+    /// The room it needs: Linux's estimate, less what is there already.  A
+    /// run that had room enough and was cut off has it again the next time.
+    /// Compression and what the backups share aren't counted.
+    pub(super) fn need(self) -> u64 {
+        let all = self.grown().saturating_add(4 * GIB);
+        all.saturating_sub(self.stored).max(SPARE)
+    }
+}
+
+/// The packs that no backup in the repository REPO uses, with their sizes:
+/// those written after its newest snapshot, by a run that was cut off.
+pub(super) fn cut_off(repo: &Path) -> Vec<(PathBuf, u64)> {
+    let in_dir = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten();
+    let at = |m: &std::fs::Metadata| (m.mtime(), m.mtime_nsec());
+    let snaps = in_dir(repo.join("snapshots")).filter_map(|e| e.metadata().ok());
+    let newest = snaps.map(|m| at(&m)).max();
+    let packs = in_dir(repo.join("data")).flat_map(|d| in_dir(d.path()));
+    let mut out: Vec<(PathBuf, u64)> = packs
+        .filter(|e| snaps::is_id(&e.file_name().to_string_lossy()))
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        .filter(|(_, m)| m.is_file() && newest.is_none_or(|n| at(m) > n))
+        .map(|(p, m)| (p, m.len()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether the pack P is all there: its name is its content's SHA-256.
+pub(super) fn whole(p: &Path) -> bool {
+    let name = p.file_name().unwrap_or_default().to_string_lossy();
+    crate::bytes::sha256_file(p).is_ok_and(|h| h == name)
+}
+
+/// Whether the file P has places where nothing was ever written: rustic-bko
+/// gives a pack its length first, so that one it couldn't finish, as the
+/// stick was full, has.
+pub(super) fn unfinished(p: &Path) -> bool {
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.blocks().saturating_mul(512) < m.len())
 }
 
 /// The files the store may need for BYTES: rustic-bko's packs are larger
@@ -28,9 +86,9 @@ fn files_for(bytes: u64) -> u64 {
     1000 + bytes / (4 * MIB)
 }
 
-/// Why USED bytes may not fit in FREE; None when they should.
-pub(super) fn short(free: Free, used: u64, last: Option<u64>) -> Option<String> {
-    let n = need(used, last);
+/// Why ADDS may not fit in FREE; None when it should.
+pub(super) fn short(free: Free, adds: Adds) -> Option<String> {
+    let n = adds.need();
     if free.bytes < n {
         return Some(format!(
             "the backup may need {}, and the stick has room for {}",
@@ -38,7 +96,7 @@ pub(super) fn short(free: Free, used: u64, last: Option<u64>) -> Option<String> 
             super::size(free.bytes)
         ));
     }
-    let files = files_for(n - 4 * GIB);
+    let files = files_for(adds.bytes());
     (free.inodes < files).then(|| {
         format!(
             "the backup may need {files} files on the stick, and its file system has room for {} more",
@@ -94,7 +152,6 @@ const USR: &[&str] = &[
 /// Whether the folder at the real path P may be left out.  MOUNT: a file
 /// system of its own is mounted there.
 pub(super) fn may_leave(p: &str, mount: bool) -> bool {
-    let within = |p: &str, d: &str| p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
     if p == "/" || p.contains(',') || p.chars().any(char::is_control) {
         return false; // (A tag can't hold a comma.)
     }
@@ -111,6 +168,11 @@ pub(super) fn may_leave(p: &str, mount: bool) -> bool {
         return mount && !within(p, "/var/db/pkg");
     }
     !VITAL.iter().any(|v| !matches!(*v, "/var") && within(p, v))
+}
+
+/// Whether the path P is D, or below it.
+pub(super) fn within(p: &str, d: &str) -> bool {
+    p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/'))
 }
 
 /// The folders that may be left out of the tree SYS (`Sys::with_tree`), the

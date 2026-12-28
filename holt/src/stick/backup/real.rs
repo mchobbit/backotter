@@ -29,6 +29,10 @@ const MOST: usize = 64 << 20;
 struct Real {
     sys: Sys,
     host: RealHost,
+    /// `WORK`, `LOG` and `RUSTIC`.
+    work: PathBuf,
+    log_file: PathBuf,
+    rustic: PathBuf,
     log: String,
     plan: Option<Plan>,
     store: Option<slice4::Store>,
@@ -49,17 +53,14 @@ pub(super) fn main(o: &Opts) -> u8 {
     if sys::euid() != 0 {
         return no("run it as root");
     }
-    sys::no_core_dumps();
+    let mut pc = Real::new(WORK.into(), LOG.into(), RUSTIC.into());
     let kept = stay_in_memory();
-    let host = RealHost {
-        log_path: freebsd::LOG.into(),
-    };
-    if let Err(e) = host.mkdir(freebsd::RUN_DIR) {
+    if let Err(e) = pc.host.mkdir(freebsd::RUN_DIR) {
         return no(&format!("{}: {e}", freebsd::RUN_DIR));
     }
     // N9.  (The commands it runs hold the lock too: while one of a killed
     // run's still works, a new run doesn't start.  Most end with it.)
-    let lock = match host.lock(LOCK) {
+    let lock = match pc.host.lock(LOCK) {
         Ok(Some(l)) => l,
         Ok(None) => {
             return no("another backup to the stick is running: wait for it, or stop it");
@@ -72,20 +73,11 @@ pub(super) fn main(o: &Opts) -> u8 {
     }
     let held = sys::HeldSignals::hold();
     let _ = std::fs::remove_file(LOG);
-    let mut pc = Real {
-        sys: Sys::host(),
-        host,
-        log: String::new(),
-        plan: None,
-        store: None,
-        disk: None,
-        source: false,
-    };
     if let Err(e) = kept {
         pc.log(&format!("this program can't be kept in memory: {e}"));
     }
     let end = run(&mut pc, &o);
-    Real::forget();
+    pc.forget();
     if let Err(e) = slice4::put_away(&pc.sys) {
         eprintln!("bko-stick-backup: {e}");
     }
@@ -139,7 +131,7 @@ fn readable(wait: Duration) -> bool {
 
 /// A line of standard input, without its end; None at the end of it, or once
 /// STOP says so.
-fn line(stop: impl Fn() -> bool) -> Option<String> {
+fn line(stop: impl Fn() -> bool) -> Option<Vec<u8>> {
     use std::os::fd::FromRawFd;
     // SAFETY: standard input stays open, and ManuallyDrop never closes it.
     let f = unsafe { std::fs::File::from_raw_fd(0) };
@@ -162,7 +154,62 @@ fn line(stop: impl Fn() -> bool) -> Option<String> {
             Err(_) => return None,
         }
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some(out)
+}
+
+/// The password typed as B; an error when it isn't UTF-8.
+fn secret(b: Vec<u8>) -> R<String> {
+    String::from_utf8(b).map_err(|_| "the password typed isn't UTF-8 text, and rustic-bko can't take it.  Set the terminal to UTF-8, or type it with other characters".into())
+}
+
+/// The name of standard input's terminal.
+fn tty_name() -> Option<String> {
+    unsafe extern "C" {
+        fn ttyname_r(fd: i32, buf: *mut std::ffi::c_char, len: usize) -> i32;
+    }
+    let mut b = [0u8; 128];
+    // SAFETY: B lives through the call, which writes at most its length, a NUL
+    // at the end of it.
+    let r = unsafe { ttyname_r(0, b.as_mut_ptr().cast(), b.len()) };
+    let c = std::ffi::CStr::from_bytes_until_nul(&b).ok()?;
+    (r == 0).then(|| c.to_string_lossy().into_owned())
+}
+
+/// Whether the terminal NAME is one of the PC's own screen and keyboard:
+/// elsewhere (a serial line) the far end sends the characters.
+fn is_console(name: &str) -> bool {
+    name.strip_prefix("/dev/ttyv")
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The slice DEV told to write out what it has in its own memory: true when
+/// it has, false when it can't be told so.  (UFS doesn't, nor does da(4)
+/// while the system still runs from the same stick.)  It is opened for
+/// writing, as the kernel wants for this, and nothing is written to it.
+#[cfg(target_os = "freebsd")]
+fn flush(dev: &str) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    /// sys/disk.h: `_IO('d', 135)`.
+    const DIOCGFLUSH: std::ffi::c_ulong = 0x2000_6487;
+    const EOPNOTSUPP: i32 = 45;
+    unsafe extern "C" {
+        fn ioctl(fd: i32, what: std::ffi::c_ulong, ...) -> i32;
+    }
+    let f = std::fs::OpenOptions::new().write(true).open(dev)?;
+    // SAFETY: DIOCGFLUSH takes no argument; F is open.
+    if unsafe { ioctl(f.as_raw_fd(), DIOCGFLUSH) } == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(EOPNOTSUPP) => Ok(false),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn flush(_: &str) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// This program, its libraries too, kept in memory: once the stick it runs
@@ -231,22 +278,49 @@ fn stty(arg: &str) {
 }
 
 impl Real {
+    /// No core dump of it, or of what it runs, can hold the password.
+    fn new(work: PathBuf, log_file: PathBuf, rustic: PathBuf) -> Self {
+        sys::no_core_dumps();
+        Self {
+            sys: Sys::host(),
+            host: RealHost {
+                log_path: freebsd::LOG.into(),
+            },
+            work,
+            log_file,
+            rustic,
+            log: String::new(),
+            plan: None,
+            store: None,
+            disk: None,
+            source: false,
+        }
+    }
+
     /// The password gone from memory's file system.
-    fn forget() {
-        let p = Path::new(WORK).join("password");
+    fn forget(&self) {
+        let p = self.work("password");
         if let Ok(m) = std::fs::metadata(&p) {
             let n = usize::try_from(m.len()).unwrap_or(0);
             let f = std::fs::OpenOptions::new().write(true).open(&p);
             let _ = f.and_then(|mut f| f.write_all(&vec![0; n]));
         }
-        let _ = std::fs::remove_dir_all(WORK);
+        let _ = std::fs::remove_dir_all(&self.work);
     }
 
-    fn work(name: &str) -> PathBuf {
-        Path::new(WORK).join(name)
+    fn work(&self, name: &str) -> PathBuf {
+        self.work.join(name)
     }
 
-    fn prompt(prompt: &str, shown: bool) -> Option<String> {
+    /// Our own folder, new.
+    fn tidy_work(&self) -> R<()> {
+        self.forget();
+        self.host.mkdir(&self.work.to_string_lossy())?;
+        let p = self.work("empty.toml");
+        std::fs::write(&p, "").map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    fn prompt(prompt: &str, shown: bool) -> Option<Vec<u8>> {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
         let tty = std::io::stdin().is_terminal();
@@ -277,7 +351,7 @@ impl Pc for Real {
             .append(true)
             .create(true)
             .mode(0o600)
-            .open(LOG);
+            .open(&self.log_file);
         let _ = f.and_then(|mut f| f.write_all(l.as_bytes()));
     }
 
@@ -293,6 +367,7 @@ impl Pc for Real {
 
     fn ask(&mut self, prompt: &str) -> Option<String> {
         let a = Self::prompt(prompt, true);
+        let a = a.map(|b| String::from_utf8_lossy(&b).into_owned());
         self.log(&format!(
             "{prompt}{}",
             a.as_deref().unwrap_or("(no answer)")
@@ -300,8 +375,12 @@ impl Pc for Real {
         a
     }
 
-    fn ask_secret(&mut self, prompt: &str) -> Option<String> {
-        Self::prompt(prompt, false)
+    fn ask_secret(&mut self, prompt: &str) -> R<Option<String>> {
+        Self::prompt(prompt, false).map(secret).transpose()
+    }
+
+    fn on_console(&self) -> bool {
+        tty_name().is_some_and(|n| is_console(&n))
     }
 
     fn stopped(&self) -> Option<&'static str> {
@@ -322,9 +401,7 @@ impl Pc for Real {
             self.source = true;
             self.close_source()?;
         }
-        Self::forget();
-        self.host.mkdir(WORK)?;
-        std::fs::write(Self::work("empty.toml"), "").map_err(|e| format!("{WORK}: {e}"))
+        self.tidy_work()
     }
 
     fn open_source(&mut self, uncovered: bool) -> R<Value> {
@@ -469,6 +546,17 @@ impl Pc for Real {
         }
     }
 
+    fn flush(&mut self) -> R<()> {
+        let Some(d) = &self.disk else { return Ok(()) };
+        let done = flush(&format!("/dev/{d}s4"));
+        self.log(&match &done {
+            Ok(true) => "the stick has written out its own memory".into(),
+            Ok(false) => "the stick can't be told to write out its own memory".into(),
+            Err(e) => format!("the stick's own memory: {e}"),
+        });
+        done.map(|_| ()).map_err(|e| format!("the stick didn't answer when it was told to write out what it has in its own memory ({e}).  Leave it in for a minute, and make another backup if you can"))
+    }
+
     fn stick_gone(&self) -> bool {
         let dev = self.disk.as_ref().map(|d| format!("/dev/{d}"));
         dev.is_some_and(|d| !self.sys.exists(&d))
@@ -502,7 +590,7 @@ impl Pc for Real {
     }
 
     fn keep_password(&mut self, p: &str) -> R<()> {
-        let at = Self::work("password");
+        let at = self.work("password");
         let _ = std::fs::remove_file(&at);
         private(&at)
             .and_then(|mut f| f.write_all(p.as_bytes()))
@@ -531,12 +619,14 @@ impl Pc for Real {
     }
 
     fn rustic(&mut self, repo: &Path, args: &[String], show: Show<'_>) -> Ran {
-        let mut c = Command::new(RUSTIC);
-        c.args(["-P", &format!("{WORK}/empty.toml"), "--no-cache"])
-            .arg("-r")
+        let mut c = Command::new(&self.rustic);
+        c.arg("-P")
+            .arg(self.work("empty.toml"))
+            .args(["--no-cache", "-r"])
             .arg(repo)
-            .args(["--password-file", &format!("{WORK}/password")]);
-        if show == Show::No {
+            .arg("--password-file")
+            .arg(self.work("password"));
+        if matches!(show, Show::No | Show::Last) {
             c.arg("--no-progress");
         }
         c.args(args)
@@ -546,8 +636,8 @@ impl Pc for Real {
                 "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin",
             )
             .env("LC_ALL", "C.UTF-8")
-            .env("HOME", WORK)
-            .env("TMPDIR", WORK)
+            .env("HOME", &self.work)
+            .env("TMPDIR", &self.work)
             .env("RUSTIC_STRICT_EXIT", "true")
             .process_group(0);
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -561,7 +651,7 @@ impl Pc for Real {
     }
 
     fn private(&mut self, name: &str, text: &str) -> R<String> {
-        let p = Self::work(name);
+        let p = self.work(name);
         let _ = std::fs::remove_file(&p);
         private(&p)
             .and_then(|mut f| f.write_all(text.as_bytes()))
@@ -570,7 +660,7 @@ impl Pc for Real {
     }
 
     fn read_back(&mut self, repo: &Path, snap: &str, id: &str) -> R<()> {
-        let out = Self::work("readback.json");
+        let out = self.work("readback.json");
         let _ = std::fs::remove_file(&out);
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut c = Command::new(exe);
@@ -578,9 +668,11 @@ impl Pc for Real {
             .arg(&out)
             .arg("--repo")
             .arg(repo)
-            .args(["--password-file", &format!("{WORK}/password")])
-            .args(["--snapshot", snap, "--install-id", id])
-            .args(["--archiver", RUSTIC, "--json"])
+            .arg("--password-file")
+            .arg(self.work("password"))
+            .args(["--snapshot", snap, "--install-id", id, "--archiver"])
+            .arg(&self.rustic)
+            .arg("--json")
             .process_group(0);
         let ran = self.watched(&mut c, Show::No);
         let _ = std::fs::remove_file(&out);
@@ -647,12 +739,16 @@ impl Real {
                 Ok(None) => {}
                 Err(_) => break None,
             }
-            if sys::stop_taken() && !told {
+            if sys::stop_taken() && !told && show != Show::Last {
                 told = true;
                 self.say("Stopping...");
                 sys::send_signal(i32::try_from(child.id()).unwrap_or(0), 2);
             }
-            if let Some(f) = rx.try_iter().last().filter(|_| show != Show::No && !told) {
+            if let Some(f) = rx
+                .try_iter()
+                .last()
+                .filter(|_| matches!(show, Show::Yes | Show::Tree(_)) && !told)
+            {
                 let every = Duration::from_secs(if tty { 4 } else { 60 });
                 if last.is_none_or(|t| t.elapsed() >= every) {
                     last = Some(Instant::now());
@@ -698,6 +794,77 @@ fn lines(f: Option<impl Read>, keep: impl Fn(&str) -> bool) -> String {
                     out.push_str(&l);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Tree;
+
+    const PW: &str = "correct horse";
+
+    /// The password's way from the keyboard to rustic-bko, by the code that
+    /// the stick runs, with a made-up rustic-bko.
+    #[test]
+    fn n6_the_password_goes_by_a_private_file_only() {
+        let t = Tree::new("n6-real");
+        t.file(
+            "/bin/rustic-bko",
+            &format!(
+                "#!/bin/sh\nd={}\necho \"$*\" >$d/argv\nenv >$d/env\nulimit -c >$d/core\nls -l $d/work >$d/files\nfor a; do case $p in --password-file) cat $a >$d/got;; esac; p=$a; done\n",
+                t.root().display()
+            ),
+        );
+        let p = |n: &str| t.p(n);
+        std::fs::set_permissions(
+            p("/bin/rustic-bko"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let mut r = Real::new(p("/work"), p("/log"), p("/bin/rustic-bko"));
+        r.tidy_work().unwrap();
+        r.keep_password(PW).unwrap();
+        // (Another test that forks may hold the script open for a moment.)
+        let mut go = || r.rustic(Path::new("/repo"), &["init".into()], Show::No);
+        let mut ran = go();
+        while ran.err.contains("Text file busy") {
+            ran = go();
+        }
+        assert_eq!(ran.code, Some(0), "{ran:?}");
+        let read = |n: &str| std::fs::read_to_string(t.p(n)).unwrap();
+        assert_eq!(read("/got"), PW);
+        assert!(read("/argv").contains("--password-file"));
+        for f in ["/argv", "/env", "/log"] {
+            assert!(!read(f).contains("horse"), "{f}");
+        }
+        assert_eq!(read("/core").trim(), "0");
+        let l = read("/files");
+        let l = l.lines().find(|l| l.ends_with(" password")).unwrap();
+        assert!(l.starts_with("-rw-------"), "{l}");
+        r.forget();
+        assert!(!p("/work").exists());
+    }
+
+    /// Changed, it would be another password, which nobody knows.
+    #[test]
+    fn w18_a_password_that_is_not_utf_8_is_refused() {
+        assert_eq!(secret("pässword ".into()), Ok("pässword ".into()));
+        let e = secret(b"p\xe4ssword".to_vec()).unwrap_err();
+        assert!(e.contains("isn't UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn w18_the_keyboard_is_named_at_the_pcs_own_screen_only() {
+        for (n, yes) in [
+            ("/dev/ttyv0", true),
+            ("/dev/ttyvb", true),
+            ("/dev/ttyu0", false),
+            ("/dev/pts/0", false),
+            ("/dev/ttyv", false),
+        ] {
+            assert_eq!(is_console(n), yes, "{n}");
         }
     }
 }

@@ -95,10 +95,10 @@ pub(crate) fn guard(kept: &[KeptWipe], sysfs: &str, mark: &str) -> Cmd {
 }
 
 /// Why a run that would run WOULD may not run assemble over the containers
-/// it clears (`Built::kept`), a problem per target disk: the partition
-/// stage didn't just empty it, and doesn't in this run on a disk that is
-/// blank or named with --erase; or one of them is still open.  LAYOUT is
-/// the one the stages build from.
+/// it clears (`Built::kept`): a problem per target disk that this session's
+/// partition stage didn't just empty, or that has one of them still open.
+/// None for a blank disk, nor for one named with --erase that this run's own
+/// partition stage wipes.  LAYOUT is the one the stages build from.
 pub(crate) fn problems(
     layout: &Layout,
     opts: &Options,
@@ -108,79 +108,95 @@ pub(crate) fn problems(
     built: &Built,
     would: &WouldRun,
 ) -> Vec<Problem> {
-    let mut out = Vec::new();
+    // autorewritten
     // (Not root, the disks can't be read and the plan is refused for that.)
     if built.kept.is_empty() || !would.remaking.contains(&Stage::Assemble) || !sys.privileged {
-        return out;
+        return Vec::new();
     }
-    let emptied = sys
+    let marked = sys
         .read(&emptied_marker())
-        .is_some_and(|t| t == restore_mark_text(layout, mapping));
-    for (src, tgt) in &mapping.pairs {
-        let on: Vec<&KeptWipe> = built
-            .kept
-            .iter()
+        .is_some_and(|text| text == restore_mark_text(layout, mapping));
+
+    let refusal = |src: &String, tgt: &str| {
+        let (d, t) = (layout.disk(src)?, system.disk(tgt)?);
+        let kept: Vec<&KeptWipe> = (built.kept.iter())
             .filter(|k| k.disks.contains(src))
             .collect();
-        let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
-            continue;
-        };
-        if on.is_empty() || t.blank() || (would.partition && target::is_erased(opts, t, sys)) {
-            continue;
+        if kept.is_empty() || t.blank() || (would.partition && target::is_erased(opts, t, sys)) {
+            return None;
         }
-        let path = t.path();
         let recorded = target::load_wrote(layout, d, t, sys);
-        let fresh = recorded && emptied;
-        let names = |ks: &[&KeptWipe]| {
-            ks.iter()
-                .map(|k| format!("{} ({})", k.under, k.dev))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        // (On one line: testvm/test2/tests/test_restore_retry.py reads it here.)
-        #[rustfmt::skip]
-        let start_again =
-            format!("to start again, run --only partition with --erase {path}, which wipes it first");
-        let text = if !fresh {
-            let why = if recorded {
-                "this session has gone on to mount or restore there since it wiped the disk"
-            } else {
-                "this session has no record that it wiped the disk (a reboot forgets it)"
-            };
-            format!(
-                "{src} -> {path}: assemble would clear the LUKS containers whose headers the backup kept, {}, and {why}; to open what was restored there, run --only open, then the stages after it, without --erase; {start_again}",
-                names(&on)
-            )
-        } else if would.partition {
-            continue;
-        } else {
-            // (An assemble that failed part way.)
-            let open: Vec<&KeptWipe> = on
-                .into_iter()
-                .filter(|k| {
-                    let n = k.dev.trim_start_matches("/dev/");
-                    system.devs.iter().any(|b| {
-                        let dm = b.dm_name.as_ref().map(|x| format!("mapper/{x}"));
-                        (b.name == n || dm.as_deref() == Some(n)) && !b.holders.is_empty()
-                    })
-                })
-                .collect();
-            if open.is_empty() {
-                continue;
-            }
-            format!(
-                "{src} -> {path}: assemble would clear the LUKS containers whose headers the backup kept, and {} is open, from an assemble that didn't finish; close it (cryptsetup close) and run this again, or {start_again}",
-                names(&open)
-            )
-        };
-        out.push(
-            Problem::new(ProblemCode::RemakeAfterRestore, text)
+        if !recorded || !marked {
+            return Some(maybe_restored(src, &t.path(), &kept, recorded));
+        }
+        // Just emptied.  An assemble that failed part way may have left one
+        // open; that is refused here only where no partition stage comes
+        // first.
+        if would.partition {
+            return None;
+        }
+        let open: Vec<&KeptWipe> = kept.into_iter().filter(|k| is_open(k, system)).collect();
+        (!open.is_empty()).then(|| left_open(src, &t.path(), &open))
+    };
+    (mapping.pairs.iter())
+        .filter_map(|(src, tgt)| {
+            let problem = Problem::new(ProblemCode::RemakeAfterRestore, refusal(src, tgt)?)
                 .with("disk", src)
                 .with("target", tgt)
-                .with("stage", Stage::Assemble.name()),
-        );
-    }
-    out
+                .with("stage", Stage::Assemble.name());
+            Some(problem)
+        })
+        .collect()
+}
+
+/// Whether something holds K's node here, which `KeptWipe::dev` gives by its
+/// kernel name or as /dev/mapper/NAME.
+fn is_open(k: &KeptWipe, system: &System) -> bool {
+    let node = k.dev.trim_start_matches("/dev/");
+    let dm_name = node.strip_prefix("mapper/");
+    system.devs.iter().any(|b| {
+        let is_it = b.name == node || (dm_name.is_some() && b.dm_name.as_deref() == dm_name);
+        is_it && !b.holders.is_empty()
+    })
+}
+
+// The refusals' words.  testvm/test2/tests/test_restore_retry.py reads them
+// here, so each stays one literal, `format!(` and "to start again" on a line.
+
+/// PATH (SRC's target) may hold a finished restore; RECORDED: this session's
+/// partition stage did wipe it once.
+fn maybe_restored(src: &str, path: &str, kept: &[&KeptWipe], recorded: bool) -> String {
+    // autorewritten
+    let why = if recorded {
+        "this session has gone on to mount or restore there since it wiped the disk"
+    } else {
+        "this session has no record that it wiped the disk (a reboot forgets it)"
+    };
+    let start_again = start_again(path);
+    format!(
+        "{src} -> {path}: assemble would clear the LUKS containers whose headers the backup kept, {}, and {why}; to open what was restored there, run --only open, then the stages after it, without --erase; {start_again}",
+        names(kept)
+    )
+}
+
+/// A failed assemble left the containers OPEN on PATH, SRC's target.
+fn left_open(src: &str, path: &str, open: &[&KeptWipe]) -> String {
+    let start_again = start_again(path);
+    format!(
+        "{src} -> {path}: assemble would clear the LUKS containers whose headers the backup kept, and {} is open, from an assemble that didn't finish; close it (cryptsetup close) and run this again, or {start_again}",
+        names(open)
+    )
+}
+
+fn start_again(path: &str) -> String {
+    format!("to start again, run --only partition with --erase {path}, which wipes it first")
+}
+
+fn names(kept: &[&KeptWipe]) -> String {
+    let each: Vec<String> = (kept.iter())
+        .map(|k| format!("{} ({})", k.under, k.dev))
+        .collect();
+    each.join(", ")
 }
 
 #[cfg(test)]

@@ -25495,14 +25495,14 @@ fn a_freebsd_mount_with_a_space_is_unmounted_at_the_close() {
     let v = freebsd_zfs_with(&[], &[]);
     let b = freebsd_plan(&v);
     let script = b.stage(Stage::Close).iter().find(|c| c.argv[0] == "sh").unwrap().argv[2].clone();
-    let list = script.split_once(" | awk ").unwrap().0.replace("mount |", "cat |");
-    let said = "zroot/ROOT/default on /mnt/bko-target (zfs, local, noatime, nfsv4acls)\ndevfs on /dev (devfs)\nzroot/with space on /mnt/bko-target/zroot/with space (zfs, local, nfsv4acls)\n/dev/gpt/a on b on /mnt/bko-target/x (1) (ufs, local, soft-updates)\n";
+    let list = script.split_once(" | awk ").unwrap().0.replace("LC_ALL=C.UTF-8 mount |", "cat |");
+    let said = "zroot/ROOT/default on /mnt/bko-target (zfs, local, noatime, nfsv4acls)\ndevfs on /dev (devfs)\nzroot/with space on /mnt/bko-target/zroot/with space (zfs, local, nfsv4acls)\n/dev/gpt/a on b on /mnt/bko-target/x (1) (ufs, local, soft-updates)\ndata on /mnt/bko-target/donn\u{e9}es (zfs, local)\n";
     let out = std::process::Command::new("sh")
         .args(["-c", &format!("printf '%s' \"$0\" | {list}"), said])
         .env("LC_ALL", "C")
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "/mnt/bko-target\n/dev\n/mnt/bko-target/zroot/with space\n/mnt/bko-target/x (1)\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "/mnt/bko-target\n/dev\n/mnt/bko-target/zroot/with space\n/mnt/bko-target/x (1)\n/mnt/bko-target/donn\u{e9}es\n");
 }
 
 /// BSD night Z: a key file on a dataset that isn't encrypted was said to be

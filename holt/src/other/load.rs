@@ -1796,8 +1796,9 @@ impl Builder<'_> {
             Family::NetBsd | Family::OpenBsd => {
                 "mount | sed -n 's/^.* on \\(.*\\) type .*/\\1/p'".to_string()
             }
-            // (Not `mount -p`'s second word: a name with a space is two.)
-            _ => "mount | sed -n 's/^.* on \\(\\/.*\\) ([^()]*)$/\\1/p'".to_string(),
+            // (Not `mount -p`'s second word: a name with a space is two.  In
+            // C.UTF-8, or FreeBSD's mount changes an accent: sys::locale_for.)
+            _ => "LC_ALL=C.UTF-8 mount | sed -n 's/^.* on \\(\\/.*\\) ([^()]*)$/\\1/p'".to_string(),
         };
         // On a softraid volume (OpenBSD), umount can find the restored
         // tree busy with no file open on it, fstat showing nothing: a

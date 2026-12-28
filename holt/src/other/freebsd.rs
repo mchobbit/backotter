@@ -927,15 +927,22 @@ pub fn report_only(
             continue;
         };
         let name = d.name.clone();
-        let (table, found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
+        let (table, mut found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
         let mut labels = Vec::new();
-        for f in &found {
-            if let Some(l) = glabel(&OffsetSource {
+        for f in &mut found {
+            let mut part = OffsetSource {
                 inner: &src,
                 start: f.start,
                 len: f.size,
-            }) {
+            };
+            if let Some(l) = glabel(&part) {
                 labels.push((f.name.clone(), l));
+                // What is on the label ends before the label's own sector:
+                // GELI has its metadata in the last one there.
+                if f.contents.is_empty() {
+                    part.len = part.len.saturating_sub(d.sector);
+                    f.contents = probe::probe_all(&part);
+                }
             }
         }
         whole.push(if table.is_none() {

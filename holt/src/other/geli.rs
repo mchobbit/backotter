@@ -1697,6 +1697,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// BSD night Z's a50: GELI on a glabel (`geli init label/NAME`) has its
+    /// metadata in the label's last sector, the partition's last but one,
+    /// where the dump didn't look: a pool on it was "isn't a device the
+    /// layout knows", and a UFS on it wasn't restored.
+    #[test]
+    fn geli_on_a_glabel_is_dumped_and_made_on_the_label() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut img = std::fs::read(t.root().join("dev/vtbd0")).unwrap();
+        // The metadata one sector down, and the label where it was.
+        let last = 8150 * 512;
+        let geli = probe::geli::sample::sector(7, 0x282, 22, 256, 0, 6102 * 512, 4096, 1, 3_031_038, 0);
+        img[last - 512..last].copy_from_slice(&geli);
+        let label = &mut img[last..last + 512];
+        label.fill(0);
+        label[..12].copy_from_slice(b"GEOM::LABEL\0");
+        label[16] = 2;
+        label[20..23].copy_from_slice(b"glr");
+        label[36..44].copy_from_slice(&(6103 * 512u64).to_le_bytes());
+        t.file("/dev/vtbd0", &img);
+        t.file("/etc/fstab", "/dev/label/glr.eli\t/\tufs\trw\t1\t1\n");
+        let r = r.with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let p = v.at(&["storage", "disks", "0", "partitions", "2"]).unwrap();
+        assert_eq!(p.get_str("glabel"), Some("glr"));
+        assert_eq!(p.at(&["content", "type"]).and_then(Value::as_str), Some("geli"));
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let at = |w: &str| lines.iter().position(|l| l.starts_with(w)).unwrap_or_else(|| panic!("{w:?} not in {lines:#?}"));
+        let label = at("Assemble: glabel label glr /dev/vtbd4p3");
+        let init = lines.iter().position(|l| l.starts_with("Assemble: geli init ") && l.contains("-B none /dev/label/glr  #")).unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(label < init, "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("Format: newfs ") && l.contains("/dev/label/glr.eli")), "{lines:#?}");
+    }
+
     /// cnames-3: a GEOM label's name (glabel label) and a GPT name GEOM
     /// makes no node of, as `names_of` gives them.
     #[test]

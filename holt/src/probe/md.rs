@@ -306,8 +306,9 @@ impl Member {
     }
 }
 
-/// The feature bits of a member that is rebuilt up to somewhere, reshaped,
-/// has bad blocks, replaces another or gets another data offset.
+/// The feature bits of a member that is rebuilt up to somewhere (2, and 128 by
+/// a bitmap), reshaped (4, and 32 from the end back), has bad blocks (8),
+/// replaces another (16) or gets another data offset (64).
 const BUSY: u32 = 2 | 4 | 8 | 16 | 32 | 64 | 128;
 
 /// What a member's superblock says of its array as it was last written, for
@@ -328,58 +329,73 @@ pub(crate) struct State {
 
 pub(crate) fn state(src: &dyn ByteSource) -> Option<State> {
     let (version, b) = superblock(src)?;
-    if version == "0.90" {
-        // Each device: number, major, minor, place, state (faulty 1, active
-        // 2, in sync 4, removed 8).  This one's is there again at the end.
-        let device = |at: usize| {
-            (
-                le32(&b, at) as usize,
-                le32(&b, at + 12) as usize,
-                le32(&b, at + 16),
-            )
-        };
-        let place = |n: usize| {
-            let (_, place, state) = device(512 + 128 * n);
-            (state & 15 == 6).then_some(place)
-        };
-        return Some(State {
-            events: le64(&b, 156),
-            // (A minor version of 91: it is being reshaped.)
-            clean: le32(&b, 132) & 1 != 0 && le32(&b, 8) == 90,
-            number: device(3968).0,
-            places: (0..27).map(place).collect(),
-        });
-    }
-    let place = |n: usize| Some(le16(&b, 256 + 2 * n).into()).filter(|x| *x < 0xff00);
-    Some(State {
-        events: le64(&b, 200),
-        clean: le64(&b, 208) == u64::MAX && le32(&b, 8) & BUSY == 0,
-        number: le32(&b, 160) as usize,
-        places: (0..le32(&b, 220).min(1920) as usize).map(place).collect(),
+    Some(if version == "0.90" {
+        state_090(&b)
+    } else {
+        state_1x(&b)
     })
+}
+
+fn state_1x(b: &[u8]) -> State {
+    // autorewritten
+    let max_dev = le32(b, 220) as usize;
+    let resynced_to = le64(b, 208);
+    // The table of roles; from 0xff00 up they are no places.
+    let table = sub(b, 256, SB_SIZE - 256);
+    let roles = table.chunks_exact(2).map(|role| le16(role, 0));
+    let place = |role: u16| (role < 0xff00).then_some(role.into());
+    State {
+        events: le64(b, 200),
+        clean: resynced_to == u64::MAX && le32(b, 8) & BUSY == 0,
+        number: le32(b, 160) as usize,
+        places: roles.take(max_dev).map(place).collect(),
+    }
+}
+
+fn state_090(b: &[u8]) -> State {
+    // autorewritten
+    // Each device has 128 bytes: number, major, minor, place, state (faulty 1,
+    // active 2, in sync 4, removed 8).  This one's are there again at the end.
+    const DEVICES: usize = 512;
+    const THIS: usize = 3968;
+    let place = |at| (le32(b, at + 16) & 15 == 6).then_some(le32(b, at + 12) as usize);
+    let stopped = le32(b, 132) & 1 != 0;
+    State {
+        events: le64(b, 156),
+        // (A minor version of 91: it is being reshaped.)
+        clean: stopped && le32(b, 8) == 90,
+        number: le32(b, THIS) as usize,
+        places: (DEVICES..THIS).step_by(128).map(place).collect(),
+    }
 }
 
 impl State {
     /// Its place in the array, by its own superblock.
     pub(crate) fn place(&self) -> Option<usize> {
-        self.places.get(self.number).copied().flatten()
+        self.place_of(self.number)
+    }
+
+    /// The place it gives the device with this NUMBER.
+    fn place_of(&self, number: usize) -> Option<usize> {
+        self.places.get(number).copied().flatten()
     }
 
     /// Whether ALL, an array's members, hold the same as it: none missed
     /// what was written to the others, and each has all of them, and nobody
     /// else, in their places.
     pub(crate) fn agree(all: &[&State]) -> bool {
-        let Some(one) = all.first() else { return false };
+        // autorewritten
+        let Some(first) = all.first() else {
+            return false;
+        };
         let numbers: BTreeSet<usize> = all.iter().map(|m| m.number).collect();
         let in_place = all.iter().filter(|m| m.place().is_some()).count();
         numbers.len() == all.len()
             && all.iter().all(|m| {
-                let there = m.places.iter().flatten().count();
-                let place = |n: usize| m.places.get(n).copied().flatten();
                 m.clean
-                    && m.events == one.events
-                    && there == in_place
-                    && all.iter().all(|x| place(x.number) == x.place())
+                    && m.events == first.events
+                    && m.places.iter().flatten().count() == in_place
+                    && all.iter().all(|x| m.place_of(x.number) == x.place())
             })
     }
 }

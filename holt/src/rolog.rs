@@ -995,7 +995,7 @@ mod tests {
     }
 
     /// The snapshot is named for the mount point's last part, each
-    /// character that a device-mapper name can't have made one `_`.
+    /// character but ASCII letters, digits, `-` and `_` made one `_`.
     #[test]
     fn snapshot_names() {
         // autorewritten

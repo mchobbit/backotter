@@ -934,7 +934,7 @@ mod tests {
         }
     }
 
-    /// The JSON area is read only at a size that cryptsetup makes, and as
+    /// The JSON area is read only at a size from 16 KiB to 4 MiB, and as
     /// far as the header goes; the secondary header is looked for at any
     /// size, but never past 4 MiB.
     #[test]

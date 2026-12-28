@@ -214,42 +214,6 @@ pub struct Pipe<W: Wire> {
     end: Option<End>,
 }
 
-/// Without controls, as the full screen's field drops them.
-fn no_controls(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
-}
-
-/// A list of strings (`typed`), each without controls and at most
-/// INPUT_MAX characters, `n` of them.
-fn strings(v: Option<&Val>, n: usize) -> Option<Vec<String>> {
-    let Some(Val::Arr(items)) = v else {
-        return None;
-    };
-    if items.len() != n {
-        return None;
-    }
-    let mut out = Vec::with_capacity(n);
-    for i in items {
-        let Item::Str(s) = i else { return None };
-        let s = no_controls(s);
-        if s.chars().count() > INPUT_MAX {
-            return None;
-        }
-        out.push(s);
-    }
-    Some(out)
-}
-
-/// A row of `n`: Some(Some(row)), Some(None) for null, None for anything
-/// else.
-fn pick(v: Option<&Val>, n: usize) -> Option<Option<usize>> {
-    match v {
-        Some(Val::Null) => Some(None),
-        Some(Val::Int(i)) => usize::try_from(*i).ok().filter(|&i| i < n).map(Some),
-        _ => None,
-    }
-}
-
 impl<W: Wire> Pipe<W> {
     pub fn new(wire: W) -> Pipe<W> {
         Pipe {
@@ -483,41 +447,85 @@ impl<W: Wire> Pipe<W> {
     }
 }
 
+/// Without controls, as the full screen's field drops them.
+fn no_controls(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// A field's text without controls; None when that is still more than `max`
+/// characters.
+fn typed_text(s: &str, max: usize) -> Option<String> {
+    let text = no_controls(s);
+    (text.chars().count() <= max).then_some(text)
+}
+
+/// A list of strings (`typed`), each without controls and at most
+/// INPUT_MAX characters, `n` of them.
+fn strings(v: Option<&Val>, n: usize) -> Option<Vec<String>> {
+    // autorewritten
+    match v {
+        Some(Val::Arr(items)) if items.len() == n => items
+            .iter()
+            .map(|item| match item {
+                Item::Str(s) => typed_text(s, INPUT_MAX),
+                Item::Int(_) => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// A row of `n`: Some(Some(row)), Some(None) for null, None for anything
+/// else.
+fn pick(v: Option<&Val>, n: usize) -> Option<Option<usize>> {
+    match v {
+        Some(Val::Null) => Some(None),
+        Some(Val::Int(i)) => usize::try_from(*i).ok().filter(|&i| i < n).map(Some),
+        _ => None,
+    }
+}
+
 /// The twelve words typed into a `Words` widget, a word at a time, so its
 /// rules (completion, the list, what each refusal says) are the full
 /// screen's; but a refusal never names the letters typed (a recovery
 /// key's) or the words they could start.
 fn take_words(secrets: &[Secret]) -> Step<Secret> {
-    let mut w = crate::widgets::words::Words::new();
-    for (i, s) in secrets.iter().enumerate() {
-        if !s.expose().iter().all(u8::is_ascii_alphabetic) {
+    // autorewritten
+    use crate::bip39::{Typed, typed};
+
+    let mut words = crate::widgets::words::Words::new();
+    for (i, secret) in secrets.iter().enumerate() {
+        let letters = secret.expose();
+        if !letters.iter().all(u8::is_ascii_alphabetic) {
             return Step::Bad("secrets");
         }
-        if s.len() > WORD_MAX {
+        // The widget would drop the letters past its longest word, and
+        // could then take what is left.
+        if letters.len() > WORD_MAX {
             return Step::Refuse(Clean::ours(&format!(
                 "Word {} isn't one of the recovery words.",
                 i + 1
             )));
         }
-        w.cur = i;
-        for &b in s.expose() {
-            w.key(Key::Char(char::from(b)));
+        words.cur = i;
+        for &b in letters {
+            words.key(Key::Char(char::from(b)));
         }
     }
     // Words::take names a part-typed word's letters and its completions;
     // under the pipe they would travel back in `refused`, so that refusal
     // is said here without them.  The first fault in word order, as take's.
     for i in 0..COUNT {
-        match crate::bip39::typed(w.word(i)) {
-            crate::bip39::Typed::Partial => {
+        match typed(words.word(i)) {
+            Typed::Whole(_) | Typed::Completes(_) => {}
+            Typed::Partial => {
                 return Step::Refuse(Clean::ours(&format!("Word {}: type more of it.", i + 1)));
             }
-            crate::bip39::Typed::Empty | crate::bip39::Typed::Unknown => break,
-            _ => {}
+            Typed::Empty | Typed::Unknown => break,
         }
     }
-    match w.take() {
-        Ok(s) => Step::Answer(Answer::Ok(s)),
+    match words.take() {
+        Ok(key) => Step::Answer(Answer::Ok(key)),
         Err(why) => Step::Refuse(why),
     }
 }
@@ -531,6 +539,7 @@ fn over_cap() -> Clean {
     ))
 }
 
+/// The answer's `secrets`, when there are `n` of them.
 fn secrets_of(fl: &mut Flat, n: usize) -> Option<Vec<Secret>> {
     match fl.take("secrets") {
         Some(Val::Secrets(v)) if v.len() == n => Some(v),

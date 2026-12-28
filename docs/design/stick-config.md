@@ -486,6 +486,9 @@ chosen (restic or borg).
   newer" never depends on clocks.
 - `repository_id` lets the stick confirm it reached the right repository and
   not just one at the same URL.
+- `used_bytes`, optional, is what the files saved took on the machine's disks.
+  The next backup's estimate of the room it needs is made from it.  FreeBSD's
+  stick writes it (`holt/src/stick/backup.rs`); nothing in a restore reads it.
 - `credential.kind` is `prompt` in schema 1: the stick asks for the repository
   password at restore time.  No secret ever goes in this file.  `kind` is an
   enum on purpose: a later schema could add an opt-in `keyfile` for unattended

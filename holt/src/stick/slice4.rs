@@ -46,7 +46,7 @@ use crate::parttable;
 use crate::probe;
 use crate::sys::Sys;
 
-pub use tasks::{Failed, Free, Store, guarded};
+pub use tasks::{Failed, Free, Store, guarded, put_away};
 
 /// Where slice 4 starts, in sectors: 4 GiB, whatever the image's size, so
 /// that a newer image written over the stick doesn't reach the backups.
@@ -856,6 +856,16 @@ impl Plan {
     /// and it is something that flag is for.
     fn wipes(&self) -> bool {
         self.wipe && matches!(self.state, State::Foreign(_) | State::Damaged(_))
+    }
+
+    /// The stick's disk (`da0`).
+    pub fn disk_name(&self) -> &str {
+        &self.stick.disk.name
+    }
+
+    /// The image the stick was made from.
+    pub fn image_id(&self) -> &str {
+        &self.stick.marker.image_id
     }
 
     /// How many more files slice 4 has room for, whatever their size: a

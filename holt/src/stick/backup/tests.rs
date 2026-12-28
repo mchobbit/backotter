@@ -1,0 +1,1691 @@
+//! The whole run with a made-up PC, person, stick and rustic-bko.  Each test
+//! is named after its promise in docs/design/stick-promises.md (W3, N9).
+
+use super::*;
+use crate::testutil::Tree;
+use std::collections::VecDeque;
+
+const GIB: u64 = 1 << 30;
+const PW: &str = "correct horse";
+/// What the opener says of a pool without one of its disks: its own test
+/// (`a_degraded_pool_is_opened_with_a_warning`) keeps it.
+const DEGRADED: &str = include_str!("../../../tests/fixtures/source-freebsd/degraded.json");
+const LAYOUT: &str = include_str!("../../../tests/corpus/freebsd15/src.json");
+
+/// rustic-bko 0.12's own words.
+const WRONG: &str = "[INFO] using no config file
+error: `rustic_core` experienced an error related to `credentials handling`.
+
+Message:
+The password that has been entered, seems to be incorrect. No suitable key found for the given password. Please check your password and try again.
+
+For more information, see: https://rustic.cli.rs/docs/errors/C002
+
+
+Some additional details ...
+
+Backtrace:
+disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
+";
+
+#[derive(Clone)]
+struct Snap {
+    id: String,
+    first: String,
+    tags: Vec<String>,
+    size: u64,
+}
+
+struct Lab {
+    tree: Tree,
+    top: Tree,
+    /// All that happened: `say ...`, `ask ...`, and each call.
+    did: Vec<String>,
+    answers: VecDeque<Option<String>>,
+    secrets: VecDeque<Option<String>>,
+    terminal: bool,
+    /// What may be refused or fail, by the call's name.
+    fails: Vec<(&'static str, String)>,
+    /// The stop signal comes in this call.
+    stop_in: Option<&'static str>,
+    /// It comes when the call's work is done.
+    late: bool,
+    /// The packs a backup writes: name, content, and the length it is given
+    /// first.
+    packs: Vec<(String, Vec<u8>, u64)>,
+    console: bool,
+    /// What fills the stick: nothing can be written while it is there.
+    fills: Option<PathBuf>,
+    stopped: bool,
+    source: Value,
+    layout: Value,
+    stick: Stick,
+    free: Free,
+    used: u64,
+    speed: u64,
+    password: Option<String>,
+    snaps: Vec<Snap>,
+    made: u64,
+    /// How a rustic-bko command ends, by its verb.
+    ends: Vec<(&'static str, Ran)>,
+    json: String,
+    log: String,
+    open: bool,
+    mounted: bool,
+    /// The stick was pulled out.
+    gone: bool,
+}
+
+fn source() -> Value {
+    crate::json::parse(
+        r#"{"disks": [{"name": "ada0", "dev": "/dev/ada0", "model": "ST500", "serial": "S1", "size_bytes": 500000000000}],
+        "left_out": [{"name": "da1", "dev": "/dev/da1", "model": "Backup Plus", "why": "a USB disk"}],
+        "dump_exclude": ["da0", "da1"],
+        "root": {"kind": "zfs", "dataset": "zroot/ROOT/default", "fstype": "zfs",
+                 "os": {"id": "freebsd", "version_id": "15.1", "pretty_name": "FreeBSD 15.1-RELEASE"}},
+        "mounts": [{"target": "/", "source": "zroot/ROOT/default"}, {"target": "/home", "source": "zroot/home"}],
+        "degraded": [], "unmounted": [], "notes": []}"#,
+    )
+    .unwrap()
+}
+
+/// SOURCE with one more in its list K.
+fn with(mut v: Value, k: &str, item: &str) -> Value {
+    let l = v.get_mut(k).and_then(Value::as_array_mut).unwrap();
+    l.push(crate::json::parse(item).unwrap());
+    v
+}
+
+impl Lab {
+    /// A PC with 10 GiB of files, a new 64 GB stick, and a person who types
+    /// the password twice and then YES.
+    fn new(tag: &str) -> Self {
+        let tree = Tree::new(&format!("{tag}-pc"));
+        tree.file("/etc/rc.conf", "hostname=pc\n")
+            .file("/usr/home/ann/notes", vec![1u8; 300_000])
+            .file("/var/db/pkg/local.sqlite", "x")
+            .file("/data/film", vec![1u8; 2_000_000])
+            .file("/opt/x", vec![1u8; 90_000])
+            .symlink("/home", "/usr/home");
+        let new = Free {
+            bytes: 55 * GIB,
+            inodes: 100_000,
+        };
+        let s = |t: &str| Some(t.to_string());
+        Self {
+            tree,
+            top: Tree::new(&format!("{tag}-stick")),
+            did: Vec::new(),
+            answers: [s("YES")].into(),
+            secrets: [s(PW), s(PW)].into(),
+            terminal: true,
+            fails: Vec::new(),
+            stop_in: None,
+            late: false,
+            packs: Vec::new(),
+            console: false,
+            fills: None,
+            stopped: false,
+            source: source(),
+            layout: crate::json::parse(LAYOUT).unwrap(),
+            stick: Stick {
+                says: vec!["Partition 4 will be added".into()],
+                backups: false,
+                new_free: Some(new),
+                image: "bcb1496d".into(),
+            },
+            free: new,
+            used: 10 * GIB,
+            speed: 40_000_000,
+            password: None,
+            snaps: Vec::new(),
+            made: 0,
+            ends: Vec::new(),
+            json: String::new(),
+            log: String::new(),
+            open: false,
+            mounted: false,
+            gone: false,
+        }
+    }
+
+    /// The same stick and PC after a first good backup.
+    fn second(tag: &str) -> Self {
+        let mut l = Self::new(tag);
+        assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+        l.did.clear();
+        l.stick.backups = true;
+        l.stick.new_free = None;
+        l.password = None;
+        l.answers = [Some("YES".into())].into();
+        l.secrets = [Some(PW.into())].into();
+        l
+    }
+
+    fn go(&mut self, args: &[&str]) -> End {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let o = parse(&args).unwrap();
+        run(self, &o)
+    }
+
+    fn call(&mut self, what: &'static str) -> R<()> {
+        self.did.push(what.into());
+        if self.stop_in == Some(what) {
+            self.stopped = true;
+        }
+        match self.fails.iter().find(|(w, _)| *w == what) {
+            Some((_, e)) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn at(&self, what: &str) -> Option<usize> {
+        self.did.iter().position(|d| d.starts_with(what))
+    }
+
+    fn said(&self, what: &str) -> bool {
+        self.did
+            .iter()
+            .any(|d| d.starts_with("say ") && d.contains(what))
+    }
+
+    /// The first call that writes to the stick.
+    fn first_write(&self) -> Option<usize> {
+        [
+            "carry_out",
+            "speed",
+            "rustic init",
+            "rustic backup",
+            "rustic tag",
+        ]
+        .iter()
+        .filter_map(|w| self.at(w))
+        .min()
+    }
+
+    fn nothing_written(&self) {
+        assert_eq!(self.first_write(), None, "{:#?}", self.did);
+        assert!(!self.open && !self.mounted, "{:#?}", self.did);
+    }
+
+    fn refused(&mut self, args: &[&str], why: &str) {
+        match self.go(args) {
+            End::Refused(w) => assert!(w.contains(why), "{w}"),
+            e => panic!("{e:?}: {:#?}", self.did),
+        }
+        self.nothing_written();
+        assert!(self.said("Nothing was written: the stick and this PC's disks are as they were"));
+    }
+
+    fn failed(&mut self, why: &str) {
+        match self.go(&[]) {
+            End::Fail(w) => assert!(w.contains(why), "{w}"),
+            e => panic!("{e:?}: {:#?}", self.did),
+        }
+        assert!(!self.open && !self.mounted, "{:#?}", self.did);
+        assert!(self.said("The older backups on the stick were not changed"));
+    }
+
+    fn tags(&self) -> &[String] {
+        &self.snaps.last().unwrap().tags
+    }
+
+    fn machine(&self, file: &str) -> Option<String> {
+        let d = std::fs::read_dir(self.top.p("/backotter/machines")).ok()?;
+        let m = d.flatten().next()?.path();
+        std::fs::read_to_string(m.join(file)).ok()
+    }
+
+    fn restorable(&self) -> Option<Value> {
+        let t = std::fs::read_to_string(self.top.p("/restorable.json")).ok()?;
+        Some(crate::json::parse(&t).unwrap())
+    }
+
+    /// The arguments of the backup.
+    fn args(&self) -> &str {
+        &self.did[self.at("rustic backup").unwrap()]
+    }
+
+    fn new_id(&mut self) -> String {
+        self.made += 1;
+        format!("{:064x}", self.made)
+    }
+}
+
+/// The snapshot ID's file in REPO.
+fn mark(repo: &Path, id: &str) {
+    std::fs::create_dir_all(repo.join("snapshots")).unwrap();
+    std::fs::write(repo.join("snapshots").join(id), "").unwrap();
+}
+
+/// A pack of N bytes, by its right name.
+fn pack(n: usize, seed: u8) -> (String, Vec<u8>, u64) {
+    let b: Vec<u8> = (0..n)
+        .map(|i| (i.wrapping_mul(31) as u8).wrapping_add(seed) | 1)
+        .collect();
+    (crate::bytes::sha256_hex(&b), b, n as u64)
+}
+
+fn ran(code: i32, out: &str, err: &str) -> Ran {
+    Ran {
+        code: Some(code),
+        out: out.into(),
+        err: err.into(),
+    }
+}
+
+impl Pc for Lab {
+    fn say(&mut self, l: &str) {
+        self.did.push(format!("say {l}"));
+        self.log(l);
+    }
+    fn log(&mut self, l: &str) {
+        self.log.push_str(l);
+        self.log.push('\n');
+    }
+    fn log_text(&self) -> String {
+        self.log.clone()
+    }
+    fn terminal(&self) -> bool {
+        self.terminal
+    }
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        self.did.push(format!("ask {prompt}"));
+        let _ = self.call("answering");
+        if self.stopped {
+            return None;
+        }
+        self.answers.pop_front().flatten()
+    }
+    fn ask_secret(&mut self, prompt: &str) -> R<Option<String>> {
+        self.did.push(format!("secret {prompt}"));
+        self.call("typing")?;
+        Ok(self.secrets.pop_front().flatten())
+    }
+    fn on_console(&self) -> bool {
+        self.console
+    }
+    fn stopped(&self) -> Option<&'static str> {
+        self.stopped.then_some("SIGINT")
+    }
+    fn now(&self) -> u64 {
+        1_798_000_000 + self.made
+    }
+    fn tidy(&mut self) -> R<()> {
+        self.call("tidy")
+    }
+    fn open_source(&mut self, uncovered: bool) -> R<Value> {
+        self.open = true;
+        self.call("open_source")?;
+        if uncovered {
+            self.did.push("uncovered".into());
+        }
+        Ok(self.source.clone())
+    }
+    fn close_source(&mut self) -> R<()> {
+        self.open = false;
+        self.call("close_source")
+    }
+    fn tree(&self) -> Sys {
+        Sys::sysroot("/", false).with_tree(&self.tree_at())
+    }
+    fn tree_at(&self) -> String {
+        self.tree.root().to_string_lossy().into_owned()
+    }
+    fn used(&mut self, _: &[String]) -> Option<u64> {
+        Some(self.used)
+    }
+    fn root_meta(&mut self) -> R<Value> {
+        self.call("root_meta")?;
+        crate::json::parse(r#"{"schema": 1, "mode": 493}"#).map_err(|e| e.to_string())
+    }
+    fn dump(&mut self, exclude: &[String]) -> R<Value> {
+        self.call("dump")?;
+        assert_eq!(exclude, ["da0", "da1"]);
+        Ok(self.layout.clone())
+    }
+    fn look(&mut self, wipe: bool) -> R<Stick> {
+        self.call("look")?;
+        if wipe {
+            self.did.push("wipe".into());
+        }
+        Ok(self.stick.clone())
+    }
+    fn look_at_backups(&mut self) -> R<Free> {
+        self.call("look_at_backups")?;
+        self.mounted = true;
+        Ok(self.free)
+    }
+    fn look_ends(&mut self) -> R<()> {
+        self.mounted = false;
+        self.call("look_ends")
+    }
+    fn carry_out(&mut self) -> R<()> {
+        self.call("carry_out")?;
+        self.mounted = true;
+        Ok(())
+    }
+    fn reopen(&mut self) -> R<()> {
+        self.call("reopen")
+    }
+    fn free(&mut self) -> Option<Free> {
+        Some(self.free)
+    }
+    fn close_stick(&mut self) -> R<()> {
+        self.mounted = false;
+        self.call("close_stick")
+    }
+    fn flush(&mut self) -> R<()> {
+        assert!(!self.mounted);
+        self.call("flush")
+    }
+    fn stick_gone(&self) -> bool {
+        self.gone
+    }
+    fn top(&self) -> PathBuf {
+        self.top.root().to_path_buf()
+    }
+    fn speed(&mut self) -> R<u64> {
+        self.call("speed")?;
+        if self.fills.as_ref().is_some_and(|p| p.exists()) {
+            return Err("No space left on device".into());
+        }
+        Ok(self.speed)
+    }
+    fn keep_password(&mut self, p: &str) -> R<()> {
+        self.password = Some(p.into());
+        Ok(())
+    }
+    fn password_of(&mut self, _: &str) -> R<String> {
+        self.call("password_of")?;
+        Ok(PW.into())
+    }
+    fn private(&mut self, name: &str, text: &str) -> R<String> {
+        assert_eq!(name, "system.json");
+        self.json = text.into();
+        Ok("/ram/system.json".into())
+    }
+    fn read_back(&mut self, _: &Path, _: &str, _: &str) -> R<()> {
+        self.call("read_back")
+    }
+
+    fn rustic(&mut self, repo: &Path, args: &[String], show: Show<'_>) -> Ran {
+        const VERBS: [&str; 9] = [
+            "repair",
+            "init",
+            "backup",
+            "check",
+            "snapshots",
+            "cat",
+            "dump",
+            "tag",
+            "ls",
+        ];
+        let verb = VERBS.into_iter().find(|v| args.iter().any(|a| a == v));
+        let verb = verb.unwrap();
+        self.did.push(format!("rustic {verb} {}", args.join(" ")));
+        // As the real one, which writes them as it goes on.
+        if verb == "backup" {
+            for (name, content, len) in &self.packs {
+                let d = repo.join("data").join(&name[..2]);
+                std::fs::create_dir_all(&d).unwrap();
+                let mut f = std::fs::File::create(d.join(name)).unwrap();
+                f.set_len(*len).unwrap();
+                std::io::Write::write_all(&mut f, content).unwrap();
+                f.sync_all().unwrap();
+            }
+        }
+        if self.stop_in == Some(verb) {
+            self.stopped = true;
+            if !self.late {
+                return ran(130, "", "");
+            }
+        }
+        if self.stopped && !self.late && show != Show::Last {
+            return ran(130, "", "");
+        }
+        if self.password.as_deref() != Some(PW) {
+            return ran(1, "", WRONG);
+        }
+        let end = self.ends.iter().find(|(v, _)| *v == verb);
+        let end = end.map(|(_, r)| r.clone());
+        if let Some(r) = end.as_ref().filter(|r| !matches!(r.code, Some(0 | 3))) {
+            return r.clone();
+        }
+        let list = |l: &[Snap]| {
+            let one = |(i, s): (usize, &Snap)| {
+                let tags: Vec<String> = s.tags.iter().map(|t| format!("{t:?}")).collect();
+                format!(
+                    r#"{{"id": "{}", "original": "{}", "tree": "t", "time": "2026-12-27T10:00:{i:02}Z", "hostname": "pc", "tags": [{}], "summary": {{"total_bytes_processed": {}, "items_incomplete": {}}}}}"#,
+                    s.id,
+                    s.first,
+                    tags.join(","),
+                    s.size,
+                    if s.tags.iter().any(|t| t == "test-lacks") {
+                        30
+                    } else {
+                        0
+                    }
+                )
+            };
+            let l: Vec<String> = l.iter().enumerate().map(one).collect();
+            format!(r#"[{{"group_key": {{}}, "snapshots": [{}]}}]"#, l.join(","))
+        };
+        match verb {
+            "init" => {
+                std::fs::create_dir_all(repo.join("snapshots")).unwrap();
+                std::fs::write(repo.join("config"), "{}").unwrap();
+                ran(0, "", "")
+            }
+            "cat" => ran(0, r#"{"id": "0123456789abcdef"}"#, ""),
+            "snapshots" => ran(0, &list(&self.snaps), ""),
+            "repair" => ran(0, "", ""),
+            "backup" => {
+                let id = self.new_id();
+                let tags = args.windows(2).filter(|w| w[0] == "--tag");
+                let tags = tags.map(|w| w[1].clone()).collect();
+                self.snaps.push(Snap {
+                    id: id.clone(),
+                    first: id.clone(),
+                    tags,
+                    // (More than they take on the disk: compressed there.)
+                    size: self.used * 2,
+                });
+                mark(repo, &id);
+                let mut r = end.unwrap_or_else(|| ran(0, "", ""));
+                r.out = format!(r#"{{"message_type":"summary","snapshot_id":"{id}"}}"#);
+                r
+            }
+            "tag" => {
+                let id = self.new_id();
+                let of = args.last().unwrap();
+                let s = self.snaps.iter_mut().find(|s| s.id == *of).unwrap();
+                s.id.clone_from(&id);
+                mark(repo, &id);
+                match args[1].as_str() {
+                    "--add" => s.tags.push(args[2].clone()),
+                    _ => s.tags.retain(|t| *t != args[2]),
+                }
+                ran(0, "", "")
+            }
+            "dump" => end.unwrap_or_else(|| ran(0, &self.json, "")),
+            _ => end.unwrap_or_else(|| ran(0, "", "")),
+        }
+    }
+}
+
+// ---- a good backup ---------------------------------------------------------------
+
+#[test]
+fn w3_a_whole_backup_is_a_pass() {
+    let mut l = Lab::new("w3pass");
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    assert_eq!(End::Pass.code(), 0);
+    assert!(l.tags().is_empty());
+    assert!(l.said("RESULT: PASS"));
+    assert!(!l.open && !l.mounted);
+    let r = l.restorable().unwrap();
+    assert_eq!(r.get_str("snapshot"), Some(l.snaps[0].id.as_str()));
+    assert!(r.get("partial").is_none());
+    // The backup is of the whole tree, as / of the PC, unchecked at first.
+    let a = l.args();
+    for w in [
+        "--as-path /",
+        "--set-atime yes",
+        "--tag bko-unchecked",
+        "--group-by host,label",
+        "--add-file /.bko-holt/system.json=/ram/system.json",
+        "--host host1",
+    ] {
+        assert!(a.contains(w), "{w}: {a}");
+    }
+    assert!(!a.contains("--glob"), "{a}");
+    // `/`'s own metadata is in the layout (W8).
+    let j = crate::json::parse(&l.json).unwrap();
+    assert_eq!(j.u64_at(&["layout", "snapshot_root", "mode"]), Some(493));
+    assert_eq!(j.get_u64("sequence"), Some(1));
+}
+
+/// The stick is unmounted and mounted again between the backup and the check,
+/// all data is read, and the tag goes only after everything has read back.
+#[test]
+fn w3_the_check_reads_the_stick_not_memory() {
+    let mut l = Lab::new("w3reopen");
+    assert_eq!(l.go(&[]), End::Pass);
+    let order = [
+        "rustic backup",
+        "reopen",
+        "rustic check",
+        "rustic dump",
+        "read_back",
+        "rustic tag",
+    ];
+    let at: Vec<usize> = order.iter().map(|w| l.at(w).unwrap()).collect();
+    assert!(at.is_sorted(), "{at:?}");
+    assert!(l.did[at[2]].contains("check --read-data"));
+    assert!(l.did[at[5]].contains("tag --remove bko-unchecked"));
+}
+
+#[test]
+fn w3_a_failed_read_back_is_a_fail_and_stays_unchecked() {
+    for (verb, end) in [
+        ("check", ran(1, "", "[ERROR] pack abc: hash mismatch")),
+        ("dump", ran(0, "{}", "")),
+        ("dump", ran(1, "", "gone")),
+    ] {
+        let mut l = Lab::new("w3bad");
+        l.ends.push((verb, end));
+        l.failed("read back");
+        assert!(l.tags().contains(&"bko-unchecked".to_string()));
+        assert!(l.machine("backups.txt").unwrap().contains("unchecked"));
+        assert!(l.restorable().is_none());
+    }
+    for call in ["reopen", "read_back", "carry_out", "speed", "root_meta"] {
+        let mut l = Lab::new("w3bad2");
+        l.fails.push((call, format!("{call} broke")));
+        l.failed(&format!("{call} broke"));
+        assert!(l.restorable().is_none());
+    }
+    assert_eq!(End::Fail(String::new()).code(), 1);
+}
+
+#[test]
+fn w3_a_stick_that_stays_mounted_is_a_fail() {
+    let mut l = Lab::new("w3mounted");
+    l.fails
+        .push(("close_stick", "/mnt/bko-stick is still mounted".into()));
+    assert!(matches!(l.go(&[]), End::Fail(w) if w.contains("still mounted")));
+}
+
+// ---- before the YES ----------------------------------------------------------------
+
+#[test]
+fn w7_yes_is_typed_before_the_first_write() {
+    let mut l = Lab::new("w7yes");
+    l.go(&[]);
+    assert!(l.at("ask Type YES").unwrap() < l.first_write().unwrap());
+    for a in [Some("yes"), Some(""), Some("y"), Some("YES "), None] {
+        let mut l = Lab::new("w7no");
+        l.answers = [a.map(str::to_string)].into();
+        l.refused(&[], "YES wasn't typed");
+    }
+}
+
+/// Also after a menu, on both of its ways on.
+#[test]
+fn w7_a_menu_is_no_yes() {
+    for pick in ["1", "3"] {
+        let mut l = Lab::new("w7menu");
+        l.used = 50 * GIB;
+        l.free.bytes = 55 * GIB;
+        l.stick.new_free = Some(Free {
+            bytes: 59 * GIB - 100_000,
+            inodes: 99_999,
+        });
+        l.answers = [Some(pick.to_string()), Some("no".into())].into();
+        l.refused(&[], "YES wasn't typed");
+        assert!(l.at("ask Type a number").unwrap() < l.at("ask Type YES").unwrap());
+    }
+}
+
+#[test]
+fn w10_every_refusal_comes_before_the_first_write() {
+    for call in ["tidy", "look", "open_source", "dump"] {
+        let mut l = Lab::new("w10");
+        l.fails
+            .push((call, format!("{call} says no.  Nothing was written.")));
+        l.refused(&[], &format!("{call} says no"));
+        assert!(l.said(&format!("STOPPED: {call} says no.")));
+        assert!(!l.said("no.  Nothing was written"));
+        assert_eq!(l.at("ask"), None);
+        assert_eq!(l.at("secret"), None);
+    }
+    let mut l = Lab::second("w10second");
+    l.fails.push(("look_at_backups", "damaged".into()));
+    l.refused(&[], "damaged");
+    assert_eq!(End::Refused(String::new()).code(), 1);
+}
+
+#[test]
+fn w11_a_dry_run_makes_every_check_and_writes_nothing() {
+    let mut l = Lab::new("w11");
+    assert_eq!(l.go(&["--dry-run"]), End::Dry);
+    l.nothing_written();
+    assert_eq!((l.at("ask"), l.at("secret")), (None, None));
+    assert!(l.said("Partition 4 will be added") && l.said("DRY RUN"));
+    assert!(l.at("dump").is_some() && l.at("look").is_some());
+    let mut l = Lab::second("w11b");
+    assert_eq!(l.go(&["--dry-run"]), End::Dry);
+    l.nothing_written();
+    let mut l = Lab::new("w11c");
+    l.terminal = false;
+    l.used = 90 * GIB;
+    assert_eq!(l.go(&["--dry-run"]), End::Dry);
+    assert!(l.said("It may not fit") && l.said("A real run asks you"));
+    l.nothing_written();
+}
+
+#[test]
+fn w18_a_wrong_password_stops_before_any_write() {
+    let mut l = Lab::second("w18");
+    l.secrets = [Some("wrong".into())].into();
+    l.refused(&[], "the password doesn't open");
+    assert!(
+        ran(1, "", WRONG)
+            .why()
+            .starts_with("exit 1: The password that has")
+    );
+    let mut l = Lab::second("w18bad");
+    l.ends
+        .push(("snapshots", ran(1, "", "error: index is broken")));
+    l.refused(
+        &[],
+        "can't be opened: rustic-bko: exit 1: error: index is broken",
+    );
+    let mut l = Lab::second("w18none");
+    l.secrets = [None].into();
+    l.refused(&[], "no password was typed");
+}
+
+#[test]
+fn w18_a_new_password_is_typed_twice_and_a_lost_one_is_lost() {
+    let s = |t: &str| Some(t.to_string());
+    let mut l = Lab::new("w18new");
+    l.secrets = [s("a"), s("b"), s(PW), s(PW)].into();
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("nobody can recover it"));
+    let mut l = Lab::new("w18never");
+    l.secrets = [s("a"), s("b"), s("a"), s("b"), s("a"), s("b")].into();
+    l.refused(&[], "weren't the same");
+    let mut l = Lab::new("w18keys");
+    l.console = true;
+    assert_eq!(l.go(&[]), End::Pass);
+    let keys = l.at("say The keyboard is the US layout").unwrap();
+    assert!(keys < l.at("secret").unwrap());
+    let mut l = Lab::second("w18keys2");
+    l.console = true;
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("The keyboard is the US layout"));
+    let mut l = Lab::new("w18utf");
+    l.fails
+        .push(("typing", "the password typed isn't UTF-8".into()));
+    l.refused(&[], "isn't UTF-8");
+    let mut l = Lab::new("w18empty");
+    l.secrets = [s(""), s("")].into();
+    l.refused(&[], "no password was typed");
+}
+
+#[test]
+fn n6_the_password_is_in_no_text() {
+    let mut l = Lab::new("n6");
+    l.go(&[]);
+    assert!(!l.did.iter().any(|d| d.contains(PW)));
+    assert!(!l.log.contains(PW) && !l.json.contains(PW));
+    let mut left = vec![l.top.root().to_path_buf()];
+    while let Some(d) = left.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.path().is_dir() {
+                left.push(e.path());
+            } else {
+                let b = std::fs::read(e.path()).unwrap();
+                assert!(!String::from_utf8_lossy(&b).contains(PW), "{:?}", e.path());
+            }
+        }
+    }
+}
+
+// ---- what isn't saved ----------------------------------------------------------------
+
+#[test]
+fn w2_w4_w17_what_is_not_saved_is_named_first_and_makes_it_partial() {
+    for (item, says, tag) in [
+        (
+            r#"{"kind": "volume", "name": "zroot/vm", "size_bytes": 1073741824, "why": "a ZFS volume", "partial": true}"#,
+            "the content of the ZFS volume zroot/vm (1 GiB)",
+            "excluded:zroot/vm",
+        ),
+        (
+            r#"{"kind": "boot_environment", "name": "zroot/ROOT/old", "why": "another", "partial": true}"#,
+            "the boot environment zroot/ROOT/old",
+            "excluded:zroot/ROOT/old",
+        ),
+        (
+            r#"{"kind": "dataset", "name": "zroot/a b", "why": "canmount=noauto", "partial": true, "holds_files": true}"#,
+            "the ZFS dataset zroot/a b",
+            "excluded:zroot/a\\040b",
+        ),
+        (
+            r#"{"kind": "pool", "name": "tank", "why": "not here", "partial": true}"#,
+            "the ZFS pool tank",
+            "excluded:tank",
+        ),
+    ] {
+        let mut l = Lab::new("w2");
+        l.source = with(source(), "unmounted", item);
+        assert_eq!(l.go(&[]), End::Partial, "{:#?}", l.did);
+        let named = l.did.iter().position(|d| d.contains(says)).unwrap();
+        assert!(named < l.at("ask Type YES").unwrap(), "{says}");
+        assert_eq!(l.tags(), [tag, "partial:1"]);
+        // In the result, on the stick, and for the restore's list.
+        let end = l.did.iter().rposition(|d| d.contains(says)).unwrap();
+        assert!(end > l.at("say RESULT: PARTIAL").unwrap());
+        assert!(l.machine("README.txt").unwrap().contains(says));
+        assert!(l.machine("backups.txt").unwrap().contains(tag));
+        assert_eq!(l.restorable().unwrap().get_u64("partial"), Some(1));
+    }
+    assert_eq!(End::Partial.code(), 3);
+}
+
+#[test]
+fn w5_what_is_never_saved_is_said_before_the_yes_and_stays_a_pass() {
+    let mut l = Lab::new("w5");
+    let mut s = source();
+    for (kind, why) in [
+        ("snapshots", "3 snapshots"),
+        ("holds", "1 snapshots with a hold"),
+        ("bookmarks", "2 bookmarks"),
+        ("clones", "1 clones"),
+        ("swap", "swap: nothing"),
+    ] {
+        let item =
+            format!(r#"{{"kind": "{kind}", "name": "zroot", "why": "{why}", "partial": false}}"#);
+        s = with(s, "unmounted", &item);
+    }
+    // One that every PC has, and that holds nothing, is no news.
+    let empty = r#"{"kind": "dataset", "name": "zroot/usr", "why": "canmount=off: it holds no files", "partial": false}"#;
+    l.source = with(s, "unmounted", empty);
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(!l.said("zroot/usr") && l.log.contains("not mounted: zroot/usr"));
+    assert!(l.said("1 ZFS dataset that isn't mounted and holds no files"));
+    let yes = l.at("ask Type YES").unwrap();
+    for w in [
+        "3 snapshots",
+        "with a hold",
+        "2 bookmarks",
+        "1 clones",
+        "sockets, and what is in swap",
+    ] {
+        assert!(l.did[..yes].iter().any(|d| d.contains(w)), "{w}");
+    }
+    assert!(l.tags().is_empty());
+}
+
+#[test]
+fn w15_a_partition_it_can_not_save_stops_it_until_you_name_it() {
+    let item = r#"{"kind": "partition", "name": "/dev/ada0p5", "why": "it holds data of a kind bko-holt doesn't know", "partial": true}"#;
+    let mut l = Lab::new("w15");
+    l.source = with(source(), "unmounted", item);
+    l.refused(&[], "--leave-empty /dev/ada0p5");
+    // Also one that the opener thinks nobody misses.
+    let spare = item.replace("true", "false");
+    let mut l = Lab::new("w15spare");
+    l.source = with(source(), "unmounted", &spare);
+    assert_eq!(l.go(&["--leave-empty", "ada0p5"]), End::Partial);
+    assert_eq!(l.tags(), ["left-empty:ada0p5", "partial:1"]);
+    assert!(l.said("NOT saved, so this backup will be PARTIAL"));
+    for a in ["/dev/ada0p5", "ada0p5"] {
+        let mut l = Lab::new("w15named");
+        l.source = with(source(), "unmounted", item);
+        assert_eq!(l.go(&["--leave-empty", a]), End::Partial);
+        assert!(l.at("uncovered").is_some());
+        assert_eq!(l.tags(), ["left-empty:ada0p5", "partial:1"]);
+    }
+}
+
+#[test]
+fn n4_w12_a_name_that_fits_nothing_is_refused() {
+    let mut l = Lab::new("n4");
+    l.refused(
+        &["--leave-empty", "/dev/ada0p9"],
+        "no partition of that name",
+    );
+    let mut l = Lab::new("n4b");
+    l.refused(&["--leave-out", "zroot/vm"], "no ZFS volume of that name");
+    let mut l = Lab::new("n4c");
+    l.refused(
+        &["--exclude", "/nowhere"],
+        "not one of the folders that can be left out (the big ones are /data)",
+    );
+}
+
+#[test]
+fn w12_a_folder_is_left_out_by_name_and_named_everywhere() {
+    let mut l = Lab::new("w12");
+    assert_eq!(l.go(&["--exclude", "/data"]), End::Partial);
+    let yes = l.at("ask Type YES").unwrap();
+    assert!(
+        l.did[..yes]
+            .iter()
+            .any(|d| d.contains("what is in /data ("))
+    );
+    assert_eq!(l.tags(), ["excluded:/data"]);
+    let glob = format!("--glob !{}/data/*", l.tree_at());
+    assert!(l.args().contains(&glob), "{}", l.args());
+    assert!(l.machine("README.txt").unwrap().contains("  /data ("));
+    assert!(l.machine("backups.txt").unwrap().contains("excluded:/data"));
+    assert!(l.machine("excluded.txt").unwrap().contains("\t/data"));
+    let end = l.at("say RESULT: PARTIAL").unwrap();
+    assert!(l.did[end..].iter().any(|d| d.contains("/data")));
+}
+
+/// /home is a link here: its real path counts, and each user's folder stays.
+/// The first run filled the stick with the folder that is left out now: with
+/// no backup in the store, it is made anew.  Never when there is one.
+#[test]
+fn w13_n10_a_first_run_that_filled_the_stick_makes_room_for_the_next() {
+    let next = |l: &mut Lab, free: u64| {
+        l.did.clear();
+        l.ends.clear();
+        l.stick.backups = true;
+        l.free.bytes = free;
+        l.answers = [Some("YES".into())].into();
+        l.secrets = [Some(PW.into())].into();
+    };
+    let p = pack(300_000, 1);
+    let at = format!(
+        "/backotter/machines/root-1000000000000000001/repo/data/{}/{}",
+        &p.0[..2],
+        p.0
+    );
+    let full = ran(1, "", "error: No space left on device");
+    let args = ["--try-anyway", "--exclude", "/data"];
+    for (free, stays) in [(1000, false), (55 * GIB, true)] {
+        let mut l = Lab::new("w13anew");
+        l.packs = vec![p.clone()];
+        l.ends.push(("backup", full.clone()));
+        l.failed("the stick is full");
+        l.packs.clear();
+        next(&mut l, free);
+        l.fills = (!stays).then(|| l.top.p(&at));
+        assert_eq!(l.go(&args), End::Partial, "{:#?}", l.did);
+        assert_eq!(l.said("is removed, to make room"), !stays);
+        assert_eq!(l.top.p(&at).exists(), stays);
+        assert_eq!(l.at("rustic init").is_some(), !stays);
+    }
+    let mut l = Lab::second("w13keep");
+    l.packs = vec![p];
+    l.ends.push(("backup", full));
+    l.failed("the stick is full");
+    l.packs.clear();
+    next(&mut l, 1000);
+    assert_eq!(l.go(&args), End::Partial, "{:#?}", l.did);
+    assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
+    assert_eq!(l.snaps.len(), 2);
+}
+
+/// One inside another is left out with it: named and counted once.
+#[test]
+fn w12_a_folder_inside_another_counts_once() {
+    for args in [
+        ["/usr/home", "/usr/home/ann"],
+        ["/usr/home/ann", "/usr/home"],
+    ] {
+        let mut l = Lab::new("w12nest");
+        let args = ["--exclude", args[0], "--exclude", args[1]];
+        assert_eq!(l.go(&args), End::Partial);
+        assert_eq!(l.tags(), ["excluded:/usr/home"]);
+        let j = crate::json::parse(&l.json).unwrap();
+        let left = 10 * GIB - j.u64_at(&["backup", "used_bytes"]).unwrap();
+        assert!((300_000..500_000).contains(&left), "{left}");
+    }
+}
+
+#[test]
+fn w12_home_is_left_out_by_its_real_path() {
+    let mut l = Lab::new("w12home");
+    assert_eq!(l.go(&["--exclude", "/home/"]), End::Partial);
+    let glob = format!("--glob !{}/usr/home/*/*", l.tree_at());
+    assert!(l.args().contains(&glob), "{}", l.args());
+}
+
+#[test]
+fn w12_the_systems_own_folders_are_never_left_out() {
+    for p in [
+        "/",
+        "/bin",
+        "/boot",
+        "/etc",
+        "/etc/ssh",
+        "/lib",
+        "/libexec",
+        "/rescue",
+        "/sbin",
+        "/usr",
+        "/usr/local",
+        "/usr/local/etc",
+        "/usr/lib/x",
+        "/var",
+        "/var/db",
+        "/var/db/pkg",
+        "/var/db/freebsd-update",
+        "/var/cron",
+        "/a,b",
+        "/dev",
+        "/usr/bin",
+    ] {
+        assert!(!room::may_leave(p, false), "{p}");
+    }
+    for p in [
+        "/home",
+        "/home/ann",
+        "/usr/home",
+        "/usr/home/ann",
+        "/usr/src",
+        "/usr/ports",
+        "/data",
+        "/var/log",
+        "/var/mail",
+        "/root",
+        "/etcetera",
+    ] {
+        assert!(room::may_leave(p, false), "{p}");
+    }
+    assert!(!room::may_leave("/.snap", false) && !room::may_leave("/data/.snap", false));
+    assert!(room::may_leave("/var/db/mysql", true));
+    assert!(!room::may_leave("/var/db/mysql", false));
+    assert!(!room::may_leave("/var/db/pkg", true));
+    let mut l = Lab::new("w12sys");
+    l.refused(&["--exclude", "/etc"], "not one of the folders");
+}
+
+#[test]
+fn w12_the_last_choice_is_offered_again() {
+    for (pick, end) in [("1", End::Partial), ("2", End::Pass)] {
+        let mut l = Lab::new("w12again");
+        assert_eq!(l.go(&["--exclude", "/data"]), End::Partial);
+        l.did.clear();
+        l.stick.backups = true;
+        l.answers = [Some(pick.into()), Some("YES".into())].into();
+        l.secrets = [Some(PW.into())].into();
+        assert_eq!(l.go(&[]), end);
+        assert!(l.said("The last backup left out /data"));
+        assert_eq!(l.machine("excluded.txt").is_some(), end == End::Partial);
+    }
+}
+
+#[test]
+fn w12_a_pattern_means_only_itself() {
+    assert_eq!(
+        room::pattern("/mnt/bko-src", "/a[b]*{c}!", "/home"),
+        "!/mnt/bko-src/a\\[b\\]\\*\\{c\\}\\!/*"
+    );
+}
+
+// ---- the room --------------------------------------------------------------------------
+
+#[test]
+fn w13_the_estimate_is_linuxs() {
+    let need = |used, last, stored| Adds { used, last, stored }.need();
+    assert_eq!(need(10 * GIB, None, 0), 15 * GIB);
+    assert_eq!(need(20 * GIB, Some(15 * GIB), 0), 10 * GIB);
+    assert_eq!(need(20 * GIB, Some(25 * GIB), 0), 5 * GIB);
+    assert_eq!(need(u64::MAX, None, 0), u64::MAX);
+    // What is there already isn't asked for again.
+    assert_eq!(need(10 * GIB, None, 6 * GIB), 9 * GIB);
+    assert_eq!(need(10 * GIB, None, 90 * GIB), 64 << 20);
+}
+
+/// What a snapshot holds is counted uncompressed, here twice what the files
+/// take: 10 GiB more are 10 GiB more all the same.
+#[test]
+fn w13_growth_is_measured_like_with_like() {
+    let grown = |tag: &str, free: u64| {
+        let mut l = Lab::second(tag);
+        l.used = 20 * GIB;
+        l.free.bytes = free;
+        l
+    };
+    // 10, a twentieth of 20, and 4.
+    let mut l = grown("w13grow", 15 * GIB - 1);
+    l.answers = [None].into();
+    l.refused(&[], "no number");
+    assert!(l.said("the backup may need 15 GiB"));
+    let mut l = grown("w13grow2", 15 * GIB);
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    let j = crate::json::parse(&l.json).unwrap();
+    assert_eq!(j.u64_at(&["backup", "used_bytes"]), Some(20 * GIB));
+    // An older one that doesn't say it: the room for all of it.
+    let mut l = grown("w13grow3", 25 * GIB);
+    l.json = l.json.replace("used_bytes", "x");
+    l.answers = [None].into();
+    l.refused(&[], "no number");
+    assert!(l.said("the backup may need 26 GiB"));
+}
+
+/// A run that had the room and was cut off has it the next time too, and what
+/// it stored is used again: but for what isn't whole.
+#[test]
+fn w13_w6_a_run_that_was_cut_off_goes_on_where_it_was() {
+    let mut l = Lab::new("w13cut");
+    let (good, mut bad) = (pack(300_000, 1), pack(200_000, 2));
+    bad.1[100_000] ^= 1;
+    l.packs = vec![good.clone(), bad.clone()];
+    l.stop_in = Some("backup");
+    l.failed("stopped by SIGINT");
+    assert!(l.said("What it stored so far stays on the stick"));
+    let need = Adds {
+        used: l.used,
+        ..Default::default()
+    }
+    .need();
+    let again = |l: &mut Lab, free: u64| {
+        (l.stop_in, l.stopped) = (None, false);
+        l.packs.clear();
+        l.did.clear();
+        l.stick.backups = true;
+        l.free.bytes = free;
+        l.secrets = [Some(PW.into())].into();
+    };
+    again(&mut l, need - 500_001);
+    l.answers = [None].into();
+    l.refused(&[], "no number");
+    again(&mut l, need - 500_000);
+    l.answers = [Some("YES".into())].into();
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    assert!(
+        l.said("An earlier backup was cut off.  The 488 KiB"),
+        "{:#?}",
+        l.did
+    );
+    let (fix, save) = (l.at("rustic repair repair index"), l.at("rustic backup"));
+    assert!(fix.is_some() && fix < save && l.at("ask Type YES") < fix);
+    let m = l.top.p("/backotter/machines/root-1000000000000000001");
+    let at = |p: &str| m.join(p).exists();
+    assert!(at(&format!("repo/data/{}/{}", &good.0[..2], good.0)));
+    assert!(!at(&format!("repo/data/{}/{}", &bad.0[..2], bad.0)));
+    assert!(at(&format!("cut-off/{}", bad.0)));
+    // Nothing was cut off since: nothing to look for.
+    again(&mut l, 55 * GIB);
+    l.answers = [Some("YES".into())].into();
+    assert_eq!(l.go(&[]), End::Pass);
+    assert_eq!(l.at("rustic repair"), None);
+    assert!(!l.said("was cut off"));
+}
+
+/// The folder is chosen in the menu; then it fits, and is left out.
+#[test]
+fn w13_when_it_may_not_fit_you_choose() {
+    let tight = |tag: &str| {
+        let mut l = Lab::new(tag);
+        // 50 GiB and a tenth, and 4: over by less than /data has.
+        l.used = 50 * GIB;
+        l.stick.new_free = Some(Free {
+            bytes: 59 * GIB - 1_000_000,
+            inodes: 99_999,
+        });
+        l
+    };
+    let mut l = tight("w13a");
+    l.answers = [Some("1".into()), Some("YES".into())].into();
+    assert_eq!(l.go(&[]), End::Partial, "{:#?}", l.did);
+    assert!(l.said("It may not fit") && l.said("1. Leave out what is in /data ("));
+    assert_eq!(l.tags(), ["excluded:/data"]);
+    let mut l = tight("w13b");
+    l.answers = [Some("2".into()), Some("YES".into())].into();
+    assert_eq!(l.go(&[]), End::Pass);
+    for a in [Some("3"), Some("9"), Some("0"), Some("x"), None] {
+        let mut l = tight("w13c");
+        l.answers = [a.map(str::to_string)].into();
+        l.refused(
+            &[],
+            if a == Some("3") {
+                "you chose to stop"
+            } else {
+                "no number"
+            },
+        );
+        // Before a new password is asked for.
+        assert_eq!(l.at("secret"), None);
+    }
+    let mut l = tight("w13d");
+    l.terminal = false;
+    l.refused(&["--password-file", "/tmp/pw"], "or --try-anyway");
+    let mut l = tight("w13e");
+    assert_eq!(l.go(&["--try-anyway"]), End::Pass);
+}
+
+#[test]
+fn w13_too_few_free_inodes_count_as_too_little_room() {
+    let mut l = Lab::new("w13inodes");
+    l.stick.new_free = Some(Free {
+        bytes: 55 * GIB,
+        inodes: 900,
+    });
+    l.answers = [None].into();
+    l.refused(&[], "no number");
+    assert!(l.said("files on the stick"));
+}
+
+#[test]
+fn w13_w6_a_full_stick_fails_and_the_older_backups_stay() {
+    let mut l = Lab::second("w13full");
+    l.ends
+        .push(("backup", ran(1, "", "error: No space left on device")));
+    // The one it was at has its length, and nothing in most of it.
+    let (whole, mut cut) = (pack(300_000, 1), pack(100_000, 2));
+    cut.2 = 40_000_000;
+    l.packs = vec![whole.clone(), cut.clone()];
+    l.failed("the stick is full");
+    assert!(l.said("What it stored so far stays on the stick"));
+    assert!(l.said("may need less room"));
+    let d = l
+        .top
+        .p("/backotter/machines/root-1000000000000000001/repo/data");
+    let at = |p: &(String, Vec<u8>, u64)| d.join(&p.0[..2]).join(&p.0).exists();
+    assert!(at(&whole) && !at(&cut));
+    assert_eq!(l.snaps.len(), 1);
+    assert!(l.tags().is_empty());
+    assert_eq!(
+        l.restorable().unwrap().get_str("snapshot"),
+        Some(l.snaps[0].id.as_str())
+    );
+}
+
+#[test]
+fn w3_a_pulled_stick_is_named() {
+    let mut l = Lab::second("w3gone");
+    l.ends.push(("backup", ran(1, "", "Device not configured")));
+    l.gone = true;
+    l.failed("the stick isn't there any more");
+    assert!(l.said("Device not configured"));
+    assert_eq!(l.at("flush"), None);
+}
+
+// ---- the restore, and a pool with a missing disk ------------------------------------
+
+#[test]
+fn w14_a_restore_that_will_refuse_or_ask_is_said_before_the_yes() {
+    for (accept, says, tag) in [
+        (
+            "null",
+            "a restore will REFUSE this backup",
+            "restore-refused",
+        ),
+        (
+            "\"--accept-x\"",
+            "A restore will need a decision",
+            "restore-asks",
+        ),
+    ] {
+        let mut l = Lab::new("w14");
+        let v = format!(r#"[{{"text": "the odd thing", "accept": {accept}}}]"#);
+        l.layout
+            .put("restore_refused", crate::json::parse(&v).unwrap());
+        assert_eq!(l.go(&[]), End::Partial);
+        let yes = l.at("ask Type YES").unwrap();
+        assert!(
+            l.did[..yes].iter().any(|d| d.contains(says)),
+            "{:#?}",
+            l.did
+        );
+        assert!(l.did[..yes].iter().any(|d| d.contains("the odd thing")));
+        assert_eq!(l.tags(), [tag]);
+        assert_eq!(
+            l.restorable().unwrap().get_str("restore"),
+            tag.strip_prefix("restore-")
+        );
+    }
+}
+
+/// load's own plan is asked, not only the dump's list; and it takes every
+/// FreeBSD system of the corpus.
+#[test]
+fn w14_loads_own_plan_is_asked() {
+    let mut v = crate::json::parse(LAYOUT).unwrap();
+    assert_eq!(crate::load::trial::whole(&v), Vec::<String>::new());
+    for g in [
+        "freebsd14",
+        "freebsd15-mirror",
+        "ghostbsd26",
+        "ghostbsd26-zfs",
+        "hardenedbsd15",
+        "hardenedbsd15-zfs",
+    ] {
+        let p = format!("{}/tests/corpus/{g}/src.json", env!("CARGO_MANIFEST_DIR"));
+        let v = crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(crate::load::trial::whole(&v), Vec::<String>::new(), "{g}");
+    }
+    let disk = &mut v
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()[0];
+    let part = &mut disk
+        .get_mut("partitions")
+        .and_then(Value::as_array_mut)
+        .unwrap()[1];
+    part.put(
+        "content",
+        crate::json::parse(r#"{"type": "no such type"}"#).unwrap(),
+    );
+    assert!(!crate::load::trial::whole(&v).is_empty());
+}
+
+#[test]
+fn w16_a_pool_without_one_of_its_disks_is_saved_with_a_warning() {
+    let mut l = Lab::new("w16");
+    l.source = with(source(), "degraded", DEGRADED);
+    assert_eq!(l.go(&[]), End::Pass);
+    // The opener's own words for the disk that isn't there.
+    assert!(l.said("(mirror-0 DEGRADED, 13835058055282163712 UNAVAIL)"));
+    let w = "the ZFS pool zroot is DEGRADED";
+    let first = l.did.iter().position(|d| d.contains(w)).unwrap();
+    let last = l.did.iter().rposition(|d| d.contains(w)).unwrap();
+    assert!(first < l.at("ask Type YES").unwrap());
+    assert!(last > l.at("say RESULT").unwrap());
+    assert_eq!(l.tags(), ["degraded:zroot"]);
+    assert!(l.restorable().unwrap().get("degraded").is_some());
+}
+
+#[test]
+fn n3_external_disks_are_listed() {
+    let mut l = Lab::new("n3");
+    l.go(&[]);
+    assert!(l.said("Left alone") && l.said("/dev/da1 (Backup Plus): a USB disk"));
+}
+
+// ---- files that can't be read ------------------------------------------------------------
+
+#[test]
+fn w3_a_file_that_can_not_be_read_is_named_and_makes_it_partial() {
+    let mut l = Lab::new("w3unread");
+    let at = l.tree_at();
+    let err = format!(
+        r#"{{"message_type":"error","error":{{"message":"Error: x caused by: {at}/etc/bad: IO error for operation on {at}/etc/bad: Input/output error (os error 5)"}},"during":"archival","item":"{at}/etc/bad"}}
+[WARN] ignoring file flags of {at}/etc/odd: Operation not supported (os error 45)
+"#
+    );
+    l.ends.push(("backup", ran(3, "", &err)));
+    assert_eq!(l.go(&[]), End::Partial);
+    assert!(l.said("/etc/bad isn't in the backup: Input/output error"));
+    assert!(l.said("/etc/odd: saved without its file flags"));
+    assert_eq!(l.tags(), ["partial:2"]);
+    // A name without its file: rustic-bko says so, and ends with 0.
+    let gone = |p: &str| {
+        format!(
+            "[WARN] ignoring error: Error: Failed to map directory entry `{at}{p}` to a backup source entry. (kind: related to input/output operations): caused by: Failed to get metadata for entry: `IO error for operation on {at}{p}: No such file or directory (os error 2)` : (source: IO error)\n"
+        )
+    };
+    let mut l = Lab::new("w3gone0");
+    let at2 = l.tree_at();
+    let err = (gone("/etc/a") + &gone("/etc/b c")).replace(&at, &at2);
+    l.ends.push(("backup", ran(0, "", &err)));
+    assert_eq!(l.go(&[]), End::Partial, "{:#?}", l.did);
+    assert!(
+        l.said("/etc/a isn't in the backup: its folder has the name, and there is no such file")
+    );
+    assert!(l.said("/etc/b c isn't in the backup"));
+    assert_eq!(l.tags(), ["partial:2"]);
+    // A warning that nobody knows is no PASS either; one that is known to
+    // mean nothing is.
+    for (w, end) in [
+        (
+            "/x: av_quarantined: contents not backed up (5 bytes)",
+            End::Partial,
+        ),
+        ("ignoring generic attribute x: y", End::Partial),
+        ("error getting user from uid 1007: none", End::Pass),
+        ("TZ=\"x\" not understood, times are in UTC: y", End::Pass),
+        ("ignoring error when loading parent tree 12: y", End::Pass),
+    ] {
+        let mut l = Lab::new("w3warn");
+        let err = format!("[WARN] {w}\n");
+        l.ends.push(("backup", ran(0, "", &err)));
+        assert_eq!(l.go(&[]), end, "{w}");
+        assert_eq!(
+            l.said(&format!("rustic-bko warns: {w}")),
+            end == End::Partial
+        );
+    }
+    // Exit 3 with nothing named is PARTIAL too.
+    let mut l = Lab::new("w3unnamed");
+    l.ends.push(("backup", ran(3, "", "")));
+    assert_eq!(l.go(&[]), End::Partial);
+    assert_eq!(l.tags(), ["partial:1"]);
+}
+
+#[test]
+fn the_archivers_words() {
+    let at = "/mnt/bko-src";
+    let u = archive::unread(
+        "[WARN] /mnt/bko-src/a: Permission denied, saved without its metadata
+[WARN] ignoring extended attribute user.x of /mnt/bko-src/b c: Input/output error
+[WARN] ignoring error obtaining xargs: Error getting xattrs for `\"/mnt/bko-src/d\"`: `Os { code: 5, kind: Uncategorized, message: \"Input/output error\" }`
+[WARN] ignoring attributes of /mnt/bko-src: no
+[WARN] ignoring attributes of /mnt: above the tree
+[WARN] using no cache
+{\"message_type\":\"error\",\"error\":{\"message\":\"x: gone\"},\"during\":\"scan\",\"item\":\"/mnt/bko-src/a\"}",
+        at,
+    );
+    let of: Vec<(&str, &str, bool)> = u
+        .iter()
+        .map(|u| (u.path.as_str(), u.why.as_str(), u.lost))
+        .collect();
+    assert_eq!(
+        of,
+        [
+            ("/a", "gone", true),
+            (
+                "/b c",
+                "saved without its extended attribute user.x: Input/output error",
+                false
+            ),
+            (
+                "/d",
+                "saved without its extended attributes: Input/output error",
+                false
+            ),
+            ("/", "saved without its attributes: no", false),
+        ]
+    );
+    let f = archive::far(r#"{"message_type":"status","seconds_elapsed":9,"seconds_remaining":600,"percent_done":0.5,"total_bytes":2147483648,"bytes_done":1073741824,"error_count":0}"#, None).unwrap();
+    assert_eq!(f.says(), "  50% (1 GiB of 2 GiB), about 10 minutes left");
+    // A backup on FreeBSD doesn't say how much there is.
+    let l =
+        r#"{"message_type":"status","seconds_elapsed":60,"bytes_done":1073741824,"error_count":0}"#;
+    let f = archive::far(l, Some(4 * GIB)).unwrap();
+    assert_eq!(f.says(), "  25% (1 GiB of 4 GiB), about 3 minutes left");
+    // Not counted yet, or more than was counted.
+    for all in [None, Some(GIB / 2)] {
+        let f = archive::far(l, all).unwrap();
+        assert_eq!(f.says(), "  1 GiB read so far");
+    }
+    assert_eq!(archive::time(3), "1 minute");
+    assert_eq!(archive::time(3 * 3600), "3 hours");
+}
+
+// ---- several backups ------------------------------------------------------------------------
+
+#[test]
+fn w6_w19_n10_a_second_backup_is_added_and_the_first_stays() {
+    let mut l = Lab::second("w19");
+    let first = l.snaps[0].id.clone();
+    assert_eq!(l.go(&[]), End::Pass);
+    assert_eq!(l.snaps.len(), 2);
+    assert_eq!(l.snaps[0].id, first);
+    assert_eq!(l.at("rustic init"), None);
+    assert!(
+        !l.did
+            .iter()
+            .any(|d| d.contains("forget") || d.contains("prune"))
+    );
+    assert_eq!(
+        l.machine("backups.txt")
+            .unwrap()
+            .matches(" checked")
+            .count(),
+        2
+    );
+    let j = crate::json::parse(&l.json).unwrap();
+    assert_eq!(j.get_u64("sequence"), Some(2));
+    assert!(j.get_str("layouts_since").is_some());
+}
+
+/// Two PCs on one stick: two folders, each with its own password.
+#[test]
+fn w19_another_pc_gets_its_own_folder() {
+    let mut l = Lab::second("w19two");
+    l.tree.file("/var/lib/backotter/install-id", "other-pc\n");
+    l.secrets = [Some(PW.into()), Some(PW.into())].into();
+    l.snaps.clear();
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    let mut names: Vec<String> = std::fs::read_dir(l.top.p("/backotter/machines"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["other-pc", "root-1000000000000000001"]);
+}
+
+#[test]
+fn w19_a_bad_install_id_is_refused() {
+    let mut l = Lab::new("w19bad");
+    l.tree.file("/var/lib/backotter/install-id", "../x");
+    l.refused(&[], "isn't an ID");
+}
+
+#[test]
+fn w21_the_stick_has_a_list_and_the_way_to_restore() {
+    let mut l = Lab::new("w21");
+    assert_eq!(l.go(&[]), End::Pass);
+    let t = l.machine("README.txt").unwrap();
+    let id = l.snaps[0].id.clone();
+    for w in [
+        "bko-holt snapshot-layout",
+        "--map ada0=/dev/ada0 --erase /dev/ada0 --only-disk ada0",
+        &id,
+        "ST500",
+    ] {
+        assert!(t.contains(w), "{w}: {t}");
+    }
+    assert!(l.machine("backups.txt").unwrap().contains(" checked"));
+    let logs = l.top.p("/backotter/machines/root-1000000000000000001/logs");
+    let run = std::fs::read_dir(logs)
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
+    for f in [
+        "backup.log",
+        "layout.json",
+        "source.json",
+        "rustic-backup.log",
+        "rustic-check.log",
+    ] {
+        assert!(run.join(f).is_file(), "{f}");
+    }
+    assert!(
+        std::fs::read_to_string(run.join("backup.log"))
+            .unwrap()
+            .contains("RESULT: PASS")
+    );
+}
+
+#[test]
+fn w22_the_time_and_a_slow_stick_are_said() {
+    let mut l = Lab::new("w22");
+    l.speed = 4_400_000;
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("takes about 45 minutes"), "{:#?}", l.did);
+    assert!(!l.said("at most"));
+    assert!(l.said("This stick is slow"));
+    let mut l = Lab::new("w22fast");
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("The stick writes") && !l.said("This stick is slow"));
+}
+
+// ---- stops ------------------------------------------------------------------------------------
+
+/// A stop at any point closes everything; before the YES nothing is written,
+/// after it the backup is a FAIL and the older ones are as they were.
+#[test]
+fn w6_n1_a_stop_at_any_point_closes_everything() {
+    for at in ["look", "open_source", "dump", "look_ends", "answering"] {
+        let mut l = Lab::second("stop1");
+        l.stop_in = Some(at);
+        l.refused(&[], "stopped by SIGINT");
+    }
+    for at in [
+        "carry_out",
+        "speed",
+        "cat",
+        "backup",
+        "reopen",
+        "check",
+        "dump",
+        "read_back",
+        "tag",
+    ] {
+        // ("dump" is the layout's too: only the read-back's counts here.)
+        let mut l = Lab::second("stop2");
+        let old = l.snaps[0].clone();
+        l.stop_in = Some(at);
+        match l.go(&[]) {
+            End::Fail(w) if at != "dump" => assert!(w.contains("stopped by SIGINT"), "{at}: {w}"),
+            End::Refused(_) if at == "dump" => {}
+            e => panic!("{at}: {e:?}"),
+        }
+        assert!(!l.open && !l.mounted, "{at}");
+        assert_eq!((&l.snaps[0].id, &l.snaps[0].tags), (&old.id, &old.tags));
+        if let Some(s) = l.snaps.get(1) {
+            assert!(
+                s.tags.contains(&"bko-unchecked".into()) || at == "tag",
+                "{at}"
+            );
+        }
+        assert_eq!(
+            l.restorable().unwrap().get_str("snapshot"),
+            Some(old.id.as_str())
+        );
+    }
+}
+
+/// A stop, or a failure, at the last tag change: what the list says after it
+/// counts, not how the command ended.
+#[test]
+fn w3_a_backup_that_is_marked_counts() {
+    let mut l = Lab::second("w3late");
+    (l.stop_in, l.late) = (Some("tag"), true);
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    assert!(l.said("SIGINT came when the backup was already checked and marked"));
+    assert!(!l.said("Don't rely"));
+    let r = l.restorable().unwrap();
+    assert_eq!(r.get_str("snapshot"), Some(l.snaps[1].id.as_str()));
+    // The mark is there, and the texts can't be written.
+    let mut l = Lab::second("w3texts");
+    let p = l.top.p("/restorable.json");
+    std::fs::remove_file(&p).unwrap();
+    std::fs::create_dir(&p).unwrap();
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert!(l.said("the backup itself is good") && !l.said("Don't rely"));
+    // But not while the stick can't be let go.
+    l.fails.push(("close_stick", "busy".into()));
+    (l.answers, l.secrets) = ([Some("YES".into())].into(), [Some(PW.into())].into());
+    l.did.clear();
+    assert!(matches!(l.go(&[]), End::Fail(_)));
+    assert!(l.said("Don't rely"));
+}
+
+/// What the drive has in its own memory is written before the person is told
+/// to take it out.
+#[test]
+fn w3_the_stick_writes_out_its_own_memory() {
+    let mut l = Lab::new("w3flush");
+    assert_eq!(l.go(&[]), End::Pass);
+    let (off, flush) = (l.at("close_stick").unwrap(), l.at("flush").unwrap());
+    assert!(off < flush && flush < l.at("say You can turn this PC off now").unwrap());
+    let mut l = Lab::new("w3flush2");
+    l.fails.push(("flush", "the stick didn't answer".into()));
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("WARNING: the stick didn't answer"));
+}
+
+/// Keys or data without a config: backups may be in it.
+#[test]
+fn n10_a_repository_without_its_config_is_never_written_over() {
+    for left in ["keys/ab", "data/ab/cd", "snapshots/x"] {
+        let mut l = Lab::second("n10conf");
+        let repo = l.top.p("/backotter/machines/root-1000000000000000001/repo");
+        std::fs::remove_dir_all(&repo).unwrap();
+        l.top.file(
+            &format!("/backotter/machines/root-1000000000000000001/repo/{left}"),
+            "x",
+        );
+        l.refused(&[], "its file config is missing");
+        assert_eq!(l.at("rustic init"), None);
+        assert!(repo.join(left).exists());
+    }
+    // An `init` that was cut off: beside it, and it goes.
+    let mut l = Lab::new("n10init");
+    l.top.file(
+        "/backotter/machines/root-1000000000000000001/repo.new/keys/ab",
+        "x",
+    );
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    let m = l.top.p("/backotter/machines/root-1000000000000000001");
+    assert!(m.join("repo/config").exists() && !m.join("repo.new").exists());
+}
+
+/// The PC's disks are closed also when the stick failed, and what stays open
+/// is said.
+#[test]
+fn n1_the_source_is_closed_whatever_happened() {
+    let mut l = Lab::new("n1");
+    l.fails.push(("close_source", "zpool export: busy".into()));
+    assert_eq!(l.go(&[]), End::Pass);
+    assert!(l.said("still open, for reading only: zpool export: busy"));
+    assert!(l.at("close_source").unwrap() < l.at("close_stick").unwrap());
+}
+
+/// An installed system's own /.bko-holt is left out, as a restore leaves it
+/// out; so are a dataset's visible snapshots.
+#[test]
+fn w5_snapshots_that_show_as_folders_are_not_saved() {
+    let mut l = Lab::new("w5zfs");
+    l.tree.dir("/.zfs/snapshot").dir("/.bko-holt");
+    assert_eq!(l.go(&[]), End::Pass);
+    let at = l.tree_at();
+    for g in ["/.zfs", "/.bko-holt"] {
+        assert!(
+            l.args().contains(&format!("--glob !{at}{g}")),
+            "{}",
+            l.args()
+        );
+    }
+}
+
+#[test]
+fn the_command_line() {
+    let p = |a: &[&str]| parse(&a.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let o = p(&[
+        "--dry-run",
+        "--exclude",
+        "/a",
+        "--leave-empty",
+        "/dev/ada0p5",
+        "--leave-out",
+        "t/v",
+        "--try-anyway",
+        "--wipe-old-backups",
+        "--password-file",
+        "/tmp/p",
+        "--poweroff",
+    ])
+    .unwrap();
+    assert!(o.dry && o.anyway && o.wipe && o.poweroff);
+    assert_eq!(
+        (o.exclude, o.leave_empty, o.leave_out),
+        (vec!["/a".into()], vec!["ada0p5".into()], vec!["t/v".into()])
+    );
+    assert!(p(&["--exclude", "a"]).is_err() && p(&["--exclude"]).is_err() && p(&["x"]).is_err());
+    let mut l = Lab::new("wipe");
+    l.go(&["--wipe-old-backups"]);
+    assert!(l.at("wipe").is_some());
+    // It doesn't say that the older backups are there still.
+    let mut l = Lab::new("wipe2");
+    l.fails.push(("speed", "gone".into()));
+    assert!(matches!(l.go(&["--wipe-old-backups"]), End::Fail(_)));
+    assert!(l.said("Nothing was written to this PC's disks") && !l.said("older backups"));
+}
+
+/// Every name of a file counts, and nothing in a folder that is left out.
+#[test]
+fn w22_how_much_there_is_to_read() {
+    let t = Tree::new("w22reads");
+    t.file("/a", "123")
+        .file("/usr/home/ann/x", "12345")
+        .file("/usr/home/b", "7")
+        .file("/data/y", "1");
+    std::fs::hard_link(t.p("/a"), t.p("/a2")).unwrap();
+    let at = t.root().to_string_lossy().into_owned();
+    let go = std::sync::atomic::AtomicBool::new(false);
+    assert_eq!(room::reads(t.root(), &[], &go), Some(13));
+    let skip = room::skipped(&at, "/data", "/usr/home");
+    assert_eq!(room::reads(t.root(), &skip, &go), Some(12));
+    // Of /home, each user's folder is saved, empty; so is a file beside them.
+    let skip = room::skipped(&at, "/usr/home", "/usr/home");
+    assert_eq!(room::reads(t.root(), &skip, &go), Some(8));
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert_eq!(room::reads(t.root(), &[], &stop), None);
+}

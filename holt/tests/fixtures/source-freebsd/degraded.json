@@ -1,0 +1,16 @@
+{
+  "kind": "zfs",
+  "name": "zroot",
+  "health": "DEGRADED",
+  "vdevs": [
+    {
+      "vdev": "mirror-0",
+      "state": "DEGRADED"
+    },
+    {
+      "vdev": "13835058055282163712",
+      "state": "UNAVAIL"
+    }
+  ]
+}
+

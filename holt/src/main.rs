@@ -13,6 +13,7 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR | --altroot
        bko-holt recovery-key-file OUT
        bko-holt stick --json
        bko-holt stick --copy INSTALL_ID OUT --json
+       bko-holt stick-backup [--dry-run] ...   (FreeBSD rescue stick)
        bko-holt recovery-words OUT --json
        bko-holt luks-headers LAYOUT DIR --repo REPO|--repo-file FILE [--json] ...
        bko-holt snapshot-layout OUT --repo REPO|--repo-file FILE [--json] ...
@@ -33,6 +34,9 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR | --altroot
   stick       reads the rescue stick's config partition (its machines),
               as JSON, for bko-rescue; with --copy, writes one machine's
               disk layout from it to a file for load
+  stick-backup
+              backs this PC up to the rescue stick it was started from
+              (the stick's command bko-stick-backup)
   recovery-words
               checks a BackOtter recovery key (its words on standard input)
               and writes the repository password it stands for, for
@@ -51,8 +55,8 @@ const USAGE: &str = "Usage: bko-holt dump [--compact] [--sysroot DIR | --altroot
               (md, LUKS, LVM, ZFS, btrfs), and mounts its installed system
               read-only for a backup to read; `source close` closes it all
 
-`bko-holt dump --help`, `bko-holt load --help`, `bko-holt report-bug --help`
-and `bko-holt source --help` say more.
+`bko-holt dump --help`, `bko-holt load --help`, `bko-holt report-bug --help`,
+`bko-holt source --help` and `bko-holt stick-backup --help` say more.
 
 bko-holt is free software under the GNU GPL, version 3 or later, and comes
 with NO WARRANTY.  `bko-holt --license` prints the license.
@@ -260,6 +264,7 @@ fn command(args: &[String]) -> ExitCode {
         // Not in the usage: the FreeBSD stick's partition 4, for tests and
         // repairs.  Its `open` refuses under BKO_HOLT_NO_COMMIT itself.
         Some("stick-slice") => ExitCode::from(bko_holt::stick::slice4::main(&args[1..])),
+        Some("stick-backup") => ExitCode::from(bko_holt::stick::backup::main(&args[1..])),
         Some("recovery-words") => ExitCode::from(bko_holt::recoverycmd::main(&args[1..])),
         Some("luks-headers") => ExitCode::from(bko_holt::luksfetch::main(&args[1..])),
         Some("snapshot-layout") => ExitCode::from(bko_holt::snaplayout::main(&args[1..])),

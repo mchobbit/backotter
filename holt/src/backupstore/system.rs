@@ -16,6 +16,15 @@ use crate::stick::{LAYOUTS_SINCE_KEY, SECTION_MAX};
 pub const FORMAT: &str = "backotter-system";
 pub const SCHEMA: u64 = 1;
 
+/// The key of `backup` with `System::used`.  FreeBSD's stick writes it;
+/// bko-store doesn't.
+const USED_KEY: &str = "used_bytes";
+
+/// `System::used` of the system.json DOC.
+pub fn used(doc: &Value) -> Option<u64> {
+    doc.u64_at(&["backup", USED_KEY])
+}
+
 /// The namespace a machine's UUID is made in from a folder name that has
 /// none: bko-store's `NS`.
 const NAMESPACE: [u8; 16] = [
@@ -41,6 +50,9 @@ pub struct System<'a> {
     pub repo_id: Option<&'a str>,
     /// One more than the snapshots there were.
     pub sequence: u64,
+    /// What the files saved take on the machine's disks, for the next run's
+    /// estimate (`USED_KEY`).
+    pub used: Option<u64>,
     /// `layouts_since`'s.
     pub layouts_since: Option<&'a str>,
     /// Now, in seconds since 1970.
@@ -95,7 +107,8 @@ pub fn system_json(s: &System<'_>, layout: Value) -> Result<String, String> {
                     Obj::new().set("kind", "local").set("url", s.repo_url),
                 )
                 .set("repository_id", some(s.repo_id))
-                .set("credential", Obj::new().set("kind", "prompt")),
+                .set("credential", Obj::new().set("kind", "prompt"))
+                .set_some(USED_KEY, s.used),
         )
         .set(
             "requirements",

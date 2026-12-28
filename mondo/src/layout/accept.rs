@@ -185,11 +185,11 @@ fn endless(v: &Value, path: &str) -> Option<String> {
 /// the rest was accepted, so an acceptance can't be of it: `judge` holds the
 /// two to each other.
 fn bare(v: &Value) -> Value {
-    let own = |k: &str| k != "mondo" && k != "format";
-    match v {
-        Value::Obj(all) => Value::Obj(all.iter().filter(|(k, _)| own(k)).cloned().collect()),
-        v => v.clone(),
-    }
+    let Value::Obj(all) = v else {
+        return v.clone();
+    };
+    let own = all.iter().filter(|(k, _)| k != "mondo" && k != "format");
+    Value::Obj(own.cloned().collect())
 }
 
 /// Where FILE isn't MADE, without the `mondo` blocks and the formats.
@@ -199,41 +199,37 @@ pub fn compare(file: &Value, made: &Value) -> Vec<Edit> {
     edits
 }
 
+/// Adds to OUT where FILE isn't MADE, both found at PATH.  `None`: not there.
 fn walk(file: Option<&Value>, made: Option<&Value>, path: &str, out: &mut Vec<Edit>) {
-    if let (Some(f), Some(m)) = (file, made) {
-        if let (Some(f), Some(m)) = (f.as_object(), m.as_object()) {
-            let get = |all: &'_ [(String, Value)], key: &str| {
-                all.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
-            };
-            for (k, m) in m {
-                let path = format!("{path}/{}", pointer(k));
-                walk(get(f, k).as_ref(), Some(m), &path, out);
+    // autorewritten
+    match (file, made) {
+        (Some(file @ Value::Obj(in_file)), Some(made @ Value::Obj(in_made))) => {
+            let below = |key: &str| format!("{path}/{}", pointer(key));
+            for (key, m) in in_made {
+                walk(file.get(key), Some(m), &below(key), out);
             }
-            for (k, f) in f.iter().filter(|(k, _)| get(m, k).is_none()) {
-                walk(Some(f), None, &format!("{path}/{}", pointer(k)), out);
+            for (key, f) in in_file.iter().filter(|(k, _)| made.get(k).is_none()) {
+                walk(Some(f), None, &below(key), out);
             }
-            return;
         }
-        if let (Some(f), Some(m)) = (f.as_array(), m.as_array()) {
-            for i in 0..f.len().max(m.len()) {
-                walk(f.get(i), m.get(i), &format!("{path}/{i}"), out);
+        (Some(Value::Arr(file)), Some(Value::Arr(made))) => {
+            for i in 0..file.len().max(made.len()) {
+                walk(file.get(i), made.get(i), &format!("{path}/{i}"), out);
             }
-            return;
         }
         // Text for text: 1 and 1.0 aren't the same to every reader.
-        if f.compact() == m.compact() {
-            return;
-        }
+        (Some(file), Some(made)) if file.compact() == made.compact() => {}
+        _ => out.push(Edit {
+            path: path.into(),
+            made: made.cloned(),
+            file: file.cloned(),
+        }),
     }
-    out.push(Edit {
-        path: path.into(),
-        made: made.cloned(),
-        file: file.cloned(),
-    });
 }
 
 /// The edits as the report has them.
 pub fn edits(all: &[Edit]) -> Value {
+    // autorewritten
     let one = |e: &Edit| {
         Obj::new()
             .set("path", e.path.as_str())
@@ -250,24 +246,23 @@ pub fn edits(all: &[Edit]) -> Value {
 /// What an acceptance of FILE is for: its values and answers, MADE's backup
 /// and open points, EDITS.  In lower-case hex.
 pub fn token(file: &Value, made: &Value, all: &[Edit]) -> String {
-    let get = |path: &[&str]| made.at(path).cloned().unwrap_or(Value::Null);
-    let mut open = made.arr_at(&["mondo", "open"]).to_vec();
-    let key = |o: &Value| {
-        let paths = o.get("paths").map(Value::compact);
-        (
-            o.get_str("code").unwrap_or("").to_string(),
-            paths,
-            o.compact(),
-        )
-    };
-    open.sort_by_key(key);
+    // autorewritten
+    let records = made.at(&["mondo", "backup", "records_sha256"]);
+    // Sorted: another order of the same answers or points is no news.
     let mut answers = made.arr_at(&["mondo", "answers"]).to_vec();
-    answers.sort_by_key(Value::compact);
+    answers.sort_by_cached_key(Value::compact);
+    let mut open = made.arr_at(&["mondo", "open"]).to_vec();
+    open.sort_by_cached_key(|point| {
+        let code = point.get_str("code").unwrap_or("").to_string();
+        let paths = point.get("paths").map(Value::compact);
+        (code, paths, point.compact())
+    });
+
     let mut bytes = Vec::new();
     for part in [
         "bko-mondo layout 2".to_string(),
         bare(file).compact(),
-        get(&["mondo", "backup", "records_sha256"]).compact(),
+        records.unwrap_or(&Value::Null).compact(),
         Value::Arr(answers).compact(),
         Value::Arr(open).compact(),
         edits(all).compact(),

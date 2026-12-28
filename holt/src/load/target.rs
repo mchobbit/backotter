@@ -617,6 +617,9 @@ impl System {
 pub struct Mapping {
     /// (source disk name, target disk kernel name)
     pub pairs: Vec<(String, String)>,
+    /// The targets --erase names, by whatever path (`is_erased`), for the
+    /// builder, which has no scan to resolve one by.
+    pub erased: Vec<String>,
     /// Source disks whose table ends where the target does, not where the
     /// source's did, so a GPT's backup header and last usable LBA go there:
     /// a bigger target, or one --fit-largest sized the table to.  A bigger
@@ -918,6 +921,9 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             d, t, opts, &ours, own, recorded, wrote, unknown, can_fit, &mut m, sys,
         );
         m.pairs.push((d.name.clone(), t.b.name.clone()));
+        if is_erased(opts, t, sys) {
+            m.erased.push(t.b.name.clone());
+        }
         if let Some(x) = t.b.transport() {
             m.transports.push((t.b.name.clone(), x));
         }
@@ -8049,6 +8055,8 @@ mod tests {
         ] {
             let o = opts(&["--map", "vda=vdb", "--erase", erase]);
             assert_eq!(is_erased(&o, vdb, &s), named, "{erase}");
+            let m = map(&l, &o, &scan(&s, &o, &[]), &s);
+            assert_eq!(m.erased, if named { vec!["vdb"] } else { vec![] }, "{erase}");
             assert_eq!(partition_counts_done(&l, d, vdb, &o, &s), !named, "{erase}");
             assert_eq!(unrecorded(&l, d, vdb, &o, &s), named, "{erase}");
         }

@@ -838,6 +838,17 @@ mod tests {
         for a in [&[][..], &["--erase", "sdz"][..]] {
             assert!(!part(a).iter().any(|c| c.contains("dd ")), "{a:?}");
         }
+        // Named by another path (/dev/diskid/...): the mapping knows it.
+        let l = Layout::from_json(v.clone()).unwrap();
+        let a = ["l.json", "--erase", "/dev/diskid/DISK-TT1"].map(String::from);
+        let Ok(Parsed::Run(o)) = parse_args(&a) else { panic!() };
+        let m = Mapping {
+            pairs: vec![(l.disks[0].name.clone(), "sdq".into())],
+            erased: vec!["sdq".into()],
+            ..Mapping::default()
+        };
+        let b = commands::build(&l, &o, &m);
+        assert!(b.stage(Stage::Partition)[0].shell().contains("gpart destroy -F sdq"));
     }
 
     /// A backup made with the EFI partition not mounted has nothing of it:

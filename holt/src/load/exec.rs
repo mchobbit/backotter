@@ -76,7 +76,13 @@ fn key_step_env(c: &Cmd, cmd: &mut Command) {
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
 /// for the terminal.  A read-back runs here, with SYS's probe.
-fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<String>, String> {
+/// Meanwhile DISKS, the run's targets, are watched (`Watched`).
+fn run_cmd_on(
+    c: &Cmd,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+    disks: &[String],
+) -> Result<Vec<String>, String> {
     log_line(log, &c.shell());
     if c.is_note() {
         return Ok(Vec::new());
@@ -142,7 +148,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     let mut open = got.len();
     let mut seen = 0;
     let mut silence = Silence::new();
-    let mut disks = Watched::new(sys, c.archiver);
+    let mut disks = Watched::new(sys, disks, c.archiver);
     let waited = wait_passing_term(&mut child.child, &mut || {
         for (is_err, piece) in rx.try_iter() {
             silence.broken();
@@ -212,6 +218,12 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         let err = err_redacted(&out.stderr);
         Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
     }
+}
+
+/// `run_cmd_on`, with no target disk to watch.
+#[cfg(test)]
+fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<String>, String> {
+    run_cmd_on(c, log, sys, &[])
 }
 
 /// The read-back C, and its warning, where a failure of C is only that.
@@ -350,7 +362,7 @@ fn outage_lines(err: &[u8], seen: &mut usize) -> Vec<String> {
         .collect()
 }
 
-/// The disks this session's load wrote, watched while a command runs: a ZFS
+/// The run's target disks, watched while a command runs: a ZFS
 /// pool whose disk is pulled out waits for it for good, and the archiver or
 /// a boot step with it, which not even SIGKILL ends (FreeBSD 15.1).  Nothing
 /// said why nothing came any more.
@@ -367,15 +379,12 @@ struct Watched {
 const WATCH: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 impl Watched {
-    /// Those with a partition record and a node in /dev now.
-    fn new(sys: &Sys, archiver: bool) -> Self {
-        let records = std::fs::read_dir(sys.p(&super::target::table_record("")));
-        let names = records.into_iter().flatten().flatten();
-        let nodes = names
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .map(|n| (sys.p(&format!("/dev/{n}")), n))
-            .filter(|(p, _)| p.exists())
-            .map(|(p, n)| (n, p))
+    /// Those of DISKS with a node in /dev now.
+    fn new(sys: &Sys, disks: &[String], archiver: bool) -> Self {
+        let nodes = disks
+            .iter()
+            .map(|n| (n.clone(), sys.p(&format!("/dev/{n}"))))
+            .filter(|(_, p)| p.exists())
             .collect();
         Self {
             nodes,
@@ -461,11 +470,11 @@ fn run_text(
     c: &Cmd,
     log: &mut Option<std::fs::File>,
     sys: &Sys,
-    _: &mut Events<'_>,
+    ev: &mut Events<'_>,
     at: &At,
 ) -> Result<Vec<String>, StepFail> {
     crate::sys::catch_interrupt(at.stage.makes());
-    run_cmd(c, log, sys).map_err(StepFail::of_text)
+    run_cmd_on(c, log, sys, &ev.targets).map_err(StepFail::of_text)
 }
 
 /// A command's standard error ERR as its failure, its warnings and their
@@ -652,6 +661,8 @@ pub struct Events<'a> {
     /// marks carry for an older bko-holt (`status::restart_mark_text`),
     /// never read to tell a boot.
     clock_boot: Option<std::time::SystemTime>,
+    /// The run's target disks, by their kernel names (`Watched`).
+    targets: Vec<String>,
     stopping: bool,
     /// How many snapshots the restored system lacks, for `end`.
     lacking: usize,
@@ -670,6 +681,7 @@ impl<'a> Events<'a> {
             dry_archiver: false,
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
+            targets: Vec::new(),
             stopping: false,
             lacking: 0,
             lock: None,
@@ -685,6 +697,7 @@ impl<'a> Events<'a> {
             dry_archiver: false,
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
+            targets: Vec::new(),
             stopping: false,
             lacking: 0,
             lock: None,
@@ -1022,7 +1035,7 @@ fn run_cmd_json_out(
     // When the child was seen to have ended.
     let mut ended: Option<Instant> = None;
     let mut silence = Silence::new();
-    let mut disks = Watched::new(sys, c.archiver);
+    let mut disks = Watched::new(sys, &ev.targets, c.archiver);
     // Standard output's lines in order, each marked when it is one of the
     // archiver's status lines; standard error as it came.
     let mut stdout: Vec<(Vec<u8>, bool)> = Vec::new();
@@ -1932,6 +1945,7 @@ fn run_core(
     let mark = status::restore_mark_text(layout, &p.mapping);
     // The target disks, by kernel name, for settle.rs's fsync.
     let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+    ev.targets.clone_from(&disks);
     let mut tree_opts = opts.clone();
     tree_opts.json = false;
     // The stages --through skipped, with what status read.
@@ -7722,13 +7736,15 @@ mod tests {
     fn a_target_disk_that_goes_away_is_said_while_the_copy_runs() {
         let t = crate::testutil::Tree::new("load-exec-watched");
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        for d in ["vdb", "vdc", "old"] {
-            t.file(&super::super::target::table_record(d), "");
+        // (vdd: an earlier restore's, with a record; none of this run's.)
+        for d in ["vdb", "vdc", "vdd"] {
+            t.file(&super::super::target::table_record(d), "").file(&format!("/dev/{d}"), "");
         }
-        t.file("/dev/vdb", "").file("/dev/vdc", "");
-        let mut other = Watched::new(&s, false);
-        let mut w = Watched::new(&s, true);
+        let disks = ["vdb", "vdc", "gone"].map(String::from);
+        let mut other = Watched::new(&s, &disks, false);
+        let mut w = Watched::new(&s, &disks, true);
         assert_eq!(w.nodes.len(), 2);
+        std::fs::remove_file(t.p("/dev/vdd")).unwrap();
         assert_eq!(w.gone(), None);
         std::fs::remove_file(t.p("/dev/vdc")).unwrap();
         assert!(w.gone().unwrap().starts_with("the target disk vdc isn't there any more"));

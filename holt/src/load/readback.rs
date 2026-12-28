@@ -85,18 +85,6 @@ fn comparable(ty: &str, f: &str) -> bool {
     }
 }
 
-/// The fields that hold each type's block size (and FAT's FAT size, ext's
-/// bigalloc cluster size).
-fn geometry(ty: &str) -> &'static [&'static str] {
-    match ty {
-        "ext2" | "ext3" | "ext4" => &["block_size", "cluster_size"],
-        "btrfs" => &["sector_size"],
-        "vfat" | "msdos" => &["fat_bits", "bytes_per_sector", "sectors_per_cluster"],
-        "swap" => &["page_size"],
-        _ => &["block_size"],
-    }
-}
-
 /// The key that marks a WANT as the assemble stage's check of a new LUKS2
 /// header's persistent flags (`luks2_flags_want`), not a content to read
 /// back whole; no probe's content has it.
@@ -219,14 +207,6 @@ pub fn line(dev: &str, content: &Value) -> String {
     format!("# check: {dev} is {ty} with the source's {held} (read back by bko-holt's own probe)\n")
 }
 
-fn shown(v: Option<&Value>) -> String {
-    match v {
-        None | Some(Value::Null) => "none".into(),
-        Some(Value::Str(s)) => format!("\"{s}\""),
-        Some(x) => x.compact(),
-    }
-}
-
 /// The open stage's read-back (load/open.rs): DEV still holds the
 /// layout's container WANT, as GOT reads.  Its type and identifier (an md
 /// array's, a LUKS container's, an LVM physical volume's, a pool's GUID),
@@ -272,178 +252,225 @@ pub fn identity(dev: &str, want: &Value, got: &Value) -> Vec<String> {
     Vec::new()
 }
 
+/// The name the probe gives a filesystem of type TY: msdos is FAT too.
+fn probed_type(ty: &str) -> &str {
+    if ty == "msdos" { "vfat" } else { ty }
+}
+
+/// The fields that hold each type's block size (and FAT's FAT size, ext's
+/// bigalloc cluster size).
+fn geometry(want: &Value, ty: &str) -> &'static [&'static str] {
+    // autorewritten
+    match ty {
+        "ext2" | "ext3" | "ext4" => &["block_size", "cluster_size"],
+        "btrfs" => &["sector_size"],
+        // A FAT on a whole disk is told its size (commands.rs, `fat_disk_kib`),
+        // which mkfs.fat may take past the disk's end with only a warning.
+        "vfat" | "msdos" if want.get("mbr").is_some() => &[
+            "fat_bits",
+            "bytes_per_sector",
+            "sectors_per_cluster",
+            "total_sectors",
+        ],
+        "vfat" | "msdos" => &["fat_bits", "bytes_per_sector", "sectors_per_cluster"],
+        "swap" => &["page_size"],
+        _ => &["block_size"],
+    }
+}
+
+fn shown(v: Option<&Value>) -> String {
+    match v {
+        None => "none".into(),
+        Some(Value::Str(s)) => format!("\"{s}\""),
+        Some(other) => other.compact(),
+    }
+}
+
 /// What differs between the source's content WANT and GOT, what the probe
 /// reads from DEV now: one sentence each, naming DEV.
 pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
+    // autorewritten
     if is_flags_check(want) {
         return luks2_flags(dev, want, got);
     }
-    let ty = want.get("type").and_then(Value::as_str).unwrap_or_default();
+    let ty = want.get_str("type").unwrap_or_default();
     if super::open::is_container(ty) {
         return identity(dev, want, got);
     }
-    let got_ty = got.get("type").and_then(Value::as_str).unwrap_or_default();
-    let kind = |t: &str| {
-        if t == "msdos" {
-            "vfat".to_string()
-        } else {
-            t.to_string()
-        }
-    };
-    if kind(ty) != kind(got_ty) {
+    let got_ty = got.get_str("type").unwrap_or_default();
+    if probed_type(got_ty) != probed_type(ty) {
         return vec![format!(
             "{dev}: reads back as {got_ty}, not the source's {ty}"
         )];
     }
-    let mut out = Vec::new();
-    if let Some(w) = want.get("uuid").and_then(Value::as_str) {
-        let g = got.get("uuid").and_then(Value::as_str);
-        if g.map(str::to_ascii_lowercase) != Some(w.to_ascii_lowercase()) {
-            out.push(format!(
-                "{dev}: its UUID reads back as {}, not the source's {w}",
-                g.unwrap_or("none")
-            ));
+    let mut found = common_differences(ty, want, got);
+    match ty {
+        // load puts version 1 back after jfs_tune.
+        "jfs" => found.extend(text_difference("superblock version", "version", want, got)),
+        "bcachefs" => found.extend(bcachefs_difference(want, got)),
+        "ext2" | "ext3" | "ext4" => {
+            found.extend(errors_difference(want, got));
+            found.extend(orphan_file_difference(want, got));
+        }
+        "xfs" => found.extend(asciici_difference(want, got)),
+        _ => {}
+    }
+    found.extend(feature_differences(ty, want, got));
+    found.iter().map(|d| [dev, ": ", d].concat()).collect()
+}
+
+fn not_the_sources(what: &str, got: &str, want: &str) -> String {
+    format!("its {what} reads back as {got}, not the source's {want}")
+}
+
+/// WANT's text under KEY, called WHAT in the sentence, where GOT's is
+/// another; nothing where WANT has none.
+fn text_difference(what: &str, key: &str, want: &Value, got: &Value) -> Option<String> {
+    let w = want.get_str(key)?;
+    let g = got.get_str(key);
+    (g != Some(w)).then(|| not_the_sources(what, g.unwrap_or("none"), w))
+}
+
+fn non_null<'a>(c: &'a Value, key: &str) -> Option<&'a Value> {
+    c.get(key).filter(|v| !v.is_null())
+}
+
+/// What every type has: the UUID, the label and the geometry.
+fn common_differences(ty: &str, want: &Value, got: &Value) -> Vec<String> {
+    // autorewritten
+    let mut found = Vec::new();
+    if let Some(w) = want.get_str("uuid") {
+        let g = got.get_str("uuid");
+        if !g.is_some_and(|g| g.eq_ignore_ascii_case(w)) {
+            found.push(not_the_sources("UUID", g.unwrap_or("none"), w));
         }
     }
-    let label = |v: &Value| v.get("label").filter(|l| !l.is_null()).cloned();
-    if label(want) != label(got) {
-        out.push(format!(
-            "{dev}: its label reads back as {}, not the source's {}",
-            shown(label(got).as_ref()),
-            shown(label(want).as_ref())
-        ));
+    let (w, g) = (non_null(want, "label"), non_null(got, "label"));
+    // A label the source hadn't is a difference too.
+    if g != w {
+        found.push(not_the_sources("label", &shown(g), &shown(w)));
     }
-    // A FAT on a whole disk is told its size (commands.rs, `fat_disk_kib`),
-    // which mkfs.fat may take past the disk's end with only a warning.
-    let whole_fat: &[&str] = if matches!(ty, "vfat" | "msdos") && want.get("mbr").is_some() {
-        &["total_sectors"]
-    } else {
-        &[]
-    };
-    for k in geometry(ty).iter().chain(whole_fat) {
-        let Some(w) = want.get(k).filter(|w| !w.is_null()) else {
-            continue;
-        };
-        match got.get(k) {
-            Some(g) if w == g => {}
-            g => out.push(format!(
-                "{dev}: its {k} reads back as {}, not the source's {}",
-                shown(g),
-                shown(Some(w))
-            )),
+    for key in geometry(want, ty) {
+        let (w, g) = (non_null(want, key), non_null(got, key));
+        if w.is_some() && g != w {
+            found.push(not_the_sources(key, &shown(g), &shown(w)));
         }
     }
-    // The on-disk version: JFS's superblock version (load puts 1 back after
-    // jfs_tune), and the bcachefs version format was asked for (its
-    // version_min, or its version without one; the version itself may be
-    // newer once a newer kernel has mounted it).
-    if ty == "jfs" {
-        if let Some(w) = want.get("version").and_then(Value::as_str) {
-            let g = got.get("version").and_then(Value::as_str);
-            if g != Some(w) {
-                out.push(format!(
-                    "{dev}: its superblock version reads back as {}, not the source's {w}",
-                    g.unwrap_or("none")
-                ));
-            }
+    found
+}
+
+/// The version bcachefs format was asked for: the source's `version_min`,
+/// or its version without one.  The version itself may be newer once a
+/// newer kernel has mounted it.
+fn bcachefs_difference(want: &Value, got: &Value) -> Option<String> {
+    // autorewritten
+    let asked = want
+        .get("version_min")
+        .or_else(|| want.get("version"))?
+        .as_str()?;
+    let version = bcachefs_version(asked)?;
+    let made = got.get_str("version_min");
+    (made.and_then(bcachefs_version) != Some(version)).then(|| {
+        format!(
+            "its version_min reads back as {}, not {asked}, the version format was asked for",
+            made.unwrap_or("none")
+        )
+    })
+}
+
+/// The ext superblock's errors behaviour (tune2fs -e), one the probe named.
+fn errors_difference(want: &Value, got: &Value) -> Option<String> {
+    match want.get_str("errors_behavior")? {
+        "continue" | "remount-ro" | "panic" => {
+            text_difference("errors behaviour", "errors_behavior", want, got)
         }
+        _ => None,
     }
-    if ty == "bcachefs" {
-        let asked = want
-            .get("version_min")
-            .or_else(|| want.get("version"))
-            .and_then(Value::as_str)
-            .filter(|v| bcachefs_version(v).is_some());
-        if let Some(w) = asked {
-            let g = got.get("version_min").and_then(Value::as_str);
-            if g.and_then(bcachefs_version) != bcachefs_version(w) {
-                out.push(format!("{dev}: its version_min reads back as {}, not {w}, the version format was asked for", g.unwrap_or("none")));
-            }
-        }
+}
+
+/// The ext orphan file's size, where mke2fs was given one: the source's, and
+/// not one that the kernel may refuse to mount.  What the probe can't read
+/// is left to the mount.
+fn orphan_file_difference(want: &Value, got: &Value) -> Option<String> {
+    let asked = ext_orphan_blocks(want)?;
+    let made = got.get_u64("orphan_file_blocks")?;
+    (made != asked).then(|| {
+        format!("its orphan file reads back as {made} blocks, not the {asked} mke2fs was asked for")
+    })
+}
+
+/// XFS's ASCII case-insensitive names, a superblock version bit.
+fn asciici_difference(want: &Value, got: &Value) -> Option<String> {
+    const ASCIICI: &str = "asciici (case-insensitive names)";
+    // A dump without the version's flags doesn't say.
+    want.get("version_flags")?;
+    match (xfs_ascii_ci(want), xfs_ascii_ci(got)) {
+        (true, false) => Some(turned_off(ASCIICI, "xfs")),
+        (false, true) => Some(turned_on(ASCIICI, "xfs")),
+        _ => None,
     }
-    let ext = matches!(ty, "ext2" | "ext3" | "ext4");
-    // The superblock's errors behaviour (tune2fs -e), one the probe named.
-    if ext {
-        let named = want
-            .get("errors_behavior")
-            .and_then(Value::as_str)
-            .filter(|e| matches!(*e, "continue" | "remount-ro" | "panic"));
-        if let Some(w) = named {
-            let g = got.get("errors_behavior").and_then(Value::as_str);
-            if g != Some(w) {
-                out.push(format!(
-                    "{dev}: its errors behaviour reads back as {}, not the source's {w}",
-                    g.unwrap_or("none")
-                ));
-            }
-        }
-    }
-    // The orphan file's size, where mke2fs was given one: the source's, and
-    // not one that the kernel may refuse to mount.  What the probe can't read
-    // is left to the mount.
-    if ext {
-        let made = got.get("orphan_file_blocks").and_then(Value::as_u64);
-        if let (Some(w), Some(g)) = (ext_orphan_blocks(want), made) {
-            if w != g {
-                out.push(format!(
-                    "{dev}: its orphan file reads back as {g} blocks, not the {w} mke2fs was asked for"
-                ));
-            }
-        }
-    }
-    let (w, g) = (features(want), features(got));
-    // XFS's ASCII case-insensitive names, a superblock version bit.
-    if ty == "xfs" && want.get("version_flags").is_some() && xfs_ascii_ci(want) != xfs_ascii_ci(got)
-    {
-        let (made, had, did) = if xfs_ascii_ci(want) {
-            ("without", "had", "off")
-        } else {
-            ("with", "didn't have", "on")
-        };
-        out.push(format!("{dev}: made {made} asciici (case-insensitive names), which the source's xfs {had}: the rescue image's mkfs turned it {did}"));
-    }
-    for f in g.iter().filter(|f| comparable(ty, f) && !w.contains(f)) {
-        out.push(format!("{dev}: made with {f}, which the source's {ty} didn't have: the rescue image's mkfs turned it on"));
-    }
-    for f in w
+}
+
+/// The features mkfs turned on, then those it turned off.
+fn feature_differences(ty: &str, want: &Value, got: &Value) -> Vec<String> {
+    // autorewritten
+    let (had, made) = (features(want), features(got));
+    let superseded = |f: &str| matches!(ty, "ext2" | "ext3" | "ext4") && ext_superseded(want, f);
+    let on = made
         .iter()
-        .filter(|f| comparable(ty, f) && !g.contains(f) && !(ext && ext_superseded(want, f)))
-    {
-        out.push(format!("{dev}: made without {f}, which the source's {ty} had: the rescue image's mkfs turned it off"));
-    }
-    out
+        .filter(|f| comparable(ty, f) && !had.contains(f))
+        .map(|f| turned_on(f, ty));
+    let off = had
+        .iter()
+        .filter(|f| comparable(ty, f) && !made.contains(f) && !superseded(f))
+        .map(|f| turned_off(f, ty));
+    on.chain(off).collect()
+}
+
+fn turned_on(f: &str, ty: &str) -> String {
+    format!(
+        "made with {f}, which the source's {ty} didn't have: the rescue image's mkfs turned it on"
+    )
+}
+
+fn turned_off(f: &str, ty: &str) -> String {
+    format!("made without {f}, which the source's {ty} had: the rescue image's mkfs turned it off")
 }
 
 /// Reads DEV back and holds it to WANT, the source's content.
+///
+/// # Errors
+/// Every difference, joined with "; ", or that DEV can't be read or has
+/// nothing on it that the probe knows.
 pub fn check(sys: &Sys, dev: &str, want: &Value) -> Result<(), String> {
+    // autorewritten
     let src = sys
         .open_dev(&crate::other::node_path(sys, dev))
         .ok_or_else(|| format!("{dev}: can't be read back"))?;
     let found = crate::probe::probe_all(&src);
-    let ty = want.get("type").and_then(Value::as_str).unwrap_or_default();
-    let ty = if ty == "msdos" { "vfat" } else { ty };
+    let ty = probed_type(want.get_str("type").unwrap_or_default());
     // The signature of the source's type, ahead of any other the probe
     // finds there; without one, the first, which is the difference.
-    let Some(made) = found.iter().find(|c| c.kind == ty).or(found.first()) else {
-        if is_flags_check(want) {
-            return Err(format!(
-                "{dev}: bko-holt's probe finds nothing on it, not the LUKS2 container luksFormat just made, so its persistent flags can't be checked"
-            ));
-        }
-        if super::open::is_container(ty) {
-            return Err(format!(
-                "{dev}: bko-holt's probe finds nothing on it, not the layout's {ty}; left alone, nothing opened on it"
-            ));
-        }
-        return Err(format!(
-            "{dev}: bko-holt's probe finds nothing on it, not the source's {ty}"
-        ));
-    };
-    let d = differences(dev, want, &made.to_json());
-    if d.is_empty() {
+    let made = found
+        .iter()
+        .find(|c| c.kind == ty)
+        .or(found.first())
+        .ok_or_else(|| {
+            let instead = if is_flags_check(want) {
+                "the LUKS2 container luksFormat just made, so its persistent flags can't be checked"
+                    .to_string()
+            } else if super::open::is_container(ty) {
+                format!("the layout's {ty}; left alone, nothing opened on it")
+            } else {
+                format!("the source's {ty}")
+            };
+            format!("{dev}: bko-holt's probe finds nothing on it, not {instead}")
+        })?;
+    let differences = differences(dev, want, &made.to_json());
+    if differences.is_empty() {
         Ok(())
     } else {
-        Err(d.join("; "))
+        Err(differences.join("; "))
     }
 }
 

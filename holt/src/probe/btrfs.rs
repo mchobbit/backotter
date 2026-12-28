@@ -51,14 +51,15 @@ const COMPAT_RO: &[(u64, &str)] = &[
     (0x8, "block_group_tree"),
 ];
 
+/// The names of the bits set in MASK, lowest bit first.  One that TABLE
+/// lacks goes by its number: `incompat_bit40`.
 fn names(mask: u64, table: &[(u64, &str)], prefix: &str) -> Vec<String> {
-    (0..64)
-        .filter(|b| mask & (1u64 << b) != 0)
-        .map(|b| {
-            table
-                .iter()
-                .find(|(v, _)| *v == 1u64 << b)
-                .map_or_else(|| format!("{prefix}_bit{b}"), |(_, n)| n.to_string())
+    (0..u64::BITS)
+        .map(|n| (n, 1 << n))
+        .filter(|(_, bit)| mask & bit != 0)
+        .map(|(n, bit)| match table.iter().find(|(b, _)| *b == bit) {
+            Some((_, name)) => (*name).to_string(),
+            None => format!("{prefix}_bit{n}"),
         })
         .collect()
 }

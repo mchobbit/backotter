@@ -839,9 +839,7 @@ impl Builder<'_> {
             }
             self.notes
                 .push(format!("GELI on {}: --key-file takes {names}", p.src));
-            if p.rec.get("attached").and_then(Value::as_bool) == Some(false) {
-                self.notes.push(format!("{}: its GELI provider wasn't attached when the dump was made, so what's in it isn't known; it is made empty", p.src));
-            }
+            self.bsd_unmounted_note(&p.src);
             let lost: Vec<String> = m
                 .flag_names()
                 .into_iter()

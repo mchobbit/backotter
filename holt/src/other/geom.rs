@@ -5,7 +5,7 @@
 //! such a system up has to hear of it from `dump`, not at the restore.
 
 use crate::json::Value;
-use crate::load::codes::{Problem, ProblemCode};
+use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
 use crate::load::commands::Cmd;
 use crate::mounts::FstabEntry;
 use crate::sys::Sys;
@@ -175,6 +175,88 @@ pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
         if let Some(o) = over {
             sys.warn(format!("{} is mounted at {}, and {} was mounted over it at {} later: a backup doesn't have what is on {}. Unmount what covers it, then dump and back up again", m.spec, m.file, o.spec, o.file, m.spec));
         }
+    }
+}
+
+/// A UFS or FAT that load makes again and that was mounted nowhere when the
+/// dump was made, or a GELI provider that wasn't attached: no backup of files
+/// has what is on it.
+pub(super) struct Unmounted {
+    pub dev: String,
+    /// Its type, and its label where it has one.
+    is: String,
+    /// A GELI provider that wasn't attached.
+    shut: bool,
+    /// Its line of fstab: the mount point, and ", noauto" where it is that.
+    line: Option<(String, &'static str)>,
+}
+
+impl Unmounted {
+    /// " (fstab's line for /data, noauto)".
+    fn line_said(&self) -> String {
+        self.line
+            .as_ref()
+            .map_or_else(String::new, |(f, how)| format!(" (fstab's line for {f}{how})"))
+    }
+}
+
+/// The `Unmounted` of STORAGE, a dump's; no file systems where it doesn't
+/// know the mounts.  Not an ESP: the boot stage sees to it.
+pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
+    let mounts = storage.arr_at(&["mounts"]);
+    let known = mounts.iter().any(|m| m.get_str("target") == Some("/"));
+    let disks = storage.arr_at(&["disks"]);
+    disks
+        .iter()
+        .flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"])))
+        .filter_map(|d| {
+            let dev = d.get_str("name")?;
+            let mut c = d.get("content")?;
+            let geli = d.get("geli").filter(|_| c.get_str("type") == Some("geli"));
+            let shut = geli.is_some_and(|g| g.get("attached") == Some(&Value::Bool(false)));
+            if let Some(inside) = geli.and_then(|g| g.get("content")).filter(|_| !shut) {
+                c = inside;
+            }
+            let ty = c.get_str("type")?;
+            let files = ty == "ufs" || ty == "vfat" && !crate::load::unbacked::is_esp(d);
+            let ours = shut || known && files;
+            if !ours || mounts.iter().any(|m| m.get_str("device") == Some(dev)) {
+                return None;
+            }
+            let label = c.get_str("label").filter(|l| !l.is_empty());
+            let is = match label {
+                _ if shut => "GELI provider".to_string(),
+                Some(l) => format!("{ty} \"{l}\""),
+                None => ty.to_string(),
+            };
+            let line = storage
+                .arr_at(&["fstab"])
+                .iter()
+                .find(|e| e.get_str("resolves_to") == Some(dev));
+            Some(Unmounted {
+                dev: dev.to_string(),
+                is,
+                shut,
+                line: line.and_then(|e| {
+                    let opts = e.get_str("options").unwrap_or_default();
+                    let off = opts.split(',').any(|o| o == "noauto");
+                    Some((e.get_str("file")?.to_string(), if off { ", noauto" } else { "" }))
+                }),
+            })
+        })
+        .collect()
+}
+
+/// `dump`'s warning of the `unmounted` of STORAGE: at the restore it is too
+/// late.
+pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
+    for u in unmounted(storage) {
+        let (isnt, then) = if u.shut {
+            ("attached", "attach and mount it")
+        } else {
+            ("mounted", "mount it")
+        };
+        sys.warn(format!("{}: its {} isn't {isnt}{}: a backup doesn't have what is on it, and bko-holt load makes it anew, empty. If it holds data, {then}, then dump and back up again (or back it up another way)", u.dev, u.is, u.line_said()));
     }
 }
 
@@ -352,6 +434,32 @@ impl crate::load::commands::Builder<'_> {
             && self.fstab_real_mount_point(e, file).is_none()
     }
 
+    /// `FreeBSD`'s `unbacked_note` (load/unbacked.rs, whose words these are) for
+    /// SRC, if it is one of the `unmounted`.
+    pub(crate) fn bsd_unmounted_note(&mut self, src: &str) {
+        let storage = self.layout.v.get("storage").cloned().unwrap_or(Value::Null);
+        let Some(u) = unmounted(&storage).into_iter().find(|u| u.dev == src) else {
+            return;
+        };
+        if self.not_restored(src) {
+            return;
+        }
+        let (is, line) = (&u.is, u.line_said());
+        let (was, then) = if u.shut {
+            ("wasn't attached", "attach and mount it")
+        } else {
+            ("was mounted nowhere", "mount it")
+        };
+        let text = format!("{src}: WARNING: its {is} is made anew, EMPTY: it {was} when the dump was made{line}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {then} and back up again (or back it up another way) before restoring onto that disk");
+        let mut n = Note::new(NoteCode::NotRestored, text)
+            .with("device", src)
+            .with("what", "unmounted_fs");
+        if let Some((file, _)) = &u.line {
+            n = n.with("mount", file.as_str());
+        }
+        self.coded_note(n);
+    }
+
     /// `FreeBSD`: whether fstab's line E (at FILE, on SRC) isn't mounted for the
     /// restore, since it wasn't when the dump was made (`line_off`): what the
     /// backup has at FILE is the file system's below, whose files would go into
@@ -365,7 +473,7 @@ impl crate::load::commands::Builder<'_> {
         let there = mounts.iter().find(|m| m.get_str("device") == on);
         let files = match there.and_then(|m| m.get_str("target")) {
             Some(at) => format!("its files come back through {at}, where it was mounted"),
-            None => "the backup has none of its files, and it is made empty".into(),
+            None => "it isn't for the restore either".into(),
         };
         self.notes.push(format!("fstab's {file} ({src}) wasn't mounted when the dump was made: {files}; what the backup has at {file} goes back into the file system below it"));
         true
@@ -517,6 +625,46 @@ mod tests {
         }
         let (w, _) = warned("/dev/zvol/tank/volp1 /vol ufs rw 0 0\n", Some(geom));
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    /// Bsd-night U, h06, h07: what nothing had mounted is in no backup, and
+    /// neither dump nor load said so.
+    #[test]
+    fn what_nothing_had_mounted() {
+        let storage = |mounts: &str| {
+            crate::json::parse(&format!(
+                r#"{{"disks": [{{"name": "da0", "content": {{"type": "vfat", "label": "STICK"}}, "partitions": []}},
+                {{"name": "ada0", "content": null, "partitions": [
+                  {{"name": "ada0p1", "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "content": {{"type": "vfat"}}}},
+                  {{"name": "ada0p2", "type": "x", "content": {{"type": "ufs", "label": null}}}},
+                  {{"name": "ada0p3", "type": "x", "content": {{"type": "ufs", "label": "old"}}}},
+                  {{"name": "ada0p4", "type": "x", "content": {{"type": "ufs", "label": ""}}}},
+                  {{"name": "ada0p5", "type": "x", "content": {{"type": "ntfs"}}}},
+                  {{"name": "ada0p6", "type": "x", "content": {{"type": "geli"}}, "geli": {{"attached": false, "content": null}}}},
+                  {{"name": "ada0p7", "type": "x", "content": {{"type": "geli"}}, "geli": {{"attached": true, "content": {{"type": "ufs"}}}}}},
+                  {{"name": "ada0p8", "type": "x", "content": {{"type": "geli"}}, "geli": {{"attached": true, "content": null}}}}]}}],
+                "mounts": [{mounts}],
+                "fstab": [{{"file": "/usb", "options": "rw,noauto", "resolves_to": "ada0p4"}}]}}"#
+            ))
+            .unwrap()
+        };
+        let said = |v: &Value| -> Vec<String> {
+            let all = unmounted(v);
+            all.iter()
+                .map(|u| format!("{}: {}{}", u.dev, u.is, u.line_said()))
+                .collect()
+        };
+        assert_eq!(
+            said(&storage(r#"{"target": "/", "device": "ada0p2"}"#)),
+            [
+                r#"da0: vfat "STICK""#,
+                r#"ada0p3: ufs "old""#,
+                "ada0p4: ufs (fstab's line for /usb, noauto)",
+                "ada0p6: GELI provider",
+                "ada0p7: ufs"
+            ]
+        );
+        assert_eq!(said(&storage("")), ["ada0p6: GELI provider"]);
     }
 
     /// Bsd-night U: the installer's fstab, restored from SATA to NVMe.

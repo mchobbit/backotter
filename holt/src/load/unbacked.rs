@@ -2708,11 +2708,22 @@ impl Builder<'_> {
         })
     }
 
+    /// Whether a `not_restored` note is of SRC already.
+    pub(crate) fn not_restored(&self, src: &str) -> bool {
+        self.note_codes
+            .iter()
+            .any(|n| n.code == NoteCode::NotRestored && n.str_field("device") == Some(src))
+    }
+
     /// A WARNING note, `not_restored`, for SRC (content C) when `unbacked`
     /// finds no backup source has it.  Format comes here for each device of
     /// a btrfs of several: a mounted one with an LV among them is said once,
     /// the others named.  Of an NTFS or exFAT format says it itself.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
+        if self.fam == Some(Family::FreeBsd) {
+            self.bsd_unmounted_note(src);
+            return;
+        }
         self.unbacked.extend(self.partly_mounted(src));
         if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
             self.unbacked.extend(Unbacked::beside(self.layout, src));

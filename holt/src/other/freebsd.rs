@@ -1203,6 +1203,7 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
+    super::geom::warn_unmounted(sys, &storage.clone().build());
     if !left_out.is_empty() {
         warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
     }
@@ -2165,13 +2166,15 @@ pub(super) mod tests {
         };
         let elsewhere = format!("{root}/dev/vtbd1p1\t/here\tufs\trw\t0 0\n");
         for (mounts, at, said) in [
-            (root, None, "the backup has none of its files, and it is made empty; "),
+            (root, None, "it isn't for the restore either; "),
             (&elsewhere, Some("/mnt/bko-target/here"), "its files come back through /here, "),
         ] {
             let mut r = crate::sys::FakeRunner::default();
             r.answers.clone_from(&answers);
             let (_, b, _) = dump_and_plan(&t, r.with("mount -p", mounts));
             assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let lost = b.notes.iter().any(|n| n.starts_with("vtbd1p1: WARNING: its ufs is made anew, EMPTY: it was mounted nowhere when the dump was made (fstab's line for /usb, noauto), "));
+            assert_eq!(lost, at.is_none(), "{:?}", b.notes);
             let mut want = vec!["/mnt/bko-target"];
             want.extend(at);
             assert_eq!(mounted(&b), want);

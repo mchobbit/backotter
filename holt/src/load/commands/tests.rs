@@ -7108,6 +7108,274 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
     }
 }
 
+/// @ with one shared snapshot, whose backup has the file w/d/e/f and nothing else, w/d/e
+/// being a subvolume nested in it: on a btrfs of plain directories (`sh_btrfs`).
+struct NestedInShared {
+    t: crate::testutil::TempDir,
+    top: std::path::PathBuf,
+    bin: String,
+    /// The arguments of the snapshot's steps: make, nest, fill and place.
+    steps: Vec<Vec<String>>,
+}
+
+impl NestedInShared {
+    fn new() -> Self {
+        let subs =
+            subvolumes("@ @/.snapshots @/.snapshots/5/snapshot=@ @/.snapshots/5/snapshot/w/d/e");
+        let b = subvolume_plan(&subs, "@", &["--repo", "/srv/repo"]);
+        let t = crate::testutil::TempDir::new("nested-symlink");
+        let run_dir = t.path().join("run").display().to_string();
+        let steps = b.stage(Stage::Restore).iter();
+        let steps = steps.filter(|c| c.argv.get(1).is_some_and(|v| v == snapshots::VERB));
+        let steps: Vec<Vec<String>> = steps
+            .map(|c| {
+                c.argv[2..]
+                    .iter()
+                    .map(|a| a.replace(RUN_DIR, &run_dir))
+                    .collect()
+            })
+            .collect();
+        let verbs: Vec<&str> = steps.iter().map(|s| s[0].as_str()).collect();
+        assert_eq!(verbs, ["make", "nest", "fill", "place"]);
+        let top = steps[0][1].clone().into();
+
+        // The exact restore: a folder in the place of whatever else is there, and what
+        // the backup hasn't got goes, a subvolume too.
+        let plain = sh_btrfs(t.path());
+        let exact = format!(
+            r#"{plain}/rustic-bko "$@" || exit
+for to; do :; done
+cd "$to" || exit
+only() {{ find "$1" -mindepth 1 -maxdepth 1 ! -name "$2" -exec rm -rf {{}} +; }}
+folder() {{ [ -d "$1" ] && [ ! -L "$1" ] || {{ rm -f "$1"; mkdir "$1"; }}; }}
+only . w; folder w; only w d; folder w/d; only w/d e; folder w/d/e; only w/d/e f
+echo restored >w/d/e/f"#
+        );
+        let exact = fakes(t.path(), &[("rustic-bko", exact)]);
+        let bin = format!("{exact}:{plain}");
+        Self { t, top, bin, steps }
+    }
+
+    fn live(&self) -> std::path::PathBuf {
+        self.top.join("@")
+    }
+
+    fn place(&self) -> std::path::PathBuf {
+        self.top.join("@/.snapshots/5/snapshot")
+    }
+
+    fn temp(&self) -> std::path::PathBuf {
+        self.top
+            .join(snapshots::unfinished(snapshots::UNFINISHED, 258))
+    }
+
+    fn outside(&self) -> std::path::PathBuf {
+        self.t.path().join("outside")
+    }
+
+    /// The subvolume P, as `sh_btrfs` has one.
+    fn subvolume(p: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o1755)).unwrap();
+    }
+
+    /// A new btrfs, as the main restore leaves it, with the folders real/d and w/k in @,
+    /// real/d outside it, and then what CHANGE, a script run in @, makes of that.
+    fn begin(&self, change: &str) {
+        for d in [&self.top, &self.outside(), &self.t.path().join("run")] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        Self::subvolume(&self.live());
+        Self::subvolume(&self.live().join(".snapshots"));
+        std::fs::create_dir_all(self.place()).unwrap();
+        let script = format!(
+            "set -e; o={}; cd {}; mkdir -p real/d w/k $o/real/d; echo x >real/d/x; echo x >$o/real/d/x\n{change}",
+            self.outside().display(),
+            self.live().display(),
+        );
+        self.sh(&script);
+    }
+
+    fn sh(&self, script: &str) -> String {
+        let o = run_script(script, "", self.t.path(), &self.t.path().join("tmp"), None);
+        assert!(o.status.success(), "{script}: {o:?}");
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    /// Runs the steps VERBS; the `CUT`th thing they change fails (0: none does).  Whether
+    /// all ended well, and what they said.
+    fn run(&self, verbs: &[&str], cut: usize) -> (bool, String) {
+        std::fs::write(self.t.path().join("left"), cut.to_string()).unwrap();
+        let on = ShBtrfs {
+            dir: self.t.path(),
+            bin: &self.bin,
+            said: RefCell::default(),
+        };
+        let mut steps = self.steps.iter().filter(|s| verbs.contains(&s[0].as_str()));
+        let ok = steps.all(|s| snapshots::run(s, &on) == 0);
+        (ok, on.said.into_inner())
+    }
+
+    /// Everything but the snapshot: names, modes, times, and where symlinks lead.
+    fn others(&self) -> String {
+        self.sh(&format!(
+            "cd {}; find real w ../../../../outside -printf '%p %y %m %T@ %l\\n' | LC_ALL=C sort",
+            self.live().display()
+        ))
+    }
+
+    /// The snapshot in its place is the backup's: what is in it, subvolumes with `s`.
+    fn restored(&self) -> String {
+        let find = "find . -mindepth 1 -perm 1755 -printf '%P s\\n' -o -mindepth 1 -printf '%P\\n'";
+        self.sh(&format!(
+            "cd {}; {find} | LC_ALL=C sort",
+            self.place().display()
+        ))
+    }
+}
+
+const NESTED_STEPS: [&str; 4] = ["make", "nest", "fill", "place"];
+/// `NestedInShared::restored`, of the whole snapshot.
+const NESTED_WHOLE: &str = "w\nw/d\nw/d/e s\nw/d/e/f\n";
+
+/// What `NestedInShared` is made from has something else now where the snapshot has the
+/// folders down to the subvolume nested in it.
+const NO_FOLDERS: [(&str, &str); 8] = [
+    ("a relative symlink", "rm -r w; ln -s real w"),
+    ("an absolute symlink", "rm -r w; ln -s $o/real w"),
+    (
+        "a symlink out of the snapshot",
+        "rm -r w; ln -s ../@/real w",
+    ),
+    ("a symlink deeper in the path", "ln -s ../real/d w/d"),
+    (
+        "a symlink at the subvolume's place",
+        "mkdir w/d; ln -s ../../real/d w/d/e",
+    ),
+    ("a symlink to nothing", "rm -r w; ln -s nowhere w"),
+    ("a file", "rm -r w; echo x >w"),
+    ("real folders, as ever", "mkdir -p w/d/e; echo x >w/d/e/x"),
+];
+
+/// A subvolume nested in a shared snapshot is made in the snapshot's own folders, not where
+/// a symlink leads that the live one has there now: also where the restore was cut off
+/// anywhere, and run again.  Nothing else is touched.
+#[test]
+fn a_nested_subvolume_isnt_made_through_a_symlink() {
+    let n = NestedInShared::new();
+    let mut wrong = Vec::new();
+    for (what, change) in NO_FOLDERS {
+        for cut in 0.. {
+            n.begin(change);
+            let others = n.others();
+            let (mut ok, mut said) = n.run(&NESTED_STEPS, cut);
+            let is_last = cut > 0 && ok;
+            if cut > 0 && !ok {
+                (ok, said) = n.run(&NESTED_STEPS, 0);
+            }
+            let there = n.restored();
+            if !ok || there != NESTED_WHOLE {
+                wrong.push(format!("{what}, cut {cut}: {ok} {said}: {there:?}"));
+            }
+            if n.others() != others {
+                wrong.push(format!(
+                    "{what}, cut {cut}: outside:\n{others}now\n{}",
+                    n.others()
+                ));
+            }
+            // (What fails without a cut does so with each.)
+            if is_last || (cut == 0 && !ok) {
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An earlier bko-holt made it through the symlink, and was cut off then: it is made
+/// where it belongs.
+#[test]
+fn a_nested_subvolume_in_the_wrong_place_is_made_in_the_right_one() {
+    let n = NestedInShared::new();
+    for (change, misplaced) in [
+        ("rm -r w; ln -s real w", "real/d/e"),
+        ("ln -s ../real w/d", "real/e"),
+    ] {
+        n.begin(change);
+        let others = n.others();
+        assert!(n.run(&["make"], 0).0);
+        NestedInShared::subvolume(&n.temp().join(misplaced));
+        assert!(n.temp().join("w/d/e").is_dir(), "the symlink leads there");
+        let (ok, said) = n.run(&["make", "nest"], 0);
+        assert!(ok, "{change}: {said}");
+        let there = n.temp().join(misplaced);
+        assert!(there.is_dir(), "{change}: a subvolume isn't removed");
+        let (ok, said) = n.run(&NESTED_STEPS, 0);
+        assert!(ok, "{change}: {said}");
+        assert_eq!(n.restored(), NESTED_WHOLE, "{change}");
+        assert_eq!(n.others(), others, "{change}");
+    }
+}
+
+/// The snapshot is in its place, with files, and in no list, as after a restart: it may
+/// be whole, so nothing in it is removed before the exact restore, and nothing is made where
+/// a symlink leads.  That is said, and the files come right, as ever.
+#[test]
+fn nothing_is_removed_for_a_nested_subvolume_in_a_snapshot_in_its_place() {
+    use std::os::unix::fs::MetadataExt;
+    let n = NestedInShared::new();
+    let forget = || std::fs::remove_file(n.t.path().join("run/btrfs.whole")).unwrap();
+    // Whole: the subvolume stays the one it was.
+    n.begin("");
+    assert!(n.run(&NESTED_STEPS, 0).0);
+    let e = n.place().join("w/d/e");
+    let was = std::fs::metadata(&e).unwrap().ino();
+    forget();
+    let (ok, said) = n.run(&NESTED_STEPS, 0);
+    assert!(ok && !said.contains("w/d/e"), "{said}");
+    assert_eq!(n.restored(), NESTED_WHOLE);
+    assert_eq!(std::fs::metadata(&e).unwrap().ino(), was);
+
+    // Changed since.  (The place is four levels below the top.)
+    for to in ["real", "../../../real", "$o/real"] {
+        n.begin("");
+        assert!(n.run(&NESTED_STEPS, 0).0);
+        forget();
+        n.sh(&format!(
+            "o={}; cd {}; mkdir -p real/d; rm -r w; ln -s {to} w",
+            n.outside().display(),
+            n.place().display()
+        ));
+        let (others, there) = (n.others(), n.restored());
+        let (ok, said) = n.run(&["make", "nest"], 0);
+        assert!(ok, "{to}: {said}");
+        assert_eq!(n.restored(), there, "{to}");
+        assert_eq!(n.others(), others, "{to}");
+        let is_said =
+            "@/.snapshots/5/snapshot/w/d/e: comes back as a directory, not as a subvolume";
+        assert!(said.contains(is_said), "{to}: {said}");
+        let (ok, said) = n.run(&NESTED_STEPS, 0);
+        assert!(ok, "{to}: {said}");
+        assert_eq!(n.restored(), NESTED_WHOLE.replace(" s", ""), "{to}");
+        assert_eq!(n.others(), others, "{to}");
+    }
+
+    // A file stays too, and the step fails, as ever: only the restore may replace it.
+    for at in ["w", "w/d", "w/d/e"] {
+        n.begin("");
+        assert!(n.run(&NESTED_STEPS, 0).0);
+        forget();
+        let file = n.place().join(at);
+        std::fs::remove_dir_all(&file).unwrap();
+        std::fs::write(&file, "kept").unwrap();
+        let (ok, said) = n.run(&["make", "nest"], 0);
+        assert!(!ok && !said.contains("comes back"), "{at}: {said}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept", "{at}");
+    }
+}
+
 /// QA 23: a script is sh's argument for as long as Linux takes it there, and
 /// else in a file, never its input: the archiver may ask for the password.
 #[test]

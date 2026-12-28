@@ -13618,11 +13618,15 @@ impl Builder<'_> {
                 || "made empty".to_string(),
                 |b| format!("a snapshot of {b}"),
             );
-            out.push(Cmd::new(&args).why(format!(
-                "{}: nested in it before the restore ({how}, {})",
-                c.path,
-                ids(c.id, c.new_id)
-            )));
+            out.push(
+                Cmd::new(&args)
+                    .why(format!(
+                        "{}: nested in it before the restore ({how}, {})",
+                        c.path,
+                        ids(c.id, c.new_id)
+                    ))
+                    .warns(),
+            );
         }
     }
 

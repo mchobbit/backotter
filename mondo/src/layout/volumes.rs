@@ -659,21 +659,22 @@ const LVM_START: u64 = 1 << 20;
 /// the number, and any that fits will do for `load`: so that is all that
 /// can show that it is a wrong one.
 fn odd_starts(work: &mut Work<'_>, group: &Value, path: &str, source: &str) {
-    for (i, p) in group.arr_at(&["physical_volumes"]).iter().enumerate() {
-        let start = p.get_u64("pe_start_bytes");
+    // autorewritten
+    for (i, pv) in group.arr_at(&["physical_volumes"]).iter().enumerate() {
+        let start = pv.get_u64("pe_start_bytes");
         let Some(start) = start.filter(|s| *s != LVM_START) else {
             continue;
         };
-        let device = p.get_str("device").unwrap_or_default();
+        let device = pv.get_str("device").unwrap_or_default();
         let words = Words {
             what: format!(
-                "LVM's room for volumes on {device} begins {start} bytes from its start, as {source} has it"
+                "LVM's room for volumes on {device} begins {start} bytes from its start, as \
+                 {source} has it"
             ),
             why: format!("LVM's usual is {LVM_START}, and nothing else in the backup says it"),
-            risk:
-                "the volumes lie elsewhere on the disk than they did.  Their files are the same, \
-                   but can be slower to read and write"
-                    .into(),
+            risk: "the volumes lie elsewhere on the disk than they did.  Their files are the \
+                   same, but can be slower to read and write"
+                .into(),
             ..Words::default()
         };
         let at = format!("{path}/physical_volumes/{i}/pe_start_bytes");
@@ -690,8 +691,8 @@ fn unchecked(work: &mut Work<'_>, group: &str, volumes: &str, (path, source): (S
         risk: "volumes as they once were: the files may not fit".into(),
         ..Words::default()
     };
-    work.marks
-        .guess("lvm_unchecked", vec![path], (Whence::File, source), words);
+    let from = (Whence::File, source);
+    work.marks.guess("lvm_unchecked", vec![path], from, words);
 }
 
 /// Whether some size proves the file; `lvm_stale` if one speaks against it.
@@ -702,53 +703,49 @@ fn check_volumes(
     extent: u64,
     volumes: &[Volume],
 ) -> Result<bool, Refusal> {
-    let find = |lv: &str| volumes.iter().find(|v| v.lv == lv);
+    // autorewritten
+    let bytes_of = |lv: &str| volumes.iter().find(|v| v.lv == lv).map(|v| v.bytes);
     let lacks = |lv: &str, by: &str| stale(&g.name, &format!("it lacks {lv}, which {by} has"));
+    // Without volumes there is nothing to prove.
+    let mut sure = volumes.is_empty();
+
     for (vg, lv) in lv_rows(facts).filter(|(vg, _)| *vg == g.name) {
-        if find(&lv).is_none() {
-            return Err(lacks(&format!("{vg}/{lv}"), "the mountlist"));
-        }
+        bytes_of(&lv).ok_or_else(|| lacks(&format!("{vg}/{lv}"), "the mountlist"))?;
     }
-    let mut sure = false;
+
     let pvs = text.group.arr_at(&["physical_volumes"]).iter();
     let all: u64 = pvs.filter_map(|p| p.get_u64("pe_count")).sum();
-    for v in listed(facts).iter().filter(|v| v.group == g.name) {
-        let have = find(&v.name).ok_or_else(|| lacks(&v.name, "i-want-my-lvm"))?;
-        let n = have.bytes / extent.max(1);
-        let right = match v.size {
+    for LvmVolume { name, size, .. } in listed(facts).iter().filter(|v| v.group == g.name) {
+        let have = bytes_of(name).ok_or_else(|| lacks(name, "i-want-my-lvm"))? / extent;
+        let right = match *size {
             None => true,
-            Some(LvmSize::Extents(e)) => {
+            Some(LvmSize::Extents(n)) => {
                 sure = true;
-                e == n
+                n == have
             }
             // Too coarse to prove anything, but enough to see it is far off.
             Some(LvmSize::Percent(p)) => {
-                n.saturating_mul(100).checked_div(all) == Some(u64::from(p))
+                have.saturating_mul(100).checked_div(all) == Some(u64::from(p))
             }
         };
         if !right {
-            let why = format!(
-                "there {} has {n} extents, which isn't i-want-my-lvm's size",
-                v.name
-            );
+            let why = format!("there {name} has {have} extents, which isn't i-want-my-lvm's size");
             return Err(stale(&g.name, &why));
         }
     }
+
     for (dm, bytes) in seen(facts) {
         let Some((_, lv)) = undo(&dm).filter(|(vg, _)| *vg == g.name) else {
             continue;
         };
-        let have = find(&lv).ok_or_else(|| lacks(&lv, "the log"))?;
-        if have.bytes != bytes {
-            let why = format!(
-                "there {lv} has {} bytes, but in the log {bytes}",
-                have.bytes
-            );
+        let have = bytes_of(&lv).ok_or_else(|| lacks(&lv, "the log"))?;
+        if have != bytes {
+            let why = format!("there {lv} has {have} bytes, but in the log {bytes}");
             return Err(stale(&g.name, &why));
         }
         sure = true;
     }
-    Ok(sure || volumes.is_empty())
+    Ok(sure)
 }
 
 /// An id in LVM's form for NAME.

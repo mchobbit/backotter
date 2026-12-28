@@ -21,6 +21,67 @@ const SB_SIZE: usize = 4096;
 /// The most devices an array has: the roles a 1.x superblock has room for.
 pub const MAX_DISKS: u32 = 1920;
 
+/// Where each superblock format puts itself on a device of `size` bytes:
+/// (version, offset).
+fn locations(size: u64) -> Vec<(&'static str, u64)> {
+    // autorewritten
+    const KIB: u64 = 1024;
+    let round_down = |n: u64, block: u64| n & !(block - 1);
+    // 8 KiB before the end, or up to 4 KiB more.
+    let v1_0 = size.checked_sub(8 * KIB).map(|at| round_down(at, 4 * KIB));
+    // The start of the last whole 64 KiB.
+    let v0_90 = round_down(size, 64 * KIB).checked_sub(64 * KIB);
+
+    let mut places = vec![("1.1", 0), ("1.2", 4 * KIB)];
+    places.extend(v1_0.map(|at| ("1.0", at)));
+    places.extend(v0_90.map(|at| ("0.90", at)));
+    places
+}
+
+/// The member's superblock, and its version: the first in `locations`' order
+/// that is one and belongs where it lies.
+fn superblock(src: &dyn ByteSource) -> Option<(&'static str, Vec<u8>)> {
+    // autorewritten
+    let size = src.size();
+    locations(size).into_iter().find_map(|(version, at)| {
+        // One the device's end cuts short is no member's: its missing fields
+        // (the UUIDs, this member's role) would read as empty or as zeros.
+        if size.saturating_sub(at) < SB_SIZE as u64 {
+            return None;
+        }
+        let b = src.read_exact_at(at, SB_SIZE)?;
+        let major = le32(&b, 4);
+        let belongs = if version == "0.90" {
+            // (One for more than there is before it is the disk's whose last
+            // partition this is; blkid has it so too.)
+            major == 0 && size_090(&b) <= at
+        } else {
+            // A 1.x superblock records its own offset (in sectors); one found
+            // at the wrong place is a stale copy or another format's data (an
+            // offset past 2^64 bytes too: it can't wrap round to this one).
+            major == 1 && le64(&b, 144).checked_mul(512) == Some(at)
+        };
+        (le32(&b, 0) == MAGIC && belongs).then_some((version, b))
+    })
+}
+
+/// How much of each disk the array of the 0.90 superblock B takes, in bytes.
+fn size_090(b: &[u8]) -> u64 {
+    u64::from(le32(b, 32)).saturating_mul(1024)
+}
+
+/// The 16 bytes of a 1.x superblock's UUID, as mdadm writes them.
+fn mdadm_uuid(b: &[u8]) -> String {
+    [0, 4, 8, 12].map(|at| hex(sub(b, at, 4))).join(":")
+}
+
+/// The UUID in the 0.90 superblock B, as mdadm writes it: its four numbers,
+/// the first of them apart from the others.
+fn uuid_090(b: &[u8]) -> String {
+    let [n0, n1, n2, n3] = [20, 52, 56, 60].map(|at| le32(b, at));
+    format!("{n0:08x}:{n1:08x}:{n2:08x}:{n3:08x}")
+}
+
 pub fn level_name(level: i32) -> String {
     match level {
         -4 => "multipath".into(),
@@ -28,25 +89,6 @@ pub fn level_name(level: i32) -> String {
         -5 => "faulty".into(),
         n => format!("raid{n}"),
     }
-}
-
-fn mdadm_uuid(b: &[u8]) -> String {
-    let h = hex(b);
-    format!("{}:{}:{}:{}", &h[0..8], &h[8..16], &h[16..24], &h[24..32])
-}
-
-/// Where each superblock format puts itself on a device of `size` bytes:
-/// (version, offset).
-fn locations(size: u64) -> Vec<(&'static str, u64)> {
-    let sectors = size / 512;
-    let mut v = vec![("1.1", 0), ("1.2", 4096)];
-    if sectors >= 16 {
-        v.push(("1.0", ((sectors - 16) & !7) * 512));
-    }
-    if sectors >= 128 {
-        v.push(("0.90", ((sectors & !127) - 128) * 512));
-    }
-    v
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
@@ -57,38 +99,88 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     })
 }
 
-/// The member's superblock, and its version.
-fn superblock(src: &dyn ByteSource) -> Option<(&'static str, Vec<u8>)> {
-    let size = src.size();
-    for (version, off) in locations(size) {
-        // One the device's end cuts short is no member's: its missing fields
-        // (the UUIDs, this member's role) would read as empty or as zeros.
-        if size.saturating_sub(off) < SB_SIZE as u64 {
-            continue;
-        }
-        let Some(b) = src.read_exact_at(off, SB_SIZE) else {
-            continue;
-        };
-        if le32(&b, 0) != MAGIC {
-            continue;
-        }
-        if version == "0.90" {
-            // (One for more than there is before it is the disk's whose last
-            // partition this is; blkid has it so too.)
-            if le32(&b, 4) == 0 && size_090(&b) <= off {
-                return Some((version, b));
-            }
-            continue;
-        }
-        // A 1.x superblock records its own offset (in sectors); one found
-        // at the wrong place is a stale copy or another format's data (an
-        // offset past 2^64 bytes too: it can't wrap round to this one).
-        if le32(&b, 4) != 1 || le64(&b, 144).checked_mul(512) != Some(off) {
-            continue;
-        }
-        return Some((version, b));
+fn v1(b: &[u8], version: &str) -> Content {
+    let level = le32(b, 72) as i32;
+    let dev_number = le32(b, 160);
+    let max_dev = le32(b, 220);
+    let role = if dev_number < max_dev.min(MAX_DISKS) {
+        Some(le16(b, 256 + 2 * dev_number as usize))
+    } else {
+        None
+    };
+    let role_text = match role {
+        Some(0xffff) => "spare".to_string(),
+        Some(0xfffe) => "faulty".to_string(),
+        Some(0xfffd) => "journal".to_string(),
+        Some(n) => format!("active {n}"),
+        None => "unknown".to_string(),
+    };
+    let feature_map = le32(b, 8);
+    let mut d = Obj::new()
+        .set("metadata", version)
+        .set("level", level_name(level))
+        .set("raid_disks", le32(b, 92))
+        .set("layout", le32(b, 76))
+        // Sectors past 2^64 bytes (a crafted or damaged member's) are the
+        // most there is, not wrapped round: load's size checks then report
+        // the member, which stays in the dump.
+        .set("chunk_size", u64::from(le32(b, 88)).saturating_mul(512))
+        .set("component_size_bytes", le64(b, 80).saturating_mul(512))
+        .set("data_offset_bytes", le64(b, 128).saturating_mul(512))
+        .set("data_size_bytes", le64(b, 136).saturating_mul(512))
+        .set("super_offset_bytes", le64(b, 144).saturating_mul(512))
+        .set("mdadm_uuid", mdadm_uuid(sub(b, 16, 16)))
+        .set("device_uuid", uuid(sub(b, 168, 16)))
+        .set("device_number", dev_number)
+        .set("device_role", role_text)
+        .set("events", le64(b, 200))
+        .set("creation_time", le64(b, 64) & 0xff_ffff_ffff)
+        .set("update_time", le64(b, 192) & 0xff_ffff_ffff)
+        .set("feature_map", format!("0x{feature_map:x}"))
+        .set("write_intent_bitmap", feature_map & 1 != 0)
+        .set("ppl", feature_map & 0x400 != 0)
+        // Newer kernels (Linux 6.18 on) keep the array's logical block size
+        // here, where older ones have padding that must be zero.
+        .set("logical_block_size", le32(b, 224));
+    if feature_map & 1 != 0 {
+        d.put("bitmap_offset_sectors", le32(b, 96) as i32);
     }
-    None
+    Content {
+        kind: "linux_raid_member".into(),
+        usage: "raid",
+        uuid: Some(uuid(sub(b, 16, 16))),
+        // "homehost:name"; mdadm shows the part after the colon as the name.
+        label: crate::bytes::label(sub(b, 32, 32)),
+        version: Some(version.into()),
+        details: d,
+        extra: None,
+    }
+}
+
+fn v090(b: &[u8]) -> Content {
+    let mut raw = Vec::with_capacity(16);
+    raw.extend_from_slice(sub(b, 20, 4));
+    raw.extend_from_slice(sub(b, 52, 12));
+    let d = Obj::new()
+        .set("metadata", "0.90")
+        .set("level", level_name(le32(b, 28) as i32))
+        .set("raid_disks", le32(b, 40))
+        .set("component_size_bytes", u64::from(le32(b, 32)) * 1024)
+        .set("md_minor", le32(b, 44))
+        .set("layout", le32(b, 256))
+        .set("chunk_size", le32(b, 260))
+        .set("mdadm_uuid", uuid_090(b))
+        .set("creation_time", le32(b, 24))
+        .set("update_time", le32(b, 128));
+    Content {
+        kind: "linux_raid_member".into(),
+        usage: "raid",
+        uuid: Some(uuid(&raw)),
+        label: None,
+        version: Some("0.90".into()),
+        details: d,
+        extra: None,
+    }
 }
 
 /// What the md superblock of a whole disk says of its array, a RAID1 whose
@@ -259,106 +351,6 @@ impl State {
                     && there == in_place
                     && all.iter().all(|x| place(x.number) == x.place())
             })
-    }
-}
-
-fn v1(b: &[u8], version: &str) -> Content {
-    let level = le32(b, 72) as i32;
-    let dev_number = le32(b, 160);
-    let max_dev = le32(b, 220);
-    let role = if dev_number < max_dev.min(MAX_DISKS) {
-        Some(le16(b, 256 + 2 * dev_number as usize))
-    } else {
-        None
-    };
-    let role_text = match role {
-        Some(0xffff) => "spare".to_string(),
-        Some(0xfffe) => "faulty".to_string(),
-        Some(0xfffd) => "journal".to_string(),
-        Some(n) => format!("active {n}"),
-        None => "unknown".to_string(),
-    };
-    let feature_map = le32(b, 8);
-    let mut d = Obj::new()
-        .set("metadata", version)
-        .set("level", level_name(level))
-        .set("raid_disks", le32(b, 92))
-        .set("layout", le32(b, 76))
-        // Sectors past 2^64 bytes (a crafted or damaged member's) are the
-        // most there is, not wrapped round: load's size checks then report
-        // the member, which stays in the dump.
-        .set("chunk_size", u64::from(le32(b, 88)).saturating_mul(512))
-        .set("component_size_bytes", le64(b, 80).saturating_mul(512))
-        .set("data_offset_bytes", le64(b, 128).saturating_mul(512))
-        .set("data_size_bytes", le64(b, 136).saturating_mul(512))
-        .set("super_offset_bytes", le64(b, 144).saturating_mul(512))
-        .set("mdadm_uuid", mdadm_uuid(sub(b, 16, 16)))
-        .set("device_uuid", uuid(sub(b, 168, 16)))
-        .set("device_number", dev_number)
-        .set("device_role", role_text)
-        .set("events", le64(b, 200))
-        .set("creation_time", le64(b, 64) & 0xff_ffff_ffff)
-        .set("update_time", le64(b, 192) & 0xff_ffff_ffff)
-        .set("feature_map", format!("0x{feature_map:x}"))
-        .set("write_intent_bitmap", feature_map & 1 != 0)
-        .set("ppl", feature_map & 0x400 != 0)
-        // Newer kernels (Linux 6.18 on) keep the array's logical block size
-        // here, where older ones have padding that must be zero.
-        .set("logical_block_size", le32(b, 224));
-    if feature_map & 1 != 0 {
-        d.put("bitmap_offset_sectors", le32(b, 96) as i32);
-    }
-    Content {
-        kind: "linux_raid_member".into(),
-        usage: "raid",
-        uuid: Some(uuid(sub(b, 16, 16))),
-        // "homehost:name"; mdadm shows the part after the colon as the name.
-        label: crate::bytes::label(sub(b, 32, 32)),
-        version: Some(version.into()),
-        details: d,
-        extra: None,
-    }
-}
-
-/// How much of each disk the array of the 0.90 superblock B takes.
-fn size_090(b: &[u8]) -> u64 {
-    u64::from(le32(b, 32)).saturating_mul(1024)
-}
-
-/// The UUID in the 0.90 superblock B, as mdadm writes it.
-fn uuid_090(b: &[u8]) -> String {
-    format!(
-        "{:08x}:{:08x}:{:08x}:{:08x}",
-        le32(b, 20),
-        le32(b, 52),
-        le32(b, 56),
-        le32(b, 60)
-    )
-}
-
-fn v090(b: &[u8]) -> Content {
-    let mut raw = Vec::with_capacity(16);
-    raw.extend_from_slice(sub(b, 20, 4));
-    raw.extend_from_slice(sub(b, 52, 12));
-    let d = Obj::new()
-        .set("metadata", "0.90")
-        .set("level", level_name(le32(b, 28) as i32))
-        .set("raid_disks", le32(b, 40))
-        .set("component_size_bytes", u64::from(le32(b, 32)) * 1024)
-        .set("md_minor", le32(b, 44))
-        .set("layout", le32(b, 256))
-        .set("chunk_size", le32(b, 260))
-        .set("mdadm_uuid", uuid_090(b))
-        .set("creation_time", le32(b, 24))
-        .set("update_time", le32(b, 128));
-    Content {
-        kind: "linux_raid_member".into(),
-        usage: "raid",
-        uuid: Some(uuid(&raw)),
-        label: None,
-        version: Some("0.90".into()),
-        details: d,
-        extra: None,
     }
 }
 

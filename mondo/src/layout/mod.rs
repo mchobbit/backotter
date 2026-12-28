@@ -24,27 +24,16 @@ pub(crate) mod twice;
 pub mod accept;
 pub mod assemble;
 pub mod boot;
-#[cfg(test)]
-mod breaks;
 pub mod btrfs;
-#[cfg(test)]
-mod chance;
 pub mod disks;
 pub mod file;
 pub mod flow;
 pub mod fs;
 pub mod grade;
 pub mod homes;
-#[cfg(test)]
-pub(crate) mod judge;
 pub mod left;
-#[cfg(test)]
-mod levels;
 pub mod make;
 pub mod mkfs;
-#[cfg(test)]
-#[path = "../../tests/model.rs"]
-mod model;
 pub mod nolog;
 pub mod refs;
 pub mod refuse;
@@ -52,14 +41,27 @@ pub mod room;
 pub mod run;
 pub mod show;
 pub mod signs;
-#[cfg(test)]
-mod silent;
 pub mod system;
-#[cfg(test)]
-pub(crate) mod testing;
 pub mod unknown;
 pub mod verify;
 pub mod volumes;
+
+// For the tests alone: what they share, and those that need more than one module.
+#[cfg(test)]
+mod breaks;
+#[cfg(test)]
+mod chance;
+#[cfg(test)]
+pub(crate) mod judge;
+#[cfg(test)]
+mod levels;
+#[cfg(test)]
+#[path = "../../tests/model.rs"]
+mod model;
+#[cfg(test)]
+mod silent;
+#[cfg(test)]
+pub(crate) mod testing;
 #[cfg(test)]
 mod whole;
 

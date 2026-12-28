@@ -497,3 +497,28 @@ fn homes_under_var_and_usr_are_learned() {
         "lstat /var/home/user1/.cache/x\n/usr/home/user2/y\n"
     );
 }
+
+/// Load's text of the original dump, with the names that `text` leaves as
+/// words (a short label, a serial and a hostname that the dump uses as words)
+/// replaced where the redacted dump's text hasn't the word, or where load says
+/// what it is.
+#[test]
+fn text_beside_the_redacted_dumps() {
+    let v = parse(
+        r#"{"host": {"hostname": "size"}, "storage": {"disks": [{"name": "sda", "serial": "disks", "size": 1,
+            "content": {"type": "ext4", "label": "abc"}}]}}"#,
+    )
+    .unwrap();
+    let (_, r) = redact(&v);
+    let made = |host: &str, serial: &str, label: &str| {
+        format!("# Source: {host}, debian\n2 disks of one size: sda (1 GiB, serial {serial}), {label}, {label}d\n")
+    };
+    let name = |k: Kind| r.entries.iter().find(|e| e.kind == k).unwrap().pseudonym.clone();
+    let (h, s, l) = (name(Kind::Hostname), name(Kind::Serial), name(Kind::Label));
+    let said = made("size", "disks", "abc");
+    assert!(r.text(&said).contains("abc"), "{}", r.text(&said));
+    assert_eq!(
+        r.text_beside(&said, &made(&h, &s, &l)),
+        made(&h, &s, &l).replace(&format!("{l}d"), "abcd")
+    );
+}

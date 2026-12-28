@@ -987,7 +987,12 @@ left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for
-byte.  `src/scenarios.rs` checks that for every fake system, and
+byte.  Disks that `load` recognised by WWID or serial are given to the redacted
+layout with `--map`, as the report says.  Where a target already holds the
+layout's own partitions, `load` knows them by the real identifiers only, and
+the report has the original's plan, redacted, and says why.  The exit status
+and the target disks' status are always the original's, redacted.
+`src/scenarios.rs` checks that for every fake system, and
 `tests/redact_dumps.rs` for real dumps:
 
 ```

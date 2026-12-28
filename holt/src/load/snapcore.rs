@@ -361,81 +361,82 @@ impl Builder<'_> {
 /// each word shell-quoted (a word with nothing to quote stays bare): bko-holt
 /// may run from a stick mounted at a path with a space.
 fn boot_areas_script(exe: &str, layout: &str, disk: &str, dev: &str) -> String {
-    let q = super::shell_quote;
-    format!(
-        "{} snapcore-boot-areas {} {} {}",
-        q(exe),
-        q(layout),
-        q(disk),
-        q(dev)
-    )
+    let [exe, layout, disk, dev] = [exe, layout, disk, dev].map(super::shell_quote);
+    format!("{exe} snapcore-boot-areas {layout} {disk} {dev}")
 }
 
 /// `bko-holt snapcore-boot-areas LAYOUT DISK DEVICE`, and the same as
 /// `bko-holt boot-areas` (not in the usage: run by load's boot stage):
 /// writes the layout's boot areas back on DEVICE, the target of DISK: the
-/// MBR's first 440 bytes (GRUB's boot.img; the disk id and the partition
-/// table after them, bytes 440-511, are never written), and GRUB's core.img
-/// where it was: Ubuntu Core's (`boot.snapcore.boot_areas`) at its BIOS Boot
-/// partition's start, Tiny Hat's (`boot.tinyhat.boot_areas`) in the gap
-/// after the MBR, up to the first partition, which must start where it did
-/// (sector 2048) on DEVICE's own table.  Each is checked against its
-/// SHA-256 in the dump first.
+/// MBR's first 440 bytes (GRUB's boot.img, or Limine's stage 1; the disk id
+/// and the partition table after them, bytes 440-511, are never written), and
+/// what the loader keeps outside any file, where it was: Ubuntu Core's
+/// core.img (`boot.snapcore.boot_areas`) at its BIOS Boot partition's start;
+/// Tiny Hat's (`boot.tinyhat.boot_areas`) and `EasyOS`'s Limine stage 2
+/// (`boot.easyos.boot_areas`) in the gap after the MBR, up to the first
+/// partition, which must start where it did (sector 2048) on DEVICE's own
+/// table.  Each is checked against its SHA-256 in the dump first.
 pub fn boot_areas_main(args: &[String]) -> u8 {
+    // autorewritten
     let [layout, disk, dev] = args else {
         eprintln!("usage: bko-holt boot-areas LAYOUT DISK DEVICE");
         return 2;
     };
-    let run = || -> Result<String, String> {
-        let text =
-            crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
-                .map_err(|e| format!("{layout}: {e}"))?;
-        let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
-        let writes = boot_area_writes(&v, disk)?;
-        // Tiny Hat's gap ends where the first partition starts: the table
-        // the partition stage wrote on DEVICE must say so, or nothing is
-        // written.
-        if let Some(first) = gap_first_partition(&v) {
-            use std::os::unix::fs::FileExt;
-            let f = std::fs::File::open(dev).map_err(|e| format!("{dev}: {e}"))?;
-            let mut mbr = [0u8; 512];
-            f.read_exact_at(&mut mbr, 0)
-                .map_err(|e| format!("{dev}: reading its MBR: {e}"))?;
-            let have = mbr_first_start(&mbr).map_err(|e| format!("{dev}: {e}"))?;
-            if have != first {
-                return Err(format!(
-                    "{dev}: its first partition starts at sector {have}, not at {first} as the dump's did: the gap's core.img isn't written over it"
-                ));
-            }
-        }
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(dev)
-            .map_err(|e| format!("{dev}: {e}"))?;
-        let mut said = Vec::new();
-        for (off, b, what) in &writes {
-            use std::os::unix::fs::FileExt;
-            f.write_all_at(b, *off)
-                .map_err(|e| format!("{dev}: writing {} bytes at {off}: {e}", b.len()))?;
-            said.push(format!("{what} ({} bytes at {off})", b.len()));
-        }
-        f.sync_all().map_err(|e| format!("{dev}: {e}"))?;
-        Ok(said.join(", "))
-    };
-    match run() {
-        Ok(s) if s.is_empty() => {
-            println!("snapcore-boot-areas: nothing to write");
-            0
-        }
-        Ok(s) => {
-            println!("snapcore-boot-areas: wrote {s} to {dev}");
-            0
-        }
+    match write_boot_areas(layout, disk, dev) {
+        Ok(wrote) if wrote.is_empty() => println!("snapcore-boot-areas: nothing to write"),
+        Ok(wrote) => println!("snapcore-boot-areas: wrote {wrote} to {dev}"),
         Err(e) => {
             eprintln!("bko-holt snapcore-boot-areas: {e}");
-            1
+            return 1;
         }
     }
+    0
+}
+
+/// Writes them, and says what it wrote.  DEV is opened for writing only once
+/// every check has passed.
+fn write_boot_areas(layout: &str, disk: &str, dev: &str) -> Result<String, String> {
+    // autorewritten
+    use std::os::unix::fs::FileExt;
+    let text = crate::bytes::read_to_string_bounded(layout.as_ref(), crate::LAYOUT_MAX)
+        .map_err(|e| format!("{layout}: {e}"))?;
+    let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
+    let writes = boot_area_writes(&v, disk)?;
+    if let Some(first) = gap_first_partition(&v) {
+        check_first_partition(dev, first)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dev)
+        .map_err(|e| format!("{dev}: {e}"))?;
+    let mut wrote = Vec::new();
+    for (at, bytes, what) in &writes {
+        let n = bytes.len();
+        f.write_all_at(bytes, *at)
+            .map_err(|e| format!("{dev}: writing {n} bytes at {at}: {e}"))?;
+        wrote.push(format!("{what} ({n} bytes at {at})"));
+    }
+    f.sync_all().map_err(|e| format!("{dev}: {e}"))?;
+    Ok(wrote.join(", "))
+}
+
+/// The gap ends where the first partition starts: the table the partition
+/// stage wrote on DEV must say sector WANT, or nothing is written.
+fn check_first_partition(dev: &str, want: u64) -> Result<(), String> {
+    // autorewritten
+    use std::os::unix::fs::FileExt;
+    let mut mbr = [0; 512];
+    std::fs::File::open(dev)
+        .map_err(|e| format!("{dev}: {e}"))?
+        .read_exact_at(&mut mbr, 0)
+        .map_err(|e| format!("{dev}: reading its MBR: {e}"))?;
+    let have = mbr_first_start(&mbr).map_err(|e| format!("{dev}: {e}"))?;
+    if have != want {
+        return Err(format!(
+            "{dev}: its first partition starts at sector {have}, not at {want} as the dump's did: the gap's core.img isn't written over it"
+        ));
+    }
+    Ok(())
 }
 
 /// One write snapcore-boot-areas makes: (offset, bytes, what).

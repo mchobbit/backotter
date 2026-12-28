@@ -73,7 +73,8 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
         seen: BTreeSet::new(),
     };
     // The mounts first: what is both mounted and in fstab is named by its
-    // mount.
+    // mount.  Not so a ZFS dataset: it is listed twice, as `/tank/a` and as
+    // `fstab's /tank/a`.
     for m in &facts.mounts {
         if is_layout_mount(m) && !is_own_mount(m) {
             let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
@@ -144,7 +145,8 @@ struct Found<'a> {
 
 impl Found<'_> {
     /// Lists the file system WHAT, of FSTYPE from SOURCE on block devices
-    /// DEVS, on each disk under them, once; the target's isn't listed.
+    /// DEVS, on each disk under them: once, or for ZFS once for each pool
+    /// and WHAT.  The target's isn't listed.
     fn add(&mut self, what: &str, fstype: &str, source: &str, devs: &[String], waited_for: bool) {
         // autorewritten
         let uuid = devs.iter().find_map(|d| self.facts.uuid_of.get(d));

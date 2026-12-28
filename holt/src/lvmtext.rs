@@ -156,124 +156,103 @@ fn rest_of_array(toks: &mut Toks, depth: usize) -> Result<Value, String> {
 /// The volume group in parsed metadata: the one top-level section that has
 /// an id and a seqno.
 pub fn vg_summary(cfg: &Value) -> Option<Value> {
+    // autorewritten
     let (name, vg) = cfg
         .as_object()?
         .iter()
         .find(|(_, v)| v.get("id").is_some() && v.get("seqno").is_some())?;
-    let u = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
-    // A size in bytes, unknown (null) when it doesn't fit: the numbers come
-    // off the disk, and load would write a wrapped one into the VG.
-    let bytes = |sectors: Option<u64>| sectors.and_then(|s| s.checked_mul(512));
-    let extent_sectors = u(vg, "extent_size").unwrap_or(0);
-    let mut pvs = Vec::new();
-    if let Some(Value::Obj(list)) = vg.get("physical_volumes") {
-        for (pn, pv) in list {
-            pvs.push(
-                Obj::new()
-                    .set("name", pn.as_str())
-                    .set("id", pv.get("id").cloned().unwrap_or(Value::Null))
-                    .set(
-                        "device_hint",
-                        pv.get("device").cloned().unwrap_or(Value::Null),
-                    )
-                    .set("dev_size_bytes", bytes(u(pv, "dev_size")))
-                    .set("pe_start_bytes", bytes(u(pv, "pe_start")))
-                    .set("pe_count", u(pv, "pe_count"))
-                    .set(
-                        "status",
-                        pv.get("status").cloned().unwrap_or(Value::Arr(vec![])),
-                    )
-                    .build(),
-            );
-        }
-    }
-    let mut lvs = Vec::new();
-    if let Some(Value::Obj(list)) = vg.get("logical_volumes") {
-        for (ln, lv) in list {
-            let mut segs = Vec::new();
-            let mut extents = Some(0u64);
-            for (k, seg) in lv.as_object().into_iter().flatten() {
-                if k.starts_with("segment") && seg.as_object().is_some() {
-                    let n = u(seg, "extent_count").unwrap_or(0);
-                    extents = extents.and_then(|e| e.checked_add(n));
-                    segs.push(seg.clone());
-                }
-            }
-            lvs.push(
-                Obj::new()
-                    .set("name", ln.as_str())
-                    .set("id", lv.get("id").cloned().unwrap_or(Value::Null))
-                    .set(
-                        "status",
-                        lv.get("status").cloned().unwrap_or(Value::Arr(vec![])),
-                    )
-                    .set(
-                        "flags",
-                        lv.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
-                    )
-                    .set(
-                        "size_bytes",
-                        bytes(extents.and_then(|e| e.checked_mul(extent_sectors))),
-                    )
-                    .set(
-                        "creation_host",
-                        lv.get("creation_host").cloned().unwrap_or(Value::Null),
-                    )
-                    .set(
-                        "creation_time",
-                        lv.get("creation_time").cloned().unwrap_or(Value::Null),
-                    )
-                    // Only where the LV has tags (load's vgcfgrestore puts
-                    // them back; its lvcreate of a thin LV adds them).
-                    .set_some(
-                        "tags",
-                        lv.get("tags")
-                            .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
-                            .cloned(),
-                    )
-                    .set("segments", segs)
-                    .build(),
-            );
-        }
-    }
-    Some(
-        Obj::new()
-            .set("name", name.as_str())
-            .set("id", vg.get("id").cloned().unwrap_or(Value::Null))
-            .set("seqno", u(vg, "seqno"))
-            .set("format", vg.get("format").cloned().unwrap_or(Value::Null))
-            .set(
-                "status",
-                vg.get("status").cloned().unwrap_or(Value::Arr(vec![])),
-            )
-            .set(
-                "flags",
-                vg.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
-            )
-            // Only where the group has tags (load's vgcfgrestore puts them
-            // back, as the LVs').
-            .set_some(
-                "tags",
-                vg.get("tags")
-                    .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
-                    .cloned(),
-            )
-            .set("extent_size_bytes", bytes(Some(extent_sectors)))
-            .set("max_lv", u(vg, "max_lv"))
-            .set("max_pv", u(vg, "max_pv"))
-            .set("metadata_copies", u(vg, "metadata_copies"))
-            .set("physical_volumes", pvs)
-            .set("logical_volumes", lvs)
-            .set(
-                "creation_host",
-                cfg.get("creation_host").cloned().unwrap_or(Value::Null),
-            )
-            .set(
-                "creation_time",
-                cfg.get("creation_time").cloned().unwrap_or(Value::Null),
-            )
-            .build(),
-    )
+    let extent_sectors = vg.get_u64("extent_size").unwrap_or(0);
+    let pvs: Vec<Value> = entries(vg.get("physical_volumes"))
+        .iter()
+        .map(|(name, pv)| pv_summary(name, pv))
+        .collect();
+    let lvs: Vec<Value> = entries(vg.get("logical_volumes"))
+        .iter()
+        .map(|(name, lv)| lv_summary(name, lv, extent_sectors))
+        .collect();
+    let summary = Obj::new()
+        .set("name", name.as_str())
+        .set("id", vg.get("id").cloned())
+        .set("seqno", vg.get_u64("seqno"))
+        .set("format", vg.get("format").cloned())
+        .set("status", copied_list(vg, "status"))
+        .set("flags", copied_list(vg, "flags"))
+        .set_some("tags", tags(vg))
+        .set("extent_size_bytes", bytes(extent_sectors))
+        .set("max_lv", vg.get_u64("max_lv"))
+        .set("max_pv", vg.get_u64("max_pv"))
+        .set("metadata_copies", vg.get_u64("metadata_copies"))
+        .set("physical_volumes", pvs)
+        .set("logical_volumes", lvs)
+        // Of the text, not of the VG: LVM writes them after its section.
+        .set("creation_host", cfg.get("creation_host").cloned())
+        .set("creation_time", cfg.get("creation_time").cloned());
+    Some(summary.build())
+}
+
+fn pv_summary(name: &str, pv: &Value) -> Value {
+    // autorewritten
+    Obj::new()
+        .set("name", name)
+        .set("id", pv.get("id").cloned())
+        .set("device_hint", pv.get("device").cloned())
+        .set("dev_size_bytes", pv.get_u64("dev_size").and_then(bytes))
+        .set("pe_start_bytes", pv.get_u64("pe_start").and_then(bytes))
+        .set("pe_count", pv.get_u64("pe_count"))
+        .set("status", copied_list(pv, "status"))
+        .build()
+}
+
+fn lv_summary(name: &str, lv: &Value, extent_sectors: u64) -> Value {
+    // autorewritten
+    // An LV also has a number called segment_count.
+    let segments: Vec<Value> = entries(Some(lv))
+        .iter()
+        .filter(|(key, v)| key.starts_with("segment") && v.as_object().is_some())
+        .map(|(_, segment)| segment.clone())
+        .collect();
+    let size_bytes = segments
+        .iter()
+        .map(|segment| segment.get_u64("extent_count").unwrap_or(0))
+        .try_fold(0, u64::checked_add)
+        .and_then(|extents| extents.checked_mul(extent_sectors))
+        .and_then(bytes);
+    Obj::new()
+        .set("name", name)
+        .set("id", lv.get("id").cloned())
+        .set("status", copied_list(lv, "status"))
+        .set("flags", copied_list(lv, "flags"))
+        .set("size_bytes", size_bytes)
+        .set("creation_host", lv.get("creation_host").cloned())
+        .set("creation_time", lv.get("creation_time").cloned())
+        .set_some("tags", tags(lv))
+        .set("segments", segments)
+        .build()
+}
+
+/// The entries of a section; none if it is missing or no section.
+fn entries(section: Option<&Value>) -> &[(String, Value)] {
+    section
+        .and_then(Value::as_object)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// A size in bytes, unknown (null) when it doesn't fit: the numbers come off
+/// the disk, and load would write a wrapped one into the VG.
+fn bytes(sectors: u64) -> Option<u64> {
+    sectors.checked_mul(512)
+}
+
+/// KEY's value as it is, or an empty list.
+fn copied_list(section: &Value, key: &str) -> Value {
+    section.get(key).cloned().unwrap_or(Value::Arr(vec![]))
+}
+
+/// The tags of a VG or an LV, only where it has any: load's vgcfgrestore puts
+/// them back, and its lvcreate of a thin LV adds them.
+fn tags(section: &Value) -> Option<Vec<Value>> {
+    let tags = section.get_arr("tags")?;
+    (!tags.is_empty()).then(|| tags.clone())
 }
 
 #[cfg(test)]

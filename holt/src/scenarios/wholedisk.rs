@@ -475,12 +475,13 @@ fn extended_on(v: &mut Value, n: &str) {
 }
 
 /// The dump NAME, a disk "extra" added to it: an MBR with a logical
-/// partition, mounted at /data.
+/// partition, mounted at /extra (a place that none of the dumps has: one mounted over
+/// another is a case of its own, other/geom.rs).
 fn with_extra(name: &str) -> Value {
     let mut v = super::corpus_dump(name);
     let extra = r#"{"name": "extra", "kind": "disk", "size_bytes": 67108864, "logical_sector_size": 512, "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1234abcd"}, "boot_code": {"kind": "none"}, "content": null, "partitions": []}"#;
-    let mount = r#"{"target": "/data", "source": "/dev/extrax5", "device": "extrax5", "fstype": "msdosfs", "options": "local"}"#;
-    let line = r#"{"spec": "/dev/extrax5", "file": "/data", "type": "msdosfs", "options": "rw", "freq": 0, "passno": 0, "resolves_to": "extrax5"}"#;
+    let mount = r#"{"target": "/extra", "source": "/dev/extrax5", "device": "extrax5", "fstype": "msdosfs", "options": "local"}"#;
+    let line = r#"{"spec": "/dev/extrax5", "file": "/extra", "type": "msdosfs", "options": "rw", "freq": 0, "passno": 0, "resolves_to": "extrax5"}"#;
     for (list, x) in [("disks", extra), ("mounts", mount), ("fstab", line)] {
         let l = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
         l.unwrap().push(parse(x).unwrap());
@@ -539,7 +540,7 @@ fn other_systems_extended_partitions() {
         assert!(
             p.len() == 1
                 && p[0].starts_with(&format!("extra: {is}"))
-                && p[0].contains("give load --leave-out-disk extra to restore without that disk (what the backup has under /data")
+                && p[0].contains("give load --leave-out-disk extra to restore without that disk (what the backup has under /extra")
                 && p[0].contains("in a shell"),
             "{name}: {p:?}"
         );
@@ -554,7 +555,7 @@ fn other_systems_extended_partitions() {
         let left = l.leave_out_disks(&["extra".to_string()]);
         assert_eq!(left.problems, [""; 0], "{name}");
         assert!(
-            left.notes.len() == 1 && left.notes[0].contains("it was mounted at /data"),
+            left.notes.len() == 1 && left.notes[0].contains("it was mounted at /extra"),
             "{name}: {:?}",
             left.notes
         );
@@ -1109,7 +1110,7 @@ fn a_disk_left_out_says_what_its_bsdlabel_had() {
     assert_eq!(left.problems, [""; 0]);
     let said = |x: &str| left.notes.len() == 1 && left.notes[0].contains(x);
     assert!(
-        said("it was mounted at /data") && said("it was swap"),
+        said("it was mounted at /extra") && said("it was swap"),
         "{:?}",
         left.notes
     );

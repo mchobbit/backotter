@@ -303,220 +303,546 @@ pub fn verity_hash(src: &dyn ByteSource) -> Option<Content> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::bytes::MemSource;
+    use super::{Content, erofs, iso9660, jfs, sample, swap, swap_fits, verity_hash};
+    use crate::bytes::{ByteSource, MemSource};
+    use crate::json::Obj;
+    use std::cell::RefCell;
+    use std::ops::Range;
 
-    /// GNOME OS 51.1-66's /usr and its hash partition, as blkid read them
-    /// on gnomeos51 (GN2): erofs, UUID 693ad15f-..., FSSIZE 3476062208 at
-    /// 4 KiB blocks; DM_verity_hash, UUID 29793894-..., VERSION 1.
-    #[test]
-    fn erofs_and_verity_hash() {
-        let e = erofs(&MemSource(sample::erofs(848_648, 12, "693ad15f06754e64"))).unwrap();
-        assert_eq!(e.kind, "erofs");
-        assert_eq!(e.usage, "filesystem");
-        let j = e.to_json();
-        assert_eq!(
-            j.get("size_bytes").and_then(Value::as_u64),
-            Some(3_476_062_208)
-        );
-        assert_eq!(j.get("block_size").and_then(Value::as_u64), Some(4096));
-        assert!(erofs(&MemSource(vec![0u8; 4096])).is_none());
-        // A block size the kernel doesn't take isn't one.
-        assert!(erofs(&MemSource(sample::erofs(1, 30, "x"))).is_none());
-        let v = verity_hash(&MemSource(sample::verity_hash())).unwrap();
-        assert_eq!(
-            (v.kind.as_str(), v.usage, v.version.as_deref()),
-            ("DM_verity_hash", "crypto", Some("1"))
-        );
-        assert_eq!(
-            v.to_json().get("algorithm").and_then(Value::as_str),
-            Some("sha256")
-        );
-        assert!(verity_hash(&MemSource(vec![0u8; 4096])).is_none());
-    }
-    use crate::json::Value;
+    type Probe = fn(&dyn ByteSource) -> Option<Content>;
 
-    #[test]
-    fn swap_v2() {
-        let c = swap(&MemSource(sample::swap(256, "swap0"))).unwrap();
-        assert_eq!(c.kind, "swap");
-        assert_eq!(c.version.as_deref(), Some("1"));
-        assert_eq!(
-            c.uuid.as_deref(),
-            Some("c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf")
-        );
-        assert_eq!(c.label.as_deref(), Some("swap0"));
-        let d = c.details.build();
-        assert_eq!(
-            d.get("size_bytes").and_then(Value::as_u64),
-            Some(256 * 4096)
-        );
-        assert!(d.get("hibernation_image").is_none());
+    /// All that PROBE finds in IMG, as the dump has it.
+    fn found(probe: Probe, img: &[u8]) -> Option<String> {
+        let c = probe(&MemSource(img.to_vec()))?;
+        assert!(c.extra.is_none());
+        Some(c.to_json().compact())
     }
 
-    #[test]
-    fn swap_hibernated_and_big_pages() {
-        let mut img = sample::swap(256, "");
-        img[4086..4096].copy_from_slice(b"S1SUSPEND\0");
-        let c = swap(&MemSource(img)).unwrap();
-        assert_eq!(
-            c.details
-                .build()
-                .get("hibernation_image")
-                .and_then(Value::as_str),
-            Some("S1SUSPEND")
-        );
-        let mut img = vec![0u8; 65536 * 4];
-        img[65536 - 10..65536].copy_from_slice(b"SWAPSPACE2");
-        img[1028..1032].copy_from_slice(&3u32.to_le_bytes());
-        let c = swap(&MemSource(img)).unwrap();
-        let d = c.details.build();
-        assert_eq!(d.get("page_size").and_then(Value::as_u64), Some(65536));
-        assert_eq!(c.uuid, None);
-        assert_eq!(c.label, None);
+    #[track_caller]
+    fn check(probe: Probe, img: &[u8], expected: &str) {
+        assert_eq!(found(probe, img).as_deref(), Some(expected));
     }
 
-    /// A big-endian machine's swap area, whose header the kernel takes too:
-    /// its fields read as the same area's here.
-    #[test]
-    fn swap_big_endian() {
-        for ps in [4096, 65536] {
-            let mut img = vec![0u8; 256 * ps];
-            img[1024..1052].copy_from_slice(&sample::swap(2, "")[1024..1052]);
-            img[1052..1057].copy_from_slice(b"swap0");
-            img[1028..1032].copy_from_slice(&255u32.to_le_bytes());
-            img[1032..1036].copy_from_slice(&3u32.to_le_bytes());
-            img[ps - 10..ps].copy_from_slice(b"SWAPSPACE2");
-            let here = swap(&MemSource(img.clone())).unwrap().to_json();
-            for field in img[1024..1036].chunks_exact_mut(4) {
-                field.reverse();
+    fn put(img: &mut [u8], at: usize, bytes: &[u8]) {
+        img[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// IMG with BYTES at AT.
+    fn with(mut img: Vec<u8>, at: usize, bytes: &[u8]) -> Vec<u8> {
+        put(&mut img, at, bytes);
+        img
+    }
+
+    /// A disk that notes what is asked of it.  A read ends where it comes to
+    /// the bytes BAD, which can't be read.
+    struct Disk {
+        img: Vec<u8>,
+        bad: Range<usize>,
+        asked: RefCell<Vec<(u64, usize)>>,
+    }
+
+    /// What `Disk` notes when it is asked its size.
+    const SIZE: (u64, usize) = (0, 0);
+
+    impl Disk {
+        fn new(img: Vec<u8>) -> Self {
+            Self {
+                bad: 0..0,
+                img,
+                asked: RefCell::default(),
             }
-            let src = MemSource(img);
-            let c = swap(&src).unwrap();
-            assert!(swap_fits(&src, &c));
-            let v = c.to_json();
-            assert_eq!(v, here);
-            let n = |k: &str| v.get(k).and_then(Value::as_u64);
-            assert_eq!(c.version.as_deref(), Some("1"));
-            assert_eq!(n("last_page"), Some(255));
-            assert_eq!(n("size_bytes"), Some(256 * ps as u64));
-            assert_eq!(n("bad_pages"), Some(3));
         }
-        // A version that is 1 in neither order reads as before.
-        let mut img = sample::swap(256, "");
-        img[1024..1028].copy_from_slice(&2u32.to_be_bytes());
+    }
+
+    impl ByteSource for Disk {
+        fn size(&self) -> u64 {
+            self.asked.borrow_mut().push(SIZE);
+            self.img.len() as u64
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            self.asked.borrow_mut().push((offset, len));
+            let start = self.img.len().min(usize::try_from(offset).unwrap());
+            let mut end = self.img.len().min(start + len);
+            if start < self.bad.end && end > self.bad.start {
+                end = start.max(self.bad.start);
+            }
+            self.img[start..end].to_vec()
+        }
+    }
+
+    /// A swap area for pages of `PAGE_SIZE` bytes, on a disk of 64 KiB, with
+    /// MAGIC, the numbers VERSION, last page 7 and 3 bad pages, no UUID and
+    /// the label "old".
+    fn swap_area(page_size: usize, magic: &[u8], version: u32) -> Vec<u8> {
+        let mut img = vec![0; 65536];
+        put(&mut img, 1024, &version.to_le_bytes());
+        put(&mut img, 1028, &7u32.to_le_bytes());
+        put(&mut img, 1032, &3u32.to_le_bytes());
+        put(&mut img, 1052, b"old");
+        put(&mut img, page_size - 10, magic);
+        img
+    }
+
+    /// The same area as a machine of the other byte order writes it.
+    fn other_endian(mut img: Vec<u8>) -> Vec<u8> {
+        for number in img[1024..1036].chunks_exact_mut(4) {
+            number.reverse();
+        }
+        img
+    }
+
+    #[test]
+    fn swap_from_mkswap() {
+        // autorewritten
+        check(
+            swap,
+            &sample::swap(256, "swap0"),
+            r#"{"type":"swap","usage":"other","uuid":"c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf","label":"swap0","version":"1","page_size":4096,"last_page":255,"size_bytes":1048576,"bad_pages":0}"#,
+        );
+        // The label's field is 16 bytes.
+        let c = swap(&MemSource(sample::swap(1, "0123456789abcdefg"))).unwrap();
+        assert_eq!(c.label.as_deref(), Some("0123456789abcdef"));
+        // The most pages a header can tell of.
+        let img = with(sample::swap(1, ""), 1028, &[0xff; 4]);
+        let c = swap(&MemSource(img)).unwrap().to_json();
+        assert_eq!(c.get_u64("size_bytes"), Some(4096 << 32));
+    }
+
+    /// The first page ends with the magic, whatever the page size; a
+    /// big-endian machine's numbers read as the same area's here do.
+    #[test]
+    fn swap_of_every_page_size_and_byte_order() {
+        // autorewritten
+        for page_size in [4096, 8192, 16384, 65536] {
+            let img = swap_area(page_size, b"SWAPSPACE2", 1);
+            let expected = format!(
+                r#"{{"type":"swap","usage":"other","uuid":null,"label":"old","version":"1","page_size":{page_size},"last_page":7,"size_bytes":{},"bad_pages":3}}"#,
+                8 * page_size
+            );
+            check(swap, &img, &expected);
+            check(swap, &other_endian(img), &expected);
+        }
+        // Not a page size Linux has swap for.
+        assert_eq!(found(swap, &swap_area(32768, b"SWAPSPACE2", 1)), None);
+        // A version that is 1 in neither order reads as little-endian.
+        let img = other_endian(swap_area(4096, b"SWAPSPACE2", 2));
         let c = swap(&MemSource(img)).unwrap();
         assert_eq!(c.version.as_deref(), Some("33554432"));
+        // The version alone tells the order, not a last page of 1 << 24.
+        let img = with(swap_area(4096, b"SWAPSPACE2", 1), 1028, &[0, 0, 0, 1]);
+        let c = swap(&MemSource(img)).unwrap().to_json();
+        assert_eq!(c.get_u64("last_page"), Some(1 << 24));
+    }
+
+    #[test]
+    fn swap_with_a_hibernation_image() {
+        // autorewritten
+        for (magic, signature) in [
+            (b"S1SUSPEND\0", "S1SUSPEND"),
+            (b"S2SUSPEND\0", "S2SUSPEND"),
+            (b"ULSUSPEND\0", "ULSUSPEND"),
+            // Only the signature's own nine bytes count.
+            (b"S1SUSPENDx", "S1SUSPEND"),
+            (b"LINHIB0001", "LINHIB0001"),
+        ] {
+            check(
+                swap,
+                &with(sample::swap(2, "swap0"), 4086, magic),
+                &format!(
+                    r#"{{"type":"swap","usage":"other","uuid":"c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf","label":"swap0","version":"1","page_size":4096,"last_page":1,"size_bytes":8192,"bad_pages":0,"hibernation_image":"{signature}"}}"#
+                ),
+            );
+        }
+        for not_one in [
+            b"S1SUSPENSE",
+            b"S2SUSPENSE",
+            b"ULSUSPENSE",
+            b"S3SUSPEND\0",
+            b"LINHIB0002",
+            b"SWAPSPACE3",
+            b"SWAP-SPACX",
+        ] {
+            let img = with(sample::swap(2, ""), 4086, not_one);
+            assert_eq!(found(swap, &img), None, "{not_one:?}");
+        }
+    }
+
+    /// The ancient v0 has no header: what lies there is no UUID, label or
+    /// version, nor does it tell the byte order.
+    #[test]
+    fn swap_v0() {
+        let mut img = sample::swap(2, "junk");
+        put(&mut img, 1024, &1u32.to_be_bytes());
+        put(&mut img, 4086, b"SWAP-SPACE");
+        check(
+            swap,
+            &img,
+            r#"{"type":"swap","usage":"other","uuid":null,"label":null,"version":"0","page_size":4096,"last_page":1,"size_bytes":8192,"bad_pages":0}"#,
+        );
+    }
+
+    /// It reads no more than it needs, the smallest page size first, and a
+    /// read that fails doesn't end the search.
+    #[test]
+    fn swap_reads() {
+        // autorewritten
+        let magic_reads = [(4086, 10), (8182, 10), (16374, 10), (65526, 10)];
+        let disk = Disk::new(vec![0; 65536]);
+        assert!(swap(&disk).is_none());
+        assert_eq!(*disk.asked.borrow(), magic_reads);
+
+        let disk = Disk::new(vec![0; 10]);
+        assert!(swap(&disk).is_none());
+        assert_eq!(*disk.asked.borrow(), magic_reads);
+
+        for magic in [b"SWAPSPACE2", b"SWAP-SPACE"] {
+            // An older area's magic for larger pages may be left behind it.
+            let img = with(swap_area(8192, magic, 1), 65526, b"SWAPSPACE2");
+            let disk = Disk::new(img);
+            let c = swap(&disk).unwrap().to_json();
+            assert_eq!(c.get_u64("page_size"), Some(8192));
+            assert_eq!(*disk.asked.borrow(), [(4086, 10), (8182, 10), (1024, 512)]);
+        }
+    }
+
+    /// A header cut short by a bad sector: what can't be read is 0 or none.
+    #[test]
+    fn swap_with_an_unreadable_header() {
+        // autorewritten
+        let area = |readable: usize| {
+            let mut disk = Disk::new(sample::swap(8, "swap0"));
+            disk.bad = 1024 + readable..1536;
+            let c = swap(&disk).unwrap();
+            let last_page = c.to_json().get_u64("last_page").unwrap();
+            (c.version.unwrap(), last_page, c.uuid.is_some(), c.label)
+        };
+        assert_eq!(area(0), ("0".into(), 0, false, None));
+        assert_eq!(area(7), ("1".into(), 0, false, None));
+        assert_eq!(area(27), ("1".into(), 7, false, None));
+        assert_eq!(area(43), ("1".into(), 7, true, None));
+        assert_eq!(area(44), ("1".into(), 7, true, Some("swap0".into())));
     }
 
     /// What a disk that was swap has of it is none where the kernel would
     /// refuse it: a GPT's entries for a header, more pages than the disk has.
     #[test]
     fn swap_that_fits_its_disk() {
-        let fits = |img: &[u8]| {
-            let src = MemSource(img.to_vec());
+        // autorewritten
+        let fits = |img: Vec<u8>| {
+            let src = MemSource(img);
             swap_fits(&src, &swap(&src).unwrap())
         };
-        let with = |version: [u8; 4], last: [u8; 4], pages: usize| {
+        let area = |version: [u8; 4], last: [u8; 4], size: usize| {
             let mut img = sample::swap(256, "");
-            img[1024..1028].copy_from_slice(&version);
-            img[1028..1032].copy_from_slice(&last);
-            img.resize(pages * 4096, 0);
+            put(&mut img, 1024, &version);
+            put(&mut img, 1028, &last);
+            img.resize(size, 0);
             img
         };
         let (le, be) = (u32::to_le_bytes, u32::to_be_bytes);
-        assert!(fits(&sample::swap(256, "")));
-        for (version, last, pages, ok) in [
-            (le(1), le(255), 256, true),
-            (le(1), le(255), 1000, true),
-            (le(1), le(255), 255, false),
-            (le(1), le(0), 256, false),
-            (le(0), le(255), 256, false),
-            (le(2), le(255), 256, false),
+        assert!(fits(sample::swap(256, "")));
+        for (version, last, size, ok) in [
+            (le(1), le(255), 256 * 4096, true),
+            (le(1), le(255), 1000 * 4096, true),
+            (le(1), le(255), 256 * 4096 - 1, false),
+            (le(1), le(255), 255 * 4096, false),
+            (le(1), le(1), 256 * 4096, true),
+            (le(1), le(0), 256 * 4096, false),
+            (le(0), le(255), 256 * 4096, false),
+            (le(2), le(255), 256 * 4096, false),
             // A big-endian machine's.
-            (be(1), be(255), 256, true),
-            (be(1), be(255), 255, false),
-            (be(1), be(0), 256, false),
-            (be(2), be(255), 256, false),
+            (be(1), be(255), 256 * 4096, true),
+            (be(1), be(255), 255 * 4096, false),
+            (be(1), be(0), 256 * 4096, false),
+            (be(2), be(255), 256 * 4096, false),
             // Linux's type GUID, of a GPT's first partition.
-            (*b"\xaf\x3d\xc6\x0f", *b"\x83\x84\x72\x47", 256, false),
+            (
+                *b"\xaf\x3d\xc6\x0f",
+                *b"\x83\x84\x72\x47",
+                256 * 4096,
+                false,
+            ),
         ] {
-            assert_eq!(
-                fits(&with(version, last, pages)),
-                ok,
-                "{version:?} {last:?} {pages}"
-            );
+            let fit = fits(area(version, last, size));
+            assert_eq!(fit, ok, "{version:?} {last:?} {size}");
+        }
+        // The disk is counted in the area's own pages: last page 7 is one
+        // too many for 64 KiB in pages of 16 KiB.
+        assert!(fits(swap_area(8192, b"SWAPSPACE2", 1)));
+        assert!(!fits(swap_area(16384, b"SWAPSPACE2", 1)));
+        for page_size in [4096, 65536] {
+            let mut img = swap_area(page_size, b"SWAPSPACE2", 1);
+            img.resize(8 * page_size, 0);
+            assert!(fits(other_endian(img)));
         }
         // A hibernation image's signature stands in for the magic, and the
-        // header stays; the ancient v0 has none.
-        for (magic, version, ok) in [
-            (b"S1SUSPEND\0", 1, true),
-            (b"S1SUSPEND\0", 0, false),
-            (b"SWAP-SPACE", 0, true),
+        // header stays; the ancient v0 has none, and fits any disk.
+        for (magic, version, last, ok) in [
+            (b"S1SUSPEND\0", 1, 255, true),
+            (b"S1SUSPEND\0", 0, 0, false),
+            (b"SWAP-SPACE", 0, 0, true),
+            (b"SWAP-SPACE", 7, 1000, true),
         ] {
-            let mut img = with(le(version), le(255 * version), 256);
-            img[4086..4096].copy_from_slice(magic);
-            assert_eq!(fits(&img), ok, "{magic:?} {version}");
+            let img = with(area(le(version), le(last), 256 * 4096), 4086, magic);
+            assert_eq!(fits(img), ok, "{magic:?} {version}");
         }
     }
 
+    /// The page size is the only thing taken from what was found, and may be
+    /// anything; the rest is read again.
     #[test]
-    fn swap_v1_and_none() {
-        let mut img = vec![0u8; 8192];
-        img[4086..4096].copy_from_slice(b"SWAP-SPACE");
-        img[1052..1056].copy_from_slice(b"junk");
-        let c = swap(&MemSource(img)).unwrap();
-        assert_eq!(c.version.as_deref(), Some("0"));
-        assert_eq!(c.label, None);
-        assert!(swap(&MemSource(vec![0u8; 8192])).is_none());
-        assert!(swap(&MemSource(vec![0u8; 10])).is_none());
+    fn swap_fits_reads_the_disk_again() {
+        // autorewritten
+        let found = |details| Content {
+            kind: "swap".into(),
+            usage: "other",
+            uuid: None,
+            label: None,
+            version: Some("0".into()),
+            details,
+            extra: None,
+        };
+        let page_size = |n: u64| found(Obj::new().set("page_size", n));
+
+        let disk = Disk::new(sample::swap(256, ""));
+        assert!(swap_fits(&disk, &page_size(4096)));
+        assert_eq!(*disk.asked.borrow(), [(4086, 10), (1024, 8), SIZE]);
+
+        let disk = Disk::new(with(sample::swap(256, ""), 4086, b"SWAP-SPACE"));
+        assert!(swap_fits(&disk, &page_size(4096)));
+        assert_eq!(*disk.asked.borrow(), [(4086, 10)]);
+
+        let disk = Disk::new(sample::swap(256, ""));
+        assert!(!swap_fits(&disk, &found(Obj::new())));
+        assert!(!swap_fits(
+            &disk,
+            &found(Obj::new().set("page_size", "4096"))
+        ));
+        assert!(disk.asked.borrow().is_empty());
+        // No pages of no bytes.
+        assert!(!swap_fits(&disk, &page_size(0)));
+        assert!(swap_fits(&disk, &page_size(9)));
+
+        // The area is gone from the disk since.
+        let disk = Disk::new(vec![0; 256 * 4096]);
+        assert!(!swap_fits(&disk, &page_size(4096)));
+    }
+
+    /// An image as short as one may be: it ends with its volume descriptor.
+    fn iso_image() -> Vec<u8> {
+        // autorewritten
+        let mut img = vec![0; 0x8000 + 2048];
+        let b = &mut img[0x8000..];
+        put(b, 0, b"\x01CD001");
+        put(b, 8, b"LINUX                          !");
+        put(b, 40, b"BKO_RESCUE                     !not its label");
+        put(b, 80, &1000u32.to_le_bytes());
+        put(b, 128, &2048u16.to_le_bytes());
+        put(b, 318, &[b'p'; 129]);
+        // Its 17th byte is the time zone.
+        put(b, 813, b"20261104123456784");
+        img
     }
 
     #[test]
     fn iso() {
-        let mut img = vec![0u8; 0x9000];
-        let b = &mut img[0x8000..0x8800];
-        b[0] = 1;
-        b[1..6].copy_from_slice(b"CD001");
-        b[8..13].copy_from_slice(b"LINUX");
-        b[40..40 + 11].copy_from_slice(b"BKO_RESCUE ");
-        b[80..84].copy_from_slice(&1000u32.to_le_bytes());
-        b[128..130].copy_from_slice(&2048u16.to_le_bytes());
-        b[813..829].copy_from_slice(b"2026110412000000");
-        let c = iso9660(&MemSource(img.clone())).unwrap();
-        assert_eq!(c.label.as_deref(), Some("BKO_RESCUE"));
-        assert_eq!(c.uuid.as_deref(), Some("2026-11-04-12-00-00-00"));
-        assert_eq!(
-            c.details.build().get("size_bytes").and_then(Value::as_u64),
-            Some(2_048_000)
+        // autorewritten
+        let publisher = "p".repeat(128);
+        check(
+            iso9660,
+            &iso_image(),
+            &format!(
+                r#"{{"type":"iso9660","usage":"filesystem","uuid":"2026-11-04-12-34-56-78","label":"BKO_RESCUE                     !","version":null,"system_id":"LINUX                          !","publisher":"{publisher}","size_bytes":2048000,"creation_time":"2026110412345678"}}"#
+            ),
         );
-        img[0x8000 + 813] = b' ';
-        assert_eq!(iso9660(&MemSource(img.clone())).unwrap().uuid, None);
-        img[0x8000] = 2;
-        assert!(iso9660(&MemSource(img)).is_none());
+        // Fields left empty, and the largest size there can be.
+        let mut img = iso_image();
+        put(&mut img, 0x8000 + 8, &[b' '; 64]);
+        put(&mut img, 0x8000 + 40, b" BKO ");
+        put(&mut img, 0x8000 + 80, &[0xff; 4]);
+        put(&mut img, 0x8000 + 128, &[0xff; 2]);
+        put(&mut img, 0x8000 + 318, &[0; 128]);
+        put(&mut img, 0x8000 + 813, &[0; 16]);
+        check(
+            iso9660,
+            &img,
+            r#"{"type":"iso9660","usage":"filesystem","uuid":null,"label":" BKO","version":null,"system_id":null,"publisher":null,"size_bytes":281470681677825,"creation_time":null}"#,
+        );
+    }
+
+    #[test]
+    fn iso_uuid_is_a_creation_time_in_digits() {
+        // autorewritten
+        for (created, uuid) in [
+            // blkid doesn't ask whether there is such a day.
+            (b"2026991200000000", Some("2026-99-12-00-00-00-00")),
+            (b"0000000000000001", Some("0000-00-00-00-00-00-01")),
+            (b"0000000000000000", None),
+            (b" 026110412000000", None),
+            (b"202611041200000x", None),
+            (b"20261104120000\xc3\xa9", None),
+            (b"20261104120000\xff0", None),
+        ] {
+            let img = with(iso_image(), 0x8000 + 813, created);
+            let c = iso9660(&MemSource(img)).unwrap();
+            assert_eq!(c.uuid.as_deref(), uuid);
+            let text = String::from_utf8_lossy(created);
+            assert_eq!(c.to_json().get_str("creation_time"), Some(&*text));
+        }
+    }
+
+    #[test]
+    fn jfs_from_mkfs() {
+        // autorewritten
+        check(
+            jfs,
+            &sample::jfs(1, "root"),
+            r#"{"type":"jfs","usage":"filesystem","uuid":"50515253-5455-5657-5859-5a5b5c5d5e5f","label":"root","version":"1","block_size":4096,"size_bytes":134217728,"external_log":false}"#,
+        );
+        // Without a UUID it has one of zeros.
+        let img = with(sample::jfs(2, ""), 0x8000 + 136, &[0; 16]);
+        check(
+            jfs,
+            &img,
+            r#"{"type":"jfs","usage":"filesystem","uuid":"00000000-0000-0000-0000-000000000000","label":null,"version":"2","block_size":4096,"size_bytes":134217728,"external_log":false}"#,
+        );
     }
 
     #[test]
     fn jfs_labels_by_version() {
-        let mut img = vec![0u8; 0x9000];
-        let b = &mut img[0x8000..0x8100];
-        b[0..4].copy_from_slice(b"JFS1");
-        b[4..8].copy_from_slice(&2u32.to_le_bytes());
-        b[8..16].copy_from_slice(&1000u64.to_le_bytes());
-        b[16..20].copy_from_slice(&4096u32.to_le_bytes());
-        b[24..28].copy_from_slice(&512u32.to_le_bytes());
-        b[101..104].copy_from_slice(b"old");
-        b[136] = 0x42;
-        b[152..155].copy_from_slice(b"new");
-        let c = jfs(&MemSource(img.clone())).unwrap();
-        assert_eq!(c.label.as_deref(), Some("new"));
-        assert!(c.uuid.unwrap().starts_with("42"));
-        assert_eq!(
-            c.details.build().get("size_bytes").and_then(Value::as_u64),
-            Some(512_000)
+        // autorewritten
+        for (version, label) in [
+            (0, "0123456789abcdef"),
+            (1, "0123456789a"),
+            (2, "0123456789abcdef"),
+            (3, "0123456789abcdef"),
+        ] {
+            // Both fields full, and more bytes behind them.
+            let mut img = sample::jfs(version, "");
+            put(&mut img, 0x8000 + 101, b"0123456789abcdefg");
+            put(&mut img, 0x8000 + 152, b"0123456789abcdefg");
+            let c = jfs(&MemSource(img)).unwrap();
+            assert_eq!(c.version, Some(version.to_string()));
+            assert_eq!(c.label.as_deref(), Some(label), "version {version}");
+        }
+        for (version, label) in [(1, "old"), (2, "new")] {
+            let mut img = sample::jfs(version, "");
+            put(&mut img, 0x8000 + 101, b"old");
+            put(&mut img, 0x8000 + 152, b"new");
+            let c = jfs(&MemSource(img)).unwrap();
+            assert_eq!(c.label.as_deref(), Some(label));
+        }
+    }
+
+    /// The log is elsewhere when it isn't inline and its device is named.
+    #[test]
+    fn jfs_external_log() {
+        // autorewritten
+        for (flags, device, external) in [
+            (0x0800u32, 0u32, false),
+            (0x0800, 0x801, false),
+            (0xffff_ffff, 0x801, false),
+            (0, 0, false),
+            (0, 1, true),
+            (0, 1 << 24, true),
+            (0xffff_f7ff, 0x801, true),
+        ] {
+            let mut img = sample::jfs(2, "");
+            put(&mut img, 0x8000 + 36, &flags.to_le_bytes());
+            put(&mut img, 0x8000 + 64, &device.to_le_bytes());
+            let c = jfs(&MemSource(img)).unwrap().to_json();
+            let got = c.get_bool("external_log");
+            assert_eq!(got, Some(external), "{flags:#x} {device:#x}");
+        }
+    }
+
+    /// GNOME OS 51.1-66's /usr, as blkid read it on gnomeos51 (GN2): UUID
+    /// 693ad15f-..., FSSIZE 3476062208 at 4 KiB blocks.  (The sample takes
+    /// its UUID as text.)
+    #[test]
+    fn erofs_image() {
+        let mut img = sample::erofs(848_648, 12, "693ad15f06754e64 and more");
+        put(&mut img, 1024 + 64, b"0123456789abcdefg");
+        check(
+            erofs,
+            &img,
+            r#"{"type":"erofs","usage":"filesystem","uuid":"36393361-6431-3566-3036-373534653634","label":"0123456789abcdef","version":null,"block_size":4096,"size_bytes":3476062208}"#,
         );
-        img[0x8004] = 1;
-        assert_eq!(jfs(&MemSource(img)).unwrap().label.as_deref(), Some("old"));
-        assert!(jfs(&MemSource(vec![0u8; 0x9000])).is_none());
+    }
+
+    #[test]
+    fn erofs_block_sizes() {
+        // autorewritten
+        for (bits, size) in [(9, 512), (16, 65536)] {
+            check(
+                erofs,
+                &with(sample::erofs(u32::MAX, bits, ""), 1024 + 64, b"usr"),
+                &format!(
+                    r#"{{"type":"erofs","usage":"filesystem","uuid":null,"label":"usr","version":null,"block_size":{size},"size_bytes":{}}}"#,
+                    u64::from(u32::MAX) * size
+                ),
+            );
+        }
+        // A block size the kernel doesn't take isn't one.
+        for bits in [0, 8, 17, 30, 64, 255] {
+            assert_eq!(found(erofs, &sample::erofs(1, bits, "x")), None, "{bits}");
+        }
+    }
+
+    /// The hash partition of the /usr in `erofs_image`: `DM_verity_hash`,
+    /// VERSION 1.
+    #[test]
+    fn verity_hash_device() {
+        // autorewritten
+        check(
+            verity_hash,
+            &sample::verity_hash(),
+            r#"{"type":"DM_verity_hash","usage":"crypto","uuid":"292a2b2c-2d2e-2f30-3132-333435363738","label":null,"version":"1","hash_type":1,"algorithm":"sha256","data_block_size":4096,"hash_block_size":4096,"data_blocks":848648}"#,
+        );
+        // Every field with a value of its own.
+        let mut img = sample::verity_hash();
+        put(&mut img, 8, &2u32.to_le_bytes());
+        put(&mut img, 12, &0u32.to_le_bytes());
+        put(&mut img, 16, &[0; 16]);
+        put(&mut img, 32, &[b'a'; 33]);
+        put(&mut img, 64, &3u32.to_le_bytes());
+        put(&mut img, 68, &5u32.to_le_bytes());
+        put(&mut img, 72, &(1u64 << 40).to_le_bytes());
+        check(
+            verity_hash,
+            &img,
+            r#"{"type":"DM_verity_hash","usage":"crypto","uuid":null,"label":null,"version":"2","hash_type":0,"algorithm":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","data_block_size":3,"hash_block_size":5,"data_blocks":1099511627776}"#,
+        );
+        put(&mut img, 32, &[0; 32]);
+        let c = verity_hash(&MemSource(img)).unwrap().to_json();
+        assert!(c.get("algorithm").unwrap().is_null());
+    }
+
+    /// Each superblock is known by every byte of its magic, and has to be
+    /// there whole, in one read.
+    #[test]
+    fn magic_and_length() {
+        // autorewritten
+        let probes: [(Probe, Vec<u8>, usize, usize, usize); 4] = [
+            (iso9660, iso_image(), 0x8000, 6, 2048),
+            (jfs, sample::jfs(1, ""), 0x8000, 4, 256),
+            (erofs, sample::erofs(1, 12, ""), 1024, 4, 128),
+            (verity_hash, sample::verity_hash(), 0, 8, 512),
+        ];
+        for (probe, img, at, magic_len, len) in probes {
+            for i in at..at + magic_len {
+                let mut damaged = img.clone();
+                damaged[i] ^= 2;
+                assert_eq!(found(probe, &damaged), None, "byte {i}");
+            }
+            assert_eq!(found(probe, &vec![0; img.len()]), None);
+
+            let mut disk = Disk::new(img);
+            disk.bad = at + len..usize::MAX;
+            assert!(probe(&disk).is_some());
+            disk.bad.start -= 1;
+            assert!(probe(&disk).is_none());
+            assert_eq!(*disk.asked.borrow(), [(at as u64, len); 2]);
+        }
     }
 }

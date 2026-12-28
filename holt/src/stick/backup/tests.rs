@@ -1188,6 +1188,7 @@ fn w3_a_pulled_stick_is_named() {
     l.gone = true;
     l.failed("the stick isn't there any more");
     assert!(l.said("Device not configured"));
+    assert_eq!(l.at("flush"), None);
 }
 
 // ---- the restore, and a pool with a missing disk ------------------------------------

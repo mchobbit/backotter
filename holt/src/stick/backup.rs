@@ -1479,8 +1479,9 @@ impl Run<'_> {
         self.marked &= closed.is_ok();
         match (closed, end) {
             (Ok(()), end) => {
-                if let Err(e) = self.pc.flush() {
-                    self.warnings.push(e);
+                // (One that was pulled out is told of already.)
+                if !self.pc.stick_gone() {
+                    self.warnings.extend(self.pc.flush().err());
                 }
                 end
             }

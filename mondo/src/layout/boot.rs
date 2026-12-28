@@ -770,26 +770,13 @@ fn files(esp: &Esp) -> Vec<Value> {
     esp.files.iter().map(one).collect()
 }
 
-/// `boot.efi` with the one entry made up for ESP on DEVICE.
+/// `boot.efi` with the one entry made up for ESP on DEVICE, and whether that one
+/// starts shim.
 fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), Refusal> {
+    // autorewritten
     let dirs = directories(esp);
-    let set = "boot.entry";
-    let given = work.asked.get(set);
-    if let Some(g) = given.filter(|g| !dirs.iter().any(|d| same(d, g))) {
-        let text = format!("--set {set}={g}: EFI/ has no such directory with a loader");
-        return Err(Refusal::new(USAGE, text));
-    }
-    let dir = match (given, &dirs[..]) {
-        (Some(g), _) => dirs.iter().find(|d| same(d, g)),
-        (None, [one]) => Some(one),
-        (None, []) => None,
-        (None, [first, ..]) => {
-            let why = format!("which directory in EFI/ is this system's ({})", list(&dirs));
-            work.marks.need(set.into(), why, own_id(work.facts, &dirs));
-            Some(first)
-        }
-    };
-    let Some(dir) = dir else {
+    let given = work.asked.get("boot.entry");
+    let Some(dir) = own_directory(work, &dirs, given)? else {
         no_entry(work);
         return Ok((Value::Null, false));
     };
@@ -802,46 +789,20 @@ fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), 
         .into());
     }
     let shim = file(esp, &format!("EFI/{dir}/shimx64.efi"));
-    let grub = file(esp, &format!("EFI/{dir}/grubx64.efi"));
-    let Some(loader) = shim.or(grub) else {
-        return Err(Refusal::new(
-            "loader",
-            "no loader was found (EFI/ is empty)",
-        ));
+    let Some(loader) = shim.or_else(|| file(esp, &format!("EFI/{dir}/grubx64.efi"))) else {
+        let why = "no loader was found (EFI/ is empty)";
+        return Err(Refusal::new("loader", why));
     };
-    let name = loader.path.rsplit('/').next().unwrap_or("");
-    let csv = esp
-        .csv
-        .iter()
-        .find(|(d, _)| same(d, dir))
-        .and_then(|(_, c)| c.here());
-    let label = csv.into_iter().flatten().find(|(f, _)| same(f, name));
-    let label = label.map(|(_, l)| l.trim()).filter(|l| {
-        let plain = l.chars().all(|c| !c.is_control());
-        !l.is_empty() && l.chars().count() <= 64 && plain
-    });
-    let source = if label.is_some() {
-        format!("EFI/{dir}/BOOTX64.CSV")
-    } else {
-        ESP_SOURCE.into()
+    let (label, source) = match csv_label(esp, dir, &loader.path) {
+        Some(label) => (label, format!("EFI/{dir}/BOOTX64.CSV")),
+        None => (dir, ESP_SOURCE.into()),
     };
-    let label = label.unwrap_or(dir);
-    let (i, j) = work.part(device).unwrap_or_default();
-    let (disk, part) = (&work.disks[i], &work.disks[i].parts[j]);
     let entry = Obj::new()
         .set("number", "0000")
         .set("description", label)
         .set("active", true)
         .set("file", format!("\\{}", loader.path.replace('/', "\\")))
-        .set(
-            "partition",
-            Obj::new()
-                .set("number", u64::from(part.number))
-                .set("table", if disk.gpt { "gpt" } else { "dos" })
-                .set("device", device)
-                .set("start_lba", part.start)
-                .set("sectors", part.sectors),
-        );
+        .set("partition", partition(work, device));
     let efi = Obj::new()
         .set("boot_order", vec!["0000"])
         .set("entries", vec![entry])
@@ -861,23 +822,77 @@ fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), 
     work.marks
         .guess("efi_entry", paths, (Whence::Derived, &source), words);
     if given.is_some() {
-        work.marks
-            .value("/boot/efi/entries/0/file".into(), Whence::User, "--set");
+        let path = "/boot/efi/entries/0/file".into();
+        work.marks.value(path, Whence::User, "--set");
     }
-    if shim.is_none() {
-        lost_shim(work, esp, dir);
-    } else {
+    if shim.is_some() {
         lost_grub(work, esp, dir);
+    } else {
+        lost_shim(work, esp, dir);
     }
     fallback(work, esp, &dirs, dir);
     Ok((efi, shim.is_some()))
 }
 
+/// Which of DIRS is this system's: the one GIVEN, or the only one.  Of more the
+/// first stands in until the user has said which.
+fn own_directory<'a>(
+    work: &mut Work<'_>,
+    dirs: &'a [String],
+    given: Option<&str>,
+) -> Result<Option<&'a str>, Refusal> {
+    // autorewritten
+    if let Some(given) = given {
+        let Some(named) = dirs.iter().find(|d| same(d, given)) else {
+            let text =
+                format!("--set boot.entry={given}: EFI/ has no such directory with a loader");
+            return Err(Refusal::new(USAGE, text));
+        };
+        return Ok(Some(named));
+    }
+    if dirs.len() > 1 {
+        let all: Vec<String> = dirs.iter().map(|d| show(d.as_bytes())).collect();
+        let why = format!(
+            "which directory in EFI/ is this system's ({})",
+            all.join(", ")
+        );
+        let offer = own_id(work.facts, dirs);
+        work.marks.need("boot.entry".into(), why, offer);
+    }
+    Ok(dirs.first().map(String::as_str))
+}
+
+/// What `BOOTX64.CSV` in the directory DIR calls the loader at PATH, if that can
+/// be the name of an entry.
+fn csv_label<'a>(esp: &'a Esp, dir: &str, path: &str) -> Option<&'a str> {
+    let name = path.rsplit('/').next()?;
+    let (_, csv) = esp.csv.iter().find(|(d, _)| same(d, dir))?;
+    let (_, label) = csv.here()?.iter().find(|(f, _)| same(f, name))?;
+    let label = label.trim();
+    let fits = (1..=64).contains(&label.chars().count());
+    (fits && !label.contains(char::is_control)).then_some(label)
+}
+
+/// The partition DEVICE, as an entry of the firmware's has it.
+fn partition(work: &Work<'_>, device: &str) -> Obj {
+    // autorewritten
+    let (i, j) = work.part(device).unwrap_or_default();
+    let disk = &work.disks[i];
+    let part = &disk.parts[j];
+    Obj::new()
+        .set("number", part.number)
+        .set("table", if disk.gpt { "gpt" } else { "dos" })
+        .set("device", device)
+        .set("start_lba", part.start)
+        .set("sectors", part.sectors)
+}
+
 /// What else is in the directory DIR of ESP says that shim was there too.
 fn lost_shim(work: &mut Work<'_>, esp: &Esp, dir: &str) {
-    let csv = esp.csv.iter().filter(|(d, _)| same(d, dir));
-    let mut rows = csv.filter_map(|(_, c)| c.here()).flatten();
-    let by = if rows.any(|(f, _)| same(f, "shimx64.efi")) {
+    // autorewritten
+    let csvs = esp.csv.iter().filter(|(d, _)| same(d, dir));
+    let mut rows = csvs.filter_map(|(_, csv)| csv.here()).flatten();
+    let why = if rows.any(|(f, _)| same(f, "shimx64.efi")) {
         "BOOTX64.CSV there names it"
     } else if file(esp, &format!("EFI/{dir}/mmx64.efi")).is_some() {
         "mmx64.efi there is only of use with it"
@@ -888,7 +903,7 @@ fn lost_shim(work: &mut Work<'_>, esp: &Esp, dir: &str) {
         what: format!(
             "EFI/{dir}/shimx64.efi isn't in the backup: the firmware's entry is for GRUB"
         ),
-        why: by.into(),
+        why: why.into(),
         risk: "with Secure Boot on, the firmware doesn't start the system".into(),
         ..Words::default()
     };
@@ -908,23 +923,22 @@ fn lost_shim(work: &mut Work<'_>, esp: &Esp, dir: &str) {
 /// Ubuntu only the directory tells that there was one; of the rest it is another
 /// system's, whose files may be gone for long.
 fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
-    const UBUNTU: &str = "EFI/ubuntu";
-    let mut need = vec![
+    // autorewritten
+    const COPY: &str = "EFI/ubuntu/grub.cfg";
+    let kept = &work.facts.names.kept;
+    let ubuntu = format!("{}/EFI/ubuntu", refuse::slashless(&esp.mount));
+    let has_copy = !same(dir, "ubuntu")
+        && (work.system.0 == "neon" || kept.contains_key(&ubuntu) && from_ubuntu(work.facts));
+    let copy_lost = has_copy && file(esp, COPY).is_none();
+
+    let mut gone = vec![
         format!("EFI/{dir}/grubx64.efi"),
         format!("EFI/{dir}/grub.cfg"),
     ];
-    let top = format!("{}/{UBUNTU}", refuse::slashless(&esp.mount));
-    let there = work.facts.names.kept.contains_key(&top) && from_ubuntu(work.facts)
-        || work.system.0 == "neon";
-    let copy = format!("{UBUNTU}/grub.cfg");
-    if !same(dir, "ubuntu") && there {
-        need.push(copy.clone());
+    gone.retain(|path| file(esp, path).is_none());
+    if copy_lost {
+        gone.push(COPY.into());
     }
-    let gone: Vec<&str> = need
-        .iter()
-        .filter(|n| file(esp, n).is_none())
-        .map(|n| &n[..])
-        .collect();
     let (is, it) = match gone.len() {
         0 => return,
         1 => ("isn't", "it"),
@@ -942,8 +956,8 @@ fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
              install the packages of GRUB and shim again before the first start"
         ),
     };
-    if need.len() > 2 && gone.contains(&&copy[..]) {
-        let more = format!(".  If {copy} isn't there then, copy EFI/{dir}/grub.cfg to it");
+    if copy_lost {
+        let more = format!(".  If {COPY} isn't there then, copy EFI/{dir}/grub.cfg to it");
         risk.push_str(&more);
     }
     let words = Words {
@@ -959,17 +973,15 @@ fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
 
 /// Whether the system is Ubuntu, or made from it by its own word.
 fn from_ubuntu(facts: &Facts) -> bool {
-    let Some(os) = facts.os_release.here() else {
-        return false;
-    };
-    let is = |k: &str| {
-        let all = os.get(k).map_or("", |v| v).split_ascii_whitespace();
-        all.into_iter().any(|w| w == "ubuntu")
-    };
-    is("ID") || is("ID_LIKE") || os.contains_key("UBUNTU_CODENAME")
+    facts.os_release.here().is_some_and(|os| {
+        let ids = ["ID", "ID_LIKE"].iter().filter_map(|k| os.get(*k));
+        let mut ids = ids.flat_map(|v| v.split_ascii_whitespace());
+        ids.any(|id| id == "ubuntu") || os.contains_key("UBUNTU_CODENAME")
+    })
 }
 
 fn no_entry(work: &mut Work<'_>) {
+    // autorewritten
     let words = Words {
         what: "no entry is made for the firmware, neither for shim nor for GRUB: only \
                EFI/BOOT/BOOTX64.EFI is there"
@@ -989,11 +1001,6 @@ fn other_entries(dirs: &[String], own: &str) -> Vec<String> {
     others.map(|d| format!("boot.entry={d}")).collect()
 }
 
-fn list(dirs: &[String]) -> String {
-    let all: Vec<String> = dirs.iter().map(|d| show(d.as_bytes())).collect();
-    all.join(", ")
-}
-
 /// The directory called as the system's `ID`, for an offer.
 fn own_id(facts: &Facts, dirs: &[String]) -> Option<String> {
     let id = facts.os_release.here()?.get("ID")?;
@@ -1002,22 +1009,21 @@ fn own_id(facts: &Facts, dirs: &[String]) -> Option<String> {
 
 /// Whose `EFI/BOOT/BOOTX64.EFI` is, where another system could own it.
 fn fallback(work: &mut Work<'_>, esp: &Esp, dirs: &[String], own: &str) {
-    let Some(f) = file(esp, "EFI/BOOT/BOOTX64.EFI") else {
+    // autorewritten
+    let Some(fallback) = file(esp, "EFI/BOOT/BOOTX64.EFI") else {
         return;
     };
     let windows = |f: &EspFile| f.path.to_ascii_lowercase().starts_with("efi/microsoft/");
     if dirs.len() < 2 && !esp.files.iter().any(windows) {
         return;
     }
-    let top = |f: &EspFile| f.path.split('/').nth(1).map(str::to_ascii_lowercase);
-    let owners: BTreeSet<_> = esp
-        .files
-        .iter()
-        .filter(|o| f.sha256.is_some() && o.sha256 == f.sha256)
-        .filter_map(top)
-        .filter(|d| d != "boot")
-        .collect();
-    if !owners.is_empty() {
+    let elsewhere = |f: &EspFile| {
+        let mut parts = f.path.split('/');
+        parts.nth(1).is_some_and(|dir| !same(dir, "BOOT"))
+    };
+    let copy = |f: &EspFile| f.sha256 == fallback.sha256 && elsewhere(f);
+    // One that couldn't be read is a copy of nothing.
+    if fallback.sha256.is_some() && esp.files.iter().any(copy) {
         return;
     }
     let words = Words {

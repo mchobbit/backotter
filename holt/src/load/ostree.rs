@@ -1438,7 +1438,8 @@ mod tests {
             ),
             ["/a/b/c", "/a/b", "/z/y", "/b", "/data"]
         );
-        // Only `..` is unsafe, and only `/` itself is the target.
+        // Of a path's components only `..` is unsafe, not `.` or `..a`; and
+        // only a plain `/` is left out as the target itself, not `//`.
         assert_eq!(
             absent(&v, r#"["//", "/a/./b", "/..a"]"#),
             ["/a/./b", "/..a", ""]
@@ -1812,7 +1813,8 @@ mod tests {
     }
 
     /// The check on trees whose second entry, or what its ostree= leads to,
-    /// is wrong.  Its deployment is then an orphan.
+    /// is wrong.  Its deployment is an orphan where ostree= no longer leads
+    /// to it, not where only the kernel's path is wrong.
     #[test]
     #[cfg(target_os = "linux")]
     fn consistency_check_finds_a_wrong_entry() {

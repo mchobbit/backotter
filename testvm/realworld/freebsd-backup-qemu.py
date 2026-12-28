@@ -76,8 +76,8 @@ cp /tmp/loader.efi /tmp/e/EFI/freebsd/loader.efi && cp /tmp/loader.efi /tmp/e/EF
 BIG = r""". /tmp/t/help.sh; src rw $1 && dd if=/dev/random of=/mnt/s/data/big bs=1m count=$2 2>/dev/null; r=$?; srcend && exit $r"""
 # A name without its file, as a damaged folder has it: a / in the name /data/lost/fsbGONEname on the UFS of the disk $1.
 GONE = r""". /tmp/t/help.sh; src rw $1 || exit 1; mkdir /mnt/s/data/lost && cd /mnt/s/data/lost && echo x >fsbGONEname && echo y >stays || exit 1
-i=$(stat -f %i .); srcend || exit 1; p=/dev/$(root $1 | cut -d' ' -f2)
-printf "inode $i\nblocks\n" | fsdb -r $p >/tmp/fsdb.out 2>&1; b=$(sed -n 's/.*blkno \([0-9][0-9]*\).*/\1/p' /tmp/fsdb.out | head -1); [ -n "$b" ] || { echo "$i"; tail -5 /tmp/fsdb.out; exit 1; }
+dir=$(stat -f %i .); srcend || exit 1; p=/dev/$(root $1 | cut -d' ' -f2)
+printf "inode $dir\nblocks\n" | fsdb -r $p >/tmp/fsdb.out 2>&1; b=$(sed -n 's/.*blkno \([0-9][0-9]*\).*/\1/p' /tmp/fsdb.out | head -1); [ -n "$b" ] || { echo "$dir"; tail -5 /tmp/fsdb.out; exit 1; }
 dd if=$p of=/tmp/blk bs=4k skip=$b count=1 2>/dev/null; o=$(grep -abo fsbGONEname /tmp/blk | cut -d: -f1); [ -n "$o" ] || { echo "no name in $b"; exit 1; }
 printf / | dd of=/tmp/blk bs=1 seek=$((o + 7)) conv=notrunc 2>/dev/null; dd if=/tmp/blk of=$p bs=4k seek=$b conv=notrunc 2>/dev/null
 src ro $1 && ls /mnt/s/data/lost; srcend"""

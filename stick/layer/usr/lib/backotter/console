@@ -68,6 +68,7 @@ FONTS=/usr/share/consolefonts
 FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 STORE_ROOT=/run/bko-store                # bko-store scan's mounts: a folder per console in it
 NOTE_S=8                                 # how long the first notes stay up, Enter skips
+NO_ADDRESS="  no IPv4 address yet"
 
 # The run the command line asks for at boot, backup, restore (this stick) or
 # restore-any (any disk): the first of the three arguments it names.  False if
@@ -304,12 +305,18 @@ stick_run_going() {
     grep -q ":$ino " /proc/locks 2>/dev/null
 }
 
+# network_part: "Network:" and this PC's IPv4 addresses, for the status screen
+# and the first notes.
+network_part() {
+    echo "Network:"
+    ip -brief -4 address show scope global 2>/dev/null | sed 's/^/  /' | grep . ||
+        echo "$NO_ADDRESS"
+}
+
 show_status() {
     echo "BackOtter rescue stick: the menu, on $(hostname)"
     echo
-    echo "Network:"
-    ip -brief -4 address show scope global 2>/dev/null | sed 's/^/  /' | grep . ||
-        echo "  no IPv4 address yet"
+    network_part
     echo
     echo "Disks:"
     # Not loop (7) or CD (11) devices, nor any made-up disk (bko-stick-lib's
@@ -475,24 +482,48 @@ store_base() {
     export BKO_STORE_BASE="$STORE_ROOT/${t//\//-}"
 }
 
+# notes_screen LEFT: the first notes' screen (first_notes' variables), which
+# stays up for LEFT s more.
+notes_screen() {
+    clear 2>/dev/null
+    echo "BackOtter rescue stick, on $(hostname)"
+    [[ -z $ram ]] || printf '\n%s\n' "$ram"
+    [[ -z $net ]] || printf '\n%s\n' "$net"
+    [[ -z $note ]] || printf '\n%s\n' "$note"
+    [[ -z $failed ]] || printf '\n%s\n' "$failed"
+    printf '\n%s ' "Enter: start bko-rescue (or wait $1 s; \"menu\" in its shell shows this again)"
+}
+
 # first_notes: what the menu's status screen says that bko-rescue doesn't,
 # and that matters before it starts: the RAM line (whether the stick may be
 # unplugged), the remote-access note (SSH open with the stick's keys) and
 # the failed-units line (failed_line).  Up for NOTE_S s, or until Enter;
 # nothing when there is none of them.
+# key-access's note says "at the address above", so the addresses are above
+# it; remote-access's has its own "ssh user@address" lines instead.  The
+# network is often not up yet: a job then looks again each second, and draws
+# the screen again once there is an address.  A job, and one read for the
+# whole wait: with a "read -t 1" each second, bash loses an Enter that comes
+# just as a read's time runs out.
 first_notes() {
-    local ram failed note=
+    local ram failed note= net= job= left
     ram=$(ram_line)
     [[ -s /run/backotter/remote-access ]] && note=$(</run/backotter/remote-access)
     failed=$(failed_line)
     [[ -n $ram || -n $note || -n $failed ]] || return 0
-    clear 2>/dev/null
-    echo "BackOtter rescue stick, on $(hostname)"
-    [[ -z $ram ]] || printf '\n%s\n' "$ram"
-    [[ -z $note ]] || printf '\n%s\n' "$note"
-    [[ -z $failed ]] || printf '\n%s\n' "$failed"
-    echo
-    read -r -t "$NOTE_S" -p "Enter: start bko-rescue (or wait $NOTE_S s; \"menu\" in its shell shows this again) " _
+    [[ -z $note || $note == *$'\n  ssh '* ]] || net=$(network_part)
+    notes_screen "$NOTE_S"
+    if [[ $net == *"$NO_ADDRESS" ]]; then
+        for ((left = NOTE_S - 1; left > 0; left--)); do
+            sleep 1
+            net=$(network_part)
+            [[ $net == *"$NO_ADDRESS" ]] || { notes_screen "$left"; break; }
+        done &
+        job=$!
+    fi
+    read -r -t "$NOTE_S" _
+    # Ended before bko-rescue starts: it must not draw over it.
+    [[ -z $job ]] || { kill "$job"; wait "$job"; } 2>/dev/null
     echo
 }
 

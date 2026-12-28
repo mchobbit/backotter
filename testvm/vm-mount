@@ -1945,6 +1945,22 @@ if [[ -n $zfs_root && -z $legacy_root ]]; then
     fi
 fi
 
+# t2-only: rakuos
+# RakuOS (docs/design/rakuos-support.md): nothing mounts its EFI partition and
+# fstab lacks it, so mount it at /boot/efi, where the user mounts it for the
+# dump and the backup: the one on the disk that holds /boot.
+if [[ -n $ostree_dep ]] && osr=$(guest_file "$mp/$ostree_dep" /usr/lib/os-release) && grep -qxE 'ID="?rakuos"?' "$osr" &&
+    ! mountpoint -q "$mp/boot/efi"; then
+    esps=() bdisk=$(lsblk -dno PKNAME "$(findmnt -no SOURCE --mountpoint "$mp/boot")" 2>/dev/null) || bdisk=""
+    for q in "${parts[@]}"; do
+        [[ -n $bdisk && $(lsblk -dno PARTTYPE,PKNAME "$q" 2>/dev/null) =~ ^c12a7328-f81f-11d2-ba4b-00a0c93ec93b\ +$bdisk$ ]] && esps+=("$q")
+    done
+    [[ ${#esps[@]} -eq 1 ]] || { undo; die "RakuOS: ${#esps[@]} EFI partitions on /boot's disk, not one, so none to mount at /boot/efi"; }
+    mount_fs "${esps[0]}" "$mp/boot/efi" ""
+    echo "vm-mount: RakuOS: the EFI partition ${esps[0]} at /boot/efi (not in fstab)"
+fi
+# t2-only-end
+
 # Solus (docs/design/solus.md): the ESP is /boot, but not in fstab
 # (clr-boot-manager mounts it when it needs it), so mount it there as the
 # running system would: the image's one ESP by GPT type.

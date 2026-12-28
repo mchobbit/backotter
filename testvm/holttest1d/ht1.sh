@@ -3026,17 +3026,104 @@ kylin_lacks_check() {
 # install (docs/design/bazzite45-aurora.md, "New on 45"), so grub2-editenv
 # can't write grubenv there: both commands first remount /boot rw when it is
 # ro, and ro again as they end, whatever they end with.  The names are of
-# Kinoite 45 and of overlays of it.  (A t2-only block, which keys no
+# Kinoite 45, of overlays of it, and of RakuOS 45.  (A t2-only block, which keys no
 # HoltTest cell: a kinoite45 cell needs an only: item for it, as openkylin's
 # has for kylin.)
 case $G in
-kinoite45*)
+kinoite45*|rakuos45*)
 OSTREE_RW='case ",$(findmnt -no OPTIONS /boot | head -n 1)," in
 *,ro,*) mount -o remount,rw /boot || exit 1
     trap "r=\$?; sync; mount -o remount,ro /boot || r=1; exit \$r" EXIT ;;
 esac
 '
 OSTREE_OTHER=$OSTREE_RW$OSTREE_OTHER OSTREE_UNSET=$OSTREE_RW$OSTREE_UNSET ;;
+esac
+# t2-only-end
+# t2-only: rakuos
+# RakuOS 45 (docs/design/rakuos-support.md, section 9; rakuos45-luks and
+# rakuos45, private guests: HT_GUEST_DIR, HT_HOLT, HT_NO_T2_ROW=1).  Its own
+# part here:
+# - root's login shell is fish, so sshk has bash read each command (in
+#   base64, which both shells quote alike);
+# - after every start of the guest, rakuos/guest.sh waits until RakuOS's jobs
+#   that write /boot have ended and layers-boot-check is gone
+#   (logs/rakuos-waits.txt): with that file there, the next start could go
+#   back to older package layers;
+# - OSTREE_STATE has the package layers too, so each deployment's are held to
+#   the source's: the overlay on /usr with its lower directories, the layers'
+#   generations, rpm -qa, and each layered program run.  Its last line is
+#   "layers whole" only when all of that was found (rakuos_layers_check);
+# - before each dump the EFI partition, which RakuOS never mounts, is mounted
+#   by the command that dump itself prints when it stops for the want of it;
+# - the restored disk is recorded and judged before its first start, not
+#   beside it (HT_OVERLAP=0), since RakuOS writes to /boot as it starts.
+# (A t2-only block, as those below: they key no HoltTest cell.)
+RAKUOS_LAYERS='L=/var/lib/rakuos/layers P=/etc/bko-layer-packages lost=""
+echo "== package layers"
+u=$(findmnt -rn -t overlay -o OPTIONS --mountpoint /usr | tr , "\n" | grep "^lowerdir")
+echo "usr ${u:-no overlay}"
+grep -q "/run/rakuos/gens/" <<<"$u" || lost="$lost, no layer among the lower directories of /usr"
+g=$(find $L -mindepth 1 -maxdepth 1 \( -type d -o -type l \) ! -name ".txn-*" -printf "generation %f %l\n" | sort)
+echo "$g"
+grep -q "^generation user [.]user[.]" <<<"$g" || lost="$lost, no generation of the user layer in $L"
+rum layer-history 2>&1 || lost="$lost, rum layer-history failed"
+r=$(rpm -qa | sort)
+sed "s/^/rpm /" <<<"$r"
+[[ -n $r ]] || lost="$lost, rpm -qa lists nothing"
+n=0
+while read -r p c; do
+    w=$(command -v "$c") && v=$(timeout 20 "$w" --version </dev/null 2>&1 || timeout 20 "$w" -V </dev/null 2>&1) && [[ $w == /usr/* ]] ||
+        { lost="$lost, the layered $p does not run"; continue; }
+    echo "layered $p: $w: $(head -n 1 <<<"$v")"; n=$((n + 1))
+done <"$P"
+[[ $n -gt 0 ]] || lost="$lost, no layered program of $P ran"
+echo "layers ${lost:+not }whole$lost"'
+RAKUOS_ESP='! mountpoint -q /boot/efi || { echo "mounted before the dump: $(findmnt -no SOURCE /boot/efi)"; exit 1; }
+! /root/bko-holt dump >/dev/null 2>/run/bko-m1 || { echo "dump did not stop with nothing mounted there"; exit 1; }
+c=$(sed -nE "s#^.*RakuOS never mounts its EFI partition.*: (mount -o ro,umask=0077 /dev/[A-Za-z0-9/_-]+ /boot/efi)[.] Leave it mounted.*#\1#p" /run/bko-m1)
+[[ -n $c ]] || { echo "no mount command in what dump said: $(tail -n 1 /run/bko-m1)"; exit 1; }
+$c || exit 1
+echo "$c"
+ls /boot/efi/EFI/fedora/shim*.efi'
+rakuos_wait() {  # KEY: after a start; a FAIL when the jobs don't end, and the run goes on
+    [[ $1 == "$gkey" ]] || return 0
+    echo "== $(date -u +%FT%TZ)" >> "$R/logs/rakuos-waits.txt"
+    gput "$1" "$T/rakuos/guest.sh" /run/bko-guest.sh &&
+        TMO=2700 sshk "$1" 'bash /run/bko-guest.sh wait' >> "$R/logs/rakuos-waits.txt" 2>&1 ||
+        bad "rakuos: its own jobs after the start haven't ended (logs/rakuos-waits.txt): $(tail -n 1 "$R/logs/rakuos-waits.txt")"
+}
+rakuos_mount_esp() {  # WHO KEY: the EFI partition at /boot/efi before WHO's dump (source, restored), bko-holt in /root
+    if sshk "$2" "$RAKUOS_ESP" > "$R/logs/$1-rakuos-esp.txt" 2>&1; then
+        ok "rakuos: the EFI partition for the $1 system's dump, by the command dump printed: $(head -n 1 "$R/logs/$1-rakuos-esp.txt")"
+    else
+        bad "rakuos: the EFI partition at /boot/efi on the $1 system: $(tr '\n' ' ' < "$R/logs/$1-rakuos-esp.txt")"; return 1
+    fi
+}
+rakuos_layers_check() {  # WHO (source, restored): both deployments' layers recorded whole, the restored ones the source's
+    local d f s bad=0
+    for d in "" -rollback; do
+        f=$R/logs/$1-ostree$d.txt s=$R/logs/source-ostree$d.txt
+        if [[ $(tail -n 1 "$f" 2>/dev/null) != "layers whole" ]]; then
+            bad "rakuos: the $1 system's package layers aren't recorded whole (logs/${f##*/}): $(tail -n 1 "$f" 2>&1)"; bad=1
+        elif ! cmp -s <(sed -n '/^== package layers$/,$p' "$s") <(sed -n '/^== package layers$/,$p' "$f"); then
+            bad "rakuos: the package layers of logs/${f##*/} aren't the source's"; bad=1
+        fi
+    done
+    ((bad)) || ok "rakuos: the $1 system's package layers in both deployments$([[ $1 == source ]] || echo ", the source's"): $(grep -c '^rpm ' "$f") packages, $(grep '^layered ' "$f" | tr '\n' ';')"
+    return $bad
+}
+case $G in
+rakuos*)
+    HT_OVERLAP=0
+    OSTREE_STATE=$OSTREE_STATE$'\n'$RAKUOS_LAYERS
+    for f in sshk vm_wait vm_reboot; do eval "$(declare -f $f | sed "1s/^$f/rakuos_plain_$f/")"; done
+    sshk() {
+        [[ $1 == "$gkey" ]] || { rakuos_plain_sshk "$@"; return; }
+        rakuos_plain_sshk "$1" "bash -c \"\$(echo $(printf %s "${*:2}" | base64 | tr -d '\n') | base64 -d)\""
+    }
+    vm_wait() { rakuos_plain_vm_wait "$@" && rakuos_wait "$1"; }
+    vm_reboot() { rakuos_plain_vm_reboot "$@" && rakuos_wait "$1"; }
+    ;;
 esac
 # t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
@@ -3085,6 +3172,9 @@ ostree_source() {
     cmp -s "$L/source-grubenv-before.txt" "$L/source-grubenv-after.txt" ||
         { bad "ostree: the source's grubenv isn't as it was after the rollback boot"; return 1; }
     ok "ostree: the source booted its default $a and its rollback $r (entry $id), grubenv left as it was"
+# t2-only: rakuos
+    [[ $G != rakuos* ]] || rakuos_layers_check source || return 1
+# t2-only-end
 }
 # The restored disk's two boots against the baseline: the default (booted
 # already, and dumped), then the rollback.  Its bootstate may have no line
@@ -4903,6 +4993,9 @@ phase_source() {
     [[ -z ${UCFDE:-} ]] || ucfde_boot source
 # t2-only-end
     gput "$gkey" "$S/bko-holt" /root/bko-holt
+# t2-only: rakuos
+    [[ $G != rakuos* ]] || rakuos_mount_esp source "$gkey" || { vm_down "$gkey"; return; }
+# t2-only-end
     # A guest whose disk's key is sealed to its own TPM (GTPM: aeon) keeps
     # its LUKS2 headers (dump --keep-luks-header, in /run/bko-holt/luks-headers,
     # RAM, never in the backup): load restores them, so the recovery key
@@ -6069,6 +6162,9 @@ phase_verify() {
     gput "$gkey" "$S/bko-holt" /root/bko-holt
     ! gnomeos_is || gnomeos_check
     solus_mount_boot restored "$gkey"
+# t2-only: rakuos
+    [[ $G != rakuos* ]] || rakuos_mount_esp restored "$gkey"
+# t2-only-end
     # A deepin source's dump kept its LUKS2 header (phase_source's dflags),
     # and dump's deepin note (a warning) depends on that: the restored
     # system's is made with the same flags, so the notes compare
@@ -6087,6 +6183,9 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.
     [[ ! -f $R/logs/source-ostree-rollback.txt ]] || ostree_verify
+# t2-only: rakuos
+    [[ $G != rakuos* ]] || rakuos_layers_check restored
+# t2-only-end
     # So does an ABRoot source's other root.
     [[ ! -f $R/logs/source-abroot-other.txt ]] || abroot_verify
     # So does a Guix System source's previous generation.
@@ -6224,6 +6323,28 @@ openkylin*)
         cat <<'EOF'
 verify 1 openkylin(-custom)? the restored disk booted through the source's NVRAM entry
 verify 1 openkylin(-custom)? ostree: the restored rollback boot
+EOF
+    }
+    ;;
+esac
+# t2-only-end
+
+# t2-only: rakuos
+# RakuOS's rows, as openKylin's: what every run of it says, so that a check that never ran can't pass.
+case $G in
+rakuos*)
+    eval "$(declare -f ht_always | sed '1s/ht_always/ht_always_listed/')"
+    ht_always() {
+        local listed; listed=$(ht_always_listed)
+        [[ -n $listed ]] || return 0
+        printf '%s\n' "$listed"
+        cat <<'EOF'
+source 1 rakuos45(-luks)? rakuos: the EFI partition for the source
+source 1 rakuos45(-luks)? rakuos: the source system's package layers
+verify 1 rakuos45(-luks)? rakuos: the EFI partition for the restored
+verify 1 rakuos45(-luks)? rakuos: the restored system's package layers
+verify 1 rakuos45(-luks)? ostree: the restored rollback boot
+verify 1 rakuos45(-luks)? the restored disk booted through the source's NVRAM entry
 EOF
     }
     ;;

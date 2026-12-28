@@ -1,4 +1,4 @@
-"""ht1.sh's ro-boot block: on an ostree guest whose fstab mounts /boot with ro (Kinoite 45 and
+"""ht1.sh's ro-boot block: on an ostree guest whose fstab mounts /boot with ro (RakuOS 45, Kinoite 45 and
 its overlays), the commands that write grubenv remount /boot rw first and ro again at their end,
 whatever that end is; another guest's commands are untouched.  The block runs in bash, and the
 command it makes in sh with stub findmnt, mount and sync: no VM, no root, no host."""
@@ -44,7 +44,7 @@ class RoBoot(unittest.TestCase):
     RW, RO = "mount -o remount,rw /boot", "mount -o remount,ro /boot"
 
     def test_ro_is_lifted_and_put_back(self):
-        for guest in ("kinoite45", "kinoite45-bazzite", "kinoite45-aurora"):
+        for guest in ("kinoite45", "kinoite45-bazzite", "kinoite45-aurora", "rakuos45", "rakuos45-luks"):
             self.assertEqual(self.run_cmd("ro,relatime,seclabel", guest), (0, "write\nostree-1\n", [self.RW, "sync", self.RO]))
         self.assertEqual(self.run_cmd("nosuid,ro")[2], [self.RW, "sync", self.RO])
 

@@ -213,6 +213,10 @@ ht1.sh boots both, on the source and on the restored disk:
 - **bko-holt.**  The default, holt-bin's (built from 5b2fe9d of
   2026-11-12), has ostree support; bin/'s (0.2.4 of 2026-11-07), which
   only `HT_HOLT` takes now, has none.
+- **`kinoite45`** (2026-12-28, docs/design/bazzite45-aurora.md) is Fedora
+  Kinoite 45 with the same layout, tested the same way.  It mounts /boot `ro`,
+  so ht1.sh makes it writable while it writes grubenv.  It passed as `p3k2` on
+  Clementi, on the SSD: 0 differences, a disk peak of 12.3 GiB, 23 min 20 s.
 
 **The ABRoot guest** (2026-11-14, runs `v7-1` Chopin and `v7-2` Cinqcent,
 on /bkoscratch, a static bko-holt from main's tree, `HT_HOLT`): `vanilla3`

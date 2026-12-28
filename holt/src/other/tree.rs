@@ -71,7 +71,7 @@ fn inside(path: &str, tree: &str) -> Option<String> {
 
 /// `mount -p`'s entries ALL: the system's own mounts, by its own paths.  All
 /// of them on the running system.
-pub(super) fn own_mounts(sys: &Sys, all: Vec<FstabEntry>) -> Vec<FstabEntry> {
+pub(crate) fn own_mounts(sys: &Sys, all: Vec<FstabEntry>) -> Vec<FstabEntry> {
     let Some(tree) = sys.tree() else {
         return all;
     };
@@ -243,45 +243,63 @@ pub(super) fn hostname(sys: &Sys) -> Option<String> {
 
 /// Whether the system mounts its datasets, and turns volumes into swap, at
 /// its start (rc.d/zfs, zfsbe and zvol: `zfs_enable`, `checkyesno`).
-fn zfs_enabled(sys: &Sys) -> bool {
+pub(crate) fn zfs_enabled(sys: &Sys) -> bool {
     rc_setting(sys, "zfs", "zfs_enable")
         .is_some_and(|v| ["yes", "true", "on", "1"].contains(&v.to_ascii_lowercase().as_str()))
 }
 
+/// What the loader's files set the variable K to: loader.conf, then the .conf
+/// files of `loader_conf_dirs`, then loader.conf.local, the last one that sets
+/// it (/boot/lua/config.lua).  /boot may be a file system of its own: ask
+/// once all are mounted.
+///
+/// # Errors
+///
+/// When two files of a directory differ, in words: the loader reads those in
+/// the order the directory has them.
+pub(crate) fn loader_says(sys: &Sys, k: &str) -> Result<Option<String>, String> {
+    const FIRST: [&str; 2] = ["/boot/defaults/loader.conf", "/boot/loader.conf"];
+    let get = |files: &[&str], k: &str| {
+        let all = files.iter().filter_map(|f| sys.read(f));
+        let all = all.flat_map(|t| super::geli::parse_loader_conf(&t));
+        all.filter(|(n, v)| n == k && !v.is_empty())
+            .map(|(_, v)| v)
+            .last()
+    };
+    let dirs = get(&FIRST, "loader_conf_dirs").unwrap_or_else(|| "/boot/loader.conf.d".into());
+    let mut v = get(&FIRST, k);
+    for dir in dirs.split_whitespace() {
+        let mut set: Vec<String> = sys
+            .list(dir)
+            .iter()
+            .filter(|f| f.ends_with(".conf"))
+            .filter_map(|f| get(&[&format!("{dir}/{f}")], k))
+            .collect();
+        set.dedup();
+        if set.len() > 1 {
+            return Err(format!(
+                "{dir}: its files set {k} to {}, and the loader reads them in no fixed order",
+                set.join(" and ")
+            ));
+        }
+        v = set.pop().or(v);
+    }
+    Ok(get(&["/boot/loader.conf.local"], k).or(v))
+}
+
 /// The path of the kernel the loader starts: `bootfile` in the directory
 /// `kernel` of /boot, else `kernel` itself (/boot/lua/config.lua's
-/// loadKernel), as the loader's files set them: loader.conf, then the .conf
-/// files of `loader_conf_dirs`, then loader.conf.local.  None when it isn't
-/// there, or, with a warning, when two files of a directory differ: the
-/// loader reads those in the order the directory has them.
+/// loadKernel), as the loader's files set them (`loader_says`).  None when it
+/// isn't there, or, with a warning, when that can't be told.
 pub(super) fn kernel_file(sys: &Sys) -> Option<String> {
-    const FIRST: [&str; 2] = ["/boot/defaults/loader.conf", "/boot/loader.conf"];
-    let dirs =
-        setting(sys, &FIRST, "loader_conf_dirs").unwrap_or_else(|| "/boot/loader.conf.d".into());
-    let of = |k: &str| -> Option<String> {
-        let mut v = setting(sys, &FIRST, k);
-        for dir in dirs.split_whitespace() {
-            let mut set: Vec<String> = sys
-                .list(dir)
-                .iter()
-                .filter(|f| f.ends_with(".conf"))
-                .filter_map(|f| setting(sys, &[&format!("{dir}/{f}")], k))
-                .collect();
-            set.dedup();
-            if set.len() > 1 {
-                sys.warn(format!(
-                    "{dir}: its files set {k} to {}, and the loader reads them in no fixed order: the dump doesn't say which kernel this system runs",
-                    set.join(" and ")
-                ));
-                return None;
-            }
-            v = set.pop().or(v);
+    let of = |k: &str| match loader_says(sys, k) {
+        Ok(v) => Some(v.unwrap_or_else(|| "kernel".into())),
+        Err(why) => {
+            sys.warn(format!(
+                "{why}: the dump doesn't say which kernel this system runs"
+            ));
+            None
         }
-        Some(
-            setting(sys, &["/boot/loader.conf.local"], k)
-                .or(v)
-                .unwrap_or_else(|| "kernel".into()),
-        )
     };
     let (kernel, files) = (of("kernel")?, of("bootfile")?);
     let names: Vec<&str> = files.split(';').chain(["kernel"]).collect();
@@ -439,7 +457,7 @@ pub(super) fn uname(sys: &Sys) -> [Option<String>; 3] {
 /// # Errors
 ///
 /// When neither says which system this is.
-pub(super) fn os_release(sys: &Sys) -> Result<OsRelease, String> {
+pub(crate) fn os_release(sys: &Sys) -> Result<OsRelease, String> {
     let here = || crate::osrel::read(sys).filter(|o| o.get("ID").is_some_and(|i| !i.is_empty()));
     let anew = |t: String| t.contains("var/run/");
     if !sys.readlink("/etc/os-release").is_some_and(anew) {
@@ -829,7 +847,7 @@ fn link_target(sys: &Sys, name: &str) -> Option<String> {
 
 /// What each device name that fstab and the mounts in the tree have stands
 /// for here (`names`).
-pub(super) struct Names(Vec<(String, Option<String>)>);
+pub(crate) struct Names(Vec<(String, Option<String>)>);
 
 impl Names {
     /// The disk or partition that SPEC names; None when it is none here.
@@ -1026,6 +1044,80 @@ fn known_names(
         .collect()
 }
 
+/// Whether an imported pool lacks a disk, but not its data.
+fn short_of_a_disk(sys: &Sys) -> bool {
+    sys.run("zpool", &["list", "-H", "-o", "health"])
+        .is_some_and(|t| t.lines().any(|l| l.trim() == "DEGRADED"))
+}
+
+/// The devices of the pools on the disks here that aren't here themselves,
+/// by the names their pools' labels have for them (/dev/ada1p3).
+fn missing_devices(seen: &Seen, whole: &[Vec<Content>]) -> Vec<String> {
+    /// The devices in the tree V of a label: GUID and name.
+    fn leaves(v: &Value, out: &mut Vec<(u64, String)>) {
+        if let (Some(g), Some(p)) = (v.get_u64("guid"), v.get_str("path")) {
+            out.push((g, p.to_string()));
+        }
+        for c in v.arr_at(&["children"]) {
+            leaves(c, out);
+        }
+    }
+    let parts = seen
+        .iter()
+        .flat_map(|(_, f, _)| f.iter().flat_map(|p| &p.contents));
+    let (mut all, mut here) = (Vec::new(), Vec::new());
+    for l in parts
+        .chain(whole.iter().flatten())
+        .filter(|c| c.kind == "zfs_member")
+        .filter_map(|c| c.extra.as_ref())
+    {
+        here.extend(l.get_u64("guid"));
+        if let Some(t) = l.get("vdev_tree") {
+            leaves(t, &mut all);
+        }
+    }
+    all.retain(|(g, _)| !here.contains(g));
+    let mut out: Vec<String> = all.into_iter().map(|(_, p)| p).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether one of the disks MISSING (`missing_devices`) is why the device
+/// NAME (ada1p2, gpt/swap1) can't be told: it was on that disk, or on one
+/// of DISKS that has another name since that disk is gone.
+fn was_on_missing(name: &str, missing: &[String], disks: &Disks<'_>) -> bool {
+    let number = |n: &str| {
+        let digits = n.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        n[digits..].to_string()
+    };
+    let missing: Vec<&str> = missing
+        .iter()
+        .map(|p| p.strip_prefix("/dev/").unwrap_or(p))
+        .collect();
+    if let Some((kind, _)) = name.split_once('/') {
+        // The installer numbers a disk's labels alike: gpt/swap1, gpt/zfs1.
+        let n = number(name);
+        return !n.is_empty()
+            && missing
+                .iter()
+                .any(|m| m.split_once('/').is_some_and(|(k, _)| k == kind) && number(m) == n);
+    }
+    let Some((_, disk, _)) = parts_of(name) else {
+        return false;
+    };
+    let moved = || {
+        let all = disks.seen.iter().zip(&disks.own);
+        all.into_iter()
+            .any(|((d, _, _), own)| d.name != disk && own.iter().any(|o| o == disk))
+    };
+    !missing.is_empty()
+        && (missing
+            .iter()
+            .any(|m| parts_of(m).is_some_and(|(_, d, _)| d == disk))
+            || moved())
+}
+
 /// What each device name in the system's FSTAB and of its MOUNTS in the tree
 /// is on the disks here (SEEN, WHOLE; KEPT of them are in the dump), told
 /// for sure: a disk's name may be another one than when the system itself
@@ -1038,8 +1130,9 @@ fn known_names(
 /// sure, by name: its device isn't here, is another one than what the tree
 /// has at that place, or may be; and every device mounted where fstab has
 /// nothing.  Not for a noauto line, nor for a failok one whose device isn't
-/// here: those have no device then.
-pub(super) fn names(
+/// here: those have no device then.  Nor for swap that was on a disk which one
+/// of the PC's pools lacks (`was_on_missing`; a warning says so).
+pub(crate) fn names(
     sys: &Sys,
     fstab: &[FstabEntry],
     mounts: &[FstabEntry],
@@ -1066,6 +1159,7 @@ pub(super) fn names(
     let root = root(fstab).filter(|s| Some(s) == root(mounts).as_ref());
     let at = root.as_ref().and_then(|s| disks.here(s));
     disks.own = known_names(seen, whole, root.as_deref().zip(at));
+    let missing = missing_devices(seen, whole);
     let mut whys: Vec<String> = Vec::new();
     // Whether one of them is about what a name stands for.
     let mut naming = false;
@@ -1123,6 +1217,15 @@ pub(super) fn names(
             (Ok(d), Some(m)) if disks.here(&m.spec) == *d => None,
             (_, Some(m)) => Some(format!("what is mounted at {tree}{place} is {}", m.spec)),
         };
+        let explained = || was_on_missing(name, &missing, &disks) && short_of_a_disk(sys);
+        if let Some(why) = why.as_ref().filter(|_| swap && explained()) {
+            // (The system starts without it too.)
+            sys.warn(format!(
+                "fstab's {line} has no device in the dump, as a ZFS pool here lacks a disk: {why}"
+            ));
+            out.push((e.spec.clone(), None));
+            continue;
+        }
         if let Some(why) = why {
             whys.push(format!("{line}: {why}"));
             naming |= !matches!(dev, Ok(Some(_))) || at.is_some();
@@ -1158,7 +1261,7 @@ pub(super) fn names(
 /// Why this system can't be described from outside yet: GELI on one of its
 /// disks (SEEN; WHOLE: what is on each without a table), or GELI swap.
 /// (docs/design/freebsd-stick-backup.md, step 8.)
-pub(super) fn geli_refusal(
+pub(crate) fn geli_refusal(
     seen: &Seen,
     whole: &[Vec<Content>],
     kept: &[String],

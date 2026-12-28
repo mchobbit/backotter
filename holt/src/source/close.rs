@@ -8,6 +8,7 @@
 
 use super::host::Host;
 use super::state::{State, Step};
+use crate::fsstat::Mounted;
 use crate::mounts::{mount_point, parse_mountinfo};
 use crate::sys::dm_escaped;
 
@@ -17,7 +18,7 @@ const POOL_EXPORT_TRIES: u32 = 5;
 /// Whether TARGET is a mount point here (this namespace's mountinfo),
 /// however its slashes are.  No link in it is followed: one of the installed
 /// system's may lead to a mount that isn't TARGET's.
-pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
+pub fn is_mounted<H: Host + ?Sized>(h: &H, target: &str) -> bool {
     let target = mount_point(target);
     h.read("/proc/self/mountinfo")
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
@@ -101,7 +102,13 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             // exported it.  So a busy pool gets up to 5 tries, a second apart
             // after udev settles, as load's export (and OpenZFS's own tests).
             let argv = ["zpool", "export", pool.as_str()];
+            // (FreeBSD's zpool export says nothing and waits, as long as a
+            // program has one of the pool's volumes open.)
+            if let Some(by) = h.held_by(&format!("/dev/zvol/{pool}")) {
+                return Err(format!("a volume of the pool {pool} is {by}"));
+            }
             let mut tries = 0;
+            let mounted = pool_mounts(h, pool)?;
             loop {
                 let here = h.run(&["zpool", "list", "-H", "-o", "guid", pool]);
                 if !here.ok() {
@@ -128,6 +135,12 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
                     ));
                     return Ok(());
                 }
+                if !mounted.is_empty() {
+                    return Err(format!(
+                        "something of the pool {pool} is still mounted: {}.  Unmount it first (umount PLACE)",
+                        mounted.join(", ")
+                    ));
+                }
                 let o = h.run(&argv);
                 if o.ok() {
                     return Ok(());
@@ -142,13 +155,71 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             }
         }
         Step::Mount { target } => {
-            if is_mounted(h, target) {
-                run(&["umount", target])
-            } else {
-                Ok(())
+            if !h.mounted(target)? {
+                return Ok(());
             }
+            run(&["umount", target]).map_err(|e| match h.held_by(target) {
+                Some(by) => format!("{e} ({by})"),
+                None => e,
+            })
         }
+        Step::MountOf {
+            target,
+            source,
+            fsid,
+        } => undo_mount(h, target, source, fsid),
     }
+}
+
+/// Unmounts SOURCE, mounted at TARGET as FSID (empty: an open that was killed
+/// didn't get to record it), and nothing else that is mounted there.
+fn undo_mount(h: &dyn Host, target: &str, source: &str, fsid: &str) -> Result<(), String> {
+    let at = mount_point(target);
+    let there = || -> Result<Vec<Mounted>, String> {
+        let all = h.mount_table()?.into_iter();
+        Ok(all.filter(|m| m.target == at).collect())
+    };
+    let ours = |m: &Mounted| m.source == source && (fsid.is_empty() || m.fsid == fsid);
+    let now = there()?;
+    if !now.iter().any(ours) {
+        return Ok(());
+    }
+    if let Some(over) = now.last().filter(|m| !ours(m)) {
+        return Err(format!(
+            "{} was mounted over it there: unmount that first ({})",
+            over.source,
+            super::shell_words(&["umount", target])
+        ));
+    }
+    let argv = ["umount", target];
+    let o = h.run(&argv);
+    if !o.ok() {
+        let e = format!("{}: {}", super::shell_words(&argv), o.why());
+        return Err(match h.held_by(target) {
+            Some(by) => format!("{e} ({by})"),
+            None => e,
+        });
+    }
+    if there()?.iter().any(ours) {
+        return Err(format!("{source} is still mounted at {target}"));
+    }
+    Ok(())
+}
+
+/// Where something of the open POOL is mounted, or on one of its volumes: by
+/// a person, once the open's own mounts are gone.  `zpool export` would
+/// unmount it, wherever it is.
+fn pool_mounts(h: &dyn Host, pool: &str) -> Result<Vec<String>, String> {
+    let of = |m: &Mounted| {
+        let name = m.source.strip_prefix("/dev/zvol/").unwrap_or(&m.source);
+        let volume = name.len() < m.source.len();
+        name.strip_prefix(pool)
+            .is_some_and(|r| r.is_empty() || r.starts_with(['/', '@']))
+            && (volume || m.fstype == "zfs")
+    };
+    let all = h.mount_table()?;
+    let of = all.iter().filter(|m| of(m));
+    Ok(of.map(|m| format!("{} at {}", m.source, m.target)).collect())
 }
 
 /// The md arrays (kernel names, `md127` or `md_home`) holding any of
@@ -225,7 +296,7 @@ pub fn mount_roots(steps: &[Step]) -> Vec<String> {
     let targets: Vec<&String> = steps
         .iter()
         .filter_map(|s| match s {
-            Step::Mount { target } => Some(target),
+            Step::Mount { target } | Step::MountOf { target, .. } => Some(target),
             _ => None,
         })
         .collect();

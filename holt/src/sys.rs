@@ -204,7 +204,11 @@ pub(crate) const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current
 
 impl Runner for RealRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-        self.run_env(prog, args, &[])
+        let ask = || self.run_env(prog, args, &[]);
+        if (prog, args) == ("mount", &["-p"]) {
+            return crate::fsstat::mount_p(ask);
+        }
+        ask()
     }
 
     fn run_env(&self, prog: &str, args: &[&str], env: &[(&str, &str)]) -> Option<String> {

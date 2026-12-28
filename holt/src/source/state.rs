@@ -32,6 +32,14 @@ pub enum Step {
     Pool { pool: String, id: String },
     /// A read-only mount; `umount`.
     Mount { target: String },
+    /// `FreeBSD`'s (`super::freebsd`), which says what was mounted there: the
+    /// close undoes that very mount, and no other at the same place.  FSID is
+    /// the kernel's ID of it, empty until it is mounted.
+    MountOf {
+        target: String,
+        source: String,
+        fsid: String,
+    },
 }
 
 impl Step {
@@ -56,6 +64,15 @@ impl Step {
             Self::Mount { target } => Obj::new()
                 .set("kind", "mount")
                 .set("target", target.as_str()),
+            Self::MountOf {
+                target,
+                source,
+                fsid,
+            } => Obj::new()
+                .set("kind", "mount")
+                .set("target", target.as_str())
+                .set("source", source.as_str())
+                .set("fsid", fsid.as_str()),
         }
         .build()
     }
@@ -86,8 +103,15 @@ impl Step {
                 pool: s("pool")?,
                 id: s("id").unwrap_or_default(),
             },
-            "mount" => Self::Mount {
-                target: s("target")?,
+            "mount" => match s("source") {
+                Some(source) => Self::MountOf {
+                    target: s("target")?,
+                    source,
+                    fsid: s("fsid").unwrap_or_default(),
+                },
+                None => Self::Mount {
+                    target: s("target")?,
+                },
             },
             _ => return None,
         })
@@ -107,6 +131,7 @@ impl Step {
             Self::Dm { name } => format!("dmsetup remove {name}"),
             Self::Pool { pool, .. } => format!("zpool export {pool}"),
             Self::Mount { target } => format!("umount {target}"),
+            Self::MountOf { target, .. } => super::shell_words(&["umount", target]),
         }
     }
 }
@@ -135,6 +160,10 @@ pub struct State {
     /// the altroot mounts them for itself (`super::view::enter`).  Empty on
     /// every other system.
     pub view: Vec<View>,
+    /// The open that wrote this hasn't finished (FreeBSD's, `super::freebsd`):
+    /// with nobody holding the lock it was killed, and the next open closes
+    /// what it left.
+    pub opening: bool,
     pub steps: Vec<Step>,
 }
 
@@ -313,6 +342,7 @@ impl State {
                         .collect::<Vec<_>>()
                 }),
             )
+            .set_some("opening", self.opening.then_some(true))
             .set(
                 "steps",
                 self.steps.iter().map(Step::to_json).collect::<Vec<_>>(),
@@ -357,6 +387,7 @@ impl State {
             tree_esps: tree_esps_of(&v),
             tree_bes: tree_bes_of(&v),
             view: view_of(&v),
+            opening: v.get_bool("opening") == Some(true),
             steps,
         }))
     }

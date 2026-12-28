@@ -77,6 +77,17 @@ pub fn parse_list(text: &str) -> Vec<Attached> {
 /// `NAME="value"` lines of loader.conf or rc.conf (the last one wins), with
 /// comments and blank lines left out.
 pub fn parse_conf(text: &str) -> Vec<(String, String)> {
+    conf_lines(text, "_")
+}
+
+/// `parse_conf` for the loader's files, whose names have dots too
+/// (`vfs.root.mountfrom`).
+pub(super) fn parse_loader_conf(text: &str) -> Vec<(String, String)> {
+    conf_lines(text, "_.-")
+}
+
+/// `NAME="value"` lines, with letters, digits and what is in ALSO in the names.
+fn conf_lines(text: &str, also: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for l in text.lines() {
         let l = l.trim();
@@ -87,7 +98,7 @@ pub fn parse_conf(text: &str) -> Vec<(String, String)> {
             continue;
         };
         let k = k.trim();
-        if k.is_empty() || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        if k.is_empty() || !k.bytes().all(|c| c.is_ascii_alphanumeric() || also.as_bytes().contains(&c)) {
             continue;
         }
         let v = v.trim();
@@ -3408,6 +3419,43 @@ pub(crate) mod tests {
             ),
         );
         v
+    }
+
+    /// A place with a space or an accent is unmounted at the end too: `mount
+    /// -p` can't show it, `mount` does (its words are FreeBSD 15.1's).
+    #[test]
+    fn close_finds_names_with_a_space_or_an_accent() {
+        const SAID: &str = "/dev/ufs/STICK on / (ufs, local, read-only)\nzroot/ROOT/default on /mnt/bko-target (zfs, local, noatime, nfsv4acls)\nzroot/My Files on /mnt/bko-target/files (zfs, local, nfsv4acls)\nzroot/books on /mnt/bko-target/Bücher é (zfs, local, nfsv4acls)\n/dev/vtbd1p1 on /mnt/bko-target/My Disk (1) (ufs, local, soft-updates)\n/tmp/c on /mnt/bko-target2 (nullfs, local)\n";
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/freebsd15/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let script = |v: Value| {
+            let b = plan(v, &[]);
+            let close = b.stage(crate::load::Stage::Close);
+            let sh = close.iter().find(|c| c.argv[0] == "sh").unwrap();
+            sh.argv[2].clone()
+        };
+        // Without such a name the words are the old ones.
+        assert!(script(j(&text)).starts_with("mount -p | "));
+        let mut v = j(&text);
+        let mounts = at_mut(&mut v, &["storage", "mounts"]);
+        let one = j(r#"{"target": "/My Disk (1)", "source": "/dev/vtbd1p1", "fstype": "ufs", "options": "rw", "device": null}"#);
+        mounts.as_array_mut().unwrap().push(one);
+        let run = format!(
+            "mount() {{ cat <<'X'\n{SAID}X\n}}\numount() {{ echo \"<$1>\"; }}\n{}",
+            script(v)
+        );
+        let o = std::process::Command::new("sh")
+            .args(["-c", &run])
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            "</mnt/bko-target/files>\n</mnt/bko-target/My Disk (1)>\n</mnt/bko-target/Bücher é>\n</mnt/bko-target>\n"
+        );
     }
 
     fn plan(v: Value, args: &[&str]) -> crate::load::commands::Built {

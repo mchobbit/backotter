@@ -30,6 +30,7 @@ pub mod easyos;
 pub(crate) mod efi;
 pub mod fatfs;
 pub mod fsprofiles;
+pub mod fsstat;
 pub mod json;
 pub(crate) mod keyboard;
 pub mod keylink;

@@ -8245,6 +8245,11 @@ impl Builder<'_> {
                 }
                 continue;
             }
+            // An OpenZFS that says "on" means attributes in directories, and
+            // one that means `sa` by it (2.4) says "sa": so "on" is `dir`, by
+            // the name that both know.  (illumos' has on and off alone.)
+            let openzfs = self.fam.is_none_or(crate::other::Family::on_linux) || self.fam == Some(crate::other::Family::FreeBsd);
+            let val = if k == "xattr" && val == "on" && openzfs { "dir".into() } else { val };
             out.push((k.clone(), val));
         }
         // Properties set only when a dataset is made, which `zfs get -s

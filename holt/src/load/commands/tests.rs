@@ -25520,6 +25520,18 @@ fn a_pools_user_properties_are_set_once_it_is_made() {
     assert!(create < set, "{w}");
 }
 
+/// BSD night Z's n68: MidnightBSD's OpenZFS 2.1 calls xattr=dir "on", and the
+/// rescue system's 2.4 takes "on" for `sa`: the dataset came back so.
+#[test]
+fn xattr_on_is_attributes_in_directories() {
+    let v = freebsd_zfs_with(&[], &[("zroot/on", &[], &[("xattr", "on")]), ("zroot/sa", &[], &[("xattr", "sa")]), ("zroot/off", &[], &[("xattr", "off")])]);
+    let f = words(&freebsd_plan(&v), Stage::Format);
+    for (ds, want) in [("zroot/on", "xattr=dir"), ("zroot/sa", "xattr=sa"), ("zroot/off", "xattr=off")] {
+        let l = f.lines().find(|l| l.starts_with("zfs create") && l.ends_with(ds)).unwrap_or_else(|| panic!("{ds}: {f}"));
+        assert!(l.contains(want), "{l}");
+    }
+}
+
 /// No mount of the source leads out of the target.
 #[test]
 fn a_freebsd_mount_with_a_dotdot_is_refused() {

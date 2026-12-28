@@ -259,8 +259,12 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
     let disks = storage.arr_at(&["disks"]);
     disks
         .iter()
-        .flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"])))
-        .filter_map(|d| {
+        .flat_map(|d| {
+            let disk = d.get_str("name").unwrap_or_default();
+            let parts = std::iter::once(d).chain(d.arr_at(&["partitions"]));
+            parts.map(move |x| (disk, x))
+        })
+        .filter_map(|(disk, d)| {
             let dev = d.get_str("name")?;
             let mut c = d.get("content")?;
             let geli = d.get("geli").filter(|_| c.get_str("type") == Some("geli"));
@@ -274,8 +278,19 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
             let files =
                 ty == "ufs" || foreign || ty == "vfat" && !crate::load::unbacked::is_esp(d);
             let ours = shut || known && files;
-            // (On a mirror's disk, its UFS is the mirror's: `unplaced`.)
-            let holds = |m: &Value| m.arr_at(&["stands_on"]).iter().any(|x| x.as_str() == Some(dev));
+            // (On a mirror's disk, its UFS is the mirror's: `unplaced`.  A
+            // mirror of whole disks has the table in it: gm0p1 is the p1 of
+            // each.  One of partitions stands on those and on their disks.)
+            let holds = |m: &Value| {
+                let on = m.arr_at(&["stands_on"]).iter().filter_map(Value::as_str);
+                let on: Vec<&str> = on.collect();
+                let part_of = |x: &&str| x.strip_prefix(disk).is_some_and(|p| p.starts_with(['p', 's']));
+                let whole = on.contains(&disk) && !on.iter().any(part_of);
+                let from = m.get_str("source").unwrap_or_default();
+                let part = dev.strip_prefix(disk).unwrap_or_default();
+                on.contains(&dev)
+                    || whole && (!from.starts_with("/dev/mirror/") || from.ends_with(part))
+            };
             if mounts.iter().any(holds) {
                 return None;
             }
@@ -1184,3 +1199,11 @@ mod tests {
         );
     }
 }
+        // One of whole disks, with the GPT in it: its partition's.
+        let whole = |from: &str| storage(&format!(r#", "source": "{from}", "stands_on": ["vtbd1", "vtbd0"]"#));
+        assert!(unmounted(&whole("/dev/mirror/gm0p3")).is_empty());
+        assert!(unmounted(&whole("/dev/ufs/root")).is_empty());
+        assert_eq!(unmounted(&whole("/dev/mirror/gm0p2")).len(), 1);
+        // Another partition's mirror stands on that disk too.
+        let other = r#", "source": "/dev/ufs/root", "stands_on": ["vtbd0p2", "vtbd0"]"#;
+        assert_eq!(unmounted(&storage(other)).len(), 1);

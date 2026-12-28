@@ -671,15 +671,8 @@ impl Builder<'_> {
         let fs_flag = if self.illumos() { "-F" } else { "-t" };
         let mut out: Vec<(String, Cmd)> = Vec::new();
         let mut done: Vec<(String, String)> = Vec::new();
-        for b in self.layout.arr(&["storage", "backup_sources"]).to_vec() {
-            let (Some(path), Some(ds)) = (s(&b, "path"), s(&b, "source")) else {
-                continue;
-            };
-            if s(&b, "fstype").as_deref() != Some("zfs")
-                || b.get("from").is_none_or(Value::is_null)
-                || path == "/"
-                || !path.starts_with('/')
-            {
+        for (path, ds) in self.legacy_sources() {
+            if path == "/" || !path.starts_with('/') {
                 continue;
             }
             if self.dataset_mountpoint(&ds).as_deref() != Some("legacy")
@@ -717,6 +710,34 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// Whether a later mount hid what the `FreeBSD` source had of SOURCE, a
+    /// device or a dataset, at AT (`freebsd::hidden_mounts`): what the backup
+    /// has there is the other's, so it isn't mounted there for the restore.
+    pub(crate) fn was_hidden(&self, source: &str, at: &str) -> bool {
+        self.fam == Some(crate::other::Family::FreeBsd)
+            && crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]))
+                .iter()
+                .any(|(m, _)| s(m, "source").as_deref() == Some(source) && s(m, "target").as_deref() == Some(at))
+    }
+
+    /// (Path, dataset) of the ZFS file systems the backup has at the path
+    /// the source had them mounted at: the dump's backup sources, or on
+    /// `FreeBSD`, whose dump lists none, its mounts (fstab's `zroot/data
+    /// /data zfs`, a jail's, one mounted by hand).  Not a mounted snapshot
+    /// (`zroot/data@old`), which is no dataset to restore into.
+    pub(crate) fn legacy_sources(&self) -> Vec<(String, String)> {
+        let of = |v: &Value, path: &str| Some((s(v, path)?, s(v, "source")?));
+        let zfs = |v: &&Value| s(v, "fstype").as_deref() == Some("zfs");
+        if self.fam == Some(crate::other::Family::FreeBsd) {
+            let mounts = self.layout.arr(&["storage", "mounts"]);
+            let seen = |(p, ds): &(String, String)| !ds.contains('@') && !self.was_hidden(ds, p);
+            return mounts.iter().filter(zfs).filter_map(|m| of(m, "target")).filter(seen).collect();
+        }
+        let sources = self.layout.arr(&["storage", "backup_sources"]);
+        let from = |b: &&Value| b.get("from").is_some_and(|f| !f.is_null());
+        sources.iter().filter(zfs).filter(from).filter_map(|b| of(b, "path")).collect()
     }
 
     /// Whether this layout's BEs come back filled (it has BE sources, or
@@ -915,6 +936,19 @@ impl Builder<'_> {
                 roots.join(" and ")
             )
         }))
+    }
+
+    /// Where the source had the dataset DS mounted, when that isn't at its
+    /// mountpoint MP: a jail's (its mountpoint is a path in the jail), a boot
+    /// environment's by `bectl mount`, one mounted by hand.  Also a jailed
+    /// one's at MP: `zfs mount` refuses those outside a jail.
+    pub(crate) fn mounted_elsewhere(&self, ds: &Value, mp: &str) -> Option<String> {
+        let name = s(ds, "name")?;
+        let jailed = ds.at(&["properties", "jailed", "value"]).or_else(|| ds.at(&["properties", "zoned", "value"]));
+        let jailed = jailed.and_then(Value::as_str) == Some("on");
+        let at: Vec<String> = self.legacy_sources().into_iter().filter(|(_, d)| *d == name).map(|(p, _)| p).collect();
+        let first = at.iter().find(|p| *p == mp).or_else(|| at.first())?;
+        (first.starts_with('/') && first != "/" && (jailed || first != mp)).then(|| first.clone())
     }
 
     /// The datasets whose readonly=on was held back, made read-only again:

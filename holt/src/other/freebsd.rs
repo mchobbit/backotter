@@ -628,6 +628,41 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     on
 }
 
+/// The disks' and pools' mounts of MOUNTS (`storage.mounts`, in `mount -p`'s
+/// order, the oldest first) that a later one hides, mounted at the same place
+/// or on a directory above it, each with the one that hides it.  (A nullfs or
+/// unionfs over one may show its files: not said.)
+pub(crate) fn hidden_mounts(mounts: &[Value]) -> Vec<(&Value, &Value)> {
+    let ty = |m: &Value| m.get_str("fstype").unwrap_or_default().to_string();
+    let at = |m: &Value| m.get_str("target").unwrap_or_default().trim_end_matches('/').to_string();
+    let over = |t: &str, x: &Value| {
+        let up = at(x);
+        !up.is_empty() && t.strip_prefix(&up).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    let mut out = Vec::new();
+    for (i, m) in mounts.iter().enumerate() {
+        let (t, source) = (at(m), m.get_str("source").unwrap_or_default());
+        if !matches!(ty(m).as_str(), "zfs" | "ufs" | "msdosfs" | "ext2fs") || t.is_empty() || source.contains('@') {
+            continue;
+        }
+        let by = mounts[i + 1..].iter().rfind(|x| !matches!(ty(x).as_str(), "nullfs" | "unionfs") && over(&t, x));
+        out.extend(by.map(|x| (m, x)));
+    }
+    out
+}
+
+/// What the dump warns, and load says, of one of `hidden_mounts`.
+pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
+    let g = |v: &Value, k: &str| v.get_str(k).unwrap_or_default().to_string();
+    format!(
+        "{}, mounted at {}, was hidden when the dump was made by {}, mounted at {} after it: the backup has none of its files, and a restore makes it empty (to have them, unmount what hides it, then dump and back up again)",
+        g(m, "source"),
+        g(m, "target"),
+        g(by, "source"),
+        g(by, "target")
+    )
+}
+
 /// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
 /// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
 /// device (`unknown_vdevs`, load's own check).
@@ -1075,6 +1110,14 @@ pub fn report_only(
         &out_pools,
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
+    // (Said now, while the source is there to mount them.)
+    let root = mount_list.iter().find(|m| m.file == "/" && m.vfstype == "zfs").map(|m| m.spec.as_str());
+    for w in crate::report::unmounted_data(zfs.arr_at(&["tools", "datasets"]), root) {
+        sys.warn(w);
+    }
+    for h in hidden_mounts(&mounts_json) {
+        sys.warn(hidden_text(h));
+    }
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)

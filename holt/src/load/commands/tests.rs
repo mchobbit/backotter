@@ -25241,3 +25241,107 @@ fn zfs_counts_of_a_limit_are_not_set() {
     assert_eq!(l, "zfs create -u -o filesystem_limit=5 -o snapshot_limit=7 zroot/lim");
 }
 
+/// BSD night Z: a `FreeBSD` dump lists no backup sources, so a legacy dataset
+/// was never mounted for the restore: its files went into the directory below
+/// it, and the restored system mounted the empty dataset over them.
+#[test]
+fn a_freebsd_legacy_dataset_is_mounted_where_the_source_had_it() {
+    let mut v = freebsd_zfs_with(
+        &[("/leg", "zroot/leg"), ("/jail/x/data", "zroot/byhand"), ("/old", "zroot/leg@old")],
+        &[
+            ("zroot/leg", &[("mountpoint", "legacy")], &[("mountpoint", "legacy")]),
+            ("zroot/byhand", &[("mountpoint", "legacy")], &[("mountpoint", "legacy")]),
+            ("zroot/idle", &[("mountpoint", "legacy"), ("mounted", "no")], &[("mountpoint", "legacy")]),
+        ],
+    );
+    let fstab = at_mut(&mut v, &["storage", "fstab"]).as_array_mut().unwrap();
+    for (ds, at) in [("zroot/leg", "/leg"), ("zroot/idle", "/idle")] {
+        fstab.push(crate::json::Obj::new().set("spec", ds).set("file", at).set("type", "zfs").set("options", "rw").set("resolves_to", Value::Null).build());
+    }
+    let b = freebsd_plan(&v);
+    let m = words(&b, Stage::Mount);
+    for l in ["mount -t zfs zroot/leg /mnt/bko-target/leg", "mount -t zfs zroot/byhand /mnt/bko-target/jail/x/data"] {
+        assert_eq!(m.lines().filter(|x| *x == l).count(), 1, "{l}: {m}");
+    }
+    assert!(!m.contains("leg@old") && !m.contains("zroot/idle"), "{m}");
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("fstab's ")).collect();
+    assert_eq!(said, ["fstab's /idle is the ZFS dataset zroot/idle, which wasn't mounted there when the dump was made; not mounted for the restore"]);
+}
+
+/// BSD night Z: load says which datasets a `FreeBSD` backup lacks, however
+/// little they hold, and the boot environments apart.
+#[test]
+fn a_freebsd_dataset_that_was_not_mounted_is_said() {
+    let v = freebsd_zfs_with(&[], &[
+        ("zroot/conf", &[("mounted", "no"), ("referenced", "106496")], &[]),
+        ("zroot/empty", &[("mounted", "no"), ("referenced", "98304")], &[]),
+        ("zroot/ROOT/old", &[("mounted", "no"), ("referenced", "1610612736"), ("canmount", "noauto"), ("mountpoint", "/")], &[]),
+    ]);
+    let b = freebsd_plan(&v);
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("ZFS ")).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains(": zroot/conf (104 KiB); they are made empty"), "{said:?}");
+    assert!(said[1].starts_with("ZFS boot environments that weren't the running one") && said[1].contains(": zroot/ROOT/old (1.5 GiB);"), "{said:?}");
+}
+
+/// BSD night Z: a dataset the source had mounted by a jail, by `bectl mount`
+/// or by hand is mounted for the restore where the backup has its files, and
+/// one it had unmounted isn't mounted at all: `zfs mount` refuses a jailed
+/// one ("dataset is exported to a local zone"), after the wipe, and what the
+/// backup has of the directory under an unmounted one went into it.
+#[test]
+fn freebsd_datasets_are_mounted_where_the_source_had_them() {
+    let v = freebsd_zfs_with(
+        &[("/jails/web/data", "zroot/jdata"), ("/by/hand", "zroot/moved"), ("/tmp/be_mount.x", "zroot/ROOT/old"), ("/plain", "zroot/plain"), ("/same", "zroot/same")],
+        &[
+            ("zroot/jdata", &[("mountpoint", "/data")], &[("jailed", "on"), ("mountpoint", "/data")]),
+            ("zroot/idle", &[("mountpoint", "/idle"), ("mounted", "no")], &[("jailed", "on"), ("mountpoint", "/idle")]),
+            ("zroot/moved", &[("mountpoint", "/right")], &[("mountpoint", "/right")]),
+            ("zroot/ROOT/old", &[("mountpoint", "/"), ("canmount", "noauto")], &[("canmount", "noauto")]),
+            ("zroot/plain", &[("mountpoint", "/plain")], &[]),
+            ("zroot/same", &[("mountpoint", "/same")], &[("jailed", "on")]),
+        ],
+    );
+    let m = words(&freebsd_plan(&v), Stage::Mount);
+    for l in [
+        "mount -t zfs zroot/jdata /mnt/bko-target/jails/web/data",
+        "mount -t zfs zroot/moved /mnt/bko-target/by/hand",
+        "mount -t zfs zroot/ROOT/old /mnt/bko-target/tmp/be_mount.x",
+        "zfs mount zroot/plain",
+        "mount -t zfs zroot/same /mnt/bko-target/same",
+        "zfs mount zroot/ROOT/default",
+    ] {
+        assert_eq!(m.lines().filter(|x| *x == l).count(), 1, "{l}: {m}");
+    }
+    assert!(!m.contains("zroot/idle") && !m.contains("zfs mount zroot/moved") && !m.contains("zfs mount zroot/ROOT/old"), "{m}");
+}
+
+/// BSD night Z: a dataset that a file system mounted after it hid (a UFS with
+/// `late` in fstab, on a directory above it).  The backup has what hid it at
+/// its path; mounted for the restore, the dataset would take those files.
+#[test]
+fn a_freebsd_mount_that_another_hid_is_said_and_not_filled() {
+    let mut v = freebsd_zfs_with(
+        &[("/over", "zroot/over"), ("/over/ufs/in", "zroot/in"), ("/twice", "zroot/first"), ("/twice", "zroot/then"), ("/overt", "zroot/beside")],
+        &[
+            ("zroot/over", &[("mountpoint", "/over")], &[]),
+            ("zroot/in", &[("mountpoint", "/over/ufs/in")], &[]),
+            ("zroot/first", &[("mountpoint", "/twice")], &[]),
+            ("zroot/then", &[("mountpoint", "/twice")], &[]),
+            ("zroot/beside", &[("mountpoint", "/overt")], &[]),
+        ],
+    );
+    let ms = at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap();
+    for (at, source, ty) in [("/over/ufs", "/dev/ufs/extra", "ufs"), ("/over", "/usr", "nullfs")] {
+        ms.push(crate::json::Obj::new().set("target", at).set("source", source).set("fstype", ty).set("options", "rw").build());
+    }
+    let b = freebsd_plan(&v);
+    let m = words(&b, Stage::Mount);
+    for (ds, times) in [("zroot/over", 1), ("zroot/in", 0), ("zroot/first", 0), ("zroot/then", 1), ("zroot/beside", 1)] {
+        assert_eq!(m.lines().filter(|l| *l == format!("zfs mount {ds}")).count(), times, "{ds}: {m}");
+    }
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.contains("was hidden when")).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("zroot/in, mounted at /over/ufs/in, was hidden when the dump was made by /dev/ufs/extra, mounted at /over/ufs after it"), "{said:?}");
+    assert!(said[1].starts_with("zroot/first, mounted at /twice, was hidden when the dump was made by zroot/then"), "{said:?}");
+}

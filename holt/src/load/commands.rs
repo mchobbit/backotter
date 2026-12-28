@@ -11384,6 +11384,17 @@ impl Builder<'_> {
     /// where the dump lists its backup sources (older ones don't) and has
     /// none for the dataset.
     fn unmounted_note(&mut self) {
+        // FreeBSD's dump lists no backup sources: its backup has what is
+        // mounted, and the dump warned of the same datasets.
+        if self.fam == Some(crate::other::Family::FreeBsd) {
+            self.notes.extend(crate::report::unmounted_data(
+                self.layout.arr(&["storage", "zfs", "tools", "datasets"]),
+                self.booted_zfs_root().as_deref(),
+            ));
+            let hidden = crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]));
+            self.notes.extend(hidden.into_iter().map(crate::other::freebsd::hidden_text));
+            return;
+        }
         let Some(sources) = self
             .layout
             .v
@@ -12095,6 +12106,9 @@ impl Builder<'_> {
                 self.skipped_line_problems(fstab, e, &file, &ty);
                 continue;
             }
+            if self.was_hidden(&s(e, "spec").unwrap_or_default(), &file) {
+                continue; // (Said: `unmounted_note`.)
+            }
             // FreeBSD: mounted where the source had it, below a link's
             // target (fstab_real_mount_point).
             let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
@@ -12131,6 +12145,14 @@ impl Builder<'_> {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
                     ));
+                } else if ty == "zfs" && !legacy_source && self.fam == Some(crate::other::Family::FreeBsd) {
+                    // (`legacy_mounts` has those the source had mounted.)
+                    let ds = s(e, "spec").unwrap_or_default();
+                    if !self.legacy_sources().contains(&(file.clone(), ds.clone())) {
+                        self.notes.push(format!(
+                            "fstab's {file} is the ZFS dataset {ds}, which wasn't mounted there when the dump was made; not mounted for the restore"
+                        ));
+                    }
                 } else if !legacy_source {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) isn't on the layout's disks; not mounted"
@@ -12412,6 +12434,20 @@ impl Builder<'_> {
                 || (mp == "/" && illumos_root.as_ref().is_some_and(|r| *r != name))
             {
                 continue;
+            }
+            // FreeBSD: mounted where the source had it, and not at all where
+            // it had it unmounted (load/zfs_be.rs).
+            if self.fam == Some(crate::other::Family::FreeBsd) && mp != "legacy" {
+                if s(&ds, "mounted").as_deref() == Some("no") || self.was_hidden(&name, &mp) {
+                    continue;
+                }
+                if let Some(at) = self.mounted_elsewhere(&ds, &mp) {
+                    let dir = format!("{target}{at}");
+                    let c = Cmd::new(&["mount", "-t", "zfs", &self.zname(&name), &dir]);
+                    ms.push((at.clone(), c.why(format!("where the source had it mounted when the dump was made, and so where the backup has its files; the restored system mounts it by its own settings (mountpoint={mp})"))));
+                    out_mkdir.push(dir);
+                    continue;
+                }
             }
             if let Some(top) = not_root
                 .iter()

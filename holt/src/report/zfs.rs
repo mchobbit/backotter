@@ -182,6 +182,65 @@ fn clone_key_warnings(sys: &Sys, datasets: &[Value]) {
     }
 }
 
+/// What a backup of the mounted file systems lacks of DATASETS (`zfs list`'s,
+/// as the dump has them), as a sentence each for the dump's warnings and
+/// load's notes: the file systems that aren't mounted and hold something, and
+/// apart from them the boot environments beside ROOT, the booted one's
+/// dataset, which load makes too, but which can't be started then.  One holds
+/// something when ZFS counts files in it (`objects`, report/zfs_rules.rs) or,
+/// where that isn't known (its key isn't loaded, an old pool), when it refers
+/// to more than the pool's emptiest file system does: an empty one refers to
+/// as much as any other empty one of its pool (96 KiB with an ashift of 12,
+/// more on a raidz).
+pub(crate) fn unmounted_data(datasets: &[Value], root: Option<&str>) -> Vec<String> {
+    let pool = |n: &str| n.split('/').next().unwrap_or_default().to_string();
+    let fs = |d: &&Value| d.get_str("type") == Some("filesystem");
+    let refers = |d: &Value| d.get("referenced").and_then(Value::as_u64);
+    let mut least: BTreeMap<String, u64> = BTreeMap::new();
+    for d in datasets.iter().filter(fs) {
+        if let (Some(n), Some(r)) = (d.get_str("name"), refers(d)) {
+            least.entry(pool(n)).and_modify(|l| *l = r.min(*l)).or_insert(r);
+        }
+    }
+    // (zroot/ROOT/default's, never a pool's own dataset's.)
+    let beside = root.and_then(|r| r.rsplit_once('/')).filter(|(up, _)| up.contains('/'));
+    let is_be = |n: &str| {
+        beside.is_some_and(|(up, _)| n.strip_prefix(up).is_some_and(|r| r.starts_with('/')))
+            && root.is_some_and(|r| !n.strip_prefix(r).is_some_and(|x| x.is_empty() || x.starts_with('/')))
+    };
+    let (mut data, mut bes) = (Vec::new(), Vec::new());
+    for d in datasets.iter().filter(fs).filter(|d| d.get_str("mounted") == Some("no")) {
+        let (Some(n), Some(r)) = (d.get_str("name"), refers(d)) else {
+            continue;
+        };
+        // (An empty one's two: its top directory and one of ZFS's own.)
+        let holds = d.get("objects").and_then(Value::as_u64).map(|n| n > 2);
+        if holds.unwrap_or(r > least.get(&pool(n)).copied().unwrap_or(0).min(1 << 20)) {
+            let to = if is_be(n) { &mut bes } else { &mut data };
+            to.push(format!("{n} ({})", crate::report::human(r)));
+        }
+    }
+    let list = |v: &[String]| {
+        let more = v.len().saturating_sub(10);
+        let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+        format!("{}{more}", v[..v.len().min(10)].join(", "))
+    };
+    let mut out = Vec::new();
+    if !data.is_empty() {
+        out.push(format!(
+            "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}; they are made empty (mount them, or load their keys and mount them, and dump and back up again to have them)",
+            list(&data)
+        ));
+    }
+    if !bes.is_empty() {
+        out.push(format!(
+            "ZFS boot environments that weren't the running one when the dump was made, so the backup has none of their files: {}; they are made empty, so none of them can be started (to have one, start it, and dump and back up that too)",
+            list(&bes)
+        ));
+    }
+    out
+}
+
 /// In a source the rescue stick opened (`Sys::source`) the opener imported
 /// each pool read-only under its altroot ALTROOT (`zpool import -R ALTROOT
 /// -o readonly=on`), which the running system's import doesn't have: the

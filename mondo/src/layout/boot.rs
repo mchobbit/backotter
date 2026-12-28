@@ -72,6 +72,7 @@ fn by_number(a: &str, b: &str) -> Ordering {
 ///
 /// `loader`, `esp`, or an answer that is needed and missing.
 pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
+    // autorewritten
     let facts = work.facts;
     let grub = grub(work)?;
     let generator = generator(work)?;
@@ -81,79 +82,34 @@ pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
     } else {
         (Vec::new(), Value::Null, false)
     };
-    let all = kernels(facts);
-    let image = facts.cmdline.here().and_then(|c| {
-        let image = c.iter().find(|(k, _)| k == "BOOT_IMAGE")?.1.as_deref()?;
-        Some(image.rsplit_once("vmlinuz-")?.1)
-    });
-    // Red Hat's `0-rescue-...` is a copy of one: of which, nothing says.
-    let ran = image.filter(|v| super::fs::is_kernel(v));
-    parts(work, ran, &all);
-    entries(work, &all);
-    let kernel = all.iter().find(|v| Some(v.as_str()) == ran);
-    let kernel = kernel.or(all.last()).cloned();
-    let running = match ran {
-        Some(ran) => kernel.clone().filter(|k| k == ran),
-        None => newest(work, &all, image),
-    };
-    if let (Some(ran), Some(newest)) = (ran.and(running.as_ref()), all.last()) {
-        if by_number(ran, newest) == Ordering::Less {
-            let text = format!(
-                "{} was running, but {} is newer and installed too: GRUB usually starts the \
-                 newest, so the restored system may run another kernel than the old one did",
-                show(ran.as_bytes()),
-                show(newest.as_bytes())
-            );
-            work.marks.note("newer_kernel", text);
-        }
-    }
-    let installed: Vec<Value> = all
-        .iter()
-        .map(|v| {
-            let o = Obj::new().set("version", v.as_str());
-            o.set("running", running.as_ref() == Some(v)).build()
-        })
-        .collect();
-    work.marks.value(
-        "/boot/kernels/installed".into(),
-        Whence::File,
-        "the names in /boot",
-    );
+    let (installed, kernel) = installed(work);
     let mode = if work.uefi { "uefi" } else { "bios" };
     work.marks
         .value("/firmware/mode".into(), Whence::Record, "boot-type");
 
     let resume = facts.resume.here().and_then(|r| r.get("RESUME"));
-    let offset = facts.cmdline.here().into_iter().flatten();
-    let offset = offset.into_iter().find(|(k, _)| k == "resume_offset");
-    let offset = offset.and_then(|(_, v)| v.clone());
-    if let Some(o) = &offset {
+    let resume = resume.filter(|r| !r.is_empty());
+    let offset = word(facts, "resume_offset");
+    if let Some(offset) = offset {
         let text = format!(
             "resume_offset={}: hibernation into a swap file must be set up again",
-            show(o.as_bytes())
+            show(offset.as_bytes())
         );
         work.marks.note("resume_offset", text);
     }
-    let boot = Obj::new()
-        .set(
-            "loader",
-            Obj::new()
-                .set("name", "grub")
-                .set("firmware", mode)
-                .set("via_shim", via_shim),
-        )
+
+    let loader = Obj::new()
+        .set("name", "grub")
+        .set("firmware", mode)
+        .set("via_shim", via_shim);
+    let initramfs = Obj::new().set("generator", generator).set("resume", resume);
+    let storage = Obj::new().set("resume_offset", offset);
+    let section = Obj::new()
+        .set("loader", loader)
         .set("grub", grub)
-        .set(
-            "initramfs",
-            Obj::new()
-                .set("generator", generator)
-                .set("resume", resume.filter(|r| !r.is_empty())),
-        )
+        .set("initramfs", initramfs)
         .set("kernels", Obj::new().set("installed", installed))
-        .set(
-            "cmdline",
-            Obj::new().set("storage", Obj::new().set("resume_offset", offset)),
-        )
+        .set("cmdline", Obj::new().set("storage", storage))
         // Never null: `load` asks only whether it is there.
         .set_some("package_db", database)
         .set("esps", esps)
@@ -165,8 +121,50 @@ pub(super) fn plan(work: &mut Work<'_>, refs: Refs) -> Result<Boot, Refusal> {
         host: host(work),
         os: os(work, kernel),
         firmware: Obj::new().set("mode", mode).build(),
-        section: boot,
+        section,
     })
+}
+
+/// The value of the first NAME on the kernel's command line.
+fn word<'a>(facts: &'a Facts, name: &str) -> Option<&'a str> {
+    let mut words = facts.cmdline.here()?.iter();
+    words.find(|(k, _)| k == name)?.1.as_deref()
+}
+
+/// `boot.kernels.installed`, and the version the layout goes by: that of the
+/// kernel that was running, or of the newest if that one isn't whole.
+fn installed(work: &mut Work<'_>) -> (Vec<Value>, Option<String>) {
+    // autorewritten
+    let all = kernels(work.facts);
+    let image = word(work.facts, "BOOT_IMAGE").and_then(|i| i.rsplit_once("vmlinuz-"));
+    let image = image.map(|(_, version)| version);
+    // Red Hat's `0-rescue-...` is a copy of one: of which, nothing says.
+    let ran = image.filter(|v| super::fs::is_kernel(v));
+    parts(work, ran, &all);
+    entries(work, &all);
+    let running = match ran {
+        Some(ran) => all.iter().find(|v| *v == ran).cloned(),
+        None => newest(work, &all, image),
+    };
+    if let (Some(running), Some(last)) = (&running, all.last()) {
+        if by_number(running, last) == Ordering::Less {
+            let text = format!(
+                "{} was running, but {} is newer and installed too: GRUB usually starts the \
+                 newest, so the restored system may run another kernel than the old one did",
+                show(running.as_bytes()),
+                show(last.as_bytes())
+            );
+            work.marks.note("newer_kernel", text);
+        }
+    }
+    let path = "/boot/kernels/installed".into();
+    work.marks.value(path, Whence::File, "the names in /boot");
+    let list = all.iter().map(|v| {
+        let kernel = Obj::new().set("version", v);
+        kernel.set("running", running.as_ref() == Some(v)).build()
+    });
+    let list = list.collect();
+    (list, running.or_else(|| all.last().cloned()))
 }
 
 /// The newest of ALL, for the kernel that was running.  That is a guess at each
@@ -345,12 +343,11 @@ fn host(work: &mut Work<'_>) -> Value {
 }
 
 fn os(work: &mut Work<'_>, kernel: Option<String>) -> Value {
-    let os = work.facts.os_release.here();
-    let get = |k: &str| os.and_then(|o| o.get(k)).filter(|v| !v.is_empty());
-    let source = if work.facts.os_copy.is_some() {
-        "/usr/lib/os-release"
-    } else {
-        "/etc/os-release"
+    // autorewritten
+    let facts = work.facts;
+    let get = |key: &str| {
+        let value = facts.os_release.here()?.get(key)?;
+        Some(value).filter(|v| !v.is_empty())
     };
     let value = Obj::new()
         .set("id", get("ID"))
@@ -359,44 +356,43 @@ fn os(work: &mut Work<'_>, kernel: Option<String>) -> Value {
         .set("machine", "x86_64")
         .set("kernel_release", kernel)
         .build();
-    let set = work.facts.os_set.as_ref();
-    let given = set.map_or(&[][..], |s| &s.keys);
-    for key in ["id", "version_id", "version_codename"] {
-        if value.get_str(key).is_some() {
-            let path = format!("/os/{key}");
-            if given.contains(&key) {
-                work.marks.value(path, Whence::User, "--set");
-            } else {
-                work.marks.value(path, Whence::File, source);
-            }
-        }
+    let file = if facts.os_copy.is_some() {
+        "/usr/lib/os-release"
+    } else {
+        "/etc/os-release"
+    };
+    // Those of os-release that it has.
+    let mut keys = vec!["id", "version_id", "version_codename"];
+    keys.retain(|k| value.get_str(k).is_some());
+    let paths: Vec<String> = keys.iter().map(|k| format!("/os/{k}")).collect();
+
+    for (key, path) in keys.iter().zip(&paths) {
+        let given = facts.os_set.as_ref().is_some_and(|s| s.keys.contains(key));
+        let (from, source) = if given {
+            (Whence::User, "--set")
+        } else {
+            (Whence::File, file)
+        };
+        work.marks.value(path.clone(), from, source);
     }
     system::say(work);
-    if let Some(why) = &work.facts.os_copy {
-        let all = ["id", "version_id", "version_codename"];
-        let words: Vec<String> = all
-            .iter()
-            .filter_map(|k| value.get_str(k))
-            .map(|v| show(v.as_bytes()))
-            .collect();
+    if let Some(why) = &facts.os_copy {
+        let system = keys.iter().filter_map(|k| value.get_str(k));
+        let system: Vec<String> = system.map(|v| show(v.as_bytes())).collect();
         let words = Words {
-            what: format!("the system is taken to be {}", words.join(" ")),
+            what: format!("the system is taken to be {}", system.join(" ")),
             why: format!("/etc/os-release can't be used ({why})"),
             risk: "a system that was made from this one can start in another way, and then \
                    doesn't start"
                 .into(),
             ..Words::default()
         };
-        let paths = all.iter().filter(|k| value.get_str(k).is_some());
-        let paths = paths.map(|k| format!("/os/{k}")).collect();
         work.marks
-            .guess("os_release_copy", paths, (Whence::File, source), words);
+            .guess("os_release_copy", paths, (Whence::File, file), words);
     }
-    work.marks.value(
-        "/os/kernel_release".into(),
-        Whence::Derived,
-        "the installed kernels",
-    );
+    let path = "/os/kernel_release".into();
+    work.marks
+        .value(path, Whence::Derived, "the installed kernels");
     value
 }
 

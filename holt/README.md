@@ -174,7 +174,8 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
   antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md;
-  MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md),
+  MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md;
+  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
@@ -281,7 +282,20 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
   OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku
-  (`haiku.rs`): built for and run on each system itself;
+  (`haiku.rs`): built for and run on each system itself.  FreeBSD 14 and
+  later call an NVMe disk `nda0`, and an fstab from FreeBSD 13 may still
+  have `/dev/nvd0p2`, which `/dev` has as a link to `nda0p2`: the dump gives
+  such a line the partition the link leads to, and the restored fstab keeps
+  the name it had.  So the ESP that such a line of a ZFS system mounts is
+  made anew and its files are restored, as on every other FreeBSD PC; from
+  an older dump it is a raw copy, which also kept its OEM name and boot
+  code, DOS attributes, creation times and directory order.  For an older
+  dump, which gives those lines no device,
+  `load` takes `nda0p2` for `/dev/nvd0p2` only when the dump shows that the
+  kernel had such a name mounted, that `nda0p2` is on its disks and that
+  `nvd0p2` isn't; else the line stays without a device, as before.  Such a
+  dump doesn't say whether a UFS had a `.snap`, and the plan notes it.  (Also
+  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`);
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
   Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists

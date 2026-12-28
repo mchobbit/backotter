@@ -420,7 +420,8 @@ echo "scp$o" >>"$T/log"
         (self.t / "state/rescue-ip").write_text("192.0.2.9\n")
         r, log = self.run_it("release-drive", BS1_RELEASE_WAIT="90")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(log, ["rescue sudo -n sh -s -- 'mybig512' 90 | #!/bin/sh"])
+        self.assertEqual(log, ["rescue other",    # its marker
+                               "rescue sudo -n sh -s -- 'mybig512' 90 | #!/bin/sh"])
 
     def test_release_says_not_safe_when_it_isnt(self):
         r, _ = self.run_it("release-drive", FAKE_RC="1")

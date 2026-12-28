@@ -215,6 +215,10 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // antiX 26 too: its os-release is Debian 13's verbatim (antiX says so
     // only in /etc/lsb-release), runit with no systemd, BIOS GRUB on an MBR;
     // restored by Debian 13's path, nothing told apart (docs/design/antix.md).
+    // VitruvianOS (V\OS) 0.7.0's trixie build the same way: its os-release is
+    // Debian 13's verbatim (only the package vos, /etc/vos and /system tell
+    // it apart), its GRUB in EFI/Vitruvian (docs/design/vitruvian.md; its
+    // scenario is `scenarios/vitruvian.rs`).
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,

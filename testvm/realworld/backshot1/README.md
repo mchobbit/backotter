@@ -609,16 +609,41 @@ only that one is saved for `plan` and `phase2`.  It pings the network of the ins
 to a /22 (a TP-Link Deco's 192.168.68.0/22), only the address's own /24 on a
 wider one.  `BS1_PREFIX=192.168.1` says which /24 instead.
 
-The stick's sshd takes `backotter` alone, and after a few tries as root (the
+The stick's sshd takes `backotter` alone.  After a few tries as root (the
 driver looking for the installed system under its names) it drops every
-connection from the controller for up to 20 s: "Connection reset by peer", ssh
-exit 255 (g3, 2026-12-13).  So `find-rescue` and `reboot` don't try root once
-the network is known, and a step that finds the stick silent asks it again
-every 20 s, three times, before it stops.  `reboot` asks root once, and only
-when the stick isn't what answers at its address: it restarts whichever of
-the two systems is up, by what it is (the stick's marker and the internal
-disk), the installed system as `restart` does; with neither it restarts
-nothing (FreeBSD lane: "Known gaps").
+connection from the controller for 15 to 20 s: "Connection reset by peer" or
+"Connection closed by ADDRESS port 22", ssh exit 255 (g3, 2026-12-13 and
+2026-12-27).  The driver does three things about it:
+
+- **It asks the stick first.**  Once `find-rescue` has saved the stick's
+  address, each step first asks that address as `backotter`, until `reboot`
+  restarts the stick or a step finds the installed system up.  If the stick
+  answers, with its marker and the testbed's internal disk, the step doesn't
+  try root.  If not, it looks for the installed system as before.  A stick
+  booted by hand later is still found: `find-rescue`, or the first step that
+  reaches it, puts it first again.  Two files in the state folder keep this:
+  `stick-last` (don't ask the stick first) and `rescue-gone` (the stick was
+  restarted, so the installed system may have its address by now, and is
+  looked for there too).  Only a stick that `find-rescue` or `wait-install`
+  finds clears `rescue-gone`: a step may have reached one that was still
+  shutting down.  `find-rescue` doesn't try root once the network is known.
+- **It asks a stick that refuses again**, every 20 s, three times, and says
+  so.  That goes for every command that reads, copies files or tidies up on
+  the stick.  It only does so when ssh's own log (`LogLevel=DEBUG1`) proves
+  that the connection was dropped before the login, so nothing had run.  With
+  a login in the log, or no proof either way, the step stops as it would have.
+  You see ssh's errors, but not the rest of that log.
+  A command's input is made afresh for each try, and the internal disk is
+  checked again after each wait.  The check before each step
+  (`machine_check`) and `reboot` also ask again when nothing answers at all.
+- **It sends some commands once only**, whatever ssh says: phase 2's restore,
+  the start of a bootstrap, `format-lane`, the ZimaOS backup and the stick's
+  reboot.
+
+`reboot` asks root once, and only when the stick isn't what answers at its
+address: it restarts whichever of the two systems is up, by what it is (the
+stick's marker and the internal disk), the installed system as `restart`
+does; with neither it restarts nothing (FreeBSD lane: "Known gaps").
 
 ## The hands-free cycle
 

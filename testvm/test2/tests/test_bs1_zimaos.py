@@ -1786,7 +1786,8 @@ class Driver(Faked):
         (p / "boot-check-x.log").write_text("BOOT: PASS\n")
         r, log = self.run_it("verify-disk", "zimaos-1.8.1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(log, ["rescue bs1-list", "rescue flush RESULT", "rescue flush boot-check-x.log", "rescue verify-disk",
+        self.assertEqual(log, ["rescue other",    # its marker
+                               "rescue bs1-list", "rescue flush RESULT", "rescue flush boot-check-x.log", "rescue verify-disk",
                                "rescue cat zimaos.txt", "rescue cat live.txt"])
         self.assertEqual((self.t / "flushed-RESULT").read_text(), "PASS\n")
         self.assertFalse((self.z / "pending" / RUN).exists())

@@ -228,53 +228,85 @@ impl Builder<'_> {
 
     /// What version 1 doesn't restore on GNOME OS (plan problems), and what
     /// the plan should say (notes).
-    #[allow(clippy::too_many_lines)]
     fn gnomeos_problems(&mut self, g: &Value) {
-        for r in strs(g.get("refusals")) {
-            self.problems
-                .push(format!("the dump refused this system: {r}"));
-        }
-        if s(g, "layout").as_deref() != Some(LAYOUT_V1) {
-            self.problems.push(format!(
+        self.problems.extend(self.gnomeos_system_problems(g));
+        self.problems.extend(self.gnomeos_slot_problems(g));
+        self.problems.extend(self.gnomeos_root_problems(g));
+        self.problems.extend(self.gnomeos_verity_problems());
+        self.notes.extend(self.gnomeos_notes(g));
+    }
+
+    /// A system version 1 doesn't restore at all, or not with these options.
+    fn gnomeos_system_problems(&self, g: &Value) -> Vec<String> {
+        // autorewritten
+        let mut out: Vec<String> = strs(g.get("refusals"))
+            .iter()
+            .map(|r| format!("the dump refused this system: {r}"))
+            .collect();
+        let layout = g.get_str("layout");
+        if layout != Some(LAYOUT_V1) {
+            out.push(format!(
                 "GNOME OS: version 1 restores the A/B verity /usr layout ({LAYOUT_V1}) only; the dump's is {}",
-                s(g, "layout").unwrap_or_else(|| "not one it recognised".into())
+                layout.unwrap_or("not one it recognised")
             ));
         }
-        if g.at(&["root", "restored_marker_present"]) == Some(&Value::Bool(false)) {
-            self.problems.push(format!(
+        if g.bool_at(&["root", "restored_marker_present"]) == Some(false) {
+            out.push(format!(
                 "GNOME OS: the source has no {MARKER}, the file the boot stage's gate and `load status` take to mean the restore is done: a layout bko-holt hasn't seen"
             ));
         }
         if !self.layout.uefi() {
-            self.problems
-                .push("GNOME OS with BIOS boot isn't restored: it boots UEFI only".into());
+            out.push("GNOME OS with BIOS boot isn't restored: it boots UEFI only".into());
         }
         if self.opts.new_uuids {
-            self.problems.push("GNOME OS with --new-uuids isn't restored: each /usr slot's root hash is its PARTUUIDs (every UKI's usrhash= names them), sysupdate finds the slots by their GPT names, and the root's LUKS2 UUID comes from its PARTUUID".into());
+            out.push("GNOME OS with --new-uuids isn't restored: each /usr slot's root hash is its PARTUUIDs (every UKI's usrhash= names them), sysupdate finds the slots by their GPT names, and the root's LUKS2 UUID comes from its PARTUUID".into());
         }
-        // Each slot's two partitions: raw partitions of the dump, written
-        // back byte for byte (a non-empty one from its image), on a disk
-        // with a target.
+        out
+    }
+
+    /// Each slot's two partitions must be raw partitions of the dump: they
+    /// are written back byte for byte, a non-empty one from its image.
+    /// (That their disk has a target: `gnomeos_check_cmd`.)
+    fn gnomeos_slot_problems(&self, g: &Value) -> Vec<String> {
+        // autorewritten
+        let mut out = Vec::new();
         let raw = crate::rawpart::of_layout(&self.layout.v);
-        for sl in objs(g.get("slots")) {
-            let v = s(sl, "version").unwrap_or_else(|| "empty".into());
-            let empty = sl.get("empty") == Some(&Value::Bool(true));
-            for k in ["usr", "verity"] {
-                let Some(dev) = sl.at(&[k, "device"]).and_then(Value::as_str) else {
+        for slot in g.arr_at(&["slots"]) {
+            let version = slot.get_str("version").unwrap_or("empty");
+            let empty = slot.get_bool("empty") == Some(true);
+            for kind in ["usr", "verity"] {
+                let Some(dev) = slot.str_at(&[kind, "device"]) else {
                     continue;
                 };
-                match raw.iter().find(|(n, _, _)| n == dev) {
-                    None => self.problems.push(format!("GNOME OS: the {v} slot's {k} partition {dev} isn't a raw partition in the dump, so its bytes wouldn't come back: dump again with this bko-holt")),
-                    Some((_, _, r)) if !empty && r.get("image").and_then(Value::as_str).is_none() => self.problems.push(format!("GNOME OS: the {v} slot's {k} partition {dev} has no image in the dump: its bytes wouldn't come back")),
-                    Some(_) => {}
-                }
+                let fault = match raw.iter().find(|(name, _, _)| name == dev) {
+                    None => {
+                        "isn't a raw partition in the dump, so its bytes wouldn't come back: dump again with this bko-holt"
+                    }
+                    Some((_, _, r)) if !empty && r.get_str("image").is_none() => {
+                        "has no image in the dump: its bytes wouldn't come back"
+                    }
+                    Some(_) => continue,
+                };
+                out.push(format!(
+                    "GNOME OS: the {version} slot's {kind} partition {dev} {fault}"
+                ));
             }
         }
-        if let Some((part, _)) = self.gnomeos_root(g) {
-            if g.at(&["root", "encrypted"]) == Some(&Value::Bool(true))
-                && crate::luksheader::kept(&self.layout.v, &part).is_none()
+        out
+    }
+
+    /// What of the root and its tree wouldn't come back as it was: its LUKS2
+    /// header, a filesystem mounted in it, a subvolume as `/`.
+    fn gnomeos_root_problems(&self, g: &Value) -> Vec<String> {
+        // autorewritten
+        let mut out = Vec::new();
+        let root = self.gnomeos_root(g);
+        let sources = self.layout.arr(&["storage", "backup_sources"]);
+        if let Some((part, _)) = &root {
+            if g.bool_at(&["root", "encrypted"]) == Some(true)
+                && crate::luksheader::kept(&self.layout.v, part).is_none()
             {
-                self.problems.push(format!("GNOME OS: the dump kept no LUKS2 header of the root ({part}): a new one would have a new volume key, which neither the TPM2 token nor the recovery key opens; dump again as root with cryptsetup at hand"));
+                out.push(format!("GNOME OS: the dump kept no LUKS2 header of the root ({part}): a new one would have a new volume key, which neither the TPM2 token nor the recovery key opens; dump again as root with cryptsetup at hand"));
             }
         }
         // Version 1 mounts the root's top level and the ESP only: a
@@ -282,89 +314,117 @@ impl Builder<'_> {
         // would have its files restored into the root under it, then
         // covered at boot.
         let esp = esp_at(&self.layout.v);
-        for b in self.layout.arr(&["storage", "backup_sources"]) {
-            let path = s(b, "path").unwrap_or_default();
-            if s(b, "fstype").as_deref() == Some("raw")
+        for source in sources {
+            let path = source.get_str("path").unwrap_or_default();
+            let comes_back = source.get_str("fstype") == Some("raw")
                 || path == "/"
-                || Some(&path) == esp.as_ref()
-            {
-                continue;
+                || Some(path) == esp.as_deref();
+            if !comes_back {
+                out.push(format!(
+                    "GNOME OS: {path} ({}) is a filesystem of its own in the backup; version 1 mounts only the root's btrfs top level and the ESP, so its files would be restored into the root and covered at boot",
+                    source.get_str("device").unwrap_or_default()
+                ));
             }
-            self.problems.push(format!(
-                "GNOME OS: {path} ({}) is a filesystem of its own in the backup; version 1 mounts only the root's btrfs top level and the ESP, so its files would be restored into the root and covered at boot",
-                s(b, "device").unwrap_or_default()
-            ));
         }
-        // ...and the root as its top level, which gpt-auto boots as the
-        // default subvolume.
-        if let Some((_, fs_dev)) = self.gnomeos_root(g) {
-            let at_root = self
-                .layout
-                .arr(&["storage", "backup_sources"])
+        // The root is restored as its top level, and gpt-auto boots the
+        // default subvolume: both must be the top level on the source.
+        if let Some((_, fs_dev)) = &root {
+            let subvol = sources
                 .iter()
-                .find(|b| s(b, "path").as_deref() == Some("/"))
-                .and_then(|b| s(b, "from"));
-            if at_root.as_deref().is_some_and(|f| f != "/") {
-                self.problems.push(format!("GNOME OS: the backup's / is the root's subvolume {}, not its top level: version 1 restores the top level only", at_root.unwrap_or_default()));
+                .find(|b| b.get_str("path") == Some("/"))
+                .and_then(|b| b.get_str("from"))
+                .filter(|from| *from != "/");
+            if let Some(subvol) = subvol {
+                out.push(format!("GNOME OS: the backup's / is the root's subvolume {subvol}, not its top level: version 1 restores the top level only"));
             }
             for fs in self.layout.arr(&["storage", "btrfs"]) {
-                let ours = strs(fs.get("devices")).iter().any(|d| *d == fs_dev);
-                let def = fs.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
-                if ours && def.is_some_and(|i| i != 5) {
-                    self.problems.push(format!("GNOME OS: the root's btrfs default subvolume is {}, not the top level: version 1 restores the top level only", def.unwrap_or_default()));
+                // The top level's ID is always 5.
+                let default = fs.u64_at(&["default_subvolume", "id"]);
+                if let Some(id) = default.filter(|id| *id != 5) {
+                    if strs(fs.get("devices")).contains(fs_dev) {
+                        out.push(format!("GNOME OS: the root's btrfs default subvolume is {id}, not the top level: version 1 restores the top level only"));
+                    }
                 }
             }
         }
-        for (name, under) in verity_devices(self.layout) {
-            let bad: Vec<&String> = under
-                .iter()
-                .filter(|d| !raw.iter().any(|(n, _, _)| n == *d))
-                .collect();
-            if !bad.is_empty() {
-                self.problems.push(format!("{name} is a dm-verity device on {}, which this layout doesn't restore byte for byte: its hash tree wouldn't match", bad.iter().map(|d| d.as_str()).collect::<Vec<_>>().join(" and ")));
+        out
+    }
+
+    /// The dm-verity devices over something that isn't a raw partition.
+    fn gnomeos_verity_problems(&self) -> Vec<String> {
+        // autorewritten
+        let raw = crate::rawpart::of_layout(&self.layout.v);
+        let mut out = Vec::new();
+        for (name, mut under) in verity_devices(self.layout) {
+            under.retain(|dev| !raw.iter().any(|(part, _, _)| part == dev));
+            if !under.is_empty() {
+                out.push(format!(
+                    "{name} is a dm-verity device on {}, which this layout doesn't restore byte for byte: its hash tree wouldn't match",
+                    under.join(" and ")
+                ));
             }
         }
-        let encrypted = g.at(&["root", "encrypted"]) == Some(&Value::Bool(true));
-        let sb = self.layout.v.at(&["firmware", "secure_boot"]) == Some(&Value::Bool(true));
-        // (A kept header nothing can read isn't written back: `luks_unread`.)
-        let unread = super::luksunread::kept_unread(&self.layout.v);
-        if encrypted && !unread {
-            let tokens = strs(g.at(&["root", "luks_tokens"]));
-            self.notes.push(format!(
-                "GNOME OS: the root's LUKS2 header comes back byte for byte{}: load opens it with the recovery key as text (--key-file {}=FILE: the dashed groups exactly, no newline, as `printf %s KEY > FILE` writes them). The header file the dump kept must be kept with the dump: load reads it beside the layout, or in --luks-header-dir",
-                if tokens.is_empty() { String::new() } else { format!(" (its tokens: {})", tokens.join(", ")) },
+        out
+    }
+
+    /// What the user should know of the restored system: how its root
+    /// unlocks, what its firmware must have, how `/usr` comes back.
+    fn gnomeos_notes(&self, g: &Value) -> Vec<String> {
+        // autorewritten
+        let mut out = Vec::new();
+        if g.bool_at(&["root", "encrypted"]) != Some(true) {
+            out.push("GNOME OS (unencrypted): the root is restored file for file and the /usr slots byte for byte; it boots on any UEFI machine whose Secure Boot is off or has GNOME's keys".into());
+        } else if !super::luksunread::kept_unread(&self.layout.v) {
+            // (A kept header nothing can read isn't written back: `luks_unread`.)
+            out.extend(self.gnomeos_luks_notes(g));
+        }
+        if self.layout.v.bool_at(&["firmware", "secure_boot"]) == Some(true) {
+            out.push("GNOME OS, Secure Boot: the ESP's loader/keys (GNOME's PK, KEK and db) come back with it. On the same machine nothing changes; on a new machine with Secure Boot on, GNOME's shim boots only once those keys are enrolled: put its firmware in setup mode and systemd-boot enrols loader/keys/auto (or turn Secure Boot off). bko-holt enrols no keys".into());
+        }
+        out.push("GNOME OS: /usr isn't mounted for the restore: both slots come back as raw partition images (the restore stage writes them, an empty slot zeroed), and the restored system opens the booted one by dm-verity, as before".into());
+        if self.opts.no_nvram || self.opts.removable {
+            out.push("GNOME OS: with --no-nvram or --removable no UEFI entry is made: the restored ESP's EFI/BOOT/BOOTX64.EFI is GNOME's shim, whose fallback makes the org.gnome.os entry at the first boot".into());
+        }
+        out
+    }
+
+    /// The notes on an encrypted root whose header comes back: what opens
+    /// it here, and what at its first boot.
+    fn gnomeos_luks_notes(&self, g: &Value) -> Vec<String> {
+        // autorewritten
+        let tokens = strs(g.at(&["root", "luks_tokens"]));
+        let tokens = if tokens.is_empty() {
+            String::new()
+        } else {
+            format!(" (its tokens: {})", tokens.join(", "))
+        };
+        let mut out = vec![
+            format!(
+                "GNOME OS: the root's LUKS2 header comes back byte for byte{tokens}: load opens it with the recovery key as text (--key-file {}=FILE: the dashed groups exactly, no newline, as `printf %s KEY > FILE` writes them). The header file the dump kept must be kept with the dump: load reads it beside the layout, or in --luks-header-dir",
                 self.gnomeos_luks_name(g)
-            ));
-            self.notes.push(format!(
+            ),
+            format!(
                 "GNOME OS, TPM2: the root's key is sealed in its systemd-tpm2 token, to the UKI's signed PCR 11 policy and pcrlock's policy in the TPM's NV index (its copy is the restored ESP's loader/credentials). On the same machine (the same TPM, firmware and Secure Boot keys) it unlocks unattended if every PCR in that policy predicts as before; whether it does is unconfirmed for a real machine (GN1's guest locked PCR 3 only). After an update re-sealed it since the backup, on a new TPM, or after a firmware or Secure Boot change, the first boot asks for the recovery key at the console; then re-seal as GNOME OS 51 documents it: {}. bko-holt never re-seals or re-enrols",
                 RESEAL.join("; ")
+            ),
+        ];
+        if self.opts.fitting() {
+            out.push(format!(
+                "GNOME OS, {}: only the root changes size; the /usr slots and their verity partitions are exact. The GPT changes with it: PCR 5 wasn't in pcrlock's policy on GN1's guest (OVMF's log: PCR 3 alone), so there the restored root unlocked as before; on a real machine that's unconfirmed, and the recovery key may be asked for once",
+                self.opts.fit_flags()
             ));
-            if self.opts.fitting() {
-                self.notes.push(format!("GNOME OS, {}: only the root changes size; the /usr slots and their verity partitions are exact. The GPT changes with it: PCR 5 wasn't in pcrlock's policy on GN1's guest (OVMF's log: PCR 3 alone), so there the restored root unlocked as before; on a real machine that's unconfirmed, and the recovery key may be asked for once", self.opts.fit_flags()));
-            }
-        } else if !encrypted {
-            self.notes.push("GNOME OS (unencrypted): the root is restored file for file and the /usr slots byte for byte; it boots on any UEFI machine whose Secure Boot is off or has GNOME's keys".into());
         }
-        if sb {
-            self.notes.push("GNOME OS, Secure Boot: the ESP's loader/keys (GNOME's PK, KEK and db) come back with it. On the same machine nothing changes; on a new machine with Secure Boot on, GNOME's shim boots only once those keys are enrolled: put its firmware in setup mode and systemd-boot enrols loader/keys/auto (or turn Secure Boot off). bko-holt enrols no keys".into());
-        }
-        self.notes.push("GNOME OS: /usr isn't mounted for the restore: both slots come back as raw partition images (the restore stage writes them, an empty slot zeroed), and the restored system opens the booted one by dm-verity, as before".into());
-        if self.opts.no_nvram || self.opts.removable {
-            self.notes.push("GNOME OS: with --no-nvram or --removable no UEFI entry is made: the restored ESP's EFI/BOOT/BOOTX64.EFI is GNOME's shim, whose fallback makes the org.gnome.os entry at the first boot".into());
-        }
+        out
     }
 
     /// The name the root's kept header opens by (`--key-file NAME=FILE`):
     /// its LUKS label, else its mapper name.
     fn gnomeos_luks_name(&self, g: &Value) -> String {
-        let part = g
-            .at(&["root", "device"])
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        self.layout
-            .content(part)
-            .and_then(|c| s(c, "label"))
-            .unwrap_or_else(|| ROOT_LABEL.to_string())
+        g.str_at(&["root", "device"])
+            .and_then(|part| self.layout.content(part))
+            .and_then(|c| c.get_str("label"))
+            .unwrap_or(ROOT_LABEL)
+            .to_string()
     }
 
     /// The boot stage on GNOME OS (docs/design/gnome-os.md, "load on GNOME

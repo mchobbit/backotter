@@ -4047,11 +4047,15 @@ fn a_pools_volumes_and_unmounted_datasets_are_erased_only_on_a_yes() {
     let old = r#"{"code": "only_copy", "text": "ZFS pool rpool", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": "mount them", "pool": "rpool", "guid": "7", "datasets": [{"name": "rpool/ROOT/a", "kind": "filesystem", "bytes": 5900000}, {"name": "rpool/ROOT/b", "kind": "filesystem", "bytes": null}], "undated": true}"#;
     let unread = old.replace(r#""undated": true"#, r#""unread": "sdb1 can't be read at byte 0""#);
     let hid = old.replace(r#""bytes": null"#, r#""bytes": null, "hidden": true"#).replace("mount them", "mount them, with nothing over them");
+    let beside = |v: &str| v.replace(r#""guid": "7""#, r#""guid": "7", "beside": true"#).replace("mount them", "export the pool on the rescue stick");
+    let (shut, shut_vm) = (beside(old), beside(vm));
     for (json, todo, says) in [
         (vm, "Else stop here, and copy off what they hold.", ["A part of ZFS pool rpool is not in the backup (a backup has files, not volumes", "right now, and that is its only copy.", "say No and copy off what it holds.", "Not in the backup: rpool/data/vm-100-disk-0"]),
         (old, "Else stop here: mount them and back up again, or", ["Parts of ZFS pool rpool are not in the backup (they were mounted nowhere when", "or one that an earlier restore made.", "say No and mount them and back up again,", "Not in the backup: rpool/ROOT/a, rpool/ROOT/b"]),
         (&unread, "Else stop here: mount them", ["rpool/ROOT/a, rpool/ROOT/b", "It isn't known whether the pool is still on", "This may be their only copy.", "Restore ZFS pool rpool without"]),
         (&hid, "Else stop here: mount them, with nothing over them", ["(they were mounted nowhere, or hidden by another mount, when", "Restore ZFS pool rpool", "with nothing over them and back up", "rpool/ROOT/b"]),
+        (&shut, "Else stop here: export the pool on the rescue stick and back up again", ["not in the backup (the rescue stick that made the backup hadn't opened this pool).", "say No and export the pool", "right now", "rpool/ROOT/b"]),
+        (&shut_vm, "Else stop here, and copy off", ["machine's disk, and the rescue stick that made the backup hadn't opened this pool).", "right now", "say No and copy off", "vm-100-disk-0"]),
     ] {
         let p = plan::problem(&crate::json::parse(json).unwrap());
         for yes in [false, true] {

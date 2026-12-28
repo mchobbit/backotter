@@ -1234,7 +1234,7 @@ impl App {
         } else if !x.datasets.is_empty() {
             let sets = named(&x.datasets);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            let text = s::pool_data(word(&x.pool).as_deref(), &sets, x.datasets.len() > 1, way_of(x).as_deref(), x.hides, disk().as_deref(), why.as_deref(), x.undated);
+            let text = s::pool_data(word(&x.pool).as_deref(), &sets, x.datasets.len() > 1, way_of(x).as_deref(), x.hides, x.beside, disk().as_deref(), why.as_deref(), x.undated);
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if !x.partitions.is_empty() {
             let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);

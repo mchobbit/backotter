@@ -56,9 +56,12 @@
 #                         it, or it isn't one of the system's own partitions
 #                         and a backup of that system has only those; a ZFS
 #                         pool with a volume (a virtual machine's disk), or a
-#                         dataset that was mounted nowhere (only_copy): DEV is
-#                         its device or name, or that volume or dataset; one
-#                         bko-holt recognises
+#                         dataset that was mounted nowhere, or hidden by
+#                         another mount (only_copy): DEV is its device or
+#                         name, or that volume or dataset; one with content
+#                         that bko-holt knows by its name alone, BitLocker
+#                         (only_copy): erased, and nothing is made there; one
+#                         that the system mounts and bko-holt recognises
 #                         nothing on (fs_unrecognised, never /); an LV that
 #                         wasn't active (lv_unread) and a raw volume that
 #                         isn't in the backup (raw_image_missing), which
@@ -875,8 +878,8 @@ for p in problems:
     dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported", "boot_area_missing") else None
     # A ZFS pool, with its volumes and the datasets that nothing mounted or
     # another mount hid: by any of its devices (names), its name, or the name of
-    # one, which is also for those below that.  What a yes does comes before the
-    # names, which may be hundreds.
+    # one, which is also for those below that.  What a yes does comes after the
+    # names, which may be hundreds: this screen has no pager.
     if code == "only_copy" and isinstance(p.get("datasets"), list):
         sets = [c(x.get("name"), 256) for x in p["datasets"] if isinstance(x, dict)]
         pool = c(p.get("pool"), 256)
@@ -890,9 +893,11 @@ for p in problems:
             them, their, hold = ("them", "their", "they hold") if len(mine) > 1 else ("it", "its", "it holds")
             on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
             where = "It isn'"'"'t known whether the pool is still on %s: %s.  This may be" % (on, c(p.get("unread"), 200)) if p.get("unread") else "The pool is on %s now.  It can'"'"'t be told whether that is the old one, or one that an earlier restore made: this may be" % on if p.get("undated") is True else "The pool is on %s now, and that is" % on
+            beside = p.get("beside") is True
             nor = "mounted nowhere, or hidden by another mount," if hid else "mounted nowhere"
-            has = (nor + " when the backup was made", "%s, then back up again, or copy off what %s" % (c(p["way"], 256), hold)) if c(p.get("way")) else ("a backup has files, not volumes such as a virtual machine'"'"'s disk, nor a dataset that was " + nor.rstrip(","), "copy off what %s" % hold)
-            said[w] = "ZFS pool %s has what the backup lacks (%s).  %s %s only copy.  The restore makes %s anew, EMPTY, and without snapshots: what %s is lost.  To keep it, answer no and %s.  Not in the backup: %s" % (pool, has[0], where, their, them, hold, has[1], ", ".join(mine))
+            shut = "the rescue stick that made the backup hadn'"'"'t opened this pool"
+            has = (shut if beside else nor + " when the backup was made", "%s, then back up again, or copy off what %s" % (c(p["way"], 256), hold)) if c(p.get("way")) else ("a backup has files, not volumes such as a virtual machine'"'"'s disk, " + ("and " + shut if beside else "nor a dataset that was " + nor.rstrip(",")), "copy off what %s" % hold)
+            said[w] = "ZFS pool %s has what the backup lacks (%s): %s.  %s %s only copy.  The restore makes %s anew, EMPTY, and without snapshots: what %s is lost.  To keep it, answer no and %s." % (pool, has[0], ", ".join(mine), where, their, them, hold, has[1])
         continue
     if dev not in want or dev in said:
         continue

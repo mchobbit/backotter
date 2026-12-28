@@ -342,6 +342,59 @@ fn a_pool_in_geli_is_looked_for_on_its_partition() {
     assert!(with(&vec![0u8; 64 * MIB]).is_empty());
     let blank = rescue(&["vdc", "vdd"]);
     assert!(only_copies(&v, &blank, &args, &[]).is_empty());
+
+    // On FreeBSD the scan says that a GELI is there, not which: that counts only where
+    // it couldn't be read.
+    let on = |img: &[u8]| {
+        let t = machine("not-in-backup-zfs-geli", "", "");
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(img));
+        itself(&t, &DISKS)
+    };
+    let refused = |t: &Tree| off_linux(&v, t, &args).len();
+    assert_eq!([&img, &geli(32 << 20)].map(|i| refused(&on(i))), [1, 0]);
+    let unread = on(&geli(32 << 20));
+    crate::bytes::fail_read(&unread.p("/dev/vdd1"), 64 * MIB as u64 - 512);
+    assert_eq!(refused(&unread), 1);
+
+    // On a disk that is now another source disk's target, unless that disk is known to
+    // be another, or had one like it itself.
+    let args = in_place(&[("sda", "vdd"), ("sdk", "vdc")]);
+    let moved = |v: &Value, serial: &str| {
+        let t = itself(&with_pool(lost()).0, &DISKS);
+        let on = on(&img);
+        std::fs::copy(on.p("/dev/vdd1"), t.p("/dev/vdd1")).unwrap();
+        std::fs::copy(on.p("/dev/vdd"), t.p("/dev/vdd")).unwrap();
+        t.file(
+            "/run/udev/data/b253:32",
+            format!("E:ID_SERIAL_SHORT={serial}\n"),
+        );
+        only_copies(v, &t, &args, &[])
+    };
+    let p = moved(&v, "");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].str_field("target"), Some("vdd"));
+    let mut had = v.clone();
+    let mut other = v.clone();
+    for d in other
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+    {
+        d.put("serial", "SOURCE-1");
+    }
+    let disks = had
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut);
+    let sda = disks
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.get_str("name") == Some("sda"));
+    sda.unwrap()
+        .at_mut(&["partitions", "0"])
+        .unwrap()
+        .put("content", c.to_json());
+    assert!(moved(&had, "").is_empty());
+    assert!(moved(&other, "ANOTHER-1").is_empty());
 }
 
 /// illumos names a pool's whole disk without the slice that ZFS is on; and where the
@@ -453,6 +506,63 @@ fn the_sticks_and_bko_backups_layouts_are_told_apart() {
     assert!(n.iter().any(|n| n.contains("tank/x (96 KiB)")), "{n:?}");
 }
 
+/// The stick opens the system's pools under its own root.  One that was imported there
+/// already isn't in its backup, mounted or not, but for what is a source of it.
+#[test]
+fn a_pool_that_the_stick_did_not_open_is_not_in_its_backup() {
+    let fs = "filesystem";
+    let (t, mut v) = with_pool(vec![
+        set("tank", fs, true, 98304, None),
+        set("tank/srv", fs, true, 40 << 20, None),
+        set("tank/idle", fs, false, 2 << 20, None),
+        set("tank/vm", "volume", false, 57344, None),
+    ]);
+    let root = r#"{"schema": 1, "mode": 493}"#;
+    v.put("snapshot_root", crate::json::parse(root).unwrap());
+    let push = |v: &mut Value, at: &[&str], x: &str| {
+        let list = v.at_mut(at).and_then(Value::as_array_mut).unwrap();
+        list.push(crate::json::parse(x).unwrap());
+    };
+    // The volume's filesystem was mounted there.
+    let zd = r#"{"name": "zd0", "links": ["/dev/zvol/tank/vm"], "size_bytes": 67108864, "content": {"type": "ext4"}, "partitions": []}"#;
+    push(&mut v, &["storage", "disks"], zd);
+    let up = r#"{"target": "/media/vm", "device": "zd0", "fstype": "ext4"}"#;
+    push(&mut v, &["storage", "mounts"], up);
+    let args = in_place(&DISKS);
+    let of = |v: &Value| only_copies(v, &itself(&t, &DISKS), &args, &[]);
+    // bko-backup reads what a restore mounts again.
+    assert!(of(&v).is_empty());
+
+    let at = ["storage", "zfs", "tools", "imported_pools"];
+    let system =
+        r#"{"name": "rpool", "properties": {"guid": "1", "altroot": "/mnt/bko-src"}, "vdevs": {}}"#;
+    push(&mut v, &at, system);
+    let p = of(&v);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(named(&p[0]), ["tank/srv", "tank/idle", "tank/vm"]);
+    assert_eq!(p[0].field("beside"), Some(&Value::Bool(true)));
+    let says = "the rescue stick didn't open this pool, which was imported already, so it read none of its datasets";
+    assert!(p[0].text.contains(says), "{}", p[0].text);
+    assert_eq!(why_and_way(&p[0]), ("datasets", None));
+    let n = notes(&v, &[]);
+    let says = "ZFS datasets of a pool that was imported before the rescue stick opened the system, so the backup has none of their files: tank (96 KiB), tank/srv (40 MiB), tank/idle (2 MiB)";
+    assert!(n.iter().any(|n| n.starts_with(says)), "{n:?}");
+    let blank = rescue(&["vdc", "vdd"]);
+    assert!(only_copies(&v, &blank, &args, &[]).is_empty());
+
+    // What the user had it back up as well is in it.
+    for source in [
+        r#"{"path": "/srv", "fstype": "zfs", "source": "tank/srv", "device": null}"#,
+        r#"{"path": "/media/vm", "fstype": "ext4", "source": "/dev/zd0", "device": "zd0"}"#,
+    ] {
+        push(&mut v, &["storage", "backup_sources"], source);
+    }
+    let p = of(&v);
+    assert_eq!(named(&p[0]), ["tank/idle"]);
+    let way = "export the pool on the rescue stick (`zpool export tank`)";
+    assert_eq!(why_and_way(&p[0]), ("datasets", Some(way)));
+}
+
 /// A dataset that another mount hid is in no backup, as an ext4 is; and a volume whose
 /// filesystem was hidden.
 #[test]
@@ -492,6 +602,133 @@ fn a_hidden_dataset_is_refused_as_any_filesystem_is() {
     assert!(p.is_empty(), "{p:?}");
     let blank = rescue(&["vdc", "vdd"]);
     assert!(only_copies(&hid, &blank, &args, &[]).is_empty());
+}
+
+/// `FreeBSD` and illumos: by the order of the mounts, as their dumps don't say what
+/// covers what.
+#[test]
+fn a_dataset_under_a_later_mount_is_refused_off_linux_too() {
+    let mount = |at: &str, of: &str, ty: &str| {
+        let e = format!(
+            r#"{{"target": "{at}", "source": "{of}", "fstype": "{ty}", "options": "rw", "device": null}}"#
+        );
+        crate::json::parse(&e).unwrap()
+    };
+    let srv = mount("/a/srv", "tank/srv", "zfs");
+    let nfs = |at: &str| mount(at, "nas:/x", "nfs");
+    let be = r#"[{"path": "/be", "fstype": "zfs", "source": "tank/srv", "mount": {"device": "tank/srv"}}]"#;
+    let (t, v) = with_pool(vec![
+        set("tank", "filesystem", true, 98304, None),
+        set("tank/srv", "filesystem", true, 40 << 20, None),
+    ]);
+    let args = in_place(&DISKS);
+    let of = |family: &str, mounts: &[&Value], sources: &str| {
+        let mut v = v.clone();
+        v.at_mut(&["os"]).unwrap().put("family", family);
+        let all: Vec<Value> = mounts.iter().map(|m| (*m).clone()).collect();
+        set_in(&mut v, &["storage", "mounts"], Value::Arr(all));
+        let sources = crate::json::parse(sources).unwrap();
+        set_in(&mut v, &["storage", "backup_sources"], sources);
+        v
+    };
+    let accepts = |v: &Value| zfslost::accepts(&Layout::from_json(v.clone()).unwrap(), "tank/srv");
+    for family in ["freebsd", "illumos"] {
+        for (what, mounts, sources, hid) in [
+            ("over it", vec![&srv, &nfs("/a/srv")], "[]", true),
+            ("above it", vec![&srv, &nfs("/a")], "[]", true),
+            ("before it", vec![&nfs("/a"), &srv], "[]", false),
+            ("below it", vec![&srv, &nfs("/a/srv/x")], "[]", false),
+            ("beside it", vec![&srv, &nfs("/a/srv2")], "[]", false),
+            ("itself again", vec![&srv, &srv], "[]", false),
+            (
+                "seen through",
+                vec![&srv, &mount("/a/srv", "<above>:/x", "unionfs")],
+                "[]",
+                false,
+            ),
+            ("read elsewhere", vec![&srv, &nfs("/a/srv")], be, false),
+        ] {
+            assert_eq!(
+                accepts(&of(family, &mounts, sources)),
+                hid,
+                "{family} {what}"
+            );
+        }
+    }
+    let v = of("freebsd", &[&srv, &nfs("/a")], "[]");
+    let n = notes(&v, &[]);
+    let says = "ZFS datasets that another mount hid when the dump was made, so the backup has none of their files: tank/srv (40 MiB); ";
+    assert!(n.iter().any(|n| n.starts_with(says)), "{n:?}");
+    let p = off_linux(&v, &itself(&t, &DISKS), &args);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(
+        why_and_way(&p[0]),
+        ("datasets", Some("unmount what hides it"))
+    );
+    assert!(off_linux(&v, &rescue(&["vdc", "vdd"]), &args).is_empty());
+}
+
+/// What a rescue system of `FreeBSD` on T says of the pools of V.
+fn off_linux(v: &Value, t: &Tree, args: &[String]) -> Vec<Problem> {
+    let args: Vec<String> = [&["l.json".to_string()][..], args].concat();
+    let Ok(Parsed::Run(o)) = parse_args(&args) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut p = crate::load::target::prepare(&l, &o, &sys);
+    // (The scan's word, as a kernel's that reads the metadata gives it.)
+    for d in &mut p.system.disks {
+        let name = d.b.name.clone();
+        let sector = |n: &str| {
+            let b = std::fs::read(t.p(&format!("/dev/{n}"))).unwrap_or_default();
+            b.len() > 512 && b[b.len() - 512..].starts_with(b"GEOM::ELI")
+        };
+        let part = format!("{name}1");
+        d.signatures = if sector(&part) {
+            vec![format!("{part}: geli")]
+        } else {
+            Vec::new()
+        };
+    }
+    let family = Some(crate::other::Family::FreeBsd);
+    zfslost::problems(family, &p.layout, &o, &sys, &p.system, &p.mapping)
+}
+
+/// A pool's data is on its data devices: a cache, a spare or a log that is still there,
+/// beside a new data disk, holds none of it.
+#[test]
+fn a_kept_cache_or_log_of_a_pool_is_not_its_data() {
+    const THREE: [(&str, &str); 3] = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
+    let aux = |state: u32| {
+        let text = format!(r#"{{"version": 5000, "state": {state}, "guid": 6}}"#);
+        zfs::pack::vdev(64 * MIB, &crate::json::parse(&text).unwrap())
+    };
+    let zeroes = vec![0u8; 64 * MIB];
+    for (class, label) in [("l2cache", aux(4)), ("spares", aux(3)), ("logs", device(6))] {
+        let on = |sdk: &[u8]| {
+            let t = machine("not-in-backup-zfs-aux", "", "");
+            data_disk(&t, "sdk", (8, 160), &mbr_disk(sdk));
+            data_disk(&t, "sdl", (8, 176), &mbr_disk(&label));
+            t
+        };
+        let t = on(&device(5));
+        let more = format!(
+            r#", "{class}": {{"/dev/sdl1": {{"name": "/dev/sdl1", "vdev_type": "disk", "path": "/dev/sdl1"}}}}"#
+        );
+        let mut v = run(&t, true, imported_with("tank", 777, "sdk1", &more));
+        let at = ["storage", "zfs", "tools", "imported_pools", "0", "vdevs"];
+        assert!(v.at(&at).unwrap().get(class).is_some_and(|c| !c.is_null()));
+        let sets = ["storage", "zfs", "tools", "datasets"];
+        set_in(&mut v, &sets, Value::Arr(lost()));
+        let args = in_place(&THREE);
+        let p = only_copies(&v, &itself(&t, &THREE), &args, &[]);
+        assert_eq!(p.len(), 1, "{class}: {p:?}");
+        let names = p[0].field("names").map(Value::compact);
+        assert_eq!(names.as_deref(), Some(r#"["sdk1"]"#), "{class}");
+        let p = only_copies(&v, &itself(&on(&zeroes), &THREE), &args, &[]);
+        assert!(p.is_empty(), "{class}: {p:?}");
+    }
 }
 
 /// Each device of the pool answers for it, and the problem says so; a name with a

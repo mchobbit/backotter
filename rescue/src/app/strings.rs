@@ -1667,11 +1667,11 @@ pub fn pool_problem_what(pool: Option<&str>, n: usize) -> String {
     format!("bko-holt found a problem with the plan, so the restore can't start: it would erase {n} parts of {pool} that aren't in the backup.  \"{BTN_ERASE_ONLY_COPY}\" names them, and asks.")
 }
 /// POOL: its name; SETS: their names, MANY or one, after all else, as they may be
-/// hundreds; WAY: `pool_todo`'s; HIDDEN: another mount hid one of them; DISK: the
-/// disk that the pool is on now; UNREAD: why that can't be read; UNDATED: it may be
+/// hundreds; WAY: `pool_todo`'s; HIDDEN: another mount hid one of them; BESIDE: the
+/// rescue stick that made the backup hadn't opened the pool; DISK: the disk that the pool is on now; UNREAD: why that can't be read; UNDATED: it may be
 /// one that a restore made.
 #[allow(clippy::too_many_arguments)]
-pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, way: Option<&str>, hidden: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, way: Option<&str>, hidden: bool, beside: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
     let pool = pool.map_or_else(|| "a ZFS pool".to_string(), |p| format!("ZFS pool {p}"));
     let (them, their, hold) = if many { ("them", "their", "they hold") } else { ("it", "its", "it holds") };
     let on = disk.unwrap_or("a disk this restore erases");
@@ -1681,7 +1681,10 @@ pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, way: Option<&str>, 
         None => format!("The pool is on {on} right now, and that is {their} only copy."),
     };
     let or_hidden = if hidden { ", or hidden by another mount," } else { "" };
+    let shut = "the rescue stick that made the backup hadn't opened this pool";
     let lacks = match way {
+        None if beside => format!("a backup has files, not volumes such as a virtual machine's disk, and {shut}"),
+        Some(_) if beside => shut.to_string(),
         None => format!("a backup has files, not volumes such as a virtual machine's disk, nor a dataset that was mounted nowhere{}", or_hidden.trim_end_matches(',')),
         Some(_) => format!("{} mounted nowhere{or_hidden} when the backup was made", if many { "they were" } else { "it was" }),
     };
@@ -2899,9 +2902,9 @@ mod tests {
             pool_problem_what(Some("rpool"), 300),
             pool_problem_what(None, 300),
             is_gone("sdb2"),
-            pool_data(Some("rpool"), "rpool/data/vm-100-disk-0", false, None, true, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None, false),
-            pool_data(Some("rpool"), "rpool/ROOT/old, rpool/ROOT/older", true, Some("mount them"), false, None, None, true),
-            pool_data(None, "rpool/ROOT/old", false, Some("unmount what hides it"), true, None, Some("sdb1 can't be read"), false),
+            pool_data(Some("rpool"), "rpool/data/vm-100-disk-0", false, None, true, false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None, false),
+            pool_data(Some("rpool"), "rpool/ROOT/old, rpool/ROOT/older", true, Some("mount them"), false, false, None, None, true),
+            pool_data(None, "rpool/ROOT/old", false, Some("unmount what hides it"), true, true, None, Some("sdb1 can't be read"), false),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),

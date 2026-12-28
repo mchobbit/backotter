@@ -1875,7 +1875,7 @@ pub(super) fn pool_now<'a>(
         let (d, (shows, ty, uuid)) = match (d, shows) {
             (Some(d), Some((shows, ty, Some(uuid)))) => (d, (shows, ty, uuid)),
             (Some(d), Some((shows, ty, None))) if ty == "geli" => {
-                all.extend(in_geli(fam, sys, wiped, (d, &on), shows));
+                all.extend(in_geli(fam, layout, sys, wiped, (d, &on), shows));
                 continue;
             }
             // (Not known what to look for, or where: asked about, not passed over.)
@@ -1960,31 +1960,48 @@ fn is_its(d: &Disk, o: &Disk, t: &TargetDisk) -> bool {
 }
 
 /// Where a target of WIPED has the GELI provider on ON, disk D or a partition of it,
-/// whose metadata SHOWS has: by its size and cipher on what may be that disk, as it
-/// has no ID.
+/// whose metadata SHOWS has: by its size and cipher, as it has no ID.  On the target of
+/// another source disk too, as in `look_everywhere`: not on one that is known to be
+/// another disk, nor where that source disk had one like it itself.
 fn in_geli<'a>(
     fam: Option<Family>,
+    layout: &Layout,
     sys: &Sys,
     wiped: &[(&'a Disk, &'a TargetDisk)],
     (d, on): (&Disk, &str),
     shows: &Value,
 ) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
-    let mut its = wiped.iter().filter(|(o, t)| is_its(d, o, t));
-    its.find_map(|(_, t)| {
-        let (held, unread) = look_for(fam, sys, (d, on), t, |here, _| {
-            let here = here.to_json();
-            let same = |k: &&str| here.get(k) == shows.get(k);
-            let all = ["type", "provsize", "sectorsize", "ealgo", "keylen"];
-            all.iter().all(same).then_some(())
+    let same = |x: &Value| {
+        let mut all = ["type", "provsize", "sectorsize", "ealgo", "keylen"].iter();
+        all.all(|k| x.get(k) == shows.get(k))
+    };
+    let had = |o: &Disk| {
+        let mut names = std::iter::once(&o.name).chain(o.parts.iter().map(|p| &p.name));
+        names.any(|n| layout.content(n).is_some_and(same))
+    };
+    let there = wiped.iter().filter_map(|(o, t)| {
+        let its = is_its(d, o, t);
+        if !its && (super::target::other_disk(d, &t.b) || had(o)) {
+            return None;
+        }
+        let read = std::cell::Cell::new(false);
+        let at = if its { (d, on) } else { (*o, "") };
+        let (held, unread) = look_for(fam, sys, at, t, |here, _| {
+            read.set(read.get() || here.kind == "geli");
+            same(&here.to_json()).then_some(())
         });
-        // (Off Linux the scan's word counts too, as in `pool_now`.)
+        let unread = unread.filter(|_| its);
+        // (Off Linux the scan's word counts too, as in `pool_now`: not where a GELI
+        // was read here, and is another.)
         let seen = |x: &String| Some(x.split_once(": geli")?.0.to_string());
-        let scan = fam.and_then(|_| t.signatures.iter().find_map(seen));
+        let scan = fam.filter(|_| its && !read.get());
+        let scan = scan.and_then(|_| t.signatures.iter().find_map(seen));
         let held = held.into_iter().next().map(|(n, ())| n);
         let at = held.or(scan.filter(|n| n == on || unread.is_none()));
         let at = at.map(|n| Ok((format!("/dev/{n}"), IN_GELI)));
         Some((*t, at.or(unread.map(Err))?))
-    })
+    });
+    there.min_by_key(|(_, x)| rank(x))
 }
 
 /// How sure X is, as `held_of` and `pool_now` have it: the surest first.

@@ -13,9 +13,9 @@
 //! its own (`OWN`).  Not a pool of a system whose backup is its own tree: its disk
 //! or the pool has a refusal of its own (unbacked.rs `outside`, `kept_pools`).
 //!
-//! A mounted dataset that another mount hid is in no backup either.  And bko-backup
-//! has datasets that nothing had mounted, which its layout doesn't say, and lists
-//! what it hasn't (`By`).
+//! A mounted dataset that another mount hid is in no backup either, nor is one of a
+//! pool that the rescue stick didn't open itself.  And bko-backup has datasets that
+//! nothing had mounted, which its layout doesn't say, and lists what it hasn't (`By`).
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, imported_guid, pool_devices, zvols_of};
@@ -29,6 +29,7 @@ use crate::other::Family;
 use crate::report::human;
 use crate::sys::Sys;
 use std::collections::BTreeSet;
+use std::path::Path;
 
 /// The most that a dataset may refer to and not be refused: just over what an
 /// empty one does (96 KiB, encrypted 192 KiB, on 28 recorded pools).
@@ -51,6 +52,8 @@ struct Set {
     volume: bool,
     /// It was mounted, and another mount hid it.
     hidden: bool,
+    /// It is of a pool that the stick didn't open (`By`), mounted or not.
+    beside: bool,
     /// What it refers to, and a volume's size.
     bytes: Option<u64>,
     size: Option<u64>,
@@ -82,11 +85,15 @@ impl Set {
     }
 }
 
-/// What bko-backup made of a dataset that nothing had mounted, where LAYOUT is
-/// its: `snapshot_root` is there, as in the rescue stick's, which has each pool
-/// imported under its own root (`altroot`: `STICK`).
+/// Who made LAYOUT.  bko-backup's and the rescue stick's have `snapshot_root`; the
+/// stick's has the pools that it opened, one at least, under its own root (`altroot`:
+/// `STICK`).
 struct By<'a> {
+    /// bko-backup did.
     tool: bool,
+    /// The pools that were imported beside the stick's: it read nothing of them but
+    /// what is a source of the backup.
+    beside: Vec<&'a str>,
     /// What isn't in the backup, in words (left_out.rs asks).  bko-backup writes it
     /// always; before 2026-12-29, only where there was something.
     list: Option<Vec<&'a str>>,
@@ -98,26 +105,24 @@ impl<'a> By<'a> {
             .v
             .at(&["storage", "left_out"])
             .and_then(Value::as_array);
+        let pools = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        let (its, beside): (Vec<_>, Vec<_>) = pools
+            .iter()
+            .partition(|p| p.str_at(&["properties", "altroot"]) == Some(STICK));
+        let stick = !its.is_empty();
+        let beside = beside.into_iter().filter(|_| stick);
         Self {
-            tool: list.is_some() || layout.v.get(rootmeta::KEY).is_some(),
+            tool: !stick && (list.is_some() || layout.v.get(rootmeta::KEY).is_some()),
+            beside: beside.filter_map(|p| p.get_str("name")).collect(),
             list: list.map(|l| l.iter().filter_map(Value::as_str).collect()),
         }
     }
 
-    /// Whether it read D, unmounted: it does so where a restore mounts D again, and
-    /// makes no backup where it can't, unless D is left out (in the list).
-    fn read(&self, layout: &Layout, d: &Value) -> bool {
-        let pool = d.get_str("name").and_then(|n| n.split('/').next());
-        let mut pools = layout
-            .arr(&["storage", "zfs", "tools", "imported_pools"])
-            .iter();
-        let on_the_stick = pools.any(|p| {
-            let alt = p.str_at(&["properties", "altroot"]);
-            p.get_str("name") == pool && alt == Some(STICK)
-        });
+    /// Whether bko-backup read D, unmounted: it does so where a restore mounts D again,
+    /// and makes no backup where it can't, unless D is left out (in the list).
+    fn read(&self, d: &Value) -> bool {
         let at = d.get_str("mountpoint").unwrap_or_default();
         self.tool
-            && !on_the_stick
             && d.get_str("canmount").unwrap_or("on") == "on"
             && at.starts_with('/')
             && d.get_str("keystatus") != Some("unavailable")
@@ -144,6 +149,29 @@ impl<'a> By<'a> {
 fn hidden(layout: &Layout) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut found = Hidden::of(&layout.v);
     let (mut sets, mut devs) = (BTreeSet::new(), BTreeSet::new());
+    if Family::of_layout(&layout.v).is_some() {
+        // (`FreeBSD` and illumos list their mounts in the order that they were made.
+        // Through a unionfs what is under it is seen.)
+        let all = layout.arr(&["storage", "mounts"]);
+        for (i, e) in all.iter().enumerate() {
+            let (at, of) = (e.get_str("target"), e.get_str("source"));
+            let over = |m: &Value| {
+                let above = m.get_str("target").zip(at);
+                above.is_some_and(|(m, at)| Path::new(at).starts_with(m))
+                    && m.get_str("source") != of
+                    && m.get_str("fstype") != Some("unionfs")
+            };
+            // (Not one that the backup mounts itself: another boot environment's.)
+            let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
+            let itself = sources.any(|b| of.is_some() && b.str_at(&["mount", "device"]) == of);
+            if all[i + 1..].iter().any(over) && !itself {
+                let zfs = e.get_str("fstype") == Some("zfs");
+                let hid = if zfs { &mut sets } else { &mut devs };
+                hid.extend(of.map(str::to_string));
+            }
+        }
+        return (sets, devs);
+    }
     if found.found.is_empty() {
         return (sets, devs);
     }
@@ -174,11 +202,12 @@ fn sets(layout: &Layout) -> Vec<Set> {
         let (bytes, used) = (number(d, "referenced"), number(d, "used"));
         let volume = d.get_str("type") == Some("volume");
         let hidden = hidden.contains(&name);
-        let idle = || d.get_str("mounted") == Some("no") && !by.read(layout, d);
+        let beside = by.beside.iter().any(|p| name.split('/').next() == Some(p));
+        let idle = || d.get_str("mounted") == Some("no") && !by.read(d);
         let there = if volume {
-            for_system(layout, &name) || volume_read(layout, &name, &devs)
+            for_system(layout, &name) || volume_read(layout, &name, &devs, beside)
         } else {
-            d.get_str("type") != Some("filesystem") || !(hidden || idle())
+            d.get_str("type") != Some("filesystem") || !(hidden || beside || idle())
         };
         if there || !hidden && is_source(layout, &name) {
             return None;
@@ -195,7 +224,8 @@ fn sets(layout: &Layout) -> Vec<Set> {
         let set = Set {
             name,
             volume,
-            hidden,
+            hidden: hidden && !beside,
+            beside,
             bytes,
             size,
             kind,
@@ -239,20 +269,28 @@ fn is_volume(spec: &str, name: &str) -> bool {
 /// Whether the backup has all that is on volume NAME, or load makes it again
 /// (swap, and Ubuntu's rpool/keystore, whose LUKS container was open: its new key
 /// goes there, commands.rs `keystores`).  HIDDEN: the devices of which it hasn't all
-/// (`hidden`).  (`FreeBSD` and illumos have no device for it in the dump, only the
-/// mount.)
-fn volume_read(layout: &Layout, name: &str, hidden: &BTreeSet<String>) -> bool {
+/// (`hidden`).  BESIDE: only a source of the backup counts, no mount (`By`).
+/// (`FreeBSD` and illumos have no device for it in the dump, only the mount.)
+fn volume_read(layout: &Layout, name: &str, hidden: &BTreeSet<String>, beside: bool) -> bool {
     let pool = name.split('/').next().unwrap_or_default();
     let mut devs = zvols_of(layout, pool).into_iter();
     let mut mounts = layout.arr(&["storage", "mounts"]).iter();
-    devs.any(|(dev, of)| of == name && all_read(layout, &dev, hidden, 0))
+    let lists = &["backup_sources", "mounts"][..if beside { 1 } else { 2 }];
+    let its = |x: &str| is_volume(x, name) && !hidden.contains(x);
+    devs.any(|(dev, of)| of == name && all_read(layout, &dev, hidden, lists, 0))
         || Family::of_layout(&layout.v).is_some()
-            && mounts.any(|m| m.get_str("source").is_some_and(|x| is_volume(x, name)))
+            && mounts.any(|m| m.get_str("source").is_some_and(its))
 }
 
-/// The same of what is on device DEV: that was mounted (what of it is in no
-/// backup was left out on purpose), or in use as swap.
-fn all_read(layout: &Layout, dev: &str, hidden: &BTreeSet<String>, depth: usize) -> bool {
+/// The same of what is on device DEV: that is in one of LISTS, so it was mounted (what
+/// of it is in no backup was left out on purpose), or in use as swap.
+fn all_read(
+    layout: &Layout,
+    dev: &str,
+    hidden: &BTreeSet<String>,
+    lists: &[&str],
+    depth: usize,
+) -> bool {
     let Some(d) = layout
         .device(dev)
         .filter(|_| depth < 8 && !hidden.contains(dev))
@@ -263,7 +301,7 @@ fn all_read(layout: &Layout, dev: &str, hidden: &BTreeSet<String>, depth: usize)
         let mut all = layout.arr(&["storage", k]).iter();
         all.any(|e| e.get_str("device") == Some(dev))
     };
-    if d.str_at(&["content", "type"]) == Some("swap") || on("mounts") || on("backup_sources") {
+    if d.str_at(&["content", "type"]) == Some("swap") || lists.iter().any(|k| on(k)) {
         return true;
     }
     let parts = d.arr_at(&["partitions"]).iter().map(|p| p.get_str("name"));
@@ -272,7 +310,10 @@ fn all_read(layout: &Layout, dev: &str, hidden: &BTreeSet<String>, depth: usize)
     let over = over.filter_map(|x| x.get_str("name"));
     let over = over.filter(|x| layout.slaves(x).iter().any(|s| s == dev));
     let on: Vec<&str> = parts.flatten().chain(over).collect();
-    !on.is_empty() && on.iter().all(|x| all_read(layout, x, hidden, depth + 1))
+    !on.is_empty()
+        && on
+            .iter()
+            .all(|x| all_read(layout, x, hidden, lists, depth + 1))
 }
 
 /// Whether NAME, `--accept-empty`'s, is dataset SET, or what that is under.  Not a
@@ -298,8 +339,18 @@ fn device_names(layout: &Layout, on: &[String]) -> Vec<String> {
     all
 }
 
+/// The devices of LAYOUT's imported pool P that hold its data: not its caches and
+/// spares, nor its logs, which can outlive all that no backup has of it.
+fn data_devices(layout: &Layout, p: &Value) -> Vec<String> {
+    let mut p = p.clone();
+    if let Some(Value::Obj(classes)) = p.at_mut(&["vdevs"]) {
+        classes.retain(|(class, _)| !matches!(class.as_str(), "l2cache" | "spares" | "logs"));
+    }
+    pool_devices(layout, &p).0
+}
+
 /// LAYOUT's imported pools that have something that no backup has, each with its
-/// devices.
+/// `data_devices`.
 fn pools(layout: &Layout) -> Vec<(&Value, Vec<String>, Vec<Set>)> {
     let mut all = sets(layout);
     all.retain(|x| x.kind == Kind::Lost);
@@ -310,7 +361,7 @@ fn pools(layout: &Layout) -> Vec<(&Value, Vec<String>, Vec<Set>)> {
             .iter()
             .filter(|x| x.name.split('/').next() == Some(name));
         let its: Vec<Set> = its.cloned().collect();
-        let (on, _) = pool_devices(layout, p);
+        let on = data_devices(layout, p);
         // (One in a raw volume comes back with its bytes.)
         let raw = !on.is_empty() && on.iter().all(|d| unbacked::in_a_raw_volume(layout, d));
         (!its.is_empty() && !raw).then_some((p, on, its))
@@ -332,7 +383,7 @@ pub(crate) fn accepts(layout: &Layout, name: &str) -> bool {
 /// now: load makes the pool again under its GUID (but on illumos), and each device
 /// with another, so by that it is the one that the dump found, or it can't be told
 /// (`undated`).  FAM: the system load runs on (None: Linux).
-pub(super) fn problems(
+pub(crate) fn problems(
     fam: Option<Family>,
     layout: &Layout,
     opts: &Options,
@@ -377,11 +428,15 @@ fn problem(
     let guid = imported_guid(p).unwrap_or_default();
     let list: Vec<String> = sets.iter().map(Set::shown).collect();
     let volumes = sets.iter().any(|x| x.volume);
-    let idle = sets.iter().any(|x| !x.volume && !x.hidden);
+    let beside = sets.iter().any(|x| !x.volume && x.beside);
+    let idle = sets.iter().any(|x| !x.volume && !x.hidden) && !beside;
     let hidden = sets.iter().any(|x| x.hidden);
     let mut why = Vec::new();
     if volumes {
         why.push("a backup has files, not volumes");
+    }
+    if beside {
+        why.push("the rescue stick didn't open this pool, which was imported already, so it read none of its datasets");
     }
     why.extend(match (idle, hidden) {
         (true, true) => Some("those datasets were mounted nowhere, or hidden by another mount, when the dump was made"),
@@ -414,6 +469,7 @@ fn problem(
         "give --accept-empty {short} to restore onto {on} without {it} (or the name of a volume or dataset, for that and what is below it{odd})"
     );
     let way = (!volumes).then(|| match (idle, hidden) {
+        _ if beside => format!("export the pool on the rescue stick (`zpool export {pool}`)"),
         (_, false) => format!("mount {it}"),
         (true, true) => format!("mount {it}, with nothing over {it}"),
         (false, true) => format!("unmount what hides {it}"),
@@ -452,6 +508,7 @@ fn problem(
         .with("pool", pool)
         .with("guid", guid)
         .with("datasets", Value::Arr(sets.collect()));
+    let p = if beside { p.with("beside", true) } else { p };
     match held {
         Ok((_, is)) if !is.sure => p.with("undated", true),
         Ok(_) => p,
@@ -478,9 +535,14 @@ impl Builder<'_> {
         let sets = sets(self.layout);
         let of = |kind: Kind| -> Vec<&Set> {
             let all = sets.iter();
-            all.filter(|x| x.kind == kind && !x.hidden && (!x.volume || kind == Kind::Clone))
+            all.filter(|x| x.kind == kind && !x.hidden && !x.beside)
+                .filter(|x| !x.volume || kind == Kind::Clone)
                 .collect()
         };
+        // (On Linux, `covered_notes` has the hidden ones.)
+        let hidden = sets.iter().filter(|x| x.hidden && self.fam.is_some());
+        let beside = sets.iter().filter(|x| x.beside && !x.volume);
+        let (hidden, beside): (Vec<&Set>, Vec<&Set>) = (hidden.collect(), beside.collect());
         let shown = |x: &Set| {
             let size = x.bytes.map(|b| format!(" ({})", human(b)));
             format!("{}{}", x.name, size.unwrap_or_default())
@@ -491,6 +553,18 @@ impl Builder<'_> {
             notes.push(format!(
                 "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}; they are made empty (mount them, or load their keys, and dump and back up again to have them)",
                 listed(&lost, shown)
+            ));
+        }
+        if !hidden.is_empty() {
+            notes.push(format!(
+                "ZFS datasets that another mount hid when the dump was made, so the backup has none of their files: {}; they are made empty (unmount what hides them, then dump and back up again to have them)",
+                listed(&hidden, shown)
+            ));
+        }
+        if !beside.is_empty() {
+            notes.push(format!(
+                "ZFS datasets of a pool that was imported before the rescue stick opened the system, so the backup has none of their files: {}; they are made empty (export the pool, then dump and back up again to have them)",
+                listed(&beside, shown)
             ));
         }
         if !small.is_empty() {

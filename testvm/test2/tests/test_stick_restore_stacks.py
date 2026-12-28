@@ -1671,31 +1671,41 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.plan(pool)
         r = self.run_bash(["vda3", "rpool", "rpool/data", "rpool/old", "rpool/dat"], then="accept_empty_words; accept_empty_screen")
         nor = "a backup has files, not volumes such as a virtual machine's disk, nor a dataset that was mounted nowhere"
-        many = "The pool is on /dev/sdb now, and that is their only copy.  The restore makes them anew, EMPTY, and without snapshots: what they hold is lost.  To keep it, answer no and copy off what they hold.  Not in the backup:"
+        many = "The pool is on /dev/sdb now, and that is their only copy.  The restore makes them anew, EMPTY, and without snapshots: what they hold is lost.  To keep it, answer no and copy off what they hold."
         w = self.words(r)
-        self.assertEqual(w[0], f"ZFS pool rpool has what the backup lacks ({nor}).  {many} rpool/data/vm-1, rpool/data/vm-2, rpool/old", r.stdout + r.stderr)
+        self.assertEqual(w[0], f"ZFS pool rpool has what the backup lacks ({nor}): rpool/data/vm-1, rpool/data/vm-2, rpool/old.  {many}", r.stdout + r.stderr)
         self.assertEqual(w[1], w[0])
-        self.assertEqual(w[2], f"ZFS pool rpool has what the backup lacks ({nor}).  {many} rpool/data/vm-1, rpool/data/vm-2")
-        self.assertTrue(w[3].endswith("Not in the backup: rpool/old"), w[3])
+        self.assertEqual(w[2], f"ZFS pool rpool has what the backup lacks ({nor}): rpool/data/vm-1, rpool/data/vm-2.  {many}")
+        self.assertIn("): rpool/old.  The pool is on", w[3])
         self.assertIn("what it holds is lost.", w[3])
         self.assertTrue(w[4].startswith("rpool/dat comes back without the files"), w[4])
         self.assertIn("Comes back without the files the backup doesn't have (--accept-empty): ZFS pool rpool", r.stdout)
         self.plan({**pool, "way": "mount it", "datasets": sets[2:], "undated": True})
         w = self.words(self.run_bash(["vda3"]))
-        self.assertIn("lacks (mounted nowhere when the backup was made).  The pool is on /dev/sdb now.  It can't be told whether that is the old one, or one that an earlier restore made: this may be its only copy.", w[0])
-        self.assertTrue(w[0].endswith("answer no and mount it, then back up again, or copy off what it holds.  Not in the backup: rpool/old"), w[0])
+        self.assertIn("lacks (mounted nowhere when the backup was made): rpool/old.  The pool is on /dev/sdb now.  It can't be told whether that is the old one, or one that an earlier restore made: this may be its only copy.", w[0])
+        self.assertTrue(w[0].endswith("answer no and mount it, then back up again, or copy off what it holds."), w[0])
         # One that another mount hid, with the way that load gives.
         self.plan({**pool, "way": "unmount what hides it", "datasets": [{**sets[2], "hidden": True}]})
         w = self.words(self.run_bash(["rpool"]))
-        self.assertIn("lacks (mounted nowhere, or hidden by another mount, when the backup was made).", w[0])
+        self.assertIn("lacks (mounted nowhere, or hidden by another mount, when the backup was made): rpool/old.", w[0])
         self.assertIn("answer no and unmount what hides it, then back up again,", w[0])
         self.plan({**pool, "unread": "sdb1 can't be read"})
         self.assertIn("It isn't known whether the pool is still on /dev/sdb: sdb1 can't be read.  This may be their only copy.", self.words(self.run_bash(["rpool"]))[0])
-        # By any device of it, and however many it has: each is named.
+        # One of a pool that the stick didn't open, with a volume or without.
+        self.plan({**pool, "beside": True, "way": "export the pool on the rescue stick (`zpool export rpool`)", "datasets": sets[2:]})
+        w = self.words(self.run_bash(["rpool"]))
+        self.assertIn("lacks (the rescue stick that made the backup hadn't opened this pool): rpool/old.", w[0])
+        self.assertTrue(w[0].endswith("answer no and export the pool on the rescue stick (`zpool export rpool`), then back up again, or copy off what it holds."), w[0])
+        self.plan({**pool, "beside": True})
+        w = self.words(self.run_bash(["rpool"]))
+        self.assertIn("lacks (a backup has files, not volumes such as a virtual machine's disk, and the rescue stick that made the backup hadn't opened this pool): ", w[0])
+        # By any device of it, and however many it has: each is named, and what a yes
+        # does comes last, where it is on the screen.
         many = [{"name": f"rpool/data/vm-{i}-disk-0", "kind": "volume", "bytes": None} for i in range(300)]
         self.plan({**pool, "names": ["vda3", "vdb3", "vault"], "datasets": many})
         w = self.words(self.run_bash(["vdb3", "vault"]))
-        self.assertTrue(w[0].endswith("Not in the backup: " + ", ".join(x["name"] for x in many)), w[0])
+        self.assertIn("): " + ", ".join(x["name"] for x in many) + ".  The pool is on", w[0])
+        self.assertTrue(w[0].endswith("what they hold is lost.  To keep it, answer no and copy off what they hold."), w[0])
         self.assertEqual(w[1], w[0])
 
     def test_what_bko_holt_does_not_recognise_in_plain_words(self):

@@ -473,6 +473,8 @@ pub struct Problem {
     pub datasets: Vec<String>,
     /// Whether another mount hid one of those datasets.
     pub hides: bool,
+    /// Whether the rescue stick made the backup, and hadn't opened that pool.
+    pub beside: bool,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -531,6 +533,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         partitions: strs(p, "partitions"),
         datasets: p.arr_at(&["datasets"]).iter().filter_map(|d| st(d, "name")).collect(),
         hides: p.arr_at(&["datasets"]).iter().any(|d| d.get_bool("hidden") == Some(true)),
+        beside: p.get_bool("beside") == Some(true),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),

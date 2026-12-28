@@ -77,8 +77,9 @@ impl TtySource {
 
 impl Source for TtySource {
     fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> io::Result<Got> {
-        self.input
-            .read(buf, i32::try_from(timeout_ms).unwrap_or(i32::MAX))
+        // Never negative: poll would wait for ever.
+        let timeout_ms = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
+        self.input.read(buf, timeout_ms)
     }
 
     fn size(&mut self) -> Size {

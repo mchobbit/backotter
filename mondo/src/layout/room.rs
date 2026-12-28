@@ -14,9 +14,6 @@ use crate::room::{BTRFS, Fits, Holds, Need, PER_SET, Volume, on, rough};
 
 const GIB: u64 = 1 << 30;
 
-/// The open point's code, which `run` looks for.
-pub(super) const CODE: &str = "may_not_fit";
-
 /// A file system of the layout that files go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
@@ -542,8 +539,12 @@ fn can_grow(group: &Value, lv: &str) -> bool {
     !own.is_empty() && own.iter().all(linear) && !all.any(of_snapshot)
 }
 
+/// The open point's code, which `run` looks for.
+pub(super) const CODE: &str = "may_not_fit";
+
 /// Warns where the files may not fit, by a rough count.
 pub(super) fn plan(work: &mut Work<'_>, layout: &mut Value, answers: &Answers) {
+    // autorewritten
     let names = &work.facts.names;
     let places = places(work.facts, layout);
     let volumes: Vec<&Volume> = places.iter().map(|p| &p.volume).collect();
@@ -556,65 +557,70 @@ pub(super) fn plan(work: &mut Work<'_>, layout: &mut Value, answers: &Answers) {
     if short.is_empty() {
         return;
     }
-    let one = |(p, need): &(&Place, u64)| {
-        let holds = size(p.holds.bytes);
-        let holds = match p.used {
-            Some(used) => format!("{holds}, of which {} were in use", size(used)),
-            None => format!("about {holds}"),
-        };
-        format!(
-            "{}.  It holds {holds}, and restored they may take about {}",
-            p.named(),
-            size(*need)
-        )
+
+    let all: Vec<String> = short.iter().map(|(p, need)| too_small(p, *need)).collect();
+    let what = format!(
+        "the files may not fit on {}",
+        all.join(".  And they may not fit on ")
+    );
+
+    let mut why = WHY.to_string();
+    // On which of them the files of a mounted image come to lie.
+    let place_of = |dir: &str| {
+        let i = on(volumes.iter().copied(), dir.trim_matches('/').as_bytes())?;
+        places.get(i)
     };
-    let all: Vec<String> = short.iter().map(one).collect();
-    let mut remedies: Vec<String> = short.iter().map(|(p, _)| p.remedy(None)).collect();
-    remedies.dedup();
+    let images = left::images_with_files(work.facts);
+    let mut with_images = images.iter().filter_map(|(dir, _)| place_of(dir));
+    if with_images.any(|p| short.iter().any(|(s, _)| *s == p)) {
+        why += ".  And what was in a mounted image, as a snap is one, comes back as files beside \
+                the image";
+    }
     // The last one can be small, and is in none of the counts.
     let sets = names.sets.values().sum::<u64>() + 1;
-    // On which of them the files of a mounted image come to lie.
-    let at = |dir: &str| on(volumes.iter().copied(), dir.trim_matches('/').as_bytes());
-    let images = left::images_with_files(work.facts);
-    let images = images.iter().filter_map(|(dir, _)| places.get(at(dir)?));
-    let snaps = if images
-        .into_iter()
-        .any(|p| short.iter().any(|(s, _)| *s == p))
-    {
-        ".  And what was in a mounted image, as a snap is one, comes back as files beside the image"
-    } else {
-        ""
-    };
-    let trees = if short.iter().any(|(p, _)| p.volume.is_btrfs()) {
-        format!(".  But {BTRFS}")
-    } else {
-        String::new()
-    };
-    let words = Words {
-        what: format!(
-            "the files may not fit on {}",
-            all.join(".  And they may not fit on ")
-        ),
-        why: format!(
-            "{WHY}{snaps}.  There are {sets} sets, and most hold about {} each{trees}",
-            size(PER_SET)
-        ),
-        risk: format!(
-            "`unpack` stops for want of room, with the disks already erased.  Before that, \
-             `bko-mondo check --layout FILE` counts how much room the files need: it reads the \
-             whole backup, about as long as `unpack`, and writes nothing.  If they don't fit, {}",
-            remedies.join(".  And ")
-        ),
-        ..Words::default()
-    };
+    let each = size(PER_SET);
+    why += &format!(".  There are {sets} sets, and most hold about {each} each");
+    if short.iter().any(|(p, _)| p.volume.is_btrfs()) {
+        why += &format!(".  But {BTRFS}");
+    }
+
+    let mut remedies: Vec<String> = short.iter().map(|(p, _)| p.remedy(None)).collect();
+    remedies.dedup();
+    let risk = format!(
+        "`unpack` stops for want of room, with the disks already erased.  Before that, \
+         `bko-mondo check --layout FILE` counts how much room the files need: it reads the \
+         whole backup, about as long as `unpack`, and writes nothing.  If they don't fit, {}",
+        remedies.join(".  And ")
+    );
+
     work.marks.open(
         CODE,
         OpenKind::Possible,
         Vec::new(),
         (Whence::Derived, "the number of sets"),
-        words,
+        Words {
+            what,
+            why,
+            risk,
+            ..Words::default()
+        },
     );
     assemble::opened(layout, work, answers);
+}
+
+/// `/ (ext4 on vda2).  It holds ...`: a place that may be too small for so much NEED.
+fn too_small(p: &Place, need: u64) -> String {
+    // autorewritten
+    let holds = size(p.holds.bytes);
+    let holds = match p.used {
+        Some(used) => format!("{holds}, of which {} were in use", size(used)),
+        None => format!("about {holds}"),
+    };
+    format!(
+        "{}.  It holds {holds}, and restored they may take about {}",
+        p.named(),
+        size(need)
+    )
 }
 
 #[cfg(test)]

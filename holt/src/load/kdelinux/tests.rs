@@ -172,7 +172,11 @@ fn check_fails_on_each_mismatch() {
         ),
         (
             "@system/.etc.1763990000 isn't restored",
-            |t| remove(t, "/@system/.etc.1763990000"),
+            |t| {
+                remove(t, "/@system/.etc.1763990000");
+                // One with another name doesn't stand in for it.
+                t.dir("/@system/.etc.other");
+            },
             |_| {},
         ),
         (
@@ -695,7 +699,8 @@ fn notes_the_name_gpt_auto_gives_a_luks_volume() {
             AS_THEY_WERE,
         ],
     );
-    // crypttab names them.
+    // With any crypttab line, here only root's, no volume is looked at:
+    // luks-1's note goes too.
     let b = plan(&[
         ("storage.dm_devices", volumes),
         (

@@ -144,9 +144,11 @@ pub struct Want {
 /// systemd-boot is on the ESP.  A mismatch fails the stage; a half version
 /// the dump had (not the booted one) is a warning.
 ///
-/// The `CHECK_*` texts are fixed; between them go the dump's values, each a
-/// quoted word: the variables first, then a call of `img`, `ms` or `snap`
-/// for each image, `/etc` layer and snapshot.
+/// The `CHECK_*` texts are fixed.  Before them go the variables, T and the
+/// dump's values; between them, a call of `img`, `ms` or `snap` for each
+/// image, `/etc` layer and snapshot.  T and the dump's strings go through
+/// `shell_quote`; an image's size (a number or `-`) and a layer's `rw/data`
+/// flag (0 or 1) need no quoting.
 pub fn check_script(t: &str, w: &Want) -> String {
     // autorewritten
     let q = super::shell_quote;

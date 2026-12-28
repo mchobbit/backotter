@@ -345,7 +345,7 @@ fn one(path: &str, part: &str) -> Result<String, Box<dyn Error>> {
             MAX_IMAGE >> 20
         ));
     }
-    let mut b = Vec::new();
+    let mut b = Vec::with_capacity(before.len() as usize);
     image.read_to_end(&mut b)?;
     drop(image);
     Ok(match plan(&b, part)? {
@@ -660,7 +660,7 @@ mod tests {
     fn a_broken_module_list_is_an_error() {
         // autorewritten
         let error = |b: &[u8]| module_prefix(b, 0, b.len()).unwrap_err();
-        // Whatever the module's type, and seen before a prefix after it.
+        // Whatever the module's type.
         for kind in [0, 3] {
             for size in [0, 7, 23, usize::try_from(u32::MAX).unwrap()] {
                 let second = with(&module(kind, b"/boot\0"), 4, &le32(size));
@@ -670,6 +670,12 @@ mod tests {
                 );
             }
         }
+        // Seen before a good prefix module after it.
+        let broken = with(&module(0, b"ELF!"), 4, &le32(7));
+        assert_eq!(
+            error(&[module(1, b"ELF!"), broken, module(3, b"/boot\0")].concat()),
+            "a module header at 0xc has size 7, past the modules' end"
+        );
         for contents in [&b""[..], b"/boot", b"\xff"] {
             assert_eq!(
                 error(&module(3, contents)),
@@ -710,12 +716,12 @@ mod tests {
         assert_eq!(prefix(CORE_ROOT), "($root)/boot/grub");
     }
 
-    /// By Python's `lzma.compress` (raw, lc=3 lp=0 pb=2), 1024 bytes: "m";
-    /// four "mimg" that aren't the module info, each with what would be a
-    /// wrong answer; at offset 87 the info with "(,gpt3)/g"; another with
-    /// "(,gpt4)/g"; NULs.  The four: a module of size 4; "(,gpt7)", its
-    /// modules past the end; "(,gpt8)", its modules' offset 9, inside the
-    /// info; no modules.
+    /// By Python's `lzma.compress` (raw, lc=3 lp=0 pb=2), 1024 bytes: "mi";
+    /// from offset 2 four "mimg" that aren't the module info, each with what
+    /// would be a wrong answer; at offset 87 the info with "(,gpt3)/g";
+    /// another with "(,gpt4)/g"; NULs.  The four: a module of size 4;
+    /// "(,gpt7)", its modules past the end; "(,gpt8)", its modules' offset 9,
+    /// inside the info; no modules.
     const DECOYS: &[u8] = b"\x00\x36\x9a\x5d\x04\xce\x0b\xfd\x70\xc8\x4d\xe5\x8c\x6e\x50\xe2\
         \x1a\x73\x2e\x46\x9e\x18\xeb\x7a\x40\x7d\x34\x6a\xff\x08\xbf\x8f\x2d\xca\x99\x2b\xaf\x3f\
         \x29\x74\x02\xec\x32\xe5\xc2\xce\x07\x64\xb8\x6c\x9f\x01\xad\x13\xea\xac\xf1\xdf\x33\x14\

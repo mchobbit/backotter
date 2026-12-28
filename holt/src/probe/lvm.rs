@@ -53,6 +53,13 @@ pub(crate) struct LvDev<'a> {
     pub holders: Vec<&'a str>,
 }
 
+impl LvDev<'_> {
+    /// Whether the layer alone says that this is a thin pool's own.
+    fn has_pool_layer(&self) -> bool {
+        matches!(self.layer, Some("tdata" | "tmeta" | "tpool" | "pool"))
+    }
+}
+
 /// Whether device NAME is one of a thin pool's own devices: its data and
 /// metadata LVs (`_tdata`, `_tmeta`), its `-tpool`, the visible pool LV
 /// (by their layer), or an LV of the pool's volume group that only they
@@ -68,64 +75,52 @@ pub(crate) struct LvDev<'a> {
 /// holders, or with one that isn't the pool's, is no pool's own: the LVs
 /// on the pool (its thin LVs) and an LV of another volume group.
 pub(crate) fn thin_pool_own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'a>>) -> bool {
-    fn own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'a>>, depth: u8) -> bool {
-        let Some(d) = dev(name) else {
-            return false;
+    // autorewritten
+    // lvm2 stacks a few layers at most (a cache pool's raid1 data under a
+    // cached pool's data); deeper is a loop in a damaged dump.
+    const MAX_DEPTH: u32 = 8;
+
+    fn own<'a>(d: &LvDev<'a>, dev: &dyn Fn(&str) -> Option<LvDev<'a>>, depth: u32) -> bool {
+        let held_by_own = |holder: &&str| {
+            dev(holder).is_some_and(|h| h.vg == d.vg && own(&h, dev, depth.saturating_add(1)))
         };
-        if d.layer
-            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"))
-        {
-            return true;
-        }
-        // lvm2 stacks a few layers at most (a cache pool's raid1 data under
-        // a cached pool's data); deeper is a loop in a damaged dump.
-        depth < 8
-            && d.vg.is_some()
-            && !d.holders.is_empty()
-            && d.holders.iter().all(|h| {
-                dev(h).is_some_and(|x| x.vg == d.vg) && own(h, dev, depth.saturating_add(1))
-            })
+        d.has_pool_layer()
+            || (depth < MAX_DEPTH
+                && d.vg.is_some()
+                && !d.holders.is_empty()
+                && d.holders.iter().all(held_by_own))
     }
-    own(name, dev, 0)
+    dev(name).is_some_and(|d| own(&d, dev, 0))
 }
 
 /// `thin_pool_own` of device D of a dump (an entry of storage's device
 /// lists); FIND gives the dump's device by its name.  By D's layer alone
 /// where it has no name.
 pub(crate) fn thin_pool_own_in<'a>(d: &'a Value, find: &dyn Fn(&str) -> Option<&'a Value>) -> bool {
+    // autorewritten
+    /// X as an LVM LV's device: one with a layer or of dm's target "lvm".
     fn view(x: &Value) -> Option<LvDev<'_>> {
-        let layer = x.at(&["dm", "lv_layer"]).and_then(Value::as_str);
-        if layer.is_none() && x.at(&["dm", "target"]).and_then(Value::as_str) != Some("lvm") {
+        // autorewritten
+        let dm = x.get("dm")?;
+        let layer = dm.get_str("lv_layer");
+        if layer.is_none() && dm.get_str("target") != Some("lvm") {
             return None;
         }
+        let vg = dm.get("vg_uuid").or_else(|| dm.get("vg"));
+        let holders = x.arr_at(&["holders"]).iter();
         Some(LvDev {
             layer,
-            vg: x
-                .at(&["dm", "vg_uuid"])
-                .or_else(|| x.at(&["dm", "vg"]))
-                .and_then(Value::as_str),
-            holders: x
-                .get("holders")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect(),
+            vg: vg.and_then(Value::as_str),
+            holders: holders.filter_map(Value::as_str).collect(),
         })
     }
-    let Some(name) = d.get("name").and_then(Value::as_str) else {
-        return view(d)
-            .and_then(|x| x.layer)
-            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"));
+    let Some(name) = d.get_str("name") else {
+        return view(d).is_some_and(|x| x.has_pool_layer());
     };
-    let dev = |n: &str| {
-        if n == name {
-            view(d)
-        } else {
-            find(n).and_then(view)
-        }
-    };
-    thin_pool_own(name, &dev)
+    thin_pool_own(name, &|n| {
+        let x = if n == name { Some(d) } else { find(n) };
+        x.and_then(view)
+    })
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {

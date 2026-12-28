@@ -857,6 +857,9 @@ pub(crate) fn becomes(layout: &Layout, src: &str) -> (&'static str, &'static str
             "erase it and leave its LUKS container EMPTY",
             "with its LUKS container left empty",
         )
+    } else if layout.disk(src).is_some_and(|d| !d.used) {
+        // (No target is asked for it: that is another disk's.)
+        ("erase it, for another disk of the backup", "without it")
     } else if is_leaf(layout, src) {
         (
             "erase it and leave its partition EMPTY",
@@ -989,6 +992,8 @@ const ON_SOME_MD: Is =
 const WITH_FILES: Is = sure(", with files on it");
 /// It is a partition's content that no probe knows.
 const THERE: Is = sure("");
+/// The same on what may be another disk.
+const MAYBE_THERE: Is = unsure("");
 
 /// The generation below which a btrfs is young: it goes up with each commit,
 /// one in 30 seconds while something is written, so that a new one is there
@@ -1655,7 +1660,12 @@ impl Unbacked {
     /// A of LAYOUT, which load leaves empty (load/apart.rs).
     pub(crate) fn apart(layout: &Layout, a: &Apart) -> Self {
         if a.at.is_empty() {
-            Self::nowhere(layout, &a.dev, a.holds.unread())
+            // (Mounted, what no probe knows has no files in a restore as it
+            // was, and an open BitLocker refuses the layout.)
+            Self {
+                way: None,
+                ..Self::nowhere(layout, &a.dev, a.holds.unread())
+            }
         } else {
             Self::extra(layout, &a.dev, &a.at)
         }
@@ -1751,6 +1761,14 @@ fn held_of<'a>(
     holds: Option<&Holds>,
 ) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
     let src = &x.dev;
+    if let (Some(_), Some(d)) = (holds, layout.disk(src)) {
+        let there = wiped.iter().filter_map(|(_, t)| {
+            let at = apart::found_whole(sys, t, d)?;
+            let is = |same: bool| if same { THERE } else { MAYBE_THERE };
+            Some((*t, at.map(|(at, same)| (at, is(same)))))
+        });
+        return there.min_by_key(|(_, x)| rank(x));
+    }
     // (Beside an own tree nothing is put back, mounted or not.)
     let beside = beside_the_tree(layout, src);
     let lack = match x.lack {
@@ -1970,7 +1988,9 @@ pub(crate) fn only_copy_problems(
         }
         let unmarked = unmarked(layout, src);
         if disk_of(layout, src).is_none() && !beside_the_tree(layout, src) && !unmarked {
-            out.extend(c.and_then(|c| stacked_only_copy(layout, sys, &wiped, x, c)));
+            let c = c.unwrap_or(&Value::Null);
+            let p = stacked_only_copy(layout, sys, &wiped, x, (c, &ty));
+            out.extend(p.map(|p| marked(p, holds)));
             continue;
         }
         let Some((t, held)) = held_of(layout, sys, &wiped, x, c, holds) else {
@@ -2006,7 +2026,7 @@ pub(crate) fn only_copy_problems(
                 )
             }
         };
-        let mut p = x.problem(text, &dev, t, &ty);
+        let mut p = marked(x.problem(text, &dev, t, &ty), holds);
         match &held {
             Ok((_, is)) if !is.sure => p = p.with("undated", true),
             Ok(_) => {}
@@ -2021,6 +2041,15 @@ pub(crate) fn only_copy_problems(
     }
     out.extend(as_one(layout, sys, &wiped, lvs));
     out
+}
+
+/// P, with `unrecognised` where it HOLDS what no probe knows: no filesystem is
+/// made there again, and mounting it may not help.
+fn marked(p: Problem, holds: Option<&Holds>) -> Problem {
+    match holds {
+        Some(Holds::Unknown(_)) => p.with("unrecognised", true),
+        _ => p,
+    }
 }
 
 /// An LV that `only_copy_problems` refuses.
@@ -2122,8 +2151,8 @@ fn lvs_text(lvs: &[LostLv<'_>], own: bool) -> String {
     )
 }
 
-/// `only_copy_problems`' problem for X, a filesystem C on an md array or in a
-/// LUKS container: where a target of WIPED holds the container under it as the
+/// `only_copy_problems`' problem for X, a filesystem C, of type TY, on an md array
+/// or in a LUKS container: where a target of WIPED holds the container under it as the
 /// dump found it (`marked_under`, `held_now`), or none does and its place can't
 /// be read (`unread`).  Its fields as the plain one's, and the container's
 /// type and where it is (`container`, `container_at`; not with `unread`),
@@ -2133,13 +2162,12 @@ fn stacked_only_copy(
     sys: &Sys,
     wiped: &[(&Disk, &TargetDisk)],
     x: &Unbacked,
-    c: &Value,
+    (c, ty): (&Value, &str),
 ) -> Option<Problem> {
     let src = &x.dev;
     let leaves = marked_under(layout, src, 0);
     // (Linux alone, as `held_of`.)
     let (leaf, t, place, cty, uuid) = held_now(None, layout, sys, wiped, &leaves, true)?;
-    let ty = s(c, "type").unwrap_or_default();
     let label = s(c, "label")
         .map(|l| format!(" \"{l}\""))
         .unwrap_or_default();
@@ -2157,7 +2185,7 @@ fn stacked_only_copy(
             x.accepted
         ),
     };
-    let p = x.problem(text, src, t, &ty).with("container", cty.as_str());
+    let p = x.problem(text, src, t, ty).with("container", cty.as_str());
     let p = match place {
         Place::At(at) => p.with("container_at", at_name(&at)),
         Place::Unread(why) => p.with("unread", why),
@@ -2184,7 +2212,9 @@ pub(crate) fn lost_md_partitions(layout: &Layout, md: &str) -> Vec<String> {
         entries.any(|e| e.get_str("device") == Some(dev))
     };
     let lost = parts.iter().filter_map(|p| {
-        let (dev, ty) = (p.get_str("name")?, p.str_at(&["content", "type"])?);
+        let dev = p.get_str("name")?;
+        let ty = p.str_at(&["content", "type"]).map(str::to_string);
+        let ty = ty.or_else(|| apart::named(layout, dev))?;
         let is_lost = ty != "swap"
             && !on("mounts", dev)
             && !on("backup_sources", dev)
@@ -2818,13 +2848,18 @@ impl Builder<'_> {
             || super::zfslost::accepts(self.layout, dev)
     }
 
-    /// The same of what is beside an own tree.
+    /// The same of what is beside an own tree, and of what only udev has a name
+    /// for on any system.
     fn accepts_beside(&self, dev: &str) -> bool {
-        if own_tree(&self.layout.v).is_none() {
+        if super::steamos::of(&self.layout.v).is_some() {
             return false;
         }
+        let own = own_tree(&self.layout.v).is_some();
         let apart = apart::all(self.layout);
         let made = |n: &str| {
+            if !own {
+                return false;
+            }
             let ty = self.layout.content(n).and_then(|c| s(c, "type"));
             ty.is_some_and(|t| FILLED.contains(&t.as_str()) || LEFT_EMPTY.contains(&t.as_str()))
                 && Unbacked::beside(self.layout, n).is_some()

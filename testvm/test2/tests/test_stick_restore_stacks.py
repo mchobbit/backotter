@@ -1687,6 +1687,19 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.plan({**pool, "unread": "sdb1 can't be read"})
         self.assertIn("It isn't known whether the pool is still on /dev/sdb: sdb1 can't be read.  This may be their only copy.", self.words(self.run_bash(["rpool"]))[0])
 
+    def test_what_bko_holt_does_not_recognise_in_plain_words(self):
+        """only_copy with unrecognised (BitLocker, ReiserFS; the user, 2026-12-28):
+        nothing is made in its place, and nothing says to mount it."""
+        p = {"code": "only_copy", "text": "x", "dev": "sda3", "target": "sdb", "type": "BitLocker", "mount": "", "why": "unmounted", "way": None, "unrecognised": True}
+        held = "sda3 (BitLocker) held something that bko-holt doesn't recognise, and nothing had it mounted or open when the backup was made, so the backup has nothing of it.  "
+        end = " its only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds, or back it up another way."
+        for more, where in (({}, "It is on /dev/sdb now, and that is"),
+                            ({"undated": True}, "Something like that is on /dev/sdb now, and this may be"),
+                            ({"unread": "sdb3 can't be read"}, "It isn't known whether that is still on /dev/sdb: sdb3 can't be read.  This may be")):
+            self.plan({**p, **more})
+            r = self.run_bash(["sda3"])
+            self.assertEqual(self.words(r)[0], held + where + end, r.stdout + r.stderr)
+
     def test_a_seed_device_in_plain_words(self):
         """only_copy with seed_of (QA 66), a btrfs's seed device: the backup
         has the files, as the btrfs built on it shows them."""

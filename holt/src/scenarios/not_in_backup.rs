@@ -38,6 +38,7 @@ mod apart;
 mod beside_raw;
 mod boot;
 mod both_disks;
+mod by_name;
 mod in_place;
 mod layers;
 mod lost_halves;

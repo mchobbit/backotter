@@ -1682,6 +1682,24 @@ pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, volumes: bool, disk
         if many { "are" } else { "is" }
     )
 }
+/// `only_copy` of what bko-holt knows by its name alone (`unrecognised`), which
+/// nothing had in use: BitLocker, ReiserFS.  The restore makes nothing in its place.
+pub const UNKNOWN_CONTENT_TODO: &str = "If you can do without what is on it, let the restore erase it.  Else stop here: copy off what it holds, or back it up another way.";
+/// DEV: the device; TY: that name; DISK, UNREAD, UNDATED: as `pool_data`'s.
+pub fn unknown_content(dev: &str, ty: Option<&str>, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+    let (ty, it) = (ty.map(|t| format!(" ({t})")).unwrap_or_default(), "what is on it");
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether {it} is still on {on}: {why}.  This may be its only copy."),
+        None if undated => format!("Something that bko-holt doesn't recognise is on {on} right now, and this may be its only copy."),
+        None => format!("It is on {on} right now, and that is its only copy."),
+    };
+    format!(
+        "{dev}{ty} held something that bko-holt doesn't recognise, and nothing had it mounted or open when the backup was made, so the backup has nothing of it.  {is}\n\n\
+         If you go on, the restore erases it and puts nothing of it back.  Nothing can give it back after that.  To keep it, say No and copy off what it holds, or back it up another way.\n\n\
+         Erase {it}?"
+    )
+}
 /// The same for DISK here, which isn't blank and may hold THINGS, what
 /// bko-backup left out: everything on it is erased, only on an explicit yes.
 pub const LEFT_OUT_TODO: &str = "If you can do without what is on that disk, let the restore erase it.  Else stop here, and copy off what it holds.";

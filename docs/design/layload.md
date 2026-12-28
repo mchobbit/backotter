@@ -1445,8 +1445,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   only in a restore in place, until `--accept-empty` names it or
   `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
   and bko-stick-restore offer both.  The rule behind these, for every kind of
-  device and for a ZFS pool's volumes and unmounted datasets, is in
-  only-copy-rule.md.  So a disk
+  device, for a ZFS pool's volumes and unmounted datasets, and for what only
+  udev has a name for (BitLocker, ReiserFS), is in only-copy-rule.md.  So a disk
   with raw volumes alone may be left out too.  Such a pool whose disk can't be left out, as it is on the system's
   own disk, wholly or with one device, is refused until `--accept-empty`
   names one of its devices.  SRC is the layout's name for it (`sdb`, or

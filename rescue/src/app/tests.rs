@@ -4070,6 +4070,38 @@ fn a_pools_volumes_and_unmounted_datasets_are_erased_only_on_a_yes() {
     }
 }
 
+/// What bko-holt knows by its name alone (BitLocker, ReiserFS): nothing is made in
+/// its place, and mounting it isn't the way to keep it.
+#[test]
+fn what_bko_holt_does_not_recognise_is_erased_only_on_a_yes() {
+    let json = r#"{"code": "only_copy", "text": "x", "dev": "sda3", "target": "sdb", "type": "BitLocker", "mount": "", "why": "unmounted", "way": null, "unrecognised": true}"#;
+    let maybe = json.replace(r#""unrecognised""#, r#""undated": true, "unrecognised""#);
+    let unread = json.replace(r#""unrecognised""#, r#""unread": "sdb3 can't be read at byte 0", "unrecognised""#);
+    for (json, says) in [
+        (json, "right now, and that is its only copy."),
+        (&maybe, "right now, and this may be its only copy."),
+        (&unread, "sdb3 can't be read at byte 0.  This may be its only copy."),
+    ] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+            for s in ["sda3 (BitLocker) held something that bko-holt doesn't recognise, and nothing had it mounted or open", &one_spaced(says), "erases it and puts nothing of it back", "Enter: No | Esc: no"] {
+                assert!(q.contains(s), "{s:?}: {q}");
+            }
+            assert!(!q.contains("anew"), "{q}");
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            let todo = if p.unread.is_some() { s::UNREAD_TODO } else { s::UNKNOWN_CONTENT_TODO };
+            assert!(help.contains(&one_spaced(todo)), "{help}");
+            let accepted = if yes { vec!["sda3"] } else { vec![] };
+            assert_eq!(t.app.accept_empty, accepted);
+        }
+    }
+}
+
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
 /// the files, so the question doesn't say that it has none, but where they
 /// go, and that the device comes back empty.

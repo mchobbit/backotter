@@ -453,6 +453,9 @@ pub struct Problem {
     /// `only_copy`'s: it can't be told whether what is there is the one the
     /// dump found or one an earlier restore made.
     pub undated: bool,
+    /// `only_copy`'s: bko-holt doesn't know what is there but by its name
+    /// (BitLocker, ReiserFS), so the restore makes nothing in its place.
+    pub unrecognised: bool,
     /// `only_copy`'s, where it is of several LVs: each one's own, the first
     /// being the one that the other fields are of.
     pub lvs: Vec<Problem>,
@@ -516,6 +519,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         container_at: st(p, "container_at"),
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
+        unrecognised: p.get_bool("unrecognised") == Some(true),
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         partitions: strs(p, "partitions"),
         datasets: p.arr_at(&["datasets"]).iter().filter_map(|d| st(d, "name")).collect(),

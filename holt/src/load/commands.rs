@@ -5543,8 +5543,8 @@ impl Builder<'_> {
             .filter_map(|p| {
                 let n = s(p, "name")?;
                 let ty = p
-                    .at(&["content", "type"])
-                    .and_then(Value::as_str)
+                    .str_at(&["content", "type"])
+                    .or(p.str_at(&["unrecognised", "type"]))
                     .unwrap_or("nothing recognised")
                     .to_string();
                 Some((n, ty))

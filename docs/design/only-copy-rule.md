@@ -7,7 +7,7 @@ Decided by the user on 2026-12-28. Measured on the 118 recorded machines in
 1), ZFS pools included (`load/zfslost.rs`). The one list of section 2 (step 1) isn't
 built. The places that find candidates are 26 functions, 835 lines in four files, and
 they need seven pieces of the plan's own state. So "it reads only the layout" is wrong,
-and moving them would be bigger and riskier than planned. Steps 2 to 4 are built on the
+and moving them would be bigger and riskier than planned. Steps 2 to 5 are built on the
 code as it was. What is missing is the guard: a new kind of device that nobody thought
 of doesn't fail a test.
 
@@ -28,7 +28,7 @@ its disk out. Onto a blank or other disk, a note.
 | Known to be empty, or as good as | ZFS dataset: `referenced` at most 256 KiB (empty ones on the recorded machines have 24 to 196 KiB). A note names it, as it may hold a few small files: see 6. btrfs subvolume: `has_files` false. Never a ZFS volume: see 3 |
 | Made again by the restore | ESPs left to the boot stage. Ubuntu's `rpool/keystore`, if the dump had it open: load makes the volume, its LUKS and its ext4 again, and `keystores()` writes the pool's new key into it (checked in the code) |
 | A stale md member | `array_runs` |
-| Nothing recognised on it | `content` null (BIOS boot, FreeBSD's swap): not known to hold anything. Beside an own tree `unrecognised` says more, and it is refused, as today. See the question in 6 |
+| Nothing recognised on it, and no name for it | `content` null (BIOS boot, Microsoft reserved, a vendor's partition): not known to hold anything, so a note at most. With a name (`unrecognised`: BitLocker, ReiserFS) it is refused: section 4. Beside an own tree it is refused without a name too, as before |
 | SteamOS | `steamos.rs`: its warning only |
 
 **Outside the rule**, as they hold for blank targets too: `lv_unread`,
@@ -124,6 +124,30 @@ bko-rescue: one question for each pool, No the default, with the list (it scroll
 `--accept-empty` with `dev`. bko-stick-restore says what each name that it was given
 covers.
 
+**What only udev has a name for** (step 5; user, 2026-12-28, "Refuse those too"). No
+probe of bko-holt knows BitLocker, ReiserFS, HFS+, APFS and the like, but udev has a name
+for them. The dump now records it (`unrecognised.type`) on ordinary systems too, and
+warns. In place, that is refused:
+
+| It is on | Known on the target by |
+|---|---|
+| a partition | its PARTUUID (MBR: its start), if it holds something unknown still; an earlier restore leaves it blank |
+| an open LUKS container, an md array, a partition of one | the container or member under it, as a filesystem there |
+| a whole disk | it needs no target, so only another disk's restore erases it: by its WWID, or serial and model; with neither, one as big that holds something unknown (`undated`) |
+| an LV | not lost: an LV with nothing recognised on it is in the backup byte for byte |
+
+- Not refused: what was mounted or open (it is in the backup, or load refuses the layout
+  for it anyway); a member of firmware RAID or multipath; a blank one, whose record in
+  udev is an old one.
+- What to do is "back it up another way", never "mount it". A dump made while a BitLocker
+  partition is open (`cryptsetup open --type bitlk`) is refused as a whole, as load can't
+  make what it is on. A mounted ReiserFS is in the backup, but load refuses that dump too
+  until `--accept-empty`.
+- The problem has `unrecognised`: true, so that bko-rescue and the stick don't say that it
+  is made anew.
+- An older dump has no such record, so nothing changes for it: a note says that the
+  partition comes back empty.
+
 **Older dumps:** without `backup_sources` the mounts decide; without what was mounted
 (Sculpt's too), nothing is refused, as today; without `vdev_guid`, `undated`.
 
@@ -138,6 +162,7 @@ covers.
 3. ZFS: the pool's refusal, `as_dumped`'s `zfs_member` arm, `--accept-empty`.
 4. bko-rescue, the stick, bko-backup's sentence, holt-json.md, layload.md, and a
    `DECISION(only-copy-rule)` comment.
+5. What only udev has a name for (section 4), with `DECISION(only-copy-unknown-type)`.
 
 Tests:
 - **The table** (not built, as it needs step 1's list): plain, LUKS, md, md partition, LV, LUKS on LV, md on LV, LUKS on md on
@@ -171,9 +196,10 @@ Tests:
   dumps) has a note alone, as before.
 - Scripts that restore a Proxmox server in place will stop until they accept it.
 
-**Question for the user.** On an ordinary system, a partition whose content bko-holt
-doesn't recognise (BitLocker, ReiserFS) is erased in place without a refusal: only
-beside an own tree does the dump record that something is on it. Should the rule cover
-it? Suggested: not in this change. It needs a new record in the dump, and no recorded
-machine has such a partition. There is room for it: `unknown` content by name is one more
-kind for `closed_problems` (unbacked.rs) to refuse, looked for as apart.rs `found` does.
+**Question for the user.** On an ordinary system an unmounted NTFS or exFAT partition is
+still erased in place with only a note ("ntfs isn't restored by BackOtter; the partition
+is left empty"), and the dump doesn't warn of it. Beside an own tree it is refused. By the
+rule it should be refused everywhere: Windows without BitLocker is as lost as Windows with
+it. It wasn't among the types named for step 5, and a test says that the note alone is
+meant, so it isn't changed. No recorded machine has one. Suggested: refuse it too. The
+code for it is there (`LEFT_EMPTY` in unbacked.rs).

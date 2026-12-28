@@ -460,34 +460,36 @@ pub fn token_only_stop(token_only: &[String]) -> Stop {
 ///
 /// The Stop.
 pub fn probe_result(p: Probe, shown: &str, rest: bool) -> Result<RepoConfig, Stop> {
-    match p {
-        Probe::Opens(c) => Ok(c),
-        Probe::WrongPassword => Err(Stop::new(
+    // autorewritten
+    let (exit, code, text) = match p {
+        Probe::Opens(config) => return Ok(config),
+        Probe::WrongPassword => (
             Exit::Failed,
             "wrong_password",
             format!(
                 "the repository {shown} doesn't take the password in /var/lib/backotter/password"
             ),
-        )),
-        Probe::NoConfig if rest => Err(Stop::new(
+        ),
+        Probe::NoConfig if rest => (
             Exit::Failed,
             "no_repository",
             format!(
                 "the server at {shown} gave no repository config: no repository there, a login it refused, or a server error (rustic-bko's REST backend can't tell which)"
             ),
-        )),
-        Probe::NoConfig => Err(Stop::new(
+        ),
+        Probe::NoConfig => (
             Exit::Failed,
             "no_repository",
             format!("no repository at {shown}: run `bko-backup setup` again"),
-        )),
-        Probe::Unreachable(why) => Err(Stop::new(
+        ),
+        Probe::Unreachable(why) => (
             Exit::Deferred,
             "target_absent",
             format!("the server at {shown} can't be reached ({why}); the timer tries again"),
-        )),
-        Probe::Failed(f) => Err(Stop::new(Exit::Failed, "repository_failed", f.to_string())),
-    }
+        ),
+        Probe::Failed(f) => (Exit::Failed, "repository_failed", f.to_string()),
+    };
+    Err(Stop::new(exit, code, text))
 }
 
 /// The repository opened is the one setup recorded (Run step 1).
@@ -496,17 +498,17 @@ pub fn probe_result(p: Probe, shown: &str, rest: bool) -> Result<RepoConfig, Sto
 ///
 /// Exit 3: another repository is at the target.
 pub fn repository_id_check(got: &str, recorded: &str, shown: &str) -> Result<(), Stop> {
+    // autorewritten
     if got == recorded {
-        Ok(())
-    } else {
-        Err(Stop::new(
-            Exit::Refused,
-            "another_repository",
-            format!(
-                "the repository at {shown} is {got}, not the one setup recorded ({recorded}): run `bko-backup setup` again"
-            ),
-        ))
+        return Ok(());
     }
+    Err(Stop::new(
+        Exit::Refused,
+        "another_repository",
+        format!(
+            "the repository at {shown} is {got}, not the one setup recorded ({recorded}): run `bko-backup setup` again"
+        ),
+    ))
 }
 
 /// What the newest snapshot holds at `/.bko-holt/system.json`.
@@ -551,8 +553,9 @@ pub fn none_read(
     passed: Option<NewestSystem>,
     rest: bool,
 ) -> Result<NewestSystem, Stop> {
+    // autorewritten
     match unread {
-        Some(e) if rest => Err(e),
+        Some(stop) if rest => Err(stop),
         Some(_) => Ok(NewestSystem::NoSnapshot),
         None => Ok(passed.unwrap_or(NewestSystem::NoSnapshot)),
     }
@@ -566,35 +569,39 @@ pub fn none_read(
 /// Exit 3: another machine's repository, or a newest snapshot without a
 /// system.json of this format.
 pub fn install_id_check(newest: &NewestSystem, id: &InstallId) -> Result<(), Stop> {
-    let ours = crate::system::system_id(id);
+    // autorewritten
     let refuse = |text: String| Err(Stop::new(Exit::Refused, "another_machine", text));
-    match newest {
-        NewestSystem::NoSnapshot => Ok(()),
-        NewestSystem::Missing(s) => refuse(format!(
-            "the repository's newest snapshot {s} holds no /.bko-holt/system.json: not a repository this tool writes into"
-        )),
-        NewestSystem::Doc(s, Err(e)) => refuse(format!(
-            "the repository's newest snapshot {s}: its /.bko-holt/system.json can't be read ({e})"
-        )),
-        NewestSystem::Doc(s, Ok(v)) => {
-            if v.get_str("format") != Some(crate::system::FORMAT) {
-                return refuse(format!(
-                    "the repository's newest snapshot {s}: its /.bko-holt/system.json isn't a {} document",
-                    crate::system::FORMAT
-                ));
-            }
-            // DECISION(two-machines-one-repository): another machine's repository is refused; a
-            // restored copy needs `setup --new-id`. Alternative: ask once at setup.
-            // User, 2026-12-14.
-            match v.str_at(&["machine", "install_id"]) {
-                Some(theirs) if theirs.eq_ignore_ascii_case(&ours) => Ok(()),
-                theirs => refuse(format!(
-                    "another machine's repository: its newest snapshot {s} is machine {} ({}), this machine is {ours} ({id}); a restored copy on a second machine: `bko-backup setup --new-id` on one",
-                    theirs.unwrap_or("?"),
-                    v.str_at(&["machine", "folder"]).unwrap_or("?"),
-                )),
-            }
+    let (s, doc) = match newest {
+        NewestSystem::NoSnapshot => return Ok(()),
+        NewestSystem::Missing(s) => {
+            return refuse(format!(
+                "the repository's newest snapshot {s} holds no /.bko-holt/system.json: not a repository this tool writes into"
+            ));
         }
+        NewestSystem::Doc(s, Err(e)) => {
+            return refuse(format!(
+                "the repository's newest snapshot {s}: its /.bko-holt/system.json can't be read ({e})"
+            ));
+        }
+        NewestSystem::Doc(s, Ok(doc)) => (s, doc),
+    };
+    if doc.get_str("format") != Some(system::FORMAT) {
+        return refuse(format!(
+            "the repository's newest snapshot {s}: its /.bko-holt/system.json isn't a {} document",
+            system::FORMAT
+        ));
+    }
+    let ours = system::system_id(id);
+    // DECISION(two-machines-one-repository): another machine's repository is refused; a
+    // restored copy needs `setup --new-id`. Alternative: ask once at setup.
+    // User, 2026-12-14.
+    match doc.str_at(&["machine", "install_id"]) {
+        Some(theirs) if theirs.eq_ignore_ascii_case(&ours) => Ok(()),
+        theirs => refuse(format!(
+            "another machine's repository: its newest snapshot {s} is machine {} ({}), this machine is {ours} ({id}); a restored copy on a second machine: `bko-backup setup --new-id` on one",
+            theirs.unwrap_or("?"),
+            doc.str_at(&["machine", "folder"]).unwrap_or("?"),
+        )),
     }
 }
 
@@ -602,24 +609,23 @@ pub fn install_id_check(newest: &NewestSystem, id: &InstallId) -> Result<(), Sto
 /// isn't there (`--only-disk` names no disk here) and the systems and
 /// layouts the dump refuses are refused (3); anything else failed (1).
 pub fn dump_stop(code: u8, message: &str) -> Stop {
-    if code == 2 && message.starts_with("--only-disk") {
-        Stop::new(
+    // autorewritten
+    match code {
+        2 if message.starts_with("--only-disk") => Stop::new(
             Exit::Refused,
             "recorded_disk_missing",
             format!("a disk setup recorded isn't here: {message}"),
-        )
-    } else if code == 3 {
-        Stop::new(
+        ),
+        3 => Stop::new(
             Exit::Refused,
             "dump_refused",
             format!("bko-holt dump: {message}"),
-        )
-    } else {
-        Stop::new(
+        ),
+        _ => Stop::new(
             Exit::Failed,
             "dump_failed",
             format!("bko-holt dump: {message}"),
-        )
+        ),
     }
 }
 
@@ -629,7 +635,7 @@ pub fn exit_of(done: &Result<usize, Stop>) -> Exit {
     match done {
         Ok(0) => Exit::Checked,
         Ok(_) => Exit::Partial,
-        Err(s) => s.exit,
+        Err(stop) => stop.exit,
     }
 }
 

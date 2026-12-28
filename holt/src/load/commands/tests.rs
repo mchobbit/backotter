@@ -25550,6 +25550,13 @@ fn a_ufs_on_a_zfs_volume_is_made_again() {
         assert!(b.notes.iter().any(|x| x.starts_with(n)), "{n}: {:?}", b.notes);
     }
 
+    // After a cut, the open stage waits for the volume of the pool it has just
+    // imported, before it looks at the UFS.
+    let has = |c: &Cmd, words: &str| c.argv.iter().any(|a| a.contains(words)) && c.argv.iter().any(|a| a == "/dev/zvol/zroot/vol");
+    let wait = b.open.iter().position(|c| has(c, "didn't appear")).unwrap();
+    let fsck = b.open.iter().position(|c| has(c, "fsck_ffs")).unwrap();
+    assert!(b.open.iter().position(|c| c.argv.iter().any(|a| a.contains("zpool import"))).unwrap() < wait && wait < fsck);
+
     // Named by its label, as `newfs -L` gives it.
     let mut named = crate::json::parse(&v.compact().replace("/dev/zvol/zroot/vol", "/dev/ufs/volufs")).unwrap();
     for d in at_mut(&mut named, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
@@ -25560,6 +25567,8 @@ fn a_ufs_on_a_zfs_volume_is_made_again() {
     let b = freebsd_plan(&named);
     let m = words(&b, Stage::Mount);
     assert!(m.contains("mount -t ufs /dev/zvol/zroot/vol /mnt/bko-target/vol"), "{m}");
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(!b.notes.iter().any(|n| n.contains("which the backup has on none of its disks")), "{:?}", b.notes);
     assert!(!b.notes.iter().any(|n| n.contains("isn't on the layout's disks")), "{:?}", b.notes);
     assert!(b.notes.iter().any(|n| n.starts_with("ZFS volume zroot/vol: its UFS is made again on it, and gets its files back")), "{:?}", b.notes);
 }

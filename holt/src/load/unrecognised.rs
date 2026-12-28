@@ -62,6 +62,9 @@ pub(crate) struct Named {
     /// A GELI provider that wasn't attached at dump time: what is on it
     /// isn't known.
     pub detached: bool,
+    /// A GELI provider whose contents the dump doesn't tell of: an older
+    /// bko-holt's, of GELI on a whole disk.
+    pub untold: bool,
     /// An md array, not a disk (told apart only with `gpt`).
     pub array: bool,
 }
@@ -267,6 +270,14 @@ fn provider<'a>(v: &'a Value, e: &Value, src: &'a str) -> &'a str {
         .unwrap_or(src)
 }
 
+/// Whether D is GELI whose contents the dump doesn't tell of, and entry E is
+/// what is in it (`Named::untold`).
+fn untold_geli(d: &Value, e: &Value) -> bool {
+    e.get("eli").and_then(Value::as_bool) == Some(true)
+        && d.at(&["content", "type"]).and_then(Value::as_str) == Some("geli")
+        && d.get("geli").is_none()
+}
+
 /// Whether entry E's options have one of ANY.
 fn has_option(e: &Value, any: &[&str]) -> bool {
     s(e, "options").is_some_and(|o| o.split(',').any(|o| any.contains(&o)))
@@ -296,7 +307,8 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
         let array = is_array(v, dev);
         let gpt =
             (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
-        let Some(d) = device_in(v, dev).filter(|d| gpt || blank(d, whole)) else {
+        let untold = device_in(v, dev).is_some_and(|d| untold_geli(d, e));
+        let Some(d) = device_in(v, dev).filter(|d| gpt || untold || blank(d, whole)) else {
             return;
         };
         // A noauto line on a whole disk with nothing on it (a card reader,
@@ -333,6 +345,7 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
                     .any(|k| !arr(d, &[k]).is_empty()),
             unmounted: by == By::Fstab,
             detached: d.get("attached").and_then(Value::as_bool) == Some(false),
+            untold,
             array: gpt && array,
         });
     };
@@ -814,15 +827,21 @@ impl Builder<'_> {
                     n.name
                 )
             };
-            let text = if n.detached {
-                let or = if n.root() {
-                    String::new()
-                } else {
-                    format!(
-                        ", or give --accept-empty {} to restore with it left empty and unmounted",
-                        n.name
-                    )
-                };
+            let or = if n.root() {
+                String::new()
+            } else {
+                format!(
+                    ", or give --accept-empty {} to restore with it left empty and unmounted",
+                    n.name
+                )
+            };
+            let text = if n.untold {
+                format!(
+                    "{}: the dump is by an older bko-holt, which didn't tell what is in GELI on a whole disk, but {}: load would make no filesystem there, and that mount would fail after the disks were rewritten; dump again with a newer bko-holt (the backup itself may stay){or}",
+                    n.name,
+                    n.how()
+                )
+            } else if n.detached {
                 format!(
                     "{}: its GELI provider wasn't attached when the dump was made, so what is on it isn't known, but {}: load would make no filesystem there; attach it (geli attach), then dump and back up again{or}",
                     n.name,
@@ -860,8 +879,13 @@ impl Builder<'_> {
                 ));
             }
         }
+        let unplaced = self.unplaced_problems();
         // (Names no disk being restored here has aren't called wrong.)
-        let known: Vec<&str> = all.iter().map(|n| n.name.as_str()).collect();
+        let known: Vec<&str> = all
+            .iter()
+            .map(|n| n.name.as_str())
+            .chain(unplaced.iter().map(String::as_str))
+            .collect();
         let devs: Vec<&str> = all.iter().map(|n| n.dev.as_str()).collect();
         self.accept_empty_unknown(&known, &devs);
     }

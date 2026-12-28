@@ -400,11 +400,69 @@ On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
 firmware, as it does on Linux.  A PC without an entry for the restored EFI
 partition starts its `EFI/BOOT/BOOTX64.EFI`, which their installers write; if
 the backup has none, the boot stage warns and gives the `efibootmgr` command.
-`load --erase` there also clears the last MiB of the disk and of each new
-partition, where ZFS, GELI and GEOM keep labels: without that, an old pool
-or an old request for a passphrase came back with the new system.  A ZFS
-encryption root gets its own `keylocation` again; if the key file in the
-backup isn't the key given with `--key-file`, the boot stage warns.
+If the EFI partition came back without any loader, it says that instead.
+`load` there writes zeros over the start and the end of each new partition,
+and with `--erase` over the end of the disk too: ZFS, GELI and GEOM keep
+labels in those places, and an old pool or an old request for a passphrase
+would come back with the new system.
+
+FreeBSD, HardenedBSD, GhostBSD and MidnightBSD, for UFS and for what GEOM makes
+of the disks (`src/other/geom.rs`, `src/load/ufsid.rs`; for ZFS see `load`'s part
+below):
+
+- A UFS comes back on a partition of a GPT, on a slice of an MBR, or on a whole
+  disk without a table, with the settings that `dumpfs -m` and `tunefs -p`
+  print, its label, and its ID, so an fstab line may name it in any of GEOM's
+  ways: the partition itself, gpt/, gptid/, ufs/ (UFS1 and UFS2), ufsid/,
+  label/, msdosfs/, ext2fs/ or diskid/.  newfs draws a new ID, and no tool of
+  FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
+  copies.  Where that fails, the restore stops only if fstab names the ID;
+  otherwise it warns.  A restore onto a second disk with the old disk still in
+  the PC gives both the same ID (and the same labels), so FreeBSD may mount the
+  old one: take the old disk out before the first start.
+- GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
+  /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
+  its label.  The key files are those that loader.conf and rc.conf name for a
+  provider in `geli_devices` or in fstab.
+- A UFS or a FAT that was mounted when the dump was made, though fstab has no
+  line for it, is mounted at that place for the restore too, with a note.
+- A file system that a later mount covers isn't in a backup: `dump` warns.  Nor
+  are files in a directory that another file system is mounted on, and `dump`
+  doesn't see those: look for them with that file system unmounted.
+- A path may have up to 1,023 bytes on FreeBSD, UFS or ZFS.  One longer than
+  about 1,000 fits the running system, but not below another directory.  A
+  backup that reads the files below one names such a file as one it couldn't
+  read, and doesn't have it; a restore stops at it below `/mnt/bko-target`
+  (`load --target /t` leaves it more room).
+- Snapshots of a UFS (`mksnap_ffs`, `dump -L`) aren't made again.  A backup
+  that has them holds each as an ordinary file with all that the UFS held when
+  it was made, and it comes back as that: `dump` and `plan` warn of them, for
+  the room they take.
+- A line by diskid/ holds the old disk's serial number, which a new disk
+  hasn't: `dump` and `plan` warn that the restored system may stop in
+  single-user mode until that line is changed.
+- fstab, rc.conf and loader.conf come back as they were.  A line that names a
+  partition by its disk (`/dev/ada0p2`, as FreeBSD's installer writes for UFS)
+  finds nothing when the new disk is of another kind (SATA's ada, NVMe's nda,
+  USB's and SCSI's da, virtio's vtbd): `plan` warns, and the lines have to be
+  changed before the first start.  It warns of settings in rc.conf and
+  loader.conf that name a disk too (`geli_devices="ada1"`).  GPT labels
+  (`/dev/gpt/...`) hold on any disk.
+- A line of fstab that wasn't mounted when the dump was made (`noauto`, say)
+  isn't mounted for the restore either: what the backup has at that place
+  belongs to the file system below it.  Its own files aren't in the backup.
+- A UFS or FAT that nothing had mounted (another FreeBSD's on the same disk, a
+  data disk), or a GELI provider that wasn't attached, is in no backup of files
+  and is made anew, empty.  `dump` and `plan` both warn of each by name.
+- What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
+  volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
+  partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.
+  With `/` on one, `dump` warns and `load` refuses the layout before it writes
+  anything.  With another mount that fstab makes at each start on one, `load`
+  refuses too, unless `--accept-empty NAME` (mirror/data, ada1s1a) names it:
+  its files then go into the file system above, and its line in fstab has to be
+  changed before the restored system starts.  With one mounted by hand or by a
+  `noauto` line, both warn.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
@@ -948,7 +1006,7 @@ or by `bectl mount`.  Not in the backup, and so:
   warns of each that holds files, by name, and `load`'s plan says it again.
 - Snapshots, clones, holds and bookmarks: what was a clone comes back as a
   dataset of its own, and needs the room of one.  So does a file whose
-  blocks were shared with another's (`cp` on ZFS 2.2 and newer).
+  blocks were shared with another's (`cp`, where ZFS shares blocks: the default from 2.3).
 - What another mount hid, mounted later at the same place or on a directory
   above it: it comes back empty.  `dump` warns of it, and `load` says it.
 - What a ZFS volume holds, other than a UFS that the source had mounted, by
@@ -958,6 +1016,10 @@ or by `bectl mount`.  Not in the backup, and so:
   is on its partitions.
 - `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
   the files of every snapshot again.  `load` leaves them out.
+
+An encrypted dataset with a key of its own looks for its key file
+(`keylocation`) where the source's did.  If the key file in the backup isn't
+the key given with `--key-file`, the boot stage warns.
 
 `quota`, `refquota`, the quotas for users, groups and projects, and what `zfs
 allow` permits are set once the files are there.  Files can take more room
@@ -973,10 +1035,6 @@ is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
 "local", not "received").  Properties set on a pool's devices (`zpool set
 PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
-
-FreeBSD reads no path of 1,024 bytes or more.  A backup reads the files below
-another directory, and so names one whose path is only just shorter as one it
-couldn't read: it isn't in the backup.
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with
@@ -1018,7 +1076,7 @@ anything; but only if the backup's own list of files says so too, and never
 for a dump without the figures.  Reading that list takes 2 minutes at most; if
 it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
 refusal a warning.  Copies whose blocks the source shared (`cp` on btrfs, or
-on ZFS 2.3 and later; a ZFS clone) are written out in full, so a system that
+on ZFS, the default from 2.3; a ZFS clone) are written out in full, so a system that
 has many may not fit a disk of the same size.  It warns too when the live
 system may not fit, and names the btrfs snapshots that may be missing at the
 end: they alone never stop a restore.

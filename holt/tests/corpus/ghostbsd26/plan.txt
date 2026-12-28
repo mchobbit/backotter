@@ -29,6 +29,8 @@ gpart show sdq
 # ---- format ----
 # vtbd0p2: UFS as the source's (dumpfs -m)
 newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -k 6400 -m 8 -o time -s 29349888 -t /dev/sdqp2
+# vtbd0p2: the source's ID (/dev/ufsid/bc00000000000001)
+bko-holt ufs-id --may-fail /dev/sdqp2 bc00000000000001
 # vtbd0p2: GEOM label rootfs0, as the source's
 glabel label rootfs0 /dev/sdqp2
 # vtbd0p3: GEOM label swap0, as the source's

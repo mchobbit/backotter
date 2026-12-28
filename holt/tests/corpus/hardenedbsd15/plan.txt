@@ -3,6 +3,9 @@
 #
 # Disks:
 #   vtbd0 (16 GiB) -> /dev/sdq
+#
+# Notes:
+#   - WARNING: /etc/fstab names / by the old disk's name, vtbd0, and the new disk is another kind of disk, sdq here: the restored system finds no vtbd0 and stops at a `mountroot>` prompt. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name vtbd0. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)
 
 # ---- partition ----
 # the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)
@@ -24,6 +27,8 @@ gpart show sdq
 # ---- format ----
 # vtbd0p3: UFS as the source's (dumpfs -m)
 newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 29359024 -t /dev/sdqp3
+# vtbd0p3: the source's ID (/dev/ufsid/bc00000000000001)
+bko-holt ufs-id --may-fail /dev/sdqp3 bc00000000000001
 
 # ---- mount ----
 mkdir -p /mnt/bko-target

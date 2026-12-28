@@ -11550,8 +11550,11 @@ impl Builder<'_> {
                 let pool = source.split('/').next().unwrap_or_default();
                 m.get_str("fstype") != Some("zfs") || self.pools.contains(&self.zname(pool))
             };
+            // (A UFS or FAT that is made again on a disk has a note of its own:
+            // `bsd_unmounted_note`.)
+            let noted = |m: &Value| s(m, "device").is_some_and(|d| self.not_restored(&d));
             let hidden = crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]));
-            let said: Vec<String> = hidden.into_iter().filter(|(m, _)| here(m)).map(crate::other::freebsd::hidden_text).collect();
+            let said: Vec<String> = hidden.into_iter().filter(|(m, _)| here(m) && !noted(m)).map(crate::other::freebsd::hidden_text).collect();
             self.notes.extend(said);
             return;
         }
@@ -11934,7 +11937,7 @@ impl Builder<'_> {
     /// makes the link (and fail there), and the ESP's files would go
     /// nowhere the restored system has them.  Only the one mount of E's
     /// spec, of its type, a safe path that ends in FILE's last component.
-    fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
+    pub(crate) fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
         if self.fam != Some(crate::other::Family::FreeBsd) {
             return None;
         }
@@ -12272,7 +12275,13 @@ impl Builder<'_> {
                 continue;
             }
             if self.was_hidden(&s(e, "spec").unwrap_or_default(), &file) {
-                continue; // (Said: `unmounted_note`.)
+                // (Said: `unmounted_note`, `bsd_unmounted_note`; and what becomes of
+                // the line, where another disk's is mounted at its place.)
+                if let Some(src) = s(e, "resolves_to") {
+                    let src = crate::other::geli::fstab_src(self.layout, e, src);
+                    self.bsd_line_unmounted(e, &file, &src);
+                }
+                continue;
             }
             // FreeBSD: mounted where the source had it, below a link's
             // target (fstab_real_mount_point).
@@ -12397,7 +12406,10 @@ impl Builder<'_> {
             // A line whose btrfs subvolume was gone, or at whose place nothing
             // was mounted when the source was dumped: the backup has the files
             // of what is below (load/unlisted.rs).
-            if self.gone_line(e, &file, &src) || self.line_unmounted(e, &file, &src) {
+            if self.gone_line(e, &file, &src)
+                || self.line_unmounted(e, &file, &src)
+                || self.bsd_line_unmounted(e, &file, &src)
+            {
                 // (Whether it is mounted or not, a line that the dump misread
                 // is refused.)
                 let has = |o: &str| super::unlisted::has_option(e, o);
@@ -12509,6 +12521,9 @@ impl Builder<'_> {
                 } else {
                     format!("{opts},errors=remount-ro")
                 };
+            }
+            if opts == "defaults" {
+                opts = crate::other::Family::no_mount_options(self.fam).into();
             }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
@@ -12775,6 +12790,7 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        self.by_hand_mounts(&mut ms);
         self.mount_hidden_esps(&mut ms);
         // The NTFS and exFAT lines not mounted: what the backup has under
         // them left out of the restore, unless a mount point of the tree is
@@ -13338,6 +13354,7 @@ impl Builder<'_> {
                 let f = s(e, "file")?;
                 Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))
             })
+            .chain(self.by_hand_fats())
             .filter(|f| f.starts_with('/') && f != "/")
             .map(|f| f.trim_matches('/').to_string())
             .collect();

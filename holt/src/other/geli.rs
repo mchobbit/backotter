@@ -148,7 +148,8 @@ fn rc_flags_var(provider: &str) -> Option<String> {
 
 /// The key files that unlock a provider known by any of `names`, in order:
 /// loader.conf's `geli_X_keyfileN_name` (N's order, for a boot provider), then
-/// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`); and
+/// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`, or in
+/// fstab: `Source::read`); and
 /// whether rc.d/geli attaches it with -p (no passphrase).
 pub fn keyfiles(
     names: &[String],
@@ -247,6 +248,20 @@ impl Source {
                 rc.push((k, v));
             }
         }
+        // rc.subr's geli_make_list: the providers fstab mounts at each start,
+        // then geli_devices.  (Not the root's, which the loader opens.)
+        let fstab = crate::mounts::parse_fstab(&sys.read("/etc/fstab").unwrap_or_default());
+        let mut devices: Vec<String> = fstab
+            .iter()
+            .filter(|e| e.spec.ends_with(".eli") && e.vfstype != "swap" && e.file != "/")
+            .filter(|e| e.options != "sw" && !e.options.contains("noauto"))
+            .map(|e| e.spec.clone())
+            .collect();
+        if !devices.is_empty() {
+            let set = rc.iter().position(|(k, _)| k == "geli_devices");
+            devices.extend(set.map(|i| rc.remove(i).1));
+            rc.push(("geli_devices".into(), devices.join(" ")));
+        }
         Self {
             attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
             loader: parse_conf(&sys.read("/boot/loader.conf").unwrap_or_default()),
@@ -340,13 +355,16 @@ pub fn dump_partition(
             if let Some(mp) = mounts
                 .iter()
                 .find(|e| {
-                    e.spec == dev
-                        || (e.spec.ends_with(".eli")
-                            && freebsd::resolve(&freebsd::real_spec(sys, &e.spec), seen).as_deref()
-                                == Some(f.name.as_str()))
+                    let on = freebsd::real_spec(sys, &e.spec);
+                    on == dev
+                        || (on.ends_with(".eli")
+                            && freebsd::resolve(&on, seen).as_deref() == Some(f.name.as_str()))
                 })
                 .map(|e| e.file.clone())
             {
+                if let Some(w) = freebsd::snapshots_warning(&inner[0], &mp) {
+                    sys.warn(w);
+                }
                 part_extra.put(
                     "snap_dir",
                     sys.is_dir(&format!(
@@ -821,9 +839,7 @@ impl Builder<'_> {
             }
             self.notes
                 .push(format!("GELI on {}: --key-file takes {names}", p.src));
-            if p.rec.get("attached").and_then(Value::as_bool) == Some(false) {
-                self.notes.push(format!("{}: its GELI provider wasn't attached when the dump was made, so what's in it isn't known; it is made empty", p.src));
-            }
+            self.bsd_unmounted_note(&p.src);
             let lost: Vec<String> = m
                 .flag_names()
                 .into_iter()
@@ -1876,6 +1892,7 @@ pub(crate) mod tests {
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
             .with_stderr("tunefs -p /dev/vtbd1p1", "tunefs: volume label: (-L)                                 BS1LANE\n")
+            .with("dumpfs -m /dev/vtbd1p1", "newfs -O 2 -U /dev/vtbd1p1 \n")
             .with(
                 "mount -p",
                 concat!(
@@ -3198,7 +3215,6 @@ pub(crate) mod tests {
     /// provider only fstab names is attached with its `geli_X_flags`' -k
     /// too: the dump records that key file, and load sets it.
     #[test]
-    #[ignore = "other-3: a provider-only GELI key file is not set back"]
     fn key_files_of_a_provider_only_fstab_lists() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file("/etc/rc.conf", "geli_vtbd1p1_flags=\"-k /root/data.key\"\n");
@@ -3233,7 +3249,6 @@ pub(crate) mod tests {
     /// load makes the file system inside it, mounts that and sets the key
     /// file back.
     #[test]
-    #[ignore = "other-5: GELI on a whole disk is not recorded or remade"]
     fn geli_on_a_whole_disk_is_recorded_and_remade() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file(
@@ -3282,6 +3297,65 @@ pub(crate) mod tests {
             "GELI on the whole of vtbd1 lacks {missing:?}; plan problems {:?}, notes {:?}, commands on the new disk {on_disk:#?}",
             b.problems,
             b.notes
+        );
+    }
+
+    /// A dump by a bko-holt from before that, of the same system: what comes
+    /// back empty is said before the wipe.
+    #[test]
+    fn an_older_dump_of_geli_on_a_whole_disk() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let (mut v, _, _) = freebsd::tests::dump_and_plan(&t, r);
+        let Some(Value::Obj(d)) = v.at_mut(&["storage", "disks", "1"]) else {
+            unreachable!()
+        };
+        d.retain(|(k, _)| k != "geli");
+        let (b, _) = freebsd::tests::plan_of(&v, &[]);
+        assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+        let said = &b.problems[0];
+        assert!(said.starts_with("vtbd1: the dump is by an older bko-holt, which didn't tell what is in GELI on a whole disk, but"), "{said}");
+        // Left out when asked: nothing is mounted at /data.
+        let (b, lines) = freebsd::tests::plan_of(&v, &["--accept-empty", "vtbd1"]);
+        assert!(b.problems.is_empty(), "{:#?}", b.problems);
+        let on = |l: &&String| l.starts_with("Mount: ") && l.contains("/data");
+        assert_eq!(lines.iter().filter(on).count(), 0, "{lines:#?}");
+        assert!(b.notes.iter().any(|n| n.starts_with("--accept-empty: vtbd1 gets no filesystem")), "{:#?}", b.notes);
+    }
+
+    /// Bsd-night U, e02: fstab names the UFS inside GELI by its label
+    /// (/dev/ufs/private): load mounted the provider's disk, not the
+    /// provider, after the wipe.
+    #[test]
+    fn a_ufs_inside_geli_by_its_label() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let by_label = |s: &str| s.replace("/dev/vtbd1.eli\t/data", "/dev/ufs/private\t/data");
+        let fstab = by_label(&std::fs::read_to_string(t.p("/etc/fstab")).unwrap());
+        t.file("/etc/fstab", fstab);
+        let mount = by_label(&r.answers["mount -p"]);
+        let tree = concat!(
+            "0 DISK vtbd1 4194304 512 hd 16 sc 63\n",
+            "1 ELI vtbd1.eli 4190208 4096\n",
+            "2 LABEL ufs/private 4190208 4096 i 0 o 0\n",
+        );
+        let r = r
+            .with("mount -p", &mount)
+            .with("sysctl -n kern.geom.conftxt", tree);
+        let (v, _, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let want = "/dev/vtbd5.eli /mnt/bko-target/data";
+        assert!(
+            lines.iter().any(|l| l.contains("mount -t ufs") && l.contains(want)),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "geli", "content", "type"])
+                .and_then(Value::as_str),
+            Some("ufs")
         );
     }
 

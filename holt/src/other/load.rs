@@ -1233,10 +1233,13 @@ impl Builder<'_> {
             return vec![];
         };
         let dev = format!("/dev/zvol/{here}");
-        let mut out = vec![Cmd::script(
+        let wait = Cmd::script(
             r#"i=0; while [ ! -c "$1" ]; do i=$((i+1)); [ $i -le 100 ] || { echo "$1 didn't appear" >&2; exit 1; }; sleep 0.1; done"#,
             &[dev.as_str()],
-        )];
+        );
+        // (The open stage has the pool just imported too, before `open_ufs`'s.)
+        self.openers.push(wait.clone());
+        let mut out = vec![wait];
         out.extend(self.newfs_of(&format!("ZFS volume {name}"), &p, &dev));
         out
     }
@@ -1336,6 +1339,24 @@ impl Builder<'_> {
         }
         if let Some(l) = s(&tf, "-L").filter(|l| !l.is_empty()) {
             out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
+        }
+        // Its ID, /dev/ufsid/ID to GEOM and to an fstab line that names it so.
+        let id = p.at(&["content", "uuid"]).and_then(Value::as_str);
+        if let Some(id) = id.filter(|i| {
+            self.fam == Some(Family::FreeBsd) && crate::load::ufsid::parse_id(i).is_some()
+        }) {
+            let exe = std::env::current_exe()
+                .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+            // (Only a line of fstab by it needs it: no other restore stops
+            // where it can't be set, after the wipe.)
+            let node = format!("/dev/ufsid/{id}");
+            let fstab = self.layout.arr(&["storage", "fstab"]);
+            let named = fstab.iter().any(|e| e.get_str("spec") == Some(&node));
+            let mut argv = vec![exe.as_str(), "ufs-id"];
+            argv.extend((!named).then_some("--may-fail"));
+            argv.extend([dev, id]);
+            let c = Cmd::new(&argv).why(format!("{src}: the source's ID ({node})"));
+            out.push(if named { c } else { c.warns() });
         }
         if self.fam == Some(Family::FreeBsd) {
             self.open_ufs(src, dev);
@@ -1522,16 +1543,21 @@ impl Builder<'_> {
             let Some(d) = self.layout.disk(&src).cloned() else {
                 continue;
             };
-            for p in &d.parts {
+            let parts = d
+                .parts
+                .iter()
+                .map(|p| (&p.name, part_node(Family::FreeBsd, &d, &tgt, p.number)));
+            // (One on the whole disk, which has no table then.)
+            let whole = std::iter::once((&d.name, format!("/dev/{tgt}")));
+            for (name, node) in whole.chain(parts) {
                 // (Made already: `glabels_below`.)
-                if self.names.made.get(&p.name).is_some_and(|n| n.starts_with("/dev/label/")) {
+                if self.names.made.get(name).is_some_and(|n| n.starts_with("/dev/label/")) {
                     continue;
                 }
-                if let Some(l) = self.layout.device(&p.name).and_then(|v| s(v, "glabel")) {
-                    let node = part_node(Family::FreeBsd, &d, &tgt, p.number);
+                if let Some(l) = self.layout.device(name).and_then(|v| s(v, "glabel")) {
                     out.push(
                         Cmd::new(&["glabel", "label", &l, &node])
-                            .why(format!("{}: GEOM label {l}, as the source's", p.name))
+                            .why(format!("{name}: GEOM label {l}, as the source's"))
                             .made_on(vec![src.clone()]),
                     );
                 }
@@ -1557,8 +1583,8 @@ impl Builder<'_> {
             let (Some(file), Some(src)) = (s(e, "file"), s(e, "resolves_to")) else {
                 continue;
             };
-            if !on_esp(&src) || !crate::load::commands::safe_target_subpath(&file) {
-                continue;
+            if !on_esp(&src) || !crate::load::commands::safe_target_subpath(&file) || self.line_off(e) {
+                continue; // (Not mounted for the restore: another disk is there.)
             }
             let said = format!(
                 "warning: the restored EFI partition ({file}) has no loader on it, as the backup has nothing of it: this disk won't start with UEFI. FreeBSD's loader is the restored system's /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition"
@@ -1592,6 +1618,40 @@ impl Builder<'_> {
         ))];
         out.extend(self.geli_boot());
         out.extend(self.key_locations());
+        if fam == Family::FreeBsd {
+            let fstab = self.layout.arr(&["storage", "fstab"]);
+            let named = super::geom::renamed_disks(fstab, &self.names.mapping.pairs);
+            let settings = self.layout.arr(&["boot", "disk_settings"]);
+            let set = super::geom::settings_of_old_disks(settings, &self.names.mapping.pairs);
+            let all = named.into_iter().chain(set);
+            self.notes.extend(all.map(|w| format!("WARNING: {w}")));
+        }
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let Some(file) = s(e, "file") else {
+                continue;
+            };
+            if let Some(w) = super::geom::by_serial(e) {
+                self.notes.push(format!("WARNING: {w}"));
+            }
+            let snapshots = s(e, "resolves_to")
+                .and_then(|d| self.layout.content(&d)?.get_u64("snapshots"));
+            if let Some(n) = snapshots {
+                let said = freebsd::snapshots_said(&file, n);
+                self.notes.push(format!("WARNING: {said}"));
+            }
+            // (A mount the dump tells more of has a problem or a note of its
+            // own: `unplaced_problems`.)
+            let told = self.layout.arr(&["storage", "mounts"]).iter().any(|m| {
+                m.get_str("target") == Some(&file) && m.get_str("not_on_disks").is_some()
+            });
+            // (A UFS on a ZFS volume is made again: `zvol_ufs`.)
+            let on_volume = s(e, "spec").is_some_and(|x| self.zvol_ufs(&x).is_some());
+            if fam == Family::FreeBsd && s(e, "resolves_to").is_none() && !told && !on_volume {
+                if let Some(w) = super::geom::nowhere(e) {
+                    self.notes.push(format!("WARNING: {w}"));
+                }
+            }
+        }
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.
         for e in self.layout.arr(&["storage", "fstab"]).to_vec() {
@@ -1689,6 +1749,9 @@ impl Builder<'_> {
             let (Some(file), Some(src)) = (s(e, "file"), s(e, "resolves_to")) else {
                 continue;
             };
+            if self.line_off(e) {
+                continue; // (Not mounted for the restore: another disk is there.)
+            }
             let p = self.layout.device(&src);
             let is_esp = p.and_then(|v| s(v, "type")).is_some_and(|ty| ty.eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
             let Some(node) = self.names.dev(&src).filter(|_| is_esp && crate::load::commands::safe_target_subpath(&file)) else {

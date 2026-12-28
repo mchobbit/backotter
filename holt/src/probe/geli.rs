@@ -1,8 +1,8 @@
 //! FreeBSD's GELI (`geom_eli`) metadata, at the start of the provider's last
-//! sector (struct `g_eli_metadata`, `sys/geom/eli/g_eli.h)`: what `geli init`
+//! sector (`struct g_eli_metadata` in `sys/geom/eli/g_eli.h`): what `geli init`
 //! needs to make the same provider again.  Only the fields before the salt
 //! are read (offsets 0..47); the salt, the encrypted master keys and the
-//! MD5 hash after them never leave this function.
+//! MD5 hash after them never leave `read`.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -21,6 +21,79 @@ pub const MAGIC: &[u8] = b"GEOM::ELI";
 pub const VERSION_MAX: u32 = 7;
 /// The bytes of the sector that are decoded: the salt starts here.
 const KEPT: usize = 47;
+
+/// The decoded fields: every one `geli init` takes, and the key slots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Meta {
+    pub version: u32,
+    pub flags: u32,
+    pub ealgo: u16,
+    pub keylen: u16,
+    /// Version 0 has no aalgo.
+    pub aalgo: Option<u16>,
+    pub provsize: u64,
+    pub sectorsize: u32,
+    /// The key slots in use, a bit for each.
+    pub keys: u8,
+    /// -1: no passphrase (`geli init -P`).
+    pub iterations: i32,
+}
+
+/// The metadata in `src`'s last sector, if it holds GELI's.  `src` doesn't
+/// say how big its sectors are, so that's the last 512 bytes or, on a 4Kn
+/// disk, the last 4096.  With 512-byte sectors the latter are the provider's
+/// data: metadata there counts only when it's of a provider of `src`'s very
+/// size, as FreeBSD wants of any.
+pub fn read(src: &dyn ByteSource) -> Option<Meta> {
+    let size = src.size();
+    let in_last = |sector: u64| decode(&src.read_exact_at(size.checked_sub(sector)?, 512)?);
+    in_last(512).or_else(|| in_last(4096).filter(|m| m.provsize == size))
+}
+
+/// The fields of a metadata sector, or of its first 47 bytes: nothing from
+/// the salt on is looked at.
+pub fn decode(b: &[u8]) -> Option<Meta> {
+    // autorewritten
+    let b = b.get(..KEPT)?;
+    // The magic's field is 16 bytes long, the rest of it NULs.
+    let padding = b.get(..16)?.strip_prefix(MAGIC)?;
+    if !crate::bytes::is_zero(padding) {
+        return None;
+    }
+    let version = le32(b, 16);
+    let flags = le32(b, 20);
+    if version > VERSION_MAX {
+        // A newer version's layout isn't known; still GELI's.
+        return Some(Meta {
+            version,
+            flags,
+            ealgo: 0,
+            keylen: 0,
+            aalgo: None,
+            provsize: 0,
+            sectorsize: 0,
+            keys: 0,
+            iterations: 0,
+        });
+    }
+    // Version 0 has no aalgo, so its later fields sit two bytes earlier.
+    let (aalgo, rest) = if version == 0 {
+        (None, b.get(28..)?)
+    } else {
+        (Some(le16(b, 28)), b.get(30..)?)
+    };
+    Some(Meta {
+        version,
+        flags,
+        ealgo: le16(b, 24),
+        keylen: le16(b, 26),
+        aalgo,
+        provsize: le64(rest, 0),
+        sectorsize: le32(rest, 8),
+        keys: crate::bytes::u8_at(rest, 12),
+        iterations: le32(rest, 13) as i32,
+    })
+}
 
 /// `md_flags`' bits that are kept on disk (`g_eli.h`'s "on-disk" flags), by
 /// the names `geli list` prints them under.
@@ -73,76 +146,6 @@ pub fn ealgo_name(n: u16) -> Option<&'static str> {
 
 pub fn aalgo_name(n: u16) -> Option<&'static str> {
     AALGOS.iter().find(|(id, _)| *id == n).map(|(_, s)| *s)
-}
-
-/// The decoded fields: every one `geli init` takes, and the key slots.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Meta {
-    pub version: u32,
-    pub flags: u32,
-    pub ealgo: u16,
-    pub keylen: u16,
-    /// Version 0 has no aalgo.
-    pub aalgo: Option<u16>,
-    pub provsize: u64,
-    pub sectorsize: u32,
-    pub keys: u8,
-    /// -1: no passphrase (geli init -P).
-    pub iterations: i32,
-}
-
-/// The metadata in `src`'s last sector, if it holds GELI's.  `src` doesn't
-/// say how big its sectors are, so that's the last 512 bytes or, on a 4Kn
-/// disk, the last 4096.  With 512-byte sectors the latter are the provider's
-/// data: metadata there counts only when it's of a provider of `src`'s very
-/// size, as FreeBSD wants of any.
-pub fn read(src: &dyn ByteSource) -> Option<Meta> {
-    let size = src.size();
-    let at = |sector: u64| {
-        let b = src.read_exact_at(size.checked_sub(sector)?, 512)?;
-        // Only the fields before the salt are looked at, or kept.
-        decode(b.get(..KEPT)?)
-    };
-    at(512).or_else(|| at(4096).filter(|m| m.provsize == size))
-}
-
-/// The fields of a metadata sector's first 47 bytes (version 0's layout has
-/// no aalgo, so its later fields sit two bytes earlier).
-pub fn decode(b: &[u8]) -> Option<Meta> {
-    if b.len() < KEPT || &b[..MAGIC.len()] != MAGIC || b[MAGIC.len()..16].iter().any(|&c| c != 0) {
-        return None;
-    }
-    let version = le32(b, 16);
-    if version > VERSION_MAX {
-        // A newer version's layout isn't known; still GELI's.
-        return Some(Meta {
-            version,
-            flags: le32(b, 20),
-            ealgo: 0,
-            keylen: 0,
-            aalgo: None,
-            provsize: 0,
-            sectorsize: 0,
-            keys: 0,
-            iterations: 0,
-        });
-    }
-    let (aalgo, p) = if version == 0 {
-        (None, 28)
-    } else {
-        (Some(le16(b, 28)), 30)
-    };
-    Some(Meta {
-        version,
-        flags: le32(b, 20),
-        ealgo: le16(b, 24),
-        keylen: le16(b, 26),
-        aalgo,
-        provsize: le64(b, p),
-        sectorsize: le32(b, p + 8),
-        keys: b[p + 12],
-        iterations: le32(b, p + 13) as i32,
-    })
 }
 
 impl Meta {

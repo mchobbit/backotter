@@ -207,6 +207,7 @@ impl P<'_> {
     }
 
     fn name(&mut self) -> Option<String> {
+        // autoreviewed: original kept
         let start;
         let end;
         if self.peek() == Some(b'<') {
@@ -246,6 +247,7 @@ impl P<'_> {
 
     /// `[+-]hh[:mm[:ss]]`, in seconds; hours up to `max_h`.
     fn time(&mut self, max_h: u32) -> Option<i32> {
+        // autoreviewed: original kept
         let sign = match self.peek() {
             Some(b'-') => {
                 self.i += 1;
@@ -270,6 +272,7 @@ impl P<'_> {
     }
 
     fn date(&mut self) -> Option<(Date, i32)> {
+        // autoreviewed: original kept
         let d = match self.peek()? {
             b'J' => {
                 self.i += 1;
@@ -304,6 +307,7 @@ impl P<'_> {
 
 impl Rule {
     pub fn parse(s: &str) -> Option<Rule> {
+        // autoreviewed: original kept
         let s = s.trim();
         if s.len() > 128 {
             return None;
@@ -357,6 +361,7 @@ impl Rule {
 
     /// The offset and the zone's abbreviation at time `t`.
     pub fn at(&self, t: i64) -> (i32, &str) {
+        // autoreviewed: original kept
         let Some(d) = &self.dst else {
             return (self.std_off, &self.std);
         };
@@ -386,6 +391,7 @@ impl Rule {
 
 /// The day since 1970 of a rule's date in year `y`.
 fn day_of(y: i64, d: Date) -> i64 {
+    // autoreviewed: original kept
     let jan1 = days_from_civil(y, 1, 1);
     match d {
         Date::Julian(n) => {
@@ -522,141 +528,583 @@ impl Zone {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
 
     fn t(s: &str) -> i64 {
         parse_rfc3339(s).unwrap().0
     }
 
+    fn rule(s: &str) -> Rule {
+        Rule::parse(s).unwrap_or_else(|| panic!("{s} is refused"))
+    }
+
     #[test]
     fn dates_both_ways() {
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
-        for z in [-800_000i64, -1, 0, 1, 11_016, 20_000, 2_932_896] {
-            let (y, m, d) = civil_from_days(z);
-            assert_eq!(days_from_civil(y, m, d), z);
+        // autorewritten
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (-25_509, (1900, 2, 28)),
+            (-25_508, (1900, 3, 1)),
+            (11_016, (2000, 2, 29)),
+            (11_017, (2000, 3, 1)),
+            (19_782, (2024, 2, 29)),
+            (2_932_896, (9999, 12, 31)),
+            (-719_528, (0, 1, 1)),
+            (-719_529, (-1, 12, 31)),
+            (-800_000, (-221, 9, 4)),
+        ] {
+            let (y, m, d) = date;
+            assert_eq!(days_from_civil(y, m, d), days, "{date:?}");
+            assert_eq!(civil_from_days(days), date, "{days}");
         }
-        assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
+        // Every day of 800 years, counted one by one.
+        let mut day = days_from_civil(1600, 1, 1);
+        for y in 1600..2400 {
+            let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+            let february = if leap { 29 } else { 28 };
+            let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (m, length) in (1..).zip(lengths) {
+                for d in 1..=length {
+                    assert_eq!(days_from_civil(y, m, d), day, "{y}-{m}-{d}");
+                    assert_eq!(civil_from_days(day), (y, m, d), "{day}");
+                    day += 1;
+                }
+            }
+        }
+        // Days and months out of range aren't refused, they run on.
+        assert_eq!(days_from_civil(2026, 2, 31), days_from_civil(2026, 3, 3));
+        assert_eq!(days_from_civil(2026, 0, 0), 20_422);
+        assert_eq!(days_from_civil(2026, 13, 40), 20_858);
     }
 
     #[test]
     fn rfc3339() {
-        assert_eq!(
-            parse_rfc3339("2026-11-22T01:00:11Z"),
-            Some((1_795_309_211, 0))
-        );
-        assert_eq!(
-            parse_rfc3339("2026-11-22T02:00:11.123456789+01:00"),
-            Some((1_795_309_211, 3600))
-        );
-        assert_eq!(
-            parse_rfc3339("2026-11-21T20:00:11-05:00"),
-            Some((1_795_309_211, -18_000))
-        );
+        // autorewritten
+        let x = 1_795_309_211;
+        for (s, want) in [
+            ("2026-11-22T01:00:11Z", (x, 0)),
+            ("2026-11-22t01:00:11z", (x, 0)),
+            ("2026-11-22 01:00:11Z", (x, 0)),
+            ("2026-11-22T01:00:11.9Z", (x, 0)),
+            ("2026-11-22T02:00:11.123456789+01:00", (x, 3600)),
+            ("2026-11-21T20:00:11-05:00", (x, -18_000)),
+            ("2026-11-21T19:30:11-05:30", (x, -19_800)),
+            ("2026-11-23T00:59:11+23:59", (x, 86_340)),
+            ("2026-11-22T01:00:11-00:00", (x, 0)),
+            ("1969-12-31T23:59:59Z", (-1, 0)),
+            ("0000-01-01T00:00:00Z", (-62_167_219_200, 0)),
+            ("9999-12-31T23:59:59Z", (253_402_300_799, 0)),
+            // A leap second is the one before it.
+            ("1972-06-30T23:59:60Z", (78_796_799, 0)),
+            // No month is too short for a day 31.
+            ("1970-02-31T00:00:00Z", (61 * 86_400, 0)),
+        ] {
+            assert_eq!(parse_rfc3339(s), Some(want), "{s}");
+        }
         for bad in [
             "",
             "2026-11-22",
-            "2026-13-01T00:00:00Z",
+            "2026-11-22T01:00:1",
             "2026-11-22T01:00:11",
-            "2026-11-22T01:00:11+0100",
-            "2026-11-22T01:00:11Zjunk",
-            "2026-11-22T01:00:11.Z",
+            // The date and the clock.
             "x026-11-22T01:00:11Z",
+            "+026-11-22T01:00:11Z",
+            "2026-00-22T01:00:11Z",
+            "2026-13-01T00:00:00Z",
+            "2026-+1-22T01:00:11Z",
+            "2026-11-00T01:00:11Z",
+            "2026-11-32T01:00:11Z",
+            "2026-11-22T24:00:11Z",
+            "2026-11-22T01:60:11Z",
+            "2026-11-22T01:00:61Z",
+            "2026-11-22T01:00:-1Z",
+            // What stands between them.
+            "2026/11-22T01:00:11Z",
+            "2026-11/22T01:00:11Z",
+            "2026-11-22_01:00:11Z",
+            "2026-11-22T01.00:11Z",
+            "2026-11-22T01:00.11Z",
+            // The fraction.
+            "2026-11-22T01:00:11.Z",
+            "2026-11-22T01:00:11.5",
+            "2026-11-22T01:00:11,5Z",
+            "2026-11-22T01:00:11.5.5Z",
+            // The zone.
+            "2026-11-22T01:00:11Zjunk",
+            "2026-11-22T01:00:11+0100",
+            "2026-11-22T01:00:11+01-00",
+            "2026-11-22T01:00:11+01",
+            "2026-11-22T01:00:11+01:0",
+            "2026-11-22T01:00:11+01:000",
+            "2026-11-22T01:00:11+24:00",
+            "2026-11-22T01:00:11+01:60",
+            "2026-11-22T01:00:11++1:00",
+            "2026-11-22T01:00:11 01:00",
+            // Not trimmed.
+            " 2026-11-22T01:00:11Z",
+            "2026-11-22T01:00:11Z\n",
+            // Characters of several bytes, across the places looked at.
+            "202é-11-22T01:00:11Z",
+            "2026-11-2é01:00:11Z",
+            "2026-11-22T01:00:1é",
+            "2026-11-22T01:00:11+0é:0",
+            "2026-11-22T01:00:11+٣:00",
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
     }
 
     #[test]
-    fn shown_in_each_way() {
-        let x = t("2026-11-22T01:00:11Z");
-        assert_eq!(Zone::Utc.show(x, 0), "22 Nov 2026 01:00 UTC");
-        assert_eq!(Zone::Offset.show(x, 3600), "22 Nov 2026 02:00 UTC+01:00");
-        assert_eq!(Zone::Offset.show(x, -19_800), "21 Nov 2026 19:30 UTC-05:30");
-        let berlin = Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
-        let z = Zone::Rule {
-            name: Some("Europe/Berlin".into()),
-            rule: berlin.clone(),
-            way: Way::Rule,
-        };
-        assert_eq!(z.show(x, 0), "22 Nov 2026 02:00 CET");
-        assert_eq!(
-            z.show(t("2026-10-01T00:00:00Z"), 0),
-            "01 Oct 2026 02:00 CEST"
-        );
-        // The changes themselves: 2026-03-29 01:00Z and 2026-10-25 01:00Z.
-        assert_eq!(berlin.at(t("2026-03-29T00:59:59Z")), (3600, "CET"));
-        assert_eq!(berlin.at(t("2026-03-29T01:00:00Z")), (7200, "CEST"));
-        assert_eq!(berlin.at(t("2026-10-25T00:59:59Z")), (7200, "CEST"));
-        assert_eq!(berlin.at(t("2026-10-25T01:00:00Z")), (3600, "CET"));
-        // The south: summer across the new year.
-        let sydney = Rule::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap();
-        assert_eq!(sydney.at(t("2026-01-15T00:00:00Z")).1, "AEDT");
-        assert_eq!(sydney.at(t("2026-06-15T00:00:00Z")).1, "AEST");
-        let ny = Rule::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
-        assert_eq!(
-            Zone::Rule {
-                name: None,
-                rule: ny,
-                way: Way::Rule
-            }
-            .show(t("2026-11-21T08:00:00Z"), 0),
-            "21 Nov 2026 03:00 EST"
-        );
-        let ist = Rule::parse("IST-5:30").unwrap();
-        assert_eq!(ist.at(0), (19_800, "IST"));
-        let quoted = Rule::parse("<+0330>-3:30").unwrap();
-        assert_eq!(quoted.at(0), (12_600, "+0330"));
-        for bad in [
-            "",
-            "C",
-            "CET",
-            "CET-1CEST,M3.5.0",
-            "CET-1CEST,M13.5.0,M10.5.0",
-            "CET-1CEST,M3.5.0,M10.5.0junk",
-            "CET-99",
+    fn dates_and_offsets_as_shown() {
+        // autorewritten
+        for (time, offset, want) in [
+            ("2026-11-22T01:00:59Z", 0, "22 Nov 2026 01:00"),
+            ("2026-01-02T23:59:59Z", 0, "02 Jan 2026 23:59"),
+            ("2026-12-31T22:59:59Z", 3600, "31 Dec 2026 23:59"),
+            ("2026-12-31T23:00:00Z", 3600, "01 Jan 2027 00:00"),
+            ("2026-11-22T00:00:59Z", -60, "21 Nov 2026 23:59"),
+            // An offset's odd seconds count.
+            ("2026-11-22T00:00:30Z", 30, "22 Nov 2026 00:01"),
+            // Below 0 too, minutes are cut off, not rounded.
+            ("1969-12-31T23:59:59Z", 0, "31 Dec 1969 23:59"),
+            // Years aren't padded.
+            ("0000-01-01T00:00:00Z", -1, "31 Dec -1 23:59"),
+            ("9999-12-31T23:59:59Z", 1, "01 Jan 10000 00:00"),
         ] {
-            assert_eq!(Rule::parse(bad), None, "{bad}");
+            assert_eq!(civil(t(time), offset), want);
         }
-    }
-
-    #[test]
-    fn zoneinfo_then_the_rule_then_offsets() {
-        let time = crate::json::parse(
-            r#"{"zone": "Europe/Berlin", "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3"}"#,
-        )
-        .unwrap();
-        let tzif = b"TZif2\0\0\0junk\nCET-1CEST,M3.5.0,M10.5.0/3\n".to_vec();
-        let seen = std::cell::RefCell::new(Vec::new());
-        let read = |p: &str| {
-            seen.borrow_mut().push(p.to_string());
-            Some(tzif.clone())
-        };
-        match Zone::of(Some(&time), &read) {
-            Zone::Rule { name, way, .. } => assert_eq!(
-                (name.as_deref(), way),
-                (Some("Europe/Berlin"), Way::Zoneinfo)
-            ),
-            z => panic!("{z:?}"),
+        for (offset, want) in [
+            (0, "UTC"),
+            (3600, "UTC+01:00"),
+            (-19_800, "UTC-05:30"),
+            (45_900, "UTC+12:45"),
+            // Seconds are cut off; the sign stays.
+            (3599, "UTC+00:59"),
+            (30, "UTC+00:00"),
+            (-30, "UTC-00:00"),
+            (i32::MIN, "UTC-596523:14"),
+        ] {
+            assert_eq!(offset_name(offset), want, "{offset}");
         }
-        assert_eq!(
-            seen.borrow()[0],
-            format!("{}/Europe/Berlin", zoneinfo_dir())
-        );
-        let none = |_: &str| None;
-        assert!(matches!(
-            Zone::of(Some(&time), &none),
-            Zone::Rule { way: Way::Rule, .. }
-        ));
-        let bad =
-            crate::json::parse(r#"{"zone": "../../etc/passwd", "posix_rule": null}"#).unwrap();
-        let never = |p: &str| -> Option<Vec<u8>> { panic!("read {p}") };
-        assert_eq!(Zone::of(Some(&bad), &never), Zone::Offset);
-        assert_eq!(Zone::of(None, &never), Zone::Offset);
-        assert_eq!(tzif_rule(b"TZif1...\nX\n"), None, "version 1 has no footer");
     }
 
     #[test]
     fn stamps() {
-        assert_eq!(stamp(t("2026-11-23T14:26:30Z")), "20261123-142630");
+        // autorewritten
+        for (time, date, clock) in [
+            ("2026-11-23T14:26:30Z", "20261123", "142630"),
+            ("2026-01-02T03:04:05Z", "20260102", "030405"),
+            ("1969-12-31T23:59:59Z", "19691231", "235959"),
+            ("0033-04-03T23:00:00Z", "00330403", "230000"),
+            // The minus sign is one of the year's four places.
+            ("0000-01-01T00:00:00+00:01", "-0011231", "235900"),
+        ] {
+            assert_eq!(stamp(t(time)), format!("{date}-{clock}"));
+            assert_eq!(stamp_z(t(time)), format!("{date}T{clock}Z"));
+        }
+    }
+
+    #[test]
+    fn no_time_is_too_far() {
+        for time in [i64::MIN, i64::MAX] {
+            assert!(!civil(time, 0).is_empty());
+            assert_eq!(
+                stamp(time).replace('-', ""),
+                stamp_z(time).replace(['-', 'T', 'Z'], "")
+            );
+        }
+    }
+
+    #[test]
+    fn names_and_offsets_in_a_rule() {
+        // autorewritten
+        for (s, std, std_off, dst) in [
+            ("IST-5:30", "IST", 19_800, None),
+            ("EST5", "EST", -18_000, None),
+            ("EST+5", "EST", -18_000, None),
+            ("LMT-0:53:28", "LMT", 3208, None),
+            ("<+0330>-3:30", "+0330", 12_600, None),
+            ("<-03>3", "-03", -10_800, None),
+            ("AAA24:59:59", "AAA", -89_999, None),
+            ("ABCDEFGHIJKLMNOP0", "ABCDEFGHIJKLMNOP", 0, None),
+            (" \tCET-1\n", "CET", 3600, None),
+            // An hour more than standard time, unless it says otherwise.
+            ("EST5EDT", "EST", -18_000, Some(("EDT", -14_400))),
+            (BERLIN, "CET", 3600, Some(("CEST", 7200))),
+            ("LHST-10:30LHDT-11", "LHST", 37_800, Some(("LHDT", 39_600))),
+            ("IST-1GMT0", "IST", 3600, Some(("GMT", 0))),
+            ("AAA0BBB-24:59:59", "AAA", 0, Some(("BBB", 89_999))),
+            ("<-03>3<-02>", "-03", -10_800, Some(("-02", -7200))),
+        ] {
+            let r = rule(s);
+            let r_dst = r.dst.as_ref().map(|d| (d.name.as_str(), d.off));
+            assert_eq!((r.std.as_str(), r.std_off, r_dst), (std, std_off, dst));
+            let (std_name, dst_name) = r.names();
+            assert_eq!(std_name, std);
+            assert_eq!(dst_name.as_deref(), dst.map(|(name, _)| name));
+        }
+        for bad in [
+            "",
+            "C",
+            "CE-1",
+            "ABCDEFGHIJKLMNOPQ0",
+            "<+3>-3",
+            "<+0330-3:30",
+            "<+03:0>-3",
+            "CE1-1",
+            "ČET-1",
+            // The offset must be there, and in range.
+            "CET",
+            "CET-",
+            "CET--1",
+            "CET+-1",
+            "CET-25",
+            "CET-99",
+            "CET-1:60",
+            "CET-1:00:60",
+            "CET-1:",
+            "CET-1:00:",
+            "CET-1:00:00:00",
+            "CET-4294967297",
+            // Junk, and white space within.
+            "CET -1",
+            "CET-1 CEST",
+            "CET-1CE",
+            "CET-1CEST;",
+            "CET-1CEST-25",
+            "CET-1CEST-2junk",
+        ] {
+            assert_eq!(Rule::parse(bad), None, "{bad}");
+        }
+        // At most 128 bytes, the space around them not counted.
+        let long = |zeros| format!("  CET-{}1  ", "0".repeat(zeros));
+        assert_eq!(Rule::parse(&long(123)), Rule::parse("CET-1"));
+        assert_eq!(Rule::parse(&long(124)), None);
+    }
+
+    #[test]
+    fn dates_in_a_rule() {
+        // autorewritten
+        let good = "J1 J365 0 365 M1.1.0 M12.5.6 M003.05.00 0/0 0/+1 0/167:59:59 0/-167:59:59";
+        for good in good.split(' ') {
+            rule(&format!("AAA0BBB,{good},J9"));
+            rule(&format!("AAA0BBB,J9,{good}"));
+        }
+        let bad = "J J0 J366 j1 366 -1 4294967297 M M1 M1.1 M1.1. M1,1,0 M1.1,0 M0.1.0 M13.1.0 \
+                   M1.0.0 M1.6.0 M1.1.7 m1.1.0 0/ 0/- 0/168 0/-168 0/1:60 0junk";
+        for bad in bad.split(' ') {
+            assert_eq!(Rule::parse(&format!("AAA0BBB,{bad},J9")), None, "{bad}");
+            assert_eq!(Rule::parse(&format!("AAA0BBB,J9,{bad}")), None, "{bad}");
+        }
+        for bad in [
+            "",
+            ",J9",
+            "J9",
+            "J9,",
+            "J9 ,J99",
+            "J9, J99",
+            "J9;J99",
+            "J9,J99,J9",
+        ] {
+            assert_eq!(Rule::parse(&format!("AAA0BBB,{bad}")), None, "{bad}");
+        }
+        // Different texts of one rule, and rules that only look alike.
+        assert_eq!(
+            rule("AAA0BBB,M3.5.0,J9"),
+            rule("AAA0BBB-1,M3.5.0/2,J9/2:00:00")
+        );
+        assert_eq!(rule("EST5EDT"), rule("EST5EDT,M3.2.0,M11.1.0"));
+        assert_ne!(rule("AAA0BBB,J1,J9"), rule("AAA0BBB,0,J9"));
+        assert_ne!(rule("AAA0BBB,J1,J9"), rule("AAA0BBB,J1,J9/3"));
+    }
+
+    #[test]
+    fn the_day_of_a_change() {
+        // autorewritten
+        for (date, day) in [
+            ("J1", "2026-01-01"),
+            // February 29 isn't counted ...
+            ("J59", "2024-02-28"),
+            ("J60", "2024-03-01"),
+            ("J60", "2026-03-01"),
+            ("J60", "2000-03-01"),
+            ("J60", "2100-03-01"),
+            ("J365", "2024-12-31"),
+            ("J365", "2026-12-31"),
+            // ... and here it is.
+            ("0", "2026-01-01"),
+            ("59", "2024-02-29"),
+            ("59", "2026-03-01"),
+            ("59", "2100-03-01"),
+            ("365", "2024-12-31"),
+            // 1 March 2026 is a Sunday.
+            ("M3.1.0", "2026-03-01"),
+            ("M3.1.6", "2026-03-07"),
+            ("M3.2.0", "2026-03-08"),
+            ("M3.4.1", "2026-03-23"),
+            // The last one is the fifth or the fourth.
+            ("M3.5.0", "2026-03-29"),
+            ("M2.5.0", "2026-02-22"),
+            ("M2.5.4", "2024-02-29"),
+            ("M4.5.5", "2026-04-24"),
+            ("M11.5.3", "2026-11-25"),
+            ("M12.5.4", "2026-12-31"),
+            ("M12.5.5", "2026-12-25"),
+            ("M1.1.0", "1969-01-05"),
+        ] {
+            // BBB is as far from UTC as AAA, so days are UTC's; it ends in July.
+            let r = rule(&format!("AAA0BBB0,{date}/0,J200/0"));
+            let midnight = t(&format!("{day}T00:00:00Z"));
+            assert_eq!(r.at(midnight - 1).1, "AAA", "before {date}, {day}");
+            assert_eq!(r.at(midnight).1, "BBB", "{date}, {day}");
+        }
+    }
+
+    #[test]
+    fn the_second_of_a_change() {
+        // autorewritten
+        for (s, summer_from, winter_from) in [
+            (BERLIN, "2026-03-29 01:00", "2026-10-25 01:00"),
+            // No dates: the US's.
+            ("EST5EDT", "2026-03-08 07:00", "2026-11-01 06:00"),
+            // The south: summer across the new year.
+            (
+                "AEST-10AEDT,M10.1.0,M4.1.0/3",
+                "2026-10-03 16:00",
+                "2026-04-04 16:00",
+            ),
+            // Summer time only half an hour on.
+            (
+                "LHST-10:30LHDT-11,M10.1.0,M4.1.0",
+                "2026-10-03 15:30",
+                "2026-04-04 15:00",
+            ),
+            // Ireland's "summer" is the winter, an hour back.
+            (
+                "IST-1GMT0,M10.5.0,M3.5.0/1",
+                "2026-10-25 01:00",
+                "2026-03-29 01:00",
+            ),
+            // Hours before the day, and after it.
+            (
+                "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1",
+                "2023-03-26 01:00",
+                "2023-10-29 01:00",
+            ),
+            (
+                "IST-2IDT,M3.4.4/26,M10.5.0",
+                "2026-03-27 00:00",
+                "2026-10-24 23:00",
+            ),
+            // The year is the local one: in UTC this is still 2025.
+            (
+                "AAA-10BBB,J1/0,J100/0",
+                "2025-12-31 14:00",
+                "2026-04-09 13:00",
+            ),
+        ] {
+            let r = rule(s);
+            let summer_from = t(&format!("{summer_from}:00Z"));
+            let winter_from = t(&format!("{winter_from}:00Z"));
+            let dst = r.dst.as_ref().unwrap();
+            let (winter, summer) = ((r.std_off, r.std.as_str()), (dst.off, dst.name.as_str()));
+            assert_eq!(r.at(summer_from - 1), winter, "{s}");
+            assert_eq!(r.at(summer_from), summer, "{s}");
+            assert_eq!(r.at(winter_from - 1), summer, "{s}");
+            assert_eq!(r.at(winter_from), winter, "{s}");
+        }
+    }
+
+    #[test]
+    fn rules_without_two_changes_in_a_year() {
+        // autorewritten
+        let ist = rule("IST-5:30");
+        assert_eq!(ist.at(0), (19_800, "IST"));
+        // Both changes in the same second: summer all year.
+        let summer = rule("AAA0BBB,M7.1.0/2,M7.1.0/3");
+        for time in [
+            "2026-01-01T00:00:00Z",
+            "2026-07-05T02:00:00Z",
+            "2026-12-31T23:59:59Z",
+        ] {
+            assert_eq!(summer.at(t(time)), (3600, "BBB"), "{time}");
+        }
+        // Only the year's own changes are looked at: this one, moved to
+        // 2 January, is seen from the new year on.
+        let late = rule("AAA0BBB,J365/48,J100");
+        for new_year in ["1970-01-01T00:00:00Z", "2027-01-01T00:00:00Z"] {
+            assert_eq!(late.at(t(new_year) - 1).1, "AAA", "before {new_year}");
+            assert_eq!(late.at(t(new_year)).1, "BBB", "{new_year}");
+        }
+    }
+
+    #[test]
+    fn shown_in_each_way() {
+        // autorewritten
+        let x = t("2026-11-22T01:00:59Z");
+        assert_eq!(Zone::Offset.show(x, 0), "22 Nov 2026 01:00 UTC");
+        assert_eq!(Zone::Offset.show(x, 3600), "22 Nov 2026 02:00 UTC+01:00");
+        assert_eq!(Zone::Offset.show(x, -19_800), "21 Nov 2026 19:30 UTC-05:30");
+        // The time's own offset is for that way only.
+        for offset in [0, -19_800] {
+            assert_eq!(Zone::Utc.show(x, offset), "22 Nov 2026 01:00 UTC");
+            let shown = |r, time| {
+                let name = Some("Europe/Berlin".to_string());
+                let (rule, way) = (rule(r), Way::Rule);
+                Zone::Rule { name, rule, way }.show(t(time), offset)
+            };
+            assert_eq!(
+                shown(BERLIN, "2026-11-22T01:00:11Z"),
+                "22 Nov 2026 02:00 CET"
+            );
+            assert_eq!(
+                shown(BERLIN, "2026-10-01T00:00:00Z"),
+                "01 Oct 2026 02:00 CEST"
+            );
+            assert_eq!(
+                shown("EST5EDT", "2026-11-21T08:00:00Z"),
+                "21 Nov 2026 03:00 EST"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tzif_files_footer() {
+        // autorewritten
+        for (file, want) in [
+            (&b"TZif2\0\0\0junk\nCET-1\n"[..], Some("CET-1")),
+            (b"TZif3\n\n\xff\nCET-1\n", Some("CET-1")),
+            // Taken as it is: checking is for Rule::parse.
+            (b"TZif2\n U 0\r\n", Some(" U 0\r")),
+            (b"TZif1...\nX\n", None), // version 1 has no footer
+            (b"TZif\0...\nX\n", None),
+            (b"TZif", None),
+            (b"TZif2", None),
+            (b"TZif2\n", None),
+            (b"TZif2\n\n", None),
+            (b"TZif2\nCET-1", None),
+            (b"TZif2\nC\xc3\x89T-1\n", None),
+            (b"TZif2\nC\xffT-1\n", None),
+            (b"tzif2\nCET-1\n", None),
+            (b"", None),
+        ] {
+            let shown = file.escape_ascii();
+            assert_eq!(tzif_rule(file).as_deref(), want, "{shown}");
+        }
+        assert_eq!(TZIF_MAX, 262_144);
+    }
+
+    /// A `time` section's zone, and the files read for it, which all hold
+    /// `file`.
+    fn zone_of(section: &str, file: Option<&str>) -> (Zone, Vec<String>) {
+        let time = crate::json::parse(section).unwrap();
+        let seen = RefCell::new(Vec::new());
+        let read = |path: &str| {
+            seen.borrow_mut().push(path.to_string());
+            file.map(|f| f.as_bytes().to_vec())
+        };
+        let zone = Zone::of(Some(&time), &read);
+        (zone, seen.into_inner())
+    }
+
+    #[test]
+    fn zoneinfo_then_the_rule_then_offsets() {
+        // autorewritten
+        let berlin = |r, way| Zone::Rule {
+            name: Some("Europe/Berlin".to_string()),
+            rule: rule(r),
+            way,
+        };
+        let path = vec![format!("{}/Europe/Berlin", zoneinfo_dir())];
+        let both = r#"{"zone": "Europe/Berlin", "posix_rule": "EET-2"}"#;
+        let only_zone = r#"{"zone": "Europe/Berlin", "posix_rule": "junk"}"#;
+        let good = format!("TZif2\0\0\0junk\n{BERLIN}\n");
+        let from_file = berlin(BERLIN, Way::Zoneinfo);
+        assert_eq!(
+            zone_of(both, Some(&good)),
+            (from_file.clone(), path.clone())
+        );
+        assert_eq!(zone_of(only_zone, Some(&good)), (from_file, path.clone()));
+        // No file, one without a footer, one with a bad rule.
+        for file in [None, Some("TZif1\nCET-1\n"), Some("TZif2\njunk\n")] {
+            assert_eq!(
+                zone_of(both, file),
+                (berlin("EET-2", Way::Rule), path.clone())
+            );
+            assert_eq!(zone_of(only_zone, file), (Zone::Offset, path.clone()));
+        }
+        for nothing in [
+            "null",
+            "[]",
+            "{}",
+            r#""Europe/Berlin""#,
+            r#"[{"zone": "UTC"}]"#,
+        ] {
+            assert_eq!(
+                zone_of(nothing, Some(&good)),
+                (Zone::Offset, vec![]),
+                "{nothing}"
+            );
+        }
+        let never = |path: &str| -> Option<Vec<u8>> { panic!("read {path}") };
+        assert_eq!(Zone::of(None, &never), Zone::Offset);
+        if cfg!(target_os = "linux") {
+            assert_eq!(zoneinfo_dir(), "/usr/share/zoneinfo");
+        }
+    }
+
+    /// The name goes into a path, so a bad one is never read; the rule
+    /// beside it still counts.
+    #[test]
+    fn only_a_zones_name_is_read() {
+        // autorewritten
+        let section = |name: &str| format!(r#"{{"zone": {name}, "posix_rule": "EET-2"}}"#);
+        let longest = "a".repeat(64);
+        for good in [
+            "UTC",
+            "America/Port-au-Prince",
+            "Etc/GMT+1",
+            "a/b_c/D/9",
+            &longest,
+        ] {
+            let (_, read) = zone_of(&section(&format!("\"{good}\"")), None);
+            assert_eq!(read, [format!("{}/{good}", zoneinfo_dir())]);
+        }
+        let nameless = Zone::Rule {
+            name: None,
+            rule: rule("EET-2"),
+            way: Way::Rule,
+        };
+        let too_long = format!("\"{longest}a\"");
+        for bad in [
+            r#""../../etc/passwd""#,
+            r#""..""#,
+            r#""a/../b""#,
+            r#"".""#,
+            r#""a.b""#,
+            r#""/etc/passwd""#,
+            r#""a//b""#,
+            r#""a/""#,
+            r#""/""#,
+            r#""""#,
+            r#"" UTC""#,
+            r#""UTC\n""#,
+            r#""a\\b""#,
+            r#""Zürich""#,
+            &too_long,
+            "null",
+            "5",
+            r#"["UTC"]"#,
+        ] {
+            let file = Some("TZif2\nCET-1\n");
+            assert_eq!(
+                zone_of(&section(bad), file),
+                (nameless.clone(), vec![]),
+                "{bad}"
+            );
+        }
     }
 }

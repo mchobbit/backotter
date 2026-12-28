@@ -129,22 +129,170 @@ fn strs(v: &Value, k: &str) -> Vec<String> {
         .collect()
 }
 
-/// How far a disk may differ before the screens stop offering a change by
-/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
-/// up to this, an offer; beyond it, the user's decision (smaller) or the
-/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
-pub const OFFER_PCT: f64 = 10.0;
+/// One of the plan's or the status's `problems`, or of the plan's `notes`.
+/// Only `code` and `text` are of every one; each other field says whose it is.
+#[derive(Clone, Debug, Default)]
+pub struct Problem {
+    pub code: String,
+    pub text: String,
+    /// The source disk it names, if any (`vda`).  `tree_not_targets`': a disk
+    /// here that is no target.
+    pub disk: Option<String>,
+    /// `lv_unread`'s, and `raw_image_missing`'s for a raw volume: the LV, as
+    /// `VG/LV`, that `--accept-empty` takes; none for one that load makes
+    /// something on, which has no way on.
+    pub lv: Option<String>,
+    /// The target disk it names (kernel name): a bystander's, for
+    /// `BYSTANDER_CODES`.
+    pub target: Option<String>,
+    /// The key it is about (`key_needed`, `kept_header_key_needed`): a
+    /// NAME `--key-file` takes.
+    pub name: Option<String>,
+    /// `disk_not_in_backup`'s: the old disks, as `--leave-out-disk` takes
+    /// them (a `bystanders` note's: the disks left alone).  `only_copy`'s,
+    /// with `os` and `images`: those that may be left out instead.
+    pub disks: Vec<String>,
+    /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
+    /// Core`, `SteamOS`).
+    pub os: Option<String>,
+    /// `disk_not_in_backup`'s: what the backup has images of on `disks`.
+    pub images: Vec<Image>,
+    /// `ACCEPT_EMPTY_CODES`': the device, as `--accept-empty` takes it (`sda3`,
+    /// `VG/LV`; `/dev/sda`, a disk here).  `luks_unread`'s too, as
+    /// `--accept-luks-defaults` takes it.
+    pub dev: Option<String>,
+    /// `luks_unread`'s: false where `--accept-luks-defaults` can't make it.
+    pub accept: Option<bool>,
+    /// `ACCEPT_EMPTY_CODES`': the mount point (`only_copy`: fstab's, or empty;
+    /// `fs_unrecognised`: the first it is named for).
+    pub mount: Option<String>,
+    /// `ACCEPT_EMPTY_CODES`': the filesystem's type (json `type`).
+    pub fstype: Option<String>,
+    /// `only_copy`'s: why the backup lacks the files (`Lack::of`).
+    /// `BOOT_AREA_MISSING`'s: `unread` or `too_big`.
+    pub why: Option<String>,
+    /// `only_copy`'s: what to do for the next backup to have the files, words
+    /// within a sentence; None: nothing simple.
+    pub way: Option<String>,
+    /// `only_copy`'s, for a btrfs's seed device: the UUID of the btrfs built
+    /// on it, which has its files in the backup; of several, each, with a
+    /// space between (`seed_of_several`).
+    pub seed_of: Option<String>,
+    /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
+    /// `backup_sources`).
+    pub by: Option<String>,
+    /// `only_copy`'s for a disk here: what bko-backup left out, in words.
+    pub left_out: Option<String>,
+    /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
+    /// `zfs_not_imported`'s: the pool's.
+    pub pool: Option<String>,
+    /// `zfs_stale_pool`'s: the stale pool's GUID.  `zfs_not_imported`'s:
+    /// the pool's.
+    pub guid: Option<String>,
+    /// `zfs_stale_pool`'s: the imported pool's GUID, the one the backup has.
+    pub live_guid: Option<String>,
+    /// `zfs_stale_pool`'s, for a pool on LUKS or md (review-today P-5):
+    /// the container under it whose wipe erases it (`crypto_LUKS`,
+    /// `linux_raid_member`) ...
+    pub container: Option<String>,
+    /// ... and the device of the target disk that holds it now (kernel
+    /// name).
+    pub container_at: Option<String>,
+    /// `only_copy`'s and `zfs_stale_pool`'s: why the target can't be read
+    /// where it would be, so it isn't known whether it is still there.
+    pub unread: Option<String>,
+    /// `only_copy`'s: it can't be told whether what is there is the one the
+    /// dump found or one an earlier restore made.
+    pub undated: bool,
+    /// `only_copy`'s, where it is of several LVs: each one's own, the first
+    /// being the one that the other fields are of.
+    pub lvs: Vec<Problem>,
+    /// `only_copy`'s of an md array: its partitions that nothing mounted, each
+    /// with its type, in words (`md0p2 (ext4)`).  The backup may have the others.
+    pub partitions: Vec<String>,
+    /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
+    /// `boot_areas`.
+    pub what: Option<String>,
+    /// `BOOT_AREA_MISSING`'s: whether the system starts without it (`yes`,
+    /// `unsure`, `no`).
+    pub boots: Option<String>,
+    /// `BOOT_AREA_MISSING`'s: the restore puts the system's own boot loader
+    /// there.
+    pub loader: bool,
+    /// `BOOT_AREA_MISSING`'s: what to do about it once the restore is done, in
+    /// bko-holt's words.
+    pub again: Option<String>,
+}
 
-/// The verdicts this knows (holt-json.md, "Disks of another size").
-pub const VERDICTS: &[&str] = &[
-    "same",
-    "smaller_slack",
-    "smaller",
-    "bigger",
-    "data_wont_fit",
-    "cant_resize",
-    "beyond_limit",
-];
+/// One of `disk_not_in_backup`'s `images`: the volume it is of (`VG/LV`), and
+/// the old disks that is on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Image {
+    pub name: String,
+    pub disks: Vec<String>,
+}
+
+impl Problem {
+    /// Whether several btrfs are built on this seed device: its `why`, where it
+    /// has one, may be of some of them only.
+    pub fn seed_of_several(&self) -> bool {
+        self.seed_of
+            .as_deref()
+            .is_some_and(|uuids| uuids.split_whitespace().count() > 1)
+    }
+}
+
+/// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
+pub(crate) fn problem(p: &Value) -> Problem {
+    // autorewritten
+    let disks = strs(p, "disks");
+    let image = |i: &Value| {
+        let own = strs(i, "disks");
+        Image {
+            name: st(i, "name").unwrap_or_default(),
+            // One that doesn't say which disk it is on is on any of them.
+            disks: if own.is_empty() { disks.clone() } else { own },
+        }
+    };
+    let images = p.arr_at(&["images"]).iter().map(image).collect();
+    Problem {
+        code: st(p, "code").unwrap_or_else(|| "other".into()),
+        text: st(p, "text").unwrap_or_default(),
+        disk: st(p, "disk"),
+        lv: st(p, "lv"),
+        target: st(p, "target"),
+        name: st(p, "name"),
+        disks,
+        os: st(p, "os"),
+        images,
+        dev: st(p, "dev"),
+        accept: p.get_bool("accept"),
+        mount: st(p, "mount"),
+        fstype: st(p, "type"),
+        // One that is there but isn't text is a `why` this doesn't know, not
+        // a missing one.
+        why: p
+            .get("why")
+            .map(|w| w.as_str().unwrap_or_default().to_string()),
+        way: st(p, "way").filter(|w| !w.is_empty()),
+        seed_of: st(p, "seed_of"),
+        by: st(p, "by"),
+        left_out: st(p, "left_out"),
+        pool: st(p, "pool"),
+        guid: st(p, "guid"),
+        live_guid: st(p, "live_guid"),
+        container: st(p, "container"),
+        container_at: st(p, "container_at"),
+        unread: st(p, "unread"),
+        undated: p.get_bool("undated") == Some(true),
+        lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
+        partitions: strs(p, "partitions"),
+        what: st(p, "what"),
+        boots: st(p, "boots"),
+        loader: p.get_bool("loader") == Some(true),
+        again: st(p, "again"),
+    }
+}
 
 /// Why the backup has none of the files of an `only_copy` filesystem, or not
 /// all: the problem's `why`, by which its words are chosen.
@@ -167,23 +315,15 @@ pub enum Lack {
     Unknown,
 }
 
-impl Problem {
-    /// Whether several btrfs are built on this seed device: its `why`, where it
-    /// has one, may be of some of them only.
-    pub fn seed_of_several(&self) -> bool {
-        self.seed_of
-            .as_deref()
-            .is_some_and(|s| s.split_whitespace().count() > 1)
-    }
-}
-
 impl Lack {
-    /// (A bko-holt that says no `why` is from before it refused the others.)
     pub fn of(p: &Problem) -> Lack {
+        // autorewritten
         match p.why.as_deref() {
+            // A bko-holt that says no `why` is from before it refused the others.
             None => Lack::Unmounted,
-            Some("unmounted") if p.way.is_some() => Lack::Unmounted,
-            Some("unmounted") => Lack::UnmountedApart,
+            // Without a `way`, mounting it wouldn't get it into a backup.
+            Some("unmounted") if p.way.is_none() => Lack::UnmountedApart,
+            Some("unmounted") => Lack::Unmounted,
             Some("hidden") => Lack::Hidden,
             Some("hidden_part") => Lack::HiddenPart,
             Some("part") => Lack::Part,
@@ -198,6 +338,23 @@ impl Lack {
         matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
     }
 }
+
+/// How far a disk may differ before the screens stop offering a change by
+/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
+/// up to this, an offer; beyond it, the user's decision (smaller) or the
+/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
+pub const OFFER_PCT: f64 = 10.0;
+
+/// The verdicts this knows (holt-json.md, "Disks of another size").
+pub const VERDICTS: &[&str] = &[
+    "same",
+    "smaller_slack",
+    "smaller",
+    "bigger",
+    "data_wont_fit",
+    "cant_resize",
+    "beyond_limit",
+];
 
 fn f64_of(v: &Value, k: &str) -> Option<f64> {
     match v.get(k)? {
@@ -405,159 +562,6 @@ pub struct PlanCmd {
     pub path: Option<String>,
     pub dev: Option<String>,
     pub stdin_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Problem {
-    pub code: String,
-    pub text: String,
-    pub disk: Option<String>,
-    /// `lv_unread`'s, and `raw_image_missing`'s for a raw volume: the LV, as
-    /// `VG/LV`, that `--accept-empty` takes; none for one that load makes
-    /// something on, which has no way on.
-    pub lv: Option<String>,
-    /// The target disk it names (kernel name): a bystander's, for
-    /// `BYSTANDER_CODES`.
-    pub target: Option<String>,
-    /// The key it is about (`key_needed`, `kept_header_key_needed`): a
-    /// NAME `--key-file` takes.
-    pub name: Option<String>,
-    /// `disk_not_in_backup`'s: the old disks, as `--leave-out-disk` takes
-    /// them (a `bystanders` note's: the disks left alone).  `only_copy`'s,
-    /// with `os` and `images`: those that may be left out instead.
-    pub disks: Vec<String>,
-    /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
-    /// Core`, `SteamOS`).
-    pub os: Option<String>,
-    /// `disk_not_in_backup`'s: what the backup has images of on `disks`.
-    pub images: Vec<Image>,
-    /// `only_copy`'s, `fs_unrecognised`'s, `zfs_stale_pool`'s and
-    /// `zfs_not_imported`'s (`ACCEPT_EMPTY_CODES`): the device, as
-    /// `--accept-empty` takes it (`sda3`, `VG/LV`; `/dev/sda`, a disk here).
-    /// `luks_unread`'s too, as `--accept-luks-defaults` takes it.
-    pub dev: Option<String>,
-    /// `luks_unread`'s: false where `--accept-luks-defaults` can't make it.
-    pub accept: Option<bool>,
-    /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
-    /// `fs_unrecognised`: the first it is named for).
-    pub mount: Option<String>,
-    /// Theirs too: the filesystem's type (json `type`).
-    pub fstype: Option<String>,
-    /// `only_copy`'s (`Lack::of`), and `BOOT_AREA_MISSING`'s: `unread` or
-    /// `too_big`.
-    pub why: Option<String>,
-    /// `only_copy`'s: what to do for the next backup to have the files, words
-    /// within a sentence; None: nothing simple.
-    pub way: Option<String>,
-    /// `only_copy`'s, for a btrfs's seed device: the UUID of the btrfs built
-    /// on it, which has its files in the backup; of several, each, with a
-    /// space between (`seed_of_several`).
-    pub seed_of: Option<String>,
-    /// `fs_unrecognised`'s: what names it (`fstab`, `mounted`,
-    /// `backup_sources`).
-    pub by: Option<String>,
-    /// `only_copy`'s for a disk here: what bko-backup left out, in words.
-    pub left_out: Option<String>,
-    /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
-    /// `zfs_not_imported`'s: the pool's.
-    pub pool: Option<String>,
-    /// `zfs_stale_pool`'s: the stale pool's GUID.  `zfs_not_imported`'s:
-    /// the pool's.
-    pub guid: Option<String>,
-    /// `zfs_stale_pool`'s: the imported pool's GUID, the one the backup has.
-    pub live_guid: Option<String>,
-    /// `zfs_stale_pool`'s, for a pool on LUKS or md (review-today P-5):
-    /// the container under it whose wipe erases it (`crypto_LUKS`,
-    /// `linux_raid_member`) ...
-    pub container: Option<String>,
-    /// ... and the device of the target disk that holds it now (kernel
-    /// name).
-    pub container_at: Option<String>,
-    /// `only_copy`'s and `zfs_stale_pool`'s: why the target can't be read
-    /// where it would be, so it isn't known whether it is still there.
-    pub unread: Option<String>,
-    /// `only_copy`'s: it can't be told whether what is there is the one the
-    /// dump found or one an earlier restore made.
-    pub undated: bool,
-    /// `only_copy`'s, where it is of several LVs: each one's own, the first
-    /// being the one that the other fields are of.
-    pub lvs: Vec<Problem>,
-    /// `only_copy`'s of an md array: its partitions that nothing mounted, each
-    /// with its type, in words (`md0p2 (ext4)`).  The backup may have the others.
-    pub partitions: Vec<String>,
-    /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
-    /// `boot_areas`.
-    pub what: Option<String>,
-    /// Its: whether the system starts without it (`yes`, `unsure`, `no`).
-    pub boots: Option<String>,
-    /// Its: the restore puts the system's own boot loader there.
-    pub loader: bool,
-    /// Its: what to do about it once the restore is done, in bko-holt's
-    /// words.
-    pub again: Option<String>,
-}
-
-/// One of `disk_not_in_backup`'s `images`: the volume it is of (`VG/LV`), and
-/// the old disks that is on.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Image {
-    pub name: String,
-    pub disks: Vec<String>,
-}
-
-/// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
-pub(crate) fn problem(p: &Value) -> Problem {
-    let disks = strs(p, "disks");
-    // (One that doesn't say which disk it is on is on any of them.)
-    let on = |i: &Value| {
-        Some(strs(i, "disks"))
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| disks.clone())
-    };
-    let images = p
-        .arr_at(&["images"])
-        .iter()
-        .map(|i| Image {
-            name: st(i, "name").unwrap_or_default(),
-            disks: on(i),
-        })
-        .collect();
-    Problem {
-        code: st(p, "code").unwrap_or_else(|| "other".into()),
-        text: st(p, "text").unwrap_or_default(),
-        disk: st(p, "disk"),
-        lv: st(p, "lv"),
-        target: st(p, "target"),
-        name: st(p, "name"),
-        disks: strs(p, "disks"),
-        os: st(p, "os"),
-        images,
-        dev: st(p, "dev"),
-        accept: p.get_bool("accept"),
-        mount: st(p, "mount"),
-        fstype: st(p, "type"),
-        // (One that is there but no word isn't known.)
-        why: p
-            .get("why")
-            .map(|w| w.as_str().unwrap_or_default().to_string()),
-        way: st(p, "way").filter(|w| !w.is_empty()),
-        seed_of: st(p, "seed_of"),
-        by: st(p, "by"),
-        left_out: st(p, "left_out"),
-        pool: st(p, "pool"),
-        guid: st(p, "guid"),
-        live_guid: st(p, "live_guid"),
-        container: st(p, "container"),
-        container_at: st(p, "container_at"),
-        unread: st(p, "unread"),
-        undated: p.get_bool("undated") == Some(true),
-        lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
-        partitions: strs(p, "partitions"),
-        what: st(p, "what"),
-        boots: st(p, "boots"),
-        loader: p.get_bool("loader") == Some(true),
-        again: st(p, "again"),
-    }
 }
 
 #[derive(Clone, Debug, Default)]

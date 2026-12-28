@@ -20,6 +20,16 @@ pub const SCHEMA: u64 = 1;
 /// bko-store doesn't.
 const USED_KEY: &str = "used_bytes";
 
+/// The key of `backup` with `System::left_out`: FreeBSD's stick too.
+const LEFT_OUT_KEY: &str = "left_out";
+
+/// `System::left_out` of the system.json DOC.
+pub fn left_out(doc: &Value) -> Vec<String> {
+    let b = doc.get("backup").map(|b| b.arr_at(&[LEFT_OUT_KEY]));
+    let l = b.into_iter().flatten();
+    l.filter_map(|p| p.as_str().map(str::to_string)).collect()
+}
+
 /// `System::used` of the system.json DOC.
 pub fn used(doc: &Value) -> Option<u64> {
     doc.u64_at(&["backup", USED_KEY])
@@ -53,6 +63,8 @@ pub struct System<'a> {
     /// What the files saved take on the machine's disks, for the next run's
     /// estimate (`USED_KEY`).
     pub used: Option<u64>,
+    /// The folders whose contents aren't in it, for the same.
+    pub left_out: Vec<String>,
     /// `layouts_since`'s.
     pub layouts_since: Option<&'a str>,
     /// Now, in seconds since 1970.
@@ -108,7 +120,11 @@ pub fn system_json(s: &System<'_>, layout: Value) -> Result<String, String> {
                 )
                 .set("repository_id", some(s.repo_id))
                 .set("credential", Obj::new().set("kind", "prompt"))
-                .set_some(USED_KEY, s.used),
+                .set_some(USED_KEY, s.used)
+                .set_some(
+                    LEFT_OUT_KEY,
+                    Some(s.left_out.clone()).filter(|l| !l.is_empty()),
+                ),
         )
         .set(
             "requirements",

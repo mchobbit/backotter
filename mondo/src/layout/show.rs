@@ -530,23 +530,108 @@ pub(crate) fn size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::make::NO_RECORD;
     use super::super::testing::*;
-    use super::super::{Facts, accept};
+    use super::super::{Edit, Facts, Found, accept};
     use super::*;
-    use crate::json::Obj;
+    use crate::json::{Obj, parse};
+    use std::io::{self, Write};
+
+    /// What PRINT writes.
+    fn written(print: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> String {
+        let mut out = Vec::new();
+        print(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
 
     fn shown(v: &Value, j: Option<&Judged>) -> String {
-        let mut out = Vec::new();
-        text(v, j, &mut out).unwrap();
-        String::from_utf8(out).unwrap()
+        written(|out| text(v, j, out))
     }
 
     fn of(f: &Facts) -> String {
         shown(&made(f, &[]), None)
     }
 
+    fn json(text: &str) -> Value {
+        parse(text).unwrap()
+    }
+
+    fn an_open(kind: &str, code: &str, level: &str) -> Value {
+        let o = Obj::new().set("kind", kind).set("code", code);
+        o.set("level", level).build()
+    }
+
+    /// MADE and what else of a judged file is shown.
+    fn judged(made: Value, edits: Vec<Edit>) -> Judged {
+        Judged {
+            made,
+            edits,
+            token: String::new(),
+            accepted: false,
+            loads: true,
+        }
+    }
+
+    /// A BIOS machine with a disk that has large sectors, another of which
+    /// nothing is known, and volumes; much of it is guessed.
+    fn odd() -> Value {
+        // autorewritten
+        json(
+            r#"{
+  "host": {"hostname": "old"},
+  "os": {"id": "debian", "version_id": "12"},
+  "storage": {
+    "disks": [
+      {"name": "sda", "size_bytes": 17179869184, "logical_sector_size": 4096,
+       "partition_table": {"type": "dos"}, "boot_code": false,
+       "partitions": [
+         {"name": "sda1", "start_lba": 1, "sectors": 25600, "type": "0x83",
+          "content": {"type": "ext4", "uuid": "AAAA-1"}},
+         {"name": "sda2", "start_lba": 2, "sectors": 256, "type": "0x82",
+          "content": {"type": "swap", "uuid": "AAAA-2"}},
+         {"name": "sda3", "start_lba": 3, "sectors": 3, "type": "0x8e",
+          "content": {"type": "LVM2_member"}},
+         {"name": "sda4", "sectors": 4503599627370497, "content": null}]},
+      {"boot_code": null, "size_bytes": -1, "partitions": [{}]}],
+    "dm_devices": [
+      {"name": "dm-0", "size_bytes": 1024, "dm": {"vg": "g", "lv": "root"},
+       "slaves": ["sda3", "sdb1"], "content": {"type": "xfs", "uuid": "BBBB"}},
+      {"name": "dm-1"}],
+    "fstab": [
+      {"file": "/", "resolves_to": "sda1"},
+      {"file": "none", "resolves_to": "sda2"},
+      {"file": "/srv", "resolves_to": "dm-0"},
+      {"file": "/a\\b", "resolves_to": "sda1"},
+      {"file": "/not", "resolves_to": "g/root"},
+      {"file": "/no", "resolves_to": null}]},
+  "mondo": {
+    "backup": {"made": "today"},
+    "grade": {"text": "Not tested."},
+    "open": [
+      {"kind": "guess", "level": "differs", "code": "types", "what": "a guess", "why": "why",
+       "from": "derived", "source": "df", "change": ["sda1.type=83", 7, "sda2.fs=a b"],
+       "paths": ["/storage/disks/0/size_bytes",
+                 "/storage/disks/0/partitions/0/start_lba",
+                 "/storage/disks/0/partitions/1/sectors",
+                 "/storage/disks/0/partitions/1/content/uuid",
+                 "/storage/disks/0/partitions/2/type",
+                 "/storage/disks/0/partitions/2/content/uuid",
+                 "/storage/disks/1/partition_table/type",
+                 "/storage/dm_devices/0/content/uuid",
+                 "/storage/lvm/volume_groups/0/logical_volumes", 1]},
+      {"kind": "possible", "level": "start", "what": "no guess", "risk": "a risk",
+       "paths": ["/storage/disks/1/size_bytes"]}],
+    "answers": ["sda.id=1", 2],
+    "notes": [
+      {"text": "One.  Two is so long that a line has no room for it, and it goes on in the next."},
+      {}]}
+}"#,
+        )
+    }
+
     #[test]
     fn the_text_for_the_uefi_machine() {
+        // autorewritten
         let want = "\
 Backup of ubuntu24-uefi: Ubuntu 24.04.5 LTS, made Tue Dec 22 10:45:58 AM UTC
   2026
@@ -588,10 +673,70 @@ Notes (5):
         assert!(got.lines().all(|l| l.chars().count() <= WIDTH), "{got}");
     }
 
+    /// Only the values that are guesses have their ` ?`, each its own.
+    #[test]
+    fn the_text_for_an_odd_machine() {
+        // autorewritten
+        let want = "\
+Backup of old: debian 12, made today
+Not tested.
+BIOS, GRUB
+
+Disk sda, 16 GiB ?, MBR, 4096-byte sectors, starts the machine
+  sda1  100 MiB ?  Linux        ext4  /, /a\\\\b  AAAA-1
+  sda2    1 MiB ?  Linux swap   swap  -         AAAA-2 ?
+  sda3     12 KiB  Linux LVM ?  LVM   -         -
+  sda4  16384 PiB  ?            -     -         -
+
+Disk ?, 0 bytes, MBR ?
+  ?  0 bytes  ?  -  -  -
+
+Volumes
+  g/root    1 KiB ?  on sda3, sdb1  xfs  /srv  BBBB ?
+  ?/?     0 bytes ?  on             -    -     -
+
+Given by you:
+  sda.id=1
+
+Mondo didn't record everything that is needed to make this machine again.
+bko-mondo filled in 1 thing itself.  Read it before you erase a disk.
+
+If one of these is wrong, the restored system may not start:
+  no guess
+      why:
+      if wrong:  a risk
+
+These may differ from the old machine:
+  a guess
+      why:       why (worked out from df)
+      if wrong:
+      change it: --set sda1.type=83 --set 'sda2.fs=a b' (used now)
+
+Notes (2):
+  One.  Two is so long that a line has no room for it, and it goes on in the
+    next.
+
+";
+        assert_eq!(shown(&odd(), None), want);
+    }
+
+    #[test]
+    fn a_layout_with_nothing_in_it_is_shown_all_the_same() {
+        let want = "Backup of a machine without a name:\nBIOS, GRUB\n";
+        assert_eq!(shown(&Value::Null, None), want);
+        let empty = r#"{"storage": {"disks": [], "dm_devices": []},
+                        "mondo": {"open": [], "answers": [], "notes": []}}"#;
+        assert_eq!(shown(&json(empty), None), want);
+        let os = r#"{"os": {"id": "arch"}, "mondo": {"backup": {"made": "today"}}}"#;
+        let want = "Backup of a machine without a name: arch, made today\nBIOS, GRUB\n";
+        assert_eq!(shown(&json(os), None), want);
+    }
+
     /// Without a name for people the first line has the ID and the version, also where the
     /// name's line is empty.
     #[test]
     fn an_empty_name_is_no_name() {
+        // autorewritten
         let mut f = deb();
         let first = |f: &Facts| of(f).lines().next().unwrap().to_string();
         assert!(first(&f).starts_with("Backup of deb12: Debian GNU/Linux 12 (bookworm), made"));
@@ -606,102 +751,68 @@ Notes (5):
         assert_eq!(all, [want; 3]);
     }
 
+    /// The disks are those of the file; what is open, and so what is a guess,
+    /// comes from the layout made again.
     #[test]
-    fn the_uuids_are_in_the_rows_where_there_is_room() {
-        let row = |uuid: &str| ["vda1", "1 GiB", "Linux", "vfat", "/boot", uuid].map(Into::into);
-        let table = |uuid: &str| {
-            let mut out = Vec::new();
-            table_of(&[row(uuid)], &mut out).unwrap();
-            String::from_utf8(out).unwrap()
-        };
-        let line = "  vda1  1 GiB  Linux  vfat  /boot";
-        assert_eq!(table("DF75-11F7"), format!("{line}  DF75-11F7\n"));
-        assert_eq!(table("-"), format!("{line}  -\n"));
-        let long = "x".repeat(43);
-        assert_eq!(table(&long), format!("{line}  {long}\n"));
-        let long = "x".repeat(44);
-        assert_eq!(table(&long), format!("{line}\n        UUID {long}\n"));
-    }
-
-    #[test]
-    fn the_introduction_counts_what_will_be_gone_too() {
-        let point = |kind: &str, level: &str| Obj::new().set("kind", kind).set("level", level);
-        let guess = || point("guess", "start").build();
-        let gone = || point("left_out", "loss").build();
-        let other = || point("left_out", "start").build();
-        let part = || point("left_out", "start").set("code", "part_saved").build();
-        let one = "Mondo didn't record everything that is needed to make this machine again.  \
-                   bko-mondo filled in ";
-        for (open, want) in [
-            (vec![other()], "Read this before you erase a disk.".into()),
-            (
-                vec![gone()],
-                "1 thing will be missing.  Read this before you erase a disk.".into(),
-            ),
-            (
-                vec![part()],
-                "1 thing will be missing.  Read this before you erase a disk.".into(),
-            ),
-            (
-                vec![guess()],
-                format!("{one}1 thing itself.  Read it before you erase a disk."),
-            ),
-            (
-                vec![guess(), other(), gone()],
-                format!(
-                    "{one}1 thing itself, and 1 thing will be missing.  Read them before you \
-                     erase a disk."
-                ),
-            ),
-            (
-                vec![guess(), gone(), guess(), gone()],
-                format!(
-                    "{one}2 things itself, and 2 things will be missing.  Read them before you \
-                     erase a disk."
-                ),
-            ),
-        ] {
-            assert_eq!(intro(&open), want);
-        }
-    }
-
-    /// A name with its value is one word, whatever its length.
-    #[test]
-    fn an_answer_is_not_broken() {
-        let answers: Vec<Value> = (1..9)
-            .map(|n| format!("vda{n}.sectors=2755174{n}").as_str().into())
-            .collect();
-        let o = Obj::new()
-            .set("code", "starts")
-            .set("from", "derived")
-            .set("source", MADE_UP)
-            .set("why", "why")
-            .set("change", Value::Arr(answers));
-        let mut out = Vec::new();
-        point(&o.build(), &mut out).unwrap();
-        let got = String::from_utf8(out).unwrap();
-        assert!(got.contains("\n      why:       why (made up)\n"), "{got}");
-        let change = got.split_once("change it: ").unwrap().1;
-        assert!(change.trim_end().ends_with("(used now)"), "{got}");
-        assert!(change.lines().all(|l| !l.ends_with("--set")), "{got}");
-        assert!(got.lines().all(|l| l.chars().count() <= WIDTH), "{got}");
-    }
-
-    #[test]
-    fn volumes_and_guesses_are_marked() {
-        let got = of(&rlvm());
-        assert!(
-            got.contains("\nVolumes\n  rl_rocky10-lvm/root  13.4 GiB  on vda3  xfs   /\n"),
-            "{got}"
+    fn a_judged_file_is_shown_with_what_is_open_now() {
+        // autorewritten
+        let file = json(
+            r#"{"storage": {"disks": [{"name": "file"}]},
+                "mondo": {"grade": {"text": "old grade"}, "answers": ["old"], "notes": [{}],
+                          "open": [{"kind": "guess", "what": "old"}]}}"#,
         );
-        assert!(!got.contains(" ?"), "{got}");
-        let got = of(&no_log(deb()));
-        assert!(got.contains("Disk vda, 16 GiB ?, MBR ?"), "{got}");
-        assert!(got.contains("vda1   976 MiB ?  Linux ?"), "{got}");
+        let made = json(
+            r#"{"storage": {"disks": [{"name": "made"}]},
+                "mondo": {"grade": {"text": "new grade"}, "answers": ["new"],
+                          "open": [{"kind": "guess", "what": "new",
+                                    "paths": ["/storage/disks/0/size_bytes"]}]}}"#,
+        );
+        let edits = vec![
+            Edit {
+                path: "/a".into(),
+                made: None,
+                file: Some(json(r#"{"k": [1, "x"]}"#)),
+            },
+            Edit {
+                path: "/b".into(),
+                made: Some(Value::Null),
+                file: None,
+            },
+        ];
+        let above = "\
+Backup of a machine without a name:
+new grade
+BIOS, GRUB
+
+Disk file, 0 bytes ?, MBR
+
+Given by you:
+  new
+";
+        let changed = "
+Changed in the file (2):
+! /a: {\"k\":[1,\"x\"]}, made as nothing
+! /b: nothing, made as null
+";
+        let below = "
+Mondo didn't record everything that is needed to make this machine again.
+bko-mondo filled in 1 thing itself.  Read it before you erase a disk.
+
+If one of these is wrong, the restore can stop halfway, with the disks already
+erased:
+  new
+      why:       (from )
+      if wrong:
+";
+        let got = shown(&file, Some(&judged(made.clone(), edits)));
+        assert_eq!(got, format!("{above}{changed}{below}"));
+        let got = shown(&file, Some(&judged(made, vec![])));
+        assert_eq!(got, format!("{above}{below}"));
     }
 
     #[test]
     fn edits_and_answers_are_shown() {
+        // autorewritten
         let f = deb();
         let mut file = made(&f, &["vda.id=11223344"]);
         set(&mut file, "/host/hostname", "x");
@@ -729,11 +840,26 @@ Notes (5):
         assert_eq!(shown(&file, Some(&j)), got);
     }
 
+    #[test]
+    fn volumes_and_guesses_are_marked() {
+        // autorewritten
+        let got = of(&rlvm());
+        assert!(
+            got.contains("\nVolumes\n  rl_rocky10-lvm/root  13.4 GiB  on vda3  xfs   /\n"),
+            "{got}"
+        );
+        assert!(!got.contains(" ?"), "{got}");
+        let got = of(&no_log(deb()));
+        assert!(got.contains("Disk vda, 16 GiB ?, MBR ?"), "{got}");
+        assert!(got.contains("vda1   976 MiB ?  Linux ?"), "{got}");
+    }
+
     /// One of each level, in no order; `disk_id` where a PARTUUID is made of it.
     #[test]
     fn the_levels_have_their_headings_in_their_order() {
+        // autorewritten
         let mut f = no_log(deb());
-        f.mbr = super::super::Found::Absent;
+        f.mbr = Found::Absent;
         let v = made(&f, &["vda.table=dos"]);
         let got = shown(&v, None);
         let places: Vec<usize> = [
@@ -778,45 +904,396 @@ Notes (5):
         assert!(!got.contains("These may differ"), "{got}");
     }
 
+    /// It must not look harmless.
     #[test]
-    fn two_spaces_after_a_sentence_stay() {
-        let mut out = Vec::new();
-        wrap(&mut out, "  ", "    ", "One.  Two  three").unwrap();
-        assert_eq!(out, b"  One.  Two  three\n");
-    }
-
-    #[test]
-    fn nothing_from_a_file_can_forge_a_line() {
-        let mut v = made(&deb(), &[]);
-        set(&mut v, "/host/hostname", "a\nWritten");
-        set(&mut v, "/mondo/backup/system", "\u{1b}[2J");
-        set(&mut v, "/mondo/notes/0/text", "b\nc\u{1b}");
-        set(&mut v, "/storage/fstab/1/file", "/boot\nx");
-        let got = shown(&v, None);
-        assert!(
-            !got.contains('\u{1b}') && !got.contains("\nWritten"),
-            "{got}"
-        );
-        assert!(!got.contains("\nc") && !got.contains("\nx"), "{got}");
-    }
-
-    #[test]
-    fn sizes_have_three_digits_or_so() {
-        for (bytes, want) in [
-            (0, "0 bytes"),
-            (512, "512 bytes"),
-            (1 << 20, "1 MiB"),
-            (800_063_488, "763 MiB"),
-            (16_377_708_544, "15.3 GiB"),
-            (17_179_869_184, "16 GiB"),
-            (u64::MAX, "16384 PiB"),
-        ] {
-            assert_eq!(size(bytes), want);
+    fn an_unknown_level_is_the_worst() {
+        for level in Level::ALL {
+            assert_eq!(level_of(&an_open("", "", level.name())), level);
+        }
+        for o in [r#"{"level": "Loss"}"#, r#"{"level": 2}"#, "{}"] {
+            assert_eq!(level_of(&json(o)), Level::Stop);
         }
     }
 
     #[test]
-    fn a_layout_with_nothing_in_it_is_shown_all_the_same() {
-        assert!(!shown(&Value::Null, None).is_empty());
+    fn the_introduction_counts_what_will_be_gone_too() {
+        // autorewritten
+        let guess = || an_open("guess", "", "start");
+        let gone = || an_open("left_out", "", "loss");
+        // Without it the system won't start.
+        let part = || an_open("left_out", "part_saved", "start");
+        let other = || an_open("left_out", "", "start");
+        let untested = || an_open("unproven", "", "loss");
+        let read = "Read this before you erase a disk.";
+        let filled = "Mondo didn't record everything that is needed to make this machine again.  \
+                      bko-mondo filled in";
+        for (open, want) in [
+            (vec![], read.to_string()),
+            (vec![other(), untested()], read.into()),
+            (vec![gone()], format!("1 thing will be missing.  {read}")),
+            (vec![part()], format!("1 thing will be missing.  {read}")),
+            (
+                vec![gone(), part()],
+                format!("2 things will be missing.  {read}"),
+            ),
+            (
+                vec![guess()],
+                format!("{filled} 1 thing itself.  Read it before you erase a disk."),
+            ),
+            (
+                // A guess that is wrong may lose something, but it isn't gone.
+                vec![guess(), an_open("guess", "", "loss")],
+                format!("{filled} 2 things itself.  Read them before you erase a disk."),
+            ),
+            (
+                vec![guess(), other(), gone()],
+                format!(
+                    "{filled} 1 thing itself, and 1 thing will be missing.  Read them before you \
+                     erase a disk."
+                ),
+            ),
+            (
+                vec![guess(), gone(), guess(), gone()],
+                format!(
+                    "{filled} 2 things itself, and 2 things will be missing.  Read them before \
+                     you erase a disk."
+                ),
+            ),
+        ] {
+            assert_eq!(intro(&open), want);
+        }
+    }
+
+    #[test]
+    fn a_point_says_where_its_value_is_from() {
+        // autorewritten
+        let why = |kind: &str, from: &str, source: &str| {
+            let o = Obj::new().set("kind", kind).set("why", "why");
+            let o = o.set("from", from).set("source", source).build();
+            let got = written(|out| point(&o, out));
+            let why = got.lines().nth(1).unwrap();
+            why.strip_prefix("      why:       ").unwrap().to_string()
+        };
+        assert_eq!(why("guess", "file", "fstab"), "why (from fstab)");
+        assert_eq!(why("guess", "derived", "df"), "why (worked out from df)");
+        assert_eq!(why("guess", "default", "mkfs"), "why (by default: mkfs)");
+        for from in ["file", "derived", "default"] {
+            assert_eq!(why("guess", from, MADE_UP), "why (made up)");
+            assert_eq!(why("guess", from, NO_RECORD), "why");
+            // These have no value.
+            assert_eq!(why("unproven", from, "df"), "why");
+            assert_eq!(why("possible", from, MADE_UP), "why");
+        }
+        assert_eq!(why("guess", "user", "you"), "why");
+        assert_eq!(why("guess", "user", MADE_UP), "why");
+    }
+
+    /// A name with its value is one word, whatever its length.
+    #[test]
+    fn an_answer_is_not_broken() {
+        // autorewritten
+        let answers: Vec<Value> = (1..9)
+            .map(|n| format!("vda{n}.sectors=2755174{n}").as_str().into())
+            .collect();
+        let o = Obj::new()
+            .set("code", "starts")
+            .set("from", "derived")
+            .set("source", MADE_UP)
+            .set("why", "why")
+            .set("change", Value::Arr(answers));
+        let mut out = Vec::new();
+        point(&o.build(), &mut out).unwrap();
+        let got = String::from_utf8(out).unwrap();
+        assert!(got.contains("\n      why:       why (made up)\n"), "{got}");
+        let change = got.split_once("change it: ").unwrap().1;
+        assert!(change.trim_end().ends_with("(used now)"), "{got}");
+        assert!(change.lines().all(|l| !l.ends_with("--set")), "{got}");
+        assert!(got.lines().all(|l| l.chars().count() <= WIDTH), "{got}");
+    }
+
+    #[test]
+    fn only_some_answers_are_used_now() {
+        // autorewritten
+        let change = |code: &str| {
+            let o = Obj::new().set("code", code);
+            let o = o.set("change", vec!["a=b c", "d=e"]).build();
+            let got = written(|out| point(&o, out));
+            got.lines().nth(3).unwrap().to_string()
+        };
+        let all = "      change it: --set 'a=b c' --set d=e";
+        for code in USED {
+            assert_eq!(change(code), format!("{all} (used now)"));
+        }
+        assert_eq!(change("disk_left_out"), all);
+        let want = [
+            "disk_id",
+            "disk_size",
+            "starts",
+            "types",
+            "fs_uuid",
+            "lvm_layout",
+        ];
+        assert_eq!(USED, want);
+    }
+
+    #[test]
+    fn a_word_is_quoted_where_a_shell_would_read_more_into_it() {
+        // autorewritten
+        for (text, want) in [
+            ("vda1.type=83", "vda1.type=83"),
+            ("aZ09/._-+=:,@%", "aZ09/._-+=:,@%"),
+            ("", "''"),
+            ("a b", "'a b'"),
+            ("$x", "'$x'"),
+            ("~", "'~'"),
+            ("\u{e9}", "'\u{e9}'"),
+            ("it's", r"'it'\''s'"),
+        ] {
+            assert_eq!(word(text), want);
+        }
+    }
+
+    /// Of any kind, and without what can't be changed any more.
+    #[test]
+    fn afterwards_the_points_have_only_what_and_risk() {
+        // autorewritten
+        let points = [
+            json(
+                r#"{"kind": "left_out", "what": "a", "why": "why", "change": ["c"],
+                    "risk": "it is gone, and so is all that was made of it by those who used it"}"#,
+            ),
+            json("{}"),
+        ];
+        let want = "  a
+      if wrong:  it is gone, and so is all that was made of it by those who
+                 used it
+
+      if wrong:
+";
+        assert_eq!(written(|out| afterwards(&points, out)), want);
+        assert_eq!(written(|out| afterwards(&[], out)), "");
+    }
+
+    #[test]
+    fn a_line_is_broken_where_it_would_be_too_long() {
+        // autorewritten
+        let wrapped = |text: &str| written(|out| wrap(out, "1: ", "  ", text));
+        // Two spaces after a sentence stay, but none at the ends of a line.
+        assert_eq!(wrapped("One.  Two  three"), "1: One.  Two  three\n");
+        assert_eq!(wrapped("  a  "), "1: a\n");
+        assert_eq!(wrapped(""), "1:\n");
+        // Characters count, not bytes, and all the spaces too.
+        let long = "\u{e9}".repeat(WIDTH - 6);
+        let fits = format!("{long}  \u{e9}");
+        assert_eq!(wrapped(&fits), format!("1: {fits}\n"));
+        assert_eq!(
+            wrapped(&format!("{long}  bc")),
+            format!("1: {long}\n  bc\n")
+        );
+        assert_eq!(wrapped(&format!("{long}   b")), format!("1: {long}\n  b\n"));
+        // What stands before the later lines counts for them.
+        let long = "x".repeat(WIDTH - 4);
+        assert_eq!(
+            wrapped(&format!("a {long} b {long} cd")),
+            format!("1: a\n  {long} b\n  {long}\n  cd\n")
+        );
+        // A word is never broken, however long, nor at other white space.
+        let long = "x\u{a0}\u{3000}y".repeat(WIDTH);
+        assert_eq!(wrapped(&format!("{long} b")), format!("1: {long}\n  b\n"));
+    }
+
+    #[test]
+    fn the_uuids_are_in_the_rows_where_there_is_room() {
+        // autorewritten
+        let row = |uuid: &str| ["vda1", "1 GiB", "Linux", "vfat", "/boot", uuid].map(Into::into);
+        let table = |uuid: &str| {
+            let mut out = Vec::new();
+            table_of(&[row(uuid)], &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let line = "  vda1  1 GiB  Linux  vfat  /boot";
+        assert_eq!(table("DF75-11F7"), format!("{line}  DF75-11F7\n"));
+        assert_eq!(table("-"), format!("{line}  -\n"));
+        let long = "x".repeat(43);
+        assert_eq!(table(&long), format!("{line}  {long}\n"));
+        let long = "x".repeat(44);
+        assert_eq!(table(&long), format!("{line}\n        UUID {long}\n"));
+    }
+
+    /// The UUIDs of a table are all in their rows or all below them.
+    #[test]
+    fn the_columns_of_a_table_stand_under_each_other() {
+        // autorewritten
+        let long = "x".repeat(60);
+        let table = |uuid: &str| {
+            let rows = [
+                ["a", "10 GiB", "\u{e9}\u{e9}\u{e9}", "ext4", "/", uuid],
+                ["bcd", "1 GiB", "Linux", "-", "/boot", "-"],
+                ["e", "2 GiB", "-", "-", "-", ""],
+            ];
+            written(|out| table_of(&rows.map(|r| r.map(Into::into)), out))
+        };
+        let want = "  a    10 GiB  \u{e9}\u{e9}\u{e9}    ext4  /      1
+  bcd   1 GiB  Linux  -     /boot  -
+  e     2 GiB  -      -     -
+";
+        assert_eq!(table("1"), want);
+        let want = format!(
+            "  a    10 GiB  \u{e9}\u{e9}\u{e9}    ext4  /
+       UUID {long}
+  bcd   1 GiB  Linux  -     /boot
+  e     2 GiB  -      -     -
+       UUID \n"
+        );
+        assert_eq!(table(&long), want);
+        assert_eq!(written(|out| table_of(&[], out)), "");
+    }
+
+    #[test]
+    fn nothing_from_a_file_can_forge_a_line() {
+        // autorewritten
+        /// All texts in V but the keys.
+        fn texts(v: &mut Value) -> Vec<&mut String> {
+            match v {
+                Value::Str(s) => vec![s],
+                Value::Arr(all) => all.iter_mut().flat_map(texts).collect(),
+                Value::Obj(all) => all.iter_mut().flat_map(|(_, v)| texts(v)).collect(),
+                _ => vec![],
+            }
+        }
+        let forge = |v: &mut Value, n: usize| match texts(v).into_iter().nth(n) {
+            Some(text) => {
+                text.push_str("\nforged\u{1b}\u{200b}");
+                true
+            }
+            None => false,
+        };
+        let harmless = |got: &str| {
+            let forged = got.contains(['\u{1b}', '\u{200b}']) || got.contains("\nforged");
+            assert!(!forged, "{got}");
+        };
+        let mut n = 0;
+        let mut v = odd();
+        while forge(&mut v, n) {
+            harmless(&shown(&v, None));
+            harmless(&written(|out| {
+                afterwards(v.arr_at(&["mondo", "open"]), out)
+            }));
+            v = odd();
+            n += 1;
+        }
+        assert!(n > 50, "{n}");
+
+        let mut v = made(&deb(), &[]);
+        set(&mut v, "/host/hostname", "a\nforged");
+        set(&mut v, "/mondo/backup/system", "\u{1b}[2J");
+        set(&mut v, "/mondo/notes/0/text", "b\nforged\u{1b}\u{200b}");
+        set(&mut v, "/storage/fstab/1/file", "/boot\nforged");
+        let bad = || Some("\nforged\u{1b}\u{200b}".into());
+        let edit = Edit {
+            path: "/a\nforged".into(),
+            made: bad(),
+            file: bad(),
+        };
+        harmless(&shown(&v, Some(&judged(v.clone(), vec![edit]))));
+    }
+
+    /// What was printed before a write that fails is there, and nothing after it.
+    #[test]
+    fn a_writer_that_fails_ends_it() {
+        // autorewritten
+        struct Full {
+            room: usize,
+            got: Vec<u8>,
+        }
+        impl Write for Full {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = bytes.len().min(self.room - self.got.len());
+                if n == 0 && !bytes.is_empty() {
+                    return Err(io::Error::other("full"));
+                }
+                self.got.extend(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let v = odd();
+        let points = v.arr_at(&["mondo", "open"]);
+        let page = |out: &mut dyn Write| {
+            text(&v, None, out)?;
+            afterwards(points, out)
+        };
+        let whole = written(page);
+        for room in 0..whole.len() {
+            let mut out = Full {
+                room,
+                got: Vec::new(),
+            };
+            assert_eq!(page(&mut out).unwrap_err().to_string(), "full");
+            assert_eq!(out.got, &whole.as_bytes()[..room]);
+        }
+    }
+
+    #[test]
+    fn the_usual_types_have_fdisks_names() {
+        // autorewritten
+        for (kind, want) in [
+            ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "EFI System"),
+            ("21686148-6449-6e6f-744e-656564454649", "BIOS boot"),
+            ("9e1a2d38-c612-4316-aa26-8b49521e5a8b", "PowerPC PReP boot"),
+            ("0fc63daf-8483-4772-8e79-3d69d8477de4", "Linux filesystem"),
+            ("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f", "Linux swap"),
+            ("e6d6d379-f507-44c2-a23c-238f2a3df928", "Linux LVM"),
+            (
+                "bc13c2ff-59e6-4262-a352-b275fd6f7172",
+                "Linux extended boot",
+            ),
+            ("e3c9e316-0b5c-4db8-817d-f92df00215ae", "Microsoft reserved"),
+            (
+                "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                "Microsoft basic data",
+            ),
+            ("0x83", "Linux"),
+            ("0x82", "Linux swap"),
+            ("0x8e", "Linux LVM"),
+            ("0x05", "Extended"),
+            ("0x0f", "Extended"),
+            ("0x85", "Extended"),
+            ("0xef", "EFI System"),
+        ] {
+            assert_eq!(type_name(kind), want);
+        }
+        // fdisk has a name for the first, but it isn't usual.
+        for kind in ["933ac7e1-2eb4-4f13-b844-0e14e2aef915", "0x5", "0x07", "?"] {
+            assert_eq!(type_name(kind), kind);
+        }
+        assert_eq!(type_name("a\nb"), "a?b");
+    }
+
+    #[test]
+    fn sizes_have_three_digits_or_so() {
+        // autorewritten
+        for (bytes, want) in [
+            (0, "0 bytes"),
+            (512, "512 bytes"),
+            (1023, "1023 bytes"),
+            (1024, "1 KiB"),
+            // Half a tenth is rounded up.
+            (1075, "1 KiB"),
+            (1076, "1.1 KiB"),
+            // The unit is that of the bytes, not of what they are rounded to.
+            ((1 << 20) - 1, "1024 KiB"),
+            (1 << 20, "1 MiB"),
+            (800_063_488, "763 MiB"),
+            (16_377_708_544, "15.3 GiB"),
+            (17_179_869_184, "16 GiB"),
+            (3 << 39, "1.5 TiB"),
+            (1 << 50, "1 PiB"),
+            (u64::MAX, "16384 PiB"),
+        ] {
+            assert_eq!(size(bytes), want);
+        }
     }
 }

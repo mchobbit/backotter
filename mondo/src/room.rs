@@ -1135,29 +1135,43 @@ impl DataSink for Both<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::target::testing::{as_root, mount_tmpfs, rel, run};
+    use crate::afio::tests as afio;
+    use crate::media::{Format, Medium, Place as At, Records, SetFile};
+    use crate::slices::BigFile;
+    use crate::target::testing::{Tmp, as_root, mount_tmpfs, rel, run};
     use crate::unpack::tests::big_file;
+    use std::cell::RefCell;
     use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // What the tests are made of.
 
     /// The blocks of SIZE that PIECES (`Err`: a hole) take: `write`'s tests hold it
     /// against files on a disk.
     pub(crate) fn blocks(size: u64, holes: Holes, pieces: &[Result<&[u8], u64>]) -> u64 {
         let out = Blocks::new(size);
-        let mut s = FileSink::new(&out, holes);
-        for p in pieces {
-            match p {
-                Ok(b) => s.data(b).unwrap(),
-                Err(n) => s.hole(*n).unwrap(),
-            }
-        }
-        s.finish().unwrap();
+        write_all(&out, holes, pieces);
         out.n.get()
     }
 
-    /// A KIND of file system at each of AT, with blocks of 4 KiB.
+    fn write_all(out: &dyn Out, holes: Holes, pieces: &[Result<&[u8], u64>]) {
+        let mut sink = FileSink::new(out, holes);
+        for piece in pieces {
+            match piece {
+                Ok(data) => sink.data(data).unwrap(),
+                Err(hole) => sink.hole(*hole).unwrap(),
+            }
+        }
+        sink.finish().unwrap();
+    }
+
+    /// A KIND of file system at each of AT, with blocks of 4 KiB, which keeps no file in
+    /// its inode.
     fn volume(kind: &str, at: &[&str]) -> Volume {
         Volume {
             at: at.iter().map(|a| a.as_bytes().to_vec()).collect(),
@@ -1166,13 +1180,24 @@ pub(crate) mod tests {
         }
     }
 
-    fn put(room: &mut Room, path: &str, file: u64, data: &[u8]) {
-        let fill = &mut |out: &mut dyn DataSink| Ok(out.data(data)?);
+    /// The count for one KIND of file system, which has all.
+    fn room(kind: &str) -> Room {
+        Room::new(vec![volume(kind, &[""])])
+    }
+
+    /// Gives LEN bytes that are no hole.
+    fn ones(len: usize) -> impl FnMut(&mut dyn DataSink) -> Result<(), DataError> {
+        move |out| Ok(out.data(&vec![1; len])?)
+    }
+
+    fn put(room: &mut Room, path: &str, file: u64, len: usize) {
+        let fill = &mut ones(len);
         room.file(&rel(path), Some(file), Holes::Unknown, fill)
             .unwrap();
     }
 
     fn entry(path: &str, kind: Kind, file: Option<u64>) -> Entry {
+        // autorewritten
         Entry {
             path: rel(path),
             kind,
@@ -1190,9 +1215,52 @@ pub(crate) mod tests {
         }
     }
 
-    fn link(room: &mut Room, path: &str, to: &str, file: u64) {
-        let kind = Kind::HardLink { to: rel(to) };
-        room.other(&entry(path, kind, Some(file)));
+    fn hard_link(path: &str, file: u64) -> Entry {
+        // Whom it names doesn't matter: its number says it.
+        entry(path, Kind::HardLink { to: rel("x") }, Some(file))
+    }
+
+    fn link(room: &mut Room, path: &str, file: u64) {
+        room.other(&hard_link(path, file));
+    }
+
+    /// A link that comes with data of its own, as long as its header says.
+    fn link_with_data(room: &mut Room, path: &str, file: u64, size: Option<u64>) {
+        room.other(&Entry {
+            has_data: true,
+            size,
+            ..hard_link(path, file)
+        });
+    }
+
+    fn symlink(room: &mut Room, path: &str, long: usize) {
+        let target = vec![b'a'; long];
+        room.other(&entry(path, Kind::Symlink { target }, None));
+    }
+
+    fn fifo(room: &mut Room, path: &str, file: Option<u64>) {
+        room.other(&entry(path, Kind::Fifo, file));
+    }
+
+    fn dir(room: &mut Room, path: &str) {
+        room.other(&entry(path, Kind::Dir, None));
+    }
+
+    /// The big file with the inode INO, which has other names.
+    fn same(ino: u64) -> Option<Same> {
+        Same::of(&big_file("/a", ino, 4).info)
+    }
+
+    fn put_big(room: &mut Room, path: &str, same: Option<Same>, len: usize) {
+        room.big(&rel(path), same, Holes::AsGiven, &mut ones(len))
+            .unwrap();
+    }
+
+    /// PATH has an attribute that takes so many BYTES with its name.
+    fn attribute(room: &mut Room, path: &str, bytes: usize) {
+        let name = b"user.a".to_vec();
+        let value = vec![1; bytes - 24 - name.len()];
+        room.attributes(&rel(path), &[(name, value)]);
     }
 
     /// Of each volume its likely and least blocks, and its files.
@@ -1203,10 +1271,1113 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// What the first volume needs.
+    fn need(room: &Room) -> Need {
+        room.needs().next().unwrap()
+    }
+
+    /// Likely, least and most in blocks of 4 KiB, without what so many NAMES of one byte
+    /// take.
+    fn in_blocks(need: Need, names: u64) -> [u64; 3] {
+        let most = need.most - names * in_directory(1);
+        [need.likely, need.least, most].map(|n| {
+            assert_eq!(n % (4 * KIB), 0, "{need:?}");
+            n / (4 * KIB)
+        })
+    }
+
+    /// A backup in DIR: SETS are the data of each and its list, BIGS the big files.
+    fn media(dir: &Path, sets: &[(Vec<u8>, &str)], bigs: Vec<BigFile>) -> Media {
+        // autorewritten
+        let file = |rel: String, data: &[u8]| {
+            fs::write(dir.join(&rel), data).unwrap();
+            At { medium: 0, rel }
+        };
+        let sets = (0..).zip(sets).map(|(number, (data, list))| SetFile {
+            number,
+            format: Format::Afio,
+            codec: None,
+            place: file(format!("{number}.afio"), data),
+            size: data.len() as u64,
+            filelist: Some(file(format!("filelist.{number}"), list.as_bytes())),
+            xattrs: None,
+            acls: None,
+        });
+        Media {
+            sets: sets.collect(),
+            discs: vec![Medium {
+                number: 1,
+                dir: dir.into(),
+            }],
+            serial: None,
+            records: Records::default(),
+            bigs,
+            missing_bigs: Vec::new(),
+            short_lists: false,
+            big_xattrs: None,
+            big_acls: None,
+            log: None,
+            record_files: BTreeMap::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// The layout's place for V, which holds so many BYTES.
+    fn layout_place(v: Volume, bytes: u64) -> Place {
+        // autorewritten
+        Place {
+            at: "/srv".into(),
+            also: Vec::new(),
+            called: "ext4 on vda1".into(),
+            volume: v,
+            holds: Holds {
+                bytes,
+                most: bytes,
+                files: 1,
+                most_files: 1,
+            },
+            used: None,
+            fit: Some("vda=fill".into()),
+        }
+    }
+
+    // By the lists.
+
+    #[test]
+    fn a_path_is_on_the_deepest_and_the_last_that_is_mounted_there() {
+        // autorewritten
+        let all = [&[""][..], &["srv", "home"], &["srv/a"], &["srv"]];
+        let all = all.map(|at| volume("ext4", at));
+        for (path, want) in [
+            ("", 0),
+            ("usr", 0),
+            ("srvs", 0),
+            ("home/a", 1),
+            ("srv", 3),
+            ("srv/b", 3),
+            ("srv/a", 2),
+            ("srv/a/b", 2),
+        ] {
+            assert_eq!(on(&all, path.as_bytes()), Some(want), "{path}");
+        }
+        assert_eq!(on(&all[1..], b"usr"), None);
+        let places: [&[u8]; 5] = [b"srv", b"", b"srv/a", b"srv/a", b"srv"];
+        let deepest = |path| deepest(places.into_iter(), path);
+        assert_eq!(deepest(b"srv/a/b"), Some(3));
+        assert_eq!([deepest(b"srv/b"), deepest(b"b")], [Some(4), Some(1)]);
+    }
+
+    #[test]
+    fn a_rough_count_takes_whole_sets_of_one_file_system() {
+        // autorewritten
+        let mut names = Names::default();
+        for (dirs, n) in [
+            ("", 3),
+            (" usr", 5),
+            ("usr", 100),
+            ("home", 7),
+            ("home usr", 1000),
+            ("var/log", 20),
+        ] {
+            let dirs = dirs.split(' ').map(Into::into).collect();
+            names.sets.insert(dirs, n);
+        }
+        // One of no directory is nowhere.
+        names.sets.insert(Vec::new(), 10_000);
+        names.big_bytes = [("", 5), ("usr", 6), ("home", 7)]
+            .map(|(d, n)| (d.to_string(), n))
+            .into();
+        let rough_of = |all: &[&[&str]]| {
+            let all: Vec<Volume> = all.iter().map(|at| volume("ext4", at)).collect();
+            rough(&names, &all.iter().collect::<Vec<_>>())
+        };
+        let sets = |n: u64| n * 20 * MIB;
+        let got = rough_of(&[&[""], &["home"]]);
+        assert_eq!(got, [sets(128) + 11, sets(7) + 7]);
+        let got = rough_of(&[&[""], &["home"], &["usr"], &["var"]]);
+        assert_eq!(got, [sets(3) + 5, sets(7) + 7, sets(100) + 6, sets(20)]);
+        // One file system at two places.
+        let got = rough_of(&[&[""], &["home", "usr"]]);
+        assert_eq!(got, [sets(23) + 5, sets(1107) + 13]);
+        // Where only a part of a set goes to any of them, it counts for none.
+        assert_eq!(rough_of(&[&["home"]]), [sets(7) + 7]);
+    }
+
+    #[test]
+    fn a_big_file_took_what_slice_0_says_but_no_more_than_all_of_it() {
+        // autorewritten
+        let of = |name: &str, ino, size, blocks| {
+            let mut b = big_file(name, ino, size);
+            b.info.blocks = blocks;
+            b
+        };
+        let mut dir = of("/dir", 5, 4096, 8);
+        dir.info.mode = 0o040_700;
+        let mut alone = of("/alone", 1, 5000, 9);
+        alone.info.nlink = 1;
+        let all = vec![
+            of("//sparse", 1, 5000, 9),
+            of("/its-other-name", 1, 5000, 9),
+            alone,
+            // With what ext2 needed to find its blocks.
+            of("full", 2, 5000, 24),
+            of("/dev/sda1", 3, 5000, 9),
+            dir,
+        ];
+        let media = media(Path::new("/"), &[], all);
+        let got: Vec<_> = bigs(&media).collect();
+        let want: [(&[u8], u64); 3] = [(b"sparse", 4608), (b"alone", 4608), (b"full", 8192)];
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn the_quick_count_adds_the_names_the_sets_and_the_big_files() {
+        // autorewritten
+        let tmp = Tmp::new("room-lists");
+        let mut dir = big_file("/home/dir", 9, GIB);
+        dir.info.mode = 0o040_700;
+        let bigs = vec![
+            big_file("/home/big", 1, MIB),
+            big_file("/home/big2", 1, MIB),
+            // There it is a file once more.
+            big_file("/srv/big", 1, MIB),
+            big_file("/none/big", 2, GIB),
+            dir,
+        ];
+        let small = "/srv/a\n".repeat(2000);
+        let sets = [
+            // Longer than usual.
+            (vec![0; 30 << 20], "/home/a\n/srv/a\n"),
+            (Vec::new(), "/none/a\n"),
+            // Of this one nobody knows where it goes.
+            (Vec::new(), ""),
+            // Each can have been in its inode, where Mondo doesn't count it.
+            (Vec::new(), &small),
+        ];
+        let mut media = media(&tmp.0, &sets, bigs);
+        let volumes = [volume("ext4", &["home"]), volume("xfs", &["srv"])];
+        let all = at_worst(&media, &volumes).unwrap();
+
+        let names = |all: &[&str]| all.iter().map(|n| in_directory(n.len())).sum::<u64>();
+        let home = names(&["home/a", "home/big", "home/big2", "home/dir"]);
+        let home = home + (30 + 20 + 1) * MIB;
+        let srv = 2001 * names(&["srv/a"]) + names(&["srv/big"]);
+        let srv = srv + (30 + 20 + 1 + 16) * MIB + 2000 * (4096 + 512);
+        let more = |n: u64| n + n / 100 * 15;
+        assert_eq!(all, [(more(home), 4), (more(srv), 2002)]);
+
+        media.short_lists = true;
+        assert_eq!(at_worst(&media, &volumes), None);
+    }
+
+    // unpack's question.
+
+    /// Of one file system that is mounted twice the room counts once, and a tmpfs without a
+    /// limit says that it has nothing at all.
+    #[test]
+    fn a_target_says_what_it_has() {
+        // autorewritten
+        let name = "room::tests::a_target_says_what_it_has";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let top = t.0.join("t");
+        mount_tmpfs(&top, "size=1m,nr_inodes=77,mode=755");
+        for dir in ["a", "b", "c"] {
+            fs::create_dir(top.join(dir)).unwrap();
+        }
+        mount_tmpfs(&top.join("a"), "size=0,nr_inodes=0");
+        let at = |dir: &str| top.join(dir).to_str().unwrap().to_string();
+        run("mount", &["--bind", &at("a"), &at("b")]);
+        mount_tmpfs(&top.join("c"), "size=2m");
+        let target = Target::open(&top, &[]).unwrap();
+        let all = volumes(&target.mounts, &[]);
+        let page = 4096_u64.max(all[0].1.block);
+        let at: Vec<String> = all.iter().map(|(_, v, _)| v.show()).collect();
+        assert_eq!(at, ["/", "/a and /b", "/c"]);
+        let holds: Vec<Holds> = all.iter().map(|a| a.2).collect();
+        assert!(holds[0].bytes <= MIB && holds[0].bytes > MIB - 8 * page);
+        assert_eq!(holds[0].files, 77 - 4);
+        assert_eq!((holds[1].bytes, holds[1].files), (u64::MAX, u64::MAX));
+        assert!(holds[2].bytes > MIB && holds[2].bytes <= 2 * MIB);
+        assert!(
+            holds
+                .iter()
+                .all(|h| (h.most, h.most_files) == (h.bytes, h.files))
+        );
+
+        // The layout knows what it is, and the mount where, and how large its blocks are.
+        let Holds { bytes, files, .. } = holds[2];
+        for (kind, want) in [
+            ("ext4", (bytes, bytes, files, files)),
+            ("xfs", (bytes, bytes + 64 * 1024, files, files)),
+            ("btrfs", (bytes - bytes / 8, u64::MAX, files, files)),
+            ("f2fs", (bytes, bytes, u64::MAX, u64::MAX)),
+        ] {
+            let of_layout = Volume {
+                at: vec![b"x".into(), b"c".into()],
+                inode: 1024,
+                map: true,
+                ..Volume::new(kind, 512)
+            };
+            let place = layout_place(of_layout.clone(), 0);
+            let (_, v, h) = volumes(&target.mounts, &[place]).pop().unwrap();
+            assert_eq!((h.bytes, h.most, h.files, h.most_files), want, "{kind}");
+            let here = Volume {
+                at: vec![b"c".into()],
+                block: all[2].1.block,
+                ..of_layout
+            };
+            assert_eq!(v, here);
+        }
+    }
+
+    /// Room for all their data isn't enough, and neither are inodes for all of them.
+    #[test]
+    fn a_target_with_too_little_of_either_is_refused() {
+        // autorewritten
+        let name = "room::tests::a_target_with_too_little_of_either_is_refused";
+        let Some(t) = as_root(name) else {
+            return;
+        };
+        let names: Vec<String> = (0..30).map(|n| format!("f{n}")).collect();
+        let mut set: Vec<Vec<u8>> = names
+            .iter()
+            .map(|n| afio::plain(n.as_bytes(), b"x"))
+            .collect();
+        set.push(afio::trailer(0));
+        let list = format!("/{}\n", names.join("\n/"));
+        let media = media(&t.0, &[(set.concat(), &list)], Vec::new());
+        let enough = |size: &str, inodes: u32| {
+            let top = t.0.join(format!("{size}-{inodes}"));
+            mount_tmpfs(&top, &format!("size={size},nr_inodes={inodes},mode=755"));
+            let target = Target::open(&top, &[]).unwrap();
+            enough(&media, &Tools::default(), &target, &[])
+        };
+        // One inode is the top's.
+        assert_eq!(enough("64m", 31), Ok(Vec::new()));
+        for (size, inodes, lacks) in [
+            (
+                "64m",
+                30,
+                "are 30 files, directories and links, and 29 inodes are free.",
+            ),
+            ("64k", 31, "take about "),
+        ] {
+            let refused = enough(size, inodes).unwrap_err();
+            assert_eq!(refused.code, "no_room");
+            let start = format!("the files don't fit on / (tmpfs): they {lacks}");
+            assert!(refused.text.starts_with(&start), "{}", refused.text);
+        }
+    }
+
+    /// The report of `enough` for a target with so much free.
+    #[test]
+    fn the_refusal_names_what_is_too_little() {
+        // autorewritten
+        let v = volume("ext4", &["", "srv"]);
+        let m = Mount {
+            at: rel("."),
+            dev: Vec::new(),
+            root: b"/".into(),
+            fstype: "ext4".into(),
+            dir: fs::File::open("/").unwrap(),
+            fat: false,
+            noted: false,
+        };
+        let need = Need {
+            likely: 10 * MIB,
+            least: 10 * MIB,
+            most: 11 * MIB,
+            files: 1000,
+            least_files: 1000,
+        };
+        let holds = |bytes, files| Holds {
+            bytes,
+            most: bytes,
+            files,
+            most_files: files,
+        };
+        let of = |bytes, files| judge(&m, &v, holds(bytes, files), need, None);
+        let why = "That can be more than on the old machine, since a file with several names (hard \
+                   links) comes back as one file for each of Mondo's sets that has a name of it.  \
+                   What to do: ";
+        assert_eq!(of(20 * MIB, 1000), Ok(None));
+        let refused = of(9 * MIB, 1000).unwrap_err();
+        let want = format!(
+            "the files don't fit on / and /srv (ext4): they take about 10 MiB (10485760 bytes), and \
+             9 MiB (9437184 bytes) are free.  {why}restore into a larger one.  `bko-mondo check \
+             --layout FILE` says what makes it larger.  Nothing was unpacked"
+        );
+        assert_eq!((refused.code, refused.text), ("no_room", want));
+        let close = of(11 * MIB, 1000).unwrap().unwrap();
+        let want = "the files may not fit on / and /srv (ext4): they take about 10 MiB (10485760 \
+                    bytes), and up to 11 MiB (11534336 bytes) with their directories and \
+                    attributes, and 11 MiB (11534336 bytes) are free";
+        assert_eq!(close, want);
+
+        // With too few inodes a larger disk doesn't help.
+        let text = of(20 * MIB, 999).unwrap_err().text;
+        let start = "the files don't fit on / and /srv (ext4): they are 1000 files, directories \
+                     and links, and 999 inodes are free.  That can";
+        assert!(text.starts_with(start), "{text}");
+        assert!(text.contains("`mkfs.ext4 -N 1100`"), "{text}");
+        let both = of(9 * MIB, 999).unwrap_err().text;
+        let lacks = "bytes) are free.  And they are 1000 files";
+        assert!(both.contains(lacks), "{both}");
+        assert!(both.contains("`mkfs.ext4 -N 1100`"), "{both}");
+
+        // Of a btrfs nobody can say it.
+        let v = volume("btrfs", &[""]);
+        let unknown = Holds {
+            bytes: MIB,
+            most: u64::MAX,
+            ..holds(0, u64::MAX)
+        };
+        let close = judge(&m, &v, unknown, need, None).unwrap().unwrap();
+        // All that is likely is too much already.
+        let want = format!(
+            "the files may not fit on / (ext4): they take about 10 MiB (10485760 bytes), and 1 MiB \
+             (1048576 bytes) are free.  It can't be told beforehand: {BTRFS}"
+        );
+        assert_eq!(close, want);
+
+        // The layout has a name for it, and says how large it is when it is new.
+        let v = volume("ext4", &["srv"]);
+        let need = Need {
+            most: 10 * GIB,
+            least: 10 * GIB,
+            ..need
+        };
+        let of = |files| {
+            let place = layout_place(v.clone(), 8 * GIB);
+            let text = judge(&m, &v, holds(0, files), need, Some(&place))
+                .unwrap_err()
+                .text;
+            assert!(text.contains("fit on /srv (ext4 on vda1): "), "{text}");
+            text
+        };
+        let text = of(1000);
+        let remedy = "What to do: restore onto a disk that is at least 3 GiB larger than the old \
+                      one, with `--fit vda=fill` in";
+        assert!(text.contains(remedy), "{text}");
+        let text = of(999);
+        assert!(
+            text.contains("What to do: a larger disk alone doesn't help"),
+            "{text}"
+        );
+    }
+
+    // A file system.
+
+    /// btrfs can hold more than it shows, and NILFS2 finds room later: neither ever makes a
+    /// `No` of its own, nor a `Yes` with what they keep.
+    #[test]
+    fn what_a_file_system_keeps_for_itself_is_no_room() {
+        // autorewritten
+        let kept = |kind: &str, n: u64| Volume::new(kind, 4096).kept(n);
+        assert_eq!(kept("btrfs", 8 * GIB), GIB);
+        assert_eq!(kept("btrfs", 800 * GIB), 3 * GIB);
+        assert_eq!(kept("nilfs2", 100 * GIB), GIB * 8);
+        for kind in ["ext4", "xfs", "vfat", "tmpfs", "f2fs", "jfs", "reiserfs"] {
+            assert_eq!(kept(kind, 100 * GIB), 0, "{kind}");
+        }
+        let sure = |kind: &str| Volume::new(kind, 4096).takes_all();
+        assert_eq!(
+            ["btrfs", "nilfs2", "reiserfs", "f2fs", "ext4"].map(sure),
+            [false, false, false, true, true]
+        );
+        // F2FS says how many nodes there may be by its free blocks.
+        let inodes = |kind: &str| Volume::new(kind, 4096).inodes(5);
+        assert_eq!(
+            ["btrfs", "nilfs2", "f2fs", "ext4"].map(inodes),
+            [5, 5, u64::MAX, 5]
+        );
+    }
+
+    /// A new XFS has 64 inodes, of which 61 are free and in none of `statfs`'s free blocks.
+    #[test]
+    fn the_first_inodes_of_an_xfs_are_there_already() {
+        let made = |kind| volume(kind, &[""]).made();
+        assert_eq!(["xfs", "ext4", "tmpfs"].map(made), [64 * 512, 0, 0]);
+    }
+
+    /// What the reviewer's 75,402 files of 100 bytes took on XFS: 294 MiB of data, and the
+    /// inodes.
+    #[test]
+    fn where_inodes_are_among_the_data_they_count() {
+        // autorewritten
+        for (kind, own_least, own, own_most) in [
+            ("xfs", 256, 512, 512),
+            ("jfs", 256, 512, 512),
+            ("ext2", 0, 0, 0),
+            ("ext3", 0, 0, 0),
+            ("ext4", 0, 0, 0),
+            ("vfat", 0, 0, 0),
+            ("msdos", 0, 0, 0),
+            ("exfat", 0, 0, 0),
+            ("tmpfs", 0, 0, 0),
+            ("btrfs", 0, 1024, 4096),
+            ("f2fs", 4096, 4096, 4096),
+            ("nilfs2", 0, 256, 512),
+            // One that nobody thought of.
+            ("reiserfs", 0, 1024, 4096),
+        ] {
+            let mut room = room(kind);
+            put(&mut room, "f", 0, 100);
+            dir(&mut room, "d");
+            let need = need(&room);
+            let names = 2 * in_directory(1);
+            let least = 4096 + 2 * own_least;
+            let want = (8192 + 2 * own, least, 8192 + 2 * own_most + names);
+            assert_eq!((need.likely, need.least, need.most), want, "{kind}");
+            assert_eq!((need.files, need.least_files), (2, 2));
+        }
+        // Twice an entry of ext4's or XFS's, with its number and the list of them.
+        assert_eq!((in_directory(1), in_directory(255)), (50, 558));
+        // No file system has blocks of nothing.
+        assert_eq!(Volume::new("ext4", 0).block, 1);
+    }
+
+    #[test]
+    fn an_inode_among_the_data_is_certain() {
+        // autorewritten
+        let least = |inode: Option<u64>| {
+            let mut v = volume("xfs", &[""]);
+            v.inode_least = inode.unwrap_or(v.inode_least);
+            let mut room = Room::new(vec![v]);
+            put(&mut room, "f", 0, 100);
+            dir(&mut room, "d");
+            symlink(&mut room, "l", 1);
+            need(&room).least
+        };
+        assert_eq!(least(None), 4096 + 3 * 256);
+        assert_eq!(least(Some(2048)), 4096 + 3 * 2048);
+    }
+
+    #[test]
+    fn what_may_be_in_an_inode_is_not_certain() {
+        let mut room = Room::new(vec![Volume {
+            packs: true,
+            ..volume("ext4", &[""])
+        }]);
+        put(&mut room, "a", 0, 1024);
+        assert_eq!(needs(&room), [(1, 0, 1)]);
+        put(&mut room, "b", 1, 1025);
+        assert_eq!(needs(&room), [(2, 1, 2)]);
+    }
+
+    /// F2FS has a block for each file, with room for a small one in it.
+    #[test]
+    fn a_small_file_on_f2fs_takes_one_block() {
+        // autorewritten
+        let need = |len: usize| {
+            let mut room = Room::new(vec![Volume {
+                at: vec![Vec::new()],
+                ..Volume::new("f2fs", 4 * KIB)
+            }]);
+            put(&mut room, "f", 0, len);
+            in_blocks(need(&room), 1)
+        };
+        assert_eq!(need(0), [1, 1, 1]);
+        assert_eq!(need(100), [1, 1, 2]);
+        assert_eq!(need(3692), [1, 1, 2]);
+        assert_eq!(need(3693), [2, 2, 2]);
+        assert_eq!(need(40_000), [11, 11, 11]);
+        // With so many blocks others have to list them.
+        assert_eq!(need(870 * 4096), [871, 871, 871]);
+        assert_eq!(need(871 * 4096), [875, 872, 875]);
+    }
+
+    #[test]
+    fn what_a_file_system_needs_to_find_the_blocks_counts() {
+        // autorewritten
+        let need_on = |v: Volume, data: &[u8]| {
+            let mut room = Room::new(vec![v]);
+            let fill = &mut |out: &mut dyn DataSink| Ok(out.data(data)?);
+            room.file(&rel("f"), None, Holes::Had, fill).unwrap();
+            need(&room)
+        };
+        let need = |kind, data: &[u8]| in_blocks(need_on(volume(kind, &[""]), data), 1);
+        // 20 blocks of 4 KiB, of which the inode has 12, and 1044 with another level.
+        let full = vec![1; 1044 * 4096];
+        assert_eq!(need("ext2", &full[..12 * 4096]), [12, 12, 12]);
+        assert_eq!(need("ext2", &full[..20 * 4096]), [21, 20, 21]);
+        assert_eq!(need("ext3", &full), [1047, 1044, 1047]);
+        assert_eq!(need("ext4", &full), [1044, 1044, 1044]);
+        // Of one with holes nobody has counted the pieces.
+        let mut holes = vec![0; 1044 * 4096];
+        holes[0] = 1;
+        assert_eq!(need("ext2", &holes), [1, 1, 4]);
+        assert_eq!(need("ext4", &holes), [1, 1, 3]);
+
+        // NILFS2 has room for 6 in the inode; which takes 256 bytes, or 512.
+        let nilfs2 = |blocks: usize| {
+            let mut need = need_on(volume("nilfs2", &[""]), &full[..blocks * 4096]);
+            (need.likely, need.most) = (need.likely - 256, need.most - 512);
+            in_blocks(need, 1)
+        };
+        assert_eq!(nilfs2(6), [6, 6, 6]);
+        assert_eq!(nilfs2(7), [10, 7, 10]);
+        assert_eq!(nilfs2(200), [203, 200, 203]);
+        assert_eq!(nilfs2(201), [205, 201, 205]);
+        // A map goes by what the layout says of the file system, not by its name.
+        let mapped = Volume {
+            map: true,
+            ..volume("ext4", &[""])
+        };
+        assert_eq!(
+            in_blocks(need_on(mapped, &full[..20 * 4096]), 1),
+            [21, 20, 21]
+        );
+        let mapped = Volume {
+            map: true,
+            ..volume("tmpfs", &[""])
+        };
+        assert_eq!(
+            in_blocks(need_on(mapped, &full[..20 * 4096]), 1),
+            [21, 20, 21]
+        );
+    }
+
+    /// The last number that fits the inode, and the first that doesn't.
+    #[test]
+    fn attributes_that_do_not_fit_an_inode_count_at_most() {
+        // autorewritten
+        for (kind, bytes, want) in [
+            ("ext4", 96, 0),
+            ("ext4", 97, 4096),
+            ("ext4", 4097, 8192),
+            ("xfs", 102, 0),
+            // It has a tree for them.
+            ("xfs", 103, 8192),
+            ("xfs", 5000, 12_288),
+            ("f2fs", 150, 0),
+            ("f2fs", 151, 4096),
+            ("btrfs", 40, 80),
+            ("tmpfs", 9000, 0),
+            ("vfat", 9000, 0),
+            ("nilfs2", 9000, 0),
+        ] {
+            let mut room = room(kind);
+            put(&mut room, "f", 0, 1);
+            let bare = need(&room);
+            attribute(&mut room, "f", bytes);
+            let most = bare.most + want;
+            assert_eq!(need(&room), Need { most, ..bare }, "{kind} {bytes}");
+        }
+        // All that one file has goes to one place.
+        let mut room = room("ext4");
+        put(&mut room, "f", 0, 1);
+        let bare = need(&room);
+        let one = (b"security.selinux".to_vec(), vec![1; 20]);
+        room.attributes(&rel("f"), &[one.clone()]);
+        assert_eq!(need(&room), bare);
+        room.attributes(&rel("f"), &[one.clone(), one]);
+        assert_eq!(need(&room).most, bare.most + 4096);
+    }
+
+    // Need and holds.
+
+    #[test]
+    fn it_fits_or_not_or_it_is_too_close() {
+        // autorewritten
+        let need = |likely, least, most| Need {
+            likely,
+            least,
+            most,
+            files: 100,
+            least_files: 90,
+        };
+        let holds = |bytes, most| Holds {
+            bytes,
+            most,
+            files: 100,
+            most_files: 100,
+        };
+        for (n, holds, want) in [
+            (need(1000, 1000, 1000), holds(1030, 1030), Fits::Yes),
+            (need(1000, 1000, 1000), holds(1029, 1029), Fits::Unsure),
+            (need(1000, 1000, 1000), holds(1000, 1000), Fits::Unsure),
+            (need(1000, 1000, 1000), holds(999, 999), Fits::No),
+            // Not for certain: the small ones, or what it holds.
+            (need(1000, 900, 1000), holds(950, 950), Fits::Unsure),
+            (need(1000, 1000, 1000), holds(950, 1000), Fits::Unsure),
+            // It has to fit with all that it can take.
+            (need(1000, 1000, 1100), holds(1129, 1129), Fits::Unsure),
+            (need(1000, 1000, 1100), holds(1133, 1133), Fits::Yes),
+            (need(1000, 900, 900), holds(1029, 1029), Fits::Unsure),
+            (need(0, 0, 0), holds(0, 0), Fits::Yes),
+            // What is too much for certain never fits.
+            (need(1000, 1000, 1000), holds(2000, 999), Fits::No),
+        ] {
+            assert_eq!(n.fits(holds), want, "{n:?} {holds:?}");
+            assert_eq!(n.fits_bytes(holds), want, "{n:?} {holds:?}");
+        }
+        for (files, most_files, want) in [
+            (100, 100, Fits::Yes),
+            (99, 99, Fits::Unsure),
+            (99, u64::MAX, Fits::Unsure),
+            (89, 89, Fits::No),
+            (u64::MAX, u64::MAX, Fits::Yes),
+            (100, 89, Fits::No),
+        ] {
+            let holds = Holds {
+                files,
+                most_files,
+                ..holds(2000, 2000)
+            };
+            let need = need(1000, 1000, 1000);
+            assert_eq!(need.fits(holds), want, "{files}");
+            assert_eq!(need.fits_files(holds), want, "{files}");
+            assert_eq!(need.fits_bytes(holds), Fits::Yes);
+        }
+    }
+
+    // The count.
+
+    #[test]
+    fn each_file_counts_where_it_goes_and_the_last_at_a_path() {
+        // autorewritten
+        let volumes = ["", "home", "boot", "boot/efi"].map(|at| volume("ext4", &[at]));
+        let mut room = Room::new(volumes.into());
+        put(&mut room, "bin/a", 0, 5000);
+        put(&mut room, "homes/a", 1, 1);
+        put(&mut room, "home/a", 2, 1);
+        put(&mut room, "boot/efi/EFI/a", 3, 9000);
+        // With /bin, /homes and /boot/efi/EFI, which `unpack` makes for them.
+        assert_eq!(needs(&room), [(5, 3, 4), (1, 1, 1), (0, 0, 0), (4, 3, 2)]);
+        // The archive has it once more.
+        put(&mut room, "bin/a", 4, 1);
+        assert_eq!(needs(&room)[0], (4, 2, 4));
+        fifo(&mut room, "bin/a", Some(5));
+        assert_eq!(needs(&room)[0], (3, 1, 4));
+        // A file system has its own top.
+        for (path, want, files) in [
+            ("home", 3, 4),
+            ("bin", 3, 4),
+            ("etc", 4, 5),
+            ("etc", 4, 5),
+            ("boot/efi", 4, 5),
+            (".", 4, 5),
+        ] {
+            dir(&mut room, path);
+            assert_eq!(needs(&room)[0], (want, 1, files), "{path}");
+        }
+        assert_eq!(needs(&room)[1..], [(1, 1, 1), (0, 0, 0), (4, 3, 2)]);
+        symlink(&mut room, "l", 59);
+        assert_eq!(needs(&room)[0], (4, 1, 6));
+        symlink(&mut room, "l", 60);
+        assert_eq!(needs(&room)[0], (5, 1, 6));
+    }
+
+    /// Each name takes room in its directory, and once is enough.
+    #[test]
+    fn a_name_counts_in_its_directory() {
+        // autorewritten
+        let mut room = room("ext4");
+        put(&mut room, "usr/share/abc", 0, 5000);
+        let names = ["usr", "share", "abc"].map(|n| in_directory(n.len()));
+        let names = names.iter().sum::<u64>();
+        let blocks = |n: u64| n * 4096;
+        assert_eq!(need(&room).most, blocks(4) + names);
+        put(&mut room, "usr/share/abc", 1, 1);
+        assert_eq!(need(&room).most, blocks(3) + names);
+        link(&mut room, "usr/ab", 1);
+        assert_eq!(need(&room).most, blocks(3) + names + in_directory(2));
+    }
+
+    #[test]
+    fn a_link_takes_nothing_but_on_another_file_system() {
+        // autorewritten
+        let mut fat = volume("vfat", &["efi"]);
+        fat.block = 16 * KIB;
+        let ext = |at| volume("ext4", &[at]);
+        let mut room = Room::new(vec![ext(""), ext("home"), fat]);
+        put(&mut room, "a", 7, 5000);
+        link(&mut room, "b", 7);
+        assert_eq!(needs(&room)[0], (2, 2, 1));
+        // There it is a copy, which the next name is linked to.
+        link(&mut room, "home/a", 7);
+        link(&mut room, "home/b", 7);
+        assert_eq!(needs(&room)[..2], [(2, 2, 1), (2, 2, 1)]);
+        // FAT has no links.
+        link(&mut room, "efi/a", 7);
+        link(&mut room, "efi/b", 7);
+        assert_eq!(needs(&room)[2], (8, 8, 2));
+        // Of a link too: it has no data.
+        fifo(&mut room, "l", Some(8));
+        link(&mut room, "home/l", 8);
+        assert_eq!(needs(&room)[..2], [(2, 2, 2), (2, 2, 2)]);
+        // But FAT has nothing of that kind.
+        link(&mut room, "efi/l", 8);
+        assert_eq!(needs(&room)[2], (8, 8, 2));
+        // In the next set, and among the big files, the numbers are other files'.  A link
+        // to none isn't made.
+        room.next_set();
+        link(&mut room, "c", 7);
+        assert_eq!(needs(&room)[0], (2, 2, 2));
+        put(&mut room, "c", 0, 1);
+        room.next_set();
+        put_big(&mut room, "d", same(1), 5000);
+        assert_eq!(needs(&room)[0], (5, 5, 4));
+    }
+
+    /// Its blocks can be larger there, and FAT has no holes.
+    #[test]
+    fn a_copy_takes_the_blocks_of_where_it_is() {
+        // autorewritten
+        let mut fat = volume("vfat", &["efi"]);
+        fat.block = 16 * KIB;
+        let mut room = Room::new(vec![volume("ext4", &[""]), fat]);
+        let fill = &mut |out: &mut dyn DataSink| {
+            out.data(&[1; 4096])?;
+            Ok(out.hole(96 * KIB)?)
+        };
+        room.file(&rel("a"), Some(0), Holes::AsGiven, fill).unwrap();
+        assert_eq!(needs(&room), [(1, 1, 1), (0, 0, 0)]);
+        link(&mut room, "efi/a", 0);
+        assert_eq!(needs(&room)[1], (28, 28, 1));
+        // From there it is no larger than it is long.
+        put(&mut room, "efi/b", 1, 5000);
+        assert_eq!(needs(&room)[1], (32, 32, 2));
+        link(&mut room, "b", 1);
+        assert_eq!(needs(&room)[0], (3, 3, 2));
+    }
+
+    /// star writes some sets twice: each name then comes again.
+    #[test]
+    fn a_file_stays_as_long_as_it_has_a_name() {
+        // autorewritten
+        let mut room = room("ext4");
+        put(&mut room, "a", 1, 5000);
+        link(&mut room, "b", 1);
+        link(&mut room, "b", 1);
+        assert_eq!(needs(&room), [(2, 2, 1)]);
+        put(&mut room, "a", 2, 9000);
+        assert_eq!(needs(&room), [(5, 5, 2)]);
+        link(&mut room, "b", 2);
+        assert_eq!(needs(&room), [(3, 3, 1)]);
+        // All its names went to others before one more came: it has data of its own.
+        put(&mut room, "a", 3, 1);
+        put(&mut room, "b", 4, 1);
+        assert_eq!(needs(&room), [(2, 2, 2)]);
+        link(&mut room, "c", 2);
+        assert_eq!(needs(&room), [(2, 2, 2)]);
+        link_with_data(&mut room, "c", 2, None);
+        assert_eq!(needs(&room), [(5, 5, 3)]);
+        // Of one that came without any it is the header that says how long it is.
+        link_with_data(&mut room, "d", 9, Some(4097));
+        assert_eq!(needs(&room), [(7, 7, 4)]);
+    }
+
+    #[test]
+    fn on_a_tmpfs_each_name_has_an_inode() {
+        // autorewritten
+        let mut room = room("tmpfs");
+        put(&mut room, "a", 0, 5000);
+        link(&mut room, "b", 0);
+        link(&mut room, "c", 0);
+        link(&mut room, "c", 0);
+        let files = |room: &Room| (need(room).files, need(room).least_files);
+        assert_eq!(files(&room), (3, 3));
+        put(&mut room, "a", 1, 1);
+        assert_eq!(files(&room), (3, 3));
+        put(&mut room, "b", 2, 1);
+        put(&mut room, "c", 3, 1);
+        assert_eq!(files(&room), (3, 3));
+        assert_eq!(needs(&room), [(3, 3, 3)]);
+        // Past the memory for the paths this may be a name that it had before.
+        room.max.0 = 3;
+        put(&mut room, "d", 4, 1);
+        link(&mut room, "e", 4);
+        assert_eq!(files(&room), (5, 3));
+    }
+
+    #[test]
+    fn a_file_system_that_is_mounted_twice_has_its_room_once() {
+        // autorewritten
+        let mut room = Room::new(vec![
+            volume("ext4", &["", "srv/x"]),
+            volume("ext4", &["srv"]),
+        ]);
+        put(&mut room, "a", 0, 1);
+        put(&mut room, "srv/a", 1, 1);
+        put(&mut room, "srv/x/a", 2, 1);
+        dir(&mut room, "srv/x");
+        assert_eq!(needs(&room), [(2, 2, 2), (1, 1, 1)]);
+        assert_eq!(room.volumes[0].0.show(), "/ and /srv/x");
+    }
+
+    #[test]
+    fn fat_has_no_holes() {
+        let mut room = room("vfat");
+        let fill = &mut |out: &mut dyn DataSink| Ok(out.data(&vec![0; 100_000])?);
+        room.file(&rel("f"), None, Holes::Had, fill).unwrap();
+        assert_eq!(needs(&room), [(25, 25, 1)]);
+        // Nor what isn't a file or a directory.
+        fifo(&mut room, "l", None);
+        assert_eq!(needs(&room), [(25, 25, 1)]);
+    }
+
+    /// With `-I "/bin|/usr"` on a system where /bin is a link into /usr its files come
+    /// twice.  `unpack` follows no link, so it writes them once.
+    #[test]
+    fn nothing_is_counted_below_a_link() {
+        // autorewritten
+        let mut room = room("ext4");
+        dir(&mut room, "usr");
+        dir(&mut room, "usr/bin");
+        put(&mut room, "usr/bin/a", 0, 5000);
+        symlink(&mut room, "bin", 7);
+        put(&mut room, "f", 1, 1);
+        let before = need(&room);
+        assert_eq!(needs(&room), [(5, 3, 5)]);
+        put(&mut room, "bin/a", 2, 5000);
+        put(&mut room, "bin/x/y/a", 3, 5000);
+        put(&mut room, "f/a", 4, 5000);
+        dir(&mut room, "bin/d");
+        symlink(&mut room, "bin/l", 1);
+        link(&mut room, "bin/b", 0);
+        attribute(&mut room, "bin/a", 5000);
+        // Another name of one that wasn't written is written itself, if it has data.
+        link(&mut room, "c", 2);
+        assert_eq!(need(&room), before);
+        link_with_data(&mut room, "c", 2, Some(5000));
+        assert_eq!(needs(&room), [(7, 5, 6)]);
+        room.next_set();
+        put_big(&mut room, "bin/big", same(1), 5000);
+        assert_eq!(needs(&room), [(7, 5, 6)]);
+        put_big(&mut room, "big", same(1), 5000);
+        put_big(&mut room, "bin/big2", same(1), 5000);
+        assert_eq!(needs(&room), [(9, 7, 7)]);
+        // A directory took the link's place.
+        dir(&mut room, "bin");
+        put(&mut room, "bin/a", 1, 5000);
+        assert_eq!(needs(&room), [(12, 9, 8)]);
+    }
+
+    /// The directories came first here, one of them only as the place of a file.
+    #[test]
+    fn what_is_full_or_a_mount_point_stays() {
+        // autorewritten
+        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["srv/m"])]);
+        put(&mut room, "bin/a", 0, 5000);
+        assert_eq!(needs(&room)[0], (3, 2, 2));
+        symlink(&mut room, "bin", 7);
+        put(&mut room, "bin", 1, 1);
+        put(&mut room, "bin/b", 2, 5000);
+        assert_eq!(needs(&room)[0], (5, 4, 3));
+        // It comes once more itself, and is as full as it was.
+        dir(&mut room, "bin");
+        symlink(&mut room, "bin", 7);
+        put(&mut room, "srv", 3, 1);
+        put(&mut room, "srv/m", 4, 1);
+        put(&mut room, ".", 4, 1);
+        assert_eq!(needs(&room), [(5, 4, 3), (0, 0, 0)]);
+        put(&mut room, "srv/m/a", 5, 1);
+        assert_eq!(needs(&room), [(5, 4, 3), (1, 1, 1)]);
+        // An empty one gives way.
+        dir(&mut room, "e");
+        assert_eq!(needs(&room)[0], (6, 4, 4));
+        put(&mut room, "e", 6, 1);
+        assert_eq!(needs(&room)[0], (6, 5, 4));
+    }
+
+    /// Whoever mounted /srv/m made /srv, so it isn't made as the way to a file.
+    #[test]
+    fn a_directory_above_a_mount_point_is_there_already() {
+        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["srv/m"])]);
+        put(&mut room, "srv/a", 0, 1);
+        assert_eq!(needs(&room), [(1, 1, 1), (0, 0, 0)]);
+        // The backup's own counts all the same, once.
+        dir(&mut room, "srv");
+        dir(&mut room, "srv");
+        dir(&mut room, "srv/m");
+        assert_eq!(needs(&room), [(2, 1, 2), (0, 0, 0)]);
+    }
+
+    /// What is mounted was there before the first file.
+    #[test]
+    fn the_attributes_of_a_mount_point_count() {
+        // autorewritten
+        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["srv/m"])]);
+        for (path, want) in [
+            ("srv/m", [0, 1]),
+            ("srv", [1, 1]),
+            (".", [2, 1]),
+            // They aren't there.
+            ("srv/a", [2, 1]),
+            ("srv/m/a", [2, 1]),
+        ] {
+            attribute(&mut room, path, 4000);
+            let most: Vec<u64> = room.needs().map(|n| n.most / 4096).collect();
+            assert_eq!(most, want, "{path}");
+        }
+    }
+
+    /// Memory has an end.  What isn't remembered can be one that is there already, so it
+    /// is counted, but not for certain.
+    #[test]
+    fn past_the_limit_nothing_is_certain() {
+        // autorewritten
+        let mut room = room("ext4");
+        room.max = (2, 1);
+        put(&mut room, "a", 0, 5000);
+        put(&mut room, "b", 1, 5000);
+        assert_eq!(needs(&room), [(4, 4, 2)]);
+        // Its first names are known still, and a link to one that isn't is empty.
+        link(&mut room, "c", 0);
+        assert_eq!(needs(&room), [(4, 4, 2)]);
+        link(&mut room, "d", 1);
+        assert_eq!(needs(&room), [(4, 4, 3)]);
+        put(&mut room, "e", 2, 5000);
+        put(&mut room, "e", 3, 5000);
+        assert_eq!(needs(&room), [(8, 4, 5)]);
+        assert_eq!(need(&room).least_files, 2);
+        // But it did replace one that was.
+        put(&mut room, "b", 4, 1);
+        assert_eq!(needs(&room), [(7, 2, 5)]);
+    }
+
+    /// Nor is a link with data of its own, where its file may be one that was forgotten.
+    #[test]
+    fn a_link_to_what_is_not_known_any_more_is_not_certain() {
+        let mut room = room("ext4");
+        room.max.1 = 1;
+        put(&mut room, "a", 0, 5000);
+        put(&mut room, "b", 1, 5000);
+        link_with_data(&mut room, "d", 1, Some(5000));
+        assert_eq!(needs(&room), [(6, 4, 3)]);
+        assert_eq!(need(&room).least_files, 2);
+    }
+
+    /// With no room for more even a number that is known keeps the file that it had.
+    #[test]
+    fn the_files_that_are_known_stay_as_they_were() {
+        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["home"])]);
+        room.max.1 = 1;
+        put(&mut room, "a", 0, 9000);
+        put(&mut room, "b", 0, 1);
+        link(&mut room, "home/a", 0);
+        assert_eq!(needs(&room), [(4, 4, 2), (3, 3, 1)]);
+    }
+
+    /// Past the memory for the paths it isn't known what is where.
+    #[test]
+    fn a_way_that_is_not_known_is_one() {
+        // autorewritten
+        let mut room = room("ext4");
+        room.max = (1, 1);
+        symlink(&mut room, "bin", 7);
+        symlink(&mut room, "lib", 7);
+        put(&mut room, "bin/a", 0, 1);
+        assert_eq!(needs(&room), [(0, 0, 2)]);
+        put(&mut room, "lib/a", 1, 1);
+        assert_eq!(needs(&room), [(1, 0, 3)]);
+        assert_eq!(need(&room).least_files, 1);
+        attribute(&mut room, "lib/a", 5000);
+        assert!(need(&room).most > 8192);
+    }
+
+    #[test]
+    fn a_big_file_with_two_names_counts_once() {
+        // autorewritten
+        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["home"])]);
+        let add = |room: &mut Room, name: &str, same| {
+            put_big(room, name, same, 100_000);
+            [0, 1].map(|i| needs(room)[i].0)
+        };
+        for (name, same, want) in [
+            ("a", same(1), [25, 0]),
+            ("b", same(1), [25, 0]),
+            ("c", same(2), [50, 0]),
+            ("d", None, [75, 0]),
+            ("e", None, [100, 0]),
+            // There it is a copy, once.
+            ("home/a", same(1), [100, 25]),
+            ("home/b", same(1), [100, 25]),
+        ] {
+            assert_eq!(add(&mut room, name, same), want, "{name}");
+        }
+        // One that isn't as it was: the next name is a file of its own.
+        room.spoilt(&rel("c"));
+        assert_eq!(add(&mut room, "f", same(2)), [125, 25]);
+        assert_eq!(add(&mut room, "g", same(2)), [125, 25]);
+        // A link to one that is right says nothing against that.
+        room.spoilt(&rel("b"));
+        assert_eq!(add(&mut room, "h", same(1)), [125, 25]);
+    }
+
+    /// Its data are in the backup once, for the first name, and are read for the second.
+    #[test]
+    fn a_big_file_whose_first_name_is_gone_is_as_long_as_it_was() {
+        let mut room = room("ext4");
+        put_big(&mut room, "a", same(1), 100_000);
+        fifo(&mut room, "a", None);
+        assert_eq!(needs(&room), [(0, 0, 1)]);
+        put_big(&mut room, "b", same(1), 100_000);
+        assert_eq!(needs(&room), [(25, 25, 2)]);
+    }
+
+    /// Whether PATH is written or not its data have to be read, once, for their sums.
+    #[test]
+    fn the_data_are_read_once_whatever_is_made() {
+        // autorewritten
+        let mut room = Room::new(vec![volume("ext4", &["srv"])]);
+        put(&mut room, "srv/f", 0, 1);
+        for path in ["none", "srv", "srv/f/a", "srv/a", "srv/b"] {
+            let mut times = 0;
+            let fill = &mut |out: &mut dyn DataSink| {
+                times += 1;
+                out.data(&[1; 5000])?;
+                Ok(7)
+            };
+            assert_eq!(room.file(&rel(path), None, Holes::Had, fill), Ok(7));
+            assert_eq!(room.big(&rel(path), same(1), Holes::Had, fill), Ok(7));
+            assert_eq!(times, 2, "{path}");
+        }
+    }
+
+    #[test]
+    fn damage_leaves_what_came_before_it() {
+        // autorewritten
+        let mut room = room("ext4");
+        let bad = DataError::Bad("x".into());
+        let fill = &mut |out: &mut dyn DataSink| -> Result<(), DataError> {
+            out.data(&[1; 5000])?;
+            Err(bad.clone())
+        };
+        let got = room.file(&rel("a"), None, Holes::Unknown, fill);
+        assert_eq!(got, Err(bad.clone()));
+        assert_eq!(needs(&room), [(2, 2, 1)]);
+    }
+
+    /// `unpack` takes away what it wrote of it, and leaves it empty.
+    #[test]
+    fn a_file_longer_than_one_can_be_is_empty() {
+        // autorewritten
+        for kind in ["ext4", "vfat"] {
+            let mut room = Room::new(vec![volume(kind, &[""]), volume("vfat", &["efi"])]);
+            let fill = &mut |out: &mut dyn DataSink| {
+                out.data(&vec![1; 100_000])?;
+                Ok(out.hole(u64::MAX)?)
+            };
+            let got = room.file(&rel("a"), Some(0), Holes::AsGiven, fill);
+            assert!(got.is_err());
+            assert_eq!(in_blocks(need(&room), 1), [0, 0, 0], "{kind}");
+            link(&mut room, "efi/a", 0);
+            assert_eq!(needs(&room), [(0, 0, 1), (0, 0, 1)], "{kind}");
+        }
+    }
+
+    // Blocks and sinks.
+
     #[test]
     fn no_block_counts_twice_and_none_is_left_out() {
-        let ones = vec![1u8; 100_000];
-        let zeros = vec![0u8; 100_000];
+        // autorewritten
+        let ones = vec![1; 100_000];
+        let zeros = vec![0; 100_000];
         for (size, holes, pieces, want) in [
             (4096, Holes::Unknown, vec![Ok(&ones[..1])], 1),
             (4096, Holes::Unknown, vec![], 0),
@@ -1235,7 +2406,9 @@ pub(crate) mod tests {
     /// does it, and the blocks as small and as large as there are.
     #[test]
     fn blocks_are_counted_as_a_map_of_them_would() {
-        struct Map(u64, std::cell::RefCell<BTreeSet<u64>>);
+        // autorewritten
+        /// How large its blocks are, and those that something was written to.
+        struct Map(u64, RefCell<BTreeSet<u64>>);
         impl Out for Map {
             fn write_all_at(&self, buf: &[u8], at: u64) -> io::Result<()> {
                 if !buf.is_empty() {
@@ -1268,8 +2441,7 @@ pub(crate) mod tests {
             for page in data.chunks_mut(2048) {
                 page.fill(u8::from(next(3) == 0));
             }
-            let swap = round % 10 == 0;
-            if swap {
+            if round % 10 == 0 {
                 data[4086..4096].copy_from_slice(b"SWAPSPACE2");
             }
             let mut pieces: Vec<Result<&[u8], u64>> = Vec::new();
@@ -1284,28 +2456,22 @@ pub(crate) mod tests {
                 }
                 at += n;
             }
+            // Only star names holes, and its sets are `AsGiven`.  To the others they are zeros.
+            let no_holes = pieces.iter().map(|p| match p {
+                Ok(data) => Ok(*data),
+                Err(n) => Ok(&zeros[..usize::try_from(*n).unwrap()]),
+            });
+            let no_holes: Vec<Result<&[u8], u64>> = no_holes.collect();
             for size in [512, 1024, 4096, 16_384, 65_536] {
-                for holes in [Holes::Had, Holes::Unknown, Holes::AsGiven] {
-                    // Only star names holes, and its sets are `AsGiven`.
-                    let named = holes == Holes::AsGiven;
-                    let pieces: Vec<_> = pieces
-                        .iter()
-                        .map(|p| match p {
-                            Err(n) if !named => Ok(&zeros[..usize::try_from(*n).unwrap()]),
-                            p => *p,
-                        })
-                        .collect();
-                    let map = Map(size, std::cell::RefCell::default());
-                    let mut s = FileSink::new(&map, holes);
-                    for p in &pieces {
-                        match p {
-                            Ok(b) => s.data(b).unwrap(),
-                            Err(n) => s.hole(*n).unwrap(),
-                        }
-                    }
-                    s.finish().unwrap();
+                for (holes, pieces) in [
+                    (Holes::Had, &no_holes),
+                    (Holes::Unknown, &no_holes),
+                    (Holes::AsGiven, &pieces),
+                ] {
+                    let map = Map(size, RefCell::default());
+                    write_all(&map, holes, pieces);
                     let want = map.1.borrow().len() as u64;
-                    let got = blocks(size, holes, &pieces);
+                    let got = blocks(size, holes, pieces);
                     assert_eq!(got, want, "{round} {size} {holes:?}");
                 }
             }
@@ -1315,662 +2481,53 @@ pub(crate) mod tests {
     /// A swap file gets no holes.  Of a crafted one they are more than any disk has.
     #[test]
     fn a_hole_of_any_length_is_counted_at_once() {
+        // autorewritten
         let mut head = vec![0; 4096];
         head[4086..].copy_from_slice(b"SWAPSPACE2");
         let long = 1 << 62;
-        let mut room = Room::new(vec![volume("xfs", &[""])]);
-        for (i, name) in ["a", "b", "c"].iter().enumerate() {
+        let mut room = room("ext4");
+        let swap = |room: &mut Room, name: &str| {
             let fill = &mut |out: &mut dyn DataSink| {
                 out.data(&head)?;
                 Ok(out.hole(long)?)
             };
-            let file = Some(i as u64);
-            room.file(&rel(name), file, Holes::AsGiven, fill).unwrap();
+            room.file(&rel(name), None, Holes::AsGiven, fill).unwrap();
+        };
+        for name in ["a", "b", "c"] {
+            swap(&mut room, name);
         }
-        let need = room.needs().next().unwrap();
-        assert!(need.least >= 3 * long, "{need:?}");
-        assert!(need.likely >= need.least && need.most >= need.likely);
+        let three = 3 * (long + 4096);
+        let names = 3 * in_directory(1);
+        let n = need(&room);
+        assert_eq!((n.likely, n.least, n.most), (three, three, three + names));
+        // The numbers have an end too.  One that is replaced goes after the new one came.
+        swap(&mut room, "d");
+        assert_eq!(need(&room).likely, u64::MAX);
+        put(&mut room, "a", 0, 1);
+        assert_eq!(need(&room).likely, u64::MAX - (long + 4096));
     }
 
+    /// What it hands on can fail, and is counted all the same.
     #[test]
-    fn each_file_counts_where_it_goes_and_the_last_at_a_path() {
-        let volumes = ["", "home", "boot", "boot/efi"].map(|at| volume("ext4", &[at]));
-        let mut room = Room::new(volumes.into());
-        put(&mut room, "bin/a", 0, &[1; 5000]);
-        put(&mut room, "homes/a", 1, &[1; 1]);
-        put(&mut room, "home/a", 2, &[1; 1]);
-        put(&mut room, "boot/efi/EFI/a", 3, &[1; 9000]);
-        // With /bin, /homes and /boot/efi/EFI, which `unpack` makes for them.
-        assert_eq!(needs(&room), [(5, 3, 4), (1, 1, 1), (0, 0, 0), (4, 3, 2)]);
-        // The archive has it once more.
-        put(&mut room, "bin/a", 4, &[1; 1]);
-        assert_eq!(needs(&room)[0], (4, 2, 4));
-        room.other(&entry("bin/a", Kind::Fifo, Some(5)));
-        assert_eq!(needs(&room)[0], (3, 1, 4));
-        // A file system has its own top.
-        for (dir, want, files) in [
-            ("home", 3, 4),
-            ("bin", 3, 4),
-            ("etc", 4, 5),
-            ("etc", 4, 5),
-            ("boot/efi", 4, 5),
-        ] {
-            room.other(&entry(dir, Kind::Dir, None));
-            assert_eq!(needs(&room)[0], (want, 1, files), "{dir}");
+    fn both_get_it_and_the_bytes_count_first() {
+        // autorewritten
+        struct Full;
+        impl DataSink for Full {
+            fn data(&mut self, _: &[u8]) -> Result<(), SinkError> {
+                Err(SinkError::File("full".into()))
+            }
+            fn hole(&mut self, _: u64) -> Result<(), SinkError> {
+                Err(SinkError::File("full".into()))
+            }
         }
-        assert_eq!(needs(&room)[1..], [(1, 1, 1), (0, 0, 0), (4, 3, 2)]);
-        let long = |n: usize| Kind::Symlink {
-            target: vec![b'a'; n],
-        };
-        room.other(&entry("l", long(59), None));
-        assert_eq!(needs(&room)[0], (4, 1, 6));
-        room.other(&entry("l", long(60), None));
-        assert_eq!(needs(&room)[0], (5, 1, 6));
-    }
-
-    #[test]
-    fn a_link_takes_nothing_but_on_another_file_system() {
-        let mut fat = volume("vfat", &["efi"]);
-        fat.block = 16 * KIB;
-        let ext = |at| volume("ext4", &[at]);
-        let mut room = Room::new(vec![ext(""), ext("home"), fat]);
-        put(&mut room, "a", 7, &[1; 5000]);
-        link(&mut room, "b", "a", 7);
-        assert_eq!(needs(&room)[0], (2, 2, 1));
-        // There it is a copy, which the next name is linked to.
-        link(&mut room, "home/a", "a", 7);
-        link(&mut room, "home/b", "a", 7);
-        assert_eq!(needs(&room)[..2], [(2, 2, 1), (2, 2, 1)]);
-        // FAT has no links.
-        link(&mut room, "efi/a", "a", 7);
-        link(&mut room, "efi/b", "a", 7);
-        assert_eq!(needs(&room)[2], (8, 8, 2));
-        // Of a link too: it has no data.
-        room.other(&entry("l", Kind::Fifo, Some(8)));
-        link(&mut room, "home/l", "l", 8);
-        assert_eq!(needs(&room)[..2], [(2, 2, 2), (2, 2, 2)]);
-        // But FAT has nothing of that kind.
-        link(&mut room, "efi/l", "l", 8);
-        assert_eq!(needs(&room)[2], (8, 8, 2));
-        // In the next set, and among the big files, the numbers are other files'.  A link
-        // to none isn't made.
-        room.next_set();
-        link(&mut room, "c", "a", 7);
-        assert_eq!(needs(&room)[0], (2, 2, 2));
-        put(&mut room, "c", 0, &[1; 1]);
-        room.next_set();
-        let same = Same::of(&big_file("/d", 1, 4).info);
-        let fill = &mut |out: &mut dyn DataSink| Ok(out.data(&[1; 5000])?);
-        room.big(&rel("d"), same, Holes::Had, fill).unwrap();
-        assert_eq!(needs(&room)[0], (5, 5, 4));
-    }
-
-    /// Memory has an end.  What isn't remembered can be one that is there already, so it
-    /// is counted, but not for certain.
-    #[test]
-    fn past_the_limit_nothing_is_certain() {
-        let mut room = Room::new(vec![volume("ext4", &[""])]);
-        room.max = (2, 1);
-        put(&mut room, "a", 0, &[1; 5000]);
-        put(&mut room, "b", 1, &[1; 5000]);
-        assert_eq!(needs(&room), [(4, 4, 2)]);
-        // Its first names are known still, and a link to one that isn't is empty.
-        link(&mut room, "c", "a", 0);
-        assert_eq!(needs(&room), [(4, 4, 2)]);
-        link(&mut room, "d", "b", 1);
-        assert_eq!(needs(&room), [(4, 4, 3)]);
-        put(&mut room, "e", 2, &[1; 5000]);
-        put(&mut room, "e", 3, &[1; 5000]);
-        assert_eq!(needs(&room), [(8, 4, 5)]);
-        assert_eq!(room.needs().next().unwrap().least_files, 2);
-        // But it did replace one that was.
-        put(&mut room, "b", 4, &[1; 1]);
-        assert_eq!(needs(&room), [(7, 2, 5)]);
-
-        // Nor is it with data of its own.
-        let mut room = Room::new(vec![volume("ext4", &[""])]);
-        room.max.1 = 1;
-        put(&mut room, "a", 0, &[1; 5000]);
-        put(&mut room, "b", 1, &[1; 5000]);
-        let mut e = entry("d", Kind::HardLink { to: rel("b") }, Some(1));
-        (e.has_data, e.size) = (true, Some(5000));
-        room.other(&e);
-        assert_eq!(needs(&room), [(6, 4, 3)]);
-        assert_eq!(room.needs().next().unwrap().least_files, 2);
-    }
-
-    /// star writes some sets twice: each name then comes again.
-    #[test]
-    fn a_file_stays_as_long_as_it_has_a_name() {
-        let mut room = Room::new(vec![volume("ext4", &[""])]);
-        put(&mut room, "a", 1, &[1; 5000]);
-        link(&mut room, "b", "a", 1);
-        link(&mut room, "b", "a", 1);
-        assert_eq!(needs(&room), [(2, 2, 1)]);
-        put(&mut room, "a", 2, &[1; 9000]);
-        assert_eq!(needs(&room), [(5, 5, 2)]);
-        link(&mut room, "b", "a", 2);
-        assert_eq!(needs(&room), [(3, 3, 1)]);
-        // All its names went to others before one more came: it has data of its own.
-        put(&mut room, "a", 3, &[1; 1]);
-        put(&mut room, "b", 4, &[1; 1]);
-        assert_eq!(needs(&room), [(2, 2, 2)]);
-        link(&mut room, "c", "a", 2);
-        assert_eq!(needs(&room), [(2, 2, 2)]);
-        let kind = Kind::HardLink { to: rel("a") };
-        let mut e = entry("c", kind.clone(), Some(2));
-        e.has_data = true;
-        room.other(&e);
-        assert_eq!(needs(&room), [(5, 5, 3)]);
-        // Of one that came without any it is the header that says how long it is.
-        let mut e = entry("d", kind, Some(9));
-        (e.has_data, e.size) = (true, Some(4097));
-        room.other(&e);
-        assert_eq!(needs(&room), [(7, 7, 4)]);
-    }
-
-    #[test]
-    fn a_file_system_that_is_mounted_twice_has_its_room_once() {
-        let mut room = Room::new(vec![
-            volume("ext4", &["", "srv/x"]),
-            volume("ext4", &["srv"]),
-        ]);
-        put(&mut room, "a", 0, &[1; 1]);
-        put(&mut room, "srv/a", 1, &[1; 1]);
-        put(&mut room, "srv/x/a", 2, &[1; 1]);
-        room.other(&entry("srv/x", Kind::Dir, None));
-        assert_eq!(needs(&room), [(2, 2, 2), (1, 1, 1)]);
-        assert_eq!(room.volumes[0].0.show(), "/ and /srv/x");
-    }
-
-    #[test]
-    fn what_may_be_in_an_inode_is_not_certain() {
-        let mut room = Room::new(vec![Volume {
-            packs: true,
-            ..volume("ext4", &[""])
-        }]);
-        put(&mut room, "a", 0, &[1; 1024]);
-        assert_eq!(needs(&room), [(1, 0, 1)]);
-        put(&mut room, "b", 1, &[1; 1025]);
-        assert_eq!(needs(&room), [(2, 1, 2)]);
-    }
-
-    /// What the reviewer's 75,402 files of 100 bytes took on XFS: 294 MiB of data, and the
-    /// inodes.
-    #[test]
-    fn where_inodes_are_among_the_data_they_count() {
-        for (kind, own_least, own, own_most) in [
-            ("xfs", 256, 512, 512),
-            ("jfs", 256, 512, 512),
-            ("ext4", 0, 0, 0),
-            ("vfat", 0, 0, 0),
-            ("tmpfs", 0, 0, 0),
-            ("btrfs", 0, 1024, 4096),
-            ("f2fs", 4096, 4096, 4096),
-            ("nilfs2", 0, 256, 512),
-            // One that nobody thought of.
-            ("reiserfs", 0, 1024, 4096),
-        ] {
-            let mut room = Room::new(vec![volume(kind, &[""])]);
-            put(&mut room, "f", 0, &[1; 100]);
-            room.other(&entry("d", Kind::Dir, None));
-            let need = room.needs().next().unwrap();
-            let names = 2 * in_directory(1);
-            let least = 4096 + 2 * own_least;
-            let want = (8192 + 2 * own, least, 8192 + 2 * own_most + names);
-            assert_eq!((need.likely, need.least, need.most), want, "{kind}");
-            assert_eq!((need.files, need.least_files), (2, 2));
-        }
-        // Twice an entry of ext4's or XFS's, with its number and the list of them.
-        assert_eq!((in_directory(1), in_directory(255)), (50, 558));
-    }
-
-    /// F2FS has a block for each file, with room for a small one in it.
-    #[test]
-    fn a_small_file_on_f2fs_takes_one_block() {
-        let need = |len: usize| {
-            let mut room = Room::new(vec![Volume {
-                at: vec![Vec::new()],
-                ..Volume::new("f2fs", 4 * KIB)
-            }]);
-            put(&mut room, "f", 0, &vec![1; len]);
-            let need = room.needs().next().unwrap();
-            let names = in_directory(1);
-            [need.likely, need.least, need.most - names].map(|n| n / (4 * KIB))
-        };
-        assert_eq!(need(100), [1, 1, 2]);
-        assert_eq!(need(3692), [1, 1, 2]);
-        assert_eq!(need(3693), [2, 2, 2]);
-        assert_eq!(need(40_000), [11, 11, 11]);
-        // With so many blocks others have to list them.
-        assert_eq!(need(870 * 4096), [871, 871, 871]);
-        assert_eq!(need(871 * 4096), [875, 872, 875]);
-    }
-
-    /// btrfs can hold more than it shows, and NILFS2 finds room later: neither ever makes a
-    /// `No` of its own, nor a `Yes` with what they keep.
-    #[test]
-    fn what_a_file_system_keeps_for_itself_is_no_room() {
-        const GIB: u64 = 1 << 30;
-        let kept = |kind: &str, n: u64| Volume::new(kind, 4096).kept(n);
-        assert_eq!(kept("btrfs", 8 * GIB), GIB);
-        assert_eq!(kept("btrfs", 800 * GIB), 3 * GIB);
-        assert_eq!(kept("nilfs2", 100 * GIB), GIB * 8);
-        for kind in ["ext4", "xfs", "vfat", "tmpfs", "f2fs", "jfs"] {
-            assert_eq!(kept(kind, 100 * GIB), 0, "{kind}");
-        }
-        let sure = |kind: &str| Volume::new(kind, 4096).takes_all();
-        assert_eq!(
-            ["btrfs", "nilfs2", "f2fs", "ext4"].map(sure),
-            [false, false, true, true]
-        );
-        // F2FS says how many nodes there may be by its free blocks.
-        let inodes = |kind: &str| Volume::new(kind, 4096).inodes(5);
-        assert_eq!(
-            ["btrfs", "nilfs2", "f2fs", "ext4"].map(inodes),
-            [5, 5, u64::MAX, 5]
-        );
-    }
-
-    #[test]
-    fn what_a_file_system_needs_to_find_the_blocks_counts() {
-        let need = |kind, holes, data: &[u8]| {
-            let mut room = Room::new(vec![volume(kind, &[""])]);
-            let fill = &mut |out: &mut dyn DataSink| Ok(out.data(data)?);
-            room.file(&rel("f"), None, holes, fill).unwrap();
-            let need = room.needs().next().unwrap();
-            let blocks = |n: u64| (n - in_directory(1) * u64::from(n == need.most)) / (4 * KIB);
-            [need.likely, need.least, need.most].map(blocks)
-        };
-        // 20 blocks of 4 KiB, of which the inode has 12, and 1044 with another level.
-        let full = vec![1; 1044 * 4096];
-        assert_eq!(need("ext2", Holes::Had, &full[..12 * 4096]), [12, 12, 12]);
-        assert_eq!(need("ext2", Holes::Had, &full[..20 * 4096]), [21, 20, 21]);
-        assert_eq!(need("ext3", Holes::Had, &full), [1047, 1044, 1047]);
-        assert_eq!(need("ext4", Holes::Had, &full), [1044, 1044, 1044]);
-        // Of one with holes nobody has counted the pieces.
-        let mut holes = vec![0; 1044 * 4096];
-        holes[0] = 1;
-        assert_eq!(need("ext2", Holes::Had, &holes), [1, 1, 4]);
-        assert_eq!(need("ext4", Holes::Had, &holes), [1, 1, 3]);
-    }
-
-    #[test]
-    fn fat_has_no_holes() {
-        let mut room = Room::new(vec![volume("vfat", &[""])]);
-        let fill = &mut |out: &mut dyn DataSink| Ok(out.data(&vec![0; 100_000])?);
-        room.file(&rel("f"), None, Holes::Had, fill).unwrap();
-        assert_eq!(needs(&room), [(25, 25, 1)]);
-        // Nor what isn't a file or a directory.
-        room.other(&entry("l", Kind::Fifo, None));
-        assert_eq!(needs(&room), [(25, 25, 1)]);
-    }
-
-    fn symlink(room: &mut Room, path: &str, to: &str) {
-        let target = to.as_bytes().to_vec();
-        room.other(&entry(path, Kind::Symlink { target }, None));
-    }
-
-    fn dir(room: &mut Room, path: &str) {
-        room.other(&entry(path, Kind::Dir, None));
-    }
-
-    /// With `-I "/bin|/usr"` on a system where /bin is a link into /usr its files come
-    /// twice.  `unpack` follows no link, so it writes them once.
-    #[test]
-    fn nothing_is_counted_below_a_link() {
-        let mut room = Room::new(vec![volume("ext4", &[""])]);
-        dir(&mut room, "usr");
-        dir(&mut room, "usr/bin");
-        put(&mut room, "usr/bin/a", 0, &[1; 5000]);
-        symlink(&mut room, "bin", "usr/bin");
-        put(&mut room, "f", 1, &[1; 1]);
-        let all: Vec<Need> = room.needs().collect();
-        assert_eq!(needs(&room), [(5, 3, 5)]);
-        put(&mut room, "bin/a", 2, &[1; 5000]);
-        put(&mut room, "bin/x/y/a", 3, &[1; 5000]);
-        put(&mut room, "f/a", 4, &[1; 5000]);
-        dir(&mut room, "bin/d");
-        symlink(&mut room, "bin/l", "a");
-        link(&mut room, "bin/b", "usr/bin/a", 0);
-        let same = || Same::of(&big_file("/d", 1, 4).info);
-        let big = &mut |out: &mut dyn DataSink| Ok(out.data(&[1; 5000])?);
-        room.attributes(&rel("bin/a"), &[(b"user.a".to_vec(), vec![1; 5000])]);
-        // Another name of one that wasn't written is written itself, if it has data.
-        link(&mut room, "c", "bin/a", 2);
-        assert_eq!(room.needs().collect::<Vec<_>>(), all);
-        let kind = Kind::HardLink { to: rel("bin/a") };
-        let mut e = entry("c", kind, Some(2));
-        (e.has_data, e.size) = (true, Some(5000));
-        room.other(&e);
-        assert_eq!(needs(&room), [(7, 5, 6)]);
-        room.next_set();
-        room.big(&rel("bin/big"), same(), Holes::Had, big).unwrap();
-        assert_eq!(needs(&room), [(7, 5, 6)]);
-        room.big(&rel("big"), same(), Holes::Had, big).unwrap();
-        room.big(&rel("bin/big2"), same(), Holes::Had, big).unwrap();
-        assert_eq!(needs(&room), [(9, 7, 7)]);
-        // A directory took the link's place.
-        dir(&mut room, "bin");
-        put(&mut room, "bin/a", 1, &[1; 5000]);
-        assert_eq!(needs(&room), [(12, 9, 8)]);
-    }
-
-    /// The directories came first here, one of them only as the place of a file.
-    #[test]
-    fn what_is_full_or_a_mount_point_stays() {
-        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["srv/m"])]);
-        put(&mut room, "bin/a", 0, &[1; 5000]);
-        assert_eq!(needs(&room)[0], (3, 2, 2));
-        symlink(&mut room, "bin", "usr/bin");
-        put(&mut room, "bin", 1, &[1; 1]);
-        put(&mut room, "bin/b", 2, &[1; 5000]);
-        assert_eq!(needs(&room)[0], (5, 4, 3));
-        // It comes once more itself, and is as full as it was.
-        dir(&mut room, "bin");
-        symlink(&mut room, "bin", "usr/bin");
-        put(&mut room, "srv", 3, &[1; 1]);
-        put(&mut room, "srv/m", 4, &[1; 1]);
-        put(&mut room, ".", 4, &[1; 1]);
-        assert_eq!(needs(&room), [(5, 4, 3), (0, 0, 0)]);
-        put(&mut room, "srv/m/a", 5, &[1; 1]);
-        assert_eq!(needs(&room), [(5, 4, 3), (1, 1, 1)]);
-        // An empty one gives way.
-        dir(&mut room, "e");
-        assert_eq!(needs(&room)[0], (6, 4, 4));
-        put(&mut room, "e", 6, &[1; 1]);
-        assert_eq!(needs(&room)[0], (6, 5, 4));
-    }
-
-    /// Past the memory for the paths it isn't known what is where.
-    #[test]
-    fn a_way_that_is_not_known_is_one() {
-        let mut room = Room::new(vec![volume("ext4", &[""])]);
-        room.max = (1, 1);
-        symlink(&mut room, "bin", "usr/bin");
-        symlink(&mut room, "lib", "usr/lib");
-        put(&mut room, "bin/a", 0, &[1; 1]);
-        assert_eq!(needs(&room), [(0, 0, 2)]);
-        put(&mut room, "lib/a", 1, &[1; 1]);
-        assert_eq!(needs(&room), [(1, 0, 3)]);
-        assert_eq!(room.needs().next().unwrap().least_files, 1);
-        room.attributes(&rel("lib/a"), &[(b"user.a".to_vec(), vec![1; 5000])]);
-        assert!(room.needs().next().unwrap().most > 8192);
-    }
-
-    #[test]
-    fn an_inode_among_the_data_is_certain() {
-        let least = |inode: Option<u64>| {
-            let mut v = volume("xfs", &[""]);
-            v.inode_least = inode.unwrap_or(v.inode_least);
-            let mut room = Room::new(vec![v]);
-            put(&mut room, "f", 0, &[1; 100]);
-            dir(&mut room, "d");
-            symlink(&mut room, "l", "f");
-            room.needs().next().unwrap().least
-        };
-        assert_eq!(least(None), 4096 + 3 * 256);
-        assert_eq!(least(Some(2048)), 4096 + 3 * 2048);
-    }
-
-    #[test]
-    fn on_a_tmpfs_each_name_has_an_inode() {
-        let mut room = Room::new(vec![volume("tmpfs", &[""])]);
-        put(&mut room, "a", 0, &[1; 5000]);
-        link(&mut room, "b", "a", 0);
-        link(&mut room, "c", "a", 0);
-        link(&mut room, "c", "a", 0);
-        let files = |room: &Room| room.needs().map(|n| (n.files, n.least_files)).next();
-        assert_eq!(files(&room), Some((3, 3)));
-        put(&mut room, "a", 1, &[1; 1]);
-        assert_eq!(files(&room), Some((3, 3)));
-        put(&mut room, "b", 2, &[1; 1]);
-        put(&mut room, "c", 3, &[1; 1]);
-        assert_eq!(files(&room), Some((3, 3)));
-        assert_eq!(needs(&room), [(3, 3, 3)]);
-        // Past the memory for the paths this may be a name that it had before.
-        room.max.0 = 3;
-        put(&mut room, "d", 4, &[1; 1]);
-        link(&mut room, "e", "d", 4);
-        assert_eq!(files(&room), Some((5, 3)));
-    }
-
-    /// A new XFS has 64 inodes, of which 61 are free and in none of `statfs`'s free blocks.
-    #[test]
-    fn the_first_inodes_of_an_xfs_are_there_already() {
-        let made = |kind| volume(kind, &[""]).made();
-        assert_eq!(["xfs", "ext4", "tmpfs"].map(made), [64 * 512, 0, 0]);
-    }
-
-    #[test]
-    fn attributes_that_do_not_fit_an_inode_count_at_most() {
-        let most = |kind, value: usize| {
-            let mut room = Room::new(vec![volume(kind, &[""])]);
-            let all = [(b"security.selinux".to_vec(), vec![1; value])];
-            room.other(&entry("f", Kind::Fifo, None));
-            let bare = room.needs().next().unwrap();
-            room.attributes(&rel("f"), &all);
-            let need = room.needs().next().unwrap();
-            assert_eq!((need.likely, need.least), (bare.likely, bare.least));
-            need.most - bare.most
-        };
-        assert_eq!([most("ext4", 30), most("ext4", 60)], [0, 4096]);
-        assert_eq!([most("xfs", 40), most("xfs", 100)], [0, 8192]);
-        assert_eq!(most("xfs", 5000), 12_288);
-        assert_eq!([most("btrfs", 40), most("tmpfs", 9000)], [160, 0]);
-        assert_eq!([most("f2fs", 40), most("f2fs", 200)], [0, 4096]);
-    }
-
-    #[test]
-    fn a_big_file_with_two_names_counts_once() {
-        let mut room = Room::new(vec![volume("ext4", &[""]), volume("ext4", &["home"])]);
-        let same = |ino| Same::of(&big_file("/a", ino, 4).info);
-        let mut add = |name: &str, same, want: [u64; 2]| {
-            let fill = &mut |out: &mut dyn DataSink| Ok(out.data(&vec![1; 100_000])?);
-            room.big(&rel(name), same, Holes::AsGiven, fill).unwrap();
-            let got: Vec<u64> = needs(&room).iter().map(|n| n.0).collect();
-            assert_eq!(got, want, "{name}");
-        };
-        add("a", same(1), [25, 0]);
-        add("b", same(1), [25, 0]);
-        add("c", same(2), [50, 0]);
-        add("d", None, [75, 0]);
-        add("e", None, [100, 0]);
-        // There it is a copy, once.
-        add("home/a", same(1), [100, 25]);
-        add("home/b", same(1), [100, 25]);
-        // One that isn't as it was: the next name is a file of its own.
-        room.spoilt(&rel("c"));
-        let mut again = |name: &str, want: u64| {
-            let fill = &mut |out: &mut dyn DataSink| Ok(out.data(&vec![1; 100_000])?);
-            room.big(&rel(name), same(2), Holes::AsGiven, fill).unwrap();
-            assert_eq!(needs(&room)[0].0, want, "{name}");
-        };
-        again("f", 125);
-        again("g", 125);
-        // A link to one that is right says nothing against that.
-        room.spoilt(&rel("b"));
-        let fill = &mut |out: &mut dyn DataSink| Ok(out.data(&vec![1; 100_000])?);
-        room.big(&rel("h"), same(1), Holes::AsGiven, fill).unwrap();
-        assert_eq!(needs(&room)[0].0, 125);
-    }
-
-    #[test]
-    fn damage_leaves_what_came_before_it() {
-        let mut room = Room::new(vec![volume("ext4", &[""])]);
-        let bad = DataError::Bad("x".into());
-        let fill = &mut |out: &mut dyn DataSink| -> Result<(), DataError> {
-            out.data(&[1; 5000])?;
-            Err(bad.clone())
-        };
-        let got = room.file(&rel("a"), None, Holes::Unknown, fill);
-        assert_eq!(got, Err(bad.clone()));
-        assert_eq!(needs(&room), [(2, 2, 1)]);
-    }
-
-    #[test]
-    fn it_fits_or_not_or_it_is_too_close() {
-        let need = |likely, least, most| Need {
-            likely,
-            least,
-            most,
-            files: 100,
-            least_files: 90,
-        };
-        let holds = |bytes, most| Holds {
-            bytes,
-            most,
-            files: 100,
-            most_files: 100,
-        };
-        for (n, holds, want) in [
-            (need(1000, 1000, 1000), holds(1030, 1030), Fits::Yes),
-            (need(1000, 1000, 1000), holds(1029, 1029), Fits::Unsure),
-            (need(1000, 1000, 1000), holds(1000, 1000), Fits::Unsure),
-            (need(1000, 1000, 1000), holds(999, 999), Fits::No),
-            // Not for certain: the small ones, or what it holds.
-            (need(1000, 900, 1000), holds(950, 950), Fits::Unsure),
-            (need(1000, 1000, 1000), holds(950, 1000), Fits::Unsure),
-            // It has to fit with all that it can take.
-            (need(1000, 1000, 1100), holds(1129, 1129), Fits::Unsure),
-            (need(1000, 1000, 1100), holds(1133, 1133), Fits::Yes),
-            (need(0, 0, 0), holds(0, 0), Fits::Yes),
-        ] {
-            assert_eq!(n.fits(holds), want, "{n:?} {holds:?}");
-        }
-        for (files, most_files, want) in [
-            (100, 100, Fits::Yes),
-            (99, 99, Fits::Unsure),
-            (99, u64::MAX, Fits::Unsure),
-            (89, 89, Fits::No),
-            (u64::MAX, u64::MAX, Fits::Yes),
-        ] {
-            let holds = Holds {
-                files,
-                most_files,
-                ..holds(2000, 2000)
-            };
-            assert_eq!(need(1000, 1000, 1000).fits(holds), want, "{files}");
-        }
-    }
-
-    /// The report of `enough` for a target with so much free.
-    #[test]
-    fn the_refusal_names_what_is_too_little() {
-        let v = volume("ext4", &["", "srv"]);
-        let m = Mount {
-            at: rel("."),
-            dev: Vec::new(),
-            root: b"/".into(),
-            fstype: "ext4".into(),
-            dir: std::fs::File::open("/").unwrap(),
-            fat: false,
-            noted: false,
-        };
-        let need = Need {
-            likely: 10 * MIB,
-            least: 10 * MIB,
-            most: 11 * MIB,
-            files: 1000,
-            least_files: 1000,
-        };
-        let of = |bytes, files| {
-            let holds = Holds {
-                bytes,
-                most: bytes,
-                files,
-                most_files: files,
-            };
-            judge(&m, &v, holds, need, None)
-        };
-        assert_eq!(of(20 * MIB, 1000), Ok(None));
-        let text = of(9 * MIB, 1000).unwrap_err().text;
-        let start = "the files don't fit on / and /srv (ext4): they take about 10 MiB (10485760 \
-                     bytes), and 9 MiB (9437184 bytes) are free.  That can be more";
-        assert!(text.starts_with(start), "{text}");
-        let close = of(11 * MIB, 1000).unwrap().unwrap();
-        let want = "the files may not fit on / and /srv (ext4): they take about 10 MiB (10485760 \
-                    bytes), and up to 11 MiB (11534336 bytes) with their directories and \
-                    attributes, and 11 MiB (11534336 bytes) are free";
-        assert_eq!(close, want);
-        // Of a btrfs nobody can say it.
-        let v = volume("btrfs", &[""]);
-        let holds = Holds {
-            bytes: MIB,
-            most: u64::MAX,
-            files: u64::MAX,
-            most_files: u64::MAX,
-        };
-        let text = judge(&m, &v, holds, need, None).unwrap().unwrap();
-        assert!(
-            text.ends_with(&format!("are free.  It can't be told beforehand: {BTRFS}")),
-            "{text}"
-        );
-        let text = of(20 * MIB, 999).unwrap_err().text;
-        let start = "the files don't fit on / and /srv (ext4): they are 1000 files, directories \
-                     and links, and 999 inodes are free.";
-        assert!(text.starts_with(start), "{text}");
-        assert!(text.contains("`mkfs.ext4 -N 1100`"), "{text}");
-    }
-
-    /// Of one file system that is mounted twice the room counts once, and a tmpfs without a
-    /// limit says that it has nothing at all.
-    #[test]
-    fn a_target_says_what_it_has() {
-        let name = "room::tests::a_target_says_what_it_has";
-        let Some(t) = as_root(name) else {
-            return;
-        };
-        let top = t.0.join("t");
-        mount_tmpfs(&top, "size=1m,nr_inodes=77,mode=755");
-        for dir in ["a", "b", "c"] {
-            std::fs::create_dir(top.join(dir)).unwrap();
-        }
-        mount_tmpfs(&top.join("a"), "size=0,nr_inodes=0");
-        let at = |dir: &str| top.join(dir).to_str().unwrap().to_string();
-        run("mount", &["--bind", &at("a"), &at("b")]);
-        mount_tmpfs(&top.join("c"), "size=2m");
-        let target = Target::open(&top, &[]).unwrap();
-        let all = volumes(&target.mounts, &[]);
-        let page = 4096_u64.max(all[0].1.block);
-        let at: Vec<String> = all.iter().map(|(_, v, _)| v.show()).collect();
-        assert_eq!(at, ["/", "/a and /b", "/c"]);
-        let holds: Vec<Holds> = all.iter().map(|a| a.2).collect();
-        assert!(holds[0].bytes <= MIB && holds[0].bytes > MIB - 8 * page);
-        assert_eq!(holds[0].files, 77 - 4);
-        assert_eq!((holds[1].bytes, holds[1].files), (u64::MAX, u64::MAX));
-        assert!(holds[2].bytes > MIB && holds[2].bytes <= 2 * MIB);
-    }
-
-    #[test]
-    fn a_rough_count_takes_whole_sets_of_one_file_system() {
-        let mut names = Names::default();
-        for (dirs, n) in [
-            ("", 3),
-            (" usr", 5),
-            ("usr", 100),
-            ("home", 7),
-            ("home usr", 1000),
-            ("var/log", 20),
-        ] {
-            let dirs = dirs.split(' ').map(Into::into).collect();
-            names.sets.insert(dirs, n);
-        }
-        names.big_bytes = [("", 5), ("usr", 6), ("home", 7)]
-            .map(|(d, n)| (d.to_string(), n))
-            .into();
-        let rough_of = |all: &[&[&str]]| {
-            let all: Vec<Volume> = all.iter().map(|at| volume("ext4", at)).collect();
-            rough(&names, &all.iter().collect::<Vec<_>>())
-        };
-        let got = rough_of(&[&[""], &["home"]]);
-        assert_eq!(got, [128 * 20 * MIB + 11, 7 * 20 * MIB + 7]);
-        let got = rough_of(&[&[""], &["home"], &["usr"], &["var"]]);
-        let want = [3 * 20 * MIB + 5, 7 * 20 * MIB + 7, 100 * 20 * MIB + 6];
-        assert_eq!(got[..3], want);
-        assert_eq!(got[3], 20 * 20 * MIB);
-        // One file system at two places.
-        let got = rough_of(&[&[""], &["home", "usr"]]);
-        assert_eq!(got, [23 * 20 * MIB + 5, 1107 * 20 * MIB + 13]);
+        let (mut one, mut other) = (NullSink::default(), NullSink::default());
+        let mut both = Both(&mut one, &mut other);
+        both.data(b"abc").unwrap();
+        both.hole(4).unwrap();
+        assert_eq!((one.bytes, other.bytes), (7, 7));
+        assert!(Both(&mut one, &mut Full).data(b"abc").is_err());
+        assert_eq!(one.bytes, 10);
+        assert!(Both(&mut one, &mut Full).hole(4).is_err());
+        assert_eq!(one.bytes, 14);
     }
 }

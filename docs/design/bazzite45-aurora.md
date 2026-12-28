@@ -4,7 +4,8 @@
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
 done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
 P3 is done too ("What P3 found"): its restore tests passed on all three systems,
-and the user approved the restore comparison on 2026-12-28. This document extends
+and the user approved the restore comparison on 2026-12-28. P4 has registered
+`kinoite45` ("What P4 did"), but its own Test2 tests have not run yet. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -483,7 +484,8 @@ refused by dump with exit 3 and the message P2 wrote.
 which failed on the first Kinoite run (`p3k1`) because 45 mounts /boot `ro`.
 For guests named `kinoite45*` it now makes /boot writable for that one command
 and then `ro` again. The judge and its lists are unchanged. The code is a
-`# t2-only: ro-boot` block in `ht1.sh`, which keys no HoltTest cell.
+`# t2-only: ro-boot` block in `ht1.sh`, which keyed no HoltTest cell then (since P4,
+only `holt:kinoite45`).
 
 **What later pieces should know**
 
@@ -494,3 +496,49 @@ and then `ro` again. The judge and its lists are unchanged. The code is a
   5.0 GiB, for Bazzite.
 - Not tested: Bazzite's or Aurora's own installer's layout (P5, P6), and the
   shipped bko-holt in `holt-bin`, which P3 didn't use.
+
+## What P4 did
+
+2026-12-28. **State: `kinoite45` is registered beside `kinoite44`. Its corpus dump
+and golden plan are in. No HoltTest2, SticTest2 or GuestTest2 has run on it yet.**
+The guest must be published to vm-store before they can.
+
+**Registered**
+
+- **Test2:** a HoltTest2 source in family 1F, a GuestTest2 guest and a SticTest2
+  check. Nothing is held (`holds.json`), because its dump is in the corpus.
+- **HoltTest1:** families, `holttest1all.batch`, the RAM-disk size (14 GiB, and
+  5 GiB of memory) and RescueGrind1's list. The size is measured: the peaks of
+  P3's run `p3k2`, by `ram-size.sh`'s rule. It is one run, on an SSD.
+- **The `ro-boot` block** in `ht1.sh` now keys `holt:kinoite45`, and only that.
+  A second block of that name makes HoltTest1 fail if the report lacks the
+  restored rollback's boot, as it does for `kinoite44`.
+- **SticTest1:** `testvm/stictest1/kinoite45/check.sh`. All that runs in the guest,
+  and the judge, are `kinoite44`'s files, unchanged.
+- **Corpus:** the dump of `p3k2`, collected and redacted by the usual tools. The
+  golden plan differs from `kinoite44`'s only in what newer dumps say of FAT and
+  btrfs.
+- **bko-mondo:** a row that says Mondo can't back it up, as for `kinoite44`.
+- **`rebuild-one.sh`** can build it again. It takes what the `:45` tag names then.
+
+**Estimates, not measurements**
+
+- SticTest2's time (404 s) and GuestTest2's (198 s) are `kinoite44`'s.
+- HoltTest2's (1400 s) is measured, but on a busy host's SSD. In a RAM disk it
+  should be shorter.
+
+**Known limits carried over, not seen on 45 yet**
+
+- GuestTest2: the four that `kinoite44` has. P1 and P3 saw two of them on 45: the
+  failed `systemd-remount-fs`, and so the state "degraded". P3 also saw one error
+  from `findmnt --verify`, but not its text. The fourth, `/` shown as full, is
+  expected of composefs.
+- SticTest2: `kinoite44`'s four btrfs and three FAT limits.
+- **Left out:** `kinoite44`'s two ext4 limits (birth times; project IDs). If Kinoite
+  45's ext4 is the same, the first SticTest2 run reports both as new limits, and
+  someone must then accept them.
+
+**Not registered, on purpose**
+
+- BackShot2: `kinoite45` is in its `EXCLUDE` list, as "later". The user chose to
+  keep `kinoite44` whole there; that choice is still to be made for this one.

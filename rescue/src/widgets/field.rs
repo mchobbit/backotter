@@ -108,17 +108,21 @@ impl Field {
     /// Control characters never arrive as `Char` (the decoder drops
     /// them), and are refused here too.
     pub fn key(&mut self, k: Key) -> bool {
-        let c = match k {
-            Key::Char(c) if !c.is_control() => c,
-            Key::Space => ' ',
-            Key::Backspace => {
-                return match &mut self.value {
-                    Value::Text(s) => s.pop().is_some(),
-                    Value::Secret(s) => s.pop_char(),
-                };
-            }
-            _ => return false,
-        };
+        // autorewritten
+        match k {
+            Key::Char(c) if !c.is_control() => self.push(c),
+            Key::Space => self.push(' '),
+            Key::Backspace => match &mut self.value {
+                Value::Text(s) => s.pop().is_some(),
+                Value::Secret(s) => s.pop_char(),
+            },
+            _ => false,
+        }
+    }
+
+    /// One more character at the end; false when it is full.
+    fn push(&mut self, c: char) -> bool {
+        // autorewritten
         if self.count() >= self.max {
             return false;
         }

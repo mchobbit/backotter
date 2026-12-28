@@ -128,7 +128,7 @@ pub(super) const NO_RECORD: &str = "no record";
 /// One that isn't in the table is as bad as can be.
 fn level(code: &str) -> Level {
     let row = LEVELS.iter().find(|(c, _)| *c == code);
-    row.map_or(Level::Stop, |r| r.1)
+    row.map_or(Level::Stop, |(_, level)| *level)
 }
 
 impl Marks {
@@ -143,6 +143,7 @@ impl Marks {
         source: &str,
         by: &[&'static str],
     ) {
+        // autorewritten
         self.values.push(Origin {
             path,
             from,
@@ -159,8 +160,9 @@ impl Marks {
         (from, source): (Whence, &str),
         words: Words,
     ) {
-        for p in &paths {
-            self.value(p.clone(), from, source);
+        // autorewritten
+        for path in &paths {
+            self.value(path.clone(), from, source);
         }
         self.open(code, OpenKind::Guess, paths, (from, source), words);
     }
@@ -183,6 +185,7 @@ impl Marks {
         (from, source): (Whence, &str),
         words: Words,
     ) {
+        // autorewritten
         self.open.push(Open {
             code,
             level: words.level.unwrap_or_else(|| level(code)),
@@ -197,7 +200,8 @@ impl Marks {
         });
     }
 
-    /// The answer NAME=GIVEN at PATH, where the backup says BACKUP.
+    /// The answer NAME=GIVEN at PATH, where the backup says BACKUP: a value and
+    /// its source.
     pub(super) fn answered(
         &mut self,
         name: &str,
@@ -205,30 +209,23 @@ impl Marks {
         given: &str,
         backup: Option<(&str, &str)>,
     ) {
-        self.value(path.clone(), Whence::User, "--set");
+        // autorewritten
+        let user = (Whence::User, "--set");
+        self.value(path.clone(), user.0, user.1);
         let Some((backup, source)) = backup.filter(|(b, _)| *b != given) else {
             return;
         };
+        // Some of the backup's own are no answer: a type fdisk has no name for.
+        let change = form(name, backup).map(|v| format!("{name}={v}"));
         let (risk, level) = risk(name);
         let words = Words {
             what: format!("{name} is {given}, as you say; the backup says {backup}"),
             why: format!("you gave --set {name}={given}; the other value is from {source}"),
             risk: risk.into(),
-            // Some of the backup's own are no answer: a type fdisk has no
-            // name for.
-            change: form(name, backup)
-                .map(|v| format!("{name}={v}"))
-                .into_iter()
-                .collect(),
+            change: change.into_iter().collect(),
             level,
         };
-        self.open(
-            "overruled",
-            OpenKind::Answer,
-            vec![path],
-            (Whence::User, "--set"),
-            words,
-        );
+        self.open("overruled", OpenKind::Answer, vec![path], user, words);
     }
 
     /// The disk or the volume group NAME isn't made: the last open point says
@@ -240,9 +237,11 @@ impl Marks {
 
     /// PATH has no value because the disk or the group NAME isn't made.
     pub(super) fn lacks(&mut self, name: &str, path: String) {
-        let of = self.away.get(name).copied().flatten();
-        if let Some(o) = of.and_then(|i| self.open.get_mut(i)) {
-            o.paths.push(path);
+        let Some(Some(place)) = self.away.get(name) else {
+            return;
+        };
+        if let Some(open) = self.open.get_mut(*place) {
+            open.paths.push(path);
         }
     }
 
@@ -253,14 +252,13 @@ impl Marks {
         });
     }
 
+    /// Asks for NAME, once: who asks first says why.
     pub(super) fn need(&mut self, name: String, why: impl Into<String>, offer: Option<String>) {
-        if !self.needs.iter().any(|n| n.name == name) {
-            self.needs.push(Need {
-                name,
-                why: why.into(),
-                offer,
-            });
+        if self.needs.iter().any(|n| n.name == name) {
+            return;
         }
+        let why = why.into();
+        self.needs.push(Need { name, why, offer });
     }
 }
 
@@ -268,18 +266,25 @@ impl Marks {
 /// one: that a disk or a place on it is too small shows only when the disks
 /// are erased.
 fn risk(name: &str) -> (&'static str, Option<Level>) {
+    // autorewritten
     let (of, what) = name.rsplit_once('.').unwrap_or(("", name));
-    let small = "if yours is too few, the files don't fit";
-    let disk = "a disk that would do may be refused as too small, or one too small taken";
-    let text = match what {
-        "extents" => return (small, Some(Level::Stop)),
-        "sectors" if disks::split(of).is_some() => return (small, Some(Level::Stop)),
-        "sectors" => return (disk, Some(Level::Stop)),
-        "disk" => "the BIOS starts another disk, with whatever loader is on it",
-        "fs-uuid" | "uuid" | "id" => "what names the other one doesn't find it",
-        _ => "if yours is wrong, the disk isn't made as it was",
-    };
-    (text, None)
+    match what {
+        "sectors" if disks::split(of).is_none() => (
+            "a disk that would do may be refused as too small, or one too small taken",
+            Some(Level::Stop),
+        ),
+        // Of a partition or a volume.
+        "sectors" | "extents" => (
+            "if yours is too few, the files don't fit",
+            Some(Level::Stop),
+        ),
+        "disk" => (
+            "the BIOS starts another disk, with whatever loader is on it",
+            None,
+        ),
+        "fs-uuid" | "uuid" | "id" => ("what names the other one doesn't find it", None),
+        _ => ("if yours is wrong, the disk isn't made as it was", None),
+    }
 }
 
 /// The answers, and which of them have been asked for.

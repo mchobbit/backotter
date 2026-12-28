@@ -6,91 +6,70 @@ use crate::json::{Obj, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
+    /// A word that isn't a number.
     Ident(String),
+    /// What stood between quotes, its escapes undone.
     Str(String),
     Num(Value),
     Punct(char),
 }
 
+/// The whole text as tokens, white space and comments left out.
 fn tokenize(text: &str) -> Result<Vec<Tok>, String> {
-    let mut out = Vec::new();
-    let c: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < c.len() {
-        let ch = c[i];
+    // autorewritten
+    let mut toks = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            ' ' | '\t' | '\n' | '\r' => i += 1,
-            '#' => {
-                while i < c.len() && c[i] != '\n' {
-                    i += 1;
+            ' ' | '\t' | '\n' | '\r' => {}
+            '#' => while chars.next_if(|&c| c != '\n').is_some() {},
+            '{' | '}' | '[' | ']' | '=' | ',' => toks.push(Tok::Punct(ch)),
+            '"' => toks.push(Tok::Str(rest_of_string(&mut chars)?)),
+            _ if in_word(ch) => {
+                let mut word = String::from(ch);
+                while let Some(c) = chars.next_if(|&c| in_word(c)) {
+                    word.push(c);
                 }
-            }
-            '{' | '}' | '[' | ']' | '=' | ',' => {
-                out.push(Tok::Punct(ch));
-                i += 1;
-            }
-            '"' => {
-                let mut s = String::new();
-                i += 1;
-                loop {
-                    match c.get(i) {
-                        None => return Err("unterminated string".into()),
-                        Some('"') => {
-                            i += 1;
-                            break;
-                        }
-                        Some('\\') => {
-                            if let Some(&n) = c.get(i + 1) {
-                                s.push(n);
-                            }
-                            i += 2;
-                        }
-                        Some(&x) => {
-                            s.push(x);
-                            i += 1;
-                        }
-                    }
-                }
-                out.push(Tok::Str(s));
-            }
-            _ if ch.is_alphanumeric() || "_.+-/".contains(ch) => {
-                let start = i;
-                while i < c.len() && (c[i].is_alphanumeric() || "_.+-/".contains(c[i])) {
-                    i += 1;
-                }
-                let t: String = c[start..i].iter().collect();
                 // Names may be all digits (a VG or LV called "100"): only a
-                // word where a value stands, and that parses whole, is a
-                // number.
-                let value = matches!(out.last(), Some(Tok::Punct('=' | '[' | ',')));
-                let num = if value && t.starts_with(|x: char| x.is_ascii_digit() || x == '-') {
-                    t.parse::<i64>()
-                        .map(|n| {
-                            if n >= 0 {
-                                Value::UInt(n as u64)
-                            } else {
-                                Value::Int(n)
-                            }
-                        })
-                        .ok()
-                        .or_else(|| {
-                            t.parse::<f64>()
-                                .ok()
-                                .filter(|f| f.is_finite())
-                                .map(Value::Float)
-                        })
-                } else {
-                    None
-                };
-                out.push(match num {
-                    Some(n) => Tok::Num(n),
-                    None => Tok::Ident(t),
-                });
+                // word where a value stands can be a number.
+                let is_value = matches!(toks.last(), Some(Tok::Punct('=' | '[' | ',')));
+                let num = if is_value { number(&word) } else { None };
+                toks.push(num.map_or(Tok::Ident(word), Tok::Num));
             }
             _ => return Err(format!("unexpected character {ch:?}")),
         }
     }
-    Ok(out)
+    Ok(toks)
+}
+
+/// The string whose opening quote was just taken, up to its closing one.  A
+/// backslash stands for the character after it, whatever that is.
+fn rest_of_string(chars: &mut impl Iterator<Item = char>) -> Result<String, String> {
+    let mut s = String::new();
+    loop {
+        match chars.next().ok_or("unterminated string")? {
+            '"' => return Ok(s),
+            '\\' => s.push(chars.next().ok_or("unterminated string")?),
+            c => s.push(c),
+        }
+    }
+}
+
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '+' | '-' | '/')
+}
+
+/// The word as a number, if all of it is one: an `i64`, else a finite float.
+/// The first character is asked too, for Rust also reads "+5", ".5" and "inf".
+fn number(word: &str) -> Option<Value> {
+    if !word.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        return None;
+    }
+    if let Ok(n) = word.parse::<i64>() {
+        return Some(u64::try_from(n).map_or(Value::Int(n), Value::UInt));
+    }
+    let f: f64 = word.parse().ok()?;
+    f.is_finite().then_some(Value::Float(f))
 }
 
 /// Parses LVM metadata text ("name { key = value ... }", arrays in [ ]) into

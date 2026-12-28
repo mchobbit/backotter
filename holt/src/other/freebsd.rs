@@ -2244,6 +2244,52 @@ pub(super) mod tests {
         }
     }
 
+    /// The second review: fstab has `noauto /mnt` for a disk that isn't there,
+    /// and a UFS was mounted there by hand: it came back empty, its files in
+    /// the root, and nothing said so.
+    #[test]
+    fn a_disk_mounted_where_fstab_has_an_absent_one() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        for (line, kind) in [("/dev/da9p1", "ufs"), ("/dev/ufs/stick", "ufs"), ("nas:/x", "nfs")] {
+            let hand = Some((img.clone(), "/dev/vtbd1p1\t/mnt\tufs\trw"));
+            let (t, r, _) = uefi_ufs("fbsd-absent", "/dev/vtbd0p2", hand);
+            t.file(
+                "/etc/fstab",
+                format!("/dev/vtbd0p2\t/\tufs\trw\t1\t1\n{line}\t/mnt\t{kind}\trw,noauto\t0\t0\n"),
+            );
+            let (_, b, lines) = dump_and_plan(&t, r);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let on_mnt: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("Mount: mount ") && l.contains("/mnt/bko-target/mnt"))
+                .collect();
+            let want = "Mount: mount -t ufs -o rw /dev/vtbd5p1 /mnt/bko-target/mnt ";
+            assert!(on_mnt.len() == 1 && on_mnt[0].starts_with(want), "{line}: {lines:#?}");
+        }
+    }
+
+    /// The second review: a gmirror mounted by hand at another UFS's noauto
+    /// line: its files went onto that UFS.
+    #[test]
+    fn a_mirror_mounted_at_another_ones_line() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 4000), (UFS_T, 4096, 8150)]);
+        put_ufs(&mut img, 40);
+        put_ufs(&mut img, 4096);
+        let line = "/dev/vtbd1p1\t/data\tufs\trw,noauto";
+        let (t, r, _) = uefi_ufs("fbsd-mirror-off", "/dev/vtbd0p2", Some((img, line)));
+        let r = r
+            .with(
+                "sysctl -n kern.geom.conftxt",
+                "0 DISK vtbd1 4194304 512 hd 16 sc 63\n1 PART vtbd1p2 2076160 512 i 2 o 2097152 ty freebsd-ufs xs GPT\n2 MIRROR mirror/data 2075648 512\n",
+            )
+            .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n/dev/mirror/data\t/data\tufs\trw\t0 0\n");
+        let (_, b, lines) = dump_and_plan(&t, r);
+        assert!(!lines.iter().any(|l| l.contains("/dev/vtbd5p1 /mnt/bko-target/data")), "{lines:#?}");
+        let said = "something else was mounted over fstab's /data (vtbd1p1) when the dump was made, a gmirror(8) volume, which load doesn't make: ";
+        assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+    }
+
     /// The second review: a FreeBSD beside a Linux, restored onto its own disk
     /// with --erase: the only copy of the Linux went with only a warning.  And a
     /// UFS, a FAT or a GELI provider that nothing had mounted.  Onto a new disk

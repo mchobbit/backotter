@@ -431,6 +431,8 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
 - A line of fstab that wasn't mounted when the dump was made (`noauto`, say)
   isn't mounted for the restore either: what the backup has at that place
   belongs to the file system below it.  Its own files aren't in the backup.
+  Where another disk was mounted by hand at that line's place, that disk gets
+  its files back there, though the line's own disk was missing.
 - A UFS or FAT that nothing had mounted (another FreeBSD's on the same disk, a
   data disk), or a GELI provider that wasn't attached, is in no backup of files
   and is made anew, empty.  `dump` and `plan` both warn of each by name.

@@ -555,24 +555,29 @@ impl crate::load::commands::Builder<'_> {
 
     /// Whether nothing was mounted by E, a line of fstab, when the dump was
     /// made: nothing at its place, or another file system over it there (whose
-    /// files the backup has), though the dump knows the mounts.  Not said
-    /// of /, nor, where nothing else was there, of an ESP or what is below
+    /// files the backup has), though the dump knows the mounts.  E may be of a
+    /// disk that wasn't there.  Not said of /, nor, where nothing else was there, of an ESP or what is below
     /// /boot, which the restore needs.
     fn line_off(&self, e: &Value) -> bool {
-        let (Some(file), Some(on)) = (e.get_str("file"), e.get_str("resolves_to")) else {
+        let Some(file) = e.get_str("file") else {
             return false;
         };
+        let on = e.get_str("resolves_to");
         let mounts = self.layout.arr(&["storage", "mounts"]);
         let esps = self.layout.arr(&["boot", "esps"]);
-        let esp = esps.iter().any(|x| x.get_str("device") == Some(on));
+        let esp = on.is_some() && esps.iter().any(|x| x.get_str("device") == on);
         let needed = esp || file == "/boot" || file.starts_with("/boot/");
         self.fam == Some(super::Family::FreeBsd)
             && file.starts_with('/')
             && file != "/"
             && mounts.iter().any(|m| m.get_str("target") == Some("/"))
             && match top(mounts, file) {
-                Some(m) => m.get_str("device").is_some_and(|d| d != on),
-                None => !needed && self.fstab_real_mount_point(e, file).is_none(),
+                // (One on a mirror has no device in the dump.)
+                Some(m) => match m.get_str("device") {
+                    Some(d) => on != Some(d),
+                    None => m.get_str("not_on_disks").is_some(),
+                },
+                None => on.is_some() && !needed && self.fstab_real_mount_point(e, file).is_none(),
             }
     }
 
@@ -638,6 +643,10 @@ impl crate::load::commands::Builder<'_> {
         }
         let on = e.get_str("resolves_to");
         let mounts = self.layout.arr(&["storage", "mounts"]);
+        if let Some(m) = top(mounts, file).and_then(|m| m.get_str("not_on_disks")) {
+            self.notes.push(format!("something else was mounted over fstab's {file} ({src}) when the dump was made, {m}, which load doesn't make: its files go into the file system below {file}, not onto {src}; the restored system mounts {file} as its fstab says, over them"));
+            return true;
+        }
         if top(mounts, file).is_some() {
             self.notes.push(format!("another file system was mounted over fstab's {file} ({src}) when the dump was made: the backup has that one's files, and they go back onto it; the restored system mounts {file} as its fstab says"));
             return true;

@@ -3230,6 +3230,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// A dump by a bko-holt from before that, of the same system: what comes
+    /// back empty is said before the wipe.
+    #[test]
+    fn an_older_dump_of_geli_on_a_whole_disk() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let (mut v, _, _) = freebsd::tests::dump_and_plan(&t, r);
+        let Some(Value::Obj(d)) = v.at_mut(&["storage", "disks", "1"]) else {
+            unreachable!()
+        };
+        d.retain(|(k, _)| k != "geli");
+        let (b, _) = freebsd::tests::plan_of(&v, &[]);
+        assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+        let said = &b.problems[0];
+        assert!(said.starts_with("vtbd1: the dump is by an older bko-holt, which didn't tell what is in GELI on a whole disk, but"), "{said}");
+        // Left out when asked: nothing is mounted at /data.
+        let (b, lines) = freebsd::tests::plan_of(&v, &["--accept-empty", "vtbd1"]);
+        assert!(b.problems.is_empty(), "{:#?}", b.problems);
+        let on = |l: &&String| l.starts_with("Mount: ") && l.contains("/data");
+        assert_eq!(lines.iter().filter(on).count(), 0, "{lines:#?}");
+        assert!(b.notes.iter().any(|n| n.starts_with("--accept-empty: vtbd1 gets no filesystem")), "{:#?}", b.notes);
+    }
+
     /// Bsd-night U, e02: fstab names the UFS inside GELI by its label
     /// (/dev/ufs/private): load mounted the provider's disk, not the
     /// provider, after the wipe.

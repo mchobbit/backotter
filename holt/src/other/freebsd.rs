@@ -1871,7 +1871,7 @@ pub(super) mod tests {
     }
 
     /// load's plan of the dump V, as `dump_and_plan` gives it.
-    fn plan_of(
+    pub(in crate::other) fn plan_of(
         v: &Value,
         more: &[&str],
     ) -> (crate::load::commands::Built, Vec<String>) {

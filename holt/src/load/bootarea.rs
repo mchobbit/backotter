@@ -221,7 +221,11 @@ pub(crate) fn unkept(v: &Value) -> Vec<Area> {
             let bios = bios(v)
                 && matches!(
                     fam,
-                    Family::FreeBsd | Family::NetBsd | Family::OpenBsd | Family::Illumos
+                    Family::FreeBsd
+                        | Family::DragonFly
+                        | Family::NetBsd
+                        | Family::OpenBsd
+                        | Family::Illumos
                 );
             let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
             out.push(Area {
@@ -245,7 +249,11 @@ pub(crate) fn unkept(v: &Value) -> Vec<Area> {
                 refused: error.is_some()
                     || matches!(
                         fam,
-                        Family::FreeBsd | Family::Haiku | Family::Redox | Family::Genode
+                        Family::FreeBsd
+                            | Family::DragonFly
+                            | Family::Haiku
+                            | Family::Redox
+                            | Family::Genode
                     ),
                 no_fs,
             });
@@ -335,6 +343,9 @@ impl Area {
             "dump and back up again (a second try may read it)"
         } else if fam == Some(Family::FreeBsd) {
             "mount it, then dump and back up again, so that its files are in the backup"
+        } else if fam == Some(Family::DragonFly) {
+            // (Its files can be misread: `dfly::mounted_fats`.)
+            "copy the slice to another place with dd first"
         } else {
             "copy its files to another place first"
         }

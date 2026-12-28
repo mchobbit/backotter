@@ -20,7 +20,11 @@ use crate::sys::Sys;
 /// of its own.
 pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
     match fam {
-        Family::FreeBsd | Family::DragonFly => match d.table.as_ref().map(|t| t.kind) {
+        Family::DragonFly => {
+            let gpt = d.table.as_ref().map(|t| t.kind) == Some(TableKind::Gpt);
+            format!("/dev/{}", super::dfly::slice_name(t, n, gpt))
+        }
+        Family::FreeBsd => match d.table.as_ref().map(|t| t.kind) {
             Some(TableKind::Mbr) => format!("/dev/{t}s{n}"),
             _ => format!("/dev/{t}p{n}"),
         },
@@ -243,12 +247,7 @@ const STICK_CONFIG_LABEL: &str = "BACKOTTER";
 /// slice: what devfs shows as /dev/part-by-label/NAME.LETTER.  The label
 /// is in the slice's first sectors (the second, as disklabel64 writes it).
 fn label64_name(slice: &dyn crate::bytes::ByteSource) -> Option<String> {
-    const DISKMAGIC64: u32 = 0xc446_4c59;
-    (0..16u64).find_map(|i| {
-        let b = slice.read_exact_at(i * 512, 512)?;
-        (crate::bytes::le32(&b, 0) == DISKMAGIC64)
-            .then(|| crate::bytes::label(crate::bytes::sub(&b, 72, 64)))?
-    })
+    crate::bytes::label(crate::bytes::sub(&super::dfly::label64(slice)?, 72, 64))
 }
 
 /// OpenBSD's disklabel prototype PROTO (the source's disklabel, SRC_C
@@ -614,7 +613,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 let name = d.name.clone();
                 let (t, f) = read_disk(&src, &d, &|n, t| match fam {
                     Family::FreeBsd => freebsd::part_name(&name, n, t),
-                    Family::DragonFly => format!("{name}s{n}"),
+                    Family::DragonFly => super::dfly::slice_name(&name, n, super::dfly::is_gpt(t)),
                     Family::Haiku => super::haiku::part_name(&d, n, t),
                     Family::Illumos => super::illumos::slice_name(&name, n),
                     _ => format!("{name}:{n}"),
@@ -651,7 +650,8 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                             }
                         }
                         // DragonFly's: / is part-by-label/NAME.a, NAME slice 2's disklabel64's.
-                        (Family::DragonFly, Some("0x6c")) => {
+                        // (In a GPT, by the label itself: `may_have_label64`.)
+                        (Family::DragonFly, _) if super::dfly::may_have_label64(p, t.as_ref()) => {
                             labels.extend(label64_name(&part(p)).map(|l| (p.name.clone(), l)));
                         }
                         _ => {}
@@ -1464,13 +1464,16 @@ impl Builder<'_> {
         let t = self.opts.target.clone();
         let pairs = &self.names.mapping.pairs;
         let disks: Vec<&str> = pairs.iter().map(|(s, _)| s.as_str()).collect();
+        let gpt = |d: &Disk| d.table.as_ref().map(|t| t.kind) == Some(TableKind::Gpt);
         let boot = if freebsd::is_midnightbsd(&self.layout.v) {
-            "mnbsd-boot"
+            "MBR, mnbsd-boot"
+        } else if fam == Family::DragonFly && self.layout.disks.iter().any(gpt) {
+            "MBR"
         } else {
-            "freebsd-boot"
+            "MBR, freebsd-boot"
         };
         let mut out = vec![Cmd::note(format!(
-            "the boot code (MBR, {boot}) was written with the partition table{}",
+            "the boot code ({boot}) was written with the partition table{}",
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
@@ -1517,6 +1520,9 @@ impl Builder<'_> {
         }
         if fam == Family::Illumos {
             out.extend(self.illumos_boot());
+        }
+        if fam == Family::DragonFly {
+            out.extend(self.dfly_boot());
         }
         if fam == Family::Haiku {
             // The BFS boot block (the MBR's code went on with the table).
@@ -2446,6 +2452,51 @@ mod tests {
             stick.in_use
         );
         assert!(!sys.disk("vbd1").unwrap().holds_root);
+    }
+
+    /// A `DragonFly` disk with a GPT here: its slices by their entries from 0,
+    /// and the disklabel64 found on one of any type.
+    #[test]
+    fn a_dragonfly_gpt_disk_holds_root_by_its_label() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let mut img = vec![0u8; 2048 * 512];
+        let guids = [
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        ];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "11111111-2222-3333-4444-555555555555",
+                parts: vec![
+                    (crate::parttable::ESP, guids[0], 40, 63, 0, ""),
+                    (crate::parttable::MS_BASIC_DATA, guids[1], 64, 1087, 0, ""),
+                ],
+            },
+        );
+        let stick = dragonfly_stick();
+        img[65 * 512..66 * 512].copy_from_slice(&stick[65 * 512..66 * 512]);
+        let t = Tree::new("other-load-dfly-gpt");
+        t.file("/dev/vbd0", img);
+        let r = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vbd0")
+            .with(
+                "diskinfo /dev/vbd0",
+                "/dev/vbd0 blksize=512 offset=0x0 size=0x100000\n",
+            )
+            .with(
+                "mount -p",
+                &format!("/dev/part-by-label/{L64_NAME}.a\t/\tufs\tro\t0 0\n"),
+            );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let sys = scan(&s, Family::DragonFly, &opts(), &[]);
+        let disk = sys.disk("vbd0").unwrap();
+        assert!(disk.holds_root, "{:?}", disk.in_use);
+        let root = "vbd0s1a is mounted at /";
+        assert!(disk.in_use.iter().any(|u| u == root), "{:?}", disk.in_use);
+        let names: Vec<&str> = disk.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["vbd0s0", "vbd0s1"]);
     }
 
     #[test]

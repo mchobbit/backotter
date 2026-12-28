@@ -1,14 +1,17 @@
-//! `DragonFly`'s report: disks from kern.disks and diskinfo, the MBR, each
+//! `DragonFly`'s report: disks from kern.disks and diskinfo, the MBR or GPT, each
 //! `DragonFly` slice's disklabel64 (disklabel64 -r's text, kept for load's
 //! disklabel64 -R), UFS (/boot) with dumpfs -m's newfs, HAMMER2 with its
 //! PFS names, and the boot code.
 
 use super::{Family, Found, RawDisk, found_json, open, read_disk};
-use crate::bytes::OffsetSource;
+use crate::bytes::{ByteSource, OffsetSource};
 use crate::json::{Obj, Value};
 use crate::load::codes::{Problem, ProblemCode};
-use crate::load::layout::Layout;
+use crate::load::commands::{Builder, Cmd};
+use crate::load::layout::{Layout, TableKind};
+use crate::load::{RUN_DIR, shell_quote};
 use crate::mounts;
+use crate::parttable::Table;
 use crate::probe::{self, Content};
 use crate::sys::Sys;
 
@@ -113,11 +116,72 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
         .collect()
 }
 
+/// The name of the slice for partition N of DISK's table: an MBR's s1 to s4
+/// by its slot, a GPT's s0 on by its entry (N from 1), as the kernel's
+/// `gptinit` has them.
+pub fn slice_name(disk: &str, n: u32, gpt: bool) -> String {
+    format!("{disk}s{}", slice_number(n, gpt))
+}
+
+pub(crate) fn is_gpt(t: &Table) -> bool {
+    matches!(t, Table::Gpt { .. })
+}
+
+fn slice_number(n: u32, gpt: bool) -> u32 {
+    if gpt { n.saturating_sub(1) } else { n }
+}
+
+/// The sector of SLICE with its disklabel64's fields (from `d_magic` on), if
+/// it has one: in its first sectors, the second as disklabel64 writes it.
+pub(crate) fn label64(slice: &dyn ByteSource) -> Option<Vec<u8>> {
+    const DISKMAGIC64: u32 = 0xc446_4c59;
+    (0..16u64)
+        .filter_map(|i| slice.read_exact_at(i * 512, 512))
+        .find(|b| crate::bytes::le32(b, 0) == DISKMAGIC64)
+}
+
+/// Whether to look for a disklabel64 on F, of table T: on an MBR's slice of
+/// `DragonFly`'s type; on any of a GPT's, as the kernel does whatever its
+/// type (gpt(8) puts one on a "`DragonFly` Label32").
+pub(crate) fn may_have_label64(f: &Found, t: Option<&Table>) -> bool {
+    t.is_some_and(is_gpt) || f.field("type") == Some("0x6c")
+}
+
+/// Whether this system started by UEFI: the kernel has the firmware's memory
+/// map then, and by BIOS the sysctl is there but prints nothing.  None: no
+/// answer.
+pub(crate) fn by_uefi(sys: &Sys) -> Option<bool> {
+    let map = sys.run("sysctl", &["-n", EFI_MAP])?;
+    Some(!map.trim().is_empty())
+}
+
+const EFI_MAP: &str = "machdep.efi_map";
+
 /// The partition a spec names: /dev/vbd0s1a, vbd0s1d@ROOT (a HAMMER2 PFS).
 fn resolve(spec: &str, names: &[String]) -> Option<String> {
     let s = spec.strip_prefix("/dev/").unwrap_or(spec);
     let s = s.split('@').next()?;
     names.iter().any(|n| n == s).then(|| s.to_string())
+}
+
+/// `resolve`, by devfs's other names too (`MORE_NAMES`): device nodes of
+/// their own, with the device number of the partition they are.
+fn resolve_node(sys: &Sys, spec: &str, names: &[String]) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(n) = resolve(spec, names) {
+        return Some(n);
+    }
+    let s = spec.strip_prefix("/dev/").unwrap_or(spec);
+    let s = s.split('@').next()?;
+    if !MORE_NAMES.iter().any(|d| s.starts_with(d)) {
+        return None;
+    }
+    let number = |n: &str| {
+        let m = std::fs::metadata(sys.p(&format!("/dev/{n}"))).ok()?;
+        Some(m.rdev()).filter(|&r| r != 0)
+    };
+    let want = number(s)?;
+    names.iter().find(|n| number(n) == Some(want)).cloned()
 }
 
 /// The drivers of `DragonFly`'s disks, by the names in kern.disks.
@@ -249,6 +313,18 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The FAT filesystems that were mounted, and from where: 6.4.2's kernel
+/// often gives zeros for some of a file's data there (a third of the reads
+/// after a mount, of a 42 KB file; the slice itself reads right), and so the
+/// backup may have them.
+fn mounted_fats(v: &Value) -> Vec<(String, String)> {
+    let mounts = v.arr_at(&["storage", "mounts"]).iter();
+    mounts
+        .filter(|m| m.get_str("fstype") == Some("msdos"))
+        .filter_map(|m| Some((m.get_str("target")?.into(), m.get_str("device")?.into())))
+        .collect()
+}
+
 /// The plan's problems with a `DragonFly` dump: a filesystem that was mounted
 /// from no partition of the dump.  Its files are in the backup, and would go
 /// into the filesystem above.
@@ -256,8 +332,33 @@ pub fn layout_problems(l: &Layout) -> Vec<Problem> {
     // DECISION(dfly-lost-mount): a filesystem mounted from no partition of the dump is refused,
     // one that only fstab names is not, nor swap: no file of the backup is on those.
     // Alternative: refuse those too. Default, not asked.
+    // DECISION(dfly-gpt-old-dump): a DragonFly dump of a GPT disk by an older bko-holt (its slices
+    // numbered from 1, no disklabel64) is refused. Alternative: number them anew; the disklabel64,
+    // and so / most often, would still be missing. Default, not asked.
+    let old: Vec<&str> = l
+        .disks
+        .iter()
+        .filter(|d| Family::of_layout(&l.v) == Some(Family::DragonFly) && misnumbered(d))
+        .map(|d| d.name.as_str())
+        .collect();
+    let misread = old.iter().map(|d| {
+        Problem::new(
+            ProblemCode::LayoutInconsistent,
+            format!(
+                "{d}: an older bko-holt made this dump, and it couldn't read this disk: the dump has wrong names for the partitions of its GPT, and lacks those of its disklabel64: dump and back up again with this bko-holt; if the machine is gone, the files are still in the backup and can be restored by hand"
+            ),
+        )
+        .with("dev", *d)
+    });
+    let of_old = |n: &str| {
+        old.iter().any(|d| {
+            n.strip_prefix(d)
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    };
     lost_mounts(&l.v)
         .iter()
+        .filter(|l| !of_old(&l.name))
         .map(|l| {
             Problem::new(
                 ProblemCode::LayoutInconsistent,
@@ -269,7 +370,163 @@ pub fn layout_problems(l: &Layout) -> Vec<Problem> {
             )
             .with("dev", &l.name)
         })
+        .chain(misread)
         .collect()
+}
+
+/// Whether D's GPT partitions have the names an older bko-holt gave them, by
+/// number (vbd0s1 for the first, the kernel's vbd0s0).
+fn misnumbered(d: &crate::load::layout::Disk) -> bool {
+    d.table.as_ref().map(|t| t.kind) == Some(TableKind::Gpt)
+        && d.parts
+            .iter()
+            .any(|p| p.name == slice_name(&d.name, p.number, false))
+}
+
+/// A boot entry of the firmware for a loader on a GPT partition.
+#[derive(Debug, PartialEq)]
+struct BootEntry {
+    label: String,
+    /// The partition's GUID, lower case.
+    guid: String,
+    /// `\EFI\dragonfly\loader.efi`.
+    file: String,
+}
+
+/// `efibootmgr -v`'s entries of `BootOrder` for a file on a GPT partition, in
+/// that order: " Boot0007* NAME HD(1,GPT,GUID,0x800,0x40000)/File(\EFI\...)".
+fn boot_entries(text: &str) -> Vec<BootEntry> {
+    let entry = |l: &str| {
+        let l = l.trim_start_matches(['+', ' ']).strip_prefix("Boot")?;
+        let (number, rest) = l.split_at_checked(4)?;
+        number
+            .chars()
+            .all(|c| c.is_ascii_hexdigit())
+            .then_some(())?;
+        // (Not an inactive one, which has no star.)
+        let (label, path) = rest.strip_prefix("* ")?.rsplit_once(" HD(")?;
+        let (hd, file) = path.trim_end().split_once(")/File(")?;
+        let mut hd = hd.split(',').skip(1);
+        (hd.next()? == "GPT").then_some(())?;
+        Some(BootEntry {
+            label: label.to_string(),
+            guid: hd.next()?.to_ascii_lowercase(),
+            file: file.strip_suffix(')')?.to_string(),
+        })
+    };
+    text.lines()
+        .take_while(|l| !l.starts_with("Unreferenced"))
+        .filter_map(entry)
+        .collect()
+}
+
+impl Builder<'_> {
+    /// The firmware's boot entries for the loaders on a restored ESP, as the
+    /// source had them, but for the fallback path's, which needs none.  A
+    /// rescue system started by BIOS can't make them: a warning says how to
+    /// later.  And a warning of names by a disk's serial number, which
+    /// another disk doesn't have.
+    pub(crate) fn dfly_boot(&mut self) -> Vec<Cmd> {
+        self.dfly_serial_names();
+        for (at, dev) in mounted_fats(&self.layout.v) {
+            self.notes.push(format!(
+                "WARNING: {at} ({dev}) was a mounted FAT filesystem, whose files DragonFly often misreads (zeros for some of their data), so the backup may have damaged ones: check them after the restore (an EFI/BOOT/BOOTX64.EFI against /boot/boot1.efi)"
+            ));
+        }
+        let entries = boot_entries(
+            self.layout
+                .str_at(&["boot", "efibootmgr"])
+                .unwrap_or_default(),
+        );
+        let mut out = Vec::new();
+        // Each new one goes first in BootOrder.
+        for e in entries.iter().rev() {
+            let path = e.file.replace('\\', "/");
+            if path.to_ascii_uppercase().starts_with("/EFI/BOOT/") || !path.starts_with('/') {
+                continue;
+            }
+            let Some(p) = self.layout.disks.iter().flat_map(|d| &d.parts).find(|p| {
+                p.uuid
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(&e.guid))
+            }) else {
+                continue;
+            };
+            let Some(node) = self.names.dev(&p.name) else {
+                continue;
+            };
+            let what = format!("the boot entry {:?} ({})", e.label, e.file);
+            if self.opts.no_nvram {
+                self.notes
+                    .push(format!("--no-nvram: {what} isn't made in the firmware"));
+                continue;
+            }
+            out.push(
+                boot_entry_cmd(e, &path, &node)
+                    .why(format!("{what} in the firmware, as the source's"))
+                    .may_lack(&["efibootmgr", "kldload"])
+                    .warns(),
+            );
+        }
+        out
+    }
+
+    /// The warning of fstab's and loader.conf's /dev/serno/ names.
+    fn dfly_serial_names(&mut self) {
+        let by_serial = |t: &str| t.contains("serno/");
+        let fstab = self.layout.arr(&["storage", "fstab"]);
+        let fstab = fstab
+            .iter()
+            .any(|e| e.get_str("spec").is_some_and(by_serial));
+        let conf = self
+            .layout
+            .str_at(&["boot", "loader_conf"])
+            .is_some_and(by_serial);
+        let files = match (fstab, conf) {
+            (true, true) => "/etc/fstab and /boot/loader.conf name",
+            (true, false) => "/etc/fstab names",
+            (false, true) => "/boot/loader.conf names",
+            (false, false) => return,
+        };
+        let t = &self.opts.target;
+        self.notes.push(format!(
+            "WARNING: the source's {files} a disk by its serial number (serno/...), which another disk doesn't have: unless this restore is onto the source's own disk, the restored system won't find its filesystems until you put the new disk's name there (ls /dev/serno), under {t} before the close stage, or in the loader and single-user mode later"
+        ));
+    }
+}
+
+/// The script that makes a boot entry LABEL for the FILE (PATH with slashes)
+/// on the ESP NODE, whose partition GUID is given, unless the firmware has
+/// it.  efibootmgr takes the file where it is mounted: MNT, if it isn't yet.
+/// What fails is only warned of: the restored system is whole without it.
+const BOOT_ENTRY: &str = r#"node=$1 path=$2 label=$3 guid=$4 file=$5 mnt=$6 later=$7
+no() { echo "warning: $1, so the firmware has no boot entry $later" >&2; exit 0; }
+[ -n "$(sysctl -n machdep.efi_map | tr -d '[:space:]')" ] || no 'this rescue system was started by BIOS'
+kldload -n efirt
+have=$(efibootmgr -v) || no 'efibootmgr failed'
+! printf '%s\n' "$have" | grep -iF "$guid" | grep -qiF "File($file)" || exit 0
+at=$(mount -p | awk -v d="$node" '$1 == d { print $2; exit }') made=
+if [ -z "$at" ]; then
+  mkdir -p "$mnt" && mount -t msdos -o ro "$node" "$mnt" || no 'its ESP could not be mounted'
+  at=$mnt made=1
+fi
+efibootmgr -a -c -l "$at$path" -L "$label" >/dev/null; s=$?
+[ -z "$made" ] || umount "$at"
+[ $s = 0 ] || no 'efibootmgr failed'"#;
+
+/// `BOOT_ENTRY`'s step for E, whose file is PATH on the ESP NODE.
+fn boot_entry_cmd(e: &BootEntry, path: &str, node: &str) -> Cmd {
+    let later = format!(
+        "{:?}; to make it, once the restored system runs and its ESP is mounted at /mnt: kldload -n efirt; efibootmgr -a -c -l {} -L {}",
+        e.label,
+        shell_quote(&format!("/mnt{path}")),
+        shell_quote(&e.label)
+    );
+    let mnt = format!("{RUN_DIR}/esp");
+    Cmd::script(
+        BOOT_ENTRY,
+        &[node, path, &e.label, &e.guid, &e.file, &mnt, &later],
+    )
 }
 
 pub fn report(
@@ -288,7 +545,7 @@ pub fn report(
         found: Vec<Found>,
         labels: Vec<(u32, String, u64, Vec<L64Part>)>,
         lcontents: Vec<(String, u64, u64, L64Part, u32, Vec<Content>)>,
-        table: Option<crate::parttable::Table>,
+        table: Option<Table>,
     }
     let mut seen: Vec<Seen> = Vec::new();
     for d in raw {
@@ -297,15 +554,28 @@ pub fn report(
             continue;
         };
         let n = d.name.as_str();
-        let (table, found) = read_disk(&src, &d, &|k, _| format!("{n}s{k}"));
+        let (table, found) = read_disk(&src, &d, &|k, t| slice_name(n, k, is_gpt(t)));
+        let gpt = table.as_ref().is_some_and(is_gpt);
         let mut labels = Vec::new();
         let mut lcontents = Vec::new();
         for f in &found {
-            let is_dfly = f.field("type") == Some("0x6c");
-            if !is_dfly {
+            if !may_have_label64(f, table.as_ref()) {
                 continue;
             }
+            let slice = OffsetSource {
+                inner: &src,
+                start: f.start,
+                len: f.size,
+            };
+            if gpt && label64(&slice).is_none() {
+                continue;
+            }
+            let number = slice_number(f.number, gpt);
             let Some(text) = sys.run("disklabel64", &["-r", &f.name]) else {
+                sys.warn(format!(
+                    "{}: disklabel64 can't read its label, so the partitions in it aren't in the dump",
+                    f.name
+                ));
                 continue;
             };
             let (base, parts) = parse_disklabel64(&text);
@@ -333,11 +603,11 @@ pub fn report(
                     start,
                     len,
                     p.clone(),
-                    f.number,
+                    number,
                     c,
                 ));
             }
-            labels.push((f.number, text, base, parts));
+            labels.push((number, text, base, parts));
         }
         sys.warn_unread(&d.path, &src);
         seen.push(Seen {
@@ -356,21 +626,54 @@ pub fn report(
                 .chain(s.lcontents.iter().map(|l| l.0.clone()))
         })
         .collect();
+    let device = |spec: &str| resolve_node(sys, spec, &all_names);
     let mounted_at = |name: &str| -> Vec<String> {
         let mut t: Vec<String> = mount_list
             .iter()
-            .filter(|m| resolve(&m.spec, &all_names).as_deref() == Some(name))
+            .filter(|m| device(&m.spec).as_deref() == Some(name))
             .map(|m| m.file.clone())
             .collect();
         t.sort();
         t
     };
+    // What load makes the filesystem on NAME again with.
+    let remake = |name: &str, c: &[Content], o: &mut Obj| {
+        let kind = c.first().map(|c| c.kind.as_ref());
+        if kind == Some("ufs") {
+            let dev = format!("/dev/{name}");
+            if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
+                o.put("newfs", super::freebsd::newfs_of(&t, &dev));
+            }
+        }
+        if kind == Some("hammer2") {
+            // Its PFSs, from where it's mounted.
+            if let Some(mp) = mounted_at(name).first() {
+                let pfs: Vec<String> = sys
+                    .run("hammer2", &["pfs-list", mp])
+                    .unwrap_or_default()
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
+                    .collect();
+                o.put("pfs", pfs);
+            }
+        }
+    };
     let mut disks_json = Vec::new();
     for s in &seen {
+        let src = open(sys, &s.d);
         let parts: Vec<Value> = s
             .found
             .iter()
-            .map(|f| found_json(f, mounted_at(&f.name), Obj::new()))
+            .map(|f| {
+                let at = mounted_at(&f.name);
+                let mut extra = Obj::new();
+                if let Some(src) = &src {
+                    super::esp_image(src, f, &at, &mut extra);
+                }
+                remake(&f.name, &f.contents, &mut extra);
+                found_json(f, at, extra)
+            })
             .collect();
         let lparts: Vec<Value> = s
             .lcontents
@@ -384,25 +687,7 @@ pub fn report(
                     .set("size_bytes", *len)
                     .set("fstype", p.fstype.as_str())
                     .set("content", probe::content_json(c));
-                if c.first().is_some_and(|c| c.kind == "ufs") {
-                    let dev = format!("/dev/{name}");
-                    if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
-                        o.put("newfs", super::freebsd::newfs_of(&t, &dev));
-                    }
-                }
-                if c.first().is_some_and(|c| c.kind == "hammer2") {
-                    // Its PFSs, from where it's mounted.
-                    if let Some(mp) = mounted_at(name).first() {
-                        let pfs: Vec<String> = sys
-                            .run("hammer2", &["pfs-list", mp])
-                            .unwrap_or_default()
-                            .lines()
-                            .skip(1)
-                            .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
-                            .collect();
-                        o.put("pfs", pfs);
-                    }
-                }
+                remake(name, c, &mut o);
                 o.put("mounted_at", mounted_at(name));
                 o.build()
             })
@@ -432,7 +717,7 @@ pub fn report(
                 .set("source", m.spec.as_str())
                 .set("fstype", m.vfstype.as_str())
                 .set("options", m.options.as_str())
-                .set("device", resolve(&m.spec, &all_names))
+                .set("device", device(&m.spec))
                 .build()
         })
         .collect();
@@ -442,7 +727,7 @@ pub fn report(
         Some(t) => Value::Arr(
             mounts::parse_fstab(&t)
                 .iter()
-                .map(|e| e.to_json(resolve(&e.spec, &all_names).as_deref()))
+                .map(|e| e.to_json(device(&e.spec).as_deref()))
                 .collect(),
         ),
         None => Value::Null,
@@ -453,7 +738,7 @@ pub fn report(
             Obj::new()
                 .set("file", file)
                 .set("size_bytes", size)
-                .set("device", resolve(file, &all_names))
+                .set("device", device(file))
                 .build()
         })
         .collect();
@@ -462,6 +747,12 @@ pub fn report(
         .set("mounts", mounts_json)
         .set("swaps", swaps)
         .set("fstab", fstab);
+    let so_far = Obj::new().set("storage", storage.clone()).build();
+    for (at, dev) in mounted_fats(&so_far) {
+        sys.warn(format!(
+            "{at} ({dev}): DragonFly often misreads files on a mounted FAT filesystem (zeros for some of their data), so the backup may have damaged ones: unmount it, then dump and back up again; the dump keeps an unmounted EFI system partition whole"
+        ));
+    }
     for l in lost(&storage.clone().build()).iter().filter(|l| !l.mounted) {
         sys.warn(format!(
             "{}: {}, but bko-holt found no such partition: a restore won't make it",
@@ -469,19 +760,43 @@ pub fn report(
             l.how("is")
         ));
     }
+    let esp = seen.iter().flat_map(|s| &s.found).any(|f| {
+        f.field("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case(crate::parttable::ESP) || t == "0xef")
+    });
+    let (firmware, evidence) = match by_uefi(sys) {
+        Some(true) => (
+            "uefi",
+            format!("{EFI_MAP}: the kernel has the firmware's memory map"),
+        ),
+        Some(false) => ("bios", "DragonFly's boot0/boot1/boot2".to_string()),
+        // No answer (an older kernel): without an ESP it can't have been UEFI.
+        None if !esp => (
+            "bios",
+            format!("no {EFI_MAP} here, and no EFI system partition to start from"),
+        ),
+        None => (
+            super::firmware_unknown(sys, "sysctl", &format!("`sysctl -n {EFI_MAP}`"), None),
+            format!("no {EFI_MAP} here"),
+        ),
+    };
     let boot = Obj::new()
         .set(
             "loader",
             Obj::new()
                 .set("name", "dragonfly")
-                .set("firmware", "bios")
-                .set(
-                    "evidence",
-                    vec!["DragonFly's boot0/boot1/boot2".to_string()],
-                ),
+                .set("firmware", firmware)
+                .set("evidence", vec![evidence]),
         )
-        .set("loader_conf", sys.read("/boot/loader.conf"));
-    super::frame(sys, fam, os, generated, hostname, "bios", storage, boot)
+        .set("loader_conf", sys.read("/boot/loader.conf"))
+        // (It answers where the kernel has efirt.ko loaded.)
+        .set_some(
+            "efibootmgr",
+            (firmware == "uefi")
+                .then(|| sys.run("efibootmgr", &["-v"]))
+                .flatten(),
+        );
+    super::frame(sys, fam, os, generated, hostname, firmware, storage, boot)
 }
 
 #[cfg(test)]
@@ -871,5 +1186,541 @@ mod tests {
         assert_eq!(lost(v.get("storage").unwrap()), []);
         let l = Layout::from_json(v).unwrap();
         assert_eq!(layout_problems(&l).len(), 0);
+    }
+
+    const DISK_GUID: &str = "11111111-2222-3333-4444-555555555555";
+    const ESP_GUID: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+    const UFS1: &str = "9d94ce7c-1ca5-11dc-8817-01301bb8a9f5";
+    const H2: &str = "5cbb9ad1-862d-11dc-a94d-01301bb8a9f5";
+
+    /// A GPT disk of `DragonFly`'s, 16 MiB: entry 1 the ESP, entry 2 the
+    /// disklabel64 of `dfly_disk` (its TYPE given), entry 3 empty, entry 4 a
+    /// UFS and entry 5 a HAMMER2 with no label.
+    fn gpt_disk(label_type: &str) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let mut img = vec![0u8; 16 << 20];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: DISK_GUID,
+                parts: vec![
+                    (crate::parttable::ESP, ESP_GUID, 40, 2047, 0, "EFI"),
+                    (
+                        label_type,
+                        "aaaaaaaa-0000-0000-0000-000000000002",
+                        2048,
+                        16383,
+                        0,
+                        "",
+                    ),
+                    (
+                        "00000000-0000-0000-0000-000000000000",
+                        "00000000-0000-0000-0000-000000000000",
+                        0,
+                        0,
+                        0,
+                        "",
+                    ),
+                    (
+                        UFS1,
+                        "aaaaaaaa-0000-0000-0000-000000000004",
+                        16384,
+                        20479,
+                        0,
+                        "",
+                    ),
+                    (
+                        H2,
+                        "aaaaaaaa-0000-0000-0000-000000000005",
+                        20480,
+                        28671,
+                        0,
+                        "",
+                    ),
+                ],
+            },
+        );
+        let mut put = |at: usize, b: &[u8]| img[at..at + b.len()].copy_from_slice(b);
+        let esp = probe::fat::sample::fat16(2008, 0x1234_5678, "EFI");
+        put(40 * 512, &esp[..esp.len().min(2008 * 512)]);
+        let slice = 1 << 20;
+        put(slice + 512, &0xc446_4c59u32.to_le_bytes());
+        let (ufs, h2) = (
+            probe::ufs::sample::image(""),
+            probe::hammer2::sample::image(),
+        );
+        put(slice + 0x8000, &ufs);
+        put(slice + 0x8000 + 1152 * 1024, &h2);
+        put(16384 * 512, &ufs);
+        put(20480 * 512, &h2);
+        img
+    }
+
+    /// The mounts of `gpt_disk`, fstab's too.
+    const GPT_MOUNTS: &str = "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\n/dev/vbd0s3\t/data\tufs\trw\t2 2\nvbd0s4@BIG\t/big\thammer2\trw\t2 2\n";
+    const EFI: &str = "Boot to FW : false\nBootCurrent: 0001\nBootOrder  : 0007, 0008, 0001\n Boot0007* DragonFly BSD HD(1,GPT,aaaaaaaa-0000-0000-0000-000000000001,0x28,0x7d8)/File(\\EFI\\dfly\\loader.efi)\n                            /dev/vbd0s0:/EFI/dfly/loader.efi (null)\n Boot0008* Old HD(1,GPT,aaaaaaaa-0000-0000-0000-000000000001,0x28,0x7d8)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n+Boot0001* UEFI Misc Device PciRoot(0x0)/Pci(0x3,0x0)\n\n\nUnreferenced Variables:\n Boot0009* Gone HD(1,GPT,aaaaaaaa-0000-0000-0000-000000000001,0x28,0x7d8)/File(\\EFI\\x\\x.efi)\n";
+
+    fn gpt_sys(
+        t: &crate::testutil::Tree,
+        img: Vec<u8>,
+        efi_map: Option<&str>,
+        mounts: &str,
+    ) -> Sys {
+        t.file("/dev/vbd0", img);
+        t.file("/etc/fstab", format!("{mounts}/dev/vbd0s1b\tnone\tswap\tsw\t0\t0\n/dev/vbd0s0\t/boot/efi\tmsdos\trw,noauto\t0\t0\n"));
+        t.file(
+            "/boot/loader.conf",
+            "vfs.root.mountfrom=\"hammer2:vbd0s1d@ROOT\"\n",
+        );
+        let mut r = crate::sys::FakeRunner::default()
+            .with("hostname", "dfly6\n")
+            .with("sysctl -n kern.disks", "vbd0\n")
+            .with(
+                "diskinfo /dev/vbd0",
+                "/dev/vbd0 blksize=512 offset=0x0 size=0x1000000\n",
+            )
+            .with("mount -p", mounts)
+            .with(
+                "disklabel64 -r vbd0s1",
+                LABEL64.split("  e:").next().unwrap(),
+            )
+            .with(
+                "swapctl -l",
+                "Device 512-blocks Used Avail Capacity Priority\n/dev/vbd0s1b 2048 0 2048 0% 0\n",
+            )
+            .with(
+                "dumpfs -m /dev/vbd0s1a",
+                "newfs -b 32768 -f 4096 -s 256 /dev/vbd0s1a\n",
+            )
+            .with(
+                "dumpfs -m /dev/vbd0s3",
+                "newfs -b 32768 -f 4096 -s 512 /dev/vbd0s3\n",
+            )
+            .with(
+                "hammer2 pfs-list /",
+                "Type ClusterId Label\nMASTER 1 LOCAL\nMASTER 2 ROOT\n",
+            )
+            .with(
+                "hammer2 pfs-list /big",
+                "Type ClusterId Label\nMASTER 1 LOCAL\nMASTER 2 BIG\n",
+            )
+            .with("efibootmgr -v", EFI);
+        if let Some(m) = efi_map {
+            r = r.with("sysctl -n machdep.efi_map", m);
+        }
+        Sys::new(t.root(), Box::new(r), true)
+    }
+
+    fn dfly_report(sys: &Sys) -> Value {
+        let os = crate::osrel::parse("ID=dragonfly\nVERSION_ID=6.4\n");
+        report(sys, Family::DragonFly, Some(&os), "x")
+    }
+
+    const UEFI: Option<&str> =
+        Some("\n                   Type     Physical\n     ConventionalMemory 000000000000\n");
+
+    /// The plan of V onto sdq.
+    fn plan(v: &Value, args: &[&str]) -> crate::load::commands::Built {
+        let l = Layout::from_json(v.clone()).unwrap();
+        let mut a = vec!["l.json".to_string()];
+        a.extend(args.iter().map(ToString::to_string));
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&a) else {
+            panic!("{args:?}");
+        };
+        let m = crate::load::target::Mapping {
+            pairs: vec![("vbd0".into(), "sdq".into())],
+            ..Default::default()
+        };
+        crate::load::commands::build(&l, &o, &m)
+    }
+
+    fn text(b: &crate::load::commands::Built) -> String {
+        let cmds = b.stages.iter().flat_map(|(_, c)| c);
+        cmds.map(|c| c.shell() + "\n").collect()
+    }
+
+    /// A GPT disk that starts by UEFI: slices by their entries from 0, the
+    /// disklabel64 in the second, filesystems with no label, the unmounted
+    /// ESP's bytes, and the plan that makes them all under those names.
+    #[test]
+    fn a_gpt_disk_by_uefi_and_its_plan() {
+        let t = crate::testutil::Tree::new("dfly-gpt");
+        let sys = gpt_sys(
+            &t,
+            gpt_disk(crate::parttable::DRAGONFLY_LABEL64),
+            UEFI,
+            GPT_MOUNTS,
+        );
+        let v = dfly_report(&sys);
+        assert_eq!(sys.warnings(), Vec::<String>::new());
+        assert_eq!(v.str_at(&["firmware", "mode"]), Some("uefi"));
+        assert_eq!(v.str_at(&["boot", "loader", "firmware"]), Some("uefi"));
+        assert_eq!(v.str_at(&["boot", "efibootmgr"]), Some(EFI));
+        let disk = v.at(&["storage", "disks", "0"]).unwrap();
+        let names = |k: &str, f: &str| -> Vec<String> {
+            let a = disk.get(k).and_then(Value::as_array).unwrap();
+            a.iter()
+                .map(|p| p.get_str(f).unwrap_or("-").to_string())
+                .collect()
+        };
+        assert_eq!(
+            names("partitions", "name"),
+            ["vbd0s0", "vbd0s1", "vbd0s3", "vbd0s4"]
+        );
+        assert_eq!(
+            names("partitions", "type_name"),
+            [
+                "EFI System",
+                "DragonFly Label64",
+                "DragonFly UFS1",
+                "DragonFly HAMMER2"
+            ]
+        );
+        assert_eq!(
+            names("label_partitions", "name"),
+            ["vbd0s1a", "vbd0s1b", "vbd0s1d"]
+        );
+        let at = |p: &[&str]| disk.at(p).cloned();
+        assert_eq!(
+            at(&["disklabels64", "0", "slice"]).and_then(|x| x.as_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            at(&["label_partitions", "0", "slice"]).and_then(|x| x.as_u64()),
+            Some(1)
+        );
+        // The numbers stay the table's.
+        assert_eq!(
+            at(&["partitions", "3", "number"]).and_then(|x| x.as_u64()),
+            Some(5)
+        );
+        assert!(at(&["partitions", "0", "esp_image"]).is_some());
+        assert_eq!(
+            at(&["partitions", "3", "pfs"]),
+            Some(Value::Arr(vec!["LOCAL".into(), "BIG".into()]))
+        );
+        assert_eq!(
+            v.str_at(&["storage", "fstab", "5", "resolves_to"]),
+            Some("vbd0s0")
+        );
+
+        let b = plan(&v, &[]);
+        assert_eq!(b.problems, Vec::<String>::new());
+        let text = text(&b);
+        for c in [
+            "disklabel64 -R -B sdqs1 ",
+            "newfs -b 32768 -f 4096 /dev/sdqs1a",
+            "newfs_hammer2 -L ROOT /dev/sdqs1d",
+            "newfs -b 32768 -f 4096 /dev/sdqs3",
+            "newfs_hammer2 -L BIG /dev/sdqs4",
+            "mount -t hammer2 -o rw /dev/sdqs1d@ROOT /mnt/bko-target\n",
+            "mount -t hammer2 -o rw /dev/sdqs4@BIG /mnt/bko-target/big",
+            "mount -t ufs -o rw /dev/sdqs3 /mnt/bko-target/data",
+            "the boot code (MBR) was written",
+        ] {
+            assert!(text.contains(c), "{c}: {text}");
+        }
+        assert!(!text.contains("newfs_msdos"), "{text}");
+        assert!(!text.contains("sdqp"), "{text}");
+        // The ESP comes back whole; its mount point's directory isn't hidden.
+        assert!(!text.contains("bko-target/boot/efi"), "{text}");
+        // One boot entry: not the fallback path's, nor one out of BootOrder.
+        assert_eq!(text.matches("efibootmgr -a -c").count(), 2, "{text}");
+        assert!(text.contains("/EFI/dfly/loader.efi"), "{text}");
+        let b = plan(&v, &["--no-nvram"]);
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n.starts_with("--no-nvram: the boot entry \"DragonFly BSD\""))
+        );
+        assert!(!self::text(&b).contains("efibootmgr"));
+    }
+
+    /// By BIOS on a GPT disk (gpt(8)'s way): the label is on a slice of
+    /// another type, and the kernel has no EFI memory map.  A mounted ESP's
+    /// files are in the backup, so its bytes aren't kept.
+    #[test]
+    fn a_gpt_disk_by_bios() {
+        const LABEL32: &str = "9d087404-1ca5-11dc-8817-01301bb8a9f5";
+        let t = crate::testutil::Tree::new("dfly-gpt-bios");
+        let mounts = format!("{GPT_MOUNTS}/dev/vbd0s0\t/boot/efi\tmsdos\trw\t0 0\n");
+        let sys = gpt_sys(&t, gpt_disk(LABEL32), Some(""), &mounts);
+        let v = dfly_report(&sys);
+        assert_eq!(v.str_at(&["firmware", "mode"]), Some("bios"));
+        assert_eq!(v.at(&["boot", "efibootmgr"]), None);
+        let disk = v.at(&["storage", "disks", "0"]).unwrap();
+        assert_eq!(
+            disk.str_at(&["label_partitions", "2", "name"]),
+            Some("vbd0s1d")
+        );
+        assert_eq!(disk.at(&["partitions", "0", "esp_image"]), None);
+        let w = sys.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("/boot/efi (vbd0s0): DragonFly often misreads"));
+        let b = plan(&v, &["--repo", "/r", "--archiver", "/a/rustic-bko"]);
+        assert_eq!(b.problems, Vec::<String>::new());
+        let warns = |n: &String| n.starts_with("WARNING: /boot/efi (vbd0s0)");
+        assert!(b.notes.iter().any(warns), "{:?}", b.notes);
+        let text = text(&b);
+        for c in [
+            // (msdos takes no owner, mode or times on its root.)
+            "[WARN] restore boot/efi: chmod failed.",
+            "disklabel64 -R -B sdqs1 ",
+            "newfs_msdos",
+            "mount -t msdos -o rw /dev/sdqs0 /mnt/bko-target/boot/efi",
+        ] {
+            assert!(text.contains(c), "{c}: {text}");
+        }
+    }
+
+    /// No answer about the firmware: BIOS where no disk has an ESP, else
+    /// unknown, which load refuses.
+    #[test]
+    fn the_firmware_without_an_answer() {
+        let t = crate::testutil::Tree::new("dfly-fw");
+        let sys = gpt_sys(&t, gpt_disk(H2), None, GPT_MOUNTS);
+        let v = dfly_report(&sys);
+        assert_eq!(v.str_at(&["firmware", "mode"]), Some("unknown"));
+        let t = crate::testutil::Tree::new("dfly-fw-mbr");
+        let v = report(
+            &dfly_sys(&t, crate::sys::FakeRunner::default()),
+            Family::DragonFly,
+            None,
+            "x",
+        );
+        assert_eq!(v.str_at(&["firmware", "mode"]), Some("bios"));
+        let evidence = v.str_at(&["boot", "loader", "evidence", "0"]).unwrap();
+        assert!(
+            evidence.starts_with("no machdep.efi_map here"),
+            "{evidence}"
+        );
+    }
+
+    /// An older bko-holt's dump of a GPT disk is refused for what it is, not
+    /// for each filesystem it lacks.
+    #[test]
+    fn an_older_dump_of_a_gpt_disk_is_refused() {
+        let t = crate::testutil::Tree::new("dfly-gpt-old");
+        let sys = gpt_sys(
+            &t,
+            gpt_disk(crate::parttable::DRAGONFLY_LABEL64),
+            UEFI,
+            GPT_MOUNTS,
+        );
+        let mut v = dfly_report(&sys);
+        assert_eq!(
+            layout_problems(&Layout::from_json(v.clone()).unwrap()).len(),
+            0
+        );
+        let d = v.at_mut(&["storage", "disks", "0"]).unwrap();
+        d.put("label_partitions", Vec::<Value>::new());
+        d.put("disklabels64", Vec::<Value>::new());
+        for (i, old) in ["vbd0s1", "vbd0s2", "vbd0s4", "vbd0s5"].iter().enumerate() {
+            let p = d.at_mut(&["partitions", &i.to_string()]).unwrap();
+            p.put("name", *old);
+        }
+        for m in ["0", "1"] {
+            let m = v.at_mut(&["storage", "mounts", m]).unwrap();
+            m.put("device", Value::Null);
+        }
+        let p = layout_problems(&Layout::from_json(v).unwrap());
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].text
+                .starts_with("vbd0: an older bko-holt made this dump"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn efibootmgrs_entries() {
+        let e = boot_entries(EFI);
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert_eq!(
+            e[0],
+            BootEntry {
+                label: "DragonFly BSD".into(),
+                guid: ESP_GUID.into(),
+                file: "\\EFI\\dfly\\loader.efi".into()
+            }
+        );
+    }
+
+    /// The boot entry's script with stand-ins for the system's commands: it
+    /// makes the entry where the firmware lacks it, and only warns when it
+    /// can't.
+    #[test]
+    fn a_boot_entry_is_made_once() {
+        let t = crate::testutil::Tree::new("dfly-entry");
+        let bin = t.root().join("bin");
+        let log = t.root().join("log").display().to_string();
+        let odd = BootEntry {
+            label: "It's \"$x\"".into(),
+            guid: ESP_GUID.into(),
+            file: "\\EFI\\dfly\\loader.efi".into(),
+        };
+        let run = |uefi: &str, has: &str, makes: &str| {
+            std::fs::create_dir_all(&bin).unwrap();
+            let _ = std::fs::remove_file(&log);
+            for (name, text) in [
+                ("sysctl", format!("echo '{uefi}'")),
+                ("kldload", String::new()),
+                (
+                    "mount",
+                    format!("[ \"$1\" = -p ] || echo \"mount $*\" >>'{log}'"),
+                ),
+                ("umount", format!("echo \"umount $*\" >>'{log}'")),
+                (
+                    "efibootmgr",
+                    format!(
+                        "[ \"$1\" != -v ] || {{ echo '{has}'; exit 0; }}; echo \"efibootmgr $*\" >>'{log}'; {makes}"
+                    ),
+                ),
+            ] {
+                use std::os::unix::fs::PermissionsExt;
+                let p = bin.join(name);
+                std::fs::write(&p, format!("#!/bin/sh\n{text}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut c = boot_entry_cmd(&odd, "/EFI/dfly/loader.efi", "/dev/vbd1s0");
+            let mnt = c.argv.iter().position(|a| a.ends_with("/esp")).unwrap();
+            c.argv[mnt] = t.root().join("esp").display().to_string();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let out = std::process::Command::new(&c.argv[0])
+                .args(&c.argv[1..])
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            (
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let esp = t.root().join("esp").display().to_string();
+        let made = format!(
+            "mount -t msdos -o ro /dev/vbd1s0 {esp}\nefibootmgr -a -c -l {esp}/EFI/dfly/loader.efi -L It's \"$x\"\numount {esp}\n"
+        );
+        assert_eq!(
+            run("map", "BootCurrent: 0001", "true"),
+            (made.clone(), String::new())
+        );
+        let entry =
+            format!("Boot0007* a HD(1,GPT,{ESP_GUID},0x28,0x7d8)/File(\\EFI\\dfly\\loader.efi)");
+        assert_eq!(run("map", &entry, "true"), (String::new(), String::new()));
+        let (did, said) = run("", "", "true");
+        assert_eq!(did, "");
+        assert!(
+            said.starts_with("warning: this rescue system was started by BIOS, so"),
+            "{said}"
+        );
+        let (did, said) = run("map", "", "exit 1");
+        assert_eq!(did, made);
+        assert!(said.starts_with("warning: efibootmgr failed, so"), "{said}");
+    }
+
+    /// The system on an MBR disk, its data on a second disk with a GPT: both
+    /// in the dump and the plan.  The dump an older bko-holt made, with the
+    /// data's partition named by its number, is refused though / is whole.
+    #[test]
+    fn an_mbr_system_with_a_gpt_data_disk() {
+        let t = crate::testutil::Tree::new("dfly-two");
+        let mounts = "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\n/dev/vbd1s3\t/data\tufs\trw\t2 2\n";
+        let runner = dfly_runner(&t, crate::sys::FakeRunner::default())
+            .with("sysctl -n kern.disks", "vbd0 vbd1\n")
+            .with(
+                "diskinfo /dev/vbd1",
+                "/dev/vbd1 blksize=512 offset=0x0 size=0x1000000\n",
+            )
+            .with("mount -p", mounts)
+            .with("sysctl -n machdep.efi_map", "\n")
+            .with("dumpfs -m /dev/vbd0s1a", "newfs -b 32768 /dev/vbd0s1a\n")
+            .with("dumpfs -m /dev/vbd1s3", "newfs -b 32768 /dev/vbd1s3\n")
+            .with(
+                "hammer2 pfs-list /",
+                "Type ClusterId Label\nMASTER 2 ROOT\n",
+            );
+        t.file("/dev/vbd1", gpt_disk(crate::parttable::MS_BASIC_DATA));
+        t.file("/etc/fstab", mounts);
+        let mut v = dfly_report(&Sys::new(t.root(), Box::new(runner), true));
+        assert_eq!(
+            v.str_at(&["storage", "mounts", "2", "device"]),
+            Some("vbd1s3")
+        );
+        let two = |v: &Value| {
+            let l = Layout::from_json(v.clone()).unwrap();
+            let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()])
+            else {
+                panic!();
+            };
+            let m = crate::load::target::Mapping {
+                pairs: vec![("vbd0".into(), "sdq".into()), ("vbd1".into(), "sdr".into())],
+                ..Default::default()
+            };
+            crate::load::commands::build(&l, &o, &m)
+        };
+        let b = two(&v);
+        assert_eq!(b.problems, Vec::<String>::new());
+        let text = text(&b);
+        for c in [
+            "newfs_hammer2 -L ROOT /dev/sdqs1d",
+            "newfs -b 32768 /dev/sdrs3",
+            "mount -t ufs -o rw /dev/sdrs3 /mnt/bko-target/data",
+        ] {
+            assert!(text.contains(c), "{c}: {text}");
+        }
+        for (i, old) in ["vbd1s1", "vbd1s2", "vbd1s4", "vbd1s5"].iter().enumerate() {
+            v.at_mut(&["storage", "disks", "1", "partitions", &i.to_string()])
+                .unwrap()
+                .put("name", *old);
+        }
+        v.at_mut(&["storage", "mounts", "2"])
+            .unwrap()
+            .put("device", Value::Null);
+        let p = layout_problems(&Layout::from_json(v).unwrap());
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.starts_with("vbd1: an older bko-holt"), "{p:?}");
+    }
+
+    /// An unmounted ESP too big to keep comes back empty, as nothing puts
+    /// `DragonFly`'s loader there: refused.
+    #[test]
+    fn an_esp_too_big_to_keep() {
+        let t = crate::testutil::Tree::new("dfly-gpt-big");
+        let img = gpt_disk(crate::parttable::DRAGONFLY_LABEL64);
+        let mut v = dfly_report(&gpt_sys(&t, img, UEFI, GPT_MOUNTS));
+        let p = v
+            .at_mut(&["storage", "disks", "0", "partitions", "0"])
+            .unwrap();
+        p.put("esp_image", Value::Null);
+        if let Value::Obj(kv) = p {
+            kv.retain(|(k, _)| k != "esp_image");
+        }
+        p.put("esp_image_too_big", true);
+        let b = plan(&v, &[]);
+        assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+        assert!(b.problems[0].contains("--accept-empty vbd0s0"));
+    }
+
+    /// Names by a disk's serial number: a warning, as another disk has none.
+    #[test]
+    fn serial_names_are_warned_of() {
+        let t = crate::testutil::Tree::new("dfly-gpt-serno");
+        let img = gpt_disk(crate::parttable::DRAGONFLY_LABEL64);
+        let mut v = dfly_report(&gpt_sys(&t, img, UEFI, GPT_MOUNTS));
+        let warns = |v: &Value| {
+            let b = plan(v, &[]);
+            assert_eq!(b.problems, Vec::<String>::new());
+            let n = b.notes.into_iter().find(|n| n.contains("serial number"));
+            n.unwrap_or_default()
+        };
+        assert_eq!(warns(&v), "");
+        v.at_mut(&["storage", "fstab", "1"])
+            .unwrap()
+            .put("spec", "/dev/serno/X1.s1a");
+        assert!(
+            warns(&v).starts_with("WARNING: the source's /etc/fstab names a disk by its serial")
+        );
     }
 }

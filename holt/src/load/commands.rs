@@ -12217,6 +12217,17 @@ impl Builder<'_> {
                     .push(format!("fstab's {file} is on {src}, which isn't restored"));
                 continue;
             };
+            // DragonFly's unmounted ESP, whole from the dump: mounted, it
+            // would hide its mount point's directory, which the backup has.
+            if self.fam == Some(crate::other::Family::DragonFly)
+                && super::unlisted::has_option(e, "noauto")
+                && (self.layout.device(&src)).is_some_and(|v| v.get("esp_image").is_some())
+            {
+                self.notes.push(format!(
+                    "fstab's {file} ({src}) wasn't mounted when the source was dumped: not mounted for the restore"
+                ));
+                continue;
+            }
             // NTFS and exFAT: format leaves the partition empty, so there is
             // nothing to mount, and a mount of it would fail after the
             // disks were written, before the restore (audit r2stacks-2).
@@ -13186,19 +13197,24 @@ impl Builder<'_> {
         with_repo_env(out, &repo_env, repo)
     }
 
-    /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at
-    /// /boot/efi) is mounted in the tree: msdosfs refuses every change to
-    /// its root directory's owner, mode and times (EINVAL, even to what it
-    /// has), which has no directory entry to keep them in, so the archiver's
-    /// strict exit fails on those three alone.  Such a root shows what its
-    /// mount options give it, the source's as well.  The restore passes when
-    /// its only errors are those, and fails as before otherwise.
+    /// The restore on a system whose msdosfs (FreeBSD's FAT, `DragonFly`'s
+    /// msdos: the ESP at /boot/efi) is mounted in the tree: msdosfs refuses
+    /// every change to its root directory's owner, mode and times (EINVAL,
+    /// even to what it has), which has no directory entry to keep them in, so
+    /// the archiver's strict exit fails on those three alone.  Such a root
+    /// shows what its mount options give it, the source's as well.  The
+    /// restore passes when its only errors are those, and fails as before
+    /// otherwise.
     fn msdosfs_roots_spared(&self, restore: Cmd) -> Vec<Cmd> {
+        let fat = match self.fam {
+            Some(crate::other::Family::DragonFly) => "msdos",
+            _ => "msdosfs",
+        };
         let roots: Vec<String> = self
             .layout
             .arr(&["storage", "fstab"])
             .iter()
-            .filter(|e| s(e, "type").as_deref() == Some("msdosfs") && s(e, "resolves_to").is_some())
+            .filter(|e| s(e, "type").as_deref() == Some(fat) && s(e, "resolves_to").is_some())
             .filter_map(|e| {
                 let f = s(e, "file")?;
                 Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))

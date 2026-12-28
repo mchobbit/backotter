@@ -547,6 +547,9 @@ fn boot_mode_here(sys: &Sys) -> Option<&'static str> {
                 "bios"
             }
         }),
+        Some(Family::DragonFly) => {
+            crate::other::dfly::by_uefi(sys).map(|u| if u { "uefi" } else { "bios" })
+        }
         Some(Family::Illumos) => sys.run("prtconf", &["-v"]).map(|t| {
             if t.contains("efi-systab") {
                 "uefi"
@@ -577,7 +580,8 @@ pub(crate) fn efivars_here(sys: &Sys) -> Option<bool> {
             }
         }
         // FreeBSD's efibootmgr writes them through the kernel's EFI runtime.
-        Some(Family::FreeBsd) => boot_mode.map(|m| m == "uefi"),
+        // (DragonFly's too.)
+        Some(Family::FreeBsd | Family::DragonFly) => boot_mode.map(|m| m == "uefi"),
         // load writes none elsewhere.
         Some(_) => Some(false),
     }

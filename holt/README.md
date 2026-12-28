@@ -168,6 +168,12 @@ bko-holt load layout.json --map vda=/dev/sdb --fit-largest 5   # onto a smaller 
 bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a bigger disk
 ```
 
+`dump` takes every disk it finds, a backup drive or rescue stick that is
+plugged in too, and `load` then wants a disk for each: it refuses before it
+writes anything.  Name the system's own disks with `--only-disk` (or the others
+with `--exclude-disk`) when you make the dump; once the PC is dead it is too
+late for that.
+
 `dump` refuses to run (exit 3) on a system it doesn't support, and `load`
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:
@@ -389,6 +395,16 @@ what they printed (disklabel -R, disklabel64 -R -B, newfs, newfs_hammer2,
 mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
 (installboot, makebootable), and restores with rustic-bko built for that
 system.
+
+On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
+firmware, as it does on Linux.  A PC without an entry for the restored EFI
+partition starts its `EFI/BOOT/BOOTX64.EFI`, which their installers write; if
+the backup has none, the boot stage warns and gives the `efibootmgr` command.
+`load --erase` there also clears the last MiB of the disk and of each new
+partition, where ZFS, GELI and GEOM keep labels: without that, an old pool
+or an old request for a passphrase came back with the new system.  A ZFS
+encryption root gets its own `keylocation` again; if the key file in the
+backup isn't the key given with `--key-file`, the boot stage warns.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
@@ -933,16 +949,20 @@ lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
 LVM (on it, or inside LUKS on it): the new extents all go to one logical
 volume, the root's (else the largest), and its filesystem grows with it.
 
-On Linux `load` also holds what the live system needs to what a btrfs or ZFS
-pool made here can hold (`src/load/space.rs`).  `dump` records how much each
+On Linux, and for ZFS on FreeBSD and MidnightBSD, `load` also holds what the
+live system needs to what a btrfs or ZFS pool made here can hold
+(`src/load/space.rs`).  `dump` records how much each
 btrfs subvolume and ZFS dataset holds, in 60 seconds at most
 (`src/btrfs_sizes.rs`).  Where files that were compressed on the source can't
 fit a disk where nothing compresses them, `load` refuses before it erases
 anything; but only if the backup's own list of files says so too, and never
 for a dump without the figures.  Reading that list takes 2 minutes at most; if
 it isn't done then, `load` warns and goes on.  `--no-space-check` makes the
-refusal a warning.  It warns too when the live system may not fit, and names the
-btrfs snapshots that may be missing at the end: they alone never stop a restore.
+refusal a warning.  Copies whose blocks the source shared (`cp` on btrfs, or
+on ZFS 2.3 and later; a ZFS clone) are written out in full, so a system that
+has many may not fit a disk of the same size.  It warns too when the live
+system may not fit, and names the btrfs snapshots that may be missing at the
+end: they alone never stop a restore.
 
 ## Reporting a bug
 

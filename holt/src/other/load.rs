@@ -1384,7 +1384,7 @@ impl Builder<'_> {
             Some(Family::Haiku) => mkfs_haiku_fat(dev, c, &part),
             _ => {
                 return vec![Cmd {
-                    argv: newfs_msdos(dev, c),
+                    argv: newfs_msdos(dev, c, self.fam),
                     why: Some(why),
                     ..Cmd::default()
                 }];
@@ -1500,8 +1500,12 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {snap} ] || {{ touch -r {top} {r} && rmdir {snap} && touch -r {r} {top}; }}")]).why(format!("{file} had no .snap on the source (its directory's times kept)")));
             }
         }
+        out.extend(self.zfs_key_file_checks(&t).into_iter().map(Cmd::key_step));
         if let Some(c) = self.cache_rewrite() {
             out.push(c);
+        }
+        if fam == Family::FreeBsd {
+            out.extend(self.freebsd_efi_check());
         }
         if matches!(fam, Family::NetBsd | Family::OpenBsd) {
             out.extend(self.labelled_boot(fam));
@@ -1540,6 +1544,40 @@ impl Builder<'_> {
                 .why("this restore's log, on the restored system"),
         );
         out
+    }
+
+    /// A UEFI source's ESPs, once their files are back: a warning where no
+    /// firmware would start them.  load makes no firmware entry on `FreeBSD`
+    /// (Linux's does), so a PC that has none for the ESP starts only its
+    /// EFI/BOOT/BOOTX64.EFI, which the installer writes beside its own
+    /// EFI/freebsd/loader.efi, but an ESP needn't have.
+    fn freebsd_efi_check(&self) -> Option<Cmd> {
+        if self.layout.v.at(&["firmware", "mode"]).and_then(Value::as_str) != Some("uefi") {
+            return None;
+        }
+        let t = self.opts.target.trim_end_matches('/');
+        let mut args: Vec<String> = Vec::new();
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let (Some(file), Some(src)) = (s(e, "file"), s(e, "resolves_to")) else {
+                continue;
+            };
+            let p = self.layout.device(&src);
+            let is_esp = p.and_then(|v| s(v, "type")).is_some_and(|ty| ty.eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
+            let Some(node) = self.names.dev(&src).filter(|_| is_esp && crate::load::commands::safe_target_subpath(&file)) else {
+                continue;
+            };
+            args.extend([
+                format!("{t}{file}"),
+                node.trim_start_matches("/dev/").to_string(),
+                p.and_then(|v| s(v, "uuid")).unwrap_or_default(),
+            ]);
+        }
+        (!args.is_empty()).then(|| {
+            Cmd::script(FREEBSD_EFI, &args)
+                .warns()
+                .may_lack(&["efibootmgr"])
+                .why("whether a PC's firmware can start this: by EFI/BOOT on the ESP, or an entry it has for it")
+        })
     }
 
     /// The restored system's zpool.cache files (/etc/zfs's, /boot/zfs's,
@@ -1842,12 +1880,19 @@ fn cache_pools(
     }
 }
 
+/// `freebsd_efi_check`: for each ESP, $1 its directory, $2 its partition and $3
+/// that's GUID.  Silent where there is no loader to start.
+const FREEBSD_EFI: &str = r#"d=$1 p=$2; while [ $# -ge 3 ]; do for f in "$1"/[Ee][Ff][Ii]/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt]*.[Ee][Ff][Ii]; do [ ! -f "$f" ] || exit 0; done; [ -z "$3" ] || ! efibootmgr -v 2>/dev/null | grep -qiF "$3" || exit 0; shift 3; done; l=$(cd "$d" && find . -type f -name '[Ll][Oo][Aa][Dd][Ee][Rr]*.[Ee][Ff][Ii]' | head -n 1); [ -n "$l" ] || exit 0; echo "warning: this PC's firmware won't start the restored system by itself: its EFI partition ($p) has no EFI/BOOT/BOOTX64.EFI, and the firmware no entry for it. Make one, from this rescue system with that partition mounted: efibootmgr -a -c -l $p:${l#.} -L FreeBSD" >&2"#;
+
 /// `newfs_msdos`'s words for FAT content C on DEV (FreeBSD, NetBSD,
 /// OpenBSD and `DragonFly` read them alike): the source's FAT size, volume
 /// ID, label, cluster size and media byte (the dump's hex text, read as
 /// Linux's mkfs.fat -M reads it: `RustAudit1` H7-09; `newfs_msdos` -m takes
-/// 0x hex).
-fn newfs_msdos(dev: &str, c: &Value) -> Vec<String> {
+/// 0x hex).  FreeBSD's (FAM) is told the reserved sectors, the number of FATs
+/// and, for FAT12 and FAT16, the root directory's entries too: without -r it
+/// takes as many as align the clusters, 30 where `MidnightBSD`'s installer had
+/// 1 (the X13, 2026-12-28).  The other BSDs' take the same letters, untried.
+fn newfs_msdos(dev: &str, c: &Value, fam: Option<Family>) -> Vec<String> {
     let mut a = vec!["newfs_msdos".to_string()];
     if let Some(b) = c.get("fat_bits").and_then(Value::as_u64) {
         a.extend(["-F".into(), b.to_string()]);
@@ -1871,6 +1916,19 @@ fn newfs_msdos(dev: &str, c: &Value) -> Vec<String> {
     }
     if let Some(m) = c.get_u64_lenient("media") {
         a.extend(["-m".into(), format!("0x{m:02x}")]);
+    }
+    if fam == Some(Family::FreeBsd) {
+        let fat32 = num(c, "fat_bits") == Some(32);
+        for (k, f) in [("reserved_sectors", "-r"), ("fats", "-n"), ("root_entries", "-e")] {
+            // (FAT32 has no fixed root directory: 0 entries.)
+            // Nor does it take fewer than 3 reserved sectors for FAT32 ("too few
+            // reserved sectors (need 3 have 2)"), which would stop the restore
+            // after the erase: without -r it takes 32.
+            let least = if k == "reserved_sectors" && fat32 { 3 } else { 1 };
+            if let Some(n) = num(c, k).filter(|&n| n >= least && !(fat32 && k == "root_entries")) {
+                a.extend([f.into(), n.to_string()]);
+            }
+        }
     }
     a.push(dev.to_string());
     a
@@ -3151,20 +3209,80 @@ mod tests {
     fn newfs_msdos_keeps_the_sources_media_byte() {
         let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001", "cluster_size": 512, "bytes_per_sector": 512, "media": "0xf0"}"#).unwrap();
         assert_eq!(
-            newfs_msdos("/dev/vtbd0p1", &c).join(" "),
+            newfs_msdos("/dev/vtbd0p1", &c, None).join(" "),
             "newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 /dev/vtbd0p1"
         );
         let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "media": 248}"#).unwrap();
         assert_eq!(
-            newfs_msdos("/dev/dk0", &c).join(" "),
+            newfs_msdos("/dev/dk0", &c, None).join(" "),
             "newfs_msdos -F 16 -m 0xf8 /dev/dk0"
         );
         let c =
             crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001"}"#).unwrap();
         assert_eq!(
-            newfs_msdos("/dev/vtbd0p1", &c).join(" "),
+            newfs_msdos("/dev/vtbd0p1", &c, None).join(" "),
             "newfs_msdos -F 32 -I 0xBC000001 /dev/vtbd0p1"
         );
+    }
+
+    /// `MidnightBSD`'s installer's ESP as the X13's dump has it (2026-12-28):
+    /// told only its size, `newfs_msdos` chose other reserved sectors.
+    #[test]
+    fn newfs_msdos_keeps_the_reserved_sectors_on_freebsd() {
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "uuid": "E9D5-081D", "label": null, "bytes_per_sector": 512, "sectors_per_cluster": 32, "cluster_size": 16384, "reserved_sectors": 1, "fats": 2, "media": "0xf0", "root_entries": 512}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
+            "newfs_msdos -F 16 -I 0xE9D5081D -c 32 -m 0xf0 -r 1 -n 2 -e 512 /dev/nda0p1"
+        );
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "cluster_size": 512, "bytes_per_sector": 512, "reserved_sectors": 32, "fats": 2, "root_entries": 0}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
+            "newfs_msdos -F 32 -c 1 -r 32 -n 2 /dev/nda0p1"
+        );
+        // What FreeBSD's refuses for FAT32 (15.2, on the X13), and what it takes.
+        for (n, r) in [(1, ""), (2, ""), (3, "-r 3 ")] {
+            let c = crate::json::parse(&format!(r#"{{"type": "vfat", "fat_bits": 32, "reserved_sectors": {n}, "fats": 2}}"#)).unwrap();
+            assert_eq!(
+                newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
+                format!("newfs_msdos -F 32 {r}-n 2 /dev/nda0p1")
+            );
+        }
+    }
+
+    /// The boot stage's word on an ESP no firmware would start: silent with
+    /// EFI/BOOT there, in any case, or a firmware entry for its GUID.
+    #[test]
+    fn an_esp_no_firmware_would_start_is_said() {
+        let t = std::env::temp_dir().join(format!("bko-bsd-efi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        for d in ["a/efi/freebsd", "b/EFI/Boot", "c"] {
+            std::fs::create_dir_all(t.join(d)).unwrap();
+        }
+        std::fs::write(t.join("a/efi/freebsd/loader.efi"), "x").unwrap();
+        std::fs::write(t.join("b/EFI/Boot/bootx64.efi"), "x").unwrap();
+        let tool = t.join("bin/efibootmgr");
+        std::fs::write(&tool, "#!/bin/sh\necho ' Boot0001* FreeBSD HD(1,GPT,cc06ee16-0258-11f2-9483-84a9389f6652,0x28,0x82000)'\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", t.join("bin").display(), std::env::var("PATH").unwrap());
+        let said = |esps: &[(&str, &str)]| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", FREEBSD_EFI, "sh"]).env("PATH", &path);
+            for (d, guid) in esps {
+                c.arg(t.join(d)).args(["nda0p1", guid]);
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success());
+            String::from_utf8(o.stderr).unwrap()
+        };
+        let w = said(&[("a", "11111111-0258-11f2-9483-84a9389f6652")]);
+        assert!(w.starts_with("warning: ") && w.ends_with("efibootmgr -a -c -l nda0p1:/efi/freebsd/loader.efi -L FreeBSD\n"), "{w}");
+        assert_eq!(said(&[("a", "CC06EE16-0258-11F2-9483-84A9389F6652")]), "");
+        // (No loader at all: nothing to make an entry for.)
+        assert_eq!(said(&[("c", "11111111-0258-11f2-9483-84a9389f6652")]), "");
+        assert_eq!(said(&[("b", "11111111-0258-11f2-9483-84a9389f6652")]), "");
+        assert_eq!(said(&[("a", "11111111-0258-11f2-9483-84a9389f6652"), ("b", "2222")]), "");
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     /// `OmniOS`' and `OpenIndiana`'s ESP (the corpus dumps' content): mkfs -F

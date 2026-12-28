@@ -41,6 +41,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "diskinfo",
     "dkctl",
     "dmsetup",
+    "efibootmgr",
     "fdisk",
     "find",
     "findmnt",

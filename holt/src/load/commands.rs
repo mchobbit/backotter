@@ -4150,7 +4150,7 @@ pub(crate) fn zvols_of(layout: &Layout, pool: &str) -> Vec<(String, String)> {
 }
 
 /// Dataset properties `zfs create -o` can't take.
-const DS_PROPS_SKIP: [&str; 7] = [
+const DS_PROPS_SKIP: [&str; 9] = [
     "pbkdf2salt",
     "objsetid",
     "guid",
@@ -4158,6 +4158,12 @@ const DS_PROPS_SKIP: [&str; 7] = [
     "keystatus",
     "encryptionroot",
     "mounted",
+    // How many file systems and snapshots there are, which zfs keeps on every
+    // dataset once a `filesystem_limit` or `snapshot_limit` is set anywhere
+    // above it, and lists as its own (source `local`): zfs refuses a create
+    // that names them.
+    "filesystem_count",
+    "snapshot_count",
 ];
 
 /// An LVM metadata value in its text format.

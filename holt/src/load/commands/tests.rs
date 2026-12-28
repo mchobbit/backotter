@@ -25182,3 +25182,62 @@ fn grubs_files_get_their_metadata_back_after_grub_install() {
         assert_eq!((atimes[0] + 1, back + 1), (keep, atimes[1]), "{name}: {bt:#?}");
     }
 }
+
+/// The dump of corpus freebsd15 (ZFS root) with MORE: what is mounted where,
+/// and datasets like its zroot/home but for some fields.
+fn freebsd_zfs_with(mounts: &[(&str, &str)], datasets: &[(&str, &[(&str, &str)], &[(&str, &str)])]) -> Value {
+    let mut v = corpus_value("freebsd15");
+    let all = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let home = all.iter().find(|d| s(d, "name").as_deref() == Some("zroot/home")).unwrap().clone();
+    for (name, fields, props) in datasets {
+        let mut d = home.clone();
+        d.put("name", *name);
+        for (k, x) in *fields {
+            d.put(k, x.parse::<u64>().map_or_else(|_| Value::from(*x), Value::UInt));
+        }
+        let mut own = crate::json::Obj::new();
+        for (k, x) in *props {
+            own.put(k, crate::json::Obj::new().set("value", *x).set("source", "local"));
+        }
+        d.put("properties", own);
+        all.push(d);
+    }
+    let ms = at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap();
+    for (at, ds) in mounts {
+        ms.push(crate::json::Obj::new().set("target", *at).set("source", *ds).set("fstype", "zfs").set("options", "rw").build());
+    }
+    v
+}
+
+fn freebsd_plan(v: &Value) -> Built {
+    let a = ["l.json", "--repo", "/r", "--password-file", "/p"].map(str::to_string);
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: vec![("vtbd0".into(), "vtbd4".into())],
+        ..Mapping::default()
+    };
+    build(&Layout::from_json(v.clone()).unwrap(), &o, &m)
+}
+
+fn words(b: &Built, stage: Stage) -> String {
+    b.stage(stage).iter().map(|c| c.argv.join(" ")).collect::<Vec<_>>().join("\n")
+}
+
+/// BSD night Z, 2026-12-28: a `filesystem_limit` set anywhere has zfs keep
+/// `filesystem_count` and `snapshot_count` on every dataset, listed as set
+/// there: `zfs create` refused them, after the wipe ("'filesystem_count' is
+/// readonly").
+#[test]
+fn zfs_counts_of_a_limit_are_not_set() {
+    let v = freebsd_zfs_with(&[], &[(
+        "zroot/lim",
+        &[("mountpoint", "/zroot/lim")],
+        &[("filesystem_limit", "5"), ("filesystem_count", "0"), ("snapshot_limit", "7"), ("snapshot_count", "2")],
+    )]);
+    let f = words(&freebsd_plan(&v), Stage::Format);
+    let l = f.lines().find(|l| l.ends_with(" zroot/lim")).unwrap();
+    assert_eq!(l, "zfs create -u -o filesystem_limit=5 -o snapshot_limit=7 zroot/lim");
+}
+

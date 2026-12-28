@@ -284,6 +284,93 @@ enum Kind {
 struct Source<'a>(&'a Backup);
 
 impl Source<'_> {
+    /// Mondo's record NAME.  WHAT it is called if it can't be read.
+    fn record<T>(&self, name: &str, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+        small(self.0.records.get(name), what, f)
+    }
+
+    fn file<T>(&self, path: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+        small(self.0.files.get(path), &format!("/{path}"), f)
+    }
+
+    fn shell(&self, path: &str) -> Found<Shell> {
+        self.file(path, |text| conf::shell(&format!("/{path}"), text))
+    }
+
+    /// What is at PATH, a link or a damaged file too.
+    fn there(&self, path: &str) -> Option<&Small> {
+        self.0.files.get(path).filter(|f| **f != Small::Absent)
+    }
+
+    /// The first of PATHS that is a file.  A symbolic link leads to the
+    /// other; one that can't be read does not.
+    fn first<T>(&self, paths: [&str; 2], f: impl Fn(&str, &[u8]) -> Parsed<T>) -> Found<T> {
+        // autorewritten
+        let mut none = Found::Absent;
+        for path in paths {
+            let what = format!("/{path}");
+            match self.there(path) {
+                None => {}
+                // Not the same as nothing there.
+                Some(file) if is_link(file) => {
+                    let why = format!("{IS_LINK}, and what it leads to isn't in the backup");
+                    none = Found::Bad(Bad::Unreadable { what, why });
+                }
+                Some(_) => return self.file(path, |text| f(&what, text)),
+            }
+        }
+        none
+    }
+
+    /// Every file read below DIR, by its name there.
+    fn below<T>(
+        &self,
+        dir: &str,
+        f: impl Fn(&str, &[u8]) -> Parsed<T>,
+    ) -> BTreeMap<String, Found<T>> {
+        // autorewritten
+        let named = |path: &String| {
+            let name = path.strip_prefix(dir)?;
+            Some((name.to_owned(), self.file(path, |text| f(name, text))))
+        };
+        self.0.files.keys().filter_map(named).collect()
+    }
+}
+
+fn is_link(file: &Small) -> bool {
+    matches!(file, Small::Unreadable(why) if why == IS_LINK)
+}
+
+type Parsed<T> = Result<T, NotUnderstood>;
+
+fn from<T>(parsed: Parsed<T>) -> Found<T> {
+    match parsed {
+        Ok(value) => Found::Here(value),
+        Err(e) => Found::Bad(Bad::NotUnderstood(e)),
+    }
+}
+
+fn small<T>(file: Option<&Small>, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+    match file {
+        None | Some(Small::Absent) => Found::Absent,
+        Some(Small::Bytes(text)) => from(f(text)),
+        Some(Small::Unreadable(why)) => Found::Bad(Bad::Unreadable {
+            what: what.into(),
+            why: why.clone(),
+        }),
+    }
+}
+
+/// What F makes of a SECTION of Mondo's log.
+pub(super) fn parsed<T>(section: &Found<Vec<u8>>, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
+    match section {
+        Found::Here(text) => from(f(text)),
+        Found::Absent => Found::Absent,
+        Found::Bad(bad) => Found::Bad(bad.clone()),
+    }
+}
+
+impl Source<'_> {
     /// Mondo's own records first of all: a layout is of no other backup.
     /// Each has its length before it, as 8 bytes, the highest first; one
     /// that isn't there has length 0.
@@ -298,38 +385,6 @@ impl Source<'_> {
             all.extend(bytes);
         }
         sha256::hex(&all)
-    }
-
-    fn record<T>(&self, name: &str, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
-        small(self.0.records.get(name), what, f)
-    }
-
-    fn file<T>(&self, path: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
-        small(self.0.files.get(path), &format!("/{path}"), f)
-    }
-
-    fn shell(&self, path: &str) -> Found<Shell> {
-        self.file(path, |t| conf::shell(&format!("/{path}"), t))
-    }
-
-    /// The first of PATHS that is a file.  A symbolic link leads to the
-    /// other; one that can't be read does not.
-    fn first<T>(&self, paths: [&str; 2], f: impl Fn(&str, &[u8]) -> Parsed<T>) -> Found<T> {
-        let mut link = None;
-        for path in paths {
-            match self.0.files.get(path) {
-                None | Some(Small::Absent) => {}
-                Some(Small::Unreadable(why)) if why == IS_LINK => link = Some(path),
-                Some(_) => return self.file(path, |t| f(&format!("/{path}"), t)),
-            }
-        }
-        // Not the same as nothing there.
-        link.map_or(Found::Absent, |path| {
-            Found::Bad(Bad::Unreadable {
-                what: format!("/{path}"),
-                why: format!("{IS_LINK}, and what it leads to isn't in the backup"),
-            })
-        })
     }
 
     /// The second copy of what was taken from another file is only missed if
@@ -436,19 +491,6 @@ impl Source<'_> {
             return (found, None);
         }
         (other, Some(why))
-    }
-
-    /// Every file read below DIR, by its name there.
-    fn below<T>(
-        &self,
-        dir: &str,
-        f: impl Fn(&str, &[u8]) -> Parsed<T>,
-    ) -> BTreeMap<String, Found<T>> {
-        let files = self.0.files.iter();
-        let names = files.filter_map(|(path, _)| Some((path, path.strip_prefix(dir)?)));
-        names
-            .map(|(path, n)| (n.to_owned(), self.file(path, |t| f(n, t))))
-            .collect()
     }
 
     /// Only `system` asks for them.
@@ -563,31 +605,6 @@ impl Source<'_> {
             .iter()
             .filter_map(|m| esps.remove(m))
             .collect()
-    }
-}
-
-type Parsed<T> = Result<T, NotUnderstood>;
-
-fn from<T>(parsed: Parsed<T>) -> Found<T> {
-    parsed.map_or_else(|e| Found::Bad(Bad::NotUnderstood(e)), Found::Here)
-}
-
-fn small<T>(file: Option<&Small>, what: &str, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
-    match file {
-        None | Some(Small::Absent) => Found::Absent,
-        Some(Small::Bytes(b)) => from(f(b)),
-        Some(Small::Unreadable(why)) => Found::Bad(Bad::Unreadable {
-            what: what.into(),
-            why: why.clone(),
-        }),
-    }
-}
-
-pub(super) fn parsed<T>(section: &Found<Vec<u8>>, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Found<T> {
-    match section {
-        Found::Here(text) => from(f(text)),
-        Found::Absent => Found::Absent,
-        Found::Bad(b) => Found::Bad(b.clone()),
     }
 }
 

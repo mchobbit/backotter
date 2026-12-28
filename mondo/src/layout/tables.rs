@@ -508,13 +508,10 @@ pub fn df_inodes(text: &[u8]) -> Result<Vec<InodeRow>, NotUnderstood> {
 pub fn partitions(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
     let what = "the log's partitions section";
     let header = ["major", "minor", "#blocks", "name"];
-    proc_rows(what, text, &header, |w| {
-        let [major, minor, kib, name] = w else {
-            return None;
-        };
-        (major.parse::<u32>().is_ok() && minor.parse::<u32>().is_ok())
-            .then(|| Some(((*name).into(), kib.parse().ok()?)))
-            .flatten()
+    proc_rows(what, text, header, |[major, minor, kib, name]| {
+        let numbered = major.parse::<u32>().is_ok() && minor.parse::<u32>().is_ok();
+        let kib = kib.parse().ok()?;
+        numbered.then(|| (name.into(), kib))
     })
 }
 
@@ -522,67 +519,77 @@ pub fn partitions(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
 ///
 /// As `fstab`.
 pub fn swaps(text: &[u8]) -> Result<Vec<Swap>, NotUnderstood> {
+    // autorewritten
     let what = "the log's swaps section";
     let header = ["Filename", "Type", "Size", "Used", "Priority"];
-    let mut all = proc_rows(what, text, &header, |w| {
-        let [path, kind @ ("partition" | "file"), kib, _used, _priority] = w else {
+    let all = proc_rows(what, text, header, |[path, kind, kib, _used, _priority]| {
+        if !matches!(kind, "partition" | "file") {
             return None;
-        };
+        }
         Some(Swap {
             path: unescape(path)?,
-            kind: (*kind).into(),
+            kind: kind.into(),
             kib: kib.parse().ok()?,
         })
     })?;
     // The kernel has each once.
-    let mut before = Vec::new();
-    all.retain(|s| {
-        let new = !before.contains(s);
-        before.push(s.clone());
-        new
-    });
-    Ok(all)
-}
-
-/// The rows below HEADER, by their words.
-fn proc_rows<T>(
-    what: &str,
-    text: &[u8],
-    header: &[&str],
-    f: impl Fn(&[&str]) -> Option<T>,
-) -> Result<Vec<T>, NotUnderstood> {
     let mut out = Vec::new();
-    let mut below = false;
-    for row in lines(what, text) {
-        let (n, line) = row?;
-        let words: Vec<_> = line.split_ascii_whitespace().collect();
-        if words.is_empty() {
-            continue;
-        }
-        if below {
-            out.push(f(&words).ok_or_else(|| bad(what, n, line))?);
-        } else if words == header {
-            below = true;
-        } else {
-            return Err(bad(what, n, line));
+    for swap in all {
+        if !out.contains(&swap) {
+            out.push(swap);
         }
     }
+    Ok(out)
+}
+
+/// The rows below HEADER, as F takes their words: as many as HEADER has.
+fn proc_rows<T, const N: usize>(
+    what: &str,
+    text: &[u8],
+    header: [&str; N],
+    f: impl Fn([&str; N]) -> Option<T>,
+) -> Result<Vec<T>, NotUnderstood> {
+    // autorewritten
+    let blank = |line: &str| line.trim_ascii_start().is_empty();
+    let mut rows = lines(what, text).filter(|row| !matches!(row, Ok((_, l)) if blank(l)));
+    if let Some((n, first)) = rows.next().transpose()? {
+        if words(first) != Some(header) {
+            return Err(bad(what, n, first));
+        }
+    }
+    let mut out = Vec::new();
+    for row in rows {
+        let (n, line) = row?;
+        let row = words(line).and_then(&f);
+        out.push(row.ok_or_else(|| bad(what, n, line))?);
+    }
     few(what, out)
+}
+
+/// The words of LINE, if there are N.
+fn words<const N: usize>(line: &str) -> Option<[&str; N]> {
+    let mut words = line.split_ascii_whitespace();
+    let mut out = [""; N];
+    for word in &mut out {
+        *word = words.next()?;
+    }
+    words.next().is_none().then_some(out)
 }
 
 /// # Errors
 ///
 /// It is too short to be one.
 pub fn mbr(bytes: &[u8]) -> Result<Mbr, NotUnderstood> {
-    let (Some(signature), Some(core)) = (bytes.get(440..444), bytes.get(0x5c..0x64)) else {
+    // autorewritten
+    let signature = bytes.get(440..).and_then(<[u8]>::first_chunk);
+    let core_sector = bytes.get(0x5c..).and_then(<[u8]>::first_chunk);
+    let (Some(signature), Some(core_sector)) = (signature, core_sector) else {
         let text = format!("it has {} bytes", bytes.len());
         return Err(bad("BOOTLOADER.MBR", 0, text));
     };
-    let number = |b: &[u8]| b.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
-    let signature = signature.iter().rev();
     Ok(Mbr {
-        signature: signature.fold(0, |n, &b| n << 8 | u32::from(b)),
-        core_sector: number(core),
+        signature: u32::from_le_bytes(*signature),
+        core_sector: u64::from_le_bytes(*core_sector),
         grub: bytes.windows(4).any(|w| w == b"GRUB"),
     })
 }

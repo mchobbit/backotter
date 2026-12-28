@@ -75,14 +75,6 @@ pub const LAYOUTS: &[Layout] = &[
 /// change the layout.
 pub const NATIVE: &[(&str, Option<&str>, &str, &str)] = &[];
 
-/// Where the layout set now came from, for the keyboard line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum From {
-    Default,
-    Backup(String),
-    Chosen,
-}
-
 /// An XKB layout and variant as the dump gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xkb {
@@ -457,6 +449,14 @@ pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Moved {
     out
 }
 
+/// Where the layout set now came from, for the keyboard line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum From {
+    Default,
+    Backup(String),
+    Chosen,
+}
+
 /// The keyboard as it is now.
 #[derive(Clone, Debug)]
 pub struct Keyboard {
@@ -490,12 +490,11 @@ pub const CKBCOMP: &str = "ckbcomp";
 pub const LOADKEYS: &str = "loadkeys";
 
 pub fn ckbcomp_args(x: &Xkb) -> Vec<String> {
-    let mut a = vec!["-layout".to_string(), x.layout.clone()];
-    if let Some(v) = &x.variant {
-        a.push("-variant".to_string());
-        a.push(v.clone());
+    let mut args = vec!["-layout".to_string(), x.layout.clone()];
+    if let Some(variant) = &x.variant {
+        args.extend(["-variant".to_string(), variant.clone()]);
     }
-    a
+    args
 }
 
 #[cfg(test)]

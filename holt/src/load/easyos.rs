@@ -728,8 +728,8 @@ impl Builder<'_> {
         out
     }
 
-    /// The check of the restored tree (`check_script`), whose failure is
-    /// said and stops nothing.
+    /// The check of the restored tree (`check_script`).  Its failure ends the
+    /// boot stage.
     fn easyos_check(&mut self, e: &Value) -> Cmd {
         // autorewritten
         let w = want(e);

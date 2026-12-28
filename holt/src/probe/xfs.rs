@@ -13,6 +13,7 @@ use super::Content;
 use crate::bytes::{ByteSource, be16, be32, be64, sub, u8_at, uuid};
 use crate::json::Obj;
 
+/// The version number's flags, above its low four bits.
 const VERSION_BITS: &[(u16, &str)] = &[
     (0x0010, "attr"),
     (0x0020, "nlink"),
@@ -27,6 +28,7 @@ const VERSION_BITS: &[(u16, &str)] = &[
     (0x4000, "asciici"),
     (0x8000, "morebits"),
 ];
+/// More of them, for which the version number had no room.
 const FEATURES2: &[(u32, &str)] = &[
     (0x0002, "lazysbcount"),
     (0x0008, "attr2"),
@@ -35,6 +37,8 @@ const FEATURES2: &[(u32, &str)] = &[
     (0x0100, "crc"),
     (0x0200, "ftype"),
 ];
+// The rest are v5's, by what a kernel that doesn't know the feature mustn't
+// do: write to the filesystem, mount it at all, or replay its log.
 const RO_COMPAT: &[(u32, &str)] = &[
     (0x1, "finobt"),
     (0x2, "rmapbt"),
@@ -42,27 +46,30 @@ const RO_COMPAT: &[(u32, &str)] = &[
     (0x8, "inobtcount"),
 ];
 const INCOMPAT: &[(u32, &str)] = &[
-    (0x01, "ftype"),
-    (0x02, "sparse"),
-    (0x04, "meta_uuid"),
-    (0x08, "bigtime"),
-    (0x10, "needsrepair"),
-    (0x20, "nrext64"),
-    (0x40, "exchange"),
-    (0x80, "parent"),
+    (0x001, "ftype"),
+    (0x002, "sparse"),
+    (0x004, "meta_uuid"),
+    (0x008, "bigtime"),
+    (0x010, "needsrepair"),
+    (0x020, "nrext64"),
+    (0x040, "exchange"),
+    (0x080, "parent"),
     (0x100, "metadir"),
 ];
 const LOG_INCOMPAT: &[(u32, &str)] = &[(0x1, "xattrs")];
 
+/// Adds the names of MASK's bits to OUT, the lowest bit first: the name in
+/// TABLE, or PREFIX and the bit's number for one that isn't there.
 fn bits<T: Copy + Into<u64>>(mask: T, table: &[(T, &str)], prefix: &str, out: &mut Vec<String>) {
-    // autoreviewed: original kept
-    let m: u64 = mask.into();
+    // autorewritten
+    let mask: u64 = mask.into();
     for bit in 0..32 {
-        if m & (1 << bit) == 0 {
+        let value = 1u64 << bit;
+        if mask & value == 0 {
             continue;
         }
-        match table.iter().find(|(v, _)| (*v).into() == 1u64 << bit) {
-            Some((_, n)) => out.push(n.to_string()),
+        match table.iter().find(|&&(v, _)| v.into() == value) {
+            Some(&(_, name)) => out.push(name.to_string()),
             None => out.push(format!("{prefix}_bit{bit}")),
         }
     }

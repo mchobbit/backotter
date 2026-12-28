@@ -278,36 +278,37 @@ pub fn check(
     setup: &Setup<'_>,
     facts: &Facts,
 ) -> (Vec<String>, Vec<String>) {
-    let fstab_disks = facts
+    // autorewritten
+    let waited: Vec<(&FstabEntry, Vec<String>)> = facts
         .fstab
         .iter()
         .filter(|e| waited_for(e))
-        .flat_map(|e| facts.disks_under(&facts.devices(&e.vfstype, &e.spec, None)))
+        .map(|e| (e, facts.devices(&e.vfstype, &e.spec, None)))
         .collect();
     let mut j = Judge {
         recorded,
         setup,
         facts,
-        fstab_disks,
+        fstab_disks: waited
+            .iter()
+            .flat_map(|(_, devs)| facts.disks_under(devs))
+            .collect(),
         judged: BTreeSet::new(),
         said: Vec::new(),
         refused: Vec::new(),
     };
+    // The mounts first: what is both mounted and in fstab is named by its
+    // mount.
     for m in &facts.mounts {
-        if !bko_holt::mounts::is_layout_mount(m)
-            || m.target == OWN_MOUNTS
-            || m.target.starts_with(&format!("{OWN_MOUNTS}/"))
-        {
-            continue;
+        if bko_holt::mounts::is_layout_mount(m) && !is_own_mount(m) {
+            let devs = mount_devices(facts, m);
+            let what = format!("{} ({} {})", m.target, m.fstype, m.source);
+            j.judge(&what, &m.fstype, &m.source, &devs);
         }
-        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
-        let what = format!("{} ({} {})", m.target, m.fstype, m.source);
-        j.judge(&what, &m.fstype, &m.source, &devs);
     }
-    for e in facts.fstab.iter().filter(|e| waited_for(e)) {
-        let devs = facts.devices(&e.vfstype, &e.spec, None);
+    for (e, devs) in &waited {
         let what = format!("fstab's {} ({} {})", e.file, e.vfstype, e.spec);
-        j.judge(&what, &e.vfstype, &e.spec, &devs);
+        j.judge(&what, &e.vfstype, &e.spec, devs);
     }
     (j.said, j.refused)
 }
@@ -317,10 +318,20 @@ pub fn check(
 /// refuses it.
 pub fn in_part(recorded: &BTreeSet<String>, facts: &Facts) -> bool {
     facts.mounts.iter().any(|m| {
-        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
-        let disks = facts.disks_under(&devs);
-        disks.iter().any(|d| recorded.contains(d)) && !disks.is_subset(recorded)
+        let disks = facts.disks_under(&mount_devices(facts, m));
+        !disks.is_disjoint(recorded) && !disks.is_subset(recorded)
     })
+}
+
+/// Whether M is `OWN_MOUNTS` or under it.
+fn is_own_mount(m: &Mount) -> bool {
+    m.target
+        .strip_prefix(OWN_MOUNTS)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn mount_devices(facts: &Facts, m: &Mount) -> Vec<String> {
+    facts.devices(&m.fstype, &m.source, Some(&m.devno))
 }
 
 #[cfg(test)]

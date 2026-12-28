@@ -31,8 +31,8 @@ pub struct Item {
     /// Which file system or pool it belongs to: the third dump compares
     /// only the scopes read live.
     pub scope: String,
-    /// What is compared of it: its fields as compact JSON, in some items
-    /// with a word or two beside them.
+    /// What is compared of it, as one string: fields of the dump as compact
+    /// JSON, plain text, or both.
     pub value: String,
 }
 

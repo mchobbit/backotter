@@ -325,249 +325,463 @@ pub mod sample {
 
 #[cfg(test)]
 mod tests {
-    use super::sample::image;
+    use super::sample::{image, log_record, made};
     use super::*;
     use crate::bytes::MemSource;
-    use crate::json::Value;
+    use crate::json::{Value, parse};
+    use crate::probe::{content_json, probe_all};
+
+    const MADE: u64 = 1_765_000_000;
+    /// Where `made` has the root inode.
+    const ROOT: usize = 16 * 4096;
+
+    /// IMG with BYTES written at AT.
+    fn with(mut img: Vec<u8>, at: usize, bytes: &[u8]) -> Vec<u8> {
+        img[at..][..bytes.len()].copy_from_slice(bytes);
+        img
+    }
+
+    /// What `probe` reports of IMG, which is an XFS.
+    fn xfs(img: Vec<u8>) -> Value {
+        probe(&MemSource(img)).expect("an XFS").to_json()
+    }
+
+    /// What `external_log` reports of IMG, if anything.
+    fn log(img: Vec<u8>) -> Option<Value> {
+        external_log(&MemSource(img)).map(|c| c.to_json())
+    }
+
+    fn log_offset(img: Vec<u8>) -> Option<u64> {
+        log(img)?.get_u64("record_offset")
+    }
+
+    fn kinds(found: &[Content]) -> Vec<&str> {
+        found.iter().map(|c| c.kind.as_str()).collect()
+    }
 
     #[test]
-    fn v5_defaults() {
-        // autoreviewed: original kept
-        let c = probe(&MemSource(image("data"))).unwrap();
-        assert_eq!(c.kind, "xfs");
-        assert_eq!(c.label.as_deref(), Some("data"));
-        assert_eq!(
-            c.uuid.as_deref(),
-            Some("a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf")
-        );
-        assert_eq!(c.version.as_deref(), Some("5"));
-        let d = c.details.build();
-        assert_eq!(
-            d.get("features"),
-            Some(&Value::from(vec![
-                "lazysbcount",
-                "attr2",
-                "projid32bit",
-                "crc",
-                "finobt",
-                "rmapbt",
-                "reflink",
-                "inobtcount",
-                "ftype",
-                "sparse",
-                "bigtime",
-                "nrext64"
-            ]))
-        );
-        let f: Vec<&str> = d
-            .get("features")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        for want in [
+    fn as_mkfs_makes_it() {
+        // autorewritten
+        let want = r#"{
+            "type": "xfs", "usage": "filesystem",
+            "uuid": "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf",
+            "label": "data", "version": "5",
+            "format_version": 5,
+            "block_size": 4096, "blocks": 262144, "size_bytes": 1073741824,
+            "sector_size": 512, "inode_size": 512,
+            "ag_count": 4, "ag_blocks": 65536,
+            "log_internal": true, "log_blocks": 16384,
+            "log_sector_size": 512, "log_stripe_unit": 0,
+            "stripe_unit": 0, "stripe_width": 0,
+            "dir_block_size": 4096, "imax_pct": 25,
+            "realtime_blocks": 0, "realtime_extent_size": 0,
+            "inodes": 0, "free_inodes": 0, "free_blocks": 0,
+            "version_flags": ["nlink", "align", "logv2", "extflg", "dirv2", "morebits"],
+            "features": ["lazysbcount", "attr2", "projid32bit", "crc", "finobt", "rmapbt",
+                "reflink", "inobtcount", "ftype", "sparse", "bigtime", "nrext64"],
+            "log_incompat_features": []
+        }"#;
+        assert_eq!(xfs(image("data")), parse(want).unwrap());
+    }
+
+    /// No two fields alike, so that none can be read in another's place.
+    #[test]
+    fn every_field_from_its_own_place() {
+        // autorewritten
+        let mut img = made("twelve bytes", MADE, 9);
+        for (at, value) in [
+            (8, 1001),
+            (16, 1002),
+            (48, 0),
+            (128, 1003),
+            (136, 1004),
+            (144, 1005),
+        ] {
+            img = with(img, at, &u64::to_be_bytes(value));
+        }
+        for (at, value) in [
+            (80, 2001),
+            (84, 2002),
+            (88, 2003),
+            (96, 2004),
+            (184, 2005),
+            (188, 2006),
+            (196, 2007),
+            (200, 0x8),
+            (212, 0x1),
+            (216, 0x4),
+            (220, 0x1),
+        ] {
+            img = with(img, at, &u32::to_be_bytes(value));
+        }
+        for (at, value) in [
+            (100, 0x0015),
+            (102, 1024),
+            (104, 256),
+            (176, 0xabcd),
+            (194, 2048),
+        ] {
+            img = with(img, at, &u16::to_be_bytes(value));
+        }
+        // What comes right after the label isn't its thirteenth byte.
+        for (at, value) in [(120, b'!'), (127, 33), (192, 2), (193, 5)] {
+            img = with(img, at, &[value]);
+        }
+        img = with(img, 248, &[0x77; 16]);
+        let want = r#"{
+            "type": "xfs", "usage": "filesystem",
+            "uuid": "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf",
+            "label": "twelve bytes", "version": "5",
+            "format_version": 5,
+            "block_size": 4096, "blocks": 1001, "size_bytes": 4100096,
+            "sector_size": 1024, "inode_size": 256,
+            "ag_count": 2003, "ag_blocks": 2002,
+            "log_internal": false, "log_blocks": 2004,
+            "log_sector_size": 2048, "log_stripe_unit": 2007,
+            "stripe_unit": 2005, "stripe_width": 2006,
+            "dir_block_size": 16384, "imax_pct": 33,
+            "realtime_blocks": 1002, "realtime_extent_size": 2001,
+            "inodes": 1003, "free_inodes": 1004, "free_blocks": 1005,
+            "version_flags": ["attr"],
+            "features": ["attr2", "finobt", "meta_uuid"],
+            "log_incompat_features": ["xattrs"],
+            "mkfs_time": 1765000000,
+            "meta_uuid": "77777777-7777-7777-7777-777777777777",
+            "quota_flags": "0xabcd"
+        }"#;
+        assert_eq!(xfs(img), parse(want).unwrap());
+    }
+
+    /// Every bit that has a name, and one of each word that has none.
+    #[test]
+    fn feature_names() {
+        // autorewritten
+        let mut img = with(image(""), 100, &0xfff5_u16.to_be_bytes());
+        for (at, word) in [
+            (200, 0x8000_039a),
+            (212, 0x8000_000f),
+            (216, 0x8000_81ff),
+            (220, 0x8000_0001),
+        ] {
+            img = with(img, at, &u32::to_be_bytes(word));
+        }
+        let v = xfs(img);
+        let version_flags = [
+            "attr", "nlink", "quota", "align", "dalign", "shared", "logv2", "sector", "extflg",
+            "dirv2", "asciici", "morebits",
+        ];
+        // incompat's own ftype and parent aren't named again.
+        let features = [
+            "lazysbcount",
+            "attr2",
+            "parent",
+            "projid32bit",
             "crc",
+            "ftype",
+            "features2_bit31",
             "finobt",
-            "sparse",
             "rmapbt",
             "reflink",
-            "bigtime",
             "inobtcount",
+            "ro_compat_bit31",
+            "sparse",
+            "meta_uuid",
+            "bigtime",
+            "needsrepair",
             "nrext64",
-            "ftype",
-        ] {
-            assert!(f.contains(&want), "{want} missing from {f:?}");
-        }
-        assert_eq!(d.get("ag_count").and_then(Value::as_u64), Some(4));
+            "exchange",
+            "metadir",
+            "incompat_bit15",
+            "incompat_bit31",
+        ];
+        let log_features = ["xattrs", "log_incompat_bit31"];
+        assert_eq!(v.get("version_flags"), Some(&version_flags.to_vec().into()));
+        assert_eq!(v.get("features"), Some(&features.to_vec().into()));
         assert_eq!(
-            d.get("size_bytes").and_then(Value::as_u64),
-            Some(262_144 * 4096)
+            v.get("log_incompat_features"),
+            Some(&log_features.to_vec().into())
         );
-        assert_eq!(d.get("log_internal"), Some(&Value::Bool(true)));
-        assert_eq!(d.get("imax_pct").and_then(Value::as_u64), Some(25));
-        let vf: Vec<&str> = d
-            .get("version_flags")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert_eq!(
-            vf,
-            vec!["nlink", "align", "logv2", "extflg", "dirv2", "morebits"]
-        );
-        assert!(d.get("meta_uuid").is_none());
+
+        // incompat's ftype and parent, when features2 doesn't have them.
+        let img = with(image(""), 200, &[0; 4]);
+        let img = with(img, 212, &[0; 4]);
+        let v = xfs(with(img, 216, &0x81_u32.to_be_bytes()));
+        assert_eq!(v.get("features"), Some(&vec!["ftype", "parent"].into()));
     }
 
-    /// The root inode's creation time: with bigtime, without it, in a later
-    /// group and further on in its block; none where that isn't the root
-    /// inode, or in a v4 filesystem.
+    /// Only v5 has the feature words after features2, a `meta_uuid`, and
+    /// inodes that know when they were created.
+    #[test]
+    fn other_versions_have_no_v5_fields() {
+        // autorewritten
+        for format in [0, 4, 6, 13, 15] {
+            let mut img = with(made("", MADE, 9), 100, &[0xb4, 0xa0 | format]);
+            for (at, word) in [(200, 0x8), (212, 0xf), (216, 0x7), (220, 0x1)] {
+                img = with(img, at, &u32::to_be_bytes(word));
+            }
+            let v = xfs(img);
+            assert_eq!(v.get_str("version"), Some(&*format.to_string()));
+            assert_eq!(v.get_u64("format_version"), Some(format.into()));
+            assert_eq!(v.get("label"), Some(&Value::Null));
+            assert_eq!(v.get("features"), Some(&vec!["attr2"].into()), "{format}");
+            assert_eq!(v.get("log_incompat_features"), Some(&Value::Arr(vec![])));
+            assert!(v.get("meta_uuid").is_none(), "{format}");
+            assert!(v.get("mkfs_time").is_none(), "{format}");
+        }
+    }
+
+    #[test]
+    fn quota_flags_only_when_set() {
+        for (flags, want) in [(0, None), (1, Some("0x0001")), (5, Some("0x0005"))] {
+            let v = xfs(with(image(""), 176, &u16::to_be_bytes(flags)));
+            assert_eq!(v.get_str("quota_flags"), want);
+        }
+    }
+
+    /// A damaged shift can't take the size out of its 64 bits.
+    #[test]
+    fn directory_block_size() {
+        // autorewritten
+        for (shift, want) in [
+            (0, 4096),
+            (4, 65536),
+            (16, 4096 << 16),
+            (17, 4096 << 16),
+            (255, 4096 << 16),
+        ] {
+            let v = xfs(with(image(""), 192, &[shift]));
+            assert_eq!(v.get_u64("dir_block_size"), Some(want), "{shift}");
+        }
+    }
+
+    #[test]
+    fn what_is_an_xfs() {
+        // autorewritten
+        let is_xfs = |img: Vec<u8>| probe(&MemSource(img)).is_some();
+        for (size, want) in [
+            (0, false),
+            (256, false),
+            (512, true),
+            (3000, false),
+            (65536, true),
+            (131_072, false),
+        ] {
+            let img = with(image(""), 4, &u32::to_be_bytes(size));
+            assert_eq!(is_xfs(img), want, "blocks of {size}");
+        }
+        for (size, want) in [
+            (100, false),
+            (511, false),
+            (512, true),
+            (32768, true),
+            (32769, false),
+        ] {
+            let img = with(image(""), 102, &u16::to_be_bytes(size));
+            assert_eq!(is_xfs(img), want, "sectors of {size}");
+        }
+        for (len, want) in [(4, false), (511, false), (512, true)] {
+            assert_eq!(is_xfs(image("")[..len].to_vec()), want, "{len} bytes");
+        }
+        assert!(!is_xfs(with(image(""), 3, b"X")));
+        assert!(!is_xfs(vec![0; 4096]));
+    }
+
+    fn mkfs_time(img: Vec<u8>) -> Option<u64> {
+        xfs(img).get_u64("mkfs_time")
+    }
+
+    /// The root inode's creation time, with bigtime and without it.
     #[test]
     fn made_when_its_root_inode_was() {
-        // autoreviewed: original kept
-        const MADE: u64 = 1_765_000_000;
-        let time = |img: Vec<u8>| {
-            let d = probe(&MemSource(img)).unwrap().details.build();
-            d.get("mkfs_time").and_then(Value::as_u64)
+        // autorewritten
+        const BIGTIME: u64 = 8;
+        let time = |flags: u64, time: u64| {
+            let img = with(made("data", MADE, 9), ROOT + 120, &flags.to_be_bytes());
+            mkfs_time(with(img, ROOT + 144, &time.to_be_bytes()))
         };
-        let img = sample::made("data", MADE, 9);
-        assert_eq!(time(img.clone()), Some(MADE));
-        let root = 16 * 4096;
-        let mut old = img.clone();
-        old[root + 120..root + 128].fill(0);
-        old[root + 144..root + 152].copy_from_slice(&(MADE << 32 | 7).to_be_bytes());
-        assert_eq!(time(old), Some(MADE));
+        assert_eq!(mkfs_time(made("data", MADE, 9)), Some(MADE));
+
+        // Nanoseconds since 2^31 seconds before 1970, cut to the second.
+        let second = 1_000_000_000;
+        let year_1970 = (1 << 31) * second;
+        let nanos = year_1970 + MADE * second;
+        assert_eq!(time(BIGTIME, nanos + 999_999_999), Some(MADE));
+        assert_eq!(time(BIGTIME | 0x11, nanos), Some(MADE));
+        assert_eq!(time(BIGTIME, year_1970 + second), Some(1));
+        assert_eq!(time(BIGTIME, year_1970), None);
+        assert_eq!(time(BIGTIME, year_1970 - 1), None);
+
+        // Seconds, then nanoseconds; a time before 1970 isn't told apart.
+        assert_eq!(time(0, (MADE << 32) | 7), Some(MADE));
+        assert_eq!(time(0x17, (MADE << 32) | 7), Some(MADE));
+        assert_eq!(time(0, 999_999_999), None);
+        assert_eq!(time(0, u64::from(u32::MAX) << 32), Some(u32::MAX.into()));
+    }
+
+    /// In a later group, and further on in its block, up to the block's end.
+    #[test]
+    fn root_inode_elsewhere() {
+        // autorewritten
         // Inode 2^19 + 130: the third of block 16 of group 1.
-        let mut far = img.clone();
-        let ino = (1u64 << 19) + 130;
-        far[84..88].copy_from_slice(&20u32.to_be_bytes());
-        far[56..64].copy_from_slice(&ino.to_be_bytes());
-        far.resize(37 * 4096, 0);
-        far.copy_within(root..root + 176, 36 * 4096 + 2 * 512);
-        far[36 * 4096 + 1024 + 152..][..8].copy_from_slice(&ino.to_be_bytes());
-        assert_eq!(time(far), Some(MADE));
-        for (at, byte) in [(root, 0), (root + 4, 2), (root + 159, 129), (100, 0xb4)] {
-            let mut no = img.clone();
-            no[at] = byte;
-            if at == 100 {
-                no[101] = 0xa4;
-            }
-            assert_eq!(time(no), None, "{at}");
-        }
-        assert_eq!(time(img[..65536].to_vec()), None);
-        for odd in [56, 123, 124] {
-            let mut no = img.clone();
-            no[odd] = 0xff;
-            assert_eq!(time(no), None, "{odd}");
-        }
+        let number = ((1_u64 << 19) + 130).to_be_bytes();
+        let far = |inode_size: u16, at: usize| {
+            let mut img = made("data", MADE, 9);
+            img.resize(38 * 4096, 0);
+            img.copy_within(ROOT..ROOT + 176, 36 * 4096 + at);
+            let img = with(img, 36 * 4096 + at + 152, &number);
+            let img = with(img, 56, &number);
+            let img = with(img, 84, &20_u32.to_be_bytes());
+            mkfs_time(with(img, 104, &inode_size.to_be_bytes()))
+        };
+        assert_eq!(far(512, 1024), Some(MADE));
+        assert_eq!(far(1960, 4096 - 176), Some(MADE));
+        assert_eq!(far(1961, 4096 - 174), None);
+        assert_eq!(far(512, 512), None);
     }
 
     #[test]
-    fn v4_ignores_v5_fields() {
-        let mut img = image("");
-        img[100..102].copy_from_slice(&0xb4a4u16.to_be_bytes());
-        img[200..204].copy_from_slice(&0x8u32.to_be_bytes());
-        let c = probe(&MemSource(img)).unwrap();
-        assert_eq!(c.version.as_deref(), Some("4"));
-        assert_eq!(c.label, None);
-        let d = c.details.build();
-        assert_eq!(d.get("features"), Some(&Value::from(vec!["attr2"])));
-    }
-
-    #[test]
-    fn meta_uuid_unknown_bits_and_quota() {
-        // autoreviewed: original kept
-        let mut img = image("x");
-        img[216..220].copy_from_slice(&(0x04u32 | 0x8000).to_be_bytes());
-        img[248] = 0x77;
-        img[176..178].copy_from_slice(&0x0005u16.to_be_bytes());
-        let d = probe(&MemSource(img)).unwrap().details.build();
-        assert!(
-            d.get("meta_uuid")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("77")
-        );
-        let f: Vec<&str> = d
-            .get("features")
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        assert!(f.contains(&"incompat_bit15"));
-        assert_eq!(d.get("quota_flags").and_then(Value::as_str), Some("0x0005"));
+    fn no_time_without_the_root_inode() {
+        // autorewritten
+        let img = made("data", MADE, 9);
+        for (what, at, byte) in [
+            ("no inode's magic", ROOT, 0),
+            ("an inode of version 2", ROOT + 4, 2),
+            ("an inode of version 4", ROOT + 4, 4),
+            ("another inode's number", ROOT + 159, 129),
+            ("a root inode past the end", 56, 0xff),
+            ("2^255 inodes in a block", 123, 0xff),
+            ("2^64 inodes in a block", 123, 64),
+            ("2^255 blocks in a group", 124, 0xff),
+            ("2^64 blocks in a group", 124, 64),
+        ] {
+            assert_eq!(mkfs_time(with(img.clone(), at, &[byte])), None, "{what}");
+        }
+        // The block is missing, or cut short after the inode.
+        assert_eq!(mkfs_time(img[..ROOT].to_vec()), None);
+        assert_eq!(mkfs_time(img[..ROOT + 512].to_vec()), None);
     }
 
     #[test]
     fn external_log_device() {
-        // autoreviewed: original kept
-        let c = external_log(&MemSource(sample::log_record(0xa0))).unwrap();
-        assert_eq!(c.kind, "xfs_external_log");
-        assert_eq!(c.usage, "other");
-        assert_eq!(c.uuid, None);
-        let d = c.details.build();
-        assert_eq!(
-            d.get("filesystem_uuid").and_then(Value::as_str),
-            Some("a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf")
-        );
-        assert_eq!(d.get("record_offset").and_then(Value::as_u64), Some(1024));
-        // Not on a filesystem, an empty device, or a header with no UUID.
-        assert!(external_log(&MemSource(image("x"))).is_none());
-        assert!(external_log(&MemSource(vec![0u8; 4096])).is_none());
-        let mut bad = sample::log_record(0);
-        bad[1024 + 304..1024 + 320].fill(0);
-        assert!(external_log(&MemSource(bad)).is_none());
-        let mut bad = sample::log_record(1);
-        bad[1024 + 8..1024 + 12].copy_from_slice(&7u32.to_be_bytes());
-        assert!(external_log(&MemSource(bad)).is_none());
+        // autorewritten
+        let img = with(log_record(0xa0), 1024 + 4, &77_u32.to_be_bytes());
+        let want = r#"{
+            "type": "xfs_external_log", "usage": "other",
+            "uuid": null, "label": null, "version": null,
+            "filesystem_uuid": "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf",
+            "record_offset": 1024, "log_version": 2, "cycle": 77
+        }"#;
+        assert_eq!(log(img), Some(parse(want).unwrap()));
+        assert_eq!(log(image("x")), None);
+        assert_eq!(log(vec![0; 4096]), None);
+    }
+
+    #[test]
+    fn what_is_a_log_record() {
+        // autorewritten
+        for (what, at, value, want) in [
+            ("magic", 0, 0xfeed_babf, false),
+            ("version", 8, 0, false),
+            ("version", 8, 1, true),
+            ("version", 8, 3, false),
+            ("version", 8, 7, false),
+            ("length", 12, 0, true),
+            ("length", 12, 256 << 10, true),
+            ("length", 12, (256 << 10) + 1, false),
+            ("format", 300, 0, false),
+            ("format", 300, 3, true),
+            ("format", 300, 4, false),
+        ] {
+            let img = with(log_record(1), 1024 + at, &u32::to_be_bytes(value));
+            assert_eq!(log(img).is_some(), want, "{what} {value}");
+        }
+        let no_uuid = with(log_record(1), 1024 + 304, &[0; 16]);
+        assert_eq!(log(no_uuid.clone()), None);
+        // What comes right after the UUID isn't part of it.
+        assert_eq!(log(with(no_uuid.clone(), 1024 + 320, &[1])), None);
+        // One byte of a UUID is enough, be it the first or the last.
+        for at in [304, 319] {
+            assert!(log(with(no_uuid.clone(), 1024 + at, &[1])).is_some());
+        }
+    }
+
+    /// The first record in the first 256 KiB counts, if it's there whole.
+    #[test]
+    fn where_a_log_record_is_looked_for() {
+        // autorewritten
+        let header = &log_record(1)[1024..1536];
+        let blank = vec![0; 512 << 10];
+        let end = 256 << 10;
+        for (at, want) in [
+            (0, Some(0)),
+            (512, Some(512)),
+            (end - 512, Some(end as u64 - 512)),
+            (end, None),
+            (256, None),
+        ] {
+            assert_eq!(log_offset(with(blank.clone(), at, header)), want, "{at}");
+        }
+
+        let two = with(log_record(1), 4096, header);
+        assert_eq!(log_offset(two.clone()), Some(1024));
+        // A bad one is passed over.
+        assert_eq!(log_offset(with(two, 1024 + 8, &[0xff])), Some(4096));
+
+        assert_eq!(log_offset(log_record(1)[..1536].to_vec()), Some(1024));
+        assert_eq!(log_offset(log_record(1)[..1535].to_vec()), None);
     }
 
     #[test]
     fn internal_log_is_no_external_log() {
-        // autoreviewed: original kept
+        // autorewritten
         // A one-group XFS (B6-X's): its internal log starts at block 7, 28
         // KiB in, with a record header there that names the filesystem.
-        let mut img = image("x");
-        img[48..56].copy_from_slice(&7u64.to_be_bytes());
-        img[84..88].copy_from_slice(&262_144_u32.to_be_bytes());
-        img[88..92].copy_from_slice(&1u32.to_be_bytes());
-        let log = 7 * 4096;
-        img[log..log + 512].copy_from_slice(&sample::log_record(0xa0)[1024..1536]);
-        assert!(external_log(&MemSource(img.clone())).is_none());
-        let found = crate::probe::probe_all(&MemSource(img.clone()));
-        let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["xfs"]);
-        let j = crate::probe::content_json(&found);
-        assert!(j.get("other_signatures").is_none());
+        const LOG: usize = 7 * 4096;
+        let img = with(image("x"), 48, &7_u64.to_be_bytes());
+        let img = with(img, 84, &262_144_u32.to_be_bytes());
+        let img = with(img, 88, &1_u32.to_be_bytes());
+        let img = with(img, LOG, &log_record(0xa0)[1024..1536]);
+        assert_eq!(log(img.clone()), None);
+        let found = probe_all(&MemSource(img.clone()));
+        assert_eq!(kinds(&found), ["xfs"]);
+        assert!(content_json(&found).get("other_signatures").is_none());
+
         // Nor with the superblock some sectors in (blkid: "maybe with some
         // sectors shift"), as on a disk whose partition starts there.
-        let mut shifted = img.clone();
-        shifted.copy_within(0..512, 4 * 512);
-        shifted[..512].fill(0);
-        assert!(external_log(&MemSource(shifted)).is_none());
+        let bare = with(img.clone(), 0, &[0; 512]);
+        assert_eq!(log(with(bare.clone(), 4 * 512, &img[..512])), None);
+
         // The record with no superblock before it is an external log's.
-        let mut bare = img;
-        bare[..512].fill(0);
-        let d = external_log(&MemSource(bare)).unwrap().details.build();
-        assert_eq!(
-            d.get("record_offset").and_then(Value::as_u64),
-            Some(7 * 4096)
-        );
+        assert_eq!(log_offset(bare), Some(LOG as u64));
+
         // The scan stops at the superblock, as blkid's does: a record
         // before it is still found.
-        let mut ahead = sample::log_record(0xa0);
-        ahead[4096..4608].copy_from_slice(&image("x")[..512]);
-        let d = external_log(&MemSource(ahead)).unwrap().details.build();
-        assert_eq!(d.get("record_offset").and_then(Value::as_u64), Some(1024));
+        let ahead = with(log_record(0xa0), 4096, &image("x")[..512]);
+        assert_eq!(log_offset(ahead), Some(1024));
     }
 
     /// A device sample of holt/tests/fixtures/d9 (`BKOD9v1`: the device's
     /// size, then its non-zero pieces, as d9.rs writes them), as its first
     /// 256 KiB.
-    fn d9_head(f: &[u8]) -> Vec<u8> {
-        // autoreviewed: original kept
-        let n = |b: &[u8]| {
-            let mut le = [0u8; 8];
-            le[..b.len()].copy_from_slice(b);
-            usize::try_from(u64::from_le_bytes(le)).unwrap()
-        };
-        let rest = f.strip_prefix(b"BKOD9v1\n").expect("a D9 sample");
-        let (count, mut rest) = rest[8..].split_at(4);
-        let mut img = vec![0u8; 256 << 10];
-        for _ in 0..n(count) {
-            let (off, r) = rest.split_at(8);
-            let (len, r) = r.split_at(4);
-            let (piece, r) = r.split_at(n(len));
-            for (x, &b) in img.iter_mut().skip(n(off)).zip(piece) {
-                *x = b;
+    fn d9_head(sample: &[u8]) -> Vec<u8> {
+        // autorewritten
+        /// Takes a little-endian number of N bytes off the front of REST.
+        fn number<const N: usize>(rest: &mut &[u8]) -> usize {
+            let (bytes, after) = rest.split_first_chunk::<N>().unwrap();
+            *rest = after;
+            bytes.iter().rfold(0, |n, &b| (n << 8) | usize::from(b))
+        }
+        let mut rest = sample.strip_prefix(b"BKOD9v1\n").expect("a D9 sample");
+        let mut img = vec![0; 256 << 10];
+        let _size = number::<8>(&mut rest);
+        for _ in 0..number::<4>(&mut rest) {
+            let at = number::<8>(&mut rest);
+            let len = number::<4>(&mut rest);
+            let (piece, after) = rest.split_at(len);
+            for (to, &from) in img.iter_mut().skip(at).zip(piece) {
+                *to = from;
             }
-            rest = r;
+            rest = after;
         }
         assert_eq!(rest, b"");
         img
@@ -580,34 +794,16 @@ mod tests {
 
     #[test]
     fn real_external_log_device() {
-        // autoreviewed: original kept
-        let fs = probe(&MemSource(d9_head(REAL_DATA))).unwrap();
-        assert!(fs.uuid.is_some());
-        assert_eq!(
-            fs.details.build().get("log_internal"),
-            Some(&Value::Bool(false))
-        );
-        assert!(external_log(&MemSource(d9_head(REAL_DATA))).is_none());
-        let found = crate::probe::probe_all(&MemSource(d9_head(REAL_LOG)));
-        let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["xfs_external_log"]);
-        let d = found[0].to_json();
-        assert_eq!(
-            d.get("filesystem_uuid").and_then(Value::as_str),
-            fs.uuid.as_deref()
-        );
-        assert_eq!(d.get("record_offset").and_then(Value::as_u64), Some(0));
-    }
+        // autorewritten
+        let fs = xfs(d9_head(REAL_DATA));
+        assert_eq!(fs.get_bool("log_internal"), Some(false));
+        assert_eq!(log(d9_head(REAL_DATA)), None);
 
-    #[test]
-    fn rejects() {
-        assert!(probe(&MemSource(vec![0u8; 4096])).is_none());
-        let mut img = image("");
-        img[4..8].copy_from_slice(&3000u32.to_be_bytes());
-        assert!(probe(&MemSource(img)).is_none());
-        let mut img = image("");
-        img[102..104].copy_from_slice(&100u16.to_be_bytes());
-        assert!(probe(&MemSource(img)).is_none());
-        assert!(probe(&MemSource(b"XFSB".to_vec())).is_none());
+        let found = probe_all(&MemSource(d9_head(REAL_LOG)));
+        assert_eq!(kinds(&found), ["xfs_external_log"]);
+        let log = found[0].to_json();
+        assert_eq!(log.get_u64("record_offset"), Some(0));
+        assert!(fs.get_str("uuid").is_some());
+        assert_eq!(log.get_str("filesystem_uuid"), fs.get_str("uuid"));
     }
 }

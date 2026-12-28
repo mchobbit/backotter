@@ -605,4 +605,20 @@ fn only_plan_refuses_what_the_whole_run_would() {
         let (code, text) = load(&v, t, &[&plan[..], more].concat());
         assert_eq!(code, EXIT_OK, "{text}");
     }
+
+    // What bko-backup left out, too, which each disk that isn't blank is asked about for.
+    let mut v = v;
+    v.at_mut(&["storage"])
+        .unwrap()
+        .put("left_out", vec!["/data"]);
+    let owned = in_place(&disks);
+    let accept = ["--accept-empty", "sdk1"];
+    for (more, n) in [(&[][..], 3), (&accept[..], 2)] {
+        let all = only_copies(&v, &on, &owned, more);
+        assert_eq!(all.len(), n, "{all:?}");
+        let of_plan = [more, &["--only", "plan"]].concat();
+        assert_eq!(only_copies(&v, &on, &owned, &of_plan), all);
+        let (code, text) = load(&v, &on, &[&plan[..], more].concat());
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+    }
 }

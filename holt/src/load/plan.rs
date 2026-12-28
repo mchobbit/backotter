@@ -1226,8 +1226,8 @@ fn check_listed(
     // Where bko-backup left something out, each target that isn't blank and
     // that this run would erase something on (load/left_out.rs).
     let writes = || {
-        let rows = || super::status::rows(given, opts, sys).0;
-        would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
+        let rows = || super::status::rows(given, planned, sys).0;
+        would_run(layout, planned, sys, &system, &mapping, &built, rows).writes
     };
     problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));

@@ -25,7 +25,7 @@
 //! `warning:` line, and the entry is created all the same (a duplicate is
 //! better than no boot entry).
 
-use crate::bytes::{ByteSource, FileSource};
+use crate::bytes::FileSource;
 use crate::efi::{self, Node};
 use crate::parttable;
 use std::path::Path;
@@ -140,6 +140,7 @@ fn path_after(rest: &str) -> Option<String> {
 /// The entry in the load option RAW (a Boot#### variable's data, without
 /// its attributes), numbered NUMBER.
 pub fn from_load_option(number: &str, raw: &[u8]) -> Option<Entry> {
+    // autoreviewed: original kept
     let lo = efi::parse_load_option(raw)?;
     let disk = match lo.hard_drive() {
         Some(Node::HardDrive {
@@ -193,6 +194,7 @@ pub fn labelled<'a>(entries: &'a [Entry], label: &str) -> Vec<&'a Entry> {
 /// The Boot#### entries in efivarfs under DIR; empty when there are none
 /// or it can't be read.
 fn efivars_entries(dir: &Path) -> Vec<Entry> {
+    // autoreviewed: original kept
     let suffix = format!("-{}", efi::GLOBAL);
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -217,34 +219,31 @@ fn efivars_entries(dir: &Path) -> Vec<Entry> {
         .collect()
 }
 
+/// The sector size sysfs gives for the disk DEV, if it gives a usable one.
+fn sector_size(dev: &str) -> Option<u64> {
+    let name = dev.rsplit('/').next()?;
+    let file = format!("/sys/class/block/{name}/queue/logical_block_size");
+    let text = crate::bytes::read_to_string_bounded(Path::new(&file), 4096).ok()?;
+    text.trim().parse().ok().filter(|&size| size >= 512)
+}
+
 /// DISK's partition PART as an entry's hard-drive node names it, from the
 /// table on the device now.
 fn target_disk(dev: &str, part: u32) -> Result<Disk, String> {
+    // autorewritten
     let src = FileSource::open(Path::new(dev)).map_err(|e| format!("{dev}: {e}"))?;
-    let name = dev.rsplit('/').next().unwrap_or(dev);
-    let lbs = crate::bytes::read_to_string_bounded(
-        Path::new(&format!("/sys/class/block/{name}/queue/logical_block_size")),
-        4096,
-    )
-    .ok()
-    .and_then(|s| s.trim().parse::<u64>().ok());
-    let sizes: Vec<u64> = match lbs {
-        Some(n) if n >= 512 => vec![n],
-        _ => vec![512, 4096],
-    };
-    for &ss in &sizes {
-        if let Some(g) = parttable::read_gpt(&src as &dyn ByteSource, ss) {
-            return g
-                .parts
-                .iter()
-                .find(|p| p.number == part)
-                .map(|p| Disk::Gpt(p.uuid.to_ascii_lowercase()))
-                .ok_or_else(|| format!("{dev}'s GPT has no partition {part}"));
-        }
+    let sizes = sector_size(dev).map_or_else(|| vec![512, 4096], |size| vec![size]);
+
+    // A GPT decides, whatever the (protective) MBR beside it says.
+    if let Some(gpt) = sizes.iter().find_map(|&ss| parttable::read_gpt(&src, ss)) {
+        let found = gpt.parts.iter().find(|p| p.number == part);
+        return found
+            .map(|p| Disk::Gpt(p.uuid.to_ascii_lowercase()))
+            .ok_or_else(|| format!("{dev}'s GPT has no partition {part}"));
     }
-    match parttable::read_mbr(&src as &dyn ByteSource, sizes[0]) {
-        Some(m) if m.parts.iter().any(|p| p.number == part) => {
-            Ok(Disk::Mbr(m.disk_signature, part))
+    match parttable::read_mbr(&src, sizes[0]) {
+        Some(mbr) if mbr.parts.iter().any(|p| p.number == part) => {
+            Ok(Disk::Mbr(mbr.disk_signature, part))
         }
         _ => Err(format!(
             "{dev} has no partition table with a partition {part}"

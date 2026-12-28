@@ -369,7 +369,7 @@ fn leave_out_disk_on_kde_linux() {
     assert_eq!(left.disks.len(), 1);
     assert!(left.layout.disk("sdk").is_none());
     assert_eq!(dump_warning(&left.layout.v), None);
-    // A ZFS pool's vdev can't be left out, so no option answers it.
+    // Nor does a ZFS pool's label on it change that.
     let mut zfs = v.clone();
     let Some(Value::Arr(disks)) = zfs.at_mut(&["storage", "disks"]) else {
         unreachable!()
@@ -386,9 +386,8 @@ fn leave_out_disk_on_kde_linux() {
         crate::json::parse(r#"{"type":"zfs_member"}"#).unwrap(),
     );
     let (text, accept) = dump_warning(&zfs).unwrap();
-    assert_eq!(accept, None);
-    let todo =
-        "refuses this layout; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again";
+    assert_eq!(accept, Some("--leave-out-disk"));
+    let todo = "refuses this layout unless given --leave-out-disk sdk; or dump again";
     assert!(text.contains(todo), "{text}");
     let b = plan_system_only(&left.layout);
     assert!(

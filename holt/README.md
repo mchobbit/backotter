@@ -601,9 +601,11 @@ hand, then `--only boot`.
   another place, where `load` puts them back).  Where it hasn't all of them
   `dump` warns of it, and `load` says what comes back, and refuses to erase
   the only copy, on the source's own disk, unless `--accept-empty` names it
-  (`src/covered.rs`, `src/load/covered.rs`).  `dump` warns too of a disk of
-  which only a directory was mounted, a bind, where `load` would refuse to erase
-  the files beside that.  Of two mounts at one place
+  (`src/covered.rs`, `src/load/covered.rs`).  `dump` warns too of a filesystem
+  of which only a directory was mounted, a bind: `load` refuses to erase the
+  files beside that.  And it warns of a mounted btrfs's subvolumes that no mount
+  shows, but for snapshots and those with directories alone: `load` makes those
+  empty, and refuses to erase them likewise.  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where no other mount has it, one that was
   seen, and mounted elsewhere too, has null if the order of the mounts makes
@@ -1170,7 +1172,12 @@ left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for
-byte.  `src/scenarios.rs` checks that for every fake system, and
+byte.  Disks that `load` recognised by WWID or serial are given to the redacted
+layout with `--map`, as the report says.  Where a target already holds the
+layout's own partitions, `load` knows them by the real identifiers only, and
+the report has the original's plan, redacted, and says why.  The exit status
+and the target disks' status are always the original's, redacted.
+`src/scenarios.rs` checks that for every fake system, and
 `tests/redact_dumps.rs` for real dumps:
 
 ```

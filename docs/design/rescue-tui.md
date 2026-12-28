@@ -2171,7 +2171,10 @@ whole-disk md5 the same before and after, no partition record or lock.
     is wiped and no other restore can be started (rescue-screens.md, 10b).
     With no unit either (no systemd, or an older bko-rescue's `run.json`)
     and no `end`, nothing is wiped: "A restore may still be running" (Look
-    again, Go on, Shell).  Since 2026-12-23
+    again, Go on, Shell).  When the events file can't be opened after Follow
+    it, a screen says so, and why, and whether the restore goes on or is
+    only open in the other bko-rescue (Look again, Shell, Leave
+    bko-rescue).  Since 2026-12-23
     `run.json` also says how many runs come after this one (`steps_left`)
     and what those before it did (`done`, `skipped`): the runs to come are
     in the other bko-rescue's memory alone, so a followed run ends in Done

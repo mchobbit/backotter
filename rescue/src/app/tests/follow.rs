@@ -642,6 +642,65 @@ fn a_restore_systemd_says_nothing_of_is_left_alone() {
 }
 
 #[test]
+fn a_restore_that_cant_be_followed_is_said_to_go_on() {
+    // Its events are gone, and it runs: Follow it went on to the first
+    // screens without a word, as if nothing were running.
+    let (asked, title) = ("A restore is still running", "Problem: the restore can't be shown");
+    for open in [false, true] {
+        let mut t = restore_t("app-rec-goon", false);
+        let d = earlier(&t, 1, &["restore"], if open { OWNER } else { "" });
+        fs::remove_file(d.join("events-1")).unwrap();
+        if open {
+            t.seen.borrow_mut().procs.push((411, Some("90100")));
+        }
+        // Nothing here leads to another restore: only to another look.
+        let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), Back, B(B_LOOK), P, B(B_FOLLOW), B(B_LOOK), P, B(B_FOLLOW), B(B_LEAVE)]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Done(1), "{open}");
+        ui.done();
+        assert_eq!(ui.titles(), [asked, title, title, asked, title, asked, title], "{open}");
+        untouched(&d, title);
+        let s = ui.flat(title, 0);
+        assert!(s.contains("The restore of debian13-stack goes on by itself, but it can't be shown here (") && s.contains("No such file or directory"), "{s}");
+        assert!(s.contains("don't start another restore until this one has ended"), "{s}");
+        assert!(s.contains("< Look again >") && s.contains("< Shell >") && s.contains("< Leave bko-rescue >"), "{s}");
+        if !open {
+            ui.golden(title, 0, "cant-follow");
+        }
+        // Over: the first screen, and its files wiped as any ended run's.
+        t.seen.borrow_mut().procs.clear();
+        let mut ui = Shots::new(script(&[&[P, P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit, "{open}");
+        assert_eq!(ui.titles(), ["Which machine is this?"], "{open}");
+        assert!(!d.exists(), "{open}");
+    }
+}
+
+#[test]
+fn a_restore_open_elsewhere_that_cant_be_shown_is_not_said_to_go_on() {
+    // No bko-holt runs, and its bko-rescue is on its last screen or between
+    // two steps: nothing goes on by itself, so what to do is said.
+    let (asked, title) = ("A restore is still running", "Problem: the restore can't be shown");
+    let mut t = restore_t("app-rec-goon", false);
+    let d = earlier(&t, 1, &["restore"], OWNER);
+    fs::remove_file(d.join("events-1")).unwrap();
+    t.seen.borrow_mut().procs = vec![(411, Some("90100"))];
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), B(B_LOOK), P, B(B_FOLLOW), B(B_LEAVE)]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(1));
+    ui.done();
+    assert_eq!(ui.titles(), [asked, title, asked, title]);
+    untouched(&d, title);
+    let s = ui.flat(title, 0);
+    assert!(s.contains("is open in another bko-rescue on this computer (pid 411), but it can't be shown here (") && s.contains("or close that bko-rescue"), "{s}");
+    assert!(!s.contains("goes on by itself") && !s.contains("turn the computer off"), "{s}");
+    // Closed there: the first screen, so a restore can be started.
+    t.seen.borrow_mut().procs.clear();
+    let mut ui = Shots::new(script(&[&[P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), ["Which machine is this?"]);
+    assert!(!d.exists());
+}
+
+#[test]
 fn a_run_being_started_is_waited_for_while_its_bko_rescue_is_open() {
     // run.json names the next run before systemd is asked for it, so it
     // may not be there yet, or never.  Looks: the start's and Follow it's,

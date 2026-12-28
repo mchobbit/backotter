@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "dos",
-        "mounts": ["/"],
+        "mounts": ["/", "/boot"],
+        "system": true,
         "largest": {
           "partition": "scsi_2_0_0_0",
           "size_bytes": 17178820608,

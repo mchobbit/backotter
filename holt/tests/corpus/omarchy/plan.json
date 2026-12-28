@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/home", "/var/cache/pacman/pkg", "/var/log", "/boot"],
+        "system": true,
         "largest": {
           "partition": "vda2",
           "size_bytes": 15030288384,

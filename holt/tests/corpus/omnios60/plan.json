@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": ["/", "/home", "/rpool", "/home/omnios"],
+        "system": true,
         "largest": {
           "partition": "c3t0d0s1",
           "size_bytes": 16902897152,

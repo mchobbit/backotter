@@ -42,7 +42,8 @@ Commands (each reads and writes only what it names; none writes a disk but
       the newest snapshot not tagged bko-unchecked, if any
   layouts-since SNAPSHOTS SYSTEM ID
       the layouts_since a new system.json carries: SYSTEM's own, else ID's time
-      (SYSTEM: the newest checked snapshot ID's own system.json, or - for none)
+      (SYSTEM: the newest checked snapshot ID's own system.json, or - for none);
+      "unread" when SYSTEM says that a backup that may say it can't be read
   layout-of SYSTEM OUT
       SYSTEM's layout (the bko-holt dump), to a new 0600 file OUT
   root-meta DIR
@@ -386,7 +387,9 @@ def system_json(a):
         s = section(dump, k)
         if s is not None:
             doc[k] = s
-    if a.layouts_since:
+    if a.layouts_since == SINCE_UNREAD:
+        doc["layouts_since_unread"] = True
+    elif a.layouts_since:
         if utc(a.layouts_since) is None:
             die("--layouts-since %s isn't a time" % a.layouts_since, 2)
         doc["layouts_since"] = iso(utc(a.layouts_since))
@@ -505,8 +508,15 @@ def newest_checked(snaps_path):
     return c[-1]["id"] if c else None
 
 
+# In a time's place: a system.json with `layouts_since_unread` (bko-backup's,
+# system.rs) has none, and isn't the first.  The next one says the same, and
+# bko-backup finds the time once it can read the backup that has it.
+SINCE_UNREAD = "unread"
+
+
 def layouts_since(snaps_path, system_path, sid):
-    """SYSTEM's own layouts_since; else, when SYSTEM is a system.json (the
+    """SYSTEM's own layouts_since; else SINCE_UNREAD, when it says that a backup
+    that may say it can't be read; else, when SYSTEM is a system.json (the
     snapshot SID held one, and its read-back passed: it isn't tagged), SID's
     own time, the first such; else none (stick-config.md, "A snapshot whose
     read-back failed", step 4)."""
@@ -519,6 +529,8 @@ def layouts_since(snaps_path, system_path, sid):
         return iso(utc(t))
     if not isinstance(doc, dict) or doc.get("format") != "backotter-system":
         return None
+    if doc.get("layouts_since_unread") is True:
+        return SINCE_UNREAD
     for s in snapshots(snaps_path):
         if s["id"] == sid and utc(s.get("time")) is not None:
             return iso(utc(s["time"]))

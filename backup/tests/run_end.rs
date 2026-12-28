@@ -12,7 +12,9 @@
 //! change, which leaves the snapshot's old copy beside the new one: one
 //! backup to `check`, `check --repair` and the next run, which forgets the
 //! copy left over.  A third dump that fails: one more finding, tagged and
-//! said with the others, a signal or not.
+//! said with the others, a signal or not.  The newest checked backup's
+//! system.json not to be read: the state isn't given a `layouts-since` of
+//! the run's own.
 
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
@@ -230,6 +232,23 @@ impl Test {
             Cache::None,
         )
         .unwrap()
+    }
+
+    /// BYTES as the bundle's rustic-bko.
+    fn put_rustic(&self, bytes: &[u8]) {
+        let to = self.paths.rustic();
+        write(&to, bytes);
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sums = self.paths.bundle.join(run::bundle::SUMS);
+        let at = format!("/{}", run::bundle::RUSTIC);
+        let old = std::fs::read_to_string(&sums).unwrap();
+        let new = old.lines().map(|l| {
+            let sum = bko_holt::bytes::sha256_hex(bytes);
+            let name = l.split_once("  ").unwrap().1;
+            let sum = if l.ends_with(&at) { &sum } else { &l[..64] };
+            format!("{sum}  {name}\n")
+        });
+        write(&sums, new.collect::<String>().as_bytes());
     }
 
     /// The repository's snapshot files.
@@ -526,6 +545,54 @@ fn a_failed_sync_fails_the_run() {
     let (done, rep, _, _) = t.run(true);
     assert_eq!(done, Ok(0));
     assert!(rep.said.iter().any(|l| l.contains(LOST)), "{:?}", rep.said);
+}
+
+/// The newest checked backup's system.json can't be read, and no other says
+/// since when the backups hold their layout: a run that passes doesn't write
+/// its own time for it, and the run after it, which can read that one, finds
+/// the first backup's.
+#[test]
+fn an_unread_backup_keeps_the_layouts_since() {
+    let Some(mut t) = Test::new("debian13-4kn") else {
+        return;
+    };
+    let file = t.paths.state.join("layouts-since");
+    let since = || std::fs::read_to_string(&file).ok();
+    t.passes();
+    let first = since().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = t.passes().0.id.unwrap();
+    // One that stays unchecked: the newest, which a run reads to start.
+    t.lost_at = Some(1);
+    assert!(t.run(false).0.is_err());
+    t.lost_at = None;
+    std::fs::remove_file(&file).unwrap();
+    // (Step 14 may have saved the second anew.)
+    let snaps = t.rustic().snapshots().unwrap();
+    let now = snaps
+        .iter()
+        .find(|s| s.id == second || s.original.as_ref() == Some(&second));
+    let bad = now.unwrap().id.clone();
+    let real = t.paths.rustic();
+    let aside = real.with_file_name("real");
+    std::fs::rename(&real, &aside).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfor a; do case $a in {bad}:*) echo 'a bad sector' >&2; exit 1 ;; esac; done\nexec '{}' \"$@\"\n",
+        aside.display()
+    );
+    t.put_rustic(script.as_bytes());
+    let (rep, _) = t.passes();
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l.contains(&bad) && l.contains("isn't known now")),
+        "{:?}",
+        rep.said
+    );
+    assert_eq!(since(), None);
+    t.put_rustic(&std::fs::read(&aside).unwrap());
+    t.passes();
+    assert_eq!(since(), Some(first));
 }
 
 /// The drive drops out at the end of a `check --repair`: the damage mark

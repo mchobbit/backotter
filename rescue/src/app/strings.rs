@@ -840,9 +840,11 @@ pub fn wont_fit(m: &str, used: &str, most: &str, need: &str) -> String {
     format!("{m} holds {used}; the most it could get on this disk is {most}.  It needs {need}, with room to spare.  Choose another disk.")
 }
 pub fn cant_resize(why: &str, m: &str, used: Option<&str>) -> String {
+    // (Most of bko-holt's reasons have no full stop.)
+    let why = why.trim_end_matches('.');
     match used {
-        Some(u) => format!("{why}  {m}: {u} in use at the backup.  Choose another disk."),
-        None => format!("{why}  Choose another disk."),
+        Some(u) => format!("{why}.  {m}: {u} in use at the backup.  Choose another disk."),
+        None => format!("{why}.  Choose another disk."),
     }
 }
 pub const CANT_RESIZE_WHY: &str = "bko-holt can't make this layout smaller.";
@@ -1614,6 +1616,24 @@ pub fn only_copy_undated(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<
          Erase {dev} and restore it {end}?"
     )
 }
+/// `only_copy` of an md array with partitions that nothing mounted (its
+/// `partitions`): which the restore makes without them.
+pub const MD_PARTITIONS_TODO: &str = "If you can do without what is on the partitions that the backup lacks, go on without them.  Else stop here: mount them and back up again, or copy off what they hold.";
+/// DEV: the array; PARTS: those partitions, MANY or one; DISK: the disk a member
+/// is on now; UNREAD: why that can't be read.
+pub fn md_partitions(dev: &str, parts: &str, many: bool, disk: Option<&str>, unread: Option<&str>) -> String {
+    let (its, was, them, their, hold) = if many { ("partitions", "were", "them", "their", "they hold") } else { ("partition", "was", "it", "its", "it holds") };
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether {dev} is still on {on}: {why}.  This may be {their} only copy."),
+        None => format!("{dev} is on {on} right now, and that is {their} only copy."),
+    };
+    format!(
+        "{dev} is an md (software RAID) array.  Its {its} {parts} {was} mounted nowhere when the backup was made, so the backup has none of the files on {them}.  {is}\n\n\
+         If you go on, the restore makes {dev} anew without partitions, and may erase what was on {them}.  Nothing can give those files back after that.  To keep them, say No, mount {them} and back up again, or copy off what {hold}.\n\n\
+         Restore {dev} without {them}?"
+    )
+}
 /// The same for DISK here, which isn't blank and may hold THINGS, what
 /// bko-backup left out: everything on it is erased, only on an explicit yes.
 pub const LEFT_OUT_TODO: &str = "If you can do without what is on that disk, let the restore erase it.  Else stop here, and copy off what it holds.";
@@ -1809,7 +1829,7 @@ pub fn leave_out(os: Option<&str>, disks: &[String], images: Option<&[String]>) 
         [] => ("An old disk".to_string(), "holds", "it", "the disk it goes to", "its"),
     };
     format!(
-        "The backup of {sys} holds the system's own files only.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
+        "The backup of {sys} holds only what is on the system's own partitions.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
          Leave {it} out, and {it} get{s} no disk here: nothing is erased or written for {it}, and the restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?",
         s = if disks.len() > 1 { "" } else { "s" },
@@ -1825,7 +1845,7 @@ fn leave_out_images(sys: &str, disks: &[String], images: &[String]) -> String {
     let (image, many) = images_of(images);
     let (those, stay) = if many { ("those images", "stay") } else { ("that image", "stays") };
     format!(
-        "The backup of {sys} holds the system's own files.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
+        "The backup of {sys} holds what is on the system's own partitions.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
          Leave {it} out, and {gets} no disk here: nothing is erased or written for {it}, so not {those} either, which {stay} in the backup.  The restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?"
     )
@@ -2320,6 +2340,15 @@ pub fn earlier_open(name: &str, pid: u32) -> String {
     format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const CANT_FOLLOW_TITLE: &str = "the restore can't be shown";
+/// After Follow it, when its events can't be read (WHY).
+pub fn cant_follow(name: &str, why: &str) -> String {
+    format!("The restore of {name} goes on by itself, but it can't be shown here ({why}).\n\nDon't turn the computer off, and don't start another restore until this one has ended.  Look again tries once more to show it, and goes on to the first screen once it has ended.\n\n{BACKUP_SAFE}")
+}
+/// The same while no bko-holt runs, that bko-rescue (pid PID) still open.
+pub fn cant_follow_open(name: &str, pid: u32, why: &str) -> String {
+    format!("The restore of {name} is open in another bko-rescue on this computer (pid {pid}), but it can't be shown here ({why}).  No step of it is running now.\n\nGo on with it there, or close that bko-rescue: Look again then goes on to the first screen.\n\n{BACKUP_SAFE}")
+}
 pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
 /// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
 pub fn may_run_yet(name: &str, unit: &str) -> String {
@@ -2696,6 +2725,9 @@ mod tests {
             problem_title(MAY_RUN_TITLE),
             may_run("bko-rescue-load-411-1", "no answer in 60 s"),
             may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            problem_title(CANT_FOLLOW_TITLE),
+            cant_follow("lovelace", "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
+            cant_follow_open("lovelace", 411, "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
             ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),
@@ -2773,6 +2805,8 @@ mod tests {
             only_copy_seed_todo(false, true),
             seed_comes_back_empty("sdb2", false),
             seed_comes_back_empty("sdb2", true),
+            md_partitions("md0", "md0p2 (ext4)", false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
+            md_partitions("md0", "md0p2 (ext4), md0p3 (xfs)", true, None, Some("sdb1 can't be read")),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),

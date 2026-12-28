@@ -14,7 +14,7 @@ use crate::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-mod btrfs;
+pub(crate) mod btrfs;
 mod sources;
 mod zfs;
 mod zfs_rules;
@@ -2815,7 +2815,9 @@ fn no_esp(e: &mounts::FstabEntry) -> String {
 /// BESIDE (`beside_own_tree`): a partition or LV of the user's own there is
 /// said whatever it holds, NTFS, exFAT or another system's ESP too, and
 /// mounting it doesn't get it into the backup.  What load makes nothing of
-/// there is load/apart.rs's (`dumped`).
+/// there is load/apart.rs's (`dumped`).  On another disk of such a system
+/// mounting it doesn't help either (`apart`); it does for what is on the
+/// tree's own disk and isn't BESIDE it, the system's ESP.
 /// SEEDS (`built_on_seeds`): a mounted btrfs shows the files on its seeds.
 fn warn_unmounted<'a>(
     sys: &Sys,
@@ -2826,10 +2828,11 @@ fn warn_unmounted<'a>(
     beside: Option<&crate::load::layout::Layout>,
     seeds: &BTreeMap<String, Vec<btrfs::Seed>>,
 ) -> Vec<&'a Value> {
-    use crate::load::unbacked::FILLED;
+    use crate::load::unbacked::{ANOTHER_WAY, FILLED, on_the_trees_disk};
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let own_tree = has_own_tree(sys);
     // Whether `no_esp` is said of an ESP that fstab has at /boot.
-    let no_esp_said = !has_own_tree(sys) && !mounts.iter().any(|m| m.target == "/boot");
+    let no_esp_said = !own_tree && !mounts.iter().any(|m| m.target == "/boot");
     let mut lvs: Vec<&Value> = Vec::new();
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
@@ -2970,10 +2973,12 @@ fn warn_unmounted<'a>(
         } else {
             "a restore makes it anew, empty"
         };
-        let todo = extra.map_or_else(
-            || "if it holds data, mount it and dump and back up again, or back it up another way".into(),
-            |(_, todo)| todo,
-        );
+        let apart = own_tree && !beside.is_some_and(|l| on_the_trees_disk(l, name(x).as_str()));
+        let todo = match extra {
+            Some((_, todo)) => todo,
+            None if apart => format!("if it holds data, {ANOTHER_WAY}"),
+            None => "if it holds data, mount it and dump and back up again, or back it up another way".into(),
+        };
         sys.warn(format!(
             "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; {todo}"
         ));
@@ -2995,9 +3000,12 @@ fn said(sys: &Sys, ty: &str, esp: bool, file: &str, options: &[&str]) -> bool {
                 || (at == "/boot" && (esp || crate::boot::is_gentoo(sys)))))
 }
 
-/// Whether the backup of this system is its own tree, by its os-release.
-fn has_own_tree(sys: &Sys) -> bool {
-    let os = crate::osrel::read(sys);
+/// Whether the backup of this system is its own tree, by its os-release: for
+/// `EasyOS` and Puppy the one that the dump makes, as theirs is another's.
+pub(crate) fn has_own_tree(sys: &Sys) -> bool {
+    let os = crate::easyos::live_os(sys)
+        .or_else(|| crate::puppy::live_os(sys))
+        .or_else(|| crate::osrel::read(sys));
     crate::load::unbacked::own_tree_id(os.as_ref().and_then(|o| o.get("ID")))
 }
 
@@ -3899,7 +3907,7 @@ pub fn build_with(
     // real root's, at /media/root-ro.
     let real_etc = |p: &str| crate::nitrux::real_path(os, &mountinfo, p);
     let fstab_entries = sys
-        .read(&real_etc("/etc/fstab"))
+        .read_or_warn(&real_etc("/etc/fstab"), mounts::FSTAB_SAYS)
         .map(|t| mounts::parse_fstab(&t));
     // Each entry's device, and why where more than one holds its name: the
     // one `resolves_to` and the backup sources both go by.
@@ -4415,6 +4423,8 @@ pub fn build_with(
             }
         }
     }
+    let encrypted = "which encrypted devices the system opens when it starts";
+    let crypttab_text = sys.read_or_warn(&real_etc("/etc/crypttab"), encrypted);
     let kdelinux = sysupdate.as_ref().filter(|d| d.kdelinux.is_some());
     let extra = kdelinux.is_some() || tinyhat.is_some() || snapcore.is_some() || steamos.is_some();
     let beside = extra.then(|| {
@@ -4425,7 +4435,7 @@ pub fn build_with(
         let from: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
         let lines = fstab_resolved.iter();
         let lines: Vec<Value> = lines.map(|(e, d)| e.to_json(d.as_deref())).collect();
-        let tab = mounts::parse_crypttab(&sys.read(&real_etc("/etc/crypttab")).unwrap_or_default());
+        let tab = mounts::parse_crypttab(crypttab_text.as_deref().unwrap_or_default());
         let tab = tab.iter();
         let tab: Vec<Value> = tab
             .map(|e| e.to_json(ctx.resolve(sys, &e.device).as_deref()))
@@ -4480,7 +4490,7 @@ pub fn build_with(
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
     warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
-    let crypttab: Value = match sys.read(&real_etc("/etc/crypttab")) {
+    let crypttab: Value = match crypttab_text {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
                 .iter()
@@ -4505,7 +4515,7 @@ pub fn build_with(
     // removable device, or under a key mode dmcrypt refuses, isn't looked
     // for), and what wasn't a plain setting.  Left out when
     // the file has nothing but comments (the package's stock file).
-    let dmcrypt: Option<Value> = sys.read(&real_etc("/etc/conf.d/dmcrypt")).and_then(|t| {
+    let dmcrypt: Option<Value> = sys.read_or_warn(&real_etc("/etc/conf.d/dmcrypt"), encrypted).and_then(|t| {
         let (entries, other) = mounts::parse_dmcrypt(&t);
         if entries.is_empty() && other.is_empty() {
             return None;
@@ -4944,6 +4954,9 @@ pub fn build_with(
     idle_pool_warnings(sys, None, &out);
     crate::covered::warn(sys, &mountinfo, &layout_mounts, &own_places, &mut out);
     for w in crate::covered::part_warnings(&out) {
+        sys.warn(w);
+    }
+    for w in crate::covered::subvolume_warnings(&out) {
         sys.warn(w);
     }
     out.put("warnings", sys.warnings());
@@ -6435,6 +6448,37 @@ mod tests {
                 "origin {origin}: {}",
                 v.pretty()
             );
+        }
+    }
+
+    /// An fstab, crypttab or dmcrypt that is there but can't be read (here a
+    /// folder) is warned of by name, with the reason; a missing one isn't.
+    #[test]
+    fn a_table_that_cant_be_read_is_warned_of() {
+        let warnings = |unreadable: Option<&str>| {
+            let t = crate::testutil::Tree::new("unreadable-tab");
+            t.file("/etc/issue", "");
+            if let Some(f) = unreadable {
+                t.dir(f);
+            }
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let v = build_only(&s, None, "2026-12-28T00:00:00Z", &[]);
+            let w = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
+            w.filter_map(Value::as_str)
+                .filter(|w| w.starts_with("/etc/") && w.contains(" can't be read ("))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(warnings(None), [""; 0]);
+        for (file, says) in [
+            ("/etc/fstab", "which file systems the system mounts"),
+            ("/etc/crypttab", "which encrypted devices the system opens"),
+            ("/etc/conf.d/dmcrypt", "which encrypted devices the system opens"),
+        ] {
+            let w = warnings(Some(file));
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].starts_with(&format!("{file} can't be read (Is a directory")), "{w:?}");
+            assert!(w[0].contains(&format!("so this dump doesn't say {says} when it starts: a restore can't check")), "{w:?}");
         }
     }
 

@@ -16,10 +16,11 @@
 //! variable.
 
 use super::Options;
-use super::commands::{Cmd, GRUB_KEEP_FALLBACK, KeyAsk};
+use super::commands::{Cmd, GRUB_KEEP_FALLBACK, KeyAsk, LabelPool, label_pool};
 use super::layout::{Disk, Layout};
 use super::plan::Planned;
 use super::target::{self, Mapping, System, TargetDisk};
+use crate::covered;
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
 use std::io::Write;
@@ -652,22 +653,40 @@ fn reformat_possible(v: &Value) -> bool {
         .any(|p| matches!(p.str_field("reason"), Some("not_linux" | "own_tools")))
 }
 
+/// START and every source device under it: the slaves of a mapping, the members
+/// of an array, the chunks of a softraid volume, and the array or volume that a
+/// partition is on.
+fn stacked_on(layout: &Layout, start: &str) -> Vec<String> {
+    let mut all = vec![start.to_string()];
+    let mut i = 0;
+    while i < all.len() && i < 64 {
+        let mut under = layout.slaves(&all[i]);
+        for sect in ["md_arrays", "softraid_volumes"] {
+            for v in layout.arr(&["storage", sect]) {
+                if v.get_str("name") == Some(all[i].as_str()) {
+                    let chunks = v.arr_at(&["softraid", "chunks"]).iter();
+                    under.extend(chunks.filter_map(Value::as_str).map(str::to_string));
+                } else if ["partitions", "label_partitions"].iter().any(|k| {
+                    let mut parts = v.arr_at(&[k]).iter();
+                    parts.any(|p| p.get_str("name") == Some(all[i].as_str()))
+                }) {
+                    under.extend(v.get_str("name").map(str::to_string));
+                }
+            }
+        }
+        for s in under {
+            if !all.contains(&s) {
+                all.push(s);
+            }
+        }
+        i += 1;
+    }
+    all
+}
+
 /// The mount points of the source's fstab (non-swap, absolute) that sit on
 /// any of DEVS (source names) or on what's stacked under them.
 fn mounts_on(layout: &Layout, devs: &[String]) -> Vec<String> {
-    let below = |start: &str| -> Vec<String> {
-        let mut all = vec![start.to_string()];
-        let mut i = 0;
-        while i < all.len() && i < 64 {
-            for s in layout.slaves(&all[i]) {
-                if !all.contains(&s) {
-                    all.push(s);
-                }
-            }
-            i += 1;
-        }
-        all
-    };
     let mut out = Vec::new();
     for e in layout.arr(&["storage", "fstab"]) {
         let (Some(file), Some(r)) = (e.get_str("file"), e.get_str("resolves_to")) else {
@@ -679,11 +698,88 @@ fn mounts_on(layout: &Layout, devs: &[String]) -> Vec<String> {
         {
             continue;
         }
-        if below(r).iter().any(|x| devs.contains(x)) {
+        if stacked_on(layout, r).iter().any(|x| devs.contains(x)) {
             out.push(file.to_string());
         }
     }
     out
+}
+
+/// What the source disk D held: the mount points on it (the plan's
+/// `source.mounts`), and whether it held the system (`source.system`).
+///
+/// fstab's lines come first, but many systems have none for their root (ZFS,
+/// GNOME OS, Ubuntu Core), so what was mounted follows, without the second
+/// views of a directory (`alias_of`).  Then the datasets of a ZFS pool that
+/// weren't mounted, but none at `/` (an old boot environment, another machine's
+/// copy) or where something else was.
+fn held_by(layout: &Layout, d: &Disk) -> (Vec<String>, bool) {
+    // Its partitions, the BSDs' disklabel partitions, where their filesystems
+    // are, and what GELI opened of them.
+    let mut devs: Vec<String> = Vec::new();
+    for x in layout.device(&d.name) {
+        let parts = ["partitions", "label_partitions"];
+        let parts = parts.iter().flat_map(|k| x.arr_at(&[k]));
+        for y in std::iter::once(x).chain(parts) {
+            let names = [y.get_str("name"), y.str_at(&["geli", "provider"])];
+            devs.extend(names.into_iter().flatten().map(str::to_string));
+        }
+    }
+    let on = |x: &str| stacked_on(layout, x).iter().any(|y| devs.contains(y));
+
+    let imported = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+    let labels = layout.arr(&["storage", "zfs", "pools_from_labels"]).iter();
+    let pools: Vec<&str> = labels
+        .filter(|l| {
+            !matches!(
+                label_pool(l, imported),
+                LabelPool::Aux | LabelPool::Namesake(_)
+            )
+        })
+        .filter(|l| {
+            let mut members = l.arr_at(&["member_devices"]).iter();
+            members.any(|m| m.as_str().is_some_and(on))
+        })
+        .filter_map(|l| l.get_str("name"))
+        .collect();
+    let in_pool = |name: &str| pools.contains(&name.split('/').next().unwrap_or(name));
+
+    let mounts = layout.arr(&["storage", "mounts"]);
+    let mounted = mounts
+        .iter()
+        .filter(|m| m.get("alias_of").is_none())
+        .filter(|m| match m.get_str("fstype") {
+            Some("zfs") => m.get_str("source").is_some_and(in_pool),
+            _ => covered::devices(&layout.v, m).into_iter().any(on),
+        })
+        .filter_map(|m| m.get_str("target"));
+    let datasets = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
+    let idle = datasets
+        .filter(|x| x.get_str("name").is_some_and(in_pool) && x.get_str("canmount") != Some("off"))
+        .filter_map(|x| x.get_str("mountpoint"))
+        .filter(|at| *at != "/" && !mounts.iter().any(|m| m.get_str("target") == Some(*at)));
+    let mut out = mounts_on(layout, &devs);
+    for at in mounted.chain(idle).filter(|at| at.starts_with('/')) {
+        if !out.iter().any(|m| m == at) {
+            out.push(at.to_string());
+        }
+    }
+
+    // A system whose backup is its own tree may have had no `/` on a disk (Tiny
+    // Hat, Ubuntu Core, ZimaOS): all files backed up there are the system's.  An
+    // image of a raw volume or partition may be a data disk's.
+    let own = covered::tree_of(&layout.v).is_some();
+    let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
+    let system = out.iter().any(|m| m == "/")
+        || sources.any(|b| {
+            let of_it = if own {
+                b.get_str("fstype") != Some("raw")
+            } else {
+                b.get_str("path") == Some("/")
+            };
+            of_it && b.get_str("device").is_some_and(on)
+        });
+    (out, system)
 }
 
 /// The keys a person answers, grouped (holt-json.md, the plan's `keys`):
@@ -842,7 +938,9 @@ pub(crate) fn zfs_key_asks(
 
 /// The LUKS2 tokens the restore doesn't bring back (TPM2, FIDO2, a
 /// recovery key's): each to enrol again.  A kept header brings its own.
-fn tokens_json(layout: &Layout) -> Value {
+/// LAYOUT is the one the stages build from: a disk that --leave-out-disk or
+/// --pools leaves out stays as it is, with its enrolments.
+pub(crate) fn tokens_json(layout: &Layout) -> Vec<Value> {
     let v = &layout.v;
     let mut out = Vec::new();
     let mut devs: Vec<(String, Value)> = Vec::new();
@@ -893,7 +991,7 @@ fn tokens_json(layout: &Layout) -> Value {
             );
         }
     }
-    Value::Arr(out)
+    out
 }
 
 /// For each mount point --reformat could name, the types it could become
@@ -1091,8 +1189,7 @@ pub fn plan_doc(
                     super::layout::TableKind::Gpt => "gpt",
                     super::layout::TableKind::Mbr => "dos",
                 });
-                let mut devs: Vec<String> = vec![d.name.clone()];
-                devs.extend(d.parts.iter().map(|x| x.name.clone()));
+                let (mounts, system) = held_by(layout, d);
                 let source = Obj::new()
                     .set("name", d.name.as_str())
                     .set("size_bytes", d.size_bytes)
@@ -1101,7 +1198,8 @@ pub fn plan_doc(
                     .set("wwid", d.wwid.clone())
                     .set("sector", d.sector_size)
                     .set("table", table)
-                    .set("mounts", mounts_on(layout, &devs))
+                    .set("mounts", mounts)
+                    .set("system", system)
                     .set("largest", largest);
                 let tgt =
                     p.mapping
@@ -1223,7 +1321,10 @@ pub fn plan_doc(
         .set("candidates", candidates)
         .set("erase", opts.erase.clone())
         .set("keys", keys_json(layout, opts, p))
-        .set("tokens", tokens_json(layout))
+        .set(
+            "tokens",
+            facts.map_or_else(|| tokens_json(layout), |f| f.tokens.clone()),
+        )
         .set("reformat", reformat_json(layout, layout_text, opts))
         .set("fit", fit_json(opts, &p.fit))
         .set("problems", p.problems.to_json())
@@ -1901,6 +2002,149 @@ mod tests {
             .iter()
             .filter_map(|p| p.get_str("code").map(str::to_string))
             .collect()
+    }
+
+    fn dump(name: &str) -> Value {
+        let at = env!("CARGO_MANIFEST_DIR");
+        let p = format!("{at}/tests/corpus/{name}/src.json");
+        crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// What each used disk of dump V held, as `disks[].source` says it.
+    fn held(v: Value) -> Vec<(String, Vec<String>, bool)> {
+        let l = Layout::from_json(v).unwrap();
+        let used = l.disks.iter().filter(|d| d.used);
+        used.map(|d| {
+            let (mounts, system) = held_by(&l, d);
+            (d.name.clone(), mounts, system)
+        })
+        .collect()
+    }
+
+    /// In every recorded dump a disk held the system, and no disk is said to have
+    /// held nothing: whatever the system names its root by.
+    #[test]
+    fn every_dump_has_its_system_on_a_disk() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let (mut dumps, mut bad) = (0, Vec::new());
+        for e in std::fs::read_dir(corpus).unwrap() {
+            let e = e.unwrap();
+            if !e.path().join("src.json").is_file() {
+                continue;
+            }
+            dumps += 1;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let disks = held(dump(&name));
+            let nothing = |d: &(String, Vec<String>, bool)| d.1.is_empty() && !d.2;
+            if !disks.iter().any(|d| d.2) || disks.iter().any(nothing) {
+                bad.push((name, disks));
+            }
+        }
+        assert!(dumps > 100, "{dumps}");
+        assert!(bad.is_empty(), "{} of {dumps}: {bad:#?}", bad.len());
+    }
+
+    /// Where the root has no fstab line that leads to a partition of the disk: a
+    /// ZFS mirror, the BSDs' labels, a system with no `/` on a disk.
+    #[test]
+    fn what_a_disk_held_without_an_fstab_line() {
+        let all = |name: &str| held(dump(name));
+        for (name, disks) in [
+            ("freebsd15-mirror", 2),
+            ("freebsd15-geli", 1),
+            ("omnios58-mirror", 2),
+            ("proxmox9-mirror", 2),
+            ("fedora44-raid", 2),
+            ("netbsd11", 1),
+            ("openbsd8", 1),
+            ("dragonfly6", 1),
+            ("gnomeos51", 1),
+        ] {
+            let got = all(name);
+            assert_eq!(got.len(), disks, "{name}: {got:?}");
+            for (disk, mounts, system) in got {
+                assert!(system && mounts.iter().any(|m| m == "/"), "{name}: {disk} {mounts:?}");
+            }
+        }
+        // No second views, and no `/`, which wasn't on the disk.
+        let (_, mounts, system) = all("tinyhat64").remove(0);
+        assert_eq!((mounts, system), (s(&["/persist", "/media/vda1"]), true));
+        let (_, mounts, system) = all("steamos3").remove(0);
+        assert!(system && mounts.iter().any(|m| m == "/home"), "{mounts:?}");
+        assert!(!mounts.iter().any(|m| m == "/nix"), "{mounts:?}");
+    }
+
+    /// OpenBSD's encrypted root is on a softraid volume, whose chunk is on the
+    /// disk.
+    #[test]
+    fn a_softraid_volumes_mounts_are_its_chunks_disks() {
+        let mut v = dump("openbsd8");
+        let text = r#"[{"name": "sd1", "label_partitions": [{"name": "sd1a"}], "softraid": {"chunks": ["sd0a"]}}]"#;
+        let storage = v.at_mut(&["storage"]).unwrap();
+        storage.put("softraid_volumes", crate::json::parse(text).unwrap());
+        storage.put("fstab", Value::Arr(vec![]));
+        let mounts = r#"[{"target": "/", "source": "/dev/sd1a", "device": "sd1a", "fstype": "ffs"}]"#;
+        storage.put("mounts", crate::json::parse(mounts).unwrap());
+        assert_eq!(held(v), [("sd0".to_string(), s(&["/"]), true)]);
+    }
+
+    /// Where the backup is the system's own tree, a data disk that it has only an
+    /// image from, of a raw volume or of a raw partition, isn't the system's.
+    #[test]
+    fn a_raw_image_beside_an_own_tree_isnt_the_system() {
+        let mut v = dump("tinyhat64");
+        for (at, new) in [
+            ("disks", r#"{"name": "sdy", "size_bytes": 1000204886016, "content": {"type": "LVM2_member"}}"#),
+            ("disks", r#"{"name": "sdz", "size_bytes": 1000204886016, "partition_table": {"type": "gpt"}, "partitions": [{"name": "sdz1"}]}"#),
+            ("dm_devices", r#"{"name": "dm-9", "slaves": ["sdy"], "raw_volume": {"image": "/.bko-holt/raw/nas/blob.img"}}"#),
+            ("backup_sources", r#"{"path": "/.bko-holt/raw/nas/blob.img", "device": "dm-9", "fstype": "raw"}"#),
+            ("backup_sources", r#"{"path": "/.bko-holt/rawpart/x.img", "device": "sdz1", "fstype": "raw"}"#),
+        ] {
+            let new = crate::json::parse(new).unwrap();
+            let all = v.at_mut(&["storage", at]).and_then(Value::as_array_mut);
+            all.unwrap().push(new);
+        }
+        let system: Vec<(String, bool)> = held(v).into_iter().map(|(d, _, s)| (d, s)).collect();
+        let want = [("vda", true), ("sdy", false), ("sdz", false)];
+        assert_eq!(system, want.map(|(d, s)| (d.to_string(), s)));
+    }
+
+    /// A data disk is told from the system's: by what was mounted from it without
+    /// an fstab line, and by its pool's datasets, but not by one that would be
+    /// mounted where the system's own is (another machine's copy, received).
+    #[test]
+    fn a_data_disk_isnt_the_system() {
+        let mut v = dump("proxmox9-mirror");
+        let list = |v: &mut Value, at: &[&str], new: &str| {
+            let new = crate::json::parse(new).unwrap();
+            v.at_mut(at).and_then(Value::as_array_mut).unwrap().push(new);
+        };
+        for disk in [
+            r#"{"name": "sdy", "size_bytes": 1000204886016, "content": {"type": "zfs_member", "label": "tank"}}"#,
+            r#"{"name": "sdz", "size_bytes": 1000204886016, "content": {"type": "ext4"}}"#,
+        ] {
+            list(&mut v, &["storage", "disks"], disk);
+        }
+        let mounted = r#"{"target": "/media/photos", "source": "/dev/sdz", "device": "sdz", "fstype": "ext4"}"#;
+        list(&mut v, &["storage", "mounts"], mounted);
+        let zfs = ["storage", "zfs"];
+        let label = r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["sdy"]}"#;
+        list(&mut v, &[zfs[0], zfs[1], "pools_from_labels"], label);
+        let pool = r#"{"name": "tank", "properties": {"guid": "77"}}"#;
+        list(&mut v, &[zfs[0], zfs[1], "tools", "imported_pools"], pool);
+        for (name, at, canmount) in [
+            ("tank", "/tank", "on"),
+            ("tank/copy/ROOT/pve-1", "/", "noauto"),
+            ("tank/copy/data", "/var/lib/vz", "on"),
+            ("tank/empty", "/tank/empty", "off"),
+        ] {
+            let d = format!(r#"{{"name": "{name}", "mountpoint": "{at}", "canmount": "{canmount}"}}"#);
+            list(&mut v, &[zfs[0], zfs[1], "tools", "datasets"], &d);
+        }
+        let got = held(v);
+        assert!(got[0].2 && got[1].2, "{got:?}");
+        assert_eq!(got[2], ("sdy".to_string(), s(&["/tank"]), false));
+        assert_eq!(got[3], ("sdz".to_string(), s(&["/media/photos"]), false));
     }
 
     /// The largest partition's mount and space in use are those of a place where

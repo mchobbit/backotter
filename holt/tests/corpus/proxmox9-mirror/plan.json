@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": ["/", "/var/lib/vz", "/rpool", "/rpool/ROOT", "/rpool/data", "/rpool/data/subvol-101-disk-0"],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 25231867392,
@@ -86,7 +87,8 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": ["/", "/var/lib/vz", "/rpool", "/rpool/ROOT", "/rpool/data", "/rpool/data/subvol-101-disk-0"],
+        "system": true,
         "largest": {
           "partition": "vdb3",
           "size_bytes": 25231867392,

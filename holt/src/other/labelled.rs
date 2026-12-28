@@ -521,7 +521,7 @@ pub fn report(
         .collect();
     // Each mount's size and space used (RT10m).
     super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
-    let fstab = match sys.read("/etc/fstab") {
+    let fstab = match sys.read_or_warn("/etc/fstab", mounts::FSTAB_SAYS) {
         Some(t) => Value::Arr(
             mounts::parse_fstab(&t)
                 .iter()

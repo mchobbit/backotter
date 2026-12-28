@@ -230,6 +230,9 @@ pub struct Inputs<'a> {
     pub at_setup: Option<&'a Keyboard>,
     /// `earliest`'s; None leaves the key out.
     pub layouts_since: Option<String>,
+    /// It is None because a backup that may say it couldn't be read
+    /// (`SINCE_UNREAD_KEY`).
+    pub since_unread: bool,
     pub password_hint: Option<String>,
 }
 
@@ -337,6 +340,8 @@ pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
     if let Some(t) = &i.layouts_since {
         let s = stamp(t).ok_or_else(|| format!("layouts_since {t:?} isn't a time"))?;
         doc.put(bko_holt::stick::LAYOUTS_SINCE_KEY, s);
+    } else if i.since_unread {
+        doc.put(SINCE_UNREAD_KEY, true);
     }
     if let Some(h) = i.password_hint.as_deref().filter(|h| !h.is_empty()) {
         doc.put(bko_holt::stick::HINT_KEY, h);
@@ -566,6 +571,13 @@ pub fn sequence_of(system: &Value) -> Option<u64> {
 
 // ---- layouts_since ----------------------------------------------------------
 
+/// `true` in a system.json without `layouts_since` whose machine may have an
+/// earlier one, in a backup that couldn't be read: the time of the backup
+/// itself isn't it.  bko-stick-backup (bko-store) then writes this key on,
+/// never a time of its own; a run looks in the backups before it
+/// (`decide::carried`).
+pub const SINCE_UNREAD_KEY: &str = "layouts_since_unread";
+
 /// T, an RFC 3339 time, as `layouts_since` is written: UTC, whole seconds
 /// rounded down, `YYYY-MM-DDTHH:MM:SSZ`.  None when it isn't a time, or is
 /// before 1970.
@@ -578,7 +590,8 @@ pub fn stamp(t: &str) -> Option<String> {
 /// `layouts_since`): its own, when it has one that is a time; else, when it
 /// is a system.json at all, the time of SNAPSHOT, the one it was read from
 /// (the first whose read-back passed); else none.  SYSTEM None: the
-/// snapshot holds none (bko-store's `-`).
+/// snapshot holds none (bko-store's `-`).  `SINCE_UNREAD_KEY` isn't looked
+/// at here: `decide::carried` reads on past such a backup.
 pub fn snapshot_since(system: Option<&Value>, snapshot: Option<&Snapshot>) -> Option<String> {
     let doc = system?;
     if let Some(t) = doc
@@ -680,6 +693,7 @@ mod tests {
             }],
             at_setup: None,
             layouts_since: None,
+            since_unread: false,
             password_hint: None,
         }
     }
@@ -800,6 +814,15 @@ mod tests {
         };
         assert!(build(&i).unwrap_err().contains("password"));
         i.repository = Repository::Local { url: "/r".into() };
+        // Not known, for a backup that couldn't be read: said, so that
+        // bko-stick-backup doesn't take this backup for the first.
+        assert_eq!(doc.get(SINCE_UNREAD_KEY), None);
+        i.since_unread = true;
+        assert_eq!(build(&i).unwrap().get(SINCE_UNREAD_KEY), None);
+        i.layouts_since = None;
+        let doc = build(&i).unwrap();
+        assert_eq!(doc.get(SINCE_UNREAD_KEY), Some(&Value::Bool(true)));
+        assert_eq!(doc.get("layouts_since"), None);
         i.layouts_since = Some("yesterday".into());
         assert!(build(&i).is_err());
     }

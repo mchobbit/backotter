@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "dos",
-        "mounts": [],
+        "mounts": ["/"],
+        "system": true,
         "largest": {
           "partition": "sd0mbr4",
           "size_bytes": 17179836416,

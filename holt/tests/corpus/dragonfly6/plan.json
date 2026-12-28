@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "dos",
-        "mounts": [],
+        "mounts": ["/", "/boot"],
+        "system": true,
         "largest": {
           "partition": "vbd0s1",
           "size_bytes": 17179771392,

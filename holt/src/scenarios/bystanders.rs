@@ -221,9 +221,9 @@ fn status_and_report_bug_name_them() {
         o
     };
     assert_eq!(
-        crate::load::disk_pairs(&raw(&["--map", "vda=vdb", "--exclude-disk", "SRC-ZFS"]), &text, &sys),
+        crate::load::disk_pairs(&raw(&["--map", "vda=vdb", "--exclude-disk", "SRC-ZFS"]), &text, &sys).0,
         [("vda".to_string(), "vdb".to_string())]
     );
-    assert!(crate::load::disk_pairs(&raw(&["--exclude-disk", "/dev/vdc1"]), &text, &sys).is_empty());
-    assert!(crate::load::disk_pairs(&raw(&["--exclude-disk", "NOSUCH"]), &text, &sys).is_empty());
+    assert!(crate::load::disk_pairs(&raw(&["--exclude-disk", "/dev/vdc1"]), &text, &sys).0.is_empty());
+    assert!(crate::load::disk_pairs(&raw(&["--exclude-disk", "NOSUCH"]), &text, &sys).0.is_empty());
 }

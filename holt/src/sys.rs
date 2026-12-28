@@ -1425,6 +1425,19 @@ impl Sys {
         }
     }
 
+    /// `read` for a file whose entries a restore goes by: one that is there
+    /// but can't be read is warned of, so that it isn't taken for missing.
+    /// SAYS: what the dump lacks without it, in the plural.
+    pub fn read_or_warn(&self, abs: &str, says: &str) -> Option<String> {
+        let bytes = self.read_or_why(abs).unwrap_or_else(|why| {
+            self.warn(format!(
+                "{abs} can't be read ({why}), so this dump doesn't say {says}: a restore can't check that the restored system finds them; make a new dump once the file can be read"
+            ));
+            None
+        });
+        bytes.map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
     /// Whether the files at A and B hold the same bytes, read a piece at a
     /// time whatever their size; None if either can't be read.
     pub fn same_bytes(&self, a: &str, b: &str) -> Option<bool> {
@@ -1681,7 +1694,9 @@ impl Sys {
         self.twice(prog, || self.run_any(prog, args))
     }
 
-    fn twice(&self, prog: &str, run: impl Fn() -> Option<String>) -> Option<String> {
+    /// RUN's answer, asked once more a moment later when there is none and
+    /// PROG, which it runs, is installed.
+    pub(crate) fn twice<T>(&self, prog: &str, run: impl Fn() -> Option<T>) -> Option<T> {
         run().or_else(|| {
             if !self.runs_commands || !self.installed(prog) {
                 return None;

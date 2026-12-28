@@ -29,6 +29,13 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_some())
 }
 
+/// Why load doesn't take FLAG, which changes a partition's name or size.
+pub(crate) fn not_with(flag: &str) -> String {
+    format!(
+        "SteamOS with {flag} isn't restored in version 1: the partsets name every partition by its PARTUUID, and home's size is SteamOS's own to grow at its first boot"
+    )
+}
+
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
@@ -623,7 +630,7 @@ impl Builder<'_> {
             ("--new-machine", self.opts.new_machine),
         ];
         for (o, _) in opt.iter().filter(|(_, on)| *on) {
-            self.problems.push(format!("SteamOS with {o} isn't restored in version 1: the partsets name every partition by its PARTUUID, and home's size is SteamOS's own to grow at its first boot"));
+            self.problems.push(not_with(o));
         }
         if slot(st, &slf).is_some_and(|v| {
             yes(v, &["read", "rootfs"]) && v.get("manifest").is_none_or(Value::is_null)

@@ -57,8 +57,10 @@
           "/boot/writable",
           "/usr/local",
           "/boot/grub2/i386-pc",
-          "/boot/grub2/x86_64-efi"
+          "/boot/grub2/x86_64-efi",
+          "/etc"
         ],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 25745669632,

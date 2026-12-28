@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": ["/", "/var", "/export", "/export/home", "/rpool", "/export/home/tester"],
+        "system": true,
         "largest": {
           "partition": "c2t0d0s1",
           "size_bytes": 16902897152,

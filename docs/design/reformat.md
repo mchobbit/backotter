@@ -361,7 +361,9 @@ come along to a filesystem without it.
   onto XFS with rustic-bko 0.11.4+backotter.6 and .8, strict exit or not.
 - `bko-holt rewrite` makes the edits in the table, and with `--check` lists
   each initramfs image and fails on a missing module or a command line still
-  asking for a subvolume.  The leftovers and the old type's tools are
+  asking for a subvolume.  Both fail (exit 1) where a folder they look in
+  can't be read, once the rest is done; one that isn't there is empty.  The
+  leftovers and the old type's tools are
   listed in load.log, not yet in `status`.  The `grub.d` exception is waiting
   for a case that needs it.
 - The oldest kernel is the lowest of `boot.kernels.installed` and

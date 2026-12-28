@@ -10350,7 +10350,11 @@ fn a_passed_over_entry_with_a_disk_not_mapped() {
         // This system's entry made first, or no change.
         let put = says && !what.contains("unknown");
         assert_eq!(n.contains("EFI/debian's loader is the first"), put, "{what}: {n}");
-        assert!(!n.contains("WARNING"), "{what}: {n}");
+        // (But that vdb2, mounted nowhere, is made empty.)
+        let of_entry = |n: &&String| {
+            n.contains("WARNING") && !n.starts_with("vdb2: WARNING: its ext4 is made anew")
+        };
+        assert_eq!(b.notes.iter().find(of_entry), None, "{what}");
         let bt = text(b.stage(Stage::Boot));
         let ubuntus = "\\EFI\\ubuntu\\shimx64.efi".to_string();
         assert_eq!(created(&bt).last() == Some(&ubuntus), put, "{what}: {bt}");

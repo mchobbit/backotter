@@ -732,22 +732,33 @@ pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
     )
 }
 
+/// The ZFS volume that SPEC is, by /dev/zvol/VOLUME or by the label or the ID
+/// of the UFS on it (`glabel status`: `sysctl kern.geom.conftxt` has those of
+/// the disks and memory disks alone).
+pub(super) fn volume_of(sys: &Sys, spec: &str) -> Option<String> {
+    if let Some(n) = spec.strip_prefix("/dev/zvol/") {
+        return Some(n.to_string());
+    }
+    let label = spec.strip_prefix("/dev/").filter(|n| n.starts_with("ufs/") || n.starts_with("ufsid/"))?;
+    let on = sys.run("glabel", &["status", "-s"])?.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next() == Some(label)).then(|| w.nth(1)?.strip_prefix("zvol/").map(str::to_string)).flatten()
+    });
+    on
+}
+
 /// Gives each ZFS volume of ZFS that a line of LINES, the mounts and fstab,
 /// has as a UFS, by /dev/zvol/VOLUME or by the UFS's label or ID
 /// (/dev/ufs/NAME, /dev/ufsid/ID), its `ufs`: the `newfs` that makes it again
 /// and its `tunefs` settings, as a partition's, those `names`, and the ID.
 fn add_zvol_ufs<'e>(sys: &Sys, zfs: &mut Value, lines: impl Iterator<Item = &'e mounts::FstabEntry>) {
-    let mut geom = None;
-    let mut vols: Vec<(String, Option<&str>)> = Vec::new();
-    for m in lines.filter(|m| m.vfstype == "ufs") {
-        if let Some(n) = m.spec.strip_prefix("/dev/zvol/") {
-            vols.push((n.to_string(), None));
-        } else if m.spec.starts_with("/dev/ufs/") || m.spec.starts_with("/dev/ufsid/") {
-            let geom = geom.get_or_insert_with(|| sys.run("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
-            let on = under_label(geom, m.spec.trim_start_matches("/dev/"));
-            vols.extend(on.and_then(|n| Some((n.strip_prefix("zvol/")?.to_string(), Some(m.spec.as_str())))));
-        }
-    }
+    let vols: Vec<(String, Option<&str>)> = lines
+        .filter(|m| m.vfstype == "ufs")
+        .filter_map(|m| {
+            let own = m.spec.starts_with("/dev/zvol/");
+            Some((volume_of(sys, &m.spec)?, (!own).then_some(m.spec.as_str())))
+        })
+        .collect();
     let list = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut);
     for d in list.into_iter().flatten() {
         let Some(name) = d.get_str("name").filter(|n| vols.iter().any(|(v, _)| v == n)) else {
@@ -1548,9 +1559,9 @@ pub(super) mod tests {
     #[test]
     fn a_ufs_on_a_volume_is_found_by_its_label_and_id() {
         let t = crate::testutil::Tree::new("zvol-ufs");
-        let geom = "0 DISK vtbd0 100 512 hd 1 sc 1\n1 PART vtbd0p2 50 512 i 2\n2 LABEL ufs/other 50 512 i 0\n0 ZFS::ZVOL zvol/vm/a 100 512\n1 LABEL ufs/vola 100 512 i 0\n1 LABEL ufsid/68aa00112233aabb 100 512 i 0\n0 ZFS::ZVOL zvol/vm/b 100 512\n";
+        let labels = "                 ufs/other  N/A  vtbd0p2\n                  ufs/vola  N/A  zvol/vm/a\n    ufsid/68aa00112233aabb  N/A  zvol/vm/a\n";
         let r = crate::sys::FakeRunner::default()
-            .with("sysctl -n kern.geom.conftxt", geom)
+            .with("glabel status -s", labels)
             .with("dumpfs -m /dev/zvol/vm/a", "# newfs command for x\nnewfs -L vola -O 2 -U /dev/zvol/vm/a \n");
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut zfs = crate::json::parse(r#"{"tools": {"datasets": [{"name": "vm/a"}, {"name": "vm/b"}]}}"#).unwrap();

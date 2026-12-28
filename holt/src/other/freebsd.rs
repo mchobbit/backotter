@@ -2152,6 +2152,18 @@ pub(super) mod tests {
         assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
     }
 
+    /// The dump of a FreeBSD with content of type TY on a second disk's only
+    /// partition, vtbd1p1, and its plan.
+    pub(in crate::other) fn beside(ty: &str) -> (Value, crate::load::commands::Built, Vec<String>) {
+        let img = gpt_disk(1, &[("0fc63daf-8483-4772-8e79-3d69d8477de4", 40, 8150)]);
+        let (t, r, _) = uefi_ufs("fbsd-beside", "/dev/vtbd0p2", Some((img, "")));
+        let (mut v, _, _) = dump_and_plan(&t, r);
+        let c = crate::json::parse(&format!(r#"{{"type": "{ty}", "label": "theirs"}}"#)).unwrap();
+        v.at_mut(&["storage", "disks", "1", "partitions", "0"]).unwrap().put("content", c);
+        let (b, lines) = plan_of(&v, &[]);
+        (v, b, lines)
+    }
+
     /// Bsd-night U, f03: loader.conf's vfs.root.mountfrom names the root, and
     /// fstab has no line for it: load refused the layout.
     #[test]

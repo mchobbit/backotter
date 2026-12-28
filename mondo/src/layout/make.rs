@@ -8,8 +8,9 @@ use super::fs::Content;
 use super::refuse::{self, Family};
 use super::volumes::{self, Volumes};
 use super::{
-    Answers, Bad, Found, Level, Need, NotUnderstood, Note, Open, OpenKind, Origin, Stop, Whence,
-    assemble, boot, disks, fs, grade, homes, left, nolog, refs, room, system, unknown, verify,
+    Answers, Bad, Fault, Found, Level, Need, NotUnderstood, Note, Open, OpenKind, Origin, Stop,
+    Whence, assemble, boot, disks, fs, grade, homes, left, nolog, refs, room, system, unknown,
+    verify,
 };
 use crate::entry::show;
 use crate::json::Value;
@@ -585,7 +586,7 @@ impl Work<'_> {
 /// answer that can't be taken has the code `USAGE`.
 pub fn make(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     make_it(facts, answers).map_err(|mut stop| {
-        if ![USAGE, "self_check"].contains(&stop.why.code) {
+        if !matches!(stop.why.code, USAGE | "self_check") {
             stop.why = refuse::with_way_on(stop.why);
         }
         stop
@@ -593,6 +594,7 @@ pub fn make(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
 }
 
 fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
+    // autorewritten
     let asked = Asked {
         answers,
         used: RefCell::default(),
@@ -601,29 +603,7 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     let facts: &Facts = &right;
     let family = refuse::check(facts)?;
     system::ruled_out(facts, family)?;
-    let config = facts.config.needed()?;
-    let boot_type = config.and_then(|c| c.boot_type.as_deref());
-    let uefi = refuse::is_uefi(boot_type);
-    if !uefi && boot_type != Some("BIOS") {
-        let has = if config.is_some() {
-            "has no boot-type"
-        } else {
-            "isn't in it"
-        };
-        let text = boot_type.map_or_else(
-            || {
-                format!(
-                    "the backup doesn't say whether the machine started with BIOS or UEFI: \
-                     mondorestore.cfg {has}"
-                )
-            },
-            |t| {
-                let t = show(t.as_bytes());
-                format!("mondorestore.cfg isn't understood: boot-type is {t}, not BIOS or UEFI")
-            },
-        );
-        return Err(Refusal::new("not_understood", text).into());
-    }
+    let uefi = started_with_uefi(facts)?;
     let mut work = Work {
         facts,
         asked,
@@ -646,7 +626,7 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     // What a stage refuses after an answer was missing may only be for want
     // of it.
     if !work.marks.needs.is_empty() {
-        return Err(needs(work.marks.needs));
+        return Err(needs_answer(work.marks.needs));
     }
     let boot = boot?;
     if let Some(name) = work.asked.unused() {
@@ -655,70 +635,37 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     }
     let mut layout = assemble::layout(&work, boot, answers);
     room::plan(&mut work, &mut layout, answers);
-    if let Some(path) = layout.as_object().into_iter().flatten().find_map(|(k, v)| {
-        let v = Some(v).filter(|_| k != "mondo")?;
-        unusable(v, &format!("/{k}"))
-    }) {
-        return Err(odd_text(&work.marks, &path).into());
-    }
+    refuse_odd_text(&layout, &work.marks)?;
     let faults = verify::structure(&layout);
-    if faults.is_empty() {
-        return Ok(layout);
+    if !faults.is_empty() {
+        return Err(faulty(faults, work.asked.any()));
     }
-    let first = format!("{}: {}", faults[0].path, faults[0].text);
-    let why = if work.asked.any() {
-        // Without them it would have been made, or refused for another reason.
-        Refusal::new(
-            USAGE,
-            format!("the layout can't be made with these answers: {first}"),
-        )
-    } else {
-        let text =
-            format!("the layout failed its own check: {first}.  This is a fault in bko-mondo");
-        Refusal::new("self_check", text)
-    };
-    Err(Stop {
-        why,
-        needs: Vec::new(),
-        faults,
-    })
+    Ok(layout)
 }
 
-/// Where V has a text that is no name for anything: with a tab in it, which
-/// the parsers let through between words, or 4 KiB long.  None of this
-/// program's own has one, and no answer.
-fn unusable(v: &Value, path: &str) -> Option<String> {
-    let odd = |s: &str| s.len() >= 4096 || s.contains(char::is_control);
-    if v.as_str().is_some_and(odd) {
-        return Some(path.into());
-    }
-    let list = v.as_array().into_iter().flatten().enumerate();
-    let mut list = list.map(|(i, v)| (i.to_string(), v));
-    let keys = v.as_object().into_iter().flatten();
-    let mut keys = keys.map(|(k, v)| (k.clone(), v));
-    let in_it = |(k, v): (String, &Value)| {
-        let path = format!("{path}/{k}");
-        if odd(&k) {
-            Some(path)
-        } else {
-            unusable(v, &path)
+/// Whether it was UEFI that started the machine, and not the BIOS.
+fn started_with_uefi(facts: &Facts) -> Result<bool, Refusal> {
+    // autorewritten
+    let config = facts.config.needed()?;
+    let unsaid = "the backup doesn't say whether the machine started with BIOS or UEFI: \
+                  mondorestore.cfg";
+    let text = match config.and_then(|c| c.boot_type.as_deref()) {
+        Some("BIOS") => return Ok(false),
+        known if refuse::is_uefi(known) => return Ok(true),
+        Some(other) => {
+            let other = show(other.as_bytes());
+            format!("mondorestore.cfg isn't understood: boot-type is {other}, not BIOS or UEFI")
         }
+        None if config.is_some() => format!("{unsaid} has no boot-type"),
+        None => format!("{unsaid} isn't in it"),
     };
-    list.find_map(in_it).or_else(|| keys.find_map(in_it))
+    Err(Refusal::new("not_understood", text))
 }
 
-fn odd_text(marks: &Marks, path: &str) -> Refusal {
-    let mut values = marks.values.iter().filter(|o| path.starts_with(&o.path));
-    let source = values.next().map_or("the backup", |o| &o.source);
-    let path = show(path.as_bytes());
-    let text = format!(
-        "{source} isn't understood: the text for {path} has a control character, or is 4 KiB \
-         or longer"
-    );
-    Refusal::new("not_understood", text)
-}
-
+/// All stages, in this order: each goes by what those before it have put into
+/// WORK.
 fn decide(work: &mut Work<'_>) -> Result<boot::Boot, Refusal> {
+    // autorewritten
     unread(work);
     let groups = volumes::groups(work.facts);
     disks::plan(work, &groups)?;
@@ -733,18 +680,82 @@ fn decide(work: &mut Work<'_>) -> Result<boot::Boot, Refusal> {
     Ok(boot)
 }
 
-fn needs(needs: Vec<Need>) -> Stop {
-    let line = |n: &Need| {
-        let offer = n.offer.as_ref();
-        let offer = offer.map_or_else(String::new, |o| format!(" (perhaps {o})"));
-        format!("{}: give --set {}=...{offer}", n.why, n.name)
-    };
-    let all: Vec<String> = needs.iter().map(line).collect();
-    let text = format!("the backup doesn't say\n  {}", all.join("\n  "));
+fn needs_answer(needs: Vec<Need>) -> Stop {
+    // autorewritten
+    let mut text = String::from("the backup doesn't say");
+    for Need { name, why, offer } in &needs {
+        text += &format!("\n  {why}: give --set {name}=...");
+        if let Some(offer) = offer {
+            text += &format!(" (perhaps {offer})");
+        }
+    }
     Stop {
         why: Refusal::new("needs_answer", text),
         needs,
         faults: Vec::new(),
+    }
+}
+
+/// None of this program's own texts is odd, and no answer: an odd one is the
+/// backup's, and MARKS may know from which source.
+fn refuse_odd_text(layout: &Value, marks: &Marks) -> Result<(), Refusal> {
+    // autorewritten
+    let sections = layout.as_object().into_iter().flatten();
+    let mut sections = sections.filter(|(name, _)| *name != "mondo");
+    let Some(path) = sections.find_map(|(name, v)| Some(format!("/{name}{}", odd_text(v)?))) else {
+        return Ok(());
+    };
+    let mut origins = marks.values.iter();
+    let origin = origins.find(|o| path.starts_with(&o.path));
+    let source = origin.map_or("the backup", |o| &o.source);
+    let path = show(path.as_bytes());
+    let text = format!(
+        "{source} isn't understood: the text for {path} has a control character, or is 4 KiB \
+         or longer"
+    );
+    Err(Refusal::new("not_understood", text))
+}
+
+/// Where in V the first text is that is no name for anything: with a tab in it,
+/// which the parsers let through between words, or 4 KiB long.
+fn odd_text(v: &Value) -> Option<String> {
+    // autorewritten
+    let odd = |text: &str| text.len() >= 4096 || text.contains(char::is_control);
+    match v {
+        Value::Str(text) => odd(text).then(String::new),
+        Value::Arr(list) => {
+            let mut list = list.iter().enumerate();
+            list.find_map(|(i, v)| Some(format!("/{i}{}", odd_text(v)?)))
+        }
+        Value::Obj(all) => all.iter().find_map(|(key, v)| {
+            let below = if odd(key) {
+                String::new()
+            } else {
+                odd_text(v)?
+            };
+            Some(format!("/{key}{below}"))
+        }),
+        _ => None,
+    }
+}
+
+/// A layout with FAULTS.  Where there are answers, they are to blame: without
+/// them it would have been made, or refused for another reason.
+fn faulty(faults: Vec<Fault>, answered: bool) -> Stop {
+    // autorewritten
+    let first = format!("{}: {}", faults[0].path, faults[0].text);
+    let why = if answered {
+        let text = format!("the layout can't be made with these answers: {first}");
+        Refusal::new(USAGE, text)
+    } else {
+        let text =
+            format!("the layout failed its own check: {first}.  This is a fault in bko-mondo");
+        Refusal::new("self_check", text)
+    };
+    Stop {
+        why,
+        needs: Vec::new(),
+        faults,
     }
 }
 

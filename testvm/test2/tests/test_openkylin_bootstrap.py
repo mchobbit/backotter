@@ -1613,10 +1613,13 @@ class Swaps(Base):
         self.assertLess(end.index("\nclose_disk\n"), end.index('[[ ! -e /dev/mapper/$MAP ]] || die "$MAP is still open"'))
 
     def test_in_chroot_procs_without_zsh_namespace(self):
-        # Before live_pivot (no $W/z-ns), only chroots under $W count.
+        # Before live_pivot (no $W/z-ns), only chroots under $W count.  (In a
+        # /proc of its own where the machine allows one: OWN_PROC.  Where it
+        # doesn't, the limit is long enough for hundreds of processes.)
         with tempfile.TemporaryDirectory() as d:
-            out = self.out(f"W={d}\n" + function("in_chroot_procs") + "in_chroot_procs | wc -l\n")
-            self.assertEqual(out.strip(), "0")
+            script = f"set -euo pipefail\nW={d}\n" + function("in_chroot_procs") + "in_chroot_procs | wc -l\n"
+            r = subprocess.run([*(OWN_PROC if userns_ok() else ()), BASH, "-c", script], capture_output=True, text=True, timeout=300)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "0"), r.stderr)
 
 
 def awk_programs(text):
@@ -2061,9 +2064,18 @@ class HostSwaps(unittest.TestCase):
         self.assertIn("swaps-after.txt", QTEXT[QTEXT.index(line):].split("\n", 2)[1])
 
 
+# A user, mount and PID namespace with a /proc of its own.  in_chroot_procs
+# runs readlink once or twice for every process in /proc: with the 600 of
+# Bigfoot, a scan took 6 to 8 s at load 28, and test_leftovers' four, with
+# the rest of the self-test beside them, more than its 60 s (2026-12-27).
+# Here /proc has the test's own processes only, whatever else runs.  And
+# all of them end with it, at the time limit too (--kill-child).
+OWN_PROC = ("unshare", "-rm", "--propagation", "private", "--pid", "--fork", "--kill-child", "--mount-proc")
+
+
 def userns_ok():
-    """Whether an unprivileged user may make a user and mount namespace and
-    pivot_root in it here (Linux with unprivileged user namespaces), by
+    """Whether an unprivileged user may make OWN_PROC's namespaces and
+    pivot_root in them here (Linux with unprivileged user namespaces), by
     busybox's applet as live_pivot does."""
     sbin = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
     if not (shutil.which("unshare", path=sbin) and shutil.which("busybox", path=sbin) and shutil.which("chroot", path=sbin)):
@@ -2075,7 +2087,7 @@ def userns_ok():
     probe = ('d=$(mktemp -d) && mkdir "$d/l" "$d/u" "$d/w" "$d/m" && '
              'mount -t overlay o -o "lowerdir=$d/l,upperdir=$d/u,workdir=$d/w" "$d/m"; r=$?; umount "$d/m" 2>/dev/null; '
              'rm -rf "$d"; exit $r')
-    return subprocess.run(["unshare", "-rm", "sh", "-c", probe], capture_output=True, timeout=30).returncode == 0
+    return subprocess.run([*OWN_PROC, "sh", "-c", probe], capture_output=True, timeout=30).returncode == 0
 
 
 LIVE_SETUP = r'''
@@ -2115,7 +2127,7 @@ class LivePivot(unittest.TestCase):
             fake.write_text("#!/bin/sh\necho 'pivot_root command called: the rescue has none' >&2\nexit 127\n")
             fake.chmod(0o755)
             script = LIVE_SETUP + function("live_pivot") + body
-            r = subprocess.run(["unshare", "-rm", "--propagation", "private", "env",
+            r = subprocess.run([*OWN_PROC, "env",
                                 f"PATH={shim}:/usr/sbin:/usr/bin:/sbin:/bin", BASH, "-c", script, "bash", d],
                                capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
@@ -2163,18 +2175,29 @@ class LivePivot(unittest.TestCase):
     def test_leftovers_found_and_stopped(self):
         # What z.sh leaves running is in its namespace, whose root reads "/"
         # from outside: found by the namespace's id and its overlay root,
-        # stopped; nothing else (this shell, outside it) is.
+        # stopped; nothing else is: not this shell, nor a process in another
+        # mount namespace, nor one whose root can't be read (a zombie, as
+        # others' processes are to m), which mustn't end the scan either.
+        # (The sleeps never end by themselves: only stop_procs, or the end of
+        # the PID namespace, ends them.)
         out = self.run_ns(function("in_chroot_procs") + function("stop_procs")
-                          + 'live_pivot sh -c "sleep 60 >/dev/null 2>&1 & echo \\$! >/tmp/pid"\n'
+                          + 'unshare --mount sleep infinity >/dev/null 2>&1 &\nother=$!\n'
+                            '(sh -c \'until [ "$(cat /proc/$PPID/comm)" = sleep ]; do sleep 0.05; done\' & echo $! >"$W/zombie"\n'
+                            ' exec sleep infinity) >/dev/null 2>&1 &\nparent=$!\n'
+                            'until [[ -s $W/zombie ]] && z=$(cat "$W/zombie") && [[ $(cut -d " " -f 3 "/proc/$z/stat") == Z ]]; do sleep 0.05; done\n'
+                            'live_pivot sh -c "sleep infinity >/dev/null 2>&1 & echo \\$! >/tmp/pid"\n'
                             'pid=$(cat "$L/tmp/pid")\necho "found $(in_chroot_procs | paste -sd " " -) want $pid"\n'
                             'readlink /proc/$pid/root\nstop_procs\n'
+                            # A signal sent is not yet a process gone, on a busy machine.
+                            'for _ in $(seq 200); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done\n'
                             'if kill -0 $pid 2>/dev/null; then echo alive; else echo gone; fi\n'
-                            'echo "left $(in_chroot_procs | wc -l)"\n')
+                            'echo "left $(in_chroot_procs | wc -l)"\n'
+                            'kill -0 $other $parent $z && echo "others alive"\n')
         found, want = out[0].split(" want ")
         self.assertEqual(found, f"found {want}")
         self.assertEqual(out[1], "/")
         self.assertEqual(out[2], "stopping 1 processes left in the live root: sleep")
-        self.assertEqual(out[3:], ["gone", "left 0"])
+        self.assertEqual(out[3:], ["gone", "left 0", "others alive"])
 
 
 # --- --layout custom (docs/design/openkylin-custom.md) -------------------------------

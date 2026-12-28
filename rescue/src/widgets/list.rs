@@ -52,57 +52,45 @@ pub fn list_window(n: usize, h: usize, sel: usize, top: usize) -> (usize, usize,
 /// `list_window` for items of HS rows each: which items show in `h` rows
 /// with `sel` selected, `top` the first shown before.  The selected one
 /// always does.  An item never shows in part, unless it alone is taller
-/// than the window.
+/// than the window.  At the list's end it counts only the items there are.
 pub fn items_window(hs: &[usize], h: usize, sel: usize, top: usize) -> (usize, usize, bool, bool) {
+    // autorewritten
     let n = hs.len();
     if hs.iter().sum::<usize>() <= h {
         return (0, n, false, false);
     }
+    // Room for both markers and a row of the selected item.
     let h = h.max(3);
-    let mut top = top.min(sel);
+    let mut first = top.min(sel);
     loop {
-        let above = top > 0;
+        let above = first > 0;
         let room = h - usize::from(above);
-        let (mut count, mut used) = (0, 0);
-        while top + count < n && used + hs[top + count] <= room {
-            used += hs[top + count];
-            count += 1;
+        // `end` is the first item past the ones shown.
+        let (mut end, mut used) = (first, 0);
+        while end < n && used + hs[end] <= room {
+            used += hs[end];
+            end += 1;
         }
-        let below = top + count < n;
-        if below {
-            // A row for the marker.
-            while count > 0 && used + 1 > room {
-                count -= 1;
-                used -= hs[top + count];
-            }
+        // More below: with no row free for its marker, the last items make one.
+        while used == room && end < n {
+            end -= 1;
+            used -= hs[end];
         }
-        if count == 0 {
-            // Taller than the window: passed over on the way to `sel`,
-            // and `sel` itself shown cut.
-            if sel > top {
-                top += 1;
-                continue;
-            }
-            return (top, 1, above, top + 1 < n);
+        // An item that doesn't fit even alone is passed over on the way to
+        // `sel`, and `sel` itself is shown cut.
+        let end = end.max(first + 1);
+        if sel < end {
+            return (first, end - first, above, end < n);
         }
-        if sel >= top + count {
-            top += 1;
-            continue;
-        }
-        return (top, count, above, below);
+        first += 1;
     }
 }
 
 /// The rows a window needs to show any one of items of HS rows whole,
 /// with the markers around it: all the items' rows, when that is fewer.
 pub fn items_need(hs: &[usize]) -> usize {
-    let n = hs.len();
-    let one = hs
-        .iter()
-        .enumerate()
-        .map(|(i, h)| h + usize::from(i > 0) + usize::from(i + 1 < n))
-        .max()
-        .unwrap_or(0);
+    let with_markers = |(i, h)| usize::from(i > 0) + h + usize::from(i + 1 < hs.len());
+    let one = hs.iter().enumerate().map(with_markers).max().unwrap_or(0);
     one.min(hs.iter().sum())
 }
 

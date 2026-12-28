@@ -1029,10 +1029,15 @@ impl Builder<'_> {
             let detach = Cmd::new(&["geli", "detach", &eli]);
             self.undo.push(Undo {
                 nodes: vec![eli.clone()],
-                close: detach.clone(),
+                close: detach,
                 wipe: Vec::new(),
             });
-            self.closers.push(detach);
+            // (Not attached: close run again, or after a restart.)
+            self.closers.push(crate::load::commands::unless_gone(
+                &["test", "-c", &eli],
+                &format!("{eli}: not attached, nothing to detach"),
+                &["geli", "detach", &eli],
+            ));
             self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);
@@ -3623,9 +3628,12 @@ pub(crate) mod tests {
         // Close: the pool's export, then the provider's detach.
         let c = stage(&b, Stage::Close);
         let (e, d) = (
-            c.iter().position(|x| x == "zpool export zroot").unwrap(),
+            // (Each asks first whether it's there: close after a restart.)
             c.iter()
-                .position(|x| x == "geli detach /dev/vtbd1p3.eli")
+                .position(|x| x.contains("zpool list -H -o name zroot ") && x.ends_with("; zpool export zroot'"))
+                .unwrap(),
+            c.iter()
+                .position(|x| x.contains("test -c /dev/vtbd1p3.eli ") && x.ends_with("; geli detach /dev/vtbd1p3.eli'"))
                 .unwrap(),
         );
         assert!(e < d, "{c:?}");
@@ -3815,7 +3823,11 @@ pub(crate) mod tests {
                 put(r, "sectorsize", Value::from(512u64));
             });
             let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+            let end = p3.get_u64("start_lba").unwrap() + sectors - 1;
             put(p3, "sectors", Value::from(sectors));
+            if sectors <= 1 << 40 {
+                put(p3, "end_lba", Value::from(end));
+            }
             Layout::from_json(v)
         };
         let why = sized(1 << 55).err().unwrap();

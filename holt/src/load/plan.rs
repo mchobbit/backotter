@@ -819,6 +819,186 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
     out
 }
 
+/// The first line of the file at PATH, as far as 64 KiB, without its end.
+fn first_line(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(path)?.take(1 << 16).read_to_end(&mut b)?;
+    b.truncate(b.iter().position(|c| *c == b'\n').unwrap_or(b.len()));
+    Ok(b)
+}
+
+/// Whether PATH leads to /dev/null.
+fn is_null(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.rdev());
+    dev(path).is_some_and(|d| d != 0 && Some(d) == dev(std::path::Path::new("/dev/null")))
+}
+
+/// Text mode's own checks of the new keys, before the disks are erased:
+/// a --key-file that can't be read, or is empty (geli takes an empty one,
+/// and the disk is encrypted with no passphrase at all), and a passphrase
+/// that GELI's prompt would ask for where there is no terminal, only in a run
+/// that writes (a plan is often looked at without one, and names the
+/// --key-file).  A pipe (`<(...)`) is only looked at, never read: it could be
+/// read only once.
+fn text_key_problems(
+    opts: &Options,
+    sys: &Sys,
+    built: &Built,
+    tty: &dyn Fn() -> bool,
+) -> Vec<Problem> {
+    // GELI's and softraid's passphrases, of which the tool reads one line.
+    let typed = |name: &String| {
+        built.keys.iter().any(|k| {
+            ["geli", "softraid"].contains(&k.kind)
+                && matches!(k.unlock, "passphrase" | "old_passphrase")
+                && k.names.contains(name)
+        })
+    };
+    let mut out = Vec::new();
+    for (name, path) in &opts.key_files {
+        let real = sys.p(path);
+        let (check, why) = match std::fs::metadata(&real) {
+            Err(e) => ("missing", format!("can't be read: {e}")),
+            Ok(m) if m.is_dir() => ("regular", "is a directory".into()),
+            Ok(m) if m.is_file() && m.len() == 0 => ("empty", "is empty".into()),
+            Ok(m) if m.is_file() => match first_line(&real) {
+                Err(e) => ("missing", format!("can't be read: {e}")),
+                Ok(l) if l.is_empty() && typed(name) => {
+                    ("empty", "has nothing on its first line, which is all that is taken as the passphrase".into())
+                }
+                Ok(_) => continue,
+            },
+            Ok(_) if typed(name) && is_null(&real) => ("empty", "is /dev/null, so the passphrase would be empty".into()),
+            Ok(_) => continue,
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::KeyFileUnsafe,
+                format!("--key-file {name}={path}: the file {why}"),
+            )
+            .with("name", name.as_str())
+            .with("path", path.as_str())
+            .with("check", check),
+        );
+    }
+    let asked = |k: &&super::commands::KeyAsk| {
+        k.kind == "geli"
+            && !k.given
+            && matches!(k.unlock, "passphrase" | "old_passphrase")
+            // (Key slot 1 is never asked for: it has a problem of its own.)
+            && !k.names.first().is_some_and(|n| n.ends_with(":1"))
+    };
+    let mut asks = built.keys.iter().filter(asked).peekable();
+    if opts.commit && asks.peek().is_some() && !tty() {
+        out.extend(asks.map(|k| {
+            let name = k.names.first().map_or("", String::as_str);
+            Problem::new(
+                ProblemCode::KeyNeeded,
+                format!("{name}: there is no terminal to ask for its new passphrase on: give it with --key-file {name}=FILE"),
+            )
+            .with("name", name)
+            .with("group", k.group.as_str())
+            .with("kind", k.kind)
+        }));
+    }
+    out
+}
+
+/// A --key-file whose NAME nothing in this restore asks for (a slip of the
+/// pen): it isn't used, and the passphrase is asked for.
+fn unused_key_files(layout: &Layout, opts: &Options, built: &Built) -> Vec<Note> {
+    let mut names: Vec<&str> = built
+        .keys
+        .iter()
+        .flat_map(|k| k.names.iter().map(String::as_str))
+        .collect();
+    names.extend(
+        layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|d| d.get_str("name")),
+    );
+    // Nothing known to ask: another part of load may still use the file.
+    if built.keys.is_empty() {
+        return Vec::new();
+    }
+    let known: Vec<&str> = built
+        .keys
+        .iter()
+        .filter_map(|k| k.names.first().map(String::as_str))
+        .collect();
+    opts.key_files
+        .iter()
+        .filter(|(n, _)| !names.contains(&n.as_str()))
+        .map(|(n, _)| {
+            Note::new(
+                NoteCode::Other,
+                format!("--key-file {n}=...: nothing here is unlocked by that name, so the file isn't used (the names: {})", known.join(", ")),
+            )
+        })
+        .collect()
+}
+
+/// A FreeBSD that starts by BIOS restored on a machine started with UEFI
+/// (HERE), or the other way round, whose disks have nothing for that
+/// firmware to start: the restore makes what the source had.
+fn other_firmware(layout: &Layout, here: Option<&str>) -> Option<Note> {
+    use crate::other::freebsd;
+    let disks = || layout.disks.iter().filter(|d| !d.parts.is_empty());
+    let has = |types: &[&str]| {
+        let mut parts = disks().flat_map(|d| &d.parts);
+        parts.any(|p| types.iter().any(|t| p.ptype.eq_ignore_ascii_case(t)))
+    };
+    let mbr = disks().any(|d| d.parts.iter().any(|p| p.ptype.starts_with("0x")));
+    let text = match here {
+        Some("uefi")
+            if !layout.uefi() && !has(&["c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef"]) =>
+        {
+            "the source started by BIOS and has no EFI partition, and this machine was started with UEFI: the restored disk starts only where the firmware's BIOS mode (\"legacy\", \"CSM\") can be turned on"
+        }
+        Some("bios")
+            if layout.uefi()
+                && !mbr
+                && !has(&[freebsd::FREEBSD_BOOT, freebsd::MIDNIGHTBSD_BOOT]) =>
+        {
+            "the source started with UEFI and has no BIOS boot partition, and this machine was started by BIOS: turn UEFI on in the firmware to start the restored disk"
+        }
+        _ => return None,
+    };
+    Some(Note::new(NoteCode::Other, text.to_string()))
+}
+
+/// The source's own disk (or an earlier restore of it) attached beside the
+/// targets.  The restored one has its table's and its pool's identity: with
+/// both there, `MidnightBSD` 4.1's boot code took one for the other and
+/// found no loader ("can't read MOS of pool zroot").
+fn same_system_beside(layout: &Layout, system: &target::System, mapping: &Mapping) -> Vec<Note> {
+    let ours = target::layout_uuids(layout);
+    let beside = system.disks.iter().filter(|t| {
+        !mapping.pairs.iter().any(|(_, tgt)| *tgt == t.b.name)
+            && layout.disks.iter().any(|d| t.is_ours(d, &ours))
+    });
+    beside
+        .map(|t| {
+            Note::new(
+                NoteCode::Other,
+                format!("WARNING: {} holds this system too (the source's own disk, or an earlier restore of it), and the restored one gets the same identity: take that disk out before the restored system's first start, which may fail or use the wrong disk with both there", t.describe()),
+            )
+        })
+        .collect()
+}
+
+/// Whether a passphrase can be asked for: a terminal of this process's own.
+fn tty_there() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok()
+}
+
 /// Whether a repository's URL holds a password: `SCHEME://USER:PASS@...`,
 /// rest:'s too (`rest:https://user:pass@host/`).
 pub fn repo_has_password(repo: &str) -> bool {
@@ -1176,6 +1356,38 @@ fn check_listed(
         _ => Stage::WRITING.to_vec(),
     };
     problems.extend(missing_tools(sys, &built, &scripts));
+    if wipes && crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
+        let of_target = |p: &Problem| p.str_field("target").map(str::to_string);
+        // One word for each disk: load's own first, which close lets go of.
+        for p in left_open(opts, &system, &mapping, &built)
+            .into_iter()
+            .chain(geom_held(sys, layout, &system, &mapping, &built))
+        {
+            let said = |x: &Problem| x.code == ProblemCode::OursBusy && of_target(x) == of_target(&p);
+            if !problems.iter().any(said) {
+                problems.push(p);
+            }
+        }
+    }
+    // The backup itself, while the disks still hold what they held.
+    if wipes {
+        super::inbackup::check(
+            sys,
+            layout,
+            opts,
+            exe.as_deref(),
+            &mut problems,
+            &mut raw_notes.0,
+        );
+        if !opts.json {
+            problems.extend(text_key_problems(opts, sys, &built, &tty_there));
+            raw_notes.0.extend(unused_key_files(layout, opts, &built));
+        }
+    }
+    if crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
+        raw_notes.0.extend(other_firmware(layout, super::jsonout::boot_mode_here(sys)));
+        raw_notes.0.extend(same_system_beside(layout, &system, &mapping));
+    }
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
     let only = super::unbacked::only_copy_problems(
@@ -1489,6 +1701,98 @@ pub struct WouldRun {
     pub copies: bool,
     /// Per target, the stages that would make something anew on it.
     pub writes: Vec<(String, Vec<&'static str>)>,
+}
+
+/// Targets that GEOM keeps open (`freebsd::geom_holders`): the partition stage
+/// can't write them, and said so only as "Operation not permitted".  A GELI
+/// provider that an earlier stage attached is load's own.
+fn geom_held(
+    sys: &Sys,
+    layout: &Layout,
+    system: &target::System,
+    mapping: &target::Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let uuids = target::layout_uuids(layout);
+    let ours = |src: &str, tgt: &str, name: &str| {
+        let node = format!("/dev/{name}");
+        let closes = |c: &commands::Cmd| c.shell().contains(&node);
+        matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if t.is_ours(d, &uuids))
+            && built.stage(Stage::Close).iter().any(closes)
+    };
+    let Some(tree) = sys.ask("sysctl", &["-n", "kern.geom.conftxt"]) else {
+        return Vec::new();
+    };
+    let one = |(src, tgt): &(String, String)| {
+        let held = crate::other::freebsd::geom_holders(&tree, tgt);
+        if held.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = held.iter().map(|h| format!("/dev/{}", h.0)).collect();
+        if held.iter().all(|h| ours(src, tgt, &h.0)) {
+            return Some(still_open(src, tgt, &names));
+        }
+        let stops: Vec<&str> = held.iter().map(|h| h.1.as_str()).collect();
+        Some(
+            Problem::new(
+                ProblemCode::InUse,
+                format!(
+                    "{src} -> /dev/{tgt}: the target is in use ({} stands on it), so it can't be written: let go of it first (`{}`), then run this again",
+                    names.join(", "),
+                    stops.join("`, `")
+                ),
+            )
+            .with("disk", src.as_str())
+            .with("target", tgt.as_str())
+            .with("uses", names),
+        )
+    };
+    mapping.pairs.iter().filter_map(one).collect()
+}
+
+/// Load's own is on the target: `ours_busy`, for which bko-rescue's Start again
+/// runs close first.
+fn still_open(src: &str, tgt: &str, uses: &[String]) -> Problem {
+    Problem::new(
+        ProblemCode::OursBusy,
+        format!(
+            "{src} -> /dev/{tgt}: an earlier restore is still open there ({}), so it can't be written: run the same with --only close --commit first, then run this again",
+            uses.join(", ")
+        ),
+    )
+    .with("disk", src)
+    .with("target", tgt)
+}
+
+/// Targets that an earlier load's own mounts or pool keep open: the partition
+/// stage lets go of them on Linux (release.rs); here it can't write the disk.
+fn left_open(
+    opts: &Options,
+    system: &target::System,
+    mapping: &target::Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let on = |dev: &str, tgt: &str| {
+        let rest = dev.strip_prefix("/dev/").unwrap_or(dev).strip_prefix(tgt);
+        rest.is_some_and(|r| r.is_empty() || r.starts_with(['p', 's']))
+    };
+    let one = |(src, tgt): &(String, String)| {
+        let mounts = system.mounts.iter().filter(|m| {
+            on(&m.source, tgt) && std::path::Path::new(&m.target).starts_with(&opts.target)
+        });
+        let mut uses: Vec<String> = mounts
+            .map(|m| format!("{} mounted at {}", m.source, m.target))
+            .collect();
+        let pools = system.pools.iter().filter(|p| {
+            p.is_ours(&built.pools, &opts.target) && p.devices.iter().any(|d| on(d, tgt))
+        });
+        uses.extend(pools.map(|p| format!("pool {} imported", p.name)));
+        if uses.is_empty() {
+            return None;
+        }
+        Some(still_open(src, tgt, &uses))
+    };
+    mapping.pairs.iter().filter_map(one).collect()
 }
 
 pub(crate) fn would_run(
@@ -3625,6 +3929,193 @@ Options:
             "{:?}",
             p.problems
         );
+    }
+
+    /// A FreeBSD moved to a machine of the other firmware: said, where the
+    /// disk has nothing for it.
+    #[test]
+    fn a_freebsd_for_the_other_firmware_is_noted() {
+        let of = |guest: &str| {
+            let p = format!("{}/tests/corpus/{guest}/src.json", env!("CARGO_MANIFEST_DIR"));
+            let v = crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+            Layout::from_json(v).unwrap()
+        };
+        let said = |guest: &str, here: &str| other_firmware(&of(guest), Some(here)).map(|n| n.text);
+        // hardenedbsd15: BIOS, no EFI partition.  freebsd15-geli: UEFI, no
+        // freebsd-boot.
+        let text = said("hardenedbsd15", "uefi").unwrap();
+        assert!(text.starts_with("the source started by BIOS and has no EFI partition"), "{text}");
+        assert_eq!(said("hardenedbsd15", "bios"), None);
+        let text = said("freebsd15-geli", "bios").unwrap();
+        assert!(text.starts_with("the source started with UEFI and has no BIOS boot"), "{text}");
+        assert_eq!(said("freebsd15-geli", "uefi"), None);
+        assert_eq!(other_firmware(&of("freebsd15-geli"), None), None);
+    }
+
+    /// The source's own disk beside the target: the restored system would
+    /// have a twin at its first start.
+    #[test]
+    fn the_sources_own_disk_beside_the_target_is_warned_of() {
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let t = tree();
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let mut s = target::scan(&sys, &opts(&[]), &[]);
+        assert_eq!(s.disks.len(), 2);
+        let twin = |s: &target::System| -> Vec<String> {
+            let m = Mapping {
+                pairs: vec![(l.disks[0].name.clone(), "vdb".into())],
+                ..Mapping::default()
+            };
+            same_system_beside(&l, s, &m).into_iter().map(|n| n.text).collect()
+        };
+        assert!(twin(&s).is_empty());
+        let content = l.disks[0].parts.iter().find_map(|p| p.content.get_str("uuid")).unwrap();
+        for d in &mut s.disks {
+            d.uuids = vec![content.to_string()];
+        }
+        let n = twin(&s);
+        assert!(n.len() == 1 && n[0].starts_with("WARNING: /dev/vdc ("), "{n:?}");
+    }
+
+    /// What an earlier load left mounted or imported on a target: said
+    /// before the run, as FreeBSD writes no disk that is open.
+    #[test]
+    fn an_earlier_restore_still_open_is_named() {
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let mut built = commands::build(&l, &opts(&[]), &Mapping::default());
+        built.pools = vec!["zroot".into()];
+        let m = Mapping {
+            pairs: vec![("vtbd0".into(), "vtbd2".into())],
+            ..Mapping::default()
+        };
+        let t = tree();
+        let bare = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let sys = |mounts: &[(&str, &str)], altroot: &str, dev: &str| target::System {
+            mounts: mounts
+                .iter()
+                .map(|(s, t)| crate::mounts::Mount {
+                    source: (*s).to_string(),
+                    target: (*t).to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            pools: vec![target::ImportedPool {
+                name: "zroot".into(),
+                altroot: altroot.into(),
+                devices: vec![dev.into()],
+            }],
+            ..target::scan(&bare, &opts(&[]), &[])
+        };
+        let at = opts(&[]).target;
+        let said = |s: &target::System| -> Vec<String> {
+            let p = left_open(&opts(&[]), s, &m, &built);
+            assert!(p.iter().all(|p| p.code == ProblemCode::OursBusy));
+            p.into_iter().map(|p| p.text).collect()
+        };
+        let p = said(&sys(&[("/dev/vtbd2p3", at.as_str())], "-", "vtbd2p3"));
+        assert!(p.len() == 1 && p[0].contains(&format!("(/dev/vtbd2p3 mounted at {at}),")), "{p:?}");
+        let p = said(&sys(&[], &at, "vtbd2p3"));
+        assert!(p.len() == 1 && p[0].contains("(pool zroot imported),"), "{p:?}");
+        // Another disk's, a memory disk there, another system's pool.
+        for s in [
+            sys(&[("/dev/vtbd20p3", at.as_str()), ("tmpfs", at.as_str())], "-", "vtbd2p3"),
+            sys(&[("/dev/vtbd2p3", "/mnt/else")], &at, "vtbd20p3"),
+        ] {
+            assert!(said(&s).is_empty());
+        }
+    }
+
+    /// GELI on a target: attached by an earlier stage, `ours_busy` with close
+    /// as the way; another's, `in_use` with geli's own command.
+    #[test]
+    fn a_geli_provider_still_attached_is_loads_own_or_not() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/freebsd15-geli/src.json");
+        let l = Layout::from_json(crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+        let t = tree();
+        let tree = "0 DISK vdb 17179869184 512 hd 16 sc 63\n1 PART vdbp3 14757658624 512 i 3 o 1 ty freebsd-zfs\n2 ELI vdbp3.eli 14757654528 4096\n";
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default().with("sysctl -n kern.geom.conftxt", tree)), true);
+        let m = Mapping {
+            pairs: vec![("vtbd0".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let mut built = commands::build(&l, &opts(&[]), &m);
+        built.stages = vec![(Stage::Close, vec![commands::Cmd::new(&["geli", "detach", "/dev/vdbp3.eli"])])];
+        let mut system = target::scan(&s, &opts(&[]), &[]);
+        let held = |system: &target::System, built: &Built| {
+            let p = geom_held(&s, &l, system, &m, built);
+            assert_eq!(p.len(), 1);
+            (p[0].code, p[0].text.clone())
+        };
+        let (code, text) = held(&system, &built);
+        assert!(code == ProblemCode::InUse && text.contains("geli detach vdbp3.eli"), "{text}");
+        let vdb = system.disks.iter_mut().find(|d| d.b.name == "vdb").unwrap();
+        let id = l.disks[0].parts.iter().find_map(|p| p.content.get_str("uuid")).unwrap();
+        vdb.uuids = vec![id.to_ascii_lowercase()];
+        let (code, text) = held(&system, &built);
+        assert!(code == ProblemCode::OursBusy && text.contains("(/dev/vdbp3.eli)") && text.contains("--only close --commit"), "{text}");
+    }
+
+    /// Text mode: a key file that isn't there or is empty, and a question
+    /// with no terminal to ask it on, are found before the disks are erased
+    /// (on 15.1 the first two came after, and geli took the empty one).
+    #[test]
+    fn text_mode_checks_the_key_files_first() {
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let ask = |given: bool| commands::KeyAsk {
+            kind: "geli",
+            group: "vtbd0p3".into(),
+            names: vec!["vtbd0p3".into(), "gpt/zfs0".into()],
+            devices: vec![],
+            provides: vec![],
+            unlock: "passphrase",
+            given,
+            min_bytes: 1,
+            max_bytes: 255,
+        };
+        let found = |args: &[&str], tty: bool| -> Vec<String> {
+            let o = opts(args);
+            let mut built = commands::build(&l, &o, &Mapping::default());
+            let mut slot1 = ask(false);
+            slot1.names = vec!["vtbd0p3:1".into(), "gpt/zfs0:1".into()];
+            built.keys = vec![ask(args.contains(&"--key-file")), slot1];
+            text_key_problems(&o, &s, &built, &|| tty)
+                .into_iter()
+                .map(|p| p.text)
+                .collect()
+        };
+        t.file("/k/good", "otter");
+        t.file("/k/empty", "");
+        t.dir("/k/dir");
+        assert!(found(&["--key-file", "vtbd0p3=/k/good"], false).is_empty());
+        let one = |f: &str, want: &str| {
+            let p = found(&["--key-file", &format!("vtbd0p3=/k/{f}")], true);
+            assert!(p.len() == 1 && p[0].contains(want), "{f}: {p:?}");
+        };
+        one("empty", "the file is empty");
+        one("nope", "the file can't be read: ");
+        one("dir", "the file is a directory");
+        t.file("/k/line", "\n").file("/k/second", "\notter\n").file("/k/first", "otter\n\n");
+        one("line", "nothing on its first line");
+        one("second", "nothing on its first line");
+        assert!(found(&["--key-file", "vtbd0p3=/k/first"], true).is_empty());
+        std::os::unix::fs::symlink("/dev/null", t.p("/k/null")).unwrap();
+        one("null", "is /dev/null");
+        // A plan says nothing of a terminal: the same with one and without.
+        assert!(found(&[], true).is_empty() && found(&[], false).is_empty());
+        let run = ["--repo", "/srv/r", "--through", "close", "--commit"];
+        assert!(found(&run, true).is_empty());
+        let p = found(&run, false);
+        assert!(p.len() == 1 && p[0].ends_with("give it with --key-file vtbd0p3=FILE"), "{p:?}");
+        // A name nothing has: said, not refused.
+        let o = opts(&["--key-file", "vtbd0p9=/k/good", "--key-file", "gpt/zfs0=/k/good"]);
+        let mut built = commands::build(&l, &o, &Mapping::default());
+        built.keys = vec![ask(true)];
+        let n = unused_key_files(&l, &o, &built);
+        assert!(n.len() == 1 && n[0].text.starts_with("--key-file vtbd0p9=...: nothing here"), "{n:?}");
     }
 
     /// Mutation audit: a ZFS dataset's passphrase file that ends in a

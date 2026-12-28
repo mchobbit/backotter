@@ -1063,6 +1063,15 @@ fn imaged_esps(layout: &Layout, d: &Disk) -> String {
     )
 }
 
+/// --erase on FreeBSD's disk TGT: its table, and its first and last 1 MiB.
+fn freebsd_erase(tgt: &str) -> Cmd {
+    let dev = format!("/dev/{tgt}");
+    let (qtgt, qdev) = (q(tgt), q(&dev));
+    Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; set -- $(diskinfo {qdev}); dd if=/dev/zero of={qdev} bs=$2 seek=$(($4 - 1048576 / $2)) count=$((1048576 / $2)) 2>/dev/null; true")])
+        .why(format!("--erase {dev}: its old table, and its last 1 MiB (a GPT's backup, the metadata of GELI and gmirror, a ZFS pool's end labels)"))
+        .may_lack(&["gpart"])
+}
+
 impl Builder<'_> {
     /// The table, written by bko-holt itself from the dump (GUIDs, names
     /// and attributes exactly), with the boot code the source's MBR and
@@ -1079,16 +1088,22 @@ impl Builder<'_> {
             // The words the sh -c scripts below take, quoted (a word with
             // nothing to quote stays bare).
             let (qtgt, qdev) = (q(&tgt), q(&dev));
+            let erased = self.opts.erase.iter().any(|e| e == &dev || e == &tgt);
             if d.table.is_none() {
+                // Its file system or GELI provider goes over the start only:
+                // an old pool's labels or a GPT's backup would stay at the end.
+                if erased && fam == Family::FreeBsd {
+                    out.push(freebsd_erase(&tgt));
+                }
                 out.push(Cmd::note(format!(
                     "{src} has no partition table: its content goes on {dev} itself"
                 )));
                 continue;
             }
-            if self.opts.erase.iter().any(|e| e == &dev || e == &tgt) || fam.on_linux() {
+            if erased || fam.on_linux() {
                 match fam {
                     Family::Redox | Family::Genode => out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!("{src} -> {dev}: clear the old table and signatures"))),
-                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table")).may_lack(&["gpart"])),
+                    Family::FreeBsd => out.push(freebsd_erase(&tgt)),
                     Family::DragonFly => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
                     Family::Illumos => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&format!("/dev/rdsk/{tgt}p0")))]).why(format!("--erase {tgt}: its old label"))),
                     Family::Haiku => {
@@ -1103,6 +1118,13 @@ impl Builder<'_> {
                         out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1m count=1 2>/dev/null; true", q(&raw))]).why(format!("--erase {dev}: its old table and label")));
                     }
                 }
+            }
+            // What an earlier system had where the new partitions go would
+            // show on them again: an old pool's labels, which newfs leaves,
+            // read as ZFS after format, and the restore stopped there, with
+            // the disk erased; GELI's metadata would ask for a passphrase.
+            if fam == Family::FreeBsd {
+                out.extend(crate::load::commands::zero_parts(&d, &dev));
             }
             let (node, size) = match fam {
                 Family::Redox | Family::Genode => {
@@ -1315,6 +1337,9 @@ impl Builder<'_> {
         if let Some(l) = s(&tf, "-L").filter(|l| !l.is_empty()) {
             out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
         }
+        if self.fam == Some(Family::FreeBsd) {
+            self.open_ufs(src, dev);
+        }
         out
     }
 
@@ -1515,6 +1540,41 @@ impl Builder<'_> {
         out
     }
 
+    /// A UEFI source's EFI partitions, looked at after the copy: one that
+    /// wasn't mounted when the backup was made (a system backed up from the
+    /// rescue stick with only its root mounted) comes back empty, and nothing
+    /// else puts a loader there.  Only said: what goes on it is the backup's.
+    fn freebsd_esp_checks(&self) -> Vec<Cmd> {
+        const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        let t = self.opts.target.trim_end_matches('/');
+        let on_esp = |dev: &str| {
+            let part = self.layout.device(dev);
+            part.and_then(|v| v.get_str("type"))
+                .is_some_and(|x| x.eq_ignore_ascii_case(ESP))
+        };
+        let mut out = Vec::new();
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let (Some(file), Some(src)) = (s(e, "file"), s(e, "resolves_to")) else {
+                continue;
+            };
+            if !on_esp(&src) || !crate::load::commands::safe_target_subpath(&file) {
+                continue;
+            }
+            let said = format!(
+                "warning: the restored EFI partition ({file}) has no loader on it, as the backup has nothing of it: this disk won't start with UEFI. FreeBSD's loader is the restored system's /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition"
+            );
+            out.push(
+                Cmd::script(
+                    "[ -n \"$(find \"$1\" -type f -iname '*.efi' 2>/dev/null | head -1)\" ] || printf '%s\\n' \"$2\" >&2",
+                    &[format!("{t}{file}"), said],
+                )
+                .warns()
+                .why(format!("{src}: whether the EFI partition got a loader")),
+            );
+        }
+        out
+    }
+
     /// The boot code went on with the table (partition stage); what's left
     /// is each pool's zpool.cache where the source kept it, and load's log.
     pub(crate) fn other_boot(&mut self, fam: Family) -> Vec<Cmd> {
@@ -1571,7 +1631,8 @@ impl Builder<'_> {
         if let Some(c) = self.cache_rewrite() {
             out.push(c);
         }
-        if fam == Family::FreeBsd {
+        if fam == Family::FreeBsd && self.layout.uefi() {
+            out.extend(self.freebsd_esp_checks());
             out.extend(self.freebsd_efi_check());
         }
         if matches!(fam, Family::NetBsd | Family::OpenBsd) {
@@ -2992,6 +3053,7 @@ mod tests {
         for (p, (n, e)) in parts.iter_mut().zip([(1_u64, EFI), (2, SWAP), (4, ROOT)]) {
             p.put("number", n);
             p.put("sectors", e.2);
+            p.put("end_lba", p.get_u64("start_lba").unwrap() + e.2 - 1);
             p.put("uuid", e.0);
         }
         Layout::from_json(v).unwrap()

@@ -781,6 +781,19 @@ reboot, making nothing: each md array, LUKS container, volume group, pool,
 GELI provider and softraid volume, read back first as the layout's, so a
 resume goes on with `--only mount`, `restore`, `boot` and `close`
 (docs/design/holt-json.md, J14).
+After a restart load no longer knows whether the copy had ended.  So once
+`--only open` has run, the restore stage counts as not done when `--repo` is
+given: it copies what is missing, and `--through close` can't go on to the boot
+stage with files missing.  `status` says that there is no record of the copy.
+
+One load that writes runs at a time on a machine, whatever its target disks:
+a second one is refused before it writes anything ("another bko-holt load is
+running").  A plan and `status` can run beside it.
+
+A target disk pulled out while a load runs: load says so within seconds.
+On UFS the copy then fails.  A ZFS pool waits for its disk, though, and the
+copy with it: it can't even be killed, so the system must be restarted (with
+the power button if need be), and the restore started again.
 
 A partition, volume or whole disk that fstab, the mounts or `backup_sources`
 name, with nothing on it that the dump recognised (GEFS, ReiserFS, UDF:

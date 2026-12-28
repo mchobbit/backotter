@@ -3152,7 +3152,11 @@ pub fn layout_uuids(layout: &Layout) -> LayoutUuids {
             }
         }
     }
-    LayoutUuids { disks, arrays }
+    LayoutUuids {
+        disks,
+        arrays,
+        sfdisk: crate::other::Family::of_layout(&layout.v).is_none(),
+    }
 }
 
 /// `layout_uuids`'.
@@ -3163,6 +3167,8 @@ pub struct LayoutUuids {
     /// member whose superblock is at its end (metadata 1.0 and 0.90) begins
     /// with the array's data, so the filesystem in the array shows on it.
     arrays: Vec<(String, String)>,
+    /// Its tables are sfdisk's to write, so --fit-largest can change them.
+    sfdisk: bool,
 }
 
 impl LayoutUuids {
@@ -3338,13 +3344,24 @@ fn check_target(
     // With --fit-largest or --fit the sizes are the fit's business (fit.rs),
     // which says what it changes and refuses what it can't fit.
     if t.b.size_bytes < src.size_bytes && opts.fit_by(&src.name).is_none() {
+        // (A few sectors less read "16 GiB < 16 GiB".)
+        let human = [t.b.size_bytes, src.size_bytes].map(crate::report::human);
+        let [here, there] = if human[0] == human[1] {
+            [t.b.size_bytes, src.size_bytes].map(|b| format!("{b} bytes"))
+        } else {
+            human
+        };
+        // (fit.rs refuses another system's: its table isn't sfdisk's.)
+        let fit = if ours.sfdisk {
+            ", or --fit-largest PCT to fit the layout to it"
+        } else {
+            ""
+        };
         m.problems.push(
             about(
                 ProblemCode::TargetTooSmall,
                 format!(
-                    "{who}: the target is smaller ({} < {}); version 1 needs the same size or bigger, or --fit-largest PCT to fit the layout to it",
-                    crate::report::human(t.b.size_bytes),
-                    crate::report::human(src.size_bytes)
+                    "{who}: the target is smaller ({here} < {there}); version 1 needs the same size or bigger{fit}"
                 ),
             )
             .with("target_bytes", t.b.size_bytes)
@@ -5778,6 +5795,25 @@ mod tests {
         assert_eq!(refusal_on(Some(Haiku), &l, &o, &real, &s, real.disk("scsi_2_1_0").unwrap()).map(|g| g.0), None);
         // Elsewhere the path is taken as given, as before.
         assert_eq!(refusal_on(None, &l, &o, &real, &s, real.disk("scsi_2_3_0").unwrap()).map(|g| g.0), None);
+    }
+
+    /// A target a few sectors smaller read "16 GiB < 16 GiB", and one for
+    /// FreeBSD was sent to --fit-largest, which fit.rs refuses there.
+    #[test]
+    fn a_smaller_target_is_told_what_can_be_done() {
+        let t = tree();
+        t.disk("vde", "253:64", &[], 512)
+            .file("/sys/block/vde/size", "33554424\n");
+        let s = sys(&t);
+        let says = |l: &Layout| {
+            let o = opts(&["--map", "vda=vde"]);
+            map(l, &o, &scan(&s, &o, &[]), &s).problems[0].text.clone()
+        };
+        let mut l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let less = "vda -> /dev/vde: the target is smaller (17179865088 bytes < 17179869184 bytes); version 1 needs the same size or bigger";
+        assert_eq!(says(&l), format!("{less}, or --fit-largest PCT to fit the layout to it"));
+        l.v.at_mut(&["os"]).unwrap().put("family", "freebsd");
+        assert_eq!(says(&l), less);
     }
 
     /// OG4 C-LOAD (4Kn): a source of 4096-byte logical sectors goes onto a

@@ -6143,6 +6143,31 @@ fn another_backup_than_the_disks_starts_again() {
     assert_eq!(stages, [holt_args::Stage::Only("close".into()), holt_args::Stage::Only("partition".into()), holt_args::Stage::Through("close".into())]);
 }
 
+/// On FreeBSD an earlier restore's mounts, pool or GELI keep the disk open:
+/// bko-holt says so in words of its own (plan.rs `still_open`), with the code
+/// that Start again's `--only close` answers.
+#[test]
+fn start_again_closes_what_freebsd_still_has_open() {
+    for held in ["/dev/vdbp3 mounted at /mnt/bko-target", "pool zroot imported", "/dev/vdbp3.eli"] {
+        let mut t = disks_t("app-rec-debian13-again", false);
+        let said = format!("vda -> /dev/vdb: an earlier restore is still open there ({held}), so it can't be written: run the same with --only close --commit first, then run this again");
+        t.seen.borrow_mut().problems = Some(Box::leak(format!(r#"{{"code": "ours_busy", "text": "{said}", "disk": "vda", "target": "vdb"}}"#).into_boxed_str()));
+        let (once, new) = (b"for md1".to_vec(), b"a new one".to_vec());
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[B(B_DONE), P, P, Secrets(vec![once]), P],
+            &[B(B_GO_ON), B(B_START_AGAIN), Secrets(vec![new.clone(), new])],
+            &[P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let review = ui.flat("Ready to restore", 0);
+        assert!(review.contains("No problems found."), "{review}");
+        let stages: Vec<holt_args::Stage> = t.app.reviewed.iter().map(|l| l.stage.clone()).collect();
+        assert_eq!(stages, [holt_args::Stage::Only("close".into()), holt_args::Stage::Only("partition".into()), holt_args::Stage::Through("close".into())]);
+    }
+}
+
 /// stick-three's api document as a bko-holt that writes
 /// `bko-holt-snapshot-layout` (open question 15) and passes `layouts_since`
 /// on (open question 32) says it.

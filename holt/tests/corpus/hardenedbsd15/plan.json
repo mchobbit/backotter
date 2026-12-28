@@ -137,6 +137,94 @@
       "name": "partition",
       "commands": [
         {
+          "kind": "note",
+          "argv": [],
+          "env": [],
+          "why": "the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=40", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vtbd0p1: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=4192296", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=4194344", "count=1024", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vtbd0p2: all of it",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=4195368", "count=8192", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": "vtbd0p3: its first 4 MiB and its last 1 MiB",
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
+          "kind": "run",
+          "argv": ["dd", "if=/dev/zero", "of=/dev/sdq", "bs=512", "seek=33552344", "count=2048", "conv=fsync"],
+          "env": [
+            ["LC_ALL", "C"]
+          ],
+          "why": null,
+          "path": null,
+          "dev": null,
+          "stdin": null,
+          "stdin_bytes": null,
+          "stdin_sha256": null,
+          "private": false,
+          "archiver": false
+        },
+        {
           "kind": "run",
           "argv": [
             "sh",
@@ -411,7 +499,29 @@
       ]
     }
   ],
-  "open": [],
-  "text": "# bko-holt load plan for layout.json\n# Source: host1, HardenedBSD 15.1-STABLE-HBSD, BIOS boot with freebsd, dumped 2026-11-08T02:37:19Z\n#\n# Disks:\n#   vtbd0 (16 GiB) -> /dev/sdq\n\n# ---- partition ----\n# vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly\nsh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'\ngpart show sdq\n\n# ---- assemble ----\n# (nothing to do)\n\n# ---- format ----\n# vtbd0p3: UFS as the source's (dumpfs -m)\nnewfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 29359024 -t /dev/sdqp3\n\n# ---- mount ----\nmkdir -p /mnt/bko-target\nmount -t ufs -o rw /dev/sdqp3 /mnt/bko-target\n\n# ---- restore ----\nmkdir -p -m 700 /run/bko-holt\n# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply\ncat > /run/bko-holt/archiver-profile.toml <<'EOF'\n\nEOF\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target\n\n# ---- boot ----\n# the boot code (MBR, freebsd-boot) was written with the partition table\n# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)\nrm -rf /run/bko-holt/keys\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n\n# ---- close ----\n# everything under the target, deepest first\nsh -c 'mount -p | awk '\\''{ print $2 }'\\'' | awk '\\''$0 == \"/mnt/bko-target\" || index($0, \"/mnt/bko-target/\") == 1'\\'' | sort -r | while read -r m; do umount \"$m\" || exit; done'\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
+  "open": [
+    {
+      "kind": "run",
+      "argv": [
+        "sh",
+        "-c",
+        "[ -e \"$1\" ] || { echo \"$1 isn't there: the restore was to another disk, or that disk has another name now (disks are numbered anew at each start)\" >&2; exit 1; }; ! mount -p | awk '{ print $1 }' | grep -qxF \"$1\" || exit 0; n=0; while [ $n -lt 20 ] && fsck_ffs -fp \"$1\"; do fsck_ffs -fn \"$1\" | grep -q '^UNREF' || exit 0; n=$((n + 1)); done; echo \"$1: its file system was cut off in the middle of a write, and fsck_ffs -fp can't put it right: start again (bko-rescue's Start again, or --only partition with --erase and the disk's name)\" >&2; exit 1",
+        "sh",
+        "/dev/sdqp3"
+      ],
+      "env": [
+        ["LC_ALL", "C"]
+      ],
+      "why": "vtbd0p3: UFS on /dev/sdqp3 put right, if it wasn't unmounted (unless it is mounted already)",
+      "path": null,
+      "dev": null,
+      "stdin": null,
+      "stdin_bytes": null,
+      "stdin_sha256": null,
+      "private": false,
+      "archiver": false
+    }
+  ],
+  "text": "# bko-holt load plan for layout.json\n# Source: host1, HardenedBSD 15.1-STABLE-HBSD, BIOS boot with freebsd, dumped 2026-11-08T02:37:19Z\n#\n# Disks:\n#   vtbd0 (16 GiB) -> /dev/sdq\n\n# ---- partition ----\n# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)\n# vtbd0p1: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=40 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=4192296 count=2048 conv=fsync\n# vtbd0p2: all of it\ndd if=/dev/zero of=/dev/sdq bs=512 seek=4194344 count=1024 conv=fsync\n# vtbd0p3: its first 4 MiB and its last 1 MiB\ndd if=/dev/zero of=/dev/sdq bs=512 seek=4195368 count=8192 conv=fsync\ndd if=/dev/zero of=/dev/sdq bs=512 seek=33552344 count=2048 conv=fsync\n# vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly\nsh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'\ngpart show sdq\n\n# ---- assemble ----\n# (nothing to do)\n\n# ---- format ----\n# vtbd0p3: UFS as the source's (dumpfs -m)\nnewfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 29359024 -t /dev/sdqp3\n\n# ---- mount ----\nmkdir -p /mnt/bko-target\nmount -t ufs -o rw /dev/sdqp3 /mnt/bko-target\n\n# ---- restore ----\nmkdir -p -m 700 /run/bko-holt\n# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply\ncat > /run/bko-holt/archiver-profile.toml <<'EOF'\n\nEOF\n# snapshot latest of /srv/bko-repo, with BackOtter's restore flags\nRUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target\n\n# ---- boot ----\n# the boot code (MBR, freebsd-boot) was written with the partition table\n# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)\nrm -rf /run/bko-holt/keys\n# this restore's log, on the restored system\nbko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt\n\n# ---- close ----\n# everything under the target, deepest first\nsh -c 'mount -p | awk '\\''{ print $2 }'\\'' | awk '\\''$0 == \"/mnt/bko-target\" || index($0, \"/mnt/bko-target/\") == 1'\\'' | sort -r | while read -r m; do umount \"$m\" || exit; done'\n\n# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit\n"
 }
 

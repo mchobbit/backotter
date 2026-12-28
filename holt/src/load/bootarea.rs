@@ -779,6 +779,94 @@ mod tests {
             .collect()
     }
 
+    /// A UFS that a power cut left is put right before the mount stage, which
+    /// refuses it.
+    #[test]
+    fn freebsd_a_ufs_cut_short_is_put_right_on_opening() {
+        let b = plan(&corpus("hardenedbsd15"), &[]);
+        let open: Vec<String> = b.open.iter().map(|c| c.shell()).collect();
+        assert!(
+            open.iter().any(|c| c.contains("fsck_ffs -fp ")
+                && c.contains(" /dev/sdq")
+                && c.contains("start again")),
+            "{open:#?}"
+        );
+    }
+
+    /// A disk used before: an old pool's labels at the new UFS's place outlast
+    /// newfs, and stopped the restore after the wipe.
+    #[test]
+    fn freebsd_what_a_used_disk_held_is_zeroed_first() {
+        let v = corpus("hardenedbsd15");
+        let b = plan(&v, &["--erase", "sdq"]);
+        let part: Vec<String> = b.stage(Stage::Partition).iter().map(|c| c.shell()).collect();
+        let at = |w: &str| {
+            let n = part.iter().position(|c| c.contains(w));
+            n.unwrap_or_else(|| panic!("{w}: {part:#?}"))
+        };
+        for p in &Layout::from_json(v).unwrap().disks[0].parts {
+            let zeros = |seek: u64, count: u64| {
+                at(&format!("dd if=/dev/zero of=/dev/sdq bs=512 seek={seek} count={count} "))
+            };
+            let head = zeros(p.start_lba, p.sectors.min(8192));
+            assert!(at("gpart destroy -F sdq") < head && head < at(" write-table "), "{part:#?}");
+            if p.sectors > 8192 + 2048 {
+                zeros(p.start_lba + p.sectors - 2048, 2048);
+            }
+        }
+    }
+
+    /// A source disk with a file system on the whole of it: both ends go too,
+    /// on the disk that --erase names and on no other.
+    #[test]
+    fn freebsd_both_ends_of_a_disk_without_a_table_are_cleared_by_erase() {
+        let mut v = corpus("hardenedbsd15");
+        let d = v.at_mut(&["storage", "disks", "0"]).unwrap();
+        d.put("partition_table", Value::Null);
+        d.put("partitions", Value::Arr(vec![]));
+        let part = |a: &[&str]| -> Vec<String> {
+            plan(&v, a).stage(Stage::Partition).iter().map(|c| c.shell()).collect()
+        };
+        let erased = part(&["--erase", "sdq"]);
+        assert!(
+            erased[0].contains("gpart destroy -F sdq")
+                && erased[0].contains("dd if=/dev/zero of=/dev/sdq bs=1m count=1 ")
+                && erased[0].contains("dd if=/dev/zero of=/dev/sdq bs=$2 seek=$(($4 - 1048576 / $2))"),
+            "{erased:#?}"
+        );
+        assert!(!erased.iter().any(|c| c.contains("write-table")), "{erased:#?}");
+        for a in [&[][..], &["--erase", "sdz"][..]] {
+            assert!(!part(a).iter().any(|c| c.contains("dd ")), "{a:?}");
+        }
+    }
+
+    /// A backup made with the EFI partition not mounted has nothing of it:
+    /// the restored disk won't start with UEFI, and the run says so.
+    #[test]
+    fn freebsd_an_efi_partition_without_a_loader_is_said() {
+        let run = |dir: &std::path::Path| {
+            let b = plan(&corpus("freebsd15-geli"), &["--target", dir.to_str().unwrap()]);
+            let c = b.stage(Stage::Boot).iter().find(|c| c.shell().contains("*.efi")).unwrap();
+            assert!(c.warns);
+            let o = std::process::Command::new(&c.argv[0]).args(&c.argv[1..]).output().unwrap();
+            assert!(o.status.success());
+            String::from_utf8(o.stderr).unwrap()
+        };
+        let t = crate::testutil::Tree::new("bootarea-esp");
+        t.dir("/boot/efi");
+        let e = run(&t.p("/"));
+        assert!(
+            e.starts_with("warning: the restored EFI partition (/boot/efi) has no loader on it")
+                && e.ends_with("copy it to efi/boot/bootx64.efi on that partition\n"),
+            "{e}"
+        );
+        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", "MZ");
+        assert_eq!(run(&t.p("/")), "");
+        // A BIOS source's: nothing is looked at.
+        let b = plan(&corpus("freebsd15"), &[]);
+        assert!(!b.stage(Stage::Boot).iter().any(|c| c.shell().contains("*.efi")));
+    }
+
     /// No dump there is says anything of its boot areas.
     #[test]
     fn a_whole_dump_says_nothing() {
@@ -1321,11 +1409,11 @@ mod tests {
                 .map(|c| c.shell().trim_end().to_string())
                 .collect();
             assert!(
-                closes.contains(&"geli detach /dev/sdqp3.eli".to_string()),
+                closes.iter().any(|c| c.ends_with("; geli detach /dev/sdqp3.eli'")),
                 "{guest}: {closes:?}"
             );
             assert_eq!(
-                closes.contains(&"zpool export zroot".to_string()),
+                closes.iter().any(|c| c.ends_with("; zpool export zroot'")),
                 guest == "freebsd15-geli"
             );
         }

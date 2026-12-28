@@ -8540,6 +8540,7 @@ fn leap16_uefi_grub_through_shim() {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -11564,6 +11565,7 @@ fn zfs_create_time_properties() {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -12599,6 +12601,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -25337,6 +25340,44 @@ fn freebsd_datasets_are_mounted_where_the_source_had_them() {
         assert_eq!(m.lines().filter(|x| *x == l).count(), 1, "{l}: {m}");
     }
     assert!(!m.contains("zroot/idle") && !m.contains("zfs mount zroot/moved") && !m.contains("zfs mount zroot/ROOT/old"), "{m}");
+}
+
+/// BSD night Z: a quota is set once the files are there (a dataset whose
+/// compression was turned off after they were written needs more room than it
+/// had: "Disc quota exceeded", half the files gone), and before `readonly=on`.
+/// Audit r2fields-3's load half: quotas for users, groups and projects, and
+/// what `zfs allow` permits, too.
+#[test]
+fn zfs_quotas_and_delegations_are_set_after_the_restore() {
+    let mut v = freebsd_zfs_with(&[("/q", "zroot/q")], &[(
+        "zroot/q",
+        &[("mountpoint", "/q")],
+        &[("quota", "67108864"), ("refquota", "0"), ("readonly", "on")],
+    )]);
+    let all = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let q = all.last_mut().unwrap();
+    q.put("quotas", crate::json::parse(r#"[{"type": "user", "id": 1500, "bytes": 9, "objects": 5}, {"type": "project", "id": 7, "bytes": null, "objects": 8}, {"type": "group", "sid": "S-1-5-2", "bytes": 3}]"#).unwrap());
+    q.put("allow", crate::json::parse(r#"[{"scope": "both", "type": "user", "name": "alice", "id": 1500, "permissions": "@ops,mount"}, {"scope": "local", "type": "group", "id": 7, "permissions": "send"},
+        {"scope": "descendent", "type": "everyone", "permissions": "rename"}, {"scope": "create", "permissions": "destroy"}, {"scope": "both", "type": "user", "name": "ghost", "permissions": "hold"}, {"scope": "set", "name": "@ops", "permissions": "hold,send"}]"#).unwrap());
+    let b = freebsd_plan(&v);
+    let f = words(&b, Stage::Format);
+    let made = f.lines().find(|l| l.ends_with(" zroot/q")).unwrap();
+    assert_eq!(made, "zfs create -u -o refquota=0 zroot/q");
+    let boot = words(&b, Stage::Boot);
+    let at = boot.find("zroot/q quota 64 MiB").unwrap_or_else(|| panic!("{boot}"));
+    let rest: Vec<&str> = boot[at..].lines().skip(1).collect();
+    assert_eq!(
+        rest,
+        [
+            "zfs set userquota@1500=9 userobjquota@1500=5 projectobjquota@7=8 groupquota@S-1-5-2=3 zroot/q",
+            "zfs allow -s @ops hold,send zroot/q",
+            "zfs allow -u 1500 @ops,mount zroot/q",
+            "zfs allow -l -g 7 send zroot/q",
+            "zfs allow -d -e rename zroot/q",
+            "zfs allow -c destroy zroot/q",
+            "zfs set readonly=on zroot/q",
+        ]
+    );
 }
 
 /// BSD night Z: a dataset that a file system mounted after it hid (a UFS with

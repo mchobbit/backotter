@@ -45,7 +45,7 @@ Totals: 45 ignored audit tests. By status: held 4, needs-BSD 13, needs-owner 0, 
 | r2errors-1 | `other::geli::tests::audit_r2errors1_tunefs_acls_are_dumped` | fidelity | A18 | fixed on fix/ufs-tunefs | passes there; no longer ignored; HoltTest1 PASS 2026-12-27 (run acl1a, chopin) on two copies of freebsd15-ufs, one with `tunefs -a` on and one with `-N`: the switch and a planted ACL came back |
 | r2fields-1 | `load::commands::tests::audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently` | fidelity | B18 | open | a plan note now; efibootmgr half needs approval and an OVMF VM |
 | r2fields-2 | `load::commands::tests::audit_r2fields2_md_members_keep_write_mostly_and_failfast` | fidelity | B15 | open | approval; md VM |
-| r2fields-3 | `scenarios::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for` | fidelity | B24 | open | a plan note; nothing needed |
+| r2fields-3 | `scenarios::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for` | fidelity | B24 | open | FreeBSD and MidnightBSD: dumped and set again since fix/bsd-night-z (`report/zfs_rules.rs`); Linux and illumos: open, a plan note; nothing needed |
 | r2fields-4 | `load::commands::tests::audit_r2fields4_uefi_entries_keep_inactive_and_out_of_order` | fidelity | B18 | open | a plan note now; the rest needs approval and an OVMF VM |
 | r2fields-5 | `load::commands::tests::audit_r2fields5_md_keeps_its_ppl_and_write_journal` | fidelity | B15 | open | approval; md VM |
 | r2fields-6 | `load::commands::tests::audit_r2fields6_quota_limits_are_not_lost_silently` | fidelity | B24 | open | a plan note; nothing needed |

@@ -32,7 +32,7 @@
 //! made (nothing could be restored into one) and set again at the end of
 //! the boot stage.
 
-use super::commands::{Builder, Cmd, safe_target_subpath};
+use super::commands::{Builder, Cmd, num, safe_target_subpath};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 use crate::other::Family;
@@ -134,6 +134,90 @@ fn copies(tools: &Value, pool: &str, bes: &[&BootEnv]) -> Option<Copies> {
         need,
         have: fig(top, "used")?.saturating_add(fig(top, "available")?),
     })
+}
+
+/// Sets the dataset HERE's PROP, `quota` or `refquota`, to N once its files
+/// are there.  zfs refuses one that they are over already: said, not a
+/// failure, as all of the files are there.
+pub(crate) fn quota_cmd(prop: &str, n: &str, here: &str) -> Cmd {
+    let size = n.parse().map_or_else(|_| n.to_string(), human);
+    Cmd::script(QUOTA, &[format!("{prop}={n}").as_str(), here, prop, &size])
+        .warns()
+        .why(format!("the source's {prop}, once the files are there: they can take more room here than there"))
+}
+
+const QUOTA: &str = r#"zfs set "$1" "$2" || printf '%s\n' "warning: $2 has no $3 now: the source's, $4, is less than its files take here, as they were written anew with its settings of today. To set one, choose a bigger size: zfs set $3=SIZE '$2'" >&2"#;
+
+/// The commands that give the dataset HERE what the dump has of DS's quotas
+/// for users, groups and projects and of its `zfs allow` permissions
+/// (report/zfs_rules.rs).  By number: the system this runs on has other names.
+pub(crate) fn rule_cmds(ds: &Value, here: &str) -> Vec<Cmd> {
+    let list = |k: &str| ds.arr_at(&[k]).to_vec();
+    let mut sets = Vec::new();
+    for q in list("quotas") {
+        let Some(kind) = s(&q, "type").filter(|k| matches!(k.as_str(), "user" | "group" | "project")) else {
+            continue;
+        };
+        let Some(who) = num(&q, "id").map(|n| n.to_string()).or_else(|| s(&q, "sid")) else {
+            continue;
+        };
+        for (of, prop) in [("bytes", "quota"), ("objects", "objquota")] {
+            if let Some(n) = num(&q, of).filter(|n| *n > 0) {
+                sets.push(format!("{kind}{prop}@{who}={n}"));
+            }
+        }
+    }
+    let mut out: Vec<Cmd> = Vec::new();
+    // (A few at a time: a server's home directories can have thousands.)
+    for some in sets.chunks(100) {
+        let mut a = vec!["zfs", "set"];
+        a.extend(some.iter().map(String::as_str));
+        a.push(here);
+        out.push(Cmd::new(&a));
+    }
+    if let Some(c) = out.first_mut() {
+        c.why = Some("the source's quotas for users, groups and projects, by number; now, so that the restore's own writes didn't count".into());
+    }
+    let mut allows: Vec<(bool, Cmd)> = Vec::new();
+    for r in list("allow") {
+        let (Some(scope), Some(perms)) = (s(&r, "scope"), s(&r, "permissions")) else {
+            continue;
+        };
+        let mut a: Vec<String> = vec!["zfs".into(), "allow".into()];
+        match scope.as_str() {
+            "create" => a.push("-c".into()),
+            "set" => {
+                let Some(name) = s(&r, "name") else {
+                    continue;
+                };
+                a.extend(["-s".into(), name]);
+            }
+            _ => {
+                match scope.as_str() {
+                    "local" => a.push("-l".into()),
+                    "descendent" => a.push("-d".into()),
+                    _ => {}
+                }
+                match (s(&r, "type").as_deref(), num(&r, "id")) {
+                    (Some("everyone"), _) => a.push("-e".into()),
+                    (Some("user"), Some(id)) => a.extend(["-u".into(), id.to_string()]),
+                    (Some("group"), Some(id)) => a.extend(["-g".into(), id.to_string()]),
+                    // (No number: the dump said so.)
+                    _ => continue,
+                }
+            }
+        }
+        a.extend([perms, here.to_string()]);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        allows.push((scope != "set", Cmd::new(&a)));
+    }
+    // A set of permissions before those that name it.
+    allows.sort_by_key(|(later, _)| *later);
+    if let Some((_, c)) = allows.first_mut() {
+        c.why = Some("what the source's `zfs allow` let others do, by number".into());
+    }
+    out.extend(allows.into_iter().map(|(_, c)| c));
+    out
 }
 
 impl Builder<'_> {

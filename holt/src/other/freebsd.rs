@@ -1110,6 +1110,7 @@ pub fn report_only(
         &out_pools,
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
+    crate::report::add_zfs_rules(sys, &mut zfs);
     // (Said now, while the source is there to mount them.)
     let root = mount_list.iter().find(|m| m.file == "/" && m.vfstype == "zfs").map(|m| m.spec.as_str());
     for w in crate::report::unmounted_data(zfs.arr_at(&["tools", "datasets"]), root) {

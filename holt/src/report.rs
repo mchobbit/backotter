@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 mod btrfs;
 mod sources;
 mod zfs;
+mod zfs_rules;
 
 use btrfs::{btrfs_json, built_on_seeds, warn_seeds};
 pub(crate) use btrfs::{COMPRESSION_UNREAD, Record, btrfs_allocation, some_of, top_level_json};
@@ -29,6 +30,7 @@ pub use sources::{
 pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
 pub(crate) use zfs::{Now, pool_device_taken, unmounted_data};
+pub(crate) use zfs_rules::add as add_zfs_rules;
 pub(crate) use zfs::add_sizes as add_zfs_sizes;
 pub use zfs::{parse_zpool_status_text, warns_of_unimported_pool, zfs_section, zfs_tools_json};
 

@@ -1397,7 +1397,7 @@ fn calamares_efi_label(name: &str) -> String {
 /// K's number in V as load reads a dump's numbers: `Value::get_u64_lenient`
 /// (a number, decimal text as LUKS2 keeps its offsets and sizes, or "0x"
 /// and hex digits; `RustAudit1` H7-09).
-fn num(v: &Value, k: &str) -> Option<u64> {
+pub(super) fn num(v: &Value, k: &str) -> Option<u64> {
     v.get_u64_lenient(k)
 }
 
@@ -1624,6 +1624,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -1830,6 +1831,10 @@ pub(crate) struct Builder<'a> {
     /// The datasets (names here) whose readonly=on `ds_props` held back: set
     /// at the end of the boot stage (`load/zfs_be.rs`).
     pub(crate) readonly_later: Vec<String>,
+    /// Quotas and delegations of the datasets made (`zfs_be::rule_cmds`), set
+    /// at the end of the boot stage: a quota set earlier would count what the
+    /// restore writes.
+    pub(crate) rules_later: Vec<Cmd>,
     /// The inactive ZFS boot environments' datasets the dump has backup
     /// sources for, and those BEs (`load/zfs_be.rs`), worked out once.
     pub(crate) be_mounts: Vec<super::zfs_be::BeMount>,
@@ -8090,6 +8095,17 @@ impl Builder<'_> {
                 }
                 continue;
             }
+            // What a quota counts can be more here than on the source (its
+            // files were written before `compression` or `copies` was changed,
+            // or shared blocks): the restore would stop at it.  Set at the end
+            // of the boot stage.
+            if matches!(k.as_str(), "quota" | "refquota") && val.parse().is_ok_and(|n: u64| n > 0) {
+                let c = super::zfs_be::quota_cmd(k, &val, &self.zname(&name));
+                if !self.rules_later.iter().any(|x| x.argv == c.argv) {
+                    self.rules_later.push(c);
+                }
+                continue;
+            }
             out.push((k.clone(), val));
         }
         // Properties set only when a dataset is made, which `zfs get -s
@@ -11521,6 +11537,7 @@ impl Builder<'_> {
                 let qhere = shell_quote(&here);
                 out.push(Cmd::new(&["sh", "-c", &format!("[ \"$(zfs get -H -o value mounted {qhere})\" != yes ] || zfs unmount {qhere}")]));
             }
+            self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             self.datasets.push(here);
         }
     }
@@ -14143,6 +14160,7 @@ impl Builder<'_> {
         first.extend(self.tree_esp_unmount_cmds());
         first.extend(self.tree_esp_boot_efi_mount());
         out.splice(at..at, first);
+        out.append(&mut self.rules_later);
         out.extend(self.readonly_sets());
         out
     }

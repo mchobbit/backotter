@@ -207,124 +207,369 @@ pub fn write(file: &Path, entries: &[Entry]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use bko_holt::testutil::TempDir;
+    use std::fs::{self, Permissions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
 
-    fn e(name: &str) -> Entry {
+    const GROUP: Group = Group {
+        pgid: 4242,
+        start: 99,
+    };
+
+    /// NAME's `post`, owed.
+    fn owed(name: &str) -> Entry {
         Entry {
             name: name.into(),
-            post: Some(vec![
-                "/usr/bin/systemctl".into(),
-                "start".into(),
-                "x.service".into(),
-            ]),
+            post: Some(vec!["/usr/bin/systemctl".into(), "start".into()]),
             timeout_s: 60,
             run: "20261221-120000".into(),
             group: None,
         }
     }
 
-    #[test]
-    fn round_trip_and_removal() {
-        let t = bko_holt::testutil::TempDir::new("bkob-pending");
+    /// NAME's `pre`, running, with no `post` to come.
+    fn running(name: &str) -> Entry {
+        Entry {
+            post: None,
+            group: Some(GROUP),
+            ..owed(name)
+        }
+    }
+
+    /// The file's text with HOOKS, JSON, as its list.
+    fn file_with(hooks: &str) -> String {
+        format!(r#"{{"format": "bko-backup-hooks-pending", "schema": 1, "hooks": {hooks}}}"#)
+    }
+
+    /// `parse` of a file whose one hook is ENTRY, JSON.
+    fn parse_one(entry: &str) -> Result<Entry, String> {
+        parse(&file_with(&format!("[{entry}]"))).map(|mut all| all.remove(0))
+    }
+
+    /// `parse` of a file whose one hook has GROUP, JSON, for its group.
+    fn parse_group(group: &str) -> Result<Option<Group>, String> {
+        parse_one(&format!(r#"{{"name": "a", "run": "r", "group": {group}}}"#)).map(|e| e.group)
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The file's path in T, its folder there and safe.
+    fn file_in(t: &TempDir) -> PathBuf {
         let dir = t.path().join("backotter");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let f = dir.join("hooks-pending");
-        assert_eq!(read(&f).unwrap(), None);
-        write(&f, &[e("a"), e("b")]).unwrap();
-        let m = std::fs::metadata(&f).unwrap();
-        assert_eq!(m.permissions().mode() & 0o7777, 0o600);
-        assert_eq!(read(&f).unwrap().unwrap(), [e("a"), e("b")]);
-        assert!(!dir.join("hooks-pending.new").exists());
-        write(&f, &[e("a")]).unwrap();
-        assert_eq!(read(&f).unwrap().unwrap(), [e("a")]);
-        write(&f, &[]).unwrap();
-        assert!(!f.exists());
-        // No folder: nothing pending, nothing to remove.
-        let none = t.path().join("gone/hooks-pending");
-        assert_eq!(read(&none).unwrap(), None);
-        write(&none, &[]).unwrap();
+        fs::create_dir(&dir).unwrap();
+        chmod(&dir, 0o700);
+        dir.join("hooks-pending")
+    }
+
+    #[test]
+    fn the_whole_text() {
+        // autorewritten
+        let both = Entry {
+            group: Some(GROUP),
+            ..owed("b")
+        };
+        let entries = [owed("a"), both, running("dump")];
+        let text = r#"{
+  "format": "bko-backup-hooks-pending",
+  "schema": 1,
+  "hooks": [
+    {
+      "name": "a",
+      "post": ["/usr/bin/systemctl", "start"],
+      "timeout_s": 60,
+      "run": "20261221-120000"
+    },
+    {
+      "name": "b",
+      "post": ["/usr/bin/systemctl", "start"],
+      "timeout_s": 60,
+      "run": "20261221-120000",
+      "group": {
+        "pgid": 4242,
+        "start": 99
+      }
+    },
+    {
+      "name": "dump",
+      "timeout_s": 60,
+      "run": "20261221-120000",
+      "group": {
+        "pgid": 4242,
+        "start": 99
+      }
+    }
+  ]
+}
+"#;
+        assert_eq!(render(&entries), text);
+        assert_eq!(parse(text).unwrap(), entries);
+
+        assert!(render(&[]).ends_with("\"hooks\": []\n}\n"));
+        assert_eq!(parse(&render(&[])).unwrap(), []);
+    }
+
+    #[test]
+    fn what_an_entry_may_be() {
+        // autorewritten
+        // No timeout: config.json's default.
+        let e = parse_one(r#"{"name": "a", "post": ["sync"], "run": "r"}"#).unwrap();
+        assert_eq!(e.timeout_s, 3600);
+
+        // Of a key given twice, the first counts.
+        let twice = r#"{"name": "a", "name": "b", "post": ["sync"], "post": 1,
+                        "run": "r", "run": "/"}"#;
+        assert_eq!(parse_one(twice).unwrap(), e);
+
+        for (pgid, start) in [(2, 0), (i32::MAX, u64::MAX)] {
+            let text = format!(r#"{{"start": {start}, "pgid": {pgid}}}"#);
+            assert_eq!(parse_group(&text).unwrap(), Some(Group { pgid, start }));
+        }
+    }
+
+    #[test]
+    fn files_refused() {
+        // autorewritten
+        let not_ours = "not bko-backup-hooks-pending schema 1";
+        for (text, why) in [
+            (
+                "",
+                r#"not JSON: ParseError { offset: 0, message: "unexpected end" }"#,
+            ),
+            ("[]", "not an object"),
+            // Before the format: a key of a later schema is named.
+            (
+                r#"{"format": "x", "more": 1, "z": 1}"#,
+                r#"unknown key "more""#,
+            ),
+            (r#"{"schema": 1, "hooks": []}"#, not_ours),
+            (r#"{"format": "x", "schema": 1, "hooks": []}"#, not_ours),
+            (
+                r#"{"format": "bko-backup-hooks-pending", "hooks": []}"#,
+                not_ours,
+            ),
+            (
+                r#"{"format": "bko-backup-hooks-pending", "schema": 2}"#,
+                not_ours,
+            ),
+            (
+                r#"{"format": "bko-backup-hooks-pending", "schema": 1}"#,
+                "no hooks list",
+            ),
+            (&file_with("null"), "no hooks list"),
+            // One bad entry refuses them all, and the first one is named.
+            (
+                &file_with(r#"[{"name": "a", "post": ["x"], "run": "r"}, 1, {}]"#),
+                "hooks[1]: not an object",
+            ),
+        ] {
+            assert_eq!(parse(text).unwrap_err(), why, "{text}");
+        }
+    }
+
+    #[test]
+    fn entries_refused() {
+        // autorewritten
+        for (entry, why) in [
+            ("[]", "not an object"),
+            // Sound in config.json, but not here.
+            (r#"{"name": "a", "pre": ["x"]}"#, r#"unknown key "pre""#),
+            // The run is judged before the group, and that before the rest.
+            (r#"{"group": 1}"#, "no run stamp"),
+            (
+                r#"{"run": "r", "group": 1}"#,
+                r#"group: {"pgid": a process group past 1, "start": its leader's start}"#,
+            ),
+            (r#"{"post": ["x"], "run": "r"}"#, "no it.name"),
+            (
+                r#"{"name": "a b", "post": ["x"], "run": "r"}"#,
+                r#"it.name "a b": up to 64 of [A-Za-z0-9._-]"#,
+            ),
+            (
+                r#"{"name": "a", "post": [], "run": "r"}"#,
+                "it.post: an empty command",
+            ),
+            (
+                r#"{"name": "a", "post": ["bin/x"], "run": "r"}"#,
+                r#"it.post[0] "bin/x": an absolute path, or a bare name looked for in the hooks' PATH"#,
+            ),
+            (
+                r#"{"name": "a", "post": ["x"], "run": "r", "timeout_s": 0}"#,
+                "it.timeout_s: 0 isn't in 1..=86400",
+            ),
+            (r#"{"name": "a", "run": "r"}"#, "it: neither pre nor post"),
+            // null isn't a post left out, even while the pre runs.
+            (
+                r#"{"name": "a", "post": null, "run": "r", "group": {"pgid": 2, "start": 1}}"#,
+                "it.post: not a list",
+            ),
+        ] {
+            let why = format!("hooks[0]: {why}");
+            assert_eq!(parse_one(entry).unwrap_err(), why, "{entry}");
+        }
+        for run in ["1", r#""""#, r#""a/b""#, r#""a\nb""#, r#""a\u0085b""#] {
+            let entry = format!(r#"{{"name": "a", "post": ["x"], "run": {run}}}"#);
+            let why = "hooks[0]: no run stamp";
+            assert_eq!(parse_one(&entry).unwrap_err(), why, "{entry}");
+        }
+    }
+
+    /// The next run kills the group as root, so it must be the one written.
+    #[test]
+    fn groups_refused() {
+        // autorewritten
+        for group in [
+            "null",
+            "{}",
+            r#"{"pgid": 4242}"#,
+            r#"{"start": 99}"#,
+            r#"{"pgid": 4242, "start": -1}"#,
+            r#"{"pgid": 4242, "start": 99, "more": 1}"#,
+            r#"{"pgid": -4242, "start": 99}"#,
+            r#"{"pgid": 0, "start": 99}"#,
+            r#"{"pgid": 1, "start": 99}"#,
+            // i32::MAX + 1, and 2^32 + 2, which cut to 32 bits is 2.
+            r#"{"pgid": 2147483648, "start": 99}"#,
+            r#"{"pgid": 4294967298, "start": 99}"#,
+        ] {
+            assert_eq!(
+                parse_group(group).unwrap_err(),
+                r#"hooks[0]: group: {"pgid": a process group past 1, "start": its leader's start}"#,
+                "{group}"
+            );
+        }
+    }
+
+    #[test]
+    fn written_read_and_removed() {
+        // autorewritten
+        let t = TempDir::new("bkob-pending");
+        let file = file_in(&t);
+        assert_eq!(read(&file).unwrap(), None);
+
+        for entries in [vec![owed("a"), running("b")], vec![owed("a")]] {
+            write(&file, &entries).unwrap();
+            assert_eq!(read(&file).unwrap(), Some(entries));
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, 0o600);
+            // Nothing beside it: its .new was renamed.
+            assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        }
+
+        write(&file, &[]).unwrap();
+        assert!(!file.exists());
+        write(&file, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_write_replaces_the_file() {
+        // autorewritten
+        let t = TempDir::new("bkob-pending-replace");
+        let file = file_in(&t);
+        // A second name for the old file, which must stay as it was: one
+        // written in place would be cut short by a kill.
+        let old = t.path().join("old");
+        write(&file, &[owed("a")]).unwrap();
+        fs::hard_link(&file, &old).unwrap();
+        write(&file, &[owed("b")]).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), render(&[owed("a")]));
+    }
+
+    #[test]
+    fn no_folder() {
+        // autorewritten
+        let t = TempDir::new("bkob-pending-none");
+        let dir = t.path().join("gone");
+        let file = dir.join("hooks-pending");
+        assert_eq!(read(&file).unwrap(), None);
+        write(&file, &[]).unwrap();
+        assert!(!dir.exists());
+        // Made when there is something to hold.
+        write(&file, &[owed("a")]).unwrap();
+        assert_eq!(read(&file).unwrap(), Some(vec![owed("a")]));
     }
 
     #[test]
     fn a_file_others_could_write_is_never_run() {
-        let t = bko_holt::testutil::TempDir::new("bkob-pending-bad");
-        let dir = t.path().join("backotter");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let f = dir.join("hooks-pending");
-        write(&f, &[e("a")]).unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read(&f).unwrap_err().contains("open to other users"));
-        std::fs::remove_file(&f).unwrap();
-        std::os::unix::fs::symlink(t.path().join("elsewhere"), &f).unwrap();
-        assert!(read(&f).unwrap_err().contains("isn't a plain file"));
-        std::fs::remove_file(&f).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(read(&f).unwrap_err().contains("open to other users"));
+        // autorewritten
+        let t = TempDir::new("bkob-pending-bad");
+        let file = file_in(&t);
+        let dir = file.parent().unwrap();
+        write(&file, &[owed("a")]).unwrap();
+        chmod(&file, 0o644);
+        assert_eq!(
+            read(&file).unwrap_err(),
+            format!(
+                "{} is open to other users (mode 0644): it must be 0600",
+                file.display()
+            )
+        );
+
+        // A link, though to a sound file.
+        let sound = t.path().join("sound");
+        chmod(&file, 0o600);
+        fs::rename(&file, &sound).unwrap();
+        symlink(&sound, &file).unwrap();
+        assert_eq!(
+            read(&file).unwrap_err(),
+            format!("{} isn't a plain file", file.display())
+        );
+
+        // In an open folder even a file that isn't there is refused, and
+        // one that is isn't removed.
+        chmod(dir, 0o777);
+        let open = format!(
+            "{} is open to other users (mode 0777): it must be 0700",
+            dir.display()
+        );
+        assert_eq!(read(&dir.join("none")).unwrap_err(), open);
+        assert_eq!(write(&file, &[]).unwrap_err(), open);
+        assert_eq!(write(&file, &[owed("a")]).unwrap_err(), open);
+        assert!(file.is_symlink());
     }
 
     #[test]
-    fn a_running_pre_s_group() {
-        let g = Group {
-            pgid: 4242,
-            start: 99,
-        };
-        let with = Entry {
-            group: Some(g),
-            ..e("a")
-        };
-        let bare = Entry {
-            post: None,
-            group: Some(g),
-            ..e("dump")
-        };
-        let text = render(&[with.clone(), bare.clone()]);
-        assert!(text.contains("\"pgid\": 4242"), "{text}");
-        assert_eq!(parse(&text).unwrap(), [with, bare.clone()]);
-        let one = render(&[bare]);
-        for (text, why) in [
-            (one.replace("4242", "1"), "past 1"),
-            (one.replace("\"start\"", "\"when\""), "group:"),
-            (one.replace("\"group\"", "\"gone\""), "unknown key"),
-        ] {
-            let e = parse(&text).expect_err(&text);
-            assert!(e.contains(why), "{e} (wanted {why}) in {text}");
-        }
-        // No post and no group: refused below ("neither pre nor post").
+    fn a_bad_file_is_named() {
+        let t = TempDir::new("bkob-pending-named");
+        let file = file_in(&t);
+        fs::write(&file, "[]").unwrap();
+        chmod(&file, 0o600);
+        assert_eq!(
+            read(&file).unwrap_err(),
+            format!("{}: not an object", file.display())
+        );
     }
 
     #[test]
-    fn refusals() {
-        let ok = render(&[e("a")]);
-        assert_eq!(parse(&ok).unwrap(), [e("a")]);
-        for (text, why) in [
-            ("[]".to_string(), "not an object"),
-            (ok.replace(FORMAT, "x"), "not bko-backup-hooks-pending"),
-            (ok.replace("\"hooks\"", "\"more\""), "unknown key"),
-            (ok.replace("\"run\"", "\"when\""), "unknown key"),
-            (ok.replace("20261221-120000", ""), "no run stamp"),
-            (
-                ok.replace("/usr/bin/systemctl", "bin/systemctl"),
-                "absolute path",
-            ),
-            (ok.replace("\"a\"", "\"a b\""), "[A-Za-z0-9._-]"),
-            (ok.replace("60", "0"), "isn't in"),
-            (
-                r#"{"format": "bko-backup-hooks-pending", "schema": 1,
-                    "hooks": [{"name": "a", "post": [], "timeout_s": 60, "run": "r"}]}"#
-                    .to_string(),
-                "empty command",
-            ),
-            (
-                r#"{"format": "bko-backup-hooks-pending", "schema": 1,
-                    "hooks": [{"name": "a", "timeout_s": 60, "run": "r"}]}"#
-                    .to_string(),
-                "neither pre nor post",
-            ),
-        ] {
-            let e = parse(&text).expect_err(&text);
-            assert!(e.contains(why), "{e} (wanted {why}) in {text}");
+    fn the_biggest_file() {
+        // autorewritten
+        let t = TempDir::new("bkob-pending-max");
+        let file = file_in(&t);
+        let mut text = render(&[owed("a")]);
+        text.push_str(&" ".repeat((1 << 20) - text.len()));
+        fs::write(&file, &text).unwrap();
+        chmod(&file, 0o600);
+        assert_eq!(read(&file).unwrap(), Some(vec![owed("a")]));
+
+        text.push(' ');
+        fs::write(&file, &text).unwrap();
+        assert_eq!(
+            read(&file).unwrap_err(),
+            format!("{} is over 1048576 bytes", file.display())
+        );
+    }
+
+    #[test]
+    fn not_a_file_s_path() {
+        for path in [&b"/"[..], b"..", b"", b"/gone/\xff"] {
+            let file = Path::new(std::ffi::OsStr::from_bytes(path));
+            let why = format!("{}: not a file's path", file.display());
+            assert_eq!(read(file).unwrap_err(), why);
+            assert_eq!(write(file, &[]).unwrap_err(), why);
+            assert_eq!(write(file, &[owed("a")]).unwrap_err(), why);
         }
     }
 }

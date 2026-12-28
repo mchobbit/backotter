@@ -1035,7 +1035,8 @@ each is the choice that protects the data best.
   datasets there are; the log names them.
 - **D22.** What a run that was cut off stored stays on the stick, and the next
   one uses it.  A pack that isn't whole is moved to `cut-off/` beside `repo/`;
-  after the next PASS those are deleted that don't match their names.
+  after the next run that reads everything back (PASS or PARTIAL) those are
+  deleted that don't match their names.
   When the stick is full, the run removes the packs that it was just writing
   and couldn't finish, as nothing can use them.  One case goes further: with
   little room, the store is made anew, which the screen says before the `YES`.
@@ -1059,7 +1060,9 @@ each is the choice that protects the data best.
   `YES`, and nothing is written over it: backups may be in it.  So does a
   repository without any snapshot, or that is gone, while something else says
   that there was a backup (the list in D22), and one that lacks a snapshot
-  that `backups.txt` names.  The program says that the backups' files are
+  that `backups.txt` names, by its ID or, if somebody changed its tags, by its
+  name (its time).  Only "not found" means that a trace isn't there: any other
+  error counts as one.  The program says that the backups' files are
   damaged, and touches nothing (N13).  It gives the commands, for the stick's
   own shell, that move the PC's folder to `backotter/ID.set-aside`, so that a
   new run starts anew.  A new store is made beside `repo/` and renamed, so that

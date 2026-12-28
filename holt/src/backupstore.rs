@@ -554,6 +554,12 @@ impl Machine {
         Ok(m.rsplit('/').next() == Some(self.id.as_str()))
     }
 
+    /// Whether what LOOK found is, or may be, there: only "not found" says
+    /// that it isn't.
+    fn may_be<T>(look: &std::io::Result<T>) -> bool {
+        !matches!(look, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
     /// What says, outside the repository, that a backup was made in it: each
     /// such thing's name.  A file that can't be read may say so, and counts.
     ///
@@ -561,7 +567,7 @@ impl Machine {
     ///
     /// A folder can't be read.
     pub fn traces(&self) -> Result<Vec<String>, String> {
-        let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        let there = |p: &Path| Self::may_be(&std::fs::symlink_metadata(p));
         let mut out: Vec<String> = [BACKUPS_TXT, README, EXCLUDED_TXT]
             .iter()
             .filter(|f| there(&self.path.join(f)))
@@ -578,7 +584,8 @@ impl Machine {
             let cant = |e| format!("{} can't be read: {e}", logs.display());
             for e in std::fs::read_dir(&logs).map_err(cant)? {
                 let e = e.map_err(cant)?;
-                if there(&e.path().join(CHECK_LOG)) {
+                // (A file among the folders holds no log.)
+                if !e.file_type().is_ok_and(|t| t.is_file()) && there(&e.path().join(CHECK_LOG)) {
                     let n = e.file_name();
                     out.push(format!("{LOGS}/{}/{CHECK_LOG}", n.to_string_lossy()));
                 }
@@ -613,16 +620,31 @@ impl Machine {
         let is = |s: &Snapshot, id: &str| {
             s.id.starts_with(id) || s.original.as_deref().is_some_and(|o| o.starts_with(id))
         };
-        let lost: Vec<String> = String::from_utf8_lossy(&b)
+        let named: Vec<(String, String)> = String::from_utf8_lossy(&b)
             .lines()
             .filter(|l| !l.starts_with('#'))
             .filter_map(|l| {
                 let mut w = l.split_whitespace();
                 Some((w.next()?.to_string(), w.nth(2)?.to_string()))
             })
-            .filter(|(_, id)| !snaps.iter().any(|s| is(s, id)))
-            .map(|(name, id)| format!("{name} ({id})"))
             .collect();
+        // A snapshot that no line names by its ID may be one whose tags
+        // somebody changed: its name, which is its time, is still the same.
+        let mut other: Vec<String> = snaps
+            .iter()
+            .filter(|s| !named.iter().any(|(_, id)| is(s, id)))
+            .map(snaps::backup_name)
+            .collect();
+        let mut lost: Vec<String> = Vec::new();
+        for (name, id) in &named {
+            if snaps.iter().any(|s| is(s, id)) {
+                continue;
+            }
+            match other.iter().position(|o| o == name) {
+                Some(i) => drop(other.swap_remove(i)),
+                None => lost.push(format!("{name} ({id})")),
+            }
+        }
         if lost.is_empty() {
             return Ok(());
         }
@@ -904,6 +926,66 @@ mod tests {
 
     fn text(p: &Path) -> String {
         std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn only_not_found_means_that_there_is_no_trace() {
+        use std::io::Error;
+        for (os, may) in [(2, false), (5, true), (13, true)] {
+            let e = Err::<(), _>(Error::from_raw_os_error(os));
+            assert_eq!(Machine::may_be(&e), may, "{os}");
+        }
+        assert!(Machine::may_be(&Ok(())));
+        let t = TempDir::new("bs-traces");
+        let m = Store::open(t.path(), 0).unwrap().machine("x").unwrap();
+        let run = m.new_log("20261228-070000").unwrap();
+        std::fs::write(m.path().join("logs/a-file"), "").unwrap();
+        assert_eq!(m.traces(), Ok(Vec::new()));
+        if crate::sys::euid() == 0 {
+            return; // (Nothing is closed to root.)
+        }
+        let mode = |n| {
+            let p = std::os::unix::fs::PermissionsExt::from_mode(n);
+            std::fs::set_permissions(&run, p).unwrap();
+        };
+        mode(0);
+        let l = m.traces();
+        mode(0o755);
+        assert_eq!(
+            l,
+            Ok(vec!["logs/20261228-070000/rustic-check.log".to_string()])
+        );
+    }
+
+    /// Changed tags give a snapshot another ID; without `original` only its
+    /// name says which it is.
+    #[test]
+    fn a_backup_whose_tags_were_changed_is_not_lost() {
+        let t = TempDir::new("bs-retag");
+        let m = Store::open(t.path(), 0).unwrap().machine("x").unwrap();
+        let snap = |id: &str, time| Snapshot {
+            id: id.repeat(64),
+            original: None,
+            time,
+            hostname: "pc".into(),
+            label: String::new(),
+            tags: Vec::new(),
+        };
+        let (a, b) = (snap("a", NOW), snap("b", NOW + 3600));
+        m.write_backups_txt(&[a.clone(), b.clone()], None).unwrap();
+        assert_eq!(m.none_lost(&[snap("c", NOW), b.clone()]), Ok(()));
+        assert_eq!(
+            m.none_lost(&[snap("c", NOW), snap("d", NOW + 3600)]),
+            Ok(())
+        );
+        // Really lost: also beside a new one of another time, or of the same
+        // minute that has a line of its own.
+        let e = m.none_lost(std::slice::from_ref(&b)).unwrap_err();
+        assert!(e.contains("(aaaaaaaa)") && !e.contains("(bbbbbbbb)"), "{e}");
+        assert!(m.none_lost(&[snap("c", NOW + 60), b.clone()]).is_err());
+        let b = snap("b", NOW);
+        m.write_backups_txt(&[a, b.clone()], None).unwrap();
+        assert!(m.none_lost(&[b]).is_err());
     }
 
     #[test]

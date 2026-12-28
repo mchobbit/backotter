@@ -270,17 +270,6 @@ impl Source<'_> {
     }
 }
 
-/// How the words of a file that can't be used are found.
-#[derive(Clone, Copy)]
-enum Kind {
-    /// GRUB's settings.
-    Settings,
-    /// The kernel's command line, or any file of `NAME=value`.
-    Words,
-    /// GRUB's own files and loader entries.
-    Grub,
-}
-
 struct Source<'a>(&'a Backup);
 
 impl Source<'_> {
@@ -559,90 +548,120 @@ impl Source<'_> {
     /// The second copy of what was taken from another file is only missed if
     /// somebody says so.
     fn unread(&self) -> Vec<(String, String)> {
-        let (files, records) = (&self.0.files, &self.0.records);
-        let why = |f: Option<&Small>| match f {
-            Some(Small::Unreadable(why)) if why != IS_LINK && why != IS_DIR => Some(why.clone()),
-            _ => None,
+        // autorewritten
+        let Backup { files, records, .. } = self.0;
+        let mut all = Vec::new();
+        let mut add = |what: String, copy: Option<&Small>| match copy {
+            // A link or a directory is no copy that got lost.
+            Some(Small::Unreadable(why)) if why != IS_LINK && why != IS_DIR => {
+                all.push((what, why.clone()));
+            }
+            _ => {}
         };
-        let there = |path: &str| matches!(files.get(path), Some(f) if *f != Small::Absent);
-        let mut out = Vec::new();
         for path in ["etc/mke2fs.conf", "etc/raidtab"] {
-            let why = why(records.get(path)).filter(|_| there(path));
-            out.extend(why.map(|w| (format!("Mondo's copy of /{path}"), w)));
+            if self.there(path).is_some() {
+                add(format!("Mondo's copy of /{path}"), records.get(path));
+            }
         }
-        for (first, path) in [
+        for (first, second) in [
             ("etc/mdadm/mdadm.conf", "etc/mdadm.conf"),
             ("etc/os-release", "usr/lib/os-release"),
             (GRUBENV[0], GRUBENV[1]),
         ] {
-            let link = matches!(files.get(first), Some(Small::Unreadable(w)) if w == IS_LINK);
-            let why = why(files.get(path)).filter(|_| there(first) && !link);
-            out.extend(why.map(|w| (format!("/{path}"), w)));
+            // Where the first is a link the second was asked for, and its fault is known.
+            if self.there(first).is_some_and(|f| !is_link(f)) {
+                add(format!("/{second}"), files.get(second));
+            }
         }
         for path in RELEASES {
-            out.extend(why(files.get(path)).map(|w| (format!("/{path}"), w)));
+            add(format!("/{path}"), files.get(path));
         }
-        out
+        all
     }
 
     /// Of the files and the part of the log that can have a word of encryption.
     fn unused(&self, facts: &Facts) -> Vec<Unused> {
-        fn odd<T>(f: &Found<T>) -> bool {
-            matches!(f, Found::Bad(Bad::NotUnderstood(_)))
-        }
-        let words = |cmdline| GrubFacts {
-            cmdline,
-            ..GrubFacts::default()
-        };
+        // autorewritten
         let mut all = Vec::new();
-        let mut add = |what: &str, text: &[u8], kind: Kind| {
-            let whole = conf::legible(text);
-            let text = conf::uncommented(&whole);
-            let words = match kind {
-                Kind::Settings => words(conf::grub_words(&text)),
-                Kind::Words => words(conf::bare_words(&text)),
-                Kind::Grub => grubcfg::scan(what, whole.as_bytes()).unwrap_or_default(),
-            };
-            all.push(Unused {
-                what: what.into(),
-                text,
-                words,
-            });
-        };
-        if let (true, Found::Here(t)) = (odd(&facts.cmdline), &self.0.log.cmdline) {
-            add("the log's kernel command line", t, Kind::Words);
+        if let (true, Found::Here(text)) = (odd(&facts.cmdline), &self.0.log.cmdline) {
+            let what = "the log's kernel command line";
+            all.push(Unused::new(what.into(), text, Kind::Words));
         }
         for (path, file) in &self.0.files {
-            let Small::Bytes(text) = file else { continue };
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let what = format!("/{path}");
-            let stub = || {
-                let mut esps = facts.esps.iter().filter(|e| what.starts_with(&e.mount));
-                let dir = path.rsplit('/').nth(1).unwrap_or_default();
-                esps.any(|e| e.stubs.get(dir).is_some_and(odd))
-            };
-            let kind = if what == GRUB && odd(&facts.default_grub)
-                || path.starts_with(GRUB_D) && facts.grub_drop_ins.get(name).is_some_and(odd)
-            {
-                Kind::Settings
-            } else if path == "etc/kernel/cmdline" && odd(&facts.kernel_cmdline)
-                || path == "etc/initramfs-tools/conf.d/resume" && odd(&facts.resume)
-                || path == "etc/lvm/devices/system.devices" && odd(&facts.lvm_devices)
-            {
-                Kind::Words
-            } else if facts.grub_cfg.get(&what).is_some_and(odd)
-                || path.starts_with("boot/loader/entries/")
-                    && facts.loader_entries.get(name).is_some_and(odd)
-                || name.eq_ignore_ascii_case("grub.cfg") && stub()
-            {
-                Kind::Grub
-            } else {
-                continue;
-            };
-            add(&what, text, kind);
+            if let (Small::Bytes(text), Some(kind)) = (file, odd_kind(facts, path)) {
+                all.push(Unused::new(format!("/{path}"), text, kind));
+            }
         }
         all
     }
+}
+
+/// How the words of a file that can't be used are found.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// GRUB's settings.
+    Settings,
+    /// The kernel's command line, or any file of `NAME=value`.
+    Words,
+    /// GRUB's own files and loader entries.
+    Grub,
+}
+
+impl Unused {
+    fn new(what: String, text: &[u8], kind: Kind) -> Self {
+        // autorewritten
+        let whole = conf::legible(text);
+        let text = conf::uncommented(&whole);
+        let of = |cmdline| GrubFacts {
+            cmdline,
+            ..GrubFacts::default()
+        };
+        let words = match kind {
+            Kind::Settings => of(conf::grub_words(&text)),
+            Kind::Words => of(conf::bare_words(&text)),
+            // With its comments: they mark what `os-prober` found.
+            Kind::Grub => grubcfg::scan(&what, whole.as_bytes()).unwrap_or_default(),
+        };
+        Self { what, text, words }
+    }
+}
+
+fn odd<T>(found: &Found<T>) -> bool {
+    matches!(found, Found::Bad(Bad::NotUnderstood(_)))
+}
+
+/// The kind of the file at PATH, if it is one of those and its parser can't use it.
+fn odd_kind(facts: &Facts, path: &str) -> Option<Kind> {
+    // autorewritten
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or_default();
+    let dir = parts.next().unwrap_or_default();
+    let what = format!("/{path}");
+
+    let (is_odd, kind) = match path {
+        "etc/kernel/cmdline" => (odd(&facts.kernel_cmdline), Kind::Words),
+        "etc/initramfs-tools/conf.d/resume" => (odd(&facts.resume), Kind::Words),
+        "etc/lvm/devices/system.devices" => (odd(&facts.lvm_devices), Kind::Words),
+        _ if what == GRUB => (odd(&facts.default_grub), Kind::Settings),
+        _ if path.starts_with(GRUB_D) => {
+            let drop_in = facts.grub_drop_ins.get(name);
+            (drop_in.is_some_and(odd), Kind::Settings)
+        }
+        _ => {
+            let entry = || {
+                path.starts_with("boot/loader/entries/")
+                    && facts.loader_entries.get(name).is_some_and(odd)
+            };
+            let stub = || {
+                let mut esps = facts.esps.iter().filter(|e| what.starts_with(&e.mount));
+                name.eq_ignore_ascii_case("grub.cfg")
+                    && esps.any(|e| e.stubs.get(dir).is_some_and(odd))
+            };
+            let menu = facts.grub_cfg.get(&what).is_some_and(odd);
+            (menu || entry() || stub(), Kind::Grub)
+        }
+    };
+    is_odd.then_some(kind)
 }
 
 #[cfg(test)]

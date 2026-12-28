@@ -642,7 +642,8 @@ fi
 env="PATH=$GUEST_PATH; export PATH"
 # Haiku: HaikuPorts' newest Rust (rust_bin) is 1.94.1, and Haiku has no rustup, so cargo is told
 # not to refuse our rust-version, 1.95.  That works only while holt/ and rescue/ use nothing newer
-# than 1.94.1.  Drop this once haiku6's rust_bin is 1.95 or later.
+# than 1.94.1, which gate:holt and gate:rescue check (their haiku step).  Drop this and those
+# steps once haiku6's rust_bin is 1.95 or later.
 no_floor=
 [[ $PLATFORM != haiku ]] || no_floor=" --ignore-rust-version"
 # illumos: libgcc linked statically, so that the binaries need no gcc runtime.  std's unwind

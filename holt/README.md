@@ -1052,7 +1052,8 @@ toolchain it stops and says how to add it (`rustup toolchain install 1.95.0
 --profile minimal`).  The other systems build with their own packaged Rust,
 1.95 or later, but for Haiku, whose newest is 1.94.1: `build-holt.sh haiku`
 passes cargo `--ignore-rust-version` until HaikuPorts has 1.95.  So the code
-must not use anything newer than 1.94.1 yet.
+must not use anything newer than 1.94.1 yet: gate:holt and gate:rescue
+check that too (their `haiku` step).
 
 `testvm/list-decisions [NAME]` lists the design decisions marked in the
 source (`DECISION(name)`), of every program here.

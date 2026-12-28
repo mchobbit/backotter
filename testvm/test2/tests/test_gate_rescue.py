@@ -86,7 +86,7 @@ class Inputs(unittest.TestCase):
         # every terminal test can run to its own limit within the layer's, the cargo steps beside them
         step_s = int(re.search(r"RESCUE_STEP_S:-(\d+)\}", tg.read_file(Script.SCRIPT)).group(1))
         self.assertGreaterEqual(self.entry["timeout_s"], len(judge.TERMINAL) * step_s + 900)
-        self.assertEqual(gate.needed_inputs(self.entry), [tg.HOLT_TC_RUSTC])
+        self.assertEqual(gate.needed_inputs(self.entry), [tg.HOLT_TC_RUSTC, tg.HAIKU_TC_RUSTC])
         self.assertIn("rescue", gate.FAST_ORDER)
         # GateTest2's alone (and SweepTest2's, whose gate part is GateTest2's layers)
         self.assertIn("rescue", gate.family_layers("gate")["fast"])
@@ -317,7 +317,7 @@ def passed():
     logs = {n + ".log": fx(n + ".log") for n in ("cargo-test",) + judge.TERMINAL}
     logs.update({"msrv.log": "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.42s\n", "build.log": ""})
     info = {"toolchain": "1.94.1", "msrv_toolchain": "1.85.1", "msrv_rustc": "rustc 1.85.1 (4eb161250 2025-03-15)",
-            "rust_version": "1.85", "ram_peak_kib": "345678"}
+            "rust_version": "1.85", "haiku_rustc": "rustc 1.94.1 (e408947bf 2026-03-25)", "ram_peak_kib": "345678"}
     return {s: {"rc": 0, "secs": 9, "note": ""} for s in judge.STEPS}, logs, info
 
 
@@ -361,6 +361,9 @@ class Judge(unittest.TestCase):
         o = self.judge({"msrv": {"rc": 101}}, {"msrv.log": err})
         self.failed(o, "msrv", "bko-rescue no longer builds on its rust-version 1.85 (rustc 1.85.1 (4eb161250 2025-03-15)): "
                                "`let` expressions in this position are unstable")
+        o = self.judge({"haiku": {"rc": 101}}, {"haiku.log": err})
+        self.failed(o, "haiku", "bko-rescue no longer builds with Haiku's own Rust (rustc 1.94.1 (e408947bf 2026-03-25)): "
+                                "`let` expressions in this position are unstable")
         self.failed(self.judge({"build": {"rc": 101}}, {"build.log": "error: linking with `cc` failed\n"}), "build",
                     "linking with `cc` failed")
 
@@ -552,7 +555,7 @@ class Script(unittest.TestCase):
         world.write(self.top, "testvm/test2/gate/rescue-test.sh", text, 0o755)
         self.log, self.out = os.path.join(self.d, "calls.log"), os.path.join(self.d, "out")
 
-    def sh(self, *args, script=None, tcs="1.95.0", **env):
+    def sh(self, *args, script=None, tcs="1.95.0 1.94.1", **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("HOLT_", "RUSTUP_", "CARGO", "BKO_RESCUE", "RESCUE_"))}
         e.update(CARGO=os.path.join(self.bin, "cargo"), PATH=self.bin + os.pathsep + os.environ["PATH"], FAKE_TCS=tcs,
                  FAKE_LOG=self.log, FAKE_DEFAULT="1.85.1", FAKE_TEST_LOG=os.path.join(FX, "cargo-test.log"), **env)
@@ -568,11 +571,12 @@ class Script(unittest.TestCase):
 
     def test_a_whole_run(self):
         # A pin newer than the rust-version, so that each step's toolchain shows.
-        o, f = self.run_it(BKO_RESCUE_GOLDEN="bless", BKO_RESCUE_FUZZ="1", tcs="1.96.0 1.95.0", HOLT_RUST_TOOLCHAIN="1.96.0")
+        o, f = self.run_it(BKO_RESCUE_GOLDEN="bless", BKO_RESCUE_FUZZ="1", tcs="1.96.0 1.95.0 1.94.1", HOLT_RUST_TOOLCHAIN="1.96.0")
         self.assertEqual((o.verdict, o.fails), ("PASS", []))
         self.assertEqual([l.split("\t")[0] for l in f["steps.tsv"].splitlines()], list(judge.STEPS))
         calls = tg.read_file(self.log).splitlines()
-        want = ["1.95.0 check --locked --offline --lib --bins", "1.96.0 test --locked --offline --no-fail-fast",
+        want = ["1.95.0 check --locked --offline --lib --bins",
+                "1.94.1 check --ignore-rust-version --locked --offline --lib --bins", "1.96.0 test --locked --offline --no-fail-fast",
                 "1.96.0 build --locked --offline"]
         self.assertEqual([c.split(" in ")[0] for c in calls], want)
         # the caller's golden mode and fuzz count reach no step; TMPDIR is a short link into the RAM
@@ -607,6 +611,7 @@ class Script(unittest.TestCase):
                 (("--check", "--rescue", self.d), {}, "no rescue tree at"),
                 (("--check",), {"tcs": "1.85.1"}, "no Rust 1.95.0 (HOLT_RUST_TOOLCHAIN)"),
                 (("--check",), {"tcs": "1.96.0", "HOLT_RUST_TOOLCHAIN": "1.96.0"}, "no Rust 1.95.0 (HOLT_MSRV_TOOLCHAIN)"),
+                (("--check",), {"tcs": "1.95.0"}, "no Rust 1.94.1 (HOLT_HAIKU_TOOLCHAIN)"),
                 (("--out", self.out, "--ram", self.ram + "/a/b"), {}, "--ram must be one directory name under"),
                 (("--out", self.out, "--ram", "/tmp/x"), {}, "--ram must be one directory name under")):
             r = self.sh(*args, **env)
@@ -626,7 +631,8 @@ class Script(unittest.TestCase):
         r = self.sh("--check", "--rescue", os.path.dirname(toml), script=self.SCRIPT)
         self.assertEqual(r.returncode, 0, r.stderr)
         text, holt = tg.read_file(self.SCRIPT), tg.read_file(tg.HoltTestScript.SCRIPT)
-        for line in ("tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}", "msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}"):
+        for line in ("tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}", "msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}",
+                     "haiku_tc=${HOLT_HAIKU_TOOLCHAIN:-1.94.1}"):
             self.assertIn(line, text)
             self.assertIn(line, holt)
 

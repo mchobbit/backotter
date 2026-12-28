@@ -9,7 +9,7 @@
 #   holt-test.sh --check [--holt DIR]
 #
 #   --out DIR   the layer's results, on this host (HOST_ROOT/runs/RUN/gate/holt):
-#               steps.tsv, info.txt, msrv.log, cargo-test.log, golden.log,
+#               steps.tsv, info.txt, msrv.log, haiku.log, cargo-test.log, golden.log,
 #               plans/ (diff.json and the differing GUEST.plan files),
 #               redact-corpus.log, redact-raw.tsv; private/ (0700) keeps
 #               what must stay here (redact_dumps' messages on the raw dumps)
@@ -39,7 +39,10 @@
 #                        major.minor must be holt/Cargo.toml's rust-version
 #                        (and holt/clippy.toml's msrv): a bump of one without
 #                        the other refuses
-#   Both are 1.95.0 now, so the msrv step proves nothing more than cargo-test
+#   HOLT_HAIKU_TOOLCHAIN the haiku step's toolchain (default 1.94.1, the newest
+#                        Rust that HaikuPorts has).  Remove the step, here and in
+#                        rescue-test.sh, with build-holt.sh's no_floor
+#   The first two are 1.95.0 now, so the msrv step proves nothing more than cargo-test
 #   does.  It counts again once HOLT_RUST_TOOLCHAIN moves on alone.  A new
 #   floor moves together: rust-version (holt, rescue, backup, mondo,
 #   testvm/og2/targets), clippy's msrv (their clippy.toml files and
@@ -50,6 +53,9 @@
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
 #                  and binaries (not the tests) still build on holt's declared
 #                  rust-version
+#   haiku          the same with cargo +HAIKU check --ignore-rust-version: they
+#                  still build with Haiku's own Rust, which is older
+#                  (code for Haiku alone isn't compiled here)
 #   cargo-test     BKO_HOLT_NEED_SPEC=1 cargo test --locked --offline
 #                  --no-fail-fast -- --skip golden_  (every target, also after
 #                  one that failed; the golden plans' tests are the next
@@ -69,7 +75,7 @@
 # the reason as its NOTE.  audit-ledger.md: docs/'s, whose open findings the
 # judge knows the pinned bugs by.  info.txt: the copy's COMMIT, toolchain, rustc and
 # cargo (the steps' toolchain), msrv_toolchain, msrv_rustc, msrv_cargo,
-# rust_version, no_spec (--no-spec's WHY), step.NAME (the toolchain each step
+# rust_version, haiku_rustc, no_spec (--no-spec's WHY), step.NAME (the toolchain each step
 # ran on, with its rustc), the RAM directory's peak (ram_peak_kib, sampled every
 # 0.2 s).
 #
@@ -106,6 +112,7 @@ holt=$(cd "$holt" && pwd)
 # The toolchains: rustup's, pinned, never the host's default nor another cargo.
 tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}
 msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}
+haiku_tc=${HOLT_HAIKU_TOOLCHAIN:-1.94.1}
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
 [[ -x $cargo ]] || cargo=$(command -v cargo) || die "no cargo (~/.cargo/bin/cargo, CARGO)"
 rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc
@@ -117,8 +124,8 @@ rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc
 unset RUSTUP_TOOLCHAIN RUSTC RUSTDOC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER \
     CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTDOC
 export RUSTUP_AUTO_INSTALL=0
-for t in "$tc" "$msrv_tc"; do
-    [[ $t =~ ^[A-Za-z0-9._-]+$ ]] || die "bad toolchain name $t (HOLT_RUST_TOOLCHAIN, HOLT_MSRV_TOOLCHAIN)"
+for t in "$tc" "$msrv_tc" "$haiku_tc"; do
+    [[ $t =~ ^[A-Za-z0-9._-]+$ ]] || die "bad toolchain name $t (HOLT_RUST_TOOLCHAIN, HOLT_MSRV_TOOLCHAIN, HOLT_HAIKU_TOOLCHAIN)"
 done
 tc_rustc=$("$rustc" "+$tc" -V 2>/dev/null) && tc_cargo=$("$cargo" "+$tc" -V 2>/dev/null) &&
     [[ $tc_rustc == "rustc "* && $tc_cargo == "cargo "* ]] ||
@@ -126,6 +133,9 @@ tc_rustc=$("$rustc" "+$tc" -V 2>/dev/null) && tc_cargo=$("$cargo" "+$tc" -V 2>/d
 msrv_rustc=$("$rustc" "+$msrv_tc" -V 2>/dev/null) && msrv_cargo=$("$cargo" "+$msrv_tc" -V 2>/dev/null) &&
     [[ $msrv_rustc == "rustc "* && $msrv_cargo == "cargo "* ]] ||
     die "no Rust $msrv_tc (HOLT_MSRV_TOOLCHAIN) through rustup's $cargo: rustup toolchain install $msrv_tc --profile minimal"
+haiku_rustc=$("$rustc" "+$haiku_tc" -V 2>/dev/null) && haiku_cargo=$("$cargo" "+$haiku_tc" -V 2>/dev/null) &&
+    [[ $haiku_rustc == "rustc "* && $haiku_cargo == "cargo "* ]] ||
+    die "no Rust $haiku_tc (HOLT_HAIKU_TOOLCHAIN) through rustup's $cargo: rustup toolchain install $haiku_tc --profile minimal"
 # holt's promise ([package] rust-version) and the toolchain that checks it agree to the minor.
 rv=$(awk '/^[ \t]*\[/ { p = ($0 ~ /^[ \t]*\[package\][ \t]*$/) }
           p && /^[ \t]*rust-version[ \t]*=/ { s = $0; sub(/^[^=]*=[ \t]*"/, "", s); sub(/".*/, "", s); print s; exit }' "$holt/Cargo.toml")
@@ -140,11 +150,13 @@ C=("$cargo" "+$tc" test --locked --offline)
 left_out=(--skip golden_)     # of cargo-test
 [[ -z $no_spec ]] || left_out+=(--skip the_spec_lists_every_code)
 M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
+H=("$cargo" "+$haiku_tc" check --ignore-rust-version --locked --offline --lib --bins)
 if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
         "msrv: ${M[*]}" "cargo-test: ${C[*]} --no-fail-fast -- ${left_out[*]}" \
         "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
+        "haiku: ${H[*]}" \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
         "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
         "redact-corpus: ${C[*]} --test redact_dumps -- --nocapture"
@@ -201,6 +213,7 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DU
     echo "msrv_rustc=$msrv_rustc"
     echo "msrv_cargo=$msrv_cargo"
     echo "rust_version=$rv"
+    echo "haiku_rustc=$haiku_rustc"
     [[ -z $no_spec ]] || echo "no_spec=$no_spec"
     echo "host=$(hostname -s)"
     echo "ram=$ram"
@@ -212,6 +225,8 @@ step() {
     local name=$1 lf=$2 t=$3 t0 rc; shift 3
     if [[ $t == "$msrv_tc" ]]; then
         echo "step.$name=$t: $msrv_rustc; $msrv_cargo" >>"$out/info.txt"
+    elif [[ $t == "$haiku_tc" ]]; then
+        echo "step.$name=$t: $haiku_rustc; $haiku_cargo" >>"$out/info.txt"
     else
         echo "step.$name=$t: $tc_rustc; $tc_cargo" >>"$out/info.txt"
     fi
@@ -230,6 +245,7 @@ skip() {  # NAME WHY
 has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/dev/null) ]]; }
 
 step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
+step haiku "$out/haiku.log" "$haiku_tc" "${H[@]}"
 step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" --no-fail-fast -- "${left_out[@]}"
 pins=()
 while IFS= read -r t; do pins+=("$t"); done < <(

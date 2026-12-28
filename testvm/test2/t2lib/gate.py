@@ -31,7 +31,7 @@ of the calling family starts), a slow one stop-starts.
     gate:holt          holt-test.sh under cmp-run.sh --reserve 7 4, in RAM, every cargo step
                        on one pinned rustup toolchain (HOLT_RUST_TOOLCHAIN, 1.95.0): msrv
                        (cargo check --lib --bins on HOLT_MSRV_TOOLCHAIN, holt/Cargo.toml's rust-version),
-                       cargo test (--skip golden_), the golden plans in report mode (diff.json goes
+                       haiku (the same with Haiku's older Rust), cargo test (--skip golden_), the golden plans in report mode (diff.json goes
                        into extra.plan_diff; a DIFF passes, R23) with their invariants, and
                        redact_dumps over the corpus (and over a host input h1-raw, when the
                        entry names one: none since F7, the dumps being on no host).  A test that
@@ -40,7 +40,7 @@ of the calling family starts), a slow one stop-starts.
                        the last PASS.  docs/design/holt-json.md, which holt's codes are compared
                        with, and what holt/tests/mondo_layouts.rs reads of mondo/ are put beside
                        the copy's holt/ as the copy's commit has them (put_committed)
-    gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
+    gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, haiku, cargo test, build, and the
                        terminal tests that need no person (testvm/rescue/pty-test.py,
                        demo-test.py, app-test.py).  rescue/ is in no private copy: it is put
                        beside the copy's testvm/ and holt/ as the copy's commit has it
@@ -610,7 +610,7 @@ def run_holt(env, host, attempt):
                                int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
-    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "pinned.log", "audit-ledger.md",
+    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "haiku.log", "cargo-test.log", "pinned.log", "audit-ledger.md",
                                  "golden.log", "redact-corpus.log", "redact-raw.tsv", "plans/diff.json", "job.log"])
     if rc != 0 or "steps.tsv" not in f:
         return _finish(harness(f"holt-test.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)

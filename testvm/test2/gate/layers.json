@@ -11,9 +11,10 @@
     "gate",
     "holt"
    ],
-   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 7 4 (fixed; within a small host's ceiling too, 9.0 9.2: its RAM directory, the build and the tests' files, peaked at 5.4 to 6.27 GiB in the nine PASSes of 2026-12-25 to 27, by its own 0.2 s sampler; the whole job held up to 10.1 GiB, the RAM disk in it, by the wear log's upeak, and took 1,803 to 3,061 s, slowed at the 6 GiB of the 2 4 it then had), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.95.0, holt-warm's): msrv, cargo check --lib --bins (on HOLT_MSRV_TOOLCHAIN, 1.95.0 too, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version); cargo test --no-fail-fast -- --skip golden_; its ignored tests that pin an open bug, each of which must fail (13 s); the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus. docs/design/holt-json.md, docs/audit-ledger.md and mondo/'s sources and layout fixtures are the copy's commit's, put into the copy by gate.put_committed: cargo test compares holt's codes with the first (BKO_HOLT_NEED_SPEC=1), the judge the pinned bugs with the second, and tests/mondo_layouts.rs plans the layouts and reads what mondo/ shares with holt/",
+   "runs": "gate/holt-test.sh under cmp-run.sh --reserve 7 4 (fixed; within a small host's ceiling too, 9.0 9.2: its RAM directory, the build and the tests' files, peaked at 5.4 to 6.27 GiB in the nine PASSes of 2026-12-25 to 27, by its own 0.2 s sampler; the whole job held up to 10.1 GiB, the RAM disk in it, by the wear log's upeak, and took 1,803 to 3,061 s, slowed at the 6 GiB of the 2 4 it then had), every cargo step on one pinned rustup toolchain, whatever the host's default (HOLT_RUST_TOOLCHAIN, 1.95.0, holt-warm's): msrv, cargo check --lib --bins (on HOLT_MSRV_TOOLCHAIN, 1.95.0 too, which must be holt/Cargo.toml's rust-version: a FAIL is holt no longer building on its declared rust-version); haiku, the same check with Haiku's older Rust (HOLT_HAIKU_TOOLCHAIN, 1.94.1, and --ignore-rust-version); cargo test --no-fail-fast -- --skip golden_; its ignored tests that pin an open bug, each of which must fail (13 s); the golden plans (BKO_HOLT_GOLDEN=report); redact_dumps over the corpus. docs/design/holt-json.md, docs/audit-ledger.md and mondo/'s sources and layout fixtures are the copy's commit's, put into the copy by gate.put_committed: cargo test compares holt's codes with the first (BKO_HOLT_NEED_SPEC=1), the judge the pinned bugs with the second, and tests/mondo_layouts.rs plans the layouts and reads what mondo/ shares with holt/",
    "needs": [
     "msrv",
+    "haiku",
     "cargo-test",
     "golden-plans",
     "invariants",
@@ -62,6 +63,10 @@
     {
      "path": "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin/rustc",
      "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
     }
    ]
   },
@@ -70,9 +75,10 @@
    "families": [
     "gate"
    ],
-   "runs": "gate/rescue-test.sh under cmp-run.sh --reserve 1 4, every cargo step on one pinned rustup toolchain as gate:holt's (HOLT_RUST_TOOLCHAIN, 1.95.0; HOLT_MSRV_TOOLCHAIN, 1.95.0 too, which must be rescue/Cargo.toml's rust-version): msrv, cargo check --lib --bins; cargo-test, cargo test --no-fail-fast; build, the bko-rescue the terminal tests drive; pty-test, demo-test and app-test, testvm/rescue's tests on ptys of their own, against the fake bko-holt and rustic-bko. rescue/ is the copy's commit's, put into the copy by gate.put_rescue: an uncommitted edit there is not tested and changes no key",
+   "runs": "gate/rescue-test.sh under cmp-run.sh --reserve 1 4, every cargo step on one pinned rustup toolchain as gate:holt's (HOLT_RUST_TOOLCHAIN, 1.95.0; HOLT_MSRV_TOOLCHAIN, 1.95.0 too, which must be rescue/Cargo.toml's rust-version): msrv, cargo check --lib --bins; haiku, the same with Haiku's older Rust (HOLT_HAIKU_TOOLCHAIN, 1.94.1, and --ignore-rust-version); cargo-test, cargo test --no-fail-fast; build, the bko-rescue the terminal tests drive; pty-test, demo-test and app-test, testvm/rescue's tests on ptys of their own, against the fake bko-holt and rustic-bko. rescue/ is the copy's commit's, put into the copy by gate.put_rescue: an uncommitted edit there is not tested and changes no key",
    "needs": [
     "msrv",
+    "haiku",
     "cargo-test",
     "build",
     "pty-test",
@@ -106,6 +112,10 @@
    "host_inputs": [
     {
      "path": "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
      "need": true
     }
    ],

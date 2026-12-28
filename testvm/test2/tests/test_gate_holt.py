@@ -341,7 +341,7 @@ def passed():
     logs = {"cargo-test.log": fx("cargo-test.log"), "golden.log": "test result: ok. 18 passed; 0 failed; 0 ignored; "
             "0 measured; 0 filtered out; finished in 6.2s\n", "redact-corpus.log": tg.fx("holt", "redact-corpus-pass.log"),
             "pinned.log": fx("pinned.log"), "audit-ledger.md": ledger()}
-    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "cargo-test", "golden-plans", "redact-corpus")}
+    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "haiku", "cargo-test", "golden-plans", "redact-corpus")}
     return dict(steps, pinned={"rc": 101, "secs": 13, "note": ""}), logs, tg.fx_json("holt", "diff-clean.json")
 
 

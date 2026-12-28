@@ -202,59 +202,38 @@ impl Canvas {
     /// a blank line, one line per row of attribute letters (as sent: no
     /// colours in mono), a blank line, and a legend of the letters used.
     pub fn dump(&self, lines: Lines, colour: bool) -> String {
-        let eff = |a: Attr| {
-            if colour {
-                a
-            } else {
-                Attr {
-                    fg: None,
-                    bg: None,
-                    ..a
-                }
-            }
-        };
-        let mut s = String::new();
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                let cell = self.cells[usize::from(r) * usize::from(self.cols) + usize::from(c)];
-                s.push(match cell.ch {
+        // autorewritten
+        let cols = usize::from(self.cols);
+        let mut glyphs = String::new();
+        let mut letters = String::new();
+        let mut used = Vec::new(); // for the legend
+        for r in 0..usize::from(self.rows) {
+            for cell in &self.cells[r * cols..][..cols] {
+                glyphs.push(match cell.ch {
                     Ch::Text(ch) => text::shown(ch, lines),
                     Ch::Line(g) if lines == Lines::Ascii => char::from(g.ascii()),
                     Ch::Line(g) => g.utf8(),
                 });
-            }
-            s.push('\n');
-        }
-        s.push('\n');
-        let mut used: Vec<(char, Attr)> = Vec::new();
-        let mut others: Vec<Attr> = Vec::new();
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                let a =
-                    eff(self.cells[usize::from(r) * usize::from(self.cols) + usize::from(c)].attr);
-                let l = match LETTERS.iter().find(|(x, _)| *x == a) {
-                    Some((_, l)) => *l,
-                    None => {
-                        let i = others.iter().position(|x| *x == a).unwrap_or_else(|| {
-                            others.push(a);
-                            others.len() - 1
-                        });
-                        char::from_digit(i as u32 % 10, 10).unwrap_or('#')
+                let sent = if colour {
+                    cell.attr
+                } else {
+                    Attr {
+                        fg: None,
+                        bg: None,
+                        ..cell.attr
                     }
                 };
-                if !used.iter().any(|(u, x)| *u == l && *x == a) {
-                    used.push((l, a));
-                }
-                s.push(l);
+                letters.push(letter(sent, &mut used));
             }
-            s.push('\n');
+            glyphs.push('\n');
+            letters.push('\n');
         }
-        s.push('\n');
-        used.sort_by_key(|(l, _)| *l);
+        used.sort_by_key(|&(l, _)| l);
+        let mut dump = format!("{glyphs}\n{letters}\n");
         for (l, a) in used {
-            s.push_str(&format!("{l} {}\n", sgr(a)));
+            dump.push_str(&format!("{l} {}\n", sgr(a)));
         }
-        s
+        dump
     }
 }
 
@@ -264,44 +243,55 @@ const LETTERS: &[(Attr, char)] = &[
     (Attr::PLAIN, 'p'),
     (Attr::PLAIN.focus(), 'P'),
     (Attr::PLAIN.reverse(), 'R'),
-    (
-        Attr {
-            bold: true,
-            ..Attr::PLAIN
-        },
-        'o',
-    ),
+    (bold(Attr::PLAIN), 'o'),
     (BACKGROUND, 'b'),
     (BACKGROUND.focus(), 'B'),
     (DIALOG, 'd'),
     (DIALOG.focus(), 'D'),
     (DIALOG.reverse(), 'r'),
-    (
-        Attr {
-            bold: true,
-            ..DIALOG
-        },
-        'h',
-    ),
+    (bold(DIALOG), 'h'),
     (SHADOW, 's'),
 ];
 
+const fn bold(a: Attr) -> Attr {
+    Attr { bold: true, ..a }
+}
+
+/// The letter of `a`, noted in `used` when it first appears.  After ten
+/// others the digits start again at 0, and the legend has a line for each.
+fn letter(a: Attr, used: &mut Vec<(char, Attr)>) -> char {
+    // autorewritten
+    if let Some(&(l, _)) = used.iter().find(|(_, u)| *u == a) {
+        return l;
+    }
+    let l = match LETTERS.iter().find(|(known, _)| *known == a) {
+        Some(&(_, l)) => l,
+        None => {
+            let others = used.iter().filter(|(l, _)| l.is_ascii_digit()).count();
+            char::from(b'0' + (others % 10) as u8)
+        }
+    };
+    used.push((l, a));
+    l
+}
+
 /// An attribute as SGR parameters, as `Out` sends it in full.
 pub fn sgr(a: Attr) -> String {
-    let mut p = vec!["0".to_string()];
+    // autorewritten
+    let mut s = String::from("0");
     if a.bold {
-        p.push("1".into());
+        s.push_str(";1");
     }
     if a.reverse {
-        p.push("7".into());
+        s.push_str(";7");
     }
-    if let Some(f) = a.fg {
-        p.push((30 + f as u8).to_string());
+    if let Some(fg) = a.fg {
+        s.push_str(&format!(";{}", 30 + fg as u8));
     }
-    if let Some(b) = a.bg {
-        p.push((40 + b as u8).to_string());
+    if let Some(bg) = a.bg {
+        s.push_str(&format!(";{}", 40 + bg as u8));
     }
-    p.join(";")
+    s
 }
 
 /// Unchanged cells between two changed runs on a row that are written

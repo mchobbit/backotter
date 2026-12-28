@@ -183,7 +183,7 @@ class TestInGuest(unittest.TestCase):
                              ("Linux.common", "^ID=mageia$"), ("Linux.urpmi", "urpmi --auto --auto-update"),
                              ("Linux.urpmi", "remove-old-kernels -a -m -n 2"), ("Linux.urpmi", "install DVD's media"),
                              ("Linux.common", "^ID=pclinuxos$"), ("Linux.pclos", "dnf -y distro-sync --refresh"),
-                             ("Linux.common", "has eopkg"), ("Linux.eopkg", "eopkg up -y"), ("Linux.eopkg", "eopkg dc"),
+                             ("Linux.common", "has eopkg"), ("Linux.eopkg", "LC_ALL=C.UTF-8 eopkg up -y"), ("Linux.eopkg", "eopkg dc"),
                              ("Linux.common", "has xbps-install"), ("Linux.apk", "apk upgrade"),
                              ("prologue", "/etc/gentoo-release"), ("Linux.portage", "emerge --sync"),
                              ("Linux.portage", "emerge -puDN"), ("Linux.portage", "emerge -uDNg"),
@@ -1935,10 +1935,11 @@ class TestInGuest(unittest.TestCase):
 
     def test_netbsd_postinstall_fixes_rc_d(self):
         """A netbsd-11 daily's new /etc/rc.d/network failed postinstall's rc check, and with it
-        sysupgrade (t2v-20261117T1639-dc6b): sysupgrade.conf has postinstall fix rc as well."""
+        sysupgrade (t2v-20261117T1639-dc6b), as its new /etc/defaults/rc.conf did the defaults
+        check (t2v-20261227T2020-69ee): sysupgrade.conf has postinstall fix both as well."""
         m = re.search(r'^POSTINSTALL_AUTOFIX="([^"]*)"$', self.sections()["NetBSD"], re.M)
         self.assertIsNotNone(m)
-        self.assertEqual(set(m[1].split()), {"obsolete", "mtree", "opensslcertsrehash", "rc"})
+        self.assertEqual(set(m[1].split()), {"obsolete", "mtree", "opensslcertsrehash", "rc", "defaults"})
 
     PKGS = "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/11.1/All"
     OLD = "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/11.0/All"

@@ -113,29 +113,45 @@ fn cmdline_words(cmdline: &str) -> Vec<String> {
 /// A `GLib` key file (ostree's repository config, prepare-root.conf, an
 /// .origin): (section, key, value), comments and blank lines left out.
 pub(crate) fn parse_ini(text: &str) -> Vec<(String, String, String)> {
+    // autorewritten
     let mut out = Vec::new();
-    let mut section = String::new();
-    for line in text.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if line.starts_with(['#', ';']) {
             continue;
         }
-        if let Some(s) = l.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = s.trim().to_string();
-            continue;
-        }
-        if let Some((k, v)) = l.split_once('=') {
-            out.push((section.clone(), k.trim().to_string(), v.trim().to_string()));
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim();
+        } else if let Some((key, value)) = line.split_once('=') {
+            out.push((
+                section.to_string(),
+                key.trim().to_string(),
+                value.trim().to_string(),
+            ));
         }
     }
     out
 }
 
+/// KEY's value in SECTION: the last one, as `GLib` takes a repeated key.
 fn ini_get<'a>(ini: &'a [(String, String, String)], section: &str, key: &str) -> Option<&'a str> {
     ini.iter()
         .rev()
         .find(|(s, k, _)| s == section && k == key)
-        .map(|(_, _, v)| v.as_str())
+        .map(|(_, _, value)| value.as_str())
+}
+
+/// A Boot Loader Specification entry: KEY VALUE lines, a key alone with the
+/// value "".
+fn bls_kv(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            (key.to_string(), value.trim().to_string())
+        })
+        .collect()
 }
 
 /// PATH (absolute, from the top of BASE) with every symlink in it followed,
@@ -203,18 +219,6 @@ fn deployment_of(path: &str) -> Option<(String, String)> {
     let name = rest.strip_prefix("deploy/")?;
     (!name.contains('/') && parse_deployment(name).is_some())
         .then(|| (stateroot.to_string(), name.to_string()))
-}
-
-/// A BLS entry: KEY VALUE lines.
-fn bls_kv(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            let (k, v) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
-            (k.to_string(), v.trim().to_string())
-        })
-        .collect()
 }
 
 /// boot.ostree, for the running system whose physical root is mounted at

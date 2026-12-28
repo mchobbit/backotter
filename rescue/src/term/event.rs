@@ -236,13 +236,15 @@ impl<S: Source> Events<S> {
 
 /// The terminal in full-screen mode: SIGHUP and SIGTERM caught, raw mode
 /// on (put back on drop, on a panic and by `tty::restore`), the events,
-/// and stdout.  Dropping it puts everything back: the terminal first,
-/// then the signals' default action, so a SIGTERM or SIGHUP after the
-/// full-screen part ends the program again.  A signal the caller took
-/// (`Event::Signal`) is its own to exit with, as 128 + it; one that came
-/// and wasn't taken is raised again then.  A caller that keeps the signals
-/// caught (`tty::keep_signals_caught`: the app, whose session's files are
-/// still there) finds it pending instead.
+/// and stdout.
+///
+/// Dropping it puts everything back: the terminal first, then the signals'
+/// default action, so a SIGTERM or SIGHUP after the full-screen part ends
+/// the program again.  A signal the caller took (`Event::Signal`) is its
+/// own to exit with, as 128 + it; one that came and wasn't taken is raised
+/// again then.  A caller that keeps the signals caught
+/// (`tty::keep_signals_caught`: the app, whose session's files are still
+/// there) finds it pending instead.
 pub struct Term {
     raw: RawMode,
     pub events: Events<TtySource>,
@@ -255,17 +257,9 @@ impl Term {
         if !ffi::catch_hup_term() {
             return Err(io::Error::other("can't catch SIGHUP and SIGTERM"));
         }
-        let raw = match RawMode::enter(p.lines, p.caps) {
-            Ok(r) => r,
-            Err(e) => {
-                tty::give_back_signals();
-                return Err(e);
-            }
-        };
-        Ok(Term {
-            raw,
-            events: Events::new(TtySource::new(), p.esc_ms),
-        })
+        let raw = RawMode::enter(p.lines, p.caps).inspect_err(|_| tty::give_back_signals())?;
+        let events = Events::new(TtySource::new(), p.esc_ms);
+        Ok(Term { raw, events })
     }
 
     /// One frame's bytes, in one write.
@@ -278,7 +272,8 @@ impl Term {
         out.flush()
     }
 
-    /// The profile changed (`L` or `C`): the screen is reset for it.
+    /// The profile changed (`L` or `C`): the screen is reset for it when
+    /// the terminal is put back, and its Esc timeout counts from here on.
     pub fn set_profile(&mut self, p: &Profile) {
         self.raw.set_reset(p.lines, p.caps);
         self.events.esc_ms = p.esc_ms;
@@ -291,8 +286,9 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
-        // The fields drop after this, so put the terminal back here
-        // first (the guard's own drop then does nothing).
+        // Not left to `raw`, which drops only after this (and then finds
+        // nothing to do): giving the signals back raises one that waits,
+        // and it would end the program with the terminal still raw.
         tty::restore();
         tty::give_back_signals();
     }

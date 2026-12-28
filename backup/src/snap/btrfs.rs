@@ -66,6 +66,7 @@ pub fn ours(p: &str) -> bool {
 
 /// The layout's btrfs file systems.
 pub fn filesystems(layout: &Value) -> Vec<Fs> {
+    // autoreviewed: original kept
     layout
         .arr_at(&["storage", "btrfs"])
         .iter()
@@ -220,6 +221,7 @@ fn mount_of<'a>(layout: &'a Value, target: &str) -> Option<&'a Value> {
 /// mount's root.  Err when its mount shows a directory of a subvolume, not
 /// the subvolume's own root (the tree refuses it: not snapshotted).
 fn entry_subvol(layout: &Value, e: &Entry, from: &str) -> Result<Option<String>, String> {
+    // autoreviewed: original kept
     let m = mount_of(layout, from);
     let root = m.and_then(|m| m.get_str("root")).map(norm);
     let sub = e.subvol.as_deref().map(norm).or_else(|| {
@@ -250,6 +252,7 @@ pub fn plan(
     swaps: &[String],
     pct: u64,
 ) -> Vec<Decision> {
+    // autoreviewed: original kept
     let fss = filesystems(layout);
     let devs = crate::tree::coverage::devices(layout);
     let mut groups: BTreeMap<String, Vec<(&Entry, u64, String)>> = BTreeMap::new();
@@ -553,17 +556,129 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree::sources;
     use bko_holt::json::parse as json;
 
-    fn corpus(name: &str) -> Value {
-        let p = format!(
-            "{}/../holt/tests/corpus/{name}/src.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        json(&std::fs::read_to_string(&p).unwrap()).unwrap()
+    const UUID: &str = "ab000000-0000-4000-8000-000000000001";
+
+    /// What `plan` is asked: each test changes the part it is about.
+    struct Machine {
+        layout: Value,
+        entries: Vec<Entry>,
+        facts: BTreeMap<String, Facts>,
     }
 
-    fn room() -> Facts {
+    impl Machine {
+        /// One btrfs on vda2 with SUBVOLS (ID, path) beside its top level,
+        /// and SOURCES (path in the tree, subvolume) mounted from it.
+        fn new(subvols: &[(u64, &str)], sources: &[(&str, &str)]) -> Self {
+            // autorewritten
+            let list = |all: Vec<String>| all.join(", ");
+            let subvols = list(
+                subvols
+                    .iter()
+                    .map(|(id, p)| format!(r#"{{"id": {id}, "path": "<FS_TREE>/{p}"}}"#))
+                    .collect(),
+            );
+            let mounts = list(
+                sources
+                    .iter()
+                    .map(|(p, s)| format!(r#"{{"target": {p:?}, "device": "vda2", "root": "/{s}", "super_options": "rw,subvolid=1,subvol=/{s}"}}"#))
+                    .collect(),
+            );
+            let sources = list(
+                sources
+                    .iter()
+                    .map(|(p, s)| format!(r#"{{"path": {p:?}, "from": {p:?}, "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2", "subvol": "/{s}"}}"#))
+                    .collect(),
+            );
+            Self::of(&format!(
+                r#"{{"storage": {{
+                    "disks": [{{"name": "vda", "partitions": [{{"name": "vda2", "path": "/dev/vda2", "content": {{"type": "btrfs", "uuid": "{UUID}", "usage": "filesystem"}}, "mounted_at": ["/"]}}]}}],
+                    "btrfs": [{{"uuid": "{}", "devices": ["vda2"], "subvolumes": [{subvols}]}}],
+                    "mounts": [{mounts}],
+                    "backup_sources": [{sources}]}}}}"#,
+                UUID.to_uppercase()
+            ))
+        }
+
+        fn corpus(name: &str) -> Self {
+            let dir = env!("CARGO_MANIFEST_DIR");
+            let dump = format!("{dir}/../holt/tests/corpus/{name}/src.json");
+            Self::of(&std::fs::read_to_string(dump).unwrap())
+        }
+
+        /// The dump's sources as entries (`sources::select`: the plan's
+        /// coverage checks aren't what is tested here), and nothing wrong
+        /// with any btrfs.
+        fn of(dump: &str) -> Self {
+            // autorewritten
+            let layout = json(dump).unwrap();
+            let sources = sources::parse(&layout).unwrap();
+            let mut refused = crate::tree::Refusals::default();
+            let (entries, _) =
+                sources::select(&sources, &sources::layout_pools(&layout), &mut refused);
+            assert!(refused.list.is_empty(), "{:?}", refused.list);
+            let facts = filesystems(&layout)
+                .into_iter()
+                .map(|fs| (fs.uuid, fine()))
+                .collect();
+            Machine {
+                layout,
+                entries,
+                facts,
+            }
+        }
+
+        /// The dump with NEW for OLD in its text; the entries stay.
+        fn edit(&mut self, old: &str, new: &str) {
+            let text = self.layout.compact();
+            assert!(text.contains(old), "{old} isn't in {text}");
+            self.layout = json(&text.replace(old, new)).unwrap();
+        }
+
+        fn facts(&mut self) -> &mut Facts {
+            self.facts.get_mut(UUID).unwrap()
+        }
+
+        fn plan(&self, swaps: &[&str]) -> Vec<Decision> {
+            let swaps: Vec<String> = swaps.iter().map(ToString::to_string).collect();
+            plan(&self.layout, &self.entries, &self.facts, &swaps, 10)
+        }
+
+        /// What the one btrfs comes to.
+        fn only(&self, swaps: &[&str]) -> Decision {
+            let mut found = self.plan(swaps);
+            assert_eq!(found.len(), 1, "{found:?}");
+            found.remove(0)
+        }
+
+        /// Its plan, when it is snapshotted.
+        fn snapshot(&self, swaps: &[&str]) -> FsPlan {
+            match self.only(swaps) {
+                Decision::Snapshot(p) => p,
+                live @ Decision::Live { .. } => panic!("{live:?}"),
+            }
+        }
+
+        /// Why it is read live, with all of its entries.
+        fn why(&self, swaps: &[&str]) -> String {
+            // autorewritten
+            match self.only(swaps) {
+                Decision::Live { uuid, entries, why } => {
+                    assert_eq!(uuid.as_deref(), Some(UUID));
+                    let all: Vec<&str> = self.entries.iter().map(|e| e.path.as_str()).collect();
+                    assert_eq!(entries, all);
+                    why
+                }
+                made @ Decision::Snapshot(_) => panic!("{made:?}"),
+            }
+        }
+    }
+
+    /// Room enough, no copy, nothing held.
+    fn fine() -> Facts {
+        // autorewritten
         Facts {
             usage: Some(Usage {
                 size: 100,
@@ -575,25 +690,29 @@ mod tests {
         }
     }
 
-    fn facts_for(l: &Value, f: &Facts) -> BTreeMap<String, Facts> {
-        filesystems(l)
-            .into_iter()
-            .map(|fs| (fs.uuid, f.clone()))
-            .collect()
+    /// A mounted file system of the tree, on DEVICE.
+    fn entry(path: &str, fstype: &str, device: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            fstype: fstype.into(),
+            source: format!("/dev/{device}"),
+            device: Some(device.into()),
+            subvol: None,
+            origin: Origin::Live { from: path.into() },
+        }
     }
 
-    /// The tree's entries (`sources::select`: the plan's coverage checks
-    /// aren't what is tested here).
-    fn entries(l: &Value) -> Vec<Entry> {
-        let s = crate::tree::sources::parse(l).unwrap();
-        let mut r = crate::tree::Refusals::default();
-        let (e, _) =
-            crate::tree::sources::select(&s, &crate::tree::sources::layout_pools(l), &mut r);
-        assert!(r.list.is_empty(), "{:?}", r.list);
-        e
+    /// Entry E alone read live, before its file system is known.
+    fn refused(e: &str, why: &str) -> Decision {
+        Decision::Live {
+            uuid: None,
+            entries: vec![e.into()],
+            why: why.into(),
+        }
     }
 
     fn shown(p: &FsPlan) -> Vec<String> {
+        // autorewritten
         p.binds
             .iter()
             .map(|b| {
@@ -608,96 +727,149 @@ mod tests {
             .collect()
     }
 
+    fn ids(p: &FsPlan) -> Vec<u64> {
+        p.snapshots.iter().map(|s| s.id).collect()
+    }
+
     #[test]
     fn paths() {
-        assert_eq!(norm("<FS_TREE>/@/home"), "@/home");
-        assert_eq!(norm("/@/home/"), "@/home");
-        assert_eq!(norm("/"), "");
-        assert_eq!(norm("<FS_TREE>"), "");
+        // autorewritten
+        for (p, normal) in [
+            ("<FS_TREE>/@/home", "@/home"),
+            ("/@/home/", "@/home"),
+            ("//@//home//", "@//home"),
+            ("/", ""),
+            ("<FS_TREE>", ""),
+            ("<FS_TREE>@", "@"),
+            ("/<FS_TREE>/x", "<FS_TREE>/x"),
+            ("<FS_TREE><FS_TREE>/x", "<FS_TREE>/x"),
+        ] {
+            assert_eq!(norm(p), normal, "{p}");
+        }
         assert!(ours(".bko-backup-snap") && ours(".bko-backup-snap/20261221-101500/5"));
         assert!(!ours(".bko-backup-snapx") && !ours("@/.bko-backup-snap"));
+        assert!(!ours("/.bko-backup-snap") && !ours(""));
         assert!(under("/a/b", "/a") && under("/a", "/a") && under("/x", "/"));
-        assert!(!under("/ab", "/a") && !under("/a", "/a/b"));
+        assert!(under("//a/", "/a") && under("/a", "/a/") && under("/x", ""));
+        assert!(!under("/ab", "/a") && !under("/a", "/a/b") && !under("/a/../b", "/b"));
         assert_eq!(join("/", "a/b"), "/a/b");
         assert_eq!(join("/home", "u"), "/home/u");
     }
 
     #[test]
     fn room_margin() {
-        let u = |size, unallocated, data_free| Usage {
-            size,
-            unallocated,
-            data_free,
+        // autorewritten
+        let ok = |size, unallocated, data_free, pct| {
+            let u = Usage {
+                size,
+                unallocated,
+                data_free,
+            };
+            room_ok(&u, pct)
         };
-        assert!(room_ok(&u(1000, 60, 40), 10));
-        assert!(!room_ok(&u(1000, 60, 39), 10));
-        assert!(room_ok(&u(1000, 0, 0), 0));
-        assert!(room_ok(&u(u64::MAX, u64::MAX, u64::MAX), 99));
+        assert!(ok(1000, 60, 40, 10));
+        assert!(!ok(1000, 60, 39, 10));
+        assert!(ok(1000, 0, 0, 0));
+        assert!(ok(0, 0, 0, 10));
+        // Nothing overflows.
+        assert!(ok(u64::MAX, u64::MAX, u64::MAX, 99));
+        assert!(!ok(u64::MAX, u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    /// What `filesystems` takes from the dump, and what it passes over.
+    #[test]
+    fn dumped_filesystems() {
+        // autorewritten
+        let l = json(
+            r#"{"storage": {"btrfs": [
+                {"uuid": "AB01", "devices": ["vda2", 7, "vdb"], "subvolumes": [
+                    {"id": 5, "path": "<FS_TREE>/odd"},
+                    {"id": 257, "path": "<FS_TREE>/@/home"},
+                    {"id": 256, "path": "/@"},
+                    {"id": 257, "path": "again"},
+                    {"id": 0, "path": ""},
+                    {"id": -1, "path": "a"}, {"id": "258", "path": "b"}, {"id": 259.0, "path": "c"},
+                    {"id": 260}, {"path": "d"}, {"id": 261, "path": 3}]},
+                {"devices": ["vdc"]},
+                {"uuid": 3},
+                {"uuid": ""}]}}"#,
+        )
+        .unwrap();
+        let fss = filesystems(&l);
+        let uuids: Vec<&str> = fss.iter().map(|f| f.uuid.as_str()).collect();
+        assert_eq!(uuids, ["ab01", ""]);
+        assert_eq!(fss[0].devices, ["vda2", "vdb"]);
+        let subvols = |f: &Fs| -> Vec<(u64, String)> {
+            f.subvols.iter().map(|s| (s.id, s.path.clone())).collect()
+        };
+        assert_eq!(
+            subvols(&fss[0]),
+            [
+                (5, ""),
+                (257, "@/home"),
+                (256, "@"),
+                (257, "again"),
+                (0, "")
+            ]
+            .map(|(id, p)| (id, p.to_string()))
+        );
+        assert_eq!(subvols(&fss[1]), [(TOP_ID, String::new())]);
+        assert!(filesystems(&Value::Null).is_empty());
     }
 
     /// openSUSE (leap16): every subvolume mounted, snapper's root both at
     /// / and at /.snapshots/1/snapshot (one snapshot, bound twice).
     #[test]
     fn leap16() {
-        let l = corpus("leap16");
-        let es = entries(&l);
-        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
-        assert_eq!(d.len(), 1, "{d:?}");
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
-        let s = shown(p);
-        assert!(s.contains(&"/ 266 entry".to_string()), "{s:?}");
-        assert!(
-            s.contains(&"/.snapshots/1/snapshot 266 nested".to_string()),
-            "{s:?}"
-        );
-        assert!(s.contains(&"/home 264 entry".to_string()), "{s:?}");
+        // autorewritten
+        let p = Machine::corpus("leap16").snapshot(&[]);
+        let s = shown(&p);
+        for bind in [
+            "/ 266 entry",
+            "/.snapshots/1/snapshot 266 nested",
+            "/home 264 entry",
+        ] {
+            assert!(s.iter().any(|b| b == bind), "{bind}: {s:?}");
+        }
         // Mounted at their own paths: no nested bind under / for them.
         assert!(
             !s.iter()
                 .any(|b| b.starts_with("/home ") && b.contains("nested"))
         );
         // Each subvolume once; @ (256) is reached by no entry.
-        let ids: Vec<u64> = p.snapshots.iter().map(|s| s.id).collect();
+        let ids = ids(&p);
         assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
         assert!(!ids.contains(&256) && ids.contains(&266) && ids.contains(&265));
         assert!(p.top_sources.is_empty());
         assert_eq!(p.device, "/dev/vda2");
         // Parents first.
-        let ps: Vec<&str> = p.binds.iter().map(|b| b.path.as_str()).collect();
-        let mut sorted = ps.clone();
-        sorted.sort_by_key(|p| components(p));
-        assert_eq!(ps, sorted);
+        assert!(p.binds.is_sorted_by_key(|b| components(&b.path)));
     }
 
-    fn topfs(extra_subvols: &str, sources: &str) -> Value {
-        json(&format!(
-            r#"{{"storage": {{
-                "disks": [{{"name": "vda", "partitions": [{{"name": "vda2", "path": "/dev/vda2", "content": {{"type": "btrfs", "uuid": "AB000000-0000-4000-8000-000000000001", "usage": "filesystem"}}, "mounted_at": ["/"]}}]}}],
-                "btrfs": [{{"uuid": "ab000000-0000-4000-8000-000000000001", "devices": ["vda2"],
-                    "subvolumes": [{{"id": 256, "path": "<FS_TREE>/home"}},
-                                   {{"id": 257, "path": "<FS_TREE>/var/lib/machines"}},
-                                   {{"id": 258, "path": "<FS_TREE>/home/u/c"}},
-                                   {{"id": 259, "path": "<FS_TREE>/.bko-backup-snap/20261221-000000/5"}}{extra_subvols}]}}],
-                "mounts": [{{"target": "/", "device": "vda2", "root": "/", "super_options": "rw,subvolid=5,subvol=/"}}],
-                "backup_sources": [{{"path": "/", "from": "/", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2", "subvol": "/"}}{sources}]}}}}"#
-        ))
-        .unwrap()
+    /// Fedora: root and home subvolumes mounted, nothing nested.
+    #[test]
+    fn fedora44() {
+        let p = Machine::corpus("fedora44-arm64").snapshot(&[]);
+        assert_eq!(p.entries, ["/"]);
+        assert_eq!(shown(&p), ["/ 256 entry", "/var/lib/portables 257 nested"]);
+        assert!(p.top_sources.is_empty());
     }
 
     /// Root installed at subvolid 5: a top-level source; every other
     /// subvolume nested, the run's own left out.
     #[test]
     fn root_at_the_top_level() {
-        let l = topfs("", "");
-        let es = entries(&l);
-        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
+        // autorewritten
+        let subvols = [
+            (256, "home"),
+            (257, "var/lib/machines"),
+            (258, "home/u/c"),
+            (259, ".bko-backup-snap/20261221-000000/5"),
+        ];
+        let p = Machine::new(&subvols, &[("/", "")]).snapshot(&[]);
+        assert_eq!(p.uuid, UUID);
         assert_eq!(
-            shown(p),
+            shown(&p),
             [
                 "/ 5 entry",
                 "/home 256 nested",
@@ -706,20 +878,15 @@ mod tests {
             ]
         );
         assert_eq!(p.top_sources, ["/"]);
-        assert_eq!(p.snapshots.len(), 4);
+        assert_eq!(ids(&p), [5, 256, 258, 257]);
+        assert!(p.said.is_empty() && p.live().is_empty());
+        // A nested one's path isn't an entry's.
+        assert!(p.snapshots_entry("/") && !p.snapshots_entry("/home"));
         // /home mounted from its own subvolume: no nested bind there, and
         // what is under it is reached through it.
-        let l = topfs(
-            "",
-            r#", {"path": "/home", "from": "/home", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2", "subvol": "/home"}"#,
-        );
-        let es = entries(&l);
-        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
+        let p = Machine::new(&subvols, &[("/", ""), ("/home", "home")]).snapshot(&[]);
         assert_eq!(
-            shown(p),
+            shown(&p),
             [
                 "/ 5 entry",
                 "/home 256 entry",
@@ -727,66 +894,212 @@ mod tests {
                 "/var/lib/machines 257 nested"
             ]
         );
+        assert_eq!(p.entries, ["/", "/home"]);
+    }
+
+    /// Any entry of the tree covers the nested subvolumes under it,
+    /// whatever its file system and wherever it comes from.
+    #[test]
+    fn covered_by_other_mounts() {
+        // autorewritten
+        let subvols = [
+            (256, "@"),
+            (257, "@/var/n"),
+            (258, "@/opt"),
+            (259, "@/optional"),
+        ];
+        let mut m = Machine::new(&subvols, &[("/", "@")]);
+        let ext4 = entry("/var", "ext4", "vdb1");
+        let mut hinted = entry("/opt", "btrfs", "vdc1");
+        hinted.origin = Origin::Hint(crate::tree::Hint {
+            device: "/dev/vdc1".into(),
+            fstype: "btrfs".into(),
+            options: "ro".into(),
+            command: None,
+        });
+        m.entries.extend([ext4, hinted]);
+        let p = m.snapshot(&[]);
+        assert_eq!(shown(&p), ["/ 256 entry", "/optional 259 nested"]);
+        assert_eq!(p.entries, ["/"]);
+        // A swap file on another file system: nothing changes.
+        assert_eq!(m.snapshot(&["/var/swap", "/opt/swap"]), p);
+    }
+
+    /// An entry's own subvolume isn't nested in itself, though the dump
+    /// lists its ID again further down.
+    #[test]
+    fn an_id_listed_twice() {
+        let subvols = [(256, "@"), (256, "@/x"), (257, "@/n"), (257, "@/o")];
+        let p = Machine::new(&subvols, &[("/", "@")]).snapshot(&[]);
+        assert_eq!(shown(&p), ["/ 256 entry", "/n 257 nested", "/o 257 nested"]);
+        assert_eq!(p.snapshots.len(), 2);
+        assert_eq!(p.snapshots[1].path, "@/n");
+    }
+
+    /// By components, not by bytes (' ' and '-' are before '/').
+    #[test]
+    fn parents_first() {
+        // autorewritten
+        let subvols = [(256, "a-b"), (257, "a b"), (258, "a/x"), (259, "a")];
+        let p = Machine::new(&subvols, &[("/", "")]).snapshot(&[]);
+        assert_eq!(
+            shown(&p),
+            [
+                "/ 5 entry",
+                "/a 259 nested",
+                "/a/x 258 nested",
+                "/a b 257 nested",
+                "/a-b 256 nested"
+            ]
+        );
+    }
+
+    /// The dump's source doesn't say its device or its subvolume: the last
+    /// mount at its path does.
+    #[test]
+    fn told_by_the_mount() {
+        // autorewritten
+        let mut m = Machine::new(&[(256, "@"), (257, "@old")], &[("/", "@")]);
+        m.entries[0].device = None;
+        m.entries[0].subvol = None;
+        // By `subvol=` and the root, then by either alone.
+        assert_eq!(shown(&m.snapshot(&[])), ["/ 256 entry"]);
+        for untold in [r#""root":"/@","#, ",subvol=/@"] {
+            let mut m = Machine::new(&[(256, "@")], &[("/", "@")]);
+            m.entries[0].subvol = None;
+            m.edit(untold, "");
+            assert_eq!(shown(&m.snapshot(&[])), ["/ 256 entry"], "{untold}");
+        }
+        // One mounted below it is hidden.
+        m.edit(
+            r#""mounts":["#,
+            r#""mounts":[{"target":"/","device":"vdz9","root":"/@old"},"#,
+        );
+        assert_eq!(shown(&m.snapshot(&[])), ["/ 256 entry"]);
+        // The source's own device goes first, known or not.
+        m.entries[0].device = Some("vdz9".into());
+        assert_eq!(
+            m.plan(&[]),
+            [refused(
+                "/",
+                "its file system isn't in the dump's btrfs list"
+            )]
+        );
+    }
+
+    /// Quiescent, when the superblock is read-only: its options' first word.
+    #[test]
+    fn read_only_whole() {
+        let mut m = Machine::new(&[(256, "@")], &[("/", "@")]);
+        m.edit("rw,subvolid=1", "rw,ro");
+        assert_eq!(shown(&m.snapshot(&[])), ["/ 256 entry"]);
+        m.edit("rw,ro", "ro,rw");
+        assert_eq!(m.plan(&[]), []);
+        // Before anything else is asked of it.
+        m.entries[0].device = Some("vdz9".into());
+        assert_eq!(m.plan(&[]), []);
+    }
+
+    /// A mount of a directory of a subvolume isn't snapshotted (the tree
+    /// refuses it); one whose subvolume the dump doesn't list is read live.
+    #[test]
+    fn odd_mounts() {
+        // autorewritten
+        let mut m = Machine::new(&[(256, "home")], &[("/", "")]);
+        m.edit(r#""root":"/""#, r#""root":"/home/u""#);
+        assert_eq!(
+            m.plan(&[]),
+            [refused(
+                "/",
+                "its mount shows /home/u of subvolume /, not the subvolume's root"
+            )]
+        );
+        m.edit(r#""root":"/home/u""#, r#""root":"/gone""#);
+        m.entries[0].subvol = Some("/gone".into());
+        assert_eq!(
+            m.plan(&[]),
+            [refused(
+                "/",
+                "its subvolume gone isn't in the dump's subvolume list"
+            )]
+        );
+        // The device is looked at first.
+        m.entries[0].device = Some("vdz9".into());
+        assert_eq!(
+            m.plan(&[]),
+            [refused(
+                "/",
+                "its file system isn't in the dump's btrfs list"
+            )]
+        );
     }
 
     #[test]
     fn swap_files_read_live() {
-        let l = topfs(r#", {"id": 260, "path": "<FS_TREE>/swap"}"#, "");
-        let es = entries(&l);
-        let f = facts_for(&l, &room());
-        let d = plan(&l, &es, &f, &["/swap/swapfile".into()], 10);
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
-        assert!(shown(p).contains(&"/swap 260 nested live".to_string()));
-        assert!(!p.snapshots.iter().any(|s| s.id == 260));
-        assert_eq!(p.live().len(), 1);
-        assert_eq!(p.said.len(), 1);
-        assert!(
-            p.said[0].contains("swap file /swap/swapfile"),
-            "{:?}",
-            p.said
+        // autorewritten
+        let subvols = [
+            (256, "@"),
+            (257, "@/swap"),
+            (258, "@/swap/n"),
+            (259, "@srv"),
+        ];
+        let mut m = Machine::new(&subvols, &[("/d", "@"), ("/srv", "@srv")]);
+        m.entries[1].source = "/dev/mapper/srv".into();
+        let nested = "/d/swap (btrfs subvolume @/swap) holds the active swap file /d/swap/a, which btrfs can't snapshot: read live (a nested subvolume)";
+        let entry = "/d (btrfs subvolume @) holds the active swap file /d/b, which btrfs can't snapshot: read live";
+
+        // What is under it goes with it; a second one there says no more.
+        let p = m.snapshot(&["/d/swap/a", "/d/swap/c"]);
+        assert_eq!(
+            shown(&p),
+            ["/d 256 entry", "/d/swap 257 nested live", "/srv 259 entry"]
         );
-        // On the root itself: / and everything under it read live.
-        let d = plan(&l, &es, &f, &["/swapfile".into()], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("swap")),
-            "{d:?}"
-        );
-        // A swap file on another file system: nothing changes.
-        let mut es2 = es.clone();
-        es2.push(Entry {
-            path: "/elsewhere".into(),
-            fstype: "ext4".into(),
-            source: "/dev/vdb1".into(),
-            device: Some("vdb1".into()),
-            subvol: None,
-            origin: Origin::Live {
-                from: "/elsewhere".into(),
-            },
-        });
-        let d = plan(&l, &es2, &f, &["/elsewhere/swap".into()], 10);
-        assert!(
-            matches!(&d[0], Decision::Snapshot(p) if p.said.is_empty()),
-            "{d:?}"
-        );
+        assert_eq!(ids(&p), [256, 259]);
+        assert_eq!(p.live(), [&p.binds[1]]);
+        assert_eq!(p.said, [nested]);
+        assert_eq!(p.device, "/dev/vda2");
+
+        // An entry's: read from its live mount, so no view of it.
+        let p = m.snapshot(&["/d/b", "/d/swap/a"]);
+        assert_eq!(shown(&p), ["/d 256 entry live", "/srv 259 entry"]);
+        assert!(p.live().is_empty());
+        assert!(!p.snapshots_entry("/d") && p.snapshots_entry("/srv"));
+        assert_eq!(p.said, [entry]);
+        assert_eq!(p.entries, ["/d", "/srv"]);
+        // Mounted from the first entry that is snapshotted.
+        assert_eq!(p.device, "/dev/mapper/srv");
+
+        // Each file sees what those before it did.
+        let after = m.snapshot(&["/d/swap/a", "/d/b"]);
+        assert_eq!(after.said, [nested, entry]);
+        assert_eq!(after.binds, p.binds);
+
+        // Nothing left, one by one or all under `/`.
+        let none = "every subvolume it has in the tree holds an active swap file";
+        assert_eq!(m.why(&["/d/b", "/srv/s"]), none);
+        let m = Machine::new(&subvols, &[("/", "@"), ("/srv", "@srv")]);
+        assert_eq!(m.why(&["/swapfile"]), none);
     }
 
-    /// `/` on `@`, `/home` the same file system's top level (`home_root`
-    /// its mount's root field, `home_opts` its superblock's options,
-    /// `home_subvol` its source's subvolume field).
-    fn top_home(home_root: &str, home_opts: &str, home_subvol: &str) -> Value {
-        json(&format!(
-            r#"{{"storage": {{
-                "disks": [{{"name": "vda", "partitions": [{{"name": "vda2", "path": "/dev/vda2", "content": {{"type": "btrfs", "uuid": "ab000000-0000-4000-8000-000000000002", "usage": "filesystem"}}, "mounted_at": ["/", "/home"]}}]}}],
-                "btrfs": [{{"uuid": "ab000000-0000-4000-8000-000000000002", "devices": ["vda2"],
-                    "subvolumes": [{{"id": 256, "path": "<FS_TREE>/@"}}, {{"id": 257, "path": "<FS_TREE>/@/var"}}]}}],
-                "mounts": [{{"target": "/", "device": "vda2", "root": "/@", "super_options": "rw,subvolid=256,subvol=/@"}},
-                           {{"target": "/home", "device": "vda2"{home_root}, "super_options": "{home_opts}"}}],
-                "backup_sources": [{{"path": "/", "from": "/", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2", "subvol": "/@"}},
-                                   {{"path": "/home", "from": "/home", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2"{home_subvol}}}]}}}}"#
-        ))
-        .unwrap()
+    /// A live subvolume's mount takes the entries under it along, the top
+    /// level too: they are read live, and still listed.
+    #[test]
+    fn entries_under_a_live_one() {
+        // autorewritten
+        let subvols = [(256, "@a"), (257, "@b")];
+        let m = Machine::new(&subvols, &[("/a", "@a"), ("/a/top", ""), ("/b", "@b")]);
+        let p = m.snapshot(&["/a/top/s", "/a/s"]);
+        assert_eq!(shown(&p), ["/a 256 entry live", "/b 257 entry"]);
+        assert_eq!(p.entries, ["/a", "/a/top", "/b"]);
+        assert!(!p.snapshots_entry("/a/top"));
+        assert!(p.top_sources.is_empty());
+        assert_eq!(
+            p.said,
+            [
+                "/a/top (btrfs subvolume <top level>) holds the active swap file /a/top/s, which btrfs can't snapshot: read live",
+                "/a (btrfs subvolume @a) holds the active swap file /a/s, which btrfs can't snapshot: read live"
+            ]
+        );
     }
 
     /// The top level is a tree entry read live (its swap file) while `/`
@@ -795,214 +1108,245 @@ mod tests {
     /// is read whole, live.  So too when an entry's subvolume is unknown.
     #[test]
     fn top_level_read_live() {
-        let l = top_home(
-            r#", "root": "/""#,
-            "rw,subvolid=5,subvol=/",
-            r#", "subvol": "/""#,
+        // autorewritten
+        let subvols = [(256, "@"), (257, "@/var"), (258, "@/var/n")];
+        let mut m = Machine::new(&subvols, &[("/", "@"), ("/home", "")]);
+        assert_eq!(m.snapshot(&[]).top_sources, ["/home"]);
+        assert_eq!(
+            m.why(&["/home/swapfile"]),
+            "its top level (/home) holds an active swap file, which btrfs can't snapshot, and is read live: the run's snapshot folder would be made in it"
         );
-        let es = entries(&l);
-        let f = facts_for(&l, &room());
-        let d = plan(&l, &es, &f, &[], 10);
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
-        assert_eq!(p.top_sources, ["/home"]);
-        let d = plan(&l, &es, &f, &["/home/swapfile".into()], 10);
-        assert_eq!(d.len(), 1, "{d:?}");
-        match &d[0] {
-            Decision::Live { why, entries, uuid } => {
-                assert_eq!(entries, &["/", "/home"]);
-                assert!(uuid.is_some());
-                assert!(
-                    why.contains("its top level (/home) holds an active swap file"),
-                    "{why}"
-                );
-            }
-            d @ Decision::Snapshot(_) => panic!("{d:?}"),
-        }
-        // Mounted where no glob can name the run's folder.
-        let tab = json(&l.compact().replace(r#""/home""#, r#""/ho\tme""#)).unwrap();
-        let d = plan(&tab, &entries(&tab), &f, &[], 10);
-        assert!(
-            matches!(&d[..], [Decision::Live { why, entries, .. }] if entries.len() == 2 && why.contains(r#"mounted at "/ho\tme""#)),
-            "{d:?}"
-        );
-        // A swap file in a nested subvolume of @ stays as it was.
-        // (Reached at /var and at /home/@/var: live at both, never
-        // snapshotted.)
-        let d = plan(&l, &es, &f, &["/var/swap/swapfile".into()], 10);
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
+        // A swap file in a nested subvolume of @: reached at /var and at
+        // /home/@/var, live at both with what is under it, never
+        // snapshotted.
+        let p = m.snapshot(&["/var/swap/swapfile"]);
         let live: Vec<&str> = p.live().iter().map(|b| b.path.as_str()).collect();
-        assert_eq!(live, ["/home/@/var", "/var"], "{:?}", shown(p));
-        assert!(!p.snapshots.iter().any(|s| s.id == 257));
+        assert_eq!(live, ["/home/@/var", "/var"]);
+        assert_eq!(p.binds.len(), 5, "{:?}", shown(&p));
+        assert_eq!(ids(&p), [256, 5]);
+
         // /home's subvolume unknown (no subvol, no root): it could be the
         // top level.
-        let l = top_home("", "rw", "");
-        let es = vec![
-            Entry {
-                path: "/".into(),
-                fstype: "btrfs".into(),
-                source: "/dev/vda2".into(),
-                device: Some("vda2".into()),
-                subvol: Some("/@".into()),
-                origin: Origin::Live { from: "/".into() },
-            },
-            Entry {
-                path: "/home".into(),
-                fstype: "btrfs".into(),
-                source: "/dev/vda2".into(),
-                device: Some("vda2".into()),
-                subvol: None,
-                origin: Origin::Live {
-                    from: "/home".into(),
-                },
-            },
-        ];
-        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
-        assert_eq!(d.len(), 1, "{d:?}");
-        assert!(
-            matches!(&d[0], Decision::Live { why, entries, .. } if entries.len() == 2 && why.contains("could be the top level")),
-            "{d:?}"
+        m.entries[1].subvol = None;
+        m.edit(
+            r#""root":"/","super_options":"rw,subvolid=1,subvol=/""#,
+            r#""super_options":"rw""#,
         );
-        // Alone on its file system: that entry live, as before.
-        let d = plan(&l, &es[1..], &facts_for(&l, &room()), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, entries, .. } if entries == &["/home"] && why.contains("doesn't say which subvolume")),
-            "{d:?}"
+        assert_eq!(
+            m.why(&[]),
+            "the dump doesn't say which subvolume /home is: it could be the top level, where the run's snapshot folder would be made while it is read live"
         );
-        // The sweep found the top level open to others: read live.
-        let mut held = room();
-        held.held = Some("its top level's root directory is open to other users".into());
-        let l = top_home(
-            r#", "root": "/""#,
-            "rw,subvolid=5,subvol=/",
-            r#", "subvol": "/""#,
-        );
-        let d = plan(&l, &entries(&l), &facts_for(&l, &held), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("open to other users")),
-            "{d:?}"
-        );
+        // Alone on its file system: that entry live.
+        m.entries.remove(0);
+        assert_eq!(m.why(&[]), "the dump doesn't say which subvolume it is");
     }
 
+    /// Mounted where no glob can name the run's folder: the top level only.
     #[test]
-    fn read_live_whole() {
-        let l = topfs("", "");
-        let es = entries(&l);
-        let live_why = |f: &Facts| match &plan(&l, &es, &facts_for(&l, f), &[], 10)[0] {
-            Decision::Live { why, entries, .. } => {
-                assert_eq!(entries, &["/"]);
-                why.clone()
-            }
-            d @ Decision::Snapshot(_) => panic!("{d:?}"),
+    fn control_characters() {
+        // autorewritten
+        let m = Machine::new(&[(256, "@")], &[("/", "@"), ("/ho\tme", "")]);
+        let why = |at: &str| {
+            format!(
+                "its top level is mounted at {at}, a path with a control character in it: the run's snapshot folder there couldn't be left out"
+            )
         };
-        let mut f = room();
-        f.usage = Some(Usage {
+        assert_eq!(m.why(&[]), why(r#""/ho\tme""#));
+        let mut m = Machine::new(&[(256, "@")], &[("/", "@"), ("/home", "")]);
+        m.entries[1].path = "/ho\u{85}me".into();
+        assert_eq!(m.why(&[]), why(r#""/ho\u{85}me""#));
+        let m = Machine::new(&[(256, "@")], &[("/", ""), ("/ho\tme", "@")]);
+        assert_eq!(ids(&m.snapshot(&[])), [5, 256]);
+    }
+
+    /// Everything wrong at once, then mended one by one: each reason hides
+    /// those after it.
+    #[test]
+    fn reasons_in_order() {
+        // autorewritten
+        let docker: Vec<(u64, String)> = (0..1000)
+            .map(|i| (1000 + i, format!("@/docker/{i}")))
+            .collect();
+        let mut many = vec![(256, "@"), (257, "@srv")];
+        many.extend(docker.iter().map(|(id, p)| (*id, p.as_str())));
+        let sources = [("/", "@"), ("/ho\tme", ""), ("/srv", "@srv")];
+        let mut m = Machine::new(&many, &sources);
+        m.entries[2].subvol = None;
+        m.edit(r#""target":"/srv""#, r#""target":"/elsewhere""#);
+        *m.facts() = Facts {
+            held: Some("its top level's root directory is open to other users".into()),
+            ..Facts::default()
+        };
+        let swap = ["/ho\tme/swapfile"];
+
+        assert!(
+            m.why(&swap)
+                .starts_with("the dump doesn't say which subvolume /srv is: ")
+        );
+        m.entries[2].subvol = Some("@srv".into());
+        assert_eq!(
+            m.why(&swap),
+            "its top level's root directory is open to other users"
+        );
+        m.facts().held = None;
+        assert!(
+            m.why(&swap)
+                .starts_with("its top level (/ho\tme) holds an active swap file")
+        );
+        assert!(
+            m.why(&[])
+                .starts_with(r#"its top level is mounted at "/ho\tme""#)
+        );
+        m.entries[1].path = "/home".into();
+        assert_eq!(
+            m.why(&[]),
+            "1003 subvolumes to snapshot (more than 1000, as Docker's btrfs driver makes)"
+        );
+        m.layout = Machine::new(&many[..2], &sources).layout;
+        assert_eq!(
+            m.why(&[]),
+            "the devices that carry its UUID couldn't be probed (blkid), so a copy (an LVM snapshot, a cloned disk) can't be ruled out"
+        );
+        m.facts().carriers = Some(vec!["vda2".into(), "dm-3".into()]);
+        assert_eq!(
+            m.why(&[]),
+            "its UUID is also on dm-3 (an LVM snapshot or a copy of the device): a btrfs whose UUID two devices carry isn't snapshotted"
+        );
+        m.facts().carriers = Some(vec!["vda2".into()]);
+        assert_eq!(m.why(&[]), "its free space couldn't be read");
+        // No room is said before that nothing is left to snapshot.
+        m.facts().usage = Some(Usage {
             size: 1000,
             unallocated: 50,
             data_free: 49,
         });
-        assert!(live_why(&f).contains("less than 10%"));
-        f.usage = None;
-        assert!(live_why(&f).contains("free space couldn't be read"));
-        let mut f = room();
-        f.carriers = None;
-        assert!(live_why(&f).contains("couldn't be probed"));
-        f.carriers = Some(vec!["vda2".into(), "dm-3".into()]);
-        assert!(live_why(&f).contains("also on dm-3"));
-        // A copy the dump itself saw on a recorded disk.
-        let l2 = json(&topfs("", "").compact().replace(
-            r#""mounted_at":["/"]}"#,
-            r#""mounted_at":["/"]},{"name":"vda3","content":{"type":"btrfs","uuid":"ab000000-0000-4000-8000-000000000001","usage":"filesystem"}}"#,
-        ))
-        .unwrap();
-        let d = plan(&l2, &entries(&l2), &facts_for(&l2, &room()), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("also on vda3")),
-            "{d:?}"
+        assert_eq!(
+            m.why(&[]),
+            "less than 10% of it is free (99 of 1000 bytes unallocated or free in data chunks): a snapshot would pin space the running system may need (open question 17)"
         );
-        // Over 1000 subvolumes.
-        let many = (0..1001).fold(String::new(), |mut s, i| {
-            use std::fmt::Write as _;
-            let _ = write!(
-                s,
-                r#", {{"id": {}, "path": "<FS_TREE>/var/lib/docker/btrfs/subvolumes/{i}"}}"#,
-                1000 + i
-            );
-            s
-        });
-        let l3 = topfs(&many, "");
-        let d = plan(&l3, &entries(&l3), &facts_for(&l3, &room()), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("more than 1000")),
-            "{d:?}"
-        );
+        let mut root = Machine::new(&[(256, "@")], &[("/", "@")]);
+        root.facts = m.facts.clone();
+        assert!(root.why(&["/swapfile"]).starts_with("less than 10%"));
+        m.facts().usage = fine().usage;
+        assert_eq!(ids(&m.snapshot(&[])), [256, 5, 257]);
+        // Of a file system the machine told nothing of, nothing is known.
+        m.facts.clear();
+        assert!(m.why(&[]).contains("couldn't be probed"));
     }
 
-    /// A mount of a directory of a subvolume isn't snapshotted (the tree
-    /// refuses it); one whose subvolume the dump doesn't list is read live.
+    /// `SUBVOLS_MAX` are fine, one more isn't.  A subvolume reached twice
+    /// counts once.
     #[test]
-    fn odd_mounts() {
-        let l = json(
-            &topfs("", "")
-                .compact()
-                .replace(r#""root":"/""#, r#""root":"/home/u""#),
-        )
-        .unwrap();
-        let es = vec![Entry {
-            path: "/".into(),
-            fstype: "btrfs".into(),
-            source: "/dev/vda2".into(),
-            device: Some("vda2".into()),
-            subvol: Some("/".into()),
-            origin: Origin::Live { from: "/".into() },
-        }];
-        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("not the subvolume's root")),
-            "{d:?}"
-        );
-        let mut es2 = es.clone();
-        es2[0].subvol = Some("/gone".into());
-        let l = json(
-            &topfs("", "")
-                .compact()
-                .replace(r#""root":"/""#, r#""root":"/gone""#),
-        )
-        .unwrap();
-        let d = plan(&l, &es2, &facts_for(&l, &room()), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("isn't in the dump's subvolume list")),
-            "{d:?}"
-        );
-        let l = topfs("", "");
-        let mut es3 = es;
-        es3[0].device = Some("vdz9".into());
-        let d = plan(&l, &es3, &facts_for(&l, &room()), &[], 10);
-        assert!(
-            matches!(&d[0], Decision::Live { why, .. } if why.contains("btrfs list")),
-            "{d:?}"
-        );
-    }
-
-    /// Fedora: root and home subvolumes mounted, nothing nested.
-    #[test]
-    fn fedora44() {
-        let l = corpus("fedora44-arm64");
-        let es = entries(&l);
-        let d = plan(&l, &es, &facts_for(&l, &room()), &[], 10);
-        let Decision::Snapshot(p) = &d[0] else {
-            panic!("{d:?}")
-        };
-        assert_eq!(p.entries, ["/"]);
-        let binds: Vec<String> = p
-            .binds
-            .iter()
-            .map(|b| format!("{} {} {}", b.path, b.id, b.entry))
+    fn most_subvolumes() {
+        // autorewritten
+        let docker: Vec<(u64, String)> = (0..1000)
+            .map(|i| (1000 + i, format!("var/lib/docker/btrfs/subvolumes/{i}")))
             .collect();
-        assert_eq!(binds, ["/ 256 true", "/var/lib/portables 257 false"]);
-        assert!(p.top_sources.is_empty());
+        let docker: Vec<(u64, &str)> = docker.iter().map(|(id, p)| (*id, p.as_str())).collect();
+        let sources = [("/", ""), ("/mnt", "")];
+        let p = Machine::new(&docker[..999], &sources).snapshot(&[]);
+        assert_eq!((p.snapshots.len(), p.binds.len()), (1000, 2000));
+        assert!(
+            Machine::new(&docker, &sources)
+                .why(&[])
+                .starts_with("1001 subvolumes to snapshot (more than 1000,")
+        );
+    }
+
+    /// The copies the dump itself saw on a recorded disk, and the probed
+    /// ones: sorted, each once.
+    #[test]
+    fn copies_of_the_device() {
+        // autorewritten
+        let mut m = Machine::new(&[], &[("/", "")]);
+        let part = |name: &str, fstype: &str, uuid: &str| {
+            format!(
+                r#"{{"name":"{name}","content":{{"type":"{fstype}","uuid":"{uuid}","usage":"filesystem"}}}}"#
+            )
+        };
+        let disks = r#""partitions":["#;
+        let others = [
+            part("vda7", "ext4", UUID),
+            part("vda8", "btrfs", "ab000000-0000-4000-8000-000000000002"),
+            r#"{"name":"vda9","content":{"type":"btrfs"}}"#.into(),
+        ];
+        m.edit(disks, &format!("{disks}{},", others.join(",")));
+        assert_eq!(m.snapshot(&[]).entries, ["/"]);
+        let copy = part("vda3", "btrfs", &UUID.to_uppercase());
+        m.edit(disks, &format!("{disks}{copy},"));
+        assert!(m.why(&[]).starts_with("its UUID is also on vda3 (an LVM"));
+        m.facts().carriers = Some(["vda3", "vda2", "dm-3"].map(String::from).into());
+        assert!(
+            m.why(&[])
+                .starts_with("its UUID is also on dm-3, vda3 (an LVM")
+        );
+    }
+
+    /// The entries refused alone come first, then the file systems by UUID,
+    /// then those with nothing but unknown subvolumes.
+    #[test]
+    fn several_filesystems() {
+        // autorewritten
+        let mut m = Machine::new(&[], &[("/", "")]);
+        let one = r#""btrfs":["#;
+        m.edit(
+            one,
+            &format!(
+                r#"{one}{{"uuid":"CC","devices":["vdc"]}},{{"uuid":"AA","devices":["vda"]}},{{"uuid":"00","devices":["vd0"]}},"#
+            ),
+        );
+        m.facts.insert("aa".into(), fine());
+        let mut top = entry("/a", "btrfs", "vda");
+        top.subvol = Some("/".into());
+        m.entries.extend([
+            entry("/c", "btrfs", "vdc"),
+            top,
+            entry("/0", "btrfs", "vd0"),
+            entry("/c/2", "btrfs", "vdc"),
+            entry("/x", "btrfs", "vdx"),
+        ]);
+        let found = m.plan(&[]);
+        let unknown = |uuid: &str, entries: &[&str]| Decision::Live {
+            uuid: Some(uuid.into()),
+            entries: entries.iter().map(ToString::to_string).collect(),
+            why: "the dump doesn't say which subvolume it is".into(),
+        };
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(
+            found[0],
+            refused("/x", "its file system isn't in the dump's btrfs list")
+        );
+        let uuids: Vec<&str> = found[1..3]
+            .iter()
+            .map(|d| match d {
+                Decision::Snapshot(p) => p.uuid.as_str(),
+                Decision::Live { .. } => panic!("{d:?}"),
+            })
+            .collect();
+        assert_eq!(uuids, ["aa", UUID]);
+        assert_eq!(found[3], unknown("00", &["/0"]));
+        assert_eq!(found[4], unknown("cc", &["/c", "/c/2"]));
+    }
+
+    /// Two file systems with one UUID in the dump's list: one decision, by
+    /// the first's subvolumes and devices.
+    #[test]
+    fn a_uuid_listed_twice() {
+        // autorewritten
+        let mut m = Machine::new(&[(256, "@"), (257, "@/n")], &[("/", "@")]);
+        let one = r#""btrfs":["#;
+        m.edit(
+            one,
+            &format!(
+                r#"{one}{{"uuid":"{UUID}","devices":["vdb"],"subvolumes":[{{"id":300,"path":"@/first"}}]}},"#
+            ),
+        );
+        assert!(m.why(&[]).starts_with("its UUID is also on vda2 ("));
+        // Where the disks don't show that:
+        m.edit(r#""type":"btrfs""#, r#""type":null"#);
+        assert_eq!(
+            shown(&m.snapshot(&[])),
+            ["/ 256 entry", "/first 300 nested"]
+        );
     }
 }

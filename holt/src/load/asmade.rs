@@ -134,7 +134,8 @@ pub(crate) fn marks(
     status::disk_marks(MADE, &says, mapping, system, sys)
 }
 
-/// Whether the targets TGTS hold what load made there, by their marks.
+/// Whether the targets TGTS hold what load made there, by their marks.  Each
+/// mark has the lines of all the targets, so a change on one refuses all.
 pub(crate) fn as_made(
     tgts: &[&str],
     layout: &Layout,
@@ -143,21 +144,23 @@ pub(crate) fn as_made(
     built: &Built,
     sys: &Sys,
 ) -> bool {
-    let says: Option<Vec<String>> = tgts
-        .iter()
-        .map(|t| {
-            let (text, sure) = disk_says(MADE, system.disk(t)?, system, sys)?;
-            // (After the disk's own line.)
-            let (_, made) = text.split_once('\n')?;
-            sure.then(|| made.to_string())
-        })
-        .collect();
-    let Some(says) = says.filter(|x| !x.is_empty()) else {
+    // autorewritten
+    if tgts.is_empty() {
+        return false;
+    }
+    let mark = |tgt: &&str| {
+        let (text, sure) = disk_says(MADE, system.disk(tgt)?, system, sys)?;
+        // (After the disk's own line.)
+        let (_, made) = text.split_once('\n')?;
+        sure.then(|| made.to_string())
+    };
+    let Some(marks) = tgts.iter().map(mark).collect::<Option<Vec<_>>>() else {
         return false;
     };
-    // (Any stage: what had to have an identifier had it when it was marked.)
+    // (Partition, whichever stage wrote the marks: what had to have an
+    // identifier had it then.)
     let now = there(Stage::Partition, layout, mapping, system, built, sys);
-    now.is_some_and(|now| says.iter().all(|x| *x == now))
+    now.is_some_and(|now| marks.iter().all(|mark| *mark == now))
 }
 
 #[cfg(test)]

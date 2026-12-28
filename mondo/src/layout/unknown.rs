@@ -3,6 +3,7 @@
 
 use super::btrfs;
 use super::facts::Facts;
+use super::fs::{Content, resized};
 use super::grubcfg::GrubFacts;
 use super::make::{Words, Work};
 use super::names::is_loader;
@@ -281,35 +282,48 @@ fn swaps(work: &Work<'_>, out: &mut Unknown) {
     out.add([path.into()], text);
 }
 
+/// The file systems for which LOST holds: where KEY of each would be in the layout,
+/// and what the user calls its device.
+fn without(work: &Work<'_>, key: &str, lost: fn(&Content) -> bool) -> (Vec<String>, Vec<String>) {
+    // autorewritten
+    let (mut paths, mut on) = (Vec::new(), Vec::new());
+    for (name, content) in &work.contents {
+        // Of a new size the old numbers say nothing.
+        if lost(content) && !resized(work, name) {
+            paths.push(format!("{}/content/{key}", work.path(name)));
+            on.push(work.called(name));
+        }
+    }
+    (paths, on)
+}
+
 /// How much of each file system was free, and kept for root.
 fn full(work: &Work<'_>, out: &mut Unknown) {
-    let of = |key: &str, without: &dyn Fn(&super::fs::Content) -> bool| {
-        let all = work.contents.iter().filter(|(_, c)| without(c));
-        // Of a new size the old numbers say nothing.
-        let all = all.filter(|(n, _)| !super::fs::resized(work, n));
-        let all = all.map(|(n, _)| (format!("{}/content/{key}", work.path(n)), work.called(n)));
-        all.unzip::<_, _, Vec<_>, Vec<_>>()
-    };
-    let why = log_lacks(work.facts, "list of `df`", &work.facts.df);
-    let (paths, on) = of("free_blocks", &|c| {
+    // autorewritten
+    let why = || log_lacks(work.facts, "list of `df`", &work.facts.df);
+
+    let (paths, on) = without(work, "free_blocks", |c| {
         (c.ext() || c.kind == "xfs") && c.free_blocks.is_none()
     });
     if !on.is_empty() {
+        let was = if on.len() == 1 { "was" } else { "were" };
         let text = format!(
-            "how full {} {}, so `load` can't tell beforehand whether the files fit on a \
-             smaller disk{why}",
+            "how full {} {was}, so `load` can't tell beforehand whether the files fit on a \
+             smaller disk{}",
             on.join(", "),
-            if on.len() == 1 { "was" } else { "were" }
+            why()
         );
         out.add(paths, text);
     }
-    let (paths, on) = of("reserved_blocks", &|c| {
+
+    let (paths, on) = without(work, "reserved_blocks", |c| {
         c.ext() && c.reserved_blocks.is_none()
     });
     if !on.is_empty() {
         let text = format!(
-            "how much of {} is kept for root: 5 % now, as mke2fs does it{why}",
-            on.join(", ")
+            "how much of {} is kept for root: 5 % now, as mke2fs does it{}",
+            on.join(", "),
+            why()
         );
         out.add(paths, text);
     }
@@ -317,22 +331,22 @@ fn full(work: &Work<'_>, out: &mut Unknown) {
 
 /// The clusters of each FAT.
 fn clusters(work: &Work<'_>, out: &mut Unknown) {
-    let all = work.contents.iter().filter(|(_, c)| c.kind == "vfat");
-    let all: Vec<&String> = all
-        .filter(|(_, c)| c.cluster.is_none())
-        .map(|c| c.0)
-        .collect();
-    if all.is_empty() {
+    // autorewritten
+    let (mut paths, mut on) = (Vec::new(), Vec::new());
+    for (name, content) in &work.contents {
+        if content.kind != "vfat" || content.cluster.is_some() {
+            continue;
+        }
+        let at = format!("{}/content", work.path(name));
+        if content.fat_bits.is_none() {
+            paths.push(format!("{at}/fat_bits"));
+        }
+        paths.push(format!("{at}/sectors_per_cluster"));
+        on.push(work.called(name));
+    }
+    if on.is_empty() {
         return;
     }
-    let paths = all.iter().flat_map(|n| {
-        let at = format!("{}/content", work.path(n));
-        let bits = work.contents[*n].fat_bits.is_none();
-        let bits = bits.then(|| format!("{at}/fat_bits"));
-        bits.into_iter()
-            .chain([format!("{at}/sectors_per_cluster")])
-    });
-    let on: Vec<String> = all.iter().map(|n| work.called(n)).collect();
     let text = format!(
         "how the FAT on {} was made, so mkfs.fat decides on the size of its clusters (`df` in \
          Mondo's log doesn't tell)",
@@ -343,20 +357,24 @@ fn clusters(work: &Work<'_>, out: &mut Unknown) {
 
 /// The loaders that couldn't be read: whose copy one is can't be seen.
 fn copies(facts: &Facts, section: &Value, out: &mut Unknown) {
-    for (k, e) in section.arr_at(&["esps"]).iter().enumerate() {
-        let mount = e.get_str("mounted_at").unwrap_or_default();
-        let esp = facts.esps.iter().find(|e| e.mount == mount);
-        let files = esp.into_iter().flat_map(|e| &e.files);
-        let unread = files.filter(|f| is_loader(&f.path) && f.sha256.is_none());
+    // autorewritten
+    for (k, esp) in section.arr_at(&["esps"]).iter().enumerate() {
+        let mount = esp.get_str("mounted_at").unwrap_or_default();
+        let Some(found) = facts.esps.iter().find(|e| e.mount == mount) else {
+            continue;
+        };
+        let loaders = found.files.iter().filter(|f| is_loader(&f.path));
+        let unread = loaders.filter(|f| f.sha256.is_none());
         let unread: Vec<String> = unread.map(|f| show(f.path.as_bytes())).collect();
-        if !unread.is_empty() {
-            let text = format!(
-                "which loaders on {} are copies of each other ({} can't be read)",
-                show(mount.as_bytes()),
-                unread.join(", ")
-            );
-            out.add([format!("/boot/esps/{k}/contents/files")], text);
+        if unread.is_empty() {
+            continue;
         }
+        let text = format!(
+            "which loaders on {} are copies of each other ({} can't be read)",
+            show(mount.as_bytes()),
+            unread.join(", ")
+        );
+        out.add([format!("/boot/esps/{k}/contents/files")], text);
     }
 }
 

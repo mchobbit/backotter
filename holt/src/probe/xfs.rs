@@ -76,21 +76,27 @@ fn bits<T: Copy + Into<u64>>(mask: T, table: &[(T, &str)], prefix: &str, out: &m
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
-    // autoreviewed: original kept
+    // autorewritten
     let b = src.read_exact_at(0, 512)?;
-    if sub(&b, 0, 4) != b"XFSB" {
+    if !b.starts_with(b"XFSB") {
         return None;
     }
     let block_size = u64::from(be32(&b, 4));
-    let sect = be16(&b, 102);
+    let sector_size = be16(&b, 102);
     if !(512..=65536).contains(&block_size)
         || !block_size.is_power_of_two()
-        || !(512..=32768).contains(&sect)
+        || !(512..=32768).contains(&sector_size)
     {
         return None;
     }
+
     let versionnum = be16(&b, 100);
-    let v5 = versionnum & 0xf == 5;
+    let version = versionnum & 0xf;
+    let v5 = version == 5;
+    // Before v5 these fields weren't there: whatever the bytes hold is no mask.
+    let v5_mask = |at| if v5 { be32(&b, at) } else { 0 };
+    let incompat = v5_mask(216);
+
     let mut version_flags = Vec::new();
     bits(
         versionnum & 0xfff0,
@@ -98,32 +104,34 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         "version",
         &mut version_flags,
     );
-    let f2 = be32(&b, 200);
     let mut features = Vec::new();
-    bits(f2, FEATURES2, "features2", &mut features);
-    let (ro, inc, logi) = if v5 {
-        (be32(&b, 212), be32(&b, 216), be32(&b, 220))
-    } else {
-        (0, 0, 0)
-    };
-    bits(ro, RO_COMPAT, "ro_compat", &mut features);
-    bits(inc, INCOMPAT, "incompat", &mut features);
-    let mut log_features = Vec::new();
-    bits(logi, LOG_INCOMPAT, "log_incompat", &mut log_features);
+    bits(be32(&b, 200), FEATURES2, "features2", &mut features);
+    bits(v5_mask(212), RO_COMPAT, "ro_compat", &mut features);
+    bits(incompat, INCOMPAT, "incompat", &mut features);
+    // "ftype" and "parent" are features2's (v4) and incompat's (v5): once is enough.
     let mut seen = std::collections::HashSet::new();
     features.retain(|f| seen.insert(f.clone()));
+    let mut log_features = Vec::new();
+    bits(
+        v5_mask(220),
+        LOG_INCOMPAT,
+        "log_incompat",
+        &mut log_features,
+    );
+
     let dblocks = be64(&b, 8);
-    let logstart = be64(&b, 48);
-    let mut d = Obj::new()
-        .set("format_version", versionnum & 0xf)
+    let quota_flags = be16(&b, 176);
+    let details = Obj::new()
+        .set("format_version", version)
         .set("block_size", block_size)
         .set("blocks", dblocks)
         .set("size_bytes", dblocks * block_size)
-        .set("sector_size", sect)
+        .set("sector_size", sector_size)
         .set("inode_size", be16(&b, 104))
         .set("ag_count", be32(&b, 88))
         .set("ag_blocks", be32(&b, 84))
-        .set("log_internal", logstart != 0)
+        // Where the log starts: 0 when it is on a device of its own.
+        .set("log_internal", be64(&b, 48) != 0)
         .set("log_blocks", be32(&b, 96))
         .set("log_sector_size", be16(&b, 194))
         .set("log_stripe_unit", be32(&b, 196))
@@ -138,25 +146,24 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         .set("free_blocks", be64(&b, 144))
         .set("version_flags", version_flags)
         .set("features", features)
-        .set("log_incompat_features", log_features);
-    if v5 {
-        if let Some(t) = made_at(src, &b) {
-            d.put("mkfs_time", t);
-        }
-    }
-    if v5 && inc & 0x04 != 0 {
-        d.put("meta_uuid", uuid(sub(&b, 248, 16)));
-    }
-    if be16(&b, 176) != 0 {
-        d.put("quota_flags", format!("0x{:04x}", be16(&b, 176)));
-    }
+        .set("log_incompat_features", log_features)
+        .set_some("mkfs_time", v5.then(|| made_at(src, &b)).flatten())
+        // The UUID its metadata still has after `xfs_admin -U` gave it another.
+        .set_some(
+            "meta_uuid",
+            (incompat & 0x04 != 0).then(|| uuid(sub(&b, 248, 16))),
+        )
+        .set_some(
+            "quota_flags",
+            (quota_flags != 0).then(|| format!("0x{quota_flags:04x}")),
+        );
     Some(Content {
         kind: "xfs".into(),
         usage: "filesystem",
         uuid: Some(uuid(sub(&b, 32, 16))),
         label: crate::bytes::label(sub(&b, 108, 12)),
-        version: Some(format!("{}", versionnum & 0xf)),
-        details: d,
+        version: Some(version.to_string()),
+        details,
         extra: None,
     })
 }

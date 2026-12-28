@@ -814,7 +814,7 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, way, partitions (an md array's), datasets and pool (a
+# its words are chosen, way, partitions (an md array's), datasets, names and pool (a
 # ZFS pool's, which DEV may name too), and seed_of for a btrfs's seed device (with why
 # only where the backup hasn't the files of what is built on it either; of
 # several btrfs, that why may be of one only);
@@ -830,7 +830,8 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # each EMPTY, or LESS where it may not come back empty: the backup has some of
 # its files, or others for its place; or SEED (SEEDS: several btrfs are built
 # on it), a seed device that comes back empty, but whose files the backup has;
-# or DISK, a disk here (/dev/sda), which is erased.  A plan that
+# or DISK, a disk here (/dev/sda), which is erased, or GONE, what bko-holt
+# doesn't recognise, which is erased with nothing made in its place.  A plan that
 # can't be read, or no refusal for DEV, gives plainer words.
 accept_empty_words() {
     [[ ${#ACCEPT[@]} -gt 0 ]] || return 0
@@ -865,28 +866,33 @@ def lacks(why, dev, none):
     if why == "part":
         return "When the backup was made, only part of it was mounted, so the backup has only part of its files"
     return "The backup has none of its files, or not all of them"
-said, less, seeds = {}, set(), {}
+said, less, gone, seeds = {}, set(), set(), {}
 problems = [p for p in (d.get("problems") if isinstance(d, dict) else None) or [] if isinstance(p, dict)]
 # (Of several LVs, one problem with each one'"'"'s own in it.)
 problems = [q for p in problems for q in (p.get("lvs") if isinstance(p.get("lvs"), list) else []) or [p] if isinstance(q, dict)]
 for p in problems:
     code = p.get("code")
     dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported", "boot_area_missing") else None
-    # A ZFS pool, with its volumes and the datasets that nothing mounted: by its
-    # device, its name, or the name of one, which is also for those below that.
+    # A ZFS pool, with its volumes and the datasets that nothing mounted or
+    # another mount hid: by any of its devices (names), its name, or the name of
+    # one, which is also for those below that.  What a yes does comes before the
+    # names, which may be hundreds.
     if code == "only_copy" and isinstance(p.get("datasets"), list):
         sets = [c(x.get("name"), 256) for x in p["datasets"] if isinstance(x, dict)]
         pool = c(p.get("pool"), 256)
+        hid = any(x.get("hidden") is True for x in p["datasets"] if isinstance(x, dict))
+        devs = [dev, pool] + (p["names"] if isinstance(p.get("names"), list) else [])
         for w in want:
-            mine = sets if w in (dev, pool) else [x for x in sets if (x + "/").startswith(w + "/")]
+            mine = sets if w in devs else [x for x in sets if (x + "/").startswith(w + "/")]
             if not mine or w in said:
                 continue
             less.add(w)
             them, their, hold = ("them", "their", "they hold") if len(mine) > 1 else ("it", "its", "it holds")
             on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
             where = "It isn'"'"'t known whether the pool is still on %s: %s.  This may be" % (on, c(p.get("unread"), 200)) if p.get("unread") else "The pool is on %s now.  It can'"'"'t be told whether that is the old one, or one that an earlier restore made: this may be" % on if p.get("undated") is True else "The pool is on %s now, and that is" % on
-            has = ("mounted nowhere when the backup was made", "mount %s, then back up again, or copy off what %s" % (them, hold)) if c(p.get("way")) else ("a backup has files, not volumes such as a virtual machine'"'"'s disk, nor a dataset that was mounted nowhere", "copy off what %s" % hold)
-            said[w] = "ZFS pool %s has what the backup lacks: %s (%s).  %s %s only copy.  The restore makes %s anew, EMPTY, and without snapshots: what %s is lost.  To keep it, answer no and %s." % (pool, c(", ".join(mine), 2048), has[0], where, their, them, hold, has[1])
+            nor = "mounted nowhere, or hidden by another mount," if hid else "mounted nowhere"
+            has = (nor + " when the backup was made", "%s, then back up again, or copy off what %s" % (c(p["way"], 256), hold)) if c(p.get("way")) else ("a backup has files, not volumes such as a virtual machine'"'"'s disk, nor a dataset that was " + nor.rstrip(","), "copy off what %s" % hold)
+            said[w] = "ZFS pool %s has what the backup lacks (%s).  %s %s only copy.  The restore makes %s anew, EMPTY, and without snapshots: what %s is lost.  To keep it, answer no and %s.  Not in the backup: %s" % (pool, has[0], where, their, them, hold, has[1], ", ".join(mine))
         continue
     if dev not in want or dev in said:
         continue
@@ -915,12 +921,14 @@ for p in problems:
         keep = "copy off what %s, or back %s up another way: a new backup of this system wouldn'"'"'t have %s, mounted or not" % (hold, them, them) if apart else "mount %s, then back up again, or copy off what %s" % (them, hold)
         said[dev] = "%s  %s their only copy.  The restore makes %s anew without partitions, and may erase what was on %s.  To keep those files, answer no, %s." % (has, where, dev, them, keep)
         continue
-    # What bko-holt knows by its name alone (BitLocker, ReiserFS), which nothing
-    # had in use: the restore makes nothing in its place.
-    if code == "only_copy" and p.get("unrecognised") is True and why == "unmounted":
+    # What bko-holt knows by its name alone (BitLocker, ReiserFS): the restore
+    # makes nothing in its place.
+    if code == "only_copy" and p.get("unrecognised") is True and not c(p.get("seed_of")):
+        gone.add(dev)
         on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
         where = "It isn'"'"'t known whether that is still on %s: %s.  This may be" % (on, c(p.get("unread"), 200)) if p.get("unread") else "Something like that is on %s now, and this may be" % on if p.get("undated") is True else "It is on %s now, and that is" % on
-        said[dev] = "%s%s held something that bko-holt doesn'"'"'t recognise, and nothing had it mounted or open when the backup was made, so the backup has nothing of it.  %s its only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds, or back it up another way." % (dev, " (%s)" % ty if ty else "", where)
+        none = ", and nothing had it mounted or open when the backup was made, so the backup has nothing of it" if why == "unmounted" else ".  " + lacks(why, dev, "none of its files")
+        said[dev] = "%s%s held something that bko-holt doesn'"'"'t recognise%s.  %s its only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds, or back it up another way." % (dev, " (%s)" % ty if ty else "", none, where)
         continue
     several = len(c(p.get("seed_of"), 4096).split()) > 1
     built = "%s is a seed device: %s again" % (dev, "several btrfs are built on it, and the restore does not build those" if several else "another btrfs is built on it, and the restore does not build that")
@@ -1000,7 +1008,7 @@ for p in problems:
     else:
         said[dev] = "the LV %s wasn'"'"'t active when the backup'"'"'s layout was made, so its content isn'"'"'t in the backup.  It comes back EMPTY." % dev
 for dev in want:
-    print(("DISK " if dev.startswith("/dev/") else seeds[dev] if dev in seeds else "EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s is erased: what it holds isn'"'"'t in the backup (the plan below says how)." % dev if dev.startswith("/dev/") else "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
+    print(("DISK " if dev.startswith("/dev/") else seeds[dev] if dev in seeds else "GONE " if dev in gone else "EMPTY " if dev in said and dev not in less else "LESS ") + said.get(dev, "%s is erased: what it holds isn'"'"'t in the backup (the plan below says how)." % dev if dev.startswith("/dev/") else "%s comes back without the files the backup doesn'"'"'t have, EMPTY if it has none (the plan below says how)." % dev))' "$doc" "${ACCEPT[@]}" 2>>"$LOG")
     for d in "${ACCEPT[@]}"; do LOAD+=(--accept-empty "$d"); done
     for line in ${ACC_WORDS[@]+"${ACC_WORDS[@]}"}; do say "--accept-empty: $line"; done
 }
@@ -1013,7 +1021,7 @@ accept_empty_screen() {
         echo
         if [[ $x == "${ACCEPT[i]-}: its boot "* ]]; then
             echo "Not restored (--accept-empty): $x"
-        elif [[ $x == /dev/* ]]; then
+        elif [[ $x == /dev/* || ${ACC_HOW[i]-} == GONE ]]; then
             echo "Erased (--accept-empty): $x"
         elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             echo "Comes back without the files the backup doesn't have (--accept-empty): $x"
@@ -1036,7 +1044,7 @@ accept_empty_confirm() {
         if [[ " ${MISSING[*]-} " == *" $d "* ]]; then continue; fi
         if [[ ${ACC_WORDS[i]-} == "$d: its boot "* ]]; then
             boot+=" $d"
-        elif [[ $d == /dev/* ]]; then
+        elif [[ $d == /dev/* || ${ACC_HOW[i]-} == GONE ]]; then
             disks+=" $d"
         elif [[ ${ACC_HOW[i]-LESS} == LESS ]]; then
             less+=" $d"

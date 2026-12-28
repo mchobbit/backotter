@@ -132,23 +132,17 @@ impl Facts {
 /// Mounts the tool makes for itself: never judged.
 pub const OWN_MOUNTS: &str = "/run/bko-backup";
 
-fn has_opt(options: &str, o: &str) -> bool {
-    options.split(',').any(|x| x == o)
-}
-
 /// An fstab entry the restored system mounts at boot and waits for: a
-/// file system at an absolute path, not swap, `noauto`, `nofail`, a bind
-/// or a pseudo file system.
+/// file system at an absolute path, not swap, `noauto`, `nofail`, a bind,
+/// a network or a pseudo file system.
 pub fn waited_for(e: &FstabEntry) -> bool {
+    const NEVER_TYPES: [&str; 10] = [
+        "swap", "proc", "sysfs", "devpts", "tmpfs", "devtmpfs", "none", "nfs", "nfs4", "cifs",
+    ];
+    const NEVER_OPTIONS: [&str; 5] = ["noauto", "nofail", "bind", "rbind", "_netdev"];
     e.file.starts_with('/')
-        && e.vfstype != "swap"
-        && !matches!(
-            e.vfstype.as_str(),
-            "proc" | "sysfs" | "devpts" | "tmpfs" | "devtmpfs" | "none" | "nfs" | "nfs4" | "cifs"
-        )
-        && !["noauto", "nofail", "bind", "rbind", "_netdev"]
-            .iter()
-            .any(|o| has_opt(&e.options, o))
+        && !NEVER_TYPES.contains(&e.vfstype.as_str())
+        && !e.options.split(',').any(|o| NEVER_OPTIONS.contains(&o))
 }
 
 /// One check's state: what was judged, said and refused.

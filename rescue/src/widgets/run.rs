@@ -55,9 +55,11 @@ impl Io for Term {
     }
 
     fn measure(&mut self) -> Size {
+        // Not `events.size()`, which is up to 250 ms old.
         tty::size()
     }
 
+    // `Term` has these two itself, and its own win over the trait's.
     fn write(&mut self, b: &[u8]) -> io::Result<()> {
         Term::write(self, b)
     }
@@ -143,7 +145,11 @@ impl<I: Io> FullScreen<I> {
     }
 
     fn draw(&mut self, d: &mut Dialog) -> io::Result<()> {
-        let canvas = if self.small() { too_small(self.screen.size()) } else { d.canvas() };
+        let canvas = if self.small() {
+            too_small(self.screen.size())
+        } else {
+            d.canvas()
+        };
         let bytes = self.screen.frame(&canvas);
         self.io.write(&bytes)
     }
@@ -155,19 +161,31 @@ impl<I: Io> FullScreen<I> {
         } else {
             self.profile.colour = !self.profile.colour;
         }
-        self.screen.set_profile(self.profile.lines, self.profile.colour, self.profile.caps);
+        self.screen
+            .set_profile(self.profile.lines, self.profile.colour, self.profile.caps);
         self.io.set_profile(&self.profile);
     }
 
     /// The loop of one dialog, until a button is pressed (`Ran::Act`),
     /// the ticker says Done, or it has to end.
-    fn run(&mut self, d: &mut Dialog, ticker: Option<&mut dyn FnMut() -> Tick>, fresh: bool) -> Ran {
+    fn run(
+        &mut self,
+        d: &mut Dialog,
+        ticker: Option<&mut dyn FnMut() -> Tick>,
+        fresh: bool,
+    ) -> Ran {
         self.run_watched(d, ticker, fresh, None)
     }
 
     /// `run`, telling `watch` of the dialog after each key that changed
     /// it.
-    fn run_watched(&mut self, d: &mut Dialog, mut ticker: Option<&mut dyn FnMut() -> Tick>, fresh: bool, mut watch: Option<&mut dyn FnMut(&Dialog)>) -> Ran {
+    fn run_watched(
+        &mut self,
+        d: &mut Dialog,
+        mut ticker: Option<&mut dyn FnMut() -> Tick>,
+        fresh: bool,
+        mut watch: Option<&mut dyn FnMut(&Dialog)>,
+    ) -> Ran {
         match self.run_inner(d, &mut ticker, fresh, &mut watch) {
             Ok(r) => r,
             Err(e) => {
@@ -196,7 +214,12 @@ impl<I: Io> FullScreen<I> {
                 if now >= t {
                     match f() {
                         Tick::Done => return Ok(Ran::Done),
-                        Tick::At { text, pct, line, next_ms } => {
+                        Tick::At {
+                            text,
+                            pct,
+                            line,
+                            next_ms,
+                        } => {
                             d.set_progress(text, pct, line);
                             next_tick = Some(now.saturating_add(next_ms.max(10)));
                         }
@@ -337,7 +360,9 @@ impl<I: Io> Ui for FullScreen<I> {
         // The dialog's own Secret is wiped when `d` drops, whatever the
         // answer.
         match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(d.field_mut().map(|f| f.take_secret()).unwrap_or_default()),
+            Ran::Act(Act::Ok) => {
+                Answer::Ok(d.field_mut().map(|f| f.take_secret()).unwrap_or_default())
+            }
             r => r.answer(),
         }
     }
@@ -450,7 +475,9 @@ impl<I: Io> Ui for FullScreen<I> {
                     // Not greyed out: it says why, each time.
                     if let Some(why) = &r.blocked {
                         d.notice = Some(why.clone());
-                    } else if let Some(i) = r.rows.iter().enumerate().position(|(i, x)| !ui::matches(typed.get(i).map_or("", String::as_str), &x.expect)) {
+                    } else if let Some(i) = r.rows.iter().enumerate().position(|(i, x)| {
+                        !ui::matches(typed.get(i).map_or("", String::as_str), &x.expect)
+                    }) {
                         d.notice = Some(r.rows[i].wrong.clone());
                         d.focus_serial(i);
                     } else {
@@ -466,7 +493,9 @@ impl<I: Io> Ui for FullScreen<I> {
     fn cycle(&mut self, c: &ui::Cycle) -> Answer<Vec<usize>> {
         let mut d = Dialog::cycle(c);
         match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(d.cycle_part().map(|x| x.choice.clone()).unwrap_or_default()),
+            Ran::Act(Act::Ok) => {
+                Answer::Ok(d.cycle_part().map(|x| x.choice.clone()).unwrap_or_default())
+            }
             r => r.answer(),
         }
     }
@@ -496,7 +525,11 @@ pub(crate) mod tests {
             FakeIo {
                 script: script.iter().copied().collect(),
                 now: 0,
-                size: Size { rows: 24, cols: 80, assumed: false },
+                size: Size {
+                    rows: 24,
+                    cols: 80,
+                    assumed: false,
+                },
                 frames: Vec::new(),
                 profiles: Vec::new(),
             }
@@ -556,12 +589,23 @@ pub(crate) mod tests {
     }
 
     fn keys(ks: &[Key]) -> Vec<(u64, Event)> {
-        ks.iter().enumerate().map(|(i, &k)| (i as u64 * 10, Event::Key(k, i as u32))).collect()
+        ks.iter()
+            .enumerate()
+            .map(|(i, &k)| (i as u64 * 10, Event::Key(k, i as u32)))
+            .collect()
     }
 
     fn ui(script: &[(u64, Event)]) -> FullScreen<FakeIo> {
         let p = profile(Lines::Utf8, true, Caps::ALL);
-        FullScreen::new(FakeIo::new(script), &p, Size { rows: 24, cols: 80, assumed: false })
+        FullScreen::new(
+            FakeIo::new(script),
+            &p,
+            Size {
+                rows: 24,
+                cols: 80,
+                assumed: false,
+            },
+        )
     }
 
     fn o(s: &str) -> Clean {
@@ -576,7 +620,13 @@ pub(crate) mod tests {
     /// Every frame sent is allowed for the profile; the screen they
     /// leave, as text.
     fn checked(f: &FullScreen<FakeIo>) -> String {
-        let mut ck = Checker::new(Rules { lines: Lines::Utf8, colour: true, caps: Caps::ALL, rows: 24, cols: 80 });
+        let mut ck = Checker::new(Rules {
+            lines: Lines::Utf8,
+            colour: true,
+            caps: Caps::ALL,
+            rows: 24,
+            cols: 80,
+        });
         for fr in &f.io.frames {
             ck.feed(fr);
         }
@@ -593,12 +643,23 @@ pub(crate) mod tests {
 
     #[test]
     fn a_menu_moves_and_enter_picks() {
-        let mut f = ui(&keys(&[Key::Down, Key::Down, Key::Up, Key::Down, Key::Down, Key::Enter]));
+        let mut f = ui(&keys(&[
+            Key::Down,
+            Key::Down,
+            Key::Up,
+            Key::Down,
+            Key::Down,
+            Key::Enter,
+        ]));
         assert_eq!(f.menu(&menu()), Answer::Ok(3));
         checked(&f);
         // One full frame, then small diffs.
         assert!(f.io.frames[0].len() > 1500);
-        assert!(f.io.frames[1..].iter().all(|fr| fr.len() < 200), "{:?}", f.io.frames.iter().map(Vec::len).collect::<Vec<_>>());
+        assert!(
+            f.io.frames[1..].iter().all(|fr| fr.len() < 200),
+            "{:?}",
+            f.io.frames.iter().map(Vec::len).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -609,13 +670,27 @@ pub(crate) mod tests {
         m.buttons.push(Button::other("Keyboard", Some('k'), 7));
         assert_eq!(ui(&keys(&[Key::Char('s')])).menu(&m), Answer::Shell);
         assert_eq!(ui(&keys(&[Key::Char('K')])).menu(&m), Answer::Button(7));
-        assert_eq!(ui(&keys(&[Key::Tab, Key::Tab, Key::Enter])).menu(&m), Answer::Back);
+        assert_eq!(
+            ui(&keys(&[Key::Tab, Key::Tab, Key::Enter])).menu(&m),
+            Answer::Back
+        );
     }
 
     #[test]
     fn a_radio_with_nothing_chosen_says_why_ok_waits() {
-        let r = Radio::new(Chrome::ours("Machine", "Which machine?"), o("Pick."), vec![o("a"), o("b")], None);
-        let mut f = ui(&keys(&[Key::Enter, Key::Enter, Key::Down, Key::Down, Key::Enter]));
+        let r = Radio::new(
+            Chrome::ours("Machine", "Which machine?"),
+            o("Pick."),
+            vec![o("a"), o("b")],
+            None,
+        );
+        let mut f = ui(&keys(&[
+            Key::Enter,
+            Key::Enter,
+            Key::Down,
+            Key::Down,
+            Key::Enter,
+        ]));
         assert_eq!(f.radio(&r), Answer::Ok(1));
         let shown = String::from_utf8_lossy(&f.io.frames.concat()).to_string();
         assert!(shown.contains("Pick one first"), "the notice");
@@ -628,33 +703,94 @@ pub(crate) mod tests {
     /// field takes the row.
     #[test]
     fn a_list_and_a_field_answer_a_row_or_what_was_typed() {
-        let mut c = crate::ui::Choose::new(Chrome::ours("Machine", "Where is the backup?"), o("Found:"), vec![o("disk a"), o("disk b")], Some(0));
+        let mut c = crate::ui::Choose::new(
+            Chrome::ours("Machine", "Where is the backup?"),
+            o("Found:"),
+            vec![o("disk a"), o("disk b")],
+            Some(0),
+        );
         c.between = o("Or type:");
         c.buttons = vec![Button::ok(), Button::shell()];
         let mut f = ui(&keys(&[Key::Down, Key::Enter]));
         assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(1)));
-        assert!(checked(&f).contains("(*) disk b"), "the choice follows the focus");
+        assert!(
+            checked(&f).contains("(*) disk b"),
+            "the choice follows the focus"
+        );
         let mut f = ui(&keys(&[Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(0)), "the first row chosen at the start");
-        let mut f = ui(&keys(&[Key::Tab, Key::Char('/'), Key::Char('s'), Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Typed("/s".into())), "s is typed in the field, not Shell");
-        let mut f = ui(&keys(&[Key::Tab, Key::Char('/'), Key::Tab, Key::Tab, Key::Tab, Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(0)), "the list again: its row");
+        assert_eq!(
+            f.choose(&c),
+            Answer::Ok(crate::ui::Chosen::Row(0)),
+            "the first row chosen at the start"
+        );
+        let mut f = ui(&keys(&[
+            Key::Tab,
+            Key::Char('/'),
+            Key::Char('s'),
+            Key::Enter,
+        ]));
+        assert_eq!(
+            f.choose(&c),
+            Answer::Ok(crate::ui::Chosen::Typed("/s".into())),
+            "s is typed in the field, not Shell"
+        );
+        let mut f = ui(&keys(&[
+            Key::Tab,
+            Key::Char('/'),
+            Key::Tab,
+            Key::Tab,
+            Key::Tab,
+            Key::Enter,
+        ]));
+        assert_eq!(
+            f.choose(&c),
+            Answer::Ok(crate::ui::Chosen::Row(0)),
+            "the list again: its row"
+        );
         let mut f = ui(&keys(&[Key::Tab, Key::Tab, Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(0)), "OK, the field empty");
-        let mut f = ui(&keys(&[Key::Tab, Key::Char('/'), Key::Char('x'), Key::Tab, Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Typed("/x".into())), "OK with an address typed");
+        assert_eq!(
+            f.choose(&c),
+            Answer::Ok(crate::ui::Chosen::Row(0)),
+            "OK, the field empty"
+        );
+        let mut f = ui(&keys(&[
+            Key::Tab,
+            Key::Char('/'),
+            Key::Char('x'),
+            Key::Tab,
+            Key::Enter,
+        ]));
+        assert_eq!(
+            f.choose(&c),
+            Answer::Ok(crate::ui::Chosen::Typed("/x".into())),
+            "OK with an address typed"
+        );
         c.focus_field = true;
         c.value = "/y".into();
         let mut f = ui(&keys(&[Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Typed("/y".into())), "the focus in the field");
+        assert_eq!(
+            f.choose(&c),
+            Answer::Ok(crate::ui::Chosen::Typed("/y".into())),
+            "the focus in the field"
+        );
     }
 
     #[test]
     fn a_password_is_typed_and_comes_back_as_a_secret() {
-        let ks = [Key::Char('p'), Key::Char('w'), Key::Char('x'), Key::Backspace, Key::Space, Key::Char('s'), Key::Enter];
+        let ks = [
+            Key::Char('p'),
+            Key::Char('w'),
+            Key::Char('x'),
+            Key::Backspace,
+            Key::Space,
+            Key::Char('s'),
+            Key::Enter,
+        ];
         let mut f = ui(&keys(&ks));
-        match f.password(&Password::new(Chrome::ours("Repository", "The backup password"), o("Type it."))) {
+        match f.password(&Password::new(
+            Chrome::ours("Repository", "The backup password"),
+            o("Type it."),
+        )) {
             Answer::Ok(s) => assert_eq!(s.expose(), b"pw s"),
             _ => panic!("no secret"),
         }
@@ -667,8 +803,14 @@ pub(crate) mod tests {
     fn yes_no_and_message() {
         let q = Question::new(Chrome::ours("a", "b"), o("Sure?"));
         assert_eq!(ui(&keys(&[Key::Enter])).yes_no(&q), Answer::Ok(true));
-        assert_eq!(ui(&keys(&[Key::Right, Key::Enter])).yes_no(&q), Answer::Ok(false));
-        assert_eq!(ui(&keys(&[Key::Enter])).message(&Message::new(Chrome::ours("a", "b"), o("Hi."))), Answer::Ok(()));
+        assert_eq!(
+            ui(&keys(&[Key::Right, Key::Enter])).yes_no(&q),
+            Answer::Ok(false)
+        );
+        assert_eq!(
+            ui(&keys(&[Key::Enter])).message(&Message::new(Chrome::ours("a", "b"), o("Hi."))),
+            Answer::Ok(())
+        );
     }
 
     #[test]
@@ -683,25 +825,61 @@ pub(crate) mod tests {
 
     #[test]
     fn a_small_terminal_gets_the_notice_until_it_grows() {
-        let small = Size { rows: 14, cols: 60, assumed: false };
+        let small = Size {
+            rows: 14,
+            cols: 60,
+            assumed: false,
+        };
         let p = profile(Lines::Utf8, true, Caps::ALL);
         let script = [
             (10, Event::Key(Key::Down, 1)),
-            (20, Event::Resize(Size { rows: 24, cols: 80, assumed: false })),
+            (
+                20,
+                Event::Resize(Size {
+                    rows: 24,
+                    cols: 80,
+                    assumed: false,
+                }),
+            ),
             (30, Event::Key(Key::Enter, 2)),
         ];
         let mut f = FullScreen::new(FakeIo::new(&script), &p, small);
-        assert_eq!(f.menu(&menu()), Answer::Ok(0), "Down went to the notice, not the menu");
+        assert_eq!(
+            f.menu(&menu()),
+            Answer::Ok(0),
+            "Down went to the notice, not the menu"
+        );
         let first = String::from_utf8_lossy(&f.io.frames[0]).to_string();
-        assert!(first.contains("This window is too small") && first.contains("60 columns and 14 rows"));
+        assert!(
+            first.contains("This window is too small") && first.contains("60 columns and 14 rows")
+        );
         let after = String::from_utf8_lossy(&f.io.frames.concat()).to_string();
         assert!(after.contains("A menu"), "the dialog after the resize");
         // p goes on in plain mode; Enter measures again.
-        let mut f = FullScreen::new(FakeIo::new(&[(10, Event::Key(Key::Char('p'), 1))]), &p, small);
+        let mut f = FullScreen::new(
+            FakeIo::new(&[(10, Event::Key(Key::Char('p'), 1))]),
+            &p,
+            small,
+        );
         assert_eq!(f.menu(&menu()), Answer::Plain);
-        let mut f = FullScreen::new(FakeIo::new(&[(10, Event::Key(Key::Enter, 1)), (20, Event::Key(Key::Enter, 2))]), &p, small);
-        f.io.size = Size { rows: 30, cols: 100, assumed: false };
-        assert_eq!(f.menu(&menu()), Answer::Ok(0), "Enter measured 100x30, then Enter picked");
+        let mut f = FullScreen::new(
+            FakeIo::new(&[
+                (10, Event::Key(Key::Enter, 1)),
+                (20, Event::Key(Key::Enter, 2)),
+            ]),
+            &p,
+            small,
+        );
+        f.io.size = Size {
+            rows: 30,
+            cols: 100,
+            assumed: false,
+        };
+        assert_eq!(
+            f.menu(&menu()),
+            Answer::Ok(0),
+            "Enter measured 100x30, then Enter picked"
+        );
     }
 
     #[test]
@@ -733,13 +911,26 @@ pub(crate) mod tests {
     fn a_waiting_dialog_is_redrawn_in_full_every_refresh() {
         let mut f = ui(&[(150_000, Event::Key(Key::Enter, 1))]);
         assert_eq!(f.menu(&menu()), Answer::Ok(0));
-        let full: Vec<usize> = f.io.frames.iter().map(Vec::len).filter(|&n| n > 1500).collect();
-        assert_eq!(full.len(), 3, "at 0, 60 and 120 s: {:?}", f.io.frames.iter().map(Vec::len).collect::<Vec<_>>());
+        let full: Vec<usize> =
+            f.io.frames
+                .iter()
+                .map(Vec::len)
+                .filter(|&n| n > 1500)
+                .collect();
+        assert_eq!(
+            full.len(),
+            3,
+            "at 0, 60 and 120 s: {:?}",
+            f.io.frames.iter().map(Vec::len).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn progress_ticks_to_done_with_small_steps() {
-        let mut p = Progress::new(Chrome::ours("Restore", "Restoring lovelace"), o("Copying your files back."));
+        let mut p = Progress::new(
+            Chrome::ours("Restore", "Restoring lovelace"),
+            o("Copying your files back."),
+        );
         p.buttons = vec![Button::other("Cancel", Some('x'), 1)];
         let mut f = ui(&[]);
         f.io.script.push_back((1_000_000, Event::Key(Key::Esc, 1)));
@@ -749,7 +940,12 @@ pub(crate) mod tests {
             if n > 20 {
                 Tick::Done
             } else {
-                Tick::At { text: None, pct: Some(n * 5), line: o("of 61.2 GB"), next_ms: 500 }
+                Tick::At {
+                    text: None,
+                    pct: Some(n * 5),
+                    line: o("of 61.2 GB"),
+                    next_ms: 500,
+                }
             }
         };
         assert_eq!(f.progress(&p, &mut tick), Answer::Ok(()));
@@ -758,10 +954,18 @@ pub(crate) mod tests {
         // the bar's new cells, the figures, and the timer once a second.
         let sizes: Vec<usize> = f.io.frames.iter().map(Vec::len).collect();
         assert!(sizes[2..].iter().all(|&s| s < 60), "{sizes:?}");
-        assert!(screen.contains("100 %") && screen.contains("0:09"), "the timer counts:\n{screen}");
+        assert!(
+            screen.contains("100 %") && screen.contains("0:09"),
+            "the timer counts:\n{screen}"
+        );
         // A button's letter leaves it, Enter doesn't.
         let mut f = ui(&keys(&[Key::Enter, Key::Char('x')]));
-        let mut tick = || Tick::At { text: None, pct: None, line: o("running"), next_ms: 5 };
+        let mut tick = || Tick::At {
+            text: None,
+            pct: None,
+            line: o("running"),
+            next_ms: 5,
+        };
         assert_eq!(f.progress(&p, &mut tick), Answer::Button(1));
     }
 }

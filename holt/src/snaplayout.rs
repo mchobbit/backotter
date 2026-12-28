@@ -319,160 +319,147 @@ fn layout_of(system: &Value, in_snap: &str) -> Result<(String, usize), (E, Strin
     Ok((text, headers))
 }
 
+/// The flags that take a value, in the order `asked` takes the values apart.
+const VALUE_FLAGS: [&str; 7] = [
+    "--repo",
+    "--repo-file",
+    "--password-file",
+    "--ssh-key",
+    "--snapshot",
+    "--install-id",
+    "--archiver",
+];
+
 /// `bko-holt snapshot-layout ARGS`: the exit status.
 pub fn main(args: &[String]) -> u8 {
-    const VALUE_FLAGS: &[&str] = &[
-        "--repo",
-        "--repo-file",
-        "--password-file",
-        "--ssh-key",
-        "--snapshot",
-        "--install-id",
-        "--archiver",
-    ];
-    if jsonout::asks_for_help(args, VALUE_FLAGS) {
+    // autorewritten
+    if jsonout::asks_for_help(args, &VALUE_FLAGS) {
         print!("{USAGE}");
         return 0;
     }
-    let json = jsonout::find_json_flag(args, VALUE_FLAGS).is_some();
-    let refuse = |exit: u8, code: E, line: String| -> u8 {
+    let json = jsonout::find_json_flag(args, &VALUE_FLAGS).is_some();
+    let refuse = |exit: u8, (code, why): (E, String)| -> u8 {
+        let line = format!("bko-holt snapshot-layout: {why}");
         if json {
             jsonout::write_stdout(&jsonout::error_doc(exit, code, &line));
         }
-        if exit == 2 && code == E::BadArgs {
+        // The usage helps with the arguments only.
+        if code == E::BadArgs {
             eprintln!("{line}\n\n{USAGE}");
         } else {
             eprintln!("{line}");
         }
         exit
     };
-    let say = |what: &str| format!("bko-holt snapshot-layout: {what}");
-    if let Some(e) = jsonout::schema_error(args, VALUE_FLAGS) {
-        return refuse(2, E::SchemaUnknown, say(&e));
+    let (ask, out) = match asked(args, json) {
+        Ok(asked) => asked,
+        Err(refusal) => return refuse(2, refusal),
+    };
+    // No core dumps: the archiver holds the repository's key.
+    crate::sys::no_core_dumps();
+    let doc = match copy(&ask, Path::new(&out)) {
+        Ok(doc) => doc,
+        Err(refusal) => return refuse(1, refusal),
+    };
+    if json {
+        jsonout::write_stdout(&jsonout::line(&doc));
+    } else {
+        println!(
+            "{out}: the layout {} holds, machine {}, {} bytes",
+            doc.get_str("from").unwrap_or(""),
+            doc.get_str("install_id").unwrap_or(""),
+            doc.get_u64("bytes").unwrap_or(0)
+        );
     }
-    let mut pos: Vec<String> = Vec::new();
-    let mut repo = None;
-    let mut repo_file = None;
-    let mut password_file = None;
-    let mut ssh_key = None;
-    let mut snapshot = None;
-    let mut install_id = None;
-    let mut archiver = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let slot = match a.as_str() {
-            a if jsonout::is_json_flag(a) => continue,
-            "--repo" => &mut repo,
-            "--repo-file" => &mut repo_file,
-            "--password-file" => &mut password_file,
-            "--ssh-key" => &mut ssh_key,
-            "--snapshot" => &mut snapshot,
-            "--install-id" => &mut install_id,
-            "--archiver" => &mut archiver,
-            a if a.starts_with('-') => {
-                return refuse(2, E::BadArgs, say(&format!("unknown argument {a:?}")));
+    0
+}
+
+/// What ARGS ask for, and OUT; or the refusal's code and line: `bad_args`,
+/// `schema_unknown` or `out_unsafe`.
+fn asked(args: &[String], json: bool) -> Result<(Ask, String), (E, String)> {
+    // autorewritten
+    if let Some(why) = jsonout::schema_error(args, &VALUE_FLAGS) {
+        return Err((E::SchemaUnknown, why));
+    }
+    let bad = |why: &str| Err((E::BadArgs, why.to_string()));
+    let mut values = [const { None::<String> }; VALUE_FLAGS.len()];
+    let mut files = Vec::new();
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if let Some(i) = VALUE_FLAGS.iter().position(|flag| a == flag) {
+            let Some(value) = rest.next() else {
+                return bad(&format!("{a} needs a value"));
+            };
+            if values[i].replace(value.clone()).is_some() {
+                return bad(&format!("{a} is given twice"));
             }
-            _ => {
-                pos.push(a.clone());
-                continue;
-            }
-        };
-        match it.next() {
-            Some(v) if slot.is_none() => *slot = Some(v.clone()),
-            Some(_) => return refuse(2, E::BadArgs, say(&format!("{a} is given twice"))),
-            None => return refuse(2, E::BadArgs, say(&format!("{a} needs a value"))),
+        } else if jsonout::is_json_flag(a) {
+            // `main` has found it already: JSON.
+        } else if a.starts_with('-') {
+            return bad(&format!("unknown argument {a:?}"));
+        } else {
+            files.push(a);
         }
     }
-    let [out] = pos.as_slice() else {
-        return refuse(
-            2,
-            E::BadArgs,
-            say("give the one file to write the layout to"),
-        );
+    let [
+        repo,
+        repo_file,
+        password_file,
+        ssh_key,
+        snapshot,
+        install_id,
+        archiver,
+    ] = values;
+    let [out] = files[..] else {
+        return bad("give the one file to write the layout to");
     };
-    // Not echoed: it may be anything typed in its place.
     if install_id
         .as_deref()
-        .is_some_and(|i| !crate::stick::is_uuid(i))
+        .is_some_and(|id| !crate::stick::is_uuid(id))
     {
-        return refuse(
-            2,
-            E::BadArgs,
-            say(
-                "--install-id isn't an install ID (a UUID, the name of its directory under backotter/machines/)",
-            ),
+        // Not echoed: it may be anything typed in its place.
+        return bad(
+            "--install-id isn't an install ID (a UUID, the name of its directory under backotter/machines/)",
         );
     }
-    let what = "the snapshot is in";
-    let repo = match crate::repofile::chosen(repo, repo_file.as_deref(), json, what) {
-        Ok(r) => r,
-        Err(e) => return refuse(2, E::BadArgs, say(&e)),
-    };
+    let repo = crate::repofile::chosen(repo, repo_file.as_deref(), json, "the snapshot is in")
+        .map_err(|why| (E::BadArgs, why))?;
     let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
     if let Some(why) = crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json) {
-        return refuse(2, E::BadArgs, say(&why));
+        return bad(&why);
     }
     if json {
         // Nothing asks under --json, and the password file is checked as
         // load checks it (holt-json.md, "Secrets" 4).
-        let Some(p) = &password_file else {
-            return refuse(
-                2,
-                E::BadArgs,
-                say(
-                    "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)",
-                ),
+        let Some(file) = &password_file else {
+            return bad(
+                "--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)",
             );
         };
-        if let Some((_, why)) =
-            crate::load::plan::key_file_unsafe(&crate::sys::Sys::host(), p, false)
-        {
-            return refuse(
-                2,
-                E::BadArgs,
-                say(&format!(
-                    "--password-file {p}: {why}; under --json it must be a private file of bko-holt's own user"
-                )),
-            );
+        let host = crate::sys::Sys::host();
+        if let Some((_, why)) = crate::load::plan::key_file_unsafe(&host, file, false) {
+            return bad(&format!(
+                "--password-file {file}: {why}; under --json it must be a private file of bko-holt's own user"
+            ));
         }
     }
     if !Path::new(out).is_absolute() {
-        return refuse(2, E::OutUnsafe, say("OUT isn't an absolute path"));
+        return Err((E::OutUnsafe, "OUT isn't an absolute path".to_string()));
     }
     if let Some(why) = crate::recoverycmd::out_unsafe(out) {
-        return refuse(2, E::OutUnsafe, say(&format!("{out}: {why}")));
+        return Err((E::OutUnsafe, format!("{out}: {why}")));
     }
-    // No core dumps: the archiver holds the repository's key.
-    crate::sys::no_core_dumps();
-    let ask = Ask {
-        fetch: Fetch {
-            repo,
-            repo_file,
-            password_file,
-            ssh_key,
-            snapshot: snapshot.unwrap_or_else(|| "latest".to_string()),
-            archiver,
-            stdin_null: json,
-            archiver_threads: Fetch::env_cap(),
-        },
-        install_id,
+    let fetch = Fetch {
+        repo,
+        repo_file,
+        password_file,
+        ssh_key,
+        snapshot: snapshot.unwrap_or_else(|| "latest".to_string()),
+        archiver,
+        stdin_null: json,
+        archiver_threads: Fetch::env_cap(),
     };
-    match copy(&ask, Path::new(out)) {
-        Ok(doc) => {
-            if json {
-                jsonout::write_stdout(&jsonout::line(&doc));
-            } else {
-                println!(
-                    "{out}: the layout {} holds, machine {}, {} bytes",
-                    doc.get_str("from").unwrap_or(""),
-                    doc.get_str("install_id").unwrap_or(""),
-                    doc.get_u64("bytes").unwrap_or(0)
-                );
-            }
-            0
-        }
-        Err((code, line)) => refuse(1, code, say(&line)),
-    }
+    Ok((Ask { fetch, install_id }, out.clone()))
 }
 
 #[cfg(test)]

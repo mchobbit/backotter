@@ -2309,7 +2309,7 @@ pub(crate) mod tests {
         assert_eq!(add(&mut room, "h", same(1)), [125, 25]);
     }
 
-    /// Its data are in the backup once, for the first name, and are read for the second.
+    /// With no name left to link to, the second is written in full, from its own slices.
     #[test]
     fn a_big_file_whose_first_name_is_gone_is_as_long_as_it_was() {
         let mut room = room("ext4");
@@ -2353,7 +2353,8 @@ pub(crate) mod tests {
         assert_eq!(needs(&room), [(2, 2, 1)]);
     }
 
-    /// `unpack` takes away what it wrote of it, and leaves it empty.
+    /// `unpack` removes the part that it wrote and reports the file as not created, so none
+    /// of its blocks may count.  Here it is still a file, one with 0 blocks.
     #[test]
     fn a_file_longer_than_one_can_be_is_empty() {
         // autorewritten

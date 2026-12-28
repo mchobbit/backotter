@@ -2909,7 +2909,9 @@ for i, disk in enumerate(d["storage"]["disks"]):
                 "umount $m || exit 1", "[ $r = 0 ] || exit 1"]
 if not out:
     sys.exit("the layout has no EFI system partition")
-print("\n".join(["m=/tmp/ht1-esp; mkdir -p $m || exit 1"] + out))
+# (The unmount: a try whose ssh dropped left its mount there, and DragonFly mounts no device
+# twice.  Only this mount point, never an ESP that the system mounted; mostly there's none.)
+print("\n".join(["m=/tmp/ht1-esp; mkdir -p $m || exit 1", "umount $m > /dev/null 2>&1"] + out))
 PY
 }
 # esp_list FILE: the ESPs' listing by this rescuer into FILE.  1: none, and the

@@ -1486,7 +1486,9 @@ chk "rescue.sh: a source with neither boot partition is refused, nothing written
 # ---- dragonfly6-uefi's ESP (the dfly-esp blocks) -------------------------
 # A GPT as DragonFly numbers it, from 0: vbd0s0 the ESP, vbd0s1 the slice.  The
 # rescuer's own disk is vbd0, the source's vbd1.  The rescuer is a sh here
-# whose mount, umount, stat and sha256 are stubs, the ESP a folder.
+# whose mount, umount, stat and sha256 are stubs, the ESP a folder and its
+# mount a link to that.  A device that is mounted isn't mounted twice (EBUSY).
+# $E/drop: how many times ssh drops right after the mount, the listing dead.
 E=$T/esp; mkdir -p "$E/bin" "$E/dumps" "$E/logs" "$E/fs/efi/boot" "$E/m"
 mk_esp() { # FILE [TYPE of vbd0s0]
     python3 - "$1" "${2:-c12a7328-f81f-11d2-ba4b-00a0c93ec93b}" <<'PY'
@@ -1498,12 +1500,17 @@ PY
 }
 cat > "$E/bin/mount" <<'SH'
 #!/bin/sh
-echo "mount $*" >> "$ESP/log"; [ ! -e "$ESP/nomount" ] || exit 1
-for m; do :; done; rmdir "$m" && ln -s "$ESP/fs" "$m"
+echo "mount $*" >> "$ESP/log"; [ ! -e "$ESP/nomount" ] || { echo "mount_msdos: $4: Invalid argument" >&2; exit 1; }
+for m; do :; done
+if [ -L "$m" ] || [ -e "$ESP/elsewhere" ]; then echo "mount_msdos: $4: Device busy" >&2; exit 1; fi
+rmdir "$m" && ln -s "$ESP/fs" "$m" || exit 1
+[ ! -e "$ESP/drop" ] || kill -9 "$PPID"
 SH
 cat > "$E/bin/umount" <<'SH'
 #!/bin/sh
-echo "umount $*" >> "$ESP/log"; rm "$1" && mkdir "$1"
+echo "umount $*" >> "$ESP/log"
+[ -L "$1" ] || { echo "umount: $1: not currently mounted" >&2; exit 1; }
+rm "$1" && mkdir "$1"
 SH
 printf '#!/bin/sh\nwc -c < "$3" | tr -d " "\n' > "$E/bin/stat"
 printf '#!/bin/sh\npython3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],chr(114)+chr(98)).read()).hexdigest())" "$2"\n' > "$E/bin/sha256"
@@ -1516,13 +1523,20 @@ esp_run() ( # WHAT ARGS...: it, with a run's globals; what it said in $E/said
     bad() { echo "FAIL $*" >> "$E/said"; }
     harness() { echo "HARN $*" >> "$E/said"; }
     sleep() { :; }
-    sshk() { [[ ! -e $E/gone ]] || return 255; ESP=$E PATH=$E/bin:$PATH sh -c "${2//\/tmp\/ht1-esp/$E/m}"; }
+    sshk() {
+        local s=${2//\/tmp\/ht1-esp/$E/m} n
+        [[ ! -e $E/gone ]] || return 255
+        [[ -e $E/drop ]] || { ESP=$E PATH=$E/bin:$PATH sh -c "$s"; return; }
+        ESP=$E PATH=$E/bin:$PATH sh -c "$s" > /dev/null 2>&1
+        n=$(($(cat "$E/drop") - 1)); if ((n > 0)); then echo "$n" > "$E/drop"; else rm "$E/drop"; fi
+        return 255
+    }
     "$@"
 )
 mk_esp "$E/dumps/src.json"
 chk "ESP: the source's is listed" esp_run esp_list "$E/logs/esp-src.txt"
 chk "  from the second disk's s0, read-only, and unmounted again" \
-    eval 'hasx "$E/log" "mount -r -t msdos /dev/vbd1s0 $E/m" && hasx "$E/log" "umount $E/m"'
+    eval 'hasx "$E/log" "mount -r -t msdos /dev/vbd1s0 $E/m" && [[ $(tail -n 1 "$E/log") == "umount $E/m" && ! -L $E/m ]]'
 chk "  its loader by name, size and SHA-256" has "$E/logs/esp-src.txt" '^\./efi/boot/bootx64\.efi 7 [0-9a-f]{64}$'
 esp_run esp_compare
 chk "ESP: the same files are a PASS that ht_always' line matches" has "$E/said" "^PASS the ESP's files: the source's 1 on the restored one"
@@ -1531,9 +1545,18 @@ chk "ESP: a changed byte is a FAIL" eval 'has "$E/said" "^FAIL the ESP.s files d
 echo loader > "$E/fs/efi/boot/bootx64.efi"; echo x > "$E/fs/more"; esp_run esp_compare
 chk "  and so is a file more" eval 'has "$E/said" "^FAIL the ESP.s files differ: > ./more" && no "$E/said" PASS'
 rm "$E/fs/more"; mv "$E/fs/efi/boot/bootx64.efi" "$E/away"; esp_run esp_compare
-chk "  and an ESP with no loader" eval 'has "$E/said" "^FAIL the ESP.s files: exit 0, 0 files listed" && no "$E/said" PASS'
+chk "  and an ESP with no loader" eval 'has "$E/said" "^FAIL the ESP.s files: exit 0, 0 files listed \(logs/" && no "$E/said" PASS'
 mv "$E/away" "$E/fs/efi/boot/bootx64.efi"; touch "$E/nomount"; esp_run esp_compare; rm "$E/nomount"
-chk "  and one that doesn't mount" eval 'has "$E/said" "^FAIL the ESP.s files: exit 1" && no "$E/said" PASS'
+chk "  and one that doesn't mount" eval 'has "$E/said" "^FAIL the ESP.s files: exit 1, 0 files listed: mount_msdos: .*Invalid argument" && no "$E/said" PASS'
+echo 1 > "$E/drop"; esp_run esp_compare
+chk "ESP: ssh drops after the mount: the next try unmounts what it left, and lists" \
+    eval 'has "$E/said" "^PASS the ESP.s files" && no "$E/said" "FAIL|HARN" && [[ $(grep -c "^mount " "$E/log") == 2 && ! -L $E/m ]]'
+echo 3 > "$E/drop"; esp_run esp_compare
+chk "  and at each of the 3 tries: the harness's" eval 'has "$E/said" "^HARN the ESP.s files: no whole answer" && no "$E/said" "PASS|FAIL"'
+[[ ! -L $E/m ]] || { rm "$E/m"; mkdir "$E/m"; }; rm -f "$E/drop"
+touch "$E/elsewhere"; esp_run esp_compare; rm "$E/elsewhere"
+chk "  one that the system mounted elsewhere is left so, a FAIL" \
+    eval 'has "$E/said" "^FAIL the ESP.s files: exit 1, .*Device busy" && no "$E/said" PASS && ! grep "^umount" "$E/log" | grep -qvxF "umount $E/m"'
 touch "$E/gone"; esp_run esp_compare; rm "$E/gone"
 chk "ESP: a rescuer that doesn't answer is the harness's" eval 'has "$E/said" "^HARN the ESP.s files: no whole answer" && no "$E/said" "PASS|FAIL"'
 rm "$E/logs/esp-src.txt"; esp_run esp_compare

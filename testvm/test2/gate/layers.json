@@ -768,6 +768,7 @@
     "tree:testvm/pika/**",
     "tree:testvm/proxmox/**",
     "tree:testvm/qubes/**",
+    "tree:testvm/rakuos/**",
     "tree:testvm/realworld/**",
     "tree:testvm/redox/**",
     "tree:testvm/rescue/**",

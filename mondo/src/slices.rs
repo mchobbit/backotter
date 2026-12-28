@@ -26,7 +26,8 @@ pub enum Abi {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slice0 {
     pub abi: Abi,
-    /// Up to its first NUL.  Never checked here: `/dev/` names are images.
+    /// Absolute, and otherwise as it stands there: one below `/dev` is an
+    /// image's.
     pub name: Vec<u8>,
     /// `None`: Mondo has none (an NTFS image, or `md5sum` failed).
     pub md5: Option<[u8; 16]>,
@@ -40,7 +41,8 @@ pub struct Slice0 {
     pub size: u64,
     /// The file system's, on ext2 to ext4 and XFS.
     pub block_size: u64,
-    /// In 512-byte units.  What the file system needs to find the file's blocks is in it.
+    /// In 512-byte units.  What the file system needs to find the file's
+    /// blocks is in it.
     pub blocks: u64,
     pub atime: Time,
     pub mtime: Time,
@@ -49,7 +51,8 @@ pub struct Slice0 {
 }
 
 /// Whether NAME is below `/dev`, however it is spelled: `//dev/sda` is made
-/// as `dev/sda` too.
+/// as `dev/sda` too.  One that can't be made, as `/dev/../x`, goes by its
+/// first bytes.
 pub fn is_device(name: &[u8]) -> bool {
     let below = |p: RelPath| p.bytes().starts_with(b"dev/");
     name.starts_with(b"/dev/") || RelPath::clean(name).is_ok_and(below)
@@ -63,47 +66,58 @@ impl Slice0 {
 
     /// Whether the file took less room than a full one of its length.
     ///
-    /// The file system's own blocks for the file count too, and can hide small holes.  On
-    /// ext2 and ext3, for which `on_map` stands, a full file has a certain number of them:
-    /// `map_blocks`.  On ext4 that number goes by the pieces the file is in, which nothing
-    /// in the backup tells: the same file with the same count had a hole on one machine
-    /// and none on another.  It counts as full there.
+    /// The file system's own blocks for the file count too, and can hide
+    /// small holes.  On ext2 and ext3, for which `on_map` stands, a full file
+    /// has a certain number of them: `map_blocks`.  On ext4 that number goes
+    /// by the pieces the file is in, which nothing in the backup tells: the
+    /// same file with the same count had a hole on one machine and none on
+    /// another.  It counts as full there.
     ///
-    /// `on_map` is only what Mondo's list of mounts says.  A file on another file system
-    /// that isn't in it has hardly ever two such blocks: that takes over 340 pieces.
+    /// `on_map` is only what Mondo's list of mounts says.  A file on another
+    /// file system that isn't in it has hardly ever two such blocks: that
+    /// takes over 340 pieces.
     pub fn had_holes(&self, on_map: bool) -> bool {
-        let took = self.blocks.saturating_mul(512);
-        if took < self.size {
+        let bytes = self.blocks.saturating_mul(512);
+        if bytes < self.size {
             return true;
         }
-        let full = self.size.div_ceil(self.block_size);
-        let took = took / self.block_size;
-        on_map && took >= full + 2 && took < full + map_blocks(full, self.block_size / 4)
+        let data = self.size.div_ceil(self.block_size);
+        let took = bytes / self.block_size;
+        // A single block over the data's can be an attribute's.
+        on_map && took >= data + 2 && took < data + map_blocks(data, self.block_size / 4)
     }
 
     /// How what the slices gave isn't the file this describes.
     pub fn differs(&self, got: &BigEnd) -> Option<String> {
+        // autorewritten
         if got.bytes != self.size {
-            return Some(format!(
+            Some(format!(
                 "it has {} bytes, and had {} when Mondo began with it",
                 got.bytes, self.size
-            ));
+            ))
+        } else if self.md5.is_some_and(|md5| md5 != got.md5) {
+            Some("its MD5 isn't the one Mondo took before reading it".into())
+        } else {
+            None
         }
-        let differs = self.md5.is_some_and(|m| m != got.md5);
-        differs.then(|| "its MD5 isn't the one Mondo took before reading it".into())
     }
 }
 
-/// The blocks that ext2 and ext3 need to find N blocks of a full file, with PER of them in
-/// one: the first 12 are in the inode, then come one, two and three levels.
+/// The blocks that ext2 and ext3 need to find N blocks of a full file, with
+/// PER of them in one: the first 12 are in the inode, then come trees of one,
+/// two and three levels.
 pub(crate) fn map_blocks(n: u64, per: u64) -> u64 {
-    let (mut left, mut all) = (n.saturating_sub(12), 0);
+    // autorewritten
+    let mut left = n.saturating_sub(12);
+    let mut all = 0;
     for levels in 1..=3 {
-        let here = left.min(per.saturating_pow(levels));
-        all += (1..=levels)
-            .map(|l| here.div_ceil(per.saturating_pow(l)))
-            .sum::<u64>();
-        left -= here;
+        let mut blocks = left.min(per.saturating_pow(levels));
+        left -= blocks;
+        // From the data up: each level finds the blocks of the one below it.
+        for _ in 0..levels {
+            blocks = blocks.div_ceil(per);
+            all += blocks;
+        }
     }
     all
 }

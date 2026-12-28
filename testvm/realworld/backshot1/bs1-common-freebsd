@@ -429,10 +429,12 @@ check_coverage() {
         esac
     done < <(bsd_all_parts "$1")
     for pool in $(bsd_pools "$1"); do
-        # bko-holt makes a volume empty again, and the tree hasn't got what is on it.
+        # bko-holt load restores a UFS on a volume from a backup that has its files,
+        # but BackShot1's own tree (internal_mounts: what is on the disk's partitions
+        # and pools) leaves them out.
         while read -r name fs _; do
             [[ $name != "/dev/zvol/$pool/"* ]] ||
-                die "$(bsd_path "$fs") is on the ZFS volume $(bsd_path "${name#/dev/zvol/}"), which would come back empty: unmount it if you can do without what it holds"
+                die "$(bsd_path "$fs") is on the ZFS volume $(bsd_path "${name#/dev/zvol/}"), which BackShot1's backup leaves out: unmount it if you can do without what it holds"
         done < <(bsd_mounts)
         while IFS=$'\t' read -r ds mnt can mp ref; do
             [[ $mnt == yes ]] && continue

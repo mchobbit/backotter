@@ -141,7 +141,7 @@ case "$*" in *-vHP*) printf 'zroot\\n\\t/dev/nda0p3\\n' | sed 's,^\\t,,' ;; *) e
 
     def test_a_file_system_on_a_volume_stops(self):
         (self.t / "mounts").write_text(self.SPACED + "/dev/zvol/zroot/ufsvol\t/srv2/zvol\tufs\trw\t\t1 1\n")
-        self.stops("/srv2/zvol is on the ZFS volume zroot/ufsvol, which would come back empty")
+        self.stops("/srv2/zvol is on the ZFS volume zroot/ufsvol, which BackShot1's backup leaves out")
 
     ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
     ROOT_ONLY = "zroot/ROOT/default\t/\tzfs\trw\t0\t0\n"

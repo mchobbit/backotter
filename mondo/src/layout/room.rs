@@ -55,15 +55,8 @@ impl Fill {
 
     /// One line for the user.
     pub fn text(&self) -> String {
+        // autorewritten
         let (need, holds) = (self.need, self.place.holds);
-        let fits = match self.fits() {
-            Fits::Yes => "they fit",
-            Fits::Unsure if self.place.volume.is_btrfs() => {
-                "whether they fit can't be told beforehand"
-            }
-            Fits::Unsure => "that is too close to say whether they fit",
-            Fits::No => "they don't fit",
-        };
         let most = if need.by_most(holds) {
             let most = size(need.most);
             format!(", and up to {most} with their directories and attributes")
@@ -78,6 +71,14 @@ impl Fill {
                 need.files, holds.files
             )
         };
+        let fits = match self.fits() {
+            Fits::Yes => "they fit",
+            Fits::Unsure if self.place.volume.is_btrfs() => {
+                "whether they fit can't be told beforehand"
+            }
+            Fits::Unsure => "that is too close to say whether they fit",
+            Fits::No => "they don't fit",
+        };
         format!(
             "{}: the files take about {}{most}, and it holds {}{inodes}: {fits}",
             self.place.named(),
@@ -88,34 +89,40 @@ impl Fill {
 
     /// What to do where it isn't certain that they fit.
     pub fn remedy(&self) -> Option<String> {
-        let holds = self.place.holds;
-        if self.need.fits_files(holds) != Fits::Yes {
-            return Some(more_inodes(&self.place.mounted(), self.need.files));
+        // autorewritten
+        let (place, need) = (&self.place, self.need);
+        // No larger disk helps against these, so they come first.
+        if need.fits_files(place.holds) != Fits::Yes {
+            return Some(more_inodes(&place.mounted(), need.files));
         }
-        let gain = gain(self.need, holds.bytes, &self.place.volume);
-        (self.fits() != Fits::Yes).then(|| self.place.remedy(Some(gain)))
+        if self.fits() == Fits::Yes {
+            return None;
+        }
+        let gain = gain(need, place.holds.bytes, &place.volume);
+        Some(place.remedy(Some(gain)))
     }
 
     pub fn json(&self) -> Value {
+        // autorewritten
+        let (place, need, holds) = (&self.place, self.need, self.place.holds);
         let fits = match self.fits() {
             Fits::Yes => "yes",
             Fits::Unsure => "unsure",
             Fits::No => "no",
         };
-        let files = self.place.holds.files;
-        let also = self.place.also.iter().map(|at| at.as_str().into());
         Obj::new()
-            .set("mounted_at", self.place.at.as_str())
-            .set("also_mounted_at", Value::Arr(also.collect()))
-            .set("on", self.place.called.as_str())
-            .set("needs_bytes", self.need.likely)
-            .set("needs_at_least_bytes", self.need.least)
-            .set("needs_at_most_bytes", self.need.most)
-            .set("holds_bytes", self.place.holds.bytes)
-            .set("needs_inodes", self.need.files)
-            .set("holds_inodes", Some(files).filter(|&n| n != u64::MAX))
+            .set("mounted_at", place.at.as_str())
+            .set("also_mounted_at", place.also.clone())
+            .set("on", place.called.as_str())
+            .set("needs_bytes", need.likely)
+            .set("needs_at_least_bytes", need.least)
+            .set("needs_at_most_bytes", need.most)
+            .set("holds_bytes", holds.bytes)
+            .set("needs_inodes", need.files)
+            // `u64::MAX` is no limit, or none that is known.
+            .set("holds_inodes", Some(holds.files).filter(|n| *n != u64::MAX))
             .set("fits", fits)
-            .set("fit", self.place.fit.as_deref())
+            .set("fit", place.fit.as_deref())
             .set("remedy", self.remedy())
             .build()
     }

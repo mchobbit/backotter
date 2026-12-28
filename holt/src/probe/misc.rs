@@ -1,4 +1,5 @@
-//! Swap areas (and hibernation images in them), ISO9660 and JFS.
+//! Swap areas (and hibernation images in them), ISO9660, JFS, erofs and
+//! dm-verity's hash devices.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -9,7 +10,7 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, be32, is_zero, label, le16, le32, le64, sub, uuid};
+use crate::bytes::{ByteSource, be32, is_zero, label, le16, le32, le64, sub, u8_at, uuid};
 use crate::json::Obj;
 
 /// Page sizes a Linux swap header may be built for.
@@ -240,26 +241,24 @@ pub mod sample {
 /// `1 << blkszbits` (9..=16 here, as the kernel takes), the size `blocks`
 /// of it.
 pub fn erofs(src: &dyn ByteSource) -> Option<Content> {
+    // autorewritten
     let b = src.read_exact_at(1024, 128)?;
-    if le32(&b, 0) != 0xe0f5_e1e2 {
+    let block_bits = u8_at(&b, 12);
+    if le32(&b, 0) != 0xe0f5_e1e2 || !(9..=16).contains(&block_bits) {
         return None;
     }
-    let bits = crate::bytes::u8_at(&b, 12);
-    if !(9..=16).contains(&bits) {
-        return None;
-    }
-    let bs = 1u64 << bits;
-    let d = Obj::new()
-        .set("block_size", bs)
-        .set("size_bytes", u64::from(le32(&b, 36)).saturating_mul(bs));
-    let u = sub(&b, 48, 16);
+    let block_size = 1u64 << block_bits;
+    let blocks = u64::from(le32(&b, 36));
+    let id = sub(&b, 48, 16);
     Some(Content {
         kind: "erofs".into(),
         usage: "filesystem",
-        uuid: u.iter().any(|&x| x != 0).then(|| uuid(u)),
+        uuid: (!is_zero(id)).then(|| uuid(id)),
         label: label(sub(&b, 64, 16)),
         version: None,
-        details: d,
+        details: Obj::new()
+            .set("block_size", block_size)
+            .set("size_bytes", blocks.saturating_mul(block_size)),
         extra: None,
     })
 }
@@ -269,25 +268,24 @@ pub fn erofs(src: &dyn ByteSource) -> Option<Content> {
 /// UUID, the hash algorithm and the block sizes.  The root hash isn't in
 /// it.  GNOME OS's usr-verity partitions hold one.
 pub fn verity_hash(src: &dyn ByteSource) -> Option<Content> {
+    // autorewritten
     let b = src.read_exact_at(0, 512)?;
     if sub(&b, 0, 8) != b"verity\0\0" {
         return None;
     }
-    let version = le32(&b, 8);
-    let d = Obj::new()
-        .set("hash_type", le32(&b, 12))
-        .set("algorithm", label(sub(&b, 32, 32)))
-        .set("data_block_size", le32(&b, 64))
-        .set("hash_block_size", le32(&b, 68))
-        .set("data_blocks", le64(&b, 72));
-    let u = sub(&b, 16, 16);
+    let id = sub(&b, 16, 16);
     Some(Content {
         kind: "DM_verity_hash".into(),
         usage: "crypto",
-        uuid: u.iter().any(|&x| x != 0).then(|| uuid(u)),
+        uuid: (!is_zero(id)).then(|| uuid(id)),
         label: None,
-        version: Some(version.to_string()),
-        details: d,
+        version: Some(le32(&b, 8).to_string()),
+        details: Obj::new()
+            .set("hash_type", le32(&b, 12))
+            .set("algorithm", label(sub(&b, 32, 32)))
+            .set("data_block_size", le32(&b, 64))
+            .set("hash_block_size", le32(&b, 68))
+            .set("data_blocks", le64(&b, 72)),
         extra: None,
     })
 }

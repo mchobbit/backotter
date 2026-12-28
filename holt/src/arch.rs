@@ -221,8 +221,9 @@ pub(crate) fn dump_machine(v: &Value) -> String {
         .to_string()
 }
 
-/// The names for the machine a dump V is of (`x86_64`'s for an architecture
-/// that has no row: load refuses that dump before it needs a name).
+/// The names for the machine a dump V is of.  One that has no row gets
+/// `x86_64`'s: load uses them for Tiny Hat's 32-bit (i686) image, and refuses
+/// the others (`check_load`).
 pub(crate) fn names_of_dump(v: &Value) -> &'static Names {
     Arch::parse(&dump_machine(v))
         .unwrap_or(Arch::X86_64)
@@ -661,10 +662,11 @@ mod tests {
     #[test]
     fn load_takes_tiny_hats_i686_offline_dump_only() {
         // autorewritten
-        const OFFLINE: &str = r#"{"live": false, "boot": {"arch_cfg": {"arch": "i686"}}}"#;
-        let dump = |machine: &str, tinyhat: &str| {
+        const OFFLINE: &str =
+            r#"{"tinyhat": {"live": false, "boot": {"arch_cfg": {"arch": "i686"}}}}"#;
+        let dump = |machine: &str, boot: &str| {
             format!(
-                r#"{{"os": {{"machine": "{machine}"}}, "firmware": {{"mode": "bios"}}, "boot": {{"tinyhat": {tinyhat}}}}}"#
+                r#"{{"os": {{"machine": "{machine}"}}, "firmware": {{"mode": "bios"}}, "boot": {boot}}}"#
             )
         };
         let offline = dump("i686", OFFLINE);
@@ -684,7 +686,7 @@ mod tests {
         for live in [r#""live": true, "#, r#""live": "false", "#, ""] {
             let json = dump(
                 "i686",
-                &format!(r#"{{{live}"boot": {{"arch_cfg": {{"arch": "i686"}}}}}}"#),
+                &format!(r#"{{"tinyhat": {{{live}"boot": {{"arch_cfg": {{"arch": "i686"}}}}}}}}"#),
             );
             for rescue in ["x86_64", "aarch64"] {
                 assert_eq!(
@@ -697,22 +699,25 @@ mod tests {
 
         // A 32-bit system that isn't Tiny Hat's 32-bit image, or one whose
         // arch.cfg doesn't say i686.
-        let x86_64_cfg = r#"{"live": false, "boot": {"arch_cfg": {"arch": "x86_64"}}}"#;
-        for (machine, tinyhat) in [
-            ("i686", "null"),
-            ("i686", r#"{"live": false}"#),
+        let x86_64_cfg =
+            r#"{"tinyhat": {"live": false, "boot": {"arch_cfg": {"arch": "x86_64"}}}}"#;
+        for (machine, boot) in [
+            ("i686", "{}"),
+            ("i686", r#"{"tinyhat": null}"#),
+            ("i686", r#"{"tinyhat": {"live": false}}"#),
             ("i686", x86_64_cfg),
-            ("i586", "null"),
+            ("i586", "{}"),
+            ("i586", r#"{"tinyhat": null}"#),
             ("i586", OFFLINE),
             ("i486", OFFLINE),
             ("i386", OFFLINE),
         ] {
             assert_eq!(
-                load_on("x86_64", &dump(machine, tinyhat)).unwrap_err(),
+                load_on("x86_64", &dump(machine, boot)).unwrap_err(),
                 format!(
                     "the source system's architecture is {machine} (32-bit x86): bko-holt has no 32-bit build, so it can't dump a 32-bit system live, and load restores x86_64 and aarch64 systems only; the one 32-bit system it restores is Tiny Hat's 32-bit image, dumped offline with `bko-holt dump --disk` from BackOtter's 64-bit rescue image"
                 ),
-                "{tinyhat}"
+                "{boot}"
             );
         }
     }

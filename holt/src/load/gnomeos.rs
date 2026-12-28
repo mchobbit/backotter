@@ -120,11 +120,9 @@ impl Builder<'_> {
     /// The dump's root partition (its GPT name `root`) and the device its
     /// btrfs is on: the partition, or the LUKS2 container's dm device.
     fn gnomeos_root(&self, g: &Value) -> Option<(String, String)> {
-        let part = g
-            .at(&["root", "device"])
-            .and_then(Value::as_str)?
-            .to_string();
-        if g.at(&["root", "encrypted"]) != Some(&Value::Bool(true)) {
+        // autorewritten
+        let part = g.str_at(&["root", "device"])?.to_string();
+        if g.bool_at(&["root", "encrypted"]) != Some(true) {
             return Some((part.clone(), part));
         }
         let dm = self
@@ -132,93 +130,100 @@ impl Builder<'_> {
             .arr(&["storage", "dm_devices"])
             .iter()
             .find(|d| {
-                d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
-                    && self
-                        .layout
-                        .slaves(&s(d, "name").unwrap_or_default())
-                        .contains(&part)
+                let name = d.get_str("name").unwrap_or_default();
+                d.str_at(&["dm", "target"]) == Some("crypt")
+                    && self.layout.slaves(name).contains(&part)
             })
-            .and_then(|d| s(d, "name"))?;
-        Some((part, dm))
+            .and_then(|d| d.get_str("name"))?;
+        Some((part, dm.to_string()))
     }
 
     /// The mounts `btrfs_plans` plans by on GNOME OS, whose tree no fstab
     /// names: the root's top level at `/`, when DEVS are the root's btrfs.
     pub(crate) fn gnomeos_btrfs_mounts(&self, devs: &[String]) -> Vec<Mount> {
-        let Some((_, fs_dev)) = of(&self.layout.v).and_then(|g| self.gnomeos_root(g)) else {
-            return Vec::new();
-        };
-        if !devs.iter().any(|d| self.kname(d) == fs_dev) {
-            return Vec::new();
+        match of(&self.layout.v).and_then(|g| self.gnomeos_root(g)) {
+            Some((_, fs_dev)) if devs.iter().any(|d| self.kname(d) == fs_dev) => vec![Mount {
+                target: "/".into(),
+                subvol: String::new(),
+            }],
+            _ => Vec::new(),
         }
-        vec![Mount {
-            target: "/".into(),
-            subvol: String::new(),
-        }]
     }
 
     /// The mount stage's tree on GNOME OS: the root's btrfs top level at the
-    /// target (`subvol=/`, compressed as the source's was), then the ESP
-    /// where the backup's tree has it.  `/usr` isn't mounted.
+    /// target, then the ESP where the backup's tree has it.  `/usr` isn't
+    /// mounted.
     pub(crate) fn gnomeos_mounts(&mut self, g: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
         let mut out = Vec::new();
-        let src_opts = self
+        for mount in [self.gnomeos_root_mount(g), self.gnomeos_esp_mount(g)] {
+            match mount {
+                Ok(m) => out.push(m),
+                Err(problem) => self.problems.push(problem),
+            }
+        }
+        out
+    }
+
+    /// The root's btrfs at the target (`subvol=/`, compressed as the
+    /// source's was), or why it can't be mounted.
+    fn gnomeos_root_mount(&self, g: &Value) -> Result<(String, Cmd), String> {
+        // autorewritten
+        let Some((part, fs_dev)) = self.gnomeos_root(g) else {
+            let locked = if g.bool_at(&["root", "encrypted"]) == Some(true) {
+                " with its LUKS2 container open"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "GNOME OS: the dump names no root partition (GPT name {ROOT_LABEL}){locked}"
+            ));
+        };
+        let Some(node) = self.names.dev(&fs_dev) else {
+            return Err(format!(
+                "GNOME OS: the root's btrfs is on {fs_dev}, which isn't restored"
+            ));
+        };
+        let compress = self
             .layout
             .arr(&["storage", "mounts"])
             .iter()
-            .rev()
-            .find(|m| {
-                s(m, "target").as_deref() == Some("/") && s(m, "fstype").as_deref() == Some("btrfs")
-            })
-            .map(|m| {
-                format!(
-                    "{},{}",
-                    s(m, "options").unwrap_or_default(),
-                    s(m, "super_options").unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        let mut opts = vec!["subvol=/"];
-        opts.extend(
-            src_opts
-                .split(',')
-                .filter(|o| o.starts_with("compress=") || o.starts_with("compress-force="))
-                .take(1),
-        );
-        match self.gnomeos_root(g) {
-            Some((part, fs_dev)) => match self.names.dev(&fs_dev) {
-                Some(node) => out.push((
-                    "/".to_string(),
-                    Cmd::new(&["mount", "-t", "btrfs", "-o", &opts.join(","), &node, &t]).why(format!(
-                        "GNOME OS: the root ({part}, GPT name {ROOT_LABEL}), its btrfs top level at /: the backup's tree; no fstab names it"
-                    )),
-                )),
-                None => self.problems.push(format!("GNOME OS: the root's btrfs is on {fs_dev}, which isn't restored")),
-            },
-            None => self.problems.push(format!("GNOME OS: the dump names no root partition (GPT name {ROOT_LABEL}){}", if g.at(&["root", "encrypted"]) == Some(&Value::Bool(true)) { " with its LUKS2 container open" } else { "" })),
-        }
-        let esp = g
-            .at(&["esp", "device"])
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let ty = esp
-            .as_deref()
-            .and_then(|d| self.layout.content(d))
-            .and_then(|c| s(c, "type"))
-            .unwrap_or_else(|| "vfat".into());
-        match (esp, esp_at(&self.layout.v)) {
-            (Some(d), Some(at)) => match self.names.dev(&d) {
-                Some(node) => out.push((
-                    at.clone(),
-                    Cmd::new(&["mount", "-t", &ty, "-o", "defaults", &node, &format!("{t}{at}")])
-                        .why(format!("GNOME OS: the ESP ({d}) at {at}, where gpt-auto mounted it (no fstab line): shim, systemd-boot and the UKIs")),
-                )),
-                None => self.problems.push(format!("GNOME OS: the ESP is on {d}, which isn't restored, and shim, systemd-boot and the UKIs are on it")),
-            },
-            _ => self.problems.push("GNOME OS: the dump names no ESP in the backup's tree, and shim, systemd-boot and the UKIs are on it".into()),
-        }
-        out
+            .rfind(|m| m.get_str("target") == Some("/") && m.get_str("fstype") == Some("btrfs"))
+            .and_then(|m| {
+                ["options", "super_options"]
+                    .into_iter()
+                    .filter_map(|k| m.get_str(k))
+                    .flat_map(|opts| opts.split(','))
+                    .find(|o| o.starts_with("compress=") || o.starts_with("compress-force="))
+            });
+        let opts = compress.map_or("subvol=/".into(), |c| format!("subvol=/,{c}"));
+        let t = &self.opts.target;
+        let mount = Cmd::new(&["mount", "-t", "btrfs", "-o", &opts, &node, t]).why(format!(
+            "GNOME OS: the root ({part}, GPT name {ROOT_LABEL}), its btrfs top level at /: the backup's tree; no fstab names it"
+        ));
+        Ok(("/".into(), mount))
+    }
+
+    /// The ESP where the backup's tree has it, or why it can't be mounted.
+    fn gnomeos_esp_mount(&self, g: &Value) -> Result<(String, Cmd), String> {
+        // autorewritten
+        let (Some(dev), Some(at)) = (g.str_at(&["esp", "device"]), esp_at(&self.layout.v)) else {
+            return Err("GNOME OS: the dump names no ESP in the backup's tree, and shim, systemd-boot and the UKIs are on it".into());
+        };
+        let Some(node) = self.names.dev(dev) else {
+            return Err(format!(
+                "GNOME OS: the ESP is on {dev}, which isn't restored, and shim, systemd-boot and the UKIs are on it"
+            ));
+        };
+        let fstype = self
+            .layout
+            .content(dev)
+            .and_then(|c| c.get_str("type"))
+            .unwrap_or("vfat");
+        let dir = format!("{}{at}", self.opts.target);
+        let mount = Cmd::new(&["mount", "-t", fstype, "-o", "defaults", &node, &dir]).why(format!(
+            "GNOME OS: the ESP ({dev}) at {at}, where gpt-auto mounted it (no fstab line): shim, systemd-boot and the UKIs"
+        ));
+        Ok((at, mount))
     }
 
     /// What version 1 doesn't restore on GNOME OS (plan problems), and what

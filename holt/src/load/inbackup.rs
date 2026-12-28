@@ -17,6 +17,10 @@
 //!   (`snapid::password_again`);
 //! - under --json: bko-rescue has read the dump out of that snapshot before.
 //!
+//! A second question on FreeBSD and `MidnightBSD`: the name that the backup's
+//! /etc/rc.conf gives the machine.  Another one than the dump's is a warning,
+//! no refusal: a machine can have been renamed between the two.
+//!
 //! An answer that doesn't come within `Runner::ask_archiver`'s limit says
 //! nothing of the backup: a note, and the run goes on.
 
@@ -58,7 +62,16 @@ pub(crate) fn check(
     let said = sys.ask_archiver(exe, &args, &rawlist::repo_env(opts, repo));
     let snap = &opts.snapshot;
     match said {
-        Ok(_) => {}
+        Ok(_) => {
+            if crate::other::Family::of_layout(&layout.v) == Some(crate::other::Family::FreeBsd) {
+                a.truncate(a.len() - 2);
+                a.push("dump".into());
+                a.push(rawvol::snapshot_path(snap, "/etc/rc.conf"));
+                let args: Vec<&str> = a.iter().map(String::as_str).collect();
+                let rc = sys.ask_archiver(exe, &args, &rawlist::repo_env(opts, repo));
+                notes.extend(another_host(layout.hostname(), &rc.unwrap_or_default(), snap));
+            }
+        }
         Err(e) if !not_in_tree(&e) => {
             let e = super::plan::text_repo_redacted(&e).into_owned();
             if ran_out(&e) {
@@ -90,6 +103,28 @@ pub(crate) fn check(
             .with("snapshot", snap.as_str()),
         ),
     }
+}
+
+/// The backup of another machine than the dump's, by the name that its
+/// /etc/rc.conf (RC) sets.  A machine named by DHCP or by a variable has none
+/// there to compare, and a dump made on the rescue system has the rescue
+/// system's.
+fn another_host(dumps: &str, rc: &str, snap: &str) -> Option<Note> {
+    let set = rc.lines().rev().find_map(|l| l.trim().strip_prefix("hostname="))?;
+    let set = set.split('#').next().unwrap_or(set).trim();
+    let set = set.trim_matches(['"', '\'']);
+    let short = |n: &str| n.split('.').next().unwrap_or(n).to_ascii_lowercase();
+    if set.is_empty()
+        || set.contains(['$', '`', ' '])
+        || ["?", "", "backotter"].contains(&dumps)
+        || short(set) == short(dumps)
+    {
+        return None;
+    }
+    Some(Note::new(
+        NoteCode::Other,
+        format!("WARNING: the layout is of a machine named {dumps}, and snapshot {snap} of the backup has one named {set}: go on only if that is the same machine, renamed; another machine's files in this layout don't make a system that starts"),
+    ))
 }
 
 /// Whether E is rustic's word for a path that the snapshot doesn't have.
@@ -171,9 +206,10 @@ mod tests {
         }
         let (q, p, n) = asked(&with(&[]), Ok("fstab\n"));
         assert_eq!(
-            q,
-            ["/usr/sbin/rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/r --password-file /k/pw --no-progress ls latest:/etc/fstab"]
+            q[0],
+            "/usr/sbin/rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/r --password-file /k/pw --no-progress ls latest:/etc/fstab"
         );
+        assert!(q.len() == 2 && q[1].ends_with(" --no-progress dump latest:/etc/rc.conf"), "{q:?}");
         assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
         let (q, p, _) = asked(&with(&["--snapshot", "1e2a93c1:/tmp/src"]), Ok("fstab\n"));
         assert!(q[0].ends_with(" ls 1e2a93c1:/tmp/src/etc/fstab"), "{q:?}");
@@ -192,6 +228,28 @@ mod tests {
             asked(PW, Err(wrong)).1,
             [format!("snapshot latest of the backup can't be read, so nothing is erased: {wrong}")]
         );
+    }
+
+    #[test]
+    fn the_backup_of_another_machine_is_warned_of() {
+        let note = |dumps: &str, rc: &str| another_host(dumps, rc, "latest").map(|n| n.text);
+        let rc = "clear_tmp_enable=\"YES\"\nhostname=\"mbsd\" # mine\nsshd_enable=\"YES\"\n";
+        let w = note("fbsd15", rc).unwrap();
+        assert!(w.contains("named fbsd15, and snapshot latest of the backup has one named mbsd:"), "{w}");
+        assert_eq!(note("mbsd", rc), None);
+        assert_eq!(note("MBSD.example.org", rc), None);
+        for (dumps, rc) in [
+            ("fbsd15", ""),
+            ("fbsd15", "hostname=\"\"\n"),
+            ("fbsd15", "hostname=\"$(kenv x)\"\n"),
+            ("fbsd15", "#hostname=\"other\"\n"),
+            ("backotter", rc),
+            ("?", rc),
+        ] {
+            assert_eq!(note(dumps, rc), None, "{dumps} {rc}");
+        }
+        // The last one stands, as sh reads it.
+        assert_eq!(note("b", "hostname=a\nhostname='b'\n"), None);
     }
 
     /// No answer in time says nothing of the backup; and where the question

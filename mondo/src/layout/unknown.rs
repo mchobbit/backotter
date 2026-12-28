@@ -14,21 +14,22 @@ use std::collections::BTreeMap;
 /// Why SOURCE says nothing: it isn't in the backup, can't be used, or is there
 /// without it.
 fn lacks<T>(source: &str, found: &Found<T>) -> String {
-    match found {
-        Found::Absent => format!("{source} isn't in the backup"),
-        Found::Bad(_) => format!("{source} can't be used"),
-        Found::Here(_) => format!("{source} doesn't say"),
-    }
+    let why = match found {
+        Found::Absent => "isn't in the backup",
+        Found::Bad(_) => "can't be used",
+        Found::Here(_) => "doesn't say",
+    };
+    format!("{source} {why}")
 }
 
 /// The same of a part of Mondo's log, ` (...)`.  Nothing where there is no log
 /// at all: that is said of the whole, once.
 fn log_lacks<T>(facts: &Facts, part: &str, found: &Found<T>) -> String {
-    if facts.has_log() {
-        format!(" ({})", lacks(&format!("the {part} in Mondo's log"), found))
-    } else {
-        String::new()
+    if !facts.has_log() {
+        return String::new();
     }
+    let why = lacks(&format!("the {part} in Mondo's log"), found);
+    format!(" ({why})")
 }
 
 /// Collects what isn't known, and where in the layout it would be.
@@ -39,10 +40,11 @@ struct Unknown {
 }
 
 impl Unknown {
+    /// Two texts can be about the same path, which is then listed once.
     fn add(&mut self, paths: impl IntoIterator<Item = String>, text: String) {
-        for p in paths {
-            if !self.paths.contains(&p) {
-                self.paths.push(p);
+        for path in paths {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
             }
         }
         self.texts.push(text);
@@ -51,17 +53,21 @@ impl Unknown {
 
 /// SECTION is the layout's `boot`, MOUNTS its `storage.mounts`.
 pub(super) fn plan(work: &mut Work<'_>, section: &Value, mounts: &[Value]) {
+    // autorewritten
     let mut out = Unknown::default();
-    let facts = work.facts;
     files(work, section, &mut out);
     mounted(work, mounts, &mut out);
     swaps(work, &mut out);
     full(work, &mut out);
     clusters(work, &mut out);
-    copies(facts, section, &mut out);
+    copies(work.facts, section, &mut out);
     if out.texts.is_empty() {
         return;
     }
+    let from = (
+        Whence::File,
+        "the files and parts of the log that are named",
+    );
     let words = Words {
         what: format!("not known: {}", out.texts.join("; ")),
         why: "nothing else in the backup says it".into(),
@@ -70,10 +76,6 @@ pub(super) fn plan(work: &mut Work<'_>, section: &Value, mounts: &[Value]) {
             .into(),
         ..Words::default()
     };
-    let from = (
-        Whence::File,
-        "the files and parts of the log that are named",
-    );
     work.marks.left_out("not_known", out.paths, from, words);
 }
 

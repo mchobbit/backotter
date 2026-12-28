@@ -35,17 +35,19 @@ struct Id {
     by_hint: bool,
 }
 
+/// The restored system's number for E's name, or else star's.
 fn id_of(e: &AclEntry, ids: &Ids) -> Option<Id> {
+    // autorewritten
     let who = e.who.as_deref()?;
     let known = match e.tag {
         AclTag::User => ids.user(who),
         AclTag::Group => ids.group(who),
         _ => None,
     };
-    let given = |id, by_hint| Id { id, by_hint };
-    known
-        .map(|id| given(id, false))
-        .or_else(|| e.hint.map(|id| given(id, true)))
+    Some(Id {
+        id: known.or(e.hint)?,
+        by_hint: known.is_none(),
+    })
 }
 
 /// The names for which only star's own number was there.
@@ -53,8 +55,8 @@ pub fn hinted<'a>(entries: &'a [AclEntry], ids: &Ids) -> Vec<(&'a [u8], u32)> {
     entries
         .iter()
         .filter_map(|e| {
-            let id = id_of(e, ids).filter(|i| i.by_hint)?;
-            Some((e.who.as_deref()?, id.id))
+            let Id { id, by_hint } = id_of(e, ids)?;
+            by_hint.then_some((e.who.as_deref()?, id))
         })
         .collect()
 }

@@ -52,145 +52,225 @@ const CONTAINERS: &[&str] = &[
 /// file system stays in `content` too: load makes it anew, empty, for the line
 /// fstab may have for it.  What load would refuse, or look for more in, is in
 /// the mark alone.  `storage.topology`, a text for people, stays the dump's.
-#[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
+    // autorewritten
     let devs = coverage::devices(layout);
     let out = Out::of(layout, &devs, setup);
-    let gone: BTreeSet<&str> = devs
-        .iter()
-        .filter(|d| out.gone(d))
-        .map(|d| d.name.as_str())
-        .collect();
-    let gone = |dev: Option<&str>| dev.is_some_and(|d| gone.contains(d));
-    let left = |dev: Option<&str>| dev.is_some_and(|d| out.devices.contains(d));
-    let mounted = |m: &Value| {
-        let dev = m.get_str("device");
-        let hint = m.str_at(&["mount", "device"]);
-        out.mount(m.get_str("fstype"), m.get_str("source"), dev.or(hint))
-    };
+    let cut = Cut::of(&devs, &out);
     let mut l = layout.clone();
     if let Value::Obj(top) = &mut l {
         top.retain(|(k, _)| k != blank::MARK);
     }
     let list = not_in_backup(layout, &devs, &out, setup);
-    if let Some(storage) = l.at_mut(&["storage"]).filter(|_| !list.is_empty()) {
-        storage.put("left_out", list);
+    if !list.is_empty() {
+        if let Some(storage) = l.get_mut("storage") {
+            storage.put("left_out", list);
+        }
     }
     // `/` stays in the tree whatever the config says (`drop_left_out`).
-    let mut sources = layout.arr_at(SOURCES).iter();
-    if sources.any(|s| s.get_str("path") == Some("/") && mounted(s)) {
+    let root_left = |s: &Value| s.get_str("path") == Some("/") && cut.left_mount(s);
+    if layout.arr_at(SOURCES).iter().any(root_left) {
         return l;
     }
-    drop_from(&mut l, SOURCES, &mounted);
-    drop_from(&mut l, &["storage", "mounts"], &mounted);
-    for at in [SWAPS, HEADERS] {
-        drop_from(&mut l, at, &|x| left(x.get_str("device")));
-    }
-    drop_from(&mut l, &["boot", "esps"], &|e| {
-        left(e.get_str("device")) && e.get_str("mounted_at").is_some()
-    });
-    let shut = |d: &mut Value| {
-        let dev = devs.iter().find(|x| d.get_str("name") == Some(&x.name));
-        let Some(dev) = dev else {
-            return;
-        };
-        let is_left = left(Some(&dev.name));
-        if is_left || coverage::unnamed(dev, &devs) {
-            d.put("left_out", Value::from(true));
-            // (Firmware RAID's, on each of its disks: load stops at a table
-            // without partitions.)
-            if d.arr_at(&["partitions"]).is_empty() && d.get("partition_table").is_some() {
-                d.put("partition_table", Value::Null);
-            }
-        }
-        if is_left {
-            drop_from(d, &["mounted_at"], &|_| true);
-            let ty = dev.fstype.as_deref();
-            if ty.is_some_and(|t| CONTAINERS.contains(&t))
-                || coverage::raid_member(&dev.name, &devs)
-            {
-                hide(d);
-            }
-        }
-        drop_from(d, &["holders"], &|h| gone(h.as_str()));
-    };
-    for at in DEVICES.map(|k| ["storage", k]) {
-        drop_from(&mut l, &at, &|d| gone(d.get_str("name")));
-        for d in each(&mut l, &at) {
-            shut(d);
-            each(d, &["partitions"]).for_each(shut);
-        }
-    }
-    drop_from(&mut l, &["storage", "xfs_external_logs"], &|x| {
-        gone(x.get_str("filesystem_device"))
-    });
-    for at in [
-        &["storage", "fstab"][..],
-        &["storage", "crypttab"],
-        &["storage", "dmcrypt", "entries"],
-    ] {
-        let of_gone = each(&mut l, at).filter(|e| gone(e.get_str("resolves_to")));
-        of_gone.for_each(|e| e.put("resolves_to", Value::Null));
-    }
-    // A volume group goes with its physical volumes, a pool with its devices.
-    drop_from(&mut l, GROUPS, &|g| {
-        let pvs = g.arr_at(&["physical_volumes"]).iter();
-        let mut on = pvs.filter_map(|p| p.get_str("device")).peekable();
-        on.peek().is_some() && on.all(|d| left(Some(d)))
-    });
-    let pool_out = |p: &Value| {
-        let on = p.arr_at(&["member_devices"]);
-        let has = |dev: &String| on.iter().any(|d| d.as_str() == Some(dev));
-        let it = |q: &LabelPool| p.get_str("name") == Some(&q.name) && q.on.iter().all(has);
-        out.labels.iter().any(it)
-    };
-    drop_from(&mut l, LABELS, &pool_out);
-    for at in [POOLS, DATASETS] {
-        let name = |v: &Value| v.get_str("name").map(|n| pool_of(n).to_string());
-        drop_from(&mut l, at, &|v| {
-            name(v).is_some_and(|n| out.pools.contains(&n))
-        });
-    }
-    if let Some(Value::Obj(cache)) = l.at_mut(&["storage", "zfs", "zpool_cache"]) {
-        cache.retain(|(n, _)| !out.pools.contains(n));
-    }
-    for d in each(&mut l, DATASETS) {
-        let is_left = d.get_str("name").is_some_and(|n| out.dataset(n));
-        if is_left && d.get_str("mounted") == Some("yes") {
-            d.put("mounted", "no");
-        }
-    }
-    drop_from(&mut l, BTRFS, &|f| {
-        f.arr_at(&["devices"]).iter().any(|d| gone(d.as_str()))
-    });
-    each(&mut l, BTRFS)
-        .filter(|f| f.arr_at(&["devices"]).iter().any(|d| left(d.as_str())))
-        .for_each(unmounted);
+    cut.uses(&mut l);
+    cut.devices(&mut l);
+    cut.lvm(&mut l);
+    cut.zfs(&mut l);
+    cut.btrfs(&mut l);
     // (The dump names firmware RAID in one.)
     drop_from(&mut l, &["warnings"], &|w| {
-        gone(w.as_str().and_then(|w| w.split(' ').next()))
+        cut.is_gone(w.as_str().and_then(|w| w.split(' ').next()))
     });
     let mut l = without_refused(l, &out);
-    // Load doesn't refuse the layout any more for what isn't in it.
-    let refused = load::refusals_warned(&l);
-    let mut over = load::refusals_warned(layout);
-    over.retain(|w| !refused.contains(w));
-    let pools = layout.arr_at(LABELS).iter().filter(|p| pool_out(p));
-    let pools: Vec<&Value> = pools.collect();
-    let old = labels_taken(layout).into_iter().flatten();
-    let old: Vec<_> = old.filter(|t| left(Some(&t.dev))).collect();
-    let is_over = |w: Option<&str>| {
-        w.is_some_and(|w| {
+    cut.warnings(&mut l, layout);
+    l
+}
+
+/// Takes what setup left out from a layout, a part of it at a time.
+struct Cut<'a> {
+    devs: &'a [Dev],
+    out: &'a Out<'a>,
+    /// Those of `out.devices` that are only there while something else left
+    /// out is open.  The others stay, marked.
+    gone: BTreeSet<&'a str>,
+}
+
+impl<'a> Cut<'a> {
+    fn of(devs: &'a [Dev], out: &'a Out<'a>) -> Self {
+        let gone = devs.iter().filter(|d| out.gone(d));
+        let gone = gone.map(|d| d.name.as_str()).collect();
+        Cut { devs, out, gone }
+    }
+
+    /// Whether device NAME is left out, gone or not.
+    fn is_left(&self, name: Option<&str>) -> bool {
+        name.is_some_and(|n| self.out.devices.contains(n))
+    }
+
+    /// Whether device NAME is only there while something left out is open.
+    fn is_gone(&self, name: Option<&str>) -> bool {
+        name.is_some_and(|n| self.gone.contains(n))
+    }
+
+    /// Whether M, a mount or a backup source, is of something left out.
+    fn left_mount(&self, m: &Value) -> bool {
+        let hinted = m.str_at(&["mount", "device"]);
+        let dev = m.get_str("device").or(hinted);
+        self.out
+            .mount(m.get_str("fstype"), m.get_str("source"), dev)
+    }
+
+    /// Whether P, a pool by its labels, is left out: another may have its
+    /// name, on other devices.
+    fn left_pool(&self, p: &Value) -> bool {
+        let on = p.arr_at(&["member_devices"]);
+        let has = |dev: &String| on.iter().any(|d| d.as_str() == Some(dev));
+        let same = |q: &LabelPool| p.get_str("name") == Some(&q.name) && q.on.iter().all(has);
+        self.out.labels.iter().any(same)
+    }
+
+    /// What the system does with it, and its LUKS headers, which the snapshot
+    /// hasn't then.
+    fn uses(&self, l: &mut Value) {
+        // autorewritten
+        for at in [SOURCES, &["storage", "mounts"]] {
+            drop_from(l, at, &|m| self.left_mount(m));
+        }
+        for at in [SWAPS, HEADERS] {
+            drop_from(l, at, &|x| self.is_left(x.get_str("device")));
+        }
+        // (One that nothing mounts stays, as setup saw it.)
+        drop_from(l, &["boot", "esps"], &|e| {
+            self.is_left(e.get_str("device")) && e.get_str("mounted_at").is_some()
+        });
+        drop_from(l, &["storage", "xfs_external_logs"], &|x| {
+            self.is_gone(x.get_str("filesystem_device"))
+        });
+        // (The line stays: it is in the file all the same.)
+        for at in [
+            &["storage", "fstab"][..],
+            &["storage", "crypttab"],
+            &["storage", "dmcrypt", "entries"],
+        ] {
+            for line in each(l, at) {
+                if self.is_gone(line.get_str("resolves_to")) {
+                    line.put("resolves_to", Value::Null);
+                }
+            }
+        }
+    }
+
+    /// The devices, and the partitions of those that stay.
+    fn devices(&self, l: &mut Value) {
+        for at in DEVICES.map(|k| ["storage", k]) {
+            drop_from(l, &at, &|d| self.is_gone(d.get_str("name")));
+            for d in each(l, &at) {
+                self.shut(d);
+                each(d, &["partitions"]).for_each(|p| self.shut(p));
+            }
+        }
+    }
+
+    /// Device D as if nothing left out were open on it; if it isn't in the
+    /// backup itself, marked and as if nothing had it mounted.
+    fn shut(&self, d: &mut Value) {
+        // autorewritten
+        let is = |x: &&Dev| d.get_str("name") == Some(&x.name);
+        let Some(dev) = self.devs.iter().find(is) else {
+            return;
+        };
+        drop_from(d, &["holders"], &|h| self.is_gone(h.as_str()));
+        let left = self.is_left(Some(&dev.name));
+        if !left && !coverage::unnamed(dev, self.devs) {
+            return;
+        }
+        d.put("left_out", true);
+        // (Firmware RAID's, on each of its disks: load stops at a table
+        // without partitions.)
+        if d.arr_at(&["partitions"]).is_empty() && d.get("partition_table").is_some() {
+            d.put("partition_table", Value::Null);
+        }
+        if !left {
+            return;
+        }
+        drop_from(d, &["mounted_at"], &|_| true);
+        let ty = dev.fstype.as_deref();
+        if ty.is_some_and(|t| CONTAINERS.contains(&t))
+            || coverage::raid_member(&dev.name, self.devs)
+        {
+            hide(d);
+        }
+    }
+
+    /// A volume group goes with its physical volumes, once all of them that
+    /// the dump found are left out.
+    fn lvm(&self, l: &mut Value) {
+        drop_from(l, GROUPS, &|g| {
+            let pvs = g.arr_at(&["physical_volumes"]).iter();
+            let mut on = pvs.filter_map(|p| p.get_str("device")).peekable();
+            on.peek().is_some() && on.all(|d| self.is_left(Some(d)))
+        });
+    }
+
+    /// A pool goes with its datasets; a left-out dataset of one that stays is
+    /// as if nothing had it mounted.
+    fn zfs(&self, l: &mut Value) {
+        // autorewritten
+        let pools = &self.out.pools;
+        drop_from(l, LABELS, &|p| self.left_pool(p));
+        for at in [POOLS, DATASETS] {
+            drop_from(l, at, &|x| {
+                x.get_str("name")
+                    .is_some_and(|n| pools.contains(pool_of(n)))
+            });
+        }
+        if let Some(Value::Obj(cache)) = l.at_mut(&["storage", "zfs", "zpool_cache"]) {
+            cache.retain(|(name, _)| !pools.contains(name));
+        }
+        for d in each(l, DATASETS) {
+            let left = d.get_str("name").is_some_and(|n| self.out.dataset(n));
+            if left && d.get_str("mounted") == Some("yes") {
+                d.put("mounted", "no");
+            }
+        }
+    }
+
+    /// A btrfs goes with any device of it that is gone, and is as if nothing
+    /// had it mounted with any that is left out.
+    fn btrfs(&self, l: &mut Value) {
+        let on = |f: &Value, is: &dyn Fn(Option<&str>) -> bool| {
+            f.arr_at(&["devices"]).iter().any(|d| is(d.as_str()))
+        };
+        drop_from(l, BTRFS, &|f| on(f, &|d| self.is_gone(d)));
+        each(l, BTRFS)
+            .filter(|f| on(f, &|d| self.is_left(d)))
+            .for_each(unmounted);
+    }
+
+    /// What the dump, LAYOUT, warned of and said load refuses, and no longer
+    /// holds of L, what is kept of it.
+    fn warnings(&self, l: &mut Value, layout: &Value) {
+        // autorewritten
+        // Load doesn't refuse the layout any more for what isn't in it.
+        let still = load::refusals_warned(l);
+        let mut over = load::refusals_warned(layout);
+        over.retain(|w| !still.contains(w));
+        // (By LAYOUT's labels: L has none of these pools any more.)
+        let labels = layout.arr_at(LABELS).iter();
+        let pools: Vec<&Value> = labels.filter(|p| self.left_pool(p)).collect();
+        let taken = labels_taken(layout).into_iter().flatten();
+        let taken = taken.filter(|t| self.is_left(Some(&t.dev)));
+        let taken: Vec<String> = taken.map(|t| format!("ZFS: {}", t.why)).collect();
+        let is_over = |w: &str| {
             over.iter().any(|o| o == w)
                 || pools.iter().any(|p| warns_of_unimported_pool(w, p))
-                || old.iter().any(|t| w.starts_with(&format!("ZFS: {}", t.why)))
-        })
-    };
-    drop_from(&mut l, &["warnings"], &|w| is_over(w.as_str()));
-    drop_from(&mut l, &["restore_refused"], &|r| {
-        is_over(r.get_str("text"))
-    });
-    l
+                || taken.iter().any(|t| w.starts_with(t))
+        };
+        drop_from(l, &["warnings"], &|w| w.as_str().is_some_and(is_over));
+        drop_from(l, &["restore_refused"], &|r| {
+            r.get_str("text").is_some_and(is_over)
+        });
+    }
 }
 
 /// What isn't in the backup, in words: what setup left out, by its device

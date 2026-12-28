@@ -3246,7 +3246,10 @@ the system's key files (crypttab's for the root) may hold the container's
 passphrase.  LUKS1 has `other_iterations` where the file's slot is the first
 active one, whose count `keyslot_iterations` is: the PBKDF2 count of the
 passphrase's slot, taken as the first other active one that no `key_files`
-entry opened, else the first other one.
+entry opened, else the first other one.  Since 2026-12-28 crypttab's record
+has it too, by the same rule, but never the count of a slot clevis holds
+(luksmeta, in the header's gap), nor one under 100000, a random key's, unless
+the key file's own is lower still: absent where no other is left.
 
 ### A GELI key file behind a link (2026-12-21)
 

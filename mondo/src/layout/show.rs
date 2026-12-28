@@ -9,7 +9,6 @@ use crate::entry::show;
 use crate::json::Value;
 use crate::render::plain;
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::io::{self, Write};
 
 /// LAYOUT, its open points and notes; with JUDGED the edits too, and the open
@@ -323,139 +322,163 @@ struct Page<'a> {
     layout: &'a Value,
     /// How well restores of this system are tested.
     grade: Option<&'a str>,
+    /// The paths of the values that are guesses.
     guessed: BTreeSet<&'a str>,
 }
 
 impl Page<'_> {
-    /// ` ?` for a value that is a guess.
-    fn mark(&self, paths: &[String]) -> &'static str {
-        let any = paths.iter().any(|p| self.guessed.contains(p.as_str()));
-        if any { " ?" } else { "" }
-    }
-
     fn head(&self, out: &mut dyn Write) -> io::Result<()> {
-        let l = self.layout;
-        let get = |path: &[&str]| l.str_at(path).map(plain);
+        // autorewritten
+        let get = |path: &[&str]| self.layout.str_at(path).map(plain);
         let host = get(&["host", "hostname"]).unwrap_or_else(|| "a machine without a name".into());
-        let os = || {
-            let (id, version) = (get(&["os", "id"]), get(&["os", "version_id"]));
-            format!("{} {}", id.unwrap_or_default(), version.unwrap_or_default())
-        };
-        let os = get(&["mondo", "backup", "system"]).unwrap_or_else(os);
-        let mut line = format!("Backup of {host}: {}", os.trim_end());
-        if let Some(made) = get(&["mondo", "backup", "made"]) {
-            let _ = write!(line, ", made {made}");
-        }
+        let system = get(&["mondo", "backup", "system"]).unwrap_or_else(|| {
+            let os = |key| get(&["os", key]).unwrap_or_default();
+            format!("{} {}", os("id"), os("version_id"))
+        });
+        let made = get(&["mondo", "backup", "made"]);
+        let made = made.map_or(String::new(), |m| format!(", made {m}"));
+        let line = format!("Backup of {host}: {}{made}", system.trim_end());
         wrap(out, "", "  ", &line)?;
         if let Some(grade) = self.grade {
             wrap(out, "", "", &plain(grade))?;
         }
-        let uefi = l.str_at(&["firmware", "mode"]) == Some("uefi");
-        let shim = l.bool_at(&["boot", "loader", "via_shim"]) == Some(true);
-        let mode = if uefi { "UEFI" } else { "BIOS" };
-        let how = if shim { "GRUB through shim" } else { "GRUB" };
+        let mode = match self.layout.str_at(&["firmware", "mode"]) {
+            Some("uefi") => "UEFI",
+            _ => "BIOS",
+        };
+        let how = match self.layout.bool_at(&["boot", "loader", "via_shim"]) {
+            Some(true) => "GRUB through shim",
+            _ => "GRUB",
+        };
         writeln!(out, "{mode}, {how}")
     }
 
     fn disks(&self, out: &mut dyn Write) -> io::Result<()> {
-        for (i, d) in self.layout.arr_at(&["storage", "disks"]).iter().enumerate() {
-            let at = format!("/storage/disks/{i}");
-            let sector = d.get_u64("logical_sector_size").unwrap_or(512);
-            let gpt = d.str_at(&["partition_table", "type"]) == Some("gpt");
-            let size = size(d.get_u64("size_bytes").unwrap_or(0));
-            let of_size = self.mark(&[format!("{at}/size_bytes")]);
-            let table = if gpt { "GPT" } else { "MBR" };
-            let of_table = self.mark(&[format!("{at}/partition_table/type")]);
-            let mut more = String::new();
-            if sector != 512 {
-                more = format!(", {sector}-byte sectors");
-            }
-            let boot = d.get("boot_code").is_some_and(|b| !b.is_null());
-            if boot {
-                more.push_str(", starts the machine");
-            }
-            let name = plain(d.get_str("name").unwrap_or("?"));
-            writeln!(
-                out,
-                "\nDisk {name}, {size}{of_size}, {table}{of_table}{more}"
-            )?;
-            let mut rows = Vec::new();
-            for (j, p) in d.arr_at(&["partitions"]).iter().enumerate() {
-                let at = format!("{at}/partitions/{j}");
-                let bytes = p.get_u64("sectors").unwrap_or(0).saturating_mul(sector);
-                let places = [format!("{at}/start_lba"), format!("{at}/sectors")];
-                let kind = p.get_str("type").unwrap_or("?");
-                let of_kind = self.mark(&[format!("{at}/type")]);
-                rows.push(self.row(p, &at, bytes, self.mark(&places), |_| {
-                    format!("{}{of_kind}", type_name(kind))
-                }));
-            }
-            table_of(&rows, out)?;
+        let disks = self.layout.arr_at(&["storage", "disks"]);
+        for (i, d) in disks.iter().enumerate() {
+            self.disk(d, &format!("/storage/disks/{i}"), out)?;
         }
         Ok(())
     }
 
+    /// The disk D, which is AT this path of the layout, and its partitions.
+    fn disk(&self, d: &Value, at: &str, out: &mut dyn Write) -> io::Result<()> {
+        // autorewritten
+        let bytes = d.get_u64("size_bytes").unwrap_or(0);
+        let size = marked(size(bytes), self.guess(at, "size_bytes"));
+        let table = match d.str_at(&["partition_table", "type"]) {
+            Some("gpt") => "GPT",
+            _ => "MBR",
+        };
+        let table = marked(table.into(), self.guess(at, "partition_table/type"));
+        let sector = d.get_u64("logical_sector_size").unwrap_or(512);
+        let sectors = match sector {
+            512 => String::new(),
+            n => format!(", {n}-byte sectors"),
+        };
+        let starts = match d.get("boot_code") {
+            None | Some(Value::Null) => "",
+            Some(_) => ", starts the machine",
+        };
+        let name = plain(name_of(d));
+        writeln!(out, "\nDisk {name}, {size}, {table}{sectors}{starts}")?;
+
+        let partitions = d.arr_at(&["partitions"]).iter().enumerate();
+        let row = |(j, p)| self.partition(p, &format!("{at}/partitions/{j}"), sector);
+        table_of(&partitions.map(row).collect::<Vec<_>>(), out)
+    }
+
+    /// The row of the partition P on a disk with sectors of SECTOR bytes.
+    fn partition(&self, p: &Value, at: &str, sector: u64) -> [String; 6] {
+        // autorewritten
+        let bytes = p.get_u64("sectors").unwrap_or(0).saturating_mul(sector);
+        let guess = self.guess(at, "start_lba") || self.guess(at, "sectors");
+        let kind = type_name(p.get_str("type").unwrap_or("?"));
+        let [fs, files, uuid] = self.content(p, at);
+        [
+            plain(name_of(p)),
+            marked(size(bytes), guess),
+            marked(kind, self.guess(at, "type")),
+            fs,
+            files,
+            uuid,
+        ]
+    }
+
     fn volumes(&self, out: &mut dyn Write) -> io::Result<()> {
-        let all = self.layout.arr_at(&["storage", "dm_devices"]);
-        if all.is_empty() {
+        // autorewritten
+        let volumes = self.layout.arr_at(&["storage", "dm_devices"]);
+        if volumes.is_empty() {
             return Ok(());
         }
         writeln!(out, "\nVolumes")?;
-        let mut rows = Vec::new();
-        for (k, d) in all.iter().enumerate() {
-            let at = format!("/storage/dm_devices/{k}");
-            let bytes = d.get_u64("size_bytes").unwrap_or(0);
-            let guess = self.guessed.iter().any(|g| g.ends_with("/logical_volumes"));
-            let mark = if guess { " ?" } else { "" };
-            let mut row = self.row(d, &at, bytes, mark, |d| {
-                let on = d.arr_at(&["slaves"]).iter().filter_map(Value::as_str);
-                format!("on {}", plain(&on.collect::<Vec<_>>().join(", ")))
-            });
-            let of = |key| d.str_at(&["dm", key]).unwrap_or("?");
-            row[0] = plain(&format!("{}/{}", of("vg"), of("lv")));
-            rows.push(row);
-        }
-        table_of(&rows, out)
+        // What is guessed is the whole list of a group, never one volume.
+        let guess = self.guessed.iter().any(|g| g.ends_with("/logical_volumes"));
+        let volumes = volumes.iter().enumerate();
+        let row = |(k, v)| self.volume(v, &format!("/storage/dm_devices/{k}"), guess);
+        table_of(&volumes.map(row).collect::<Vec<_>>(), out)
     }
 
-    /// Name, size, type, file system, mount point, UUID.
-    fn row(
-        &self,
-        d: &Value,
-        at: &str,
-        bytes: u64,
-        mark: &str,
-        kind: impl Fn(&Value) -> String,
-    ) -> [String; 6] {
-        let name = d.get_str("name").unwrap_or("?");
-        let content = d.get("content").filter(|c| !c.is_null());
-        let get = |key| content.and_then(|c| c.get_str(key)).map(plain);
-        let lines = self.layout.arr_at(&["storage", "fstab"]).iter();
-        let files = lines.filter(|l| l.get_str("resolves_to") == Some(name));
-        let files = files
-            .filter_map(|l| l.get_str("file"))
-            .filter(|f| f.starts_with('/'));
-        let files: Vec<String> = files.map(|f| show(f.as_bytes())).collect();
-        let of_uuid = self.mark(&[format!("{at}/content/uuid")]);
-        let fs = match get("type").as_deref() {
+    /// The row of the volume V; GUESS: its size is one.
+    fn volume(&self, v: &Value, at: &str, guess: bool) -> [String; 6] {
+        // autorewritten
+        let of = |key| v.str_at(&["dm", key]).unwrap_or("?");
+        let bytes = v.get_u64("size_bytes").unwrap_or(0);
+        let on = v.arr_at(&["slaves"]).iter().filter_map(Value::as_str);
+        let on = on.collect::<Vec<_>>().join(", ");
+        let [fs, files, uuid] = self.content(v, at);
+        [
+            plain(&format!("{}/{}", of("vg"), of("lv"))),
+            marked(size(bytes), guess),
+            plain(&format!("on {on}")),
+            fs,
+            files,
+            uuid,
+        ]
+    }
+
+    /// File system, mount points and UUID of D, a partition or a volume.
+    fn content(&self, d: &Value, at: &str) -> [String; 3] {
+        // autorewritten
+        let fs = match d.str_at(&["content", "type"]) {
             Some("LVM2_member") => "LVM".into(),
-            Some(t) => t.to_string(),
+            Some(fs) => plain(fs),
             None => "-".into(),
         };
+        let name = name_of(d);
+        let fstab = self.layout.arr_at(&["storage", "fstab"]).iter();
+        let files: Vec<String> = fstab
+            .filter(|line| line.get_str("resolves_to") == Some(name))
+            .filter_map(|line| line.get_str("file"))
+            .filter(|file| file.starts_with('/'))
+            .map(|file| show(file.as_bytes()))
+            .collect();
         let files = if files.is_empty() {
             "-".into()
         } else {
             files.join(", ")
         };
-        [
-            plain(name),
-            format!("{}{mark}", size(bytes)),
-            kind(d),
-            fs,
-            files,
-            get("uuid").map_or_else(|| "-".into(), |u| format!("{u}{of_uuid}")),
-        ]
+        let uuid = match d.str_at(&["content", "uuid"]) {
+            Some(uuid) => marked(plain(uuid), self.guess(at, "content/uuid")),
+            None => "-".into(),
+        };
+        [fs, files, uuid]
     }
+
+    /// Whether the value of KEY below the path AT is a guess.
+    fn guess(&self, at: &str, key: &str) -> bool {
+        self.guessed.contains(format!("{at}/{key}").as_str())
+    }
+}
+
+/// VALUE, with a ` ?` if it is a GUESS.
+fn marked(value: String, guess: bool) -> String {
+    if guess { value + " ?" } else { value }
+}
+
+/// As the layout has it: fstab's lines are found by it.
+fn name_of(d: &Value) -> &str {
+    d.get_str("name").unwrap_or("?")
 }
 
 /// fdisk's name of the types that are usual; else the type itself.

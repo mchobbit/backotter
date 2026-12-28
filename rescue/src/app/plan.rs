@@ -339,32 +339,7 @@ impl Lack {
     }
 }
 
-/// How far a disk may differ before the screens stop offering a change by
-/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
-/// up to this, an offer; beyond it, the user's decision (smaller) or the
-/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
-pub const OFFER_PCT: f64 = 10.0;
-
-/// The verdicts this knows (holt-json.md, "Disks of another size").
-pub const VERDICTS: &[&str] = &[
-    "same",
-    "smaller_slack",
-    "smaller",
-    "bigger",
-    "data_wont_fit",
-    "cant_resize",
-    "beyond_limit",
-];
-
-fn f64_of(v: &Value, k: &str) -> Option<f64> {
-    match v.get(k)? {
-        Value::Float(f) => Some(*f),
-        Value::UInt(u) => Some(*u as f64),
-        Value::Int(i) => Some(*i as f64),
-        _ => None,
-    }
-}
-
+/// An old disk's largest partition: the one a change of size is of.
 #[derive(Clone, Debug, Default)]
 pub struct Largest {
     pub partition: Option<String>,
@@ -387,6 +362,7 @@ pub struct Source {
     pub largest: Option<Largest>,
 }
 
+/// Something the probes find on a disk of this computer.
 #[derive(Clone, Debug, Default)]
 pub struct Content {
     pub dev: String,
@@ -413,8 +389,8 @@ pub struct Size {
     pub data_fits: Option<bool>,
     pub reason: Option<String>,
     pub why: Option<String>,
-    /// `grow.to_bytes` where `grow.possible`: the largest partition's size
-    /// with `--fit SRC=fill` (RT10n).
+    /// `grow.to_bytes` where it is possible: the largest partition's size with
+    /// `--fit SRC=fill` (RT10n).
     pub grow_to: Option<u64>,
     /// `grow.why` where it isn't possible: bko-holt's reason.
     pub grow_why: Option<String>,
@@ -439,9 +415,10 @@ impl Size {
     /// Whether the data has the room to spare that bko-holt wants.  A btrfs that
     /// its dump measured may shrink without.
     pub fn is_roomy(&self) -> bool {
-        self.needed_bytes
-            .zip(self.most_bytes)
-            .is_none_or(|(need, most)| need <= most)
+        match (self.needed_bytes, self.most_bytes) {
+            (Some(needed), Some(most)) => needed <= most,
+            _ => true,
+        }
     }
 }
 
@@ -469,9 +446,10 @@ impl Disk {
     /// What `--map` and `--erase` name it by: its most stable link, else
     /// its path (holt-json.md, `by_id`).
     pub fn arg(&self) -> String {
-        self.by_id.clone().unwrap_or_else(|| self.path.clone())
+        self.by_id.as_ref().unwrap_or(&self.path).clone()
     }
 
+    /// Its verdict for old disk `source`.
     pub fn size_for(&self, source: &str) -> Option<&Size> {
         self.sizes.iter().find(|s| s.source == source)
     }
@@ -484,6 +462,7 @@ pub struct Pair {
     pub target: Option<Target>,
 }
 
+/// The disk of this computer an old disk goes to.
 #[derive(Clone, Debug, Default)]
 pub struct Target {
     pub node: String,
@@ -493,6 +472,8 @@ pub struct Target {
     pub writes: Vec<String>,
 }
 
+/// A question the Passphrases screen asks: the containers (or encryption
+/// roots) that one passphrase or key file opens.
 #[derive(Clone, Debug, Default)]
 pub struct Key {
     pub group: String,
@@ -507,6 +488,7 @@ pub struct Key {
     pub max_bytes: u64,
 }
 
+/// A mount point whose filesystem may be made as another type.
 #[derive(Clone, Debug, Default)]
 pub struct Reformat {
     pub mount: String,
@@ -515,6 +497,7 @@ pub struct Reformat {
     pub to: Vec<(String, Option<String>)>,
 }
 
+/// `fit[]`: a disk whose partitions this plan changes to fit its target.
 #[derive(Clone, Debug, Default)]
 pub struct Fitted {
     pub disk: String,
@@ -562,6 +545,32 @@ pub struct PlanCmd {
     pub path: Option<String>,
     pub dev: Option<String>,
     pub stdin_bytes: Option<u64>,
+}
+
+/// How far a disk may differ before the screens stop offering a change by
+/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
+/// up to this, an offer; beyond it, the user's decision (smaller) or the
+/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
+pub const OFFER_PCT: f64 = 10.0;
+
+/// The verdicts this knows (holt-json.md, "Disks of another size").
+pub const VERDICTS: &[&str] = &[
+    "same",
+    "smaller_slack",
+    "smaller",
+    "bigger",
+    "data_wont_fit",
+    "cant_resize",
+    "beyond_limit",
+];
+
+fn f64_of(v: &Value, k: &str) -> Option<f64> {
+    match v.get(k)? {
+        Value::Float(f) => Some(*f),
+        Value::UInt(u) => Some(*u as f64),
+        Value::Int(i) => Some(*i as f64),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, Default)]

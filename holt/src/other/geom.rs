@@ -23,7 +23,13 @@ struct Provider<'a> {
 /// CONFTXT has no such provider.  (A mirror is there under each of its disks:
 /// the first.)
 fn stack<'a>(conftxt: &'a str, name: &str) -> Vec<Provider<'a>> {
+    stacks(conftxt, name).into_iter().next().unwrap_or_default()
+}
+
+/// `stack`, under each of the disks.
+fn stacks<'a>(conftxt: &'a str, name: &str) -> Vec<Vec<Provider<'a>>> {
     let mut at: Vec<Provider<'a>> = Vec::new();
+    let mut found = Vec::new();
     for l in conftxt.lines() {
         let w: Vec<&str> = l.split_whitespace().collect();
         let (Some(Ok(depth)), Some(class), Some(n)) =
@@ -41,11 +47,10 @@ fn stack<'a>(conftxt: &'a str, name: &str) -> Vec<Provider<'a>> {
                 .and_then(|i| w.get(i + 1).copied()),
         });
         if *n == name {
-            at.reverse();
-            return at;
+            found.push(at.iter().rev().cloned().collect());
         }
     }
-    Vec::new()
+    found
 }
 
 /// The provider that SPEC, a label (/dev/ufs/X, /dev/ufsid/X, /dev/label/X),
@@ -101,6 +106,9 @@ fn unmade(stack: &[Provider<'_>]) -> Option<String> {
     })
 }
 
+/// The file systems of a CD or DVD.
+const CD_TYPES: [&str; 2] = ["cd9660", "udf"];
+
 /// The /dev name of the device spec SPEC, where a disk may hold it: not a
 /// memory disk's, a CD's or a FUSE file system's.
 fn provider(spec: &str) -> Option<&str> {
@@ -120,6 +128,8 @@ pub(super) struct Unplaced {
     pub spec: String,
     /// What the device is: "a gmirror(8) volume".
     pub what: String,
+    /// The providers under it, on every disk of it: ada0p3, ada0, ada1p3...
+    pub under: Vec<String>,
 }
 
 /// Each of MOUNTS (`mount -p`'s) that stands on something the dump has on no
@@ -131,7 +141,7 @@ pub(super) fn unplaced(
 ) -> Vec<Unplaced> {
     let left: Vec<(&FstabEntry, &str)> = mounts
         .iter()
-        .filter(|m| !known(&m.spec))
+        .filter(|m| !known(&m.spec) && !CD_TYPES.contains(&m.vfstype.as_str()))
         .filter_map(|m| Some((m, provider(&m.spec)?)))
         .collect();
     if left.is_empty() {
@@ -148,10 +158,14 @@ pub(super) fn unplaced(
             let volume = m.vfstype == "ufs"
                 && p.starts_with("zvol/")
                 && on.first().is_none_or(|v| v.class == "ZFS::ZVOL");
-            if volume || on.last().is_some_and(|d| d.class == "MD") {
+            // (A CD by its label too.)
+            let other = |d: &Provider<'_>| d.class == "MD" || provider(&format!("/dev/{}", d.name)).is_none();
+            if volume || on.last().is_some_and(other) {
                 return None;
             }
+            let under = stacks(&conftxt, p).into_iter().flat_map(|s| s.into_iter().skip(1));
             Some(Unplaced {
+                under: under.map(|p| p.name.to_string()).collect(),
                 file: m.file.clone(),
                 spec: m.spec.clone(),
                 what: unmade(&on)
@@ -234,6 +248,11 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
             let ty = c.get_str("type")?;
             let files = ty == "ufs" || ty == "vfat" && !crate::load::unbacked::is_esp(d);
             let ours = shut || known && files;
+            // (On a mirror's disk, its UFS is the mirror's: `unplaced`.)
+            let holds = |m: &Value| m.arr_at(&["stands_on"]).iter().any(|x| x.as_str() == Some(dev));
+            if mounts.iter().any(holds) {
+                return None;
+            }
             let of_dev = |m: &&Value| m.get_str("device") == Some(dev);
             let mut at = mounts.iter().filter(of_dev).filter_map(|m| m.get_str("target"));
             let covered = mounts.iter().any(|m| of_dev(&m));
@@ -278,16 +297,18 @@ pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
     }
 }
 
-/// Whether FILE is mounted at every start: an fstab line without noauto.
-fn at_start(fstab: &[Value], file: &str) -> bool {
-    fstab.iter().any(|e| {
-        e.get_str("file") == Some(file)
-            && !e
-                .get_str("options")
-                .unwrap_or_default()
-                .split(',')
-                .any(|o| o == "noauto")
-    })
+/// Whether E, a line of fstab, has the option NAME.
+fn has_option(e: &Value, name: &str) -> bool {
+    let options = e.get_str("options").unwrap_or_default();
+    options.split(',').any(|o| o == name)
+}
+
+/// Whether FILE is mounted at every start (an fstab line without noauto), and
+/// then whether the start stops where that fails (no failok).
+fn at_start(fstab: &[Value], file: &str) -> Option<bool> {
+    let mut lines = fstab.iter().filter(|e| e.get_str("file") == Some(file));
+    let line = lines.find(|e| !has_option(e, "noauto"))?;
+    Some(!has_option(line, "failok"))
 }
 
 /// `dump`'s warnings of the `unplaced`, with FSTAB as the dump has it.
@@ -298,7 +319,7 @@ pub(super) fn warn_unplaced(sys: &Sys, unplaced: &[Unplaced], fstab: &Value) {
         let name = u.spec.trim_start_matches("/dev/");
         if u.file == "/" {
             sys.warn_refused(format!("{what}: bko-holt load can't make that again and refuses this layout, so this backup can't bring the system back onto new disks (its files can be restored by hand)"), None);
-        } else if at_start(fstab, &u.file) {
+        } else if at_start(fstab, &u.file).is_some() {
             sys.warn_refused(format!("{what}: bko-holt load can't make that again and refuses this layout unless given --accept-empty {name}, which restores the files of {} into the file system above it", u.file), Some("--accept-empty"));
         } else {
             sys.warn(format!("{what}: bko-holt load doesn't make that again; what the backup has of {} goes into the file system above it", u.file));
@@ -327,20 +348,31 @@ impl crate::load::commands::Builder<'_> {
             let name = spec.trim_start_matches("/dev/");
             names.push(name.to_string());
             let root = file == "/";
-            if !root && !at_start(&fstab, file) {
+            let stops = at_start(&fstab, file);
+            if !root && stops.is_none() {
                 self.notes.push(format!("WARNING: {file} was mounted from {spec}, {what}: load doesn't make that again, and what the backup has of {file} goes into the file system above it"));
                 continue;
             }
             if !root && self.opts.accept_empty.iter().any(|a| a == name) {
                 self.accepted.insert(name.to_string());
-                self.notes.push(format!("--accept-empty: {spec} isn't made again: what the backup has under {file} is restored into the filesystem above; the restored fstab still names it, so make it (or take the line out) before booting the restored system, which stops in single-user mode otherwise"));
+                let otherwise = if stops == Some(true) {
+                    "stops in single-user mode otherwise"
+                } else {
+                    "starts without it otherwise (failok)"
+                };
+                self.notes.push(format!("--accept-empty: {spec} isn't made again: what the backup has under {file} is restored into the filesystem above; the restored fstab still names it, so make it (or take the line out) before booting the restored system, which {otherwise}"));
                 continue;
             }
             let way = if root {
                 "; / can't be left out, so no flag allows this".to_string()
             } else {
+                let then = if stops == Some(true) {
+                    "stop at that line of its fstab"
+                } else {
+                    "start without that mount (failok)"
+                };
                 format!(
-                    "; its files would go into the filesystem above, and the restored system would stop at that line of its fstab. Move those files to a filesystem on a partition of a GPT or an MBR, then dump and back up again, or give --accept-empty {name} to restore without that mount"
+                    "; its files would go into the filesystem above, and the restored system would {then}. Move those files to a filesystem on a partition of a GPT or an MBR, then dump and back up again, or give --accept-empty {name} to restore without that mount"
                 )
             };
             self.coded(
@@ -541,13 +573,13 @@ pub(super) fn renamed_disks(fstab: &[Value], pairs: &[(String, String)]) -> Opti
                 && driver(old) != driver(new.trim_start_matches("/dev/"))
         })?;
         let name = spec.strip_prefix("/dev/")?;
-        // (By the disk's own name, or NVMe's other one.)
-        let by_disk = driver(name.split(['p', 's', '.']).next()?) == driver(old);
-        let starts = !e
-            .get_str("options")
-            .unwrap_or_default()
-            .split(',')
-            .any(|o| matches!(o, "noauto" | "failok"));
+        // (By the disk's own name, or its other one, /dev/nvd0 for nda0.)
+        let of_old = |n: &str| {
+            n.strip_prefix(old.as_str())
+                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        let by_disk = of_old(name) || super::freebsd::own_name(name).is_some_and(|n| of_old(&n));
+        let starts = !has_option(e, "noauto") && !has_option(e, "failok");
         let new = new.trim_start_matches("/dev/").to_string();
         (by_disk && starts && file.starts_with('/')).then(|| (file.to_string(), old.clone(), new))
     };
@@ -562,21 +594,63 @@ pub(super) fn renamed_disks(fstab: &[Value], pairs: &[(String, String)]) -> Opti
     Some(format!("/etc/fstab names {} by the old disk's name, {old}, and the new disk is another kind of disk, {new} here: the restored system finds no {old} and {stop}. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name {old}. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)", crate::load::plan::and_list(&files)))
 }
 
-/// What `load` says of an fstab line FILE, SPEC, OPTIONS whose device the
-/// dump found on none of its disks: FreeBSD's rc(8) stops in single-user mode
-/// when such a line can't be mounted, unless it is noauto or failok.  None
-/// for a line that asks for no disk.
-pub(super) fn nowhere(file: &str, spec: &str, options: &str) -> Option<String> {
+/// What `load` says of E, an fstab line whose device the dump found on none
+/// of its disks: FreeBSD's rc(8) stops in single-user mode when such a line
+/// can't be mounted, unless it is noauto or failok, and goes on without a
+/// swap.  None for a line that asks for no disk.
+pub(super) fn nowhere(e: &Value) -> Option<String> {
+    let (file, spec, ty) = (e.get_str("file")?, e.get_str("spec")?, e.get_str("type")?);
     provider(spec)?;
-    let waits = !options.split(',').any(|o| matches!(o, "noauto" | "failok"));
-    (file.starts_with('/') && file != "/" && waits).then(|| format!("/etc/fstab mounts {file} from {spec}, which the backup has on none of its disks (a gmirror(8) or gstripe(8) volume, or a BSD disklabel's partition, perhaps): bko-holt load doesn't make it. What the backup has of {file} goes into the file system above it, and the restored system stops in single-user mode at its first start until you change that line"))
+    let none = format!("{spec}, which the backup has on none of its disks (a gmirror(8) or gstripe(8) volume, or a BSD disklabel's partition, perhaps): bko-holt load doesn't make it");
+    if ty == "swap" {
+        // (A ZFS volume is made with its pool.)
+        return (!spec.starts_with("/dev/zvol/")).then(|| format!("/etc/fstab has swap on {none}. The restored system starts without that swap until you make it or change that line"));
+    }
+    let waits = !has_option(e, "noauto") && !has_option(e, "failok");
+    let ours = file.starts_with('/') && file != "/" && !CD_TYPES.contains(&ty);
+    (ours && waits).then(|| format!("/etc/fstab mounts {file} from {none}. What the backup has of {file} goes into the file system above it, and the restored system stops in single-user mode at its first start until you change that line"))
 }
 
-/// The device of an fstab line FILE, SPEC that names its disk by the serial
-/// number (GEOM's diskid/): what to say of it, None for any other line.
-pub(super) fn by_serial(file: &str, spec: &str) -> Option<String> {
-    let place = if file.starts_with('/') { file } else { "swap" };
-    spec.starts_with("/dev/diskid/").then(|| format!("/etc/fstab names {place}'s disk by its serial number ({spec}). On a disk with another serial number that line finds nothing, and the restored system may stop in single-user mode at its first start until the line is changed: name the partition by a GPT label (/dev/gpt/...) instead"))
+/// `dump`'s warnings of the swap that FSTAB, as the dump has it, names on what
+/// load doesn't make (a gmirror).  A line for nothing that is there says
+/// nothing.
+pub(super) fn warn_swap(sys: &Sys, fstab: &Value) {
+    let lines = fstab.as_array().map_or(&[][..], |a| a).iter();
+    let left: Vec<&str> = lines
+        .filter(|e| e.get_str("type") == Some("swap") && e.get_str("resolves_to").is_none())
+        .filter_map(|e| provider(e.get_str("spec")?))
+        .collect();
+    if left.is_empty() {
+        return;
+    }
+    let conftxt = sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default();
+    for name in left {
+        // (A onetime provider is there while the swap is in use.)
+        let plain = name.strip_suffix(".eli").unwrap_or(name);
+        if let Some(what) = unmade(&stack(&conftxt, plain)) {
+            sys.warn(format!("/etc/fstab has swap on /dev/{name}, {what}: bko-holt load doesn't make that again, and the restored system starts without that swap until you make it or change that line"));
+        }
+    }
+}
+
+/// E, an fstab line that names its disk by the serial number (GEOM's diskid/):
+/// what to say of it, None for any other line.
+pub(super) fn by_serial(e: &Value) -> Option<String> {
+    let (file, spec) = (e.get_str("file")?, e.get_str("spec")?);
+    let swap = e.get_str("type") == Some("swap");
+    let place = if swap { "swap" } else { file };
+    let then = if swap {
+        "the restored system starts without that swap"
+    } else if file == "/" {
+        "the restored system stops at a `mountroot>` prompt"
+    } else if has_option(e, "noauto") {
+        "nothing can be mounted by it"
+    } else if has_option(e, "failok") {
+        "the restored system starts without that mount (failok)"
+    } else {
+        "the restored system stops in single-user mode at its first start"
+    };
+    spec.starts_with("/dev/diskid/").then(|| format!("/etc/fstab names {place}'s disk by its serial number ({spec}). On a disk with another serial number that line finds nothing, and {then}, until the line is changed: name the partition by a GPT label (/dev/gpt/...) instead"))
 }
 
 #[cfg(test)]
@@ -726,6 +800,11 @@ mod tests {
         assert!(w.starts_with("/etc/fstab names / and /home by the old disk's name, ada0, and the new disk is another kind of disk, nda0 here: the restored system finds no ada0 and stops at a `mountroot>` prompt. "), "{w}");
         assert_eq!(renamed_disks(&all, &to("ada0", "ada3")), None);
         assert_eq!(renamed_disks(&all, &to("ada01", "nda0")), None);
+        // (Its p and s are the name's, not a partition's.)
+        for disk in ["mmcsd0", "mfisyspd0"] {
+            let l = fstab(&[(&format!("/dev/{disk}p2"), "/", "rw", &format!("{disk}p2"))]);
+            assert!(renamed_disks(&l, &to(disk, "ada0")).is_some(), "{disk}");
+        }
         let nvme = fstab(&[("/dev/nvd0p2", "/", "rw", "nda0p2")]);
         assert_eq!(renamed_disks(&nvme, &to("nda0", "/dev/nda1")), None);
         let w = renamed_disks(&nvme, &to("nda0", "/dev/vtbd1")).unwrap();
@@ -786,40 +865,110 @@ mod tests {
         assert_eq!(on("/dev/vtbd1"), None);
     }
 
+    /// A line of fstab as a dump has it.
+    fn line(file: &str, spec: &str, ty: &str, options: &str) -> Value {
+        let l = format!("{spec} {file} {ty} {options} 0 0\n");
+        crate::mounts::parse_fstab(&l)[0].to_json(None)
+    }
+
+    /// Bsd-night U, a12: a line by the disk's serial number; and what comes of
+    /// it for each kind of line (the review: / and swap had /data's words).
     #[test]
-    fn a_line_by_the_disks_serial_number_is_said() {
-        let w = by_serial("/data", "/dev/diskid/DISK-S1p2").unwrap();
-        assert!(
-            w.starts_with(
-                "/etc/fstab names /data's disk by its serial number (/dev/diskid/DISK-S1p2)."
-            ),
-            "{w}"
-        );
-        assert!(
-            by_serial("none", "/dev/diskid/DISK-S1p3")
-                .unwrap()
-                .contains("swap's disk")
-        );
-        assert_eq!(by_serial("/data", "/dev/gpt/diskid"), None);
+    fn a_line_by_the_disks_serial_number() {
+        for (file, ty, options, place, then) in [
+            ("/data", "ufs", "rw", "/data", "the restored system stops in single-user mode at its first start, "),
+            ("/", "ufs", "rw", "/", "the restored system stops at a `mountroot>` prompt, "),
+            ("/usb", "ufs", "rw,noauto", "/usb", "nothing can be mounted by it, "),
+            ("/x", "ufs", "failok,rw", "/x", "the restored system starts without that mount (failok), "),
+            ("none", "swap", "sw", "swap", "the restored system starts without that swap, "),
+        ] {
+            let w = by_serial(&line(file, "/dev/diskid/DISK-S1p2", ty, options)).unwrap();
+            let start = format!("/etc/fstab names {place}'s disk by its serial number (/dev/diskid/DISK-S1p2). ");
+            assert!(w.starts_with(&start), "{w}");
+            assert!(w.contains(&format!("that line finds nothing, and {then}until the line is changed")), "{w}");
+        }
+        assert_eq!(by_serial(&line("/data", "/dev/gpt/diskid", "ufs", "rw")), None);
     }
 
     /// Bsd-night U, a13: /data on a disklabel's partition of the second disk
     /// was left out with a note, and the restored system stopped at its first
-    /// start ("Can't stat /dev/vtbd1s1a").
+    /// start ("Can't stat /dev/vtbd1s1a").  A swap there was, with no word.
     #[test]
     fn a_line_of_a_device_the_backup_lacks_is_said() {
-        let w = nowhere("/data", "/dev/vtbd1s1a", "rw").unwrap();
+        let w = nowhere(&line("/data", "/dev/vtbd1s1a", "ufs", "rw")).unwrap();
         assert!(w.starts_with("/etc/fstab mounts /data from /dev/vtbd1s1a, which the backup has on none of its disks"), "{w}");
-        for (file, spec, options) in [
-            ("/data", "/dev/vtbd1s1a", "rw,noauto"),
-            ("/data", "/dev/vtbd1s1a", "failok,rw"),
-            ("/", "/dev/vtbd1s1a", "rw"),
-            ("none", "/dev/vtbd1s1b", "sw"),
-            ("/tmp", "tmpfs", "rw"),
-            ("/ram", "/dev/md0", "rw"),
+        let w = nowhere(&line("none", "/dev/mirror/swap", "swap", "sw")).unwrap();
+        assert!(w.starts_with("/etc/fstab has swap on /dev/mirror/swap, which the backup has on none of its disks"), "{w}");
+        for (file, spec, ty, options) in [
+            ("/data", "/dev/vtbd1s1a", "ufs", "rw,noauto"),
+            ("/data", "/dev/vtbd1s1a", "ufs", "failok,rw"),
+            ("/", "/dev/vtbd1s1a", "ufs", "rw"),
+            ("/cd", "/dev/iso9660/X", "cd9660", "ro"),
+            ("none", "/dev/zvol/tank/swap", "swap", "sw"),
+            ("none", "md99", "swap", "sw,file=/swap0,late"),
+            ("/tmp", "tmpfs", "tmpfs", "rw"),
+            ("/ram", "/dev/md0", "ufs", "rw"),
         ] {
-            assert_eq!(nowhere(file, spec, options), None, "{file} {spec}");
+            assert_eq!(nowhere(&line(file, spec, ty, options)), None, "{file} {spec}");
         }
+    }
+
+    /// The review: a gmirror's swap was lost with no word from the dump.
+    #[test]
+    fn swap_on_a_mirror_is_warned_of() {
+        let said = |spec: &str| {
+            let r = FakeRunner::default().with("sysctl -n kern.geom.conftxt", GEOM);
+            let sys = Sys::new("/nonexistent", Box::new(r), true);
+            warn_swap(&sys, &Value::Arr(vec![line("none", spec, "swap", "sw")]));
+            sys.warnings()
+        };
+        for spec in ["/dev/mirror/root", "/dev/mirror/root.eli"] {
+            let w = said(spec);
+            assert_eq!(w.len(), 1, "{spec}");
+            assert!(w[0].starts_with(&format!("/etc/fstab has swap on {spec}, a gmirror(8) volume: bko-holt load doesn't make that again, and the restored system starts without that swap ")), "{w:?}");
+        }
+        // Nothing is there, now either.
+        assert!(said("/dev/ada9p3").is_empty());
+    }
+
+    /// The review: a mounted CD, by its label, made load refuse a healthy PC;
+    /// and a failok line stops no start.
+    #[test]
+    fn a_cd_isnt_missed_and_failok_stops_nothing() {
+        let cd = "0 DISK cd0 700000000 2048 hd 0 sc 0\n1 LABEL iso9660/FREEBSD 700000000 2048 i 0 o 0\n1 LABEL ufs/ONCD 1 2048 i 0 o 0\n";
+        for m in [
+            "/dev/iso9660/FREEBSD /cdrom cd9660 ro,failok 0 0\n",
+            "/dev/iso9660/DVD /dvd udf ro 0 0\n",
+            "/dev/ufs/ONCD /cd ufs ro 0 0\n",
+        ] {
+            assert_eq!(warned(m, Some(cd)), (vec![], false), "{m}");
+        }
+        let fstab = [line("/a", "/dev/mirror/a", "ufs", "rw,failok"), line("/b", "/dev/b", "ufs", "rw"), line("/c", "/dev/c", "ufs", "noauto")];
+        let at = |f| at_start(&fstab, f);
+        assert_eq!([at("/a"), at("/b"), at("/c"), at("/d")], [Some(false), Some(true), None, None]);
+    }
+
+    /// The review: the UFS that dump sees on a gmirror's disks is the mirror's,
+    /// which is mounted.
+    #[test]
+    fn a_mirrors_disks_hold_no_unmounted_ufs() {
+        let sys = Sys::new(
+            "/nonexistent",
+            Box::new(FakeRunner::default().with("sysctl -n kern.geom.conftxt", GEOM)),
+            true,
+        );
+        let m = crate::mounts::parse_fstab("/dev/mirror/root / ufs rw 1 1\n");
+        let on = &unplaced(&sys, &m, &|_| false)[0].under;
+        assert_eq!(*on, ["vtbd1p3", "vtbd1", "vtbd0p3", "vtbd0"]);
+        let storage = |stands_on: &str| {
+            crate::json::parse(&format!(
+                r#"{{"disks": [{{"name": "vtbd0", "partitions": [{{"name": "vtbd0p3", "content": {{"type": "ufs"}}}}]}}],
+                "mounts": [{{"target": "/", "device": null{stands_on}}}], "fstab": []}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(unmounted(&storage("")).len(), 1);
+        assert!(unmounted(&storage(r#", "stands_on": ["vtbd1p3", "vtbd0p3"]"#)).is_empty());
     }
 
     #[test]

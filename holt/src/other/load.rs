@@ -1488,10 +1488,10 @@ impl Builder<'_> {
             self.notes.extend(named.map(|w| format!("WARNING: {w}")));
         }
         for e in self.layout.arr(&["storage", "fstab"]) {
-            let (Some(file), Some(spec)) = (s(e, "file"), s(e, "spec")) else {
+            let Some(file) = s(e, "file") else {
                 continue;
             };
-            if let Some(w) = super::geom::by_serial(&file, &spec) {
+            if let Some(w) = super::geom::by_serial(e) {
                 self.notes.push(format!("WARNING: {w}"));
             }
             let snapshots = s(e, "resolves_to")
@@ -1506,8 +1506,7 @@ impl Builder<'_> {
                 m.get_str("target") == Some(&file) && m.get_str("not_on_disks").is_some()
             });
             if fam == Family::FreeBsd && s(e, "resolves_to").is_none() && !told {
-                let options = s(e, "options").unwrap_or_default();
-                if let Some(w) = super::geom::nowhere(&file, &spec, &options) {
+                if let Some(w) = super::geom::nowhere(e) {
                     self.notes.push(format!("WARNING: {w}"));
                 }
             }

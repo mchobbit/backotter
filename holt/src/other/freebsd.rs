@@ -1110,6 +1110,7 @@ pub fn report_only(
                 .iter()
                 .find(|u| u.file == m.file && u.spec == m.spec);
             o.put_some("not_on_disks", on.map(|u| u.what.clone()));
+            o.put_some("stands_on", on.map(|u| u.under.clone()));
             super::geli::mark(o.build(), &real_spec(sys, &m.spec))
         })
         .collect();
@@ -1121,7 +1122,7 @@ pub fn report_only(
                 .iter()
                 .filter(|e| !on_out(&e.spec))
                 .inspect(|e| {
-                    if let Some(w) = super::geom::by_serial(&e.file, &e.spec) {
+                    if let Some(w) = super::geom::by_serial(&e.to_json(None)) {
                         sys.warn(w);
                     }
                 })
@@ -1182,6 +1183,7 @@ pub fn report_only(
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
     super::geom::warn_unplaced(sys, &unplaced, &fstab);
+    super::geom::warn_swap(sys, &fstab);
     super::geom::warn_covered(sys, &mount_list);
     let storage = Obj::new()
         .set("disks", disks_json)

@@ -405,6 +405,64 @@ const DRIVERS: [&str; 8] = [
     "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
 ];
 
+/// Whether the kernel here has filesystem TY: Some(false) only when it isn't
+/// there once its module has been asked for, and the kernel's module list
+/// was read and hasn't it.  None: that can't be said.
+fn has_driver(sys: &Sys, ty: &str, kernel: &str) -> Option<bool> {
+    // autorewritten
+    let is_listed = || -> Option<bool> {
+        let list = sys.read("/proc/filesystems")?;
+        // "nodev\tTY" or "\tTY".
+        let mut types = list
+            .lines()
+            .filter_map(|l| l.split_whitespace().next_back());
+        Some(types.any(|t| t == ty))
+    };
+    if is_listed()? {
+        return Some(true);
+    }
+    let modules = [
+        "/lib/modules",
+        "/usr/lib/modules",
+        "/run/booted-system/kernel-modules/lib/modules",
+    ]
+    .iter()
+    .find_map(|dir| sys.read_trim(&format!("{dir}/{kernel}/modules.dep")));
+    let module = format!("/{ty}.ko");
+    if modules.as_ref().is_some_and(|m| m.contains(&module)) {
+        return Some(true);
+    }
+    // Asked for as the kernel's own mount would.
+    let _ = sys.run("modprobe", &["-q", &format!("fs-{ty}")]);
+    if is_listed()? {
+        return Some(true);
+    }
+    (modules.is_some() && sys.installed("modprobe")).then_some(false)
+}
+
+/// Whether one of DIRS is a TY mounted here already (a later stage's run).
+fn mounted(sys: &Sys, ty: &str, dirs: &[&str]) -> bool {
+    let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    crate::mounts::parse_mountinfo(&mountinfo)
+        .iter()
+        .any(|m| m.fstype == ty && dirs.contains(&m.target.as_str()))
+}
+
+/// /proc/meminfo's `MemAvailable`, in KiB.
+pub(crate) fn available_kib(sys: &Sys) -> Option<u64> {
+    let meminfo = sys.read("/proc/meminfo")?;
+    let available = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib = available.trim().trim_end_matches("kB").trim();
+    kib.parse().ok()
+}
+
+/// Whether a trial has the memory it needs, or that can't be told.
+fn enough_memory(sys: &Sys) -> bool {
+    available_kib(sys).is_none_or(|kib| kib >= FREE_MIB * 1024)
+}
+
 /// A filesystem format makes and a stage mounts.
 struct Made<'a> {
     dev: &'a str,
@@ -456,60 +514,6 @@ fn made(built: &Built) -> Vec<Made<'_>> {
         }
     }
     out
-}
-
-/// Whether the kernel here has filesystem TY: Some(false) only when it isn't
-/// there once its module has been asked for, and the kernel's module list
-/// was read and hasn't it.  None: that can't be said.
-fn has_driver(sys: &Sys, ty: &str, kernel: &str) -> Option<bool> {
-    let listed = || -> Option<bool> {
-        let text = sys.read("/proc/filesystems")?;
-        Some(
-            text.lines()
-                .any(|l| l.split_whitespace().next_back() == Some(ty)),
-        )
-    };
-    if listed()? {
-        return Some(true);
-    }
-    let modules = [
-        "/lib/modules",
-        "/usr/lib/modules",
-        "/run/booted-system/kernel-modules/lib/modules",
-    ]
-    .iter()
-    .find_map(|d| sys.read_trim(&format!("{d}/{kernel}/modules.dep")));
-    if modules
-        .as_ref()
-        .is_some_and(|m| m.contains(&format!("/{ty}.ko")))
-    {
-        return Some(true);
-    }
-    // Asked for as the kernel's own mount would.
-    let _ = sys.run("modprobe", &["-q", &format!("fs-{ty}")]);
-    if listed()? {
-        return Some(true);
-    }
-    modules.filter(|_| sys.installed("modprobe")).map(|_| false)
-}
-
-/// Whether one of DIRS is a TY mounted here already (a later stage's run).
-fn mounted(sys: &Sys, ty: &str, dirs: &[&str]) -> bool {
-    crate::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default())
-        .iter()
-        .any(|m| m.fstype == ty && dirs.contains(&m.target.as_str()))
-}
-
-/// /proc/meminfo's MemAvailable, in KiB.
-pub(crate) fn available_kib(sys: &Sys) -> Option<u64> {
-    sys.read("/proc/meminfo")?
-        .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-}
-
-fn enough_memory(sys: &Sys) -> bool {
-    available_kib(sys).is_none_or(|kib| kib >= FREE_MIB * 1024)
 }
 
 /// What is said of M on KERNEL.

@@ -94,16 +94,15 @@ pub const GRUB_IA32: EspLoader = EspLoader {
 
 /// The loader the ESP of the image of ARCH (arch.cfg's) has.
 pub fn esp_loader(arch: Option<&str>) -> EspLoader {
-    if arch == Some("i686") {
-        GRUB_IA32
-    } else {
-        SHIM_X64
+    match arch {
+        Some("i686") => GRUB_IA32,
+        _ => SHIM_X64,
     }
 }
 
 /// boot.tinyhat's arch.cfg architecture.
 fn arch_of(th: &Value) -> Option<&str> {
-    th.at(&["boot", "arch_cfg", "arch"]).and_then(Value::as_str)
+    th.str_at(&["boot", "arch_cfg", "arch"])
 }
 
 /// The check of a restored tree at T, as a shell script: TINYHAT has the
@@ -111,41 +110,32 @@ fn arch_of(th: &Value) -> Option<&str> {
 /// squashfs of SIZE bytes with SHA (the dump's: empty to skip); the ESP has
 /// LOADER (`esp_loader`); THDATA has ROOT's upper (the overlay upper of
 /// this squashfs; empty to skip).  Nothing is followed through a link: a
-/// link where a file should be is a mismatch.
+/// link where a file should be is a mismatch.  It says every mismatch, not
+/// only the first.
 pub fn check_script(t: &str, size: &str, sha: &str, root: &str, loader: EspLoader) -> String {
+    // autorewritten
     let q = super::shell_quote;
+    let (t, size, sha, root) = (q(t), q(size), q(sha), q(root));
+    let EspLoader { path, what } = loader;
     format!(
         r#"t=$(readlink -f {t}) || exit 1; size={size}; sha={sha}; root={root}; errs=; nbad=0
 err() {{ errs="${{errs}}tinyhat: $*
 "; nbad=$((nbad + 1)); }}
-b=$t{boot}; e=$t{esp}; d=$t{data}
+b=$t{BOOT_AT}; e=$t{ESP_AT}; d=$t{DATA_AT}
 file() {{ [ ! -L "$1" ] && [ -f "$1" ]; }}
-for f in {kernel} {initramfs} {grub_cfg}; do file "$b/$f" || err "TINYHAT has no $f"; done
-s=$b/{sfs}
+for f in {KERNEL} {INITRAMFS} {GRUB_CFG}; do file "$b/$f" || err "TINYHAT has no $f"; done
+s=$b/{ROOT_SFS}
 if file "$s"; then
-  z=$(stat -c %s "$s"); [ -z "$size" ] || [ "$z" = "$size" ] || err "{sfs} is $z bytes, not the dump's $size"
-  if [ -n "$sha" ]; then h=$(sha256sum < "$s" | cut -d' ' -f1); [ "$h" = "$sha" ] || err "{sfs}'s SHA-256 is $h, not the dump's $sha"; fi
+  z=$(stat -c %s "$s"); [ -z "$size" ] || [ "$z" = "$size" ] || err "{ROOT_SFS} is $z bytes, not the dump's $size"
+  if [ -n "$sha" ]; then h=$(sha256sum < "$s" | cut -d' ' -f1); [ "$h" = "$sha" ] || err "{ROOT_SFS}'s SHA-256 is $h, not the dump's $sha"; fi
 else
-  err "TINYHAT has no {sfs}"
+  err "TINYHAT has no {ROOT_SFS}"
 fi
-file "$e/{loader}" || err "the ESP has no {loader} ({loader_what})"
+file "$e/{path}" || err "the ESP has no {path} ({what})"
 [ -z "$root" ] || {{ [ ! -L "$d/$root" ] && [ -d "$d/$root/upper" ]; }} || err "THDATA has no $root/upper, the overlay upper of this squashfs"
 [ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "tinyhat: $nbad mismatches in the restored TINYHAT, ESP and THDATA" >&2; exit 1; }}
-echo "tinyhat: TINYHAT has the kernel, the initramfs, GRUB's configuration and {sfs}${{size:+ ($size bytes)}}; the ESP has {loader}${{root:+; THDATA has $root}}"
-"#,
-        t = q(t),
-        size = q(size),
-        sha = q(sha),
-        root = q(root),
-        boot = BOOT_AT,
-        esp = ESP_AT,
-        data = DATA_AT,
-        kernel = KERNEL,
-        initramfs = INITRAMFS,
-        grub_cfg = GRUB_CFG,
-        sfs = ROOT_SFS,
-        loader = loader.path,
-        loader_what = loader.what,
+echo "tinyhat: TINYHAT has the kernel, the initramfs, GRUB's configuration and {ROOT_SFS}${{size:+ ($size bytes)}}; the ESP has {path}${{root:+; THDATA has $root}}"
+"#
     )
 }
 

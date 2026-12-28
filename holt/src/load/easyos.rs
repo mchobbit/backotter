@@ -476,34 +476,6 @@ impl Builder<'_> {
         ))
     }
 
-    /// The boot stage's reset of the running flags (`flags_cmd`), for a
-    /// dump of a running EasyOS; None for an offline dump, whose flags (a
-    /// `.fsckme.flg` there is an unclean shutdown's, and EasyOS should check
-    /// its file system) are restored as they are.
-    fn easyos_flags(&mut self, e: &Value) -> Option<Cmd> {
-        if !live(e) {
-            return None;
-        }
-        let (at, dir) = (wkg_at(e)?, wkg_dir(e)?);
-        let shown = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{dir}/")
-        };
-        let what = format!(
-            "EasyOS: dumped running, so the restored working directory's running flags are reset as a clean shutdown leaves them: {shown}.fsckme.flg removed (rc.sysinit's: else the restored first boot is one after an improper shutdown, and e2fsck -p -f makes a lost+found the source's ext4 hasn't), unless it asks for a check (REQUEST); {shown}.XLOADED's true written false in place (xwin's: else the restored first X start waits on its 30-second \"X exited uncleanly\" dialog); their times, the working directory's and every other file kept as the backup has them"
-        );
-        self.notes.push(what.clone());
-        Some(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &flags_cmd(&format!("{}{at}", self.opts.target), &dir, &shown),
-            ])
-            .why(what),
-        )
-    }
-
     /// The FAT's mount options for the restore: those of ownership and mode
     /// the source mounted it with, where it was mounted (FAT keeps neither),
     /// else "defaults" (EasyOS mounts it nowhere).
@@ -721,62 +693,116 @@ impl Builder<'_> {
 
     /// The boot stage on EasyOS (docs/design/easyos.md).
     pub(crate) fn easyos_boot(&mut self, e: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.easyos_problems(e);
         let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{} is there: the restored working directory",
-            marker(&self.layout.v)
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "EasyOS: the FAT and the working partition are restored as they were (Limine and limine.conf, the kernel, the initrd, the sfs files, releases, containers, files, the session with its overlay upper, .session/tempwork empty); no fstab, no initramfs, no loader install, no NVRAM entry, no chroot (there is no root to chroot into: / is easy.sfs under the session)";
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{} is there: the restored working directory",
+                marker(&self.layout.v)
+            )),
+            self.atimes_cmd(&t, "if-missing"),
+        ];
+        let what = "EasyOS: the FAT and the working partition are restored as they were (Limine \
+                    and limine.conf, the kernel, the initrd, the sfs files, releases, containers, \
+                    files, the session with its overlay upper, .session/tempwork empty); no \
+                    fstab, no initramfs, no loader install, no NVRAM entry, no chroot (there is \
+                    no root to chroot into: / is easy.sfs under the session)";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
-        let w = want(e);
-        if w.files.len() < 3
-            || w.files
-                .iter()
-                .chain(&w.esp)
-                .any(|f| f.size.is_empty() || f.sha.is_empty())
-        {
-            self.notes.push("EasyOS: the dump has no size or SHA-256 of some of the kernel, the initrd, the sfs and Limine's files, so those are checked for being there only".into());
-        }
-        out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, &w)])
-                .why("the restored working partition has the kernel, the initrd and the sfs the dump read (sizes and SHA-256s), the session's upper and an empty tempwork, and the FAT limine.conf and BOOTX64.EFI as they were")
-                .warns(),
-        );
-        // Limine's MBR code and the gap's stage 2, byte for byte.
-        if let Some(a) = e.get("boot_areas").filter(|a| !a.is_null()) {
-            let disk = s(a, "disk").unwrap_or_default();
-            match self.names.mapping.target_of(&disk) {
-                Some(tgt) => {
-                    let exe = std::env::current_exe()
-                        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-                    let q = super::shell_quote;
-                    out.push(
-                        Cmd::new(&["sh", "-c", &format!("{} boot-areas {} {} {}", q(&exe), q(&self.opts.layout), q(&disk), q(&format!("/dev/{tgt}")))])
-                            .why(format!("{disk} -> /dev/{tgt}: the MBR's boot code (its first 440 bytes: Limine's stage 1) and the gap after it to the first partition (Limine's stage 2), byte for byte, each checked against its SHA-256; the disk id and the table (bytes 440-511) stay the partition stage's")),
-                    );
-                }
-                None => self.problems.push(format!(
-                    "EasyOS: {disk}, the disk with EasyOS's partitions, isn't mapped to a target"
-                )),
-            }
-        }
+        out.push(self.easyos_check(e));
+        out.extend(self.easyos_boot_areas(e));
         // A running EasyOS's flags, as a clean shutdown leaves them: after
         // the boot areas (a failure here leaves a disk that boots), before
         // the log copy (which carries what it said).
-        if let Some(c) = self.easyos_flags(e) {
-            out.push(c);
-        }
+        out.extend(self.easyos_flags(e));
         if let Some(at) = wkg_at(e) {
-            out.push(
-                log_copy(&format!("{t}{at}"), &format!("{t}{at}/{LOG_IN_WKG}"))
-                    .why("this restore's log, on the restored working partition beside the working directory (EasyOS's /mnt/<dev>/bko-holt), outside the session"),
-            );
+            let root = format!("{t}{at}");
+            out.push(log_copy(&root, &format!("{root}/{LOG_IN_WKG}")).why(
+                "this restore's log, on the restored working partition beside the working \
+                 directory (EasyOS's /mnt/<dev>/bko-holt), outside the session",
+            ));
         }
         out.extend(self.boot_tail(&t));
         out
+    }
+
+    /// The check of the restored tree (`check_script`), whose failure is
+    /// said and stops nothing.
+    fn easyos_check(&mut self, e: &Value) -> Cmd {
+        // autorewritten
+        let w = want(e);
+        let unknown = |f: &WantFile| f.size.is_empty() || f.sha.is_empty();
+        if w.files.len() < 3 || w.files.iter().chain(&w.esp).any(unknown) {
+            self.notes.push(
+                "EasyOS: the dump has no size or SHA-256 of some of the kernel, the initrd, the \
+                 sfs and Limine's files, so those are checked for being there only"
+                    .into(),
+            );
+        }
+        Cmd::new(&["sh", "-c", &check_script(&self.opts.target, &w)])
+            .why(
+                "the restored working partition has the kernel, the initrd and the sfs the dump \
+                 read (sizes and SHA-256s), the session's upper and an empty tempwork, and the \
+                 FAT limine.conf and BOOTX64.EFI as they were",
+            )
+            .warns()
+    }
+
+    /// Limine's MBR code and the gap's stage 2 written back, byte for byte
+    /// (`bko-holt boot-areas`); None where the dump has neither.
+    fn easyos_boot_areas(&mut self, e: &Value) -> Option<Cmd> {
+        // autorewritten
+        let areas = e.get("boot_areas").filter(|a| !a.is_null())?;
+        let disk = areas.get_str("disk").unwrap_or_default();
+        let Some(target) = self.names.mapping.target_of(disk) else {
+            self.problems.push(format!(
+                "EasyOS: {disk}, the disk with EasyOS's partitions, isn't mapped to a target"
+            ));
+            return None;
+        };
+        let target = format!("/dev/{target}");
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        let q = super::shell_quote;
+        let script = format!(
+            "{} boot-areas {} {} {}",
+            q(&exe),
+            q(&self.opts.layout),
+            q(disk),
+            q(&target)
+        );
+        Some(Cmd::new(&["sh", "-c", &script]).why(format!(
+            "{disk} -> {target}: the MBR's boot code (its first 440 bytes: Limine's stage 1) and \
+             the gap after it to the first partition (Limine's stage 2), byte for byte, each \
+             checked against its SHA-256; the disk id and the table (bytes 440-511) stay the \
+             partition stage's"
+        )))
+    }
+
+    /// The boot stage's reset of the running flags (`flags_cmd`), for a
+    /// dump of a running EasyOS; None for an offline dump, whose flags (a
+    /// `.fsckme.flg` there is an unclean shutdown's, and EasyOS should check
+    /// its file system) are restored as they are.
+    fn easyos_flags(&mut self, e: &Value) -> Option<Cmd> {
+        // autorewritten
+        if !live(e) {
+            return None;
+        }
+        let root = format!("{}{}", self.opts.target, wkg_at(e)?);
+        let dir = wkg_dir(e)?;
+        let shown = in_tree(&dir, "");
+        let what = format!(
+            "EasyOS: dumped running, so the restored working directory's running flags are reset \
+             as a clean shutdown leaves them: {shown}.fsckme.flg removed (rc.sysinit's: else the \
+             restored first boot is one after an improper shutdown, and e2fsck -p -f makes a \
+             lost+found the source's ext4 hasn't), unless it asks for a check (REQUEST); \
+             {shown}.XLOADED's true written false in place (xwin's: else the restored first X \
+             start waits on its 30-second \"X exited uncleanly\" dialog); their times, the \
+             working directory's and every other file kept as the backup has them"
+        );
+        self.notes.push(what.clone());
+        Some(Cmd::new(&["sh", "-c", &flags_cmd(&root, &dir, &shown)]).why(what))
     }
 }
 

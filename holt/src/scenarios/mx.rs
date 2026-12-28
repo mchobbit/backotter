@@ -4,9 +4,9 @@
 //! Both have Debian 13's os-release verbatim, and say what they are only in
 //! /etc/lsb-release, which their /etc/default/grub takes GRUB's name from.
 //! Their installer, gazelle-installer, runs Debian's grub-install with
-//! --bootloader-id=MX (antiX), copies EFI/MX/grub.cfg into EFI/debian, which
-//! is where Debian's signed GRUB looks for it, and makes a boot entry for
-//! EFI/MX's shim (its bootman.cpp).  So a lone MX has an EFI/debian too, with
+//! --bootloader-id=MX (antiX), copies EFI/MX/grub.cfg into EFI/debian, where
+//! Debian's signed GRUB looks for one when its own directory has none, as
+//! EFI/BOOT, and makes a boot entry for EFI/MX's shim (its bootman.cpp).  So a lone MX has an EFI/debian too, with
 //! nothing but that grub.cfg.
 //!
 //! The ESP's files, the packages, `GRUB_DISTRIBUTOR` and the menu's names are
@@ -697,21 +697,26 @@ fn mx_is_told_by_what_the_dump_has() {
     assert!(warnings(&planned(&dump(&t), &[]).1).is_empty());
 }
 
+/// Both of T's plans with EXTRA: the boot stage's commands and the notes.
+fn both(t: &Tree, extra: &[&str]) -> [(String, Vec<String>); 2] {
+    dumps(t).map(|v| planned(&v, extra))
+}
+
 /// The other Debian's menu isn't in the backup, by EFI/debian/grub.cfg: the
 /// system's own entry goes first, a new one where it had none, as for any
-/// system beside another.  Its signed GRUB reads that same file, left as
-/// restored, so a WARNING says how to give it its own menu.  Not where the
-/// file names its own menu, as its installer leaves it, nor for a GRUB of its
-/// own making (no shim), which has its menu's place in itself.
+/// system beside another.  That is enough, and nothing says otherwise: a GRUB
+/// started from EFI/MX reads the grub.cfg that grub-install writes there.  So
+/// for a directory of the user's own.
 #[test]
-fn mx_beside_a_debian_that_is_not_in_the_backup() {
+fn an_entry_for_their_own_directory_needs_no_debian() {
     let debians = ("debian".to_string(), DEBIANS.to_string());
+    let quiet = |notes: &[String]| {
+        assert!(warnings(notes).is_empty(), "{notes:?}");
+        let cfg = notes.iter().any(|n| n.contains("grub.cfg"));
+        assert!(!cfg, "{notes:?}");
+    };
     for os in [Mx, Antix] {
         let t = beside_debian(os, OTHER, GONE);
-        let says = format!(
-            "copy EFI/{}/grub.cfg over EFI/debian/grub.cfg on the restored ESP",
-            os.id()
-        );
         for (order, current, label) in [
             (&[1u8, 2][..], 1, os.id()),
             (&[1, 3], 1, os.label()),
@@ -719,89 +724,116 @@ fn mx_beside_a_debian_that_is_not_in_the_backup() {
             (&[3, 1], 3, os.label()),
         ] {
             with_entries(&t, os, order, current);
-            for v in dumps(&t) {
-                let (bt, notes) = planned(&v, &[]);
-                assert!(bt.contains(&os.grub_install()), "{bt}");
-                assert!(!bt.contains("EFI/debian"), "{bt}");
-                let own = (label.to_string(), os.loader());
-                assert_eq!(entries_made(&bt), [own, debians.clone()], "{order:?}: {bt}");
-                let w = warnings(&notes);
-                assert_eq!(w.len(), 1, "{notes:?}");
-                assert!(w[0].contains(&says) && w[0].contains(GONE), "{w:?}");
-                let (bt, notes) = planned(&v, &["--no-nvram"]);
-                assert!(entries_made(&bt).is_empty(), "{bt}");
-                assert!(
-                    warnings(&notes).iter().any(|w| w.contains(&says)),
-                    "{notes:?}"
-                );
-            }
-        }
-        with_entries(&t, os, &[2], 2);
-        assert_eq!(warnings(&planned(&dump(&t), &[]).1).len(), 1);
-        std::fs::remove_file(t.p(&format!("/boot/efi/EFI/{}/shimx64.efi", os.id()))).unwrap();
-        assert!(warnings(&planned(&dump(&t), &[]).1).is_empty());
-    }
-}
-
-/// Both of T's plans with EXTRA: the boot stage's commands and the notes.
-fn both(t: &Tree, extra: &[&str]) -> [(String, Vec<String>); 2] {
-    dumps(t).map(|v| planned(&v, extra))
-}
-
-/// The entry that is made first starts nothing by itself where its signed
-/// GRUB reads the lost menu's file too: its note says so, and the WARNING says
-/// what does.  So for a directory of the user's own.  Not for a GRUB with no
-/// shim, which doesn't read that file.
-#[test]
-fn an_entry_of_mxs_put_first_isnt_said_to_be_enough() {
-    let alone = "That alone doesn't start this system: EFI/";
-    for os in [Mx, Antix] {
-        let t = beside_debian(os, OTHER, GONE);
-        for (order, current) in [(&[1u8, 2][..], 1), (&[1, 3], 1), (&[1, 3], 3)] {
-            with_entries(&t, os, order, current);
-            for extra in [&[][..], &["--no-nvram"]] {
-                for (_, notes) in both(&t, extra) {
-                    let said: Vec<_> = notes.iter().filter(|n| n.contains(alone)).collect();
-                    assert_eq!(said.len(), 1, "{order:?} {extra:?}: {notes:?}");
-                    assert!(
-                        said[0].contains("first in the source's boot order"),
-                        "{said:?}"
-                    );
-                    let has = format!("{alone}{}'s signed GRUB", os.id());
-                    assert!(said[0].contains(&has), "{said:?}");
+            for extra in [&[][..], &["--reformat", "/=xfs"]] {
+                for (bt, notes) in both(&t, extra) {
+                    assert!(bt.contains(&os.grub_install()), "{bt}");
+                    assert!(!bt.contains("EFI/debian"), "{bt}");
+                    let own = (label.to_string(), os.loader());
+                    assert_eq!(entries_made(&bt), [own, debians.clone()], "{order:?}: {bt}");
+                    quiet(&notes);
                 }
             }
         }
-        // Started from a directory of the user's own, through a shim.
         t.file("/boot/efi/EFI/mine/shimx64.efi", vec![2u8; 300])
             .file("/boot/efi/EFI/mine/grubx64.efi", vec![3u8; 400]);
         with_entries(&t, os, &[1, 4], 4);
         for (bt, notes) in both(&t, &[]) {
             assert!(bt.contains(&grub_install("mine")), "{bt}");
-            let has = format!("{alone}mine's signed GRUB");
-            assert!(notes.iter().any(|n| n.contains(&has)), "{notes:?}");
-            let w = warnings(&notes);
-            assert_eq!(w.len(), 1, "{notes:?}");
-            let says = "copy EFI/mine/grub.cfg over EFI/debian/grub.cfg";
-            assert!(w[0].contains(says), "{w:?}");
+            quiet(&notes);
         }
-        with_entries(&t, os, &[1, 2], 1);
+    }
+}
+
+/// Where the fallback starts the machine, its signed GRUB, their own, finds no
+/// grub.cfg in EFI/BOOT and reads EFI/debian's, whose menu isn't in the backup:
+/// a WARNING, with the command for the entry that needs no EFI/debian.  With no
+/// entry, with none made (--no-nvram), and with one for EFI/BOOT.  With
+/// shim's fallback program there, it is that which may start EFI/debian's.
+#[test]
+fn their_own_fallback_that_reads_debians_file_is_warned() {
+    let reads = "with no grub.cfg in EFI/BOOT it reads EFI/debian/grub.cfg, left as restored, and its menu is on the filesystem";
+    let picks = "starts EFI/BOOT/fbx64.efi, which makes a boot entry for each directory that has a BOOTX64.CSV";
+    for os in [Mx, Antix] {
+        let t = beside_debian(os, OTHER, GONE);
+        let nvram: &[&str] = &["--no-nvram"];
+        let removable: &[&str] = &["--removable"];
+        let one = |extra: &[&str], says: &[&str]| {
+            for (_, notes) in both(&t, extra) {
+                let w = warnings(&notes);
+                assert_eq!(w.len(), 1, "{extra:?}: {notes:?}");
+                assert!(says.iter().all(|x| w[0].contains(x)), "{says:?}: {w:?}");
+            }
+        };
+        let none = |extra: &[&str]| {
+            for (_, notes) in both(&t, extra) {
+                assert!(warnings(&notes).is_empty(), "{extra:?}: {notes:?}");
+            }
+        };
+        let make = format!("--label {} --loader '{}'", os.id(), os.loader());
+        for says in [picks, reads] {
+            for (order, extra) in [
+                (&[2u8][..], &[][..]),
+                (&[2], removable),
+                (&[3, 1], nvram),
+                (&[1, 3], nvram),
+            ] {
+                with_entries(&t, os, order, order[0]);
+                one(extra, &[says, GONE, &make]);
+            }
+            // (An entry for EFI/BOOT.)
+            with_entries(&t, os, &[4, 3], 3);
+            own_entry(&t, 4, "disk", "\\EFI\\BOOT\\BOOTX64.EFI");
+            one(
+                &[],
+                &[
+                    says,
+                    GONE,
+                    "starts anything is for EFI/BOOT",
+                    "put it first",
+                ],
+            );
+            with_entries(&t, os, &[3, 1], 3);
+            none(&[]);
+            let _ = std::fs::remove_file(t.p("/boot/efi/EFI/BOOT/fbx64.efi"));
+        }
+        // Not with a grub.cfg in EFI/BOOT, nor where EFI/debian's is good.
+        with_entries(&t, os, &[2], 2);
+        t.file("/boot/efi/EFI/BOOT/grub.cfg", stub(ROOT));
+        none(&[]);
+        std::fs::remove_file(t.p("/boot/efi/EFI/BOOT/grub.cfg")).unwrap();
+        t.file("/boot/efi/EFI/debian/grub.cfg", stub(ROOT));
+        none(&[]);
+        // Nor for an unsigned GRUB, which has its menu's place in itself.
+        t.file("/boot/efi/EFI/debian/grub.cfg", stub(GONE))
+            .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![3u8; 400]);
         std::fs::remove_file(t.p(&format!("/boot/efi/EFI/{}/shimx64.efi", os.id()))).unwrap();
-        for (_, notes) in both(&t, &[]) {
-            assert!(!notes.iter().any(|n| n.contains(alone)), "{notes:?}");
-        }
+        one(&[], &[reads]);
+        let kept: String = PACKAGES
+            .iter()
+            .filter(|(n, _)| !n.ends_with("-signed"))
+            .map(|(n, v)| format!("Package: {n}\nStatus: install ok installed\nArchitecture: amd64\nVersion: {v}\n\n"))
+            .collect();
+        t.file("/var/lib/dpkg/status", kept);
+        none(&[]);
     }
 }
 
 /// No entry names a loader, so the firmware starts the fallback, which is
 /// Debian's shim, and Debian's menu isn't in the backup: nothing starts the
-/// system, whose own GRUB has no shim.  One WARNING, with the command.
+/// system.  One WARNING, with the command, whether its own GRUB has a shim or
+/// not.
 #[test]
 fn mx_that_only_debians_fallback_starts_is_warned() {
     for os in [Mx, Antix] {
         let own = os.id();
         let t = beside_debian(os, OTHER, GONE);
         t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![OTHER; 300]);
+        with_entries(&t, os, &[2], 2);
+        let makes = format!("--label {own} --loader '{}'", os.loader());
+        for (_, notes) in both(&t, &[]) {
+            let w = warnings(&notes);
+            assert!(w.len() == 1 && w[0].contains(&makes), "{notes:?}");
+        }
         std::fs::remove_file(t.p(&format!("/boot/efi/EFI/{own}/shimx64.efi"))).unwrap();
         let says = format!("--label {own} --loader '\\EFI\\{own}\\grubx64.efi'");
         for (order, extra) in [
@@ -827,12 +859,8 @@ fn mx_that_only_debians_fallback_starts_is_warned() {
                 );
             }
         }
-        // Not where the fallback is written with its loader, where an entry
-        // of its own is made, or where Debian's menu comes back.
-        with_entries(&t, os, &[2], 2);
-        for (_, notes) in both(&t, &["--removable"]) {
-            assert!(warnings(&notes).is_empty(), "{notes:?}");
-        }
+        // Not where an entry of its own is made, or where Debian's menu comes
+        // back.
         with_entries(&t, os, &[3], 3);
         own_entry(&t, 3, own, &format!("\\EFI\\{own}\\grubx64.efi"));
         for (_, notes) in both(&t, &[]) {

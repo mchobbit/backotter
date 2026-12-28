@@ -145,6 +145,83 @@ impl BootEnv {
     }
 }
 
+/// V's text at the key K, to keep.
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get_str(k).map(str::to_string)
+}
+
+/// A dataset's local or received user property K, or else its nearest
+/// ancestor's (inheritance, which the dump's `zfs get -s local,received`
+/// doesn't list on the child).
+fn prop(by_name: &[(String, &Value)], ds: &str, k: &str) -> Option<String> {
+    let mut upwards = std::iter::successors(Some(ds), |name| Some(name.rsplit_once('/')?.0));
+    upwards.find_map(|name| {
+        let (_, d) = by_name.iter().find(|(n, _)| n == name)?;
+        own_prop(d, k)
+    })
+}
+
+/// The dataset D's own (local or received) property K.
+fn own_prop(d: &Value, k: &str) -> Option<String> {
+    d.str_at(&["properties", k, "value"]).map(str::to_string)
+}
+
+/// The filesystems (no volumes) of `tools`, by name.
+fn filesystems(tools: &Value) -> Vec<(String, &Value)> {
+    tools
+        .arr_at(&["datasets"])
+        .iter()
+        .filter(|d| d.get_str("type") != Some("volume"))
+        .filter_map(|d| Some((s(d, "name")?, d)))
+        .collect()
+}
+
+/// The bootfs of each imported pool of `tools` that has one.
+fn bootfs_list(tools: &Value) -> Vec<String> {
+    tools
+        .arr_at(&["imported_pools"])
+        .iter()
+        .filter_map(|pool| pool.str_at(&["properties", "bootfs"]))
+        .filter(|bootfs| !matches!(*bootfs, "-" | ""))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The zfs mounts of a dump's `storage`: (dataset, mount point); no
+/// snapshot's.
+fn zfs_mounts(storage: &Value) -> Vec<(String, String)> {
+    storage
+        .arr_at(&["mounts"])
+        .iter()
+        .filter(|m| m.get_str("fstype") == Some("zfs"))
+        .filter_map(|m| Some((s(m, "source")?, s(m, "target")?)))
+        .filter(|(ds, _)| !ds.contains('@'))
+        .collect()
+}
+
+/// The dataset an illumos `storage`'s system is booted from: mnttab's `/`.
+pub(crate) fn illumos_root(storage: &Value) -> Option<String> {
+    mounted_root(storage)
+}
+
+/// The ZFS dataset `storage`'s mount table has at `/` (the booted root; the
+/// last one there, which is on top), whatever the `mounted` column says of
+/// the others: a BE mounted elsewhere (`bectl mount`, `mount -t zfs -o
+/// zfsutil`) says yes too.
+pub(crate) fn mounted_root(storage: &Value) -> Option<String> {
+    zfs_mounts(storage)
+        .into_iter()
+        .rfind(|(_, at)| at == "/")
+        .map(|(ds, _)| ds)
+}
+
+fn var_run_is_tmpfs(storage: &Value) -> bool {
+    storage
+        .arr_at(&["mounts"])
+        .iter()
+        .any(|m| m.get_str("target") == Some("/var/run") && m.get_str("fstype") == Some("tmpfs"))
+}
+
 /// The options of a backup's read-only mount of a BE's dataset: mount.zfs
 /// wants `zfsutil` for a dataset whose mountpoint isn't `legacy` (the
 /// children's `/usr`, `ZFSBootMenu`'s `/`), and refuses it for a legacy one
@@ -160,53 +237,6 @@ pub(crate) fn ro_options(legacy: bool) -> String {
 /// The note each inactive BE's backup sources carry.
 pub(crate) fn note(name: &str) -> String {
     format!("ZFS boot environment {name} (not booted): a backup mounts it read-only here")
-}
-
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
-/// A dataset's local or received user property K, or else its nearest
-/// ancestor's (inheritance, which the dump's `zfs get -s local,received`
-/// doesn't list on the child).
-fn prop(by_name: &[(String, &Value)], ds: &str, k: &str) -> Option<String> {
-    let mut name = ds;
-    loop {
-        if let Some((_, d)) = by_name.iter().find(|(n, _)| n == name) {
-            if let Some(v) = d.at(&["properties", k, "value"]).and_then(Value::as_str) {
-                return Some(v.to_string());
-            }
-        }
-        name = name.rsplit_once('/')?.0;
-    }
-}
-
-/// The filesystems (no volumes) of `tools`, by name.
-fn filesystems(tools: &Value) -> Vec<(String, &Value)> {
-    tools
-        .get("datasets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|d| s(d, "type").as_deref() != Some("volume"))
-        .filter_map(|d| s(d, "name").map(|n| (n, d)))
-        .collect()
-}
-
-/// The bootfs of each imported pool of `tools` that has one.
-fn bootfs_list(tools: &Value) -> Vec<String> {
-    tools
-        .get("imported_pools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|p| {
-            p.at(&["properties", "bootfs"])
-                .and_then(Value::as_str)
-                .filter(|b| *b != "-" && !b.is_empty())
-                .map(str::to_string)
-        })
-        .collect()
 }
 
 /// Every BE of the dump's `storage.zfs.tools` (`tools`) of a Linux system,
@@ -374,36 +404,6 @@ pub(crate) fn list_for(fam: Option<Family>, storage: &Value) -> Vec<BootEnv> {
     }
 }
 
-/// The zfs mounts of a dump's `storage`: (dataset, mount point); no
-/// snapshot's.
-fn zfs_mounts(storage: &Value) -> Vec<(String, String)> {
-    storage
-        .get("mounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|m| s(m, "fstype").as_deref() == Some("zfs"))
-        .filter_map(|m| Some((s(m, "source")?, s(m, "target")?)))
-        .filter(|(ds, _)| !ds.contains('@'))
-        .collect()
-}
-
-/// The dataset an illumos `storage`'s system is booted from: mnttab's `/`.
-pub(crate) fn illumos_root(storage: &Value) -> Option<String> {
-    mounted_root(storage)
-}
-
-/// The ZFS dataset `storage`'s mount table has at `/` (the booted root),
-/// whatever the `mounted` column says of the others: a BE mounted
-/// elsewhere (`bectl mount`, `mount -t zfs -o zfsutil`) says yes too.
-pub(crate) fn mounted_root(storage: &Value) -> Option<String> {
-    zfs_mounts(storage)
-        .into_iter()
-        .rev()
-        .find(|(_, at)| at == "/")
-        .map(|(ds, _)| ds)
-}
-
 /// ROOT's pool (ROOT the dataset mounted at `/`, with mountpoint `/`), if
 /// its bootfs is another dataset, not ROOT's ancestor, that RESTORED says
 /// has no files of its own in the backup (no backup source): it would come
@@ -501,13 +501,6 @@ fn is_beadm(by_name: &[(String, &Value)], bootfs: &[String], name: &str, d: &Val
         && (mp == "legacy" || mp.starts_with('/'))
         && prop(by_name, name, LIBBE_PARENT).is_none()
         && prop(by_name, name, "zoned").as_deref() != Some("on")
-}
-
-/// The dataset D's own (local or received) property K.
-fn own_prop(d: &Value, k: &str) -> Option<String> {
-    d.at(&["properties", k, "value"])
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 /// An illumos activation awaiting its reboot (`pkg update` leaves one): the
@@ -630,18 +623,6 @@ pub(crate) fn dump_sources_illumos(
         }
     }
     (bes, src, warnings)
-}
-
-fn var_run_is_tmpfs(storage: &Value) -> bool {
-    storage
-        .get("mounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|m| {
-            s(m, "target").as_deref() == Some("/var/run")
-                && s(m, "fstype").as_deref() == Some("tmpfs")
-        })
 }
 
 /// What becomes of a pending activation, by whether SRC has its BE.

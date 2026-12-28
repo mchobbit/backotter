@@ -106,7 +106,8 @@ Which sources:
   `DIR/rustic_core` (with or without `.git`; `RUSTIC_COMMIT` and
   `RUSTIC_CORE_COMMIT` name the commits otherwise): `../prep-rustic-src.sh`,
   which the native builds use too, points rustic's `[patch.crates-io]` at
-  rustic_core and its vendored walkdir and refreshes Cargo.lock for them, and
+  rustic_core and all else it takes from the fork (the vendored walkdir and
+  other crates, rustic_backend) and refreshes Cargo.lock for them, and
   `rustic-commit` says "local, unpushed".
 
 The binary links libc, libm, libpthread and libexecinfo dynamically, all in

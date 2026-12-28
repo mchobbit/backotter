@@ -15,14 +15,15 @@
 #   SRC=DIR   build DIR/rustic and DIR/rustic_core (checkouts of the forks, or
 #             copies without .git) instead of the pushed branch: in the guest,
 #             prep-rustic-src.sh points rustic's [patch.crates-io] at that
-#             rustic_core (and its vendored walkdir) before the --locked
-#             build, as the other platforms' build-rustic.sh do.  rustic-commit
+#             rustic_core (and all else it takes from the fork) before the
+#             --locked build, as the other platforms' build-rustic.sh do.  rustic-commit
 #             says "local, unpushed"; RUSTIC_COMMIT and RUSTIC_CORE_COMMIT give
 #             the commits when the trees have no .git (else they're "unknown").
 #   RUSTIC_CORE=DIR
 #             the pushed rustic with the rustic_core tree in DIR (a checkout
 #             of the fork) instead of the commit Cargo.lock pins, e.g. a
-#             branch not yet pushed; rustic-commit then says so, with
+#             branch not yet pushed, by prep-rustic-src.sh as with SRC;
+#             rustic-commit then says so, with
 #             RUSTIC_CORE_COMMIT if DIR is a copy without its git metadata.
 #             Not with SRC.
 #   FAST=1    no LTO and 16 codegen units (CARGO_PROFILE_RELEASE_*): quicker,
@@ -99,7 +100,8 @@ if [[ -n ${SRC:-} ]]; then
         -f $SRC/rustic_core/vendor/walkdir/Cargo.toml ]] ||
         die "SRC=$SRC has no rustic/ and rustic_core/ (with vendor/walkdir)"
 elif [[ -n ${RUSTIC_CORE:-} ]]; then
-    [[ -f $RUSTIC_CORE/crates/core/Cargo.toml ]] || die "RUSTIC_CORE=$RUSTIC_CORE isn't a rustic_core tree"
+    [[ -f $RUSTIC_CORE/crates/core/Cargo.toml && -f $RUSTIC_CORE/vendor/walkdir/Cargo.toml ]] ||
+        die "RUSTIC_CORE=$RUSTIC_CORE isn't a rustic_core tree (with vendor/walkdir)"
 fi
 
 scratch=${BKO_SCRATCH:-/bkoscratch}
@@ -140,7 +142,7 @@ trap 'signalled=yes; exit 143' TERM
 
 # The trees go to the guest as ~/build/rustic (and ~/build/rustic_core).
 mkdir "$work/build"
-locked=--locked prep=no
+prep=no
 if [[ -n ${SRC:-} ]]; then
     tree_commit() {  # DIR VAR: the tree's commit, and whether it has changes
         local c=${!2:-}
@@ -165,15 +167,11 @@ else
     rm -rf "$work/build/rustic/.git"
     core=$(sed -n '/^name = "rustic_core"/,/^source/s/.*#\([0-9a-f]*\).*/\1/p' "$work/build/rustic/Cargo.lock")
     if [[ -n ${RUSTIC_CORE:-} ]]; then
-        # A patch in .cargo/config.toml wins over Cargo.toml's; Cargo.lock then
-        # changes for rustic_core, so not --locked.
         core="${RUSTIC_CORE_COMMIT:-$(git -C "$RUSTIC_CORE" rev-parse HEAD 2>/dev/null || echo unknown)} from $RUSTIC_CORE"
         [[ -z $(git -C "$RUSTIC_CORE" status --porcelain 2>/dev/null) ]] || core+=" (with uncommitted changes)"
-        mkdir -p "$work/build/rustic/.cargo"
-        printf '[patch.crates-io]\nrustic_core = { path = "../rustic_core/crates/core" }\n' \
-            >>"$work/build/rustic/.cargo/config.toml"
         rsync -rlp --exclude .git --exclude target "$RUSTIC_CORE/" "$work/build/rustic_core/"
-        locked=
+        cp "$here/../prep-rustic-src.sh" "$work/build/"
+        prep=yes
     fi
 fi
 echo "rustic $commit"
@@ -230,7 +228,7 @@ mkdir -p "$logdir"
 : >"$logdir/fetch.log"
 fetched=no
 for try in 1 2; do
-    if T=1800 ssh_g "cd ~/build/rustic && env -u PROJECT_VERSION ZSTD_SYS_USE_PKG_CONFIG=1 cargo fetch $locked" \
+    if T=1800 ssh_g "cd ~/build/rustic && env -u PROJECT_VERSION ZSTD_SYS_USE_PKG_CONFIG=1 cargo fetch --locked" \
         >>"$logdir/fetch.log" 2>&1 </dev/null; then
         fetched=yes
         break
@@ -353,12 +351,12 @@ start_cargo() {  # attempt $attempt, with $jobs
     t_att=$SECONDS gone=0 misses=0
     prev_t=0 prev_c=$(qemu_ticks) || fail qemu-exited "QEMU exited before the build"
     hist_t=(0) hist_c=("$prev_c")
-    watch_line "attempt $attempt: cargo build --release --offline $locked $jobs"
+    watch_line "attempt $attempt: cargo build --release --offline --locked $jobs"
     # Default features, not "release" (which adds self-update); see the fork's
     # build-backotter.sh.  zstd from the system: iana-time-zone links Haiku's
     # libbe, which uses libzstd.so, and the zstd crate's own copy has hidden
     # symbols, which ld refuses to an executable whose libraries need them.
-    T=60 ssh_g "bash ~/build/bko-build.sh start $attempt env -u PROJECT_VERSION ZSTD_SYS_USE_PKG_CONFIG=1 $fast cargo build --release --offline $locked $jobs" </dev/null ||
+    T=60 ssh_g "bash ~/build/bko-build.sh start $attempt env -u PROJECT_VERSION ZSTD_SYS_USE_PKG_CONFIG=1 $fast cargo build --release --offline --locked $jobs" </dev/null ||
         fail start "couldn't start cargo in the guest"
     sleep 5
     if poll_guest && [[ $g_rc == - && $g_teams == 0 ]]; then

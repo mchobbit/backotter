@@ -548,56 +548,66 @@ pub fn pre_verdict(end: &End, on_fail: OnFail) -> PreVerdict {
 }
 
 /// Run step 7's rule: the `post`s run right after the snapshots (`true`)
-/// when every row of CAPTURE (the plan's, as step 6 made it: a boot file
-/// system read live still `live-unchanged`) is `snapshot` or `quiescent`
-/// and none of the system's read-only mounts was found read-write
-/// (REMOUNTED), but for the boot file systems read live (BOOT): those must
-/// come out unchanged at step 10 or the run fails, so no lock is needed
-/// for them.  Otherwise after the backup, so a lock holds while live file
-/// systems are read.
+/// when nothing is read live that needs a lock, else after the backup, so
+/// one holds while live file systems are read.
+///
+/// CAPTURE is the plan's, as step 6 made it (a boot file system read live
+/// still `live-unchanged`): every row must be `snapshot` or `quiescent`, and
+/// none of the system's read-only mounts found read-write (REMOUNTED).  The
+/// boot file systems (BOOT) may be read live: they must come out unchanged
+/// at step 10 or the run fails, so no lock is needed for them.
 pub fn posts_after_snapshots(
     capture: &[Capture],
     boot: &[String],
     remounted: &std::collections::BTreeSet<String>,
 ) -> bool {
-    capture.iter().all(|c| {
-        !remounted.contains(&c.path)
-            && match c.how {
-                How::Snapshot | How::Quiescent => true,
-                How::LiveUnchanged => boot.contains(&c.path),
-                How::Live => false,
-            }
+    // autorewritten
+    capture.iter().all(|row| {
+        let needs_no_lock = match row.how {
+            How::Snapshot | How::Quiescent => true,
+            How::LiveUnchanged => boot.contains(&row.path),
+            How::Live => false,
+        };
+        needs_no_lock && !remounted.contains(&row.path)
     })
 }
 
 /// Whether PATH is at or under folder DIR, component by component.
 pub(crate) fn under(path: &str, dir: &str) -> bool {
-    let d = dir.trim_end_matches('/');
-    d.is_empty() || path == d || path.strip_prefix(d).is_some_and(|r| r.starts_with('/'))
+    // `/` is left empty, and holds everything.
+    let dir = dir.trim_end_matches('/');
+    dir.is_empty()
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// CAPTURE's row for PATH: the deepest whose path holds it.
 pub fn row_of<'a>(capture: &'a [Capture], path: &str) -> Option<&'a Capture> {
     capture
         .iter()
-        .filter(|c| under(path, &c.path))
-        .max_by_key(|c| c.path.trim_end_matches('/').len())
+        .filter(|row| under(path, &row.path))
+        .max_by_key(|row| row.path.trim_end_matches('/').len())
 }
 
 /// Whether PATH is backed up at all: in a row of CAPTURE, not under an
-/// exclude (its contents left out) or a file system setup left out.
+/// exclude (its contents left out) or a file system setup left out (one
+/// whose path is `/` leaves nothing out).
 pub fn backed_up(
     path: &str,
     capture: &[Capture],
     excludes: &[String],
     left_out: &[LeftOut],
 ) -> bool {
-    row_of(capture, path).is_some()
-        && !excludes.iter().any(|e| under(path, e))
-        && !left_out
+    // autorewritten
+    let excluded = || excludes.iter().any(|dir| under(path, dir));
+    let on_left_out = || {
+        left_out
             .iter()
             .filter_map(|l| l.path.as_deref())
-            .any(|p| p != "/" && under(path, p))
+            .any(|dir| dir != "/" && under(path, dir))
+    };
+    row_of(capture, path).is_some() && !excluded() && !on_left_out()
 }
 
 /// Whether a hook among COVERED (units) covers UNIT.
@@ -621,75 +631,85 @@ pub fn warnings(
     excludes: &[String],
     left_out: &[LeftOut],
 ) -> Vec<String> {
+    // autorewritten
     let mut out = Vec::new();
-    for d in dbs {
-        if covered(covered_units, &d.unit) {
-            continue;
-        }
-        let hooked: Vec<&str> = failed
-            .iter()
-            .filter(|(_, c)| covered(c, &d.unit))
-            .map(|(n, _)| n.as_str())
-            .collect();
-        let why = if hooked.is_empty() {
-            format!(
-                "a hook that {} before the backup and names {} in its covers ends this warning",
-                match (d.kind, d.contained) {
-                    (_, true) => "dumps it (in its container)",
-                    (db::Kind::PostgreSql, _) => "dumps it (setup offers pg_dumpall)",
-                    (db::Kind::MySql | db::Kind::MariaDb, _) => "dumps it (setup offers mysqldump)",
-                    (db::Kind::Sqlite, _) => "copies it (sqlite3's .backup) or stops its service",
-                },
-                d.unit
-            )
-        } else {
-            format!("hook {} names it, but its pre failed", hooked.join(", "))
-        };
+    for d in dbs.iter().filter(|d| !covered(covered_units, &d.unit)) {
         if d.contained {
-            if capture.iter().any(|c| c.how == How::Live) {
+            if capture.iter().any(|row| row.how == How::Live) {
                 out.push(format!(
-                    "database: {} ({}) runs in a container (another mount namespace): where its files are on this system isn't known, nor whether they are read live; {why}",
+                    "database: {} ({}) runs in a container (another mount namespace): where its files are on this system isn't known, nor whether they are read live; {}",
                     d.unit,
-                    d.kind.as_str()
+                    d.kind.as_str(),
+                    remedy(d, failed)
                 ));
             }
-            continue;
-        }
-        if !backed_up(&d.path, capture, excludes, left_out) {
-            // Its data left out: the rest of its files are no restore.
-            continue;
-        }
-        // The first place of its files backed up and read live.
-        let live = std::iter::once(&d.path)
-            .chain(&d.extra)
-            .filter(|p| backed_up(p, capture, excludes, left_out))
-            .find_map(|p| {
-                row_of(capture, p)
-                    .filter(|r| r.how == How::Live)
-                    .map(|r| (p, r))
-            });
-        let Some((at, row)) = live else {
-            continue;
-        };
-        let what = match d.kind {
-            db::Kind::Sqlite => {
+        } else if let Some((file, row)) = live_file(d, capture, excludes, left_out) {
+            let what = if d.kind == db::Kind::Sqlite {
                 format!("the SQLite database {} that {} holds open", d.path, d.unit)
-            }
-            k => format!("{} ({}, its data in {})", d.unit, k.as_str(), d.path),
-        };
-        let place = if *at == d.path {
-            " is on".to_string()
-        } else {
-            format!(": its files in {at} are on")
-        };
-        out.push(format!(
-            "database: {what}{place} {} ({}), read live: its files were copied while it wrote them, so a restore may not start it cleanly; {why}",
-            row.path, row.fstype
-        ));
+            } else {
+                format!("{} ({}, its data in {})", d.unit, d.kind.as_str(), d.path)
+            };
+            let place = if file == d.path {
+                " is on".to_string()
+            } else {
+                format!(": its files in {file} are on")
+            };
+            out.push(format!(
+                "database: {what}{place} {} ({}), read live: its files were copied while it wrote them, so a restore may not start it cleanly; {}",
+                row.path,
+                row.fstype,
+                remedy(d, failed)
+            ));
+        }
     }
     out.sort();
     out.dedup();
     out
+}
+
+/// The first place of D's files that is backed up and read live, and its
+/// row of CAPTURE.  None, too, when D's data itself is left out: the rest of
+/// its files are no restore.
+fn live_file<'a>(
+    d: &'a db::Db,
+    capture: &'a [Capture],
+    excludes: &[String],
+    left_out: &[LeftOut],
+) -> Option<(&'a str, &'a Capture)> {
+    // autorewritten
+    let saved = |file: &str| backed_up(file, capture, excludes, left_out);
+    if !saved(&d.path) {
+        return None;
+    }
+    std::iter::once(&d.path)
+        .chain(&d.extra)
+        .filter(|file| saved(file))
+        .filter_map(|file| Some((file.as_str(), row_of(capture, file)?)))
+        .find(|(_, row)| row.how == How::Live)
+}
+
+/// What D's warning says to do: look at the hooks of FAILED that name it,
+/// else write the hook that ends the warning.
+fn remedy(d: &db::Db, failed: &[(String, Vec<String>)]) -> String {
+    // autorewritten
+    let hooks: Vec<&str> = failed
+        .iter()
+        .filter(|(_, units)| covered(units, &d.unit))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !hooks.is_empty() {
+        return format!("hook {} names it, but its pre failed", hooks.join(", "));
+    }
+    let saves_it = match d.kind {
+        _ if d.contained => "dumps it (in its container)",
+        db::Kind::PostgreSql => "dumps it (setup offers pg_dumpall)",
+        db::Kind::MySql | db::Kind::MariaDb => "dumps it (setup offers mysqldump)",
+        db::Kind::Sqlite => "copies it (sqlite3's .backup) or stops its service",
+    };
+    format!(
+        "a hook that {saves_it} before the backup and names {} in its covers ends this warning",
+        d.unit
+    )
 }
 
 /// What setup's examples rest on, read from the system.

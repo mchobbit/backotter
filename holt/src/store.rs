@@ -689,10 +689,13 @@ fn generations_json(sys: &Sys) -> Vec<Value> {
         .into_iter()
         .map(|(number, name)| {
             let link = format!("/var/guix/profiles/{name}");
+            // Followed first, then read: the order in which the dump looks at
+            // the system is fixed.
+            let dir = resolve(sys, &link);
             let mut generation = Obj::new()
                 .set("number", number)
                 .set("system", sys.readlink(&link));
-            let parameters = resolve(sys, &link)
+            let parameters = dir
                 .and_then(|dir| sys.read(&format!("{dir}/parameters")))
                 .and_then(|text| parameters_json(&text));
             if let Some(parameters) = parameters {

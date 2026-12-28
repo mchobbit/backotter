@@ -265,12 +265,6 @@ fn mkfs(ty: &str, c: &Value) -> Option<(Vec<String>, u32)> {
     })
 }
 
-/// The types whose driver the kernel must have at all (ext2's and ext3's
-/// can be ext4's).
-const DRIVERS: [&str; 8] = [
-    "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
-];
-
 /// The memory the image and its tmpfs can take, and what must be free for it.
 const TMPFS_MIB: u32 = 256;
 const FREE_MIB: u64 = 384;
@@ -278,6 +272,138 @@ const FREE_MIB: u64 = 384;
 /// How long a trial may take, all its tries together: it ends itself, well
 /// before `sys::TIME_LIMIT`, which would kill `unshare` and nothing of it.
 const TRIAL_SECS: u64 = 20;
+
+/// What `unshare` runs, with the type, the tmpfs's size and the image's in
+/// MiB, and the seconds it has.  `tries` is what `probe` adds before it: a
+/// line for each try, "NAME ok", or what failed: "NAME image", "NAME mkfs",
+/// "NAME mount".
+///
+/// - It has a mount namespace of its own, where the tmpfs, the image and its
+///   mount are: no other process sees them, and they're gone with the
+///   namespace.  The image's loop device goes with its mount (mount -o loop
+///   makes it so).
+/// - It's process 1 of a PID namespace of its own: when it ends, the kernel
+///   kills whatever it started, a mkfs or a mount that hangs too, and so
+///   nothing keeps the mount namespace, which has a copy of every mount
+///   bko-holt sees.
+/// - "time out": it had its $4 seconds, and was killed.  The time is kept
+///   here, so it's kept when bko-holt is killed as well: nothing is printed
+///   before the kill, since a closed pipe would end what prints.
+const PROBE: &str = r#"p=/mnt; [ -d "$p" ] || p=/tmp
+t=$1; mb=$3; secs=$4
+try() {
+n=$1; shift; rm -f i
+dd if=/dev/zero of=i bs=1048576 count=0 seek="$mb" || { echo "$n image"; return 1; }
+"$@" >&2 || { echo "$n mkfs"; return 1; }
+mount -t "$t" -o loop "$p/i" "$p/m" || { echo "$n mount"; return 1; }
+echo "$n ok"; umount "$p/m"
+}
+trial() {
+mount --make-rprivate / && mount -t tmpfs -o size="$1"m,mode=0700 bko-holt "$p" && cd "$p" && mkdir m || exit 3
+tries
+}
+trial "$2" & w=$!
+{ sleep "$secs" >/dev/null 2>&1; kill -9 $w; } & k=$!
+wait $w
+[ $? -ne 137 ] || echo time out
+kill -9 $k
+exit 0
+"#;
+
+/// unshare's arguments to try C (a TY) as load would make it; where it
+/// doesn't mount, without the first 1, 2, ... of DOUBTS until one mounts,
+/// and as load would make it once more.  None: nothing to try.
+fn probe(sys: &Sys, ty: &str, c: &Value, doubts: &[&Feature]) -> Option<Vec<String>> {
+    // autorewritten
+    if doubts.is_empty() {
+        return None;
+    }
+    // The mkfs of C without the features OFF, as a shell's words, and the
+    // image's size.
+    let mkfs_without = |off: &[&Feature]| -> Option<(String, u32)> {
+        let (mut argv, mib) = mkfs(ty, &scratch(c, off))?;
+        // Not installed here is missing_tools' to say.
+        argv[0] = plan::find(sys, &argv[0])?;
+        let words: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+        Some((words.join(" "), mib))
+    };
+    let (full, mib) = mkfs_without(&[])?;
+    let fewer = (1..=doubts.len())
+        .map(|n| {
+            let (mkfs, _) = mkfs_without(&doubts[..n])?;
+            Some(format!("try {n} {mkfs}"))
+        })
+        .collect::<Option<Vec<_>>>()?
+        .join(" ||\n");
+    let script = format!(
+        "tries() {{
+try full {full} && return
+{fewer} || return
+try again {full}
+}}
+{PROBE}"
+    );
+    let [tmpfs, image, secs] = [
+        TMPFS_MIB.to_string(),
+        mib.to_string(),
+        TRIAL_SECS.to_string(),
+    ];
+    let argv = [
+        "-m", "-p", "-f", "sh", "-c", &script, "bko-holt", ty, &tmpfs, &image, &secs,
+    ];
+    Some(argv.map(String::from).into())
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Mounts,
+    /// It doesn't, and does without the first N doubtful features.
+    Cannot(usize),
+    /// Why it can't be told.
+    Unknown(String),
+}
+
+/// What the probe's output says (None: it couldn't be run, or didn't even
+/// end when its time was over).
+fn verdict(out: Option<&str>) -> Verdict {
+    // autorewritten
+    let Some(out) = out else {
+        return Verdict::Unknown("the trial couldn't be run (unshare), or didn't end".into());
+    };
+    let tries: Vec<(&str, &str)> = out
+        .lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .collect();
+    let said = |name: &str| tries.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+    // How many features the one that mounted was made without.
+    let without = tries
+        .iter()
+        .filter(|(_, r)| *r == "ok")
+        .find_map(|(n, _)| n.parse::<usize>().ok());
+    let why = match (said("full"), without, said("again")) {
+        (Some("ok"), _, _) => return Verdict::Mounts,
+        // Before "time out": what was said before its time was over counts.
+        (Some("mount"), Some(n), Some("mount")) => return Verdict::Cannot(n),
+        _ if said("time").is_some() => {
+            &format!("the trial's mkfs and mounts weren't done in {TRIAL_SECS} seconds")
+        }
+        (Some("mount"), Some(_), _) => "the trial's mount failed, and then didn't fail again",
+        (Some("mount"), None, _) => {
+            "the trial's mount failed, with and without them, so for another reason (no loop device?)"
+        }
+        (Some("mkfs"), _, _) => {
+            "this system's mkfs couldn't make it on the trial's image, so format may fail too"
+        }
+        _ => "the trial couldn't be set up (its namespaces, tmpfs or image)",
+    };
+    Verdict::Unknown(why.into())
+}
+
+/// The types whose driver the kernel must have at all (ext2's and ext3's
+/// can be ext4's).
+const DRIVERS: [&str; 8] = [
+    "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
+];
 
 /// A filesystem format makes and a stage mounts.
 struct Made<'a> {
@@ -330,115 +456,6 @@ fn made(built: &Built) -> Vec<Made<'_>> {
         }
     }
     out
-}
-
-/// What `unshare` runs, in a mount namespace of its own, where the tmpfs,
-/// the image and its mount are (no other process sees them, and they're gone
-/// with the namespace; the image's loop device goes with its mount: mount -o
-/// loop makes it so), and as process 1 of a PID namespace of its own: when
-/// it ends, the kernel kills whatever it started, a mkfs or a mount that
-/// hangs too, and so nothing keeps the mount namespace, which has a copy of
-/// every mount bko-holt sees.  `tries` is what `probe` adds before it: a
-/// line for each try, "NAME ok", or "NAME mkfs", "NAME mount": which of them
-/// failed.  "time out": it had its $4 seconds, and was killed.  (The time is
-/// kept here, so it's kept when bko-holt is killed as well: nothing is
-/// printed before the kill, since a closed pipe would end what prints.)
-const PROBE: &str = r#"p=/mnt; [ -d "$p" ] || p=/tmp
-t=$1; mb=$3; secs=$4
-try() {
-n=$1; shift; rm -f i
-dd if=/dev/zero of=i bs=1048576 count=0 seek="$mb" || { echo "$n image"; return 1; }
-"$@" >&2 || { echo "$n mkfs"; return 1; }
-mount -t "$t" -o loop "$p/i" "$p/m" || { echo "$n mount"; return 1; }
-echo "$n ok"; umount "$p/m"
-}
-trial() {
-mount --make-rprivate / && mount -t tmpfs -o size="$1"m,mode=0700 bko-holt "$p" && cd "$p" && mkdir m || exit 3
-tries
-}
-trial "$2" & w=$!
-{ sleep "$secs" >/dev/null 2>&1; kill -9 $w; } & k=$!
-wait $w
-[ $? -ne 137 ] || echo time out
-kill -9 $k
-exit 0
-"#;
-
-/// unshare's arguments to try C (a TY) as load would make it; where it
-/// doesn't mount, without the first 1, 2, ... of DOUBTS until one mounts,
-/// and as load would make it once more.  None: nothing to try.
-fn probe(sys: &Sys, ty: &str, c: &Value, doubts: &[&Feature]) -> Option<Vec<String>> {
-    if doubts.is_empty() {
-        return None;
-    }
-    let line = |off: &[&Feature]| -> Option<(String, u32)> {
-        let (mut argv, mib) = mkfs(ty, &scratch(c, off))?;
-        // Not installed here is missing_tools' to say.
-        argv[0] = plan::find(sys, &argv[0])?;
-        let words: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
-        Some((words.join(" "), mib))
-    };
-    let (full, mib) = line(&[])?;
-    let without = (1..=doubts.len())
-        .map(|n| Some(format!("try {n} {}", line(doubts.get(..n)?)?.0)))
-        .collect::<Option<Vec<_>>>()?
-        .join(" ||\n");
-    let script = format!(
-        "tries() {{\ntry full {full} && return\n{without} || return\ntry again {full}\n}}\n{PROBE}"
-    );
-    Some(
-        ["-m", "-p", "-f", "sh", "-c", &script, "bko-holt", ty]
-            .iter()
-            .map(ToString::to_string)
-            .chain([
-                TMPFS_MIB.to_string(),
-                mib.to_string(),
-                TRIAL_SECS.to_string(),
-            ])
-            .collect(),
-    )
-}
-
-#[derive(Debug, PartialEq)]
-enum Verdict {
-    Mounts,
-    /// It doesn't, and does without the first N doubtful features.
-    Cannot(usize),
-    Unknown(String),
-}
-
-/// What the probe's output says (None: it couldn't be run, or didn't even
-/// end when its time was over).
-fn verdict(out: Option<&str>) -> Verdict {
-    let Some(out) = out else {
-        return Verdict::Unknown("the trial couldn't be run (unshare), or didn't end".into());
-    };
-    let tries: Vec<(&str, &str)> = out
-        .lines()
-        .filter_map(|l| l.trim().split_once(' '))
-        .collect();
-    let said = |name: &str| tries.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
-    let without = tries
-        .iter()
-        .find_map(|(n, r)| n.parse::<usize>().ok().filter(|_| *r == "ok"));
-    match (said("full"), without, said("again")) {
-        (Some("ok"), _, _) => Verdict::Mounts,
-        (Some("mount"), Some(n), Some("mount")) => Verdict::Cannot(n),
-        _ if said("time").is_some() => Verdict::Unknown(format!(
-            "the trial's mkfs and mounts weren't done in {TRIAL_SECS} seconds"
-        )),
-        (Some("mount"), Some(_), _) => {
-            Verdict::Unknown("the trial's mount failed, and then didn't fail again".into())
-        }
-        (Some("mount"), None, _) => Verdict::Unknown(
-            "the trial's mount failed, with and without them, so for another reason (no loop device?)"
-                .into(),
-        ),
-        (Some("mkfs"), _, _) => {
-            Verdict::Unknown("this system's mkfs couldn't make it on the trial's image, so format may fail too".into())
-        }
-        _ => Verdict::Unknown("the trial couldn't be set up (its namespaces, tmpfs or image)".into()),
-    }
 }
 
 /// Whether the kernel here has filesystem TY: Some(false) only when it isn't

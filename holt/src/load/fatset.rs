@@ -116,101 +116,118 @@ fn geometry(b: &[u8]) -> Result<Geometry, String> {
     })
 }
 
-/// S's fields written into boot sector B (the primary or its backup).
-fn patch_boot(b: &mut [u8], g: &Geometry, s: &Set) {
-    if let Some(id) = s.id {
-        b[g.ebr + 3..g.ebr + 7].copy_from_slice(&id.to_le_bytes());
-    }
-    if let Some(m) = s.media {
-        b[21] = m;
-    }
-    if let Some(o) = &s.oem {
-        b[3..11].copy_from_slice(o);
-    }
-    if let Some(h) = s.hidden {
-        b[28..32].copy_from_slice(&h.to_le_bytes());
-    }
-}
-
-fn read(f: &File, off: u64, len: u64) -> Result<Vec<u8>, String> {
-    let mut b = vec![0u8; len as usize];
-    f.read_exact_at(&mut b, off)
-        .map_err(|e| format!("reading {len} bytes at {off}: {e}"))?;
-    Ok(b)
-}
-
-fn write(f: &File, off: u64, b: &[u8]) -> Result<(), String> {
-    f.write_all_at(b, off)
-        .map_err(|e| format!("writing {} bytes at {off}: {e}", b.len()))
-}
-
 /// S set in the FAT on F: what changed, as words for the log.
+///
+/// # Errors
+///
+/// When F holds no FAT with a volume ID (nothing is written then), a sector
+/// can't be read or written, or what was written doesn't read back.
 pub fn set(f: &File, s: &Set) -> Result<Vec<String>, String> {
-    let first = read(f, 0, 512)?;
-    let g = geometry(&first)?;
-    let mut boot = if g.bps == 512 {
-        first
-    } else {
-        read(f, 0, g.bps)?
-    };
-    let mut said = Vec::new();
+    // autorewritten
+    // The sector size isn't known yet; 512 bytes hold all the fields.
+    let mut boot = read(f, 0, 512)?;
+    let g = geometry(&boot)?;
+    if g.bps > 512 {
+        boot = read(f, 0, g.bps)?;
+    }
+
     // Entry 0 of each FAT repeats the media byte: those first, the backup
     // boot sector next, the boot sector last, so a FAT whose boot sector
     // says the new media byte has it everywhere.
-    if let Some(m) = s.media {
+    if let Some(media) = s.media {
         for i in 0..g.fats {
-            let off = (g.reserved + i * g.fatsz) * g.bps;
-            let mut sec = read(f, off, g.bps)?;
-            sec[0] = m;
-            write(f, off, &sec)?;
+            let at = (g.reserved + i * g.fatsz) * g.bps;
+            let mut sector = read(f, at, g.bps)?;
+            sector[0] = media;
+            write(f, at, &sector)?;
         }
-        said.push(format!("media 0x{m:02x} (boot sector and {} FATs)", g.fats));
     }
-    if let Some(bk) = g.backup {
-        let off = bk * g.bps;
-        let mut sec = read(f, off, g.bps)?;
+    let mut patched_backup = None;
+    if let Some(n) = g.backup {
+        let at = n * g.bps;
+        let mut sector = read(f, at, g.bps)?;
         // Only a backup that is the boot sector's copy (its signature and
         // BPB geometry) is one to keep in step.
-        if geometry(&sec).is_ok_and(|x| x == g) {
-            patch_boot(&mut sec, &g, s);
-            write(f, off, &sec)?;
-            said.push(format!("backup boot sector {bk}"));
+        if geometry(&sector).is_ok_and(|its| its == g) {
+            patch(&mut sector, &g, s);
+            write(f, at, &sector)?;
+            patched_backup = Some(n);
         }
     }
-    patch_boot(&mut boot, &g, s);
+    patch(&mut boot, &g, s);
     write(f, 0, &boot)?;
     f.sync_all().map_err(|e| format!("sync: {e}"))?;
+    check_written(f, &boot, s.id)?;
+
+    let words = [
+        s.id.map(|id| format!("volume ID {}", id_text(id))),
+        s.media
+            .map(|m| format!("media 0x{m:02x} (boot sector and {} FATs)", g.fats)),
+        patched_backup.map(|n| format!("backup boot sector {n}")),
+        s.oem.map(|oem| {
+            let name = String::from_utf8_lossy(&oem);
+            format!("OEM name {:?}", name.trim_end())
+        }),
+        s.hidden.map(|n| format!("hidden sectors {n}")),
+    ];
+    Ok(words.into_iter().flatten().collect())
+}
+
+/// S's fields written into boot sector B (the primary or its backup).
+fn patch(b: &mut [u8], g: &Geometry, s: &Set) {
+    // autorewritten
+    if let Some(oem) = s.oem {
+        b[3..11].copy_from_slice(&oem);
+    }
+    if let Some(media) = s.media {
+        b[21] = media;
+    }
+    if let Some(hidden) = s.hidden {
+        b[28..32].copy_from_slice(&hidden.to_le_bytes());
+    }
     if let Some(id) = s.id {
-        said.insert(0, format!("volume ID {:04X}-{:04X}", id >> 16, id & 0xffff));
+        b[g.ebr + 3..g.ebr + 7].copy_from_slice(&id.to_le_bytes());
     }
-    if let Some(o) = &s.oem {
-        said.push(format!(
-            "OEM name {:?}",
-            String::from_utf8_lossy(o).trim_end()
-        ));
-    }
-    if let Some(h) = s.hidden {
-        said.push(format!("hidden sectors {h}"));
-    }
-    // Read back: the boot sector as written, and the probe's view of it.
-    let back = read(f, 0, g.bps)?;
+}
+
+/// Reads the boot sector back from F: it must be BOOT, and probe as a FAT
+/// with volume ID ID, if one was set.
+fn check_written(f: &File, boot: &[u8], id: Option<u32>) -> Result<(), String> {
+    // autorewritten
+    let back = read(f, 0, boot.len() as u64)?;
     if back != boot {
         return Err("the boot sector read back isn't what was written".into());
     }
-    let mut probe_bytes = back;
-    probe_bytes.resize(512.max(g.bps as usize), 0);
-    let c = crate::probe::fat::probe(&crate::bytes::MemSource(probe_bytes))
+    let probed = crate::probe::fat::probe(&crate::bytes::MemSource(back))
         .ok_or("the FAT doesn't probe as one after writing")?;
-    if let Some(id) = s.id {
-        let want = format!("{:04X}-{:04X}", id >> 16, id & 0xffff);
-        if c.uuid.as_deref() != Some(want.as_str()) {
+    if let Some(want) = id.map(id_text) {
+        // The OEM names of NTFS and exFAT make the probe see one of those,
+        // with its ID from another place.
+        if probed.uuid.as_ref() != Some(&want) {
             return Err(format!(
                 "its volume ID reads back as {:?}, not {want}",
-                c.uuid
+                probed.uuid
             ));
         }
     }
-    Ok(said)
+    Ok(())
+}
+
+/// A volume ID as the probe prints it.
+fn id_text(id: u32) -> String {
+    format!("{:04X}-{:04X}", id >> 16, id & 0xffff)
+}
+
+fn read(f: &File, at: u64, len: u64) -> Result<Vec<u8>, String> {
+    let mut b = vec![0; len as usize];
+    f.read_exact_at(&mut b, at)
+        .map_err(|e| format!("reading {len} bytes at {at}: {e}"))?;
+    Ok(b)
+}
+
+fn write(f: &File, at: u64, b: &[u8]) -> Result<(), String> {
+    f.write_all_at(b, at)
+        .map_err(|e| format!("writing {} bytes at {at}: {e}", b.len()))
 }
 
 const USAGE: &str =

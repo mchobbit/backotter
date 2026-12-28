@@ -740,57 +740,40 @@ impl Media {
         Some(lines)
     }
 
-    /// The mount points of the file systems that find a file's blocks by a map, as ext2
-    /// does, and those of all others, by Mondo's list.
+    /// The mount points by Mondo's list, and whether each one's file system
+    /// finds a file's blocks by a map, as ext2 does.
     fn mounts(&self) -> Vec<(Vec<u8>, bool)> {
-        let list = self.record_files.get("tmp/mountlist.txt");
-        let rows = match list {
-            Some(Small::Bytes(b)) => mountlist::parse(b).unwrap_or_default(),
-            _ => Vec::new(),
+        // autorewritten
+        let Some(Small::Bytes(list)) = self.record_files.get("tmp/mountlist.txt") else {
+            return Vec::new();
         };
-        let rows = rows.into_iter().filter(|r| r.mount.starts_with('/'));
-        let on_map = |f: &str| matches!(f, "ext2" | "ext3");
-        rows.map(|r| (r.mount.as_bytes()[1..].to_vec(), on_map(&r.format)))
+        let rows = mountlist::parse(list).unwrap_or_default();
+        rows.iter()
+            .filter_map(|r| {
+                let at = r.mount.strip_prefix('/')?;
+                let on_map = matches!(r.format.as_str(), "ext2" | "ext3");
+                Some((at.into(), on_map))
+            })
             .collect()
     }
 
     fn take_bigs(&mut self, found: &Found) -> Result<(), Refusal> {
+        // autorewritten
         let mounts = self.mounts();
         for (&number, slices) in &found.slices {
             let no = |text: String| {
                 Refusal::new("slice0", format!("slice 0 of big file {number}: {text}"))
             };
+            // A packed one counts as missing too.
             let Some((None, first)) = slices.get(&0) else {
                 return Err(no("it's missing, and only it says what the file is".into()));
             };
-            let read = |r: io::Result<Vec<u8>>| r.map_err(|e| no(format!("can't be read: {e}")));
-            let bytes = read(small_file(&self.discs[first.medium].dir, &first.rel))?;
+            let bytes = small_file(&self.discs[first.medium].dir, &first.rel)
+                .map_err(|e| no(format!("can't be read: {e}")))?;
             let info = parse_slice0(&bytes).map_err(no)?;
-            let mut parts = Vec::new();
-            let mut cut = None;
-            for n in 1u32.. {
-                let Some((codec, place)) = slices.get(&n) else {
-                    cut = Some(format!("slice {n} is missing"));
-                    break;
-                };
-                let size = self.size(place, "slice0")?;
-                if size == 0 && codec.is_none() {
-                    let after = slices.range(n..).count() - 1;
-                    if after > 0 {
-                        let name = show(&info.name);
-                        self.note(format!("{after} slices after the end of {name}; not read"));
-                    }
-                    break;
-                }
-                parts.push(Part {
-                    medium: place.medium,
-                    rel: place.rel.clone(),
-                    codec: *codec,
-                    size,
-                });
-            }
-            let at = mounts.iter().map(|(at, _)| &at[..]);
-            let on = room::deepest(at, no_slash(&info.name));
+            let (parts, cut) = self.parts(slices, &info.name)?;
+            let places = mounts.iter().map(|(at, _)| at.as_slice());
+            let on = room::deepest(places, no_slash(&info.name));
             self.bigs.push(BigFile {
                 had_holes: info.had_holes(on.is_some_and(|i| mounts[i].1)),
                 number,
@@ -802,54 +785,87 @@ impl Media {
         Ok(())
     }
 
+    /// The data slices of the big file NAME, from 1 to the empty one that
+    /// ends it; or up to one that is missing, and that this cuts it.
+    fn parts(
+        &mut self,
+        slices: &BTreeMap<u32, (Option<Codec>, Place)>,
+        name: &[u8],
+    ) -> Result<(Vec<Part>, Option<String>), Refusal> {
+        // autorewritten
+        let mut parts = Vec::new();
+        for n in 1.. {
+            let Some((codec, place)) = slices.get(&n) else {
+                return Ok((parts, Some(format!("slice {n} is missing"))));
+            };
+            let size = self.size(place, "slice0")?;
+            // A packed one is never the end, even with no bytes in it.
+            if size == 0 && codec.is_none() {
+                let after = slices.range(n..).count() - 1;
+                if after > 0 {
+                    let name = show(name);
+                    self.note(format!("{after} slices after the end of {name}; not read"));
+                }
+                break;
+            }
+            parts.push(Part {
+                medium: place.medium,
+                rel: place.rel.clone(),
+                codec: *codec,
+                size,
+            });
+        }
+        Ok((parts, None))
+    }
+
     fn size(&self, place: &Place, code: &'static str) -> Result<u64, Refusal> {
-        let r = self.file(place).map(|f| f.size());
-        r.map_err(|e| Refusal::new(code, format!("{} can't be read: {e}", place.rel)))
+        match self.file(place) {
+            Ok(f) => Ok(f.size()),
+            Err(e) => Err(Refusal::new(
+                code,
+                format!("{} can't be read: {e}", place.rel),
+            )),
+        }
     }
 
     /// The records' counts and names against what is there.
     fn compare(&mut self, big_names: Option<&[Vec<u8>]>) {
-        let have: HashSet<&[u8]> = self.bigs.iter().map(|b| b.info.name.as_slice()).collect();
+        // autorewritten
         let listed = big_names.unwrap_or_default();
-        let missing = listed.iter().filter(|n| !have.contains(n.as_slice()));
-        let missing: Vec<_> = missing.cloned().collect();
         let known: HashSet<&[u8]> = listed.iter().map(Vec::as_slice).collect();
-        let extra = have.iter().filter(|n| !known.contains(*n)).count();
-        self.missing_bigs = missing;
+        let there: HashSet<&[u8]> = self.bigs.iter().map(|b| &b.info.name[..]).collect();
+        let extra = there.difference(&known).count();
+        let missing = listed.iter().filter(|n| !there.contains(&n[..]));
+        self.missing_bigs = missing.cloned().collect();
         if big_names.is_none() {
             self.note("there is no list of the big files, so nothing says if one is missing");
         } else if extra > 0 {
             self.note(format!("{extra} big files aren't in Mondo's list of them"));
         }
-        let there = self.count_listed(big_names);
-        self.short_lists = there.is_none_or(|n| self.records.files.is_some_and(|all| n < all));
-        if let (Some(files), Some(there)) = (self.records.files, there) {
-            if files != there {
-                self.note(format!(
-                    "the records count {files} files, the file lists {there}"
-                ));
-            }
+
+        let files = self.records.files;
+        let listed = self.count_listed(big_names);
+        self.short_lists = listed.is_none_or(|n| files.is_some_and(|all| n < all));
+        if let Some((files, listed)) = files.zip(listed).filter(|(all, n)| all != n) {
+            self.note(format!(
+                "the records count {files} files, the file lists {listed}"
+            ));
         }
     }
 
     /// Every program the backup needs is there.
     fn programs(&self, tools: &Tools) -> Result<(), Refusal> {
-        let mut need = Vec::new();
-        for s in &self.sets {
-            need.extend(match s.format {
-                Format::Afio => s.codec,
-                // Its name says what the user chose, not what star did.
-                Format::Star => {
-                    let mut head = [0; 9];
-                    let src = self.file(&s.place).ok();
-                    let n = src.and_then(|f| Range::whole(Arc::new(f)).peek(0, &mut head).ok());
-                    Codec::from_magic(&head[..n.unwrap_or(0)])
-                }
-            });
-        }
+        // autorewritten
+        let sets = self.sets.iter().filter_map(|s| match s.format {
+            Format::Afio => s.codec,
+            Format::Star => self.codec_of_star(&s.place),
+        });
         let written = self.bigs.iter().filter(|b| !b.info.is_image());
-        need.extend(written.flat_map(|b| &b.parts).filter_map(|p| p.codec));
-        let mut missing: Vec<_> = need.iter().filter_map(|&c| tools.missing(c)).collect();
+        let slices = written.flat_map(|b| &b.parts).filter_map(|p| p.codec);
+        let mut missing: Vec<_> = sets
+            .chain(slices)
+            .filter_map(|codec| tools.missing(codec))
+            .collect();
         missing.sort_unstable();
         missing.dedup();
         if missing.is_empty() {
@@ -860,6 +876,17 @@ impl Media {
             missing.join(", ")
         );
         Err(Refusal::new("no_program", text))
+    }
+
+    /// How the star set at PLACE is packed, by its first bytes: its name says
+    /// what the user chose, not what star did.  One that can't be read needs
+    /// no program.
+    fn codec_of_star(&self, place: &Place) -> Option<Codec> {
+        // As long as the longest magic number, lzop's.
+        let mut head = [0; 9];
+        let set = Range::whole(Arc::new(self.file(place).ok()?));
+        let n = set.peek(0, &mut head).ok()?;
+        Codec::from_magic(&head[..n])
     }
 
     /// The reader for SET, with its file list to look names up in (a star

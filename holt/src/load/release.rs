@@ -37,17 +37,19 @@ pub struct Step {
 }
 
 impl Step {
+    /// What the user is told it does.
     pub fn what(&self) -> String {
         match &self.action {
-            Action::Pool(n) => format!("ZFS pool {n} exported"),
-            Action::Crypt(n) => format!("LUKS mapping {n} closed"),
+            Action::Pool(name) => format!("ZFS pool {name} exported"),
+            Action::Crypt(name) => format!("LUKS mapping {name} closed"),
             Action::Lvm { vg, .. } => format!("volume group {vg} deactivated"),
-            Action::Md(n) => format!("md array {n} stopped"),
-            Action::Dm(n) => format!("device-mapper device {n} removed"),
+            Action::Md(name) => format!("md array {name} stopped"),
+            Action::Dm(name) => format!("device-mapper device {name} removed"),
         }
     }
 }
 
+/// What `plan` found: any problem refuses it all, steps or not.
 #[derive(Debug, Default)]
 pub struct Release {
     /// Top of the stack first.

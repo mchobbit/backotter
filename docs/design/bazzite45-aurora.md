@@ -5,8 +5,8 @@
 done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
 P3 is done too ("What P3 found"): its restore tests passed on all three systems,
 and the user approved the restore comparison on 2026-12-28. P4 has registered
-`kinoite45` ("What P4 did"). Its first SticTest2 trial gave a false pass, now
-fixed, so none of its own Test2 tests counts yet. This document extends
+`kinoite45` ("What P4 did"): HoltTest2 passes; SticTest2 and GuestTest2 wait for
+the user to accept known limits and log lines. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -502,9 +502,22 @@ only `holt:kinoite45`).
 
 2026-12-28. **State: `kinoite45` is registered beside `kinoite44`. Its corpus dump
 and golden plan are in, and the guest is published to vm-store as
-`i5def7af1ec31c421`, on all six hosts. No HoltTest2, SticTest2 or GuestTest2 run
-of it counts yet.** One trial of the SticTest2 check has run, and its pass was
-false ("The false pass", below).
+`i5def7af1ec31c421`, on all six hosts. HoltTest2 passes. SticTest2 and GuestTest2
+don't count as passed yet.** Merged into `main` as ccd9fc0de.
+
+**The first runs (2026-12-28)**
+
+- **HoltTest2:** PASS on Cinqcent, in the RAM disk (`t2h-20261228T1912-4e86`,
+  12 min 51 s). 0 differences in the files and in the dumps, and the restored
+  rollback boots. Peaks: 9.1 GiB of RAM disk and 3.9 GiB of memory.
+- **SticTest2's check, by hand:** the first trial's pass was false ("The false
+  pass", below). With the fix, trial `p4t2` on Cinqcent gave 64 PASS, 8 LIMIT and
+  0 FAIL on Kinoite 45 and on Kinoite 44, need for need the same. Two of the
+  limits, both on ext4, aren't in `limits.json`: the user is asked.
+- **GuestTest2:** TO-CLASS on Chopin (`t2v-20261228T1913-c307`). Every check of the
+  system passed or gave a known limit. 24 log lines are new for this guest: 23 are
+  accepted for `kinoite44`, and the other is `systemd-tmpfiles[N]: fchmod() of /
+  failed: Read-only file system`. The user is asked.
 
 **Registered**
 

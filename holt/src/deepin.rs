@@ -613,6 +613,7 @@ pub const TOKEN: &str = "usec-full-crypt";
 /// key derivation's kind and cost do without it, load's
 /// `luks_passphrase_keyslot`).
 pub fn header_note(sys: &Sys, luks: &[String], kept: &[String]) {
+    // autoreviewed: original kept
     let without: Vec<&str> = luks
         .iter()
         .filter(|d| !kept.contains(d))
@@ -663,93 +664,94 @@ pub fn refusal(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::SourceChroot;
+    use crate::testutil::Tree as Root;
 
+    /// Run 6's two deployments (docs/design/deepin.md), the default first,
+    /// their base and the layer the default's first boot made.
     const ID0: &str = "09d731ac2630ab9a03bc35dc245413e639c5b4db38e75457255ed8e732e5f53d.0";
     const ID1: &str = "9f257cf21f77f976d69c8cc45ff9a292868410c8ee2556e16f0806ec682551f0.0";
+    const BASE: &str = "8ce136004ec55186c3da1bf2122cbdc81e97b91a28f663656604a59565338bcb.1";
+    const LAYER: &str = "a769c2cac15c142a";
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|&s| s.into()).collect()
+    }
+
+    /// GOT has one text for each of WANT, in its order, with that in it.
+    fn assert_told(got: &[String], want: &[&str]) {
+        assert_eq!(got.len(), want.len(), "{got:#?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.contains(w), "no {w:?} in {g:?}");
+        }
+    }
+
+    // ---- names and small texts
+
+    #[test]
+    fn deepin_is_told_by_its_id_alone() {
+        // autorewritten
+        let os = |fields: &[(&str, &str)]| {
+            let fields = fields.iter().map(|&(k, v)| (k.into(), v.into()));
+            is_deepin(Some(&OsRelease(fields.collect())))
+        };
+        assert!(os(&[("ID", "deepin")]));
+        // The last one given counts, as in a shell.
+        assert!(os(&[("ID", "debian"), ("ID", "deepin")]));
+        assert!(!os(&[("ID", "deepin"), ("ID", "debian")]));
+        assert!(!os(&[("ID", "uos"), ("ID_LIKE", "deepin")]));
+        assert!(!os(&[("ID", "Deepin")]));
+        assert!(!is_deepin(None));
+    }
 
     #[test]
     fn ids() {
-        for ok in [ID0, "a769c2cac15c142a", "a_b-c.1"] {
+        // autorewritten
+        let longest = "a".repeat(128);
+        for ok in [ID0, LAYER, "a_b-c.1", ".a", "-x", "Z", &longest] {
             assert!(safe_id(ok), "{ok}");
         }
-        for bad in ["", ".", "..", "a/b", "a b", "a:b", "a\\b", "$(x)", "a\n"] {
+        let too_long = "a".repeat(129);
+        for bad in [
+            "", ".", "..", "...", "a/b", "a b", "a:b", "a\\b", "$(x)", "a\n", "é", &too_long,
+        ] {
             assert!(!safe_id(bad), "{bad:?}");
         }
+    }
+
+    /// Only empty and `key:value` lines are passed over: a line that is no
+    /// id is left for `Deployment::read` to refuse.
+    #[test]
+    fn status_list_lines() {
+        // autorewritten
         assert_eq!(
             status_ids(&format!("{ID0}\n\nexpired:{ID1}\n {ID1} \n")),
             [ID0, ID1]
         );
+        assert_eq!(
+            status_ids("b\r\na\n \t\n# x\na: b\nb\n../x"),
+            ["b", "a", "# x", "b", "../x"]
+        );
+        assert!(status_ids("").is_empty());
     }
 
     #[test]
     fn settings() {
+        // autorewritten
         let c = "# upper=x\nupper = a769c2cac15c142a \nlower=default\nopt_upper=\n";
         assert_eq!(setting(c, "upper").as_deref(), Some("a769c2cac15c142a"));
         assert_eq!(setting(c, "lower").as_deref(), Some("default"));
         assert_eq!(setting(c, "opt_upper"), None);
         assert_eq!(setting(c, "opt_lower"), None);
+        // The last one given, but an empty one doesn't clear it.
+        let c = "upper=a\n upper=b\nupper=\n  # upper=c\nupper\n";
+        assert_eq!(setting(c, "upper").as_deref(), Some("b"));
+        // All after the first `=` is the value, as it stands.
+        let c = "a=\"b=c\" # d\n";
+        assert_eq!(setting(c, "a").as_deref(), Some("\"b=c\" # d"));
     }
 
-    /// `writable.json`: run 7's shape, the same switches at the top level,
-    /// and what tells nothing, which is never "off".
-    #[test]
-    fn writable_switches() {
-        let json = |enable: &str, booted: &str| {
-            format!(
-                "{{\n    \"version\": 5,\n    \"conf\": {{\n        \"enable\": {enable},\n        \"booted\": {booted},\n        \"whitelist\": []\n    }}\n}}"
-            )
-        };
-        assert_eq!(writable_json(&json("false", "false")), None);
-        assert_eq!(writable_json("{\"enable\":false,\"booted\":false}"), None);
-        for (t, want) in [
-            (json("true", "false"), "has \"enable\": true"),
-            (json("false", "true"), "has \"booted\": true"),
-            (
-                "{\"enable\":true,\"booted\":false}".into(),
-                "has \"enable\": true",
-            ),
-            (
-                "{\"enable\":true,\"conf\":{\"enable\":false,\"booted\":false}}".into(),
-                "has \"enable\": true",
-            ),
-            (json("\"true\"", "false"), "has no \"enable\""),
-            (json("false", "null"), "has no \"booted\""),
-            ("{\"version\":5,\"conf\":null}".into(), "has no \"enable\""),
-            ("[]".into(), "has no \"enable\""),
-            (String::new(), "isn't JSON"),
-            (json("false", "false")[..60].into(), "isn't JSON"),
-        ] {
-            let e = writable_json(&t).unwrap_or_else(|| panic!("{t}: not told"));
-            assert!(e.contains(want), "{t}: {e}");
-        }
-    }
-
-    #[test]
-    fn which_deployment_runs() {
-        let ids = [ID0.to_string(), ID1.to_string()];
-        assert_eq!(
-            booted(
-                "BOOT_IMAGE=/boot/vmlinuz-6.18.56 root=UUID=x ostree=auto",
-                &[],
-                &ids
-            ),
-            Some((ID0.to_string(), false))
-        );
-        // A deploy since the start: the list of then, not of now.
-        assert_eq!(
-            booted("BOOT_IMAGE=/boot/vmlinuz-6.18.56", &ids[1..], &ids),
-            Some((ID1.to_string(), false))
-        );
-        assert_eq!(
-            booted(
-                &format!("BOOT_IMAGE=/boot/immutable/{ID1}/vmlinuz-6.18.56 ostree=auto"),
-                &ids,
-                &ids
-            ),
-            Some((ID1.to_string(), true))
-        );
-        assert_eq!(booted("", &[], &[]), None);
-    }
+    // ---- a deployment and its layers
 
     /// A tree of the files FILES and the directories DIRS.
     fn with_tree<R>(
@@ -763,96 +765,736 @@ mod tests {
         })
     }
 
-    /// Run 6's two deployments (docs/design/deepin.md): the default on the
-    /// layer its first boot's merge made, over its own uppers; the rollback
-    /// one on that layer alone.
+    /// `Deployment::read` of ID with that `config` and base, whose `usr` is
+    /// there for BASE alone.
+    fn deployment(
+        id: &str,
+        config: Option<&str>,
+        base: Option<&str>,
+    ) -> Result<Deployment, String> {
+        // autorewritten
+        let files: Vec<(String, String)> = [
+            (format!("{DATA}/{id}/config"), config),
+            (format!("{DATA}/{id}/checkout/{OSTREE_PARENT}"), base),
+        ]
+        .into_iter()
+        .filter_map(|(path, text)| Some((path, text?.to_string())))
+        .collect();
+        with_tree(&files, &[format!("{BASES}/{BASE}/usr")], |t| {
+            Deployment::read(t, id)
+        })
+    }
+
+    #[test]
+    fn a_deployment_and_its_defaults() {
+        // autorewritten
+        let read = |config: &str| {
+            let d = deployment(ID0, Some(config), Some(&format!(" {BASE}\n"))).unwrap();
+            assert_eq!((d.id.as_str(), d.base.as_str()), (ID0, BASE));
+            [d.upper, d.lower, d.opt_upper, d.opt_lower]
+        };
+        assert_eq!(read(""), ["default", "none", "default", "none"]);
+        // `/opt` goes by the other two where it has none of its own.
+        assert_eq!(read("upper=a\nlower=b"), ["a", "b", "a", "b"]);
+        assert_eq!(
+            read("upper=a\nlower=b\nopt_upper=none\nopt_lower=default:c"),
+            ["a", "b", "none", "default:c"]
+        );
+    }
+
+    /// What is wrong with a deployment, the first thing first.
+    #[test]
+    fn a_deployment_refused() {
+        // autorewritten
+        let at = format!("{DATA}/{ID0}");
+        let parent = format!("{at}/checkout/{OSTREE_PARENT}");
+        let config = |text: &str| deployment(ID0, Some(text), Some(BASE)).unwrap_err();
+
+        assert_eq!(
+            deployment("../\"x", None, None).unwrap_err(),
+            format!("{STATUS_LIST} names a deployment \"../\\\"x\", which is no deployment's id")
+        );
+        assert_eq!(
+            deployment(ID0, None, None).unwrap_err(),
+            format!("{at}/config can't be read")
+        );
+        assert_eq!(
+            deployment(ID0, Some("upper=/"), None).unwrap_err(),
+            format!("{parent} can't be read")
+        );
+        assert_eq!(
+            deployment(ID0, Some("upper=/"), Some("a\tb\n")).unwrap_err(),
+            format!("{parent} holds \"a\\tb\", which is no deployment's id")
+        );
+        assert_eq!(
+            deployment(ID0, Some("upper=/"), Some("gone")).unwrap_err(),
+            format!("its base deployment {BASES}/gone isn't there, or has no usr")
+        );
+        // A setting that leads out of the layers.
+        assert_eq!(
+            config("upper=../../etc"),
+            format!("{at}/config: upper=../../etc: not a layer's name")
+        );
+        assert_eq!(
+            config("upper=default:../x"),
+            format!("{at}/config: upper=default:../x: not a deployment's id")
+        );
+        assert_eq!(
+            config("upper=default:"),
+            format!("{at}/config: upper=default:: not a deployment's id")
+        );
+        let all = ["opt_lower=/4", "opt_upper=/3", "lower=/2", "upper=/1"];
+        for (n, first) in all.iter().enumerate() {
+            let e = config(&all[..=n].join("\n"));
+            assert!(e.contains(&format!("config: {first}: ")), "{e}");
+        }
+    }
+
+    /// The default deployment on the layer its first boot's merge made, over
+    /// its own uppers.
     #[test]
     fn stacks() {
-        let base = "8ce136004ec55186c3da1bf2122cbdc81e97b91a28f663656604a59565338bcb.1";
-        let layer = "/persistent/overlay/data/layer-a769c2cac15c142a";
-        let files = [
-            (
-                format!("{DATA}/{ID0}/config"),
-                "upper=a769c2cac15c142a\nlower=default\n".to_string(),
-            ),
-            (
-                format!("{DATA}/{ID0}/checkout/{OSTREE_PARENT}"),
-                format!("{base}\n"),
-            ),
-        ];
-        let mut dirs = vec![layer.to_string()];
-        for d in OVERLAID {
-            dirs.push(format!("{layer}/{d}"));
-            dirs.push(format!("{OVERLAY}/{ID0}/{d}-upper"));
-            dirs.push(format!("{DATA}/{ID0}/checkout/{d}"));
-            dirs.push(format!("{BASES}/{base}/{d}"));
-        }
-        with_tree(&files, &dirs, |t| {
-            let d = Deployment::read(t, ID0).unwrap();
-            assert_eq!(d.base, base);
+        // autorewritten
+        let d = Deployment {
+            id: ID0.into(),
+            base: BASE.into(),
+            upper: LAYER.into(),
+            lower: "default".into(),
+            opt_upper: format!("default:{ID1}"),
+            opt_lower: "none".into(),
+        };
+        let everything = Tree {
+            read: &|_| None,
+            is_dir: &|_| true,
+        };
+        for dir in ["usr", "etc"] {
             assert_eq!(
-                (d.opt_upper.as_str(), d.opt_lower.as_str()),
-                ("a769c2cac15c142a", "default")
-            );
-            assert_eq!(
-                d.stack(t, "usr"),
+                d.stack(&everything, dir),
                 [
-                    format!("{layer}/usr"),
-                    format!("{OVERLAY}/{ID0}/usr-upper"),
-                    format!("{DATA}/{ID0}/checkout/usr"),
-                    format!("{BASES}/{base}/usr"),
+                    format!("{OVERLAY}/layer-{LAYER}/{dir}"),
+                    format!("{OVERLAY}/{ID0}/{dir}-upper"),
+                    format!("{DATA}/{ID0}/checkout/{dir}"),
+                    format!("{BASES}/{BASE}/{dir}"),
                 ]
             );
-            assert_eq!(d.stack(t, "opt").len(), 4);
-            // Flags.
-            assert!(d.pending(&|_| false).is_empty());
-            assert_eq!(d.pending(&|_| true).len(), 3);
-            // The other deployment has no config here.
-            assert!(
-                Deployment::read(t, ID1)
-                    .unwrap_err()
-                    .contains("config can't be read")
-            );
-            assert!(Deployment::read(t, "../x").is_err());
+        }
+        assert_eq!(
+            d.stack(&everything, "opt"),
+            [
+                format!("{OVERLAY}/{ID1}/opt-upper"),
+                format!("{DATA}/{ID0}/checkout/opt"),
+                format!("{BASES}/{BASE}/opt"),
+            ]
+        );
+
+        // Only what is there, once; a value that names nothing is no layer.
+        let own_upper = format!("{OVERLAY}/{ID0}/usr-upper");
+        let base_usr = format!("{BASES}/{BASE}/usr");
+        with_tree(&[], &[base_usr.clone(), own_upper.clone()], |t| {
+            assert_eq!(d.stack(t, "usr"), [own_upper.clone(), base_usr.clone()]);
+            let twice = Deployment {
+                upper: format!("default:{ID0}"),
+                ..d.clone()
+            };
+            assert_eq!(twice.stack(t, "usr"), [own_upper, base_usr.clone()]);
+            let bad = Deployment {
+                upper: "../x".into(),
+                lower: "default:..".into(),
+                ..d.clone()
+            };
+            assert_eq!(bad.stack(t, "usr"), [base_usr]);
         });
-        // Its layer not made yet (it has never been booted): read, the
-        // layer told once and in no stack.
-        with_tree(&files, &dirs, |t| {
-            assert!(
-                Deployment::read(t, ID0)
-                    .unwrap()
-                    .absent_layers(t)
-                    .is_empty()
-            );
+    }
+
+    #[test]
+    fn layers_that_are_absent() {
+        // autorewritten
+        let layer = |hash: &str| format!("{OVERLAY}/layer-{hash}");
+        let d = Deployment {
+            id: ID1.into(),
+            upper: "d".into(),
+            lower: "c".into(),
+            opt_upper: "d".into(),
+            opt_lower: "b".into(),
+            ..Deployment::default()
+        };
+        // Each told once, in the settings' order.
+        with_tree(&[], &[], |t| {
+            assert_eq!(d.absent_layers(t), [layer("d"), layer("c"), layer("b")]);
         });
-        let unbooted: Vec<String> = dirs
-            .iter()
-            .filter(|d| !d.starts_with(layer))
-            .cloned()
-            .collect();
-        with_tree(&files, &unbooted, |t| {
-            let d = Deployment::read(t, ID0).unwrap();
-            assert_eq!(d.absent_layers(t), [layer]);
+        with_tree(&[], &[layer("d"), layer("b")], |t| {
+            assert_eq!(d.absent_layers(t), [layer("c")]);
+        });
+        // Nor are the deployments' own uppers and what names no layer told.
+        let d = Deployment {
+            upper: "default".into(),
+            lower: format!("default:{ID0}"),
+            opt_upper: "none".into(),
+            opt_lower: "../x".into(),
+            ..d
+        };
+        with_tree(&[], &[], |t| assert!(d.absent_layers(t).is_empty()));
+    }
+
+    /// No hash starts with `default`; a name that does is taken for a
+    /// layer's directory with a deployment's uppers in it.
+    #[test]
+    fn a_name_that_starts_with_default() {
+        let read = deployment(ID0, Some("upper=default_x"), Some(BASE));
+        let d = read.unwrap();
+        let upper = format!("{OVERLAY}/layer-default_x/usr-upper");
+        with_tree(&[], std::slice::from_ref(&upper), |t| {
+            assert_eq!(d.stack(t, "usr"), [upper.as_str()]);
+            assert!(d.absent_layers(t).is_empty());
+        });
+    }
+
+    #[test]
+    fn pending_work() {
+        // autorewritten
+        let d = Deployment {
+            id: ID0.into(),
+            ..Deployment::default()
+        };
+        let told = [
+            format!(
+                "a merge of its modifications is pending ({DATA}/{ID0}/merge_modification_flag)"
+            ),
+            format!("its cleanup is pending ({DATA}/{ID0}/pending_clean_flag)"),
+            format!(
+                "a confirmed rollback's /var is still to be merged ({OVERLAY}/{ID0}/var_upper_confirm_rollback_flag)"
+            ),
+        ];
+        assert_eq!(d.pending(&|_| true), told);
+        assert!(d.pending(&|_| false).is_empty());
+        assert_eq!(d.pending(&|f| f.contains("clean")), told[1..2]);
+    }
+
+    // ---- what the running system is doing
+
+    #[test]
+    fn which_deployment_runs() {
+        // autorewritten
+        let ids = strings(&[ID0, ID1]);
+        let first = Some((ID0.to_string(), false));
+        let rollback = Some((ID1.to_string(), true));
+        let entry = format!("BOOT_IMAGE=/boot/immutable/{ID1}/vmlinuz-6.18.56");
+
+        assert_eq!(
+            booted(
+                "BOOT_IMAGE=/boot/vmlinuz-6.18.56 root=UUID=x ostree=auto",
+                &[],
+                &ids
+            ),
+            first
+        );
+        // A deploy since the start: the list of then, not of now.
+        assert_eq!(
+            booted("BOOT_IMAGE=/boot/vmlinuz-6.18.56", &ids[1..], &ids),
+            Some((ID1.to_string(), false))
+        );
+        assert_eq!(
+            booted(&format!("{entry} ostree=auto"), &ids, &ids),
+            rollback
+        );
+        assert_eq!(booted("", &[], &[]), None);
+        // By its own entry even where that's the default one's, or in no list.
+        assert_eq!(booted(&entry, &ids[1..], &[]), rollback);
+
+        // A word that only half fits is passed over, and the search goes on.
+        for half in [
+            format!("BOOT_IMAGE=/boot/immutable/{ID0}"),
+            format!("BOOT_IMAGE=/boot/immutable/{ID0}/initrd.img-6.18.56"),
+            format!("BOOT_IMAGE=/boot/immutable/{ID0}/x/vmlinuz-6.18.56"),
+            format!("xBOOT_IMAGE=/boot/immutable/{ID0}/vmlinuz-6.18.56"),
+        ] {
+            assert_eq!(booted(&half, &[], &ids), first, "{half}");
+            assert_eq!(booted(&format!("{half}\n{entry}"), &[], &ids), rollback);
+        }
+    }
+
+    /// `writable.json`: run 7's shape, the same switches at the top level,
+    /// and what tells nothing, which is never "off".
+    #[test]
+    fn writable_switches() {
+        // autorewritten
+        let json = |enable: &str, booted: &str| {
+            format!(
+                "{{\n    \"version\": 5,\n    \"conf\": {{\n        \"enable\": {enable},\n        \"booted\": {booted},\n        \"whitelist\": []\n    }}\n}}"
+            )
+        };
+        let off = json("false", "false");
+        assert_eq!(writable_json(&off), None);
+        for off in [
+            r#"{"enable":false,"booted":false}"#,
+            r#"{"enable":false,"conf":{"booted":false}}"#,
+            r#"{"enable":null,"booted":false,"conf":{"enable":false}}"#,
+        ] {
+            assert_eq!(writable_json(off), None, "{off}");
+        }
+
+        let not_json = "isn't JSON, so it can't be told";
+        let enable_on = "has \"enable\": true";
+        let booted_on = "has \"booted\": true";
+        let no_enable = "has no \"enable\" that is true or false, so it can't be told";
+        let no_booted = "has no \"booted\" that is true or false, so it can't be told";
+        for (t, want) in [
+            (json("true", "false").as_str(), enable_on),
+            (&json("false", "true"), booted_on),
+            (&json("true", "true"), enable_on),
+            (r#"{"enable":true,"booted":false}"#, enable_on),
+            (
+                r#"{"enable":true,"conf":{"enable":false,"booted":false}}"#,
+                enable_on,
+            ),
+            // One that is on is told before one that can't be.
+            (r#"{"conf":{"booted":true}}"#, booted_on),
+            (&json("\"true\"", "false"), no_enable),
+            (&json("false", "null"), no_booted),
+            (r#"{"version":5,"conf":null}"#, no_enable),
+            ("[]", no_enable),
+            ("", not_json),
+            (&off[..60], not_json),
+        ] {
             assert_eq!(
-                d.stack(t, "usr").first(),
-                Some(&format!("{OVERLAY}/{ID0}/usr-upper"))
+                writable_json(t),
+                Some(format!("/etc/deepin-immutable-ctl/writable.json {want}")),
+                "{t}"
             );
-        });
-        // Its base gone: not as deepin leaves it.
-        let no_base: Vec<String> = dirs
-            .iter()
-            .filter(|d| !d.starts_with(BASES))
-            .cloned()
-            .collect();
-        with_tree(&files, &no_base, |t| {
-            let e = Deployment::read(t, ID0).unwrap_err();
-            assert!(e.contains("base deployment"), "{e}");
-        });
-        // A setting that leads out of the layers.
-        let mut bad = files.clone();
-        bad[0].1 = "upper=../../etc\n".into();
-        with_tree(&bad, &dirs, |t| {
-            assert!(Deployment::read(t, ID0).is_err());
-        });
+        }
+    }
+
+    // ---- the dump
+
+    /// A settled deepin that booted its default entry: ID0 on LAYER, and ID1,
+    /// the rollback one, whose own layer isn't made yet.
+    fn installed() -> Root {
+        // autorewritten
+        let t = Root::new("deepin-read");
+        t.file(
+            "/persistent/ostree/data/status.list",
+            format!("{ID0}\n{ID1}\n"),
+        )
+        .file(
+            "/usr/share/initramfs-tools/conf.d/persistent_uuid.conf",
+            "PERSISTENT=UUID=data-uuid\n",
+        )
+        .file("/proc/cmdline", "BOOT_IMAGE=/boot/vmlinuz-6.18.56 quiet\n")
+        .file(
+            &format!("{DATA}/{ID0}/config"),
+            format!("upper={LAYER}\nlower=default\nopt_upper=default\nopt_lower=none\n"),
+        )
+        .file(&format!("{DATA}/{ID1}/config"), "upper=unmade\n")
+        .dir(&format!("{OVERLAY}/layer-{LAYER}/usr"))
+        .dir(&format!("{OVERLAY}/{ID0}/usr-upper"))
+        .dir(&format!("{OVERLAY}/{ID0}/etc-upper"))
+        .dir(&format!("{BASES}/{BASE}/usr"));
+        for id in [ID0, ID1] {
+            t.file(
+                &format!("{DATA}/{id}/checkout/{OSTREE_PARENT}"),
+                format!("{BASE}\n"),
+            );
+        }
+        t
+    }
+
+    fn source(path: &str, device: Option<&str>) -> BackupSource {
+        // autorewritten
+        BackupSource {
+            path: path.into(),
+            from: None,
+            device: device.map(str::to_string),
+            fstype: "ext4".into(),
+            source: String::new(),
+            subvol: None,
+            mount: None,
+            note: Some("its own".into()),
+        }
+    }
+
+    fn all_sources() -> Vec<BackupSource> {
+        vec![
+            source("/", Some("root")),
+            source("/boot", Some("boot")),
+            source("/boot/efi", Some("esp")),
+            source("/persistent", Some("data")),
+        ]
+    }
+
+    /// `read` as deepin, a device's UUID its name and `-uuid` (`blank` has
+    /// none).
+    fn dump_with(sys: &Sys, sources: &mut [BackupSource]) -> Value {
+        let os = OsRelease(vec![("ID".into(), "deepin".into())]);
+        let uuid_of = |device: &str| (device != "blank").then(|| format!("{device}-uuid"));
+        read(sys, Some(&os), sources, &uuid_of).unwrap().json
+    }
+
+    /// The dump of T with all its sources, and the warnings.
+    fn dump(t: &Root) -> (Value, Vec<String>) {
+        let sys = Sys::sysroot(t.root(), true);
+        let json = dump_with(&sys, &mut all_sources());
+        (json, sys.warnings())
+    }
+
+    fn refusals(json: &Value) -> Vec<String> {
+        let list = json.get("refusals").and_then(Value::as_array).unwrap();
+        list.iter()
+            .map(|r| r.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Each deployment's `booted`.
+    fn runs(json: &Value) -> Vec<Value> {
+        let list = json.get("deployments").and_then(Value::as_array).unwrap();
+        list.iter()
+            .map(|d| d.get("booted").unwrap().clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_settled_system() {
+        // autorewritten
+        let t = installed();
+        let sys = Sys::sysroot(t.root(), true);
+        let mut sources = all_sources();
+        let json = dump_with(&sys, &mut sources);
+        assert_eq!(
+            json.compact(),
+            [
+                r#"{"immutable":true,"root_uuid":"root-uuid","data_uuid":"data-uuid","persistent_uuid":"data-uuid","#,
+                &format!(r#""status_list":["{ID0}","{ID1}"],"deployments":["#),
+                &format!(r#"{{"id":"{ID0}","base":"{BASE}","booted":true,"#),
+                &format!(r#""upper":"{LAYER}","lower":"default","opt_upper":"default","opt_lower":"none","#),
+                &format!(r#""layers":["{OVERLAY}/layer-{LAYER}/usr","{OVERLAY}/{ID0}/usr-upper","{OVERLAY}/{ID0}/etc-upper"]}},"#),
+                &format!(r#"{{"id":"{ID1}","base":"{BASE}","booted":false,"#),
+                r#""upper":"unmade","lower":"none","opt_upper":"unmade","opt_lower":"none","layers":[]}],"#,
+                r#""refusals":[]}"#,
+            ]
+            .concat()
+        );
+        assert!(sys.warnings().is_empty());
+
+        assert!(sources[0].note.as_deref().unwrap().contains("Roota"));
+        for s in &sources[1..] {
+            assert_eq!(s.note.as_deref(), Some("its own"), "{}", s.path);
+        }
+    }
+
+    #[test]
+    fn another_system_is_left_alone() {
+        let t = installed();
+        let sys = Sys::sysroot(t.root(), true);
+        let mut sources = all_sources();
+        let debian = OsRelease(vec![("ID".into(), "debian".into())]);
+        assert!(read(&sys, Some(&debian), &mut sources, &|_| None).is_none());
+        assert_eq!(sources, all_sources());
+    }
+
+    /// A deepin without the immutable system's files: refused, and no more
+    /// said of it.
+    #[test]
+    fn not_the_immutable_deepin() {
+        // autorewritten
+        for (files, missing) in [
+            (vec![], format!("{STATUS_LIST} and {PERSISTENT_CONF}")),
+            (vec![STATUS_LIST], PERSISTENT_CONF.to_string()),
+            (vec![PERSISTENT_CONF], STATUS_LIST.to_string()),
+        ] {
+            let t = Root::new("deepin-mutable");
+            for f in files {
+                t.file(f, "");
+            }
+            let mut sources = all_sources();
+            let json = dump_with(&Sys::sysroot(t.root(), true), &mut sources);
+            assert_eq!(json.as_object().unwrap().len(), 2);
+            assert_eq!(json.get("immutable"), Some(&Value::Bool(false)));
+            assert_told(
+                &refusals(&json),
+                &[&format!(
+                    "isn't the immutable one ({missing} can't be read)"
+                )],
+            );
+            assert_eq!(sources, all_sources());
+        }
+        // Both there, if empty: the immutable one, with nothing in it.
+        let t = Root::new("deepin-empty");
+        t.file(STATUS_LIST, "").file(PERSISTENT_CONF, "");
+        let (json, warnings) = dump(&t);
+        assert_eq!(json.get("immutable"), Some(&Value::Bool(true)));
+        assert_told(
+            &refusals(&json),
+            &[
+                "names no UUID, not /persistent's UUID data-uuid",
+                "status.list names no deployment",
+            ],
+        );
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn sources_that_are_missing() {
+        // autorewritten
+        let t = installed();
+        let told = |mut sources: Vec<BackupSource>| {
+            refusals(&dump_with(&Sys::sysroot(t.root(), true), &mut sources))
+        };
+        let boot = "nothing is mounted at /boot, ";
+        let esp = "nothing is mounted at /boot/efi, ";
+        assert_told(
+            &told(vec![]),
+            &[
+                "the filesystems at / and /persistent are not among",
+                boot,
+                esp,
+            ],
+        );
+        assert_told(
+            &told(vec![source("/persistent", Some("data"))]),
+            &["the filesystem at / is not among", boot, esp],
+        );
+        // No device, or one without a UUID.  Nothing is said of
+        // PERSISTENT_CONF then, and only a path's first source is asked.
+        for device in [None, Some("blank")] {
+            let mut sources = all_sources();
+            sources[3] = source("/persistent", device);
+            sources.push(source("/persistent", Some("data")));
+            assert_told(
+                &told(sources),
+                &["the filesystem at /persistent is not among"],
+            );
+        }
+    }
+
+    /// What the initramfs finds `/persistent` by, quoted or not.
+    #[test]
+    fn persistent_by_another_uuid() {
+        // autorewritten
+        for (conf, named) in [
+            ("PERSISTENT=UUID=data-uuid", Some("data-uuid")),
+            ("PERSISTENT=\"UUID=data-uuid\"", Some("data-uuid")),
+            ("PERSISTENT='UUID=data-uuid'", Some("data-uuid")),
+            ("PERSISTENT=UUID=other", Some("other")),
+            ("PERSISTENT=UUID=", Some("")),
+            ("PERSISTENT=/dev/sda4", None),
+            ("#PERSISTENT=UUID=data-uuid", None),
+        ] {
+            let t = installed();
+            t.file(PERSISTENT_CONF, conf);
+            let (json, _) = dump(&t);
+            assert_eq!(json.get("persistent_uuid"), Some(&named.into()), "{conf}");
+            let refused = format!(
+                "{PERSISTENT_CONF} names {}, not /persistent's UUID data-uuid",
+                named.unwrap_or("no UUID")
+            );
+            if named == Some("data-uuid") {
+                assert_told(&refusals(&json), &[]);
+            } else {
+                assert_told(&refusals(&json), &[&refused]);
+            }
+        }
+    }
+
+    /// Writable mode by its marker, else by its file, which isn't off when it
+    /// can't be read.
+    #[test]
+    fn a_writable_system() {
+        // autorewritten
+        let t = installed();
+        t.symlink(WRITABLE, "gone");
+        let why = format!("({WRITABLE} can't be read, so it can't be told)");
+        assert_told(&refusals(&dump(&t).0), &[&why]);
+
+        t.file("/run/deepin-immutable-writable/booted", "");
+        assert_told(
+            &refusals(&dump(&t).0),
+            &["(/run/deepin-immutable-writable/booted is there)"],
+        );
+
+        let t = installed();
+        t.file(WRITABLE, r#"{"enable":false,"booted":false}"#);
+        assert_told(&refusals(&dump(&t).0), &[]);
+        t.file(WRITABLE, r#"{"enable":true,"booted":false}"#);
+        let why = format!("({WRITABLE} has \"enable\": true)");
+        assert_told(&refusals(&dump(&t).0), &[&why]);
+    }
+
+    /// Only a program that is itself deepin-immutable-ctl counts.
+    #[test]
+    fn a_deploy_at_work() {
+        // autorewritten
+        let t = installed();
+        t.file("/proc/7/cmdline", "sh\0/usr/sbin/deepin-immutable-ctl\0")
+            .file("/proc/8/cmdline", "/usr/sbin/deepin-immutable-ctl2\0")
+            .file("/proc/9/cmdline", "")
+            .file("/proc/9x/cmdline", "deepin-immutable-ctl\0")
+            .file("/proc/self/cmdline", "deepin-immutable-ctl\0")
+            .dir("/proc/10");
+        assert_told(&refusals(&dump(&t).0), &[]);
+        t.file("/proc/112/cmdline", "deepin-immutable-ctl").file(
+            "/proc/30/cmdline",
+            "/usr/sbin/deepin-immutable-ctl\0admin\0",
+        );
+        assert_told(
+            &refusals(&dump(&t).0),
+            &["deepin-immutable-ctl is running (pid 30, 112)"],
+        );
+    }
+
+    /// Everything wrong at once: the refusals' order, and a deployment that
+    /// can't be read is only in `status_list`.
+    #[test]
+    fn refusals_in_their_order() {
+        // autorewritten
+        let t = installed();
+        t.file(PERSISTENT_CONF, "PERSISTENT=UUID=x")
+            .file(STATUS_LIST, format!("{ID1}\n../x\n{ID0}\n"))
+            .file(WRITABLE_RUNNING, "")
+            .file("/proc/30/cmdline", "deepin-immutable-ctl")
+            .file(&format!("{DATA}/{ID1}/merge_modification_flag"), "")
+            .file(&format!("{DATA}/{ID0}/pending_clean_flag"), "");
+        let sys = Sys::sysroot(t.root(), true);
+        let json = dump_with(&sys, &mut all_sources()[3..]);
+        assert_told(
+            &refusals(&json),
+            &[
+                "at / is not among",
+                "at /boot, ",
+                "at /boot/efi, ",
+                "names x, not",
+                "is writable",
+                "is running (pid 30)",
+                &format!("deployment {ID1}: a merge of its modifications is pending ("),
+                // The running one alone needs its layers.
+                &format!(
+                    "deployment {ID1}, which is running: its layer {OVERLAY}/layer-unmade isn't there"
+                ),
+                &format!("deployment ../x: {STATUS_LIST} names a deployment \"../x\""),
+                &format!("deployment {ID0}: its cleanup is pending ("),
+            ],
+        );
+        let listed = json.get("status_list").unwrap().compact();
+        assert_eq!(listed, format!(r#"["{ID1}","../x","{ID0}"]"#));
+        assert_eq!(runs(&json), [Value::Bool(true), Value::Bool(false)]);
+    }
+
+    /// Another deployment runs than a restored system would start.
+    #[test]
+    fn not_the_default_one() {
+        // autorewritten
+        let t = installed();
+        t.file(
+            "/run/deepin-immutable-booted-status.list",
+            format!("{ID1}\n"),
+        )
+        .dir(&format!("{OVERLAY}/layer-unmade"));
+        let (json, warnings) = dump(&t);
+        assert_eq!(runs(&json), [Value::Bool(false), Value::Bool(true)]);
+        assert_told(
+            &warnings,
+            &[&format!(
+                "GRUB's default ({ID0}), and this system still runs {ID1}: "
+            )],
+        );
+
+        let entry = |id: &str| format!("BOOT_IMAGE=/boot/immutable/{id}/vmlinuz-6.18.56\n");
+        t.file("/proc/cmdline", entry(ID1));
+        let (json, warnings) = dump(&t);
+        assert_eq!(runs(&json), [Value::Bool(false), Value::Bool(true)]);
+        assert_told(
+            &warnings,
+            &[&format!(
+                "runs the rollback deployment {ID1}, not GRUB's default ({ID0}): "
+            )],
+        );
+
+        // The default one by its own entry is still the default one.
+        t.file("/proc/cmdline", entry(ID0));
+        let (json, warnings) = dump(&t);
+        assert_eq!(runs(&json), [Value::Bool(true), Value::Bool(false)]);
+        assert!(warnings.is_empty());
+    }
+
+    /// In an opened source no deployment runs, whatever the stick's own
+    /// kernel booted, and none has to have its layers.
+    #[test]
+    fn an_opened_source() {
+        // autorewritten
+        let t = installed();
+        t.file(
+            "/proc/cmdline",
+            format!("BOOT_IMAGE=/boot/immutable/{ID1}/vmlinuz-6.18.56"),
+        );
+        let sys = Sys::sysroot(t.root(), true).with_source(Some(SourceChroot::default()));
+        let json = dump_with(&sys, &mut all_sources());
+        assert_eq!(runs(&json), [Value::Null, Value::Null]);
+        assert_told(&refusals(&json), &[]);
+        assert!(sys.warnings().is_empty());
+    }
+
+    // ---- around the dump
+
+    #[test]
+    fn what_is_said_of_the_luks_header() {
+        // autorewritten
+        let told = |luks: &[&str], kept: &[&str]| {
+            let t = Root::new("deepin-luks");
+            let sys = Sys::sysroot(t.root(), true);
+            header_note(&sys, &strings(luks), &strings(kept));
+            sys.warnings()
+        };
+        assert_told(&told(&[], &["sda1"]), &[]);
+        let [a, b, c, d] = ["sdd1", "sdc1", "sdb1", "sda1"];
+        assert_told(
+            &told(&[a], &[]),
+            &["`bko-holt dump --keep-luks-header sdd1` keeps"],
+        );
+        assert_told(
+            &told(&[a], &[a]),
+            &["it needs --key-file sdd1=FILE, FILE holding"],
+        );
+        // The ones not kept first, each kind in the devices' order.
+        let both = told(&[a, b, c, d], &[d, "sde1", b]);
+        assert_told(
+            &both,
+            &[
+                "`bko-holt dump --keep-luks-header sdd1 --keep-luks-header sdb1` keeps",
+                "it needs --key-file sdc1=FILE and --key-file sda1=FILE, FILE holding",
+            ],
+        );
+        assert!(both[0].contains("the LUKS2 header of sdd1, sdb1 isn't kept"));
+        assert!(both[0].contains("installer's usec-full-crypt token"));
+    }
+
+    #[test]
+    fn the_boot_section() {
+        // autorewritten
+        let d = Dump {
+            json: Value::Bool(true),
+        };
+        let added = |boot: &str, d: Option<&Dump>| {
+            add_to_boot(crate::json::parse(boot).unwrap(), d).compact()
+        };
+        assert_eq!(added(r#"{"a":1}"#, Some(&d)), r#"{"a":1,"deepin":true}"#);
+        assert_eq!(
+            added(r#"{"deepin":0,"a":1}"#, Some(&d)),
+            r#"{"deepin":true,"a":1}"#
+        );
+        assert_eq!(added(r#"{"a":1}"#, None), r#"{"a":1}"#);
+        assert_eq!(added("null", Some(&d)), "null");
+    }
+
+    #[test]
+    fn why_a_dump_is_refused() {
+        // autorewritten
+        let why = |refusals: &str| {
+            let dump = format!(r#"{{"boot":{{"deepin":{{"refusals":{refusals}}}}}}}"#);
+            refusal(&crate::json::parse(&dump).unwrap())
+        };
+        assert_eq!(why(r#"["a","b"]"#).as_deref(), Some("a; b"));
+        assert_eq!(why(r#"[1,"a",null]"#).as_deref(), Some("a"));
+        assert_eq!(why(r#"[""]"#).as_deref(), Some(""));
+        assert_eq!(why("[]"), None);
+        assert_eq!(why("\"a\""), None);
+        assert_eq!(refusal(&Value::Null), None);
     }
 }

@@ -159,16 +159,36 @@ pub fn button_text(b: &Clean, alone: bool) -> Clean {
     Clean::ours(&format!("<{pad}{}{pad}>", b.as_str()))
 }
 
+/// Text with no gap after it, when there is text.
+fn bare_text(t: &Clean) -> Vec<Part> {
+    if t.is_empty() {
+        Vec::new()
+    } else {
+        vec![Part::Text(t.clone())]
+    }
+}
+
 /// Text and a gap after it, when there is text.
-fn text_part(parts: &mut Vec<Part>, t: &Clean) {
-    if !t.is_empty() {
-        parts.push(Part::Text(t.clone()));
+fn text_part(t: &Clean) -> Vec<Part> {
+    let mut parts = bare_text(t);
+    if !parts.is_empty() {
         parts.push(Part::Gap(1));
     }
+    parts
+}
+
+/// The usual dialog: `text`, what it is about, `after`, a gap between.
+fn between_texts(text: &Clean, middle: Vec<Part>, after: &Clean) -> Vec<Part> {
+    let mut parts = text_part(text);
+    parts.extend(middle);
+    parts.push(Part::Gap(1));
+    parts.extend(text_part(after));
+    parts
 }
 
 impl Dialog {
     pub fn new(chrome: Chrome, parts: Vec<Part>, buttons: Vec<Button>) -> Dialog {
+        // autorewritten
         let mut d = Dialog {
             chrome,
             parts,
@@ -195,17 +215,18 @@ impl Dialog {
     /// The last text scrolls where its end would be cut.  Not with a
     /// gauge: the text above that changes as it runs.
     fn scroll_cut_text(&mut self) {
-        self.layout();
-        let Some(i) = self.parts.iter().rposition(|p| matches!(p, Part::Text(_))) else {
-            return;
-        };
+        // autorewritten
         if self.parts.iter().any(|p| matches!(p, Part::Gauge(_))) {
             return;
         }
-        if let Part::Text(t) = &self.parts[i] {
-            let v = View::of_text(t);
-            if v.len() > usize::from(self.heights[i]) {
-                self.parts[i] = Part::View(v);
+        self.layout();
+        for (part, &rows) in self.parts.iter_mut().zip(&self.heights).rev() {
+            if let Part::Text(t) = part {
+                let whole = View::of_text(t);
+                if whole.len() > usize::from(rows) {
+                    *part = Part::View(whole);
+                }
+                return;
             }
         }
     }
@@ -213,48 +234,43 @@ impl Dialog {
     /// The first list, field or view, else the first button; text that
     /// scrolls only where there is nothing else.
     fn first_focus(&self) -> Focus {
-        match self
-            .parts
-            .iter()
-            .position(|p| p.takes_focus() && !p.is_text())
-        {
-            Some(i) => Focus::Part(i),
-            None if self.buttons.is_empty() => self
-                .parts
-                .iter()
-                .position(Part::is_text)
-                .map_or(Focus::None, Focus::Part),
-            None => Focus::Button(0),
+        let first = |wanted: fn(&Part) -> bool| self.parts.iter().position(wanted);
+        if let Some(i) = first(|p| p.takes_focus() && !p.is_text()) {
+            Focus::Part(i)
+        } else if !self.buttons.is_empty() {
+            Focus::Button(0)
+        } else {
+            first(Part::is_text).map_or(Focus::None, Focus::Part)
+        }
+    }
+
+    /// Start on button `b`, if there is one.
+    fn start_on(&mut self, b: usize) {
+        if b < self.buttons.len() {
+            self.start = b;
+            self.focus = Focus::Button(b);
         }
     }
 
     pub fn menu(m: &ui::Menu) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &m.text);
-        parts.push(Part::List(List::menu(&m.items, m.start)));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &m.after);
+        // autorewritten
+        let list = Part::List(List::menu(&m.items, m.start));
+        let parts = between_texts(&m.text, vec![list], &m.after);
         let mut d = Dialog::new(m.chrome.clone(), parts, m.buttons.clone());
         d.pick = true;
         d.notice = m.notice.clone();
-        if let Some(b) = m.focus_button.filter(|&b| b < d.buttons.len()) {
-            d.start = b;
-            d.focus = Focus::Button(b);
+        if let Some(b) = m.focus_button {
+            d.start_on(b);
         }
         d
     }
 
     pub fn radio(r: &ui::Radio) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &r.text);
-        parts.push(Part::List(List::radio(&r.items, r.chosen)));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &r.after);
-        if let Some(l) = &r.try_it {
-            parts.push(Part::Field(
-                Field::text("", ui::INPUT_MAX).labelled(l.clone(), TRY_W),
-            ));
-            parts.push(Part::Gap(1));
+        let list = Part::List(List::radio(&r.items, r.chosen));
+        let mut parts = between_texts(&r.text, vec![list], &r.after);
+        if let Some(label) = &r.try_it {
+            let field = Field::text("", ui::INPUT_MAX).labelled(label.clone(), TRY_W);
+            parts.push(Part::Field(field));
         }
         Dialog::new(r.chrome.clone(), parts, r.buttons.clone())
     }
@@ -263,164 +279,123 @@ impl Dialog {
     /// `between`, the field and `after`.  The focus starts on the list,
     /// or in the field with `focus_field`.
     pub fn choose(c: &ui::Choose) -> Dialog {
-        let mut parts = Vec::new();
-        if !c.text.is_empty() {
-            parts.push(Part::Text(c.text.clone()));
-        }
+        // autorewritten
+        let field = Part::Field(Field::text(&c.value, ui::INPUT_MAX));
+        let mut parts = bare_text(&c.text);
         parts.push(Part::List(List::radio(&c.items, c.chosen)));
         parts.push(Part::Gap(1));
-        text_part(&mut parts, &c.between);
-        parts.push(Part::Field(Field::text(&c.value, ui::INPUT_MAX)));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &c.after);
+        parts.extend(between_texts(&c.between, vec![field], &c.after));
         let mut d = Dialog::new(c.chrome.clone(), parts, c.buttons.clone());
         if c.focus_field {
-            if let Some(i) = d.parts.iter().position(|p| matches!(p, Part::Field(_))) {
-                d.focus = Focus::Part(i);
-            }
+            let field = d.parts.iter().position(|p| matches!(p, Part::Field(_)));
+            d.focus = field.map_or(d.focus, Focus::Part);
         }
         d
     }
 
     pub fn input(i: &ui::Input) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &i.text);
-        let mut f = Field::text(&i.value, i.max.min(ui::INPUT_MAX));
-        if let Some((l, w)) = &i.label {
-            f = f.labelled(l.clone(), *w);
+        let mut field = Field::text(&i.value, i.max.min(ui::INPUT_MAX));
+        if let Some((label, width)) = &i.label {
+            field = field.labelled(label.clone(), *width);
         }
-        parts.push(Part::Field(f));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &i.after);
+        let parts = between_texts(&i.text, vec![Part::Field(field)], &i.after);
         let mut d = Dialog::new(i.chrome.clone(), parts, i.buttons.clone());
         d.notice = i.notice.clone();
         d
     }
 
     pub fn password(p: &ui::Password) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &p.text);
-        parts.push(Part::Field(Field::password()));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &p.after);
+        let field = Part::Field(Field::password());
+        let parts = between_texts(&p.text, vec![field], &p.after);
         Dialog::new(p.chrome.clone(), parts, p.buttons.clone())
     }
 
     /// Fields of a passphrase, their labels padded to one width.
     pub fn passphrase(p: &ui::Passphrase) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &p.text);
-        let w = p.labels.iter().map(Clean::width).max().unwrap_or(0);
-        for l in &p.labels {
-            let label = l.join(&" ".repeat(w - l.width()), &Clean::default());
-            parts.push(Part::Field(Field::password().labelled(label, PASS_W)));
-        }
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &p.after);
+        // autorewritten
+        let widest = p.labels.iter().map(Clean::width).max().unwrap_or(0);
+        let field = |label: &Clean| {
+            let pad = " ".repeat(widest - label.width());
+            let label = label.join(&pad, &Clean::default());
+            Part::Field(Field::password().labelled(label, PASS_W))
+        };
+        let fields = p.labels.iter().map(field).collect();
+        let parts = between_texts(&p.text, fields, &p.after);
         let mut d = Dialog::new(p.chrome.clone(), parts, p.buttons.clone());
         d.notice = p.notice.clone();
         d
     }
 
     pub fn words(w: &ui::Words) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &w.text);
-        parts.push(Part::Words(Words::new()));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &w.after);
+        let parts = between_texts(&w.text, vec![Part::Words(Words::new())], &w.after);
         Dialog::new(w.chrome.clone(), parts, w.buttons.clone())
     }
 
     /// Review: the disks with their fields; the focus in the first.
     pub fn review(r: &ui::Review, typed: &[String]) -> Dialog {
-        let mut parts = Vec::new();
-        let rows: Vec<(Clean, u16)> = r.rows.iter().map(|x| (x.text.clone(), x.width)).collect();
-        // The list right under the text, as drawn: the fullest case needs
-        // every row.
-        if rows.is_empty() {
-            text_part(&mut parts, &r.text);
-        } else if !r.text.is_empty() {
-            parts.push(Part::Text(r.text.clone()));
-        }
-        if !rows.is_empty() {
+        // autorewritten
+        let mut parts;
+        if r.rows.is_empty() {
+            parts = text_part(&r.text);
+        } else {
+            // The list right under the text, as drawn: the fullest case
+            // needs every row.
+            let rows: Vec<_> = r.rows.iter().map(|x| (x.text.clone(), x.width)).collect();
+            parts = bare_text(&r.text);
             parts.push(Part::Serials(Serials::new(&rows, typed)));
         }
-        if !r.after.is_empty() {
-            parts.push(Part::Text(r.after.clone()));
-            parts.push(Part::Gap(1));
-        }
+        parts.extend(bare_text(&r.after));
         let mut d = Dialog::new(r.chrome.clone(), parts, r.buttons.clone());
         d.notice = r.notice.clone();
         d
     }
 
     pub fn cycle(c: &ui::Cycle) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &c.text);
-        parts.push(Part::Cycle(Cycle::new(
-            &c.rows,
-            [c.as_was.clone(), c.changed.clone(), c.cant.clone()],
-        )));
-        text_part(&mut parts, &c.after);
+        let words = [c.as_was.clone(), c.changed.clone(), c.cant.clone()];
+        let mut parts = text_part(&c.text);
+        // No gap under it: the rows for its note are there.
+        parts.push(Part::Cycle(Cycle::new(&c.rows, words)));
+        parts.extend(bare_text(&c.after));
         Dialog::new(c.chrome.clone(), parts, c.buttons.clone())
     }
 
     pub fn question(q: &ui::Question) -> Dialog {
-        let mut buttons = vec![
-            Button {
-                label: q.yes.clone(),
-                key: None,
-                act: Act::Ok,
-            },
-            Button {
-                label: q.no.clone(),
-                key: None,
-                act: Act::Other(NO),
-            },
-        ];
-        buttons.extend(q.buttons.iter().cloned());
+        // autorewritten
+        let button = |label: &Clean, act| Button {
+            label: label.clone(),
+            key: None,
+            act,
+        };
+        let mut buttons = vec![button(&q.yes, Act::Ok), button(&q.no, Act::Other(NO))];
+        buttons.extend_from_slice(&q.buttons);
         let mut d = Dialog::new(q.chrome.clone(), vec![Part::Text(q.text.clone())], buttons);
-        d.start = usize::from(q.no_first);
-        d.focus = Focus::Button(d.start);
-        if q.esc_no {
-            d.esc = Some(1);
-        }
+        d.start_on(usize::from(q.no_first));
+        d.esc = q.esc_no.then_some(1);
         d
     }
 
     pub fn message(m: &ui::Message) -> Dialog {
-        let mut d = Dialog::new(
-            m.chrome.clone(),
-            vec![Part::Text(m.text.clone())],
-            m.buttons.clone(),
-        );
+        let text = Part::Text(m.text.clone());
+        let mut d = Dialog::new(m.chrome.clone(), vec![text], m.buttons.clone());
         d.esc_back = m.esc_back;
-        if m.focus < d.buttons.len() {
-            d.start = m.focus;
-            d.focus = Focus::Button(m.focus);
-        }
+        d.start_on(m.focus);
         d
     }
 
     pub fn view(v: &ui::TextView) -> Dialog {
-        Dialog::new(
-            v.chrome.clone(),
-            vec![Part::View(View::new(v.lines.clone()))],
-            v.buttons.clone(),
-        )
+        let lines = Part::View(View::new(v.lines.clone()));
+        Dialog::new(v.chrome.clone(), vec![lines], v.buttons.clone())
     }
 
     pub fn progress(p: &ui::Progress) -> Dialog {
+        // autorewritten
         let mut parts = vec![
             Part::Text(p.text.clone()),
             Part::Gap(1),
             Part::Gauge(Gauge::new()),
+            Part::Gap(1),
         ];
-        if !p.after.is_empty() {
-            parts.push(Part::Gap(1));
-            parts.push(Part::Text(p.after.clone()));
-            parts.push(Part::Gap(1));
-        }
+        parts.extend(bare_text(&p.after));
         let mut d = Dialog::new(p.chrome.clone(), parts, p.buttons.clone());
         d.hidden = p.hidden.clone();
         // No focus while the gauge runs: Enter does nothing until Tab

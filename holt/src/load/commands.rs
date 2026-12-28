@@ -202,7 +202,7 @@ pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
         ),
     ])
     // As in settled_unless_gone.
-    .may_lack(&["mdadm", "lvs", "lvchange"])
+    .may_lack(&["mdadm", "lvs", "lvchange", "zpool"])
 }
 
 /// Takes the physical volume's label off DEV, where one is there (`Undo`).
@@ -7854,15 +7854,13 @@ impl Builder<'_> {
         // (On Linux, udev and its workers' mount namespaces can keep the
         // pool busy for a moment after the last unmount.)
         let export = ["zpool", "export", here.as_str()];
+        let listed = ["zpool", "list", "-H", "-o", "name", here.as_str()];
+        let gone = format!("{here}: not imported, nothing to export");
         self.closers.push(
             if self.fam.map_or(true, super::super::other::Family::on_linux) {
-                settled_unless_gone(
-                    &["zpool", "list", "-H", "-o", "name", &here],
-                    &format!("{here}: not imported, nothing to export"),
-                    &export,
-                )
+                settled_unless_gone(&listed, &gone, &export)
             } else {
-                Cmd::new(&export)
+                unless_gone(&listed, &gone, &export)
             },
         );
         // Under another name here, the pool's own dataset would mount at

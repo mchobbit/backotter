@@ -1029,10 +1029,15 @@ impl Builder<'_> {
             let detach = Cmd::new(&["geli", "detach", &eli]);
             self.undo.push(Undo {
                 nodes: vec![eli.clone()],
-                close: detach.clone(),
+                close: detach,
                 wipe: Vec::new(),
             });
-            self.closers.push(detach);
+            // (Not attached: close run again, or after a restart.)
+            self.closers.push(crate::load::commands::unless_gone(
+                &["test", "-c", &eli],
+                &format!("{eli}: not attached, nothing to detach"),
+                &["geli", "detach", &eli],
+            ));
             self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);
@@ -3558,9 +3563,12 @@ pub(crate) mod tests {
         // Close: the pool's export, then the provider's detach.
         let c = stage(&b, Stage::Close);
         let (e, d) = (
-            c.iter().position(|x| x == "zpool export zroot").unwrap(),
+            // (Each asks first whether it's there: close after a restart.)
             c.iter()
-                .position(|x| x == "geli detach /dev/vtbd1p3.eli")
+                .position(|x| x.contains("zpool list -H -o name zroot ") && x.ends_with("; zpool export zroot'"))
+                .unwrap(),
+            c.iter()
+                .position(|x| x.contains("test -c /dev/vtbd1p3.eli ") && x.ends_with("; geli detach /dev/vtbd1p3.eli'"))
                 .unwrap(),
         );
         assert!(e < d, "{c:?}");

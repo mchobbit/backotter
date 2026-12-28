@@ -1321,11 +1321,11 @@ mod tests {
                 .map(|c| c.shell().trim_end().to_string())
                 .collect();
             assert!(
-                closes.contains(&"geli detach /dev/sdqp3.eli".to_string()),
+                closes.iter().any(|c| c.ends_with("; geli detach /dev/sdqp3.eli'")),
                 "{guest}: {closes:?}"
             );
             assert_eq!(
-                closes.contains(&"zpool export zroot".to_string()),
+                closes.iter().any(|c| c.ends_with("; zpool export zroot'")),
                 guest == "freebsd15-geli"
             );
         }

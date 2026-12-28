@@ -1636,6 +1636,34 @@ fn the_loader_starts_another_system() {
         "root_elsewhere",
         "/boot/x.lua is a program",
     );
+    // With vfs.root.mountfrom set, the other two don't count; the loader's
+    // own device may be named by its variable.
+    let boot = "currdev=\"zfs:bootpool:\"\n";
+    zfs(&[("/boot/loader.conf.local", format!("{boot}{}", from(own)))]).opened();
+    zfs(&[("/boot/loader.conf.local", boot.into())]).refused(
+        "bootpool",
+        "root_elsewhere",
+        "bootpool",
+    );
+    zfs(&[(
+        "/boot/loader.conf.local",
+        format!("rootdev=\"{own}:\"\n{}", from(old)),
+    )])
+    .refused("both", "root_elsewhere", old);
+    zfs(&[("/boot/loader.conf.local", "rootdev=\"${currdev}\"\n".into())]).opened();
+    // The kernel's own file in the root.
+    zfs(&[("/.mount.conf", format!("# mine\n.timeout 3\n{own} ro\n"))]).opened();
+    zfs(&[(
+        "/.mount.conf",
+        format!(".onfail continue\n{own}\n{old} ro\n"),
+    )])
+    .refused(
+        "/.mount.conf",
+        "root_elsewhere",
+        &format!("{old} ro in its /.mount.conf"),
+    );
+    zfs(&[("/.mount.conf", ".ask\n".into())]).refused(".ask", "root_elsewhere", "can't be told");
+
     zfs(&[("/boot.config", "-D -S115200\n".into())]).opened();
     zfs(&[("/boot.config", "zfs:zroot/ROOT/old:\n".into())]).refused(
         "boot.config",
@@ -1677,7 +1705,32 @@ fn the_efi_partition_names_another_system() {
         assert_eq!(own.opened().arr_at(&["notes"]).len(), 0);
         assert_eq!(own.close().0, 0);
         own.all_closed();
+        // The root by the loader's own name for it, as loader.efi(8) has it.
+        for v in ["disk0p3", "disk0p3:"] {
+            pc(mounted, &format!("rootdev={v}\n")).opened();
+        }
+        for (v, text) in [
+            (
+                "rootdev=disk0p2",
+                "starts the system from disk0p2 (rootdev in",
+            ),
+            ("rootdev=disk1p3:", "can't be told"),
+            ("rootdev=disk0:", "can't be told"),
+            ("uefi_rootdev=HD(3,GPT)", "can't be told"),
+        ] {
+            pc(mounted, v).refused(v, "root_elsewhere", text);
+        }
     }
+    // It chooses which /boot is read, whatever vfs.root.mountfrom says there.
+    let from = "vfs.root.mountfrom=ufs:/dev/vtbd0p3";
+    pc(true, from).opened();
+    pc(true, &format!("{from} rootdev=disk0p2:")).refused("both", "root_elsewhere", "disk0p2");
+    // With two disks the loader's number doesn't say which one.
+    let mut two = ufs_pc();
+    two.disks.push(disk("vtbd1", gpt(2, &[(SWAP, 40, 2047)])));
+    let root = two.content.get_mut("/dev/vtbd0p3").unwrap();
+    root.push(("/boot/loader.conf".into(), "rootdev=\"disk0p3:\"\n".into()));
+    Pc::new(two).refused("two disks", "root_elsewhere", "can't be told");
 }
 
 /// nextboot(8): named, but only while it is still to come.

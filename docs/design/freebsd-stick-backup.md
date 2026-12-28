@@ -337,20 +337,29 @@ Settled or corrected while building it:
   write `\040`.
 - **A mount point that is a link** (`/home` to `/usr/home`) is followed
   inside the tree.
-- **Another root set for the loader** (`vfs.root.mountfrom`, `rootdev`,
-  `currdev`, `uefi_rootdev`) is refused.  It is looked for once everything is
-  mounted, as `/boot` may be a file system of its own.
+- **Another root set for the loader** (`vfs.root.mountfrom`; without that,
+  `rootdev` and `currdev`) is refused.  It is looked for once everything is
+  mounted, as `/boot` may be a file system of its own.  In `loader.env`,
+  `rootdev`, `currdev` and `uefi_rootdev` count beside a
+  `vfs.root.mountfrom` too: they choose which `/boot` is read.
+  - **`disk0p2`**, the loader's own name for a partition, is compared with the
+    root's by the partition's number on a PC with one internal disk.  With
+    more disks, or a number other than `disk0` before the root's own partition
+    number, it can't be told which disk is meant: refused.
   - **What is read** (`holt/src/other/loaderconf.rs`, as config.lua does):
     `/boot/defaults/loader.conf` and every file or directory that
     `loader_conf_files`, `loader_conf_dirs`, `product_vars` and
     `local_loader_conf_files` name, in whichever file they are set; the
-    `loader.env` in `/efi/freebsd` of each internal EFI partition; and
-    `/boot.config` and `/boot/config`.
+    `loader.env` in `/efi/freebsd` of each internal EFI partition;
+    `/boot.config` and `/boot/config`; and `/.mount.conf` in the root, by
+    which the kernel goes on to another root.
   - **Refused too**, as it can't be told what they start: a file there that is
-    a Lua program, a loader command (`exec=`) other than `echo`, `load`,
-    `unload` and `more`, a `/boot.config` that names a loader or a disk, and
-    two files of one directory that disagree (they are read in no fixed
-    order).
+    a Lua program; a loader command that sets a root or a list of files, or
+    that isn't one of those known to choose nothing (`set`, `autoboot`, `load`,
+    `echo` and the like), in `exec=`, or in `NAME_before`, `NAME_after` or
+    `NAME_error` of a module that is loaded; a `/boot.config` that names a
+    loader or a disk; `.ask` in `/.mount.conf`; `uefi_rootdev`; and two files
+    of one directory that disagree (they are read in no fixed order).
   - **Not read**: the loader's own programs (`/boot/lua`, `/boot/loader.rc`).
     `/boot/lua/local.lua`, which is the user's, is named in a note.  Nor the
     UEFI variables: the PC's boot order, and `LoaderEnv` and `NextLoaderEnv`,

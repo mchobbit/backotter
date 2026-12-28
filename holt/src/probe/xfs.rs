@@ -55,6 +55,7 @@ const INCOMPAT: &[(u32, &str)] = &[
 const LOG_INCOMPAT: &[(u32, &str)] = &[(0x1, "xattrs")];
 
 fn bits<T: Copy + Into<u64>>(mask: T, table: &[(T, &str)], prefix: &str, out: &mut Vec<String>) {
+    // autoreviewed: original kept
     let m: u64 = mask.into();
     for bit in 0..32 {
         if m & (1 << bit) == 0 {
@@ -68,6 +69,7 @@ fn bits<T: Copy + Into<u64>>(mask: T, table: &[(T, &str)], prefix: &str, out: &m
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    // autoreviewed: original kept
     let b = src.read_exact_at(0, 512)?;
     if sub(&b, 0, 4) != b"XFSB" {
         return None;
@@ -157,6 +159,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 /// (`xfs_repair` does, where it has to make that inode anew).  None where the
 /// root inode isn't what is read at its place.
 fn made_at(src: &dyn ByteSource, b: &[u8]) -> Option<u64> {
+    // autoreviewed: original kept
     let root = be64(b, 56);
     // Inodes in a block and blocks in a group, as powers of two.
     let (inodes, blocks) = (u32::from(u8_at(b, 123)), u32::from(u8_at(b, 124)));
@@ -197,6 +200,7 @@ fn made_at(src: &dyn ByteSource, b: &[u8]) -> Option<u64> {
 /// it is its internal log's (a one-group XFS's log starts at block 7, 28
 /// KiB in).
 pub fn external_log(src: &dyn ByteSource) -> Option<Content> {
+    // autoreviewed: original kept
     const XLOG_MAGIC: u32 = 0xfeed_babe;
     let head = src.read_at(0, 256 << 10);
     let (off, rec) = (0..head.len() / 512)
@@ -232,6 +236,7 @@ pub mod sample {
     /// A v5 XFS superblock as mkfs.xfs 6.x makes it (crc, finobt, sparse,
     /// rmapbt, reflink, bigtime, inobtcount, nrext64; internal log).
     pub fn image(label: &str) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut s = vec![0u8; 65536];
         s[0..4].copy_from_slice(b"XFSB");
         s[4..8].copy_from_slice(&4096u32.to_be_bytes());
@@ -258,6 +263,7 @@ pub mod sample {
     /// `image`'s made at MADE (Unix seconds), with USED inodes and as many
     /// blocks in use: its root inode is 128, in the first group's block 16.
     pub fn made(label: &str, made: u64, used: u64) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut s = image(label);
         s.resize(17 * 4096, 0);
         s[56..64].copy_from_slice(&128u64.to_be_bytes());
@@ -277,6 +283,7 @@ pub mod sample {
 
     /// A log record header as mkfs.xfs leaves at an external log's start.
     pub fn log_record(fs_uuid: u8) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut s = vec![0u8; 65536];
         let r = &mut s[1024..1536];
         r[0..4].copy_from_slice(&0xfeed_babe_u32.to_be_bytes());
@@ -300,6 +307,7 @@ mod tests {
 
     #[test]
     fn v5_defaults() {
+        // autoreviewed: original kept
         let c = probe(&MemSource(image("data"))).unwrap();
         assert_eq!(c.kind, "xfs");
         assert_eq!(c.label.as_deref(), Some("data"));
@@ -374,6 +382,7 @@ mod tests {
     /// inode, or in a v4 filesystem.
     #[test]
     fn made_when_its_root_inode_was() {
+        // autoreviewed: original kept
         const MADE: u64 = 1_765_000_000;
         let time = |img: Vec<u8>| {
             let d = probe(&MemSource(img)).unwrap().details.build();
@@ -425,6 +434,7 @@ mod tests {
 
     #[test]
     fn meta_uuid_unknown_bits_and_quota() {
+        // autoreviewed: original kept
         let mut img = image("x");
         img[216..220].copy_from_slice(&(0x04u32 | 0x8000).to_be_bytes());
         img[248] = 0x77;
@@ -451,6 +461,7 @@ mod tests {
 
     #[test]
     fn external_log_device() {
+        // autoreviewed: original kept
         let c = external_log(&MemSource(sample::log_record(0xa0))).unwrap();
         assert_eq!(c.kind, "xfs_external_log");
         assert_eq!(c.usage, "other");
@@ -474,6 +485,7 @@ mod tests {
 
     #[test]
     fn internal_log_is_no_external_log() {
+        // autoreviewed: original kept
         // A one-group XFS (B6-X's): its internal log starts at block 7, 28
         // KiB in, with a record header there that names the filesystem.
         let mut img = image("x");
@@ -514,6 +526,7 @@ mod tests {
     /// size, then its non-zero pieces, as d9.rs writes them), as its first
     /// 256 KiB.
     fn d9_head(f: &[u8]) -> Vec<u8> {
+        // autoreviewed: original kept
         let n = |b: &[u8]| {
             let mut le = [0u8; 8];
             le[..b.len()].copy_from_slice(b);
@@ -542,6 +555,7 @@ mod tests {
 
     #[test]
     fn real_external_log_device() {
+        // autoreviewed: original kept
         let fs = probe(&MemSource(d9_head(REAL_DATA))).unwrap();
         assert!(fs.uuid.is_some());
         assert_eq!(

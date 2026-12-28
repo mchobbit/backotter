@@ -927,13 +927,17 @@ pub enum Fits {
     Refused,
 }
 
+/// The rule, from the plan's verdict; no verdict for the pair is the same size.
 pub fn fits(s: Option<&Size>) -> Fits {
+    // autorewritten
     let Some(s) = s else { return Fits::Same };
+    // `smaller` or `bigger` without a figure counts as past OFFER_PCT.
     let pct = s.change_pct.unwrap_or(f64::MAX);
+    let data_fits = s.data_fits == Some(true);
     match s.verdict.as_str() {
         "same" => Fits::Same,
         "smaller_slack" => s.fit_pct.map_or(Fits::Refused, Fits::LittleSmaller),
-        "smaller" if s.data_fits == Some(true) => match s.fit_pct {
+        "smaller" if data_fits => match s.fit_pct {
             // DECISION(size-offer-limit): up to 10 % smaller, a change of size is offered; beyond
             // that, the user decides on a screen of its own. Alternative: another limit, or always
             // ask. User, 2026-11-24.
@@ -942,14 +946,36 @@ pub fn fits(s: Option<&Size>) -> Fits {
             None if s.fill => Fits::MuchSmaller(Fit::Fill),
             None => Fits::Refused,
         },
-        "beyond_limit" if s.data_fits == Some(true) => Fits::BeyondLimit,
+        "beyond_limit" if data_fits => Fits::BeyondLimit,
         "bigger" => match s.fit_pct {
             Some(p) if pct <= OFFER_PCT => Fits::LittleBigger(p),
             _ => Fits::MuchBigger,
         },
-        // data_wont_fit, cant_resize, and any verdict this doesn't know.
+        // data_wont_fit, cant_resize, data that isn't said to fit, and any
+        // verdict this doesn't know.
         _ => Fits::Refused,
     }
+}
+
+/// Bytes as disks are sold: decimal GB or TB, three significant figures
+/// (rescue-screens.md, "Conventions"); MB below 1 GB.
+pub fn gb(n: u64) -> String {
+    // autorewritten
+    if n >= 1_000_000_000 {
+        return crate::demo::size(n);
+    }
+    let mb = n as f64 / 1e6;
+    let decimals = match mb {
+        100.0.. => 0,
+        10.0.. => 1,
+        _ => 2,
+    };
+    format!("{mb:.decimals$} MB")
+}
+
+/// A percentage to one decimal, as bko-holt gives it: `4.3`.
+pub fn pct(p: f64) -> String {
+    format!("{p:.1}")
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1190,27 +1216,6 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
             .collect(),
         problems: v.arr_at(&["problems"]).iter().map(problem).collect(),
     })
-}
-
-/// Bytes as disks are sold: decimal GB or TB, three significant figures
-/// (rescue-screens.md, "Conventions").
-pub fn gb(n: u64) -> String {
-    if n < 1_000_000_000 {
-        let mb = n as f64 / 1e6;
-        return if mb >= 100.0 {
-            format!("{mb:.0} MB")
-        } else if mb >= 10.0 {
-            format!("{mb:.1} MB")
-        } else {
-            format!("{mb:.2} MB")
-        };
-    }
-    crate::demo::size(n)
-}
-
-/// A percentage to one decimal, as bko-holt gives it: `4.3`.
-pub fn pct(p: f64) -> String {
-    format!("{p:.1}")
 }
 
 #[cfg(test)]

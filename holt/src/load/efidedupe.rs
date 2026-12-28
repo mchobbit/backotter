@@ -31,8 +31,6 @@ use crate::parttable;
 use std::path::Path;
 use std::process::Command;
 
-const EFIVARS: &str = "/sys/firmware/efi/efivars";
-
 /// What an entry's hard-drive node names.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Disk {
@@ -266,24 +264,70 @@ fn target_disk(dev: &str, part: u32) -> Result<Disk, String> {
     }
 }
 
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
+
+/// What `efibootmgr ARGS` prints; an error when it can't be run or fails.
 fn efibootmgr(args: &[&str]) -> Result<String, String> {
-    let o = Command::new("efibootmgr")
+    // autorewritten
+    let out = Command::new("efibootmgr")
         .args(args)
         .output()
         .map_err(|e| format!("efibootmgr: {e}"))?;
-    if !o.status.success() {
+    if !out.status.success() {
         return Err(format!(
             "efibootmgr {}: {} {}",
             args.join(" "),
-            o.status,
-            String::from_utf8_lossy(&o.stderr).trim()
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Deletes ENTRY from NVRAM and says so, and WHY; a failure is a warning.
+fn delete(entry: &Entry, why: &str) {
+    let Entry { number, label, .. } = entry;
+    match efibootmgr(&["--quiet", "--bootnum", number, "--delete-bootnum"]) {
+        Ok(_) => println!("Boot{number} ({label:?}): {why}; deleted"),
+        Err(e) => {
+            eprintln!("warning: bko-holt efi-dedupe: Boot{number} ({label:?}) not deleted: {e}");
+        }
+    }
+}
+
+/// Deletes the entries for LOADER on DEV's partition PART, and then those
+/// labelled LABEL.  An error: NVRAM or the partition couldn't be read, and
+/// nothing was deleted.
+fn dedupe(dev: &str, part: u32, loader: &str, label: Option<&str>) -> Result<(), String> {
+    // autorewritten
+    let disk = target_disk(dev, part)?;
+    let mut entries = efivars_entries(Path::new(EFIVARS));
+    if entries.is_empty() {
+        entries = parse_verbose(&efibootmgr(&["-v"])?);
+    }
+
+    let mut gone = matching(&entries, &disk, loader);
+    let why = format!("the same partition and loader ({loader}) as the entry made next");
+    for entry in &gone {
+        delete(entry, &why);
+    }
+
+    let Some(label) = label else {
+        return Ok(());
+    };
+    let why = format!("labelled as the entries the system's own installer replaces ({label})");
+    for entry in labelled(&entries, label) {
+        if gone.iter().all(|g| g.number != entry.number) {
+            delete(entry, &why);
+            gone.push(entry);
+        }
+    }
+    Ok(())
 }
 
 /// `bko-holt efi-dedupe DISK PART LOADER [--label LABEL]`.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     let (dev, part, loader, label) = match args {
         [dev, part, loader] => (dev, part, loader, None),
         [dev, part, loader, flag, label] if flag == "--label" && !label.is_empty() => {
@@ -294,54 +338,14 @@ pub fn main(args: &[String]) -> u8 {
             return 2;
         }
     };
-    let Ok(part) = part.parse::<u32>() else {
+    let Ok(part) = part.parse() else {
         eprintln!("bko-holt efi-dedupe: PART is a number");
         return 2;
     };
-    let disk = match target_disk(dev, part) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!(
-                "warning: bko-holt efi-dedupe: {e}; NVRAM's entries for {loader} not checked for duplicates"
-            );
-            return 0;
-        }
-    };
-    let mut entries = efivars_entries(Path::new(EFIVARS));
-    if entries.is_empty() {
-        match efibootmgr(&["-v"]) {
-            Ok(out) => entries = parse_verbose(&out),
-            Err(e) => {
-                eprintln!(
-                    "warning: bko-holt efi-dedupe: {e}; NVRAM's entries for {loader} not checked for duplicates"
-                );
-                return 0;
-            }
-        }
-    }
-    let mut gone: Vec<&Entry> = matching(&entries, &disk, loader);
-    if let Some(l) = label {
-        for e in labelled(&entries, l) {
-            if !gone.iter().any(|g| g.number == e.number) {
-                gone.push(e);
-            }
-        }
-    }
-    for e in gone {
-        let why = if label.is_some_and(|l| labelled(std::slice::from_ref(e), l).len() == 1)
-            && matching(std::slice::from_ref(e), &disk, loader).is_empty()
-        {
-            format!("labelled as the entries the system's own installer replaces ({})", label.unwrap_or(""))
-        } else {
-            format!("the same partition and loader ({loader}) as the entry made next")
-        };
-        match efibootmgr(&["--quiet", "--bootnum", &e.number, "--delete-bootnum"]) {
-            Ok(_) => println!("Boot{} ({:?}): {why}; deleted", e.number, e.label),
-            Err(err) => eprintln!(
-                "warning: bko-holt efi-dedupe: Boot{} ({:?}) not deleted: {err}",
-                e.number, e.label
-            ),
-        }
+    if let Err(e) = dedupe(dev, part, loader, label) {
+        eprintln!(
+            "warning: bko-holt efi-dedupe: {e}; NVRAM's entries for {loader} not checked for duplicates"
+        );
     }
     0
 }
@@ -371,8 +375,20 @@ mod tests {
             .map(|e| e.number.as_str())
             .collect();
         assert_eq!(got, ["0001", "0002", "0005"]);
-        assert_eq!(main(&["a".into(), "1".into(), "x".into(), "--label".into()]), 2);
-        assert_eq!(main(&["a".into(), "1".into(), "x".into(), "--other".into(), "y".into()]), 2);
+        assert_eq!(
+            main(&["a".into(), "1".into(), "x".into(), "--label".into()]),
+            2
+        );
+        assert_eq!(
+            main(&[
+                "a".into(),
+                "1".into(),
+                "x".into(),
+                "--other".into(),
+                "y".into()
+            ]),
+            2
+        );
     }
 
     const ESP: &str = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";

@@ -3,6 +3,10 @@
 #
 # Disks:
 #   vtbd0 (16 GiB) -> /dev/sdq
+#
+# Notes:
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): zroot/ROOT (96 KiB), zroot/usr (96 KiB), zroot/var (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
+#   - ZFS clones that weren't mounted when the dump was made, and have as good as nothing of their own (1 MiB at most), like a snapshot: zroot/ROOT/14.5-RELEASE_2026-11-06_085140; the backup has none of their files, and a restore doesn't ask first: to keep one, mount it, then dump and back up again
 
 # ---- partition ----
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly

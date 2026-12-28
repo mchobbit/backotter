@@ -99,6 +99,7 @@ pub(crate) mod vgname;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
+pub(crate) mod zfslost;
 pub mod zfsmount;
 pub mod zimaos;
 
@@ -944,7 +945,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 };
                 if !ok {
                     return Err(format!(
-                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a target (/dev/vdb), as the plan names it"
+                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3), a ZFS pool or dataset, or a target (/dev/vdb), as the plan names it"
                     ));
                 }
                 if !o.accept_empty.contains(&v) {

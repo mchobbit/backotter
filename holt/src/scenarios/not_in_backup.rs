@@ -45,6 +45,7 @@ mod net;
 mod on_lvm;
 mod partly;
 mod pools;
+mod zfs_sets;
 
 /// The plan's notes that a filesystem comes back with nothing in it
 /// (`not_restored`).

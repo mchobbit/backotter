@@ -953,9 +953,9 @@ pub(crate) const LEFT_EMPTY: [&str; 2] = ["ntfs", "exfat"];
 /// What `as_dumped` says of what a target holds: in `only_copy`'s words, and
 /// whether it is what the dump found, or that can't be told (`undated`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Is {
-    says: &'static str,
-    sure: bool,
+pub(super) struct Is {
+    pub(super) says: &'static str,
+    pub(super) sure: bool,
 }
 
 const fn sure(says: &'static str) -> Is {
@@ -1015,6 +1015,7 @@ const YOUNG: u64 = 10_000;
 ///     array by the time that was made, a LUKS container by its `format_id`
 ///     unless KEPT (the dump kept its header, which load puts back), an LVM
 ///     physical volume by nothing;
+///   - a device of a ZFS pool: its own GUID, which `zpool create` chooses;
 ///   - FAT: nothing, but one that load made and put no files on has none.
 ///
 /// Not by the space used, which grows with the size, and falls once a file is
@@ -1067,6 +1068,10 @@ fn as_dumped(
             _ => Some(IN_LUKS),
         },
         "LVM2_member" => Some(ON_LVM),
+        "zfs_member" => match (s(c, "vdev_guid"), s(here, "vdev_guid")) {
+            (Some(was), Some(is)) if was == is => Some(FOUND),
+            _ => Some(UNSURE),
+        },
         "linux_raid_member" => match both("creation_time") {
             (Some(was), Some(is)) => (was == is).then_some(ON_MD),
             _ => Some(ON_SOME_MD),
@@ -1203,7 +1208,7 @@ fn had(layout: &Layout, o: &Disk, c: &Value) -> bool {
 
 /// The targets of MAPPING this run wipes, each with its source disk: not
 /// those this session's partition stage wrote.
-fn wiped<'a>(
+pub(super) fn wiped<'a>(
     layout: &'a Layout,
     sys: &Sys,
     system: &'a System,
@@ -1820,12 +1825,63 @@ fn held_of<'a>(
         }
         all.append(&mut held);
     }
-    let rank = |x: &Result<(String, Is), String>| match x {
+    all.into_iter().min_by_key(|(_, x)| rank(x))
+}
+
+/// Where a target of WIPED has one of ON, the devices of an imported pool, right
+/// now, as `held_of` has it: the pool's label, or what that is in or on.  FAM: the
+/// system load runs on (None: Linux); off Linux the scan's word counts too, which
+/// has no more than the pool's GUID (`scanned`).
+pub(super) fn pool_now<'a>(
+    fam: Option<Family>,
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+    on: &[String],
+) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
+    let mut all = Vec::new();
+    for on in on.iter().flat_map(|d| under(layout, d)) {
+        let (Some(d), Some(shows)) = (disk_of(layout, &on), layout.content(&on)) else {
+            continue;
+        };
+        let (Some(ty), Some(uuid)) = (s(shows, "type"), s(shows, "uuid")) else {
+            continue;
+        };
+        let kept = crate::luksheader::kept(&layout.v, &on).is_some();
+        let twin = |o: &Disk| had(layout, o, shows);
+        let (held, unread) = look_everywhere(fam, sys, (d, &on), wiped, twin, |here, f| {
+            let same = here.kind == ty
+                && here
+                    .uuid
+                    .as_ref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
+            same.then(|| as_dumped(&ty, Lack::Unmounted, kept, shows, &here.to_json(), f))
+        });
+        let found = held.len();
+        let held = held.into_iter();
+        all.extend(held.filter_map(|(t, n, is)| Some((t, Ok((format!("/dev/{n}"), is?))))));
+        let mut there = wiped.iter().filter(|_| fam.is_some() && found == 0);
+        // (illumos' zpool can't give a pool a GUID: it is the source's.)
+        let is = if fam == Some(Family::Illumos) {
+            FOUND
+        } else {
+            UNSURE
+        };
+        match there.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?))) {
+            Some((t, at)) => all.push((t, Ok((at, is)))),
+            None => all.extend(unread.map(|(t, why)| (t, Err(why)))),
+        }
+    }
+    all.into_iter().min_by_key(|(_, x)| rank(x))
+}
+
+/// How sure X is, as `held_of` and `pool_now` have it: the surest first.
+fn rank(x: &Result<(String, Is), String>) -> u8 {
+    match x {
         Ok((_, is)) if is.sure => 0,
         Ok(_) => 1,
         Err(_) => 2,
-    };
-    all.into_iter().min_by_key(|(_, x)| rank(x))
+    }
 }
 
 /// A plan problem, `only_copy`, for each filesystem format makes anew whose
@@ -2515,6 +2571,21 @@ fn scanned(t: &TargetDisk, ty: &str, uuid: &str) -> Option<String> {
     })
 }
 
+/// Whether NAME is a device's in LAYOUT: the kernel's, or a mapping's or an LV's own.
+pub(super) fn is_device(layout: &Layout, name: &str) -> bool {
+    let mut dms = layout.arr(&["storage", "dm_devices"]).iter();
+    layout.device(name).is_some()
+        || dms.any(|d| {
+            let lv = d.get_str("name").and_then(|n| lv_name(layout, n));
+            d.str_at(&["dm", "dm_name"]) == Some(name) || lv.as_deref() == Some(name)
+        })
+}
+
+/// Whether DEV is in a raw volume, whose image the backup has.
+pub(super) fn in_a_raw_volume(layout: &Layout, dev: &str) -> bool {
+    in_an_image(layout, &raw_volumes(layout), dev, 0)
+}
+
 /// Whether DEV is one of LAYOUT's disks or partitions.
 pub(crate) fn is_leaf(layout: &Layout, dev: &str) -> bool {
     layout
@@ -2744,6 +2815,7 @@ impl Builder<'_> {
                 .iter()
                 .any(|x| x.made && x.names.iter().any(|n| n == dev))
             || super::seeds::is_seed(&self.layout.v, dev)
+            || super::zfslost::accepts(self.layout, dev)
     }
 
     /// The same of what is beside an own tree.

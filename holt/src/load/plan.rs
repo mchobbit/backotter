@@ -1193,6 +1193,15 @@ fn check_listed(
     );
     problems.retain(|p| !super::apart::said_by(p, &only));
     problems.extend(only);
+    // What no backup has of a ZFS pool on such a target (load/zfslost.rs).
+    problems.extend(super::zfslost::problems(
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+    ));
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(

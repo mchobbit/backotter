@@ -1033,7 +1033,8 @@ class KeysTokens(unittest.TestCase):
     def test_tokens_not_of_a_disk_left_out(self):
         # vdb has no target in the plan: what is on it stays as it is, a
         # LUKS1 container's other keyslots and a kept header's enrolment (on
-        # a partition, and on an LV or an array there) alike.
+        # a partition, on an LV or an array there, and on an LV on a partition
+        # of that array) alike.
         def luks2(kind):
             return {"type": "crypto_LUKS", "version": "2", "tokens": [{"type": kind}]}
 
@@ -1044,14 +1045,16 @@ class KeysTokens(unittest.TestCase):
 
         layout = {"storage": {
             "luks_headers": [{"device": x, "file": x + ".img", "label": None}
-                             for x in ("vda2", "vdb2", "dm-1", "md0", "dm-0")],
+                             for x in ("vda2", "vdb2", "dm-1", "md0", "dm-0", "dm-2")],
             "disks": [disk("vda"), disk("vdb")],
             "md_arrays": [{"name": "md0", "md": {"members": [{"device": "vdb3"}, {"device": "vdb2"}]},
-                           "content": luks2("clevis")}],
+                           "content": luks2("clevis"), "partitions": [{"name": "md0p1"}]}],
             # (The LV on the array comes before it.)
             "dm_devices": [{"name": "dm-1", "slaves": ["md0"], "dm": {"target": "linear"}, "content": luks2("clevis")},
                            {"name": "dm-0", "slaves": ["vda3"], "dm": {"target": "linear"},
-                            "content": luks2("systemd-fido2")}]}}
+                            "content": luks2("systemd-fido2")},
+                           {"name": "dm-2", "slaves": ["md0p1"], "dm": {"target": "linear"},
+                            "content": luks2("systemd-tpm2")}]}}
         plan = {"disks": [{"source": {"name": "vda"}, "target": {"node": "sda"}},
                           {"source": {"name": "vdb"}, "target": {"node": "sdb"}}]}
 
@@ -1062,7 +1065,7 @@ class KeysTokens(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             return sorted(ln.split("\t")[0] for ln in r.stdout.splitlines())
 
-        self.assertEqual(said(), ["dm-0", "dm-1", "md0", "vda1", "vda2", "vdb1", "vdb2"])
+        self.assertEqual(said(), ["dm-0", "dm-1", "dm-2", "md0", "vda1", "vda2", "vdb1", "vdb2"])
         plan["disks"][1]["target"] = None
         self.assertEqual(said(), ["dm-0", "vda1", "vda2"])
 

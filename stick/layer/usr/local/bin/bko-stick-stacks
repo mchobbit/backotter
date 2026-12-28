@@ -1076,7 +1076,8 @@ def header_tokens(path):
 
 def without_target(p, d):
     """The devices of the layout D that are on a disk with no target in the
-    plan P (one left out), stacked ones too: the restore doesn't touch them."""
+    plan P (one left out), stacked ones and their partitions too: the restore
+    doesn't touch them."""
     disks = {(x.get("source") or {}).get("name") for x in p.get("disks") or [] if not x.get("target")}
     out = {n for n, (k, _) in devices(d).items() if k.get("name") in disks}
     stacked = [x for sect in ("md_arrays", "dm_devices") for x in storage(d).get(sect) or []]
@@ -1087,7 +1088,7 @@ def without_target(p, d):
             on = [m.get("device") for m in (x.get("md") or {}).get("members") or []] + (x.get("slaves") or [])
             if x.get("name") not in out and any(n in out for n in on):
                 # load refuses to leave out half of what is on several disks.
-                out.add(x.get("name"))
+                out.update(y.get("name") for y in [x] + (x.get("partitions") or []))
                 more = True
     return out
 

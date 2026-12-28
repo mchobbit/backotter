@@ -58,7 +58,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 125)   # 120 (mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 126)   # 121 (dragonfly6-uefi, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14, and openkylin, 2026-12-26)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
@@ -92,7 +92,7 @@ class Spec(unittest.TestCase):
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
                                       "void-zbm", "void-zbm-enc", "freebsd15-geli-bios", "freebsd15-geli-ufs", "slackware15", "slackware15-uefi", "pclinuxos", "pclinuxos-bios", "mageia10", "mageia10-luks",
                                       "alpine324-arm64", "debian13-arm64", "debian13-zfs-arm64", "fedora44-arm64", "ubuntu26-arm64",
-                                      "alpine325", "kubuntu2604", "pearos2611", "kdelinux", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd", "tuxedo", "ultramarine45", "steamos3", "debian14"]))
+                                      "alpine325", "kubuntu2604", "pearos2611", "kdelinux", "gentoo-btrfs", "gentoo-sdboot", "gentoo-uki", "gentoo-luks", "gentoo-ugrd", "tuxedo", "ultramarine45", "steamos3", "debian14", "dragonfly6-uefi"]))
         for n in new:
             self.assertIn("testvm/test2/guest/new-guest.sh", self.sf.entry(n)["harness"], n)
 
@@ -112,6 +112,9 @@ class Spec(unittest.TestCase):
         self.assertIs(self.sf.entry("steamos3")["update"], False)
         d = self.sf.entry("dragonfly6")
         self.assertEqual((d["cpus"], d["memory"], d["timeout_s"]), (4, 6144, 7200))
+        u = self.sf.entry("dragonfly6-uefi")   # dragonfly6 on GPT, started by UEFI
+        self.assertEqual((u["cpus"], u["memory"], u["timeout_s"], u["checks"]["fw"]), (4, 6144, 7200, "uefi"))
+        self.assertEqual(dict(u["checks"], fw="bios", established=True), d["checks"])
         # Proxmox VE: 2048 ran the update out of memory (t2v-20261204T0725-2db8: pve-manager's
         # restarts held old and new pvedaemon/pveproxy workers at once, 1.6 GB anon, no swap)
         for g in ("proxmox9", "proxmox9-mirror"):
@@ -135,7 +138,7 @@ class Spec(unittest.TestCase):
     def test_every_file_it_names_exists(self):
         for n in self.sf.names():
             for x in self.sf.entry(n)["harness"]:
-                p = x.split("#")[0].removeprefix("pycode:")
+                p = x.split("#")[0].removeprefix("pycode:").removeprefix("only:")
                 base = p[:p.index("*")].rstrip("/") if "*" in p else p
                 self.assertTrue(os.path.exists(os.path.join(REPO, base)), f"{n}: {x}")
 

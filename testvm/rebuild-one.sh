@@ -512,6 +512,7 @@ openbsd8)   cmd=(asm $T/make-openbsd.sh 8.0 "$W") ;;
 netbsd11)   cmd=(asm $T/make-netbsd.sh 11.1 "$W") ;;
 alpinebsd)  cmd=(asm $T/make-netbsd.sh --alpinebsd 11.0 "$W") ;;
 dragonfly6) cmd=(asm $T/make-dragonfly.sh 6.4.2 "$W") ;;
+dragonfly6-uefi) cmd=(asm $T/make-dragonfly.sh --uefi 6.4.2 "$W") ;;
 omnios58)   cmd=(asm $T/make-omnios.sh r151058 "$W") ;;
 # omnios60, omnios60-mirror: OmniOS r151060's cloud image in
 # /bkoscratch/rebuild-inputs/omnios60, checked by make-omnios.sh against its

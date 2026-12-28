@@ -109,7 +109,7 @@ class TestManifests(unittest.TestCase):
         self.assertEqual(CM.listed_paths([ok, "only:testvm/none#x"], {"testvm/vm-umount"}), ({"testvm/vm-umount"}, ["testvm/none"]))
 
     def test_a_t2_only_name_nothing_knows_is_an_error(self):
-        specs = [CM.MANIFESTS, "testvm/test2/holt/spec.json"]
+        specs = [CM.MANIFESTS, "testvm/test2/holt/spec.json", "testvm/test2/guest/spec.json"]
         texts, variants, named = CM.block_inputs(CM.repo_files(), specs)
         self.assertEqual(CM.block_errors(texts, variants, named), [])
         self.assertLessEqual({"testvm/holttest1d/ht1.sh", "testvm/vm-mount", "testvm/vm-umount", "testvm/holttest1d/judge.py"}, set(texts))

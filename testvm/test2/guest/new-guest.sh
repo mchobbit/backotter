@@ -23,6 +23,12 @@ FreeBSD)
     esac ;;
 SunOS)
     if prtconf -v 2>/dev/null | grep -q efi-systab; then echo uefi; else echo bios; fi ;;
+# t2-only: dfly-uefi
+# (keyed by guest:dragonfly6-uefi alone, its only: item in spec.json: the kernel has this
+# sysctl only when the EFI loader gave it a memory map; its kenv has no word of UEFI)
+DragonFly)
+    if [ -n "$(sysctl -n machdep.efi_map 2>/dev/null)" ]; then echo uefi; else echo bios; fi ;;
+# t2-only-end
 *) echo bios ;;
 esac
 

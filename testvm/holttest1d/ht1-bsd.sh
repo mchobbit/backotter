@@ -2100,6 +2100,9 @@ phase_backup() {
     else
         bad "rustic-bko backup (logs/backup.log)"
     fi
+    # t2-only: dfly-esp
+    [[ $G != dragonfly*-uefi ]] || esp_list "$R/logs/esp-src.txt"
+    # t2-only-end
     # Sockets aren't backed up (neither archiver keeps them).  The listing
     # only reads: one cut half way, or an ssh that got no answer, is tried
     # again (ask) and then no FAIL of the backup, and an empty listing is
@@ -2879,6 +2882,61 @@ kept_or_down() {
     fi
 }
 
+# t2-only: dfly-esp
+# dragonfly6-uefi's ESP (make-dragonfly.sh --uefi): DragonFly's installer
+# gives it no fstab line, so neither the backup nor mtree sees its files, the
+# dump keeps it as an image (esp_image), and judge.py leaves that out, as an
+# ESP's loader may rewrite it.  Nothing does here, so its files are listed in
+# the backup's rescuer and again in the verify's, before the restored disk's
+# first boot, by name, size and SHA-256, and must be the same.
+# (These blocks are keyed by holt:dragonfly6-uefi alone, holt/spec.json's only: item.)
+#
+# esp_list_script LAYOUT FIRST: the listing, for a rescuer whose disk FIRST is
+# the layout's first: "HT1-ESP PART" for each ESP, then its files.
+esp_list_script() { # LAYOUT FIRST
+    python3 - "$1" "$2" "${RN[@]}" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); first = int(sys.argv[2]); rn = sys.argv[3:]
+ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+out = []
+for i, disk in enumerate(d["storage"]["disks"]):
+    for p in disk.get("partitions") or []:
+        if str(p.get("type") or "").lower() != ESP:
+            continue
+        n = "/dev/" + rn[first + i] + p["name"][len(disk["name"]):]
+        out += [f"echo 'HT1-ESP {p['name']}'", f"mount -r -t msdos {n} $m || exit 1",
+                "( cd $m && find . -type d | sort && find . -type f | sort | while read -r f; do echo \"$f $(stat -f %z \"$f\") $(sha256 -q \"$f\")\"; done ); r=$?",
+                "umount $m || exit 1", "[ $r = 0 ] || exit 1"]
+if not out:
+    sys.exit("the layout has no EFI system partition")
+print("\n".join(["m=/tmp/ht1-esp; mkdir -p $m || exit 1"] + out))
+PY
+}
+# esp_list FILE: the ESPs' listing by this rescuer into FILE.  1: none, and the
+# run has said so: a FAIL, or the harness's when the rescuer didn't answer.
+esp_list() { # FILE
+    local s e
+    rm -f "$1"
+    s=$(esp_list_script "$R/dumps/src.json" 1 2>&1) || { bad "the ESP's files: ${s##*$'\n'}"; return 1; }
+    TMO=600 ask "$rkey" "$s" "$1.part" "$1.err" || { harness "the ESP's files: $ASK_WHY"; return 1; }
+    # (A listing of no file proves nothing: the ESP has the loader at least.)
+    if [[ $ASK_RC != 0 ]] || ! grep -qiE '^\./efi/boot/bootx64\.efi [1-9][0-9]* [0-9a-f]{64}$' "$1.part"; then
+        e=$(tail -n 1 "$1.err")
+        bad "the ESP's files: exit $ASK_RC, $(grep -cE ' [0-9a-f]{64}$' "$1.part") files listed${e:+: $e} (logs/${1##*/}.part)"; return 1
+    fi
+    mv "$1.part" "$1"
+}
+esp_compare() {
+    local src=$R/logs/esp-src.txt dst=$R/logs/esp-dst.txt
+    esp_list "$dst" || return 0
+    [[ -s $src ]] || { harness "the ESP's files: not compared: no listing of the source's (the backup phase takes it)"; return 0; }
+    if diff "$src" "$dst" > "$R/logs/esp-compare.txt"; then
+        ok "the ESP's files: the source's $(grep -cE ' [0-9a-f]{64}$' "$src") on the restored one ($(awk 'NF == 3 { print $1 }' "$src" | tr '\n' ' ' | sed 's/ $//'))"
+    else
+        bad "the ESP's files differ: $(grep '^[<>]' "$R/logs/esp-compare.txt" | head -n 5 | cut -c1-120 | tr '\n' ' ')(logs/esp-compare.txt)"
+    fi
+}
+# t2-only-end
 # mtree's report, but for what the boot stage writes: these entries, not what
 # is below them (but for load's own log directory, all its own).
 BOOT_STAGE_RE='^(extra: |missing: )?(\./)?(var/log/bko-holt(/[^ ]*)?|var/log|boot/zfs/zpool\.cache|bootpool/boot/zfs/zpool\.cache|etc/zfs/zpool\.cache|boot/zfs|bootpool/boot/zfs|etc/zfs|\.sujournal)( |:|$)'
@@ -3020,6 +3078,9 @@ phase_verify() {
                     fi
                     attrs_compare
                 fi
+                # t2-only: dfly-esp
+                [[ $G != dragonfly*-uefi ]] || esp_compare
+                # t2-only-end
             else
                 bad "mount the restored disk in the rescuer (logs/verify-mount.log)"
             fi
@@ -3157,6 +3218,18 @@ verify 1 freebsd15-geli-ufs the files on the restored
 verify 1 openbsd8-crypt bioctl
 EOF
 }
+# t2-only: dfly-esp
+# (In a block, not in the list, so that only holt:dragonfly6-uefi keys it, as
+# ht1.sh's kylin rows.)
+if [[ $G == dragonfly*-uefi ]]; then
+    eval "$(declare -f ht_always | sed '1s/ht_always/ht_always_listed/')"
+    ht_always() {
+        local listed; listed=$(ht_always_listed)
+        [[ -n $listed ]] || return 0
+        printf '%s\n' "$listed" "verify 1 dragonfly[0-9]+-uefi the ESP's files:"
+    }
+fi
+# t2-only-end
 
 say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ((IMG)) && say "rebuilt in the rescue image $IMG_PIN/rescuer.img (+img)"

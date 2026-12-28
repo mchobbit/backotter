@@ -821,6 +821,36 @@
    "memory": 6144,
    "timeout_s": 7200
   },
+  "dragonfly6-uefi": {
+   "kind": "ssh",
+   "plat": "dragonfly",
+   "harness": [
+    "testvm/make-dragonfly.sh",
+    "testvm/dragonfly/**",
+    "testvm/update/in-guest.sh#DragonFly",
+    "testvm/test2/guest/new-guest.sh",
+    "only:testvm/test2/guest/new-guest.sh#dfly-uefi"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dragonfly"
+   ],
+   "checks": {
+    "pm": "dragonfly",
+    "rules": {
+     "source": "S-dfly",
+     "loader": "L-dfly",
+     "kernel": "K-dfly",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "cpus": 4,
+   "memory": 6144,
+   "timeout_s": 7200,
+   "notes": "dragonfly6 on GPT, started by UEFI (make-dragonfly.sh --uefi). Nothing updates the ESP's copy of boot1.efi, as in DragonFly's own upgrade steps: it starts /boot's loader.efi, which the update installs. established false until its first GuestTest2 run"
+  },
   "elementary8": {
    "kind": "ssh",
    "plat": "linux",

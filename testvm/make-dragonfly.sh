@@ -5,8 +5,11 @@
 # /etc/rc.local its boot runs; DragonFly's own installer has no unattended
 # mode.
 #
-# Usage: ./make-dragonfly.sh VERSION WORK_DIR
+# Usage: ./make-dragonfly.sh [--uefi] VERSION WORK_DIR
 #   e.g. ./make-dragonfly.sh 6.4.2 vms/dragonfly6
+#        ./make-dragonfly.sh --uefi 6.4.2 vms/dragonfly6-uefi
+#
+# --uefi: a UEFI + GPT guest instead of the BIOS + MBR one (below).
 #
 # VERSION is a DragonFly release.  dfly-x86_64-VERSION_REL.iso is downloaded
 # into WORK_DIR unless already there, and checked against the mirror's
@@ -16,6 +19,9 @@
 # Results, in WORK_DIR (N is the major version):
 #   dragonflyN.qcow2      the guest's 16 GiB disk (sparse), with a qcow2
 #                         snapshot "fresh-install" of the finished install
+#                         (--uefi: dragonflyN-uefi.qcow2)
+#   vm-run-options        --uefi only: "--uefi --no-secure-boot", how vm-run
+#                         must boot it (DragonFly's loader isn't signed)
 #   root-password         root's password (mode 600)
 #   id_ed25519, .pub      SSH key that logs in as root
 #   install-serial.log    the live system's serial console during the install
@@ -25,6 +31,14 @@
 # rest), console on the serial port, 2 GB RAM, DHCP and sshd.  Run it with
 # vm-run.  vm-mount can't open it: Linux reads neither disklabel64 nor
 # HAMMER2.
+#
+# --uefi, host name dflyN-uefi: the GPT that DragonFly's own installer makes
+# for UEFI (usr.sbin/installer, fn_format_disk_uefi): a 128 MiB ESP with
+# boot1.efi as EFI/BOOT/BOOTX64.EFI, which no fstab line names, then one
+# DragonFly slice with the same three partitions.  DragonFly numbers GPT
+# slices from 0: the ESP is vbd0s0, the other vbd0s1, as on the MBR guest.
+# The CD itself is booted by SeaBIOS all the same.  dragonfly/rc.local says
+# what differs from the installer.
 #
 # Needs: qemu-system-x86_64 with KVM, qemu-img, xorriso, openssl, wget.  Runs
 # as an ordinary user in the kvm group.
@@ -39,12 +53,15 @@ INSTALL_TIMEOUT=2400
 here=$(dirname "$(realpath "$0")")
 die() { echo "make-dragonfly: $*" >&2; exit 1; }
 
-[[ $# -eq 2 ]] || die "usage: $0 VERSION WORK_DIR"
+firmware=bios
+if [[ ${1:-} == --uefi ]]; then firmware=uefi; shift; fi
+[[ $# -eq 2 ]] || die "usage: $0 [--uefi] VERSION WORK_DIR"
 version=$1
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "VERSION looks like 6.4.2, not '$version'"
 major=${version%%.*}
 guest_name=dfly$major
 DISK=dragonfly$major.qcow2
+if [[ $firmware == uefi ]]; then guest_name+=-uefi DISK=dragonfly$major-uefi.qcow2; fi
 ISO=dfly-x86_64-${version}_REL.iso
 mkdir -p "$2"
 cd "$2"
@@ -76,7 +93,7 @@ umask 022
 # The script only goes into the install media, inside this host, so the plain
 # password in it goes nowhere else.
 sed -e "s|@HOSTNAME@|$guest_name|" -e "s|@ROOT_PASSWORD@|$password|" \
-    -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|" \
+    -e "s|@AUTHORIZED_KEY@|$(cat id_ed25519.pub)|" -e "s|@FIRMWARE@|$firmware|" \
     "$here/dragonfly/rc.local" >"$work/rc.local"
 if grep -n '@[A-Z_]\+@' "$work/rc.local"; then die "rc.local placeholders left unfilled"; fi
 xorriso -osirrox on -indev "$ISO" -extract /boot/loader.conf "$work/loader.conf" 2>/dev/null ||
@@ -108,5 +125,6 @@ grep -aq BACKOTTER-INSTALL-OK install-serial.log || {
     die "the install did not finish; see install-serial.log"
 }
 
+[[ $firmware != uefi ]] || echo "--uefi --no-secure-boot" >vm-run-options
 qemu-img snapshot -c fresh-install "$DISK"
 echo "Done: $2/$DISK ($(du -h "$DISK" | cut -f1) on disk), snapshot \"fresh-install\""

@@ -355,13 +355,14 @@ class Blocks(unittest.TestCase):
 
     def test_openkylins_cell_keys_them(self):
         """holt/spec.json's openkylin entry names every one of them (keys.py's only: items), and the two
-        files they run; no other entry names any."""
+        files they run; no other entry names any (dragonfly6-uefi's only: item is its own, dfly-esp)."""
         specs = json.loads((TESTVM / "test2" / "holt" / "spec.json").read_text())
         want = {f"only:testvm/{f.relative_to(TESTVM)}#" + ",".join(sorted({g for g, _ in self.blocks(f.read_text())} & self.GLOBS))
                 for f in (MOUNT, UMOUNT, HT1)}
         want |= {"testvm/vm-luks-vm", "testvm/vm-luks-nbd.py"}
         for guest, e in specs["entries"].items():
-            own = {x for x in e.get("harness") or () if x.startswith("only:") or "vm-luks" in x}
+            own = {x for x in e.get("harness") or ()
+                   if (x.startswith("only:") and set(keys.only_item(x)[1]) & self.GLOBS) or "vm-luks" in x}
             self.assertEqual(own, want if guest == "openkylin" else set(), guest)
         self.assertIn("rescuer-uefi.qcow2", specs["entries"]["openkylin"]["rescuer"])   # (the helper's, whose kernel has SM4)
         for f in (MOUNT, UMOUNT, HT1):

@@ -120,6 +120,7 @@ netbsd	netbsd11	panel	bsd	ht1-bsd.sh: ImgTest2's panel (classes.json holt.img_pa
 netbsd	alpinebsd	wide	bsd	ht1-bsd.sh (HT_VARIANT=img)
 openbsd	openbsd8	panel	bsd	ht1-bsd.sh: ImgTest2's panel (classes.json holt.img_panel.openbsd)
 dragonfly	dragonfly6	panel	bsd	ht1-bsd.sh: ImgTest2's panel (classes.json holt.img_panel.dragonfly)
+dragonfly	dragonfly6-uefi	wide	bsd	ht1-bsd.sh (HT_VARIANT=img)
 illumos	oi2610	panel	bsd	ht1-bsd.sh: ImgTest2's panel (classes.json holt.img_panel.illumos)
 illumos	omnios60	panel	bsd	ht1-bsd.sh: ImgTest2's panel (classes.json holt.img_panel.illumos)
 illumos	oi2610-bios	wide	bsd	ht1-bsd.sh (HT_VARIANT=img)

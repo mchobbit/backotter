@@ -304,75 +304,87 @@ pub(crate) const MD_SNAPSHOT_UUID: &str = "BKO-SRC-MD-";
 /// the copy-on-write space): what the dump names in its place.
 pub(crate) fn md_snapshot_origin(sys: &Sys, kname: &str) -> Option<String> {
     let uuid = sys.read_trim(&format!("/sys/block/{kname}/dm/uuid"))?;
-    let origin = uuid.strip_prefix(MD_SNAPSHOT_UUID)?;
-    sys.list(&format!("/sys/block/{kname}/slaves"))
-        .iter()
-        .any(|s| s == origin)
-        .then(|| origin.to_string())
+    let member = uuid.strip_prefix(MD_SNAPSHOT_UUID)?.to_string();
+    let slaves = sys.list(&format!("/sys/block/{kname}/slaves"));
+    slaves.contains(&member).then_some(member)
 }
 
-/// Source open's snapshots of md members (E1) taken out of OUT, the stack
+/// One of source open's snapshots of md members, as `scan` found it.
+struct MdSnapshot {
+    name: String,
+    member: String,
+    /// The array assembled from it.
+    holders: Vec<String>,
+    /// The member, and the loop device of the copy-on-write space.
+    slaves: Vec<String>,
+}
+
+impl MdSnapshot {
+    /// DEV as such a snapshot, if it is one (as `md_snapshot_origin` tells).
+    fn of(dev: &BlockDev) -> Option<Self> {
+        // autorewritten
+        if dev.kind != Kind::Dm {
+            return None;
+        }
+        let uuid = dev.dm_uuid.as_deref()?;
+        let member = uuid.strip_prefix(MD_SNAPSHOT_UUID)?.to_string();
+        dev.slaves.contains(&member).then(|| Self {
+            name: dev.name.clone(),
+            member,
+            holders: dev.holders.clone(),
+            slaves: dev.slaves.clone(),
+        })
+    }
+}
+
+/// Source open's snapshots of md members (E1) taken out of DEVS, the stack
 /// shown as without them: a member holds its array again, the array's
 /// slave is the member, and the loop device under each snapshot's
 /// copy-on-write space, held by nothing else, goes too.  So a dump of the
 /// opened source names what the installed system has.
-fn splice_md_snapshots(out: &mut Vec<BlockDev>) {
-    // (snapshot, member, the snapshot's holders and slaves).
-    let snaps: Vec<(String, String, Vec<String>, Vec<String>)> = out
-        .iter()
-        .filter(|b| b.kind == Kind::Dm)
-        .filter_map(|b| {
-            let origin = b.dm_uuid.as_deref()?.strip_prefix(MD_SNAPSHOT_UUID)?;
-            b.slaves.iter().any(|s| s == origin).then(|| {
-                (
-                    b.name.clone(),
-                    origin.to_string(),
-                    b.holders.clone(),
-                    b.slaves.clone(),
-                )
-            })
-        })
-        .collect();
-    if snaps.is_empty() {
+fn splice_md_snapshots(devs: &mut Vec<BlockDev>) {
+    // autorewritten
+    let snapshots: Vec<MdSnapshot> = devs.iter().filter_map(MdSnapshot::of).collect();
+    if snapshots.is_empty() {
         return;
     }
-    let is_snap = |n: &str| snaps.iter().any(|s| s.0 == n);
-    let cows: Vec<String> = snaps
-        .iter()
-        .flat_map(|(_, origin, _, slaves)| slaves.iter().filter(move |s| *s != origin).cloned())
-        .collect();
-    let cow = |b: &BlockDev| {
-        cows.contains(&b.name) && b.kind == Kind::Loop && b.holders.iter().all(|h| is_snap(h))
+    let snapshot = |name: &str| snapshots.iter().find(|s| s.name == name);
+    let is_cow_space = |dev: &BlockDev| {
+        dev.kind == Kind::Loop
+            && snapshots
+                .iter()
+                .any(|s| s.member != dev.name && s.slaves.contains(&dev.name))
+            && dev.holders.iter().all(|h| snapshot(h).is_some())
     };
-    out.retain(|b| !is_snap(&b.name) && !cow(b));
-    for b in out.iter_mut() {
+    devs.retain(|dev| snapshot(&dev.name).is_none() && !is_cow_space(dev));
+
+    for dev in devs {
         let mut holders = Vec::new();
-        for h in std::mem::take(&mut b.holders) {
-            match snaps.iter().find(|s| s.0 == h) {
-                Some((_, origin, above, _)) if *origin == b.name => {
-                    holders.extend(above.iter().cloned());
-                }
+        for holder in std::mem::take(&mut dev.holders) {
+            match snapshot(&holder) {
+                None => holders.push(holder),
+                Some(s) if s.member == dev.name => holders.extend_from_slice(&s.holders),
+                // DEV is its copy-on-write space, and no part of the array.
                 Some(_) => {}
-                None => holders.push(h),
             }
         }
-        holders.sort_by(|a, b| crate::sys::natural_cmp(a, b));
-        holders.dedup();
-        b.holders = holders;
-        let mut slaves: Vec<String> = b
-            .slaves
-            .iter()
-            .map(|s| {
-                snaps
-                    .iter()
-                    .find(|x| x.0 == *s)
-                    .map_or_else(|| s.clone(), |x| x.1.clone())
-            })
-            .collect();
-        slaves.sort_by(|a, b| crate::sys::natural_cmp(a, b));
-        slaves.dedup();
-        b.slaves = slaves;
+        dev.holders = sorted_once(holders);
+
+        let mut slaves = std::mem::take(&mut dev.slaves);
+        for slave in &mut slaves {
+            if let Some(s) = snapshot(slave) {
+                slave.clone_from(&s.member);
+            }
+        }
+        dev.slaves = sorted_once(slaves);
     }
+}
+
+/// NAMES in the order `Sys::list` gives, each once.
+fn sorted_once(mut names: Vec<String>) -> Vec<String> {
+    names.sort_by(|a, b| crate::sys::natural_cmp(a, b));
+    names.dedup();
+    names
 }
 
 /// Every block device the kernel has, whole devices then their partitions,

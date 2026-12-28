@@ -118,20 +118,16 @@ fn repo_in(d: &Drive, st: &Store) -> Option<Place> {
     repo::place(&want).filter(|p| p.host.is_none())
 }
 
-/// A label or serial as bko-store's `clean` gives it: each run of white
-/// space or anything unprintable one space, the ends trimmed, at most 64
-/// characters.
+/// A label or serial nearly as bko-store's `clean` gives it: each run of
+/// white space and control characters one space, none at the ends, then cut
+/// at 64 characters.  bko-store makes a space of every other character that
+/// can't be printed too, such as U+200B; here those stay.
 fn cleaned(s: &str) -> String {
-    let t: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+    let words: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
         .collect();
-    t.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(64)
-        .collect()
+    words.join(" ").chars().take(64).collect()
 }
 
 /// A file system type by one name: lsblk's (`ntfs`, `vfat`) for the names
@@ -148,7 +144,8 @@ fn kind(t: &str) -> String {
 /// The name the screens have the container on DEVICE unlocked under
 /// (`bko-sdb1`), in /dev/mapper then.
 pub fn mapping(device: &str) -> String {
-    format!("bko-{}", device.rsplit('/').next().unwrap_or(device))
+    let name = device.rsplit_once('/').map_or(device, |(_, name)| name);
+    format!("bko-{name}")
 }
 
 /// Drive D among STORES and SKIPPED, the scan's; REAL resolves a path's

@@ -249,6 +249,9 @@ fn below(sys: &Sys, v: &str, volumes: &[String], out: &mut Vec<String>) -> Optio
     let disks = super::sysctl_disks(sys, "kern.disks");
     let on_disk = |n: &String| disks.split_whitespace().any(|d| is_on(n, d));
     let every = sys.list("/dev").into_iter().filter(on_disk);
+    // (Vinum's volumes aren't in kern.disks.)
+    let vinum = sys.list("/dev/vinum/vol").into_iter();
+    let every = every.chain(vinum.map(|n| format!("vinum/vol/{n}")));
     let every: Vec<String> = every.chain(volumes.to_vec()).collect();
     for m in deps {
         let with = |names: &[String]| -> Vec<String> {
@@ -423,15 +426,9 @@ fn lost(v: &Value) -> Vec<Lost> {
                         && e.get_str("file").is_some_and(|f| end(f) == end(at))
                 })
                 .collect();
-            let pfs = |e: &Value, key: &str| {
-                let spec = e.get_str(key).filter(|_| ty == "hammer2")?;
-                spec.split_once('@').map(|(_, l)| l.to_string())
-            };
-            let own = pfs(m, "source");
-            let same = |e: &&Value| {
-                let its = pfs(e, "spec");
-                own.is_none() || its.is_none() || own == its
-            };
+            let own = pfs(m.get_str("source").unwrap_or_default());
+            let same =
+                |e: &&Value| ty != "hammer2" || pfs(e.get_str("spec").unwrap_or_default()) == own;
             if lines.iter().any(same) {
                 continue;
             }
@@ -483,12 +480,26 @@ fn lost(v: &Value) -> Vec<Lost> {
     out
 }
 
-/// The disk of V that the device N is, or is on; none for a HAMMER2's
-/// several (vbd1s1d:/dev/vbd2s1d), which one disk left out wouldn't settle.
+/// The PFS that a HAMMER2's SPEC names, or that the kernel takes where it
+/// names none, by the partition's letter (hammer2_vfsops.c).
+fn pfs(spec: &str) -> &str {
+    let (dev, label) = spec.split_once('@').unwrap_or((spec, ""));
+    match (label, dev.chars().last()) {
+        ("", Some('a')) => "BOOT",
+        ("", Some('d')) => "ROOT",
+        ("", _) => "DATA",
+        _ => label,
+    }
+}
+
+/// The disk of V that the device N is, or is on (mapper/bk-old, not
+/// mapper/bk); none for a HAMMER2's several (vbd1s1d:/dev/vbd2s1d), which one
+/// disk left out wouldn't settle.
 fn disk_of<'a>(v: &'a Value, n: &str) -> Option<&'a str> {
     let disks = v.arr_at(&["storage", "disks"]).iter();
-    let mut names = disks.filter_map(|d| d.get_str("name"));
-    names.find(|d| is_on(n, d) && !n.contains(':'))
+    let names = disks.filter_map(|d| d.get_str("name"));
+    let on = names.filter(|d| is_on(n, d) && !n.contains(':'));
+    on.max_by_key(|d| d.len())
 }
 
 /// Whether the disk N of L may be left out.
@@ -526,10 +537,15 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         .filter(|l| l.why.refused() && !of_mbr(&l.name))
         .map(|l| {
             let what = l.mounted(false);
-            let leave = layout.as_ref().and_then(|x| Some((x, disk_of(v, &l.name)?)));
-            let leave = leave.filter(|(x, d)| may_leave(x, d)).map_or(String::new(), |(_, d)| {
-                format!("; if it is the backup drive, unmount it for the dump, or leave it out at the restore (bko-holt load --leave-out-disk {d})")
-            });
+            let unmount = "; if it is the backup drive, unmount it for the dump";
+            let leave = match disk_of(v, &l.name) {
+                Some(d) if layout.as_ref().is_some_and(|x| may_leave(x, d)) => format!(
+                    "{unmount}, or leave it out at the restore (bko-holt load --leave-out-disk {d})"
+                ),
+                // (A volume that is no disk of the dump.)
+                None if l.at.iter().all(|(p, _)| p != "/") => unmount.to_string(),
+                _ => String::new(),
+            };
             if l.why == Why::NoPartition {
                 return format!(
                     "{what}, but it is no partition that bko-holt can make again: bko-holt load refuses this layout; move its files to a partition bko-holt finds, or unmount it if they aren't wanted, then dump and back up again{leave}"
@@ -1773,6 +1789,24 @@ mod tests {
             v
         };
         assert_eq!(dump_warnings(&with("vbd0s1d")), Vec::<String>::new());
+        // Without a label, the kernel's own for that partition.
+        for (mount, line, warned) in [
+            ("vbd0s1d", "vbd0s1d", 0),
+            ("vbd0s1d@ROOT", "/dev/vbd0s1d", 0),
+            ("vbd0s1d@ROOT", "vbd0s1d@", 0),
+            ("vbd0s1d@DATA", "vbd0s1d", 1),
+            ("vbd0s1d", "vbd0s1d@DATA", 1),
+        ] {
+            let mut v = with(mount);
+            let lines = v.arr_at(&["storage", "fstab"]);
+            let i = lines.iter().position(|e| e.get_str("file") == Some("/"));
+            let i = i.unwrap().to_string();
+            let line_at = v.at_mut(&["storage", "fstab", &i]).unwrap();
+            line_at.put("spec", line);
+            assert_eq!(dump_warnings(&v).len(), warned, "{mount} {line}");
+        }
+        let of = ["da1s1a", "da1s1d", "da1s1e", "da1", "@HOME"].map(pfs);
+        assert_eq!(of, ["BOOT", "ROOT", "DATA", "DATA", "HOME"]);
         let v = with("vbd0s1d@ROOT.1");
         let says = "vbd0s1d: / (hammer2) is mounted from it, but the line of /etc/fstab for that place names another PFS";
         let warned = dump_warnings(&v);
@@ -1831,7 +1865,68 @@ mod tests {
             assert_eq!(layout_problems(&l, &["vbd1"]).len(), 0);
             let own = l.leave_out_disks(&["vbd0".to_string()]);
             assert_eq!(own.problems.len(), 1);
+            if dev == "vbd1" {
+                continue;
+            }
+            // Started by UEFI, from the one EFI system partition there is.
+            let mut v = l.v.clone();
+            v.at_mut(&["firmware"]).unwrap().put("mode", "uefi");
+            let warned = dump_warnings(&v);
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(!warned[0].contains("--leave-out-disk"), "{warned:?}");
+            let l = Layout::from_json(v.clone()).unwrap();
+            let p = problems(&l);
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert!(!p[0].text.contains("--leave-out-disk"), "{p:?}");
+            let left = l.leave_out_disks(&["vbd1".to_string()]).problems;
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert!(
+                left[0].contains("the only EFI system partition is on it"),
+                "{left:?}"
+            );
+            // Not where another disk has one too.
+            let disks = v.arr_at(&["storage", "disks"]).iter();
+            let i = disks
+                .map(|d| d.get_str("name"))
+                .position(|n| n == Some("vbd0"));
+            let i = i.unwrap().to_string();
+            let part = v.at_mut(&["storage", "disks", &i, "partitions", "0"]);
+            part.unwrap().put("type", "0xef");
+            assert!(dump_warnings(&v)[0].contains("--leave-out-disk vbd1"));
         }
+    }
+
+    /// The same on a volume of the device mapper: left out by its own name
+    /// where kern.disks, and so the dump, has it as a disk (6.4.2 does); else
+    /// it can only be unmounted.
+    #[test]
+    fn a_backup_on_a_volume_is_to_be_unmounted() {
+        let hint = "; if it is the backup drive, unmount it for the dump";
+        let v = with_mounts(&[("/dev/mapper/bk-old@DATA", "/mnt/bk", "hammer2", None)]);
+        let warned = dump_warnings(&v);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].ends_with(hint), "{warned:?}");
+        let l = Layout::from_json(v.clone()).unwrap();
+        assert!(!problems(&l)[0].text.contains("--leave-out-disk"));
+        let mut v = v;
+        let mut disks = v.arr_at(&["storage", "disks"]).to_vec();
+        for n in ["mapper/bk", "mapper/bk-old"] {
+            let disk = format!(r#"{{"name": "{n}", "size_bytes": 1048576, "partitions": []}}"#);
+            disks.push(crate::json::parse(&disk).unwrap());
+        }
+        v.at_mut(&["storage"]).unwrap().put("disks", disks);
+        let warned = dump_warnings(&v);
+        assert!(
+            warned[0].contains(&format!("{hint}, or leave it out")),
+            "{warned:?}"
+        );
+        assert!(
+            warned[0].ends_with("--leave-out-disk mapper/bk-old)"),
+            "{warned:?}"
+        );
+        // Root is no backup drive.
+        let v = with_mounts(&[("/dev/mapper/r", "/", "ufs", None)]);
+        assert!(!dump_warnings(&v).iter().any(|w| w.contains("backup drive")));
     }
 
     /// `dmsetup deps` as 6.4.2 prints it, and the numbers its stat(1) has for

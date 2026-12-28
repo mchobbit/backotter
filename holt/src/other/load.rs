@@ -527,10 +527,16 @@ impl DflyUse {
     fn stray(self, placed: &[String]) -> Option<String> {
         // DECISION(dfly-use-unknown): on DragonFly, something in use that no disk here is found for
         // (a HAMMER1, whose mount shows its label; a /dev/mapper volume where dmsetup gives no
-        // answer) refuses every target, with --erase too: any may hold it.
+        // answer), or on a ccd, whose disks nothing here tells, refuses every target, with --erase
+        // too: any may hold it.
         // Alternative: go on, or guess the disk by what is on it. Default, not asked.
         let mut from = self.from.into_iter();
-        let stray = |d: &str| !no_disks_own(d) && !placed.iter().any(|p| p == d);
+        // (kern.disks has a ccd as a disk of its own; not vinum's volumes.)
+        let ccd = |d: &str| {
+            let n = d.strip_prefix("/dev/").unwrap_or(d).strip_prefix("ccd");
+            n.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        let stray = |d: &str| ccd(d) || !no_disks_own(d) && !placed.iter().any(|p| p == d);
         self.unknown
             .or_else(|| from.find(|(d, _)| stray(d)).map(|(_, says)| says))
     }
@@ -4356,10 +4362,14 @@ mod tests {
             t.symlink("/dev/da1s1", "/dev/null")
                 .symlink("/dev/da3s1", "/dev/null")
                 .symlink("/dev/da2s1d", "/dev/zero")
-                .symlink("/dev/mapper/bk", "/dev/full")
+                .symlink("/dev/mapper/bk", "/dev/urandom")
                 .symlink("/dev/vg/lv", "/dev/random")
                 .symlink("/dev/mapper/vg-lv", "/dev/random");
-            let disks = "mapper/bk mapper/vg-lv vbd0 da1 da2 da3 da4";
+            t.symlink("/dev/ccd0", "/dev/tty");
+            if mounts.contains("vg-lv") {
+                t.symlink("/dev/vinum/vol/v1", "/dev/null");
+            }
+            let disks = "mapper/bk mapper/vg-lv vbd0 da1 da2 da3 da4 ccd0";
             let mut r = FakeRunner::default()
                 .with("sysctl -n kern.disks", disks)
                 .with("swapctl -l", "")
@@ -4394,8 +4404,8 @@ mod tests {
         assert_eq!(scan(bk, &by_number), [drive, None, drive, None]);
         // A volume of LVM's by its link, on that LUKS one.
         let lv = "/dev/vg/lv@DATA\t/mnt/usb\thammer2\trw\t0 0\n";
-        let (full, on_bk) = deps("/dev/full");
-        let linear = format!("0 1024000 linear 0:{full} 384\n");
+        let (urandom, on_bk) = deps("/dev/urandom");
+        let linear = format!("0 1024000 linear 0:{urandom} 384\n");
         let stacked = [
             bk_deps,
             bk_table,
@@ -4410,6 +4420,32 @@ mod tests {
             bk_table,
         ];
         assert_eq!(scan(bk, &gone), [unknown; 4]);
+        // A ccd, a disk of its own there, mounted or under LUKS or LVM:
+        // nothing says which disks are under it.
+        for ccd in ["/dev/ccd0", "/dev/ccd0s1d", "ccd0s1d@DATA"] {
+            let ty = if ccd.contains('@') { "hammer2" } else { "ufs" };
+            let ccd = format!("{ccd}\t/mnt/usb\t{ty}\trw\t0 0\n");
+            assert_eq!(scan(&ccd, &[]), [unknown; 4], "{ccd}");
+        }
+        let (tty, on_ccd) = deps("/dev/tty");
+        for table in [
+            crypt.replace("da1s1", "ccd0"),
+            format!("0 1024000 linear 0:{tty} 384\n"),
+        ] {
+            let on = [
+                ("dmsetup deps /dev/mapper/bk", on_ccd.as_str()),
+                ("dmsetup table /dev/mapper/bk", &table),
+            ];
+            assert_eq!(scan(bk, &on), [unknown; 4], "{table}");
+        }
+        // LVM on a vinum volume that shares its number with a disk.
+        let lv = "/dev/mapper/vg-lv\t/mnt/usb\tufs\trw\t0 0\n";
+        let linear = format!("0 1024000 linear 0:{null} 384\n");
+        let on_vinum = [
+            ("dmsetup deps /dev/mapper/vg-lv", on_da1.as_str()),
+            ("dmsetup table /dev/mapper/vg-lv", &linear),
+        ];
+        assert_eq!(scan(lv, &on_vinum), [drive, unknown, drive, unknown]);
         // A HAMMER2 on two disks, and one of whose disks isn't here.
         for two in ["/dev/da1s1:/dev/da2s1d@DATA", "da1s1:da2s1d@DATA"] {
             let two = format!("{two}\t/mnt/usb\thammer2\trw\t0 0\n");

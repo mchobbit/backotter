@@ -344,6 +344,15 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
     let has = |d: &&Value| boots(d);
     let bios = l.v.at(&["firmware", "mode"]).and_then(Value::as_str) != Some("uefi");
     let ours = disks.iter().filter(has).any(|d| s(d, "name") == Some(n));
+    let esp = |d: &&Value| arr(d, &["partitions"]).iter().any(super::unbacked::is_esp);
+    let mut esps = disks.iter().filter(esp).map(|d| s(d, "name"));
+    if !bios
+        && Family::of_layout(&l.v) == Some(Family::DragonFly)
+        && esps.next() == Some(Some(n))
+        && esps.next().is_none()
+    {
+        return Some("the only EFI system partition is on it".to_string());
+    }
     (bios && ours && disks.iter().filter(has).count() == 1)
         .then(|| "the boot loader's first sector is on no other disk".to_string())
 }

@@ -804,13 +804,21 @@ and `load` refuses the layout, when a filesystem is mounted:
 - from a partition that no line of `/etc/fstab` mounts at that place, such as
   an ESP mounted by hand.  Unmount it, or give it a line, then dump and back
   up again; or
-- from another HAMMER2 PFS than fstab's line for that place names.
+- from another HAMMER2 PFS than fstab's line for that place names.  A name
+  without a label means `BOOT` for a partition `a`, `ROOT` for `d`, and `DATA`
+  for any other.
 
 **A backup drive** that was mounted for the dump is refused by the same rule.
 Unmount it for the dump, or leave it out at the restore with
 `--leave-out-disk DISK`.  `load` accepts that only for a disk that the system
-itself isn't on.  If the backup has files from it, they go into the filesystem
-above, and the plan says so.
+itself isn't on, and that doesn't have the only EFI system partition of a
+system that starts by UEFI.  If the backup has files from it, they go into the
+filesystem above, and the plan says so.
+
+A backup drive on an opened volume (LUKS, LVM) can be left out only if the dump
+has that volume as a disk, such as `mapper/NAME`; `dump`'s warning then gives
+the flag.  One that was mounted by another name, such as `/dev/VG/LV`, can't be
+left out: unmount it for the dump.
 
 CDs, null mounts, and network and memory filesystems don't count.  For an
 image file's device (`vn`), a FUSE filesystem, and swap that can't be made
@@ -821,8 +829,8 @@ again, `dump` and the plan only tell you.  A FUSE filesystem may be on a disk
 `/dev/mapper` volume (LUKS, LVM) with `dmsetup`, and those under a HAMMER2 on
 several volumes, and never writes to them.  If it can't tell which disk
 something in use is on, it refuses every target.  That is so for a mounted
-HAMMER1, and for a HAMMER2 mounted by its label alone (`@DATA`): mount that
-one by its device's full name.
+HAMMER1, for anything on a ccd or vinum volume, and for a HAMMER2 mounted by its
+label alone (`@DATA`): mount that one by its device's full name.
 
 ## What load does
 

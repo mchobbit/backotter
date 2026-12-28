@@ -926,57 +926,61 @@ impl Checked {
 /// error), 1 on a mismatch, 2 on bad usage, 3 when it couldn't check (the
 /// layout, the device or its GPT unreadable).
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     let [layout, esp, dev] = args else {
         eprintln!("usage: bko-holt gnomeos-check LAYOUT ESP DEVICE");
         return 2;
     };
-    let run = || -> Result<Checked, String> {
-        let text =
-            crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
-                .map_err(|e| format!("{layout}: {e}"))?;
-        let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
-        let l = super::layout::Layout::from_json(v).map_err(|e| format!("{layout}: {e}"))?;
-        let ss = of(&l.v)
-            .and_then(|g| {
-                g.at(&["slots", "0", "usr", "device"])
-                    .and_then(Value::as_str)
-            })
-            .and_then(|p| l.disks.iter().find(|d| d.parts.iter().any(|x| x.name == p)))
-            .map_or(512, |d| d.sector_size.max(512));
-        let src = crate::bytes::FileSource::open(std::path::Path::new(dev))
-            .map_err(|e| format!("{dev}: {e}"))?;
-        let gpt = crate::parttable::read_gpt(&src, ss)
-            .ok_or_else(|| format!("{dev}: no GPT read ({ss}-byte sectors)"))?;
-        Ok(check(&Sys::host(), &l, esp, &entries_of(&gpt)))
-    };
-    match run() {
-        Ok(c) => {
-            for w in &c.warnings {
-                eprintln!("gnomeos: warning: {w}");
-            }
-            if c.errors.is_empty() {
-                println!("gnomeos: {}", c.summary);
-                0
-            } else {
-                for e in &c.errors {
-                    eprintln!("gnomeos: {e}");
-                }
-                eprintln!(
-                    "gnomeos: {} mismatches between the dump, the restored GPT and the restored ESP",
-                    c.errors.len()
-                );
-                1
-            }
-        }
+    let checked = match check_device(layout, esp, dev) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("bko-holt gnomeos-check: {e}");
-            3
+            return 3;
         }
+    };
+    for w in &checked.warnings {
+        eprintln!("gnomeos: warning: {w}");
     }
+    if checked.errors.is_empty() {
+        println!("gnomeos: {}", checked.summary);
+        return 0;
+    }
+    for e in &checked.errors {
+        eprintln!("gnomeos: {e}");
+    }
+    eprintln!(
+        "gnomeos: {} mismatches between the dump, the restored GPT and the restored ESP",
+        checked.errors.len()
+    );
+    1
+}
+
+/// `check` of the files LAYOUT and DEV; why it couldn't, where it couldn't.
+fn check_device(layout: &str, esp: &str, dev: &str) -> Result<Checked, String> {
+    // autorewritten
+    use std::path::Path;
+    let text = crate::bytes::read_to_string_bounded(Path::new(layout), crate::LAYOUT_MAX)
+        .map_err(|e| format!("{layout}: {e}"))?;
+    let dump = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
+    let l = super::layout::Layout::from_json(dump).map_err(|e| format!("{layout}: {e}"))?;
+    // The target has the sectors of the source disk with the slots.
+    let sector_size = of(&l.v)
+        .and_then(|g| g.str_at(&["slots", "0", "usr", "device"]))
+        .and_then(|usr| {
+            l.disks
+                .iter()
+                .find(|d| d.parts.iter().any(|p| p.name == usr))
+        })
+        .map_or(512, |d| d.sector_size.max(512));
+    let src = crate::bytes::FileSource::open(Path::new(dev)).map_err(|e| format!("{dev}: {e}"))?;
+    let gpt = crate::parttable::read_gpt(&src, sector_size)
+        .ok_or_else(|| format!("{dev}: no GPT read ({sector_size}-byte sectors)"))?;
+    Ok(check(&Sys::host(), &l, esp, &entries_of(&gpt)))
 }
 
 /// The GPT's entries as the check reads them.
 pub fn entries_of(gpt: &crate::parttable::Gpt) -> Entries {
+    // autorewritten
     gpt.parts
         .iter()
         .map(|p| {

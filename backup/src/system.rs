@@ -565,9 +565,10 @@ pub fn next_sequence(state: u64, seen: impl IntoIterator<Item = u64>) -> Result<
 
 /// A system.json's `sequence`, when it is one of this format.
 pub fn sequence_of(system: &Value) -> Option<u64> {
-    (system.get_str("format") == Some(FORMAT))
-        .then(|| system.get_u64("sequence"))
-        .flatten()
+    if system.get_str("format") != Some(FORMAT) {
+        return None;
+    }
+    system.get_u64("sequence")
 }
 
 // ---- layouts_since ----------------------------------------------------------
@@ -583,8 +584,18 @@ pub const SINCE_UNREAD_KEY: &str = "layouts_since_unread";
 /// rounded down, `YYYY-MM-DDTHH:MM:SSZ`.  None when it isn't a time, or is
 /// before 1970.
 pub fn stamp(t: &str) -> Option<String> {
-    let (secs, _) = utc(t)?;
+    stamp_utc(utc(t)?)
+}
+
+/// `stamp` of a time read already (`utc`'s seconds and nanoseconds).
+fn stamp_utc((secs, _): (i64, u32)) -> Option<String> {
     u64::try_from(secs).ok().map(bko_holt::report::rfc3339)
+}
+
+/// DOC's own `layouts_since`, when it has one that is a time.
+fn own_since(doc: &Value) -> Option<String> {
+    doc.get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
+        .and_then(stamp)
 }
 
 /// The `layouts_since` a snapshot's own system.json gives (bko-store's
@@ -594,31 +605,26 @@ pub fn stamp(t: &str) -> Option<String> {
 /// snapshot holds none (bko-store's `-`).  `SINCE_UNREAD_KEY` isn't looked
 /// at here: `decide::carried` reads on past such a backup.
 pub fn snapshot_since(system: Option<&Value>, snapshot: Option<&Snapshot>) -> Option<String> {
-    let doc = system?;
-    if let Some(t) = doc
-        .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
-        .and_then(stamp)
-    {
-        return Some(t);
+    // autorewritten
+    let system = system?;
+    let own = own_since(system);
+    if own.is_some() {
+        return own;
     }
-    if doc.as_object().is_none() || doc.get_str("format") != Some(FORMAT) {
+    if system.get_str("format") != Some(FORMAT) {
         return None;
     }
-    let (secs, _) = snapshot?.utc;
-    u64::try_from(secs).ok().map(bko_holt::report::rfc3339)
+    stamp_utc(snapshot?.utc)
 }
 
 /// The stick's copy's `layouts_since`, when that copy is for `REPOSITORY_ID`
 /// (it belongs to the repository: stick-config.md, "A snapshot whose
 /// read-back failed", step 4).
 pub fn stick_since(stick: &Value, repository_id: &str) -> Option<String> {
-    (stick.str_at(&["backup", "repository_id"]) == Some(repository_id))
-        .then(|| {
-            stick
-                .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
-                .and_then(stamp)
-        })
-        .flatten()
+    if stick.str_at(&["backup", "repository_id"]) != Some(repository_id) {
+        return None;
+    }
+    own_since(stick)
 }
 
 /// The earliest of CANDIDATES that is a time (the state file's for this
@@ -629,13 +635,15 @@ where
     I: IntoIterator<Item = Option<S>>,
     S: AsRef<str>,
 {
+    // autorewritten
+    // Compared as times: their texts may be in different zones.
     candidates
         .into_iter()
         .flatten()
-        .filter_map(|t| utc(t.as_ref()).map(|(s, _)| s))
-        .filter_map(|s| u64::try_from(s).ok())
+        .filter_map(|t| utc(t.as_ref()))
+        .filter(|(secs, _)| *secs >= 0)
         .min()
-        .map(bko_holt::report::rfc3339)
+        .and_then(stamp_utc)
 }
 
 /// The state's `layouts_since` after a run whose read-back passed (Run step
@@ -643,11 +651,7 @@ where
 /// else the time of SNAPSHOT, the run's own, the first whose read-back
 /// passed.
 pub fn since_after_pass(known: Option<&str>, snapshot: &Snapshot) -> Option<String> {
-    known.and_then(stamp).or_else(|| {
-        u64::try_from(snapshot.utc.0)
-            .ok()
-            .map(bko_holt::report::rfc3339)
-    })
+    known.and_then(stamp).or_else(|| stamp_utc(snapshot.utc))
 }
 
 #[cfg(test)]

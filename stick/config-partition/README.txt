@@ -151,7 +151,10 @@ start it again.  The older backups are still there.
 
 A known fault: if the beginning of partition 4 is damaged, the stick can take
 it for empty or unfinished.  If the screen says that, and you know that there
-are backups on the stick, DON'T type YES: that would erase them.
+are backups on the stick, DON'T type YES: that would erase them.  On the
+FreeBSD stick, after you wrote a newer image to it, the words can also be
+"Partition 4 will be added": for a stick with backups they should be "This
+stick has older backups".
 
 How to restore
 

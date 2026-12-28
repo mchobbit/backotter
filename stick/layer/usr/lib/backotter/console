@@ -179,12 +179,24 @@ run_backup() {
     result_screen "$rc"
 }
 
+# drop_typed: forget what was typed while a command ran, whole lines and
+# half ones, so that an Enter pressed too early doesn't answer the next
+# question (after a PASS it powers the PC off, or starts the restored system).
+drop_typed() {
+    local was
+    [[ -t 0 ]] && was=$(stty -g 2>/dev/null) || return 0
+    stty -icanon min 0 time 1 2>/dev/null
+    dd bs=1024 count=64 of=/dev/null 2>/dev/null
+    stty "$was" 2>/dev/null
+}
+
 # result_screen STATUS: what next.  After a PASS Enter powers off; after
 # anything else bko-stick-backup's last lines stay on screen, and Enter goes
 # to the menu, so the person can read the reason or open a shell.
 result_screen() {
     local k
     echo
+    drop_typed
     while :; do
         if [[ $1 -eq 0 ]]; then
             read -r -p "Enter: power off   r: reboot   m: menu " k || exit 0
@@ -273,6 +285,7 @@ restore_result_screen() {
         echo "$where"
         echo
     fi
+    drop_typed
     while :; do
         if [[ $1 -eq 0 ]]; then
             echo "Take the stick out, then press Enter to start the restored system."

@@ -42,7 +42,11 @@ class Readme(unittest.TestCase):
 
     def test_w6_n11_the_known_fault_is_said(self):
         self.says("A known fault: if the beginning of partition 4 is damaged, the stick can take it for empty",
-                  "DON'T type YES: that would erase them")
+                  "DON'T type YES: that would erase them",
+                  'the words can also be "Partition 4 will be added"', 'they should be "This stick has older backups"')
+        slice4 = rd("holt", "src", "stick", "slice4.rs")
+        self.assertIn("This stick has older backups", slice4)
+        self.assertRegex(slice4, r"Partition 4 [^\n]*will be added")
 
     def test_the_size_of_stick_the_program_asks_for(self):
         self.says("A USB stick of 16 GB or larger")

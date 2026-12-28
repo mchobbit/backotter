@@ -14,10 +14,12 @@ menu from there, and back.  No host, no VM."""
 import importlib.util
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -120,6 +122,44 @@ class LoopCases:
         self.assertEqual(log, ["run ", "stty sane", "run ", "stty sane", "run ", "stty sane", "menu failed 2",
                                "run ", "stty sane", "menu failed 2", "run ", "stty sane", "menu left"], r.stderr)
 
+    def test_an_enter_typed_during_a_run_doesnt_answer_the_result_screen(self):
+        # A whole line and half a one, typed on a terminal while the backup (Linux: the restore too)
+        # runs: after a PASS that Enter would power the PC off.
+        if self.SCRIPT not in (LINUX, BSD):
+            return
+        for screen in ("result_screen 0",) + (("restore_result_screen 0 any",) if self.SCRIPT == LINUX else ()):
+            lib = self.lib()
+            stubs = "".join(f'{c}() {{ echo "END {c}"; }}\n' for c in ("shutdown", "systemctl", "hard_reboot", "hard_poweroff"))
+            body = f'BKO_CONSOLE_LIB=1 . "{lib.script}"\n{stubs}echo WORKING; sleep 1; {screen}; echo BACK'
+            ours, theirs = os.openpty()
+            p = subprocess.Popen([self.SHELL, "-c", body], stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True)
+            os.close(theirs)
+            got = b""
+
+            def upto(mark):
+                nonlocal got
+                end = time.monotonic() + 20
+                while mark not in got and time.monotonic() < end:
+                    if select.select([ours], [], [], 0.2)[0]:
+                        try:
+                            got += os.read(ours, 4096)
+                        except OSError:   # Linux: the other end is closed.
+                            return
+            try:
+                upto(b"WORKING")
+                os.write(ours, b"\nr")
+                upto(b"m: menu ")
+                time.sleep(0.5)
+                os.write(ours, b"m\n")
+                upto(b"BACK\r\n")
+                p.wait(20)
+            finally:
+                p.kill()
+                p.wait()
+                os.close(ours)
+            self.assertIn(b"BACK", got, screen)
+            self.assertNotIn(b"END", got, screen)
+
     def test_a_slow_failure_counts_and_an_end_with_0_resets_the_count(self):
         # However long each ran (the stub's clock is gone: a crash on a key press, long after
         # the start, counts as one that came at once).
@@ -168,7 +208,7 @@ class LoopCases:
                 self.assertIn("bko-rescue ended (status 3) 3 times in a row: this menu instead.", r.stdout)
                 self.assertIn("  Enter: start bko-rescue again", r.stdout)
             elif why == "busy":
-                self.assertRegex(r.stdout, "  Enter: start bko-rescue, once that (run|backup) has ended\n")
+                self.assertRegex(r.stdout, "  Enter: start bko-rescue, once that (run )?has ended\n")
             elif why == "boot":
                 self.assertIn("  Enter: start bko-rescue\n", r.stdout)
             elif why:
@@ -627,6 +667,9 @@ def bsd_case(shell):
                 r, _ = lib.run(pre + state.format(do))
                 self.assertEqual("BUSY" in r.stdout, busy, (do, r.stderr))
                 self.assertIn(says, r.stdout)
+            # A look for backups holds the same lock, so neither is named alone.
+            r, _ = lib.run(self.fbsd(lib, asked="", held=True) + 'backup_status')
+            self.assertIn("A backup, or another look for backups, is running on another console", r.stdout)
             # The loop shows the menu instead.
             r, log = lib.run(self.fbsd(lib, asked="") + 'stick_busy_elsewhere() { return 0; }\nlaunch')
             self.assertEqual(log, ["menu busy"], r.stderr)

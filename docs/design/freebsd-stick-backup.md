@@ -79,9 +79,14 @@ Built in step 6 (2026-12-28).
 - **The console** (`stick/bsd/console`) reads the variable with `kenv` and
   starts the backup once per boot, on the primary console only: the first name
   in the sysctl `kern.console`.  The release image's is the screen (`ttyv0`).
+- **The first screen** of bko-rescue also shows the stick's backups when the
+  stick knows other machines: a row below those.
+- **What was typed during a backup** is forgotten before the result's
+  question, on the Linux stick too: after PASS, Enter powers the PC off.
 - **The other consoles** show the menu while a backup runs, and say on which
   console.  They don't start bko-rescue, whose look for backups would mount
-  partition 4.  A backup is known by its lock.
+  partition 4.  A backup is known by its lock.  A look for backups takes the
+  same lock, so the texts name both.
 - **Before a backup** the console runs `bko-holt store release --all`.  It
   puts away the mounts that looks for backups left, and refuses while a
   restore reads one.  Then the backup isn't started.
@@ -988,8 +993,9 @@ Taken while building (2026-12-28), each as the safer or simpler choice:
 - **M1.** After a new image, a restore reads the older backups without putting
   partition 4 back in the table.  A restore writes nothing to the stick.
 - **M2.** bko-rescue doesn't run the quick repair on partition 4 before it
-  reads it.  If it can't be read after a power cut, start a backup first: it
-  does that repair.
+  reads it.  UFS can be read as a power cut left it.  If a backup then says
+  that partition 4 was left unfinished, or will be added, and the stick had
+  backups, type no `YES`: that would format it (stick-promises.md, W6).
 - **M3.** While bko-rescue holds a chosen backup open for a restore, a backup
   isn't started on another console.
 - **M4.** A backup from the loader's entry runs on the first console only.  On

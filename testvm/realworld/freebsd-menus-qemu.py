@@ -244,7 +244,7 @@ def case_screen(b: Bench, mode: str) -> None:
         s = Seen(v)
         t = s.to(MENU6, 300)
         check("The backup is running on ttyv0." in t, plain(t))
-        check("Enter: start bko-rescue, once that backup has ended" in t, plain(t))
+        check("Enter: start bko-rescue, once that has ended" in t, plain(t))
         time.sleep(20)
         shot(v, b, f"screen-{mode}-backup")
         s.v.con.send("\n")

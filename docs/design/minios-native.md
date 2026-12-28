@@ -263,3 +263,7 @@ from it instead. The cache itself came back unchanged.
 The user approved a rule for it on 2026-12-28: `judge.py` accepts this one file
 as missing, at this exact path. As with any change to `judge.py`, every HoltTest2
 cell becomes due once the farm uses it.
+
+**The user approved this restore output on 2026-12-28** (run `minios3`, both
+guests). Still to do before the merge: a BackShot1 run on a real machine, only
+after the user says so, and the row in `docs/design/bs1-all.md`.

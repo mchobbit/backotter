@@ -1096,66 +1096,13 @@ impl<L: Line> Plain<L> {
 
 impl<L: Line> Ui for Plain<L> {
     fn menu(&mut self, d: &ui::Menu) -> Answer<usize> {
-        let w = d.items.iter().map(|(t, _)| t.width()).max().unwrap_or(0);
-        let rows: Vec<Clean> = d
-            .items
-            .iter()
-            .map(|(t, s)| {
-                if s.is_empty() {
-                    t.clone()
-                } else {
-                    t.join(&" ".repeat(w - t.width() + 2), s)
-                }
-            })
-            .collect();
-        if let Some(t) = &d.plain_text {
-            let r = self.flowing(
-                &d.chrome,
-                t,
-                &d.plain_items,
-                d.notice.as_ref(),
-                &d.buttons,
-                None,
-                &[],
-            );
-            return self.done(r);
-        }
-        let r = self.list(&d.chrome, &d.text, &rows, &d.after, &d.buttons);
+        let r = self.menu_inner(d);
         self.done(r)
     }
 
     fn radio(&mut self, d: &ui::Radio) -> Answer<usize> {
-        if !d.plain_items.is_empty() {
-            let text = if d.after.is_empty() {
-                d.text.clone()
-            } else {
-                d.text.join("\n", &d.after)
-            };
-            let empty = d.chosen.filter(|_| d.empty_takes);
-            let r = self.flowing(
-                &d.chrome,
-                &text,
-                &d.plain_items,
-                None,
-                &d.buttons,
-                empty,
-                &d.blocked,
-            );
-            return self.done(r);
-        }
-        loop {
-            let r = self.list(&d.chrome, &d.text, &d.items, &d.after, &d.buttons);
-            if let Ok(Answer::Ok(i)) = &r {
-                if let Some((_, why)) = d.blocked.iter().find(|(b, _)| b == i) {
-                    let line = format!("{}\n", self.shown(why));
-                    if let Err(e) = self.out(&line) {
-                        return self.done(Err(e));
-                    }
-                    continue;
-                }
-            }
-            return self.done(r);
-        }
+        let r = self.radio_inner(d);
+        self.done(r)
     }
 
     fn input(&mut self, d: &ui::Input) -> Answer<String> {
@@ -1169,55 +1116,17 @@ impl<L: Line> Ui for Plain<L> {
     }
 
     fn yes_no(&mut self, d: &ui::Question) -> Answer<bool> {
-        let r = (|| -> io::Result<Answer<bool>> {
-            self.header(&d.chrome)?;
-            self.say(&d.text)?;
-            let mut opts = vec![
-                Opt {
-                    key: 'y',
-                    label: lower_first(&d.yes),
-                    act: Act::Ok,
-                },
-                Opt {
-                    key: 'n',
-                    label: lower_first(&d.no),
-                    act: Act::Other(usize::MAX),
-                },
-            ];
-            opts.extend(letters(&d.buttons, &['y', 'n']));
-            Ok(match self.choose(0, &opts)? {
-                Pick::Choice(0) => Answer::Ok(true),
-                Pick::Choice(1) => Answer::Ok(false),
-                Pick::Choice(i) => Plain::<L>::act(opts[i].act),
-                Pick::Num(_) | Pick::Quit => Answer::Quit,
-            })
-        })();
+        let r = self.yes_no_inner(d);
         self.done(r)
     }
 
     fn message(&mut self, d: &ui::Message) -> Answer<()> {
-        let r = (|| -> io::Result<Answer<()>> {
-            self.header(&d.chrome)?;
-            self.say(&d.text)?;
-            self.buttons_only(&d.buttons)
-        })();
+        let r = self.message_inner(d);
         self.done(r)
     }
 
-    /// Every line, whole: plain mode never cuts.
     fn view(&mut self, d: &ui::TextView) -> Answer<()> {
-        let r = (|| -> io::Result<Answer<()>> {
-            self.header(&d.chrome)?;
-            let mut s = String::new();
-            for l in &d.lines {
-                for part in l.lines() {
-                    s.push_str(&self.shown(&part));
-                    s.push('\n');
-                }
-            }
-            self.out(&s)?;
-            self.buttons_only(&d.buttons)
-        })();
+        let r = self.view_inner(d);
         self.done(r)
     }
 
@@ -1249,6 +1158,113 @@ impl<L: Line> Ui for Plain<L> {
     fn words(&mut self, d: &ui::Words) -> Answer<Secret> {
         let r = self.words_inner(d);
         self.done(r)
+    }
+}
+
+/// The dialogs that only put `flowing`, `list`, `choose` or
+/// `buttons_only` to use.
+impl<L: Line> Plain<L> {
+    fn menu_inner(&mut self, d: &ui::Menu) -> io::Result<Answer<usize>> {
+        // autorewritten
+        if let Some(text) = &d.plain_text {
+            let notice = d.notice.as_ref();
+            return self.flowing(
+                &d.chrome,
+                text,
+                &d.plain_items,
+                notice,
+                &d.buttons,
+                None,
+                &[],
+            );
+        }
+        // The descriptions start two past the widest tag.
+        let widest = d.items.iter().map(|(tag, _)| tag.width()).max();
+        let column = widest.unwrap_or(0) + 2;
+        let rows: Vec<Clean> = d
+            .items
+            .iter()
+            .map(|(tag, what)| {
+                if what.is_empty() {
+                    tag.clone()
+                } else {
+                    tag.join(&" ".repeat(column - tag.width()), what)
+                }
+            })
+            .collect();
+        self.list(&d.chrome, &d.text, &rows, &d.after, &d.buttons)
+    }
+
+    fn radio_inner(&mut self, d: &ui::Radio) -> io::Result<Answer<usize>> {
+        // autorewritten
+        if !d.plain_items.is_empty() {
+            let text = if d.after.is_empty() {
+                d.text.clone()
+            } else {
+                d.text.join("\n", &d.after)
+            };
+            let empty = d.chosen.filter(|_| d.empty_takes);
+            return self.flowing(
+                &d.chrome,
+                &text,
+                &d.plain_items,
+                None,
+                &d.buttons,
+                empty,
+                &d.blocked,
+            );
+        }
+        loop {
+            let answer = self.list(&d.chrome, &d.text, &d.items, &d.after, &d.buttons)?;
+            let blocked = d.blocked.iter().find(|(i, _)| answer == Answer::Ok(*i));
+            let Some((_, why)) = blocked else {
+                return Ok(answer);
+            };
+            self.out(&(self.shown(why) + "\n"))?;
+        }
+    }
+
+    fn yes_no_inner(&mut self, d: &ui::Question) -> io::Result<Answer<bool>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        let mut opts = vec![
+            Opt {
+                key: 'y',
+                label: lower_first(&d.yes),
+                act: Act::Ok,
+            },
+            Opt {
+                key: 'n',
+                label: lower_first(&d.no),
+                act: Act::Other(usize::MAX),
+            },
+        ];
+        opts.extend(letters(&d.buttons, &['y', 'n']));
+        Ok(match self.choose(0, &opts)? {
+            Pick::Choice(0) => Answer::Ok(true),
+            Pick::Choice(1) => Answer::Ok(false),
+            Pick::Choice(i) => Self::act(opts[i].act),
+            Pick::Num(_) | Pick::Quit => Answer::Quit,
+        })
+    }
+
+    fn message_inner(&mut self, d: &ui::Message) -> io::Result<Answer<()>> {
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        self.buttons_only(&d.buttons)
+    }
+
+    /// Every line, whole: plain mode never cuts.
+    fn view_inner(&mut self, d: &ui::TextView) -> io::Result<Answer<()>> {
+        self.header(&d.chrome)?;
+        let mut s = String::new();
+        for l in d.lines.iter().flat_map(Clean::lines) {
+            s.push_str(&self.shown(&l));
+            s.push('\n');
+        }
+        self.out(&s)?;
+        self.buttons_only(&d.buttons)
     }
 }
 

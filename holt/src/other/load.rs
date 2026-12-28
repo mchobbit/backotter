@@ -1063,6 +1063,15 @@ fn imaged_esps(layout: &Layout, d: &Disk) -> String {
     )
 }
 
+/// --erase on FreeBSD's disk TGT: its table, and its first and last 1 MiB.
+fn freebsd_erase(tgt: &str) -> Cmd {
+    let dev = format!("/dev/{tgt}");
+    let (qtgt, qdev) = (q(tgt), q(&dev));
+    Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; set -- $(diskinfo {qdev}); dd if=/dev/zero of={qdev} bs=$2 seek=$(($4 - 1048576 / $2)) count=$((1048576 / $2)) 2>/dev/null; true")])
+        .why(format!("--erase {dev}: its old table, and its last 1 MiB (a GPT's backup, the metadata of GELI and gmirror, a ZFS pool's end labels)"))
+        .may_lack(&["gpart"])
+}
+
 impl Builder<'_> {
     /// The table, written by bko-holt itself from the dump (GUIDs, names
     /// and attributes exactly), with the boot code the source's MBR and
@@ -1079,16 +1088,22 @@ impl Builder<'_> {
             // The words the sh -c scripts below take, quoted (a word with
             // nothing to quote stays bare).
             let (qtgt, qdev) = (q(&tgt), q(&dev));
+            let erased = self.opts.erase.iter().any(|e| e == &dev || e == &tgt);
             if d.table.is_none() {
+                // Its file system or GELI provider goes over the start only:
+                // an old pool's labels or a GPT's backup would stay at the end.
+                if erased && fam == Family::FreeBsd {
+                    out.push(freebsd_erase(&tgt));
+                }
                 out.push(Cmd::note(format!(
                     "{src} has no partition table: its content goes on {dev} itself"
                 )));
                 continue;
             }
-            if self.opts.erase.iter().any(|e| e == &dev || e == &tgt) || fam.on_linux() {
+            if erased || fam.on_linux() {
                 match fam {
                     Family::Redox | Family::Genode => out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!("{src} -> {dev}: clear the old table and signatures"))),
-                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; set -- $(diskinfo {qdev}); dd if=/dev/zero of={qdev} bs=$2 seek=$(($4 - 1048576 / $2)) count=$((1048576 / $2)) 2>/dev/null; true")]).why(format!("--erase {dev}: its old table, and its last 1 MiB (a GPT's backup, the metadata of GELI and gmirror, a ZFS pool's end labels)")).may_lack(&["gpart"])),
+                    Family::FreeBsd => out.push(freebsd_erase(&tgt)),
                     Family::DragonFly => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
                     Family::Illumos => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&format!("/dev/rdsk/{tgt}p0")))]).why(format!("--erase {tgt}: its old label"))),
                     Family::Haiku => {

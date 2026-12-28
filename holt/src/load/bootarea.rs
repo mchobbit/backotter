@@ -816,6 +816,30 @@ mod tests {
         }
     }
 
+    /// A source disk with a file system on the whole of it: both ends go too,
+    /// on the disk that --erase names and on no other.
+    #[test]
+    fn freebsd_both_ends_of_a_disk_without_a_table_are_cleared_by_erase() {
+        let mut v = corpus("hardenedbsd15");
+        let d = v.at_mut(&["storage", "disks", "0"]).unwrap();
+        d.put("partition_table", Value::Null);
+        d.put("partitions", Value::Arr(vec![]));
+        let part = |a: &[&str]| -> Vec<String> {
+            plan(&v, a).stage(Stage::Partition).iter().map(|c| c.shell()).collect()
+        };
+        let erased = part(&["--erase", "sdq"]);
+        assert!(
+            erased[0].contains("gpart destroy -F sdq")
+                && erased[0].contains("dd if=/dev/zero of=/dev/sdq bs=1m count=1 ")
+                && erased[0].contains("dd if=/dev/zero of=/dev/sdq bs=$2 seek=$(($4 - 1048576 / $2))"),
+            "{erased:#?}"
+        );
+        assert!(!erased.iter().any(|c| c.contains("write-table")), "{erased:#?}");
+        for a in [&[][..], &["--erase", "sdz"][..]] {
+            assert!(!part(a).iter().any(|c| c.contains("dd ")), "{a:?}");
+        }
+    }
+
     /// A backup made with the EFI partition not mounted has nothing of it:
     /// the restored disk won't start with UEFI, and the run says so.
     #[test]

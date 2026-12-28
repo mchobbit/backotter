@@ -1079,16 +1079,20 @@ impl Builder<'_> {
             // The words the sh -c scripts below take, quoted (a word with
             // nothing to quote stays bare).
             let (qtgt, qdev) = (q(&tgt), q(&dev));
+            let erase = self.opts.erase.iter().any(|e| e == &dev || e == &tgt);
+            if erase && fam == Family::FreeBsd {
+                out.push(Cmd::script(FREEBSD_ERASE, &[&dev]).why(format!("--erase {dev}: its old table, and both ends of each old partition and of the disk, where ZFS, GELI and GEOM keep their labels")).may_lack(&["gpart"]));
+            }
             if d.table.is_none() {
                 out.push(Cmd::note(format!(
                     "{src} has no partition table: its content goes on {dev} itself"
                 )));
                 continue;
             }
-            if self.opts.erase.iter().any(|e| e == &dev || e == &tgt) || fam.on_linux() {
+            if erase || fam.on_linux() {
                 match fam {
                     Family::Redox | Family::Genode => out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!("{src} -> {dev}: clear the old table and signatures"))),
-                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table")).may_lack(&["gpart"])),
+                    Family::FreeBsd => {} // (above)
                     Family::DragonFly => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
                     Family::Illumos => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&format!("/dev/rdsk/{tgt}p0")))]).why(format!("--erase {tgt}: its old label"))),
                     Family::Haiku => {
@@ -1153,7 +1157,24 @@ impl Builder<'_> {
                     out.push(Cmd::new(&["udevadm", "settle"]));
                 }
                 // GEOM tastes the new table when the writer closes the disk.
-                Family::FreeBsd => out.push(Cmd::new(&["gpart", "show", &tgt])),
+                Family::FreeBsd => {
+                    // What an install before the erased one left where a new
+                    // partition ends.  Not of one write-table wrote into.
+                    let ends: Vec<String> = d
+                        .parts
+                        .iter()
+                        .filter(|p| {
+                            let ty = self.layout.content(&p.name).and_then(|c| s(c, "type"));
+                            let swap = self.layout.device(&p.name).and_then(|v| s(v, "type_name")).is_some_and(|t| t.to_lowercase().ends_with("swap"));
+                            swap || matches!(ty.as_deref(), Some("ufs" | "zfs_member" | "geli" | "swap"))
+                        })
+                        .map(|p| part_node(fam, &d, &tgt, p.number))
+                        .collect();
+                    if erase && !ends.is_empty() {
+                        out.push(Cmd::script(FREEBSD_ENDS, &ends).why(format!("{dev}: what an older install left at the new partitions' ends")));
+                    }
+                    out.push(Cmd::new(&["gpart", "show", &tgt]));
+                }
                 Family::DragonFly => {
                     // Each slice's disklabel64, and its boot1/boot2 (-B, the
                     // rescue system's, the same release's).
@@ -1843,6 +1864,17 @@ fn cache_pools(
         named
     }
 }
+
+/// Zeroes the first and last MiB of the disk $1 and of every partition and
+/// BSD label's partition on it, and its tables.  ZFS keeps two of its four
+/// labels in the last 512 KiB, and GELI, glabel, gmirror and graid keep theirs
+/// in the last sector: with the head alone zeroed, a new partition that ends
+/// where the old one did tasted as that too (a pool of the same name to
+/// import; the kernel asking for a GELI passphrase at boot).
+/// (seek in sectors: a partition needn't be whole MiBs.)
+const FREEBSD_ERASE: &str = r#"z() { d=$1; set -- $(diskinfo "$d" 2>/dev/null); [ $# -ge 4 ] || return 0; n=$((1048576 / $2)); [ "$n" -le "$4" ] || n=$4; for at in 0 $(($4 - n)); do dd if=/dev/zero of="$d" bs="$2" count="$n" seek="$at" conv=notrunc 2>/dev/null; done; }; for p in "$1"[ps][0-9]*; do case ${p##*/} in *.*) ;; *) z "$p"; gpart destroy -F "${p#/dev/}" 2>/dev/null ;; esac; done; gpart destroy -F "${1#/dev/}" 2>/dev/null; z "$1"; true"#;
+/// Zeroes the last MiB of each device given.
+const FREEBSD_ENDS: &str = r#"for d; do set -- $(diskinfo "$d"); [ $# -ge 4 ] || exit 1; n=$((1048576 / $2)); [ "$n" -le "$4" ] || n=$4; dd if=/dev/zero of="$d" bs="$2" count="$n" seek=$(($4 - n)) conv=notrunc 2>/dev/null || exit 1; done"#;
 
 /// `mount -p`'s mount points, one a line.  Its spaces in names are as they are
 /// (`mounts::parse_mount_p`): `print $2` gave /mnt/bko-target/srv/My for My
@@ -3200,6 +3232,46 @@ mod tests {
             newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
             "newfs_msdos -F 32 -c 1 -r 32 -n 2 /dev/nda0p1"
         );
+    }
+
+    /// --erase on `FreeBSD`, by a sh on files in place of devices: the ends of
+    /// the disk and of each old partition, a BSD label's in a slice too, are
+    /// zeros after it, and nothing between.
+    #[test]
+    fn the_freebsd_erase_clears_both_ends() {
+        let mib = 1usize << 20;
+        let t = std::env::temp_dir().join(format!("bko-bsd-erase-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let tool = t.join("diskinfo");
+        std::fs::write(&tool, "#!/bin/sh\ns=$(wc -c <\"$1\") && printf '%s\\t512\\t%s\\t%s\\n' \"$1\" \"$s\" $((s / 512))\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // (nda01: another disk; p3.eli: a layer, gone with what is under it.)
+        let sizes = [("nda0", 5 * mib + 512), ("nda0p1", mib / 2), ("nda0p3", 4 * mib + 1024), ("nda0s1a", 3 * mib), ("nda01", 3 * mib), ("nda0p3.eli", 3 * mib)];
+        for (n, size) in sizes {
+            std::fs::write(t.join(n), vec![7u8; size]).unwrap();
+        }
+        let path = format!("{}:{}", t.display(), std::env::var("PATH").unwrap());
+        let run = |text: &str, dev: &str| {
+            let dev = t.join(dev);
+            std::process::Command::new("sh").args(["-c", text, "sh"]).arg(dev).env("PATH", &path).status().unwrap()
+        };
+        assert!(run(FREEBSD_ERASE, "nda0").success());
+        let zeros = |n: &str| {
+            let b = std::fs::read(t.join(n)).unwrap();
+            let head = b.iter().take_while(|x| **x == 0).count();
+            (head, b.iter().rev().take_while(|x| **x == 0).count(), b.len())
+        };
+        for (n, size) in &sizes[..4] {
+            let want = mib.min(*size);
+            assert_eq!(zeros(n), (want, want, *size), "{n}");
+        }
+        for (n, size) in &sizes[4..] {
+            assert_eq!(zeros(n), (0, 0, *size), "{n}");
+        }
+        assert!(run(FREEBSD_ENDS, "nda01").success());
+        assert_eq!(zeros("nda01"), (0, mib, 3 * mib));
+        assert!(!run(FREEBSD_ENDS, "gone").success());
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     /// The close stage's list of what to unmount, by a sh and an awk: whole

@@ -94,8 +94,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... [--load-wipes] RUN" >&2; exit 2; }
-# FreeBSD's load --erase is gpart destroy -F and a 1 MiB dd, which leaves
-# GELI's and ZFS's end-of-disk labels: the script's own wipe below stays.
+# FreeBSD's load --erase left GELI's and ZFS's end-of-disk labels until
+# 2026-12-28 (it clears both ends now): the script's own wipe below stays.
 if [[ $LOAD_WIPES == yes && -n $FREEBSD ]]; then
     echo "--load-wipes is Linux only: on FreeBSD the script wipes the disk itself" >&2
     exit 2
@@ -630,7 +630,8 @@ elif [[ -n $FREEBSD ]]; then
     busy=$(bsd_busy "$disk")
     [[ -z $busy ]] || die "still active on $disk: ${busy//$'\n'/; }; nothing has been erased"
     WIPED=yes
-    # load's --erase is gpart destroy -F and a 1 MiB dd: a GELI provider's
+    # load's --erase was gpart destroy -F and a 1 MiB dd until 2026-12-28 (it
+    # clears both ends of all of them now): a GELI provider's
     # metadata (its last sector), ZFS's labels L2 and L3 (the last 512 KiB)
     # and the backup GPT would outlive it, and the new partitions, at the
     # same offsets, would taste as the old ones.  So each partition's first.

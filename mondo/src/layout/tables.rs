@@ -203,42 +203,46 @@ pub(super) fn mount_point(text: &str) -> Option<String> {
 ///
 /// As every parser here: a line that isn't understood.
 pub fn fstab(text: &[u8]) -> Result<Vec<FstabLine>, NotUnderstood> {
+    // autorewritten
     const WHAT: &str = "/etc/fstab";
     let mut out = Vec::new();
     for row in rows(WHAT, text) {
         let (n, line) = row?;
-        let fault = || bad(WHAT, n, line);
-        let mut words = line.split_ascii_whitespace();
-        let mut word = || words.next();
-        let (Some(spec), Some(file), Some(fstype)) = (word(), word(), word()) else {
-            return Err(fault());
-        };
-        let options = word().unwrap_or("defaults");
-        let mut number = || word().map_or(Some(0), |w| w.parse().ok());
-        let (Some(freq), Some(passno)) = (number(), number()) else {
-            return Err(fault());
-        };
-        // mount ignores what comes after; only a comment is no mistake.
-        if word().is_some_and(|w| !w.starts_with('#')) || out.len() == ROWS_MAX {
-            return Err(fault());
+        match fstab_line(n, line) {
+            Some(entry) if out.len() < ROWS_MAX => out.push(entry),
+            _ => return Err(bad(WHAT, n, line)),
         }
-        let file = match file {
-            "none" | "swap" => Some(file.to_owned()),
-            // Nothing reads the mount point of swap.
-            _ if fstype == "swap" && !file.starts_with('/') => Some("none".into()),
-            _ => mount_point(file),
-        };
-        out.push(FstabLine {
-            spec: unescape(spec).ok_or_else(fault)?,
-            file: file.ok_or_else(fault)?,
-            fstype: fstype.into(),
-            options: options.into(),
-            freq,
-            passno,
-            line: n,
-        });
     }
     Ok(out)
+}
+
+/// `SPEC FILE FSTYPE [OPTIONS [FREQ [PASSNO [# COMMENT]]]]`, line N.
+fn fstab_line(n: u32, line: &str) -> Option<FstabLine> {
+    // autorewritten
+    let mut words = line.split_ascii_whitespace();
+    let (spec, file, fstype) = (words.next()?, words.next()?, words.next()?);
+    let options = words.next().unwrap_or("defaults");
+    let freq = words.next().unwrap_or("0").parse().ok()?;
+    let passno = words.next().unwrap_or("0").parse().ok()?;
+    // mount ignores what comes after; only a comment is no mistake.
+    if words.next().is_some_and(|w| !w.starts_with('#')) {
+        return None;
+    }
+    let file = match file {
+        "none" | "swap" => file.into(),
+        // Nothing reads the mount point of swap.
+        _ if fstype == "swap" && !file.starts_with('/') => "none".into(),
+        _ => mount_point(file)?,
+    };
+    Some(FstabLine {
+        spec: unescape(spec)?,
+        file,
+        fstype: fstype.into(),
+        options: options.into(),
+        freq,
+        passno,
+        line: n,
+    })
 }
 
 /// The names of its containers.
@@ -247,13 +251,13 @@ pub fn fstab(text: &[u8]) -> Result<Vec<FstabLine>, NotUnderstood> {
 ///
 /// As `fstab`.
 pub fn crypttab(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
-    rows("/etc/crypttab", text)
-        .map(|r| Ok(first_word(r?.1).into()))
-        .collect()
-}
-
-fn first_word(line: &str) -> &str {
-    line.split_ascii_whitespace().next().unwrap_or_default()
+    let mut out = Vec::new();
+    for row in rows("/etc/crypttab", text) {
+        let (_, line) = row?;
+        let name = line.split_ascii_whitespace().next();
+        out.push(name.unwrap_or_default().into());
+    }
+    Ok(out)
 }
 
 /// The arrays in mdadm.conf.
@@ -262,9 +266,11 @@ fn first_word(line: &str) -> &str {
 ///
 /// As `fstab`.
 pub fn mdadm(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
+    // autorewritten
     let mut out = Vec::new();
     for row in rows("mdadm.conf", text) {
-        let mut words = row?.1.split_ascii_whitespace();
+        let (_, line) = row?;
+        let mut words = line.split_ascii_whitespace();
         let key = words.next().unwrap_or_default().to_ascii_lowercase();
         // mdadm itself takes any three letters or more of a keyword.
         if key.len() >= 3 && "array".starts_with(&key) {
@@ -281,7 +287,7 @@ pub fn mdadm(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
 /// As `fstab`.
 pub fn raidtab(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
     rows("/etc/raidtab", text)
-        .map(|r| Ok(r?.1.into()))
+        .map(|row| row.map(|(_, line)| line.into()))
         .collect()
 }
 

@@ -394,7 +394,7 @@ fn bootctl_keep_etc_undoes_entry_token() {
         "#!/bin/sh\nt=$1; mkdir -p \"$t/etc/kernel\" && printf 'tok\\n' >\"$t/etc/kernel/.tmp\" && mv -f \"$t/etc/kernel/.tmp\" \"$t/etc/kernel/entry-token\"; exit ${BKO_STUB_RC:-0}\n",
     )
     .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&stub);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let go = |t: &std::path::Path, rc: &str| {
         Command::new("sh")
@@ -839,7 +839,7 @@ fn bootctl_keep_etc_stopped_keeps_the_sources_token() {
         "#!/bin/sh\nt=$1; f=$t/etc/kernel/entry-token; mkdir -p \"$t/etc/kernel\"; tok=$(head -n 1 \"$f\" 2>/dev/null); printf '%s\\n' \"${tok:-0123456789abcdef0123456789abcdef}\" >\"$f.tmp\" && mv -f \"$f.tmp\" \"$f\"; [ -z \"$BKO_STUB_STOP\" ] || kill -TERM $PPID\n",
     )
     .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&stub);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     let go = |t: &std::path::Path, stop: &str| {
         Command::new("sh")

@@ -168,7 +168,7 @@ mod tests {
                 .unwrap()
         };
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&fake);
         std::fs::write(&img, "old").unwrap();
         std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(run("new").success());

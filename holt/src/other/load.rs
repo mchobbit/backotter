@@ -1455,8 +1455,13 @@ impl Builder<'_> {
         let t = self.opts.target.clone();
         let pairs = &self.names.mapping.pairs;
         let disks: Vec<&str> = pairs.iter().map(|(s, _)| s.as_str()).collect();
+        let boot = if freebsd::is_midnightbsd(&self.layout.v) {
+            "mnbsd-boot"
+        } else {
+            "freebsd-boot"
+        };
         let mut out = vec![Cmd::note(format!(
-            "the boot code (MBR, freebsd-boot) was written with the partition table{}",
+            "the boot code (MBR, {boot}) was written with the partition table{}",
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
@@ -4263,8 +4268,7 @@ mod tests {
                 format!("#!/bin/sh\n[ \"$1\" = sd1 ] || exit 1\nprintf 'bytes/sector: 512\\ntotal sectors: {total}\\nboundstart: 64\\n'\n"),
             )
             .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&fake);
             let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
             assert_eq!(c.argv[..2], ["sh", "-c"]);
             let ok = std::process::Command::new("sh")
@@ -4298,6 +4302,7 @@ mod tests {
         assert_eq!(got, src);
         // No count read: it stops, the prototype as it was.
         std::fs::write(format!("{bin}/disklabel"), "#!/bin/sh\nexit 1\n").unwrap();
+        crate::testutil::executable(format!("{bin}/disklabel"));
         let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
         let ok = std::process::Command::new("sh")
             .arg("-c")

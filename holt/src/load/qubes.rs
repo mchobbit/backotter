@@ -369,11 +369,7 @@ mod tests {
         let log = tree.p("/log");
         for c in ["mount", "umount", "grep"] {
             tree.file(&format!("/bin/{c}"), format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done >> '{}'\necho >> '{}'\n", log.display(), log.display()));
-            std::process::Command::new("chmod")
-                .arg("755")
-                .arg(tree.p(&format!("/bin/{c}")))
-                .status()
-                .unwrap();
+            crate::testutil::executable(tree.p(&format!("/bin/{c}")));
         }
         let path = format!(
             "{}:{}",

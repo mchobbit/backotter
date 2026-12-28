@@ -572,7 +572,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&arch);
         let ask = Ask {
             fetch: Fetch {
                 repo: "sftp://nas/bko".into(),
@@ -694,7 +694,7 @@ mod tests {
         // Any other failure of the archiver: never taken for it.
         let arch = d.path().join("other");
         std::fs::write(&arch, "#!/bin/sh\nprintf 'Message:\\nThe password that has been entered, seems to be incorrect.\\n' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&arch);
         let mut ask = ask;
         ask.fetch.archiver = arch.display().to_string();
         let (code, why) = copy(&ask, &out).unwrap_err();

@@ -243,7 +243,6 @@ fn dracut_keeps_the_restored_images_modules() {
 #[cfg(unix)]
 #[test]
 fn dracut_bsdtar_keeps_the_restored_images_modules() {
-    use std::os::unix::fs::PermissionsExt;
     let t = crate::testutil::TempDir::new("dracut-bsdtar");
     let (r, l) = (t.path().join("root"), t.path().join("L"));
     let (k6, k7, k8, k9) = (
@@ -293,7 +292,7 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
     write(l.join(k8).join("usr/lib/dracut/modules.txt"), "systemd\nbtrfs\n");
     let skipcpio = r.join("usr/lib/dracut/skipcpio");
     write(skipcpio.clone(), "#!/bin/sh\ngrep '^main=' \"$1\"\n");
-    std::fs::set_permissions(&skipcpio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&skipcpio);
     let bsdtar = "L=\"$R/../L\"\ncase \"$1\" in\n\
          -tf) if [ \"$2\" = - ]; then k=$(sed -n 's/^main=//p'); [ -f \"$L/$k.list\" ] || exit 1; cat \"$L/$k.list\"; else sed -n 's/^early=//p' \"$2\" | tr , '\\n'; fi ;;\n\
          -xOf) k=$(sed -n 's/^main=//p'); [ -f \"$L/$k/$3\" ] || { echo \"bsdtar: $3: Not found in archive\" >&2; exit 1; }; cat \"$L/$k/$3\" ;;\n\
@@ -375,7 +374,7 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
     assert!(!run_script(&script, &bin, &empty, &tmp, None).status.success());
     // dracut's failure is the script's, and the file is removed.
     write(skipcpio.clone(), "#!/bin/sh\ngrep '^main=' \"$1\"\n");
-    std::fs::set_permissions(&skipcpio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&skipcpio);
     let failing = fakes(t.path(), &[("dracut", "exit 3".into()), ("bsdtar", bsdtar)]);
     assert_eq!(
         run_script(&script, &failing, &r, &tmp, None).status.code(),
@@ -5251,8 +5250,7 @@ fn kaos_dracut_remakes_both_images() {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     let set_hook = |body: &str| {
         std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let st = std::process::Command::new("chmod").args(["755"]).arg(&hook).status().unwrap();
-        assert!(st.success());
+        crate::testutil::executable(&hook);
     };
     set_hook(&format!(
         "echo hook; cat {c} 2>/dev/null; echo new > {i}; echo new > {f}",
@@ -5411,7 +5409,8 @@ fn kaos_dracut_remakes_both_images() {
     );
     // The hook's own failure is the step's, and the drop-in still goes.
     set_hook("exit 5");
-    assert_eq!(run_script(&script, &bin, &r, &tmp, None).status.code(), Some(5));
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(5), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!conf.exists());
     assert_eq!(mtime(&confd), dir_mtime);
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
@@ -8229,11 +8228,7 @@ fn bios_grub_install_with_nilfs2_at_the_disk_end() {
 fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
     let t = crate::testutil::Tree::new("grub-nilfs2");
     t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo \"flush $2\" >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
-    std::process::Command::new("chmod")
-        .arg("755")
-        .arg(t.p("/bin/blockdev"))
-        .status()
-        .unwrap();
+    crate::testutil::executable(t.p("/bin/blockdev"));
     let path = format!(
         "{}:{}",
         t.p("/bin").display(),
@@ -8331,11 +8326,7 @@ fn grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back() {
     t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo flush >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
     t.file("/bin/sync", &format!("#!/bin/sh\necho sync >> {}/log\n", d.display()));
     for b in ["/bin/blockdev", "/bin/sync"] {
-        std::process::Command::new("chmod")
-            .arg("755")
-            .arg(t.p(b))
-            .status()
-            .unwrap();
+        crate::testutil::executable(t.p(b));
     }
     let path = format!(
         "{}:{}",
@@ -8817,10 +8808,7 @@ fn debian_grub_removable_script_runs() {
         let p = format!("{root}/grub-install");
         std::fs::write(&p, gi).unwrap();
         for f in [&p, &format!("{bin}/chroot")] {
-            std::process::Command::new("chmod")
-                .args(["+x", f])
-                .status()
-                .unwrap();
+            crate::testutil::executable(f);
         }
         let script = cmd.replace("/mnt/bko-target", &t);
         let ok = std::process::Command::new("sh")
@@ -14555,13 +14543,12 @@ fn luks2_open_gives_back_persistent_flags() {
 #[cfg(target_os = "linux")]
 #[test]
 fn zero_segment_stays_in_the_segment() {
-    use std::os::unix::fs::PermissionsExt;
     let t = crate::testutil::Tree::new("zero-segment");
     t.file(
         "/bin/blockdev",
         "#!/bin/sh\n[ \"$1\" = --getsz ] && echo $(($(stat -c %s \"$2\") / 512))\n",
     );
-    std::fs::set_permissions(t.p("/bin/blockdev"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(t.p("/bin/blockdev"));
     let img = t.p("/it's an image");
     let path = format!(
         "{}:{}",
@@ -14750,7 +14737,6 @@ fn atimes_list_names_the_dirs_find_leaves_out() {
 #[test]
 #[cfg(target_os = "linux")]
 fn atimes_round_trip_compressed() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
     let t = crate::testutil::Tree::new("atimes-gz");
     t.file("/etc/x", "x").file("/etc/y", "y").file("/run/z", "z");
@@ -14763,7 +14749,7 @@ fn atimes_round_trip_compressed() {
     let exe = p("back");
     let script = |path: &str, body: &str| {
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(path);
     };
     script(&exe, &format!("cat > {}", shell_quote(&out)));
     std::fs::create_dir(p("bad")).unwrap();
@@ -14865,7 +14851,7 @@ fn atimes_round_trip_compressed() {
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn atimes_dev_and_run_put_back() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::process::Command;
     let t = crate::testutil::Tree::new("atimes-devrun");
     t.file("/etc/x", "x")
@@ -14881,7 +14867,7 @@ fn atimes_dev_and_run_put_back() {
     let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
     let (run, out, exe) = (p("run"), p("out"), p("back"));
     std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&exe);
     let sh = |what: &str| {
         let s = atimes_script(&run, &exe, &root, what, &[], &[], None);
         let o = Command::new("bash").args(["-c", &s]).output().unwrap();
@@ -14979,7 +14965,6 @@ fn atimes_dev_and_run_put_back() {
 #[test]
 #[cfg(target_os = "linux")]
 fn atimes_apart_never_through_a_mount() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
         crate::skip::skip("no user namespace (unshare -rm)");
@@ -14995,7 +14980,7 @@ fn atimes_apart_never_through_a_mount() {
     let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
     let (run, out, exe) = (p("run"), p("out"), p("back"));
     std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&exe);
     // WHAT's script, run after MOUNT (a tmpfs at a path of T, with a file in
     // it), in a namespace of its own: the mount is gone when it ends.
     // Its stderr.
@@ -15068,7 +15053,7 @@ fn atimes_apart_never_through_a_mount() {
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn atimes_run_keep_lists_the_rest_apart() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::process::Command;
     let t = crate::testutil::Tree::hidden("atimes-keep");
     t.file("/run/mnt/data/f", "f")
@@ -15080,7 +15065,7 @@ fn atimes_run_keep_lists_the_rest_apart() {
     let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
     let (run, out, exe) = (p("run"), p("out"), p("back"));
     std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&exe);
     let sh = |what: &str| {
         let s = atimes_script(&run, &exe, &root, what, &[], &[], Some("mnt"));
         let o = Command::new("bash").args(["-c", &s]).output().unwrap();
@@ -19404,12 +19389,11 @@ fn boot_key_adds(b: &Built) -> Vec<String> {
 /// warning.
 #[test]
 fn temp_key_removal_warns_when_the_temporary_key_is_gone() {
-    use std::os::unix::fs::PermissionsExt;
     let d = crate::testutil::TempDir::new("temp-key-removal");
     let log = d.path().join("log");
     let fake = d.path().join("cryptsetup");
     std::fs::write(&fake, format!("#!/bin/sh\necho \"cryptsetup $*\" >> {}\nexit 0\n", log.display())).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&fake);
     let tmp = d.path().join("keys/cryptdata").to_string_lossy().into_owned();
     let script = temp_key_removal(&tmp, "cryptdata", "/dev/vdb3", "/mnt/bko-target", "/crypto_keyfile.bin", " --keyfile-offset=512 --keyfile-size=4096");
     let run = || {

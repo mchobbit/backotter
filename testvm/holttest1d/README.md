@@ -1968,6 +1968,21 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
   DISK the new disk (logs/rebuild-bootunread-again.txt) before the verify.
   No `HT_THROUGH`, `HT_RESUME` or `HT_QUICK`.
 
+## The MidnightBSD guests
+
+`midnightbsd41` (UFS) and `midnightbsd41-zfs` (docs/design/midnightbsd.md),
+BIOS and unencrypted, run by hand only: they are in no `vms` folder, not
+published and not in Test2.  ht1.sh hands them to ht1-bsd.sh, which treats
+them as FreeBSD sources (rescuer `freebsd15-ufs`).  `HT_GUEST_DIR=DIR`, an
+absolute path to a folder named GUEST, says where the guest is.  It works for
+every guest ht1-bsd.sh takes; there the folder's image can have any name.
+`HT_HOLT=FILE` gives a bko-holt that knows MidnightBSD, until the promoted
+one does.  The lines are `# t2-only:` blocks (`midnightbsd`, `guest-dir`),
+which key no cell: a Test2 guest needs the `midnightbsd` ones made plain
+lines, and its name in ram-size.sh's `fam()` and ht1-queue.sh.
+`HT_VARIANT=bootunread` doesn't take MidnightBSD.  ht1-bsd-test.sh tests all
+this, and compare/freebsd/rescue.sh's MidnightBSD part, without a VM.
+
 ## An ESP made by format: HT_VARIANT=espfmt
 
 `HT_VARIANT=espfmt` (ht1-bsd.sh only; H7-09b's end-to-end proof, built

@@ -726,8 +726,9 @@ def only_errors(items, name, path):
 
 # The "# t2-only: NAME" blocks no Test2 cell runs, so none keys: HoltTest1's runs by hand, with a
 # setting or a guest of their own (holttest1d/README.md), and BackShot2's cases (bs2lib/ledger.py).
-BY_HAND = {"answer-prompt", "bootunread", "bs2", "espfmt", "guest-key", "key-file-from", "luksunread", "mx254luks",
-           "new-passphrase", "no-t2-row", "probe", "redump", "source-disks", "uc24-fde", "whole-disks"}
+BY_HAND = {"answer-prompt", "bootunread", "bs2", "espfmt", "guest-dir", "guest-key", "key-file-from", "luksunread",
+           "midnightbsd", "mx254luks", "new-passphrase", "no-t2-row", "probe", "redump", "source-disks", "uc24-fde",
+           "whole-disks"}
 
 
 def block_errors(texts, variants, named):

@@ -1,6 +1,6 @@
-//! FreeBSD's report (`HardenedBSD` and `GhostBSD` too): disks from kern.disks
-//! and diskinfo, GPT or MBR read off them, GEOM labels, UFS with the newfs
-//! command dumpfs -m gives for it, ZFS, and the boot blocks.
+//! FreeBSD's report (`HardenedBSD`, `GhostBSD` and `MidnightBSD` too): disks
+//! from kern.disks and diskinfo, GPT or MBR read off them, GEOM labels, UFS
+//! with the newfs command dumpfs -m gives for it, ZFS, and the boot blocks.
 
 use super::{Family, Found, RawDisk, found_json, glabel, open, read_disk};
 use crate::bytes::{ByteSource, OffsetSource, contains};
@@ -12,6 +12,28 @@ use crate::sys::Sys;
 
 /// GPT type of the BIOS boot partition gpart bootcode -p fills.
 pub const FREEBSD_BOOT: &str = "83bd6b9d-7f41-11dc-be0b-001560b84f0f";
+/// `MidnightBSD`'s own.  Its pmbr looks for this type alone, and its gptboot
+/// and gptzfsboot know only `MidnightBSD`'s types, as FreeBSD's know only
+/// FreeBSD's (read off the boot files of the ISO called 4.1.0, a 4.0.5 build).
+pub const MIDNIGHTBSD_BOOT: &str = "85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7";
+
+/// What gpart calls the GPT type PTYPE, where that is a boot partition's of
+/// this family.
+pub fn boot_type(ptype: &str) -> Option<&'static str> {
+    [
+        (FREEBSD_BOOT, "freebsd-boot"),
+        (MIDNIGHTBSD_BOOT, "mnbsd-boot"),
+    ]
+    .into_iter()
+    .find(|(t, _)| t.eq_ignore_ascii_case(ptype))
+    .map(|(_, name)| name)
+}
+
+/// Whether dump or layout V is `MidnightBSD`'s, which a FreeBSD's boot code
+/// doesn't start.
+pub fn is_midnightbsd(v: &Value) -> bool {
+    v.str_at(&["os", "id"]) == Some("midnightbsd")
+}
 
 /// The disks kern.disks lists, but CD drives and memory disks.
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
@@ -53,7 +75,7 @@ pub fn part_name(disk: &str, n: u32, t: &Table) -> String {
     }
 }
 
-/// What's in a freebsd-boot partition: gptzfsboot (which reads ZFS) or
+/// What's in a boot partition (`boot_type`): gptzfsboot (which reads ZFS) or
 /// gptboot (UFS).
 pub fn boot_partition_kind(src: &dyn ByteSource) -> &'static str {
     let b = src.read_at(0, src.size().min(1 << 20) as usize);
@@ -898,8 +920,7 @@ pub fn report_only(
             if let Some(s) = &src {
                 super::esp_image(s, f, &mounted_at(&f.name), &mut extra);
             }
-            let ptype = f.field("type").unwrap_or("").to_ascii_lowercase();
-            if ptype == FREEBSD_BOOT {
+            if f.field("type").and_then(boot_type).is_some() {
                 if let Some(s) = &src {
                     let part = OffsetSource {
                         inner: s,

@@ -431,6 +431,15 @@ reach these rows (not in rows.json): the table's order does it, rows 1 and 2
 | 3 | `bsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | F8: bootstrap to PHASE 1 OK 20 min with the tool root's first build (181 s), the cycle 6 min |
 | 4 | `bsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | F9: to-stick to RESULT PASS 26 min (install about 2, adopt 3, phase 1 5, the cycle 6) |
 
+**MidnightBSD 4.1**, the same lane on the X13 (`--on x13-bsd`; its own lane
+drive, serial in `x13-bsd.conf`), also outside rows.json and never driven by
+bs1-all. Steps: docs/design/midnightbsd.md, "The run, step by step".
+
+| row | layout | unlock | typed | round | min | record |
+|---|---|---|---|---|---|---|
+| `midnightbsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | PASS on the X13 2026-12-28: 48,455 files, 0 unexpected; the cycle 6 min |
+| `midnightbsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | PASS on the X13 2026-12-28: 48,458 files, 0 unexpected; needs rustic-bko 0.12.0+backotter.14 |
+
 About 110 min, plus the two swaps and typing waits (est.). Row ids are this
 table's, not rows.json's. Each row is: to-stick from the last row's system
 (the first row: F12 and `find-rescue`), `list` (mounts the drive), the

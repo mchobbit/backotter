@@ -1593,8 +1593,7 @@ fn slackware_current_thinkpad() {
     let fake = dir.join("gen");
     let try_with = |printed: &str| {
         std::fs::write(&fake, format!("#!/bin/sh\ncat <<'X'\n{printed}X\n")).unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::testutil::executable(&fake);
         let l = line
             .replace(
                 "/usr/share/mkinitrd/mkinitrd_command_generator.sh",

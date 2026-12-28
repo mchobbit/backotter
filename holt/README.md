@@ -276,7 +276,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   and Cinqcent, 2026-12-14), and BackShot1 on real hardware (x13,
   2026-12-15: 3.8.14 in A, 3.9.8 in B, both slots booted); no HoltTest2 or
   GuestTest2 run yet (docs/design/steamos.md, S6-S10);
-- FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26 (`src/other/freebsd.rs`),
+- FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26, MidnightBSD 4
+  (`src/other/freebsd.rs`; MidnightBSD runs FreeBSD's bko-holt; dump
+  and restore PASS on 4.1 guests, UFS and ZFS: docs/design/midnightbsd.md),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
   OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku

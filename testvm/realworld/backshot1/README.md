@@ -16,7 +16,8 @@ filesystem the running system has mounted from the disk, and stops, before
 changing anything, if the disk holds a filesystem that isn't mounted.  Not
 covered: the other BSDs, illumos and Haiku, which need their own rescue
 images, and btrfs subvolumes or ZFS datasets that aren't mounted.  FreeBSD
-has a lane of its own on the A100 ("FreeBSD: the a100-bsd lane" below).
+has a lane of its own on the A100 ("FreeBSD: the a100-bsd lane" below),
+which the X13 can borrow for MidnightBSD ("MidnightBSD (G7)" there).
 
 An encrypted install needs its passphrase, in plain text with no final
 newline (`printf '%s'`), in `backshot1/keys/disk-passphrase` on the backup
@@ -35,6 +36,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
+| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 125 GB Lexar stick, `5403529639613871`, since 2026-12-28) | yes |
 | `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
@@ -2639,7 +2641,8 @@ and 15.2 on 2026-12-19 (`tools-20261218b-152`, the 15.1-based stick):
 | `ufs` | none | PASS, `cycle` | 52,837 | `freebsd-15.2-20261219-065200` |
 | `zfs-bootpool-geli` | drive (family F), typed once at the install's first boot | PASS, `cycle` | 52,854 | `freebsd-15.2-20261219-083232` |
 
-**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000, keyed:
+**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000 for these runs; since
+2026-12-27 a 58 GB PNY, 07188A90D1861099, not yet booted; keyed:
 `backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
 2.0 stick (`LANE_SERIAL` 0719940DA82A3D44), GPT + UFS2 labelled `BS1BSD`,
 in one of the A100's own ports: the card reader it replaced, behind the
@@ -2914,6 +2917,81 @@ since 2026-12-19; 15.1's with `--release 15.1` or `FREEBSD_RELEASE=15.1`).
 `bs1-qemu-bsd.py --stock-esp` (`GHOSTBSD_STOCK_ESP=1` for
 freebsd-bootstrap-qemu.sh alone) installs with `--stock-esp` and checks
 the ESP is in no fstab line and not mounted.
+
+### MidnightBSD (G7)
+
+MidnightBSD 4.1.0 on the same lane: `midnightbsd-bootstrap.sh`
+(testvm/realworld/), run on the FreeBSD stick.  Its conf is
+`x13-bsd.conf` (`--on x13-bsd`): the X13, with the A100 lane's
+stick moved over and a drive of its own.  **Rehearsed in QEMU only**
+(2026-12-27); results and what is open: docs/design/midnightbsd.md,
+"BackShot1 on the X13 (G7)".  **For the first run, follow "The run" there**:
+the person's steps, what must hold before anything is erased, how to stop.
+The X13 has the user's own FreeBSD, and no script checks for that.
+
+**The media, once.**  No MidnightBSD medium installs 4.1.0, so
+`testvm/midnightbsd/make-dist.sh FROM_DIR OUT_DIR` builds the installer's
+sets from the release's commit, with its own release Makefile, in a
+throwaway boot of the `midnightbsd41` guest (on a farm host).  OUT_DIR's
+`*.txz`, `MANIFEST`, `source` and `SHA256SUMS` go in
+`TOOLS_DIR/midnightbsd/media/`; `stage` or `stage --rescue` puts them on
+the drive.
+
+On Bigfoot, `~/backotter-work/midnightbsd-x13/` has it all (its `MANIFEST`):
+`tools/` is TOOLS_DIR, `tool-root/` is TOOL_ROOT.
+
+**An install.**  LAYOUT is `zfs` or `ufs`, each as MidnightBSD's own
+installer lays it out; it ERASES the disk.  With `K` and `s1` as for
+FreeBSD above:
+
+    export BS1_STATE=~/backotter-work/midnightbsd-x13/state   # not x13.conf's
+    bs() { testvm/realworld/backshot1/backshot1 --on x13-bsd "$@"; }   # from the repository's root
+    bs find-rescue                         # after the F12 boot of the stick
+    bs format-lane 5403529639613871             # shows the drive; with --yes it ERASES it (once, for a new drive)
+    bs stage --rescue TOOLS_DIR            # this machine's bs1.conf, the script, the sets
+    B=/mnt/bs1-backup/backshot1 R=$(cat $BS1_STATE/rescue-ip)
+    export BS1_HOST=$R                     # the installed system has the same MAC, so mostly the same address
+    s1 backotter@$R "mdo sh $B/midnightbsd/midnightbsd-bootstrap.sh 214532A60C34 LAYOUT $B/midnightbsd/media $B/keys x13"
+    s1 backotter@$R 'mdo cat /var/run/backotter/midnightbsd-install.exit'   # until it holds 0
+    s1 backotter@$R 'mdo tail -n 3 /var/run/backotter/midnightbsd-install.out'   # BKO-MIDNIGHTBSD-INSTALL-OK
+    bs reboot                              # BootNext: the new "MidnightBSD" entry
+    bs wait-host
+    bs adopt                               # installs packages by mport: needs the internet
+    bs restart                             # the second boot writes /etc/host.conf anew: before
+                                           #   the backup, or verify finds it changed
+    bs tools --from TOOL_ROOT              # a new drive has no tool root
+    bs stage TOOLS_DIR
+    bs preflight                           # UNLOCK=none
+    bs phase1                              # RUN=midnightbsd-4.1.0-STAMP
+    bs cycle RUN 1 --erase-serial 214532A60C34
+
+What differs from FreeBSD:
+
+- The NVMe disk is `nvd0` on the installed system and `nda0` on the stick.
+- Packages are mport's.  mDNS is the base system's `mdnsd`; its ipfw rules
+  don't let mDNS queries in, so `x13.local` may not answer: keep
+  `BS1_HOST` (should the router give the installed system another address,
+  look it up by its MAC).
+- The stick's tool root is FreeBSD 15's bash and python3, which MidnightBSD
+  can neither build nor run.  `bs1-tools` there keeps a whole one that is
+  on the drive, and otherwise asks for `backshot1 tools --from DIR`.
+- The script's header lists where the install differs from what a person at
+  MidnightBSD's installer gets.
+
+**Known gap (ZFS).**  rustic-bko loses one thing here: a file whose `uarch`
+flag is off on ZFS comes back with it on.  It records "no flags" only where
+it can tell the file is on ZFS; BackShot1 backs up through nullfs mounts,
+and there it asks by an ioctl that OpenZFS 2.1 doesn't have (ENOTTY).  On
+FreeBSD 15 the ioctl answers.  `adopt` leaves two such files, the host
+key and its `.pub`, so `verify` on `zfs` FAILs on those two until the fork
+is fixed.  They are not in the churn list, on purpose.
+
+**Rehearsal.**  `bs1-qemu-bsd.py --layouts midnightbsd-zfs` (or
+`midnightbsd-ufs`) `--tool-root DIR`, with `MIDNIGHTBSD_MEDIA` (default
+`~/backotter-work/midnightbsd-dist/`) holding the sets.  Such a run has an
+Intel network port (e1000e).  `bs1-qemu-x13.py IMG MEDIA_DIR TOP WORK_DIR`
+does the X13's whole run, on a disk that holds a FreeBSD like the user's; TOP
+is the directory with `tools/` and `tool-root/`.
 
 ## Network repository
 

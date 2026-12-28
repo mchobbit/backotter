@@ -1269,10 +1269,9 @@ mod tests {
     fn the_script() {
         let dir = crate::testutil::TempDir::new("kernelfs-sh");
         let fake = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             let p = dir.path().join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&p);
         };
         let d = dir.path().display().to_string();
         std::fs::create_dir(dir.path().join("w")).unwrap();
@@ -1518,7 +1517,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_trial_that_hangs_leaves_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
         // As a user, in a user namespace: some systems have it off.
         let user = ["-U", "-r"];
@@ -1541,7 +1539,7 @@ mod tests {
             "#!/bin/sh\ntrap '' TERM HUP\nsh -c 'while :; do sleep 1; done' \"$0\" &\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
-        std::fs::set_permissions(&mkfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&mkfs);
         let tree = Tree::new("kernelfs");
         let s = sys(&tree, DEB13, FakeRunner::default());
         let c = pclos();

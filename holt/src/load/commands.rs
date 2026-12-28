@@ -7667,6 +7667,34 @@ impl Builder<'_> {
         }
     }
 
+    /// The devices with a label of pool NAME (P) that aren't among its LEAVES:
+    /// `zpool replace` and `zpool detach` leave the old disk its label.  Said,
+    /// and close's check doesn't look for the pool there.
+    fn left_labels(&mut self, name: &str, p: &Value, leaves: &[String]) {
+        let Some(guid) = self.pool_labels(p).and_then(|l| guid_text(l.get("pool_guid"))) else {
+            return;
+        };
+        let mut left: Vec<String> = Vec::new();
+        for d in &self.layout.disks {
+            for n in std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)) {
+                let c = self.layout.content(n).filter(|c| c.get_str("type") == Some("zfs_member"));
+                let its = c.and_then(|c| guid_text(c.get("pool_guid"))).as_ref() == Some(&guid);
+                // (A whole disk of Linux's ZFS has it on its partition.)
+                let member = leaves.contains(n) || leaves.contains(&d.name);
+                if its && !member && !self.zfs_set_aside.contains(n) {
+                    left.push(n.clone());
+                }
+            }
+        }
+        if !left.is_empty() {
+            self.notes.push(format!(
+                "ZFS pool {name}: {} still had its label, but was no longer in it when the dump was made (after `zpool replace` or `zpool detach`, say): nothing is made there",
+                left.join(", ")
+            ));
+            self.zfs_set_aside.extend(left);
+        }
+    }
+
     /// The hostid in the source's labels of pool NAME (the dump's
     /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
     /// hostid, `under_hostid`): what the restored pool is made and imported
@@ -7728,6 +7756,7 @@ impl Builder<'_> {
             }
         }
         self.aside_notes(&name, aside);
+        self.left_labels(&name, p, &leaves);
         // zpool refuses a device named twice ("one or more vdevs refer to
         // the same device"), at assemble, after the wipe: a gone device's
         // old name that another device has now, say (audit lead-2).

@@ -495,7 +495,61 @@ impl Dialog {
             }
         }
     }
+}
 
+/// The rows a part asks the layout for.
+enum Rows {
+    /// Always these.
+    Fixed(usize),
+    /// The dialog's own text: its lines, as far as there is room.
+    Text(usize),
+    /// `lines` that scroll in a window, and the fixed rows `around` it.
+    Window { lines: usize, around: usize },
+}
+
+impl Part {
+    fn rows(&self) -> Rows {
+        // autorewritten
+        // A list's frame.
+        const FRAME: usize = 2;
+        let window = |lines, around| Rows::Window { lines, around };
+        match self {
+            Part::Text(t) => Rows::Text(text::wrap(t, usize::from(TEXT_W)).len()),
+            Part::View(v) if v.text => Rows::Text(v.len()),
+            Part::View(v) => window(v.len(), 0),
+            Part::List(l) => window(l.lines_len(), FRAME),
+            Part::Serials(s) => window(s.lines_len(), FRAME),
+            // Its note goes under a blank row.
+            Part::Cycle(c) => window(c.len(), FRAME + 1 + usize::from(cycle::NOTE_ROWS)),
+            Part::Gap(n) => Rows::Fixed(usize::from(*n)),
+            Part::Field(_) => Rows::Fixed(1),
+            Part::Gauge(_) => Rows::Fixed(2),
+            Part::Words(_) => Rows::Fixed(usize::from(words::HEIGHT)),
+        }
+    }
+
+    /// The window rows that show any one item of a list whole.
+    fn item_rows(&self) -> Option<usize> {
+        match self {
+            Part::List(l) => Some(l.need()),
+            Part::Serials(s) => Some(s.need()),
+            _ => None,
+        }
+    }
+
+    /// Rows shown, of a part that scrolls.
+    fn set_window(&mut self, rows: u16) {
+        match self {
+            Part::List(l) => l.window = rows,
+            Part::Serials(s) => s.window = rows,
+            Part::Cycle(c) => c.window = rows,
+            Part::View(v) => v.window = rows,
+            _ => {}
+        }
+    }
+}
+
+impl Dialog {
     /// A view's box has no blank row above its text.
     fn is_view(&self) -> bool {
         matches!(self.parts.first(), Some(Part::View(v)) if !v.text)
@@ -505,129 +559,72 @@ impl Dialog {
     /// frames are fixed.  Each list and the view keep their least rows (3,
     /// or fewer when shorter); text takes what is left, in order, and text
     /// past that is cut.  Then the lists and the view share the rest.  So
-    /// the parts never take more than MAX_BODY rows, and a list's focused
-    /// row is never under the buttons.
+    /// the parts take more than MAX_BODY rows only where the fixed ones
+    /// alone do, and a list's focused row is never under the buttons.
     /// A list whose items take several rows keeps enough to show any one
     /// of them whole, as long as the text above it stays whole and the
     /// text under it has two.  Text that scrolls takes its rows as text
     /// does, and always has one.
     fn layout(&mut self) {
-        let lines =
-            |t: &Clean| u16::try_from(text::wrap(t, usize::from(TEXT_W)).len()).unwrap_or(u16::MAX);
-        let len = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
-        let least = |n: u16| n.clamp(1, 3);
-        let mut fixed = 0u16;
-        let mut text_want = 0u16;
-        let mut flex_least = 0u16;
-        let mut flexible = 0u16;
-        // A list's rows to show any one item whole, and the text above it.
-        let mut need = (0u16, 0u16);
-        let mut scrolls = 0u16;
-        for p in &self.parts {
-            match p {
-                Part::Text(t) => text_want = text_want.saturating_add(lines(t)),
-                Part::View(v) if v.text => {
-                    text_want = text_want.saturating_add(len(v.len()));
-                    scrolls = 1;
-                }
-                Part::Gap(n) => fixed = fixed.saturating_add(*n),
-                Part::Field(_) => fixed = fixed.saturating_add(1),
-                Part::Gauge(_) => fixed = fixed.saturating_add(2),
-                Part::Words(_) => fixed = fixed.saturating_add(words::HEIGHT),
-                Part::List(l) => {
-                    fixed = fixed.saturating_add(2);
-                    flexible += 1;
-                    flex_least += least(len(l.lines_len()));
-                    need = (len(l.need()), text_want);
-                }
-                Part::Serials(x) => {
-                    fixed = fixed.saturating_add(2);
-                    flexible += 1;
-                    flex_least += least(len(x.lines_len()));
-                    need = (len(x.need()), text_want);
-                }
-                Part::Cycle(x) => {
-                    fixed = fixed.saturating_add(3 + cycle::NOTE_ROWS);
-                    flexible += 1;
-                    flex_least += least(len(x.len()));
-                }
-                Part::View(v) => {
-                    flexible += 1;
-                    flex_least += least(len(v.len()));
+        // autorewritten
+        // An empty list has a row too.
+        let least = |lines: usize| lines.clamp(1, 3);
+        let asked: Vec<Rows> = self.parts.iter().map(Part::rows).collect();
+
+        let (mut fixed, mut text) = (0, 0);
+        let (mut windows, mut windows_least) = (0, 0);
+        let (mut item, mut text_above) = (0, 0);
+        for (part, rows) in self.parts.iter().zip(&asked) {
+            match rows {
+                Rows::Fixed(n) => fixed += n,
+                Rows::Text(lines) => text += lines,
+                Rows::Window { lines, around } => {
+                    fixed += around;
+                    windows += 1;
+                    windows_least += least(*lines);
                 }
             }
+            if let Some(n) = part.item_rows() {
+                (item, text_above) = (n, text);
+            }
         }
-        let (rows, above) = need;
-        let beside = fixed
-            .saturating_add(above)
-            .saturating_add(text_want.saturating_sub(above).min(2));
-        let whole = rows.min(MAX_BODY.saturating_sub(beside));
-        let mut text_room = MAX_BODY.saturating_sub(fixed.saturating_add(flex_least.max(whole)));
-        let text_used = text_want.min(text_room);
-        let mut left = MAX_BODY.saturating_sub(fixed.saturating_add(text_used));
-        let share = left.checked_div(flexible).unwrap_or(0);
-        // The least rows of the lists and view still to come: what one
-        // may take never eats into theirs.
-        let mut least_after = flex_least;
-        let mut give = |n: u16, left: &mut u16| {
-            let min = least(n);
-            least_after -= min;
-            let room = left.saturating_sub(least_after);
-            let rows = n.min(share.max(1)).min(room).max(min);
-            *left = left.saturating_sub(rows);
-            rows
-        };
-        let mut heights = Vec::new();
-        for p in &mut self.parts {
-            let h = match p {
-                Part::Text(t) => {
-                    let h = lines(t).min(text_room.saturating_sub(scrolls));
-                    text_room -= h;
-                    h
+
+        let free = usize::from(MAX_BODY).saturating_sub(fixed);
+        // One item whole, beside the text above it and two rows under it.
+        let text_under = (text - text_above).min(2);
+        let item = item.min(free.saturating_sub(text_above + text_under));
+        let mut text_room = free.saturating_sub(windows_least.max(item));
+        let share = (free - text.min(text_room)) / windows.max(1);
+        // The row other text leaves to the text that scrolls.
+        let held = usize::from(self.parts.iter().any(Part::is_text));
+
+        self.heights.clear();
+        for (part, rows) in self.parts.iter_mut().zip(asked) {
+            let (window, around) = match rows {
+                Rows::Fixed(n) => (0, n),
+                Rows::Text(lines) => {
+                    let held = if part.is_text() { 0 } else { held };
+                    let n = lines.min(text_room.saturating_sub(held));
+                    text_room -= n;
+                    (n, 0)
                 }
-                Part::View(v) if v.text => {
-                    let h = len(v.len()).min(text_room);
-                    text_room -= h;
-                    v.window = h;
-                    h
-                }
-                Part::Gap(n) => *n,
-                Part::Field(_) => 1,
-                Part::Gauge(_) => 2,
-                Part::Words(_) => words::HEIGHT,
-                Part::List(l) => {
-                    let rows = give(len(l.lines_len()), &mut left);
-                    l.window = rows;
-                    rows + 2
-                }
-                Part::Serials(x) => {
-                    let rows = give(len(x.lines_len()), &mut left);
-                    x.window = rows;
-                    rows + 2
-                }
-                Part::Cycle(x) => {
-                    let rows = give(len(x.len()), &mut left);
-                    x.window = rows;
-                    rows + 3 + cycle::NOTE_ROWS
-                }
-                Part::View(v) => {
-                    let rows = give(len(v.len()), &mut left);
-                    v.window = rows;
-                    rows
-                }
+                // More than its least only in a share that holds any least:
+                // the windows never take more than the text left them.
+                Rows::Window { lines, around } => (lines.min(share).max(least(lines)), around),
             };
-            heights.push(h);
+            // Both fit: a window is of MAX_BODY, a gap was a u16.
+            part.set_window(window as u16);
+            self.heights.push((window + around) as u16);
         }
-        self.heights = heights;
     }
 
     /// The box's rows: borders, the blank row above the parts (none for a
     /// view), the parts, the blank or notice row, the buttons.
     fn box_h(&self) -> u16 {
-        let body: u16 = self.heights.iter().sum::<u16>().min(MAX_BODY);
-        let top_gap = u16::from(!self.is_view());
-        let buttons = if self.buttons.is_empty() { 0 } else { 2 };
-        2 + top_gap + body + buttons + u16::from(buttons == 0)
+        let above = u16::from(!self.is_view());
+        let body = self.heights.iter().sum::<u16>().min(MAX_BODY);
+        let under = if self.buttons.is_empty() { 1 } else { 2 };
+        2 + above + body + under
     }
 
     /// The whole 80x24 screen.

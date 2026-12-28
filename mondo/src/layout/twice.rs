@@ -126,23 +126,25 @@ fn copied(names: &[&[u8]], s: &Second) -> bool {
 /// Of the backup on MEDIA, whose log is LOG.  Where a list can't be read nothing is
 /// said here: that is on the report, or a refusal.
 pub(crate) fn of_media(media: &Media, log: &Log) -> Vec<Second> {
+    // autorewritten
     let Some(Small::Bytes(rows)) = media.record_files.get("tmp/mountlist.txt") else {
         return Vec::new();
     };
     let listed = mountlist::parse(rows).unwrap_or_default();
-    let (mounts, df) = (
-        parsed(&log.mounts, tables::mounts),
-        parsed(&log.df, tables::df),
-    );
-    let all = places(&seen(&mounts, &df), &listed);
-    if all.is_empty() {
-        return Vec::new();
+    let mounts = parsed(&log.mounts, tables::mounts);
+    let df = parsed(&log.df, tables::df);
+    let mut seconds = places(&seen(&mounts, &df), &listed);
+    // Most backups have none, and the file lists can have millions of names.
+    if seconds.is_empty() {
+        return seconds;
     }
+
+    // Only the names that `copied` looks at, for the same reason.
     let mut names = Vec::new();
-    let read = each_name(media, |n, _| {
-        let one = |s: &Second| [&s.at, &s.own].iter().any(|d| below(n, d).is_some());
-        if all.iter().any(one) {
-            names.push(n.to_vec());
+    let read = each_name(media, |name, _| {
+        let is_below = |dir: &str| below(name, dir).is_some();
+        if seconds.iter().any(|s| is_below(&s.at) || is_below(&s.own)) {
+            names.push(name.to_vec());
         }
         Ok(())
     });
@@ -150,16 +152,18 @@ pub(crate) fn of_media(media: &Media, log: &Log) -> Vec<Second> {
         return Vec::new();
     }
     let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
-    all.into_iter().filter(|s| copied(&names, s)).collect()
+    seconds.retain(|s| copied(&names, s));
+    seconds
 }
 
 /// As `of_media`, but only of places at or below `/boot` and `/efi`: of others FACTS
 /// has no names, and `refs` has its note `mounted_twice`.
 pub(super) fn of_facts(facts: &Facts) -> Vec<Second> {
     let listed = facts.mountlist.here().map_or(&[][..], Vec::as_slice);
-    let all = places(&seen(&facts.mounts, &facts.df), listed).into_iter();
+    let mut seconds = places(&seen(&facts.mounts, &facts.df), listed);
     let names: Vec<&[u8]> = facts.names.kept.keys().map(String::as_bytes).collect();
-    all.filter(|s| copied(&names, s)).collect()
+    seconds.retain(|s| copied(&names, s));
+    seconds
 }
 
 impl Second {

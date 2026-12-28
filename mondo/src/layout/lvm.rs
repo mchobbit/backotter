@@ -12,11 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod lvmtext;
 
 const VOLUMES_MAX: usize = 4096;
-const SEGMENTS_MAX: usize = 65536;
+
 /// In one section, where each is looked for among those before it.
 const KEYS_MAX: usize = 4200;
-/// What `vg_summary` turns extents into.
-const SECTOR: u64 = 512;
 
 /// `/etc/lvm/backup/VG`.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,44 +25,13 @@ pub struct VgText {
     pub odd: Vec<(String, String)>,
 }
 
-/// `i-want-my-lvm`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LvmCommands {
-    /// Of the `pvcreate` lines: `vgcreate` has them again, if it is there.
-    pub pvs: Vec<String>,
-    pub groups: Vec<LvmGroup>,
-    /// Every one named, also where Mindi lost its `lvcreate` line.
-    pub volumes: Vec<LvmVolume>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LvmGroup {
-    pub name: String,
-    pub extent_bytes: Option<u64>,
-    pub pvs: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LvmVolume {
-    pub group: String,
-    pub name: String,
-    pub size: Option<LvmSize>,
-}
-
-/// `-l`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LvmSize {
-    Extents(u64),
-    /// Of the group, rounded down.
-    Percent(u8),
-}
-
 /// The backup file of the group NAME.
 ///
 /// # Errors
 ///
 /// Text, a flag or a reference that isn't understood.
 pub fn backup(name: &str, text: &[u8]) -> Result<VgText, NotUnderstood> {
+    // autorewritten
     let what = format!("/etc/lvm/backup/{name}");
     let whole = |why: String| bad(&what, 0, why);
     let text = readable(&what, text)?;
@@ -77,57 +44,75 @@ pub fn backup(name: &str, text: &[u8]) -> Result<VgText, NotUnderstood> {
     Ok(VgText { group, odd })
 }
 
-/// TEXT, where only comments may have bytes that aren't UTF-8.
+/// TEXT without its comments: only they may have bytes that aren't UTF-8.
 fn readable(what: &str, text: &[u8]) -> Result<String, NotUnderstood> {
     let mut out = String::new();
     for (n, line) in (1..).zip(text.split(|&b| b == b'\n')) {
-        // LVM escapes a quote in a string, and a `#` in one is no comment.
-        let (mut quoted, mut escaped, mut end) = (false, false, line.len());
-        for (i, &b) in line.iter().enumerate() {
-            match b {
-                b'#' if !quoted => {
-                    end = i;
-                    break;
-                }
-                b'"' if !escaped => quoted = !quoted,
-                _ => {}
-            }
-            escaped = b == b'\\' && !escaped;
-        }
-        let line = std::str::from_utf8(&line[..end]).ok().filter(|l| plain(l));
+        let line = std::str::from_utf8(uncommented(line)).ok();
+        let line = line.filter(|l| plain(l));
         out.push_str(line.ok_or_else(|| bad(what, n, "it isn't text"))?);
         out.push('\n');
     }
     Ok(out)
 }
 
+/// LINE up to its comment.
+fn uncommented(line: &[u8]) -> &[u8] {
+    // autorewritten
+    // LVM escapes a quote in a string, and a `#` in one is no comment.
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, &b) in line.iter().enumerate() {
+        match b {
+            b'#' if !quoted => return &line[..i],
+            b'"' if !escaped => quoted = !quoted,
+            _ => {}
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    line
+}
+
 /// Whether TEXT has more keys in one section than LVM ever writes there.
 fn crowded(text: &str) -> bool {
-    let (mut quoted, mut escaped) = (false, false);
-    // One count for each open section.
-    let mut keys = vec![0usize];
-    for b in text.bytes() {
+    // autorewritten
+    // Of the section being read, and of each one around it.
+    let (mut keys, mut around) = (0, Vec::new());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
         match b {
-            b'"' if !escaped => quoted = !quoted,
-            b'=' | b'{' if !quoted => {
-                let own = keys.last_mut().map(|n| {
-                    *n += 1;
-                    *n
-                });
-                if own.is_some_and(|n| n > KEYS_MAX) {
+            b'"' => skip_string(&mut bytes),
+            b'=' | b'{' => {
+                keys += 1;
+                if keys > KEYS_MAX {
                     return true;
                 }
                 if b == b'{' {
-                    keys.push(0);
+                    around.push(keys);
+                    keys = 0;
                 }
             }
-            b'}' if !quoted && keys.len() > 1 => drop(keys.pop()),
+            b'}' => keys = around.pop().unwrap_or(keys),
             _ => {}
         }
-        escaped = quoted && b == b'\\' && !escaped;
     }
     false
 }
+
+/// Takes the rest of a string from BYTES, up to the first quote that isn't
+/// escaped.
+fn skip_string(bytes: &mut impl Iterator<Item = u8>) {
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => return,
+            b'\\' => _ = bytes.next(),
+            _ => {}
+        }
+    }
+}
+
+const SEGMENTS_MAX: usize = 65536;
+/// What `vg_summary` turns extents into.
+const SECTOR: u64 = 512;
 
 /// Everything `vg_summary` would pass over in silence, and every number it
 /// multiplies.  What comes back is `VgText::odd`.
@@ -275,6 +260,18 @@ const PV_KEYS: [&str; 12] = [
     "ba_size",
 ];
 
+/// LVM itself takes no group with more volumes than its limit (`vg_validate`); 0 is
+/// none.
+fn limit(name: &str, vg: &Value) -> Result<(), String> {
+    let most = number(vg, name, "max_lv")?;
+    let all = vg.get("logical_volumes").and_then(Value::as_object);
+    let seen = all.map_or(0, |all| all.iter().filter(|(_, v)| !hidden(v)).count());
+    if most != 0 && most < seen as u64 {
+        return Err(format!("{name} has more volumes than its limit, {most}"));
+    }
+    Ok(())
+}
+
 const LV_KEYS: [&str; 10] = [
     "id",
     "status",
@@ -371,6 +368,10 @@ fn volume(name: &str, lv: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Res
     Ok(size)
 }
 
+fn hidden(lv: &Value) -> bool {
+    !(flag(lv, "READ") && flag(lv, "VISIBLE"))
+}
+
 /// When and where V was made: LVM writes both or, for what is as old as LVM 2
 /// itself, neither.
 fn made(v: &Value, of: &str) -> Result<(), String> {
@@ -418,22 +419,6 @@ fn flags(v: &Value, of: &str, allowed: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// LVM itself takes no group with more volumes than its limit (`vg_validate`); 0 is
-/// none.
-fn limit(name: &str, vg: &Value) -> Result<(), String> {
-    let most = number(vg, name, "max_lv")?;
-    let all = vg.get("logical_volumes").and_then(Value::as_object);
-    let seen = all.map_or(0, |all| all.iter().filter(|(_, v)| !hidden(v)).count());
-    if most != 0 && most < seen as u64 {
-        return Err(format!("{name} has more volumes than its limit, {most}"));
-    }
-    Ok(())
-}
-
-fn hidden(lv: &Value) -> bool {
-    !(flag(lv, "READ") && flag(lv, "VISIBLE"))
-}
-
 fn flag(v: &Value, name: &str) -> bool {
     let all = v.get("status").and_then(Value::as_array);
     all.into_iter().flatten().any(|f| f.as_str() == Some(name))
@@ -465,6 +450,38 @@ fn name_ok(name: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'.' | b'-');
     let whole = (1..=127).contains(&name.len()) && name.bytes().all(ok);
     whole && !name.starts_with('-') && !matches!(name, "." | "..")
+}
+
+/// `i-want-my-lvm`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LvmCommands {
+    /// Of the `pvcreate` lines: `vgcreate` has them again, if it is there.
+    pub pvs: Vec<String>,
+    pub groups: Vec<LvmGroup>,
+    /// Every one named, also where Mindi lost its `lvcreate` line.
+    pub volumes: Vec<LvmVolume>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LvmGroup {
+    pub name: String,
+    pub extent_bytes: Option<u64>,
+    pub pvs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LvmVolume {
+    pub group: String,
+    pub name: String,
+    pub size: Option<LvmSize>,
+}
+
+/// `-l`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LvmSize {
+    Extents(u64),
+    /// Of the group, rounded down.
+    Percent(u8),
 }
 
 /// # Errors

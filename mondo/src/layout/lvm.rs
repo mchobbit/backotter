@@ -440,15 +440,15 @@ fn made(v: &Value, of: &str) -> Result<(), String> {
 }
 
 fn fields<'a>(v: &'a Value, of: &str) -> Result<&'a [(String, Value)], String> {
-    let all = v.as_object().map(Vec::as_slice);
-    all.ok_or_else(|| format!("{of} isn't a section"))
+    match v {
+        Value::Obj(all) => Ok(all),
+        _ => Err(format!("{of} isn't a section")),
+    }
 }
 
 fn known(v: &Value, of: &str, keys: &[&str]) -> Result<(), String> {
-    match fields(v, of)?
-        .iter()
-        .find(|(k, _)| !keys.contains(&k.as_str()))
-    {
+    let mut all = fields(v, of)?.iter();
+    match all.find(|(k, _)| !keys.contains(&k.as_str())) {
         Some((k, _)) => Err(format!("{of}: {k} isn't known")),
         None => Ok(()),
     }
@@ -457,56 +457,51 @@ fn known(v: &Value, of: &str, keys: &[&str]) -> Result<(), String> {
 /// A flag LVM needs to know of to use the group rightly is one we need to
 /// know of too.
 fn flags(v: &Value, of: &str, allowed: &[&str]) -> Result<(), String> {
-    let none = Vec::new();
+    // autorewritten
+    if v.get("status").is_none() {
+        return Err(format!("{of} has no status"));
+    }
     for (key, allowed) in [("status", allowed), ("flags", &[])] {
-        let list = match v.get(key) {
-            Some(list) => list
-                .as_array()
-                .ok_or_else(|| format!("{of}: {key} isn't a list"))?,
-            None if key == "flags" => &none,
-            None => return Err(format!("{of} has no status")),
-        };
-        for f in list {
-            let f = f.as_str().unwrap_or_default();
-            if !allowed.contains(&f) {
-                return Err(format!("{of} has the flag {f}, which isn't known"));
-            }
+        let Some(list) = v.get(key) else { continue };
+        let list = list.as_array();
+        let list = list.ok_or_else(|| format!("{of}: {key} isn't a list"))?;
+        let mut names = list.iter().map(|f| f.as_str().unwrap_or_default());
+        if let Some(f) = names.find(|f| !allowed.contains(f)) {
+            return Err(format!("{of} has the flag {f}, which isn't known"));
         }
     }
     Ok(())
 }
 
 fn flag(v: &Value, name: &str) -> bool {
-    let all = v.get("status").and_then(Value::as_array);
-    all.into_iter().flatten().any(|f| f.as_str() == Some(name))
+    let all = v.arr_at(&["status"]);
+    all.iter().any(|f| f.as_str() == Some(name))
 }
 
 fn number(v: &Value, of: &str, key: &str) -> Result<u64, String> {
-    let n = v.get(key).and_then(Value::as_u64);
-    n.ok_or_else(|| format!("{of} has no {key}"))
+    v.get_u64(key).ok_or_else(|| format!("{of} has no {key}"))
 }
 
 fn text_of<'a>(v: &'a Value, of: &str, key: &str) -> Result<&'a str, String> {
-    let t = v.get(key).and_then(Value::as_str);
-    t.ok_or_else(|| format!("{of} has no {key}"))
+    v.get_str(key).ok_or_else(|| format!("{of} has no {key}"))
 }
 
 /// Six characters, five times four, six.
 fn id<'a>(v: &'a Value, of: &str) -> Result<&'a str, String> {
     let id = text_of(v, of, "id")?;
-    let letters = id
-        .bytes()
-        .all(|b| b == b'-' || super::volumes::id_letter(b));
-    let whole = letters && id.split('-').map(str::len).eq([6, 4, 4, 4, 4, 4, 6]);
-    whole
-        .then_some(id)
-        .ok_or_else(|| format!("{of}'s id has the wrong form: {id}"))
+    if super::volumes::is_lvm_id(id) {
+        Ok(id)
+    } else {
+        Err(format!("{of}'s id has the wrong form: {id}"))
+    }
 }
 
 fn name_ok(name: &str) -> bool {
     let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'.' | b'-');
-    let whole = (1..=127).contains(&name.len()) && name.bytes().all(ok);
-    whole && !name.starts_with('-') && !matches!(name, "." | "..")
+    (1..=127).contains(&name.len())
+        && name.bytes().all(ok)
+        && !name.starts_with('-')
+        && !matches!(name, "." | "..")
 }
 
 /// `i-want-my-lvm`.

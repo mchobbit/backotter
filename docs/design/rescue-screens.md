@@ -2446,7 +2446,12 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   reason, with `undated` it says that an earlier restore may have made
   what is there.  With `lvs` (2026-12-25), several LVs in one problem, the
   problem's screen lists them all, and its fix asks about each in turn, until a
-  No.  With `seed_of`, a btrfs's seed device, it is "Leave the
+  No; it says to mount them, but not where none has a `way` (2026-12-28, beside
+  a system backed up as its own partitions).  With `disks` (2026-12-28: beside a
+  raw volume on such a system's data disk) there is a second fix, < Leave the
+  disk out >, which asks as `disk_not_in_backup`'s does, and the help says that
+  the volume's image isn't written then; bko-stick-restore asks the same once
+  the disks are chosen, and names `--accept-empty` for the other way.  With `seed_of`, a btrfs's seed device, it is "Leave the
   seed device empty?": the files are in the backup, and go to the drive
   that was added; where it names several btrfs, the words are of all of
   them, and with `why` those of one this doesn't know, as it may be of one

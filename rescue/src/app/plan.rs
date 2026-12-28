@@ -397,7 +397,8 @@ pub struct Problem {
     /// NAME `--key-file` takes.
     pub name: Option<String>,
     /// `disk_not_in_backup`'s: the old disks, as `--leave-out-disk` takes
-    /// them (a `bystanders` note's: the disks left alone).
+    /// them (a `bystanders` note's: the disks left alone).  `only_copy`'s,
+    /// with `os` and `images`: those that may be left out instead.
     pub disks: Vec<String>,
     /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
     /// Core`, `SteamOS`).

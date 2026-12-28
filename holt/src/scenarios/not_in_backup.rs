@@ -35,6 +35,7 @@ use crate::testutil::Tree;
 use std::fmt::Write as _;
 
 mod apart;
+mod beside_raw;
 mod boot;
 mod in_place;
 mod layers;
@@ -423,8 +424,8 @@ fn plan_on(l: &Layout, pairs: &[(&str, &str)]) -> Built {
 /// `not_restored` note says so, naming it as LVM does, and that disk is
 /// refused as a data disk without such an image is.  Left out, it gets
 /// nothing, that image neither.  Mounted nowhere, the ext4 keeps the note it
-/// had (rawvol.rs `unmounted_lv_note`), and that alone (`ZimaOS` refuses any
-/// second disk).  Commands are the same either way.
+/// had (rawvol.rs `unmounted_lv_note`), and on another disk that alone (`ZimaOS`
+/// refuses any second disk).  Commands are the same either way.
 #[test]
 fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
     let was = own_trees(&|t| share_disk(t, false));
@@ -499,7 +500,10 @@ fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
         let run = commands(&alone);
         let of_it = |c: &String| ["sdk", "vdc", "nas"].iter().any(|x| c.contains(x));
         assert!(!run.iter().any(of_it), "{os}: {run:?}");
-        assert!(b.unbacked.is_empty() && i.unbacked.is_empty(), "{os}");
+        // Idle, it is looked for on the target (beside_raw.rs).
+        let asked: Vec<&str> = i.unbacked.iter().map(|x| x.dev.as_str()).collect();
+        let want = &["dm-21"][usize::from(*os == "ZimaOS")..];
+        assert!(b.unbacked.is_empty() && asked == want, "{os}: {asked:?}");
     }
 }
 
@@ -563,28 +567,24 @@ fn a_mounted_lv_outside_an_own_tree_is_refused_until_its_disk_is_left_out() {
         assert_eq!(code == EXIT_PLAN_PROBLEMS, at_media, "{text}");
         assert_eq!(code == EXIT_OK, !at_media, "{text}");
         // Nor does the dump leave a disk out whose volume group is in use, so
-        // the refusal doesn't name that way; and there is nothing to accept.
+        // the refusal doesn't name that way; and there is nothing to accept,
+        // but where it was idle, which a restore in place asks about.
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let no = crate::report::choose_disks(&sys, &["nvme0n1".into()], &[]).unwrap_err();
         assert!(no.contains("sdk1 is a PV of volume group nas"), "{no}");
         assert!(!text.contains("--only-disk"), "{text}");
         let (code, text) = with(&["--accept-empty", "dm-21"]);
-        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+        assert_eq!(code == EXIT_PLAN_PROBLEMS, at_media, "{text}");
         assert_eq!(text.contains(refusal), at_media, "{text}");
         let repo = ["--repo", "/r", "--password-file", "/pw"];
         for repo in [&[][..], &repo] {
             let out = ["--map", "nvme0n1=vdc", "--leave-out-disk", "sdk"];
             let (code, text) = load(&v, &r, &[&out, repo].concat());
-            if at_media {
-                assert_eq!(code, EXIT_OK, "{text}");
-                let of_it = ["vdd", "sdk1", "dm-2", "blob.img", "raw-write"];
-                assert!(!of_it.iter().any(|x| text.contains(x)), "{text}");
-                assert_eq!(text.contains("!/.bko-holt/**"), !repo.is_empty(), "{text}");
-            } else {
-                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
-                let why = "--leave-out-disk sdk: it holds KDE Linux's backup tree (/.bko-holt/raw/nas/blob.img)";
-                assert!(text.contains(why), "{text}");
-            }
+            // (Mounted nowhere, it may be left out too: the user, 2026-12-28.)
+            assert_eq!(code, EXIT_OK, "{text}");
+            let of_it = ["vdd", "sdk1", "dm-2", "blob.img", "raw-write"];
+            assert!(!of_it.iter().any(|x| text.contains(x)), "{text}");
+            assert_eq!(text.contains("!/.bko-holt/**"), !repo.is_empty(), "{text}");
         }
     }
 }
@@ -908,11 +908,11 @@ fn a_data_disk_that_cant_be_left_out_or_was_read_is_not_refused_for_that() {
     let plan = refused("on the system's disk too", &both, 0);
     assert_eq!(whats(&not_restored(&plan)), [("not_in_tree", "dm-21")]);
     let layout = Layout::from_json(both).unwrap();
-    for d in ["sdk", "nvme0n1"] {
-        let no = layout.leave_out_disks(&[d.to_string()]).problems;
-        let why = format!("--leave-out-disk {d}: it holds KDE Linux's backup tree (");
-        assert!(no[0].starts_with(&why), "{no:?}");
-    }
+    let no = |d: &str| layout.leave_out_disks(&[d.to_string()]).problems.remove(0);
+    let why = "--leave-out-disk nvme0n1: it holds KDE Linux's backup tree (";
+    assert!(no("nvme0n1").starts_with(why));
+    let spans = no("sdk");
+    assert!(spans.contains("nas spans kept and left-out disks"), "{spans}");
     let bare = edited(&["storage", "backup_sources"], &|all| {
         all.retain(|b| b.get_str("fstype") == Some("raw"));
     });

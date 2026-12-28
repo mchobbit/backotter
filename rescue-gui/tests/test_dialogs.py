@@ -828,13 +828,22 @@ class Message(Case):
 
 class View(Case):
     def test_scroll_and_close(self):
-        g = self.gui([send(sample("view")), expect(id=12, answer="ok")], size=(800, 600))
+        m = dict(sample("view"), lines=sample("view")["lines"] * 4)    # several pages
+        g = self.gui([send(m), expect(id=12, answer="ok")], size=(800, 600))
         g.wait_dialog(12)
         view = g.find("view")
         self.assertEqual(g.focus().objectName(), "view")
         flick = g.find("viewLines")
+        g.key(K.Key_PageDown)
+        row = flick.property("rowH")
+        self.assertGreater(flick.property("contentY"), 0)
+        self.assertEqual(flick.property("contentY") % row, 0, "a page starts with a whole line")
         g.key(K.Key_End)
         self.assertGreater(flick.property("contentY"), 0)
+        bar = g.find("viewSideways").property("height")
+        self.assertGreater(bar, 0)
+        self.assertGreaterEqual(flick.property("contentY") + flick.property("height") - bar + 0.01,
+                                flick.property("count") * row, "the bar lies on the last line")
         g.key(K.Key_Home)
         self.assertEqual(flick.property("contentY"), 0)
         g.key(K.Key_Right)

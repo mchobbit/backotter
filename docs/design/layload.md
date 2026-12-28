@@ -1423,8 +1423,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   and since 2026-12-23 ZimaOS.
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
-  that is that disk is refused.  A ZFS pool on it goes with it, if every
-  known device of the pool is on a disk left out (2026-12-28).  Without the
+  that is that disk is refused.  A ZFS pool on it goes with it, if the
+  whole pool is on left-out disks (2026-12-28); not one that was imported
+  with a device that the dump doesn't have.  Without the
   flag such a disk is a plan problem, which names it.  So is, since 2026-12-24, one that the backup has a
   raw volume's image of (an LV that is a virtual machine's disk) but not the
   files that were mounted beside it, or (2026-12-25) of a ZFS pool that was

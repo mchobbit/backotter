@@ -7801,6 +7801,7 @@ mod tests {
                 notes: vec![],
                 problems: vec![],
                 disks: vec![d],
+                why: vec![],
             };
             left_out_disk_problems(&o, &left, &m, &system).len()
         };
@@ -7834,6 +7835,7 @@ mod tests {
             notes: vec![],
             problems: vec![],
             disks: vec![d],
+            why: vec![],
         };
         let p = left_out_disk_problems(&o, &left, &m, &with_fs);
         assert_eq!(p.len(), 1, "{p:?}");

@@ -279,7 +279,12 @@ fn a_pool_on_two_disks_is_left_out_with_both() {
         for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
             let no = against(&v, &[one]);
             assert_eq!(no.len(), 1, "{what} {one}: {no:?}");
-            let says = format!("ZFS pool tank is on kept and left-out disks (it is on {other}1 too)");
+            // (Leaving out the pool's own disk leaves an old part of it.)
+            let says = if (what, one) == ("lost", "sdl") {
+                "sdl1 has an old part of the ZFS pool tank, which is on sdk1 and isn't left out".to_string()
+            } else {
+                format!("ZFS pool tank is on kept and left-out disks (it is on {other}1 too)")
+            };
             let way = format!("; give --leave-out-disk {other} too");
             assert!(no[0].contains(&says) && no[0].ends_with(&way), "{what}: {no:?}");
             assert!(!takes(&v, &t, &[SYS], &[LEAVE, one]).0, "{what} {one}");
@@ -337,6 +342,65 @@ fn a_pool_partly_on_the_systems_disk_is_not_left_out() {
         }
         assert!(!takes(&v, &t, &[SYS], &[LEAVE, "sdl"]).0, "{live}");
     }
+}
+
+/// A pool that was imported with a device that the dump doesn't have, as the
+/// other half's disk was left out of it, or as zpool names a cache by a path of
+/// its own: nothing tells that the pool is on no kept disk, so its disk can't be
+/// left out, and load and dump say why.
+#[test]
+fn a_pool_with_a_device_that_the_dump_lacks_is_not_left_out() {
+    let half = || {
+        let t = kdelinux::kdelinux_tree(true);
+        pool_disk(&t, "sdk", (8, 160), &pool("tank", 777, 0, "sdk1"));
+        pool_disk(&t, "sdl", (8, 176), &pool("tank", 777, 0, "sdl1"));
+        let v = dump_of(&t, kde_and(paired("mirror", "sdk1", "sdl1")), &[], &["sdl"]);
+        (t, v)
+    };
+    let cache = || {
+        let t = kdelinux::kdelinux_tree(true);
+        pool_disk(&t, "sdk", (8, 160), &pool("tank", 777, 0, "sdk1"));
+        let more = format!(r#", "l2cache": {{{}}}"#, vdev("disk/by-vdev/shelf-3"));
+        let v = run(&t, true, kde_and(imported_with("tank", 777, "sdk1", &more)));
+        (t, v)
+    };
+    for ((t, v), dev) in [(half(), "/dev/sdl1"), (cache(), "/dev/disk/by-vdev/shelf-3")] {
+        let why = format!("the ZFS pool tank has a device that the dump doesn't have ({dev})");
+        assert_eq!(
+            against(&v, &["sdk"]),
+            [format!("--leave-out-disk: {why}, so whether all of it is on left-out disks isn't known; bko-holt load leaves out only a whole pool")]
+        );
+        let p = refused_disks(&planned_on(&v, "nvme0n1"));
+        assert_eq!(p.len(), 1, "{dev}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), Vec::<String>::new(), "{dev}");
+        let way = format!("load can't leave it out, as {why}: dump again with --only-disk nvme0n1");
+        assert!(p[0].text.contains(&way), "{}", p[0].text);
+        let (w, accept) = dump_warning(&v).unwrap();
+        assert!(w.contains(&way) && accept.is_none(), "{w}");
+        assert!(!takes(&v, &t, &[SYS], &[LEAVE, "sdk"]).0, "{dev}");
+    }
+}
+
+/// On `SteamOS`, a pool on a partition of the user's on its own disk, and on a
+/// data disk an old half of it that the pool no longer has.  The new pool gets
+/// the old one's GUID, so the disk isn't left out; the texts say that it is an
+/// old part.
+#[test]
+fn an_old_part_of_a_pool_that_stays_is_not_left_out() {
+    let st = steamos::Steam::default();
+    let t = steamos::steamos_tree(st);
+    let p = extra_of(&t, "vda", None, [ZFS, "zfs"], &label(777, 0, "x"));
+    pool_disk(&t, "sdk", (8, 160), &pool("tank", 777, 0, "sdk1"));
+    let v = run(&t, true, with_tank(steamos::steamos_runner(st), &p));
+    let why = format!("sdk1 has an old part of the ZFS pool tank, which is on {p}");
+    assert_eq!(
+        against(&v, &["sdk"]),
+        [format!("--leave-out-disk: {why} and isn't left out; bko-holt load leaves out only a whole pool")]
+    );
+    let refused = refused_disks(&planned_on(&v, "vda"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let way = format!("load can't leave it out, as {why}: dump again with --only-disk vda");
+    assert!(refused[0].text.contains(&way), "{}", refused[0].text);
 }
 
 /// A pool still imported on a disk that --only-disk left out: load refuses the

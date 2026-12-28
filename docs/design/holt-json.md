@@ -518,11 +518,12 @@ keeps today's behaviour.
   `disk_not_in_backup` (its `disks`, audit 2026-12-14 A6).  A disk that
   the backup has raw volumes' images of can be left out where that problem
   names it, and on ZimaOS; the note says that they aren't written.  A disk
-  with a ZFS pool can be left out where all of the pool's known devices are
-  on left-out disks (2026-12-28, the user; steamos.md): the pool goes with
-  it.  Where a pool, an array, a volume group or a btrfs is on a kept disk
-  too, the problem names the disks to leave out as well.  SRC is the
-  disk's `name` in the layout (`disk/by-id/ata-X` where `dump --disk` was
+  with a ZFS pool can be left out where the whole pool is on left-out disks
+  (2026-12-28, the user; steamos.md): the pool goes with it.  Not one that
+  was imported with a device that the dump doesn't have, nor an old part of
+  a pool that is kept: the problem says so.  Where a pool, an array, a
+  volume group or a btrfs is on a kept disk too, the problem names the
+  disks to leave out as well.  SRC is the disk's `name` in the layout (`disk/by-id/ata-X` where `dump --disk` was
   given a link), checked as `--accept-empty`'s is: never a /dev path, no
   `.` or `..` part, no part that starts with `-` or is empty, only letters,
   digits and `#+-.:=@_` in each.  bko-rescue

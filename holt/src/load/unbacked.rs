@@ -476,14 +476,18 @@ fn lost_text(layout: &Layout, Lost { on, at, pool }: &Lost) -> String {
 
 /// What to do about the disks NAMES, which `disk_not_in_backup` refuses,
 /// where load can't leave them out (`Layout::leave_out_disks`: a pool of
-/// theirs is on another disk too, as the system's own): why, and to dump again
-/// with the system's, SYSTEM, alone; within a sentence.  None: it can.
+/// theirs is on another disk too, as the system's own, or on one that the dump
+/// lacks): why, and to dump again with the system's, SYSTEM, alone; within a
+/// sentence.  None: it can.
 pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) -> Option<String> {
-    if l.leave_out_disks(names).problems.is_empty() {
+    let left = l.leave_out_disks(names);
+    if left.problems.is_empty() {
         return None;
     }
     let too = &l.tied(names)[names.len()..];
-    let why = if too.is_empty() {
+    let why = if !left.why.is_empty() {
+        format!(", as {}", left.why.join(" and "))
+    } else if too.is_empty() {
         String::new()
     } else {
         format!(", as what is there is partly on {}", too.join(" and "))

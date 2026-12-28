@@ -80,10 +80,8 @@ pub fn carried(
     let mut times = Vec::new();
     let mut said = false;
     let mut rest = snaps.to_vec();
-    for _ in 0..64 {
-        let Some(s) = newest_checked(&rest, host, None).cloned() else {
-            break;
-        };
+    // (No limit: stopping before one that can't be read would make up a time.)
+    while let Some(s) = newest_checked(&rest, host, None).cloned() {
         match read(&s) {
             Ok(Some(doc)) => {
                 out.sequence = out.sequence.max(system::sequence_of(&doc));
@@ -696,6 +694,34 @@ mod tests {
         let all = [bad(), Ok(None), doc(3, "")];
         let since = Some("1970-02-04T17:20:00Z".to_string());
         assert_eq!(go(false, all), (vec![2, 1], Some(3), since, 0));
+    }
+
+    /// However many backups were made while the oldest one's system.json
+    /// couldn't be read, it is still reached: none of theirs is the time.
+    #[test]
+    fn an_unread_backup_is_reached_past_any_number_of_later_ones() {
+        const FIRST: &str = "1970-01-01T00:16:40Z";
+        let key = system::SINCE_UNREAD_KEY;
+        let later = format!(r#"{{"format": "backotter-system", "sequence": 2, "{key}": true}}"#);
+        let first = format!(
+            r#"{{"format": "backotter-system", "sequence": 1, "layouts_since": "{FIRST}"}}"#
+        );
+        let snaps: Vec<Snapshot> = (1..=201)
+            .map(|n| snap(&format!("{n:064x}"), n * 1000, "h", &[]))
+            .collect();
+        let go = |oldest: Result<&str, &str>| {
+            let c = carried(&snaps, "h", false, &mut |s| {
+                let text = if s.id == snaps[0].id {
+                    oldest.map_err(String::from)?
+                } else {
+                    &later
+                };
+                Ok(Some(parse(text).unwrap()))
+            });
+            (c.since, c.unread.len())
+        };
+        assert_eq!(go(Err("a bad sector")), (None, 1));
+        assert_eq!(go(Ok(&first)), (Some(FIRST.to_string()), 0));
     }
 
     #[test]

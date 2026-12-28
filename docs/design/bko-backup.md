@@ -2168,10 +2168,10 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   (stick-config.md, "A snapshot whose read-back failed", step 4).  A
   checked snapshot whose system.json can't be read is noted in the run's
   result.  When the state has none, the checked ones before the newest are
-  then read too, until one says it (`decide::carried`).  With none that
-  does, and one unread, this backup says none and the state is left without
-  one, so that a later run looks again: never the run's own time.  This
-  backup then has `layouts_since_unread: true`, so that bko-stick-backup,
+  then read too, however many, until one says it (`decide::carried`).
+  With none that does, and one unread, this backup says none and the state
+  is left without one, so that a later run looks again: never the run's own
+  time.  This backup then has `layouts_since_unread: true`, so that bko-stick-backup,
   which reads only the newest checked one, doesn't take it for the first
   (stick-config.md, step 4).
 - `password_hint` when set.

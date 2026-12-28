@@ -40,10 +40,6 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_some())
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
 /// boot.tinyhat's partition of ROLE (esp, boot, data).
 pub fn part<'a>(th: &'a Value, role: &str) -> Option<&'a Value> {
     th.get("partitions")
@@ -375,55 +371,75 @@ impl Builder<'_> {
 
     /// The boot stage on Tiny Hat (docs/design/tinyhat.md, "load").
     pub(crate) fn tinyhat_boot(&mut self, th: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.tinyhat_problems(th);
-        let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored TINYHAT"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "Tiny Hat: the ESP, TINYHAT and THDATA are restored as they were; no grub-install, no grub-mkconfig, no initramfs, no chroot (there is no root to chroot into: / is the squashfs under THDATA's upper), and no UEFI entry (the source has none)";
-        self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        let sq = th.at(&["boot", "squashfs"]);
-        let size = sq
-            .and_then(|q| q.get("size_bytes"))
-            .and_then(Value::as_u64)
+        let t = &self.opts.target;
+        let restored = "Tiny Hat: the ESP, TINYHAT and THDATA are restored as they were; no grub-install, no grub-mkconfig, no initramfs, no chroot (there is no root to chroot into: / is the squashfs under THDATA's upper), and no UEFI entry (the source has none)";
+        self.notes.push(restored.into());
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: the restored TINYHAT"
+            )),
+            self.atimes_cmd(t, "if-missing"),
+            Cmd::note(restored),
+            self.tinyhat_check(th),
+        ];
+        out.extend(self.tinyhat_boot_areas(th));
+        let data = format!("{t}{DATA_AT}");
+        out.push(
+            log_copy(&data, &format!("{data}/{LOG_IN_DATA}"))
+                .why("this restore's log, on the restored THDATA (the running system's /var/lib/tinyhat/bko-holt)"),
+        );
+        out.extend(self.boot_tail(t));
+        out
+    }
+
+    /// The check of the restored files against what the dump read
+    /// (`check_script`).
+    fn tinyhat_check(&mut self, th: &Value) -> Cmd {
+        // autorewritten
+        let size = th
+            .u64_at(&["boot", "squashfs", "size_bytes"])
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let sha = sq.and_then(|q| s(q, "sha256")).unwrap_or_default();
+        let sha = th
+            .str_at(&["boot", "squashfs", "sha256"])
+            .unwrap_or_default();
         if size.is_empty() || sha.is_empty() {
             self.notes.push(format!("Tiny Hat: the dump has no size or SHA-256 of {ROOT_SFS}, so the restored one is checked for being there only"));
         }
-        let root = th
-            .at(&["data", "current_root"])
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let root = th.str_at(&["data", "current_root"]).unwrap_or_default();
         let loader = esp_loader(arch_of(th));
-        out.push(Cmd::new(&["sh", "-c", &check_script(&t, &size, &sha, root, loader)]).why(format!("the restored TINYHAT has the kernel, the initramfs, GRUB's configuration and the squashfs the dump read (its size and SHA-256), the ESP has {} ({}), and THDATA the squashfs's own upper", loader.path, loader.what)).warns());
-        // The MBR's code and the gap's core.img, byte for byte.
-        if let Some(a) = th.get("boot_areas").filter(|a| !a.is_null()) {
-            let disk = s(a, "disk").unwrap_or_default();
-            match self.names.mapping.target_of(&disk) {
-                Some(tgt) => {
-                    let exe = std::env::current_exe()
-                        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-                    let q = super::shell_quote;
-                    out.push(
-                        Cmd::new(&["sh", "-c", &format!("{} boot-areas {} {} {}", q(&exe), q(&self.opts.layout), q(&disk), q(&format!("/dev/{tgt}")))])
-                            .why(format!("{disk} -> /dev/{tgt}: the MBR's boot code (its first 440 bytes: GRUB's boot.img) and the gap after it to the first partition (GRUB's core.img), byte for byte, each checked against its SHA-256; the disk id and the table (bytes 440-511) stay the partition stage's")),
-                    );
-                }
-                None => self.problems.push(format!(
-                    "Tiny Hat: {disk}, the disk with Tiny Hat's partitions, isn't mapped to a target"
-                )),
-            }
-        }
-        out.push(
-            log_copy(&format!("{t}{DATA_AT}"), &format!("{t}{DATA_AT}/{LOG_IN_DATA}"))
-                .why("this restore's log, on the restored THDATA (the running system's /var/lib/tinyhat/bko-holt)"),
+        let why = format!(
+            "the restored TINYHAT has the kernel, the initramfs, GRUB's configuration and the squashfs the dump read (its size and SHA-256), the ESP has {} ({}), and THDATA the squashfs's own upper",
+            loader.path, loader.what
         );
-        out.extend(self.boot_tail(&t));
-        out
+        let script = check_script(&self.opts.target, &size, sha, root, loader);
+        Cmd::new(&["sh", "-c", &script]).why(why).warns()
+    }
+
+    /// The MBR's code and the gap's core.img written back, byte for byte,
+    /// where the dump has them.
+    fn tinyhat_boot_areas(&mut self, th: &Value) -> Option<Cmd> {
+        // autorewritten
+        let areas = th.get("boot_areas").filter(|a| !a.is_null())?;
+        let disk = areas.get_str("disk").unwrap_or_default();
+        let Some(target) = self.names.mapping.target_of(disk) else {
+            self.problems.push(format!(
+                "Tiny Hat: {disk}, the disk with Tiny Hat's partitions, isn't mapped to a target"
+            ));
+            return None;
+        };
+        let target = format!("/dev/{target}");
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        let why = format!(
+            "{disk} -> {target}: the MBR's boot code (its first 440 bytes: GRUB's boot.img) and the gap after it to the first partition (GRUB's core.img), byte for byte, each checked against its SHA-256; the disk id and the table (bytes 440-511) stay the partition stage's"
+        );
+        let [exe, layout, disk, target] =
+            [&exe, &self.opts.layout, disk, &target].map(super::shell_quote);
+        let script = format!("{exe} boot-areas {layout} {disk} {target}");
+        Some(Cmd::new(&["sh", "-c", &script]).why(why))
     }
 }
 
@@ -436,6 +452,7 @@ mod tests {
     /// boot.tinyhat's boot areas as the dump of tinyhat64 has them: the
     /// MBR's 440 bytes, and the gap's sectors 1 to 438 (GRUB's core.img).
     fn layout(code: &[u8], gap: &[u8], first: u64) -> Value {
+        // autoreviewed: original kept
         crate::json::parse(&format!(
             r#"{{"boot": {{"tinyhat": {{"disk": "vda", "boot_areas": {{"disk": "vda", "first_partition_lba": {first}, "mbr_code_b64": "{}", "mbr_code_sha256": "{}", "gap": {{"first_sector": 1, "sectors": {n}, "last_sector": {n}, "bytes": {b}, "sha256": "{}", "image_b64": "{}"}}}}}}}}}}"#,
             crate::bytes::base64(code),
@@ -452,6 +469,7 @@ mod tests {
     /// bytes 0-445 all 0x77 (what boot-areas must leave as they are past
     /// byte 440).
     fn mbr(starts: &[u32]) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut m = vec![0x77u8; 512];
         m[446..].fill(0);
         for (i, s) in starts.iter().enumerate() {
@@ -469,6 +487,7 @@ mod tests {
     /// first partition (sector 2048); bytes 440-511 never.
     #[test]
     fn writes_the_mbr_code_and_the_gap() {
+        // autoreviewed: original kept
         let code = vec![0xebu8; 440];
         let gap = vec![0x52u8; 438 * 512];
         let v = layout(&code, &gap, 2048);
@@ -503,6 +522,7 @@ mod tests {
     /// is written.
     #[test]
     fn refuses_a_gap_that_isnt_tiny_hats() {
+        // autoreviewed: original kept
         let code = vec![0xebu8; 440];
         let gap = vec![0x52u8; 438 * 512];
         let e = boot_area_writes(&layout(&code, &gap, 4096), "vda").unwrap_err();
@@ -553,6 +573,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run(script: &str) -> (bool, String, String) {
+        // autoreviewed: original kept
         let o = std::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -581,6 +602,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn check_passes_and_fails() {
+        // autoreviewed: original kept
         use super::{SHIM_X64, check_script};
         let sfs = b"hsqs and the rest";
         let sha = crate::bytes::sha256_hex(sfs);
@@ -627,6 +649,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn check_looks_for_bootia32_on_i686() {
+        // autoreviewed: original kept
         use super::{GRUB_IA32, SHIM_X64, check_script, esp_loader};
         assert_eq!(esp_loader(Some("i686")), GRUB_IA32);
         assert_eq!(esp_loader(Some("x86_64")), SHIM_X64);

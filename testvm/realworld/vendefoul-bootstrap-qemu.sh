@@ -44,8 +44,13 @@
 # keeps its list of failed starts (/run/openrc/failed) only while it works, and
 # empties it as it ends, so afterwards rc-status says "stopped" of a service
 # whose start failed.  PLAIN_DOWN is for services that a plain install can't
-# start in QEMU either (for a device it hasn't, say).  It starts empty: add a
-# name only once it is seen in a plain install too, with the reason.
+# start in QEMU either (for a device it hasn't, say): add a name only with the
+# reason.  It is empty in a rehearsal, whose NVMe disk has SMART: there every
+# service must start.  In a guest's install (VENDEFOUL_GUEST) it is
+# smartmontools: smartd looks for disks named sd*, hd* and nvme* (DEVICESCAN,
+# the image's smartd.conf), finds none beside the virtio disk vda, which has no
+# SMART, and exits with an error, as it does by default without a disk to watch.
+# (By its config and manual page: the image has no syslog that keeps its words.)
 # Not seen: some of Devuan's scripts end well though their program didn't
 # start, and OpenRC calls those started.  So what the boot's log says of
 # failures is printed too, as notes to read (NAME-boot-notes.txt).
@@ -69,8 +74,9 @@
 # sets it), installs the test guest NAME: the rescue boot as above with all its
 # checks, but with the host name NAME, a virtio disk (vda, the farm's bus; the
 # same size and serial) and OVMF without Secure Boot (vm-run
-# --no-secure-boot's firmware); then the boot "alone" with its checks, and at
-# its end the script VENDEFOUL_GUEST_SETUP=FILE as root (bash -s, its output in
+# --no-secure-boot's firmware), and with smartmontools down (Services); then the
+# boot "alone" with its checks, and at its end the script
+# VENDEFOUL_GUEST_SETUP=FILE as root (bash -s, its output in
 # WORK_DIR/guest-setup.log).  No other boot.  Prints INSTALLED in PASS's place;
 # WORK_DIR/keys/id_ed25519 and DISK_DIR/internal.qcow2 are then the guest's.
 #
@@ -90,11 +96,13 @@ SERIAL=BKOVWTEST HOST=vwtest
 GUEST=${VENDEFOUL_GUEST:-}      # a guest's install (above)
 BS1_TOOLS=${VENDEFOUL_BS1:-}    # the second half, a restore test: off (above)
 TDEV=nvme0n1 TP=nvme0n1p        # the target disk, and its partitions' names without the number
+PLAIN_DOWN=""                   # services a plain install can't start in QEMU either (above)
 if [[ -n $GUEST ]]; then
     [[ -n ${VENDEFOUL_GUEST_SETUP:-} && -s $VENDEFOUL_GUEST_SETUP ]] ||
         { echo "vendefoul-bootstrap-qemu: VENDEFOUL_GUEST needs VENDEFOUL_GUEST_SETUP, the guest's setup script" >&2; exit 2; }
     [[ -z $BS1_TOOLS ]] || { echo "vendefoul-bootstrap-qemu: VENDEFOUL_GUEST and VENDEFOUL_BS1 don't go together" >&2; exit 2; }
     HOST=$GUEST TDEV=vda TP=vda
+    PLAIN_DOWN="smartmontools"  # no SMART on a virtio disk, so smartd exits (above)
 fi
 if [[ -n $BS1_TOOLS ]]; then
     [[ -x $BS1_TOOLS/bko-holt && -x $BS1_TOOLS/rustic-bko ]] ||
@@ -102,7 +110,6 @@ if [[ -n $BS1_TOOLS ]]; then
 fi
 SIZE=40G SIZE_MIB=40960
 KVER=$(sed -n 's/^KVER=//p' "$HERE/vendefoul-bootstrap.sh")
-PLAIN_DOWN=""                   # services a plain install can't start in QEMU either (above)
 BIG=mybig512                    # bs1.conf's BACKUP_LABEL
 B=/mnt/bs1-backup               # where the stick has it, as backshot1's $DRIVE
 P=$B/backshot1/vendefoul
@@ -411,7 +418,7 @@ bad_services() {
              if (up ? state != "started" : state ~ /^(crashed|failed|unsupervised)$/) print $1, state
          }' | LC_ALL=C sort -u |
         while read -r s state; do
-            case " $PLAIN_DOWN " in *" $s "*) echo "  note: $s $state, as in a plain install" >&2 ;; *) echo "$s $state" ;; esac
+            case " $PLAIN_DOWN " in *" $s "*) echo "  note: $s $state, as expected here (PLAIN_DOWN)" >&2 ;; *) echo "$s $state" ;; esac
         done
 }
 # services NAME: the boot has finished, and no service is down.

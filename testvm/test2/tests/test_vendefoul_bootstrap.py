@@ -858,7 +858,24 @@ class Rehearsal(Base):
         self.assertEqual(self.services(bad, "lm-sensors other"), "bluetooth crashed\n")
         # A name in the list isn't a part of another's.
         self.assertEqual(self.services(bad, "blue sensors"), "bluetooth crashed\nlm-sensors failed\n")
-        self.assertIn('PLAIN_DOWN=""', QTEXT)
+
+    def test_only_a_guest_may_have_smartd_down(self):
+        # A virtio disk has no SMART, the rehearsal's NVMe disk has.
+        head = QTEXT[QTEXT.index("GUEST=${VENDEFOUL_GUEST:-}"):QTEXT.index("SIZE=40G")]
+        self.assertEqual(len(re.findall(r"\bPLAIN_DOWN=", QTEXT)), len(re.findall(r"\bPLAIN_DOWN=", head)))
+        good = "Runlevel: default\n smartmontools     [  started  ]\n ssh     [  started  ]\n"
+        smartd = good.replace("smartmontools     [  started  ]", "smartmontools     [  stopped  ]")
+        both = smartd.replace("ssh     [  started  ]", "ssh     [  stopped  ]")
+        with tempfile.NamedTemporaryFile("w", suffix=".sh") as setup:
+            setup.write("true\n")
+            setup.flush()
+            for env, want in (({}, ["", "smartmontools stopped\n", "smartmontools stopped\nssh stopped\n"]),
+                              ({"VENDEFOUL_GUEST": "vendefoul6", "VENDEFOUL_GUEST_SETUP": setup.name}, ["", "", "ssh stopped\n"])):
+                for text, down_here in zip((good, smartd, both), want):
+                    r = subprocess.run([BASH, "-c", "set -euo pipefail\n" + head + function("bad_services", QTEXT) + "bad_services"], input=text,
+                                       capture_output=True, text=True, timeout=30, env={"PATH": os.environ["PATH"], **env})
+                    self.assertEqual((r.returncode, r.stdout), (0, down_here), (env, text, r.stderr))
+                    self.assertEqual("note: smartmontools stopped" in r.stderr, bool(env) and text != good)
 
     def test_refusals_expect_the_script_s_words(self):
         want = re.findall(r'^refused (\S+) \S+ "(.*)"$', QTEXT, re.M)

@@ -55,7 +55,10 @@
 # --snapshot, and checks it.  Three of its checks are there for what HoltTest1
 # compares:
 #   services     by ht1.sh's own rule for OpenRC: a service that isn't started
-#                here would be "down" on both sides, and so no difference.
+#                here would be "down" on both sides, and so no difference.  One
+#                may be: smartmontools, stopped.  The virtio disk has no SMART,
+#                so smartd finds no disk to watch and exits.  It is printed as a
+#                note.
 #   the clock    sysvinit's udev rule gives the kernel the time zone
 #                (Europe/Paris: 60 minutes east in winter), and FAT keeps local
 #                times.  So this system may show the ESP's files an hour off
@@ -167,6 +170,9 @@ down() {
         (lv == "sysinit" || lv == "boot" || lv == "default" || lv == "needed/wanted") && !/\[ *started( [^]]*)?\]/ { print "down " $1 }'
     rc-status -C --crashed | sed 's/^/crashed /'
 }
+# smartd_only: all that is down is smartmontools, and it is stopped, not in
+# another state: smartd finds no disk with SMART here (the header).
+smartd_only() { [ "$DOWN" = "down smartmontools" ] && rc-status -C -a | grep -qE "^ *smartmontools +\[ *stopped *\]"; }
 greeter() { g=$(pgrep -o -u lightdm -f "(^|/)lightdm-gtk-greeter( |\$)") && x=$(pgrep -o -x "Xorg|X") && echo "$g $x"; }
 # The kernel's time zone, in minutes west of UTC, by the raw system call (libc's
 # gettimeofday always says 0): what FAT times are read with.
@@ -210,6 +216,7 @@ checks() {
     echo "initrd: $(echo "$INITRD" | wc -l) files"; echo "$INITRD" | grep virtio
     efibootmgr -v; ls -l /boot; df -B1 / /boot/efi
     t "PID 1 is init, in OpenRC's default runlevel, and the boot has finished" '[ "$(cat /proc/1/comm)" = init ] && boot_done'
+    if smartd_only; then DOWN=""; echo "note  smartmontools is stopped: smartd finds no disk with SMART (a virtio disk has none)"; fi
     t "every service of the boot is started, none crashed (rc-status)" \
         '[ -z "$DOWN" ] && [ "$(rc-status -C -a | grep -c "\[ *started")" -ge 30 ]'
     t "ssh and avahi-daemon run" 'rc-service ssh status >/dev/null 2>&1 && rc-service avahi-daemon status >/dev/null 2>&1'
@@ -353,7 +360,7 @@ done
 echo "root's SSH answered $((SECONDS - t0)) s after power-on"
 check_script | timeout 900 "${ssh_root[@]}" 'bash -s' >check-boot.txt ||
     { cat check-boot.txt >&2; die "the check boot isn't right; see check-boot.txt"; }
-grep -E '^(ok|FAIL)  ' check-boot.txt
+grep -E '^(ok|FAIL|note)  ' check-boot.txt
 # The login prompt on ttyS0 (init starts it when rc has ended).
 prompt="(^|[^[:alnum:]])$name login:"
 for _ in $(seq 30); do grep -aqE "$prompt" check-boot-serial.log && break; sleep 2; done

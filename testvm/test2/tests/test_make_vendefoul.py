@@ -160,7 +160,7 @@ class CheckBoot(Base):
     NOW = 1_798_480_000
     MADE = NOW - 300
     # As the image's own rc-status (0.56) writes it.
-    SERVICES = ("Runlevel: default\n" + "".join(f" {s}   [  started  ]\n" for s in ("ssh", "avahi-daemon", "lightdm"))
+    SERVICES = ("Runlevel: default\n" + "".join(f" {s}   [  started  ]\n" for s in ("ssh", "avahi-daemon", "lightdm", "smartmontools"))
                 + "Runlevel: off\n savecache   [  stopped  ]\nRunlevel: sysinit\n" + "".join(f" s{i}   [  started  ]\n" for i in range(30))
                 + "Dynamic Runlevel: needed/wanted\n umountfs   [  started  ]\nDynamic Runlevel: manual\n")
 
@@ -225,6 +225,19 @@ class CheckBoot(Base):
             self.assertEqual([x for x in lines if x.startswith("FAIL")], [])
             self.assertEqual((rc, len([x for x in lines if x.startswith("ok    ")])), (0, count))
 
+    def test_smartd_alone_may_be_stopped(self):
+        # The guest's virtio disk has no SMART: a note, and nothing fails.
+        count = len(re.findall(r'^    t "', TEXT, re.M))
+        note = "note  smartmontools is stopped: smartd finds no disk with SMART (a virtio disk has none)"
+        rc, lines = self.check(services=self.smartd("stopped"))
+        self.assertEqual((rc, len([x for x in lines if x.startswith("ok    ")])), (0, count), lines)
+        self.assertEqual([x for x in lines if x.startswith("note")], [note])
+        self.assertIn("not started: down smartmontools", lines)
+        self.assertEqual([x for x in self.check()[1] if x.startswith("note")], [])
+
+    def smartd(self, state):
+        return self.SERVICES.replace("smartmontools   [  started  ]", f"smartmontools   [  {state}  ]")
+
     def test_each_check_fails_alone(self):
         svc = self.SERVICES
         for change, what in (
@@ -232,6 +245,12 @@ class CheckBoot(Base):
                 ({"services": svc.replace("ssh   [  started  ]", "ssh   [  stopped  ]")}, "every service"),
                 ({"services": svc.replace("umountfs   [  started  ]", "umountfs   [  stopped  ]")}, "every service"),
                 ({"services": "Runlevel: default\n ssh   [  started  ]\n"}, "every service"), ({"crashed": "cron"}, "every service"),
+                ({"services": self.smartd("crashed")}, "every service"), ({"services": self.smartd("inactive")}, "every service"),
+                ({"services": self.smartd("stopped"), "crashed": "smartmontools"}, "every service"),
+                ({"services": self.smartd("stopped"), "crashed": "cron"}, "every service"),
+                ({"services": self.smartd("stopped").replace("ssh   [  started  ]", "ssh   [  stopped  ]")}, "every service"),
+                ({"services": svc.replace("lightdm   [  started  ]", "lightdm   [  started  ]\n smartmontools-x   [  stopped  ]")}, "every service"),
+                ({"services": "Runlevel: default\n smartmontools   [  stopped  ]\n"}, "every service"),
                 ({"service": 3}, "ssh and avahi"), ({"greeter": "exit 1"}, "the login screen"), ({"greeter": "echo $$"}, "the login screen"),
                 ({"hostname": "vwtest"}, "hostname"), ({"os-release": 'ID=devuan\nVERSION_ID="6"\n'}, "os-release"),
                 ({"cmdline": f"BOOT_IMAGE=/boot/vmlinuz-{KVER} root=UUID={ROOT} ro {WORDS}\n"}, "the command line"),
@@ -289,7 +308,7 @@ for a; do cmd=$a; done
 [ -e "$T/up" ] || exit 255
 case $cmd in
 true) ;;
-"bash -s") cat >"$T/check-script"; echo "ok    all"; [ "$MODE" != check ] || { echo "FAIL  one"; exit 1; } ;;
+"bash -s") cat >"$T/check-script"; echo "note  smartd"; echo "ok    all"; [ "$MODE" != check ] || { echo "FAIL  one"; exit 1; } ;;
 "python3 - list") cat >"$T/bs1-efi"; echo "BootCurrent: 0001"; [ "$MODE" != entry ] || printf 'Boot0003* vendefoul\tHD(1,GPT,x)/File(y)\n' ;;
 "sync; poweroff") : >"$T/off" ;;
 *) exit 9 ;;
@@ -333,6 +352,7 @@ esac
             "guest-setup.log", "id_ed25519", "id_ed25519.pub", "install-serial.log", "install.log", "root-password", "vendefoul6.qcow2", "vm-run-options"])
         for f in ("id_ed25519", "root-password"):
             self.assertEqual((w / f).stat().st_mode & 0o777, 0o600, f)
+        self.assertIn("\nnote  smartd\nok    all\n", out)      # the check boot's notes are printed too
         self.assertNotIn((w / "root-password").read_text().strip(), out)
         self.assertEqual((w / "vm-run-options").read_text(), OPTIONS + "\n")
         self.assertEqual((w.parent / "vm-run.args").read_text(), f"--serial-log check-boot-serial.log {OPTIONS} --snapshot vendefoul6.qcow2\n")

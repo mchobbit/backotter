@@ -470,6 +470,47 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     out
 }
 
+/// `mount -p`'s lines (FreeBSD, `MidnightBSD`, `DragonFly`): fstab's six
+/// fields, but where that mount(8) writes a space in a name as it is
+/// (`MidnightBSD` 4.1: `zroot/srv/spaced<TAB>/srv/My Files<TAB>zfs...`), so
+/// that a line has more words than six.  Read by words, such a mount was
+/// recorded at /srv/My with the type `Files`, and nothing said so.  Its type,
+/// options and two numbers have no spaces, so they are the last four words;
+/// of the rest, the mount point starts at the first tab (which follows a
+/// source shorter than 24 bytes) with a `/` after it, else at the first space
+/// with one.  A line of six words is read as fstab's, escapes and all.
+pub fn parse_mount_p(text: &str) -> Vec<FstabEntry> {
+    text.lines()
+        .flat_map(|line| spaced_mount(line).map_or_else(|| parse_fstab(line), |e| vec![e]))
+        .collect()
+}
+
+/// `parse_mount_p`'s line with a space in a name, or None.
+fn spaced_mount(line: &str) -> Option<FstabEntry> {
+    let line = line.trim_ascii();
+    if line.starts_with('#') || line.split_ascii_whitespace().count() <= 6 {
+        return None;
+    }
+    let mut rest = line;
+    let mut last = || {
+        let i = rest.rfind(|c: char| c.is_ascii_whitespace())?;
+        let w = &rest[i + 1..];
+        rest = rest[..i].trim_ascii_end();
+        Some(w)
+    };
+    let (passno, freq) = (last()?.parse().ok()?, last()?.parse().ok()?);
+    let (options, vfstype) = (last()?.to_string(), last()?.to_string());
+    let at = ["\t/", " /"].iter().find_map(|sep| rest.find(sep))?;
+    Some(FstabEntry {
+        spec: rest[..at].trim_ascii_end().to_string(),
+        file: mount_point(&rest[at + 1..]),
+        vfstype,
+        options,
+        freq,
+        passno,
+    })
+}
+
 /// Whether autofs alone is mounted at AT in MI: an automount that waits.
 pub fn only_autofs(mi: &[Mount], at: &str) -> bool {
     mi.iter().any(|m| m.target == at && m.fstype == "autofs")
@@ -1355,6 +1396,39 @@ ARRAY /dev/md1 level=raid1 num-devices=2 UUID=00000000:11111111:22222222:3333333
         assert_eq!(
             e.at(&["settings", "orphan"]).and_then(Value::as_str),
             Some("continuation")
+        );
+    }
+
+    /// `MidnightBSD` 4.1's `mount -p`, as it printed it on the X13 (2026-12-28):
+    /// a space in a name isn't escaped.
+    #[test]
+    fn mount_p_with_spaces_in_the_names() {
+        let read = |t: &str| {
+            parse_mount_p(t)
+                .into_iter()
+                .map(|e| (e.spec, e.file, e.vfstype, e.options, e.freq, e.passno))
+                .collect::<Vec<_>>()
+        };
+        let one = |a: &str, b: &str, c: &str, d: &str, n: u32| {
+            (a.to_string(), b.to_string(), c.to_string(), d.to_string(), n, n)
+        };
+        assert_eq!(
+            read(concat!(
+                "zroot/ROOT/default\t/\t\t\tzfs\trw,noatime,nfsv4acls \t0 0\n",
+                "zroot/srv/spaced\t/srv/My Files & more\tzfs\trw,nfsv4acls \t0 0\n",
+                // 24 bytes and more: one space, no tab.
+                "zroot/usr/home/a rather long name /usr/home/a rather long name zfs\trw \t0 0\n",
+                "/dev/ada0p2\t\t/mnt/a /b\t\tufs\trw\t\t1 1\n",
+                // Escaped, as a mount(8) that does: fstab's six words.
+                "/dev/da0s1\t/media/MY\\040DISK\tmsdosfs\trw\t0 0\n",
+            )),
+            [
+                one("zroot/ROOT/default", "/", "zfs", "rw,noatime,nfsv4acls", 0),
+                one("zroot/srv/spaced", "/srv/My Files & more", "zfs", "rw,nfsv4acls", 0),
+                one("zroot/usr/home/a rather long name", "/usr/home/a rather long name", "zfs", "rw", 0),
+                one("/dev/ada0p2", "/mnt/a /b", "ufs", "rw", 1),
+                one("/dev/da0s1", "/media/MY DISK", "msdosfs", "rw", 0),
+            ]
         );
     }
 }

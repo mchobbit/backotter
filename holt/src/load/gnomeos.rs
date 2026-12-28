@@ -370,66 +370,37 @@ impl Builder<'_> {
     /// The boot stage on GNOME OS (docs/design/gnome-os.md, "load on GNOME
     /// OS"): no fstab check, no chroot, no initramfs, no bootctl install.
     pub(crate) fn gnomeos_boot(&mut self, g: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.gnomeos_problems(g);
         let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored root (a file only the restore writes)"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "GNOME OS: shim, systemd-boot, the UKIs, their addons, loader/keys, loader/credentials and the random seed are restored with the ESP as they were, the /usr slots byte for byte; no initramfs, no bootctl install, no chroot";
         self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        for u in objs(g.get("ukis")) {
-            if u.get("blessed") == Some(&Value::Bool(false)) {
-                self.notes.push(format!("GNOME OS: the UKI {} still counts its tries (backed up before its boot was blessed): kept so named, so the restored machine's first boot counts it down again", s(u, "path").unwrap_or_default()));
-            }
-        }
-        // The check, on the restored ESP and the target's own table.
-        let disk = objs(g.get("slots"))
-            .iter()
-            .find_map(|sl| {
-                sl.at(&["usr", "device"])
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .and_then(|p| {
-                self.layout
-                    .disks
-                    .iter()
-                    .find(|d| d.parts.iter().any(|x| x.name == p))
-                    .map(|d| d.name.clone())
-            });
-        let tdev = disk
-            .as_deref()
-            .and_then(|d| self.names.mapping.target_of(d))
-            .map(|x| format!("/dev/{x}"));
-        match (esp_at(&self.layout.v), tdev) {
-            (Some(at), Some(dev)) => {
-                let exe = std::env::current_exe()
-                    .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-                out.push(
-                    Cmd::new(&[exe.as_str(), "gnomeos-check", &self.opts.layout, &format!("{t}{at}"), &dev])
-                        .why("every UKI's usrhash= (each profile's and addon's) is a /usr slot's root hash, read off the restored GPT's PARTUUIDs; the booted version's UKI is there; shim, systemd-boot and the ESP's other files are the dump's")
-                        .warns(),
-                );
-            }
-            (_, None) => self.problems.push(format!(
-                "GNOME OS: the disk with the /usr slots ({}) has no target",
-                disk.unwrap_or_else(|| "?".into())
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: the restored root (a file only the restore writes)"
             )),
-            (None, _) => {}
+            self.atimes_cmd(&t, "if-missing"),
+            Cmd::note(what),
+        ];
+        for uki in g.arr_at(&["ukis"]) {
+            if uki.get_bool("blessed") == Some(false) {
+                self.notes.push(format!(
+                    "GNOME OS: the UKI {} still counts its tries (backed up before its boot was blessed): kept so named, so the restored machine's first boot counts it down again",
+                    uki.get_str("path").unwrap_or_default()
+                ));
+            }
         }
+        out.extend(self.gnomeos_check_cmd(g));
         if self.layout.uefi() && !self.opts.no_nvram {
             let shim_entry = self
                 .layout
                 .arr(&["boot", "efi", "entries"])
                 .iter()
-                .any(|e| {
-                    s(e, "file").is_some_and(|f| {
-                        f.replace('\\', "/")
-                            .trim_start_matches('/')
-                            .eq_ignore_ascii_case(SHIM)
-                    })
+                .filter_map(|e| e.get_str("file"))
+                .any(|f| {
+                    f.replace('\\', "/")
+                        .trim_start_matches('/')
+                        .eq_ignore_ascii_case(SHIM)
                 });
             if !shim_entry {
                 self.notes.push(format!("GNOME OS: the source's NVRAM had no entry for {SHIM}: none is made; shim's fallback (the restored EFI/BOOT/BOOTX64.EFI) makes org.gnome.os at the first boot"));
@@ -442,6 +413,40 @@ impl Builder<'_> {
         );
         out.extend(self.boot_tail(&t));
         out
+    }
+
+    /// `gnomeos-check` of the restored ESP and the target's own table, on
+    /// the disk with the `/usr` slots; a problem when that has no target.
+    fn gnomeos_check_cmd(&mut self, g: &Value) -> Option<Cmd> {
+        // autorewritten
+        let usr = g
+            .arr_at(&["slots"])
+            .iter()
+            .find_map(|slot| slot.str_at(&["usr", "device"]));
+        let disk = self
+            .layout
+            .disks
+            .iter()
+            .find(|d| d.parts.iter().any(|p| Some(p.name.as_str()) == usr));
+        let Some(target) = disk.and_then(|d| self.names.mapping.target_of(&d.name)) else {
+            self.problems.push(format!(
+                "GNOME OS: the disk with the /usr slots ({}) has no target",
+                disk.map_or("?", |d| &d.name)
+            ));
+            return None;
+        };
+        // With no ESP in the tree the plan is refused already (the mounts).
+        let esp = format!("{}{}", self.opts.target, esp_at(&self.layout.v)?);
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        let check = Cmd::new(&[
+            exe.as_str(),
+            "gnomeos-check",
+            &self.opts.layout,
+            &esp,
+            &format!("/dev/{target}"),
+        ]);
+        Some(check.why("every UKI's usrhash= (each profile's and addon's) is a /usr slot's root hash, read off the restored GPT's PARTUUIDs; the booted version's UKI is there; shim, systemd-boot and the ESP's other files are the dump's").warns())
     }
 }
 

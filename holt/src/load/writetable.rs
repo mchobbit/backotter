@@ -462,6 +462,12 @@ fn writes(disk: &Value, size: u64, images: bool) -> Result<Vec<(u64, Vec<u8>)>, 
                 .and_then(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok())
                 .unwrap_or(0);
             mbr[440..444].copy_from_slice(&sig.to_le_bytes());
+            // (The time FreeBSD's boot0 waits at its menu.)
+            let after = disk.at(&["boot_code", "bytes_444"]);
+            let after = after
+                .and_then(Value::as_str)
+                .and_then(|x| u16::from_str_radix(x, 16).ok());
+            mbr[444..446].copy_from_slice(&after.unwrap_or(0).to_be_bytes());
             // Validate primary slot numbers, non-zero 32-bit LBAs and sector
             // counts, target disk bounds, and non-overlapping spans before
             // encoding MBR entries.

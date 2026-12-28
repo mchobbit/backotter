@@ -94,7 +94,7 @@ pub fn boot_partition_kind(src: &dyn ByteSource) -> &'static str {
 pub fn mbr_code_kind(code: &[u8]) -> &'static str {
     if contains(code, b"Boot loader too large") || contains(code, b"Missing boot loader") {
         "freebsd-pmbr"
-    } else if contains(code, b"F1") && contains(code, b"Default:") {
+    } else if contains(code, b"\r\nBoot: ") && contains(code, b"FreeBS\xc4Drive ") {
         "freebsd-boot0"
     } else {
         crate::bootcode::identify(code).kind.as_str()
@@ -1060,10 +1060,13 @@ pub fn report_only(
             .set("partition_table", super::table_json(tables[i].as_ref(), d))
             .set("partitions", parts);
         if let Some(t) = &tables[i] {
-            o.put(
-                "boot_code",
-                super::boot_code_obj(t.boot_code(), mbr_code_kind(t.boot_code())),
-            );
+            let code = super::boot_code_obj(t.boot_code(), mbr_code_kind(t.boot_code()));
+            // Between the disk's signature and the table: boot0 has the time
+            // its menu waits there (boot0cfg -t), in ticks.
+            let after = src.as_ref().map(|s| s.read_at(444, 2));
+            let after = after.filter(|b| matches!(t, Table::Mbr(_)) && !crate::bytes::is_zero(b));
+            let after = after.map(|b| crate::bytes::hex(&b));
+            o.put("boot_code", code.set_some("bytes_444", after));
         }
         for c in &whole[i] {
             members.push((d.name.clone(), c.clone()));
@@ -1774,6 +1777,31 @@ pub(super) mod tests {
         });
         assert_eq!(part_name("ada0", 1, &gpt), "ada0s1");
         assert_eq!(mbr_code_kind(&[0u8; 440]), "none");
+        // The end of FreeBSD 15.1's boot0.
+        let boot0 = b" PXE\r\nBoot: \xa0\r\x8a\x83\xa5\xa6\xa9\x06\x07\x0b\x0c\x10\x13\x12\x05\x04\x03\x01\xbfWi\xeeLinu\xf8FreeBS\xc4Drive \x00\x01\x80\xcf";
+        assert_eq!(mbr_code_kind(boot0), "freebsd-boot0");
+    }
+
+    /// Bsd-night U, m01: the boot menu of boot0 waited no more (its time,
+    /// `boot0cfg -t 546`, is in the MBR's bytes 444 and 445).
+    #[test]
+    fn boot0_keeps_its_menus_time() {
+        let mut img = vec![0u8; 8192 * 512];
+        img[446 + 4] = 0xa5;
+        img[446 + 8..446 + 12].copy_from_slice(&40u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&8000u32.to_le_bytes());
+        img[..4].copy_from_slice(&[0xfc, 0x31, 0xc0, 0x8e]);
+        img[440..446].copy_from_slice(&[0xab, 0xcd, 0x12, 0x34, 0x22, 0x02]);
+        img[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let sector = img[..512].to_vec();
+        let (t, r, _) = uefi_ufs("fbsd-boot0", "/dev/vtbd0p2", Some((img, "")));
+        let (v, _, _) = dump_and_plan(&t, r);
+        let d = v.at(&["storage", "disks", "1"]).unwrap();
+        assert_eq!(d.at(&["boot_code", "bytes_444"]).and_then(Value::as_str), Some("2202"));
+        let w = crate::load::writetable::plan(d, 8192 * 512).unwrap();
+        assert_eq!(w[0].1[440..446], sector[440..446]);
+        // (Nothing else there; the GPT disk has none.)
+        assert!(v.at(&["storage", "disks", "0", "boot_code", "bytes_444"]).is_none());
     }
 
     // ---- dump, then load's plan of it -----------------------------------

@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "dos",
-        "mounts": ["/boot"],
+        "mounts": ["/boot", "/"],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 13957595136,
@@ -86,7 +87,8 @@
         "wwid": null,
         "sector": 512,
         "table": "dos",
-        "mounts": ["/boot"],
+        "mounts": ["/boot", "/"],
+        "system": true,
         "largest": {
           "partition": "vdb3",
           "size_bytes": 13957595136,

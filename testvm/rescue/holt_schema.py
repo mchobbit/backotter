@@ -254,6 +254,8 @@ CANDIDATE = Obj(dict(DISK, serial_shared=BOOL, target_of=S_, ours=BOOL, blank=BO
                      refused=Or(NULL, CODED), erase_needed=BOOL, sizes=List(SIZE)))
 SOURCE_DISK = Obj({"name": STR, "size_bytes": I_, "model": S_, "serial": S_, "wwid": S_, "sector": I_, "table": S_,
                    "mounts": List(STR),
+                   # Opt: recordings from before 2026-12-28 don't carry it.
+                   "system": Opt(BOOL),
                    "largest": Or(NULL, Obj({"partition": STR, "size_bytes": INT, "holds": S_, "mount": S_, "used_bytes": I_}))})
 KEY = Obj({"group": STR, "kind": Enum("luks", "luks_kept_header", "zfs", "geli", "softraid"), "names": List(STR),
            "devices": List(STR), "holds": List(STR),

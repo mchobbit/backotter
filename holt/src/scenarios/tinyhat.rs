@@ -1264,6 +1264,21 @@ fn tinyhat_load_refusals() {
         &problems(&w, &[]),
         "Tiny Hat: the gap's core.img in the dump isn't what its SHA-256 says",
     );
+    // A gap that doesn't start at sector 1, or isn't whole sectors: the boot
+    // stage would refuse it.
+    let img = crate::bytes::unbase64(s(&v, &["boot", "tinyhat", "boot_areas", "gap", "image_b64"])).unwrap();
+    for (first, len) in [(2u64, img.len()), (1, 700)] {
+        let mut w = v.clone();
+        let g = w.at_mut(&["boot", "tinyhat", "boot_areas", "gap"]).unwrap();
+        g.put("first_sector", first);
+        g.put("image_b64", crate::bytes::base64(&img[..len]));
+        g.put("sha256", crate::bytes::sha256_hex(&img[..len]));
+        has(
+            &problems(&w, &[]),
+            "Tiny Hat: the gap's core.img in the dump doesn't start at sector 1 in whole sectors",
+        );
+        assert!(crate::load::snapcore::boot_area_writes(&w, "vda").is_err());
+    }
     // A 64 MiB THDATA: its mkfs.xfs behind the variables too; and TINYHAT
     // changed in size (as --fit-largest would change it, the largest) is
     // refused.

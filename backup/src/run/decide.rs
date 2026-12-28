@@ -7,6 +7,7 @@
 use crate::exit::{Exit, Stop};
 use crate::installid::InstallId;
 use crate::rustic::{Checked, Probe, ReadData, RepoConfig, Snapshot, TagChange, UNCHECKED};
+use crate::system;
 use bko_holt::json::Value;
 
 /// The tag on the group's newest checked snapshot while a read of the packs
@@ -50,6 +51,57 @@ pub fn newest_checked<'a>(
         .filter(|s| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG))
         .filter(|s| Some(s.id.as_str()) != except)
         .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+}
+
+/// What the group's checked backups carry on to the next one.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// The largest `sequence` of those read.
+    pub sequence: Option<u64>,
+    /// Their `layouts_since`; None as well when one that couldn't be read
+    /// may have an earlier one.
+    pub since: Option<String>,
+    /// Those whose system.json couldn't be read: ID, why.
+    pub unread: Vec<(String, String)>,
+}
+
+/// The newest checked backup's system.json (READ gives a snapshot's, None
+/// when it has none), for `sequence` and `layouts_since`.  Unless the
+/// state has a `layouts_since` (KNOWN), those before it are read too until
+/// one says it: each carries it on, but for the first of all and one made
+/// while it couldn't be read.
+pub fn carried(
+    snaps: &[Snapshot],
+    host: &str,
+    known: bool,
+    read: &mut dyn FnMut(&Snapshot) -> Result<Option<Value>, String>,
+) -> Carried {
+    let mut out = Carried::default();
+    let mut times = Vec::new();
+    let mut said = false;
+    let mut rest = snaps.to_vec();
+    // (No limit: stopping before one that can't be read would make up a time.)
+    while let Some(s) = newest_checked(&rest, host, None).cloned() {
+        match read(&s) {
+            Ok(Some(doc)) => {
+                out.sequence = out.sequence.max(system::sequence_of(&doc));
+                times.push(system::snapshot_since(Some(&doc), Some(&s)));
+                said = doc
+                    .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
+                    .is_some_and(|t| system::stamp(t).is_some());
+            }
+            Ok(None) => break,
+            Err(e) => out.unread.push((s.id.clone(), e)),
+        }
+        if known || said {
+            break;
+        }
+        rest.retain(|o| o.first_id() != s.first_id());
+    }
+    if said || out.unread.is_empty() {
+        out.since = system::earliest(times);
+    }
+    out
 }
 
 /// Whether T is a tag this tool changes on a saved snapshot.
@@ -591,6 +643,85 @@ mod tests {
         assert!(!passes_over(&checked, &bad));
         assert!(!passes_over(&checked, &missing));
         assert!(!passes_over(&snap(A, 10, "h", &[DAMAGED_TAG]), &bad));
+    }
+
+    /// A checked backup whose system.json can't be read is named, and the
+    /// time it carried is looked for in an older one, never made up.
+    #[test]
+    fn what_the_checked_backups_carry_on() {
+        const FIRST: &str = "1970-01-10T00:00:00Z";
+        let snaps = [
+            snap(A, 1_000_000, "h", &[]),
+            snap(B, 2_000_000, "h", &[]),
+            snap(C, 3_000_000, "h", &[]),
+        ];
+        let doc = |n: u64, since: &str| {
+            let t = format!(r#"{{"format": "backotter-system", "sequence": {n}{since}}}"#);
+            Ok(Some(parse(&t).unwrap()))
+        };
+        let key = format!(r#", "layouts_since": "{FIRST}""#);
+        let bad = || Err("a bad sector".to_string());
+        // What each of A, B and C gives; the ones read, and what they carry.
+        let go = |known: bool, all: [Result<Option<Value>, String>; 3]| {
+            let mut read = Vec::new();
+            let c = carried(&snaps, "h", known, &mut |s| {
+                let i = snaps.iter().position(|x| x.id == s.id).unwrap();
+                read.push(i);
+                all[i].clone()
+            });
+            (read, c.sequence, c.since, c.unread.len())
+        };
+        let first = Some(FIRST.to_string());
+        // The newest says it: no other is read.
+        let all = [bad(), bad(), doc(3, &key)];
+        assert_eq!(go(false, all), (vec![2], Some(3), first.clone(), 0));
+        // It can't be read: the one before it says it.
+        let all = [bad(), doc(2, &key), bad()];
+        assert_eq!(go(false, all), (vec![2, 1], Some(2), first.clone(), 1));
+        // None that can be read does: not known, never a later time.
+        let all = [doc(1, ""), bad(), doc(3, "")];
+        assert_eq!(go(false, all), (vec![2, 1, 0], Some(3), None, 1));
+        // The run after that one, the older one read again.
+        let all = [bad(), doc(2, &key), doc(3, "")];
+        assert_eq!(go(false, all), (vec![2, 1], Some(3), first, 0));
+        // The first backup says none: its own time.
+        let all = [doc(1, ""), doc(2, ""), doc(3, "")];
+        let since = Some("1970-01-12T13:46:40Z".to_string());
+        assert_eq!(go(false, all), (vec![2, 1, 0], Some(3), since, 0));
+        // The state knows it: the newest alone, said when it can't be read.
+        assert_eq!(go(true, [bad(), bad(), bad()]), (vec![2], None, None, 1));
+        // One that holds none ends it.
+        let all = [bad(), Ok(None), doc(3, "")];
+        let since = Some("1970-02-04T17:20:00Z".to_string());
+        assert_eq!(go(false, all), (vec![2, 1], Some(3), since, 0));
+    }
+
+    /// However many backups were made while the oldest one's system.json
+    /// couldn't be read, it is still reached: none of theirs is the time.
+    #[test]
+    fn an_unread_backup_is_reached_past_any_number_of_later_ones() {
+        const FIRST: &str = "1970-01-01T00:16:40Z";
+        let key = system::SINCE_UNREAD_KEY;
+        let later = format!(r#"{{"format": "backotter-system", "sequence": 2, "{key}": true}}"#);
+        let first = format!(
+            r#"{{"format": "backotter-system", "sequence": 1, "layouts_since": "{FIRST}"}}"#
+        );
+        let snaps: Vec<Snapshot> = (1..=201)
+            .map(|n| snap(&format!("{n:064x}"), n * 1000, "h", &[]))
+            .collect();
+        let go = |oldest: Result<&str, &str>| {
+            let c = carried(&snaps, "h", false, &mut |s| {
+                let text = if s.id == snaps[0].id {
+                    oldest.map_err(String::from)?
+                } else {
+                    &later
+                };
+                Ok(Some(parse(text).unwrap()))
+            });
+            (c.since, c.unread.len())
+        };
+        assert_eq!(go(Err("a bad sector")), (None, 1));
+        assert_eq!(go(Ok(&first)), (Some(FIRST.to_string()), 0));
     }
 
     #[test]

@@ -911,7 +911,8 @@ pub(crate) fn unopened<'a>(
 /// with a device of a ZFS pool that isn't imported, for which load refuses the
 /// dump: `crate::report::idle_pool_warnings` says that of the pool, and what to
 /// do about it, also where --only-disk left its volume group out (the dump
-/// still has its LVs, and so the pool's labels).
+/// still has its LVs, and so the pool's labels).  Where the backup is the
+/// system's own partitions, mounting one gets it into none.
 pub(crate) fn warn_unmounted_lvs(
     sys: &Sys,
     lvm: &Value,
@@ -958,7 +959,12 @@ pub(crate) fn warn_unmounted_lvs(
         })
         .collect();
     if !names.is_empty() {
-        sys.warn(format!("LVM: active, but mounted nowhere here: {}: no backup of files has what is on them, and a restore makes them anew without it; mount what is this system's own, then dump and back up again; a guest's is backed up as an image if the guest is stopped and the volume isn't active (lvchange -an) when the dump is made, unless that dump says it left the volume alone (RAID, shared storage and others): back up such a one another way", names.join(", ")));
+        let todo = if crate::report::has_own_tree(sys) {
+            format!("if one holds data, {}", crate::load::unbacked::ANOTHER_WAY)
+        } else {
+            "mount what is this system's own, then dump and back up again".into()
+        };
+        sys.warn(format!("LVM: active, but mounted nowhere here: {}: no backup of files has what is on them, and a restore makes them anew without it; {todo}; a guest's is backed up as an image if the guest is stopped and the volume isn't active (lvchange -an) when the dump is made, unless that dump says it left the volume alone (RAID, shared storage and others): back up such a one another way", names.join(", ")));
     }
 }
 

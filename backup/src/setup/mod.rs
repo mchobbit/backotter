@@ -239,6 +239,9 @@ struct Made {
     repository_id: String,
     /// The recovery key was added to it.
     recovery_key: bool,
+    /// Setup made it.  False: it was there before, and only its recovery
+    /// key is setup's, so setup again judges it as any other.
+    made: bool,
 }
 
 fn made_json(m: &Made) -> String {
@@ -246,6 +249,7 @@ fn made_json(m: &Made) -> String {
         .set("install_id", m.install_id.as_str())
         .set("repository_id", m.repository_id.as_str())
         .set("recovery_key", m.recovery_key)
+        .set("made", m.made)
         .build()
         .pretty()
 }
@@ -259,6 +263,8 @@ fn parse_made(t: &str) -> Option<Made> {
             .filter(|r| crate::rustic::parse::is_id(r))?
             .to_string(),
         recovery_key: matches!(v.get("recovery_key"), Some(Value::Bool(true))),
+        // (An earlier version's, which has no `made`, wrote only those.)
+        made: !matches!(v.get("made"), Some(Value::Bool(false))),
     })
 }
 
@@ -902,6 +908,7 @@ fn steps(
     let made = prev
         .made
         .as_ref()
+        .filter(|m| m.made)
         .filter(|m| o.new_id || prev.id.as_ref().is_none_or(|p| *p == m.install_id));
     let mut install_id = match (&prev.id, o.new_id, made) {
         (p, _, Some(m)) if p.as_ref() != Some(&m.install_id) => {
@@ -1322,7 +1329,10 @@ fn steps(
         prev.config
             .as_ref()
             .is_some_and(|c| c.repository_id == *id && c.recovery_key)
-            || made.is_some_and(|m| m.repository_id == *id && m.recovery_key)
+            || prev
+                .made
+                .as_ref()
+                .is_some_and(|m| m.repository_id == *id && m.recovery_key)
     });
     let make_key = ask.recovery(has_key)?;
     if make_key {
@@ -1401,6 +1411,7 @@ fn steps(
                 install_id: install_id.clone(),
                 repository_id: c.id.clone(),
                 recovery_key: false,
+                made: true,
             };
             state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
                 .map_err(|e| {
@@ -1416,15 +1427,21 @@ fn steps(
         if let (Some(w), Some(rp)) = (&words, repo.as_ref()) {
             add_recovery_key(&r, &rustic_exe, &paths.work, stop, w, &cfg_id, rp, rep)
                 .map_err(|e| with_made(e, made_now))?;
-            if made_new {
-                // Setup again knows the key is there.
-                let mark = Made {
-                    install_id: install_id.clone(),
-                    repository_id: cfg_id.clone(),
-                    recovery_key: true,
-                };
-                let _ =
-                    state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes());
+            // Setup again knows the key is there, should this one stop.
+            let mark = Made {
+                install_id: install_id.clone(),
+                repository_id: cfg_id.clone(),
+                recovery_key: true,
+                made: made_new
+                    || made
+                        .is_some_and(|m| m.install_id == install_id && m.repository_id == cfg_id),
+            };
+            if let Err(e) =
+                state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
+            {
+                rep.note(format!(
+                    "setup couldn't note that it added a recovery key ({e}): if it stops before its end, the next setup doesn't know of the key and offers to make one; this key's 12 words open the repository all the same"
+                ));
             }
         }
         Ok((r, cfg_id, made_new))
@@ -1460,8 +1477,11 @@ fn steps(
         recovery_key = true;
     } else if recovery_key {
         rep.say("no new recovery key: the earlier one's words still open the repository");
-    } else {
+    } else if made_new {
         rep.note("no recovery key: only the password opens the repository");
+    } else {
+        // An earlier setup may have added one and not have noted it.
+        rep.note("no recovery key was made: only the password opens the repository, unless an earlier setup showed you 12 words for it, which then still open it");
     }
     for l in offers::luks_lines(&offers::luks(&layout)) {
         rep.say(&l);
@@ -1585,29 +1605,12 @@ fn steps(
     // REST URL zeroed once replaced.
     stopped(stop).map_err(|e| with_made(e, made_ref))?;
     let sdir = &paths.state;
-    let mut changes: Vec<(&str, state::Change)> = Vec::new();
-    if prev.id.as_ref() != Some(&install_id) {
-        changes.push((
-            state::INSTALL_ID,
-            state::Change::Write(format!("{install_id}\n").into_bytes()),
-        ));
-    }
-    changes.push((
-        state::PASSWORD,
-        state::Change::Write(pw.as_str().as_bytes().to_vec()),
-    ));
-    changes.push((
-        state::REST_URL,
-        rest_url.as_ref().map_or(state::Change::Remove, |u| {
-            state::Change::Write(u.as_slice().to_vec())
-        }),
-    ));
-    // Setup again is the word that a thin pool a run stopped at has room.
-    changes.push((state::LVM_LIVE, state::Change::Remove));
-    changes.push((
-        state::CONFIG,
-        state::Change::Write(cfg.to_json().pretty().into_bytes()),
-    ));
+    let mut changes = state_changes(
+        &install_id,
+        pw.as_str().as_bytes(),
+        rest_url.as_ref().map(|u| u.as_slice()),
+        &cfg.to_json().pretty(),
+    );
     let written = state::replace_all(sdir, &changes, &[state::PASSWORD, state::REST_URL]);
     for (_, c) in &mut changes {
         if let state::Change::Write(b) = c {
@@ -1654,6 +1657,29 @@ fn steps(
         repository_id: cfg_id,
         first_run,
     })
+}
+
+/// What setup writes in the state, for `state::replace_all`.  Every name is
+/// in it at each setup, an install ID that stays too: only a name that is in
+/// it has a copy that an earlier setup left put back or removed.
+fn state_changes(
+    id: &InstallId,
+    pw: &[u8],
+    rest_url: Option<&[u8]>,
+    config: &str,
+) -> [(&'static str, state::Change); 5] {
+    use state::Change::{Remove, Write};
+    [
+        (state::INSTALL_ID, Write(format!("{id}\n").into_bytes())),
+        (state::PASSWORD, Write(pw.to_vec())),
+        (
+            state::REST_URL,
+            rest_url.map_or(Remove, |u| Write(u.to_vec())),
+        ),
+        // Setup again is the word that a thin pool a run stopped at has room.
+        (state::LVM_LIVE, Remove),
+        (state::CONFIG, Write(config.as_bytes().to_vec())),
+    ]
 }
 
 /// A hint as setup keeps it: one line, at most `config::HINT_MAX`
@@ -1798,6 +1824,49 @@ mod tests {
             ),
         );
         l
+    }
+
+    /// An earlier install ID that a stopped setup left as `install-id.old`
+    /// goes at the next setup, though that one keeps the ID: a later setup
+    /// that fails doesn't put it over the newer one.
+    #[test]
+    fn a_left_install_id_goes_at_the_next_setup() {
+        let t = bko_holt::testutil::TempDir::new("bkob-setup-left-id");
+        let d = t.path().join("backotter");
+        let id =
+            |n: u8| InstallId::parse(&format!("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f{n}")).unwrap();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        let secrets = [state::PASSWORD, state::REST_URL];
+        // A setup with a new ID, killed before its password was in place.
+        state::write_install_id(&d, &id(2)).unwrap();
+        for (n, b) in [
+            ("install-id.old", format!("{}\n", id(1))),
+            (state::PASSWORD, "old horse".into()),
+            (state::CONFIG, "{}".into()),
+            ("config.json.staged", "{}".into()),
+        ] {
+            state::write_file(&d, n, b.as_bytes()).unwrap();
+        }
+        // The next reads that ID as the earlier one, and keeps it.
+        state::replace_all(
+            &d,
+            &state_changes(&id(2), b"new horse", None, "{}"),
+            &secrets,
+        )
+        .unwrap();
+        assert!(!d.join("install-id.old").exists());
+        // A later one with another ID fails: config.json's place is a folder.
+        std::fs::remove_file(d.join(state::CONFIG)).unwrap();
+        std::fs::create_dir(d.join(state::CONFIG)).unwrap();
+        let e = state::replace_all(
+            &d,
+            &state_changes(&id(3), b"third horse", None, "{}"),
+            &secrets,
+        )
+        .unwrap_err();
+        assert!(e.contains(state::CONFIG), "{e}");
+        assert_eq!(read(state::INSTALL_ID), format!("{}\n", id(2)));
+        assert_eq!(read(state::PASSWORD), "new horse");
     }
 
     fn partuuid(n: u32) -> String {
@@ -2259,6 +2328,7 @@ mod tests {
             install_id: InstallId::parse("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0").unwrap(),
             repository_id: "a".repeat(64),
             recovery_key: true,
+            made: false,
         };
         assert_eq!(parse_made(&made_json(&m)), Some(m));
         assert_eq!(parse_made("{}"), None);

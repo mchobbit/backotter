@@ -2118,66 +2118,88 @@ fn a_pool_where_load_makes_none_is_to_be_backed_up_another_way() {
     assert_eq!(planned(&v).problems, Vec::<String>::new());
 }
 
-/// Load leaves no disk with a pool's label out, so its refusal of such a data
-/// disk beside an own tree doesn't say to, and names none for bko-rescue and
-/// bko-stick-restore to offer; it says to dump again without, which works.
+/// The plan of LEFT, a layout that disks were left out of, is that of the dump
+/// WITHOUT them: nothing is written to those, or said of what was on them.
+fn as_without(what: &str, left: &Layout, without: &Value, system: &str) {
+    let to = [(system, "vdb")];
+    let b = plan_on(left, &to);
+    let alone = plan_on(&Layout::from_json(without.clone()).unwrap(), &to);
+    let of = |b: &Built| (b.problems.clone(), b.notes.clone(), commands(b));
+    assert_eq!(of(&b), of(&alone), "{what}");
+}
+
+/// A data disk with a pool's label, imported or not (exported, or in use when
+/// it was last written), and nothing else of the backup: refused until it is
+/// left out, which load takes on every system whose backup is its own tree,
+/// its pool with it.  Both say so, and name the disk for bko-rescue and
+/// bko-stick-restore to offer.
 #[test]
-fn a_disk_with_a_pool_is_not_one_to_leave_out() {
-    let only = |t: &Tree, system: &str| {
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        crate::report::choose_disks(&sys, &[system.to_string()], &[])
-    };
-    let one = |v: &Value| {
-        let mut p = refused_disks(&planned(v));
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(!p[0].text.contains("--leave-out-disk"), "{}", p[0].text);
-        assert_eq!(disks_in(&p[0], "disks"), Vec::<String>::new());
-        p.remove(0)
-    };
+fn a_disk_with_a_pool_is_one_to_leave_out() {
     for (os, _) in OWN_DATA {
         let system = if os == "KDE Linux" { "nvme0n1" } else { "vda" };
-        // (Exported, or in use when it was last written.)
-        for state in [1, 0] {
+        for (state, live) in [(1, false), (0, false), (0, true)] {
+            let what = format!("{os} {state} {live}");
             let t = own_machine(os);
             pool_disk(&t, "sdk", (8, 160), &pool("tank", 888, state, "sdk1"));
-            let v = own_dump(os, &t, &[]).unwrap();
-            let l = Layout::from_json(v.clone()).unwrap();
-            let left = l.leave_out_disks(&["sdk".to_string()]).problems;
-            assert!(!left.is_empty(), "{os}");
-            let p = one(&v);
-            let todo = format!(
-                "so a restore would erase its target and leave it empty; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again with --only-disk {system}"
+            let more = || {
+                if live {
+                    imported("tank", 888, "sdk1")
+                } else {
+                    FakeRunner::default()
+                }
+            };
+            let v = own_dump_with(os, &t, &[], more()).unwrap();
+            let p = refused_disks(&planned(&v));
+            assert_eq!(p.len(), 1, "{what}: {p:?}");
+            assert_eq!(disks_in(&p[0], "disks"), ["sdk"], "{what}");
+            assert_eq!(disks_in(&p[0], "system"), [system], "{what}");
+            let way = format!(
+                "give load --leave-out-disk sdk; or dump again with --only-disk {system}"
             );
-            assert!(p.text.ends_with(&todo), "{os}: {}", p.text);
-            assert_eq!(disks_in(&p, "system"), [system], "{os}");
-            let (kept, _) = only(&t, system).unwrap();
-            assert_eq!(kept, [system], "{os}");
-            let v = own_dump(os, &t, &["sdk"]).unwrap();
-            assert!(refused_disks(&planned(&v)).is_empty(), "{os}");
+            assert!(p[0].text.ends_with(&way), "{what}: {}", p[0].text);
+            // (Of one that isn't imported the dump has two, with one answer.)
+            let marks = super::refusals(&v);
+            let of_it: Vec<_> = marks.iter().filter(|(w, _)| w.contains("sdk")).collect();
+            assert_eq!(of_it.len(), if live { 1 } else { 2 }, "{what}: {marks:?}");
+            for (w, accept) in of_it {
+                assert_eq!(accept.as_deref(), Some("--leave-out-disk"), "{what}: {w}");
+                assert!(w.contains("--leave-out-disk sdk"), "{what}: {w}");
+            }
+            let l = Layout::from_json(v).unwrap();
+            let left = l.leave_out_disks(&["sdk".to_string()]);
+            assert_eq!(left.problems, Vec::<String>::new(), "{what}");
+            let tank = "the ZFS pool tank (on sdk1) isn't made either";
+            let said = left.notes.iter().filter(|n| n.contains(tank));
+            assert_eq!(said.count(), 1, "{what}: {:?}", left.notes);
+            let without = own_dump(os, &t, &["sdk"]).unwrap();
+            as_without(&what, &left.layout, &without, system);
         }
     }
-    // Beside a disk that the backup has a raw volume's image of: dump leaves
-    // out no volume group that is in use.
+    // Beside a disk that the backup has a raw volume's image of: both are
+    // offered.
     for (os, system) in [("KDE Linux", "nvme0n1"), ("SteamOS", "vda")] {
         let t = own_machine(os);
         share_disk(&t, true);
         pool_disk(&t, "sdl", (8, 176), &pool("tank", 888, 1, "sdl1"));
-        let p = one(&own_dump(os, &t, &[]).unwrap());
-        let todo = format!(
-            " would come back EMPTY; load can't leave them out, as a ZFS pool's vdev is on sdl: dump again with --only-disk {system} once no volume group there is in use (`vgchange -an nas`)"
-        );
-        assert!(p.text.ends_with(&todo), "{os}: {}", p.text);
-        assert_eq!(images_in(&p), one_image("nas/blob", "sdk"), "{os}");
-        let e = only(&t, system).unwrap_err();
-        assert!(e.contains("volume group nas"), "{os}: {e}");
+        let v = own_dump(os, &t, &[]).unwrap();
+        let p = refused_disks(&planned(&v));
+        assert_eq!(p.len(), 1, "{os}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"], "{os}");
+        assert_eq!(images_in(&p[0]), one_image("nas/blob", "sdk"), "{os}");
+        let left = Layout::from_json(v)
+            .unwrap()
+            .leave_out_disks(&["sdk".to_string(), "sdl".to_string()]);
+        assert_eq!(left.problems, Vec::<String>::new(), "{os}");
+        let without = own_dump(os, &own_machine(os), &[]).unwrap();
+        as_without(os, &left.layout, &without, system);
     }
 }
 
 /// A system whose backup is its own tree never has a pool's files in it, and
 /// GNOME OS's load takes no more than that system's own filesystems: a pool
 /// is to be backed up another way there, and its disk to be left out of the
-/// dump.  Not what is said elsewhere: to import it, which load refuses too,
-/// and can't leave out then; or to restore with --pools.
+/// dump, or on an own tree's of the restore.  Not what is said elsewhere: to
+/// import it, or to restore with --pools.
 #[test]
 fn an_idle_pool_beside_an_own_tree_is_to_be_left_out() {
     let cfg = pool("tank", 888, 1, "sdk1");
@@ -2198,11 +2220,12 @@ fn an_idle_pool_beside_an_own_tree_is_to_be_left_out() {
         let t = own_machine(os);
         data_disk(&t, "sdk", (8, 160), &img);
         let w = zfs_warning(&own_dump(os, &t, &[]).unwrap());
+        let or = "as it stands (--leave-out-disk sdk leaves that disk out of the restore instead)";
         assert_eq!(
             w,
             format!(
                 "{}if it holds data, back it up another way, as {why}; {WITHOUT_SDK}",
-                idle(1)
+                idle(1).replace("as it stands", or)
             )
         );
         let v = own_dump(os, &t, &offered(&w)).unwrap();
@@ -2216,7 +2239,7 @@ fn an_idle_pool_beside_an_own_tree_is_to_be_left_out() {
         assert_eq!(
             w,
             format!(
-                "ZFS: sdk1 is in use (xfs mounted at /media/srv), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load refuses this dump as it stands; don't import that pool or clear its labels on sdk1 yet, which would destroy what sdk1 holds now: dump again without that disk (--exclude-disk sdk), which leaves out everything on it ({why})"
+                "ZFS: sdk1 is in use (xfs mounted at /media/srv), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load refuses this dump {or}; don't import that pool or clear its labels on sdk1 yet, which would destroy what sdk1 holds now: dump again without that disk (--exclude-disk sdk), which leaves out everything on it ({why})"
             )
         );
     }
@@ -7343,15 +7366,21 @@ fn own_machine(os: &str) -> Tree {
 /// why it is refused (exit 3).  (Not where that is only that the inode flags
 /// of `EasyOS`'s folders can't be read off Linux.)
 fn own_dump(os: &str, t: &Tree, out: &[&str]) -> Result<Value, String> {
-    let runner = match os {
+    own_dump_with(os, t, out, FakeRunner::default())
+}
+
+/// The same, where the commands that MORE has answers for give those.
+fn own_dump_with(os: &str, t: &Tree, out: &[&str], more: FakeRunner) -> Result<Value, String> {
+    let mut runner = match os {
         "KDE Linux" => kdelinux::kdelinux_runner(),
         "Tiny Hat" => tinyhat::runner("/dev/vda2", "/dev/vda3"),
         "SteamOS" => steamos::steamos_runner(steamos::Steam::default()),
         _ => FakeRunner::default(),
     };
     let sys = if os == "Ubuntu Core" {
-        ubuntu_core::snapcore_sys(t, "")
+        ubuntu_core::snapcore_sys_with(t, "", more)
     } else {
+        runner.answers.extend(more.answers);
         Sys::new(t.root(), Box::new(runner), true)
     };
     let out: Vec<String> = out.iter().map(ToString::to_string).collect();

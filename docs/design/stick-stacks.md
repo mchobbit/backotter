@@ -943,7 +943,8 @@ it, python) does the layout work.  In the order the restore runs:
   gives is never offered for another one in the menu.
 - **Re-enrol.**  `bko-stick-stacks tokens` lists the plan's `tokens[]`
   (containers made anew) and each kept header's systemd-tpm2, -fido2,
-  -pkcs11 and clevis tokens (kept, but sealed to the old machine).  The
+  -pkcs11 and clevis tokens (kept, but sealed to the old machine), but none
+  on a disk that the plan gives no target (one left out).  The
   confirm screen, the result screen ("Enrol again: ...", with the
   systemd-cryptenroll or clevis command) and RESULT (`re-enrol:`) name them.
 

@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/"],
+        "system": true,
         "largest": {
           "partition": "vdb3",
           "size_bytes": 17177009664,

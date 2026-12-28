@@ -840,9 +840,11 @@ pub fn wont_fit(m: &str, used: &str, most: &str, need: &str) -> String {
     format!("{m} holds {used}; the most it could get on this disk is {most}.  It needs {need}, with room to spare.  Choose another disk.")
 }
 pub fn cant_resize(why: &str, m: &str, used: Option<&str>) -> String {
+    // (Most of bko-holt's reasons have no full stop.)
+    let why = why.trim_end_matches('.');
     match used {
-        Some(u) => format!("{why}  {m}: {u} in use at the backup.  Choose another disk."),
-        None => format!("{why}  Choose another disk."),
+        Some(u) => format!("{why}.  {m}: {u} in use at the backup.  Choose another disk."),
+        None => format!("{why}.  Choose another disk."),
     }
 }
 pub const CANT_RESIZE_WHY: &str = "bko-holt can't make this layout smaller.";
@@ -1827,7 +1829,7 @@ pub fn leave_out(os: Option<&str>, disks: &[String], images: Option<&[String]>) 
         [] => ("An old disk".to_string(), "holds", "it", "the disk it goes to", "its"),
     };
     format!(
-        "The backup of {sys} holds the system's own files only.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
+        "The backup of {sys} holds only what is on the system's own partitions.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
          Leave {it} out, and {it} get{s} no disk here: nothing is erased or written for {it}, and the restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?",
         s = if disks.len() > 1 { "" } else { "s" },
@@ -1843,7 +1845,7 @@ fn leave_out_images(sys: &str, disks: &[String], images: &[String]) -> String {
     let (image, many) = images_of(images);
     let (those, stay) = if many { ("those images", "stay") } else { ("that image", "stays") };
     format!(
-        "The backup of {sys} holds the system's own files.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
+        "The backup of {sys} holds what is on the system's own partitions.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
          Leave {it} out, and {gets} no disk here: nothing is erased or written for {it}, so not {those} either, which {stay} in the backup.  The restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?"
     )
@@ -2338,6 +2340,15 @@ pub fn earlier_open(name: &str, pid: u32) -> String {
     format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const CANT_FOLLOW_TITLE: &str = "the restore can't be shown";
+/// After Follow it, when its events can't be read (WHY).
+pub fn cant_follow(name: &str, why: &str) -> String {
+    format!("The restore of {name} goes on by itself, but it can't be shown here ({why}).\n\nDon't turn the computer off, and don't start another restore until this one has ended.  Look again tries once more to show it, and goes on to the first screen once it has ended.\n\n{BACKUP_SAFE}")
+}
+/// The same while no bko-holt runs, that bko-rescue (pid PID) still open.
+pub fn cant_follow_open(name: &str, pid: u32, why: &str) -> String {
+    format!("The restore of {name} is open in another bko-rescue on this computer (pid {pid}), but it can't be shown here ({why}).  No step of it is running now.\n\nGo on with it there, or close that bko-rescue: Look again then goes on to the first screen.\n\n{BACKUP_SAFE}")
+}
 pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
 /// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
 pub fn may_run_yet(name: &str, unit: &str) -> String {
@@ -2714,6 +2725,9 @@ mod tests {
             problem_title(MAY_RUN_TITLE),
             may_run("bko-rescue-load-411-1", "no answer in 60 s"),
             may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            problem_title(CANT_FOLLOW_TITLE),
+            cant_follow("lovelace", "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
+            cant_follow_open("lovelace", 411, "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
             ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),

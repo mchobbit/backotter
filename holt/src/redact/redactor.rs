@@ -2,8 +2,8 @@ use crate::json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 use super::scrub::{
-    MOUNT_OPTION_KEYS, MOUNT_OPTIONS_MARK, PASSWORD_MARK, Values, is_secret_key, mount_entry,
-    scrub_recovery_keys, scrub_secrets_as,
+    MOUNT_OPTION_KEYS, MOUNT_OPTIONS_MARK, PASSWORD_MARK, Values, contains_word, is_secret_key,
+    mount_entry, scrub_recovery_keys, scrub_secrets_as,
 };
 use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
@@ -88,6 +88,39 @@ impl Redactor {
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn text(&self, s: &str) -> String {
         self.text_with(s, true, false)
+    }
+
+    /// `text` of S, which load made of the original dump; REDACTED is what it
+    /// made of the redacted copy.  A name that `text` replaces only where a
+    /// key or a prefix says what it is (a short one, or a word the dump uses
+    /// for itself) is replaced in S as a word too.  Where REDACTED has the
+    /// word, load says it of itself, and only what load writes before a serial
+    /// and a hostname tells the name from it.
+    #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
+    pub fn text_beside(&self, s: &str, redacted: &str) -> String {
+        let mut out = self.text(s);
+        let mut names: Vec<_> = self.whole_subs.iter().collect();
+        names.sort_by_key(|(_, from, _)| std::cmp::Reverse(from.len()));
+        for (kind, from, to) in names {
+            let before = match kind {
+                _ if !contains_word(redacted, from) => "",
+                Kind::Serial => "serial ",
+                Kind::Hostname => "# Source: ",
+                _ => continue,
+            };
+            let (from, to) = (format!("{before}{from}"), format!("{before}{to}"));
+            let mut done = String::with_capacity(out.len());
+            let mut at = 0;
+            for (i, _) in out.match_indices(from.as_str()) {
+                if i >= at && Edge::Word.fits(out.as_bytes(), i, from.len()) {
+                    done += &out[at..i];
+                    done += &to;
+                    at = i + from.len();
+                }
+            }
+            out = done + &out[at..];
+        }
+        out
     }
 
     /// An object key (the topology's are text; EFI variables' hold GUIDs).

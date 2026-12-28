@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": ["/boot"],
+        "mounts": ["/boot", "/", "/home", "/var/cache", "/var/log"],
+        "system": true,
         "largest": {
           "partition": "vda2",
           "size_bytes": 21472739328,

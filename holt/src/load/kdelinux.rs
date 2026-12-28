@@ -75,6 +75,13 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_some())
 }
 
+/// Why load doesn't take FLAG, which fits the largest partition to its disk.
+pub(crate) fn not_fitted(flag: &str) -> String {
+    format!(
+        "KDE Linux with {flag} isn't restored in version 1: no test has tried a grown btrfs top level yet"
+    )
+}
+
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
@@ -412,7 +419,7 @@ impl Builder<'_> {
         }
         if self.opts.fitting() {
             let flag = self.opts.fit_flags();
-            self.problems.push(format!("KDE Linux with {flag} isn't restored in version 1: no test has tried a grown btrfs top level yet"));
+            self.problems.push(not_fitted(&flag));
         }
         let homed: Vec<String> = self
             .layout

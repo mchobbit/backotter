@@ -652,6 +652,35 @@ fn easyos_load_refusals() {
     );
 }
 
+/// Boot areas that the boot stage would refuse are refused by the plan,
+/// before a disk is written.  Each has its own right SHA-256: a faulty
+/// dump's sums match what it recorded.
+#[test]
+fn easyos_faulty_boot_areas_are_refused_by_the_plan() {
+    let (v, _) = live_run(&live_tree(false, Some("0")));
+    let gap = crate::bytes::unbase64(s(&v, &["boot", "easyos", "boot_areas", "gap", "image_b64"])).unwrap();
+    for (code, img, first, want) in [
+        (440, gap.clone(), 1u64, None),
+        (440, vec![0x52; 2047 * 512], 1, None),
+        (441, gap.clone(), 1, Some("EasyOS: the MBR's boot code in the dump is over 440 bytes")),
+        (440, vec![0x52; 2048 * 512], 1, Some("EasyOS: the gap's Limine stage 2 (1048576 bytes from sector 1) would reach the first partition at sector 2048")),
+        (440, gap.clone(), 2, Some("EasyOS: the gap's Limine stage 2 in the dump doesn't start at sector 1 in whole sectors")),
+        (440, gap[..700].to_vec(), 1, Some("EasyOS: the gap's Limine stage 2 in the dump doesn't start at sector 1 in whole sectors")),
+    ] {
+        let mut w = v.clone();
+        let a = w.at_mut(&["boot", "easyos", "boot_areas"]).unwrap();
+        a.put("mbr_code_b64", crate::bytes::base64(&vec![0x90; code]));
+        a.put("mbr_code_sha256", crate::bytes::sha256_hex(&vec![0x90; code]));
+        let g = a.get_mut("gap").unwrap();
+        g.put("image_b64", crate::bytes::base64(&img));
+        g.put("sha256", crate::bytes::sha256_hex(&img));
+        g.put("first_sector", first);
+        let p = plan_of(&w, &[]).problems;
+        assert_eq!(p.iter().map(String::as_str).collect::<Vec<_>>(), want.into_iter().collect::<Vec<_>>());
+        assert_eq!(crate::load::snapcore::boot_area_writes(&w, "vda").is_err(), want.is_some());
+    }
+}
+
 /// An fscrypt policy anywhere on the working partition is refused, not
 /// only on EasyOS's four folders: here directories whose flags can't be
 /// read (taken as maybe encrypted), deep in data/ and inside the session.

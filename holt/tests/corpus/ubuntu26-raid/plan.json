@@ -60,6 +60,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/boot/efi"],
+        "system": true,
         "largest": {
           "partition": "vda2",
           "size_bytes": 16104030208,
@@ -101,6 +102,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/"],
+        "system": true,
         "largest": {
           "partition": "vdb2",
           "size_bytes": 16104030208,
@@ -142,6 +144,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/"],
+        "system": true,
         "largest": {
           "partition": "vdc2",
           "size_bytes": 16104030208,
@@ -183,6 +186,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/"],
+        "system": true,
         "largest": {
           "partition": "vdd2",
           "size_bytes": 16104030208,

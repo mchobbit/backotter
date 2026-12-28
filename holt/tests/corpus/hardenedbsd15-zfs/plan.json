@@ -45,7 +45,20 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": [
+          "/",
+          "/usr/src",
+          "/var/crash",
+          "/var/log",
+          "/var/audit",
+          "/tmp",
+          "/zroot",
+          "/var/tmp",
+          "/var/mail",
+          "/usr/ports",
+          "/home"
+        ],
+        "system": true,
         "largest": {
           "partition": "vtbd0p3",
           "size_bytes": 15030288384,

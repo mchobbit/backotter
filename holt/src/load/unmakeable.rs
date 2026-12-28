@@ -556,8 +556,12 @@ pub(crate) fn disks_of_lost_pvs(v: &Value) -> Vec<String> {
     on.map(|(n, _)| n).collect()
 }
 
-/// `dump`'s warnings for the report V.
-pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
+/// `dump`'s warnings for the report V, each with the option that answers it, if
+/// bko-rescue and the stick offer that (`unbacked::way_without`).
+pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
+    let no_option = |text| (text, None);
+    let own = Layout::from_json(v.clone()).ok();
+    let own = |n: &str| super::unbacked::way_without(own.as_ref()?, n);
     let lost = lost_pvs(v).into_iter().map(|p| {
         format!(
             "{}: bko-holt load can't make that group again, and refuses this layout; {}; then dump and back up again",
@@ -572,25 +576,64 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
             let Some(why) = never(v, d) else {
                 let Some(why) = extended(v, d) else {
                     let (why, way) = misfit(v, d, d.get_u64_lenient("size_bytes")?)?;
-                    return Some(format!(
+                    return Some(no_option(format!(
                         "{n}: {why}: bko-holt load can't write that table on a disk of the same size, and refuses this layout there; {way}"
-                    ));
+                    )));
                 };
-                return Some(format!(
+                return Some(no_option(format!(
                     "{n}: {why}: bko-holt load refuses this layout, unless the system needs nothing on that disk and load is run by hand and told to leave it out (--leave-out-disk {n}); {NO_EXTENDED}, then dump and back up again"
-                ));
+                )));
             };
-            if let Some(clear) = clear_mbr(d) {
-                return Some(format!(
-                    "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout; {clear}, then dump and back up again"
-                ));
+            let own = own(n);
+            let refuses = format!(
+                "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout"
+            );
+            let ends = "then dump and back up again";
+            match own {
+                Some(Ok(with)) => {
+                    let text = format!("{refuses} unless told to {}", leave_together(&with));
+                    let text = match clear_mbr(d) {
+                        Some(clear) => format!("{text}; or {clear}, {ends}"),
+                        None => format!("{text}; {ELSEWHERE} (--exclude-disk {} leaves {} out)", with.join(" --exclude-disk "), if with.len() == 1 { "it" } else { "them" }),
+                    };
+                    return Some((text, Some("--leave-out-disk")));
+                }
+                Some(Err(Some(todo))) => return Some(no_option(format!("{refuses}; {todo}"))),
+                Some(Err(None)) if clear_mbr(d).is_none() => {
+                    return Some(no_option(format!("{refuses}; {IN_BACKUP}: {MOVE}, {ends}")));
+                }
+                _ => {}
             }
-            Some(format!(
-                "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); if it holds anything wanted, move that to a filesystem on a partition, or on a disk with no table; then, or if it doesn't, dump again (--exclude-disk {n} leaves it out)"
-            ))
+            if let Some(clear) = clear_mbr(d) {
+                return Some(no_option(format!("{refuses}; {clear}, {ends}")));
+            }
+            Some(no_option(format!(
+                "{refuses} unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); {ELSEWHERE} (--exclude-disk {n} leaves it out)"
+            )))
         })
-        .chain(lost)
+        .chain(lost.map(no_option))
         .collect()
+}
+
+/// What to do on the source about such a disk, in dump's words, and in load's.
+const ELSEWHERE: &str = "if it holds anything wanted, move that to a filesystem on a partition, or on a disk with no table; then, or if it doesn't, dump again";
+const MOVE: &str = "make that anew on a partition, or on a disk with no table";
+/// Why a disk of a system whose backup is its own tree stays.
+const IN_BACKUP: &str = "the backup has something of it, so it can't be left out";
+
+/// Why several of its disks can only be left out together.
+const TOGETHER: &str = "as parts of the same array, volume group, filesystem or pool are on them";
+
+/// To leave out the disks WITH, together, within a sentence.
+fn leave_together(with: &[String]) -> String {
+    let flags = with.join(" --leave-out-disk ");
+    match with {
+        [_] => format!("leave that disk out (--leave-out-disk {flags})"),
+        _ => format!(
+            "leave out {} together (--leave-out-disk {flags}), {TOGETHER}",
+            with.join(" and ")
+        ),
+    }
 }
 
 impl Builder<'_> {
@@ -666,10 +709,7 @@ impl Builder<'_> {
                 |p: &Problem| p.code == ProblemCode::Unsupported && p.str_field("disk") == Some(n);
             let written = m.partition_runs || m.target_of(n).is_none();
             let (why, anew) = match (never(v, d), extended(v, d)) {
-                (Some(why), _) => (
-                    why,
-                    "make that anew on a partition, or on a disk with no table",
-                ),
+                (Some(why), _) => (why, MOVE),
                 (None, Some(why)) if written && !m.problems.iter().any(said) => (why, NO_EXTENDED),
                 (None, None) => {
                     self.misfit_problem(d, n);
@@ -677,38 +717,43 @@ impl Builder<'_> {
                 }
                 _ => continue,
             };
-            let own = super::steamos::of(&self.layout.v).is_some()
-                || super::unbacked::own_tree(&self.layout.v).is_some();
-            let way = match leave_out(self.layout, n) {
-                // (`leave_out_disks` has its own rule there.)
-                Some(Err(need)) if !own && clear_mbr(d).is_some() => format!(
-                    "{need}, so it can't be left out: {}, then dump and back up again",
-                    clear_mbr(d).unwrap_or_default()
-                ),
-                Some(Err(need)) if !own => {
-                    format!("{need}, so it can't be left out: {anew}, then dump and back up again")
-                }
-                _ => {
-                    let at = mounted(self.layout, n);
-                    let but = if at.is_empty() {
-                        String::new()
+            let ends = "then dump and back up again";
+            // (Of the disks of a system whose backup is its own tree
+            // bko-rescue and the stick ask, by `disk_not_in_backup`.)
+            let way = match super::unbacked::way_without(self.layout, n) {
+                Some(Ok(with)) => {
+                    let those = if let [_] = &with[..] {
+                        "that disk".to_string()
                     } else {
+                        format!("those disks, {TOGETHER}")
+                    };
+                    let flags = with.join(" --leave-out-disk ");
+                    format!("give load --leave-out-disk {flags} to restore without {those}")
+                }
+                Some(Err(Some(todo))) => todo,
+                Some(Err(None)) => format!("{IN_BACKUP}: {anew}, {ends}"),
+                None => match (leave_out(self.layout, n), clear_mbr(d)) {
+                    (Some(Err(need)), Some(clear)) => {
+                        format!("{need}, so it can't be left out: {clear}, {ends}")
+                    }
+                    (Some(Err(need)), None) => {
+                        format!("{need}, so it can't be left out: {anew}, {ends}")
+                    }
+                    _ => {
+                        let at = mounted(self.layout, n);
+                        let but = if at.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (what the backup has under {} is then restored into the filesystem above)",
+                                at.join(", ")
+                            )
+                        };
                         format!(
-                            " (what the backup has under {} is then restored into the filesystem above)",
-                            at.join(", ")
+                            "give load --leave-out-disk {n} to restore without that disk{but}; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
                         )
-                    };
-                    // (Of such a system's own tree they ask about the disk,
-                    // `disk_not_in_backup`.)
-                    let by_hand = if own {
-                        ""
-                    } else {
-                        "; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
-                    };
-                    format!(
-                        "give load --leave-out-disk {n} to restore without that disk{but}{by_hand}"
-                    )
-                }
+                    }
+                },
             };
             self.coded(
                 Problem::new(

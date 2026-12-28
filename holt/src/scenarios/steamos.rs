@@ -2253,8 +2253,8 @@ fn steamos_leave_out_disk() {
     let x = Layout::from_json(x)
         .unwrap()
         .leave_out_disks(&["mmcblk0".to_string()]);
-    assert!(has(&x.problems, "a ZFS pool's vdev"), "{:?}", x.problems);
-    assert_eq!(x.layout.disks.len(), 2);
+    assert!(x.problems.is_empty(), "{:?}", x.problems);
+    assert_eq!(x.layout.disks.len(), 1);
     // The targets here: vdb blank, vdc the card itself (its table).
     let t = Tree::new("steamos-leave-out");
     t.file("/proc/self/mountinfo", "")
@@ -2414,7 +2414,7 @@ fn steamos_dump_warns_of_another_disk() {
         r[0].clone().1
     };
     assert_eq!(accept(&dump()).as_deref(), Some("--leave-out-disk"));
-    // One with a ZFS vdev load can't leave out: no option named.
+    // One with a ZFS pool goes with it: the same option.
     let cfg = Obj::new()
         .set("name", "tank")
         .set("pool_guid", 7u64)
@@ -2430,16 +2430,12 @@ fn steamos_dump_warns_of_another_disk() {
     // (The pool is refused for itself too: it isn't imported.)
     let r = super::refusals(&v);
     assert!(r.len() == 2 && r[1].0.contains("the ZFS pool tank (GUID 7) on vdb isn't imported"), "{r:?}");
-    let (text, option) = r[0].clone();
-    assert!(text.starts_with("SteamOS: disk vdb") && option.is_none(), "{text}");
-    assert!(
-        !text.contains("--leave-out-disk") && text.contains("--only-disk vda"),
-        "{text}"
-    );
+    assert!(r[0].0.starts_with("SteamOS: disk vdb") && warned(&v), "{r:?}");
+    assert!(r.iter().all(|(_, a)| a.as_deref() == Some("--leave-out-disk")), "{r:?}");
     let x = crate::load::layout::Layout::from_json(v)
         .unwrap()
         .leave_out_disks(&["vdb".to_string()]);
-    assert!(has(&x.problems, "a ZFS pool's vdev"), "{:?}", x.problems);
+    assert!(x.problems.is_empty(), "{:?}", x.problems);
 }
 
 /// A boot record's own loader, in the dump: a program on that slot's efi

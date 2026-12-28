@@ -418,6 +418,9 @@ fn lower_dirs(list: &str) -> Vec<String> {
     out
 }
 
+/// What a dump doesn't say without the fstab (`Sys::read_or_warn`).
+pub const FSTAB_SAYS: &str = "which file systems the system mounts when it starts";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FstabEntry {
     pub spec: String,

@@ -49,8 +49,6 @@ pub const TREE_DIR: &str = "/run/bko-backup/tree";
 /// Where hint mounts and datasets nothing mounts are mounted before they
 /// are bound into the tree (`HINT_DIR/N`).
 pub const HINT_DIR: &str = "/run/bko-backup/hint";
-/// The bundle's bko-holt, which runs a hint's command (decision 4).
-pub const BUNDLE_HOLT: &str = "/usr/local/lib/backotter/bko-holt";
 
 /// A dump's mount hint: `mount -t FSTYPE -o OPTIONS DEVICE DIR`, or
 /// `COMMAND` with its last word DIR.

@@ -88,7 +88,7 @@ mod linux {
         Options {
             tree: PathBuf::from("/run/bko-backup/tree"),
             hint_dir: PathBuf::from("/run/bko-backup/hint"),
-            holt: PathBuf::from("/nonexistent/bko-holt"),
+            holt: "/nonexistent/bko-holt".into(),
         }
     }
 

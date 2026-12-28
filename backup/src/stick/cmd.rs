@@ -425,7 +425,7 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    crate::run::bundle::verify(&paths.bundle)?;
+    let programs = h.open_bundle(&mut |l| rep.say(l))?;
     let id = folder(&st);
     // The stick first: no reason to reach the repository for none.
     let (s, there) = {
@@ -437,7 +437,9 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
     rep.say(&format!("stick {}", s.words()));
     let mut machine = None;
     let look = crate::run::Opening::Look;
-    let o = crate::run::open_repository(h, &st, look, &mut machine, None, &mut |l| rep.say(l))?;
+    let o = crate::run::open_repository(h, &st, &programs, look, &mut machine, None, &mut |l| {
+        rep.say(l);
+    })?;
     let there = there.as_ref().and_then(|c| {
         sequence_there(&c.body, Some(&o.repository_id)).map(|n| (c.body.as_slice(), n))
     });

@@ -33,6 +33,7 @@ a difference: Btrfs sets it itself (FS_NOCOMP_FL); --json names those paths.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import io
@@ -96,6 +97,33 @@ def xattr_kind(name: str) -> str:
     if name.startswith("trusted."):
         return "trusted-xattr"
     return "other-xattr"
+
+
+# Recorded for an extended attribute that is listed but can't be read, with the
+# error's name behind it: hex like any value, as the records' readers expect.
+UNREADABLE = b"\0fsmeta: unreadable: ".hex()
+
+
+def xattrs(path: str) -> dict[str, str]:
+    """Every extended attribute's value in hex, or its read error (UNREADABLE);
+    a list that can't be read has its error under "(list)"."""
+    out: dict[str, str] = {}
+
+    def unreadable(name: str, err: OSError) -> None:
+        out[name] = UNREADABLE + errno.errorcode.get(err.errno, str(err.errno)).encode().hex()
+
+    try:
+        for n in sorted(os.listxattr(path, follow_symlinks=False)):
+            try:
+                out[n] = os.getxattr(path, n, follow_symlinks=False).hex()
+            except OSError as err:
+                # Gone since it was listed: as if it had never been there.
+                if err.errno != errno.ENODATA or n in os.listxattr(path, follow_symlinks=False):
+                    unreadable(n, err)
+    except OSError as err:
+        if err.errno != errno.ENOTSUP:          # a file system without any
+            unreadable("(list)", err)
+    return out
 
 
 def inode_flags(path: str, is_dir: bool) -> int | None:
@@ -323,11 +351,7 @@ def record(root: str, skip: list[str] = ()) -> dict[str, dict]:
                 e["target"] = os.readlink(path)
             elif kind in ("chardev", "blockdev"):
                 e["rdev"] = [os.major(st.st_rdev), os.minor(st.st_rdev)]
-            try:
-                e["xattrs"] = {n: os.getxattr(path, n, follow_symlinks=False).hex()
-                               for n in sorted(os.listxattr(path, follow_symlinks=False))}
-            except OSError:
-                e["xattrs"] = {}
+            e["xattrs"] = xattrs(path)
             if kind in ("file", "dir"):
                 e["flags"] = inode_flags(path, kind == "dir")
                 if st.st_dev not in btrfs:
@@ -440,12 +464,17 @@ def differences(before: dict[str, dict], after: dict[str, dict]) -> dict[str, li
             note("hard links", path)
         bx, ax = b["xattrs"], a["xattrs"]
         for name in sorted(bx.keys() | ax.keys()):
-            if xattr_value(bx, name) != xattr_value(ax, name):
+            v = xattr_value(bx, name)
+            # Unreadable on both sides differs too: nothing shows the values agree.
+            if v != xattr_value(ax, name) or (v or "").startswith(UNREADABLE):
                 note(xattr_kind(name), path)
         bf, af = b.get("flags"), a.get("flags")
         if bf is not None and af is not None and (bf ^ af) & ~FLAGS_FS_INTERNAL and not btrfs_nocomp(b, a):
             note("inode flags", path)
-        if b.get("projid") and b.get("projid") != a.get("projid"):
+        # An ID gained counts too, but where the source's is unknown (None: its
+        # file system has none, or an older record); 0 and none are the same.
+        bp, ap = b.get("projid"), a.get("projid")
+        if bp is not None and bp != (ap or 0):
             note("project ID", path)
         # Like the inode flags: only where both sides have them (a restore
         # onto another file system than ZFS warns that it can't set them).

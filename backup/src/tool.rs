@@ -6,6 +6,7 @@
 //! (rustic/exec.rs).  They run in the tool's mount namespace, so a mount
 //! one makes is the tool's alone.
 
+use crate::program::Program;
 use crate::rustic::exec::{self, Call, End};
 use crate::rustic::redact::Redactor;
 use std::path::{Path, PathBuf};
@@ -56,7 +57,7 @@ impl Out {
 /// # Errors
 ///
 /// It couldn't be started.
-pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String> {
+pub fn run(exe: &Program, args: &[String], timeout: Duration) -> Result<Out, String> {
     run_stoppable(exe, args, &[], timeout, None)
 }
 
@@ -68,7 +69,7 @@ pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String
 ///
 /// It couldn't be started.
 pub fn run_stoppable(
-    exe: &Path,
+    exe: &Program,
     args: &[String],
     more: &[(&str, &str)],
     timeout: Duration,
@@ -87,11 +88,11 @@ pub fn run_stoppable(
 pub fn system_term_only(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
     let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
     let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    run_with(&exe, &args, &[], timeout, None, false)
+    run_with(&exe.into(), &args, &[], timeout, None, false)
 }
 
 fn run_with(
-    exe: &Path,
+    exe: &Program,
     args: &[String],
     more: &[(&str, &str)],
     timeout: Duration,
@@ -122,7 +123,7 @@ fn run_with(
         },
         &mut |_| {},
     )
-    .map_err(|e| format!("{}: {e}", exe.display()))?;
+    .map_err(|e| format!("{}: {e}", exe.name().display()))?;
     Ok(Out {
         end: ran.end,
         stdout: String::from_utf8_lossy(&ran.stdout).into_owned(),
@@ -138,7 +139,7 @@ fn run_with(
 pub fn system(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
     let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
     let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    run(&exe, &args, timeout)
+    run(&exe.into(), &args, timeout)
 }
 
 /// The command line as said: `NAME ARG...`.
@@ -159,7 +160,7 @@ mod tests {
             return;
         };
         let o = run(
-            &sh,
+            &sh.into(),
             &["-c".into(), "echo $PATH; echo oops >&2; exit 3".into()],
             Duration::from_secs(10),
         )

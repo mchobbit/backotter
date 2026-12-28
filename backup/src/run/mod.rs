@@ -55,6 +55,7 @@ pub mod check;
 pub mod decide;
 pub mod forget;
 pub mod owed;
+pub mod place;
 pub mod prune;
 pub mod report;
 
@@ -64,6 +65,7 @@ pub mod live;
 use crate::config::Target;
 use crate::exit::{Exit, Stop};
 use crate::installid::{self, InstallId};
+use crate::program::Program;
 use crate::rustic::local::{Drive, LocalDrive};
 use crate::rustic::{AddFile, Backup, Cache, Dumped, Glob, Repo, Rustic, Snapshot, TagChange};
 use crate::snap;
@@ -72,13 +74,12 @@ use crate::store::{self, Machine, Store};
 use crate::system;
 use crate::tree::{self, Plan, Setup};
 use bko_holt::json::Value;
+use bundle::Programs;
 use decide::{NewestSystem, Verdict};
 use report::Report;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-/// Where the bundle is installed (decision 4, open question 2).
-pub const BUNDLE: &str = "/usr/local/lib/backotter";
 /// rustic-bko's cache (Targets): its contents left out of the backup.
 pub const CACHE: &str = "/var/cache/backotter/rustic";
 /// The post hooks a killed run left (Hooks; build step BB9).
@@ -97,6 +98,8 @@ pub const HEADER_MAX: u64 = 64 << 20;
 pub struct Paths {
     pub state: PathBuf,
     pub logs: PathBuf,
+    /// The bundle's folder: the tarball's (place.rs), where setup installs
+    /// it; a machine's command may be of the package's (`open_bundle`).
     pub bundle: PathBuf,
     pub cache: PathBuf,
     /// The run's private folder, in RAM (`/run/bko-backup/work`): the
@@ -115,7 +118,7 @@ impl Paths {
         Paths {
             state: state::STATE_DIR.into(),
             logs: store::LOG_DIR.into(),
-            bundle: BUNDLE.into(),
+            bundle: place::LOCAL.into(),
             cache: CACHE.into(),
             work: Path::new(crate::ns::RUN_DIR).join("work"),
             pin: Path::new(crate::ns::RUN_DIR).join("machine"),
@@ -123,12 +126,10 @@ impl Paths {
         }
     }
 
+    /// The bundle's rustic-bko, by its path.  A command starts neither
+    /// program so, but its checked copy (`Host::open_bundle`).
     pub fn rustic(&self) -> PathBuf {
         self.bundle.join(bundle::RUSTIC)
-    }
-
-    pub fn holt(&self) -> PathBuf {
-        self.bundle.join(bundle::HOLT)
     }
 }
 
@@ -194,6 +195,21 @@ pub trait Host {
     fn sweep(&mut self, dry: bool, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
         let _ = (dry, say);
         Ok(())
+    }
+    /// The bundle checked, its programs copied for the whole command
+    /// (`bundle::open`): the machine's is of the folder its own program is
+    /// in (place.rs), and it keeps them for its mounts (`build_tree`,
+    /// `take_views`), so this comes before those.
+    ///
+    /// # Errors
+    ///
+    /// Exit 1: the bundle isn't whole.  Exit 3: two are installed, and
+    /// neither is this program's.  Exit 4: it was replaced since this
+    /// command started.
+    fn open_bundle(&mut self, say: &mut dyn FnMut(&str)) -> Result<Programs, Stop> {
+        let _ = say;
+        let p = self.paths();
+        bundle::open(&p.bundle, &p.work)
     }
     /// Step 5: the databases running (Consistency model, Databases), for
     /// the warning of those no hook covers.
@@ -445,6 +461,36 @@ fn stopped(h: &dyn Host) -> Result<(), Stop> {
     }
 }
 
+/// The run put off: BUSY at work (`Host::busy`), and what that made fail,
+/// if anything did.
+fn too_busy(busy: &[String], failed: Option<&Stop>) -> Stop {
+    let failed = failed.map_or_else(String::new, |e| format!(" ({})", e.text));
+    Stop::new(
+        Exit::Deferred,
+        "busy",
+        format!(
+            "the system is busy: {}{failed}; the timer tries again",
+            busy.join("; ")
+        ),
+    )
+}
+
+/// Step 1's bundle.  A package manager that is upgrading it leaves it
+/// replaced in part for a moment, which fails its check: the run is then
+/// put off, as for any package manager at work.  One found idle right after
+/// has just ended, so the check is made once more, and that one counts.
+fn run_bundle(h: &mut dyn Host, rep: &mut Report) -> Result<Programs, Stop> {
+    let e = match h.open_bundle(&mut |l| rep.say(l)) {
+        Err(e) if e.exit == Exit::Failed => e,
+        done => return done,
+    };
+    let busy = h.busy();
+    if !busy.is_empty() {
+        return Err(too_busy(&busy, Some(&e)));
+    }
+    h.open_bundle(&mut |l| rep.say(l))
+}
+
 /// Why the dump gave no layout, E: a signal, or what it says.
 fn dump_failed(h: &dyn Host, e: &bko_holt::DumpError) -> Stop {
     let stop = |()| decide::dump_stop(e.code, &e.message);
@@ -617,6 +663,8 @@ pub(crate) enum HoltRepo {
 /// The repository opened, checked, and its snapshots.
 pub(crate) struct Opened {
     pub r: Rustic,
+    /// The bundle's programs, `r`'s among them.
+    pub programs: Programs,
     pub repository_id: String,
     pub snaps: Vec<Snapshot>,
     /// The newest snapshot's own system.json, when it has one: the newest
@@ -648,7 +696,8 @@ pub(crate) enum Opening {
 
 /// Run step 1's target and repository: mounted (a local drive) or reached
 /// (a REST server), opened with the password, its ID setup's, its newest
-/// snapshot this machine's.  M receives the machine's folder.
+/// snapshot this machine's.  PROGRAMS are the bundle's, as checked.  M
+/// receives the machine's folder.
 #[allow(
     clippy::too_many_lines,
     reason = "Run step 1's target and repository, check by check"
@@ -656,6 +705,7 @@ pub(crate) enum Opening {
 pub(crate) fn open_repository(
     h: &mut dyn Host,
     st: &State,
+    programs: &Programs,
     opening: Opening,
     machine: &mut Option<Machine>,
     rustic_log: Option<std::fs::File>,
@@ -763,8 +813,14 @@ pub(crate) fn open_repository(
         Repo::Local(p) => Some(h.drive(p)),
         Repo::Rest(_) | Repo::RestLogin(_) => None,
     };
-    let mut r = Rustic::new(paths.rustic(), &paths.work, st.password_file(), repo, cache)
-        .map_err(|e| failed("rustic", e))?;
+    let mut r = Rustic::new(
+        programs.rustic.clone(),
+        &paths.work,
+        st.password_file(),
+        repo,
+        cache,
+    )
+    .map_err(|e| failed("rustic", e))?;
     if let Some(d) = drive {
         r.on_drive(d);
     }
@@ -883,6 +939,7 @@ pub(crate) fn open_repository(
     decide::install_id_check(&newest, &st.install_id)?;
     Ok(Opened {
         r,
+        programs: programs.clone(),
         repository_id: cfg.id,
         snaps,
         newest_doc,
@@ -980,10 +1037,11 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         ));
     }
     st.excludes_ok()?;
-    bundle::verify(&paths.bundle)?;
+    let programs = run_bundle(h, rep)?;
     let mut opened = open_repository(
         h,
         &st,
+        &programs,
         Opening::Run { dry },
         &mut ctx.machine,
         rlog,
@@ -993,14 +1051,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     // off. Alternative: go on, or hold the package manager. User, 2026-12-14.
     let busy = h.busy();
     if !busy.is_empty() {
-        return Err(Stop::new(
-            Exit::Deferred,
-            "busy",
-            format!(
-                "the system is busy: {}; the timer tries again",
-                busy.join("; ")
-            ),
-        ));
+        return Err(too_busy(&busy, None));
     }
     stopped(h)?;
     // 2. Hold awake.
@@ -2342,8 +2393,9 @@ fn readback(
         HoltRepo::Arg(r) => ["--repo".to_string(), r.clone()],
         HoltRepo::RestUrl(f) => ["--repo-file".to_string(), copy(f, state::REST_URL)?],
     };
-    let holt = paths.holt();
-    let archiver = paths.rustic();
+    // The checked copies: bko-holt starts the archiver by the path it is
+    // given, which must be the program checked too.
+    let Programs { holt, rustic, .. } = o.programs.clone();
     let sysid = system::system_id(&st.install_id);
     let common = || -> Vec<String> {
         vec![
@@ -2354,7 +2406,7 @@ fn readback(
             "--snapshot".into(),
             id.clone(),
             "--archiver".into(),
-            archiver.display().to_string(),
+            rustic.start().display().to_string(),
             "--json".into(),
         ]
     };
@@ -2403,7 +2455,7 @@ fn readback(
 
 /// One bko-holt read-back call: it must exit 0.
 fn holt_call(
-    holt: &Path,
+    holt: &Program,
     args: &[String],
     stop: Option<&AtomicBool>,
     rep: &mut Report,

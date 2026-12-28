@@ -43,6 +43,7 @@ const MAX_SUGGESTIONS: usize = 4;
 
 /// The 2048 words, in the list's (alphabetical) order.
 fn list() -> &'static [&'static str] {
+    // autoreviewed: original kept
     static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
     LIST.get_or_init(|| {
         let v: Vec<&'static str> = LIST_TEXT.lines().collect();
@@ -146,6 +147,7 @@ pub struct Unknown {
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // autoreviewed: original kept
         match self {
             Self::Unknown { words, count } => {
                 for (n, u) in words.iter().enumerate() {
@@ -184,6 +186,7 @@ impl fmt::Display for Problem {
 /// Without the words: their positions and how many suggestions.
 impl fmt::Debug for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // autoreviewed: original kept
         match self {
             Self::Unknown { words, count } => f
                 .debug_struct("Unknown")
@@ -198,6 +201,7 @@ impl fmt::Debug for Problem {
 
 impl Drop for Unknown {
     fn drop(&mut self) {
+        // autoreviewed: original kept
         let n = self.typed.len();
         zeroize_string(&mut self.typed);
         #[cfg(test)]
@@ -258,6 +262,7 @@ pub(crate) const RANDOM_DEVICE: &str = "/dev/urandom";
 /// chroot's /dev, say) is refused, and so are 16 equal bytes: a broken source
 /// such as /dev/zero in its place, not chance (one in 2^120).
 pub(crate) fn random_bytes(path: &str) -> Result<[u8; 16], String> {
+    // autoreviewed: original kept
     use std::io::Read;
     let mut f = std::fs::File::open(path)
         .map_err(|e| format!("can't open {path}, the system's random source: {e}"))?;
@@ -284,6 +289,7 @@ pub(crate) fn random_bytes(path: &str) -> Result<[u8; 16], String> {
 /// The words for ENTROPY, as BIP39 makes a 12-word mnemonic: its 128 bits,
 /// then the first 4 bits of its SHA-256, read 11 bits a word.
 pub fn from_entropy(entropy: &[u8; 16]) -> Words {
+    // autoreviewed: original kept
     let mut bits = [0u8; 17];
     bits[..16].copy_from_slice(entropy);
     bits[16] = checksum(entropy) << 4;
@@ -302,6 +308,7 @@ pub fn from_entropy(entropy: &[u8; 16]) -> Words {
 /// The 128 bits twelve word numbers hold, and whether the checksum they
 /// carry (the last word's last 4 bits) is the right one.
 fn decode(w: &[u16; COUNT]) -> ([u8; 16], bool) {
+    // autoreviewed: original kept
     let mut bits = [0u8; 17];
     for (i, &x) in w.iter().enumerate() {
         for b in 0..11 {
@@ -338,6 +345,7 @@ fn checksum(entropy: &[u8; 16]) -> u8 {
 /// is act, not action).  Numbers typed before the words, as the paper they
 /// were written on has them ("1.", "2)", "3:", "4"), are left out.
 pub fn check(text: &str) -> Result<Words, Problem> {
+    // autoreviewed: original kept
     let mut found: Vec<u16> = Vec::new();
     let mut unknown: Vec<Unknown> = Vec::new();
     for t in typed(text) {
@@ -424,6 +432,7 @@ fn is_number(t: &str) -> bool {
 /// begins when it's 4 letters or more (BIP39's words differ in their first
 /// 4 letters, so 4 are always enough to tell them apart).
 fn lookup(t: &str) -> Option<u16> {
+    // autoreviewed: original kept
     let l = list();
     match l.binary_search(&t) {
         Ok(i) => Some(i as u16),
@@ -449,6 +458,7 @@ fn near(t: &str) -> Vec<&'static str> {
 
 /// `near`'s work, T's letters TC given.
 fn near_letters(t: &str, tc: &[char]) -> Vec<&'static str> {
+    // autoreviewed: original kept
     fn add(out: &mut Vec<&'static str>, w: &'static str) {
         if !out.contains(&w) {
             out.push(w);
@@ -498,6 +508,7 @@ fn near_letters(t: &str, tc: &[char]) -> Vec<&'static str> {
 /// Whether A and B are a letter apart: one changed, missing or extra, or
 /// two neighbours swapped.
 fn ed1<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    // autoreviewed: original kept
     if a == b {
         return false;
     }
@@ -577,6 +588,7 @@ mod tests {
 
     /// Fixed "random" entropies (splitmix64 from SEED), the same every run.
     fn entropies(seed: u64, n: usize) -> Vec<[u8; 16]> {
+        // autoreviewed: original kept
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -607,6 +619,7 @@ mod tests {
     /// fetched 2026-11-19), and has what `check()` counts on.
     #[test]
     fn the_list_is_bip39s() {
+        // autoreviewed: original kept
         assert_eq!(
             crate::bytes::sha256_hex(LIST_TEXT.as_bytes()),
             "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
@@ -649,6 +662,7 @@ mod tests {
     /// of the same words abbreviated, shouted and spread out.
     #[test]
     fn round_trips() {
+        // autoreviewed: original kept
         let mut all = entropies(1, 2000);
         all.push([0; 16]);
         all.push([0xff; 16]);
@@ -695,6 +709,7 @@ mod tests {
 
     #[test]
     fn abbreviations() {
+        // autoreviewed: original kept
         let w = from_entropy(&[0; 16]);
         assert_eq!(
             check("aban aban aban aban aban aban aban aban aban aban aban abou"),
@@ -729,6 +744,7 @@ mod tests {
 
     #[test]
     fn case_spacing_and_numbers() {
+        // autoreviewed: original kept
         let w = from_entropy(&hex16(VECTORS[5].0));
         for text in [
             "SCHEME SPOT PHOTO CARD BABY MOUNTAIN DEVICE KICK CRADLE PACT JOIN BORROW",
@@ -756,6 +772,7 @@ mod tests {
 
     #[test]
     fn wrong_count() {
+        // autoreviewed: original kept
         assert_eq!(check(""), Err(Problem::Count(0)));
         assert_eq!(check(" \n\t, "), Err(Problem::Count(0)));
         assert_eq!(check("1. 2. 3."), Err(Problem::Count(0)));
@@ -786,6 +803,7 @@ mod tests {
 
     #[test]
     fn unknown_words_by_position() {
+        // autoreviewed: original kept
         // Words 3 and 7 wrong, counted after the numbers are left out.
         let (u, count) = unknown(check(
             "1. ozone 2. drill 3. grabb 4. fiber curtain grace xq thank cruise elder eight picnic",
@@ -864,6 +882,7 @@ mod tests {
     /// rules (in Python, over the same list) gave them.
     #[test]
     fn suggestions() {
+        // autoreviewed: original kept
         let cases: [(&str, &[&str]); 17] = [
             ("acts", &["act", "action", "actor", "actress"]),
             ("cst", &["cat", "cost"]),
@@ -920,6 +939,7 @@ mod tests {
 
     #[test]
     fn checksum_mismatch() {
+        // autoreviewed: original kept
         // Twelve words of the list whose checksum is wrong (all zeros need
         // "about" last).
         assert_eq!(check(&["abandon"; 12].join(" ")), Err(Problem::Checksum));
@@ -955,6 +975,7 @@ mod tests {
     /// 3. Any other word in its place: the checksum catches about 15 in 16.
     #[test]
     fn one_wrong_word() {
+        // autoreviewed: original kept
         let l = list();
         // 1.: the last word's 15 neighbours.
         let mut phrases: Vec<[u8; 16]> = VECTORS.iter().map(|(h, _)| hex16(h)).collect();
@@ -1069,6 +1090,7 @@ mod tests {
 
     #[test]
     fn password_is_the_canonical_form() {
+        // autoreviewed: original kept
         let w = check("  ZOO zoo Zoo zoo zoo zoo zoo zoo zoo zoo zoo WRON \n").unwrap();
         assert_eq!(
             password(&w),
@@ -1083,6 +1105,7 @@ mod tests {
 
     #[test]
     fn secrets_stay_out_of_debug() {
+        // autoreviewed: original kept
         let w = from_entropy(&[0; 16]);
         assert_eq!(format!("{w:?}"), "Words(12, not shown)");
         let p = check("abandon abandon abndon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap_err();
@@ -1108,6 +1131,7 @@ mod tests {
 
     #[test]
     fn random_source_refusals() {
+        // autoreviewed: original kept
         assert!(
             random_bytes("/no/such/random")
                 .unwrap_err()
@@ -1134,6 +1158,7 @@ mod tests {
 
     #[test]
     fn wipe_zeroes_every_width() {
+        // autoreviewed: original kept
         let mut b = [0x5au8; 17];
         let mut h = [0xffffu16; 12];
         let mut w = [u32::MAX; 64];

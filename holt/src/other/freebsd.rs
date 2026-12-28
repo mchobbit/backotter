@@ -488,6 +488,27 @@ pub fn geom_disks(conftxt: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
+/// The provider that the GEOM label NAME (gpt/zfs0, label/tank, diskid/DISK-Xp3;
+/// with .eli, the GELI on it) is another name of, in the tree
+/// `kern.geom.conftxt` prints: the first above it that is no label.
+pub(crate) fn under_label(conftxt: &str, name: &str) -> Option<String> {
+    let (bare, eli) = name.strip_suffix(".eli").map_or((name, ""), |n| (n, ".eli"));
+    let mut above: Vec<(usize, &str, &str)> = Vec::new();
+    for l in conftxt.lines() {
+        let mut w = l.split_whitespace();
+        let (Some(depth), Some(class), Some(n)) = (w.next().and_then(|d| d.parse().ok()), w.next(), w.next()) else {
+            continue;
+        };
+        above.retain(|(d, ..)| *d < depth);
+        if n == bare && class == "LABEL" {
+            let (.., on) = above.iter().rev().find(|(_, c, _)| *c != "LABEL")?;
+            return Some(format!("{on}{eli}"));
+        }
+        above.push((depth, class, n));
+    }
+    None
+}
+
 /// A disk as `resolve` takes it: the disk, its partitions, its GEOM
 /// labels.
 type ReadDisk = (RawDisk, Vec<Found>, Vec<(String, String)>);

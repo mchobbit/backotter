@@ -255,6 +255,17 @@ pub fn imported_pools(
         return Ok(Vec::new());
     }
     let status = ask(&["status", "-P"])?;
+    // FreeBSD: a vdev may go by a label (/dev/gpt/zfs0, /dev/label/tank),
+    // which is no link to what it is on.
+    let geom = match fam {
+        Some(crate::other::Family::FreeBsd) if loaded => sys.run("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let device = |p: &String| {
+        p.strip_prefix("/dev/")
+            .and_then(|n| crate::other::freebsd::under_label(&geom, n))
+            .unwrap_or_else(|| resolve_name(sys, p))
+    };
     Ok(parse_zpool_status(&status)
         .into_iter()
         .map(|(name, paths)| ImportedPool {
@@ -262,7 +273,7 @@ pub fn imported_pools(
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map_or_else(|| "-".into(), |(_, a)| a.clone()),
-            devices: paths.iter().map(|p| resolve_name(sys, p)).collect(),
+            devices: paths.iter().map(device).collect(),
             name,
         })
         .collect())
@@ -5277,6 +5288,24 @@ mod tests {
             }
             .is_ours(&["rpool".into()], "/mnt/bko-target")
         );
+    }
+
+    /// BSD night Z: a pool just made on /dev/label/glab was taken for another
+    /// of its name ("assemble ran, but the disks don't show it done: partly
+    /// done (missing: pool gla_bko)").
+    #[test]
+    fn a_freebsd_pool_on_a_label_is_on_the_partition_below() {
+        let t = tree();
+        t.file("/dev/zfs", "");
+        let status = "  pool: gla\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\tgla  ONLINE\n\t  /dev/label/glab  ONLINE\n\t  /dev/gpt/a.eli  ONLINE\n\t  /dev/vtbd4p3  ONLINE\n";
+        let conf = "0 DISK vtbd4 1073741824 512 hd 16 sc 63\n1 PART vtbd4p1 400 512 i 1\n2 LABEL label/glab 400 512 i 0\n2 LABEL gpt/other 400 512 i 0\n1 PART vtbd4p2 400 512 i 2\n2 LABEL gpt/a 400 512 i 0\n3 ELI gpt/a.eli 400 512\n1 PART vtbd4p3 400 512 i 3\n";
+        let r = FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "gla\t/mnt/bko-target\n")
+            .with("zpool status -P", status)
+            .with("sysctl -n kern.geom.conftxt", conf);
+        let s = Sys::new(t.root(), Box::new(r), false);
+        let on = |f| imported_pools(f, &s).unwrap().remove(0).devices;
+        assert_eq!(on(Some(crate::other::Family::FreeBsd)), ["vtbd4p1", "vtbd4p2.eli", "vtbd4p3"]);
     }
 
     #[test]

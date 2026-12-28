@@ -467,81 +467,76 @@ pub fn system_id(id: &InstallId) -> String {
 }
 
 /// RFC 4122's version 5 UUID of NAME in namespace NS (Python's
-/// `uuid.uuid5`).
+/// `uuid.uuid5`): the first 16 bytes of a SHA-1, with the version (5) and
+/// the variant (binary 10) written over their top bits.
 pub fn uuid5(ns: &[u8; 16], name: &[u8]) -> String {
-    let mut data = ns.to_vec();
-    data.extend_from_slice(name);
-    let h = sha1(&data);
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&h[..16]);
-    b[6] = (b[6] & 0x0f) | 0x50;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let mut x = String::with_capacity(32);
-    for c in b {
-        let _ = write!(x, "{c:02x}");
+    // autorewritten
+    let mut hash = sha1(&[ns, name].concat());
+    hash[6] = 0x50 | (hash[6] & 0x0f);
+    hash[8] = 0x80 | (hash[8] & 0x3f);
+
+    let mut uuid = String::with_capacity(36);
+    for (i, byte) in hash[..16].iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            uuid.push('-');
+        }
+        let _ = write!(uuid, "{byte:02x}");
     }
-    format!(
-        "{}-{}-{}-{}-{}",
-        &x[0..8],
-        &x[8..12],
-        &x[12..16],
-        &x[16..20],
-        &x[20..32]
-    )
+    uuid
 }
 
 /// SHA-1 of DATA (FIPS 180-4), for `uuid5` alone.
 #[allow(clippy::many_single_char_names, reason = "FIPS 180-4's names")]
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
+    // autorewritten
+    // The message ends in a 1 bit, zeros, and DATA's length in bits as the
+    // last 8 bytes of a 64-byte block.
+    let bits = (data.len() as u64).wrapping_mul(8);
+    let mut message = data.to_vec();
+    message.push(0x80);
+    message.resize((message.len() + 8).next_multiple_of(64) - 8, 0);
+    message.extend_from_slice(&bits.to_be_bytes());
+
+    let mut hash: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
         0x98BA_DCFE,
         0x1032_5476,
         0xC3D2_E1F0,
     ];
-    let mut msg = data.to_vec();
-    let bits = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    for block in msg.chunks_exact(64) {
+    for block in message.chunks_exact(64) {
         let mut w = [0u32; 80];
-        for (t, word) in block.chunks_exact(4).enumerate() {
-            w[t] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (word, b) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         }
         for t in 16..80 {
             w[t] = (w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16]).rotate_left(1);
         }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (t, wt) in w.iter().enumerate() {
+
+        let [mut a, mut b, mut c, mut d, mut e] = hash;
+        for (t, word) in w.iter().enumerate() {
             let (f, k) = match t {
                 0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
                 20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
                 _ => (b ^ c ^ d, 0xCA62_C1D6),
             };
-            let tmp = a
+            let mixed = a
                 .rotate_left(5)
                 .wrapping_add(f)
                 .wrapping_add(e)
                 .wrapping_add(k)
-                .wrapping_add(*wt);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = tmp;
+                .wrapping_add(*word);
+            (a, b, c, d, e) = (mixed, a, b.rotate_left(30), c, d);
         }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
-            *x = x.wrapping_add(y);
+        for (sum, x) in hash.iter_mut().zip([a, b, c, d, e]) {
+            *sum = sum.wrapping_add(x);
         }
     }
-    let mut out = [0u8; 20];
-    for (o, x) in out.chunks_exact_mut(4).zip(h) {
-        o.copy_from_slice(&x.to_be_bytes());
+
+    let mut out = [0; 20];
+    for (bytes, word) in out.chunks_exact_mut(4).zip(hash) {
+        bytes.copy_from_slice(&word.to_be_bytes());
     }
     out
 }

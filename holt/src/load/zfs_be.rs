@@ -146,6 +146,8 @@ pub(crate) fn quota_cmd(prop: &str, n: &str, here: &str) -> Cmd {
         .why(format!("the source's {prop}, once the files are there: they can take more room here than there"))
 }
 
+const DEFAULTS: &str = r#"d=$1; shift; zfs set "$@" "$d" || printf '%s\n' "warning: $d didn't get the source's default quotas, which a ZFS before 2.4 doesn't know: $*" >&2"#;
+
 const QUOTA: &str = r#"zfs set "$1" "$2" || printf '%s\n' "warning: $2 has no $3 now: the source's, $4, is less than its files take here, as they were written anew with its settings of today. To set one, choose a bigger size: zfs set $3=SIZE '$2'" >&2"#;
 
 /// What dump and load say of an imported pool P whose file systems, those of
@@ -197,11 +199,6 @@ pub(crate) fn rule_cmds(ds: &Value, here: &str) -> Vec<Cmd> {
             }
         }
     }
-    for q in list("default_quotas") {
-        if let Some((p, n)) = s(&q, "property").filter(|p| p.starts_with("default")).zip(num(&q, "value")) {
-            sets.push(format!("{p}={n}"));
-        }
-    }
     let mut out: Vec<Cmd> = Vec::new();
     // (A few at a time: a server's home directories can have thousands.)
     for some in sets.chunks(100) {
@@ -212,6 +209,19 @@ pub(crate) fn rule_cmds(ds: &Value, here: &str) -> Vec<Cmd> {
     }
     if let Some(c) = out.first_mut() {
         c.why = Some("the source's quotas for users, groups and projects, by number; now, so that the restore's own writes didn't count".into());
+    }
+    // (By themselves: a ZFS before 2.4 refuses them, and all that is set with
+    // them.)
+    let defaults = list("default_quotas");
+    let defaults: Vec<String> = defaults
+        .iter()
+        .filter_map(|q| s(q, "property").filter(|p| p.starts_with("default")).zip(num(q, "value")))
+        .map(|(p, n)| format!("{p}={n}"))
+        .collect();
+    if !defaults.is_empty() {
+        let mut a = vec![here];
+        a.extend(defaults.iter().map(String::as_str));
+        out.push(Cmd::script(DEFAULTS, &a).warns().why("the source's default quotas (ZFS 2.4)"));
     }
     let mut allows: Vec<(bool, Cmd)> = Vec::new();
     for r in list("allow") {

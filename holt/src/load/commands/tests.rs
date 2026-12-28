@@ -25508,7 +25508,10 @@ fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
     d.put("default_quotas", crate::json::parse(r#"[{"property": "defaultuserquota", "value": 700}]"#).unwrap());
     let b = freebsd_plan(&v);
     let w = words(&b, Stage::Boot);
-    assert_eq!(w.matches("zfs set userquota@1500=9 defaultuserquota=700 zroot\n").count(), 1, "{w}");
+    assert_eq!(w.matches("zfs set userquota@1500=9 zroot\n").count(), 1, "{w}");
+    // By itself, and no more than a warning where ZFS doesn't know it.
+    let c: Vec<_> = b.stage(Stage::Boot).iter().filter(|c| c.argv.iter().any(|a| a == "defaultuserquota=700")).collect();
+    assert!(c.len() == 1 && c[0].warns && c[0].argv.iter().any(|a| a.contains("|| printf")), "{c:?}");
     assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 

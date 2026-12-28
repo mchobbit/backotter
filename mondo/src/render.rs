@@ -151,7 +151,9 @@ fn room(out: &mut dyn Write, fills: &[Fill]) -> io::Result<()> {
     Ok(())
 }
 
+/// How it ended.
 fn verdict(run: &Run<'_>) -> String {
+    // autorewritten
     if let Some(why) = run.stopped {
         return format!(
             "Stopped: {}.  The rest wasn't tried, and the target can't be used as it is: make \
@@ -162,7 +164,8 @@ fn verdict(run: &Run<'_>) -> String {
     if run.command == "check" {
         return checked(run);
     }
-    match (run.dry_run, run.exit != EXIT_INCOMPLETE) {
+    let whole = run.exit != EXIT_INCOMPLETE;
+    match (run.dry_run, whole) {
         (true, true) => "Dry run: nothing was written.  The restore could start.",
         (true, false) => {
             "Dry run: nothing was written.  The restore could start, but the backup isn't whole."
@@ -178,8 +181,10 @@ fn verdict(run: &Run<'_>) -> String {
 /// What `check` found.  With a layout a line for each of its two questions: they have
 /// nothing to do with each other, and most backups lack something.
 fn checked(run: &Run<'_>) -> String {
+    // autorewritten
+    // Not by `run.exit`: where the files don't fit, it says only that.
     let whole = run.report.exit() != EXIT_INCOMPLETE;
-    let Some(all) = run.room else {
+    let Some(fills) = run.room else {
         return if whole {
             "No damage found in the backup."
         } else {
@@ -192,13 +197,13 @@ fn checked(run: &Run<'_>) -> String {
     } else {
         "something is damaged or missing: see above"
     };
-    let has = |fits| all.iter().any(|f| f.fits() == fits);
-    let room = if has(Fits::No) {
-        "the files DON'T FIT on the layout's file systems.  What to do is above"
-    } else if has(Fits::Unsure) {
-        "it ISN'T CERTAIN that the files fit on the layout's file systems.  What to do is above"
-    } else {
-        "the files fit on the layout's file systems"
+    let worst = fills.iter().map(Fill::fits).max();
+    let room = match worst.unwrap_or(Fits::Yes) {
+        Fits::Yes => "the files fit on the layout's file systems",
+        Fits::Unsure => {
+            "it ISN'T CERTAIN that the files fit on the layout's file systems.  What to do is above"
+        }
+        Fits::No => "the files DON'T FIT on the layout's file systems.  What to do is above",
     };
     format!("Backup: {backup}.\nRoom: {room}.")
 }

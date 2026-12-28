@@ -867,6 +867,24 @@ mod tests {
         assert!(!b.stage(Stage::Boot).iter().any(|c| c.shell().contains("*.efi")));
     }
 
+    /// A mistyped target isn't put down to the backup's fstab as well.
+    #[test]
+    fn a_source_disk_without_a_target_is_no_fstab_without_a_root() {
+        let l = Layout::from_json(corpus("hardenedbsd15")).unwrap();
+        let o = match parse_args(&["l.json".to_string()]) {
+            Ok(Parsed::Run(o)) => o,
+            _ => panic!(),
+        };
+        let mut m = Mapping::default();
+        m.problems.push("--map vtbd0=vtbd9: no whole disk vtbd9 here".to_string());
+        let said = |m: &Mapping| commands::build(&l, &o, m).problems.join("\n");
+        let p = said(&m);
+        assert!(p.contains("/ can't be restored while a disk of the source has no target"), "{p}");
+        assert!(!p.contains("nothing in fstab"), "{p}");
+        // Still a problem, whatever the mapping says.
+        assert!(said(&Mapping::default()).contains("nothing in fstab"));
+    }
+
     /// No dump there is says anything of its boot areas.
     #[test]
     fn a_whole_dump_says_nothing() {

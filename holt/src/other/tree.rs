@@ -248,51 +248,13 @@ pub(crate) fn zfs_enabled(sys: &Sys) -> bool {
         .is_some_and(|v| ["yes", "true", "on", "1"].contains(&v.to_ascii_lowercase().as_str()))
 }
 
-/// What the loader's files set the variable K to: loader.conf, then the .conf
-/// files of `loader_conf_dirs`, then loader.conf.local, the last one that sets
-/// it (/boot/lua/config.lua).  /boot may be a file system of its own: ask
-/// once all are mounted.
-///
-/// # Errors
-///
-/// When two files of a directory differ, in words: the loader reads those in
-/// the order the directory has them.
-pub(crate) fn loader_says(sys: &Sys, k: &str) -> Result<Option<String>, String> {
-    const FIRST: [&str; 2] = ["/boot/defaults/loader.conf", "/boot/loader.conf"];
-    let get = |files: &[&str], k: &str| {
-        let all = files.iter().filter_map(|f| sys.read(f));
-        let all = all.flat_map(|t| super::geli::parse_loader_conf(&t));
-        all.filter(|(n, v)| n == k && !v.is_empty())
-            .map(|(_, v)| v)
-            .last()
-    };
-    let dirs = get(&FIRST, "loader_conf_dirs").unwrap_or_else(|| "/boot/loader.conf.d".into());
-    let mut v = get(&FIRST, k);
-    for dir in dirs.split_whitespace() {
-        let mut set: Vec<String> = sys
-            .list(dir)
-            .iter()
-            .filter(|f| f.ends_with(".conf"))
-            .filter_map(|f| get(&[&format!("{dir}/{f}")], k))
-            .collect();
-        set.dedup();
-        if set.len() > 1 {
-            return Err(format!(
-                "{dir}: its files set {k} to {}, and the loader reads them in no fixed order",
-                set.join(" and ")
-            ));
-        }
-        v = set.pop().or(v);
-    }
-    Ok(get(&["/boot/loader.conf.local"], k).or(v))
-}
-
 /// The path of the kernel the loader starts: `bootfile` in the directory
 /// `kernel` of /boot, else `kernel` itself (/boot/lua/config.lua's
-/// loadKernel), as the loader's files set them (`loader_says`).  None when it
+/// loadKernel), as the loader's files set them (`loaderconf`).  None when it
 /// isn't there, or, with a warning, when that can't be told.
 pub(super) fn kernel_file(sys: &Sys) -> Option<String> {
-    let of = |k: &str| match loader_says(sys, k) {
+    let loader = super::loaderconf::read(sys, &[]);
+    let of = |k: &str| match loader.get(k) {
         Ok(v) => Some(v.unwrap_or_else(|| "kernel".into())),
         Err(why) => {
             sys.warn(format!(
@@ -2843,6 +2805,7 @@ __EOF__
         t.file(&f("/boot/loader.conf.local"), "kernel=\"local\"\n");
         assert_eq!(kernel_file(&sys).as_deref(), Some("/boot/local/kernel"));
         t.file(&f("/boot/loader.conf.d/z.conf"), "kernel=\"other\"\n");
+        t.file(&f("/boot/loader.conf.local"), "");
         assert_eq!(kernel_file(&sys), None);
         assert_eq!(sys.warnings().len(), 1);
 

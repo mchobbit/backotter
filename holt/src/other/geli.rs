@@ -77,17 +77,6 @@ pub fn parse_list(text: &str) -> Vec<Attached> {
 /// `NAME="value"` lines of loader.conf or rc.conf (the last one wins), with
 /// comments and blank lines left out.
 pub fn parse_conf(text: &str) -> Vec<(String, String)> {
-    conf_lines(text, "_")
-}
-
-/// `parse_conf` for the loader's files, whose names have dots too
-/// (`vfs.root.mountfrom`).
-pub(super) fn parse_loader_conf(text: &str) -> Vec<(String, String)> {
-    conf_lines(text, "_.-")
-}
-
-/// `NAME="value"` lines, with letters, digits and what is in ALSO in the names.
-fn conf_lines(text: &str, also: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for l in text.lines() {
         let l = l.trim();
@@ -98,7 +87,7 @@ fn conf_lines(text: &str, also: &str) -> Vec<(String, String)> {
             continue;
         };
         let k = k.trim();
-        if k.is_empty() || !k.bytes().all(|c| c.is_ascii_alphanumeric() || also.as_bytes().contains(&c)) {
+        if k.is_empty() || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
             continue;
         }
         let v = v.trim();

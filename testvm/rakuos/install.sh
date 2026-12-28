@@ -89,6 +89,19 @@ x lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,PARTLABEL,PARTTYPE,UUID,PARTUUID,MOUNTPOI
 x efibootmgr -v
 
 # --- 2. The preparation, offline --------------------------------------------------
+# The installer leaves its root mounted at /run/bootc/storage, and a LUKS one
+# open as rakuos-root: let go of the disk first.
+of_disk() {   # the mount points of the disk's file systems, the newest first
+    findmnt -rno SOURCE,TARGET | awk -v d="$(lsblk -nrpo NAME "$DISK" | tr '\n' ' ')" '
+        BEGIN { n = split(d, a, " "); for (i = 1; i <= n; i++) dev[a[i]] = 1 }
+        { sub(/\[.*/, "", $1) } $1 in dev { print $2 }' | tac
+}
+echo "BKO left mounted by the installer: $(of_disk | tr '\n' ' ')"
+while t=$(of_disk | head -n 1); [[ -n $t ]]; do umount -R "$t" || fail "umount $t"; done
+for m in $(lsblk -nrpo NAME,TYPE "$DISK" | awk '$2 == "crypt" { print $1 }'); do
+    echo "BKO left open by the installer: $m"
+    cryptsetup close "$m" || fail "cryptsetup close $m"
+done
 esp=${DISK}1 boot=${DISK}2 root=${DISK}3
 [[ $(blkid -s TYPE -o value "$esp") == vfat ]] || fail "$esp isn't the EFI partition"
 [[ $(blkid -s TYPE -o value "$boot") == ext4 ]] || fail "$boot isn't /boot"

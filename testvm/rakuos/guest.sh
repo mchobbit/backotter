@@ -89,6 +89,12 @@ esp_of() {   # DEVICE: the EFI partitions of its disk
     d=$(lsblk -nsrpo NAME,TYPE "$1" | awk '$2 == "disk" { print $1; exit }')
     lsblk -nrpo NAME,PARTTYPE "$d" | awk -v t=$ESP_TYPE 'tolower($2) == t { print $1 }'
 }
+tokens() {   # DEVICE: each token's type, key slots and PCRs; the key slots; the header's flags
+    cryptsetup luksDump --dump-json-metadata "$1" | python3 -c 'import json, sys
+d = json.load(sys.stdin)
+print("BKO tokens:", [(t["type"], t["keyslots"], t.get("tpm2-pcrs")) for t in d["tokens"].values()],
+      "key slots:", sorted(d["keyslots"]), "flags:", d["config"].get("flags", []))'
+}
 subvolumes() {   # DEVICE: @home and @snapshots, from the top level
     local t s; t=$(mktemp -d /run/bko-top.XXXXXX)
     own_mount=$t
@@ -237,8 +243,19 @@ facts-copy)
     row "A3 M1's command, as printed"; e=$(esp_of "$b")
     [[ $(wc -l <<<"$e") == 1 && -b $e ]] || echo "not one EFI partition: $e"
     x mount -o ro,umask=0077 "$e" /boot/efi || echo "FAILED: M1's command"
-    mountpoint -q /boot/efi && { x findmnt /boot/efi; row "A5 the EFI partition"; esp_facts /boot/efi; x umount /boot/efi; }
+    mountpoint -q /boot/efi && { x findmnt /boot/efi; row "A5 the EFI partition"; esp_facts /boot/efi
+        row "A3 RakuOS's loader update against that mount: as it mounts the partition itself"
+        mkdir -p /run/bko-esp
+        x unshare --mount --propagation private -- sh -c "mount -t vfat -o rw,umask=0077 $e /run/bko-esp
+            echo BKO its mount: exit \$?, \$(findmnt -no OPTIONS /run/bko-esp); touch /run/bko-esp/x; echo BKO its write: exit \$?"
+        x umount /boot/efi; }
     row "A15 @home and @snapshots"; subvolumes "$r"
+    row "A9 fs-verity, the check's own check: a file that has it"
+    f=/var/tmp/bko-verity; echo verity >$f
+    # FS_IOC_ENABLE_VERITY, sha256, blocks of 4096; the image has no fsverity tool
+    python3 -c 'import fcntl, struct, sys
+with open(sys.argv[1], "rb") as f: fcntl.ioctl(f, 0x40806685, struct.pack("<4IQ2IQ11Q", 1, 1, 4096, *[0] * 16))' $f
+    x lsattr -d $f; rm -f $f
     row "A2 boot entries after kernel-select set ac"
     x /usr/libexec/rakuos/kernel-select set ac || echo "FAILED: kernel-select set ac"
     entries /boot/loader/entries
@@ -246,15 +263,18 @@ facts-copy)
         row "A11 TPM2 tokens: two added, then wiped"
         umask 077; cat >/run/bko-key
         l=$(luks_of "$r")
-        # RakuOS enrols PCR 7; the same PCRs twice would be refused as already there
+        # RakuOS enrols PCR 7; the same PCRs twice are refused as already there
         for pcrs in 7 0+7; do
             x systemd-cryptenroll --unlock-key-file=/run/bko-key --tpm2-device=auto --tpm2-pcrs=$pcrs "$l" </dev/null ||
                 echo "FAILED: a TPM2 token for PCRs $pcrs"
         done
         x cryptsetup luksDump "$l"
         x systemd-cryptenroll --wipe-slot=tpm2 "$l" </dev/null || echo "FAILED: --wipe-slot=tpm2"
-        x cryptsetup luksDump "$l"
-        echo "BKO tokens left: $(cryptsetup luksDump --dump-json-metadata "$l" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tokens"])')"
+        tokens "$l"
+        row "A11 RakuOS's own reenroll-tpm2, twice, then wiped"
+        for _ in 1 2; do { cat /run/bko-key; echo; } | x /usr/libexec/rakuos/reenroll-tpm2; tokens "$l"; done
+        x systemd-cryptenroll --wipe-slot=tpm2 "$l" </dev/null
+        tokens "$l"
         if cryptsetup open --test-passphrase --key-file=/run/bko-key "$l"; then echo "BKO the passphrase still opens it"
         else echo "BKO the passphrase no longer opens it"; fi
         rm -f /run/bko-key

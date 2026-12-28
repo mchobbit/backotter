@@ -30,7 +30,8 @@
 #
 # The steps:
 #   1. The install VM: q35, OVMF without Secure Boot (OVMF_CODE_4M.fd, the
-#      variable store uefi-vars.fd), the ISO as a CD-ROM, the guest's qcow2 as
+#      variable store uefi-vars.fd), the ISO as a USB stick (as a CD-ROM its
+#      shim can't read GRUB: "Device Error"), the guest's qcow2 as
 #      a virtio disk with the serial backotter0, no network; a vfat disk
 #      BKOINST holds rakuos/install.sh, filled in.  The credentials:
 #      systemd.extra-unit.bko-install.service and
@@ -81,7 +82,7 @@ set -euo pipefail
 ISO_NAME=rakuos-kde-2026.12.23-amd64.iso
 ISO_BYTES=6775093248
 ISO_MD5=fe6e7732e83910cedc37b7d4dda9fb66
-ISO_SHA256=""     # not known yet: put the first build's iso-sha256 here, and it is enforced
+ISO_SHA256=b12c0885e71f301be8116921f011375922810fde583d4a43f8ffa63402b4f861
 DISK_SIZE=40G
 MEMORY=8192
 OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
@@ -224,6 +225,7 @@ if [[ $facts == yes ]]; then
     fi
     check_leaks
     for r in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        [[ $r != 11 || $encryption != none ]] || continue
         grep -q "^=== A$r " facts.txt || echo "make-rakuos: facts.txt has nothing for A$r" >&2
     done
     if grep -n '^FAILED\|^NOT FINISHED' facts.txt >&2; then die "facts.txt is incomplete"; fi
@@ -292,7 +294,7 @@ echo "Installing; install.sh's output goes to $out/install.log"
 qemu-system-x86_64 \
     -enable-kvm -cpu host -smp 4 -m "$MEMORY" -machine q35 \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" -drive "if=pflash,format=raw,unit=1,file=uefi-vars.fd" \
-    -drive "file=$iso,if=none,id=cd,media=cdrom,readonly=on" -device "ide-cd,drive=cd,bootindex=0" \
+    -device qemu-xhci,id=xhci -drive "file=$iso,if=none,id=stick,format=raw,readonly=on" -device usb-storage,bus=xhci.0,drive=stick,bootindex=0 \
     -drive "file=$DISK,if=none,id=disk0,format=qcow2,discard=unmap" -device "virtio-blk-pci,drive=disk0,serial=backotter0" \
     -drive "file=$work/bkoinst.img,if=none,id=inst,format=raw,readonly=on" -device "virtio-blk-pci,drive=inst" \
     -nic none -vga std \

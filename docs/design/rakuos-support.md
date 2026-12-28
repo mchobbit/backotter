@@ -440,6 +440,47 @@ and only need confirming. "If not" says what the answer would change.
 | A14 | The passphrase prompt reaches the serial console | The first start of the LUKS guest | `plymouth.enable=0`, or typing through QEMU's monitor |
 | A15 | The dump records `@home` and `@snapshots`, which are never mounted, with `has_files: false`. So a restore in place needs no `--accept-empty` | The dump's `storage.btrfs`; an in-place plan | The text tells the user why it asks |
 
+### What the install showed (R1, 2026-12-28)
+
+`testvm/make-rakuos.sh` built `rakuos45-luks` and `rakuos45` on Cinqcent from
+the ISO, with RakuOS's own installer. Each has two deployments and two packages
+installed by `rum`. The evidence is each guest's `facts.txt`, from the `facts`
+step; both guests gave the same answers. For A11 there was also one throwaway
+install with the installer's `tpm2-luks-passphrase` and a software TPM.
+
+**A9 and A11 hold, so nothing here stops the work.**
+
+| | Answer | Found |
+|---|---|---|
+| A1 | Confirmed | `UUID=… /boot auto ro 0 0` is the only line, in both deployments' fstab |
+| A2 | Confirmed | Both entries have `root=UUID=`, `rootflags=subvol=/@` and `ostree=` once each, and alike. `kernel-select set ac` swaps the kernel files and leaves the entries as they were (not started again afterwards). They also have `boot=UUID=` (/boot's), which the spec didn't name |
+| A3 | Confirmed | Empty, root's, 0755. `mount -o ro,umask=0077 /dev/vda1 /boot/efi` works as printed. RakuOS's updater then gets a read-only mount too and can't write (its mount command was tried, not a real update) |
+| A4 | Confirmed | The partition isn't mounted, no automount waits for it, and there is no `/efi`. Only `bootloader-update` mounts it, in its own namespace, when there is a newer loader |
+| A5 | Confirmed | `shim.efi`, `shimx64.efi` and `shimia32.efi`; `bootuuid.cfg` has the UUID that `blkid` gives for /boot |
+| A6 | Confirmed | LUKS2, one key slot (argon2id), no token, no flags, no crypttab in either `/etc`, mapper `root`. The words are `rd.luks.name=UUID=root`, `rd.luks.options=UUID=discard` and `rd.luks.options=discard` |
+| A7 | **Open**, for R4 | The mounts are as assumed: `/usr` and four `/run/rakuos/gens/.*` are overlays; `/nix` and `/var/lib/rakuos/layers` are directories of the root mounted again; nothing is on `/snap`; `findmnt` shows no erofs. What dump makes of them wasn't tried |
+| A8 | Confirmed | dracut was run with `--no-hostonly` and holds no crypttab. The journal shows `systemd-cryptsetup@root` opening the disk by its UUID |
+| A9 | Confirmed | Neither setting is in the repository's config, and `prepare-root.conf` has `[composefs] enabled = yes`. No file has fs-verity: 0 of 221,188 objects, 2 deployment images and 223 layer files (`lsattr`; it does show `V` on a test file that has it) |
+| A10 | Confirmed | `COMPRESS_ZSTD` is in the superblock (`btrfs inspect-internal dump-super`). R4 checks that the dump says so |
+| A11 | Confirmed, but **one** token, not two | The TPM install wrote one `systemd-tpm2` token (PCR 7) in key slot 1, beside the passphrase in slot 0; a second one for the same PCRs is refused. `--wipe-slot=tpm2` removed it, and also two tokens put there by hand; the passphrase still opened the disk. `reenroll-tpm2` replaces the token and sets the header's `allow-discards` flag, which stays after the wipe. The installer's other TPM type, `tpm2-luks`, wasn't tried |
+| A12 | Confirmed | `ID=rakuos`, `VERSION_ID=45`, `VARIANT_ID=kde`, no `OSTREE_VERSION` |
+| A13 | Confirmed | systemd 263 ran the unit from the SMBIOS credentials |
+| A14 | Confirmed | `Please enter passphrase for disk root:` comes on the serial console, with Plymouth on, and the typed passphrase opens the disk |
+| A15 | **Open**, for R4 | `@home` and `@snapshots` are there, empty and never mounted. What the dump records wasn't tried |
+
+**Also seen, for the pieces that follow:**
+
+- A TPM install has no crypttab at all: the installer tries to write one into the
+  physical root's `/etc`, which doesn't exist, and only warns.
+- The EFI partition has the GPT attribute `LegacyBIOSBootable`, and the btrfs has
+  `BLOCK_GROUP_TREE`. The comparison in R7 should cover both.
+- `/boot/grub2/custom.cfg` holds a rescue entry and a "previous package layers"
+  entry for each deployment, with the same UUIDs as the boot entries.
+- A new deployment made by `ostree admin deploy` takes the package layers along,
+  so no `bootc switch` was needed. Its own layer history starts empty.
+- OVMF can't start the ISO as a CD-ROM (shim fails to read GRUB); as a USB stick
+  it starts.
+
 ## 11. Choices for the user
 
 1. **Who mounts the EFI partition?** *Recommended:* the user, before the dump;

@@ -417,6 +417,7 @@ pub const TABLE: &[Row] = &[
 /// Rules 3 to 5: the row that decides, made up for rules 3 and 5, and
 /// the rule's words.
 fn table(f: &Facts) -> (Row, String) {
+    // autoreviewed: original kept
     let tty = f.tty.as_deref().unwrap_or("");
     let term = f.term.as_deref().unwrap_or("");
     if f.os != Os::Haiku && is_pty(f.os, tty) {
@@ -503,6 +504,7 @@ fn table(f: &Facts) -> (Row, String) {
 }
 
 pub fn decide(f: &Facts) -> Profile {
+    // autoreviewed: original kept
     let term = f.term.as_deref().unwrap_or("");
     let plain = if f.plain_flag {
         Some("--plain".to_string())
@@ -609,12 +611,25 @@ pub fn describe(f: &Facts, p: &Profile, size: Size) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn facts(os: Os, tty: &str, term: &str, lang: &str) -> Facts {
+    const TTY1: (Os, &str, &str) = (Linux, "tty1", "linux");
+    const TTYS0: (Os, &str, &str) = (Linux, "ttyS0", "vt220");
+    const TTYD0: (Os, &str, &str) = (DragonFly, "ttyd0", "dialup");
+    const TTYC0: (Os, &str, &str) = (OpenBsd, "ttyC0", "vt220");
+
+    const SIZE: Size = Size {
+        rows: 24,
+        cols: 80,
+        assumed: false,
+    };
+
+    /// A console on two terminals, with nothing set but its TERM.
+    fn facts((os, tty, term): (Os, &str, &str)) -> Facts {
+        // autorewritten
         Facts {
             os,
             tty: Some(tty.to_string()),
             term: Some(term.to_string()),
-            locale: (!lang.is_empty()).then(|| ("LANG".to_string(), lang.to_string())),
+            locale: None,
             stdin_tty: true,
             stdout_tty: true,
             plain_flag: false,
@@ -626,63 +641,191 @@ mod tests {
         }
     }
 
-    fn at(mut f: Facts, baud: u32) -> Facts {
-        f.baud = Some(baud);
-        f
+    fn with_lang(console: (Os, &str, &str), lang: &str) -> Facts {
+        Facts {
+            locale: (!lang.is_empty()).then(|| ("LANG".to_string(), lang.to_string())),
+            ..facts(console)
+        }
     }
 
-    fn vga(mut f: Facts, text: bool) -> Facts {
-        f.vga_text = Some(text);
-        f
+    fn at_baud(console: (Os, &str, &str), baud: u32) -> Facts {
+        Facts {
+            baud: Some(baud),
+            ..facts(console)
+        }
     }
 
-    /// The table as RT3 left it.
+    fn with_vga(console: (Os, &str, &str), text: bool) -> Facts {
+        Facts {
+            vga_text: Some(text),
+            ..facts(console)
+        }
+    }
+
+    /// Says which console a failed comparison was about.
+    #[track_caller]
+    fn assert_same<T: PartialEq + std::fmt::Debug>(f: &Facts, got: T, want: T) {
+        assert_eq!(got, want, "{f:?}");
+    }
+
+    // The platforms and the facts.
+
     #[test]
-    fn the_table() {
-        use Lines::*;
-        let cases: &[(Os, &str, &str, &str, Lines, bool)] = &[
-            (Os::Linux, "tty1", "linux", "", Utf8, true),
-            (Os::Linux, "tty63", "linux", "", Utf8, true),
-            (Os::Linux, "tty64", "linux", "", Ascii, false),
-            (Os::Linux, "ttyS0", "vt220", "", Ascii, false),
-            (Os::Linux, "ttyAMA0", "vt220", "", Ascii, false),
-            (Os::Linux, "hvc0", "vt220", "", Ascii, false),
-            (Os::Linux, "pts/0", "xterm-256color", "C.UTF-8", Utf8, true),
-            (Os::Linux, "pts/0", "xterm", "C", Ascii, true),
-            (Os::Linux, "pts/0", "vt220", "en_GB.utf8", Utf8, false),
-            (Os::Linux, "console", "linux", "", Ascii, false),
-            (Os::FreeBsd, "ttyv0", "xterm", "", Utf8, true),
-            (Os::FreeBsd, "ttyu0", "vt100", "", Ascii, false),
-            (Os::FreeBsd, "pts/1", "xterm", "", Ascii, true),
-            (Os::NetBsd, "ttyE0", "wsvt25", "", Dec, true),
-            (Os::NetBsd, "tty00", "vt100", "", Ascii, false),
-            (Os::NetBsd, "ttyp0", "xterm", "C.UTF-8", Utf8, true),
-            (Os::OpenBsd, "ttyC0", "vt220", "", Ascii, true),
-            (Os::OpenBsd, "tty00", "vt220", "", Ascii, false),
-            (Os::OpenBsd, "ttyp3", "vt220", "", Ascii, false),
-            (Os::DragonFly, "ttyv0", "cons25", "", Ascii, true),
-            (Os::DragonFly, "ttyd0", "dialup", "", Ascii, false),
-            (Os::Illumos, "console", "sun-color", "", Utf8, true),
-            (Os::Illumos, "vt/2", "sun-color", "", Utf8, true),
-            (Os::Illumos, "console", "vt100", "", Ascii, false),
-            (Os::Illumos, "term/a", "vt100", "", Ascii, false),
-            (Os::Illumos, "pts/2", "xterm", "en_US.UTF-8", Utf8, true),
-            (Os::Haiku, "tt/p1", "xterm-256color", "en.UTF-8", Utf8, true),
-            (Os::Haiku, "tt/p2", "xterm", "", Ascii, true),
-            (Os::Haiku, "tt/p2", "xterm", "C", Ascii, true),
-            (Os::Haiku, "tt/p2", "xterm", "C.UTF-8", Utf8, true),
-            (Os::Haiku, "tt/p0", "vt100", "en.UTF-8", Ascii, false),
-            (Os::Haiku, "pts/0", "vt100", "C.UTF-8", Ascii, false),
+    fn the_timings() {
+        assert_eq!((ESC_MS, ESC_MS_SERIAL), (100, 250));
+        assert_eq!((REFRESH_S, REFRESH_S_SLOW, SLOW_BAUD), (60, 300, 19200));
+    }
+
+    #[test]
+    fn the_platforms_have_rusts_names() {
+        assert_eq!(Os::this().name(), std::env::consts::OS);
+        let all = [
+            Linux, FreeBsd, NetBsd, OpenBsd, DragonFly, Illumos, Haiku, MacOs,
         ];
-        for &(os, tty, term, lang, lines, colour) in cases {
-            let p = decide(&facts(os, tty, term, lang));
-            assert_eq!(
-                (p.lines, p.colour),
-                (lines, colour),
-                "{os:?} {tty} {term} {lang}: {}",
-                p.rule
-            );
-            assert_eq!(p.plain, None);
+        assert_eq!(
+            all.map(Os::name).join(" "),
+            "linux freebsd netbsd openbsd dragonfly illumos haiku macos"
+        );
+    }
+
+    #[test]
+    fn colour_words() {
+        // autorewritten
+        for on in ["on", "yes", "1", "ON", "Yes"] {
+            assert_eq!(parse_colour(on), Some(true), "{on}");
+        }
+        for off in ["off", "no", "0", "OFF", "No"] {
+            assert_eq!(parse_colour(off), Some(false), "{off}");
+        }
+        for neither in ["", " on", "on ", "2", "true"] {
+            assert_eq!(parse_colour(neither), None, "{neither:?}");
+        }
+    }
+
+    /// Only what needs no variable set: other tests run beside this one.
+    #[test]
+    fn the_command_line_beats_the_environment() {
+        let f = Facts::gather(true, Some(Dec), Some(false));
+        assert!(f.plain_flag);
+        assert_eq!(f.os, Os::this());
+        assert_eq!(f.lines, Some((Dec, "--lines".to_string())));
+        assert_eq!(f.colour, Some((false, "--colour".to_string())));
+        assert!(f.ignored.is_empty(), "{:?}", f.ignored);
+        assert!(!Facts::gather(false, None, None).plain_flag);
+    }
+
+    // Which console it is.
+
+    #[test]
+    fn pseudo_terminals_by_name() {
+        // autorewritten
+        for (os, tty) in [
+            (Linux, "pts/0"),
+            (Haiku, "pts/0"),
+            (MacOs, "pts/0"),
+            (MacOs, "ttys0"),
+            (MacOs, "ttys012"),
+            (NetBsd, "ttyp0"),
+            (OpenBsd, "ttyp0"),
+            (OpenBsd, "ttyqa"),
+            (OpenBsd, "ttyzZ"),
+        ] {
+            assert!(is_pty(os, tty), "{os:?} {tty}");
+        }
+        for (os, tty) in [
+            (Linux, "pts"),
+            (Linux, "ttyp0"),
+            (FreeBsd, "ttyp0"),
+            (DragonFly, "ttyp0"),
+            (Linux, "ttys0"),
+            (MacOs, "ttys"),
+            (MacOs, "ttys0a"),
+            (MacOs, "ttyp0"),
+            (NetBsd, "ttyo0"),
+            (NetBsd, "tty{0"),
+            (NetBsd, "ttyE0"),
+            (OpenBsd, "ttyp"),
+            (OpenBsd, "ttyp00"),
+            (OpenBsd, "ttyC0"),
+            // Five characters, six bytes.
+            (OpenBsd, "ttyp\u{e9}"),
+            (OpenBsd, "tty\u{e9}"),
+        ] {
+            assert!(!is_pty(os, tty), "{os:?} {tty}");
+        }
+    }
+
+    /// Every console RT3 saw, and names just beside theirs.
+    #[test]
+    fn lines_and_colour_of_each_console() {
+        // autorewritten
+        let cases = [
+            (Linux, "tty1", "linux", "", Utf8, true),
+            (Linux, "tty63", "linux", "", Utf8, true),
+            (Linux, "tty0", "linux", "", Ascii, false),
+            (Linux, "tty64", "linux", "", Ascii, false),
+            (Linux, "ttyS0", "vt220", "", Ascii, false),
+            (Linux, "ttyAMA0", "vt220", "", Ascii, false),
+            (Linux, "hvc0", "vt220", "", Ascii, false),
+            (Linux, "pts/0", "xterm-256color", "C.UTF-8", Utf8, true),
+            (Linux, "pts/0", "xterm", "C", Ascii, true),
+            (Linux, "pts/0", "xterm", "en_GB.utf_8", Ascii, true),
+            (Linux, "pts/0", "vt100", "C", Ascii, false),
+            (Linux, "pts/0", "vt102", "C", Ascii, false),
+            (Linux, "pts/0", "vt220", "en_GB.utf8", Utf8, false),
+            (Linux, "console", "linux", "", Ascii, false),
+            (FreeBsd, "ttyv0", "xterm", "", Utf8, true),
+            (FreeBsd, "ttyu0", "vt100", "", Ascii, false),
+            (FreeBsd, "pts/1", "xterm", "", Ascii, true),
+            (NetBsd, "ttyE0", "wsvt25", "", Dec, true),
+            (NetBsd, "tty00", "vt100", "", Ascii, false),
+            (NetBsd, "ttyp0", "xterm", "C.UTF-8", Utf8, true),
+            (OpenBsd, "ttyC0", "vt220", "", Ascii, true),
+            (OpenBsd, "tty00", "vt220", "", Ascii, false),
+            (OpenBsd, "ttyp3", "vt220", "", Ascii, false),
+            (DragonFly, "ttyv0", "cons25", "", Ascii, true),
+            (DragonFly, "ttyd0", "dialup", "", Ascii, false),
+            (Illumos, "console", "sun-color", "", Utf8, true),
+            (Illumos, "consolex", "sun-color", "", Ascii, false),
+            (Illumos, "vt/2", "sun-color", "", Utf8, true),
+            (Illumos, "console", "vt100", "", Ascii, false),
+            (Illumos, "term/a", "vt100", "", Ascii, false),
+            (Illumos, "pts/2", "xterm", "en_US.UTF-8", Utf8, true),
+            (Haiku, "tt/p1", "xterm-256color", "en.UTF-8", Utf8, true),
+            (Haiku, "tt/p2", "xterm", "", Ascii, true),
+            (Haiku, "tt/p2", "xterm", "C", Ascii, true),
+            (Haiku, "tt/p2", "xterm", "C.UTF-8", Utf8, true),
+            (Haiku, "tt/p0", "vt100", "en.UTF-8", Ascii, false),
+            (Haiku, "pts/0", "vt100", "C.UTF-8", Ascii, false),
+        ];
+        for (os, tty, term, lang, lines, colour) in cases {
+            let f = with_lang((os, tty, term), lang);
+            let p = decide(&f);
+            assert_same(&f, (p.lines, p.colour), (lines, colour));
+            assert_same(&f, p.plain, None);
+        }
+    }
+
+    /// Every row can be reached: none is hidden by one above it.
+    #[test]
+    fn every_row_is_reachable() {
+        // autorewritten
+        for (i, row) in TABLE.iter().enumerate() {
+            let tty = match row.tty {
+                TtyIs::LinuxVt => "tty2".to_string(),
+                TtyIs::Prefix(starts) => format!("{}0", starts[0]),
+                TtyIs::OneOr(name, _) => name.to_string(),
+                TtyIs::Any => "tt/p0".to_string(),
+            };
+            let term = match row.term {
+                TermIs::Any => "vt100".to_string(),
+                TermIs::Prefix(start) => format!("{start}-x"),
+            };
+            let vga_text = (row.mode == ModeIs::VgaText).then_some(true);
+            let first = TABLE
+                .iter()
+                .position(|r| r.matches(row.os, &tty, &term, vga_text));
+            assert_eq!(first, Some(i), "{}: {tty} {term}", row.what);
         }
     }
 
@@ -690,162 +833,52 @@ mod tests {
     /// framebuffer or when the type can't be read.
     #[test]
     fn openbsd_wscons_by_its_display() {
-        let f = facts(Os::OpenBsd, "ttyC0", "vt220", "");
-        let p = decide(&vga(f.clone(), true));
-        assert_eq!(
-            (p.lines, p.draws),
-            (Lines::Dec, LineSet::NO_UTF8),
-            "{}",
-            p.rule
-        );
-        for f in [vga(f.clone(), false), f] {
+        // autorewritten
+        for (f, lines, draws) in [
+            (with_vga(TTYC0, true), Dec, LineSet::NO_UTF8),
+            (with_vga(TTYC0, false), Ascii, LineSet::ASCII),
+            (facts(TTYC0), Ascii, LineSet::ASCII),
+            // The serial line and ssh don't care.
+            (
+                with_vga((OpenBsd, "tty00", "vt220"), true),
+                Ascii,
+                LineSet::ALL,
+            ),
+            (
+                with_vga((OpenBsd, "ttyp0", "vt220"), true),
+                Ascii,
+                LineSet::ALL,
+            ),
+        ] {
             let p = decide(&f);
-            assert_eq!(
-                (p.lines, p.draws, p.colour),
-                (Lines::Ascii, LineSet::ASCII, true),
-                "{}",
-                p.rule
-            );
+            assert_same(&f, (p.lines, p.draws), (lines, draws));
         }
-        // The serial line and ssh don't care.
-        let p = decide(&vga(facts(Os::OpenBsd, "tty00", "vt220", ""), true));
-        assert_eq!((p.lines, p.draws), (Lines::Ascii, LineSet::ALL));
+        assert!(decide(&facts(TTYC0)).colour);
+        assert!(decide(&with_vga(TTYC0, false)).colour);
     }
+
+    // What it gets.
 
     /// What `L` may cycle through on each console.
     #[test]
     fn the_styles_each_console_draws() {
-        let cases: &[(Facts, LineSet)] = &[
-            (facts(Os::Linux, "tty1", "linux", ""), LineSet::NO_DEC),
-            (facts(Os::Linux, "ttyS0", "vt220", ""), LineSet::ALL),
-            (facts(Os::Linux, "pts/0", "xterm", "C.UTF-8"), LineSet::ALL),
-            (facts(Os::FreeBsd, "ttyv0", "xterm", ""), LineSet::ALL),
-            (facts(Os::NetBsd, "ttyE0", "wsvt25", ""), LineSet::NO_UTF8),
-            (facts(Os::DragonFly, "ttyv0", "cons25", ""), LineSet::ASCII),
-            (
-                facts(Os::Illumos, "console", "sun-color", ""),
-                LineSet::NO_DEC,
-            ),
-            (
-                facts(Os::Haiku, "tt/p1", "xterm-256color", "en.UTF-8"),
-                LineSet::ALL,
-            ),
-            (facts(Os::Haiku, "tt/p0", "vt100", ""), LineSet::ALL),
-            (facts(Os::Linux, "console", "linux", ""), LineSet::ALL),
-        ];
-        for (f, want) in cases {
-            assert_eq!(decide(f).draws, *want, "{:?} {:?}", f.os, f.tty);
-        }
-    }
-
-    #[test]
-    fn serial_lines_wait_longer_for_esc_and_9600_redraws_less() {
-        let p = decide(&facts(Os::Linux, "ttyS0", "vt220", ""));
-        assert_eq!(
-            (p.esc_ms, p.refresh_s, p.serial),
-            (ESC_MS_SERIAL, REFRESH_S, true)
-        );
-        // A stick from before rescue-tui.md's open question 2: ttyd0 at 9600.
-        let p = decide(&at(facts(Os::DragonFly, "ttyd0", "dialup", ""), 9600));
-        assert_eq!((p.esc_ms, p.refresh_s), (ESC_MS_SERIAL, REFRESH_S_SLOW));
-        assert!(
-            p.rule.contains("ttyd0 at 9600 baud") && p.rule.contains("serial console"),
-            "{}",
-            p.rule
-        );
-        // Any serial line at 19200 or less, by its speed, not its name.
-        for (f, b) in [
-            (facts(Os::Linux, "ttyS0", "vt220", ""), 19200),
-            (facts(Os::OpenBsd, "tty00", "vt220", ""), 9600),
+        // autorewritten
+        for (console, lang, draws) in [
+            (TTY1, "", LineSet::NO_DEC),
+            (TTYS0, "", LineSet::ALL),
+            ((Linux, "pts/0", "xterm"), "C.UTF-8", LineSet::ALL),
+            ((FreeBsd, "ttyv0", "xterm"), "", LineSet::ALL),
+            ((NetBsd, "ttyE0", "wsvt25"), "", LineSet::NO_UTF8),
+            ((DragonFly, "ttyv0", "cons25"), "", LineSet::ASCII),
+            ((Illumos, "console", "sun-color"), "", LineSet::NO_DEC),
+            ((Haiku, "tt/p1", "xterm"), "en.UTF-8", LineSet::ALL),
+            // The locale takes only the lines, not what may be tried.
+            ((Haiku, "tt/p1", "xterm"), "C", LineSet::ALL),
+            ((Haiku, "tt/p0", "vt100"), "", LineSet::ALL),
+            ((Linux, "console", "linux"), "", LineSet::ALL),
         ] {
-            assert_eq!(decide(&at(f, b)).refresh_s, REFRESH_S_SLOW, "{b}");
-        }
-        assert_eq!(
-            decide(&at(facts(Os::Linux, "ttyS0", "vt220", ""), 38400)).refresh_s,
-            REFRESH_S
-        );
-        // A slow pseudo-terminal or screen is no slow line: macOS's ptys say 9600.
-        assert_eq!(
-            decide(&at(facts(Os::Linux, "pts/0", "xterm", "C.UTF-8"), 9600)).refresh_s,
-            REFRESH_S
-        );
-        assert_eq!(
-            decide(&at(facts(Os::Linux, "tty1", "linux", ""), 9600)).refresh_s,
-            REFRESH_S
-        );
-        let p = decide(&facts(Os::Linux, "tty1", "linux", ""));
-        assert_eq!(
-            (p.esc_ms, p.refresh_s, p.serial),
-            (ESC_MS, REFRESH_S, false)
-        );
-        let p = decide(&facts(Os::Linux, "pts/0", "xterm", "C.UTF-8"));
-        assert_eq!((p.esc_ms, p.serial), (ESC_MS, false));
-    }
-
-    /// DragonFly's ttyd0 at 115200 baud (gettytab bko.115200, rescue-tui.md's
-    /// open question 2), or at a speed that can't be read: the normal
-    /// serial profile.
-    #[test]
-    fn dragonfly_ttyd0_at_115200_redraws_as_any_serial_line() {
-        let f = facts(Os::DragonFly, "ttyd0", "dialup", "");
-        let p = decide(&at(f.clone(), 115200));
-        assert_eq!(
-            (p.esc_ms, p.refresh_s, p.serial, p.lines, p.colour),
-            (ESC_MS_SERIAL, REFRESH_S, true, Lines::Ascii, false)
-        );
-        assert!(
-            p.rule.contains("ttyd0 at 115200 baud") && p.rule.contains("serial console"),
-            "{}",
-            p.rule
-        );
-        let p = decide(&f);
-        assert_eq!((p.refresh_s, p.serial), (REFRESH_S, true));
-        let lines = describe(
-            &f,
-            &p,
-            Size {
-                rows: 24,
-                cols: 80,
-                assumed: false,
-            },
-        );
-        assert!(lines.iter().any(|l| l == "speed (unknown)"), "{lines:?}");
-        let f = at(f, 115200);
-        let lines = describe(
-            &f,
-            &decide(&f),
-            Size {
-                rows: 24,
-                cols: 80,
-                assumed: false,
-            },
-        );
-        assert!(lines.iter().any(|l| l == "speed 115200 baud"), "{lines:?}");
-    }
-
-    /// Every row can be reached: none is hidden by one above it.
-    #[test]
-    fn every_row_is_reachable() {
-        let sample = |r: &Row| -> (String, String) {
-            let tty = match r.tty {
-                TtyIs::LinuxVt => "tty2".to_string(),
-                TtyIs::Prefix(ps) => format!("{}0", ps[0]),
-                TtyIs::OneOr(one, _) => one.to_string(),
-                TtyIs::Any => "tt/p0".to_string(),
-            };
-            let term = match r.term {
-                TermIs::Any => "vt100".to_string(),
-                TermIs::Prefix(p) => format!("{p}-x"),
-            };
-            (tty, term)
-        };
-        for (i, row) in TABLE.iter().enumerate() {
-            let (tty, term) = sample(row);
-            let mode = (row.mode == ModeIs::VgaText).then_some(true);
-            let first = TABLE
-                .iter()
-                .position(|r| r.matches(row.os, &tty, &term, mode));
-            assert_eq!(first, Some(i), "{}: {tty} {term}", row.what);
+            let f = with_lang(console, lang);
+            assert_same(&f, decide(&f).draws, draws);
         }
     }
 
@@ -854,108 +887,265 @@ mod tests {
     /// takes everything.
     #[test]
     fn syscons_and_wscons_park_the_cursor() {
-        let park = Caps {
+        // autorewritten
+        let parked = Caps {
             joined_sgr: true,
             hide_cursor: false,
             clear: true,
         };
-        assert_eq!(
-            decide(&facts(Os::DragonFly, "ttyv0", "cons25", "")).caps,
-            park
-        );
-        assert_eq!(decide(&facts(Os::NetBsd, "ttyE0", "wsvt25", "")).caps, park);
-        assert_eq!(
-            decide(&facts(Os::Illumos, "console", "sun-color", "")).caps,
-            Caps::ALL
-        );
-        assert_eq!(
-            decide(&vga(facts(Os::OpenBsd, "ttyC0", "vt220", ""), true)).caps,
-            Caps::ALL
-        );
-        assert_eq!(
-            decide(&facts(Os::Linux, "tty1", "linux", "")).caps,
-            Caps::ALL
-        );
+        for (f, caps) in [
+            (facts((DragonFly, "ttyv0", "cons25")), parked),
+            (facts((NetBsd, "ttyE0", "wsvt25")), parked),
+            (facts((Illumos, "console", "sun-color")), Caps::ALL),
+            (with_vga(TTYC0, true), Caps::ALL),
+            (facts(TTY1), Caps::ALL),
+            (facts(TTYS0), Caps::ALL),
+            (facts((Linux, "pts/0", "xterm")), Caps::ALL),
+            (facts((Linux, "console", "linux")), Caps::ALL),
+        ] {
+            assert_same(&f, decide(&f).caps, caps);
+        }
         // No row of the table gets every fallback any more.
         assert!(TABLE.iter().all(|r| r.caps != Caps::NONE));
     }
 
     #[test]
-    fn plain_mode_first() {
-        let mut f = facts(Os::Linux, "tty1", "linux", "");
-        f.plain_flag = true;
-        assert_eq!(decide(&f).plain.as_deref(), Some("--plain"));
-        let mut f = facts(Os::Linux, "tty1", "dumb", "");
-        assert_eq!(decide(&f).plain.as_deref(), Some("TERM is dumb"));
-        f.term = None;
-        assert_eq!(decide(&f).plain.as_deref(), Some("TERM is unset"));
-        let mut f = facts(Os::Linux, "tty1", "linux", "");
-        f.stdout_tty = false;
-        assert!(decide(&f).plain.is_some());
+    fn only_serial_lines_wait_longer_for_esc() {
+        // autorewritten
+        for (console, esc_ms, serial) in [
+            (TTY1, ESC_MS, false),
+            ((Linux, "pts/0", "xterm"), ESC_MS, false),
+            (TTYS0, ESC_MS_SERIAL, true),
+            ((Linux, "ttyAMA0", "vt220"), ESC_MS_SERIAL, true),
+            ((Linux, "ttyUSB0", "vt220"), ESC_MS_SERIAL, true),
+            ((Linux, "hvc0", "vt220"), ESC_MS_SERIAL, true),
+            ((FreeBsd, "ttyu0", "vt100"), ESC_MS_SERIAL, true),
+            ((NetBsd, "tty00", "vt100"), ESC_MS_SERIAL, true),
+            ((OpenBsd, "tty00", "vt220"), ESC_MS_SERIAL, true),
+            (TTYD0, ESC_MS_SERIAL, true),
+            ((Illumos, "console", "vt100"), ESC_MS_SERIAL, true),
+            ((Illumos, "term/a", "vt100"), ESC_MS_SERIAL, true),
+            ((Haiku, "tt/p0", "vt100"), ESC_MS_SERIAL, true),
+            // An unknown console may be a serial line, but isn't called one.
+            ((Linux, "console", "linux"), ESC_MS_SERIAL, false),
+        ] {
+            let f = facts(console);
+            let p = decide(&f);
+            assert_same(&f, (p.esc_ms, p.serial), (esc_ms, serial));
+        }
+    }
+
+    /// By the line's speed, not its name: DragonFly's ttyd0 is at 9600 on a
+    /// stick from before rescue-tui.md's open question 2, and at 115200
+    /// since (gettytab bko.115200).
+    #[test]
+    fn slow_serial_lines_redraw_less_often() {
+        // autorewritten
+        for (f, refresh_s) in [
+            (facts(TTYS0), REFRESH_S),
+            (at_baud(TTYS0, 19200), REFRESH_S_SLOW),
+            (at_baud(TTYS0, 19201), REFRESH_S),
+            (at_baud((OpenBsd, "tty00", "vt220"), 9600), REFRESH_S_SLOW),
+            (at_baud(TTYD0, 9600), REFRESH_S_SLOW),
+            (at_baud(TTYD0, 115200), REFRESH_S),
+            (facts(TTYD0), REFRESH_S),
+            // A slow pseudo-terminal or screen is no slow line: macOS's
+            // ptys say 9600.
+            (at_baud((Linux, "pts/0", "xterm"), 9600), REFRESH_S),
+            (at_baud(TTY1, 9600), REFRESH_S),
+            (facts(TTY1), REFRESH_S),
+        ] {
+            assert_same(&f, decide(&f).refresh_s, refresh_s);
+        }
+    }
+
+    #[test]
+    fn the_rule_in_words() {
+        // autorewritten
+        for (f, rule) in [
+            (facts(TTY1), "the Linux VT"),
+            (
+                facts(TTYD0),
+                "DragonFly's serial console: ttyd0, ASCII, no colour (D3)",
+            ),
+            (
+                at_baud(TTYD0, 115200),
+                "DragonFly's serial console: ttyd0 at 115200 baud, ASCII, no colour (D3)",
+            ),
+            (
+                at_baud(TTYD0, 9600),
+                "DragonFly's serial console: ttyd0 at 9600 baud, ASCII, no colour (D3), \
+                 the full redraw less often",
+            ),
+            (
+                with_lang((Haiku, "tt/p1", "xterm"), "en.UTF-8"),
+                "Haiku's Terminal: the locale says UTF-8",
+            ),
+            (
+                facts((Haiku, "tt/p1", "xterm")),
+                "Haiku's Terminal: the locale says not UTF-8",
+            ),
+            (
+                with_lang((Linux, "pts/0", "vt100"), "C.UTF-8"),
+                "pts/0 is a pseudo-terminal (ssh): the locale says UTF-8, TERM has no colour",
+            ),
+            (
+                facts((Linux, "pts/0", "xterm")),
+                "pts/0 is a pseudo-terminal (ssh): the locale says not UTF-8, TERM allows colour",
+            ),
+            (
+                facts((Linux, "console", "linux")),
+                "an unknown console (console): ASCII, no colour",
+            ),
+            (
+                Facts {
+                    tty: None,
+                    ..facts(TTY1)
+                },
+                "an unknown console (no tty): ASCII, no colour",
+            ),
+        ] {
+            assert_same(&f, decide(&f).rule.as_str(), rule);
+        }
+    }
+
+    /// Each reason in its turn: the facts have all of them, and lose the
+    /// first one at a time.
+    #[test]
+    fn why_plain_mode() {
+        // autorewritten
+        let mut f = Facts {
+            plain_flag: true,
+            stdin_tty: false,
+            stdout_tty: false,
+            term: None,
+            ..facts(TTY1)
+        };
+        let why = |f: &Facts| decide(f).plain.unwrap_or_default();
+        assert_eq!(why(&f), "--plain");
+        f.plain_flag = false;
+        assert_eq!(why(&f), "standard input is not a terminal");
+        f.stdin_tty = true;
+        assert_eq!(why(&f), "standard output is not a terminal");
+        f.stdout_tty = true;
+        assert_eq!(why(&f), "TERM is unset");
+        f.term = Some(String::new());
+        assert_eq!(why(&f), "TERM is unset");
+        f.term = Some("dumb".to_string());
+        assert_eq!(why(&f), "TERM is dumb");
+        f.term = Some("linux".to_string());
+        assert_eq!(decide(&f).plain, None);
     }
 
     #[test]
     fn overrides_each_change_their_own_part() {
-        let mut f = facts(Os::OpenBsd, "tty00", "vt220", "");
-        f.lines = Some((Lines::Dec, "--lines".into()));
-        let p = decide(&f);
-        assert_eq!((p.lines, p.colour), (Lines::Dec, false));
-        assert_eq!(p.lines_why, "--lines");
-        f.colour = Some((true, "BKO_RESCUE_COLOUR".into()));
-        assert!(decide(&f).colour);
+        // autorewritten
+        let mut f = facts((OpenBsd, "tty00", "vt220"));
+        let mut want = decide(&f);
+        assert_eq!((want.lines, want.colour), (Ascii, false));
+
+        f.lines = Some((Dec, "--lines".to_string()));
+        want.lines = Dec;
+        want.lines_why = "--lines".to_string();
+        assert_eq!(decide(&f), want);
+
+        f.colour = Some((true, "BKO_RESCUE_COLOUR".to_string()));
+        want.colour = true;
+        want.colour_why = "BKO_RESCUE_COLOUR".to_string();
+        assert_eq!(decide(&f), want);
     }
 
+    // `--profile`.
+
     #[test]
-    fn describe_says_the_size_was_assumed() {
-        let f = facts(Os::Linux, "ttyS0", "vt220", "");
-        let p = decide(&f);
-        let lines = describe(
-            &f,
-            &p,
-            Size {
-                rows: 24,
-                cols: 80,
-                assumed: true,
-            },
+    fn describe_a_serial_line_of_unknown_size() {
+        // autorewritten
+        let f = facts(TTYS0);
+        let size = Size {
+            assumed: true,
+            ..SIZE
+        };
+        assert_eq!(
+            describe(&f, &decide(&f), size),
+            [
+                "os linux",
+                "tty ttyS0",
+                "speed (unknown)",
+                "term vt220",
+                "locale (none)",
+                "stdin terminal",
+                "stdout terminal",
+                "size 80x24 (0x0 or unknown, taken as 80x24)",
+                "mode full-screen",
+                "rule a Linux serial console: ttyS0, ASCII, no colour (D3)",
+                "lines ascii (the rule)",
+                "draws utf8 dec ascii",
+                "colour off (the rule)",
+                "caps sgr=joined cursor=hide clear=2J",
+                "esc 250ms",
+                "refresh 60s",
+            ]
         );
-        assert!(lines.iter().any(|l| l.starts_with("size 80x24 (0x0")));
-        assert!(lines.iter().any(|l| l == "lines ascii (the rule)"));
-        assert!(lines.iter().any(|l| l == "colour off (the rule)"));
-        assert!(lines.iter().any(|l| l == "draws utf8 dec ascii"));
-        assert!(lines.iter().any(|l| l == "esc 250ms"));
-        assert!(lines.iter().any(|l| l == "refresh 60s"));
+    }
+
+    /// The branches that the serial line's doesn't take.
+    #[test]
+    fn describe_a_screen_with_everything_set() {
+        // autorewritten
+        let f = Facts {
+            term: None,
+            stdin_tty: false,
+            lines: Some((Dec, "--lines".to_string())),
+            colour: Some((true, "--colour".to_string())),
+            ignored: vec!["A=1".to_string(), "B=2".to_string()],
+            baud: Some(115200),
+            ..with_lang(TTY1, "C.UTF-8")
+        };
+        let p = Profile {
+            caps: Caps::NONE,
+            ..decide(&f)
+        };
+        assert_eq!(
+            describe(&f, &p, SIZE),
+            [
+                "os linux",
+                "tty tty1",
+                "speed 115200 baud",
+                "term (none)",
+                "locale LANG=C.UTF-8",
+                "stdin not a terminal",
+                "stdout terminal",
+                "size 80x24",
+                "mode plain (standard input is not a terminal)",
+                "rule the Linux VT",
+                "lines dec (--lines)",
+                "draws utf8 ascii",
+                "colour on (--colour)",
+                "caps sgr=one-each cursor=park clear=spaces",
+                "esc 100ms",
+                "refresh 60s",
+                "ignored A=1 (not understood)",
+                "ignored B=2 (not understood)",
+            ]
+        );
     }
 
     #[test]
     fn describe_cleans_what_came_from_outside() {
-        let mut f = facts(
-            Os::Linux,
-            "pts/0\x1b]0;x\x07",
-            "xterm\x1b[2J",
-            "C.UTF-8\u{9b}",
-        );
+        // autorewritten
+        let console = (Linux, "pts/0\x1b]0;x\x07", "xterm\x1b[2J");
+        let mut f = with_lang(console, "C.UTF-8\u{9b}\n");
         f.ignored.push("BKO_RESCUE_LINES=\x1b[31m".to_string());
-        let p = decide(&f);
-        let lines = describe(
-            &f,
-            &p,
-            Size {
-                rows: 24,
-                cols: 80,
-                assumed: false,
-            },
-        );
-        assert!(
-            lines
-                .iter()
-                .all(|l| l.chars().all(|c| c.is_ascii() && !c.is_control())),
-            "{lines:?}"
-        );
-        assert!(lines.iter().any(|l| l == "term xterm?[2J"));
-        assert!(
-            lines
-                .iter()
-                .any(|l| l == "ignored BKO_RESCUE_LINES=?[31m (not understood)")
-        );
+        let said = describe(&f, &decide(&f), SIZE);
+        let clean = |line: &String| line.chars().all(|c| c.is_ascii() && !c.is_control());
+        assert!(said.iter().all(clean), "{said:?}");
+        for line in [
+            "tty pts/0?]0;x?",
+            "term xterm?[2J",
+            "locale LANG=C.UTF-8??",
+            "ignored BKO_RESCUE_LINES=?[31m (not understood)",
+        ] {
+            assert!(said.iter().any(|l| l == line), "{line}: {said:?}");
+        }
     }
 }

@@ -33,19 +33,6 @@ const IMAGES_MAX: usize = 5;
 /// How an image is mounted that a snap comes in.
 pub(super) const IMAGE: &str = "squashfs";
 
-/// `names::TOP`, as paths.
-const TOP: [&str; 13] = [
-    "/bin", "/dev", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv",
-    "/sys", "/tmp",
-];
-/// And the four that hold the system itself.  Without files in each no layout is made
-/// (`refuse::whole`), so only the log can tell that some are missing.
-const INSIDE: [&str; 4] = ["/boot", "/etc", "/usr", "/var"];
-/// What of both the kernel, the initramfs and the first program need.
-const TO_START: [&str; 11] = [
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr",
-];
-
 /// Whether PATH is DIR or below it.
 fn in_dir(dir: &str, path: &str) -> bool {
     let rest = path.strip_prefix(dir.trim_end_matches('/'));
@@ -288,103 +275,150 @@ fn list(all: &[&str], most: usize) -> String {
     }
 }
 
+/// `names::TOP`, as paths.
+const TOP: [&str; 13] = [
+    "/bin", "/dev", "/home", "/lib", "/lib64", "/opt", "/proc", "/root", "/run", "/sbin", "/srv",
+    "/sys", "/tmp",
+];
+/// And the four that hold the system itself.  Without files in each no layout is made
+/// (`refuse::whole`), so only the log can tell that some are missing.
+const INSIDE: [&str; 4] = ["/boot", "/etc", "/usr", "/var"];
+/// What of both the kernel, the initramfs and the first program need.
+const TO_START: [&str; 11] = [
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr",
+];
+
+const GONE: &str =
+    "whatever wasn't saved is gone after a restore: it must come from another backup";
+const NO_START: &str = "the restored system may not start before the missing directories are there \
+                        again.  And whatever else wasn't saved is gone: it must come from another \
+                        backup";
+
 /// A backup of less than the whole system, as far as it is known.  Mondo writes full
 /// records into every one.
 fn part(work: &mut Work<'_>) {
+    // autorewritten
     let facts = work.facts;
-    let made = made_of(facts);
     let walk = Walk::of(facts);
-    let all = made.is_some() && walk.everything();
-    let of = list(&walk.from, PATHS_MAX);
-    let Beside { gone, parts, more } = beside(facts, &walk, made.is_some() && !all);
-    let starts = !gone.iter().chain(&parts).any(|g| TO_START.contains(g));
-    // A system can do without /srv.  But a list that has `/` and what Mondo comes to from
-    // there can be one of some directories, damaged.
-    let root = Walk {
-        from: vec!["/"],
-        not: walk.not.clone(),
-    };
-    let twice = |f: &&str| plain(f) != "/" && (!f.starts_with('/') || root.seen(f) == Seen::Read);
-    let odd = !starts || walk.from.iter().any(twice);
-    if all && (gone.is_empty() || !odd) {
-        return;
-    }
-    let lacks = match &gone[..] {
-        [] => String::new(),
-        [one] => format!(".  Not in the backup is {one}"),
-        _ => format!(".  Not in the backup are {}", and(&gone)),
-    };
-    let from = (Whence::Log, "Mondo's log");
-    let unsure = "it isn't certain that the whole system is in the backup";
-    let (from, kind, what, why) = if let Some(file) = &facts.own_list {
-        let file = show(file.as_bytes());
-        let what = format!(
-            "the backup was made from a list of files, {file} (`-J`), so it may lack some of the \
-             system"
-        );
-        let why = format!("Mondo's log says so, and the list isn't in the backup{lacks}");
-        (from, OpenKind::LeftOut, what, why)
-    } else if all {
-        let why = format!(
-            "Mondo's log says that everything was saved, and yet there is no {}",
-            gone.join(", no ")
-        );
-        (from, OpenKind::Possible, unsure.into(), why)
-    } else if made.is_some() && !more.is_empty() {
-        let why = format!(
-            "Mondo's log says that it was made of {of} alone, and yet it has {} too{lacks}",
-            and(&more)
-        );
-        (from, OpenKind::Possible, unsure.into(), why)
-    } else if made.is_some() {
-        // Then `left_out` says enough.
-        if gone.is_empty() && parts.is_empty() {
-            return;
-        }
-        let what =
-            format!("not the whole system is in the backup: it was made of {of} alone (`-I`)");
-        let mut why = String::from("Mondo's log has these paths");
-        if !gone.is_empty() {
-            why = format!("{why}, and not {}", and(&gone));
-        }
-        if !parts.is_empty() {
-            why = format!("{why}, and only a part of {}", and(&parts));
-        }
-        (from, OpenKind::LeftOut, what, why)
-    } else if facts.has_log() || own_exclusions(facts).is_some() {
-        // What it left out is on its first line, the rest can be cut off.
-        let why = format!(
-            "Mondo's log doesn't say which directories it was made of, or from which list of \
-             files{lacks}"
-        );
-        (from, OpenKind::Possible, unsure.into(), why)
+    let made = made_of(facts).is_some();
+    let beside = beside(facts, &walk, made && !walk.everything());
+    // What Mondo left out is on the log's first line, the rest can be cut off.
+    let log = made || facts.has_log() || own_exclusions(facts).is_some();
+    let (from, told) = if log {
+        ((Whence::Log, "Mondo's log"), by_log(facts, &walk, &beside))
     } else {
-        if gone.is_empty() {
-            return;
-        }
-        let none = format!("it has no {}", gone.join(", no "));
-        let from = (Whence::Derived, "the file lists");
-        if starts {
-            let why = format!(
-                "{none}, and nearly every system has that.  What it was made of only Mondo's log \
-                 would say"
-            );
-            (from, OpenKind::Possible, unsure.into(), why)
-        } else {
-            let what = format!("not the whole system is in the backup: {none}");
-            let why = "every system has that, and an ordinary backup too.  What this one was made \
-                       of only Mondo's log would say";
-            (from, OpenKind::LeftOut, what, why.into())
-        }
+        ((Whence::Derived, "the file lists"), by_names(&beside))
+    };
+    let Some((kind, what, why)) = told else {
+        return;
+    };
+    let (risk, level) = if beside.starts() {
+        (GONE, None)
+    } else {
+        (NO_START, Some(Level::Start))
     };
     let words = Words {
         what,
         why,
-        risk: if starts { GONE } else { NO_START }.into(),
-        level: (!starts).then_some(Level::Start),
+        risk: risk.into(),
+        level,
         ..Words::default()
     };
     work.marks.open("part_saved", kind, Vec::new(), from, words);
+}
+
+/// The kind of the open point, what it says, and why.
+type Told = (OpenKind, String, String);
+
+fn unsure(why: String) -> Told {
+    let what = "it isn't certain that the whole system is in the backup";
+    (OpenKind::Possible, what.into(), why)
+}
+
+/// What Mondo's log says of it, and what is in the backup or not against that.
+fn by_log(facts: &Facts, walk: &Walk<'_>, beside: &Beside<'_>) -> Option<Told> {
+    // autorewritten
+    let Beside { gone, parts, more } = beside;
+    let lacks = match &gone[..] {
+        [] => String::new(),
+        [one] => format!(".  Not in the backup is {one}"),
+        _ => format!(".  Not in the backup are {}", and(gone)),
+    };
+    if let Some(file) = &facts.own_list {
+        let what = format!(
+            "the backup was made from a list of files, {} (`-J`), so it may lack some of the \
+             system",
+            show(file.as_bytes())
+        );
+        let why = format!("Mondo's log says so, and the list isn't in the backup{lacks}");
+        return Some((OpenKind::LeftOut, what, why));
+    }
+    if made_of(facts).is_none() {
+        return Some(unsure(format!(
+            "Mondo's log doesn't say which directories it was made of, or from which list of \
+             files{lacks}"
+        )));
+    }
+    if walk.everything() {
+        // A system can do without /srv.
+        if gone.is_empty() || (beside.starts() && !looks_damaged(walk)) {
+            return None;
+        }
+        let none = gone.join(", no ");
+        return Some(unsure(format!(
+            "Mondo's log says that everything was saved, and yet there is no {none}"
+        )));
+    }
+    let of = list(&walk.from, PATHS_MAX);
+    if !more.is_empty() {
+        return Some(unsure(format!(
+            "Mondo's log says that it was made of {of} alone, and yet it has {} too{lacks}",
+            and(more)
+        )));
+    }
+    if gone.is_empty() && parts.is_empty() {
+        // `left_out` says enough.
+        return None;
+    }
+    let what = format!("not the whole system is in the backup: it was made of {of} alone (`-I`)");
+    let mut why = vec![String::from("Mondo's log has these paths")];
+    if !gone.is_empty() {
+        why.push(format!("not {}", and(gone)));
+    }
+    if !parts.is_empty() {
+        why.push(format!("only a part of {}", and(parts)));
+    }
+    Some((OpenKind::LeftOut, what, why.join(", and ")))
+}
+
+/// What the names in the backup say, where there is no log.
+fn by_names(beside: &Beside<'_>) -> Option<Told> {
+    // autorewritten
+    if beside.gone.is_empty() {
+        return None;
+    }
+    let none = format!("it has no {}", beside.gone.join(", no "));
+    if beside.starts() {
+        return Some(unsure(format!(
+            "{none}, and nearly every system has that.  What it was made of only Mondo's log \
+             would say"
+        )));
+    }
+    let what = format!("not the whole system is in the backup: {none}");
+    let why = "every system has that, and an ordinary backup too.  What this one was made of only \
+               Mondo's log would say";
+    Some((OpenKind::LeftOut, what, why.into()))
+}
+
+/// Whether a list that has `/` has more that nobody names beside it: what Mondo comes to
+/// from there, or what is no path.  It can be one of some directories, damaged.
+fn looks_damaged(walk: &Walk<'_>) -> bool {
+    let root = Walk {
+        from: vec!["/"],
+        not: walk.not.clone(),
+    };
+    let needless = |f: &str| !f.starts_with('/') || root.seen(f) == Seen::Read;
+    walk.from.iter().any(|f| plain(f) != "/" && needless(f))
 }
 
 /// What a backup of less than everything lacks, of what every system has and of what was
@@ -398,45 +432,50 @@ struct Beside<'a> {
     more: Vec<&'a str>,
 }
 
+impl Beside<'_> {
+    /// Whether the restored system has what it needs to start.
+    fn starts(&self) -> bool {
+        let mut lacking = self.gone.iter().chain(&self.parts);
+        !lacking.any(|at| TO_START.contains(at))
+    }
+}
+
 /// LISTED: the log has a list of what the backup was made of, and not everything.
 fn beside<'a>(facts: &'a Facts, walk: &Walk<'_>, listed: bool) -> Beside<'a> {
-    let mut all = Beside::default();
+    // autorewritten
     // A backup with nothing in one of `INSIDE` was refused before (`partial_backup`).
     let there = |at: &str| {
         let kept = facts.names.kept.contains_key(refuse::slashless(at));
         kept || INSIDE.contains(&at) || refuse::files_at(facts, at) > 0
     };
-    let mut top: Vec<&str> = TOP.into_iter().chain(INSIDE).collect();
+    let mut top = [&TOP[..], &INSIDE[..]].concat();
     top.sort_unstable();
     // Where nothing says what the backup was made of `mount_empty` will do.
     let known = listed || facts.own_list.is_some();
-    let mounts = facts.mountlist.here().into_iter().flatten();
-    let mounts = mounts.filter(|_| known).map(|r| &r.mount[..]);
+    let rows = facts.mountlist.here().filter(|_| known);
+    let mounts = rows.into_iter().flatten().map(|r| r.mount.as_str());
+
+    let mut all = Beside::default();
     for at in top.into_iter().chain(mounts) {
-        let told = |g: &&str| in_dir(g, at);
-        let not = !at.starts_with('/') || at == "/";
-        if not || all.gone.iter().any(told) || all.parts.contains(&at) || all.more.contains(&at) {
-            continue;
-        }
-        if listed && walk.seen(at) != Seen::Never {
+        let is_dir = at.starts_with('/') && at != "/";
+        // What is below a missing directory is missing with it.
+        let told = all.gone.iter().any(|g| in_dir(g, at))
+            || all.parts.contains(&at)
+            || all.more.contains(&at);
+        let reached = listed && walk.seen(at) != Seen::Never;
+        if !is_dir || told || reached {
             continue;
         }
         if listed && walk.from.iter().any(|f| in_dir(at, f)) {
             all.parts.push(at);
-        } else if there(at) {
-            all.more.extend(listed.then_some(at));
-        } else {
+        } else if !there(at) {
             all.gone.push(at);
+        } else if listed {
+            all.more.push(at);
         }
     }
     all
 }
-
-const GONE: &str =
-    "whatever wasn't saved is gone after a restore: it must come from another backup";
-const NO_START: &str = "the restored system may not start before the missing directories are there \
-                        again.  And whatever else wasn't saved is gone: it must come from another \
-                        backup";
 
 /// Where an image was mounted, a snap's as a rule, of which the backup has files,
 /// and how many each has.

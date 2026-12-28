@@ -189,44 +189,41 @@ impl List {
 
     /// The frame at `row`, the rows inside it.
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
+        // autorewritten
         c.frame(row, FRAME_COL, self.window + 2, FRAME_W, DIALOG);
         let sel = self.cur.unwrap_or(self.top);
         let (first, count, above, below) =
             items_window(&self.heights(), usize::from(self.window), sel, self.top);
-        let mut r = row + 1;
-        let end = row + 1 + self.window;
+        let start = row + 1;
+        let end = start + self.window - u16::from(below);
         if above {
-            c.text_in(r, ROW_COL, ROW_W, &Clean::ours("^ more above"), DIALOG);
-            r += 1;
+            c.text_in(start, ROW_COL, ROW_W, &Clean::ours("^ more above"), DIALOG);
         }
+        // The rows left for the items, between the markers.
+        let mut free = start + u16::from(above)..end;
         for (i, item) in self.rows.iter().enumerate().skip(first).take(count) {
             let here = self.cur == Some(i);
-            let a = match (here, focused) {
+            let attr = match (here, focused) {
                 (true, true) => DIALOG.focus(),
                 (true, false) if !self.radio => NOTE,
                 _ => DIALOG,
             };
-            for (k, line) in item.iter().enumerate() {
-                if r >= end - u16::from(below) {
-                    break;
-                }
+            // An item taller than the window is cut where the free rows end.
+            for (k, (line, r)) in item.iter().zip(&mut free).enumerate() {
                 let mark = match (self.radio, k, here) {
                     (false, _, _) => "",
                     (true, 0, true) => "(*) ",
                     (true, 0, false) => "( ) ",
                     (true, _, _) => "    ",
                 };
-                let t = Clean::ours(mark).join("", line);
-                c.text_in(r, ROW_COL, ROW_W, &t, a);
+                c.text_in(r, ROW_COL, ROW_W, &Clean::ours(mark).join("", line), attr);
                 if here && focused && k == 0 {
                     c.cursor = Some((r, ROW_COL));
                 }
-                r += 1;
             }
         }
         if below {
-            r = end - 1;
-            c.text_in(r, ROW_COL, ROW_W, &Clean::ours("v more below"), DIALOG);
+            c.text_in(end, ROW_COL, ROW_W, &Clean::ours("v more below"), DIALOG);
         }
     }
 }

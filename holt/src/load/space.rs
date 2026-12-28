@@ -233,7 +233,8 @@ impl Builder<'_> {
     /// those stages' commands.
     pub(crate) fn space(&mut self, format: &[Cmd], restore: &[Cmd]) -> Vec<Doubt> {
         let mut out = Vec::new();
-        if self.fam.is_some() {
+        // (`FreeBSD`'s dump has ZFS's figures; not a UFS's.)
+        if !matches!(self.fam, None | Some(crate::other::Family::FreeBsd)) {
             return out;
         }
         for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
@@ -637,7 +638,10 @@ impl Builder<'_> {
             .last
             .mounts
             .iter()
-            .filter(|(_, c)| c.argv.first().is_some_and(|p| p == "zfs"))
+            .filter(|(_, c)| {
+                c.argv.first().is_some_and(|p| p == "zfs")
+                    || self.fam.is_some() && c.argv.starts_with(&["mount", "-t", "zfs"].map(String::from))
+            })
             .filter_map(|(_, c)| mounted(c).map(|(ds, _, _)| ds.to_string()))
             .filter(|ds| of_pool(ds))
             .collect();
@@ -653,15 +657,11 @@ impl Builder<'_> {
             return None;
         }
         let most = self.pool_most(pool)?;
-        let logical = sum(live.iter().map(|d| {
+        let held = |d: &Value| {
             d.at(&["space", "logical_referenced_bytes"])
                 .and_then(Value::as_u64)
-        }));
-        let referenced = sum(live
-            .iter()
-            .map(|d| d.get("referenced").and_then(Value::as_u64)));
-        let (logical, referenced) = (logical?, referenced?);
-        let off = |d: &Value| {
+        };
+        let dedups = |d: &Value| {
             let dedup =
                 std::iter::successors(d.get_str("name"), |n| n.rsplit_once('/').map(|(up, _)| up))
                     .find_map(|n| {
@@ -669,10 +669,21 @@ impl Builder<'_> {
                         d.at(&["properties", "dedup", "value"])
                             .and_then(Value::as_str)
                     });
-            d.get_str("compression") == Some("off") && dedup.is_none_or(|v| v == "off")
+            dedup.is_some_and(|v| v != "off")
         };
-        if live.iter().all(|d| off(d)) && logical / 10 * 9 > most {
-            let fss: Vec<String> = live
+        // (Where the restore's own copies share their blocks, it isn't known.)
+        let referenced = sum(live
+            .iter()
+            .filter(|d| !dedups(d))
+            .map(|d| held(d).and(d.get("referenced")?.as_u64())))?;
+        let off = |d: &Value| d.get_str("compression") == Some("off") && !dedups(d);
+        // Those that nothing makes smaller: what they hold is written out in
+        // full, copies whose blocks the source shared (`cp` on ZFS 2.3 and
+        // later, `FreeBSD` 15) too.
+        let full: Vec<&&Value> = live.iter().filter(|d| off(d)).collect();
+        let whole = sum(full.iter().map(|d| held(d)))?;
+        if whole / 10 * 9 > most {
+            let fss: Vec<String> = full
                 .iter()
                 .filter_map(|d| d.get_str("name"))
                 .map(|n| format!("zfs {n}"))
@@ -683,7 +694,7 @@ impl Builder<'_> {
                 fstype: "zfs",
                 id: name,
                 mounts,
-                need: logical / 10 * 9,
+                need: whole / 10 * 9,
                 most,
                 places,
                 globs: vec![],
@@ -695,8 +706,11 @@ impl Builder<'_> {
         let root = all.iter().find(|d| d.get_str("name") == Some(&name))?;
         let share = |k: &str| root.get(k).and_then(Value::as_u64);
         let (used, free) = (share("used")?, share("available")?);
-        let was = used.saturating_add(free);
-        let size = scaled(was, (most, pool.get("size").and_then(Value::as_u64)?));
+        // (Blocks that copies share count in `used` once for each, dedup's too:
+        // more than the pool can hold.)
+        let whole_pool = pool.get("size").and_then(Value::as_u64)?;
+        let was = used.saturating_add(free).min(whole_pool);
+        let size = scaled(was, (most, whole_pool));
         let kept = reserve(size, Some((was, free)));
         if referenced.saturating_add(kept) > size {
             let text = format!(

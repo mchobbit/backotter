@@ -702,6 +702,58 @@ fn a_zfs_pool_is_refused_only_by_both_figures() {
     assert_eq!(n(&corpus_dump("debian13-zfs")), 0);
 }
 
+/// `FreeBSD` 15.2 on the X13, 2026-12-28: 45 copies of a 6 GiB file, made by
+/// `cp`, shared their blocks: 16 GiB of a pool of 230.  A restore writes them
+/// out, and stopped with the pool full, the disk erased and nothing said.
+#[test]
+fn copies_that_share_their_blocks_are_counted_on_freebsd() {
+    // The corpus's FreeBSD 15 with a dataset of VMS bytes, COMPRESSION.
+    let with = |vms: u64, compression: &str| {
+        let mut v = corpus_dump("freebsd15");
+        let zfs = v.get_mut("storage").unwrap().get_mut("zfs").unwrap();
+        let tools = zfs.get_mut("tools").unwrap();
+        // (As a dump has it since; its partition is of 15,030,288,384 bytes.)
+        let pool = &mut tools.get_mut("imported_pools").unwrap().as_array_mut().unwrap()[0];
+        set_at(pool, &["size"], Value::from(14_495_514_624u64));
+        let sets = tools.get_mut("datasets").unwrap().as_array_mut().unwrap();
+        for d in sets.iter_mut() {
+            let n = d.get_u64("referenced").unwrap_or(0);
+            set_at(d, &["space"], Obj::new().set("logical_referenced_bytes", n).build());
+            // (Its own, not the space that the copies share.)
+            if d.get_str("name") == Some("zroot") {
+                set_at(d, &["used"], Value::from(vms + GIB));
+                set_at(d, &["available"], Value::from(12 * GIB));
+            }
+        }
+        let home = sets.iter_mut().find(|d| d.get_str("name") == Some("zroot/home")).unwrap();
+        set_at(home, &["compression"], Value::from(compression));
+        set_at(home, &["referenced"], Value::from(vms));
+        set_at(home, &["space"], Obj::new().set("logical_referenced_bytes", vms).build());
+        v
+    };
+    let v = with(40 * GIB, "off");
+    let of = |out: &[String]| asked(&v, &REPO, listing(out));
+    let (p, _, calls) = of(&[file("/home/vm1", 20 * GIB, ""), file("/home/vm2", 19 * GIB, "")]);
+    assert_eq!((p.len(), calls.len()), (1, 1), "{p:?}");
+    assert!(p[0].text.contains("ZFS pool zroot (/home)"), "{}", p[0].text);
+    // Nor is what lies elsewhere counted: the root is compressed.
+    assert!(of(&[file("/home/vm1", GIB, ""), file("/usr/x", 39 * GIB, "")]).0.is_empty());
+    // Compressed: a warning, for all that the source's `used` says.
+    let n = |v: &Value| notes(&built(v, &REPO), NoteCode::LiveMayNotFit).len();
+    let on = with(40 * GIB, "on");
+    assert_eq!((built(&on, &REPO).space.len(), n(&on)), (0, 1));
+    // Where dedup is on, the restored copies share their blocks too.
+    let mut dedup = on.clone();
+    let tools = dedup.get_mut("storage").unwrap().get_mut("zfs").unwrap().get_mut("tools").unwrap();
+    let sets = tools.get_mut("datasets").unwrap().as_array_mut().unwrap();
+    let home = sets.iter_mut().find(|d| d.get_str("name") == Some("zroot/home")).unwrap();
+    let is = Obj::new().set("value", "on").set("source", "local").build();
+    set_at(home, &["properties"], Obj::new().set("dedup", is).build());
+    assert_eq!(n(&dedup), 0);
+    let small = with(GIB, "on");
+    assert_eq!((built(&small, &REPO).space.len(), n(&small)), (0, 0));
+}
+
 #[test]
 fn the_dump_records_what_each_subvolume_holds() {
     fn trees(at: &Path) -> std::io::Result<Box<dyn Trees>> {

@@ -15,6 +15,7 @@ use super::commands::{
 };
 use crate::json::Value;
 use crate::sys::Sys;
+use std::collections::BTreeSet;
 
 /// The types format makes and reads back.
 pub fn reads_back(ty: &str) -> bool {
@@ -116,26 +117,24 @@ pub fn luks2_flags_want(flags: &Value) -> Value {
 }
 
 fn is_flags_check(want: &Value) -> bool {
-    want.get(FLAGS_CHECK).and_then(Value::as_str) == Some("config_flags")
+    want.get_str(FLAGS_CHECK) == Some("config_flags")
 }
 
 /// A content's LUKS2 persistent flags (`config_flags`, the header JSON's
 /// names) as a set: their order and repeats don't count.
-fn flag_set(c: &Value) -> std::collections::BTreeSet<String> {
-    c.get("config_flags")
-        .and_then(Value::as_array)
+fn flag_set(c: &Value) -> BTreeSet<String> {
+    c.get_arr("config_flags")
         .into_iter()
         .flatten()
         .map(|f| f.as_str().map_or_else(|| f.compact(), str::to_string))
         .collect()
 }
 
-fn listed(set: &std::collections::BTreeSet<String>) -> String {
+fn listed(set: &BTreeSet<String>) -> String {
     if set.is_empty() {
-        "none".into()
-    } else {
-        set.iter().cloned().collect::<Vec<_>>().join(", ")
+        return "none".into();
     }
+    set.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 
 /// What differs between the persistent flags the source's LUKS2 header had
@@ -143,40 +142,43 @@ fn listed(set: &std::collections::BTreeSet<String>) -> String {
 /// the probe reads it): one sentence, naming both sets; nothing when they
 /// are the same set.
 pub fn luks2_flags(dev: &str, want: &Value, got: &Value) -> Vec<String> {
-    let got_ty = got.get("type").and_then(Value::as_str).unwrap_or_default();
-    let got_ver = got.get("version").and_then(Value::as_str).unwrap_or_default();
-    if got_ty != "crypto_LUKS" || got_ver != "2" {
+    // autorewritten
+    let ty = got.get_str("type").unwrap_or_default();
+    let version = got.get_str("version").unwrap_or_default();
+    if (ty, version) != ("crypto_LUKS", "2") {
+        let found = match ty {
+            "" => "nothing bko-holt's probe knows".to_string(),
+            "crypto_LUKS" => format!("LUKS{version}"),
+            _ => ty.to_string(),
+        };
         return vec![format!(
-            "{dev}: reads back as {}, not the LUKS2 container luksFormat just made",
-            match (got_ty, got_ver) {
-                ("", _) => "nothing bko-holt's probe knows".to_string(),
-                ("crypto_LUKS", v) => format!("LUKS{v}"),
-                (t, _) => t.to_string(),
-            }
+            "{dev}: reads back as {found}, not the LUKS2 container luksFormat just made"
         )];
     }
-    if let Some(e) = got.get("json_error").and_then(Value::as_str) {
+    if let Some(e) = got.get_str("json_error") {
         return vec![format!(
             "{dev}: its LUKS2 header's JSON area can't be read back ({e}), so its persistent flags can't be checked"
         )];
     }
-    let (w, g) = (flag_set(want), flag_set(got));
-    if w == g {
+    let (source, made) = (flag_set(want), flag_set(got));
+    if source == made {
         return Vec::new();
     }
-    let missing: std::collections::BTreeSet<String> = w.difference(&g).cloned().collect();
-    let extra: std::collections::BTreeSet<String> = g.difference(&w).cloned().collect();
+    let (missing, extra) = (&source - &made, &made - &source);
     let mut why = Vec::new();
     if !missing.is_empty() {
         why.push(format!("without {}", listed(&missing)));
     }
     if !extra.is_empty() {
-        why.push(format!("with {}, which the source's didn't have", listed(&extra)));
+        why.push(format!(
+            "with {}, which the source's didn't have",
+            listed(&extra)
+        ));
     }
     vec![format!(
         "{dev}: its LUKS2 header's persistent flags (config.flags) read back as {}, not the source's {} ({}); cryptsetup open --persistent exits 0 even when it can't write them",
-        listed(&g),
-        listed(&w),
+        listed(&made),
+        listed(&source),
         why.join(", ")
     )]
 }
@@ -192,12 +194,17 @@ pub fn line(dev: &str, content: &Value) -> String {
     let ty = content.get("type").and_then(Value::as_str).unwrap_or("?");
     // The open stage's read-back of a container's member (load/open.rs).
     if super::open::is_container(ty) {
-        let what = match (content.get("uuid").and_then(Value::as_str), content.get("label").and_then(Value::as_str)) {
+        let what = match (
+            content.get("uuid").and_then(Value::as_str),
+            content.get("label").and_then(Value::as_str),
+        ) {
             (Some(u), _) => format!(" {u}"),
             (None, Some(l)) => format!(" named {l}"),
             _ => String::new(),
         };
-        return format!("# check: {dev} is still the layout's {ty}{what} (read back by bko-holt's own probe), before it is opened\n");
+        return format!(
+            "# check: {dev} is still the layout's {ty}{what} (read back by bko-holt's own probe), before it is opened\n"
+        );
     }
     let what = match ty {
         "vfat" | "msdos" if content.get("mbr").is_some() => {
@@ -236,10 +243,18 @@ pub fn identity(dev: &str, want: &Value, got: &Value) -> Vec<String> {
     if ty != got_ty {
         return vec![format!(
             "{dev}: holds {}, not the layout's {ty}; left alone, nothing opened on it",
-            if got_ty.is_empty() { "nothing bko-holt's probe knows" } else { got_ty }
+            if got_ty.is_empty() {
+                "nothing bko-holt's probe knows"
+            } else {
+                got_ty
+            }
         )];
     }
-    let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_ascii_lowercase);
+    let field = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase)
+    };
     if let Some(w) = field(want, "uuid") {
         if field(got, "uuid").as_deref() != Some(w.as_str()) {
             return vec![format!(
@@ -518,7 +533,12 @@ mod tests {
         let e = one(differences(
             "/dev/vdb2",
             &src,
-            &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO & !0x0400, "root")),
+            &content(ext::sample::image(
+                T_COMPAT,
+                T_INCOMPAT,
+                T_RO & !0x0400,
+                "root",
+            )),
         ));
         assert_eq!(
             e,
@@ -526,7 +546,12 @@ mod tests {
         );
         let e = one(differences(
             "/dev/vdb2",
-            &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO & !0x0400, "root")),
+            &content(ext::sample::image(
+                T_COMPAT,
+                T_INCOMPAT,
+                T_RO & !0x0400,
+                "root",
+            )),
             &src,
         ));
         assert_eq!(
@@ -543,7 +568,12 @@ mod tests {
             differences(
                 "/dev/vdb2",
                 &both,
-                &content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO | 0x0400, "root"))
+                &content(ext::sample::image(
+                    T_COMPAT,
+                    T_INCOMPAT,
+                    T_RO | 0x0400,
+                    "root"
+                ))
             )
             .is_empty()
         );
@@ -552,7 +582,11 @@ mod tests {
         // mke2fs's own may be wrong.  Elsewhere it isn't asked.
         let new = content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root"));
         let sized = |c: &Value, blocks: u64, orphan: Option<u64>| {
-            let c = with(&with(c, "block_size", 1024u64.into()), "blocks", blocks.into());
+            let c = with(
+                &with(c, "block_size", 1024u64.into()),
+                "blocks",
+                blocks.into(),
+            );
             orphan.map_or(c.clone(), |n| with(&c, "orphan_file_blocks", n.into()))
         };
         for (n, had, made, asked) in [
@@ -587,12 +621,21 @@ mod tests {
             let want = with(&src, "errors_behavior", e.into());
             assert_eq!(
                 one(differences("/dev/vdb2", &want, &src)),
-                format!("/dev/vdb2: its errors behaviour reads back as continue, not the source's {e}"),
+                format!(
+                    "/dev/vdb2: its errors behaviour reads back as continue, not the source's {e}"
+                ),
             );
             assert!(differences("/dev/vdb2", &want, &want).is_empty());
         }
         // One the probe couldn't name isn't held.
-        assert!(differences("/dev/vdb2", &with(&src, "errors_behavior", "unknown".into()), &src).is_empty());
+        assert!(
+            differences(
+                "/dev/vdb2",
+                &with(&src, "errors_behavior", "unknown".into()),
+                &src
+            )
+            .is_empty()
+        );
         // ext3 made as ext4 is another type.
         let src = content(ext::sample::image(0x0004, 0x0002, 0x0001, ""));
         let e = one(differences(
@@ -815,7 +858,11 @@ mod tests {
         // mkfs.fat is told it (and may go past the disk's end).
         let bigger = content(fat::sample::fat32((1 << 20) + 2, 0x1234_abcd, "EFI"));
         assert!(differences("/dev/vda1", &src, &bigger).is_empty());
-        let whole = with(&src, "mbr", crate::json::parse(r#"{"entries":[]}"#).unwrap());
+        let whole = with(
+            &src,
+            "mbr",
+            crate::json::parse(r#"{"entries":[]}"#).unwrap(),
+        );
         let e = one(differences("/dev/sdr", &whole, &bigger));
         assert_eq!(
             e,
@@ -930,22 +977,51 @@ mod tests {
     #[test]
     fn a_containers_identity() {
         let v = |t: &str| crate::json::parse(t).unwrap();
-        let md = v(r#"{"type":"linux_raid_member","uuid":"0a0b0c0d-1111-2222-3333-444455556666","events":7}"#);
+        let md = v(
+            r#"{"type":"linux_raid_member","uuid":"0a0b0c0d-1111-2222-3333-444455556666","events":7}"#,
+        );
         assert!(identity("/dev/sdq1", &md, &with(&md, "events", Value::from(90u64))).is_empty());
-        let upper = with(&md, "uuid", Value::from("0A0B0C0D-1111-2222-3333-444455556666"));
+        let upper = with(
+            &md,
+            "uuid",
+            Value::from("0A0B0C0D-1111-2222-3333-444455556666"),
+        );
         assert!(identity("/dev/sdq1", &md, &upper).is_empty());
         assert_eq!(
-            one(identity("/dev/sdq1", &md, &with(&md, "uuid", Value::from("ffffffff-1111-2222-3333-444455556666")))),
+            one(identity(
+                "/dev/sdq1",
+                &md,
+                &with(
+                    &md,
+                    "uuid",
+                    Value::from("ffffffff-1111-2222-3333-444455556666")
+                )
+            )),
             "/dev/sdq1: its linux_raid_member is ffffffff-1111-2222-3333-444455556666, not the layout's 0a0b0c0d-1111-2222-3333-444455556666; left alone, nothing opened on it"
         );
         assert_eq!(
-            one(differences("/dev/sdq1", &md, &v(r#"{"type":"ext4","uuid":"0a0b0c0d-1111-2222-3333-444455556666"}"#))),
+            one(differences(
+                "/dev/sdq1",
+                &md,
+                &v(r#"{"type":"ext4","uuid":"0a0b0c0d-1111-2222-3333-444455556666"}"#)
+            )),
             "/dev/sdq1: holds ext4, not the layout's linux_raid_member; left alone, nothing opened on it"
         );
         let pool = v(r#"{"type":"zfs_member","label":"rpool","txg":5}"#);
-        assert!(identity("/dev/sdq2", &pool, &v(r#"{"type":"zfs_member","label":"rpool","uuid":"123","txg":99}"#)).is_empty());
+        assert!(
+            identity(
+                "/dev/sdq2",
+                &pool,
+                &v(r#"{"type":"zfs_member","label":"rpool","uuid":"123","txg":99}"#)
+            )
+            .is_empty()
+        );
         assert_eq!(
-            one(identity("/dev/sdq2", &pool, &v(r#"{"type":"zfs_member","label":"bpool"}"#))),
+            one(identity(
+                "/dev/sdq2",
+                &pool,
+                &v(r#"{"type":"zfs_member","label":"bpool"}"#)
+            )),
             "/dev/sdq2: a member of pool bpool, not the layout's rpool; left alone, nothing opened on it"
         );
         assert_eq!(
@@ -958,10 +1034,20 @@ mod tests {
         let u = "a3a3a3a3-0000-4000-8000-000000000003";
         t.file("/dev/sdq3", probe::luks::sample::luks2(u, ""));
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let luks = v(&format!(r#"{{"type":"crypto_LUKS","uuid":"{u}","version":"2"}}"#));
+        let luks = v(&format!(
+            r#"{{"type":"crypto_LUKS","uuid":"{u}","version":"2"}}"#
+        ));
         assert_eq!(check(&s, "/dev/sdq3", &luks), Ok(()));
-        let other = with(&luks, "uuid", Value::from("b4b4b4b4-0000-4000-8000-000000000003"));
-        assert!(check(&s, "/dev/sdq3", &other).unwrap_err().contains("not the layout's b4b4b4b4"));
+        let other = with(
+            &luks,
+            "uuid",
+            Value::from("b4b4b4b4-0000-4000-8000-000000000003"),
+        );
+        assert!(
+            check(&s, "/dev/sdq3", &other)
+                .unwrap_err()
+                .contains("not the layout's b4b4b4b4")
+        );
         t.file("/dev/sdq3", vec![0u8; 65536]);
         assert_eq!(
             check(&s, "/dev/sdq3", &luks).unwrap_err(),
@@ -978,17 +1064,37 @@ mod tests {
     fn luks2_persistent_flags_read_back() {
         let v = |t: &str| crate::json::parse(t).unwrap();
         let want = |f: &str| luks2_flags_want(&v(f));
-        let got = |f: &str| v(&format!(r#"{{"type":"crypto_LUKS","version":"2","uuid":"u","config_flags":{f}}}"#));
+        let got = |f: &str| {
+            v(&format!(
+                r#"{{"type":"crypto_LUKS","version":"2","uuid":"u","config_flags":{f}}}"#
+            ))
+        };
         let ad = want(r#"["allow-discards"]"#);
         assert_eq!(
             ad,
-            v(r#"{"type":"crypto_LUKS","version":"2","config_flags":["allow-discards"],"readback_of":"config_flags"}"#)
+            v(
+                r#"{"type":"crypto_LUKS","version":"2","config_flags":["allow-discards"],"readback_of":"config_flags"}"#
+            )
         );
         assert!(differences("/dev/vdb3", &ad, &got(r#"["allow-discards"]"#)).is_empty());
         // Order and repeats.
         let two = want(r#"["same-cpu-crypt","allow-discards","same-cpu-crypt"]"#);
-        assert!(luks2_flags("/dev/vdb3", &two, &got(r#"["allow-discards","same-cpu-crypt"]"#)).is_empty());
-        assert!(luks2_flags("/dev/vdb3", &two, &got(r#"["same-cpu-crypt","allow-discards"]"#)).is_empty());
+        assert!(
+            luks2_flags(
+                "/dev/vdb3",
+                &two,
+                &got(r#"["allow-discards","same-cpu-crypt"]"#)
+            )
+            .is_empty()
+        );
+        assert!(
+            luks2_flags(
+                "/dev/vdb3",
+                &two,
+                &got(r#"["same-cpu-crypt","allow-discards"]"#)
+            )
+            .is_empty()
+        );
         // Missing (cryptsetup's "cannot make flags persistent", or one the
         // kernel didn't report active).
         assert_eq!(
@@ -996,26 +1102,46 @@ mod tests {
             "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as none, not the source's allow-discards (without allow-discards); cryptsetup open --persistent exits 0 even when it can't write them"
         );
         assert_eq!(
-            one(luks2_flags("/dev/vdb3", &ad, &v(r#"{"type":"crypto_LUKS","version":"2"}"#))),
+            one(luks2_flags(
+                "/dev/vdb3",
+                &ad,
+                &v(r#"{"type":"crypto_LUKS","version":"2"}"#)
+            )),
             one(luks2_flags("/dev/vdb3", &ad, &got("[]")))
         );
         assert_eq!(
-            one(luks2_flags("/dev/vdb3", &two, &got(r#"["allow-discards"]"#))),
+            one(luks2_flags(
+                "/dev/vdb3",
+                &two,
+                &got(r#"["allow-discards"]"#)
+            )),
             "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as allow-discards, not the source's allow-discards, same-cpu-crypt (without same-cpu-crypt); cryptsetup open --persistent exits 0 even when it can't write them"
         );
         // One more.
         assert_eq!(
-            one(luks2_flags("/dev/vdb3", &ad, &got(r#"["no-read-workqueue","allow-discards"]"#))),
+            one(luks2_flags(
+                "/dev/vdb3",
+                &ad,
+                &got(r#"["no-read-workqueue","allow-discards"]"#)
+            )),
             "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as allow-discards, no-read-workqueue, not the source's allow-discards (with no-read-workqueue, which the source's didn't have); cryptsetup open --persistent exits 0 even when it can't write them"
         );
         // Both, and a flag that isn't a string.
         assert_eq!(
-            one(luks2_flags("/dev/vdb3", &two, &got(r#"["allow-discards",7]"#))),
+            one(luks2_flags(
+                "/dev/vdb3",
+                &two,
+                &got(r#"["allow-discards",7]"#)
+            )),
             "/dev/vdb3: its LUKS2 header's persistent flags (config.flags) read back as 7, allow-discards, not the source's allow-discards, same-cpu-crypt (without same-cpu-crypt, with 7, which the source's didn't have); cryptsetup open --persistent exits 0 even when it can't write them"
         );
         // Not the LUKS2 container luksFormat made.
         assert_eq!(
-            one(luks2_flags("/dev/vdb3", &ad, &v(r#"{"type":"crypto_LUKS","version":"1","config_flags":["allow-discards"]}"#))),
+            one(luks2_flags(
+                "/dev/vdb3",
+                &ad,
+                &v(r#"{"type":"crypto_LUKS","version":"1","config_flags":["allow-discards"]}"#)
+            )),
             "/dev/vdb3: reads back as LUKS1, not the LUKS2 container luksFormat just made"
         );
         assert_eq!(
@@ -1023,7 +1149,13 @@ mod tests {
             "/dev/vdb3: reads back as ext4, not the LUKS2 container luksFormat just made"
         );
         assert_eq!(
-            one(luks2_flags("/dev/vdb3", &ad, &v(r#"{"type":"crypto_LUKS","version":"2","json_error":"bad at 3","config_flags":["allow-discards"]}"#))),
+            one(luks2_flags(
+                "/dev/vdb3",
+                &ad,
+                &v(
+                    r#"{"type":"crypto_LUKS","version":"2","json_error":"bad at 3","config_flags":["allow-discards"]}"#
+                )
+            )),
             "/dev/vdb3: its LUKS2 header's JSON area can't be read back (bad at 3), so its persistent flags can't be checked"
         );
         // The plan's line, and the step is a read-back, not a note.
@@ -1036,7 +1168,10 @@ mod tests {
         // Read from the device itself: the sample header has allow-discards.
         use crate::sys::FakeRunner;
         let t = crate::testutil::Tree::new("load-readback-luks2-flags");
-        t.file("/dev/sdq3", probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""));
+        t.file(
+            "/dev/sdq3",
+            probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         assert_eq!(check(&s, "/dev/sdq3", &ad), Ok(()));
         assert!(

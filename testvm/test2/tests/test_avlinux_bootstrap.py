@@ -1,6 +1,7 @@
 """avlinux-bootstrap.sh (testvm/realworld: AV Linux MX Edition 25.3.1 from the
 rescue stick, laid out as its installer does "Regular install using the entire
-disk" with "Encrypt" and nothing else changed: one LUKS volume, /home in /).
+disk" with "Encrypt" and nothing else changed: one LUKS volume, /home in /) and
+its QEMU rehearsal.
 
 The arguments, the pins and names, and the installer's rules as the script's
 own functions run them from its text: autopart's sizes and parted arguments,
@@ -8,9 +9,16 @@ blkdiscard's ranges, the mount options, /etc/fstab and /etc/crypttab to the
 byte, copyLinux's sources, the swap file's size, zram's settings, /etc/hosts,
 the DHCP client's host name, GRUB's command line, the firmware's entries; what
 apt may not do.  The Secure Boot check and the guards of the erase and of the
-writes.  No root, no disk: the script stops at its root check.  Runs on bash
-3.2."""
+writes.  The rehearsal: what it stages (`backshot1 stage`'s scripts), its boots,
+its firmware, what it hands to bs1-qemu.py, what it expects of the installed
+system (the same table, fstab and crypttab as the bootstrap's functions make),
+its checks and notes on the guest run here with fake tools, and bs1-luks's
+luks_adopt (family D) on a fake root with the bootstrap's crypttab.  Its
+AVL_GUEST mode and make-avlinux.sh are test_make_avlinux.py's.  No root, no disk:
+the script stops at its root check.  Runs on bash 3.2 (the luks_adopt test:
+bash 4)."""
 
+import json
 import os
 import re
 import shutil
@@ -18,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -30,13 +39,23 @@ if os.geteuid() == 0:
 
 TESTVM = Path(__file__).resolve().parents[2]
 SCRIPT = TESTVM / "realworld" / "avlinux-bootstrap.sh"
+QEMU = TESTVM / "realworld" / "avlinux-bootstrap-qemu.sh"
+BS1 = TESTVM / "realworld" / "backshot1"
 BASH = shutil.which("bash")
+BASH4 = shtools.bash()
 # sed -i with no suffix, realpath -m: GNU's.
 shtools.gnu_first("sed", "realpath")
 GNU_SED = shtools.gnu("sed")
 TEXT = SCRIPT.read_text()
-# TEXT without its comment lines.
-CODE = "".join(line for line in TEXT.splitlines(keepends=True) if not line.lstrip().startswith("#"))
+QTEXT = QEMU.read_text()
+
+
+def code(text):
+    """TEXT without its comment lines."""
+    return "".join(line for line in text.splitlines(keepends=True) if not line.lstrip().startswith("#"))
+
+
+CODE, QCODE = code(TEXT), code(QTEXT)
 ROOT = "6d1b0a3e-2c4f-4e5d-9a8b-7c6d5e4f3a2b"
 BOOT_UUID = "a1b2c3d4-0011-4223-8445-566778899aab"
 ESP_UUID = "1A2B-3C4D"
@@ -47,8 +66,8 @@ MIB = 1 << 20
 HOSTS = "127.0.0.1\tlocalhost\n127.0.1.1      mx1.example.dom mx1\n\n::1     localhost ip6-localhost ip6-loopback\n"
 
 
-def function(name):
-    return shtools.bash_function(TEXT, name)
+def function(name, text=TEXT):
+    return shtools.bash_function(text, name)
 
 
 def pinned(name):
@@ -70,9 +89,26 @@ FUNCTIONS = ["die", "check_passphrase", "root_mib", "mkpart_args", "blank_args",
 PRELUDE = "set -euo pipefail\n" + CONSTANTS + "".join(function(f) for f in FUNCTIONS)
 
 
-def bash(body, stdin=None, env=None):
-    r = subprocess.run([BASH, "-c", body], capture_output=True, text=True, input=stdin, timeout=60, env=env)
+# The rehearsal's settings, AVL_GUEST's among them, then its expectations and
+# its checks for the guest: assignments and functions only, up to where it
+# starts to write.
+HEAD = f"HERE={SCRIPT.parent}\n" + re.search(r"^SERIAL=BKOAVLTEST.*?^fi\n", QTEXT, re.M | re.S).group(0)
+EXPECT = (HEAD + QTEXT[QTEXT.index("# --- What must come out"):QTEXT.index('\nmkdir -p "$W"\n')] + "\n"
+          + re.search(r"^BS1=\$B/backshot1\n.*?^LUKS_FILES='[^']*'\n", QTEXT, re.M | re.S).group(0))
+
+
+def bash(body, stdin=None, env=None, shell=BASH):
+    r = subprocess.run([shell, "-c", body], capture_output=True, text=True, input=stdin, timeout=60, env=env)
     return r.returncode, r.stdout, r.stderr
+
+
+def expect(body, guest=""):
+    """BODY's output, with the rehearsal's expectations defined; GUEST's
+    install's (its setup script is any file that isn't empty)."""
+    mode = f"AVL_GUEST={guest} AVL_GUEST_SETUP={SCRIPT}\n" if guest else ""
+    rc, out, err = bash("set -euo pipefail\n" + mode + EXPECT + body)
+    assert rc == 0, err
+    return out
 
 
 def exe(path, text):
@@ -103,6 +139,19 @@ class Tmp(unittest.TestCase):
 
     def sh(self, body, stdin=None):
         return bash(PRELUDE + body, stdin, self.env())
+
+    def vm(self, args, guest=""):
+        """The rehearsal's vm ARGS with a fake python3 (the port is free) and
+        QEMU: its argv."""
+        log = self.t / "argv"
+        log.unlink(missing_ok=True)
+        exe(self.bin / "python3", "#!/bin/sh\nexit 0\n")
+        exe(self.bin / "qemu-system-x86_64", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\n")
+        mode = f"AVL_GUEST={guest} AVL_GUEST_SETUP={SCRIPT}\n" if guest else ""
+        rc, out, err = bash(f"set -euo pipefail\n{mode}{HEAD}W={self.t} OVMF=/o PORT=3067 INTERNAL=/i.qcow2\n"
+                            f"{function('die', QTEXT)}{function('vm', QTEXT)}vm {args}\nwait\n", env=self.env())
+        self.assertEqual(rc, 0, err)
+        return log.read_text().splitlines()
 
     def out(self, body, stdin=None):
         rc, out, err = self.sh(body, stdin)
@@ -622,14 +671,477 @@ class SecureBoot(shtools.SecureBootRead, unittest.TestCase):
 
 class Scripts(unittest.TestCase):
     def test_syntax(self):
-        r = subprocess.run([BASH, "-n", str(SCRIPT)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.access(SCRIPT, os.X_OK))
+        for f in (SCRIPT, QEMU):
+            r = subprocess.run([BASH, "-n", str(f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{f.name}: {r.stderr}")
+            self.assertTrue(os.access(f, os.X_OK), f.name)
 
     @unittest.skipUnless(shutil.which("shellcheck"), "no shellcheck here")
     def test_shellcheck(self):
-        r = subprocess.run(["shellcheck", "-S", "warning", str(SCRIPT)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run(["shellcheck", "-S", "warning", str(SCRIPT), str(QEMU)], capture_output=True, text=True, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_qemu_usage(self):
+        for args in ([], ["/a.img"], ["/a.img", "/m.iso", "/tools"]):
+            r = subprocess.run([BASH, str(QEMU), *args], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("usage: avlinux-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]", r.stderr)
+
+    def test_janitor_row(self):
+        rows = [line.split("\t") for line in (TESTVM / "janitor-rules.tsv").read_text().splitlines() if not line.startswith("#")]
+        ours = [r for r in rows if r[0] == "/mnt/bko-ram/avlinux-wt"]
+        self.assertEqual(len(ours), 1)
+        self.assertEqual(ours[0][1:6], ["record", "-", "report", "-", "*"])
+        self.assertIn("avlinux-bootstrap-qemu.sh", ours[0][6])
+        self.assertTrue(any(r[0] == "/bkoscratch/*-wt" for r in rows))
+
+    def test_bs1_all_row(self):
+        rows = [r for r in json.loads((BS1 / "bs1-all/rows.json").read_text())["rows"] if r["id"] == "bs-avlinux"]
+        self.assertEqual(len(rows), 1)
+        b = rows[0]["bootstrap"]
+        self.assertEqual((b["script"], b["inputs"][0]["name"]), (SCRIPT.name, pinned("ISO_NAME")))
+        self.assertEqual(b["ok"], CODE.rstrip().splitlines()[-1].removeprefix("echo "))
+
+
+class Rehearsal(Tmp):
+    def test_pins_come_from_the_script(self):
+        for n in ("ISO_NAME", "ISO_BYTES", "KVER"):
+            line = re.search(rf"^{n}=\$\(sed [^\n]*\)$", QTEXT, re.M).group(0)
+            rc, out, err = bash(f'set -euo pipefail\nHERE={SCRIPT.parent}\n{line}\nprintf %s "${n}"')
+            self.assertEqual((rc, out), (0, pinned(n)), err)
+
+    def test_nothing_of_mx_is_left(self):
+        # Its two volumes, its sysvinit, its names.
+        for word in ("HOME_LUKS", "decrypt_keyctl", "runlevel", "elogind", "EFI/MX", "MX Linux", "rootMX", "bko-mx", "UFW_INSTALLED", "vm mx"):
+            self.assertNotIn(word, QCODE)
+
+    def test_drive_layout(self):
+        for want in ("P=$B/backshot1/avlinux\n", "KD=$B/backshot1/keys\n", 'put "$HERE/avlinux-bootstrap.sh" "$P/avlinux-bootstrap.sh" 755',
+                     'put "$ISO" "$P/$ISO_NAME" 644', "for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-passphrase; do put",
+                     "bash $P/avlinux-bootstrap.sh $SERIAL $P/$ISO_NAME $KD $HOST", "grep -qx BKO-AVL-INSTALL-OK"):
+            self.assertIn(want, QTEXT)
+        # The ISO fits on the drive, with room for BackShot1's scripts.
+        gib = int(re.search(r'^truncate -s (\d+)G "\$W/drive\.raw"$', QTEXT, re.M).group(1))
+        mib = int(re.search(r'"\$W/drive\.raw" (\d+)M$', QTEXT, re.M).group(1))
+        self.assertLess(mib, gib * 1024 - 2)
+        self.assertGreater(mib * MIB, int(pinned("ISO_BYTES")) + (1 << 30))
+        # The rehearsal's own directory on the stick isn't in the script's way.
+        self.assertIn("R=/run/avlinux-rehearse ", QTEXT)
+        self.assertFalse("/run/avlinux-rehearse".startswith(pinned("W")))
+        self.assertIn(f"'! grep -qsE \\\" {pinned('W')}[ /]\\\"", QTEXT)
+
+    def test_boots(self):
+        # ("avlinux", "-"): a guest's only (test_make_avlinux.py).
+        self.assertEqual(re.findall(r"^\s*vm (\S+) (\S+)$", QCODE, re.M),
+                         [("rescue", "rescue"), ("avlinux", "-"), ("avlinux", "drive"), ("avlinux-drive", "drive")])
+        # The passphrase is typed at the first boot only.
+        self.assertEqual(re.findall(r"^\s*typer (\S+)", QCODE, re.M), ["avlinux"])
+        self.assertEqual(re.findall(r"^\s*booted (\S+)$", QCODE, re.M), ["avlinux", "avlinux-drive"])
+        self.assertEqual(len(re.findall(r'^    on root "sh \$BS1/bs1-adopt" ', QCODE, re.M)), 2)
+        self.assertEqual(expect('echo "$HOST $TDEV $TP $SIZE"'), f"avltest /dev/nvme0n1 /dev/nvme0n1p {DISK_512G}\n")
+
+    def test_port_is_its_own(self):
+        port = int(re.search(r"^PORT=\$\{5:-(\d+)\}$", QTEXT, re.M).group(1))
+        for other in (TESTVM / "realworld").glob("*-qemu.*"):
+            if other != QEMU:
+                self.assertNotRegex(other.read_text(), rf"\b({port}|{port + 1})\b", other.name)
+        self.assertIn("is taken (another session's VM?)", function("vm", QTEXT))
+        self.assertIn('port_free "$((PORT + 1))" || die', QTEXT)
+
+    def test_passphrase_never_on_a_command_line(self):
+        self.assertNotIn('$(cat "$PASS")', QCODE)
+        self.assertNotRegex(QCODE, r"\$\(<\s*\"?\$PASS")
+        for line in QCODE.splitlines():
+            if "$PASS" in line:
+                self.assertRegex(line, r'>"\$PASS"|<"\$PASS"|grep -qaF -f "\$PASS" |type-luks-passphrase\.py|cp -p ', line)
+
+    def test_ssh_goes_under_timeout(self):
+        for line in QCODE.splitlines():
+            if re.search(r"(^|[\s;&|(])(ssh|scp) \"\$\{", line):
+                self.assertRegex(line, r"timeout --foreground \S+ (ssh|scp) ", line)
+
+    def test_vm(self):
+        for args, rescue in (("rescue rescue", True), ("avlinux drive", False), ("avlinux-drive drive", False)):
+            argv = self.vm(args)
+            self.assertIn("nvme,drive=internal,serial=BKOAVLTEST", argv)
+            self.assertIn("usb-storage,bus=usb.0,drive=drive,serial=BKOBACKUPA", argv)
+            self.assertEqual("bootindex=1" in " ".join(argv), rescue)
+            self.assertEqual([a for a in argv if a.startswith("virtio-blk-pci")],
+                             ["virtio-blk-pci,drive=dup1,serial=BKODUPSERIAL", "virtio-blk-pci,drive=dup2,serial=BKODUPSERIAL",
+                              "virtio-blk-pci,drive=holder,serial=BKOHOLDER"] if rescue else [])
+            # Secure Boot's firmware with an empty store: off.
+            self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=/o/OVMF_CODE_4M.secboot.fd", argv)
+            self.assertIn("driver=cfi.pflash01,property=secure,value=on", argv)
+            self.assertIn("user,id=n,hostfwd=tcp:127.0.0.1:3067-:22", argv)
+            self.assertEqual(argv[argv.index("-m") + 1], "8192")
+        self.assertIn('cp "$OVMF/OVMF_VARS_4M.fd" "$W/vars.fd"', QTEXT)
+
+    def test_refusals_match_the_scripts_words(self):
+        """What the script says at each refusal, its own words with the
+        rehearsal's names in, fits the pattern the rehearsal looks for."""
+        names = ("ISO_BYTES=5166333952 ISO_NAME=x.iso ISO_SHA256=y R=/run/avlinux-rehearse DUP=BKODUPSERIAL drive_serial=BKOBACKUPA TDEV=/dev/nvme0n1\n"
+                 "stat() { echo 2; }\n")
+        want = dict(re.findall(r'^\s*refused "([^"]*)" "((?:[^"\\]|\\.)*)"', QTEXT, re.M))
+        self.assertEqual(len(want), 7)
+        for what, words, given in (
+                ("an ISO of another size", r"\$ISO is \$\(stat [^\n]*?bytes, not [^\n]*?\)", "ISO=/run/avlinux-rehearse/short.iso"),
+                ("an ISO of the right size with other bytes", r"\$ISO's sha256 is \$sum, not [^\"]*", f"ISO=/run/avlinux-rehearse/other.iso sum={'a' * 64}"),
+                ("a serial no disk has", r"not exactly one disk has serial [^\n]*\)\)?", "SERIAL=NOSUCHSERIAL0 disks="),
+                ("a serial two disks share", r"not exactly one disk has serial [^\n]*\)\)?", "SERIAL=BKODUPSERIAL disks=$'/dev/vda\\n/dev/vdb'"),
+                ("a USB disk (the drive)", r"\$DISK \(serial \$SERIAL\) is a USB disk", "DISK=/dev/sdb SERIAL=BKOBACKUPA"),
+                ("the disk holding KEYS_DIR", r"\$2 is on \$DISK", "DISK=/dev/vdc; set -- x /run/avlinux-rehearse/holder"),
+                ("the target with its ESP mounted", r"something on \$DISK is mounted", "DISK=/dev/nvme0n1")):
+            with self.subTest(what=what):
+                line = next(x for x in TEXT.splitlines() if "die \"" in x and re.search(words, x))
+                said = re.search(r'die "(.*)"(?:; (?:fi|continue; fi))?$', line).group(1)
+                rc, out, err = bash(f'{names}{given}\nprintf "%s\\n" "avlinux-bootstrap: {said}"\nprintf "%s" "{want[what]}"')
+                self.assertEqual(rc, 0, err)
+                msg, pat = out.split("\n", 1)
+                r = subprocess.run(["grep", "-qE", pat], input=msg + "\n", text=True)
+                self.assertEqual(r.returncode, 0, (msg, pat))
+
+    def test_nvram_first(self):
+        good = ("BootCurrent: 0001\nTimeout: 0 seconds\nBootOrder: 0004,0001,0002\nBoot0001* UiApp\tFvVol(x)\n"
+                "Boot0004* AVL-MXe\tHD(1,GPT,5,0x800,0x80000)/\\EFI\\AVL-MXe\\shimx64.efi\n")
+        fn = function("nvram_first", QTEXT)
+        for text, ok in ((good, True), (good.replace("0004,0001", "0001,0004"), False), (good.replace("shimx64", "grubx64"), False),
+                         (good + "Boot0005* AVL-MXe\tHD(1,GPT,6)/\\EFI\\AVL-MXe\\shimx64.efi\n", False), ("", False),
+                         # shim's own entry, by its CSV file, beside ours: noted in the facts, no failure.
+                         (good + "Boot0005* MX Linux\tHD(1,GPT,5)/\\EFI\\AVL-MXe\\shimx64.efi\n", True),
+                         (good.replace("* AVL-MXe", "* AVL-MXe2"), False)):
+            self.assertEqual(bash(f"{fn}nvram_first {self.file('nvram', text)}")[0] == 0, ok, text)
+
+
+class Expectations(Tmp):
+    """What the rehearsal wants of the installed system is what the bootstrap's
+    own functions make."""
+
+    def test_table(self):
+        for guest, size in (("", DISK_512G), ("avlinux25luks", 32 << 30)):
+            table = expect('printf %s "$TABLE"', guest)
+            parts = Layout.sectors(self.out(f"mkpart_args {size}"))
+            self.assertEqual([tuple(int(x) for x in line.split()[:3]) for line in table.splitlines()], parts)
+            dump = "".join(f'/dev/x{n} : start= {s}, size= {z}, type={line.split()[3]}, uuid=X, name="primary"\n'
+                           for (n, s, z), line in zip(parts, table.splitlines()))
+            rc, out, err = bash("set -euo pipefail\n" + EXPECT + "table_of", dump)
+            self.assertEqual((rc, out.rstrip("\n")), (0, table), err)
+
+    def test_fstab_and_crypttab(self):
+        self.assertEqual(expect(f"want_fstab {ROOT} {BOOT_UUID} {ESP_UUID}"), self.out(f"fstab_text {ROOT} {BOOT_UUID} {ESP_UUID}; swap_line"))
+        self.assertEqual(expect(f"installer_crypttab {ROOT}"), self.out(f"crypttab_text {ROOT} 0 512"))
+
+    def test_names(self):
+        for n in ("ESP_LABEL", "BOOT_LABEL", "ROOT_LABEL"):
+            self.assertRegex(QTEXT, rf'= "[^"]*\b{re.escape(pinned(n))}\b[^"]*"\n')
+        self.assertEqual(pinned("EFI_ID"), pinned("NVRAM_LABEL"))
+        files = expect("echo $ESP_FILES").split()
+        self.assertEqual({f.split("/")[1] for f in files}, {"BOOT", "debian", pinned("EFI_ID")})
+
+    def test_command_line(self):
+        pat = re.search(r"grep -qxE '([^']*BOOT_IMAGE[^']*)' /proc/cmdline", QTEXT).group(1).replace("${KVER//[.+]/.}", "7.3.6-1-liquorix-amd64")
+        words = self.out("grub_cmdline quiet threadirqs quiet threadirqs splash").strip()
+        ours = f"BOOT_IMAGE=/vmlinuz-7.3.6-1-liquorix-amd64 root=UUID={ROOT} ro {words}"
+        built_in = "audit=0 intel_pstate=disable amd_pstate=disable split_lock_detect=off "
+        for line, ok in ((built_in + ours, True), (ours, True), (built_in + ours + " ", True), (built_in + ours + " init=/x", False),
+                         (built_in + ours.replace(" threadirqs", ""), False), (built_in, False)):
+            r = subprocess.run(["grep", "-qxE", pat], input=line + "\n", text=True)
+            self.assertEqual(r.returncode == 0, ok, line)
+
+
+class RehearsalBs1(Tmp):
+    """The rehearsal's BackShot1 half, and what bs1-qemu.py is given."""
+
+    def test_stages_what_backshot1_stage_does(self):
+        m = re.search(r'^\s*scp -q "\$\{OPTS\[@\]\}" "\$here"/bs1-\{([^}]*)\} "root@\$HOST:\$d/backshot1/"$', (BS1 / "backshot1").read_text(), re.M)
+        self.assertTrue(m, "no stage scp line in backshot1")
+        ours = re.search(r'^BS1_SCRIPTS="([^"]*)"$', QTEXT, re.M).group(1).split()
+        self.assertEqual(ours, m.group(1).split(","))
+        self.assertIn('"$HERE/../ostree_paths.py" "$W/bs1.conf" "root@127.0.0.1:$BS1/"', QTEXT)
+
+    def test_hands_the_disk_to_bs1_qemu(self):
+        tool = (BS1 / "bs1-qemu.py").read_text()
+        call = re.search(r'^    python3 "\$HERE/backshot1/bs1-qemu\.py" (.*?) >"\$W/bs1-qemu\.log" 2>&1$', QTEXT, re.M | re.S).group(1).replace("\\\n", " ")
+        self.assertEqual(call.split()[:4], ['"$IMG"', '"$G"', '"$TOOLS"', '"$BS1_W"'])
+        flags = re.findall(r"--[a-z-]+", call)
+        self.assertEqual(sorted(flags), ["--adopted", "--discard-on-pass", "--luks-monitor", "--luks-typed", "--port"])
+        for f in flags:
+            self.assertIn(f'ap.add_argument("{f}"', tool)
+        # Its drive has the label adopt's record names, and the guest's files
+        # their names; its boots use our variables (no --no-secure-boot).
+        label = re.search(r'^SERIAL, LABEL = "\w+", "(\w+)"$', tool, re.M).group(1)
+        self.assertRegex(QTEXT, rf"(?m)^LABEL={label}\b")
+        for f in ("id_ed25519", "uefi-vars.fd", "vm-run-options", "luks-passphrase"):
+            self.assertIn(f'"$G/{f}"', QTEXT)
+            self.assertIn(f, tool)
+        self.assertIn('ln -s "$INTERNAL" "$G/avlinux.qcow2"', QTEXT)
+        self.assertIn('echo "--uefi --guest-vars uefi-vars.fd --memory $MEMORY" >"$G/vm-run-options"', QTEXT)
+        # The passphrase by a link that holds when WORK_DIR has been moved.
+        for line in ("PASS=$K/disk-passphrase\n", "K=$W/keys\n", "G=$W/guest\n", 'ln -s ../keys/disk-passphrase "$G/luks-passphrase"'):
+            self.assertIn(line, QTEXT)
+
+    def test_a_pass_deletes_the_bulk_and_a_failure_keeps_it(self):
+        end = QTEXT[QTEXT.index("if ((${#fails[@]})); then echo \"FAILED"):]
+        self.assertLess(end.index("exit 1"), end.index("rm -f"))
+        for f in ("stick.img", "stick.qcow2", "drive.raw", "dup1.raw", "dup2.raw", "holder.raw"):
+            self.assertIn(f'"$W/{f}"', end)
+        self.assertIn('"$INTERNAL"', end)
+        self.assertEqual(QTEXT.rstrip().splitlines()[-1], "echo PASS")
+
+
+class Leaks(Tmp):
+    """The rehearsal's searches for the passphrase: a leak is found, and a
+    search that couldn't be made doesn't pass."""
+
+    KEY = "abcdefghij0123456789wxyz"
+
+    def setUp(self):
+        super().setUp()
+        self.key = self.file("keys/disk-passphrase", self.KEY)
+
+    def passes(self, fn, on="", *args):
+        rc, out, err = bash(f"set -uo pipefail\nPASS={self.key}\n{on}\n{function(fn, QTEXT)}{fn} {' '.join(map(str, args))}\n", env=self.env())
+        self.assertNotIn(self.KEY, out + err)
+        return rc == 0
+
+    def test_no_pass(self):
+        clean, leak = self.file("a.log", "nothing\n"), self.file("b.log", b"\x00x " + self.KEY.encode() + b"\n")
+        self.assertTrue(self.passes("no_pass", "", clean, clean))
+        self.assertFalse(self.passes("no_pass", "", clean, leak))
+        self.assertFalse(self.passes("no_pass", "", clean, self.t / "gone.log"), "a log that isn't there")
+        self.key.unlink()
+        self.assertFalse(self.passes("no_pass", "", clean), "no passphrase to look for")
+
+    def test_no_leak(self):
+        # "on" runs the guest's command here, with /run in our directory.
+        run = self.t / "run"
+        run.mkdir()
+        here = f'on() {{ shift; bash -c "${{1//\\/run\\/bko-pw/{run}/bko-pw}}"; }}'
+        (self.t / "etc").mkdir()
+        self.assertTrue(self.passes("no_leak", here, self.t / "etc"))
+        self.file("etc/x/crypttab", f"a b {self.KEY} luks\n")
+        self.assertFalse(self.passes("no_leak", here, self.t / "etc"))
+        self.assertEqual(list(run.iterdir()), [], "the pattern's file is left on /run")
+        (self.t / "clean").mkdir()
+        for broken in ("on() { return 255; }", "on() { :; }", here.replace("shift;", "shift; exec </dev/null;")):
+            self.assertFalse(self.passes("no_leak", broken, self.t / "clean"), broken)
+
+    def watch(self):
+        sh = re.search(r"""^cat >"\$W/pw-watch\.sh" <<'SH'\n(.*?)^SH$""", QTEXT, re.M | re.S).group(1)
+        return self.file("pw-watch.sh", sh)
+
+    def test_watch_without_a_key(self):
+        # Nothing to look for is said as a hit.
+        hits = self.t / "hits"
+        subprocess.run(["sh", str(self.watch()), str(self.t / "nokey"), str(hits), str(self.file("stop", ""))], timeout=30)
+        self.assertIn("no key", hits.read_text())
+        self.assertIn('"the watch never ran" >>"$W/pw-hits.txt"', QTEXT)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "needs Linux's /proc")
+    def test_watch_sees_an_environment(self):
+        hits, stop = self.t / "hits", self.t / "stop"
+        leaker = subprocess.Popen(["sleep", "60"], env={**os.environ, "SECRET": self.KEY})
+        w = subprocess.Popen(["sh", str(self.watch()), str(self.key), str(hits), str(stop)])
+        try:
+            end = time.monotonic() + 30
+            while time.monotonic() < end and not (hits.exists() and hits.read_text()):
+                time.sleep(0.1)
+        finally:
+            stop.write_text("")
+            leaker.kill()
+            leaker.wait()
+            w.wait(timeout=30)
+        self.assertIn(f"{leaker.pid} sleep environ", hits.read_text())
+
+
+class GuestChecks(Tmp):
+    """The rehearsal's checks for the guest, run here with fake tools: what
+    must pass passes, and one thing wrong fails."""
+
+    NAMES = ("PID1", "MOUNTED", "UFW_OFF", "SWAP", "RUNNING", "TESTER", "FACTS", "SEEN", "REC_FIELDS", "MOUNT_DRIVE", "ADOPT_FILES", "LUKS_FILES")
+
+    def run_check(self, name, *args, paths=()):
+        """NAME's text as the guest's shell runs it, its $1.. ARGS, each path in
+        PATHS' (old, new) pairs replaced."""
+        text = expect(f'printf %s "${name}"')
+        for old, new in paths:
+            self.assertIn(old, text)
+            text = text.replace(old, str(new))
+        rc, out, err = bash("set -- " + " ".join(f"'{a}'" for a in args) + "\n" + text, env=self.env())
+        return rc, out + err
+
+    def test_syntax(self):
+        for shell in {BASH, shutil.which("dash") or BASH}:
+            for n in self.NAMES:
+                r = subprocess.run([shell, "-n", "-c", expect(f'printf %s "${n}"')], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{n} ({shell}): {r.stderr}")
+
+    def test_pid1(self):
+        (self.t / "systemd").mkdir()
+        for comm, run, cmdline, ok in (("systemd", "systemd", "ro quiet", True), ("init", "systemd", "ro quiet", False), ("systemd", "none", "ro quiet", False),
+                                       ("systemd", "systemd", "ro init=/bin/sh", False)):
+            paths = (("/proc/1/comm", self.file("comm", comm + "\n")), ("/run/systemd/system", self.t / run), ("/proc/cmdline", self.file("cmdline", cmdline + "\n")))
+            self.assertEqual(self.run_check("PID1", paths=paths)[0] == 0, ok, (comm, run, cmdline))
+
+    def mounts(self, **change):
+        g = {"/": f"/dev/mapper/luks-{ROOT}", "/boot": "/dev/nvme0n1p2", "/boot/efi": "/dev/nvme0n1p1", "home": "/", "fs": "ext4", "under": "/dev/nvme0n1p3"}
+        g.update(change)
+        exe(self.bin / "findmnt", "#!/bin/sh\ncase \"$2 $3\" in\n" + "".join(f"'SOURCE {m}') echo '{g[m]}' ;;\n" for m in ("/", "/boot", "/boot/efi"))
+            + f"'TARGET --target') echo '{g['home']}' ;;\n'FSTYPE /') echo {g['fs']} ;;\n'FSTYPE /boot') echo ext4 ;;\n'FSTYPE /boot/efi') echo vfat ;;\nesac\n")
+        exe(self.bin / "readlink", "#!/bin/sh\necho \"$2\"\n")
+        exe(self.bin / "cryptsetup", f"#!/bin/sh\n[ \"$2\" = luks-{ROOT} ] && printf '%s\\n' '/dev/mapper/$2 is active and is in use.' '  type:    LUKS2' '  device:  {g['under']}'\n")
+        return self.run_check("MOUNTED", ROOT)
+
+    def test_mounted(self):
+        rc, out = self.mounts()
+        self.assertEqual(rc, 0, out)
+        for change in ({"/": "/dev/nvme0n1p3"}, {"/boot": "/dev/nvme0n1p1"}, {"fs": "btrfs"}, {"home": "/home"}, {"under": "/dev/nvme0n1p4"}):
+            self.assertNotEqual(self.mounts(**change)[0], 0, change)
+
+    def test_swap_file(self):
+        for names, st, ok in (("/swap/swap", "600 root 3221225472", True), ("/swap/swap\\n/dev/zram0", "600 root 3221225472", True),
+                              ("/dev/zram0", "600 root 3221225472", False), ("/swap/swap", "644 root 3221225472", False),
+                              ("/swap/swap", "600 root 4294967296", False)):
+            exe(self.bin / "swapon", f"#!/bin/sh\nprintf '{names}\\n'\n")
+            exe(self.bin / "stat", f"#!/bin/sh\necho '{st}'\n")
+            self.assertEqual(self.run_check("SWAP")[0] == 0, ok, (names, st))
+        # The rehearsal's 8 GiB of RAM (a little less in Linux's count) give that size.
+        self.assertEqual(self.out(f"swap_mib {8131852 * 1024}"), f"{3221225472 // MIB}\n")
+
+    def test_ufw_off(self):
+        for status, ok in (("inactive", True), ("active", False)):
+            exe(self.bin / "ufw", f"#!/bin/sh\necho 'Status: {status}'\n")
+            self.assertEqual(self.run_check("UFW_OFF")[0] == 0, ok)
+
+    def test_running(self):
+        for gone in ("none", "connman", "display-manager"):
+            exe(self.bin / "systemctl", f"#!/bin/sh\n[ \"$1 $2\" = 'is-active -q' ] && [ \"$3\" != {gone}.service ]\n")
+            rc, out = self.run_check("RUNNING")
+            self.assertEqual(rc == 0, gone == "none", out)
+            if gone != "none":
+                self.assertIn(f"not active: {gone}.service", out)
+
+    def test_tester(self):
+        perl = shutil.which("perl")
+        hashed = perl and subprocess.run([perl, "-e", 'print crypt("Secret123", q($6$abcdefgh$)) // ""'], capture_output=True, text=True).stdout
+        if not hashed or not hashed.startswith("$6$"):
+            self.skipTest("no perl here, or its crypt has no SHA-512 (a Mac's)")
+        # getpwnam as the guest's: tester's hash, whoever runs this.
+        self.file("hash", hashed)
+        exe(self.bin / "perl", f"#!/bin/sh\nexec {perl} -e 'BEGIN {{ *CORE::GLOBAL::getpwnam = sub {{ open(H, \"<\", \"{self.t}/hash\"); ($_[0], scalar <H>) }} }}' \"$@\"\n")
+        exe(self.bin / "id", "#!/bin/sh\ncase \"$*\" in '-u tester') echo 1000 ;; '-nG tester') echo 'tester lp sudo users' ;; *) exit 1 ;; esac\n")
+        exe(self.bin / "stat", "#!/bin/sh\necho '600 root'\n")
+        for pw, locked, ok in (("Secret123\n", "L", True), ("Secret124\n", "L", False), ("\n", "L", False), ("Secret123\n", "P", False)):
+            exe(self.bin / "passwd", f"#!/bin/sh\necho 'root {locked} 2026-12-20 0 99999 7 -1'\n")
+            rc, out = self.run_check("TESTER", paths=(("</root/tester-password", f"<{self.file('tester-password', pw)}"),))
+            self.assertEqual(rc == 0, ok, (pw, locked, out))
+
+    def seen(self, failed="", cmdline="ro quiet\n", swaps="", state="", hosts=""):
+        exe(self.bin / "systemctl", f"#!/bin/sh\ncase $1 in --failed) printf '{failed}' ;; is-enabled) echo masked; exit 1 ;; esac\n")
+        exe(self.bin / "swapon", f"#!/bin/sh\nprintf '{swaps}'\n")
+        exe(self.bin / "connmanctl", f"#!/bin/sh\nprintf '{state}'\n")
+        exe(self.bin / "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n")
+        exe(self.bin / "getent", f"#!/bin/sh\nprintf '{hosts}'\n")
+        exe(self.bin / "df", "#!/bin/sh\nprintf 'Avail  Size Use%%\\n 480M  974M  48%%\\n'\n")
+        rc, out = self.run_check("SEEN", paths=(("/proc/cmdline", self.file("cmdline", cmdline)),))
+        self.assertEqual(rc, 0, out)
+        return out.splitlines()
+
+    def test_notes(self):
+        self.assertEqual(self.seen(), ["failed units: none", "words before BOOT_IMAGE=: none", "zram: no swap on it; zramswap.service masked",
+                                       "ConnMan: unknown", "a name looked up: no answer", "/boot: 480M 974M 48% (free, size, used)"])
+        self.assertEqual(self.seen("a.service loaded failed failed A\\nb.service loaded failed failed B\\n",
+                                   f"audit=0 split_lock_detect=off BOOT_IMAGE=/vmlinuz-x root=UUID={ROOT} ro\n", "/dev/zram0 7.8G\\n/swap/swap 3G\\n",
+                                   "  State = online\\n  OfflineMode = False\\n  SessionMode = False\\n", "2a04::644   debian.map.fastlydns.net deb.debian.org\\n"),
+                         ["failed units: a.service b.service", "words before BOOT_IMAGE=: audit=0 split_lock_detect=off",
+                          "zram: /dev/zram0 7.8G; zramswap.service masked", "ConnMan: State = online,OfflineMode = False,SessionMode = False",
+                          "a name looked up: 2a04::644 debian.map.fastlydns.net deb.debian.org", "/boot: 480M 974M 48% (free, size, used)"])
+
+    def test_notes_fail_nothing(self):
+        # booted, all its commands answered by a fake "on": a degraded boot with a failed unit passes, and is told.
+        fails = 'fails=()\n' + function("check", QTEXT)
+        on = ("on() { case $2 in *is-system-running*) echo $STATE; return 1 ;; *BootCurrent*) echo 0004 ;; \"$FACTS\") printf 'Boot0004* AVL-MXe\\tHD(1)/\\\\EFI\\\\AVL-MXe\\\\shimx64.efi\\n' ;; "
+              "\"$SEEN\") echo 'failed units: x.service'; return 1 ;; esac; }\n")
+        for state, n in (("running", 0), ("degraded", 0), ("starting", 1), ("", 1)):
+            rc, out, err = bash(f"set -euo pipefail\n{EXPECT}W={self.t} STATE={state}\n{fails}{on}{function('booted', QTEXT)}booted avlinux\necho \"n=${{#fails[@]}}\"\n", env=self.env())
+            self.assertEqual((rc, out.splitlines()[-2:]), (0, ["  note  failed units: x.service", f"n={n}"]), (state, out, err))
+
+
+@unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+class AdoptFamilyD(Tmp):
+    """bs1-luks's luks_adopt on a fake AV Linux as avlinux-bootstrap.sh leaves
+    it: systemd, initramfs-tools, its crypttab (no comment line, one volume, no
+    keyscript).  What comes out is what the rehearsal looks for."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.t
+        self.here = t / "drive/backshot1"
+        (self.here / "keys").mkdir(parents=True)
+        shutil.copy(BS1 / "bs1-unlock-key", self.here / "bs1-unlock-key")
+        (self.here / "keys/disk-passphrase").write_text("s3cretpassphrase")
+        for d in ("boot", "etc/initramfs-tools/hooks"):
+            (t / d).mkdir(parents=True)
+        self.file("proc-cmdline", f"audit=0 BOOT_IMAGE=/vmlinuz-{pinned('KVER')} root=UUID={ROOT} ro quiet threadirqs splash\n")
+        self.tab = self.out(f"crypttab_text {ROOT} 0 512")
+        self.file("crypttab", self.tab)
+        exe(self.bin / "findmnt", textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$3" = -T ]; then echo /; exit 0; fi
+            case "$2" in TARGET) echo "{t}/drive" ;; SOURCE) echo /dev/sda1 ;; FSTYPE) echo ext4 ;; esac
+            """))
+        exe(self.bin / "blkid", "#!/bin/sh\necho BKOBACKUPA\n")
+        exe(self.bin / "cryptsetup", "#!/bin/sh\nexit 0\n")
+        # ext4 and sd_mod are built into the kernel, usb-storage is a module.
+        exe(self.bin / "modinfo", "#!/bin/sh\nexit 0\n")
+        # Past the file clock's tick (test_bs1_luks.py's AdoptD says why).
+        exe(self.bin / "sleep", f"#!/bin/sh\nexec {shutil.which('sleep')} 0.02\n")
+        rel = str(t).lstrip("/")
+        exe(self.bin / "lsinitramfs", textwrap.dedent(f"""\
+            #!/bin/sh
+            echo usr/lib/modules/{pinned('KVER')}/kernel/drivers/usb/storage/usb-storage.ko.zst
+            if grep -q "keyscript={t}/usr/local/lib/backshot1/unlock-key" "{t}/crypttab"; then
+                echo "{rel}/usr/local/lib/backshot1/unlock-key"
+                echo "{rel}/etc/backshot1/luks-unlock"
+            fi
+            """))
+
+    def adopt(self, what="luks_adopt"):
+        t = self.t
+        rc, out, err = bash(textwrap.dedent(f"""\
+            set -uo pipefail
+            . "{BS1}/bs1-luks"
+            LUKS_DIR="{t}/etc/backshot1" LUKS_ORIG="{t}/etc/backshot1/orig" LUKS_MADE="{t}/etc/backshot1/made" LUKS_REC="{t}/etc/backshot1/luks-unlock"
+            LK_CMDLINE="{t}/proc-cmdline" LK_CRYPTTAB="{t}/crypttab" LK_IMG_DIRS="{t}/boot"
+            LK_ITH_HOOK="{t}/etc/initramfs-tools/hooks/backshot1" UNLOCK_KEY="{t}/usr/local/lib/backshot1/unlock-key"
+            here="{self.here}" init=systemd BACKUP_LABEL=BKOBACKUPA INTERNAL_SERIAL=BKOAVLTEST
+            internal_disk() {{ echo nvme0n1; }}
+            is_abroot() {{ false; }}
+            lk_generator() {{ echo initramfs-tools; }}
+            lk_luks_volumes() {{ printf '%s\\n' "/dev/nvme0n1p3 {ROOT} luks-{ROOT}"; }}
+            lk_early() {{ [[ $1 == luks-{ROOT} ]]; }}
+            lk_remake() {{ echo "$1" >>"{t}/remakes"; date >"{t}/boot/initrd.img-{pinned('KVER')}"; }}
+            {what}
+            """), env=self.env(), shell=BASH4)
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("command not found", err)
+        return out + err
+
+    def test_what_the_rehearsal_looks_for(self):
+        t = self.t
+        self.assertIn("family D (initramfs: initramfs-tools)", self.adopt())
+        ours = "/usr/local/lib/backshot1/unlock-key"
+        self.assertEqual((t / "crypttab").read_text(), expect(f"want_crypttab {ROOT}").replace(ours, f"{t}{ours}"))
+        # The fake drive's mount point is the drive's root: the same path.
+        fields = expect('printf %s "$REC_FIELDS"')
+        rc, got, err = bash(f'. "{t}/etc/backshot1/luks-unlock" && {fields}', shell=BASH4)
+        self.assertEqual((rc, got), (0, expect(f"want_record {ROOT}")), err)
+        orig = [p for p in (t / "etc/backshot1/orig").iterdir() if p.name.endswith("crypttab")]
+        self.assertEqual([p.read_text() for p in orig], [self.tab])
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertIn("unchanged; the initramfs isn'\\''t remade", QTEXT, "the rehearsal looks for other words")
+        self.assertEqual(len((t / "remakes").read_text().splitlines()), 1)
+        self.adopt("luks_off")
+        self.assertEqual((t / "crypttab").read_text(), self.tab, "--luks-off brings the installer's crypttab back")
 
 
 if __name__ == "__main__":

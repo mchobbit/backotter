@@ -118,7 +118,7 @@ Decided 2026-12-14 (decision 5). What it means:
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
 row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 18
-bootstrap rows, 11 more set aside (rows.json `waiting`, below). The
+bootstrap rows, 12 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
@@ -281,7 +281,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 45 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 46 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
@@ -299,7 +299,7 @@ testbed has sets it aside with `waiting`:
   `lib-nobara-g3` (2026-12-20, the installer's btrfs layout) and
   `lib-nobara-lvm-g3` (2026-12-21, the default layout: LVM with the raw
   volume); `bs-nobara` stays, as the default layout's install.
-- 11 wait: mocaccino, openmandriva, openmamba, q4os and antix came
+- 12 wait: mocaccino, openmandriva, openmamba, q4os and antix came
   with their OS branches' early merge (2026-12-25), before their gates
   (docs/os-branches.md), and no testbed has run them; openkylin's two layouts
   (merged that day too, the gate met with the custom one) ran on the A100 by
@@ -307,7 +307,9 @@ testbed has sets it aside with `waiting`:
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and
-  the user's DVD; FreeBSD (`bs-freebsd`) stays `waiting` in rows.json, as
+  the user's DVD; avlinux is on its OS branch (`os/avlinux`), paused by the user
+  before its QEMU rehearsal (2026-12-28), so its script was never run; FreeBSD
+  (`bs-freebsd`) stays `waiting` in rows.json, as
   bs1-all doesn't drive the a100-bsd lane (its own stick, UFS drive and
   driver path): its four rows run by hand in a sitting of their own ("The
   FreeBSD block", below; since 2026-12-17).

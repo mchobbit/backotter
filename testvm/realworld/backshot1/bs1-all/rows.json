@@ -1893,6 +1893,48 @@
    "first_boot_typed": true
   },
   {
+   "id": "bs-avlinux",
+   "os": "AV Linux 25.3.1 Xfce",
+   "stack": "minstall replay, nothing changed: 256M ESP, 1G ext4 /boot, LUKS2 ext4 / with /home in it, no keyscript, /swap/swap, shim+GRUB (EFI/AVL-MXe); initramfs-tools; systemd; unsigned Liquorix kernel; family D",
+   "kind": "bootstrap",
+   "bootstrap": {
+    "script": "avlinux-bootstrap.sh",
+    "args": [
+     "{SERIAL}",
+     "{INPUT:AVL_MXe-25.3.1-E-XFCE4_x64.iso}",
+     "{KEYS}",
+     "{HOST}"
+    ],
+    "inputs": [
+     {
+      "name": "AVL_MXe-25.3.1-E-XFCE4_x64.iso",
+      "dirs": [
+       "/bkoscratch/rebuild-inputs/avlinux2531"
+      ]
+     }
+    ],
+    "ok": "BKO-AVL-INSTALL-OK",
+    "limit_min": 90
+   },
+   "origin_serial": null,
+   "lane": "a100",
+   "attended": true,
+   "unlock": "drive",
+   "extra_checks": [
+    "luks-uuid"
+   ],
+   "est_min": 65,
+   "notes": "Not run yet, neither in QEMU nor on a testbed (docs/design/av-linux.md). It should need typing once, at the first boot before adopt. Every figure is an estimate, scaled from MX's run for a bigger ISO and system: install 20 (with the ISO copy), first boot + stage + adopt + restart 8, R 14, B 14, margin 9.",
+   "mode": "cycle",
+   "halves": [
+    "I",
+    "R",
+    "B"
+   ],
+   "first_boot_typed": true,
+   "waiting": "os/avlinux isn't merged into main, and its bootstrap was never run: the user paused it before the QEMU rehearsal (2026-12-28); it waits for the rehearsal, the gate (docs/os-branches.md) and the user's go for a testbed"
+  },
+  {
    "id": "bs-lmde7",
    "os": "LMDE 7 Cinnamon",
    "stack": "live-installer replay: 286M ESP, 977M ext4 /boot, LUKS2 with LVM inside (VG lvmlmde: ext4 /, swap as big as the RAM, 1 GiB free), shim+GRUB in EFI/debian; initramfs-tools; family D",

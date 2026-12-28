@@ -19,6 +19,7 @@
 //!   makes to replay a log into;
 //! - its mounts under `/run/bko-backup`.
 
+use super::listing;
 use crate::sweep::{holt_pid, is_our_lv};
 use crate::tree::sources;
 use bko_holt::json::{Obj, Value};
@@ -391,30 +392,27 @@ pub fn shape(layout: &Value) -> Shape {
     s
 }
 
-/// What differs from A to B, one line each (`SAID_MAX` at most), only in
-/// SCOPES when given.
+/// What differs from A to B, one line each (`SAID_MAX` at most, then how
+/// many more), only in SCOPES when given.
 pub fn differences(a: &Shape, b: &Shape, scopes: Option<&BTreeSet<String>>) -> Vec<String> {
-    let inside = |i: &Item| scopes.is_none_or(|s| s.contains(&i.scope));
+    // autorewritten
+    let inside = |item: &Item| scopes.is_none_or(|s| s.contains(&item.scope));
     let mut out = Vec::new();
-    for (k, i) in &a.0 {
-        if !inside(i) {
-            continue;
-        }
-        match b.0.get(k) {
-            None => out.push(format!("{k} went away")),
-            Some(j) if j.value != i.value => out.push(format!("{k} changed")),
+    for (key, old) in a.0.iter().filter(|(_, old)| inside(old)) {
+        match b.0.get(key) {
+            None => out.push(format!("{key} went away")),
+            Some(new) if new.value != old.value => out.push(format!("{key} changed")),
             Some(_) => {}
         }
     }
-    for (k, j) in &b.0 {
-        if inside(j) && !a.0.contains_key(k) {
-            out.push(format!("{k} was made"));
+    for (key, new) in &b.0 {
+        if inside(new) && !a.0.contains_key(key) {
+            out.push(format!("{key} was made"));
         }
     }
-    let max = super::listing::SAID_MAX;
-    if out.len() > max {
-        let more = out.len() - max;
-        out.truncate(max);
+    let more = out.len().saturating_sub(listing::SAID_MAX);
+    if more > 0 {
+        out.truncate(listing::SAID_MAX);
         out.push(format!("and {more} more"));
     }
     out

@@ -4473,7 +4473,7 @@ fn a_disk_with_none_of_the_backup_is_left_out_on_a_yes() {
     let title = "Leave a disk out?";
     assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 1, "asked once: {:?}", ui.titles());
     let q = ui.flat(title, 0);
-    assert!(q.contains("The backup of this Ubuntu Core system holds the system's own files only.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
+    assert!(q.contains("The backup of this Ubuntu Core system holds only what is on the system's own partitions.") && q.contains("Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them"), "{q}");
     assert!(q.contains("nothing is erased or written for it") && q.contains("Leave it out of the restore?"), "{q}");
     // No is the default: Enter and Esc say no.
     assert!(q.contains("Enter: No | Esc: no"), "{q}");

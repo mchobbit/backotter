@@ -659,10 +659,10 @@ for p in d.get("problems") or []:
     {
         echo
         if [[ -n $image ]]; then
-            echo "The backup of this $os holds the system's own files.  Of the backup's $of $words it has only $image, and none of $its files, so restoring $it would erase $goes and write nothing back but $that."
+            echo "The backup of this $os holds what is on the system's own partitions.  Of the backup's $of $words it has only $image, and none of $its files, so restoring $it would erase $goes and write nothing back but $that."
             echo "Left out, $gets no disk here: nothing is erased or written for $it, so not $that either, which $stay in the backup, and the restored system comes back without $its files.  Not left out, bko-holt refuses the restore."
         else
-            echo "The backup of this ${os:-system} holds the system's own files only.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
+            echo "The backup of this ${os:-system} holds only what is on the system's own partitions.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
             echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
         fi
     } | tee -p -a "$LOG"

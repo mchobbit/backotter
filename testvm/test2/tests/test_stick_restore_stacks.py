@@ -1390,7 +1390,7 @@ for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
         self.plan({"code": "key_needed", "text": "x"}, self.PROBLEM)
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
-        self.assertIn("The backup of this Ubuntu Core holds the system's own files only.  The backup's disk sdk (4.0 GiB, no serial) holds none of them", r.stdout)
+        self.assertIn("The backup of this Ubuntu Core holds only what is on the system's own partitions.  The backup's disk sdk (4.0 GiB, no serial) holds none of them", r.stdout)
         self.assertEqual(self.calls()[-1], f"load {self.t}/layout.json --target /mnt/bko-target --json", "a plan: nothing mapped, nothing written")
         self.assertIn("left out (--leave-out-disk): sdk", (self.t / "work" / "run.log").read_text())
 
@@ -1437,7 +1437,7 @@ for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
         self.assertIn(
-            "The backup of this Ubuntu Core holds the system's own files.  Of the backup's disk sdk (4.0 GiB, no serial) it has only the image of the volume nas/blob, and none of its files, so restoring it would erase the disk it goes to and write nothing back but that image.\n"
+            "The backup of this Ubuntu Core holds what is on the system's own partitions.  Of the backup's disk sdk (4.0 GiB, no serial) it has only the image of the volume nas/blob, and none of its files, so restoring it would erase the disk it goes to and write nothing back but that image.\n"
             "Left out, it gets no disk here: nothing is erased or written for it, so not that image either, which stays in the backup, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore.\n", r.stdout)
         self.assertIn("\nLeft out: the backup's disk sdk.  The backup has only the image of the volume nas/blob from it, and none of its files: no disk here is erased or written for it, so that image isn't written either (it stays in the backup), and the restored system comes back without its files.\n", r.stdout)
         for false in ("nothing on it is in the backup", "holds none of"):

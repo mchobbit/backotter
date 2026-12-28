@@ -1809,7 +1809,7 @@ pub fn leave_out(os: Option<&str>, disks: &[String], images: Option<&[String]>) 
         [] => ("An old disk".to_string(), "holds", "it", "the disk it goes to", "its"),
     };
     format!(
-        "The backup of {sys} holds the system's own files only.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
+        "The backup of {sys} holds only what is on the system's own partitions.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
          Leave {it} out, and {it} get{s} no disk here: nothing is erased or written for {it}, and the restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?",
         s = if disks.len() > 1 { "" } else { "s" },
@@ -1825,7 +1825,7 @@ fn leave_out_images(sys: &str, disks: &[String], images: &[String]) -> String {
     let (image, many) = images_of(images);
     let (those, stay) = if many { ("those images", "stay") } else { ("that image", "stays") };
     format!(
-        "The backup of {sys} holds the system's own files.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
+        "The backup of {sys} holds what is on the system's own partitions.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
          Leave {it} out, and {gets} no disk here: nothing is erased or written for {it}, so not {those} either, which {stay} in the backup.  The restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?"
     )

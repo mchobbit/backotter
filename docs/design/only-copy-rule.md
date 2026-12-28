@@ -26,7 +26,10 @@ partition of a data disk on an ordinary system), not each combination.
 - a boot environment of the stick's own pool that the stick couldn't mount, as the root has
   no `/run`, or has a `/run/bko-be` of its own: the dump lists it as a source all the same.
   Only the stick's list of what isn't in the backup says so, when it is made;
-- an unmounted NTFS or exFAT in FreeBSD's GELI: only a note.
+- an unmounted NTFS or exFAT in FreeBSD's GELI: only a note;
+- a pool in a GELI that was resized after the dump, on a disk with no serial (or WWID) at
+  all, as QEMU's virtio disks often are: nothing says that it is the dump's disk, and its
+  size is another, so it isn't asked about.
 
 ## 1. The rule
 
@@ -99,9 +102,11 @@ can't keep the devices' GUIDs. So:
 - one device with the dump's `vdev_guid`: it is the source's pool;
 - none the same, or a dump without them: `undated`; so too in a LUKS container or md array
   that was made at another time, and in GELI, which has no ID (its size and cipher tell;
-  on a disk of the same identity, at the same place, the cipher alone, as `geli resize`
-  changes the size). Where disks have no identity, one alike on another source disk's target
-  is asked about too, unless its metadata is that source disk's own and not the pool's.
+  on the dump's own disk, at the same place, the cipher alone, as `geli resize` changes the
+  size. That is one with the same WWID, or the same serial and no other model: a virtio
+  disk of bhyve has a serial and no model). Where disks have no identity, one alike on
+  another source disk's target is asked about too, unless its metadata is that source
+  disk's own and not the pool's.
   Refused too, as for LVM (user,
   2026-12-25): a restored server's new VM disks are in no backup either. (illumos can't
   set the pool GUID, so there an earlier restore's pool isn't found.)

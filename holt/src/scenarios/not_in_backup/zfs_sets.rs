@@ -374,18 +374,19 @@ fn a_pool_in_geli_is_looked_for_on_its_partition() {
 
     // `geli resize` changes the size, and nothing of the cipher: on the dump's own disk,
     // where it was, that is no other one.
-    let mut known = v.clone();
-    let disks = known.at_mut(&["storage", "disks"]);
-    for d in disks.and_then(Value::as_array_mut).unwrap() {
-        d.put("serial", "SOURCE-1");
-        d.put("model", "DISK");
-    }
-    let of = |img: &[u8], serial: &str| {
+    let with = |model: &str, img: &[u8], serial: &str| {
+        let mut known = v.clone();
+        let disks = known.at_mut(&["storage", "disks"]);
+        for d in disks.and_then(Value::as_array_mut).unwrap() {
+            d.put("serial", "SOURCE-1");
+            d.put("model", Some(model).filter(|m| !m.is_empty()));
+        }
         let t = on(img);
-        t.file("/sys/block/vdd/device/model", "DISK\n").file(
-            "/run/udev/data/b253:32",
-            format!("E:ID_SERIAL_SHORT={serial}\n"),
-        );
+        t.file("/sys/block/vdd/device/model", format!("{model}\n"))
+            .file(
+                "/run/udev/data/b253:32",
+                format!("E:ID_SERIAL_SHORT={serial}\n"),
+            );
         let p = [
             only_copies(&known, &t, &args, &[]),
             off_linux(&known, &t, &args),
@@ -396,12 +397,18 @@ fn a_pool_in_geli_is_looked_for_on_its_partition() {
             p.len()
         })
     };
+    let of = |img: &[u8], serial: &str| with("DISK", img, serial);
     let grown = geli(96 << 20);
     assert_eq!(of(&img, "SOURCE-1"), [1, 1]);
     assert_eq!(of(&grown, "SOURCE-1"), [1, 1]);
     assert_eq!(of(&made(96 << 20, 3000, 128), "SOURCE-1"), [0, 0]);
     assert_eq!(of(&grown, "ANOTHER-1"), [0, 0]);
     assert_eq!(of(&grown, ""), [0, 0]);
+    // (A virtio disk of bhyve has a serial and no model.)
+    assert_eq!(with("", &grown, "SOURCE-1"), [1, 1]);
+    assert_eq!(with("", &made(96 << 20, 3000, 128), "SOURCE-1"), [0, 0]);
+    assert_eq!(with("", &grown, "ANOTHER-1"), [0, 0]);
+    assert_eq!(with("", &grown, ""), [0, 0]);
 
     // On a disk that is now another source disk's target, unless that disk is known to
     // be another.  (One like it on that source disk may have been another pool's.)

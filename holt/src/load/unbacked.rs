@@ -2051,10 +2051,10 @@ fn is_its(d: &Disk, o: &Disk, t: &TargetDisk) -> bool {
 
 /// Where a target of WIPED has the GELI provider on ON, disk D or a partition of it,
 /// whose metadata SHOWS has: by its size and cipher, as it has no ID.  On a disk that is
-/// known to be D by its identity, where ON was, by its cipher alone: `geli resize` changes
-/// the size.  On the target of another source disk too, as in `look_everywhere`: not on one
-/// that is known to be another disk, nor what is that source disk's own by all that the
-/// metadata says.  (By size and cipher alone, that may be of another pool.)
+/// known to be D (`target::same_disk`), where ON was, by its cipher alone: `geli resize`
+/// changes the size.  On the target of another source disk too, as in `look_everywhere`:
+/// not on one that is known to be another disk, nor what is that source disk's own by all
+/// that the metadata says.  (By size and cipher alone, that may be of another pool.)
 fn in_geli<'a>(
     fam: Option<Family>,
     layout: &Layout,
@@ -2083,7 +2083,7 @@ fn in_geli<'a>(
         let unread = unread.filter(|_| its);
         let place = same_start(at, t).or((on == d.name).then_some(&t.b));
         let place = place.filter(|_| its).map(|b| b.name.as_str());
-        let resized = super::target::same_identity(d, &t.b);
+        let resized = super::target::same_disk(d, &t.b);
         let held = read.iter().find(|(n, here)| {
             let size = alike(here, shows, &["provsize"]) || resized && place == Some(n);
             size && alike(here, shows, CIPHER) && (its || !owns(o, here))

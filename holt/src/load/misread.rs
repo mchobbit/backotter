@@ -149,39 +149,45 @@ impl Builder<'_> {
     /// A22: fstab's line at FILE, of type TY, from SRC, is mounted by the
     /// mount stage: a type that isn't one is a misread line.
     pub(crate) fn fstab_type_problem(&mut self, file: &str, ty: &str, src: &str) {
+        // autorewritten
+        // (The other systems' fstabs are read by their own code.)
         if self.fam.is_some() || known_types(ty) {
             return;
         }
+        let text = format!(
+            "fstab's {file} on {src} is of type {ty:?}, which isn't a filesystem type: \
+             the dump misread the line (a bko-holt before 7abd0f48 split an fstab line at \
+             a no-break or ideographic space in its mount point), and the mount stage \
+             would fail after the disks are written; dump again with this bko-holt"
+        );
         self.problem_once_coded(
-            Problem::new(
-                ProblemCode::DumpMisread,
-                format!(
-                    "fstab's {file} on {src} is of type {ty:?}, which isn't a filesystem type: the dump misread the line (a bko-holt before 7abd0f48 split an fstab line at a no-break or ideographic space in its mount point), and the mount stage would fail after the disks are written; dump again with this bko-holt"
-                ),
-            )
-            .with("what", "fs_type")
-            .with("mount", file)
-            .with("dev", src)
-            .with("type", ty),
+            Problem::new(ProblemCode::DumpMisread, text)
+                .with("what", "fs_type")
+                .with("mount", file)
+                .with("dev", src)
+                .with("type", ty),
         );
     }
 
     /// records-7: fstab's mount point FILE, mounted by the mount stage, was
     /// read with bytes that aren't UTF-8.
     pub(crate) fn mount_point_problem(&mut self, file: &str, src: &str) {
+        // autorewritten
         if !file.contains(LOST) {
             return;
         }
+        let text = format!(
+            "fstab's mount point {file:?} (on {src}) isn't UTF-8: the dump read it with \
+             U+FFFD for the bytes it couldn't, so the restore would mount the filesystem at \
+             another path than fstab's, and the backup's files under it would go onto the \
+             filesystem below; rename the directory (and fstab's line) to UTF-8 on the \
+             source and back up again"
+        );
         self.problem_once_coded(
-            Problem::new(
-                ProblemCode::DumpMisread,
-                format!(
-                    "fstab's mount point {file:?} (on {src}) isn't UTF-8: the dump read it with U+FFFD for the bytes it couldn't, so the restore would mount the filesystem at another path than fstab's, and the backup's files under it would go onto the filesystem below; rename the directory (and fstab's line) to UTF-8 on the source and back up again"
-                ),
-            )
-            .with("what", "mount_point")
-            .with("mount", file)
-            .with("dev", src),
+            Problem::new(ProblemCode::DumpMisread, text)
+                .with("what", "mount_point")
+                .with("mount", file)
+                .with("dev", src),
         );
     }
 

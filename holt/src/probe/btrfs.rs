@@ -148,25 +148,28 @@ fn grub_env(src: &dyn ByteSource) -> Option<Obj> {
 
 #[cfg(test)]
 pub mod sample {
+    /// The first 128 KiB of a 1 GiB btrfs on one device, its superblock all
+    /// that is there (GRUB's block would come after the end).
     pub fn image(label: &str, incompat: u64) -> Vec<u8> {
+        // autorewritten
         let mut img = vec![0u8; 0x20000];
-        let s = &mut img[0x10000..0x11000];
-        for (i, b) in s[0x20..0x30].iter_mut().enumerate() {
-            *b = 0xb0 + i as u8;
-        }
-        s[0x40..0x48].copy_from_slice(b"_BHRfS_M");
-        s[0x48..0x50].copy_from_slice(&9u64.to_le_bytes());
-        s[0x70..0x78].copy_from_slice(&(1u64 << 30).to_le_bytes());
-        s[0x78..0x80].copy_from_slice(&(5u64 << 20).to_le_bytes());
-        s[0x88..0x90].copy_from_slice(&1u64.to_le_bytes());
-        s[0x90..0x94].copy_from_slice(&4096u32.to_le_bytes());
-        s[0x94..0x98].copy_from_slice(&16384u32.to_le_bytes());
-        s[0x9c..0xa0].copy_from_slice(&4096u32.to_le_bytes());
-        s[0xb4..0xbc].copy_from_slice(&3u64.to_le_bytes());
-        s[0xbc..0xc4].copy_from_slice(&incompat.to_le_bytes());
-        s[0xc9..0xd1].copy_from_slice(&1u64.to_le_bytes());
-        s[0x10b] = 0xdd;
-        s[0x12b..0x12b + label.len()].copy_from_slice(label.as_bytes());
+        let sb = &mut img[0x10000..0x11000];
+        let mut put = |at: usize, field: &[u8]| sb[at..at + field.len()].copy_from_slice(field);
+        let fsid = 0xb0b1_b2b3_b4b5_b6b7_b8b9_babb_bcbd_bebf_u128;
+        put(0x20, &fsid.to_be_bytes());
+        put(0x40, b"_BHRfS_M");
+        put(0x48, &9u64.to_le_bytes()); // generation
+        put(0x70, &(1u64 << 30).to_le_bytes()); // total_bytes
+        put(0x78, &(5u64 << 20).to_le_bytes()); // bytes_used
+        put(0x88, &1u64.to_le_bytes()); // num_devices
+        put(0x90, &4096u32.to_le_bytes()); // sector size
+        put(0x94, &16384u32.to_le_bytes()); // node size
+        put(0x9c, &4096u32.to_le_bytes()); // stripe size
+        put(0xb4, &3u64.to_le_bytes()); // compat_ro: the free space tree's two bits
+        put(0xbc, &incompat.to_le_bytes());
+        put(0xc9, &1u64.to_le_bytes()); // the device's devid
+        put(0x10b, &[0xdd]); // its UUID, the other bytes zero
+        put(0x12b, label.as_bytes());
         img
     }
 }
@@ -180,6 +183,7 @@ mod tests {
 
     #[test]
     fn trixie_defaults() {
+        // autoreviewed: original kept
         // mkfs.btrfs 6.14 defaults: mixed_backref, big_metadata,
         // extended_iref, skinny_metadata, no_holes; free-space-tree.
         let c = probe(&MemSource(image(
@@ -226,6 +230,7 @@ mod tests {
 
     #[test]
     fn metadata_uuid_and_unknown_bits() {
+        // autoreviewed: original kept
         let mut img = image("", 0x400 | (1 << 40));
         img[0x10000 + 0x23b] = 0xee;
         img[0x10000 + 0xc4] = 1;
@@ -249,6 +254,7 @@ mod tests {
     /// A seed (`btrfstune -S 1`): its flag, as the kernel has it.
     #[test]
     fn a_seed_says_so() {
+        // autoreviewed: original kept
         let mut img = image("", 0);
         let seeding = |img: &[u8]| {
             let d = probe(&MemSource(img.to_vec())).unwrap().details.build();
@@ -264,6 +270,7 @@ mod tests {
     /// field when the sector isn't one.
     #[test]
     fn grub_env_block() {
+        // autoreviewed: original kept
         let mut img = image("", 0);
         img.resize(0x41000, 0);
         assert!(

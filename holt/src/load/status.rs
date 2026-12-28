@@ -1895,7 +1895,16 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             erase.join(" ")
         );
     }
+    // The rows read the disks: a copy cut short looks the same there, closed.
+    // (After a boot stage here, a repair without a copy: nothing to say.)
+    let unsure = next.is_none()
+        && !copy_marked(&restore_done_marker(), layout, &r.mapping, sys)
+        && !sys.exists(&boot_marker());
+    if unsure {
+        out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, start again: --only partition with --erase, then --through close\n";
+    }
     match next {
+        None if unsure => out += "next: nothing that can be seen from here\n",
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
     }
@@ -4925,14 +4934,28 @@ mod tests {
                 .find(|r| r.get_str("name") == Some("close"))
                 .and_then(|r| r.get_str("state").map(str::to_string));
             assert_eq!(close.as_deref(), Some("done"), "{}: {text}", c.name);
+            let nothing = if c.complete || c.booted {
+                "\nnext: nothing; every stage is done\n"
+            } else {
+                "\nnext: nothing that can be seen from here\n"
+            };
             let want_text = c.next.map_or_else(
-                || "\nnext: nothing; every stage is done\n".to_string(),
+                || nothing.to_string(),
                 |n| format!("\nnext: {n}\n"),
             );
             let got = (
                 text.contains(&want_text),
                 v.get_str("next").map(str::to_string),
                 v.get_bool("all_done"),
+            );
+            // Done as far as the disks show, with no record of the copy: said
+            // so (a power cut in the middle of one, then a restart).
+            let unsure = c.next.is_none() && !c.complete && !c.booted;
+            assert_eq!(
+                text.contains("# This system has no record of the copy: it restarted since"),
+                unsure,
+                "{}: {text}",
+                c.name
             );
             let want = (true, c.next.map(str::to_string), Some(c.next.is_none()));
             if got != want {

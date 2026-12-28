@@ -1191,14 +1191,28 @@ Linux)
         # image keeps the installer's baselines only (docs/design/anduinos.md,
         # Decision 5), so its hook goes from that copy too, its
         # NeverAutoRemove line kept.
+        # PikaOS's pikman-update-manager 1.3.2 has a Post-Invoke hook that
+        # only tells its own window, over a socket in /tmp, that packages
+        # changed.  Its 4.4 is an empty transitional package: dpkg deletes the
+        # hook's script and its apt.conf.d file, but the apt that runs dpkg
+        # read that file before, calls the missing script and fails with
+        # every package installed (pikaos4 and pikaos4-luks, GuestTest2
+        # t2v-20261227T2020-69ee).  A user's next apt works; ours would read
+        # the hook in the copy again.  So on PikaOS it goes from the copy.
         sm=90-anduinos-btrfs-snapshots-manager
-        if [ -f /etc/apt/apt.conf.d/20packagekit ] || [ -f /etc/apt/apt.conf.d/$sm ]; then
+        pm=99dpkgpikmanreload
+        grep -qs '^ID=pika$' /etc/os-release && [ -f /etc/apt/apt.conf.d/$pm ] || pm=
+        if [ -f /etc/apt/apt.conf.d/20packagekit ] || [ -f /etc/apt/apt.conf.d/$sm ] || [ -n "$pm" ]; then
             rm -rf /run/bko-apt.conf.d && cp -a /etc/apt/apt.conf.d /run/bko-apt.conf.d &&
                 rm -f /run/bko-apt.conf.d/20packagekit &&
                 echo 'Dir::Etc::parts "/run/bko-apt.conf.d";' >/run/bko-apt.conf || exit 1
             if [ -f /run/bko-apt.conf.d/$sm ]; then
                 grep -v 'Invoke' /etc/apt/apt.conf.d/$sm >/run/bko-apt.conf.d/$sm || exit 1
                 say "apt runs without the snapshot manager's pre- and post-dpkg hooks"
+            fi
+            if [ -n "$pm" ]; then
+                rm -f /run/bko-apt.conf.d/$pm || exit 1
+                say "apt runs without pikman-update-manager's post-dpkg hook"
             fi
             export APT_CONFIG=/run/bko-apt.conf
         fi
@@ -1277,6 +1291,41 @@ Linux)
                 /^[^ ]/ { cur = $1; sub(/:.*/, "", cur); next }
                 $1 ~ /^\|?(Pre)?Depends:$/ && $2 !~ /^</ { d = $2; sub(/:.*/, "", d); deps[cur] = deps[cur] " " d }
                 END { for (i = 1; i <= nw; i++) visit(w[i]) }'
+        }
+        # A batch can make apt install what the whole upgrade wouldn't:
+        # dbus-user-session depends on "dbus-daemon (= its own version) |
+        # dbus-broker", and a batch with the new dbus-daemon but not the new
+        # dbus-user-session brought in dbus-broker, the other system bus,
+        # whose reloads then failed until the reboot (ubuntu26-raid, GuestTest2
+        # t2v-20261227T2020-69ee).  So:
+        # dist_sim: the packages a dist-upgrade would newly install, simulated
+        # before the first batch, in /run/bko-dist.new (no file: apt couldn't
+        # say, and the batches go as they are).
+        # leave_out PKG...: sets $out to the others that this batch would newly
+        # install, each as apt's "NAME-" (don't install it); empty unless a
+        # simulation with them left out works, installs nothing else that the
+        # dist-upgrade wouldn't, and removes no more than the batch as it is.
+        sim_new() { sed -n 's/^Inst \([^ ]*\) (.*/\1/p' "$1" | LC_ALL=C sort -u; }
+        sim_gone() { sed -n 's/^Remv \([^ ]*\) .*/\1/p' "$1" | LC_ALL=C sort -u; }
+        dist_sim() {
+            rm -f /run/bko-dist.new
+            $apt -s dist-upgrade >/run/bko-dist.sim 2>/dev/null || return 0
+            sim_new /run/bko-dist.sim >/run/bko-dist.new
+        }
+        leave_out() {
+            out=
+            [ -f /run/bko-dist.new ] || return 0
+            $apt -s install --only-upgrade "$@" >/run/bko-batch.sim 2>/dev/null || return 0
+            x=$(sim_new /run/bko-batch.sim | grep -vxF -f /run/bko-dist.new) || return 0
+            y=$(echo "$x" | sed 's/$/-/')
+            if $apt -s install --only-upgrade "$@" $y >/run/bko-out.sim 2>/dev/null &&
+                ! sim_new /run/bko-out.sim | grep -qvxF -f /run/bko-dist.new &&
+                [ "$(sim_gone /run/bko-out.sim)" = "$(sim_gone /run/bko-batch.sim)" ]; then
+                out=$y
+                say "this batch leaves out what the whole upgrade wouldn't install:" $x
+            else
+                say "this batch installs what the whole upgrade wouldn't:" $x
+            fi
         }
         # In batches, the downloads deleted after each: a desktop guest's
         # 16 GB disk hasn't room for all of a big update's packages at once
@@ -1426,10 +1475,12 @@ EOF
         apt-mark showhold >/run/bko-held || exit 1
         set -- $(apt list --upgradable 2>/dev/null | sed -n 's|/.*||p' | grep -vxF -f /run/bko-held)
         order=$(deps_first "$@"); [ -z "$order" ] || set -- $order
+        dist_sim
         while [ $# -gt 0 ]; do
             batch=
             while [ $# -gt 0 ] && [ $(echo $batch | wc -w) -lt 40 ]; do batch="$batch $1"; shift; done
-            fetched $apt install --only-upgrade $batch && fetched $apt clean || exit 1
+            leave_out $batch
+            fetched $apt install --only-upgrade $batch $out && fetched $apt clean || exit 1
             reclaim
         done
         fetched $apt dist-upgrade && $apt autoremove --purge && fetched $apt clean || exit 1
@@ -1939,6 +1990,22 @@ EOF
                 /^Conflicts With/ { for (i = 4; i <= NF; i++) { sub(/[<>=].*/, "", $i); if ($i == "plasma-x11-session") f = 1 } }
                 END { exit !f }'; then
             pacman -Rdd --noconfirm plasma-x11-session || exit 1
+        fi
+        # BigLinux's power-profiles-daemon-biglinux was an add-on that depended
+        # on Arch's power-profiles-daemon; 26.12 is the whole daemon: it
+        # provides, replaces and conflicts with Arch's.  pacman stops there as
+        # above (biglinux, GuestTest2 t2v-20261227T2020-69ee).  Its own Replaces
+        # says what a user is to answer, so Arch's goes first, but only once
+        # the repositories' package names it in all three fields.
+        if pacman -Qq power-profiles-daemon-biglinux >/dev/null 2>&1 &&
+            [ "$(pacman -Qq power-profiles-daemon 2>/dev/null)" = power-profiles-daemon ] &&
+            LC_ALL=C pacman -Si power-profiles-daemon-biglinux 2>/dev/null | awk '
+                /^(Provides|Conflicts With|Replaces) / {
+                    k = $1; sub(/^[^:]*: /, "")
+                    for (i = 1; i <= NF; i++) { sub(/[<>=].*/, "", $i); if ($i == "power-profiles-daemon") f[k] = 1 }
+                }
+                END { exit !(f["Provides"] && f["Conflicts"] && f["Replaces"]) }'; then
+            pacman -Rdd --noconfirm power-profiles-daemon || exit 1
         fi
         # The downloads in RAM when the cache's file system hasn't room for
         # them beside what the upgrade unpacks: pacman keeps every package

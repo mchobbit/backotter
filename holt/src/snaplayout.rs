@@ -80,40 +80,54 @@ snapshot without the file is told only by them: the line says so.
 ";
 
 /// Whether SAID, the archiver's last line for a dump of PATH that failed,
-/// says the snapshot doesn't hold the file: rustic-bko's "Node `X` not
-/// found in tree." for one of its last two parts (`.bko-holt` or
-/// `system.json`; a SUBPATH that isn't there names another part), or
-/// restic-bko's "path \"P\" not found in snapshot" for PATH or its
-/// directory.  rustic-bko 0.12.0+backotter.4's two are recorded by
+/// says the snapshot doesn't hold the file.
+///
+/// rustic-bko then says "Node `X` not found in tree.", X one of PATH's last
+/// two parts, `.bko-holt` or `system.json` (a SUBPATH that isn't there names
+/// another part).  Both are recorded from rustic-bko 0.12.0+backotter.4 by
 /// testvm/rescue/record-snaplayout.py (scenario snapshot-layout, 05-before
-/// and 08-headers-only).  restic-bko 0.20.0+backotter.1's is its
-/// cmd/restic/cmd_dump.go (`path %q not found in snapshot`, behind "Fatal:
-/// cannot dump file: "), seen 2026-11-26 on cinqcent with the dump run by
-/// hand and recorded by the same script when it is given restic-bko
-/// (recorded.txt): holt's own restic-bko argv can't run yet (its
-/// `--repository`).
+/// and 08-headers-only).
+///
+/// restic-bko says "path \"P\" not found in snapshot" of PATH or its
+/// directory, behind "Fatal: cannot dump file: " (`path %q not found in
+/// snapshot` in `cmd/restic/cmd_dump.go`, 0.20.0+backotter.1): seen 2026-11-26
+/// on cinqcent with the dump run by hand, and recorded by the same script
+/// when it is given restic-bko (recorded.txt).  holt's own restic-bko argv
+/// can't run yet (its `--repository`).
 pub fn says_missing(said: &str, path: &str) -> bool {
-    let p = Path::new(path);
-    let names: Vec<&str> = [p.file_name(), p.parent().and_then(Path::file_name)]
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.to_str())
-        .collect();
-    let dir = p.parent().and_then(Path::to_str).unwrap_or("");
+    // autorewritten
     let said = said.trim();
+    let file = Path::new(path);
+    let dir = file.parent();
     if let Some(node) = said
         .strip_prefix("Node `")
-        .and_then(|r| r.strip_suffix("` not found in tree."))
+        .and_then(|rest| rest.strip_suffix("` not found in tree."))
     {
-        return names.contains(&node);
+        let ends_in_node = |p: &Path| p.file_name().is_some_and(|name| name == node);
+        return ends_in_node(file) || dir.is_some_and(ends_in_node);
     }
-    if let Some(rest) = said.strip_suffix("\" not found in snapshot") {
-        if let Some(i) = rest.rfind("path \"") {
-            let got = &rest[i + 6..];
-            return got == path || (!dir.is_empty() && got == dir);
-        }
+    let Some((_, missing)) = said
+        .strip_suffix("\" not found in snapshot")
+        .and_then(|rest| rest.rsplit_once("path \""))
+    else {
+        return false;
+    };
+    // A PATH of one part has the directory "", which names nothing.
+    let dir = dir.and_then(Path::to_str).filter(|dir| !dir.is_empty());
+    missing == path || dir == Some(missing)
+}
+
+/// The path the archiver's dump was given in ARGV (`Fetch::argv_path`'s):
+/// rustic-bko's after `SNAPSHOT:` (a snapshot ID holds no colon, so a
+/// SUBPATH's colons and spaces stay in it), restic-bko's its own argument.
+fn dumped_path(argv: &[String]) -> &str {
+    // The last `dump`: an option's value before it may be that word too.
+    let dump = argv.iter().rposition(|a| a == "dump");
+    match dump.map(|i| &argv[i + 1..]) {
+        Some([one]) => one.split_once(':').map_or(one, |(_snapshot, path)| path),
+        Some([_snapshot, path]) => path,
+        _ => SYSTEM_PATH,
     }
-    false
 }
 
 /// What was asked: the repository, the snapshot, the machine.
@@ -143,8 +157,13 @@ pub fn copy(ask: &Ask, out: &Path) -> Result<Value, (E, String)> {
         .unwrap_or_default();
     let in_snap = format!("snapshot {}'s {SYSTEM_PATH}", f.snapshot);
     let env = f.env();
-    let body = match crate::luksfetch::run_dump(&argv, &env, SNAPSHOT_SYSTEM_MAX, f.stdin_null, f.asks())
-    {
+    let body = match crate::luksfetch::run_dump(
+        &argv,
+        &env,
+        SNAPSHOT_SYSTEM_MAX,
+        f.stdin_null,
+        f.asks(),
+    ) {
         Ok(b) => b,
         Err(DumpFailed::TooBig(_)) => {
             return Err((
@@ -305,21 +324,6 @@ pub fn copy(ask: &Ask, out: &Path) -> Result<Value, (E, String)> {
         .build())
 }
 
-/// The path the archiver's dump was given in ARGV (`Fetch::argv_path`'s):
-/// rustic-bko's after `SNAPSHOT:` (a snapshot ID holds no colon, so a
-/// SUBPATH's colons and spaces stay in it), restic-bko's its own argument.
-fn dumped_path(argv: &[String]) -> &str {
-    match argv
-        .iter()
-        .rposition(|a| a == "dump")
-        .map(|i| &argv[i + 1..])
-    {
-        Some([one]) => one.split_once(':').map_or(one.as_str(), |(_, p)| p),
-        Some([_, p]) => p.as_str(),
-        _ => SYSTEM_PATH,
-    }
-}
-
 fn schemas() -> String {
     let v: Vec<String> = crate::stick::SYSTEM_SCHEMAS
         .iter()
@@ -418,9 +422,7 @@ pub fn main(args: &[String]) -> u8 {
         Err(e) => return refuse(2, E::BadArgs, say(&e)),
     };
     let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
-    if let Some(why) =
-        crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
-    {
+    if let Some(why) = crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json) {
         return refuse(2, E::BadArgs, say(&why));
     }
     if json {

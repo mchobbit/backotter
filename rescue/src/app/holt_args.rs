@@ -248,6 +248,7 @@ fn repo_args(repo: &str, file: Option<&Path>) -> [OsString; 2] {
 
 /// The arguments after bko-holt's path.
 pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
+    // autoreviewed: original kept
     match cmd {
         HoltCmd::Version => vec![os("--version"), os("--json")],
         HoltCmd::Stick => vec![os("stick"), os("--json")],
@@ -454,232 +455,347 @@ pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
-    fn every(load: &Load) -> Vec<HoltCmd<'_>> {
-        let p = Path::new("/run/bko-rescue/s-1-0/x");
-        vec![
-            HoltCmd::Version,
-            HoltCmd::Stick,
-            HoltCmd::StickCopy {
-                install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90",
-                out: p,
-            },
-            HoltCmd::LuksHeaders {
-                layout: p,
-                dir: p,
-                repo: "sftp://nas.local/backotter/lovelace",
-                repo_file: None,
-                password_file: p,
-                ssh_key: Some(p),
-                snapshot: Some("1a2b3c4d"),
-            },
-            HoltCmd::SnapshotLayout {
-                out: p,
-                repo: "sftp://nas.local/backotter/lovelace",
-                repo_file: None,
-                password_file: p,
-                ssh_key: Some(p),
-                snapshot: "1a2b3c4d",
-                install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90"),
-            },
-            HoltCmd::RecoveryWords { out: p },
-            HoltCmd::ReportBug {
-                out: p,
-                no_redact: false,
-                strip: Some(p),
-                attach: &[],
-            },
-            HoltCmd::ReportBug {
-                out: p,
-                no_redact: true,
-                strip: None,
-                attach: &[],
-            },
-            HoltCmd::Load(load),
+    const INSTALL_ID: &str = "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90";
+    const SFTP: &str = "sftp://nas.local/backotter/lovelace";
+    const REST: &str = "rest:https://m@nas/bko";
+
+    /// CMD's arguments are WANT's words, each its own argument.
+    #[track_caller]
+    fn check(cmd: &HoltCmd, dry_run: bool, want: &str) {
+        let want: Vec<&str> = want.split(' ').collect();
+        assert_eq!(argv(cmd, dry_run), want);
+    }
+
+    #[track_caller]
+    fn check_load(load: &Load, dry_run: bool, want: &str) {
+        check(&HoltCmd::Load(load), dry_run, want);
+    }
+
+    fn plan() -> Load {
+        Load::new(Path::new("/r/layout.json"), Stage::Plan)
+    }
+
+    fn plan_with(change: impl Fn(&mut Load)) -> Load {
+        let mut load = plan();
+        change(&mut load);
+        load
+    }
+
+    /// A committing run with every argument, each list with two or more.
+    /// Its `repo_file` is None: that one goes in `--repo`'s place.
+    fn full() -> Load {
+        // autorewritten
+        Load {
+            layout: "/r/layout.json".into(),
+            stage: Stage::Through("close".into()),
+            repo: Some(SFTP.into()),
+            repo_file: None,
+            password_file: Some("/r/password".into()),
+            ssh_key: Some("/r/ssh-key".into()),
+            key_files: vec![
+                ("root".into(), "/r/k0".into()),
+                ("home".into(), "/r/k1".into()),
+            ],
+            wipe_secrets: vec!["/r/password".into(), "/r/ssh-key".into()],
+            map: vec![
+                ("sda".into(), "nvme0n1".into()),
+                ("sdb".into(), "nvme1n1".into()),
+            ],
+            erase: vec!["nvme1n1".into(), "nvme0n1".into()],
+            only_disk: vec!["nvme0n1".into(), "nvme1n1".into()],
+            snapshot: Some("1a2b3c4d".into()),
+            luks_header_dir: Some("/r/h".into()),
+            expect_plan: Some("abab".into()),
+            fit: vec![
+                ("sda".into(), Fit::Pct(5)),
+                ("sdb".into(), Fit::Fill),
+                ("sdc".into(), Fit::FillLv),
+            ],
+            reformat: vec![
+                ("/srv".into(), "xfs".into()),
+                ("/home".into(), "ext4".into()),
+            ],
+            accept_empty: vec!["pve/vm-101-disk-0".into(), "pve/vm-102-disk-0".into()],
+            accept_luks_defaults: vec!["sda3".into(), "sdb3".into()],
+            leave_out_disk: vec!["vdb".into(), "mmcblk0".into()],
+            removable: true,
+            commit: true,
+        }
+    }
+
+    /// `full`'s arguments in a dry run.
+    const FULL_DRY: &str = "load /r/layout.json --json --through close \
+        --repo sftp://nas.local/backotter/lovelace --password-file /r/password --ssh-key /r/ssh-key \
+        --key-file root=/r/k0 --key-file home=/r/k1 --map sda=nvme0n1 --map sdb=nvme1n1 \
+        --erase nvme1n1 --erase nvme0n1 --only-disk nvme0n1 --only-disk nvme1n1 \
+        --snapshot 1a2b3c4d --luks-header-dir /r/h --expect-plan abab \
+        --fit sda=5 --fit sdb=fill --fit sdc=fill-lv --reformat /srv=xfs --reformat /home=ext4 \
+        --accept-empty pve/vm-101-disk-0 --accept-empty pve/vm-102-disk-0 \
+        --accept-luks-defaults sda3 --accept-luks-defaults sdb3 \
+        --leave-out-disk vdb --leave-out-disk mmcblk0 --removable --no-nvram";
+
+    /// Every stage a run is made with: Start again's close and partition
+    /// too.
+    fn stages() -> [(Stage, &'static str); 6] {
+        [
+            (Stage::Plan, "--through plan"),
+            (Stage::Status, "--only status"),
+            (Stage::Through("close".into()), "--through close"),
+            (Stage::Only("boot".into()), "--only boot"),
+            (Stage::Only("partition".into()), "--only partition"),
+            (Stage::Only("close".into()), "--only close"),
         ]
     }
 
-    fn loads() -> Vec<Load> {
-        let mut v = Vec::new();
-        // Every stage a run is made with: Start again's close and
-        // partition too.
-        for stage in [
-            Stage::Plan,
-            Stage::Status,
-            Stage::Through("close".into()),
-            Stage::Only("boot".into()),
-            Stage::Only("partition".into()),
-            Stage::Only("close".into()),
-        ] {
-            let mut l = Load::new(Path::new("/run/bko-rescue/layout.json"), stage);
-            l.repo = Some("sftp://nas.local/backotter/lovelace".into());
-            l.password_file = Some("/run/bko-rescue/s-1-0/password".into());
-            l.ssh_key = Some("/run/bko-rescue/s-1-0/ssh-key".into());
-            l.key_files
-                .push(("cryptroot".into(), "/run/bko-rescue/s-1-0/k0".into()));
-            l.map.push(("sda".into(), "nvme0n1".into()));
-            l.erase.push("nvme0n1".into());
-            l.only_disk.push("nvme0n1".into());
-            l.snapshot = Some("1a2b3c4d".into());
-            l.luks_header_dir = Some("/run/bko-rescue/s-1-0/h".into());
-            l.expect_plan = Some("ab".repeat(32));
-            l.fit.push(("sda".into(), Fit::Pct(5)));
-            l.fit.push(("sdb".into(), Fit::Fill));
-            l.reformat.push(("/srv".into(), "xfs".into()));
-            l.accept_empty.push("pve/vm-101-disk-0".into());
-            l.accept_luks_defaults.push("sda3".into());
-            l.removable = true;
-            // Every screen asks for --commit: the dry run still never
-            // passes it.
-            l.commit = true;
-            v.push(l);
+    fn luks_headers<'a>(repo_file: Option<&'a Path>, ssh_key: Option<&'a Path>) -> HoltCmd<'a> {
+        // autorewritten
+        HoltCmd::LuksHeaders {
+            layout: Path::new("/r/layout.json"),
+            dir: Path::new("/r/h"),
+            repo: if repo_file.is_some() { REST } else { SFTP },
+            repo_file,
+            password_file: Path::new("/r/password"),
+            ssh_key,
+            snapshot: Some("1a2b3c4d"),
         }
-        v
+    }
+
+    fn snapshot_layout<'a>(repo_file: Option<&'a Path>, ssh_key: Option<&'a Path>) -> HoltCmd<'a> {
+        // autorewritten
+        HoltCmd::SnapshotLayout {
+            out: Path::new("/r/o"),
+            repo: if repo_file.is_some() { REST } else { SFTP },
+            repo_file,
+            password_file: Path::new("/r/password"),
+            ssh_key,
+            snapshot: "1a2b3c4d",
+            install_id: Some(INSTALL_ID),
+        }
+    }
+
+    /// The commands that need no api feature.
+    fn plain_commands() -> [HoltCmd<'static>; 5] {
+        // autorewritten
+        let out = Path::new("/r/o");
+        [
+            HoltCmd::Version,
+            HoltCmd::Stick,
+            HoltCmd::StickCopy {
+                install_id: INSTALL_ID,
+                out,
+            },
+            HoltCmd::RecoveryWords { out },
+            HoltCmd::ReportBug {
+                out,
+                no_redact: false,
+                strip: Some(out),
+                attach: &[],
+            },
+        ]
     }
 
     #[test]
-    fn a_dry_run_never_adds_commit() {
-        for l in loads() {
-            for c in every(&l) {
-                let a = argv(&c, true);
-                assert!(
-                    !a.iter().any(|x| x.to_string_lossy().contains("--commit")),
-                    "{a:?}"
-                );
-            }
-            // It may add --erase (J6).
-            assert!(argv(&HoltCmd::Load(&l), true).contains(&os("--erase")));
+    fn a_dry_run_has_both_locks() {
+        // autorewritten
+        // Lock 1, though every load here asks for --commit.
+        let never_commits = |cmd: &HoltCmd| {
+            let args = argv(cmd, true);
+            let commits = |arg: &OsString| arg.to_string_lossy().contains("--commit");
+            assert!(!args.iter().any(commits), "{args:?}");
+        };
+        let key = Some(Path::new("/r/ssh-key"));
+        plain_commands().iter().for_each(never_commits);
+        never_commits(&luks_headers(None, key));
+        never_commits(&snapshot_layout(None, key));
+        for (stage, words) in stages() {
+            let load = Load { stage, ..full() };
+            never_commits(&HoltCmd::Load(&load));
+            // All else is the same, --erase too (J6).
+            check_load(&load, true, &FULL_DRY.replace("--through close", words));
         }
-        assert_eq!(env(true), vec![(NO_COMMIT.to_string(), "1".to_string())]);
+        // Lock 2, by the name bko-holt reads.
+        assert_eq!(NO_COMMIT, "BKO_HOLT_NO_COMMIT");
+        assert_eq!(env(true), [(NO_COMMIT.to_string(), "1".to_string())]);
+        assert!(env(false).is_empty());
     }
 
+    #[test]
+    fn commit_and_the_secrets_to_wipe_go_only_when_asked() {
+        let mut load = full();
+        let commits =
+            format!("{FULL_DRY} --wipe-secret /r/password --wipe-secret /r/ssh-key --commit");
+        check_load(&load, false, &commits);
+        load.commit = false;
+        check_load(&load, false, FULL_DRY);
+    }
+
+    #[test]
+    fn a_new_load_has_only_its_layout_and_stage() {
+        // autorewritten
+        for (stage, words) in stages() {
+            let load = Load::new(Path::new("/r/layout.json"), stage);
+            check_load(&load, false, &format!("load /r/layout.json --json {words}"));
+        }
+        // Nor does it hold what argv leaves out without --commit or a repo.
+        let load = Load {
+            commit: true,
+            repo: Some("/srv/r".into()),
+            ..plan()
+        };
+        check_load(
+            &load,
+            false,
+            "load /r/layout.json --json --through plan --repo /srv/r --commit",
+        );
+    }
+
+    /// A login's address: its file, in `--repo`'s place, and nothing
+    /// without the address.  The password and the key go even then.
+    #[test]
+    fn a_loads_repository() {
+        // autorewritten
+        let mut load = Load {
+            repo_file: Some("/r/repo-url".into()),
+            ..plan()
+        };
+        check_load(&load, false, "load /r/layout.json --json --through plan");
+        load.password_file = Some("/r/password".into());
+        load.ssh_key = Some("/r/ssh-key".into());
+        check_load(
+            &load,
+            false,
+            "load /r/layout.json --json --through plan --password-file /r/password --ssh-key /r/ssh-key",
+        );
+        load.repo = Some(REST.into());
+        check_load(
+            &load,
+            false,
+            "load /r/layout.json --json --through plan --repo-file /r/repo-url --password-file /r/password --ssh-key /r/ssh-key",
+        );
+    }
+
+    /// bko-holt judges the values, not this file: an empty one and one
+    /// given twice go through.
+    #[test]
+    fn values_go_through_as_they_are() {
+        let load = Load {
+            erase: vec!["sda".into(), String::new(), "sda".into()],
+            ..plan()
+        };
+        assert_eq!(
+            argv(&HoltCmd::Load(&load), false)[5..],
+            ["--erase", "sda", "--erase", "", "--erase", "sda"]
+        );
+    }
+
+    #[test]
+    fn a_path_that_isnt_utf8_keeps_its_bytes() {
+        // autorewritten
+        let raw = |bytes: &'static [u8]| Path::new(OsStr::from_bytes(bytes));
+        let path = raw(b"/r/\xff");
+        let load = Load {
+            layout: path.into(),
+            repo: Some(REST.into()),
+            repo_file: Some(path.into()),
+            password_file: Some(path.into()),
+            ssh_key: Some(path.into()),
+            key_files: vec![("root".into(), path.into())],
+            wipe_secrets: vec![path.into()],
+            luks_header_dir: Some(path.into()),
+            commit: true,
+            ..plan()
+        };
+        let times =
+            |cmd: &HoltCmd, path: &Path| argv(cmd, false).iter().filter(|arg| *arg == path).count();
+        assert_eq!(times(&HoltCmd::Load(&load), path), 6);
+        assert_eq!(times(&HoltCmd::Load(&load), raw(b"root=/r/\xff")), 1);
+        let headers = HoltCmd::LuksHeaders {
+            layout: path,
+            dir: path,
+            repo: REST,
+            repo_file: Some(path),
+            password_file: path,
+            ssh_key: Some(path),
+            snapshot: None,
+        };
+        assert_eq!(times(&headers, path), 5);
+        let layout = HoltCmd::SnapshotLayout {
+            out: path,
+            repo: REST,
+            repo_file: Some(path),
+            password_file: path,
+            ssh_key: Some(path),
+            snapshot: "1a2b3c4d",
+            install_id: None,
+        };
+        assert_eq!(times(&layout, path), 4);
+        let copy = HoltCmd::StickCopy {
+            install_id: INSTALL_ID,
+            out: path,
+        };
+        assert_eq!(times(&copy, path), 1);
+        assert_eq!(times(&HoltCmd::RecoveryWords { out: path }, path), 1);
+        let attach = [path.to_path_buf()];
+        let report = HoltCmd::ReportBug {
+            out: path,
+            no_redact: false,
+            strip: Some(path),
+            attach: &attach,
+        };
+        assert_eq!(times(&report, path), 3);
+    }
+
+    #[test]
+    fn a_fits_words() {
+        // autorewritten
+        for (fit, word) in [
+            (Fit::Pct(0), "0"),
+            (Fit::Pct(u64::MAX), "18446744073709551615"),
+            (Fit::Fill, "fill"),
+            (Fit::FillLv, "fill-lv"),
+        ] {
+            assert_eq!(fit.to_string(), word);
+            // Always the bare word, even where a width is asked.
+            assert_eq!(format!("{fit:>30.1}"), word);
+        }
+    }
+
+    /// Review's plan and the run made of it: the same list, its stage
+    /// swapped, the hash and `--commit` added.
     #[test]
     fn restores_run_is_reviews_with_its_stage_commit_and_hash() {
-        let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
-        review
-            .map
-            .push(("sda".into(), "/dev/disk/by-id/nvme-X".into()));
-        review.erase.push("/dev/disk/by-id/nvme-X".into());
-        review.only_disk.push("/dev/disk/by-id/nvme-X".into());
-        review.fit.push(("sda".into(), Fit::Pct(39)));
-        let words = |l: &Load, dry: bool| {
-            argv(&HoltCmd::Load(l), dry)
-                .iter()
-                .map(|x| x.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
+        // autorewritten
+        let review = Load {
+            map: vec![("sda".into(), "/dev/disk/by-id/nvme-X".into())],
+            fit: vec![("sda".into(), Fit::Pct(39))],
+            ..plan()
         };
-        let r = words(&review, false);
-        assert_eq!(&r[3..5], &["--through".to_string(), "plan".to_string()]);
-        let run = review.run_of(Stage::Through("close".into()), &"cd".repeat(32));
-        let w = words(&run, false);
-        // The same list, its stage swapped, the hash and --commit added.
-        let mut want = r.clone();
-        want[4] = "close".into();
-        let at = want.iter().position(|x| x == "--fit").unwrap();
-        want.splice(at..at, ["--expect-plan".to_string(), "cd".repeat(32)]);
-        want.push("--commit".into());
-        assert_eq!(w, want);
-        // A dry run: the same, without --commit.
-        let d = words(&run, true);
-        assert_eq!(d, want[..want.len() - 1].to_vec());
-    }
+        let run = review.run_of(Stage::Through("close".into()), "cdcd");
+        let dry = "load /r/layout.json --json --through close --map sda=/dev/disk/by-id/nvme-X --expect-plan cdcd --fit sda=39";
+        check_load(&run, true, dry);
+        check_load(&run, false, &format!("{dry} --commit"));
+        // Review's own stays a plan.
+        check_load(
+            &review,
+            false,
+            "load /r/layout.json --json --through plan --map sda=/dev/disk/by-id/nvme-X --fit sda=39",
+        );
 
-    #[test]
-    fn a_restore_passes_commit_only_when_asked() {
-        let mut l = loads().remove(2);
-        let a = argv(&HoltCmd::Load(&l), false);
-        assert_eq!(a.last(), Some(&os("--commit")));
-        assert_eq!(a.iter().filter(|x| *x == "--commit").count(), 1);
-        l.commit = false;
-        assert!(!argv(&HoltCmd::Load(&l), false).contains(&os("--commit")));
-        assert!(env(false).is_empty());
-        let words: Vec<String> = argv(&HoltCmd::Load(&l), false)
-            .iter()
-            .map(|x| x.to_string_lossy().to_string())
-            .collect();
-        assert_eq!(
-            words.join(" "),
-            format!(
-                "load /run/bko-rescue/layout.json --json --through close --repo sftp://nas.local/backotter/lovelace \
-                 --password-file /run/bko-rescue/s-1-0/password --ssh-key /run/bko-rescue/s-1-0/ssh-key --key-file cryptroot=/run/bko-rescue/s-1-0/k0 \
-                 --map sda=nvme0n1 --erase nvme0n1 --only-disk nvme0n1 --snapshot 1a2b3c4d --luks-header-dir /run/bko-rescue/s-1-0/h \
-                 --expect-plan {} --fit sda=5 --fit sdb=fill --reformat /srv=xfs --accept-empty pve/vm-101-disk-0 --accept-luks-defaults sda3 --removable --no-nvram",
-                "ab".repeat(32)
-            )
-        );
-    }
-
-    /// Each flag an older bko-holt refuses is named by the feature that
-    /// says a bko-holt takes it, and only when passed (open question 50).
-    #[test]
-    fn needs_names_each_later_flag() {
-        let all = loads();
-        // Every stage's full load: --ssh-key, --only-disk, --fit, and
-        // --wipe-secret only where it is passed (committing, not dry).
-        let mut l = all[2].clone();
-        l.wipe_secrets.push("/run/bko-rescue/s-1-0/password".into());
-        assert_eq!(
-            needs(&HoltCmd::Load(&l), false),
-            ["ssh_key", "only_disk", "fit_per_disk", "wipe_secret"]
-        );
-        assert_eq!(
-            needs(&HoltCmd::Load(&l), true),
-            ["ssh_key", "only_disk", "fit_per_disk"],
-            "a dry run passes no --wipe-secret"
-        );
-        for dry in [false, true] {
-            let words = argv(&HoltCmd::Load(&l), dry)
-                .iter()
-                .map(|x| x.to_string_lossy().to_string())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                words.contains(&"--wipe-secret".to_string()),
-                needs(&HoltCmd::Load(&l), dry).contains(&"wipe_secret")
-            );
-        }
-        l.fit.push(("sdc".into(), Fit::FillLv));
-        assert!(needs(&HoltCmd::Load(&l), true).contains(&"fit_fill_lv"));
-        // Disks' plans: none of them.
-        let mut d = Load::new(Path::new("/r/layout.json"), Stage::Plan);
-        d.repo = Some("/srv/r".into());
-        d.map.push(("sda".into(), "nvme0n1".into()));
-        assert!(needs(&HoltCmd::Load(&d), false).is_empty());
-        let p = Path::new("/r/o");
-        for (key, want) in [(Some(p), vec!["ssh_key"]), (None, vec![])] {
-            assert_eq!(
-                needs(
-                    &HoltCmd::LuksHeaders {
-                        layout: p,
-                        dir: p,
-                        repo: "sftp://nas/bko",
-                        repo_file: None,
-                        password_file: p,
-                        ssh_key: key,
-                        snapshot: None
-                    },
-                    false
-                ),
-                want
-            );
-            assert_eq!(
-                needs(
-                    &HoltCmd::SnapshotLayout {
-                        out: p,
-                        repo: "sftp://nas/bko",
-                        repo_file: None,
-                        password_file: p,
-                        ssh_key: key,
-                        snapshot: "1a2b3c4d",
-                        install_id: None
-                    },
-                    false
-                ),
-                want
-            );
-        }
-        assert!(
-            needs(&HoltCmd::Version, false).is_empty() && needs(&HoltCmd::Stick, false).is_empty()
-        );
+        // Every other field stays, and a hash already there gives way.
+        let before = Load {
+            commit: false,
+            ..full()
+        };
+        let after = Load {
+            stage: Stage::Only("boot".into()),
+            expect_plan: Some("cdcd".into()),
+            ..full()
+        };
+        let run = before.run_of(Stage::Only("boot".into()), "cdcd");
+        assert_eq!(format!("{run:?}"), format!("{after:?}"));
     }
 
     /// The old disks the user agreed to leave out (`disk_not_in_backup`,
@@ -687,172 +803,218 @@ mod tests {
     /// on every run made from it (bko-holt needs it on each stage).
     #[test]
     fn a_disk_left_out_is_named_on_every_load() {
-        let mut review = Load::new(Path::new("/run/bko-rescue/s-1-0/layout.json"), Stage::Plan);
-        review
-            .map
-            .push(("vda".into(), "/dev/disk/by-id/nvme-X".into()));
-        review.leave_out_disk = vec!["vdb".into(), "mmcblk0".into()];
-        let words = |l: &Load| {
-            argv(&HoltCmd::Load(l), false)
-                .iter()
-                .map(|x| x.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
+        // autorewritten
+        let review = Load {
+            leave_out_disk: vec!["vdb".into(), "mmcblk0".into()],
+            ..plan()
         };
-        assert_eq!(
-            words(&review),
-            "load /run/bko-rescue/s-1-0/layout.json --json --through plan --map vda=/dev/disk/by-id/nvme-X --leave-out-disk vdb --leave-out-disk mmcblk0"
+        let left_out = "--leave-out-disk vdb --leave-out-disk mmcblk0";
+        check_load(
+            &review,
+            false,
+            &format!("load /r/layout.json --json --through plan {left_out}"),
         );
-        for stage in [
-            Stage::Through("close".into()),
-            Stage::Only("partition".into()),
-            Stage::Status,
-        ] {
-            let run = review.run_of(stage, &"cd".repeat(32));
-            assert!(
-                words(&run).contains(" --leave-out-disk vdb --leave-out-disk mmcblk0"),
-                "{}",
-                words(&run)
+        for (stage, words) in stages() {
+            check_load(
+                &review.run_of(stage, "cdcd"),
+                false,
+                &format!(
+                    "load /r/layout.json --json {words} --expect-plan cdcd {left_out} --commit"
+                ),
             );
         }
-        // None agreed: never passed.
-        review.leave_out_disk.clear();
-        assert!(!words(&review).contains("--leave-out-disk"));
     }
 
     #[test]
-    fn the_other_commands() {
-        let p = Path::new("/r/o");
-        let s = |c: HoltCmd| {
-            argv(&c, false)
-                .iter()
-                .map(|x| x.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        assert_eq!(s(HoltCmd::Version), "--version --json");
-        assert_eq!(s(HoltCmd::Stick), "stick --json");
-        assert_eq!(
-            s(HoltCmd::StickCopy {
-                install_id: "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90",
-                out: p
-            }),
-            "stick --copy 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 /r/o --json"
+    fn the_sticks_commands() {
+        // autorewritten
+        let out = Path::new("/r/o");
+        check(&HoltCmd::Version, false, "--version --json");
+        check(&HoltCmd::Stick, false, "stick --json");
+        check(
+            &HoltCmd::StickCopy {
+                install_id: INSTALL_ID,
+                out,
+            },
+            false,
+            "stick --copy 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 /r/o --json",
         );
-        assert_eq!(
-            s(HoltCmd::RecoveryWords { out: p }),
-            "recovery-words /r/o --json"
+        check(
+            &HoltCmd::RecoveryWords { out },
+            false,
+            "recovery-words /r/o --json",
         );
-        let (l, h, pw) = (
-            Path::new("/r/layout.json"),
-            Path::new("/r/h"),
-            Path::new("/r/password"),
+    }
+
+    #[test]
+    fn the_backups_commands() {
+        // autorewritten
+        let file = Some(Path::new("/r/repo-url"));
+        let key = Some(Path::new("/r/ssh-key"));
+        check(
+            &luks_headers(None, key),
+            false,
+            "luks-headers /r/layout.json /r/h --repo sftp://nas.local/backotter/lovelace --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --json",
         );
-        assert_eq!(
-            s(HoltCmd::LuksHeaders {
-                layout: l,
-                dir: h,
-                repo: "sftp://nas/bko",
-                repo_file: None,
-                password_file: pw,
-                ssh_key: Some(Path::new("/r/ssh-key")),
-                snapshot: Some("1a2b3c4d")
-            }),
-            "luks-headers /r/layout.json /r/h --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --json"
+        check(
+            &snapshot_layout(None, key),
+            false,
+            "snapshot-layout /r/o --repo sftp://nas.local/backotter/lovelace --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json",
         );
         // A login's address: its file, in --repo's place.
-        let url = "rest:https://m@nas/bko";
-        let f = Some(Path::new("/r/repo-url"));
-        let lh = || HoltCmd::LuksHeaders {
-            layout: l,
-            dir: h,
-            repo: url,
-            repo_file: f,
-            password_file: pw,
-            ssh_key: None,
-            snapshot: None,
-        };
-        let sl = || HoltCmd::SnapshotLayout {
-            out: l,
-            repo: url,
-            repo_file: f,
-            password_file: pw,
-            ssh_key: None,
-            snapshot: "1a2b3c4d",
-            install_id: None,
-        };
-        assert_eq!(
-            s(lh()),
-            "luks-headers /r/layout.json /r/h --repo-file /r/repo-url --password-file /r/password --json"
+        check(
+            &luks_headers(file, None),
+            false,
+            "luks-headers /r/layout.json /r/h --repo-file /r/repo-url --password-file /r/password --snapshot 1a2b3c4d --json",
         );
-        assert_eq!(
-            s(sl()),
-            "snapshot-layout /r/layout.json --repo-file /r/repo-url --password-file /r/password --snapshot 1a2b3c4d --json"
+        check(
+            &snapshot_layout(file, None),
+            false,
+            "snapshot-layout /r/o --repo-file /r/repo-url --password-file /r/password --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json",
         );
-        let mut ld = Load::new(l, Stage::Plan);
-        ld.repo = Some(url.into());
-        ld.repo_file = f.map(Path::to_path_buf);
-        assert_eq!(
-            s(HoltCmd::Load(&ld)),
-            "load /r/layout.json --json --through plan --repo-file /r/repo-url"
+        // The least each takes.
+        let (layout, dir, out) = (
+            Path::new("/r/layout.json"),
+            Path::new("/r/h"),
+            Path::new("/r/o"),
         );
-        for c in [lh(), sl(), HoltCmd::Load(&ld)] {
-            assert_eq!(needs(&c, false), ["repo_file"]);
-        }
-        assert_eq!(
-            s(HoltCmd::LuksHeaders {
-                layout: l,
-                dir: h,
+        let password_file = Path::new("/r/password");
+        check(
+            &HoltCmd::LuksHeaders {
+                layout,
+                dir,
                 repo: "/srv/r",
                 repo_file: None,
-                password_file: pw,
+                password_file,
                 ssh_key: None,
-                snapshot: None
-            }),
-            "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json"
+                snapshot: None,
+            },
+            false,
+            "luks-headers /r/layout.json /r/h --repo /srv/r --password-file /r/password --json",
         );
-        assert_eq!(
-            s(HoltCmd::SnapshotLayout {
-                out: l,
-                repo: "sftp://nas/bko",
-                repo_file: None,
-                password_file: pw,
-                ssh_key: Some(Path::new("/r/ssh-key")),
-                snapshot: "1a2b3c4d",
-                install_id: Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90")
-            }),
-            "snapshot-layout /r/layout.json --repo sftp://nas/bko --password-file /r/password --ssh-key /r/ssh-key --snapshot 1a2b3c4d --install-id 0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90 --json"
-        );
-        assert_eq!(
-            s(HoltCmd::SnapshotLayout {
-                out: l,
+        check(
+            &HoltCmd::SnapshotLayout {
+                out,
                 repo: "/srv/r",
                 repo_file: None,
-                password_file: pw,
+                password_file,
                 ssh_key: None,
                 snapshot: "1a2b3c4d",
-                install_id: None
-            }),
-            "snapshot-layout /r/layout.json --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json"
+                install_id: None,
+            },
+            false,
+            "snapshot-layout /r/o --repo /srv/r --password-file /r/password --snapshot 1a2b3c4d --json",
         );
-        assert_eq!(
-            s(HoltCmd::ReportBug {
-                out: p,
-                no_redact: false,
-                strip: Some(Path::new("/r/s")),
-                attach: &[]
-            }),
-            "report-bug --output /r/o --strip-file /r/s"
+    }
+
+    #[test]
+    fn a_bug_report() {
+        // autorewritten
+        let attach = ["/r/a".into(), "/r/b".into()];
+        let report = |no_redact, strip, attach| HoltCmd::ReportBug {
+            out: Path::new("/r/o"),
+            no_redact,
+            strip,
+            attach,
+        };
+        let strip = Some(Path::new("/r/s"));
+        check(&report(false, None, &[]), false, "report-bug --output /r/o");
+        check(
+            &report(false, strip, &attach),
+            false,
+            "report-bug --output /r/o --strip-file /r/s --attach /r/a --attach /r/b",
         );
-        assert_eq!(
-            s(HoltCmd::ReportBug {
-                out: p,
-                no_redact: true,
-                strip: Some(Path::new("/r/s")),
-                attach: &[]
-            }),
+        // --strip-file means nothing with --no-redact.
+        check(
+            &report(true, strip, &attach),
+            false,
+            "report-bug --output /r/o --no-redact --attach /r/a --attach /r/b",
+        );
+        check(
+            &report(true, None, &[]),
+            false,
             "report-bug --output /r/o --no-redact",
-            "--strip-file means nothing there"
         );
+    }
+
+    /// Each flag an older bko-holt refuses is named by the feature that
+    /// says a bko-holt takes it, and only when passed (open question 50).
+    /// The user is told the first one missing, so the order counts.
+    #[test]
+    fn a_load_needs_a_feature_for_each_later_flag() {
+        // autorewritten
+        #[track_caller]
+        fn check_needs(load: &Load, want: &[&str]) {
+            assert_eq!(needs(&HoltCmd::Load(load), false), want);
+        }
+        let all = Load {
+            repo: Some(REST.into()),
+            repo_file: Some("/r/repo-url".into()),
+            ..full()
+        };
+        let but_the_last = [
+            "ssh_key",
+            "repo_file",
+            "only_disk",
+            "fit_per_disk",
+            "fit_fill_lv",
+        ];
+        check_needs(&all, &[&but_the_last[..], &["wipe_secret"]].concat());
+        assert_eq!(
+            needs(&HoltCmd::Load(&all), true),
+            but_the_last,
+            "a dry run passes no --wipe-secret"
+        );
+        let uncommitted = Load {
+            commit: false,
+            ..all
+        };
+        check_needs(&uncommitted, &but_the_last);
+
+        // Each alone.
+        let key = plan_with(|l| l.ssh_key = Some("/r/ssh-key".into()));
+        check_needs(&key, &["ssh_key"]);
+        let mut file = plan_with(|l| l.repo_file = Some("/r/repo-url".into()));
+        check_needs(&file, &[]); // Not passed without the address.
+        file.repo = Some(REST.into());
+        check_needs(&file, &["repo_file"]);
+        let only_disk = plan_with(|l| l.only_disk = vec!["sda".into()]);
+        check_needs(&only_disk, &["only_disk"]);
+        let mut fit = plan_with(|l| l.fit = vec![("sda".into(), Fit::Fill)]);
+        check_needs(&fit, &["fit_per_disk"]);
+        // fill-lv is a --fit too, and named once however many there are.
+        fit.fit = vec![("sda".into(), Fit::FillLv), ("sdb".into(), Fit::FillLv)];
+        check_needs(&fit, &["fit_per_disk", "fit_fill_lv"]);
+        let mut wipe = plan_with(|l| l.wipe_secrets = vec!["/r/password".into()]);
+        check_needs(&wipe, &[]); // Not passed without --commit.
+        wipe.commit = true;
+        check_needs(&wipe, &["wipe_secret"]);
+
+        // None for the flags that every bko-holt takes or that `needs`
+        // leaves out.
+        check_needs(&plan(), &[]);
+        let mut early = full();
+        early.ssh_key = None;
+        early.only_disk.clear();
+        early.fit.clear();
+        early.wipe_secrets.clear();
+        check_needs(&early, &[]);
+    }
+
+    #[test]
+    fn what_the_other_commands_need() {
+        // autorewritten
+        let file = Some(Path::new("/r/repo-url"));
+        let key = Some(Path::new("/r/ssh-key"));
+        for command in [luks_headers, snapshot_layout] {
+            assert!(needs(&command(None, None), false).is_empty());
+            assert_eq!(needs(&command(None, key), false), ["ssh_key"]);
+            assert_eq!(needs(&command(file, None), false), ["repo_file"]);
+            // Never both for one repository; if so, the file's alone.
+            assert_eq!(needs(&command(file, key), false), ["repo_file"]);
+        }
+        for command in plain_commands() {
+            assert!(needs(&command, false).is_empty());
+        }
     }
 }

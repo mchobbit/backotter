@@ -44,7 +44,9 @@ pub enum Way {
     Offset,
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 /// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -79,46 +81,60 @@ fn leap(y: i64) -> bool {
 /// `2026-11-22T02:00:00.123456789+01:00`): seconds since 1970 and the
 /// offset it was written with, in seconds east of UTC.
 pub fn parse_rfc3339(s: &str) -> Option<(i64, i32)> {
-    let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+    // autorewritten
+    let (b, rest) = s.as_bytes().split_at_checked("2026-11-22T01:00:11".len())?;
+    let separated = b[4] == b'-'
+        && b[7] == b'-'
+        && matches!(b[10], b'T' | b't' | b' ')
+        && b[13] == b':'
+        && b[16] == b':';
+    if !separated {
         return None;
     }
-    let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z)?.parse::<i64>().ok().filter(|_| s[a..z].bytes().all(|c| c.is_ascii_digit())) };
-    let (y, mo, d, h, mi, sec) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
-        return None;
-    }
-    let mut i = 19;
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        if i == start {
-            return None;
-        }
-    }
-    let off = match b.get(i)? {
-        b'Z' | b'z' if i + 1 == b.len() => 0,
-        c @ (b'+' | b'-') if b.len() == i + 6 && b[i + 3] == b':' => {
-            let oh = num(i + 1, i + 3)?;
-            let om = num(i + 4, i + 6)?;
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let o = (oh * 3600 + om * 60) as i32;
-            if *c == b'-' {
-                -o
-            } else {
-                o
-            }
+    let year = number(&b[..4], 0..=9999)?;
+    let month = number(&b[5..7], 1..=12)?;
+    let day = number(&b[8..10], 1..=31)?;
+    let hour = number(&b[11..13], 0..=23)?;
+    let minute = number(&b[14..16], 0..=59)?;
+    // A leap second (60) is shown as the second before it.
+    let second = number(&b[17..], 0..=60)?.min(59);
+
+    let offset = match after_fraction(rest)? {
+        b"Z" | b"z" => 0,
+        &[sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let sign = if sign == b'-' { -1 } else { 1 };
+            let hours = number(&[h1, h2], 0..=23)?;
+            let minutes = number(&[m1, m2], 0..=59)?;
+            sign * (hours * 3600 + minutes * 60) as i32
         }
         _ => return None,
     };
-    let days = days_from_civil(y, mo as u32, d as u32);
-    let local = days * 86_400 + h * 3600 + mi * 60 + sec.min(59);
-    Some((local - i64::from(off), off))
+    let days = days_from_civil(i64::from(year), month, day);
+    let local = days * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
+    Some((local - i64::from(offset), offset))
+}
+
+/// The number that `digits` writes, if it's in `range`.  Digits only:
+/// `str::parse` would take a sign too.
+fn number(digits: &[u8], range: std::ops::RangeInclusive<u32>) -> Option<u32> {
+    let mut n = 0;
+    for c in digits {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + u32::from(c - b'0');
+    }
+    range.contains(&n).then_some(n)
+}
+
+/// What follows the seconds' fraction, if there is one: the zone.  The
+/// screens show no fractions, so its digits are dropped.
+fn after_fraction(rest: &[u8]) -> Option<&[u8]> {
+    let Some(fraction) = rest.strip_prefix(b".") else {
+        return Some(rest);
+    };
+    let end = fraction.iter().position(|c| !c.is_ascii_digit())?;
+    (end > 0).then(|| &fraction[end..])
 }
 
 /// `22 Nov 2026 02:00` for a time at `offset` seconds east of UTC.
@@ -126,7 +142,12 @@ pub fn civil(t: i64, offset: i32) -> String {
     let l = t + i64::from(offset);
     let (y, m, d) = civil_from_days(l.div_euclid(86_400));
     let s = l.rem_euclid(86_400);
-    format!("{d:02} {} {y} {:02}:{:02}", MONTHS[(m - 1) as usize], s / 3600, (s % 3600) / 60)
+    format!(
+        "{d:02} {} {y} {:02}:{:02}",
+        MONTHS[(m - 1) as usize],
+        s / 3600,
+        (s % 3600) / 60
+    )
 }
 
 /// `UTC+01:00`, `UTC-05:30`, `UTC` for 0.
@@ -143,7 +164,12 @@ pub fn offset_name(offset: i32) -> String {
 pub fn stamp(t: i64) -> String {
     let (y, m, d) = civil_from_days(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
-    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60
+    )
 }
 
 /// `20261123T141812Z`, UTC, for restore logs (stick-config.md, "Restore
@@ -151,7 +177,12 @@ pub fn stamp(t: i64) -> String {
 pub fn stamp_z(t: i64) -> String {
     let (y, m, d) = civil_from_days(t.div_euclid(86_400));
     let s = t.rem_euclid(86_400);
-    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", s / 3600, (s % 3600) / 60, s % 60)
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        s / 3600,
+        (s % 3600) / 60,
+        s % 60
+    )
 }
 
 /// When a POSIX rule's change happens in a year.
@@ -199,7 +230,10 @@ impl P<'_> {
         if self.peek() == Some(b'<') {
             self.i += 1;
             start = self.i;
-            while self.peek().is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'-') {
+            while self
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'-')
+            {
                 self.i += 1;
             }
             end = self.i;
@@ -214,7 +248,8 @@ impl P<'_> {
             }
             end = self.i;
         }
-        (end - start >= 3 && end - start <= 16).then(|| String::from_utf8_lossy(&self.b[start..end]).to_string())
+        (end - start >= 3 && end - start <= 16)
+            .then(|| String::from_utf8_lossy(&self.b[start..end]).to_string())
     }
 
     fn num(&mut self, max: u32) -> Option<u32> {
@@ -291,14 +326,25 @@ impl Rule {
         if s.len() > 128 {
             return None;
         }
-        let mut p = P { b: s.as_bytes(), i: 0 };
+        let mut p = P {
+            b: s.as_bytes(),
+            i: 0,
+        };
         let std = p.name()?;
         let std_off = -p.time(24)?;
         if p.peek().is_none() {
-            return Some(Rule { std, std_off, dst: None });
+            return Some(Rule {
+                std,
+                std_off,
+                dst: None,
+            });
         }
         let name = p.name()?;
-        let off = if matches!(p.peek(), Some(b',') | None) { std_off + 3600 } else { -p.time(24)? };
+        let off = if matches!(p.peek(), Some(b',') | None) {
+            std_off + 3600
+        } else {
+            -p.time(24)?
+        };
         // No rule given: the US's, as POSIX says the default is
         // implementation-defined; glibc uses M3.2.0,M11.1.0.
         let (start, end) = if p.peek() == Some(b',') {
@@ -315,19 +361,34 @@ impl Rule {
         if p.peek().is_some() {
             return None;
         }
-        Some(Rule { std, std_off, dst: Some(Dst { name, off, start, end }) })
+        Some(Rule {
+            std,
+            std_off,
+            dst: Some(Dst {
+                name,
+                off,
+                start,
+                end,
+            }),
+        })
     }
 
     /// The offset and the zone's abbreviation at time `t`.
     pub fn at(&self, t: i64) -> (i32, &str) {
-        let Some(d) = &self.dst else { return (self.std_off, &self.std) };
+        let Some(d) = &self.dst else {
+            return (self.std_off, &self.std);
+        };
         let local_std = t + i64::from(self.std_off);
         let (y, _, _) = civil_from_days(local_std.div_euclid(86_400));
         // The changes in this year, in UTC: the start is given in
         // standard time, the end in summer time.
         let start = day_of(y, d.start.0) * 86_400 + i64::from(d.start.1) - i64::from(self.std_off);
         let end = day_of(y, d.end.0) * 86_400 + i64::from(d.end.1) - i64::from(d.off);
-        let summer = if start < end { t >= start && t < end } else { !(t >= end && t < start) };
+        let summer = if start < end {
+            t >= start && t < end
+        } else {
+            !(t >= end && t < start)
+        };
         if summer {
             (d.off, &d.name)
         } else {
@@ -357,7 +418,11 @@ fn day_of(y: i64, d: Date) -> i64 {
             // 1970-01-01 was a Thursday (4).
             let first_wd = (first + 4).rem_euclid(7);
             let mut day = first + (i64::from(wd) - first_wd).rem_euclid(7) + (i64::from(w) - 1) * 7;
-            let next = if m == 12 { days_from_civil(y + 1, 1, 1) } else { days_from_civil(y, m + 1, 1) };
+            let next = if m == 12 {
+                days_from_civil(y + 1, 1, 1)
+            } else {
+                days_from_civil(y, m + 1, 1)
+            };
             while day >= next {
                 day -= 7;
             }
@@ -385,7 +450,11 @@ pub enum Zone {
     /// have no offset of their own (system.json's `written`).
     Utc,
     /// The zone's rule: its name (`Europe/Berlin`) when known.
-    Rule { name: Option<String>, rule: Rule, way: Way },
+    Rule {
+        name: Option<String>,
+        rule: Rule,
+        way: Way,
+    },
     /// Each time's own offset.
     Offset,
 }
@@ -395,29 +464,56 @@ fn olson(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && !name.starts_with('/')
-        && !name.split('/').any(|p| p.is_empty() || p == "." || p == "..")
-        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+'))
+        && !name
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+'))
 }
 
 impl Zone {
     /// From a machine's `time` section (null before RT10l), reading
     /// zoneinfo through `read`.
     pub fn of(time: Option<&Value>, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Zone {
-        let Some(t) = time.filter(|v| v.as_object().is_some()) else { return Zone::Offset };
-        let name = t.get("zone").and_then(Value::as_str).filter(|n| olson(n)).map(str::to_string);
+        let Some(t) = time.filter(|v| v.as_object().is_some()) else {
+            return Zone::Offset;
+        };
+        let name = t
+            .get("zone")
+            .and_then(Value::as_str)
+            .filter(|n| olson(n))
+            .map(str::to_string);
         for way in ORDER {
             match way {
                 Way::Zoneinfo => {
                     if let Some(n) = &name {
                         let path = format!("{}/{n}", zoneinfo_dir());
-                        if let Some(rule) = read(&path).as_deref().and_then(tzif_rule).as_deref().and_then(Rule::parse) {
-                            return Zone::Rule { name: Some(n.clone()), rule, way };
+                        if let Some(rule) = read(&path)
+                            .as_deref()
+                            .and_then(tzif_rule)
+                            .as_deref()
+                            .and_then(Rule::parse)
+                        {
+                            return Zone::Rule {
+                                name: Some(n.clone()),
+                                rule,
+                                way,
+                            };
                         }
                     }
                 }
                 Way::Rule => {
-                    if let Some(rule) = t.get("posix_rule").and_then(Value::as_str).and_then(Rule::parse) {
-                        return Zone::Rule { name: name.clone(), rule, way };
+                    if let Some(rule) = t
+                        .get("posix_rule")
+                        .and_then(Value::as_str)
+                        .and_then(Rule::parse)
+                    {
+                        return Zone::Rule {
+                            name: name.clone(),
+                            rule,
+                            way,
+                        };
                     }
                 }
                 Way::Offset => return Zone::Offset,
@@ -461,10 +557,28 @@ mod tests {
 
     #[test]
     fn rfc3339() {
-        assert_eq!(parse_rfc3339("2026-11-22T01:00:11Z"), Some((1_795_309_211, 0)));
-        assert_eq!(parse_rfc3339("2026-11-22T02:00:11.123456789+01:00"), Some((1_795_309_211, 3600)));
-        assert_eq!(parse_rfc3339("2026-11-21T20:00:11-05:00"), Some((1_795_309_211, -18_000)));
-        for bad in ["", "2026-11-22", "2026-13-01T00:00:00Z", "2026-11-22T01:00:11", "2026-11-22T01:00:11+0100", "2026-11-22T01:00:11Zjunk", "2026-11-22T01:00:11.Z", "x026-11-22T01:00:11Z"] {
+        assert_eq!(
+            parse_rfc3339("2026-11-22T01:00:11Z"),
+            Some((1_795_309_211, 0))
+        );
+        assert_eq!(
+            parse_rfc3339("2026-11-22T02:00:11.123456789+01:00"),
+            Some((1_795_309_211, 3600))
+        );
+        assert_eq!(
+            parse_rfc3339("2026-11-21T20:00:11-05:00"),
+            Some((1_795_309_211, -18_000))
+        );
+        for bad in [
+            "",
+            "2026-11-22",
+            "2026-13-01T00:00:00Z",
+            "2026-11-22T01:00:11",
+            "2026-11-22T01:00:11+0100",
+            "2026-11-22T01:00:11Zjunk",
+            "2026-11-22T01:00:11.Z",
+            "x026-11-22T01:00:11Z",
+        ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
     }
@@ -476,9 +590,16 @@ mod tests {
         assert_eq!(Zone::Offset.show(x, 3600), "22 Nov 2026 02:00 UTC+01:00");
         assert_eq!(Zone::Offset.show(x, -19_800), "21 Nov 2026 19:30 UTC-05:30");
         let berlin = Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
-        let z = Zone::Rule { name: Some("Europe/Berlin".into()), rule: berlin.clone(), way: Way::Rule };
+        let z = Zone::Rule {
+            name: Some("Europe/Berlin".into()),
+            rule: berlin.clone(),
+            way: Way::Rule,
+        };
         assert_eq!(z.show(x, 0), "22 Nov 2026 02:00 CET");
-        assert_eq!(z.show(t("2026-10-01T00:00:00Z"), 0), "01 Oct 2026 02:00 CEST");
+        assert_eq!(
+            z.show(t("2026-10-01T00:00:00Z"), 0),
+            "01 Oct 2026 02:00 CEST"
+        );
         // The changes themselves: 2026-03-29 01:00Z and 2026-10-25 01:00Z.
         assert_eq!(berlin.at(t("2026-03-29T00:59:59Z")), (3600, "CET"));
         assert_eq!(berlin.at(t("2026-03-29T01:00:00Z")), (7200, "CEST"));
@@ -489,19 +610,38 @@ mod tests {
         assert_eq!(sydney.at(t("2026-01-15T00:00:00Z")).1, "AEDT");
         assert_eq!(sydney.at(t("2026-06-15T00:00:00Z")).1, "AEST");
         let ny = Rule::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
-        assert_eq!(Zone::Rule { name: None, rule: ny, way: Way::Rule }.show(t("2026-11-21T08:00:00Z"), 0), "21 Nov 2026 03:00 EST");
+        assert_eq!(
+            Zone::Rule {
+                name: None,
+                rule: ny,
+                way: Way::Rule
+            }
+            .show(t("2026-11-21T08:00:00Z"), 0),
+            "21 Nov 2026 03:00 EST"
+        );
         let ist = Rule::parse("IST-5:30").unwrap();
         assert_eq!(ist.at(0), (19_800, "IST"));
         let quoted = Rule::parse("<+0330>-3:30").unwrap();
         assert_eq!(quoted.at(0), (12_600, "+0330"));
-        for bad in ["", "C", "CET", "CET-1CEST,M3.5.0", "CET-1CEST,M13.5.0,M10.5.0", "CET-1CEST,M3.5.0,M10.5.0junk", "CET-99"] {
+        for bad in [
+            "",
+            "C",
+            "CET",
+            "CET-1CEST,M3.5.0",
+            "CET-1CEST,M13.5.0,M10.5.0",
+            "CET-1CEST,M3.5.0,M10.5.0junk",
+            "CET-99",
+        ] {
             assert_eq!(Rule::parse(bad), None, "{bad}");
         }
     }
 
     #[test]
     fn zoneinfo_then_the_rule_then_offsets() {
-        let time = crate::json::parse(r#"{"zone": "Europe/Berlin", "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3"}"#).unwrap();
+        let time = crate::json::parse(
+            r#"{"zone": "Europe/Berlin", "posix_rule": "CET-1CEST,M3.5.0,M10.5.0/3"}"#,
+        )
+        .unwrap();
         let tzif = b"TZif2\0\0\0junk\nCET-1CEST,M3.5.0,M10.5.0/3\n".to_vec();
         let seen = std::cell::RefCell::new(Vec::new());
         let read = |p: &str| {
@@ -509,13 +649,23 @@ mod tests {
             Some(tzif.clone())
         };
         match Zone::of(Some(&time), &read) {
-            Zone::Rule { name, way, .. } => assert_eq!((name.as_deref(), way), (Some("Europe/Berlin"), Way::Zoneinfo)),
+            Zone::Rule { name, way, .. } => assert_eq!(
+                (name.as_deref(), way),
+                (Some("Europe/Berlin"), Way::Zoneinfo)
+            ),
             z => panic!("{z:?}"),
         }
-        assert_eq!(seen.borrow()[0], format!("{}/Europe/Berlin", zoneinfo_dir()));
+        assert_eq!(
+            seen.borrow()[0],
+            format!("{}/Europe/Berlin", zoneinfo_dir())
+        );
         let none = |_: &str| None;
-        assert!(matches!(Zone::of(Some(&time), &none), Zone::Rule { way: Way::Rule, .. }));
-        let bad = crate::json::parse(r#"{"zone": "../../etc/passwd", "posix_rule": null}"#).unwrap();
+        assert!(matches!(
+            Zone::of(Some(&time), &none),
+            Zone::Rule { way: Way::Rule, .. }
+        ));
+        let bad =
+            crate::json::parse(r#"{"zone": "../../etc/passwd", "posix_rule": null}"#).unwrap();
         let never = |p: &str| -> Option<Vec<u8>> { panic!("read {p}") };
         assert_eq!(Zone::of(Some(&bad), &never), Zone::Offset);
         assert_eq!(Zone::of(None, &never), Zone::Offset);

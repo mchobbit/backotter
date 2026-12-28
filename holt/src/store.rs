@@ -559,91 +559,83 @@ fn generation_number(name: &str) -> Option<u64> {
 /// dropped), each once.  Comment lines (`# search --file ...` for the
 /// locales) are skipped.
 pub(crate) fn grub_cfg_searches(text: &str) -> (Vec<(String, String)>, Vec<String>) {
+    // autorewritten
     let mut searches: Vec<(String, String)> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
-    for raw in text.lines() {
-        let w = crate::boot::shell_words(raw.trim());
-        let Some(cmd) = w.first().map(String::as_str) else {
+    for line in text.lines() {
+        let words = crate::boot::shell_words(line.trim());
+        let Some((command, args)) = words.split_first() else {
             continue;
         };
-        let found = match cmd {
-            "search.fs_uuid" => w.get(1).map(|v| ("fs-uuid", v.clone())),
-            "search.fs_label" => w.get(1).map(|v| ("label", v.clone())),
-            "search.file" => w.get(1).map(|v| ("file", v.clone())),
-            "search" => {
-                let has = |a: &[&str]| w.iter().any(|x| a.contains(&x.as_str()));
-                let kind = if has(&["--fs-uuid", "-u"]) {
-                    "fs-uuid"
-                } else if has(&["--label", "-l"]) {
-                    "label"
-                } else {
-                    "file"
-                };
-                w.iter()
-                    .skip(1)
-                    .rfind(|x| !x.starts_with('-'))
-                    .map(|v| (kind, v.clone()))
+        if let Some((kind, value)) = searched_for(command, args) {
+            if !searches.iter().any(|(k, v)| k == kind && v == value) {
+                searches.push((kind.to_string(), value.to_string()));
             }
-            "linux" | "linuxefi" => {
-                for a in &w[1..] {
-                    if let Some(r) = root_arg(a) {
-                        if !roots.iter().any(|x| x == r) {
-                            roots.push(r.to_string());
-                        }
-                    }
+        }
+        if matches!(command.as_str(), "linux" | "linuxefi") {
+            for root in args.iter().filter_map(|a| root_arg(a)) {
+                if !roots.iter().any(|r| r == root) {
+                    roots.push(root.to_string());
                 }
-                None
-            }
-            _ => None,
-        };
-        if let Some((k, v)) = found {
-            if !searches.iter().any(|(a, b)| a == k && *b == v) {
-                searches.push((k.to_string(), v));
             }
         }
     }
     (searches, roots)
 }
 
+/// The kind and the value a grub.cfg command searches by, if it is a search.
+fn searched_for<'a>(command: &str, args: &'a [String]) -> Option<(&'static str, &'a str)> {
+    // autorewritten
+    match command {
+        "search.fs_uuid" => Some(("fs-uuid", args.first()?)),
+        "search.fs_label" => Some(("label", args.first()?)),
+        "search.file" => Some(("file", args.first()?)),
+        "search" => {
+            let has = |long: &str, short: &str| args.iter().any(|a| a == long || a == short);
+            let kind = if has("--fs-uuid", "-u") {
+                "fs-uuid"
+            } else if has("--label", "-l") {
+                "label"
+            } else {
+                "file"
+            };
+            Some((kind, args.iter().rfind(|a| !a.starts_with('-'))?))
+        }
+        _ => None,
+    }
+}
+
 /// The root a kernel argument names: `root=R` (Guix 1.5.0) or `--root=R`
 /// (older), R without a `UUID=` or `LABEL=` prefix.
 pub(crate) fn root_arg(a: &str) -> Option<&str> {
-    let r = a
-        .strip_prefix("--root=")
-        .or_else(|| a.strip_prefix("root="))?;
-    let r = r
+    let root = a.strip_prefix("--").unwrap_or(a).strip_prefix("root=")?;
+    let name = root
         .strip_prefix("UUID=")
-        .or_else(|| r.strip_prefix("LABEL="))
-        .unwrap_or(r);
-    (!r.is_empty()).then_some(r)
+        .or_else(|| root.strip_prefix("LABEL="))
+        .unwrap_or(root);
+    (!name.is_empty()).then_some(name)
 }
 
 /// The partition grub-install's BIOS core.img (/boot/grub/i386-pc/core.img)
 /// names by number in its prefix ("gpt3" of "(,gpt3)/@/boot/grub",
-/// load/grubprefix.rs `core_prefix)`: load writes that core.img back as it
+/// load/grubprefix.rs `core_prefix`): load writes that core.img back as it
 /// is (the store holds no GRUB), so a layout that numbers /boot/grub's
 /// partition otherwise would stop in grub rescue, and load refuses it
 /// (load/commands.rs, the store BIOS arm).  None without a core.img, or
 /// when its prefix names no partition by number ("($root)/...", after a
 /// search); one that can't be read, or not as GRUB's, is a warning.
 fn core_img_part(sys: &Sys) -> Option<String> {
+    // autorewritten
     let path = "/boot/grub/i386-pc/core.img";
-    let b = match sys.read_or_why(path) {
-        Ok(b) => b?,
-        Err(why) => {
-            sys.warn(format!("Guix: {path} can't be read ({why}), so the partition number GRUB finds /boot/grub by can't be told: load can't refuse a layout that numbers that partition otherwise, where GRUB would stop in grub rescue"));
-            return None;
-        }
-    };
-    match crate::load::grubprefix::core_prefix(&b) {
-        Ok(p) => p
-            .as_deref()
-            .and_then(crate::load::grubprefix::numbered_partition),
-        Err(e) => {
-            sys.warn(format!("Guix: {path}: {e}"));
-            None
-        }
-    }
+    let image = sys.read_or_why(path).unwrap_or_else(|why| {
+        sys.warn(format!("Guix: {path} can't be read ({why}), so the partition number GRUB finds /boot/grub by can't be told: load can't refuse a layout that numbers that partition otherwise, where GRUB would stop in grub rescue"));
+        None
+    })?;
+    let prefix = crate::load::grubprefix::core_prefix(&image).unwrap_or_else(|e| {
+        sys.warn(format!("Guix: {path}: {e}"));
+        None
+    })?;
+    crate::load::grubprefix::numbered_partition(&prefix)
 }
 
 /// boot.store on Guix System (None elsewhere): the store, the system

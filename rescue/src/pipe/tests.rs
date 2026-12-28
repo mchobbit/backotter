@@ -337,6 +337,7 @@ fn a_live_radio_calls_moved_in_order() {
     let mut seen = Vec::new();
     assert_eq!(p.radio_live(&r, &mut |i| seen.push(i)), Answer::Ok(0));
     assert_eq!(seen, [1, 0, 2]);
+    assert_eq!(told(&p)[0], "radio 1");
     assert_eq!(told(&p)[1..], ["error 1: bad field moved"; 3]);
     assert_eq!(p.wire.messages()[0].get("live"), Some(&Value::Bool(true)));
     // Not live: moved is no answer.
@@ -366,6 +367,7 @@ fn choose_takes_typed_text_before_the_row() {
     ] {
         assert_eq!(pipe(&[ok(payload)]).choose(&ch), want, "{payload}");
     }
+    assert_eq!(pipe(&[BACK]).choose(&ch), Answer::Back);
 
     let mut p = pipe(&[
         ok("'typed':''"),
@@ -474,9 +476,10 @@ fn words_follow_the_word_widgets_rules() {
     // autorewritten
     let w = words();
     // Four letters are enough, in either case.
-    let short = WORDS.map(|x| x[..x.len().min(4)].to_uppercase());
-    let short = short.each_ref().map(String::as_str);
-    for typed in [WORDS, short] {
+    let short = WORDS.map(|x| &x[..x.len().min(4)]);
+    let upper = short.map(str::to_uppercase);
+    let upper = upper.each_ref().map(String::as_str);
+    for typed in [WORDS, short, upper] {
         let a = pipe(&[ok_words(&typed)]).words(&w).map(|s| clear(&s));
         assert_eq!(a, Answer::Ok(WORDS.join(" ")));
     }
@@ -495,10 +498,11 @@ fn words_follow_the_word_widgets_rules() {
         // Too long, though its first 8 letters are a word.
         (&[(6, "abstracts")], not_listed(6)),
         (&[(2, "w1nner")], bad()),
-        // A line no GUI sends is a fault before any word is judged.
+        // A character no GUI sends is a fault before any word is judged,
+        // but for an earlier one that is too long.
         (&[(1, ""), (5, "wav3")], bad()),
         (&[(5, "waveswaves1")], bad()),
-        // Else the first word at fault is the one named.
+        // Else, with none too long, the first word at fault is the one named.
         (&[(4, "xyzq"), (11, "tha")], not_listed(4)),
         (&[(4, ""), (11, "tha")], empty(4)),
         (&[(4, "tha"), (11, "")], partial(4)),
@@ -508,8 +512,10 @@ fn words_follow_the_word_widgets_rules() {
         for (n, word) in wrong {
             typed[n - 1] = word;
         }
-        let mut p = pipe(&[ok_words(&typed), BACK.into()]);
-        assert!(matches!(p.words(&w), Answer::Back), "{wrong:?}");
+        // The dialog stays, for the right ones.
+        let mut p = pipe(&[ok_words(&typed), ok_words(&WORDS)]);
+        let a = p.words(&w).map(|s| clear(&s));
+        assert_eq!(a, Answer::Ok(WORDS.join(" ")), "{wrong:?}");
         assert_eq!(told(&p), ["words 1", &want], "{wrong:?}");
     }
 
@@ -621,6 +627,10 @@ fn review_keeps_typed_on_every_answer_and_refuses_what_doesnt_match() {
     assert_eq!(p.review(&blocked, &mut typed), Answer::Quit);
     assert_eq!(told(&p)[1..], ["refused 1: The plan has a problem."; 2]);
     assert_eq!(typed, ["x", "y"]);
+    // Back is still an answer, and keeps it too.
+    let back = "{'id':ID,'answer':'back','typed':['','z']}";
+    assert_eq!(pipe(&[back]).review(&blocked, &mut typed), Answer::Back);
+    assert_eq!(typed, ["", "z"]);
 }
 
 #[test]
@@ -663,6 +673,7 @@ fn cycle_answers_a_choice_a_row() {
         ok("'choices':[1,0]"),
     ]);
     assert_eq!(p.cycle(&cycle()), Answer::Ok(vec![1, 0]));
+    assert_eq!(told(&p)[0], "cycle 1");
     assert_eq!(told(&p)[1..], ["error 1: bad field choices"; 6]);
 }
 
@@ -810,8 +821,8 @@ fn a_tick_that_cant_be_written_ends_progress_with_quit() {
 #[test]
 fn answers_no_one_could_give_are_errors_and_the_dialog_stays() {
     // autorewritten
-    // One answer, then one that ends the dialog.
-    let ends = "{'id':ID,'answer':'quit'}";
+    // One answer, then a good one.
+    let good = "{'id':ID,'answer':'ok','pick':0}";
     for (answer, why) in [
         ("{'id':ID,'answer':'ok','pick':2}", "bad field pick"),
         ("{'id':ID,'answer':'ok','pick':-1}", "bad field pick"),
@@ -834,15 +845,15 @@ fn answers_no_one_could_give_are_errors_and_the_dialog_stays() {
         ("{'id':99,'answer':'plain'}", "wrong id"),
         ("{'id':99,'moved':1}", "wrong id"),
     ] {
-        let mut p = pipe(&[answer, ends]);
-        assert_eq!(p.menu(&menu()), Answer::Quit, "{answer}");
+        let mut p = pipe(&[answer, good]);
+        assert_eq!(p.menu(&menu()), Answer::Ok(0), "{answer}");
         assert_eq!(told(&p), ["menu 1", &format!("error 1: {why}")], "{answer}");
         let note = format!("bko-rescue: --ui=pipe: an answer to dialog 1 not taken: {why}");
         assert_eq!(p.wire.notes, [note], "{answer}");
     }
     // A button's number where no button has one.
-    let mut p = pipe(&["{'id':ID,'answer':'button','n':1}", ends]);
-    assert_eq!(p.message(&message()), Answer::Quit);
+    let mut p = pipe(&["{'id':ID,'answer':'button','n':1}", good]);
+    assert_eq!(p.message(&message()), Answer::Ok(()));
     assert_eq!(told(&p), ["message 1", "error 1: bad field n"]);
 }
 
@@ -1124,18 +1135,18 @@ fn a_secret_is_never_in_a_message_or_a_stderr_line() {
     let mut partial = WORDS;
     partial[0] = "hun";
     let mut p = pipe(&[
-        // The passphrase, in a refusal's and an error's path.
+        // The passphrase, in an error's path.
         ok(&format!("'secrets':['{CANARY}']")),
         ok(&format!("{once},'pick':'{CANARY}'")),
         ok(&format!("{twice},'x':'{}'", "y".repeat(IN_MAX))),
         ok(&format!("{twice},'x':{{'{CANARY}':1}}")),
         ok(&twice),
-        // Two passwords.
+        // Two passwords, in an error's and a refusal's.
         ok(&once),
         ok(&format!("{once},{once}")),
         ok(&format!("'secret':'{}'", CANARY.repeat(400))),
         ok(&once),
-        // The words.
+        // The words, in the same two.
         twelve(CANARY),
         twelve("hunter"),
         ok_words(&partial),
@@ -1264,7 +1275,7 @@ fn every_message_type_matches_its_golden() {
     golden("tests/pipe-samples.jsonl", &text);
 }
 
-/// A good answer to dialog 1, broken in one of ten ways, or left whole.
+/// A good answer to dialog 1, broken in one of seven ways, or left whole.
 fn mutate(rng: &mut Rng, good: &str) -> Vec<u8> {
     // autorewritten
     const BYTES: &[u8] = b"\0\xff\xc3\"\\{[]},:1-x \x7f";

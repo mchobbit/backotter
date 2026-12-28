@@ -1277,6 +1277,122 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("storage.disks.0.partitions.0.content.label", out)
 
+
+class ZfsLeftOut(unittest.TestCase):
+    """2026-12-28 (freebsd14, HoltTest1): a ZFS file system that the source's
+    dump names as not in the backup comes back empty: its objects may fall to
+    two, and the warning naming it may go.  Nothing else of either may."""
+
+    judge = PoolFigures.judge
+    BE = ("ZFS boot environments that weren't the running one when the dump was made, so the backup has none of their files: %s; "
+          "they are made empty, so none of them can be started (to have one, start it, and dump and back up that too)")
+    DATA = ("ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: %s; "
+            "they are made empty (mount them, or load their keys and mount them, and dump and back up again to have them)")
+    FULL = {"z/ROOT/14.5-p3 old": 21939, "z/ROOT/b": 19304, "z/data": 500, "z/ROOT": 2}
+
+    def dump(self, *warnings, **objects):
+        """The pool's unmounted file systems, each with OBJECTS (None: not
+        counted), beside a mounted one, and the WARNINGS."""
+        sets = [{"name": "z/ROOT/default", "type": "filesystem", "mounted": "yes", "referenced": 900000}]
+        sets += [{"name": n, "type": "filesystem", "mounted": "no", "referenced": 98304 if c == 2 else 800000, **({} if c is None else {"objects": c})}
+                 for n, c in dict(self.FULL, **objects.get("of", {})).items()]
+        return {"format": "bko-holt", "schema": 1, "warnings": list(warnings), "storage": {"zfs": {"tools": {"datasets": sets}}}}
+
+    def source(self):
+        self.bes, self.data = self.BE % "z/ROOT/14.5-p3 old (776 MiB), z/ROOT/b (551 MiB)", self.DATA % "z/data (1.5 MiB)"
+        return self.dump("another", self.data, self.bes, "a last one")
+
+    EMPTY = {"z/ROOT/14.5-p3 old": 2, "z/ROOT/b": 2, "z/data": 2}
+
+    def passes(self, src, dst):
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def fails(self, src, dst, *what):
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        for w in what:
+            self.assertIn("DIFF " + w, out)
+        return out
+
+    def test_named_ones_come_back_empty(self):
+        out = self.passes(self.source(), self.dump("another", "a last one", of=self.EMPTY))
+        self.assertIn("z/ROOT/14.5-p3 old 21939 -> 2, z/ROOT/b 19304 -> 2, z/data 500 -> 2", out)
+        self.assertEqual(out.count("a warning the restored dump has no more"), 2)
+        self.assertIn("0 differences", out)
+
+    def test_one_no_warning_names(self):
+        for left in ("bes", "data"):
+            src = self.source()
+            src["warnings"].remove(getattr(self, left))
+            self.fails(src, self.dump("another", "a last one", of=self.EMPTY), "storage.zfs.tools.datasets.")
+        out = self.fails(self.dump(), self.dump(of=self.EMPTY))
+        self.assertIn("3 differences", out)
+        # One whose name only begins like a named one's.
+        src = self.dump(self.BE % "z/ROOT/b (551 MiB)", of={"z/ROOT/b2": 700})
+        self.fails(src, self.dump(of={"z/ROOT/b": 2, "z/ROOT/b2": 2}), "storage.zfs.tools.datasets.5.objects: 700 -> 2")
+
+    def test_another_warning_missing(self):
+        out = self.fails(self.source(), self.dump("another", of=self.EMPTY), "warnings.1")
+        self.assertIn("1 differences", out)
+        self.fails(self.source(), self.dump("a last one", of=self.EMPTY), "warnings.0")
+        # Of the two, words added before or after them, or no list of names.
+        for w in ("x " + self.BE % "z/ROOT/b (1 MiB)", self.BE % "", self.BE % "z/ROOT/b", "ZFS boot environments: z/ROOT/b (1 MiB); they are made empty"):
+            self.fails(self.dump(w), self.dump(of={"z/ROOT/b": 2}), "warnings.0", "storage.zfs.tools.datasets.2.objects")
+        # And one that only the restored dump has.
+        self.fails(self.source(), self.dump("another", "a last one", "new", of=self.EMPTY), "warnings.2")
+
+    def test_the_warning_missing_with_files_still_counted(self):
+        for n in (3, 19000, 19304, 19305):
+            self.fails(self.source(), self.dump("another", "a last one", of=dict(self.EMPTY, **{"z/ROOT/b": n})), "warnings.")
+        # A named dataset gone, or mounted.
+        dst = self.dump("another", "a last one", of=self.EMPTY)
+        dst["storage"]["zfs"]["tools"]["datasets"][2]["mounted"] = "yes"
+        self.fails(self.source(), dst, "warnings.", "storage.zfs.tools.datasets.2.mounted")
+        src = self.dump(self.BE % "z/ROOT/gone (1 MiB)")
+        self.fails(src, self.dump(), "warnings.0")
+
+    def test_a_small_change_counts_too(self):
+        # (Only an unmounted file system has objects, and nothing writes there.)
+        for n in (499, 501, 3):
+            self.fails(self.dump(), self.dump(of={"z/data": n}), "storage.zfs.tools.datasets.3.objects: 500")
+        self.fails(self.source(), dict(self.source(), storage=self.dump(of={"z/data": 499})["storage"]), "storage.zfs.tools.datasets.3.objects")
+        self.fails(self.dump(), self.dump(of={"z/ROOT": 1}), "storage.zfs.tools.datasets.4.objects: 2 -> 1")
+
+    def test_more_than_the_warning_names(self):
+        many = {f"z/ROOT/m{i:02}": 100 + i for i in range(13)}
+        said = self.BE % (", ".join(f"{n} (1 MiB)" for n in list(many)[:10]) + " and %d more")
+        gone = dict.fromkeys(many, 2)
+        base = {"z/ROOT/14.5-p3 old": 2, "z/ROOT/b": 2, "z/data": 2}
+        dst = self.dump(of={**base, **gone})
+        self.assertIn("z/ROOT/m12 112 -> 2", self.passes(self.dump(said % 3, of={**base, **many}), dst))
+        # One more with files than it says, or one fewer: not what it tells of.
+        self.fails(self.dump(said % 2, of={**base, **many}), dst, "warnings.0", "storage.zfs.tools.datasets.17.objects: 112 -> 2")
+        self.fails(self.dump(said % 4, of={**base, **many}), dst, "warnings.0")
+        # An unnamed one that kept some.
+        self.fails(self.dump(said % 3, of={**base, **many}), self.dump(of={**base, **gone, "z/ROOT/m12": 50}), "warnings.0", "storage.zfs.tools.datasets.17.objects: 112 -> 50")
+
+    def test_one_whose_files_arent_counted(self):
+        # Its key isn't loaded: as big as the pool's emptiest is empty.
+        src, dst = (self.dump(*w, of={"z/data": None}) for w in ((self.DATA % "z/data (1 MiB)",), ()))
+        self.fails(src, dst, "warnings.0")
+        dst["storage"]["zfs"]["tools"]["datasets"][3]["referenced"] = 98304
+        self.passes(src, dst)
+
+    def test_a_source_from_before_the_count(self):
+        # Nothing to compare there; the other way about it counts.
+        src, dst = self.dump(of=dict.fromkeys(self.FULL)), self.dump(of=self.EMPTY)
+        self.assertIn("a field bko-holt began recording after the source's dump was made", self.passes(src, dst))
+        self.fails(dst, src, "storage.zfs.tools.datasets.1.objects: 2")
+
+    def test_the_words_are_bko_holts(self):
+        with open(os.path.join(HERE, "../../holt/src/report/zfs.rs"), encoding="utf-8") as f:
+            text = f.read()
+        for w in (self.BE, self.DATA):
+            self.assertIn('"' + w.replace("%s", "{}") + '"', text)
+
+
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
 

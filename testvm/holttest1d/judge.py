@@ -599,6 +599,7 @@ def grub_bootnext(src, dst):
 # may open nothing.
 NEW_FIELDS = [r"^boot\.grub\.dir$", r"^boot\.grub\.grub_cfg\.lang$", r"\.content\.logical_block_size$",
               r"^storage\.zfs\.tools\.imported_pools\.\d+\.size$",
+              r"^storage\.zfs\.tools\.datasets\.\d+\.objects$",  # 2026-12-28, an unmounted one's
               r"\.content\.(heads|sectors_per_track)$", r"\.content\.crypttab_key_file\."]
 
 # Paths (relative to /) load's boot stage writes, and the kinds of difference
@@ -5645,6 +5646,73 @@ def judge_qubes_check(src_path, dst_path):
     sys.exit(1 if bad else 0)
 
 
+# The dump's two warnings that name the ZFS file systems a backup has no file of
+# (holt/src/report/zfs.rs, unmounted_data): each "NAME (SIZE)", at most ten, then
+# " and N more".  (A dataset's name has no comma and no bracket.)
+ZFS_LEFT_OUT = re.compile(
+    r"ZFS (?:datasets that weren't mounted|boot environments that weren't the running one) when the dump was made, "
+    r"so the backup has none of their files: ([^,()]+ \([^,()]+\)(?:, [^,()]+ \([^,()]+\))*)(?: and (\d+) more)?; they are made empty\b.*", re.S)
+
+
+def zfs_left_out(src, dst):
+    """A ZFS file system the source's dump itself names as not in the backup
+    (not mounted, or another boot environment) comes back empty, so its
+    `objects` may fall to an empty one's two at most, and the warning naming
+    it may be missing, once every file system it names is empty.  Both are made
+    the same in the two dumps here, and the notes given.
+
+    Nothing else may: `objects` is only there for a file system that isn't
+    mounted, which nothing writes to, so any other difference of it counts, a
+    small one too, and so does any other warning.  With " and N more", the
+    unnamed ones are the source's other unmounted file systems with files, if
+    they are no more than N."""
+    def sets(d):
+        tools = ((d.get("storage") or {}).get("zfs") or {}).get("tools") or {}
+        return {x["name"]: x for x in tools.get("datasets") or [] if x.get("type") == "filesystem" and isinstance(x.get("name"), str)}
+
+    def count(x):
+        return x["objects"] if type(x.get("objects")) is int else None
+
+    old, new = sets(src), sets(dst)
+
+    def empty(name):
+        a, b = old.get(name) or {}, new.get(name) or {}
+        if a.get("mounted") != "no" or b.get("mounted") != "no":
+            return False
+        if count(b) is not None:
+            return count(b) <= 2
+        # Not counted on either side (its key isn't loaded, an old pool): as
+        # bko-holt does, by the pool's emptiest file system.
+        least = [x["referenced"] for n, x in new.items() if n.split("/")[0] == name.split("/")[0] and type(x.get("referenced")) is int]
+        return count(a) is None and type(b.get("referenced")) is int and b["referenced"] <= min(least)
+
+    said = {}
+    for w in src.get("warnings") or []:
+        m = ZFS_LEFT_OUT.fullmatch(w) if isinstance(w, str) else None
+        if m:
+            said[w] = ([x.rsplit(" (", 1)[0] for x in m[1].split(", ")], int(m[2] or 0))
+    if not said:
+        return []
+    named = {n for names, _ in said.values() for n in names}
+    rest = [n for n, x in old.items() if n not in named and x.get("mounted") == "no" and (count(x) or 0) > 2]
+    if len(rest) > sum(more for _, more in said.values()):
+        rest = []
+    notes, fell = [], []
+    for n in sorted(named | set(rest)):
+        was, now = count(old.get(n) or {}), count(new.get(n) or {})
+        if was is not None and now is not None and now < was and empty(n):
+            fell.append(f"{n} {was} -> {now}")
+            old[n]["objects"] = now
+    if fell:
+        notes.append("objects of ZFS file systems the source's dump names as not in the backup, which load makes empty: " + ", ".join(fell))
+    for w, (names, more) in said.items():
+        # (Which unnamed ones are whose isn't said: all of them, then.)
+        if w not in (dst.get("warnings") or []) and all(map(empty, names + (rest if more else []))) and (not more or len(rest) >= more):
+            src["warnings"] = [x for x in src["warnings"] if x != w]
+            notes.append(f"a warning the restored dump has no more, every file system it names being empty now: {w}")
+    return notes
+
+
 def cmdline_newline(src, dst):
     """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
     boot.cmdline.words's last word, the storage value picked from it
@@ -6247,6 +6315,8 @@ def main():
     src = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[1]))))
     dst = btrfs_by_path(md_by_name(illumos_normalise(load_json(sys.argv[2]))))
     illumos_clones(src, dst)
+    for x in zfs_left_out(src, dst):
+        print(x)
     nl = cmdline_newline(src, dst)
     if nl:
         print(nl)

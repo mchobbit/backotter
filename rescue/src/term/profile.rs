@@ -206,25 +206,23 @@ fn locale_utf8(f: &Facts) -> bool {
 /// A pseudo-terminal: `pts/N` everywhere, the old `ttyp0`-style names
 /// on NetBSD and OpenBSD (OpenBSD has only those), and macOS's `ttysNNN`.
 pub fn is_pty(os: Os, tty: &str) -> bool {
+    // autorewritten
     if tty.starts_with("pts/") {
         return true;
     }
-    if os == Os::MacOs {
-        return tty
+    match os {
+        NetBsd | OpenBsd => matches!(tty.as_bytes(), [b't', b't', b'y', b'p'..=b'z', _]),
+        MacOs => tty
             .strip_prefix("ttys")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())),
+        _ => false,
     }
-    let b = tty.as_bytes();
-    matches!(os, Os::NetBsd | Os::OpenBsd)
-        && b.len() == 5
-        && tty.starts_with("tty")
-        && (b'p'..=b'z').contains(&b[3])
 }
 
+/// `tty1` to `tty63`; `tty0` only stands for the VT in front.
 fn linux_vt(tty: &str) -> bool {
     tty.strip_prefix("tty")
-        .and_then(|n| n.parse::<u32>().ok())
-        .is_some_and(|n| (1..=63).contains(&n))
+        .is_some_and(|n| matches!(n.parse::<u32>(), Ok(1..=63)))
 }
 
 /// Which ttys a row is for.
@@ -271,6 +269,27 @@ pub struct Row {
     pub esc_ms: u64,
     pub refresh_s: u64,
     pub what: &'static str,
+}
+
+impl Row {
+    fn matches(&self, os: Os, tty: &str, term: &str, vga_text: Option<bool>) -> bool {
+        // autorewritten
+        let tty_ok = match self.tty {
+            TtyIs::LinuxVt => linux_vt(tty),
+            TtyIs::Prefix(any_of) => any_of.iter().any(|p| tty.starts_with(p)),
+            TtyIs::OneOr(one, prefix) => tty == one || tty.starts_with(prefix),
+            TtyIs::Any => true,
+        };
+        let term_ok = match self.term {
+            TermIs::Any => true,
+            TermIs::Prefix(p) => term.starts_with(p),
+        };
+        let mode_ok = match self.mode {
+            ModeIs::Any => true,
+            ModeIs::VgaText => vga_text == Some(true),
+        };
+        self.os == os && tty_ok && term_ok && mode_ok
+    }
 }
 
 /// A screen: colour, and every sequence.  `lines` is the style it gets,
@@ -394,23 +413,6 @@ pub const TABLE: &[Row] = &[
         .lines_by_locale(),
     serial(Haiku, TtyIs::Any, "Haiku's serial console (TERM not xterm)"),
 ];
-
-impl Row {
-    fn matches(&self, os: Os, tty: &str, term: &str, vga_text: Option<bool>) -> bool {
-        let tty_ok = match self.tty {
-            TtyIs::LinuxVt => linux_vt(tty),
-            TtyIs::Prefix(ps) => ps.iter().any(|p| tty.starts_with(p)),
-            TtyIs::OneOr(one, prefix) => tty == one || tty.starts_with(prefix),
-            TtyIs::Any => true,
-        };
-        let term_ok = match self.term {
-            TermIs::Any => true,
-            TermIs::Prefix(p) => term.starts_with(p),
-        };
-        let mode_ok = self.mode == ModeIs::Any || vga_text == Some(true);
-        self.os == os && tty_ok && term_ok && mode_ok
-    }
-}
 
 /// Rules 3 to 5: the row that decides, made up for rules 3 and 5, and
 /// the rule's words.

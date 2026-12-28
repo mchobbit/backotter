@@ -840,9 +840,11 @@ pub fn wont_fit(m: &str, used: &str, most: &str, need: &str) -> String {
     format!("{m} holds {used}; the most it could get on this disk is {most}.  It needs {need}, with room to spare.  Choose another disk.")
 }
 pub fn cant_resize(why: &str, m: &str, used: Option<&str>) -> String {
+    // (Most of bko-holt's reasons have no full stop.)
+    let why = why.trim_end_matches('.');
     match used {
-        Some(u) => format!("{why}  {m}: {u} in use at the backup.  Choose another disk."),
-        None => format!("{why}  Choose another disk."),
+        Some(u) => format!("{why}.  {m}: {u} in use at the backup.  Choose another disk."),
+        None => format!("{why}.  Choose another disk."),
     }
 }
 pub const CANT_RESIZE_WHY: &str = "bko-holt can't make this layout smaller.";

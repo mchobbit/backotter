@@ -2497,6 +2497,9 @@ fn cant_resize_says_the_space_used_where_the_plan_gives_it() {
     let (row, why) = super::disks::size_line_for_test(&src, &disk(size(Some(41_700_000_000))), true);
     assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here; 41.7 GB in use at the backup"));
     assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  /: 41.7 GB in use at the backup.  Choose another disk."));
+    // bko-holt's reasons mostly have no full stop of their own.
+    let why_of = |w: &str| super::disks::size_line_for_test(&src, &disk(plan::Size { why: Some(w.into()), ..size(None) }), true).1;
+    assert_eq!(why_of("SteamOS with --fit isn't restored in version 1").as_deref(), Some("SteamOS with --fit isn't restored in version 1.  Choose another disk."));
     let (row, why) = super::disks::size_line_for_test(&src, &disk(size(None)), true);
     assert_eq!(row.as_deref(), Some("too small: / can't be made smaller here"));
     assert_eq!(why.as_deref(), Some("bko-holt doesn't resize a pool.  Choose another disk."));

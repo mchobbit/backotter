@@ -5,7 +5,8 @@
 done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
 P3 is done too ("What P3 found"): its restore tests passed on all three systems,
 and the user approved the restore comparison on 2026-12-28. P4 has registered
-`kinoite45` ("What P4 did"), but its own Test2 tests have not run yet. This document extends
+`kinoite45` ("What P4 did"). Its first SticTest2 trial gave a false pass, now
+fixed, so none of its own Test2 tests counts yet. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -500,8 +501,10 @@ only `holt:kinoite45`).
 ## What P4 did
 
 2026-12-28. **State: `kinoite45` is registered beside `kinoite44`. Its corpus dump
-and golden plan are in. No HoltTest2, SticTest2 or GuestTest2 has run on it yet.**
-The guest must be published to vm-store before they can.
+and golden plan are in, and the guest is published to vm-store as
+`i5def7af1ec31c421`, on all six hosts. No HoltTest2, SticTest2 or GuestTest2 run
+of it counts yet.** One trial of the SticTest2 check has run, and its pass was
+false ("The false pass", below).
 
 **Registered**
 
@@ -514,16 +517,31 @@ The guest must be published to vm-store before they can.
   A second block of that name makes HoltTest1 fail if the report lacks the
   restored rollback's boot, as it does for `kinoite44`.
 - **SticTest1:** `testvm/stictest1/kinoite45/check.sh`. All that runs in the guest,
-  and the judge, are `kinoite44`'s files, unchanged.
+  and the judge, are `kinoite44`'s files. Two of them changed after the trial.
 - **Corpus:** the dump of `p3k2`, collected and redacted by the usual tools. The
-  golden plan differs from `kinoite44`'s only in what newer dumps say of FAT and
-  btrfs.
+  golden plan differs from `kinoite44`'s only in what newer dumps say of FAT,
+  btrfs and ext4's orphan file size (`orphan_file_size=128`).
 - **bko-mondo:** a row that says Mondo can't back it up, as for `kinoite44`.
 - **`rebuild-one.sh`** can build it again. It takes what the `:45` tag names then.
 
+**The false pass (trial run `p4t1` on Cinqcent, 2026-12-28)**
+
+- **What happened:** the check passed with one result, the non-root backup. The
+  judge had crashed for btrfs, ext4 and vfat, so nothing had judged them.
+- **Cause:** Fedora 45 has Python 3.15, which no longer has `load_module()`.
+  `kinoite44`'s `judge.py` loaded `fsmeta.py` with it. `inner.sh` ignored the crash,
+  and `check.sh` looked only for FAIL lines.
+- **Fix:** `judge.py` loads `fsmeta.py` in a way that Python 3.13 to 3.15 all have. A
+  judge that crashes or gives no result is now a FAIL for its file system, in
+  both Kinoite checks, and `NEED_FILTER` can't hide it. Unit tests cover both.
+- **What the trial's records say:** the fixed judge, run on the Mac on a copy of
+  them, gives no FAIL: 65 passes and 8 limits with the non-root line, as many as
+  `kinoite44` has. This doesn't replace a new run.
+
 **Estimates, not measurements**
 
-- SticTest2's time (404 s) and GuestTest2's (198 s) are `kinoite44`'s.
+- SticTest2's time (404 s) and GuestTest2's (951 s) are `kinoite44`'s. The 951 s is
+  the median of its 57 measured runs, passed or not.
 - HoltTest2's (1400 s) is measured, but on a busy host's SSD. In a RAM disk it
   should be shorter.
 
@@ -533,10 +551,12 @@ The guest must be published to vm-store before they can.
   failed `systemd-remount-fs`, and so the state "degraded". P3 also saw one error
   from `findmnt --verify`, but not its text. The fourth, `/` shown as full, is
   expected of composefs.
-- SticTest2: `kinoite44`'s four btrfs and three FAT limits.
-- **Left out:** `kinoite44`'s two ext4 limits (birth times; project IDs). If Kinoite
-  45's ext4 is the same, the first SticTest2 run reports both as new limits, and
-  someone must then accept them.
+- SticTest2: `kinoite44`'s four btrfs and three FAT limits. One of them, the
+  restore onto `compress=zstd:1`, stays listed although `kinoite44`'s own runs have
+  always passed it. The trial's records pass it too.
+- **Left out:** `kinoite44`'s two ext4 limits (birth times; project IDs). The trial's
+  records show both on Kinoite 45. So the first SticTest2 run will report both as
+  new limits, and someone must then accept them.
 
 **Not registered, on purpose**
 

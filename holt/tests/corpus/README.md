@@ -927,7 +927,8 @@ image the same as the run recorded (generation `-`; `--vms` named the
 directory it ran from, as the guest wasn't in the hosts' `vms/` yet).  Its
 dump is the first here whose boot entries start with `/boot` and whose /boot
 is mounted `ro`.  Its golden plan is kinoite44's but for what newer dumps say
-of a FAT's geometry and time zone and a btrfs's size.
+of a FAT's geometry and time zone, a btrfs's size and an ext4's orphan file
+size (`orphan_file_size=128`).
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at

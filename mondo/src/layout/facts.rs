@@ -375,10 +375,11 @@ impl Source<'_> {
     /// Each has its length before it, as 8 bytes, the highest first; one
     /// that isn't there has length 0.
     fn records_sha256(&self) -> String {
+        // autorewritten
         let mut all = Vec::new();
         for name in ["tmp/mondorestore.cfg", "tmp/mountlist.txt"] {
             let bytes = match self.0.records.get(name) {
-                Some(Small::Bytes(b)) => b.as_slice(),
+                Some(Small::Bytes(bytes)) => bytes.as_slice(),
                 _ => &[],
             };
             all.extend((bytes.len() as u64).to_be_bytes());
@@ -387,6 +388,103 @@ impl Source<'_> {
         sha256::hex(&all)
     }
 
+    /// The one in the file sets, for that is the one that comes back.  Mondo's copy
+    /// is only used where that can't be read, and never without a note.
+    fn fstab(&self, notes: &mut Vec<Note>) -> Found<Vec<FstabLine>> {
+        // autorewritten
+        let found = self.file("etc/fstab", tables::fstab);
+        match (found, self.0.records.get("etc/fstab")) {
+            (Found::Bad(Bad::Unreadable { why, .. }), Some(Small::Bytes(copy))) => {
+                notes.push(Note {
+                    code: "fstab_copy",
+                    text: format!(
+                        "/etc/fstab can't be read from the file sets ({why}): the copy in \
+                         Mondo's records was used"
+                    ),
+                });
+                from(tables::fstab(copy))
+            }
+            (found, _) => found,
+        }
+    }
+
+    /// Where `/etc/os-release` can't be read, or isn't there, the other must
+    /// do, and why that is so.  A link to the other is the usual thing.
+    fn os_release(&self) -> (Found<Shell>, Option<String>) {
+        // autorewritten
+        let (etc, usr) = ("etc/os-release", "usr/lib/os-release");
+        let found = self.first([etc, usr], conf::shell);
+        match &found {
+            Found::Here(_) if self.there(etc).is_none() => {
+                (found, Some("it isn't in the backup".into()))
+            }
+            Found::Bad(Bad::Unreadable { why, .. }) => match self.shell(usr) {
+                other @ Found::Here(_) => (other, Some(why.clone())),
+                _ => (found, None),
+            },
+            _ => (found, None),
+        }
+    }
+
+    /// Only `system` asks for them.
+    fn releases(&self) -> BTreeMap<String, String> {
+        let mut texts = BTreeMap::new();
+        for path in RELEASES {
+            if let Some(Small::Bytes(text)) = self.0.files.get(path) {
+                texts.insert(format!("/{path}"), conf::legible(text));
+            }
+        }
+        texts
+    }
+
+    /// A file without a name in it is as good as none.
+    fn hostname(&self) -> Found<String> {
+        match self.file("etc/hostname", hostname) {
+            Found::Here(name) if name.is_empty() => Found::Absent,
+            found => found,
+        }
+    }
+}
+
+/// The first line with something in it; `""` if there is none.
+fn hostname(text: &[u8]) -> Parsed<String> {
+    // autorewritten
+    const WHAT: &str = "/etc/hostname";
+    let Some(row) = tables::rows(WHAT, text).next() else {
+        return Ok(String::new());
+    };
+    let (n, name) = row?;
+    let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
+    if name.len() > 255 || !name.bytes().all(ok) {
+        return Err(tables::bad(WHAT, n, name));
+    }
+    Ok(name.into())
+}
+
+/// `IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=...`.
+fn lvm_devices(text: &[u8]) -> Parsed<Vec<LvmDevice>> {
+    // autorewritten
+    let mut all = Vec::new();
+    for row in tables::rows("/etc/lvm/devices/system.devices", text) {
+        let (_, line) = row?;
+        // `VERSION=` and the like stand on lines of their own.
+        if !line.contains("IDTYPE=") {
+            continue;
+        }
+        let value = |key: &str| {
+            let mut words = line.split_ascii_whitespace();
+            let value = words.find_map(|word| word.strip_prefix(key));
+            value.unwrap_or_default().to_owned()
+        };
+        all.push(LvmDevice {
+            kind: value("IDTYPE="),
+            device: value("DEVNAME="),
+        });
+    }
+    Ok(all)
+}
+
+impl Source<'_> {
     /// The second copy of what was taken from another file is only missed if
     /// somebody says so.
     fn unread(&self) -> Vec<(String, String)> {
@@ -475,71 +573,6 @@ impl Source<'_> {
         all
     }
 
-    /// Where `/etc/os-release` can't be read, or isn't there, the other must
-    /// do, and why that is so.  A link to the other is the usual thing.
-    fn os_release(&self) -> (Found<Shell>, Option<String>) {
-        let paths = ["etc/os-release", "usr/lib/os-release"];
-        let found = self.first(paths, conf::shell);
-        let gone = matches!(self.0.files.get(paths[0]), None | Some(Small::Absent));
-        let why = match &found {
-            Found::Bad(Bad::Unreadable { why, .. }) => why.clone(),
-            Found::Here(_) if gone => "it isn't in the backup".into(),
-            _ => return (found, None),
-        };
-        let other = self.shell(paths[1]);
-        if other.here().is_none() {
-            return (found, None);
-        }
-        (other, Some(why))
-    }
-
-    /// Only `system` asks for them.
-    fn releases(&self) -> BTreeMap<String, String> {
-        let text = |name: &&str| match self.0.files.get(*name)? {
-            Small::Bytes(b) => Some((format!("/{name}"), conf::legible(b))),
-            _ => None,
-        };
-        RELEASES.iter().filter_map(text).collect()
-    }
-
-    /// The sets' copy is the one that comes back.
-    fn fstab(&self, notes: &mut Vec<Note>) -> Found<Vec<FstabLine>> {
-        let found = self.file("etc/fstab", tables::fstab);
-        let Found::Bad(Bad::Unreadable { why, .. }) = &found else {
-            return found;
-        };
-        let Some(Small::Bytes(copy)) = self.0.records.get("etc/fstab") else {
-            return found;
-        };
-        notes.push(Note {
-            code: "fstab_copy",
-            text: format!(
-                "/etc/fstab can't be read from the file sets ({why}): the copy in Mondo's \
-                 records was used"
-            ),
-        });
-        from(tables::fstab(copy))
-    }
-
-    fn hostname(&self) -> Found<String> {
-        let what = "/etc/hostname";
-        let found = self.file("etc/hostname", |t| {
-            let Some(row) = tables::rows(what, t).next() else {
-                return Ok(String::new());
-            };
-            let (n, name) = row?;
-            let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
-            if name.len() > 255 || !name.bytes().all(ok) {
-                return Err(tables::bad(what, n, name));
-            }
-            Ok(name.into())
-        });
-        match found {
-            Found::Here(n) if n.is_empty() => Found::Absent,
-            found => found,
-        }
-    }
-
     fn grub_cfg(&self) -> BTreeMap<String, Found<GrubFacts>> {
         let paths = ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"];
         let there = paths.into_iter().filter(|p| self.0.files.contains_key(*p));
@@ -606,26 +639,6 @@ impl Source<'_> {
             .filter_map(|m| esps.remove(m))
             .collect()
     }
-}
-
-/// `IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=...`.
-fn lvm_devices(text: &[u8]) -> Parsed<Vec<LvmDevice>> {
-    let mut all = Vec::new();
-    for row in tables::rows("/etc/lvm/devices/system.devices", text) {
-        let line = row?.1;
-        let of = |key: &str| {
-            let mut words = line.split_ascii_whitespace();
-            let v = words.find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
-            v.unwrap_or_default().to_string()
-        };
-        if line.contains("IDTYPE=") {
-            all.push(LvmDevice {
-                kind: of("IDTYPE"),
-                device: of("DEVNAME"),
-            });
-        }
-    }
-    Ok(all)
 }
 
 #[cfg(test)]

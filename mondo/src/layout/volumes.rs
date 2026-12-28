@@ -14,6 +14,69 @@ use crate::report::Refusal;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The name device-mapper gives LV: a `-` of LVM's names is doubled, so that
+/// the one between them can be told.
+pub(super) fn dm_name(vg: &str, lv: &str) -> String {
+    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
+}
+
+/// The other way.  `None`: it isn't a name LVM makes.
+pub(super) fn undo(dm: &str) -> Option<(String, String)> {
+    // autorewritten
+    // The one between them is the odd one of a run, and the last of it: LV
+    // names don't start with one.  So it is the first that is in no pair.
+    let mut between = dm.find('-')?;
+    while dm[between + 1..].starts_with('-') {
+        between += 2 + dm[between + 2..].find('-')?;
+    }
+    let part = |p: &str| p.replace("--", "-");
+    let (vg, lv) = (part(&dm[..between]), part(&dm[between + 1..]));
+    (lvm_name(&vg) && lvm_name(&lv)).then_some((vg, lv))
+}
+
+/// udev's links to mapped devices by their names.  The hardware is not in
+/// them: `/dev/disk/by-id/dm-name-X` is `/dev/mapper/X` on any disk.
+pub(super) const BY_NAME: &str = "/dev/disk/by-id/dm-name-";
+
+/// PATH, or `/dev/mapper/X` for the link by that name.
+pub(super) fn unlinked(path: &str) -> Cow<'_, str> {
+    match path.strip_prefix(BY_NAME) {
+        Some(name) => format!("/dev/mapper/{name}").into(),
+        None => path.into(),
+    }
+}
+
+/// Group and volume of a path to one.
+pub(super) fn lv_of(path: &str) -> Option<(String, String)> {
+    let path = unlinked(path);
+    match path.strip_prefix("/dev/")?.split_once('/')? {
+        ("mapper", dm) => undo(dm),
+        (vg, lv) if lvm_name(vg) && lvm_name(lv) => Some((vg.into(), lv.into())),
+        _ => None,
+    }
+}
+
+/// Whether two paths name one device: an LV has two.
+pub(super) fn same(a: &str, b: &str) -> bool {
+    a == b || lv_of(a).is_some_and(|lv| lv_of(b) == Some(lv))
+}
+
+/// What is equal for two paths if they are the `same`: an LV's group and
+/// name, else the path alone.
+pub(super) fn one_name(path: &str) -> (String, String) {
+    lv_of(path).unwrap_or_else(|| (String::new(), path.into()))
+}
+
+/// A character of LVM's ids.  It makes none with the last two, but takes them.
+pub(super) fn id_letter(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#')
+}
+
+pub(super) fn is_lvm_id(id: &str) -> bool {
+    let lengths = id.split('-').map(str::len);
+    lengths.eq([6, 4, 4, 4, 4, 4, 6]) && id.bytes().all(|b| b == b'-' || id_letter(b))
+}
+
 /// A volume group as the records name it, before it is known to be needed.
 #[derive(Debug, Clone)]
 pub(super) struct Group<'a> {
@@ -42,65 +105,6 @@ pub(super) struct Lv {
     pub bytes: u64,
     /// The PVs it lies on.
     pub slaves: Vec<String>,
-}
-
-/// The name device-mapper gives LV: a `-` of LVM's names is doubled, so that
-/// the one between them can be told.
-pub(super) fn dm_name(vg: &str, lv: &str) -> String {
-    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
-}
-
-/// The other way.  `None`: it isn't a name LVM makes.
-pub(super) fn undo(dm: &str) -> Option<(String, String)> {
-    // The one between them is the odd one of a run, and the last of it: LV
-    // names don't start with one.
-    let (mut at, mut run) = (None, 0);
-    for (i, b) in dm.bytes().chain([0]).enumerate() {
-        if b == b'-' {
-            run += 1;
-        } else if run % 2 == 1 {
-            at = Some(i - 1);
-            break;
-        } else {
-            run = 0;
-        }
-    }
-    let at = at?;
-    let part = |p: &str| p.replace("--", "-");
-    let (vg, lv) = (part(dm.get(..at)?), part(dm.get(at + 1..)?));
-    (lvm_name(&vg) && lvm_name(&lv)).then_some((vg, lv))
-}
-
-/// udev's links to mapped devices by their names.  The hardware is not in
-/// them: `/dev/disk/by-id/dm-name-X` is `/dev/mapper/X` on any disk.
-pub(super) const BY_NAME: &str = "/dev/disk/by-id/dm-name-";
-
-/// PATH, or `/dev/mapper/X` for the link by that name.
-pub(super) fn unlinked(path: &str) -> Cow<'_, str> {
-    let name = path.strip_prefix(BY_NAME);
-    name.map_or(Cow::Borrowed(path), |n| format!("/dev/mapper/{n}").into())
-}
-
-/// Group and volume of a path to one.
-pub(super) fn lv_of(path: &str) -> Option<(String, String)> {
-    let path = unlinked(path);
-    let name = path.strip_prefix("/dev/")?;
-    match name.split_once('/')? {
-        ("mapper", dm) => undo(dm),
-        (vg, lv) if lvm_name(vg) && lvm_name(lv) => Some((vg.into(), lv.into())),
-        _ => None,
-    }
-}
-
-/// Whether two paths name one device: an LV has two.
-pub(super) fn same(a: &str, b: &str) -> bool {
-    a == b || lv_of(a).is_some_and(|a| lv_of(b) == Some(a))
-}
-
-/// What is equal for two paths if they are the `same`: an LV's group and
-/// name, else the path alone.
-pub(super) fn one_name(path: &str) -> (String, String) {
-    lv_of(path).unwrap_or_else(|| (String::new(), path.into()))
 }
 
 fn rows(facts: &Facts) -> &[MountRow] {
@@ -890,16 +894,6 @@ fn guesses(
     };
     work.marks
         .guess("lvm_uuids", paths, (Whence::Derived, MADE_UP), words);
-}
-
-/// A character of LVM's ids.  It makes none with the last two, but takes them.
-pub(super) fn id_letter(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#')
-}
-
-pub(super) fn is_lvm_id(id: &str) -> bool {
-    let parts: Vec<&str> = id.split('-').collect();
-    parts.iter().map(|p| p.len()).eq([6, 4, 4, 4, 4, 4, 6]) && parts.concat().bytes().all(id_letter)
 }
 
 /// The LVs of G and their extents; one without a size is asked for.

@@ -124,30 +124,6 @@ fn live(e: &Value) -> bool {
     e.get_bool("live") == Some(true)
 }
 
-/// A file the boot stage's check wants: its path in the tree, its size and
-/// SHA-256 (empty: unchecked).
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct WantFile {
-    pub path: String,
-    pub size: String,
-    pub sha: String,
-}
-
-/// What the boot stage's check wants of the restored tree.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct Want {
-    /// The working partition's place in the tree (/mnt/<dev>).
-    pub wkg_at: String,
-    /// The working directory on it.
-    pub dir: String,
-    /// The kernel, the initrd and the sfs, paths from the partition's root.
-    pub files: Vec<WantFile>,
-    /// The FAT's files, paths from its root.
-    pub esp: Vec<WantFile>,
-    /// The session's whiteouts as the dump counted them (empty: unknown).
-    pub whiteouts: String,
-}
-
 /// The mark the format stage leaves when it made the working partition's
 /// ext4 (`easyos_format_mark`), in `RUN_DIR` (gone at a reboot).
 pub(crate) fn lost_found_mark() -> String {
@@ -281,6 +257,45 @@ fi
     )
 }
 
+/// A file the boot stage's check wants: its path in the tree, its size and
+/// SHA-256 (empty: unchecked).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct WantFile {
+    pub path: String,
+    pub size: String,
+    pub sha: String,
+}
+
+/// What the boot stage's check wants of the restored tree.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Want {
+    /// The working partition's place in the tree (/mnt/<dev>).
+    pub wkg_at: String,
+    /// The working directory on it.
+    pub dir: String,
+    /// The kernel, the initrd and the sfs, paths from the partition's root.
+    pub files: Vec<WantFile>,
+    /// The FAT's files, paths from its root.
+    pub esp: Vec<WantFile>,
+    /// The session's whiteouts as the dump counted them (empty: unknown).
+    pub whiteouts: String,
+}
+
+/// `check_script`'s functions: `wf` and `ef` check one file of the working
+/// partition (`$p`) or the FAT (`$e`): PATH SIZE SHA, an empty one unchecked.
+const CHECK_FUNCTIONS: &str = r#"file() { [ ! -L "$1" ] && [ -f "$1" ]; }
+dir() { [ ! -L "$1" ] && [ -d "$1" ]; }
+chk() {
+  if file "$1/$2"; then
+    z=$(stat -c %s "$1/$2"); [ -z "$3" ] || [ "$z" = "$3" ] || err "$4$2 is $z bytes, not the dump's $3"
+    if [ -n "$5" ]; then h=$(sha256sum < "$1/$2" | cut -d' ' -f1); [ "$h" = "$5" ] || err "$4$2's SHA-256 is $h, not the dump's $5"; fi
+  else
+    err "$4no $2"
+  fi
+}
+wf() { chk "$p" "$1" "$2" "the working partition: " "$3"; }
+ef() { chk "$e" "$1" "$2" "the FAT: " "$3"; }"#;
+
 /// The check of a restored tree at T, as a shell script: the working
 /// partition has the kernel, the initrd and the sfs of the dump's sizes and
 /// SHA-256s, the session `.session/session1/` and an empty
@@ -289,86 +304,67 @@ fi
 /// whiteouts are counted and said (the live system wrote on after the
 /// dump, so a different count is no mismatch).
 pub fn check_script(t: &str, w: &Want) -> String {
+    // autorewritten
     let q = super::shell_quote;
-    let line =
-        |kind: &str, f: &WantFile| format!("{kind} {} {} {}\n", q(&f.path), q(&f.size), q(&f.sha));
-    let files: String = w.files.iter().map(|f| line("wf", f)).collect();
-    let esp: String = w.esp.iter().map(|f| line("ef", f)).collect();
+    let check = |function: &str, f: &WantFile| {
+        format!("{function} {} {} {}\n", q(&f.path), q(&f.size), q(&f.sha))
+    };
+    let on_wkg = w.files.iter().map(|f| check("wf", f));
+    let on_fat = w.esp.iter().map(|f| check("ef", f));
+    let checks: String = on_wkg.chain(on_fat).collect();
+    let (t, wkg_at, dir) = (q(t), q(&w.wkg_at), q(&w.dir));
+    let fat_files = w.esp.len();
+    let counted = if w.whiteouts.is_empty() {
+        "?"
+    } else {
+        &w.whiteouts
+    };
     format!(
         r#"t=$(readlink -f {t}) || exit 1; errs=; nbad=0
 err() {{ errs="${{errs}}easyos: $*
 "; nbad=$((nbad + 1)); }}
-p=$t{wkg_at}; e=$t{esp_at}; d=$p/{dir}
-file() {{ [ ! -L "$1" ] && [ -f "$1" ]; }}
-dir() {{ [ ! -L "$1" ] && [ -d "$1" ]; }}
-chk() {{
-  if file "$1/$2"; then
-    z=$(stat -c %s "$1/$2"); [ -z "$3" ] || [ "$z" = "$3" ] || err "$4$2 is $z bytes, not the dump's $3"
-    if [ -n "$5" ]; then h=$(sha256sum < "$1/$2" | cut -d' ' -f1); [ "$h" = "$5" ] || err "$4$2's SHA-256 is $h, not the dump's $5"; fi
-  else
-    err "$4no $2"
-  fi
-}}
-wf() {{ chk "$p" "$1" "$2" "the working partition: " "$3"; }}
-ef() {{ chk "$e" "$1" "$2" "the FAT: " "$3"; }}
-{files}{esp}dir "$d/{upper}" || err "the working directory has no {upper}/"
-if dir "$d/{work}"; then [ -z "$(ls -A "$d/{work}")" ] || err "{work}/ isn't empty (overlayfs wants it empty at mount)"; else err "the working directory has no {work}/"; fi
+p=$t{wkg_at}; e=$t{ESP_AT}; d=$p/{dir}
+{CHECK_FUNCTIONS}
+{checks}dir "$d/{UPPER}" || err "the working directory has no {UPPER}/"
+if dir "$d/{TEMPWORK}"; then [ -z "$(ls -A "$d/{TEMPWORK}")" ] || err "{TEMPWORK}/ isn't empty (overlayfs wants it empty at mount)"; else err "the working directory has no {TEMPWORK}/"; fi
 [ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "easyos: $nbad mismatches in the restored working partition and FAT" >&2; exit 1; }}
-n=$(find "$d/{upper}" -type c -exec stat -c '%t:%T' {{}} + 2>/dev/null | grep -c '^0:0$')
-echo "easyos: the working partition has the kernel, the initrd and the sfs as the dump read them, {upper}/ ($n whiteouts; the dump counted {wo}) and an empty {work}/; the FAT has {nesp} files as the dump read them"
-"#,
-        t = q(t),
-        wkg_at = q(&w.wkg_at),
-        esp_at = ESP_AT,
-        dir = q(&w.dir),
-        upper = UPPER,
-        work = TEMPWORK,
-        nesp = w.esp.len(),
-        wo = if w.whiteouts.is_empty() {
-            "?"
-        } else {
-            &w.whiteouts
-        },
+n=$(find "$d/{UPPER}" -type c -exec stat -c '%t:%T' {{}} + 2>/dev/null | grep -c '^0:0$')
+echo "easyos: the working partition has the kernel, the initrd and the sfs as the dump read them, {UPPER}/ ($n whiteouts; the dump counted {counted}) and an empty {TEMPWORK}/; the FAT has {fat_files} files as the dump read them"
+"#
     )
 }
 
 /// boot.easyos's check wants (`check_script`).
 pub fn want(e: &Value) -> Want {
-    let num = |v: Option<&Value>| {
-        v.and_then(Value::as_u64)
-            .map(|n| n.to_string())
-            .unwrap_or_default()
+    // autorewritten
+    let number = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
+    // RECORD: the dump's of the file at PATH.
+    let file = |path: String, record: &Value| WantFile {
+        path,
+        size: number(record.get_u64("size_bytes")),
+        sha: s(record, "sha256").unwrap_or_default(),
     };
-    let ok = |p: &str| crate::puppy::safe_rel(p) && !p.is_empty();
-    let wf = |v: Option<&Value>| -> Option<WantFile> {
-        let v = v.filter(|v| !v.is_null())?;
-        let path = s(v, "path").filter(|p| ok(p))?;
-        Some(WantFile {
-            path,
-            size: num(v.get("size_bytes")),
-            sha: s(v, "sha256").unwrap_or_default(),
-        })
+    let on_wkg = |k: &str| {
+        let record = e.at(&["wkg", k])?;
+        let path = s(record, "path").filter(|p| crate::puppy::safe_rel(p) && !p.is_empty())?;
+        Some(file(path, record))
     };
-    let ef = |k: &str, path: &str| -> Option<WantFile> {
-        let v = e.at(&["esp", k]).filter(|v| !v.is_null())?;
-        Some(WantFile {
-            path: path.to_string(),
-            size: num(v.get("size_bytes")),
-            sha: s(v, "sha256").unwrap_or_default(),
-        })
+    let on_fat = |(k, path): (&str, &str)| {
+        let record = e.at(&["esp", k]).filter(|r| !r.is_null())?;
+        Some(file(path.to_string(), record))
     };
     Want {
         wkg_at: wkg_at(e).unwrap_or_default(),
         dir: wkg_dir(e).unwrap_or_default(),
         files: ["kernel", "initrd", "sfs"]
-            .iter()
-            .filter_map(|k| wf(e.at(&["wkg", k])))
+            .into_iter()
+            .filter_map(on_wkg)
             .collect(),
         esp: [("limine_conf", LIMINE_CONF), ("bootx64", BOOTX64)]
-            .iter()
-            .filter_map(|(k, p)| ef(k, p))
+            .into_iter()
+            .filter_map(on_fat)
             .collect(),
-        whiteouts: num(e.at(&["session", "whiteouts"])),
+        whiteouts: number(e.u64_at(&["session", "whiteouts"])),
     }
 }
 

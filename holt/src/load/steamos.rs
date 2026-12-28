@@ -29,13 +29,6 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_some())
 }
 
-/// Why load doesn't take FLAG, which changes a partition's name or size.
-pub(crate) fn not_with(flag: &str) -> String {
-    format!(
-        "SteamOS with {flag} isn't restored in version 1: the partsets name every partition by its PARTUUID, and home's size is SteamOS's own to grow at its first boot"
-    )
-}
-
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get_str(k).map(str::to_string)
 }
@@ -69,6 +62,11 @@ fn self_slot(st: &Value) -> Option<String> {
 fn role<'a>(st: &'a Value, label: &str) -> Option<&'a Value> {
     let mut roles = st.arr_at(&["roles"]).iter();
     roles.find(|r| r.get_str("partlabel") == Some(label))
+}
+
+/// What the dump has as K ("device", "uuid", ...) of the role LABEL.
+fn role_str<'a>(st: &'a Value, label: &str, k: &str) -> Option<&'a str> {
+    role(st, label)?.get_str(k)
 }
 
 /// Slot X's part of the dump.
@@ -132,18 +130,27 @@ fn lacks(st: &Value, x: &str) -> Lacks {
     }
 }
 
+/// Why load doesn't take FLAG, which changes a partition's name or size.
+pub(crate) fn not_with(flag: &str) -> String {
+    format!(
+        "SteamOS with {flag} isn't restored in version 1: the partsets name every partition by its PARTUUID, and home's size is SteamOS's own to grow at its first boot"
+    )
+}
+
 /// Whether E, a line of the dump's fstab, is one of the eight partitions at
 /// its own place in the tree (the image's fstab has /efi, /esp and /home).
 /// A line whose device the dump doesn't name counts by its place.
 pub fn fstab_of_the_eight(layout: &Value, e: &Value) -> bool {
-    let Some((st, slf)) = of(layout).and_then(|st| Some((st, self_slot(st)?))) else {
+    // autorewritten
+    let Some(st) = of(layout) else { return false };
+    let Some(slf) = self_slot(st) else {
         return false;
     };
-    let file = s(e, "file");
-    let at = s(e, "resolves_to");
+    let place = e.get_str("file");
+    let device = e.get_str("resolves_to");
     LABELS.iter().any(|l| {
-        tree_path(l, &slf).map(str::to_string) == file
-            && role(st, l).is_some_and(|r| at.is_none() || s(r, "device") == at)
+        tree_path(l, &slf) == place
+            && role(st, l).is_some_and(|r| device.is_none() || r.get_str("device") == device)
     })
 }
 
@@ -154,26 +161,27 @@ pub fn is_rootfs(layout: &Value, fs: &Value) -> bool {
 
 /// The same, of the dump's boot.steamos.
 pub fn is_rootfs_of(st: &Value, fs: &Value) -> bool {
+    let devices = strs(fs.get("devices"));
     SLOTS.iter().any(|x| {
-        role(st, &format!("rootfs-{x}"))
-            .and_then(|r| s(r, "device"))
-            .is_some_and(|d| strs(fs.get("devices")).contains(&d))
+        role_str(st, &format!("rootfs-{x}"), "device")
+            .is_some_and(|dev| devices.iter().any(|d| d == dev))
     })
 }
 
 /// The partitions boot.steamos ST has as not read (dump warns of them too).
 pub(crate) fn unread(st: &Value) -> Vec<String> {
-    let mut unread: Vec<String> = Vec::new();
+    // autorewritten
+    let mut unread = Vec::new();
     for x in SLOTS {
         for k in ["efi", "rootfs", "var"] {
-            if role(st, &format!("{k}-{x}")).is_some()
-                && !slot(st, x).is_some_and(|v| yes(v, &["read", k]))
-            {
-                unread.push(format!("{k}-{x}"));
+            let label = format!("{k}-{x}");
+            let read = slot(st, x).is_some_and(|v| yes(v, &["read", k]));
+            if !read && role(st, &label).is_some() {
+                unread.push(label);
             }
         }
     }
-    if st.get("esp").is_none_or(Value::is_null) && role(st, "esp").is_some() {
+    if !present(st, &["esp"]) && role(st, "esp").is_some() {
         unread.push("esp".into());
     }
     unread
@@ -181,14 +189,10 @@ pub(crate) fn unread(st: &Value) -> Vec<String> {
 
 /// The roles whose partition is on the disk D.
 pub fn roles_on(st: &Value, d: &super::layout::Disk) -> Vec<&'static str> {
-    LABELS
-        .into_iter()
-        .filter(|l| {
-            role(st, l)
-                .and_then(|r| s(r, "device"))
-                .is_some_and(|n| d.parts.iter().any(|p| p.name == n))
-        })
-        .collect()
+    let on_d = |dev: &str| d.parts.iter().any(|p| p.name == dev);
+    let mut roles = LABELS.to_vec();
+    roles.retain(|l| role_str(st, l, "device").is_some_and(on_d));
+    roles
 }
 
 /// `dump`'s warnings for the report V of a `SteamOS` system: each other disk in
@@ -196,24 +200,32 @@ pub fn roles_on(st: &Value, d: &super::layout::Disk) -> Vec<&'static str> {
 /// option that answers it; none where load leaves them all in
 /// (`steamos_layout_problems`).
 pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
-    let layout = of(v).and_then(|_| super::layout::Layout::from_json(v.clone()).ok());
-    let Some((st, layout)) = of(v).zip(layout) else {
+    // autorewritten
+    // Before the layout, which only a SteamOS dump is to pay for.
+    let Some(st) = of(v) else { return Vec::new() };
+    let Ok(layout) = super::layout::Layout::from_json(v.clone()) else {
         return Vec::new();
     };
-    let used = layout.disks.iter().filter(|d| d.used);
-    let (system, others): (Vec<_>, Vec<_>) = used.partition(|d| !roles_on(st, d).is_empty());
-    let names = |l: &[&super::layout::Disk]| l.iter().map(|d| d.name.clone()).collect();
-    let (system, others): (Vec<String>, Vec<String>) = (names(&system), names(&others));
-    let stuck = super::unbacked::cant_leave_out(&layout, &others, &system).is_some();
-    let accept = (!stuck).then_some("--leave-out-disk");
+    let (mut system, mut others) = (Vec::new(), Vec::new());
+    for d in layout.disks.iter().filter(|d| d.used) {
+        let its_own = !roles_on(st, d).is_empty();
+        let list = if its_own { &mut system } else { &mut others };
+        list.push(d.name.clone());
+    }
+    let option = super::unbacked::cant_leave_out(&layout, &others, &system)
+        .is_none()
+        .then_some("--leave-out-disk");
     let only = system.join(" --only-disk ");
-    let said = others.iter().map(|n| {
-        let unless = accept.map_or_else(String::new, |a| {
-            format!(" unless it is told to leave that disk out ({a} {n})")
+    let warning = |n: &String| {
+        let unless = option.map_or_else(String::new, |o| {
+            format!(" unless it is told to leave that disk out ({o} {n})")
         });
-        (format!("SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {only} doesn't list it"), accept)
-    });
-    said.collect()
+        let text = format!(
+            "SteamOS: disk {n} isn't the system's, so its files are not in the backup, and a restore would leave it empty: load refuses this layout{unless}; a dump with --only-disk {only} doesn't list it"
+        );
+        (text, option)
+    };
+    others.iter().map(warning).collect()
 }
 
 /// One of the eight partitions, as the check wants it on the target.

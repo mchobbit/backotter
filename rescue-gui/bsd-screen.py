@@ -11,7 +11,8 @@ devices, and QEMU's own picture of the screen.
 The guest needs bsd-guest.sh's steps pkgs, build and xpkgs.  CASEs, in this
 order by default (Tests' methods case_*): flow (the whole dry run with keys
 and mouse, the settings, consoles, a held key, the layouts, then Text
-console), reboot, killskin, killx, xfail, noframe, term.  A failed check
+console), reboot, killskin, killx, xfail, noframe, small (BIOS only: the
+skin at 800x600, and at 640x480 the way back to the text console), term.  A failed check
 doesn't stop its case, a failed step does; the next case starts afresh.
 
 Out: DIR/results.txt (one line a check: PASS, FAIL, or MEASURED for what
@@ -603,6 +604,9 @@ class Tests:
             "grep -c 'Adding extended input device.*type: KEYBOARD' %s/Xorg.log" % RUN)[1])
         self.q.cmd("device_del", id="late")
         time.sleep(1)
+        self.click(first)
+        typed = self.fill_first("yz-")
+        self.note("MEASURED", "y z - on the first keyboard, that one unplugged again", repr(typed))
         layout("us")
         self.click(first)
 
@@ -651,6 +655,32 @@ class Tests:
         err = self.ended(1)
         self.check("drew nothing" in err, "it says that nothing was drawn", err)
 
+    def launch_at(self, mode):
+        """The launcher with an xorg.conf that also names a mode.  vesa takes
+        it only when it doesn't ask the monitor for its own (NoDDC); scfb
+        has only the firmware's."""
+        self.launch(lib="""conf=$(xorg_conf vesa | awk '{ print }
+            /Driver/ { print "Option \\"NoDDC\\" \\"true\\"" }
+            /DefaultDepth/ { print "SubSection \\"Display\\"\\nDepth 24\\nModes \\"%s\\"\\nEndSubSection" }')
+            xorg_conf() { echo "$conf"; }""" % mode)
+
+    def case_small(self):
+        if self.boot != "bios":
+            self.note("MEASURED", "not run", "scfb has only the firmware's mode")
+            return
+        self.launch_at("800x600")
+        self.ready()
+        self.dialog("radio", "Which machine is this?")
+        self.fills_the_screen()
+        size = self.g.out(self.x_env + "xdotool getdisplaygeometry")
+        self.check(size == "800 600", "X has the size asked for", size)
+        self.g.out("kill %d" % self.pid["launcher"])
+        self.ended(143)
+        self.g.run("rm -rf " + shlex.quote(self.run["dir"]))
+        self.launch_at("640x480")
+        err = self.ended(1)
+        self.check("smaller than 800x600" in err and "Error" not in err, "it says that the screen is too small, only that", err)
+
     def case_term(self):
         self.launch()
         self.ready()
@@ -658,7 +688,7 @@ class Tests:
         self.g.out("kill %d" % self.pid["launcher"])
         self.ended(143)
 
-    CASES = ("flow", "reboot", "killskin", "killx", "xfail", "noframe", "term")
+    CASES = ("flow", "reboot", "killskin", "killx", "xfail", "noframe", "small", "term")
 
     def go(self, only):
         try:

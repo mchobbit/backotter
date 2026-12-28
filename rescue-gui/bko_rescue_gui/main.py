@@ -139,6 +139,7 @@ def main(argv=None):
     problem = show(window, o.size, app.platformName(), app.primaryScreen())
     if problem:
         print("bko-rescue-gui: " + problem, file=sys.stderr)
+        del engine    # before the bridge, or the QML complains that it has gone
         return 1
     child.start()
     code = app.exec()

@@ -15,7 +15,7 @@
 # UEFI, with keys and a mouse from QEMU (bsd-host.sh, bsd-screen.py).
 #
 # HOST: an ssh name (default: testvm/pick-host --reserve 8 6 --guest
-# freebsd15; 12 6 with a display step, whose disk is a file in RAM).
+# freebsd15: every step together, both boots too, filled 5.0 GB).
 # STEPs: bsd-guest.sh's (default: all but the display ones).  TAG is the run's
 # (its time and this script's pid), so two runs on one host, from any
 # sessions, never share a dir.  The tree goes to
@@ -33,9 +33,7 @@ top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
 host=${1:-}
 [ $# -gt 0 ] && shift
-gib=8
-case " $* " in *" screen"* | *" xpkgs "* | *" launcher "* | *" efidisk "*) gib=12 ;; esac
-[ -n "$host" ] || host=$(testvm/pick-host --reserve $gib 6 --guest "${BSD_GUEST:-freebsd15}" --field ssh)
+[ -n "$host" ] || host=$(testvm/pick-host --reserve 8 6 --guest "${BSD_GUEST:-freebsd15}" --field ssh)
 tag=$(date +%Y%m%d-%H%M%S)-$$
 ram=/mnt/bko-ram/rescue-gui-bsd-$tag
 wt=backotter-work/rescue-gui-bsd-wt-$tag    # (under the host's home)
@@ -63,7 +61,7 @@ rsync -aR --delete --exclude target --exclude __pycache__ \
     testvm/rescue rescue-gui \
     "$host:$wt/"
 rc=0
-ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve $gib 6 \
+ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve 8 6 \
     env ${BSD_GUEST:+BSD_GUEST=$BSD_GUEST} ${BSD_HOLD:+BSD_HOLD=$BSD_HOLD} bash ~/$wt/rescue-gui/bsd-host.sh $ram $*" || rc=$?
 mkdir -p "$out"
 rsync -a "$host:$ram/out/" "$out/" || true

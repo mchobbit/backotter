@@ -867,7 +867,9 @@ fills the screen from one that doesn't.
 
 - Naming one driver keeps Xorg from trying `modesetting` and DRM.
 - No modes are listed: vesa takes the monitor's own (measured), scfb can
-  only keep the firmware's.
+  only keep the firmware's.  A mode named here changes nothing under vesa
+  unless `Option "NoDDC"` is there too; the tests set 800x600 and 640x480
+  that way.
 - GLX is off because the software renderer doesn't use it; the image can
   then leave out Mesa and LLVM.  If the skin turns out to need it, that is a
   finding, and it goes back on.
@@ -993,15 +995,15 @@ run by the test beside the running skin and real keys sent after it:
    Xorg's default.  A default there would be a trap for someone typing a
    passphrase.
 
-First answers, from the runs made while the tools were written:
+The answers (28 Dec 2026, the same each time they were measured):
 
 1. Yes, in the focused field, without a restart (both guests).
 2. 0.01 to 0.08 s.
 3. Yes.
 4. **Xorg's default** (UEFI guest): what was typed after the new keyboard
-   came was US English again.  Whether the first keyboard kept German wasn't
-   looked at.  Whatever sets the layout later must set it again for a new
-   keyboard.
+   came was US English again.  The first keyboard keeps German: the layout
+   belongs to each keyboard.  Whatever sets the layout later must set it
+   again for a new keyboard.
 
 ##### Tests
 
@@ -1025,7 +1027,8 @@ ready file) gets tests in `test_dialogs.py`, so Linux runs them too.  Linux's
 **One disk, two boots.**  With a `screen` step, `bsd-host.sh` boots a qcow2
 overlay of the build image in its RAM dir instead of using `--snapshot`, so
 packages and the build are made once and both boots use them.  The cached
-image is only read.  The reservation is then `--reserve 12 6`.
+image is only read.  The reservation is `--reserve 8 6`, as without them:
+every step together filled 5.0 GB.
 
 **UEFI from a BIOS-installed image.**  The image has no EFI partition, so
 the UEFI boot adds a small GPT disk, as the port study did.  The guest
@@ -1093,6 +1096,9 @@ would, not what Qt believes:
    - Xorg can't start (the other boot method's driver): 1, with a reason on
      the console.
    - A stand-in skin that never draws: 1, after a shortened limit.
+   - A screen of 640x480: 1, and the console says that it is too small.  At
+     800x600 the skin fills the screen.  BIOS only: scfb has no other mode
+     than the firmware's.
    - TERM to the launcher: 143.
 6. **Consoles**: Ctrl+Alt+F1 shows the text console, Alt+F9 the skin again,
    still taking keys.

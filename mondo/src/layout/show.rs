@@ -483,6 +483,7 @@ fn name_of(d: &Value) -> &str {
 
 /// fdisk's name of the types that are usual; else the type itself.
 pub(super) fn type_name(kind: &str) -> String {
+    // autorewritten
     const NAMES: [&str; 9] = [
         "EFI System",
         "BIOS boot",
@@ -494,37 +495,36 @@ pub(super) fn type_name(kind: &str) -> String {
         "Microsoft reserved",
         "Microsoft basic data",
     ];
-    let is = |n: &&str| matches!(parttypes::gpt(n), TypeGuess::One(g) if g == kind);
-    if let Some(n) = NAMES.into_iter().find(is) {
-        return n.into();
-    }
-    match kind {
-        "0x83" => "Linux".into(),
-        "0x82" => "Linux swap".into(),
-        "0x8e" => "Linux LVM".into(),
-        "0x05" | "0x0f" | "0x85" => "Extended".into(),
-        "0xef" => "EFI System".into(),
-        k => plain(k),
-    }
+    let is = |n: &&str| matches!(parttypes::gpt(n), TypeGuess::One(guid) if guid == kind);
+    plain(match kind {
+        "0x83" => "Linux",
+        "0x82" => "Linux swap",
+        "0x8e" => "Linux LVM",
+        "0x05" | "0x0f" | "0x85" => "Extended",
+        "0xef" => "EFI System",
+        _ => NAMES.into_iter().find(is).unwrap_or(kind),
+    })
 }
 
 /// BYTES to three digits or so.
 pub(crate) fn size(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 5] = [
+    // autorewritten
+    const UNITS: [(&str, u128); 5] = [
         ("PiB", 1 << 50),
         ("TiB", 1 << 40),
         ("GiB", 1 << 30),
         ("MiB", 1 << 20),
         ("KiB", 1 << 10),
     ];
-    let Some((unit, one)) = UNITS.into_iter().find(|(_, n)| bytes >= *n) else {
+    // Ten times the most bytes there can be is too much for a u64.
+    let bytes = u128::from(bytes);
+    let Some((unit, one)) = UNITS.into_iter().find(|(_, one)| bytes >= *one) else {
         return format!("{bytes} bytes");
     };
-    let tenths = (u128::from(bytes) * 10 + u128::from(one) / 2) / u128::from(one);
-    if tenths % 10 == 0 {
-        format!("{} {unit}", tenths / 10)
-    } else {
-        format!("{}.{} {unit}", tenths / 10, tenths % 10)
+    let tenths = (bytes * 10 + one / 2) / one;
+    match (tenths / 10, tenths % 10) {
+        (whole, 0) => format!("{whole} {unit}"),
+        (whole, tenth) => format!("{whole}.{tenth} {unit}"),
     }
 }
 

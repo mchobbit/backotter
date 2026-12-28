@@ -452,9 +452,11 @@ pub fn dump(id: &str, path: &str) -> Result<Vec<String>, String> {
     Ok(vec!["dump".into(), format!("{id}:{path}")])
 }
 
-/// Every word that would hand rustic-bko the repository or a password on
-/// its argv: none may appear in one (checked by `Rustic` before it runs
-/// anything).
+/// The words that may be in no argv (checked by `Rustic` before it runs
+/// anything): every one that would hand rustic-bko the repository, a
+/// password or a key there; `-x`, `--one-file-system`, which would leave
+/// out the file systems mounted in the tree; and `--prune`, a prune on the
+/// side of another command.
 pub const NEVER: &[&str] = &[
     "-r",
     "--repo",
@@ -468,11 +470,12 @@ pub const NEVER: &[&str] = &[
     "--prune",
 ];
 
-/// Whether ARGV holds a word of `NEVER`, as itself or as `WORD=...`.
+/// ARGV's first argument that is a word of `NEVER`, as itself or as
+/// `WORD=...`; the whole argument, its value too.
 pub fn forbidden(argv: &[String]) -> Option<&str> {
-    argv.iter().find_map(|a| {
-        let word = a.split_once('=').map_or(a.as_str(), |(w, _)| w);
-        NEVER.iter().find(|n| **n == word).map(|_| a.as_str())
+    argv.iter().map(String::as_str).find(|arg| {
+        let word = arg.split_once('=').map_or(*arg, |(word, _)| word);
+        NEVER.iter().any(|never| *never == word)
     })
 }
 

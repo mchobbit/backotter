@@ -878,6 +878,18 @@ can't show what a cheap stick's own cache loses.
 
 **The menus** (step 6): `testvm/realworld/freebsd-menus-qemu.py` drives the
 loader's menu, the console and bko-rescue's own screens on a private image.
+Its cases are run by name; the results of 2026-12-28:
+
+| Case | What it shows | Result |
+|---|---|---|
+| `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` starts the backup, once per boot, on the first console; nothing written before `YES` | PASS |
+| `screen:bios`, `screen:uefi` | The same with the release image's settings, on the screen | PASS, screenshots looked at |
+| `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
+| `full:freebsd15:uefi` | The same with ZFS.  The restored disk's boot was run by itself (`boot:`), after a fault in the test script | PASS |
+| `older` | After a new image over the stick: the older backups are listed, and one is restored and boots, without a write to the partition table | PASS |
+
+`full` and `older` also show that a backup's start gets
+partition 4 back while the other console's bko-rescue reads it.
 
 **An image round** is needed for the programs, the menu entry and the console
 to reach users' sticks.  Only the user starts one.  Until then tests use a
@@ -941,6 +953,26 @@ user's own FreeBSD: ask again before anything erases it.
   them clearly, with GELI as the next step?  *Recommended: yes.*
 - **D4.** Which testbed may be erased for the one real run?  *Recommended:
   x13*, if it still runs FreeBSD then.
+
+### Step 6's choices, for the user to confirm
+
+Taken while building (2026-12-28), each as the safer or simpler choice:
+
+- **M1.** After a new image, a restore reads the older backups without putting
+  partition 4 back in the table.  A restore writes nothing to the stick.
+- **M2.** bko-rescue doesn't run the quick repair on partition 4 before it
+  reads it.  If it can't be read after a power cut, start a backup first: it
+  does that repair.
+- **M3.** While bko-rescue holds a chosen backup open for a restore, a backup
+  isn't started on another console.
+- **M4.** A backup from the loader's entry runs on the first console only.  On
+  the release image that is the screen, also for a PC driven over a serial
+  line; there, use item 5.
+- **M5.** The loader's first line reads "Boot BackOtter rescue", not "Boot
+  Multi user".
+- **M6.** The README's part about backups to the stick is on every stick's
+  settings partition, the other BSDs' too.  It says which two sticks do it.
+- **M7.** W25 isn't built (stick-promises.md, "W25 in bko-rescue").
 
 ## What was checked, 2026-12-27
 

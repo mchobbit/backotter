@@ -392,7 +392,7 @@ def case_older(b: Bench) -> None:
     assert st
     write_image(b.test, st)
     dst = b.work / "older-dst.qcow2"
-    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(dst), "20G"], check=True)
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(dst), "16G"], check=True)
     with b.vm(st, [dst], "bios") as v:
         loader(v, "\r")
         t = released(Seen(v))

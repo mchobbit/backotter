@@ -28,12 +28,12 @@
 //! 32-bit: magic, offset, size), then module headers (type, size: u32s,
 //! size counting the header), the prefix being type 3 (`OBJ_TYPE_PREFIX`).
 
-use std::fs::{File, FileTimes, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::error::Error;
+use std::fs::{File, FileTimes, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 
 const MAGIC: u32 = 0x676d_696d; // "mimg"
 const OBJ_TYPE_PREFIX: u32 = 3;
-const MAX_IMAGE: u64 = 64 << 20;
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
@@ -142,6 +142,7 @@ fn module_prefix(
     mut p: usize,
     end: usize,
 ) -> Result<Option<(usize, usize, String)>, String> {
+    // autoreviewed: original kept
     while p.checked_add(8).is_some_and(|q| q <= end) {
         let (Some(t), Some(sz)) = (u32_at(b, p), u32_at(b, p + 4)) else {
             break;
@@ -279,6 +280,9 @@ pub fn valid_part(part: &str) -> bool {
     number_of(part).is_some_and(|number| !number.starts_with('0'))
 }
 
+/// A larger file is no GRUB image, and isn't read.
+const MAX_IMAGE: u64 = 64 << 20;
+
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     /// Not a GRUB EFI image, or one without a prefix.
@@ -287,7 +291,7 @@ pub enum Outcome {
     NotNumbered(String),
     /// Its prefix names PART already.
     Same(String),
-    /// Rewritten: (the offset of the prefix's room, its new bytes).
+    /// To rewrite: BYTES, the prefix TO and NULs, fill FROM's room at AT.
     Rewrite {
         from: String,
         to: String,
@@ -298,103 +302,118 @@ pub enum Outcome {
 
 /// What setting B's prefix to PART would do (B unchanged).
 pub fn plan(b: &[u8], part: &str) -> Result<Outcome, String> {
-    let Some((at, room, old)) = efi_prefix(b)? else {
+    // autorewritten
+    let Some((at, room, from)) = efi_prefix(b)? else {
         return Ok(Outcome::NoPrefix);
     };
-    let Some(new) = with_partition(&old, part) else {
-        return Ok(Outcome::NotNumbered(old));
+    let Some(to) = with_partition(&from, part) else {
+        return Ok(Outcome::NotNumbered(from));
     };
-    if new == old {
-        return Ok(Outcome::Same(old));
+    if to == from {
+        return Ok(Outcome::Same(from));
     }
-    if new.len() + 1 > room {
+    // GRUB reads the prefix up to its NUL, so one must stay after it.
+    if to.len() >= room {
         return Err(format!(
-            "the prefix {old} has room for {} bytes, and {new} needs {}",
+            "the prefix {from} has room for {} bytes, and {to} needs {}",
             room - 1,
-            new.len()
+            to.len()
         ));
     }
-    let mut bytes = new.clone().into_bytes();
+    let mut bytes = to.clone().into_bytes();
     bytes.resize(room, 0);
     Ok(Outcome::Rewrite {
-        from: old,
-        to: new,
+        from,
+        to,
         at,
         bytes,
     })
 }
 
-fn one(path: &str, part: &str) -> Result<String, String> {
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(format!("{path}: not there; nothing to do"));
-        }
-        Err(e) => return Err(format!("{path}: {e}")),
+/// Sets the prefix of the image at PATH to PART: what was done, or why not.
+fn one(path: &str, part: &str) -> Result<String, Box<dyn Error>> {
+    // autorewritten
+    let mut image = match File::open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok("not there; nothing to do".into()),
+        opened => opened?,
     };
-    let meta = f.metadata().map_err(|e| format!("{path}: {e}"))?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE {
+    // Before the read, which may set the access time.
+    let before = image.metadata()?;
+    if !before.is_file() || before.len() > MAX_IMAGE {
         return Ok(format!(
-            "{path}: not a GRUB image (not a file, or over {} MiB); left as it is",
+            "not a GRUB image (not a file, or over {} MiB); left as it is",
             MAX_IMAGE >> 20
         ));
     }
-    let mut b = Vec::with_capacity(meta.len() as usize);
-    f.read_to_end(&mut b).map_err(|e| format!("{path}: {e}"))?;
-    drop(f);
-    match plan(&b, part).map_err(|e| format!("{path}: {e}"))? {
-        Outcome::NoPrefix => Ok(format!("{path}: no GRUB prefix in it; left as it is")),
-        Outcome::NotNumbered(p) => Ok(format!(
-            "{path}: its prefix {p} names no partition by number; left as it is"
-        )),
-        Outcome::Same(p) => Ok(format!(
-            "{path}: its prefix {p} already names {part}; left as it is"
-        )),
+    let mut b = Vec::new();
+    image.read_to_end(&mut b)?;
+    drop(image);
+    Ok(match plan(&b, part)? {
+        Outcome::NoPrefix => "no GRUB prefix in it; left as it is".into(),
+        Outcome::NotNumbered(prefix) => {
+            format!("its prefix {prefix} names no partition by number; left as it is")
+        }
+        Outcome::Same(prefix) => {
+            format!("its prefix {prefix} already names {part}; left as it is")
+        }
         Outcome::Rewrite {
             from,
             to,
             at,
             bytes,
         } => {
-            let (atime, mtime) = (
-                meta.accessed().map_err(|e| format!("{path}: {e}"))?,
-                meta.modified().map_err(|e| format!("{path}: {e}"))?,
-            );
-            let mut w = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|e| format!("{path}: {e}"))?;
-            w.seek(SeekFrom::Start(at as u64))
-                .and_then(|_| w.write_all(&bytes))
-                .and_then(|()| w.sync_all())
-                .map_err(|e| format!("{path}: writing its prefix: {e}"))?;
-            w.set_times(FileTimes::new().set_accessed(atime).set_modified(mtime))
-                .map_err(|e| format!("{path}: putting its times back: {e}"))?;
-            Ok(format!("{path}: prefix {from} -> {to}"))
+            write_in_place(path, at, &bytes, &before)?;
+            format!("prefix {from} -> {to}")
         }
-    }
+    })
+}
+
+/// Writes BYTES at AT into the file at PATH itself, so that its owner, mode,
+/// xattrs and hard links stay, and puts back the times it had BEFORE.
+fn write_in_place(
+    path: &str,
+    at: usize,
+    bytes: &[u8],
+    before: &Metadata,
+) -> Result<(), Box<dyn Error>> {
+    // autorewritten
+    let times = FileTimes::new()
+        .set_accessed(before.accessed()?)
+        .set_modified(before.modified()?);
+    let mut image = OpenOptions::new().write(true).open(path)?;
+    image
+        .seek(SeekFrom::Start(at as u64))
+        .and_then(|_| image.write_all(bytes))
+        .and_then(|()| image.sync_all())
+        .map_err(|e| format!("writing its prefix: {e}"))?;
+    image
+        .set_times(times)
+        .map_err(|e| format!("putting its times back: {e}"))?;
+    Ok(())
 }
 
 /// `bko-holt grub-prefix PART FILE...`.
 pub fn main(args: &[String]) -> u8 {
-    let Some((part, files)) = args
-        .split_first()
-        .filter(|(p, f)| valid_part(p) && !f.is_empty())
-    else {
-        eprintln!("usage: bko-holt grub-prefix gptN|msdosN FILE...");
-        return 2;
+    // autorewritten
+    let (part, files) = match args {
+        [part, files @ ..] if valid_part(part) && !files.is_empty() => (part, files),
+        _ => {
+            eprintln!("usage: bko-holt grub-prefix gptN|msdosN FILE...");
+            return 2;
+        }
     };
-    let mut rc = 0;
-    for f in files {
-        match one(f, part) {
-            Ok(m) => println!("grub-prefix: {m}"),
-            Err(e) => {
-                eprintln!("bko-holt grub-prefix: {e}");
-                rc = 1;
+    let mut status = 0;
+    for file in files {
+        match one(file, part) {
+            Ok(done) => println!("grub-prefix: {file}: {done}"),
+            Err(why) => {
+                let line = format!("{file}: {why}");
+                eprintln!("bko-holt grub-prefix: {line}");
+                status = 1;
             }
         }
     }
-    rc
+    status
 }
 
 #[cfg(test)]
@@ -404,6 +423,7 @@ mod tests {
     /// A GRUB EFI image as grub-mkimage lays one out: a PE32+ with .text and
     /// mods, the module info, an ELF module and the prefix (padded to ROOM).
     pub(super) fn image(prefix: Option<&str>, room: usize, wide: bool) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut b = vec![0u8; 0x400];
         b[0..2].copy_from_slice(b"MZ");
         let pe = 0x80usize;
@@ -455,6 +475,7 @@ mod tests {
 
     #[test]
     fn finds_the_prefix() {
+        // autoreviewed: original kept
         for wide in [true, false] {
             let b = image(Some("(,gpt3)/boot/grub"), 24, wide);
             let (at, room, p) = efi_prefix(&b).unwrap().unwrap();
@@ -484,6 +505,7 @@ mod tests {
     /// the overflow error it was; one at the end is no modules, no prefix.
     #[test]
     fn a_huge_module_offset_is_an_error() {
+        // autoreviewed: original kept
         let raw = 0x400usize;
         let mut b = image(Some("(,gpt3)/boot/grub"), 24, true);
         assert_eq!(u32_at(&b, raw), Some(MAGIC));
@@ -527,6 +549,7 @@ mod tests {
 
     #[test]
     fn reads_a_core_img_prefix() {
+        // autoreviewed: original kept
         assert_eq!(
             core_prefix(CORE_GPT3).unwrap().as_deref(),
             Some("(,gpt3)/@/boot/grub")
@@ -570,6 +593,7 @@ mod tests {
 
     #[test]
     fn the_partition_is_set() {
+        // autoreviewed: original kept
         assert_eq!(
             with_partition("(,gpt3)/boot/grub", "gpt5").as_deref(),
             Some("(,gpt5)/boot/grub")
@@ -598,6 +622,7 @@ mod tests {
 
     #[test]
     fn plans_each_case() {
+        // autoreviewed: original kept
         let b = image(Some("(,gpt3)/boot/grub"), 24, true);
         assert_eq!(
             plan(&b, "gpt3").unwrap(),
@@ -641,6 +666,7 @@ mod tests {
 
     #[test]
     fn rewrites_in_place_and_keeps_the_times() {
+        // autoreviewed: original kept
         let d = std::env::temp_dir().join(format!("bko-grub-prefix-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let (img, other, gone) = (

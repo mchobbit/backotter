@@ -2320,6 +2320,11 @@ pub fn earlier_open(name: &str, pid: u32) -> String {
     format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const CANT_FOLLOW_TITLE: &str = "the restore can't be shown";
+/// After Follow it, when its events can't be read (WHY).
+pub fn cant_follow(name: &str, why: &str) -> String {
+    format!("The restore of {name} goes on by itself, but it can't be shown here ({why}).\n\nDon't turn the computer off, and don't start another restore until this one has ended.  Look again tries once more to show it, and goes on to the first screen once it has ended.\n\n{BACKUP_SAFE}")
+}
 pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
 /// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
 pub fn may_run_yet(name: &str, unit: &str) -> String {
@@ -2696,6 +2701,8 @@ mod tests {
             problem_title(MAY_RUN_TITLE),
             may_run("bko-rescue-load-411-1", "no answer in 60 s"),
             may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            problem_title(CANT_FOLLOW_TITLE),
+            cant_follow("lovelace", "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
             ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),

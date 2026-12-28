@@ -13052,6 +13052,14 @@ impl Builder<'_> {
         let snapdir_globs = self.snapdir_globs();
         let snapdirs = !snapdir_globs.is_empty();
         bko_globs.extend(snapdir_globs);
+        // FreeBSD's UFS journals, each its new file system's own.
+        let journals = crate::other::freebsd::journal_paths(&self.layout.v);
+        let journals_any = !journals.is_empty();
+        bko_globs.extend(
+            journals
+                .iter()
+                .map(|p| format!("!{}", super::shared::glob_literal(p))),
+        );
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
         // A filesystem's second mount point (load/unlisted.rs), and what was
@@ -13259,6 +13267,13 @@ impl Builder<'_> {
             };
             let why = if self.btrfs.values().any(|p| !p.filled.is_empty()) {
                 format!("{why}; and what the mounted snapshots have that are filled after it")
+            } else {
+                why
+            };
+            let why = if journals_any {
+                format!(
+                    "{why}; and the journals of the source's UFS file systems (.sujournal): newfs made new ones, which the kernel writes to from the mount on"
+                )
             } else {
                 why
             };

@@ -1475,6 +1475,58 @@ pub fn report_only(
     super::frame(sys, fam, os, generated, hostname, firmware, storage, boot)
 }
 
+/// The soft-updates journals (`.sujournal`, at the file system's root; newfs
+/// and tunefs `-j`) of the UFS file systems mounted at the dump of V, a
+/// layout's document, by their paths then.  The restore leaves them out: the
+/// new file system has its own, whose blocks the kernel took down when it was
+/// mounted.  The backup's copy put over it, when smaller (`tunefs -S`), frees
+/// some of those blocks for other files, and the kernel goes on writing its
+/// journal there: 343 of 120,000 files had wrong contents, with a restore that
+/// ended well and an fsck that found nothing (FreeBSD 15.1, 2026-12-28).
+/// A file system that the layout says has no journal keeps its file of that
+/// name, an ordinary one (what `tunefs -j disable` leaves).
+pub(crate) fn journal_paths(v: &Value) -> Vec<String> {
+    /// Where the UFS file systems below X with a journal are mounted, and
+    /// those without; whether any has one (GELI's may name no mount).
+    fn walk(x: &Value, without: &mut Vec<String>, any: &mut bool) {
+        match x {
+            Value::Obj(o) => {
+                if let Some(newfs) = x.str_at(&["newfs"]) {
+                    if newfs.split(' ').any(|a| a == "-j") {
+                        *any = true;
+                    } else {
+                        let at = x.arr_at(&["mounted_at"]).iter();
+                        without.extend(at.filter_map(Value::as_str).map(str::to_string));
+                    }
+                }
+                for (_, y) in o {
+                    walk(y, without, any);
+                }
+            }
+            Value::Arr(a) => a.iter().for_each(|y| walk(y, without, any)),
+            _ => {}
+        }
+    }
+    let (mut without, mut any) = (Vec::new(), false);
+    if let Some(s) = v.get("storage") {
+        walk(s, &mut without, &mut any);
+    }
+    if !any {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = v
+        .arr_at(&["storage", "mounts"])
+        .iter()
+        .filter(|m| m.str_at(&["fstype"]) == Some("ufs"))
+        .filter_map(|m| m.str_at(&["target"]))
+        .filter(|t| !without.iter().any(|w| w == t))
+        .map(|t| format!("{}/.sujournal", t.trim_end_matches('/')))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

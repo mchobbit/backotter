@@ -137,3 +137,54 @@ fn a_zfs_key_file_that_differs_is_said() {
     let b = build("prompt", &key);
     assert!(b.stage(Stage::Boot).iter().all(|c| !c.shell().contains("the restored /")));
 }
+
+/// A UFS's own journal isn't restored over the new one's (the X13,
+/// 2026-12-28: 343 of 120,000 files with wrong contents where the source's
+/// was the smaller).  One without a journal keeps its file of that name.
+#[test]
+fn a_ufs_journal_is_left_out_of_the_restore() {
+    use crate::load::{Stage, commands::Cmd};
+    let restore = |journal: bool, more: &str| {
+        let text = corpus_dump("ghostbsd26").pretty();
+        let with = text.replacen("newfs -O 2 ", "newfs -O 2 -j ", 1);
+        assert_ne!(text, with, "the corpus has a UFS without a journal");
+        let mut v = crate::json::parse(if journal { &with } else { &text }).unwrap();
+        if !more.is_empty() {
+            let Value::Arr(m) = member(member(&mut v, "storage"), "mounts") else {
+                unreachable!()
+            };
+            m.push(crate::json::parse(more).unwrap());
+        }
+        crate::other::freebsd::journal_paths(&v)
+    };
+    let var = r#"{"target": "/var/a b", "source": "/dev/ada1p1.eli", "fstype": "ufs", "options": "rw", "device": null}"#;
+    assert!(restore(false, var).is_empty());
+    assert_eq!(restore(true, ""), ["/.sujournal"]);
+    assert_eq!(restore(true, var), ["/.sujournal", "/var/a b/.sujournal"]);
+    // The restore's own command says it.
+    let mut v = crate::json::parse(&corpus_dump("ghostbsd26").pretty().replacen(
+        "newfs -O 2 ",
+        "newfs -O 2 -j ",
+        1,
+    ))
+    .unwrap();
+    let disk = v.at(&["storage", "disks", "0", "name"]);
+    let disk = disk.and_then(Value::as_str).unwrap().to_string();
+    v.put("left_out_paths", Value::Arr(Vec::new()));
+    let l = crate::load::layout::Layout::from_json(v).unwrap();
+    let Ok(crate::load::Parsed::Run(o)) =
+        crate::load::parse_args(&["l.json".to_string(), "--repo".into(), "/r".into()])
+    else {
+        unreachable!()
+    };
+    let b = crate::load::commands::build(
+        &l,
+        &o,
+        &crate::load::target::Mapping {
+            pairs: vec![(disk.clone(), disk)],
+            ..Default::default()
+        },
+    );
+    let said: String = b.stage(Stage::Restore).iter().map(Cmd::shell).collect();
+    assert!(said.contains("!/.sujournal"), "{said}");
+}

@@ -235,49 +235,54 @@ const USAGE: &str =
 
 /// The arguments: DEV and what to set, or None when they aren't a usage.
 pub fn parse(args: &[String]) -> Option<(String, Set)> {
-    let (dev, rest) = args.split_first()?;
-    if dev.starts_with('-') || rest.len() % 2 != 0 {
+    // autorewritten
+    let (dev, options) = args.split_first()?;
+    if dev.starts_with('-') {
         return None;
     }
     let mut s = Set::default();
-    for p in rest.chunks(2) {
-        let v = p[1].as_str();
-        match p[0].as_str() {
-            "--id" if s.id.is_none() => s.id = Some(parse_id(v)?),
-            "--media" if s.media.is_none() => {
-                let m = u8::from_str_radix(v.strip_prefix("0x")?, 16).ok()?;
-                // A FAT's media byte: 0xF0, or 0xF8 to 0xFF.
-                if !(m == 0xf0 || m >= 0xf8) {
-                    return None;
-                }
-                s.media = Some(m);
-            }
-            "--oem" if s.oem.is_none() => s.oem = Some(parse_oem(v)?),
-            "--hidden" if s.hidden.is_none() => s.hidden = Some(v.parse().ok()?),
+    for option in options.chunks(2) {
+        let [name, value] = option else {
+            return None; // the last one has no value
+        };
+        // Each at most once.
+        match name.as_str() {
+            "--id" if s.id.is_none() => s.id = Some(parse_id(value)?),
+            "--media" if s.media.is_none() => s.media = Some(media_byte(value)?),
+            "--oem" if s.oem.is_none() => s.oem = Some(parse_oem(value)?),
+            "--hidden" if s.hidden.is_none() => s.hidden = Some(value.parse().ok()?),
             _ => return None,
         }
     }
-    (s != Set::default()).then_some((dev.clone(), s))
+    (s != Set::default()).then(|| (dev.clone(), s))
 }
 
+/// A FAT's media byte, 0xF0 or 0xF8 to 0xFF, written as 0xNN.
+fn media_byte(s: &str) -> Option<u8> {
+    let byte = u8::from_str_radix(s.strip_prefix("0x")?, 16).ok()?;
+    matches!(byte, 0xf0 | 0xf8..).then_some(byte)
+}
+
+/// The command; its exit code.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     let Some((dev, s)) = parse(args) else {
         eprintln!("{USAGE}");
         return 2;
     };
-    let r = OpenOptions::new()
+    let done = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&dev)
-        .map_err(|e| format!("{dev}: {e}"))
-        .and_then(|f| set(&f, &s).map_err(|e| format!("{dev}: {e}")));
-    match r {
-        Ok(said) => {
-            println!("fat-set: {dev}: {}", said.join(", "));
+        .map_err(|e| e.to_string())
+        .and_then(|f| set(&f, &s));
+    match done {
+        Ok(changed) => {
+            println!("fat-set: {dev}: {}", changed.join(", "));
             0
         }
         Err(e) => {
-            eprintln!("bko-holt fat-set: {e}");
+            eprintln!("bko-holt fat-set: {dev}: {e}");
             1
         }
     }
@@ -301,6 +306,7 @@ mod tests {
     /// the boot sector, its backup and both FATs, and nothing else.
     #[test]
     fn sets_a_fat32s_fields_everywhere_they_are() {
+        // autoreviewed: original kept
         let mut img = fat32(70000, 0, "NONAME");
         img[3..11].copy_from_slice(b"MSWIN4.1");
         img[28..32].copy_from_slice(&0u32.to_le_bytes());
@@ -367,6 +373,7 @@ mod tests {
     /// alone leaves the FATs as they are.
     #[test]
     fn sets_a_fat16s_volume_id() {
+        // autoreviewed: original kept
         let img = fat16(8192, 0x1234_5678, "ESP");
         let (_t, p) = file_with("fatset-16", &img);
         let f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
@@ -392,6 +399,7 @@ mod tests {
     /// written.
     #[test]
     fn refuses_what_isnt_a_fat_with_a_volume_id() {
+        // autoreviewed: original kept
         let (_t, p) = file_with("fatset-none", &vec![0u8; 8192]);
         let f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
         assert_eq!(
@@ -425,6 +433,7 @@ mod tests {
 
     #[test]
     fn arguments() {
+        // autoreviewed: original kept
         let a = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
         assert_eq!(
             parse(&a(

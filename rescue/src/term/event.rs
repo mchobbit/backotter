@@ -4,8 +4,8 @@
 //!
 //! - Keys come from the decoder; a lone ESC becomes Esc once nothing more
 //!   came within the profile's Esc timeout.
-//! - The size is read again at every tick (250 ms) and when poll times
-//!   out, so a resize is noticed without a SIGWINCH handler.
+//! - The size is read again every 250 ms, also while keys keep coming, so a
+//!   resize is noticed without a SIGWINCH handler.
 //! - SIGHUP and SIGTERM only set a flag (`ffi::catch_hup_term`); poll then
 //!   returns early, and the next call says `Signal`.  The caller returns,
 //!   and dropping `Term` puts the terminal back, then gives both signals
@@ -23,7 +23,7 @@ use super::keys::{Decoder, Key};
 use super::profile::Profile;
 use super::tty::{self, Got, Input, RawMode, Size};
 
-/// How often the size is read again, at the latest.
+/// How often the size is read again: no wait is longer.
 pub const TICK_MS: u64 = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub enum Event {
 
 /// Where bytes, the size, the time and signals come from.
 pub trait Source {
+    /// Wait up to `timeout_ms` for bytes, and read what is there.
     fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> io::Result<Got>;
     fn size(&mut self) -> Size;
     /// Milliseconds from any fixed start.
@@ -67,13 +68,17 @@ impl Default for TtySource {
 
 impl TtySource {
     pub fn new() -> TtySource {
-        TtySource { input: Input::new(), start: Instant::now() }
+        TtySource {
+            input: Input::new(),
+            start: Instant::now(),
+        }
     }
 }
 
 impl Source for TtySource {
     fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> io::Result<Got> {
-        self.input.read(buf, i32::try_from(timeout_ms).unwrap_or(i32::MAX))
+        self.input
+            .read(buf, i32::try_from(timeout_ms).unwrap_or(i32::MAX))
     }
 
     fn size(&mut self) -> Size {
@@ -142,7 +147,8 @@ impl<S: Source> Events<S> {
 
     fn push_keys(&mut self) {
         let read = self.reads;
-        self.queue.extend(self.keys.drain(..).map(|k| Event::Key(k, read)));
+        self.queue
+            .extend(self.keys.drain(..).map(|k| Event::Key(k, read)));
     }
 
     /// The next event.  `until` is a time (from `now_ms`) at which to
@@ -193,7 +199,11 @@ impl<S: Source> Events<S> {
                     for &b in &buf[..n.min(buf.len())] {
                         self.dec.feed(b, &mut self.keys);
                     }
-                    self.pending_at = if self.dec.pending() { Some(self.src.now_ms()) } else { None };
+                    self.pending_at = if self.dec.pending() {
+                        Some(self.src.now_ms())
+                    } else {
+                        None
+                    };
                     self.push_keys();
                 }
                 // The loop looks at the time, the size and the flag.
@@ -237,7 +247,10 @@ impl Term {
                 return Err(e);
             }
         };
-        Ok(Term { raw, events: Events::new(TtySource::new(), p.esc_ms) })
+        Ok(Term {
+            raw,
+            events: Events::new(TtySource::new(), p.esc_ms),
+        })
     }
 
     /// One frame's bytes, in one write.
@@ -273,7 +286,7 @@ impl Drop for Term {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{fuzz_cases, Rng};
+    use crate::testkit::{Rng, fuzz_cases};
     use Key::*;
 
     /// A script of bytes arriving at set times, sizes from a set time,
@@ -289,7 +302,11 @@ mod tests {
         reads: usize,
     }
 
-    const S80: Size = Size { rows: 24, cols: 80, assumed: false };
+    const S80: Size = Size {
+        rows: 24,
+        cols: 80,
+        assumed: false,
+    };
 
     impl Source for Fake {
         fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> io::Result<Got> {
@@ -325,7 +342,11 @@ mod tests {
         }
 
         fn size(&mut self) -> Size {
-            self.sizes.iter().rev().find(|(t, _)| *t <= self.now).map_or(S80, |(_, s)| *s)
+            self.sizes
+                .iter()
+                .rev()
+                .find(|(t, _)| *t <= self.now)
+                .map_or(S80, |(_, s)| *s)
         }
 
         fn now_ms(&mut self) -> u64 {
@@ -344,7 +365,10 @@ mod tests {
     }
 
     fn events(input: &[(u64, &[u8])]) -> Events<Fake> {
-        let f = Fake { input: input.iter().map(|(t, b)| (*t, b.to_vec())).collect(), ..Fake::default() };
+        let f = Fake {
+            input: input.iter().map(|(t, b)| (*t, b.to_vec())).collect(),
+            ..Fake::default()
+        };
         Events::new(f, 100)
     }
 
@@ -368,7 +392,15 @@ mod tests {
     }
 
     fn just_keys(v: &[(u64, Event)]) -> Vec<Key> {
-        v.iter().filter_map(|(_, e)| if let Event::Key(k, _) = e { Some(*k) } else { None }).collect()
+        v.iter()
+            .filter_map(|(_, e)| {
+                if let Event::Key(k, _) = e {
+                    Some(*k)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -390,7 +422,15 @@ mod tests {
     fn an_f1_split_across_reads_is_dropped() {
         // The Linux console's F1, its bytes read one by one, then a key;
         // and one whose last byte never comes: the next key is taken.
-        let mut e = events(&[(10, b"\x1b"), (60, b"["), (110, b"["), (160, b"A"), (170, b"x"), (300, b"\x1b[["), (450, b"A")]);
+        let mut e = events(&[
+            (10, b"\x1b"),
+            (60, b"["),
+            (110, b"["),
+            (160, b"A"),
+            (170, b"x"),
+            (300, b"\x1b[["),
+            (450, b"A"),
+        ]);
         assert_eq!(just_keys(&all(&mut e, 1000)), [Char('x'), Char('A')]);
     }
 
@@ -405,7 +445,16 @@ mod tests {
     fn keys_of_one_read_share_its_number() {
         let mut e = events(&[(10, b"\x1bq"), (20, b"x")]);
         let v = all(&mut e, 1000);
-        let reads: Vec<u32> = v.iter().filter_map(|(_, e)| if let Event::Key(_, r) = e { Some(*r) } else { None }).collect();
+        let reads: Vec<u32> = v
+            .iter()
+            .filter_map(|(_, e)| {
+                if let Event::Key(_, r) = e {
+                    Some(*r)
+                } else {
+                    None
+                }
+            })
+            .collect();
         assert_eq!(just_keys(&v), [Esc, Char('q'), Char('x')]);
         assert_eq!(reads[0], reads[1]);
         assert_ne!(reads[1], reads[2]);
@@ -414,11 +463,25 @@ mod tests {
     #[test]
     fn a_resize_is_seen_within_a_tick() {
         let mut e = events(&[]);
-        e.source().sizes.push((400, Size { rows: 30, cols: 100, assumed: false }));
+        e.source().sizes.push((
+            400,
+            Size {
+                rows: 30,
+                cols: 100,
+                assumed: false,
+            },
+        ));
         let v = all(&mut e, 2000);
         assert_eq!(v.len(), 1);
         let (t, ev) = v[0];
-        assert_eq!(ev, Event::Resize(Size { rows: 30, cols: 100, assumed: false }));
+        assert_eq!(
+            ev,
+            Event::Resize(Size {
+                rows: 30,
+                cols: 100,
+                assumed: false
+            })
+        );
         assert!((400..=400 + TICK_MS).contains(&t), "seen at {t}");
     }
 
@@ -426,9 +489,19 @@ mod tests {
     fn a_resize_is_seen_while_keys_keep_coming() {
         let input: Vec<(u64, &[u8])> = (0..40).map(|i| (i * 20, &b"x"[..])).collect();
         let mut e = events(&input);
-        e.source().sizes.push((100, Size { rows: 30, cols: 100, assumed: false }));
+        e.source().sizes.push((
+            100,
+            Size {
+                rows: 30,
+                cols: 100,
+                assumed: false,
+            },
+        ));
         let v = all(&mut e, 1000);
-        let at = v.iter().find(|(_, e)| matches!(e, Event::Resize(_))).map(|(t, _)| *t);
+        let at = v
+            .iter()
+            .find(|(_, e)| matches!(e, Event::Resize(_)))
+            .map(|(t, _)| *t);
         assert!(at.is_some_and(|t| t <= 100 + TICK_MS), "{at:?}");
     }
 
@@ -497,10 +570,17 @@ mod tests {
                     i += n;
                     t += r.below(90);
                 }
-                t += if k == Esc { 101 + r.below(500) } else { r.below(300) };
+                t += if k == Esc {
+                    101 + r.below(500)
+                } else {
+                    r.below(300)
+                };
             }
             let mut e = Events::new(
-                Fake { input: input.into_iter().collect(), ..Fake::default() },
+                Fake {
+                    input: input.into_iter().collect(),
+                    ..Fake::default()
+                },
                 100,
             );
             let v = all(&mut e, t + 1000);

@@ -224,30 +224,31 @@ impl Read for Child {
     /// The program's exit status is checked before the end is given, so who
     /// only reads learns of damage too.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // autorewritten
         if buf.is_empty() {
             return Ok(0);
         }
         if let Some(r) = &mut self.running {
-            let n = loop {
+            let got = loop {
                 match r.out.read(buf) {
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    r => break r?,
+                    done => break done?,
                 }
             };
-            let room = self.limit - self.given;
-            if n as u64 > room {
+            // Room for more than a `usize` counts is room for any buffer.
+            let room = usize::try_from(self.limit - self.given).unwrap_or(usize::MAX);
+            let n = got.min(room);
+            self.given += n as u64;
+            if got > room {
                 self.stop();
+                // Whatever else was wrong with it, this is why it was ended.
                 self.failed = Some(format!("it unpacks to over {} bytes", self.limit));
-                self.given = self.limit;
-                let n = usize::try_from(room).unwrap_or(0);
-                if n > 0 {
-                    return Ok(n);
-                }
-            } else if n > 0 {
-                self.given += n as u64;
-                return Ok(n);
-            } else {
+            } else if got == 0 {
                 self.conclude();
+            }
+            // What went wrong is told by the next read, after the data.
+            if n > 0 {
+                return Ok(n);
             }
         }
         match &self.failed {

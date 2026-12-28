@@ -819,6 +819,103 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
     out
 }
 
+/// Text mode's own checks of the new keys, before the disks are erased:
+/// a --key-file that can't be read, or is empty (geli takes an empty one,
+/// and the disk is encrypted with no passphrase at all), and a passphrase
+/// that GELI's prompt would ask for where there is no terminal.  A pipe
+/// (`<(...)`) is only looked at, never read.
+fn text_key_problems(
+    opts: &Options,
+    sys: &Sys,
+    built: &Built,
+    tty: &dyn Fn() -> bool,
+) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for (name, path) in &opts.key_files {
+        let real = sys.p(path);
+        let (check, why) = match std::fs::metadata(&real) {
+            Err(e) => ("missing", format!("can't be read: {e}")),
+            Ok(m) if m.is_dir() => ("regular", "is a directory".into()),
+            Ok(m) if m.is_file() && m.len() == 0 => ("empty", "is empty".into()),
+            Ok(m) if m.is_file() => match std::fs::File::open(&real) {
+                Err(e) => ("missing", format!("can't be read: {e}")),
+                Ok(_) => continue,
+            },
+            Ok(_) => continue,
+        };
+        out.push(
+            Problem::new(
+                ProblemCode::KeyFileUnsafe,
+                format!("--key-file {name}={path}: the file {why}"),
+            )
+            .with("name", name.as_str())
+            .with("path", path.as_str())
+            .with("check", check),
+        );
+    }
+    let asked = |k: &&super::commands::KeyAsk| {
+        k.kind == "geli" && !k.given && matches!(k.unlock, "passphrase" | "old_passphrase")
+    };
+    let mut asks = built.keys.iter().filter(asked).peekable();
+    if asks.peek().is_some() && !tty() {
+        out.extend(asks.map(|k| {
+            let name = k.names.first().map_or("", String::as_str);
+            Problem::new(
+                ProblemCode::KeyNeeded,
+                format!("{name}: there is no terminal to ask for its new passphrase on: give it with --key-file {name}=FILE"),
+            )
+            .with("name", name)
+            .with("group", k.group.as_str())
+            .with("kind", k.kind)
+        }));
+    }
+    out
+}
+
+/// A --key-file whose NAME nothing in this restore asks for (a slip of the
+/// pen): it isn't used, and the passphrase is asked for.
+fn unused_key_files(layout: &Layout, opts: &Options, built: &Built) -> Vec<Note> {
+    let mut names: Vec<&str> = built
+        .keys
+        .iter()
+        .flat_map(|k| k.names.iter().map(String::as_str))
+        .collect();
+    names.extend(
+        layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|d| d.get_str("name")),
+    );
+    // Nothing known to ask: another part of load may still use the file.
+    if built.keys.is_empty() {
+        return Vec::new();
+    }
+    let known: Vec<&str> = built
+        .keys
+        .iter()
+        .filter_map(|k| k.names.first().map(String::as_str))
+        .collect();
+    opts.key_files
+        .iter()
+        .filter(|(n, _)| !names.contains(&n.as_str()))
+        .map(|(n, _)| {
+            Note::new(
+                NoteCode::Other,
+                format!("--key-file {n}=...: nothing here is unlocked by that name, so the file isn't used (the names: {})", known.join(", ")),
+            )
+        })
+        .collect()
+}
+
+/// Whether a passphrase can be asked for: a terminal of this process's own.
+fn tty_there() -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .is_ok()
+}
+
 /// Whether a repository's URL holds a password: `SCHEME://USER:PASS@...`,
 /// rest:'s too (`rest:https://user:pass@host/`).
 pub fn repo_has_password(repo: &str) -> bool {
@@ -1189,6 +1286,10 @@ fn check_listed(
             &mut problems,
             &mut raw_notes.0,
         );
+        if !opts.json {
+            problems.extend(text_key_problems(opts, sys, &built, &tty_there));
+            raw_notes.0.extend(unused_key_files(layout, opts, &built));
+        }
     }
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
@@ -3669,6 +3770,56 @@ Options:
             "{:?}",
             p.problems
         );
+    }
+
+    /// Text mode: a key file that isn't there or is empty, and a question
+    /// with no terminal to ask it on, are found before the disks are erased
+    /// (on 15.1 the first two came after, and geli took the empty one).
+    #[test]
+    fn text_mode_checks_the_key_files_first() {
+        let t = tree();
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let ask = |given: bool| commands::KeyAsk {
+            kind: "geli",
+            group: "vtbd0p3".into(),
+            names: vec!["vtbd0p3".into(), "gpt/zfs0".into()],
+            devices: vec![],
+            provides: vec![],
+            unlock: "passphrase",
+            given,
+            min_bytes: 1,
+            max_bytes: 255,
+        };
+        let found = |args: &[&str], tty: bool| -> Vec<String> {
+            let o = opts(args);
+            let mut built = commands::build(&l, &o, &Mapping::default());
+            built.keys = vec![ask(!args.is_empty())];
+            text_key_problems(&o, &s, &built, &|| tty)
+                .into_iter()
+                .map(|p| p.text)
+                .collect()
+        };
+        t.file("/k/good", "otter");
+        t.file("/k/empty", "");
+        t.dir("/k/dir");
+        assert!(found(&["--key-file", "vtbd0p3=/k/good"], false).is_empty());
+        let one = |f: &str, want: &str| {
+            let p = found(&["--key-file", &format!("vtbd0p3=/k/{f}")], true);
+            assert!(p.len() == 1 && p[0].contains(want), "{f}: {p:?}");
+        };
+        one("empty", "the file is empty");
+        one("nope", "the file can't be read: ");
+        one("dir", "the file is a directory");
+        assert!(found(&[], true).is_empty());
+        let p = found(&[], false);
+        assert!(p.len() == 1 && p[0].ends_with("give it with --key-file vtbd0p3=FILE"), "{p:?}");
+        // A name nothing has: said, not refused.
+        let o = opts(&["--key-file", "vtbd0p9=/k/good", "--key-file", "gpt/zfs0=/k/good"]);
+        let mut built = commands::build(&l, &o, &Mapping::default());
+        built.keys = vec![ask(true)];
+        let n = unused_key_files(&l, &o, &built);
+        assert!(n.len() == 1 && n[0].text.starts_with("--key-file vtbd0p9=...: nothing here"), "{n:?}");
     }
 
     /// Mutation audit: a ZFS dataset's passphrase file that ends in a

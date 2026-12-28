@@ -2071,7 +2071,9 @@ in the environment, in a document or in an event.  Only their paths do.
    bioctl's copy adds its own).  The newline check reads the last byte
    alone (`pread` at size - 1), so bko-holt never holds a key.  A file
    that fails is a problem, `key_file_unsafe`, naming the check, not the
-   content.  Text mode keeps today's behaviour (no check).
+   content.  Text mode checks less, and only in a run that erases a disk:
+   the file is there, can be read and isn't empty; and GELI's question has a
+   terminal to be asked on (else `key_needed`).
 5. bko-holt reads none of them itself, except the copies it already makes
    (softraid's `bioctl -p` copy, GELI's): they stay in `RUN_DIR/keys`,
    0600, and are removed by the stages that remove them today.
@@ -2253,12 +2255,12 @@ lists every one.
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
 | `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes`; a btrfs with `live_bytes` in its `space` (2026-12-26) is refused only under the 109 MiB that mkfs.btrfs takes, with `fstype` and `id` too: else `live_wont_fit` and the notes `live_may_not_fit` and `snapshots_may_not_fit` say whether it fits | another disk |
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
-| `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key); ZFS's existing one | `name`, `group`, `kind` | Passphrases |
+| `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key), and GELI with no terminal; ZFS's existing one | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
 | `kept_header_requirement` | commands.rs `kept_requirements`: a kept LUKS2 header with a requirement (`config.requirements`) no cryptsetup restores (`opal`, `offline-reencrypt`): luksHeaderRestore would refuse it after the wipe | `dev`, `requirements` | report |
 | `key_file_unrestorable` | commands.rs `needs_key_file`, `needs_key_file_link` | `name`, `key_file` | Passphrases (a key must be given) |
 | `key_name_unusable` | commands.rs (temp key name) | `name` | report |
-| `key_file_unsafe` | new, `--json` only, among the plan's checks | `name`, `path`, `check` | internal (bko-rescue's files) |
+| `key_file_unsafe` | among the plan's checks (in text mode `check` is `missing`, `regular` or `empty`) | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank (one with a read error, `unread`, never is), not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8); and one with a record, where `partition` would run and a restore may be on it (layload.md, "The marks"; QA 3) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |

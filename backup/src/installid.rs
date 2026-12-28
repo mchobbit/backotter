@@ -146,36 +146,36 @@ pub enum Hardware {
     /// snapshot is this machine's, so it is said once by itself.
     Replaced,
     /// Two machines take turns: the newest snapshot isn't this machine's,
-    /// but one of the last 30 days before it is.  Refused, exit 3.
+    /// but an earlier one of the last 30 days is.  Refused, exit 3.
     Alternating,
 }
 
-/// How far back an earlier snapshot of this machine makes `Alternating`.
+/// How far back from now an earlier snapshot of this machine makes
+/// `Alternating`.
 pub const ALTERNATING_WINDOW_SECS: u64 = 30 * 86400;
 
 /// Open question 11's check: THIS is this machine's DMI UUID, SNAPS the
 /// repository's snapshots (any order), NOW the time.  A UUID missing on
 /// either side tells nothing.
 pub fn hardware(this: Option<&str>, snaps: &[SnapshotMachine], now: u64) -> Hardware {
-    let same = |s: &SnapshotMachine, t: &str| {
-        s.dmi_uuid
-            .as_deref()
-            .is_some_and(|d| d.eq_ignore_ascii_case(t))
-    };
-    let Some(this) = this.filter(|t| !t.is_empty()) else {
+    // autorewritten
+    let Some(this) = this.filter(|uuid| !uuid.is_empty()) else {
         return Hardware::Same;
     };
+    // Of two in the same second, the later in the list.
     let Some(newest) = snaps.iter().max_by_key(|s| s.time) else {
         return Hardware::Same;
     };
-    if newest.dmi_uuid.as_deref().is_none_or(str::is_empty) || same(newest, this) {
+    let ours = |s: &SnapshotMachine| {
+        s.dmi_uuid
+            .as_deref()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(this))
+    };
+    if newest.dmi_uuid.as_deref().is_none_or(str::is_empty) || ours(newest) {
         return Hardware::Same;
     }
-    let since = now.saturating_sub(ALTERNATING_WINDOW_SECS);
-    if snaps
-        .iter()
-        .any(|s| s.time >= since && s.time < newest.time && same(s, this))
-    {
+    let window = now.saturating_sub(ALTERNATING_WINDOW_SECS)..newest.time;
+    if snaps.iter().any(|s| window.contains(&s.time) && ours(s)) {
         Hardware::Alternating
     } else {
         Hardware::Replaced

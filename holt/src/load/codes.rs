@@ -26,27 +26,26 @@ pub trait Code: Copy + PartialEq + fmt::Debug + 'static {
     }
 }
 
+/// An enum of codes, each variant beside its code's spelling, so that no
+/// list of them can miss one.
 macro_rules! codes {
-    ($(#[$m:meta])* $name:ident { $($variant:ident => $text:literal,)* }) => {
-        $(#[$m])*
+    ($(#[$doc:meta])* pub enum $name:ident {
+        $($(#[$variant_doc:meta])* $variant:ident => $text:literal,)*
+    }) => {
+        $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name {
-            $($variant,)*
+            $($(#[$variant_doc])* $variant,)*
         }
 
         impl $name {
+            /// What `ALL` lists: every code, in the order above.
+            const EVERY: [Self; [$($text),*].len()] = [$(Self::$variant),*];
+
             /// The code as the documents write it.
             pub fn as_str(self) -> &'static str {
-                <Self as Code>::as_str(self)
-            }
-        }
-
-        impl Code for $name {
-            const OTHER: Self = $name::Other;
-            const ALL: &'static [$name] = &[$($name::$variant,)*];
-            fn as_str(self) -> &'static str {
                 match self {
-                    $($name::$variant => $text,)*
+                    $(Self::$variant => $text,)*
                 }
             }
         }
@@ -55,7 +54,7 @@ macro_rules! codes {
 
 codes! {
     /// Plan problems (exit 4): holt-json.md's "Plan problems" table.
-    ProblemCode {
+    pub enum ProblemCode {
         MapUnknownSource => "map_unknown_source",
         NoSuchDisk => "no_such_disk",
         NotMapped => "not_mapped",
@@ -129,9 +128,18 @@ codes! {
     }
 }
 
+impl Code for ProblemCode {
+    const OTHER: Self = Self::Other;
+    const ALL: &'static [Self] = &Self::EVERY;
+    fn as_str(self) -> &'static str {
+        // The enum's own, which callers have without this trait.
+        self.as_str()
+    }
+}
+
 codes! {
     /// Plan notes: holt-json.md's "Notes".
-    NoteCode {
+    pub enum NoteCode {
         TargetBigger => "target_bigger",
         TargetUnread => "target_unread",
         FitChange => "fit_change",
@@ -161,101 +169,60 @@ codes! {
     }
 }
 
-/// Why a candidate disk can never be a target (holt-json.md, the plan's
-/// `candidates[].refused`): its code, beside the text.  A held disk or one
-/// that isn't blank isn't refused (`erase_needed` says so), nor one of
-/// another size (`sizes`).  A reader refuses the disk on a code it doesn't
-/// know.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefusalCode {
-    BootDisk,
-    RunningRoot,
-    InUse,
-    UseUnknown,
-    BackupDrive,
-    ReadOnly,
-    SectorSize,
-    Bystander,
+impl Code for NoteCode {
+    const OTHER: Self = Self::Other;
+    const ALL: &'static [Self] = &Self::EVERY;
+    fn as_str(self) -> &'static str {
+        // The enum's own, as above.
+        self.as_str()
+    }
+}
+
+codes! {
+    /// Why a candidate disk can never be a target (holt-json.md, the plan's
+    /// `candidates[].refused`): its code, beside the text.  A held disk or one
+    /// that isn't blank isn't refused (`erase_needed` says so), nor one of
+    /// another size (`sizes`).  A reader refuses the disk on a code it doesn't
+    /// know.
+    pub enum RefusalCode {
+        BootDisk => "boot_disk",
+        RunningRoot => "running_root",
+        InUse => "in_use",
+        UseUnknown => "use_unknown",
+        BackupDrive => "backup_drive",
+        ReadOnly => "read_only",
+        SectorSize => "sector_size",
+        Bystander => "bystander",
+    }
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 8] = [
-        Self::BootDisk,
-        Self::RunningRoot,
-        Self::InUse,
-        Self::UseUnknown,
-        Self::BackupDrive,
-        Self::ReadOnly,
-        Self::SectorSize,
-        Self::Bystander,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BootDisk => "boot_disk",
-            Self::RunningRoot => "running_root",
-            Self::InUse => "in_use",
-            Self::UseUnknown => "use_unknown",
-            Self::BackupDrive => "backup_drive",
-            Self::ReadOnly => "read_only",
-            Self::SectorSize => "sector_size",
-            Self::Bystander => "bystander",
-        }
-    }
+    pub const ALL: [Self; 8] = Self::EVERY;
 }
 
-/// Why a writing run failed (holt-json.md, "Failures": the `failed`
-/// event's `code`, exit 1; `internal` a panic, exit 101).  A reader gives
-/// a code it doesn't know the general help text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FailureCode {
-    CmdFailed,
-    WrongPassphrase,
-    ArchiverFailed,
-    EfiVars,
-    ReadbackFailed,
-    NotDoneAfter,
-    NoRestoredTree,
-    CommitRefused,
-    WriteFailed,
-    /// The live system is restored, and not all of its btrfs snapshots.
-    SnapshotsFailed,
-    LockHeld,
-    Internal,
+codes! {
+    /// Why a writing run failed (holt-json.md, "Failures": the `failed`
+    /// event's `code`, exit 1; `internal` a panic, exit 101).  A reader gives
+    /// a code it doesn't know the general help text.
+    pub enum FailureCode {
+        CmdFailed => "cmd_failed",
+        WrongPassphrase => "wrong_passphrase",
+        ArchiverFailed => "archiver_failed",
+        EfiVars => "efi_vars",
+        ReadbackFailed => "readback_failed",
+        NotDoneAfter => "not_done_after",
+        NoRestoredTree => "no_restored_tree",
+        CommitRefused => "commit_refused",
+        WriteFailed => "write_failed",
+        /// The live system is restored, and not all of its btrfs snapshots.
+        SnapshotsFailed => "snapshots_failed",
+        LockHeld => "lock_held",
+        Internal => "internal",
+    }
 }
 
 impl FailureCode {
-    pub const ALL: [Self; 12] = [
-        Self::CmdFailed,
-        Self::WrongPassphrase,
-        Self::ArchiverFailed,
-        Self::EfiVars,
-        Self::ReadbackFailed,
-        Self::NotDoneAfter,
-        Self::NoRestoredTree,
-        Self::CommitRefused,
-        Self::WriteFailed,
-        Self::SnapshotsFailed,
-        Self::LockHeld,
-        Self::Internal,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CmdFailed => "cmd_failed",
-            Self::WrongPassphrase => "wrong_passphrase",
-            Self::ArchiverFailed => "archiver_failed",
-            Self::EfiVars => "efi_vars",
-            Self::ReadbackFailed => "readback_failed",
-            Self::NotDoneAfter => "not_done_after",
-            Self::NoRestoredTree => "no_restored_tree",
-            Self::CommitRefused => "commit_refused",
-            Self::WriteFailed => "write_failed",
-            Self::SnapshotsFailed => "snapshots_failed",
-            Self::LockHeld => "lock_held",
-            Self::Internal => "internal",
-        }
-    }
+    pub const ALL: [Self; 12] = Self::EVERY;
 }
 
 /// `fit_refused`'s `reason` (holt-json.md's table): why fit can't change
@@ -669,9 +636,21 @@ mod tests {
             include_str!("../source/mod.rs"),
             include_str!("../source/open.rs"),
         ] {
-            let calls = ["refuse(", "refuse_dev(", "must(", "twice(", "mount_at(", "code: ", "\"code\", "];
+            let calls = [
+                "refuse(",
+                "refuse_dev(",
+                "must(",
+                "twice(",
+                "mount_at(",
+                "code: ",
+                "\"code\", ",
+            ];
             for x in calls.iter().flat_map(|c| src.split(c).skip(1)) {
-                let Some((code, _)) = x.trim_start().strip_prefix('"').and_then(|x| x.split_once('"')) else {
+                let Some((code, _)) = x
+                    .trim_start()
+                    .strip_prefix('"')
+                    .and_then(|x| x.split_once('"'))
+                else {
                     continue;
                 };
                 assert!(
@@ -682,7 +661,10 @@ mod tests {
             }
         }
         for c in ["zimaos", "lvm_failed", "state_unreadable", "btrfs_copies"] {
-            assert!(seen.contains(&c), "{c} isn't found in holt/src/source: {seen:?}");
+            assert!(
+                seen.contains(&c),
+                "{c} isn't found in holt/src/source: {seen:?}"
+            );
         }
     }
 

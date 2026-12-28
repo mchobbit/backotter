@@ -53,7 +53,8 @@ fn no_media() -> Stop {
     failed("internal", "this host has no sticks to look for")
 }
 
-/// The one stick ASK leads to at LEVEL, or why none.
+/// The one stick ASK leads to at LEVEL, or why none.  The disks that
+/// couldn't be read are said first, whatever comes of it.
 ///
 /// # Errors
 ///
@@ -65,76 +66,68 @@ pub fn pick(
     level: Level,
     say: &mut dyn FnMut(&str),
 ) -> Result<Stick, Stop> {
-    let f = find::find(m, ask, level);
-    for l in &f.unreadable {
-        say(l);
+    // autorewritten
+    let found = find::find(m, ask, level);
+    for line in &found.unreadable {
+        say(line);
     }
-    match find::choose(&f, ask.stick.as_deref()) {
-        Choice::One(s) => match &s.refused {
-            None => Ok(s.clone()),
-            Some(r) => Err(Stop::new(Exit::Refused, r.code, r.why.clone())),
+    let refused = |r: &find::Refusal| Stop::new(Exit::Refused, r.code, r.why.clone());
+    match find::choose(&found, ask.stick.as_deref()) {
+        Choice::One(stick) => match &stick.refused {
+            None => Ok(stick.clone()),
+            Some(r) => Err(refused(r)),
         },
-        Choice::Several(v) => Err(Stop::new(
+        Choice::Several(sticks) => Err(Stop::new(
             Exit::Usage,
             "several_sticks",
             format!(
                 "{} rescue sticks are plugged in: {}; choose one with --stick ID",
-                v.len(),
-                find::listed(&v)
+                sticks.len(),
+                find::listed(&sticks)
             ),
         )),
-        Choice::Unnamed if f.sticks.is_empty() && f.unreadable.is_empty() => Err(Stop::new(
-            Exit::Deferred,
-            "no_stick",
-            "no BackOtter rescue stick is plugged in",
-        )),
-        Choice::Unnamed if f.sticks.is_empty() => Err(unreadable(&f)),
+        // No stick at all, whether one was named or not.
+        Choice::Unnamed | Choice::None if found.sticks.is_empty() => {
+            Err(no_stick(&found.unreadable))
+        }
         Choice::Unnamed => Err(Stop::new(
             Exit::Usage,
             "no_such_stick",
             format!(
                 "no rescue stick plugged in is {}; plugged in: {}",
-                ask.stick.as_deref().unwrap_or(""),
-                if f.sticks.is_empty() {
-                    "none".to_string()
-                } else {
-                    find::listed(&f.sticks.iter().collect::<Vec<_>>())
-                }
+                ask.stick.as_deref().unwrap_or_default(),
+                find::listed(&found.sticks.iter().collect::<Vec<_>>())
             ),
         )),
-        Choice::None => match f.sticks.as_slice() {
-            [] if !f.unreadable.is_empty() => Err(unreadable(&f)),
-            [] => Err(Stop::new(
-                Exit::Deferred,
-                "no_stick",
-                "no BackOtter rescue stick is plugged in",
-            )),
-            [s] => {
-                let r = s.refused.clone().unwrap_or_else(|| find::Refusal {
-                    code: "internal",
-                    why: String::new(),
-                });
-                Err(Stop::new(Exit::Refused, r.code, r.why))
+        Choice::None => {
+            let refusals = found.sticks.iter().filter_map(|s| s.refused.as_ref());
+            match refusals.collect::<Vec<_>>().as_slice() {
+                [only] => Err(refused(only)),
+                several => {
+                    let whys: Vec<&str> = several.iter().map(|r| r.why.as_str()).collect();
+                    Err(Stop::new(Exit::Refused, "stick_refused", whys.join("; ")))
+                }
             }
-            many => Err(Stop::new(
-                Exit::Refused,
-                "stick_refused",
-                many.iter()
-                    .filter_map(|s| s.refused.as_ref().map(|r| r.why.clone()))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )),
-        },
+        }
     }
 }
 
-/// No stick passes, and some disk's partition 1 or marker couldn't be
-/// read (each said already): exit 3, not "none plugged in".
-fn unreadable(f: &find::Finding) -> Stop {
+/// No stick found.  With UNREADABLE disks (partition 1 or its marker
+/// couldn't be read) one of them may be it: refused (3), not "none plugged
+/// in" (4).
+fn no_stick(unreadable: &[String]) -> Stop {
+    // autorewritten
+    if unreadable.is_empty() {
+        return Stop::new(
+            Exit::Deferred,
+            "no_stick",
+            "no BackOtter rescue stick is plugged in",
+        );
+    }
     Stop::new(
         Exit::Refused,
         "unreadable",
-        format!("no rescue stick could be used: {}", f.unreadable.join("; ")),
+        format!("no rescue stick could be used: {}", unreadable.join("; ")),
     )
 }
 

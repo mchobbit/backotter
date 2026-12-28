@@ -5,8 +5,9 @@
 //!
 //! `dump` records `os.machine` (`uname -m`: `x86_64`, aarch64) and, on UEFI,
 //! `firmware.efi_arch` (UEFI's own name for the firmware: x64, ia32, aa64).
-//! A dump without `os.machine` (one made before A3) is of `os.architecture`,
-//! the dumping binary's own (`x86_64` in every such dump), or else `x86_64`.
+//! A dump made before A3 has no `os.machine`: its machine is
+//! `os.architecture`, the dumping binary's own (`x86_64` in every such dump),
+//! or else `x86_64`.
 //!
 //! `load` refuses a dump of another architecture than the rescue system it
 //! runs on (`check_load`), before it plans, reads or writes any disk.  The
@@ -15,10 +16,10 @@
 //! (docs/design/tinyhat.md, TH9); bko-holt has no 32-bit build.
 //!
 //! Every boot path reads its names from `Names`, one row an architecture,
-//! instead of naming x64 files itself: `x86_64`'s row is the names bko-holt
-//! used before A3, unchanged, so nothing an `x86_64` system dumps or loads
-//! changes.  ARM64 boots by UEFI only: its row has no BIOS platform and no
-//! BIOS packages.
+//! and names no x64 file itself.  `x86_64`'s row is the names bko-holt used
+//! before A3, unchanged, so an `x86_64` system dumps and loads as it did.
+//! ARM64 boots by UEFI only: its row has no BIOS platform and no BIOS
+//! packages.
 
 use crate::json::Value;
 use crate::sys::Sys;
@@ -32,7 +33,7 @@ pub(crate) enum Arch {
 /// One architecture's names.
 #[derive(Debug)]
 pub(crate) struct Names {
-    /// Which it is: the tests hold the names to `Arch::parse` with it.
+    /// Whose row it is: the tests hold the names to `Arch::parse` with it.
     #[cfg(test)]
     pub arch: Arch,
     /// `uname -m`'s name.
@@ -72,8 +73,8 @@ pub(crate) struct Names {
     pub last_resort_packages: &'static [(&'static str, &'static str)],
 }
 
-/// `x86_64`: the names bko-holt has always used (grub-efi-arm64 is in its
-/// UEFI GRUB list as it was before A3).
+/// `x86_64`: the names bko-holt has always used (so grub-efi-arm64 is in its
+/// UEFI GRUB list, as it was before A3).
 pub(crate) const X86_64: Names = Names {
     #[cfg(test)]
     arch: Arch::X86_64,
@@ -97,9 +98,9 @@ pub(crate) const X86_64: Names = Names {
         "grub-efi-arm64",
         "grub-x86_64-efi",
         "grub2-efi-x64",
-        // Mageia's and PCLinuxOS's (only they have the name; their BIOS
-        // "grub2" is openSUSE's name too, so it isn't in grub_bios_packages;
-        // detect_loader names PCLinuxOS's).
+        // Mageia's and PCLinuxOS's: only they have the name, and
+        // detect_loader names PCLinuxOS's.  Their BIOS "grub2" is openSUSE's
+        // name too, so it isn't in grub_bios_packages.
         "grub2-efi",
     ],
     grub_bios_packages: &["grub-pc", "grub-i386-pc"],
@@ -145,8 +146,8 @@ pub(crate) const AARCH64: Names = Names {
 pub(crate) const ALL: [&Names; 2] = [&X86_64, &AARCH64];
 
 impl Arch {
-    /// From `uname -m`'s name (the BSDs' amd64 and arm64; illumos's i86pc,
-    /// which is 64-bit only), or Debian's.
+    /// From `uname -m`'s name (Linux's; the BSDs' amd64 and arm64;
+    /// illumos's i86pc, which is 64-bit only), or Debian's.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name.trim() {
             "x86_64" | "amd64" | "i86pc" => Some(Self::X86_64),
@@ -167,10 +168,9 @@ impl Names {
     /// The fallback path as a UEFI device path's file names it, upper case
     /// (`\EFI\BOOT\BOOTX64.EFI`).
     pub(crate) fn fallback_dp(&self) -> String {
-        format!(
-            "\\{}",
-            self.fallback.replace('/', "\\").to_ascii_uppercase()
-        )
+        format!("/{}", self.fallback)
+            .replace('/', "\\")
+            .to_ascii_uppercase()
     }
 }
 

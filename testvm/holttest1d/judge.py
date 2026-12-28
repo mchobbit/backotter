@@ -4665,6 +4665,86 @@ def slackware_mkinitrd_reformat(line, frm, to):
     return " ".join(w)
 
 
+# t2-only: reformat-*
+# (A block of its own, run before reformat_expect: judge.py keys every HoltTest2
+# and BackShot2 cell, and this re-keys the +reformat cells only.  A BackShot2 case
+# with --reformat runs it too, though its key doesn't hold it.  What
+# reformat_expect itself does with a cut label then finds nothing left to cut.)
+# reformat.rs's new_label: the longest label each type takes, in bytes of UTF-8.
+REFORMAT_LABEL_MAX = {"xfs": 12, "ext4": 16}
+
+
+def reformat_label(label, to):
+    """reformat.rs's cut_label: LABEL's characters that fit whole in TO's limit."""
+    return label.encode()[:REFORMAT_LABEL_MAX.get(to, 255)].decode(errors="ignore")
+
+
+def udev_label(label):
+    """rewrite.rs's udev_escape: LABEL as udev's by-label link has it."""
+    return "".join(c if not c.isascii() or c.isalnum() or c in "#+-.:=@_" else f"\\x{ord(c):02x}" for c in label)
+
+
+def names_label(spec, label):
+    """rewrite.rs's names_cut_label: whether SPEC is LABEL=LABEL, quoted or not, or its by-label link."""
+    if spec.startswith("LABEL="):
+        v = spec[len("LABEL="):]
+        return (v[1:-1] if len(v) > 1 and v[0] == v[-1] == '"' else v) == label
+    link = "/dev/disk/by-label/"
+    return spec.startswith(link) and spec[len(link):] in (label, udev_label(label))
+
+
+def reformat_cut_labels(src, reforms):
+    """SRC's dump with each label that a --reformat (MOUNT, TYPE) of REFORMS
+    cuts as load cuts it, in the filesystem's record and udev's by-label
+    links; fstab and the root's command lines, where they named it by the old
+    label, name it by its UUID (rewrite.rs).  Notes."""
+    notes, st = [], src.get("storage") or {}
+    for mount, to in reforms:
+        entry = next((e for e in st.get("fstab") or [] if e.get("file") == mount), None) or {}
+        dev = entry.get("resolves_to")
+        c = next((d["content"] for d in _dicts(st) if dev and d.get("name") == dev and isinstance(d.get("content"), dict)), {})
+        old, uuid = c.get("label"), c.get("uuid")
+        if not uuid or not isinstance(old, str) or reformat_label(old, to) == old:
+            continue
+        # (The dump drops a label's spaces at the end: bytes.rs label.)
+        cut = reformat_label(old, to).rstrip(" ")
+        was, now = f"/by-label/{udev_label(old)}", f"/by-label/{udev_label(cut)}"
+        for d in _dicts(st):
+            c = d.get("content")
+            if isinstance(c, dict) and c.get("uuid") == uuid and c.get("type") in REFORMAT_TYPES + ("ext2", "ext3"):
+                c["label"] = cut or None
+                if isinstance(d.get("links"), list):
+                    d["links"] = [x[: -len(was)] + now if isinstance(x, str) and x.endswith(was) else x for x in d["links"]]
+        notes.append(f"--reformat {mount}={to}: the label {old!r} cut to {cut!r}, {to}'s limit")
+        if names_label(entry.get("spec") or "", old):
+            entry["spec"] = f"UUID={uuid}"
+            entry.pop("ambiguous", None)    # (another filesystem had the label too: none has the UUID)
+            notes.append(f"--reformat {mount}={to}: fstab names it by UUID={uuid}, not by the label that is cut")
+        if mount != "/":
+            continue
+
+        def line(ln):
+            words = ln.split()
+            new = [f"root=UUID={uuid}" if w.startswith("root=") and names_label(w[len("root="):], old) else w for w in words]
+            return ln if new == words else ln[: len(ln) - len(ln.lstrip())] + " ".join(new) + ln[len(ln.rstrip()):]
+
+        def walk(v):
+            if isinstance(v, str):
+                return "\n".join(map(line, v.split("\n"))) if "root=" in v else v
+            if isinstance(v, list):
+                return [walk(x) for x in v]
+            return {k: walk(x) for k, x in v.items()} if isinstance(v, dict) else v
+        boot = walk(src.get("boot") or {})
+        words = (boot.get("cmdline") or {}).get("storage")
+        if isinstance(words, dict) and names_label(str(words.get("root") or ""), old):
+            words["root"] = f"UUID={uuid}"
+        if boot != (src.get("boot") or {}):
+            src["boot"] = boot
+            notes.append(f"--reformat {mount}={to}: the kernel command lines name it by root=UUID={uuid}, not by the label that is cut")
+    return notes
+
+
+# t2-only-end
 def reformat_expect(src, dst, reforms):
     """SRC's dump edited into what each --reformat (MOUNT, TYPE) of REFORMS
     predicts, and the fields it can't predict taken out of both: problems
@@ -6187,6 +6267,10 @@ def main():
         print(zv)
     tu_bad, tu_notes = transactional_judge(src, dst)
     so_bad, so_notes = steamos_dump_judge(src, dst, preboot, disk)
+# t2-only: reformat-*
+    for x in reformat_cut_labels(src, reforms):
+        print(x)
+# t2-only-end
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])
     made_src, made_uuid_src = lvcreate_made(src)
     made_dst, made_uuid_dst = lvcreate_made(dst)

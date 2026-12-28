@@ -537,8 +537,10 @@ the restore.  Fixed:
 - **judge.py `--reformat MOUNT=TYPE`**, both forms, which ht1.sh passes from
   `HT_REFORMAT`.  The dump form (`reformat_expect`) edits the source's dump
   into what load predicts, as reformat.rs and rewrite.rs work it out: the
-  filesystem's record compared by type, UUID, usage and label only (XFS's
-  label cut to 12 bytes); its btrfs record gone; every other fstab mount of
+  filesystem's record compared by type, UUID, usage and label only (a label
+  too long for the new type cut as load cuts it, in udev's by-label links
+  too, and fstab's `LABEL=` and the root's `root=LABEL=` by the UUID:
+  `reformat_cut_labels`); its btrfs record gone; every other fstab mount of
   it folded (fstab, mounts, `mounted_at`, backup sources); MOUNT's fstab entry
   with the new type, the generic options and the pass (1 for an ext4 `/`, 2
   for another ext4, else 0); its mounts' root `/`; and for `/`, every kernel

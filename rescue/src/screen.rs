@@ -31,7 +31,12 @@ pub const COLS: u16 = 80;
 /// question 6 in the plan).
 pub const BACKGROUND: Attr = Attr::colours(Colour::White, Colour::Blue);
 pub const DIALOG: Attr = Attr::colours(Colour::Black, Colour::White);
-pub const SHADOW: Attr = Attr { fg: None, bg: Some(Colour::Black), bold: false, reverse: false };
+pub const SHADOW: Attr = Attr {
+    fg: None,
+    bg: Some(Colour::Black),
+    bold: false,
+    reverse: false,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ch {
@@ -48,7 +53,10 @@ pub struct Cell {
 
 impl Cell {
     pub const fn blank(attr: Attr) -> Cell {
-        Cell { ch: Ch::Text(' '), attr }
+        Cell {
+            ch: Ch::Text(' '),
+            attr,
+        }
     }
 }
 
@@ -59,13 +67,19 @@ impl Cell {
 pub struct Canvas {
     rows: u16,
     cols: u16,
+    /// Row by row.
     cells: Vec<Cell>,
     pub cursor: Option<(u16, u16)>,
 }
 
 impl Canvas {
     pub fn new(rows: u16, cols: u16, attr: Attr) -> Canvas {
-        Canvas { rows, cols, cells: vec![Cell::blank(attr); usize::from(rows) * usize::from(cols)], cursor: None }
+        Canvas {
+            rows,
+            cols,
+            cells: vec![Cell::blank(attr); usize::from(rows) * usize::from(cols)],
+            cursor: None,
+        }
     }
 
     /// The 80x24 canvas, all background.
@@ -81,38 +95,43 @@ impl Canvas {
         self.cols
     }
 
+    /// Where a cell is in `cells`; None off the edge.
     fn idx(&self, row: u16, col: u16) -> Option<usize> {
-        (row < self.rows && col < self.cols).then(|| usize::from(row) * usize::from(self.cols) + usize::from(col))
+        (row < self.rows && col < self.cols)
+            .then(|| usize::from(row) * usize::from(self.cols) + usize::from(col))
     }
 
     pub fn get(&self, row: u16, col: u16) -> Option<Cell> {
         self.idx(row, col).map(|i| self.cells[i])
     }
 
-    fn set(&mut self, row: u16, col: u16, c: Cell) {
+    fn set(&mut self, row: u16, col: u16, ch: Ch, attr: Attr) {
         if let Some(i) = self.idx(row, col) {
-            self.cells[i] = c;
+            self.cells[i] = Cell { ch, attr };
+        }
+    }
+
+    /// The same character or line glyph over `h` rows and `w` columns.
+    fn draw(&mut self, row: u16, col: u16, h: u16, w: u16, ch: Ch, attr: Attr) {
+        for r in row..row.saturating_add(h) {
+            for c in col..col.saturating_add(w) {
+                self.set(r, c, ch, attr);
+            }
         }
     }
 
     /// Spaces over `h` rows and `w` columns.
     pub fn fill(&mut self, row: u16, col: u16, h: u16, w: u16, attr: Attr) {
-        for r in row..row.saturating_add(h) {
-            for c in col..col.saturating_add(w) {
-                self.set(r, c, Cell::blank(attr));
-            }
-        }
+        self.draw(row, col, h, w, Ch::Text(' '), attr);
     }
 
     /// Text at (`row`, `col`), up to its first newline (the rest is
-    /// another line, the caller's to place).  Returns the cells written.
+    /// another line, the caller's to place).  Returns the cells written,
+    /// counted off the bottom edge too.
     pub fn text(&mut self, row: u16, col: u16, t: &Clean, attr: Attr) -> u16 {
-        let mut n = 0u16;
-        for ch in t.chars().take_while(|&c| c != '\n') {
-            if col.saturating_add(n) >= self.cols {
-                break;
-            }
-            self.set(row, col + n, Cell { ch: Ch::Text(ch), attr });
+        let mut n = 0;
+        for (c, ch) in (col..self.cols).zip(t.chars().take_while(|&ch| ch != '\n')) {
+            self.set(row, c, Ch::Text(ch), attr);
             n += 1;
         }
         n
@@ -122,41 +141,40 @@ impl Canvas {
     pub fn text_in(&mut self, row: u16, col: u16, w: u16, t: &Clean, attr: Attr) {
         let first = t.lines().into_iter().next().unwrap_or_default();
         let n = self.text(row, col, &first.truncate(usize::from(w)), attr);
-        self.fill(row, col.saturating_add(n), 1, w - n.min(w), attr);
+        self.fill(row, col + n, 1, w - n, attr);
     }
 
     /// `n` line glyphs across.
     pub fn hline(&mut self, row: u16, col: u16, n: u16, g: Glyph, attr: Attr) {
-        for c in col..col.saturating_add(n) {
-            self.set(row, c, Cell { ch: Ch::Line(g), attr });
-        }
+        self.draw(row, col, 1, n, Ch::Line(g), attr);
     }
 
     /// `n` line glyphs down.
     pub fn vline(&mut self, row: u16, col: u16, n: u16, g: Glyph, attr: Attr) {
-        for r in row..row.saturating_add(n) {
-            self.set(r, col, Cell { ch: Ch::Line(g), attr });
-        }
+        self.draw(row, col, n, 1, Ch::Line(g), attr);
     }
 
     pub fn glyph(&mut self, row: u16, col: u16, g: Glyph, attr: Attr) {
-        self.set(row, col, Cell { ch: Ch::Line(g), attr });
+        self.set(row, col, Ch::Line(g), attr);
     }
 
-    /// A box `h` x `w` with its inside blank, all in `attr`.
+    /// A box `h` x `w` with its inside blank, all in `attr`.  Nothing is
+    /// drawn when it is too small for its four corners.
     pub fn frame(&mut self, row: u16, col: u16, h: u16, w: u16, attr: Attr) {
+        // autorewritten
         if h < 2 || w < 2 {
             return;
         }
-        self.fill(row + 1, col + 1, h - 2, w - 2, attr);
+        let (bottom, right) = (row + h - 1, col + w - 1);
         self.glyph(row, col, Glyph::TopLeft, attr);
         self.hline(row, col + 1, w - 2, Glyph::Horiz, attr);
-        self.glyph(row, col + w - 1, Glyph::TopRight, attr);
+        self.glyph(row, right, Glyph::TopRight, attr);
         self.vline(row + 1, col, h - 2, Glyph::Vert, attr);
-        self.vline(row + 1, col + w - 1, h - 2, Glyph::Vert, attr);
-        self.glyph(row + h - 1, col, Glyph::BottomLeft, attr);
-        self.hline(row + h - 1, col + 1, w - 2, Glyph::Horiz, attr);
-        self.glyph(row + h - 1, col + w - 1, Glyph::BottomRight, attr);
+        self.fill(row + 1, col + 1, h - 2, w - 2, attr);
+        self.vline(row + 1, right, h - 2, Glyph::Vert, attr);
+        self.glyph(bottom, col, Glyph::BottomLeft, attr);
+        self.hline(bottom, col + 1, w - 2, Glyph::Horiz, attr);
+        self.glyph(bottom, right, Glyph::BottomRight, attr);
     }
 
     /// New attributes over an area, the glyphs kept: a shadow, or focus
@@ -184,7 +202,17 @@ impl Canvas {
     /// a blank line, one line per row of attribute letters (as sent: no
     /// colours in mono), a blank line, and a legend of the letters used.
     pub fn dump(&self, lines: Lines, colour: bool) -> String {
-        let eff = |a: Attr| if colour { a } else { Attr { fg: None, bg: None, ..a } };
+        let eff = |a: Attr| {
+            if colour {
+                a
+            } else {
+                Attr {
+                    fg: None,
+                    bg: None,
+                    ..a
+                }
+            }
+        };
         let mut s = String::new();
         for r in 0..self.rows {
             for c in 0..self.cols {
@@ -202,7 +230,8 @@ impl Canvas {
         let mut others: Vec<Attr> = Vec::new();
         for r in 0..self.rows {
             for c in 0..self.cols {
-                let a = eff(self.cells[usize::from(r) * usize::from(self.cols) + usize::from(c)].attr);
+                let a =
+                    eff(self.cells[usize::from(r) * usize::from(self.cols) + usize::from(c)].attr);
                 let l = match LETTERS.iter().find(|(x, _)| *x == a) {
                     Some((_, l)) => *l,
                     None => {
@@ -235,13 +264,25 @@ const LETTERS: &[(Attr, char)] = &[
     (Attr::PLAIN, 'p'),
     (Attr::PLAIN.focus(), 'P'),
     (Attr::PLAIN.reverse(), 'R'),
-    (Attr { bold: true, ..Attr::PLAIN }, 'o'),
+    (
+        Attr {
+            bold: true,
+            ..Attr::PLAIN
+        },
+        'o',
+    ),
     (BACKGROUND, 'b'),
     (BACKGROUND.focus(), 'B'),
     (DIALOG, 'd'),
     (DIALOG.focus(), 'D'),
     (DIALOG.reverse(), 'r'),
-    (Attr { bold: true, ..DIALOG }, 'h'),
+    (
+        Attr {
+            bold: true,
+            ..DIALOG
+        },
+        'h',
+    ),
     (SHADOW, 's'),
 ];
 
@@ -366,7 +407,10 @@ impl Screen {
     /// Where a canvas goes: centred, or at the top left when it doesn't
     /// fit (and is clipped).
     fn place(&self, c: &Canvas) -> (u16, u16) {
-        (self.term.rows.saturating_sub(c.rows) / 2, self.term.cols.saturating_sub(c.cols) / 2)
+        (
+            self.term.rows.saturating_sub(c.rows) / 2,
+            self.term.cols.saturating_sub(c.cols) / 2,
+        )
     }
 
     /// The terminal's last cell, from 1, which is never written.
@@ -392,7 +436,10 @@ impl Screen {
         // A space looks the same in any foreground and in bold: keep the
         // attributes the terminal has, when only those differ.
         let same_look = cell.ch == Ch::Text(' ')
-            && self.out.current().is_some_and(|c| c.bg == want.bg && c.reverse == want.reverse && !want.reverse);
+            && self
+                .out
+                .current()
+                .is_some_and(|c| c.bg == want.bg && c.reverse == want.reverse && !want.reverse);
         if !same_look {
             self.out.attr(want);
         }
@@ -415,7 +462,11 @@ impl Screen {
         }
         if !self.out.caps.hide_cursor {
             if let Some((r, c)) = want.cursor {
-                if r < want.rows && c < want.cols && top + r < self.term.rows && left + c < self.term.cols {
+                if r < want.rows
+                    && c < want.cols
+                    && top + r < self.term.rows
+                    && left + c < self.term.cols
+                {
                     self.goto(top + r + 1, left + c + 1);
                 }
             }
@@ -451,14 +502,21 @@ impl Screen {
             if !in_rows && cleared {
                 continue;
             }
-            let (from, to) = if cleared { (left, (left + want.cols).min(cols)) } else { (0, cols) };
+            let (from, to) = if cleared {
+                (left, (left + want.cols).min(cols))
+            } else {
+                (0, cols)
+            };
             if from >= to {
                 continue;
             }
             self.goto(r + 1, from + 1);
             for c in from..to {
                 let in_cols = c >= left && c - left < want.cols;
-                let cell = match (in_rows && in_cols).then(|| want.get(r - top, c - left)).flatten() {
+                let cell = match (in_rows && in_cols)
+                    .then(|| want.get(r - top, c - left))
+                    .flatten()
+                {
                     Some(cell) => cell,
                     None => margin,
                 };
@@ -471,9 +529,12 @@ impl Screen {
     /// the same attributes as sent, or spaces with the same background
     /// and no reverse (a space shows no foreground and no bold).
     fn looks_same(&self, a: Option<Cell>, b: Option<Cell>) -> bool {
-        let (Some(a), Some(b)) = (a, b) else { return a == b };
+        let (Some(a), Some(b)) = (a, b) else {
+            return a == b;
+        };
         let (x, y) = (self.out.effective(a.attr), self.out.effective(b.attr));
-        a.ch == b.ch && (x == y || (a.ch == Ch::Text(' ') && x.bg == y.bg && !x.reverse && !y.reverse))
+        a.ch == b.ch
+            && (x == y || (a.ch == Ch::Text(' ') && x.bg == y.bg && !x.reverse && !y.reverse))
     }
 
     fn diff_frame(&mut self, old: &Canvas, want: &Canvas, top: u16, left: u16) {
@@ -520,7 +581,11 @@ mod tests {
     use super::*;
     use crate::testkit::{Checker, Rules};
 
-    const S80: Size = Size { rows: 24, cols: 80, assumed: false };
+    const S80: Size = Size {
+        rows: 24,
+        cols: 80,
+        assumed: false,
+    };
 
     fn ours(s: &str) -> Clean {
         Clean::ours(s)
@@ -562,13 +627,22 @@ mod tests {
         c.recolour(1, 4, 1, 1, Attr::colours(Colour::Red, Colour::Green));
         c.recolour(0, 5, 2, 1, SHADOW);
         let d = c.dump(Lines::Ascii, true);
-        assert_eq!(d, "+--+  \n+--+  \n\nddddDs\ndddd0s\n\n0 0;31;42\nD 0;1;7;30;47\nd 0;30;47\ns 0;40\n");
+        assert_eq!(
+            d,
+            "+--+  \n+--+  \n\nddddDs\ndddd0s\n\n0 0;31;42\nD 0;1;7;30;47\nd 0;30;47\ns 0;40\n"
+        );
         let mono = c.dump(Lines::Ascii, false);
-        assert!(mono.contains("\nppppPp\npppppp\n") && mono.ends_with("P 0;1;7\np 0\n"), "{mono}");
+        assert!(
+            mono.contains("\nppppPp\npppppp\n") && mono.ends_with("P 0;1;7\np 0\n"),
+            "{mono}"
+        );
         // The shadow: one column right and one row down.
         let mut c = Canvas::new(4, 6, BACKGROUND);
         c.shadow(0, 0, 2, 4);
-        assert!(c.dump(Lines::Ascii, true).contains("\nbbbbbb\nbbbbsb\nbssssb\nbbbbbb\n"));
+        assert!(
+            c.dump(Lines::Ascii, true)
+                .contains("\nbbbbbb\nbbbbsb\nbssssb\nbbbbbb\n")
+        );
     }
 
     #[test]
@@ -604,7 +678,13 @@ mod tests {
             let mut s = Screen::new(Lines::Utf8, true, caps, S80);
             let c = Canvas::standard();
             let f = s.frame(&c);
-            let mut ck = Checker::new(Rules { lines: Lines::Utf8, colour: true, caps, rows: 24, cols: 80 });
+            let mut ck = Checker::new(Rules {
+                lines: Lines::Utf8,
+                colour: true,
+                caps,
+                rows: 24,
+                cols: 80,
+            });
             ck.feed(&f);
             assert_eq!(ck.result(), Ok(()));
             assert_eq!(ck.cells, 24 * 80 - 1);
@@ -625,13 +705,22 @@ mod tests {
     fn the_first_frame_empties_the_last_cell() {
         for caps in [Caps::ALL, Caps::NONE] {
             let mut s = Screen::new(Lines::Utf8, true, caps, S80);
-            let mut ck = Checker::new(Rules { lines: Lines::Utf8, colour: true, caps, rows: 24, cols: 80 });
+            let mut ck = Checker::new(Rules {
+                lines: Lines::Utf8,
+                colour: true,
+                caps,
+                rows: 24,
+                cols: 80,
+            });
             ck.foreign('#', false);
             ck.feed(&s.frame(&Canvas::standard()));
             assert_eq!(ck.result(), Ok(()));
             let last = ck.shown(24, 80).map(|(ch, _)| ch);
             assert_eq!(last, Some(if caps.clear { ' ' } else { '#' }), "{caps:?}");
-            assert_eq!(ck.shown(24, 79).map(|(ch, a)| (ch, a.bg)), Some((' ', BACKGROUND.bg)));
+            assert_eq!(
+                ck.shown(24, 79).map(|(ch, a)| (ch, a.bg)),
+                Some((' ', BACKGROUND.bg))
+            );
         }
     }
 
@@ -646,13 +735,25 @@ mod tests {
         let f = s.frame(&c);
         let off = f.windows(3).position(|w| w == b"\x1b(B");
         let text = f.iter().position(|&b| b == b'a');
-        assert!(off.is_some() && off < text, "ESC ( B before the first letter");
-        let mut ck = Checker::new(Rules { lines: Lines::Dec, colour: true, caps: Caps::ALL, rows: 24, cols: 80 });
+        assert!(
+            off.is_some() && off < text,
+            "ESC ( B before the first letter"
+        );
+        let mut ck = Checker::new(Rules {
+            lines: Lines::Dec,
+            colour: true,
+            caps: Caps::ALL,
+            rows: 24,
+            cols: 80,
+        });
         ck.foreign('q', true);
         ck.feed(&f);
         assert_eq!(ck.result(), Ok(()));
         assert_eq!(ck.shown(1, 1), Some(('a', BACKGROUND)));
-        assert_eq!(ck.shown(3, 3).map(|(ch, _)| ch), Some(Glyph::TopLeft.utf8()));
+        assert_eq!(
+            ck.shown(3, 3).map(|(ch, _)| ch),
+            Some(Glyph::TopLeft.utf8())
+        );
         // A full redraw sends it again.
         s.invalidate();
         assert!(s.frame(&c).starts_with(b"\x1b(B"));
@@ -669,26 +770,42 @@ mod tests {
         s.frame(&c);
         s.set_profile(Lines::Ascii, true, Caps::ALL);
         let f = s.frame(&c);
-        assert!(!f.windows(6).any(|w| w == b"\x1b[?25h"), "still hidden: not shown");
+        assert!(
+            !f.windows(6).any(|w| w == b"\x1b[?25h"),
+            "still hidden: not shown"
+        );
     }
 
     #[test]
     fn a_bigger_terminal_centres_the_canvas_in_the_background() {
-        let big = Size { rows: 30, cols: 100, assumed: false };
+        let big = Size {
+            rows: 30,
+            cols: 100,
+            assumed: false,
+        };
         let mut s = Screen::new(Lines::Utf8, true, Caps::ALL, big);
         let mut c = Canvas::standard();
         c.text(0, 0, &ours("T"), BACKGROUND);
         let f = s.frame(&c);
         let text = String::from_utf8_lossy(&f);
         assert!(text.contains("\x1b[4;1H"), "rows above written too");
-        assert!(text.contains(&format!("{}T", " ".repeat(10))), "the margin, then the canvas at column 11");
+        assert!(
+            text.contains(&format!("{}T", " ".repeat(10))),
+            "the margin, then the canvas at column 11"
+        );
         checked(&s, &[&f]);
         // In mono the margin is plain, so ESC [ 2 J clears it and only the
         // canvas is written.
         let mut s = Screen::new(Lines::Ascii, false, Caps::ALL, big);
         let f = s.frame(&c);
         assert!(f.windows(4).any(|w| w == b"\x1b[2J"));
-        let mut ck = Checker::new(Rules { lines: Lines::Ascii, colour: false, caps: Caps::ALL, rows: 30, cols: 100 });
+        let mut ck = Checker::new(Rules {
+            lines: Lines::Ascii,
+            colour: false,
+            caps: Caps::ALL,
+            rows: 30,
+            cols: 100,
+        });
         ck.feed(&f);
         assert_eq!((ck.result(), ck.cells), (Ok(()), 24 * 80));
     }
@@ -701,7 +818,11 @@ mod tests {
         assert!(s.frame(&c).is_empty());
         s.resize(S80);
         assert!(s.frame(&c).is_empty(), "the same size isn't a resize");
-        s.resize(Size { rows: 25, cols: 80, assumed: false });
+        s.resize(Size {
+            rows: 25,
+            cols: 80,
+            assumed: false,
+        });
         assert!(s.frame(&c).len() >= full);
         s.set_profile(Lines::Dec, true, Caps::ALL);
         assert!(s.frame(&c).len() >= full);
@@ -715,8 +836,20 @@ mod tests {
         let mut c = Canvas::standard();
         s.frame(&c);
         c.fill(2, 0, 1, 3, Attr::colours(Colour::Black, Colour::Blue));
-        c.fill(3, 0, 1, 3, Attr { bold: true, ..BACKGROUND });
-        assert!(s.frame(&c).is_empty(), "spaces in another foreground or bold look the same");
+        c.fill(
+            3,
+            0,
+            1,
+            3,
+            Attr {
+                bold: true,
+                ..BACKGROUND
+            },
+        );
+        assert!(
+            s.frame(&c).is_empty(),
+            "spaces in another foreground or bold look the same"
+        );
         c.text(2, 0, &ours("y"), Attr::colours(Colour::Black, Colour::Blue));
         assert_eq!(s.frame(&c), b"\x1b[3;1H\x1b[30my");
     }
@@ -729,7 +862,10 @@ mod tests {
         c.frame(1, 1, 3, 5, Attr::PLAIN);
         c.text(2, 2, &ours("a"), Attr::PLAIN);
         let f = s.frame(&c);
-        assert_eq!(String::from_utf8_lossy(&f), "\x1b[2;2H\x1b(0lqqqk\x1b[3;2Hx\x1b(Ba  \x1b(0x\x1b[4;2Hmqqqj\x1b(B");
+        assert_eq!(
+            String::from_utf8_lossy(&f),
+            "\x1b[2;2H\x1b(0lqqqk\x1b[3;2Hx\x1b(Ba  \x1b(0x\x1b[4;2Hmqqqj\x1b(B"
+        );
         checked(&s, &[&f]);
     }
 
@@ -748,7 +884,11 @@ mod tests {
 
     #[test]
     fn a_canvas_bigger_than_the_terminal_is_clipped() {
-        let small = Size { rows: 14, cols: 60, assumed: false };
+        let small = Size {
+            rows: 14,
+            cols: 60,
+            assumed: false,
+        };
         let mut s = Screen::new(Lines::Utf8, true, Caps::ALL, small);
         let mut c = Canvas::standard();
         let f = s.frame(&c);
@@ -760,7 +900,13 @@ mod tests {
         // The too-small notice is drawn at the terminal's own size.
         let notice = Canvas::new(small.rows, small.cols, BACKGROUND);
         let f = s.frame(&notice);
-        let mut ck = Checker::new(Rules { lines: Lines::Utf8, colour: true, caps: Caps::ALL, rows: 14, cols: 60 });
+        let mut ck = Checker::new(Rules {
+            lines: Lines::Utf8,
+            colour: true,
+            caps: Caps::ALL,
+            rows: 14,
+            cols: 60,
+        });
         ck.feed(&f);
         assert_eq!((ck.result(), ck.cells), (Ok(()), 14 * 60 - 1));
     }

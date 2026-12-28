@@ -1921,7 +1921,11 @@ fn newfs_msdos(dev: &str, c: &Value, fam: Option<Family>) -> Vec<String> {
         let fat32 = num(c, "fat_bits") == Some(32);
         for (k, f) in [("reserved_sectors", "-r"), ("fats", "-n"), ("root_entries", "-e")] {
             // (FAT32 has no fixed root directory: 0 entries.)
-            if let Some(n) = num(c, k).filter(|&n| n > 0 && !(fat32 && k == "root_entries")) {
+            // Nor does it take fewer than 3 reserved sectors for FAT32 ("too few
+            // reserved sectors (need 3 have 2)"), which would stop the restore
+            // after the erase: without -r it takes 32.
+            let least = if k == "reserved_sectors" && fat32 { 3 } else { 1 };
+            if let Some(n) = num(c, k).filter(|&n| n >= least && !(fat32 && k == "root_entries")) {
                 a.extend([f.into(), n.to_string()]);
             }
         }
@@ -3235,6 +3239,14 @@ mod tests {
             newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
             "newfs_msdos -F 32 -c 1 -r 32 -n 2 /dev/nda0p1"
         );
+        // What FreeBSD's refuses for FAT32 (15.2, on the X13), and what it takes.
+        for (n, r) in [(1, ""), (2, ""), (3, "-r 3 ")] {
+            let c = crate::json::parse(&format!(r#"{{"type": "vfat", "fat_bits": 32, "reserved_sectors": {n}, "fats": 2}}"#)).unwrap();
+            assert_eq!(
+                newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
+                format!("newfs_msdos -F 32 {r}-n 2 /dev/nda0p1")
+            );
+        }
     }
 
     /// The boot stage's word on an ESP no firmware would start: silent with

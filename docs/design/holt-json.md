@@ -2026,8 +2026,8 @@ empty), and these differences:
   (a mirror or raidz) is opened read-only as it is, with a note that starts
   with `WARNING: `.  Nothing of it is repaired.
 - `notes` also has the warnings that `dump --altroot` will give about fstab,
-  and a `WARNING: ` when the PC starts another boot environment the next time
-  only (`bectl activate -t`).
+  and a `WARNING: ` when the PC starts another boot environment or root the
+  next time only (`bectl activate -t`, `nextboot`).
 - `unmounted` is what isn't saved.  `partial` says whether data is missing
   from the backup because of it, so that the run ends PARTIAL.  `kind` is:
   - `dataset`: a ZFS dataset the PC doesn't mount at its start
@@ -2057,7 +2057,7 @@ empty), and these differences:
   properly), `disk_copies`, `pool_unreadable`, `pool_names`,
   `pool_features`, `missing_disk`, `pool_import_failed`, `not_read_only`,
   `name_unsafe`, `no_root`, `two_roots`, `root_elsewhere` (one of
-  the loader's files starts another one), `system_unknown`, `unsupported_system`,
+  the loader's files starts another one, or it can't be told), `system_unknown`, `unsupported_system`,
   `config_unreadable`, `fstab_device_missing`, `not_internal` (something of
   the PC is on a USB disk or a memory card, or a pool took a device there),
   `fs_unhandled`, `fstab_unsure` (`dump --altroot`'s own check of fstab),

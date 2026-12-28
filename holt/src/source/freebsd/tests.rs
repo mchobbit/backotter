@@ -63,8 +63,10 @@ struct Model {
     pools: Vec<(&'static str, &'static str)>,
     wants_force: bool,
     bootfs: &'static str,
-    /// (source, target, type, which mount it is).
+    /// (source, target, type, where what it hides is kept).
     mounts: RefCell<Vec<(String, String, String, u64)>>,
+    /// Sources that are another file system now, with another ID.
+    swapped: RefCell<Vec<String>>,
     imported: RefCell<Vec<(String, String)>>,
     calls: RefCell<Vec<String>>,
     lock_held: bool,
@@ -119,6 +121,14 @@ impl Model {
             .push((source.into(), target.into(), ty.into(), id));
     }
 
+    /// The file system's own ID, the same each time it is mounted.
+    fn fsid(&self, source: &str) -> u64 {
+        let sum = source
+            .bytes()
+            .fold(7, |n: u64, b| n * 31 % 1_000_003 + u64::from(b));
+        sum + u64::from(self.swapped.borrow().iter().any(|s| s == source))
+    }
+
     /// The kernel's mount table, taken apart as the real one.
     fn table(&self) -> Result<Vec<Mounted>, String> {
         let own = [
@@ -128,7 +138,7 @@ impl Model {
         let more = self.mounts.borrow();
         let more = more
             .iter()
-            .map(|(s, t, ty, id)| (&s[..], &t[..], &ty[..], *id));
+            .map(|(s, t, ty, _)| (&s[..], &t[..], &ty[..], self.fsid(s)));
         crate::fsstat::parse(&crate::fsstat::raw(
             &own.into_iter().chain(more).collect::<Vec<_>>(),
         ))
@@ -245,6 +255,9 @@ impl Model {
                 }
                 let fits = crate::fsstat::agreed(|| Some(t.clone()), || self.table());
                 fits.map_or_else(|| out_err(1, "no fit"), |t| Out::text(&t))
+            }
+            ["zfsbootcfg", "-z", _, "-n", "freebsd:nvstore", "-p"] => {
+                out_err(1, "zfsbootcfg: no such nvstore")
             }
             ["mount", "-t", ty, "-o", o, source, target] => {
                 assert!(o.split(',').any(|x| x == "ro"), "{line}");
@@ -554,6 +567,8 @@ impl Pc {
             ]
             .iter()
             .any(|s| c.starts_with(s))
+                || c == "kenv"
+                || c.starts_with("zfsbootcfg ") && c.ends_with(" -p") && !c.contains(" -v")
                 || c.starts_with("mount -t ") && c.contains(" -o ro")
                 || c.starts_with("zpool import ") && c.contains(" -o readonly=on ");
             assert!(ok, "{c}");
@@ -1592,6 +1607,167 @@ fn the_loader_starts_another_system() {
     let boot = files(&[("/loader.conf", "vfs.root.mountfrom=\"ufs:/dev/vtbd0p4\"\n")]);
     m.content.insert("/dev/vtbd0p1".into(), boot);
     Pc::new(m).refused("a /boot of its own", "root_elsewhere", "ufs:/dev/vtbd0p4");
+
+    // The loader's own variables for its root; the usual one is no other.
+    for k in ["rootdev", "currdev"] {
+        for (v, same) in [
+            ("zfs:zroot/ROOT/old:", false),
+            ("disk1p2:", false),
+            ("zfs:zroot/ROOT/default:", true),
+        ] {
+            let pc = zfs(&[("/boot/loader.conf.local", format!("{k}=\"{v}\"\n"))]);
+            if same {
+                pc.opened();
+            } else {
+                pc.refused(k, "root_elsewhere", &format!("{v} ({k} in"));
+            }
+        }
+    }
+    // Files that the usual ones name, and one that can't be followed.
+    let more = |f: &str| {
+        (
+            "/boot/loader.conf.local",
+            format!("loader_conf_files=\"{f}\"\n"),
+        )
+    };
+    zfs(&[more("/boot/mine"), ("/boot/mine", from(old))]).refused("more", "root_elsewhere", old);
+    zfs(&[more("/boot/x.lua"), ("/boot/x.lua", "x = 1".into())]).refused(
+        "lua",
+        "root_elsewhere",
+        "/boot/x.lua is a program",
+    );
+    // With vfs.root.mountfrom set, the other two don't count; the loader's
+    // own device may be named by its variable.
+    let boot = "currdev=\"zfs:bootpool:\"\n";
+    zfs(&[("/boot/loader.conf.local", format!("{boot}{}", from(own)))]).opened();
+    zfs(&[("/boot/loader.conf.local", boot.into())]).refused(
+        "bootpool",
+        "root_elsewhere",
+        "bootpool",
+    );
+    zfs(&[(
+        "/boot/loader.conf.local",
+        format!("rootdev=\"{own}:\"\n{}", from(old)),
+    )])
+    .refused("both", "root_elsewhere", old);
+    zfs(&[("/boot/loader.conf.local", "rootdev=\"${currdev}\"\n".into())]).opened();
+    // The kernel's own file in the root.
+    zfs(&[("/.mount.conf", format!("# mine\n.timeout 3\n{own} ro\n"))]).opened();
+    zfs(&[(
+        "/.mount.conf",
+        format!(".onfail continue\n{own}\n{old} ro\n"),
+    )])
+    .refused(
+        "/.mount.conf",
+        "root_elsewhere",
+        &format!("{old} ro in its /.mount.conf"),
+    );
+    zfs(&[("/.mount.conf", ".ask\n".into())]).refused(".ask", "root_elsewhere", "can't be told");
+
+    zfs(&[("/boot.config", "-D -S115200\n".into())]).opened();
+    zfs(&[("/boot.config", "zfs:zroot/ROOT/old:\n".into())]).refused(
+        "boot.config",
+        "root_elsewhere",
+        "/boot.config",
+    );
+}
+
+/// loader.efi's own file, on an EFI partition that fstab mounts or not.
+#[test]
+fn the_efi_partition_names_another_system() {
+    let pc = |mounted: bool, env: &str| {
+        let mut m = ufs_pc();
+        put(
+            &mut m.disks[0].image,
+            40,
+            &crate::probe::fat::sample::fat16(1000, 1, "EFI"),
+        );
+        let line = if mounted {
+            "/dev/vtbd0p1 /boot/efi msdosfs rw 2 2\n"
+        } else {
+            ""
+        };
+        m.content
+            .insert("/dev/vtbd0p3".into(), system(&format!("{UFS_FSTAB}{line}")));
+        m.content.insert(
+            "/dev/vtbd0p1".into(),
+            files(&[("/efi/freebsd/loader.env", env)]),
+        );
+        Pc::new(m)
+    };
+    for mounted in [true, false] {
+        pc(mounted, "boot_multicons=YES rootdev=disk1p2:\n").refused(
+            "loader.env",
+            "root_elsewhere",
+            "loader.env on /dev/vtbd0p1",
+        );
+        let own = pc(mounted, "boot_multicons=YES\nrootdev=ufs:/dev/vtbd0p3\n");
+        assert_eq!(own.opened().arr_at(&["notes"]).len(), 0);
+        assert_eq!(own.close().0, 0);
+        own.all_closed();
+        // The root by the loader's own name for it, as loader.efi(8) has it.
+        for v in ["disk0p3", "disk0p3:"] {
+            pc(mounted, &format!("rootdev={v}\n")).opened();
+        }
+        for (v, text) in [
+            (
+                "rootdev=disk0p2",
+                "starts the system from disk0p2 (rootdev in",
+            ),
+            ("rootdev=disk1p3:", "can't be told"),
+            ("rootdev=disk0:", "can't be told"),
+            ("uefi_rootdev=HD(3,GPT)", "can't be told"),
+        ] {
+            pc(mounted, v).refused(v, "root_elsewhere", text);
+        }
+    }
+    // It chooses which /boot is read, whatever vfs.root.mountfrom says there.
+    let from = "vfs.root.mountfrom=ufs:/dev/vtbd0p3";
+    pc(true, from).opened();
+    pc(true, &format!("{from} rootdev=disk0p2:")).refused("both", "root_elsewhere", "disk0p2");
+    // With two disks the loader's number doesn't say which one.
+    let mut two = ufs_pc();
+    two.disks.push(disk("vtbd1", gpt(2, &[(SWAP, 40, 2047)])));
+    let root = two.content.get_mut("/dev/vtbd0p3").unwrap();
+    root.push(("/boot/loader.conf".into(), "rootdev=\"disk0p3:\"\n".into()));
+    Pc::new(two).refused("two disks", "root_elsewhere", "can't be told");
+}
+
+/// nextboot(8): named, but only while it is still to come.
+#[test]
+fn another_system_for_one_start_is_named() {
+    let notes = |file: &str, store: &str| {
+        let mut m = zfs_pc();
+        let root = m.content.get_mut("zroot/ROOT/default").unwrap();
+        root.push(("/boot/nextboot.conf".into(), file.into()));
+        let ask = "zfsbootcfg -z zroot -n freebsd:nvstore -p";
+        m.answers.insert(ask.into(), Out::text(store));
+        let doc = Pc::new(m).opened();
+        let notes = doc.arr_at(&["notes"]);
+        notes
+            .iter()
+            .map(|n| n.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let old = "vfs.root.mountfrom=\"zfs:zroot/ROOT/old\"\n";
+    let yes = "nvlist version: 0\n\tnextboot_enable = YES\n";
+    let n = notes(old, yes);
+    assert!(n.len() == 1 && n[0].starts_with("WARNING: this PC is set to start another system the next time, and only then (nextboot: zfs:zroot/ROOT/old)"), "{n:?}");
+    assert_eq!(
+        notes(&format!("nextboot_enable=\"YES\"\n{old}"), "").len(),
+        1
+    );
+    for (file, store) in [
+        (old, "nvlist version: 0\n\tnextboot_enable = NO\n"),
+        (
+            "nextboot_enable=\"NO\" \nvfs.root.mountfrom=\"zfs:zroot/ROOT/old\"\n",
+            "",
+        ),
+        ("kernel=\"mine\"\n", yes),
+        ("vfs.root.mountfrom=\"zfs:zroot/ROOT/default\"\n", yes),
+    ] {
+        assert_eq!(notes(file, store).len(), 0, "{file} {store}");
+    }
 }
 
 /// A boot environment that starts once is named; the usual one is opened.
@@ -1701,14 +1877,24 @@ fn a_mount_of_somebody_else_is_left_alone() {
     assert_eq!(pc.close().0, 0);
     pc.all_closed();
 
-    // In the place of ours, which somebody unmounted: not ours to undo.
-    let pc = Pc::new(ufs_pc());
-    pc.opened();
-    pc.m.umount(ALT);
-    pc.m.calls.borrow_mut().push("a person's mount".into());
-    pc.m.over("/dev/vtbd0p3", ALT, "ufs");
-    let (rc, _) = pc.close();
-    assert_eq!((rc, pc.m.mounts.borrow().len()), (0, 1));
+    // In the place of ours, which somebody unmounted: another source, another
+    // file system of that name, and ours again.
+    for (source, other, left) in [
+        ("/tmp/x", false, 1),
+        ("/dev/vtbd0p3", true, 1),
+        ("/dev/vtbd0p3", false, 0),
+    ] {
+        let pc = Pc::new(ufs_pc());
+        pc.opened();
+        pc.m.umount(ALT);
+        if other {
+            pc.m.swapped.borrow_mut().push(source.into());
+        }
+        pc.m.calls.borrow_mut().push("a person's mount".into());
+        pc.m.over(source, ALT, "ufs");
+        let (rc, _) = pc.close();
+        assert_eq!((rc, pc.m.mounts.borrow().len()), (0, left), "{source}");
+    }
 }
 
 /// `zpool export` would unmount what a person mounted elsewhere.

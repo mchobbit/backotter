@@ -33,8 +33,8 @@ pub enum Step {
     /// A read-only mount; `umount`.
     Mount { target: String },
     /// `FreeBSD`'s (`super::freebsd`), which says what was mounted there: the
-    /// close undoes that very mount, and no other at the same place.  FSID is
-    /// the kernel's ID of it, empty until it is mounted.
+    /// close undoes that one, and nothing else at the same place.  FSID is the
+    /// file system's ID (`fsstat::Mounted`), empty until it is mounted.
     MountOf {
         target: String,
         source: String,

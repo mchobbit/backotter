@@ -1753,17 +1753,24 @@ impl Builder<'_> {
         out
     }
 
-    /// Whether the source has something mounted at a name with a space or an
-    /// accent, which `mount -p` can't show (`fsstat`).
-    fn odd_mount_point(&self) -> bool {
+    /// Whether something here is mounted at a name with a space or an accent,
+    /// or from one (a dataset's): `mount -p` can't show it (`fsstat`).
+    fn odd_mount_name(&self) -> bool {
+        let odd = |t: &str| !t.bytes().all(|b| b.is_ascii_graphic());
         let at = |list: &[&str], key: &str| {
-            let odd = |t: &str| !t.bytes().all(|b| b.is_ascii_graphic());
             let all = self.layout.arr(list).iter();
             all.filter_map(|m| m.get_str(key)).any(odd)
         };
-        at(&["storage", "mounts"], "target")
+        const DATASETS: [&str; 4] = ["storage", "zfs", "tools", "datasets"];
+        odd(&self.opts.target)
+            || self.pools.iter().any(|p| odd(p))
+            || at(&["storage", "mounts"], "target")
+            || at(&["storage", "mounts"], "source")
             || at(&["storage", "fstab"], "file")
-            || at(&["storage", "zfs", "tools", "datasets"], "mountpoint")
+            || at(&["storage", "fstab"], "spec")
+            || at(&["storage", "zfs", "tools", "imported_pools"], "name")
+            || at(&DATASETS, "name")
+            || at(&DATASETS, "mountpoint")
     }
 
     pub(crate) fn other_close(&mut self, _fam: Family) -> Vec<Cmd> {
@@ -1781,12 +1788,13 @@ impl Builder<'_> {
             out.extend(self.closers.iter().rev().cloned());
             return out;
         }
+        let odd = _fam == Family::FreeBsd && self.odd_mount_name();
         let list = match _fam {
             Family::Illumos => "awk '{ print $2 }' /etc/mnttab".to_string(),
             Family::NetBsd | Family::OpenBsd => {
                 "mount | sed -n 's/^.* on \\(.*\\) type .*/\\1/p'".to_string()
             }
-            Family::FreeBsd if self.odd_mount_point() => LIST_ODD.to_string(),
+            Family::FreeBsd if odd => LIST_ODD.to_string(),
             _ => "mount -p | awk '{ print $2 }'".to_string(),
         };
         // On a softraid volume (OpenBSD), umount can find the restored
@@ -1801,15 +1809,17 @@ impl Builder<'_> {
         } else {
             "umount \"$m\" || exit"
         };
+        // (A name can begin with a space.)
+        let read = if odd { "IFS= read -r m" } else { "read -r m" };
         // A target with a character to quote can't go in awk's program: it
         // goes to the shell's case as a quoted word instead.
         let script = if q(&t) == t {
             format!(
-                "{list} | awk '$0 == \"{t}\" || index($0, \"{t}/\") == 1' | sort -r | while read -r m; do {umount}; done"
+                "{list} | awk '$0 == \"{t}\" || index($0, \"{t}/\") == 1' | sort -r | while {read}; do {umount}; done"
             )
         } else {
             format!(
-                "t={}; {list} | sort -r | while read -r m; do case $m in \"$t\" | \"$t\"/*) {umount};; esac; done",
+                "t={}; {list} | sort -r | while {read}; do case $m in \"$t\" | \"$t\"/*) {umount};; esac; done",
                 q(&t)
             )
         };

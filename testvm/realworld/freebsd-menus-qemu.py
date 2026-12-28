@@ -22,7 +22,9 @@ Cases (MODE: bios or uefi):
                  listed by bko-rescue (item 6), one restored onto a blank disk,
                  which boots; the PC's disk has 0 writes
   rest:GUEST:MODE  the second half of a full case again, from its restore on
-  older          a new image over the stick: bko-rescue still lists them
+  boot:GUEST:MODE  the restored disk of a full case again, alone
+  older          a new image over the stick of a full case: bko-rescue still
+                 lists its backups, and restores one, writing nothing there
 Exit 1 when a case fails.  Run on a KVM host under
 cmp-run.sh --reserve 4 3 (a full case: 7 3)."""
 
@@ -309,7 +311,7 @@ def restore(v: Vm, host: str, target: str) -> None:
 def boots(b: Bench, n: str, guest: str, dst: Path) -> None:
     """The restored disk alone, by the farm's own way in (ssh)."""
     port = 27500 + random.randrange(400)
-    sh = f"""set -u; . {ROOT}/testvm/vm-lib.sh; trap vm_halt EXIT
+    sh = f"""set -u; WORK={b.work}; . {ROOT}/testvm/vm-lib.sh; trap vm_halt EXIT
 VM_IMAGE={dst} VM_IMAGE_KEY={VMS / guest}/id_ed25519 vm_boot {guest} {port} {b.work}/{n}-boot || exit 1
 T=120 vm_ssh 'uname -a; mount -p | head -5; echo UP'"""
     r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=900)
@@ -319,6 +321,25 @@ T=120 vm_ssh 'uname -a; mount -p | head -5; echo UP'"""
 
 def hostname(t: str) -> str:
     return choose(plain(t), r"backups of ([\w.-]+)")
+
+
+def released(s: Seen) -> str:
+    """From bko-rescue's first screen a shell, and in it item 5, on a PC
+    whose disk is blank, while the other console's bko-rescue, too, has the
+    stick's backups mounted, read-only: the backup's start gets the partition
+    back from both.  What bko-rescue shows then, again."""
+    s.answer(BT.RESCUE_FIRST, "s", 240, enter=False)
+    s.answer(BT.PROMPT.pattern, "/usr/local/lib/backotter/console --menu")
+    s.answer(MENU6, "5")
+    t = s.answer(OTHER, "")
+    print(plain(t)[-1500:], flush=True)
+    check("RESULT: PASS" not in t and "STOPPED" in t, "a backup of a blank PC didn't stop")
+    s.answer(MENU6, "")
+    s.answer(BT.PROMPT.pattern, 'mount -p | grep bko-store; echo "M:$?"; ls /dev/da0.nop; echo "N:$?"; exit')
+    t = s.to(BT.RESCUE_FIRST, 120)
+    check("M:1" in t, f"the stick's partition is still mounted after a backup's start: {plain(t)[:600]}")
+    check("N:0" not in t, "the gnop device was left behind")
+    return t
 
 
 def case_full(b: Bench, guest: str, mode: str) -> None:
@@ -349,18 +370,7 @@ def case_rest(b: Bench, guest: str, mode: str) -> None:
     with b.vm(st, [dst], mode) as v:    # Another day: the PC's disk is new and blank.
         s = Seen(v)
         loader(v, "\r")
-        # A shell, and in it item 5 while the other console's bko-rescue, too, has the stick's
-        # partition mounted, read-only: a backup gets it back from both.
-        s.answer(BT.RESCUE_FIRST, "s", 240, enter=False)
-        s.answer(BT.PROMPT.pattern, "/usr/local/lib/backotter/console --menu")
-        s.answer(MENU6, "5")
-        t = s.answer(OTHER, "")
-        print(plain(t)[-1500:], flush=True)
-        check("RESULT: PASS" not in t and "STOPPED" in t, "a backup of a blank PC didn't stop")
-        s.answer(MENU6, "")
-        s.answer(BT.PROMPT.pattern, 'mount -p | grep bko-store; echo "M:$?"; exit')
-        t = s.to(BT.RESCUE_FIRST, 120)
-        check("M:1" in t, f"the stick's partition is still mounted after a backup's start: {plain(t)[:600]}")
+        t = released(s)
         host = hostname(t)
         v.con.buf = b""
         v.con.send("L")                 # (Draws the screen again.)
@@ -370,22 +380,33 @@ def case_rest(b: Bench, guest: str, mode: str) -> None:
     boots(b, n, guest, dst)
 
 
+def case_boot(b: Bench, guest: str, mode: str) -> None:
+    n = f"full-{guest}-{mode}"
+    boots(b, n, guest, b.work / f"{n}-dst.qcow2")
+
+
 def case_older(b: Bench) -> None:
     """The stick of the first full case, with a new image written over it."""
     st = next(iter(sorted(b.work.glob("full-*.raw"))), None)
     check(st, "run a full case first")
     assert st
     write_image(b.test, st)
-    with b.vm(st, [], "bios") as v:
+    dst = b.work / "older-dst.qcow2"
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(dst), "20G"], check=True)
+    with b.vm(st, [dst], "bios") as v:
         loader(v, "\r")
-        s = Seen(v)
-        t = plain(s.answer(BT.RESCUE_FIRST, "s", 240, enter=False))
-        print(t[-2500:], flush=True)
+        t = released(Seen(v))
+        print(plain(t)[-2500:], flush=True)
         check("Backups found on this stick:" in t and "backups of" in t, "the older backups aren't listed")
-        s.answer(BT.PROMPT.pattern, 'gpart show da0; ls /dev/da0.nop; echo "N:$?"')
-        t = s.to(rb"N:\d")
-        check("N:0" not in t, "the gnop device was left behind")
-        v.cut()
+        v.con.buf = b""
+        v.con.send("L")
+        restore(v, hostname(t), "vtbd0")
+        Seen(v).answer(rb"Choose \[[^\]\n]*\]: $", "p", 60)
+        check(gone(v), "bko-rescue's Power off didn't")
+    with st.open("rb") as f:
+        f.seek(446 + 3 * 16)
+        check(f.read(16) == bytes(16), "a restore wrote partition 4's table entry")
+    boots(b, "older", st.name.split("-", 1)[1].rsplit("-", 1)[0], dst)
 
 
 def main() -> int:

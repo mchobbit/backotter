@@ -2318,23 +2318,28 @@ fn run_core(
                     log_line(&mut log, &format!("note: {e}"));
                 }
             }
+            // DECISION(unfinished-mark): without the mark the stage doesn't
+            // begin, in text mode either.  Alternative: say so and go on.
+            // User, 2026-12-28.
             if let Err(e) = write_mark(sys, &status::unfinished_marker(s), &umark) {
-                if opts.json {
-                    log_line(&mut log, &format!("FAILED: {e}"));
-                    ev.fail(
-                        jsonout::failed_event(
-                            Some(s.name()),
-                            None,
-                            FailureCode::WriteFailed,
-                            None,
-                            &FailFacts::default(),
-                            &e,
-                            log_at,
-                        ),
-                        t0,
-                    );
-                    return fail_with(out, err, &format!("{}: {e}", s.name()));
-                }
+                let text = format!(
+                    "{e}; without this mark a half-done {0} could pass for a finished one, so {0} wasn't started",
+                    s.name()
+                );
+                log_line(&mut log, &format!("FAILED: {text}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &text,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return fail_with(out, err, &format!("{}: {text}", s.name()));
             }
         }
         // A boot stage run again isn't done until its end either: the
@@ -11906,17 +11911,65 @@ mod tests {
         }
     }
 
+    /// A partition, assemble or format stage whose "unfinished" mark can't be
+    /// written (a directory in its place) doesn't begin, in text mode either:
+    /// half done, it could pass for finished.
+    #[test]
+    fn a_stage_without_its_unfinished_mark_does_not_begin() {
+        for stage in [Stage::Partition, Stage::Assemble, Stage::Format] {
+            for json in [false, true] {
+                let name = format!("{}-{json}", stage.name());
+                let (t, s, l) =
+                    restored(&format!("load-exec-unmarked-{name}"), "/usr/sbin/rustic-bko");
+                t.file("/usr/sbin/rustic-bko", "");
+                let mark = status::unfinished_marker(stage);
+                std::fs::create_dir_all(t.p(&mark).join("x")).unwrap();
+                let mut a = vec![
+                    "--map", "vda=vdb", "--erase", "/dev/vdb", "--only", stage.name(), "--commit",
+                ];
+                if json {
+                    a.push("--json");
+                }
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    panic!("{name}: it ran {}", c.shell())
+                };
+                let (code, out, err) =
+                    run_with(&layout_of(&l), &opts_of(&a), &s, &[stage], &step);
+                assert_eq!(code, EXIT_FAILED, "{name}: {out}{err}");
+                assert!(
+                    err.starts_with(&format!("bko-holt load: {}: ", stage.name()))
+                        && err.contains(&format!("{mark}: "))
+                        && err.contains(&format!("{} wasn't started", stage.name())),
+                    "{name}: {err}"
+                );
+                let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+                assert!(
+                    log.lines().any(|l| l.contains("FAILED: ") && l.contains(&mark)),
+                    "{name}: {log}"
+                );
+            }
+        }
+    }
+
     /// A run that fails says its commands' earlier warnings too: at the
     /// restore's read-back, where a mark can't be written (a directory in its
     /// place), and in a stage after the one that warned.
     #[test]
     fn a_failure_keeps_the_warnings_before_it() {
         let restore = [Stage::Restore, Stage::Boot];
+        let made = [Stage::Partition, Stage::Format];
         let done = status::restore_done_marker();
         for (what, stages, json, blocked, says) in [
             ("read-back", &restore[..1], false, None, "the disks don't show it done"),
             ("copy mark", &restore[..1], true, Some(done), "restore.done: "),
             ("boot mark", &restore[..], false, Some(status::boot_marker()), "boot.done: "),
+            (
+                "next stage",
+                &made[..],
+                false,
+                Some(status::unfinished_marker(Stage::Format)),
+                "format wasn't started",
+            ),
         ] {
             let (t, s, a, _) = two_restores(&format!("load-exec-warned-{}", what.replace(' ', "-")));
             if let Some(m) = &blocked {
@@ -11925,6 +11978,9 @@ mod tests {
                 std::fs::remove_file(t.p("/mnt/bko-target/etc/fstab")).unwrap();
             }
             let first = stages[0];
+            if first == Stage::Partition {
+                t.file("/proc/self/mountinfo", "");
+            }
             let mut args = vec![
                 "--map", "vda=vdb", "--erase", "/dev/vdb", "--repo", "/srv/r", "--password-file",
                 "/k/pw", "--only", first.name(), "--commit",

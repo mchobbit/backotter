@@ -128,7 +128,8 @@ Read from the code, so the protocol is built on what's there.
   copy marks' text, and says whose both are; QA 3) or a `format` stage ends.
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
-  its last command) is this layout's (audit exec-1, exec-3); mount is
+  its last command) is this layout's (audit exec-1, exec-3); a stage whose
+  mark can't be written doesn't begin, and the run ends 1; mount is
   refused while assemble's or format's is there (QA 3).  Nor is format
   while a file system there is older than the session's partition stage
   (`RUN_DIR/left`, layload.md, "The marks"; QA 3).
@@ -422,8 +423,9 @@ keeps today's behaviour.
    written in text mode too, where the row reads them only to see a copy
    that began and didn't end (audit meta-3) or is another snapshot's
    (J10); under `--json` a
-   mark that can't be written fails the run (exit 1), where text mode
-   goes on without it.  A partition stage that runs removes both marks in
+   copy mark that can't be written fails the run (exit 1), where text mode
+   goes on without it (not without a `STAGE.unfinished` mark: that fails
+   the run in both).  A partition stage that runs removes both marks in
    either mode, and under `--json` `boot.done` as well (J10).
 6. **A dry run's `boot` and `close`** print their commands instead of
    refusing `boot` for want of a restored tree (J11).

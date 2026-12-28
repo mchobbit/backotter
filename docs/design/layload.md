@@ -148,7 +148,8 @@ What the disks show isn't all a stage does: `partition`, `assemble` and
 active flag, `zpool reguid`, tune2fs, the features' read-back, btrfs's
 subvolumes, default and quotas, keystores).  So each writes
 `RUN_DIR/STAGE.unfinished` (the layout and targets, as the copy marks) as
-it begins and removes it after its last command: while it's there, its
+it begins (where it can't, the stage doesn't begin, and the run ends 1)
+and removes it after its last command: while it's there, its
 row is "partly" whatever the disks show, and `--through` or Try again
 runs it again (audit exec-1, exec-3); status's `next` names it even
 once close's row reads done, and `mount` is refused while `assemble`'s or

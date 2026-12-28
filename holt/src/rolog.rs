@@ -46,8 +46,6 @@ const EXT_CLEAN: &str = "ro,noload,nodev,nosuid,noexec";
 /// both need `ro`; Linux 5.9 and later).
 const BTRFS_CLEAN: &str = "ro,rescue=nologreplay,nodev,nosuid,noexec";
 
-const USAGE: &str = "usage: bko-holt ro-mount [-t TYPE] DEVICE DIR";
-
 /// Whether TY is a type whose read-only mount is made here.
 pub fn handled(ty: &str) -> bool {
     matches!(ty, "xfs" | "ext3" | "ext4" | "btrfs")
@@ -330,6 +328,8 @@ pub fn with_ro_mount<R>(
     Ok(done)
 }
 
+const USAGE: &str = "usage: bko-holt ro-mount [-t TYPE] DEVICE DIR";
+
 /// Mounts the TY filesystem on DEV at DIR read-only as `ready` says: what
 /// was done.
 ///
@@ -338,111 +338,92 @@ pub fn with_ro_mount<R>(
 /// Why not: a type not handled here, no snapshot for a log that needs a
 /// replay, or the mount failed (and its snapshot is removed).
 pub fn mount(sys: &Sys, ty: &str, dev: &str, kname: &str, dir: &str) -> Result<String, String> {
+    // autorewritten
     if !handled(ty) {
+        let what = match ty {
+            "" => "of no type blkid knows",
+            _ => ty,
+        };
         return Err(format!(
-            "{dev} is {}: ro-mount mounts xfs, ext3, ext4 and btrfs",
-            if ty.is_empty() {
-                "of no type blkid knows"
-            } else {
-                ty
-            }
+            "{dev} is {what}: ro-mount mounts xfs, ext3, ext4 and btrfs"
         ));
     }
     let (log, how) = ready(sys, ty, dev, kname, "mount");
     let (from, opts, snap) = how.map_err(|e| {
+        let why = why_replay(ty, &log);
         format!(
-            "{dev}: {}, and no throwaway snapshot to replay it into could be made ({e}): not mounted, as a mount without the log would read stale files and one with it would write {dev}",
-            why_replay(ty, &log)
+            "{dev}: {why}, and no throwaway snapshot to replay it into could be made ({e}): not mounted, as a mount without the log would read stale files and one with it would write {dev}"
         )
     })?;
-    if sys
-        .run("mount", &["-t", ty, "-o", opts, &from, dir])
-        .is_none()
-    {
+    let mounted = sys.run("mount", &["-t", ty, "-o", opts, &from, dir]);
+    if mounted.is_none() {
         if let Some(s) = &snap {
             xfslog::remove(sys, s);
         }
         return Err(format!("`mount -t {ty} -o {opts} {from} {dir}` failed"));
     }
-    Ok(match (&log, snap) {
-        (Log::Active, _) => format!(
-            "{dev} at {dir}: the kernel had it mounted already; mounted read-only from that"
-        ),
-        (_, None) => format!(
-            "{dev} at {dir}: it was cleanly unmounted; mounted read-only without a replay ({opts})"
-        ),
+    let done = match (&log, &snap) {
+        (Log::Active, _) => {
+            "the kernel had it mounted already; mounted read-only from that".to_string()
+        }
+        (_, None) => {
+            format!("it was cleanly unmounted; mounted read-only without a replay ({opts})")
+        }
         (_, Some(s)) => {
-            let note = if xfslog::release_when_unmounted(sys, &s) {
+            let why = why_replay(ty, &log);
+            let undo = if xfslog::release_when_unmounted(sys, s) {
                 format!("`umount {dir}` removes the snapshot too")
             } else {
                 format!("`umount {dir}`, then `dmsetup remove {}`", s.name)
             };
-            format!(
-                "{dev} at {dir}: {}: replayed into a throwaway snapshot ({}), {dev} not written; {note}",
-                why_replay(ty, &log),
-                s.dev
-            )
+            format!("{why}: replayed into a throwaway snapshot ({from}), {dev} not written; {undo}")
         }
-    })
+    };
+    Ok(format!("{dev} at {dir}: {done}"))
 }
 
 /// The command's arguments: TYPE (when given), DEVICE and DIR.
 fn parse_args(args: &[String]) -> Result<(Option<String>, String, String), String> {
+    // autorewritten
     let (ty, rest) = match args {
-        [t, ty, rest @ ..] if t == "-t" => (Some(ty.clone()), rest),
+        [flag, ty, rest @ ..] if flag == "-t" => (Some(ty), rest),
         _ => (None, args),
     };
-    if let Some(t) = ty.as_deref().filter(|t| !handled(t)) {
-        return Err(format!("-t {t}: one of xfs, ext3, ext4, btrfs\n{USAGE}"));
+    if let Some(ty) = ty.filter(|ty| !handled(ty)) {
+        return Err(format!("-t {ty}: one of xfs, ext3, ext4, btrfs\n{USAGE}"));
     }
     let (dev, dir) = xfslog::device_and_dir(rest, USAGE)?;
-    Ok((ty, dev, dir))
+    Ok((ty.cloned(), dev, dir))
 }
 
 /// `bko-holt ro-mount [-t TYPE] DEVICE DIR`.
 pub fn main(args: &[String]) -> u8 {
-    let (ty, dev, dir) = match parse_args(args) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("bko-holt ro-mount: {e}");
-            return 2;
-        }
+    let (status, what) = match ro_mount(args) {
+        Ok(done) => (0, done),
+        Err(refused) => refused,
     };
+    eprintln!("bko-holt ro-mount: {what}");
+    status
+}
+
+/// `main`'s work: what was done, or the exit status and why not.
+fn ro_mount(args: &[String]) -> Result<String, (u8, String)> {
+    // autorewritten
+    let failed = |why| (1, why);
+    let (ty, dev, dir) = parse_args(args).map_err(|why| (2, why))?;
     if !cfg!(target_os = "linux") {
-        eprintln!("bko-holt ro-mount: Linux only");
-        return 2;
+        return Err((2, "Linux only".into()));
     }
     let sys = Sys::host();
     if !sys.privileged {
-        eprintln!("bko-holt ro-mount: run it as root");
-        return 1;
+        return Err(failed("run it as root".into()));
     }
-    let kname = match std::fs::canonicalize(&dev) {
-        Ok(p) => p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        Err(e) => {
-            eprintln!("bko-holt ro-mount: {dev}: {e}");
-            return 1;
-        }
-    };
+    let node = std::fs::canonicalize(&dev).map_err(|e| failed(format!("{dev}: {e}")))?;
+    let kname = node.file_name().unwrap_or_default().to_string_lossy();
     // blkid -p: the superblock as it is now, not the cache's.
-    let ty = ty.unwrap_or_else(|| {
-        sys.run("blkid", &["-p", "-o", "value", "-s", "TYPE", &dev])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-    });
-    match mount(&sys, &ty, &dev, &kname, &dir) {
-        Ok(what) => {
-            eprintln!("bko-holt ro-mount: {what}");
-            0
-        }
-        Err(e) => {
-            eprintln!("bko-holt ro-mount: {e}");
-            1
-        }
-    }
+    let blkid = || sys.run("blkid", &["-p", "-o", "value", "-s", "TYPE", &dev]);
+    let ty = ty.or_else(blkid).unwrap_or_default();
+    mount(&sys, ty.trim(), &dev, &kname, &dir).map_err(failed)
 }
 
 /// The `storage.backup_sources` mount hint's command for a TY filesystem on
@@ -495,6 +476,7 @@ mod tests {
 
     #[test]
     fn dumpe2fs_states() {
+        // autoreviewed: original kept
         let e = parse_dumpe2fs;
         let clean = ExtSuper {
             dirty: false,
@@ -535,6 +517,7 @@ mod tests {
 
     #[test]
     fn dump_super_states() {
+        // autoreviewed: original kept
         assert_eq!(
             parse_dump_super(&btrfs_out(0, 1)),
             Some(BtrfsSuper {
@@ -561,6 +544,7 @@ mod tests {
 
     #[test]
     fn options_by_type() {
+        // autoreviewed: original kept
         assert_eq!(clean_options("ext4"), "ro,noload,nodev,nosuid,noexec");
         assert_eq!(clean_options("ext3"), "ro,noload,nodev,nosuid,noexec");
         assert_eq!(
@@ -592,6 +576,7 @@ mod tests {
     }
 
     fn snap_runner(dev: &str, tag: &str) -> (FakeRunner, String) {
+        // autoreviewed: original kept
         let name = format!("bko-holt-{}-{tag}", std::process::id());
         let r = FakeRunner::default()
             .with(&format!("blockdev --getsz {dev}"), "16384\n")
@@ -609,6 +594,7 @@ mod tests {
 
     #[test]
     fn states() {
+        // autoreviewed: original kept
         let t = Tree::new("rolog-states");
         let r = FakeRunner::default()
             .with("dumpe2fs -h /dev/vdb1", EXT_CLEAN_OUT)
@@ -664,6 +650,7 @@ mod tests {
     /// Clean: mounted with the options that replay nothing, no snapshot.
     #[test]
     fn clean_mounts_the_device() {
+        // autoreviewed: original kept
         let t = Tree::new("rolog-clean");
         let at = "/run/bko-holt/abroot-vos-b";
         let r = FakeRunner::default()
@@ -727,6 +714,7 @@ mod tests {
     /// mounted.
     #[test]
     fn dirty_mounts_a_snapshot() {
+        // autoreviewed: original kept
         let at = "/run/bko-holt/steamos-var-B";
         for (ty, out) in [
             ("ext4", Some(EXT_DIRTY_OUT.to_string())),
@@ -785,6 +773,7 @@ mod tests {
     /// A snapshot whose mount fails is removed at once.
     #[test]
     fn failed_mount_removes_the_snapshot() {
+        // autoreviewed: original kept
         let t = Tree::new("rolog-failed");
         let at = "/run/bko-holt/abroot-vos-b";
         let (r, name) = snap_runner("/dev/mapper/v-b", "abroot-vos-b");
@@ -826,6 +815,7 @@ mod tests {
     /// journal device isn't known): not mounted at all, and why.
     #[test]
     fn dirty_without_a_snapshot_is_not_read() {
+        // autoreviewed: original kept
         let at = "/run/bko-holt/abroot-vos-b";
         let snap = || snap_runner("/dev/vdb", "abroot-vos-b").0;
         let cases: Vec<(&str, FakeRunner, &str)> = vec![
@@ -887,6 +877,7 @@ mod tests {
     /// `mount`, the helper's work: by type, with the same paths.
     #[test]
     fn helper_mounts() {
+        // autoreviewed: original kept
         let t = Tree::new("rolog-helper");
         let (r, name) = snap_runner("/dev/vdb", "mount");
         let r = r
@@ -938,6 +929,7 @@ mod tests {
 
     #[test]
     fn arguments() {
+        // autoreviewed: original kept
         let a = |v: &[&str]| parse_args(&v.iter().map(ToString::to_string).collect::<Vec<_>>());
         assert_eq!(
             a(&["/dev/vdb3", "/run/x/"]),

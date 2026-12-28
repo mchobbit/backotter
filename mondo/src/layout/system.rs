@@ -105,11 +105,17 @@ fn of_debian(text: &str) -> Option<Vec<&'static System>> {
     // autorewritten
     Some(match text {
         "kali-rolling" => systems(|id, _| id == "kali"),
-        // Ubuntu 24.04, and all that are made from it.
-        "trixie/sid" => systems(|id, release| UBUNTU.contains(&id) && release != "26"),
+        // Ubuntu 24.04, and all that are made from it.  Of Linux Mint, Zorin, neon and
+        // elementary OS any release counts here, and none for 26.04: a row of `SYSTEMS`
+        // for a later one has to change that.
+        "trixie/sid" => systems(|id, release| match id {
+            "ubuntu" | "tuxedo" => release == "24",
+            _ => UBUNTU.contains(&id),
+        }),
         "forky/sid" => systems(|id, release| match id {
             "debian" => release == "14",
-            _ => UBUNTU.contains(&id) && release == "26",
+            "ubuntu" | "tuxedo" => release == "26",
+            _ => false,
         }),
         // Of one that isn't taken.
         "bookworm/sid" | "bullseye/sid" | "buster/sid" => Vec::new(),

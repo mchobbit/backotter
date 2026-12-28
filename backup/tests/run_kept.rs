@@ -389,6 +389,62 @@ fn a_result_that_cant_be_written_is_said() {
     assert_eq!(runs[0].code, "backup_failed");
 }
 
+/// The newest checked backup's system.json can't be read (an unchecked one
+/// after it can): said, and the time since which the backups hold their
+/// layout is the one before's, or, with none that says it, left out; a
+/// backup skipped by the check for a second machine is said too.
+#[test]
+fn a_checked_backup_that_cant_be_read_is_said() {
+    let mut l = dump();
+    let dmi = json(r#"{"product_uuid": "this one"}"#);
+    l.at_mut(&["host"]).unwrap().put("dmi", dmi);
+    let host = l.str_at(&["host", "hostname"]).unwrap().to_string();
+    let snap = |c: &str, day: u32, tag: &str| {
+        format!(
+            r#"{{"time": "2026-12-{day:02}T00:00:00Z", "tree": "e{day}", "paths": ["/"], "hostname": "{host}",
+                "tags": [{tag}], "id": "{}"}}"#,
+            c.repeat(64)
+        )
+    };
+    let snapshots = format!(
+        "[{}, {}, {}]",
+        snap("a", 20, ""),
+        snap("b", 21, ""),
+        snap("c", 22, r#""bko-unchecked""#)
+    )
+    .replace('\n', "");
+    let system = |rest: &str| {
+        format!(
+            r#"{{"format": "backotter-system", "schema": 1, "sequence": 7, "machine": {{"install_id": "{ID}", "dmi": {{"system_uuid": "another"}}}}{rest}}}"#
+        )
+    };
+    let says = |since: &str| Repository {
+        snapshots: snapshots.clone(),
+        dumps: format!(
+            "aaaa*:/*) echo '{}'; exit ;;\n\tbbbb*:/*) echo 'a bad sector' >&2; exit 1 ;;\n\tcccc*:/*) echo '{}'; exit ;;",
+            system(since),
+            system("")
+        ),
+    };
+    let data = r#"{"uuid": "W-1"}"#;
+    let since = "2026-11-20T10:00:00Z";
+    let b = "b".repeat(64);
+    let unread = format!("the checked backup {b}'s system.json can't be read (");
+    let skipped = "the check whether two machines share this repository skipped 1 backup ";
+    for (found, rest) in [
+        (true, format!(r#", "layouts_since": "{since}""#)),
+        (false, String::new()),
+    ] {
+        let (doc, _, said, _) = ran(l.clone(), data, &says(&rest), false);
+        let of = |what: &str| said.iter().filter(|l| l.starts_with(what)).count();
+        assert_eq!((of(&unread), of(skipped)), (1, 1), "{said:?}");
+        assert_eq!(doc.get_str("layouts_since"), found.then_some(since));
+        assert_eq!(doc.get_u64("sequence"), Some(8));
+        let unknown = said.iter().any(|l| l.contains("isn't known now"));
+        assert_eq!(unknown, !found, "{said:?}");
+    }
+}
+
 /// The names of those of DEVS that are marked `left_out`.
 fn marks(devs: &[Value]) -> Vec<&str> {
     let marked = |d: &&Value| d.get("left_out").is_some();

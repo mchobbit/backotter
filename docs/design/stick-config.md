@@ -448,7 +448,8 @@ chosen (restic or borg).
   whose `snapshot-layout` read-back passed ("Which copy wins", step 3), in
   UTC, whole seconds rounded down, `YYYY-MM-DDTHH:MM:SSZ` (holt-json.md's
   open question 22).  Absent until there is one: the tool leaves the key
-  out (bko-holt reads a null as absent).  bko-rescue takes a
+  out (bko-holt reads a null as absent).  bko-backup leaves it out too
+  while only backups that it can't read may say it.  bko-rescue takes a
   backup at or after it that holds no system.json for a failed one, never
   for one from before (below, "A snapshot whose read-back failed").  A
   stick's bko-holt passes it on only from 26a79e4a; its api lists the

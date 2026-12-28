@@ -883,7 +883,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     bko-unchecked` (each tag change gives a new ID; the tool finds it again,
     the snapshot that wasn't there before with the same first ID, and
     logs both IDs); `layouts-since` set
-    if it had none.  A local drive is synced (`syncfs`) before the tags
+    if it had none (and none that an earlier backup may say was left
+    unread: "system.json").  A local drive is synced (`syncfs`) before the tags
     and after them, after step 14, and before the result is written: one
     that can't be has dropped out, and the run fails (exit 1), its result
     `checked: true` only when the sync after the tags had passed.
@@ -2164,7 +2165,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
 - `layouts_since`: the earliest of the state file's (for this
   `repository_id`), the stick's copy's, and the newest own system.json
   among the snapshots; absent until the first read-back passes
-  (stick-config.md, "A snapshot whose read-back failed", step 4).
+  (stick-config.md, "A snapshot whose read-back failed", step 4).  A
+  checked snapshot whose system.json can't be read is noted in the run's
+  result.  When the state has none, the checked ones before the newest are
+  then read too, until one says it (`decide::carried`).  With none that
+  does, and one unread, this backup says none and the state is left without
+  one, so that a later run looks again: never the run's own time.
 - `password_hint` when set.
 
 The snapshot's copy always has `layout`; only the stick's may have
@@ -3524,7 +3530,8 @@ the same sets go out with that round's images.
     run continues; hardware that alternates (the newest snapshot's DMI
     UUID differs from this machine's while an earlier snapshot of the
     last 30 days has this machine's) is refused, exit 3, "two machines
-    share this repository: `setup --new-id` on one".
+    share this repository: `setup --new-id` on one".  A snapshot whose
+    system.json can't be read is skipped, and that is noted.
 12. **bcachefs snapshots.**  *Recommendation:* live in v1; its snapshot
     support joins BB8's kinds once a fidelity proof passes.
 13. **sftp targets.**  *Recommendation:* after v1; bko-holt and bko-rescue

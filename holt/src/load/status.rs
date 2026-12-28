@@ -1612,10 +1612,10 @@ pub(crate) fn read_as<'a>(
             .iter()
             .find(|r| r.0 == Stage::Assemble)
             .is_some_and(|r| matches!(r.1, State::NotDone | State::Partly));
-    let why = if closed || !partitioned {
-        String::new()
-    } else if open {
+    let why = if open {
         "still open".into()
+    } else if closed || !partitioned {
+        String::new()
     } else {
         format!("not made: {}", unsigned.join(", "))
     };

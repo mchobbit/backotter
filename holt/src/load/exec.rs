@@ -1482,7 +1482,8 @@ fn target_gone(layout: &Layout, opts: &Options, sys: &Sys) -> Option<String> {
 
 /// Close's read-back after a stop before everything was made: close's row
 /// (STATE, WHY) says only that things aren't made, never that anything is
-/// open ("not made: ..." is its word for that alone), and FORMAT, format's
+/// open ("not made: ..." is its word for that alone, and nothing at all where
+/// not even the partition table is made), and FORMAT, format's
 /// row as close began, says the making wasn't done either.  Close then did
 /// its part.  A "not made" where format read done stays close's failure
 /// (A14, r2stacks-2), and so does one after a copy began (COPY_BEGAN:
@@ -1491,7 +1492,7 @@ fn target_gone(layout: &Layout, opts: &Options, sys: &Sys) -> Option<String> {
 /// isn't turned into 0 and advice to erase (audit review P-4).
 fn closed_before_made(state: State, why: &str, format: State, copy_began: bool) -> bool {
     state == State::NotDone
-        && why.starts_with("not made: ")
+        && (why.is_empty() || why.starts_with("not made: "))
         && matches!(format, State::NotDone | State::Partly)
         && !copy_began
 }
@@ -3023,7 +3024,8 @@ fn run_core(
                 })
                 .collect();
             let note = format!(
-                "close: nothing of load's is open now, but the restore isn't made ({why}; format wasn't done as close began); to start again, run --only partition with {}",
+                "close: nothing of load's is open now, but the restore isn't made ({}; format wasn't done as close began); to start again, run --only partition with {}",
+                if why.is_empty() { "the disks haven't the source's partition table" } else { why.as_str() },
                 erase.join(" ")
             );
             log_line(&mut log, &format!("note: {note}"));
@@ -6167,7 +6169,8 @@ mod tests {
         assert!(!closed_before_made(State::NotDone, nm, State::Nothing, false));
         assert!(!closed_before_made(State::NotDone, nm, State::Unknown, false));
         assert!(!closed_before_made(State::NotDone, "still open", State::NotDone, false));
-        assert!(!closed_before_made(State::NotDone, "", State::NotDone, false));
+        // A power cut in the partition stage: no table to hold anything.
+        assert!(closed_before_made(State::NotDone, "", State::NotDone, false));
         assert!(!closed_before_made(State::Partly, nm, State::NotDone, false));
         // A copy began (restore.started, audit review P-4): never.
         assert!(!closed_before_made(State::NotDone, nm, State::NotDone, true));
@@ -7597,7 +7600,22 @@ mod tests {
 
     /// A text-mode run holds the lock while it writes, and only then.
     #[test]
-    fn a_target_gone_in_the_middle_of_the_copy_is_named() {
+    fn a_text_mode_run_holds_the_lock_too() {
+        let (t, s, l) = restored("load-exec-text-lock", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let seen = std::cell::Cell::new(0);
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit"];
+        run_with(&lay, &opts_of(&args), &s, &[Stage::Restore], &|_, _, _| {
+            let held = std::fs::read_to_string(t.p(&lock_path())).unwrap();
+            assert!(held.contains(&format!("\"pid\":{}", std::process::id())), "{held}");
+            seen.set(seen.get() + 1);
+            Ok(vec![])
+        });
+        assert!(seen.get() > 0);
+        assert!(!t.p(&lock_path()).exists());
+    }
+
     #[test]
     fn a_repository_gone_away_is_said_as_it_happens() {
         let c = Cmd {
@@ -7621,6 +7639,10 @@ mod tests {
         assert!(outage_lines(&err, &mut seen).is_empty());
     }
 
+    /// The target disk fails or is pulled out in the middle of the copy:
+    /// FreeBSD unmounts its UFS, and the backup isn't to blame.
+    #[test]
+    fn a_target_gone_in_the_middle_of_the_copy_is_named() {
         let (t, s, l) = restored("load-exec-gone", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = layout_of(&l);

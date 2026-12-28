@@ -43,18 +43,16 @@ pub(crate) fn ro_in_fstab(options: &str) -> bool {
 }
 
 /// KEY=VALUE lines of a shell-sourced state file, quotes taken off, in
-/// order; anything else (comments, blank lines) left out.
+/// order; anything else (comments, blank lines) left out.  A key may be an
+/// array's element (`REBOOT_ASSOCS[2]`).
 pub(crate) fn parse_state(text: &str) -> Vec<(String, String)> {
+    fn in_key(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b']')
+    }
     text.lines()
-        .filter_map(|l| {
-            let l = l.trim();
-            let (k, v) = l.split_once('=')?;
-            let ok = !k.is_empty()
-                && !l.starts_with('#')
-                && k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b']'));
-            ok.then(|| (k.to_string(), crate::osrel::unquote(v)))
-        })
+        .filter_map(|line| line.trim().split_once('='))
+        .filter(|(key, _)| !key.is_empty() && key.bytes().all(in_key))
+        .map(|(key, value)| (key.to_string(), crate::osrel::unquote(value)))
         .collect()
 }
 

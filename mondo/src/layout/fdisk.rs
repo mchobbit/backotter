@@ -594,9 +594,43 @@ Disk identifier: 0x000a1b2c
 /dev/sdd1   *           1          13      104391   83  Linux
 ";
 
+    /// 2048 sectors, up to the table.
+    const SMALL: &str = "\
+Disk /dev/sda: 1 MiB, 1048576 bytes, 2048 sectors
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+";
+    /// What makes a table of SMALL: rows can follow.
+    const MBR_ROWS: &str = "\
+Disklabel type: dos
+Disk identifier: 0x6fbfc5dc
+Device Boot Start End Sectors Size Id Type
+";
+    const GPT_ROWS: &str = "\
+Disklabel type: gpt
+Disk identifier: 0E2F9E5B-5C0E-4C5B-8C41-0A7A3E0F6B21
+Device Start End Sectors Size Type
+";
+    const BLOCK_ROWS: &str = "\
+Disk label type: dos
+Disk identifier: 0x6fbfc5dc
+Device Boot Start End Blocks Id System
+";
+    const ROUNDED_ROWS: &str = "\
+Disk label type: gpt
+Disk identifier: 0E2F9E5B-5C0E-4C5B-8C41-0A7A3E0F6B21
+# Start End Size Type Name
+";
+
+    const MISSING: &str = "one of its lines is missing";
+    const SIZES: &str = "its sizes don't agree";
+    const NO_ID: &str = "its table has no identifier";
+    const TWICE: &str = "a partition is listed twice";
+    const OUTSIDE: &str = "a partition isn't on the disk";
+
     fn one(text: &str) -> Disk {
         let mut all = parse(text.as_bytes()).unwrap();
-        assert_eq!(all.len(), 1);
+        assert_eq!(all.len(), 1, "{text}");
         all.remove(0)
     }
 
@@ -607,36 +641,49 @@ Disk identifier: 0x000a1b2c
             .collect()
     }
 
-    /// One wrong bit makes 83 an 82; the name beside it stays.
-    #[test]
-    fn a_type_that_is_not_its_name_is_damage() {
-        let text = |row: &str| {
-            format!(
-                "Disk /dev/vda: 1 GiB, 1073741824 bytes, 2097152 sectors\n\
-                 Units: sectors of 1 * 512 = 512 bytes\n\
-                 Sector size (logical/physical): 512 bytes / 512 bytes\n\
-                 I/O size (minimum/optimal): 512 bytes / 512 bytes\n\
-                 Disklabel type: dos\nDisk identifier: 0x6fbfc5dc\n\n\
-                 Device     Boot Start     End Sectors  Size Id Type\n\
-                 /dev/vda1        2048 2097151 2095104 1023M {row}\n"
-            )
+    /// The fault of a block that starts TEXT: line N of it, or, with WHY, the whole block.
+    fn fault(text: &str, n: u32, why: &str) -> NotUnderstood {
+        // autorewritten
+        let line = text.lines().nth(n as usize - 1).unwrap();
+        let text = if why.is_empty() {
+            line.into()
+        } else {
+            format!("{line}: {why}")
         };
-        for (row, right) in [
-            ("83 Linux", true),
-            ("82 Linux", false),
-            ("82 Linux swap / Solaris", true),
-            ("80 Linux swap / Solaris", false),
-            // A name of another fdisk's.
-            ("82 Linux swap", true),
-            ("83 Something else", true),
-        ] {
-            let all = parse(text(row).as_bytes()).unwrap();
-            assert_eq!(all[0].fault.is_none(), right, "{row}: {:?}", all[0].fault);
+        NotUnderstood {
+            what: "the log's fdisk section".into(),
+            line: n,
+            text,
         }
+    }
+
+    /// Each of LINES can come after BEFORE, which is one block, and be its last.
+    #[track_caller]
+    fn fine(before: &str, lines: &[&str]) {
+        for line in lines {
+            assert_eq!(one(&format!("{before}{line}\n")).fault, None, "{line}");
+        }
+    }
+
+    /// Each of LINES, the next after BEFORE, is the block's fault.
+    #[track_caller]
+    fn refused(before: &str, lines: &[&str]) {
+        let n = u32::try_from(before.lines().count() + 1).unwrap();
+        for line in lines {
+            let text = format!("{before}{line}\n");
+            assert_eq!(one(&text).fault, Some(fault(&text, n, "")));
+        }
+    }
+
+    /// TEXT is one block; what is wrong is only seen at its end.
+    #[track_caller]
+    fn whole(text: &str, why: &str) {
+        assert_eq!(one(text).fault, Some(fault(text, 1, why)), "{text}");
     }
 
     #[test]
     fn the_real_logs() {
+        // autorewritten
         for (name, id, parts) in [
             (
                 "deb",
@@ -688,8 +735,9 @@ Disk identifier: 0x000a1b2c
 
     #[test]
     fn gpt_and_dos_tables() {
+        // autorewritten
         let d = one(GPT);
-        assert_eq!(d.fault, None);
+        assert_eq!((d.fault.as_ref(), d.form), (None, Form::Exact));
         assert_eq!(
             (d.table.as_ref(), d.model.as_deref()),
             (Some(&TableKind::Gpt), Some("QEMU HARDDISK"))
@@ -704,34 +752,46 @@ Disk identifier: 0x000a1b2c
         assert_eq!(d.parts[3].kind, PartKind::Gpt("Linux user's home".into()));
 
         let d = one(DOS);
+        assert_eq!((d.fault.as_ref(), d.model.as_ref()), (None, None));
         assert_eq!(
-            (d.fault.as_ref(), d.id.as_deref()),
-            (None, Some("06f4f283"))
+            (d.table.as_ref(), d.id.as_deref()),
+            (Some(&TableKind::Dos), Some("06f4f283"))
         );
-        assert_eq!(
-            d.parts.iter().map(|p| p.number).collect::<Vec<_>>(),
-            [1, 2, 3, 5, 6]
-        );
-        assert_eq!(
-            d.parts.iter().map(|p| p.active).collect::<Vec<_>>(),
-            [true, false, false, false, false]
-        );
-        assert_eq!(d.parts[1].kind, PartKind::Mbr(5));
-        assert_eq!(
-            (d.parts[4].device.as_str(), &d.parts[4].kind),
-            ("/dev/nvme0n1p6", &PartKind::Mbr(0x8e))
-        );
+        let rows: Vec<_> = d
+            .parts
+            .iter()
+            .map(|p| (p.number, p.active, p.kind.clone()))
+            .collect();
+        let of = [
+            (1, true, PartKind::Mbr(0x83)),
+            (2, false, PartKind::Mbr(5)),
+            (3, false, PartKind::Mbr(7)),
+            (5, false, PartKind::Mbr(0x82)),
+            (6, false, PartKind::Mbr(0x8e)),
+        ];
+        assert_eq!(rows, of);
+        assert_eq!(d.parts[4].device, "/dev/nvme0n1p6");
 
         let d = one(BIG_SECTORS);
         assert_eq!((d.fault.as_ref(), d.sector_size), (None, Some(4096)));
         assert_eq!(places(&d), [(1, 256, 131_072), (3, 393_472, 1_703_424)]);
+
+        // With CR LF, and without an end to the last line.
+        for text in [GPT, DOS] {
+            assert_eq!(one(&text.replace('\n', "\r\n")), one(text));
+            assert_eq!(one(text.trim_end()), one(text));
+        }
     }
 
     #[test]
     fn the_older_forms_are_told_apart() {
+        // autorewritten
         let d = one(OLD_DOS);
         assert_eq!((d.fault.as_ref(), d.form), (None, Form::Exact));
         assert_eq!(places(&d), [(1, 2048, 1_024_000), (2, 1_026_048, 13)]);
+        assert!(d.parts[0].active && !d.parts[1].active);
+        assert_eq!(one(&OLD_DOS.replace("System", "Type")), d);
+
         let d = one(OLD_GPT);
         assert_eq!(
             (d.fault.as_ref(), d.form, d.parts.len()),
@@ -741,16 +801,19 @@ Disk identifier: 0x000a1b2c
             d.id.as_deref(),
             Some("0e2f9e5b-5c0e-4c5b-8c41-0a7a3e0f6b21")
         );
+
         let d = one(CYLINDERS);
         assert_eq!(
             (d.fault.as_ref(), d.form, d.parts.len()),
             (None, Form::Cylinders, 0)
         );
         assert_eq!((d.bytes, d.sector_size), (10_737_418_240, Some(512)));
+        assert_eq!((d.table, d.id), (None, None));
     }
 
     #[test]
-    fn other_tables_and_remarks() {
+    fn other_tables_and_no_table() {
+        // autorewritten
         let sun = "Disk /dev/sde: 1 GiB, 1073741824 bytes, 2097152 sectors\n\
             Geometry: 255 heads, 63 sectors/track, 130 cylinders\n\
             Units: sectors of 1 * 512 = 512 bytes\n\
@@ -758,10 +821,56 @@ Disk identifier: 0x000a1b2c
             I/O size (minimum/optimal): 512 bytes / 512 bytes\n\
             Disklabel type: sun\n\nDevice Start End Sectors Size Id Type Flags\n";
         let d = one(sun);
-        assert_eq!(
-            (d.fault, d.table),
-            (None, Some(TableKind::Other("sun".into())))
-        );
+        assert_eq!((d.fault, d.form), (None, Form::Exact));
+        assert_eq!(d.table, Some(TableKind::Other("sun".into())));
+        // The value is taken as it is.
+        let d = one(&GPT.replace("type: gpt", "type: gpt "));
+        assert_eq!(d.table, Some(TableKind::Other("gpt ".into())));
+        assert_eq!((d.fault, d.id, d.parts), (None, None, vec![]));
+
+        let d = one(SMALL);
+        assert_eq!((d.fault, d.form, d.table), (None, Form::NoTable, None));
+        // A label, and no partition yet.
+        let empty = GPT.lines().take(7).collect::<Vec<_>>().join("\n");
+        let d = one(&empty);
+        assert_eq!((d.fault, d.form), (None, Form::Exact));
+        assert_eq!((d.table, d.parts.len()), (Some(TableKind::Gpt), 0));
+    }
+
+    /// Of cylinders and of other tables only the sector size is read.
+    #[test]
+    fn where_only_the_size_is_taken() {
+        // autorewritten
+        let cylinders = "Disk /dev/sda: 1 MiB, 1048576 bytes\nUnits = cylinders of 1\n";
+        let sun = &format!("{SMALL}Disklabel type: sun\n");
+        for text in [cylinders, sun] {
+            let any = ["rubbish", "Disklabel type: ", "Disk identifier: x"];
+            fine(text, &any);
+            fine(text, &["Units: x", "Sector size (logical/physical)"]);
+            refused(text, &["Sector size (logical/physical): x"]);
+        }
+        // Told once, wherever.
+        let size = "Sector size (logical/physical): 4096 bytes / 4096 bytes";
+        refused(sun, &[size]);
+        let sized = format!("{cylinders}{size}\n");
+        assert_eq!(one(&sized).sector_size, Some(4096));
+        refused(&sized, &[size]);
+
+        // Units after the label aren't seen.
+        let (first, rest) = SMALL.split_once('\n').unwrap();
+        whole(&format!("{first}\nDisklabel type: sun\n{rest}"), MISSING);
+        // Cylinders only in place of sectors.
+        refused(SMALL, &["Units = cylinders of 1"]);
+        // No fdisk prints them last.  What came before stays.
+        let late = DOS.replace("Units: sectors of 1 * 512 = 512 bytes\n", "");
+        let d = one(&(late + "Units = cylinders of 1\n"));
+        assert_eq!((d.fault, d.form), (None, Form::Cylinders));
+        assert_eq!((d.table, d.parts.len()), (Some(TableKind::Dos), 5));
+    }
+
+    #[test]
+    fn remarks_are_no_disks_fault() {
+        // autorewritten
         let noisy = format!(
             "fdisk: cannot open /dev/sr0: No medium found\n\
              GPT PMBR size mismatch (8388607 != 6291455) will be corrected by write.\n\
@@ -770,106 +879,552 @@ Disk identifier: 0x000a1b2c
              fdisk: cannot open /dev/fd0: No such device or address\n\n{DOS}"
         );
         let all = parse(noisy.as_bytes()).unwrap();
-        assert_eq!(all.len(), 2);
-        assert!(all.iter().all(|d| d.fault.is_none()), "{all:?}");
-        let empty = GPT.lines().take(7).collect::<Vec<_>>().join("\n");
-        let d = one(&empty);
-        assert_eq!(
-            (d.fault, d.table, d.parts.len()),
-            (None, Some(TableKind::Gpt), 0)
-        );
+        assert_eq!(all, [one(GPT), one(DOS)]);
+
+        for text in [GPT, SMALL] {
+            fine(
+                text,
+                &[
+                    "Partition 1 does not start on physical sector boundary",
+                    "Partition 1 does not start on physical sector boundary...",
+                    "Partition 2 does not end on cylinder boundary.",
+                    "Partition table entries are not in disk order.",
+                    "GPT PMBR size mismatch (1 != 2) will be corrected by write.",
+                    "The backup GPT table is corrupt, but the primary appears OK, so that will be used.",
+                    "The primary GPT table is corrupt, but the backup appears OK, so that will be used.",
+                    "Disk /dev/sdb doesn't contain a valid partition table",
+                    "WARNING: fdisk GPT support is currently new, and so on",
+                    "fdisk: cannot open /dev/sr0: No medium found",
+                    "\u{a0}\u{3000} ",
+                ],
+            );
+            refused(
+                text,
+                &[
+                    "Partition 1 does not start",
+                    "Partition1 does not start on physical sector boundary",
+                    "Partition 1does not start on physical sector boundary",
+                    "Partition 1 does not start on physical sector boundary. ",
+                    " Partition 2 does not end on cylinder boundary.",
+                    "Partition2 does not end on cylinder boundary.",
+                    "Partition 2does not end on cylinder boundary.",
+                    "Partition table entries are in disk order.",
+                    "GPT PMBR size mismatch (1 != 2) will be corrected by w",
+                    "GPT PMBR size mismatch (1 != 2 will be corrected by write.",
+                    "GPT PMBR size mismatch 1 != 2) will be corrected by write.",
+                    "The backup GPT table isn't there",
+                    "The primary GPT table is corrupt",
+                    "Disk sdb doesn't contain a valid partition table",
+                    "WARNING: something else",
+                    "fdisk: cannot open it",
+                ],
+            );
+        }
     }
 
     #[test]
     fn a_fault_is_one_disks_own() {
-        for (from, to) in [
-            ("2014", "2015"),
-            ("8388608 sectors", "8388607 sectors"),
-            ("4294967296 bytes", "4294967297 bytes"),
-            ("1 * 512 = 512", "1 * 512 = 4096"),
-            ("1 * 512 = 512", "2 * 512 = 1024"),
-            (
-                "Sector size (logical/physical): 512",
-                "Sector size (logical/physical): 4096",
-            ),
-            (
-                "Sector size (logical/physical): 512",
-                "Sector size (logical/physical): 500",
-            ),
-            ("Units: sectors of 1 * 512 = 512 bytes\n", ""),
-            (
-                "Disk identifier: C5BE81EF-8E9D-438C-9181-C1B34BC9FE16\n",
-                "",
-            ),
-            ("Disk identifier: C5", "Disk identifier: 5"),
-            ("Disklabel type: gpt", "Disklabel type: dos"),
-            ("Disklabel type: gpt\n", ""),
-            ("/dev/sda2 ", "/dev/sda1 "),
-            ("/dev/sda2 ", "/dev/sdb2 "),
-            ("/dev/sda2 ", "/dev/sda0 "),
-            ("/dev/sda2 ", "/dev/sda "),
-            ("BIOS boot", ""),
-            ("1007K", "x"),
-            ("     34 ", "      0 "),
-            ("1400000 1419999", "8400000 8419999"),
-            ("Device       Start", "Device       Begin"),
-            ("I/O size", "Something new: 5\nI/O size"),
-            (
-                "I/O size (minimum/optimal): 512 bytes / 512 bytes\n",
-                "I/O size: a\nUnits: b\nI/O size: c\n",
-            ),
-            ("EFI System", "EFI \u{1b}[2J"),
+        // autorewritten
+        let other = one(DOS);
+        // The line that isn't understood, or 1 and what is wrong with the whole.
+        for (from, to, line, why) in [
+            ("2014", "2015", 10, ""),
+            ("8388608 sectors", "8388607 sectors", 1, SIZES),
+            ("4294967296 bytes", "4294967297 bytes", 1, SIZES),
+            ("1 * 512 = 512", "1 * 512 = 4096", 3, ""),
+            ("1 * 512 = 512", "2 * 512 = 1024", 3, ""),
+            ("1 * 512 = 512", "1 * 4096 = 4096", 1, SIZES),
+            ("l): 512", "l): 4096", 1, SIZES),
+            ("l): 512", "l): 500", 4, ""),
+            (", 8388608 sectors", "", 1, MISSING),
+            ("Disk identifier: C5", "Disk identifier: 5", 7, ""),
+            ("Disklabel type: gpt", "Disklabel type: dos", 7, ""),
+            ("Disklabel type: gpt", "Disklabel type: ", 6, ""),
+            ("Disklabel type: gpt\n", "", 6, ""),
+            ("/dev/sda2 ", "/dev/sda1 ", 1, TWICE),
+            ("/dev/sda2 ", "/dev/sdb2 ", 11, ""),
+            ("/dev/sda2 ", "/dev/sda0 ", 11, ""),
+            ("/dev/sda2 ", "/dev/sda ", 11, ""),
+            ("BIOS boot", "", 10, ""),
+            ("1007K", "x", 10, ""),
+            ("  34    2047    2014 ", "   0    2047    2048 ", 1, OUTSIDE),
+            ("1400000 1419999", "8400000 8419999", 1, OUTSIDE),
+            ("Device       Start", "Device       Begin", 9, ""),
+            ("I/O size", "Something new: 5\nI/O size", 5, ""),
+            ("I/O", "I/O size: a\nUnits: b\nI/O size: c\nI/O", 5, ""),
+            ("EFI System", "EFI \u{1b}[2J", 11, ""),
+            // No start of a block: what follows is still the one before's.
+            ("Disk model", "Disk /dev/\u{1b}: x\nDisk model", 2, ""),
         ] {
             assert!(GPT.contains(from), "{from}");
-            let two = format!("{}\n{DOS}", GPT.replacen(from, to, 1));
-            let all = parse(two.as_bytes()).unwrap();
+            let spoiled = GPT.replacen(from, to, 1);
+            let all = parse(format!("{spoiled}\n{DOS}").as_bytes()).unwrap();
             assert_eq!(all.len(), 2, "{from}");
-            assert!(all[0].fault.is_some(), "{from} -> {to}: {:?}", all[0]);
-            assert_eq!(
-                (all[0].form, all[0].parts.len()),
-                (Form::NoTable, 0),
-                "{from}"
-            );
-            assert_eq!(all[1].fault, None, "{from}");
+            let d = &all[0];
+            assert_eq!(d.fault, Some(fault(&spoiled, line, why)), "{from} -> {to}");
+            // The rest of it can't be used by mistake.
+            assert_eq!(d.device, "/dev/sda");
+            assert_eq!((d.form, &d.table), (Form::NoTable, &None), "{from}");
+            assert_eq!((&d.id, d.parts.len()), (&None, 0), "{from}");
+            assert_eq!(all[1], other, "{from}");
         }
-        let hybrid = DOS.replace(" 7 HPFS", "ee HPFS");
-        assert!(one(&hybrid).fault.is_some());
-        let twice = parse(format!("{GPT}\n{GPT}").as_bytes()).unwrap();
-        assert!(twice.iter().all(|d| d.fault.is_some()));
-        // One that isn't a block's start as it should be is still one.
-        let d = &parse(b"Disk /dev/sda: odd\nUnits: x\n").unwrap()[0];
-        assert_eq!(
-            (&d.device[..], d.fault.as_ref().unwrap().line),
-            ("/dev/sda", 1)
+        // Without one of its lines.
+        for (start, why) in [("Units", MISSING), ("Sector", MISSING), ("Disk id", NO_ID)] {
+            let left: Vec<_> = GPT.lines().filter(|l| !l.starts_with(start)).collect();
+            whole(&left.join("\n"), why);
+        }
+        // Not UTF-8: the text is as near as can be.
+        let d = &parse(&[GPT.as_bytes(), b"a\xff\n"].concat()).unwrap()[0];
+        let f = d.fault.as_ref().unwrap();
+        assert_eq!((f.line, f.text.as_str()), (14, "a\u{fffd}"));
+    }
+
+    #[test]
+    fn the_first_fault_counts() {
+        // autorewritten
+        // Of two lines, and the block is not read on.
+        let text = format!("{SMALL}one\nDisk model: x\n\u{1b}\ntwo\n");
+        let d = one(&text);
+        assert_eq!(d.fault, Some(fault(&text, 4, "")));
+        assert_eq!(d.model, None);
+        // What was read before stays.
+        assert_eq!((d.bytes, d.sector_size), (1_048_576, Some(512)));
+        let d = one(&GPT.replace("Disklabel type: gpt", "x"));
+        assert_eq!(d.model.as_deref(), Some("QEMU HARDDISK"));
+
+        // Of a line and the whole.
+        let sizes = SMALL.replace("2048 sectors", "2047 sectors");
+        refused(&sizes, &["x"]);
+
+        // Of the whole: each of these has the faults of those below it too.
+        let (label, _) = GPT_ROWS.split_once("Disk id").unwrap();
+        let header = "Device Start End Sectors Size Type\n";
+        let both = "/dev/sda1 1 9 9 1K x\n/dev/sda1 0 9 10 1K x\n";
+        let first = "Disk /dev/sda: 1 MiB, 1048576 bytes\n";
+        whole(&format!("{first}{label}{header}{both}"), MISSING);
+        whole(&format!("{sizes}{label}{header}{both}"), SIZES);
+        whole(&format!("{SMALL}{label}{header}{both}"), NO_ID);
+        whole(&format!("{SMALL}{GPT_ROWS}{both}"), TWICE);
+        // Row by row.
+        let past = "/dev/sda2 2048 2048 1 1K x\n";
+        whole(&format!("{SMALL}{GPT_ROWS}{past}{both}"), OUTSIDE);
+    }
+
+    #[test]
+    fn the_first_line() {
+        // autorewritten
+        // The device as near as can be told, and the bytes as far as they were read.
+        for (line, device, bytes) in [
+            ("Disk /dev/sda: odd", "/dev/sda", 0),
+            ("Disk /", "/", 0),
+            ("Disk /dev/a:b: x", "/dev/a:b", 0),
+            ("Disk /dev/a:b x", "/dev/a", 0),
+            ("Disk /dev/a\tb: 1, 512 bytes, 1 sectors", "/dev/a\tb", 0),
+            ("Disk /dev/a b: 1, 512 bytes, 1 sectors", "/dev/a", 0),
+            ("Disk /devil: 1, 512 bytes, 1 sectors", "/devil", 0),
+            ("Disk /dev/a: 512 bytes, 1 sectors", "/dev/a", 0),
+            ("Disk /dev/a: 1, +512 bytes, 1 sectors", "/dev/a", 0),
+            ("Disk /dev/a: 1, 18446744073709551616 bytes", "/dev/a", 0),
+            ("Disk /dev/a: 1,  bytes, 1 sectors", "/dev/a", 0),
+            ("Disk /dev/a: 1, 512 bytes, 1 sector", "/dev/a", 512),
+            ("Disk /dev/a: 1, 512 bytes, 1 sectors, 2", "/dev/a", 512),
+            ("Disk /dev/a: 1, 512 bytes, ", "/dev/a", 512),
+        ] {
+            // Its other lines aren't looked at.
+            let d = one(&format!("{line}\nUnits: x\n"));
+            assert_eq!((d.device.as_str(), d.bytes), (device, bytes), "{line}");
+            assert_eq!(d.fault, Some(fault(line, 1, "")));
+        }
+        let rest = SMALL.split_once('\n').unwrap().1;
+        for line in [
+            "Disk /dev/a:b: , 1048576 bytes, 2048 sectors",
+            "Disk /dev/a:b: x: y, 01048576 bytes, 02048 sectors",
+        ] {
+            let d = one(&format!("{line}\n{rest}"));
+            assert_eq!((d.fault, d.device.as_str()), (None, "/dev/a:b"));
+        }
+        // As many bytes as there can be.
+        let most = "Disk /dev/a: x, 18446744073709551615 bytes, 36028797018963968 sectors";
+        whole(&format!("{most}\n{rest}"), SIZES);
+    }
+
+    #[test]
+    fn lines_that_come_once() {
+        // autorewritten
+        for line in [
+            "Disk model: x",
+            // Empty, but there.
+            "Disk model: ",
+            "I/O size (minimum/optimal): 1",
+        ] {
+            refused(&format!("{SMALL}{line}\n"), &[line]);
+        }
+        for (line, model) in [
+            ("Disk model:   ", None),
+            ("Disk model", None),
+            ("Disk model: a: b  c ", Some("a: b  c")),
+        ] {
+            let d = one(&format!("{SMALL}{line}\n"));
+            assert_eq!((d.fault, d.model.as_deref()), (None, model));
+        }
+        let (_, sizes) = SMALL.split_once('\n').unwrap();
+        refused(SMALL, &sizes.lines().collect::<Vec<_>>());
+        let table = format!("{SMALL}{MBR_ROWS}");
+        refused(&table, &MBR_ROWS.lines().collect::<Vec<_>>());
+        refused(&table, &["Disk label type: gpt"]);
+
+        for line in [
+            "Alignment offset: 3584 bytes",
+            "Geometry: 255 heads, 63 sectors/track, 1 cylinders",
+            "Geometry",
+            "255 heads, 63 sectors/track, 1 cylinders, total 2048 sectors",
+        ] {
+            fine(&format!("{SMALL}{line}\n"), &[line]);
+        }
+        refused(
+            SMALL,
+            &[
+                "Disk model:",
+                "disk model: x",
+                "Disklabel type",
+                "Disklabel type: ",
+                "255 heads, 63 sectors",
+                "255 heads,63 sectors/track, 1 cylinders",
+                "255 heads, 63 sectors/track,1 cylinders",
+            ],
         );
     }
 
     #[test]
+    fn what_a_line_can_say() {
+        // autorewritten
+        let lines: Vec<_> = SMALL.lines().collect();
+        let [first, units, size] = lines[..] else {
+            panic!("{SMALL}")
+        };
+        let text = format!("{first}\n{size}\n");
+        fine(
+            &text,
+            &[
+                "Units = sectors of 1 * 512 = 512 bytes",
+                "Units: sectors of 1 * 0512 = 512 bytes",
+            ],
+        );
+        refused(
+            &text,
+            &[
+                "Units: sectors of 1 * 512 = +512 bytes",
+                "Units: sectors of 1 * 512 = 512",
+                "Units: sectors of 1 * x = x bytes",
+                "Units = cylinders of",
+                "Units",
+            ],
+        );
+
+        // Of the second size nothing is asked.
+        let size =
+            |bytes: &str| format!("Sector size (logical/physical): {bytes} bytes / x bytes / ");
+        for bytes in [512, 1024, 2048, 4096] {
+            let sectors = format!("{} sectors", 1_048_576 / bytes);
+            let first = first.replace("2048 sectors", &sectors);
+            let units = units.replace("512", &bytes.to_string());
+            let d = one(&format!("{first}\n{units}\n{}", size(&format!("0{bytes}"))));
+            assert_eq!((d.fault, d.sector_size), (None, Some(bytes)));
+        }
+        // The last is 512 more than an u32 can be.
+        for bytes in ["", "+512", "0", "256", "513", "1536", "8192", "4294967808"] {
+            refused(&format!("{first}\n{units}\n"), &[&size(bytes)]);
+        }
+
+        let text = format!("{first}\n{units}\n");
+        refused(&text, &["Sector size (logical/physical): 512 bytes /"]);
+
+        refused(SMALL, &["Disk identifier: 0x6fbfc5dc"]);
+        let dos = one(&format!(
+            "{SMALL}Disklabel type: dos\nDisk identifier: 0x6FBFC5DC\n"
+        ));
+        assert_eq!((dos.fault, dos.id.as_deref()), (None, Some("6fbfc5dc")));
+        for (kind, id) in [
+            ("dos", "0X6fbfc5dc"),
+            ("dos", "6fbfc5dc"),
+            ("dos", "0x6fbfc5d"),
+            ("dos", "0x6fbfc5dcc"),
+            ("dos", "0x6fbfc5dg"),
+            ("dos", "0x6fbfc5dc "),
+            ("gpt", "0x6fbfc5dc"),
+            ("gpt", "0e2f9e5b-5c0e-4c5b-8c41-0a7a3e0f6b2g"),
+            ("gpt", "0e2f9e5b-5c0e-4c5b-8c410-a7a3e0f6b21"),
+            ("gpt", "0e2f9e5b-5c0e-4c5b-8c41"),
+            ("gpt", "0e2f9e5b-5c0e-4c5b-8c41-0a7a3e0f6b21-"),
+            ("gpt", "0e2f9e5b-5c0e-4c5b-8c41-0a7a3e0f6b21 "),
+        ] {
+            let text = format!("{SMALL}Disklabel type: {kind}\n");
+            refused(&text, &[&format!("Disk identifier: {id}")]);
+        }
+    }
+
+    #[test]
+    fn headers() {
+        // autorewritten
+        let tables = [MBR_ROWS, BLOCK_ROWS, GPT_ROWS, ROUNDED_ROWS];
+        let parts = tables.map(|t| t.trim_end().rsplit_once('\n').unwrap());
+        for (n, (label, header)) in parts.into_iter().enumerate() {
+            let above = format!("{SMALL}{label}\n");
+            // Any space between the words, but no other words, and no row before it.
+            fine(&above, &[header, &header.replace(' ', "\t \u{a0}")]);
+            let longer = format!("{header} x");
+            refused(&above, &[&longer, &header[2..], "/dev/sda1 1 1 1 1K x"]);
+            // Without a label, and below one of the other kind.
+            refused(SMALL, &[header]);
+            let (other, _) = parts[(n + 2) % 4];
+            refused(&format!("{SMALL}{other}\n"), &[header]);
+        }
+
+        let numbered = format!("{SMALL}{ROUNDED_ROWS}");
+        let named = numbered.replace("# Start End Size Type Name", "Device Start End Size Type");
+        assert_eq!(one(&named).form, Form::Rounded);
+        for text in [&numbered, &named] {
+            fine(text, &["/dev/sda1 x", " 1 x", "18446744073709551615"]);
+            refused(text, &["/dev/sdb1 x", "+1 x", "18446744073709551616"]);
+        }
+    }
+
+    #[test]
+    fn rows_agree_with_themselves() {
+        // autorewritten
+        let gpt = &format!("{SMALL}{GPT_ROWS}");
+        fine(
+            gpt,
+            &[
+                "/dev/sda1 1 1 1 1K x",
+                "/dev/sda1 0010 11 02 1K x",
+                // The size is for people.
+                "/dev/sda1 10 11 2 1 x",
+                "/dev/sda1 10 11 2 1.5M x",
+                "/dev/sda1 10 11 2 1KIB x",
+            ],
+        );
+        refused(
+            gpt,
+            &[
+                "/dev/sda1 11 10 0 1K x",
+                "/dev/sda1 10 11 1 1K x",
+                "/dev/sda1 +10 11 2 1K x",
+                "/dev/sda1 0 18446744073709551615 0 1K x",
+                "/dev/sda1 0 18446744073709551615 18446744073709551615 1K x",
+                "/dev/sda1 * 10 11 2 1K x",
+                "/dev/sda1 10 11 2 1,5M x",
+                "/dev/sda1 10 11 2 1k x",
+                "/dev/sda1 10 11 2 M x",
+                "/dev/sda1 10 11 2 1K",
+                "/dev/sda1 10 11 2 1K  \u{a0}",
+                "/dev/sda1 10 11 2",
+                "/dev/sda1",
+            ],
+        );
+        let mbr = &format!("{SMALL}{MBR_ROWS}");
+        fine(
+            mbr,
+            &[
+                "/dev/sda1 * 10 11 2 1K 83 x",
+                "/dev/sda1 10 11 2 1K 0 x",
+                "/dev/sda1 10 11 2 1K fF x",
+            ],
+        );
+        refused(
+            mbr,
+            &[
+                "/dev/sda1 * * 10 11 2 1K 83 x",
+                "/dev/sda1 *10 11 2 1K 83 x",
+                "/dev/sda1 10 11 2 1K 83",
+                "/dev/sda1 10 11 2 1K 083 x",
+                "/dev/sda1 10 11 2 1K +5 x",
+                "/dev/sda1 10 11 2 1K 8g x",
+                // GPT, and fdisk could make nothing of it.
+                "/dev/sda1 10 11 2 1K ee GPT",
+                "/dev/sda1 10 11 2 1K EE x",
+                "/dev/sda1 10 11 2 1K ef GPT",
+            ],
+        );
+        // In KiB, and half a one more.
+        let blocks = &format!("{SMALL}{BLOCK_ROWS}");
+        fine(
+            blocks,
+            &[
+                "/dev/sda1 * 10 11 1 83 x",
+                "/dev/sda1 10 10 0+ 83 x",
+                "/dev/sda1 10 12 1+ 83 x",
+            ],
+        );
+        refused(
+            blocks,
+            &[
+                "/dev/sda1 10 11 2 83 x",
+                "/dev/sda1 10 11 01 83 x",
+                "/dev/sda1 10 11 1+ 83 x",
+                "/dev/sda1 10 12 1 83 x",
+                // 1 << 55 sectors: more bytes than there can be.
+                "/dev/sda1 1 36028797018963968 0 83 x",
+            ],
+        );
+        // Without the sector size nobody knows.
+        let (units, _) = SMALL.split_once("Sector").unwrap();
+        let row = "/dev/sda1 10 11 1 83 x";
+        refused(&format!("{units}{BLOCK_ROWS}"), &[row]);
+
+        // The name can have anything in it but space at its ends, and only an MBR's
+        // is compared with an id.
+        for (shown, name) in [
+            ("a: b  c\td", "a: b  c\td"),
+            (" x \u{a0}", "x"),
+            ("82 Linux", "82 Linux"),
+        ] {
+            let d = one(&format!("{gpt}/dev/sda1 10 11 2 1K {shown}\n"));
+            assert_eq!(d.parts[0].kind, PartKind::Gpt(name.into()));
+        }
+    }
+
+    #[test]
+    fn a_partition_is_on_the_disk() {
+        // autorewritten
+        let gpt = &format!("{SMALL}{GPT_ROWS}");
+        fine(
+            gpt,
+            &["/dev/sda1 1 2047 2047 1K x", "/dev/sda1 2047 2047 1 1K x"],
+        );
+        for row in [
+            "0 2047 2048",
+            "2047 2048 2",
+            "2048 2048 1",
+            "18446744073709551615 18446744073709551615 1",
+        ] {
+            whole(&format!("{gpt}/dev/sda1 {row} 1K x\n"), OUTSIDE);
+        }
+    }
+
+    /// One wrong bit makes 83 an 82; the name beside it stays.
+    #[test]
+    fn a_type_that_is_not_its_name_is_damage() {
+        // autorewritten
+        let mbr = &format!("{SMALL}{MBR_ROWS}");
+        for (id, name) in [
+            ("5", "Extended"),
+            ("7", "HPFS/NTFS/exFAT"),
+            ("b", "W95 FAT32"),
+            ("c", "W95 FAT32 (LBA)"),
+            ("f", "W95 Ext'd (LBA)"),
+            ("82", "Linux swap / Solaris"),
+            ("83", "Linux"),
+            ("8e", "Linux LVM"),
+            ("ef", "EFI (FAT-12/16/32)"),
+            ("fd", "Linux raid autodetect"),
+        ] {
+            let row = |id: &str, name: &str| format!("/dev/sda1 1 9 9 5K {id} {name}");
+            // `Something else` can be a name of another fdisk's.
+            fine(mbr, &[&row(id, name), &row(id, "Something else")]);
+            fine(mbr, &[&row("80", &name.to_lowercase())]);
+            refused(mbr, &[&row("80", name), &row("80", &format!(" {name} "))]);
+        }
+        let swapped = DOS.replace("82 Linux swap / Solaris", "82 Linux");
+        assert_eq!(one(&swapped).fault, Some(fault(&swapped, 12, "")));
+    }
+
+    #[test]
+    fn two_blocks_of_one_device() {
+        // autorewritten
+        // The second has a fault of its own already.
+        let odd = "Disk /dev/sda: odd\n";
+        let all = parse(format!("{GPT}\n{DOS}\n{odd}").as_bytes()).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[1], one(DOS));
+        for d in [&all[0], &all[2]] {
+            let fault = d.fault.as_ref().unwrap();
+            assert_eq!((fault.what.as_str(), fault.line), (WHAT, 0));
+            assert_eq!(fault.text, "Disk /dev/sda is listed more than once");
+            assert_eq!((d.form, &d.table), (Form::NoTable, &None));
+            assert_eq!((&d.id, d.parts.len()), (&None, 0));
+        }
+    }
+
+    #[test]
     fn text_without_a_disk_is_not_understood() {
-        assert_eq!(parse(b"").unwrap(), []);
-        assert_eq!(parse(b"\n\n").unwrap(), []);
-        assert!(parse(b"\nfdisk: cannot open /dev/sda: Permission denied\n").is_err());
-        let e = parse(b"\nPlatte /dev/sda: 4 GiB\n").unwrap_err();
-        assert_eq!((&e.what[..], e.line), (WHAT, 2));
-        assert!(parse(b"\xff\n").is_err());
-        let many = "Disk /dev/a: x\n".repeat(DISKS_MAX + 1);
-        assert!(parse(many.as_bytes()).is_err());
-        let row = |n| format!("/dev/sda{n} {n}00 {n}00 1 1K unknown\n");
-        let rows = (5..=300).fold(GPT.to_owned(), |s, n| s + &row(n));
-        assert!(one(&rows).fault.is_some());
+        // autorewritten
+        for blank in ["", "\n\n", " \t\n\u{a0}\u{3000}\r\n"] {
+            assert_eq!(parse(blank.as_bytes()).unwrap(), []);
+        }
+        // The first line that has something on it, remarks too.
+        for (text, line) in [
+            ("\nfdisk: cannot open /dev/sda: Permission denied\nx\n", 2),
+            ("\nPlatte /dev/sda: 4 GiB\nx\n", 2),
+            ("Disk /dev/sda doesn't contain a valid partition table\n", 1),
+            (" Disk /dev/sda: 1 MiB, 1048576 bytes, 2048 sectors\n", 1),
+            ("\n\n\u{1b}\nx\n", 3),
+            ("x\n\u{1b}\n", 1),
+        ] {
+            let e = parse(text.as_bytes()).unwrap_err();
+            assert_eq!(e, fault(text, line, ""));
+        }
+        assert_eq!(parse(b"\xff\n").unwrap_err().line, 1);
+        // Forgotten as soon as there is a disk.
+        assert_eq!(one(&format!("x\n\u{1b}\n{SMALL}")), one(SMALL));
+    }
+
+    #[test]
+    fn the_most_that_is_read() {
+        // autorewritten
+        let disk = |n: usize| format!("Disk /dev/a{n}: x\n");
+        let most: String = (1..=DISKS_MAX).map(disk).collect();
+        assert_eq!(parse(most.as_bytes()).unwrap().len(), 4096);
+        // Whatever came before.
+        let more = format!("{most}{}{}", disk(4097), disk(4098));
+        assert_eq!(parse(more.as_bytes()).unwrap_err(), fault(&more, 4097, ""));
+
+        let row = |n: usize| format!("/dev/sda{n} {n} {n} 1 512B x");
+        let most: Vec<_> = (1..=PARTS_MAX).map(row).collect();
+        let most = format!("{SMALL}{GPT_ROWS}{}\n", most.join("\n"));
+        let d = one(&most);
+        assert_eq!((d.fault, d.parts.len()), (None, 256));
+        refused(&most, &[&row(257)]);
+    }
+
+    /// Wherever a log ends, a table has its identifier, and a faulty disk has no table.
+    #[test]
+    fn cut_anywhere() {
+        // autorewritten
+        for text in [GPT, DOS, OLD_DOS, OLD_GPT, CYLINDERS] {
+            for n in (0..text.len()).step_by(3) {
+                for d in parse(&text.as_bytes()[..n]).unwrap_or_default() {
+                    let told = match d.table {
+                        Some(TableKind::Gpt | TableKind::Dos) => d.id.is_some(),
+                        Some(TableKind::Other(_)) | None => d.id.is_none() && d.parts.is_empty(),
+                    };
+                    assert!(told, "{n}: {d:?}");
+                    assert!(d.fault.is_none() || d.table.is_none(), "{n}: {d:?}");
+                }
+            }
+        }
     }
 
     #[test]
     fn the_numbers_of_partitions() {
+        // autorewritten
         for (disk, part, n) in [
             ("/dev/sda", "/dev/sda12", Some(12)),
+            ("/dev/sda", "/dev/sdap1", Some(1)),
             ("/dev/nvme0n1", "/dev/nvme0n1p3", Some(3)),
             ("/dev/mapper/mpatha", "/dev/mapper/mpatha-part1", Some(1)),
             ("/dev/mapper/mpatha", "/dev/mapper/mpathap1", Some(1)),
+            ("/dev/loop1", "/dev/loop1-part2", Some(2)),
             ("/dev/loop1", "/dev/loop12", None),
+            ("/dev/sda", "/dev/sda", None),
+            ("/dev/sda", "/dev/sdb1", None),
+            ("/dev/sda", "/dev/sda-part", None),
+            ("/dev/sda", "/dev/sda0", None),
             ("/dev/sda", "/dev/sda01", None),
             ("/dev/sda", "/dev/sda+1", None),
             ("/dev/sda", "/dev/sda1x", None),
+            ("/dev/sda", "/dev/sda4294967295", Some(u32::MAX)),
+            ("/dev/sda", "/dev/sda4294967296", None),
             ("/dev/sda", "/dev/sda99999999999", None),
         ] {
             assert_eq!(part_number(disk, part), n, "{part}");

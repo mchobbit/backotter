@@ -914,10 +914,10 @@ Its cases are run by name; the results of 2026-12-28:
 
 | Case | What it shows | Result |
 |---|---|---|
-| `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` starts the backup, once per boot, on the first console; nothing written before `YES` | PASS |
+| `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
 | `screen:bios`, `screen:uefi` | The same with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
-| `full:freebsd15:uefi` | The same with ZFS.  The restored disk's boot was run by itself (`boot:`), after a fault in the test script | PASS |
+| `full:freebsd15:uefi` | The same with ZFS | PASS |
 | `older` | After a new image over the stick: the older backups are listed, and one is restored and boots, without a write to the partition table | PASS |
 
 `full` and `older` also show that a backup's start gets

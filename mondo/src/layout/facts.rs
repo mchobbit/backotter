@@ -188,6 +188,7 @@ impl Facts {
 
 /// Every parser over its part of BACKUP.
 pub fn read(backup: &Backup) -> Facts {
+    // autorewritten
     let b = Source(backup);
     let log = &backup.log;
     let mut notes = backup.notes.clone();
@@ -200,16 +201,13 @@ pub fn read(backup: &Backup) -> Facts {
         config: b.record("tmp/mondorestore.cfg", "mondorestore.cfg", conf::mondo),
         mountlist: b.record("tmp/mountlist.txt", "mountlist.txt", mountlist::parse),
         lvm_commands: b.record("tmp/i-want-my-lvm", "i-want-my-lvm", lvm::commands),
-        raidtab: match b.file("etc/raidtab", tables::raidtab) {
-            Found::Absent => b.record("etc/raidtab", "/etc/raidtab", tables::raidtab),
-            found => found,
-        },
+        raidtab: b.file_or_record("etc/raidtab", tables::raidtab),
         mbr: b.record("BOOTLOADER.MBR", "BOOTLOADER.MBR", tables::mbr),
 
         fdisk: parsed(&log.fdisk, fdisk::parse),
         mounts: parsed(&log.mounts, tables::mounts),
-        cmdline: parsed(&log.cmdline, |t| {
-            conf::cmdline("the log's cmdline section", t)
+        cmdline: parsed(&log.cmdline, |text| {
+            conf::cmdline("the log's cmdline section", text)
         }),
         swaps: parsed(&log.swaps, tables::swaps),
         mdstat: parsed(&log.mdstat, tables::mdstat),
@@ -225,8 +223,8 @@ pub fn read(backup: &Backup) -> Facts {
         fstab: b.fstab(&mut notes),
         fstab_copy: b.record("etc/fstab", "Mondo's copy of /etc/fstab", tables::fstab),
         crypttab: b.file("etc/crypttab", tables::crypttab),
-        mdadm: b.first(["etc/mdadm/mdadm.conf", "etc/mdadm.conf"], |_, t| {
-            tables::mdadm(t)
+        mdadm: b.first(["etc/mdadm/mdadm.conf", "etc/mdadm.conf"], |_, text| {
+            tables::mdadm(text)
         }),
         os_release,
         os_copy,
@@ -234,24 +232,21 @@ pub fn read(backup: &Backup) -> Facts {
         releases: b.releases(),
         hostname: b.hostname(),
         default_grub: b.shell("etc/default/grub"),
-        grub_drop_ins: b.below(GRUB_D, |name, t| {
-            conf::drop_in(&format!("/{GRUB_D}{name}"), t)
+        grub_drop_ins: b.below(GRUB_D, |name, text| {
+            conf::drop_in(&format!("/{GRUB_D}{name}"), text)
         }),
-        kernel_cmdline: b.file("etc/kernel/cmdline", |t| {
-            conf::cmdline("/etc/kernel/cmdline", t)
+        kernel_cmdline: b.file("etc/kernel/cmdline", |text| {
+            conf::cmdline("/etc/kernel/cmdline", text)
         }),
         selinux: b.shell("etc/selinux/config"),
         resume: b.shell("etc/initramfs-tools/conf.d/resume"),
-        mke2fs: match b.file("etc/mke2fs.conf", conf::mke2fs) {
-            Found::Absent => b.record("etc/mke2fs.conf", "/etc/mke2fs.conf", conf::mke2fs),
-            found => found,
-        },
+        mke2fs: b.file_or_record("etc/mke2fs.conf", conf::mke2fs),
         lvm_backups: b.below("etc/lvm/backup/", lvm::backup),
         lvm_devices: b.file("etc/lvm/devices/system.devices", lvm_devices),
         grub_cfg: b.grub_cfg(),
         env_block: b.env_block(),
-        loader_entries: b.below("boot/loader/entries/", |name, t| {
-            grubcfg::scan(&format!("/boot/loader/entries/{name}"), t)
+        loader_entries: b.below("boot/loader/entries/", |name, text| {
+            grubcfg::scan(&format!("/boot/loader/entries/{name}"), text)
         }),
         esps: b.esps(),
         names: backup.names.clone(),
@@ -259,8 +254,20 @@ pub fn read(backup: &Backup) -> Facts {
         unused: Vec::new(),
         notes,
     };
+    // Which these are, only the parsers can tell.
     facts.unused = b.unused(&facts);
     facts
+}
+
+impl Source<'_> {
+    /// The file at PATH, or Mondo's copy where there is none.  A bad file is no reason
+    /// to take the copy.
+    fn file_or_record<T>(&self, path: &str, f: impl Fn(&[u8]) -> Parsed<T>) -> Found<T> {
+        match self.file(path, &f) {
+            Found::Absent => self.record(path, &format!("/{path}"), f),
+            found => found,
+        }
+    }
 }
 
 /// How the words of a file that can't be used are found.

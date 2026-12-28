@@ -82,8 +82,10 @@ pub enum TargetAnswer {
     },
 }
 
-/// What the file says, each key as the module doc has it; one left out has
-/// its default.
+/// What the file says, each key as the module doc has it.  These have no
+/// default and must be there: `format`, `schema`, `target`, `password_file`,
+/// `keyboard`, and `recovery_words_file` unless `recovery_key` is false.
+/// Any other top-level key has its default when left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answers {
     pub record: Vec<String>,

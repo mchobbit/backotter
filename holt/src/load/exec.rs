@@ -140,6 +140,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     // Its standard output and error, and how many of the two are open.
     let mut got = [Vec::new(), Vec::new()];
     let mut open = got.len();
+    let mut seen = 0;
     let mut silence = Silence::new();
     let waited = wait_passing_term(&mut child.child, &mut || {
         for (is_err, piece) in rx.try_iter() {
@@ -147,6 +148,11 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             match piece {
                 Some(p) => got[usize::from(is_err)].extend(p),
                 None => open -= 1,
+            }
+        }
+        if c.archiver {
+            for l in outage_lines(&got[1], &mut seen) {
+                eprintln!("bko-holt load: {l}");
             }
         }
         if let Some(secs) = silence.due() {
@@ -323,6 +329,22 @@ fn silent_text(c: &Cmd, secs: u64) -> String {
     )
 }
 
+/// The archiver's whole lines in ERR from *SEEN on that say its repository
+/// went away (a backup drive pulled out, a network down: it waits for it, for
+/// minutes) or is back: shown as they come, the rest only at a failure.
+fn outage_lines(err: &[u8], seen: &mut usize) -> Vec<String> {
+    let new = &err[*seen..];
+    let Some(end) = new.iter().rposition(|b| *b == b'\n') else {
+        return Vec::new();
+    };
+    *seen += end + 1;
+    String::from_utf8_lossy(&new[..end])
+        .lines()
+        .filter(|l| l.contains("the repository doesn't answer") || l.contains("the repository answers again"))
+        .map(|l| plan::text_repo_redacted(l.trim_end()).into_owned())
+        .collect()
+}
+
 /// Waits for CHILD, `run_cmd`'s command, with TICK at each look.  A SIGTERM
 /// or SIGHUP bko-holt took meanwhile (crate::sys::catch_term_signals) goes
 /// on to CHILD (alone: it shares bko-holt's process group), and SIGKILL
@@ -477,7 +499,12 @@ fn failed_text(
             ));
         }
         if is_full.is_none() {
-            text.push_str(CHECK_REPO);
+            // (rustic-bko's word for having given up on its repository.)
+            text.push_str(if err.contains("the repository doesn't answer any more") {
+                REPO_GONE
+            } else {
+                CHECK_REPO
+            });
         }
         return text;
     }
@@ -1429,6 +1456,10 @@ fn asks_restore_help(c: &Cmd) -> bool {
 
 /// What a copy that left files without contents says to do.
 const CHECK_REPO: &str = "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.";
+
+/// The same where the repository went away in the middle (its drive pulled
+/// out, the network down): nothing says it is damaged.
+const REPO_GONE: &str = "\n    The repository didn't answer any more: its drive was pulled out, or the network is down. Once it is back (mounted again where it was), run the restore stage again: it copies only what is missing.";
 
 /// After a copy that failed: the target tree isn't mounted any more, though
 /// it was as the copy began.  FreeBSD unmounts a UFS whose disk stops
@@ -7567,6 +7598,29 @@ mod tests {
     /// FreeBSD unmounts its UFS, and the backup isn't to blame.
     #[test]
     fn a_target_gone_in_the_middle_of_the_copy_is_named() {
+    #[test]
+    fn a_repository_gone_away_is_said_as_it_happens() {
+        let c = Cmd {
+            archiver: true,
+            ..Cmd::new(&["rustic-bko", "restore"])
+        };
+        let status = std::process::Command::new("false").status().unwrap();
+        let lost = "[ERROR] restore a: contents not restored: pack x not read: ";
+        let e = format!("{lost}the repository doesn't answer any more\n");
+        assert!(failed_text(&c, "rustic-bko", &status, &e, &[]).ends_with(REPO_GONE));
+        let e = format!("{lost}bad sector\n");
+        assert!(failed_text(&c, "rustic-bko", &status, &e, &[]).ends_with(CHECK_REPO));
+        let mut seen = 0;
+        let mut err = b"[WARN] pack x not read (try 1 of 3)\n[WARN] the repository doesn't".to_vec();
+        assert!(outage_lines(&err, &mut seen).is_empty());
+        err.extend(b" answer, waiting up to 300s for it: https://u:secret@h/r\n[INFO] the rep");
+        let l = outage_lines(&err, &mut seen);
+        assert_eq!(l, ["[WARN] the repository doesn't answer, waiting up to 300s for it: https://u:REDACTED@h/r"]);
+        err.extend(b"ository answers again\n");
+        assert_eq!(outage_lines(&err, &mut seen), ["[INFO] the repository answers again"]);
+        assert!(outage_lines(&err, &mut seen).is_empty());
+    }
+
         let (t, s, l) = restored("load-exec-gone", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = layout_of(&l);

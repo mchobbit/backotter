@@ -24,10 +24,11 @@ impl Acls {
     }
 
     fn cost(&self) -> usize {
-        let who = |e: &AclEntry| size_of::<AclEntry>() + e.who.as_ref().map_or(0, Vec::len);
-        let named: usize = self.access.iter().chain(&self.default).map(who).sum();
-        let values = self.values.iter().map(|(a, v)| a.len() + v.len() + 48);
-        size_of::<Self>() + named + values.sum::<usize>()
+        let entry = |e: &AclEntry| size_of::<AclEntry>() + e.who.as_ref().map_or(0, Vec::len);
+        let value = |(name, value): &Xattr| size_of::<Xattr>() + name.len() + value.len();
+        let entries = self.access.iter().chain(&self.default).map(entry);
+        let values = self.values.iter().map(value);
+        size_of::<Self>() + entries.chain(values).sum::<usize>()
     }
 }
 
@@ -41,6 +42,7 @@ struct Object {
     /// The file has another inode too, which this one couldn't be linked to.
     is_copy: bool,
     acls: Option<Box<Acls>>,
+    /// `OBJECT` and its ACLs, without its names.
     cost: usize,
 }
 
@@ -58,13 +60,14 @@ pub struct Links {
     paths: HashMap<Rc<RelPath>, (u64, u64)>,
     /// By object, then in the order they came.
     names: BTreeMap<(u64, u64), Rc<RelPath>>,
+    /// In the order they were made.
     objects: BTreeMap<u64, Object>,
     /// By `Entry::file`: the inodes a later name can be linked to, no two of
     /// them on one file system.
     files: HashMap<u64, Vec<u64>>,
-    /// The next key, of an object or a name.
+    /// The last key given out, to an object or a name.
     next: u64,
-    /// This set's first object.
+    /// Where the keys of this set's objects begin.
     first: u64,
     lacks: bool,
     cost: usize,

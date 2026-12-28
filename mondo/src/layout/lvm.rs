@@ -536,6 +536,8 @@ pub enum LvmSize {
     Percent(u8),
 }
 
+/// The commands in `i-want-my-lvm`; the rest of it is talk.
+///
 /// # Errors
 ///
 /// A command that isn't understood.
@@ -550,10 +552,10 @@ pub fn commands(text: &[u8]) -> Result<LvmCommands, NotUnderstood> {
 }
 
 fn command(out: &mut LvmCommands, line: &str) -> Option<()> {
+    // autorewritten
     let words: Vec<_> = line.split_ascii_whitespace().collect();
-    let command = match words[..] {
-        ["#", "lvm", ..] => &words[2..],
-        ["#", "echo", "y", "|", "lvm", ..] => &words[5..],
+    let command = match &words[..] {
+        ["#", "lvm", command @ ..] | ["#", "echo", "y", "|", "lvm", command @ ..] => command,
         ["(mkfs", "-t", "foo", device, "or", ..] => {
             let (group, name) = device.strip_prefix("/dev/")?.split_once('/')?;
             // Mindi loses the `lvcreate` line of some, but not this one.
@@ -561,59 +563,67 @@ fn command(out: &mut LvmCommands, line: &str) -> Option<()> {
         }
         _ => return Some(()),
     };
-    match command.split_first()? {
-        (&("vgchange" | "vgscan"), _) => Some(()),
-        (&"pvcreate", rest) => {
+    let (verb, rest) = command.split_first()?;
+    match *verb {
+        "vgchange" | "vgscan" => Some(()),
+        "pvcreate" => {
             let devices = rest.iter().filter(|w| w.starts_with('/'));
             out.pvs.extend(devices.map(ToString::to_string));
             Some(())
         }
-        (&"vgcreate", [name, rest @ ..]) => {
-            let mut group = LvmGroup {
-                name: name_ok(name).then(|| (*name).into())?,
-                extent_bytes: None,
-                pvs: Vec::new(),
-            };
-            let mut words = rest.iter();
-            while let Some(&w) = words.next() {
-                match w {
-                    "-l" | "-p" => {
-                        words.next()?;
-                    }
-                    "-s" => group.extent_bytes = Some(extent(words.next()?)?),
-                    _ if w.starts_with('/') => group.pvs.push(w.into()),
-                    _ => return None,
-                }
-            }
-            let new = out.groups.iter().all(|g| g.name != group.name);
-            new.then(|| out.groups.push(group))
-        }
-        (&"lvcreate", rest) => {
-            let (mut size, mut name, mut group) = (None, None, None);
-            let mut words = rest.iter();
-            while let Some(&w) = words.next() {
-                match w {
-                    "-l" => size = Some(lv_size(words.next()?)?),
-                    "-n" => name = Some(*words.next()?),
-                    "-i" | "-I" | "-r" => {
-                        words.next()?;
-                    }
-                    _ if !w.starts_with('-') && group.is_none() => group = Some(w),
-                    _ => return None,
-                }
-            }
-            volume_named(out, group?, name?, Some(size?))
-        }
+        "vgcreate" => vgcreate(out, rest),
+        "lvcreate" => lvcreate(out, rest),
         _ => None,
     }
 }
 
+/// `vg0 -l 0 -p 0 -s 4.00m /dev/sda2`.
+fn vgcreate(out: &mut LvmCommands, words: &[&str]) -> Option<()> {
+    // autorewritten
+    let mut words = words.iter().copied();
+    let mut group = LvmGroup {
+        name: words.next().filter(|name| name_ok(name))?.into(),
+        extent_bytes: None,
+        pvs: Vec::new(),
+    };
+    while let Some(word) = words.next() {
+        match word {
+            "-l" | "-p" => _ = words.next()?,
+            "-s" => group.extent_bytes = Some(extent(words.next()?)?),
+            _ if word.starts_with('/') => group.pvs.push(word.into()),
+            _ => return None,
+        }
+    }
+    let new = out.groups.iter().all(|g| g.name != group.name);
+    new.then(|| out.groups.push(group))
+}
+
+/// `-i 2 -I 64 -r auto -l 89%VG -n root vg0`.
+fn lvcreate(out: &mut LvmCommands, words: &[&str]) -> Option<()> {
+    // autorewritten
+    let (mut size, mut name, mut group) = (None, None, None);
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "-l" => size = Some(lv_size(words.next()?)?),
+            "-n" => name = Some(words.next()?),
+            "-i" | "-I" | "-r" => _ = words.next()?,
+            _ if !word.starts_with('-') && group.is_none() => group = Some(word),
+            _ => return None,
+        }
+    }
+    volume_named(out, group?, name?, Some(size?))
+}
+
+/// Adds the volume.  If a line before named it, nothing changes, but a SIZE
+/// (so an `lvcreate`) is refused.
 fn volume_named(
     out: &mut LvmCommands,
     group: &str,
     name: &str,
     size: Option<LvmSize>,
 ) -> Option<()> {
+    // autorewritten
     if !name_ok(group) || !name_ok(name) || out.volumes.len() > VOLUMES_MAX {
         return None;
     }
@@ -632,37 +642,31 @@ fn volume_named(
 
 /// `4.00m`: what `vgdisplay` shows, with its unit cut to a letter.
 fn extent(text: &str) -> Option<u64> {
-    let unit = match text.chars().next_back()? {
-        'k' => 10,
-        'm' => 20,
-        'g' => 30,
-        't' => 40,
-        _ => return None,
-    };
-    let (whole, part) = text[..text.len() - 1]
-        .split_once('.')
-        .unwrap_or((text, "0"));
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // autorewritten
+    let (whole, part) = text.split_once('.')?;
     // An extent is a power of two or a multiple of 128 KiB, so a part of a
     // unit would have been shown rounded.
-    let whole =
-        Some(whole).filter(|w| digits(w) && digits(part) && part.bytes().all(|b| b == b'0'));
-    let n: u64 = whole?.parse().ok()?;
-    n.checked_mul(1 << unit).filter(|&n| n > 0)
+    let unit: u64 = match part.strip_prefix('0')?.trim_start_matches('0') {
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => return None,
+    };
+    unit.checked_mul(digits(whole)?).filter(|&n| n > 0)
 }
 
 /// `89%VG`, or extents where that would be 0.
 fn lv_size(text: &str) -> Option<LvmSize> {
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     match text.strip_suffix("%VG") {
-        Some(p) => {
-            let p = p.parse().ok().filter(|&n| n <= 100 && digits(p))?;
-            Some(LvmSize::Percent(p))
-        }
-        None => Some(LvmSize::Extents(
-            text.parse().ok().filter(|_| digits(text))?,
-        )),
+        Some(p) => digits(p).filter(|&p| p <= 100).map(LvmSize::Percent),
+        None => digits(text).map(LvmSize::Extents),
     }
+}
+
+/// An unsigned number, without the `+` that `parse` takes.
+fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    text.parse().ok().filter(|_| !text.starts_with('+'))
 }
 
 #[cfg(test)]

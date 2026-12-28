@@ -260,6 +260,7 @@ fn compare(c: &Case<'_>) -> Vec<String> {
         }],
         at_setup: c.at_setup.as_ref(),
         layouts_since: c.since.then(|| SINCE_IN.to_string()),
+        since_unread: false,
         password_hint: c.hint.then(|| "the blue notebook".to_string()),
     })
     .unwrap();
@@ -513,6 +514,22 @@ fn layouts_since_against_bko_store() {
             n += 1;
         }
     }
+    // One that says that the time isn't known: bko-store passes that on, and
+    // takes no time of its own.
+    let f = d.join("unread.json");
+    let key = system::SINCE_UNREAD_KEY;
+    std::fs::write(
+        &f,
+        format!(r#"{{"format": "backotter-system", "{key}": true}}"#),
+    )
+    .unwrap();
+    let (code, out) = store(&[
+        "layouts-since",
+        snaps_file.to_str().unwrap(),
+        f.to_str().unwrap(),
+        ids[0],
+    ]);
+    assert_eq!((code, out.trim_end()), (0, "unread"));
     // No system.json at all.
     let (code, out) = store(&["layouts-since", snaps_file.to_str().unwrap(), "-", ids[0]]);
     assert_eq!((code, out.as_str()), (0, ""));

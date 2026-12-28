@@ -313,6 +313,7 @@ mod linux {
             capture,
             at_setup: None,
             layouts_since: None,
+            since_unread: false,
             password_hint: None,
         })
         .map_err(failed)?;

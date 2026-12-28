@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/boot/efi", "/", "/home", "/var/cache", "/var/log"],
+        "system": true,
         "largest": {
           "partition": "vda2",
           "size_bytes": 25453133824,

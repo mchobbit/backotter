@@ -9,12 +9,13 @@ use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::snap::listing::Listing;
-use bko_backup::store::{Machine, Store};
+use bko_backup::status::{RunResult, last_runs};
+use bko_backup::store::{LOGS_KEPT, Logs, Machine, Store};
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
 use bko_holt::testutil::TempDir;
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
@@ -29,6 +30,16 @@ struct Test {
     drive: PathBuf,
     layout: Value,
     tree: PathBuf,
+    /// The run's result.json can't be written, nor its oldest log deleted.
+    logs_stuck: bool,
+}
+
+/// What rustic-bko answers of the repository's snapshots.
+struct Repository {
+    /// `snapshots --json`.
+    snapshots: String,
+    /// The shell's cases of `dump ID:PATH`.
+    dumps: String,
 }
 
 impl Host for Test {
@@ -98,6 +109,12 @@ impl Host for Test {
     }
 
     fn release_tree(&mut self) -> Vec<String> {
+        if self.logs_stuck {
+            let log = std::fs::read_dir(&self.paths.logs).unwrap();
+            let run = log.map(|e| e.unwrap().path()).max().unwrap();
+            // (Where result.json is written before it gets its name.)
+            std::fs::create_dir_all(run.join("result.json.new/x")).unwrap();
+        }
         Vec::new()
     }
 
@@ -212,6 +229,22 @@ fn files(layout: &Value) -> Vec<String> {
 /// where setup left out `LEFT_OUT`: system.json's `layout` and the files of the
 /// LUKS2 headers; and what the run said.
 fn kept(layout: Value, left_out: &str) -> (Value, Vec<String>, Vec<String>) {
+    let none = Repository {
+        snapshots: "[]".into(),
+        dumps: String::new(),
+    };
+    let (doc, headers, said, _) = ran(layout, left_out, &none, false);
+    (doc.at(&["layout"]).unwrap().clone(), headers, said)
+}
+
+/// `kept`, with the snapshots REPO answers and `Test::logs_stuck`: the whole
+/// system.json, and what `status` says of the runs after it.
+fn ran(
+    layout: Value,
+    left_out: &str,
+    repo: &Repository,
+    logs_stuck: bool,
+) -> (Value, Vec<String>, Vec<String>, Vec<RunResult>) {
     let tmp = TempDir::new("bkob-kept");
     let tp = tmp.path();
     let paths = Paths {
@@ -237,13 +270,16 @@ for a; do
 	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
 	--help) echo '--add-file'; exit ;;
 	config) echo '{{"version": 2, "id": "{REPO}"}}'; exit ;;
-	snapshots) echo '[]'; exit ;;
+	snapshots) echo '{}'; exit ;;
+	{}
 	backup) backup=1 ;;
 	esac
 done
 [ "$backup" ] && /bin/cp '{}/system.json' '{}' && printf '%s\n' "$@" >'{}'
 exit 1
 "#,
+        repo.snapshots,
+        repo.dumps,
         paths.work.display(),
         aside.display(),
         args.display()
@@ -286,7 +322,17 @@ exit 1
         drive,
         layout,
         tree,
+        logs_stuck,
     };
+    let oldest = t.paths.logs.join("20200101-000000");
+    if logs_stuck {
+        std::fs::create_dir(&t.paths.logs).unwrap();
+        let logs = Logs::open(&t.paths.logs).unwrap();
+        for n in 0..LOGS_KEPT {
+            logs.new_run(&format!("20200101-0000{n:02}")).unwrap();
+        }
+        std::fs::set_permissions(&oldest, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
     let mut rep = Report::default();
     let o = Options {
         dry_run: false,
@@ -300,12 +346,105 @@ exit 1
         stop.text
     );
     let doc = json(&std::fs::read_to_string(aside).unwrap());
-    let layout = doc.at(&["layout"]).unwrap().clone();
     let args = std::fs::read_to_string(args).unwrap();
     let at = format!("--add-file={}/", run::HEADERS_AT);
     let headers = args.lines().filter_map(|a| a.strip_prefix(&at));
     let headers = headers.filter_map(|a| Some(a.split_once('=')?.0.to_string()));
-    (layout, headers.collect(), rep.said)
+    let (runs, _) = last_runs(&t.paths.logs, &|| None);
+    if logs_stuck {
+        std::fs::set_permissions(&oldest, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    (doc, headers.collect(), rep.said, runs.unwrap())
+}
+
+/// A result that can't be written is said with the reason, and an old log
+/// that can't be deleted; the run ends as it did, and status doesn't call it
+/// stopped for certain.
+#[test]
+fn a_result_that_cant_be_written_is_said() {
+    let none = Repository {
+        snapshots: "[]".into(),
+        dumps: String::new(),
+    };
+    let data = r#"{"uuid": "W-1"}"#;
+    let (_, _, said, runs) = ran(dump(), data, &none, true);
+    let one = |what: &str| {
+        let n = said.iter().filter(|l| l.contains(what)).count();
+        assert_eq!(n, 1, "{what}: {said:?}");
+    };
+    one("this run's result couldn't be written (can't write ");
+    // (root deletes it all the same.)
+    let mine = TempDir::new("bkob-uid");
+    if std::fs::metadata(mine.path()).unwrap().uid() != 0 {
+        one("old logs weren't deleted: can't remove ");
+    }
+    assert_eq!((runs[0].exit, runs[0].code.as_str()), (None, "no_result"));
+    assert!(
+        runs[0].text.ends_with(", or couldn't write its result"),
+        "{runs:?}"
+    );
+    // One that is written is whole, and nothing is said.
+    let (_, _, said, runs) = ran(dump(), data, &none, false);
+    assert!(!said.iter().any(|l| l.contains("result")), "{said:?}");
+    assert_eq!(runs[0].code, "backup_failed");
+}
+
+/// The newest checked backup's system.json can't be read (an unchecked one
+/// after it can): said, and the time since which the backups hold their
+/// layout is the one before's, or, with none that says it, left out; a
+/// backup skipped by the check for a second machine is said too.
+#[test]
+fn a_checked_backup_that_cant_be_read_is_said() {
+    let mut l = dump();
+    let dmi = json(r#"{"product_uuid": "this one"}"#);
+    l.at_mut(&["host"]).unwrap().put("dmi", dmi);
+    let host = l.str_at(&["host", "hostname"]).unwrap().to_string();
+    let snap = |c: &str, day: u32, tag: &str| {
+        format!(
+            r#"{{"time": "2026-12-{day:02}T00:00:00Z", "tree": "e{day}", "paths": ["/"], "hostname": "{host}",
+                "tags": [{tag}], "id": "{}"}}"#,
+            c.repeat(64)
+        )
+    };
+    let snapshots = format!(
+        "[{}, {}, {}]",
+        snap("a", 20, ""),
+        snap("b", 21, ""),
+        snap("c", 22, r#""bko-unchecked""#)
+    )
+    .replace('\n', "");
+    let system = |rest: &str| {
+        format!(
+            r#"{{"format": "backotter-system", "schema": 1, "sequence": 7, "machine": {{"install_id": "{ID}", "dmi": {{"system_uuid": "another"}}}}{rest}}}"#
+        )
+    };
+    let says = |since: &str| Repository {
+        snapshots: snapshots.clone(),
+        dumps: format!(
+            "aaaa*:/*) echo '{}'; exit ;;\n\tbbbb*:/*) echo 'a bad sector' >&2; exit 1 ;;\n\tcccc*:/*) echo '{}'; exit ;;",
+            system(since),
+            system("")
+        ),
+    };
+    let data = r#"{"uuid": "W-1"}"#;
+    let since = "2026-11-20T10:00:00Z";
+    let b = "b".repeat(64);
+    let unread = format!("the checked backup {b}'s system.json can't be read (");
+    let skipped = "the check whether two machines share this repository skipped 1 backup ";
+    for (found, rest) in [
+        (true, format!(r#", "layouts_since": "{since}""#)),
+        (false, String::new()),
+    ] {
+        let (doc, _, said, _) = ran(l.clone(), data, &says(&rest), false);
+        let of = |what: &str| said.iter().filter(|l| l.starts_with(what)).count();
+        assert_eq!((of(&unread), of(skipped)), (1, 1), "{said:?}");
+        assert_eq!(doc.get_str("layouts_since"), found.then_some(since));
+        let key = doc.get("layouts_since_unread");
+        assert_eq!(key.is_some(), !found, "{key:?}");
+        assert_eq!(doc.get_u64("sequence"), Some(8));
+        let unknown = said.iter().any(|l| l.contains("isn't known now"));
+        assert_eq!(unknown, !found, "{said:?}");
+    }
 }
 
 /// The names of those of DEVS that are marked `left_out`.

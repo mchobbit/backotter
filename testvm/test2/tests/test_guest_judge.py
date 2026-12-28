@@ -570,6 +570,25 @@ class Free(unittest.TestCase):
     def test_nothing_parsable(self):
         self.assertEqual(self.free("Filesystem\n").v, "FAIL")
 
+    def test_small_or_read_only_by_design(self):
+        """steamos3's 64 MiB efi-A and kdelinux's erofs /usr (t2v-20261227T2020-69ee,
+        t2v-20261228T0135-35e2): limits.json classes those lines, and no other of theirs."""
+        with open(os.path.join(REPO, "testvm", "test2", "guest", "limits.json"), encoding="utf-8") as f:
+            limits = json.load(f)
+        head = "=== cmd df\nFilesystem 1024-blocks Used Available Capacity Mounted on\n"
+        root = "/dev/vda2 62910428 18379552 42693664 31% /\n"
+        for name, row, more in (
+                ("steamos3", "/dev/nvme0n1p3 65390 824 64566 2% /efi\n",
+                 "/dev/nvme0n1p3 65390 64000 1390 98% /efi\n"),
+                ("kdelinux", "/sysroot/system/kde-linux_202611270255.erofs 7736456 7736456 0 100% /usr\n",
+                 "/sysroot/system/kde-linux_202611270255.erofs 7736456 7736456 0 100% /usr\n"
+                 "/dev/vda1 4188132 4100000 88132 98% /boot\n")):
+            for rows, want in ((root + row, "LIMIT"), (root + more, "FAIL")):
+                d = J.judge_free(J.parse_sections(head + rows), POLICY)
+                self.assertEqual(d.v, "FAIL", (name, rows))
+                got = J.apply_limits({"image:free": d.v}, {"image:free": d}, limits[name])
+                self.assertEqual(got["image:free"], want, (name, d.lines))
+
 
 class Kernels(unittest.TestCase):
     # K-slackware also needs check-image.sh's slackware-boot: the loader boots the newest kernel.

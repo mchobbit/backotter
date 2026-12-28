@@ -406,6 +406,7 @@ make-img.sh takes it from there. So new artwork needs no new slim.
 | the same theme | casper initrd | make-img.sh's appended cpio (:554-840), taken from the layer squashfs with `unsquashfs` (one copy feeds both); later cpio entries win, as the casper script patches already rely on |
 | the splash watchdog: `scripts/init-premount/backotter-splash-watchdog` and its line in `scripts/init-premount/ORDER` (PL10 F1; it replaced PL4's `backotter-splash-guard.timer`, `.service` and `/usr/lib/backotter/splash-guard`) | casper initrd | make-img.sh's appended cpio, from `stick/initrd/` (with `SCREEN` only) |
 | the stuck-splash drop-ins: `plymouth-quit.service.d/`, `plymouth-read-write.service.d/` and `plymouth-start.service.d/60-backotter-stuck-splash.conf` (PL10) | squashfs | `stick/layer/` (new files) |
+| the thermald drop-in: `thermald.service.d/60-backotter-unsupported-pc.conf` ("Failure visibility") | squashfs | `stick/layer/` (new file) |
 | the theme choice | kernel line | `plymouth.splash=bko`: no base config file is edited, which the layer rule forbids |
 | GRUB's designs (each its theme.txt, options.txt and pictures) | the ISO tree, `/boot/grub/themes/NAME/` | every directory of `stick/grub/themes/` in the repo, added to make-img.sh's `files` map, so md5sum.txt and `-map` follow |
 | artwork sources | `stick/art/` | not installed; the pictures are committed; an img-inputs.tsv row (`none`) |
@@ -728,6 +729,20 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   systemctl --failed)", and that line alone is enough to show the screen
   (OQ12). PL7, 2026-12-20: the menu's status screen shows it too, since the
   notes say that "menu" in bko-rescue's shell shows them again.
+- **A PC thermald can't manage** (2026-12-28, seen on the A100): the base's
+  `thermald.service`, Intel's heat daemon, failed there, so a healthy PC said
+  "Boot problems: 1 failed unit". By its source (2.5.12, Ubuntu 26.10's),
+  thermald ends with status 1 on a PC that is no laptop or tablet, or has no
+  usable sensors; systemd then starts it again until the start limit, and it
+  stays failed. But it also ends with 1 on some laptops it can manage, to be
+  started once more without its adaptive mode, so status 1 can't just count
+  as a success. A drop-in, `thermald.service.d/60-backotter-unsupported-pc.conf`,
+  counts its ends with 1 (`/run/backotter-thermald`) and skips the next start
+  after two: the unit is then inactive, not failed. The cost: two ends with 1
+  for another reason (another thermald runs, its directory in `/run` can't be
+  made, it loses its D-Bus name) are not reported. A crash still is, and so
+  is every other failed unit. The layer build checks the drop-in where the
+  base has thermald (Ubuntu 26.04's arm64 has none).
 - **Low RAM:** casper's warnings vanish under `quiet`, but
   `/run/backotter-lowmem` already makes the console say "low-RAM mode"
   (the launcher's RAM line), and the copy patch also sends a `plymouth
@@ -740,6 +755,11 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
 - **key-access** writes its notes to stderr, so to the journal
   (key-access:81, :178, :230, :237), and the remote-access text to
   `/run/backotter/remote-access`, which the console shows (its first notes).
+  That text says "at the address above", so the first notes show the PC's
+  addresses above it (2026-12-28; before, only the menu's status screen did),
+  or "no IPv4 address yet". Then a job looks again each second and draws the
+  screen again once there is one. The wait stays 8 s in all, one `read`: in a
+  loop of `read -t 1`, bash lost an Enter now and then.
   None of it needs the VT, so the splash hides nothing there.
 - **The plain boot stays visible:** "BackOtter menu (safe graphics)" boots
   with no splash and no `quiet`, and the serial entries show everything on the

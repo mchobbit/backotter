@@ -172,7 +172,7 @@ class TestInGuest(unittest.TestCase):
     def test_blocks_carry_their_package_manager(self):
         s = self.sections()
         for name, needle in (("Linux.apt", "snapshot.ubuntu.com"), ("Linux.apt", "Devuan's"), ("Linux.apt", "nilfs2"),
-                             ("Linux.common", "zfs-list.cache"), ("Linux.common", "has apt-get && has dpkg"),
+                             ("Linux.common", "zfs-list.cache"), ("Linux.common", "if has apt-get && has dpkg-query; then"),
                              ("Linux.pacman", "geo.mirror.pkgbuild.com"), ("Linux.pacman", "Artix's mirrors"),
                              ("Linux.common", "@factory"), ("Linux.common", "elif has pacman"),
                              ("Linux.common", "fedora-updates.repo"), ("Linux.dnf", "vault"), ("Linux.common", "has dnf"),
@@ -183,7 +183,7 @@ class TestInGuest(unittest.TestCase):
                              ("Linux.common", "^ID=mageia$"), ("Linux.urpmi", "urpmi --auto --auto-update"),
                              ("Linux.urpmi", "remove-old-kernels -a -m -n 2"), ("Linux.urpmi", "install DVD's media"),
                              ("Linux.common", "^ID=pclinuxos$"), ("Linux.pclos", "dnf -y distro-sync --refresh"),
-                             ("Linux.common", "has eopkg"), ("Linux.eopkg", "eopkg up -y"), ("Linux.eopkg", "eopkg dc"),
+                             ("Linux.common", "has eopkg"), ("Linux.eopkg", "LC_ALL=C.UTF-8 eopkg up -y"), ("Linux.eopkg", "eopkg dc"),
                              ("Linux.common", "has xbps-install"), ("Linux.apk", "apk upgrade"),
                              ("prologue", "/etc/gentoo-release"), ("Linux.portage", "emerge --sync"),
                              ("Linux.portage", "emerge -puDN"), ("Linux.portage", "emerge -uDNg"),
@@ -553,7 +553,7 @@ class TestInGuest(unittest.TestCase):
                 rc, n, out = self.run_fetched(section, 99, "E: Sub-process /usr/bin/dpkg returned an error code (1)")
                 self.assertEqual((rc, n), (100, 1), out)
         apt = self.sections()["Linux.apt"]
-        self.assertIn("fetched $apt install --only-upgrade $batch", apt)
+        self.assertIn("fetched $apt install --only-upgrade $batch $out", apt)
         self.assertNotRegex(apt, r"(?<!fetched )\$apt clean")
         self.assertIn("fetched $apt dist-upgrade", apt)
         pac = self.sections()["Linux.pacman"]
@@ -1366,6 +1366,94 @@ class TestInGuest(unittest.TestCase):
             "bash", "libpcre2-8-0", "libffi8", "libglib2.0-0t64", "unlisted", "gcc-16-base",
             "libgcc-s1", "cyc-b", "cyc-a", "rc=0", "rc=0"], r.stderr)
 
+    def run_leave_out(self, dist, batch, without="", dist_rc=0, batch_rc=0, without_rc=0):
+        """Linux.apt's dist_sim, then leave_out for the batch dbus-daemon curl, under an apt-get
+        whose simulations print DIST (dist-upgrade), BATCH, and WITHOUT (the batch with a "NAME-").
+        (stdout's lines, $out, the apt-get calls)."""
+        apt = self.sections()["Linux.apt"]
+        m = re.search(r"^( *)sim_new\(\) \{.*?^\1leave_out\(\) \{\n.*?^\1\}\n", apt, re.M | re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("dist", dist), ("batch", batch), ("without", without)):
+                Path(d, name).write_text(text)
+            stub = Path(d, "apt-get")
+            stub.write_text(f"""#!/bin/sh
+echo "$*" >>{d}/calls
+case "$* " in
+*dist-upgrade*) cat {d}/dist; exit {dist_rc} ;;
+*"- "*) cat {d}/without; exit {without_rc} ;;
+*) cat {d}/batch; exit {batch_rc} ;;
+esac
+""")
+            stub.chmod(0o755)
+            code = (f'say() {{ echo "in-guest: $*"; }}\napt="{stub} -y"\n' + textwrap.dedent(m[0]).replace("/run/", d + "/")
+                    + 'out=stale; dist_sim; leave_out dbus-daemon curl; echo out=$out\n')
+            r = subprocess.run(["sh", "-c", code], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            *said, out = r.stdout.splitlines()
+            return said, out.removeprefix("out="), Path(d, "calls").read_text().splitlines()
+
+    def test_apt_batches_install_only_what_the_whole_upgrade_would(self):
+        """A batch with dbus-daemon but not dbus-user-session made apt install dbus-broker
+        (ubuntu26-raid, GuestTest2 t2v-20261227T2020-69ee): what a batch would newly install and
+        the dist-upgrade wouldn't is left out, when apt can do the batch without it."""
+        kernel = "Inst linux-image-7 (7.0 Ubuntu:26.04 [amd64])\n"
+        up = "Inst dbus-daemon [1-4] (1-4.1 Ubuntu:26.04 [amd64]) [dbus-user-session:amd64 ]\nInst curl [8-1] (8-2 Ubuntu:26.04 [amd64])\n"
+        broker = "Inst dbus-broker (37-5 Ubuntu:26.04/resolute [amd64])\nConf dbus-broker (37-5 Ubuntu:26.04/resolute [amd64])\n"
+        session = "Inst dbus-user-session [1-4] (1-4.1 Ubuntu:26.04 [amd64])\n"
+        dist = "-y -s dist-upgrade"
+        plain = "-y -s install --only-upgrade dbus-daemon curl"
+        left = "in-guest: this batch leaves out what the whole upgrade wouldn't install: dbus-broker"
+        kept = "in-guest: this batch installs what the whole upgrade wouldn't: dbus-broker"
+        self.assertEqual(self.run_leave_out(kernel + up + session, up + broker, up + session),
+                         ([left], "dbus-broker-", [dist, plain, plain + " dbus-broker-"]))
+        # Nothing new, or only what the dist-upgrade installs too: the batch goes as it is.
+        for batch in (up, up + kernel):
+            self.assertEqual(self.run_leave_out(kernel + up, batch), ([], "", [dist, plain]))
+        # The dist-upgrade installs nothing new, or installs it itself.
+        self.assertEqual(self.run_leave_out(up, up + broker, up + session)[1], "dbus-broker-")
+        self.assertEqual(self.run_leave_out(up + broker, up + broker), ([], "", [dist, plain]))
+        # apt can't without it, takes another in its place, or removes more: as it is, and said.
+        for kw in ({"without": "", "without_rc": 100}, {"without": up + "Inst other-bus (1 Ubuntu:26.04 [amd64])\n"},
+                   {"without": up + "Remv dbus-user-session [1-4]\n"}):
+            with self.subTest(**kw):
+                self.assertEqual(self.run_leave_out(up, up + broker, **kw)[:2], ([kept], ""))
+        # A simulation that fails decides nothing: the real run reports the error.
+        self.assertEqual(self.run_leave_out("", up + broker, dist_rc=100), ([], "", [dist]))
+        self.assertEqual(self.run_leave_out(up, "", batch_rc=100), ([], "", [dist, plain]))
+        apt = self.sections()["Linux.apt"]
+        self.assertRegex(apt, r"\n *leave_out \$batch\n *fetched \$apt install --only-upgrade \$batch \$out && fetched \$apt clean \|\| exit 1\n")
+        self.assertRegex(apt, r"\n *dist_sim\n *while \[ \$# -gt 0 \]; do\n")
+
+    def test_pikaos_apt_runs_without_pikmans_hook(self):
+        """pikman-update-manager 4.4 deletes the script its 1.3.2's Post-Invoke hook calls, and
+        the apt that installs it fails (pikaos4 and pikaos4-luks, GuestTest2
+        t2v-20261227T2020-69ee): on PikaOS only, apt's copy of apt.conf.d goes without that
+        hook; the guest's own files stay."""
+        apt = self.sections()["Linux.apt"]
+        m = re.search(r"^( *)sm=90-anduinos.*?^\1fi\n", apt, re.M | re.S)
+        self.assertIsNotNone(m)
+        hook, other = "99dpkgpikmanreload", "50appstream"
+        for osid, files, copy in (("pika", (hook, other), {other}), ("pika", (hook, other, "20packagekit"), {other}),
+                                  ("pika", (other,), None), ("pika", (other, "20packagekit"), {other}),
+                                  ("debian", (hook, other), None), ("debian", (hook, other, "20packagekit"), {hook, other})):
+            with self.subTest(osid=osid, files=files), tempfile.TemporaryDirectory() as d:
+                parts = Path(d, "etc/apt/apt.conf.d")
+                parts.mkdir(parents=True)
+                Path(d, "run").mkdir()
+                Path(d, "etc/os-release").write_text(f"NAME=x\nID={osid}\n")
+                for f in files:
+                    (parts / f).write_text("x\n")
+                code = 'say() { echo "$*"; }\n' + textwrap.dedent(m[0]).replace("/run/", d + "/run/").replace("/etc/", d + "/etc/")
+                r = subprocess.run(["sh", "-c", code + 'echo "conf=$APT_CONFIG"\n'], capture_output=True, text=True,
+                                   env={"PATH": os.environ["PATH"]})
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual({p.name for p in parts.iterdir()}, set(files))
+                got = Path(d, "run/bko-apt.conf.d")
+                self.assertEqual({p.name for p in got.iterdir()} if got.exists() else None, copy)
+                self.assertEqual(r.stdout.splitlines()[-1], "conf=" + (f"{d}/run/bko-apt.conf" if copy else ""))
+                self.assertEqual("pikman" in r.stdout, osid == "pika" and hook in files)
+
     def run_grubpc(self, devices="0", empty="0", upgradable=True, efi=False, mbr=b"\xebc\x90" + b"\0" * 381 + b"GRUB \0Geom",
                    disks="vda disk"):
         """Linux.apt's grub-pc install-device block, with debconf, apt, findmnt and lsblk stand-ins:
@@ -1935,10 +2023,11 @@ class TestInGuest(unittest.TestCase):
 
     def test_netbsd_postinstall_fixes_rc_d(self):
         """A netbsd-11 daily's new /etc/rc.d/network failed postinstall's rc check, and with it
-        sysupgrade (t2v-20261117T1639-dc6b): sysupgrade.conf has postinstall fix rc as well."""
+        sysupgrade (t2v-20261117T1639-dc6b), as its new /etc/defaults/rc.conf did the defaults
+        check (t2v-20261227T2020-69ee): sysupgrade.conf has postinstall fix both as well."""
         m = re.search(r'^POSTINSTALL_AUTOFIX="([^"]*)"$', self.sections()["NetBSD"], re.M)
         self.assertIsNotNone(m)
-        self.assertEqual(set(m[1].split()), {"obsolete", "mtree", "opensslcertsrehash", "rc"})
+        self.assertEqual(set(m[1].split()), {"obsolete", "mtree", "opensslcertsrehash", "rc", "defaults"})
 
     PKGS = "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/11.1/All"
     OLD = "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/amd64/11.0/All"
@@ -2150,16 +2239,22 @@ esac
         self.assertEqual((rc, lst, calls), (1, "old\n", ["--status"]), out)
         self.assertIn("in-guest: pacman-mirrors --status exited 2", out)
 
-    def run_keyrings(self, keyrings, newer, x11=False, si=None, rdd_rc=0, rc=0):
+    PPD = "-Qq power-profiles-daemon-biglinux"   # asked on every pacman guest
+
+    def run_keyrings(self, keyrings, newer, x11=False, si=None, rdd_rc=0, rc=0, installed=()):
         """Linux.pacman's -Sy, keyring and -Su lines under a stub pacman whose -Qqu names those
         of its arguments in NEWER (with none, every upgrade), and a fetched() that just runs.
         X11: plasma-x11-session is installed (-Qq); SI: what -Si plasma-workspace prints (None:
-        "was not found", exit 1); -Rdd exits RDD_RC.  The block must exit RC.  The pacman calls."""
+        "was not found", exit 1); -Rdd exits RDD_RC; INSTALLED: more packages -Qq finds, a pair
+        (asked, printed) where another package provides it.  The block must exit RC.  The pacman
+        calls, less PPD's when nothing of it is installed."""
         d = Path(tempfile.mkdtemp(prefix="t2-keyrings-"))
         self.addCleanup(shutil.rmtree, d, True)
         (d / "bin").mkdir()
         if si is not None:
             (d / "si").write_text(si)
+        qq = "".join(f'    [ "$2" = {a} ] && {{ echo {b}; exit 0; }}\n'
+                     for a, b in (i if isinstance(i, tuple) else (i, i) for i in installed))
         (d / "bin" / "pacman").write_text(f"""#!/bin/sh
 echo "$*" >>{d}/calls
 case $1 in
@@ -2170,7 +2265,7 @@ case $1 in
     exit $r ;;
 -Qq)
     [ "$2" = plasma-x11-session ] && [ {int(x11)} = 1 ] && {{ echo $2; exit 0; }}
-    echo "error: package '$2' was not found" >&2; exit 1 ;;
+{qq}    echo "error: package '$2' was not found" >&2; exit 1 ;;
 -Si)
     [ "$LC_ALL" = C ] || {{ echo "Em conflito com : plasma-x11-session"; exit 0; }}
     [ -f {d}/si ] && {{ cat {d}/si; exit 0; }}
@@ -2193,7 +2288,8 @@ esac
         self.assertEqual((r.returncode, "fell-through" in r.stdout.splitlines()), (rc, rc == 0), r.stdout + r.stderr)
         self.assertEqual(r.stderr, "")
         # (less the downloads' sizing, -Sup: test_big_downloads_go_to_a_tmpfs_when_the_cache_has_no_room's)
-        return [c for c in (d / "calls").read_text().splitlines() if not c.startswith("-Sup ")]
+        return [c for c in (d / "calls").read_text().splitlines()
+                if not c.startswith("-Sup ") and (installed or c != self.PPD)]
 
     X11 = "-Qq plasma-x11-session"
 
@@ -2332,6 +2428,40 @@ esac
         sec = self.sections()["Linux.pacman"]
         a = sec.index("if pacman -Qq plasma-x11-session")
         self.assertNotIn("os-release", sec[sec.rindex("\n        fi\n", 0, a):sec.index("\n        fi\n", a)])
+
+    # BigLinux's, as `pacman -Si` prints it (2026-12-28).
+    SI_PPD = textwrap.dedent("""\
+        Repository      : biglinux-stable
+        Name            : power-profiles-daemon-biglinux
+        Version         : 26.12.16-1103
+        Provides        : power-profiles-daemon=0.30
+        Depends On      : glib2  glibc  libgcc  libgudev  polkit  upower
+        Conflicts With  : power-profiles-daemon  tlp  biglinux-tlp-config  tlpui
+        Replaces        : power-profiles-daemon
+        Download Size   : 74.04 KiB
+        """)
+
+    def test_biglinux_power_profiles_daemon_takes_the_place_of_archs(self):
+        """power-profiles-daemon-biglinux 26.12 provides, replaces and conflicts with Arch's
+        power-profiles-daemon, which its 24.12 depended on, and pacman stops (biglinux, GuestTest2
+        t2v-20261227T2020-69ee): Arch's is removed first, only where both are installed and the
+        repositories' package names it in all three fields."""
+        big, arch = "power-profiles-daemon-biglinux", "power-profiles-daemon"
+        start, up = ["-Sy --noconfirm", self.X11, self.PPD], ["-Su --noconfirm"]
+        asked, si, rm = f"-Qq {arch}", f"-Si {big}", f"-Rdd --noconfirm {arch}"
+        self.assertEqual(self.run_keyrings([], [], installed=(big, arch), si=self.SI_PPD), start + [asked, si, rm] + up)
+        for field in ("Provides        : power-profiles-daemon=0.30", "Conflicts With  : power-profiles-daemon",
+                      "Replaces        : power-profiles-daemon"):
+            with self.subTest(without=field):
+                self.assertIn(field, self.SI_PPD)
+                text = self.SI_PPD.replace(field, field.split(":")[0] + ": None")
+                self.assertEqual(self.run_keyrings([], [], installed=(big, arch), si=text), start + [asked, si] + up)
+        # Updated already (the new package provides the name), or Arch's alone: nothing goes.
+        self.assertEqual(self.run_keyrings([], [], installed=(big, (arch, big)), si=self.SI_PPD), start + [asked] + up)
+        self.assertEqual(self.run_keyrings([], [], installed=(arch,), si=self.SI_PPD), start + up)
+        # A removal that fails stops the update before the upgrade.
+        self.assertEqual(self.run_keyrings([], [], installed=(big, arch), si=self.SI_PPD, rdd_rc=1, rc=1),
+                         start + [asked, si, rm])
 
     # endeavouros-grub's /etc/group and /etc/gshadow (2026-11-24, both cut short): the ISO's own
     # seven lines first, liveuser's removed, then systemd-sysusers's and the test user's.
@@ -3232,6 +3362,14 @@ class TestPkgset(TempDir):
 
     def test_pacman(self):
         self.check(self.run_script("Linux", {"pacman": "echo 'linux 7.2.arch1-1'"}), ["base pm pacman", "pkg linux 7.2.arch1-1"])
+
+    def test_pacman_with_a_dpkg_but_no_dpkg_query(self):
+        """BigLinux since December 2026: apt-get and dnf only exec pamac, and there is a dpkg
+        without dpkg-query.  in-guest.sh asks the same question (TestInGuest)."""
+        out = self.run_script("Linux", {
+            "apt-get": "exec pamac", "dnf": "exec pamac", "dpkg": "true", "rpm": "true",
+            "grep": f'exec {shutil.which("grep")} "$@"', "pacman": "echo 'linux 7.2.arch1-1'"})
+        self.check(out, ["base pm pacman", "pkg linux 7.2.arch1-1"])
 
     def test_xbps(self):
         out = self.run_script("Linux", {"xbps-install": "true", "xbps-query": "echo 'ii xbps-triggers-0.128_1 Triggers'"})

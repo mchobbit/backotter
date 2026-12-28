@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/boot"],
+        "system": true,
         "largest": {
           "partition": "vda1",
           "size_bytes": 36700160,

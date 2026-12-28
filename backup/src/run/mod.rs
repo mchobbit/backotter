@@ -1203,6 +1203,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     let SavedDoc {
         text: doc_text,
         since,
+        since_unread,
         known,
     } = saved?;
     after_step(h, &sp, &window, &req, &faults, &mut opened, rep)?;
@@ -1237,7 +1238,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     synced(h, rep)?;
     rep.checked = true;
-    if st.layouts_since.is_none() {
+    if st.layouts_since.is_none() && !since_unread {
         if let Some(s) = &snap {
             if let Some(t) = system::since_after_pass(since.as_deref(), s) {
                 state::write_layouts_since(&st.dir, &opened.repository_id, &t)
@@ -1779,6 +1780,12 @@ fn luks_version(layout: &Value, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The system.json dumped as B.
+fn parse_system(b: Vec<u8>) -> Result<Value, String> {
+    let t = String::from_utf8(b).map_err(|_| "not UTF-8".to_string())?;
+    bko_holt::json::parse(&t).map_err(|e| format!("{e:?}"))
+}
+
 /// Open question 11: the newest snapshot's hardware against this
 /// machine's.  New hardware is said; hardware that alternates is refused.
 fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Result<(), Stop> {
@@ -1810,25 +1817,37 @@ fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Res
         time: u64::try_from(newest.utc.0).unwrap_or(0),
         dmi_uuid: theirs,
     }];
+    let mut skipped = Vec::new();
     for s in o.snaps.iter().rev().filter(|s| s.id != newest.id).take(64) {
         let t = u64::try_from(s.utc.0).unwrap_or(0);
         if t < since {
             break;
         }
-        if let Ok(Dumped::Bytes(b)) = o.r.dump(
+        match o.r.dump(
             &s.id,
             SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            let dmi = String::from_utf8(b)
-                .ok()
-                .and_then(|t| bko_holt::json::parse(&t).ok())
-                .and_then(|d| dmi_of(&d));
-            machines.push(installid::SnapshotMachine {
-                time: t,
-                dmi_uuid: dmi,
-            });
+            Ok(Dumped::Bytes(b)) => {
+                let doc = parse_system(b)
+                    .inspect_err(|e| skipped.push(format!("{} ({e})", s.id)))
+                    .ok();
+                machines.push(installid::SnapshotMachine {
+                    time: t,
+                    dmi_uuid: doc.as_ref().and_then(dmi_of),
+                });
+            }
+            Ok(Dumped::NotInTree) => {}
+            Err(e) => skipped.push(format!("{} ({e})", s.id)),
         }
+    }
+    if !skipped.is_empty() {
+        rep.note(format!(
+            "the check whether two machines share this repository skipped {} backup{} whose system.json can't be read: {}",
+            skipped.len(),
+            if skipped.len() == 1 { "" } else { "s" },
+            skipped.join(", ")
+        ));
     }
     match installid::hardware(Some(&this), &machines, now_u) {
         installid::Hardware::Same => Ok(()),
@@ -1895,6 +1914,9 @@ struct SavedDoc {
     text: String,
     /// The `layouts_since` it carries.
     since: Option<String>,
+    /// The checked backups may have an earlier one that couldn't be read:
+    /// the state gets none from this run, so that a later one can read it.
+    since_unread: bool,
     /// The largest `sequence` this machine knew before the run without the
     /// sticks' copies: the state's, and those of the system.json files read
     /// from the repository.
@@ -2027,40 +2049,51 @@ fn backup_step(
 ) -> Result<SavedDoc, Stop> {
     let paths = h.paths();
     let host = host_of(layout, &st.install_id);
-    let checked = decide::newest_checked(&o.snaps, &host, None).cloned();
-    let checked_doc = match &checked {
-        Some(c) if Some(&c.id) == o.newest_doc_of.as_ref() => o.newest_doc.clone(),
-        Some(c) => match o.r.dump(
-            &c.id,
+    let carried = decide::carried(&o.snaps, &host, st.layouts_since.is_some(), &mut |s| {
+        if Some(&s.id) == o.newest_doc_of.as_ref() {
+            return Ok(o.newest_doc.clone());
+        }
+        match o.r.dump(
+            &s.id,
             SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            Ok(Dumped::Bytes(b)) => String::from_utf8(b)
-                .ok()
-                .and_then(|t| bko_holt::json::parse(&t).ok()),
-            _ => None,
-        },
-        None => None,
-    };
-    let known = [o.newest_doc.as_ref(), checked_doc.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter_map(system::sequence_of)
-        .fold(st.sequence, u64::max);
+            Ok(Dumped::Bytes(b)) => parse_system(b).map(Some),
+            Ok(Dumped::NotInTree) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    // (A read that a signal ended is no damage.)
+    stopped(h)?;
+    let known = [
+        o.newest_doc.as_ref().and_then(system::sequence_of),
+        carried.sequence,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(st.sequence, u64::max);
     let seen = sticks.iter().filter_map(system::sequence_of);
     let sequence = system::next_sequence(known, seen).map_err(|e| failed("sequence", e))?;
     let since = system::earliest(
-        [
-            st.layouts_since.clone(),
-            system::snapshot_since(checked_doc.as_ref(), checked.as_ref()),
-        ]
-        .into_iter()
-        .chain(
-            sticks
-                .iter()
-                .map(|v| system::stick_since(v, &o.repository_id)),
-        ),
+        [st.layouts_since.clone(), carried.since.clone()]
+            .into_iter()
+            .chain(
+                sticks
+                    .iter()
+                    .map(|v| system::stick_since(v, &o.repository_id)),
+            ),
     );
+    for (id, e) in &carried.unread {
+        rep.note(format!(
+            "the checked backup {id}'s system.json can't be read ({e}): {}; `bko-backup check --repair` looks for damage and repairs it",
+            if since.is_some() {
+                "the time since which the backups hold their own disk layout was found elsewhere"
+            } else {
+                "the time since which the backups hold their own disk layout isn't known now, so this backup doesn't say it, and the next run looks for it again"
+            }
+        ));
+    }
+    let since_unread = since.is_none() && !carried.unread.is_empty();
     let repository = o.system_repo.clone();
     if let system::Repository::Drive(d) = &repository {
         rep.say(&format!(
@@ -2081,6 +2114,7 @@ fn backup_step(
         capture: rep.capture.clone(),
         at_setup: st.config.keyboard_at_setup.as_ref(),
         layouts_since: since.clone(),
+        since_unread,
         password_hint: st.config.password_hint.clone(),
     })
     .map_err(|e| failed("system_json", e))?;
@@ -2165,7 +2199,12 @@ fn backup_step(
         }
     }
     o.snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
-    Ok(SavedDoc { text, since, known })
+    Ok(SavedDoc {
+        text,
+        since,
+        since_unread,
+        known,
+    })
 }
 
 /// The read-back's Stop: the run failed, the snapshot stays unchecked.
@@ -2512,22 +2551,29 @@ fn finish(
         return done;
     };
     let dir = logs.run_path(&name);
-    let _ = std::fs::write(
-        dir.join("result.json"),
-        report::run_doc(rep, &done).pretty(),
-    );
+    // Said, never failed: the backup is what it is without it.
+    let doc = report::run_doc(rep, &done).pretty();
+    if let Err(e) = logs.write_result(&name, doc.as_bytes()) {
+        rep.note(format!(
+            "this run's result couldn't be written ({e}): `bko-backup status` won't know how the run ended, which the line above says"
+        ));
+    }
     if let Some(m) = &ctx.machine {
         match m.logs() {
             Ok(store_logs) => {
                 if let Err(e) = store_logs.copy_run(&dir) {
                     rep.say(&format!("the log wasn't copied to the store: {e}"));
                 }
-                let _ = store_logs.prune(store::LOGS_KEPT, &name);
+                if let Err(e) = store_logs.prune(store::LOGS_KEPT, &name) {
+                    rep.note(format!("old logs in the store weren't deleted: {e}"));
+                }
             }
             Err(e) => rep.say(&format!("the store's logs/: {e}")),
         }
     }
-    let _ = logs.prune(store::LOGS_KEPT, &name);
+    if let Err(e) = logs.prune(store::LOGS_KEPT, &name) {
+        rep.note(format!("old logs weren't deleted: {e}"));
+    }
     if ctx.machine.is_some() {
         // The log just copied.
         if let Some(e) = h.sync_target() {

@@ -51,7 +51,7 @@ pub fn serial_of(serial: Option<&str>) -> Option<String> {
 
 /// What an old disk held: the system, or its mount points.
 pub fn role(p: &Pair) -> String {
-    if p.source.mounts.iter().any(|m| m == "/") {
+    if p.source.system || p.source.mounts.iter().any(|m| m == "/") {
         return s::ROLE_SYSTEM.to_string();
     }
     match p.source.mounts.first() {

@@ -148,7 +148,8 @@ What the disks show isn't all a stage does: `partition`, `assemble` and
 active flag, `zpool reguid`, tune2fs, the features' read-back, btrfs's
 subvolumes, default and quotas, keystores).  So each writes
 `RUN_DIR/STAGE.unfinished` (the layout and targets, as the copy marks) as
-it begins and removes it after its last command: while it's there, its
+it begins (where it can't, the stage doesn't begin, and the run ends 1)
+and removes it after its last command: while it's there, its
 row is "partly" whatever the disks show, and `--through` or Try again
 runs it again (audit exec-1, exec-3); status's `next` names it even
 once close's row reads done, and `mount` is refused while `assemble`'s or
@@ -424,7 +425,7 @@ Checks, in this order, and reports all failures at once:
    too, and the layout is fitted to it (see "Fitting a disk of another size").
 3. No target disk is in use, and each is named with `--erase` unless it's
    blank (see "Safety").  Off Linux the system's tools say what is in use
-   (`mount`, `swapctl`, `zpool`, ...): one that gives no answer, asked
+   (`mount`, `swapctl` or illumos' `swap`, `zpool`, ...): one that gives no answer, asked
    twice, isn't "nothing".  The disks it leaves in doubt are refused, with
    `--erase` too (`TargetDisk::use_unknown`): all of them without the mounts
    or swap; only those that may hold a vdev (ZFS, GELI, LUKS or unreadable
@@ -1422,8 +1423,11 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   and since 2026-12-23 ZimaOS.
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
-  that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  So is, since 2026-12-24, one that the backup has a
+  that is that disk is refused.  A ZFS pool on it goes with it, if the
+  whole pool is on left-out disks (2026-12-28); not one that was imported
+  with a device that the dump doesn't have, or that a kept disk has an old
+  part of (a detached half's labels).  Without the
+  flag such a disk is a plan problem, which names it.  So is, since 2026-12-24, one that the backup has a
   raw volume's image of (an LV that is a virtual machine's disk) but not the
   files that were mounted beside it, or (2026-12-25) of a ZFS pool that was
   imported there; left out, that image isn't written

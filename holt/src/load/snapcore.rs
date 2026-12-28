@@ -496,6 +496,28 @@ pub fn mbr_first_start(mbr: &[u8]) -> Result<u64, String> {
         .ok_or_else(|| "its MBR has no partition".into())
 }
 
+/// Why `boot_area_writes` wouldn't write BYTES, which the dump calls WHAT:
+/// the MBR's boot code, or with GAP (their record) the sectors after the
+/// MBR.  The plans of Tiny Hat and EasyOS ask it, so that such a dump is
+/// refused before a disk is written.
+pub(super) fn area_fault(what: &str, bytes: &[u8], gap: Option<&Value>) -> Option<String> {
+    let Some(g) = gap else {
+        return (bytes.len() > 440).then(|| format!("{what} in the dump is over 440 bytes"));
+    };
+    let p1 = crate::tinyhat::P1_START;
+    if g.get("first_sector").and_then(Value::as_u64) != Some(1) || bytes.len() % 512 != 0 {
+        return Some(format!(
+            "{what} in the dump doesn't start at sector 1 in whole sectors"
+        ));
+    }
+    (512 + bytes.len() as u64 > p1 * 512).then(|| {
+        format!(
+            "{what} ({} bytes from sector 1) would reach the first partition at sector {p1}",
+            bytes.len()
+        )
+    })
+}
+
 /// The writes snapcore-boot-areas makes.  An empty BIOS Boot (the UC24 pc
 /// gadget's: it is UEFI only, and its MBR code says "Please boot in EFI
 /// mode") writes nothing there.  Tiny Hat's gap (sectors 1 up to its last

@@ -200,6 +200,9 @@ pub struct Source {
     pub model: Option<String>,
     pub serial: Option<String>,
     pub mounts: Vec<String>,
+    /// It held `/`, or part of the system's own backup (false from a bko-holt
+    /// before 2026-12-28, which says it by `/` in `mounts` alone).
+    pub system: bool,
     pub largest: Option<Largest>,
 }
 
@@ -657,6 +660,7 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             model: st(s, "model"),
             serial: st(s, "serial").filter(|x| !x.trim().is_empty()),
             mounts: strs(s, "mounts"),
+            system: s.get_bool("system").unwrap_or(false),
             largest,
         };
         let target = match p.get("target") {

@@ -263,6 +263,8 @@ Deviations from the plan, each with its reason:
 3. Added: boot.easyos.boot_areas (the MBR's 440 bytes of code and the gap
    up to sector 2048, base64 with SHA-256s, Tiny Hat's reader) and the
    boot stage's `bko-holt boot-areas` writing them back byte for byte.
+   The plan refuses areas that it wouldn't write (code over 440 bytes, a
+   gap not at sector 1 in whole sectors, or one that reaches the FAT).
    Without it the restored disk would lose the BIOS boot the source had
    (restore fidelity).  The disk id and the table stay the partition
    stage's (the MBR label-id, types and boot flag are kept by it).

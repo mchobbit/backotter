@@ -12,9 +12,9 @@ bko-stick-backup in it; every case needs it.  The guests' images (VMS, default
 
 Cases: full:GUEST:MODE (two backups, one with a folder left out, then a
 restore onto a blank disk, booted, its files compared; MODE bios or uefi);
-dry, wrong, small, unread, pull, stops, two, partial, degraded.  In each the PC's disks have 0
-writes, by QEMU's count.  Exit 1 when a case fails.  Run on a KVM host under
-cmp-run.sh --reserve 4 3."""
+dry, wrong, small, unread, gone, pull, stops, two, partial, degraded, fullstick.
+In each the PC's disks have 0 writes, by QEMU's count.  Exit 1 when a case
+fails.  Run on a KVM host under cmp-run.sh --reserve 4 3 (fullstick: 11 3)."""
 
 from __future__ import annotations
 
@@ -72,6 +72,15 @@ printf '%s\t/boot/efi\tmsdosfs\trw\t2\t2\n' $e >>/mnt/s/etc/fstab; cp /mnt/s/boo
 gpart delete -i $n $1 && gpart add -t efi -s 260m -i 9 -l efiboot0 $1 && gpart add -t freebsd-swap -i $n $1 || exit 1
 newfs_msdos -F 32 -c 1 /dev/${1}p9 >/dev/null 2>&1 && mount -t msdosfs /dev/${1}p9 /tmp/e && mkdir -p /tmp/e/EFI/freebsd /tmp/e/EFI/BOOT || exit 1
 cp /tmp/loader.efi /tmp/e/EFI/freebsd/loader.efi && cp /tmp/loader.efi /tmp/e/EFI/BOOT/BOOTX64.EFI && umount /tmp/e && gpart show -p $1"""
+# $2 MiB that don't compress, in /data of the disk $1.
+BIG = r""". /tmp/t/help.sh; src rw $1 && dd if=/dev/random of=/mnt/s/data/big bs=1m count=$2 2>/dev/null; r=$?; srcend && exit $r"""
+# A name without its file, as a damaged folder has it: a / in the name /data/lost/fsbGONEname on the UFS of the disk $1.
+GONE = r""". /tmp/t/help.sh; src rw $1 || exit 1; mkdir /mnt/s/data/lost && cd /mnt/s/data/lost && echo x >fsbGONEname && echo y >stays || exit 1
+i=$(stat -f %i .); srcend || exit 1; p=/dev/$(root $1 | cut -d' ' -f2)
+printf "inode $i\nblocks\n" | fsdb -r $p >/tmp/fsdb.out 2>&1; b=$(sed -n 's/.*blkno \([0-9][0-9]*\).*/\1/p' /tmp/fsdb.out | head -1); [ -n "$b" ] || { echo "$i"; tail -5 /tmp/fsdb.out; exit 1; }
+dd if=$p of=/tmp/blk bs=4k skip=$b count=1 2>/dev/null; o=$(grep -abo fsbGONEname /tmp/blk | cut -d: -f1); [ -n "$o" ] || { echo "no name in $b"; exit 1; }
+printf / | dd of=/tmp/blk bs=1 seek=$((o + 7)) conv=notrunc 2>/dev/null; dd if=/tmp/blk of=$p bs=4k seek=$b conv=notrunc 2>/dev/null
+src ro $1 && ls /mnt/s/data/lost; srcend"""
 # Signal $1 to the run, $3 seconds after its log says $2.
 KILL = r"""L=/var/run/bko-holt/stick-backup.log; rm -f $L; while ! grep -q "$2" $L 2>/dev/null; do sleep 0.1; done; sleep $3; kill -$1 $(cat /tmp/pid)"""
 # The files of the disk $1, listed into /tmp/$2.*.
@@ -110,7 +119,8 @@ class Bench:
         t = self.tar("programs", {"bko-holt": self.holt.read_bytes(), "rustic-bko": self.rustic.read_bytes(),
                                   "bko-stick-backup": wrap.read_bytes(), "help.sh": HELP.encode(),
                                   "plant.sh": PLANT.encode(), "change.sh": CHANGE.encode(), "list.sh": LIST.encode(),
-                                  "kill.sh": KILL.encode(), "efi.sh": EFI.encode()})
+                                  "kill.sh": KILL.encode(), "efi.sh": EFI.encode(),
+                                  "big.sh": BIG.encode(), "gone.sh": GONE.encode()})
         with Vm(self.base, self.work / "prepare.log", extra=[t]) as v:
             v.shell()
             v.ok("mount -u -o rw / && mkdir -p /tmp/x && tar -xf /dev/vtbd0 -C /tmp/x")
@@ -218,6 +228,25 @@ def unwritten(v: Vm, disks: int = 1) -> None:
     check(len(w) >= disks and all(w[f"x{i}"] == 0 for i in range(disks)), f"the PC's disks were written to: {w}")
 
 
+def flushed(v: Vm) -> None:
+    """The stick was told to write out its own memory, and QEMU's took it."""
+    out = v.run("grep 'own memory' /var/run/bko-holt/stick-backup.log")[1]
+    n = [d["stats"].get("flush_operations", 0) for d in v.qmp("query-blockstats") if d.get("device") == "stick"]
+    print(out.strip(), f"(flushes: {n})", flush=True)
+    check("has written out" in out and n and n[0] > 0, f"not flushed: {out} {n}")
+
+
+def edit(b: Bench, pc: Path, cmd: str) -> str:
+    """CMD on another stick, with the PC's disk writable."""
+    s = b.work / "tool.raw"
+    sparse_copy(b.base, s)
+    with b.vm(s, [pc]) as v:
+        out = v.ok(cmd, 900)
+        v.poweroff()
+    s.unlink()
+    return out
+
+
 def repo(v: Vm) -> tuple[str, str]:
     """Partition 4 mounted read-only by the test; the machine's folder."""
     v.ok(f"mkdir -p {AT}; mount -t ufs -o ro /dev/da0s4 {AT}")
@@ -258,6 +287,7 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
         print(out, flush=True)
         check(rc == 0 and "RESULT: PASS" in out, f"first backup: {rc}: {tail(out)}")
         closed(v)
+        flushed(v)
         v.poweroff()
     st = b.work / f"{n}-tool.raw"
     sparse_copy(b.base, st)
@@ -333,7 +363,8 @@ T=120 vm_ssh 'uname -a; mount -p; cat /usr/local/fsb/second; ls -lo /usr/local/f
 
 def case_dry(b: Bench) -> None:
     pc, s = b.pc("freebsd15-ufs", "dry"), b.stick("dry")
-    was = [s.open("rb").read(512), os.stat(s).st_blocks]
+    was = b.work / "dry.was"
+    sparse_copy(s, was)
     with b.vm(s, [pc]) as v:
         for a in ("--dry-run", "--dry-run --exclude /usr/src", "--dry-run --exclude /home"):
             rc, out = v.run(f"bko-stick-backup {a}", 400)
@@ -356,7 +387,8 @@ def case_dry(b: Bench) -> None:
         check(rc == 1 and "Nothing was written" in out, f"yes for YES: {rc}: {tail(out)}")
         closed(v)
         v.poweroff()
-    check(s.open("rb").read(512) == was[0], "sector 0 has changed")
+    check(subprocess.run(["cmp", str(s), str(was)]).returncode == 0, "the stick has changed")
+    was.unlink()
 
 
 def case_small(b: Bench) -> None:
@@ -442,6 +474,62 @@ def case_unread(b: Bench) -> None:
         closed(v)
         l = snaps(v)
         check(l[0].get("tags") == ["partial:1"], f"tags: {l[0].get('tags')}")
+        v.poweroff()
+
+
+def case_gone(b: Bench) -> None:
+    """A name whose file isn't there: rustic-bko itself says so and ends with 0."""
+    pc, s = b.planted("freebsd15-ufs", "gone"), b.stick("gone")
+    print(edit(b, pc, "sh /tmp/t/gone.sh vtbd0"), flush=True)
+    with b.vm(s, [pc]) as v:
+        rc, out = backup(v)
+        print(rc, tail(out, 1500), flush=True)
+        check(rc == 3 and "RESULT: PARTIAL" in out and "/data/lost/fsbGONE/ame isn't in the backup" in out, f"{rc}: {tail(out)}")
+        closed(v)
+        l = snaps(v)
+        check(l[0].get("tags") == ["partial:1"], f"tags: {l[0].get('tags')}")
+        v.poweroff()
+
+
+def case_fullstick(b: Bench) -> None:
+    """A stick that really fills up in the first run; then with the big folder
+    left out.  And a run that had room, was killed, and has it again."""
+    pc, s = b.planted("freebsd15-ufs", "fullstick"), b.stick("fullstick", 8.1)
+    edit(b, pc, "sh /tmp/t/big.sh vtbd0 3800")
+    with b.vm(s, [pc]) as v:
+        rc, out = backup(v, "--try-anyway")
+        print(rc, tail(out, 1500), flush=True)
+        check(rc == 1 and "the stick is full" in out and "stays on the stick" in out, f"{rc}: {tail(out)}")
+        closed(v)
+        rc, out = backup(v, "--try-anyway --exclude /data")
+        print(rc, tail(out, 3500), flush=True)
+        check(rc == 3 and "is removed, to make room" in out.split("Type YES")[0], f"/data left out: {rc}: {tail(out)}")
+        closed(v)
+        restic_reads(v)
+        v.poweroff()
+    s.unlink()
+    # Room for all of it, by the estimate, and little more.
+    t = b.stick("fullstick-b", 40)
+    with b.vm(t, [pc]) as v:
+        out = v.ok("bko-stick-backup --dry-run", 400)
+        v.poweroff()
+    t.unlink()
+    n, unit = re.search(r"This PC's files take ([\d.]+) ([MG])iB", out).groups()   # type: ignore[union-attr]
+    used = float(n) / (1024 if unit == "M" else 1)
+    s = b.stick("fullstick-b", 4 + (used * 1.1 + 4) * 1.10 + 0.5)   # UFS keeps 8 % back.
+    with b.vm(s, [pc]) as v:
+        t2 = Talk(v, first="sh /tmp/t/kill.sh KILL 'Saving this PC.s files' 45 </dev/null >/dev/null 2>&1 &")
+        t2.answer(ASK, PW)
+        t2.answer(ASK, PW)
+        said = t2.answer(YES, "YES")
+        check("may not fit" not in said, f"the stick is too small for the test: {tail(said)}")
+        rc, out = t2.end()
+        check(rc != 0, f"killed, and {rc}")
+        rc, out = backup(v)
+        print(rc, tail(out, 3500), flush=True)
+        check(rc == 0 and "may not fit" not in out and "is used again" in out, f"the run after it: {rc}: {tail(out)}")
+        closed(v)
+        restic_reads(v)
         v.poweroff()
 
 
@@ -577,6 +665,7 @@ def case_degraded(b: Bench) -> None:
         print(rc, tail(out, 4000), flush=True)
         # (load refuses to make a mirror without one of its disks: said, and so PARTIAL.)
         check(rc == 3 and "will REFUSE" in out.split("Type YES")[0] and "DEGRADED" in out.split("Type YES")[0] and "DEGRADED" in out.rsplit("RESULT", 1)[1], f"{rc}: {tail(out)}")
+        check(re.search(r"damaged \((\S+ [A-Z]+(, )?)+\)", out) is not None, "the disk that is missing isn't named")
         closed(v)
         print(snaps(v)[0].get("tags"), flush=True)
         v.poweroff()

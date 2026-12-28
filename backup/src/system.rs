@@ -230,8 +230,8 @@ pub struct Inputs<'a> {
     pub at_setup: Option<&'a Keyboard>,
     /// `earliest`'s; None leaves the key out.
     pub layouts_since: Option<String>,
-    /// It is None because a backup that may say it couldn't be read
-    /// (`SINCE_UNREAD_KEY`).
+    /// `layouts_since` is None because a backup that may hold one couldn't
+    /// be read (`SINCE_UNREAD_KEY`).
     pub since_unread: bool,
     pub password_hint: Option<String>,
 }
@@ -240,113 +240,118 @@ pub struct Inputs<'a> {
 ///
 /// # Errors
 ///
-/// The layout isn't a bko-holt dump, `layouts_since` isn't a time, or a
-/// REST URL holds a password.
-#[allow(clippy::too_many_lines, reason = "the document, member by member")]
-pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
-    let lay = i.layout;
-    if lay.as_object().is_none() || lay.get_str("format") != Some(DUMP_FORMAT) {
+/// The layout isn't a bko-holt dump, the drive has no UUID or the
+/// repository no path from its top, a REST URL holds a password, or
+/// `layouts_since` isn't a time.
+pub fn build(inputs: &Inputs<'_>) -> Result<Value, String> {
+    // autorewritten
+    let dump = inputs.layout;
+    if dump.get_str("format") != Some(DUMP_FORMAT) {
         return Err("the layout isn't a bko-holt dump".into());
     }
-    let mut layout = lay.clone();
-    if let (Some(root), Value::Obj(kv)) = (&i.snapshot_root, &mut layout) {
-        put(kv, ROOT_KEY, root.clone());
+    let mut layout = dump.clone();
+    if let Some(root) = &inputs.snapshot_root {
+        layout.put(ROOT_KEY, root.clone());
     }
-    let text = |p: &[&str]| -> Value {
-        match lay.str_at(p) {
-            Some(s) if !s.is_empty() => Value::from(s),
-            _ => Value::Null,
-        }
-    };
-    let machine = Obj::new()
-        .set("install_id", system_id(i.install_id))
-        .set("folder", i.install_id.as_str())
-        .set("hostname", text(&["host", "hostname"]))
-        .set("dmi", dmi(lay));
-    let os = Obj::new()
-        .set("id", text(&["os", "id"]))
-        .set("version_id", text(&["os", "version_id"]))
-        .set("pretty_name", text(&["os", "pretty_name"]))
-        .set("kernel", text(&["os", "kernel_release"]))
-        .set("boot_mode", text(&["firmware", "mode"]))
-        .set(
-            "secure_boot",
-            lay.bool_at(&["firmware", "secure_boot"])
-                .map_or(Value::Null, Value::Bool),
-        );
-    let repository = match &i.repository {
-        Repository::Drive(d) => {
-            if let Some(why) = d.refusal() {
+    let requirements = Obj::new()
+        .set("zfs_features", zfs_features(dump))
+        .set("kernel_modules", Value::Arr(Vec::new()));
+
+    let mut doc = Obj::new()
+        .set("format", FORMAT)
+        .set("schema", SCHEMA)
+        .set("sequence", inputs.sequence)
+        .set("written", bko_holt::report::rfc3339(inputs.written))
+        .set("written_by", &inputs.written_by)
+        .set("machine", machine(dump, inputs.install_id))
+        .set("os", os(dump))
+        .set("backup", backup(inputs)?)
+        .set("requirements", requirements)
+        .set("layout", layout)
+        .set_some("keyboard", section(dump, "keyboard", inputs.at_setup))
+        .set_some("time", section(dump, "time", None));
+    if let Some(t) = &inputs.layouts_since {
+        let since = stamp(t).ok_or_else(|| format!("layouts_since {t:?} isn't a time"))?;
+        doc.put(bko_holt::stick::LAYOUTS_SINCE_KEY, since);
+    } else if inputs.since_unread {
+        doc.put(SINCE_UNREAD_KEY, true);
+    }
+    let hint = inputs.password_hint.as_ref().filter(|h| !h.is_empty());
+    doc.put_some(bko_holt::stick::HINT_KEY, hint);
+    Ok(doc.build())
+}
+
+/// The dump's text at PATH; None (null in system.json) when it is empty.
+fn known_text<'a>(dump: &'a Value, path: &[&str]) -> Option<&'a str> {
+    dump.str_at(path).filter(|text| !text.is_empty())
+}
+
+fn machine(dump: &Value, id: &InstallId) -> Obj {
+    Obj::new()
+        .set("install_id", system_id(id))
+        .set("folder", id.as_str())
+        .set("hostname", known_text(dump, &["host", "hostname"]))
+        .set("dmi", dmi(dump))
+}
+
+fn os(dump: &Value) -> Obj {
+    Obj::new()
+        .set("id", known_text(dump, &["os", "id"]))
+        .set("version_id", known_text(dump, &["os", "version_id"]))
+        .set("pretty_name", known_text(dump, &["os", "pretty_name"]))
+        .set("kernel", known_text(dump, &["os", "kernel_release"]))
+        .set("boot_mode", known_text(dump, &["firmware", "mode"]))
+        .set("secure_boot", dump.bool_at(&["firmware", "secure_boot"]))
+}
+
+fn backup(inputs: &Inputs<'_>) -> Result<Obj, String> {
+    // autorewritten
+    let capture = inputs.capture.iter().map(|row| {
+        Obj::new()
+            .set("path", &row.path)
+            .set("fstype", &row.fstype)
+            .set("how", row.how.as_str())
+            .build()
+    });
+    let id = Some(&inputs.repository_id).filter(|id| !id.is_empty());
+    Ok(Obj::new()
+        .set("engine", "rustic")
+        .set("repository", repository(&inputs.repository)?)
+        .set("repository_id", id)
+        .set("credential", Obj::new().set("kind", "prompt"))
+        .set("capture", Value::Arr(capture.collect())))
+}
+
+/// `backup.repository`, or why it can't be written.
+fn repository(repository: &Repository) -> Result<Obj, String> {
+    // autorewritten
+    match repository {
+        Repository::Drive(drive) => {
+            if let Some(why) = drive.refusal() {
                 return Err(why);
             }
-            Obj::new().set("kind", "local").set("url", Value::Null).set(
-                "drive",
-                Obj::new()
-                    .set("uuid", d.uuid.as_str())
-                    .set("label", d.label.as_deref())
-                    .set("serial", d.serial.as_deref())
-                    .set("fstype", d.fstype.as_deref())
-                    .set("path", d.path.as_str())
-                    .set_some("luks_uuid", d.luks_uuid.as_deref()),
-            )
+            // A hint nobody knows is null, but only an encrypted drive has
+            // the key `luks_uuid`.
+            let drive = Obj::new()
+                .set("uuid", &drive.uuid)
+                .set("label", drive.label.as_ref())
+                .set("serial", drive.serial.as_ref())
+                .set("fstype", drive.fstype.as_ref())
+                .set("path", &drive.path)
+                .set_some("luks_uuid", drive.luks_uuid.as_ref());
+            Ok(Obj::new()
+                .set("kind", "local")
+                .set("url", Value::Null)
+                .set("drive", drive))
         }
-        Repository::Local { url } => Obj::new().set("kind", "local").set("url", url.as_str()),
+        Repository::Local { url } => Ok(Obj::new().set("kind", "local").set("url", url)),
         Repository::Rest { url } => {
             if crate::state::without_password(url) != *url {
                 return Err("the REST URL holds a password: system.json never does".into());
             }
-            Obj::new().set("kind", "rest").set("url", url.as_str())
-        }
-    };
-    let capture: Vec<Value> = i
-        .capture
-        .iter()
-        .map(|c| {
-            Obj::new()
-                .set("path", c.path.as_str())
-                .set("fstype", c.fstype.as_str())
-                .set("how", c.how.as_str())
-                .build()
-        })
-        .collect();
-    let backup = Obj::new()
-        .set("engine", "rustic")
-        .set("repository", repository)
-        .set(
-            "repository_id",
-            Some(i.repository_id.as_str()).filter(|s| !s.is_empty()),
-        )
-        .set("credential", Obj::new().set("kind", "prompt"))
-        .set("capture", Value::Arr(capture));
-    let requirements = Obj::new()
-        .set("zfs_features", zfs_features(lay))
-        .set("kernel_modules", Value::Arr(Vec::new()));
-    let mut doc = Obj::new()
-        .set("format", FORMAT)
-        .set("schema", SCHEMA)
-        .set("sequence", i.sequence)
-        .set("written", bko_holt::report::rfc3339(i.written))
-        .set("written_by", i.written_by.as_str())
-        .set("machine", machine)
-        .set("os", os)
-        .set("backup", backup)
-        .set("requirements", requirements)
-        .set("layout", layout);
-    for k in ["keyboard", "time"] {
-        if let Some(s) = section(lay, k, i.at_setup) {
-            doc.put(k, s);
+            Ok(Obj::new().set("kind", "rest").set("url", url))
         }
     }
-    if let Some(t) = &i.layouts_since {
-        let s = stamp(t).ok_or_else(|| format!("layouts_since {t:?} isn't a time"))?;
-        doc.put(bko_holt::stick::LAYOUTS_SINCE_KEY, s);
-    } else if i.since_unread {
-        doc.put(SINCE_UNREAD_KEY, true);
-    }
-    if let Some(h) = i.password_hint.as_deref().filter(|h| !h.is_empty()) {
-        doc.put(bko_holt::stick::HINT_KEY, h);
-    }
-    Ok(doc.build())
 }
 
 /// DOC as the snapshot's file holds it: bko-holt's `pretty()`.
@@ -355,12 +360,13 @@ pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
 ///
 /// It is bigger than `bko-holt snapshot-layout` reads.
 pub fn render(doc: &Value) -> Result<String, String> {
+    // autorewritten
     let text = doc.pretty();
+    let len = text.len();
     let max = bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX;
-    if text.len() as u64 > max {
+    if len as u64 > max {
         return Err(format!(
-            "system.json is {} bytes, more than bko-holt snapshot-layout reads ({max})",
-            text.len()
+            "system.json is {len} bytes, more than bko-holt snapshot-layout reads ({max})"
         ));
     }
     Ok(text)

@@ -112,24 +112,20 @@ local function no_pictures()
 	end
 end
 
--- DRAW(kind) on each console alone.  A console whose pictures fail gets text from then on: its TEXT(kind).
+-- DRAW(kind) on each console alone.  If a picture fails, that screen gets text from then on, and every console
+-- gets TEXT(kind) anew: the list of rows may be another now.
 local function each(draw, text)
-	local ok, err = true, nil
-	for _, c in ipairs(kinds) do
+	local ok, err, i = true, nil, 1
+	while ok and i <= #kinds do
+		local c = kinds[i]
 		if #kinds > 1 then
 			loader.setenv("console", c.name)
 		end
-		if c.kind == "picture" then
-			if not pcall(draw, c.kind) then
-				no_pictures()
-				c.kind = "frame"
-				ok, err = pcall(text, c.kind)
-			end
-		else
-			ok, err = pcall(draw, c.kind)
-		end
-		if not ok then
-			break
+		ok, err = pcall(draw, c.kind)
+		i = i + 1
+		if not ok and c.kind == "picture" then
+			no_pictures()
+			c.kind, draw, ok, i = "frame", text, true, 1
 		end
 	end
 	if #kinds > 1 then
@@ -407,9 +403,21 @@ end
 
 -- --- Keys ----------------------------------------------------------------------------------------
 
+local ahead			-- a byte that was read too early
+
+local function key_there()
+	return ahead ~= nil or io.ischar()
+end
+
+local function next_byte()
+	local c = ahead or io.getchar()
+	ahead = nil
+	return c
+end
+
 local function waiting(ms)
 	for _ = 1, ms // 5 do
-		if io.ischar() then
+		if key_there() then
 			return true
 		end
 		loader.delay(5000)
@@ -418,30 +426,54 @@ local function waiting(ms)
 end
 
 -- One key: "up", "down", "enter", "esc", "back", "next", "space", a letter or a digit; "" for others.
--- An arrow key is ESC [ A; ESC with nothing after it is the Esc key.
+-- An arrow key is ESC [ A; ESC with nothing after it is the Esc key.  A "[" alone is an arrow key whose ESC got
+-- lost: its last byte must not count as the letter B, which starts.
 local function read_key()
-	local c = io.getchar()
-	if c == 27 then
-		if not waiting(150) then
-			return "esc"
+	local c = next_byte()
+	if c == 27 or c == 91 then		-- ESC, "["
+		if c == 27 then
+			if not waiting(150) then
+				return "esc"
+			end
+			c = next_byte()
+			if c ~= 91 and c ~= 79 then	-- "[", "O"
+				return ""
+			end
 		end
-		c = io.getchar()
-		if c ~= 91 and c ~= 79 then	-- "[", "O"
+		if not waiting(150) then
 			return ""
 		end
-		repeat
+		c = next_byte()
+		if c == 91 then			-- ESC [ [ A: F1 on a Linux console
+			if waiting(150) then
+				next_byte()
+			end
+			return ""
+		end
+		while c < 64 or c > 126 do
 			if not waiting(150) then
 				return ""
 			end
-			c = io.getchar()
-		until c >= 64 and c <= 126
-		return ({ [65] = "up", [66] = "down", [67] = "", [68] = "" })[c] or ""
+			c = next_byte()
+		end
+		return ({ [65] = "up", [66] = "down" })[c] or ""
 	elseif c == 13 or c == 10 then
+		-- Some terminals send CR LF or CR NUL for Enter.
+		if c == 13 and waiting(50) then
+			c = next_byte()
+			ahead = c ~= 10 and c ~= 0 and c or nil
+		end
 		return "enter"
 	elseif c == 8 or c == 127 then
 		return "back"
-	elseif c == 9 or c == 0 or c == 224 then	-- Tab; a BIOS PC's arrow keys are all alike
+	elseif c == 9 then			-- Tab
 		return "next"
+	elseif c == 0 or c == 224 then		-- all of a BIOS PC's arrow keys
+		for _, k in ipairs(kinds) do
+			if k.name == "vidconsole" then
+				return "next"
+			end
+		end
 	elseif c == 32 then
 		return "space"
 	elseif c > 32 and c < 127 then
@@ -463,26 +495,39 @@ local function prompt(...)
 	return "leave"
 end
 
+local function text_start(kind)
+	text_clear(kind)
+	if kind == "frame" then
+		fill(GROUND)
+	end
+	printc(CSI .. STYLE[kind].name .. "mStarting BackOtter...\n" .. CSI .. STYLE[kind].soft .. "m" ..
+	    "Loading it from the stick. This can take a minute.\n\n")
+end
+
 local function start()
 	each(function(kind)
 		if kind == "picture" then
 			picture.start()
 		else
-			text_clear(kind)
-			if kind == "frame" then
-				fill(GROUND)
-			end
-			printc(CSI .. STYLE[kind].name .. "mStarting BackOtter...\n" .. CSI .. STYLE[kind].soft .. "m" ..
-			    "Loading it from the stick. This can take a minute.\n\n")
+			text_start(kind)
 		end
-	end, text_clear)
+	end, text_start)
 	loader.setenv("twiddle_divisor", "16")
 end
 
 local function failed()
-	local why = loader.command_error()
-	return prompt("BackOtter could not start.", "",
-	    "The loader said: " .. ((why == nil or why == "") and "nothing" or why), "",
+	-- The loader looks for the kernel in several places, and keeps the last one's message alone: "can't find
+	-- 'kernel'", even if the first one's file is damaged.
+	local last = loader.command_error()
+	local why = "BackOtter could not start."
+	if not config.kernel_loaded then
+		local file = "/boot/" .. (loader.getenv("kernel") or "kernel") .. "/kernel"
+		why = "BackOtter could not start: its kernel, " .. file .. ",\n" ..
+		    (lfs.attributes(file, "mode") == "file" and "is on the stick but can't be read." or "is missing.")
+	end
+	core.setSingleUser(false)		-- or "boot" would still give the maintenance shell
+	return prompt(why, "",
+	    "The loader's last message: " .. ((last == nil or last == "") and "none" or last), "",
 	    "Try another USB port, or write the stick again: a file on it may be damaged.", "")
 end
 
@@ -581,7 +626,7 @@ local function count_down(seconds)
 			shown = left
 			draw_count(left)
 		end
-		if io.ischar() then
+		if key_there() then
 			local key = read_key()
 			if key ~= "enter" then
 				draw_count(nil)

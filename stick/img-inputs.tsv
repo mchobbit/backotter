@@ -48,6 +48,7 @@ linux	stick/linux/replug-checks.sh	tests
 linux	stick/linux/screen-checks.sh	tests
 freebsd	stick/freebsd/checks.sh	tests
 freebsd	stick/freebsd/config-checks.sh	tests
+freebsd	stick/freebsd/loader-test.lua	tests
 freebsd	stick/freebsd/manifest.sh	tests
 netbsd	stick/netbsd/checks.sh	tests
 netbsd	stick/netbsd/config-checks.sh	tests

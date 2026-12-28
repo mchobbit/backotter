@@ -1,9 +1,14 @@
 """BackOtter's boot screen in FreeBSD's loader (docs/design/freebsd-boot-screen.md; stick/freebsd/loader/): the
 committed pictures are the ones the art script drew; the Lua files name only pictures there are, and the
 rows and letters that the pictures show; build.sh and make-img-bsd.sh put the files into the image;
-boot-test.py's loader-menu check.  With a Lua (FreeBSD's flua, or lua5.4), fixtures/freebsd-loader.lua runs the
-menu in a made-up loader, on 36 sizes of screen and through its failures; without one that test is skipped."""
+boot-test.py's loader-menu check.  stick/freebsd/loader-test.lua runs the menu in a made-up loader, on many sizes
+of screen and through its failures, with a lua command or Debian's liblua5.4 (a dependency of many programs);
+without either that test is skipped, and says so on stderr.  boot-test.py runs it in the image as well, there
+with FreeBSD's own core.lua."""
 
+import base64
+import ctypes.util
+import gzip
 import hashlib
 import importlib.util
 import os
@@ -19,8 +24,23 @@ from pathlib import Path
 TESTS = Path(__file__).resolve().parent
 STICK = TESTS.parent.parent.parent / "stick"
 LOADER = STICK / "freebsd" / "loader"
+LOADER_TEST = STICK / "freebsd" / "loader-test.lua"
 ART = STICK / "art" / "make-freebsd-art.py"
 LUA = next((p for p in ("/usr/libexec/flua", *map(shutil.which, ("lua5.4", "lua54", "lua5.3", "lua"))) if p and os.path.exists(p)), None)
+LUA_LIB = next((n for n in map(ctypes.util.find_library, ("lua5.4", "lua5.3", "lua")) if n), None)
+# A Lua command made of the library: python3 -c LUA_COMMAND LIB SCRIPT ARG...
+LUA_COMMAND = """
+import ctypes, sys
+lib = ctypes.CDLL(sys.argv[1])
+lib.luaL_newstate.restype = lib.lua_tolstring.restype = ctypes.c_void_p
+state = ctypes.c_void_p(lib.luaL_newstate())
+lib.luaL_openlibs(state)
+quoted = ["[==[" + a + "]==]" for a in sys.argv[2:]]
+code = "arg = {" + ", ".join(quoted[1:]) + "}; dofile(" + quoted[0] + ")"
+if lib.luaL_loadstring(state, code.encode()) or lib.lua_pcallk(state, 0, 0, 0, ctypes.c_ssize_t(0), None):
+    sys.exit(ctypes.string_at(lib.lua_tolstring(state, -1, None)).decode())
+"""
+LUA_RUN = [LUA] if LUA else [sys.executable, "-c", LUA_COMMAND, LUA_LIB] if LUA_LIB else None
 BASH = shutil.which("bash")
 
 
@@ -124,12 +144,16 @@ class Menu(unittest.TestCase):
             f.read_bytes().decode("ascii")
         self.assertLessEqual(max(len(ln) for ln in MENU[MENU.index("local ASCII = [["):].split("]]")[0].splitlines()), 34)
 
-    @unittest.skipUnless(LUA, "no Lua here (flua, lua5.4)")
     def test_in_a_made_up_loader(self):
-        r = subprocess.run([LUA, str(TESTS / "fixtures" / "freebsd-loader.lua"), str(LOADER)], capture_output=True, text=True)
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        if not LUA_RUN:
+            why = "NOT RUN: BackOtter's FreeBSD boot screen in a made-up loader: no lua5.4 command or library here"
+            print(why, file=sys.stderr)
+            self.skipTest(why)
+        r = subprocess.run([*LUA_RUN, str(LOADER_TEST), str(LOADER), str(LOADER / "images")], capture_output=True, text=True)
         lines = r.stdout.splitlines()
-        self.assertEqual([ln for ln in lines if not ln.startswith("ok ")], [])
+        self.assertEqual([ln for ln in lines[:-1] if not ln.startswith("ok ")], [])
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(lines[-1], f"{len(lines) - 1} cases, 0 failed, with a stand-in for core.lua")
         self.assertGreater(len(lines), 100)
 
 
@@ -175,8 +199,8 @@ class BootTest(unittest.TestCase):
     TOP = b"Consoles: serial port\r\nLoading /boot/loader.conf\r\n\x1b[H\x1b[J"
     ROWS = b"\x1b[12;2H\x1b[0;30;43m > [B] Start BackOtter  \x1b[14;2H\x1b[0;37m   [O] Other Options...\x1b[16;2H   [R] Restart"
 
-    def verdict(self, log):
-        name, ok, detail = BT.loader_menu_check(log)
+    def verdict(self, log, test_copy=False):
+        name, ok, detail = BT.loader_menu_check(log, test_copy)
         self.assertEqual(name, "loader-menu")
         return ok, detail
 
@@ -188,6 +212,28 @@ class BootTest(unittest.TestCase):
         self.assertFalse(self.verdict(self.TOP + self.ROWS + b"BackOtter's boot screen stopped: x")[0])
         ok, detail = self.verdict(b"---<<BOOT>>---\r\nCopyright (c)")
         self.assertTrue(ok and "isn't looked at" in detail)
+        # The test copy's loader does write there.
+        for log in (b"---<<BOOT>>---\r\nCopyright (c)", b""):
+            ok, detail = self.verdict(log, True)
+            self.assertFalse(ok)
+            self.assertIn("nothing on the serial line", detail)
+        self.assertTrue(self.verdict(self.TOP + self.ROWS, True)[0])
+
+    def test_the_test_copy_is_known_by_its_loader_conf(self):
+        with tempfile.TemporaryDirectory() as t:
+            img = Path(t, "x.img")
+            for which in ("release", "test"):
+                img.write_bytes(b"\0" * 5000 + (STICK / "freebsd" / f"boot-tail.{which}").read_bytes() + b"\0" * 5000)
+                self.assertEqual(BT.is_test_copy(str(img), "freebsd"), which == "test")
+
+    def test_the_made_up_loader_is_typed_into_the_guest(self):
+        script = BT.check_script("freebsd", "usb")
+        self.assertNotIn("@LOADER_TEST@", script)
+        m = re.search(r"^base64 -d <<'EOF' \| gunzip >(\S+)\n(.*?)^EOF$", script, re.M | re.S)
+        self.assertEqual(gzip.decompress(base64.b64decode(m[2])), LOADER_TEST.read_bytes())
+        self.assertRegex(script, rf"(?m)^check boot-screen .*flua {re.escape(m[1])} /boot/lua /boot/images/backotter")
+        # README.md, "Typing into the serial console".
+        self.assertLess(max(map(len, script.splitlines())), 300)
 
     def test_its_words_are_the_menu_s(self):
         self.assertEqual(list(BT.LOADER_ROWS), [f"[{k.upper()}] {t}" for k, t in rows("first")])

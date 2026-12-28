@@ -242,6 +242,8 @@ bko.slice): see docs/design/arm64.md.
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
 import json
 import mmap
 import os
@@ -1132,15 +1134,32 @@ def serial_stream_check(log: bytes) -> tuple[str, bool, str]:
             + ("" if m is None or k is None or k.start() < m.start() else ", after the console"))
 
 
-def loader_menu_check(log: bytes) -> tuple[str, bool, str]:
+def is_test_copy(img: str, platform: str) -> bool:
+    """Whether IMG ends its loader.conf as the test copy does (boot-tail.test, stick/img_pair.py)."""
+    with open(os.path.join(HERE, platform, "boot-tail.test"), "rb") as f:
+        tail = f.read()
+    with open(img, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        return m.find(tail) >= 0
+
+
+def loader_test() -> str:
+    """freebsd/loader-test.lua as lines that can be typed: gzip, base64."""
+    with open(os.path.join(HERE, "freebsd", "loader-test.lua"), "rb") as f:
+        text = base64.b64encode(gzip.compress(f.read(), mtime=0)).decode()
+    return "\n".join(text[i:i + 240] for i in range(0, len(text), 240))
+
+
+def loader_menu_check(log: bytes, test_copy: bool) -> tuple[str, bool, str]:
     """loader-menu (docs/design/freebsd-boot-screen.md): FreeBSD's loader shows BackOtter's menu on the
     serial line, not its own.  A BIOS boot of a release image writes neither there: the loader's
-    own lines tell."""
+    own lines tell.  The TEST_COPY's loader always writes there."""
     m = KERNEL_START.search(log) or MENU.search(log) or LOGIN.search(log)
     g = ESCAPES.sub(b"", log[:m.start()] if m else log)
     if b"Welcome to FreeBSD" in g or b"BackOtter's boot screen" in g:
         return "loader-menu", False, "FreeBSD's own menu on the serial line, not BackOtter's"
     if not re.search(rb"Loading /boot/|/boot/kernel/kernel text=", g):
+        if test_copy:
+            return "loader-menu", False, "the test copy's loader wrote nothing on the serial line"
         return "loader-menu", True, "the loader isn't on the serial line: its menu isn't looked at"
     missing = [t for t in LOADER_ROWS if t.encode() not in g]
     return ("loader-menu", not missing, "not on the serial line: " + ", ".join(missing) if missing
@@ -2299,7 +2318,7 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if shape:
                 host.append(grub_serial_check(log_contents(log_path)))
             if platform == "freebsd":
-                host.append(loader_menu_check(log_contents(log_path)))
+                host.append(loader_menu_check(log_contents(log_path), is_test_copy(img, platform)))
             if shape and not screen and arch == "amd64":
                 host.append(serial_stream_check(log_contents(log_path)))
             if countdown:
@@ -2563,6 +2582,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
     text = "\n".join(parts).replace("@BOOTED_ID@", booted_id or "").replace("@SCREEN_PX@", screen_px)
+    if "@LOADER_TEST@" in text:
+        text = text.replace("@LOADER_TEST@", loader_test())
     return repo_vars(text) + "\n"
 
 

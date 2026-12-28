@@ -1,15 +1,22 @@
--- LUA freebsd-loader.lua DIR: runs BackOtter's boot screen (DIR = stick/freebsd/loader) as FreeBSD's loader
--- would, with a made-up loader, for test_freebsd_boot_screen.py.  Prints "ok NAME" or "FAIL NAME: why" a case.
--- Time stands still but for loader.delay() and for waiting in io.getchar().
+-- LUA loader-test.lua DIR IMAGES: runs BackOtter's boot screen as FreeBSD's loader would, in a made-up loader.
+-- Prints "ok NAME" or "FAIL NAME: why" a case; exits 1 if one failed.  Time stands still but for loader.delay()
+-- and for waiting in io.getchar().
+-- boot-test.py types it into the booted image and runs it there (checks.sh, boot-screen) with DIR = /boot/lua,
+-- so against FreeBSD's own core.lua.  test_freebsd_boot_screen.py runs it on stick/freebsd/loader, where there is
+-- no core.lua: a stand-in does the little that the menu needs of it.
 
-local dir = arg[1]
+local dir, images = arg[1], arg[2]
 local file_open = io.open
+local core_file = file_open(dir .. "/core.lua")
+if core_file then
+	core_file:close()
+end
 package.path = dir .. "/?.lua"
 
 local pngs = {}
 local function png(name)
 	if not pngs[name] then
-		local f = assert(file_open(dir .. "/images/" .. name, "rb"), "no picture " .. name)
+		local f = assert(file_open(images .. "/" .. name, "rb"), "no picture " .. name)
 		local h = f:read(33)
 		f:close()
 		assert(h:sub(13, 16) == "IHDR" and h:byte(25) == 8 and h:byte(26) == 6, name .. " isn't RGBA with 8 bits")
@@ -18,10 +25,11 @@ local function png(name)
 	return table.unpack(pngs[name])
 end
 
--- Runs the menu with ENV and the KEYS { second, bytes }...; what it did.
+-- Runs the menu with ENV and the KEYS { second, bytes }...; what it did.  BROKEN: "kernel" (it can't be read),
+-- "no kernel", "module", "code", or a part of a picture's path, which then can't be drawn.
 local function run(env, keys, broken)
-	local s = { env = {}, now = 0, booted = false, pictures = 0, text = "", freebsd = false, reboot = false, left = false }
-	for k, v in pairs({ autoboot_delay = "10", boot_multicons = "YES", ["hw.uart.console"] = "io:1016,br:115200" }) do
+	local s = { env = {}, now = 0, booted = false, pictures = 0, tried = 0, text = "", freebsd = false, reboot = false, left = false }
+	for k, v in pairs({ autoboot_delay = "10", boot_multicons = "YES", kernel = "kernel", ["hw.uart.console"] = "io:1016,br:115200" }) do
 		s.env[k] = v
 	end
 	for k, v in pairs(env) do
@@ -43,12 +51,21 @@ local function run(env, keys, broken)
 	end
 	local function boot()
 		s.booted = s.now // 1000000
-		s.single, s.verbose_, s.safe = core.su, core.verbose, core.sm
-		if broken ~= "kernel" then
+		-- What the kernel gets.
+		s.single, s.verbose, s.safe = s.env.boot_single, s.env.boot_verbose, s.env.boot_safe
+		if broken ~= "kernel" and broken ~= "no kernel" then
 			coroutine.yield("boot")
 		end
 	end
+	_G.lfs = {
+		attributes = function(path)
+			assert(path == "/boot/kernel/kernel", path)
+			return broken ~= "no kernel" and "file" or nil
+		end,
+	}
 	_G.loader = {
+		version = 3000,
+		has_feature = function() return true end,
 		getenv = function(k) return s.env[k] end,
 		setenv = function(k, v)
 			assert(type(v) == "string")
@@ -65,11 +82,14 @@ local function run(env, keys, broken)
 			if c == "reboot" then
 				s.reboot = true
 				coroutine.yield("reboot")
+			elseif c == "boot" then
+				boot()
 			end
+			return c:find("^load ") and (broken == "kernel" or broken == "no kernel") and 1 or 0
 		end,
 	}
-	_G.cli_execute_unparsed = function(c) assert(c == "boot"); boot() end
-	_G.print = function() end
+	_G.cli_execute_unparsed = function(c) assert(c == "boot"); core.boot() end
+	_G.print = function(t) s.text = s.text .. tostring(t) .. "\n" end
 	_G.printc = function(t)
 		local c = consoles()
 		local graphic = W and c:find("efi")
@@ -115,8 +135,9 @@ local function run(env, keys, broken)
 			assert(x >= 0 and y >= 0 and x2 <= W and y2 <= H)
 		end,
 		fb_putimage = function(path, x, y, x2, y2, flags)
+			s.tried = s.tried + 1
 			in_picture()
-			if broken == "picture" and path:find("otter%-3") then
+			if broken and path:find(broken, 1, true) then
 				return false
 			end
 			local w, h = png(assert(path:match("^/boot/images/backotter/(.*)$")))
@@ -155,36 +176,38 @@ local function run(env, keys, broken)
 			return table.remove(queue, 1)[2]
 		end,
 	}
-	for _, m in ipairs({ "backotter", "backotter-picture", "backotter-places", "core", "config", "menu" }) do
+	for _, m in ipairs({ "backotter", "backotter-picture", "backotter-places", "core", "config", "hook", "menu" }) do
 		package.loaded[m] = nil
 	end
-	core = {
-		isUEFIBoot = function() return s.env["efi-version"] ~= nil end,
-		setSingleUser = function(v) core.su = v end,
-		setVerbose = function() core.verbose = not core.verbose end,
-		setSafeMode = function() core.sm = not core.sm end,
-		boot = boot,
-		getConsoleName = function()
-			if s.env.boot_multicons then
-				return s.env.boot_serial and "Dual (Serial primary)" or "Dual (Video primary)"
-			end
-			return s.env.boot_serial and "Serial" or "Video"
-		end,
-		nextConsoleChoice = function()
-			if s.env.boot_multicons then
-				if s.env.boot_serial then
-					s.env.boot_serial = nil
-				else
-					s.env.boot_multicons, s.env.boot_serial = nil, "YES"
+	if core_file then
+		core = require("core")
+	else
+		local function setting(name, field)
+			return function(on)
+				if on == nil then
+					on = not core[field]
 				end
-			elseif s.env.boot_serial then
-				s.env.boot_serial = nil
-			else
-				s.env.boot_multicons, s.env.boot_serial = "YES", "YES"
+				core[field], s.env[name] = on, on and "YES" or nil
 			end
-		end,
-	}
-	package.loaded.core, package.loaded.config = core, {}
+		end
+		core = {
+			isUEFIBoot = function() return s.env["efi-version"] ~= nil end,
+			setSingleUser = setting("boot_single", "su"),
+			setVerbose = setting("boot_verbose", "verbose"),
+			setSafeMode = setting("boot_safe", "sm"),
+			boot = boot,
+			getConsoleName = function()
+				return (s.env.boot_multicons and "Dual (Serial primary)" or "Serial")
+				    :gsub("Serial", s.env.boot_serial and "Serial" or "Video")
+			end,
+			nextConsoleChoice = function()
+				local both, serial = s.env.boot_multicons, s.env.boot_serial
+				s.env.boot_multicons = (both and serial or not both and not serial) and "YES" or nil
+				s.env.boot_serial = not serial and "YES" or nil
+			end,
+		}
+		package.loaded.core, package.loaded.config = core, {}
+	end
 	local menu = { run = function() s.freebsd = true end }
 	package.loaded.menu = menu
 	if broken == "module" then
@@ -204,9 +227,10 @@ local function run(env, keys, broken)
 	return s
 end
 
-local out = io.stdout
+local out, cases, failures = io.stdout, 0, 0
 local function case(name, f)
 	local ok, err = pcall(f)
+	cases, failures = cases + 1, failures + (ok and 0 or 1)
 	out:write(ok and "ok " .. name .. "\n" or "FAIL " .. name .. ": " .. tostring(err) .. "\n")
 end
 
@@ -233,13 +257,35 @@ for _, z in ipairs(SIZES) do
 			case(("pictures %dx%d with letters of %dx%d"):format(z[1], z[2], font[1], font[2]), function()
 				local s = run(screen(z[1], z[2], font[1], font[2]), TOUR)
 				assert(not s.freebsd, "FreeBSD's menu came")
-				assert(s.how == "boot" and s.booted == 18 and s.single and s.verbose_ and s.safe, "the keys did something else")
+				assert(s.how == "boot" and s.booted == 18 and s.single and s.verbose and s.safe, "the keys did something else")
 				assert(s.pictures > 60, "too few pictures: " .. s.pictures)
 				assert(s.seen["night-1.png"], "no evening after the start")
 			end)
 		end
 	end
 end
+case("any size: pictures that all fit, or text from the start", function()
+	local n = 0
+	for w = 640, 4000, 73 do
+		for h = 400, 2700, 61 do
+			for _, font in ipairs({ { 8, 16 }, { 12, 24 }, { 16, 32 } }) do
+				if w // font[1] >= 80 and h // font[2] >= 25 then
+					local s = run(screen(w, h, font[1], font[2]), { { 1, "o" } })
+					local text = s.text:find("Start BackOtter", 1, true) or s.text:find("Maintenance", 1, true)
+					assert(s.how == "waits" and (s.tried == 0) == (text ~= nil),
+					    ("%dx%d with letters of %dx%d: %d pictures and text"):format(w, h, font[1], font[2], s.pictures))
+					n = n + (s.pictures > 0 and 1 or 0)
+				end
+			end
+		end
+	end
+	assert(n > 2000, "too few sizes with pictures: " .. n)
+	assert(run(screen(2304, 1728, 16, 32)).tried == 0)
+end)
+case("10 bits a colour: text", function()
+	local s = run(screen(1920, 1080, 16, 32, { ["screen.depth"] = "30" }))
+	assert(s.how == "boot" and s.booted == 10 and s.pictures == 0 and not s.freebsd)
+end)
 
 for name, env in pairs({ bios = { console = "vidconsole" }, ["bios and serial"] = { console = "comconsole vidconsole" },
     ["uefi text"] = { console = "efi", ["efi-version"] = "2.70", COLUMNS = "100", LINES = "31" },
@@ -281,10 +327,43 @@ case("Esc goes to the loader's prompt, which doesn't start by itself", function(
 	assert(s.left and not s.booted and not s.freebsd and s.env.autoboot_delay == "NO")
 end)
 case("a picture that can't be read: text instead, and it starts by itself", function()
-	local s = run(screen(1920, 1080, 16, 32), {}, "picture")
+	local s = run(screen(1920, 1080, 16, 32), {}, "/otter-3")
 	assert(s.how == "boot" and s.booted == 10 and not s.freebsd and s.text:find("Start BackOtter", 1, true))
 end)
+case("a row's picture that can't be read: the shorter list on every console", function()
+	for _, c in ipairs({ "efi comconsole", "comconsole efi" }) do
+		local s = run(screen(1920, 1080, 16, 32, { console = c }), { { 1, "o" }, { 2, DOWN:rep(6) }, { 3, UP }, { 4, "b" } }, "/q-s-")
+		assert(s.how == "boot" and s.booted == 4 and not s.freebsd, c .. ": " .. s.text:sub(-200))
+	end
+end)
+case("half an arrow key or a function key doesn't start", function()
+	for _, k in ipairs({ "[B", "\027[[B", "\027[11~", "\027OQ", "\027\027[B" }) do
+		local s = run(screen(1920, 1080, 16, 32), { { 1, k } })
+		assert(s.how == "waits", k:sub(2) .. ": " .. s.how)
+	end
+	-- It still moves: to Other Options, and there to Safe mode.
+	assert(run(screen(1920, 1080, 16, 32), { { 1, "[B" }, { 2, "\r" }, { 3, "[B" }, { 4, "\r" }, { 5, "b" } }).safe)
+end)
+case("CR LF and CR NUL are one Enter", function()
+	for _, c in ipairs({ "vidconsole", "comconsole vidconsole" }) do
+		for _, enter in ipairs({ "\r", "\n", "\r\n", "\r\0" }) do
+			local s = run({ console = c }, { { 1, "o" }, { 2, "\t" }, { 3, enter }, { 4, "\t" }, { 5, enter } })
+			assert(s.how == "boot" and s.booted == 5 and s.safe and s.single, s.how)
+		end
+	end
+	-- A key straight after Enter still counts.
+	assert(run({ console = "vidconsole" }, { { 1, "o" }, { 2, "\t" }, { 3, "\rs" } }).safe)
+end)
+case("a zero byte without a BIOS screen does nothing", function()
+	local s = run(screen(1920, 1080, 16, 32, { console = "comconsole efi" }), { { 1, "\0" }, { 2, "\224" }, { 3, "\r" } })
+	assert(s.how == "boot" and s.booted == 3)
+end)
 case("a kernel that can't be loaded: the prompt", function()
+	for broken, words in pairs({ kernel = "is on the stick but can't be read", ["no kernel"] = "is missing" }) do
+		local s = run(screen(1920, 1080, 16, 32), { { 2, "s" } }, broken)
+		assert(s.left and s.single and not s.env.boot_single, "boot would give the maintenance shell")
+		assert(s.text:find(words, 1, true), s.text:sub(-500))
+	end
 	local s = run(screen(1920, 1080, 16, 32), { { 2, "\r" } }, "kernel")
 	assert(s.left and not s.freebsd and s.booted == 2 and s.env.autoboot_delay == "NO")
 	s = run({ console = "vidconsole" }, {}, "kernel")
@@ -302,3 +381,5 @@ case("the consoles are as before", function()
 	local s = run(screen(1920, 1080, 16, 32, { console = "comconsole, efi" }), { { 1, "o" } })
 	assert(s.how == "waits" and s.env.console == "comconsole, efi")
 end)
+out:write(("%d cases, %d failed, with %s core.lua\n"):format(cases, failures, core_file and "FreeBSD's" or "a stand-in for"))
+os.exit(failures == 0)

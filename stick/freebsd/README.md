@@ -33,6 +33,8 @@ loader isn't signed.
 - `loader/`: BackOtter's boot screen, in the place of the loader's menu
   (`../../docs/design/freebsd-boot-screen.md`).
 - `checks.sh`, `config-checks.sh`: `boot-test.py --platform freebsd`'s checks.
+  `loader-test.lua`: the boot screen's, which `boot-test.py` types into the
+  image (it isn't part of it).
 
 ## The image
 

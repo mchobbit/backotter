@@ -66,6 +66,10 @@ SSH_ASKPASS=/tmp/bko-askpass SSH_ASKPASS_REQUIRE=force ssh -o LogLevel=ERROR \
   -o NumberOfPasswordPrompts=1 "$1@127.0.0.1" "$2" </dev/null 2>&1
 r=$?; rm -f /tmp/bko-askpass; exit $r
 EOF
+# loader-test.lua, which the image doesn't have: BackOtter's boot screen in a made-up loader, with the image's own files.
+base64 -d <<'EOF' | gunzip >/tmp/bko-loader-test.lua
+@LOADER_TEST@
+EOF
 check kernel 'k=$(/usr/libexec/flua /tmp/bko-json.lua /.disk/backotter.json kernel); test "$(uname -r)" = "$k" || { echo "uname -r says $(uname -r), the marker $k"; exit 1; }; echo "$k, as in the marker"'
 check hostname 'test "$(hostname)" = backotter && hostname'
 check rootfs 'set -- $(mount -p | awk "\$2 == \"/\""); echo "$1 $3 $4"; test "$3" = ufs && case $4 in ro|ro,*) ;; *) exit 1 ;; esac && ! touch /.bko-rw-test 2>/dev/null'
@@ -83,7 +87,7 @@ check rescue-tty 'test -x /usr/local/bin/bko-rescue || { echo "no bko-rescue on 
 check rescue-profile 'sh /tmp/bko-rp.sh'
 check dump-schemas 'sh /tmp/bko-ds.sh'
 check holt-features 'sh /tmp/bko-hf.sh'
-check boot-screen 'cd /boot/lua && for f in local backotter backotter-picture backotter-places; do /usr/libexec/flua -e "assert(loadfile(\"$f.lua\"))" || exit 1; done; n=$(ls /boot/images/backotter | wc -l); test $n -gt 200 && echo $n pictures'
+check boot-screen '/usr/libexec/flua /tmp/bko-loader-test.lua /boot/lua /boot/images/backotter >/tmp/bko-lt.out 2>&1; r=$?; grep -v "^ok " /tmp/bko-lt.out; exit $r'
 check zfs-no-autoimport 'test "$(sysrc -n zfs_enable)" = NO && ! kldstat -q -n zfs.ko && echo "zfs_enable is NO, zfs.ko not loaded"'
 check ro-boot-graid 'v=$(sysctl -n kern.geom.raid.enable) || exit 1; echo "kern.geom.raid.enable: $v"; test "$v" = 0'
 check geli-module 'geli load || { echo "geli load failed"; exit 1; }; kldstat -q -m g_eli || { echo "geli load ran, no g_eli module"; exit 1; }; echo "geli load: g_eli loaded"'

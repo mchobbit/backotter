@@ -60,14 +60,17 @@ function M.fits()
 	W, H, lines = env("screen.width"), env("screen.height"), env("LINES")
 	local columns = env("COLUMNS")
 	local fw, fh = (loader.getenv("screen.font") or ""):match("(%d+)x(%d+)")
-	if not (W and H and lines and columns and fw and gfx and env("screen.depth") >= 24) then
+	local depth = env("screen.depth")
+	-- 8 bits a colour: with 10, the loader draws every picture black and reports no error.
+	if not (W and H and lines and columns and fw and gfx and (depth == 24 or depth == 32)) then
 		return false
 	end
 	cell = tonumber(fh)
 	top = (H - lines * cell) // 2 + 1
 	side = (W - columns * tonumber(fw)) // 2
 	for _, s in ipairs(places.screens) do
-		if H >= s.lines and H <= s.lines_to and W >= s.columns and W <= s.columns_to then
+		if H >= s.lines and H <= s.lines_to and W >= s.columns and W <= s.columns_to and
+		    (H > W or not s.upright) then
 			at = s
 			left = W * s.left // 100 + s.left_px
 			y0 = H * s.top // 100 + s.top_px

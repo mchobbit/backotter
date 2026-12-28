@@ -1384,7 +1384,7 @@ impl Builder<'_> {
             Some(Family::Haiku) => mkfs_haiku_fat(dev, c, &part),
             _ => {
                 return vec![Cmd {
-                    argv: newfs_msdos(dev, c),
+                    argv: newfs_msdos(dev, c, self.fam),
                     why: Some(why),
                     ..Cmd::default()
                 }];
@@ -1853,8 +1853,11 @@ const MOUNT_POINTS: &str = r#"mount -p | awk '{ sub(/[ \t]+[^ \t]+[ \t]+[^ \t]+[
 /// OpenBSD and `DragonFly` read them alike): the source's FAT size, volume
 /// ID, label, cluster size and media byte (the dump's hex text, read as
 /// Linux's mkfs.fat -M reads it: `RustAudit1` H7-09; `newfs_msdos` -m takes
-/// 0x hex).
-fn newfs_msdos(dev: &str, c: &Value) -> Vec<String> {
+/// 0x hex).  FreeBSD's (FAM) is told the reserved sectors, the number of FATs
+/// and, for FAT12 and FAT16, the root directory's entries too: without -r it
+/// takes as many as align the clusters, 30 where `MidnightBSD`'s installer had
+/// 1 (the X13, 2026-12-28).  The other BSDs' take the same letters, untried.
+fn newfs_msdos(dev: &str, c: &Value, fam: Option<Family>) -> Vec<String> {
     let mut a = vec!["newfs_msdos".to_string()];
     if let Some(b) = c.get("fat_bits").and_then(Value::as_u64) {
         a.extend(["-F".into(), b.to_string()]);
@@ -1878,6 +1881,15 @@ fn newfs_msdos(dev: &str, c: &Value) -> Vec<String> {
     }
     if let Some(m) = c.get_u64_lenient("media") {
         a.extend(["-m".into(), format!("0x{m:02x}")]);
+    }
+    if fam == Some(Family::FreeBsd) {
+        let fat32 = num(c, "fat_bits") == Some(32);
+        for (k, f) in [("reserved_sectors", "-r"), ("fats", "-n"), ("root_entries", "-e")] {
+            // (FAT32 has no fixed root directory: 0 entries.)
+            if let Some(n) = num(c, k).filter(|&n| n > 0 && !(fat32 && k == "root_entries")) {
+                a.extend([f.into(), n.to_string()]);
+            }
+        }
     }
     a.push(dev.to_string());
     a
@@ -3158,19 +3170,35 @@ mod tests {
     fn newfs_msdos_keeps_the_sources_media_byte() {
         let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001", "cluster_size": 512, "bytes_per_sector": 512, "media": "0xf0"}"#).unwrap();
         assert_eq!(
-            newfs_msdos("/dev/vtbd0p1", &c).join(" "),
+            newfs_msdos("/dev/vtbd0p1", &c, None).join(" "),
             "newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 /dev/vtbd0p1"
         );
         let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "media": 248}"#).unwrap();
         assert_eq!(
-            newfs_msdos("/dev/dk0", &c).join(" "),
+            newfs_msdos("/dev/dk0", &c, None).join(" "),
             "newfs_msdos -F 16 -m 0xf8 /dev/dk0"
         );
         let c =
             crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001"}"#).unwrap();
         assert_eq!(
-            newfs_msdos("/dev/vtbd0p1", &c).join(" "),
+            newfs_msdos("/dev/vtbd0p1", &c, None).join(" "),
             "newfs_msdos -F 32 -I 0xBC000001 /dev/vtbd0p1"
+        );
+    }
+
+    /// `MidnightBSD`'s installer's ESP as the X13's dump has it (2026-12-28):
+    /// told only its size, `newfs_msdos` chose other reserved sectors.
+    #[test]
+    fn newfs_msdos_keeps_the_reserved_sectors_on_freebsd() {
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "uuid": "E9D5-081D", "label": null, "bytes_per_sector": 512, "sectors_per_cluster": 32, "cluster_size": 16384, "reserved_sectors": 1, "fats": 2, "media": "0xf0", "root_entries": 512}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
+            "newfs_msdos -F 16 -I 0xE9D5081D -c 32 -m 0xf0 -r 1 -n 2 -e 512 /dev/nda0p1"
+        );
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "cluster_size": 512, "bytes_per_sector": 512, "reserved_sectors": 32, "fats": 2, "root_entries": 0}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
+            "newfs_msdos -F 32 -c 1 -r 32 -n 2 /dev/nda0p1"
         );
     }
 

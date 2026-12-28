@@ -358,6 +358,7 @@ mod tests {
 
     #[test]
     fn the_filter_takes_names_whole() {
+        // autorewritten
         for name in [
             "boot/vmlinuz-6.1.0-58-amd64",
             "boot/efi/EFI/ubuntu/shimx64.efi",
@@ -366,14 +367,18 @@ mod tests {
             "usr/lib/modules/6.1.0-58-amd64",
             "lib/modules/6.1.0",
             "etc/lvm/backup/rl_rocky10-lvm",
+            "etc/default/grub.d/50-cloudimg.cfg",
             "etc/fstab",
             "etc/multipath.conf",
+            "etc/redhat-release",
             "usr/bin/dracut",
             ".fscrypt",
             "home/.fscrypt",
             "home/.ecryptfs/ann",
+            "home/ann/gocryptfs.conf",
             "usr/sbin/proxmox-backup-manager",
             "var/lib/dpkg/info/pmg-api.md5sums",
+            "var/lib/rpm",
             "home",
             "lib64",
         ] {
@@ -384,25 +389,46 @@ mod tests {
             "boot",
             "boot/",
             "bootx/a",
+            "efi",
+            "efi/",
+            "usr",
             "usr/share/doc/grub-common/examples/grub.cfg",
             "usr/lib/modules",
+            "usr/lib/modules/",
             "usr/lib/modules/6.1.0/kernel",
+            "lib/modules/",
+            "lib/modules/6.1.0/",
             "etc/lvm/backup",
+            "etc/lvm/backup/",
             "etc/lvm/backup/a/b",
+            "etc/default/grub.d",
+            "etc/default/grub.d/README",
+            "etc/default/grub.d/a/b.cfg",
             "etc/fstab.d",
             "etc/fstab2",
             "home/etc/fstab",
             "/etc/fstab",
             "ostree/repo",
+            "var/lib/rpm/rpmdb.sqlite",
             // The client is on many an ordinary system.
             "usr/bin/proxmox-backup-client",
             "var/lib/dpkg/info/proxmox-backup-client.md5sums",
+            // It stays when the package is removed.
             "var/lib/dpkg/info/proxmox-backup-server.list",
         ] {
             assert!(!wanted(name.as_bytes()), "{name}");
         }
-        assert!(wanted(b"boot/\xff"));
-        // What opens an encrypted disk, but not what the package brings.
+        for name in [&b"boot/\xff"[..], b"efi/\xff", b"lib/modules/\xff"] {
+            assert!(wanted(name), "{name:?}");
+        }
+        for name in [&b"etc/default/grub.d/\xff.cfg"[..], b"\xff/.fscrypt"] {
+            assert!(!wanted(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn what_opens_an_encrypted_disk_but_not_what_the_package_brings() {
+        // autorewritten
         for (name, is) in [
             ("etc/cryptsetup-keys.d/root.key", true),
             ("etc/cryptsetup-keys.d/a/b", true),
@@ -415,16 +441,43 @@ mod tests {
             ("home/crypto_keyfile.bin", false),
         ] {
             assert_eq!(key(name), is, "{name}");
-            assert!(!is || wanted(name.as_bytes()), "{name}");
+            assert_eq!(wanted(name.as_bytes()), is, "{name}");
         }
     }
 
     #[test]
+    fn the_filter_and_the_reader_know_the_lists() {
+        // autorewritten
+        let read = SMALL.iter().chain(&RELEASES);
+        let unread = THERE.iter().chain(&TOP);
+        let all = read.map(|n| (n, Some(1 << 20)));
+        for (name, most) in all.chain(unread.map(|n| (n, None))) {
+            assert!(wanted(name.as_bytes()), "{name}");
+            assert_eq!(small(name), most, "{name}");
+        }
+        for (name, _) in MARKS {
+            assert!(THERE.contains(&name), "{name}");
+        }
+        // It can have a Backup Server beside it, and the first mark wins.
+        assert_eq!(MARKS[0], ("usr/bin/pveversion", "Proxmox VE"));
+        // `boot.rs` takes the two apart by their places.
+        assert!(DPKG[0].ends_with("/dracut.md5sums"));
+        assert!(DPKG[1].ends_with("/initramfs-tools.md5sums"));
+        assert_eq!(LOADERS_MAX, 16 << 20);
+    }
+
+    #[test]
     fn what_is_read_and_how_much_of_it() {
-        assert_eq!(small("boot/grub2/grub.cfg"), Some(4 << 20));
+        // autorewritten
+        for name in ["boot/grub/grub.cfg", "boot/grub2/grub.cfg"] {
+            assert_eq!(small(name), Some(4 << 20), "{name}");
+        }
         for name in [
             "etc/fstab",
             "etc/lvm/backup/vg0",
+            // `wanted` never lets it get here.
+            "etc/lvm/backup/",
+            "etc/default/grub.d/50-cloudimg.cfg",
             "boot/loader/entries/a.conf",
             "boot/efi/EFI/ubuntu/grub.cfg",
             "boot/efi/EFI/ubuntu/BOOTX64.CSV",
@@ -436,8 +489,14 @@ mod tests {
             "boot/grub/fonts/unicode.pf2",
             "boot/loader/entries.srel",
             "boot/loader/entries/a.conf/b",
+            "boot/loader/entries/a.conf.bak",
             "boot/efi/EFI/ubuntu/x/grub.cfg",
+            "boot/efi/EFI/ubuntu/shimx64.efi",
             "boot/efi/EFI/grub.cfg",
+            "etc/lvm/backup/a/b",
+            "etc/default/grub.d/README",
+            "etc/default/grub.d/a/b.cfg",
+            "etc/cryptsetup-keys.d/root.key",
             "usr/bin/dracut",
         ] {
             assert_eq!(small(name), None, "{name}");
@@ -446,51 +505,65 @@ mod tests {
 
     #[test]
     fn an_esp_and_what_is_on_it() {
+        // autorewritten
         let ubuntu = "EFI/ubuntu/shimx64.efi";
-        assert_eq!(
-            esp("boot/efi/EFI/ubuntu/shimx64.efi"),
-            Some(("boot/efi", ubuntu))
-        );
-        assert_eq!(esp("efi/EFI/ubuntu/shimx64.efi"), Some(("efi", ubuntu)));
-        assert_eq!(esp("boot/EFI/ubuntu/shimx64.efi"), Some(("boot", ubuntu)));
-        assert_eq!(esp("boot/efi/efi/x"), Some(("boot/efi", "efi/x")));
+        for (name, want) in [
+            ("boot/efi/EFI/ubuntu/shimx64.efi", ("boot/efi", ubuntu)),
+            ("efi/EFI/ubuntu/shimx64.efi", ("efi", ubuntu)),
+            ("boot/EFI/ubuntu/shimx64.efi", ("boot", ubuntu)),
+            ("boot/efi/efi/x", ("boot/efi", "efi/x")),
+            // Only `boot/efi` spelled so is a mount point.
+            ("boot/Efi/x", ("boot", "Efi/x")),
+        ] {
+            assert_eq!(esp(name), Some(want), "{name}");
+        }
         for name in [
             "boot/efi",
             "boot/efi/EFI",
             "boot/efi/EFI/",
             "boot/efi/x",
+            "boot/efi/x/y",
             "boot/grub/x",
             "EFI/a/b",
         ] {
             assert_eq!(esp(name), None, "{name}");
         }
         assert_eq!(vendor(ubuntu), Some(("ubuntu", "shimx64.efi")));
-        assert_eq!(vendor("EFI/a"), None);
-        for name in [
+        for path in ["EFI/a", "EFI/ubuntu/x/grub.cfg"] {
+            assert_eq!(vendor(path), None, "{path}");
+        }
+        for path in [
             ubuntu,
             "EFI/BOOT/BOOTX64.EFI",
             "EFI/Microsoft/Boot/bootmgfw.efi",
             "EFI/a/GRUBX64.EFI",
         ] {
-            assert!(is_loader(name), "{name}");
+            assert!(is_loader(path), "{path}");
         }
-        for name in [
+        for path in [
             "EFI/BOOT/fbx64.efi",
+            "EFI/BOOT/mybootx64.efi",
             "EFI/ubuntu/grub.cfg",
+            "EFI/ubuntu/shimx64.efi.signed",
+            "EFI/tools/memgrub.efi",
+            "EFI/tools/myshim.efi",
             "EFI/shim.efi/x",
         ] {
-            assert!(!is_loader(name), "{name}");
+            assert!(!is_loader(path), "{path}");
         }
+    }
+
+    /// What C has counted.
+    fn counted(c: Counter) -> Names {
+        let mut names = Names::default();
+        c.done(&mut names);
+        names
     }
 
     #[test]
     fn a_name_counts_once_for_the_deepest_directory() {
-        let mut c = Counter::new([
-            "boot".into(),
-            "boot/efi".into(),
-            "srv".into(),
-            String::new(),
-        ]);
+        // autorewritten
+        let mut c = Counter::new(["boot", "boot/efi", "srv", ""].map(String::from));
         for name in [
             "",
             "bin",
@@ -505,22 +578,38 @@ mod tests {
             "srv",
             "srv/lost+found",
             "usr/lib/x",
+            // Not one that mkfs made.
+            "usr/lib/lost+found",
             "home/a/b",
         ] {
             let big = name.starts_with("home") || name == "srv";
             c.add(name.as_bytes(), (!big).then_some(0));
         }
-        let mut n = Names::default();
-        c.done(&mut n);
-        let of = |d: &str| n.below[d];
-        assert_eq!((of("boot/efi"), of("boot"), of("srv")), (2, 2, 0));
-        // bin, boot, #12, srv, b.
-        assert_eq!((of(""), of("usr"), of("etc"), of("var")), (5, 1, 0, 0));
+        let n = counted(c);
+        let below = [
+            // bin, boot, #12, srv, b.
+            ("", 5),
+            ("boot", 2),
+            ("boot/efi", 2),
+            ("etc", 0),
+            ("srv", 0),
+            ("usr", 2),
+            ("var", 0),
+        ];
+        assert_eq!(n.below, below.map(|(d, n)| (d.to_string(), n)).into());
         assert_eq!(n.bigs, [(String::new(), 2)].into());
+        assert_eq!(n.all_bigs(), 2);
+    }
+
+    /// `Names::sets`, with the directories of each in one word: `/ etc`.
+    fn sets<const N: usize>(all: [(&str, u64); N]) -> BTreeMap<Vec<String>, u64> {
+        let dirs = |d: &str| d.split(' ').map(|d| d.replace('/', "")).collect();
+        all.map(|(d, n)| (dirs(d), n)).into()
     }
 
     #[test]
     fn a_set_counts_for_all_the_directories_that_it_has_names_of() {
+        // autorewritten
         let mut c = Counter::new(["home".into(), "boot".into()]);
         for (set, names) in [
             (0, "bin etc/a etc/b"),
@@ -529,30 +618,75 @@ mod tests {
             // The root of the file system is in its parent, as for `below`.
             (3, "home"),
             (4, "home/a home/b/c usr/d"),
-            (5, "boot/x"),
+            // It counts for no directory, but it is in the set.
+            (5, "boot/lost+found"),
+            (6, "boot/x"),
         ] {
             for n in names.split(' ') {
                 c.add(n.as_bytes(), Some(set));
             }
         }
+        // The last one isn't there.
+        let want = [
+            ("/ etc", 1),
+            ("etc", 2),
+            ("/", 1),
+            ("home usr", 1),
+            ("boot", 1),
+        ];
+        assert_eq!(counted(c).sets, sets(want));
+    }
+
+    #[test]
+    fn a_set_ends_only_where_another_begins() {
+        // autorewritten
+        let mut c = Counter::new([]);
+        c.add(b"etc/a", Some(0));
         // In no set.
+        c.add(b"var/film", None);
+        // Nothing at all.
+        c.add(b"", Some(1));
+        c.add(b"usr/a", Some(0));
+        c.add(b"bin", Some(1));
+        // Only another number is asked for, not a higher one.
+        c.add(b"etc/b", Some(0));
+        assert_eq!(counted(c).sets, sets([("etc usr", 1), ("/", 1)]));
+    }
+
+    #[test]
+    fn the_big_files_and_their_room() {
+        // autorewritten
+        let mut c = Counter::new(["home".into()]);
         c.add(b"home/film", None);
         c.room(b"home/film", 70 << 20);
         c.room(b"home/b/film", 1);
         c.room(b"swapfile", 5);
-        let mut n = Names::default();
-        c.done(&mut n);
-        let dirs = |d: &str| d.split(' ').map(|d| d.replace('/', "")).collect::<Vec<_>>();
-        // The last one isn't there.
-        let want = [("/ etc", 1), ("etc", 2), ("/", 1), ("home usr", 1)];
-        assert_eq!(n.sets, want.map(|(d, n)| (dirs(d), n)).into());
-        let want = [(String::new(), 5), ("home".into(), (70 << 20) + 1)];
-        assert_eq!(n.big_bytes, want.into());
+        c.room(b"var/a", u64::MAX);
+        c.room(b"var/b", 1);
+        let n = counted(c);
+        let want = [("", 5), ("home", (70 << 20) + 1), ("var", u64::MAX)];
+        assert_eq!(n.big_bytes, want.map(|(d, n)| (d.to_string(), n)).into());
         assert_eq!(n.bigs, [("home".to_string(), 1)].into());
-        // Of one set nothing is known.
+    }
+
+    #[test]
+    fn the_counts_replace_those_before_and_leave_the_kept_names() {
+        // autorewritten
+        let old = || BTreeMap::from([("old".to_string(), 1)]);
+        let kept = BTreeMap::from([("etc/fstab".to_string(), Some(3))]);
+        let mut n = Names {
+            kept: kept.clone(),
+            below: old(),
+            bigs: old(),
+            sets: sets([("old", 1)]),
+            big_bytes: old(),
+        };
         let mut c = Counter::new([]);
         c.add(b"bin", Some(0));
         c.done(&mut n);
-        assert_eq!((n.sets.len(), n.big_bytes.len()), (0, 0));
+        assert_eq!(n.kept, kept);
+        assert_eq!((n.below.len(), n.below[""]), (4, 1));
+        // Of one set nothing is known.
+        assert!(n.sets.is_empty() && n.bigs.is_empty() && n.big_bytes.is_empty());
     }
 }

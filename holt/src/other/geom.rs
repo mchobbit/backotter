@@ -307,7 +307,8 @@ impl crate::load::commands::Builder<'_> {
             let ours = matches!(kind, "ufs" | "msdosfs")
                 && !listed.iter().any(|e| {
                     // (Its line may name the place through a link.)
-                    e.get_str("file") == Some(at) || e.get_str("resolves_to") == m.get_str("device")
+                    e.get_str("file") == Some(at)
+                        || e.get_str("resolves_to") == m.get_str("device") && !self.line_off(e)
                 })
                 && self.filesystems.iter().any(|(d, ..)| *d == dev)
                 && crate::load::commands::safe_target_subpath(at);
@@ -324,6 +325,45 @@ impl crate::load::commands::Builder<'_> {
             })
             .filter_map(|(_, m)| of(m))
             .collect()
+    }
+
+    /// Whether nothing was mounted by E, a line of fstab, when the dump was
+    /// made: nothing at its place, though the dump knows the mounts.  Not said
+    /// of /, nor of an ESP or what is below /boot, which the restore needs.
+    fn line_off(&self, e: &Value) -> bool {
+        let (Some(file), Some(on)) = (e.get_str("file"), e.get_str("resolves_to")) else {
+            return false;
+        };
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let esps = self.layout.arr(&["boot", "esps"]);
+        let esp = esps.iter().any(|x| x.get_str("device") == Some(on));
+        self.fam == Some(super::Family::FreeBsd)
+            && file.starts_with('/')
+            && !["/", "/boot"].contains(&file)
+            && !file.starts_with("/boot/")
+            && !esp
+            && mounts.iter().any(|m| m.get_str("target") == Some("/"))
+            && !mounts.iter().any(|m| m.get_str("target") == Some(file))
+            && self.fstab_real_mount_point(e, file).is_none()
+    }
+
+    /// `FreeBSD`: whether fstab's line E (at FILE, on SRC) isn't mounted for the
+    /// restore, since it wasn't when the dump was made (`line_off`): what the
+    /// backup has at FILE is the file system's below, whose files would go into
+    /// this one.  Says so.  (Linux's: load/unlisted.rs `line_unmounted`.)
+    pub(crate) fn bsd_line_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
+        if !self.line_off(e) {
+            return false;
+        }
+        let on = e.get_str("resolves_to");
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let there = mounts.iter().find(|m| m.get_str("device") == on);
+        let files = match there.and_then(|m| m.get_str("target")) {
+            Some(at) => format!("its files come back through {at}, where it was mounted"),
+            None => "the backup has none of its files, and it is made empty".into(),
+        };
+        self.notes.push(format!("fstab's {file} ({src}) wasn't mounted when the dump was made: {files}; what the backup has at {file} goes back into the file system below it"));
+        true
     }
 
     /// The mount points of those that are FATs (`msdosfs_roots_spared`).

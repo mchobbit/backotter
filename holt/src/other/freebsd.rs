@@ -2146,6 +2146,40 @@ pub(super) mod tests {
         assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
     }
 
+    /// Bsd-night U, h07: a `noauto` line that wasn't mounted, with files in
+    /// its directory: they went into its new file system, and the root lost
+    /// them.  One mounted at another place by hand gets its own there.
+    #[test]
+    fn a_line_not_mounted_at_the_dump() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd1p1\t/usb\tufs\trw,noauto";
+        let (t, r, _) = uefi_ufs("fbsd-off", "/dev/vtbd0p2", Some((img, line)));
+        let answers = r.answers;
+        let root = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n";
+        let mounted = |b: &crate::load::commands::Built| -> Vec<String> {
+            let all = b.stage(crate::load::Stage::Mount).iter();
+            all.filter(|c| c.argv[0] == "mount")
+                .map(|c| c.argv.last().unwrap().clone())
+                .collect()
+        };
+        let elsewhere = format!("{root}/dev/vtbd1p1\t/here\tufs\trw\t0 0\n");
+        for (mounts, at, said) in [
+            (root, None, "the backup has none of its files, and it is made empty; "),
+            (&elsewhere, Some("/mnt/bko-target/here"), "its files come back through /here, "),
+        ] {
+            let mut r = crate::sys::FakeRunner::default();
+            r.answers.clone_from(&answers);
+            let (_, b, _) = dump_and_plan(&t, r.with("mount -p", mounts));
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let mut want = vec!["/mnt/bko-target"];
+            want.extend(at);
+            assert_eq!(mounted(&b), want);
+            let said = format!("fstab's /usb (vtbd1p1) wasn't mounted when the dump was made: {said}");
+            assert!(b.notes.iter().any(|n| n.starts_with(&said)), "{:?}", b.notes);
+        }
+    }
+
     /// Bsd-night U, b07: a FAT mounted by hand too; its root takes no mode
     /// or times, which must not fail the restore.
     #[test]

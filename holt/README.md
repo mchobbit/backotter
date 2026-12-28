@@ -419,6 +419,9 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
 - A line by diskid/ holds the old disk's serial number, which a new disk
   hasn't: `dump` and `plan` warn that the restored system may stop in
   single-user mode until that line is changed.
+- A line of fstab that wasn't mounted when the dump was made (`noauto`, say)
+  isn't mounted for the restore either: what the backup has at that place
+  belongs to the file system below it.  Its own files aren't in the backup.
 - What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
   volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
   partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.

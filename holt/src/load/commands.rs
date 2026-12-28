@@ -11752,7 +11752,7 @@ impl Builder<'_> {
     /// makes the link (and fail there), and the ESP's files would go
     /// nowhere the restored system has them.  Only the one mount of E's
     /// spec, of its type, a safe path that ends in FILE's last component.
-    fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
+    pub(crate) fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
         if self.fam != Some(crate::other::Family::FreeBsd) {
             return None;
         }
@@ -12202,7 +12202,10 @@ impl Builder<'_> {
             // A line whose btrfs subvolume was gone, or at whose place nothing
             // was mounted when the source was dumped: the backup has the files
             // of what is below (load/unlisted.rs).
-            if self.gone_line(e, &file, &src) || self.line_unmounted(e, &file, &src) {
+            if self.gone_line(e, &file, &src)
+                || self.line_unmounted(e, &file, &src)
+                || self.bsd_line_unmounted(e, &file, &src)
+            {
                 // (Whether it is mounted or not, a line that the dump misread
                 // is refused.)
                 let has = |o: &str| super::unlisted::has_option(e, o);

@@ -461,353 +461,556 @@ pub(crate) mod samples {
 mod tests {
     use super::samples::{EXT_CLEAN as EXT_CLEAN_OUT, EXT_DIRTY as EXT_DIRTY_OUT, btrfs};
     use super::*;
-    use crate::sys::{FakeRunner, RUN_DIR};
+    use crate::sys::{RUN_DIR, Runner};
     use crate::testutil::Tree;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
+    const TYPES: [&str; 4] = ["xfs", "ext3", "ext4", "btrfs"];
     const FSID: &str = "3d0aa3e1-0000-4000-8000-000000000001";
+    /// The filesystem of most tests, its kernel name, and where dump mounts
+    /// it.
+    const DEV: &str = "/dev/vdb";
+    const KNAME: &str = "vdb";
+    const AT: &str = "/run/bko-holt/abroot-vos-b";
 
-    fn btrfs_out(log_root: u64, devices: u64) -> String {
-        btrfs(FSID, log_root, devices)
+    /// A command, what it prints, and whether it exits 0.
+    #[derive(Clone)]
+    struct Step(String, String, bool);
+
+    fn works(command: impl Into<String>) -> Step {
+        Step(command.into(), String::new(), true)
     }
 
-    fn cow(name: &str) -> String {
-        format!("{RUN_DIR}/{name}.cow")
+    fn fails(command: impl Into<String>) -> Step {
+        Step(command.into(), String::new(), false)
     }
 
-    #[test]
-    fn dumpe2fs_states() {
-        // autoreviewed: original kept
-        let e = parse_dumpe2fs;
-        let clean = ExtSuper {
-            dirty: false,
-            external_journal: false,
+    /// The command that asks for the state of a TY's log, printing OUT.  It
+    /// always fails: what it prints counts all the same.
+    fn log(ty: &str, out: impl Into<String>) -> Step {
+        let command = match ty {
+            "xfs" => "xfs_logprint -t",
+            "btrfs" => "btrfs inspect-internal dump-super",
+            _ => "dumpe2fs -h",
         };
-        assert_eq!(e(EXT_CLEAN_OUT), Some(clean.clone()));
-        assert_eq!(e(EXT_DIRTY_OUT).map(|x| x.dirty), Some(true));
-        // The orphan file's flag, or the old orphan list: a mount cleans
-        // them up, even read-only.
-        assert_eq!(
-            e(&EXT_CLEAN_OUT.replace("metadata_csum", "metadata_csum orphan_file orphan_present"))
-                .map(|x| x.dirty),
-            Some(true)
-        );
-        assert_eq!(
-            e(&EXT_CLEAN_OUT.replace("metadata_csum", "metadata_csum orphan_file")),
-            Some(clean.clone())
-        );
-        assert_eq!(
-            e(&format!("{EXT_CLEAN_OUT}First orphan inode:       12\n")).map(|x| x.dirty),
-            Some(true)
-        );
-        // No journal (ext2): clean.
-        assert_eq!(
-            e("Filesystem features:      ext_attr resize_inode dir_index filetype\n"),
-            Some(clean)
-        );
-        assert_eq!(
-            e(&format!(
-                "{EXT_DIRTY_OUT}Journal device:\t          0x0803\n"
-            ))
-            .map(|x| x.external_journal),
-            Some(true)
-        );
-        assert_eq!(e("dumpe2fs: Bad magic number in super-block\n"), None);
-        assert_eq!(e(""), None);
+        Step(format!("{command} {DEV}"), out.into(), false)
     }
 
-    #[test]
-    fn dump_super_states() {
-        // autoreviewed: original kept
-        assert_eq!(
-            parse_dump_super(&btrfs_out(0, 1)),
-            Some(BtrfsSuper {
-                fsid: FSID.into(),
-                log_root: 0,
-                num_devices: 1
-            })
-        );
-        // log_root_transid and log_root_level aren't log_root.
-        assert_eq!(
-            parse_dump_super(&btrfs_out(30_490_624, 2)).map(|b| (b.log_root, b.num_devices)),
-            Some((30_490_624, 2))
-        );
-        assert_eq!(
-            parse_dump_super(&btrfs_out(0, 1).replace("[match]", "[DON'T MATCH]")),
-            None
-        );
-        assert_eq!(parse_dump_super("ERROR: bad magic on superblock\n"), None);
-        assert_eq!(
-            parse_dump_super(&btrfs_out(0, 1).replace("log_root\t\t0\n", "")),
-            None
-        );
+    fn clean(ty: &str) -> Step {
+        match ty {
+            "xfs" => log(ty, "    log tail: 26 head: 26 state: <CLEAN>\n"),
+            "btrfs" => log(ty, btrfs(FSID, 0, 1)),
+            _ => log(ty, EXT_CLEAN_OUT),
+        }
+    }
+
+    fn dirty(ty: &str) -> Step {
+        match ty {
+            "xfs" => log(ty, "    log tail: 26 head: 58 state: <DIRTY>\n"),
+            "btrfs" => log(ty, btrfs(FSID, 30_490_624, 1)),
+            _ => log(ty, EXT_DIRTY_OUT),
+        }
+    }
+
+    /// The device-mapper name of the snapshot for TAG.
+    fn snapshot(tag: &str) -> String {
+        format!("bko-holt-{}-{tag}", std::process::id())
+    }
+
+    /// Answers as its steps say; a command that is none of them fails, and
+    /// prints nothing.
+    struct Script {
+        steps: Vec<Step>,
+        missing: &'static str,
+        calls: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Script {
+        fn step(&self, prog: &str, args: &[&str]) -> Option<&Step> {
+            let command = format!("{prog} {}", args.join(" "));
+            let step = self.steps.iter().find(|s| s.0 == command);
+            self.calls.borrow_mut().push(command);
+            step
+        }
+    }
+
+    impl Runner for Script {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            self.step(prog, args).filter(|s| s.2).map(|s| s.1.clone())
+        }
+
+        fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
+            self.step(prog, args).map(|s| s.1.clone())
+        }
+
+        fn installed(&self, prog: &str) -> bool {
+            prog != self.missing
+        }
+    }
+
+    /// A system where only STEPS' commands answer.
+    struct Host {
+        tree: Tree,
+        sys: Sys,
+        steps: Vec<Step>,
+        calls: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Host {
+        fn new(steps: impl Into<Vec<Step>>) -> Self {
+            Self::without("", steps)
+        }
+
+        /// PROG isn't installed.
+        fn without(prog: &'static str, steps: impl Into<Vec<Step>>) -> Self {
+            // autorewritten
+            let steps = steps.into();
+            let calls = Rc::default();
+            let script = Script {
+                steps: steps.clone(),
+                missing: prog,
+                calls: Rc::clone(&calls),
+            };
+            let tree = Tree::new("rolog");
+            let sys = Sys::new(tree.root(), Box::new(script), true);
+            Self {
+                tree,
+                sys,
+                steps,
+                calls,
+            }
+        }
+
+        /// ASKED, the commands that make DEV's snapshot NAME, then THEN.
+        fn replaying(asked: Step, name: &str, then: &[Step]) -> Self {
+            // autorewritten
+            let made = [
+                Step(format!("blockdev --getsz {DEV}"), "16384\n".into(), true),
+                Step(
+                    format!("losetup --find --show {RUN_DIR}/{name}.cow"),
+                    "/dev/loop7\n".into(),
+                    true,
+                ),
+                works(format!(
+                    "dmsetup create {name} --table 0 16384 snapshot {DEV} /dev/loop7 N 8"
+                )),
+                works("losetup -d /dev/loop7"),
+            ];
+            Self::new([&[asked], &made[..], then].concat())
+        }
+
+        /// The kernel has DEV's filesystem, a TY, mounted already.
+        fn mounted_already(self, ty: &str) -> Self {
+            self.tree.dir(&match ty {
+                "xfs" => format!("/sys/fs/xfs/{KNAME}"),
+                "btrfs" => format!("/sys/fs/btrfs/{FSID}/devices/{KNAME}"),
+                _ => format!("/sys/fs/ext4/{KNAME}"),
+            });
+            self
+        }
+
+        fn state(&self, ty: &str) -> Log {
+            state(&self.sys, ty, DEV, KNAME)
+        }
+
+        /// `with_ro_mount` at AT.
+        fn dump<R>(
+            &self,
+            ty: &str,
+            at: &str,
+            f: impl FnOnce(&str) -> R,
+        ) -> Result<Option<R>, String> {
+            // autorewritten
+            let words = RoMountWords {
+                cant_make: "can't make it".into(),
+                mount_failed: "mount failed".into(),
+                still_mounted: "still mounted".into(),
+            };
+            with_ro_mount(&self.sys, ty, DEV, KNAME, at, &words, f)
+        }
+
+        /// `ro-mount`'s mount, on /mnt/x.
+        fn mount(&self, ty: &str) -> Result<String, String> {
+            mount(&self.sys, ty, DEV, KNAME, "/mnt/x")
+        }
+
+        /// Every step was run, once and in order, and nothing else.
+        fn assert_ran_all(&self) {
+            let steps: Vec<_> = self.steps.iter().map(|s| s.0.as_str()).collect();
+            assert_eq!(*self.calls.borrow(), steps);
+        }
+    }
+
+    fn unknown(why: impl Into<String>) -> Log {
+        Log::Unknown(why.into())
     }
 
     #[test]
     fn options_by_type() {
-        // autoreviewed: original kept
-        assert_eq!(clean_options("ext4"), "ro,noload,nodev,nosuid,noexec");
-        assert_eq!(clean_options("ext3"), "ro,noload,nodev,nosuid,noexec");
-        assert_eq!(
-            clean_options("btrfs"),
-            "ro,rescue=nologreplay,nodev,nosuid,noexec"
-        );
-        assert_eq!(
-            clean_options("xfs"),
-            "ro,norecovery,nouuid,nodev,nosuid,noexec"
-        );
-        assert_eq!(clean_options("vfat"), "ro,nodev,nosuid,noexec");
-        assert_eq!(replay_options("ext4"), "ro,nodev,nosuid,noexec");
-        assert_eq!(replay_options("btrfs"), "ro,nodev,nosuid,noexec");
-        assert_eq!(replay_options("xfs"), "ro,nouuid,nodev,nosuid,noexec");
-        assert_eq!(
-            hint_command("btrfs", "/dev/mapper/v-b", "/part-future"),
-            Some(
-                ["bko-holt", "ro-mount", "/dev/mapper/v-b", "/part-future"]
-                    .map(str::to_string)
-                    .to_vec()
-            )
-        );
-        assert_eq!(hint_command("vfat", "/dev/vda1", "/efi"), None);
+        // autorewritten
+        let ext = "ro,noload,nodev,nosuid,noexec";
+        let plain = "ro,nodev,nosuid,noexec";
+        for (ty, clean, replay) in [
+            (
+                "xfs",
+                "ro,norecovery,nouuid,nodev,nosuid,noexec",
+                "ro,nouuid,nodev,nosuid,noexec",
+            ),
+            ("ext3", ext, plain),
+            ("ext4", ext, plain),
+            ("btrfs", "ro,rescue=nologreplay,nodev,nosuid,noexec", plain),
+            ("ext2", plain, plain),
+            ("vfat", plain, plain),
+            ("", plain, plain),
+        ] {
+            assert_eq!(clean_options(ty), clean, "{ty}");
+            assert_eq!(replay_options(ty), replay, "{ty}");
+            assert_eq!(handled(ty), TYPES.contains(&ty), "{ty}");
+            let hint = ["bko-holt", "ro-mount", "/dev/mapper/v-b", "/part-future"];
+            assert_eq!(
+                hint_command(ty, "/dev/mapper/v-b", "/part-future"),
+                handled(ty).then(|| hint.map(String::from).to_vec()),
+                "{ty}"
+            );
+        }
     }
 
-    fn sys(t: &Tree, r: FakeRunner) -> (Sys, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
-        let calls = r.calls.clone();
-        (Sys::new(t.root(), Box::new(r), true), calls)
+    #[test]
+    fn dumpe2fs_states() {
+        // autorewritten
+        let sb = |dirty, external_journal| {
+            Some(ExtSuper {
+                dirty,
+                external_journal,
+            })
+        };
+        let features =
+            |more: &str| EXT_CLEAN_OUT.replace("metadata_csum", &format!("metadata_csum {more}"));
+        let clean_and = |line: &str| format!("{EXT_CLEAN_OUT}{line}\n");
+        for (out, want) in [
+            (EXT_CLEAN_OUT.into(), sb(false, false)),
+            (EXT_DIRTY_OUT.into(), sb(true, false)),
+            // The orphan file's flag, or the old orphan list: a mount
+            // cleans them up, even read-only.
+            (features("orphan_file orphan_present"), sb(true, false)),
+            (features("orphan_file"), sb(false, false)),
+            (clean_and("First orphan inode:       12"), sb(true, false)),
+            (clean_and("First orphan inode:       0"), sb(false, false)),
+            (clean_and("First orphan inode:"), sb(true, false)),
+            (
+                clean_and("Journal device:\t          0x0803"),
+                sb(false, true),
+            ),
+            (clean_and("Journal device:"), sb(false, true)),
+            (
+                format!("{EXT_DIRTY_OUT}Journal device:\t          0x0803\n"),
+                sb(true, true),
+            ),
+            // No journal (ext2): clean.
+            (
+                "Filesystem features:      ext_attr resize_inode dir_index filetype\n".into(),
+                sb(false, false),
+            ),
+            ("Filesystem features:\n".into(), sb(false, false)),
+            // A field is a line's start with its colon, and the first counts.
+            (
+                "Filesystem features\nFilesystem features: needs_recovery\nFilesystem features: none\n"
+                    .into(),
+                sb(true, false),
+            ),
+            (" Filesystem features: none\n".into(), None),
+            ("Filesystem features : none\n".into(), None),
+            ("dumpe2fs: Bad magic number in super-block\n".into(), None),
+            (String::new(), None),
+        ] {
+            assert_eq!(parse_dumpe2fs(&out), want, "{out}");
+        }
     }
 
-    fn snap_runner(dev: &str, tag: &str) -> (FakeRunner, String) {
-        // autoreviewed: original kept
-        let name = format!("bko-holt-{}-{tag}", std::process::id());
-        let r = FakeRunner::default()
-            .with(&format!("blockdev --getsz {dev}"), "16384\n")
-            .with(
-                &format!("losetup --find --show {}", cow(&name)),
-                "/dev/loop7\n",
-            )
-            .with(
-                &format!("dmsetup create {name} --table 0 16384 snapshot {dev} /dev/loop7 N 8"),
-                "",
-            )
-            .with("losetup -d /dev/loop7", "");
-        (r, name)
+    #[test]
+    fn dump_super_states() {
+        // autorewritten
+        let sb = |log_root, num_devices| {
+            Some(BtrfsSuper {
+                fsid: FSID.into(),
+                log_root,
+                num_devices,
+            })
+        };
+        // log_root_transid and log_root_level aren't log_root.
+        for (log_root, devices) in [(0, 1), (30_490_624, 2), (u64::MAX, 0)] {
+            assert_eq!(
+                parse_dump_super(&btrfs(FSID, log_root, devices)),
+                sb(log_root, devices)
+            );
+        }
+        let magic = "magic\t\t\t_BHRfS_M [match]\n";
+        let fsid = &format!("fsid\t\t\t{FSID}\n");
+        let log_root = "log_root\t\t0\n";
+        let num_devices = "num_devices\t\t1\n";
+        for (line, instead, want) in [
+            (magic, "", sb(0, 1)),
+            (magic, "magic\t\t\t_BHRfS_M [DON'T MATCH]\n", None),
+            (magic, "magic [match]\nmagic\n", None),
+            (magic, "magic\t\t\t_BHRfS_M match\n", None),
+            (fsid, "", None),
+            (log_root, "", None),
+            (num_devices, "", None),
+            // The name alone is passed over; the first value counts, even
+            // one that is no number.
+            (log_root, "log_root\n  log_root 7 8\n", sb(7, 1)),
+            (log_root, "log_root 7\nlog_root 8\n", sb(7, 1)),
+            (log_root, "log_root_level 8\nlog_root 7\n", sb(7, 1)),
+            (log_root, "log_root x\nlog_root 7\n", None),
+            (log_root, "log_root 0x5\n", None),
+            (log_root, "log_root 18446744073709551616\n", None),
+            (num_devices, "num_devices -1\n", None),
+        ] {
+            let out = btrfs(FSID, 0, 1).replace(line, instead);
+            assert_eq!(parse_dump_super(&out), want, "{out}");
+        }
+        assert_eq!(parse_dump_super("ERROR: bad magic on superblock\n"), None);
+        assert_eq!(parse_dump_super(""), None);
     }
 
     #[test]
     fn states() {
-        // autoreviewed: original kept
-        let t = Tree::new("rolog-states");
-        let r = FakeRunner::default()
-            .with("dumpe2fs -h /dev/vdb1", EXT_CLEAN_OUT)
-            .with("dumpe2fs -h /dev/vdb2", EXT_DIRTY_OUT)
-            .with(
-                "btrfs inspect-internal dump-super /dev/vdb3",
-                &btrfs_out(0, 1),
-            )
-            .with(
-                "btrfs inspect-internal dump-super /dev/vdb4",
-                &btrfs_out(30_490_624, 1),
-            );
-        let (s, _) = sys(&t, r);
-        assert_eq!(state(&s, "ext4", "/dev/vdb1", "vdb1"), Log::Clean);
-        assert_eq!(state(&s, "ext3", "/dev/vdb2", "vdb2"), Log::Dirty);
-        assert!(matches!(
-            state(&s, "ext4", "/dev/vdb9", "vdb9"),
-            Log::Unknown(_)
-        ));
-        assert_eq!(state(&s, "btrfs", "/dev/vdb3", "vdb3"), Log::Clean);
-        assert_eq!(state(&s, "btrfs", "/dev/vdb4", "vdb4"), Log::Dirty);
-        assert!(matches!(
-            state(&s, "btrfs", "/dev/vdb9", "vdb9"),
-            Log::Unknown(_)
-        ));
-        // The kernel has them: no replay is needed.
-        t.dir("/sys/fs/ext4/vdb2");
-        t.dir(&format!("/sys/fs/btrfs/{FSID}/devices/vdb4"));
-        assert_eq!(state(&s, "ext4", "/dev/vdb2", "vdb2"), Log::Active);
-        assert_eq!(state(&s, "btrfs", "/dev/vdb4", "vdb4"), Log::Active);
-        let (s, _) = sys(
-            &t,
-            FakeRunner::default().without("dumpe2fs").without("btrfs"),
-        );
-        assert_eq!(
-            state(&s, "ext4", "/dev/vdb1", "vdb1"),
-            Log::Unknown("no dumpe2fs".into())
-        );
-        assert_eq!(
-            state(&s, "btrfs", "/dev/vdb3", "vdb3"),
-            Log::Unknown("no btrfs".into())
-        );
-    }
-
-    fn words(at: &str) -> RoMountWords {
-        RoMountWords {
-            cant_make: format!("can't make {at}"),
-            mount_failed: format!("mount at {at} failed"),
-            still_mounted: format!("{at} still mounted"),
+        // autorewritten
+        for ty in TYPES {
+            let host = Host::new([clean(ty)]);
+            assert_eq!(host.state(ty), Log::Clean, "{ty}");
+            host.assert_ran_all();
+            assert_eq!(Host::new([dirty(ty)]).state(ty), Log::Dirty, "{ty}");
         }
-    }
-
-    /// Clean: mounted with the options that replay nothing, no snapshot.
-    #[test]
-    fn clean_mounts_the_device() {
-        // autoreviewed: original kept
-        let t = Tree::new("rolog-clean");
-        let at = "/run/bko-holt/abroot-vos-b";
-        let r = FakeRunner::default()
-            .with(
-                "btrfs inspect-internal dump-super /dev/mapper/v-b",
-                &btrfs_out(0, 1),
-            )
-            .with("dumpe2fs -h /dev/mapper/v-i", EXT_CLEAN_OUT)
-            .with(
-                &format!("mount -t btrfs -o {BTRFS_CLEAN} /dev/mapper/v-b {at}"),
-                "",
-            )
-            .with(
-                &format!("mount -t ext4 -o {EXT_CLEAN} /dev/mapper/v-i {at}"),
-                "",
-            )
-            .with(&format!("umount {at}"), "");
-        let (s, calls) = sys(&t, r);
-        assert_eq!(
-            with_ro_mount(
-                &s,
-                "btrfs",
-                "/dev/mapper/v-b",
-                "dm-5",
-                at,
-                &words(at),
-                str::to_string
-            ),
-            Ok(Some(at.to_string()))
-        );
-        assert_eq!(
-            with_ro_mount(&s, "ext4", "/dev/mapper/v-i", "dm-0", at, &words(at), |_| 1),
-            Ok(Some(1))
-        );
-        assert!(
-            !calls
-                .borrow()
-                .iter()
-                .any(|c| c.starts_with("dmsetup") || c.starts_with("losetup"))
-        );
-        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
-        // Another type: as it was, asked nothing.
-        let (s, calls) = sys(
-            &t,
-            FakeRunner::default()
-                .with(
-                    &format!("mount -t vfat -o {PLAIN_OPTIONS} /dev/vda3 {at}"),
-                    "",
-                )
-                .with(&format!("umount {at}"), ""),
-        );
-        assert_eq!(
-            with_ro_mount(&s, "vfat", "/dev/vda3", "vda3", at, &words(at), |_| ()),
-            Ok(Some(()))
-        );
-        assert_eq!(calls.borrow().len(), 2, "{:?}", calls.borrow());
-    }
-
-    /// Dirty (ext4, btrfs, XFS): replayed into a snapshot, released once
-    /// mounted, so the umount takes it away; the device itself is never
-    /// mounted.
-    #[test]
-    fn dirty_mounts_a_snapshot() {
-        // autoreviewed: original kept
-        let at = "/run/bko-holt/steamos-var-B";
-        for (ty, out) in [
-            ("ext4", Some(EXT_DIRTY_OUT.to_string())),
-            ("btrfs", Some(btrfs_out(30_490_624, 1))),
+        // The command prints nothing that says it, or isn't there.
+        for (ty, prog, unsaid) in [
             (
                 "xfs",
-                Some("    log tail: 26 head: 58 state: <DIRTY>\n".to_string()),
+                "xfs_logprint",
+                "xfs_logprint -t /dev/vdb gave no state",
+            ),
+            (
+                "ext3",
+                "dumpe2fs",
+                "`dumpe2fs -h /dev/vdb` gave no features",
+            ),
+            (
+                "ext4",
+                "dumpe2fs",
+                "`dumpe2fs -h /dev/vdb` gave no features",
+            ),
+            (
+                "btrfs",
+                "btrfs",
+                "`btrfs inspect-internal dump-super /dev/vdb` gave no log_root",
             ),
         ] {
-            let t = Tree::new("rolog-dirty");
-            let (mut r, name) = snap_runner("/dev/vda7", "steamos-var-B");
-            if let Some(o) = &out {
-                let probe = match ty {
-                    "ext4" => "dumpe2fs -h /dev/vda7",
-                    "btrfs" => "btrfs inspect-internal dump-super /dev/vda7",
-                    _ => "xfs_logprint -t /dev/vda7",
-                };
-                r = r.with(probe, o);
+            let host = Host::new([log(ty, "what?\n")]);
+            assert_eq!(host.state(ty), unknown(unsaid));
+            host.assert_ran_all();
+            assert_eq!(Host::new([]).state(ty), unknown(unsaid));
+            let host = Host::without(prog, []);
+            assert_eq!(host.state(ty), unknown(format!("no {prog}")));
+            host.assert_ran_all();
+        }
+        let host = Host::new([]);
+        assert_eq!(
+            host.state("vfat"),
+            unknown("vfat isn't a type handled here")
+        );
+        host.assert_ran_all();
+    }
+
+    /// The kernel has them: no replay is needed, and ext3/ext4 is asked
+    /// nothing.  btrfs's sysfs directory is by the superblock's fsid.
+    #[test]
+    fn mounted_already() {
+        // autorewritten
+        for (ty, steps) in [
+            ("xfs", vec![]),
+            ("ext3", vec![]),
+            ("ext4", vec![]),
+            ("btrfs", vec![dirty("btrfs")]),
+        ] {
+            let host = Host::new(steps).mounted_already(ty);
+            assert_eq!(host.state(ty), Log::Active, "{ty}");
+            host.assert_ran_all();
+        }
+        // The kernel's entry for a btrfs's device is a link, wherever it
+        // leads.
+        let host = Host::new([dirty("btrfs")]);
+        host.tree.symlink(
+            &format!("/sys/fs/btrfs/{FSID}/devices/{KNAME}"),
+            "../nowhere",
+        );
+        assert_eq!(host.state("btrfs"), Log::Active);
+        // A superblock that can't be read: not known, mounted or not.
+        let host = Host::new([]).mounted_already("btrfs");
+        assert!(matches!(host.state("btrfs"), Log::Unknown(_)));
+    }
+
+    /// Names that would lead elsewhere in /sys are never looked up there.
+    #[test]
+    fn names_unsafe_in_sys() {
+        // autorewritten
+        let host = Host::new([dirty("ext4"), dirty("btrfs")]);
+        let devices = format!("/sys/fs/btrfs/{FSID}/devices");
+        for dir in ["dm-5", "a_b", "../x"] {
+            host.tree.dir(&format!("/sys/fs/ext4/{dir}"));
+            host.tree.dir(&format!("{devices}/{dir}"));
+        }
+        for (kname, want) in [
+            ("dm-5", Log::Active),
+            ("a_b", Log::Active),
+            ("../x", Log::Dirty),
+            ("", Log::Dirty),
+        ] {
+            for ty in ["ext4", "btrfs"] {
+                assert_eq!(state(&host.sys, ty, DEV, kname), want, "{ty} {kname:?}");
             }
-            let r = r
-                .with(
-                    &format!(
-                        "mount -t {ty} -o {} /dev/mapper/{name} {at}",
-                        replay_options(ty)
-                    ),
-                    "",
-                )
-                .with(&format!("dmsetup remove --deferred {name}"), "")
-                .with(&format!("umount {at}"), "");
-            let (s, calls) = sys(&t, r);
-            let got = with_ro_mount(&s, ty, "/dev/vda7", "vda7", at, &words(at), str::to_string);
-            assert_eq!(got, Ok(Some(at.to_string())), "{ty} {:?}", calls.borrow());
-            let calls = calls.borrow();
-            let pos = |p: &str| {
-                calls
-                    .iter()
-                    .position(|c| c.starts_with(p))
-                    .unwrap_or_else(|| panic!("{p}: {calls:?}"))
-            };
-            assert!(pos("dmsetup create") < pos("losetup -d") && pos("losetup -d") < pos("mount "));
-            assert!(
-                pos("mount ") < pos("dmsetup remove --deferred")
-                    && pos("dmsetup remove --deferred") < pos("umount")
+        }
+        let host = Host::new([log("btrfs", btrfs("x/y", 5, 1))]);
+        host.tree.dir(&format!("/sys/fs/btrfs/x/y/devices/{KNAME}"));
+        assert_eq!(host.state("btrfs"), Log::Dirty);
+    }
+
+    /// Clean, or the kernel's already: the device itself is mounted, with
+    /// the options that replay nothing, and no snapshot is made.
+    #[test]
+    fn clean_mounts_the_device() {
+        // autorewritten
+        let mount = |ty| works(format!("mount -t {ty} -o {} {DEV} {AT}", clean_options(ty)));
+        let umount = works(format!("umount {AT}"));
+        let assert_mounts = |ty, host: Host| {
+            assert_eq!(
+                host.dump(ty, AT, str::to_string),
+                Ok(Some(AT.into())),
+                "{ty}"
             );
-            assert!(
-                !calls
-                    .iter()
-                    .any(|c| c.starts_with("mount") && c.contains("/dev/vda7")),
-                "{calls:?}"
-            );
-            assert!(!s.exists(&cow(&name)));
-            assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+            host.assert_ran_all();
+            assert!(host.sys.warnings().is_empty(), "{:?}", host.sys.warnings());
+        };
+        for ty in TYPES {
+            assert_mounts(ty, Host::new([clean(ty), mount(ty), umount.clone()]));
+        }
+        assert_mounts(
+            "ext4",
+            Host::new([mount("ext4"), umount.clone()]).mounted_already("ext4"),
+        );
+        assert_mounts(
+            "btrfs",
+            Host::new([dirty("btrfs"), mount("btrfs"), umount.clone()]).mounted_already("btrfs"),
+        );
+        // Over two devices, but there is nothing to replay.
+        let wide = log("btrfs", btrfs(FSID, 0, 2));
+        assert_mounts("btrfs", Host::new([wide, mount("btrfs"), umount.clone()]));
+        // Other types: asked nothing.
+        for ty in ["vfat", "ext2"] {
+            let plain = works(format!("mount -t {ty} -o {PLAIN_OPTIONS} {DEV} {AT}"));
+            assert_mounts(ty, Host::new([plain, umount.clone()]));
         }
     }
 
-    /// A snapshot whose mount fails is removed at once.
+    /// Dirty, or an XFS not known to be clean: replayed into a snapshot,
+    /// released once mounted, so the umount takes it away; the device
+    /// itself is never mounted.
+    #[test]
+    fn dirty_mounts_a_snapshot() {
+        // autorewritten
+        for (ty, asked) in TYPES
+            .map(|ty| (ty, dirty(ty)))
+            .into_iter()
+            .chain([("xfs", log("xfs", "what?"))])
+        {
+            let name = snapshot("abroot-vos-b");
+            let then = [
+                works(format!(
+                    "mount -t {ty} -o {} /dev/mapper/{name} {AT}",
+                    replay_options(ty)
+                )),
+                works(format!("dmsetup remove --deferred {name}")),
+                works(format!("umount {AT}")),
+            ];
+            let host = Host::replaying(asked, &name, &then);
+            // What F returns, None too, is no failed mount.
+            assert_eq!(host.dump(ty, AT, |_| None::<()>), Ok(Some(None)), "{ty}");
+            host.assert_ran_all();
+            assert!(!host.sys.exists(&format!("{RUN_DIR}/{name}.cow")));
+            assert!(host.sys.warnings().is_empty(), "{:?}", host.sys.warnings());
+        }
+    }
+
+    /// The snapshot is set to go before F runs, so F may panic; when it
+    /// can't be, that is said before anything F says.
+    #[test]
+    fn snapshot_is_released_before_the_read() {
+        // autorewritten
+        let name = snapshot("abroot-vos-b");
+        let then = [
+            works(format!(
+                "mount -t ext4 -o {PLAIN_OPTIONS} /dev/mapper/{name} {AT}"
+            )),
+            fails(format!("dmsetup remove --deferred {name}")),
+            works(format!("umount {AT}")),
+        ];
+        let host = Host::replaying(dirty("ext4"), &name, &then);
+        let panics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.dump("ext4", AT, |_| {
+                host.sys.warn("F's own");
+                std::panic::resume_unwind(Box::new(()))
+            })
+        }));
+        assert!(panics.is_err());
+        host.assert_ran_all();
+        assert_eq!(
+            host.sys.warnings(),
+            [
+                format!(
+                    "/dev/mapper/{name} (a throwaway snapshot of {DEV}) isn't set to go when unmounted: `dmsetup remove {name}` after this dump"
+                ),
+                "F's own".into()
+            ]
+        );
+    }
+
+    /// A snapshot whose mount fails is removed at once; that it can't be
+    /// isn't said.
     #[test]
     fn failed_mount_removes_the_snapshot() {
-        // autoreviewed: original kept
-        let t = Tree::new("rolog-failed");
-        let at = "/run/bko-holt/abroot-vos-b";
-        let (r, name) = snap_runner("/dev/mapper/v-b", "abroot-vos-b");
-        let r = r
-            .with(
-                "btrfs inspect-internal dump-super /dev/mapper/v-b",
-                &btrfs_out(5, 1),
-            )
-            .with(&format!("dmsetup remove --retry {name}"), "");
-        let (s, calls) = sys(&t, r);
-        assert_eq!(
-            with_ro_mount(
-                &s,
-                "btrfs",
-                "/dev/mapper/v-b",
-                "dm-5",
-                at,
-                &words(at),
-                |_| ()
-            ),
-            Ok(None)
-        );
-        let calls = calls.borrow();
-        assert!(
-            calls
-                .iter()
-                .any(|c| *c == format!("dmsetup remove --retry {name}"))
-        );
-        assert!(
-            !calls
-                .iter()
-                .any(|c| c.starts_with("dmsetup remove --deferred"))
-        );
-        assert_eq!(s.warnings(), vec![format!("mount at {at} failed")]);
+        // autorewritten
+        for removed in [works, fails] {
+            let name = snapshot("abroot-vos-b");
+            let then = [
+                fails(format!(
+                    "mount -t btrfs -o {PLAIN_OPTIONS} /dev/mapper/{name} {AT}"
+                )),
+                removed(format!("dmsetup remove --retry {name}")),
+            ];
+            let host = Host::replaying(dirty("btrfs"), &name, &then);
+            assert_eq!(host.dump("btrfs", AT, |_| ()), Ok(None));
+            host.assert_ran_all();
+            assert_eq!(host.sys.warnings(), ["mount failed"]);
+        }
+    }
+
+    /// The snapshot is named for the mount point's last part, each
+    /// character that a device-mapper name can't have made one `_`.
+    #[test]
+    fn snapshot_names() {
+        // autorewritten
+        for (at, tag) in [
+            ("/run/bko-holt/é b.c_d-E1", "__b_c_d-E1"),
+            ("/run/x/", ""),
+            ("x", "x"),
+        ] {
+            let name = snapshot(tag);
+            let host = Host::replaying(dirty("ext4"), &name, &[]);
+            // The mount fails: only the name matters here.
+            assert_eq!(host.dump("ext4", at, |_| ()), Ok(None));
+            let remove = format!("dmsetup remove --retry {name}");
+            assert_eq!(host.calls.borrow().last(), Some(&remove), "{at}");
+        }
     }
 
     /// Dirty and no snapshot (no dmsetup; a btrfs over two devices; a btrfs
@@ -815,141 +1018,244 @@ mod tests {
     /// journal device isn't known): not mounted at all, and why.
     #[test]
     fn dirty_without_a_snapshot_is_not_read() {
-        // autoreviewed: original kept
-        let at = "/run/bko-holt/abroot-vos-b";
-        let snap = || snap_runner("/dev/vdb", "abroot-vos-b").0;
-        let cases: Vec<(&str, FakeRunner, &str)> = vec![
+        // autorewritten
+        let external = format!("{EXT_DIRTY_OUT}Journal device:\t0x0803\n");
+        let other_journal = "whether its journal is on another device isn't known, and a replay would write that device";
+        for (ty, host, log, why) in [
             (
                 "btrfs",
-                snap().without("dmsetup").with(
-                    "btrfs inspect-internal dump-super /dev/vdb",
-                    &btrfs_out(5, 1),
-                ),
+                Host::without("dmsetup", [dirty("btrfs")]),
+                Log::Dirty,
                 "no dmsetup",
             ),
             (
                 "btrfs",
-                snap().with(
-                    "btrfs inspect-internal dump-super /dev/vdb",
-                    &btrfs_out(5, 2),
-                ),
-                "it spans 2 devices",
-            ),
-            ("btrfs", snap(), "how many devices it spans isn't known"),
-            (
-                "ext4",
-                snap().with(
-                    "dumpe2fs -h /dev/vdb",
-                    &format!("{EXT_DIRTY_OUT}Journal device:\t0x0803\n"),
-                ),
-                "its journal is on another device",
+                Host::new([log("btrfs", btrfs(FSID, 5, 2))]),
+                Log::Dirty,
+                "it spans 2 devices, and a replay into a snapshot of one would write the others",
             ),
             (
-                "ext4",
-                snap(),
-                "whether its journal is on another device isn't known",
+                "btrfs",
+                Host::new([log("btrfs", btrfs(FSID, 5, 0))]),
+                Log::Dirty,
+                "it spans 0 devices, and a replay into a snapshot of one would write the others",
+            ),
+            (
+                "btrfs",
+                Host::new([log("btrfs", "")]),
+                unknown("`btrfs inspect-internal dump-super /dev/vdb` gave no log_root"),
+                "how many devices it spans isn't known, and a replay into a snapshot of one would write the others",
             ),
             (
                 "ext4",
-                snap().without("dumpe2fs"),
-                "whether its journal is on another device isn't known",
+                Host::new([log("ext4", external)]),
+                Log::Dirty,
+                "its journal is on another device, which the replay would write",
             ),
-        ];
-        for (ty, r, why) in cases {
-            let t = Tree::new("rolog-nodm");
-            let (s, calls) = sys(&t, r);
-            let e = with_ro_mount(&s, ty, "/dev/vdb", "vdb", at, &words(at), |_| ()).unwrap_err();
-            assert!(
-                e.starts_with("/dev/vdb: ") && e.contains(why) && e.contains("it isn't read"),
-                "{e}"
+            (
+                "ext4",
+                Host::new([log("ext4", "")]),
+                unknown("`dumpe2fs -h /dev/vdb` gave no features"),
+                other_journal,
+            ),
+            (
+                "ext3",
+                Host::without("dumpe2fs", []),
+                unknown("no dumpe2fs"),
+                other_journal,
+            ),
+        ] {
+            assert_eq!(
+                host.dump(ty, AT, |_| ()),
+                Err(unread(ty, DEV, &log, why)),
+                "{ty}"
             );
-            let calls = calls.borrow();
-            assert!(
-                !calls
-                    .iter()
-                    .any(|c| c.starts_with("mount") || c.starts_with("dmsetup create")),
-                "{calls:?}"
-            );
-            assert!(!s.exists(at));
+            host.assert_ran_all();
+            assert!(!host.sys.exists(AT));
+            assert!(host.sys.warnings().is_empty(), "{:?}", host.sys.warnings());
         }
+    }
+
+    #[test]
+    fn why_it_is_not_read() {
+        // autorewritten
+        for (ty, why) in [
+            ("xfs", "its log is dirty"),
+            ("ext3", "its journal (or orphan list) needs recovery"),
+            ("ext4", "its journal (or orphan list) needs recovery"),
+            ("btrfs", "its log tree needs replaying"),
+        ] {
+            assert_eq!(
+                why_replay(ty, &Log::Dirty),
+                format!("{why} (not cleanly unmounted)")
+            );
+            assert_eq!(
+                why_replay(ty, &unknown("no tool")),
+                "whether it was cleanly unmounted isn't known (no tool)"
+            );
+        }
+        // Dump's warning goes by this code, which others look for.
+        assert_eq!(FS_LOG, "fs_log");
+        assert_eq!(
+            unread("btrfs", DEV, &Log::Dirty, "no dmsetup"),
+            "/dev/vdb: its log tree needs replaying (not cleanly unmounted), and no throwaway snapshot to replay it into could be made here (no dmsetup; device-mapper's snapshot target, dmsetup, losetup and blockdev are needed): it isn't read, as a read without the log would miss its last changes and one with it would write /dev/vdb"
+        );
     }
 
     /// `mount`, the helper's work: by type, with the same paths.
     #[test]
     fn helper_mounts() {
-        // autoreviewed: original kept
-        let t = Tree::new("rolog-helper");
-        let (r, name) = snap_runner("/dev/vdb", "mount");
-        let r = r
-            .with("dumpe2fs -h /dev/vdb", EXT_DIRTY_OUT)
-            .with("dumpe2fs -h /dev/vdc", EXT_CLEAN_OUT)
-            .with(
-                &format!("mount -t ext4 -o {PLAIN_OPTIONS} /dev/mapper/{name} /mnt/x"),
-                "",
-            )
-            .with(&format!("mount -t ext4 -o {EXT_CLEAN} /dev/vdc /mnt/x"), "")
-            .with(&format!("dmsetup remove --deferred {name}"), "");
-        let (s, calls) = sys(&t, r);
-        let what = mount(&s, "ext4", "/dev/vdb", "vdb", "/mnt/x").unwrap();
-        assert!(
-            what.contains("replayed into a throwaway snapshot")
-                && what.contains("removes the snapshot too"),
-            "{what}"
+        // autorewritten
+        let device = works(format!("mount -t ext4 -o {EXT_CLEAN} {DEV} /mnt/x"));
+        let host = Host::new([clean("ext4"), device.clone()]);
+        assert_eq!(
+            host.mount("ext4").unwrap(),
+            "/dev/vdb at /mnt/x: it was cleanly unmounted; mounted read-only without a replay (ro,noload,nodev,nosuid,noexec)"
         );
-        let what = mount(&s, "ext4", "/dev/vdc", "vdc", "/mnt/x").unwrap();
-        assert!(what.contains("cleanly unmounted"), "{what}");
-        assert!(
-            !calls
-                .borrow()
-                .iter()
-                .any(|c| c.starts_with("mount") && c.contains("/dev/vdb "))
+        host.assert_ran_all();
+        let host = Host::new([device]).mounted_already("ext4");
+        assert_eq!(
+            host.mount("ext4").unwrap(),
+            "/dev/vdb at /mnt/x: the kernel had it mounted already; mounted read-only from that"
         );
-        let e = mount(&s, "vfat", "/dev/vda1", "vda1", "/mnt/x").unwrap_err();
-        assert!(
-            e.contains("ro-mount mounts xfs, ext3, ext4 and btrfs"),
-            "{e}"
+        host.assert_ran_all();
+
+        // Dirty: the snapshot is mounted, and goes with it; or how it goes
+        // is said.
+        let name = snapshot("mount");
+        let released = format!("dmsetup remove --deferred {name}");
+        for (release, note) in [
+            (
+                works(&released),
+                "`umount /mnt/x` removes the snapshot too".into(),
+            ),
+            (
+                fails(&released),
+                format!("`umount /mnt/x`, then `dmsetup remove {name}`"),
+            ),
+        ] {
+            let then = [
+                works(format!(
+                    "mount -t ext4 -o {PLAIN_OPTIONS} /dev/mapper/{name} /mnt/x"
+                )),
+                release,
+            ];
+            let host = Host::replaying(dirty("ext4"), &name, &then);
+            assert_eq!(
+                host.mount("ext4").unwrap(),
+                format!(
+                    "/dev/vdb at /mnt/x: its journal (or orphan list) needs recovery (not cleanly unmounted): replayed into a throwaway snapshot (/dev/mapper/{name}), /dev/vdb not written; {note}"
+                )
+            );
+            host.assert_ran_all();
+        }
+    }
+
+    #[test]
+    fn helper_refuses() {
+        // autorewritten
+        for (ty, what) in [
+            ("vfat", "vfat"),
+            ("ext2", "ext2"),
+            ("", "of no type blkid knows"),
+        ] {
+            let host = Host::new([]);
+            assert_eq!(
+                host.mount(ty).unwrap_err(),
+                format!("/dev/vdb is {what}: ro-mount mounts xfs, ext3, ext4 and btrfs")
+            );
+            host.assert_ran_all();
+        }
+        // No snapshot: nothing mounted.
+        let host = Host::without("losetup", [dirty("ext4")]);
+        assert_eq!(
+            host.mount("ext4").unwrap_err(),
+            "/dev/vdb: its journal (or orphan list) needs recovery (not cleanly unmounted), and no throwaway snapshot to replay it into could be made (no losetup): not mounted, as a mount without the log would read stale files and one with it would write /dev/vdb"
         );
-        let e = mount(&s, "", "/dev/vda1", "vda1", "/mnt/x").unwrap_err();
-        assert!(e.contains("no type blkid knows"), "{e}");
-        // No snapshot: refused, nothing mounted.
-        let t = Tree::new("rolog-helper-nodm");
-        let (s, calls) = sys(
-            &t,
-            FakeRunner::default()
-                .with("dumpe2fs -h /dev/vdb", EXT_DIRTY_OUT)
-                .without("losetup"),
-        );
-        let e = mount(&s, "ext4", "/dev/vdb", "vdb", "/mnt/x").unwrap_err();
-        assert!(
-            e.contains("needs recovery") && e.contains("no losetup") && e.contains("not mounted"),
-            "{e}"
-        );
-        assert!(!calls.borrow().iter().any(|c| c.starts_with("mount")));
+        host.assert_ran_all();
+    }
+
+    /// The mount fails: said with what was to be mounted, and its snapshot
+    /// is removed.
+    #[test]
+    fn helper_mount_fails() {
+        // autorewritten
+        let device = format!("mount -t btrfs -o {BTRFS_CLEAN} {DEV} /mnt/x");
+        let host = Host::new([clean("btrfs"), fails(&device)]);
+        assert_eq!(host.mount("btrfs"), Err(format!("`{device}` failed")));
+        host.assert_ran_all();
+
+        let name = snapshot("mount");
+        let replay = format!("mount -t btrfs -o {PLAIN_OPTIONS} /dev/mapper/{name} /mnt/x");
+        let then = [
+            fails(&replay),
+            works(format!("dmsetup remove --retry {name}")),
+        ];
+        let host = Host::replaying(dirty("btrfs"), &name, &then);
+        assert_eq!(host.mount("btrfs"), Err(format!("`{replay}` failed")));
+        host.assert_ran_all();
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(ToString::to_string).collect()
     }
 
     #[test]
     fn arguments() {
-        // autoreviewed: original kept
-        let a = |v: &[&str]| parse_args(&v.iter().map(ToString::to_string).collect::<Vec<_>>());
-        assert_eq!(
-            a(&["/dev/vdb3", "/run/x/"]),
-            Ok((None, "/dev/vdb3".into(), "/run/x".into()))
-        );
-        assert_eq!(
-            a(&["-t", "btrfs", "/dev/vdb3", "/run/x"]),
-            Ok((Some("btrfs".into()), "/dev/vdb3".into(), "/run/x".into()))
-        );
-        for bad in [
-            &[][..],
-            &["/dev/vdb3"],
-            &["-t", "vfat", "/dev/vdb3", "/mnt"],
-            &["-t", "/dev/vdb3", "/mnt"],
-            &["vdb3", "/mnt"],
-            &["/dev/vdb3", "/"],
-            &["/dev/vdb3", "/mnt/../x"],
-            &["/dev/vdb3", "/mnt", "x"],
+        // autorewritten
+        for (args, ty, dir) in [
+            (&["/dev/vdb3", "/run/x/"][..], None, "/run/x"),
+            (
+                &["-t", "btrfs", "/dev/vdb3", "/run/x"],
+                Some("btrfs"),
+                "/run/x",
+            ),
         ] {
-            assert!(a(bad).unwrap_err().ends_with(USAGE), "{bad:?}");
+            assert_eq!(
+                parse_args(&strings(args)),
+                Ok((ty.map(String::from), "/dev/vdb3".into(), dir.into()))
+            );
         }
+        let usage = "usage: bko-holt ro-mount [-t TYPE] DEVICE DIR";
+        for (bad, why) in [
+            (&[][..], ""),
+            (&["/dev/vdb3"], ""),
+            (&["-t"], ""),
+            (&["-t", "ext4"], ""),
+            (&["/dev/vdb3", "/mnt", "x"], ""),
+            // A type that isn't one comes before all else.
+            (
+                &["-t", "vfat", "/dev/vdb3", "/mnt"],
+                "-t vfat: one of xfs, ext3, ext4, btrfs\n",
+            ),
+            (&["-t", "", "vdb3"], "-t : one of xfs, ext3, ext4, btrfs\n"),
+            (
+                &["-t", "/dev/vdb3", "/mnt"],
+                "-t /dev/vdb3: one of xfs, ext3, ext4, btrfs\n",
+            ),
+            (&["vdb3", "/mnt"], "\"vdb3\" isn't a device (/dev/...)\n"),
+            (
+                &["/dev/vdb3", "/"],
+                "\"/\" isn't a directory to mount on (an absolute path other than /, without . or ..)\n",
+            ),
+            (
+                &["/dev/vdb3", "/mnt/../x"],
+                "\"/mnt/../x\" isn't a directory to mount on (an absolute path other than /, without . or ..)\n",
+            ),
+        ] {
+            assert_eq!(
+                parse_args(&strings(bad)),
+                Err(format!("{why}{usage}")),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Bad arguments: 2.  No such device (or not root): 1.
+    #[test]
+    fn exit_status() {
+        assert_eq!(main(&strings(&["-t", "vfat", DEV, "/mnt/x"])), 2);
+        let missing = main(&strings(&["/dev/bko-no-such", "/mnt/x"]));
+        assert_eq!(missing, if cfg!(target_os = "linux") { 1 } else { 2 });
     }
 }

@@ -8,8 +8,8 @@
 //! kind blocks, a problem code blocks with its text, a `state` counts as
 //! not done.  Strings are kept as they came; the screens clean them.
 
-use crate::json::Value;
 use super::holt_args::Fit;
+use crate::json::Value;
 
 /// The schemas these read.
 pub const PLAN_SCHEMA: u64 = 1;
@@ -19,15 +19,6 @@ pub const STATUS_SCHEMA: u64 = 1;
 /// of a status document.
 pub const PLAN_MAX: usize = 8 * 1024 * 1024;
 pub const STATUS_MAX: usize = 64 * 1024;
-
-/// How far a disk may differ before the screens stop offering a change by
-/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
-/// up to this, an offer; beyond it, the user's decision (smaller) or the
-/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
-pub const OFFER_PCT: f64 = 10.0;
-
-/// The verdicts this knows (holt-json.md, "Disks of another size").
-pub const VERDICTS: &[&str] = &["same", "smaller_slack", "smaller", "bigger", "data_wont_fit", "cant_resize", "beyond_limit"];
 
 /// The plan problems that are the Disks screen's to settle: a mapping, a
 /// target, a size (holt-json.md, "Plan problems").
@@ -78,25 +69,29 @@ pub const BYSTANDER_CODES: &[&str] = &["bystander_touched", "target_bystander", 
 /// (`images`), which isn't written then either.
 pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 
-/// A filesystem whose files aren't in the backup, that the restore would
-/// erase or leave empty (holt-json.md, "Plan problems"; audit 2026-12-14
-/// A27 and A18): `only_copy` (the only copy of what the backup lacks of it is
-/// on a target this run wipes; `Lack`: why) and `fs_unrecognised` (nothing
-/// bko-holt recognises on it).  Their `dev` may come back empty
-/// (`--accept-empty`), on an explicit yes: Review's problem asks, the
-/// focus on No.  Never `/`, which bko-holt can't leave out.  Also
-/// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
-/// pool with the imported pool's name but another GUID, not in the backup,
-/// on a target this run's partition stage wipes; a yes lets it be erased.
-/// And `BOOT_AREA_MISSING`.
-/// `only_copy` and `zfs_stale_pool` also where that isn't known (`unread`,
-/// `undated`).
-/// `only_copy` is also for a disk here (`/dev/sda`) that isn't blank, where
-/// the backup names what bko-backup left out (`left_out`, QA 22).
-/// And `zfs_not_imported` (QA 2): a pool that wasn't imported when the dump
-/// was made (bko-backup's setup can leave one out); a yes restores without
-/// it.
-pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported", BOOT_AREA_MISSING];
+/// What isn't in the backup, and the restore would erase, leave empty or do
+/// without (holt-json.md, "Plan problems"; audit 2026-12-14 A27 and A18).
+/// Its `dev` may come back empty (`--accept-empty`), on an explicit yes:
+/// Review's problem asks, the focus on No.  Never `/`, which bko-holt can't
+/// leave out.
+pub const ACCEPT_EMPTY_CODES: &[&str] = &[
+    // The only copy of what the backup lacks of a filesystem is on a target
+    // this run wipes (`Lack`: why), or it isn't known whether it is
+    // (`unread`, `undated`).  Also a disk here (`/dev/sda`) that isn't blank,
+    // where the backup names what bko-backup left out (`left_out`, QA 22).
+    "only_copy",
+    // A filesystem on which bko-holt recognises nothing.
+    "fs_unrecognised",
+    // An exported pool with the imported pool's name but another GUID, on a
+    // target this run's partition stage wipes, or it isn't known whether it
+    // is (`unread`): a yes lets it be erased (audit 2026-12-14 list A,
+    // entry 6; A14).
+    "zfs_stale_pool",
+    // A pool that wasn't imported when the dump was made (bko-backup's setup
+    // can leave one out): a yes restores without it (QA 2).
+    "zfs_not_imported",
+    BOOT_AREA_MISSING,
+];
 
 /// A boot area the backup has no copy of, as the dump couldn't read it or
 /// it was too big to keep (holt-json.md, "Plan problems"; the user's
@@ -105,6 +100,51 @@ pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_s
 /// whole old disk).  The restore may go on without it, on an explicit yes:
 /// Review's problem asks, the focus on No.
 pub const BOOT_AREA_MISSING: &str = "boot_area_missing";
+
+/// A LUKS2 volume bko-holt would make anew whose header metadata the
+/// backup couldn't read (holt-json.md, "Plan problems"; the user's
+/// decision, 2026-12-22).  Its `dev` may be made with cryptsetup's
+/// defaults (`--accept-luks-defaults`), on an explicit yes: Review's
+/// problem asks, the focus on No.
+pub const LUKS_UNREAD: &str = "luks_unread";
+
+/// The keys' problems, the Passphrases screen's.
+pub const KEY_CODES: &[&str] = &[
+    "key_needed",
+    "kept_header_key_needed",
+    "key_file_unrestorable",
+];
+
+/// The text at key K, if it is text.
+fn st(v: &Value, k: &str) -> Option<String> {
+    v.get_str(k).map(str::to_string)
+}
+
+/// The texts of the array at key K; anything else in it is skipped.
+fn strs(v: &Value, k: &str) -> Vec<String> {
+    v.arr_at(&[k])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// How far a disk may differ before the screens stop offering a change by
+/// themselves (rescue-screens.md, open question 3, answered 2026-11-24):
+/// up to this, an offer; beyond it, the user's decision (smaller) or the
+/// keep-or-grow screen (bigger).  holt-json.md's J5 puts it here.
+pub const OFFER_PCT: f64 = 10.0;
+
+/// The verdicts this knows (holt-json.md, "Disks of another size").
+pub const VERDICTS: &[&str] = &[
+    "same",
+    "smaller_slack",
+    "smaller",
+    "bigger",
+    "data_wont_fit",
+    "cant_resize",
+    "beyond_limit",
+];
 
 /// Why the backup has none of the files of an `only_copy` filesystem, or not
 /// all: the problem's `why`, by which its words are chosen.
@@ -131,7 +171,9 @@ impl Problem {
     /// Whether several btrfs are built on this seed device: its `why`, where it
     /// has one, may be of some of them only.
     pub fn seed_of_several(&self) -> bool {
-        self.seed_of.as_deref().is_some_and(|s| s.split_whitespace().count() > 1)
+        self.seed_of
+            .as_deref()
+            .is_some_and(|s| s.split_whitespace().count() > 1)
     }
 }
 
@@ -155,24 +197,6 @@ impl Lack {
     pub fn empties(self) -> bool {
         matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
     }
-}
-
-/// A LUKS2 volume bko-holt would make anew whose header metadata the
-/// backup couldn't read (holt-json.md, "Plan problems"; the user's
-/// decision, 2026-12-22).  Its `dev` may be made with cryptsetup's
-/// defaults (`--accept-luks-defaults`), on an explicit yes: Review's
-/// problem asks, the focus on No.
-pub const LUKS_UNREAD: &str = "luks_unread";
-
-/// The keys' problems, the Passphrases screen's.
-pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
-
-fn st(v: &Value, k: &str) -> Option<String> {
-    v.get_str(k).map(str::to_string)
-}
-
-fn strs(v: &Value, k: &str) -> Vec<String> {
-    v.arr_at(&[k]).iter().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 fn f64_of(v: &Value, k: &str) -> Option<f64> {
@@ -258,7 +282,9 @@ impl Size {
     /// Whether the data has the room to spare that bko-holt wants.  A btrfs that
     /// its dump measured may shrink without.
     pub fn is_roomy(&self) -> bool {
-        self.needed_bytes.zip(self.most_bytes).is_none_or(|(need, most)| need <= most)
+        self.needed_bytes
+            .zip(self.most_bytes)
+            .is_none_or(|(need, most)| need <= most)
     }
 }
 
@@ -483,8 +509,19 @@ pub struct Image {
 pub(crate) fn problem(p: &Value) -> Problem {
     let disks = strs(p, "disks");
     // (One that doesn't say which disk it is on is on any of them.)
-    let on = |i: &Value| Some(strs(i, "disks")).filter(|d| !d.is_empty()).unwrap_or_else(|| disks.clone());
-    let images = p.arr_at(&["images"]).iter().map(|i| Image { name: st(i, "name").unwrap_or_default(), disks: on(i) }).collect();
+    let on = |i: &Value| {
+        Some(strs(i, "disks"))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| disks.clone())
+    };
+    let images = p
+        .arr_at(&["images"])
+        .iter()
+        .map(|i| Image {
+            name: st(i, "name").unwrap_or_default(),
+            disks: on(i),
+        })
+        .collect();
     Problem {
         code: st(p, "code").unwrap_or_else(|| "other".into()),
         text: st(p, "text").unwrap_or_default(),
@@ -500,7 +537,9 @@ pub(crate) fn problem(p: &Value) -> Problem {
         mount: st(p, "mount"),
         fstype: st(p, "type"),
         // (One that is there but no word isn't known.)
-        why: p.get("why").map(|w| w.as_str().unwrap_or_default().to_string()),
+        why: p
+            .get("why")
+            .map(|w| w.as_str().unwrap_or_default().to_string()),
         way: st(p, "way").filter(|w| !w.is_empty()),
         seed_of: st(p, "seed_of"),
         by: st(p, "by"),
@@ -562,31 +601,47 @@ impl Plan {
 
     /// The disk this plan puts old disk `source` on.
     pub fn target_of(&self, source: &str) -> Option<&Disk> {
-        let node = self.disks.iter().find(|p| p.source.name == source)?.target.as_ref()?.node.clone();
+        let node = self
+            .disks
+            .iter()
+            .find(|p| p.source.name == source)?
+            .target
+            .as_ref()?
+            .node
+            .clone();
         self.candidate(&node)
     }
 
     /// `NOT_IN_BACKUP`'s problem, when it names a disk.
     pub fn not_in_backup(&self) -> Option<&Problem> {
-        self.problems.iter().find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
+        self.problems
+            .iter()
+            .find(|p| p.code == NOT_IN_BACKUP && !p.disks.is_empty())
     }
 
     /// What the plan says of a restore that may run out of room: first of the live
     /// system, then of its snapshots.
     pub fn room_notes(&self) -> impl Iterator<Item = &Problem> {
-        ["live_may_not_fit", "snapshots_may_not_fit"].into_iter().flat_map(|c| self.notes.iter().filter(move |n| n.code == c))
+        ["live_may_not_fit", "snapshots_may_not_fit"]
+            .into_iter()
+            .flat_map(|c| self.notes.iter().filter(move |n| n.code == c))
     }
 
     /// The problems of these codes.
     pub fn problems_in<'a>(&'a self, codes: &'a [&str]) -> impl Iterator<Item = &'a Problem> + 'a {
-        self.problems.iter().filter(move |p| codes.contains(&p.code.as_str()))
+        self.problems
+            .iter()
+            .filter(move |p| codes.contains(&p.code.as_str()))
     }
 }
 
 /// The plan document, once it is one this reads.
 pub fn read_plan(v: &Value) -> Result<Plan, String> {
     if v.get_u64("schema") != Some(PLAN_SCHEMA) {
-        return Err(format!("a plan of schema {:?}", v.get("schema").map(Value::compact)));
+        return Err(format!(
+            "a plan of schema {:?}",
+            v.get("schema").map(Value::compact)
+        ));
     }
     let size = |x: &Value| -> Size {
         Size {
@@ -604,24 +659,44 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             data_fits: x.get_bool("data_fits"),
             reason: st(x, "reason"),
             why: st(x, "why"),
-            grow_to: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get_u64("to_bytes")),
-            grow_why: x.get("grow").filter(|g| g.get_bool("possible") == Some(false)).and_then(|g| st(g, "why")),
-            grow_stays: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| st(g, "mount_stays")),
-            grow_unused: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get_u64("unused_bytes")).unwrap_or(0),
-            grow_lv: x.get("grow").filter(|g| g.get_bool("possible") == Some(true)).and_then(|g| g.get("lv")).filter(|l| l.as_object().is_some()).map(|l| GrowLv {
-                possible: l.get_bool("possible") == Some(true),
-                name: st(l, "name"),
-                mount: st(l, "mount"),
-                old_bytes: l.get_u64("old_bytes"),
-                to_bytes: l.get_u64("to_bytes"),
-                why: st(l, "why"),
-                luks: l.get_bool("luks") == Some(true),
-            }),
+            grow_to: x
+                .get("grow")
+                .filter(|g| g.get_bool("possible") == Some(true))
+                .and_then(|g| g.get_u64("to_bytes")),
+            grow_why: x
+                .get("grow")
+                .filter(|g| g.get_bool("possible") == Some(false))
+                .and_then(|g| st(g, "why")),
+            grow_stays: x
+                .get("grow")
+                .filter(|g| g.get_bool("possible") == Some(true))
+                .and_then(|g| st(g, "mount_stays")),
+            grow_unused: x
+                .get("grow")
+                .filter(|g| g.get_bool("possible") == Some(true))
+                .and_then(|g| g.get_u64("unused_bytes"))
+                .unwrap_or(0),
+            grow_lv: x
+                .get("grow")
+                .filter(|g| g.get_bool("possible") == Some(true))
+                .and_then(|g| g.get("lv"))
+                .filter(|l| l.as_object().is_some())
+                .map(|l| GrowLv {
+                    possible: l.get_bool("possible") == Some(true),
+                    name: st(l, "name"),
+                    mount: st(l, "mount"),
+                    old_bytes: l.get_u64("old_bytes"),
+                    to_bytes: l.get_u64("to_bytes"),
+                    why: st(l, "why"),
+                    luks: l.get_bool("luks") == Some(true),
+                }),
             fill: x.get_bool("fill") == Some(true),
         }
     };
     let disk = |x: &Value| -> Result<Disk, String> {
-        let node = st(x, "node").filter(|n| !n.is_empty()).ok_or("a disk with no node")?;
+        let node = st(x, "node")
+            .filter(|n| !n.is_empty())
+            .ok_or("a disk with no node")?;
         Ok(Disk {
             path: st(x, "path").unwrap_or_else(|| format!("/dev/{node}")),
             node,
@@ -636,12 +711,21 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
             contents: x
                 .arr_at(&["contents"])
                 .iter()
-                .map(|c| Content { dev: st(c, "dev").unwrap_or_default(), kind: st(c, "type"), label: st(c, "label"), size_bytes: c.get_u64("size_bytes"), used_bytes: c.get_u64("used_bytes") })
+                .map(|c| Content {
+                    dev: st(c, "dev").unwrap_or_default(),
+                    kind: st(c, "type"),
+                    label: st(c, "label"),
+                    size_bytes: c.get_u64("size_bytes"),
+                    used_bytes: c.get_u64("used_bytes"),
+                })
                 .collect(),
             // A refusal whose shape isn't known refuses all the same.
             refused: match x.get("refused") {
                 None | Some(Value::Null) => None,
-                Some(r) => Some((st(r, "code").unwrap_or_else(|| "unknown".into()), st(r, "text").unwrap_or_default())),
+                Some(r) => Some((
+                    st(r, "code").unwrap_or_else(|| "unknown".into()),
+                    st(r, "text").unwrap_or_default(),
+                )),
             },
             sizes: x.arr_at(&["sizes"]).iter().map(size).collect(),
         })
@@ -649,14 +733,19 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
     let mut disks = Vec::new();
     for p in v.arr_at(&["disks"]) {
         let s = p.get("source").ok_or("a disk with no source")?;
-        let largest = s.get("largest").filter(|l| !matches!(l, Value::Null)).map(|l| Largest {
-            partition: st(l, "partition"),
-            size_bytes: l.get_u64("size_bytes"),
-            mount: st(l, "mount"),
-            used_bytes: l.get_u64("used_bytes"),
-        });
+        let largest = s
+            .get("largest")
+            .filter(|l| !matches!(l, Value::Null))
+            .map(|l| Largest {
+                partition: st(l, "partition"),
+                size_bytes: l.get_u64("size_bytes"),
+                mount: st(l, "mount"),
+                used_bytes: l.get_u64("used_bytes"),
+            });
         let source = Source {
-            name: st(s, "name").filter(|n| !n.is_empty()).ok_or("an old disk with no name")?,
+            name: st(s, "name")
+                .filter(|n| !n.is_empty())
+                .ok_or("an old disk with no name")?,
             size_bytes: s.get_u64("size_bytes").unwrap_or(0),
             model: st(s, "model"),
             serial: st(s, "serial").filter(|x| !x.trim().is_empty()),
@@ -677,7 +766,11 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
         };
         disks.push(Pair { source, target });
     }
-    let candidates = v.arr_at(&["candidates"]).iter().map(disk).collect::<Result<Vec<_>, _>>()?;
+    let candidates = v
+        .arr_at(&["candidates"])
+        .iter()
+        .map(disk)
+        .collect::<Result<Vec<_>, _>>()?;
     let keys = v
         .arr_at(&["keys"])
         .iter()
@@ -704,7 +797,10 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
                     .iter()
                     .map(|(t, why)| match why {
                         Value::Null => (t.clone(), None),
-                        w => (t.clone(), Some(st(w, "text").unwrap_or_else(|| "bko-holt refuses it".into()))),
+                        w => (
+                            t.clone(),
+                            Some(st(w, "text").unwrap_or_else(|| "bko-holt refuses it".into())),
+                        ),
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -722,36 +818,65 @@ pub fn read_plan(v: &Value) -> Result<Plan, String> {
                 sector: f.get_u64("sector").unwrap_or(512),
                 old_sectors: part.and_then(|p| p.get_u64("old_sectors")),
                 new_sectors: part.and_then(|p| p.get_u64("new_sectors")),
-                lv: f.get("lv").filter(|l| l.as_object().is_some()).and_then(|l| {
-                    Some(FittedLv { name: st(l, "name")?, mount: st(l, "mount"), old_bytes: l.get_u64("old_bytes")?, new_bytes: l.get_u64("new_bytes")? })
-                }),
+                lv: f
+                    .get("lv")
+                    .filter(|l| l.as_object().is_some())
+                    .and_then(|l| {
+                        Some(FittedLv {
+                            name: st(l, "name")?,
+                            mount: st(l, "mount"),
+                            old_bytes: l.get_u64("old_bytes")?,
+                            new_bytes: l.get_u64("new_bytes")?,
+                        })
+                    }),
             }
         })
         .collect();
-    let coded = |k: &str| -> Vec<Problem> {
-        v.arr_at(&[k]).iter().map(problem).collect()
-    };
+    let coded = |k: &str| -> Vec<Problem> { v.arr_at(&[k]).iter().map(problem).collect() };
     let source = v.get("source");
     Ok(Plan {
         ok: v.get_bool("ok") == Some(true),
-        plan_sha256: st(v, "plan_sha256").filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("no plan_sha256")?,
+        plan_sha256: st(v, "plan_sha256")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("no plan_sha256")?,
         hostname: source.and_then(|s| st(s, "hostname")),
-        os_name: source.and_then(|s| s.at(&["os", "name"]).and_then(Value::as_str).map(str::to_string)),
+        os_name: source.and_then(|s| {
+            s.at(&["os", "name"])
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }),
         family: source.and_then(|s| st(s, "family")),
         reformat_possible: source.and_then(|s| s.get_bool("reformat_possible")) == Some(true),
         same_machine: v.at(&["here", "same_machine"]).and_then(Value::as_bool) == Some(true),
         disks,
         candidates,
         keys,
-        tokens: v.arr_at(&["tokens"]).iter().map(|t| (st(t, "container").unwrap_or_default(), st(t, "kind").unwrap_or_default())).collect(),
+        tokens: v
+            .arr_at(&["tokens"])
+            .iter()
+            .map(|t| {
+                (
+                    st(t, "container").unwrap_or_default(),
+                    st(t, "kind").unwrap_or_default(),
+                )
+            })
+            .collect(),
         efivars: v.at(&["here", "efivars"]).and_then(Value::as_bool),
-        boot_mode: v.at(&["here", "boot_mode"]).and_then(Value::as_str).map(str::to_string),
+        boot_mode: v
+            .at(&["here", "boot_mode"])
+            .and_then(Value::as_str)
+            .map(str::to_string),
         assemble: v
             .arr_at(&["stages"])
             .iter()
             .filter(|x| x.get_str("name") == Some("assemble"))
             .flat_map(|x| x.arr_at(&["commands"]).iter())
-            .filter_map(|c| c.arr_at(&["argv"]).first().and_then(Value::as_str).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()))
+            .filter_map(|c| {
+                c.arr_at(&["argv"])
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|p| p.rsplit('/').next().unwrap_or(p).to_string())
+            })
             .collect(),
         reformat,
         fit,
@@ -870,19 +995,39 @@ pub struct Status {
 
 /// The stages load runs, in order: the only words status's `next` may
 /// be, as `--only` takes them.
-pub const STAGES: &[&str] = &["partition", "assemble", "format", "mount", "restore", "boot", "close"];
+pub const STAGES: &[&str] = &[
+    "partition",
+    "assemble",
+    "format",
+    "mount",
+    "restore",
+    "boot",
+    "close",
+];
 
 /// The stages Go on may run (status's `resume.stages`): load's writing
 /// ones and `open` (J14, RT10o), which opens what an earlier session's
 /// assemble made, making nothing.
-pub const GO_ON_STAGES: &[&str] = &["open", "partition", "assemble", "format", "mount", "restore", "boot", "close"];
+pub const GO_ON_STAGES: &[&str] = &[
+    "open",
+    "partition",
+    "assemble",
+    "format",
+    "mount",
+    "restore",
+    "boot",
+    "close",
+];
 
 impl Status {
     /// bko-holt's work is on these disks (rescue-screens.md, "7. Resume
     /// offer"): what this session recorded.  The source's own disk is
     /// "ours" too, so `ours` alone is no evidence (J19).
     pub fn work_found(&self) -> bool {
-        !self.recorded.is_empty() || !self.partitioned.is_empty() || self.restore_started || self.found_earlier()
+        !self.recorded.is_empty()
+            || !self.partitioned.is_empty()
+            || self.restore_started
+            || self.found_earlier()
     }
 
     /// A target holds an earlier restore this session has no record of (a
@@ -895,7 +1040,10 @@ impl Status {
     /// Go on makes the file systems anew, so no file copied before is left
     /// on them.
     pub fn makes_anew(&self) -> bool {
-        self.resume_stages.first().or(self.next.as_ref()).is_some_and(|x| ["partition", "assemble", "format"].contains(&x.as_str()))
+        self.resume_stages
+            .first()
+            .or(self.next.as_ref())
+            .is_some_and(|x| ["partition", "assemble", "format"].contains(&x.as_str()))
     }
 
     /// Go on opens first: an earlier session's work, after a reboot (J14).
@@ -912,55 +1060,133 @@ impl Status {
     /// A stage is done only when status says `done` (any other word,
     /// known or not, isn't).
     pub fn done(&self, stage: &str) -> bool {
-        self.stages.iter().any(|r| r.name == stage && r.state == "done")
+        self.stages
+            .iter()
+            .any(|r| r.name == stage && r.state == "done")
     }
 }
 
 pub fn read_status(v: &Value) -> Result<Status, String> {
     if v.get_u64("schema") != Some(STATUS_SCHEMA) {
-        return Err(format!("a status of schema {:?}", v.get("schema").map(Value::compact)));
+        return Err(format!(
+            "a status of schema {:?}",
+            v.get("schema").map(Value::compact)
+        ));
     }
-    let resume_stages: Vec<String> = v.arr_at(&["resume", "stages"]).iter().filter_map(Value::as_str).map(str::to_string).collect();
+    let resume_stages: Vec<String> = v
+        .arr_at(&["resume", "stages"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     // Fail closed: a stage this doesn't run is no Go on.
-    let unknown: Vec<&String> = resume_stages.iter().filter(|x| !GO_ON_STAGES.contains(&x.as_str())).collect();
-    let mut why_not: Vec<String> = v.at(&["resume", "why"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    let unknown: Vec<&String> = resume_stages
+        .iter()
+        .filter(|x| !GO_ON_STAGES.contains(&x.as_str()))
+        .collect();
+    let mut why_not: Vec<String> = v
+        .at(&["resume", "why"])
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(x) = unknown.first() {
-        why_not.push(format!("bko-holt's Go on runs a stage this bko-rescue doesn't know ({x})"));
+        why_not.push(format!(
+            "bko-holt's Go on runs a stage this bko-rescue doesn't know ({x})"
+        ));
     }
     Ok(Status {
-        stages: v.arr_at(&["stages"]).iter().map(|r| StageRow { name: st(r, "name").unwrap_or_default(), state: st(r, "state").unwrap_or_default(), why: st(r, "why").unwrap_or_default() }).collect(),
+        stages: v
+            .arr_at(&["stages"])
+            .iter()
+            .map(|r| StageRow {
+                name: st(r, "name").unwrap_or_default(),
+                state: st(r, "state").unwrap_or_default(),
+                why: st(r, "why").unwrap_or_default(),
+            })
+            .collect(),
         // A stage this doesn't know is no stage to run.
         next: st(v, "next").filter(|n| STAGES.contains(&n.as_str())),
         all_done: v.get_bool("all_done") == Some(true),
-        partitioned: v.at(&["marks", "partitioned"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        partitioned: v
+            .at(&["marks", "partitioned"])
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
         restore_started: v.at(&["marks", "restore_started"]).and_then(Value::as_bool) == Some(true),
-        restore_complete: v.at(&["marks", "restore_complete"]).and_then(Value::as_bool) == Some(true),
+        restore_complete: v
+            .at(&["marks", "restore_complete"])
+            .and_then(Value::as_bool)
+            == Some(true),
         booted: v.at(&["marks", "boot"]).and_then(Value::as_bool) == Some(true),
-        snapshot: v.at(&["marks", "snapshot"]).and_then(Value::as_str).map(str::to_string),
-        recorded: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("recorded") == Some(true)).filter_map(|t| st(t, "node")).collect(),
+        snapshot: v
+            .at(&["marks", "snapshot"])
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        recorded: v
+            .arr_at(&["targets"])
+            .iter()
+            .filter(|t| t.get_bool("recorded") == Some(true))
+            .filter_map(|t| st(t, "node"))
+            .collect(),
         // Fail closed: Go on only when bko-holt says it is safe.
-        go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true) && unknown.is_empty(),
+        go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true)
+            && unknown.is_empty(),
         why_not,
-        resume_stages: if unknown.is_empty() { resume_stages.clone() } else { Vec::new() },
+        resume_stages: if unknown.is_empty() {
+            resume_stages.clone()
+        } else {
+            Vec::new()
+        },
         earlier: v
             .arr_at(&["targets"])
             .iter()
             // Fail closed: only a disk bko-holt says open may take (`resumable`:
             // known to be another disk than the source's own); a bko-holt
             // that doesn't say gives none.
-            .filter(|t| t.get_bool("ours") == Some(true) && t.get_bool("same_identity") == Some(false) && t.get_bool("recorded") == Some(false) && t.get_bool("resumable") == Some(true))
+            .filter(|t| {
+                t.get_bool("ours") == Some(true)
+                    && t.get_bool("same_identity") == Some(false)
+                    && t.get_bool("recorded") == Some(false)
+                    && t.get_bool("resumable") == Some(true)
+            })
             .filter_map(|t| st(t, "node"))
             .collect(),
         // Fail closed: what isn't said is taken as open.
-        open: v.get("open").is_none_or(|o| ["containers", "pools", "mounted"].iter().any(|k| o.get(k).and_then(Value::as_array).is_none_or(|a| !a.is_empty()))),
+        open: v.get("open").is_none_or(|o| {
+            ["containers", "pools", "mounted"].iter().any(|k| {
+                o.get(k)
+                    .and_then(Value::as_array)
+                    .is_none_or(|a| !a.is_empty())
+            })
+        }),
         open_what: v.get("open").and_then(|o| {
             let mut all = Vec::new();
             for k in ["containers", "pools", "mounted"] {
-                all.extend(o.get(k)?.as_array()?.iter().map(|x| format!("{k} {}", x.compact())));
+                all.extend(
+                    o.get(k)?
+                        .as_array()?
+                        .iter()
+                        .map(|x| format!("{k} {}", x.compact())),
+                );
             }
             Some(all)
         }),
-        ours: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("ours") == Some(true)).filter_map(|t| st(t, "node")).collect(),
+        ours: v
+            .arr_at(&["targets"])
+            .iter()
+            .filter(|t| t.get_bool("ours") == Some(true))
+            .filter_map(|t| st(t, "node"))
+            .collect(),
         problems: v.arr_at(&["problems"]).iter().map(problem).collect(),
     })
 }
@@ -970,7 +1196,13 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
 pub fn gb(n: u64) -> String {
     if n < 1_000_000_000 {
         let mb = n as f64 / 1e6;
-        return if mb >= 100.0 { format!("{mb:.0} MB") } else if mb >= 10.0 { format!("{mb:.1} MB") } else { format!("{mb:.2} MB") };
+        return if mb >= 100.0 {
+            format!("{mb:.0} MB")
+        } else if mb >= 10.0 {
+            format!("{mb:.1} MB")
+        } else {
+            format!("{mb:.2} MB")
+        };
     }
     crate::demo::size(n)
 }
@@ -986,38 +1218,75 @@ mod tests {
     use crate::json;
 
     fn size(verdict: &str, fit: Option<u64>, change: Option<f64>, data: Option<bool>) -> Size {
-        Size { verdict: verdict.into(), fit_pct: fit, change_pct: change, data_fits: data, ..Size::default() }
+        Size {
+            verdict: verdict.into(),
+            fit_pct: fit,
+            change_pct: change,
+            data_fits: data,
+            ..Size::default()
+        }
     }
 
     /// A btrfs that may shrink though it may not fit: no word of room to spare.
     #[test]
     fn a_shrink_without_room_to_spare_isnt_called_roomy() {
         use crate::app::strings::{decide_sizes, shrink_text};
-        let of = |need, most| Size { needed_bytes: need, most_bytes: most, ..size("smaller", Some(9), None, Some(true)) }.is_roomy();
+        let of = |need, most| {
+            Size {
+                needed_bytes: need,
+                most_bytes: most,
+                ..size("smaller", Some(9), None, Some(true))
+            }
+            .is_roomy()
+        };
         assert!(of(Some(7), Some(7)) && of(None, Some(7)) && !of(Some(8), Some(7)));
         for roomy in [true, false] {
             let a = shrink_text(true, "/", "9 GB", "8 GB", "9", Some("7 GB"), roomy);
             let b = decide_sizes("/", "9", "9 GB", "8 GB", "7 GB", true, roomy);
             for t in [a, b] {
-                assert_eq!((t.contains("fits with room to spare, not counting any snapshots"), t.contains("may not fit.  The Review screen will tell")), (roomy, !roomy), "{t}");
+                assert_eq!(
+                    (
+                        t.contains("fits with room to spare, not counting any snapshots"),
+                        t.contains("may not fit.  The Review screen will tell")
+                    ),
+                    (roomy, !roomy),
+                    "{t}"
+                );
             }
         }
     }
 
     #[test]
     fn status_says_what_is_open_and_which_stage_is_next() {
-        let doc = |open: &str, next: &str| json::parse(&format!(r#"{{"schema": 1, "next": {next}, {open} "stages": []}}"#)).unwrap();
-        let st = read_status(&doc(r#""open": {"containers": [], "pools": [], "mounted": []},"#, r#""assemble""#)).unwrap();
+        let doc = |open: &str, next: &str| {
+            json::parse(&format!(
+                r#"{{"schema": 1, "next": {next}, {open} "stages": []}}"#
+            ))
+            .unwrap()
+        };
+        let st = read_status(&doc(
+            r#""open": {"containers": [], "pools": [], "mounted": []},"#,
+            r#""assemble""#,
+        ))
+        .unwrap();
         assert!(!st.open);
         assert_eq!(st.next.as_deref(), Some("assemble"));
         let st = read_status(&doc(r#""open": {"containers": [{"source": "md1", "node": "/dev/mapper/md1_crypt"}], "pools": [], "mounted": []},"#, "null")).unwrap();
         assert!(st.open && st.next.is_none());
         // Fail closed: not said, or said oddly, is open.
         assert!(read_status(&doc("", r#""close""#)).unwrap().open);
-        assert!(read_status(&doc(r#""open": {"containers": []},"#, r#""close""#)).unwrap().open);
+        assert!(
+            read_status(&doc(r#""open": {"containers": []},"#, r#""close""#))
+                .unwrap()
+                .open
+        );
         // A stage this doesn't know never reaches --only.
         assert_eq!(read_status(&doc("", r#""--commit""#)).unwrap().next, None);
-        assert_eq!(read_status(&doc("", r#""open""#)).unwrap().next, None, "status's next is never open: Go on's stages say it");
+        assert_eq!(
+            read_status(&doc("", r#""open""#)).unwrap().next,
+            None,
+            "status's next is never open: Go on's stages say it"
+        );
     }
 
     /// After a reboot (J14, RT10o): Go on's stages begin with open, and a
@@ -1032,7 +1301,10 @@ mod tests {
         let st = read_status(&doc(r#"["open", "mount", "restore", "boot", "close"]"#, t)).unwrap();
         assert!(st.go_on && st.opens() && st.work_found(), "{st:?}");
         assert_eq!(st.earlier, ["vdb"]);
-        assert_eq!(st.resume_stages, ["open", "mount", "restore", "boot", "close"]);
+        assert_eq!(
+            st.resume_stages,
+            ["open", "mount", "restore", "boot", "close"]
+        );
         assert!(st.only_opens());
         for x in ["partition", "assemble", "format"] {
             let st = read_status(&doc(&format!(r#"["open", "{x}", "close"]"#), t)).unwrap();
@@ -1045,7 +1317,9 @@ mod tests {
         // Nor one bko-holt can't tell from it (no serial or WWID to
         // compare: `resumable` false), nor one it says nothing of.
         for r in [r#", "resumable": false"#, ""] {
-            let unknown = format!(r#"[{{"source": "vda", "node": "vdb", "ours": true, "same_identity": false, "recorded": false{r}}}]"#);
+            let unknown = format!(
+                r#"[{{"source": "vda", "node": "vdb", "ours": true, "same_identity": false, "recorded": false{r}}}]"#
+            );
             let st = read_status(&doc("[]", &unknown)).unwrap();
             assert!(st.earlier.is_empty() && !st.work_found(), "{unknown}");
         }
@@ -1053,36 +1327,93 @@ mod tests {
         fresh.stages[0].state = "not_done".into();
         assert!(!fresh.work_found());
         // From a bko-holt before RT10o: no stages, next's way.
-        let old = json::parse(r#"{"schema": 1, "next": "mount", "stages": [], "resume": {"go_on": true, "why": []}}"#).unwrap();
+        let old = json::parse(
+            r#"{"schema": 1, "next": "mount", "stages": [], "resume": {"go_on": true, "why": []}}"#,
+        )
+        .unwrap();
         let st = read_status(&old).unwrap();
         assert!(st.go_on && !st.opens() && !st.only_opens() && st.resume_stages.is_empty());
         // A stage this doesn't run: no Go on, and why.
         let st = read_status(&doc(r#"["open", "unlock", "close"]"#, t)).unwrap();
-        assert!(!st.go_on && st.resume_stages.is_empty() && st.why_not[0].contains("(unlock)"), "{st:?}");
+        assert!(
+            !st.go_on && st.resume_stages.is_empty() && st.why_not[0].contains("(unlock)"),
+            "{st:?}"
+        );
     }
 
     #[test]
     fn the_size_rule_is_the_screens() {
         assert_eq!(fits(None), Fits::Same);
-        assert_eq!(fits(Some(&size("smaller", Some(5), Some(4.3), Some(true)))), Fits::LittleSmaller(5));
-        assert_eq!(fits(Some(&size("smaller", Some(10), Some(10.0), Some(true)))), Fits::LittleSmaller(10), "10 % is still the offer");
-        assert_eq!(fits(Some(&size("smaller", Some(39), Some(38.7), Some(true)))), Fits::MuchSmaller(Fit::Pct(39)));
-        assert_eq!(fits(Some(&size("smaller", Some(99), Some(98.6), Some(true)))), Fits::MuchSmaller(Fit::Pct(99)));
+        assert_eq!(
+            fits(Some(&size("smaller", Some(5), Some(4.3), Some(true)))),
+            Fits::LittleSmaller(5)
+        );
+        assert_eq!(
+            fits(Some(&size("smaller", Some(10), Some(10.0), Some(true)))),
+            Fits::LittleSmaller(10),
+            "10 % is still the offer"
+        );
+        assert_eq!(
+            fits(Some(&size("smaller", Some(39), Some(38.7), Some(true)))),
+            Fits::MuchSmaller(Fit::Pct(39))
+        );
+        assert_eq!(
+            fits(Some(&size("smaller", Some(99), Some(98.6), Some(true)))),
+            Fits::MuchSmaller(Fit::Pct(99))
+        );
         // Past 99 %: fill's, the data deciding.
         let mut past = size("smaller", None, Some(99.4), Some(true));
         past.fill = true;
         assert_eq!(fits(Some(&past)), Fits::MuchSmaller(Fit::Fill));
         past.fill = false;
-        assert_eq!(fits(Some(&past)), Fits::Refused, "no percentage and no fill: not taken");
-        assert_eq!(fits(Some(&size("smaller", Some(39), Some(38.7), None))), Fits::Refused, "no word on the data: not taken");
-        assert_eq!(fits(Some(&size("smaller_slack", Some(1), Some(0.0), Some(true)))), Fits::LittleSmaller(1));
-        assert_eq!(fits(Some(&size("beyond_limit", None, Some(60.2), Some(true)))), Fits::BeyondLimit);
-        assert_eq!(fits(Some(&size("data_wont_fit", None, None, Some(false)))), Fits::Refused);
-        assert_eq!(fits(Some(&size("cant_resize", None, None, None))), Fits::Refused);
-        assert_eq!(fits(Some(&size("bigger", Some(5), Some(4.9), Some(true)))), Fits::LittleBigger(5));
-        assert_eq!(fits(Some(&size("bigger", None, None, Some(true)))), Fits::MuchBigger);
-        assert_eq!(fits(Some(&size("bigger", Some(50), Some(50.0), Some(true)))), Fits::MuchBigger);
-        assert_eq!(fits(Some(&size("smaller_by_magic", Some(1), Some(0.1), Some(true)))), Fits::Refused, "a verdict this doesn't know");
+        assert_eq!(
+            fits(Some(&past)),
+            Fits::Refused,
+            "no percentage and no fill: not taken"
+        );
+        assert_eq!(
+            fits(Some(&size("smaller", Some(39), Some(38.7), None))),
+            Fits::Refused,
+            "no word on the data: not taken"
+        );
+        assert_eq!(
+            fits(Some(&size("smaller_slack", Some(1), Some(0.0), Some(true)))),
+            Fits::LittleSmaller(1)
+        );
+        assert_eq!(
+            fits(Some(&size("beyond_limit", None, Some(60.2), Some(true)))),
+            Fits::BeyondLimit
+        );
+        assert_eq!(
+            fits(Some(&size("data_wont_fit", None, None, Some(false)))),
+            Fits::Refused
+        );
+        assert_eq!(
+            fits(Some(&size("cant_resize", None, None, None))),
+            Fits::Refused
+        );
+        assert_eq!(
+            fits(Some(&size("bigger", Some(5), Some(4.9), Some(true)))),
+            Fits::LittleBigger(5)
+        );
+        assert_eq!(
+            fits(Some(&size("bigger", None, None, Some(true)))),
+            Fits::MuchBigger
+        );
+        assert_eq!(
+            fits(Some(&size("bigger", Some(50), Some(50.0), Some(true)))),
+            Fits::MuchBigger
+        );
+        assert_eq!(
+            fits(Some(&size(
+                "smaller_by_magic",
+                Some(1),
+                Some(0.1),
+                Some(true)
+            ))),
+            Fits::Refused,
+            "a verdict this doesn't know"
+        );
     }
 
     #[test]
@@ -1098,8 +1429,18 @@ mod tests {
     /// raw partition (holt-json.md, "Plan problems").
     #[test]
     fn a_missing_raw_image_names_its_volume() {
-        let of = |more: &str| problem(&json::parse(&format!(r#"{{"code": "raw_image_missing", "text": "x", "path": "/.bko-holt/raw/pve/x.img", "why": "missing"{more}}}"#)).unwrap());
-        for (more, lv, mount) in [("", None, None), (r#", "lv": "pve/x", "mount": null"#, Some("pve/x"), None), (r#", "lv": "pve/x", "mount": "/data""#, Some("pve/x"), Some("/data"))] {
+        let of = |more: &str| {
+            problem(&json::parse(&format!(r#"{{"code": "raw_image_missing", "text": "x", "path": "/.bko-holt/raw/pve/x.img", "why": "missing"{more}}}"#)).unwrap())
+        };
+        for (more, lv, mount) in [
+            ("", None, None),
+            (r#", "lv": "pve/x", "mount": null"#, Some("pve/x"), None),
+            (
+                r#", "lv": "pve/x", "mount": "/data""#,
+                Some("pve/x"),
+                Some("/data"),
+            ),
+        ] {
             let x = of(more);
             assert_eq!((x.lv.as_deref(), x.mount.as_deref()), (lv, mount), "{more}");
         }
@@ -1107,16 +1448,25 @@ mod tests {
 
     #[test]
     fn a_recorded_plan_reads() {
-        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/../testvm/rescue/scenarios/rec-debian13-stack/04-plan/stdout");
+        let p = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testvm/rescue/scenarios/rec-debian13-stack/04-plan/stdout"
+        );
         let v = json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
         let plan = read_plan(&v).unwrap();
         assert_eq!(plan.disks.len(), 2);
         assert_eq!(plan.candidates.len(), 4);
-        assert_eq!(plan.candidates[0].refused.as_ref().map(|r| r.0.as_str()), Some("running_root"));
+        assert_eq!(
+            plan.candidates[0].refused.as_ref().map(|r| r.0.as_str()),
+            Some("running_root")
+        );
         assert_eq!(plan.keys[0].unlock, "passphrase");
         assert!(plan.reformat_possible && plan.ok);
         assert!(plan.text.starts_with("# bko-holt load plan"));
-        let s = concat!(env!("CARGO_MANIFEST_DIR"), "/../testvm/rescue/scenarios/rec-debian13-stack/08-status-after-partition/stdout");
+        let s = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../testvm/rescue/scenarios/rec-debian13-stack/08-status-after-partition/stdout"
+        );
         let st = read_status(&json::parse(&std::fs::read_to_string(s).unwrap()).unwrap()).unwrap();
         assert!(st.done("partition") && !st.done("assemble"));
         assert!(st.work_found());

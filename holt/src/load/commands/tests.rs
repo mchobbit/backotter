@@ -25505,9 +25505,10 @@ fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
     let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot")).unwrap();
     d.put("quotas", crate::json::parse(r#"[{"type": "user", "id": 1500, "bytes": 9}]"#).unwrap());
     d.put("allow", crate::json::parse(r#"[{"scope": "create", "permissions": "destroy"}]"#).unwrap());
+    d.put("default_quotas", crate::json::parse(r#"[{"property": "defaultuserquota", "value": 700}]"#).unwrap());
     let b = freebsd_plan(&v);
     let w = words(&b, Stage::Boot);
-    assert_eq!(w.matches("zfs set userquota@1500=9 zroot\n").count(), 1, "{w}");
+    assert_eq!(w.matches("zfs set userquota@1500=9 defaultuserquota=700 zroot\n").count(), 1, "{w}");
     assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 

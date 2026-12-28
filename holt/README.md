@@ -930,8 +930,9 @@ or by `bectl mount`.  Not in the backup, and so:
 - `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
   the files of every snapshot again.  `load` leaves them out.
 
-`quota`, `refquota`, the quotas for users, groups and projects, and what `zfs
-allow` permits are set once the files are there.  Files can take more room
+`quota`, `refquota`, the quotas for users, groups and projects (the default
+ones of ZFS 2.4 too), and what `zfs allow` permits are set once the files are
+there.  Files can take more room
 than on the source, where they were written before `compression` or `copies`
 was changed: a quota they are over already isn't set, and `load` says so.
 A cache device, hot spare or part of a mirror that was dead or empty when the
@@ -942,7 +943,8 @@ with something else on it now: nothing is ever made there.  A raidz with a
 dead device, and special, dedup and draid vdevs, are refused before anything
 is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
-"local", not "received").  Properties set on a pool's devices (`zpool set
+"local", not "received").  A file system of an older ZFS `version` is made at
+the newest.  Properties set on a pool's devices (`zpool set
 PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
 
 FreeBSD reads no path of 1,024 bytes or more.  A backup reads the files below

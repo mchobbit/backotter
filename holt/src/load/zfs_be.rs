@@ -167,6 +167,11 @@ pub(crate) fn rule_cmds(ds: &Value, here: &str) -> Vec<Cmd> {
             }
         }
     }
+    for q in list("default_quotas") {
+        if let Some((p, n)) = s(&q, "property").filter(|p| p.starts_with("default")).zip(num(&q, "value")) {
+            sets.push(format!("{p}={n}"));
+        }
+    }
     let mut out: Vec<Cmd> = Vec::new();
     // (A few at a time: a server's home directories can have thousands.)
     for some in sets.chunks(100) {

@@ -11,8 +11,8 @@ use crate::load::target::Mapping;
 use crate::load::{Options, Parsed, Stage, parse_args, rawlist};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
-use crate::probe::{btrfs, ext, fat, luks};
-use crate::sys::{FakeRunner, Runner, Sys};
+use crate::probe::{btrfs, ext, fat, luks, lvm};
+use crate::sys::{FakeRunner, Runner, SourceChroot, Sys};
 use crate::testutil::Tree;
 
 const CSUM: &str = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
@@ -56,7 +56,7 @@ pub(crate) fn rakuos_tree(encrypted: bool) -> Tree {
     }
     std::fs::remove_file(t.p("/etc/crypttab")).unwrap();
     // (Without Kinoite's label, `fedora`, which redaction takes for the user's.)
-    let image = btrfs::sample::image("", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    let image = btrfs::sample::image("", 0x1 | 0x10 | 0x20 | 0x40 | 0x100 | 0x200);
     let root = if encrypted {
         t.file("/dev/vda3", luks::sample::luks2_plain(LUKS, ""))
             .file("/sys/block/vda/vda3/holders/dm-0", "")
@@ -219,6 +219,18 @@ fn no_line_for_another_system() {
             .starts_with("ostree: /etc/fstab has no `/`")
     );
     assert_eq!(said(&v), Vec::<String>::new());
+    // Nor one that `source open` opened, whose /sysroot isn't its root.
+    let t = rakuos_tree(false);
+    let of = |source: Option<SourceChroot>| {
+        let sys = Sys::new(t.root(), Box::new(rakuos_runner()), true).with_source(source);
+        let os = crate::osrel::parse(OS_RELEASE);
+        let mounts = crate::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap());
+        let lines =
+            crate::rakuos::derive(&sys, Some(&os), &mounts, &[], &|_| Some("1".to_string()));
+        lines.len()
+    };
+    assert_eq!(of(None), 2);
+    assert_eq!(of(Some(SourceChroot::default())), 0);
     // Nor without an fstab that could be read.
     let t = rakuos_tree(false);
     std::fs::remove_file(t.p("/etc/fstab")).unwrap();
@@ -327,6 +339,12 @@ fn second_disk(t: &Tree, ty: &str, image: &[u8]) {
         .partition("vdb", "vdb1", "253:17", 1, 2048, 77824, &img);
 }
 
+/// `dump --only-disk vda` of T.
+fn only_vda(t: &Tree) -> Value {
+    let sys = Sys::new(t.root(), Box::new(rakuos_runner()), true);
+    crate::dump_only(&sys, &["vda".to_string()]).unwrap()
+}
+
 /// An EFI partition that no backup has would come back empty.
 #[test]
 fn another_efi_partition() {
@@ -338,11 +356,14 @@ fn another_efi_partition() {
     );
     assert_eq!(said(&v), [want.clone()]);
     assert_eq!(refusals(&v).iter().filter(|r| r.0 == want).count(), 1);
-    let only = |t: &Tree| {
-        let sys = Sys::new(t.root(), Box::new(rakuos_runner()), true);
-        crate::dump_only(&sys, &["vda".to_string()])
-    };
-    assert_eq!(said(&only(&t).unwrap()), Vec::<String>::new());
+    assert_eq!(said(&only_vda(&t)), Vec::<String>::new());
+    // load has no such way out.
+    let l = Layout::from_json(v.clone()).unwrap();
+    let no = l.leave_out_disks(&["vdb".to_string()]).problems;
+    assert!(
+        no[0].starts_with("--leave-out-disk vdb: only SteamOS's backup"),
+        "{no:?}"
+    );
 
     // It, mounted in the other's place.
     edit(&t, "/proc/self/mountinfo", |m| {
@@ -482,7 +503,7 @@ fn another_layout() {
 fn anacondas_fstab() {
     let t = kinoite_ostree();
     // (Without the label `fedora`, as in `rakuos_tree`.)
-    let image = btrfs::sample::image("", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    let image = btrfs::sample::image("", 0x1 | 0x10 | 0x20 | 0x40 | 0x100 | 0x200);
     t.file("/dev/vda3", image)
         .file("/usr/lib/os-release", OS_RELEASE);
     let v = run(&t, true, kinoite_runner());
@@ -528,9 +549,7 @@ fn another_file_system() {
     let v = dumped(&t).unwrap();
     assert_eq!(said(&v), [on("/run/media/me/data")]);
     assert!(refusals(&v).contains(&(on("/run/media/me/data"), None)));
-    let sys = Sys::new(t.root(), Box::new(rakuos_runner()), true);
-    let v = crate::dump_only(&sys, &["vda".to_string()]).unwrap();
-    assert_eq!(said(&v), Vec::<String>::new());
+    assert_eq!(said(&only_vda(&t)), Vec::<String>::new());
     // Swap is none, nor is one that isn't on a disk of the dump.
     let v = rakuos_dump(false);
     for ok in [
@@ -542,6 +561,68 @@ fn another_file_system() {
             Vec::<String>::new()
         );
     }
+}
+
+/// What load refuses, dump warns of: LVM and a locked LUKS container on
+/// another disk, and lines of crypttab.
+#[test]
+fn another_disk_and_crypttab() {
+    let warned = |t: &Tree, want: &[String]| {
+        let v = dumped(t).unwrap();
+        assert_eq!(said(&v), want);
+        let r = refusals(&v);
+        let p = planned(&v, &[]).problems;
+        for w in want {
+            assert!(r.contains(&(w.clone(), None)), "{w}: {r:?}");
+            assert!(p.contains(w), "{w}: {p:?}");
+        }
+    };
+    let way_out = "leave its disk out with --only-disk";
+    let t = rakuos_tree(false);
+    second_disk(&t, LINUX, &lvm::sample::pv(512, 1 << 20));
+    warned(&t, &[format!("{M3}LVM is on vdb1: {way_out}")]);
+    assert_eq!(said(&only_vda(&t)), Vec::<String>::new());
+    let t = rakuos_tree(false);
+    second_disk(&t, LINUX, &luks::sample::luks2_plain(LUKS, ""));
+    warned(
+        &t,
+        &[format!(
+            "RakuOS: the encrypted disk /dev/vdb1 isn't the root's, and no other is restored: {way_out}"
+        )],
+    );
+    assert_eq!(said(&only_vda(&t)), Vec::<String>::new());
+
+    let t = rakuos_tree(false);
+    let end = "Take its line out of /etc/crypttab, then dump and back up again";
+    let key = |name: &str, file: &str| {
+        format!(
+            "ostree: crypttab's {name} opens with the key file {file:?}; on ostree only a passphrase (key field none) is restored: the boot stage adds no keyslot for a key file, which is in a deployment's etc, not at its path in the restored tree. {end}"
+        )
+    };
+    t.file(
+        "/etc/crypttab",
+        format!("backup UUID={LUKS} /etc/keys/backup.key noauto\nswap UUID={LUKS} /dev/urandom swap\nlater UUID={LUKS} none tpm2-device=auto\n"),
+    );
+    warned(
+        &t,
+        &[
+            key("backup", "/etc/keys/backup.key"),
+            key("swap", "/dev/urandom"),
+            format!(
+                "ostree: crypttab's later has tpm2-device=auto; a token's unlocking on ostree is untested. {end}"
+            ),
+        ],
+    );
+    // One that a passphrase opens is none, nor a sign of an encrypted root.
+    t.file("/etc/crypttab", format!("backup UUID={LUKS} none noauto\n"));
+    warned(&t, &[]);
+    let b = planned(&dumped(&t).unwrap(), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        !b.notes.iter().any(|n| n.starts_with("RakuOS with LUKS: ")),
+        "{:?}",
+        b.notes
+    );
 }
 
 /// M4: each entry must start the root that is mounted.
@@ -583,6 +664,15 @@ fn boot_entries() {
         "title Rescue\noptions root=/dev/vda9\n",
     );
     assert_eq!(said(&dumped(&t).unwrap()), Vec::<String>::new());
+    // One that can't be read (a directory in its place) might not.
+    t.dir("/boot/loader.1/entries/ostree-0.conf");
+    assert_eq!(
+        said(&dumped(&t).unwrap()),
+        [format!(
+            "RakuOS: the boot entry ostree-0.conf couldn't be read{M4_END}"
+        )]
+    );
+    std::fs::remove_dir(t.p("/boot/loader.1/entries/ostree-0.conf")).unwrap();
     // The running deployment has one.
     let none = "RakuOS: no boot entry in /boot/loader/entries starts the deployment that is running. The restored system starts from its boot entries, so bko-holt load refuses this layout; correct them, then dump and back up again";
     std::fs::remove_file(t.p("/boot/loader.1/entries/ostree-2.conf")).unwrap();
@@ -605,7 +695,7 @@ fn encrypted_by_more_than_a_passphrase() {
     let content = ["storage", "disks", "0", "partitions", "2", "content"];
     let with = |k: &str, x: Value| said_with(&v, &[&content[..], &[k]].concat(), x);
     let tpm = r#"{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}"#;
-    let todo = ". Check that a passphrase opens it (cryptsetup open --test-passphrase /dev/vda3), remove the TPM's key (systemd-cryptenroll --wipe-slot=tpm2 /dev/vda3), then dump and back up again";
+    let todo = ". Check that a passphrase opens it (cryptsetup open --test-passphrase --disable-external-tokens /dev/vda3), remove the TPM's key (systemd-cryptenroll --wipe-slot=tpm2 /dev/vda3), then dump and back up again";
     let by_tpm = m5("has a key in the computer's TPM (systemd-tpm2)") + todo;
     assert_eq!(with("tokens", json(&format!("[{tpm}]"))), [by_tpm.clone()]);
     assert_eq!(
@@ -632,9 +722,24 @@ fn encrypted_by_more_than_a_passphrase() {
         &["storage", "disks"],
         r#"{"name": "vdb", "path": "/dev/vdb", "content": {"type": "crypto_LUKS", "version": "2", "tokens": []}}"#,
     );
+    let not_the_roots = "isn't the root's, and no other is restored";
     assert_eq!(
         said(&second),
-        [m5("isn't the root's").replace("vda3", "vdb")]
+        [format!(
+            "RakuOS: the encrypted disk /dev/vdb {not_the_roots}: leave its disk out with --only-disk"
+        )]
+    );
+    // No way out for one on the root's disk.
+    let beside = with_one_more(
+        &v,
+        &["storage", "disks", "0", "partitions"],
+        r#"{"name": "vda4", "path": "/dev/vda4", "content": {"type": "crypto_LUKS", "version": "2", "tokens": []}}"#,
+    );
+    assert_eq!(
+        said(&beside),
+        [format!(
+            "RakuOS: the encrypted disk /dev/vda4 {not_the_roots}"
+        )]
     );
 
     // From a real header with a TPM's token, by dump.
@@ -732,7 +837,28 @@ fn fsverity() {
         );
         assert_eq!(said(&v), want);
         assert!(refusals(&v).contains(&(want[0].clone(), None)));
+        // The same on an entry's command line, which wins over the file.
+        std::fs::remove_file(t.p("/etc/ostree/prepare-root.conf")).unwrap();
+        let root = format!("root=UUID={ROOT} rootflags=subvol=/@ rw {PLAIN}");
+        let word = format!("ostree.prepare-root.composefs={x}");
+        entries(&t, &format!("{root} {word}"));
+        let want = [1, 2].map(|n| m7(&format!("ostree-{n}.conf"), &word));
+        assert_eq!(said(&dumped(&t).unwrap()), want.concat());
+        entries(&t, &format!("{root} ostree.prepare-root.composefs=0"));
+        assert_eq!(said(&dumped(&t).unwrap()), Vec::<String>::new());
     }
+    // One that couldn't be read (a directory in its place), or isn't there.
+    let unread = |file: &str| {
+        format!(
+            "RakuOS: {file} couldn't be read, so whether it asks for fs-verity, which a backup doesn't keep, isn't known: if it does, the restored system wouldn't start"
+        )
+    };
+    let prepare = "/etc/ostree/prepare-root.conf";
+    t.dir(prepare);
+    std::fs::remove_file(t.p(repo)).unwrap();
+    assert_eq!(said(&dumped(&t).unwrap()), [unread(prepare), unread(repo)]);
+    t.dir(repo);
+    assert_eq!(said(&dumped(&t).unwrap()), [unread(prepare), unread(repo)]);
 }
 
 /// The row: 45 of every edition; not 44, nor by its likeness to Fedora.
@@ -793,7 +919,8 @@ fn plans() {
         };
         let m = plan_text_of(b.stage(Stage::Mount));
         for want in [
-            format!("mount -t btrfs -o subvol=/@ {root} /mnt/bko-target\n"),
+            // (The superblock says zstd, and dump's line doesn't.)
+            format!("mount -t btrfs -o subvol=/@,compress-force=zstd {root} /mnt/bko-target\n"),
             "mount -t auto -o defaults /dev/vdb2 /mnt/bko-target/boot\n".into(),
             " /dev/vdb1 /mnt/bko-target/boot/efi\n".into(),
         ] {
@@ -942,7 +1069,7 @@ fn the_backup_has_the_boot_loader() {
     let lost = |snap: &str| {
         (
             vec![format!(
-                "RakuOS: snapshot {snap} has no boot loader (/boot/efi/EFI/fedora/shim*.efi), so the restored system wouldn't start: the EFI partition wasn't mounted at /boot/efi while the backup was made. Choose another snapshot, or mount it, then dump and back up again"
+                "RakuOS: snapshot {snap} has no boot loader (/boot/efi/EFI/fedora/shim*.efi), so the restored system wouldn't start: the EFI partition wasn't mounted at /boot/efi while the backup was made. Choose another snapshot, or mount it, then dump and back up again. If the source is gone, its files can still be restored: run load without --repo and with --through mount, restore the snapshot into /mnt/bko-target by hand, copy the EFI directory from another backup of this system to /mnt/bko-target/boot/efi, then run load with --only boot"
             )],
             Vec::new(),
         )
@@ -1049,6 +1176,20 @@ fn the_boot_loader_not_looked_for() {
             &["--repo", "/r", "--json", "--through", "boot", "--commit"]
         ),
         note("--json lists it only with --password-file")
+    );
+    // (json_run has the password out of the address by then.)
+    assert_eq!(
+        at(
+            &v,
+            &[
+                "--repo",
+                "rest:https://u:REDACTED@host/",
+                "--json",
+                "--password-file",
+                "/pw"
+            ]
+        ),
+        note("the repository's address here has REDACTED for its password")
     );
     assert!(at(&v, &["--only", "boot"]).is_empty());
     // It is among the plan's checks.

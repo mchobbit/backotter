@@ -62,7 +62,7 @@ const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
 /// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's
-/// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
+/// and `RakuOS`'s (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
 /// os-release says debian, so EFI/MX can be such a "debian"'s own.
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 

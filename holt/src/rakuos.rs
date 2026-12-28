@@ -13,6 +13,7 @@
 
 use crate::json::{Obj, Value};
 use crate::load::layout::{all_devices, device_in};
+use crate::load::ostree::crypttab_problems;
 use crate::load::unbacked::is_esp;
 use crate::mounts::{self, FstabEntry, Mount};
 use crate::osrel::OsRelease;
@@ -22,6 +23,7 @@ use crate::sys::Sys;
 pub(crate) const OS_ID: &str = "rakuos";
 /// Where the installer makes a directory for the EFI partition.
 const ESP_AT: &str = "/boot/efi";
+const ENTRIES: &str = "/boot/loader/entries";
 /// What the installer's automatic partitioning mounts.
 const TREE: [&str; 3] = ["/", "/boot", ESP_AT];
 
@@ -74,8 +76,9 @@ pub(crate) fn derive(
 }
 
 /// `boot.rakuos`: the file system that the EFI partition's GRUB looks for
-/// (`boot_uuid`), and the repository's newer fs-verity setting (`fsverity`),
-/// which `boot.ostree` doesn't have.  PHYS: the physical root.
+/// (`boot_uuid`), the repository's newer fs-verity setting (`fsverity`), and
+/// the boot entries that couldn't be read (`unread_entries`), none of which
+/// `boot.ostree` has.  PHYS: the physical root.
 pub(crate) fn read(
     sys: &Sys,
     os: Option<&OsRelease>,
@@ -93,12 +96,13 @@ pub(crate) fn read(
         let ini = crate::ostree::parse_ini(&t);
         crate::ostree::ini_get(&ini, "ex-integrity", "fsverity").map(str::to_string)
     });
-    Some(
-        Obj::new()
-            .set("boot_uuid", boot_uuid)
-            .set("fsverity", fsverity)
-            .build(),
-    )
+    let mut unread = sys.list(ENTRIES);
+    unread.retain(|f| f.ends_with(".conf") && sys.read(&format!("{ENTRIES}/{f}")).is_none());
+    let mut o = Obj::new()
+        .set("boot_uuid", boot_uuid)
+        .set("fsverity", fsverity);
+    o.put_some("unread_entries", (!unread.is_empty()).then_some(unread));
+    Some(o.build())
 }
 
 /// The value of `set BOOT_UUID="UUID"` in bootupd's bootuuid.cfg.
@@ -192,11 +196,17 @@ pub(crate) fn refusals(v: &Value) -> Vec<Refusal> {
         }
     }
     other.extend(other_file_systems(v, disk));
+    other.extend(lvm_members(v, disk));
     if !other.is_empty() {
         out.push(other_layout(&other));
     }
     out.extend(entry_problems(v, root, container).into_iter().map(later));
-    out.extend(luks_problems(v, container).into_iter().map(later));
+    out.extend(luks_problems(v, container, disk).into_iter().map(later));
+    out.extend(crypttab_problems(v).into_iter().map(|p| {
+        later(format!(
+            "{p}. Take its line out of /etc/crypttab, then dump and back up again"
+        ))
+    }));
     out.extend(fsverity_problems(v).into_iter().map(later));
     out
 }
@@ -504,6 +514,27 @@ fn other_file_systems(v: &Value, disk: Option<&Value>) -> Vec<String> {
     found.into_iter().map(text).collect()
 }
 
+/// The disks and partitions that LVM is on.  DISK: /boot's.
+fn lvm_members(v: &Value, disk: Option<&Value>) -> Vec<String> {
+    let member = |d: &&Value| d.str_at(&["content", "type"]) == Some("LVM2_member");
+    let text = |d: &Value| format!("LVM is on {}{}", name(d), leave_out(v, name(d), disk));
+    let all: Vec<String> = all_devices(v).filter(member).map(text).collect();
+    let groups = v.arr_at(&["storage", "lvm", "volume_groups"]);
+    if all.is_empty() && !groups.is_empty() {
+        return vec!["there is LVM".into()];
+    }
+    all
+}
+
+/// What to do about the device DEV where it isn't on DISK, /boot's.
+fn leave_out(v: &Value, dev: &str, disk: Option<&Value>) -> &'static str {
+    if disk.is_some_and(|d| is_on(v, dev, name(d), 0)) {
+        ""
+    } else {
+        ": leave its disk out with --only-disk"
+    }
+}
+
 /// Whether the device DEV is DISK, a partition of it, or on one.
 fn is_on(v: &Value, dev: &str, disk: &str, depth: usize) -> bool {
     if dev == disk || disk_with(v, dev).is_some_and(|d| name(d) == disk) {
@@ -541,6 +572,12 @@ fn entry_problems(v: &Value, root: Option<&Value>, container: Option<&Value>) ->
     let todo =
         "The restored system starts from its boot entries, so bko-holt load refuses this layout";
     let luks = container.and_then(|c| c.str_at(&["content", "uuid"]));
+    for file in v.arr_at(&["boot", "rakuos", "unread_entries"]) {
+        out.push(format!(
+            "RakuOS: the boot entry {} couldn't be read. {todo}; correct or remove that entry, then dump and back up again",
+            file.as_str().unwrap_or("?")
+        ));
+    }
     let entries = entries(v);
     for (_, file, words) in &entries {
         // (Of a root that isn't a btrfs, all is said by then.)
@@ -624,11 +661,17 @@ fn luks_word_restored(w: &str, luks: Option<&str>) -> bool {
 }
 
 /// Every LUKS container but one of the root's, CONTAINER, that a passphrase
-/// alone opens.
-fn luks_problems(v: &Value, container: Option<&Value>) -> Vec<String> {
+/// alone opens.  DISK: /boot's.
+fn luks_problems(v: &Value, container: Option<&Value>, disk: Option<&Value>) -> Vec<String> {
     let is_luks = |d: &&Value| d.str_at(&["content", "type"]) == Some("crypto_LUKS");
     let text = |d: &Value| {
         let dev = path(v, name(d));
+        if container.map(name) != Some(name(d)) {
+            return Some(format!(
+                "RakuOS: the encrypted disk {dev} isn't the root's, and no other is restored{}",
+                leave_out(v, name(d), disk)
+            ));
+        }
         let c = d.get("content")?;
         let types: Vec<&str> = c
             .arr_at(&["tokens"])
@@ -636,10 +679,8 @@ fn luks_problems(v: &Value, container: Option<&Value>) -> Vec<String> {
             .map(|t| t.get_str("type").unwrap_or("?"))
             .collect();
         let tpm = types.contains(&"systemd-tpm2");
-        let why = if container.map(name) != Some(name(d)) {
-            "isn't the root's".to_string()
-        } else if c.get_str("version") != Some("2") {
-            "isn't LUKS2".into()
+        let why = if c.get_str("version") != Some("2") {
+            "isn't LUKS2".to_string()
         } else if c.get("json_error").is_some_and(|e| !e.is_null())
             || c.get("tokens").and_then(Value::as_array).is_none()
         {
@@ -656,9 +697,10 @@ fn luks_problems(v: &Value, container: Option<&Value>) -> Vec<String> {
         } else {
             return None;
         };
+        // (By itself, the TPM's token could open it, and no passphrase.)
         let todo = if tpm {
             format!(
-                ". Check that a passphrase opens it (cryptsetup open --test-passphrase {dev}), remove the TPM's key (systemd-cryptenroll --wipe-slot=tpm2 {dev}), then dump and back up again"
+                ". Check that a passphrase opens it (cryptsetup open --test-passphrase --disable-external-tokens {dev}), remove the TPM's key (systemd-cryptenroll --wipe-slot=tpm2 {dev}), then dump and back up again"
             )
         } else {
             String::new()
@@ -670,7 +712,7 @@ fn luks_problems(v: &Value, container: Option<&Value>) -> Vec<String> {
     all_devices(v).filter(is_luks).filter_map(text).collect()
 }
 
-/// The settings that ask ostree for fs-verity.
+/// The settings that ask ostree for fs-verity, or that couldn't be read.
 fn fsverity_problems(v: &Value) -> Vec<String> {
     let mut asks: Vec<(String, String)> = Vec::new();
     let phys = v
@@ -682,7 +724,7 @@ fn fsverity_problems(v: &Value) -> Vec<String> {
         asks.push((repo.clone(), format!("[ex-integrity] fsverity={x}")));
     }
     if v.str_at(&["boot", "ostree", "repo", "ex_fsverity", "required"]) == Some("true") {
-        asks.push((repo, "[ex-fsverity] required=true".into()));
+        asks.push((repo.clone(), "[ex-fsverity] required=true".into()));
     }
     let prepare = v.at(&["boot", "ostree", "prepare_root"]);
     let composefs = prepare.and_then(|p| p.get_str("composefs"));
@@ -694,11 +736,31 @@ fn fsverity_problems(v: &Value) -> Vec<String> {
             format!("[composefs] enabled={x}"),
         ));
     }
+    // (On the kernel command line it wins over the file.)
+    for (_, file, words) in entries(v) {
+        let word = |x: &&String| {
+            let value = x.strip_prefix("ostree.prepare-root.composefs=");
+            matches!(value, Some("verity" | "signed"))
+        };
+        asks.extend(words.iter().filter(word).map(|w| (file.into(), w.clone())));
+    }
+    let unread = v.arr_at(&["boot", "ostree", "unread"]).iter();
+    let mut unread: Vec<&str> = unread.filter_map(Value::as_str).collect();
+    let none = v.at(&["boot", "ostree", "repo"]).is_none_or(Value::is_null);
+    if none && !unread.contains(&repo.as_str()) {
+        unread.push(&repo);
+    }
+    let unread = unread.into_iter().map(|file| {
+        format!(
+            "RakuOS: {file} couldn't be read, so whether it asks for fs-verity, which a backup doesn't keep, isn't known: if it does, the restored system wouldn't start"
+        )
+    });
     asks.into_iter()
         .map(|(file, word)| {
             format!(
                 "RakuOS: {file} asks for fs-verity ({word}), which a backup doesn't keep, so the restored system wouldn't start"
             )
         })
+        .chain(unread)
         .collect()
 }

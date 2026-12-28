@@ -419,8 +419,10 @@ pub(crate) fn check_shim(
     let why = match opts.repo.as_deref() {
         None => Some("there is no --repo"),
         Some(_) if asks_password(opts) && !opts.commit => Some(WOULD_ASK),
-        Some(_) if cell.is_none() => Some("--json lists it only with --password-file"),
-        Some(repo) => hidden(opts, repo),
+        Some(repo) => hidden(opts, repo).or_else(|| {
+            let no_cell = "--json lists it only with --password-file";
+            cell.is_none().then_some(no_cell)
+        }),
     };
     if let Some(why) = why {
         notes.push(format!(
@@ -445,7 +447,8 @@ pub(crate) fn check_shim(
             super::plan::text_repo_redacted(e)
         ),
         _ => format!(
-            "RakuOS: snapshot {snap} has no boot loader ({dir}/shim*.efi), so the restored system wouldn't start: the EFI partition wasn't mounted at /boot/efi while the backup was made. Choose another snapshot, or mount it, then dump and back up again"
+            "RakuOS: snapshot {snap} has no boot loader ({dir}/shim*.efi), so the restored system wouldn't start: the EFI partition wasn't mounted at /boot/efi while the backup was made. Choose another snapshot, or mount it, then dump and back up again. If the source is gone, its files can still be restored: run load without --repo and with --through mount, restore the snapshot into {t} by hand, copy the EFI directory from another backup of this system to {t}/boot/efi, then run load with --only boot",
+            t = opts.target.trim_end_matches('/')
         ),
     };
     problems.push(Problem::from(text));

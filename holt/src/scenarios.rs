@@ -1156,6 +1156,8 @@ const DUMPS: &[Dump] = &[
     ("kinoite45_ostree", ostree::kinoite45_dump),
     ("bazzite45_ostree", ostree::bazzite45_dump),
     ("aurora45_ostree", ostree::aurora45_dump),
+    ("rakuos45", || rakuos::rakuos_dump(false)),
+    ("rakuos45_luks", || rakuos::rakuos_dump(true)),
     ("gentoo_thinkpad", || {
         run(&gentoo::gentoo_thinkpad(), true, FakeRunner::default())
     }),

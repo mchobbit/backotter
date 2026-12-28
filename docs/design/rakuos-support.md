@@ -72,9 +72,9 @@ the layout, warns with `warn_refused`, and load refuses the plan.
 | M2 | What is mounted at /boot/efi isn't RakuOS's EFI partition | `RakuOS: DEVICE, mounted at /boot/efi, isn't the EFI partition RakuOS starts from: WHY. Unmount it, mount the right one there, and dump again` |
 | M3 | The layout isn't the one above | `RakuOS: only the layout of the installer's automatic partitioning is restored so far (an EFI partition, /boot, and a btrfs root in subvolume @), and here WHY` |
 | M4 | A boot entry doesn't start this root | `RakuOS: the boot entry FILE WHY. The restored system starts from its boot entries, so bko-holt load refuses this layout; correct or remove that entry, then dump and back up again` |
-| M5 | The root's container isn't opened by a passphrase alone | `RakuOS: the encrypted disk DEVICE WHY. Only a LUKS2 disk opened by a passphrase alone is restored` |
+| M5 | The root's container isn't opened by a passphrase alone | `RakuOS: the encrypted disk DEVICE WHY. Only a LUKS2 disk opened by a passphrase alone is restored`. For a container that isn't the root's: `RakuOS: the encrypted disk DEVICE isn't the root's, and no other is restored`. For a line of crypttab, see section 5 |
 | M6 | An entry has another LUKS word | `RakuOS: the boot entry FILE has WORD, which isn't restored: only a passphrase is` |
-| M7 | fs-verity is required | `RakuOS: FILE asks for fs-verity (WORD), which a backup doesn't keep, so the restored system wouldn't start` |
+| M7 | fs-verity is required | `RakuOS: FILE asks for fs-verity (WORD), which a backup doesn't keep, so the restored system wouldn't start`. For a setting that couldn't be read: `RakuOS: FILE couldn't be read, so whether it asks for fs-verity, which a backup doesn't keep, isn't known: if it does, the restored system wouldn't start` |
 
 **M2's reasons**, checked in this order:
 
@@ -98,10 +98,12 @@ the layout, warns with `warn_refused`, and load refuses the plan.
 - there is any other backup source on a dumped disk, however it was mounted
   (fstab, a unit, the desktop, by hand);
 - fstab has another line, except swap, for a device in the dump, `noauto` or
-  not.
+  not;
+- LVM is on a disk of the dump, mounted or not.
 
 For a data disk or a USB stick, the text adds what to do: `unmount PATH and
-take its line out of fstab, or leave its disk out with --only-disk`.
+take its line out of fstab, or leave its disk out with --only-disk`. LVM or a
+LUKS container on another disk than /boot's gets the second half of that.
 
 **Another EFI partition.** Dump and load pass over one that no backup has, on
 the ground that the boot stage fills it (`report.rs:2934`,
@@ -109,8 +111,10 @@ the ground that the boot stage fills it (`report.rs:2934`,
 empty without a word. On /boot's disk that would also stop RakuOS's loader
 updates: its `bootloader-update` writes to every EFI partition there and gives
 up at one without an `EFI` directory. So RakuOS refuses. On another disk, the
-text names `--only-disk` for the dump and `--leave-out-disk` for load. Other
-ostree systems have the first gap too; that is separate work (section 12).
+text names `--only-disk` for the dump. Load's `--leave-out-disk` is no way out:
+it works only for SteamOS and the systems whose backup is their own tree
+(`Layout::leave_out_disks`), and stays so. Dump has warned by then. Other ostree
+systems have the first gap too; that is separate work (section 12).
 
 Load's existing refusals stay (`load/ostree.rs:368-464`), and so does dump's
 refusal of bootc's composefs backend (`ostree.rs:47`). RakuOS 44 stays refused
@@ -141,8 +145,9 @@ every entry with `ostree=`:
   same (`bare`).
 
 At least one such entry must lead to the booted deployment. That also catches a
-/boot that is empty or couldn't be read. `cmdline_json` (`boot.rs:1146`) already
-splits kernel words; its splitter is used here too.
+/boot that is empty or couldn't be read. An entry that is there but couldn't be
+read is refused by its name (`boot.rakuos.unread_entries`). `cmdline_json`
+(`boot.rs:1146`) already splits kernel words; its splitter is used here too.
 
 **Alternatives not taken:** calling the mount at /sysroot `/` in
 `backup_sources` alone, or a separate field such as `boot.ostree.root`. Load's
@@ -184,7 +189,8 @@ Load needs this line: on ostree it mounts only what fstab names
 (`load/unlisted.rs`, header). `umask=0077` changes nothing on the disk, since
 FAT stores no owner or mode. A `/boot/efi` line that the user added to fstab is
 fine too. Dump also records, in a new `boot.rakuos`, the UUID that
-`bootuuid.cfg` names and the setting section 6 describes.
+`bootuuid.cfg` names, the setting section 6 describes, and any boot entry that
+couldn't be read.
 
 The installer makes the directory `/boot/efi` on the boot partition, so it is
 there to mount on. While the partition is mounted read-only, RakuOS's own loader
@@ -197,7 +203,10 @@ update should fail and try again at the next start (deduced).
    images (`load/rawlist.rs`), and refuses if no shim is there. This catches a
    dump used again for a later backup, after the partition was unmounted.
    Without `--repo`, or where `rawlist.rs` can't ask for the password, a note
-   says that it wasn't looked for.
+   says that it wasn't looked for. If the source is gone and this is the only
+   backup, its files can still be restored, and the text says how: load without
+   `--repo` as far as `--through mount`, the snapshot restored by hand, an `EFI`
+   directory from another backup of this system, then `--only boot`.
 2. *After the restore:* `check_script` (`load/ostree.rs:46`), which the boot
    stage runs already, also fails on RakuOS when the restored `EFI/fedora` has
    no shim. It says to copy the `EFI` directory from another backup onto DEVICE
@@ -232,10 +241,13 @@ one later with RakuOS's `reenroll-tpm2`, so it is read at every dump
 **The change** in `ostree_problems` (`load/ostree.rs:421`):
 
 - openKylin: as now.
-- RakuOS: the crypttab checks in `ostree_luks_problems`, shared with openKylin,
-  then M5 and M6. That function's token check, its check for
-  cryptsetup-initramfs and its note about initramfs-tools stay openKylin's;
-  RakuOS gets its own note.
+- RakuOS: the crypttab checks, shared with openKylin (`crypttab_problems`), M5
+  and M6. All of them are in `refusals`, so dump warns of them too. A crypttab
+  line is refused if it has a key file (`/dev/urandom` is one) or a token
+  option, or names its device by a path. To each, RakuOS's text adds `Take its
+  line out of /etc/crypttab, then dump and back up again`. The token check in
+  `ostree_luks_problems`, its check for cryptsetup-initramfs and its note about
+  initramfs-tools stay openKylin's; RakuOS gets its own note.
 - Every other ostree system: still refused. Only the words change (section 7).
 
 **M5's reasons.** The layout must have at most one container, the root's, and:
@@ -248,8 +260,10 @@ one later with RakuOS's `reenroll-tpm2`, so it is read at every dump
   no key slot for one.
 
 For a `systemd-tpm2` token the text adds: `Check that a passphrase opens it
-(cryptsetup open --test-passphrase DEVICE), remove the TPM's key
-(systemd-cryptenroll --wipe-slot=tpm2 DEVICE), then dump and back up again`.
+(cryptsetup open --test-passphrase --disable-external-tokens DEVICE), remove the
+TPM's key (systemd-cryptenroll --wipe-slot=tpm2 DEVICE), then dump and back up
+again`. Without `--disable-external-tokens` the TPM could open the disk by
+itself, and the check would pass with no passphrase asked for.
 That removes every TPM key; the installer probably makes two. For another token
 the text only names its type. `--keep-luks-header` doesn't change M5.
 
@@ -269,8 +283,10 @@ encryption. Any other word that begins with `rd.luks.` or `luks.` is refused.
 - **fs-verity.** Dump reads only the older setting, `[ex-fsverity]`. ostree and
   bootc now use `[ex-integrity] fsverity`. On RakuOS dump records it in
   `boot.rakuos`, and M7 refuses any value but `no` and `maybe`. M7 also covers
-  composefs `verity` and `signed` and the older setting, so that dump says them
-  too. RakuOS's image asks for none of these today.
+  composefs `verity` and `signed`, in `prepare-root.conf` or as a boot entry's
+  `ostree.prepare-root.composefs=`, and the older setting, so that dump says
+  them too. A config that couldn't be read is refused, as an unread LUKS header
+  is. RakuOS's image asks for none of these today.
 - **Secure Boot.** RakuOS's key is in the computer's firmware, not on the disk.
   When the source had Secure Boot on, load adds a note, as for Solus: `RakuOS:
   on another computer with Secure Boot on, RakuOS's key must be enrolled again
@@ -315,10 +331,11 @@ R2 and R3 can start from RakuOS's source while the ISO downloads. R4 can't.
 
 **R2 to R4's tests include:** `@` and `/@`; an entry with another root, with
 none, and with `root=` twice; no entries at all; no EFI partition, two on one
-disk, one on a second disk (and the same with `--only-disk` and
-`--leave-out-disk`); each reason of M2; ext4 root; Anaconda's fstab, through
-dump and plan; a `/var/home` line; a data disk mounted by hand; a TPM token, two
-tokens, an unread header, LUKS1; each refused LUKS word.
+disk, one on a second disk (and the same with `--only-disk`, which dumps, and
+`--leave-out-disk`, which load refuses); each reason of M2; ext4 root;
+Anaconda's fstab, through dump and plan; a `/var/home` line; a data disk mounted
+by hand; a TPM token, two tokens, an unread header, LUKS1; each refused LUKS
+word.
 
 ## 9. Installing and testing in QEMU
 
@@ -462,7 +479,9 @@ compressed with zstd by load's present rule, the time of the directory
 ## 12. Not in version 1
 
 Besides what section 2 refuses: a switched-off RakuOS backed up from the rescue
-stick (`source open`), and bko-backup, which refuses every ostree system. Later
+stick (`source open`), and bko-backup, which refuses every ostree system. Its
+setup dumps before it says so (`backup/src/setup/mod.rs`, `steps`), so on RakuOS
+it first stops with M1, and refuses only once the EFI partition is mounted. Later
 work: the derived lines for other `bootc install` systems.
 
 **Separate work, on `main`, for the user to decide:**

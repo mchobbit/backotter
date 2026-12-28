@@ -751,9 +751,10 @@ hand, then `--only boot`.
   physical root lacks (`mount_points_absent`: /data, which the installer
   makes in the deployment only).
 - `boot.rakuos`, on RakuOS: the UUID of the file system that the EFI
-  partition's `EFI/fedora/bootuuid.cfg` names, /boot's (`boot_uuid`), and
-  ostree's `[ex-integrity] fsverity` setting (`fsverity`), which
-  `boot.ostree` doesn't have.  RakuOS's fstab lacks `/` and the EFI
+  partition's `EFI/fedora/bootuuid.cfg` names, /boot's (`boot_uuid`),
+  ostree's `[ex-integrity] fsverity` setting (`fsverity`), and the boot
+  entries that couldn't be read, if any (`unread_entries`), none of which
+  `boot.ostree` has.  RakuOS's fstab lacks `/` and the EFI
   partition, so `storage.fstab` there has a line for each that isn't in the
   file: `derived` says where it is from (`mounted at /sysroot`).  dump stops
   while the EFI partition isn't mounted at /boot/efi, and warns of any layout

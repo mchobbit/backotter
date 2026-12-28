@@ -178,9 +178,9 @@ fn crypttab_spec_kept(spec: &str, lvs: &[String]) -> bool {
 
 /// The paths of the layout's logical volumes: /dev/VG/LV and
 /// /dev/mapper/VG-LV (each `-` in a name doubled, as device-mapper's).
-fn lv_paths(layout: &Layout) -> Vec<String> {
+fn lv_paths(v: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for vg in layout.arr(&["storage", "lvm", "volume_groups"]) {
+    for vg in v.arr_at(&["storage", "lvm", "volume_groups"]) {
         let Some(v) = vg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
             continue;
         };
@@ -238,6 +238,53 @@ pub(crate) fn absent_mount_points(layout: &Layout) -> Vec<String> {
     });
     v.dedup();
     v
+}
+
+/// What V's crypttab asks for that isn't restored on ostree (openKylin's
+/// `ostree_luks_problems`, and `RakuOS`'s `refusals`).
+pub(crate) fn crypttab_problems(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let lvs = lv_paths(v);
+    for e in v.arr_at(&["storage", "crypttab"]) {
+        let name = e
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        let spec = e.get("device").and_then(Value::as_str).unwrap_or("");
+        if !crypttab_spec_kept(spec, &lvs) {
+            out.push(format!(
+                "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID=, PARTLABEL=, LABEL= or a logical volume's path) is restored: a device path names the source's hardware"
+            ));
+        }
+        if let Some(k) = e
+            .get("key_file")
+            .and_then(Value::as_str)
+            .filter(|k| !matches!(*k, "none" | "-" | ""))
+        {
+            out.push(format!(
+                "ostree: crypttab's {name} opens with the key file {k:?}; on ostree only a passphrase (key field none) is restored: the boot stage adds no keyslot for a key file, which is in a deployment's etc, not at its path in the restored tree"
+            ));
+        }
+        let opts: Vec<String> = e
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if let Some(o) = opts.iter().find(|o| {
+            ["tpm2-device", "fido2-device", "pkcs11-uri"]
+                .iter()
+                .any(|k| o.split('=').next() == Some(*k))
+        }) {
+            out.push(format!(
+                "ostree: crypttab's {name} has {o}; a token's unlocking on ostree is untested"
+            ));
+        }
+    }
+    out
 }
 
 /// Whether any device of the layout holds a `CONTENT_TYPE` signature.
@@ -427,8 +474,10 @@ impl Builder<'_> {
             if ith {
                 self.ostree_luks_problems();
             } else if self.layout.str_at(&["os", "id"]) == Some(RAKUOS) {
-                self.ostree_crypttab_problems();
-                self.notes.push("RakuOS with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot with a passphrase by the image's own initramfs, which finds it by the boot entries' rd.luks.name=; nothing is remade".into());
+                // (What isn't restored: crate::rakuos::refusals.)
+                if any_content(self.layout, "crypto_LUKS") {
+                    self.notes.push("RakuOS with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot with a passphrase by the image's own initramfs, which finds it by the boot entries' rd.luks.name=; nothing is remade".into());
+                }
             } else {
                 self.problems.push("ostree with LUKS isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs), or RakuOS, whose passphrase installs are restored: here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
             }
@@ -495,7 +544,10 @@ impl Builder<'_> {
     /// (`crypttab_spec_kept`): the image's crypttab
     /// names it as the source's hardware had it.
     fn ostree_luks_problems(&mut self) {
-        self.ostree_crypttab_problems();
+        if let Some((file, ..)) = self.layout.encrypt_hook_key() {
+            self.problems.push(format!("ostree: mkinitcpio's encrypt hook opens the root container with {file} (FILES=); on ostree only a passphrase is restored: the boot stage adds no keyslot for it"));
+        }
+        self.problems.extend(crypttab_problems(&self.layout.v));
         for c in all_devices(&self.layout.v)
             .filter_map(|x| x.get("content"))
             .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
@@ -524,54 +576,6 @@ impl Builder<'_> {
             self.problems.push("ostree with LUKS: no cryptsetup-initramfs among the packages, so the restored initramfs has no cryptroot bko-holt knows to unlock the container with".into());
         }
         self.notes.push("ostree with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot by the initramfs restored as it was (initramfs-tools' cryptroot, with its crypttab and any keyscript inside it); nothing is remade".into());
-    }
-
-    /// What of `ostree_luks_problems` crypttab and mkinitcpio's hook ask for,
-    /// on `RakuOS` too.
-    fn ostree_crypttab_problems(&mut self) {
-        if let Some((file, ..)) = self.layout.encrypt_hook_key() {
-            self.problems.push(format!("ostree: mkinitcpio's encrypt hook opens the root container with {file} (FILES=); on ostree only a passphrase is restored: the boot stage adds no keyslot for it"));
-        }
-        let lvs = lv_paths(self.layout);
-        for e in self.layout.arr(&["storage", "crypttab"]).to_vec() {
-            let name = e
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("?")
-                .to_string();
-            let spec = e.get("device").and_then(Value::as_str).unwrap_or("");
-            if !crypttab_spec_kept(spec, &lvs) {
-                self.problems.push(format!(
-                    "ostree: crypttab's {name} names its device as {spec:?}; on ostree the initramfs's crypttab comes back as it was, so only a name the restore keeps (UUID=, PARTUUID=, PARTLABEL=, LABEL= or a logical volume's path) is restored: a device path names the source's hardware"
-                ));
-            }
-            if let Some(k) = e
-                .get("key_file")
-                .and_then(Value::as_str)
-                .filter(|k| !matches!(*k, "none" | "-" | ""))
-            {
-                self.problems.push(format!(
-                    "ostree: crypttab's {name} opens with the key file {k:?}; on ostree only a passphrase (key field none) is restored: the boot stage adds no keyslot for a key file, which is in a deployment's etc, not at its path in the restored tree"
-                ));
-            }
-            let opts: Vec<String> = e
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            if let Some(o) = opts.iter().find(|o| {
-                ["tpm2-device", "fido2-device", "pkcs11-uri"]
-                    .iter()
-                    .any(|k| o.split('=').next() == Some(*k))
-            }) {
-                self.problems.push(format!(
-                    "ostree: crypttab's {name} has {o}; a token's unlocking on ostree is untested"
-                ));
-            }
-        }
     }
 
     /// initramfs-tools' MODULES=dep on an ostree system that makes its own

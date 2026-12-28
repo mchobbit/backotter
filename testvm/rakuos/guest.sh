@@ -26,7 +26,22 @@ PACKAGES=/etc/bko-layer-packages       # "name command" lines
 JOBS=(rakuos-setup.service rakuos-bootloader-update.service rakuos-rescue-entries.service
     rakuos-kernel-select-sync.service rakuos-os-entries.service)
 ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
-x() { echo "+ $*"; "$@" 2>&1; }
+x() {
+    local s=0
+    echo "+ $*"
+    "$@" 2>&1 || { s=$?; echo "BKO exit $s"; }
+    return $s
+}
+# What a step mounts goes again however the step ends: on the build host, vm-umount doesn't know it.
+own_mount=""
+unmount() {
+    [[ -n $own_mount ]] || return 0
+    ! mountpoint -q "$own_mount" || umount "$own_mount" || return
+    rmdir "$own_mount"
+    own_mount=""
+}
+trap unmount EXIT
+trap 'exit 1' HUP INT PIPE TERM
 row() { echo; echo "=== $*"; }
 deployments() { ostree admin status | grep -E '^[* ] [^ ]+ [0-9a-f]{64}\.[0-9]+'; }
 prop() { systemctl show -p "$2" --value "$1"; }
@@ -75,12 +90,16 @@ esp_of() {   # DEVICE: the EFI partitions of its disk
     lsblk -nrpo NAME,PARTTYPE "$d" | awk -v t=$ESP_TYPE 'tolower($2) == t { print $1 }'
 }
 subvolumes() {   # DEVICE: @home and @snapshots, from the top level
-    local t; t=$(mktemp -d /run/bko-top.XXXXXX)
-    mount -o ro,subvolid=5 "$1" "$t" || { rmdir "$t"; return; }
+    local t s; t=$(mktemp -d /run/bko-top.XXXXXX)
+    own_mount=$t
+    mount -o ro,subvolid=5 "$1" "$t" || { unmount; return; }
     x ls -la "$t"
     x btrfs subvolume list "$t"
-    for s in @home @snapshots; do echo "BKO $s: $(find "$t/$s" -mindepth 1 2>/dev/null | wc -l) things in it"; done
-    umount "$t"; rmdir "$t"
+    for s in @home @snapshots; do
+        if [[ -d $t/$s ]]; then echo "BKO $s: $(find "$t/$s" -mindepth 1 | wc -l) things in it"
+        else echo "BKO $s: absent"; fi
+    done
+    unmount
 }
 esp_facts() {   # its mount point
     x find "$1" -type f
@@ -217,20 +236,23 @@ facts-copy)
     b=$(root_device /boot) r=$(root_device /sysroot)
     row "A3 M1's command, as printed"; e=$(esp_of "$b")
     [[ $(wc -l <<<"$e") == 1 && -b $e ]] || echo "not one EFI partition: $e"
-    x mount -o ro,umask=0077 "$e" /boot/efi && { x findmnt /boot/efi; row "A5 the EFI partition"; esp_facts /boot/efi; x umount /boot/efi; }
+    x mount -o ro,umask=0077 "$e" /boot/efi || echo "FAILED: M1's command"
+    mountpoint -q /boot/efi && { x findmnt /boot/efi; row "A5 the EFI partition"; esp_facts /boot/efi; x umount /boot/efi; }
     row "A15 @home and @snapshots"; subvolumes "$r"
     row "A2 boot entries after kernel-select set ac"
-    x /usr/libexec/rakuos/kernel-select set ac; entries /boot/loader/entries
+    x /usr/libexec/rakuos/kernel-select set ac || echo "FAILED: kernel-select set ac"
+    entries /boot/loader/entries
     if [[ $arg == luks ]]; then
         row "A11 TPM2 tokens: two added, then wiped"
         umask 077; cat >/run/bko-key
         l=$(luks_of "$r")
         # RakuOS enrols PCR 7; the same PCRs twice would be refused as already there
         for pcrs in 7 0+7; do
-            x systemd-cryptenroll --unlock-key-file=/run/bko-key --tpm2-device=auto --tpm2-pcrs=$pcrs "$l" </dev/null
+            x systemd-cryptenroll --unlock-key-file=/run/bko-key --tpm2-device=auto --tpm2-pcrs=$pcrs "$l" </dev/null ||
+                echo "FAILED: a TPM2 token for PCRs $pcrs"
         done
         x cryptsetup luksDump "$l"
-        x systemd-cryptenroll --wipe-slot=tpm2 "$l" </dev/null
+        x systemd-cryptenroll --wipe-slot=tpm2 "$l" </dev/null || echo "FAILED: --wipe-slot=tpm2"
         x cryptsetup luksDump "$l"
         echo "BKO tokens left: $(cryptsetup luksDump --dump-json-metadata "$l" | python3 -c 'import json, sys; print(json.load(sys.stdin)["tokens"])')"
         if cryptsetup open --test-passphrase --key-file=/run/bko-key "$l"; then echo "BKO the passphrase still opens it"
@@ -250,9 +272,10 @@ offline)
     row "A3 the directory /boot/efi"; x ls -lan "$arg/boot/efi"
     row "A5 the EFI partition"; x blkid "$(root_device "$arg/boot")"
     t=$(mktemp -d /run/bko-esp.XXXXXX)
+    own_mount=$t
     e=$(esp_of "$r")
-    if mount -o ro "$e" "$t"; then esp_facts "$t"; umount "$t"; else echo "could not mount '$e'"; fi
-    rmdir "$t"
+    if mount -o ro "$e" "$t"; then esp_facts "$t"; else echo "could not mount '$e'"; fi
+    unmount
     row "A6 the container"; l=$(luks_of "$r")
     if [[ -n $l ]]; then x cryptsetup luksDump "$l"; else echo "no LUKS"; fi
     x ls -la "$arg/etc/crypttab" "$arg"/ostree/deploy/*/deploy/*/etc/crypttab

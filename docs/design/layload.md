@@ -622,7 +622,9 @@ live on.
   thin LV the dump shows to have nothing in it are made empty.
   An LV that was active and holds a closed LUKS container, a PV of no volume
   group in the dump, or a member of no md array in it, gets a note: nothing
-  is made on it and its content doesn't come back (`closed_lv_note`).
+  is made on it and nothing puts its content back (`closed_lv_note`).  Since
+  2026-12-28 a restore in place over the LUKS container or the md member is
+  refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its

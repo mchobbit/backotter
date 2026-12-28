@@ -1215,7 +1215,8 @@ pub struct Built {
     pub unbacked: Vec<super::unbacked::Unbacked>,
     /// The containers (source names) the dump found closed, which load
     /// makes nothing on (load/unbacked.rs `closed_container`: crypto-1's
-    /// LUKS, an md member of no running array).  The plan checks whether a
+    /// LUKS, an md member of no running array), and the md arrays with
+    /// `lost_md_partitions`.  The plan checks whether a
     /// target the partition stage wipes holds one as the dump found it
     /// (`only_copy_problems`).  Those beside an own tree are in `unbacked`
     /// (load/apart.rs).
@@ -1551,7 +1552,7 @@ fn nobara_updater_snapshot<'a>(
 
 /// `.nobara-updater/JOB/NAME` split: JOB a nobara-updater job ID (32
 /// lowercase hex digits), NAME a single name.
-fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
     let (job, name) = path.strip_prefix(".nobara-updater/")?.split_once('/')?;
     let hex = job.len() == 32 && job.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     (hex && !name.contains('/')).then_some((job, name))
@@ -5603,9 +5604,13 @@ impl Builder<'_> {
         }
         if !rest.is_empty() {
             self.notes.push(format!(
-                "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so {} won't come back (nothing mounts a filesystem from them, and the backup doesn't have them)",
+                "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so it doesn't make {} again (nothing mounts a filesystem from them, and the backup doesn't have them); on the source's own disks they may still be there afterwards, but don't count on that",
                 rest.join(", ")
             ));
+        }
+        // (Refused where a target holds them: `closed_problems`.)
+        if !super::unbacked::lost_md_partitions(l, name).is_empty() {
+            self.closed.push(name.to_string());
         }
     }
 
@@ -11057,8 +11062,8 @@ impl Builder<'_> {
             // its own path inside /, which load mounts nowhere:
             // load/unlisted.rs), nor one that holds subvolumes the backup
             // has (openSUSE's @, all of whose content is @/home, @/var...;
-            // a container with files of its own besides is left out too,
-            // since the layout doesn't tell), nor that of a line that
+            // one with files of its own besides is said where the dump
+            // knows of them, `has_files`), nor that of a line that
             // isn't mounted, whose own note says it's made empty
             // (`line_unmounted`).
             let read: BTreeSet<String> = self
@@ -11069,14 +11074,18 @@ impl Builder<'_> {
                 .filter_map(|e| crate::covered::source_subvol(&self.layout.v, e))
                 .collect();
             let backed = |p: &str| !unbacked(p, &mounts, &others) || read.contains(p);
+            // (One that holds such others, only where the dump knows of files in it.)
+            let lost = devs.iter().next().map(|d| self.lost_subvolumes(d));
+            let lost = lost.unwrap_or_default();
             let empty: Vec<String> = subs
                 .iter()
                 .filter(|x| !backed(&x.path))
                 .filter(|x| {
                     let inner = format!("{}/", x.path);
-                    !subs
-                        .iter()
-                        .any(|y| y.path.starts_with(&inner) && backed(&y.path))
+                    lost.contains(&x.path)
+                        || !subs
+                            .iter()
+                            .any(|y| y.path.starts_with(&inner) && backed(&y.path))
                 })
                 .filter(|x| !unmounted.iter().any(|u| u.subvol == x.path))
                 .map(
@@ -12867,6 +12876,14 @@ impl Builder<'_> {
             bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
+        // FreeBSD's UFS journals, each its new file system's own.
+        let journals = crate::other::freebsd::journal_paths(&self.layout.v);
+        let journals_any = !journals.is_empty();
+        bko_globs.extend(
+            journals
+                .iter()
+                .map(|p| format!("!{}", super::shared::glob_literal(p))),
+        );
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
         // A filesystem's second mount point (load/unlisted.rs), and what was
@@ -13069,6 +13086,13 @@ impl Builder<'_> {
             };
             let why = if self.btrfs.values().any(|p| !p.filled.is_empty()) {
                 format!("{why}; and what the mounted snapshots have that are filled after it")
+            } else {
+                why
+            };
+            let why = if journals_any {
+                format!(
+                    "{why}; and the journals of the source's UFS file systems (.sujournal): newfs made new ones, which the kernel writes to from the mount on"
+                )
             } else {
                 why
             };

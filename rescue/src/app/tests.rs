@@ -3796,6 +3796,14 @@ fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
             change: comes_without,
             golden: None,
         },
+        // A btrfs with a subvolume that was mounted nowhere.
+        Case {
+            problem: Some(|p| only_copy_as(p, "part", Some("mount its subvolume @old"), "its subvolume @old was mounted nowhere when the dump was made, so no backup of files has the files in it: this is their only copy")),
+            title: part,
+            says: ["only part of it was mounted.  This is the only copy of the files the backup doesn't have.", "mount its subvolume @old, then back up again, or copy off what it holds.", without],
+            change: comes_without,
+            golden: None,
+        },
         // No simple way to have it in the next backup.
         Case {
             problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),
@@ -3911,6 +3919,40 @@ fn an_only_copy_of_several_lvs_asks_about_each() {
         assert!(q.contains("pve/vm-100-disk-0 (ext4) is on") && q.contains("or one that an earlier restore made, empty.") && q.contains("Enter: No | Esc: no"), "{q}");
         if yes == 0 {
             ui.golden("Problem: the plan has a problem", 0, "help-only-copy-lvs");
+        }
+    }
+}
+
+/// An md array with a partition that nothing mounted (`partitions`), and a closed
+/// container on an LV (2026-12-28): each is asked about by its name, and a yes
+/// accepts it.  The array's question names the partition and not that the array
+/// was mounted nowhere, which another partition of it may have been.
+#[test]
+fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
+    let md = r#"{"code": "only_copy", "text": "md0: its partition md0p2 (ext4) was mounted nowhere", "dev": "md0", "target": "sdb", "type": "", "mount": "", "container": "linux_raid_member", "container_at": "sdb1", "partitions": ["md0p2 (ext4)"]}"#;
+    let unread = md.replace(r#""container_at": "sdb1""#, r#""unread": "sdb1 can't be read at byte 0""#);
+    let lv = r#"{"code": "only_copy", "text": "nas/vault: its LUKS container is on /dev/sdb1", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "", "why": "unmounted", "way": "open it (cryptsetup open) and mount it", "undated": true}"#;
+    let part = "Erase what the backup lacks?";
+    let its = "Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.";
+    for (json, dev, title, says) in [
+        (md, "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
+        (&unread, "md0", part, [its, "It isn't known whether md0 is still on", "Restore md0 without it?"]),
+        (lv, "nas/vault", "Erase its only copy?", ["nas/vault (crypto_LUKS) is on", "or one that an earlier restore made, empty.", "Erase nas/vault and restore it empty?"]),
+    ] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let q = one_spaced(&ui.flat(title, 0));
+            for s in says {
+                assert!(q.contains(s), "{s:?}: {q}");
+            }
+            assert!(q.contains("Enter: No | Esc: no") && !q.contains("md0 was mounted nowhere"), "{q}");
+            let accepted = if yes { vec![dev] } else { vec![] };
+            assert_eq!(t.app.accept_empty, accepted);
+            assert_eq!(t.app.accept_empty_part, if dev == "md0" { accepted } else { vec![] });
         }
     }
 }

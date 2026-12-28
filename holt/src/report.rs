@@ -14,7 +14,7 @@ use crate::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-mod btrfs;
+pub(crate) mod btrfs;
 mod sources;
 mod zfs;
 
@@ -4952,6 +4952,9 @@ pub fn build_with(
     idle_pool_warnings(sys, None, &out);
     crate::covered::warn(sys, &mountinfo, &layout_mounts, &own_places, &mut out);
     for w in crate::covered::part_warnings(&out) {
+        sys.warn(w);
+    }
+    for w in crate::covered::subvolume_warnings(&out) {
         sys.warn(w);
     }
     out.put("warnings", sys.warnings());

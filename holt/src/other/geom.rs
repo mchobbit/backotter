@@ -901,7 +901,8 @@ mod tests {
             {"target": "/a", "device": "da0", "source": "/dev/da0", "fstype": "msdosfs"}"#;
         let v = storage(hid);
         let all: Vec<(String, bool)> = unmounted(&v).into_iter().map(|u| (u.dev, u.covered)).collect();
-        assert_eq!(all, [("ada0p3".to_string(), true), ("ada0p6".to_string(), false), ("ada0p7".to_string(), false)]);
+        let want = [("ada0p3", true), ("ada0p5", false), ("ada0p6", false), ("ada0p7", false)];
+        assert_eq!(all, want.map(|(d, c)| (d.to_string(), c)));
     }
 
     /// Bsd-night U: the installer's fstab, restored from SATA to NVMe.

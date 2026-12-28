@@ -591,7 +591,7 @@ body_t2_corpus() {
     # shellcheck source=../hosts.sh
     . "$TREE/testvm/hosts.sh" && hosts_rust_env "$(hostname -s)" 2>/dev/null
     [[ ${RUSTUP_HOME:-} == /* && ${CARGO_HOME:-} == /* ]] || { echo "no rustup_home and cargo_home in hosts.json's row" | tee -a "$df"; return 1; }
-    local tc=${HOLT_RUST_TOOLCHAIN:-1.94.1} cargo=$HOME/.cargo/bin/cargo rustup=$HOME/.cargo/bin/rustup
+    local tc=${HOLT_RUST_TOOLCHAIN:-1.95.0} cargo=$HOME/.cargo/bin/cargo rustup=$HOME/.cargo/bin/rustup
     [[ -x $cargo && -x $rustup ]] || { echo "no rustup in ~/.cargo/bin for Rust $tc" | tee -a "$df"; return 1; }
     export RUSTUP_TOOLCHAIN=$tc RUSTUP_AUTO_INSTALL=0 PATH=$HOME/.cargo/bin:$PATH
     "$rustup" run "$tc" rustc -V || { echo "no Rust $tc in $RUSTUP_HOME (HOLT_RUST_TOOLCHAIN)" | tee -a "$df"; return 1; }
@@ -714,7 +714,7 @@ plan() {
                            echo "   run $FROM_RUN's 1ARM results: $d/out/holt ($(ls -d "$d"/out/holt/*/ 2>/dev/null | wc -l) reports, $(grep -lx 'RESULT: PASS' "$d"/out/holt/*/report.txt 2>/dev/null | wc -l) PASS), $HT_RECORDS/a6-$FROM_RUN ($( [[ -d $HT_RECORDS/a6-$FROM_RUN ]] && echo there || echo MISSING))"
                        fi
                        echo "   for each 1ARM PASS: collect-dumps.sh --hosts bigfoot --records $RUN/t2/records (a6-${FROM_RUN:-$STAMP} only) --out $RUN/t2/h1-raw (raw, 0700, never fetched);"
-                       echo "   hosts_rust_env; RUSTUP_TOOLCHAIN=${HOLT_RUST_TOOLCHAIN:-1.94.1} ~/.cargo/bin/cargo (rustup's) test --offline --test corpus_build -- --ignored; BKO_HOLT_GOLDEN=bless ... --test golden_plans; collect-dumps.sh --scan;"
+                       echo "   hosts_rust_env; RUSTUP_TOOLCHAIN=${HOLT_RUST_TOOLCHAIN:-1.95.0} ~/.cargo/bin/cargo (rustup's) test --offline --test corpus_build -- --ignored; BKO_HOLT_GOLDEN=bless ... --test golden_plans; collect-dumps.sh --scan;"
                        echo "   -> $OUT/t2/corpus-arm64.patch" ;;
             t2:limits) echo "   the checks' LIMIT lines against stic/limits.json -> $OUT/t2/limits-candidates.json; stage times -> estimates-candidates.tsv" ;;
             final) echo "   sha256 of the guests and the image again (must be unchanged); no QEMU, pool or mount of this run left" ;;

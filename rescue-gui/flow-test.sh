@@ -45,6 +45,7 @@ rc=0
 ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:flow-$tag ./cmp-run.sh --reserve 6 4 sh -c '
     set -e
     export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=$ram/target
+    export RUSTUP_TOOLCHAIN=${HOLT_RUST_TOOLCHAIN:-1.95.0} RUSTUP_AUTO_INSTALL=0
     mkdir -p $ram
     (cd ~/$wt/rescue && cargo build --locked --offline) > $ram/build.log 2>&1 || {
         tail -40 $ram/build.log; exit 1; }

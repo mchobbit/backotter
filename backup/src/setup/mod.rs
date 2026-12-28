@@ -81,7 +81,7 @@ pub const HINT_WARNING: &str = "A password hint, if you want one: bko-rescue sho
 
 /// What setup asks of the machine, beyond a run's `Host`.
 pub trait SetupHost: Host {
-    /// Itself as a run's `Host` (no trait upcasting before Rust 1.86).
+    /// Itself as a run's `Host` (from when the floor was below 1.86, the first Rust with trait upcasting).
     fn host(&mut self) -> &mut dyn Host;
     /// The machine's mounts, fstab, block devices and disks
     /// (tree/others.rs's facts, gathered as a run gathers them).

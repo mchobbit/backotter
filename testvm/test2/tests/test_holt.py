@@ -2493,6 +2493,25 @@ vm_boot() {
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
 
 
+# --- build-holt.sh: Haiku's Rust is older than our rust-version ------------------------------------
+
+class BuildHoltHaikuFloor(unittest.TestCase):
+    """Haiku's packaged Rust is 1.94.1 and our rust-version 1.95: cargo gets --ignore-rust-version in
+    Haiku's guest, for both programs, and in no other platform's."""
+
+    def test_haiku_alone(self):
+        with open(os.path.join(WT, "testvm", "holttest1d", "build-holt.sh"), encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'^no_floor=\n.*no_floor=.*$', text, re.M)
+        self.assertIsNotNone(m, "build-holt.sh sets no_floor")
+        for plat, want in (("haiku", " --ignore-rust-version"), ("freebsd", ""), ("illumos", "")):
+            p = subprocess.run(["bash", "-euc", m.group(0) + '\nprintf %s "$no_floor"'], capture_output=True, text=True,
+                               env=dict(os.environ, PLATFORM=plat), timeout=10)
+            self.assertEqual((p.returncode, p.stdout), (0, want), plat)
+        for d in ("/tmp/rescue/rescue", "/tmp/holt"):
+            self.assertIn(f"cd {d} && cargo build --release --offline$no_floor 2>&1", text)
+
+
 # --- build-holt.sh: illumos's VM build needs no libgcc_s ------------------------------------------
 
 class BuildHoltNoLibgccS(unittest.TestCase):

@@ -29,8 +29,8 @@ still run there, no reboot seen; a slow layer's host-lost result stops nothing, 
 of the calling family starts), a slow one stop-starts.
 
     gate:holt          holt-test.sh under cmp-run.sh --reserve 7 4, in RAM, every cargo step
-                       on one pinned rustup toolchain (HOLT_RUST_TOOLCHAIN, 1.94.1): msrv
-                       (cargo +1.85.1 check --lib --bins, holt/Cargo.toml's rust-version),
+                       on one pinned rustup toolchain (HOLT_RUST_TOOLCHAIN, 1.95.0): msrv
+                       (cargo check --lib --bins on HOLT_MSRV_TOOLCHAIN, holt/Cargo.toml's rust-version),
                        cargo test (--skip golden_), the golden plans in report mode (diff.json goes
                        into extra.plan_diff; a DIFF passes, R23) with their invariants, and
                        redact_dumps over the corpus (and over a host input h1-raw, when the

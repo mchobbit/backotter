@@ -32,18 +32,24 @@
 # Toolchains: every cargo step runs on one pinned rustup toolchain, the same
 # on every host whatever its rustup default (cargo +TOOLCHAIN, with
 # RUSTUP_AUTO_INSTALL=0):
-#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.94.1, the same literal
+#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.95.0, the same literal
 #                        as testvm/holt-warm's and testvm/holttest1d/build-holt.sh's
 #                        HOLT_RUST_TOOLCHAIN default: change them together)
-#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.85.1); its rustc's
+#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.95.0); its rustc's
 #                        major.minor must be holt/Cargo.toml's rust-version
 #                        (and holt/clippy.toml's msrv): a bump of one without
 #                        the other refuses
+#   Both are 1.95.0 now, so the msrv step proves nothing more than cargo-test
+#   does.  It counts again once HOLT_RUST_TOOLCHAIN moves on alone.  A new
+#   floor moves together: rust-version (holt, rescue, backup, mondo,
+#   testvm/og2/targets), clippy's msrv (their clippy.toml files and
+#   testvm/audit/rust/holt-lints.txt), HOLT_MSRV_TOOLCHAIN (here and in
+#   rescue-test.sh) and FLOOR (testvm/audit/rust-lint-host.sh, audit-hosts.py).
 #
 # Steps, each with its exit and seconds in steps.tsv (STEP RC SECS NOTE):
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
 #                  and binaries (not the tests) still build on holt's declared
-#                  rust-version (Debian trixie's rustc 1.85, distro builds)
+#                  rust-version
 #   cargo-test     BKO_HOLT_NEED_SPEC=1 cargo test --locked --offline
 #                  --no-fail-fast -- --skip golden_  (every target, also after
 #                  one that failed; the golden plans' tests are the next
@@ -98,8 +104,8 @@ holt=$(cd "$holt" && pwd)
 [[ -z $raw || ! -d $raw ]] || raw=$(cd "$raw" && pwd)
 
 # The toolchains: rustup's, pinned, never the host's default nor another cargo.
-tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}
-msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.85.1}
+tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}
+msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
 [[ -x $cargo ]] || cargo=$(command -v cargo) || die "no cargo (~/.cargo/bin/cargo, CARGO)"
 rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc

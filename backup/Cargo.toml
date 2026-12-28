@@ -2,7 +2,7 @@
 name = "bko-backup"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "Back up the running Linux system with rustic-bko, its disk layout in each snapshot, for bko-rescue to restore"
 license = "GPL-3.0-or-later"
 publish = false
@@ -75,6 +75,12 @@ pedantic = { level = "warn", priority = -1 }
 must_use_candidate = "allow"
 module_name_repetitions = "allow"
 similar_names = "allow"
+# These ask for what the floor has only had since it went from 1.85 to 1.95: let chains for
+# nested ifs, Duration::from_mins() for `from_secs(600)`, and OsStr's display() for a path's
+# `{:?}`.  The older forms are fine here.
+collapsible_if = "allow"
+duration_suboptimal_units = "allow"
+unnecessary_debug_formatting = "allow"
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 dbg_macro = "warn"

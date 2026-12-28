@@ -86,7 +86,7 @@ class Inputs(unittest.TestCase):
         # every terminal test can run to its own limit within the layer's, the cargo steps beside them
         step_s = int(re.search(r"RESCUE_STEP_S:-(\d+)\}", tg.read_file(Script.SCRIPT)).group(1))
         self.assertGreaterEqual(self.entry["timeout_s"], len(judge.TERMINAL) * step_s + 900)
-        self.assertEqual(gate.needed_inputs(self.entry), [tg.HOLT_TC_RUSTC, tg.HOLT_MSRV_RUSTC])
+        self.assertEqual(gate.needed_inputs(self.entry), [tg.HOLT_TC_RUSTC])
         self.assertIn("rescue", gate.FAST_ORDER)
         # GateTest2's alone (and SweepTest2's, whose gate part is GateTest2's layers)
         self.assertIn("rescue", gate.family_layers("gate")["fast"])
@@ -482,10 +482,10 @@ class Runner(unittest.TestCase):
         self.assertFalse([c for c in io.calls if c[0] == "start"])
 
     def test_a_refusal_is_harness(self):
-        env, _ = tg.env_with(RescueIO({"job.log": "rescue-test: no Rust 1.94.1\n"}), ["gate:rescue"])
+        env, _ = tg.env_with(RescueIO({"job.log": "rescue-test: no Rust 1.95.0\n"}), ["gate:rescue"])
         r = gate.run_layers(None, ["rescue"], "fast", env=env)
         self.assertEqual(r["cells"][0]["verdict"], "HARNESS")
-        self.assertIn("no Rust 1.94.1", r["cells"][0]["fails"][0])
+        self.assertIn("no Rust 1.95.0", r["cells"][0]["fails"][0])
 
     def test_the_report_shows_what_was_left_out(self):
         f = run_files()
@@ -541,7 +541,7 @@ class Script(unittest.TestCase):
         world.write(self.bin, "mountpoint", "#!/bin/bash\nexit 0\n", 0o755)
         world.write(self.bin, "timeout", "#!/bin/bash\n[[ $1 == -k ]] && shift 2\nshift\nexec \"$@\"\n", 0o755)
         self.top = os.path.join(self.d, "copy")
-        world.write(self.top, "rescue/Cargo.toml", tg.HOLT_TOML % "1.85")
+        world.write(self.top, "rescue/Cargo.toml", tg.HOLT_TOML % "1.95")
         world.write(self.top, "rescue/T2-COMMIT", "c" * 40 + "\n")
         for t in judge.TERMINAL:
             world.write(self.top, f"testvm/rescue/{t}.py", FAKE_TERMINAL)
@@ -552,7 +552,7 @@ class Script(unittest.TestCase):
         world.write(self.top, "testvm/test2/gate/rescue-test.sh", text, 0o755)
         self.log, self.out = os.path.join(self.d, "calls.log"), os.path.join(self.d, "out")
 
-    def sh(self, *args, script=None, tcs="1.94.1 1.85.1", **env):
+    def sh(self, *args, script=None, tcs="1.95.0", **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("HOLT_", "RUSTUP_", "CARGO", "BKO_RESCUE", "RESCUE_"))}
         e.update(CARGO=os.path.join(self.bin, "cargo"), PATH=self.bin + os.pathsep + os.environ["PATH"], FAKE_TCS=tcs,
                  FAKE_LOG=self.log, FAKE_DEFAULT="1.85.1", FAKE_TEST_LOG=os.path.join(FX, "cargo-test.log"), **env)
@@ -567,12 +567,13 @@ class Script(unittest.TestCase):
         return judge.rescue_outcome(gate.parse_steps(f["steps.tsv"]), f, gate.parse_kv(f["info.txt"])), f
 
     def test_a_whole_run(self):
-        o, f = self.run_it(BKO_RESCUE_GOLDEN="bless", BKO_RESCUE_FUZZ="1")
+        # A pin newer than the rust-version, so that each step's toolchain shows.
+        o, f = self.run_it(BKO_RESCUE_GOLDEN="bless", BKO_RESCUE_FUZZ="1", tcs="1.96.0 1.95.0", HOLT_RUST_TOOLCHAIN="1.96.0")
         self.assertEqual((o.verdict, o.fails), ("PASS", []))
         self.assertEqual([l.split("\t")[0] for l in f["steps.tsv"].splitlines()], list(judge.STEPS))
         calls = tg.read_file(self.log).splitlines()
-        want = ["1.85.1 check --locked --offline --lib --bins", "1.94.1 test --locked --offline --no-fail-fast",
-                "1.94.1 build --locked --offline"]
+        want = ["1.95.0 check --locked --offline --lib --bins", "1.96.0 test --locked --offline --no-fail-fast",
+                "1.96.0 build --locked --offline"]
         self.assertEqual([c.split(" in ")[0] for c in calls], want)
         # the caller's golden mode and fuzz count reach no step; TMPDIR is a short link into the RAM
         # directory (at most 10 characters, which a screen of the app's tests has room for), gone since
@@ -582,7 +583,7 @@ class Script(unittest.TestCase):
         self.assertLessEqual(len(re.search(r"mktemp -u (/tmp/r\w+)\)", tg.read_file(self.SCRIPT)).group(1)), 10)
         self.assertEqual([n for n in os.listdir(self.d) if re.fullmatch(r"r\w{3}", n)], [])
         info = gate.parse_kv(f["info.txt"])
-        self.assertEqual((info["commit"], info["toolchain"], info["msrv_toolchain"]), ("c" * 40, "1.94.1", "1.85.1"))
+        self.assertEqual((info["commit"], info["toolchain"], info["msrv_toolchain"]), ("c" * 40, "1.96.0", "1.95.0"))
         self.assertGreater(o.ram_peak_kib, 0)
 
     def test_every_step_runs_whatever_the_ones_before_did(self):
@@ -604,17 +605,17 @@ class Script(unittest.TestCase):
         for args, env, want in (
                 ((), {}, "no --out DIR"),
                 (("--check", "--rescue", self.d), {}, "no rescue tree at"),
-                (("--check",), {"tcs": "1.85.1"}, "no Rust 1.94.1 (HOLT_RUST_TOOLCHAIN)"),
-                (("--check",), {"tcs": "1.94.1"}, "no Rust 1.85.1 (HOLT_MSRV_TOOLCHAIN)"),
+                (("--check",), {"tcs": "1.85.1"}, "no Rust 1.95.0 (HOLT_RUST_TOOLCHAIN)"),
+                (("--check",), {"tcs": "1.96.0", "HOLT_RUST_TOOLCHAIN": "1.96.0"}, "no Rust 1.95.0 (HOLT_MSRV_TOOLCHAIN)"),
                 (("--out", self.out, "--ram", self.ram + "/a/b"), {}, "--ram must be one directory name under"),
                 (("--out", self.out, "--ram", "/tmp/x"), {}, "--ram must be one directory name under")):
             r = self.sh(*args, **env)
             self.assertEqual(r.returncode, 2, (args, r.stdout))
             self.assertIn(want, r.stderr)
-        world.write(self.top, "rescue/Cargo.toml", tg.HOLT_TOML % "1.86")
+        world.write(self.top, "rescue/Cargo.toml", tg.HOLT_TOML % "1.96")
         r = self.sh("--check")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("the MSRV toolchain 1.85.1 is Rust 1.85, rescue/Cargo.toml's rust-version is 1.86", r.stderr)
+        self.assertIn("the MSRV toolchain 1.95.0 is Rust 1.95, rescue/Cargo.toml's rust-version is 1.96", r.stderr)
 
     def test_this_trees_rust_version_is_the_default_msrv(self):
         """rescue/Cargo.toml against the script's default MSRV toolchain, and the script's toolchain
@@ -625,7 +626,7 @@ class Script(unittest.TestCase):
         r = self.sh("--check", "--rescue", os.path.dirname(toml), script=self.SCRIPT)
         self.assertEqual(r.returncode, 0, r.stderr)
         text, holt = tg.read_file(self.SCRIPT), tg.read_file(tg.HoltTestScript.SCRIPT)
-        for line in ("tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}", "msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.85.1}"):
+        for line in ("tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}", "msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}"):
             self.assertIn(line, text)
             self.assertIn(line, holt)
 

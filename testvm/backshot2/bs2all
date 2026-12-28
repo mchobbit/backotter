@@ -150,7 +150,7 @@ WEAR_TAG=bs2all:build ~/backotter-work/cmp-run.sh --reserve 6 4 bash -c "
   set -euo pipefail; mkdir -p $B; cd $W
   HOLT_SRC=$W/holt HOLT_OUT=$D/bin.new HOLT_LOGS=$D/build-log HOLT_INFO=$D/bin.new/build.json \
     TMPDIR=$B testvm/holttest1d/build-holt.sh linux
-  cd holt && CARGO_TARGET_DIR=$B/plan RUSTUP_TOOLCHAIN=1.94.1 cargo test --release --no-run --test bs2_plan
+  cd holt && CARGO_TARGET_DIR=$B/plan RUSTUP_TOOLCHAIN=1.95.0 cargo test --release --no-run --test bs2_plan
   cp \"\$(ls -t $B/plan/release/deps/bs2_plan-* | grep -v '\.d\$' | head -1)\" $D/bin.new/bs2_plan
   rm -rf $B"
 # caps (bs2-host caps: bin/caps.json) reads CAPS_SRC's preparation at its current

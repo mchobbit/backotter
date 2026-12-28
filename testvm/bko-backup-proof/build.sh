@@ -18,7 +18,7 @@ HOLT=
 case ${1:-} in "") ;; --holt) HOLT=1 ;; *) die "usage: build.sh [--holt]" ;; esac
 W=$HOME/backotter-work OUT=$WT/proof-bin TRIPLE=x86_64-unknown-linux-gnu
 . "$SRC/testvm/hosts.sh" && hosts_rust_env "$(hostname -s)" 2>/dev/null
-export RUSTUP_AUTO_INSTALL=0 PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.94.1}
+export RUSTUP_AUTO_INSTALL=0 PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.95.0}
 mkdir -p "$OUT" || exit 1
 build() {  # CRATE BIN [CARGO_ARG...]
     local crate=$1 bin=$2; shift 2

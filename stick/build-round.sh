@@ -236,7 +236,7 @@
 #                      a round built with either of the two set to fast.
 #
 # Rust.  The host-side cargo, prep-rustic-src.sh's on every builder and
-# Linux rustic-bko's where that unit is dealt, is rustup's BKO_RUST_TOOLCHAIN (default 1.94.1),
+# Linux rustic-bko's where that unit is dealt, is rustup's BKO_RUST_TOOLCHAIN (default 1.95.0),
 # named in RUSTUP_TOOLCHAIN, never the host's rustup default: a reinstall
 # reset Chopin's default to 1.85.1, which rustic's dependencies are too new
 # for (sysinfo, time and zip need 1.88).  The Linux build also needs its
@@ -400,7 +400,7 @@ want_arch() { [[ ",$arch," == *",$1,"* ]]; }
 want_comp() { [[ -z $only || ",$only," == *",$1,"* ]]; }
 # The host-side Rust, for the builds and for the Mac's capability probe ("Rust"
 # above): rustup's, never the host's default.
-rust_tc=${BKO_RUST_TOOLCHAIN:-1.94.1}
+rust_tc=${BKO_RUST_TOOLCHAIN:-1.95.0}
 # host_lanes NAME: cpu_lanes and guest_lanes, how many rustic builds of each
 # kind the host runs at once: from its class unless the caller says otherwise
 # (BKO_CPU_LANES, BKO_GUEST_LANES).  Needs testvm/hosts.sh.

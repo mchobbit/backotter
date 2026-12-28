@@ -26,7 +26,7 @@ import sys
 
 from . import OG2_DIR, Og2Error, expand, sha256_hex
 
-STABLE = "1.94.1"                         # §7.2: every stable og2 build (og2-fuzz, plants/check-local.sh too)
+STABLE = "1.95.0"                         # §7.2: every stable og2 build (og2-fuzz, plants/check-local.sh too)
 BUILD_TIMEOUT_S = 3600
 RUN_TIMEOUT_S = 300
 

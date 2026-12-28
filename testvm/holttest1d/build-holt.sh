@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build bko-holt natively for a system other than Linux, in a throwaway copy
 # of a test guest of that system: holt/ has no dependencies, so cargo needs
-# nothing but the guest's Rust (1.85 or later).  Run as m on a test host:
+# nothing but the guest's Rust (1.95 or later; Haiku's 1.94.1: no_floor,
+# below).  Run as m on a test host:
 #
 #   build-holt.sh [--keep] PLATFORM [PORT]
 #   build-holt.sh --reserved RUN PLATFORM     (HoltTest2's: under a reservation of its own)
@@ -23,14 +24,14 @@
 # static before it lands (readelf: no program interpreter, no shared library);
 # one that isn't doesn't land, exit 1, and without readelf (binutils) nothing
 # is built, exit 1.  Linux builds with rustup's HOLT_RUST_TOOLCHAIN
-# (default 1.94.1: the release holt-bin's shipped builds have used), named in
+# (default 1.95.0, the oldest Rust that holt/ takes: its rust-version), named in
 # RUSTUP_TOOLCHAIN, never the host's rustup default, which a reinstall can
 # change unseen (Chopin's went from 1.94.1 to 1.85.1), so that every build
 # uses the same Rust.  It needs that toolchain and its
 # x86_64-unknown-linux-gnu std (linux-arm64: aarch64-unknown-linux-gnu);
-# missing, it says which rustup command adds it and installs nothing.  CARGO names another cargo (Debian's
-# /usr/bin/cargo, say), used as it is.  The guests build with their own
-# packaged Rust.  The holt/ tree comes from
+# missing, it says which rustup command adds it and installs nothing.
+# CARGO names another cargo (1.95 or later), used as it is.  The guests
+# build with their own packaged Rust.  The holt/ tree comes from
 # ~/backotter-work/holt-src (rsynced there by the caller).  The binary lands
 # in /bkoscratch/holttest1d/bin/PLATFORM/bko-holt (linux: bin/bko-holt),
 # which HoltTest1 tests only when HT_HOLT names it (its default is
@@ -478,7 +479,7 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         cargo=$CARGO
         [[ -x $cargo ]] || { echo "build-holt: no $cargo" >&2; exit 1; }
     else
-        tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}
+        tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}
         cargo=$HOME/.cargo/bin/cargo rustup=$HOME/.cargo/bin/rustup
         [[ -x $cargo && -x $rustup ]] || { echo "build-holt: no rustup in ~/.cargo/bin (https://rustup.rs) for Rust $tc" >&2; exit 1; }
         # rustup's proxies (cargo, and the rustc it runs) take this over the
@@ -639,6 +640,11 @@ else
     boot_build_guest
 fi
 env="PATH=$GUEST_PATH; export PATH"
+# Haiku: HaikuPorts' newest Rust (rust_bin) is 1.94.1, and Haiku has no rustup, so cargo is told
+# not to refuse our rust-version, 1.95.  That works only while holt/ and rescue/ use nothing newer
+# than 1.94.1.  Drop this once haiku6's rust_bin is 1.95 or later.
+no_floor=
+[[ $PLATFORM != haiku ]] || no_floor=" --ignore-rust-version"
 # illumos: libgcc linked statically, so that the binaries need no gcc runtime.  std's unwind
 # crate names -lgcc_s, and omnios60's gcc 15 links it from /usr/gcc/15/lib/amd64 (its runpath),
 # which OpenIndiana 2026.10 lacks, as it lacks /usr/lib/amd64/libgcc_s.so.1 (holt:oi2610:
@@ -698,7 +704,7 @@ if [[ $CRATE == rescue ]]; then
     tar -C "$SRC" --exclude=rescue/target -czf - rescue holt/src/json.rs | T=600 vm_ssh "$clean && cd /tmp/rescue && gzip -dc | tar -xf -"
     [[ -z $code || $(rescue_code "$SRC") == "$code" ]] ||
         { echo "build-holt: $SRC changed while it was copied into the guest: build again" >&2; exit 1; }
-    if ! T=3600 vm_ssh "$env; cd /tmp/rescue/rescue && cargo build --release --offline 2>&1" >"$LOGS/build.log"; then
+    if ! T=3600 vm_ssh "$env; cd /tmp/rescue/rescue && cargo build --release --offline$no_floor 2>&1" >"$LOGS/build.log"; then
         grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
         exit 1
     fi
@@ -724,7 +730,7 @@ fi
 clean='rm -rf /tmp/holt && mkdir /tmp/holt'
 [[ $keep == yes ]] && clean='mkdir -p /tmp/holt && rm -rf /tmp/holt/src /tmp/holt/tests'
 tar -C "$SRC" -czf - Cargo.toml Cargo.lock LICENSE src tests | T=600 vm_ssh "$clean && cd /tmp/holt && gzip -dc | tar -xf -"
-if ! T=3600 vm_ssh "$env; cd /tmp/holt && cargo build --release --offline 2>&1" >"$LOGS/build.log"; then
+if ! T=3600 vm_ssh "$env; cd /tmp/holt && cargo build --release --offline$no_floor 2>&1" >"$LOGS/build.log"; then
     grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
     exit 1
 fi

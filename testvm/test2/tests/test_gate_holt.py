@@ -578,7 +578,7 @@ class Script(unittest.TestCase):
             world.write(self.bin, n, FAKE_CARGO, 0o755)
         world.write(self.bin, "rustup", "#!/bin/bash\nexit 0\n", 0o755)
         world.write(self.bin, "mountpoint", "#!/bin/bash\nexit 0\n", 0o755)
-        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.85", "holt/tests/golden_plans.rs": "",
+        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.95", "holt/tests/golden_plans.rs": "",
                      "holt/tests/corpus/debian12/src.json": "{}", AUDIT_LEDGER: ledger()}.items():
             world.write(self.top, p, t)
         text = tg.read_file(tg.HoltTestScript.SCRIPT)
@@ -620,7 +620,7 @@ class Script(unittest.TestCase):
         self.assertIn("test --locked --offline --no-fail-fast -- --skip golden_ --skip the_spec_lists_every_code SPEC=1 ROOT=unset DUMPS=", calls)
         self.assertEqual(o.extra["skipped"][judge.SPEC_TEST], "its codes have uncommitted edits")
         r = self.sh("--check", "--no-spec", "x")
-        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_ "
+        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.95.0 test --locked --offline --no-fail-fast -- --skip golden_ "
                       "--skip the_spec_lists_every_code\n", r.stdout)
         r = self.sh("--check", "--no-spec")
         self.assertEqual((r.returncode, r.stderr), (2, "holt-test: --no-spec says why\n"))

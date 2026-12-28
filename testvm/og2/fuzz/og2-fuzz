@@ -111,9 +111,9 @@ maxlen() { # libFuzzer's -max_len for TARGET: json and layout 1 MiB (§4.1)
     esac
 }
 
-# Rust 1.94.1 (§7.2; og2lib/local.py stable_env): a build host's default is another version, a controller
+# Rust 1.95.0 (§7.2; og2lib/local.py stable_env): a build host's default is another version, a controller
 # without it uses its own stable, a host job without it is refused
-stable=1.94.1
+stable=1.95.0
 pin_stable() {
     for tc in "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$stable"-*; do
         [ -d "$tc" ] && export RUSTUP_TOOLCHAIN=$stable && return 0

@@ -22,11 +22,12 @@
 # Toolchains: as holt-test.sh's, every cargo step runs on one pinned rustup
 # toolchain, whatever the host's default (cargo +TOOLCHAIN, with
 # RUSTUP_AUTO_INSTALL=0):
-#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.94.1, the literal of
+#   HOLT_RUST_TOOLCHAIN  the steps' toolchain (default 1.95.0, the literal of
 #                        holt-test.sh and of testvm/holttest1d/build-holt.sh,
 #                        which builds the shipped bko-rescue with it: change
 #                        them together)
-#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.85.1); its rustc's
+#   HOLT_MSRV_TOOLCHAIN  the msrv step's toolchain (default 1.95.0, as
+#                        holt-test.sh's: see there); its rustc's
 #                        major.minor must be rescue/Cargo.toml's rust-version
 #
 # Steps, each with its exit and seconds in steps.tsv (STEP RC SECS NOTE), and
@@ -90,8 +91,8 @@ step_s=${RESCUE_STEP_S:-600}
 python=$(python3 -V 2>&1) || die "no python3"
 
 # The toolchains: rustup's, pinned, never the host's default nor another cargo.
-tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}
-msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.85.1}
+tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}
+msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.95.0}
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
 [[ -x $cargo ]] || cargo=$(command -v cargo) || die "no cargo (~/.cargo/bin/cargo, CARGO)"
 rustup=$(dirname "$cargo")/rustup rustc=$(dirname "$cargo")/rustc

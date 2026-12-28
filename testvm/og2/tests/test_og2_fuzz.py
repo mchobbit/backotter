@@ -276,7 +276,7 @@ class HandlerFlow(FuzzBase):
 
 
 class StableToolchain(og2test.Og2Case):
-    """§7.2: every stable build of og2's names Rust 1.94.1, whatever the host's default is."""
+    """§7.2: every stable build of og2's names Rust 1.95.0, whatever the host's default is."""
 
     def test_every_stable_build_is_pinned(self):
         tree = os.path.join(self.tmp, "t")

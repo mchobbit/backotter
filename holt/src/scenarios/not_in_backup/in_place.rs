@@ -605,3 +605,28 @@ fn a_fat_without_a_volume_id_is_asked_about_where_its_place_cannot_be_read() {
         );
     }
 }
+
+/// `--only plan` says what the whole run would be refused for, and fails by it.
+#[test]
+fn only_plan_refuses_what_the_whole_run_would() {
+    use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+    let t = machine("not-in-backup-only-plan", "", "");
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x66, "mine")));
+    let v = run(&t, true, FakeRunner::default());
+    let disks = [("sda", "vdc"), ("sdk", "vdd")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    let all = only_copies(&v, &on, &args, &[]);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(only_copies(&v, &on, &args, &["--only", "plan"]), all);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let plan = [&args[..], &["--only", "plan"]].concat();
+    let (code, text) = load(&v, &on, &plan);
+    assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+    for (t, more) in [
+        (&on, &["--accept-empty", "sdk1"][..]),
+        (&rescue(&["vdc", "vdd"]), &[]),
+    ] {
+        let (code, text) = load(&v, t, &[&plan[..], more].concat());
+        assert_eq!(code, EXIT_OK, "{text}");
+    }
+}

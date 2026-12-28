@@ -1181,11 +1181,17 @@ fn check_listed(
     };
     problems.extend(missing_tools(sys, &built, &scripts));
     // A filesystem mounted nowhere at the dump, its only copy on a target
-    // this run wipes (load/unbacked.rs, audit r2stacks-3).
+    // this run wipes (load/unbacked.rs, audit r2stacks-3).  (`--only plan` says
+    // what the run that it plans is refused for.)
+    let planned = (opts.only == Some(Stage::Plan)).then(|| Options {
+        only: None,
+        ..opts.clone()
+    });
+    let planned = planned.as_ref().unwrap_or(opts);
     let only = super::unbacked::only_copy_problems(
         crate::other::Family::current(),
         layout,
-        opts,
+        planned,
         sys,
         &system,
         &mapping,
@@ -1197,7 +1203,7 @@ fn check_listed(
     problems.extend(super::zfslost::problems(
         crate::other::Family::current(),
         layout,
-        opts,
+        planned,
         sys,
         &system,
         &mapping,

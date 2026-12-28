@@ -3937,6 +3937,24 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     (p, said)
 }
 
+/// Whether PROBLEM is `leaf`'s with a device of pool P that has vanished: that
+/// the layout doesn't know, and that the pool didn't use (by its state, or it
+/// is named by its GUID alone).  One in use that the dump left out has other
+/// words (`unbacked`, `rawvol`).
+pub(crate) fn vanished(p: &Value, problem: &str) -> bool {
+    fn any(v: &Value, name: &str, of: &dyn Fn(&str) -> bool) -> bool {
+        let path = v.get_str("path").unwrap_or(name);
+        let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+        let closed = matches!(v.get_str("state"), Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
+        let here = (guid_only || closed || v.get("not_present").is_some()) && of(path);
+        let kids = v.get("vdevs").and_then(Value::as_object);
+        here || kids.into_iter().flatten().any(|(n, k)| any(k, n, of))
+    }
+    let of = |path: &str| problem.contains(&format!("{VDEV}{path}{UNKNOWN}"));
+    let trees = ["vdevs", "logs", "l2cache", "spares"].map(|k| p.at(&["vdevs", k]).and_then(Value::as_object));
+    trees.into_iter().flatten().flatten().any(|(n, v)| any(v, n, &of))
+}
+
 /// Whether device SRC of layout L, or what GELI on it holds, has a label of
 /// the pool POOL (GUID, where the dump has it).
 fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
@@ -3954,7 +3972,7 @@ fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
 
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
-pub(crate) const UNKNOWN: &str = " isn't a device the layout knows";
+const UNKNOWN: &str = " isn't a device the layout knows";
 pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that

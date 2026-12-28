@@ -398,7 +398,7 @@ fn os(work: &mut Work<'_>, kernel: Option<String>) -> Value {
 
 /// What the user is told of the boot, and one thing to accept.
 fn tell(work: &mut Work<'_>) {
-    let facts = work.facts;
+    // autorewritten
     if !work.uefi {
         if work.family == Family::Debian {
             work.marks.note(
@@ -416,33 +416,15 @@ fn tell(work: &mut Work<'_>) {
             work.marks.note("pmbr_active", text);
         }
     }
-    if facts.names.kept.contains_key("etc/multipath.conf") {
+    if work.facts.names.kept.contains_key("etc/multipath.conf") {
         work.marks.note(
             "multipath_conf",
             "/etc/multipath.conf is there, but no record has a disk on multipath",
         );
     }
-    let selinux = match &facts.selinux {
-        Found::Here(s) => match s.get("SELINUX").map(String::as_str) {
-            Some("enforcing") => Some("SELinux is enforcing"),
-            Some("permissive" | "disabled") => None,
-            _ => Some("SELinux may be enforcing: /etc/selinux/config doesn't say"),
-        },
-        // It is there, so it may be.
-        Found::Bad(_) => Some("SELinux may be enforcing: /etc/selinux/config can't be used"),
-        // All systems of this family have it.
-        Found::Absent if work.family == Family::RedHat => {
-            Some("SELinux may be enforcing: /etc/selinux/config isn't in the backup")
-        }
-        Found::Absent => None,
-    };
-    attributes(work, selinux);
-    let gpt: Vec<&str> = work
-        .disks
-        .iter()
-        .filter(|d| d.gpt)
-        .map(|d| d.name.as_str())
-        .collect();
+    attributes(work);
+    let gpt = work.disks.iter().filter(|d| d.gpt);
+    let gpt: Vec<&str> = gpt.map(|d| d.name.as_str()).collect();
     if !gpt.is_empty() {
         let text = format!(
             "not recorded: the partitions' GUIDs and names on {}, which are new, and their \
@@ -451,12 +433,9 @@ fn tell(work: &mut Work<'_>) {
         );
         work.marks.note("not_recorded", text);
     }
-    let without: Vec<String> = work
-        .contents
-        .iter()
-        .filter(|(_, c)| c.label.is_none() && c.kind != "LVM2_member")
-        .map(|(n, _)| work.called(n))
-        .collect();
+    let contents = work.contents.iter();
+    let without = contents.filter(|(_, c)| c.label.is_none() && c.kind != "LVM2_member");
+    let without: Vec<String> = without.map(|(name, _)| work.called(name)).collect();
     if !without.is_empty() {
         let text = format!(
             "nothing in the backup names a label of {}: if there was one, it is lost",
@@ -466,31 +445,30 @@ fn tell(work: &mut Work<'_>) {
     }
 }
 
-/// What of the files' attributes a backup made without `-z` lacks.  SELINUX:
-/// why their labels are needed.
-fn attributes(work: &mut Work<'_>, selinux: Option<&str>) {
+/// What of the files' attributes a backup made without `-z` lacks.
+fn attributes(work: &mut Work<'_>) {
+    // autorewritten
     let facts = work.facts;
-    let Some(c) = facts.config.here().filter(|c| !c.xattrs) else {
+    let Some(config) = facts.config.here().filter(|c| !c.xattrs) else {
         return;
     };
     // Mondo has star keep them always, in its own sets.
-    let bigs = facts.names.all_bigs();
-    let whose = match (c.star, bigs) {
+    let many = "come back without their SELinux labels";
+    let whose = match (config.star, facts.names.all_bigs()) {
+        (false, _) => Some(("the files".to_string(), many)),
         (true, 0) => None,
-        (true, 1) => Some("the one big file, which Mondo keeps by itself,".to_string()),
-        (true, n) => Some(format!(
-            "the {n} big files, which Mondo keeps by themselves,"
+        (true, 1) => Some((
+            "the one big file, which Mondo keeps by itself,".into(),
+            "comes back without its SELinux label",
         )),
-        (false, _) => Some("the files".into()),
+        (true, n) => {
+            let whose = format!("the {n} big files, which Mondo keeps by themselves,");
+            Some((whose, many))
+        }
     };
-    if let (Some(selinux), Some(whose)) = (selinux, &whose) {
-        let come = if c.star && bigs == 1 {
-            "comes back without its SELinux label"
-        } else {
-            "come back without their SELinux labels"
-        };
+    if let (Some((whose, come_back)), Some(selinux)) = (&whose, selinux(work)) {
         let words = Words {
-            what: format!("{whose} {come}"),
+            what: format!("{whose} {come_back}"),
             why: format!(
                 "the backup was made without Mondo's `-z`, which keeps them, and {selinux}"
             ),
@@ -503,19 +481,37 @@ fn attributes(work: &mut Work<'_>, selinux: Option<&str>) {
         let from = (Whence::Record, "mondorestore.cfg");
         work.marks.left_out("no_labels", Vec::new(), from, words);
     }
-    let lost = if c.acls {
-        "file capabilities and other extended attributes"
-    } else {
-        "ACLs, file capabilities and other extended attributes"
-    };
-    let lost = match whose {
-        Some(whose) => format!("{lost} of {}", whose.trim_end_matches(',')),
+    let lost = match (whose, config.acls) {
+        (Some((whose, _)), acls) => format!(
+            "{}file capabilities and other extended attributes of {}",
+            if acls { "" } else { "ACLs, " },
+            whose.trim_end_matches(',')
+        ),
         // star runs a second time without them.
-        None if !c.acls => "some files' ACLs".into(),
-        None => return,
+        (None, false) => "some files' ACLs".into(),
+        (None, true) => return,
     };
     let text = format!("made without Mondo's `-z`, so not in the backup: {lost}");
     work.marks.note("no_attributes", text);
+}
+
+/// Why the files' labels are needed, if they are.
+fn selinux(work: &Work<'_>) -> Option<&'static str> {
+    // autorewritten
+    match &work.facts.selinux {
+        Found::Here(s) => match s.get("SELINUX").map(String::as_str) {
+            Some("enforcing") => Some("SELinux is enforcing"),
+            Some("permissive" | "disabled") => None,
+            _ => Some("SELinux may be enforcing: /etc/selinux/config doesn't say"),
+        },
+        // It is there, so it may be.
+        Found::Bad(_) => Some("SELinux may be enforcing: /etc/selinux/config can't be used"),
+        // All systems of this family have it.
+        Found::Absent if work.family == Family::RedHat => {
+            Some("SELinux may be enforcing: /etc/selinux/config isn't in the backup")
+        }
+        Found::Absent => None,
+    }
 }
 
 /// `boot.grub`, once it is sure that GRUB 2 is the loader.

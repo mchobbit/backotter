@@ -111,9 +111,9 @@ impl Coded {
     /// MSG, coded CODE: in the dump's warnings and the section's.
     pub(crate) fn warn(&self, sys: &Sys, code: &'static str, msg: String) {
         sys.warn(msg.clone());
-        let mut v = self.0.borrow_mut();
-        if !v.iter().any(|(_, m)| *m == msg) {
-            v.push((code, msg));
+        let mut said = self.0.borrow_mut();
+        if !said.iter().any(|(_, m)| *m == msg) {
+            said.push((code, msg));
         }
     }
 
@@ -159,6 +159,50 @@ impl Fs {
             .set("fstype", self.fstype.clone())
             .set("dm_name", self.dm_name.clone())
             .set("mounted_at", self.mounted_at.clone())
+    }
+}
+
+/// F(BASE) with FS readable at BASE: where the running system mounts it,
+/// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
+/// upgrade is running), removed after, which reads its current state and
+/// writes nothing (`crate::rolog`).  None when it can't be read (not root,
+/// or the mount failed: said; its log needs a replay and no snapshot can
+/// take it: said in SAID, coded `fs_log`).
+fn with_mounted<R>(
+    sys: &Sys,
+    fs: &Fs,
+    may_mount: bool,
+    said: &Coded,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
+    // autorewritten
+    if let Some(at) = &fs.mounted_at {
+        return Some(f(at));
+    }
+    let ty = fs.fstype.as_deref()?;
+    let (label, dev, node) = (&fs.label, &fs.dev, fs.node());
+    // The label goes into a path of dump's run directory ('+' isn't safe there).
+    if !may_mount || !sys.privileged || !safe_name(label, b"-_.") {
+        return None;
+    }
+    // dump's own read-only mount: `/run/bko-holt/abroot-LABEL`.
+    let at = format!("{RUN_DIR}/abroot-{label}");
+    let words = RoMountWords {
+        cant_make: format!("ABRoot: can't make {at} to read {label} ({dev})"),
+        mount_failed: format!(
+            "ABRoot: a read-only mount of {label} ({node}) at {at} failed, so boot.abroot doesn't say what it holds"
+        ),
+        still_mounted: format!(
+            "ABRoot: {label} is still mounted read-only at {at}; `umount {at}` when this dump is done"
+        ),
+    };
+    match crate::rolog::with_ro_mount(sys, ty, &node, dev, &at, &words, f) {
+        Ok(read) => read,
+        Err(why) => {
+            let msg = format!("ABRoot: {label} ({dev}): {why}");
+            said.warn(sys, crate::rolog::FS_LOG, msg);
+            None
+        }
     }
 }
 
@@ -335,51 +379,6 @@ pub(crate) struct Dump {
 /// The note for the `/` entry of `backup_sources`.
 const ROOT_NOTE: &str = "ABRoot's present root: its /etc is an overlay (upper /var/lib/abroot/etc/LABEL), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
 const HINT_NOTE: &str = "not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for an XFS, ext3, ext4 or btrfs: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
-
-/// F(BASE) with FS readable at BASE: where the running system mounts it,
-/// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
-/// upgrade is running), removed after, which reads its current state and
-/// writes nothing (`crate::rolog`).  None when it can't be read (not root,
-/// or the mount failed: said; its log needs a replay and no snapshot can
-/// take it: said in SAID, coded `fs_log`).
-fn with_mounted<R>(
-    sys: &Sys,
-    fs: &Fs,
-    may_mount: bool,
-    said: &Coded,
-    f: impl FnOnce(&str) -> R,
-) -> Option<R> {
-    if let Some(m) = &fs.mounted_at {
-        return Some(f(m));
-    }
-    let ty = fs.fstype.clone()?;
-    // A label safe in a path of dump's run directory ('+' isn't).
-    if !may_mount || !sys.privileged || !safe_name(&fs.label, b"-_.") {
-        return None;
-    }
-    // dump's own read-only mount: `/run/bko-holt/abroot-LABEL`.
-    let at = format!("{RUN_DIR}/abroot-{}", fs.label);
-    let words = RoMountWords {
-        cant_make: format!("ABRoot: can't make {at} to read {} ({})", fs.label, fs.dev),
-        mount_failed: format!(
-            "ABRoot: a read-only mount of {} ({}) at {at} failed, so boot.abroot doesn't say what it holds",
-            fs.label,
-            fs.node()
-        ),
-        still_mounted: format!(
-            "ABRoot: {} is still mounted read-only at {at}; `umount {at}` when this dump is done",
-            fs.label
-        ),
-    };
-    crate::rolog::with_ro_mount(sys, &ty, &fs.node(), &fs.dev, &at, &words, f).unwrap_or_else(|e| {
-        said.warn(
-            sys,
-            crate::rolog::FS_LOG,
-            format!("ABRoot: {} ({}): {e}", fs.label, fs.dev),
-        );
-        None
-    })
-}
 
 /// What `init/LABEL/` holds, read at BASE (init's mount): its files, the
 /// kernel versions, abroot.cfg.

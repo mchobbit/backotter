@@ -24,7 +24,7 @@
 
 use crate::bytes::Sha256;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 
 // A LUKS1 header's fields, by their byte offsets; its numbers are big-endian.
 const MAGIC: &[u8] = b"LUKS\xba\xbe"; // then the version, two bytes
@@ -179,9 +179,10 @@ pub fn redigest(header: &[u8], key: &[u8], iterations: u32) -> Result<Option<Vec
     Ok(Some(new))
 }
 
-/// The volume key in the file named, at most 1024 bytes, read straight into
-/// room made for that much and wiped when it goes: no regrowth leaves a
-/// copy behind (ext-audit 006).
+/// The volume key in the file named, at most 1024 bytes.  It is read
+/// straight into a buffer with room for one byte more, which tells a longer
+/// file, and that is wiped when it goes: no regrowth leaves a copy behind
+/// (ext-audit 006).
 fn read_key(key_file: &str) -> Result<Wiped<Vec<u8>>, String> {
     let mut key = Wiped(Vec::with_capacity(1025));
     std::fs::File::open(key_file)
@@ -193,54 +194,61 @@ fn read_key(key_file: &str) -> Result<Wiped<Vec<u8>>, String> {
     Ok(key)
 }
 
+/// The whole command on one DEV: what was done, or what went wrong.
 fn one(dev: &str, key_file: &str, iterations: u32) -> Result<String, String> {
     let key = read_key(key_file)?;
+    set_iterations(dev, &key.0, iterations)
+        .map(|done| format!("{dev}: {done}"))
+        .map_err(|e| format!("{dev}: {e}"))
+}
+
+/// Redigests DEV's header in place, and reads back what it wrote.
+fn set_iterations(dev: &str, key: &[u8], iterations: u32) -> Result<String, String> {
+    // autorewritten
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
         .open(dev)
-        .map_err(|e| format!("{dev}: {e}"))?;
-    let mut header = vec![0u8; HEADER];
+        .map_err(|e| e.to_string())?;
+    let mut header = [0; HEADER];
     f.read_exact(&mut header)
-        .map_err(|e| format!("{dev}: reading its header: {e}"))?;
-    let from = crate::bytes::be32(&header, ITER);
-    let Some(new) = redigest(&header, &key.0, iterations).map_err(|e| format!("{dev}: {e}"))?
-    else {
+        .map_err(|e| format!("reading its header: {e}"))?;
+    let Some(new) = redigest(&header, key, iterations)? else {
         return Ok(format!(
-            "{dev}: volume key digest at {iterations} iterations already"
+            "volume key digest at {iterations} iterations already"
         ));
     };
-    f.seek(SeekFrom::Start(0))
-        .and_then(|_| f.write_all(&new))
+    f.rewind()
+        .and_then(|()| f.write_all(&new))
         .and_then(|()| f.sync_all())
-        .map_err(|e| format!("{dev}: writing its header: {e}"))?;
-    let mut back = vec![0u8; HEADER];
-    f.seek(SeekFrom::Start(0))
-        .and_then(|_| f.read_exact(&mut back))
-        .map_err(|e| format!("{dev}: reading its header back: {e}"))?;
-    if back != new {
-        return Err(format!("{dev}: its header reads back other than written"));
+        .map_err(|e| format!("writing its header: {e}"))?;
+    let mut back = [0; HEADER];
+    f.rewind()
+        .and_then(|()| f.read_exact(&mut back))
+        .map_err(|e| format!("reading its header back: {e}"))?;
+    if new != back {
+        return Err("its header reads back other than written".into());
     }
+    let from = crate::bytes::be32(&header, ITER);
     Ok(format!(
-        "{dev}: volume key digest {from} -> {iterations} iterations"
+        "volume key digest {from} -> {iterations} iterations"
     ))
 }
 
-/// `bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS`.
+/// `bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS`: the exit status,
+/// 0 done or nothing to do, 1 an error, 2 wrong usage.
 pub fn main(args: &[String]) -> u8 {
-    let [dev, key, iter] = args else {
-        eprintln!("usage: bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS");
-        return 2;
-    };
-    let Ok(iterations) = iter.parse::<u32>() else {
+    // autorewritten
+    let iterations = args.get(2).and_then(|n| n.parse().ok());
+    let ([dev, key_file, _], Some(iterations)) = (args, iterations) else {
         eprintln!("usage: bko-holt luks1-digest DEV VOLUME-KEY-FILE ITERATIONS");
         return 2;
     };
     // No core dump: this process holds the volume key (Secrets, item 10).
     crate::sys::no_core_dumps();
-    match one(dev, key, iterations) {
-        Ok(m) => {
-            println!("luks1-digest: {m}");
+    match one(dev, key_file, iterations) {
+        Ok(done) => {
+            println!("luks1-digest: {done}");
             0
         }
         Err(e) => {
@@ -264,6 +272,7 @@ mod tests {
     /// RFC 4231's test cases 1, 2 and 6 (a key longer than the block).
     #[test]
     fn hmac_sha256_vectors() {
+        // autoreviewed: original kept
         assert_eq!(
             hmac_sha256(&[0x0b; 20], b"Hi There").to_vec(),
             hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
@@ -286,6 +295,7 @@ mod tests {
     /// common ones for "password"/"salt".
     #[test]
     fn pbkdf2_sha256_vectors() {
+        // autoreviewed: original kept
         assert_eq!(
             pbkdf2_sha256(b"passwd", b"salt", 1, 64),
             hex(
@@ -308,6 +318,7 @@ mod tests {
 
     /// A LUKS1 header as cryptsetup lays one out, with KEY's digest at ITER.
     fn header(key: &[u8], iter: u32, hash: &str) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut h = vec![0u8; HEADER];
         h[..6].copy_from_slice(MAGIC);
         h[6..8].copy_from_slice(&[0, 1]);
@@ -328,6 +339,7 @@ mod tests {
 
     #[test]
     fn redigest_sets_the_count_and_a_digest_the_key_checks_against() {
+        // autoreviewed: original kept
         let key = [0x5au8; 64];
         let h = header(&key, 1000, "sha256");
         let new = redigest(&h, &key, 2345).unwrap().unwrap();
@@ -348,6 +360,7 @@ mod tests {
 
     #[test]
     fn redigest_refuses_another_key_hash_or_header() {
+        // autoreviewed: original kept
         let key = [0x5au8; 64];
         let h = header(&key, 1000, "sha256");
         assert!(
@@ -385,6 +398,7 @@ mod tests {
     /// that, its open error said with its name (ext-audit 006).
     #[test]
     fn read_key_takes_at_most_1024_bytes() {
+        // autoreviewed: original kept
         let t = crate::testutil::Tree::new("luks1-digest-key");
         let f = |n: usize| {
             let p = t.p(&format!("/k{n}"));
@@ -401,6 +415,7 @@ mod tests {
 
     #[test]
     fn the_helper_rewrites_a_device_in_place() {
+        // autoreviewed: original kept
         let d = std::env::temp_dir().join(format!("bko-luks1-digest-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let key = [0x11u8; 64];

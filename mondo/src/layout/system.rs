@@ -181,6 +181,7 @@ fn named(value: &str) -> Option<&'static System> {
 
 /// VALUE as an answer, if it is a system that `layout` takes.
 pub(super) fn form(value: &str) -> Result<String, String> {
+    // autoreviewed: original kept
     let (id, version) = value.split_once(':').unwrap_or((value, ""));
     let part = |p: &str| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
     if value.ends_with(':') || !version.is_empty() && !version.split('.').all(part) {
@@ -426,6 +427,9 @@ pub(super) fn answered<'a>(
     facts: Cow<'a, Facts>,
     asked: &Asked<'_>,
 ) -> Result<Cow<'a, Facts>, Refusal> {
+    // autorewritten
+    // The answer is asked for only where it is needed: one that nobody asks for is refused
+    // later, as one that could set nothing.
     let Some(why) = lacking(&facts) else {
         return Ok(facts);
     };
@@ -436,28 +440,15 @@ pub(super) fn answered<'a>(
     let Some(system) = named(given) else {
         return Ok(facts);
     };
-    let (id, version) = given.split_once(':').unwrap_or((given, ""));
+    let version = given.split_once(':').map(|(_, version)| version);
+    if let Some(why) = denied(&facts, system, version) {
+        return Err(not_it(given, &why));
+    }
+
     let mut os = facts.os_release.here().cloned().unwrap_or_default();
-    let own = os.get("VERSION_ID").filter(|v| !v.is_empty()).cloned();
-    if let Some(own) = own.filter(|v| !version.is_empty() && major(v) != major(version)) {
-        let own = show(own.as_bytes());
-        return Err(not_it(
-            given,
-            &format!("its os-release has VERSION_ID={own}"),
-        ));
-    }
-    if let Some(name) = own_name(&facts) {
-        if of_name(name, true).is_some_and(|all| !all.contains(&system)) {
-            let name = show(name.as_bytes());
-            return Err(not_it(
-                given,
-                &format!("its os-release has the name {name}"),
-            ));
-        }
-    }
     let mut keys = vec!["id"];
-    os.insert("ID".into(), id.into());
-    if !version.is_empty() {
+    os.insert("ID".into(), system.0.into());
+    if let Some(version) = version {
         os.insert("VERSION_ID".into(), version.into());
         keys.push("version_id");
     }
@@ -468,7 +459,7 @@ pub(super) fn answered<'a>(
         os.insert(codename.into(), "kali-rolling".into());
         keys.push("version_codename");
     }
-    if UBUNTU.contains(&id) {
+    if UBUNTU.contains(&system.0) {
         os.insert("ID_LIKE".into(), UBUNTU[0].into());
     }
     let mut facts = facts.into_owned();
@@ -481,19 +472,30 @@ pub(super) fn answered<'a>(
     Ok(Cow::Owned(facts))
 }
 
+/// What an os-release without ID has against SYSTEM, of which the user gave VERSION.
+fn denied(facts: &Facts, system: &System, version: Option<&str>) -> Option<String> {
+    // autorewritten
+    let os = facts.os_release.here()?;
+    let own = os.get("VERSION_ID").filter(|v| !v.is_empty());
+    if let Some(own) = own.filter(|own| version.is_some_and(|v| major(v) != major(own))) {
+        let own = show(own.as_bytes());
+        return Some(format!("its os-release has VERSION_ID={own}"));
+    }
+    let name = own_name(facts)?;
+    let another = !of_name(name, true)?.contains(&system);
+    another.then(|| format!("its os-release has the name {}", show(name.as_bytes())))
+}
+
 /// The open point for it, if there is one.
 pub(super) fn say(work: &mut Work<'_>) {
+    // autorewritten
     let facts = work.facts;
-    let Some(Set {
-        answer: given,
-        keys,
-        why,
-    }) = &facts.os_set
-    else {
+    let Some(set) = &facts.os_set else {
         return;
     };
+    let (given, why) = (&set.answer, &set.why);
     let likely = likely(facts);
-    let fits = named(given).is_some_and(|s| likely.fits.iter().any(|l| l.0 == s.0 && l.1 == s.1));
+    let fits = named(given).is_some_and(|s| likely.fits.contains(&s));
     let hint = likely.text(if fits { "By" } else { "But by" });
     let hint = hint.unwrap_or_else(|| "Nothing else in the backup says which it is".into());
     let words = Words {
@@ -509,7 +511,7 @@ pub(super) fn say(work: &mut Work<'_>) {
         },
         ..Words::default()
     };
-    let paths = keys.iter().map(|k| format!("/os/{k}")).collect();
+    let paths = set.keys.iter().map(|k| format!("/os/{k}")).collect();
     let from = (Whence::User, "--set");
     work.marks
         .open("os_answered", OpenKind::Answer, paths, from, words);
@@ -525,6 +527,7 @@ mod tests {
     /// A line without a value is as good as none.
     #[test]
     fn an_empty_codename_is_no_codename() {
+        // autoreviewed: original kept
         for os in [
             &[("VERSION_CODENAME", "")][..],
             &[("NAME", "Kali GNU/Linux"), ("VERSION_CODENAME", "")],
@@ -564,6 +567,7 @@ mod tests {
 
     #[test]
     fn the_answer_is_a_system_that_layout_takes() {
+        // autoreviewed: original kept
         for s in &SYSTEMS {
             let a = offer(s);
             assert_eq!(form(&a), Ok(a.clone()));
@@ -590,6 +594,7 @@ mod tests {
 
     #[test]
     fn a_kernels_name_says_whose_it_is() {
+        // autoreviewed: original kept
         let names = |release: &str| {
             let (family, all) = of_kernel(release)?;
             assert!(all.iter().all(|s| s.2 == family), "{release}");
@@ -627,6 +632,7 @@ mod tests {
     /// The names as they were seen, in os-release and in the other files.
     #[test]
     fn a_systems_name_says_which_it_is() {
+        // autoreviewed: original kept
         let names = |text: &str, own: bool| of_name(text, own).map(offers);
         for (text, all) in [
             ("Debian GNU/Linux 12 (bookworm)", "debian:12"),
@@ -679,6 +685,7 @@ mod tests {
 
     #[test]
     fn the_files_that_name_a_release_come_before_the_kernel() {
+        // autoreviewed: original kept
         let release = |f: &mut Facts, path: &str, text: &str| {
             f.releases.insert(path.into(), text.into());
         };
@@ -722,6 +729,7 @@ mod tests {
 
     #[test]
     fn an_answer_against_the_name_in_os_release_is_refused() {
+        // autoreviewed: original kept
         let named = |n: &str| with(deb(), shell(&[("PRETTY_NAME", n)]));
         let f = named("Debian GNU/Linux 11 (bullseye)");
         let text =
@@ -745,6 +753,7 @@ mod tests {
 
     #[test]
     fn the_refusal_says_what_the_other_files_say() {
+        // autoreviewed: original kept
         let text = asks(&nameless(deb()));
         let own = "By the name of its newest kernel, 6.1.0-";
         assert!(text.contains(own), "{text}");
@@ -781,6 +790,7 @@ mod tests {
 
     #[test]
     fn two_systems_on_one_efi_partition_are_both_named() {
+        // autoreviewed: original kept
         let mut f = nameless(ubuefi());
         f.names.kept.retain(|n, _| !n.contains("-generic"));
         keep(
@@ -798,6 +808,7 @@ mod tests {
     /// Nothing changes but who says it, and what follows from that.
     #[test]
     fn with_the_right_answer_the_disks_are_the_same() {
+        // autoreviewed: original kept
         for (f, given) in [
             (deb(), "os=debian:12"),
             (ubuefi(), "os=ubuntu:24.04"),
@@ -825,6 +836,7 @@ mod tests {
 
     #[test]
     fn a_name_that_only_the_user_knows_is_never_tested() {
+        // autoreviewed: original kept
         let v = made(&nameless(deb()), &["os=debian:13"]);
         assert_eq!(at(&v, "/mondo/grade/name"), &"unsure".into());
         // Its kernel says another: that is told, and what it would be.
@@ -853,6 +865,7 @@ mod tests {
 
     #[test]
     fn an_answer_that_the_files_rule_out_is_refused() {
+        // autoreviewed: original kept
         let no = |f: &Facts, set: &str, text: &str| refused(f, &[set], USAGE, text);
         no(&nameless(deb()), "os=rocky:10", "this isn't Rocky Linux 10");
         no(
@@ -877,6 +890,7 @@ mod tests {
     /// whose name says nothing.
     #[test]
     fn a_system_of_neither_family_is_not_called_one_and_can_not_be_named_so() {
+        // autoreviewed: original kept
         let mut f = nameless(deb());
         let other = |n: &String| !n.contains("6.1.0") && !n.contains("dpkg") && *n != DEBIAN_LOADER;
         f.names.kept.retain(|n, _| other(n));
@@ -897,6 +911,7 @@ mod tests {
 
     #[test]
     fn it_is_no_way_round_what_os_release_says() {
+        // autoreviewed: original kept
         let unused = "nothing it could set";
         for f in [deb(), rlvm()] {
             refused(&f, &["os=debian:12"], USAGE, "os");
@@ -921,6 +936,7 @@ mod tests {
 
     #[test]
     fn an_os_release_that_is_not_understood_can_be_answered_for() {
+        // autoreviewed: original kept
         let odd = Bad::NotUnderstood(NotUnderstood {
             what: "/etc/os-release".into(),
             line: 2,

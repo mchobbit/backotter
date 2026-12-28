@@ -84,37 +84,66 @@ impl RelPath {
 
 /// Whether nobody sees C, or it changes the order of what is around it: such
 /// a character makes one name look like another.
+///
+/// These are the ones Unicode lets a font ignore
+/// (`Default_Ignorable_Code_Point`), but for a few of shorthand and musical
+/// notation, and with the line separators and the annotation marks.
+/// testvm/mondo/judge.py has the same list.
 pub(crate) fn unseen(c: char) -> bool {
+    // autorewritten
     matches!(c,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-        | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+        '\u{ad}'                    // soft hyphen
+        | '\u{34f}'                 // combining grapheme joiner
+        | '\u{61c}'                 // Arabic letter mark, a mark of direction
+        | '\u{115f}' | '\u{1160}'   // Hangul fillers
+        | '\u{17b4}' | '\u{17b5}'   // Khmer inherent vowels
+        | '\u{180b}'..='\u{180f}'   // Mongolian variation selectors, vowel separator
+        | '\u{200b}'..='\u{200f}'   // no width, joiners, marks of direction
+        | '\u{2028}'..='\u{202e}'   // line and paragraph separators, direction
+        | '\u{2060}'..='\u{206f}'   // word joiner, unseen operators, direction
+        | '\u{3164}'                // Hangul filler
+        | '\u{fe00}'..='\u{fe0f}'   // variation selectors
+        | '\u{feff}'                // byte order mark
+        | '\u{ffa0}'                // Hangul filler, half as wide
+        | '\u{fff0}'..='\u{fffb}'   // unassigned, then annotation marks
+        | '\u{e0000}'..='\u{e0fff}' // tags, variation selectors, unassigned
+    )
 }
 
 /// NAME for a terminal: what isn't UTF-8, is a control character or can't be
-/// seen as `\ooo`, a backslash doubled, so a name can't forge a line or an escape
-/// sequence and two names never look alike.
+/// seen as `\ooo`, a backslash doubled, so a name can't forge a line or an
+/// escape sequence and no two names are shown alike.
 pub fn show(name: &[u8]) -> String {
+    // autorewritten
     let mut out = String::new();
     for chunk in name.utf8_chunks() {
         for c in chunk.valid().chars() {
             if c == '\\' {
-                out.push_str("\\\\");
+                out.push_str(r"\\");
             } else if c.is_control() || unseen(c) {
-                let mut b = [0; 4];
-                for b in c.encode_utf8(&mut b).bytes() {
-                    let _ = write!(out, "\\{b:03o}");
-                }
+                push_octal(&mut out, c.encode_utf8(&mut [0; 4]).as_bytes());
             } else {
                 out.push(c);
             }
         }
-        for b in chunk.invalid() {
-            let _ = write!(out, "\\{b:03o}");
-        }
+        push_octal(&mut out, chunk.invalid());
     }
     out
+}
+
+/// Three digits each, so that a digit after one isn't taken for a part of it.
+fn push_octal(out: &mut String, bytes: &[u8]) {
+    for b in bytes {
+        let _ = write!(out, "\\{b:03o}"); // a String takes everything
+    }
+}
+
+/// PATH without the slashes it starts with, as the report has paths.
+pub fn no_slash(mut path: &[u8]) -> &[u8] {
+    while let Some(rest) = path.strip_prefix(b"/") {
+        path = rest;
+    }
+    path
 }
 
 /// A time as the kernel holds it: before 1970 SEC is negative and NSEC
@@ -202,12 +231,6 @@ pub struct Entry {
     /// The file's own length where the format records it (not for a
     /// compressed afio member).
     pub size: Option<u64>,
-}
-
-/// PATH without the slashes it starts with, as the report has paths.
-pub fn no_slash(path: &[u8]) -> &[u8] {
-    let n = path.iter().take_while(|&&b| b == b'/').count();
-    &path[n..]
 }
 
 #[cfg(test)]

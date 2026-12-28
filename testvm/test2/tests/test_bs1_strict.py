@@ -299,6 +299,12 @@ class Strict(Case):
         now = {".sujournal": row("0o100400", extra="bb")}
         self.passes("\nleft out: the content of .sujournal: ", old={**bsd, **j}, new={**bsd, **now}, snap={**bsd, **j})
         self.finds("backed up wrong: .sujournal (content aa -> bb)", old=j, new=now, snap=j)
+        # load leaves the backup's out: the new one has newfs's time and size,
+        # but still its mode, and no other file on FreeBSD may differ so.
+        fresh = {".sujournal": row("0o100400", size=9, mtime=NEW, extra="bb")}
+        self.passes("\nleft out: the time and size of .sujournal: ", old={**bsd, **j}, new={**bsd, **fresh}, snap={**bsd, **j})
+        self.finds("restored wrong: .sujournal (mode 0o100400 -> 0o100644)", old={**bsd, **j}, new={**bsd, ".sujournal": row(size=9, mtime=NEW, extra="bb")}, snap={**bsd, **j})
+        self.finds(f"restored wrong: sujournal (mtime {OLD} -> {NEW})", old={**bsd, "sujournal": row()}, new={**bsd, "sujournal": row(mtime=NEW)}, snap={**bsd, "sujournal": row()})
 
     def test_a_directory_with_two_paths(self):
         # The walk lists it at the one it met first, which can be the other.

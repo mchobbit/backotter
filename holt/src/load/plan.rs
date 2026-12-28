@@ -936,6 +936,26 @@ fn other_firmware(layout: &Layout, here: Option<&str>) -> Option<Note> {
     Some(Note::new(NoteCode::Other, text.to_string()))
 }
 
+/// The source's own disk (or an earlier restore of it) attached beside the
+/// targets.  The restored one has its table's and its pool's identity: with
+/// both there, `MidnightBSD` 4.1's boot code took one for the other and
+/// found no loader ("can't read MOS of pool zroot").
+fn same_system_beside(layout: &Layout, system: &target::System, mapping: &Mapping) -> Vec<Note> {
+    let ours = target::layout_uuids(layout);
+    let beside = system.disks.iter().filter(|t| {
+        !mapping.pairs.iter().any(|(_, tgt)| *tgt == t.b.name)
+            && layout.disks.iter().any(|d| t.is_ours(d, &ours))
+    });
+    beside
+        .map(|t| {
+            Note::new(
+                NoteCode::Other,
+                format!("WARNING: {} holds this system too (the source's own disk, or an earlier restore of it), and the restored one gets the same identity: take that disk out before the restored system's first start, which may fail or use the wrong disk with both there", t.describe()),
+            )
+        })
+        .collect()
+}
+
 /// Whether a passphrase can be asked for: a terminal of this process's own.
 fn tty_there() -> bool {
     std::fs::OpenOptions::new()
@@ -1323,6 +1343,7 @@ fn check_listed(
     }
     if crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
         raw_notes.0.extend(other_firmware(layout, super::jsonout::boot_mode_here(sys)));
+        raw_notes.0.extend(same_system_beside(layout, &system, &mapping));
     }
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
@@ -3866,6 +3887,33 @@ Options:
         assert!(text.starts_with("the source started with UEFI and has no BIOS boot"), "{text}");
         assert_eq!(said("freebsd15-geli", "uefi"), None);
         assert_eq!(other_firmware(&of("freebsd15-geli"), None), None);
+    }
+
+    /// The source's own disk beside the target: the restored system would
+    /// have a twin at its first start.
+    #[test]
+    fn the_sources_own_disk_beside_the_target_is_warned_of() {
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let t = tree();
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let mut s = target::scan(&sys, &opts(&[]), &[]);
+        assert_eq!(s.disks.len(), 2);
+        let twin = |s: &target::System| -> Vec<String> {
+            let m = Mapping {
+                pairs: vec![(l.disks[0].name.clone(), "vdb".into())],
+                ..Mapping::default()
+            };
+            same_system_beside(&l, s, &m).into_iter().map(|n| n.text).collect()
+        };
+        assert!(twin(&s).is_empty());
+        let content = l.disks[0].parts.iter().find_map(|p| p.content.get_str("uuid")).unwrap();
+        for d in &mut s.disks {
+            d.uuids = vec![content.to_string()];
+        }
+        let n = twin(&s);
+        assert!(n.len() == 1 && n[0].starts_with("WARNING: /dev/vdc ("), "{n:?}");
     }
 
     /// What an earlier load left mounted or imported on a target: said

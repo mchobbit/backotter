@@ -53,79 +53,82 @@ fn u64_at(b: &[u8], o: usize) -> Option<u64> {
     ))
 }
 
+/// The "mods" section of the GRUB EFI image B: where it is in the file, and
+/// whether the image is a 64-bit one.  None: B is no GRUB EFI image (no PE,
+/// no mods section within the file, no module info at its start).
+fn mods_section(b: &[u8]) -> Option<(std::ops::Range<usize>, bool)> {
+    // autorewritten
+    if !b.starts_with(b"MZ") {
+        return None;
+    }
+    let pe = u32_at(b, 0x3c)? as usize;
+    if !b.get(pe..)?.starts_with(b"PE\0\0") {
+        return None;
+    }
+    let sections = u16_at(b, pe + 6)?;
+    let optional_header = pe + 24;
+    let optional_size = u16_at(b, pe + 20)?;
+    let wide = match u16_at(b, optional_header)? {
+        0x20b => true,  // PE32+
+        0x10b => false, // PE32
+        _ => return None,
+    };
+    // The section table: 40 bytes each, the name first, in 8 bytes padded
+    // with NULs.
+    let mods = b
+        .get(optional_header + usize::from(optional_size)..)?
+        .chunks(40)
+        .take(usize::from(sections))
+        .find(|section| section.starts_with(b"mods\0"))?;
+    let size = u32_at(mods, 16)? as usize;
+    let start = u32_at(mods, 20)? as usize;
+    // A section past the end of the address space is past the file's too.
+    let end = start.checked_add(size)?;
+    (end <= b.len() && u32_at(b, start) == Some(MAGIC)).then_some((start..end, wide))
+}
+
 /// The prefix of a GRUB EFI image B: (the offset of its string, its room
 /// in bytes with the NUL padding, the string).  Ok(None): B is no GRUB EFI
 /// image (no PE, no mods section, no module info), or has no prefix.
 pub fn efi_prefix(b: &[u8]) -> Result<Option<(usize, usize, String)>, String> {
-    if b.get(0..2) != Some(b"MZ") {
-        return Ok(None);
-    }
-    let Some(pe) = u32_at(b, 0x3c).map(|x| x as usize) else {
+    // autorewritten
+    let Some((section, wide)) = mods_section(b) else {
         return Ok(None);
     };
-    if b.get(pe..pe.saturating_add(4)) != Some(b"PE\0\0") {
-        return Ok(None);
-    }
-    let (Some(nsec), Some(optsz), Some(opt_magic)) =
-        (u16_at(b, pe + 6), u16_at(b, pe + 20), u16_at(b, pe + 24))
-    else {
-        return Ok(None);
-    };
-    let wide = match opt_magic {
-        0x20b => true,
-        0x10b => false,
-        _ => return Ok(None),
-    };
-    let table = pe + 24 + optsz as usize;
-    let mods = (0..nsec as usize).find_map(|k| {
-        let at = table + 40 * k;
-        let name = b.get(at..at + 8)?;
-        (name.split(|c| *c == 0).next() == Some(b"mods".as_slice()))
-            .then(|| (u32_at(b, at + 16), u32_at(b, at + 20)))
-    });
-    let Some((Some(raw_size), Some(raw))) = mods else {
-        return Ok(None);
-    };
-    let raw = raw as usize;
-    // A section past the end of the address space is past the file's too.
-    let Some(raw_end) = raw.checked_add(raw_size as usize) else {
-        return Ok(None);
-    };
-    if raw_end > b.len() || u32_at(b, raw) != Some(MAGIC) {
-        return Ok(None);
-    }
-    let (off, size) = if wide {
-        (u64_at(b, raw + 8), u64_at(b, raw + 16))
+    let info = section.start;
+    let (offset, size) = if wide {
+        (u64_at(b, info + 8), u64_at(b, info + 16))
     } else {
         (
-            u32_at(b, raw + 4).map(u64::from),
-            u32_at(b, raw + 8).map(u64::from),
+            u32_at(b, info + 4).map(u64::from),
+            u32_at(b, info + 8).map(u64::from),
         )
     };
-    let (Some(off), Some(size)) = (off, size) else {
+    let (Some(offset), Some(size)) = (offset, size) else {
         return Err("the module info is cut short".into());
     };
-    let end = raw
-        .checked_add(usize::try_from(size).map_err(|_| "the modules' size is past this machine's")?)
-        .ok_or("the modules' size overflows")?;
-    if end > raw_end {
+    let from_info = |count: u64, what: &str| {
+        let count = usize::try_from(count)
+            .map_err(|_| format!("the modules' {what} is past this machine's"))?;
+        info.checked_add(count)
+            .ok_or_else(|| format!("the modules' {what} overflows"))
+    };
+    let end = from_info(size, "size")?;
+    if end > section.end {
         return Err(format!(
-            "the modules ({size} bytes) run past the mods section ({raw_size} bytes)"
+            "the modules ({size} bytes) run past the mods section ({} bytes)",
+            section.len()
         ));
     }
-    let p = raw
-        .checked_add(
-            usize::try_from(off).map_err(|_| "the modules' offset is past this machine's")?,
-        )
-        .ok_or("the modules' offset overflows")?;
+    let first = from_info(offset, "offset")?;
     // At END: no modules.  Past it: the module info is broken, as a module
     // header past the modules' end is (RustAudit1 HD1-04).
-    if p > end {
+    if first > end {
         return Err(format!(
-            "the modules' offset ({off:#x}) is past their end ({size} bytes from the module info)"
+            "the modules' offset ({offset:#x}) is past their end ({size} bytes from the module info)"
         ));
     }
-    module_prefix(b, p, end)
+    module_prefix(b, first, end)
 }
 
 /// The prefix module among the modules of B from P to END (module headers:

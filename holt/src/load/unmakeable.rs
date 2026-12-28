@@ -349,11 +349,15 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
 }
 
 /// Whether --leave-out-disk may leave out the disk N of L, of a system that
-/// is no tree of its own: only one load can't make, and the system doesn't
+/// is no tree of its own: only one load can't make, or whose partitions a
+/// `DragonFly` dump doesn't have right (`dfly::unread`), and the system doesn't
 /// need.  The note that says what comes of it, or why not.
 pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
     let d = l.arr(&["storage", "disks"]);
-    why(&l.v, d.iter().find(|d| s(d, "name") == Some(n))?)?;
+    let d = d.iter().find(|d| s(d, "name") == Some(n))?;
+    if crate::other::dfly::unread(&l.v, d).is_none() {
+        why(&l.v, d)?;
+    }
     if let Some(w) = needed(l, n) {
         return Some(Err(w));
     }

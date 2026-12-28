@@ -9638,8 +9638,10 @@ impl Builder<'_> {
                 out.push((d.name.clone(), d.content.clone()));
                 out.extend(crate::other::geli::inner_leaf(self.layout, &d.name));
             }
+            let v = self.layout.device(&d.name);
+            let labelled = |n: &str| v.is_some_and(|v| crate::other::dfly::is_labelled(v, n));
             for p in &d.parts {
-                if !p.content.is_null() {
+                if !p.content.is_null() && !labelled(&p.name) {
                     out.push((p.name.clone(), p.content.clone()));
                     out.extend(crate::other::geli::inner_leaf(self.layout, &p.name));
                 }
@@ -12220,7 +12222,6 @@ impl Builder<'_> {
             // DragonFly's unmounted ESP, whole from the dump: mounted, it
             // would hide its mount point's directory, which the backup has.
             if self.fam == Some(crate::other::Family::DragonFly)
-                && super::unlisted::has_option(e, "noauto")
                 && (self.layout.device(&src)).is_some_and(|v| v.get("esp_image").is_some())
             {
                 self.notes.push(format!(

@@ -47,7 +47,7 @@ root() { d=$1; gpart show -p $d | awk '$4 == "freebsd-zfs" {print "zfs " $3; exi
 src() { mkdir -p /mnt/s; set -- $1 $(root $2); K=$2
   if [ $K = ufs ]; then [ $1 = ro ] || fsck_ffs -p /dev/$3 >/dev/null; a=$(tunefs -p /dev/$3 2>&1 | awk '/POSIX.1e ACLs/ && /enabled/ {print ",acls"} /NFSv4 ACLs/ && /enabled/ {print ",nfsv4acls"}'); mount -t ufs -o $1,noatime$a /dev/$3 /mnt/s
   else kldload -n zfs; o=; [ $1 = ro ] && o="-o readonly=on"; P=$(zpool import -d /dev/$3 | awk '$1 == "pool:" {print $2}'); zpool import -f -N $o -o cachefile=none -R /mnt/s -d /dev/$3 $P && zfs mount $(zpool get -H -o value bootfs $P) && zfs mount -a; fi; }
-srcend() { if [ $K = ufs ]; then umount /mnt/s; else zpool export $P; fi; }
+srcend() { cd /; for i in 1 2 3 4 5 6; do if [ $K = ufs ]; then umount /mnt/s; else zpool export $P; fi && return; sleep 2; done; return 1; }
 tree() {
   ( cd "$1" && mtree -c -k type,uid,gid,mode,nlink,size,link,time,flags,sha256digest -p . | awk '{ l = l $0 } /\\$/ { sub(/\\$/, "", l); next } { if (l !~ / type=socket( |$)/) print l; l = "" }' ) > $2.mtree
   ( cd "$1" && find . -acl -exec getfacl -hn {} + ; for ns in user system; do find . \( -type f -o -type d -o -type l \) -exec lsextattr -h $ns {} + | awk -F'\t' -v n=$ns 'NF > 1 && $2 != "" {print n "\t" $0}'; done ) | LC_ALL=C sort > $2.attrs
@@ -68,7 +68,7 @@ CHANGE = r""". /tmp/t/help.sh; src rw $1 || exit 1; echo two > /mnt/s/usr/local/
 # Signal $1 to the run, $3 seconds after its log says $2.
 KILL = r"""L=/var/run/bko-holt/stick-backup.log; rm -f $L; while ! grep -q "$2" $L 2>/dev/null; do sleep 0.1; done; sleep $3; kill -$1 $(cat /tmp/pid)"""
 # The files of the disk $1, listed into /tmp/$2.*.
-LIST = r""". /tmp/t/help.sh; src ro $1 || exit 1; tree /mnt/s /tmp/$2; srcend; wc -l /tmp/$2.mtree /tmp/$2.attrs"""
+LIST = r""". /tmp/t/help.sh; src ro $1 || exit 1; tree /mnt/s /tmp/$2; srcend || exit 1; wc -l /tmp/$2.mtree /tmp/$2.attrs"""
 
 
 def check(ok: bool, what: str) -> None:
@@ -268,6 +268,16 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
     restore(b, n, guest, s, pc, l[1]["id"], mode)
 
 
+def case_restore(b: Bench, guest: str, mode: str) -> None:
+    """The last part of `full` again, with the stick and the PC it left."""
+    n = f"full-{guest}-{mode}"
+    pc, s = b.work / f"{n}.qcow2", b.work / f"{n}.raw"
+    with b.vm(s, [pc], mode) as v:
+        l = snaps(v)
+        v.poweroff()
+    restore(b, n, guest, s, pc, l[1]["id"], mode)
+
+
 def restore(b: Bench, n: str, guest: str, s: Path, pc: Path, snap: str, mode: str) -> None:
     """The second backup onto a blank disk, by the way README.txt on the stick
     says; its files compared with the source's; then it boots by itself."""
@@ -277,11 +287,10 @@ def restore(b: Bench, n: str, guest: str, s: Path, pc: Path, snap: str, mode: st
     with b.vm(s, [pc, dst], mode) as v:
         print(v.ok("sh /tmp/t/list.sh vtbd0 src", 900), flush=True)
         m, _ = repo(v)
-        ident = m.rsplit("/", 1)[1]
         v.ok(f"export M={m} S={snap}")
         r = "--archiver rustic-bko --repo $M/repo --password-file /tmp/pw --snapshot $S"
-        v.ok(f"mkdir -m 700 /tmp/bko; bko-holt snapshot-layout /tmp/bko/layout.json {r} --install-id {ident} --json >/tmp/sl.json", 300)
-        v.ok(f"echo 'bko-holt load /tmp/bko/layout.json --map vtbd0=/dev/vtbd1 --erase /dev/vtbd1 --only-disk vtbd0 {r} \"$@\"' >/tmp/load.sh")
+        v.ok(f"mkdir -m 700 /tmp/bko; bko-holt snapshot-layout /tmp/bko/layout.json {r}", 300)
+        v.ok(f"echo 'bko-holt load /tmp/bko/layout.json --map vtbd0=/dev/vtbd1 --erase /dev/vtbd1 --only-disk vtbd1 {r} \"$@\"' >/tmp/load.sh")
         rc, out = v.run("sh /tmp/load.sh", 300)
         check(rc == 0, f"load's plan: {rc}: {tail(out)}")
         for how in ("--through restore --commit", "--through close --commit"):
@@ -302,7 +311,7 @@ def boots(b: Bench, n: str, dst: Path, mode: str) -> None:
     port = 27000 + random.randrange(500)
     log = b.work / f"{n}-boot.log"
     sh = f"""set -u; . {Path(__file__).resolve().parents[1]}/vm-lib.sh; trap vm_halt EXIT
-VM_IMAGE={dst} VM_IMAGE_KEY={key} vm_boot {g} {port} {b.work}/{n}-boot || exit 1
+VM_IMAGE={dst} VM_IMAGE_KEY={key} vm_boot {g} {port} {b.work}/{n}-boot {"--uefi --no-secure-boot" if mode == "uefi" else ""} || exit 1
 T=120 vm_ssh 'uname -a; mount -p; cat /usr/local/fsb/second; ls -lo /usr/local/fsb/flag; zpool status -x 2>/dev/null; true'"""
     r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=900)
     log.write_text(r.stdout + r.stderr)
@@ -442,6 +451,7 @@ def case_pull(b: Bench) -> None:
         except Exception as e:   # noqa: BLE001 - the stick holds the system too
             out = f"nothing more was said: {e}"
         print(tail(out, 1500), flush=True)
+        check("RESULT: FAIL" in out and "the stick isn't there any more" in out, "it doesn't say that the stick is gone")
         unwritten(v)
         v.cut()
     with b.vm(s, [pc]) as v:   # Put back, and started again.
@@ -454,7 +464,8 @@ def case_pull(b: Bench) -> None:
         check(len(m) == 2, f"machines: {m}")
         for d in m:
             v.ok(f"mount -t ufs -o ro /dev/da0s4 {AT}")
-            out = v.ok(f"rustic-bko --no-cache --no-progress -r {d}/repo --password-file /tmp/pw snapshots --json 2>/dev/null; restic-bko --no-cache --no-lock -r {d}/repo --password-file /tmp/pw check --read-data 2>&1 | tail -1", 900)
+            v.ok(f"R={d}/repo")
+            out = v.ok("rustic-bko --no-cache --no-progress -r $R --password-file /tmp/pw snapshots --json 2>/dev/null; restic-bko --no-cache --no-lock -r $R --password-file /tmp/pw check --read-data 2>&1 | tail -1", 900)
             v.ok(f"umount {AT}")
             check("no errors were found" in out, tail(out))
             print(d.rsplit("/", 1)[1], out.count('"original"'), "snapshots; restic: no errors", flush=True)
@@ -548,7 +559,8 @@ def case_degraded(b: Bench) -> None:
     with b.vm(s, [pc]) as v:
         rc, out = backup(v)
         print(rc, tail(out, 4000), flush=True)
-        check(rc == 0 and "DEGRADED" in out.split("Type YES")[0] and "DEGRADED" in out.rsplit("RESULT", 1)[1], f"{rc}: {tail(out)}")
+        # (load refuses to make a mirror without one of its disks: said, and so PARTIAL.)
+        check(rc == 3 and "will REFUSE" in out.split("Type YES")[0] and "DEGRADED" in out.split("Type YES")[0] and "DEGRADED" in out.rsplit("RESULT", 1)[1], f"{rc}: {tail(out)}")
         closed(v)
         print(snaps(v)[0].get("tags"), flush=True)
         v.poweroff()

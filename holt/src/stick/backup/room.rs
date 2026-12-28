@@ -5,7 +5,8 @@ use super::super::slice4::Free;
 use crate::sys::Sys;
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
@@ -170,6 +171,44 @@ fn holds(p: &Path) -> u64 {
         }
     }
     n
+}
+
+/// The bytes rustic-bko reads of the tree AT, for how far it is: every name of
+/// a file counts, as it reads each.  Nothing in the folders SKIP.  None when
+/// STOP says so.
+pub(super) fn reads(at: &Path, skip: &[PathBuf], stop: &AtomicBool) -> Option<u64> {
+    let mut left = vec![at.to_path_buf()];
+    let mut n = 0u64;
+    while let Some(d) = left.pop() {
+        if skip.contains(&d) {
+            continue;
+        }
+        let Ok(list) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in list.flatten() {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                left.push(e.path());
+            } else if m.is_file() {
+                n = n.saturating_add(m.len());
+            }
+        }
+    }
+    Some(n)
+}
+
+/// The folders at AT that `pattern` leaves the contents of PATH out by.
+pub(super) fn skipped(at: &str, path: &str, home: &str) -> Vec<PathBuf> {
+    let p = PathBuf::from(format!("{at}{path}"));
+    if path != home {
+        return vec![p];
+    }
+    let users = std::fs::read_dir(&p).into_iter().flatten().flatten();
+    users.map(|e| e.path()).collect()
 }
 
 /// rustic-bko's pattern for the contents of the folder PATH in the tree at

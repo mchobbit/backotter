@@ -1,6 +1,6 @@
 //! `Pc` on `FreeBSD`'s rescue stick.
 
-use super::{End, Opts, Pc, R, Ran, Show, Stick, archive, run};
+use super::{End, Opts, Pc, R, Ran, Show, Stick, archive, room, run};
 use crate::json::Value;
 use crate::other::Family;
 use crate::source::host::{Host, RealHost};
@@ -12,6 +12,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Our own folder in memory: /var is (freebsd/build.sh).  It holds the
@@ -48,6 +50,7 @@ pub(super) fn main(o: &Opts) -> u8 {
         return no("run it as root");
     }
     sys::no_core_dumps();
+    stay_in_memory();
     let host = RealHost {
         log_path: freebsd::LOG.into(),
     };
@@ -157,6 +160,20 @@ fn line(stop: impl Fn() -> bool) -> Option<String> {
         }
     }
     Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// This program, its libraries too, kept in memory: once the stick it runs
+/// from is pulled out, it can still close what it can, and say so.
+fn stay_in_memory() {
+    #[cfg(target_os = "freebsd")]
+    {
+        unsafe extern "C" {
+            fn mlockall(flags: i32) -> i32;
+        }
+        // SAFETY: no pointer; MCL_CURRENT only.  (When it fails, nothing is
+        // lost but this.)
+        let _ = unsafe { mlockall(1) };
+    }
 }
 
 /// C is killed when this program is: a rustic-bko left alone would go on, and
@@ -492,7 +509,7 @@ impl Pc for Real {
         Ok(t.to_string())
     }
 
-    fn rustic(&mut self, repo: &Path, args: &[String], show: Show) -> Ran {
+    fn rustic(&mut self, repo: &Path, args: &[String], show: Show<'_>) -> Ran {
         let mut c = Command::new(RUSTIC);
         c.args(["-P", &format!("{WORK}/empty.toml"), "--no-cache"])
             .arg("-r")
@@ -560,7 +577,7 @@ impl Real {
     /// C run to its end, its output kept; SHOW: its progress on the screen.  A
     /// stop signal goes on to it as SIGINT, and it is waited for: rustic-bko
     /// then ends without a snapshot, and what is stored stays sound.
-    fn watched(&mut self, c: &mut Command, show: Show) -> Ran {
+    fn watched(&mut self, c: &mut Command, show: Show<'_>) -> Ran {
         dies_with_us(c);
         let spawned = c
             .stdin(Stdio::null())
@@ -577,14 +594,25 @@ impl Real {
                 };
             }
         };
-        let about = match show {
-            Show::About(n) => Some(n),
+        // (How much there is: 0 until it is counted.  It ends before the
+        // PC's disks are closed.)
+        let all = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let count = match show {
+            Show::Tree(skip) => {
+                let (skip, all, stop) = (skip.to_vec(), Arc::clone(&all), Arc::clone(&stop));
+                Some(std::thread::spawn(move || {
+                    let n = room::reads(Path::new(source::ALTROOT), &skip, &stop);
+                    all.store(n.unwrap_or(0), Ordering::Relaxed);
+                }))
+            }
             _ => None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let (o, e) = (child.stdout.take(), child.stderr.take());
         let out = std::thread::spawn(move || {
-            lines(o, |l| match archive::far(l, about) {
+            let of = || Some(all.load(Ordering::Relaxed)).filter(|n| *n > 0);
+            lines(o, |l| match archive::far(l, of()) {
                 Some(f) => tx.send(f).is_err(),
                 None => true,
             })
@@ -620,6 +648,10 @@ impl Real {
         };
         if shown {
             println!();
+        }
+        stop.store(true, Ordering::Relaxed);
+        if let Some(c) = count {
+            let _ = c.join();
         }
         Ran {
             code,

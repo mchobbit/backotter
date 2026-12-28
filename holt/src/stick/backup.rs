@@ -154,11 +154,12 @@ impl Ran {
 
 /// How far a rustic-bko command is, on the screen or not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Show {
+enum Show<'a> {
     No,
     Yes,
-    /// It works through about so many bytes, if it doesn't say itself.
-    About(u64),
+    /// It reads the PC's tree, but for what is in these folders, and doesn't
+    /// say how much that is.
+    Tree(&'a [PathBuf]),
 }
 
 /// The PC, its stick and the person at it.
@@ -220,7 +221,7 @@ trait Pc {
     fn password_of(&mut self, file: &str) -> Result<String, String>;
     /// rustic-bko on the repository REPO; SHOW: how far it is goes on the
     /// screen.
-    fn rustic(&mut self, repo: &Path, args: &[String], show: Show) -> Ran;
+    fn rustic(&mut self, repo: &Path, args: &[String], show: Show<'_>) -> Ran;
     /// TEXT in a private file in memory, for `rustic`'s --add-file.
     fn private(&mut self, name: &str, text: &str) -> Result<String, String>;
     /// `bko-holt snapshot-layout` of the snapshot SNAP: whether a restore
@@ -499,7 +500,7 @@ impl Run<'_> {
             f.degraded.push((
                 format!("degraded:{}", snaps::tag_name(name)),
                 format!(
-                    "the ZFS pool {name} is {}: a disk of it is missing or damaged{}",
+                    "the ZFS pool {name} is {}: a disk of it is missing or damaged{}.  Repair it on the PC (`zpool status` there names the disk; then `zpool replace`, or `zpool detach` for a mirror's), and back up again",
                     p.get_str("health").unwrap_or("DEGRADED"),
                     if bad.is_empty() {
                         String::new()
@@ -1063,9 +1064,17 @@ impl Run<'_> {
             at.clone(),
         ]);
         self.pc.say("Saving this PC's files");
-        // (On FreeBSD it doesn't count them first: that would change the access
-        // times that it saves.)
-        let ran = self.pc.rustic(repo, &a, Show::About(self.saves()));
+        let mut skip: Vec<PathBuf> = (self.f.exclude.iter())
+            .flat_map(|e| room::skipped(&at, e.path(), &self.f.home))
+            .collect();
+        let ours = self.f.mounts.iter().map(|m| m.trim_end_matches('/'));
+        skip.extend(
+            ours.flat_map(|m| [".zfs", ".snap"].map(|d| PathBuf::from(format!("{at}{m}/{d}")))),
+        );
+        skip.push(PathBuf::from(format!("{at}/.bko-holt")));
+        // (On FreeBSD it doesn't count them first: on a system in use that
+        // would change the access times that it saves.  Here all is read-only.)
+        let ran = self.pc.rustic(repo, &a, Show::Tree(&skip));
         self.keep("rustic-backup.log", &ran.err);
         self.go_on()?;
         if !matches!(ran.code, Some(0 | 3)) {
@@ -1422,10 +1431,11 @@ fn restore_words(id: &str, snap: &str, disks: &[String]) -> Vec<String> {
         [
             "     --archiver rustic-bko --repo $M/repo --password-file /tmp/pw \\",
             &format!("     --snapshot {snap}"),
-            "   prints the plan.  --map says which disk is restored onto which: the name",
-            "   after the = is the disk that is ERASED.  Names can change: check the",
-            "   serial numbers.  Then run it again with --through restore --commit, then",
-            "   with --through close --commit.",
+            "   prints the plan.  The disk named after = , and again after --erase and",
+            "   after --only-disk, is ERASED and restored onto.  As written, that is the",
+            "   disk of that name: names can change, so compare the serial numbers, and",
+            "   for another disk change all three.  Then run it again with",
+            "   --through restore --commit, then with --through close --commit.",
         ]
         .map(str::to_string),
     );

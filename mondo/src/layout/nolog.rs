@@ -10,31 +10,11 @@ use super::mountlist::{MountRow, RowSize};
 use super::{Level, Whence, refs, refuse, show};
 use crate::report::Refusal;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 const MIB: u64 = 1 << 20;
 const MOUNTLIST: &str = "mountlist.txt";
 const PROC: &str = "/proc/partitions in Mondo's log";
 const FDISK: &str = "fdisk in Mondo's log";
-
-/// The guesses about all the disks, by their code: one of each is enough to
-/// read.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Guessed {
-    paths: BTreeMap<&'static str, Vec<String>>,
-    /// What the text names, by code.
-    said: BTreeMap<&'static str, Vec<String>>,
-}
-
-impl Guessed {
-    fn add(&mut self, code: &'static str, path: String, said: String) {
-        self.paths.entry(code).or_default().push(path);
-        let all = self.said.entry(code).or_default();
-        if !all.contains(&said) {
-            all.push(said);
-        }
-    }
-}
 
 /// The disk NAME, of which fdisk's block D has no table that can be used.
 ///
@@ -517,51 +497,68 @@ fn kind(
     Ok(if gpt { guid } else { mbr }.into())
 }
 
+/// The guesses about all the disks, by their code: one of each is enough to
+/// read.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Guessed {
+    paths: BTreeMap<&'static str, Vec<String>>,
+    /// What the text names, by code; and by `gaps` the partitions that may be
+    /// missing, by `idle` the swaps whose size may be made up.
+    said: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl Guessed {
+    fn add(&mut self, code: &'static str, path: String, said: String) {
+        self.paths.entry(code).or_default().push(path);
+        let all = self.said.entry(code).or_default();
+        if !all.contains(&said) {
+            all.push(said);
+        }
+    }
+}
+
+/// The disk, and the partition if it is one's, that has the value at PATH.
+fn owner<'a>(work: &'a Work<'_>, path: &str) -> Option<(&'a Disk, Option<&'a Part>)> {
+    let mut steps = path.strip_prefix("/storage/disks/")?.split('/');
+    let disk = work.disks.get(steps.next()?.parse::<usize>().ok()?)?;
+    if steps.next() != Some("partitions") {
+        return Some((disk, None));
+    }
+    let part = disk.parts.get(steps.next()?.parse::<usize>().ok()?)?;
+    Some((disk, Some(part)))
+}
+
 /// The values at PATHS, the guesses called CODE, as the text names them; and
 /// the answers that change them.
 fn used(work: &Work<'_>, code: &str, paths: &[String]) -> (String, Vec<String>) {
+    // autorewritten
     let mut said: Vec<String> = Vec::new();
     let mut change = Vec::new();
     for path in paths {
-        // `/storage/disks/I/KEY` or `/storage/disks/I/partitions/J/KEY`.
-        let mut steps = path.split('/').skip(3);
-        let index = |s: Option<&str>| s.and_then(|s| s.parse::<usize>().ok());
-        let Some(d) = index(steps.next()).and_then(|i| work.disks.get(i)) else {
+        let Some((d, part)) = owner(work, path) else {
             continue;
         };
-        let j = index(steps.nth(1));
-        let part = j.and_then(|j| d.parts.get(j));
+        let disk = &d.name;
         let (text, answer) = match (code, part) {
-            ("table", _) => {
-                let (is, other) = if d.gpt {
-                    ("GPT", "dos")
-                } else {
-                    ("MBR", "gpt")
-                };
-                (
-                    format!("{} {is}", d.name),
-                    format!("{}.table={other}", d.name),
-                )
-            }
-            ("disk_id", _) => (
-                format!("{} {}", d.name, d.id),
-                format!("{}.id={}", d.name, d.id),
-            ),
+            ("table", _) if d.gpt => (format!("{disk} GPT"), format!("{disk}.table=dos")),
+            ("table", _) => (format!("{disk} MBR"), format!("{disk}.table=gpt")),
+            ("disk_id", _) => (format!("{disk} {}", d.id), format!("{disk}.id={}", d.id)),
             ("disk_size", _) => {
-                let n = d.bytes / d.sector.max(1);
+                let (size, n) = (show::size(d.bytes), d.sectors());
                 (
-                    format!("{} {}, {n} sectors", d.name, show::size(d.bytes)),
-                    format!("{}.sectors={n}", d.name),
+                    format!("{disk} {size}, {n} sectors"),
+                    format!("{disk}.sectors={n}"),
                 )
             }
-            ("sector_size", _) => (String::new(), format!("{}.sector-size=4096", d.name)),
+            ("sector_size", _) => (String::new(), format!("{disk}.sector-size=4096")),
             ("starts", Some(p)) => {
-                let text = format!("{} at sector {}, {} long", p.name, p.start, p.sectors);
+                let (name, start, sectors) = (&p.name, p.start, p.sectors);
                 let answer = if path.ends_with("/sectors") {
-                    format!("{}.sectors={}", p.name, p.sectors)
+                    format!("{name}.sectors={sectors}")
                 } else {
-                    format!("{}.start={}", p.name, p.start)
+                    format!("{name}.start={start}")
                 };
+                let text = format!("{name} at sector {start}, {sectors} long");
                 (text, answer)
             }
             ("types", Some(p)) => (
@@ -583,19 +580,19 @@ fn used(work: &Work<'_>, code: &str, paths: &[String]) -> (String, Vec<String>) 
 /// Whether fstab or a command line has a PARTUUID in the form an MBR gives:
 /// it is made from the disk's id.
 fn mbr_partuuid(work: &Work<'_>) -> bool {
+    // autorewritten
     let of_mbr = |spec: &str| {
-        refs::tag(spec, "PARTUUID").is_some_and(|u| {
-            let parts = u.split_once('-');
-            parts
-                .is_some_and(|(id, n)| signature(id).is_some() && !n.is_empty() && !n.contains('-'))
+        let uuid = refs::tag(spec, "PARTUUID").unwrap_or_default();
+        uuid.split_once('-').is_some_and(|(id, number)| {
+            signature(id).is_some() && !number.is_empty() && !number.contains('-')
         })
     };
-    let lines = work.facts.fstab.here().into_iter().flatten();
-    lines.into_iter().any(|l| of_mbr(&l.spec))
+    let mut fstab = work.facts.fstab.here().into_iter().flatten();
+    fstab.any(|l| of_mbr(&l.spec))
         || refuse::command_lines(work.facts)
             .iter()
-            .flat_map(|(_, c)| c.iter())
-            .filter_map(|(_, v)| v.as_deref())
+            .flat_map(|(_, words)| words.iter())
+            .filter_map(|(_, value)| value.as_deref())
             .any(of_mbr)
 }
 
@@ -604,21 +601,17 @@ pub(super) const ONLY_LOG: &str = "only Mondo's log has it";
 
 /// One open point for each kind of guess, over all disks.
 pub(super) fn guesses(work: &mut Work<'_>) {
+    // autorewritten
     let mut all = std::mem::take(&mut work.nolog);
-    let gaps = all.said.remove("gaps").unwrap_or_default();
-    let mut gaps = if gaps.is_empty() {
-        String::new()
-    } else {
-        format!("; there may have been a partition {} too", gaps.join(", "))
-    };
-    let idle = all.said.remove("idle").unwrap_or_default();
-    if !idle.is_empty() {
-        let _ = write!(
-            gaps,
+    let gaps = all.said.remove("gaps").map_or_else(String::new, |g| {
+        format!("; there may have been a partition {} too", g.join(", "))
+    });
+    let idle = all.said.remove("idle").map_or_else(String::new, |i| {
+        format!(
             "; the size of the swap {} may be one that Mondo made up",
-            idle.join(", ")
-        );
-    }
+            i.join(", ")
+        )
+    });
     let why = if work.facts.fdisk.here().is_none() {
         ONLY_LOG
     } else {
@@ -646,14 +639,14 @@ pub(super) fn guesses(work: &mut Work<'_>) {
                 format!("the kind of partition table: {used}"),
                 "the machine doesn't start from the disk",
             ),
+            "disk_id" if named => (
+                format!("a new disk id: {used}"),
+                "PARTUUID=, as fstab or the kernel command line has it, is made of the old one, \
+                 and doesn't find its partition",
+            ),
             "disk_id" => (
                 format!("a new disk id: {used}"),
-                if named {
-                    "PARTUUID=, as fstab or the kernel command line has it, is made of the old \
-                     one, and doesn't find its partition"
-                } else {
-                    "what names the old one doesn't find it"
-                },
+                "what names the old one doesn't find it",
             ),
             "disk_size" => (
                 format!("the size of the disk, just what the partitions need: {used}"),
@@ -664,7 +657,10 @@ pub(super) fn guesses(work: &mut Work<'_>) {
                 "on a disk with 4096-byte sectors the partitions aren't where the table says",
             ),
             "starts" => (
-                format!("the partitions of {on} lie one after the other, by number: {used}{gaps}"),
+                format!(
+                    "the partitions of {on} lie one after the other, by number: \
+                     {used}{gaps}{idle}"
+                ),
                 "they aren't where they were; a partition that isn't recorded is lost",
             ),
             "types" => (

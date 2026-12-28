@@ -422,6 +422,7 @@ impl<L: Line> Plain<L> {
         opts: &[Opt],
         empty: Option<usize>,
     ) -> io::Result<Pick> {
+        // autoreviewed: original kept
         let mut items: Vec<String> = numbered
             .iter()
             .enumerate()
@@ -454,6 +455,7 @@ impl<L: Line> Plain<L> {
 
     /// `Choose [...]: ` until a choice comes.
     fn ask(&mut self, numbers: usize, opts: &[Opt], empty: Option<usize>) -> io::Result<Pick> {
+        // autoreviewed: original kept
         let mut keys: Vec<String> = Vec::new();
         match numbers {
             0 => {}
@@ -505,6 +507,7 @@ impl<L: Line> Plain<L> {
         empty: Option<usize>,
         blocked: &[(usize, Clean)],
     ) -> io::Result<Answer<usize>> {
+        // autoreviewed: original kept
         self.header(chrome)?;
         self.say(text)?;
         if let Some(n) = notice {
@@ -542,6 +545,7 @@ impl<L: Line> Plain<L> {
         after: &Clean,
         buttons: &[Button],
     ) -> io::Result<Answer<usize>> {
+        // autoreviewed: original kept
         self.header(chrome)?;
         self.say(text)?;
         let mut s = String::new();
@@ -566,6 +570,7 @@ impl<L: Line> Plain<L> {
     /// After an empty line where text is typed: the other choices, and
     /// `t` to type again.  None means type again.
     fn other_choices<T>(&mut self, buttons: &[Button]) -> io::Result<Option<Answer<T>>> {
+        // autoreviewed: original kept
         let others: Vec<Button> = buttons
             .iter()
             .filter(|b| b.act != Act::Ok)
@@ -587,6 +592,7 @@ impl<L: Line> Plain<L> {
 
     /// Text and buttons: Enter alone when OK is the only one.
     fn buttons_only(&mut self, buttons: &[Button]) -> io::Result<Answer<()>> {
+        // autoreviewed: original kept
         if buttons.len() <= 1 {
             loop {
                 self.out("Press Enter to go on: ")?;
@@ -1271,7 +1277,11 @@ impl<L: Line> Plain<L> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::ui::{Input, Menu, Message, Password, Progress, Question, Radio, TextView};
+    use crate::secret::CAP;
+    use crate::ui::{
+        Choose, Chosen, Cycle, CycleRow, Input, Menu, Message, Passphrase, Password, Progress,
+        Question, Radio, Review, SerialRow, TextView, Words,
+    };
     use std::collections::VecDeque;
 
     pub enum In {
@@ -1320,6 +1330,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn read(&mut self, timeout_ms: Option<u64>) -> io::Result<Byte> {
+            // autorewritten
             if let Some(&(at, ms)) = self.pauses.front() {
                 if at == self.read {
                     match timeout_ms {
@@ -1359,8 +1370,57 @@ pub(crate) mod tests {
         }
     }
 
+    /// Its bytes and events, then `Eof` or `Signal` for ever.  Every call
+    /// is noted, and the one numbered `fails` (from 1) is an error.
+    struct LogLine {
+        input: VecDeque<Byte>,
+        end: Byte,
+        calls: Vec<String>,
+        fails: usize,
+    }
+
+    impl LogLine {
+        fn new(typed: &str, end: Byte, fails: usize) -> LogLine {
+            LogLine {
+                input: typed.bytes().map(Byte::Got).collect(),
+                end,
+                calls: Vec::new(),
+                fails,
+            }
+        }
+
+        fn call(&mut self, what: String) -> io::Result<()> {
+            self.calls.push(what);
+            if self.calls.len() == self.fails {
+                return Err(io::Error::other(format!("call {} failed", self.fails)));
+            }
+            Ok(())
+        }
+    }
+
+    impl Line for LogLine {
+        fn write(&mut self, s: &str) -> io::Result<()> {
+            self.call(format!("write {s}"))
+        }
+        fn read(&mut self, timeout_ms: Option<u64>) -> io::Result<Byte> {
+            self.call(format!("read {timeout_ms:?}"))?;
+            Ok(self.input.pop_front().unwrap_or(self.end))
+        }
+        fn quiet(&mut self, on: bool) -> io::Result<()> {
+            self.call(format!("quiet {on}"))
+        }
+        fn now_ms(&mut self) -> u64 {
+            0
+        }
+    }
+
     fn o(s: &str) -> Clean {
         Clean::ours(s)
+    }
+
+    /// Every dialog's title here is `T`.
+    fn title() -> Chrome {
+        Chrome::ours("Screen", "T")
     }
 
     fn plain(s: &str) -> Plain<FakeLine> {
@@ -1376,7 +1436,23 @@ pub(crate) mod tests {
         s
     }
 
+    /// The answer to one dialog with TYPED at it, and what it wrote after
+    /// the program's first line.
+    fn ask<T>(typed: &str, dialog: impl FnOnce(&mut Plain<FakeLine>) -> T) -> (T, String) {
+        let mut p = plain(typed);
+        let answer = dialog(&mut p);
+        let s = out(p);
+        let rest = s.strip_prefix("BackOtter rescue (plain mode)\n");
+        (answer, rest.expect("the first line").to_string())
+    }
+
+    /// A secret answer, in clear.
+    fn clear(a: Answer<Secret>) -> Answer<String> {
+        a.map(|s| String::from_utf8_lossy(s.expose()).into_owned())
+    }
+
     fn machines() -> Menu {
+        // autorewritten
         let items = vec![
             (
                 o("lovelace"),
@@ -1391,6 +1467,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_menu_as_rescue_tui_md_draws_it() {
+        // autorewritten
         let mut p = plain("2\n");
         assert_eq!(p.menu(&machines()), Answer::Ok(1));
         assert_eq!(
@@ -1403,187 +1480,540 @@ pub(crate) mod tests {
         );
     }
 
+    /// `plain_text` stands for the text, the items and `after`, and only
+    /// then is the notice said.
+    #[test]
+    fn a_menu_with_a_plain_text_of_its_own() {
+        // autorewritten
+        let mut m = machines();
+        m.notice = Some(o("Why not."));
+        assert!(!ask("1\n", |p| p.menu(&m)).1.contains("Why not."));
+        m.plain_text = Some(o("Two disks."));
+        m.plain_items = vec![o("change disk 1"), o("change disk 2"), o("change both")];
+        assert_eq!(
+            ask("3\n", |p| p.menu(&m)),
+            (
+                Answer::Ok(2),
+                "Machine\nTwo disks.\nWhy not.\n\
+                 \x20 1) change disk 1   2) change disk 2   3) change both   b) back\n\
+                 \x20 s) shell\nChoose [1-3, b, s]: "
+                    .to_string()
+            )
+        );
+    }
+
     /// Type a location with backups found: a row's number, Enter for the
     /// row chosen, or `t` and the address.
     #[test]
     fn a_list_and_a_field_take_a_number_or_t_and_an_address() {
-        let mut c = ui::Choose::new(
-            Chrome::ours("Machine", "Where is the backup?"),
-            Clean::ours("Found:"),
-            vec![Clean::ours("disk a"), Clean::ours("disk b")],
+        // autorewritten
+        let mut c = Choose::new(
+            title(),
+            o("Found:"),
+            vec![o("disk a"), o("disk b")],
             Some(0),
         );
-        c.between = Clean::ours("Or type:");
+        c.between = o("Or type:");
+        c.after = o("After.");
         c.buttons = vec![Button::ok(), Button::shell()];
+        let answer = |c: &Choose, typed: &str| ask(typed, |p| Ui::choose(p, c)).0;
+        let typed = |s: &str| Answer::Ok(Chosen::Typed(s.to_string()));
+        assert_eq!(answer(&c, "2\n"), Answer::Ok(Chosen::Row(1)));
+        assert_eq!(answer(&c, "\n"), Answer::Ok(Chosen::Row(0)));
+        assert_eq!(answer(&c, "s\n"), Answer::Shell);
+        assert_eq!(answer(&c, "t\n"), Answer::Quit, "the end of input");
+        let choices = "  t) type the address   s) shell\nChoose [1-2, t, s]: ";
         assert_eq!(
-            ui::Ui::choose(&mut plain("2\n"), &c),
-            Answer::Ok(ui::Chosen::Row(1))
+            ask("t\n \nt\n/srv/x \n", |p| Ui::choose(p, &c)),
+            (
+                typed("/srv/x "),
+                format!(
+                    "T\nFound:\n  1) disk a\n  2) disk b\nOr type:\nAfter.\n\
+                     {choices}> {choices}> "
+                )
+            ),
+            "a blank address: the choices again"
         );
+        let (fits, long) = ("é".repeat(ui::INPUT_MAX), "é".repeat(ui::INPUT_MAX + 1));
+        assert_eq!(answer(&c, &format!("t\n{long}\nt\n{fits}\n")), typed(&fits));
+        let long = "x".repeat(LINE_MAX + 1);
         assert_eq!(
-            ui::Ui::choose(&mut plain("\n"), &c),
-            Answer::Ok(ui::Chosen::Row(0))
+            answer(&c, &format!("t\n{long}\n2\n")),
+            Answer::Ok(Chosen::Row(1))
         );
-        let mut p = plain("t\n\nt\n/srv/x\n");
+        // `t` is always the field, whatever letters the buttons want.
+        c.buttons = vec![Button::other("Tell", Some('t'), 1)];
+        assert_eq!(answer(&c, "t\nx\n"), typed("x"));
+        c.chosen = Some(2);
         assert_eq!(
-            ui::Ui::choose(&mut p, &c),
-            Answer::Ok(ui::Chosen::Typed("/srv/x".into()))
+            answer(&c, "\n2\n"),
+            Answer::Ok(Chosen::Row(1)),
+            "no such row"
         );
-        let s = out(p);
-        assert!(
-            s.contains("  1) disk a\n  2) disk b\n")
-                && s.contains("t) type the address")
-                && s.contains("Choose [1-2, t, s]: "),
-            "{s}"
-        );
-        assert_eq!(ui::Ui::choose(&mut plain("s\n"), &c), Answer::Shell);
     }
 
     #[test]
     fn wrong_and_empty_answers_ask_again() {
-        let mut p = plain("\n9\nx\n  B \n");
-        assert_eq!(p.menu(&machines()), Answer::Back);
-        let s = out(p);
-        assert_eq!(s.matches("Choose [1-2, b, s]: ").count(), 4);
-        assert_eq!(s.matches("Type one of 1-2, b, s.").count(), 2, "{s}");
-        assert_eq!(plain("s\n").menu(&machines()), Answer::Shell);
-        assert_eq!(
-            plain("").menu(&machines()),
-            Answer::Quit,
-            "the end of input"
-        );
+        // autorewritten
+        let (a, s) = ask("\n9\nx\n0\n  B \n", |p| p.menu(&machines()));
+        assert_eq!(a, Answer::Back);
+        assert_eq!(s.matches("Choose [1-2, b, s]: ").count(), 5);
+        assert_eq!(s.matches("Type one of 1-2, b, s.\n").count(), 3, "{s}");
+        let answer = |typed: &str| ask(typed, |p| p.menu(&machines())).0;
+        assert_eq!(answer("s\n"), Answer::Shell);
+        assert_eq!(answer("01\n"), Answer::Ok(0));
+        assert_eq!(answer("99999999999999999999999\n2\n"), Answer::Ok(1));
+        assert_eq!(answer("2"), Answer::Ok(1), "a last line with no newline");
+        assert_eq!(answer(""), Answer::Quit, "the end of input");
     }
 
+    /// LINE_MAX bytes are a (wrong) answer; one more, and nothing is said.
     #[test]
     fn a_line_longer_than_4_kib_is_asked_again() {
-        let mut p = plain(&format!("{}\n1\n", "1".repeat(LINE_MAX + 10)));
+        for (len, told) in [(LINE_MAX, 1), (LINE_MAX + 1, 0), (LINE_MAX + 10, 0)] {
+            let (a, s) = ask(&format!("{}\n1\n", "x".repeat(len)), |p| {
+                p.menu(&machines())
+            });
+            assert_eq!(a, Answer::Ok(0));
+            assert_eq!(s.matches("Choose").count(), 2);
+            assert_eq!(s.matches("Type one of").count(), told, "{len}");
+        }
+    }
+
+    /// The LF of a CR LF is no line of its own, though another dialog
+    /// reads it, or a password's quiet reading.
+    #[test]
+    fn a_cr_lf_ends_one_line() {
+        // autorewritten
+        let mut p = plain("2\r\n1\r\npw\r\n\n2\n");
+        assert_eq!(p.menu(&machines()), Answer::Ok(1));
         assert_eq!(p.menu(&machines()), Answer::Ok(0));
-        assert_eq!(out(p).matches("Choose").count(), 2);
+        let pw = Password::new(title(), o("x"));
+        assert_eq!(clear(p.password(&pw)), Answer::Ok("pw".to_string()));
+        assert_eq!(p.menu(&machines()), Answer::Ok(1));
+        let s = out(p);
+        assert_eq!(s.matches("Choose").count(), 4, "one empty line: {s}");
+        assert_eq!(s.matches("BackOtter").count(), 1, "said once");
     }
 
     #[test]
     fn a_radio_list_and_its_buttons() {
-        let mut r = Radio::new(
-            Chrome::ours("Machine", "Which machine?"),
-            o("Pick one."),
-            vec![o("a"), o("b")],
-            None,
-        );
+        // autorewritten
+        let mut r = Radio::new(title(), o("Pick one."), vec![o("a"), o("b")], Some(0));
+        r.after = o("After.");
+        r.blocked = vec![(0, o("Not a."))];
         r.buttons = vec![
-            ui::Button::ok(),
-            ui::Button::other("Type a location", None, 3),
-            ui::Button::other("Keyboard", Some('k'), 4),
+            Button::ok(),
+            Button::other("Type a location instead", None, 3),
+            Button::other("Keyboard", Some('k'), 4),
         ];
-        let mut p = plain("t\n");
-        assert_eq!(p.radio(&r), Answer::Button(3));
-        assert!(out(p).contains("  t) type a location   k) keyboard\nChoose [1-2, t, k]: "));
+        let whole = "T\nPick one.\n  1) a\n  2) b\nAfter.\n  \
+                     t) type a location instead   k) keyboard\nChoose [1-2, t, k]: ";
+        assert_eq!(
+            ask("t\n", |p| p.radio(&r)),
+            (Answer::Button(3), whole.to_string())
+        );
+        // The Kelvin sign is a K too.
+        assert_eq!(ask("\u{212a}\n", |p| p.radio(&r)).0, Answer::Button(4));
+        assert_eq!(
+            ask("1\n\n2\n", |p| p.radio(&r)),
+            (
+                Answer::Ok(1),
+                format!("{whole}Not a.\n{whole}Choose [1-2, t, k]: ")
+            ),
+            "a blocked row: why, and the list again; an empty line takes nothing"
+        );
+    }
+
+    /// Rows among the letters (`plain_items`): only the question again
+    /// after a blocked one, and Enter takes the row chosen if it may.
+    #[test]
+    fn a_radio_list_in_flowing_lines() {
+        // autorewritten
+        let mut r = Radio::new(title(), o("Pick one."), vec![o("long a")], Some(0));
+        r.plain_items = vec![o("a"), o("b")];
+        r.after = o("After.");
+        r.blocked = vec![(0, o("Not a."))];
+        let start = "T\nPick one.\nAfter.\n  1) a   2) b   b) back\nChoose [1-2, b]: ";
+        assert_eq!(
+            ask("\n2\n", |p| p.radio(&r)),
+            (Answer::Ok(1), format!("{start}Choose [1-2, b]: "))
+        );
+        r.empty_takes = true;
+        assert_eq!(
+            ask("\n\nb\n", |p| p.radio(&r)),
+            (
+                Answer::Back,
+                start.to_string() + &"Not a.\nChoose [1-2, b]: ".repeat(2)
+            )
+        );
+        r.blocked.clear();
+        assert_eq!(ask("\n", |p| p.radio(&r)).0, Answer::Ok(0));
+        // A number comes before a button's own digit.
+        r.buttons = vec![
+            Button::other("x", Some('2'), 7),
+            Button::other("y", Some('3'), 8),
+        ];
+        assert_eq!(ask("2\n", |p| p.radio(&r)).0, Answer::Ok(1));
+        assert_eq!(ask("3\n", |p| p.radio(&r)).0, Answer::Button(8));
+    }
+
+    /// Own letters first, a later button's too; then b, s and o; then the
+    /// label's, then any.  The choices fill 72 columns, and no more.
+    #[test]
+    fn the_buttons_letters() {
+        // autorewritten
+        let mut m = Message::new(title(), Clean::default());
+        m.buttons = vec![
+            Button::other("Keyboard", Some('k'), 1),
+            Button::other("Kill it", None, 2),
+            Button::back(),
+            Button::new("Shell", None, Act::Shell),
+            Button::ok(),
+            Button::other("OK", None, 3),
+            Button::other("Ink", Some('i'), 4),
+        ];
+        let line = "  k) keyboard   l) kill it   b) back   s) shell   o) OK   a) OK   i) ink";
+        assert_eq!(line.len(), WIDTH);
+        let choose = "Choose [k, l, b, s, o, a, i]: ";
+        assert_eq!(
+            ask("a\n", |p| p.message(&m)),
+            (Answer::Button(3), format!("T\n{line}\n{choose}"))
+        );
+        assert_eq!(ask("o\n", |p| p.message(&m)).0, Answer::Ok(()));
+        m.buttons[6].label = o("Inks");
+        let line = line.replace("   i) ink", "\n  i) inks");
+        assert_eq!(
+            ask("i\n", |p| p.message(&m)),
+            (Answer::Button(4), format!("T\n{line}\n{choose}"))
+        );
+        // More buttons than letters: those with none left can't be picked.
+        m.buttons = (0..30).map(|n| Button::other("Z", None, n)).collect();
+        m.buttons.push(Button::other("Quiet", Some('q'), 99));
+        assert_eq!(ask("z\n", |p| p.message(&m)).0, Answer::Button(0));
+        assert_eq!(ask("y\n", |p| p.message(&m)).0, Answer::Button(24));
+        assert_eq!(ask("q\n", |p| p.message(&m)).0, Answer::Button(99));
     }
 
     #[test]
     fn text_is_typed_and_an_empty_line_shows_the_choices() {
-        let i = Input::new(
-            Chrome::ours("Machine", "Where is the backup?"),
-            o("Type the address."),
-        );
-        let mut p = plain("sftp://nas.local/x\n");
-        assert_eq!(p.input(&i), Answer::Ok("sftp://nas.local/x".to_string()));
-        let mut p = plain("\nt\nb\n\nb\n");
+        // autorewritten
+        let mut i = Input::new(title(), o("Type the address."));
+        i.after = o("After.");
+        i.notice = Some(o("Not that one."));
+        let answer = |i: &Input, typed: &str| ask(typed, |p| p.input(i)).0;
+        let ok = |s: &str| Answer::Ok(s.to_string());
+        assert_eq!(answer(&i, "sftp://nas.local/x\n"), ok("sftp://nas.local/x"));
         assert_eq!(
-            p.input(&i),
-            Answer::Ok("b".to_string()),
+            ask("\nt\nb\n\nb\n", |p| p.input(&i)),
+            (
+                ok("b"),
+                "T\nType the address.\nAfter.\nNot that one.\n\
+                 >   b) back   t) type it again\nChoose [b, t]: > "
+                    .to_string()
+            ),
             "t types again, and b is then text"
         );
-        assert_eq!(plain("\nb\n").input(&i), Answer::Back);
-        let mut short = i.clone();
-        short.max = 3;
-        let mut p = plain("abcd\nabc\n");
-        assert_eq!(p.input(&short), Answer::Ok("abc".to_string()));
-        assert!(out(p).contains("longer than 3 characters"));
+        assert_eq!(answer(&i, "\nb\n"), Answer::Back);
+        assert_eq!(answer(&i, "\n"), Answer::Quit);
+        assert_eq!(answer(&i, " \n"), ok(" "), "blanks are text, and kept");
         // CR LF is one line end; control characters are dropped.
-        assert_eq!(plain("a\x07b\r\n").input(&i), Answer::Ok("ab".to_string()));
+        assert_eq!(answer(&i, "a\x07\tb\u{9b}\r\n"), ok("ab"));
+        let mut p = Plain::new(
+            FakeLine::new(vec![In::Bytes(b"a\xffb\n".to_vec())]),
+            Lines::Utf8,
+        );
+        assert_eq!(p.input(&i), ok("a\u{fffd}b"));
+        // Too long, by characters: `max`, and never over INPUT_MAX.
+        i.max = 3;
+        let (a, s) = ask("abcd\néée\n", |p| p.input(&i));
+        assert_eq!(a, ok("éée"));
+        assert!(s.ends_with("> That's longer than 3 characters: type it again.\n> "));
+        i.max = 1000;
+        let long = "x".repeat(LINE_MAX + 1);
+        let (a, s) = ask(&format!("{long}\n{}\nx\n", &long[..257]), |p| p.input(&i));
+        assert_eq!(a, ok("x"));
+        assert_eq!(s.matches("longer than 256 characters").count(), 2);
+        // Nothing to choose but OK: an empty line is the answer.
+        i.buttons = vec![Button::ok()];
+        assert_eq!(answer(&i, "\n"), ok(""));
     }
 
     #[test]
     fn a_password_is_read_quietly_byte_by_byte() {
-        let pw = Password::new(
-            Chrome::ours("Repository", "The backup password"),
+        // autorewritten
+        let mut pw = Password::new(
+            title(),
             o("Type the backup password, or press Enter alone for other choices:"),
         );
         let mut p = plain("hunterX\x7f2\r\n");
-        match p.password(&pw) {
-            Answer::Ok(s) => assert_eq!(s.expose(), b"hunter2"),
-            _ => panic!("no secret"),
-        }
+        assert_eq!(clear(p.password(&pw)), Answer::Ok("hunter2".to_string()));
         let f = p.into_line();
         assert_eq!(f.quiet, [true, false]);
         assert!(!f.out.contains("hunter"));
         assert_eq!(f.out_quiet, "> ", "only the prompt while quiet");
         assert!(f.out.ends_with("> \n"));
-        // Ctrl-U empties it; non-ASCII is said; Ctrl-C quits with echo back.
-        let mut p = plain("abc\x15d\u{e9}\n");
-        match p.password(&pw) {
-            Answer::Ok(s) => assert_eq!(s.expose(), "dé".as_bytes()),
-            _ => panic!("no secret"),
+
+        let answer = |pw: &Password, typed: &str| {
+            let (a, s) = ask(typed, |p| p.password(pw));
+            (clear(a), s)
+        };
+        let ok = |s: &str| Answer::Ok(s.to_string());
+        // Ctrl-U empties it, Backspace takes a whole character; Ctrl-D in
+        // the middle and other control characters are nothing.
+        assert_eq!(answer(&pw, "abc\x15dé\x08e\x04\x01\x1bf\n").0, ok("def"));
+        let (a, s) = answer(&pw, "dé\n");
+        assert_eq!(a, ok("dé"));
+        assert!(s.ends_with(
+            "> \nThat has a character that isn't plain ASCII: \
+             the keyboard must match the password's.\n"
+        ));
+        for quit in ["abc\x03", "\x04", "abc"] {
+            let mut p = plain(quit);
+            assert_eq!(clear(p.password(&pw)), Answer::Quit, "{quit:?}");
+            let f = p.into_line();
+            assert_eq!(f.quiet, [true, false], "echo back on");
+            assert!(f.out.ends_with("> \n"));
         }
-        assert!(p.into_line().out.contains("isn't plain ASCII"));
-        let mut p = plain("abc\x03");
-        assert!(matches!(p.password(&pw), Answer::Quit));
-        assert_eq!(p.into_line().quiet, [true, false]);
         // An empty line: the other choices, b goes back.
-        let mut p = plain("\nb\n");
-        assert!(matches!(p.password(&pw), Answer::Back));
-        assert!(
-            p.into_line()
-                .out
-                .contains("  b) back   t) type it again\nChoose [b, t]: ")
+        let (a, s) = answer(&pw, "\nt\n\nb\n");
+        assert_eq!(a, Answer::Back);
+        let choices = "> \n  b) back   t) type it again\nChoose [b, t]: ";
+        assert!(s.ends_with(&choices.repeat(2)), "{s}");
+        // Too long: asked again, unless Ctrl-U emptied it.  Backspace
+        // can't mend it: what didn't fit is gone.
+        let full = "x".repeat(CAP);
+        assert_eq!(answer(&pw, &format!("{full}\n")).0, ok(&full));
+        assert_eq!(
+            answer(&pw, &format!("{full}y\x7fz\nok\n")),
+            (
+                ok("ok"),
+                format!(
+                    "T\n{}\n> \nThat's longer than 1024 bytes: type it again.\n> \n",
+                    pw.text.as_str()
+                )
+            )
         );
-        // Too long: asked again.
-        let mut p = plain(&format!("{}\nok\n", "x".repeat(crate::secret::CAP + 1)));
-        match p.password(&pw) {
-            Answer::Ok(s) => assert_eq!(s.expose(), b"ok"),
-            _ => panic!("no secret"),
+        let (a, s) = answer(&pw, &format!("{full}y\x15ok\n"));
+        assert_eq!(a, ok("ok"));
+        assert!(!s.contains("longer"));
+        // Nothing to choose but OK: an empty password is the answer.
+        pw.buttons = vec![Button::ok()];
+        assert_eq!(answer(&pw, "\n").0, ok(""));
+    }
+
+    #[test]
+    fn passphrases_a_label_each() {
+        // autorewritten
+        let mut d = Passphrase::new(title(), o("x"), vec![o("New:"), o("Again:")]);
+        d.after = o("After.");
+        d.notice = Some(o("They differ."));
+        let answer = |d: &Passphrase, typed: &str| {
+            let (a, s) = ask(typed, |p| p.passphrase(d));
+            let clear = |s: &Secret| String::from_utf8_lossy(s.expose()).into_owned();
+            (a.map(|v| v.iter().map(clear).collect::<Vec<_>>()), s)
+        };
+        let ok = |a: &str, b: &str| Answer::Ok(vec![a.to_string(), b.to_string()]);
+        let intro = "T\nx\nAfter.\nThey differ.\n";
+        assert_eq!(
+            answer(&d, "ab\ncd\n"),
+            (ok("ab", "cd"), format!("{intro}New: \nAgain: \n"))
+        );
+        // Only the first one's empty line shows the other choices.
+        assert_eq!(answer(&d, "ab\n\n").0, ok("ab", ""));
+        assert_eq!(answer(&d, "\nb\n").0, Answer::Back);
+        assert_eq!(answer(&d, "ab\n\x03").0, Answer::Quit);
+        assert_eq!(
+            answer(&d, "\nt\nab\ncd\n"),
+            (
+                ok("ab", "cd"),
+                format!(
+                    "{intro}New: \n  b) back   t) type it again\nChoose [b, t]: \
+                     New: \nAgain: \n"
+                )
+            )
+        );
+        // A second one too long: both again.
+        let long = "x".repeat(CAP + 1);
+        assert_eq!(
+            answer(&d, &format!("ab\n{long}\ncd\nef\n")),
+            (
+                ok("cd", "ef"),
+                format!(
+                    "{intro}New: \nAgain: \nThat's longer than 1024 bytes: type it again.\n\
+                     New: \nAgain: \n"
+                )
+            )
+        );
+        let mut p = plain("ab\ncd\n");
+        p.passphrase(&d);
+        let f = p.into_line();
+        assert_eq!(f.quiet, [true, false, true, false]);
+        assert_eq!(f.out_quiet, "New: Again: ");
+        d.labels.clear();
+        assert_eq!(answer(&d, "").0, Answer::Ok(vec![]));
+    }
+
+    #[test]
+    fn recovery_words_are_completed_and_read_back() {
+        // autorewritten
+        let mut d = Words::new(title(), o("full screen's"), o("Type the 12 words."));
+        d.after = o("After.");
+        let answer = |d: &Words, typed: &str| {
+            let (a, s) = ask(typed, |p| p.words(d));
+            (clear(a), s)
+        };
+        let typed = "1 ABAN, abil 3 able  abou,abov abse abso abst absu abus acce acci\n";
+        let choose = "  y) these are right, try them   n) type them again   b) back\n\
+                      Choose [y, n, b]: ";
+        let key = "abandon ability able about above absent \
+                   absorb abstract absurd abuse access accident";
+        let read_back = format!(
+            "You typed:\n\
+             \x20 1 abandon    2 ability    3 able       4 about\n\
+             \x20 5 above      6 absent     7 absorb     8 abstract\n\
+             \x20 9 absurd    10 abuse     11 access    12 accident\n{choose}"
+        );
+        assert_eq!(
+            answer(&d, &format!("{typed}n\n{typed}y\n")),
+            (
+                Answer::Ok(key.to_string()),
+                format!("T\nType the 12 words.\nAfter.\n> {read_back}> {read_back}")
+            )
+        );
+        assert_eq!(answer(&d, &format!("{typed}b\n")).0, Answer::Back);
+        assert_eq!(answer(&d, &format!("{typed}\x03")).0, Answer::Quit);
+        d.buttons.push(Button::other("Nay", None, 1));
+        assert_eq!(answer(&d, &format!("{typed}a\n")).0, Answer::Button(1));
+        d.buttons.pop();
+        // What is wrong with a line: its first wrong word, else how many.
+        for (line, why) in [
+            (
+                "zoo zoo",
+                "That's 2 words; the key has 12.  Type them again.",
+            ),
+            (
+                &"zoo ".repeat(13),
+                "That's 13 words; the key has 12.  Type them again.",
+            ),
+            ("7", "That's 0 words; the key has 12.  Type them again."),
+            (
+                "1. zoo",
+                "Word 1, 1., isn't the start of any recovery word.",
+            ),
+            (
+                "1 zoo 2 quax th",
+                "Word 2, quax, isn't the start of any recovery word.",
+            ),
+            (
+                "th quax",
+                "Word 1, th, is the start of more than one word: thank, that, theme.",
+            ),
+            (
+                "abcdefghijklmnopq",
+                "Word 1, abcdefghijklmno>, isn't the start of any recovery word.",
+            ),
+        ] {
+            let (a, s) = answer(&d, &format!("{line}\n"));
+            assert_eq!(a, Answer::Quit);
+            assert!(s.ends_with(&format!("> {why}\n> ")), "{s}");
         }
+        let (_, s) = answer(&d, &format!("{}\n", "x".repeat(CAP + 1)));
+        assert!(s.ends_with("> That's longer than 1024 bytes: type it again.\n> "));
+        // An empty line shows the other choices, if there are any.
+        let (a, s) = answer(&d, "\nb\n");
+        assert_eq!(a, Answer::Back);
+        assert!(s.ends_with(">   b) back   t) type it again\nChoose [b, t]: "));
+        d.buttons = vec![Button::ok()];
+        d.plain = Clean::default();
+        assert_eq!(
+            answer(&d, "\n"),
+            (Answer::Quit, "T\nfull screen's\nAfter.\n> > ".to_string())
+        );
+        // The words are read off paper: echo stays on.
+        let mut p = plain(&format!("{typed}y\n"));
+        p.words(&d);
+        assert!(p.into_line().quiet.is_empty());
     }
 
     #[test]
     fn yes_no_message_and_view() {
-        let q = Question::new(Chrome::ours("a", "Restore now?"), o("Sure?"));
-        let mut p = plain("n\n");
-        assert_eq!(p.yes_no(&q), Answer::Ok(false));
-        let s = out(p);
-        assert!(s.ends_with("  y) yes   n) no\nChoose [y, n]: "), "{s:?}");
-        let m = Message::new(Chrome::ours("a", "Done"), o("All back."));
-        let mut p = plain("\n");
-        assert_eq!(p.message(&m), Answer::Ok(()));
-        assert!(out(p).ends_with("Done\nAll back.\nPress Enter to go on: "));
-        let long = "x".repeat(300);
-        let v = TextView::new(
-            Chrome::ours("Review", "Every command"),
-            vec![o(&long), o("two")],
+        // autorewritten
+        let mut q = Question::new(title(), o("Sure?"));
+        assert_eq!(
+            ask("n\n", |p| p.yes_no(&q)),
+            (
+                Answer::Ok(false),
+                "T\nSure?\n  y) yes   n) no\nChoose [y, n]: ".to_string()
+            )
         );
-        let mut p = plain("\n");
-        assert_eq!(p.view(&v), Answer::Ok(()));
-        assert!(
-            out(p).contains(&format!("{long}\ntwo\n")),
+        // y and n are the two answers', whatever else there is.
+        q.buttons = vec![Button::other("Yell", Some('y'), 1), Button::back()];
+        assert_eq!(ask("y\n", |p| p.yes_no(&q)).0, Answer::Ok(true));
+        assert_eq!(ask("b\n", |p| p.yes_no(&q)).0, Answer::Back);
+
+        let mut m = Message::new(title(), o("All back."));
+        assert_eq!(
+            ask("what is typed\n", |p| p.message(&m)),
+            (
+                Answer::Ok(()),
+                "T\nAll back.\nPress Enter to go on: ".to_string()
+            )
+        );
+        assert_eq!(ask("", |p| p.message(&m)).0, Answer::Quit);
+        m.buttons.clear();
+        assert_eq!(ask("\n", |p| p.message(&m)).0, Answer::Ok(()));
+        m.buttons = vec![Button::back()];
+        let long = "x".repeat(LINE_MAX + 1);
+        assert_eq!(ask(&format!("{long}\n"), |p| p.message(&m)).0, Answer::Back);
+
+        let long = "x".repeat(300);
+        let v = TextView::new(title(), vec![o(&long), o("two\n\nthree")]);
+        assert_eq!(
+            ask("\n", |p| p.view(&v)),
+            (
+                Answer::Ok(()),
+                format!("T\n{long}\ntwo\n\nthree\nPress Enter to go on: ")
+            ),
             "never cut in plain mode"
         );
     }
 
     #[test]
-    fn hostile_strings_and_ascii_locales() {
-        let m = Message::new(
-            Chrome::ours("a", "t"),
-            Clean::text("evil\x1b[2J\u{9b}31m and Łódź", 100),
+    fn the_banner_comes_first_and_text_wraps_at_72_columns() {
+        // autorewritten
+        let mut m = Message::new(title(), o(&format!("{} end", "x".repeat(WIDTH - 3))));
+        m.chrome.banner = o("DRY RUN");
+        assert_eq!(
+            ask("\n", |p| p.message(&m)).1,
+            format!(
+                "DRY RUN\nT\n{}\nend\nPress Enter to go on: ",
+                "x".repeat(WIDTH - 3)
+            )
         );
-        let mut p = Plain::new(FakeLine::typed("\n"), Lines::Ascii);
-        p.message(&m);
-        let s = out(p);
-        assert!(s.contains("evil?[2J?31m and ??d?"), "{s}");
+    }
+
+    #[test]
+    fn hostile_strings_and_ascii_locales() {
+        // autorewritten
+        let m = Message::new(title(), Clean::text("evil\x1b[2J\u{9b}31m and Łódź", 100));
+        for (lines, city) in [
+            (Lines::Utf8, "Łódź"),
+            (Lines::Dec, "??d?"),
+            (Lines::Ascii, "??d?"),
+        ] {
+            let mut p = Plain::new(FakeLine::typed("\n"), lines);
+            p.message(&m);
+            let s = out(p);
+            assert!(s.contains(&format!("evil?[2J?31m and {city}\n")), "{s}");
+        }
     }
 
     /// Random bytes at every question: never a panic, never a control
     /// byte or escape out, every answer one the dialog has.
     #[test]
     fn random_input_never_gets_out() {
+        // autorewritten
         use crate::testkit::{Rng, fuzz_cases};
         let mut rng = Rng::new(0x9e37);
         let bytes: &[u8] = b"0123456789bsyntoq \n\r\x1b\x7f\x03\x15\x04\x9b\xc3\xa9[";
@@ -1626,119 +2056,356 @@ pub(crate) mod tests {
         }
     }
 
-    /// Bytes, then a caught signal for every read after them.
-    struct SigLine(VecDeque<u8>);
-
-    impl Line for SigLine {
-        fn write(&mut self, _: &str) -> io::Result<()> {
-            Ok(())
-        }
-        fn read(&mut self, _: Option<u64>) -> io::Result<Byte> {
-            Ok(self.0.pop_front().map_or(Byte::Signal, Byte::Got))
-        }
-        fn quiet(&mut self, _: bool) -> io::Result<()> {
-            Ok(())
-        }
-        fn now_ms(&mut self) -> u64 {
-            0
-        }
-    }
-
     #[test]
     fn a_signal_quits_and_drops_a_half_typed_line() {
-        let mut p = Plain::new(SigLine(b"2".iter().copied().collect()), Lines::Utf8);
+        // autorewritten
+        let signalled = |typed: &str| Plain::new(LogLine::new(typed, Byte::Signal, 0), Lines::Utf8);
+        let mut p = signalled("2");
         assert_eq!(
             p.menu(&machines()),
             Answer::Quit,
             "the 2 isn't taken as a line"
         );
-        let mut p = Plain::new(SigLine(b"abc".iter().copied().collect()), Lines::Utf8);
-        assert!(matches!(
-            p.password(&Password::new(Chrome::ours("a", "b"), o("x"))),
+        assert!(p.error().is_none(), "a signal is no error");
+        p.line().input.extend([Byte::Got(b'1'), Byte::Got(b'\n')]);
+        assert_eq!(p.menu(&machines()), Answer::Ok(0), "nor kept: 21");
+        let mut p = signalled("abc");
+        assert_eq!(
+            clear(p.password(&Password::new(title(), o("x")))),
             Answer::Quit
-        ));
-        let mut d = Progress::new(Chrome::ours("a", "b"), o("x"));
-        d.buttons = vec![ui::Button::other("Cancel", Some('c'), 1)];
-        let mut forever = || Tick::At {
+        );
+        let mut d = Progress::new(title(), o("x"));
+        d.buttons = vec![Button::other("Cancel", Some('c'), 1)];
+        assert_eq!(signalled("c").progress(&d, &mut running), Answer::Quit);
+    }
+
+    /// Each call of a password dialog failing in turn: it ends there, but
+    /// for echo, which goes back on once it was off.
+    #[test]
+    fn an_error_quits_and_leaves_echo_on() {
+        // autorewritten
+        let ask = |fails: usize| {
+            let mut p = Plain::new(LogLine::new("a\n", Byte::Eof, fails), Lines::Utf8);
+            let answer = clear(p.password(&Password::new(title(), o("x"))));
+            let error = p.error().map(io::Error::to_string);
+            (answer, error, p.into_line().calls)
+        };
+        let whole = [
+            "write BackOtter rescue (plain mode)\n",
+            "write T\n",
+            "write x\n",
+            "quiet true",
+            "write > ",
+            "read None",
+            "read None",
+            "quiet false",
+            "write \n",
+        ];
+        assert_eq!(
+            ask(0),
+            (
+                Answer::Ok("a".to_string()),
+                None,
+                whole.map(String::from).to_vec()
+            )
+        );
+        for fails in 1..=whole.len() {
+            let mut calls = whole[..fails].to_vec();
+            if (5..=7).contains(&fails) {
+                calls.push("quiet false");
+            }
+            let (answer, error, got) = ask(fails);
+            assert_eq!(answer, Answer::Quit);
+            assert_eq!(error, Some(format!("call {fails} failed")));
+            assert_eq!(got, calls);
+        }
+    }
+
+    /// The program's first line isn't tried again, and the error stays
+    /// for the exit code.
+    #[test]
+    fn after_an_error_the_next_dialog_goes_on() {
+        let mut p = Plain::new(LogLine::new("2\n", Byte::Eof, 1), Lines::Utf8);
+        assert_eq!(p.menu(&machines()), Answer::Quit);
+        assert_eq!(p.menu(&machines()), Answer::Ok(1));
+        assert!(p.error().is_some());
+        assert_eq!(p.into_line().calls[1], "write Machine\n");
+    }
+
+    #[test]
+    fn review_asks_for_each_serial() {
+        // autorewritten
+        let row = |n: u8, expect: &str| SerialRow {
+            text: o("full screen's"),
+            expect: expect.to_string(),
+            width: 6,
+            ask: o(&format!("Disk {n}?")),
+            wrong: o("No."),
+            confirmed: o(&format!("Disk {n} confirmed.")),
+        };
+        let mut d = Review {
+            chrome: title(),
+            text: o("full screen's"),
+            rows: vec![row(1, "F3A9C1"), row(2, "7HPL")],
+            after: o("full screen's"),
+            blocked: None,
+            notice: Some(o("Notice.")),
+            plain: o("Two disks."),
+            buttons: vec![
+                Button::other("Restore", None, 1),
+                Button::ok(),
+                Button::back(),
+            ],
+        };
+        let answer = |d: &Review, before: &[&str], typed: &str| {
+            let mut serials: Vec<String> = before.iter().map(|s| s.to_string()).collect();
+            let (a, s) = ask(typed, |p| p.review(d, &mut serials));
+            (a, serials, s)
+        };
+        let choose = "  r) restore   o) OK   b) back\nChoose [r, o, b]: ";
+        assert_eq!(
+            answer(&d, &[], "x\n f3 a9C1 \n7hpl\no\n"),
+            (
+                Answer::Ok(()),
+                vec!["f3 a9C1".to_string(), "7hpl".to_string()],
+                format!(
+                    "T\nTwo disks.\nNotice.\nDisk 1? No.\nDisk 1? Disk 1 confirmed.\n\
+                     Disk 2? Disk 2 confirmed.\n{choose}"
+                )
+            )
+        );
+        // One that matches already isn't asked for; what doesn't match
+        // stays; a value past the rows goes.
+        let (a, serials, s) = answer(&d, &["f3a9c1", "old", "more"], "x\n B \n");
+        assert_eq!(a, Answer::Back);
+        assert_eq!(serials, ["f3a9c1", "old"]);
+        assert!(s.ends_with("Notice.\nDisk 2? No.\nDisk 2? "), "{s}");
+        // Too long: asked again without a word.
+        let long = "x".repeat(LINE_MAX + 1);
+        let (_, _, s) = answer(&d, &["f3a9c1"], &format!("{long}\n"));
+        assert!(s.ends_with("Notice.\nDisk 2? Disk 2? "), "{s}");
+        // Blocked: OK says why, the other buttons work.
+        d.blocked = Some(o("Too small."));
+        let (a, _, s) = answer(&d, &["f3a9c1", "7hpl"], "o\nr\n");
+        assert_eq!(a, Answer::Button(1));
+        assert!(s.ends_with(&format!("{choose}Too small.\n{choose}")), "{s}");
+        // Back comes before a match, and nothing confirms an empty one.
+        d.rows = vec![row(1, "b")];
+        assert_eq!(answer(&d, &[], "b\n").0, Answer::Back);
+        d.rows = vec![row(1, "")];
+        assert!(answer(&d, &[""], "\n").2.ends_with("Disk 1? No.\nDisk 1? "));
+    }
+
+    #[test]
+    fn a_cycle_list_changes_a_row_at_a_time() {
+        // autorewritten
+        let row = |label: &str, choices: &[&str], start: usize| CycleRow {
+            label: o(label),
+            choices: choices.iter().map(|c| o(c)).collect(),
+            start,
+            note: o(&format!("Note on {label}")),
+        };
+        let mut d = Cycle {
+            chrome: title(),
+            text: o("Filesystems."),
+            rows: vec![
+                row("/ ", &["ext4", "btrfs"], 2),
+                row("/srv ", &["xfs", "ext4"], 1),
+                row("/boot ", &["ext2"], 0),
+                row("swap", &[], 0),
+            ],
+            after: o("After."),
+            as_was: o("as it was"),
+            changed: o("changed"),
+            cant: o("fixed"),
+            buttons: vec![Button::ok(), Button::shell()],
+        };
+        let rows = |root: &str| {
+            format!(
+                "  1) / {root}\n  2) /srv ext4  changed\n  3) /boot ext2  fixed\n\
+                 \x20 4) swap  fixed\nAfter.\n  o) OK   s) shell\nChoose [1-4, o, s]: "
+            )
+        };
+        let as_was = rows("ext4  as it was");
+        assert_eq!(
+            ask("1\n2\n3\no\n", |p| p.cycle(&d)),
+            (
+                Answer::Ok(vec![1, 1, 0, 0]),
+                format!(
+                    "T\nFilesystems.\n{as_was}Note on /\n\
+                     \x20 1) ext4   2) btrfs   b) back\nChoose [1-2, b]: {0}Note on /boot\n{0}",
+                    rows("btrfs  changed")
+                )
+            )
+        );
+        let kept = Answer::Ok(vec![0, 1, 0, 0]);
+        assert_eq!(
+            ask("1\nb\no\n", |p| p.cycle(&d)).0,
+            kept,
+            "back changes nothing"
+        );
+        assert_eq!(ask("s\n", |p| p.cycle(&d)).0, Answer::Shell);
+        d.rows.clear();
+        assert_eq!(ask("o\n", |p| p.cycle(&d)).0, Answer::Ok(vec![]));
+    }
+
+    /// A tick with no percentage, for ever.
+    fn running() -> Tick {
+        Tick::At {
             text: None,
             pct: None,
             line: o("running"),
             next_ms: 1000,
+        }
+    }
+
+    /// What a progress dialog writes under its title for these lines, one
+    /// every EVERY_MS, with nothing typed; and the time it took.
+    fn progress_lines(every_ms: u64, ticks: &[(Option<u8>, &str)]) -> (String, u64) {
+        // autorewritten
+        let mut ticks = ticks.iter();
+        let mut tick = || match ticks.next() {
+            Some(&(pct, line)) => Tick::At {
+                text: None,
+                pct,
+                line: o(line),
+                next_ms: every_ms,
+            },
+            None => Tick::Done,
         };
-        let mut p = Plain::new(SigLine(b"c".iter().copied().collect()), Lines::Utf8);
-        assert_eq!(p.progress(&d, &mut forever), Answer::Quit);
+        let mut p = Plain::new(FakeLine::new(vec![In::Pause(1_000_000)]), Lines::Utf8);
+        let d = Progress::new(title(), Clean::default());
+        assert_eq!(p.progress(&d, &mut tick), Answer::Ok(()));
+        let now = p.line().now;
+        let s = out(p);
+        let (_, lines) = s.split_once("T\n").expect("the title");
+        (lines.to_string(), now)
     }
 
     #[test]
     fn progress_is_a_line_per_stage_and_10_percent() {
-        let mut d = Progress::new(
-            Chrome::ours("Restore", "Restore"),
-            o("[>] Make partitions\n[ ] Copy your files back"),
-        );
-        d.buttons = vec![ui::Button::other("Cancel", Some('c'), 1)];
+        // autorewritten
+        let mut d = Progress::new(title(), o("[>] Make partitions\n[ ] Copy your files back"));
+        d.after = o("Leave it on.");
+        d.buttons = vec![Button::other("Cancel", Some('c'), 1)];
+        d.hidden = vec![Button::other("Show the log", None, 2)];
         let mut n = 0u32;
         let mut tick = || {
             n += 1;
-            match n {
-                1..=40 => Tick::At {
-                    text: (n == 3).then(|| o("[x] Make partitions\n[>] Copy your files back")),
-                    pct: Some((n * 25 / 10).min(100) as u8),
-                    line: o("of 61.2 GB"),
-                    next_ms: 1000,
-                },
-                _ => Tick::Done,
+            let text = match n {
+                3 => Some("[x] Make partitions\n[>] Copy your files back"),
+                4 => Some("[x] Make partitions\n[x] Copy your files back"),
+                5 => Some("[x] Make partitions"),
+                6 => Some("[x] Make partitions\n[x] Make partitions"),
+                7 => return Tick::Done,
+                _ => None,
+            };
+            Tick::At {
+                text: text.map(o),
+                pct: Some(1),
+                line: o("of 61.2 GB"),
+                next_ms: 1000,
             }
         };
         let mut p = Plain::new(FakeLine::new(vec![In::Pause(1_000_000)]), Lines::Utf8);
         assert_eq!(p.progress(&d, &mut tick), Answer::Ok(()));
-        let s = out(p);
-        assert!(s.contains("Type c and Enter to cancel.\n"));
         assert!(
-            s.contains("[x] Make partitions\n[>] Copy your files back\n"),
-            "{s}"
-        );
-        assert_eq!(
-            s.matches("[ ] Copy").count(),
-            1,
+            out(p).ends_with(
+                "T\n[>] Make partitions\n[ ] Copy your files back\nLeave it on.\n\
+                 Type c and Enter to cancel, or s and Enter to show the log.\n\
+                 \x20   1 %: of 61.2 GB\n\
+                 [x] Make partitions\n[>] Copy your files back\n[x] Copy your files back\n\
+                 [x] Make partitions\n"
+            ),
             "unchanged lines aren't printed again"
         );
-        let pct: Vec<&str> = s.lines().filter(|l| l.contains(" %")).collect();
-        assert_eq!(pct.len(), 11, "0 %, then each 10 %: {pct:?}");
-        assert!(pct[10].contains("100 %: of 61.2 GB"));
-        // A slow one: a line every 60 s even within 10 %.
-        let mut n = 0u32;
-        let mut slow = || {
-            n += 1;
-            if n > 200 {
-                Tick::Done
-            } else {
-                Tick::At {
-                    text: None,
-                    pct: Some((n / 20) as u8),
-                    line: Clean::default(),
-                    next_ms: 1000,
-                }
-            }
-        };
-        let mut p = Plain::new(FakeLine::new(vec![In::Pause(10_000_000)]), Lines::Utf8);
-        p.progress(&Progress::new(Chrome::ours("a", "b"), o("x")), &mut slow);
-        let s = out(p);
+
+        // Each ten passed, and 100 %, at once; and a tick waits 10 ms at
+        // least.
+        let ticks = [5, 9, 10, 19, 11, 35, 99, 98, 100, 100, 99].map(|p| (Some(p), ""));
         assert_eq!(
-            s.lines().filter(|l| l.ends_with(" %")).count(),
-            5,
-            "at 0, 60, 120 and 180 s, and at 10 %: {s}"
+            progress_lines(0, &ticks),
+            (
+                "    5 %\n    10 %\n    35 %\n    99 %\n    100 %\n".to_string(),
+                110
+            )
         );
-        // A command typed while it runs.
-        let mut forever = || Tick::At {
-            text: None,
-            pct: None,
-            line: o("running"),
-            next_ms: 1000,
+        // Any other value (or line, with no percentage) after 60 s.
+        let ticks = [50, 41, 40, 40, 40, 40, 42].map(|p| (Some(p), "x"));
+        assert_eq!(
+            progress_lines(PCT_EVERY_MS / 2, &ticks).0,
+            "    50 %: x\n    40 %: x\n    42 %: x\n"
+        );
+        let ticks = ["", "a", "b", "b", "b", "b", "", "c", "d"].map(|line| (None, line));
+        assert_eq!(
+            progress_lines(PCT_EVERY_MS / 2, &ticks).0,
+            "    a\n    b\n    c\n",
+            "never an empty one"
+        );
+        assert_eq!(
+            progress_lines(PCT_EVERY_MS - 1, &[(None, "a"), (None, "b")]).0,
+            "    a\n"
+        );
+        assert_eq!(
+            progress_lines(PCT_EVERY_MS, &[(None, "a"), (None, "b")]).0,
+            "    a\n    b\n"
+        );
+    }
+
+    #[test]
+    fn commands_are_typed_while_it_runs() {
+        // autorewritten
+        let mut d = Progress::new(title(), o("x"));
+        d.buttons = vec![Button::other("Cancel", Some('c'), 1), Button::ok()];
+        d.hidden = vec![Button::other("Log", None, 2)];
+        let answer = |typed: &str| {
+            let script = vec![In::Pause(3500), In::Bytes(typed.as_bytes().to_vec())];
+            let mut p = Plain::new(FakeLine::new(script), Lines::Utf8);
+            let a = p.progress(&d, &mut running);
+            let s = out(p);
+            assert!(
+                s.ends_with("to log.\n    running\n"),
+                "no word of a wrong one: {s}"
+            );
+            a
         };
-        let mut p = Plain::new(
-            FakeLine::new(vec![In::Pause(3500), In::Bytes(b"c\n".to_vec())]),
-            Lines::Utf8,
+        let long = "c".repeat(LINE_MAX + 1);
+        assert_eq!(answer("c\n"), Answer::Button(1));
+        assert_eq!(
+            answer(&format!("\ncc\nx\n{long}\n L \n")),
+            Answer::Button(2)
         );
-        assert_eq!(p.progress(&d, &mut forever), Answer::Button(1));
+        assert_eq!(answer("o\n"), Answer::Ok(()));
+        assert_eq!(answer("x\n"), Answer::Quit, "the end of input");
+    }
+
+    /// Done answers before any reading, and half a line typed meanwhile
+    /// is the start of the next dialog's.
+    #[test]
+    fn a_line_half_typed_goes_on_in_the_next_dialog() {
+        // autorewritten
+        let script = vec![
+            In::Bytes(b"0".to_vec()),
+            In::Pause(1500),
+            In::Bytes(b"2\n".to_vec()),
+        ];
+        let mut p = Plain::new(FakeLine::new(script), Lines::Utf8);
+        let d = Progress::new(title(), o("x"));
+        let mut ticks = [running(), Tick::Done, Tick::Done].into_iter();
+        let mut tick = || ticks.next().unwrap();
+        assert_eq!(p.progress(&d, &mut tick), Answer::Ok(()));
+        assert_eq!(p.progress(&d, &mut tick), Answer::Ok(()));
+        assert_eq!(p.line().now, 1000);
+        assert_eq!(p.menu(&machines()), Answer::Ok(1));
+        assert!(!out(p).contains("Type one of"));
+    }
+
+    /// Stdin may be anything here: only what never reads it.  (A signal
+    /// another test caught comes before the timeout.)
+    #[test]
+    fn a_wait_of_nothing_reads_nothing() {
+        let mut l = StdLine::new();
+        let got = l.read(Some(0)).unwrap();
+        assert!(matches!(got, Byte::Timeout | Byte::Signal), "{got:?}");
     }
 }

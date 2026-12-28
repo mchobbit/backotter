@@ -157,68 +157,65 @@ fn bls_kv(text: &str) -> Vec<(String, String)> {
 /// PATH (absolute, from the top of BASE) with every symlink in it followed,
 /// an absolute link target taken from BASE's top as well: where an
 /// `ostree=` path or a `boot.N` link leads in the physical root.  None when
-/// it leads nowhere that exists, or loops.
+/// it leads nowhere that exists, or loops (more than 40 links, the kernel's
+/// own limit).
 pub(crate) fn resolve(sys: &Sys, base: &str, path: &str) -> Option<String> {
+    // autorewritten
+    /// PATH's parts, the last one first: a stack to pop the next one from.
+    fn stacked(path: &str) -> impl Iterator<Item = String> {
+        path.rsplit('/')
+            .filter(|part| !matches!(*part, "" | "."))
+            .map(str::to_string)
+    }
+
     let base = base.trim_end_matches('/');
-    let mut todo: std::collections::VecDeque<String> = path
-        .split('/')
-        .filter(|c| !c.is_empty())
-        .map(str::to_string)
-        .collect();
-    let mut cur: Vec<String> = Vec::new();
+    let mut todo: Vec<String> = stacked(path).collect();
+    // As far as the path is followed, "" at BASE's top.
+    let mut at = String::new();
     let mut links = 0;
-    while let Some(c) = todo.pop_front() {
-        match c.as_str() {
-            "." => continue,
-            ".." => {
-                cur.pop();
-                continue;
-            }
-            _ => {}
+    while let Some(part) = todo.pop() {
+        if part == ".." {
+            at.truncate(at.rfind('/').unwrap_or(0));
+            continue;
         }
-        let here = format!(
-            "{base}/{}",
-            cur.iter()
-                .chain(std::iter::once(&c))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        match sys.readlink(&here) {
-            Some(t) => {
+        let next = format!("{at}/{part}");
+        match sys.readlink(&format!("{base}{next}")) {
+            None => at = next,
+            Some(target) => {
                 links += 1;
                 if links > 40 {
                     return None;
                 }
-                if t.starts_with('/') {
-                    cur.clear();
+                if target.starts_with('/') {
+                    at.clear();
                 }
-                for (i, p) in t.split('/').filter(|p| !p.is_empty()).enumerate() {
-                    todo.insert(i, p.to_string());
-                }
+                todo.extend(stacked(&target));
             }
-            None => cur.push(c),
         }
     }
-    let out = format!("/{}", cur.join("/"));
-    sys.exists(&format!("{base}{}", if out == "/" { "" } else { &out }))
-        .then_some(out)
+    if !sys.exists(&format!("{base}{at}")) {
+        return None;
+    }
+    Some(if at.is_empty() { "/".to_string() } else { at })
 }
 
 /// A deployment directory's name, CSUM.SERIAL.
 pub(crate) fn parse_deployment(name: &str) -> Option<(String, u32)> {
-    let (c, n) = name.rsplit_once('.')?;
-    (c.len() >= 32 && c.bytes().all(|b| b.is_ascii_hexdigit())).then_some(())?;
-    Some((c.to_string(), n.parse().ok()?))
+    let (checksum, serial) = name.rsplit_once('.')?;
+    if checksum.len() < 32 || !checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((checksum.to_string(), serial.parse().ok()?))
 }
 
 /// `/ostree/deploy/STATEROOT/deploy/CSUM.SERIAL` -> (stateroot, CSUM.SERIAL).
 fn deployment_of(path: &str) -> Option<(String, String)> {
-    let rest = path.strip_prefix("/ostree/deploy/")?;
-    let (stateroot, rest) = rest.split_once('/')?;
-    let name = rest.strip_prefix("deploy/")?;
-    (!name.contains('/') && parse_deployment(name).is_some())
-        .then(|| (stateroot.to_string(), name.to_string()))
+    let parts: Vec<&str> = path.split('/').collect();
+    let ["", "ostree", "deploy", stateroot, "deploy", name] = parts[..] else {
+        return None;
+    };
+    parse_deployment(name)?;
+    Some((stateroot.to_string(), name.to_string()))
 }
 
 /// boot.ostree, for the running system whose physical root is mounted at

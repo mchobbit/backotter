@@ -75,84 +75,82 @@ fn number(word: &str) -> Option<Value> {
 /// Parses LVM metadata text ("name { key = value ... }", arrays in [ ]) into
 /// JSON objects, keys in their order.
 pub fn parse_config(text: &str) -> Result<Value, String> {
-    let toks = tokenize(text)?;
-    let mut i = 0;
-    let v = section_body(&toks, &mut i, 0)?;
-    if i != toks.len() {
+    let mut toks = tokenize(text)?.into_iter().peekable();
+    let config = section_body(&mut toks, 0)?;
+    // The outermost body has no '}' of its own.
+    if toks.next().is_some() {
         return Err("unexpected '}'".into());
     }
-    Ok(v)
+    Ok(config)
 }
 
 /// How deeply sections and arrays may nest, together: LVM writes sections a
 /// few deep and arrays one deep, so only crafted text comes near it.
 const MAX_DEPTH: usize = 64;
 
-fn section_body(t: &[Tok], i: &mut usize, depth: usize) -> Result<Value, String> {
+/// The tokens still to be read.
+type Toks = std::iter::Peekable<std::vec::IntoIter<Tok>>;
+
+/// The entries up to a '}', which is left for the caller, or to the end.
+fn section_body(toks: &mut Toks, depth: usize) -> Result<Value, String> {
+    // autorewritten
     if depth > MAX_DEPTH {
         return Err("nested too deeply".into());
     }
-    let mut o = Obj::new();
-    while *i < t.len() {
-        let key = match &t[*i] {
-            Tok::Punct('}') => break,
-            Tok::Ident(k) | Tok::Str(k) => k.clone(),
+    let mut section = Obj::new();
+    while let Some(tok) = toks.next_if(|t| *t != Tok::Punct('}')) {
+        let key = match tok {
+            Tok::Ident(name) | Tok::Str(name) => name,
             other => return Err(format!("expected a name, found {other:?}")),
         };
-        *i += 1;
-        match t.get(*i) {
+        let v = match toks.next() {
+            Some(Tok::Punct('=')) => value(toks, depth)?,
             Some(Tok::Punct('{')) => {
-                *i += 1;
-                let v = section_body(t, i, depth + 1)?;
-                if t.get(*i) != Some(&Tok::Punct('}')) {
+                let body = section_body(toks, depth + 1)?;
+                if toks.next() != Some(Tok::Punct('}')) {
                     return Err(format!("section {key} not closed"));
                 }
-                *i += 1;
-                o.put(&key, v);
-            }
-            Some(Tok::Punct('=')) => {
-                *i += 1;
-                let v = value(t, i, depth)?;
-                o.put(&key, v);
+                body
             }
             _ => return Err(format!("expected '=' or '{{' after {key}")),
-        }
+        };
+        section.put(&key, v);
     }
-    Ok(o.build())
+    Ok(section.build())
 }
 
-/// The value at `t[*i]`, an array's items read to the same depth limit as
-/// sections (its `depth` counts both).
-fn value(t: &[Tok], i: &mut usize, depth: usize) -> Result<Value, String> {
+/// One value.  Its `depth` counts the sections and the arrays around it: they
+/// share one limit.
+fn value(toks: &mut Toks, depth: usize) -> Result<Value, String> {
+    // autorewritten
     if depth > MAX_DEPTH {
         return Err("nested too deeply".into());
     }
-    let v = match t.get(*i) {
-        Some(Tok::Str(s)) => Value::Str(s.clone()),
-        Some(Tok::Num(n)) => n.clone(),
-        Some(Tok::Ident(s)) => Value::Str(s.clone()),
-        Some(Tok::Punct('[')) => {
-            *i += 1;
-            let mut a = Vec::new();
-            loop {
-                match t.get(*i) {
-                    Some(Tok::Punct(']')) => break,
-                    None => return Err("array not closed".into()),
-                    _ => {}
-                }
-                a.push(value(t, i, depth + 1)?);
-                match t.get(*i) {
-                    Some(Tok::Punct(',')) => *i += 1,
-                    Some(Tok::Punct(']')) => {}
-                    _ => return Err("expected ',' or ']'".into()),
-                }
-            }
-            Value::Arr(a)
+    match toks.next() {
+        Some(Tok::Ident(s) | Tok::Str(s)) => Ok(Value::Str(s)),
+        Some(Tok::Num(n)) => Ok(n),
+        Some(Tok::Punct('[')) => rest_of_array(toks, depth),
+        other => Err(format!("expected a value, found {other:?}")),
+    }
+}
+
+/// An array from just after its opening bracket to its closing one; a comma
+/// may follow its last item.  `depth` is the array's own.
+fn rest_of_array(toks: &mut Toks, depth: usize) -> Result<Value, String> {
+    // autorewritten
+    let mut items = Vec::new();
+    while toks.next_if_eq(&Tok::Punct(']')).is_none() {
+        if toks.peek().is_none() {
+            return Err("array not closed".into());
         }
-        other => return Err(format!("expected a value, found {other:?}")),
-    };
-    *i += 1;
-    Ok(v)
+        items.push(value(toks, depth + 1)?);
+        match toks.next() {
+            Some(Tok::Punct(',')) => {}
+            Some(Tok::Punct(']')) => break,
+            _ => return Err("expected ',' or ']'".into()),
+        }
+    }
+    Ok(Value::Arr(items))
 }
 
 /// The volume group in parsed metadata: the one top-level section that has

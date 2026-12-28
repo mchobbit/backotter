@@ -148,11 +148,68 @@ enum Ev {
     Signal,
 }
 
+/// What a line means for the dialog that is up.
+enum Meaning {
+    /// The GUI is going away.
+    Quit,
+    /// For this earlier dialog, which has ended.
+    Stale(u64),
+    /// A live radio's focus is on this row.
+    Moved(usize),
+    Said(Said),
+}
+
+impl Meaning {
+    /// Of `fl` for dialog `id`, or the fault in it.
+    fn of(fl: &Flat, id: u64, r: &Rules) -> Result<Meaning, &'static str> {
+        // autorewritten
+        let answer = match fl.get("answer") {
+            None => None,
+            Some(Val::Str(s)) => Some(s.as_str()),
+            Some(_) => return Err("bad field answer"),
+        };
+        // Taken whatever its id.
+        if answer == Some("quit") {
+            return Ok(Meaning::Quit);
+        }
+        let Some(got) = fl.int("id").and_then(|n| u64::try_from(n).ok()) else {
+            return Err("bad field id");
+        };
+        if got < id {
+            return Ok(Meaning::Stale(got));
+        }
+        if got > id {
+            return Err("wrong id");
+        }
+        let Some(answer) = answer else {
+            return match pick(fl.get("moved"), r.moved) {
+                Some(Some(row)) => Ok(Meaning::Moved(row)),
+                _ if fl.has("moved") => Err("bad field moved"),
+                _ => Err("bad field answer"),
+            };
+        };
+        let said = match answer {
+            "ok" if r.ok => Said::Ok,
+            "back" if r.back => Said::Back,
+            "shell" if r.shell => Said::Shell,
+            // This dialog has no button for it.
+            "ok" | "back" | "shell" => return Err("bad field answer"),
+            "button" => match fl.int("n").and_then(|n| usize::try_from(n).ok()) {
+                Some(n) if r.others.contains(&n) => Said::Button(n),
+                _ => return Err("bad field n"),
+            },
+            _ => return Err("unknown answer"),
+        };
+        Ok(Meaning::Said(said))
+    }
+}
+
 pub struct Pipe<W: Wire> {
     pub wire: W,
     buf: LineBuf,
     /// The last id given.
     id: u64,
+    /// Faults since the last good answer.
     faults: u32,
     end: Option<End>,
 }
@@ -219,47 +276,33 @@ impl<W: Wire> Pipe<W> {
     }
 
     /// Write one message; false (and the pipe ended) when it can't be.
+    /// Only a failed write stops the next one: a bye still goes out after
+    /// a quit, an EOF or a signal.
     pub fn send(&mut self, o: Obj) -> bool {
         if self.end == Some(End::Epipe) {
             return false;
         }
-        let l = enc::line(o);
-        match self.wire.write_line(l.as_bytes()) {
-            Ok(()) => true,
-            Err(_) => {
-                self.end = Some(End::Epipe);
-                false
-            }
+        let sent = self.wire.write_line(enc::line(o).as_bytes()).is_ok();
+        if !sent {
+            self.end = Some(End::Epipe);
         }
+        sent
     }
 
     /// The next answer line, waiting at most `wait_ms` (None: until one
-    /// comes).
+    /// comes).  The wait is for the whole line, however slowly its bytes
+    /// come; a line already in the buffer is taken with no time left too.
     fn event(&mut self, wait_ms: Option<u64>) -> Ev {
+        // autorewritten
         let until = wait_ms.map(|w| self.wire.now_ms().saturating_add(w));
         loop {
-            match self.buf.line() {
-                Some(Line::TooLong) => return Ev::Fault("too long".to_string()),
-                Some(Line::Whole(n)) => {
-                    let r = flat::parse(self.buf.bytes(n));
-                    self.buf.consume(n + 1);
-                    return match r {
-                        Ok(f) => Ev::Line(f),
-                        Err(b) => Ev::Fault(b.why()),
-                    };
-                }
-                None => {}
+            if let Some(ev) = self.buffered() {
+                return ev;
             }
-            let left = match until {
-                None => None,
-                Some(u) => {
-                    let now = self.wire.now_ms();
-                    if now >= u {
-                        return Ev::Timeout;
-                    }
-                    Some(u - now)
-                }
-            };
+            let left = until.map(|u| u.saturating_sub(self.wire.now_ms()));
+            if left == Some(0) {
+                return Ev::Timeout;
+            }
             match self.buf.fill(&mut self.wire, left) {
                 Got::Data(_) | Got::Timeout => {}
                 Got::Eof => return Ev::Eof,
@@ -268,92 +311,84 @@ impl<W: Wire> Pipe<W> {
         }
     }
 
-    /// An `error` for dialog `id`; true when that was the last fault
-    /// allowed (`bye` sent, the pipe ended).
-    fn fault(&mut self, id: Option<u64>, why: &str) -> bool {
+    /// The whole line waiting in the buffer, if one is; wiped from there,
+    /// good or bad, before anything is made of it.
+    fn buffered(&mut self) -> Option<Ev> {
+        // autorewritten
+        let n = match self.buf.line()? {
+            Line::Whole(n) => n,
+            Line::TooLong => return Some(Ev::Fault("too long".to_string())),
+        };
+        let parsed = flat::parse(self.buf.bytes(n));
+        self.buf.consume(n + 1);
+        Some(match parsed {
+            Ok(fl) => Ev::Line(fl),
+            Err(bad) => Ev::Fault(bad.why()),
+        })
+    }
+
+    /// An `error` for dialog `id`, which waits on (None); or Quit, when
+    /// that was the last fault allowed (`bye` sent, the pipe ended) or the
+    /// GUI is gone.
+    fn fault<T>(&mut self, id: u64, why: &str) -> Option<Answer<T>> {
+        // autorewritten
         self.faults += 1;
         self.wire.note(&format!(
-            "bko-rescue: --ui=pipe: an answer to dialog {} not taken: {why}",
-            id.map_or("-".to_string(), |i| i.to_string())
+            "bko-rescue: --ui=pipe: an answer to dialog {id} not taken: {why}"
         ));
-        if !self.send(enc::error(id, why)) {
-            return true;
+        if !self.send(enc::error(Some(id), why)) {
+            return Some(Answer::Quit);
         }
-        if self.faults >= FAULTS_MAX {
-            self.send(enc::bye("faults", 3));
-            self.end = Some(End::Faults);
-            return true;
+        if self.faults < FAULTS_MAX {
+            return None;
         }
-        false
+        self.send(enc::bye("faults", 3));
+        Some(self.ended(End::Faults))
     }
 
-    fn bad<T>(&mut self, id: u64, why: &str) -> Option<Answer<T>> {
-        self.fault(Some(id), why).then_some(Answer::Quit)
-    }
-
-    /// EOF or a signal ends this dialog and the pipe.
+    /// The pipe ends, and this dialog with it.
     fn ended<T>(&mut self, e: End) -> Answer<T> {
-        if self.end.is_none() {
-            self.end = Some(e);
-        }
+        self.end = Some(e);
         Answer::Quit
     }
 
-    /// What an answer line means for dialog `id`: Some(answer) ends it,
-    /// None waits on.
+    /// What an event means for dialog `id`: Some(answer) ends it, None
+    /// waits on.  `f` is the dialog's own say on an answer it has a button
+    /// for.  Anything a person could have done resets the faults, a
+    /// refused answer too; a stale line leaves them as they are.
     fn route<T>(
         &mut self,
         id: u64,
-        mut fl: Flat,
+        ev: Ev,
         r: &Rules,
         moved: &mut Option<&mut dyn FnMut(usize)>,
         f: &mut dyn FnMut(Said, &mut Flat) -> Step<T>,
     ) -> Option<Answer<T>> {
-        let answer = match fl.get("answer") {
-            None => None,
-            Some(Val::Str(s)) => Some(s.clone()),
-            Some(_) => return self.bad(id, "bad field answer"),
+        // autorewritten
+        let mut fl = match ev {
+            Ev::Line(fl) => fl,
+            Ev::Fault(why) => return self.fault(id, &why),
+            Ev::Timeout => return None,
+            Ev::Eof => return Some(self.ended(End::Eof)),
+            Ev::Signal => return Some(self.ended(End::Signal)),
         };
-        if answer.as_deref() == Some("quit") {
-            self.end = Some(End::Quit);
-            return Some(Answer::Quit);
-        }
-        let got = match fl.int("id").and_then(|n| u64::try_from(n).ok()) {
-            Some(n) => n,
-            None => return self.bad(id, "bad field id"),
-        };
-        if got < id {
-            self.wire.note(&format!(
-                "bko-rescue: --ui=pipe: an answer to dialog {got}, which has ended, dropped"
-            ));
-            return None;
-        }
-        if got > id {
-            return self.bad(id, "wrong id");
-        }
-        let said = match answer.as_deref() {
-            None => {
-                return match (fl.get("moved"), moved.as_mut()) {
-                    (Some(Val::Int(n)), Some(m))
-                        if usize::try_from(*n).is_ok_and(|n| n < r.moved) =>
-                    {
-                        self.faults = 0;
-                        m(*n as usize);
-                        None
-                    }
-                    (Some(_), _) => self.bad(id, "bad field moved"),
-                    (None, _) => self.bad(id, "bad field answer"),
-                };
+        let said = match Meaning::of(&fl, id, r) {
+            Ok(Meaning::Said(said)) => said,
+            Ok(Meaning::Quit) => return Some(self.ended(End::Quit)),
+            Ok(Meaning::Stale(got)) => {
+                self.wire.note(&format!(
+                    "bko-rescue: --ui=pipe: an answer to dialog {got}, which has ended, dropped"
+                ));
+                return None;
             }
-            Some("ok") if r.ok => Said::Ok,
-            Some("back") if r.back => Said::Back,
-            Some("shell") if r.shell => Said::Shell,
-            Some("button") => match fl.int("n").and_then(|n| usize::try_from(n).ok()) {
-                Some(n) if r.others.contains(&n) => Said::Button(n),
-                _ => return self.bad(id, "bad field n"),
-            },
-            Some("ok" | "back" | "shell") => return self.bad(id, "bad field answer"),
-            Some(_) => return self.bad(id, "unknown answer"),
+            Ok(Meaning::Moved(row)) => {
+                self.faults = 0;
+                if let Some(moved) = moved {
+                    moved(row);
+                }
+                return None;
+            }
+            Err(why) => return self.fault(id, why),
         };
         match f(said, &mut fl) {
             Step::Answer(a) => {
@@ -362,13 +397,10 @@ impl<W: Wire> Pipe<W> {
             }
             Step::Refuse(notice) => {
                 self.faults = 0;
-                if self.send(enc::refused(id, &notice)) {
-                    None
-                } else {
-                    Some(Answer::Quit)
-                }
+                let sent = self.send(enc::refused(id, &notice));
+                (!sent).then_some(Answer::Quit)
             }
-            Step::Bad(field) => self.bad(id, &format!("bad field {field}")),
+            Step::Bad(field) => self.fault(id, &format!("bad field {field}")),
         }
     }
 
@@ -390,50 +422,37 @@ impl<W: Wire> Pipe<W> {
         mut moved: Option<&mut dyn FnMut(usize)>,
         f: &mut dyn FnMut(Said, &mut Flat) -> Step<T>,
     ) -> Answer<T> {
+        // autorewritten
         let Some(id) = self.open(make) else {
             return Answer::Quit;
         };
         loop {
-            match self.event(None) {
-                Ev::Line(fl) => {
-                    if let Some(a) = self.route(id, fl, &r, &mut moved, f) {
-                        return a;
-                    }
-                }
-                Ev::Fault(why) => {
-                    if self.fault(Some(id), &why) {
-                        return Answer::Quit;
-                    }
-                }
-                Ev::Timeout => {}
-                Ev::Eof => return self.ended(End::Eof),
-                Ev::Signal => return self.ended(End::Signal),
+            let ev = self.event(None);
+            if let Some(a) = self.route(id, ev, &r, &mut moved, f) {
+                return a;
             }
         }
     }
 
     /// The handshake: our hello, then the GUI's within HELLO_MS.
     pub fn hello(&mut self, dry_run: bool, version: &str, os: &str) -> Hello {
+        // autorewritten
         if !self.send(enc::hello(dry_run, version, os)) {
             return Hello::Failed;
         }
         // `event` waits for a whole line, or until HELLO_MS is up.
         let why = match self.event(Some(HELLO_MS)) {
+            Ev::Line(fl) if fl.str("type") != Some("hello") => "the GUI's first line isn't a hello",
+            Ev::Line(fl) if fl.int("bko_rescue_ui") != Some(enc::VERSION as i64) => {
+                "the GUI speaks another version"
+            }
+            Ev::Line(_) => return Hello::Ok,
+            Ev::Fault(_) => "the GUI's first line isn't a hello",
             Ev::Timeout => "no hello from the GUI in 10 s",
             Ev::Eof => "the GUI went before its hello",
             Ev::Signal => {
                 self.end = Some(End::Signal);
                 return Hello::Signal;
-            }
-            Ev::Fault(_) => "the GUI's first line isn't a hello",
-            Ev::Line(fl) => {
-                if fl.str("type") != Some("hello") {
-                    "the GUI's first line isn't a hello"
-                } else if fl.int("bko_rescue_ui") != Some(enc::VERSION as i64) {
-                    "the GUI speaks another version"
-                } else {
-                    return Hello::Ok;
-                }
             }
         };
         self.wire.note(&format!(
@@ -448,16 +467,14 @@ impl<W: Wire> Pipe<W> {
     /// The app asked for a shell: the GUI says there is none here and
     /// answers when the app may go on.  False: the pipe ended.
     pub fn shell(&mut self) -> bool {
-        let r = Rules {
+        let any = Rules {
             ok: true,
             back: true,
             shell: true,
             ..Rules::default()
         };
-        let a: Answer<()> = self.ask(enc::shell, r, None, &mut |_, _| {
-            Step::Answer(Answer::Ok(()))
-        });
-        a != Answer::Quit
+        let go_on = &mut |_: Said, _: &mut Flat| Step::Answer(Answer::Ok(()));
+        self.ask(enc::shell, any, None, go_on) != Answer::Quit
     }
 
     /// The last message.
@@ -704,20 +721,12 @@ impl<W: Wire> Ui for Pipe<W> {
                 if now >= until {
                     break;
                 }
-                match self.event(Some(until - now)) {
-                    Ev::Timeout => break,
-                    Ev::Line(fl) => {
-                        if let Some(a) = self.route(id, fl, &r, &mut None, &mut f) {
-                            return a;
-                        }
-                    }
-                    Ev::Fault(why) => {
-                        if self.fault(Some(id), &why) {
-                            return Answer::Quit;
-                        }
-                    }
-                    Ev::Eof => return self.ended(End::Eof),
-                    Ev::Signal => return self.ended(End::Signal),
+                let ev = self.event(Some(until - now));
+                if matches!(ev, Ev::Timeout) {
+                    break;
+                }
+                if let Some(a) = self.route(id, ev, &r, &mut None, &mut f) {
+                    return a;
                 }
             }
         }

@@ -533,114 +533,6 @@ impl<L: Line> Plain<L> {
         }
     }
 
-    fn review_inner(&mut self, d: &ui::Review, typed: &mut Vec<String>) -> io::Result<Answer<()>> {
-        self.header(&d.chrome)?;
-        self.say(&d.plain)?;
-        if let Some(n) = &d.notice {
-            self.say(n)?;
-        }
-        typed.resize(d.rows.len(), String::new());
-        for (i, row) in d.rows.iter().enumerate() {
-            // Typed before for this row's same disk (the app keeps a value
-            // only while its row's disk is unchanged): not asked again.
-            if ui::matches(&typed[i], &row.expect) {
-                continue;
-            }
-            loop {
-                let q = format!("{} ", self.shown(&row.ask));
-                self.out(&q)?;
-                let got = match self.read_line(None)? {
-                    Read::Eof => return Ok(Answer::Quit),
-                    Read::Timeout | Read::TooLong => continue,
-                    Read::Line(s) => s,
-                };
-                if got.trim().eq_ignore_ascii_case("b") {
-                    return Ok(Answer::Back);
-                }
-                if ui::matches(&got, &row.expect) {
-                    typed[i] = got.trim().to_string();
-                    self.say(&row.confirmed)?;
-                    break;
-                }
-                self.say(&row.wrong)?;
-            }
-        }
-        let opts = letters(&d.buttons, &[]);
-        loop {
-            return Ok(match self.choose(0, &opts)? {
-                Pick::Choice(i) if opts[i].act == Act::Ok => match &d.blocked {
-                    Some(why) => {
-                        self.say(why)?;
-                        continue;
-                    }
-                    None => Answer::Ok(()),
-                },
-                Pick::Choice(i) => Plain::<L>::act(opts[i].act),
-                Pick::Num(_) | Pick::Quit => Answer::Quit,
-            });
-        }
-    }
-
-    fn cycle_inner(&mut self, d: &ui::Cycle) -> io::Result<Answer<Vec<usize>>> {
-        self.header(&d.chrome)?;
-        self.say(&d.text)?;
-        let mut choice: Vec<usize> = d
-            .rows
-            .iter()
-            .map(|r| {
-                if r.start < r.choices.len() {
-                    r.start
-                } else {
-                    0
-                }
-            })
-            .collect();
-        let opts = letters(&d.buttons, &[]);
-        loop {
-            let mut s = String::new();
-            for (i, r) in d.rows.iter().enumerate() {
-                let state = match (r.choices.len(), choice[i]) {
-                    (0 | 1, _) => &d.cant,
-                    (_, 0) => &d.as_was,
-                    _ => &d.changed,
-                };
-                let c = r.choices.get(choice[i]).cloned().unwrap_or_default();
-                s.push_str(&format!(
-                    "  {}) {}{}  {}\n",
-                    i + 1,
-                    self.shown(&r.label),
-                    self.shown(&c),
-                    self.shown(state)
-                ));
-            }
-            self.out(&s)?;
-            self.say(&d.after)?;
-            match self.choose(d.rows.len(), &opts)? {
-                Pick::Num(i) => {
-                    let r = &d.rows[i];
-                    if r.choices.len() < 2 {
-                        self.say(&r.note)?;
-                        continue;
-                    }
-                    self.say(&r.note)?;
-                    let back = [Opt {
-                        key: 'b',
-                        label: Clean::ours("back"),
-                        act: Act::Back,
-                    }];
-                    if let Pick::Num(j) =
-                        self.choose_flow(&r.choices, r.choices.len(), &back, None)?
-                    {
-                        choice[i] = j;
-                    }
-                }
-                Pick::Choice(i) if opts[i].act == Act::Ok => return Ok(Answer::Ok(choice)),
-                Pick::Choice(i) => return Ok(Plain::<L>::act(opts[i].act)),
-                Pick::Quit => return Ok(Answer::Quit),
-            }
-        }
-    }
-
     /// A numbered list: rows already laid out.
     fn list(
         &mut self,
@@ -1007,16 +899,118 @@ impl<L: Line> Plain<L> {
         written
     }
 
+    fn review_inner(&mut self, d: &ui::Review, typed: &mut Vec<String>) -> io::Result<Answer<()>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(&d.plain)?;
+        if let Some(n) = &d.notice {
+            self.say(n)?;
+        }
+        typed.resize(d.rows.len(), String::new());
+        for (row, typed) in d.rows.iter().zip(typed) {
+            // Typed before for this row's same disk (the app keeps a value
+            // only while its row's disk is unchanged): not asked again.
+            if ui::matches(typed, &row.expect) {
+                continue;
+            }
+            loop {
+                self.out(&(self.shown(&row.ask) + " "))?;
+                let got = match self.read_line(None)? {
+                    Read::Line(s) => s,
+                    Read::TooLong | Read::Timeout => continue,
+                    Read::Eof => return Ok(Answer::Quit),
+                };
+                let got = got.trim();
+                if got.eq_ignore_ascii_case("b") {
+                    return Ok(Answer::Back);
+                }
+                if ui::matches(got, &row.expect) {
+                    *typed = got.to_string();
+                    self.say(&row.confirmed)?;
+                    break;
+                }
+                self.say(&row.wrong)?;
+            }
+        }
+        let opts = letters(&d.buttons, &[]);
+        loop {
+            let act = match self.choose(0, &opts)? {
+                Pick::Choice(i) => opts[i].act,
+                Pick::Num(_) | Pick::Quit => return Ok(Answer::Quit),
+            };
+            match (act, &d.blocked) {
+                (Act::Ok, Some(why)) => self.say(why)?,
+                (Act::Ok, None) => return Ok(Answer::Ok(())),
+                _ => return Ok(Self::act(act)),
+            }
+        }
+    }
+
+    /// The rows with what each is set to; a row's number shows its
+    /// choices, then the rows again.
+    fn cycle_inner(&mut self, d: &ui::Cycle) -> io::Result<Answer<Vec<usize>>> {
+        // autorewritten
+        self.header(&d.chrome)?;
+        self.say(&d.text)?;
+        // Each row's choice; a start past its choices is the first.
+        let mut chosen = Vec::new();
+        for r in &d.rows {
+            let in_range = r.start < r.choices.len();
+            chosen.push(if in_range { r.start } else { 0 });
+        }
+        let opts = letters(&d.buttons, &[]);
+        loop {
+            let mut s = String::new();
+            for (i, (row, &at)) in d.rows.iter().zip(&chosen).enumerate() {
+                let state = match (row.choices.len(), at) {
+                    (0 | 1, _) => &d.cant,
+                    (_, 0) => &d.as_was,
+                    _ => &d.changed,
+                };
+                let choice = row.choices.get(at).cloned().unwrap_or_default();
+                s.push_str(&format!(
+                    "  {}) {}{}  {}\n",
+                    i + 1,
+                    self.shown(&row.label),
+                    self.shown(&choice),
+                    self.shown(state)
+                ));
+            }
+            self.out(&s)?;
+            self.say(&d.after)?;
+            let picked = match self.choose(d.rows.len(), &opts)? {
+                Pick::Num(i) => i,
+                Pick::Choice(i) if opts[i].act == Act::Ok => return Ok(Answer::Ok(chosen)),
+                Pick::Choice(i) => return Ok(Self::act(opts[i].act)),
+                Pick::Quit => return Ok(Answer::Quit),
+            };
+            let row = &d.rows[picked];
+            self.say(&row.note)?;
+            if row.choices.len() < 2 {
+                continue;
+            }
+            let back = [Opt {
+                key: 'b',
+                label: Clean::ours("back"),
+                act: Act::Back,
+            }];
+            let pick = self.choose_flow(&row.choices, row.choices.len(), &back, None)?;
+            if let Pick::Num(i) = pick {
+                chosen[picked] = i;
+            }
+        }
+    }
+
     fn progress_inner(
         &mut self,
         d: &ui::Progress,
         tick: &mut dyn FnMut() -> Tick,
     ) -> io::Result<Answer<()>> {
+        // autorewritten
         self.header(&d.chrome)?;
         self.say(&d.text)?;
         self.say(&d.after)?;
-        let every: Vec<Button> = d.buttons.iter().chain(&d.hidden).cloned().collect();
-        let opts = letters(&every, &[]);
+        let opts = letters(&[&d.buttons[..], &d.hidden].concat(), &[]);
         if !opts.is_empty() {
             let keys: Vec<String> = opts
                 .iter()
@@ -1024,76 +1018,77 @@ impl<L: Line> Plain<L> {
                 .collect();
             self.say(&Clean::line(&format!("Type {}.", keys.join(", or ")), 1024))?;
         }
-        let mut text: Vec<Clean> = text::wrap(&d.text, WIDTH);
-        let mut last_pct: Option<(u8, u64)> = None;
-        let mut last_line: Option<Clean> = None;
+        let mut stages = text::wrap(&d.text, WIDTH);
+        // The percentage and the line last written, and when.
+        let mut last: Option<(u8, Clean, u64)> = None;
         loop {
             let now = self.line.now_ms();
-            let next_ms = match tick() {
-                Tick::Done => return Ok(Answer::Ok(())),
-                Tick::At {
-                    text: t,
-                    pct,
-                    line,
-                    next_ms,
-                } => {
-                    if let Some(t) = t {
-                        let new = text::wrap(&t, WIDTH);
-                        for (i, l) in new.iter().enumerate() {
-                            if text.get(i) != Some(l) {
-                                let s = format!("{}\n", self.shown(l));
-                                self.out(&s)?;
-                            }
-                        }
-                        text = new;
-                    }
-                    let due = match (pct, last_pct) {
-                        (_, None) => true,
-                        (Some(p), Some((q, at))) => {
-                            p / 10 > q / 10
-                                || (p != q && now >= at + PCT_EVERY_MS)
-                                || (p == 100 && q != 100)
-                        }
-                        (None, Some((_, at))) => {
-                            last_line.as_ref() != Some(&line) && now >= at + PCT_EVERY_MS
-                        }
-                    };
-                    if due && (pct.is_some() || !line.is_empty()) {
-                        let s = match pct {
-                            Some(p) if line.is_empty() => format!("    {p} %\n"),
-                            Some(p) => format!("    {p} %: {}\n", self.shown(&line)),
-                            None => format!("    {}\n", self.shown(&line)),
-                        };
-                        self.out(&s)?;
-                        last_pct = Some((pct.unwrap_or(0), now));
-                        last_line = Some(line);
-                    }
-                    next_ms.max(10)
-                }
+            let Tick::At {
+                text: new_text,
+                pct,
+                line,
+                next_ms,
+            } = tick()
+            else {
+                return Ok(Answer::Ok(()));
             };
-            // Wait for the next tick, reading any command typed.
-            let until = now + next_ms;
-            loop {
-                let now = self.line.now_ms();
-                if now >= until {
-                    break;
-                }
-                match self.read_line(Some(until - now))? {
-                    Read::Timeout => {}
-                    Read::Eof => return Ok(Answer::Quit),
-                    Read::TooLong => {}
-                    Read::Line(s) => {
-                        let a = s.trim().to_lowercase();
-                        if let Some(o) = opts.iter().find(|o| a.len() == 1 && a.starts_with(o.key))
-                        {
-                            return Ok(if o.act == Act::Ok {
-                                Answer::Ok(())
-                            } else {
-                                Plain::<L>::act(o.act)
-                            });
-                        }
+            if let Some(t) = new_text {
+                let new = text::wrap(&t, WIDTH);
+                for (i, l) in new.iter().enumerate() {
+                    if stages.get(i) != Some(l) {
+                        self.out(&(self.shown(l) + "\n"))?;
                     }
                 }
+                stages = new;
+            }
+            let due = last.as_ref().is_none_or(|(last_pct, last_line, at)| {
+                let waited = now.saturating_sub(*at) >= PCT_EVERY_MS;
+                match pct {
+                    Some(p) => {
+                        p / 10 > last_pct / 10
+                            || (p == 100 && *last_pct != 100)
+                            || (waited && p != *last_pct)
+                    }
+                    None => waited && line != *last_line,
+                }
+            });
+            if due && (pct.is_some() || !line.is_empty()) {
+                let shown = self.shown(&line);
+                self.out(&match pct {
+                    Some(p) if shown.is_empty() => format!("    {p} %\n"),
+                    Some(p) => format!("    {p} %: {shown}\n"),
+                    None => format!("    {shown}\n"),
+                })?;
+                last = Some((pct.unwrap_or(0), line, now));
+            }
+            if let Some(a) = self.command_until(now + next_ms.max(10), &opts)? {
+                return Ok(a);
+            }
+        }
+    }
+
+    /// Wait until the clock says UNTIL, the next tick's time: the answer
+    /// of a command typed meanwhile, or None.
+    fn command_until(&mut self, until: u64, opts: &[Opt]) -> io::Result<Option<Answer<()>>> {
+        // autorewritten
+        loop {
+            let now = self.line.now_ms();
+            if now >= until {
+                return Ok(None);
+            }
+            let typed = match self.read_line(Some(until - now))? {
+                Read::Line(s) => s.trim().to_lowercase(),
+                Read::TooLong | Read::Timeout => continue,
+                Read::Eof => return Ok(Some(Answer::Quit)),
+            };
+            if typed.len() != 1 {
+                continue;
+            }
+            if let Some(o) = opts.iter().find(|o| typed.starts_with(o.key)) {
+                return Ok(Some(match o.act {
+                    Act::Ok => Answer::Ok(()),
+                    act => Self::act(act),
+                }));
             }
         }
     }

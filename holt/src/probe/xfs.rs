@@ -173,34 +173,41 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 /// (`xfs_repair` does, where it has to make that inode anew).  None where the
 /// root inode isn't what is read at its place.
 fn made_at(src: &dyn ByteSource, b: &[u8]) -> Option<u64> {
-    // autoreviewed: original kept
+    // autorewritten
+    // An inode's number is its place: from the top, the group, the block in
+    // the group and the inode in the block.  The superblock has the widths of
+    // the last two in bits; a damaged one's can be any number.
+    let split = |x: u64, width: u32| {
+        let high = x.checked_shr(width)?;
+        Some((high, x ^ (high << width)))
+    };
     let root = be64(b, 56);
-    // Inodes in a block and blocks in a group, as powers of two.
-    let (inodes, blocks) = (u32::from(u8_at(b, 123)), u32::from(u8_at(b, 124)));
-    let low = |x: u64, bits: u32| x.checked_shr(bits).map_or(x, |high| x ^ (high << bits));
-    let at = root.checked_shr(inodes)?;
-    let group = at.checked_shr(blocks)?;
-    let block = group
-        .checked_mul(u64::from(be32(b, 84)))?
-        .checked_add(low(at, blocks))?;
+    let (above, nth_inode) = split(root, u8_at(b, 123).into())?;
+    let (group, nth_block) = split(above, u8_at(b, 124).into())?;
+
+    let (group_blocks, block_size) = (be32(b, 84), be32(b, 4));
+    let offset = group
+        .checked_mul(group_blocks.into())?
+        .checked_add(nth_block)?
+        .checked_mul(block_size.into())?;
     // The whole block: raw devices are read in sectors.
-    let size = be32(b, 4);
-    let read = src.read_exact_at(
-        block.checked_mul(u64::from(size))?,
-        usize::try_from(size).ok()?,
-    )?;
-    let nth = usize::try_from(low(root, inodes)).ok()?;
-    let i = sub(&read, nth.checked_mul(usize::from(be16(b, 104)))?, 176);
-    if sub(i, 0, 2) != b"IN" || u8_at(i, 4) != 3 || be64(i, 152) != root {
+    let block = src.read_exact_at(offset, usize::try_from(block_size).ok()?)?;
+    let inode_size = usize::from(be16(b, 104));
+    let start = usize::try_from(nth_inode).ok()?.checked_mul(inode_size)?;
+    let inode = sub(&block, start, 176);
+    // Its magic, a v5 filesystem's inode version, and its own number.
+    if sub(inode, 0, 2) != b"IN" || u8_at(inode, 4) != 3 || be64(inode, 152) != root {
         return None;
     }
+
     // With bigtime (the inode's flag, bit 3) nanoseconds since 1901 (2^31
-    // seconds before 1970), else seconds and nanoseconds.
-    let time = be64(i, 144);
-    let secs = if be64(i, 120) & 8 == 0 {
-        time >> 32
+    // seconds before 1970), else seconds and nanoseconds, 32 bits each.
+    let bigtime = be64(inode, 120) & 8 != 0;
+    let created = be64(inode, 144);
+    let secs = if bigtime {
+        (created / 1_000_000_000).checked_sub(1 << 31)?
     } else {
-        (time / 1_000_000_000).checked_sub(1 << 31)?
+        created >> 32
     };
     (secs != 0).then_some(secs)
 }

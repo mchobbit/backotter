@@ -1294,6 +1294,9 @@ impl Builder<'_> {
         if let Some(l) = s(&tf, "-L").filter(|l| !l.is_empty()) {
             out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
         }
+        if self.fam == Some(Family::FreeBsd) {
+            self.open_ufs(src, dev);
+        }
         out
     }
 

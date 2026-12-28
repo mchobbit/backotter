@@ -779,6 +779,20 @@ mod tests {
             .collect()
     }
 
+    /// A UFS that a power cut left is put right before the mount stage, which
+    /// refuses it.
+    #[test]
+    fn freebsd_a_ufs_cut_short_is_put_right_on_opening() {
+        let b = plan(&corpus("hardenedbsd15"), &[]);
+        let open: Vec<String> = b.open.iter().map(|c| c.shell()).collect();
+        assert!(
+            open.iter().any(|c| c.contains("fsck_ffs -fp ")
+                && c.contains(" /dev/sdq")
+                && c.contains("start again")),
+            "{open:#?}"
+        );
+    }
+
     /// No dump there is says anything of its boot areas.
     #[test]
     fn a_whole_dump_says_nothing() {

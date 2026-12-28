@@ -479,6 +479,27 @@ impl Builder<'_> {
         );
     }
 
+    /// A UFS of a run that a power cut stopped: FreeBSD's kernel mounts none
+    /// that wasn't unmounted (no journal is played back by mount, as ext4's
+    /// is), so `fsck_ffs -fp` puts it right first.  -f: a whole check; one by
+    /// the soft updates journal alone left files that no directory names.
+    /// Again until there are none: clearing such a directory leaves its files
+    /// so (15.1, 2026-12-28: 5472 files after the first, 36 after the next).
+    /// What -p won't do unasked (`fsck_ffs -y`) may lose files and leaves
+    /// others in lost+found, which the source hadn't: the stage ends there
+    /// and says to start again.
+    pub(crate) fn open_ufs(&mut self, src: &str, dev: &str) {
+        self.openers.push(
+            Cmd::script(
+                "[ -e \"$1\" ] || { echo \"$1 isn't there: the restore was to another disk, or that disk has another name now (disks are numbered anew at each start)\" >&2; exit 1; }; ! mount -p | awk '{ print $1 }' | grep -qxF \"$1\" || exit 0; n=0; while [ $n -lt 20 ] && fsck_ffs -fp \"$1\"; do fsck_ffs -fn \"$1\" | grep -q '^UNREF' || exit 0; n=$((n + 1)); done; echo \"$1: its file system was cut off in the middle of a write, and fsck_ffs -fp can't put it right: start again (bko-rescue's Start again, or --only partition with --erase and the disk's name)\" >&2; exit 1",
+                &[dev],
+            )
+            .why(format!(
+                "{src}: UFS on {dev} put right, if it wasn't unmounted (unless it is mounted already)"
+            )),
+        );
+    }
+
     /// OpenBSD softraid CRYPTO: unless a volume on the chunk is attached
     /// already, `bioctl -c C` on it, only when the chunk holds softraid
     /// metadata (its magic at block 16): on a chunk without, bioctl would

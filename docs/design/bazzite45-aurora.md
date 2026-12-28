@@ -3,9 +3,8 @@
 2026-12-26. Asked for by the user after a comparison with DistroWatch's top
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
 done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
-P3's restore tests passed on all three systems ("What P3 found"), but **the
-user hasn't seen or approved the restore comparison yet**, which P3 needs to be
-done. This document extends
+P3 is done too ("What P3 found"): its restore tests passed on all three systems,
+and the user approved the restore comparison on 2026-12-28. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -421,8 +420,8 @@ loader is in `EFI/fedora`.
 
 ## What P3 found
 
-2026-12-28, on Clementi. **State: HoltTest1 passed on all three systems. The
-user hasn't seen or approved the comparison yet.** bko-holt 0.2.6 was built from
+2026-12-28, on Clementi. **State: HoltTest1 passed on all three systems, and the
+user approved the comparison the same day.** bko-holt 0.2.6 was built from
 958a9cc54, which includes P2, and read each system's real os-release. The
 archiver was the shipped rustic-bko (round rel22). The images are P1's, by the
 same digests. No restore output had to change.

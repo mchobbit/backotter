@@ -137,7 +137,12 @@ pub(super) fn unplaced(
     left.into_iter()
         .filter_map(|(m, p)| {
             let on = stack(&conftxt, p);
-            if on.last().is_some_and(|d| d.class == "MD") {
+            // (A UFS on a ZFS volume itself is the ZFS part's matter.  A volume
+            // is GEOM's only with `volmode=geom`.)
+            let volume = m.vfstype == "ufs"
+                && p.starts_with("zvol/")
+                && on.first().is_none_or(|v| v.class == "ZFS::ZVOL");
+            if volume || on.last().is_some_and(|d| d.class == "MD") {
                 return None;
             }
             Some(Unplaced {
@@ -499,6 +504,19 @@ mod tests {
             "{w:?}"
         );
         assert!(w[1].starts_with("/old is mounted from /dev/vtbd3a, a partition of the BSD disklabel on vtbd3: bko-holt load doesn't make that again; "), "{w:?}");
+    }
+
+    /// Bsd-night U, j18: a UFS on a ZFS volume isn't refused here; one on a
+    /// partition of a volume is.
+    #[test]
+    fn a_ufs_on_a_zfs_volume_is_left_to_zfs() {
+        let vol = "/dev/zvol/tank/vol /vol ufs rw 0 0\n";
+        let geom = "0 ZFS::ZVOL zvol/tank/vol 419430400 512\n1 PART zvol/tank/volp1 419389440 512 i 1 o 20480 ty freebsd-ufs xs GPT\n";
+        for g in [GEOM, geom] {
+            assert_eq!(warned(vol, Some(g)), (vec![], false));
+        }
+        let (w, _) = warned("/dev/zvol/tank/volp1 /vol ufs rw 0 0\n", Some(geom));
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 
     /// Bsd-night U: the installer's fstab, restored from SATA to NVMe.

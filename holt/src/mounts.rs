@@ -337,50 +337,67 @@ fn lower_dirs(list: &str) -> Vec<String> {
     dirs
 }
 
+// The loops here that go from mount to mount are bounded by the list's length:
+// in a list whose parents go round in a circle they'd never end.
+
 /// The mount that hides M, one of ALL (/proc/self/mountinfo's list), at its
 /// mount point: another mount is stacked on it there, or the mount it is
 /// on is hidden, or another mount on that one covers a directory on the way
-/// to M (proc_pid_mountinfo(5): the topmost of the mounts stacked at a place
+/// to M (`proc_pid_mountinfo(5)`: the topmost of the mounts stacked at a place
 /// is the one that is no other's parent there, reachable only if the mount
 /// above its place is).  Of several, the one a look-up of the path meets
 /// first, on top of its stack.  None where M can be reached: where the list
 /// has no mount IDs (0: the BSDs' and illumos' lists) it always can, and so
 /// can a mount whose parent isn't listed (the namespace's root).
 pub fn covered_by<'a>(all: &'a [Mount], m: &Mount) -> Option<&'a Mount> {
+    // autorewritten
     let mut cover = None;
     let mut m = m;
+    // From M down to the root.  A look-up comes the other way, so what is
+    // found later is met earlier, and takes the place of what was found.
     for _ in 0..=all.len() {
         if m.id == 0 {
             break;
         }
-        if let Some(n) = stacked_on(all, m) {
-            cover = Some(top(all, n));
-        }
-        // The bottom of the stack at M's place, and the mount it is on.
-        let mut base = m;
-        let mut on = None;
-        for _ in 0..=all.len() {
-            match all.iter().find(|p| p.id == base.parent && p.id != base.id) {
-                Some(p) if p.target == m.target => base = p,
-                p => {
-                    on = p;
-                    break;
-                }
-            }
-        }
-        let Some(on) = on else {
+        cover = stacked_on(all, m).map(|n| top(all, n)).or(cover);
+        let Some(on) = under_stack(all, m) else {
             break;
         };
-        if let Some(n) = all
-            .iter()
-            .filter(|n| n.parent == on.id && n.target != on.target && below(&n.target, &m.target))
-            .min_by_key(|n| n.target.len())
-        {
-            cover = Some(top(all, n));
-        }
+        cover = first_met(all, on, |dir| below(dir, &m.target)).or(cover);
         m = on;
     }
     cover
+}
+
+/// The mount of ALL that has M's mount point as a directory of its own: the
+/// parent of the bottom one of the stack that M is in.
+fn under_stack<'a>(all: &'a [Mount], m: &Mount) -> Option<&'a Mount> {
+    // autorewritten
+    let mut bottom = m;
+    for _ in 0..=all.len() {
+        let parent = all
+            .iter()
+            .find(|p| p.id == bottom.parent && p.id != bottom.id)?;
+        if parent.target != m.target {
+            return Some(parent);
+        }
+        bottom = parent;
+    }
+    None
+}
+
+/// What a look-up meets first after the mount ON: of the mounts of ALL that are
+/// on that one, at a directory on the way, the one nearest the root (the first
+/// of equals), on top of its stack.
+fn first_met<'a>(
+    all: &'a [Mount],
+    on: &Mount,
+    on_the_way: impl Fn(&str) -> bool,
+) -> Option<&'a Mount> {
+    all.iter()
+        .filter(|n| n.parent == on.id && n.target != on.target && on_the_way(&n.target))
+        .min_by_key(|n| n.target.len())
+        .map(|n| top(all, n))
 }
 
 /// The mount of ALL stacked on M at its place.
@@ -392,14 +409,14 @@ fn stacked_on<'a>(all: &'a [Mount], m: &Mount) -> Option<&'a Mount> {
 /// The topmost of the mounts of ALL stacked on M at its place; M itself
 /// where none is.
 fn top<'a>(all: &'a [Mount], m: &'a Mount) -> &'a Mount {
-    let mut m = m;
+    let mut top = m;
     for _ in 0..all.len() {
-        match stacked_on(all, m) {
-            Some(n) => m = n,
-            None => break,
-        }
+        let Some(n) = stacked_on(all, top) else {
+            break;
+        };
+        top = n;
     }
-    m
+    top
 }
 
 /// Whether M, one of ALL, can't be reached at its mount point
@@ -421,37 +438,39 @@ pub fn seen_at<'a>(all: &'a [Mount], at: &str) -> Option<&'a Mount> {
 /// the directory on itself shows it still), and what V is a view of
 /// (`Mount::views_its_place`).
 pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
+    // autorewritten
     let mut v = v;
     for _ in 0..=all.len() {
-        let dir = m
-            .root
-            .trim_end_matches('/')
-            .strip_prefix(v.root.trim_end_matches('/'))
-            .filter(|d| d.is_empty() || d.starts_with('/'))
-            .filter(|_| v.devno == m.devno && v.fstype == m.fstype);
-        let next = if let Some(dir) = dir {
-            let at = format!("{}{dir}", v.target.trim_end_matches('/'));
-            let over = all
-                .iter()
-                .filter(|n| v.id != 0 && n.parent == v.id && n.target != v.target)
-                .filter(|n| n.target == at || below(&n.target, &at))
-                .min_by_key(|n| n.target.len());
-            let Some(over) = over else {
-                return true;
-            };
-            Some(top(all, over))
+        let next = if let Some(place) = place_on(v, m) {
+            match first_met(all, v, |dir| dir == place || below(dir, &place)) {
+                // (Without mount IDs none is known to be over it.)
+                Some(over) if v.id != 0 => Some(over),
+                _ => return true,
+            }
         } else if v.views_its_place() {
             all.iter()
                 .find(|u| u.id == v.parent && u.id != v.id && u.target == v.target)
         } else {
             None
         };
-        match next {
-            Some(n) => v = n,
-            None => return false,
-        }
+        let Some(next) = next else {
+            return false;
+        };
+        v = next;
     }
     false
+}
+
+/// Where V has the directory that M shows, if that is one of V's filesystem
+/// and in what V shows of it, whatever is mounted over it there.
+fn place_on(v: &Mount, m: &Mount) -> Option<String> {
+    if v.devno != m.devno || v.fstype != m.fstype {
+        return None;
+    }
+    let (shown, wanted) = (v.root.trim_end_matches('/'), m.root.trim_end_matches('/'));
+    let inside = wanted.strip_prefix(shown)?;
+    (inside.is_empty() || inside.starts_with('/'))
+        .then(|| format!("{}{inside}", v.target.trim_end_matches('/')))
 }
 
 #[derive(Debug, Clone, PartialEq)]

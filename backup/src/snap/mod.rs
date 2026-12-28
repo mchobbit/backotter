@@ -654,33 +654,31 @@ impl SnapPlan {
 /// mount), each nested subvolume's view an entry of its own (not a file
 /// system of the capture table), parents first.
 pub fn apply(plan: &Plan, taken: &Taken) -> Plan {
-    let mut entries: Vec<Entry> = plan
-        .entries
-        .iter()
-        .map(|e| match (&e.origin, taken.entries.get(&e.path)) {
-            (Origin::Live { .. } | Origin::Unmounted(_), Some(v)) => Entry {
-                origin: Origin::View(v.clone()),
-                ..e.clone()
-            },
-            _ => e.clone(),
-        })
-        .collect();
-    for (path, v) in &taken.nested {
+    // autorewritten
+    let mut entries = plan.entries.clone();
+    for e in &mut entries {
+        if let (Origin::Live { .. } | Origin::Unmounted(_), Some(view)) =
+            (&e.origin, taken.entries.get(&e.path))
+        {
+            e.origin = Origin::View(view.clone());
+        }
+    }
+    entries.extend(taken.nested.iter().map(|(path, view)| {
         let parent = plan
             .entries
             .iter()
             .filter(|e| btrfs::under(path, &e.path))
             .max_by_key(|e| crate::tree::components(&e.path).len());
-        entries.push(Entry {
+        Entry {
             path: path.clone(),
             fstype: "btrfs".into(),
             source: parent.map_or_else(String::new, |p| p.source.clone()),
             device: parent.and_then(|p| p.device.clone()),
             subvol: None,
-            origin: Origin::Nested(v.clone()),
-        });
-    }
-    entries.sort_by(|a, b| crate::tree::components(&a.path).cmp(&crate::tree::components(&b.path)));
+            origin: Origin::Nested(view.clone()),
+        }
+    }));
+    crate::tree::sources::sort_parents_first(&mut entries);
     Plan {
         entries,
         said: plan.said.clone(),
@@ -697,52 +695,42 @@ pub fn capture(
     unchanged: Option<&BTreeSet<String>>,
     remounted: &BTreeSet<String>,
 ) -> Vec<Capture> {
-    let mut rows: Vec<Capture> = sp
-        .entries
-        .iter()
-        .map(|e| Capture {
-            path: e.path.clone(),
-            fstype: e.fstype.clone(),
-            how: match (&e.read, e.listed, unchanged) {
-                (Read::Snapshot { .. }, _, _) => How::Snapshot,
-                (Read::Quiescent, _, None) => How::Quiescent,
-                (Read::Quiescent, Listed::Boot | Listed::Small, Some(u)) => {
-                    match (u.contains(&e.path), remounted.contains(&e.path)) {
-                        (true, false) => How::Quiescent,
-                        (true, true) => How::LiveUnchanged,
-                        (false, _) => How::Live,
-                    }
-                }
-                (Read::Quiescent, Listed::No, Some(_)) => {
-                    if remounted.contains(&e.path) {
-                        How::Live
-                    } else {
-                        How::Quiescent
-                    }
-                }
-                (Read::Live { .. }, Listed::Boot, None) => How::LiveUnchanged,
-                (Read::Live { .. }, Listed::Boot | Listed::Small, Some(u))
-                    if u.contains(&e.path) =>
-                {
-                    How::LiveUnchanged
-                }
-                (Read::Live { .. }, _, _) => How::Live,
-            },
-        })
-        .collect();
+    // autorewritten
+    let entry_row = |e: &EntryRead| Capture {
+        path: e.path.clone(),
+        fstype: e.fstype.clone(),
+        how: how(e, unchanged, remounted),
+    };
+    let nested_row = |b: &btrfs::Bind| Capture {
+        path: b.path.clone(),
+        fstype: "btrfs".into(),
+        how: How::Live,
+    };
+    let mut rows: Vec<Capture> = sp.entries.iter().map(entry_row).collect();
     for g in &sp.groups {
-        let Group::Btrfs(p) = g else {
-            continue;
-        };
-        for b in p.live() {
-            rows.push(Capture {
-                path: b.path.clone(),
-                fstype: "btrfs".into(),
-                how: How::Live,
-            });
+        if let Group::Btrfs(p) = g {
+            rows.extend(p.live().into_iter().map(nested_row));
         }
     }
     rows
+}
+
+/// How E was captured (`capture`'s UNCHANGED and REMOUNTED, which say
+/// nothing of a snapshot; UNCHANGED nothing of an entry that isn't listed).
+fn how(e: &EntryRead, unchanged: Option<&BTreeSet<String>>, remounted: &BTreeSet<String>) -> How {
+    // autorewritten
+    let listed = e.listed != Listed::No;
+    match (&e.read, unchanged) {
+        (Read::Snapshot { .. }, _) => How::Snapshot,
+        (Read::Quiescent, None) => How::Quiescent,
+        // The run fails if a boot file system changes.
+        (Read::Live { .. }, None) if e.listed == Listed::Boot => How::LiveUnchanged,
+        // Something wrote it, whatever its mount is by the end.
+        (_, Some(same)) if listed && !same.contains(&e.path) => How::Live,
+        (Read::Quiescent, Some(_)) if !remounted.contains(&e.path) => How::Quiescent,
+        (_, Some(_)) if listed => How::LiveUnchanged,
+        (Read::Quiescent | Read::Live { .. }, _) => How::Live,
+    }
 }
 
 #[cfg(test)]

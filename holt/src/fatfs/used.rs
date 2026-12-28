@@ -111,6 +111,7 @@ fn read_fat(v: &Volume<'_>, k: u64, need: u64) -> Result<Vec<u8>, String> {
 
 /// SRC's used spans, or why it isn't a FAT volume this can tell them of.
 pub fn used(src: &dyn ByteSource) -> Result<Used, String> {
+    // autoreviewed: original kept
     let b = src
         .read_exact_at(0, 512)
         .ok_or("its first sector can't be read")?;
@@ -301,87 +302,594 @@ mod tests {
     use super::super::testimg::{self, dir, file};
     use super::*;
     use crate::bytes::MemSource;
+    use std::cell::RefCell;
 
-    fn tree() -> Vec<testimg::Node> {
+    const KINDS: [Kind; 3] = [Kind::Fat12, Kind::Fat16, Kind::Fat32];
+
+    /// A volume made by hand: 512-byte sectors, 4 of them reserved, FATs
+    /// just big enough, 16 root entries (FAT12/16), clusters of 1 KiB, all
+    /// free, on a partition that ends with the last one.  Its data is zeros,
+    /// and isn't kept.  It notes each read, and can't read byte BROKEN.
+    struct Disk {
+        kind: Kind,
+        clusters: u32,
+        fats: u32,
+        fat_bytes: u32,
+        /// Everything before the first cluster.
+        metadata: Vec<u8>,
+        size: u64,
+        broken: Option<u64>,
+        /// Each read's offset and length.
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl Disk {
+        fn new(kind: Kind, clusters: u32, fats: u8) -> Self {
+            // autorewritten
+            let entries = clusters + 2;
+            let (fat_bytes, root_sectors) = match kind {
+                Kind::Fat12 => ((entries * 3).div_ceil(2), 1),
+                Kind::Fat16 => (entries * 2, 1),
+                Kind::Fat32 => (entries * 4, 0),
+            };
+            let fat_sectors = fat_bytes.div_ceil(512);
+            let sectors = 4 + u32::from(fats) * fat_sectors + root_sectors;
+            let mut disk = Self {
+                kind,
+                clusters,
+                fats: fats.into(),
+                fat_bytes: fat_sectors * 512,
+                metadata: vec![0; sectors as usize * 512],
+                size: u64::from(sectors) * 512 + u64::from(clusters) * 1024,
+                broken: None,
+                reads: RefCell::default(),
+            };
+            disk.put(0, &[0xeb, 0x3c, 0x90]);
+            disk.put(11, &[0, 2, 2, 4, 0, fats]);
+            disk.put(21, &[0xf8]);
+            disk.put(32, &(sectors + 2 * clusters).to_le_bytes());
+            if kind == Kind::Fat32 {
+                disk.put(36, &fat_sectors.to_le_bytes());
+                disk.put(44, &[2]);
+            } else {
+                disk.put(17, &[16, 0]);
+                disk.put(22, &fat_sectors.to_le_bytes()[..2]);
+            }
+            disk.put(510, &[0x55, 0xaa]);
+            disk
+        }
+
+        /// A small one of KIND with two FATs, cluster 2 in use (FAT32's root
+        /// directory).
+        fn small(kind: Kind) -> Self {
+            // FAT16 has no fewer than 4085 clusters.
+            let clusters = if kind == Kind::Fat16 { 4085 } else { 500 };
+            let mut disk = Self::new(kind, clusters, 2);
+            disk.set(2, END);
+            disk
+        }
+
+        fn put(&mut self, at: usize, bytes: &[u8]) {
+            self.metadata[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+
+        /// Makes cluster C's entry V in every FAT.
+        fn set(&mut self, c: u32, v: u32) {
+            for copy in 0..self.fats {
+                self.set_in(copy, c, v);
+            }
+        }
+
+        /// Makes cluster C's entry V in one FAT.  V is as FAT32 has it: the
+        /// others take its low bits.
+        fn set_in(&mut self, copy: u32, c: u32, v: u32) {
+            // autorewritten
+            let fat = self.fat_at(copy) as usize;
+            let c = c as usize;
+            match self.kind {
+                Kind::Fat12 => {
+                    // Two entries share three bytes: keep the other's bits.
+                    let at = fat + c + c / 2;
+                    let old = u32::from(le16(&self.metadata, at));
+                    let new = if c % 2 == 0 {
+                        (old & 0xf000) | (v & 0x0fff)
+                    } else {
+                        (old & 0x000f) | (v << 4)
+                    };
+                    self.put(at, &new.to_le_bytes()[..2]);
+                }
+                Kind::Fat16 => self.put(fat + 2 * c, &v.to_le_bytes()[..2]),
+                Kind::Fat32 => self.put(fat + 4 * c, &v.to_le_bytes()),
+            }
+        }
+
+        /// Where a FAT starts.
+        fn fat_at(&self, copy: u32) -> u32 {
+            4 * 512 + copy * self.fat_bytes
+        }
+
+        /// Where cluster C starts, or for the one after the last, the end.
+        fn cluster_at(&self, c: u32) -> u64 {
+            self.metadata.len() as u64 + u64::from(c - 2) * 1024
+        }
+
+        /// V as the entries of this kind have it.
+        fn cut(&self, v: u32) -> u32 {
+            match self.kind {
+                Kind::Fat12 => v & 0xfff,
+                Kind::Fat16 => v & 0xffff,
+                Kind::Fat32 => v & 0x0fff_ffff,
+            }
+        }
+
+        /// The spans must hold the metadata, CLUSTERS and nothing else.
+        #[track_caller]
+        fn assert_keeps(&self, what: &str, clusters: &[u32]) {
+            // autorewritten
+            let u = used(self).unwrap_or_else(|e| panic!("{:?}: {what}: {e}", self.kind));
+            let kept: Vec<u32> = (2..self.clusters + 2)
+                .filter(|&c| {
+                    let at = self.cluster_at(c);
+                    u.spans.iter().any(|&(o, l)| o <= at && at + 1024 <= o + l)
+                })
+                .collect();
+            assert_eq!(kept, clusters, "{:?}: {what}", self.kind);
+            assert_eq!(u.allocated as usize, clusters.len(), "{what}");
+            let bytes: u64 = u.spans.iter().map(|&(_, len)| len).sum();
+            let expected = self.metadata.len() + clusters.len() * 1024;
+            assert_eq!(bytes, expected as u64, "{:?}: {what}", self.kind);
+        }
+
+        #[track_caller]
+        fn assert_fails(&self, what: &str, why: &str) {
+            assert_eq!(used(self), Err(why.into()), "{:?}: {what}", self.kind);
+        }
+    }
+
+    impl ByteSource for Disk {
+        fn size(&self) -> u64 {
+            self.size
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            self.reads.borrow_mut().push((offset, len));
+            let end = offset + len as u64;
+            if end > self.size || self.broken.is_some_and(|b| (offset..end).contains(&b)) {
+                return Vec::new();
+            }
+            let mut bytes = sub(&self.metadata, usize::try_from(offset).unwrap(), len).to_vec();
+            bytes.resize(len, 0);
+            bytes
+        }
+    }
+
+    /// Entries, for `Disk::set`: a chain's end (the greatest and the least
+    /// mark), a bad cluster, and the greatest value below those.
+    const END: u32 = 0x0fff_ffff;
+    const LEAST_END: u32 = 0x0fff_fff8;
+    const BAD: u32 = 0x0fff_fff7;
+    const BELOW_BAD: u32 = 0x0fff_fff6;
+
+    // What is kept.
+
+    /// An ESP as `mkfs.fat` makes it: 4 reserved sectors, 2 FATs of 64, 512
+    /// root entries (32 sectors), 2 KiB clusters.
+    fn esp() -> Vec<u8> {
         let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
-        vec![
+        let tree = [
             dir("EFI", vec![dir("BOOT", vec![file("BOOTX64.EFI", &big)])]),
             file("README.txt", b"hello"),
-        ]
-    }
-
-    fn fat16() -> Vec<u8> {
-        testimg::fat16(32768, 0x1234_5678, "ESP", &tree())
-    }
-
-    /// The FAT16 testimg's layout: 4 reserved, 2 FATs of 64, 512 root
-    /// entries (32 sectors), 2 KiB clusters.
-    const DATA: u64 = (4 + 128 + 32) * 512;
-
-    fn set16(img: &mut [u8], c: usize, v: u16) {
-        for f in 0..2 {
-            let o = (4 + f * 64) * 512 + 2 * c;
-            img[o..o + 2].copy_from_slice(&v.to_le_bytes());
-        }
+        ];
+        testimg::fat16(32768, 0x1234_5678, "ESP", &tree)
     }
 
     #[test]
-    fn metadata_and_allocated_clusters_only() {
-        let img = fat16();
-        let u = used(&MemSource(img.clone())).unwrap();
-        assert_eq!(u.kind, Kind::Fat16);
-        assert_eq!(u.cluster_bytes, 2048);
+    fn an_esps_metadata_files_and_tail_are_kept() {
+        // autorewritten
+        let mut img = esp();
         // EFI, BOOT, BOOTX64.EFI (5 clusters), README.txt.
-        assert_eq!(u.allocated, 8);
-        assert_eq!(u.spans, vec![(0, DATA + 8 * 2048)]);
+        let files = (0, (4 + 128 + 32) * 512 + 8 * 2048);
+        let mut expected = Used {
+            kind: Kind::Fat16,
+            cluster_bytes: 2048,
+            clusters: 8151,
+            allocated: 8,
+            bad: 0,
+            spans: vec![files],
+        };
+        assert_eq!(used(&MemSource(img.clone())), Ok(expected.clone()));
+
+        // A partition bigger than its volume.
+        img.extend([7; 4096]);
+        expected.spans.push((32768 * 512, 4096));
+        assert_eq!(used(&MemSource(img)), Ok(expected));
     }
 
     #[test]
-    fn a_partition_past_the_volume_keeps_its_tail() {
-        let mut img = fat16();
-        img.extend(vec![7u8; 4096]);
-        let u = used(&MemSource(img)).unwrap();
-        assert_eq!(u.spans, vec![(0, DATA + 8 * 2048), (32768 * 512, 4096)]);
-    }
-
-    #[test]
-    fn corrupt_chains_are_errors() {
-        let base = fat16();
-        // README.txt's cluster is the last stored: 9.
-        for (c, v, words) in [
-            (9usize, 9u16, "loops"),
-            (9, 0xfff0, "past the volume's end"),
-            (9, 1, "past the volume's end"),
-            (9, 100, "free or bad"),
-            (9, 3, "cross-linked"),
-        ] {
-            let mut b = base.clone();
-            set16(&mut b, c, v);
-            let e = used(&MemSource(b)).unwrap_err();
-            assert!(e.contains(words), "{c} -> {v:#x}: {e}");
+    fn clusters_in_use_are_kept_and_free_and_bad_ones_are_not() {
+        // autorewritten
+        for kind in KINDS {
+            let mut disk = Disk::small(kind);
+            let last = disk.clusters + 1;
+            // Chains forwards and backwards, through odd and even clusters,
+            // and to the last one; no directory names them.
+            for (c, v) in [
+                (4, 7),
+                (7, 6),
+                (6, LEAST_END),
+                (10, last),
+                (last, END),
+                (12, BAD),
+                (13, BAD),
+            ] {
+                disk.set(c, v);
+            }
+            let expected = Used {
+                kind,
+                cluster_bytes: 1024,
+                clusters: disk.clusters,
+                allocated: 6,
+                bad: 2,
+                spans: vec![
+                    // Cluster 2 touches the metadata.
+                    (0, disk.cluster_at(3)),
+                    (disk.cluster_at(4), 1024),
+                    (disk.cluster_at(6), 2048),
+                    (disk.cluster_at(10), 1024),
+                    (disk.cluster_at(last), 1024),
+                ],
+            };
+            assert_eq!(used(&disk), Ok(expected));
         }
-        // A two-cluster loop with no way in.
-        let mut b = base.clone();
-        set16(&mut b, 200, 201);
-        set16(&mut b, 201, 200);
-        assert!(used(&MemSource(b)).unwrap_err().contains("loops"));
     }
+
+    #[test]
+    fn fat32_entries_have_28_bits() {
+        let mut disk = Disk::small(Kind::Fat32);
+        for (c, v) in [(4, 0xf000_0005), (5, 0xffff_ffff), (6, 0xf000_0000)] {
+            disk.set(c, v);
+        }
+        disk.assert_keeps("4 bits more", &[2, 4, 5]);
+        // The root directory's cluster too.
+        disk.put(44, &0xf000_0002u32.to_le_bytes());
+        disk.assert_keeps("4 bits more in the root's cluster", &[2, 4, 5]);
+    }
+
+    #[test]
+    fn what_lies_past_the_last_whole_cluster_is_kept() {
+        // autorewritten
+        for kind in KINDS {
+            let mut disk = Disk::small(kind);
+            let last = disk.clusters + 1;
+            let end = disk.size;
+            // Half a cluster more in the volume, then a byte after it.
+            let sectors = end / 512 + 1;
+            disk.put(32, &sectors.to_le_bytes()[..4]);
+            for tail in [512, 513] {
+                disk.size = end + tail;
+                let spans = used(&disk).unwrap().spans;
+                assert_eq!(spans, [(0, disk.cluster_at(3)), (end, tail)], "{kind:?}");
+            }
+            // One span with the last cluster.
+            disk.set(last, END);
+            let spans = used(&disk).unwrap().spans;
+            let tail = (disk.cluster_at(last), 1024 + 513);
+            assert_eq!(spans, [(0, disk.cluster_at(3)), tail], "{kind:?}");
+        }
+    }
+
+    // Boot sectors.
 
     #[test]
     fn not_fat() {
-        assert!(used(&MemSource(vec![0u8; 1 << 20])).is_err());
-        let mut b = fat16();
-        b[3..11].copy_from_slice(b"EXFAT   ");
-        assert!(used(&MemSource(b)).unwrap_err().contains("exFAT"));
-        let mut b = fat16();
-        b[3..11].copy_from_slice(b"NTFS    ");
-        assert!(used(&MemSource(b)).unwrap_err().contains("NTFS"));
-        let mut b = fat16();
-        b[21] = 0x12;
-        assert!(used(&MemSource(b)).unwrap_err().contains("media"));
-        let mut b = fat16();
-        b[17] = 0;
-        b[18] = 0;
-        assert!(used(&MemSource(b)).is_err());
+        // autorewritten
+        let why = |img: Vec<u8>| used(&MemSource(img)).unwrap_err();
+        assert_eq!(why(vec![0; 511]), "its first sector can't be read");
+        assert_eq!(why(vec![0; 1 << 20]), "no FAT boot sector");
+        // Told by their names alone.
+        for name in [b"NTFS    ", b"EXFAT   "] {
+            for mut img in [esp(), vec![0; 512]] {
+                img[3..11].copy_from_slice(name);
+                assert_eq!(why(img), "it is NTFS or exFAT, not FAT");
+            }
+        }
+    }
+
+    #[test]
+    fn boot_sectors_that_are_not_sane() {
+        // autorewritten
+        use Kind::{Fat12, Fat16, Fat32};
+        let no_root = "a FAT12/16 boot sector with no root directory";
+        // The reserved sectors are 4, and the clusters 2 to 501.
+        for (kind, at, bytes, why) in [
+            (Fat12, 21, &[0x12][..], "its media byte (0x12) isn't FAT's"),
+            (Fat16, 21, &[0x05], "its media byte (0x05) isn't FAT's"),
+            (Fat32, 21, &[0xef], "its media byte (0xef) isn't FAT's"),
+            (Fat32, 21, &[0xf1], "its media byte (0xf1) isn't FAT's"),
+            (Fat32, 21, &[0xf7], "its media byte (0xf7) isn't FAT's"),
+            (Fat12, 17, &[0, 0], no_root),
+            (Fat16, 17, &[0, 0], no_root),
+            (
+                Fat32,
+                17,
+                &[16, 0],
+                "a FAT32 boot sector with FAT12/16's root entries",
+            ),
+            (
+                Fat32,
+                48,
+                &[4, 0],
+                "its FSInfo sector (4) is past its 4 reserved sectors",
+            ),
+            (
+                Fat32,
+                50,
+                &[0xfe, 0xff],
+                "its backup boot sector (65534) is past its 4 reserved sectors",
+            ),
+            (
+                Fat32,
+                44,
+                &[1, 0],
+                "its root directory's cluster (1) isn't one of its clusters",
+            ),
+            (
+                Fat32,
+                44,
+                &502u16.to_le_bytes(),
+                "its root directory's cluster (502) isn't one of its clusters",
+            ),
+            (Fat32, 40, &[0x82], "its active FAT (2) isn't one of its 2"),
+        ] {
+            let mut disk = Disk::small(kind);
+            disk.put(at, bytes);
+            disk.assert_fails("", why);
+            // Known from the boot sector, before any FAT is read.
+            assert_eq!(*disk.reads.borrow(), [(0, 512); 2], "{why}");
+        }
+    }
+
+    #[test]
+    fn of_several_wrong_fields_the_first_asked_is_named() {
+        // autorewritten
+        let mut disk = Disk::small(Kind::Fat32);
+        // From the last asked to the first, each beside those before it.
+        for (at, bytes, words) in [
+            (40, &[0x82][..], "active FAT"),
+            (44, &[1], "root directory's cluster"),
+            (50, &[4], "backup boot sector"),
+            (48, &[4], "FSInfo sector"),
+            (17, &[16], "root entries"),
+            (21, &[0], "media byte"),
+            (3, b"NTFS    ", "NTFS"),
+        ] {
+            disk.put(at, bytes);
+            let why = used(&disk).unwrap_err();
+            assert!(why.contains(words), "{words}: {why}");
+        }
+    }
+
+    #[test]
+    fn odd_but_sane_boot_sectors() {
+        // autorewritten
+        for kind in KINDS {
+            for (what, at, bytes) in [
+                ("media", 21, &[0xf0][..]),
+                ("media", 21, &[0xf9]),
+                ("media", 21, &[0xff]),
+                ("just a name", 3, b"exfat   "),
+            ] {
+                let mut disk = Disk::small(kind);
+                disk.put(at, bytes);
+                disk.assert_keeps(what, &[2]);
+            }
+        }
+        // The last reserved sector, and none.
+        for (fsinfo, backup) in [(3u16, 3u16), (0, 0xffff), (0xffff, 0)] {
+            let mut disk = Disk::small(Kind::Fat32);
+            disk.put(48, &fsinfo.to_le_bytes());
+            disk.put(50, &backup.to_le_bytes());
+            disk.assert_keeps(&format!("FSInfo {fsinfo}, backup {backup}"), &[2]);
+        }
+        // FAT12/16 have other things where FAT32 has its own fields.
+        for kind in [Kind::Fat12, Kind::Fat16] {
+            let mut disk = Disk::small(kind);
+            disk.put(40, &[0xff; 12]);
+            disk.assert_keeps("no FAT32 fields", &[2]);
+        }
+        // The root directory in the last cluster.
+        let mut disk = Disk::small(Kind::Fat32);
+        disk.put(44, &501u16.to_le_bytes());
+        disk.set(501, END);
+        disk.assert_keeps("root at 501", &[2, 501]);
+    }
+
+    #[test]
+    fn a_fat16_has_at_most_65524_clusters() {
+        Disk::new(Kind::Fat16, 65524, 1).assert_keeps("the most", &[]);
+        Disk::new(Kind::Fat16, 65525, 1).assert_fails(
+            "one more",
+            "65525 clusters, too many for a FAT16 (a 16-bit FAT size)",
+        );
+    }
+
+    // The active FAT's chains.
+
+    #[test]
+    fn corrupt_chains_are_errors() {
+        // autorewritten
+        for kind in KINDS {
+            let last = Disk::small(kind).clusters + 1;
+            let past = |c: u32, v: u32| {
+                let v = Disk::small(kind).cut(v);
+                format!("cluster {c}'s FAT entry ({v:#x}) is past the volume's end")
+            };
+            let crossed = |c: u32| format!("cluster {c} is in two chains (cross-linked)");
+            let into = |c: u32, next: u32| {
+                format!("cluster {c}'s chain runs into cluster {next}, which is free or bad")
+            };
+            let loops = || "a cluster chain loops".to_string();
+            // Beside a sound chain, 3 to 5.
+            for (entries, why) in [
+                (&[(9, 1)][..], past(9, 1)),
+                (&[(9, last + 1)], past(9, last + 1)),
+                (&[(9, BELOW_BAD)], past(9, BELOW_BAD)),
+                (&[(last, 1)], past(last, 1)),
+                (&[(9, 3), (10, 3)], crossed(3)),
+                (&[(9, 4)], crossed(4)),
+                (&[(5, 3), (9, 3)], crossed(3)),
+                (&[(9, 100)], into(9, 100)),
+                (&[(9, 10), (10, BAD)], into(9, 10)),
+                (&[(last, 9)], into(last, 9)),
+                (&[(9, 9)], loops()),
+                (&[(200, 201), (201, 200)], loops()),
+                (&[(5, 3)], loops()),
+                // Of several, the first cluster's; but a wrong way in
+                // before a wrong way out, and a loop last.
+                (&[(9, 1), (10, 4)], past(9, 1)),
+                (&[(9, 4), (10, 1)], crossed(4)),
+                (&[(9, 100), (10, 101)], into(9, 100)),
+                (&[(9, 100), (300, 1)], past(300, 1)),
+                (&[(9, 100), (300, 4)], crossed(4)),
+                (&[(9, 9), (300, 100)], into(300, 100)),
+            ] {
+                let mut disk = Disk::small(kind);
+                for (c, v) in [(3, 4), (4, 5), (5, END)].iter().chain(entries) {
+                    disk.set(*c, *v);
+                }
+                disk.assert_fails(&format!("{entries:?}"), &why);
+                // The other copy isn't asked.
+                assert_eq!(disk.reads.borrow().len(), 3, "{kind:?}: {entries:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fat32s_root_directory_is_in_use() {
+        let why = "its root directory's cluster (2) is free";
+        for v in [0, BAD] {
+            let mut disk = Disk::small(Kind::Fat32);
+            disk.set_in(0, 2, v);
+            disk.assert_fails(&format!("{v:#x}"), why);
+            disk.set(9, 9);
+            disk.assert_fails("and a loop", "a cluster chain loops");
+        }
+    }
+
+    // The FATs' copies, and how they are read.
+
+    #[test]
+    fn what_any_fat_has_in_use_is_kept() {
+        // autorewritten
+        for kind in KINDS {
+            let mut disk = Disk::new(kind, Disk::small(kind).clusters, 4);
+            disk.set(2, END);
+            disk.set_in(0, 20, BAD);
+            for (copy, c, v) in [
+                (1, 4, END),
+                // No chain is checked: 1 and a free cluster are no matter.
+                (2, 6, 1),
+                (2, 8, 100),
+                (3, 10, BELOW_BAD),
+                // Bad, and in use here.
+                (3, 20, LEAST_END),
+                // Bad only here.
+                (1, 22, BAD),
+                (3, 22, BAD),
+            ] {
+                disk.set_in(copy, c, v);
+            }
+            disk.assert_keeps("4 FATs", &[2, 4, 6, 8, 10, 20]);
+            assert_eq!(used(&disk).unwrap().bad, 1, "{kind:?}: the first FAT's");
+        }
+    }
+
+    #[test]
+    fn a_fat32_can_name_its_active_fat() {
+        // autorewritten
+        // FAT 0 is broken, FAT 2 sound.
+        let mut disk = Disk::new(Kind::Fat32, 100, 4);
+        disk.set(2, END);
+        disk.set_in(0, 9, 1);
+        disk.set_in(2, 12, BAD);
+        let broken = "cluster 9's FAT entry (0x1) is past the volume's end";
+        // Without bit 7 the number doesn't count.
+        for flags in [0u16, 0x02, 0xff72, 0x80] {
+            disk.put(40, &flags.to_le_bytes());
+            disk.assert_fails(&format!("{flags:#x}"), broken);
+        }
+        for flags in [0x82u16, 0xfff2] {
+            disk.put(40, &flags.to_le_bytes());
+            disk.reads.borrow_mut().clear();
+            let u = used(&disk).unwrap();
+            assert_eq!((u.allocated, u.bad), (2, 1), "{flags:#x}");
+            // The active one first, then the others in order.
+            let fats = [2, 0, 1, 3].map(|copy| (disk.fat_at(copy).into(), 102 * 4));
+            assert_eq!(disk.reads.borrow()[2..], fats, "{flags:#x}");
+        }
+    }
+
+    #[test]
+    fn a_fat_is_read_as_far_as_it_has_entries() {
+        // autorewritten
+        for (kind, clusters, len) in [
+            (Kind::Fat12, 100, 154),
+            (Kind::Fat12, 101, 155),
+            // 1537, a byte more than the FAT has.
+            (Kind::Fat12, 1022, 1536),
+            (Kind::Fat16, 4085, 8174),
+            (Kind::Fat32, 100, 408),
+        ] {
+            let mut disk = Disk::new(kind, clusters, 2);
+            disk.set(2, END);
+            disk.set(clusters + 1, END);
+            disk.assert_keeps("", &[2, clusters + 1]);
+            let fats = [0, 1].map(|copy| (disk.fat_at(copy).into(), len));
+            assert_eq!(disk.reads.borrow()[2..], fats, "{kind:?}, {clusters}");
+        }
+    }
+
+    #[test]
+    fn a_fat_is_read_a_mib_at_a_time_until_a_read_fails() {
+        // autorewritten
+        // One entry more than a MiB has.
+        let mut disk = Disk::new(Kind::Fat32, (1 << 18) - 1, 2);
+        disk.set(2, 1 << 18);
+        disk.set(1 << 18, END);
+        assert_eq!(used(&disk).unwrap().allocated, 2);
+        let reads = disk.reads.take();
+        let pieces = [0, 1].map(|copy| {
+            let at = u64::from(disk.fat_at(copy));
+            [(at, 1 << 20), (at + (1 << 20), 4)]
+        });
+        assert_eq!(reads, [[(0, 512); 2], pieces[0], pieces[1]].concat());
+
+        for (i, why) in [
+            (0, "its first sector can't be read"),
+            (2, "FAT 0 can't be read"),
+            (3, "FAT 0 can't be read"),
+            (4, "FAT 1 can't be read"),
+            (5, "FAT 1 can't be read"),
+        ] {
+            disk.broken = Some(reads[i].0);
+            disk.assert_fails(&format!("read {i}"), why);
+            // Nothing is read after it.
+            assert_eq!(disk.reads.take(), reads[..=i], "read {i}");
+        }
+    }
+
+    #[test]
+    fn a_fat_over_32_mib_is_not_read() {
+        // autorewritten
+        assert_eq!(FAT_READ_MAX, 33_554_432);
+        // The most clusters whose entries fit.  Its FAT can't be read: that
+        // it tries is enough (going over it takes seconds).
+        let most = 8_388_606;
+        let mut disk = Disk::new(Kind::Fat32, most, 1);
+        disk.broken = Some(disk.fat_at(0).into());
+        disk.assert_fails("the most", "FAT 0 can't be read");
+        Disk::new(Kind::Fat32, most + 1, 1).assert_fails(
+            "one more",
+            "its FAT is 33554436 bytes, more than this reads (33554432)",
+        );
     }
 }

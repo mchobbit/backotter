@@ -94,32 +94,37 @@ pub fn uuid_v4(mut b: [u8; 16]) -> String {
 /// The random source, as bko-holt's recovery keys read it (recovery.rs):
 /// /dev/random on Linux (it waits only until the kernel's generator is
 /// seeded), /dev/urandom elsewhere.
-#[cfg(target_os = "linux")]
-const RANDOM_DEVICE: &str = "/dev/random";
-#[cfg(not(target_os = "linux"))]
-const RANDOM_DEVICE: &str = "/dev/urandom";
+const RANDOM_DEVICE: &str = if cfg!(target_os = "linux") {
+    "/dev/random"
+} else {
+    "/dev/urandom"
+};
 
 /// 16 bytes from the random device at PATH: a plain file there is refused,
 /// and so are 16 equal bytes (/dev/zero in its place, not chance).
 fn random_16(path: &Path) -> Result<[u8; 16], String> {
+    // autorewritten
     use std::io::Read;
     let p = path.display();
-    let mut f = std::fs::File::open(path)
+    let mut device = std::fs::File::open(path)
         .map_err(|e| format!("can't open {p}, the system's random source: {e}"))?;
-    if f.metadata().map_err(|e| format!("{p}: {e}"))?.is_file() {
+    // Asked of the open file: what is checked is what is read.
+    let meta = device.metadata().map_err(|e| format!("{p}: {e}"))?;
+    if meta.is_file() {
         return Err(format!(
             "{p} is a plain file, not the system's random source"
         ));
     }
-    let mut b = [0u8; 16];
-    f.read_exact(&mut b)
+    let mut bytes = [0; 16];
+    device
+        .read_exact(&mut bytes)
         .map_err(|e| format!("can't read {p}, the system's random source: {e}"))?;
-    if b.iter().all(|&x| x == b[0]) {
+    if bytes.iter().all(|&b| b == bytes[0]) {
         return Err(format!(
             "{p} gave 16 equal bytes: it isn't a working random source"
         ));
     }
-    Ok(b)
+    Ok(bytes)
 }
 
 /// One snapshot's DMI system UUID (system.json's `machine.dmi`), for the

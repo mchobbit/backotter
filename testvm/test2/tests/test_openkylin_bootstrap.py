@@ -2212,7 +2212,11 @@ echo "$fs $mount $size"
                 "SWAP": "linux-swap [swap] default"}
         for name, got in want.items():
             value = pinned(f"CUSTOM_{name}")[1:-1]
-            r = subprocess.run([BASH, "-c", parse, "parse", value], capture_output=True, text=True, timeout=30)
+            # In an empty directory: the unquoted [swap] is also a glob, and a
+            # file named s, w, a or p where the tests run would match it.
+            with tempfile.TemporaryDirectory() as d:
+                r = subprocess.run([BASH, "-c", parse, "parse", value], cwd=d, capture_output=True, text=True,
+                                   timeout=30)
             self.assertEqual(r.stdout, got + "\n", name)
         parts = pinned("CUSTOM_PARTS")[2:-2].rstrip(";").split(";")
         self.assertEqual(parts, ["efi", "boot", "root", "backup", "data", "srv", "swap"])

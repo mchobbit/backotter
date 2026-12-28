@@ -519,8 +519,16 @@ fn failed_text(
         text.push_str(":\n    ");
         text.push_str(&tail.join("\n    "));
     }
+    // (137: a shell's word for its command's SIGKILL.)
+    use std::os::unix::process::ExitStatusExt;
+    if c.archiver && (status.signal() == Some(crate::sys::SIGKILL) || status.code() == Some(137)) {
+        text.push_str(KILLED);
+    }
     text
 }
+
+/// What ends an archiver by SIGKILL, when load doesn't.
+const KILLED: &str = "\n    Something killed it: most often this system had too little memory (`dmesg` says so then). Close other programs, or give the machine 1 GB or more, and run the restore stage again.";
 
 /// How a step failed: the text text mode prints after `bko-holt load:
 /// STAGE: `, what the `failed` event adds, and whether it was the stop's
@@ -7623,6 +7631,10 @@ mod tests {
             ..Cmd::new(&["rustic-bko", "restore"])
         };
         let status = std::process::Command::new("false").status().unwrap();
+        for (kill, killed) in [("kill -9 $$", true), ("exit 137", true), ("kill -15 $$", false), ("exit 1", false)] {
+            let status = std::process::Command::new("sh").args(["-c", kill]).status().unwrap();
+            assert_eq!(failed_text(&c, "rustic-bko", &status, "", &["x"]).ends_with(KILLED), killed, "{kill}");
+        }
         let lost = "[ERROR] restore a: contents not restored: pack x not read: ";
         let e = format!("{lost}the repository doesn't answer any more\n");
         assert!(failed_text(&c, "rustic-bko", &status, &e, &[]).ends_with(REPO_GONE));

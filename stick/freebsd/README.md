@@ -15,6 +15,10 @@ of every such disk it finds.  Press Enter: after some seconds it asks again,
 three times in all for each disk, and then the rescue system starts without
 the passphrase (seen on 15.1, 2026-12-28).  Nothing on the disk changes.
 
+A restore needs 1 GB of memory: of a small system (1.2 GB, 26,000 files) one
+ran with 768 MB, and with 512 MB FreeBSD killed the archiver in the middle of
+the copy (2026-12-28).
+
 ```
 ./make-img-bsd.sh [--test] freebsd [OUT_IMG]
 ./boot-test.py IMG bios --platform freebsd

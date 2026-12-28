@@ -2156,14 +2156,20 @@ pub(super) mod tests {
     /// fstab has no line for it: load refused the layout.
     #[test]
     fn a_root_that_fstab_does_not_list() {
-        let (t, r, _) = uefi_ufs("fbsd-noroot", "/dev/vtbd0p2", None);
-        t.file("/etc/fstab", "proc\t/proc\tprocfs\trw\t0\t0\n");
-        let (_, b, lines) = dump_and_plan(&t, r);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target ";
-        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
-        let said = "fstab has no line for /: vtbd0p2, ";
-        assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+        // (And with no fstab at all: a jail host's appliance image.)
+        for fstab in [Some("proc\t/proc\tprocfs\trw\t0\t0\n"), Some(""), None] {
+            let (t, r, _) = uefi_ufs("fbsd-noroot", "/dev/vtbd0p2", None);
+            std::fs::remove_file(t.p("/etc/fstab")).unwrap();
+            if let Some(x) = fstab {
+                t.file("/etc/fstab", x);
+            }
+            let (_, b, lines) = dump_and_plan(&t, r);
+            assert!(b.problems.is_empty(), "{fstab:?}: {:?}", b.problems);
+            let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target ";
+            assert!(lines.iter().any(|l| l.contains(want)), "{fstab:?}: {lines:#?}");
+            let said = "fstab has no line for /: vtbd0p2, ";
+            assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+        }
     }
 
     /// Bsd-night U: a UFS mounted by hand came back empty, its files in the

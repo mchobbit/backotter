@@ -838,16 +838,16 @@ fn is_null(path: &std::path::Path) -> bool {
 /// Text mode's own checks of the new keys, before the disks are erased:
 /// a --key-file that can't be read, or is empty (geli takes an empty one,
 /// and the disk is encrypted with no passphrase at all), and a passphrase
-/// that GELI's prompt would ask for where there is no terminal.  A pipe
-/// (`<(...)`) is only looked at, never read.
+/// that GELI's prompt would ask for where there is no terminal, only in a run
+/// that writes (a plan is often looked at without one, and names the
+/// --key-file).  A pipe (`<(...)`) is only looked at, never read: it could be
+/// read only once.
 fn text_key_problems(
     opts: &Options,
     sys: &Sys,
     built: &Built,
     tty: &dyn Fn() -> bool,
 ) -> Vec<Problem> {
-    let mut out = Vec::new();
-    for (name, path) in &opts.key_files {
     // GELI's and softraid's passphrases, of which the tool reads one line.
     let typed = |name: &String| {
         built.keys.iter().any(|k| {
@@ -856,6 +856,8 @@ fn text_key_problems(
                 && k.names.contains(name)
         })
     };
+    let mut out = Vec::new();
+    for (name, path) in &opts.key_files {
         let real = sys.p(path);
         let (check, why) = match std::fs::metadata(&real) {
             Err(e) => ("missing", format!("can't be read: {e}")),
@@ -863,14 +865,14 @@ fn text_key_problems(
             Ok(m) if m.is_file() && m.len() == 0 => ("empty", "is empty".into()),
             Ok(m) if m.is_file() => match first_line(&real) {
                 Err(e) => ("missing", format!("can't be read: {e}")),
-                Ok(_) => continue,
-            },
                 Ok(l) if l.is_empty() && typed(name) => {
                     ("empty", "has nothing on its first line, which is all that is taken as the passphrase".into())
                 }
+                Ok(_) => continue,
+            },
+            Ok(_) if typed(name) && is_null(&real) => ("empty", "is /dev/null, so the passphrase would be empty".into()),
             Ok(_) => continue,
         };
-            Ok(_) if typed(name) && is_null(&real) => ("empty", "is /dev/null, so the passphrase would be empty".into()),
         out.push(
             Problem::new(
                 ProblemCode::KeyFileUnsafe,
@@ -1355,8 +1357,17 @@ fn check_listed(
     };
     problems.extend(missing_tools(sys, &built, &scripts));
     if wipes && crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
-        problems.extend(geom_held(sys, &mapping));
-        problems.extend(left_open(opts, &system, &mapping, &built));
+        let of_target = |p: &Problem| p.str_field("target").map(str::to_string);
+        // One word for each disk: load's own first, which close lets go of.
+        for p in left_open(opts, &system, &mapping, &built)
+            .into_iter()
+            .chain(geom_held(sys, layout, &system, &mapping, &built))
+        {
+            let said = |x: &Problem| x.code == ProblemCode::OursBusy && of_target(x) == of_target(&p);
+            if !problems.iter().any(said) {
+                problems.push(p);
+            }
+        }
     }
     // The backup itself, while the disks still hold what they held.
     if wipes {
@@ -1693,8 +1704,22 @@ pub struct WouldRun {
 }
 
 /// Targets that GEOM keeps open (`freebsd::geom_holders`): the partition stage
-/// can't write them, and said so only as "Operation not permitted".
-fn geom_held(sys: &Sys, mapping: &target::Mapping) -> Vec<Problem> {
+/// can't write them, and said so only as "Operation not permitted".  A GELI
+/// provider that an earlier stage attached is load's own.
+fn geom_held(
+    sys: &Sys,
+    layout: &Layout,
+    system: &target::System,
+    mapping: &target::Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let uuids = target::layout_uuids(layout);
+    let ours = |src: &str, tgt: &str, name: &str| {
+        let node = format!("/dev/{name}");
+        let closes = |c: &commands::Cmd| c.shell().contains(&node);
+        matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if t.is_ours(d, &uuids))
+            && built.stage(Stage::Close).iter().any(closes)
+    };
     let Some(tree) = sys.ask("sysctl", &["-n", "kern.geom.conftxt"]) else {
         return Vec::new();
     };
@@ -1704,6 +1729,9 @@ fn geom_held(sys: &Sys, mapping: &target::Mapping) -> Vec<Problem> {
             return None;
         }
         let names: Vec<String> = held.iter().map(|h| format!("/dev/{}", h.0)).collect();
+        if held.iter().all(|h| ours(src, tgt, &h.0)) {
+            return Some(still_open(src, tgt, &names));
+        }
         let stops: Vec<&str> = held.iter().map(|h| h.1.as_str()).collect();
         Some(
             Problem::new(
@@ -1720,6 +1748,20 @@ fn geom_held(sys: &Sys, mapping: &target::Mapping) -> Vec<Problem> {
         )
     };
     mapping.pairs.iter().filter_map(one).collect()
+}
+
+/// Load's own is on the target: `ours_busy`, for which bko-rescue's Start again
+/// runs close first.
+fn still_open(src: &str, tgt: &str, uses: &[String]) -> Problem {
+    Problem::new(
+        ProblemCode::OursBusy,
+        format!(
+            "{src} -> /dev/{tgt}: an earlier restore is still open there ({}), so it can't be written: run the same with --only close --commit first, then run this again",
+            uses.join(", ")
+        ),
+    )
+    .with("disk", src)
+    .with("target", tgt)
 }
 
 /// Targets that an earlier load's own mounts or pool keep open: the partition
@@ -1748,18 +1790,7 @@ fn left_open(
         if uses.is_empty() {
             return None;
         }
-        Some(
-            Problem::new(
-                ProblemCode::InUse,
-                format!(
-                    "{src} -> /dev/{tgt}: an earlier restore is still open there ({}), so it can't be written: run the same with --only close --commit first, then run this again",
-                    uses.join(", ")
-                ),
-            )
-            .with("disk", src.as_str())
-            .with("target", tgt.as_str())
-            .with("uses", uses),
-        )
+        Some(still_open(src, tgt, &uses))
     };
     mapping.pairs.iter().filter_map(one).collect()
 }
@@ -3979,7 +4010,9 @@ Options:
         };
         let at = opts(&[]).target;
         let said = |s: &target::System| -> Vec<String> {
-            left_open(&opts(&[]), s, &m, &built).into_iter().map(|p| p.text).collect()
+            let p = left_open(&opts(&[]), s, &m, &built);
+            assert!(p.iter().all(|p| p.code == ProblemCode::OursBusy));
+            p.into_iter().map(|p| p.text).collect()
         };
         let p = said(&sys(&[("/dev/vtbd2p3", at.as_str())], "-", "vtbd2p3"));
         assert!(p.len() == 1 && p[0].contains(&format!("(/dev/vtbd2p3 mounted at {at}),")), "{p:?}");
@@ -3992,6 +4025,36 @@ Options:
         ] {
             assert!(said(&s).is_empty());
         }
+    }
+
+    /// GELI on a target: attached by an earlier stage, `ours_busy` with close
+    /// as the way; another's, `in_use` with geli's own command.
+    #[test]
+    fn a_geli_provider_still_attached_is_loads_own_or_not() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/freebsd15-geli/src.json");
+        let l = Layout::from_json(crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+        let t = tree();
+        let tree = "0 DISK vdb 17179869184 512 hd 16 sc 63\n1 PART vdbp3 14757658624 512 i 3 o 1 ty freebsd-zfs\n2 ELI vdbp3.eli 14757654528 4096\n";
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default().with("sysctl -n kern.geom.conftxt", tree)), true);
+        let m = Mapping {
+            pairs: vec![("vtbd0".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        let mut built = commands::build(&l, &opts(&[]), &m);
+        built.stages = vec![(Stage::Close, vec![commands::Cmd::new(&["geli", "detach", "/dev/vdbp3.eli"])])];
+        let mut system = target::scan(&s, &opts(&[]), &[]);
+        let held = |system: &target::System, built: &Built| {
+            let p = geom_held(&s, &l, system, &m, built);
+            assert_eq!(p.len(), 1);
+            (p[0].code, p[0].text.clone())
+        };
+        let (code, text) = held(&system, &built);
+        assert!(code == ProblemCode::InUse && text.contains("geli detach vdbp3.eli"), "{text}");
+        let vdb = system.disks.iter_mut().find(|d| d.b.name == "vdb").unwrap();
+        let id = l.disks[0].parts.iter().find_map(|p| p.content.get_str("uuid")).unwrap();
+        vdb.uuids = vec![id.to_ascii_lowercase()];
+        let (code, text) = held(&system, &built);
+        assert!(code == ProblemCode::OursBusy && text.contains("(/dev/vdbp3.eli)") && text.contains("--only close --commit"), "{text}");
     }
 
     /// Text mode: a key file that isn't there or is empty, and a question

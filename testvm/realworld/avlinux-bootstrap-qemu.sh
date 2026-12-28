@@ -434,12 +434,21 @@ shots() {
 shots_stop() { [[ -z $shots_pid ]] || kill "$shots_pid" 2>/dev/null || true; shots_pid=; }
 # no_leak DIR...: the passphrase in no file under the installed system's
 # DIRs.  It goes there on ssh's stdin, never on a command line, into a file on
-# /run's tmpfs while grep looks.  "checked" is said only by a search that had
-# all of it: an ssh that fails, or an empty pattern, is no pass.
+# /run's tmpfs while grep looks.  "checked" is said only by grep's status 1, all
+# searched and nothing found: an ssh that fails, an empty pattern or a search
+# that failed (status 2) is no pass, and grep's own words say why.  The system
+# is running, so a log rotated away under grep fails a search too: one that
+# failed is made again, three in all, 5 s apart.  A leak ends it at once.
 no_leak() {
     local out
     out=$(on root "umask 077; f=\$(mktemp /run/bko-pw.XXXXXX) && cat >\$f && [ \$(wc -c <\$f) = 24 ] &&
-        { grep -rlaF -f \$f $* 2>/dev/null; echo checked; }; rm -f \$f" <"$PASS" || true)
+        for try in 1 2 3; do
+            [ \$try = 1 ] || sleep 5
+            rc=0; leaks=\$(grep -rlaF -f \$f $* 2>\$f.err) || rc=\$?
+            [ -z \"\$leaks\" ] && [ \$rc -gt 1 ] || break
+        done &&
+        if [ -z \"\$leaks\" ] && [ \$rc = 1 ]; then echo checked; else echo \"\$leaks (grep: \$rc)\"; cat \$f.err; fi
+        rm -f \$f \$f.err" <"$PASS" || true)
     [[ $out == checked ]] || echo "        in, or not looked for: $(paste -sd ' ' - <<<"$out")"
     [[ $out == checked ]]
 }

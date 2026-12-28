@@ -927,10 +927,14 @@ class Leaks(Tmp):
         super().setUp()
         self.key = self.file("keys/disk-passphrase", self.KEY)
 
-    def passes(self, fn, on="", *args):
+    def search(self, fn, on="", *args):
+        """FN's exit status and what it printed, never the passphrase."""
         rc, out, err = bash(f"set -uo pipefail\nPASS={self.key}\n{on}\n{function(fn, QTEXT)}{fn} {' '.join(map(str, args))}\n", env=self.env())
         self.assertNotIn(self.KEY, out + err)
-        return rc == 0
+        return rc, out + err
+
+    def passes(self, fn, on="", *args):
+        return self.search(fn, on, *args)[0] == 0
 
     def test_no_pass(self):
         clean, leak = self.file("a.log", "nothing\n"), self.file("b.log", b"\x00x " + self.KEY.encode() + b"\n")
@@ -941,18 +945,50 @@ class Leaks(Tmp):
         self.assertFalse(self.passes("no_pass", "", clean), "no passphrase to look for")
 
     def test_no_leak(self):
-        # "on" runs the guest's command here, with /run in our directory.
-        run = self.t / "run"
+        # "on" runs the guest's command here, with /run in our directory.  Its
+        # grep notes each search and fails the first $(cat fail) of them, as
+        # when a log goes away under it; its sleep doesn't.
+        run, tries, fail = self.t / "run", self.t / "tries", self.file("fail", "0")
         run.mkdir()
-        here = f'on() {{ shift; bash -c "${{1//\\/run\\/bko-pw/{run}/bko-pw}}"; }}'
-        (self.t / "etc").mkdir()
-        self.assertTrue(self.passes("no_leak", here, self.t / "etc"))
-        self.file("etc/x/crypttab", f"a b {self.KEY} luks\n")
-        self.assertFalse(self.passes("no_leak", here, self.t / "etc"))
-        self.assertEqual(list(run.iterdir()), [], "the pattern's file is left on /run")
-        (self.t / "clean").mkdir()
+        guest = self.file("guest.sh", f"""\
+sleep() {{ :; }}
+grep() {{
+    echo >>{tries}
+    [ $(wc -l <{tries}) -gt $(cat {fail}) ] || {{ echo "grep: rotated.log: gone" >&2; return 2; }}
+    command grep "$@"
+}}
+""")
+        here = f'on() {{ shift; bash -c ". {guest}; ${{1//\\/run\\/bko-pw/{run}/bko-pw}}"; }}'
+        etc, clean, gone = self.t / "etc", self.t / "clean", self.t / "gone"
+        self.file("clean/f", "nothing\n")
+
+        def search(*dirs, failing=0):
+            tries.write_text("")
+            fail.write_text(str(failing))
+            rc, out = self.search("no_leak", here, *dirs)
+            self.assertEqual(list(run.iterdir()), [], "the pattern's file is left on /run")
+            return rc == 0, len(tries.read_text()), out
+
+        self.assertEqual(search(clean), (True, 1, ""))
+        leak = self.file("etc/x/crypttab", f"a b {self.KEY} luks\n")
+        ok, n, out = search(clean, etc)
+        self.assertEqual((ok, n), (False, 1))
+        self.assertIn(str(leak), out)
+        # A search that fails is made again, and is no pass if it goes on so.
+        ok, n, out = search(clean, gone)
+        self.assertEqual((ok, n), (False, 3), "a directory that isn't there")
+        self.assertRegex(out, rf"\(grep: 2\).*{gone}: No such file")
+        self.assertEqual(search(clean, failing=2), (True, 3, ""))
+        ok, n, out = search(clean, failing=3)
+        self.assertEqual((ok, n), (False, 3))
+        self.assertIn("rotated.log: gone", out)
+        # A leak is one whatever else failed, before it or beside it.
+        for dirs, failing, tried in (((etc, gone), 0, 1), ((gone, etc), 0, 1), ((etc,), 1, 2)):
+            ok, n, out = search(*dirs, failing=failing)
+            self.assertEqual((ok, n), (False, tried), dirs)
+            self.assertIn(str(leak), out)
         for broken in ("on() { return 255; }", "on() { :; }", here.replace("shift;", "shift; exec </dev/null;")):
-            self.assertFalse(self.passes("no_leak", broken, self.t / "clean"), broken)
+            self.assertFalse(self.passes("no_leak", broken, clean), broken)
 
     def watch(self):
         sh = re.search(r"""^cat >"\$W/pw-watch\.sh" <<'SH'\n(.*?)^SH$""", QTEXT, re.M | re.S).group(1)

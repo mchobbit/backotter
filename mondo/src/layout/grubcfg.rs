@@ -117,31 +117,26 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
     Ok(out)
 }
 
-/// grub-mkconfig's comment at the start or the end (WORD) of what a script
-/// wrote: the script.
+/// The script of `/etc/grub.d` that LINE names, if it is grub-mkconfig's
+/// comment at the start or the end (WORD) of what a script wrote.
 fn mark(line: &str, word: &str) -> Option<String> {
-    let path = line.strip_prefix("### ")?.strip_prefix(word)?;
-    Some(path.trim().strip_suffix(" ###")?.into())
+    let script = line.strip_prefix("### ")?.strip_prefix(word)?;
+    Some(script.trim().strip_suffix(" ###")?.into())
 }
 
-/// The lines of TEXT that the script of `/etc/grub.d` with SUFFIX wrote.
+/// The lines of TEXT, numbered as `rows` does, that the script with SUFFIX
+/// wrote.
 fn section(text: &[u8], suffix: &str) -> Range<u32> {
+    // autorewritten
     let lines = text.split(|&b| b == b'\n').map(String::from_utf8_lossy);
-    let mut start = None;
-    for (n, l) in (1..).zip(lines) {
-        match start {
-            None => {
-                let own = mark(&l, "BEGIN ").filter(|p| p.ends_with(suffix));
-                start = own.map(|_| n);
-            }
-            // Its end can be lost.
-            Some(from) if ["END ", "BEGIN "].iter().any(|w| mark(&l, w).is_some()) => {
-                return from..n;
-            }
-            Some(_) => {}
-        }
-    }
-    start.map_or(0..0, |from| from..u32::MAX)
+    let mut lines = (1..).zip(lines);
+    let start = lines.find(|(_, l)| mark(l, "BEGIN ").is_some_and(|s| s.ends_with(suffix)));
+    let Some((start, _)) = start else {
+        return 0..0;
+    };
+    // Its own end can be lost: the next script's start is one too.
+    let end = lines.find(|(_, l)| mark(l, "END ").or_else(|| mark(l, "BEGIN ")).is_some());
+    start..end.map_or(u32::MAX, |(n, _)| n)
 }
 
 /// The versions of the kernels on the lines `linux` of TEXT.  In a file that

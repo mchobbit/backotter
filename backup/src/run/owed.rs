@@ -94,44 +94,41 @@ pub fn share_read(dir: &Path, repository_id: &str, share: u32) -> Result<(), Str
     state::write_file(dir, READ_SHARE, record.pretty().as_bytes())
 }
 
-/// The damage the state records for `REPOSITORY_ID`: its packs (whole IDs
-/// where they could be found).  A record for another repository is
-/// stale (a repository set up anew).
+/// The damage the state records for a repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Damage {
+    /// The damaged packs: whole IDs where they could be found.
     pub packs: Vec<String>,
+    /// When it was found; `?` when the record doesn't say.
     pub found: String,
 }
 
+/// The damage recorded for `REPOSITORY_ID`.  The record alone makes the
+/// repository damaged, even one that names no packs; one for another
+/// repository is stale (`record_for`).
+///
 /// # Errors
 ///
-/// The file is there but isn't the tool's own, or isn't a damage record.
+/// The file is there but isn't the tool's own, or isn't JSON.
 pub fn damage(dir: &Path, repository_id: &str) -> Result<Option<Damage>, String> {
-    let Some(text) = state::read_state_file(dir, DAMAGED)? else {
-        return Ok(None);
-    };
-    let p = dir.join(DAMAGED);
-    let v =
-        bko_holt::json::parse(&text).map_err(|e| format!("{}: not JSON: {e:?}", p.display()))?;
-    if v.get_str("repository_id") != Some(repository_id) {
-        return Ok(None);
-    }
-    let packs = v
-        .arr_at(&["packs"])
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    Ok(Some(Damage {
-        packs,
-        found: v.get_str("found").unwrap_or("?").to_string(),
+    // autorewritten
+    let record = record_for(dir, DAMAGED, repository_id)?;
+    Ok(record.map(|record| Damage {
+        packs: record
+            .arr_at(&["packs"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        found: record.get_str("found").unwrap_or("?").to_string(),
     }))
 }
 
-/// The repository marked damaged in the state: PACKS as the check named
-/// them, made whole by `Rustic::known_packs` (the backend's packs and the
-/// index's: a pack lost from the backend is only in the index) where it
-/// can.  The packs recorded, and why the mark couldn't be written.
+/// The repository marked damaged in the state: SHORT, the packs as the
+/// check named them, made whole by `Rustic::known_packs` (the backend's
+/// packs and the index's: a pack lost from the backend is only in the
+/// index); all as named when one can't be.  The packs recorded, and why
+/// the mark couldn't be written.
 pub fn record_damage(
     r: &Rustic,
     dir: &Path,
@@ -140,35 +137,33 @@ pub fn record_damage(
     found_by: &str,
     say: &mut dyn FnMut(&str),
 ) -> (Vec<String>, Result<(), String>) {
-    let packs = match r.known_packs() {
-        Ok(list) => decide::whole_packs(short, &list).unwrap_or_else(|e| {
-            say(&format!(
+    // autorewritten
+    let whole = match r.known_packs() {
+        Ok(known) => decide::whole_packs(short, &known).map_err(|e| {
+            format!(
                 "the damaged packs can't all be found by their whole IDs ({e}): recorded as named"
-            ));
-            short.to_vec()
+            )
         }),
-        Err(e) => {
-            say(&format!(
-                "rustic-bko couldn't list the packs ({e}): the damaged packs are recorded as the check named them"
-            ));
-            short.to_vec()
-        }
+        Err(e) => Err(format!(
+            "rustic-bko couldn't list the packs ({e}): the damaged packs are recorded as the check named them"
+        )),
     };
-    let doc = Obj::new()
+    let packs = whole.unwrap_or_else(|why| {
+        say(&why);
+        short.to_vec()
+    });
+    let record = Obj::new()
         .set("repository_id", repository_id)
-        .set(
-            "packs",
-            Value::Arr(packs.iter().map(|p| Value::Str(p.clone())).collect()),
-        )
+        .set("packs", packs.clone())
         .set("found", bko_holt::timestamp())
         .set("found_by", found_by)
         .build();
-    let written = state::write_file(dir, DAMAGED, doc.pretty().as_bytes());
+    let written = state::write_file(dir, DAMAGED, record.pretty().as_bytes());
     (packs, written)
 }
 
 /// Run step 13: the repository marked damaged (`record_damage`), and the
-/// run's Stop (exit 6).
+/// run's Stop: exit 6, even when the mark couldn't be written.
 pub fn mark_damaged(
     r: &Rustic,
     dir: &Path,
@@ -177,6 +172,7 @@ pub fn mark_damaged(
     found_by: &str,
     say: &mut dyn FnMut(&str),
 ) -> Stop {
+    // autorewritten
     let (packs, written) = record_damage(r, dir, repository_id, short, found_by, say);
     let mut text = format!(
         "repository damaged: {found_by} found pack(s) {} failing their read; later runs refuse until `bko-backup check --repair`",

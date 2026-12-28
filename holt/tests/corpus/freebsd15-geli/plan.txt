@@ -39,7 +39,7 @@ sh -c '[ "$(zfs get -H -o value mounted zroot)" != yes ] || zfs unmount zroot'
 
 # ---- format ----
 # vtbd0p1: FAT, as the source's
-newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 /dev/sdqp1
+newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 -r 32 -n 2 /dev/sdqp1
 zfs create -u -o mountpoint=none zroot/ROOT
 zfs create -u -o mountpoint=/ -o canmount=noauto zroot/ROOT/default
 zfs create -u -o mountpoint=/home zroot/home
@@ -99,6 +99,8 @@ sh -c 'b=$(realpath /mnt/bko-target/boot 2>/dev/null) || exit 0; case $b in /mnt
 sh -c 'set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && [ ! -L /mnt/bko-target$c ] || continue; r=$(cd -P /mnt/bko-target${c%/*} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in /mnt/bko-target/*) ;; *) echo "$c leads outside the target ($r): left as it is" >&2; continue ;; esac; for o; do [ "$o" != "$r" ] || continue 2; done; set -- "$@" "$r"; done; [ $# -gt 0 ] || exit 0; for p in zroot; do zpool set cachefile="$1" "$p" || exit 1; done; f=$1; shift; for c; do cat "$f" > "$c" || exit 1; done'
 # vtbd0p1: whether the EFI partition got a loader
 sh -c '[ -n "$(find "$1" -type f -iname '\''*.efi'\'' 2>/dev/null | head -1)" ] || printf '\''%s\n'\'' "$2" >&2' sh /mnt/bko-target/boot/efi 'warning: the restored EFI partition (/boot/efi) has no loader on it, as the backup has nothing of it: this disk won'\''t start with UEFI. FreeBSD'\''s loader is the restored system'\''s /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition'
+# whether a PC's firmware can start this: by EFI/BOOT on the ESP, or an entry it has for it
+sh -c 'd=$1 p=$2; while [ $# -ge 3 ]; do for f in "$1"/[Ee][Ff][Ii]/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt]*.[Ee][Ff][Ii]; do [ ! -f "$f" ] || exit 0; done; [ -z "$3" ] || ! efibootmgr -v 2>/dev/null | grep -qiF "$3" || exit 0; shift 3; done; l=$(cd "$d" && find . -type f -name '\''[Ll][Oo][Aa][Dd][Ee][Rr]*.[Ee][Ff][Ii]'\'' | head -n 1); [ -n "$l" ] || exit 0; echo "warning: this PC'\''s firmware won'\''t start the restored system by itself: its EFI partition ($p) has no EFI/BOOT/BOOTX64.EFI, and the firmware no entry for it. Make one, from this rescue system with that partition mounted: efibootmgr -a -c -l $p:${l#.} -L FreeBSD" >&2' sh /mnt/bko-target/boot/efi sdqp1 bc000000-0000-4000-8000-000000000002
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 

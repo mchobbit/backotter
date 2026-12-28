@@ -30,24 +30,28 @@ pub fn raw_letter(fam: Family) -> char {
 /// disks only (no wedges, CD drives, floppies, RAM or vnode disks), with
 /// OpenBSD's DUIDs.
 pub fn disk_names(fam: Family, text: &str) -> Vec<(String, Option<String>)> {
-    let mut out: Vec<(String, Option<String>)> = text
+    // autorewritten
+    let mut disks: Vec<(String, Option<String>)> = text
         .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|w| !w.is_empty())
-        .map(|w| match w.split_once(':') {
-            Some((n, d)) => (n.to_string(), (!d.is_empty()).then(|| d.to_string())),
-            None => (w.to_string(), None),
-        })
-        .filter(|(n, _)| {
-            !["dk", "cd", "fd", "md", "rd", "vnd", "cgd", "ccd", "raid"]
-                .iter()
-                .any(|p| n.starts_with(p) && n[p.len()..].chars().all(|c| c.is_ascii_digit()))
+        .filter(|word| !word.is_empty())
+        .map(|word| word.split_once(':').unwrap_or((word, "")))
+        .filter(|(name, _)| is_whole_disk(fam, name))
+        .map(|(name, duid)| {
+            let duid = (!duid.is_empty()).then(|| duid.to_string());
+            (name.to_string(), duid)
         })
         .collect();
-    if fam == Family::OpenBsd {
-        out.retain(|(n, _)| !n.starts_with("vnd") && !n.starts_with("rd"));
+    disks.sort_by(|(a, _), (b, _)| crate::sys::natural_cmp(a, b));
+    disks
+}
+
+/// Whether hw.disknames' NAME is a whole disk's, by its driver.
+fn is_whole_disk(fam: Family, name: &str) -> bool {
+    if fam == Family::OpenBsd && (name.starts_with("vnd") || name.starts_with("rd")) {
+        return false;
     }
-    out.sort_by(|a, b| crate::sys::natural_cmp(&a.0, &b.0));
-    out
+    let driver = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    !["dk", "cd", "fd", "md", "rd", "vnd", "cgd", "ccd", "raid"].contains(&driver)
 }
 
 /// NetBSD's wedges of a disk: "dk0: EFI, 2097152 blocks at 34, type: msdos"
@@ -55,18 +59,18 @@ pub fn disk_names(fam: Family, text: &str) -> Vec<(String, Option<String>)> {
 /// itself hold ", " (`RustAudit1` H9-13), so the fields after it are taken
 /// from the right.
 pub fn parse_wedges(text: &str) -> Vec<(String, String, u64)> {
-    text.lines()
-        .filter_map(|l| {
-            let (dk, rest) = l.split_once(": ")?;
-            if !dk.starts_with("dk") {
-                return None;
-            }
-            let (head, at) = rest.rsplit_once(" blocks at ")?;
-            let at = at.split(',').next()?.trim().parse().ok()?;
-            let (name, _blocks) = head.rsplit_once(", ")?;
-            Some((dk.to_string(), name.to_string(), at))
-        })
-        .collect()
+    // autorewritten
+    let wedge = |line: &str| {
+        let (dk, rest) = line.split_once(": ")?;
+        if !dk.starts_with("dk") {
+            return None;
+        }
+        let (name_and_size, rest) = rest.rsplit_once(" blocks at ")?;
+        let (name, _size) = name_and_size.rsplit_once(", ")?;
+        let start = rest.split(',').next()?.trim().parse().ok()?;
+        Some((dk.to_string(), name.to_string(), start))
+    };
+    text.lines().filter_map(wedge).collect()
 }
 
 /// dumpfs's superblock fields, "name value" pairs, NetBSD's and OpenBSD's.

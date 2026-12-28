@@ -27,11 +27,7 @@
 //!   One nothing mounts isn't in the tree (coverage.rs, said there).
 
 use crate::tree::{Entry, Origin};
-use std::collections::BTreeMap;
-
-/// The most datasets of one pool a run snapshots (btrfs.rs's
-/// `SUBVOLS_MAX`, for the same reason).
-pub const DATASETS_MAX: usize = 1000;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How many of a pool's paths a line names.
 const SHOWN_MAX: usize = 8;
@@ -161,7 +157,7 @@ pub fn lineage(ds: &str) -> Vec<String> {
 /// (the system's mounts and the datasets nothing mounts), and every
 /// dataset above one, each once, sorted.
 pub fn wanted(entries: &[Entry]) -> Vec<String> {
-    let mut out = std::collections::BTreeSet::new();
+    let mut out = BTreeSet::new();
     for e in entries {
         if e.fstype == "zfs" && matches!(e.origin, Origin::Live { .. } | Origin::Unmounted(_)) {
             out.extend(lineage(&e.source));
@@ -316,99 +312,144 @@ fn blocked(ds: &str, facts: &Facts, quota_pct: u64) -> Option<String> {
     })
 }
 
+/// The most datasets of one pool a run snapshots (btrfs.rs's
+/// `SUBVOLS_MAX`, for the same reason).
+pub const DATASETS_MAX: usize = 1000;
+
 /// The ZFS reading of ENTRIES (the tree's zfs entries that could be
 /// snapshotted: the system's read-write mounts and the datasets nothing
 /// mounts, in the tree's order), from FACTS and the margins.
 pub fn plan(entries: &[&Entry], facts: &Facts, free_pct: u64, quota_pct: u64) -> Planned {
+    // autorewritten
     let mut out = Planned::default();
-    let mut by_pool: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-    for e in entries {
-        let pool = crate::tree::sources::pool_of(&e.source).to_string();
-        if !by_pool.contains_key(&pool) {
-            order.push(pool.clone());
-        }
-        by_pool.entry(pool).or_default().push(e);
-    }
-    for pool in order {
-        let es = &by_pool[&pool];
-        let shown_paths = shown(&es.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
-        let pool_why = match facts.pools.get(&pool) {
-            _ if facts.held.contains_key(&pool) => facts.held.get(&pool).cloned(),
-            _ if es.len() > DATASETS_MAX => Some(format!(
-                "more than {DATASETS_MAX} of its datasets are in the tree ({})",
-                es.len()
-            )),
-            None => Some("the pool's room couldn't be read".to_string()),
-            Some(r) if !pool_room_ok(r, free_pct) => Some(format!(
-                "less than {free_pct}% of the pool is free ({} of {} bytes)",
-                r.free, r.size
-            )),
-            Some(_) => None,
-        };
-        if let Some(why) = &pool_why {
-            out.said
-                .push(format!("ZFS pool {pool} ({shown_paths}): read live: {why}"));
-        }
-        let mut group = PoolPlan {
-            pool: pool.clone(),
-            datasets: Vec::new(),
-        };
-        let k = out.groups.len();
-        // The pool's free space less what the refreservations of the
-        // datasets snapshotted so far take.
-        let mut free = facts.pools.get(&pool).map_or(0, |r| r.free);
-        let size = facts.pools.get(&pool).map_or(0, |r| r.size);
-        let mut reserved: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for e in es {
-            let unmounted = matches!(e.origin, Origin::Unmounted(_));
-            let why = pool_why.clone().or_else(|| {
-                let w = blocked(&e.source, facts, quota_pct).or_else(|| {
-                    let r = facts.datasets.get(&e.source).map_or(0, DsFacts::reserve);
-                    if r == 0 || reserved.contains(e.source.as_str()) {
-                        return None;
-                    }
-                    let left = free.saturating_sub(r);
-                    if pool_room_ok(&PoolRoom { size, free: left }, free_pct) {
-                        free = left;
-                        reserved.insert(&e.source);
-                        None
-                    } else {
-                        Some(format!(
-                            "its refreservation would take {r} bytes of the pool's free space at its snapshot, leaving {left} of {size} bytes (less than {free_pct}%)"
-                        ))
-                    }
-                });
-                if let Some(w) = &w {
-                    out.said.push(format!(
-                        "ZFS dataset {} ({}): read live: {w}",
-                        e.source, e.path
-                    ));
+    for (pool, entries) in by_pool(entries) {
+        let mut room = match room_to_snapshot(pool, entries.len(), facts, free_pct) {
+            Ok(room) => room,
+            Err(why) => {
+                let paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+                out.said.push(format!(
+                    "ZFS pool {pool} ({}): read live: {why}",
+                    shown(&paths)
+                ));
+                for e in entries {
+                    out.set_live(e, why.clone());
                 }
-                w
-            });
-            if let Some(w) = why {
-                if unmounted {
-                    out.said.push(format!(
-                        "ZFS dataset {} ({}), which nothing mounts, is mounted read-only for the backup instead of its snapshot: until the run ends, the system can't mount it itself",
-                        e.source, e.path
-                    ));
-                }
-                out.reads.insert(e.path.clone(), Decision::Live(w));
-            } else {
-                group.datasets.push(Ds {
-                    path: e.path.clone(),
-                    dataset: e.source.clone(),
-                    unmounted,
-                });
-                out.reads.insert(e.path.clone(), Decision::Snapshot(k));
+                continue;
             }
+        };
+        let mut charged = BTreeSet::new();
+        let mut datasets = Vec::new();
+        for e in entries {
+            let ds = &e.source;
+            let why = blocked(ds, facts, quota_pct)
+                .or_else(|| charge(ds, facts, &mut room, &mut charged, free_pct));
+            if let Some(why) = why {
+                out.said
+                    .push(format!("ZFS dataset {ds} ({}): read live: {why}", e.path));
+                out.set_live(e, why);
+                continue;
+            }
+            datasets.push(Ds {
+                path: e.path.clone(),
+                dataset: ds.clone(),
+                unmounted: matches!(e.origin, Origin::Unmounted(_)),
+            });
+            // The index this pool's group gets, pushed below.
+            let k = out.groups.len();
+            out.reads.insert(e.path.clone(), Decision::Snapshot(k));
         }
-        if !group.datasets.is_empty() {
-            out.groups.push(group);
+        if !datasets.is_empty() {
+            out.groups.push(PoolPlan {
+                pool: pool.to_string(),
+                datasets,
+            });
         }
     }
     out
+}
+
+/// ENTRIES by pool, the pools in the order of their first entries.
+fn by_pool<'a>(entries: &[&'a Entry]) -> Vec<(&'a str, Vec<&'a Entry>)> {
+    // autorewritten
+    let mut pools: Vec<(&str, Vec<&Entry>)> = Vec::new();
+    for &e in entries {
+        let pool = crate::tree::sources::pool_of(&e.source);
+        match pools.iter_mut().find(|(name, _)| *name == pool) {
+            Some((_, its)) => its.push(e),
+            None => pools.push((pool, vec![e])),
+        }
+    }
+    pools
+}
+
+/// The room of POOL, with COUNT entries in the tree, or why all of them are
+/// read live.
+fn room_to_snapshot(
+    pool: &str,
+    count: usize,
+    facts: &Facts,
+    free_pct: u64,
+) -> Result<PoolRoom, String> {
+    // autorewritten
+    if let Some(why) = facts.held.get(pool) {
+        return Err(why.clone());
+    }
+    if count > DATASETS_MAX {
+        return Err(format!(
+            "more than {DATASETS_MAX} of its datasets are in the tree ({count})"
+        ));
+    }
+    match facts.pools.get(pool) {
+        None => Err("the pool's room couldn't be read".to_string()),
+        Some(room) if !pool_room_ok(room, free_pct) => Err(format!(
+            "less than {free_pct}% of the pool is free ({} of {} bytes)",
+            room.free, room.size
+        )),
+        Some(room) => Ok(*room),
+    }
+}
+
+/// Takes what DS's snapshot reserves off its pool's ROOM (once, however many
+/// paths DS is at: CHARGED has those taken off), or says why the pool hasn't
+/// that much to spare and takes nothing: a smaller one may still fit.
+fn charge<'a>(
+    ds: &'a str,
+    facts: &Facts,
+    room: &mut PoolRoom,
+    charged: &mut BTreeSet<&'a str>,
+    free_pct: u64,
+) -> Option<String> {
+    // autorewritten
+    let reserve = facts.datasets.get(ds).map_or(0, DsFacts::reserve);
+    if reserve == 0 || charged.contains(ds) {
+        return None;
+    }
+    let left = PoolRoom {
+        free: room.free.saturating_sub(reserve),
+        ..*room
+    };
+    if !pool_room_ok(&left, free_pct) {
+        return Some(format!(
+            "its refreservation would take {reserve} bytes of the pool's free space at its snapshot, leaving {} of {} bytes (less than {free_pct}%)",
+            left.free, left.size
+        ));
+    }
+    *room = left;
+    charged.insert(ds);
+    None
+}
+
+impl Planned {
+    /// Has E read live, WHY; said when nothing mounts it.
+    fn set_live(&mut self, e: &Entry, why: String) {
+        if matches!(e.origin, Origin::Unmounted(_)) {
+            self.said.push(format!(
+                "ZFS dataset {} ({}), which nothing mounts, is mounted read-only for the backup instead of its snapshot: until the run ends, the system can't mount it itself",
+                e.source, e.path
+            ));
+        }
+        self.reads.insert(e.path.clone(), Decision::Live(why));
+    }
 }
 
 #[cfg(test)]

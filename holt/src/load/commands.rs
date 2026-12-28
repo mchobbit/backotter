@@ -11535,8 +11535,15 @@ impl Builder<'_> {
                 self.layout.arr(&["storage", "zfs", "tools", "datasets"]),
                 self.booted_zfs_root().as_deref(),
             ));
+            // (Of a pool that this restore has none of, nothing is made empty.)
+            let here = |m: &Value| {
+                let source = m.get_str("source").unwrap_or_default();
+                let pool = source.split('/').next().unwrap_or_default();
+                m.get_str("fstype") != Some("zfs") || self.pools.contains(&self.zname(pool))
+            };
             let hidden = crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]));
-            self.notes.extend(hidden.into_iter().map(crate::other::freebsd::hidden_text));
+            let said: Vec<String> = hidden.into_iter().filter(|(m, _)| here(m)).map(crate::other::freebsd::hidden_text).collect();
+            self.notes.extend(said);
             return;
         }
         let Some(sources) = self

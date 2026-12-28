@@ -21,11 +21,11 @@ end
 -- Runs the menu with ENV and the KEYS { second, bytes }...; what it did.
 local function run(env, keys, broken)
 	local s = { env = {}, now = 0, booted = false, pictures = 0, text = "", freebsd = false, reboot = false, left = false }
-	for k, v in pairs({ autoboot_delay = "10", boot_multicons = "YES" }) do
+	for k, v in pairs({ autoboot_delay = "10", boot_multicons = "YES", ["hw.uart.console"] = "io:1016,br:115200" }) do
 		s.env[k] = v
 	end
 	for k, v in pairs(env) do
-		s.env[k] = v or nil
+		s.env[k] = v or nil		-- false: not set
 	end
 	local W, H = tonumber(s.env["screen.width"]), tonumber(s.env["screen.height"])
 	local queue, seen = {}, {}
@@ -36,6 +36,11 @@ local function run(env, keys, broken)
 	end
 	local row, col = 1, 1
 	local core
+	-- The consoles that work, of those in the variable.
+	local function consoles()
+		local c = s.env.console
+		return s.env["hw.uart.console"] and c or c:gsub("comconsole,?", "")
+	end
 	local function boot()
 		s.booted = s.now // 1000000
 		s.single, s.verbose_, s.safe = core.su, core.verbose, core.sm
@@ -45,7 +50,13 @@ local function run(env, keys, broken)
 	end
 	_G.loader = {
 		getenv = function(k) return s.env[k] end,
-		setenv = function(k, v) assert(type(v) == "string"); s.env[k] = v end,
+		setenv = function(k, v)
+			assert(type(v) == "string")
+			-- The loader writes "console vidconsole is unavailable" on the screen.
+			assert(k ~= "console" or not v:find(s.env["efi-version"] and "vidconsole" or "efi"), "no such console: " .. v)
+			assert(k ~= "console" or v ~= "comconsole" or s.env["hw.uart.console"], "no serial port: all consoles would be on")
+			s.env[k] = v
+		end,
 		unsetenv = function(k) s.env[k] = nil end,
 		time = function() return s.now // 1000000 end,
 		delay = function(us) s.now = s.now + us end,
@@ -60,7 +71,7 @@ local function run(env, keys, broken)
 	_G.cli_execute_unparsed = function(c) assert(c == "boot"); boot() end
 	_G.print = function() end
 	_G.printc = function(t)
-		local c = s.env.console
+		local c = consoles()
 		local graphic = W and c:find("efi")
 		local columns, lines = 80, c == "comconsole" and 24 or 25
 		if graphic then
@@ -95,7 +106,8 @@ local function run(env, keys, broken)
 		end
 	end
 	local function in_picture()
-		assert(W and s.env.console:find("efi") and not s.env.console:find("com"), "a picture on " .. s.env.console)
+		local c = consoles()
+		assert(W and c:find("efi") and not c:find("com"), "a picture on " .. c)
 	end
 	_G.gfx = {
 		fb_drawrect = function(x, y, x2, y2)
@@ -231,6 +243,11 @@ end
 
 for name, env in pairs({ bios = { console = "vidconsole" }, ["bios and serial"] = { console = "comconsole vidconsole" },
     ["uefi text"] = { console = "efi", ["efi-version"] = "2.70", COLUMNS = "100", LINES = "31" },
+    ["bios, the test copy"] = { console = "comconsole,vidconsole,efi" },
+    ["uefi pictures, the test copy"] = screen(1280, 800, 16, 32, { console = "comconsole,vidconsole,efi" }),
+    ["bios without a serial port, the test copy"] = { console = "comconsole,vidconsole,efi", ["hw.uart.console"] = false },
+    ["uefi pictures without a serial port, the test copy"] = screen(1280, 800, 16, 32,
+	{ console = "comconsole,vidconsole,efi", ["hw.uart.console"] = false }),
     ["uefi pictures and serial"] = screen(1280, 800, 16, 32, { console = "comconsole efi" }) }) do
 	case(name .. ": starts by itself after 10 s", function()
 		local s = run(env)

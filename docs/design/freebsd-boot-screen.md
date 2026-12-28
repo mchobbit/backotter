@@ -49,6 +49,9 @@ From its sources and from boots in QEMU (2026-12-28).
   takes the bold away (`ESC[37;1m`, not `1;37`), and a light background blinks.
 - **UEFI with the serial line among the firmware's consoles** (`ConOut`) gives the firmware's text console: no pictures,
   16 colours. QEMU's OVMF does this whenever there is a serial port, so a test of the pictures needs `-serial none`.
+- Naming a console that the PC doesn't have in `console=` (the test copy names three) puts "console vidconsole is
+  unavailable" across the screen; `console=comconsole` without a serial port turns on every console. So the menu takes such
+  names out of `console`. The loader's `hw.uart.console` is set only when a serial port answers.
 - `gfx.fb_putimage(png, x, y, x2, y2, flags)` takes RGBA pictures with 8 bits a channel only, and returns false when it fails.
   It scales bilinearly when `x2`, `y2` say another size; flag 2 leaves the terminal's cells alone. x = 0 means "at the right side".
 - **It writes outside its memory** when a picture begins above the terminal's first line, (height - lines x

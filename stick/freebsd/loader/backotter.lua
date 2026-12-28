@@ -52,9 +52,18 @@ local function find_consoles()
 	kinds = {}
 	all = loader.getenv("console") or ""
 	local uefi = core.isUEFIBoot()
+	-- The loader sets this when a serial port answers.  Without one, console=comconsole would turn on every console.
+	local port = loader.getenv("hw.uart.console") or not all:find("[ ,]")
+	local there, missing = {}, false
 	for name in all:gmatch("[^ ,]+") do
 		local kind
-		if name == "comconsole" or name == "eficom" then
+		if (name == "vidconsole" and uefi) or ((name == "efi" or name == "eficom") and not uefi) or
+		    (name == "comconsole" and not port) then
+			missing = true
+		else
+			there[#there + 1] = name
+		end
+		if name == "eficom" or (name == "comconsole" and port) then
 			kind = "plain"
 		elseif name == "efi" and uefi then
 			kind = framebuffer() and (picture and not plain_wanted and "picture" or "frame") or "plain"
@@ -66,6 +75,13 @@ local function find_consoles()
 		end
 		if kind then
 			kinds[#kinds + 1] = { name = name, kind = kind }
+		end
+	end
+	if missing then
+		-- The loader would say "console vidconsole is unavailable" across the pictures each time.
+		all = ""
+		for i, name in ipairs(there) do
+			all = all .. (i > 1 and "," or "") .. name
 		end
 	end
 	if #kinds == 0 then

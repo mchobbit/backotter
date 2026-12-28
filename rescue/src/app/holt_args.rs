@@ -407,44 +407,48 @@ pub fn argv(cmd: &HoltCmd, dry_run: bool) -> Vec<OsString> {
 /// out: they are passed only for bko-holt's own `lv_unread`, `luks_unread`
 /// and `disk_not_in_backup` problems (`--accept-empty`'s others too) and
 /// status's `resume.stages`, which a bko-holt without them never writes.
+///
+/// The user is told of the first one lacking, so their order counts.
 pub fn needs(cmd: &HoltCmd, dry_run: bool) -> Vec<&'static str> {
-    let mut v = Vec::new();
-    match cmd {
+    // autorewritten
+    match *cmd {
+        // At most one: a login is in a rest-server's address, a key is for
+        // an sftp server's.
         HoltCmd::LuksHeaders {
-            repo_file: Some(_), ..
+            repo_file, ssh_key, ..
         }
         | HoltCmd::SnapshotLayout {
-            repo_file: Some(_), ..
-        } => v.push("repo_file"),
-        HoltCmd::LuksHeaders {
-            ssh_key: Some(_), ..
+            repo_file, ssh_key, ..
+        } => match (repo_file, ssh_key) {
+            (Some(_), _) => vec!["repo_file"],
+            (None, Some(_)) => vec!["ssh_key"],
+            (None, None) => Vec::new(),
+        },
+        // Each under the condition `argv` passes its flag on.
+        HoltCmd::Load(load) => {
+            let mut features = Vec::new();
+            if load.ssh_key.is_some() {
+                features.push("ssh_key");
+            }
+            if load.repo.is_some() && load.repo_file.is_some() {
+                features.push("repo_file");
+            }
+            if !load.only_disk.is_empty() {
+                features.push("only_disk");
+            }
+            if !load.fit.is_empty() {
+                features.push("fit_per_disk");
+            }
+            if load.fit.iter().any(|(_, fit)| *fit == Fit::FillLv) {
+                features.push("fit_fill_lv");
+            }
+            if load.commit && !dry_run && !load.wipe_secrets.is_empty() {
+                features.push("wipe_secret");
+            }
+            features
         }
-        | HoltCmd::SnapshotLayout {
-            ssh_key: Some(_), ..
-        } => v.push("ssh_key"),
-        HoltCmd::Load(l) => {
-            if l.ssh_key.is_some() {
-                v.push("ssh_key");
-            }
-            if l.repo.is_some() && l.repo_file.is_some() {
-                v.push("repo_file");
-            }
-            if !l.only_disk.is_empty() {
-                v.push("only_disk");
-            }
-            if !l.fit.is_empty() {
-                v.push("fit_per_disk");
-            }
-            if l.fit.iter().any(|(_, f)| *f == Fit::FillLv) {
-                v.push("fit_fill_lv");
-            }
-            if l.commit && !dry_run && !l.wipe_secrets.is_empty() {
-                v.push("wipe_secret");
-            }
-        }
-        _ => {}
+        _ => Vec::new(),
     }
-    v
 }
 
 #[cfg(test)]

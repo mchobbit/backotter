@@ -893,11 +893,14 @@ for spec in "plymouth-quit:ExecStart:/usr/bin/plymouth quit" \
     [[ -z $t || $t == 0 || $t == infinity || ( $t =~ ^[0-9]+s?$ && ${t%s} -gt 17 ) ]] ||
         die "$u's start timeout ($t) is not over 17 s: its stuck-splash drop-in's client would outlast it"
 done
-# A PC that thermald can't manage must leave no failed unit (the same section).
-# Only a base with thermald: Ubuntu 26.04's arm64 has none.
+# A PC that thermald can't manage must leave no failed unit (the same section):
+# stick/layer's drop-in, which counts on the base's Restart=.  Only a base with
+# thermald: Ubuntu 26.04's arm64 has none.
 if [[ -e $root/usr/lib/systemd/system/thermald.service ]]; then
-    grep -qx 'SuccessExitStatus=1 2' \
-        "$root/etc/systemd/system/thermald.service.d/60-backotter-unsupported-pc.conf" 2>/dev/null ||
+    grep -qx 'Restart=on-failure' "$root/usr/lib/systemd/system/thermald.service" ||
+        die "thermald.service has no Restart=on-failure: its unsupported-pc drop-in counts on it"
+    f=etc/systemd/system/thermald.service.d/60-backotter-unsupported-pc.conf
+    cmp -s "$here/layer/$f" "$root/$f" ||
         die "thermald.service's unsupported-pc drop-in is missing, or isn't stick/layer's"
 fi
 vermagic=$(in_root modinfo -k "$KVER" -F vermagic bcachefs) || die "no bcachefs module for $KVER"

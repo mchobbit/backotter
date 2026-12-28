@@ -733,14 +733,16 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   `thermald.service`, Intel's heat daemon, failed there, so a healthy PC said
   "Boot problems: 1 failed unit". By its source (2.5.12, Ubuntu 26.10's),
   thermald ends with status 1 on a PC that is no laptop or tablet, or has no
-  usable sensors. Ubuntu's unit takes only 2 as a success, so systemd starts
-  it again until the start limit, and it stays failed. A drop-in,
-  `thermald.service.d/60-backotter-unsupported-pc.conf`, takes 1 as a success
-  too. A PC that thermald can manage still gets it. The cost: 1 is also its
-  status for a few errors of its own (its lock file, its D-Bus name), and
-  those are no longer reported. A crash still is, and so is every other
-  failed unit. The layer build checks the drop-in where the base has thermald
-  (Ubuntu 26.04's arm64 has none).
+  usable sensors; systemd then starts it again until the start limit, and it
+  stays failed. But it also ends with 1 on some laptops it can manage, to be
+  started once more without its adaptive mode, so status 1 can't just count
+  as a success. A drop-in, `thermald.service.d/60-backotter-unsupported-pc.conf`,
+  counts its ends with 1 (`/run/backotter-thermald`) and skips the next start
+  after two: the unit is then inactive, not failed. The cost: two ends with 1
+  for another reason (another thermald runs, its directory in `/run` can't be
+  made, it loses its D-Bus name) are not reported. A crash still is, and so
+  is every other failed unit. The layer build checks the drop-in where the
+  base has thermald (Ubuntu 26.04's arm64 has none).
 - **Low RAM:** casper's warnings vanish under `quiet`, but
   `/run/backotter-lowmem` already makes the console say "low-RAM mode"
   (the launcher's RAM line), and the copy patch also sends a `plymouth

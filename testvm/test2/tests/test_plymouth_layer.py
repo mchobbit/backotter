@@ -438,31 +438,46 @@ class Units(unittest.TestCase):
                       '        "$root/etc/systemd/system/$u.d/60-backotter-stuck-splash.conf"', text)
         self.assertIn("${t%s} -gt 17", text)
 
+    THERMALD = "etc/systemd/system/thermald.service.d/60-backotter-unsupported-pc.conf"
+
     def test_a_pc_thermald_cannot_manage_leaves_no_failed_unit(self):
-        # thermald's status 1 there ("Failure visibility"); never a "-" or a mask: a crash still
-        # fails the unit, and a PC it can manage gets it.
-        conf = UNITS / "thermald.service.d" / "60-backotter-unsupported-pc.conf"
+        # Its commands as systemd runs them ("$$" is a "$"), on a file of the test's.  A start
+        # is skipped after two ends with status 1, not after one: thermald ends with 1 on some
+        # laptops to be started again without its adaptive mode.
+        conf = LAYER / self.THERMALD
         lines = [ln for ln in conf.read_text().splitlines() if ln and not ln.startswith("#")]
-        self.assertEqual(lines, ["[Service]", "SuccessExitStatus=1 2"])
+        self.assertEqual(lines[0], "[Service]")
+        self.assertEqual([ln.split("=", 1)[0] for ln in lines[1:]], ["ExecCondition", "ExecStopPost"])
         self.assertEqual(oct(conf.stat().st_mode & 0o111), "0o0")
         self.assertNotIn("thermald", re.search(r"^MASK_UNITS=\((.*?)^\)", BUILD.read_text(), re.M | re.S).group(1))
+        with tempfile.TemporaryDirectory() as d:
+            cond, post = (shlex.split(ln.split("=", 1)[1].lstrip("-").replace("$$", "$")
+                                      .replace("/run/backotter-thermald", f"{d}/n")) for ln in lines[1:])
+            starts = lambda: subprocess.run(cond).returncode == 0
+            ended = lambda code, status: subprocess.run(post, env=dict(os.environ, EXIT_CODE=code, EXIT_STATUS=status))
+            self.assertTrue(starts())
+            for code, status in (("exited", "0"), ("exited", "2"), ("exited", "11"), ("killed", "SEGV"), ("killed", "1")):
+                ended(code, status)
+                self.assertFalse(os.path.exists(f"{d}/n"), (code, status))
+            ended("exited", "1")
+            self.assertTrue(starts())
+            ended("exited", "1")
+            self.assertFalse(starts())
 
     def test_the_build_checks_thermalds_drop_in_only_with_thermald(self):
-        text = BUILD.read_text()
-        m = re.search(r"^if \[\[ -e \$root/usr/lib/systemd/system/thermald\.service \]\]; then\n.*?^fi\n", text, re.M | re.S)
+        m = re.search(r"^if \[\[ -e \$root/usr/lib/systemd/system/thermald\.service \]\]; then\n.*?^fi\n",
+                      BUILD.read_text(), re.M | re.S)
         self.assertTrue(m)
-        real = (UNITS / "thermald.service.d" / "60-backotter-unsupported-pc.conf").read_text()
-        for unit, conf, ok in ((True, real, True), (True, None, False), (True, "[Service]\n", False),
-                               (False, None, True)):       # arm64's base: no thermald
+        real, base = (LAYER / self.THERMALD).read_text(), "[Service]\nRestart=on-failure\n"
+        for unit, conf, ok in ((base, real, True), (base, None, False), (base, "[Service]\n", False),
+                               ("[Service]\n", real, False), (None, None, True)):       # arm64's base: no thermald
             with self.subTest(unit=unit, conf=conf), tempfile.TemporaryDirectory() as d:
-                if unit:
-                    os.makedirs(f"{d}/usr/lib/systemd/system")
-                    Path(d, "usr/lib/systemd/system/thermald.service").write_text("[Service]\n")
-                if conf is not None:
-                    os.makedirs(f"{d}/etc/systemd/system/thermald.service.d")
-                    Path(d, "etc/systemd/system/thermald.service.d/60-backotter-unsupported-pc.conf").write_text(conf)
-                r = subprocess.run([BASH, "-euo", "pipefail", "-c", 'die() { echo "$*" >&2; exit 1; }\nroot=$1\n' + m.group(0)
-                                    + "echo went on", "bash", d], capture_output=True, text=True)
+                for path, text in (("usr/lib/systemd/system/thermald.service", unit), (self.THERMALD, conf)):
+                    if text is not None:
+                        Path(d, path).parent.mkdir(parents=True)
+                        Path(d, path).write_text(text)
+                r = subprocess.run([BASH, "-euo", "pipefail", "-c", 'die() { echo "$*" >&2; exit 1; }\nhere=$1 root=$2\n'
+                                    + m.group(0) + "echo went on", "bash", str(STICK), d], capture_output=True, text=True)
                 self.assertEqual((r.returncode, r.stdout), (0, "went on\n") if ok else (1, ""), r.stderr)
 
 

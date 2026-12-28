@@ -45,6 +45,7 @@ const CONTAINERS: &[&str] = &[
 ///
 /// `storage.left_out` lists what isn't in the backup (`not_in_backup`): where
 /// there is something, load asks before it erases a disk (`load/left_out.rs`).
+/// An empty list says that nothing is missing (`load/zfslost.rs`).
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in the layout, as it wasn't when setup
 /// dumped.  What stays of it is marked `left_out`, and so is what
@@ -73,7 +74,7 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         top.retain(|(k, _)| k != blank::MARK);
     }
     let list = not_in_backup(layout, &devs, &out, setup);
-    if let Some(storage) = l.at_mut(&["storage"]).filter(|_| !list.is_empty()) {
+    if let Some(storage) = l.at_mut(&["storage"]) {
         storage.put("left_out", list);
     }
     // `/` stays in the tree whatever the config says (`drop_left_out`).
@@ -788,7 +789,9 @@ mod tests {
             drop_from(&mut shut, LABELS, &|_| pool);
             assert_eq!(kept, shut, "{}", k.what);
             // What setup didn't leave out stays as the dump has it.
-            assert_eq!(stored(&open, &NONE), open, "{}", k.what);
+            let mut all = stored(&open, &NONE);
+            marked(&mut all);
+            assert_eq!(all, open, "{}", k.what);
         }
     }
 

@@ -39,6 +39,7 @@ use super::{Entry, Hint, Origin, Refusals, Setup, blank, exact, path_ok};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
 use bko_holt::load::commands::Taken;
+use bko_holt::load::zfslost::SMALL;
 use bko_holt::parttable;
 use bko_holt::report::{human, system_mount};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1279,7 +1280,8 @@ pub struct Dataset {
     pub mounted: bool,
     /// Its key isn't loaded (`keystatus` `unavailable`).
     pub locked: bool,
-    /// It holds more than one with no files does (load's `unmounted_note`).
+    /// It holds more than one with no files does, or little more: load names those
+    /// in a note, and asks about none.
     pub files: bool,
 }
 
@@ -1319,7 +1321,7 @@ pub fn datasets(layout: &Value) -> Vec<Dataset> {
                 canmount: d.get_str("canmount").unwrap_or("on").to_string(),
                 mounted: d.get_str("mounted") == Some("yes"),
                 locked: d.get_str("keystatus") == Some("unavailable"),
-                files: d.get("referenced").and_then(Value::as_u64) > Some(1 << 20),
+                files: d.get("referenced").and_then(Value::as_u64) > Some(SMALL),
                 name,
             })
         })

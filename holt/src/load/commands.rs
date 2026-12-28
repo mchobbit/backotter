@@ -3852,22 +3852,20 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     let mut p = p.clone();
     let mut said = Vec::new();
     let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
+    let guid = imported_guid(&p);
     let gone = |n: &str, v: &Value| {
-        let state = v.get_str("state");
-        if v.get("vdevs").is_some() || state == Some("ONLINE") {
+        if v.get("vdevs").is_some() {
             return false;
         }
-        let closed = matches!(state, Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
-        // Its name is of a disk that holds nothing now, or of a device with
-        // something else on it, which another has taken since.
-        let another = |src: String| {
-            let on = names.layout.content(&src).filter(|c| !c.is_null());
-            let others = on.map_or(names.layout.disk(&src).is_some(), |c| {
-                c.get_str("type") != Some("zfs_member") || c.get_str("label").is_some_and(|n| n != pool)
-            });
-            names.layout.disk(&src).is_some_and(|d| !d.used) || (closed && others)
-        };
-        vdev_gone(names, v, n) || names.src_of_path(&path(n, v)).is_some_and(another)
+        let src = names.src_of_path(&path(n, v));
+        let empty = |src: &String| names.layout.disk(src).is_some_and(|d| !d.used);
+        if vdev_gone(names, v, n) || src.as_ref().is_some_and(empty) {
+            return true;
+        }
+        // One that wasn't in use: its name may be another device's since, so
+        // it is the pool's only where the pool's label is on it.
+        let open = matches!(v.get_str("state"), None | Some("ONLINE" | "DEGRADED" | "AVAIL" | "INUSE"));
+        !open && !src.is_some_and(|src| has_label(names.layout, &src, &pool, guid.as_deref()))
     };
     // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
     fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
@@ -3937,6 +3935,21 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
         mirrors(tops);
     }
     (p, said)
+}
+
+/// Whether device SRC of layout L, or what GELI on it holds, has a label of
+/// the pool POOL (GUID, where the dump has it).
+fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
+    let base = l.device(src.strip_suffix(".eli").unwrap_or(src));
+    let inner = base.and_then(|d| d.at(&["geli", "content"]));
+    l.content(src).into_iter().chain(inner).any(|c| {
+        let its = guid_text(c.get("pool_guid"));
+        c.get_str("type") == Some("zfs_member")
+            && match (guid, its) {
+                (Some(g), Some(its)) => g == its,
+                _ => c.get_str("label") == Some(pool),
+            }
+    })
 }
 
 /// `leaf`'s problem with a vdev, around its path.

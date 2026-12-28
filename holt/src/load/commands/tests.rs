@@ -25413,12 +25413,14 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     assert!(l.problems.iter().any(|p| p.contains("5990407340329938835")), "{:?}", l.problems);
 
     // A raidz whose dead disk's name another partition has now: never made
-    // on that (vda1, with something else on it), whatever says that it's gone.
-    for say in [r#""not_present": 1"#, r#""state": "OFFLINE""#, r#""state": "REMOVED""#, r#""state": "UNAVAIL""#] {
-        let other = format!(r#""/dev/vda2": {{"name": "/dev/vda2", "vdev_type": "disk", "path": "/dev/vda2", {say}}}"#);
+    // on that (another file system, or nothing that is known), whatever says that it's gone.
+    // vda1 has nothing that the dump knows (a BIOS boot partition).
+    let states = [r#""not_present": 1"#, r#""state": "OFFLINE""#, r#""state": "REMOVED""#, r#""state": "UNAVAIL""#, r#""state": "FAULTED""#];
+    for (say, at) in states.iter().flat_map(|s| [(s, "/dev/vda2"), (s, "/dev/vda1")]) {
+        let other = format!(r#""{at}": {{"name": "{at}", "vdev_type": "disk", "path": "{at}", {say}}}"#);
         let raidz = format!(r#""raidz1-0": {{"name": "raidz1-0", "vdev_type": "raidz", "vdevs": {{{a}, {other}, {b}}}}}"#);
         let l = pool_with_vdevs(&raidz, None);
-        assert!(l.problems.iter().any(|p| p.contains("ZFS vdev /dev/vda2 was gone or empty when the dump was made")), "{say}: {:?}", l.problems);
+        assert!(l.problems.iter().any(|p| p.contains(&format!("ZFS vdev {at} was gone or empty when the dump was made"))), "{say}: {:?}", l.problems);
         // And one of a mirror's is left out.
         let l = pool_with_vdevs(&mirror(&format!("{a}, {other}, {b}")), None);
         assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3", "{say}");
@@ -25441,6 +25443,12 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     let l = freebsd_plan(&v);
     assert!(l.problems.is_empty(), "{:?}", l.problems);
     assert!(!words(&l, Stage::Assemble).contains(" cache "), "{}", words(&l, Stage::Assemble));
+    says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
+    // So too one wiped under a pool that still says ONLINE.
+    let mut on = v.clone();
+    at_mut(&mut on, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "l2cache", "/dev/vtbd1"]).put("state", "ONLINE");
+    let l = freebsd_plan(&on);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
     says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
 
     // One that a hot spare stands in for: the spare is made in its place.

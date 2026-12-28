@@ -1455,8 +1455,13 @@ impl Builder<'_> {
         let t = self.opts.target.clone();
         let pairs = &self.names.mapping.pairs;
         let disks: Vec<&str> = pairs.iter().map(|(s, _)| s.as_str()).collect();
+        let boot = if freebsd::is_midnightbsd(&self.layout.v) {
+            "mnbsd-boot"
+        } else {
+            "freebsd-boot"
+        };
         let mut out = vec![Cmd::note(format!(
-            "the boot code (MBR, freebsd-boot) was written with the partition table{}",
+            "the boot code (MBR, {boot}) was written with the partition table{}",
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());

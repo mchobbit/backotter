@@ -5,8 +5,8 @@
 //! primary and backup headers and entries) or an MBR with up to four
 //! primary partitions.  The source's MBR boot code (`boot_code.code_b64`)
 //! and the boot areas its partitions held (`boot_code.image_b64`: FreeBSD's
-//! freebsd-boot) go back too, and so does each ESP the dump kept as its
-//! bytes (`esp_image`): its whole span is zeroed first (`zero_spans`), as
+//! freebsd-boot, MidnightBSD's mnbsd-boot) go back too, and so does each ESP
+//! the dump kept as its bytes (`esp_image`): its whole span is zeroed first (`zero_spans`), as
 //! the image holds only the source's non-zero runs (of a FAT, only in its
 //! metadata and allocated clusters: free ones come back zeros).  SIZE is DEVICE's size
 //! in bytes: a BSD's raw disk device doesn't seek to its end.

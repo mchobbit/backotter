@@ -986,10 +986,12 @@ pub const NOTHING_TO_BACK_UP: &[&str] = &[
     "e3c9e316-0b5c-4db8-817d-f92df00215ae",
     // The small one ZFS puts last on a disk it is given whole.
     "6a945a3b-1dd2-11b2-99a6-080020736631",
-    // Swap: Linux's (GPT, MBR), FreeBSD's, NetBSD's and Solaris's.
+    // Swap: Linux's (GPT, MBR), FreeBSD's, MidnightBSD's, NetBSD's and
+    // Solaris's.
     "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
     "0x82",
     "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
+    "85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7",
     "49f48d32-b10e-11dc-b99b-0019d1879648",
     "6a87c46f-1dd2-11b2-99a6-080020736631",
     // An MBR's extended partitions.
@@ -1045,6 +1047,11 @@ const GPT_TYPES: &[(&str, &str)] = &[
     ("516e7cb5-6ecf-11d6-8ff8-00022d09712b", "FreeBSD swap"),
     ("516e7cb6-6ecf-11d6-8ff8-00022d09712b", "FreeBSD UFS"),
     ("516e7cba-6ecf-11d6-8ff8-00022d09712b", "FreeBSD ZFS"),
+    ("85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD boot"),
+    ("85d5e45a-237c-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD data"),
+    ("85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD swap"),
+    ("0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD UFS"),
+    ("85d5e45d-237c-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD ZFS"),
     ("824cc7a0-36a8-11e3-890a-952519ad3f61", "OpenBSD data"),
     ("49f48d5a-b10e-11dc-b99b-0019d1879648", "NetBSD FFS"),
     ("2db519c4-b10f-11dc-b99b-0019d1879648", "NetBSD concatenated"),
@@ -1175,9 +1182,24 @@ pub mod build {
         let protected = u32::try_from(last_lba).unwrap_or(u32::MAX);
         mbr_entry(img, 0, 0, 0xee, 1, protected);
 
+        let entries_sectors = (ENTRY_COUNT * ENTRY_SIZE) as usize / ss;
+        let usable = (2 + entries_sectors, last_lba - 1 - entries_sectors);
+        for (lba, b) in gpt_copies(last_lba, usable, ss, spec) {
+            put(img, lba * ss, &b);
+        }
+    }
+
+    /// The primary and backup GPT of a disk whose last sector is LAST_LBA, with
+    /// these USABLE sectors: what goes at which LBA.
+    pub fn gpt_copies(
+        last_lba: usize,
+        usable: (usize, usize),
+        ss: usize,
+        spec: &GptSpec<'_>,
+    ) -> Vec<(usize, Vec<u8>)> {
         let entries = gpt_entries(spec);
         let entries_sectors = entries.len() / ss;
-        let usable = (2 + entries_sectors, last_lba - 1 - entries_sectors);
+        let mut out = Vec::new();
         let copies = [(1, last_lba, 2), (last_lba, 1, last_lba - entries_sectors)];
         for (my_lba, alternate_lba, entries_lba) in copies {
             let mut h = [0; 92];
@@ -1197,9 +1219,10 @@ pub mod build {
             let header_crc = crc32(&h);
             put(&mut h, 16, &header_crc.to_le_bytes());
 
-            put(img, my_lba * ss, &h);
-            put(img, entries_lba * ss, &entries);
+            out.push((my_lba, h.to_vec()));
+            out.push((entries_lba, entries.clone()));
         }
+        out
     }
 
     fn gpt_entries(spec: &GptSpec<'_>) -> Vec<u8> {
@@ -2343,6 +2366,9 @@ mod tests {
             ("426f6f74", "Apple boot"), ("83bd6b9d", "FreeBSD boot"),
             ("516e7cb4", "FreeBSD data"), ("516e7cb5", "FreeBSD swap"),
             ("516e7cb6", "FreeBSD UFS"), ("516e7cba", "FreeBSD ZFS"),
+            ("85d5e45e", "MidnightBSD boot"), ("85d5e45a", "MidnightBSD data"),
+            ("85d5e45b", "MidnightBSD swap"), ("0394ef8b", "MidnightBSD UFS"),
+            ("85d5e45d", "MidnightBSD ZFS"),
             ("824cc7a0", "OpenBSD data"), ("49f48d5a", "NetBSD FFS"),
             ("2db519c4", "NetBSD concatenated"), ("cef5a9ad", "QNX6 file system"),
             ("42465331", "Haiku BFS"), ("9d275380", "VMware VMFS"),
@@ -2415,6 +2441,7 @@ mod tests {
             "Linux swap",
             "Linux swap / Solaris",
             "FreeBSD swap",
+            "MidnightBSD swap",
             "49f48d32-b10e-11dc-b99b-0019d1879648", // NetBSD's swap
             "Solaris swap",
             "Extended",

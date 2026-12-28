@@ -2980,7 +2980,8 @@ BTRFS_COMPRESSION = "btrfs.compression"
 BTRFS_ALGORITHMS = (b"zstd", b"zlib", b"lzo")
 
 
-FREEBSD = sys.platform.startswith("freebsd")
+# (MidnightBSD's python says "midnightbsd4"; its files are FreeBSD's.)
+FREEBSD = sys.platform.startswith(("freebsd", "midnightbsd"))
 
 
 def digest(path, flags=False):

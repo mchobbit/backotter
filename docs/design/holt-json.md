@@ -3179,6 +3179,17 @@ boot stage resolves the key file again in the restored tree
 (`bko-holt key-path`): the backup is taken apart from the dump.
 `key_file_resolved` is redacted as `key_file` is.
 
+### The size of ext4's orphan file (2026-12-27)
+
+`orphan_file_blocks` in the content of an ext4 with the feature
+`orphan_file`: that file's size in blocks of the file system, by its inode.
+It is absent without the feature, where it can't be read, and in a dump made
+before this existed.  load makes the file as big again.  What it does, and
+what it does without the field: layload.md, "The size of ext4's orphan file".
+The number is the source's own, also where load makes fewer.  An ext4 of
+8 GiB or more that `--reformat` makes has 512 in the layout that load works
+from.  The schema number stays: it is a new field.
+
 ### The key slot of crypttab's key file (2026-12-25)
 
 `crypttab_key_file` in the content of a LUKS container that a crypttab

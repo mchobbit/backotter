@@ -641,6 +641,7 @@ fn dir_times(
 mod tests {
     use super::*;
     use crate::acl::tests::acl;
+    use crate::sys::testing::assert_linear;
     use crate::target::testing::{as_root, rel, target};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -942,13 +943,10 @@ mod tests {
 
         // As many short names as a block can have, over and over.  With a
         // search for each `=` this took minutes.
-        let list: Vec<Xattr> = (0..16_000).map(|_| (b"a.=".to_vec(), Vec::new())).collect();
-        let start = std::time::Instant::now();
-        for _ in 0..20 {
+        assert_linear(16_000, 160, &|names| {
+            let list: Vec<Xattr> = (0..names).map(|_| (b"a.=".to_vec(), Vec::new())).collect();
             assert_eq!(cut_of(&list, own(&["a.", "b"])), own(&["a."]));
-        }
-        let took = start.elapsed();
-        assert!(took.as_secs() < 10, "{took:?}");
+        });
     }
 
     #[test]

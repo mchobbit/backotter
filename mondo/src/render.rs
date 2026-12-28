@@ -930,7 +930,7 @@ Read: 0 sets, ";
 
     #[test]
     fn what_cannot_be_seen_is_shown() {
-        // Of the control characters one each of C0 and C1, and DEL.
+        // Of the control characters two of C0, one of C1, and DEL.
         assert_eq!(plain("a\nb\x1bc\u{85}d\x7f"), "a?b?c?d?");
         // Right to left, and no width at all.
         assert_eq!(

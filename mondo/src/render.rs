@@ -227,6 +227,7 @@ pub(crate) fn plain(text: &str) -> String {
 
 /// What every document starts with.
 pub(crate) fn head(format: &str, exit: u8) -> Obj {
+    // autoreviewed: original kept
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -240,6 +241,7 @@ pub(crate) fn head(format: &str, exit: u8) -> Obj {
 
 /// The media in every report.
 pub(crate) fn media(m: &Media) -> Obj {
+    // autoreviewed: original kept
     let lists = m.big_xattrs.is_some()
         || m.big_acls.is_some()
         || m.sets
@@ -255,6 +257,7 @@ pub(crate) fn media(m: &Media) -> Obj {
 }
 
 pub fn json(run: &Run<'_>) -> Value {
+    // autoreviewed: original kept
     let c = &run.report.counts;
     let counts = Obj::new()
         .set("sets", c.sets)
@@ -294,6 +297,7 @@ fn items(l: &List) -> Obj {
 
 /// `path_hex` is of the same absolute path as `path`.
 fn item(i: &Item) -> Obj {
+    // autoreviewed: original kept
     let path = i.path.as_ref().map(|p| [b"/", p.as_slice()].concat());
     let odd = path.as_ref().filter(|p| std::str::from_utf8(p).is_err());
     let hex = odd.map(|p| {
@@ -315,6 +319,7 @@ fn item(i: &Item) -> Obj {
 
 /// The document for a run that never started.
 pub fn error(exit: u8, stop: &Stop) -> Value {
+    // autoreviewed: original kept
     let needs: Vec<Obj> = stop
         .needs
         .iter()
@@ -371,13 +376,16 @@ pub(crate) fn rfc3339(secs: u64) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::layout::room::Place;
-    use crate::media::Records;
-    use crate::report::{Code, EXIT_FAILED, EXIT_NO_ROOM, EXIT_OK, Refusal};
-    use crate::room::{Holds, Need, Volume};
+    use crate::json::parse;
+    use crate::layout::room::{Place, WHY};
+    use crate::layout::{Fault, Need as Question};
+    use crate::media::{Format, Medium, Place as At, Records, SetFile};
+    use crate::report::{Code, Counts, EXIT_FAILED, EXIT_NO_ROOM, EXIT_OK, LIST_MAX, Refusal};
+    use crate::room::{Fits, Holds, Need, Volume};
     use std::collections::BTreeMap;
 
     pub(crate) fn no_media() -> Media {
+        // autorewritten
         Media {
             discs: Vec::new(),
             serial: None,
@@ -394,22 +402,44 @@ pub(crate) mod tests {
         }
     }
 
-    fn sample<'a>(media: &'a Media, report: &'a Report, exit: u8) -> Run<'a> {
-        Run {
-            command: "unpack",
-            dry_run: false,
-            media,
-            target: Some(Path::new("/mnt/t")),
-            report,
-            stopped: None,
-            exit,
-            look_at: None,
-            room: None,
+    /// One medium with two sets, and all that can be known of it.
+    fn some_media() -> Media {
+        // autorewritten
+        let set = |number| SetFile {
+            number,
+            format: Format::Afio,
+            codec: None,
+            place: a_place(),
+            size: 1,
+            filelist: None,
+            xattrs: None,
+            acls: None,
+        };
+        Media {
+            discs: vec![Medium {
+                number: 1,
+                dir: "/media/1".into(),
+            }],
+            serial: Some("a serial".into()),
+            records: Records {
+                made: Some("on\nMonday".into()),
+                ..Records::default()
+            },
+            sets: vec![set(0), set(1)],
+            ..no_media()
+        }
+    }
+
+    fn a_place() -> At {
+        At {
+            medium: 0,
+            rel: "archives/0".into(),
         }
     }
 
     /// A file system, and files that take so many percent of it.
     pub(crate) fn fill(percent: u64) -> Fill {
+        // autorewritten
         Fill {
             place: Place {
                 at: "/".into(),
@@ -438,166 +468,501 @@ pub(crate) mod tests {
         }
     }
 
+    /// An `unpack` that got to its end.
+    fn sample<'a>(media: &'a Media, report: &'a Report) -> Run<'a> {
+        // autorewritten
+        Run {
+            command: "unpack",
+            dry_run: false,
+            media,
+            target: Some(Path::new("/mnt/t")),
+            report,
+            stopped: None,
+            exit: report.exit(),
+            look_at: None,
+            room: None,
+        }
+    }
+
+    /// One item of each form, and one too many.
+    fn losses() -> Report {
+        let mut r = Report::default();
+        r.incomplete(Item::about(Code::NotInSet, b"a\nEverything", "b\x1b[2J\nc").in_set(3));
+        r.incomplete(Item::about(Code::BadName, b"a\xff", "why").in_set(0));
+        r.incomplete(Item::about(Code::Owner, b"", "of the root"));
+        r.incomplete(Item::general(Code::SetDamaged, "a set"));
+        r.incomplete(Item::general(Code::SetDamaged, "x".repeat(LIST_MAX)));
+        r.note(Item::general(Code::Records, "odd"));
+        r
+    }
+
+    /// No two the same, and none that is one.
+    fn many() -> Counts {
+        // autorewritten
+        Counts {
+            sets: 2,
+            files: 3,
+            big_files: 4,
+            dirs: 5,
+            symlinks: 6,
+            hard_links: 7,
+            devices: 8,
+            specials: 9,
+            xattrs: 10,
+            acls: 11,
+            bytes: 12,
+            unsummed: 13,
+            unsummed_bytes: 14,
+        }
+    }
+
+    /// Something to look at in the restored system.
+    fn point() -> Value {
+        Obj::new()
+            .set("code", "x")
+            .set("what", "the entry\nof ubuntu")
+            .set("risk", "it isn't found")
+            .build()
+    }
+
+    fn shown(run: &Run<'_>) -> String {
+        let mut out = Vec::new();
+        text(run, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// DOC without what differs from run to run and from version to version.
+    fn lasting(mut doc: Value) -> Value {
+        assert_eq!(doc.get_str("version"), Some(env!("CARGO_PKG_VERSION")));
+        doc.put("version", "ours");
+        doc.put("generated", "then");
+        doc
+    }
+
     #[test]
-    fn the_end_says_whether_the_files_fit() {
+    fn the_text_has_all_parts_in_order_and_no_name_can_forge_a_line() {
+        // autorewritten
+        let (media, mut report) = (some_media(), losses());
+        report.counts = many();
+        let (points, fills) = ([point()], [fill(97)]);
+        let run = Run {
+            target: Some(Path::new("/mnt/a\nb")),
+            look_at: Some(&points),
+            room: Some(&fills),
+            ..sample(&media, &report)
+        };
+        let want = "\
+Mondo backup: 1 medium, 2 file sets, 0 big files, made on?Monday
+Target: /mnt/a\\012b
+
+Not as in the backup (5):
+  /a\\012Everything: b?[2J?c (set 3)
+  /a\\377: why (set 0)
+  /: of the root
+  a set
+  and 1 more, too many to list
+
+Notes (1):
+  odd
+
+Restored: 2 sets, 3 files, 4 big files, 5 directories, 6 symbolic links, 7 hard links, 8 devices, \
+9 FIFOs and sockets, 10 extended attributes, 11 ACLs, 12 bytes
+
+Room for the files:
+  / (ext4 on vda1): the files take about 9.5 KiB, and it holds 9.8 KiB: they fit
+
+Check these now:
+  the entry?of ubuntu
+      if wrong:  it isn't found
+
+Finished, but the restore is incomplete: not everything is as in the backup, see above.
+";
+        assert_eq!(shown(&run), want);
+
+        // A full disk is noticed wherever it comes, and all before it is written.
+        for room in 0..want.len() {
+            let mut out = vec![0; room];
+            assert!(text(&run, &mut out.as_mut_slice()).is_err(), "{room}");
+            assert_eq!(out, want.as_bytes()[..room]);
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_check_that_found_nothing_is_short() {
+        // autorewritten
+        let mut media = some_media();
+        media.sets.pop();
+        media.records.made = None;
+        let mut report = Report::default();
+        report.counts = Counts {
+            sets: 1,
+            files: 1,
+            big_files: 1,
+            dirs: 1,
+            symlinks: 1,
+            hard_links: 1,
+            devices: 1,
+            specials: 1,
+            xattrs: 1,
+            acls: 1,
+            bytes: 1,
+            ..Counts::default()
+        };
+        let run = Run {
+            command: "check",
+            target: None,
+            look_at: Some(&[]),
+            ..sample(&media, &report)
+        };
+        let want = "\
+Mondo backup: 1 medium, 1 file set, 0 big files
+
+Read: 1 set, 1 file, 1 big file, 1 directory, 1 symbolic link, 1 hard link, 1 device, \
+1 FIFO or socket, 1 extended attribute, 1 ACL, 1 byte
+
+No damage found in the backup.
+";
+        assert_eq!(shown(&run), want);
+    }
+
+    #[test]
+    fn a_list_with_nothing_but_what_is_too_much_is_there() {
+        // autorewritten
+        let (media, mut report) = (no_media(), Report::default());
+        report.incomplete(Item::general(Code::SetDamaged, "x".repeat(LIST_MAX)));
+        let run = Run {
+            command: "check",
+            ..sample(&media, &report)
+        };
+        let want = "\
+Mondo backup: 0 media, 0 file sets, 0 big files
+Target: /mnt/t
+
+Damaged or missing (1):
+  and 1 more, too many to list
+
+Read: 0 sets, ";
+        assert!(shown(&run).starts_with(want), "{}", shown(&run));
+    }
+
+    #[test]
+    fn what_to_do_about_the_room_comes_after_all_file_systems() {
+        // autorewritten
+        let (media, report) = (no_media(), Report::default());
+        let fills = [fill(98), fill(97), fill(101)];
+        let run = Run {
+            command: "check",
+            room: Some(&fills),
+            ..sample(&media, &report)
+        };
+        let [unsure, yes, no] = &fills;
+        let want = format!(
+            "\n\nRoom for the files:\n  {}\n  {}\n  {}\n  \
+             That can be more than on the old machine, since {WHY}.\n  \
+             What to do: {}.\n  What to do: {}.\n\nBackup: ",
+            unsure.text(),
+            yes.text(),
+            no.text(),
+            unsure.remedy().unwrap(),
+            no.remedy().unwrap(),
+        );
+        assert!(shown(&run).contains(&want), "{}", shown(&run));
+        let room = Value::from(fills.iter().map(Fill::json).collect::<Vec<_>>());
+        assert_eq!(json(&run).get("room"), Some(&room));
+    }
+
+    #[test]
+    fn the_end_of_a_check_says_whether_the_files_fit() {
+        // autorewritten
         let (media, good) = (no_media(), Report::default());
         let mut bad = Report::default();
         bad.incomplete(Item::general(Code::SetDamaged, "x"));
         let (yes, unsure, no) = (fill(97), fill(98), fill(101));
-        let whole = "Backup: no damage found.";
-        let broken = "Backup: something is damaged or missing: see above.";
-        let fit = "Room: the files fit on the layout's file systems.";
+        let whole = "\nBackup: no damage found.\n";
+        let broken = "\nBackup: something is damaged or missing: see above.\n";
+        let fit = "Room: the files fit on the layout's file systems.\n";
         let perhaps = "Room: it ISN'T CERTAIN that the files fit on the layout's file systems.  \
-                       What to do is above.";
-        let not = "Room: the files DON'T FIT on the layout's file systems.  What to do is above.";
+                       What to do is above.\n";
+        let not = "Room: the files DON'T FIT on the layout's file systems.  What to do is above.\n";
         for (report, fills, want) in [
-            (&good, None, ["", "No damage found in the backup."]),
-            (&good, Some(vec![yes.clone()]), [whole, fit]),
-            (
-                &good,
-                Some(vec![yes.clone(), unsure.clone()]),
-                [whole, perhaps],
-            ),
-            (&good, Some(vec![unsure, no.clone()]), [whole, not]),
-            (
-                &bad,
-                None,
-                [
-                    "",
-                    "Something is damaged or missing in the backup: see above.",
-                ],
-            ),
-            (&bad, Some(vec![yes]), [broken, fit]),
-            (&bad, Some(vec![no]), [broken, not]),
+            (&good, vec![], [whole, fit]),
+            (&good, vec![yes.clone()], [whole, fit]),
+            (&good, vec![yes.clone(), unsure.clone()], [whole, perhaps]),
+            (&good, vec![unsure.clone(), yes.clone()], [whole, perhaps]),
+            (&good, vec![unsure.clone(), no.clone()], [whole, not]),
+            (&good, vec![no.clone(), unsure], [whole, not]),
+            (&bad, vec![yes], [broken, fit]),
+            (&bad, vec![no], [broken, not]),
         ] {
-            let fits = fills.iter().flatten().all(|f| f.fits() == Fits::Yes);
+            let all_fit = fills.iter().all(|f| f.fits() == Fits::Yes);
             let run = Run {
                 command: "check",
-                target: None,
-                room: fills.as_deref(),
-                ..sample(
-                    &media,
-                    report,
-                    if fits { report.exit() } else { EXIT_NO_ROOM },
-                )
+                exit: if all_fit { report.exit() } else { EXIT_NO_ROOM },
+                room: Some(&fills),
+                ..sample(&media, report)
             };
-            let mut out = Vec::new();
-            text(&run, &mut out).unwrap();
-            let out = String::from_utf8(out).unwrap();
-            let all: Vec<&str> = out.lines().collect();
-            assert_eq!(all[all.len() - 2..], want);
-            assert_eq!(out.contains("What to do: "), !fits, "{out}");
-            assert_eq!(out.contains("Room for the files:"), fills.is_some());
-            let doc = json(&run);
-            let room = doc.get("room").unwrap();
-            assert_eq!(room.as_array().map(Vec::len), fills.map(|f| f.len()));
+            let out = shown(&run);
+            assert!(out.ends_with(&want.concat()), "{out}");
+            assert_eq!(out.contains("What to do: "), !all_fit, "{out}");
+            assert!(out.contains("\nRoom for the files:\n"), "{out}");
+            assert_eq!(json(&run).arr_at(&["room"]).len(), fills.len());
         }
-    }
-
-    #[test]
-    fn what_to_look_at_comes_last_but_for_the_verdict() {
-        let (media, r) = (no_media(), Report::default());
-        let mut run = sample(&media, &r, EXIT_OK);
-        let shown = |run: &Run<'_>| {
-            let mut out = Vec::new();
-            text(run, &mut out).unwrap();
-            String::from_utf8(out).unwrap()
-        };
-        assert!(!shown(&run).contains("Check these now:"));
-        assert!(json(&run).get("check_now").unwrap().is_null());
-        run.look_at = Some(&[]);
-        assert!(!shown(&run).contains("Check these now:"));
-        let point = Obj::new()
-            .set("code", "x")
-            .set("what", "the entry\nof ubuntu")
-            .set("risk", "it isn't found")
-            .build();
-        let points = [point];
-        run.look_at = Some(&points);
-        let want = "\nCheck these now:\n  the entry?of ubuntu\n      if wrong:  it isn't found\n\n\
-                    Everything in the backup was restored.\n";
-        assert!(shown(&run).ends_with(want), "{}", shown(&run));
-        assert_eq!(json(&run).arr_at(&["check_now"]).len(), 1);
-    }
-
-    #[test]
-    fn no_name_can_forge_a_line_of_the_text() {
-        let (media, mut r) = (no_media(), Report::default());
-        r.incomplete(Item::about(Code::NotInSet, b"a\nEverything", "b\x1b[2J\nc").in_set(3));
-        r.note(Item::general(Code::Records, "odd"));
-        let mut out = Vec::new();
-        text(&sample(&media, &r, r.exit()), &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
-        assert!(
-            out.contains("\n  /a\\012Everything: b?[2J?c (set 3)\n"),
-            "{out}"
-        );
-        assert!(out.contains("\nNotes (1):\n  odd\n"), "{out}");
-        assert!(out.lines().last().unwrap().contains("incomplete"), "{out}");
     }
 
     #[test]
     fn the_last_line_says_how_it_ended() {
-        let (media, r) = (no_media(), Report::default());
-        let last = |run: &Run<'_>| {
-            let mut out = Vec::new();
-            text(run, &mut out).unwrap();
-            String::from_utf8(out)
-                .unwrap()
-                .lines()
-                .last()
-                .unwrap()
-                .to_string()
-        };
-        let mut run = sample(&media, &r, EXIT_OK);
-        assert_eq!(last(&run), "Everything in the backup was restored.");
-        run.stopped = Some("no space");
-        run.exit = EXIT_FAILED;
-        assert!(last(&run).starts_with("Stopped: no space."));
+        // autorewritten
+        let (media, good) = (no_media(), Report::default());
+        let mut bad = Report::default();
+        bad.incomplete(Item::general(Code::SetDamaged, "x"));
+        for (command, dry_run, report, want) in [
+            ("check", false, &good, "No damage found in the backup."),
+            (
+                "check",
+                false,
+                &bad,
+                "Something is damaged or missing in the backup: see above.",
+            ),
+            (
+                "unpack",
+                false,
+                &good,
+                "Everything in the backup was restored.",
+            ),
+            (
+                "unpack",
+                false,
+                &bad,
+                "Finished, but the restore is incomplete: not everything is as in the backup, see \
+                 above.",
+            ),
+            (
+                "unpack",
+                true,
+                &good,
+                "Dry run: nothing was written.  The restore could start.",
+            ),
+            (
+                "unpack",
+                true,
+                &bad,
+                "Dry run: nothing was written.  The restore could start, but the backup isn't \
+                 whole.",
+            ),
+        ] {
+            let mut run = Run {
+                command,
+                dry_run,
+                ..sample(&media, report)
+            };
+            let out = shown(&run);
+            assert!(out.ends_with(&format!("\n\n{want}\n")), "{out}");
+            // Nothing was restored that could be counted.
+            assert_eq!(out.contains(" 0 files, "), !dry_run, "{out}");
+
+            run.stopped = Some("no\nspace");
+            run.exit = EXIT_FAILED;
+            let want = "\n\nStopped: no?space.  The rest wasn't tried, and the target can't be \
+                        used as it is: make its file systems again.\n";
+            assert!(shown(&run).ends_with(want), "{}", shown(&run));
+        }
     }
 
     #[test]
     fn json_has_every_field_and_the_exact_bytes_of_an_odd_name() {
-        let (media, mut r) = (no_media(), Report::default());
-        r.incomplete(Item::about(Code::BadName, b"a\xff", "why").in_set(0));
-        r.incomplete(Item::general(Code::SetDamaged, "why"));
-        let mut run = sample(&media, &r, r.exit());
-        let v = json(&run);
-        for key in ["generated", "version", "counts", "notes"] {
-            assert!(v.get(key).is_some_and(|x| !x.is_null()), "{key}");
-        }
-        assert_eq!(v.get_str("format"), Some("bko-mondo-unpack"));
-        assert_eq!(v.u64_at(&["exit"]), Some(4));
-        assert!(v.get("stopped").unwrap().is_null());
-        assert!(v.at(&["media", "serial"]).unwrap().is_null());
-        let items = v.arr_at(&["incomplete", "items"]);
-        assert_eq!(items[0].get_str("path"), Some("/a\u{fffd}"));
-        assert_eq!(items[0].get_str("path_hex"), Some("2f61ff"));
-        assert_eq!(items[0].get_u64("set"), Some(0));
-        assert!(items[1].get("path").unwrap().is_null());
-        assert!(items[1].get("set").unwrap().is_null());
-        run.dry_run = true;
-        assert!(json(&run).get("counts").unwrap().is_null());
+        // autorewritten
+        let (media, mut report) = (some_media(), losses());
+        report.counts = many();
+        let points = [point()];
+        let run = Run {
+            stopped: Some("no\nspace"),
+            look_at: Some(&points),
+            ..sample(&media, &report)
+        };
+        let doc = json(&run);
         // What is printed is JSON.
-        crate::json::parse(&json(&run).pretty()).unwrap();
-        let e = error(3, &Refusal::new("target", "x").into());
-        assert_eq!(e.get_str("format"), Some("bko-mondo-error"));
-        assert!(e.get("generated").is_some());
-        assert!(e.get("needs").unwrap().is_null() && e.get("faults").unwrap().is_null());
+        assert_eq!(parse(&doc.pretty()).as_ref(), Ok(&doc));
+        let want = r#"{
+            "format": "bko-mondo-unpack", "schema": 1, "version": "ours", "generated": "then",
+            "exit": 4, "dry_run": false, "target": "/mnt/t",
+            "media": {
+                "count": 1, "serial": "a serial", "made": "on\nMonday", "sets": 2,
+                "big_files": 0, "attribute_lists": false
+            },
+            "stopped": "no\nspace",
+            "counts": {
+                "sets": 2, "files": 3, "big_files": 4, "dirs": 5, "symlinks": 6,
+                "hard_links": 7, "devices": 8, "specials": 9, "xattrs": 10, "acls": 11,
+                "bytes": 12, "no_checksum": 13, "no_checksum_bytes": 14
+            },
+            "incomplete": {
+                "items": [
+                    {
+                        "code": "not_in_set", "path": "/a\nEverything", "path_hex": null,
+                        "set": 3, "text": "b\u001b[2J\nc"
+                    },
+                    {
+                        "code": "bad_name", "path": "/a\ufffd", "path_hex": "2f61ff",
+                        "set": 0, "text": "why"
+                    },
+                    {
+                        "code": "owner", "path": "/", "path_hex": null,
+                        "set": null, "text": "of the root"
+                    },
+                    {
+                        "code": "set_damaged", "path": null, "path_hex": null,
+                        "set": null, "text": "a set"
+                    }
+                ],
+                "unlisted": 1
+            },
+            "notes": {
+                "items": [
+                    {
+                        "code": "records", "path": null, "path_hex": null,
+                        "set": null, "text": "odd"
+                    }
+                ],
+                "unlisted": 0
+            },
+            "check_now": [
+                {"code": "x", "what": "the entry\nof ubuntu", "risk": "it isn't found"}
+            ],
+            "room": null
+        }"#;
+        assert_eq!(lasting(doc), parse(want).unwrap());
+    }
+
+    #[test]
+    fn what_is_not_there_is_null_in_the_json() {
+        // autorewritten
+        let (media, report) = (no_media(), Report::default());
+        let mut run = Run {
+            command: "check",
+            dry_run: true,
+            target: None,
+            ..sample(&media, &report)
+        };
+        let want = r#"{
+            "format": "bko-mondo-check", "schema": 1, "version": "ours", "generated": "then",
+            "exit": 0, "dry_run": true, "target": null,
+            "media": {
+                "count": 0, "serial": null, "made": null, "sets": 0, "big_files": 0,
+                "attribute_lists": false
+            },
+            "stopped": null, "counts": null,
+            "incomplete": {"items": [], "unlisted": 0},
+            "notes": {"items": [], "unlisted": 0},
+            "check_now": null, "room": null
+        }"#;
+        assert_eq!(lasting(json(&run)), parse(want).unwrap());
+
+        // Looked for, and nothing found.
+        run.look_at = Some(&[]);
+        run.room = Some(&[]);
+        let doc = json(&run);
+        for key in ["check_now", "room"] {
+            assert_eq!(doc.get(key), Some(&Value::Arr(Vec::new())), "{key}");
+        }
+    }
+
+    #[test]
+    fn one_attribute_list_is_enough() {
+        // autorewritten
+        let has_lists = |change: fn(&mut Media)| {
+            let mut m = some_media();
+            change(&mut m);
+            media(&m).build().get_bool("attribute_lists")
+        };
+        assert_eq!(has_lists(|_| ()), Some(false));
+        assert_eq!(has_lists(|m| m.big_xattrs = Some(a_place())), Some(true));
+        assert_eq!(has_lists(|m| m.big_acls = Some(a_place())), Some(true));
+        assert_eq!(
+            has_lists(|m| m.sets[1].xattrs = Some(a_place())),
+            Some(true)
+        );
+        assert_eq!(has_lists(|m| m.sets[1].acls = Some(a_place())), Some(true));
+    }
+
+    #[test]
+    fn a_run_that_never_started_has_a_document_too() {
+        // autorewritten
+        let mut stop = Stop::from(Refusal::new("target", "x\ny"));
+        let want = r#"{
+            "format": "bko-mondo-error", "schema": 1, "version": "ours", "generated": "then",
+            "exit": 3, "code": "target", "text": "x\ny", "needs": null, "faults": null
+        }"#;
+        assert_eq!(lasting(error(3, &stop)), parse(want).unwrap());
+
+        let question = |name: &str, offer: Option<&str>| Question {
+            name: name.into(),
+            why: "it isn't recorded".into(),
+            offer: offer.map(Into::into),
+        };
+        stop.needs = vec![question("a", Some("1")), question("b", None)];
+        stop.faults = vec![Fault {
+            path: "storage.disks".into(),
+            text: "empty".into(),
+        }];
+        let want = r#"{
+            "format": "bko-mondo-error", "schema": 1, "version": "ours", "generated": "then",
+            "exit": 3, "code": "target", "text": "x\ny",
+            "needs": [
+                {"name": "a", "why": "it isn't recorded", "offer": "1"},
+                {"name": "b", "why": "it isn't recorded", "offer": null}
+            ],
+            "faults": [{"path": "storage.disks", "text": "empty"}]
+        }"#;
+        assert_eq!(lasting(error(3, &stop)), parse(want).unwrap());
+    }
+
+    #[test]
+    fn a_document_says_when_it_was_made() {
+        let now = || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            rfc3339(now.as_secs())
+        };
+        let before = now();
+        let doc = head("x", EXIT_OK).build();
+        let made = doc.get_str("generated").unwrap();
+        assert!(*before <= *made && *made <= *now(), "{made}");
     }
 
     #[test]
     fn what_cannot_be_seen_is_shown() {
-        assert_eq!(plain("a\nb\x1b"), "a?b?");
+        // Of the control characters one each of C0 and C1, and DEL.
+        assert_eq!(plain("a\nb\x1bc\u{85}d\x7f"), "a?b?c?d?");
         // Right to left, and no width at all.
-        assert_eq!(plain("a\u{202e}b\u{200b}"), "a\\u{202e}b\\u{200b}");
-        assert_eq!(plain("caf\u{e9} \u{4e2d}"), "caf\u{e9} \u{4e2d}");
+        assert_eq!(
+            plain("a\u{202e}b\u{200b}\u{ad}"),
+            "a\\u{202e}b\\u{200b}\\u{ad}"
+        );
+        assert_eq!(plain("caf\u{e9} \\ \u{4e2d}"), "caf\u{e9} \\ \u{4e2d}");
     }
 
     #[test]
-    fn the_date_is_right_around_leap_days() {
+    fn the_date_is_right_on_the_first_and_last_day_of_each_month() {
+        // autorewritten
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(23 * 3600), "1970-01-01T23:00:00Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(rfc3339(1_234_567_890), "2009-02-13T23:31:30Z");
+        assert_eq!(rfc3339(u64::MAX), "584554051223-11-09T07:00:15Z");
+
+        // After 400 years the calendar repeats itself.
+        let mut secs = 0;
+        for year in 1970..2371 {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let february = if leap { 29 } else { 28 };
+            let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            for (month, days) in (1..).zip(lengths) {
+                let first = format!("{year}-{month:02}-01T00:00:00Z");
+                assert_eq!(rfc3339(secs), first);
+                secs += days * 86_400;
+                let last = format!("{year}-{month:02}-{days}T23:59:59Z");
+                assert_eq!(rfc3339(secs - 1), last);
+            }
+        }
     }
 }

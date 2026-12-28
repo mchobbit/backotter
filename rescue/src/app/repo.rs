@@ -178,6 +178,7 @@ pub struct Sftp {
 
 /// `sftp://[user@]host[:port]/path`'s parts; None for any other address.
 pub fn sftp(url: &str) -> Option<Sftp> {
+    // autoreviewed: original kept
     let p = place(url)?;
     let rest = p.url.strip_prefix("sftp://")?;
     let (auth, path) = rest.split_once('/')?;
@@ -200,6 +201,7 @@ pub fn sftp(url: &str) -> Option<Sftp> {
 /// screen does, hostkey.rs).  A path, never a secret: the key stays in
 /// its file.
 pub fn sftp_env(s: &Sftp, key: Option<&Path>) -> Vec<(String, String)> {
+    // autoreviewed: original kept
     let mut v = vec![
         (
             "OPENDAL_ENDPOINT".to_string(),
@@ -236,6 +238,7 @@ pub fn cmd(
     key: Option<&Path>,
     login: Option<&Path>,
 ) -> Cmd {
+    // autoreviewed: original kept
     let sf = sftp(url);
     let repo = if sf.is_some() { SFTP_REPOSITORY } else { url };
     let mut a: Vec<OsString> = if login.is_none() {
@@ -407,6 +410,7 @@ pub enum IdCheck {
 /// `ID_MIN`.  An ID the stick has but that can't be checked is never
 /// passed over.
 pub fn id_check(stick: Option<&str>, repo: Option<&str>) -> IdCheck {
+    // autoreviewed: original kept
     let Some(s) = stick
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -615,38 +619,66 @@ pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
 mod tests {
     use super::*;
 
+    /// The host and port of an address `place` takes.
+    fn server(url: &str) -> Option<(String, u16)> {
+        let p = place(url)?;
+        Some((p.host?, p.port))
+    }
+
     #[test]
     fn addresses() {
-        let p = place("sftp://nas.local/backotter/lovelace").unwrap();
-        assert_eq!((p.host.as_deref(), p.port), (Some("nas.local"), 22));
-        assert_eq!(place("sftp://bko@nas.local:2222/x").unwrap().port, 2222);
-        assert_eq!(
-            place("rest:http://10.0.0.5:8000/lovelace")
-                .unwrap()
-                .host
-                .as_deref(),
-            Some("10.0.0.5")
-        );
-        assert_eq!(place("rest:https://b.example/x").unwrap().port, 443);
-        assert_eq!(
-            place("sftp://[fd00::5]:22/x").unwrap().host.as_deref(),
-            Some("fd00::5")
-        );
-        assert_eq!(place("/mnt/backup/repo").unwrap().host, None);
+        // autorewritten
+        for (url, host, port) in [
+            ("sftp://nas.local/backotter/lovelace", "nas.local", 22),
+            ("sftp://bko@nas.local:2222/x", "nas.local", 2222),
+            ("sftp://bko.backup_1@nas/x", "nas", 22),
+            ("rest:http://10.0.0.5:8000/lovelace", "10.0.0.5", 8000),
+            ("rest:https://b.example/x", "b.example", 443),
+            ("rest:http://nas_1/x", "nas_1", 80),
+            // Brackets hold an address with colons; without them the port is
+            // after the last one.
+            ("sftp://[fd00::5]:22/x", "fd00::5", 22),
+            ("sftp://[fd00::5]/x", "fd00::5", 22),
+            ("rest:https://m@[fd00::5]/x", "fd00::5", 443),
+            ("sftp://fd00::5/x", "fd00:", 5),
+            ("sftp://[nas]:65535/x", "nas", 65535),
+            ("sftp://nas:+22/x", "nas", 22),
+            // A rest-server's login, and what only one with a login may not
+            // have in its path.
+            ("rest:http://a%40b!@nas/x", "nas", 80),
+            ("rest:http://@nas/x", "nas", 80),
+            ("rest:http://nas/x@y", "nas", 80),
+            ("rest:http://nas/x?y#z\\", "nas", 80),
+            ("rest:http://nas/a\u{a0}b", "nas", 80),
+            ("sftp://bko@nas/x@y?z", "nas", 22),
+            // Slashes only are a path to a rest-server.
+            ("rest:http://nas//", "nas", 80),
+        ] {
+            assert_eq!(server(url), Some((host.to_string(), port)), "{url}");
+        }
         for bad in [
             "",
             "nas.local/x",
+            "s3:x",
+            "ftp://h/x",
+            "SFTP://nas/x",
             "sftp://nas.local",
             "sftp://nas.local/",
+            "sftp:///x",
+            "rest:http://nas",
+            "rest:http://nas/",
+            // A password.
             "sftp://u:pw@nas/x",
             "rest:http://u:pw@h/x",
-            "s3:x",
+            // A host or login name ssh would read as something else.
             "sftp://na s/x",
             "sftp://nas;rm/x",
-            "ftp://h/x",
             "sftp://-oProxyCommand=x/y",
+            "sftp://[-oProxyCommand=x]/y",
+            "sftp://[-x]/y",
             "sftp://-x@nas/y",
             "sftp://a$b@nas/y",
+            "sftp://a%40b@nas/y",
             "sftp://@nas/y",
             // As bko-holt refuses them (holt/src/sftp.rs): any white space,
             // port 0, a path of slashes only.
@@ -656,29 +688,63 @@ mod tests {
             "rest:https://h:0/x",
             "sftp://nas//",
             "sftp://nas///",
+            // Other ports that aren't one, and half a bracket.
+            "sftp://nas:/x",
+            "sftp://nas:65536/x",
+            "sftp://nas:-1/x",
+            "sftp://[fd00::5]:/x",
+            "sftp://[fd00::5]22/x",
+            "sftp://[fd00::5/x",
+            "sftp://[]/x",
             // A login as bko-holt's --repo-file refuses it.
             "rest:http://a@b@nas/x",
             "rest:http://a%4@nas/x",
+            "rest:http://a%g0@nas/x",
+            "rest:http://a%0g@nas/x",
+            "rest:http://é@nas/x",
             "rest:http://m@nas/x@y",
             "rest:http://m@nas/x?y",
+            "rest:http://m@nas/x#y",
             "rest:http://m@nas/x\\y",
             "rest:http://m@nas/a\u{a0}b",
         ] {
             assert_eq!(place(bad), None, "{bad}");
         }
-        for good in ["rest:http://a%40b!@nas/x", "rest:http://nas/x@y"] {
-            assert!(place(good).is_some(), "{good}");
+    }
+
+    #[test]
+    fn local_paths_and_what_every_address_keeps_to() {
+        // autorewritten
+        for url in ["/mnt/backup/repo", "/", "/mnt/a\u{a0}b"] {
+            let local = Place {
+                url: url.to_string(),
+                host: None,
+                port: 0,
+            };
+            assert_eq!(place(url), Some(local.clone()));
+            assert_eq!(place(&format!("\u{a0} {url}\n")), Some(local), "trimmed");
         }
-        assert_eq!(
-            place("sftp://bko.backup_1@nas/x").unwrap().host.as_deref(),
-            Some("nas")
-        );
+        for start in ["/", "sftp://nas/", "rest:http://nas/"] {
+            for c in [' ', '\t', '\n', '\u{7f}', '\u{9b}'] {
+                assert_eq!(place(&format!("{start}a{c}b")), None, "{start} {c:?}");
+            }
+            // The limit is in bytes, the white space around it not counted.
+            let longest = format!("{start}é{}", "x".repeat(254 - start.len()));
+            assert_eq!(longest.len(), 256);
+            assert_eq!(place(&format!(" {longest} ")).unwrap().url, longest);
+            assert_eq!(place(&format!("{longest}x")), None, "{start}");
+        }
+        let user = "u".repeat(64);
+        assert!(place(&format!("sftp://{user}@nas/x")).is_some());
+        assert_eq!(place(&format!("sftp://{user}u@nas/x")), None);
+        assert!(place(&format!("rest:http://{user}u@nas/x")).is_some());
     }
 
     /// bko-backup's setup takes the rest-server addresses this opens and no
     /// other (backup/src/config.rs, `rescue_opens`), by the same table.
     #[test]
     fn addresses_bko_backup_takes() {
+        // autorewritten
         let holt = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../holt/tests/rest-addresses.txt"
@@ -698,62 +764,70 @@ mod tests {
     }
 
     #[test]
-    fn sftp_through_opendal() {
-        let s = sftp("sftp://bko@nas.local:2222/backotter/lovelace").unwrap();
+    fn an_sftp_address_for_opendal() {
+        // autorewritten
         assert_eq!(
-            s,
-            Sftp {
+            sftp("sftp://bko@nas.local:2222/backotter/lovelace"),
+            Some(Sftp {
                 user: Some("bko".into()),
                 host: "nas.local".into(),
                 port: 2222,
                 root: "/backotter/lovelace".into()
-            }
+            })
         );
-        assert_eq!(
-            sftp("sftp://nas.local//srv/bko").unwrap().root,
-            "/srv/bko",
-            "from / either way"
-        );
-        assert_eq!(sftp("rest:http://h/x"), None);
-        assert_eq!(sftp("/srv/x"), None);
-        let pw = Path::new("/run/bko-rescue/s-1-0/password");
-        let c = cmd(
+        let s = sftp(" sftp://nas.local//srv//bko/").unwrap();
+        assert_eq!(s.root, "/srv//bko/", "from / either way");
+        assert_eq!(s.user, None);
+        for other in ["rest:http://h/x", "/srv/x", "sftp://nas/"] {
+            assert_eq!(sftp(other), None, "{other}");
+        }
+    }
+
+    /// The run `cat config` on URL.
+    fn cat_config(url: &str, key: Option<&str>, login: Option<&str>) -> Cmd {
+        // autorewritten
+        cmd(
             Path::new("/r"),
-            "sftp://nas.local/backotter/lovelace",
-            pw,
+            url,
+            Path::new("/run/s/password"),
             &["cat", "config"],
             10,
-            None,
-            None,
-        );
+            key.map(Path::new),
+            login.map(Path::new),
+        )
+    }
+
+    /// Its variables, as `NAME=VALUE`.
+    fn env(c: &Cmd) -> Vec<String> {
+        c.env.iter().map(|(k, v)| format!("{k}={v}")).collect()
+    }
+
+    #[test]
+    fn the_command_line() {
+        // autorewritten
+        let c = cat_config("sftp://nas.local/backotter/lovelace", None, None);
         assert_eq!(
             c.line(),
-            "/r --repository opendal:sftp --password-file /run/bko-rescue/s-1-0/password --no-progress cat config"
+            "/r --repository opendal:sftp --password-file /run/s/password --no-progress cat config"
         );
         assert_eq!(
-            c.env,
+            env(&c),
             [
-                ("OPENDAL_ENDPOINT", "ssh://nas.local:22"),
-                ("OPENDAL_ROOT", "/backotter/lovelace"),
-                ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict"),
-                ("OPENDAL_USER", "root")
+                "OPENDAL_ENDPOINT=ssh://nas.local:22",
+                "OPENDAL_ROOT=/backotter/lovelace",
+                "OPENDAL_KNOWN_HOSTS_STRATEGY=strict",
+                "OPENDAL_USER=root"
             ]
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        assert_eq!(
+            (c.stdout_max, c.timeout_ms, c.repo_file),
+            (10, 300_000, None)
         );
         // A bare IPv6 address: opendal's ssh takes the port after the last
         // colon, so the port is always written.
-        let c = cmd(
-            Path::new("/r"),
-            "sftp://bko@[fd00::5]/x",
-            pw,
-            &["snapshots"],
-            10,
-            Some(Path::new("/run/k/ssh-key")),
-            None,
-        );
-        let env: Vec<String> = c.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let c = cat_config("sftp://bko@[fd00::5]/x", Some("/run/k/ssh-key"), None);
         assert_eq!(
-            env,
+            env(&c),
             [
                 "OPENDAL_ENDPOINT=ssh://fd00::5:22",
                 "OPENDAL_ROOT=/x",
@@ -762,133 +836,235 @@ mod tests {
                 "OPENDAL_KEY=/run/k/ssh-key"
             ]
         );
-        // Anything else as it was, no variables.
-        let c = cmd(
-            Path::new("/r"),
-            "rest:https://b.example/x",
-            pw,
-            &["cat", "config"],
-            10,
-            Some(Path::new("/k")),
-            None,
+        // Anything else as it was, even one `place` refuses, no variables.
+        for url in ["rest:https://b.example/x", "/srv/x", " s3:x "] {
+            let c = cat_config(url, Some("/k"), None);
+            assert_eq!(
+                c.line(),
+                format!(
+                    "/r --repository {url} --password-file /run/s/password --no-progress cat config"
+                )
+            );
+            assert!(c.env.is_empty(), "{url}");
+        }
+    }
+
+    #[test]
+    fn with_a_login_file_no_address_is_in_the_arguments() {
+        let c = cat_config("rest:https://m@b.example/x", None, Some("/run/s/login"));
+        assert_eq!(
+            c.line(),
+            "/r --password-file /run/s/password --no-progress cat config"
         );
-        assert!(c.line().contains("--repository rest:https://b.example/x") && c.env.is_empty());
+        assert_eq!(c.repo_file.as_deref(), Some(Path::new("/run/s/login")));
+        assert!(c.env.is_empty());
+    }
+
+    /// A run that ended with exit CODE and STDERR.
+    fn ended(code: i32, stderr: &str) -> Output {
+        Output {
+            code: Some(code),
+            stderr: stderr.as_bytes().to_vec(),
+            ..Output::default()
+        }
     }
 
     #[test]
     fn why_a_login_failed() {
-        let o = |err: &str| Output {
-            code: Some(1),
-            stderr: err.as_bytes().to_vec(),
-            ..Output::default()
-        };
-        assert_eq!(
-            login_why(&o(
-                "failed to connect to the remote host: No ED25519 host key is known for nas.local and you have requested strict checking.\nHost key verification failed."
-            )),
-            LoginWhy::KeyUnknown
-        );
-        assert_eq!(
-            login_why(&o(
-                "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed."
-            )),
-            LoginWhy::KeyChanged
-        );
-        assert_eq!(
-            login_why(&o(
-                "failed to connect to the remote host: bko@nas.local: Permission denied (publickey,password)."
-            )),
-            LoginWhy::Refused
-        );
-        assert_eq!(login_why(&o("ssh error")), LoginWhy::Other);
-        assert_eq!(
-            classify(&o("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")),
-            Some(Code::LoginFailed)
-        );
+        // autorewritten
+        for (stderr, why) in [
+            (
+                "failed to connect to the remote host: No ED25519 host key is known for nas.local and you have requested strict checking.\nHost key verification failed.",
+                LoginWhy::KeyUnknown,
+            ),
+            ("Host key is known for", LoginWhy::KeyUnknown),
+            ("Host key verification failed.", LoginWhy::KeyUnknown),
+            (
+                "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.",
+                LoginWhy::KeyChanged,
+            ),
+            (
+                "Host key for nas.local has changed and you have requested strict checking.\nHost key verification failed.",
+                LoginWhy::KeyChanged,
+            ),
+            // Half of those words isn't it.
+            ("The configuration has changed", LoginWhy::Other),
+            ("Offending host key for nas.local", LoginWhy::Other),
+            (
+                "failed to connect to the remote host: bko@nas.local: Permission denied (publickey,password).",
+                LoginWhy::Refused,
+            ),
+            ("Authentication failed.", LoginWhy::Refused),
+            ("Too many authentication failures", LoginWhy::Refused),
+            (
+                "Permission denied\nHost key verification failed.",
+                LoginWhy::KeyUnknown,
+            ),
+            ("no matching host key type found", LoginWhy::Other),
+            ("ssh error", LoginWhy::Other),
+        ] {
+            assert_eq!(login_why(&ended(1, stderr)), why, "{stderr}");
+        }
     }
 
     #[test]
     fn what_rustic_said() {
-        let o = |code: i32, err: &str| Output {
-            code: Some(code),
-            stderr: err.as_bytes().to_vec(),
-            ..Output::default()
+        // autorewritten
+        for (stderr, code) in [
+            (
+                "[ERROR] The password that has been entered, seems to be incorrect. No suitable key found for the given password. [C002]",
+                Code::WrongPassword,
+            ),
+            ("error [C002]", Code::WrongPassword),
+            ("No suitable key found", Code::WrongPassword),
+            ("incorrect password", Code::WrongPassword),
+            ("Host key verification failed.", Code::LoginFailed),
+            (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
+                Code::LoginFailed,
+            ),
+            ("bko@nas: Permission denied (publickey).", Code::LoginFailed),
+            ("Authentication failed.", Code::LoginFailed),
+            ("Too many authentication failures", Code::LoginFailed),
+            (
+                "no matching host key type found. Their offer: ssh-rsa",
+                Code::LoginFailed,
+            ),
+            (
+                "ssh: connect to host nas.local port 22: Connection refused",
+                Code::Unreachable,
+            ),
+            ("No route to host", Code::Unreachable),
+            ("Network is unreachable", Code::Unreachable),
+            ("Connection timed out", Code::Unreachable),
+            ("ssh: Could not resolve hostname nas", Code::Unreachable),
+            ("nas: Name or service not known", Code::Unreachable),
+            ("Temporary failure in name resolution", Code::Unreachable),
+            ("nodename nor servname provided", Code::Unreachable),
+            (
+                "No repository config file found for `x`. Please check the repository.",
+                Code::NotFound,
+            ),
+            ("No such file or directory (os error 2)", Code::NotFound),
+            ("404 Not Found", Code::NotFound),
+            ("thread 'main' panicked", Code::Error),
+            ("", Code::Error),
+            // More than one: the first in `MARKERS`, not in the text.
+            ("not found: Connection refused", Code::Unreachable),
+            ("Connection refused. Permission denied", Code::LoginFailed),
+            ("Permission denied. [C002]", Code::WrongPassword),
+        ] {
+            assert_eq!(classify(&ended(1, stderr)), Some(code), "{stderr}");
+            let signal = Output {
+                code: None,
+                ..ended(1, stderr)
+            };
+            assert_eq!(classify(&signal), Some(code), "by a signal: {stderr}");
+        }
+    }
+
+    #[test]
+    fn how_a_run_ended_goes_before_what_it_said() {
+        // autorewritten
+        let refused = "Permission denied";
+        assert_eq!(classify(&ended(0, "")), None);
+        let done = Output {
+            timed_out: true,
+            ..ended(0, refused)
         };
-        assert_eq!(classify(&o(0, "")), None);
-        assert_eq!(
-            classify(&o(
-                1,
-                "[ERROR] The password that has been entered, seems to be incorrect. No suitable key found for the given password. [C002]"
-            )),
-            Some(Code::WrongPassword)
-        );
-        assert_eq!(
-            classify(&o(
-                1,
-                "ssh: connect to host nas.local port 22: Connection refused"
-            )),
-            Some(Code::Unreachable)
-        );
-        assert_eq!(
-            classify(&o(1, "Host key verification failed.")),
-            Some(Code::LoginFailed)
-        );
-        assert_eq!(
-            classify(&o(
-                1,
-                "No repository config file found for `x`. Please check the repository."
-            )),
-            Some(Code::NotFound)
-        );
-        assert_eq!(
-            classify(&o(101, "thread 'main' panicked")),
-            Some(Code::Error)
-        );
-        assert_eq!(
-            classify(&Output {
-                timed_out: true,
-                ..Output::default()
-            }),
-            Some(Code::Unreachable)
-        );
+        assert_eq!(classify(&done), None, "it was done all the same");
+        let late = Output {
+            code: None,
+            timed_out: true,
+            too_big: true,
+            ..ended(1, refused)
+        };
+        assert_eq!(classify(&late), Some(Code::Unreachable));
+        for exit in [0, 1] {
+            let too_big = Output {
+                too_big: true,
+                ..ended(exit, refused)
+            };
+            assert_eq!(classify(&too_big), Some(Code::Error), "exit {exit}");
+        }
         assert_eq!(
             classify(&Output::failed_to_start("No such file".into())),
             Some(Code::Error),
             "a missing rustic-bko isn't a missing repository"
         );
+        let never = Output {
+            not_started: Some(String::new()),
+            ..ended(0, refused)
+        };
+        assert_eq!(classify(&never), Some(Code::Error));
     }
 
     #[test]
-    fn ids() {
+    fn code_names() {
+        // autorewritten
+        for (code, name) in [
+            (Code::Unreachable, "repo_unreachable"),
+            (Code::NotFound, "repo_not_found"),
+            (Code::LoginFailed, "repo_login_failed"),
+            (Code::WrongPassword, "wrong_password"),
+            (Code::IdMismatch, "repo_id_mismatch"),
+            (Code::Error, "repo_error"),
+        ] {
+            assert_eq!(code.name(), name);
+        }
+    }
+
+    #[test]
+    fn the_repositorys_id() {
+        // autorewritten
         assert_eq!(
             config_id(br#"{"version":2,"id":"FB1E7EC987523D2C0000","chunker_polynomial":"1"}"#)
                 .as_deref(),
             Some("fb1e7ec987523d2c0000")
         );
-        assert_eq!(config_id(b"{}"), None);
-        assert_eq!(config_id(br#"{"id":"a3f9"}"#), None, "too short to be one");
-        let r = Some("fb1e7ec987523d2c0000");
-        assert_eq!(id_check(Some("fb1e7ec987523d2c"), r), IdCheck::Matches);
-        assert_eq!(id_check(Some(" FB1E7EC9 "), r), IdCheck::Matches);
-        assert_eq!(id_check(Some("deadbeef"), r), IdCheck::Differs);
-        assert_eq!(
-            id_check(Some("a3f9"), r),
-            IdCheck::CantCheck,
-            "too short to say: fails closed"
-        );
-        assert_eq!(id_check(Some("not-hex-at-all"), r), IdCheck::CantCheck);
-        assert_eq!(
-            id_check(Some("fb1e7ec987523d2c"), None),
-            IdCheck::CantCheck,
-            "no readable id in the repository's config"
-        );
-        assert_eq!(id_check(None, r), IdCheck::NoneKept);
-        assert_eq!(id_check(Some(""), None), IdCheck::NoneKept);
+        for none in ["", "{}", r#"{"id":7}"#] {
+            assert_eq!(config_id(none.as_bytes()), None, "{none}");
+        }
+        assert_eq!(config_id(b"{\"id\":\"fb1e7ec9\",\"x\":\"\xff\"}"), None);
+        let of = |id: &str| config_id(format!(r#"{{"id":"{id}"}}"#).as_bytes());
+        for id in ["a3f90000".to_string(), "a".repeat(128)] {
+            assert_eq!(of(&id), Some(id));
+        }
+        for bad in ["a3f9", "a3f9000", "a3f9000g", " a3f90000", &"a".repeat(129)] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
     }
 
     #[test]
-    fn what_a_backups_tags_say_it_lacks() {
-        let of = |tags: &[&str]| Snap {
+    fn the_sticks_id_against_the_repositorys() {
+        // autorewritten
+        let r = Some("fb1e7ec987523d2c0000");
+        for (stick, repo, found) in [
+            (Some("fb1e7ec987523d2c"), r, IdCheck::Matches),
+            (Some(" FB1E7EC9\u{a0}"), r, IdCheck::Matches),
+            (r, r, IdCheck::Matches),
+            (Some("deadbeef"), r, IdCheck::Differs),
+            // Longer than the repository's, or not from its start.
+            (Some("fb1e7ec987523d2c00000"), r, IdCheck::Differs),
+            (Some("87523d2c"), r, IdCheck::Differs),
+            // Too short to say, or no ID: fails closed.
+            (Some("a3f9"), r, IdCheck::CantCheck),
+            (Some("fb1e7ec"), r, IdCheck::CantCheck),
+            (Some("not-hex-at-all"), r, IdCheck::CantCheck),
+            // No readable id in the repository's config.
+            (Some("fb1e7ec987523d2c"), None, IdCheck::CantCheck),
+            (None, r, IdCheck::NoneKept),
+            (Some(""), None, IdCheck::NoneKept),
+            (Some(" \n"), r, IdCheck::NoneKept),
+        ] {
+            assert_eq!(id_check(stick, repo), found, "{stick:?} {repo:?}");
+        }
+    }
+
+    /// A backup with these TAGS.
+    fn tagged(tags: &[&str]) -> Snap {
+        // autorewritten
+        Snap {
             id: "ab".into(),
             time: 0,
             offset: 0,
@@ -897,12 +1073,18 @@ mod tests {
             bytes: None,
             path: Some("/".into()),
             original: None,
-        };
+        }
+    }
+
+    #[test]
+    fn what_a_backups_tags_say_it_lacks() {
+        // autorewritten
         for (tag, gap, mark) in [
             ("partial:3", Gap::Partial(Some(3)), "incomplete"),
             // No count it can read: partial all the same.
             ("partial:x", Gap::Partial(None), "incomplete"),
             ("partial:", Gap::Partial(None), "incomplete"),
+            ("partial:3:4", Gap::Partial(None), "incomplete"),
             ("excluded:/home", Gap::LeftOut("/home".into()), "incomplete"),
             (
                 "excluded:/srv/a:b",
@@ -918,7 +1100,7 @@ mod tests {
             ("restore-asks", Gap::Asks, "incomplete"),
             ("degraded:md0", Gap::Degraded("md0".into()), "degraded"),
         ] {
-            let x = of(&["weekly", tag]);
+            let x = tagged(&["weekly", tag]);
             assert_eq!((x.gaps(), x.mark()), (vec![gap], Some(mark)), "{tag}");
         }
         for tag in [
@@ -928,48 +1110,159 @@ mod tests {
             "excluded",
             "bko-unchecked",
             "restore-other",
+            "restore-refused:x",
             "x:partial:3",
         ] {
-            assert_eq!(
-                (of(&[tag]).gaps(), of(&[tag]).mark()),
-                (vec![], None),
-                "{tag}"
-            );
+            let x = tagged(&[tag]);
+            assert_eq!((x.gaps(), x.mark()), (vec![], None), "{tag}");
         }
         // Files missing outweigh the array.
+        let both = tagged(&["degraded:md0", "partial:1"]);
+        assert_eq!(both.mark(), Some("incomplete"));
         assert_eq!(
-            of(&["degraded:md0", "partial:1"]).mark(),
-            Some("incomplete")
+            both.gaps(),
+            [Gap::Degraded("md0".into()), Gap::Partial(Some(1))],
+            "in the tags' order"
         );
         assert_eq!(
-            of(&["degraded:md0", "degraded:tank"]).mark(),
+            tagged(&["degraded:md0", "degraded:tank"]).mark(),
             Some("degraded")
         );
-        // A repository's text: no control character reaches a screen.
+    }
+
+    /// A repository's text: no control character reaches a screen, and no
+    /// name fills it.
+    #[test]
+    fn names_in_tags_are_cleaned() {
+        // autorewritten
         assert_eq!(
-            of(&["excluded:/a\u{1b}[31mb"]).gaps(),
-            [Gap::LeftOut(
-                Clean::line("/a\u{1b}[31mb", 40).as_str().to_string()
-            )]
+            tagged(&["excluded:/a\u{1b}[31mb", "degraded:a\u{1b}b"]).gaps(),
+            [Gap::LeftOut("/a?[31mb".into()), Gap::Degraded("a?b".into())]
+        );
+        let (fits, cut) = ("x".repeat(40), format!("{}>", "x".repeat(39)));
+        assert_eq!(
+            tagged(&[&format!("excluded:{fits}"), &format!("excluded:{fits}x")]).gaps(),
+            [Gap::LeftOut(fits), Gap::LeftOut(cut)]
         );
     }
 
     #[test]
+    fn unchecked_and_short_id() {
+        // autorewritten
+        assert!(tagged(&["weekly", "bko-unchecked"]).unchecked());
+        assert!(!tagged(&["weekly", "bko-unchecked2"]).unchecked());
+        for (id, short) in [
+            ("a7f3c90100", "a7f3c901"),
+            ("ab", "ab"),
+            ("é\u{1b}3456789", "é?345678"),
+        ] {
+            let x = Snap {
+                id: id.into(),
+                ..tagged(&[])
+            };
+            assert_eq!(x.short_id().as_str(), short);
+        }
+    }
+
+    #[test]
     fn snapshot_lists() {
+        // autorewritten
         let grouped = br#"[{"group_key":{"hostname":"lovelace"},"snapshots":[
             {"time":"2026-11-21T02:00:00.5+01:00","hostname":"lovelace","tags":[],"id":"3be04d2a11","summary":{"total_bytes_processed":61000000000}},
-            {"time":"2026-11-22T02:00:00+01:00","hostname":"lovelace","tags":["weekly"],"id":"a7f3c90100"},
-            {"time":"bad","id":"00"}]}]"#;
+            {"time":"2026-11-22T02:00:00+01:00","hostname":"lovelace","tags":["weekly"],"id":"A7f3c90100","original":"0c"},
+            {"time":"bad","id":"00"}]},
+            {"time":"2026-11-20T00:00:00Z","id":"ab"}, 7, {"snapshots":7}]"#;
         let (s, bad) = snapshots(grouped).unwrap();
-        assert_eq!(bad, 1);
-        assert_eq!(s[0].id, "a7f3c90100", "newest first");
+        assert_eq!((s.len(), bad), (3, 3), "one group's, and one by itself");
         assert_eq!(
-            (s[0].offset, s[0].tags.clone(), s[1].bytes),
-            (3600, vec!["weekly".to_string()], Some(61_000_000_000))
+            s[0],
+            Snap {
+                id: "A7f3c90100".into(),
+                time: 1_795_309_200,
+                offset: 3600,
+                hostname: "lovelace".into(),
+                tags: vec!["weekly".into()],
+                bytes: None,
+                path: None,
+                original: Some("0c".into()),
+            },
+            "newest first"
         );
-        let flat = br#"[{"time":"2026-11-22T01:00:00Z","hostname":"x","id":"ab"}]"#;
-        assert_eq!(snapshots(flat).unwrap().0.len(), 1);
-        assert!(snapshots(b"{}").is_err());
+        assert_eq!(s[1].bytes, Some(61_000_000_000));
+        assert_eq!((s[2].id.as_str(), s[2].hostname.as_str()), ("ab", ""));
+        for (stdout, why) in [
+            (&b"[\xff]"[..], "not UTF-8"),
+            (
+                b"",
+                r#"not JSON: ParseError { offset: 0, message: "unexpected end" }"#,
+            ),
+            (b"{}", "not a list"),
+        ] {
+            assert_eq!(snapshots(stdout), Err(why.to_string()));
+        }
+    }
+
+    /// Newest first by the instant, not the local time; then by ID; then as
+    /// listed.
+    #[test]
+    fn the_order_of_the_list() {
+        // autorewritten
+        let list = br#"[
+            {"time":"2026-11-22T09:00:00+09:00","id":"01"},
+            {"time":"2026-11-22T01:00:00Z","id":"cc","hostname":"second"},
+            {"time":"2026-11-22T02:00:00+01:00","id":"cc","hostname":"first"},
+            {"time":"2026-11-22T01:00:00Z","id":"bb"},
+            {"time":"2026-11-22T01:00:00Z","id":"DD"}]"#;
+        let (s, _) = snapshots(list).unwrap();
+        let order: Vec<_> = s.iter().map(|x| (&*x.id, &*x.hostname)).collect();
+        assert_eq!(
+            order,
+            [
+                ("DD", ""),
+                ("bb", ""),
+                ("cc", "second"),
+                ("cc", "first"),
+                ("01", "")
+            ]
+        );
+        // Enough of them that an unstable sort would mix them.
+        let entry = |i: usize| {
+            let id = i % 2;
+            format!(r#"{{"time":"2026-11-22T01:00:00Z","id":"{id}","hostname":"{i}"}}"#)
+        };
+        let many: Vec<String> = (0..64).map(entry).collect();
+        let (s, _) = snapshots(format!("[{}]", many.join(",")).as_bytes()).unwrap();
+        let order: Vec<usize> = s.iter().map(|x| x.hostname.parse().unwrap()).collect();
+        let evens_then_odds: Vec<usize> = (0..64).step_by(2).chain((1..64).step_by(2)).collect();
+        assert_eq!(order, evens_then_odds);
+    }
+
+    #[test]
+    fn a_snapshots_id_and_tags() {
+        // autorewritten
+        let list = |id: &str, tags: &str| {
+            let json = format!(r#"[{{"time":"2026-11-22T01:00:00Z","id":"{id}","tags":{tags}}}]"#);
+            snapshots(json.as_bytes()).unwrap()
+        };
+        for (id, ones) in [
+            ("a".to_string(), 1),
+            ("a".repeat(128), 1),
+            ("a".repeat(129), 0),
+            (String::new(), 0),
+            ("xy".to_string(), 0),
+        ] {
+            let (s, bad) = list(&id, "[]");
+            assert_eq!((s.len(), bad), (ones, 1 - ones), "{id}");
+        }
+        for (tags, want) in [
+            (r#"["a","",7,"b,c"]"#, &["a", "", "b,c"][..]),
+            // One string of them.
+            (r#""a,,b, c""#, &["a", "b", " c"]),
+            (r#""""#, &[]),
+            ("7", &[]),
+        ] {
+            assert_eq!(list("ab", tags).0[0].tags, want, "{tags}");
+        }
     }
 
     /// A snapshot of PATHS (JSON) with LABEL, as `snapshots --json` lists it.
@@ -979,6 +1272,7 @@ mod tests {
 
     #[test]
     fn where_a_snapshots_system_is() {
+        // autorewritten
         for (paths, want) in [
             (r#"["/"]"#, Some("/")),
             (r#"["/mnt/bko-src"]"#, Some("/mnt/bko-src")),
@@ -999,7 +1293,9 @@ mod tests {
             (r#"["/","/run/bko-esp",7]"#, None),
             ("[]", None),
             ("null", None),
+            // One that can't be a folder's.
             (r#"["home"]"#, None),
+            (r#"["/a\nb"]"#, None),
         ] {
             let (s, bad) = listed(paths, "");
             assert_eq!((s.len(), bad), (1, 0), "{paths}");
@@ -1009,15 +1305,20 @@ mod tests {
 
     #[test]
     fn what_a_stopped_backup_left_is_no_backup() {
+        // autorewritten
         for (paths, label) in [
             (r#"["/.bko-holt/raw/pve/vm-101-disk-0.img"]"#, "bko-raw"),
             // By its label alone too.
             (r#"["/"]"#, "bko-raw"),
             (r#"["/run/bko-esp"]"#, ""),
             (r#"["/run/bko-be"]"#, ""),
+            (r#"["/run/bko-be","/.bko-holt/raw"]"#, ""),
         ] {
             assert_eq!(listed(paths, label), (Vec::new(), 0), "{paths} {label}");
         }
         assert_eq!(listed(r#"["/"]"#, "bko-rawx").0.len(), 1);
+        // One that wouldn't parse isn't counted either.
+        let (none, bad) = snapshots(br#"[{"label":"bko-raw","id":"?"}]"#).unwrap();
+        assert_eq!((none.len(), bad), (0, 0));
     }
 }

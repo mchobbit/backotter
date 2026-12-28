@@ -3,7 +3,7 @@
 use super::disks::ESP;
 use super::facts::{Esp, EspFile, Facts};
 use super::grubcfg::GrubFacts;
-use super::make::{Words, Work, efi_dir};
+use super::make::{USAGE, Words, Work, efi_dir};
 use super::names::{DPKG, DPKG_DB, RPM_DB};
 use super::refs::Refs;
 use super::refuse::{self, Family};
@@ -516,17 +516,19 @@ fn selinux(work: &Work<'_>) -> Option<&'static str> {
 
 /// `boot.grub`, once it is sure that GRUB 2 is the loader.
 fn grub(work: &mut Work<'_>) -> Result<Value, Refusal> {
+    // autorewritten
     let facts = work.facts;
     let no = |why: String| Err(Refusal::new("loader", why));
+    // UEFI goes by the files: Mondo writes GRUB whatever it is.
     if !work.uefi {
         let name = facts.config.here().and_then(|c| c.loader_name.as_deref());
-        match name.filter(|n| !n.is_empty()) {
-            Some(n) if n.eq_ignore_ascii_case("GRUB") => {}
-            Some(n) => {
+        match name.unwrap_or("") {
+            "" => return no("no loader was found (mondorestore.cfg names none)".into()),
+            n if n.eq_ignore_ascii_case("GRUB") => {}
+            n => {
                 let name = show(n.as_bytes());
                 return no(format!("the loader is {name}; only GRUB 2 is supported"));
             }
-            None => return no("no loader was found (mondorestore.cfg names none)".into()),
         }
     }
     let dir = match work.family {
@@ -537,115 +539,107 @@ fn grub(work: &mut Work<'_>) -> Result<Value, Refusal> {
     if !facts.names.kept.contains_key(&file) {
         return no(format!("no GRUB 2 was found (the backup has no /{file})"));
     }
-    let cfg = facts
-        .grub_cfg
-        .iter()
-        .find(|(p, _)| refuse::slashless(p) == file);
-    let lang = cfg.and_then(|(_, g)| g.here()).and_then(|g| g.lang.clone());
+    let mut cfgs = facts.grub_cfg.iter();
+    let cfg = cfgs.find(|(path, _)| refuse::slashless(path) == file);
+    let lang = cfg.and_then(|(_, g)| g.here()?.lang.as_deref());
     if lang.is_some() {
-        let source = format!("/{file}");
-        work.marks
-            .value("/boot/grub/grub_cfg/lang".into(), Whence::File, &source);
+        let path = "/boot/grub/grub_cfg/lang".into();
+        work.marks.value(path, Whence::File, &format!("/{file}"));
     }
-    let mut keys = Obj::new();
+    let mut settings = Obj::new();
     for key in ["GRUB_DISTRIBUTOR", "GRUB_ENABLE_CRYPTODISK"] {
-        // Between the words of a command a tab is as good as a space.
-        let value = facts.grub_setting(key);
-        let value = value.filter(|_| facts.grub_unread(key).is_none());
-        let value = value.map(|(_, v)| v.replace('\t', " "));
-        keys.put_some(key, value);
+        // A file that can't be used may have another value for it.
+        if facts.grub_unread(key).is_none() {
+            // Between the words of a command a tab is as good as a space.
+            let value = facts.grub_setting(key).map(|(_, v)| v.replace('\t', " "));
+            settings.put_some(key, value);
+        }
     }
     work.marks
         .value("/boot/grub/dir".into(), Whence::File, "the names in /boot");
     Ok(Obj::new()
         .set("dir", format!("/{dir}"))
         .set("grub_cfg", Obj::new().set("lang", lang))
-        .set("default_grub", keys)
+        .set("default_grub", settings)
         .build())
 }
 
+/// `boot.initramfs.generator`.
 fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
+    // autorewritten
     const DRACUT: &str = "dracut";
     const TOOLS: &str = "initramfs-tools";
-    let any = |names: &[&str]| {
-        let kept = &work.facts.names.kept;
-        names.iter().any(|n| kept.contains_key(*n))
-    };
-    let dracut = any(&["usr/bin/dracut", "usr/lib/dracut/dracut-init.sh"]);
-    let tools = any(&["usr/sbin/mkinitramfs", "usr/share/initramfs-tools/hooks"]);
-    // Ubuntu has had dracut since 25.10, with most of initramfs-tools beside it.
+    const ANSWER: &str = "boot.generator";
     let debian = work.family == Family::Debian;
-    let package = match DPKG.map(|n| debian && any(&[n])) {
-        [true, false] if dracut => Some(DRACUT),
-        [false, true] if tools => Some(TOOLS),
+    let kept = &work.facts.names.kept;
+    let any = |names: [&str; 2]| names.iter().any(|n| kept.contains_key(*n));
+    let dracut_runs = any(["usr/bin/dracut", "usr/lib/dracut/dracut-init.sh"]);
+    let tools_run = any(["usr/sbin/mkinitramfs", "usr/share/initramfs-tools/hooks"]);
+    let [dracut_listed, tools_listed] = DPKG.map(|n| kept.contains_key(n));
+    // Ubuntu has had dracut since 25.10, with most of initramfs-tools beside it:
+    // there the one that dpkg lists is it, if its program is there too.
+    let by_dpkg = match (dracut_listed, tools_listed) {
+        (true, false) if debian && dracut_runs => Some(DRACUT),
+        (false, true) if debian && tools_run => Some(TOOLS),
         _ => None,
     };
-    let (dracut, tools) = (dracut || any(&DPKG[..1]), tools || any(&DPKG[1..]));
+    let dracut = dracut_runs || dracut_listed;
     // `load` runs its own family's, and there is no other in Red Hat's.
-    let tools = tools && debian;
-    let found = package.or(match (dracut, tools) {
-        (true, _) => Some(DRACUT),
-        (false, true) => Some(TOOLS),
-        (false, false) => None,
-    });
-    let usual = if debian { TOOLS } else { DRACUT };
+    let tools = debian && (tools_run || tools_listed);
+    let found = by_dpkg
+        .or(dracut.then_some(DRACUT))
+        .or(tools.then_some(TOOLS));
     // Without dpkg's word the core of initramfs-tools may be all there is of it.
-    let sure = package.is_some() || !debian && found == Some(usual);
+    let sure = by_dpkg.is_some() || !debian && dracut;
     let path = "/boot/initramfs/generator".to_string();
-    let source = if package.is_some() && dracut {
+    let source = if by_dpkg.is_some() && dracut {
         "the names in /usr and /var/lib/dpkg"
     } else {
         "the names in /usr"
     };
-    let set = "boot.generator";
-    if let Some(given) = work.asked.get(set) {
-        let (own, other) = if given == DRACUT {
-            (dracut, tools)
+
+    if let Some(given) = work.asked.get(ANSWER) {
+        let (given, there, other) = if given == DRACUT {
+            (DRACUT, dracut, tools)
         } else {
-            (tools, dracut)
+            (TOOLS, tools, dracut)
         };
-        if !own && (other || (work.family == Family::RedHat && given == TOOLS)) {
-            let text = format!("--set {set}={given}: that isn't installed in the backup");
-            return Err(Refusal::new(super::make::USAGE, text));
+        if !there && (other || !debian && given == TOOLS) {
+            let text = format!("--set {ANSWER}={given}: that isn't installed in the backup");
+            return Err(Refusal::new(USAGE, text));
         }
         // Where both are installed neither is what the backup says.
-        let sure = found.filter(|_| sure);
-        work.marks
-            .answered(set, path, given, sure.map(|f| (f, source)));
-        return Ok(if given == DRACUT { DRACUT } else { TOOLS });
+        let backup = found.filter(|_| sure).map(|f| (f, source));
+        work.marks.answered(ANSWER, path, given, backup);
+        return Ok(given);
     }
     let Some(found) = found else {
+        let usual = if debian { TOOLS } else { DRACUT };
         let why = "what makes the initramfs: the backup has neither dracut nor initramfs-tools";
-        work.marks.need(set.into(), why, Some(usual.into()));
+        work.marks.need(ANSWER.into(), why, Some(usual.into()));
         return Ok(usual);
     };
     if sure {
         work.marks.value(path, Whence::File, source);
         return Ok(found);
     }
+    // Only Debian's come here, and with both of them it is dracut.
+    let mut change = Vec::new();
     let why = if dracut && tools {
+        change.push(format!("{ANSWER}={TOOLS}"));
         format!("{DRACUT} and {TOOLS} are both installed")
-    } else if found == usual {
-        format!(
-            "of {found} the backup has only {}",
-            if any(&DPKG[1..]) {
-                "dpkg's list, and not its program"
-            } else {
-                "the program, and not dpkg's list"
-            }
-        )
+    } else if dracut {
+        format!("{TOOLS} is usual on this system, but isn't installed")
+    } else if tools_listed {
+        format!("of {TOOLS} the backup has only dpkg's list, and not its program")
     } else {
-        format!("{usual} is usual on this system, but isn't installed")
+        format!("of {TOOLS} the backup has only the program, and not dpkg's list")
     };
     let words = Words {
         what: format!("the initramfs is made with {found}"),
         why,
         risk: "made with the wrong one, the system may not start".into(),
-        change: match (dracut && tools, found) {
-            (false, _) => Vec::new(),
-            (true, DRACUT) => vec![format!("{set}={TOOLS}")],
-            (true, _) => vec![format!("{set}={DRACUT}")],
-        },
+        change,
         ..Words::default()
     };
     work.marks
@@ -657,17 +651,18 @@ fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
 /// the system's family; one that is there beside it is a tool.  `None` where the backup
 /// hasn't got that one's database.
 fn package_db(work: &mut Work<'_>) -> Option<&'static str> {
+    // autorewritten
     let (name, places, source) = match work.family {
         Family::Debian => ("dpkg", &[DPKG_DB][..], "the names in /var"),
         Family::RedHat => ("rpm", &RPM_DB[..], "the names in /usr and /var"),
     };
     let kept = &work.facts.names.kept;
-    let here = places.iter().any(|p| kept.contains_key(*p));
-    here.then(|| {
-        let path = "/boot/package_db".to_string();
-        work.marks.value(path, Whence::File, source);
-        name
-    })
+    if !places.iter().any(|p| kept.contains_key(*p)) {
+        return None;
+    }
+    work.marks
+        .value("/boot/package_db".into(), Whence::File, source);
+    Some(name)
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -782,7 +777,7 @@ fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), 
     let given = work.asked.get(set);
     if let Some(g) = given.filter(|g| !dirs.iter().any(|d| same(d, g))) {
         let text = format!("--set {set}={g}: EFI/ has no such directory with a loader");
-        return Err(Refusal::new(super::make::USAGE, text));
+        return Err(Refusal::new(USAGE, text));
     }
     let dir = match (given, &dirs[..]) {
         (Some(g), _) => dirs.iter().find(|d| same(d, g)),

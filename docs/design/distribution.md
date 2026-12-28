@@ -3,7 +3,7 @@
 Status: D1-D8 approved by the user 2026-12-28, all as recommended. The user
 agreed the direction on 2026-12-27: the website hosts packages, tarballs and
 rescue images, and one script downloads, installs, upgrades and caches them.
-DI1 is started; nothing else is built.
+DI1 is built, its QEMU proof still to come; nothing else is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -30,8 +30,8 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
 - **Its install.** `bko-backup setup`, as root, checks the bundle and copies it
   to `/usr/local/lib/backotter/`. Every run checks it again and refuses a
   folder that anyone but root can write.
-- **Fixed paths.** That folder is a constant in two places:
-  `BUNDLE` (backup/src/run/mod.rs) and `BUNDLE_HOLT` (backup/src/tree/mod.rs).
+- **Fixed paths.** That folder was a constant in two places. Since DI1 the
+  two known folders are in backup/src/run/place.rs (below, "Built (DI1)").
 - **Images.** `stick/img-publish.sh SET` compresses a proven set of images on a
   build host. It doesn't upload anything. The Linux image was 1.28 GB raw and
   0.99 GB as `.xz` when measured (img-speed.md). The bundle isn't on the image.
@@ -97,9 +97,10 @@ or other packages at first; those systems use the tarball.
 - **The package doesn't set up backups.** It installs files and prints "now run
   `sudo bko-backup setup`". Setup needs answers and a password.
 - **Upgrade during a backup.** A package manager may replace the programs while
-  a run is using them. The run must not mix versions: it opens bko-holt and
-  rustic-bko when it checks them, and starts them from those open files
-  afterwards. [A2] This works inside the run's private mount namespace.
+  a run is using them. The run must not mix versions: it copies bko-holt and
+  rustic-bko into RAM when it checks them, and starts those copies afterwards
+  (below, "Built (DI1)": why not from the open files, as first planned). [A2]
+  This works inside the run's private mount namespace.
 - **Removing.** Removing the package stops and removes the timer or cron file.
   It never touches backups, and it leaves `/var/lib/backotter/` (the settings
   and the repository password) and says so. An APT purge doesn't delete it
@@ -260,7 +261,7 @@ These need an answer from someone qualified; this spec only names them.
 
 | Step | What | Proof |
 |---|---|---|
-| DI1 | bko-backup runs from either folder; programs started from open files | unit tests; a QEMU run with the bundle swapped halfway |
+| DI1 | bko-backup runs from either folder; programs started from what was checked | unit tests; a QEMU run with the bundle swapped halfway |
 | DI2 | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
 | DI3 | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
 | DI4 | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
@@ -271,6 +272,89 @@ These need an answer from someone qualified; this spec only names them.
 
 DI1, DI3 and DI5 don't depend on each other. DI2 needs DI1. DI4 needs DI1 to
 DI3. DI7 can come later.
+
+## Built (DI1)
+
+Code: backup/src/run/place.rs (which folder), program.rs (a program's checked
+copy), run/bundle.rs (`open`), setup/install.rs (`in_place`). Tests:
+their unit tests, tests/prune_whole.rs, run_whole.rs and setup_whole.rs, and as
+root tests/place_root.rs. The QEMU run with the bundle swapped halfway is still
+to do.
+
+**Which bundle.**
+
+- A command uses the bundle in the folder its own program is in, links
+  resolved, when that is `/usr/local/lib/backotter` or
+  `/usr/libexec/backotter`. That holds even while both folders have one.
+- A bko-backup that runs from anywhere else (an unpacked tarball, a test build)
+  uses the one installed bundle, and says so when that is another version
+  (`status` doesn't say it). With two installed it is refused (exit 3,
+  `two_bundles`). With none it says to install one.
+- bko-backup reads its own path once, before it enters its private mount
+  namespace. When it was the only process in the earlier one (a unit with
+  `PrivateTmp=yes`) and `/usr` or `/usr/local` is a mount of its own, the
+  kernel afterwards tells the path from that mount's root.
+- "Installed" means that any of the three programs or SHA256SUMS is there. An
+  empty folder doesn't count.
+
+**Setup.**
+
+- From `/usr/libexec/backotter` it copies nothing and makes no link. It checks
+  the bundle as a run does, and that the running program is the one in
+  SHA256SUMS. The timer or cron line names
+  `/usr/libexec/backotter/bko-backup`.
+- It refuses before it writes anything (exit 3) when both folders have a bundle
+  (`two_bundles`), and when a tarball's setup would add a second one
+  (`package_installed`). The message says how to keep either.
+- It looks again just before it installs the bundle, as a package may have come
+  since. By then it may have made a new repository. If it refuses then, it says
+  that, and that setup again takes that repository as this machine's.
+- When the package is upgraded whole while setup runs, setup stops (exit 4,
+  `upgraded`) if that came before it checked the programs it starts. If it came
+  later, setup ends with the ones it checked, and says that the package was
+  upgraded.
+- Once the old folder is removed, setup from the package keeps the settings and
+  rewrites the timer or cron line.
+- `/usr/local/sbin` comes before `/usr/sbin` on PATH. So setup from the package
+  says when a `bko-backup` there is a dead link or another program. It doesn't
+  remove it: switching is DI2's and DI4's work.
+
+**No mixed versions.**
+
+- bko-holt and rustic-bko are read once. The bytes whose sums were checked are
+  written to the command's private folder in RAM (`/run/bko-backup`, root's
+  alone), and every start uses those copies until the command ends. That
+  includes the rustic-bko that bko-holt starts (`--archiver`).
+- The plan was to start both from their open files. rustic-bko can't: as it
+  starts, its framework (abscissa) looks up the path of the file it runs from,
+  and it aborts when that file has been replaced. Changing that needs a change
+  in the fork.
+- The copies use about 45 MB of RAM during a command. The folder is no longer
+  mounted `noexec`, since the copies run from it.
+- A bundle replaced in part fails its check. A run then asks whether a package
+  manager is at work. If so, it is put off (exit 4). If not, it checks once
+  more, since the upgrade may have just ended; a second failure is exit 1.
+- `check`, `prune`, `stick` and `setup` aren't put off. They stop, and say to
+  try again after the upgrade. `status` doesn't stop: it prints what it knows
+  without the repository, says that BackOtter's own programs can't be used now
+  and why, and exits 0.
+- When the whole bundle was replaced between the start of an installed
+  bko-backup and its check, the command stops with exit 4 (`upgraded`): that
+  bko-backup is older than the programs it would start. (`status` says it and
+  exits 0, as above.)
+- [A2] holds in the root test, on Debian. [A1] still needs the Fedora guest
+  (DI2).
+
+**Before the next backup-bin release.** Tarball installs start the copies in
+`/run` too, so SELinux can't wait for DI2. A run started by the timer, on a
+guest with SELinux enforcing, must first show that SELinux lets a run start
+them.
+
+**Known limit: fapolicyd.** This service, on some RHEL and Fedora systems, lets
+only trusted programs start, and it trusts a file by its path. So the copies in
+`/run/bko-backup` aren't trusted, even where the installed files were. With
+fapolicyd enforcing, expect backups to fail until its rules allow that folder.
+We haven't tested it.
 
 ## Decisions (all approved as recommended, 2026-12-28)
 

@@ -6,16 +6,14 @@ use super::SetupHost;
 use super::schedule::{self, Scheduler};
 use crate::exit::{Exit, Stop};
 use crate::lock;
-use crate::run::{busy, live::System};
+use crate::run::live::{SELF_EXE, System, own_path};
+use crate::run::{busy, place::SBIN};
 use crate::tool;
 use crate::tree::{facts, others::Facts};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-/// Where `bko-backup` links to the installed bundle's.
-pub const SBIN: &str = "/usr/local/sbin";
 
 fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, e.to_string())
@@ -99,9 +97,8 @@ impl SetupHost for System {
     }
 
     fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop> {
-        let p = std::fs::read_link("/proc/self/exe").map_err(|e| failed("bundle", e))?;
-        let b = std::fs::read("/proc/self/exe").map_err(|e| failed("bundle", e))?;
-        Ok((p, b))
+        let b = std::fs::read(SELF_EXE).map_err(|e| failed("bundle", e))?;
+        Ok((own_path()?, b))
     }
 
     fn sbin(&self) -> Option<PathBuf> {

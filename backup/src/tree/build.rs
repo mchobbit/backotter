@@ -40,6 +40,7 @@
 use super::{Entry, HINT_DIR, Origin, Plan, TREE_DIR};
 use crate::exit::{Exit, Stop};
 use crate::ns::sys;
+use crate::program::Program;
 use bko_holt::json::Obj;
 use bko_holt::mounts::Mount;
 use std::fs::File;
@@ -62,20 +63,22 @@ const O_DIRECTORY: i32 = 0o200_000;
 /// snapshot by `bko-holt ro-mount`).
 pub const HINT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Where things go, and the bko-holt that runs a hint's command.
+/// Where things go, and the bundle's bko-holt, which runs a hint's command
+/// (decision 4).
 #[derive(Debug, Clone)]
 pub struct Options {
     pub tree: PathBuf,
     pub hint_dir: PathBuf,
-    pub holt: PathBuf,
+    pub holt: Program,
 }
 
-impl Default for Options {
-    fn default() -> Self {
+impl Options {
+    /// The machine's own places, and HOLT.
+    pub fn new(holt: Program) -> Self {
         Options {
             tree: PathBuf::from(TREE_DIR),
             hint_dir: PathBuf::from(HINT_DIR),
-            holt: PathBuf::from(super::BUNDLE_HOLT),
+            holt,
         }
     }
 }
@@ -764,7 +767,7 @@ fn check_source(e: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
 
 /// The read-only mount H makes, at DIR: its command (the bundle's
 /// bko-holt, its last word DIR), or the system's mount.
-fn mount_hint(h: &super::Hint, dir: &str, holt: &Path, path: &str) -> Result<(), Stop> {
+fn mount_hint(h: &super::Hint, dir: &str, holt: &Program, path: &str) -> Result<(), Stop> {
     // The command is `bko-holt SUB ARG... MOUNTPOINT` (sources.rs): the
     // bundle's bko-holt runs SUB with its arguments, DIR for MOUNTPOINT.
     // No `--archiver`: ro-mount and xfs-mount run no archiver and take none.
@@ -772,7 +775,7 @@ fn mount_hint(h: &super::Hint, dir: &str, holt: &Path, path: &str) -> Result<(),
         let mut args: Vec<String> = c[1..c.len() - 1].to_vec();
         args.push(dir.to_string());
         crate::tool::run(holt, &args, HINT_TIMEOUT)
-            .map(|o| (o, format!("{} {}", holt.display(), args.join(" "))))
+            .map(|o| (o, format!("{} {}", holt.name().display(), args.join(" "))))
     } else {
         let args = ["-t", &h.fstype, "-o", &h.options, "--", &h.device, dir];
         crate::tool::system("mount", &args, HINT_TIMEOUT)

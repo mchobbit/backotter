@@ -68,11 +68,6 @@ const ROLES: [(&str, &str, &str); 3] = [
     ("data", "THDATA (p3)", DATA_AT),
 ];
 
-/// The ownership and mode options of a vfat mount (`uid=` and the rest):
-/// what a vfat shows as its files' owners and modes, so what the backup
-/// recorded of them when it read the ESP through that mount.
-const FAT_OWNER_OPTIONS: [&str; 5] = ["uid=", "gid=", "fmask=", "dmask=", "umask="];
-
 /// The loader the check looks for on the ESP, and what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EspLoader {
@@ -139,6 +134,11 @@ echo "tinyhat: TINYHAT has the kernel, the initramfs, GRUB's configuration and {
     )
 }
 
+/// The ownership and mode options of a vfat mount (`uid=` and the rest):
+/// what a vfat shows as its files' owners and modes, so what the backup
+/// recorded of them when it read the ESP through that mount.
+const FAT_OWNER_OPTIONS: [&str; 5] = ["uid=", "gid=", "fmask=", "dmask=", "umask="];
+
 /// `xfs_io -x -c "resblks 0" DIR`, right after TINYHAT is mounted at DIR
 /// for the restore: a read-write XFS mount keeps a reserve of free blocks
 /// (8192 of them, 32 MiB, on TINYHAT's size) for its own metadata, and
@@ -150,7 +150,8 @@ echo "tinyhat: TINYHAT has the kernel, the initramfs, GRUB's configuration and {
 /// unchanged by it, and the next mount (the restored system's, read-only)
 /// has its own.
 pub fn no_reserve(dir: &str) -> Cmd {
-    Cmd::new(&["xfs_io", "-x", "-c", "resblks 0", dir]).why("Tiny Hat: TINYHAT's mount keeps no reserve of free blocks, which a read-write XFS mount takes for its metadata (32 MiB here): TINYHAT has about 25 MiB free once restored, so with it the squashfs wouldn't fit; the reserve is this mount's only, nothing on the disk changes")
+    let why = "Tiny Hat: TINYHAT's mount keeps no reserve of free blocks, which a read-write XFS mount takes for its metadata (32 MiB here): TINYHAT has about 25 MiB free once restored, so with it the squashfs wouldn't fit; the reserve is this mount's only, nothing on the disk changes";
+    Cmd::new(&["xfs_io", "-x", "-c", "resblks 0", dir]).why(why)
 }
 
 impl Builder<'_> {
@@ -162,73 +163,62 @@ impl Builder<'_> {
     /// automounts it at /media/NAME with uid=1000), so that the owners and
     /// modes the backup recorded are what the restore sets.
     pub(crate) fn tinyhat_mounts(&mut self, th: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
+        // autorewritten
         let mut out = Vec::new();
         for (role, what, at) in ROLES {
             let Some(p) = part(th, role) else {
                 continue; // tinyhat_problems says so
             };
-            let (Some(src), Some(ty)) = (s(p, "device"), s(p, "fstype").filter(|x| !x.is_empty()))
-            else {
+            let fstype = p.get_str("fstype").filter(|ty| !ty.is_empty());
+            let (Some(src), Some(ty)) = (p.get_str("device"), fstype) else {
                 self.problems.push(format!(
                     "Tiny Hat: the dump doesn't say which device or filesystem {what} is"
                 ));
                 continue;
             };
-            let Some(node) = self.names.dev(&src) else {
+            let Some(node) = self.names.dev(src) else {
                 self.problems
                     .push(format!("Tiny Hat: {what} is {src}, which isn't restored"));
                 continue;
             };
-            let opts = match ty.as_str() {
+            let opts = match ty {
                 "xfs" => "nouuid".to_string(),
                 "vfat" => self.tinyhat_esp_options(),
                 _ => "defaults".to_string(),
             };
-            out.push((
-                at.to_string(),
-                Cmd::new(&["mount", "-t", &ty, "-o", &opts, &node, &format!("{t}{at}")])
-                    .why(format!("Tiny Hat: {what}, at {at} in the backup's tree")),
-            ));
+            let dir = format!("{}{at}", self.opts.target);
+            let mount = Cmd::new(&["mount", "-t", ty, "-o", &opts, &node, &dir])
+                .why(format!("Tiny Hat: {what}, at {at} in the backup's tree"));
+            out.push((at.to_string(), mount));
         }
         out
     }
 
     /// The ESP's mount options: the ownership and mode ones of the source's
     /// mount the backup read it from (`storage.backup_sources`' `from`),
-    /// else none.
+    /// each once, else `defaults`.
     fn tinyhat_esp_options(&self) -> String {
-        let from = self
+        // autorewritten
+        let source = self
             .layout
             .arr(&["storage", "backup_sources"])
             .iter()
-            .find(|b| b.get("path").and_then(Value::as_str) == Some(ESP_AT))
-            .and_then(|b| s(b, "from"));
-        let kept: Vec<String> = from
-            .and_then(|f| {
-                self.layout
-                    .arr(&["storage", "mounts"])
-                    .iter()
-                    .find(|m| s(m, "target").as_deref() == Some(f.as_str()))
-                    .cloned()
-            })
-            .map(|m| {
-                format!(
-                    "{},{}",
-                    s(&m, "options").unwrap_or_default(),
-                    s(&m, "super_options").unwrap_or_default()
-                )
-                .split(',')
-                .filter(|o| FAT_OWNER_OPTIONS.iter().any(|k| o.starts_with(k)))
-                .map(str::to_string)
-                .fold(Vec::<String>::new(), |mut v, o| {
-                    if !v.contains(&o) {
-                        v.push(o);
-                    }
-                    v
-                })
-            })
-            .unwrap_or_default();
+            .find(|b| b.get_str("path") == Some(ESP_AT));
+        let mount = source.and_then(|b| b.get_str("from")).and_then(|from| {
+            self.layout
+                .arr(&["storage", "mounts"])
+                .iter()
+                .find(|m| m.get_str("target") == Some(from))
+        });
+        let mut kept = Vec::new();
+        for key in ["options", "super_options"] {
+            let options = mount.and_then(|m| m.get_str(key)).unwrap_or_default();
+            for o in options.split(',') {
+                if FAT_OWNER_OPTIONS.iter().any(|k| o.starts_with(k)) && !kept.contains(&o) {
+                    kept.push(o);
+                }
+            }
+        }
         if kept.is_empty() {
             "defaults".into()
         } else {

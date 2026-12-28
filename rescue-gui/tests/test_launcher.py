@@ -40,9 +40,12 @@ if [ "$1" = -i ]; then cat "$T/active" 2>/dev/null || echo 3; else echo "vidcont
     "xsetroot": 'echo "xsetroot $* DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY" >>"$T/calls"; exit "${FAKE_XSETROOT:-0}"',
     "Xorg": r'''
 echo "Xorg $*" >>"$T/calls"
+echo "$(ulimit -Sc) $(ulimit -Hc)" >"$T/x-core"
 trap 'echo "Xorg TERM" >>"$T/calls"; [ "${FAKE_X:-}" = stubborn ] || exit 0' TERM
 log=
-while [ $# -gt 0 ]; do [ "$1" = -logfile ] && log=$2; shift; done
+# No shift: FreeBSD's ps would show the arguments without what it takes out.
+last=
+for a; do [ "$last" = -logfile ] && log=$a; last=$a; done
 printf '\t(WW) warning, (EE) error, (NI) not implemented\n' >"$log"
 case ${FAKE_X:-ok} in
     fail) printf '[1] (EE) \n[1] (EE) Unable to locate/open config directory: "/x"\n[1] (EE) no \033[31mscreens found\n' >>"$log"; echo "Fatal server error" >&2; exit 1 ;;
@@ -87,6 +90,9 @@ def lib(code, env=None):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 
 
+NOTE = lib("console_note").stdout.decode()    # what the console says while X runs
+
+
 class Parts(unittest.TestCase):
     def test_driver_for(self):
         for method, driver in (("BIOS", "vesa"), ("UEFI", "scfb"), ("", ""), ("PVH", ""), ("bios", "")):
@@ -116,6 +122,9 @@ class Parts(unittest.TestCase):
     def test_printable(self):
         r = lib(r"printf 'a\033[31mb\tc\r\n\302\233d\n' | printable")
         self.assertEqual(r.stdout, b"a[31mb\tc\nd\n")
+
+    def test_console_note_fits(self):
+        self.assertTrue(all(len(line) < 80 for line in NOTE.split("\n")), NOTE)
 
     def test_python(self):
         self.assertEqual(lib("find_python", {"BKO_GUI_PYTHON": "/x/py"}).stdout, b"/x/py\n")
@@ -153,8 +162,9 @@ class Launch(unittest.TestCase):
     def run_it(self, *args, **kw):
         p = self.start(*args, **kw)
         out, err = p.communicate(timeout=60)
-        self.err = err.decode()
-        self.assertEqual(out, b"" if args[:1] not in (("-h",), ("--help",)) else out)
+        self.out, self.err = out.decode(), err.decode()
+        if args[:1] != ("--help",):
+            self.assertIn(self.out, ("", NOTE))
         return p.returncode
 
     def calls(self):
@@ -207,8 +217,10 @@ class Launch(unittest.TestCase):
 
     def test_started_with(self):
         self.assertEqual(self.run_it("--debug", "--rescue", "/x y", "--", "--dry-run", "a b"), 0)
+        self.assertEqual(self.out, NOTE)
         calls = self.calls()
         d = self.dir
+        self.assertEqual((self.t / "x-core").read_text(), "0 0\n", "typed secrets pass through Xorg: no core file")
         self.assertEqual(calls[0], (
             "Xorg -displayfd 3 -config {0}/xorg.conf -configdir {0}/xorg.conf.d -logfile {0}/Xorg.log "
             "-auth {0}/cookie -nolisten tcp -noreset -s 0 -dpms -dpi 96 vt9").format(d))
@@ -252,16 +264,32 @@ class Launch(unittest.TestCase):
         self.assertEqual(e.exception.errno, errno.ENXIO, "no reader left")
 
     def test_repaints_after_a_console_switch(self):
-        """Once each time X's terminal is back on the screen, not before."""
+        """Twice each time X's terminal is back on the screen, not before, and
+        not at once: the kernel would paint over it."""
         p = self.start(FAKE_SKIN="time.sleep(30)")
         self.until(lambda: any(c.startswith("skin umask") for c in self.calls()), "the skin")
         active = self.t / "active"
-        for i in (1, 2):
-            for vt, n in ((9, i - 1), (1, i - 1), (9, i)):
-                active.with_suffix(".new").write_text("%d\n" % vt)
-                active.with_suffix(".new").rename(active)
-                time.sleep(2.5)
-                self.assertEqual(self.calls().count("xrefresh DISPLAY=:7"), max(n, 0), (i, vt))
+
+        def switch(vt):
+            active.with_suffix(".new").write_text("%d\n" % vt)
+            active.with_suffix(".new").rename(active)
+
+        def drawn():
+            return self.calls().count("xrefresh DISPLAY=:7")
+        for vt, n in ((9, 0), (1, 0), (9, 2), (1, 2)):
+            switch(vt)
+            time.sleep(2.5)
+            self.assertEqual(drawn(), n, vt)
+        # As fast as a hand can do it: away for half a second.
+        switch(9)
+        time.sleep(2.5)
+        switch(1)
+        time.sleep(0.5)
+        switch(9)
+        back = time.monotonic()
+        self.until(lambda: drawn() == 5, "a redraw after a short look away", 3)
+        self.assertGreater(time.monotonic() - back, 0.15)
+        self.until(lambda: drawn() == 6, "the second one", 5)
         p.terminate()
         self.assertEqual(p.wait(20), 143)
 
@@ -275,7 +303,7 @@ class Launch(unittest.TestCase):
             with self.subTest(args=args, env=env):
                 self.assertEqual(self.run_it(*args, **env), code)
                 self.assertIn(words, self.err)
-                self.assertEqual(self.calls(), [])
+                self.assertEqual((self.calls(), self.out), ([], ""))
 
     def test_help(self):
         self.assertEqual(self.run_it("--help"), 0)
@@ -298,7 +326,36 @@ class Launch(unittest.TestCase):
 
     def test_stale_pid_file(self):
         self.dir.mkdir(parents=True)
-        (self.dir / "launcher.pid").write_text("%d\n" % os.getpid())   # alive, but no launcher
+        for name in ("launcher", "xorg", "skin"):
+            (self.dir / (name + ".pid")).write_text("%d\n" % os.getpid())   # alive, but another program
+        self.assertEqual(self.run_it(), 0)
+
+    def test_launcher_was_killed(self):
+        """Its Xorg, skin and bko-rescue live on: a new start says so and
+        touches nothing, until the last of them has ended."""
+        p = self.start(FAKE_SKIN="subprocess.Popen(['sh', '-c', 'while [ ! -e $T/rescue-ends ]; do sleep 0.1; done']); "
+                                 "time.sleep(60)")
+        self.addCleanup(lambda: [(self.t / n).touch() for n in ("x-dies", "rescue-ends")])
+        self.until(lambda: any(c.startswith("skin umask") for c in self.calls()), "the first skin")
+        xorg, skin = (int((self.dir / (n + ".pid")).read_text()) for n in ("xorg", "skin"))
+        p.kill()
+        p.wait(20)
+        files, calls = sorted(os.listdir(self.dir)), self.calls()
+
+        def refused(words):
+            self.assertEqual((self.run_it(), self.out), (1, ""))
+            self.assertIn("still running are: %s\n" % words, self.err)
+            self.assertEqual((sorted(os.listdir(self.dir)), self.calls()), (files, calls))
+        refused("Xorg (pid %d), the skin (pid %d)" % (xorg, skin))
+        os.kill(xorg, signal.SIGKILL)
+        os.kill(skin, signal.SIGKILL)
+        time.sleep(0.5)
+        rescue = subprocess.run(["pgrep", "-g", str(skin)], stdout=subprocess.PIPE).stdout.decode().split()
+        self.assertTrue(rescue)
+        self.assertEqual(self.run_it(), 1)
+        self.assertIn("still running are: bko-rescue (pid %s" % rescue[0], self.err)
+        (self.t / "rescue-ends").touch()
+        time.sleep(1)
         self.assertEqual(self.run_it(), 0)
 
     # -- X's ends

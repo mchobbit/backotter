@@ -11,16 +11,17 @@ devices, and QEMU's own picture of the screen.
 The guest needs bsd-guest.sh's steps pkgs, build and xpkgs.  CASEs, in this
 order by default (Tests' methods case_*): flow (the whole dry run with keys
 and mouse, the settings, consoles, a held key, the layouts, then Text
-console), reboot, killskin, killx, xfail, noframe, small (BIOS only: the
-skin at 800x600, and at 640x480 the way back to the text console), term.  A failed check
-doesn't stop its case, a failed step does; the next case starts afresh.
+console), reboot, killskin, killx, crashx, ctrlc, xfail, noframe, small
+(BIOS only: the skin at 800x600, and at 640x480 the way back to the text
+console), killlauncher, term.  A failed check doesn't stop its case, a failed
+step does; the next case starts afresh.
 
 Out: DIR/results.txt (one line a check: PASS, FAIL, or MEASURED for what
 has no right answer), NN-NAME.png for every picture taken, and each case's
 skin.log, Xorg.log and so on.  Exit: 1 when a check failed.
 
 Stdlib only.  It signals only pids that the launcher wrote down, in the
-guest.
+guest, and there the launcher's `cat /dev/ttyv8` (killlauncher).
 """
 
 import argparse
@@ -40,6 +41,7 @@ LAUNCHER = GUI + "/bko-rescue-gui-x"
 HELPER = "python3.12 -B %s/tests/screen_guest.py" % GUI
 BKO_RESCUE = "/tmp/bko/rescue/target/debug/bko-rescue"
 X = "/tmp/bko-x"                      # tests/screen-caller.sh's
+NOTE = "BKO_GUI_X_LIB=1; . %s; console_note" % LAUNCHER     # what the console says while X runs
 RUN = "/var/run/backotter/gui"        # the launcher's
 PASSWORD = "correct horse"            # test_real_rescue.py's
 PASSPHRASE = "for md1"
@@ -250,17 +252,21 @@ class Tests:
 
     # -- one run of the launcher
 
-    def draw(self):
-        self.g.out("rm -f {0}/drawn; : >{0}/draw".format(X))
+    def draw(self, more=":"):
+        """The caller's fixed text, and what the shell code `more` prints."""
+        self.g.out("rm -f {0}/drawn; ({1}) >{0}/draw.new; mv {0}/draw.new {0}/draw".format(X, more))
         self.until(lambda: self.g.run("[ -e %s/drawn ]" % X)[0] == 0, "text from the caller", 20)
         time.sleep(0.5)
 
-    def launch(self, args="", rescue=None, lib="", env=""):
+    def launch(self, args="", rescue=None, lib="", env="", typed=""):
         """Has the caller on ttyv0 run the launcher.  rescue: another
         bko-rescue than the real one on the fakes.  lib: shell code between
-        the launcher's functions and its main()."""
+        the launcher's functions and its main().  typed: what the case will
+        type on the console, after the launcher's note."""
         self.run = json.loads(self.g.out("%s make %s" % (HELPER, BKO_RESCUE)))
         self.messages, self.answers = [], []
+        self.draw(NOTE + "; printf %s " + shlex.quote(typed))
+        self.noted = self.shot("console-expected")
         self.draw()
         self.before = self.shot("console-before")
         args = shlex.join(shlex.split(args) + ["--debug", "--rescue", rescue or self.run["rescue"], "--"] + self.run["args"])
@@ -354,9 +360,15 @@ class Tests:
     def alive(self, pid):
         return self.g.run("kill -0 %d" % pid)[0] == 0
 
-    def ended(self, code, secs=90, console="back"):
+    @staticmethod
+    def same(a, b):
+        """Whether two pictures differ in the cursor's cell at most."""
+        d = a.differs(b)
+        return d is None or (d[2] - d[0] <= 32 and d[3] - d[1] <= 32)
+
+    def ended(self, code, secs=90):
         """The launcher's end: its exit code, the console as it was before
-        (console "measured": said, not judged), nothing left behind."""
+        and with the launcher's note, nothing left behind."""
         self.until(lambda: self.g.run("[ -e %s/rc ]" % X)[0] == 0, "end of the launcher", secs)
         self.running = False
         rc = int(self.g.out("cat %s/rc" % X))
@@ -366,16 +378,14 @@ class Tests:
         after = self.shot("console-after")
         if err:
             self.note("MEASURED", "it said", err.replace("\n", " | "))
-            self.check(after.differs(self.before), "its reason is on the console", "the screen shows no change")
+            self.check(not self.same(after, self.noted), "its reason is on the console", "the screen shows no change")
         self.draw()
         again = self.shot("console-drawn-again")
-        diff = again.differs(self.before)
-        same = diff is None or (diff[2] - diff[0] <= 32 and diff[3] - diff[1] <= 32)     # the cursor's cell
-        self.check(same, "the console is back", "the pictures differ in %r" % (diff,))
+        self.check(self.same(again, self.before), "the console is back",
+                   "the pictures differ in %r" % (again.differs(self.before),))
         if not err:
-            diff = after.differs(self.before)
-            self.check(diff is None or (diff[2] - diff[0] <= 32 and diff[3] - diff[1] <= 32),
-                       "the console is back at once, unchanged", "the pictures differ in %r" % (diff,))
+            self.check(self.same(after, self.noted), "the console is back at once, with the launcher's note",
+                       "the pictures differ in %r" % (after.differs(self.noted),))
         left = self.g.run("ps -axo pid,args | grep -e '[X]org ' -e '[b]ko_rescue_gui' -e '[b]ko-rescue --ui' -e '[d]bus-' -e '[c]at /dev/tty'")[1]
         self.check(not left, "no Xorg, skin, bko-rescue or helper left", left)
         left = self.g.run("%s left %s" % (HELPER, self.run["dir"]))[1]
@@ -456,14 +466,33 @@ class Tests:
         self.q.press("ctrl", "alt", "f1")
         time.sleep(1.5)
         p = self.shot("ctrl-alt-f1")
-        diff = p.differs(self.before)
-        self.check(diff is None or (diff[2] - diff[0] <= 32 and diff[3] - diff[1] <= 32),
-                   "Ctrl+Alt+F1 shows the text console", "differs in %r" % (diff,))
+        self.check(self.same(p, self.noted), "Ctrl+Alt+F1 shows the text console, with the launcher's note",
+                   "differs in %r" % (p.differs(self.noted),))
         self.q.press("alt", "f9")
         time.sleep(1.5)
+        self.skin_again("Alt+F9 shows the skin again")
+        # As fast as a hand can do it: scfb draws nothing by itself, and the
+        # launcher must not miss the switch.  Alt+F9 before the console is
+        # there goes to X and does nothing.
+        active = "vidcontrol -i active </dev/ttyv0"
+        bad = []
+        for i in range(12):
+            self.q.press("ctrl", "alt", "f1")
+            self.until(lambda: self.g.out(active) == "1", "console after Ctrl+Alt+F1", 5)
+            time.sleep(0.2 + 0.03 * i)
+            self.q.press("alt", "f9")
+            self.until(lambda: self.g.out(active) == "9", "X's terminal after Alt+F9", 5)
+            time.sleep(1.5)
+            if not self.skin_again():
+                bad.append(i)
+        self.check(not bad, "12 quick looks at the console, and the skin is back after each", "not after %r" % bad)
+
+    def skin_again(self, what=None):
         p = self.shot("alt-f9")
-        self.check(near(p.at(p.w - 4, p.h - 4), GREY) and near(p.at(3, p.h - 4), GREY), "Alt+F9 shows the skin again",
-                   p.at(3, p.h - 4))
+        ok = near(p.at(p.w - 4, p.h - 4), GREY) and near(p.at(3, p.h - 4), GREY)
+        if what:
+            self.check(ok, what, p.at(3, p.h - 4))
+        return ok
 
     def fill_first(self, text):
         """Review, the focus on its first field: TEXT in place of what is
@@ -640,6 +669,40 @@ class Tests:
     def case_killx(self):
         self.killed("xorg")
 
+    def case_crashx(self):
+        """Xorg crashes with a typed secret in it: no core file.  First
+        without the launcher's limit, to see that this guest writes one."""
+        core = X + "/Xorg.core"
+        self.g.out("sysctl kern.coredump=1 kern.corefile=%s/%%N.core" % X)
+        for lib in ("ulimit() { :; }", ""):
+            self.g.out("rm -f " + core)
+            self.launch(lib=lib)
+            self.ready()
+            self.to_password()
+            self.q.type("hunter2")
+            self.g.out("kill -SEGV %d" % self.pid["xorg"])
+            self.ended(1)
+            there = self.g.run("ls -l " + core)
+            if lib:
+                self.note("MEASURED", "Xorg's core file without the launcher's limit", there[1])
+                self.g.run("rm -rf " + shlex.quote(self.run["dir"]))
+            else:
+                self.check(there[0] != 0, "a crashed Xorg leaves no core file", there[1])
+        self.g.run("rm -f " + core)
+
+    def case_ctrlc(self):
+        """The way out that the note on the console names."""
+        self.launch(typed="^C")
+        self.ready()
+        self.to_password()
+        # Held until the console is there: else the kernel misses Alt's
+        # release and takes Ctrl+C for Alt+Ctrl+C.  That works too, but the
+        # screen then shows ^[^C.
+        self.q.press("ctrl", "alt", "f1", hold=0.3)
+        time.sleep(1.5)
+        self.q.press("ctrl", "c")
+        self.ended(130)
+
     def case_xfail(self):
         self.launch(args="--driver " + {"bios": "scfb", "uefi": "vesa"}[self.boot])
         err = self.ended(1)
@@ -688,7 +751,31 @@ class Tests:
         self.g.out("kill %d" % self.pid["launcher"])
         self.ended(143)
 
-    CASES = ("flow", "reboot", "killskin", "killx", "xfail", "noframe", "small", "term")
+    def case_killlauncher(self):
+        """A second start while the first one's Xorg and skin run on."""
+        self.launch()
+        self.ready()
+        self.dialog("radio", "Which machine is this?")
+        self.g.out("kill -KILL %d" % self.pid["launcher"])
+        self.until(lambda: self.g.run("[ -e %s/rc ]" % X)[0] == 0, "end of the launcher")
+        self.running = False
+        rc, out = self.g.run(LAUNCHER)
+        self.check(rc == 1 and "are: Xorg (pid %(xorg)d), the skin (pid %(skin)d)\n" % self.pid in out,
+                   "a second start names what still runs, and ends", "%d: %s" % (rc, out))
+        self.check(self.alive(self.pid["xorg"]) and self.alive(self.pid["skin"]), "both still run")
+        self.skin_again("the skin is still on the screen")
+        self.press("down")
+        self.press("ret")
+        self.dialog("password", "The backup password")
+        self.check(True, "the first skin still works")
+        # The end, by hand: the skin (bko-rescue ends with it), Xorg, and the
+        # reader of X's terminal.
+        for pid in (self.pid["skin"], self.pid["xorg"]):
+            self.g.out("kill %d" % pid)
+            self.until(lambda: not self.alive(pid), "end of pid %d" % pid, 70)
+        self.g.run("kill $(ps -axo pid,args | awk '$2 == \"cat\" && $3 == \"/dev/ttyv8\" { print $1 }')")
+
+    CASES = ("flow", "reboot", "killskin", "killx", "crashx", "ctrlc", "xfail", "noframe", "small", "killlauncher", "term")
 
     def go(self, only):
         try:

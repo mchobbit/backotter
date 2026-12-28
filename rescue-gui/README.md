@@ -72,7 +72,13 @@ no text UI: its caller does, by the exit code.
 Its files are in `/var/run/backotter/gui`: `Xorg.log`, `Xorg.out`,
 `xorg.conf` and `skin.log` stay there after the end, until the next start.
 If the screen is black, Ctrl+Alt+F1 shows the text console and Alt+F9 goes
-back.  `BKO_GUI_PYTHON` names another Python than `python3.12`.
+back.  On the text console, Ctrl+C ends the graphical screen and brings the
+text screens.  It also ends a restore that is running.
+
+If the launcher itself was killed, the graphical screen may still run.  A
+new start then names the pids still running and exits 1.
+
+`BKO_GUI_PYTHON` names another Python than `python3.12`.
 
 It needs these packages: `xorg-server`, `xf86-video-vesa`,
 `xf86-video-scfb`, `xf86-input-libinput`, `xsetroot` (the root window's
@@ -199,7 +205,8 @@ The venvs' rows in testvm/janitor-rules.tsv are
 
 Secrets go one way, from a password field to bko-rescue's stdin, at once,
 and the field is cleared after.  Nothing writes one to a file, argv, the
-environment or a log; `--debug` shows `<N chars>`.  Core dumps are off.
+environment or a log; `--debug` shows `<N chars>`.  Core dumps are off,
+for Xorg too where `bko-rescue-gui-x` starts it.
 Python strings and Qt's buffers can't be wiped, so copies of a typed
 secret may stay in the GUI's freed memory until it exits; the stick runs
 from RAM and the GUI ends with the session.

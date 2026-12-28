@@ -442,7 +442,8 @@ then bko-rescue is busy (a scan, a bko-holt call) and the GUI shows
   a password, passphrase or words dialog as its length too.  The Words
   fields, in clear, allow no mouse selection (no copy of a word).
   Lone surrogates from a field are dropped before encoding.  The GUI sets
-  RLIMIT_CORE to 0.
+  RLIMIT_CORE to 0.  On FreeBSD the launcher does so too, before it starts
+  Xorg: every typed key passes through Xorg, which is not the GUI's child.
 - The limit, said plainly: Python strings and Qt's buffers can't be
   wiped, so copies of a typed secret may stay in the GUI's freed memory
   until it exits.  The stick runs from RAM and the GUI ends with the
@@ -827,10 +828,15 @@ POSIX sh, in the style of `stick/bsd/console`, beside the
 2. Makes `/var/run/backotter/gui`, mode 0700, in RAM on the stick.  The
    `xorg.conf`, the X cookie, Xorg's log and the skin's stderr go there.
    Nothing it writes holds a typed secret: `--debug` shows each as its
-   length.
+   length.  It also turns core dumps off (`ulimit -c 0`), for Xorg, the skin
+   and bko-rescue: a crashed Xorg would leave one, with the last keys in it.
+   If programs of an earlier start still run although its launcher was
+   killed, it makes nothing and starts nothing: it names their pids and
+   exits 1.  The old skin may still be restoring, on Alt+F9.
 3. Notes which console is on the screen (`vidcontrol -i active`).
-4. Starts Xorg and waits, at most 30 s, for the display's number from
-   `-displayfd`, or for Xorg to end.
+4. Says on the console, for someone who comes back to it, that the screen is
+   on Alt+F9 and that Ctrl+C ends it.  Then it starts Xorg and waits, at
+   most 30 s, for the display's number from `-displayfd`, or for Xorg to end.
 5. Sets the root window: colour `#1F2937` and the arrow pointer
    (`xsetroot -solid`, `-cursor_name left_ptr`).  Without `xsetroot` it goes
    on.
@@ -909,10 +915,19 @@ X server can read every key.
   out if the screen goes black after the first frame, which software can't
   detect.  The Linux plan keeps the same door open.  It gives away nothing:
   the image's other consoles are root shells already.  Alt+F9 goes back.
+- **From that console, Ctrl+C is the way to the text screens.**  The
+  launcher waits there, so there is no prompt.  Ctrl+C ends the session as
+  TERM does (exit code 130), a running restore with it.  Two lines on the
+  console say both, printed before X starts.
 - **Coming back, X must draw again.**  Under scfb it doesn't by itself
   (measured, UEFI guest): the screen stays black but for what the skin
-  changes next.  The launcher looks once a second which console is on the
-  screen, and runs `xrefresh` when it is X's again.
+  changes next.  The launcher looks five times a second which console is on
+  the screen: once a second missed a quick look at the console and back.
+  When it is X's again, it runs `xrefresh` at the next look and once more a
+  second after the switch.  Not at once: for about 0.05 s after the switch
+  the kernel still paints X's terminal, black, over X's picture (measured,
+  UEFI guest: a redraw 0 or 0.02 s after the switch was lost 10 times of 10,
+  one after 0.05 s or more never).
 
 **How it ends.**  The launcher runs no reboot and no text UI.  As the
 skin's contract says, it reports by exit code and its caller acts.
@@ -925,6 +940,7 @@ skin's contract says, it reports by exit code and its caller acts.
 | No Xorg, no driver, X ended or gave no display within 30 s | 1 | the text UI |
 | The skin ended with any other code or by a signal, X dying under it included | 1 | the text UI |
 | No first frame within 120 s | 1 | the text UI |
+| An earlier start, or what is left of it, still runs | 1 | the text UI |
 | A usage error | 2 | the text UI |
 | HUP, INT or TERM to the launcher | 128 + the signal's number | the text UI |
 
@@ -1063,7 +1079,7 @@ would, not what Qt believes:
 - **The pointer shows**: two dumps, the mouse moved between them, differ
   around both of its places.
 - **The console is back**: the dump after the launcher's exit equals the one
-  taken before it, but for the cursor's cell.
+  taken before it, but for the cursor's cell and the launcher's two lines.
 - Every dump is kept as a PNG for a person to look at.
 
 **What each boot runs:**
@@ -1093,15 +1109,21 @@ would, not what Qt believes:
    - KILL to Xorg at the same place: 1.  Here "the console is back" is a
      measurement: if it fails, it is reported, with what brings the picture
      back.
+   - SEGV to Xorg at the same place: 1, and no core file.  The same without
+     the launcher's limit comes first, to see that the guest writes one.
+   - Ctrl+Alt+F1, then Ctrl+C: 130.
    - Xorg can't start (the other boot method's driver): 1, with a reason on
      the console.
    - A stand-in skin that never draws: 1, after a shortened limit.
    - A screen of 640x480: 1, and the console says that it is too small.  At
      800x600 the skin fills the screen.  BIOS only: scfb has no other mode
      than the firmware's.
+   - KILL to the launcher, then a second start: 1.  It names the first
+     one's Xorg and skin, which go on working.
    - TERM to the launcher: 143.
 6. **Consoles**: Ctrl+Alt+F1 shows the text console, Alt+F9 the skin again,
-   still taking keys.
+   still taking keys; also when the look at the console is short (from
+   about a quarter of a second, twelve times).
 7. **No leak**: after the flow, neither ttyv8 nor ttyv0 has unread input.
 
 Only pids the test started are signalled.  The summary, logs and PNGs go to
@@ -1121,6 +1143,8 @@ the stick.
    by a "graphical" entry in the loader's menu.
 2. **The caller**: `stick/bsd/console` runs `bko-rescue-gui-x` when that
    entry was picked, reboots on 20 and runs the text UI on anything else.
+   Ctrl+C on that console reaches `console` too: it must catch it, as it
+   does around bko-rescue (`trap ':' INT`).
 3. **The keyboard layout under X.**  XKB's names are bko-rescue's own, so X
    needs no table of native names.  It does need bko-rescue to offer the
    Keyboard screen under the pipe on FreeBSD, and a way to ask for a change

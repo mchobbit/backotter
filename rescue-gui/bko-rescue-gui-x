@@ -14,7 +14,8 @@
 # It never reboots and never starts the text UI: its caller does, by the
 # exit code.  20: reboot.  Anything else: the text UI (21: Text console was
 # chosen; 0: the window was closed; 1: X or the skin failed, said on stderr
-# once the console is back; 2: a usage error; 128+N: signal N ended it).
+# once the console is back, or an earlier start still runs; 2: a usage error;
+# 128+N: signal N ended it).
 #
 # Its files are in /var/run/backotter/gui (0700, in RAM on the stick):
 # xorg.conf, Xorg.log, Xorg.out and skin.log stay for a look afterwards;
@@ -218,25 +219,35 @@ sys.exit(main())
 # repaint: when a person comes back to X from another console (Alt+F9).
 # scfb doesn't draw X's screen again by itself: it would stay black but for
 # what changes next.  xrefresh makes every client draw its window anew.
+# Not at once: for about 0.05 s after the switch the kernel still paints X's
+# terminal, black, over it.  So at the next look, and once more a second
+# after the switch, for a slow screen.
+# A switch is seen only by looking, so the looks must come faster than a hand
+# can leave X and come back.  Not xrefresh every few seconds instead: its
+# window covers the skin's for a moment, and could take a click.
 repaint() {
     now=$(vidcontrol -i active <"$CONSOLE" 2>/dev/null) || return 0
-    if [ "$now" = "${X_VT#vt}" ] && [ "$now" != "$shown" ]; then
-        xrefresh </dev/null >>"$DIR/Xorg.out" 2>&1 &
+    if [ "$now" != "${X_VT#vt}" ]; then
+        looks=0
+    elif [ $looks -le 5 ]; then     # looks since X is back
+        case $looks in
+            1 | 5) xrefresh </dev/null >>"$DIR/Xorg.out" 2>&1 & ;;
+        esac
+        looks=$((looks + 1))
     fi
-    shown=$now
 }
 
 # watch_skin: until the skin ends; its exit status in $status.  A skin that
 # outlives X would leave a screen nobody can use: it gets a moment, then TERM.
 watch_skin() {
-    shown=${X_VT#vt}
+    looks=6     # X is on the screen, and drawn
     while alive "$skin"; do
         repaint
         if gone "$xorg"; then
             within "$ORPHAN_SECS" gone "$skin" || kill "$skin" 2>/dev/null
             within "$KILL_SECS" gone "$skin" || break
         fi
-        sleep 1
+        sleep 0.2
     done
     status=1
     gone "$skin" || return 0
@@ -296,6 +307,35 @@ another_runs() {
         ps -ww -o args= -p "$other" | grep -q bko-rescue-gui-x
 }
 
+# left_over: whether programs of an earlier start still run although its
+# launcher doesn't (it was killed); $left says which.  A pid that another
+# program has by now doesn't count.  While a process of the skin's group
+# lives, bko-rescue say, no new process gets the group's number: so if the
+# number names no process, the group is the skin's.
+left_over() {
+    left=
+    pid=$(cat "$DIR/xorg.pid" 2>/dev/null) && [ -n "$pid" ] && runs_with "$pid" "$DIR/xorg.conf" &&
+        left=", Xorg (pid $pid)"
+    if pid=$(cat "$DIR/skin.pid" 2>/dev/null) && [ -n "$pid" ]; then
+        if alive "$pid"; then
+            runs_with "$pid" "$DIR/ready" && left="$left, the skin (pid $pid)"
+        elif group_alive "$pid"; then
+            left="$left, bko-rescue (pid $(pgrep -g "$pid" | tr '\n' ' ' | sed 's/ $//'))"
+        fi
+    fi
+    [ -n "$left" ]
+}
+# runs_with PID WORD: whether that process runs, with WORD in its arguments.
+runs_with() { ps -ww -o args= -p "$1" 2>/dev/null | grep -qF -e "$2"; }
+
+# console_note: for a person who comes back to this console while X runs
+# (Ctrl+Alt+F1).  No prompt waits there, and Ctrl+C ends a restore too.
+console_note() {
+    echo
+    echo "The graphical screen is on Alt+F9.  This console waits until it ends."
+    echo "Ctrl+C here ends it, and a running restore too, and brings the text screens."
+}
+
 main() {
     driver=
     case ${1:-} in
@@ -318,6 +358,14 @@ main() {
         say "already running (pid $other)"
         exit 1
     fi
+    if left_over; then
+        say "an earlier start was cut off, but still running are: ${left#, }"
+        say "nothing was started; the graphical screen may still be on Alt+F9"
+        exit 1
+    fi
+    # No core dumps: every typed secret passes through Xorg too, and it
+    # leaves a core file when it crashes.  The skin and bko-rescue inherit it.
+    ulimit -c 0
     # The mask in a subshell: bko-rescue and what it restores with must not
     # inherit it.
     if ! (umask 077 && mkdir -p "${DIR%/*}" && rm -rf "$DIR" && mkdir "$DIR" "$DIR/xorg.conf.d") ||
@@ -332,6 +380,7 @@ main() {
     trap 'finish 130' INT
     trap 'finish 143' TERM
 
+    console_note
     start_x || finish 1
     dress_root
     start_skin "$@"

@@ -7,7 +7,8 @@
 #
 #   go     a shell script to run (the launcher); then err holds its stderr,
 #          also shown on the screen, and rc its exit code
-#   draw   clear the screen and draw the fixed text again; then drawn is there
+#   draw   clear the screen and draw the fixed text again, and after it what
+#          this file holds; then drawn is there
 #
 # The text never changes, so a picture of the screen taken before a run and
 # one taken after it can be compared.
@@ -26,13 +27,17 @@ draw
 : >$D/drawn
 while :; do
     if [ -e $D/draw ]; then
-        rm -f $D/draw
+        mv $D/draw $D/drawing
         draw
+        cat $D/drawing
         : >$D/drawn
     elif [ -e $D/go ]; then
         mv $D/go $D/going
+        # As stick/bsd/console: Ctrl+C is for the launcher, not for this script.
+        trap : INT
         sh $D/going 2>$D/err
         rc=$?
+        trap - INT
         cat $D/err
         echo $rc >$D/rc.new
         mv $D/rc.new $D/rc

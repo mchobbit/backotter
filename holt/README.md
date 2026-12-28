@@ -370,8 +370,9 @@ native encryption with its key file in each initramfs, in HoltTest1V:
 (the clone as a full copy), takes the passphrase by `--key-file`, rebuilds
 the default one's initramfs, installs no loader and makes both NVRAM
 entries; docs/design/zfsbootmenu.md).  Build it static
-(`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target
-x86_64-unknown-linux-gnu`) to run it on musl systems such as Alpine and Void
+(`RUSTFLAGS="-C target-feature=+crt-static -C llvm-args=-unroll-runtime=false"
+cargo build --release --target x86_64-unknown-linux-gnu`; "Building" says why
+the second flag) to run it on musl systems such as Alpine and Void
 too; on the other systems, build it there
 (`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.95).
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
@@ -1041,8 +1042,14 @@ No dependencies; builds offline with Rust 1.95 or later (rustup's: Debian 13's
 own, 1.85, is too old):
 
 ```
-cargo build --release      # target/release/bko-holt (and bko-recovery-words)
+RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo build --release
+# target/release/bko-holt (and bko-recovery-words)
 ```
+
+Don't leave that flag out: Rust before 1.100.0 has a fault that can silently
+make a wrong program (Rust issue 164297), and the flag stops it.  Our build
+scripts add it themselves.  All about it, and when it may go:
+`docs/rust-fault-164297.md`.
 
 The shipped Linux binary is built on Chopin by
 `testvm/holttest1d/build-holt.sh linux` with rustup's 1.95.0, named in

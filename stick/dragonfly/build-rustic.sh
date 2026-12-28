@@ -63,6 +63,11 @@ REPO=https://github.com/mchobbit/rustic
 # rustc 1.101.0-nightly (92b5b8c87 2026-10-29)
 TOOLCHAIN=${RUST_TOOLCHAIN:-nightly-2026-10-31}
 TARGET=x86_64-unknown-dragonfly
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+# (Its nightly calls itself 1.101.0 and has the fault all the same.)
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 VM=dragonfly6
 die() { echo "build-rustic: $*" >&2; exit 1; }
 start_all=$SECONDS
@@ -258,7 +263,7 @@ export "CARGO_TARGET_${t^^}_LINKER=$CACHE/bin/dfly-cc" "CC_$t=$CACHE/bin/dfly-cc
     "CXX_$t=$CACHE/bin/dfly-c++" "AR_$t=$ar" CARGO_TARGET_DIR=$CACHE/target
 # Default features, not "release" (which adds self-update); see the fork's
 # build-backotter.sh.  The release profile is the fork's own.
-(cd "$CACHE/src/rustic" && env -u PROJECT_VERSION nice "$rustup" run "$TOOLCHAIN" cargo build \
+(cd "$CACHE/src/rustic" && env -u PROJECT_VERSION RUSTFLAGS="$UNROLL_FIX" nice "$rustup" run "$TOOLCHAIN" cargo build \
     --release --locked -Zbuild-std=std,panic_abort --target "$TARGET" 2>&1 |
     grep -v '^ *\(Compiling\|Downloaded\|Downloading\)'; exit "${PIPESTATUS[0]}")
 echo "Built in $((SECONDS - start)) s"
@@ -274,6 +279,6 @@ cp "$bin" "$BKO_BIN/dragonfly/rustic-bko.part"
 chmod 755 "$BKO_BIN/dragonfly/rustic-bko.part"
 mv "$BKO_BIN/dragonfly/rustic-bko.part" "$BKO_BIN/dragonfly/rustic-bko"
 printf '%s\nrustic_core %s\n%s, cross-compiled for %s with the sysroot of %s\n' \
-    "$commit" "$core" "$rustc_version" "$TARGET" "$VM" >"$BKO_BIN/dragonfly/rustic-commit"
+    "$commit" "$core" "$rustc_version $UNROLL_FIX" "$TARGET" "$VM" >"$BKO_BIN/dragonfly/rustic-commit"
 ls -l "$BKO_BIN/dragonfly/rustic-bko"
 echo "Done in $((SECONDS - start_all)) s"

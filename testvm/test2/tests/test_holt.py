@@ -2509,7 +2509,7 @@ class BuildHoltHaikuFloor(unittest.TestCase):
                                env=dict(os.environ, PLATFORM=plat), timeout=10)
             self.assertEqual((p.returncode, p.stdout), (0, want), plat)
         for d in ("/tmp/rescue/rescue", "/tmp/holt"):
-            self.assertIn(f"cd {d} && cargo build --release --offline$no_floor 2>&1", text)
+            self.assertIn(f"cd {d} && env RUSTFLAGS='$UNROLL_FIX' cargo build --release --offline$no_floor 2>&1", text)
 
 
 # --- build-holt.sh: illumos's VM build needs no libgcc_s ------------------------------------------

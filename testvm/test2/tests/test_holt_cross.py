@@ -740,6 +740,9 @@ class HoltCrossTier3(unittest.TestCase):
         with open(probe) as f:
             tc, flags, args, got_boot = f.read().split("\n")[:4]
         self.assertEqual(got_boot, boot, "-Z on the stable toolchain (tier 3 alone)")
+        fix = "-C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/rust-fault-164297.md)
+        self.assertTrue(flags.endswith(" " + fix), flags)
+        self.assertEqual(jload_file(info)["rustc"], "rustc 1.95.0 (fake) " + fix)
         return tc, flags, args, jload_file(info), tmp
 
     def test_openbsd(self):

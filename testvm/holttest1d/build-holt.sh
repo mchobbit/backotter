@@ -39,7 +39,7 @@
 # /bkoscratch/holttest1d/build-holt-PLATFORM/.  HOLT_SRC,
 # HOLT_OUT and HOLT_LOGS override where the tree comes from, the binary goes
 # (DIR/bko-holt) and the log goes; HOLT_INFO=FILE gets a JSON object about
-# the build (platform, sha256, rustc, host, time).  The guest's vm-run is
+# the build (platform, sha256, rustc and its flag UNROLL_FIX, host, time).  The guest's vm-run is
 # this copy's (the vm-lib.sh beside this script's testvm/).  With a test's
 # T2_HOST_ROOT (set, and not /bkoscratch/test2) it needs HOLT_OUT and
 # HOLT_LOGS, and refuses (exit 2) any of HOLT_OUT, HOLT_LOGS and HOLT_INFO's
@@ -105,7 +105,7 @@
 # Beside the binary go its two records, which stick/img-refresh-rescue.sh
 # holds a refresh to.  bko-rescue.built: commit= (the built tree's
 # rescue/COMMIT, which `git archive COMMIT` fills in; "unknown" for a checkout
-# or its rsync copy), sha256= and tests=.  bko-rescue.code, one line, "CODE
+# or its rsync copy), sha256=, tests= and rust= (rustc and UNROLL_FIX).  bko-rescue.code, one line, "CODE
 # SHA256": the digest of the sources it was built from (t2lib/keys.py's
 # rescue_code, taken of the tree itself, so no commit handed in is trusted and
 # an edit shows) and the binary's own; production's set takes a build only when
@@ -136,9 +136,9 @@
 # --reserved's WEAR_TAG is backup:RUN:build-PLATFORM.
 #
 # What it was built from goes beside it, HOLT_OUT/bko-backup.build, and
-# beside linux-arm64's bko-holt, HOLT_OUT/bko-holt.build: three lines,
-# "sha256 HEX" (the binary's), "commit HEX" (40 hex, or none) and "version
-# V".  img-refresh-backup.sh and img-refresh-holt.sh (linux-arm64, which
+# beside linux-arm64's bko-holt, HOLT_OUT/bko-holt.build: four lines,
+# "sha256 HEX" (the binary's), "commit HEX" (40 hex, or none), "version
+# V" and "rust" (rustc's version and the flag UNROLL_FIX).  img-refresh-backup.sh and img-refresh-holt.sh (linux-arm64, which
 # HoltTest2 doesn't build) take no binary without it, with another sum or of
 # another commit: such a binary is copied between hosts by hand, and its
 # name says nothing of its source.  The commit is the tree's own word, a
@@ -166,6 +166,11 @@
 # What a guest is meant to read goes to it by a pipe or a file, as below.
 set -euo pipefail
 exec </dev/null
+
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 
 WORK=/home/m/backotter-work
 HERE=$(dirname "$(realpath "$0")")
@@ -389,12 +394,12 @@ print(json.dumps(d))' \
         "$1" "$2" "$3" "$SRC" "$OUT/$BIN" "$CRATE" ${4:+"$4"} >"$HOLT_INFO.part" && mv -f "$HOLT_INFO.part" "$HOLT_INFO"
 }
 # bko-rescue's record, after the binary has landed: COMMIT (the built tree's
-# rescue/COMMIT), TESTS ("ok N", FAIL or none) and the SHA256 of the binary
-# this build made, not of what another build may have put in OUT since.
+# rescue/COMMIT), TESTS ("ok N", FAIL or none), the SHA256 of the binary
+# this build made, not of what another build may have put in OUT since, and rv.
 built() {
     local c=$1
     [[ $c =~ ^[0-9a-f]{40}$ ]] || c=unknown
-    printf '%s\n' "commit=$c" "sha256=$3" "tests=$2" >"$OUT/$BIN.built.part"
+    printf '%s\n' "commit=$c" "sha256=$3" "tests=$2" "rust=$rv" >"$OUT/$BIN.built.part"
     mv -f "$OUT/$BIN.built.part" "$OUT/$BIN.built"
     echo "build-holt: $OUT/$BIN: commit $c, tests $2"
 }
@@ -410,7 +415,7 @@ abi_verdict() {
 }
 
 # FILE.build, beside FILE (the header): its sum, its tree's commit, its
-# VERSION.  Gone before FILE changes (drop_build) and back after, so it never
+# VERSION, rv.  Gone before FILE changes (drop_build) and back after, so it never
 # speaks for another binary.
 drop_build() { rm -f "$OUT/$BIN.build"; }
 write_build() {  # VERSION
@@ -421,7 +426,7 @@ write_build() {  # VERSION
         echo "build-holt: no commit in $top/COMMIT: $OUT/$BIN.build says none, and no refresh script takes this binary" >&2
         c=none
     fi
-    printf 'sha256 %s\ncommit %s\nversion %s\n' "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$c" "$1" >"$OUT/$BIN.build.part" &&
+    printf 'sha256 %s\ncommit %s\nversion %s\nrust %s\n' "$(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" "$c" "$1" "$rv" >"$OUT/$BIN.build.part" &&
         mv -f "$OUT/$BIN.build.part" "$OUT/$BIN.build"
 }
 
@@ -507,13 +512,13 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         [[ $CRATE != mondo ]] || rm -rf "$TMPDIR/mondo-target"
         code=
         [[ $CRATE != rescue || -e $TMPDIR/rescue-target ]] || code=$(rescue_code "$tree") || code=
-        rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)
+        rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)" $UNROLL_FIX"
         echo "$rv"
         drop_last
         ((${#job[@]} == 0)) || job+=(env HOME="$HOME" PATH="$PATH"
             ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"}
             ${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"} ${RUSTUP_AUTO_INSTALL:+RUSTUP_AUTO_INSTALL="$RUSTUP_AUTO_INSTALL"})
-        if ! (cd "$tree/$CRATE" && ${job[@]+"${job[@]}"} env RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR="$TMPDIR/$CRATE-target" \
+        if ! (cd "$tree/$CRATE" && ${job[@]+"${job[@]}"} env RUSTFLAGS="-C target-feature=+crt-static $UNROLL_FIX" CARGO_TARGET_DIR="$TMPDIR/$CRATE-target" \
                 "$cargo" build --release --offline --target $t) >"$LOGS/build.log" 2>&1; then
             grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
             exit 1
@@ -559,14 +564,14 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
     tree=$TMPDIR/holt-src
     rm -rf "$tree"; mkdir -p "$tree"
     tar -C "$SRC" -cf - Cargo.toml Cargo.lock LICENSE src tests | tar -C "$tree" -xf -
-    rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)
+    rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)" $UNROLL_FIX"
     echo "$rv"
     # In the host's job_slice (none: as it is), with the environment the
     # build needs (the prefix's setpriv --reset-env clears it).
     ((${#job[@]} == 0)) || job+=(env HOME="$HOME" PATH="$PATH"
         ${RUSTUP_HOME:+RUSTUP_HOME="$RUSTUP_HOME"} ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"}
         ${RUSTUP_TOOLCHAIN:+RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN"} ${RUSTUP_AUTO_INSTALL:+RUSTUP_AUTO_INSTALL="$RUSTUP_AUTO_INSTALL"})
-    if ! (cd "$tree" && ${job[@]+"${job[@]}"} env RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR="$TMPDIR/holt-target" \
+    if ! (cd "$tree" && ${job[@]+"${job[@]}"} env RUSTFLAGS="-C target-feature=+crt-static $UNROLL_FIX" CARGO_TARGET_DIR="$TMPDIR/holt-target" \
             "$cargo" build --release --offline --target $t) >"$LOGS/build.log" 2>&1; then
         grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
         exit 1
@@ -690,7 +695,7 @@ if ! vm_ssh "$env; command -v cargo && command -v cc" >/dev/null 2>&1; then
         done
     fi
 fi
-rv=$(vm_ssh "$env; rustc --version")
+rv=$(vm_ssh "$env; rustc --version")" $UNROLL_FIX"
 echo "$rv"
 if [[ $CRATE == rescue ]]; then
     # In /tmp/rescue, the repo-shaped tree; --keep keeps its rescue/target, but not under a
@@ -705,7 +710,7 @@ if [[ $CRATE == rescue ]]; then
     tar -C "$SRC" --exclude=rescue/target -czf - rescue holt/src/json.rs | T=600 vm_ssh "$clean && cd /tmp/rescue && gzip -dc | tar -xf -"
     [[ -z $code || $(rescue_code "$SRC") == "$code" ]] ||
         { echo "build-holt: $SRC changed while it was copied into the guest: build again" >&2; exit 1; }
-    if ! T=3600 vm_ssh "$env; cd /tmp/rescue/rescue && cargo build --release --offline$no_floor 2>&1" >"$LOGS/build.log"; then
+    if ! T=3600 vm_ssh "$env; cd /tmp/rescue/rescue && env RUSTFLAGS='$UNROLL_FIX' cargo build --release --offline$no_floor 2>&1" >"$LOGS/build.log"; then
         grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
         exit 1
     fi
@@ -731,7 +736,7 @@ fi
 clean='rm -rf /tmp/holt && mkdir /tmp/holt'
 [[ $keep == yes ]] && clean='mkdir -p /tmp/holt && rm -rf /tmp/holt/src /tmp/holt/tests'
 tar -C "$SRC" -czf - Cargo.toml Cargo.lock LICENSE src tests | T=600 vm_ssh "$clean && cd /tmp/holt && gzip -dc | tar -xf -"
-if ! T=3600 vm_ssh "$env; cd /tmp/holt && cargo build --release --offline$no_floor 2>&1" >"$LOGS/build.log"; then
+if ! T=3600 vm_ssh "$env; cd /tmp/holt && env RUSTFLAGS='$UNROLL_FIX' cargo build --release --offline$no_floor 2>&1" >"$LOGS/build.log"; then
     grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
     exit 1
 fi

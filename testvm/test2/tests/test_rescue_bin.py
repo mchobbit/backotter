@@ -971,7 +971,8 @@ esac
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             binary = rd(os.path.join(self.out, "bko-rescue"))
             self.assertIn(f"# {commit}\n", binary)
-            self.assertEqual(self.record(), {"commit": commit, "sha256": sha(binary), "tests": "ok 486"})
+            self.assertEqual(self.record(), {"commit": commit, "sha256": sha(binary), "tests": "ok 486",
+                                             "rust": "unknown -C llvm-args=-unroll-runtime=false"})
 
     def test_the_sum_is_this_builds_own(self):
         # Another build into the same HOLT_OUT lands during the tests: this record is not its.

@@ -67,7 +67,7 @@
 # any path (the same device and inode, as build-holt.sh checks): exit 2.
 # Default CACHE/out/cross/PLATFORM.  HOLT_LOGS (default
 # CACHE/logs/PLATFORM): build.log, the sysroot guest's logs.  HOLT_INFO=FILE
-# gets build-holt.sh's JSON (platform, sha256, rustc, host, time, src, out)
+# gets build-holt.sh's JSON (platform, sha256, rustc with UNROLL_FIX, host, time, src, out)
 # and kind "cross", build (the build kind), toolchain, tier, target, sysroot,
 # sysroot_guest, sysroot_image, clang and lld (their --version lines: the
 # linker is not in the kind).  HOLT_SRC: the holt tree (default
@@ -93,6 +93,10 @@ WORK=${BKO_WORK:-/home/m/backotter-work}
 HERE=$(dirname "$(realpath "$0")")
 CACHE=${HOLT_CROSS_CACHE:-$WORK/holt-cross}
 die() { echo "holt-cross: $*" >&2; exit "${2:-1}"; }
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 
 plat_vars() {  # PLATFORM: TARGET CTARGET VM TIER TC, or exit 2
     TIER=2
@@ -200,7 +204,7 @@ if [[ $mode != kind ]] && ! have_std; then
     fi
     exec {rlk}>&-
 fi
-rustc_version=$("$rustup" run "$TC" rustc --version)
+rustc_version=$("$rustup" run "$TC" rustc --version)" $UNROLL_FIX"
 
 # --- The sysroot ---------------------------------------------------------------------------
 sysroot=$CACHE/sysroot/$VM
@@ -462,7 +466,7 @@ if [[ $mode == tests ]]; then
     rm -rf "$TMPDIR/e2"; mkdir -p "$tree" "$TMPDIR/e2/docs/design"
     tar -C "$SRC" --exclude=./target -cf - . | tar -C "$tree" -xf -   # (the tests read README.md too)
     [[ ! -f $SRC/../docs/design/holt-json.md ]] || cp "$SRC/../docs/design/holt-json.md" "$TMPDIR/e2/docs/design/"
-    if ! (cd "$tree" && RUSTFLAGS="${flags[*]}" CARGO_TARGET_DIR=$TMPDIR/e2-target "$cargo" test --no-run $offline --locked \
+    if ! (cd "$tree" && RUSTFLAGS="${flags[*]} $UNROLL_FIX" CARGO_TARGET_DIR=$TMPDIR/e2-target "$cargo" test --no-run $offline --locked \
             "${zstd[@]}" --target "$TARGET" --message-format=json-render-diagnostics) >"$LOGS/tests.json" 2>"$LOGS/tests.log"; then
         grep -E "^(error|warning)" -A 6 "$LOGS/tests.log" | head -80 >&2
         exit 1
@@ -483,7 +487,7 @@ tree=$TMPDIR/holt-src
 rm -rf "$tree"; mkdir -p "$tree"
 tar -C "$SRC" -cf - Cargo.toml Cargo.lock LICENSE src tests | tar -C "$tree" -xf -
 echo "$rustc_version, $clang_version, $KIND"
-if ! (cd "$tree" && RUSTFLAGS="--remap-path-prefix=$tree=/holt${flags[*]:+ ${flags[*]}}" CARGO_TARGET_DIR=$TMPDIR/holt-target \
+if ! (cd "$tree" && RUSTFLAGS="--remap-path-prefix=$tree=/holt${flags[*]:+ ${flags[*]}} $UNROLL_FIX" CARGO_TARGET_DIR=$TMPDIR/holt-target \
         nice "$cargo" build --release $offline --locked "${zstd[@]}" --bin bko-holt --target "$TARGET") >"$LOGS/build.log" 2>&1; then
     grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
     exit 1

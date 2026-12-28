@@ -27,6 +27,9 @@ import sys
 from . import OG2_DIR, Og2Error, expand, sha256_hex
 
 STABLE = "1.95.0"                         # §7.2: every stable og2 build (og2-fuzz, plants/check-local.sh too)
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX = "-C llvm-args=-unroll-runtime=false"
 BUILD_TIMEOUT_S = 3600
 RUN_TIMEOUT_S = 300
 

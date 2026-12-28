@@ -1583,6 +1583,17 @@ omnios_copies() {  # NAME: bin/omnios/NAME (and commit, digest) = bin/illumos's
     [[ -f $rows/$1-illumos.files ]] && sed 's|^illumos/|omnios/|' "$rows/$1-illumos.files" >"$rows/$1-omnios.files"
     true
 }
+# Rust issue 164297 (docs/rust-fault-164297.md): the flag that rustic's build-backotter.sh gives
+# every build, and prints; built_flags looks for it.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+# built_flags LOG TARGET: the RUSTFLAGS that build-backotter.sh said it gave TARGET, for
+# rustic-commit; refused when it named none, or none with UNROLL_FIX (a rustic from before it).
+built_flags() {
+    local f; f=$(sed -n "s/^RUSTFLAGS for $2: //p" "$1" | tail -n 1)
+    [[ " $f " == *" $UNROLL_FIX "* ]] ||
+        { echo "$1 has no line \"RUSTFLAGS for $2:\" with $UNROLL_FIX (Rust issue 164297, docs/rust-fault-164297.md): this rustic's build-backotter.sh is too old"; return 1; }
+    echo "$f"
+}
 # [linux|linux-arm64]: Linux's rustic-bko, into BIN (a check's: CHK).  linux
 # (the default) builds x86_64-unknown-linux-musl with build-backotter.sh as
 # it is; linux-arm64 aarch64-unknown-linux-musl through cargo-zigbuild
@@ -1591,7 +1602,7 @@ omnios_copies() {  # NAME: bin/omnios/NAME (and commit, digest) = bin/illumos's
 # caches in CACHE, the tree's and CARGO_HOME's paths remapped, and C's
 # __DATE__ and __TIME__ fixed (mimalloc prints them).
 build_linux() {
-    local os=${1:-linux} t0=$SECONDS d out inputs pe t tree why zt="" real="" ch zd m remap="" cmap="" zv=""
+    local os=${1:-linux} t0=$SECONDS d out inputs pe t tree why zt="" real="" ch zd m remap="" cmap="" zv="" flags
     # C's build time, which mimalloc prints (__DATE__, __TIME__), fixed: the
     # same on every host and in every round, whatever the trees' warmth.
     local cfix='-Wno-builtin-macro-redefined -D__DATE__="Nov-14-2026" -D__TIME__="00:00:00"'
@@ -1658,12 +1669,17 @@ build_linux() {
         row rustic-bko "$os" FAILED $((SECONDS - t0))
         return 1
     fi
+    if ! flags=$(built_flags "$LOGS/build-rustic-$os.log" "$t"); then
+        log "rustic-bko $os: $flags"
+        row rustic-bko "$os" FAILED $((SECONDS - t0))
+        return 1
+    fi
     out=$(grep "^dist/rustic-backotter-.*-$t\$" "$LOGS/build-rustic-$os.log" | tail -n 1)
     mkdir -p "$BIN/$os"
     cp "$tree/rustic/$out" "$BIN/$os/rustic-bko.part" && chmod 755 "$BIN/$os/rustic-bko.part" &&
         mv "$BIN/$os/rustic-bko.part" "$BIN/$os/rustic-bko" || { row rustic-bko "$os" FAILED 0; return 1; }
     printf '%s (local, unpushed, from %s/rustic)\nrustic_core %s (local, unpushed, from %s/rustic_core)\n%s, built with build-backotter.sh on %s in %s%s\n' \
-        "${RUSTIC_COMMIT:-unknown}" "$SRC" "${RUSTIC_CORE_COMMIT:-unknown}" "$SRC" "$(rustc --version)" "$host" "$tree" \
+        "${RUSTIC_COMMIT:-unknown}" "$SRC" "${RUSTIC_CORE_COMMIT:-unknown}" "$SRC" "$(rustc --version) $flags" "$host" "$tree" \
         "$([[ -n $zt ]] && echo ", through cargo-zigbuild ($zv)")$([[ $profile == fast ]] && echo ' (BKO_PROFILE=fast: no LTO, 16 codegen units)')" >"$BIN/$os/rustic-commit"
     keep "rustic-$os" "$d" "$os" rustic-bko "$inputs"
     row rustic-bko "$os" built $((SECONDS - t0)) "$d"

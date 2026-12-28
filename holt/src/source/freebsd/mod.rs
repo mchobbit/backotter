@@ -1351,21 +1351,45 @@ impl<'a> Opener<'a> {
                 "its first boot program reads {f}, which names something to start ({w})"
             ));
         }
-        // What the loader has set before it reads its files: from the root
-        // pool's label, and by one of the PC's EFI partitions.
-        let pool = self.loader_store(root);
-        let mut before: Vec<(String, Vec<(String, String)>)> = vec![(String::new(), pool.clone())];
+        if let Some(text) = self.tree.read("/.mount.conf") {
+            match self.mount_conf(root, &text) {
+                Ok(None) => {}
+                Ok(Some(l)) => {
+                    return refuse(
+                        "root_elsewhere",
+                        format!(
+                            "this PC's kernel goes on from {} to another root ({l} in its /.mount.conf): this version backs up only a PC that stays with the first",
+                            root.says()
+                        ),
+                    );
+                }
+                Err(why) => return unsure(&why),
+            }
+        }
+        // What the loader has set before it reads its files: the device it
+        // came from, what the root pool's label has, and what `LOADER_ENV`
+        // sets on one of the PC's EFI partitions.
+        let own = match root {
+            Root::Zfs(ds) => format!("zfs:{ds}:"),
+            Root::Ufs(p) => format!("ufs:/dev/{p}"),
+        };
+        let mut first: Vars = vec![("currdev".into(), own.clone()), ("loaddev".into(), own)];
+        first.extend(self.loader_store(root));
+        let mut before = vec![(String::new(), Vec::new())];
         for (dev, env) in self.loader_envs()? {
-            let all = pool.iter().cloned().chain(env).collect();
-            before.push((format!(", or {LOADER_ENV} on {dev}"), all));
+            before.push((format!(", or {LOADER_ENV} on {dev}"), env));
         }
         let mut next = None;
-        for (by, first) in before {
-            let loader = loaderconf::read(&self.tree, &first);
+        for (by, env) in before {
+            let all: Vars = first.iter().chain(&env).cloned().collect();
+            let loader = loaderconf::read(&self.tree, &all);
             if let Some(why) = loader.unsure.first() {
                 return unsure(why);
             }
-            let other = match self.elsewhere(root, &loader) {
+            let other = match self
+                .other_boot(root, &env)
+                .and_then(|o| o.map_or_else(|| self.elsewhere(root, &loader), |o| Ok(Some(o))))
+            {
                 Ok(o) => o,
                 Err(why) => return unsure(&why),
             };
@@ -1421,22 +1445,97 @@ impl<'a> Opener<'a> {
     }
 
     /// The variable by which LOADER starts another system than the one at
-    /// ROOT, and its value.  `rootdev` and `currdev` are in the loader's own
-    /// words: `zfs:DATASET:`, or `disk0p2:`, whose number can't be told here.
+    /// ROOT, and its value: `vfs.root.mountfrom`; without that, the loader
+    /// takes the root from its own `rootdev` or `currdev`.  (`uefi_rootdev`
+    /// counts only before its files are read: `other_boot`.)
     fn elsewhere(
         &self,
         root: &Root,
         loader: &loaderconf::Loader,
     ) -> Result<Option<(&'static str, String)>, String> {
-        for k in ["vfs.root.mountfrom", "rootdev", "currdev", "uefi_rootdev"] {
-            let Some(v) = loader.get(k)? else { continue };
-            let same = match (root, v.split_once(':')) {
-                (Root::Zfs(ds), Some(("zfs", d))) => d.trim_end_matches(':') == ds,
-                (Root::Ufs(p), Some(("ufs", d))) => self.dev_of(d).as_ref() == Some(p),
-                _ => false,
-            };
-            if !same {
+        let from = "vfs.root.mountfrom";
+        if let Some(v) = loader.get(from)? {
+            return Ok((!self.names_root(root, &v)).then_some((from, v)));
+        }
+        for k in ["rootdev", "currdev"] {
+            if let Some(v) = loader.get(k)?
+                && !self.is_device(root, k, &v)?
+            {
                 return Ok(Some((k, v)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The variable of `LOADER_ENV`'s ENV that makes the loader read its files
+    /// from another place than ROOT, and its value.
+    fn other_boot(
+        &self,
+        root: &Root,
+        env: &[(String, String)],
+    ) -> Result<Option<(&'static str, String)>, String> {
+        for k in ["rootdev", "currdev", "uefi_rootdev"] {
+            if let Some((_, v)) = env.iter().rfind(|(n, _)| n == k)
+                && !self.is_device(root, k, v)?
+            {
+                return Ok(Some((k, v.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether V, as `vfs.root.mountfrom` has it, is ROOT.
+    fn names_root(&self, root: &Root, v: &str) -> bool {
+        match (root, v.split_once(':')) {
+            (Root::Zfs(ds), Some(("zfs", d))) => d.trim_end_matches(':') == ds,
+            (Root::Ufs(p), Some(("ufs", d))) => self.dev_of(d).as_ref() == Some(p),
+            _ => false,
+        }
+    }
+
+    /// Whether V, the loader's variable K, is the device that ROOT is on, in
+    /// the loader's words: `zfs:DATASET:`, or `disk0p2:`.  Err: that can't be
+    /// told.  The loader numbers the disks itself, so that only a PC with one
+    /// disk says which one is meant.
+    fn is_device(&self, root: &Root, k: &str, v: &str) -> Result<bool, String> {
+        if k == "uefi_rootdev" {
+            return Err(format!("its loader is told to start {v} ({k})"));
+        }
+        let (Root::Ufs(p), Some(d)) = (root, v.strip_prefix("disk")) else {
+            return Ok(self.names_root(root, v));
+        };
+        let d = d.trim_end_matches(':');
+        let (n, part) = d.split_at(d.find(|c: char| !c.is_ascii_digit()).unwrap_or(d.len()));
+        let unsure = Err(format!(
+            "its loader is told to start {v} ({k}), and which disk or partition that is can't be told here"
+        ));
+        let [disk] = &self.internal[..] else {
+            return unsure;
+        };
+        match p.strip_prefix(disk.as_str()) {
+            _ if part.is_empty() => unsure,
+            Some(own) if own == part => {
+                if n == "0" {
+                    Ok(true)
+                } else {
+                    unsure
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The line of /.mount.conf's TEXT that names another root than ROOT.  The
+    /// kernel reads that file in the root it has mounted, and goes on to the
+    /// first of its lines that it can mount (vfs_mountroot.c).
+    fn mount_conf(&self, root: &Root, text: &str) -> Result<Option<String>, String> {
+        for l in text.lines().map(str::trim) {
+            let word = l.split_whitespace().next().unwrap_or("#");
+            if word == ".ask" {
+                return Err("its /.mount.conf has the kernel ask for the root (.ask)".into());
+            }
+            if !word.starts_with(['#', '.']) && !self.names_root(root, word) {
+                return Ok(Some(l.to_string()));
             }
         }
         Ok(None)
@@ -1444,7 +1543,7 @@ impl<'a> Opener<'a> {
 
     /// The loader's variables that the label of ROOT's pool has: nextboot(8)
     /// puts its switch there, as the loader can't write to ZFS.
-    fn loader_store(&self, root: &Root) -> Vec<(String, String)> {
+    fn loader_store(&self, root: &Root) -> Vars {
         let Root::Zfs(ds) = root else {
             return Vec::new();
         };
@@ -1458,7 +1557,7 @@ impl<'a> Opener<'a> {
     }
 
     /// What `LOADER_ENV` sets, for each EFI partition of the PC with one.
-    fn loader_envs(&mut self) -> R<Vec<(String, Vec<(String, String)>)>> {
+    fn loader_envs(&mut self) -> R<Vec<(String, Vars)>> {
         let fat = |p: &&Found| p.contents.iter().any(|c| c.kind == "vfat");
         let efi = |p: &&Found| {
             p.field("type")
@@ -2004,6 +2103,9 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 }
+
+/// Variables of the loader: names and values.
+type Vars = Vec<(String, String)>;
 
 /// Where loader.efi finds variables of its own, on the EFI partition.
 const LOADER_ENV: &str = "/efi/freebsd/loader.env";

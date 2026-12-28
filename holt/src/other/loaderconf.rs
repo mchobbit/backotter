@@ -26,8 +26,45 @@ const LISTS: [&str; 5] = [
     "nextboot_conf",
     "product_vars",
 ];
-/// The loader's commands (`exec="..."`) that change none of its variables.
-const HARMLESS: [&str; 4] = ["echo", "load", "unload", "more"];
+/// The variables that say where the root is.
+pub(crate) const ROOTS: [&str; 4] = ["vfs.root.mountfrom", "rootdev", "currdev", "uefi_rootdev"];
+/// The loader's commands that neither change its variables nor choose what
+/// starts (loader.efi(8), loader_simp(8)); `set` and `unset` are told apart.
+const HARMLESS: [&str; 33] = [
+    "?",
+    "autoboot",
+    "bcachestat",
+    "biosmem",
+    "crc",
+    "disable-module",
+    "echo",
+    "efi-autoresizecons",
+    "enable-module",
+    "gop",
+    "heap",
+    "help",
+    "load",
+    "ls",
+    "lsdev",
+    "lsefi",
+    "lsmod",
+    "lszfs",
+    "map-vdisk",
+    "memmap",
+    "mode",
+    "more",
+    "pcibios",
+    "pciroots",
+    "pnpautoload",
+    "pnpload",
+    "pnpmatch",
+    "pnpscan",
+    "show",
+    "smap",
+    "staging_slop",
+    "toggle-module",
+    "unload",
+];
 
 /// The loader's variables after its files are read.
 pub(crate) struct Loader {
@@ -48,6 +85,8 @@ struct Reading<'a> {
     last: Option<&'a str>,
     /// Those of the directories.
     in_dirs: Vec<String>,
+    /// The variables when `autoboot` started the PC, and what said so.
+    started: Option<(String, Env)>,
 }
 
 /// L as config.lua's patterns take it: `name="value"` or `name=word`, and
@@ -110,11 +149,7 @@ impl Reading<'_> {
     fn parse(&mut self, file: &str, text: &str) {
         for (k, v) in text.lines().filter_map(assignment) {
             if k == "exec" {
-                let cmd = v.split_whitespace().next().unwrap_or("");
-                if !HARMLESS.contains(&cmd) {
-                    self.unsure
-                        .insert(format!("{file} runs a command of the loader ({v})"));
-                }
+                self.command(file, v);
                 continue;
             }
             let set = self.value(v);
@@ -125,6 +160,58 @@ impl Reading<'_> {
             }
             self.env
                 .insert(k.to_string(), set.unwrap_or_else(|| v.to_string()));
+        }
+    }
+
+    /// The command C of the loader, which BY has.
+    fn command(&mut self, by: &str, c: &str) {
+        let mut words = c.split_whitespace();
+        let cmd = words.next().unwrap_or("");
+        let (k, v) = words
+            .next()
+            .map_or(("", ""), |w| w.split_once('=').unwrap_or((w, "")));
+        let sure = match cmd {
+            // (`"` and `'` can make one word of several.)
+            "set" | "unset" => {
+                let plain = !k.contains(['$', '\\', '\'', '"']);
+                plain && !ROOTS.contains(&k) && !LISTS.contains(&k)
+            }
+            _ => cmd.is_empty() || HARMLESS.contains(&cmd),
+        };
+        if !sure {
+            self.unsure
+                .insert(format!("{by} runs a command of the loader ({c})"));
+        } else if cmd.ends_with("set") {
+            let v = self.value(v).unwrap_or_else(|| v.to_string());
+            self.env.insert(k.to_string(), v);
+        } else if cmd == "autoboot" && self.started.is_none() {
+            self.started = Some((by.to_string(), self.env.clone()));
+        }
+    }
+
+    /// The commands that go with the loading of a module, NAME_before,
+    /// NAME_after and NAME_error: run once all files are read, if
+    /// NAME_load is yes.
+    fn modules(&mut self) {
+        let on = |(k, v): (&String, &String)| {
+            let name = k.strip_suffix("_load")?;
+            v.eq_ignore_ascii_case("yes").then(|| name.to_string())
+        };
+        let names: Vec<String> = self.env.iter().filter_map(on).collect();
+        for name in names {
+            for when in ["before", "error", "after"] {
+                let k = format!("{name}_{when}");
+                if let Some(c) = self.env.get(&k).cloned() {
+                    self.command(&k, &c);
+                }
+            }
+        }
+        if let Some((by, then)) = &self.started
+            && ROOTS.iter().any(|k| then.get(*k) != self.env.get(*k))
+        {
+            self.unsure.insert(format!(
+                "{by} starts it (autoboot) before all of the loader's files are read"
+            ));
         }
     }
 
@@ -183,6 +270,7 @@ impl Reading<'_> {
             self.in_dirs.append(&mut files);
         }
         self.listed("local_loader_conf_files");
+        self.modules();
     }
 
     /// The directories of this PC's model: `product_vars` names variables
@@ -222,6 +310,7 @@ pub(crate) fn read(sys: &Sys, first: &[(String, String)]) -> Loader {
             unsure: BTreeSet::new(),
             last,
             in_dirs: Vec::new(),
+            started: None,
         };
         r.all();
         (r.env, r.unsure, r.in_dirs)
@@ -280,8 +369,10 @@ impl Loader {
             unsure: BTreeSet::new(),
             last: None,
             in_dirs: Vec::new(),
+            started: None,
         };
         r.parse(&file, &text);
+        r.modules();
         Some(Self {
             ends: vec![r.env],
             unsure: r.unsure,
@@ -366,6 +457,27 @@ mod tests {
         for (text, what) in [
             ("exec=\"set rootdev=disk1p2\"\n", "set rootdev=disk1p2"),
             (
+                "exec=\"set loader_conf_files=/boot/x\"\n",
+                "set loader_conf_files=/boot/x",
+            ),
+            ("exec=\"include /boot/x\"\n", "include /boot/x"),
+            (
+                "exec=\"autoboot 3\"\nvfs.root.mountfrom=\"zfs:a\"\n",
+                "/boot/loader.conf starts it (autoboot)",
+            ),
+            (
+                "a_before=\"set currdev=disk1p2\"\na_load=\"YES\"\n",
+                "a_before runs a command of the loader (set currdev=disk1p2)",
+            ),
+            (
+                "a_load=\"yes\"\na_after=\"set currdev=disk1p2\"\n",
+                "a_after runs",
+            ),
+            (
+                "a_load=\"YES\"\na_error=\"boot other\"\n",
+                "a_error runs a command of the loader (boot other)",
+            ),
+            (
                 "loader_conf_files=\"/boot/x.lua\"\n",
                 "/boot/x.lua is a program",
             ),
@@ -387,6 +499,17 @@ mod tests {
             assert_eq!(l.unsure.len(), 1, "{:?}", l.unsure);
             assert!(l.unsure.iter().all(|u| u.contains(what)), "{:?}", l.unsure);
         }
+        // Commands that choose nothing, and those of a module that stays out.
+        let text = "exec=\"set hw.foo=1\"\nexec=\"autoboot 3\"\nexec=\"lsdev\"\nexec=\"unset hw.bar\"\na_load=\"YES\"\na_before=\"set b=2\"\nc_load=\"NO\"\nc_before=\"set currdev=disk1p2\"\n";
+        let (_t, sys) = with(
+            "loader-exec",
+            "",
+            &[(DEFAULTS, REAL), ("/boot/loader.conf", text)],
+        );
+        let l = read(&sys, &[]);
+        assert_eq!(l.unsure.len(), 0, "{:?}", l.unsure);
+        assert_eq!(l.get("hw.foo").unwrap().as_deref(), Some("1"));
+        assert_eq!(l.get("b").unwrap().as_deref(), Some("2"));
         // Three files, of which the middle one differs.
         let d = |n: u8| format!("/boot/loader.conf.d/{n}.conf");
         let (a, b, c) = (d(1), d(2), d(3));

@@ -116,9 +116,9 @@ pub const FLAG_GELIBOOT: u32 = 0x080;
 pub const FLAG_GELIDISPLAYPASS: u32 = 0x100;
 pub const FLAG_AUTORESIZE: u32 = 0x200;
 
-/// sys/opencrypto/cryptodev.h's numbers for the algorithms GELI has used,
-/// with geli's names for them (`g_eli_algo2str`).  3DES, Blowfish and
-/// HMAC/MD5 are older releases'; FreeBSD 15's geli makes none of them.
+/// The encryption algorithms GELI has used: sys/opencrypto/cryptodev.h's
+/// numbers, with geli's names for them (`g_eli_algo2str`).  3DES and
+/// Blowfish are older releases'; FreeBSD 15's geli makes neither.
 pub const EALGOS: [(u16, &str); 6] = [
     (2, "3DES-CBC"),
     (3, "Blowfish-CBC"),
@@ -127,6 +127,7 @@ pub const EALGOS: [(u16, &str); 6] = [
     (21, "CAMELLIA-CBC"),
     (22, "AES-XTS"),
 ];
+/// The authentication algorithms, likewise.  HMAC/MD5 is older releases'.
 pub const AALGOS: [(u16, &str); 6] = [
     (6, "HMAC/MD5"),
     (7, "HMAC/SHA1"),
@@ -141,11 +142,15 @@ pub const EALGOS_MADE: [u16; 4] = [11, 16, 21, 22];
 pub const AALGOS_MADE: [u16; 5] = [7, 8, 18, 19, 20];
 
 pub fn ealgo_name(n: u16) -> Option<&'static str> {
-    EALGOS.iter().find(|(id, _)| *id == n).map(|(_, s)| *s)
+    name_in(&EALGOS, n)
 }
 
 pub fn aalgo_name(n: u16) -> Option<&'static str> {
-    AALGOS.iter().find(|(id, _)| *id == n).map(|(_, s)| *s)
+    name_in(&AALGOS, n)
+}
+
+fn name_in(algos: &[(u16, &'static str)], n: u16) -> Option<&'static str> {
+    algos.iter().find(|(id, _)| *id == n).map(|(_, name)| *name)
 }
 
 impl Meta {

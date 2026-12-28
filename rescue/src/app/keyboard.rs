@@ -148,23 +148,28 @@ impl Xkb {
     }
 }
 
+/// Whether S has the form of an XKB name: a backup's text ends up on the
+/// screen and in `ckbcomp`'s arguments, so nothing else is taken from it.
 fn xkb_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
+    matches!(s.len(), 1..=32)
         && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// The `layout` and `variant` of V.  None without a good layout; a bad
+/// variant is dropped, and the layout stands without one.
+fn xkb_from(v: &Value) -> Option<Xkb> {
+    let name = |key| v.get_str(key).filter(|s| xkb_name(s)).map(str::to_string);
+    Some(Xkb {
+        layout: name("layout")?,
+        variant: name("variant"),
+    })
 }
 
 /// The layout a machine's backup names (`keyboard.canonical`), when it
 /// names one in XKB's form.
 pub fn canonical(kb: Option<&Value>) -> Option<Xkb> {
-    let c = kb?.get("canonical")?;
-    let layout = c.get_str("layout").filter(|l| xkb_name(l))?.to_string();
-    let variant = c
-        .get_str("variant")
-        .filter(|v| xkb_name(v))
-        .map(str::to_string);
-    Some(Xkb { layout, variant })
+    kb?.get("canonical").and_then(xkb_from)
 }
 
 /// The layout the backup's repository password was typed on, as
@@ -172,41 +177,24 @@ pub fn canonical(kb: Option<&Value>) -> Option<Xkb> {
 /// else the machine's own (`canonical`).  `at_setup` `"ssh"` (typed over
 /// SSH, on another computer's keyboard) or null names none of its own.
 pub fn password(kb: Option<&Value>) -> Option<Xkb> {
-    if let Some(a) = kb.and_then(|k| k.get("at_setup")) {
-        if let Some(layout) = a.get_str("layout").filter(|l| xkb_name(l)) {
-            let variant = a
-                .get_str("variant")
-                .filter(|v| xkb_name(v))
-                .map(str::to_string);
-            return Some(Xkb {
-                layout: layout.to_string(),
-                variant,
-            });
-        }
-    }
-    canonical(kb)
+    let at_setup = kb?.get("at_setup").and_then(xkb_from);
+    at_setup.or_else(|| canonical(kb))
 }
 
-/// The other layouts its users' desktops had, in order (`desktop[].layouts`).
+/// The layouts its users' desktops had, each once, in order
+/// (`desktop[].layouts`).
 pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
-    let mut v: Vec<Xkb> = Vec::new();
-    for d in kb.map(|k| k.arr_at(&["desktop"])).unwrap_or(&[]) {
-        for x in d.arr_at(&["layouts"]) {
-            if let Some(l) = x.get_str("layout").filter(|l| xkb_name(l)) {
-                let k = Xkb {
-                    layout: l.to_string(),
-                    variant: x
-                        .get_str("variant")
-                        .filter(|v| xkb_name(v))
-                        .map(str::to_string),
-                };
-                if !v.contains(&k) {
-                    v.push(k);
-                }
+    // autorewritten
+    let desktops = kb.map_or(&[][..], |k| k.arr_at(&["desktop"]));
+    let mut found = Vec::new();
+    for d in desktops {
+        for x in d.arr_at(&["layouts"]).iter().filter_map(xkb_from) {
+            if !found.contains(&x) {
+                found.push(x);
             }
         }
     }
-    v
+    found
 }
 
 /// The layout the machine's start-up prompt takes the disk passphrase in

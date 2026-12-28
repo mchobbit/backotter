@@ -80,63 +80,60 @@ pub struct Facts {
     pub members: BTreeMap<String, Vec<String>>,
 }
 
-/// Mounts the tool makes for itself: never judged.
-pub const OWN_MOUNTS: &str = "/run/bko-backup";
-
-fn has_opt(options: &str, o: &str) -> bool {
-    options.split(',').any(|x| x == o)
-}
-
 impl Facts {
     /// The block devices a mount of FSTYPE from SOURCE (device number
     /// DEVNO) rests on: a pool's vdevs for ZFS, else its device, with the
-    /// others of a btrfs or bcachefs on several.
+    /// others of a btrfs or bcachefs on several.  Empty if there is none.
     pub fn devices(&self, fstype: &str, source: &str, devno: Option<&str>) -> Vec<String> {
+        // autorewritten
         if fstype == "zfs" {
             return self.pools.get(pool_of(source)).cloned().unwrap_or_default();
         }
-        let dev = self.resolve.get(source).or_else(|| {
-            devno
-                .filter(|d| !d.starts_with("0:"))
-                .and_then(|d| self.resolve.get(d))
-        });
-        match dev {
-            Some(d) => self
-                .members
-                .get(d)
-                .cloned()
-                .unwrap_or_else(|| vec![d.clone()]),
-            None => Vec::new(),
-        }
+        // Major 0 is no block device's: the kernel numbers btrfs, network and
+        // pseudo file systems so.
+        let devno = devno.filter(|n| !n.starts_with("0:"));
+        let named = self.resolve.get(source);
+        let Some(dev) = named.or_else(|| self.resolve.get(devno?)) else {
+            return Vec::new();
+        };
+        let members = self.members.get(dev).cloned();
+        members.unwrap_or_else(|| vec![dev.clone()])
     }
 
     /// The whole disks under DEVS.
     pub fn disks_under(&self, devs: &[String]) -> BTreeSet<String> {
         devs.iter()
-            .flat_map(|d| self.disks_of.get(d).cloned().unwrap_or_default())
+            .filter_map(|d| self.disks_of.get(d))
+            .flatten()
+            .cloned()
             .collect()
     }
 
+    /// Disk D with what is known of it: `sda (MODEL, 1 TiB, serial S)`.
     fn disk_shown(&self, d: &str) -> String {
-        let Some(x) = self.disks.get(d) else {
+        // autorewritten
+        let Some(disk) = self.disks.get(d) else {
             return d.to_string();
         };
-        let mut parts = Vec::new();
-        if let Some(m) = &x.model {
-            parts.push(m.clone());
-        }
-        if x.size_bytes > 0 {
-            parts.push(bko_holt::report::human(x.size_bytes));
-        }
-        if let Some(s) = &x.serial {
-            parts.push(format!("serial {s}"));
-        }
-        if parts.is_empty() {
+        let size = (disk.size_bytes > 0).then(|| bko_holt::report::human(disk.size_bytes));
+        let serial = disk.serial.as_ref().map(|s| format!("serial {s}"));
+        let known: Vec<String> = [disk.model.clone(), size, serial]
+            .into_iter()
+            .flatten()
+            .collect();
+        if known.is_empty() {
             d.to_string()
         } else {
-            format!("{d} ({})", parts.join(", "))
+            format!("{d} ({})", known.join(", "))
         }
     }
+}
+
+/// Mounts the tool makes for itself: never judged.
+pub const OWN_MOUNTS: &str = "/run/bko-backup";
+
+fn has_opt(options: &str, o: &str) -> bool {
+    options.split(',').any(|x| x == o)
 }
 
 /// An fstab entry the restored system mounts at boot and waits for: a

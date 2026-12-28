@@ -111,9 +111,6 @@ fn paragraph(text: &str, out: &mut dyn Write) -> io::Result<()> {
     wrap(out, "", "", text)
 }
 
-/// Where a line is broken: a console has 80 columns.
-const WIDTH: usize = 78;
-
 /// Where the texts of an open point start.
 const TEXTS: usize = 17;
 
@@ -134,32 +131,38 @@ const NO_LOG: &str = "Mondo's log is missing or can't be used.  What only the lo
 
 /// What stands above the OPEN points, once.
 fn intro(open: &[Value]) -> String {
-    let kind = |o: &Value, k| o.get_str("kind") == Some(k);
-    let guesses = open.iter().filter(|o| kind(o, "guess")).count();
-    // Of a part of the system too, where it won't start without the rest.
-    let part = |o: &Value| o.get_str("code") == Some("part_saved");
-    let gone = |o: &&Value| kind(o, "left_out") && (level_of(o) == Level::Loss || part(o));
+    // autorewritten
+    let is = |o: &Value, key, what| o.get_str(key) == Some(what);
+    let guess = |o: &&Value| is(o, "kind", "guess");
+    let gone = |o: &&Value| {
+        // Of a part of the system too, where it won't start without the rest.
+        let counts = level_of(o) == Level::Loss || is(o, "code", "part_saved");
+        is(o, "kind", "left_out") && counts
+    };
+    let guesses = open.iter().filter(guess).count();
     let gone = open.iter().filter(gone).count();
+
     let things = |n: usize| match n {
         1 => "1 thing".to_string(),
         n => format!("{n} things"),
     };
-    let will = |n: usize| format!("{} will be missing", things(n));
+    let missing = format!("{} will be missing", things(gone));
     match (guesses, gone) {
         // What was never tested is nothing that was filled in.
         (0, 0) => "Read this before you erase a disk.".into(),
-        (0, n) => format!("{}.  Read this before you erase a disk.", will(n)),
-        (n, gone) => {
+        (0, _) => format!("{missing}.  Read this before you erase a disk."),
+        _ => {
+            let filled_in = things(guesses);
             let more = if gone > 0 {
-                format!(", and {}", will(gone))
+                format!(", and {missing}")
             } else {
                 String::new()
             };
-            let them = if n + gone == 1 { "it" } else { "them" };
+            let them = if guesses + gone == 1 { "it" } else { "them" };
             format!(
                 "Mondo didn't record everything that is needed to make this machine again.  \
-                 bko-mondo filled in {} itself{more}.  Read {them} before you erase a disk.",
-                things(n)
+                 bko-mondo filled in {filled_in} itself{more}.  Read {them} before you erase a \
+                 disk."
             )
         }
     }
@@ -173,25 +176,16 @@ pub(super) fn level_of(o: &Value) -> Level {
 }
 
 fn point(o: &Value, out: &mut dyn Write) -> io::Result<()> {
-    let get = |k| plain(o.get_str(k).unwrap_or(""));
-    wrap(out, "  ", "    ", &get("what"))?;
-    let (from, source, why) = (get("from"), get("source"), get("why"));
-    let from = match from.as_str() {
-        _ if matches!(o.get_str("kind"), Some("unproven" | "possible")) => String::new(),
-        "user" => String::new(),
-        _ if source == NO_RECORD => String::new(),
-        _ if source == MADE_UP => format!(" ({source})"),
-        "derived" => format!(" (worked out from {source})"),
-        "default" => format!(" (by default: {source})"),
-        _ => format!(" (from {source})"),
-    };
-    let rest = " ".repeat(TEXTS);
-    wrap(out, "      why:       ", &rest, &format!("{why}{from}"))?;
-    wrap(out, "      if wrong:  ", &rest, &get("risk"))?;
-    let change = o.arr_at(&["change"]).iter().filter_map(Value::as_str);
+    // autorewritten
+    wrap(out, "  ", "    ", &field(o, "what"))?;
+    let why = format!("{}{}", field(o, "why"), origin(o));
+    labelled(out, "      why:", why.split(' '))?;
+    labelled(out, "      if wrong:", field(o, "risk").split(' '))?;
+
+    let answers = o.arr_at(&["change"]).iter().filter_map(Value::as_str);
     // With its value each is one word: it is there to be copied.
-    let mut change: Vec<String> = change
-        .map(|c| format!("--set {}", word(&plain(c))))
+    let mut change: Vec<String> = answers
+        .map(|a| format!("--set {}", word(&plain(a))))
         .collect();
     if change.is_empty() {
         return Ok(());
@@ -199,8 +193,40 @@ fn point(o: &Value, out: &mut dyn Write) -> io::Result<()> {
     if o.get_str("code").is_some_and(|c| USED.contains(&c)) {
         change.push("(used now)".into());
     }
-    let words = change.iter().map(String::as_str);
-    broken(out, "      change it: ", &rest, words)
+    labelled(out, "      change it:", change.iter().map(String::as_str))
+}
+
+/// What stands after the `why` of O: where its value comes from.  Nothing
+/// where O has no value, or the user or no record is behind it.
+fn origin(o: &Value) -> String {
+    // autorewritten
+    let (kind, from) = (o.get_str("kind"), o.get_str("from"));
+    let source = field(o, "source");
+    let no_value = matches!(kind, Some("unproven" | "possible"));
+    if no_value || from == Some("user") || source == NO_RECORD {
+        return String::new();
+    }
+    let how = match from {
+        _ if source == MADE_UP => "",
+        Some("derived") => "worked out from ",
+        Some("default") => "by default: ",
+        _ => "from ",
+    };
+    format!(" ({how}{source})")
+}
+
+/// The text KEY of the open point O, empty if it has none.
+fn field(o: &Value, key: &str) -> String {
+    plain(o.get_str(key).unwrap_or(""))
+}
+
+/// WORDS after LABEL, all their lines from `TEXTS` on.
+fn labelled<'a>(
+    out: &mut dyn Write,
+    label: &str,
+    words: impl Iterator<Item = &'a str>,
+) -> io::Result<()> {
+    broken(out, &format!("{label:TEXTS$}"), &" ".repeat(TEXTS), words)
 }
 
 /// TEXT as one word for a shell, where a name in it has a space.
@@ -209,7 +235,7 @@ pub(super) fn word(text: &str) -> String {
     if !text.is_empty() && text.bytes().all(safe) {
         text.into()
     } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }
 
@@ -221,12 +247,14 @@ pub(super) fn word(text: &str) -> String {
 /// OUT can't be written.
 pub fn afterwards(points: &[Value], out: &mut dyn Write) -> io::Result<()> {
     for o in points {
-        let get = |k| plain(o.get_str(k).unwrap_or(""));
-        wrap(out, "  ", "    ", &get("what"))?;
-        wrap(out, "      if wrong:  ", &" ".repeat(TEXTS), &get("risk"))?;
+        wrap(out, "  ", "    ", &field(o, "what"))?;
+        labelled(out, "      if wrong:", field(o, "risk").split(' '))?;
     }
     Ok(())
 }
+
+/// Where a line is broken: a console has 80 columns.
+const WIDTH: usize = 78;
 
 /// TEXT in lines of `WIDTH`, the first after FIRST and the others after REST.
 fn wrap(out: &mut dyn Write, first: &str, rest: &str, text: &str) -> io::Result<()> {

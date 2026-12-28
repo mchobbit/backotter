@@ -1064,19 +1064,21 @@ pub fn report_only(
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
     }
+    let unplaced = super::geom::unplaced(sys, &mount_list, &|spec| device(spec).is_some());
     let mut mounts_json: Vec<Value> = mount_list
         .iter()
         .map(|m| {
-            super::geli::mark(
-                Obj::new()
-                    .set("target", m.file.as_str())
-                    .set("source", m.spec.as_str())
-                    .set("fstype", m.vfstype.as_str())
-                    .set("options", m.options.as_str())
-                    .set("device", device(&m.spec))
-                    .build(),
-                &m.spec,
-            )
+            let mut o = Obj::new()
+                .set("target", m.file.as_str())
+                .set("source", m.spec.as_str())
+                .set("fstype", m.vfstype.as_str())
+                .set("options", m.options.as_str())
+                .set("device", device(&m.spec));
+            let on = unplaced
+                .iter()
+                .find(|u| u.file == m.file && u.spec == m.spec);
+            o.put_some("not_on_disks", on.map(|u| u.what.clone()));
+            super::geli::mark(o.build(), &m.spec)
         })
         .collect();
     // Each mount's size and space used (RT10m).
@@ -1144,6 +1146,7 @@ pub fn report_only(
         &out_pools,
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
+    super::geom::warn_unplaced(sys, &unplaced, &fstab);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)
@@ -1824,15 +1827,19 @@ pub(super) mod tests {
         let sys = Sys::new(t.root(), Box::new(r), true);
         let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
         let v = report(&sys, Family::FreeBsd, Some(&os), "2026-12-14T00:00:00Z");
-        let (b, lines) = plan_of(&v);
+        let (b, lines) = plan_of(&v, &[]);
         (v, b, lines)
     }
 
     /// load's plan of the dump V, as `dump_and_plan` gives it.
-    fn plan_of(v: &Value) -> (crate::load::commands::Built, Vec<String>) {
+    fn plan_of(
+        v: &Value,
+        more: &[&str],
+    ) -> (crate::load::commands::Built, Vec<String>) {
         use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
         let l = Layout::from_json(v.clone()).unwrap();
-        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        let args: Vec<String> = ["l.json"].iter().chain(more).map(|a| (*a).to_string()).collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
             unreachable!()
         };
         let pairs = l
@@ -1988,7 +1995,6 @@ pub(super) mod tests {
     /// its files go into the root's file system and fstab names a device
     /// load never made.
     #[test]
-    #[ignore = "other-4: a FreeBSD data mount the dump cannot resolve is dropped"]
     fn a_data_mount_the_dump_cannot_resolve_is_not_dropped() {
         let gpt = || {
             let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
@@ -2092,6 +2098,29 @@ pub(super) mod tests {
         assert!(b.notes.iter().any(|n| n.starts_with("WARNING: /data has 2 UFS snapshots. ")), "{:?}", b.notes);
     }
 
+    /// Bsd-night U, a13: /data on a gmirror.  The dump says that load refuses
+    /// it, and how to go on; `--accept-empty` leaves it out with a note.
+    #[test]
+    fn a_mount_on_a_mirror_is_refused_or_left_out() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/mirror/data\t/data\tufs\trw";
+        let (t, r, _) = uefi_ufs("fbsd-mirror", "/dev/vtbd0p2", Some((img, line)));
+        let r = r.with(
+            "sysctl -n kern.geom.conftxt",
+            "0 DISK vtbd1 4194304 512 hd 16 sc 63\n1 PART vtbd1p1 4152832 512 i 1 o 20480 ty freebsd-ufs xs GPT\n2 MIRROR mirror/data 4152320 512\n",
+        );
+        let (v, b, _) = dump_and_plan(&t, r);
+        let marks = v.arr_at(&["restore_refused"]);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].get_str("accept"), Some("--accept-empty"), "{marks:?}");
+        assert!(b.problems.iter().any(|p| p.starts_with("/data was mounted from /dev/mirror/data, a gmirror(8) volume, which load can't make again") && p.contains("--accept-empty mirror/data")), "{:?}", b.problems);
+        let (b, lines) = plan_of(&v, &["--accept-empty", "mirror/data"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(b.notes.iter().any(|n| n.starts_with("--accept-empty: /dev/mirror/data isn't made again: ")), "{:?}", b.notes);
+        assert!(!lines.iter().any(|l| l.contains("/mnt/bko-target/data")), "{lines:#?}");
+    }
+
     /// `uefi_ufs` on NVMe disks, nda0 and nda1 (/data), whose fstab and
     /// mounts have their other names; LINKS: with /dev's links from those.
     fn nda_ufs(tag: &str, links: bool) -> (crate::testutil::Tree, crate::sys::FakeRunner) {
@@ -2173,7 +2202,7 @@ pub(super) mod tests {
             assert_eq!(p.get("snap_dir"), Some(&Value::Bool(false)));
             p.put("snap_dir", Value::Null);
         }
-        let (b, _) = plan_of(&v);
+        let (b, _) = plan_of(&v, &[]);
         assert!(!b.problems.iter().any(|p| p.contains("mounts /")), "{:?}", b.problems);
         let n = told(&b);
         assert_eq!(n.len(), 2, "{n:?}");

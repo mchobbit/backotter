@@ -1490,6 +1490,17 @@ impl Builder<'_> {
                 let said = freebsd::snapshots_said(&file, n);
                 self.notes.push(format!("WARNING: {said}"));
             }
+            // (A mount the dump tells more of has a problem or a note of its
+            // own: `unplaced_problems`.)
+            let told = self.layout.arr(&["storage", "mounts"]).iter().any(|m| {
+                m.get_str("target") == Some(&file) && m.get_str("not_on_disks").is_some()
+            });
+            if fam == Family::FreeBsd && s(e, "resolves_to").is_none() && !told {
+                let options = s(e, "options").unwrap_or_default();
+                if let Some(w) = super::geom::nowhere(&file, &spec, &options) {
+                    self.notes.push(format!("WARNING: {w}"));
+                }
+            }
         }
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.

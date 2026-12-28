@@ -407,6 +407,15 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/other/geom.rs`,
 - A line by diskid/ holds the old disk's serial number, which a new disk
   hasn't: `dump` and `plan` warn that the restored system may stop in
   single-user mode until that line is changed.
+- What GEOM stacks on the disks isn't made again, GELI and glabel apart: a
+  volume of gmirror, gstripe, gconcat, graid, gjournal and the like, and the
+  partitions of a BSD disklabel, in an MBR slice (`ada0s1a`) or on a bare disk.
+  With `/` on one, `dump` warns and `load` refuses the layout before it writes
+  anything.  With another mount that fstab makes at each start on one, `load`
+  refuses too, unless `--accept-empty NAME` (mirror/data, ada1s1a) names it:
+  its files then go into the file system above, and its line in fstab has to be
+  changed before the restored system starts.  With one mounted by hand or by a
+  `noauto` line, both warn.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from

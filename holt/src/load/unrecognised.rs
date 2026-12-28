@@ -860,8 +860,13 @@ impl Builder<'_> {
                 ));
             }
         }
+        let unplaced = self.unplaced_problems();
         // (Names no disk being restored here has aren't called wrong.)
-        let known: Vec<&str> = all.iter().map(|n| n.name.as_str()).collect();
+        let known: Vec<&str> = all
+            .iter()
+            .map(|n| n.name.as_str())
+            .chain(unplaced.iter().map(String::as_str))
+            .collect();
         let devs: Vec<&str> = all.iter().map(|n| n.dev.as_str()).collect();
         self.accept_empty_unknown(&known, &devs);
     }

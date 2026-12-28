@@ -134,55 +134,61 @@ pub(crate) fn partition_boot_code(src: &dyn ByteSource) -> Option<&'static str> 
 /// Whether the sector at `lba` looks like GRUB 2's diskboot.img, the first
 /// sector of core.img.
 pub(crate) fn grub_core_present(src: &dyn ByteSource, lba: u64, ss: u64) -> bool {
-    lba.checked_mul(ss)
-        .map(|o| src.read_at(o, 512))
-        .is_some_and(|s| contains(&s, b"loading") && contains(&s, b"Geom"))
+    // The LBA is the disk's word: it may point past any disk there is.
+    let Some(offset) = lba.checked_mul(ss) else {
+        return false;
+    };
+    let sector = src.read_at(offset, 512);
+    contains(&sector, b"loading") && contains(&sector, b"Geom")
+}
+
+/// How much of the gap between the MBR and the first partition holds anything
+/// (GRUB's core, or another loader's).  None if there is no gap.
+fn post_mbr_gap(src: &dyn ByteSource, ss: u64, first_partition_lba: u64) -> Option<Obj> {
+    // autorewritten
+    let sectors = first_partition_lba.saturating_sub(1);
+    // The gap can be most of a disk: only its first MiB is read.
+    let searched = sectors.min((1 << 20) / ss);
+    if searched == 0 {
+        return None;
+    }
+    let gap = src.read_at(ss, (searched * ss) as usize);
+    let nonzero = gap.chunks(ss as usize).filter(|s| !is_zero(s)).count();
+    Some(
+        Obj::new()
+            .set("sectors", sectors)
+            .set("nonzero_sectors_in_first_mib", nonzero),
+    )
 }
 
 impl BootCode {
-    /// JSON for a disk's boot code; `gap` is the room before the first
-    /// partition, in sectors, where GRUB embeds core.img on MBR disks.
+    /// JSON for a disk's boot code.  `first_partition_lba` ends the room after
+    /// the MBR, where GRUB embeds core.img on MBR disks.  Without the disk
+    /// itself (`src`), `grub_core_present` is null and `post_mbr_gap` left out.
     pub(crate) fn to_json(
         &self,
         src: Option<&dyn ByteSource>,
         ss: u64,
         first_partition_lba: Option<u64>,
     ) -> Value {
+        // autorewritten
         let mut o = Obj::new()
             .set("kind", self.kind)
             .set("first_bytes", &self.first_bytes);
         if let Some(lba) = self.grub_core_lba {
+            let drive = self.grub_boot_drive.map(|d| format!("0x{d:02x}"));
+            let present = src.map(|src| grub_core_present(src, lba, ss));
+            let in_gap = lba > 0 && first_partition_lba.is_some_and(|first| lba < first);
             o.put("grub_core_lba", lba);
-            o.put(
-                "grub_boot_drive",
-                self.grub_boot_drive.map(|d| format!("0x{d:02x}")),
-            );
-            o.put(
-                "grub_core_present",
-                src.map(|s| grub_core_present(s, lba, ss)),
-            );
+            o.put("grub_boot_drive", drive);
+            o.put("grub_core_present", present);
             o.put(
                 "grub_core_in",
-                match first_partition_lba {
-                    Some(first) if lba > 0 && lba < first => "post-mbr-gap",
-                    _ => "partition",
-                },
+                if in_gap { "post-mbr-gap" } else { "partition" },
             );
         }
         if let (Some(src), Some(first)) = (src, first_partition_lba) {
-            // How much of the gap after the MBR holds anything (GRUB's core,
-            // or another loader's), capped at the first MiB.
-            let gap = first.saturating_sub(1).min((1 << 20) / ss);
-            if gap > 0 {
-                let b = src.read_at(ss, (gap * ss) as usize);
-                let used = b.chunks(ss as usize).filter(|c| !is_zero(c)).count();
-                o.put(
-                    "post_mbr_gap",
-                    Obj::new()
-                        .set("sectors", first - 1)
-                        .set("nonzero_sectors_in_first_mib", used),
-                );
-            }
+            o.put_some("post_mbr_gap", post_mbr_gap(src, ss, first));
         }
         o.build()
     }

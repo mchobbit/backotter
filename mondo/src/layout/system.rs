@@ -94,8 +94,9 @@ fn of_name(text: &str, own: bool) -> Option<Vec<&'static System>> {
     let mut words = rest.split(' ');
     let number = words.find(|w| w.starts_with(|c: char| c.is_ascii_digit()));
     let named = number.filter(|_| numbered).map(major);
+    // A row with `*` fits any number.
     Some(systems(|id, release| {
-        ids.contains(&id) && named.is_none_or(|n| n == release)
+        ids.contains(&id) && named.is_none_or(|n| release == "*" || release == n)
     }))
 }
 

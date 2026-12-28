@@ -177,7 +177,7 @@ pub struct FdWire {
 impl FdWire {
     /// The protocol moved off fds 0 and 1 (see the module's comment).
     pub fn take_std() -> io::Result<FdWire> {
-        // autoreviewed: original kept
+        // autorewritten
         // try_clone_to_owned is fcntl(F_DUPFD_CLOEXEC): no child gets them.
         let inp = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
@@ -208,34 +208,35 @@ impl FdWire {
 /// A poll's longest wait, so a signal that came just before it is seen.
 const POLL_SLICE_MS: u64 = 1000;
 
+impl FdWire {
+    /// One poll of at most `ms`, and one read if something waits; None if
+    /// nothing does.
+    fn poll_and_read(&mut self, buf: &mut [u8], ms: i32) -> io::Result<Option<usize>> {
+        if !ffi::poll_in(self.inp.as_raw_fd(), ms)? {
+            return Ok(None);
+        }
+        self.inp.read(buf).map(Some)
+    }
+}
+
 impl Wire for FdWire {
     fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got {
-        // autoreviewed: original kept
+        // autorewritten
         let until = wait_ms.map(|w| self.now_ms().saturating_add(w));
         loop {
+            // First, so a signal wins over data, an EOF and the wait's end.
             if ffi::signal_pending() {
                 return Got::Signal;
             }
-            let left = match until {
-                Some(u) => {
-                    let now = self.now_ms();
-                    if now >= u {
-                        return Got::Timeout;
-                    }
-                    (u - now).min(POLL_SLICE_MS)
-                }
-                None => POLL_SLICE_MS,
-            };
-            match ffi::poll_in(self.inp.as_raw_fd(), left as i32) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Got::Eof,
+            let left = until.map_or(u64::MAX, |u| u.saturating_sub(self.now_ms()));
+            if left == 0 {
+                return Got::Timeout;
             }
-            match self.inp.read(buf) {
-                Ok(0) => return Got::Eof,
-                Ok(n) => return Got::Data(n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            match self.poll_and_read(buf, left.min(POLL_SLICE_MS) as i32) {
+                Ok(None) => {}
+                Ok(Some(0)) => return Got::Eof,
+                Ok(Some(n)) => return Got::Data(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return Got::Eof,
             }
         }

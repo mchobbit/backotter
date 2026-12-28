@@ -14,11 +14,11 @@
 //!   `NotJson`.
 //! - A secret past `secret::CAP` is no fault: a person can paste one.  Its
 //!   key's value is `Over`, every byte of it (and of the other `secrets`)
-//!   wiped, and pipe.rs refuses it as the full screen's field would stop
-//!   taking characters.
+//!   wiped, and pipe/mod.rs refuses it as the full screen's field would
+//!   stop taking characters.
 //! - Control characters in a secret are dropped, as the full screen's
 //!   field drops them from the keyboard; other strings keep them for
-//!   pipe.rs to drop or refuse.
+//!   pipe/mod.rs to drop or refuse.
 //! - Nothing here recurses, so no line can blow the stack.
 
 use std::fmt;
@@ -26,8 +26,23 @@ use std::fmt;
 use crate::secret::Secret;
 
 /// The keys an answer (or the GUI's hello) may have.  Others are ignored.
-pub const KEYS: &[&str] =
-    &["bko_rescue_ui", "type", "program", "version", "id", "answer", "n", "pick", "typed", "text", "secret", "secrets", "yes", "choices", "moved"];
+pub const KEYS: &[&str] = &[
+    "bko_rescue_ui",
+    "type",
+    "program",
+    "version",
+    "id",
+    "answer",
+    "n",
+    "pick",
+    "typed",
+    "text",
+    "secret",
+    "secrets",
+    "yes",
+    "choices",
+    "moved",
+];
 
 /// A kept field's value.
 pub enum Val {
@@ -51,18 +66,24 @@ pub enum Item {
     Str(String),
 }
 
-/// A secret's length only, never its bytes.
+/// By hand, as `Secret` has no `Debug`: a secret's length only, never its
+/// bytes.
 impl fmt::Debug for Val {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // autorewritten
+        let length = |s: &Secret| format!("<{} bytes>", s.len());
         match self {
-            Val::Null => f.write_str("Null"),
+            Val::Null => write!(f, "Null"),
             Val::Bool(b) => write!(f, "Bool({b})"),
             Val::Int(n) => write!(f, "Int({n})"),
             Val::Str(s) => write!(f, "Str({s:?})"),
-            Val::Arr(v) => write!(f, "Arr({v:?})"),
-            Val::Secret(s) => write!(f, "Secret(<{} bytes>)", s.len()),
-            Val::Secrets(v) => write!(f, "Secrets({:?})", v.iter().map(|s| format!("<{} bytes>", s.len())).collect::<Vec<_>>()),
-            Val::Over => f.write_str("Over"),
+            Val::Arr(items) => write!(f, "Arr({items:?})"),
+            Val::Secret(s) => write!(f, "Secret({})", length(s)),
+            Val::Secrets(all) => {
+                let lengths: Vec<String> = all.iter().map(length).collect();
+                write!(f, "Secrets({lengths:?})")
+            }
+            Val::Over => write!(f, "Over"),
         }
     }
 }
@@ -83,7 +104,7 @@ impl Bad {
         match self {
             Bad::NotUtf8 => "not utf-8".to_string(),
             Bad::NotJson => "not json".to_string(),
-            Bad::Field(k) => format!("bad field {k}"),
+            Bad::Field(key) => format!("bad field {key}"),
         }
     }
 }
@@ -94,6 +115,7 @@ pub struct Flat {
     fields: Vec<(&'static str, Val)>,
 }
 
+/// `str`, `int` and `bool` give None for a field of another kind too.
 impl Flat {
     pub fn get(&self, key: &str) -> Option<&Val> {
         self.fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
@@ -104,22 +126,22 @@ impl Flat {
     }
 
     pub fn str(&self, key: &str) -> Option<&str> {
-        match self.get(key) {
-            Some(Val::Str(s)) => Some(s),
+        match self.get(key)? {
+            Val::Str(s) => Some(s),
             _ => None,
         }
     }
 
     pub fn int(&self, key: &str) -> Option<i64> {
-        match self.get(key) {
-            Some(Val::Int(n)) => Some(*n),
+        match self.get(key)? {
+            Val::Int(n) => Some(*n),
             _ => None,
         }
     }
 
     pub fn bool(&self, key: &str) -> Option<bool> {
-        match self.get(key) {
-            Some(Val::Bool(b)) => Some(*b),
+        match self.get(key)? {
+            Val::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -254,7 +276,11 @@ impl P<'_> {
 
     /// A key: one of KEYS, or None for any other.
     fn key(&mut self) -> Result<Option<&'static str>, Bad> {
-        let mut k = KeyBuf { b: [0; KEY_MAX], len: 0, over: false };
+        let mut k = KeyBuf {
+            b: [0; KEY_MAX],
+            len: 0,
+            over: false,
+        };
         self.string(&mut Sink::Key(&mut k))?;
         if k.over {
             return Ok(None);
@@ -287,7 +313,9 @@ impl P<'_> {
                 Some(b) => Ok(Val::Bool(b)),
                 None => Ok(Val::Null),
             },
-            Some(b'"' | b'[' | b'{' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => Err(Bad::Field(k)),
+            Some(b'"' | b'[' | b'{' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => {
+                Err(Bad::Field(k))
+            }
             _ => Err(Bad::NotJson),
         }
     }
@@ -328,7 +356,9 @@ impl P<'_> {
                         let n = self.int(k)?;
                         items.push(Item::Int(n));
                     }
-                    Some(b'[' | b'{' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => return Err(Bad::Field(k)),
+                    Some(b'[' | b'{' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => {
+                        return Err(Bad::Field(k));
+                    }
                     _ => return Err(Bad::NotJson),
                 }
                 self.ws();
@@ -359,7 +389,13 @@ impl P<'_> {
         let mut over = false;
         while let Some(c @ b'0'..=b'9') = self.peek() {
             let d = i64::from(c - b'0');
-            match n.checked_mul(10).and_then(|x| if neg { x.checked_sub(d) } else { x.checked_add(d) }) {
+            match n.checked_mul(10).and_then(|x| {
+                if neg {
+                    x.checked_sub(d)
+                } else {
+                    x.checked_add(d)
+                }
+            }) {
                 Some(x) => n = x,
                 None => over = true,
             }
@@ -377,7 +413,11 @@ impl P<'_> {
 
     /// true, false (Some) or null (None).
     fn literal(&mut self) -> Result<Option<bool>, Bad> {
-        for (word, v) in [(&b"true"[..], Some(true)), (b"false", Some(false)), (b"null", None)] {
+        for (word, v) in [
+            (&b"true"[..], Some(true)),
+            (b"false", Some(false)),
+            (b"null", None),
+        ] {
             if self.b[self.i..].starts_with(word) {
                 self.i += word.len();
                 return Ok(v);
@@ -476,12 +516,16 @@ impl P<'_> {
             return Err(Bad::NotJson);
         }
         loop {
-            let Some(b) = self.peek() else { return Err(Bad::NotJson) };
+            let Some(b) = self.peek() else {
+                return Err(Bad::NotJson);
+            };
             self.i += 1;
             let c = match b {
                 b'"' => return Ok(()),
                 b'\\' => {
-                    let Some(e) = self.peek() else { return Err(Bad::NotJson) };
+                    let Some(e) = self.peek() else {
+                        return Err(Bad::NotJson);
+                    };
                     self.i += 1;
                     match e {
                         b'"' => '"',
@@ -524,7 +568,9 @@ impl P<'_> {
                     let lead = u32::from(b) & (0x7f >> n);
                     let mut code = lead;
                     for _ in 1..n {
-                        let Some(x) = self.peek() else { return Err(Bad::NotJson) };
+                        let Some(x) = self.peek() else {
+                            return Err(Bad::NotJson);
+                        };
                         code = (code << 6) | (u32::from(x) & 0x3f);
                         self.i += 1;
                     }
@@ -551,19 +597,33 @@ mod tests {
         assert_eq!(f.str("answer"), Some("ok"));
         assert!(matches!(f.get("pick"), Some(Val::Null)));
         assert_eq!(f.bool("yes"), Some(true));
-        assert!(matches!(f.get("typed"), Some(Val::Arr(v)) if v == &[Item::Str("a".into()), Item::Str("b\n".into())]));
-        assert!(matches!(f.get("choices"), Some(Val::Arr(v)) if v == &[Item::Int(0), Item::Int(2), Item::Int(-1)]));
-        assert!(matches!(p(r#"{"typed":[]}"#).unwrap().get("typed"), Some(Val::Arr(v)) if v.is_empty()));
+        assert!(
+            matches!(f.get("typed"), Some(Val::Arr(v)) if v == &[Item::Str("a".into()), Item::Str("b\n".into())])
+        );
+        assert!(
+            matches!(f.get("choices"), Some(Val::Arr(v)) if v == &[Item::Int(0), Item::Int(2), Item::Int(-1)])
+        );
+        assert!(
+            matches!(p(r#"{"typed":[]}"#).unwrap().get("typed"), Some(Val::Arr(v)) if v.is_empty())
+        );
         assert!(p("{}").unwrap().get("id").is_none());
     }
 
     #[test]
     fn unknown_fields_are_read_and_dropped() {
-        let f = p(r#"{"later":[1.5e3,"x",true,null],"id":1,"also":-0.25,"x\u0041":"\ud83d\ude00"}"#).unwrap();
+        let f =
+            p(r#"{"later":[1.5e3,"x",true,null],"id":1,"also":-0.25,"x\u0041":"\ud83d\ude00"}"#)
+                .unwrap();
         assert_eq!(f.int("id"), Some(1));
         assert_eq!(f.fields.len(), 1);
         // A key longer than any known one is unknown, not cut to one.
-        assert_eq!(p(r#"{"answerxxxxxxxxxxxxxxxxxxx":"ok"}"#).unwrap().fields.len(), 0);
+        assert_eq!(
+            p(r#"{"answerxxxxxxxxxxxxxxxxxxx":"ok"}"#)
+                .unwrap()
+                .fields
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -580,12 +640,18 @@ mod tests {
             v => panic!("{v:?}"),
         }
         match f.take("secrets") {
-            Some(Val::Secrets(v)) => assert_eq!(v.iter().map(|s| s.expose().to_vec()).collect::<Vec<_>>(), [b"a".to_vec(), vec![], b"b c".to_vec()]),
+            Some(Val::Secrets(v)) => assert_eq!(
+                v.iter().map(|s| s.expose().to_vec()).collect::<Vec<_>>(),
+                [b"a".to_vec(), vec![], b"b c".to_vec()]
+            ),
             v => panic!("{v:?}"),
         }
         let big = format!(r#"{{"secret":"{}"}}"#, "x".repeat(crate::secret::CAP + 1));
         assert!(matches!(p(&big).unwrap().take("secret"), Some(Val::Over)));
-        let big = format!(r#"{{"secrets":["a","{}","b"],"id":4}}"#, "x".repeat(crate::secret::CAP + 1));
+        let big = format!(
+            r#"{{"secrets":["a","{}","b"],"id":4}}"#,
+            "x".repeat(crate::secret::CAP + 1)
+        );
         let mut f = p(&big).unwrap();
         assert!(matches!(f.take("secrets"), Some(Val::Over)));
         assert_eq!(f.int("id"), Some(4));
@@ -620,16 +686,40 @@ mod tests {
         ] {
             assert_eq!(p(line).unwrap_err(), Bad::Field(k), "{line}");
         }
-        assert_eq!(p("{\"id\":-9223372036854775808}").unwrap().int("id"), Some(i64::MIN));
+        assert_eq!(
+            p("{\"id\":-9223372036854775808}").unwrap().int("id"),
+            Some(i64::MIN)
+        );
     }
 
     #[test]
     fn what_isnt_this_json() {
         for line in [
-            "", " ", "[]", "null", "{", "}", "{\"id\"}", "{\"id\":}", "{\"id\":1,}", "{,}", "{\"id\":1}x", "{\"id\":01}",
-            "{\"id\":-}", "{\"text\":\"a}", "{\"text\":\"\\x\"}", "{\"text\":\"\\u12\"}", "{\"text\":\"\\udc00\"}",
-            "{\"text\":\"\\ud800x\"}", "{\"text\":\"\u{1}\"}", "{\"x\":{}}", "{\"x\":[[1]]}", "{\"x\":1.}", "{\"x\":tru}",
-            "{'id':1}", "{\"id\":1 \"n\":2}",
+            "",
+            " ",
+            "[]",
+            "null",
+            "{",
+            "}",
+            "{\"id\"}",
+            "{\"id\":}",
+            "{\"id\":1,}",
+            "{,}",
+            "{\"id\":1}x",
+            "{\"id\":01}",
+            "{\"id\":-}",
+            "{\"text\":\"a}",
+            "{\"text\":\"\\x\"}",
+            "{\"text\":\"\\u12\"}",
+            "{\"text\":\"\\udc00\"}",
+            "{\"text\":\"\\ud800x\"}",
+            "{\"text\":\"\u{1}\"}",
+            "{\"x\":{}}",
+            "{\"x\":[[1]]}",
+            "{\"x\":1.}",
+            "{\"x\":tru}",
+            "{'id':1}",
+            "{\"id\":1 \"n\":2}",
         ] {
             assert_eq!(p(line).unwrap_err(), Bad::NotJson, "{line:?}");
         }

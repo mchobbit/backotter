@@ -344,17 +344,23 @@ const SEGMENT_KEYS: [&str; 7] = [
 
 fn segments(lv: &Value) -> impl Iterator<Item = &(String, Value)> {
     let all = lv.as_object().into_iter().flatten();
-    all.filter(|(k, v)| k.starts_with("segment") && v.as_object().is_some())
+    all.filter(|entry| is_segment(entry))
+}
+
+/// As `vg_summary` tells them from `segment_count`, a number.
+fn is_segment((key, v): &(String, Value)) -> bool {
+    key.starts_with("segment") && v.as_object().is_some()
 }
 
 /// The first type of a segment that is more than a place on a disk.
 fn odd_type(lv: &Value) -> Option<String> {
-    let mut types = segments(lv).filter_map(|(_, s)| s.get("type")?.as_str());
+    let mut types = segments(lv).filter_map(|(_, s)| s.get_str("type"));
     types.find(|t| *t != "striped").map(Into::into)
 }
 
 /// The extents of a volume whose segments are linear or striped.
 fn volume(name: &str, lv: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Result<u64, String> {
+    // autorewritten
     flags(lv, name, &["READ", "WRITE", "VISIBLE"])?;
     if hidden(lv) {
         return Err(format!("{name} is hidden: it is a part of another volume"));
@@ -364,48 +370,14 @@ fn volume(name: &str, lv: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Res
     for (key, seg) in segments(lv) {
         count += 1;
         let at = format!("{name}'s {key}");
+        // They follow each other without a gap.
         if *key != format!("segment{count}") || number(seg, &at, "start_extent")? != size {
             return Err(format!("{at} isn't in its place"));
         }
-        known(seg, &at, &SEGMENT_KEYS)?;
-        text_of(seg, &at, "type")?;
-        let extents = number(seg, &at, "extent_count")?;
-        let stripes = number(seg, &at, "stripe_count")?;
-        let places = seg.get("stripes").and_then(Value::as_array);
-        let places = places.map_or(&[][..], Vec::as_slice);
-        if extents == 0
-            || stripes == 0
-            || extents % stripes != 0
-            || places.len() as u64 != stripes.saturating_mul(2)
-        {
-            return Err(format!("{at} doesn't add up"));
-        }
-        if stripes > 1 {
-            // In sectors; LVM takes no less than 4 KiB, and no more than an
-            // extent.
-            let size = number(seg, &at, "stripe_size")?;
-            if !size.is_power_of_two() || !(8..=extent).contains(&size) {
-                return Err(format!("{at} can't have stripes of {size} sectors"));
-            }
-        }
-        for place in places.chunks(2) {
-            let pv = place[0].as_str().unwrap_or_default();
-            let end = place[1]
-                .as_u64()
-                .and_then(|e| e.checked_add(extents / stripes));
-            let there = pvs.get(pv).zip(end).is_some_and(|(all, end)| end <= *all);
-            if !there {
-                return Err(format!(
-                    "{at} is on extents of {pv} that the group doesn't have"
-                ));
-            }
-        }
-        size = size
-            .checked_add(extents)
-            .ok_or_else(|| format!("{name} is too big"))?;
+        let end = size.checked_add(segment(&at, seg, pvs, extent)?);
+        size = end.ok_or_else(|| format!("{name} is too big"))?;
     }
-    let others = lv.as_object().into_iter().flatten();
-    let mut others = others.filter(|(k, v)| !(k.starts_with("segment") && v.as_object().is_some()));
+    let mut others = fields(lv, name)?.iter().filter(|entry| !is_segment(entry));
     if let Some((k, _)) = others.find(|(k, _)| !LV_KEYS.contains(&k.as_str())) {
         return Err(format!("{name}: {k} isn't known"));
     }
@@ -413,6 +385,44 @@ fn volume(name: &str, lv: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Res
         return Err(format!("{name} doesn't have the segments it should"));
     }
     Ok(size)
+}
+
+/// The extents of the segment SEG, all of them on PVS.  AT names it in errors.
+fn segment(at: &str, seg: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Result<u64, String> {
+    // autorewritten
+    known(seg, at, &SEGMENT_KEYS)?;
+    text_of(seg, at, "type")?;
+    let extents = number(seg, at, "extent_count")?;
+    let stripes = number(seg, at, "stripe_count")?;
+    // For each stripe a PV and its first extent there.
+    let places = seg.get_arr("stripes").map_or(&[][..], Vec::as_slice);
+    if extents == 0
+        || stripes == 0
+        || extents % stripes != 0
+        || places.len() as u64 != stripes.saturating_mul(2)
+    {
+        return Err(format!("{at} doesn't add up"));
+    }
+    if stripes > 1 {
+        // In sectors; LVM takes no less than 4 KiB, and no more than an
+        // extent.
+        let size = number(seg, at, "stripe_size")?;
+        if !size.is_power_of_two() || !(8..=extent).contains(&size) {
+            return Err(format!("{at} can't have stripes of {size} sectors"));
+        }
+    }
+    for place in places.chunks(2) {
+        let pv = place[0].as_str().unwrap_or_default();
+        let first = place[1].as_u64();
+        let end = first.and_then(|first| first.checked_add(extents / stripes));
+        let there = pvs.get(pv).zip(end).is_some_and(|(all, end)| end <= *all);
+        if !there {
+            return Err(format!(
+                "{at} is on extents of {pv} that the group doesn't have"
+            ));
+        }
+    }
+    Ok(extents)
 }
 
 fn hidden(lv: &Value) -> bool {

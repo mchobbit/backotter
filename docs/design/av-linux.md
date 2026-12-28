@@ -22,7 +22,7 @@ it. A file is read with `unsquashfs -cat iso/antiX/linuxfs PATH`.
 | os-release | Debian's: `ID=debian`, `VERSION_ID="13"`, 13.8 | the same |
 | lsb-release | `DISTRIB_ID=AVL_MXe`, `DISTRIB_RELEASE=25.3.1-` (with the hyphen), `PRETTY_NAME="AVL_MXe 25.3.1- Ease"` | `DISTRIB_ID=MX` |
 | Installer | mx-installer 26.11mx25. `/usr/bin/minstall`, `minstall-launcher` and `mx-dkms-newkey` are **the same files, by sha256** | the same |
-| Its settings | gazelle-installer-data-mx 26.11.01mx25: `Name = MX Linux`, `ShortName = MX`, `Version = 25`. So **`EFI/MX`, the firmware entry "MX Linux" and the label `rootMX25`, as on MX** | 26.12.01mx25 |
+| Its settings | **AV Linux has its own**, `/etc/gazelle-installer-data/installer.conf`, which the installer reads before MX's in `/usr/share`: `Name = AVL-MXe`, `ShortName = AVL-MXe`, `Version = 25`. So **`EFI/AVL-MXe`, the firmware entry "AVL-MXe" and the label `rootAVL-MXe25`**. Its list of services differs from MX's too: no avahi-daemon, network-manager or cups-browsed, and zramswap is in it | `EFI/MX`, "MX Linux", `rootMX25` |
 | `live-to-installed` | the version before MX 25.4's: without the step for Ventoy's udev rules. The image has neither of those two rules | newer |
 | Init | **systemd only** (257.13-1~deb13u1). `/usr/sbin/init` links to `../lib/systemd/systemd`. No sysvinit init, no `init-systemd` or `init-sysvinit` link, so live-to-installed changes nothing there | both, sysvinit by default |
 | Kernel | `7.3.6-1-liquorix-amd64`, package version `7.3-8mx25ahs`. ext4, NVMe and AES are built in. **It isn't signed** (`sbverify`: no signature table), so Secure Boot must be off | 6.12, Debian's |

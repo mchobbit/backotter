@@ -27,8 +27,6 @@ const MEDIA: &str = "/media";
 /// And those that the note names after it.
 const OTHERS: [&str; 4] = ["/tmp", "/run", "/mnt/cdrom", "/mnt/floppy"];
 
-/// More of them nobody reads.
-const PATHS_MAX: usize = 20;
 /// Snaps in one note: there can be dozens.
 const IMAGES_MAX: usize = 5;
 
@@ -203,6 +201,9 @@ pub(super) fn was_read(facts: &Facts, at: &str) -> bool {
     known && Walk::of(facts).seen(at) == Seen::Read
 }
 
+/// More of them nobody reads.
+const PATHS_MAX: usize = 20;
+
 pub(super) fn plan(work: &mut Work<'_>) {
     let text = left_out(work.facts);
     work.marks.note("left_out", text);
@@ -212,17 +213,20 @@ pub(super) fn plan(work: &mut Work<'_>) {
 
 /// The note `left_out`.
 fn left_out(facts: &Facts) -> String {
+    // autorewritten
     let gone = "not in the backup, so gone after a restore: ";
     if facts.own_list.is_some() {
         return format!("{gone}whatever wasn't on the list of files that it was made from (`-J`)");
     }
     let walk = Walk::of(facts);
-    let what = excluded(facts, &walk);
-    let own = what.as_deref().unwrap_or_default();
-    let passed = |at: &&str| walk.seen(at) != Seen::Read;
-    let others: Vec<&str> = OTHERS.into_iter().filter(passed).collect();
+    let excluded = excluded(facts, &walk);
+    let own = excluded.as_deref().unwrap_or_default();
+    let lacks = |at: &&str| walk.seen(at) != Seen::Read;
+    let others: Vec<&str> = OTHERS.into_iter().filter(lacks).collect();
+
+    // Where people keep files comes first.
     let mut first = Vec::new();
-    if passed(&MEDIA) {
+    if lacks(&MEDIA) {
         first.push(format!("in {MEDIA}, which Mondo never saves"));
     }
     if !own.is_empty() {
@@ -231,40 +235,57 @@ fn left_out(facts: &Facts) -> String {
             "in {own}, which was excluded when the backup was made"
         ));
     }
-    let mut text = match (first.is_empty(), others.is_empty()) {
-        (true, true) => String::from("Mondo left out nothing that people keep files in"),
-        (true, false) => format!("{gone}what was in {}", and(&others)),
-        (false, true) => format!("{gone}whatever was {}", first.join(", and ")),
-        (false, false) => {
-            let first = first.join(", and ");
-            format!(
-                "{gone}whatever was {first}.  Nor is what was in {}",
-                and(&others)
-            )
-        }
-    };
-    let dirs = [&[MEDIA], &others[..], own].concat();
-    let after_all = walk.after_all(&dirs);
-    if !after_all.is_empty() {
-        let some = and(&after_all);
-        text = format!(
-            "{text}.  But what was in {some} is there: the backup was made of that by name"
-        );
+    let first = first.join(", and ");
+    let mut sentences = vec![match (&first[..], &others[..]) {
+        ("", []) => "Mondo left out nothing that people keep files in".into(),
+        ("", _) => format!("{gone}what was in {}", and(&others)),
+        (_, []) => format!("{gone}whatever was {first}"),
+        _ => format!(
+            "{gone}whatever was {first}.  Nor is what was in {}",
+            and(&others)
+        ),
+    }];
+
+    let by_name = walk.after_all(&[&[MEDIA], &others[..], own].concat());
+    if !by_name.is_empty() {
+        sentences.push(format!(
+            "But what was in {} is there: the backup was made of that by name",
+            and(&by_name)
+        ));
     }
     if !walk.everything() {
-        let from = list(&walk.from, PATHS_MAX);
-        text = format!(
-            "{text}.  And it was made of {from} alone (`-I`), so what was beside that is gone too"
-        );
+        sentences.push(format!(
+            "And it was made of {} alone (`-I`), so what was beside that is gone too",
+            list(&walk.from, PATHS_MAX)
+        ));
     }
-    if what.is_none() {
-        text.push_str(if facts.has_log() {
-            ".  Mondo's log doesn't say whether more was excluded when the backup was made"
+    if excluded.is_none() {
+        let unknown = if facts.has_log() {
+            "Mondo's log doesn't say whether more was excluded when the backup was made"
         } else {
-            ".  Whether more was left out when the backup was made isn't known without Mondo's log"
-        });
+            "Whether more was left out when the backup was made isn't known without Mondo's log"
+        };
+        sentences.push(unknown.into());
     }
-    text
+    sentences.join(".  ")
+}
+
+/// `/a, /b and /c`.
+fn and(all: &[&str]) -> String {
+    match all {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => all.join(", "),
+    }
+}
+
+/// `/a, /b and 3 more`, with MOST of them by name.
+fn list(all: &[&str], most: usize) -> String {
+    let named: Vec<String> = all.iter().take(most).map(|p| show(p.as_bytes())).collect();
+    let named = named.join(", ");
+    match all.len().saturating_sub(most) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
 }
 
 /// A backup of less than the whole system, as far as it is known.  Mondo writes full
@@ -416,23 +437,6 @@ const GONE: &str =
 const NO_START: &str = "the restored system may not start before the missing directories are there \
                         again.  And whatever else wasn't saved is gone: it must come from another \
                         backup";
-
-/// `/a, /b and /c`.
-fn and(all: &[&str]) -> String {
-    match all {
-        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
-        _ => all.join(", "),
-    }
-}
-
-fn list(all: &[&str], most: usize) -> String {
-    let some: Vec<String> = all.iter().take(most).map(|p| show(p.as_bytes())).collect();
-    let some = some.join(", ");
-    match all.len().saturating_sub(most) {
-        0 => some,
-        more => format!("{some} and {more} more"),
-    }
-}
 
 /// Where an image was mounted, a snap's as a rule, of which the backup has files,
 /// and how many each has.

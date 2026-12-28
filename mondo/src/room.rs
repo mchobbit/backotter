@@ -164,6 +164,7 @@ const FAST_LINK: usize = 59;
 /// The file systems of MOUNTS, each once, and the first mount of each.  PLACES are the
 /// layout's, which knows more of them.
 fn volumes<'a>(mounts: &'a [Mount], places: &[Place]) -> Vec<(&'a Mount, Volume, Holds)> {
+    // autorewritten
     let mut all: Vec<(&Mount, Volume, Holds)> = Vec::new();
     for m in mounts {
         let at = m.at.bytes();
@@ -173,22 +174,23 @@ fn volumes<'a>(mounts: &'a [Mount], places: &[Place]) -> Vec<(&'a Mount, Volume,
         }
         // One that doesn't say how much is free can only be tried.
         let free = sys::free(&m.dir).unwrap_or_default();
-        let known = places.iter().find(|p| p.volume.has(at));
-        let v = known.map_or_else(|| Volume::new(&m.fstype, free.block), |p| p.volume.clone());
+        let known = places.iter().map(|p| &p.volume).find(|v| v.has(at));
         let v = Volume {
             at: vec![at.to_vec()],
             block: free.block,
-            ..v
+            ..known.map_or_else(|| Volume::new(&m.fstype, free.block), Volume::clone)
         };
+        let most = if v.takes_all() {
+            free.bytes.saturating_add(v.made())
+        } else {
+            u64::MAX
+        };
+        let files = v.inodes(free.files);
         let holds = Holds {
             bytes: free.bytes - v.kept(free.bytes),
-            most: if v.takes_all() {
-                free.bytes.saturating_add(v.made())
-            } else {
-                u64::MAX
-            },
-            files: v.inodes(free.files),
-            most_files: v.inodes(free.files),
+            most,
+            files,
+            most_files: files,
         };
         all.push((m, v, holds));
     }
@@ -208,11 +210,15 @@ pub fn enough(
     target: &Target,
     places: &[Place],
 ) -> Result<Vec<String>, Refusal> {
+    // autorewritten
     let all = volumes(&target.mounts, places);
     let volumes: Vec<Volume> = all.iter().map(|(_, v, _)| v.clone()).collect();
+    let all_fit = |worst: Vec<(u64, u64)>| {
+        let mut each = worst.into_iter().zip(&all);
+        each.all(|((bytes, files), (.., holds))| bytes <= holds.bytes && files <= holds.files)
+    };
     // Without the lists only the sets can tell.
-    let fit = |(bytes, files): &(u64, u64), h: &Holds| *bytes <= h.bytes && *files <= h.files;
-    if at_worst(media, &volumes).is_some_and(|w| w.iter().zip(&all).all(|(n, a)| fit(n, &a.2))) {
+    if at_worst(media, &volumes).is_some_and(all_fit) {
         return Ok(Vec::new());
     }
     eprintln!(
@@ -240,39 +246,42 @@ fn judge(
     need: Need,
     place: Option<&Place>,
 ) -> Result<Option<String>, Refusal> {
+    // autorewritten
     let fits = need.fits(holds);
     if fits == Fits::Yes {
         return Ok(None);
     }
-    let kind = show(m.fstype.as_bytes());
-    let name = || format!("{} ({kind})", v.show());
-    let name = place.map_or_else(name, Place::named);
-    let bytes = |n: u64| format!("{} ({n} bytes)", size(n));
+    let few_inodes = need.fits_files(holds) != Fits::Yes;
     let mut lacks = Vec::new();
     if need.fits_bytes(holds) != Fits::Yes {
-        let (need, free) = (need.told(holds), bytes(holds.bytes));
-        lacks.push(format!("they take {need}, and {free} are free"));
+        lacks.push(format!(
+            "they take {}, and {} ({} bytes) are free",
+            need.told(holds),
+            size(holds.bytes),
+            holds.bytes
+        ));
     }
-    let files = need.fits_files(holds) != Fits::Yes;
-    if files {
+    if few_inodes {
         lacks.push(format!(
             "they are {} files, directories and links, and {} inodes are free",
             need.files, holds.files
         ));
     }
     let lacks = lacks.join(".  And ");
+    let name = place.map_or_else(
+        || format!("{} ({})", v.show(), show(m.fstype.as_bytes())),
+        Place::named,
+    );
     if fits == Fits::Unsure {
-        let why = if v.is_btrfs() {
-            format!(".  It can't be told beforehand: {BTRFS}")
-        } else {
-            String::new()
-        };
-        return Ok(Some(format!(
-            "the files may not fit on {name}: {lacks}{why}"
-        )));
+        let mut text = format!("the files may not fit on {name}: {lacks}");
+        if v.is_btrfs() {
+            text += &format!(".  It can't be told beforehand: {BTRFS}");
+        }
+        return Ok(Some(text));
     }
     let remedy = match place {
-        _ if files => more_inodes(&v.show(), need.files),
+        // More room alone brings no inodes.
+        _ if few_inodes => more_inodes(&v.show(), need.files),
         Some(p) => p.remedy(Some(gain(need, p.holds.bytes, v))),
         None => "restore into a larger one.  `bko-mondo check --layout FILE` says what makes it \
                  larger"

@@ -210,7 +210,10 @@ fn in_halves(b: &[u8], low: usize, high: usize) -> u64 {
     (u64::from(le32(b, high)) << 32) | u64::from(le32(b, low))
 }
 
+/// The ext on SRC, or the external journal of one.  The offsets are those of
+/// the kernel's `struct ext4_super_block`.
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    // autorewritten
     let b = src.read_exact_at(SB, 1024)?;
     if le16(&b, 56) != MAGIC {
         return None;
@@ -219,125 +222,12 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     if log_block > 6 {
         return None; // block size beyond 64 KiB: not a real superblock
     }
-    let block_size = 1024u64 << log_block;
-    let (compat, incompat, ro) = (le32(&b, 92), le32(&b, 96), le32(&b, 100));
-    let is64 = incompat & 0x0080 != 0;
-    let hi = |o: usize| {
-        if is64 {
-            u64::from(le32(&b, o)) << 32
-        } else {
-            0
-        }
-    };
-    let blocks = u64::from(le32(&b, 4)) | hi(336);
-    let reserved = u64::from(le32(&b, 8)) | hi(340);
-    let free = u64::from(le32(&b, 12)) | hi(344);
-    let kind = version(compat, incompat, ro);
-    let state = le16(&b, 58);
-    let errors = match le16(&b, 60) {
-        1 => "continue",
-        2 => "remount-ro",
-        3 => "panic",
-        _ => "unknown",
-    };
-    let creator = match le32(&b, 72) {
-        0 => "Linux",
-        1 => "Hurd",
-        2 => "Masix",
-        3 => "FreeBSD",
-        4 => "Lites",
-        _ => "unknown",
-    };
-    let hash_version = match u8_at(&b, 252) {
-        0 => "legacy",
-        1 => "half_md4",
-        2 => "tea",
-        3 => "legacy_unsigned",
-        4 => "half_md4_unsigned",
-        5 => "tea_unsigned",
-        6 => "siphash",
-        _ => "unknown",
-    };
-    let journal_uuid = sub(&b, 208, 16);
-    let mut d = Obj::new()
-        .set("block_size", block_size)
-        .set("blocks", blocks)
-        .set("size_bytes", blocks * block_size)
-        .set("free_blocks", free)
-        .set("reserved_blocks", reserved)
-        .set("inodes", le32(&b, 0))
-        .set("free_inodes", le32(&b, 16))
-        .set("inode_size", le16(&b, 88))
-        .set("inodes_per_group", le32(&b, 40))
-        .set("blocks_per_group", le32(&b, 32))
-        .set("first_data_block", le32(&b, 20))
-        .set("revision", le32(&b, 76))
-        .set("features", feature_names(compat, incompat, ro))
-        .set("state", if state & 1 != 0 { "clean" } else { "not clean" })
-        .set("has_errors", state & 2 != 0)
-        .set("errors_behavior", errors)
-        .set("creator_os", creator)
-        .set("reserved_gdt_blocks", le16(&b, 206))
-        .set("default_hash", hash_version)
-        .set("hash_seed", uuid(sub(&b, 236, 16)))
-        .set("mkfs_time", le32(&b, 264))
-        .set("last_mounted_on", crate::bytes::label(sub(&b, 136, 64)));
-    if incompat & 0x0200 != 0 {
-        d.put("flex_bg_size", 1u64 << u8_at(&b, 372).min(31));
-    }
-    if is64 {
-        d.put("descriptor_size", le16(&b, 254));
-    }
-    // RAID hints for the allocator (mke2fs -E stride=,stripe_width=), in
-    // blocks; 0 when not set.
-    let (stride, stripe) = (le16(&b, 0x164), le32(&b, 0x170));
-    if stride != 0 {
-        d.put("raid_stride", stride);
-    }
-    if stripe != 0 {
-        d.put("raid_stripe_width", stripe);
-    }
-    if ro & 0x0200 != 0 {
-        d.put("cluster_size", 1024u64 << le32(&b, 28).min(30));
-    }
-    // Only where load gives mke2fs a size (`orphan_file_too_big`).
-    let ratio = if ro & 0x0200 != 0 {
-        (1024u64 << le32(&b, 28).min(30)) / block_size
-    } else {
-        1
-    };
-    if compat & 0x1000 != 0 && orphan_file_too_big(blocks, block_size, ratio) {
-        if let Some(n) = orphan_file_blocks(src, &b, block_size) {
-            d.put("orphan_file_blocks", n);
-        }
-    }
-    if ro & 0x0040 != 0 {
-        d.put("min_extra_isize", le16(&b, 348));
-        d.put("want_extra_isize", le16(&b, 350));
-    }
-    if incompat & 0x20000 != 0 {
-        d.put(
-            "encoding",
-            if le16(&b, 0x27c) == 1 {
-                "utf8"
-            } else {
-                "unknown"
-            },
-        );
-    }
-    if journal_uuid.iter().any(|&x| x != 0) {
-        d.put("journal_uuid", uuid(journal_uuid));
-    }
-    if compat & 0x0004 != 0 {
-        d.put("journal_inode", le32(&b, 224));
-    }
-    let journal_dev = le32(&b, 228);
-    if journal_dev != 0 {
-        d.put(
-            "journal_device",
-            format!("{}:{}", (journal_dev >> 8) & 0xfff, journal_dev & 0xff),
-        );
-    }
+    let block_size = 1024 << log_block;
+    let blocks = block_count(&b, 4, 336);
+
+    let mut d = details(&b, blocks, block_size);
+    add_optional(&mut d, src, &b, blocks, block_size);
+    let kind = version(le32(&b, 92), le32(&b, 96), le32(&b, 100));
     Some(Content {
         kind: kind.to_string(),
         usage: if kind == "jbd" { "other" } else { "filesystem" },
@@ -347,6 +237,134 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         details: d,
         extra: None,
     })
+}
+
+/// A number of blocks that the superblock B keeps in two halves, at LO and
+/// HI.  Without 64bit the high one means nothing.
+fn block_count(b: &[u8], lo: usize, hi: usize) -> u64 {
+    const INCOMPAT_64BIT: u32 = 0x0080;
+    let high = if le32(b, 96) & INCOMPAT_64BIT != 0 {
+        le32(b, hi)
+    } else {
+        0
+    };
+    (u64::from(high) << 32) | u64::from(le32(b, lo))
+}
+
+/// What is reported of every ext, as the superblock B has it.
+fn details(b: &[u8], blocks: u64, block_size: u64) -> Obj {
+    // autorewritten
+    let state = le16(b, 58);
+    let errors = match le16(b, 60) {
+        1 => "continue",
+        2 => "remount-ro",
+        3 => "panic",
+        _ => "unknown",
+    };
+    let creator = match le32(b, 72) {
+        0 => "Linux",
+        1 => "Hurd",
+        2 => "Masix",
+        3 => "FreeBSD",
+        4 => "Lites",
+        _ => "unknown",
+    };
+    let hash = match u8_at(b, 252) {
+        0 => "legacy",
+        1 => "half_md4",
+        2 => "tea",
+        3 => "legacy_unsigned",
+        4 => "half_md4_unsigned",
+        5 => "tea_unsigned",
+        6 => "siphash",
+        _ => "unknown",
+    };
+    let features = feature_names(le32(b, 92), le32(b, 96), le32(b, 100));
+    Obj::new()
+        .set("block_size", block_size)
+        .set("blocks", blocks)
+        .set("size_bytes", blocks * block_size)
+        .set("free_blocks", block_count(b, 12, 344))
+        .set("reserved_blocks", block_count(b, 8, 340))
+        .set("inodes", le32(b, 0))
+        .set("free_inodes", le32(b, 16))
+        .set("inode_size", le16(b, 88))
+        .set("inodes_per_group", le32(b, 40))
+        .set("blocks_per_group", le32(b, 32))
+        .set("first_data_block", le32(b, 20))
+        .set("revision", le32(b, 76))
+        .set("features", features)
+        .set("state", if state & 1 != 0 { "clean" } else { "not clean" })
+        .set("has_errors", state & 2 != 0)
+        .set("errors_behavior", errors)
+        .set("creator_os", creator)
+        .set("reserved_gdt_blocks", le16(b, 206))
+        .set("default_hash", hash)
+        .set("hash_seed", uuid(sub(b, 236, 16)))
+        .set("mkfs_time", le32(b, 264))
+        .set("last_mounted_on", crate::bytes::label(sub(b, 136, 64)))
+}
+
+/// Adds to D what only an ext with the feature, or with the field set, has.
+fn add_optional(d: &mut Obj, src: &dyn ByteSource, b: &[u8], blocks: u64, block_size: u64) {
+    // autorewritten
+    const COMPAT_HAS_JOURNAL: u32 = 0x0004;
+    const COMPAT_ORPHAN_FILE: u32 = 0x1000;
+    const INCOMPAT_64BIT: u32 = 0x0080;
+    const INCOMPAT_FLEX_BG: u32 = 0x0200;
+    const INCOMPAT_CASEFOLD: u32 = 0x20000;
+    const RO_EXTRA_ISIZE: u32 = 0x0040;
+    const RO_BIGALLOC: u32 = 0x0200;
+    let (compat, incompat, ro) = (le32(b, 92), le32(b, 96), le32(b, 100));
+
+    if incompat & INCOMPAT_FLEX_BG != 0 {
+        d.put("flex_bg_size", 1u64 << u8_at(b, 372).min(31));
+    }
+    if incompat & INCOMPAT_64BIT != 0 {
+        d.put("descriptor_size", le16(b, 254));
+    }
+    // RAID hints for the allocator (mke2fs -E stride=,stripe_width=), in
+    // blocks; 0 when not set.
+    let (stride, stripe) = (le16(b, 0x164), le32(b, 0x170));
+    if stride != 0 {
+        d.put("raid_stride", stride);
+    }
+    if stripe != 0 {
+        d.put("raid_stripe_width", stripe);
+    }
+    let blocks_per_cluster = if ro & RO_BIGALLOC != 0 {
+        let cluster_size = 1024u64 << le32(b, 28).min(30);
+        d.put("cluster_size", cluster_size);
+        cluster_size / block_size
+    } else {
+        1
+    };
+    // Only where load gives mke2fs a size (`orphan_file_too_big`).
+    if compat & COMPAT_ORPHAN_FILE != 0
+        && orphan_file_too_big(blocks, block_size, blocks_per_cluster)
+    {
+        d.put_some("orphan_file_blocks", orphan_file_blocks(src, b, block_size));
+    }
+    if ro & RO_EXTRA_ISIZE != 0 {
+        d.put("min_extra_isize", le16(b, 348));
+        d.put("want_extra_isize", le16(b, 350));
+    }
+    if incompat & INCOMPAT_CASEFOLD != 0 {
+        let utf8 = le16(b, 0x27c) == 1;
+        d.put("encoding", if utf8 { "utf8" } else { "unknown" });
+    }
+    let journal_uuid = sub(b, 208, 16);
+    if !crate::bytes::is_zero(journal_uuid) {
+        d.put("journal_uuid", uuid(journal_uuid));
+    }
+    if compat & COMPAT_HAS_JOURNAL != 0 {
+        d.put("journal_inode", le32(b, 224));
+    }
+    let journal_dev = le32(b, 228);
+    if journal_dev != 0 {
+        let (major, minor) = ((journal_dev >> 8) & 0xfff, journal_dev & 0xff);
+        d.put("journal_device", format!("{major}:{minor}"));
+    }
 }
 
 #[cfg(test)]

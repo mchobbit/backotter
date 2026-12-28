@@ -297,17 +297,18 @@ pub fn raidtab(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
 ///
 /// As `fstab`.
 pub fn mdstat(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
+    // autorewritten
     const WHAT: &str = "the log's mdstat section";
     let mut out = Vec::new();
     for row in lines(WHAT, text) {
         let (n, line) = row?;
         // An array's own lines are indented.
-        if line.trim().is_empty() || line.starts_with([' ', '\t']) {
+        if line.starts_with([' ', '\t']) || line.trim().is_empty() {
             continue;
         }
-        match line.split_once(':') {
-            Some((key, _)) if matches!(key.trim_end(), "Personalities" | "unused devices") => {}
-            Some((name, _)) if name.starts_with("md") => out.push(name.trim_end().into()),
+        match line.split_once(':').map(|(key, _)| key.trim_end()) {
+            Some("Personalities" | "unused devices") => {}
+            Some(name) if name.starts_with("md") => out.push(name.into()),
             _ => return Err(bad(WHAT, n, line)),
         }
     }
@@ -318,25 +319,28 @@ pub fn mdstat(text: &[u8]) -> Result<Vec<String>, NotUnderstood> {
 ///
 /// As `fstab`.
 pub fn mounts(text: &[u8]) -> Result<Vec<Mounted>, NotUnderstood> {
-    let what = "the log's mount section";
+    const WHAT: &str = "the log's mount section";
     let mut out = Vec::new();
-    for row in lines(what, text) {
+    for row in lines(WHAT, text) {
         let (n, line) = row?;
-        out.push(mounted(line).ok_or_else(|| bad(what, n, line))?);
+        out.push(mounted(line).ok_or_else(|| bad(WHAT, n, line))?);
     }
-    few(what, out)
+    few(WHAT, out)
 }
 
 /// `SPEC on DIR type TYPE (OPTIONS)`.  DIR can have any of these words in it,
 /// so the end is taken off from the right, and SPEC goes up to the first
 /// ` on /`: no name of a device has that.
 fn mounted(line: &str) -> Option<Mounted> {
+    // autorewritten
     let (rest, options) = line.strip_suffix(')')?.rsplit_once(" (")?;
     let (rest, fstype) = rest.rsplit_once(" type ")?;
-    let at = rest.find(" on /")?;
-    let (source, target) = (&rest[..at], &rest[at + 4..]);
-    let one_word = |s: &str| !s.is_empty() && !s.contains([' ', '\t']);
-    (one_word(fstype) && !source.is_empty()).then(|| Mounted {
+    let (source, _) = rest.split_once(" on /")?;
+    let target = &rest[source.len() + " on ".len()..];
+    if source.is_empty() || fstype.is_empty() || fstype.contains([' ', '\t']) {
+        return None;
+    }
+    Some(Mounted {
         source: source.into(),
         target: target.into(),
         fstype: fstype.into(),

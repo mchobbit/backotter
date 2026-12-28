@@ -124,10 +124,22 @@ fn started(t: &Tree, label: &str, file: &str) {
         }
         return;
     }
-    let entry = efi_load_option(label, 1, 2048, FAT_SECTORS, &part_uuid(1), file);
-    t.file(&var("Boot0001"), entry)
+    t.file(&var("Boot0001"), load_option(label, 1, file))
         .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0])
         .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+}
+
+/// NVRAM's entry LABEL on the disk's FAT PART, 1 or 2, for FILE: a loader,
+/// and after a space its optional data, if any.
+fn load_option(label: &str, part: u32, file: &str) -> Vec<u8> {
+    let (file, data) = file.split_once(' ').unwrap_or((file, ""));
+    let (start, uuid) = (
+        2048 + u64::from(part - 1) * FAT_SECTORS,
+        part_uuid(part as usize),
+    );
+    let mut o = efi_load_option(label, part, start, FAT_SECTORS, &uuid, file);
+    o.extend(data.encode_utf16().flat_map(u16::to_le_bytes));
+    o
 }
 
 /// The `LoaderInfo` that the loader left.
@@ -551,8 +563,7 @@ fn debian_beside(t: &Tree, stub: bool, entries: &[(&str, &str)]) {
     }
     let (mut order, mut current) = (vec![7u8, 0, 0, 0], 0);
     for (n, (label, file)) in (1u8..).zip(entries) {
-        let entry = efi_load_option(label, 1, 2048, FAT_SECTORS, &part_uuid(1), file);
-        t.file(&var(&format!("Boot000{n}")), entry);
+        t.file(&var(&format!("Boot000{n}")), load_option(label, 1, file));
         order.extend([n, 0]);
         if *label == "debian" {
             current = n;
@@ -769,7 +780,13 @@ fn sd_boot_images_of_this_system() {
     );
     let v = dump(&t);
     accepted(&v, "systemd-boot");
-    assert_eq!(fat(&v), [boot, format!("/boot/tyron/{KV}/initrd")]);
+    let want = [boot, format!("/boot/tyron/{KV}/initrd")];
+    assert_eq!(fat(&v), want);
+    // So too where the ESP has another system's.
+    sd_boot_entry(&t, "/boot/efi", "debian", KV, false);
+    let v = dump(&t);
+    accepted(&v, "systemd-boot");
+    assert_eq!(fat(&v), want);
 }
 
 /// Limine beside another system: an ESP too small for the second kernel's
@@ -1275,8 +1292,10 @@ fn steps(b: &Built) -> Vec<String> {
         .collect()
 }
 
-/// The boot entry LABEL for FILE on the target's first partition.
+/// The boot entry LABEL for FILE (`load_option`) on the target's first
+/// partition.
 fn entry(label: &str, file: &str) -> String {
+    let file = file.replacen(' ', " --unicode ", 1);
     format!(
         "efibootmgr --quiet --create --disk /dev/nvme1n1 --part 1 --label {label} --loader {file}"
     )
@@ -1358,6 +1377,12 @@ fn uefi_grub_folders() {
     t.file("/etc/os-release", tyson);
     assert_eq!(to(&t), ["tyron"]);
     grub_in(&t, "soplos");
+    assert_eq!(to(&t), ["tyron"]);
+    // Started from the menu of another edition on the same ESP: with this
+    // one's own GRUB there, that is another Soplos.
+    let t = grub_uefi(false);
+    grub_in(&t, "tyson");
+    started(&t, "tyson", "\\EFI\\tyson\\grubx64.efi");
     assert_eq!(to(&t), ["tyron"]);
 }
 
@@ -1477,12 +1502,21 @@ fn sdboot_behind_shim() {
     install(&t, &["shim-signed"]);
     t.file("/boot/efi/EFI/soplos/shimx64.efi", vec![1u8; 300])
         .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![1u8; 300]);
-    started(&t, "Soplos Linux", "\\EFI\\soplos\\shimx64.efi");
-    let all = steps(&plan(&t, &[]));
+    started(&t, "Soplos Linux", SHIM_FILE);
+    let b = plan(&t, &[]);
+    let all = steps(&b);
     assert_eq!(all.len(), 4, "{all:?}");
-    assert_eq!(all[3], entry("Soplos Linux", "\\EFI\\soplos\\shimx64.efi"));
+    assert_eq!(all[3], entry("Soplos Linux", SHIM_FILE));
+    assert!(!has_note(&b, "WARNING"), "{:?}", b.notes);
+    // Shim at the fallback path finds systemd-boot only by fbx64.efi.
+    let warned = |t: &Tree| has_note(&plan(t, &["--no-nvram"]), "WARNING: Soplos Linux may not ");
+    assert!(warned(&t));
+    t.file("/boot/efi/EFI/BOOT/fbx64.efi", "fallback");
+    assert!(!warned(&t));
 }
 
+/// Debian's entry for shim, which tells it to start systemd-boot.
+const SHIM_FILE: &str = "\\EFI\\soplos\\shimx64.efi \\EFI\\systemd\\systemd-bootx64.efi \\0";
 const LIMINE_FILE: &str = "\\EFI\\tyron\\BOOTX64.EFI";
 
 /// /boot inside the LUKS2 root; two kernels, each with its copy.
@@ -1580,12 +1614,7 @@ fn own_entry_first_beside_debian() {
             "systemd",
             SD_BOOT_FILE,
         ),
-        (
-            || sd_boot(false, true),
-            "Soplos Linux",
-            "soplos",
-            "\\EFI\\soplos\\shimx64.efi",
-        ),
+        (|| sd_boot(false, true), "Soplos Linux", "soplos", SHIM_FILE),
         (
             || limine_uefi(uefi_disk(false)),
             "Soplos Linux",
@@ -1610,13 +1639,22 @@ fn own_entry_first_beside_debian() {
             let all = b.notes.iter().filter(|n| n.contains(part));
             assert_eq!(all.count(), 1, "{file} {part}: {:?}", b.notes);
         };
+        // Shim is told to start systemd-boot, as Debian's package does it.
+        let quoted = file.replacen(' ', "' --unicode '", 1);
         let make_it = format!(
-            "efibootmgr --create --disk /dev/nvme1n1 --part 1 --label {dir} --loader '{file}'"
+            "(efibootmgr --create --disk /dev/nvme1n1 --part 1 --label {dir} --loader '{quoted}')"
         );
         // (The last one made is the first in the boot order.)
-        let b = plan(&tree(true, &[debian, (own, file)]), &[]);
+        let t = tree(true, &[debian, (own, file)]);
+        let b = plan(&t, &[]);
         assert_eq!(entries(&b), [entry(debian.0, debian.1), entry(own, file)]);
         said(&b, "is made first, the source's others after it");
+        // Another machine's NVRAM doesn't have the source's to put first.
+        let b = plan(&t, &["--no-nvram"]);
+        said(&b, &make_it);
+        assert!(!has_note(&b, "--bootorder"), "{:?}", b.notes);
+        let nothing = "WARNING: Soplos Linux may not start by itself on the restored machine";
+        assert_eq!(has_note(&b, nothing), dir == "tyron", "{:?}", b.notes);
         let t = tree(true, &[debian]);
         let b = plan(&t, &[]);
         assert_eq!(entries(&b), [entry(debian.0, debian.1), entry(dir, file)]);
@@ -1628,6 +1666,7 @@ fn own_entry_first_beside_debian() {
         let b = plan(&tree(false, &[debian]), &[]);
         assert_eq!(entries(&b), [entry(debian.0, debian.1)]);
         said(&b, "WARNING: EFI/debian's loader is the first ");
+        said(&b, &make_it);
         // Soplos's own first: as the source had them, and nothing said.
         let t = tree(true, &[(own, file), debian]);
         let b = plan(&t, &[]);
@@ -1638,6 +1677,38 @@ fn own_entry_first_beside_debian() {
             b.notes
         );
         assert!(!has_note(&b, "none is made"), "{:?}", b.notes);
+    }
+}
+
+/// An entry for shim without the argument that names systemd-boot starts no
+/// Soplos, also where an old GRUB is beside shim: the one with it goes first,
+/// else a new one.
+#[test]
+fn shim_entry_without_its_argument() {
+    let debian = ("debian", "\\EFI\\debian\\grubx64.efi");
+    let (bare, told) = (
+        ("soplos", "\\EFI\\soplos\\shimx64.efi"),
+        ("Soplos", SHIM_FILE),
+    );
+    let new = ("soplos", SHIM_FILE);
+    for (old_grub, order, want) in [
+        (false, &[debian, bare, told][..], &[bare, debian, told][..]),
+        (false, &[bare, debian, told], &[debian, bare, told]),
+        (false, &[debian, bare], &[bare, debian, new]),
+        (true, &[debian, bare, told], &[bare, debian, told]),
+    ] {
+        let t = sd_boot(false, true);
+        t.file("/boot/efi/EFI/soplos/shimx64.efi", vec![1u8; 300]);
+        debian_beside(&t, true, order);
+        if old_grub {
+            grub_in(&t, "soplos");
+            t.file(&var("BootCurrent"), [6u8, 0, 0, 0, 3, 0]);
+            loader_info(&t, "systemd-boot 263-1");
+        }
+        let b = plan(&t, &[]);
+        let want: Vec<String> = want.iter().map(|(l, f)| entry(l, f)).collect();
+        assert_eq!(steps(&b)[3..], want, "{:?}", b.notes);
+        assert!(has_note(&b, "is made first, the source's others after it"));
     }
 }
 
@@ -1658,6 +1729,20 @@ fn nothing_starts_it_is_said() {
         assert_eq!(has_note(&b, warning), want, "{args:?}: {:?}", b.notes);
         assert_eq!(has_note(&b, how), want, "{args:?}");
     }
+    // Limine's copy at the fallback path needs a limine.conf there; and an
+    // old GRUB's isn't Soplos's loader, whatever is beside it.
+    let fallback = "/boot/efi/EFI/BOOT/BOOTX64.EFI";
+    let warned = |t: &Tree| has_note(&plan(t, &["--no-nvram"]), warning);
+    t.file(fallback, vec![5u8; 300]);
+    assert!(warned(&t));
+    t.file("/boot/efi/EFI/BOOT/limine.conf", "menu");
+    assert!(!warned(&t));
+    grub_in(&t, "tyron");
+    t.file(fallback, vec![2u8; 400]);
+    assert!(warned(&t));
+    for f in [fallback, "/boot/efi/EFI/tyron/grubx64.efi"] {
+        remove(&t, f);
+    }
     started(&t, "tyron", "\\EFI\\tyron\\grubx64.efi");
     assert!(has_note(&plan(&t, &[]), warning));
     started(&t, "", "");
@@ -1674,6 +1759,168 @@ fn nothing_starts_it_is_said() {
         &b,
         "the source's boot order has no entry for EFI/systemd's loader, and none is made: the first one that starts anything is for \\EFI\\debian\\grubx64.efi, "
     ));
+}
+
+/// An old GRUB in Limine's folder isn't put first: Limine's own entry is.
+#[test]
+fn old_grub_beside_limine_not_put_first() {
+    let t = limine_uefi(uefi_disk(false));
+    grub_in(&t, "tyron");
+    let all = [
+        ("debian", "\\EFI\\debian\\grubx64.efi"),
+        ("tyron", "\\EFI\\tyron\\grubx64.efi"),
+        ("Soplos Linux", LIMINE_FILE),
+    ];
+    debian_beside(&t, true, &all);
+    t.file(&var("BootCurrent"), [6u8, 0, 0, 0, 3, 0]);
+    loader_info(&t, "Limine 12.11.1");
+    let made = steps(&plan(&t, &[])).split_off(3);
+    assert_eq!(made, [1, 0, 2].map(|i: usize| entry(all[i].0, all[i].1)));
+}
+
+/// Nobody's known loader first in the boot order (Arch's GRUB), where load
+/// makes a filesystem empty: a WARNING, also with an entry of Soplos's own.
+#[test]
+fn unknown_loader_first_is_a_warning() {
+    let arch = ("GRUB", "\\EFI\\GRUB\\grubx64.efi");
+    let warning = "WARNING: Soplos Linux may not start by itself on the restored machine: the entry for \\EFI\\GRUB\\grubx64.efi is the first ";
+    for entries in [&[arch, ("Soplos Linux", LIMINE_FILE)][..], &[arch]] {
+        let t = limine_uefi(uefi_disk(false));
+        grub_in(&t, "GRUB");
+        debian_beside(&t, false, entries);
+        t.file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+        let b = plan(&t, &[]);
+        assert!(has_note(&b, warning), "{:?}", b.notes);
+        assert!(has_note(&b, "sdb1 (ext4), made empty"), "{:?}", b.notes);
+    }
+    // Nothing made empty.
+    let t = limine_uefi(uefi_disk(false));
+    grub_in(&t, "GRUB");
+    started(&t, arch.0, arch.1);
+    let b = plan(&t, &[]);
+    assert!(!has_note(&b, "WARNING"), "{:?}", b.notes);
+}
+
+/// Limine on UEFI whose FAT is an ESP of its own, at /boot/limine, beside
+/// the one at /boot/efi.
+fn limine_two_esps() -> Tree {
+    let t = machine(
+        "scn-soplos-2esps-limine",
+        Disk {
+            parts: &[
+                Part::Fat("/boot/limine"),
+                Part::Fat("/boot/efi"),
+                Part::Root,
+            ],
+            ..uefi_disk(false)
+        },
+    );
+    let conf = "/boot/limine/EFI/tyron/limine.conf";
+    limine_files(&t, "/boot/limine", conf, &[KV]);
+    t.file("/boot/limine/EFI/tyron/BOOTX64.EFI", vec![5u8; 300])
+        .file(
+            CONF,
+            "FIRMWARE=uefi\nFAT_DIR=/boot/limine\nNAME=tyron\nEFI_FILE=BOOTX64.EFI\n",
+        );
+    started(&t, "Soplos Linux", LIMINE_FILE);
+    t
+}
+
+/// With two ESPs, the loader's own counts: its fallback, the command that
+/// makes its entry, and --removable's copy.  The other one, at /boot/efi, has
+/// another system's fallback.
+#[test]
+fn two_esps_the_loaders_own() {
+    let limine = limine_two_esps();
+    let sd = machine(
+        "scn-soplos-2esps-sdboot",
+        Disk {
+            parts: &[Part::Fat("/boot"), Part::Fat("/boot/efi"), Part::Root],
+            ..uefi_disk(false)
+        },
+    );
+    sd_boot_files(&sd, "/boot");
+    sd_boot_entry(&sd, "/boot", "tyron", KV, true);
+    sd.file("/etc/kernel/entry-token", "tyron\n");
+    remove(&sd, "/boot/EFI/BOOT/BOOTX64.EFI");
+    started(&sd, "Linux Boot Manager", SD_BOOT_FILE);
+    let warning = "WARNING: Soplos Linux may not start by itself on the restored machine";
+    for (t, dir, file, copy) in [
+        (
+            limine,
+            "tyron",
+            LIMINE_FILE,
+            " sh T/boot/limine/EFI/tyron T/boot/limine/EFI/BOOT",
+        ),
+        (
+            sd,
+            "systemd",
+            SD_BOOT_FILE,
+            " && cp T/boot/EFI/systemd/systemd-bootx64.efi T/boot/EFI/BOOT/BOOTX64.EFI; }",
+        ),
+    ] {
+        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", vec![9u8; 200]);
+        let b = plan(&t, &["--no-nvram"]);
+        assert!(has_note(&b, warning), "{:?}", b.notes);
+        let how = format!("--disk /dev/nvme1n1 --part 1 --label {dir} --loader '{file}')");
+        assert!(has_note(&b, &how), "{:?}", b.notes);
+        let b = plan(&t, &["--no-nvram", "--removable"]);
+        assert!(!has_note(&b, "WARNING"), "{:?}", b.notes);
+        let last = steps(&b).pop().unwrap();
+        assert!(last.ends_with(copy), "{last}");
+    }
+}
+
+/// A Limine left on another ESP isn't put first: its images are old ones.
+#[test]
+fn limine_on_another_esp_not_put_first() {
+    let t = limine_two_esps();
+    limine_files(&t, "/boot/efi", "/boot/efi/EFI/tyron/limine.conf", &[KV]);
+    t.file("/boot/efi/EFI/tyron/BOOTX64.EFI", vec![5u8; 300]);
+    let debian = "\\EFI\\debian\\grubx64.efi";
+    let all = [
+        ("debian", debian),
+        ("old", LIMINE_FILE),
+        ("own", LIMINE_FILE),
+    ];
+    debian_beside(&t, true, &all);
+    t.file(&var("Boot0001"), load_option("debian", 2, debian))
+        .file(&var("Boot0002"), load_option("old", 2, LIMINE_FILE));
+    let second = |l, f| entry(l, f).replace("--part 1", "--part 2");
+    assert_eq!(
+        steps(&plan(&t, &[]))[3..],
+        [
+            second("old", LIMINE_FILE),
+            second("debian", debian),
+            entry("own", LIMINE_FILE)
+        ]
+    );
+}
+
+/// The loader's FAT that is no ESP, or an ESP that is no partition of a disk:
+/// nothing load does is known to start Soplos, and there is no command with
+/// the disk in it.
+#[test]
+fn loader_on_no_plain_esp_is_a_warning() {
+    let warning = "WARNING: Soplos Linux may not start by itself on the restored machine";
+    let with_esps = |t: &Tree, change: &dyn Fn(&mut Vec<Value>)| {
+        let mut v = dump(t);
+        let Some(Value::Arr(esps)) = v.get_mut("boot").and_then(|b| b.get_mut("esps")) else {
+            panic!("no boot.esps")
+        };
+        change(esps);
+        plan_of(&v, &["--no-nvram", "--removable"])
+    };
+    let b = with_esps(&limine_two_esps(), &|esps| {
+        esps.retain(|e| e.get_str("mounted_at") != Some("/boot/limine"));
+    });
+    assert!(has_note(&b, warning), "{:?}", b.notes);
+    let t = sd_boot(false, true);
+    t.file("/boot/efi/EFI/soplos/shimx64.efi", vec![1u8; 300]);
+    let b = with_esps(&t, &|esps| esps[0].put("device", "md127"));
+    assert!(has_note(&b, warning), "{:?}", b.notes);
+    let how = "(efibootmgr --create --loader), for shim with --unicode '\\EFI\\systemd\\systemd-bootx64.efi \\0'";
+    assert!(has_note(&b, how), "{:?}", b.notes);
 }
 
 /// Limine's boot code goes last, on the target of the disk that its FAT is

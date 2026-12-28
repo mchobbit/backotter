@@ -18,7 +18,7 @@ const ENROLLED: &str = "/etc/soplos-kernel-installer/limine-enrolled";
 const SD_BOOT: &str = "efi/systemd/systemd-bootx64.efi";
 const FALLBACK: &str = "efi/boot/bootx64.efi";
 /// The editions' codenames.
-const EDITIONS: [&str; 4] = ["tyron", "tyson", "boro", "sway"];
+pub(crate) const EDITIONS: [&str; 4] = ["tyron", "tyson", "boro", "sway"];
 /// Less free than this on a FAT with images: dump warns (our judgement).
 const FAT_FREE: u64 = 64 << 20;
 
@@ -405,7 +405,8 @@ impl<'a> Report<'a> {
 
     /// The images that systemd-boot's entries of this system name, and where
     /// they are looked for: kernel-install's, under the entry token, else the
-    /// machine ID, on the ESP with systemd-boot, or in /boot where it has none.
+    /// machine ID, on the ESP with systemd-boot and on a FAT /boot (which it
+    /// reads both).
     fn sd_boot_images(&self) -> (Vec<Image>, String) {
         let mut ids = gentoo_bls::ENTRY_TOKEN.iter().chain(&["/etc/machine-id"]);
         let token = ids.find_map(|p| self.sys.read_trim(p)).unwrap_or_default();
@@ -413,25 +414,26 @@ impl<'a> Report<'a> {
         let esp = esp
             .and_then(|(e, ..)| e.get_str("mounted_at"))
             .unwrap_or("/boot");
-        let bls = |at| {
-            let sd = systemd_boot_json(self.sys, at)?;
-            Some((at, gentoo_bls::bls_json(self.sys, at, &sd)?))
-        };
-        let (at, bls) = bls(esp)
-            .or_else(|| bls("/boot"))
-            .unwrap_or((esp, Value::Null));
-        let mut images: Vec<Image> = Vec::new();
-        for k in bls.arr_at(&["kernels"]) {
-            // (An entry whose image isn't there has no size for it.)
-            let ours = k.get_str("token") == Some(&token) && k.get_u64("initrd_bytes").is_some();
-            if let (true, Some(v), Some(i)) = (ours, k.get_str("version"), k.get_str("initrd")) {
-                let image = (v.into(), format!("{at}{i}"));
-                if !images.contains(&image) {
-                    images.push(image);
+        let boot = Some("/boot").filter(|b| *b != esp && self.fat_at(b).is_some());
+        let (mut images, mut place): (Vec<Image>, _) = (Vec::new(), esp);
+        for at in [esp].into_iter().chain(boot) {
+            let sd = systemd_boot_json(self.sys, at).unwrap_or(Value::Null);
+            let bls = gentoo_bls::bls_json(self.sys, at, &sd).unwrap_or(Value::Null);
+            let kernels = bls.arr_at(&["kernels"]).iter();
+            for k in kernels.filter(|k| k.get_str("token") == Some(&token)) {
+                place = at;
+                // (An entry whose image isn't there has no size for it.)
+                let there = k.get_u64("initrd_bytes").is_some();
+                if let (true, Some(v), Some(i)) = (there, k.get_str("version"), k.get_str("initrd"))
+                {
+                    let image = (v.into(), format!("{at}{i}"));
+                    if !images.contains(&image) {
+                        images.push(image);
+                    }
                 }
             }
         }
-        (images, format!("{at}/{token}/K/"))
+        (images, format!("{place}/{token}/K/"))
     }
 
     /// The refusal where the files and the last start don't agree on one of

@@ -13,8 +13,10 @@
 
 use super::commands::{
     Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_KEEP_MODE, DRACUT_ONE_IMAGE_KEEP_MODE_TAB,
-    DRACUT_ONE_IMAGE_TAB, Loader, dir_has, own_first_fix, safe_target_subpath,
+    DRACUT_ONE_IMAGE_TAB, Loader, OptionalData, dir_has, efi_dir_of, efi_optional_data,
+    safe_target_subpath,
 };
+use crate::boot::soplos::EDITIONS;
 use crate::json::Value;
 
 /// Limine's BIOS boot code: `sh -c LIMINE_BIOS sh FAT DISK [NUMBER]` in the
@@ -62,6 +64,19 @@ impl Builder<'_> {
                 .filter(|e| one_name(e))
                 .unwrap_or("soplos")
                 .to_string()
+        })
+    }
+
+    /// Whether EFI/DIR is another Soplos's: another edition's, where this
+    /// edition's own has a GRUB or shim.  Without one there, DIR can be this
+    /// Soplos's from before a change of edition.
+    pub(super) fn other_soplos_dir(&self, dir: &str) -> bool {
+        let names = self.boot_names();
+        self.soplos_efi_dir().is_some_and(|own| {
+            let has = |f| dir_has(self.grub_esp_files(), &own, &format!("/{f}"));
+            !own.eq_ignore_ascii_case(dir)
+                && EDITIONS.iter().any(|e| e.eq_ignore_ascii_case(dir))
+                && (has(names.grub) || has(names.shim))
         })
     }
 
@@ -148,12 +163,86 @@ impl Builder<'_> {
         }
     }
 
+    /// The index in boot.esps of the ESP with that loader: its entry, its
+    /// fallback copy and --removable's are for that one (`grub_esp`).
+    pub(super) fn soplos_esp(&self) -> Option<usize> {
+        if !self.soplos_loader_kept() {
+            return None;
+        }
+        let limine = self.layout.str_at(&["boot", "soplos", "limine", "fat"]);
+        let sd_boot = format!("/{}", self.boot_names().systemd_boot);
+        let mut esps = self.layout.arr(&["boot", "esps"]).iter();
+        esps.position(|e| match limine {
+            Some(fat) => e.get_str("mounted_at") == Some(fat),
+            None => dir_has(e.arr_at(&["contents", "files"]), "systemd", &sd_boot),
+        })
+    }
+
+    /// The optional data with which EFI/OWN's shim starts systemd-boot, as
+    /// Debian's systemd-boot.postinst writes it.  None: OWN's loader is no
+    /// such shim.
+    pub(super) fn soplos_shim_starts(&self, own: &str) -> Option<String> {
+        let shim = self.soplos_loader_kept() && self.soplos_loader_file(own).is_none();
+        shim.then(|| format!("\\EFI\\systemd\\{} \\0", self.boot_names().systemd_boot))
+    }
+
+    /// Whether the boot entry E, for FILE on the I'th of boot.esps, starts
+    /// Soplos where that loader is kept.  COPIES, FILE or what it is a copy
+    /// of in this system's folders, must have the loader's own file (a
+    /// Limine with its limine.conf beside FILE), or shim's, told to start
+    /// systemd-boot by E or, at the fallback path, by fbx64.efi: a GRUB from
+    /// before a change of loader stops at its prompt.  None: such a shim
+    /// without that, and with no GRUB beside it, starts nothing.
+    pub(super) fn soplos_starts(
+        &self,
+        e: &Value,
+        i: Option<usize>,
+        file: &Value,
+        copies: &[&Value],
+    ) -> Option<bool> {
+        if !self.soplos_loader_kept() {
+            return Some(true);
+        }
+        let names = self.boot_names();
+        let path = |f: &Value| f.get_str("path").unwrap_or_default().to_string();
+        let is = |f: &Value, p: &str| path(f).eq_ignore_ascii_case(p);
+        let esp = i.unwrap_or_default().to_string();
+        let files = self
+            .layout
+            .arr(&["boot", "esps", &esp, "contents", "files"]);
+        let at = path(file);
+        let dir = at.rsplit_once('/').map_or("", |(d, _)| d);
+        let beside = |n: &str| files.iter().any(|f| is(f, &format!("{dir}/{n}")));
+        // Whether a copy is the file that NAME gives for its folder.
+        let any = |name: &dyn Fn(&str) -> Option<&'static str>| {
+            copies.iter().any(|f| {
+                efi_dir_of(&path(f)).is_some_and(|d| {
+                    name(&d.to_ascii_lowercase()).is_some_and(|n| is(f, &format!("EFI/{d}/{n}")))
+                })
+            })
+        };
+        let limine = self.layout.str_at(&["boot", "loader", "name"]) == Some("limine");
+        let mut starts = any(&|d| self.soplos_loader_file(d)) && (!limine || beside("limine.conf"));
+        if !limine && any(&|_| Some(names.shim)) {
+            let told = efi_optional_data(e);
+            let systemd = matches!(&told, Some(OptionalData::Text(t))
+                if t.to_ascii_lowercase().contains(names.systemd_boot));
+            starts = systemd || (efi_dir_of(&at).is_none() && beside("fbx64.efi"));
+            if !starts && told.is_none() && !beside(names.grub) {
+                return None;
+            }
+        }
+        // (Another ESP's has the images of before.)
+        Some(starts && i == self.soplos_esp())
+    }
+
     /// What starts the restored Soplos, whose loader is in the directories
     /// OWNS under EFI/ (`Builder::put_own_first`): its own boot entry first
     /// where the source's first one would stop at another system's loader,
     /// as with GRUB.  Then said: that no entry made starts it, where another
     /// system's menu started the source; and a WARNING where nothing is
-    /// known to start it.
+    /// known to start it, or where the first entry that starts anything is
+    /// nobody's known (Arch's GRUB in EFI/GRUB) and may have lost its menu.
     fn soplos_start(&mut self, owns: &[String]) {
         let disks = &self.layout.disks;
         if disks
@@ -169,16 +258,18 @@ impl Builder<'_> {
             f.get_str("path")
                 .is_some_and(|p| p.eq_ignore_ascii_case(fallback))
         });
-        let written = self.opts.removable && !there;
-        if let Some(said) = self.put_own_first(owns, written, true) {
-            self.notes.push(said);
-            return;
+        // (Limine's goes to its FAT, which can be no ESP.)
+        let written = self.opts.removable && !there && self.soplos_esp().is_some();
+        let by_fallback = matches!(self.fallback_loader(owns, written), Some(Loader::Own));
+        // (With --no-nvram, and nothing at the fallback path: the last WARNING.)
+        if by_fallback || !self.opts.no_nvram {
+            if let Some(said) = self.put_own_first(owns, written, true) {
+                self.notes.push(said);
+                return;
+            }
         }
         let own = &owns[0];
-        let fix = match self.own_entry(own) {
-            Some((_, _, cmd)) => format!("make an entry for EFI/{own}'s loader ({cmd})"),
-            None => own_first_fix(own),
-        };
+        let fix = self.own_fix(own);
         let (entries, order) = (self.layout_entries(), self.boot_order());
         let made: Vec<(&str, Loader<'_>)> = order
             .iter()
@@ -186,15 +277,23 @@ impl Builder<'_> {
             .filter_map(|n| entries.iter().find(|e| e.get_str("number") == Some(n)))
             .filter_map(|e| Some((e.get_str("file")?, self.loader_of(e, owns, written)?)))
             .collect();
+        if let Some((by, Loader::Unknown)) = made.first() {
+            if let Some((why, _)) = self.menu_not_restored("", &Value::Null) {
+                self.notes.push(format!(
+                    "WARNING: Soplos Linux may not start by itself on the restored machine: the entry for {by} is the first in the source's boot order that starts anything, and what it starts isn't known; {why}: it can stop there with nothing to start. If it does, {fix}"
+                ));
+                return;
+            }
+        }
         let own_made = made.iter().any(|(_, l)| matches!(l, Loader::Own));
         let said = match made.first() {
             _ if own_made => return,
             Some((by, _)) => format!(
                 "Soplos Linux: the source's boot order has no entry for EFI/{own}'s loader, and none is made: the first one that starts anything is for {by}, left as restored; to start Soplos by its own, {fix}"
             ),
-            None if matches!(self.fallback_loader(owns, written), Some(Loader::Own)) => return,
+            None if by_fallback => return,
             None => format!(
-                "WARNING: Soplos Linux may not start by itself on the restored machine: no boot entry that starts EFI/{own}'s loader is made, and the ESP has no copy of it at the fallback path ({fallback}). After the restore, {fix}"
+                "WARNING: Soplos Linux may not start by itself on the restored machine: no boot entry that starts EFI/{own}'s loader is made, and no copy of it that is known to start is at the ESP's fallback path ({fallback}). After the restore, {fix}"
             ),
         };
         self.notes.push(said);
@@ -215,12 +314,13 @@ impl Builder<'_> {
         }
         if loader == "systemd-boot" {
             // Behind shim, shim starts it: Debian's puts that in EFI/soplos.
-            let shim = [self.soplos_efi_dir(), Some("soplos".into())];
-            let shim = shim.into_iter().flatten().find(|d| {
-                let has = |f| dir_has(self.grub_esp_files(), d, f);
-                has("/shimx64.efi") && !has("/grubx64.efi")
-            });
-            let owns: Vec<String> = shim.into_iter().chain(["systemd".into()]).collect();
+            // (A GRUB beside it is no matter: the entry says what it starts.)
+            let shim = [Some("soplos".into()), self.soplos_efi_dir()];
+            let shim = shim
+                .into_iter()
+                .flatten()
+                .filter(|d| dir_has(self.grub_esp_files(), d, "/shimx64.efi"));
+            let owns: Vec<String> = shim.chain(["systemd".into()]).collect();
             self.soplos_start(&owns);
             return self.store_removable("EFI/systemd/systemd-bootx64.efi");
         }

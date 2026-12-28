@@ -1323,7 +1323,7 @@ fn esp_entries_same(a: &Value, b: &Value) -> bool {
 /// ("debian" of `\EFI\debian\shimx64.efi`), as the source spells it
 /// (BigLinux's EFI/BigLinux): FAT ignores case, but the plan says what
 /// the installer did.
-fn efi_dir_of(f: &str) -> Option<String> {
+pub(super) fn efi_dir_of(f: &str) -> Option<String> {
     let parts: Vec<&str> = f.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
     (parts.len() >= 3
         && parts[0].eq_ignore_ascii_case("EFI")
@@ -16928,8 +16928,12 @@ impl Builder<'_> {
     /// package hooks run it with), else the first that isn't a D9 copy
     /// under `TREE_ESP_DIR`.  The dump lists ESPs in
     /// the source's mount order, which its boot decides: a second ESP (a
-    /// copy at /boot/efi2, for the other disk) may come first.
+    /// copy at /boot/efi2, for the other disk) may come first.  For Soplos's
+    /// other two loaders, the ESP with theirs (`soplos_esp`).
     pub(crate) fn grub_esp(&self) -> String {
+        if let Some(i) = self.soplos_esp() {
+            return i.to_string();
+        }
         let esps = self.layout.arr(&["boot", "esps"]);
         // Not an ESP copy under TREE_ESP_DIR (D9): the boot stage unmounts
         // and removes those first.  With only those, none (as a running
@@ -17206,6 +17210,9 @@ impl Builder<'_> {
         if let Some(own) = self.vitruvian_efi_dir() {
             return !own.eq_ignore_ascii_case(dir);
         }
+        if self.other_soplos_dir(dir) {
+            return true;
+        }
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
             // Its own: Debian's EFI/debian is another system's to it.
@@ -17235,7 +17242,8 @@ impl Builder<'_> {
     /// not where `soplos_loader_kept`), and, if WRITTEN, to the fallback
     /// there.  Any other file goes by the list of
     /// the entry's own ESP: by its directory, or for one in EFI/BOOT by the
-    /// directories that have a byte copy of it.  None: the entry's ESP
+    /// directories that have a byte copy of it (and for a loader of Soplos's
+    /// that load doesn't write, by `soplos_starts`).  None: the entry's ESP
     /// doesn't have the file, so the firmware goes on to the next; load
     /// doesn't make the entry again (its partition is on no disk); or a disk
     /// that holds something has no target (the plan is refused), so what is
@@ -17268,14 +17276,16 @@ impl Builder<'_> {
             // (The list is of EFI/, not of the ESP's other directories.)
             return (!path.starts_with("efi\\")).then_some(Loader::Unknown);
         };
-        let mut dirs: Vec<String> = match dir(file) {
-            Some(d) => vec![d],
-            None => files.iter().filter(|f| esp_entries_same(f, file)).filter_map(dir).collect(),
+        let copies: Vec<&Value> = match dir(file) {
+            Some(_) => vec![file],
+            None => files.iter().filter(|f| esp_entries_same(f, file) && dir(f).is_some()).collect(),
         };
+        let starts = self.soplos_starts(e, i, file, &copies)?;
+        let mut dirs: Vec<String> = copies.iter().filter_map(|f| dir(f)).collect();
         dirs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         let own = |d: &String| owns.iter().any(|o| o.eq_ignore_ascii_case(d));
         Some(match &dirs[..] {
-            [_, ..] if dirs.iter().all(own) => Loader::Own,
+            [_, ..] if starts && dirs.iter().all(own) => Loader::Own,
             [d] if self.others_vendor_dir(d) => Loader::Other(d.clone(), &esps[i?]),
             _ => Loader::Unknown,
         })
@@ -17391,8 +17401,10 @@ impl Builder<'_> {
     /// EFI/OWN's shim (GRUB with no shim there) on GRUB's ESP, labelled OWN
     /// as grub-install labels it; its loader; and the command that makes it,
     /// first in the boot order.  For Soplos's other two loaders, theirs
-    /// (`soplos_loader_file`).  None: GRUB's ESP is no partition of the
-    /// layout's disks (an md array), or hasn't that file.
+    /// (`soplos_loader_file`); where shim starts systemd-boot, that is in the
+    /// entry's optional data, as Debian's systemd-boot.postinst writes it
+    /// (without it shim looks for a GRUB).  None: GRUB's ESP is no partition
+    /// of the layout's disks (an md array), or hasn't that file.
     pub(super) fn own_entry(&self, own: &str) -> Option<(Value, String, String)> {
         let (disk, p) = self.grub_esp_part()?;
         let (part, num) = (&p.name, p.number);
@@ -17405,14 +17417,31 @@ impl Builder<'_> {
         }
         let path = format!("\\EFI\\{own}\\{img}");
         let str = |x: &str| Value::Str(x.to_string());
-        let made = Value::Obj(vec![
+        let mut made = vec![
             ("description".into(), str(own)),
             ("file".into(), str(&path)),
             ("partition".into(), Value::Obj(vec![("device".into(), str(part))])),
-        ]);
+        ];
         let target = self.names.mapping.target_of(&disk.name).unwrap_or(&disk.name);
-        let cmd = format!("efibootmgr --create --disk /dev/{target} --part {num} --label {own} --loader {}", shell_quote(&path));
-        Some((made, path, cmd))
+        let mut cmd = format!("efibootmgr --create --disk /dev/{target} --part {num} --label {own} --loader {}", shell_quote(&path));
+        if let Some(next) = self.soplos_shim_starts(own) {
+            // (As a dumped entry has it: `efi_optional_data`.)
+            let hex: String = next.encode_utf16().flat_map(u16::to_le_bytes).map(|b| format!("{b:02x}")).collect();
+            made.push(("optional_data_bytes".into(), Value::from((hex.len() / 2) as u64)));
+            made.push(("load_option_hex".into(), Value::Str(hex)));
+            cmd += &format!(" --unicode {}", shell_quote(&next));
+        }
+        Some((Value::Obj(made), path, cmd))
+    }
+
+    /// What to do where EFI/OWN's loader doesn't start by itself: the command
+    /// that makes its entry (`own_entry`), else in general.
+    pub(super) fn own_fix(&self, own: &str) -> String {
+        match (self.own_entry(own), self.soplos_shim_starts(own)) {
+            (Some((_, _, cmd)), _) => format!("make an entry for EFI/{own}'s loader, which goes first ({cmd})"),
+            (None, Some(next)) => format!("{}, for shim with --unicode {}", own_first_fix(own), shell_quote(&next)),
+            (None, None) => own_first_fix(own),
+        }
     }
 
     /// Whose the fallback loader on GRUB's ESP is, as `loader_of` has it for
@@ -17521,10 +17550,7 @@ impl Builder<'_> {
             return None;
         }
         let own = &owns[0];
-        let fix = match self.own_entry(own) {
-            Some((_, _, cmd)) => format!("make an entry for EFI/{own}'s loader, which goes first ({cmd})"),
-            None => own_first_fix(own),
-        } + &self.rescue_hint();
+        let fix = self.own_fix(own) + &self.rescue_hint();
         let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
         let entries = self.layout_entries();
         let order = self.boot_order();
@@ -17662,18 +17688,22 @@ impl Builder<'_> {
             None => format!("nothing in the source's boot order starts anything, so the firmware starts the fallback {}, a copy of EFI/{other}'s loader", self.boot_names().fallback),
         };
         let head = format!("{is_first}, and {why}: it can stop there with nothing to start, and not go on to this system's");
+        let kept = self.soplos_loader_kept();
+        let fix = if kept { self.own_fix(own) } else { own_first_fix(own) };
         if !known {
             let passed_over = passed_over && !self.is_vitruvian();
-            return passed_over.then(|| format!("WARNING: {head}: {}", own_first_fix(own)));
+            return passed_over.then(|| format!("WARNING: {head}: {fix}"));
         }
         let is_own = |e: &&Value| matches!(loader(e), Some(Loader::Own));
         let mine = order.iter().copied().find(is_own).or_else(|| entries.iter().copied().find(is_own));
         let (entry, what, how) = if let Some(e) = mine {
             let what = format!("this system's entry for {} ({:?})", file(e), s(e, "description").unwrap_or_default());
-            (e.clone(), what, "put it first (efibootmgr --bootorder)".to_string())
+            // (Another machine's NVRAM has no entry to put first.)
+            let how = if kept { fix } else { "put it first (efibootmgr --bootorder)".to_string() };
+            (e.clone(), what, how)
         } else {
             let Some((made, path, cmd)) = self.own_entry(own) else {
-                return Some(format!("WARNING: {head}: {}{}", own_first_fix(own), self.rescue_hint()));
+                return Some(format!("WARNING: {head}: {fix}{}", self.rescue_hint()));
             };
             let how = format!("make one, which goes first ({cmd}){}", self.rescue_hint());
             (made, format!("a new entry for EFI/{own}'s loader, {path}, labelled {own:?}"), how)
@@ -17695,7 +17725,7 @@ impl Builder<'_> {
     /// EFI/debian's grub.cfg says which one (`debian_grub_stub`); of any
     /// other loader, each one made empty (or LUKS container that was closed)
     /// may be it.  With whether it is known (by that grub.cfg) or a "may".
-    fn menu_not_restored(&self, other: &str, esp: &Value) -> Option<(String, bool)> {
+    pub(super) fn menu_not_restored(&self, other: &str, esp: &Value) -> Option<(String, bool)> {
         let leaves = self.leaves();
         let ty = |c: &Value| s(c, "type").unwrap_or_default();
         let stub: Vec<&str> = esp

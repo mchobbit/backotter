@@ -17,7 +17,7 @@ section 3 says so under "Changed while building".
 - **Limine on BIOS** is new: dump will recognise it, and load will write its boot code.
 - What we can't restore, dump refuses, so nobody learns it at restore time. Where
   the disk doesn't say for certain which loader starts Soplos, dump refuses too.
-- **Size: about 720 lines of Rust without comments, empty lines and tests.** The
+- **Size: about 830 lines of Rust without comments, empty lines and tests.** The
   estimate was 320. The repository's formatter spreads the code over more lines, and
   the review added the rules on boot entries.
 
@@ -193,8 +193,8 @@ where the result differs from today's answer.
 - `images` has every `/boot/initrd.img-K` first, then every FAT image. A FAT image
   is listed even when `/boot` has none for that K, or K has no modules.
 - systemd-boot's come from `gentoo_bls::bls_json` (unchanged). Kept are the entries
-  under the entry token, else under the machine ID. If the ESP has no entries,
-  `/boot`'s are read. Snapshots' entries have another form, and aren't listed.
+  under the entry token, else under the machine ID, on the ESP and on a FAT `/boot`:
+  systemd-boot reads both. Snapshots' entries have another form, and aren't listed.
 - Limine's are the files `FAT/N/initrd.img-*`, not those in folders below.
 - `install.conf` values are used only if made of letters, digits and `/._-`, or
   `''`. The FAT must be a safe absolute path, and N a single name.
@@ -237,14 +237,32 @@ entry can be that system's. load treats this as it does with GRUB:
 | The first boot entry that starts anything | What load does |
 |---|---|
 | Soplos's own | nothing more |
-| another system's, whose menu is known not to be in the backup | makes Soplos's own entry first: the source's, or a new one for its loader (or for shim, where shim starts systemd-boot). This is the user's decision `own-boot-entry-first`. With `--no-nvram`: says which command makes it |
+| another system's, whose menu is known not to be in the backup | makes Soplos's own entry first: the source's, or a new one for its loader (or for shim, where shim starts systemd-boot: see below). This is the user's decision `own-boot-entry-first`. With `--no-nvram`: says which command makes it |
 | another system's, whose menu may not be in the backup | a WARNING; the order stays the source's |
+| one that load doesn't know (Arch's GRUB in `EFI/GRUB`), and a file system is made empty that may have had its menu | a WARNING, with the command that makes Soplos's own entry first |
 | another one, and no entry for Soplos's loader is made | a note, with the command that makes one |
-| none, and no copy of Soplos's loader at the fallback path | a WARNING, with the command. This covers `--no-nvram` too |
+| none, and nothing at the fallback path that is known to start Soplos | a WARNING, with the command. This covers `--no-nvram` too |
 
 It uses `put_own_first`, `loader_of` and `own_entry`, which GRUB has. They now know the
 names of these two loaders' files, and that load doesn't write them: an entry for a
-file that isn't on the ESP starts nothing.
+file that isn't on the ESP starts nothing. For these two loaders:
+
+- **Only the loader's own file counts as Soplos's**: Limine's `BOOTX64.EFI` with a
+  `limine.conf` beside it, `systemd-bootx64.efi`, or shim where the entry's argument
+  names `systemd-bootx64.efi`. Of the fallback, what it is a copy of counts; a Limine
+  there needs its own `limine.conf`, and a shim there needs `fbx64.efi`. An entry for
+  shim without the argument starts nothing, or an old GRUB beside it. An old GRUB in the same folder, from before a change of
+  loader, is one that load doesn't know: it would end at GRUB's prompt.
+- **A new entry for shim** has the argument that Debian's `systemd-boot.postinst`
+  gives it: `--unicode '\EFI\systemd\systemd-bootx64.efi \0'`. Without that, shim looks
+  for a `grubx64.efi` beside it and fails. An entry of the source's keeps its own.
+- **With `--no-nvram`** the machine may have other NVRAM, so load never says "put the
+  source's entry first": it gives the command that makes one. Where nothing at the
+  fallback path is known to start Soplos either, that is the WARNING in the last row.
+- **With two ESPs, the one with the loader is used for everything**: the entry, the
+  fallback and `--removable`'s copy (`soplos_esp`). The same loader left on the other
+  ESP doesn't count: load remakes no images there. Where Limine's FAT isn't an ESP,
+  nothing on it counts, and load warns.
 
 ### Changed while building
 
@@ -266,13 +284,14 @@ file that isn't on the ESP starts nothing.
 | `report.rs`, just after `warn_unknown_disks` | `crate::boot::soplos::settle(sys, &mut out);` |
 | `commands.rs:27`, `DEBIAN_GRUB_IDS` | `"soplos"`, length 12: `update-grub` is run |
 | `commands.rs`, `own_efi_dirs` and `esp_bootloader_id`, before the os-release ID | the codename; in the second, only if the ESP has that folder. Where the ESP has no folder with GRUB, Soplos gets its codename instead of `debian` |
-| `commands.rs`, `others_vendor_dir`, the parents list | `Some("soplos") => &["soplos"]`: a GRUB in Soplos's own folder then wins over an entry that names `EFI/debian`. If only `EFI/debian` has a GRUB, it is still used |
+| `commands.rs`, `others_vendor_dir`, the parents list | `Some("soplos") => &["soplos"]`: a GRUB in Soplos's own folder then wins over an entry that names `EFI/debian`. If only `EFI/debian` has a GRUB, it is still used. Another edition's folder is another system's too, but only where this edition's own has a GRUB or shim: without one, it can be this Soplos's from before a change of edition |
+| `commands.rs`, `grub_esp` | for systemd-boot and Limine on Soplos, the ESP with that loader |
 | `commands.rs`, `boot_stage`, start of the initramfs chain | `if let Some(why) = &refused { self.problems.push(..) }`, so nothing else there adds a second problem |
 | the same chain, before `no_initramfs_generator` | `else if` Soplos with dracut: `soplos_images`. Another generator, possible only with GRUB, takes the general step |
 | `commands.rs`, the loader match, first arms | `_ if refused.is_some() => {}`, then `("systemd-boot" \| "limine", _) if soplos => ..soplos_loader..` |
 | `rewrite.rs`, the `limine.conf` list (`:1398`), `--reformat` only | also `boot.soplos.limine.conf` |
 | `rewrite.rs`, `initramfs_images`, `--reformat` only | on Soplos, the images in `boot.soplos.images` |
-| `commands.rs`, `loader_of` and `own_entry` | systemd-boot's and Limine's files on Soplos ("Which boot entry goes first") |
+| `commands.rs`, `loader_of`, `own_entry` and `put_own_first` | systemd-boot's and Limine's files on Soplos ("Which boot entry goes first") |
 | `holt/README.md` | the label in the "Linux:" list; `boot.soplos` after `boot.gentoo` |
 | `mondo/tests/matrix.tsv`; counts in `mondo-testing.md` | a row for `soplos`, `*`, or mondo's own test fails |
 
@@ -322,7 +341,7 @@ and puts GRUB in its own (`installers_efi_dir` reads `SUPPORTED`). Proof:
 |---|---|
 | `soplos_dumps`, `sd_boot_images_of_this_system`, `limine_images_and_a_small_esp` | what dump records: the loader, the images and Limine's setup; the space warning |
 | `uefi_grub_plain`, `uefi_grub_luks2_random_swap` | named image, `--bootloader-id=tyron`, `update-grub`, no FAT copy; with LUKS2 the `_TAB` script, and the swap left to crypttab |
-| `uefi_grub_folders` | started through Debian's `EFI/debian`: GRUB goes to `EFI/tyron`; only `EFI/debian` there: it stays; `EFI/tyron` and `EFI/soplos` with no entry: `tyron`; codename `tyson` with an entry for `EFI/tyron`: `tyron`; only the fallback: the codename |
+| `uefi_grub_folders` | started through Debian's `EFI/debian`: GRUB goes to `EFI/tyron`; only `EFI/debian` there: it stays; `EFI/tyron` and `EFI/soplos` with no entry: `tyron`; codename `tyson` with an entry for `EFI/tyron`: `tyron`; started from another edition's GRUB beside its own: `tyron`; only the fallback: the codename |
 | `bios_grub` | with `grub-efi-amd64` and `grub-pc-bin`, not `grub-pc`: accepted, `i386-pc` |
 | `sdboot_initrd_made_in_place`, `sdboot_initrd_img_copied_luks2` | an entry naming `initrd`: dracut on that path; one naming `initrd.img-K`, equal: `cp` and `touch -r` after dracut; never `bootctl` |
 | `sdboot_on_a_fat_boot`, `sdboot_other_entries_kept_and_token` | `/boot`'s entries; another token's and a snapshot's aren't touched; no token file: the machine ID |
@@ -332,7 +351,9 @@ and puts GRUB in its own (`installers_efi_dir` reads `SUPPORTED`). Proof:
 | `limine_uefi_removable` | binary and `limine.conf` both copied |
 | `limine_bios_gpt_and_mbr` | recognised with `grub-pc` still installed; `LIMINE_BIOS` after the copies, on the **target's** disk, with the right number (none on MBR), also when `DISK=` is out of date; the disk-name note |
 | `which_loader` | a table: started from Debian's menu, with and without a leftover GRUB package; an old `install.conf` with GRUB or systemd-boot in use; two loaders and no proof (row 2); GRUB on a second BIOS disk, beside a good and a broken Limine (row 2); another edition's GRUB beside systemd-boot (row 2) |
-| `own_entry_first_beside_debian`, `nothing_starts_it_is_said` | "Which boot entry goes first": both loaders and shim, with and without an own entry, `--no-nvram` |
+| `own_entry_first_beside_debian`, `nothing_starts_it_is_said` | "Which boot entry goes first": both loaders and shim (with its argument), with and without an own entry, `--no-nvram`; a fallback without `limine.conf`, or a copy of an old GRUB |
+| `old_grub_beside_limine_not_put_first`, `unknown_loader_first_is_a_warning`, `two_esps_the_loaders_own` | the rest of that section: an old GRUB in Limine's folder; Arch's GRUB first in the order; a second ESP at `/boot/efi` |
+| `shim_entry_without_its_argument`, `limine_on_another_esp_not_put_first`, `loader_on_no_plain_esp_is_a_warning` | an entry for shim that doesn't name systemd-boot, with and without an old GRUB beside shim; an old Limine on the second ESP; a FAT that is no ESP, and an ESP on no partition |
 | `each_refusal_at_dump`, `each_refusal_at_load` | every row of section 1: `restore_refused` has the text, it is load's only problem, and no loader command is planned |
 | `image_without_boot_copy_or_modules`, `not_soplos_no_field` | dracut in place, or a note, also where a removed kernel left its directory; section 5, proof 2 |
 | `soplos_not_refused_for_these`, `soplos_level_and_signing_notes` | GRUB with another generator, and an unread package list; the two notes of section 1 |

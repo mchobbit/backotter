@@ -112,7 +112,7 @@ fn is_sd(word: &str) -> bool {
 pub const META_OFFSET: u64 = 16 * 512;
 pub const META_LEN: usize = 64 * 512;
 
-/// The KDF hint types (`SR_CRYPTOKDFT`_*).
+/// The KDF hint types (`SR_CRYPTOKDFT_*`).
 pub const KDF_PBKDF2: u32 = 1;
 pub const KDF_KEYDISK: u32 = 2;
 pub const KDF_BCRYPT_PBKDF: u32 = 3;
@@ -136,42 +136,51 @@ impl KdfHint {
     }
 }
 
-/// The KDF hint in a chunk's softraid metadata (`meta`, from `META_OFFSET)`:
-/// struct `sr_metadata` (168 bytes; magic "marcCRAM", version 6), a struct
-/// `sr_meta_chunk` (92 bytes) per chunk, then the optional metadata, each a
-/// header (type, length) and its body.  The CRYPTO one's (type 1) holds the
-/// hint 2152 bytes in: len, type, rounds, salt.  None for anything else.
+/// The KDF hint in a chunk's softraid metadata (`meta`, from `META_OFFSET`):
+/// a struct `sr_metadata` (magic "marcCRAM", version 6), a struct
+/// `sr_meta_chunk` per chunk, then the optional metadata, each a header
+/// (type, length) and its body.  The CRYPTO one's (type 1) holds the hint 2152
+/// bytes in: len, type, rounds, salt.  None for anything else.
 pub fn kdf_hint(meta: &[u8]) -> Option<KdfHint> {
+    // autorewritten
     use crate::bytes::le32;
     const SR_META_VERSION: u32 = 6;
+    const SR_METADATA_LEN: usize = 168;
+    const SR_META_CHUNK_LEN: usize = 92;
     const SR_OPT_CRYPTO: u32 = 1;
     const HINT_AT: usize = 24 + 4 * 4 + 64 + 32 * 64;
-    if meta.len() < 168 || &meta[0..8] != b"marcCRAM" || le32(meta, 8) != SR_META_VERSION {
+    // The hint up to its salt.
+    const HINT_END: usize = HINT_AT + 12;
+    // struct sr_crypto_pbkdf: 4 + 4 + 4 + 128 of salt.
+    const PBKDF_LEN: u32 = 140;
+
+    if !meta.starts_with(b"marcCRAM") || le32(meta, 8) != SR_META_VERSION {
         return None;
     }
     let chunks = le32(meta, 32) as usize;
-    let opts = le32(meta, 40) as usize;
-    let mut at = 168 + 92 * chunks;
-    for _ in 0..opts.min(16) {
-        if at + 8 > meta.len() {
-            return None;
-        }
-        let (ty, len) = (le32(meta, at), le32(meta, at + 4) as usize);
-        if ty == SR_OPT_CRYPTO {
-            let h = at + HINT_AT;
-            if len < HINT_AT + 12 || h + 12 > meta.len() {
+    let optional = le32(meta, 40) as usize;
+    let mut rest = meta.get(SR_METADATA_LEN + SR_META_CHUNK_LEN * chunks..)?;
+    // The count is the disk's word: no more than 16 are looked at.
+    for _ in 0..optional.min(16) {
+        let header = rest.get(..8)?;
+        let (kind, len) = (le32(header, 0), le32(header, 4) as usize);
+        if kind == SR_OPT_CRYPTO {
+            if len < HINT_END {
                 return None;
             }
-            let kind = le32(meta, h + 4);
-            // struct sr_crypto_pbkdf: len 140 (4 + 4 + 4 + 128 of salt).
-            let rounds = (matches!(kind, KDF_PBKDF2 | KDF_BCRYPT_PBKDF) && le32(meta, h) == 140)
-                .then(|| le32(meta, h + 8));
-            return Some(KdfHint { kind, rounds });
+            let hint = rest.get(HINT_AT..HINT_END)?;
+            let (hint_len, kind) = (le32(hint, 0), le32(hint, 4));
+            let has_rounds = matches!(kind, KDF_PBKDF2 | KDF_BCRYPT_PBKDF) && hint_len == PBKDF_LEN;
+            return Some(KdfHint {
+                kind,
+                rounds: has_rounds.then(|| le32(hint, 8)),
+            });
         }
+        // Its length counts its header: a shorter one is damage.
         if len < 8 {
             return None;
         }
-        at += len;
+        rest = rest.get(len..)?;
     }
     None
 }
@@ -179,14 +188,10 @@ pub fn kdf_hint(meta: &[u8]) -> Option<KdfHint> {
 /// The volume's `softraid` record: what bioctl says of it, what unlocks a
 /// CRYPTO one, and its KDF.
 pub fn volume_json(v: &Volume, hint: Option<KdfHint>) -> Value {
-    let crypto = matches!(v.level.as_str(), "CRYPTO" | "RAID1C");
-    let key = crypto.then(|| {
-        if v.key_disk.is_some() || hint.is_some_and(|h| h.kind == KDF_KEYDISK) {
-            "keydisk"
-        } else {
-            "passphrase"
-        }
-    });
+    // autorewritten
+    let encrypted = matches!(v.level.as_str(), "CRYPTO" | "RAID1C");
+    let by_key_disk = v.key_disk.is_some() || hint.is_some_and(|h| h.kind == KDF_KEYDISK);
+    let key = if by_key_disk { "keydisk" } else { "passphrase" };
     Obj::new()
         .set("controller", v.controller.clone())
         .set("volume_id", v.id.map(u64::from))
@@ -194,7 +199,7 @@ pub fn volume_json(v: &Volume, hint: Option<KdfHint>) -> Value {
         .set("status", v.status.as_str())
         .set("size_bytes", v.size)
         .set("chunks", v.chunks.clone())
-        .set("key", key)
+        .set("key", encrypted.then_some(key))
         .set_some("key_disk", v.key_disk.clone())
         .set_some("kdf", hint.and_then(|h| h.name()))
         .set_some("kdf_rounds", hint.and_then(|h| h.rounds).map(u64::from))

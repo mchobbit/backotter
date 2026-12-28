@@ -93,39 +93,7 @@ pub struct Done {
 pub fn run(action: &Action, with: With<'_>) -> Result<Done, Failed> {
     match action {
         Action::Make { answers, output } => anew(answers, output.as_deref(), with),
-        Action::Check(file) => {
-            let read = Read::open(file)?;
-            let (media, facts) = backup(with)?;
-            let judged = accept::judge(&read.layout, &facts)?;
-            let exit = if judged.open() {
-                EXIT_INCOMPLETE
-            } else {
-                EXIT_OK
-            };
-            let layout = accept::current(&read.layout, &judged);
-            let end = if judged.open() {
-                let mut end = String::from("\nIt isn't accepted.");
-                if judged.slipped() {
-                    end.push_str(SLIPPED);
-                }
-                format!("{end}\n{}", go_on(&judged.made, file, with.media))
-            } else {
-                let steps = steps(&layout, file, with.media, false);
-                format!("\n{}  {steps}", settled(&judged))
-            };
-            let report = Report {
-                action: "check",
-                file: Some(file),
-                written: false,
-                media: &media,
-                layout: &layout,
-                judged: Some(&judged),
-                loads: judged.loads,
-                file_sha256: Some(sha256::hex(&read.bytes)),
-                exit,
-            };
-            Ok(report.done(with.json, &end, true))
-        }
+        Action::Check(file) => checked(file, with),
         Action::Accept { file, hash } => accepted(file, hash.as_deref(), with),
     }
 }
@@ -290,17 +258,15 @@ pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Re
     })
 }
 
+const NO_COMMIT: &str = "\nBKO_HOLT_NO_COMMIT is set: nothing was written.\n";
+
 fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done, Failed> {
+    // autorewritten
     // Before the media are read: nobody should wait for this.
-    let free = |p| -> Result<Spot, String> {
-        let spot = Spot::find(p)?;
-        spot.free()?;
-        Ok(spot)
-    };
-    let spot = output
-        .map(free)
-        .transpose()
-        .map_err(|e| refuse("output", e))?;
+    let free = |path| Spot::find(path).and_then(|spot| spot.free().map(|()| spot));
+    let spot = output.map(free).transpose();
+    let spot = spot.map_err(|e| refuse("output", e))?;
+
     let (media, facts) = backup(with)?;
     let layout = make::make(&facts, answers)?;
     let bytes = text_of(&layout);
@@ -313,17 +279,15 @@ fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done
         );
         return Err(refuse::with_way_on(Refusal::new("not_understood", text)).into());
     }
-    let mut end = String::new();
-    let mut written = false;
-    match (&spot, output) {
-        (Some(spot), Some(path)) if !with.no_commit => {
+
+    let (written, end) = match output.zip(spot) {
+        None => (false, unwritten_yet(&layout, answers, with.media)),
+        Some(_) if with.no_commit => (false, NO_COMMIT.into()),
+        Some((path, spot)) => {
             spot.place(&bytes).map_err(unwritten)?;
-            written = true;
-            end = next(&layout, path, with.media);
+            (true, next(&layout, path, with.media))
         }
-        (Some(_), _) => end.push_str("\nBKO_HOLT_NO_COMMIT is set: nothing was written.\n"),
-        (None, _) => end = unwritten_yet(&layout, answers, with.media),
-    }
+    };
     let (exit, loads) = outcome(&layout, output.is_some(), written);
     let report = Report {
         action: "make",
@@ -340,17 +304,123 @@ fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done
 }
 
 /// The exit status of the first form, and whether `load` takes what it made.
-/// ASKED for a file that isn't WRITTEN, there is nothing to take, and whoever
-/// goes by the status must not go on.
+/// ASKED for a file that isn't WRITTEN, there is nothing to take.
 fn outcome(layout: &Value, asked: bool, written: bool) -> (u8, bool) {
     let lacking = asked && !written;
-    let exit = if lacking || accept::wanting(layout) {
-        EXIT_INCOMPLETE
-    } else {
-        EXIT_OK
-    };
     let ready = layout.get_str("format") == Some(READY);
-    (exit, ready && !lacking)
+    (exit(lacking || accept::wanting(layout)), ready && !lacking)
+}
+
+/// The exit status of a run that came to its end.  OPEN: there is nothing for
+/// `load` yet, and whoever goes by the status must not go on.
+fn exit(open: bool) -> u8 {
+    if open { EXIT_INCOMPLETE } else { EXIT_OK }
+}
+
+fn checked(file: &Path, with: With<'_>) -> Result<Done, Failed> {
+    // autorewritten
+    let read = Read::open(file)?;
+    let (media, facts) = backup(with)?;
+    let judged = accept::judge(&read.layout, &facts)?;
+    let layout = accept::current(&read.layout, &judged);
+    let end = if judged.open() {
+        let slipped = if judged.slipped() { SLIPPED } else { "" };
+        let go_on = go_on(&judged.made, file, with.media);
+        format!("\nIt isn't accepted.{slipped}\n{go_on}")
+    } else {
+        let steps = steps(&layout, file, with.media, false);
+        format!("\n{}  {steps}", settled(&judged))
+    };
+    let report = Report {
+        action: "check",
+        file: Some(file),
+        written: false,
+        media: &media,
+        layout: &layout,
+        judged: Some(&judged),
+        loads: judged.loads,
+        file_sha256: Some(sha256::hex(&read.bytes)),
+        exit: exit(judged.open()),
+    };
+    Ok(report.done(with.json, &end, true))
+}
+
+fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Failed> {
+    // autorewritten
+    let at = terminal(with.json);
+    if hash.is_none() && at.is_none() {
+        let text = "there is no terminal to ask on: --accept then needs --hash, the token of \
+                    what the user was shown";
+        return Err(refuse(make::USAGE, text));
+    }
+    // It asks nothing, so whoever is there would accept what they never saw.
+    if hash.is_some() && io::stdin().is_terminal() {
+        let text = "--hash is for a program that has shown the points itself.  Leave it out: \
+                    --accept shows them here, and asks";
+        return Err(refuse(make::USAGE, text));
+    }
+
+    let read = Read::open(file)?;
+    let (media, facts) = backup(with)?;
+    let judged = accept::judge(&read.layout, &facts)?;
+    if hash.is_some_and(|h| h != judged.token) {
+        let text = "the layout isn't the one that was shown: look at it again with --check";
+        return Err(refuse("hash", text));
+    }
+    let report = Report {
+        action: "accept",
+        file: Some(file),
+        written: false,
+        media: &media,
+        layout: &accept::current(&read.layout, &judged),
+        judged: Some(&judged),
+        loads: judged.loads,
+        file_sha256: Some(sha256::hex(&read.bytes)),
+        exit: exit(judged.open()),
+    };
+    if !judged.open() {
+        let steps = steps(&read.layout, file, with.media, true);
+        let end = format!("\n{}  {steps}", settled(&judged));
+        return Ok(report.done(with.json, &end, true));
+    }
+
+    // What was shown for the question isn't shown again after it.
+    let page = hash.is_some();
+    if hash.is_none() && !report.ask(at == Some(Asked::Stderr)) {
+        let another = another(&judged.made, with.media);
+        let end = format!("Not accepted.  Nothing was written.\n{another}");
+        return Ok(report.done(with.json, &end, page));
+    }
+    if with.no_commit {
+        return Ok(report.done(with.json, NO_COMMIT, page));
+    }
+
+    let layout = accept::accept(&read.layout, &judged, &now());
+    let bytes = text_of(&layout);
+    // An editor may have been at it while the user was thinking.
+    if read.spot.read().ok().as_ref() != Some(&read.bytes) {
+        let text = "the file has changed since it was read: look at it again with --check";
+        return Err(refuse("hash", text));
+    }
+    read.spot.replace(&bytes).map_err(unwritten)?;
+    let judged = Judged {
+        accepted: true,
+        loads: true,
+        ..judged.clone()
+    };
+    let report = Report {
+        written: true,
+        layout: &layout,
+        judged: Some(&judged),
+        loads: true,
+        file_sha256: Some(sha256::hex(&bytes)),
+        exit: EXIT_OK,
+        ..report
+    };
+    let name = quoted(file);
+    let steps = steps(&layout, file, with.media, true);
+    let end = format!("\nAccepted, and written to {name}.  {steps}");
+    Ok(report.done(with.json, &end, page))
 }
 
 /// Where the user can read what is asked: a yes to what nobody saw is none.
@@ -370,84 +440,7 @@ fn terminal(json: bool) -> Option<Asked> {
     }
 }
 
-fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Failed> {
-    let at = terminal(with.json);
-    if hash.is_none() && at.is_none() {
-        let text = "there is no terminal to ask on: --accept then needs --hash, the token of \
-                    what the user was shown";
-        return Err(refuse(make::USAGE, text));
-    }
-    // It asks nothing, so whoever is there would accept what they never saw.
-    if hash.is_some() && io::stdin().is_terminal() {
-        let text = "--hash is for a program that has shown the points itself.  Leave it out: \
-                    --accept shows them here, and asks";
-        return Err(refuse(make::USAGE, text));
-    }
-    let read = Read::open(file)?;
-    let (media, facts) = backup(with)?;
-    let judged = accept::judge(&read.layout, &facts)?;
-    if hash.is_some_and(|h| h != judged.token) {
-        let text = "the layout isn't the one that was shown: look at it again with --check";
-        return Err(refuse("hash", text));
-    }
-    let mut report = Report {
-        action: "accept",
-        file: Some(file),
-        written: false,
-        media: &media,
-        layout: &accept::current(&read.layout, &judged),
-        judged: Some(&judged),
-        loads: judged.loads,
-        file_sha256: Some(sha256::hex(&read.bytes)),
-        exit: EXIT_OK,
-    };
-    if !judged.open() {
-        let steps = steps(&read.layout, file, with.media, true);
-        let end = format!("\n{}  {steps}", settled(&judged));
-        return Ok(report.done(with.json, &end, true));
-    }
-    // What was shown for the question isn't shown again after it.
-    let shown = hash.is_none();
-    if shown && !report.ask(at == Some(Asked::Stderr)) {
-        report.exit = EXIT_INCOMPLETE;
-        let end = format!(
-            "Not accepted.  Nothing was written.\n{}",
-            another(&judged.made, with.media)
-        );
-        return Ok(report.done(with.json, &end, false));
-    }
-    if with.no_commit {
-        // Whoever goes by the exit has no accepted file.
-        report.exit = EXIT_INCOMPLETE;
-        let end = "\nBKO_HOLT_NO_COMMIT is set: nothing was written.\n";
-        return Ok(report.done(with.json, end, !shown));
-    }
-    let layout = accept::accept(&read.layout, &judged, &now());
-    let bytes = text_of(&layout);
-    // An editor may have been at it while the user was thinking.
-    if read.spot.read().ok().as_ref() != Some(&read.bytes) {
-        let text = "the file has changed since it was read: look at it again with --check";
-        return Err(refuse("hash", text));
-    }
-    read.spot.replace(&bytes).map_err(unwritten)?;
-    let judged = Judged {
-        accepted: true,
-        loads: true,
-        ..judged.clone()
-    };
-    report.written = true;
-    report.layout = &layout;
-    report.judged = Some(&judged);
-    report.loads = true;
-    report.file_sha256 = Some(sha256::hex(&bytes));
-    let name = quoted(file);
-    let end = format!(
-        "\nAccepted, and written to {name}.  {}",
-        steps(&layout, file, with.media, true)
-    );
-    Ok(report.done(with.json, &end, !shown))
-}
-
+/// A layout as its file has it.
 fn text_of(layout: &Value) -> Vec<u8> {
     format!("{}\n", layout.pretty().trim_end()).into_bytes()
 }

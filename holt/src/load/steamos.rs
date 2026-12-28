@@ -486,6 +486,7 @@ echo "steamos: steamcl boots slot $sel; the partsets match the GPT, and each slo
 /// stages use anyway.  A mismatch is said and fails the stage; the errors
 /// end with a count.
 pub fn check_script(t: &str, w: &Want) -> String {
+    // autoreviewed: original kept
     let q = super::shell_quote;
     let mut pu = String::new();
     let mut fsid = String::new();
@@ -1014,43 +1015,647 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::Stage;
+    use crate::load::commands::Built;
     use crate::testutil::Tree;
+
+    // What boot.steamos says, and what the plan makes of it.
+
+    /// A real dump: slot B booted and selected, everything on nvme0n1 and
+    /// nothing to complain of.  EDIT changes it.
+    fn dump(edit: impl FnOnce(&mut Value)) -> Value {
+        let text = include_str!("../../tests/corpus/steamos3/src.json");
+        let mut v = crate::json::parse(text).unwrap();
+        edit(&mut v);
+        v
+    }
+
+    /// Sets the value at PATH, its steps separated by slashes.
+    fn set(v: &mut Value, path: &str, x: impl Into<Value>) {
+        let steps: Vec<&str> = path.split('/').collect();
+        let (key, parent) = steps.split_last().unwrap();
+        v.at_mut(parent).unwrap().put(key, x);
+    }
+
+    /// The same within boot.steamos.
+    fn steam(v: &mut Value, path: &str, x: impl Into<Value>) {
+        set(v, &format!("boot/steamos/{path}"), x);
+    }
+
+    fn array<'a>(v: &'a mut Value, path: &[&str]) -> &'a mut Vec<Value> {
+        v.at_mut(path).and_then(Value::as_array_mut).unwrap()
+    }
+
+    /// The plan of the dump V, its disk going to vdb.
+    fn plan(v: Value, options: &[&str]) -> Built {
+        // autorewritten
+        use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+        let args = ["l.json"].iter().chain(options).map(ToString::to_string);
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args.collect::<Vec<_>>()) else {
+            panic!("{options:?}")
+        };
+        let to_vdb = Mapping {
+            pairs: vec![("nvme0n1".into(), "vdb".into())],
+            ..Mapping::default()
+        };
+        commands::build(&Layout::from_json(v).unwrap(), &o, &to_vdb)
+    }
+
+    /// The `SteamOS` lines of LIST, a plan's problems or notes, are these, in
+    /// this order: WANT has a part of each.
+    fn said(list: &[String], want: &[&str]) {
+        let own: Vec<_> = list.iter().filter(|x| x.starts_with("SteamOS")).collect();
+        let alike = own.iter().zip(want).all(|(x, w)| x.contains(w));
+        assert!(alike && own.len() == want.len(), "{own:#?}\n{want:#?}");
+    }
+
+    /// The boot stage's own note: every plan has it, after the problems' ones.
+    const KEPT: &str = "both rootfs are restored as they were";
+
+    #[test]
+    fn reads_boot_steamos() {
+        // autorewritten
+        let st = crate::json::parse(
+            r#"{"self": "C",
+                "roles": [{"partlabel": "home", "device": "a"}, {"partlabel": "home", "device": "b"}],
+                "slots": [{"slot": "A", "loader": {"value": "", "efi_program": true}},
+                          {"slot": "A", "loader": null},
+                          {"slot": "B", "loader": {"value": "x.efi", "efi_program": "true"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(self_slot(&st), None);
+        assert_eq!(role(&st, "home").unwrap().get_str("device"), Some("a"));
+        assert_eq!(role(&st, "esp"), None);
+        assert_eq!(own_loader(&st, "A"), Some((String::new(), true)));
+        assert_eq!(own_loader(&st, "B"), Some(("x.efi".into(), false)));
+        assert!(slot(&st, "C").is_none() && own_loader(&st, "C").is_none());
+        // An object, if an empty one.
+        for (text, is) in [("{}", true), ("[]", false), ("null", false)] {
+            let layout = format!(r#"{{"boot": {{"steamos": {text}}}}}"#);
+            assert_eq!(of(&crate::json::parse(&layout).unwrap()).is_some(), is);
+        }
+    }
+
+    #[test]
+    fn what_grub_lacks() {
+        // autorewritten
+        let slot_a = |rest: &str| {
+            let st = format!(r#"{{"slots": [{{"slot": "A", {rest}}}]}}"#);
+            let lack = lacks(&crate::json::parse(&st).unwrap(), "A");
+            ((lack.grub, lack.program, lack.cfg), lack.words())
+        };
+        let nothing = ((false, false, false), None);
+        // Not read, so not known.
+        assert_eq!(slot_a(r#""read": {"efi": false}"#), nothing);
+        assert_eq!(slot_a(r#""grub_cfg": null"#), nothing);
+        for (rest, lack, words) in [
+            ("", (true, false, true), "no GRUB on the source (never"),
+            (
+                r#", "grub_cfg": {}, "grubx64_efi": null"#,
+                (true, false, false),
+                "no EFI/steamos/grubx64.efi on the source",
+            ),
+            (
+                r#", "grubx64_efi": {"efi_program": true}"#,
+                (false, false, true),
+                "no EFI/steamos/grub.cfg on the source",
+            ),
+            // The program is what is said when there's no grub.cfg either.
+            (
+                r#", "grubx64_efi": {"efi_program": false}"#,
+                (false, true, true),
+                "an EFI/steamos/grubx64.efi on the source that isn't a valid",
+            ),
+        ] {
+            let (found, said) = slot_a(&format!(r#""read": {{"efi": true}}{rest}"#));
+            assert!(
+                found == lack && said.unwrap().starts_with(words),
+                "{rest}: {found:?} {said:?}"
+            );
+        }
+        // A dump that doesn't say whether it is a program.
+        let rest = r#""read": {"efi": true}, "grub_cfg": {}, "grubx64_efi": {}"#;
+        assert_eq!(slot_a(rest), nothing);
+    }
+
+    #[test]
+    fn answers_other_modules() {
+        // autorewritten
+        let v = dump(|_| ());
+        let line = |file: &str, device: Option<&str>| {
+            let mut e = Value::Obj(vec![]);
+            e.put("file", file);
+            if let Some(d) = device {
+                e.put("resolves_to", d);
+            }
+            fstab_of_the_eight(&v, &e)
+        };
+        assert!(line("/esp", Some("nvme0n1p1")) && line("/var/mnt", Some("nvme0n1p4")));
+        assert!(line("/home", None), "by its place");
+        assert!(!line("/home", Some("nvme0n1p1")) && !line("/games", None));
+        let no_self = dump(|v| steam(v, "self", Value::Null));
+        let home = crate::json::parse(r#"{"file": "/home"}"#).unwrap();
+        assert!(!fstab_of_the_eight(&no_self, &home));
+
+        let on = |dev: &str| {
+            let fs = format!(r#"{{"devices": ["sda1", "{dev}"]}}"#);
+            is_rootfs(&v, &crate::json::parse(&fs).unwrap())
+        };
+        assert!(on("nvme0n1p4") && on("nvme0n1p5") && !on("nvme0n1p8"));
+
+        // Not read: said of the roles that exist, never of home.
+        let st = of(&v).unwrap();
+        assert!(unread(st).is_empty());
+        let none = dump(|v| {
+            steam(v, "slots", Value::Null);
+            steam(v, "esp", Value::Null);
+            array(v, &["boot", "steamos", "roles"]).remove(1);
+        });
+        assert_eq!(
+            unread(of(&none).unwrap()),
+            ["rootfs-A", "var-A", "efi-B", "rootfs-B", "var-B", "esp"]
+        );
+
+        let l = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+        assert_eq!(roles_on(st, &l.disks[0]), LABELS);
+        assert!(dump_warnings(&v).is_empty());
+    }
+
+    /// A second disk in use, sda, with an ext4 of its own.
+    fn add_disk(v: &mut Value) {
+        let disks = array(v, &["storage", "disks"]);
+        let mut d = disks[0].clone();
+        d.put("name", "sda");
+        let parts = array(&mut d, &["partitions"]);
+        parts.drain(..7);
+        parts[0].put("name", "sda1");
+        parts[0].put("partlabel", "games");
+        disks.push(d);
+    }
+
+    #[test]
+    fn another_disk() {
+        // autorewritten
+        let v = dump(add_disk);
+        let warnings = dump_warnings(&v);
+        assert_eq!(warnings.len(), 1);
+        let (text, option) = &warnings[0];
+        assert_eq!(*option, Some("--leave-out-disk"));
+        assert!(
+            text.starts_with("SteamOS: disk sda isn't the system's")
+                && text.contains("this layout unless it is told to leave that disk out (--leave-out-disk sda); a dump with --only-disk nvme0n1 doesn't"),
+            "{text}"
+        );
+        let b = plan(v, &[]);
+        said(
+            &b.problems,
+            &["give load --leave-out-disk sda; or dump again with --only-disk nvme0n1"],
+        );
+        let code = &b.coded_problems().0[0];
+        let keys: Vec<&str> = code.fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["disks", "system", "os", "images"]);
+        // A btrfs across both: load can't leave it out, and offers nothing.
+        let tied = dump(|v| {
+            add_disk(v);
+            array(v, &["storage", "btrfs", "0", "devices"]).push("sda1".into());
+        });
+        let warnings = dump_warnings(&tied);
+        assert!(
+            warnings[0].1.is_none() && !warnings[0].0.contains("unless"),
+            "{warnings:?}"
+        );
+        let b = plan(tied, &[]);
+        let codes = b.coded_problems().0;
+        let code = codes
+            .iter()
+            .find(|c| c.text.starts_with("SteamOS"))
+            .unwrap();
+        assert_eq!(code.field("disks"), Some(&Value::Arr(vec![])));
+        assert!(
+            code.text.contains("the dump has sda (")
+                && !code.text.contains("give load --leave-out-disk"),
+            "{}",
+            code.text
+        );
+        // No disk with any of the eight: the dump warns, and load has other
+        // problems to say.
+        let lost = dump(|v| {
+            for i in 0..LABELS.len() {
+                steam(v, &format!("roles/{i}/device"), "sdz1");
+            }
+        });
+        let warnings = dump_warnings(&lost);
+        assert!(
+            warnings.len() == 1 && warnings[0].0.starts_with("SteamOS: disk nvme0n1 isn't"),
+            "{warnings:?}"
+        );
+        let b = plan(lost, &[]);
+        assert!(
+            !b.problems
+                .iter()
+                .any(|p| p.contains("the dump has nvme0n1"))
+        );
+    }
+
+    #[test]
+    fn mounts_the_eight() {
+        // autorewritten
+        let mounts = |b: &Built| -> Vec<Vec<String>> {
+            let steps = b.stage(Stage::Mount).iter().map(|c| c.argv.clone());
+            steps
+                .filter(|a| a.first().is_some_and(|x| x == "mount"))
+                .collect()
+        };
+        let b = plan(dump(|_| ()), &["--target", "/x"]);
+        let zstd = "-t btrfs -o compress-force=zstd";
+        let all: Vec<String> = mounts(&b).iter().map(|a| a[1..].join(" ")).collect();
+        assert_eq!(all.len(), 8, "{all:?}");
+        assert_eq!(all[0], format!("{zstd} /dev/vdb5 /x"));
+        assert!(
+            all.contains(&format!("{zstd} /dev/vdb4 /x/var/mnt")),
+            "{all:?}"
+        );
+        assert!(
+            all.contains(&"-t ext4 -o defaults /dev/vdb8 /x/home".into()),
+            "{all:?}"
+        );
+        for why in [
+            "SteamOS: esp, the ESP (steamcl, the boot records)",
+            "SteamOS: efi-A, the other slot's",
+            "SteamOS: efi-B, the slot the dump ran from",
+        ] {
+            let mut steps = b.stage(Stage::Mount).iter();
+            // (On vfat, the mount's time zone is said after it.)
+            let is = |c: &Cmd| {
+                c.why
+                    .as_ref()
+                    .is_some_and(|w| w.split(';').next() == Some(why))
+            };
+            assert!(steps.any(is), "{why}");
+        }
+
+        let no_self = plan(dump(|v| steam(v, "self", "C")), &[]);
+        said(
+            &no_self.problems[..1],
+            &["the dump doesn't say which slot it ran from (boot.steamos.self)"],
+        );
+        assert!(mounts(&no_self).is_empty());
+        let b = plan(
+            dump(|v| {
+                steam(v, "roles/0/fstype", "");
+                steam(v, "roles/5/device", Value::Null);
+                steam(v, "roles/7/device", "sdz1");
+            }),
+            &[],
+        );
+        let text = |what: &str| b.problems.iter().filter(|p| p.contains(what)).count();
+        assert_eq!(text("the dump doesn't say which filesystem esp holds"), 1);
+        assert_eq!(text("the dump doesn't say which filesystem var-A holds"), 1);
+        assert_eq!(text("home is on sdz1, which isn't restored"), 1);
+        assert_eq!(mounts(&b).len(), 5);
+    }
+
+    /// Everything wrong at once: each problem said, in the order the plan
+    /// has them.
+    #[test]
+    fn problems_in_order() {
+        // autorewritten
+        let b = plan(
+            dump(|v| {
+                set(v, "firmware/mode", "bios");
+                set(v, "boot/loader/firmware", "bios");
+                steam(v, "roles/1/partuuid", "");
+                steam(v, "roles/2/partuuid", Value::Null);
+                steam(v, "roles/7/fstype", "xfs");
+                // (In capitals: the same fsid all the same.)
+                steam(v, "roles/4/uuid", "BC000000-0000-4000-8000-000000000006");
+                steam(v, "other_partitions", vec!["games", "verity-A"]);
+                steam(v, "slots/0/roothash", true);
+                steam(v, "slots/0/read/var", false);
+                steam(v, "esp/factory_reset", true);
+                steam(v, "esp/factory_reset_files", vec!["a.cfg", "b.cfg"]);
+                steam(v, "slots/0/dirlock", true);
+                steam(v, "slots/1/dirlock", true);
+                steam(v, "slots/1/manifest", Value::Null);
+                steam(v, "slots/1/grub_cfg", Value::Null);
+                set(v, "storage/btrfs/1/top_level/readonly", Value::Null);
+                array(v, &["boot", "steamos", "roles"]).remove(6);
+                add_disk(v);
+            }),
+            &["--new-uuids", "--fit-largest", "50", "--new-machine"],
+        );
+        let own = b
+            .problems
+            .iter()
+            .position(|p| p.contains("no partition named"));
+        said(
+            &b.problems[own.unwrap()..],
+            &[
+                "no partition named var-B: version 1",
+                "no PARTUUID of efi-A, which the partsets name",
+                "no PARTUUID of efi-B, which the partsets name",
+                "dm-verity (verity-A, efi-A's SteamOS/roothash)",
+                "couldn't read var-A (not run as root",
+                "home holds xfs, not ext4",
+                "the dump has sda (",
+                "a factory reset was asked for on the source (a.cfg, b.cfg in the ESP's efi/steamos/factory-reset)",
+                "dirlock has policies (var-A, var-B)",
+                "have one fsid (bc000000-0000-4000-8000-000000000006)",
+                "SteamOS with BIOS boot",
+                "SteamOS with --new-uuids",
+                "SteamOS with --fit-largest",
+                "SteamOS with --new-machine",
+                "the source has no /etc/steamos-atomupd/manifest.json",
+                // Slot A, then B.
+                "whether rootfs-A was read-only",
+                "steamcl boots slot B, which had no EFI/steamos/grub.cfg",
+            ],
+        );
+        // An update being written is why a partition wasn't read.
+        for key in ["mounts_skipped", "pending/rauc_active"] {
+            let v = dump(|v| {
+                steam(v, "slots/0/read/var", false);
+                steam(v, key, true);
+            });
+            said(&plan(v, &[]).problems, &["an update was being written"]);
+        }
+        // What wasn't read isn't said to be missing or unknown as well.
+        let v = dump(|v| {
+            steam(v, "esp", Value::Null);
+            steam(v, "slots/1/read/rootfs", false);
+            steam(v, "slots/1/manifest", Value::Null);
+            set(v, "storage/btrfs/0/top_level/readonly", Value::Null);
+        });
+        said(
+            &plan(v, &[]).problems,
+            &["couldn't read rootfs-B, esp (not run"],
+        );
+        let v = dump(|v| set(v, "boot/steamos", Value::Null));
+        said(
+            &plan(v, &[]).problems,
+            &["/ wasn't on a partition named rootfs-A or rootfs-B"],
+        );
+    }
+
+    /// The loader VALUE of a boot record, and whether it was a program.
+    fn loader(value: &str, program: bool) -> Value {
+        let mut l = Value::Obj(vec![]);
+        l.put("value", value);
+        l.put("efi_program", program);
+        l
+    }
+
+    /// What steamcl boots on the source, and each slot's own loader.
+    #[test]
+    fn what_steamcl_boots() {
+        // autorewritten
+        said(&plan(dump(|_| ()), &[]).notes, &[KEPT]);
+        // The other slot, after an update; it lacks GRUB, B has a loader.
+        let b = plan(
+            dump(|v| {
+                steam(v, "esp/selected", "A");
+                steam(v, "slots/0/grubx64_efi", Value::Null);
+                steam(v, "slots/0/loader", loader("bad.efi", false));
+                steam(v, "slots/1/grub_cfg", Value::Null);
+                steam(v, "slots/1/loader", loader("y.efi", true));
+                steam(v, "pending/sync_trigger", true);
+                set(v, "storage/btrfs/0/top_level/readonly", false);
+                set(v, "boot/efi/entries", Value::Arr(vec![]));
+            }),
+            &[],
+        );
+        said(
+            &b.problems,
+            &[
+                "steamcl boots slot A, which had no EFI/steamos/grubx64.efi on the source: the restored system would boot nothing",
+            ],
+        );
+        said(
+            &b.notes,
+            &[
+                "boot records select slot A, not B, the slot it was running",
+                "names (bad.efi) wasn't a valid x86-64 EFI program on efi-A: steamcl passes over it, as it did",
+                "slot B had no EFI/steamos/grub.cfg on the source: restored so; it boots by its boot record's own loader only",
+                "WARNING: slot B's boot record names its own loader (y.efi), a valid EFI program on the source: steamcl starts it, not GRUB, and the boot stage checks only that",
+                "rootfs-B was writable on the source",
+                "an update waited for its reboot when the dump was made",
+                "no entry for steamcl.efi, so none is made",
+                KEPT,
+            ],
+        );
+        // A slot that steamcl doesn't boot; no entry is to be made anyway.
+        let v = dump(|v| {
+            steam(v, "slots/0/grub_cfg", Value::Null);
+            set(v, "boot/efi/entries", Value::Arr(vec![]));
+        });
+        let b = plan(v, &["--no-nvram"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        said(
+            &b.notes,
+            &["it boots nothing until the next update writes it", KEPT],
+        );
+        // An entry in another case, and by another path.
+        let v = dump(|v| set(v, "boot/efi/entries/3/file", "\\X\\STEAMCL.EFI"));
+        said(&plan(v, &[]).notes, &[KEPT]);
+        // Nothing selected: no loader for the records, or no records.
+        for (confs, what) in [
+            (vec!["A"], "no slot has both a boot record and a loader"),
+            (vec!["A", "B"], "the dump found no boot records"),
+        ] {
+            let v = dump(|v| {
+                steam(v, "esp/selected", Value::Null);
+                for x in confs {
+                    steam(v, &format!("esp/confs/{x}"), Value::Null);
+                }
+            });
+            said(&plan(v, &[]).problems, &[what]);
+        }
+    }
+
+    /// The user's partitions beside the eight: one or more, made anew or left
+    /// empty; swap holds nothing.
+    #[test]
+    fn partitions_beside_the_eight() {
+        // autorewritten
+        let notes = |types: &[&str]| {
+            let v = dump(|v| {
+                let parts = array(v, &["storage", "disks", "0", "partitions"]);
+                for (n, ty) in (9u64..).zip(types) {
+                    let mut p = parts[7].clone();
+                    p.put("name", format!("nvme0n1p{n}"));
+                    p.put("number", n);
+                    p.put("partlabel", "games");
+                    set(&mut p, "content/type", *ty);
+                    parts.push(p);
+                }
+            });
+            plan(v, &[]).notes
+        };
+        said(
+            &notes(&["ntfs", "swap", "ext4"]),
+            &[
+                "WARNING: nvme0n1p11 (ext4) of the system's disk is not in the backup, which is the eight SteamOS partitions only: made anew and EMPTY",
+                "WARNING: nvme0n1p9 (ntfs) of the system's disk is not in the backup, which is the eight SteamOS partitions only: load makes nothing on it, so its partition comes",
+                KEPT,
+            ],
+        );
+        said(
+            &notes(&["ntfs", "exfat"]),
+            &[
+                "nvme0n1p9 (ntfs), nvme0n1p10 (exfat) of the system's disk are not in the backup, which is the eight SteamOS partitions only: load makes nothing on them, so their partitions come",
+                KEPT,
+            ],
+        );
+    }
+
+    /// The boot stage's steps, and what each slot's /etc overlay step is told.
+    #[test]
+    fn boot_stage() {
+        // autorewritten
+        let v = dump(|v| {
+            steam(
+                v,
+                "slots/1/etc_origins",
+                crate::json::parse(r#"[{"path": "a b"}]"#).unwrap(),
+            );
+            steam(v, "slots/0/etc_origins", Value::Arr(vec![]));
+            steam(v, "slots/0/etc_origins_upper_absent", true);
+            steam(v, "roles/3/uuid", "");
+        });
+        let b = plan(v.clone(), &["--target", "/x"]);
+        let boot = b.stage(Stage::Boot);
+        // (The keys' wipe comes between the first two.)
+        let why = |i: usize| boot[i].why.as_deref().unwrap();
+        for (i, text) in [
+            (
+                0,
+                "refuses to start unless /x/etc/steamos-atomupd/manifest.json is there",
+            ),
+            (
+                2,
+                "the restored atimes (the restore stage lists them), to put back",
+            ),
+            (
+                3,
+                "SteamOS: the ESP (steamcl, the boot records), both efi partitions",
+            ),
+            (4, "the partsets match the target's GPT"),
+        ] {
+            assert!(why(i).starts_with(text), "{i}: {}", why(i));
+        }
+        assert!(boot[4].warns && boot[4].argv[2].starts_with("t=$(readlink -f /x) "));
+        // Slot A's step, B's, and the firmware's entries after them.
+        let origins = &boot[5..7];
+        assert!(origins.iter().all(|c| c.warns && c.argv[1] == "ovl-origin"));
+        let entries = |b: &Built| {
+            let mut steps = b.stage(Stage::Boot).iter();
+            steps.position(|c| c.argv.first().is_some_and(|a| a == "efibootmgr"))
+        };
+        assert!(entries(&b).is_some_and(|first| first > 6));
+        let args: Vec<String> = origins.iter().map(|c| c.argv[2..].join(" ")).collect();
+        assert_eq!(
+            args,
+            [
+                "--what SteamOS slot A's /etc overlay --source 77:0701000000000000050000000000000009000000 --upper-absent /x/var/mnt/var/lib/overlays/etc/upper /x/var/mnt/etc",
+                "--what SteamOS slot B's /etc overlay --source 77:0501000000000000050000000000000009000000 --source-uuid bc000000-0000-4000-8000-000000000009 --entries - /x/var/lib/overlays/etc/upper /x/etc",
+            ]
+        );
+        assert_eq!(origins[0].stdin, None);
+        assert_eq!(origins[1].stdin.as_deref(), Some("[{\"path\":\"a b\"}]\n"));
+        assert!(
+            why(5).starts_with(
+                "var-A had no /etc upper when the dump was made (slot A never booted)"
+            ),
+            "{}",
+            why(5)
+        );
+        assert!(why(6).ends_with("when it named the source's /etc; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way"), "{}", why(6));
+        // No firmware entry asked for: none made.
+        assert_eq!(entries(&plan(v, &["--no-nvram"])), None);
+    }
+
+    /// The check gets each role's place on the target, that disk's other
+    /// named partitions, and what the dump found of each slot's loaders.
+    #[test]
+    fn check_is_told_the_target() {
+        // autorewritten
+        let v = dump(|v| {
+            let parts = array(v, &["storage", "disks", "0", "partitions"]);
+            for (n, label) in [(9u64, "my games"), (10, "")] {
+                let mut p = parts[7].clone();
+                p.put("name", format!("nvme0n1p{n}"));
+                p.put("number", n);
+                p.put("partlabel", label);
+                p.put("uuid", "AB");
+                parts.push(p);
+            }
+            add_disk(v);
+            steam(v, "slots/0/loader", loader("y.efi", true));
+            steam(v, "slots/1/loader", loader("bad.efi", false));
+            steam(v, "slots/0/grubx64_efi/efi_program", false);
+            steam(v, "slots/0/grub_cfg", Value::Null);
+        });
+        let b = plan(v, &[]);
+        let boot = b.stage(Stage::Boot).iter();
+        let script = boot
+            .filter_map(|c| c.argv.last())
+            .find(|a| a.contains("\ndevs() {"))
+            .unwrap();
+        for part in [
+            "; self=B; sel=B\n",
+            "\nextra() { case $1 in 'my games ab') return 0 ;; esac; return 1; }\n",
+            "\nnogrub() { case $1 in esac; return 1; }\n",
+            "\nbadgrub() { case $1 in A) return 0 ;; esac; return 1; }\n",
+            "\nnocfg() { case $1 in A) return 0 ;; esac; return 1; }\n",
+            "\nownldr() { case $1 in A) return 0 ;; esac; return 1; }\n",
+            "\ngpt rootfs-A /dev/vdb 4\nrfs A /dev/vdb4\ngpt rootfs-B /dev/vdb 5\nrfs B /dev/vdb5\n",
+        ] {
+            assert!(script.contains(part), "{part}");
+        }
+    }
+
+    // The check of the restored tree, run by sh.
 
     const FS: [&str; 2] = [
         "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf",
         "c0c1c2c3-c4c5-c6c7-c8c9-cacbcccdcecf",
     ];
+    /// The kernel of each slot.
+    const KERNEL: [&str; 2] = ["linux-neptune-616", "linux-neptune-72"];
+    // Where the tree has them, slot B at its root and A under /var/mnt.
+    const GRUB_A: &str = "/t/var/mnt/efi/EFI/steamos/grubx64.efi";
+    const GRUB_B: &str = "/t/efi/EFI/steamos/grubx64.efi";
+    const CFG_A: &str = "/t/var/mnt/efi/EFI/steamos/grub.cfg";
+    const CFG_B: &str = "/t/efi/EFI/steamos/grub.cfg";
+    const CONF_A: &str = "/t/esp/SteamOS/conf/A.conf";
+    const CONF_B: &str = "/t/esp/SteamOS/conf/B.conf";
 
-    fn pu(n: usize) -> String {
+    /// The PARTUUID of partition N.
+    fn pu(n: impl std::fmt::Display) -> String {
         format!("5c000000-0000-4000-8000-00000000000{n}")
     }
 
     /// Slot B booted and selected, A the other one.
     fn want() -> Want {
+        // autorewritten
+        let role = |(n, label): (u32, &str)| RoleWant {
+            label: label.into(),
+            disk: "/dev/vdb".into(),
+            number: n,
+            node: format!("/dev/vdb{n}"),
+            partuuid: pu(n),
+            uuid: match label {
+                "rootfs-A" => FS[0].into(),
+                "rootfs-B" => FS[1].into(),
+                _ => String::new(),
+            },
+        };
         Want {
             slf: "B".into(),
             selected: "B".into(),
-            roles: LABELS
-                .iter()
-                .enumerate()
-                .map(|(i, l)| RoleWant {
-                    label: l.to_string(),
-                    disk: "/dev/vdb".into(),
-                    number: i as u32 + 1,
-                    node: format!("/dev/vdb{}", i + 1),
-                    partuuid: pu(i + 1),
-                    uuid: match *l {
-                        "rootfs-A" => FS[0].into(),
-                        "rootfs-B" => FS[1].into(),
-                        _ => String::new(),
-                    },
-                })
-                .collect(),
+            roles: (1..).zip(LABELS).map(role).collect(),
             others: vec![("Basic data partition".into(), pu(9))],
-            no_grub: vec![],
-            bad_grub: vec![],
-            no_cfg: vec![],
-            loaders: vec![],
+            ..Want::default()
         }
     }
 
@@ -1070,28 +1675,39 @@ mod tests {
         )
     }
 
+    /// Slot B's, which searches by SEARCH.
+    fn grub_cfg_b(search: &str) -> String {
+        grub_cfg(search, KERNEL[1])
+    }
+
+    /// The search for slot X's fsid (0 = A).
+    fn by_fsid(x: usize) -> String {
+        format!("--fs-uuid --set=root {}", FS[x])
+    }
+
+    /// A boot record: boot-requested-at, boot-other and image-invalid.
     fn conf(stamp: &str, other: &str, invalid: &str) -> String {
         format!(
             "boot-requested-at: {stamp}\nboot-other: {other}\nboot-other-disabled: 0\nboot-attempts: 0\nimage-invalid: {invalid}\nloader: \ntitle: X\ncomment: 20260707.10\n"
         )
     }
 
+    /// The boot record CONF, naming its own loader L.
+    fn with_loader(conf: &str, l: &str) -> String {
+        conf.replace("loader: ", &format!("loader: {l}"))
+    }
+
     /// The partsets file F of slot X (0 = A).
     fn partset(f: &str, x: usize) -> String {
+        // autorewritten
         let set = |y: usize| {
-            format!(
-                "efi {}\nrootfs {}\nvar {}\n",
-                pu(2 + y),
-                pu(4 + y),
-                pu(6 + y)
-            )
+            let (efi, rootfs, var) = (pu(2 + y), pu(4 + y), pu(6 + y));
+            format!("efi {efi}\nrootfs {rootfs}\nvar {var}\n")
         };
         match f {
-            "all" => LABELS
-                .iter()
-                .enumerate()
-                .map(|(i, l)| format!("{l} {}\n", pu(i + 1)))
-                .collect(),
+            "all" => (1..)
+                .zip(LABELS)
+                .fold(String::new(), |all, (n, l)| all + l + " " + &pu(n) + "\n"),
             "shared" => format!("esp {}\nhome {}\n", pu(1), pu(8)),
             "A" => set(0),
             "B" => set(1),
@@ -1103,14 +1719,18 @@ mod tests {
     /// A restored tree that passes, with `sfdisk` and `btrfs` in /bin that
     /// answer as the target's GPT and superblocks do.
     fn tree() -> Tree {
+        tree_of(1)
+    }
+
+    /// The same, slot SLF (0 = A) the one the dump ran from.
+    fn tree_of(slf: usize) -> Tree {
+        // autorewritten
         let t = Tree::new("steamos-check");
-        for (x, at, k) in [
-            (0, "/t/var/mnt", "linux-neptune-616"),
-            (1, "/t", "linux-neptune-72"),
-        ] {
+        for (x, k) in KERNEL.into_iter().enumerate() {
+            let at = if x == slf { "/t" } else { "/t/var/mnt" };
             t.file(
                 &format!("{at}/efi/EFI/steamos/grub.cfg"),
-                grub_cfg(&format!("--fs-uuid --set=root {}", FS[x]), k),
+                grub_cfg(&by_fsid(x), k),
             )
             .file(&format!("{at}/efi/EFI/steamos/grubx64.efi"), efi())
             .file(&format!("{at}/boot/vmlinuz-{k}"), "k")
@@ -1123,14 +1743,8 @@ mod tests {
         t.file("/t/esp/efi/steamos/steamcl.efi", "MZ")
             .file("/t/esp/efi/boot/bootx64.efi", "MZ")
             .dir("/t/esp/efi/steamos/factory-reset")
-            .file(
-                "/t/esp/SteamOS/conf/A.conf",
-                conf("20261127100000", "0", "0"),
-            )
-            .file(
-                "/t/esp/SteamOS/conf/B.conf",
-                conf("20261127120000", "0", "0"),
-            )
+            .file(CONF_A, conf("20261127100000", "0", "0"))
+            .file(CONF_B, conf("20261127120000", "0", "0"))
             .file(
                 "/bin/sfdisk",
                 "#!/bin/sh\n[ \"$1\" = --part-uuid ] && [ \"$2\" = /dev/vdb ] || exit 1\necho \"5C000000-0000-4000-8000-00000000000$3\"\n",
@@ -1145,7 +1759,21 @@ mod tests {
         t
     }
 
+    fn remove(t: &Tree, path: &str) {
+        std::fs::remove_file(t.p(path)).unwrap();
+    }
+
+    fn remove_dir(t: &Tree, path: &str) {
+        std::fs::remove_dir_all(t.p(path)).unwrap();
+    }
+
+    fn slots(which: &[&str]) -> Vec<String> {
+        which.iter().map(ToString::to_string).collect()
+    }
+
+    /// Whether the check of T passes, its stdout and its stderr.
     fn check(t: &Tree, w: &Want) -> (bool, String, String) {
+        // autorewritten
         let script = check_script(&t.p("/t").to_string_lossy(), w);
         let path = format!(
             "{}:{}",
@@ -1153,42 +1781,86 @@ mod tests {
             std::env::var("PATH").unwrap_or_default()
         );
         let o = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
+            .args(["-c", &script])
             .env("PATH", path)
             .output()
             .unwrap();
-        (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        )
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (o.status.success(), text(&o.stdout), text(&o.stderr))
     }
 
-    /// The check fails on T with WHAT said and N mismatches.
-    fn fails(t: &Tree, w: &Want, what: &str, n: usize) {
+    /// The check passes on T, W's slot the one steamcl boots; its warnings.
+    fn passes(t: &Tree, w: &Want) -> String {
         let (ok, out, err) = check(t, w);
-        assert!(!ok && err.contains(what), "{what}: {out}{err}");
-        assert!(
-            err.contains(&format!("steamos: {n} mismatches")),
-            "{n}: {err}"
-        );
+        let boots = format!("steamcl boots slot {};", w.selected);
+        assert!(ok && out.contains(&boots), "{out}{err}");
+        err
+    }
+
+    /// The check fails on T with all of WHAT said and N mismatches.
+    fn fails(t: &Tree, w: &Want, n: usize, what: &[&str]) {
+        let (ok, out, err) = check(t, w);
+        for what in what {
+            assert!(!ok && err.contains(what), "{what}: {out}{err}");
+        }
+        let count = format!("steamos: {n} mismatches");
+        assert!(err.contains(&count), "{count}: {err}");
+    }
+
+    /// The header, whole: values quoted, UUIDs in lower case, the rest of
+    /// the script after it whatever the values are.
+    #[test]
+    fn check_header() {
+        // autorewritten
+        let role = |label: &str, number: u32| RoleWant {
+            label: label.into(),
+            disk: "/dev/v b".into(),
+            number,
+            node: format!("/dev/vb{number}"),
+            partuuid: "AB-1".into(),
+            uuid: "CD-2".into(),
+        };
+        let w = Want {
+            slf: "B".into(),
+            selected: String::new(),
+            roles: vec![role("rootfs-B", 5), role("home", 8)],
+            others: vec![("it's".into(), "EF".into()), ("x".into(), String::new())],
+            no_grub: slots(&["A"]),
+            bad_grub: slots(&["B"]),
+            no_cfg: slots(&["A", "B"]),
+            loaders: vec![],
+        };
+        let header = r"t=$(readlink -f '/a b') || exit 1; self=B; sel=''
+pu() { case $1 in rootfs-B) echo ab-1 ;; home) echo ab-1 ;; esac; }
+fsid() { case $1 in B) echo cd-2 ;; esac; }
+extra() { case $1 in 'it'\''s ef') return 0 ;; 'x ') return 0 ;; esac; return 1; }
+nogrub() { case $1 in A) return 0 ;; esac; return 1; }
+badgrub() { case $1 in B) return 0 ;; esac; return 1; }
+nocfg() { case $1 in A) return 0 ;; B) return 0 ;; esac; return 1; }
+ownldr() { case $1 in esac; return 1; }
+devs() {
+gpt rootfs-B '/dev/v b' 5
+rfs B /dev/vb5
+gpt home '/dev/v b' 8
+:
+}
+";
+        let script = check_script("/a b", &w);
+        let rest = script.strip_prefix(header).expect(&script);
+        assert!(rest.starts_with("errs=; nbad=0\n"));
+        assert!(check_script("/t", &want()).ends_with(rest));
     }
 
     #[test]
     fn check_passes() {
+        // autorewritten
         let t = tree();
-        let (ok, out, err) = check(&t, &want());
-        assert!(ok && err.is_empty(), "{out}{err}");
-        assert!(out.contains("steamcl boots slot B"), "{out}");
+        assert_eq!(passes(&t, &want()), "");
         // 3.9's search by PARTUUID, in capitals; a dev partset, a comment, a
         // line without its newline, and another partition of the disk.
         t.file(
-            "/t/efi/EFI/steamos/grub.cfg",
-            grub_cfg(
-                &format!("--part-uuid --set=root {}", pu(5).to_uppercase()),
-                "linux-neptune-72",
-            ),
+            CFG_B,
+            grub_cfg_b(&format!("--part-uuid --set=root {}", pu(5).to_uppercase())),
         )
         .file("/t/efi/SteamOS/partsets/dev", "")
         .file(
@@ -1198,42 +1870,45 @@ mod tests {
                 partset("all", 1),
                 pu(9).to_uppercase()
             ),
+        )
+        // The same of one of the eight, on a last line that counts; tabs and
+        // Windows line ends.
+        .file(
+            "/t/efi/SteamOS/partsets/shared",
+            format!("esp {}\r\nhome\t {}", pu(1), pu(8).to_uppercase()),
         );
-        let (ok, out, err) = check(&t, &want());
-        assert!(ok && err.is_empty(), "{out}{err}");
-        // A the slot the dump ran from: the same tree the other way round
-        // has each slot's partsets and GRUB at the wrong place.
+        assert_eq!(passes(&t, &want()), "");
+        // A the slot the dump ran from: this tree is the other way round, each
+        // slot's partsets and GRUB at the wrong place.
         let mut w = want();
         w.slf = "A".into();
         assert!(!check(&t, &w).0);
+        assert_eq!(passes(&tree_of(0), &w), "");
     }
 
     #[test]
     fn check_partsets_and_gpt() {
+        // autorewritten
         // A partsets PARTUUID changed.
         let t = tree();
         t.file(
             "/t/var/mnt/efi/SteamOS/partsets/self",
             partset("self", 0).replace(&pu(4), &pu(7)),
         );
-        fails(
-            &t,
-            &want(),
-            &format!(
-                "efi-A: SteamOS/partsets/self says rootfs is {}, but rootfs-A is {}",
-                pu(7),
-                pu(4)
-            ),
-            1,
+        let says = format!(
+            "efi-A: SteamOS/partsets/self says rootfs is {}, but rootfs-A is {}",
+            pu(7),
+            pu(4)
         );
+        fails(&t, &want(), 1, &[&says]);
         // self naming the other slot.
         let t = tree();
         t.file("/t/efi/SteamOS/partsets/self", partset("self", 0));
         fails(
             &t,
             &want(),
-            "efi-B: SteamOS/partsets/self says rootfs is",
             3,
+            &["efi-B: SteamOS/partsets/self says rootfs is"],
         );
         // A name left out, an unknown one, a file missing.
         let t = tree();
@@ -1241,148 +1916,174 @@ mod tests {
             "/t/efi/SteamOS/partsets/all",
             partset("all", 1).replace("home ", "games "),
         );
-        std::fs::remove_file(t.p("/t/var/mnt/efi/SteamOS/partsets/shared")).unwrap();
-        fails(&t, &want(), "efi-B: SteamOS/partsets/all names games (", 3);
+        remove(&t, "/t/var/mnt/efi/SteamOS/partsets/shared");
         fails(
             &t,
             &want(),
-            "efi-B: SteamOS/partsets/all doesn't name home",
             3,
+            &[
+                "efi-B: SteamOS/partsets/all names games (",
+                "efi-B: SteamOS/partsets/all doesn't name home",
+                "efi-A: SteamOS/partsets/shared isn't there",
+            ],
         );
-        fails(&t, &want(), "efi-A: SteamOS/partsets/shared isn't there", 3);
+        // A slot's own set naming the other's, or missing.
+        let t = tree();
+        t.file("/t/efi/SteamOS/partsets/A", partset("B", 1));
+        remove(&t, "/t/efi/SteamOS/partsets/B");
+        fails(
+            &t,
+            &want(),
+            4,
+            &[
+                "efi-B: SteamOS/partsets/A says var is",
+                "efi-B: SteamOS/partsets/B isn't there",
+            ],
+        );
         // The target's GPT has another PARTUUID; it can't be read.
         let t = tree();
         let mut w = want();
         w.roles[7].number = 7;
-        fails(
-            &t,
-            &w,
-            &format!(
-                "home (/dev/vdb, partition 7) has PARTUUID {}, not {}",
-                pu(7),
-                pu(8)
-            ),
-            1,
+        let says = format!(
+            "home (/dev/vdb, partition 7) has PARTUUID {}, not {}",
+            pu(7),
+            pu(8)
         );
+        fails(&t, &w, 1, &[&says]);
         w.roles[7].disk = "/dev/vdc".into();
-        fails(&t, &w, "has PARTUUID (unreadable), not", 1);
+        fails(&t, &w, 1, &["has PARTUUID (unreadable), not"]);
     }
 
     #[test]
-    fn check_grub_and_fsids() {
+    fn check_grub_search_and_fsids() {
+        // autorewritten
         // A grub.cfg naming the other slot's fsid.
         let t = tree();
-        t.file(
-            "/t/efi/EFI/steamos/grub.cfg",
-            grub_cfg(
-                &format!("--fs-uuid --set=root {}", FS[0]),
-                "linux-neptune-72",
-            ),
+        t.file(CFG_B, grub_cfg_b(&by_fsid(0)));
+        let says = format!(
+            "efi-B: grub.cfg searches for the filesystem {}, not rootfs-B's ({})",
+            FS[0], FS[1]
         );
-        fails(
-            &t,
-            &want(),
-            &format!(
-                "efi-B: grub.cfg searches for the filesystem {}, not rootfs-B's ({})",
-                FS[0], FS[1]
-            ),
-            1,
-        );
+        fails(&t, &want(), 1, &[&says]);
         // Only the menu entry's own search wrong: the last one is what boots.
-        let t = tree();
-        let g = grub_cfg(
-            &format!("--fs-uuid --set=root {}", FS[1]),
-            "linux-neptune-72",
-        );
-        let at = g.rfind(FS[1]).unwrap();
-        t.file(
-            "/t/efi/EFI/steamos/grub.cfg",
-            format!("{}{}{}", &g[..at], FS[0], &g[at + 36..]),
-        );
-        fails(
-            &t,
-            &want(),
-            "efi-B: grub.cfg searches for the filesystem",
-            1,
-        );
-        // Another slot's PARTUUID; a label; no search; no linux.
-        let t = tree();
-        let cfg = |s: &str| grub_cfg(s, "linux-neptune-72");
-        t.file(
-            "/t/efi/EFI/steamos/grub.cfg",
-            cfg(&format!("--part-uuid --set=root {}", pu(4))),
-        );
-        fails(&t, &want(), "efi-B: grub.cfg searches for the partition", 1);
-        t.file(
-            "/t/efi/EFI/steamos/grub.cfg",
-            cfg("--label --set=root rootfs"),
-        );
-        fails(&t, &want(), "efi-B: grub.cfg searches by label (rootfs)", 1);
-        t.file("/t/efi/EFI/steamos/grub.cfg", "set timeout=0\n");
-        fails(&t, &want(), "efi-B: grub.cfg has no linux line", 2);
-        // A missing kernel, a missing initramfs, no GRUB.
-        let t = tree();
-        std::fs::remove_file(t.p("/t/boot/vmlinuz-linux-neptune-72")).unwrap();
-        fails(
-            &t,
-            &want(),
-            "efi-B: grub.cfg's /boot/vmlinuz-linux-neptune-72 isn't on the restored rootfs-B",
-            1,
-        );
-        std::fs::remove_file(t.p("/t/var/mnt/boot/initramfs-linux-neptune-616.img")).unwrap();
-        std::fs::remove_file(t.p("/t/var/mnt/efi/EFI/steamos/grubx64.efi")).unwrap();
-        fails(
-            &t,
-            &want(),
-            "efi-A: grub.cfg's /boot/initramfs-linux-neptune-616.img isn't on the restored rootfs-A",
-            3,
-        );
-        fails(&t, &want(), "efi-A: EFI/steamos/grubx64.efi isn't there", 3);
+        let g = grub_cfg_b(&by_fsid(1));
+        let (before, after) = g.rsplit_once(FS[1]).unwrap();
+        t.file(CFG_B, format!("{before}{}{after}", FS[0]));
+        fails(&t, &want(), 1, &[&says]);
+        // Another slot's PARTUUID; a label; no search and no linux.
+        for (cfg, n, what) in [
+            (
+                grub_cfg_b(&format!("--part-uuid --set=root {}", pu(4))),
+                1,
+                &["efi-B: grub.cfg searches for the partition"][..],
+            ),
+            (
+                grub_cfg_b("--label --set=root rootfs"),
+                1,
+                &["efi-B: grub.cfg searches by label (rootfs)"],
+            ),
+            (
+                "set timeout=0\n".into(),
+                2,
+                &[
+                    "efi-B: grub.cfg has no search before its linux line",
+                    "efi-B: grub.cfg has no linux line",
+                ],
+            ),
+        ] {
+            t.file(CFG_B, cfg);
+            fails(&t, &want(), n, what);
+        }
         // Equal fsids; a superblock that isn't the dump's.
         let t = tree();
         let mut w = want();
         w.roles[4].uuid = FS[0].into();
-        fails(&t, &w, "rootfs-A and rootfs-B have one fsid", 3);
+        let has = format!("rootfs-B (/dev/vdb5) has fsid {}, not {}", FS[1], FS[0]);
+        fails(&t, &w, 3, &["rootfs-A and rootfs-B have one fsid", &has]);
+    }
+
+    #[test]
+    fn check_grub_kernel_and_initramfs() {
+        // autorewritten
+        // A missing kernel, a missing initramfs, no GRUB.
+        let t = tree();
+        remove(&t, "/t/boot/vmlinuz-linux-neptune-72");
+        let kernel =
+            "efi-B: grub.cfg's /boot/vmlinuz-linux-neptune-72 isn't on the restored rootfs-B";
+        fails(&t, &want(), 1, &[kernel]);
+        remove(&t, "/t/var/mnt/boot/initramfs-linux-neptune-616.img");
+        remove(&t, GRUB_A);
         fails(
             &t,
-            &w,
-            &format!("rootfs-B (/dev/vdb5) has fsid {}, not {}", FS[1], FS[0]),
+            &want(),
             3,
+            &[
+                kernel,
+                "efi-A: grub.cfg's /boot/initramfs-linux-neptune-616.img isn't on the restored rootfs-A",
+                "efi-A: EFI/steamos/grubx64.efi isn't there",
+            ],
+        );
+        // GRUB's device before the path and a quoted UUID are fine, and what
+        // comes after the first entry isn't looked at; a kernel outside /boot
+        // and no initrd aren't.
+        let t = tree();
+        let cfg = |linux: &str, rest: &str| {
+            let search = format!("search -u --set=root '{}'", FS[1]);
+            format!("{search}\nlinux {linux} quiet\n{rest}")
+        };
+        let linux = "($root)/boot/vmlinuz-linux-neptune-72";
+        t.file(
+            CFG_B,
+            cfg(
+                linux,
+                "initrd /boot/amd-ucode.img\nsearch --label other\nlinux /none\ninitrd /none\n",
+            ),
+        );
+        assert_eq!(passes(&t, &want()), "");
+        t.file(CFG_B, cfg("/vmlinuz", ""));
+        fails(
+            &t,
+            &want(),
+            2,
+            &[
+                "efi-B: grub.cfg has no initrd after its linux line",
+                "efi-B: grub.cfg's /vmlinuz isn't in rootfs-B's /boot",
+            ],
         );
     }
 
     #[test]
     fn check_boot_records() {
-        let b = "/t/esp/SteamOS/conf/B.conf";
-        let a = "/t/esp/SteamOS/conf/A.conf";
+        // autorewritten
+        let booting = |x: &str| Want {
+            selected: x.into(),
+            ..want()
+        };
+        let (to_a, to_b) = (booting("A"), booting("B"));
+        let not_b = "the restored boot records select slot A, the dump's B";
         // A the newer: the dump's B isn't what boots.
         let t = tree();
-        t.file(a, conf("20261128100000", "0", "0"));
-        fails(
-            &t,
-            &want(),
-            "the restored boot records select slot A, the dump's B",
-            1,
-        );
+        t.file(CONF_A, conf("20261128100000", "0", "0"));
+        fails(&t, &to_b, 1, &[not_b]);
         // boot-other on B (sticky): A; on both: the last one walked, the
         // oldest, A.
         let t = tree();
-        t.file(b, conf("20261127120000", "1", "0"));
-        fails(&t, &want(), "select slot A, the dump's B", 1);
-        let mut w = want();
-        w.selected = "A".into();
-        assert!(check(&t, &w).0);
-        t.file(a, conf("20261127100000", "1", "0"));
-        assert!(check(&t, &w).0, "{:?}", check(&t, &w));
+        t.file(CONF_B, conf("20261127120000", "1", "0"));
+        fails(&t, &to_b, 1, &[not_b]);
+        passes(&t, &to_a);
+        t.file(CONF_A, conf("20261127100000", "1", "0"));
+        passes(&t, &to_a);
         // An invalid image counts as older; a tie is B (S1's guest, fresh
         // from Valve's installer, booted B with both at 0).
         let t = tree();
-        t.file(b, conf("20261127120000", "0", "1"));
-        assert!(check(&t, &w).0);
-        t.file(a, conf("0", "0", "0")).file(b, conf("0", "0", "0"));
-        assert!(check(&t, &want()).0);
-        fails(&t, &w, "select slot B, the dump's A", 1);
-        for (ca, cb) in [
+        t.file(CONF_B, conf("20261127120000", "0", "1"));
+        passes(&t, &to_a);
+        t.file(CONF_A, conf("0", "0", "0"))
+            .file(CONF_B, conf("0", "0", "0"));
+        passes(&t, &to_b);
+        fails(&t, &to_a, 1, &["select slot B, the dump's A"]);
+        // The shell's rule and Rust's (dump's) are one.
+        for (a, b) in [
             (conf("5", "0", "0"), conf("7", "0", "0")),
             (conf("5", "0", "1"), conf("3", "0", "0")),
             (conf("5", "0", "1"), conf("7", "1", "1")),
@@ -1395,188 +2096,211 @@ mod tests {
             (conf("0", "0", "1"), conf("0", "0", "1")),
             ("# c\nboot-requested-at=8\n".into(), "\n".into()),
         ] {
-            t.file(a, &ca).file(b, &cb);
-            let p = crate::steamos::parse_conf;
-            w.selected = crate::steamos::selected(&[("A", p(&ca)), ("B", p(&cb))])
-                .unwrap()
-                .0;
-            let (ok, _, err) = check(&t, &w);
-            assert!(ok, "{ca}{cb}: {err}");
+            t.file(CONF_A, &a).file(CONF_B, &b);
+            let records = [("A", &a), ("B", &b)].map(|(x, c)| (x, crate::steamos::parse_conf(c)));
+            passes(&t, &booting(&crate::steamos::selected(&records).unwrap().0));
         }
+    }
+
+    #[test]
+    fn check_the_esp() {
+        // autorewritten
         // A record gone, steamcl gone, a factory reset asked for.
         let t = tree();
-        std::fs::remove_file(t.p(b)).unwrap();
-        std::fs::remove_file(t.p("/t/esp/efi/boot/bootx64.efi")).unwrap();
+        remove(&t, CONF_B);
+        remove(&t, "/t/esp/efi/boot/bootx64.efi");
         fails(
             &t,
             &want(),
-            "SteamOS/conf/B.conf isn't on the restored ESP",
             2,
-        );
-        fails(
-            &t,
-            &want(),
-            "efi/boot/bootx64.efi isn't on the restored ESP",
-            2,
+            &[
+                "SteamOS/conf/B.conf isn't on the restored ESP",
+                "efi/boot/bootx64.efi isn't on the restored ESP",
+            ],
         );
         let t = tree();
+        remove(&t, CONF_A);
+        remove(&t, "/t/esp/efi/steamos/steamcl.efi");
         t.file("/t/esp/efi/steamos/factory-reset/home.cfg", "\n");
         fails(
             &t,
             &want(),
-            "a factory reset is asked for: efi/steamos/factory-reset/home.cfg on the restored ESP",
-            1,
+            3,
+            &[
+                "SteamOS/conf/A.conf isn't on the restored ESP",
+                "efi/steamos/steamcl.efi isn't on the restored ESP",
+                "a factory reset is asked for: efi/steamos/factory-reset/home.cfg on the restored ESP",
+            ],
         );
     }
 
     /// The system image's B, never updated: its efi has only the partsets.
     #[test]
     fn check_slot_without_grub() {
+        // autorewritten
         let t = tree();
-        std::fs::remove_dir_all(t.p("/t/var/mnt/efi/EFI")).unwrap();
-        fails(&t, &want(), "efi-A: EFI/steamos/grub.cfg isn't there", 2);
+        remove_dir(&t, "/t/var/mnt/efi/EFI");
+        let no_cfg = "efi-A: EFI/steamos/grub.cfg isn't there";
+        fails(&t, &want(), 2, &[no_cfg]);
         let mut w = want();
-        w.no_grub = vec!["A".into()];
-        fails(&t, &w, "efi-A: EFI/steamos/grub.cfg isn't there", 1);
-        w.no_cfg = w.no_grub.clone();
-        let (ok, _, err) = check(&t, &w);
-        assert!(
-            ok && err
-                .contains("steamos: warning: slot A had no EFI/steamos/grubx64.efi on the source"),
-            "{err}"
-        );
+        w.no_grub = slots(&["A"]);
+        fails(&t, &w, 1, &[no_cfg]);
+        w.no_cfg = slots(&["A"]);
+        let err = passes(&t, &w);
+        let warning = "steamos: warning: slot A had no EFI/steamos/grubx64.efi on the source";
+        assert!(err.contains(warning), "{err}");
         // steamcl passes over it, whatever its record says.
-        t.file(
-            "/t/esp/SteamOS/conf/A.conf",
-            conf("20261128100000", "0", "0"),
-        );
-        let (ok, _, err) = check(&t, &w);
-        assert!(ok, "{err}");
+        t.file(CONF_A, conf("20261128100000", "0", "0"));
+        passes(&t, &w);
         w.selected = "A".into();
         fails(
             &t,
             &w,
-            "slot A, which steamcl boots, has no GRUB that boots",
             2,
+            &[
+                "slot A, which steamcl boots, has no GRUB that boots",
+                "select slot B, the dump's A",
+            ],
         );
-        fails(&t, &w, "select slot B, the dump's A", 2);
         // Never updated, both at 0, B without GRUB: A (the system image).
         let t = tree();
-        std::fs::remove_dir_all(t.p("/t/efi/EFI")).unwrap();
-        t.file("/t/esp/SteamOS/conf/A.conf", conf("0", "0", "0"))
-            .file("/t/esp/SteamOS/conf/B.conf", conf("0", "0", "0"));
-        let mut w = want();
-        w.no_grub = vec!["B".into()];
-        w.no_cfg = vec!["B".into()];
-        w.selected = "A".into();
-        let (ok, _, err) = check(&t, &w);
-        assert!(ok, "{err}");
+        remove_dir(&t, "/t/efi/EFI");
+        t.file(CONF_A, conf("0", "0", "0"))
+            .file(CONF_B, conf("0", "0", "0"));
+        let mut w = Want {
+            selected: "A".into(),
+            no_grub: slots(&["B"]),
+            no_cfg: slots(&["B"]),
+            ..want()
+        };
+        passes(&t, &w);
         // Neither: nothing boots.
-        std::fs::remove_dir_all(t.p("/t/var/mnt/efi/EFI")).unwrap();
-        w.no_grub = vec!["A".into(), "B".into()];
-        w.no_cfg = w.no_grub.clone();
-        fails(&t, &w, "select slot (none: neither has a loader)", 2);
+        remove_dir(&t, "/t/var/mnt/efi/EFI");
+        w.no_grub = slots(&["A", "B"]);
+        w.no_cfg = slots(&["A", "B"]);
+        fails(&t, &w, 2, &["select slot (none: neither has a loader)"]);
     }
 
     /// Part of a slot's GRUB missing or no program on the source: restored
     /// so, unless steamcl boots the slot by it; else a mismatch.
     #[test]
     fn check_slot_with_part_of_grub() {
-        let a = "/t/var/mnt/efi/EFI/steamos/grubx64.efi";
-        let says = |t: &Tree, w: &Want, what: &str| {
-            let (ok, _, err) = check(t, w);
-            assert!(
-                ok && err.contains(&format!("warning: slot A had {what} on the source")),
-                "{what}: {err}"
-            );
+        // autorewritten
+        let warns = |t: &Tree, w: &Want, what: &str| {
+            let err = passes(t, w);
+            let warning = format!("warning: slot A had {what} on the source");
+            assert!(err.contains(&warning), "{what}: {err}");
         };
         // A short or empty grubx64.efi, its grub.cfg leading nowhere.
         for bytes in ["", "MZ short"] {
             let t = tree();
-            t.file(a, bytes)
-                .file("/t/var/mnt/efi/EFI/steamos/grub.cfg", "");
+            t.file(GRUB_A, bytes).file(CFG_A, "");
+            fails(
+                &t,
+                &want(),
+                3,
+                &["efi-A: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program"],
+            );
             let mut w = want();
+            w.bad_grub = slots(&["A"]);
             let bad = "an EFI/steamos/grubx64.efi that isn't a valid x86-64 EFI program";
+            warns(&t, &w, bad);
+            // B's is the dump's to have been good.
+            let t2 = tree();
+            t2.file(GRUB_B, bytes);
+            fails(
+                &t2,
+                &w,
+                2,
+                &["efi-B: EFI/steamos/grubx64.efi isn't a valid"],
+            );
+            // Gone, not bad; and selected.
+            remove(&t, GRUB_A);
+            fails(&t, &w, 3, &["efi-A: EFI/steamos/grubx64.efi isn't there"]);
+            t.file(GRUB_A, bytes);
+            w.selected = "A".into();
             fails(
                 &t,
                 &w,
-                "efi-A: EFI/steamos/grubx64.efi isn't a valid x86-64 EFI program",
-                3,
+                2,
+                &["slot A, which steamcl boots, has no GRUB that"],
             );
-            w.bad_grub = vec!["A".into()];
-            says(&t, &w, bad);
-            // B's is the dump's to have been good.
-            let t2 = tree();
-            t2.file("/t/efi/EFI/steamos/grubx64.efi", bytes);
-            fails(&t2, &w, "efi-B: EFI/steamos/grubx64.efi isn't a valid", 2);
-            // Gone, not bad; and selected.
-            std::fs::remove_file(t.p(a)).unwrap();
-            fails(&t, &w, "efi-A: EFI/steamos/grubx64.efi isn't there", 3);
-            t.file(a, bytes);
-            w.selected = "A".into();
-            fails(&t, &w, "slot A, which steamcl boots, has no GRUB that", 2);
             // By its own loader A boots.
             t.file("/t/var/mnt/efi/SteamOS/y.efi", efi()).file(
-                "/t/esp/SteamOS/conf/A.conf",
-                conf("20261128100000", "0", "0").replace("loader: ", "loader: y.efi"),
+                CONF_A,
+                with_loader(&conf("20261128100000", "0", "0"), "y.efi"),
             );
-            w.loaders = vec!["A".into()];
-            says(&t, &w, bad);
+            w.loaders = slots(&["A"]);
+            warns(&t, &w, bad);
         }
         // No grubx64.efi, a grub.cfg.
         let t = tree();
-        std::fs::remove_file(t.p(a)).unwrap();
+        remove(&t, GRUB_A);
         let mut w = want();
-        w.no_grub = vec!["A".into()];
-        says(&t, &w, "no EFI/steamos/grubx64.efi");
+        w.no_grub = slots(&["A"]);
+        warns(&t, &w, "no EFI/steamos/grubx64.efi");
         // A grubx64.efi, no grub.cfg.
         let t = tree();
-        std::fs::remove_file(t.p("/t/var/mnt/efi/EFI/steamos/grub.cfg")).unwrap();
+        remove(&t, CFG_A);
         let mut w = want();
-        fails(&t, &w, "efi-A: EFI/steamos/grub.cfg isn't there", 1);
-        w.no_cfg = vec!["A".into()];
-        says(&t, &w, "no EFI/steamos/grub.cfg");
+        fails(&t, &w, 1, &["efi-A: EFI/steamos/grub.cfg isn't there"]);
+        w.no_cfg = slots(&["A"]);
+        warns(&t, &w, "no EFI/steamos/grub.cfg");
         // A good one now (an update since the dump) is checked as any.
-        let t = tree();
-        t.file("/t/var/mnt/efi/EFI/steamos/grub.cfg", "");
-        w.no_grub = vec!["A".into()];
-        w.bad_grub = vec!["A".into()];
-        fails(&t, &w, "efi-A: grub.cfg has no linux line", 2);
+        t.file(CFG_A, "");
+        w.no_grub = slots(&["A"]);
+        w.bad_grub = slots(&["A"]);
+        fails(&t, &w, 2, &["efi-A: grub.cfg has no linux line"]);
     }
 
     /// The program test, in Rust (dump's) and in the check's shell, alike.
     #[test]
     fn efi_programs() {
+        // autorewritten
         let edit = |f: &dyn Fn(&mut Vec<u8>)| {
             let mut b = efi();
             f(&mut b);
             b
         };
-        for (b, ok) in [
-            (efi(), true),
-            (edit(&|b| b.truncate(512)), true),
-            (edit(&|b| b.truncate(511)), false),
-            (edit(&|b| b[0] = b'N'), false),
-            (edit(&|b| b[0x81] = 0), false),
-            (edit(&|b| b[0x84..0x86].copy_from_slice(&[0x4c, 1])), false),
-            (edit(&|b| b[0x3d] = 2), false),
-            (edit(&|b| b[0x3f] = 0xff), false),
+        let t = tree();
+        for (what, b, ok) in [
+            ("GRUB's", efi(), true),
+            ("512 bytes", edit(&|b| b.truncate(512)), true),
+            ("511 bytes", edit(&|b| b.truncate(511)), false),
+            ("no MZ", edit(&|b| b[0] = b'N'), false),
+            ("no PE", edit(&|b| b[0x81] = 0), false),
             (
+                "i386",
+                edit(&|b| b[0x84..0x86].copy_from_slice(&[0x4c, 1])),
+                false,
+            ),
+            ("half of x86-64's number", edit(&|b| b[0x85] = 0), false),
+            ("header at 0x280", edit(&|b| b[0x3d] = 2), false),
+            ("header past 64 KiB", edit(&|b| b[0x3e] = 1), false),
+            ("header past 2 GiB", edit(&|b| b[0x3f] = 0xff), false),
+            (
+                "header at 0x17f, the last place",
                 edit(&|b| {
-                    b[0x3c] = 0x7f;
-                    b[0x3d] = 1;
+                    b[0x3c..0x3e].copy_from_slice(&[0x7f, 1]);
                     b[0x17f..0x185].copy_from_slice(b"PE\0\0\x64\x86");
                 }),
                 true,
             ),
-            (b"MZ".to_vec(), false),
-            (vec![], false),
+            (
+                "header at 0x180",
+                edit(&|b| {
+                    b[0x3c..0x3e].copy_from_slice(&[0x80, 1]);
+                    b[0x180..0x186].copy_from_slice(b"PE\0\0\x64\x86");
+                }),
+                false,
+            ),
+            ("MZ alone", b"MZ".to_vec(), false),
+            ("empty", vec![], false),
         ] {
-            assert_eq!(crate::steamos::efi_program(&b), ok, "{:?}", b.get(..2));
-            let t = tree();
-            t.file("/t/efi/EFI/steamos/grubx64.efi", &b);
+            assert_eq!(crate::steamos::efi_program(&b), ok, "{what}");
+            t.file(GRUB_B, &b);
             let (pass, _, err) = check(&t, &want());
-            assert_eq!(pass, ok, "{} bytes: {err}", b.len());
+            assert_eq!(pass, ok, "{what}: {err}");
         }
     }
 
@@ -1584,26 +2308,21 @@ mod tests {
     /// slot's efi partition.
     #[test]
     fn check_own_loader() {
-        let conf_of =
-            |l: &str| conf("20261127120000", "0", "0").replace("loader: ", &format!("loader: {l}"));
-        let b = "/t/esp/SteamOS/conf/B.conf";
+        // autorewritten
+        let naming = |l: &str| with_loader(&conf("20261127120000", "0", "0"), l);
+        let mut was_one = want();
+        was_one.loaders = slots(&["B"]);
         // Missing, not a program, outside: said, and GRUB counts.
         for l in ["\\EFI\\x\\y.efi", "bad.efi", "../../etc/x"] {
             let t = tree();
-            t.file(b, conf_of(l))
+            t.file(CONF_B, naming(l))
                 .file("/t/efi/SteamOS/bad.efi", "MZ")
                 .file("/t/etc/x", efi());
-            let (ok, _, err) = check(&t, &want());
-            assert!(ok && err.contains(&format!("({l}) isn't a valid")), "{err}");
+            let err = passes(&t, &want());
+            assert!(err.contains(&format!("({l}) isn't a valid")), "{err}");
             // It was one on the source.
-            let mut w = want();
-            w.loaders = vec!["B".into()];
-            fails(
-                &t,
-                &w,
-                &format!("efi-B: the loader its boot record names ({l})"),
-                1,
-            );
+            let gone = format!("efi-B: the loader its boot record names ({l})");
+            fails(&t, &was_one, 1, &[&gone]);
         }
         // Programs: absolute, relative to \SteamOS, either slash; on the
         // other slot's efi partition it is none.
@@ -1613,42 +2332,50 @@ mod tests {
             ("sub\\y.efi", "SteamOS/sub/y.efi"),
         ] {
             assert_eq!(crate::steamos::loader_path(l).as_deref(), Some(f));
-            let mut w = want();
-            w.loaders = vec!["B".into()];
             let t = tree();
-            t.file(b, conf_of(l)).file(&format!("/t/efi/{f}"), efi());
-            let (ok, _, err) = check(&t, &w);
-            assert!(ok && err.contains("steamcl starts it, not GRUB"), "{err}");
-            let t = tree();
-            t.file(b, conf_of(l))
+            t.file(CONF_B, naming(l))
                 .file(&format!("/t/var/mnt/efi/{f}"), efi());
-            fails(&t, &w, "efi-B: the loader its boot record names", 1);
+            fails(
+                &t,
+                &was_one,
+                1,
+                &["efi-B: the loader its boot record names"],
+            );
+            t.file(&format!("/t/efi/{f}"), efi());
+            let err = passes(&t, &was_one);
+            assert!(err.contains("steamcl starts it, not GRUB"), "{err}");
         }
+        // `=` for `:`, and only the line whose whole key is "loader".
+        let t = tree();
+        let record = naming("y.efi").replace("loader: ", " loader = ");
+        t.file(CONF_B, record + "old-loader: bad.efi\n# loader: bad.efi\n")
+            .file("/t/efi/SteamOS/y.efi", efi());
+        let err = passes(&t, &was_one);
+        assert!(err.contains("names its own loader (y.efi)"), "{err}");
         // No GRUB in B: its own loader makes it a candidate, a bad one not.
         let t = tree();
-        std::fs::remove_dir_all(t.p("/t/efi/EFI")).unwrap();
-        t.file(b, conf_of("y.efi"));
+        remove_dir(&t, "/t/efi/EFI");
+        t.file(CONF_B, naming("y.efi"));
         let mut w = want();
-        w.no_grub = vec!["B".into()];
-        w.no_cfg = vec!["B".into()];
-        fails(&t, &w, "select slot A, the dump's B", 2);
+        w.no_grub = slots(&["B"]);
+        w.no_cfg = slots(&["B"]);
+        fails(&t, &w, 2, &["select slot A, the dump's B"]);
         t.file("/t/efi/SteamOS/y.efi", efi());
-        assert!(check(&t, &w).0, "{:?}", check(&t, &w));
+        passes(&t, &w);
     }
 
     /// An update's dev.conf on the ESP (S1) is no slot's: whatever it says.
     #[test]
     fn check_ignores_dev_conf() {
+        // autorewritten
         let t = tree();
         for c in [
             conf("0", "0", "0").replace("title: X", "title:"),
-            conf("99999999999999", "0", "0").replace("loader: ", "loader: \\nope.efi"),
+            with_loader(&conf("99999999999999", "0", "0"), "\\nope.efi"),
             "garbage".into(),
         ] {
             t.file("/t/esp/SteamOS/conf/dev.conf", c);
-            let (ok, out, err) = check(&t, &want());
-            assert!(ok && err.is_empty(), "{out}{err}");
-            assert!(out.contains("steamcl boots slot B"), "{out}");
+            assert_eq!(passes(&t, &want()), "");
         }
     }
 }

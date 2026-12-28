@@ -453,20 +453,24 @@ pub(super) fn efi_dir(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_. ".contains(&b))
 }
 
+/// Whether TEXT is hex digits in groups of these LENGTHS with a `-` between
+/// them, and not all zeros: that is no id anywhere.
+fn is_id(text: &str, lengths: &[usize]) -> bool {
+    let groups = text.split('-').map(str::len);
+    groups.eq(lengths.iter().copied())
+        && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && text.bytes().any(|b| !matches!(b, b'0' | b'-'))
+}
+
 /// A GUID in lower case.  All zeros is none: to the kernel a partition of
 /// that type isn't there, and blkid passes over such a UUID.
 pub(super) fn guid(text: &str) -> Option<String> {
-    let parts: Vec<&str> = text.split('-').collect();
-    let form = parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]);
-    let hex = |p: &&str| p.bytes().all(|b| b.is_ascii_hexdigit());
-    let some = text.bytes().any(|b| !matches!(b, b'0' | b'-'));
-    (form && some && parts.iter().all(hex)).then(|| text.to_ascii_lowercase())
+    is_id(text, &[8, 4, 4, 4, 12]).then(|| text.to_ascii_lowercase())
 }
 
 /// An MBR signature, 8 hex digits.  0 is none.
 pub(super) fn signature(text: &str) -> Option<String> {
-    let hex = text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit());
-    (hex && text != "00000000").then(|| text.to_ascii_lowercase())
+    is_id(text, &[8]).then(|| text.to_ascii_lowercase())
 }
 
 /// TEXT as the UUID of a file system of the type KIND, in blkid's spelling.
@@ -474,9 +478,30 @@ pub(super) fn fs_uuid(kind: &str, text: &str) -> Option<String> {
     if kind != "vfat" {
         return guid(text);
     }
-    let (a, b) = text.split_once('-')?;
-    let four = |p: &str| p.len() == 4 && p.bytes().all(|b| b.is_ascii_hexdigit());
-    (four(a) && four(b) && text != "0000-0000").then(|| text.to_ascii_uppercase())
+    is_id(text, &[4, 4]).then(|| text.to_ascii_uppercase())
+}
+
+/// Hex that is this backup's and NAME's alone, for an id that isn't recorded:
+/// the same backup must give the same layout.
+pub(super) fn made_hex(facts: &Facts, name: &str) -> String {
+    let records = &facts.records_sha256;
+    let serial = facts.serial.as_deref().unwrap_or("");
+    sha256::hex(format!("bko-mondo\0{records}\0{serial}\0{name}").as_bytes())
+}
+
+/// `made_hex` as a GUID, of the version for those that aren't random: the two
+/// `8`s are the version and the variant, each in place of a digit.
+pub(super) fn made_guid(facts: &Facts, name: &str) -> String {
+    // autorewritten
+    let hex = made_hex(facts, name);
+    format!(
+        "{}-{}-8{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..32]
+    )
 }
 
 /// The machine while it is put together.
@@ -551,27 +576,6 @@ impl Work<'_> {
     pub(super) fn boot_device(&self) -> Option<&str> {
         self.at("/boot").or_else(|| self.at("/"))
     }
-}
-
-/// Hex that is this backup's and NAME's alone, for an id that isn't recorded:
-/// the same backup must give the same layout.
-pub(super) fn made_hex(facts: &Facts, name: &str) -> String {
-    let serial = facts.serial.as_deref().unwrap_or("");
-    let text = format!("bko-mondo\0{}\0{serial}\0{name}", facts.records_sha256);
-    sha256::hex(text.as_bytes())
-}
-
-/// `made_hex` as a GUID, of the version for those that aren't random.
-pub(super) fn made_guid(facts: &Facts, name: &str) -> String {
-    let h = made_hex(facts, name);
-    format!(
-        "{}-{}-8{}-8{}-{}",
-        &h[..8],
-        &h[8..12],
-        &h[13..16],
-        &h[17..20],
-        &h[20..32]
-    )
 }
 
 /// The layout with its `mondo` block, checked by `verify::structure`.  The

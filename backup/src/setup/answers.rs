@@ -15,6 +15,7 @@
 //!  "password_hint": "...",
 //!  "recovery_key": true, "recovery_words_file": "/root/words",
 //!  "excludes": ["/var/tmp/big"],
+//!  "hooks": [{"name": "pg", "pre": ["/root/dump-pg"]}],
 //!  "bundle": "/root/backotter-backup/linux-amd64",
 //!  "first_run": false}
 //! ```
@@ -68,18 +69,21 @@ const MAX: u64 = 1 << 20;
 /// Where the repository goes, as answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAnswer {
-    /// `HOLDS_DATA_OK`: a file system of an internal disk, mounted or in
-    /// fstab, is taken as the target although its own contents are then
-    /// in no backup.
-    Local { uuid: String, holds_data_ok: bool },
-    /// `LOGIN_PASSWORD_FILE`: from an answers file, where the password of
-    /// URL's login is.
+    Local {
+        uuid: String,
+        /// A file system of an internal disk, mounted or in fstab, is taken
+        /// as the target although its own contents are then in no backup.
+        holds_data_ok: bool,
+    },
     Rest {
         url: String,
+        /// From an answers file: where the password of URL's login is.
         login_password_file: Option<PathBuf>,
     },
 }
 
+/// What the file says, each key as the module doc has it; one left out has
+/// its default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answers {
     pub record: Vec<String>,

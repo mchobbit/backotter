@@ -85,14 +85,14 @@ impl Disk {
     /// How a person tells it apart: `/dev/sdc (SanDisk Cruzer, 16.0 GB,
     /// serial 4C53...)`.
     pub fn words(&self) -> String {
+        let model = self.model.as_deref().unwrap_or("no model");
         #[allow(clippy::cast_precision_loss, reason = "a size to one decimal")]
         let gb = self.bytes as f64 / 1e9;
-        let mut w = vec![self.model.clone().unwrap_or_else(|| "no model".into())];
-        w.push(format!("{gb:.1} GB"));
-        if let Some(s) = &self.serial {
-            w.push(format!("serial {s}"));
-        }
-        format!("/dev/{} ({})", self.name, w.join(", "))
+        let serial = match &self.serial {
+            Some(serial) => format!(", serial {serial}"),
+            None => String::new(),
+        };
+        format!("/dev/{} ({model}, {gb:.1} GB{serial})", self.name)
     }
 }
 
@@ -105,6 +105,7 @@ pub struct Refusal {
     pub why: String,
 }
 
+/// The refusal CODE, said as WHY.
 fn no(code: &'static str, why: impl Into<String>) -> Refusal {
     Refusal {
         code,
@@ -131,9 +132,10 @@ pub struct Stick {
 impl Stick {
     /// The disk's words, and its `stick_id` when it has one.
     pub fn words(&self) -> String {
+        let disk = self.disk.words();
         match &self.stick_id {
-            Some(id) => format!("{}, stick {id}", self.disk.words()),
-            None => self.disk.words(),
+            Some(id) => format!("{disk}, stick {id}"),
+            None => disk,
         }
     }
 }

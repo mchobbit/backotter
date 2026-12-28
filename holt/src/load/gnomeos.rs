@@ -57,14 +57,6 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|g| g.as_object().is_some())
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
-fn objs(v: Option<&Value>) -> Vec<&Value> {
-    v.and_then(Value::as_array).into_iter().flatten().collect()
-}
-
 /// The strings of a list (what else is in it is left out).
 fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
@@ -521,7 +513,7 @@ pub struct Checked {
 }
 
 /// The restored GPT's entries the check reads: (number, PARTUUID, GPT
-/// name, type GUID), lower case.
+/// name, type GUID); PARTUUID and type GUID in lower case.
 pub type Entries = Vec<(u32, String, String, String)>;
 
 /// The check of a restored GNOME OS (`bko-holt gnomeos-check`): the slots'
@@ -535,285 +527,396 @@ pub type Entries = Vec<(u32, String, String, String)>;
 /// is an error: what `bootctl install` would write; one elsewhere, a
 /// warning).  A UKI whose `usrhash=` led to no slot already on the source
 /// (a half version the dump warned about) is a warning.
-#[allow(clippy::too_many_lines)]
 pub fn check(sys: &Sys, layout: &super::layout::Layout, esp: &str, entries: &Entries) -> Checked {
+    // autorewritten
     let mut c = Checked::default();
     let Some(g) = of(&layout.v) else {
         c.errors
             .push("the layout isn't GNOME OS's (no boot.sysupdate.gnomeos)".into());
         return c;
     };
-    let part_no = |dev: &str| {
-        layout
-            .disks
-            .iter()
-            .flat_map(|d| d.parts.iter())
-            .find(|p| p.name == dev)
+    let esp = Esp {
+        sys,
+        dir: esp.trim_end_matches('/'),
     };
-    // The restored slots: (version, root hash, empty).
-    let mut slots: Vec<(String, String, bool)> = Vec::new();
-    for sl in objs(g.get("slots")) {
-        let v = s(sl, "version").unwrap_or_else(|| "empty".into());
-        let empty = sl.get("empty") == Some(&Value::Bool(true));
-        let mut uuids = Vec::new();
-        for k in ["usr", "verity"] {
-            let Some(dev) = sl.at(&[k, "device"]).and_then(Value::as_str) else {
-                c.errors
-                    .push(format!("the dump's {v} slot has no {k} partition"));
-                continue;
-            };
-            let Some(p) = part_no(dev) else {
-                c.errors
-                    .push(format!("{dev} ({v}'s {k}) isn't on the dump's disks"));
-                continue;
-            };
-            let Some((_, uuid, name, ty)) = entries.iter().find(|e| e.0 == p.number) else {
-                c.errors.push(format!(
-                    "the restored table has no partition {} ({dev}, {v}'s {k})",
-                    p.number
-                ));
-                continue;
-            };
-            let want = |x: &Option<String>| x.as_deref().unwrap_or("").to_ascii_lowercase();
-            if *uuid != want(&p.uuid) {
-                c.errors.push(format!(
-                    "partition {} ({v}'s {k}) has PARTUUID {uuid}, the dump's was {}",
-                    p.number,
-                    want(&p.uuid)
-                ));
-            }
-            if p.label.as_deref().is_some_and(|l| l != name) {
-                c.errors.push(format!("partition {} ({v}'s {k}) is named {name:?}, the dump's was {:?}: sysupdate finds a version by its GPT name", p.number, p.label.as_deref().unwrap_or("")));
-            }
-            if *ty != p.ptype.to_ascii_lowercase() {
-                c.errors.push(format!(
-                    "partition {} ({v}'s {k}) has type {ty}, the dump's was {}",
-                    p.number, p.ptype
-                ));
-            }
-            uuids.push(uuid.clone());
-        }
-        if let [u, x] = uuids.as_slice() {
-            let h = roothash(u, x);
-            if let Some(d) = s(sl, "roothash").filter(|d| !d.eq_ignore_ascii_case(&h)) {
-                c.errors.push(format!(
-                    "the {v} slot's restored PARTUUIDs make root hash {h}, the dump's was {d}"
-                ));
-            }
-            slots.push((v, h, empty));
-        }
-    }
-    let slot_of = |h: &str| slots.iter().find(|x| x.1.eq_ignore_ascii_case(h));
-    // The dump's own view of each UKI: the usrhashes that led to no slot
-    // there (a half version, kept as is).
-    let dump_halves: Vec<(String, String)> = objs(g.get("ukis"))
-        .iter()
-        .flat_map(|u| {
-            let p = s(u, "path").unwrap_or_default();
-            let hs = strs(u.get("usrhashes"));
-            let to: Vec<Option<String>> = u
-                .get("slots")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            hs.into_iter()
-                .zip(to)
-                .filter(|(_, t)| t.is_none())
-                .map(move |(h, _)| (p.clone(), h))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let esp = esp.trim_end_matches('/');
-    let global: Vec<crate::sysupdate::Addon> = sys
-        .list(&format!("{esp}/loader/addons"))
-        .into_iter()
-        .filter(|f| f.to_ascii_lowercase().ends_with(".addon.efi"))
-        .filter_map(|f| {
-            crate::sysupdate::read_addon(
-                sys,
-                &format!("{esp}/loader/addons/{f}"),
-                &format!("loader/addons/{f}"),
-            )
-        })
-        .collect();
-    let booted = s(g, "booted_version").unwrap_or_default();
-    let mut nuki = 0;
-    let mut booted_uki = false;
-    let mut names: Vec<String> = sys.list(&format!("{esp}/EFI/Linux"));
-    names.sort();
-    for n in names
-        .iter()
-        .filter(|n| n.starts_with(UKI_PREFIX) && n.to_ascii_lowercase().ends_with(".efi"))
-    {
-        let rel = format!("EFI/Linux/{n}");
-        let abs = format!("{esp}/{rel}");
-        if !sys.is_file(&abs) {
-            continue;
-        }
-        nuki += 1;
-        let ver = uki_version(n).unwrap_or_default();
-        // (where, its usrhash or None): each `.cmdline` in section order,
-        // the base's (before the first `.profile`) and each profile's
-        // (systemd-stub: a profile without one boots the base's).
-        let mut hs: Vec<(String, Option<String>)> = Vec::new();
-        if let Some(mut pe) = crate::zfsbootmenu::Pe::open(sys, &abs) {
-            let mut at = "its command line".to_string();
-            let mut nprof = 0;
-            for sec in pe.sections.clone() {
-                match sec.name.as_str() {
-                    ".profile" => {
-                        let p = pe.text(&sec).unwrap_or_default();
-                        let title = p
-                            .lines()
-                            .find_map(|l| {
-                                l.strip_prefix("TITLE=").or_else(|| l.strip_prefix("ID="))
-                            })
-                            .unwrap_or("")
-                            .trim_matches('"')
-                            .to_string();
-                        at = format!("profile {nprof} ({title})");
-                        nprof += 1;
-                    }
-                    ".cmdline" => {
-                        let cl = pe.text(&sec).unwrap_or_default();
-                        hs.push((at.clone(), crate::sysupdate::cmdline_arg(&cl, "usrhash")));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let bare = crate::sysupdate::counter(n).0;
-        let xd = format!("EFI/Linux/{bare}.extra.d");
-        let mut addons: Vec<crate::sysupdate::Addon> = sys
-            .list(&format!("{esp}/{xd}"))
-            .into_iter()
-            .filter(|f| f.to_ascii_lowercase().ends_with(".addon.efi"))
-            .filter_map(|f| {
-                crate::sysupdate::read_addon(sys, &format!("{esp}/{xd}/{f}"), &format!("{xd}/{f}"))
-            })
-            .collect();
-        addons.extend(global.iter().cloned());
-        for a in &addons {
-            if let Some(h) = a
-                .cmdline
-                .as_deref()
-                .and_then(|cl| crate::sysupdate::cmdline_arg(cl, "usrhash"))
-            {
-                hs.push((format!("addon {}", a.path), Some(h)));
-            }
-        }
-        if !hs.iter().any(|(_, h)| h.is_some()) {
-            c.errors.push(format!(
-                "{rel} has no usrhash=: the /usr it boots can't be told"
-            ));
-            continue;
-        }
-        let mut leads_booted = false;
-        for (wh, h) in &hs {
-            let Some(h) = h else { continue };
-            match slot_of(h) {
-                Some((v, _, true)) => c.errors.push(format!("{rel}: {wh}'s usrhash={h} is the {v} slot, which is empty")),
-                Some((v, _, false)) => {
-                    if *v == booted {
-                        leads_booted = true;
-                    }
-                    if *v != ver {
-                        c.warnings.push(format!("{rel} (version {ver}): {wh} boots the slot of version {v}"));
-                    }
-                }
-                None if dump_halves.iter().any(|(p, x)| *p == rel && x.eq_ignore_ascii_case(h)) => {
-                    c.warnings.push(format!("{rel}: {wh}'s usrhash={h} is no slot's, as on the source (a half version, kept as is): it boots nothing"));
-                }
-                // The dump doesn't list loader/addons' addons: one that
-                // leads nowhere came so from the source (the slots' hashes
-                // are checked against the dump's above).
-                None if wh.starts_with("addon loader/addons/") => {
-                    c.warnings.push(format!("{rel}: {wh}'s usrhash={h} is no slot's (an addon for every UKI, restored as the source had it): it boots nothing"));
-                }
-                None => c.errors.push(format!("{rel}: {wh}'s usrhash={h} is no restored slot's root hash: it would boot no /usr")),
-            }
-        }
-        if ver == booted {
-            booted_uki = true;
-            if !leads_booted {
-                c.errors.push(format!(
-                    "{rel}, the booted version's UKI, doesn't boot the booted version's slot"
-                ));
-            }
-        }
-    }
-    if nuki == 0 {
-        c.errors
-            .push("the restored ESP has no EFI/Linux/gnomeos_*.efi".into());
-    } else if !booted.is_empty() && !booted_uki {
-        c.errors.push(format!(
-            "the booted version {booted} has no UKI on the restored ESP"
-        ));
-    }
-    if g.at(&["esp", "shim"]).and_then(Value::as_str).is_some()
-        && !sys.is_file(&format!("{esp}/{SHIM}"))
-    {
-        c.errors.push(format!("{SHIM} isn't on the restored ESP"));
-    }
-    if g.at(&["esp", "systemd_boot"]) == Some(&Value::Bool(true))
-        && !sys.is_file(&format!("{esp}/{SYSTEMD_BOOT}"))
-    {
-        c.errors
-            .push(format!("{SYSTEMD_BOOT} isn't on the restored ESP"));
-    }
-    // The dump's list of the ESP's files: each one back, its size the same.
-    let dev = g.at(&["esp", "device"]).and_then(Value::as_str);
-    let listed: Vec<&Value> = layout
-        .arr(&["boot", "esps"])
-        .iter()
-        .filter(|e| e.get("device").and_then(Value::as_str) == dev)
-        .flat_map(|e| objs(e.at(&["contents", "files"])))
-        .collect();
-    for f in listed {
-        let (Some(p), Some(size)) = (s(f, "path"), f.get("size").and_then(Value::as_u64)) else {
-            continue;
-        };
-        // A UKI renamed by its boot counter is checked above, by version.
-        if p.starts_with("EFI/Linux/") && uki_version(&p).is_some() {
-            continue;
-        }
-        let have = sys.file_size(&format!("{esp}/{p}"));
-        let what = match have {
-            None => format!("{p} isn't on the restored ESP"),
-            Some(n) if n != size => format!("{p} is {n} bytes, the dump's {size}"),
-            Some(_) => continue,
-        };
-        if p.starts_with("EFI/") {
-            c.errors.push(what);
-        } else {
-            c.warnings.push(what);
-        }
-    }
+    let slots = c.check_slots(layout, g, entries);
+    let ukis = c.check_ukis(g, &slots, &esp);
+    c.check_loaders(g, &esp);
+    c.check_listed_files(layout, g, &esp);
     // One fault, one line (shim missing is also a listed file missing).
-    let mut seen = Vec::new();
-    c.errors.retain(|e| {
-        let new = !seen.contains(e);
-        seen.push(e.clone());
-        new
-    });
-    let list = |want_empty: bool| {
-        slots
-            .iter()
-            .filter(|x| x.2 == want_empty)
-            .map(|x| x.0.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let mut seen = std::collections::HashSet::new();
+    c.errors.retain(|e| seen.insert(e.clone()));
+
+    let in_use: Vec<&str> = slots
+        .iter()
+        .filter(|slot| !slot.empty)
+        .map(|slot| slot.version)
+        .collect();
     c.summary = format!(
-        "{nuki} UKIs, each usrhash= a restored slot's root hash (slots {}{}); the booted version {booted}'s UKI is there",
-        list(false),
-        if slots.iter().any(|x| x.2) {
+        "{ukis} UKIs, each usrhash= a restored slot's root hash (slots {}{}); the booted version {}'s UKI is there",
+        in_use.join(", "),
+        if slots.iter().any(|slot| slot.empty) {
             "; one empty"
         } else {
             ""
-        }
+        },
+        booted_version(g)
     );
     c
+}
+
+/// The version the source ran; "" when the dump doesn't say.
+fn booted_version(g: &Value) -> &str {
+    g.get_str("booted_version").unwrap_or_default()
+}
+
+/// A `/usr` slot whose two partitions the restored table has.
+struct Slot<'a> {
+    version: &'a str,
+    /// Its root hash, by the restored PARTUUIDs.
+    roothash: String,
+    empty: bool,
+}
+
+/// A `usrhash=` a UKI is started with, and what gives it ("profile 0
+/// (main)", "addon loader/addons/x.addon.efi").
+struct Usrhash {
+    from: String,
+    hash: String,
+}
+
+/// The restored ESP, mounted at DIR; paths are as the dump has them, from
+/// the ESP's root.
+struct Esp<'a> {
+    sys: &'a Sys,
+    dir: &'a str,
+}
+
+impl Esp<'_> {
+    fn abs(&self, path: &str) -> String {
+        format!("{}/{path}", self.dir)
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.sys.is_file(&self.abs(path))
+    }
+
+    /// The file names of GNOME OS's UKIs.
+    fn ukis(&self) -> Vec<String> {
+        let mut names = self.sys.list(&self.abs("EFI/Linux"));
+        names.retain(|n| {
+            n.starts_with(UKI_PREFIX)
+                && n.to_ascii_lowercase().ends_with(".efi")
+                && self.has(&format!("EFI/Linux/{n}"))
+        });
+        names.sort();
+        names
+    }
+
+    /// The `usrhash=` of each `.cmdline` of the UKI at PATH, in section
+    /// order: the base's (before the first `.profile`) and each profile's
+    /// (systemd-stub: a profile without one boots the base's).
+    fn uki_usrhashes(&self, path: &str) -> Vec<Usrhash> {
+        // autorewritten
+        let Some(mut pe) = crate::zfsbootmenu::Pe::open(self.sys, &self.abs(path)) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        let mut from = "its command line".to_string();
+        let mut profiles = 0;
+        for section in pe.sections.clone() {
+            match section.name.as_str() {
+                ".profile" => {
+                    let text = pe.text(&section).unwrap_or_default();
+                    from = format!("profile {profiles} ({})", profile_title(&text));
+                    profiles += 1;
+                }
+                ".cmdline" => {
+                    let cmdline = pe.text(&section).unwrap_or_default();
+                    if let Some(hash) = crate::sysupdate::cmdline_arg(&cmdline, "usrhash") {
+                        let from = from.clone();
+                        found.push(Usrhash { from, hash });
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The `usrhash=` of each addon in the directory at PATH.
+    fn addon_usrhashes(&self, path: &str) -> Vec<Usrhash> {
+        // autorewritten
+        self.sys
+            .list(&self.abs(path))
+            .iter()
+            .filter(|name| name.to_ascii_lowercase().ends_with(".addon.efi"))
+            .filter_map(|name| {
+                let addon = format!("{path}/{name}");
+                let cmdline =
+                    crate::sysupdate::read_addon(self.sys, &self.abs(&addon), &addon)?.cmdline?;
+                Some(Usrhash {
+                    from: format!("addon {addon}"),
+                    hash: crate::sysupdate::cmdline_arg(&cmdline, "usrhash")?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// A profile's name in the boot menu: its `.profile` text's TITLE or ID,
+/// whichever comes first.
+fn profile_title(text: &str) -> &str {
+    text.lines()
+        .find_map(|l| l.strip_prefix("TITLE=").or_else(|| l.strip_prefix("ID=")))
+        .unwrap_or("")
+        .trim_matches('"')
+}
+
+/// The `usrhash=`es that led to no slot already on the source (a half
+/// version, kept as is), each with its UKI's path.
+fn half_versions(g: &Value) -> Vec<(&str, String)> {
+    // autorewritten
+    let mut halves = Vec::new();
+    for uki in g.arr_at(&["ukis"]) {
+        let path = uki.get_str("path").unwrap_or_default();
+        // `slots` has, for each hash, the version of the slot it led to.
+        for (hash, slot) in strs(uki.get("usrhashes"))
+            .into_iter()
+            .zip(uki.arr_at(&["slots"]))
+        {
+            if slot.as_str().is_none() {
+                halves.push((path, hash));
+            }
+        }
+    }
+    halves
+}
+
+impl Checked {
+    /// The restored slots, their partitions and root hashes compared with
+    /// the dump's.  One that lacks a partition is left out: no UKI can boot
+    /// it.
+    fn check_slots<'a>(
+        &mut self,
+        layout: &super::layout::Layout,
+        g: &'a Value,
+        entries: &Entries,
+    ) -> Vec<Slot<'a>> {
+        // autorewritten
+        let mut slots = Vec::new();
+        for slot in g.arr_at(&["slots"]) {
+            let version = slot.get_str("version").unwrap_or("empty");
+            let usr = self.check_partition(layout, slot, version, "usr", entries);
+            let verity = self.check_partition(layout, slot, version, "verity", entries);
+            let (Some(usr), Some(verity)) = (usr, verity) else {
+                continue;
+            };
+            let made = roothash(usr, verity);
+            if let Some(dumped) = slot
+                .get_str("roothash")
+                .filter(|d| !d.eq_ignore_ascii_case(&made))
+            {
+                self.errors.push(format!(
+                    "the {version} slot's restored PARTUUIDs make root hash {made}, the dump's was {dumped}"
+                ));
+            }
+            slots.push(Slot {
+                version,
+                roothash: made,
+                empty: slot.get_bool("empty") == Some(true),
+            });
+        }
+        slots
+    }
+
+    /// The partition of KIND (`usr`, `verity`) of SLOT, whose version is
+    /// VERSION: its PARTUUID, GPT name and type in ENTRIES are the dump's.
+    /// Its restored PARTUUID, right or wrong; None when it isn't there.
+    fn check_partition<'e>(
+        &mut self,
+        layout: &super::layout::Layout,
+        slot: &Value,
+        version: &str,
+        kind: &str,
+        entries: &'e Entries,
+    ) -> Option<&'e str> {
+        // autorewritten
+        let Some(dev) = slot.str_at(&[kind, "device"]) else {
+            self.errors
+                .push(format!("the dump's {version} slot has no {kind} partition"));
+            return None;
+        };
+        let mut dumped_parts = layout.disks.iter().flat_map(|d| &d.parts);
+        let Some(dumped) = dumped_parts.find(|p| p.name == dev) else {
+            self.errors.push(format!(
+                "{dev} ({version}'s {kind}) isn't on the dump's disks"
+            ));
+            return None;
+        };
+        let n = dumped.number;
+        let Some((_, uuid, name, type_guid)) = entries.iter().find(|e| e.0 == n) else {
+            self.errors.push(format!(
+                "the restored table has no partition {n} ({dev}, {version}'s {kind})"
+            ));
+            return None;
+        };
+        let dumped_uuid = dumped
+            .uuid
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if *uuid != dumped_uuid {
+            self.errors.push(format!(
+                "partition {n} ({version}'s {kind}) has PARTUUID {uuid}, the dump's was {dumped_uuid}"
+            ));
+        }
+        if let Some(label) = dumped.label.as_ref().filter(|l| *l != name) {
+            self.errors.push(format!("partition {n} ({version}'s {kind}) is named {name:?}, the dump's was {label:?}: sysupdate finds a version by its GPT name"));
+        }
+        if *type_guid != dumped.ptype.to_ascii_lowercase() {
+            self.errors.push(format!(
+                "partition {n} ({version}'s {kind}) has type {type_guid}, the dump's was {}",
+                dumped.ptype
+            ));
+        }
+        Some(uuid)
+    }
+
+    /// Each UKI boots a restored slot by every `usrhash=` it has; the booted
+    /// version has its UKI, which boots its slot.  How many UKIs there are.
+    fn check_ukis(&mut self, g: &Value, slots: &[Slot<'_>], esp: &Esp<'_>) -> usize {
+        // autorewritten
+        let booted = booted_version(g);
+        let halves = half_versions(g);
+        let global = esp.addon_usrhashes("loader/addons");
+        let ukis = esp.ukis();
+        let mut booted_uki = false;
+        for name in &ukis {
+            let uki = format!("EFI/Linux/{name}");
+            let version = uki_version(name).unwrap_or_default();
+            let (bare, _) = crate::sysupdate::counter(name);
+            let mut own = esp.uki_usrhashes(&uki);
+            own.extend(esp.addon_usrhashes(&format!("EFI/Linux/{bare}.extra.d")));
+            if own.is_empty() && global.is_empty() {
+                self.errors.push(format!(
+                    "{uki} has no usrhash=: the /usr it boots can't be told"
+                ));
+                continue;
+            }
+            let mut boots_booted = false;
+            for usrhash in own.iter().chain(&global) {
+                let boots = self.check_usrhash(&uki, &version, usrhash, slots, &halves);
+                boots_booted |= boots == Some(booted);
+            }
+            if version == booted {
+                booted_uki = true;
+                if !boots_booted {
+                    self.errors.push(format!(
+                        "{uki}, the booted version's UKI, doesn't boot the booted version's slot"
+                    ));
+                }
+            }
+        }
+        if ukis.is_empty() {
+            self.errors
+                .push("the restored ESP has no EFI/Linux/gnomeos_*.efi".into());
+        } else if !booted.is_empty() && !booted_uki {
+            self.errors.push(format!(
+                "the booted version {booted} has no UKI on the restored ESP"
+            ));
+        }
+        ukis.len()
+    }
+
+    /// One `usrhash=` of the UKI at UKI, of version VERSION: it is the root
+    /// hash of a slot that isn't empty.  The version of the slot it boots.
+    fn check_usrhash<'a>(
+        &mut self,
+        uki: &str,
+        version: &str,
+        Usrhash { from, hash }: &Usrhash,
+        slots: &[Slot<'a>],
+        halves: &[(&str, String)],
+    ) -> Option<&'a str> {
+        // autorewritten
+        let same = |h: &str| h.eq_ignore_ascii_case(hash);
+        if let Some(slot) = slots.iter().find(|slot| same(&slot.roothash)) {
+            let v = slot.version;
+            if slot.empty {
+                self.errors.push(format!(
+                    "{uki}: {from}'s usrhash={hash} is the {v} slot, which is empty"
+                ));
+                return None;
+            }
+            if v != version {
+                self.warnings.push(format!(
+                    "{uki} (version {version}): {from} boots the slot of version {v}"
+                ));
+            }
+            return Some(v);
+        }
+        if halves.iter().any(|(path, half)| *path == uki && same(half)) {
+            self.warnings.push(format!(
+                "{uki}: {from}'s usrhash={hash} is no slot's, as on the source (a half version, kept as is): it boots nothing"
+            ));
+        } else if from.starts_with("addon loader/addons/") {
+            // The dump doesn't list loader/addons' addons: one that leads
+            // nowhere came so from the source (the slots' hashes are checked
+            // against the dump's in `check_slots`).
+            self.warnings.push(format!(
+                "{uki}: {from}'s usrhash={hash} is no slot's (an addon for every UKI, restored as the source had it): it boots nothing"
+            ));
+        } else {
+            self.errors.push(format!(
+                "{uki}: {from}'s usrhash={hash} is no restored slot's root hash: it would boot no /usr"
+            ));
+        }
+        None
+    }
+
+    /// shim and systemd-boot are there, where the source had them.
+    fn check_loaders(&mut self, g: &Value, esp: &Esp<'_>) {
+        let had_shim = g.str_at(&["esp", "shim"]).is_some();
+        let had_systemd_boot = g.bool_at(&["esp", "systemd_boot"]) == Some(true);
+        for (had, loader) in [(had_shim, SHIM), (had_systemd_boot, SYSTEMD_BOOT)] {
+            if had && !esp.has(loader) {
+                self.errors
+                    .push(format!("{loader} isn't on the restored ESP"));
+            }
+        }
+    }
+
+    /// The dump's list of the ESP's files: each one back, its size the same.
+    fn check_listed_files(&mut self, layout: &super::layout::Layout, g: &Value, esp: &Esp<'_>) {
+        // autorewritten
+        let dev = g.str_at(&["esp", "device"]);
+        let listed = layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .filter(|e| e.get_str("device") == dev)
+            .flat_map(|e| e.arr_at(&["contents", "files"]));
+        for file in listed {
+            let (Some(path), Some(size)) = (file.get_str("path"), file.get_u64("size")) else {
+                continue;
+            };
+            // A UKI, perhaps renamed by its boot counter, is checked by
+            // version (`check_ukis`).
+            if path.starts_with("EFI/Linux/") && uki_version(path).is_some() {
+                continue;
+            }
+            let fault = match esp.sys.file_size(&esp.abs(path)) {
+                Some(n) if n == size => continue,
+                Some(n) => format!("{path} is {n} bytes, the dump's {size}"),
+                None => format!("{path} isn't on the restored ESP"),
+            };
+            if path.starts_with("EFI/") {
+                self.errors.push(fault);
+            } else {
+                self.warnings.push(fault);
+            }
+        }
+    }
 }
 
 /// `bko-holt gnomeos-check LAYOUT ESP DEVICE` (not in the usage: run by

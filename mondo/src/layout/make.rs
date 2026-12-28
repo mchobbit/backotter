@@ -18,13 +18,6 @@ use crate::sha256;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The code of an answer that can't be taken: bad arguments, not a refusal.
-pub const USAGE: &str = "usage";
-
-/// The most answers, and bytes in one.
-const ANSWERS_MAX: usize = 64;
-const ANSWER_MAX: usize = 256;
-
 /// What the deciding parts say beside their values.
 #[derive(Debug, Clone, Default)]
 pub struct Marks {
@@ -287,6 +280,13 @@ fn risk(name: &str) -> (&'static str, Option<Level>) {
     }
 }
 
+/// The code of an answer that can't be taken: bad arguments, not a refusal.
+pub const USAGE: &str = "usage";
+
+/// The most answers, and bytes in one.
+const ANSWERS_MAX: usize = 64;
+const ANSWER_MAX: usize = 256;
+
 /// The answers, and which of them have been asked for.
 #[derive(Debug)]
 pub(super) struct Asked<'a> {
@@ -295,10 +295,11 @@ pub(super) struct Asked<'a> {
 }
 
 impl<'a> Asked<'a> {
+    /// The answer NAME, which counts as asked for from here on.
     pub(super) fn get(&self, name: &str) -> Option<&'a str> {
-        let v = self.answers.0.get(name)?;
+        let value = self.answers.0.get(name)?;
         self.used.borrow_mut().insert(name.into());
-        Some(v)
+        Some(value)
     }
 
     /// Whether NAME is given, without asking for it.
@@ -306,7 +307,7 @@ impl<'a> Asked<'a> {
         self.answers.0.contains_key(name)
     }
 
-    /// `parse` has made sure that it is one.
+    /// `form` has made sure that it is one.
     pub(super) fn number(&self, name: &str) -> Option<u64> {
         self.get(name)?.parse().ok()
     }
@@ -315,6 +316,7 @@ impl<'a> Asked<'a> {
         !self.answers.0.is_empty()
     }
 
+    /// The first answer that nothing has asked for.
     fn unused(&self) -> Option<&'a String> {
         let used = self.used.borrow();
         self.answers.0.keys().find(|k| !used.contains(*k))
@@ -329,20 +331,21 @@ impl Answers {
     ///
     /// Why one isn't an answer.
     pub fn parse<S: AsRef<str>>(list: &[S]) -> Result<Self, String> {
+        // autorewritten
         if list.len() > ANSWERS_MAX {
             return Err(format!("more than {ANSWERS_MAX} answers"));
         }
         let mut all = BTreeMap::new();
-        for a in list {
-            let a = a.as_ref();
-            let shown = show(a.as_bytes());
-            if a.len() > ANSWER_MAX {
+        for answer in list {
+            let answer = answer.as_ref();
+            if answer.len() > ANSWER_MAX {
                 return Err(format!("--set: an answer over {ANSWER_MAX} bytes"));
             }
-            let (name, value) = a
+            let fault = |why: &str| format!("--set {}: {why}", show(answer.as_bytes()));
+            let (name, value) = answer
                 .split_once('=')
-                .ok_or_else(|| format!("--set {shown}: it has the form NAME=VALUE"))?;
-            let value = form(name, value).map_err(|e| format!("--set {shown}: {e}"))?;
+                .ok_or_else(|| fault("it has the form NAME=VALUE"))?;
+            let value = form(name, value).map_err(|why| fault(&why))?;
             if all.insert(name.to_string(), value).is_some() {
                 return Err(format!("--set {}: given twice", show(name.as_bytes())));
             }
@@ -356,61 +359,69 @@ impl Answers {
     }
 }
 
-/// VALUE for NAME in its one spelling.
+/// VALUE for NAME in its one spelling, or why it is none.
 fn form(name: &str, value: &str) -> Result<String, String> {
-    let number = |min: u64| {
-        let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-        let n = value.parse::<u64>().ok().filter(|n| digits && *n >= min);
-        n.map(|n| n.to_string())
-            .ok_or_else(|| "it needs a number".to_string())
+    // autorewritten
+    const NO_SUCH_NAME: &str = "there is no such name";
+    let needs = |what: &str, found: Option<String>| found.ok_or_else(|| format!("it needs {what}"));
+    let as_it_is = |good: bool| good.then(|| value.to_string());
+    let one_of = |all: &[&str]| {
+        as_it_is(all.contains(&value)).ok_or_else(|| format!("it takes {}", all.join(" or ")))
     };
-    let one = |of: &[&str]| {
-        if of.contains(&value) {
-            Ok(value.to_string())
-        } else {
-            Err(format!("it takes {}", of.join(" or ")))
-        }
-    };
-    let guid = || guid(value).ok_or_else(|| "it needs a GUID".to_string());
     match name {
         system::OS => return system::form(value),
-        "boot.entry" if efi_dir(value) => return Ok(value.into()),
-        "boot.entry" => return Err("it needs the name of a directory in EFI/".into()),
-        "boot.generator" => return one(&["initramfs-tools", "dracut"]),
-        "boot.disk" if device(value) => return Ok(value.into()),
-        "boot.disk" => return Err("it needs a disk's name, such as vda".into()),
-        _ => {}
-    }
-    let (of, what) = name.rsplit_once('.').ok_or("there is no such name")?;
-    let volume = of
-        .split_once('/')
-        .is_some_and(|(vg, lv)| lvm_name(vg) && lvm_name(lv));
-    match what {
-        "extents" if volume => return number(1),
-        "fs-uuid" if volume || device(of) => {
-            let found = fs_uuid("ext4", value).or_else(|| fs_uuid("vfat", value));
-            return found.ok_or_else(|| "it needs a file system's UUID".into());
+        "boot.entry" => {
+            let what = "the name of a directory in EFI/";
+            return needs(what, as_it_is(efi_dir(value)));
         }
-        _ if !device(of) => return Err("there is no such name".into()),
+        "boot.generator" => return one_of(&["initramfs-tools", "dracut"]),
+        "boot.disk" => return needs("a disk's name, such as vda", as_it_is(device(value))),
         _ => {}
     }
+    // The rest are `DEVICE.WHAT` and `GROUP/VOLUME.WHAT`; a volume's name can
+    // have dots of its own.
+    let (of, what) = name.rsplit_once('.').ok_or(NO_SUCH_NAME)?;
+    let is_device = device(of);
+    let is_volume = of
+        .split_once('/')
+        .is_some_and(|(group, volume)| lvm_name(group) && lvm_name(volume));
     match what {
-        "table" => one(&["gpt", "dos"]),
-        "sector-size" => one(&["512", "4096"]),
-        "use" => one(&["yes", "no"]),
-        "sectors" | "start" => number(1),
-        "uuid" => guid(),
-        "id" => signature(value).map_or_else(guid, Ok),
+        "extents" if is_volume => needs("a number", count(value)),
+        "fs-uuid" if is_volume || is_device => {
+            let uuid = fs_uuid("ext4", value).or_else(|| fs_uuid("vfat", value));
+            needs("a file system's UUID", uuid)
+        }
+        _ if !is_device => Err(NO_SUCH_NAME.into()),
+        "table" => one_of(&["gpt", "dos"]),
+        "sector-size" => one_of(&["512", "4096"]),
+        "use" => one_of(&["yes", "no"]),
+        "sectors" | "start" => needs("a number", count(value)),
+        "id" => needs("a GUID", signature(value).or_else(|| guid(value))),
         "type" => match value.strip_prefix("0x") {
-            Some(h) if (1..=2).contains(&h.len()) => u8::from_str_radix(h, 16)
-                .ok()
-                .filter(|n| *n > 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(|n| format!("0x{n:02x}"))
-                .ok_or_else(|| "it needs an MBR type such as 0x83".into()),
-            _ => guid(),
+            Some(hex) if matches!(hex.len(), 1 | 2) => {
+                needs("an MBR type such as 0x83", mbr_type(hex))
+            }
+            _ => needs("a GUID", guid(value)),
         },
-        _ => Err("there is no such name".into()),
+        "uuid" => needs("a GUID", guid(value)),
+        _ => Err(NO_SUCH_NAME.into()),
     }
+}
+
+/// A number from 1 on, without leading zeros.
+fn count(text: &str) -> Option<String> {
+    // `parse` takes a `+` too.
+    let digits = text.bytes().all(|b| b.is_ascii_digit());
+    let n: u64 = text.parse().ok()?;
+    (digits && n > 0).then(|| n.to_string())
+}
+
+/// The type of a partition in an MBR, from its hex digits.  0 is none.
+fn mbr_type(hex: &str) -> Option<String> {
+    // `from_str_radix` takes a `+` too.
+    let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+    let n = u8::from_str_radix(hex, 16).ok()?;
+    (digits && n > 0).then(|| format!("0x{n:02x}"))
 }
 
 /// A kernel's name for a disk or a partition: nothing that could be a path or

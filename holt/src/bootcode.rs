@@ -15,12 +15,14 @@ use crate::json::{Obj, Value};
 /// Which boot code a sector holds; the report writes it by [`BootKind::as_str`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootKind {
-    /// No code: the 440 bytes are all zero.
+    /// No code: the 440 bytes are all zero, or the sector is too short to
+    /// hold them.
     None,
     Grub2,
     GrubLegacy,
     Syslinux,
     Lilo,
+    /// isolinux's code for an ISO image written to a disk.
     Isohybrid,
     Windows,
     /// Code, but none of the above.
@@ -30,6 +32,7 @@ pub enum BootKind {
 impl BootKind {
     /// The name the report writes.
     pub fn as_str(self) -> &'static str {
+        // autorewritten
         match self {
             Self::None => "none",
             Self::Grub2 => "grub2",
@@ -50,8 +53,8 @@ impl std::fmt::Display for BootKind {
 }
 
 impl From<BootKind> for Value {
-    fn from(k: BootKind) -> Self {
-        Self::from(k.as_str())
+    fn from(kind: BootKind) -> Self {
+        Self::from(kind.as_str())
     }
 }
 

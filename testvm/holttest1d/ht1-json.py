@@ -28,7 +28,8 @@ with --json beside the text run of the same arguments.
         size and SHA-256 (checked against the text log's); and the output
         lines that differ between any two runs (VARIES: dd's time and rate,
         settle's time, the rescuer's own pids and mount namespaces in
-        umount-tree's lines).
+        umount-tree's lines, and what a closer of close's says of a try
+        that found its device busy, before the one that closed it)
         A text run logs its plan's notes right after its argv line; a --json
         run doesn't, as its plan document has them.  With the stages' plan
         documents (--plan, the nth for the logs' nth run), each text run
@@ -342,6 +343,39 @@ VARIES = [
     (re.compile(r"^unmounting (\S+) in mnt:\[\d+\] \(pid \d+, (.*)\)$"), r"unmounting \1 in mnt:[NS] (pid PID, \2)"),
 ]
 
+# A closer of close's (commands.rs settled_loop) tries up to five times, as the
+# rescuer's udev can have the device open: what a try that failed says, on
+# stderr, naming what was busy.  Any run, text or --json, can have such a try;
+# a closer that never closes its device fails the stage, checked elsewhere.
+CLOSER = re.compile(r"^sh -c '.*; until udevadm settle; (?:vgchange|cryptsetup close|mdadm --stop) .*; do i=\$\(\(i \+ 1\)\); \[ \$i -lt 5 \] \|\| exit 1; sleep 1; done'$")
+BUSY = [
+    re.compile(r"^  Logical volume (\S+)/\S+ (?:contains a filesystem in use|in use)\.$"),
+    re.compile(r"^  Can't deactivate volume group \"(.+)\" with \d+ open logical volume\(s\)$"),
+    re.compile(r"^Device (\S+) is still in use\.$"),
+    re.compile(r"^mdadm: Cannot get exclusive access to ([^:]+):Perhaps a running process, mounted filesystem or active volume group\?$"),
+]
+
+
+def drop_busy(lines):
+    """LINES without a closer's lines of its tries that found the device busy
+    (BUSY, of the device its command names).  The log has a blank line where a
+    command's stderr is empty: one for them, unless more of its stderr
+    follows (mdadm's `stopped`)."""
+    out, closer, busy = [], None, False
+    for l in lines:
+        if closer and any(m and m.group(1) in closer for m in (rx.match(l) for rx in BUSY)):
+            busy = True
+            continue
+        if busy and not l.startswith("mdadm: stopped "):
+            out.append("")
+        busy = False
+        if CLOSER.match(l):
+            closer = l
+        elif l.startswith(("sh -c ", "# ", "==== ")):
+            closer = None
+        out.append(l)
+    return out + [""] * busy
+
 
 def drop_notes(t, j, plans):
     """The text log T without the notes of each run's plan (PLANS, the nth
@@ -376,7 +410,7 @@ def drop_notes(t, j, plans):
 
 def norm(text, is_json):
     out, group = [], []
-    for l in text.split("\n"):
+    for l in drop_busy(text.split("\n")):
         if l.startswith(ARGV_LINE):
             continue
         if is_json:

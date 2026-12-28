@@ -1327,11 +1327,9 @@ mod tests {
     /// ubuntu26-raid's layout, once CHANGE has changed what the members of
     /// its array hold, vda2 to vdd2.
     fn array_of_four(mut change: impl FnMut(usize, &mut Value)) -> Layout {
-        let file = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/corpus/ubuntu26-raid/src.json"
-        );
-        let mut v = crate::json::parse(&std::fs::read_to_string(file).unwrap()).unwrap();
+        // (Built in: the root tests run in a guest that has no corpus.)
+        let file = include_str!("../../tests/corpus/ubuntu26-raid/src.json");
+        let mut v = crate::json::parse(file).unwrap();
         let mut n = 0;
         crate::load::layout::for_each_device_mut(&mut v, |d| {
             let of = |c: &&mut Value| c.get_str("type") == Some("linux_raid_member");
@@ -1451,9 +1449,7 @@ mod tests {
                 ));
                 assert_ne!(there(), was, "{how} {at} {len}");
             }
-            sh(&format!(
-                "udevadm settle; mdadm --stop {node}; udevadm settle"
-            ));
+            sh(&crate::load::open::stop_md(&node));
         }
     }
 

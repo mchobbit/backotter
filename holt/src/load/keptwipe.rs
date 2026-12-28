@@ -1,14 +1,16 @@
 //! When assemble may clear a container whose LUKS2 header the backup kept
-//! (`Builder::kept_wipe`).  The header brings the source's volume key back,
-//! so a container closed after a restore opens to what was restored, and a
-//! second assemble over it would be a data loss, not the remake with a new
-//! volume key it is elsewhere.  So assemble may clear it only where this
-//! session's partition stage has just emptied the disk: `emptied_marker`,
-//! written at that stage's end beside its records, and gone from the moment
-//! anything could be put into the new file systems (`ends`).  An assemble
-//! that failed is run again as ever; everything else is refused before the
-//! run writes anything (`problems`, part of every plan and writing run), and
-//! `guard` looks at the disks themselves once more when assemble runs.
+//! (`Builder::kept_wipe`).  That header brings the source's volume key back,
+//! so a container closed after a restore still opens to what was restored:
+//! a second assemble over it would lose that data, where elsewhere it only
+//! makes the container anew with a new volume key.
+//!
+//! So assemble may clear one only where this session's partition stage has
+//! just emptied the disk.  `emptied_marker` says so: written at that stage's
+//! end beside its records, and gone from the moment anything could be put
+//! into the new file systems (`ends`).  An assemble that failed is run again
+//! as ever.  Everything else is refused before the run writes anything
+//! (`problems`, part of every plan and writing run), and `guard` looks at
+//! the disks themselves once more when assemble runs.
 //!
 //! Nothing here does anything for a layout with no kept header.
 
@@ -24,28 +26,35 @@ use crate::sys::Sys;
 /// A container assemble clears before it writes its kept header back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptWipe {
-    /// What holds it: the source's name for it, and the node here.
+    /// The source's name for what holds it.
     pub under: String,
+    /// The node of that here.
     pub dev: String,
     /// The source disks it sits on (`Builder::disks_under`).
     pub disks: Vec<String>,
 }
 
-/// Exists, with `restore_mark_text`, from the end of a partition stage
-/// until the mount stage (`ends`): nothing has been restored since the
-/// targets were emptied.  In `RUN_DIR`, so a reboot forgets it, as it does
-/// the partition records.
+/// The file that says nothing has been restored since the targets were
+/// emptied.  It holds `restore_mark_text`, and is there from the end of a
+/// partition stage until the mount stage (`ends`).  In `RUN_DIR`, so a
+/// reboot forgets it, as it does the partition records.
 pub fn emptied_marker() -> String {
     format!("{RUN_DIR}/emptied")
 }
 
 /// Whether reaching stage S (run, or skipped as done already) ends what
-/// `emptied_marker` says: from mount on, the administrator too may put
-/// files into the tree (a restore without --repo).  Close only with
-/// something mounted under the target (MOUNTED): it also lets go of what a
-/// failed assemble left open.
+/// `emptied_marker` says.  MOUNTED: something is mounted under the target.
 pub(crate) fn ends(s: Stage, mounted: bool) -> bool {
-    matches!(s, Stage::Mount | Stage::Restore | Stage::Boot) || (s == Stage::Close && mounted)
+    // autorewritten
+    match s {
+        // From mount on, the administrator too may put files into the tree
+        // (a restore without --repo).
+        Stage::Mount | Stage::Restore | Stage::Boot => true,
+        // With nothing mounted, it only lets go of what a failed assemble
+        // left open.
+        Stage::Close => mounted,
+        _ => false,
+    }
 }
 
 /// Assemble's first step where it clears any of KEPT: all of them are
@@ -96,7 +105,11 @@ pub(crate) fn problems(
         .read(&emptied_marker())
         .is_some_and(|t| t == restore_mark_text(layout, mapping));
     for (src, tgt) in &mapping.pairs {
-        let on: Vec<&KeptWipe> = built.kept.iter().filter(|k| k.disks.contains(src)).collect();
+        let on: Vec<&KeptWipe> = built
+            .kept
+            .iter()
+            .filter(|k| k.disks.contains(src))
+            .collect();
         let (Some(d), Some(t)) = (layout.disk(src), system.disk(tgt)) else {
             continue;
         };
@@ -112,6 +125,8 @@ pub(crate) fn problems(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        // (On one line: testvm/test2/tests/test_restore_retry.py reads it here.)
+        #[rustfmt::skip]
         let start_again =
             format!("to start again, run --only partition with --erase {path}, which wipes it first");
         let text = if !fresh {
@@ -170,8 +185,18 @@ mod tests {
 
     /// (the source's partition, its node here, opened as, its LUKS UUID)
     const BOXES: [(&str, &str, &str, &str); 2] = [
-        ("vda2", "/dev/vdb2", "cryptswap", "a2a2a2a2-0000-4000-8000-000000000002"),
-        ("vda3", "/dev/vdb3", "cryptroot", "a3a3a3a3-0000-4000-8000-000000000003"),
+        (
+            "vda2",
+            "/dev/vdb2",
+            "cryptswap",
+            "a2a2a2a2-0000-4000-8000-000000000002",
+        ),
+        (
+            "vda3",
+            "/dev/vdb3",
+            "cryptroot",
+            "a3a3a3a3-0000-4000-8000-000000000003",
+        ),
     ];
     const ROOT: &str = "b7b7b7b7-0000-4000-8000-000000000003";
     const SWAP: &str = "5e5e5e5e-0000-4000-8000-000000000002";
@@ -213,15 +238,43 @@ mod tests {
             for (n, start, len) in PARTS {
                 crate::parttable::build::mbr_entry(&mut table, n as usize - 1, 0, 0x83, start, len);
             }
-            t.disk("vdb", "253:16", &table, 512).file("/sys/block/vdb/size", "33554432\n");
+            t.disk("vdb", "253:16", &table, 512)
+                .file("/sys/block/vdb/size", "33554432\n");
             for (n, start, len) in PARTS {
-                t.partition("vdb", &format!("vdb{n}"), &format!("253:{}", 16 + n), n, start.into(), len.into(), &table);
+                t.partition(
+                    "vdb",
+                    &format!("vdb{n}"),
+                    &format!("253:{}", 16 + n),
+                    n,
+                    start.into(),
+                    len.into(),
+                    &table,
+                );
             }
-            t.file("/proc/self/mountinfo", "").file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
             for p in [
-                "wipefs", "dd", "sfdisk", "udevadm", "mke2fs", "tune2fs", "mkswap", "mkfs.btrfs", "btrfs", "mkdir",
-                "mount", "umount", "chroot", "cp", "sh", "bash", "cryptsetup", "blockdev", "grub-install",
-                "update-grub", "rustic-bko",
+                "wipefs",
+                "dd",
+                "sfdisk",
+                "udevadm",
+                "mke2fs",
+                "tune2fs",
+                "mkswap",
+                "mkfs.btrfs",
+                "btrfs",
+                "mkdir",
+                "mount",
+                "umount",
+                "chroot",
+                "cp",
+                "sh",
+                "bash",
+                "cryptsetup",
+                "blockdev",
+                "grub-install",
+                "update-grub",
+                "rustic-bko",
             ] {
                 t.file(&format!("/usr/sbin/{p}"), "");
             }
@@ -261,20 +314,35 @@ mod tests {
                         crate::bytes::sha256_file(&t.p(&file)).unwrap()
                     ));
                 }
-                l = l.replacen(r#""md_arrays": []"#, &format!(r#""luks_headers": [{}], "md_arrays": []"#, hs.join(", ")), 1);
+                l = l.replacen(
+                    r#""md_arrays": []"#,
+                    &format!(r#""luks_headers": [{}], "md_arrays": []"#, hs.join(", ")),
+                    1,
+                );
             }
             let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
             let s = Sys::new(
                 t.root(),
-                Box::new(FakeRunner::default().with("/usr/sbin/rustic-bko --version", "rustic 0.12.0+backotter.4\n")),
+                Box::new(FakeRunner::default().with(
+                    "/usr/sbin/rustic-bko --version",
+                    "rustic 0.12.0+backotter.4\n",
+                )),
                 true,
             );
-            Self { t, s, lay, held: RefCell::default(), fails: RefCell::default() }
+            Self {
+                t,
+                s,
+                lay,
+                held: RefCell::default(),
+                fails: RefCell::default(),
+            }
         }
 
         fn opts(&self, a: &[&str]) -> Options {
             let dir = self.t.p("/hdr").to_string_lossy().into_owned();
-            let mut v: Vec<String> = ["l.json", "--map", "vda=vdb", "--luks-header-dir", &dir].map(str::to_string).into();
+            let mut v: Vec<String> = ["l.json", "--map", "vda=vdb", "--luks-header-dir", &dir]
+                .map(str::to_string)
+                .into();
             for (_, _, n, _) in BOXES {
                 v.extend(["--key-file".to_string(), format!("{n}=/k/pw")]);
             }
@@ -294,7 +362,8 @@ mod tests {
             let held = self.held.borrow().get(n).cloned().unwrap_or_default();
             self.t.file(&format!("/dev/mapper/{n}"), held);
             let d = dev.trim_start_matches("/dev/");
-            self.t.file(&format!("/sys/block/vdb/{d}/holders/dm-{i}"), "");
+            self.t
+                .file(&format!("/sys/block/vdb/{d}/holders/dm-{i}"), "");
         }
 
         fn close(&self, i: usize) {
@@ -328,13 +397,17 @@ mod tests {
                     assert!(!self.s.exists(&node), "{dev} is open: wipefs refuses it");
                     self.held.borrow_mut().remove(n);
                     self.t.file(dev, "");
-                } else if w.contains("luksHeaderRestore") && w.contains(dev) || w.contains("luksFormat") && w.contains(dev) {
+                } else if w.contains("luksHeaderRestore") && w.contains(dev)
+                    || w.contains("luksFormat") && w.contains(dev)
+                {
                     // (A new volume key: what was under the old one is noise.)
                     if w.contains("luksFormat") {
                         self.held.borrow_mut().remove(n);
                     }
-                    self.t.file(dev, crate::probe::luks::sample::luks2(uuid, ""));
-                } else if w.contains("cryptsetup open") && w.contains(dev) && !self.s.exists(&node) {
+                    self.t
+                        .file(dev, crate::probe::luks::sample::luks2(uuid, ""));
+                } else if w.contains("cryptsetup open") && w.contains(dev) && !self.s.exists(&node)
+                {
                     self.open(i);
                 } else if w.contains(&format!("cryptsetup close {n}")) {
                     self.close(i);
@@ -345,11 +418,20 @@ mod tests {
                 self.held.borrow_mut().insert(n.to_string(), img);
             };
             match c.argv.first().map_or("", String::as_str) {
-                "mkswap" => fs("cryptswap", with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, SWAP)),
-                "mkfs.btrfs" => fs("cryptroot", with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, ROOT)),
+                "mkswap" => fs(
+                    "cryptswap",
+                    with_uuid(crate::probe::misc::sample::swap(16, ""), 1036, SWAP),
+                ),
+                "mkfs.btrfs" => fs(
+                    "cryptroot",
+                    with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, ROOT),
+                ),
                 "mke2fs" => {
                     let img = crate::probe::ext::sample::image(0, 0, 0, "");
-                    self.t.file("/dev/vdb1", with_uuid(img, 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"));
+                    self.t.file(
+                        "/dev/vdb1",
+                        with_uuid(img, 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"),
+                    );
                 }
                 // Format's own, while it makes a btrfs.
                 "mount" if w.contains(RUN_DIR) => {}
@@ -370,8 +452,14 @@ mod tests {
 
         /// A restored system in the tree, by the archiver or by hand.
         fn restored(&self) {
-            self.t.file("/mnt/bko-target/etc/fstab", "").file("/mnt/bko-target/etc/os-release", "ID=debian\n");
-            self.held.borrow_mut().get_mut("cryptroot").unwrap().extend(b"restored");
+            self.t
+                .file("/mnt/bko-target/etc/fstab", "")
+                .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+            self.held
+                .borrow_mut()
+                .get_mut("cryptroot")
+                .unwrap()
+                .extend(b"restored");
         }
 
         /// `load` with A: its exit, its output and standard error, and the
@@ -418,13 +506,20 @@ mod tests {
             let held = self.held.borrow().clone();
             let (code, text, ran) = self.go(a);
             assert_eq!((code, ran), (EXIT_PLAN_PROBLEMS, vec![]), "{a:?}: {text}");
-            assert!(text.contains("give --erase /dev/vdb to wipe it"), "{a:?}: {text}");
+            assert!(
+                text.contains("give --erase /dev/vdb to wipe it"),
+                "{a:?}: {text}"
+            );
             assert!(!text.contains(NO_RECORD), "{a:?}: {text}");
             assert_eq!(*self.held.borrow(), held, "{a:?}");
         }
 
         fn root(&self) -> Vec<u8> {
-            self.held.borrow().get("cryptroot").cloned().unwrap_or_default()
+            self.held
+                .borrow()
+                .get("cryptroot")
+                .cloned()
+                .unwrap_or_default()
         }
     }
 
@@ -438,7 +533,9 @@ mod tests {
     }
 
     fn clears(ran: &[String]) -> usize {
-        ran.iter().filter(|w| *w == "wipefs --all /dev/vdb2" || *w == "wipefs --all /dev/vdb3").count()
+        ran.iter()
+            .filter(|w| *w == "wipefs --all /dev/vdb2" || *w == "wipefs --all /dev/vdb3")
+            .count()
     }
 
     /// Another backup over a closed restore, no header kept: its run makes
@@ -473,7 +570,10 @@ mod tests {
         assert_eq!(clears(&ran), 2, "{ran:?}");
         // The guard is before the first of them.
         let at = |w: &str| ran.iter().position(|x| x.contains(w)).unwrap();
-        assert!(at("no container was cleared") < at("wipefs --all /dev/vdb2").min(at("wipefs --all /dev/vdb3")));
+        assert!(
+            at("no container was cleared")
+                < at("wipefs --all /dev/vdb2").min(at("wipefs --all /dev/vdb3"))
+        );
         assert!(r.root().ends_with(b"restored") && !r.s.exists(&emptied_marker()));
         let ran = r.ok(&e(&["--through", "close", "--commit"]));
         assert_eq!(clears(&ran), 0, "{ran:?}");
@@ -490,7 +590,11 @@ mod tests {
         ] {
             r.refused(&e(a), GONE_ON);
             r.refused(&with(a), GONE_ON);
-            assert!(r.go(&e(a)).1.contains("run --only open, then the stages after it"));
+            assert!(
+                r.go(&e(a))
+                    .1
+                    .contains("run --only open, then the stages after it")
+            );
         }
         // (C) One of them open: the closed one isn't cleared either.
         r.open(1);
@@ -524,7 +628,10 @@ mod tests {
         r.refused_erase(&with(&[]));
         r.refused_erase(&with(&["--through", "close", "--commit"]));
         r.refused_erase(&with(&["--only", "assemble", "--commit"]));
-        r.refused(&with(&["--erase", "/dev/vdb", "--only", "assemble", "--commit"]), NO_RECORD);
+        r.refused(
+            &with(&["--erase", "/dev/vdb", "--only", "assemble", "--commit"]),
+            NO_RECORD,
+        );
         r.ok(&with(&["--only", "open", "--commit"]));
         r.ok(&with(&["--only", "close", "--commit"]));
         r.refused_erase(&with(&["--through", "close", "--commit"]));
@@ -569,7 +676,9 @@ mod tests {
         assert!(r.root().ends_with(b"restored"));
         // Restored, the tree let go of (bko-stick-restore's `finish`): the
         // close runs, and assemble is refused from then on.
-        r.ok(&with(&["--erase", "/dev/vdb", "--only", "close", "--commit"]));
+        r.ok(&with(&[
+            "--erase", "/dev/vdb", "--only", "close", "--commit",
+        ]));
         r.refused(&run, GONE_ON);
     }
 
@@ -608,7 +717,13 @@ mod tests {
     #[test]
     fn json_refuses_once() {
         let r = Rescue::new("keptwipe-json", true);
-        r.ok(&with(&["--erase", "/dev/vdb", "--through", "close", "--commit"]));
+        r.ok(&with(&[
+            "--erase",
+            "/dev/vdb",
+            "--through",
+            "close",
+            "--commit",
+        ]));
         let o = r.opts(&with(&["--only", "assemble", "--json"]));
         let codes = || {
             let p = crate::load::plan::check(&r.lay, &o, &r.s).problems;
@@ -627,7 +742,10 @@ mod tests {
         let r = Rescue::new("keptwipe-none", false);
         let run = with(&["--erase", "/dev/vdb", "--through", "close", "--commit"]);
         let ran = r.ok(&run);
-        assert!(!ran.iter().any(|w| w.contains("no container was cleared")), "{ran:?}");
+        assert!(
+            !ran.iter().any(|w| w.contains("no container was cleared")),
+            "{ran:?}"
+        );
         assert!(!r.s.exists(&emptied_marker()));
         let ran = r.ok(&run);
         assert!(ran.iter().any(|w| w.contains("luksFormat")), "{ran:?}");
@@ -638,7 +756,13 @@ mod tests {
     #[test]
     fn a_finished_restore_without_a_kept_header() {
         let r = Rescue::new("keptwipe-none-finished", false);
-        r.ok(&with(&["--erase", "/dev/vdb", "--through", "close", "--commit"]));
+        r.ok(&with(&[
+            "--erase",
+            "/dev/vdb",
+            "--through",
+            "close",
+            "--commit",
+        ]));
         for (a, stage) in [
             (&["--through", "close", "--commit"][..], "assemble"),
             (&["--through", "mount", "--commit"], "assemble"),
@@ -688,13 +812,23 @@ mod tests {
         let path = |p: &str| t.p(p).to_string_lossy().into_owned();
         let c = guard(&kept, &path("/sys"), &path("/emptied"));
         let run = || {
-            let o = std::process::Command::new(&c.argv[0]).args(&c.argv[1..]).output().unwrap();
-            (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+            let o = std::process::Command::new(&c.argv[0])
+                .args(&c.argv[1..])
+                .output()
+                .unwrap();
+            (
+                o.status.success(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )
         };
         assert_eq!(run(), (true, String::new()));
-        t.file("/dev/vdb2", vec![0u8; 4096]).file("/dev/it's 3", vec![0u8; 4096]);
+        t.file("/dev/vdb2", vec![0u8; 4096])
+            .file("/dev/it's 3", vec![0u8; 4096]);
         assert_eq!(run(), (true, String::new()));
-        t.file("/dev/it's 3", crate::probe::luks::sample::luks2(BOXES[1].3, ""));
+        t.file(
+            "/dev/it's 3",
+            crate::probe::luks::sample::luks2(BOXES[1].3, ""),
+        );
         let (ok, said) = run();
         assert!(!ok && said.contains("it's 3 has a LUKS header"), "{said}");
         t.file("/emptied", "");

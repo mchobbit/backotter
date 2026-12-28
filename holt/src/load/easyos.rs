@@ -549,123 +549,174 @@ impl Builder<'_> {
     /// What load doesn't restore on EasyOS (plan problems), and what the
     /// plan should say (notes).
     fn easyos_problems(&mut self, e: &Value) {
+        // autorewritten
         for r in strs(e.get("refusals")) {
             self.problems
                 .push(format!("the dump refused this system: {r}"));
         }
         if self.opts.new_uuids {
-            self.problems.push("EasyOS with --new-uuids isn't restored: Limine's limine.conf on the FAT names the working partition by its file system UUID (wkg_uuid=), by which EasyOS's initrd finds it, and the restore keeps limine.conf as it was, so a new UUID boots nothing".into());
+            self.problems.push(
+                "EasyOS with --new-uuids isn't restored: Limine's limine.conf on the FAT names \
+                 the working partition by its file system UUID (wkg_uuid=), by which EasyOS's \
+                 initrd finds it, and the restore keeps limine.conf as it was, so a new UUID \
+                 boots nothing"
+                    .into(),
+            );
         }
         for (role, what) in ROLES {
-            let Some(p) = part(e, role) else {
-                self.problems
-                    .push(format!("EasyOS: the dump has no {what}"));
-                continue;
-            };
-            // The image's geometry: the FAT as it was, the working
-            // partition where it started (only it may change size).
-            let dev = s(p, "device").unwrap_or_default();
-            let dv = self.layout.device(&dev);
-            let now = |k: &str| dv.and_then(|v| v.get(k)).and_then(Value::as_u64);
-            if role == "esp" {
-                if let Some(was) = p.get("size_bytes").and_then(Value::as_u64) {
-                    if now("size_bytes") != Some(was) {
-                        self.problems.push(format!(
-                            "EasyOS: {what} ({dev}) would be {} bytes instead of the image's {was}: only the working partition may change size (--fit-largest or --fit)",
-                            now("size_bytes").map_or_else(|| "of no size the layout says".into(), |n| n.to_string())
-                        ));
-                    }
-                }
-            }
-            if let (Some(was), Some(n)) = (
-                p.get("start_bytes").and_then(Value::as_u64),
-                now("start_bytes"),
-            ) {
-                if was != n {
-                    self.problems.push(format!("EasyOS: {what} ({dev}) would start at byte {n} instead of the image's {was}"));
-                }
+            match part(e, role) {
+                Some(p) => self.easyos_geometry_problems(p, role, what),
+                None => self
+                    .problems
+                    .push(format!("EasyOS: the dump has no {what}")),
             }
         }
-        if let Some(x) = part(e, "wkg") {
-            if s(x, "fstype").as_deref() != Some("ext4") {
+        let wkg = part(e, "wkg");
+        if let Some(p) = wkg {
+            let fstype = p.get_str("fstype").unwrap_or_default();
+            if fstype != "ext4" {
                 self.problems.push(format!(
-                    "EasyOS: the working partition is {}, not ext4",
-                    s(x, "fstype").unwrap_or_default()
+                    "EasyOS: the working partition is {fstype}, not ext4"
                 ));
             }
         }
         if wkg_at(e).is_none() || wkg_dir(e).is_none() {
+            let at = wkg.and_then(|p| p.get_str("at")).unwrap_or_default();
+            let dir = e.get_str("wkg_dir").unwrap_or_default();
             self.problems.push(format!(
-                "EasyOS: the dump's working partition's place {:?} or directory {:?} isn't one load puts in a path",
-                part(e, "wkg").and_then(|p| s(p, "at")).unwrap_or_default(),
-                s(e, "wkg_dir").unwrap_or_default()
+                "EasyOS: the dump's working partition's place {at:?} or directory {dir:?} isn't \
+                 one load puts in a path"
             ));
         }
         self.easyos_area_problems(e);
+
         if self.opts.no_nvram || self.opts.removable {
-            self.notes.push(format!("EasyOS: --no-nvram and --removable change nothing: load makes no UEFI entry (the source needs none: the FAT's {BOOTX64} is the removable path UEFI boots)"));
+            self.notes.push(format!(
+                "EasyOS: --no-nvram and --removable change nothing: load makes no UEFI entry \
+                 (the source needs none: the FAT's {BOOTX64} is the removable path UEFI boots)"
+            ));
         }
-        self.notes.push("EasyOS: boot the restored disk with the source's disk detached: both have the same file system UUIDs, and EasyOS's initrd takes the working partition by its UUID (wkg_uuid=)".into());
-        self.notes.push("EasyOS: its initrd grows the working partition to the disk's end at boot only while it is still the image's size and place (inc/01resize-wkg); a restored partition of another size is left as it is".into());
+        self.notes.push(
+            "EasyOS: boot the restored disk with the source's disk detached: both have the same \
+             file system UUIDs, and EasyOS's initrd takes the working partition by its UUID \
+             (wkg_uuid=)"
+                .into(),
+        );
+        self.notes.push(
+            "EasyOS: its initrd grows the working partition to the disk's end at boot only while \
+             it is still the image's size and place (inc/01resize-wkg); a restored partition of \
+             another size is left as it is"
+                .into(),
+        );
+    }
+
+    /// The image's geometry, against the layout's: the FAT as it was, the
+    /// working partition where it started (only it may change size).  P is
+    /// boot.easyos's partition of ROLE, WHAT in messages.
+    fn easyos_geometry_problems(&mut self, p: &Value, role: &str, what: &str) {
+        // autorewritten
+        let dev = p.get_str("device").unwrap_or_default();
+        let device = self.layout.device(dev);
+        let was = |k: &str| p.get_u64(k);
+        let now = |k: &str| device.and_then(|d| d.get_u64(k));
+
+        if let ("esp", Some(was)) = (role, was("size_bytes")) {
+            let now = now("size_bytes");
+            if now != Some(was) {
+                let now =
+                    now.map_or_else(|| "of no size the layout says".into(), |n| n.to_string());
+                self.problems.push(format!(
+                    "EasyOS: {what} ({dev}) would be {now} bytes instead of the image's {was}: \
+                     only the working partition may change size (--fit-largest or --fit)"
+                ));
+            }
+        }
+        if let (Some(was), Some(now)) = (was("start_bytes"), now("start_bytes")) {
+            if was != now {
+                self.problems.push(format!(
+                    "EasyOS: {what} ({dev}) would start at byte {now} instead of the image's {was}"
+                ));
+            }
+        }
     }
 
     /// The boot areas' problems: what `bko-holt boot-areas` would refuse,
     /// said at plan time (Limine's stage 1 in the MBR, its stage 2 in the
     /// gap after it, up to the FAT at sector 2048).
     fn easyos_area_problems(&mut self, e: &Value) {
-        let Some(a) = e.get("boot_areas").filter(|a| !a.is_null()) else {
-            // The dump couldn't read them: load/bootarea.rs says it.
-            if e.get("boot_areas_error").is_some() {
-                return;
+        // autorewritten
+        let Some(areas) = e.get("boot_areas").filter(|a| !a.is_null()) else {
+            // Where the dump couldn't read them, load/bootarea.rs says it.
+            if e.get("boot_areas_error").is_none() {
+                self.notes.push(
+                    "EasyOS: the dump has neither the MBR's boot code nor Limine's stage 2 in \
+                     the gap after it, so the restored disk boots by UEFI only"
+                        .into(),
+                );
             }
-            self.notes.push("EasyOS: the dump has neither the MBR's boot code nor Limine's stage 2 in the gap after it, so the restored disk boots by UEFI only".into());
             return;
         };
-        let disk = s(a, "disk").unwrap_or_default();
-        let first = self
-            .layout
-            .disks
-            .iter()
-            .find(|d| d.name == disk)
-            .and_then(|d| d.parts.iter().map(|p| p.start_lba).min());
-        let had = a.get("first_partition_lba").and_then(Value::as_u64);
-        let p1 = crate::tinyhat::P1_START;
-        let gap = a.get("gap").is_some_and(|g| !g.is_null());
-        if gap && (had != Some(p1) || first != Some(p1)) {
-            self.problems.push(format!(
-                "EasyOS: the first partition of {disk} started at sector {} and would start at {}, not at {p1} as in EasyOS's image: the gap after the MBR, where Limine's stage 2 is, isn't written over a partition",
-                had.map_or_else(|| "?".into(), |x| x.to_string()),
-                first.map_or_else(|| "?".into(), |x| x.to_string())
-            ));
-            return;
-        }
-        for (b, h, what, gap) in [
-            (
-                a.get("mbr_code_b64"),
-                a.get("mbr_code_sha256"),
-                "the MBR's boot code",
-                None,
-            ),
-            (
-                a.at(&["gap", "image_b64"]),
-                a.at(&["gap", "sha256"]),
-                "the gap's Limine stage 2",
-                a.get("gap"),
-            ),
-        ] {
-            let Some(text) = b.and_then(Value::as_str) else {
-                continue;
-            };
-            match crate::bytes::unbase64(text) {
-                Some(bytes) if h.and_then(Value::as_str) == Some(crate::bytes::sha256_hex(&bytes).as_str()) => {
-                    if let Some(why) = super::snapcore::area_fault(what, &bytes, gap) {
-                        self.problems.push(format!("EasyOS: {why}"));
-                    }
-                }
-                Some(_) => self.problems.push(format!("EasyOS: {what} in the dump isn't what its SHA-256 says: the dump was changed or cut short, and the bytes aren't written")),
-                None => self.problems.push(format!("EasyOS: {what} in the dump isn't base64")),
+        let gap = areas.get("gap").filter(|g| !g.is_null());
+        if gap.is_some() {
+            let disk = areas.get_str("disk").unwrap_or_default();
+            let p1 = crate::tinyhat::P1_START;
+            let was = areas.get_u64("first_partition_lba");
+            let now = self
+                .layout
+                .disks
+                .iter()
+                .find(|d| d.name == disk)
+                .and_then(|d| d.parts.iter().map(|p| p.start_lba).min());
+            if was != Some(p1) || now != Some(p1) {
+                let sector =
+                    |lba: Option<u64>| lba.map_or_else(|| "?".to_string(), |n| n.to_string());
+                self.problems.push(format!(
+                    "EasyOS: the first partition of {disk} started at sector {} and would start \
+                     at {}, not at {p1} as in EasyOS's image: the gap after the MBR, where \
+                     Limine's stage 2 is, isn't written over a partition",
+                    sector(was),
+                    sector(now)
+                ));
+                return;
             }
         }
+        let mbr = Self::easyos_area_problem(
+            "the MBR's boot code",
+            areas.get("mbr_code_b64"),
+            areas.get("mbr_code_sha256"),
+            None,
+        );
+        let stage2 = Self::easyos_area_problem(
+            "the gap's Limine stage 2",
+            areas.at(&["gap", "image_b64"]),
+            areas.at(&["gap", "sha256"]),
+            gap,
+        );
+        let found = [mbr, stage2].into_iter().flatten();
+        self.problems
+            .extend(found.map(|why| format!("EasyOS: {why}")));
+    }
+
+    /// Why one boot area, called WHAT, wouldn't be written: its bytes in
+    /// base64, their SHA-256, and for the gap its record.  None for one the
+    /// dump doesn't have.
+    fn easyos_area_problem(
+        what: &str,
+        b64: Option<&Value>,
+        sha256: Option<&Value>,
+        gap: Option<&Value>,
+    ) -> Option<String> {
+        // autorewritten
+        let Some(bytes) = crate::bytes::unbase64(b64?.as_str()?) else {
+            return Some(format!("{what} in the dump isn't base64"));
+        };
+        if sha256.and_then(Value::as_str) != Some(crate::bytes::sha256_hex(&bytes).as_str()) {
+            return Some(format!(
+                "{what} in the dump isn't what its SHA-256 says: the dump was changed or cut \
+                 short, and the bytes aren't written"
+            ));
+        }
+        super::snapcore::area_fault(what, &bytes, gap)
     }
 
     /// The boot stage on EasyOS (docs/design/easyos.md).

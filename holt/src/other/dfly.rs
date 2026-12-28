@@ -599,8 +599,8 @@ fn mounted_fats(v: &Value) -> Vec<(String, String)> {
 /// --leave-out-disk leaves out (OUT).
 pub fn layout_problems(l: &Layout, out: &[&str]) -> Vec<Problem> {
     // DECISION(dfly-lost-mount): what was mounted, and load wouldn't make again and mount, is
-    // refused, by hand or by fstab; not an image file's or a CD, nor swap or what only fstab names:
-    // no file of the backup is on those alone.
+    // refused, by hand or by fstab, and so is a HAMMER2 PFS where fstab names another; not an image
+    // file's or a FUSE mount, which the plan notes, nor a CD, swap or what only fstab names.
     // Alternative: mount what was mounted by hand, too, for the restore. Default, not asked.
     // DECISION(dfly-gpt-old-dump): a DragonFly dump of a GPT disk by an older bko-holt (its slices
     // numbered from 1, no disklabel64) is refused, unless that disk is left out. Alternative: number

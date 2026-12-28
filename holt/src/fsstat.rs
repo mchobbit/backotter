@@ -14,7 +14,9 @@ pub struct Mounted {
     /// U+FFFD, as everywhere.
     pub source: String,
     pub target: String,
-    /// Which mount it is: another one at the same place has another.
+    /// The file system's ID, as the kernel gives it.  UFS has it in its
+    /// superblock and ZFS makes it from the dataset, so the same one mounted
+    /// again normally has the same; another one of the same name has another.
     pub fsid: String,
     raw_source: Vec<u8>,
     raw_target: Vec<u8>,
@@ -96,12 +98,20 @@ fn repaired(text: &str, all: &[Mounted]) -> Option<String> {
         if fstype != m.fstype {
             return None;
         }
+        // (unionfs: `mount -p` leaves out which layer it is.)
+        let layers: [&[u8]; 2] = [b"<below>:", b"<above>:"];
+        let from = &m.raw_source[..];
+        let from = layers
+            .iter()
+            .find_map(|l| from.strip_prefix(*l))
+            .unwrap_or(from);
         if odd(m) {
-            let (from, on) = (escaped(&m.raw_source), escaped(&m.raw_target));
+            let (from, on) = (escaped(from), escaped(&m.raw_target));
             out += &format!("{from}\t{on}\t{fstype}\t{options}\t{dump} {pass}");
         } else {
             let mut w = l.split_whitespace();
-            if (w.next(), w.next()) != (Some(&m.source), Some(&m.target)) {
+            let same = |w: Option<&str>, name: &[u8]| w.is_some_and(|w| w.as_bytes() == name);
+            if !same(w.next(), from) || !same(w.next(), &m.raw_target) {
                 return None;
             }
             out += l;
@@ -240,6 +250,19 @@ mod tests {
             ]
         );
         assert_eq!(read[3].1, "/mnt/tab\there");
+    }
+
+    /// unionfs' source says which layer it is, and `mount -p` leaves that out.
+    #[test]
+    fn a_unionfs_is_shown_without_its_layer() {
+        let b = raw(&[
+            ("/dev/ada0p2", "/", "ufs", 1),
+            ("<above>:/tmp/up", "/usr/src", "unionfs", 2),
+            ("<below>:/tmp/My Dir", "/opt", "unionfs", 3),
+        ]);
+        let said = "/dev/ada0p2\t/\tufs\trw\t1 1\n/tmp/up\t/usr/src\tunionfs\trw\t0 0\n/tmp/My Dir\t/opt\tunionfs\trw\t0 0\n";
+        let got = agreed(|| Some(said.into()), || parse(&b)).unwrap();
+        assert_eq!(got, said.replace("My Dir", "My\\040Dir"));
     }
 
     /// A system without such names: not a byte of `mount -p`'s is changed.

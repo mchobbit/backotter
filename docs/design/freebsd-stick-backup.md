@@ -337,10 +337,28 @@ Settled or corrected while building it:
   write `\040`.
 - **A mount point that is a link** (`/home` to `/usr/home`) is followed
   inside the tree.
-- **Another root set for the loader** (`vfs.root.mountfrom`) is refused.  It
-  is looked for once everything is mounted, as `/boot` may be a file system
-  of its own, and in every file the loader reads: `loader.conf`, the files of
-  `loader.conf.d`, `loader.conf.local`.
+- **Another root set for the loader** (`vfs.root.mountfrom`, `rootdev`,
+  `currdev`, `uefi_rootdev`) is refused.  It is looked for once everything is
+  mounted, as `/boot` may be a file system of its own.
+  - **What is read** (`holt/src/other/loaderconf.rs`, as config.lua does):
+    `/boot/defaults/loader.conf` and every file or directory that
+    `loader_conf_files`, `loader_conf_dirs`, `product_vars` and
+    `local_loader_conf_files` name, in whichever file they are set; the
+    `loader.env` in `/efi/freebsd` of each internal EFI partition; and
+    `/boot.config` and `/boot/config`.
+  - **Refused too**, as it can't be told what they start: a file there that is
+    a Lua program, a loader command (`exec=`) other than `echo`, `load`,
+    `unload` and `more`, a `/boot.config` that names a loader or a disk, and
+    two files of one directory that disagree (they are read in no fixed
+    order).
+  - **Not read**: the loader's own programs (`/boot/lua`, `/boot/loader.rc`).
+    `/boot/lua/local.lua`, which is the user's, is named in a note.  Nor the
+    UEFI variables: the PC's boot order, and `LoaderEnv` and `NextLoaderEnv`,
+    which name other files on the EFI partition; nor `nextboot.env` there.
+    Nor what a person types in the loader's menu.
+- **Another root for one start only** (`nextboot`): the usual one is opened,
+  and a warning says so.  `/boot/nextboot.conf` counts unless its switch,
+  `nextboot_enable`, is NO: in its first line, or on ZFS in the pool's label.
 - **A boot environment for one start only** (`bectl activate -t`): the usual
   one is opened, and a warning says so before the YES.
 - **A mirror with one half on a USB disk**: the import is told to use the
@@ -356,7 +374,7 @@ Settled or corrected while building it:
   label, or of a disk here that has another name now, or its label has the
   same number (`gpt/swap1` beside `gpt/zfs1`).  Any other is refused.
 - **Closing undoes its own mounts only.**  Each is recorded with its source
-  and the kernel's ID of the mount, compared before the unmount and looked
+  and the file system's ID, compared before the unmount and looked
   for after it.  What a person mounted over one, or from the pool at another
   place, is named and stops the close: `zpool export` would unmount that too
   **[lab]**.

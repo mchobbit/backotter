@@ -597,6 +597,7 @@ pub struct BadConfig {
 /// Why it isn't the image's partition, in words ("can't ..." when it
 /// couldn't be read at all).
 pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, BadConfig> {
+    // autorewritten
     let whole = |text: String| BadConfig {
         text,
         stick_json_only: false,
@@ -614,28 +615,31 @@ pub fn read_config(sys: &Sys, dev: &str, m: &Marker) -> Result<Option<String>, B
 ///
 /// As `read_config`'s, in words.
 fn image_volume<'a>(src: &'a dyn ByteSource, m: &Marker) -> Result<Volume<'a>, String> {
-    let again =
-        "repartitioned or reformatted since writing (`bko-backup stick repair` makes it again)";
+    // autorewritten
+    let not_ours = |what: String| {
+        format!(
+            "{what}: repartitioned or reformatted since writing (`bko-backup stick repair` makes it again)"
+        )
+    };
     let vol = Volume::open(src)
-        .map_err(|e| format!("isn't a FAT file system this can read ({e}): {again}"))?;
+        .map_err(|e| not_ours(format!("isn't a FAT file system this can read ({e})")))?;
     let serial = vol.serial_text();
-    if !serial
-        .as_deref()
-        .is_some_and(|x| x.eq_ignore_ascii_case(&m.fat_serial))
-    {
-        return Err(format!(
-            "has FAT serial {}, not the image's {}: {again}",
-            serial.as_deref().unwrap_or("(none)"),
+    let serial = serial.as_deref();
+    if !serial.is_some_and(|s| s.eq_ignore_ascii_case(&m.fat_serial)) {
+        return Err(not_ours(format!(
+            "has FAT serial {}, not the image's {}",
+            serial.unwrap_or("(none)"),
             m.fat_serial
-        ));
+        )));
     }
+    // Either will do: the boot sector's label, or the root directory's.
     let labels = [vol.boot_label.clone(), vol.dir_label()];
     if !labels
         .iter()
         .flatten()
         .any(|l| l.eq_ignore_ascii_case(&m.label))
     {
-        return Err(format!("isn't labelled {}: {again}", m.label));
+        return Err(not_ours(format!("isn't labelled {}", m.label)));
     }
     Ok(vol)
 }
@@ -647,50 +651,44 @@ fn image_volume<'a>(src: &'a dyn ByteSource, m: &Marker) -> Result<Volume<'a>, S
 ///
 /// What is wrong with it.
 fn stick_json_of(vol: &Volume<'_>, m: &Marker) -> Result<Option<String>, BadConfig> {
-    let again = "damaged, or reformatted since writing (`bko-backup stick repair` writes it again)";
-    // Written again alone only as a file in a `backotter/` that is there.
-    let folder = matches!(vol.find(DIR), Ok(Some(d)) if d.dir);
-    let bad = |text: String, stick_json_only: bool| BadConfig {
-        text,
+    // autorewritten
+    let damaged = |stick_json_only: bool, what: String| BadConfig {
+        text: format!(
+            "{what}: damaged, or reformatted since writing (`bko-backup stick repair` writes it again)"
+        ),
         stick_json_only,
     };
-    let e = vol
+    let file = vol
         .find(STICK_JSON)
-        .map_err(|e| bad(format!("can't be read ({e}): {again}"), false))?;
-    let Some(e) = e else {
-        return Err(bad(format!("has no {STICK_JSON}: {again}"), folder));
+        .map_err(|e| damaged(false, format!("can't be read ({e})")))?;
+    let Some(file) = file else {
+        // Written again alone only into a `backotter/` that is there.
+        let folder = matches!(vol.find(DIR), Ok(Some(d)) if d.dir);
+        return Err(damaged(folder, format!("has no {STICK_JSON}")));
     };
-    if e.dir {
-        return Err(bad(
-            format!("has a folder in place of {STICK_JSON}: {again}"),
+    if file.dir {
+        return Err(damaged(
             false,
+            format!("has a folder in place of {STICK_JSON}"),
         ));
     }
-    let bad = |text: String| bad(text, folder);
-    let b = vol.read_file(&e, SMALL_MAX).map_err(|e| {
-        bad(format!(
-            "has a {STICK_JSON} that can't be read ({e}): {again}"
-        ))
-    })?;
-    let v = std::str::from_utf8(&b)
-        .ok()
-        .and_then(|t| bko_holt::json::parse(t).ok())
-        .filter(|v| v.get_str("format") == Some("backotter-stick"))
-        .ok_or_else(|| {
-            bad(format!(
-                "has a {STICK_JSON} that isn't a backotter-stick document: {again}"
-            ))
-        })?;
-    if v.get_str("image_id") != Some(m.image_id.as_str()) {
+
+    // A file, so its folder is there: from here on it alone is bad.
+    let bad = |what: String| damaged(true, format!("has a {STICK_JSON} {what}"));
+    let bytes = vol
+        .read_file(&file, SMALL_MAX)
+        .map_err(|e| bad(format!("that can't be read ({e})")))?;
+    let doc = stick_document(&bytes)
+        .ok_or_else(|| bad("that isn't a backotter-stick document".into()))?;
+    let image = doc.get_str("image_id");
+    if image != Some(m.image_id.as_str()) {
         return Err(bad(format!(
-            "has a {STICK_JSON} of image {}, and the marker's is {}: {again}",
-            v.get_str("image_id").unwrap_or("(none)"),
+            "of image {}, and the marker's is {}",
+            image.unwrap_or("(none)"),
             m.image_id
         )));
     }
-    Ok(v.get_str("stick_id")
-        .filter(|i| crate::installid::is_uuid(i))
-        .map(str::to_ascii_lowercase))
+    Ok(uuid_in(&doc))
 }
 
 /// The `stick_id` in DEV's `backotter/stick.json`, whatever the rest of
@@ -699,14 +697,22 @@ fn stick_json_of(vol: &Volume<'_>, m: &Marker) -> Result<Option<String>, BadConf
 pub fn any_stick_id(sys: &Sys, dev: &str) -> Option<String> {
     let src = sys.open_dev(dev)?;
     let vol = Volume::open(&src).ok()?;
-    let e = vol.find(STICK_JSON).ok()??;
-    let b = vol.read_file(&e, SMALL_MAX).ok()?;
-    let v = bko_holt::json::parse(std::str::from_utf8(&b).ok()?).ok()?;
-    (v.get_str("format") == Some("backotter-stick"))
-        .then(|| v.get_str("stick_id"))
-        .flatten()
-        .filter(|i| crate::installid::is_uuid(i))
-        .map(str::to_ascii_lowercase)
+    let file = vol.find(STICK_JSON).ok()??;
+    let bytes = vol.read_file(&file, SMALL_MAX).ok()?;
+    uuid_in(&stick_document(&bytes)?)
+}
+
+/// A `stick.json`'s BYTES as the `backotter-stick` document they must be.
+fn stick_document(bytes: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let doc = bko_holt::json::parse(text).ok()?;
+    (doc.get_str("format") == Some("backotter-stick")).then_some(doc)
+}
+
+/// DOC's `stick_id`, in lower case; None when it isn't a UUID.
+fn uuid_in(doc: &Value) -> Option<String> {
+    let id = doc.get_str("stick_id")?;
+    crate::installid::is_uuid(id).then(|| id.to_ascii_lowercase())
 }
 
 /// Which stick to use.

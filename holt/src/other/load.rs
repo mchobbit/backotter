@@ -1501,7 +1501,6 @@ impl Builder<'_> {
             }
         }
         out.extend(self.zfs_key_file_checks(&t).into_iter().map(Cmd::key_step));
-        out.extend(self.zfs_key_locations());
         if let Some(c) = self.cache_rewrite() {
             out.push(c);
         }

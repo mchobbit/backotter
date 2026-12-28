@@ -14148,7 +14148,32 @@ impl Builder<'_> {
         // Translate dataset pool prefixes through self.zname() so a renamed
         // target pool (when the rescue host already has a pool of the same
         // name) never touches the host pool's keylocation or cachefile.
-        out.extend(self.zfs_key_locations());
+        for ds in self
+            .layout
+            .v
+            .at(&["storage", "zfs", "tools", "datasets"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = s(&ds, "name").unwrap_or_default();
+            let pool = name.split('/').next().unwrap_or("");
+            if s(&ds, "encryptionroot").as_deref() != Some(name.as_str())
+                || !self.pools.contains(&self.zname(pool))
+            {
+                continue;
+            }
+            let loc = s(&ds, "keylocation").unwrap_or("prompt".into());
+            out.push(
+                Cmd::new(&[
+                    "zfs",
+                    "set",
+                    &format!("keylocation={loc}"),
+                    &self.zname(&name),
+                ])
+                .why(format!("{name}: unlocks as the source did")),
+            );
+        }
         for p in self
             .layout
             .v

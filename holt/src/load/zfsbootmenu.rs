@@ -81,29 +81,6 @@ impl Builder<'_> {
         (mount.1 == "zfs").then_some(path)
     }
 
-    /// Each encryption root's keylocation as the source's again: it was made
-    /// with the key's place here, in the rescue system, where the restored
-    /// one would look for it in vain.
-    pub(crate) fn zfs_key_locations(&self) -> Vec<Cmd> {
-        let mut out = Vec::new();
-        for ds in self.layout.arr(&["storage", "zfs", "tools", "datasets"]) {
-            let name = s(ds, "name").unwrap_or_default();
-            let pool = name.split('/').next().unwrap_or("");
-            if s(ds, "encryptionroot").as_deref() != Some(name.as_str())
-                || !self.pools.contains(&self.zname(pool))
-            {
-                continue;
-            }
-            let loc = s(ds, "keylocation").unwrap_or("prompt".into());
-            let set = format!("keylocation={loc}");
-            out.push(
-                Cmd::new(&["zfs", "set", &set, &self.zname(&name)])
-                    .why(format!("{name}: unlocks as the source did")),
-            );
-        }
-        out
-    }
-
     /// The boot stage's check of each encryption root whose key file is in
     /// the restored tree and whose key --key-file gave: the restored file
     /// (resolved inside the target T by `bko-holt key-path`; a refusal

@@ -98,9 +98,9 @@ fn freebsd_pools_glob_file() {
 
 /// A dataset with ZFS's own encryption, its raw key in a file on the root's
 /// dataset (the X13, 2026-12-28): made with the key where the rescue system
-/// has it, it must name the source's place again, or it stays locked.
+/// has it, it stays locked on the restored system if the file there is another.
 #[test]
-fn a_zfs_keys_place_is_the_sources_again() {
+fn a_zfs_key_file_that_differs_is_said() {
     use crate::load::{Stage, commands::Cmd};
     let build = |loc: &str, extra: &[&str]| {
         let mut v = corpus_dump("freebsd14");
@@ -130,11 +130,10 @@ fn a_zfs_keys_place_is_the_sources_again() {
     let key = ["--key-file", "zroot/secret=/tmp/k"];
     let b = build("file:///root/zfs.key", &key);
     let cmds: Vec<String> = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
-    let at = |what: &str| cmds.iter().position(|c| c.contains(what));
-    let set = at("zfs set keylocation=file:///root/zfs.key zroot/secret").expect("set back");
-    // Another key than the restored file's is said, not a stop.
-    let check = at("warning: ZFS encryption root zroot/secret: the restored /root/zfs.key").unwrap();
-    assert!(check < set && cmds[check].contains(") || :"), "{cmds:?}");
+    // Said, not a stop.
+    let what = "warning: ZFS encryption root zroot/secret: the restored /root/zfs.key";
+    let check = cmds.iter().find(|c| c.contains(what)).expect("checked");
+    assert!(check.contains(") || :"), "{check}");
     let b = build("prompt", &key);
-    assert!(b.stage(Stage::Boot).iter().any(|c| c.shell().contains("zfs set keylocation=prompt zroot/secret")));
+    assert!(b.stage(Stage::Boot).iter().all(|c| !c.shell().contains("the restored /")));
 }

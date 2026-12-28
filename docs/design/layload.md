@@ -624,8 +624,8 @@ live on.
   group in the dump, or a member of no md array in it, gets a note: nothing
   is made on it and nothing puts its content back (`closed_lv_note`).  Since
   2026-12-28 a restore in place over the LUKS container or the md member is
-  refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`).  So it
-  is, since that day, on a data disk of a system whose backup is its own tree
+  refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`), as is one
+  over a filesystem on an md array that runs on an LV.  So it is, since that day, on a data disk of a system whose backup is its own tree
   (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), where the backup has the
   image of a raw volume beside it; `--leave-out-disk` is the other way there.
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
@@ -1438,7 +1438,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   what is on another LV of it (a filesystem mounted nowhere, a LUKS container
   that was closed, a member of an md array that wasn't running) is refused
   only in a restore in place, until `--accept-empty` names it or
-  `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28).  So a disk
+  `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
+  and bko-stick-restore offer both.  So a disk
   with raw volumes alone may be left out too.  Such a pool whose disk can't be left out, as it is on the system's
   own disk, wholly or with one device, is refused until `--accept-empty`
   names one of its devices.  SRC is the layout's name for it (`sdb`, or

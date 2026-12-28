@@ -310,16 +310,18 @@ fn beside(layout: &Layout) -> Option<(Vec<String>, Vec<String>)> {
 /// What load and dump say of the disk N of such a system or of `SteamOS`,
 /// whose table load can't make: the disks to leave out together, which load
 /// takes, or what to do as it takes none (`cant_leave_out`; None: the backup
-/// has something of N).  None: it is no such system.
+/// has something of N, if only a raw volume's image, for which nothing asks
+/// whether to leave N out).  None: it is no such system.
 pub(crate) fn way_without(l: &Layout, n: &str) -> Option<Result<Vec<String>, Option<String>>> {
     if super::steamos::of(&l.v).is_none() && own_tree(&l.v).is_none() {
         return None;
     }
     let with = l.tied_disks(n);
-    if l.leave_out_disks(&with).problems.is_empty() {
+    let of = beside(l).filter(|(others, _)| others.iter().any(|d| d == n));
+    let asked = of.is_some() || holds_no_source(l, &source_devices(l), n);
+    if asked && l.leave_out_disks(&with).problems.is_empty() {
         return Some(Ok(with));
     }
-    let of = beside(l).filter(|(others, _)| others.iter().any(|d| d == n));
     Some(Err(of.and_then(|(_, system)| {
         let mut out = with;
         out.retain(|d| !system.contains(d));
@@ -1302,16 +1304,15 @@ fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
 }
 
 /// Whether what tells an earlier restore's from the source's isn't there of the
-/// filesystem on SRC (`marked_under`): on an LV, or in a LUKS container on an
-/// LV, or on a disk or partition whose header the dump kept.  Then `only_copy`
+/// filesystem on SRC (`marked_under`): on an LV, or in a LUKS container or on an
+/// md array on an LV, or on a disk or partition whose header the dump kept.  Then `only_copy`
 /// goes by what is under it (`held_of`), and may ask again after a restore (the
 /// user, 2026-12-25 and 28).
 fn unmarked(layout: &Layout, src: &str) -> bool {
     let kept = |x: &String| is_leaf(layout, x) && crate::luksheader::kept(&layout.v, x).is_some();
     let on_lv = |x: &str| lv_name(layout, x).is_some();
-    let luks = in_luks(layout, src);
     let mut under = layout.slaves(src).into_iter();
-    (on_lv(src) || under.any(|x| kept(&x) || luks && on_lv(&x))) && !has_own_rule(layout, src)
+    (on_lv(src) || under.any(|x| kept(&x) || on_lv(&x))) && !has_own_rule(layout, src)
 }
 
 /// Whether what is on SRC is refused, or not, by a rule of its system's own
@@ -1333,14 +1334,15 @@ fn has_own_rule(layout: &Layout, src: &str) -> bool {
     beside_the_tree(layout, src) || left_out()
 }
 
-/// What a refusal of what is on SRCS says of the other way, on a system whose
+/// P, an `only_copy` of what is on SRCS, with the other way on a system whose
 /// backup is its own tree: to leave the disks out that they are on, with those
-/// that go with them.  Empty: load can't, or refuses those disks for more than
-/// that (`outside`), and says it there.
-fn or_leave_out(layout: &Layout, srcs: &[&str]) -> String {
-    if own_tree(&layout.v).is_none() {
-        return String::new();
-    }
+/// that go with them.  Its text says so, and `disks`, `os` and `images` are as
+/// `disk_not_in_backup`'s, for bko-rescue and the stick to offer it by.  As it
+/// is where load can't, or refuses those disks for more than that (`outside`).
+fn or_leave_out(layout: &Layout, srcs: &[&str], p: Problem) -> Problem {
+    let Some((os, _)) = own_tree(&layout.v) else {
+        return p;
+    };
     let on: Vec<String> = srcs.iter().flat_map(|x| under(layout, x)).collect();
     let its = layout.disks.iter().filter(|d| on.iter().any(|x| is_on(d, x)));
     let its: Vec<String> = its.map(|d| d.name.clone()).collect();
@@ -1349,7 +1351,7 @@ fn or_leave_out(layout: &Layout, srcs: &[&str]) -> String {
         || disks.iter().any(|d| out.contains(d))
         || !layout.leave_out_disks(&disks).problems.is_empty()
     {
-        return String::new();
+        return p;
     }
     let that = match disks.len() {
         1 => "that disk",
@@ -1357,10 +1359,16 @@ fn or_leave_out(layout: &Layout, srcs: &[&str]) -> String {
     };
     let images = raw_images_on(layout, &disks);
     let images = images.map_or_else(String::new, |(i, _)| format!(", so not the {i} either"));
-    format!(
-        "; or give --leave-out-disk {} to leave {that} out (no target, nothing erased or written there{images})",
+    let text = format!(
+        "{}; or give --leave-out-disk {} to leave {that} out (no target, nothing erased or written there{images})",
+        p.text,
         disks.join(" --leave-out-disk ")
-    )
+    );
+    let images = images_on(layout, &disks);
+    Problem { text, ..p }
+        .with("disks", disks)
+        .with("os", os)
+        .with("images", images)
 }
 
 /// Whether `only_copy_problems` can refuse a filesystem on DEV.
@@ -1878,7 +1886,6 @@ pub(crate) fn only_copy_problems(
                 )
             }
         };
-        let text = text + &or_leave_out(layout, &[src]);
         let mut p = x.problem(text, &dev, t, &ty);
         match &held {
             Ok((_, is)) if !is.sure => p = p.with("undated", true),
@@ -1889,7 +1896,7 @@ pub(crate) fn only_copy_problems(
             let name = format!("{dev} ({kind}{label})");
             lvs.push(LostLv { x, dev, name, on, held, p });
         } else {
-            out.push(p);
+            out.push(or_leave_out(layout, &[src], p));
         }
     }
     out.extend(as_one(layout, lvs));
@@ -1905,7 +1912,7 @@ struct LostLv<'a> {
     /// The target, and what is there (`held_of`).
     on: String,
     held: Result<(String, Is), String>,
-    /// The problem, if it is the only one.
+    /// The problem, if it is the only one, without `or_leave_out`'s way.
     p: Problem,
 }
 
@@ -1913,6 +1920,7 @@ struct LostLv<'a> {
 /// with the first one's fields, and each one's own problem in `lvs`.
 fn as_one(layout: &Layout, lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
     let how = |l: &LostLv<'_>| l.held.clone().map(|(_, is)| is);
+    let alone = |l: &LostLv<'_>| or_leave_out(layout, &[&l.x.dev], l.p.clone());
     let mut groups: Vec<Vec<LostLv<'_>>> = Vec::new();
     for l in lvs {
         match groups.iter_mut().find(|g| how(&g[0]) == how(&l)) {
@@ -1921,12 +1929,13 @@ fn as_one(layout: &Layout, lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
         }
     }
     let one = |g: Vec<LostLv<'_>>| match g.as_slice() {
-        [only] => only.p.clone(),
+        [only] => alone(only),
         all => {
-            let own = all.iter().map(|l| l.p.to_json()).collect();
+            let own = all.iter().map(|l| alone(l).to_json()).collect();
             let on: Vec<&str> = all.iter().map(|l| l.x.dev.as_str()).collect();
-            let text = lvs_text(all, own_tree(&layout.v).is_some()) + &or_leave_out(layout, &on);
-            Problem { text, ..all[0].p.clone() }.with("lvs", Value::Arr(own))
+            let text = lvs_text(all, own_tree(&layout.v).is_some());
+            let p = Problem { text, ..all[0].p.clone() }.with("lvs", Value::Arr(own));
+            or_leave_out(layout, &on, p)
         }
     };
     groups.into_iter().map(one).collect()
@@ -2024,10 +2033,11 @@ fn stacked_only_copy(
         ),
     };
     let p = x.problem(text, src, t, &ty).with("container", cty.as_str());
-    Some(match place {
+    let p = match place {
         Place::At(at) => p.with("container_at", at_name(&at)),
         Place::Unread(why) => p.with("unread", why),
-    })
+    };
+    Some(or_leave_out(layout, &[src], p))
 }
 
 /// The partitions of the md array MD that hold something no backup has: nothing
@@ -2161,7 +2171,8 @@ fn closed_problems(
             ),
         };
         let p = Problem::new(ProblemCode::OnlyCopy, text);
-        out.push(at_place(p, (src, &ty, &cty), t, place));
+        let p = at_place(p, (src, &ty, &cty), t, place);
+        out.push(or_leave_out(layout, &[src], p));
     }
     out
 }

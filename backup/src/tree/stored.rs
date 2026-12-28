@@ -317,22 +317,26 @@ fn not_in_backup(layout: &Value, devs: &[Dev], out: &Out<'_>, setup: &Setup<'_>)
 /// L, without the content of each device of OUT that load refuses to make
 /// (HFS+, an XFS with a realtime section): it is in the mark alone.
 fn without_refused(mut l: Value, out: &Out<'_>) -> Value {
+    // autorewritten
+    // (Each count is a whole plan of load.)
     let mut refused = restorable::refusals(&l);
-    for dev in &out.devices {
+    for name in &out.devices {
         if refused == 0 {
             break;
         }
+        let is = |d: &Value| d.get_str("name") == Some(name);
         let mut without = l.clone();
         for at in DEVICES.map(|k| ["storage", k]) {
             for d in each(&mut without, &at) {
-                let is = |d: &&mut Value| d.get_str("name") == Some(dev);
-                each(d, &["partitions"]).filter(is).for_each(hide);
-                Some(d).filter(is).into_iter().for_each(hide);
+                if is(d) {
+                    hide(d);
+                }
+                each(d, &["partitions"]).filter(|p| is(p)).for_each(hide);
             }
         }
-        let n = restorable::refusals(&without);
-        if n < refused {
-            (l, refused) = (without, n);
+        let fewer = restorable::refusals(&without);
+        if fewer < refused {
+            (l, refused) = (without, fewer);
         }
     }
     l
@@ -341,21 +345,22 @@ fn without_refused(mut l: Value, out: &Out<'_>) -> Value {
 /// Leaves what D, which is marked, holds to its mark: a bug report knows by it
 /// which UUID to hide in the list.
 fn hide(d: &mut Value) {
-    if let Some(held) = d.get("content").filter(|c| !c.is_null()).cloned() {
+    if let Some(content) = d.get_mut("content").filter(|c| !c.is_null()) {
+        let held = std::mem::replace(content, Value::Null);
         d.put("left_out", held);
-        d.put("content", Value::Null);
     }
 }
 
 /// F, a btrfs of `storage.btrfs`, as the dump has one nothing mounts.
 fn unmounted(f: &mut Value) {
-    let Value::Obj(kv) = f else {
+    // autorewritten
+    let Value::Obj(keys) = f else {
         return;
     };
-    for (k, v) in kv {
-        match k.as_str() {
+    for (key, v) in keys {
+        match key.as_str() {
             "uuid" | "label" | "devices" => {}
-            "mounted" => *v = Value::from(false),
+            "mounted" => *v = false.into(),
             "mounted_subvolumes" => *v = Value::Arr(Vec::new()),
             _ => *v = Value::Null,
         }

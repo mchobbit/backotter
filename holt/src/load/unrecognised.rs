@@ -147,7 +147,7 @@ fn own_tree(v: &Value) -> bool {
 /// Whether a mount of type T needs a filesystem on its device: not swap,
 /// ZFS (its pool's), a bind, memory, a kernel view or the network.  (mfs:
 /// OpenBSD's /tmp names the swap partition.)
-fn needs_fs(t: &str) -> bool {
+pub(crate) fn needs_fs(t: &str) -> bool {
     // (squashfs is among the pseudo ones for its loop mounts; a partition
     // fstab mounts as one needs it all the same.)
     if t != "squashfs" && crate::mounts::PSEUDO.contains(&t) {
@@ -630,6 +630,11 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
         })
         .chain(super::unmakeable::dump_warnings(v))
         .chain(md_warnings(v).into_iter().map(|t| (t, None)))
+        .chain(
+            crate::other::dfly::dump_warnings(v)
+                .into_iter()
+                .map(|t| (t, None)),
+        )
         .collect()
 }
 

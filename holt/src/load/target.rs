@@ -3537,6 +3537,10 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     mapping
         .problems
         .extend(crate::other::haiku::layout_problems(src));
+    // DragonFly: a filesystem mounted from no partition of the dump.
+    mapping
+        .problems
+        .extend(crate::other::dfly::layout_problems(src));
     // A filesystem bigger than its device: the dump is inconsistent, and
     // nothing is planned to fit it (sizes.rs).  Checked on the source's
     // sizes, before --fit-largest changes them.

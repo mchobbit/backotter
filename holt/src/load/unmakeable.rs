@@ -220,15 +220,13 @@ fn is_elsewhere(fam: Family, n: &str) -> bool {
             "ada", "da", "nda", "nvd", "vtbd", "xbd", "mmcsd", "sdda", "aacd", "amrd", "idad",
             "ipsd", "mfid", "mfisyspd", "mlxd", "twed", "cd", "fd", "md",
         ],
-        Family::DragonFly => &[
-            "ad", "da", "nvme", "vbd", "vkd", "mmcsd", "aacd", "amrd", "idad", "ipsd", "mfid",
-            "mlxd", "twed", "acd", "cd", "fd", "md",
-        ],
+        Family::DragonFly => &["acd", "cd", "fd", "md"],
         Family::NetBsd => &["wd", "sd", "ld", "xbd", "cd", "fd", "md"],
         Family::OpenBsd => &["sd", "wd", "cd", "fd", "rd"],
         _ => &[],
     };
     drives.contains(&driver(n))
+        || (fam == Family::DragonFly && crate::other::dfly::DISK_DRIVERS.contains(&driver(n)))
         || matches!(driver(n), "fuse" | "puffs")
         || n.starts_with("zvol/")
         || n.starts_with("ramdisk/")

@@ -752,70 +752,45 @@ fn check_volumes(
 fn lvm_id(facts: &Facts, name: &str) -> String {
     const LETTERS: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let hex = made_hex(facts, name);
-    let byte = |i: usize| usize::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0);
-    let mut id = String::new();
-    for i in 0..32 {
-        if matches!(i, 6 | 10 | 14 | 18 | 22 | 26) {
-            id.push('-');
-        }
-        id.push(char::from(LETTERS[byte(i) % LETTERS.len()]));
-    }
-    id
+    let mut letters = (0..hex.len()).step_by(2).map(|i| {
+        let byte = usize::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
+        char::from(LETTERS[byte % LETTERS.len()])
+    });
+    let parts = [6, 4, 4, 4, 4, 4, 6].map(|n| letters.by_ref().take(n).collect::<String>());
+    parts.join("-")
 }
+
+/// Where a new id is, below its group, and what it is told of with: whose it
+/// is, and the id.
+type NewId = (String, String);
+
+/// Where the first extent of a new PV is: LVM's usual.
+const FIRST_EXTENT: u64 = 1 << 20;
 
 /// The group without a file: what `vgcreate` and `lvcreate` would make of the
 /// names and sizes that are known.
 fn made_up(work: &mut Work<'_>, g: &Group<'_>) -> Result<(Value, Vec<Volume>), Refusal> {
+    // autorewritten
     let facts = work.facts;
     let extent = g.commands.and_then(|c| c.extent_bytes);
     let extent = extent.filter(|e| extent_size(*e)).unwrap_or(4 << 20);
-    let (mut pvs, mut free) = (Vec::new(), Vec::new());
-    // The new ids: where each is below the group, and how it is named.
-    let group_id = lvm_id(facts, &g.name);
-    let mut ids = vec![("id".to_string(), format!("{} {group_id}", g.name))];
-    for (n, device) in g.pvs.iter().enumerate() {
-        let (i, j) = work
-            .part(device)
-            .ok_or_else(|| whole_disk(device, &g.name))?;
-        let disk = &work.disks[i];
-        let bytes = disk.parts[j].sectors.saturating_mul(disk.sector);
-        let count = bytes.saturating_sub(1 << 20) / extent;
-        let row = rows(facts)
-            .iter()
-            .find(|r| is_pv(r) && r.device[5..] == **device);
-        let id = row.and_then(|r| r.id.clone()).filter(|id| is_lvm_id(id));
-        let name = format!("pv{n}");
-        let id = id.unwrap_or_else(|| {
-            let id = lvm_id(facts, &format!("{}/{device}", g.name));
-            ids.push((format!("physical_volumes/{n}/id"), format!("{device} {id}")));
-            id
-        });
-        pvs.push(
-            Obj::new()
-                .set("name", name.as_str())
-                .set("id", id)
-                .set("device_hint", format!("/dev/{device}"))
-                .set("device", device.as_str())
-                .set("dev_size_bytes", bytes)
-                .set("pe_start_bytes", 1u64 << 20)
-                .set("pe_count", count)
-                .set("status", vec!["ALLOCATABLE"]),
-        );
-        free.push((name, device.clone(), 0, count));
-    }
-    let all: u64 = free.iter().map(|f| f.3).fold(0, u64::saturating_add);
+    let id = lvm_id(facts, &g.name);
+    let mut ids: Vec<NewId> = vec![("id".into(), format!("{} {id}", g.name))];
+    let (pvs, mut free) = made_pvs(work, g, extent, &mut ids)?;
+
+    let all = free
+        .iter()
+        .fold(0, |sum: u64, f| sum.saturating_add(f.extents));
     let (mut lvs, mut volumes) = (Vec::new(), Vec::new());
     for (lv, count) in sizes(work, g, extent, all) {
-        let (segments, runs) = lay(&mut free, count).ok_or_else(|| {
-            Refusal::new(
-                "records_disagree",
-                format!(
-                    "the volumes of {} are bigger than its disks: {lv} needs {count} extents of \
-                     {extent} bytes, and the group has {all}",
-                    g.name
-                ),
-            )
-        })?;
+        let Some((segments, runs)) = lay(&mut free, count) else {
+            let text = format!(
+                "the volumes of {} are bigger than its disks: {lv} needs {count} extents of \
+                 {extent} bytes, and the group has {all}",
+                g.name
+            );
+            return Err(Refusal::new("records_disagree", text));
+        };
         let bytes = count.saturating_mul(extent);
         let id = lvm_id(facts, &format!("{}/{lv}", g.name));
         let at = format!("logical_volumes/{}/id", lvs.len());
@@ -838,9 +813,10 @@ fn made_up(work: &mut Work<'_>, g: &Group<'_>) -> Result<(Value, Vec<Volume>), R
             runs,
         });
     }
+    guesses(work, &g.name, extent, (&volumes, &free), &ids);
     let value = Obj::new()
         .set("name", g.name.as_str())
-        .set("id", group_id)
+        .set("id", id)
         .set("seqno", 1u64)
         .set("format", "lvm2")
         .set("status", vec!["RESIZEABLE", "READ", "WRITE"])
@@ -854,53 +830,101 @@ fn made_up(work: &mut Work<'_>, g: &Group<'_>) -> Result<(Value, Vec<Volume>), R
         .set("creation_host", "bko-mondo")
         .set("creation_time", 0u64)
         .build();
-    let room: Vec<String> = free
-        .iter()
-        .map(|(_, device, _, all)| format!("{device} holds {all} extents, from 1 MiB on"))
-        .collect();
-    guesses(work, &g.name, (&volumes, &room.join(", ")), extent, &ids);
     Ok((value, volumes))
 }
 
-/// What of GROUP is a guess: how VOLUMES lie, in extents of EXTENT bytes, for
-/// which there is ROOM, and IDS, each with its place below the group.
+/// A new PV while volumes are laid on it.
+struct Free {
+    /// `pv0`.
+    name: String,
+    device: String,
+    /// The first extent that is free, as are all after it.
+    next: u64,
+    /// How many it has.
+    extents: u64,
+}
+
+/// The PVs of G as `pvcreate` would make them.  An id that the mountlist has
+/// stays; each new one is added to IDS.
+fn made_pvs(
+    work: &Work<'_>,
+    g: &Group<'_>,
+    extent: u64,
+    ids: &mut Vec<NewId>,
+) -> Result<(Vec<Obj>, Vec<Free>), Refusal> {
+    // autorewritten
+    let (mut pvs, mut free) = (Vec::new(), Vec::new());
+    for (n, device) in g.pvs.iter().enumerate() {
+        let part = work.part(device);
+        let (i, j) = part.ok_or_else(|| whole_disk(device, &g.name))?;
+        let disk = &work.disks[i];
+        let bytes = disk.parts[j].sectors.saturating_mul(disk.sector);
+        let extents = bytes.saturating_sub(FIRST_EXTENT) / extent;
+        let path = format!("/dev/{device}");
+        let mut rows = rows(work.facts).iter();
+        let row = rows.find(|r| is_pv(r) && r.device == path);
+        let old = row.and_then(|r| r.id.clone()).filter(|id| is_lvm_id(id));
+        let id = old.unwrap_or_else(|| {
+            let id = lvm_id(work.facts, &format!("{}/{device}", g.name));
+            ids.push((format!("physical_volumes/{n}/id"), format!("{device} {id}")));
+            id
+        });
+        let name = format!("pv{n}");
+        pvs.push(
+            Obj::new()
+                .set("name", name.as_str())
+                .set("id", id)
+                .set("device_hint", path)
+                .set("device", device.as_str())
+                .set("dev_size_bytes", bytes)
+                .set("pe_start_bytes", FIRST_EXTENT)
+                .set("pe_count", extents)
+                .set("status", vec!["ALLOCATABLE"]),
+        );
+        free.push(Free {
+            name,
+            device: device.clone(),
+            next: 0,
+            extents,
+        });
+    }
+    Ok((pvs, free))
+}
+
+/// What of GROUP is a guess: how VOLUMES lie on PVS, in extents of EXTENT
+/// bytes, and IDS.
 fn guesses(
     work: &mut Work<'_>,
     group: &str,
-    (volumes, room): (&[Volume], &str),
     extent: u64,
-    ids: &[(String, String)],
+    (volumes, pvs): (&[Volume], &[Free]),
+    ids: &[NewId],
 ) {
+    // autorewritten
     let at = format!("/storage/lvm/volume_groups/{}", work.volumes.groups.len());
     let why = format!("the backup has no /etc/lvm/backup/{group} that can be read");
+
+    let room = |f: &Free| format!("{} holds {} extents, from 1 MiB on", f.device, f.extents);
+    let room: Vec<String> = pvs.iter().map(room).collect();
+    let change = |v: &Volume| format!("{group}/{}.extents={}", v.lv, v.bytes / extent);
     let words = Words {
         what: format!(
             "the volumes of {group} lie one after the other, with the sizes that are known, in \
-             extents of {}: {}.  {room}",
+             extents of {}: {}.  {}",
             size(extent),
-            listing(volumes, extent)
+            listing(volumes, extent),
+            room.join(", ")
         ),
         why: why.clone(),
         risk: "a volume may be too small for its files, and stripes are gone".into(),
-        change: volumes
-            .iter()
-            .map(|v| format!("{group}/{}.extents={}", v.lv, v.bytes / extent.max(1)))
-            .collect(),
+        change: volumes.iter().map(change).collect(),
         ..Words::default()
     };
+    let paths = ["physical_volumes", "logical_volumes"].map(|k| format!("{at}/{k}"));
     let from = (Whence::Derived, "the mountlist and the log");
-    let paths = vec![
-        format!("{at}/physical_volumes"),
-        format!("{at}/logical_volumes"),
-    ];
-    work.marks.guess("lvm_layout", paths, from, words);
-    let named: Vec<&str> = ids.iter().map(|(_, name)| name.as_str()).collect();
-    let mut paths: Vec<String> = ids.iter().map(|(p, _)| format!("{at}/{p}")).collect();
-    let lvs = (0..volumes.len()).map(|k| format!("{at}/logical_volumes/{k}"));
-    for of in lvs.chain([at.clone()]) {
-        paths.extend(["creation_host", "creation_time"].map(|k| format!("{of}/{k}")));
-    }
-    paths.push(format!("{at}/seqno"));
+    work.marks.guess("lvm_layout", paths.into(), from, words);
+
+    let named: Vec<&str> = ids.iter().map(|(_, named)| named.as_str()).collect();
     let words = Words {
         what: format!(
             "new LVM ids: {}.  LVM will show {group} and its volumes as made by bko-mondo at the \
@@ -911,101 +935,105 @@ fn guesses(
         risk: "what names one of the old ids doesn't find it".into(),
         ..Words::default()
     };
-    work.marks
-        .guess("lvm_uuids", paths, (Whence::Derived, MADE_UP), words);
+    let mut paths: Vec<String> = ids.iter().map(|(id, _)| format!("{at}/{id}")).collect();
+    let lvs = (0..volumes.len()).map(|k| format!("{at}/logical_volumes/{k}"));
+    for made in lvs.chain([at.clone()]) {
+        paths.extend(["creation_host", "creation_time"].map(|k| format!("{made}/{k}")));
+    }
+    paths.push(format!("{at}/seqno"));
+    let from = (Whence::Derived, MADE_UP);
+    work.marks.guess("lvm_uuids", paths, from, words);
 }
 
-/// The LVs of G and their extents; one without a size is asked for.
+/// The LVs of G and their extents, of ALL it has; one without a size is asked
+/// for.
 fn sizes(work: &mut Work<'_>, g: &Group<'_>, extent: u64, all: u64) -> Vec<(String, u64)> {
+    // autorewritten
     let facts = work.facts;
-    let mut names: Vec<String> = Vec::new();
-    let mut add = |n: &str| {
-        if lvm_name(n) && !names.iter().any(|o| o == n) {
-            names.push(n.into());
-        }
-    };
-    let mine = |v: &&LvmVolume| v.group == g.name;
-    listed(facts).iter().filter(mine).for_each(|v| add(&v.name));
-    let rows = lv_rows(facts).filter(|(vg, _)| *vg == g.name);
-    rows.for_each(|(_, lv)| add(&lv));
-    let seen = seen(facts);
-    let seen_lvs = seen
-        .keys()
-        .filter_map(|dm| undo(dm))
-        .filter(|(vg, _)| *vg == g.name);
-    seen_lvs.for_each(|(_, lv)| add(&lv));
-
-    let (mut out, mut missing) = (Vec::new(), Vec::new());
-    for lv in names {
-        let command = listed(facts).iter().filter(mine).find(|v| v.name == lv);
-        let by_log = seen.get(&dm_name(&g.name, &lv)).map(|b| b.div_ceil(extent));
-        let known = by_log.or(match command.and_then(|v| v.size) {
-            Some(LvmSize::Extents(n)) => Some(n),
+    let (log, group) = (seen(facts), work.volumes.groups.len());
+    let mut lvs = Vec::new();
+    for (k, lv) in lv_names(facts, &g.name, &log).into_iter().enumerate() {
+        let mut commands = listed(facts).iter();
+        let command = commands.find(|v| v.group == g.name && v.name == lv);
+        let told = command.and_then(|v| v.size);
+        let known = match (log.get(&dm_name(&g.name, &lv)), told) {
+            (Some(bytes), _) => Some(bytes.div_ceil(extent)),
+            (None, Some(LvmSize::Extents(n))) => Some(n),
             _ => None,
-        });
+        };
         let known = known.filter(|n| *n > 0);
+
         let name = format!("{}/{lv}.extents", g.name);
+        // Asked for also where it is known: else it would be refused as an
+        // answer to nothing.
         let given = work.asked.number(&name);
         if let Some(n) = given {
-            let backup = known.map(|k| k.to_string());
-            let backup = backup.as_deref().map(|b| (b, "the log"));
-            let group = work.volumes.groups.len();
-            let at = format!(
-                "/storage/lvm/volume_groups/{group}/logical_volumes/{}",
-                out.len()
-            );
-            work.marks
-                .answered(&name, format!("{at}/size_bytes"), &n.to_string(), backup);
+            let at = format!("/storage/lvm/volume_groups/{group}/logical_volumes/{k}/size_bytes");
+            let known = known.map(|n| n.to_string());
+            let backup = known.as_deref().map(|n| (n, "the log"));
+            work.marks.answered(&name, at, &n.to_string(), backup);
         }
-        let n = given.or(known).unwrap_or_else(|| {
+        let count = given.or(known);
+        if count.is_none() {
             let (mut about, mut offer) = (String::new(), None);
-            if let Some(LvmSize::Percent(p)) = command.and_then(|v| v.size) {
+            if let Some(LvmSize::Percent(p)) = told {
                 about = format!(", only that it had {p}% of the group's {all}");
                 // Rounded down there, so one more is enough.
                 offer = Some((all.saturating_mul(u64::from(p) + 1) / 100).to_string());
             }
-            let why = format!(
-                "how many extents of {extent} bytes {}/{lv} had{about}",
-                g.name
-            );
+            let vg = &g.name;
+            let why = format!("how many extents of {extent} bytes {vg}/{lv} had{about}");
             work.marks.need(name, why, offer);
-            missing.push(out.len());
-            0
-        });
-        out.push((lv, n));
+        }
+        lvs.push((lv, count));
     }
     // While they are asked for, a share of what is free: the rest must not
     // fail for want of them, so that all is asked for at once.
-    let known = out.iter().map(|(_, n)| *n).fold(0, u64::saturating_add);
-    let share = u64::try_from(missing.len()).unwrap_or(1).max(1);
-    let share = (all.saturating_sub(known) / share).max(1);
-    for i in missing {
-        out[i].1 = share;
-    }
-    out
+    let counts = lvs.iter().filter_map(|(_, count)| *count);
+    let left = all.saturating_sub(counts.fold(0, u64::saturating_add));
+    let missing = lvs.iter().filter(|(_, count)| count.is_none()).count() as u64;
+    let share = (left / missing.max(1)).max(1);
+    lvs.into_iter()
+        .map(|(lv, count)| (lv, count.unwrap_or(share)))
+        .collect()
+}
+
+/// The names of GROUP's LVs, each once: those of the commands, then the
+/// mountlist's, then those `seen` in the LOG.
+fn lv_names(facts: &Facts, group: &str, log: &BTreeMap<String, u64>) -> Vec<String> {
+    // autorewritten
+    let by_commands = listed(facts).iter().filter(|v| v.group == group);
+    let by_log = log.keys().filter_map(|dm| undo(dm));
+    let others = lv_rows(facts).chain(by_log).filter(|(vg, _)| vg == group);
+    let all = by_commands
+        .map(|v| v.name.clone())
+        .chain(others.map(|(_, lv)| lv));
+    let mut once = BTreeSet::new();
+    all.filter(|lv| lvm_name(lv) && once.insert(lv.clone()))
+        .collect()
 }
 
 /// COUNT extents from the free ones: a segment for each PV they are on.
-fn lay(free: &mut [(String, String, u64, u64)], count: u64) -> Option<(Vec<Obj>, Vec<Run>)> {
+/// `None`: there aren't as many.
+fn lay(free: &mut [Free], count: u64) -> Option<(Vec<Obj>, Vec<Run>)> {
+    // autorewritten
     let (mut segments, mut runs, mut done) = (Vec::new(), Vec::new(), 0);
-    for (pv, device, next, all) in free {
-        let n = (count - done).min(*all - *next);
+    for pv in free {
+        let n = (count - done).min(pv.extents - pv.next);
         if n == 0 {
             continue;
         }
+        let stripe = vec![pv.name.as_str().into(), pv.next.into()];
         segments.push(
             Obj::new()
                 .set("start_extent", done)
                 .set("extent_count", n)
                 .set("type", "striped")
                 .set("stripe_count", 1u64)
-                .set(
-                    "stripes",
-                    Value::Arr(vec![pv.as_str().into(), (*next).into()]),
-                ),
+                .set("stripes", Value::Arr(stripe)),
         );
-        runs.push((device.clone(), *next, n));
-        *next += n;
+        runs.push((pv.device.clone(), pv.next, n));
+        pv.next += n;
         done += n;
     }
     (done == count).then_some((segments, runs))

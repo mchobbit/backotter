@@ -76,12 +76,21 @@ impl Default for LineBuf {
 
 impl LineBuf {
     pub fn new() -> LineBuf {
-        LineBuf { buf: Box::new([0; IN_MAX]), len: 0, scanned: 0, skipping: false }
+        LineBuf {
+            buf: Box::new([0; IN_MAX]),
+            len: 0,
+            scanned: 0,
+            skipping: false,
+        }
     }
 
     /// A whole line waiting, if one is.
     pub fn line(&mut self) -> Option<Line> {
-        match self.buf[self.scanned..self.len].iter().position(|&b| b == b'\n') {
+        // autoreviewed: original kept
+        match self.buf[self.scanned..self.len]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
             Some(p) => {
                 let i = self.scanned + p;
                 self.scanned = 0;
@@ -170,6 +179,7 @@ pub struct FdWire {
 impl FdWire {
     /// The protocol moved off fds 0 and 1 (see the module's comment).
     pub fn take_std() -> io::Result<FdWire> {
+        // autoreviewed: original kept
         // try_clone_to_owned is fcntl(F_DUPFD_CLOEXEC): no child gets them.
         let inp = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
@@ -177,7 +187,11 @@ impl FdWire {
         let null = File::open("/dev/null")?;
         ffi::dup_onto(null.as_raw_fd(), 0)?;
         ffi::dup_onto(2, 1)?;
-        Ok(FdWire { inp, out, start: Instant::now() })
+        Ok(FdWire {
+            inp,
+            out,
+            start: Instant::now(),
+        })
     }
 }
 
@@ -185,7 +199,11 @@ impl FdWire {
 impl FdWire {
     /// Two ends of the tests' own.
     fn of(inp: File, out: File) -> FdWire {
-        FdWire { inp, out, start: Instant::now() }
+        FdWire {
+            inp,
+            out,
+            start: Instant::now(),
+        }
     }
 }
 
@@ -194,6 +212,7 @@ const POLL_SLICE_MS: u64 = 1000;
 
 impl Wire for FdWire {
     fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got {
+        // autoreviewed: original kept
         let until = wait_ms.map(|w| self.now_ms().saturating_add(w));
         loop {
             if ffi::signal_pending() {
@@ -281,7 +300,17 @@ pub(crate) mod fake {
 
     impl Default for Fake {
         fn default() -> Self {
-            Fake { inbox: VecDeque::new(), sent: Vec::new(), notes: Vec::new(), now: 0, peer: None, writes_left: None, waits: Vec::new(), chunk: usize::MAX }
+            // autoreviewed: original kept
+            Fake {
+                inbox: VecDeque::new(),
+                sent: Vec::new(),
+                notes: Vec::new(),
+                now: 0,
+                peer: None,
+                writes_left: None,
+                waits: Vec::new(),
+                chunk: usize::MAX,
+            }
         }
     }
 
@@ -301,12 +330,16 @@ pub(crate) mod fake {
 
         /// The `type` of each message written.
         pub fn types(&self) -> Vec<String> {
-            self.messages().iter().map(|m| m.get_str("type").unwrap_or("").to_string()).collect()
+            self.messages()
+                .iter()
+                .map(|m| m.get_str("type").unwrap_or("").to_string())
+                .collect()
         }
     }
 
     impl Wire for Fake {
         fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got {
+            // autoreviewed: original kept
             self.waits.push(wait_ms);
             loop {
                 match self.inbox.pop_front() {
@@ -349,6 +382,7 @@ pub(crate) mod fake {
         }
 
         fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+            // autoreviewed: original kept
             if let Some(n) = &mut self.writes_left {
                 if *n == 0 {
                     return Err(io::Error::from(io::ErrorKind::BrokenPipe));
@@ -385,7 +419,11 @@ mod tests {
 
     #[test]
     fn lines_come_whole_across_reads_and_are_wiped() {
-        let mut w = Fake { chunk: 3, ..Fake::default() };
+        // autoreviewed: original kept
+        let mut w = Fake {
+            chunk: 3,
+            ..Fake::default()
+        };
         w.inbox.push_back(In::Bytes(b"ab\ncdefg\nh".to_vec()));
         let mut b = LineBuf::new();
         let mut got = Vec::new();
@@ -411,6 +449,7 @@ mod tests {
 
     #[test]
     fn a_line_too_long_is_dropped_to_its_newline() {
+        // autoreviewed: original kept
         let mut w = Fake::default();
         let mut long = vec![b'x'; IN_MAX + 10];
         long.extend_from_slice(b"\nok\n");
@@ -451,12 +490,16 @@ mod tests {
     /// GUI's reading end is gone.
     #[test]
     fn an_fd_wire_reads_data_times_out_and_sees_eof() {
+        // autoreviewed: original kept
         use std::io::{Read as _, Write as _};
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
         let (ours_in, mut gui_out) = UnixStream::pair().unwrap();
         let (ours_out, mut gui_in) = UnixStream::pair().unwrap();
-        let mut w = FdWire::of(File::from(OwnedFd::from(ours_in)), File::from(OwnedFd::from(ours_out)));
+        let mut w = FdWire::of(
+            File::from(OwnedFd::from(ours_in)),
+            File::from(OwnedFd::from(ours_out)),
+        );
         let mut buf = [0u8; 16];
         let t0 = w.now_ms();
         assert_eq!(w.read(&mut buf, Some(30)), Got::Timeout);

@@ -171,28 +171,38 @@ fn shown(gpt: bool, start: u64, sectors: u64, flag: bool, end: u64) -> bool {
 /// (`ep_scan_partition`, KPartition.cpp's `GetFileName`).  None when Haiku
 /// makes none of it.
 fn leaf(entries: &[Entry], n: u32) -> Option<String> {
-    let p = entries.iter().find(|e| e.number == n && e.shown)?;
+    // autorewritten
+    let entry = entries.iter().find(|e| e.number == n && e.shown)?;
     let before = entries.iter().filter(|e| e.number < n && e.shown);
-    if !p.logical {
+    if !entry.logical {
         return Some(before.filter(|e| !e.logical).count().to_string());
     }
-    // The extended partition E is in: the last to start before it.
-    let extended = |e: &Entry| {
-        entries
-            .iter()
-            .filter(|x| x.extended && !x.logical && x.start < e.start)
-            .max_by_key(|x| x.start)
-            .map(|x| x.number)
-    };
-    let of = extended(p)?;
-    let i = before
-        .filter(|e| e.logical && extended(e) == Some(of))
+    let parent = extended_around(entries, entry)?;
+    let index = before
+        .filter(|e| e.logical && extended_around(entries, e) == Some(parent))
         .count();
-    Some(format!("{}_{i}", leaf(entries, of)?))
+    Some(format!("{}_{index}", leaf(entries, parent)?))
+}
+
+/// The number of the extended partition that LOGICAL is in: the last to start
+/// before it.
+fn extended_around(entries: &[Entry], logical: &Entry) -> Option<u32> {
+    entries
+        .iter()
+        .filter(|e| e.extended && !e.logical && e.start < logical.start)
+        .max_by_key(|e| e.start)
+        .map(|e| e.number)
+}
+
+/// `leaf`, or `part1` for an entry Haiku makes no partition of, which no node
+/// is called.
+fn leaf_or_part(entries: &[Entry], n: u32) -> String {
+    leaf(entries, n).unwrap_or_else(|| format!("part{n}"))
 }
 
 /// T's entries, of disk `d`.
 fn table_entries(d: &RawDisk, t: &Table) -> Vec<Entry> {
+    // autorewritten
     let end = d.size / d.sector.max(1);
     match t {
         Table::Gpt { .. } => t
@@ -206,22 +216,18 @@ fn table_entries(d: &RawDisk, t: &Table) -> Vec<Entry> {
                 shown: shown(true, start, sectors, true, end),
             })
             .collect(),
-        Table::Mbr(m) => m
+        Table::Mbr(mbr) => mbr
             .parts
             .iter()
-            .map(|p| Entry {
-                number: p.number,
-                start: p.start,
-                extended: p.is_extended(),
-                logical: p.logical,
-                shown: p.logical
-                    || shown(
-                        false,
-                        p.start,
-                        p.sectors,
-                        matches!(p.boot_flag, 0 | 0x80),
-                        end,
-                    ),
+            .map(|p| {
+                let flag = matches!(p.boot_flag, 0 | 0x80);
+                Entry {
+                    number: p.number,
+                    start: p.start,
+                    extended: p.is_extended(),
+                    logical: p.logical,
+                    shown: p.logical || shown(false, p.start, p.sectors, flag, end),
+                }
             })
             .collect(),
     }
@@ -229,6 +235,7 @@ fn table_entries(d: &RawDisk, t: &Table) -> Vec<Entry> {
 
 /// A dump's entries, of its disk `d`, each primary one SHOWN or not.
 fn layout_entries(d: &Disk, shown: impl Fn(&Part) -> bool) -> Vec<Entry> {
+    // autorewritten
     d.parts
         .iter()
         .map(|p| Entry {
@@ -245,17 +252,13 @@ fn layout_entries(d: &Disk, shown: impl Fn(&Part) -> bool) -> Vec<Entry> {
 /// scan name it: as df's device for it is (`dev_name`), or, when Haiku makes
 /// no partition of it, `scsi_2_0_0_part1`, which no device is.
 pub fn part_name(d: &RawDisk, n: u32, t: &Table) -> String {
-    let leaf = leaf(&table_entries(d, t), n).unwrap_or_else(|| format!("part{n}"));
-    format!("{}_{leaf}", d.name)
+    format!("{}_{}", d.name, leaf_or_part(&table_entries(d, t), n))
 }
 
 /// Partition `n`'s node (the table's number) on disk `d`, if it has one.
 pub fn part_path(d: &RawDisk, n: u32, t: &Table) -> Option<String> {
-    Some(format!(
-        "{}/{}",
-        dir_of(&d.name),
-        leaf(&table_entries(d, t), n)?
-    ))
+    let leaf = leaf(&table_entries(d, t), n)?;
+    Some(format!("{}/{leaf}", dir_of(&d.name)))
 }
 
 /// The node of partition `n` of the dump's disk `d` on its target `t`, by the
@@ -263,8 +266,8 @@ pub fn part_path(d: &RawDisk, n: u32, t: &Table) -> Option<String> {
 /// writes it with a boot flag it takes.  A table that a run leaves as it is
 /// is the same (load/target.rs `kept_table_problems`).
 pub fn target_path(d: &Disk, t: &str, n: u32) -> String {
-    let node = leaf(&layout_entries(d, |_| true), n).unwrap_or_else(|| format!("part{n}"));
-    format!("{}/{node}", dir_of(t))
+    let entries = layout_entries(d, |_| true);
+    format!("{}/{}", dir_of(t), leaf_or_part(&entries, n))
 }
 
 /// Whether an older bko-holt misnumbered the partitions of disk `d` of the

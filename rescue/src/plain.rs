@@ -77,7 +77,56 @@ impl Default for StdLine {
 
 impl StdLine {
     pub fn new() -> StdLine {
-        StdLine { input: ffi::stdin_file(), start: Instant::now(), quiet: None }
+        StdLine {
+            input: ffi::stdin_file(),
+            start: Instant::now(),
+            quiet: None,
+        }
+    }
+
+    /// Wait in poll a second at a time, never in read, which glibc's
+    /// signal() (SA_RESTART) would restart after a caught signal.  A
+    /// caught signal waiting is `Byte::Signal`: with echo off the caller
+    /// turns echo back on, and then the signal ends the program
+    /// (`tty::Quiet`); the demo's restore page catches them while the
+    /// fake runs, and cleans up first.  With no handler, nothing is ever
+    /// pending: the signal has ended the program already.
+    fn read_polled(&mut self, timeout_ms: Option<u64>) -> io::Result<Byte> {
+        // autorewritten
+        let start = self.now_ms();
+        loop {
+            if ffi::signal_pending() {
+                return Ok(Byte::Signal);
+            }
+            let left = match timeout_ms {
+                Some(t) => t.saturating_sub(self.now_ms().saturating_sub(start)),
+                None => u64::MAX,
+            };
+            if left == 0 {
+                return Ok(Byte::Timeout);
+            }
+            match ffi::poll_in(0, left.min(1000) as i32) {
+                Ok(true) => return self.read_byte(),
+                Ok(false) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn read_byte(&mut self) -> io::Result<Byte> {
+        // autorewritten
+        let mut b = [0];
+        loop {
+            match self.input.read(&mut b) {
+                Ok(0) => return Ok(Byte::Eof),
+                Ok(_) => return Ok(Byte::Got(b[0])),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // EIO: the terminal went away.
+                Err(e) if e.raw_os_error() == Some(5) => return Ok(Byte::Eof),
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -104,54 +153,6 @@ impl Line for StdLine {
 
     fn now_ms(&mut self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-}
-
-impl StdLine {
-    /// Wait in poll a second at a time, never in read, which glibc's
-    /// signal() (SA_RESTART) would restart after a caught signal.  A
-    /// caught signal waiting is `Byte::Signal`: with echo off the caller
-    /// turns echo back on, and then the signal ends the program
-    /// (`tty::Quiet`); the demo's restore page catches them while the
-    /// fake runs, and cleans up first.  With no handler, nothing is ever
-    /// pending: the signal has ended the program already.
-    fn read_polled(&mut self, timeout_ms: Option<u64>) -> io::Result<Byte> {
-        let start = self.now_ms();
-        loop {
-            if ffi::signal_pending() {
-                return Ok(Byte::Signal);
-            }
-            let wait = match timeout_ms {
-                Some(t) => {
-                    let gone = self.now_ms().saturating_sub(start);
-                    if gone >= t {
-                        return Ok(Byte::Timeout);
-                    }
-                    (t - gone).min(1000)
-                }
-                None => 1000,
-            };
-            match ffi::poll_in(0, i32::try_from(wait).unwrap_or(1000)) {
-                Ok(true) => return self.read_byte(),
-                Ok(false) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn read_byte(&mut self) -> io::Result<Byte> {
-        let mut b = [0u8; 1];
-        loop {
-            return match self.input.read(&mut b) {
-                Ok(0) => Ok(Byte::Eof),
-                Ok(_) => Ok(Byte::Got(b[0])),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                // EIO: the terminal went away.
-                Err(e) if e.raw_os_error() == Some(5) => Ok(Byte::Eof),
-                Err(e) => Err(e),
-            };
-        }
     }
 }
 
@@ -208,7 +209,11 @@ fn letters(buttons: &[Button], taken: &[char]) -> Vec<Opt> {
         let key = match fixed {
             Some(k) if b.key.is_some() || !used.contains(&k) => k,
             _ => {
-                let from_label = b.label.chars().map(|c| c.to_ascii_lowercase()).filter(|c| c.is_ascii_lowercase());
+                let from_label = b
+                    .label
+                    .chars()
+                    .map(|c| c.to_ascii_lowercase())
+                    .filter(|c| c.is_ascii_lowercase());
                 match from_label.chain('a'..='z').find(|c| !used.contains(c)) {
                     Some(k) => k,
                     None => continue,
@@ -216,7 +221,11 @@ fn letters(buttons: &[Button], taken: &[char]) -> Vec<Opt> {
             }
         };
         used.push(key);
-        v.push(Opt { key, label: lower_first(&b.label), act: b.act });
+        v.push(Opt {
+            key,
+            label: lower_first(&b.label),
+            act: b.act,
+        });
     }
     v
 }
@@ -229,7 +238,10 @@ fn lower_first(c: &Clean) -> Clean {
         return c.clone();
     }
     let mut cs = l.chars();
-    let first: String = cs.next().map(|c| c.to_lowercase().collect()).unwrap_or_default();
+    let first: String = cs
+        .next()
+        .map(|c| c.to_lowercase().collect())
+        .unwrap_or_default();
     Clean::line(&(first + cs.as_str()), l.len() + 4)
 }
 
@@ -237,7 +249,15 @@ impl<L: Line> Plain<L> {
     /// `lines` is the profile's: UTF-8 shows the letters `Clean` keeps,
     /// anything else shows them as `?`.
     pub fn new(line: L, lines: Lines) -> Plain<L> {
-        Plain { line, lines, started: false, pending: Vec::new(), overflow: false, after_cr: false, error: None }
+        Plain {
+            line,
+            lines,
+            started: false,
+            pending: Vec::new(),
+            overflow: false,
+            after_cr: false,
+            error: None,
+        }
     }
 
     pub fn line(&mut self) -> &mut L {
@@ -259,7 +279,11 @@ impl<L: Line> Plain<L> {
 
     /// One `Clean` line as this terminal shows it.
     fn shown(&self, c: &Clean) -> String {
-        let lines = if self.lines == Lines::Utf8 { Lines::Utf8 } else { Lines::Ascii };
+        let lines = if self.lines == Lines::Utf8 {
+            Lines::Utf8
+        } else {
+            Lines::Ascii
+        };
         c.chars().map(|ch| text::shown(ch, lines)).collect()
     }
 
@@ -309,7 +333,10 @@ impl<L: Line> Plain<L> {
                 if std::mem::take(&mut self.overflow) {
                     return Ok(Read::TooLong);
                 }
-                let s: String = String::from_utf8_lossy(&raw).chars().filter(|c| !c.is_control()).collect();
+                let s: String = String::from_utf8_lossy(&raw)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 return Ok(Read::Line(s));
             }
             if self.pending.len() < LINE_MAX {
@@ -329,9 +356,22 @@ impl<L: Line> Plain<L> {
     /// `choose`, with NUMBERED choices before the lettered ones, in the
     /// same flowing lines (a disk's list: `1) WDC ...   2) ...   b)
     /// back`).  An empty line is EMPTY's number when there is one.
-    fn choose_flow(&mut self, numbered: &[Clean], numbers: usize, opts: &[Opt], empty: Option<usize>) -> io::Result<Pick> {
-        let mut items: Vec<String> = numbered.iter().enumerate().map(|(i, l)| format!(" {}) {}", i + 1, self.shown(l))).collect();
-        items.extend(opts.iter().map(|o| format!(" {}) {}", o.key, self.shown(&o.label))));
+    fn choose_flow(
+        &mut self,
+        numbered: &[Clean],
+        numbers: usize,
+        opts: &[Opt],
+        empty: Option<usize>,
+    ) -> io::Result<Pick> {
+        let mut items: Vec<String> = numbered
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!(" {}) {}", i + 1, self.shown(l)))
+            .collect();
+        items.extend(
+            opts.iter()
+                .map(|o| format!(" {}) {}", o.key, self.shown(&o.label))),
+        );
         let mut line = String::from(" ");
         let mut block = String::new();
         for item in items {
@@ -396,13 +436,26 @@ impl<L: Line> Plain<L> {
     /// Text, then numbered rows among the buttons' letters in flowing
     /// lines; a blocked row says why and asks again.
     #[allow(clippy::too_many_arguments)]
-    fn flowing(&mut self, chrome: &Chrome, text: &Clean, rows: &[Clean], notice: Option<&Clean>, buttons: &[Button], empty: Option<usize>, blocked: &[(usize, Clean)]) -> io::Result<Answer<usize>> {
+    fn flowing(
+        &mut self,
+        chrome: &Chrome,
+        text: &Clean,
+        rows: &[Clean],
+        notice: Option<&Clean>,
+        buttons: &[Button],
+        empty: Option<usize>,
+        blocked: &[(usize, Clean)],
+    ) -> io::Result<Answer<usize>> {
         self.header(chrome)?;
         self.say(text)?;
         if let Some(n) = notice {
             self.say(n)?;
         }
-        let others: Vec<Button> = buttons.iter().filter(|b| b.act != Act::Ok).cloned().collect();
+        let others: Vec<Button> = buttons
+            .iter()
+            .filter(|b| b.act != Act::Ok)
+            .cloned()
+            .collect();
         let opts = letters(&others, &[]);
         let mut pick = self.choose_flow(rows, rows.len(), &opts, empty)?;
         loop {
@@ -446,7 +499,10 @@ impl<L: Line> Plain<L> {
                 match s {
                     None => return Ok(Answer::Quit),
                     Some((_, true)) => {
-                        self.out(&format!("That's longer than {} bytes: type it again.\n", crate::secret::CAP))?;
+                        self.out(&format!(
+                            "That's longer than {} bytes: type it again.\n",
+                            crate::secret::CAP
+                        ))?;
                         continue 'again;
                     }
                     Some((s, false)) if s.is_empty() && got.is_empty() && has_others => {
@@ -513,7 +569,17 @@ impl<L: Line> Plain<L> {
     fn cycle_inner(&mut self, d: &ui::Cycle) -> io::Result<Answer<Vec<usize>>> {
         self.header(&d.chrome)?;
         self.say(&d.text)?;
-        let mut choice: Vec<usize> = d.rows.iter().map(|r| if r.start < r.choices.len() { r.start } else { 0 }).collect();
+        let mut choice: Vec<usize> = d
+            .rows
+            .iter()
+            .map(|r| {
+                if r.start < r.choices.len() {
+                    r.start
+                } else {
+                    0
+                }
+            })
+            .collect();
         let opts = letters(&d.buttons, &[]);
         loop {
             let mut s = String::new();
@@ -524,7 +590,13 @@ impl<L: Line> Plain<L> {
                     _ => &d.changed,
                 };
                 let c = r.choices.get(choice[i]).cloned().unwrap_or_default();
-                s.push_str(&format!("  {}) {}{}  {}\n", i + 1, self.shown(&r.label), self.shown(&c), self.shown(state)));
+                s.push_str(&format!(
+                    "  {}) {}{}  {}\n",
+                    i + 1,
+                    self.shown(&r.label),
+                    self.shown(&c),
+                    self.shown(state)
+                ));
             }
             self.out(&s)?;
             self.say(&d.after)?;
@@ -536,8 +608,14 @@ impl<L: Line> Plain<L> {
                         continue;
                     }
                     self.say(&r.note)?;
-                    let back = [Opt { key: 'b', label: Clean::ours("back"), act: Act::Back }];
-                    if let Pick::Num(j) = self.choose_flow(&r.choices, r.choices.len(), &back, None)? {
+                    let back = [Opt {
+                        key: 'b',
+                        label: Clean::ours("back"),
+                        act: Act::Back,
+                    }];
+                    if let Pick::Num(j) =
+                        self.choose_flow(&r.choices, r.choices.len(), &back, None)?
+                    {
                         choice[i] = j;
                     }
                 }
@@ -566,7 +644,14 @@ impl<L: Line> Plain<L> {
     }
 
     /// A numbered list: rows already laid out.
-    fn list(&mut self, chrome: &Chrome, text: &Clean, rows: &[Clean], after: &Clean, buttons: &[Button]) -> io::Result<Answer<usize>> {
+    fn list(
+        &mut self,
+        chrome: &Chrome,
+        text: &Clean,
+        rows: &[Clean],
+        after: &Clean,
+        buttons: &[Button],
+    ) -> io::Result<Answer<usize>> {
         self.header(chrome)?;
         self.say(text)?;
         let mut s = String::new();
@@ -575,7 +660,11 @@ impl<L: Line> Plain<L> {
         }
         self.out(&s)?;
         self.say(after)?;
-        let others: Vec<Button> = buttons.iter().filter(|b| b.act != Act::Ok).cloned().collect();
+        let others: Vec<Button> = buttons
+            .iter()
+            .filter(|b| b.act != Act::Ok)
+            .cloned()
+            .collect();
         let opts = letters(&others, &[]);
         Ok(match self.choose(rows.len(), &opts)? {
             Pick::Num(i) => Answer::Ok(i),
@@ -587,9 +676,17 @@ impl<L: Line> Plain<L> {
     /// After an empty line where text is typed: the other choices, and
     /// `t` to type again.  None means type again.
     fn other_choices<T>(&mut self, buttons: &[Button]) -> io::Result<Option<Answer<T>>> {
-        let others: Vec<Button> = buttons.iter().filter(|b| b.act != Act::Ok).cloned().collect();
+        let others: Vec<Button> = buttons
+            .iter()
+            .filter(|b| b.act != Act::Ok)
+            .cloned()
+            .collect();
         let mut opts = letters(&others, &['t']);
-        opts.push(Opt { key: 't', label: Clean::ours("type it again"), act: Act::Ok });
+        opts.push(Opt {
+            key: 't',
+            label: Clean::ours("type it again"),
+            act: Act::Ok,
+        });
         Ok(match self.choose(0, &opts)? {
             Pick::Choice(i) if opts[i].act == Act::Ok => None,
             Pick::Choice(i) => Some(Plain::<L>::act(opts[i].act)),
@@ -612,17 +709,35 @@ impl<L: Line> Plain<L> {
         self.out(&s)?;
         self.say(&d.between)?;
         self.say(&d.after)?;
-        let others: Vec<Button> = d.buttons.iter().filter(|b| b.act != Act::Ok).cloned().collect();
-        let mut opts = vec![Opt { key: 't', label: Clean::ours("type the address"), act: Act::Other(TYPE) }];
+        let others: Vec<Button> = d
+            .buttons
+            .iter()
+            .filter(|b| b.act != Act::Ok)
+            .cloned()
+            .collect();
+        let mut opts = vec![Opt {
+            key: 't',
+            label: Clean::ours("type the address"),
+            act: Act::Other(TYPE),
+        }];
         opts.extend(letters(&others, &['t']));
         loop {
-            match self.choose_flow(&[], d.items.len(), &opts, d.chosen.filter(|&i| i < d.items.len()))? {
+            match self.choose_flow(
+                &[],
+                d.items.len(),
+                &opts,
+                d.chosen.filter(|&i| i < d.items.len()),
+            )? {
                 Pick::Num(i) => return Ok(Answer::Ok(ui::Chosen::Row(i))),
                 Pick::Choice(i) if opts[i].act == Act::Other(TYPE) => {
                     self.out("> ")?;
                     match self.read_line(None)? {
                         Read::Eof => return Ok(Answer::Quit),
-                        Read::Line(t) if !t.trim().is_empty() && t.chars().count() <= ui::INPUT_MAX => return Ok(Answer::Ok(ui::Chosen::Typed(t))),
+                        Read::Line(t)
+                            if !t.trim().is_empty() && t.chars().count() <= ui::INPUT_MAX =>
+                        {
+                            return Ok(Answer::Ok(ui::Chosen::Typed(t)));
+                        }
                         _ => {}
                     }
                 }
@@ -646,15 +761,17 @@ impl<L: Line> Plain<L> {
             match self.read_line(None)? {
                 Read::Eof => return Ok(Answer::Quit),
                 Read::Timeout => continue,
-                Read::TooLong => self.out(&format!("That's longer than {max} characters: type it again.\n"))?,
+                Read::TooLong => self.out(&format!(
+                    "That's longer than {max} characters: type it again.\n"
+                ))?,
                 Read::Line(s) if s.is_empty() && has_others => {
                     if let Some(a) = self.other_choices(&d.buttons)? {
                         return Ok(a);
                     }
                 }
-                Read::Line(s) if s.chars().count() > max => {
-                    self.out(&format!("That's longer than {max} characters: type it again.\n"))?
-                }
+                Read::Line(s) if s.chars().count() > max => self.out(&format!(
+                    "That's longer than {max} characters: type it again.\n"
+                ))?,
                 Read::Line(s) => return Ok(Answer::Ok(s)),
             }
         }
@@ -719,7 +836,10 @@ impl<L: Line> Plain<L> {
             self.out("\n")?;
             match got {
                 None => return Ok(Answer::Quit),
-                Some((_, true)) => self.out(&format!("That's longer than {} bytes: type it again.\n", crate::secret::CAP))?,
+                Some((_, true)) => self.out(&format!(
+                    "That's longer than {} bytes: type it again.\n",
+                    crate::secret::CAP
+                ))?,
                 Some((s, false)) if s.is_empty() && has_others => {
                     if let Some(a) = self.other_choices(&d.buttons)? {
                         return Ok(a);
@@ -743,11 +863,13 @@ impl<L: Line> Plain<L> {
                 match self.read_line(None)? {
                     Read::Eof => return Ok(Answer::Quit),
                     Read::Timeout => continue,
-                    _ => return Ok(if buttons.is_empty() || buttons[0].act == Act::Ok {
-                        Answer::Ok(())
-                    } else {
-                        Plain::<L>::act(buttons[0].act)
-                    }),
+                    _ => {
+                        return Ok(if buttons.is_empty() || buttons[0].act == Act::Ok {
+                            Answer::Ok(())
+                        } else {
+                            Plain::<L>::act(buttons[0].act)
+                        });
+                    }
                 }
             }
         }
@@ -759,14 +881,21 @@ impl<L: Line> Plain<L> {
         })
     }
 
-    fn progress_inner(&mut self, d: &ui::Progress, tick: &mut dyn FnMut() -> Tick) -> io::Result<Answer<()>> {
+    fn progress_inner(
+        &mut self,
+        d: &ui::Progress,
+        tick: &mut dyn FnMut() -> Tick,
+    ) -> io::Result<Answer<()>> {
         self.header(&d.chrome)?;
         self.say(&d.text)?;
         self.say(&d.after)?;
         let every: Vec<Button> = d.buttons.iter().chain(&d.hidden).cloned().collect();
         let opts = letters(&every, &[]);
         if !opts.is_empty() {
-            let keys: Vec<String> = opts.iter().map(|o| format!("{} and Enter to {}", o.key, self.shown(&o.label))).collect();
+            let keys: Vec<String> = opts
+                .iter()
+                .map(|o| format!("{} and Enter to {}", o.key, self.shown(&o.label)))
+                .collect();
             self.say(&Clean::line(&format!("Type {}.", keys.join(", or ")), 1024))?;
         }
         let mut text: Vec<Clean> = text::wrap(&d.text, WIDTH);
@@ -776,7 +905,12 @@ impl<L: Line> Plain<L> {
             let now = self.line.now_ms();
             let next_ms = match tick() {
                 Tick::Done => return Ok(Answer::Ok(())),
-                Tick::At { text: t, pct, line, next_ms } => {
+                Tick::At {
+                    text: t,
+                    pct,
+                    line,
+                    next_ms,
+                } => {
                     if let Some(t) = t {
                         let new = text::wrap(&t, WIDTH);
                         for (i, l) in new.iter().enumerate() {
@@ -789,8 +923,14 @@ impl<L: Line> Plain<L> {
                     }
                     let due = match (pct, last_pct) {
                         (_, None) => true,
-                        (Some(p), Some((q, at))) => p / 10 > q / 10 || (p != q && now >= at + PCT_EVERY_MS) || (p == 100 && q != 100),
-                        (None, Some((_, at))) => last_line.as_ref() != Some(&line) && now >= at + PCT_EVERY_MS,
+                        (Some(p), Some((q, at))) => {
+                            p / 10 > q / 10
+                                || (p != q && now >= at + PCT_EVERY_MS)
+                                || (p == 100 && q != 100)
+                        }
+                        (None, Some((_, at))) => {
+                            last_line.as_ref() != Some(&line) && now >= at + PCT_EVERY_MS
+                        }
                     };
                     if due && (pct.is_some() || !line.is_empty()) {
                         let s = match pct {
@@ -818,8 +958,13 @@ impl<L: Line> Plain<L> {
                     Read::TooLong => {}
                     Read::Line(s) => {
                         let a = s.trim().to_lowercase();
-                        if let Some(o) = opts.iter().find(|o| a.len() == 1 && a.starts_with(o.key)) {
-                            return Ok(if o.act == Act::Ok { Answer::Ok(()) } else { Plain::<L>::act(o.act) });
+                        if let Some(o) = opts.iter().find(|o| a.len() == 1 && a.starts_with(o.key))
+                        {
+                            return Ok(if o.act == Act::Ok {
+                                Answer::Ok(())
+                            } else {
+                                Plain::<L>::act(o.act)
+                            });
                         }
                     }
                 }
@@ -831,9 +976,13 @@ impl<L: Line> Plain<L> {
     /// typed again (rescue-screens.md, "Plain mode").  The words echo:
     /// they are read off paper, and shown in clear on the screen too.
     fn words_inner(&mut self, d: &ui::Words) -> io::Result<Answer<Secret>> {
-        use crate::bip39::{self, Typed, COUNT};
+        use crate::bip39::{self, COUNT, Typed};
         self.header(&d.chrome)?;
-        self.say(if d.plain.is_empty() { &d.text } else { &d.plain })?;
+        self.say(if d.plain.is_empty() {
+            &d.text
+        } else {
+            &d.plain
+        })?;
         self.say(&d.after)?;
         let has_others = d.buttons.iter().any(|b| b.act != Act::Ok);
         loop {
@@ -841,7 +990,10 @@ impl<L: Line> Plain<L> {
             let got = match self.read_secret()? {
                 None => return Ok(Answer::Quit),
                 Some((_, true)) => {
-                    self.out(&format!("That's longer than {} bytes: type it again.\n", crate::secret::CAP))?;
+                    self.out(&format!(
+                        "That's longer than {} bytes: type it again.\n",
+                        crate::secret::CAP
+                    ))?;
                     continue;
                 }
                 Some((s, false)) => s,
@@ -871,10 +1023,17 @@ impl<L: Line> Plain<L> {
                     Typed::Whole(x) | Typed::Completes(x) => full.push(x),
                     Typed::Partial => {
                         let some: Vec<&str> = bip39::starting(w).iter().take(3).copied().collect();
-                        wrong.get_or_insert(format!("Word {}, {shown}, is the start of more than one word: {}.", i + 1, some.join(", ")));
+                        wrong.get_or_insert(format!(
+                            "Word {}, {shown}, is the start of more than one word: {}.",
+                            i + 1,
+                            some.join(", ")
+                        ));
                     }
                     _ => {
-                        wrong.get_or_insert(format!("Word {}, {shown}, isn't the start of any recovery word.", i + 1));
+                        wrong.get_or_insert(format!(
+                            "Word {}, {shown}, isn't the start of any recovery word.",
+                            i + 1
+                        ));
                     }
                 }
             }
@@ -887,7 +1046,10 @@ impl<L: Line> Plain<L> {
                 continue;
             }
             if full.len() != COUNT {
-                self.out(&format!("That's {} words; the key has {COUNT}.  Type them again.\n", full.len()))?;
+                self.out(&format!(
+                    "That's {} words; the key has {COUNT}.  Type them again.\n",
+                    full.len()
+                ))?;
                 continue;
             }
             let mut s = String::from("You typed:\n");
@@ -905,10 +1067,23 @@ impl<L: Line> Plain<L> {
             crate::secret::wipe(&mut b);
             shown?;
             let mut opts = vec![
-                Opt { key: 'y', label: Clean::ours("these are right, try them"), act: Act::Ok },
-                Opt { key: 'n', label: Clean::ours("type them again"), act: Act::Other(usize::MAX) },
+                Opt {
+                    key: 'y',
+                    label: Clean::ours("these are right, try them"),
+                    act: Act::Ok,
+                },
+                Opt {
+                    key: 'n',
+                    label: Clean::ours("type them again"),
+                    act: Act::Other(usize::MAX),
+                },
             ];
-            let others: Vec<Button> = d.buttons.iter().filter(|b| b.act != Act::Ok).cloned().collect();
+            let others: Vec<Button> = d
+                .buttons
+                .iter()
+                .filter(|b| b.act != Act::Ok)
+                .cloned()
+                .collect();
             opts.extend(letters(&others, &['y', 'n']));
             match self.choose(0, &opts)? {
                 Pick::Choice(0) => {
@@ -937,10 +1112,24 @@ impl<L: Line> Ui for Plain<L> {
         let rows: Vec<Clean> = d
             .items
             .iter()
-            .map(|(t, s)| if s.is_empty() { t.clone() } else { t.join(&" ".repeat(w - t.width() + 2), s) })
+            .map(|(t, s)| {
+                if s.is_empty() {
+                    t.clone()
+                } else {
+                    t.join(&" ".repeat(w - t.width() + 2), s)
+                }
+            })
             .collect();
         if let Some(t) = &d.plain_text {
-            let r = self.flowing(&d.chrome, t, &d.plain_items, d.notice.as_ref(), &d.buttons, None, &[]);
+            let r = self.flowing(
+                &d.chrome,
+                t,
+                &d.plain_items,
+                d.notice.as_ref(),
+                &d.buttons,
+                None,
+                &[],
+            );
             return self.done(r);
         }
         let r = self.list(&d.chrome, &d.text, &rows, &d.after, &d.buttons);
@@ -949,9 +1138,21 @@ impl<L: Line> Ui for Plain<L> {
 
     fn radio(&mut self, d: &ui::Radio) -> Answer<usize> {
         if !d.plain_items.is_empty() {
-            let text = if d.after.is_empty() { d.text.clone() } else { d.text.join("\n", &d.after) };
+            let text = if d.after.is_empty() {
+                d.text.clone()
+            } else {
+                d.text.join("\n", &d.after)
+            };
             let empty = d.chosen.filter(|_| d.empty_takes);
-            let r = self.flowing(&d.chrome, &text, &d.plain_items, None, &d.buttons, empty, &d.blocked);
+            let r = self.flowing(
+                &d.chrome,
+                &text,
+                &d.plain_items,
+                None,
+                &d.buttons,
+                empty,
+                &d.blocked,
+            );
             return self.done(r);
         }
         loop {
@@ -984,8 +1185,16 @@ impl<L: Line> Ui for Plain<L> {
             self.header(&d.chrome)?;
             self.say(&d.text)?;
             let mut opts = vec![
-                Opt { key: 'y', label: lower_first(&d.yes), act: Act::Ok },
-                Opt { key: 'n', label: lower_first(&d.no), act: Act::Other(usize::MAX) },
+                Opt {
+                    key: 'y',
+                    label: lower_first(&d.yes),
+                    act: Act::Ok,
+                },
+                Opt {
+                    key: 'n',
+                    label: lower_first(&d.no),
+                    act: Act::Other(usize::MAX),
+                },
             ];
             opts.extend(letters(&d.buttons, &['y', 'n']));
             Ok(match self.choose(0, &opts)? {
@@ -1156,13 +1365,19 @@ pub(crate) mod tests {
 
     fn out(p: Plain<FakeLine>) -> String {
         let s = p.into_line().out;
-        assert!(!s.contains('\x1b') && !s.contains('\r'), "no escape sequences, nothing rewritten: {s:?}");
+        assert!(
+            !s.contains('\x1b') && !s.contains('\r'),
+            "no escape sequences, nothing rewritten: {s:?}"
+        );
         s
     }
 
     fn machines() -> Menu {
         let items = vec![
-            (o("lovelace"), o("newest backup 2026-11-04, the stick's copy is 3 days old")),
+            (
+                o("lovelace"),
+                o("newest backup 2026-11-04, the stick's copy is 3 days old"),
+            ),
             (o("babbage"), o("newest backup 2026-10-30")),
         ];
         let mut m = Menu::new(Chrome::ours("Machine", "Machine"), Clean::default(), items);
@@ -1188,15 +1403,34 @@ pub(crate) mod tests {
     /// row chosen, or `t` and the address.
     #[test]
     fn a_list_and_a_field_take_a_number_or_t_and_an_address() {
-        let mut c = ui::Choose::new(Chrome::ours("Machine", "Where is the backup?"), Clean::ours("Found:"), vec![Clean::ours("disk a"), Clean::ours("disk b")], Some(0));
+        let mut c = ui::Choose::new(
+            Chrome::ours("Machine", "Where is the backup?"),
+            Clean::ours("Found:"),
+            vec![Clean::ours("disk a"), Clean::ours("disk b")],
+            Some(0),
+        );
         c.between = Clean::ours("Or type:");
         c.buttons = vec![Button::ok(), Button::shell()];
-        assert_eq!(ui::Ui::choose(&mut plain("2\n"), &c), Answer::Ok(ui::Chosen::Row(1)));
-        assert_eq!(ui::Ui::choose(&mut plain("\n"), &c), Answer::Ok(ui::Chosen::Row(0)));
+        assert_eq!(
+            ui::Ui::choose(&mut plain("2\n"), &c),
+            Answer::Ok(ui::Chosen::Row(1))
+        );
+        assert_eq!(
+            ui::Ui::choose(&mut plain("\n"), &c),
+            Answer::Ok(ui::Chosen::Row(0))
+        );
         let mut p = plain("t\n\nt\n/srv/x\n");
-        assert_eq!(ui::Ui::choose(&mut p, &c), Answer::Ok(ui::Chosen::Typed("/srv/x".into())));
+        assert_eq!(
+            ui::Ui::choose(&mut p, &c),
+            Answer::Ok(ui::Chosen::Typed("/srv/x".into()))
+        );
         let s = out(p);
-        assert!(s.contains("  1) disk a\n  2) disk b\n") && s.contains("t) type the address") && s.contains("Choose [1-2, t, s]: "), "{s}");
+        assert!(
+            s.contains("  1) disk a\n  2) disk b\n")
+                && s.contains("t) type the address")
+                && s.contains("Choose [1-2, t, s]: "),
+            "{s}"
+        );
         assert_eq!(ui::Ui::choose(&mut plain("s\n"), &c), Answer::Shell);
     }
 
@@ -1208,7 +1442,11 @@ pub(crate) mod tests {
         assert_eq!(s.matches("Choose [1-2, b, s]: ").count(), 4);
         assert_eq!(s.matches("Type one of 1-2, b, s.").count(), 2, "{s}");
         assert_eq!(plain("s\n").menu(&machines()), Answer::Shell);
-        assert_eq!(plain("").menu(&machines()), Answer::Quit, "the end of input");
+        assert_eq!(
+            plain("").menu(&machines()),
+            Answer::Quit,
+            "the end of input"
+        );
     }
 
     #[test]
@@ -1220,8 +1458,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_radio_list_and_its_buttons() {
-        let mut r = Radio::new(Chrome::ours("Machine", "Which machine?"), o("Pick one."), vec![o("a"), o("b")], None);
-        r.buttons = vec![ui::Button::ok(), ui::Button::other("Type a location", None, 3), ui::Button::other("Keyboard", Some('k'), 4)];
+        let mut r = Radio::new(
+            Chrome::ours("Machine", "Which machine?"),
+            o("Pick one."),
+            vec![o("a"), o("b")],
+            None,
+        );
+        r.buttons = vec![
+            ui::Button::ok(),
+            ui::Button::other("Type a location", None, 3),
+            ui::Button::other("Keyboard", Some('k'), 4),
+        ];
         let mut p = plain("t\n");
         assert_eq!(p.radio(&r), Answer::Button(3));
         assert!(out(p).contains("  t) type a location   k) keyboard\nChoose [1-2, t, k]: "));
@@ -1229,11 +1476,18 @@ pub(crate) mod tests {
 
     #[test]
     fn text_is_typed_and_an_empty_line_shows_the_choices() {
-        let i = Input::new(Chrome::ours("Machine", "Where is the backup?"), o("Type the address."));
+        let i = Input::new(
+            Chrome::ours("Machine", "Where is the backup?"),
+            o("Type the address."),
+        );
         let mut p = plain("sftp://nas.local/x\n");
         assert_eq!(p.input(&i), Answer::Ok("sftp://nas.local/x".to_string()));
         let mut p = plain("\nt\nb\n\nb\n");
-        assert_eq!(p.input(&i), Answer::Ok("b".to_string()), "t types again, and b is then text");
+        assert_eq!(
+            p.input(&i),
+            Answer::Ok("b".to_string()),
+            "t types again, and b is then text"
+        );
         assert_eq!(plain("\nb\n").input(&i), Answer::Back);
         let mut short = i.clone();
         short.max = 3;
@@ -1246,7 +1500,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_password_is_read_quietly_byte_by_byte() {
-        let pw = Password::new(Chrome::ours("Repository", "The backup password"), o("Type the backup password, or press Enter alone for other choices:"));
+        let pw = Password::new(
+            Chrome::ours("Repository", "The backup password"),
+            o("Type the backup password, or press Enter alone for other choices:"),
+        );
         let mut p = plain("hunterX\x7f2\r\n");
         match p.password(&pw) {
             Answer::Ok(s) => assert_eq!(s.expose(), b"hunter2"),
@@ -1270,7 +1527,11 @@ pub(crate) mod tests {
         // An empty line: the other choices, b goes back.
         let mut p = plain("\nb\n");
         assert!(matches!(p.password(&pw), Answer::Back));
-        assert!(p.into_line().out.contains("  b) back   t) type it again\nChoose [b, t]: "));
+        assert!(
+            p.into_line()
+                .out
+                .contains("  b) back   t) type it again\nChoose [b, t]: ")
+        );
         // Too long: asked again.
         let mut p = plain(&format!("{}\nok\n", "x".repeat(crate::secret::CAP + 1)));
         match p.password(&pw) {
@@ -1291,15 +1552,24 @@ pub(crate) mod tests {
         assert_eq!(p.message(&m), Answer::Ok(()));
         assert!(out(p).ends_with("Done\nAll back.\nPress Enter to go on: "));
         let long = "x".repeat(300);
-        let v = TextView::new(Chrome::ours("Review", "Every command"), vec![o(&long), o("two")]);
+        let v = TextView::new(
+            Chrome::ours("Review", "Every command"),
+            vec![o(&long), o("two")],
+        );
         let mut p = plain("\n");
         assert_eq!(p.view(&v), Answer::Ok(()));
-        assert!(out(p).contains(&format!("{long}\ntwo\n")), "never cut in plain mode");
+        assert!(
+            out(p).contains(&format!("{long}\ntwo\n")),
+            "never cut in plain mode"
+        );
     }
 
     #[test]
     fn hostile_strings_and_ascii_locales() {
-        let m = Message::new(Chrome::ours("a", "t"), Clean::text("evil\x1b[2J\u{9b}31m and Łódź", 100));
+        let m = Message::new(
+            Chrome::ours("a", "t"),
+            Clean::text("evil\x1b[2J\u{9b}31m and Łódź", 100),
+        );
         let mut p = Plain::new(FakeLine::typed("\n"), Lines::Ascii);
         p.message(&m);
         let s = out(p);
@@ -1310,7 +1580,7 @@ pub(crate) mod tests {
     /// byte or escape out, every answer one the dialog has.
     #[test]
     fn random_input_never_gets_out() {
-        use crate::testkit::{fuzz_cases, Rng};
+        use crate::testkit::{Rng, fuzz_cases};
         let mut rng = Rng::new(0x9e37);
         let bytes: &[u8] = b"0123456789bsyntoq \n\r\x1b\x7f\x03\x15\x04\x9b\xc3\xa9[";
         for _ in 0..fuzz_cases(100_000) / 50 {
@@ -1336,9 +1606,19 @@ pub(crate) mod tests {
                 }
             }
             let f = p.into_line();
-            assert!(f.out.bytes().all(|b| b == b'\n' || (0x20..0x7f).contains(&b) || b >= 0x80), "{:?}", f.out);
+            assert!(
+                f.out
+                    .bytes()
+                    .all(|b| b == b'\n' || (0x20..0x7f).contains(&b) || b >= 0x80),
+                "{:?}",
+                f.out
+            );
             assert!(!f.out.contains('\u{9b}'));
-            assert_eq!(f.quiet.iter().filter(|&&q| q).count(), f.quiet.iter().filter(|&&q| !q).count(), "echo always back on");
+            assert_eq!(
+                f.quiet.iter().filter(|&&q| q).count(),
+                f.quiet.iter().filter(|&&q| !q).count(),
+                "echo always back on"
+            );
         }
     }
 
@@ -1363,19 +1643,34 @@ pub(crate) mod tests {
     #[test]
     fn a_signal_quits_and_drops_a_half_typed_line() {
         let mut p = Plain::new(SigLine(b"2".iter().copied().collect()), Lines::Utf8);
-        assert_eq!(p.menu(&machines()), Answer::Quit, "the 2 isn't taken as a line");
+        assert_eq!(
+            p.menu(&machines()),
+            Answer::Quit,
+            "the 2 isn't taken as a line"
+        );
         let mut p = Plain::new(SigLine(b"abc".iter().copied().collect()), Lines::Utf8);
-        assert!(matches!(p.password(&Password::new(Chrome::ours("a", "b"), o("x"))), Answer::Quit));
+        assert!(matches!(
+            p.password(&Password::new(Chrome::ours("a", "b"), o("x"))),
+            Answer::Quit
+        ));
         let mut d = Progress::new(Chrome::ours("a", "b"), o("x"));
         d.buttons = vec![ui::Button::other("Cancel", Some('c'), 1)];
-        let mut forever = || Tick::At { text: None, pct: None, line: o("running"), next_ms: 1000 };
+        let mut forever = || Tick::At {
+            text: None,
+            pct: None,
+            line: o("running"),
+            next_ms: 1000,
+        };
         let mut p = Plain::new(SigLine(b"c".iter().copied().collect()), Lines::Utf8);
         assert_eq!(p.progress(&d, &mut forever), Answer::Quit);
     }
 
     #[test]
     fn progress_is_a_line_per_stage_and_10_percent() {
-        let mut d = Progress::new(Chrome::ours("Restore", "Restore"), o("[>] Make partitions\n[ ] Copy your files back"));
+        let mut d = Progress::new(
+            Chrome::ours("Restore", "Restore"),
+            o("[>] Make partitions\n[ ] Copy your files back"),
+        );
         d.buttons = vec![ui::Button::other("Cancel", Some('c'), 1)];
         let mut n = 0u32;
         let mut tick = || {
@@ -1394,8 +1689,15 @@ pub(crate) mod tests {
         assert_eq!(p.progress(&d, &mut tick), Answer::Ok(()));
         let s = out(p);
         assert!(s.contains("Type c and Enter to cancel.\n"));
-        assert!(s.contains("[x] Make partitions\n[>] Copy your files back\n"), "{s}");
-        assert_eq!(s.matches("[ ] Copy").count(), 1, "unchanged lines aren't printed again");
+        assert!(
+            s.contains("[x] Make partitions\n[>] Copy your files back\n"),
+            "{s}"
+        );
+        assert_eq!(
+            s.matches("[ ] Copy").count(),
+            1,
+            "unchanged lines aren't printed again"
+        );
         let pct: Vec<&str> = s.lines().filter(|l| l.contains(" %")).collect();
         assert_eq!(pct.len(), 11, "0 %, then each 10 %: {pct:?}");
         assert!(pct[10].contains("100 %: of 61.2 GB"));
@@ -1406,16 +1708,33 @@ pub(crate) mod tests {
             if n > 200 {
                 Tick::Done
             } else {
-                Tick::At { text: None, pct: Some((n / 20) as u8), line: Clean::default(), next_ms: 1000 }
+                Tick::At {
+                    text: None,
+                    pct: Some((n / 20) as u8),
+                    line: Clean::default(),
+                    next_ms: 1000,
+                }
             }
         };
         let mut p = Plain::new(FakeLine::new(vec![In::Pause(10_000_000)]), Lines::Utf8);
         p.progress(&Progress::new(Chrome::ours("a", "b"), o("x")), &mut slow);
         let s = out(p);
-        assert_eq!(s.lines().filter(|l| l.ends_with(" %")).count(), 5, "at 0, 60, 120 and 180 s, and at 10 %: {s}");
+        assert_eq!(
+            s.lines().filter(|l| l.ends_with(" %")).count(),
+            5,
+            "at 0, 60, 120 and 180 s, and at 10 %: {s}"
+        );
         // A command typed while it runs.
-        let mut forever = || Tick::At { text: None, pct: None, line: o("running"), next_ms: 1000 };
-        let mut p = Plain::new(FakeLine::new(vec![In::Pause(3500), In::Bytes(b"c\n".to_vec())]), Lines::Utf8);
+        let mut forever = || Tick::At {
+            text: None,
+            pct: None,
+            line: o("running"),
+            next_ms: 1000,
+        };
+        let mut p = Plain::new(
+            FakeLine::new(vec![In::Pause(3500), In::Bytes(b"c\n".to_vec())]),
+            Lines::Utf8,
+        );
         assert_eq!(p.progress(&d, &mut forever), Answer::Button(1));
     }
 }

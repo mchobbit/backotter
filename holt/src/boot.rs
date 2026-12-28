@@ -526,18 +526,25 @@ pub(crate) fn esp_inventory(sys: &Sys, mount: &str) -> Value {
             .find(|(p, _)| p.eq_ignore_ascii_case(want))
             .map(|(p, _)| p.clone())
     };
-    let stub = find("EFI/debian/grub.cfg")
-        .and_then(|p| sys.read(&format!("{mount}/{p}")))
-        .map(|t| parse_grub_cfg(&t));
-    let mut o = Obj::new().set("files", list).set(
-        "debian_grub_stub",
-        stub.map(|g| {
-            Obj::new()
-                .set("search_uuids", g.search_uuids)
-                .set("prefix", g.prefix)
-                .set("configfile", g.configfile)
-        }),
-    );
+    let stub = |cfg: &str| {
+        find(cfg)
+            .and_then(|p| sys.read(&format!("{mount}/{p}")))
+            .map(|t| {
+                let g = parse_grub_cfg(&t);
+                Obj::new()
+                    .set("search_uuids", g.search_uuids)
+                    .set("prefix", g.prefix)
+                    .set("configfile", g.configfile)
+            })
+    };
+    let mut o = Obj::new()
+        .set("files", list)
+        .set("debian_grub_stub", stub("EFI/debian/grub.cfg"));
+    // MiniOS's own, which Debian's may hand over to: on MiniOS only, so no
+    // other system's dump changes.
+    if crate::minios::is_minios(sys) {
+        o.put_some("minios_grub_stub", stub(crate::minios::ESP_GRUB_CFG));
+    }
     // Said when the list is cut, and when it holds the cap's files though
     // nothing is cut; not otherwise, so that a list under the cap is the
     // one it always was (a dump older than the flag: no `truncated`, its
@@ -1361,7 +1368,8 @@ fn initramfs_json_esps(
         // PikaOS: booster's package puts its own update-initramfs over
         // Debian's, and initramfs-tools or dracut may be installed beside it.
         Some("booster")
-    } else if has("dracut") {
+    } else if has("dracut") || has(crate::minios::DRACUT) {
+        // MiniOS: dracut-core with its own package in place of dracut's.
         Some("dracut")
     } else if has("initramfs-tools") {
         Some("initramfs-tools")
@@ -1613,6 +1621,17 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
                 shim = true;
                 name = Some("systemd-boot");
                 why.push(format!("that is clr-boot-manager's shim ({CBM_SHIM}), which loads systemd-boot as {CBM_SD_BOOT}"));
+            } else if has(crate::minios::DRACUT)
+                && matches!(
+                    u.as_str(),
+                    "\\EFI\\MINIOS\\BOOTX64.EFI" | "\\EFI\\MINIOS\\BOOTIA32.EFI"
+                )
+            {
+                // MiniOS's installer copies EFI/BOOT whole: shim keeps the
+                // fallback path's name.
+                shim = true;
+                name = Some("grub");
+                why.push("that is MiniOS's shim, which loads GRUB".into());
             } else if u.contains("SHIM") {
                 shim = true;
                 // Shim in another loader's own directory loads that loader

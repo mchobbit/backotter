@@ -50,6 +50,7 @@ mod luks_keys;
 mod mageia;
 mod mdwhole;
 mod midnightbsd;
+mod minios;
 mod mint27;
 mod mocaccino;
 mod mountviews;
@@ -1172,6 +1173,9 @@ const DUMPS: &[Dump] = &[
     ("tuxedo", tuxedo::tuxedo_dump),
     ("mint27", mint27::mint27_dump),
     ("lmde7", lmde7::lmde7_dump),
+    ("minios", minios::minios_dump),
+    ("minios_beside", minios::minios_beside_dump),
+    ("minios_bios", minios::minios_bios_dump),
     ("vitruvian", vitruvian::vitruvian_dump),
     ("vitruvian_bios", vitruvian::vitruvian_bios_dump),
     ("deepin", deepin::deepin_dump),

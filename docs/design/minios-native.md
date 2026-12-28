@@ -6,7 +6,9 @@ The study behind this, with the reasons for and against, is
 `docs/design/minios.md` (on `main`). This document replaces its steps, because
 the real image showed some of its guesses to be wrong or incomplete.
 
-Status: specification. No guest has been built and no restore has been run.
+Status: the code and its tests are written (`holt/src/minios.rs`,
+`holt/src/load/minios.rs`, `holt/src/scenarios/minios.rs`). No guest has been
+built and no restore has been run.
 
 ## 1. What the image and the installer say
 
@@ -70,7 +72,9 @@ same way (`anduinos_signed_grub`).
 ### `dump`
 
 1. **New module `holt/src/minios.rs`.** It reads `/etc/minios-release` and
-   nothing else to tell that this is MiniOS. `NAME` must be `MiniOS Linux`.
+   nothing else to tell that this is MiniOS. Where that file is there but
+   `NAME` isn't `MiniOS Linux`, `dump` refuses it as it does another version: to
+   take it as a plain Debian would be a guess.
 2. **Refusals**, in `dump_with()`, beside Tiny Hat's:
    - **Stick style:** `/` is an overlay or aufs mount. "MiniOS started from its
      modules (a stick, or a live install on a disk) isn't supported: `/` is a
@@ -82,6 +86,10 @@ same way (`anduinos_signed_grub`).
      installed.
    - **V6:** BIOS, and neither `grub-pc` nor V5's file. The text says that
      another system's GRUB starts it.
+
+   V5 and V6 need the firmware mode and the package list, so they are checked
+   after the report is built, with the other systems' refusals. Where the
+   package list can't be read, `dump` says so and `load` refuses the dump.
 3. **`os.minios`** in the dump: `{version, edition}`. It is written for MiniOS
    only, so no other dump changes. `load` tells MiniOS by it.
 4. **`boot.initramfs.generator`** is `dracut` where `minios-native-dracut` is
@@ -90,7 +98,8 @@ same way (`anduinos_signed_grub`).
    With `initramfs-tools` in its place, the system is an ordinary Debian there,
    and nothing special is needed.
 5. **`boot.loader`:** a firmware entry for `\EFI\minios\bootx64.efi` or
-   `bootia32.efi` is shim, which loads GRUB. Only on MiniOS.
+   `bootia32.efi` is shim, which loads GRUB. Only on MiniOS: told by
+   `minios-native-dracut`, which no other system has.
 
 ### `load`
 
@@ -109,21 +118,34 @@ same way (`anduinos_signed_grub`).
    The signed GRUB reads `EFI/debian/grub.cfg` first, so the check starts there:
    it is either the small file itself (V1, V2), or V3's one line that hands over
    to `EFI/minios/grub.cfg`. The dump already records the first
-   (`debian_grub_stub`); for MiniOS only, it records the second too.
+   (`debian_grub_stub`); for MiniOS only, it records the second too
+   (`minios_grub_stub`).
+
+   With the loaders in `EFI/minios` only (V3), `--removable` is a plan problem,
+   as nothing is copied to the fallback path. `--no-nvram` gives a warning that
+   the machine may not start until an entry is made.
 4. **BIOS (V4):** Debian's path. No new code, but a test.
 5. **Boot entry:** made again only if the source had one (V3). `load` does this
    already; a test holds it.
 
-### Points for the writer to settle by reading the code
+### Points settled by reading the code
 
-- Which options give the root or `/boot` a new UUID or another place
-  (`anew.rs`, `reformat.rs`, `landing.rs`)? `rewrite.rs` (`grub_stubs`) already
-  covers every `EFI/*/grub.cfg` on an ESP. Check V2's fixed `grub.cfg` too, as
-  nothing remakes it. If it isn't covered, load must refuse that option for V2.
-- What runs after the arm: does any step copy a loader to the fallback path, or
-  add an entry, on a system whose only loader is there?
-- What `dump --sysroot` and `dump --disk` see. A native MiniOS on a disk that
-  isn't running must be accepted; one in stick style must be refused.
+- **No option changes a UUID.** `--new-uuids` is refused for every system.
+  `--reformat` keeps the UUID, and under GRUB it makes only ext4 of the file
+  system with `/boot`. V2's fixed `grub.cfg` names the root by UUID and the
+  kernel by a path that a root without subvolumes keeps, so it stays right.
+- **Nothing after the arm touches the loader.** The copy to the fallback path is
+  inside the generic GRUB arm, which MiniOS doesn't reach. After the arm only the
+  source's own boot entries are made again.
+- **A disk that isn't running** is opened with `bko-holt source open`, and
+  `dump` runs in it. A native MiniOS is an ordinary system there. Whether it
+  starts by UEFI is told by its disks, and by how the rescue system started only
+  where they say both or neither. A disk in stick style has no installed system
+  for `source open` to find. `dump --disk` is for a few other systems, and
+  MiniOS isn't one. `dump --sysroot` describes a tree by the tree's own `/proc`
+  and `/sys`, and applies the same refusals. A tree without them reads as one
+  that starts by BIOS, so a UEFI MiniOS mounted by hand is refused there as V6:
+  use `source open` for it.
 
 ## 4. Tests
 

@@ -219,6 +219,9 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Debian 13's verbatim (only the package vos, /etc/vos and /system tell
     // it apart), its GRUB in EFI/Vitruvian (docs/design/vitruvian.md; its
     // scenario is `scenarios/vitruvian.rs`).
+    // MiniOS 6 installed in native mode too, but told apart by
+    // /etc/minios-release (`crate::minios`, docs/design/minios-native.md; its
+    // scenario is `scenarios/minios.rs`).
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,

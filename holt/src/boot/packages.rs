@@ -1030,6 +1030,11 @@ pub(crate) const PACKAGES: &[&str] = &[
     // whose names carry their version (kernel-V-pclosN).  A name no other
     // guest has (docs/design/pclinuxos.md).
     "nash",
+    // MiniOS's ("grub-common", "grub-pc" and "efibootmgr" are above): what
+    // makes its initramfs, with dracut-core, which other systems have too
+    // and so isn't recorded.  A name no other guest has
+    // (docs/design/minios-native.md).
+    "minios-native-dracut",
     // The rpm families' other kernel flavours ("kernel-core",
     // "kernel-modules", "kernel-default" and Mageia's -latest above):
     // Fedora's and EL's real-time, 64k-page and debug kernels, openSUSE's

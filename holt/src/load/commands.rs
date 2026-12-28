@@ -14404,6 +14404,12 @@ impl Builder<'_> {
                 let cmds = self.proxmox_boot_cmds(&t, via_shim);
                 out.extend(cmds);
             }
+            // MiniOS on UEFI (load/minios.rs): its shim and GRUB are copies,
+            // and it has no grub-install.
+            (l, true) if self.is_minios() => {
+                let cmds = self.minios_boot_cmds(&t, l);
+                out.extend(cmds);
+            }
             // ZFSBootMenu (load/zfsbootmenu.rs): no loader installed, its
             // images came back with the ESP; the initramfs step above and
             // efi_entries below are all it needs.
@@ -15956,7 +15962,11 @@ impl Builder<'_> {
             Some(l) if !l.is_empty() => format!("LANG={l}.UTF-8"),
             _ => "LANG=C".to_string(),
         };
-        if matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id)) {
+        // MiniOS on UEFI has grub-common alone, and update-grub is
+        // grub2-common's.
+        if matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
+            && !(self.is_minios() && self.layout.uefi())
+        {
             return Cmd::new(&["chroot", t, "env", &lang, "update-grub"]);
         }
         let cfg = format!("{}/grub.cfg", self.grub_dir());
@@ -16928,7 +16938,7 @@ impl Builder<'_> {
     }
 
     /// The files of GRUB's ESP (`grub_esp`), as the dump listed them.
-    fn grub_esp_files(&self) -> &[Value] {
+    pub(crate) fn grub_esp_files(&self) -> &[Value] {
         self.layout
             .arr(&["boot", "esps", &self.grub_esp(), "contents", "files"])
     }

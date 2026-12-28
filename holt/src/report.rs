@@ -3676,7 +3676,8 @@ pub(crate) fn order_esps(
 }
 
 /// The dump's os: os-release's, with the product Proxmox VE's packages,
-/// `TrueNAS` (TRUENAS: it was detected) or Qubes name, the later winning.
+/// `TrueNAS` (TRUENAS: it was detected) or Qubes name, the later winning, and
+/// what `MiniOS` says of itself.
 fn os_json(
     sys: &Sys,
     os: Option<&OsRelease>,
@@ -3684,6 +3685,9 @@ fn os_json(
     truenas: Option<&crate::truenas::TrueNas>,
 ) -> Value {
     let mut os_json = crate::osrel::to_json(sys, os);
+    if let (Some(m), Value::Obj(o)) = (crate::minios::os_json(sys), &mut os_json) {
+        o.push(("minios".into(), m));
+    }
     if let (Some(p), Value::Obj(o)) = (crate::boot::proxmox_product(packages), &mut os_json) {
         o.push(("product".into(), Value::from(p)));
     }

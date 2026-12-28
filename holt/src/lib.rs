@@ -48,6 +48,7 @@ pub(crate) mod lukskeys;
 pub(crate) mod lvmtext;
 pub mod lzma;
 pub mod mdsb;
+pub(crate) mod minios;
 pub mod mounts;
 pub(crate) mod nitrux;
 pub mod osrel;
@@ -220,6 +221,11 @@ pub fn dump_with(
     if let Some(e) = ostree::composefs_backend(sys, &mounted, os.as_ref()) {
         return Err(e);
     }
+    // MiniOS (crate::minios): its os-release is Debian 13's verbatim, so by
+    // its own file, started from its modules or of another version.
+    if let Some(e) = minios::unsupported(sys, &mounted) {
+        return Err(e);
+    }
     osrel::check_supported(os.as_ref())?;
     osrel::check_slackware_current_machine(os.as_ref(), &arch::machine(sys))?;
     let v = report::build_with(sys, os.as_ref(), &timestamp(), only, &disks.exclude, luks)?;
@@ -234,6 +240,7 @@ pub fn dump_with(
         .or_else(|| steamos::refusal(&v))
         .or_else(|| deepin::refusal(&v))
         .or_else(|| nitrux::refusal(&v))
+        .or_else(|| minios::refusal(sys, &v))
         .or_else(|| report::refusal(&v))
         .or_else(|| sys.source().and_then(|s| report::tree_bes_refusal(s, &v)))
     {

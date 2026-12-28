@@ -390,6 +390,14 @@ mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
 (installboot, makebootable), and restores with rustic-bko built for that
 system.
 
+FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/load/ufsid.rs`):
+
+- A UFS comes back on a partition of a GPT, or on a slice of an MBR, with the settings that `dumpfs -m` and `tunefs -p`
+  print, its label, and its ID, so an fstab line may name it in any of GEOM's
+  ways: the partition itself, gpt/, gptid/, ufs/ (UFS2), ufsid/ or label/.  newfs draws a new ID, and no tool of
+  FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
+  copies.
+
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
 0.11.4+backotter.8; an older one ignores the variable, and the plan refuses

@@ -706,6 +706,7 @@ fn no_commit_stops_the_writing_helpers() {
         "write-table",
         "rewrite",
         "fat-set",
+        "ufs-id",
         "btrfs-snapshot",
         "log-copy",
         "atimes-back",

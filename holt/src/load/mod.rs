@@ -89,6 +89,7 @@ pub mod treestate;
 pub(crate) mod trial;
 pub mod truenas;
 pub mod ugrd;
+pub mod ufsid;
 pub mod umounttree;
 pub mod unflag;
 pub(crate) mod unbacked;

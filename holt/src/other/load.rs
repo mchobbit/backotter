@@ -1294,6 +1294,18 @@ impl Builder<'_> {
         if let Some(l) = s(&tf, "-L").filter(|l| !l.is_empty()) {
             out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
         }
+        // Its ID, /dev/ufsid/ID to GEOM and to an fstab line that names it so.
+        let id = p.at(&["content", "uuid"]).and_then(Value::as_str);
+        if let Some(id) = id.filter(|i| {
+            self.fam == Some(Family::FreeBsd) && crate::load::ufsid::parse_id(i).is_some()
+        }) {
+            let exe = std::env::current_exe()
+                .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+            out.push(
+                Cmd::new(&[exe.as_str(), "ufs-id", dev, id])
+                    .why(format!("{src}: the source's ID (/dev/ufsid/{id})")),
+            );
+        }
         out
     }
 

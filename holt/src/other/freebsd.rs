@@ -1842,12 +1842,11 @@ pub(super) mod tests {
         assert_eq!(calls.borrow().len(), 2);
     }
 
-    /// Audit other-2: fstab names / by its UFS's fs_id (/dev/ufsid/ID; the
-    /// dump resolves it).  newfs draws a new fs_id, so load must set the old
+    /// Audit other-2, and bsd-night U's a06: fstab names / by its UFS's
+    /// fs_id (/dev/ufsid/ID; the dump resolves it).  newfs draws a new fs_id, so load must set the old
     /// one, rewrite the line or refuse; else the restored system stops at
     /// mountroot.
     #[test]
-    #[ignore = "other-2: a UFS-id root is restored under a new id"]
     fn a_ufsid_root_is_not_restored_under_a_new_id() {
         let id = "6a1b2c3d01020304"; // probe::ufs::sample's fs_id
         let (t, r, _) = uefi_ufs("fbsd-ufsid", &format!("/dev/ufsid/{id}"), None);

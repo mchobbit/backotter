@@ -3380,6 +3380,10 @@ not the content.  Now:
   as before.  Over an older GPT whose backup copy lists partitions, with the
   FAT in no use (by the disk or by its partition from sector 0), dump warns
   which of the two it took, as above (the user's decision, 2026-12-23).
+- **FreeBSD's settings that name a disk** (2026-12-28): `boot.disk_settings`,
+  a list of `{disk, file, settings}` (`ada1`, `/etc/rc.conf`,
+  `["geli_devices"]`; the settings' names only), for load to warn where the
+  new disk has another kind of name; not there when none does.
 - **FreeBSD's boot0 in an MBR** (2026-12-28): `boot_code.bytes_444`, the two
   bytes between the disk's signature and the table (hexadecimal, `2202`),
   where boot0 keeps the time its menu waits (`boot0cfg -t`); not there when

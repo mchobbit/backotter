@@ -594,6 +594,74 @@ pub(super) fn renamed_disks(fstab: &[Value], pairs: &[(String, String)]) -> Opti
     Some(format!("/etc/fstab names {} by the old disk's name, {old}, and the new disk is another kind of disk, {new} here: the restored system finds no {old} and {stop}. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name {old}. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)", crate::load::plan::and_list(&files)))
 }
 
+/// Whether TEXT names the disk DISK or a partition of it: ada1p1 and
+/// geli_ada1_flags name ada1, ada10 and vtbda1 don't.
+fn names_disk(text: &str, disk: &str) -> bool {
+    text.match_indices(disk).any(|(i, _)| {
+        let before = text.get(..i).and_then(|b| b.chars().next_back());
+        let after = text.get(i.saturating_add(disk.len())..).unwrap_or_default();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            && !after.starts_with(|c: char| c.is_ascii_alphanumeric() && !matches!(c, 'p' | 's'))
+            // (A host's name.)
+            && (!after.starts_with('.') || after.starts_with(".eli"))
+    })
+}
+
+/// The settings of loader.conf and rc.conf that name one of DISKS, for `load`
+/// to warn where a new disk has another name; None where there are none.
+pub(super) fn disk_settings<'a>(
+    sys: &Sys,
+    disks: impl Iterator<Item = &'a str>,
+) -> Option<Vec<Value>> {
+    let own = ["/boot/loader.conf", "/boot/loader.conf.local"].map(String::from);
+    let of_dir = sys.list("/boot/loader.conf.d").into_iter();
+    let of_dir = of_dir.filter(|n| n.ends_with(".conf"));
+    let of_dir = of_dir.map(|n| format!("/boot/loader.conf.d/{n}"));
+    let rc = ["/etc/rc.conf", "/etc/rc.conf.local"].map(String::from);
+    let files = own.into_iter().chain(of_dir).chain(rc).filter_map(|f| {
+        let text = sys.read(&f)?;
+        // (vfs.root.mountfrom has points: no name for `parse_conf`.)
+        let lines = text.lines().map(str::trim).filter(|l| !l.starts_with('#'));
+        let set = lines.filter_map(|l| l.split_once('='));
+        let own = |(k, v): (&str, &str)| (k.trim().to_string(), v.to_string());
+        Some((f, set.map(own).collect()))
+    });
+    let files: Vec<(String, Vec<(String, String)>)> = files.collect();
+    let mut out = Vec::new();
+    for disk in disks {
+        for (file, set) in &files {
+            let its = set.iter().filter(|(k, v)| names_disk(k, disk) || names_disk(v, disk));
+            let its: Vec<&str> = its.map(|(k, _)| k.as_str()).collect();
+            if !its.is_empty() {
+                let o = super::Obj::new().set("disk", disk).set("file", file.as_str());
+                out.push(o.set("settings", its).build());
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `load`'s warnings of SETTINGS (`disk_settings`') that name a disk whose new
+/// one is of another driver (PAIRS, source and target).
+pub(super) fn settings_of_old_disks(
+    settings: &[Value],
+    pairs: &[(String, String)],
+) -> Vec<String> {
+    let new_name = |old: &str| {
+        let (_, new) = pairs.iter().find(|(o, _)| o == old)?;
+        let new = new.trim_start_matches("/dev/");
+        (driver(old) != driver(new)).then_some(new)
+    };
+    let said = settings.iter().filter_map(|s| {
+        let (old, file) = (s.get_str("disk")?, s.get_str("file")?);
+        let new = new_name(old)?;
+        let names = s.arr_at(&["settings"]).iter().filter_map(Value::as_str);
+        let names = crate::load::plan::and_list(&names.map(String::from).collect::<Vec<_>>());
+        Some(format!("{file} names the old disk, {old} ({names}), and the new disk is another kind of disk, {new} here: that does nothing on the restored system until it names the new disk. Where it unlocks a GELI provider or says where / is, change it before the first start, which stops otherwise"))
+    });
+    said.collect()
+}
+
 /// What `load` says of E, an fstab line whose device the dump found on none
 /// of its disks: FreeBSD's rc(8) stops in single-user mode when such a line
 /// can't be mounted, unless it is noauto or failok, and goes on without a
@@ -863,6 +931,30 @@ mod tests {
         assert_eq!(on("/dev/ufsid/6b31c18a36fb7b6b"), None);
         assert_eq!(on("/dev/ufs/none"), None);
         assert_eq!(on("/dev/vtbd1"), None);
+    }
+
+    /// Bsd-night U: with GELI's disk named in rc.conf alone (fstab goes by the
+    /// label of what is inside), nothing said that SATA to NVMe stops the start.
+    #[test]
+    fn settings_that_name_the_old_disk() {
+        let t = crate::testutil::Tree::new("fbsd-disk-settings");
+        t.file("/etc/rc.conf", "hostname=\"ada1.example\"\n#geli_devices=\"ada1\"\ngeli_devices=\"ada1p1\"\ngeli_ada1p1_flags=\"-p -k /root/k\"\nx=\"ada10 vtbda1 ada1x\"\n");
+        t.file("/boot/loader.conf", "vfs.root.mountfrom=\"ufs:/dev/ada0p2\"\ngeom_eli_load=\"YES\"\n");
+        t.file("/boot/loader.conf.d/my.conf", "a=\"ada0s1\"\n");
+        t.file("/boot/loader.conf.d/README", "a=\"ada0s1\"\n");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let s = disk_settings(&sys, ["ada0", "ada1", "ada2"].into_iter()).unwrap();
+        let to = |new: &str| {
+            let pairs = ["ada0", "ada1"].map(|o| (o.to_string(), format!("/dev/{new}{}", &o[3..])));
+            settings_of_old_disks(&s, &pairs)
+        };
+        let w = to("nda");
+        assert_eq!(w.len(), 3, "{w:?}");
+        assert!(w[0].starts_with("/boot/loader.conf names the old disk, ada0 (vfs.root.mountfrom), and the new disk is another kind of disk, nda0 here: "), "{w:?}");
+        assert!(w[1].starts_with("/boot/loader.conf.d/my.conf names the old disk, ada0 (a),"), "{w:?}");
+        assert!(w[2].starts_with("/etc/rc.conf names the old disk, ada1 (geli_devices and geli_ada1p1_flags),"), "{w:?}");
+        assert!(to("ada").is_empty());
+        assert_eq!(disk_settings(&sys, ["ada2"].into_iter()).map(|v| v.len()), None);
     }
 
     /// A line of fstab as a dump has it.

@@ -1491,7 +1491,10 @@ impl Builder<'_> {
         if fam == Family::FreeBsd {
             let fstab = self.layout.arr(&["storage", "fstab"]);
             let named = super::geom::renamed_disks(fstab, &self.names.mapping.pairs);
-            self.notes.extend(named.map(|w| format!("WARNING: {w}")));
+            let settings = self.layout.arr(&["boot", "disk_settings"]);
+            let set = super::geom::settings_of_old_disks(settings, &self.names.mapping.pairs);
+            let all = named.into_iter().chain(set);
+            self.notes.extend(all.map(|w| format!("WARNING: {w}")));
         }
         for e in self.layout.arr(&["storage", "fstab"]) {
             let Some(file) = s(e, "file") else {

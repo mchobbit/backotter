@@ -1238,6 +1238,10 @@ pub fn report_only(
         )
         .set("boot_partitions", boot_blocks)
         .set("loader_conf", sys.read("/boot/loader.conf"))
+        .set_some(
+            "disk_settings",
+            super::geom::disk_settings(sys, seen.iter().map(|(d, _, _)| d.name.as_str())),
+        )
         .set("efibootmgr", efi)
         .set(
             "kernel",

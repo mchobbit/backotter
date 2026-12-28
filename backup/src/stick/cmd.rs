@@ -429,38 +429,41 @@ fn own_system(
 ///
 /// As the module says.
 pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
     crate::run::bundle::verify(&paths.bundle)?;
     let id = folder(&st);
+
     // The stick first: no reason to reach the repository for none.
-    let (s, there) = {
-        let m = h.stick_media().ok_or_else(no_media)?;
-        let s = pick(m, ask, Level::Write, &mut |l| rep.say(l))?;
-        let there = super::held(m.sys(), &s, &id);
-        (s, there)
-    };
+    let m = h.stick_media().ok_or_else(no_media)?;
+    let s = pick(m, ask, Level::Write, &mut |l| rep.say(l))?;
+    let held = super::held(m.sys(), &s, &id);
     rep.say(&format!("stick {}", s.words()));
+
     let mut machine = None;
     let look = crate::run::Opening::Look;
-    let o = crate::run::open_repository(h, &st, look, &mut machine, None, &mut |l| rep.say(l))?;
-    let there = there.as_ref().and_then(|c| {
-        sequence_there(&c.body, Some(&o.repository_id)).map(|n| (c.body.as_slice(), n))
+    let repo = crate::run::open_repository(h, &st, look, &mut machine, None, &mut |l| rep.say(l))?;
+    let there = held.as_ref().and_then(|copy| {
+        let n = sequence_there(&copy.body, Some(&repo.repository_id))?;
+        Some((copy.body.as_slice(), n))
     });
-    let Some(Chosen {
+    let chosen = choose(&repo.snaps, st.sequence, there, &mut |snapshot| {
+        own_system(&repo.r, snapshot, &mut |l| rep.say(l))
+    })?
+    .ok_or_else(|| {
+        failed(
+            "no_checked_backup",
+            "the repository has no checked backup with a system.json: run `bko-backup run` first",
+        )
+    })?;
+    let Chosen {
         id: snapshot,
         text,
         doc,
-    }) = choose(&o.snaps, st.sequence, there, &mut |x| {
-        own_system(&o.r, x, &mut |l| rep.say(l))
-    })?
-    else {
-        return Err(failed(
-            "no_checked_backup",
-            "the repository has no checked backup with a system.json: run `bko-backup run` first",
-        ));
-    };
+    } = &chosen;
+
     let named = doc.str_at(&["machine", "install_id"]).unwrap_or("");
     if !named.eq_ignore_ascii_case(&id) {
         return Err(Stop::new(
@@ -471,26 +474,24 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
             ),
         ));
     }
+    let sequence = doc
+        .get_u64("sequence")
+        .map_or_else(|| "none".to_string(), |n| n.to_string());
     rep.say(&format!(
-        "writing snapshot {snapshot}'s system.json (sequence {})",
-        doc.get_u64("sequence")
-            .map_or_else(|| "none".to_string(), |n| n.to_string())
+        "writing snapshot {snapshot}'s system.json (sequence {sequence})"
     ));
+
     let stop = h.stop_flag();
     let now = h.now();
     let m = h.stick_media().ok_or_else(no_media)?;
-    let out = update(
-        m,
-        &s,
-        &ToWrite {
-            text: &text,
-            doc: &doc,
-            folder: &id,
-        },
-        stop,
-    )?;
-    rep.stick = Some(out.to_json());
-    record(&st, &out, now, rep).map_err(|e| failed("state", e))
+    let what = ToWrite {
+        text,
+        doc,
+        folder: &id,
+    };
+    let done = update(m, &s, &what, stop)?;
+    rep.stick = Some(done.to_json());
+    record(&st, &done, now, rep).map_err(|e| failed("state", e))
 }
 
 /// `bko-backup stick` on this machine.
@@ -499,10 +500,10 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
 ///
 /// As `stick`; off Linux, refused.
 pub fn stick_this_machine(ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     #[cfg(target_os = "linux")]
     {
-        let mut h = crate::run::live::System::default();
-        stick(&mut h, ask, rep)
+        stick(&mut crate::run::live::System::default(), ask, rep)
     }
     #[cfg(not(target_os = "linux"))]
     {

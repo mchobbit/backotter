@@ -1615,17 +1615,17 @@ mod tests {
         here(&mut f.config).xattrs = false;
         for (bigs, whose, come_back) in [
             (
-                4,
+                [("srv".into(), 1), ("usr".into(), 3)].into(),
                 "the 4 big files, which Mondo keeps by themselves",
                 "come back without their SELinux labels",
             ),
             (
-                1,
+                [("srv".into(), 1)].into(),
                 "the one big file, which Mondo keeps by itself",
                 "comes back without its SELinux label",
             ),
         ] {
-            f.names.bigs = [("srv".into(), bigs)].into();
+            f.names.bigs = bigs;
             let v = made(&f, &[]);
             let want = format!("{whose}, {come_back}");
             assert_eq!(told(&v, "no_labels", "what"), want);

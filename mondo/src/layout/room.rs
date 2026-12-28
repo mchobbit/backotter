@@ -7,7 +7,6 @@ use super::facts::Facts;
 use super::left;
 use super::make::{Words, Work};
 use super::show::size;
-use super::tables::DfRow;
 use super::{Answers, OpenKind, Whence};
 use crate::json::{Obj, Value};
 use crate::render::plain;
@@ -193,26 +192,27 @@ pub fn gain(need: Need, holds: u64, v: &Volume) -> u64 {
 /// The file systems of LAYOUT that fstab mounts, or that were mounted by hand, the root
 /// first.
 pub fn places(facts: &Facts, layout: &Value) -> Vec<Place> {
+    // autorewritten
+    let by_hand = layout.arr_at(&["storage", "backup_sources"]).iter();
+    let by_hand = by_hand.map(|s| (s.get_str("path"), s.get_str("device")));
     let fstab = layout.arr_at(&["storage", "fstab"]).iter();
     let fstab = fstab.filter(|l| !btrfs::passed_over(layout, l));
     let fstab = fstab.map(|l| (l.get_str("file"), l.get_str("resolves_to")));
-    let by_hand = layout.arr_at(&["storage", "backup_sources"]).iter();
-    let by_hand = by_hand.map(|l| (l.get_str("path"), l.get_str("device")));
-    let mut all: Vec<(&str, Place)> = by_hand
+    // The later ones first: of two on one place the later one is what is seen.
+    let mut all: Vec<(&str, &str, Place)> = by_hand
         .chain(fstab)
+        .rev()
         .filter_map(|(at, device)| {
-            let (at, device) = (at.filter(|f| f.starts_with('/'))?, device?);
-            Some((device, place(facts, layout, device, at)?))
+            let (at, device) = (at.filter(|at| at.starts_with('/'))?, device?);
+            let place = place(facts, layout, device, at)?;
+            Some((at.trim_matches('/'), device, place))
         })
         .collect();
-    all.sort_by(|(_, a), (_, b)| a.volume.at.cmp(&b.volume.at));
-    // Of two on one place the later one is what is seen.
-    all.reverse();
-    all.dedup_by(|(_, a), (_, b)| a.volume.at == b.volume.at);
-    all.reverse();
+    all.sort_by_key(|(at, ..)| *at);
+    all.dedup_by_key(|(at, ..)| *at);
     // One that is mounted twice has its room once.
     let mut each: Vec<(&str, Place)> = Vec::new();
-    for (device, p) in all {
+    for (_, device, p) in all {
         if let Some((_, first)) = each.iter_mut().find(|(d, _)| *d == device) {
             first.also.push(p.at);
             first.volume.at.extend(p.volume.at);
@@ -221,6 +221,89 @@ pub fn places(facts: &Facts, layout: &Value) -> Vec<Place> {
         }
     }
     each.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The file system on the device NAME, mounted at AT.
+fn place(facts: &Facts, layout: &Value, name: &str, at: &str) -> Option<Place> {
+    // autorewritten
+    let (device, bytes) = device(layout, name)?;
+    let content = device.get("content")?;
+    let kind = content.get_str("type")?;
+    let on = match (device.str_at(&["dm", "vg"]), device.str_at(&["dm", "lv"])) {
+        (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
+        _ => name.into(),
+    };
+    // A btrfs that writes its data twice has half the room.
+    let bytes = bytes / copies(layout, content);
+    let (total, used) = by_df(facts, at, bytes).unzip();
+    let volume = volume_of(kind, content, at);
+    let most = if volume.is_btrfs() {
+        u64::MAX
+    } else {
+        total.unwrap_or(bytes)
+    };
+    let (files, most_files) = inodes_of(kind, content, bytes);
+    Some(Place {
+        at: at.into(),
+        also: Vec::new(),
+        called: format!("{kind} on {on}"),
+        holds: Holds {
+            bytes: new_holds(&volume, content, bytes, total),
+            most,
+            files,
+            most_files,
+        },
+        volume,
+        used,
+        fit: fit(layout, name, at),
+    })
+}
+
+/// What the file system at AT had in all, and what was in use, by the last sound row that
+/// `df` has of it.  `None` too where it can't be of a device of so many BYTES.
+fn by_df(facts: &Facts, at: &str, bytes: u64) -> Option<(u64, u64)> {
+    let mut rows = facts.df.here()?.iter();
+    let row = rows.rfind(|r| r.target == at && r.used <= r.total)?;
+    let [total, used] = [row.total, row.used].map(|kib| kib.saturating_mul(1024));
+    // `df` can't be of a file system that the user gave another size.  What it leaves
+    // out are the file system's own tables, at most a tenth or so.
+    let possible = bytes / 100 * 85..=bytes;
+    possible.contains(&total).then_some((total, used))
+}
+
+/// The partition or the volume NAME, and its size.
+fn device<'a>(layout: &'a Value, name: &str) -> Option<(&'a Value, u64)> {
+    // autorewritten
+    if let Some(volume) = by_name(layout.arr_at(&["storage", "dm_devices"]), name) {
+        return Some((volume, volume.get_u64("size_bytes")?));
+    }
+    let mut disks = layout.arr_at(&["storage", "disks"]).iter();
+    disks.find_map(|disk| {
+        let part = by_name(disk.arr_at(&["partitions"]), name)?;
+        let sector = disk.get_u64("logical_sector_size")?;
+        Some((part, part.get_u64("sectors")?.checked_mul(sector)?))
+    })
+}
+
+/// The first of ALL that has this NAME.
+fn by_name<'a>(all: &'a [Value], name: &str) -> Option<&'a Value> {
+    all.iter().find(|v| v.get_str("name") == Some(name))
+}
+
+/// How often the file system with CONTENT writes the data of a file.
+fn copies(layout: &Value, content: &Value) -> u64 {
+    // autorewritten
+    let Some(uuid) = content.get_str("uuid") else {
+        return 1;
+    };
+    let mut all = layout.arr_at(&["storage", "btrfs"]).iter();
+    let own = all.find(|b| b.get_str("uuid") == Some(uuid));
+    let data = own.map_or(&[][..], |b| b.arr_at(&["allocation_profiles", "data"]));
+    if data.iter().any(|p| p.as_str() == Some("dup")) {
+        2
+    } else {
+        1
+    }
 }
 
 /// How many files and directories fit on a file system of a KIND with CONTENT, on a device
@@ -358,75 +441,6 @@ fn volume_of(kind: &str, content: &Value, at: &str) -> Volume {
         map: usual.map || kind == "ext4" && !features.is_empty() && !features.contains(&"extent"),
         ..usual
     }
-}
-
-fn place(facts: &Facts, layout: &Value, name: &str, at: &str) -> Option<Place> {
-    let (device, bytes) = device(layout, name)?;
-    let content = device.get("content")?;
-    let kind = content.get_str("type")?;
-    let dm = |key| device.str_at(&["dm", key]);
-    let called = match (dm("vg"), dm("lv")) {
-        (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
-        _ => name.into(),
-    };
-    // A btrfs that writes its data twice has half the room.
-    let copies = copies(layout, content);
-    let bytes = bytes / copies;
-    // `df` can't be of a file system that the user gave another size.  What it leaves
-    // out are the file system's own tables, at most a tenth or so.
-    let row = facts.df.here().into_iter().flatten();
-    let mut row = row.filter(|r| r.target == at && r.used <= r.total);
-    let row = row.next_back().filter(|r| {
-        let total = r.total.saturating_mul(1024);
-        total <= bytes && total >= bytes / 100 * 85
-    });
-    let kib = |of: fn(&DfRow) -> u64| row.map(|r| of(r).saturating_mul(1024));
-    let total = kib(|r| r.total);
-    let volume = volume_of(kind, content, at);
-    let holds = new_holds(&volume, content, bytes, total);
-    let (files, most_files) = inodes_of(kind, content, bytes);
-    Some(Place {
-        at: at.into(),
-        also: Vec::new(),
-        called: format!("{kind} on {called}"),
-        holds: Holds {
-            bytes: holds,
-            most: if volume.is_btrfs() {
-                u64::MAX
-            } else {
-                total.unwrap_or(bytes)
-            },
-            files,
-            most_files,
-        },
-        volume,
-        used: kib(|r| r.used),
-        fit: fit(layout, name, at),
-    })
-}
-
-/// How often the file system with CONTENT writes the data of a file.
-fn copies(layout: &Value, content: &Value) -> u64 {
-    let uuid = content.get_str("uuid");
-    let mut all = layout.arr_at(&["storage", "btrfs"]).iter();
-    let own = all.find(|b| uuid.is_some() && b.get_str("uuid") == uuid);
-    let data = own.map(|b| b.arr_at(&["allocation_profiles", "data"]));
-    let twice = data.is_some_and(|d| d.iter().any(|p| p.as_str() == Some("dup")));
-    1 + u64::from(twice)
-}
-
-/// The partition or the volume NAME, and its size.
-fn device<'a>(layout: &'a Value, name: &str) -> Option<(&'a Value, u64)> {
-    let is = |d: &&Value| d.get_str("name") == Some(name);
-    let mut volumes = layout.arr_at(&["storage", "dm_devices"]).iter();
-    if let Some(v) = volumes.find(is) {
-        return Some((v, v.get_u64("size_bytes")?));
-    }
-    layout.arr_at(&["storage", "disks"]).iter().find_map(|d| {
-        let part = d.arr_at(&["partitions"]).iter().find(is)?;
-        let sector = d.get_u64("logical_sector_size")?;
-        Some((part, part.get_u64("sectors")?.checked_mul(sector)?))
-    })
 }
 
 /// The words for bko-holt's `--fit` that make the file system on the device NAME,

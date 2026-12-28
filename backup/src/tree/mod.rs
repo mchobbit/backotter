@@ -331,8 +331,8 @@ pub struct Plan {
 /// dataset whose key isn't loaded or that nothing mounts and load wouldn't
 /// either, the target on a recorded disk.  Bad layout: exit 1.
 pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
-    let (plan, r) = judge(layout, setup)?;
-    r.result()?;
+    let Judged { plan, refused, .. } = judge(layout, setup)?;
+    refused.result()?;
     Ok(plan)
 }
 
@@ -345,11 +345,17 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
 ///
 /// `plan`'s, and a layout load would refuse (exit 3).
 pub fn plan_restorable(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
-    let (plan, mut r) = judge(layout, setup)?;
-    let refused = unrestorable(layout, setup).list.into_iter();
-    r.list
-        .extend(refused.filter(|(code, _)| *code != restorable::ASKED));
-    r.result()?;
+    // autorewritten
+    let Judged {
+        plan,
+        mut refused,
+        unrestorable,
+    } = judge(layout, setup)?;
+    let unrestorable = unrestorable.list.into_iter();
+    refused
+        .list
+        .extend(unrestorable.filter(|(code, _)| *code != restorable::ASKED));
+    refused.result()?;
     Ok(plan)
 }
 
@@ -360,32 +366,41 @@ pub fn plan_restorable(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> 
 ///
 /// Bad layout: exit 1.
 pub fn uncovered(layout: &Value, setup: &Setup<'_>) -> Result<Vec<Item>, Stop> {
-    let mut items = judge(layout, setup)?.1.items;
-    for i in unrestorable(layout, setup).items {
-        if !items.iter().any(|x| x.id == i.id) {
+    let j = judge(layout, setup)?;
+    let mut items = j.refused.items;
+    for i in j.unrestorable.items {
+        if items.iter().all(|x| x.id != i.id) {
             items.push(i);
         }
     }
     Ok(items)
 }
 
-/// Why a restore of LAYOUT would be refused.
-fn unrestorable(layout: &Value, setup: &Setup<'_>) -> Refusals {
-    restorable::refused(layout, &coverage::devices(layout), setup)
+/// A layout's plan, and all there is against it.
+struct Judged {
+    plan: Plan,
+    /// Why neither a run nor setup takes the layout.
+    refused: Refusals,
+    /// Why a restore of it would be refused, and what one would only ask
+    /// about (`restorable::ASKED`): a run says both, setup stops on the first.
+    unrestorable: Refusals,
 }
 
-/// `plan`, with the refusals it gives.
-fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
+/// Every check of LAYOUT, in the order its refusals are said; the first one's
+/// code is the run's.
+fn judge(layout: &Value, setup: &Setup<'_>) -> Result<Judged, Stop> {
+    // autorewritten
     let srcs = sources::parse(layout).map_err(|e| Stop::new(Exit::Failed, "layout", e))?;
     let pools = sources::layout_pools(layout);
     let mut r = Refusals::default();
     let (mut entries, mut said) = sources::select(&srcs, &pools, &mut r);
-    if !entries.iter().any(|e| e.path == "/") {
+    if entries.iter().all(|e| e.path != "/") {
         r.add(
             "no_root",
             "the dump's backup sources have no / on the recorded disks: the root file system must be on one (a system whose tree has no /, as Tiny Hat's, isn't backed up by this bko-backup)".into(),
         );
     }
+
     let devs = coverage::devices(layout);
     let out = coverage::Out::of(layout, &devs, setup);
     let dropped = drop_left_out(&mut entries, &out, &mut said, &mut r);
@@ -394,7 +409,9 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     coverage::unrecognised(&devs, &entries, setup, &mut said, &mut r);
     coverage::subvolumes(layout, setup, &mut said, &mut r);
     coverage::pools(layout, &devs, setup, &mut said, &mut r);
-    // (A pool in a left-out container has no line of its own.)
+
+    // (A pool in a left-out container has no line of its own; a dataset left
+    // out by name has one.)
     let mut datasets = coverage::datasets(layout);
     datasets.retain(|d| !out.dataset(&d.name) || setup.left_out_dataset(&d.name));
     let mut shut = coverage::shut_volumes(layout, &devs);
@@ -408,12 +425,19 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
         &mut said,
         &mut r,
     );
+    // After `zfs`, which adds entries.
     coverage::named(&entries, &devs, &mut r);
+    // Last: it is quiet about a device that has a refusal already.
     coverage::changed(&devs, setup, &mut r);
+
     said.extend(restorable::warnings(&stored::stored(layout, setup)));
-    let refused = unrestorable(layout, setup).list;
-    said.extend(refused.into_iter().map(|(_, t)| t));
-    Ok((Plan { entries, said }, r))
+    let unrestorable = restorable::refused(layout, &devs, setup);
+    said.extend(unrestorable.list.iter().map(|(_, t)| t.clone()));
+    Ok(Judged {
+        plan: Plan { entries, said },
+        refused: r,
+        unrestorable,
+    })
 }
 
 /// The entries setup left out (by their file system's device, or their
@@ -428,18 +452,14 @@ fn drop_left_out(
     said: &mut Vec<String>,
     r: &mut Refusals,
 ) -> std::collections::BTreeSet<String> {
-    let mut dropped = std::collections::BTreeSet::new();
-    entries.retain(|e| {
-        if e.path == "/" {
-            return true;
-        }
-        let dev = e.device.as_deref().or(match &e.origin {
-            Origin::Hint(h) | Origin::Unmounted(h) => Some(h.device.as_str()),
-            Origin::Live { .. } | Origin::View(_) | Origin::Nested(_) => None,
-        });
-        if !out.mount(Some(&e.fstype), Some(&e.source), dev) {
-            return true;
-        }
+    // autorewritten
+    // (Each entry but a dataset's has its device: `sources::on_recorded`.)
+    let left_out = |e: &Entry| {
+        e.path != "/" && out.mount(Some(&e.fstype), Some(&e.source), e.device.as_deref())
+    };
+    let (dropped, kept): (Vec<Entry>, _) = std::mem::take(entries).into_iter().partition(left_out);
+    *entries = kept;
+    for e in &dropped {
         let what = format!("{} ({} {})", e.path, e.fstype, e.source);
         if out.in_use(&e.path) {
             r.add(
@@ -452,12 +472,9 @@ fn drop_left_out(
         said.push(format!(
             "{what}: left out by setup: not in the backup, and a restore doesn't bring it back"
         ));
-        if e.fstype == "zfs" {
-            dropped.insert(e.source.clone());
-        }
-        false
-    });
-    dropped
+    }
+    let datasets = dropped.into_iter().filter(|e| e.fstype == "zfs");
+    datasets.map(|e| e.source).collect()
 }
 
 /// Whether P is a plain absolute path: `/`, or `/` and components that

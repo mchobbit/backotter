@@ -729,6 +729,364 @@ The cargo tests run first, on the same host, as the rescue tests do.
 3. **PySide6 on the image**: pip's wheel in the layer, or Ubuntu's
    `python3-pyside6` packages.  With RT13's layer.
 
+#### FreeBSD on Xorg (BSD step 3)
+
+Status: spec, 2026-12-28, at the user's word ("Start BSD step 3"), on
+branch `bko-rescue-gui`.  Nothing in this section is built yet.  Steps 1
+and 2 were the second Qt binding and the headless tests on FreeBSD
+(`rescue-gui/bsd-test.sh`).
+
+The skin runs on FreeBSD/amd64 under a bare Xorg on the firmware's
+framebuffer: driver `vesa` under BIOS, `scfb` under UEFI.  Safe graphics
+only, as on Linux: no DRM, no GPU driver, no blobs, no window manager.  The
+text UI stays the default.  The user wants the BSDs mainly because they
+reveal bugs, so a bug found on the way, in `rescue/` or `rescue-gui/`, is a
+result: it is reported even where FreeBSD could be made to work around it.
+
+What this section rests on, and how sure each part is:
+
+- **Measured** (the port study, gui-ports/report.md, 2026-12-20): vesa
+  under BIOS drew at 1920x1080, scfb under UEFI at 1280x800, scfb under
+  BIOS finds no screen; full screen does nothing without a window manager
+  (the skin stayed 1024x768 at 0,0); typing reached a text field, but
+  through xdotool, never through a real keyboard.
+- **Read in the source** (xorg-server's `bsd_init.c` and `access.c`,
+  FreeBSD's `vt_core.c`, Qt's `qxcbwindow.cpp`), not measured.  Marked
+  "(source)" below; the tests check each one.
+
+##### The skin's size
+
+`main.py`'s `show()` gets one more case.  `--size WxH` is unchanged and
+comes first.  Without it:
+
+| Qt platform | What `show()` does |
+|---|---|
+| any but `xcb` (cage's `wayland`, `offscreen`) | `showFullScreen()`, as today |
+| `xcb` | sets the window's geometry to the screen's, then `showFullScreen()`, then `requestActivate()` |
+
+- **Linux doesn't change.**  Under cage the platform is `wayland`, and the
+  compositor sizes the window.  The test is the platform's name, not the OS.
+- **A window manager on `xcb`** (a developer's desktop) still gets the
+  full-screen request and does what it did; the geometry set before it is
+  the one it would give.  So the skin needn't find out whether there is one.
+- **`requestActivate()` is needed, not a nicety.**  With no window manager,
+  X's keyboard focus follows the pointer, and Qt ignores the focus events
+  that come only from the pointer being over a window (source).  Asked to
+  activate, and with no window manager to ask, Qt sets the X focus itself,
+  once the window is mapped (source).
+- **The screen's size** is `QScreen.geometry()` of the primary screen.
+  Where Qt reports an empty one (0x0: OpenBSD's wsfb), it is X's root size,
+  from libX11 through `ctypes` (`XOpenDisplay`, `XDisplayWidth`,
+  `XDisplayHeight`), divided by the window's device pixel ratio.  Qt's xcb
+  plugin normally links libX11 already, so this should add no package.  If that fails too,
+  the window stays 1024x768 and one line on stderr says so.  FreeBSD isn't
+  known to report 0x0, so only a unit test with a fake screen covers this.
+- **No following of a later change.**  Neither driver changes mode while X
+  runs.
+
+**The smallest screen is 800x600.**  It is the smallest size the look was
+designed for and the shots cover.  On `xcb` without `--size`, a smaller
+screen in either direction makes the skin print one line with the size and
+exit 1.  The launcher then hands over to the text UI, which fits 80x24.
+Refusing is the simple rule: at 640x480 a button could end up off the
+screen with no window manager to reach it by.  At 800x600 the compact
+layout is as today.
+
+A new option, `--ready-file PATH`: the skin creates PATH, empty, once its
+first frame is on the screen (`frameSwapped`).  The launcher uses it (below).
+Linux's hand-off from the splash needs the same moment later.
+
+##### The launcher: `rescue-gui/bko-rescue-gui-x`
+
+POSIX sh, in the style of `stick/bsd/console`, beside the
+`bko_rescue_gui` package it starts.  Nothing calls it on an image yet.
+
+    bko-rescue-gui-x [--driver vesa|scfb] [SKIN OPTIONS] [-- BKO-RESCUE ARGS]
+
+- `--driver`, first, overrides the choice (the tests use it to make X fail).
+  Everything after it goes to the skin unchanged.
+- `BKO_GUI_PYTHON` names the Python; the default is `python3.12`, FreeBSD's
+  package, else `python3`.
+- `BKO_GUI_X_LIB=1` defines the functions only, for the unit tests.
+- It must run as root, as Xorg and bko-rescue must.  Otherwise it says so
+  and exits 1.
+
+**What it does, in order:**
+
+1. Picks the driver: `sysctl -n machdep.bootmethod` says `BIOS` (vesa) or
+   `UEFI` (scfb).  Any other answer is a failure, with the answer in the
+   message.
+2. Makes `/var/run/backotter/gui`, mode 0700, in RAM on the stick.  The
+   `xorg.conf`, the X cookie, Xorg's log and the skin's stderr go there.
+   Nothing it writes holds a typed secret: `--debug` shows each as its
+   length.
+3. Notes which console is on the screen (`vidcontrol -i active`).
+4. Starts Xorg and waits, at most 30 s, for the display's number from
+   `-displayfd`, or for Xorg to end.
+5. Sets the root window: colour `#1F2937` and the arrow pointer
+   (`xsetroot -solid`, `-cursor_name left_ptr`).  Without `xsetroot` it goes
+   on.
+6. Starts the skin, in a session of its own, and waits, at most 120 s, for
+   the ready file, or for the skin to end.
+7. Waits for the skin to end.
+8. Ends the session: waits for bko-rescue, stops Xorg, goes back to the
+   console noted in 3, deletes the cookie, and exits.
+
+**The root colour** is the top bar's and the Linux splash's, not the skin's
+own light grey as the port study proposed.  A person sees a calm dark screen
+rather than a black one that looks dead, and a test can tell a window that
+fills the screen from one that doesn't.
+
+**The `xorg.conf`**, written fresh each time:
+
+    Section "ServerFlags"
+        Option "AutoAddGPU" "false"
+        Option "DontZap" "true"
+        Option "DontVTSwitch" "false"
+    EndSection
+    Section "Module"
+        Disable "glx"
+    EndSection
+    Section "Device"
+        Identifier "firmware"
+        Driver "vesa"          # or "scfb"
+    EndSection
+    Section "Screen"
+        Identifier "screen"
+        Device "firmware"
+        DefaultDepth 24
+    EndSection
+
+- Naming one driver keeps Xorg from trying `modesetting` and DRM.
+- No modes are listed: vesa takes the monitor's own (measured), scfb can
+  only keep the firmware's.
+- GLX is off because the software renderer doesn't use it; the image can
+  then leave out Mesa and LLVM.  If the skin turns out to need it, that is a
+  finding, and it goes back on.
+- Input is left to Xorg's own detection and libinput.
+
+**Xorg's arguments:** `-displayfd 3 -config FILE -configdir EMPTY_DIR
+-logfile FILE -auth FILE -nolisten tcp -noreset -s 0 -dpms -dpi 96 vt9`.
+
+- **`vt9`** is `/dev/ttyv8`, FreeBSD's usual place for X.  The rescue image
+  logs in on ttyv0 to ttyv7, so nothing reads the terminal behind X.  That
+  matters: a console that got the keys too could hold a typed secret.
+- **`-noreset`**: otherwise Xorg resets when `xsetroot`, its first client,
+  leaves, and the colour and pointer are lost.
+
+**Who may connect to X.**  Secrets are typed into it, and any client of an
+X server can read every key.
+
+- No TCP: `-nolisten tcp`, said outright although it is the default.  Only
+  the Unix socket under `/tmp/.X11-unix` remains.
+- A cookie: without `-auth`, Xorg lets in every local user (source).  The
+  launcher writes a fresh 16-byte `MIT-MAGIC-COOKIE-1` from `/dev/random` to
+  a file only root can read.  It writes the file's few bytes itself with
+  `printf`, so the cookie is never in an argument or a variable, and the
+  image needs no `xauth`.
+- The limit, said plainly: root can still read the keys.  On the stick
+  everyone who logs in, over ssh too, is root, as with the text UI.
+
+**Leaving X by hand.**
+
+- **No zapping** (Ctrl+Alt+Backspace): one wrong chord would end a running
+  restore.
+- **Switching consoles stays possible** (Ctrl+Alt+F1 and on).  It is the way
+  out if the screen goes black after the first frame, which software can't
+  detect.  The Linux plan keeps the same door open.  It gives away nothing:
+  the image's other consoles are root shells already.  Alt+F9 goes back.
+
+**How it ends.**  The launcher runs no reboot and no text UI.  As the
+skin's contract says, it reports by exit code and its caller acts.
+
+| What happened | The launcher's exit code | What the caller does |
+|---|---|---|
+| Reboot (the skin exited 20) | 20 | reboots |
+| Text console (the skin exited 21) | 21 | the text UI |
+| The skin's window closed (0) | 0 | the text UI |
+| No Xorg, no driver, X ended or gave no display within 30 s | 1 | the text UI |
+| The skin ended with any other code or by a signal, X dying under it included | 1 | the text UI |
+| No first frame within 120 s | 1 | the text UI |
+| A usage error | 2 | the text UI |
+| HUP, INT or TERM to the launcher | 128 + the signal's number | the text UI |
+
+So the caller's rule is short: 20 reboots, anything else is the text UI.
+
+- **It never retries.**  A crash would probably come again, and the text UI
+  is the safe place.  (OpenBSD's X needs a second try; that is its port's.)
+- **On a failure** it prints, after the console is back, one line saying
+  what failed, the first few `(EE)` lines of Xorg's log or the last lines of
+  the skin's stderr, and where the logs are.
+- **bko-rescue ends first.**  If the skin crashes, bko-rescue reads the end
+  of its input, wipes its files, releases its mounts and exits, as at a
+  hang-up; a restore in progress ends with it.  It is no child of the
+  launcher, and a text UI started meanwhile would meet it still cleaning up.
+  The skin therefore runs in a session of its own (Python's `os.setsid()`
+  before the exec, as FreeBSD has no `setsid` command), and the launcher
+  waits until no process of that group is left: at most 70 s, longer than
+  the skin's own limits for quitting (10 s and 50 s).  After that it says
+  which pids are left and goes on.  It never kills them: they may be
+  unmounting a disk.
+- **Stopping**: TERM to the skin's pid and to Xorg's, no others, never by
+  name.  Xorg gets KILL after 10 s.
+- **Back to the console.**  Xorg, ending in good order, puts the console in
+  text mode and returns to the one it came from (source).  The launcher asks
+  for it again with `vidcontrol -s N`, because an Xorg that was killed
+  can't.  vt(4) then lets the switch through (source); whether the picture
+  comes back too, after vesa had set its own mode, is measured below.
+
+##### What the skin may count on under bare X
+
+| Matter | Who sees to it |
+|---|---|
+| Keyboard focus | the skin's `requestActivate()`; it is X's only lasting client, so nothing takes the focus away |
+| The pointer | the launcher's `left_ptr`: a bare root may have none, and a Qt window without its own shows the root's |
+| Blanking and DPMS | off (`-s 0 -dpms`): a restore runs for hours with nobody touching a key |
+| Key repeat | Xorg's defaults, 660 ms then 25 a second; the tests check that a held key repeats and a short press doesn't |
+| Font size | the skin sets every size in pixels, so DPI doesn't matter; `-dpi 96` and `QT_ENABLE_HIGHDPI_SCALING=0` keep Qt from scaling on top of Theme's own `height / 768` |
+
+The launcher also sets `QT_QPA_PLATFORM=xcb`, `QT_QUICK_BACKEND=software`,
+`LANG=C.UTF-8`, `DISPLAY` and `XAUTHORITY`.
+
+##### The keyboard layout: measured only
+
+The skin has no hook for it.  On FreeBSD, bko-rescue doesn't offer the
+Keyboard screen at all: its table of native layout names
+(`keyboard::NATIVE`) is empty.  So the graphical UI is US English there, as
+the text UI is, and this step builds nothing.  It measures, with `setxkbmap`
+run by the test beside the running skin and real keys sent after it:
+
+1. Whether `us` to `de nodeadkeys` takes effect in a field that already has
+   the focus (`y` and `z` swap, `-` becomes `ß`), without a restart.
+2. How long the command takes.
+3. Whether `us` comes back.
+4. Whether a USB keyboard plugged in afterwards gets the new layout or
+   Xorg's default.  A default there would be a trap for someone typing a
+   passphrase.
+
+##### Tests
+
+All in a throwaway guest on a farm host, through `bsd-test.sh` as now.
+Today's steps and their default order stay.  A new word, `screen`, stands
+for the display steps:
+
+    rescue-gui/bsd-test.sh HOST pkgs build screen
+
+| Step | Runs in | What it does |
+|---|---|---|
+| `xpkgs` | guest (`bsd-guest.sh`) | installs xorg-server, the vesa, scfb and libinput drivers, xsetroot and setxkbmap; for the tests only, xset and xdotool (to read the pointer's place, never to type) |
+| `launcher` | guest | unit tests of `bko-rescue-gui-x` (`tests/test_launcher.py`), with a fake Xorg and a fake skin: every row of the exit table, the time limits, the cookie file's bytes and mode, the config per driver |
+| `efidisk` | guest | makes the UEFI boot disk (below) and hands it to the host |
+| `screen-bios`, `screen-uefi` | host (`bsd-host.sh`), then the guest | one boot each, driven by `rescue-gui/bsd-screen.py` |
+
+The skin's own new code (the platform choice, 0x0, the 800x600 limit, the
+ready file) gets tests in `test_dialogs.py`, so Linux runs them too.  Linux's
+`check.sh` must pass as before.
+
+**One disk, two boots.**  With a `screen` step, `bsd-host.sh` boots a qcow2
+overlay of the build image in its RAM dir instead of using `--snapshot`, so
+packages and the build are made once and both boots use them.  The cached
+image is only read.  The reservation is then `--reserve 12 6`.
+
+**UEFI from a BIOS-installed image.**  The image has no EFI partition, so
+the UEFI boot adds a small GPT disk, as the port study did.  The guest
+makes it during the BIOS boot, with FreeBSD's own `makefs` and `mkimg`: one
+FAT partition holding the guest's own `/boot/loader.efi` as
+`EFI/BOOT/BOOTX64.EFI`, and `efi/freebsd/loader.env` saying
+`rootdev=zfs:zroot/ROOT/default:`.  The loader then matches the kernel, and
+no memstick is needed.  `vm-run --uefi --no-secure-boot --disk` boots it
+(the loader isn't signed).  Each boot first checks that
+`machdep.bootmethod` is what the step's name says.
+
+**The caller.**  In the guest, getty starts a small test caller on ttyv0,
+the way the rescue image starts `console`, so the launcher has a real
+console under it.  The caller draws a fixed text, runs the launcher when
+asked, writes down its exit code, then draws the same text again.
+
+**Real keys and a real mouse.**  `bsd-screen.py` (stdlib Python, on the
+host) talks to QEMU over a QMP socket in the RAM dir, given to `vm-run` in
+a `--qemu-options` file.  `input-send-event` presses keys on the emulated
+keyboard, so they go through the kernel, libinput and XKB as a person's do.
+The BIOS boot uses the PS/2 keyboard and mouse, the UEFI boot a USB keyboard
+and mouse, so both paths are covered.  The mouse moves in small relative
+steps; the script reads where the pointer is, corrects, then clicks.
+
+**Judging the screen.**  By QEMU's `screendump`, which shows what a monitor
+would, not what Qt believes:
+
+- **The skin fills the screen**: the dump's size is Xorg's mode, and the
+  skin's light window grey is in both bottom corners and at the right edge
+  just under the top bar.  (The top bar itself proves nothing: the root has
+  its colour.)
+- **The pointer shows**: two dumps, the mouse moved between them, differ
+  around both of its places.
+- **The console is back**: the dump after the launcher's exit equals the one
+  taken before it, but for the cursor's cell.
+- Every dump is kept as a PNG for a person to look at.
+
+**What each boot runs:**
+
+1. **The dry-run flow**, `test_real_rescue.py`'s, on testvm/rescue's fakes
+   (`app-rec-dry`), with `bko-rescue --dry-run`: Machine, the password, the
+   backup, the disks, the passphrase, Review with one wrong serial then the
+   right ones, the commands, Done and out.  Keys throughout, but for one
+   button and one Review field clicked with the mouse.  The typed text must
+   reach bko-rescue exactly: the skin's `--debug` log shows Review's `typed`
+   values in clear and the secrets' lengths, bko-rescue refuses the wrong
+   serial and takes the right ones, and the fake's log passes the checks
+   `test_real_rescue.py` makes.  One Review value has capitals, digits and
+   shifted signs.  A key that arrives twice (two devices for one keyboard)
+   shows here.
+2. **A held key** repeats; a 100 ms press gives one character.
+3. **The layout's measurements**, above.
+4. **Settings**: `xset q` says screen saver 0 and DPMS off; nothing listens
+   on TCP 6000 and up; a client without the cookie is refused, as root and
+   as another user.
+5. **The ways out**, each ending with the exit code, the console back, no
+   Xorg, skin or bko-rescue process left, and bko-rescue's session files
+   gone:
+   - Text console from the end screen: 21.
+   - Reboot, confirmed: 20, and the guest's boot time unchanged.
+   - KILL to the skin while a password field holds text: 1.
+   - KILL to Xorg at the same place: 1.  Here "the console is back" is a
+     measurement: if it fails, it is reported, with what brings the picture
+     back.
+   - Xorg can't start (the other boot method's driver): 1, with a reason on
+     the console.
+   - A stand-in skin that never draws: 1, after a shortened limit.
+   - TERM to the launcher: 143.
+6. **Consoles**: Ctrl+Alt+F1 shows the text console, Alt+F9 the skin again,
+   still taking keys.
+7. **No leak**: after the flow, neither ttyv8 nor ttyv0 has unread input.
+
+Only pids the test started are signalled.  The summary, logs and PNGs go to
+`~/backotter-work/rescue-gui-shots/freebsd-TAG/` as now; the overlay and the
+RAM dir are deleted.  The dumps hold no secret: those fields draw dots, and
+the flow never shows recovery words.
+
+What these tests can't show: a real computer's firmware, monitor or
+keyboard; a computer with no mouse; a monitor turned off and on during a
+restore; hours of running; a screen without EDID; memory and start time on
+the stick.
+
+##### Next steps, not built here
+
+1. **The image**: a file-level cut of Qt, PySide6, Python, Xorg and the
+   fonts as a second archive (estimated 190 to 210 MiB of RAM), loaded only
+   by a "graphical" entry in the loader's menu.
+2. **The caller**: `stick/bsd/console` runs `bko-rescue-gui-x` when that
+   entry was picked, reboots on 20 and runs the text UI on anything else.
+3. **The keyboard layout under X.**  XKB's names are bko-rescue's own, so X
+   needs no table of native names.  It does need bko-rescue to offer the
+   Keyboard screen under the pipe on FreeBSD, and a way to ask for a change
+   (a new protocol message, or the skin running `setxkbmap`).  A decision
+   for the user, once the measurements are in.
+4. **A real computer**, BIOS and UEFI.
+5. **OpenBSD** (UEFI only, a second try for X, 0x0 screens) and **NetBSD**
+   (PyQt6).
+6. **Linux's cage launcher**, which can take over this one's exit rules and
+   the ready file.
+
 ## bko-holt stays a CLI; the UI is a separate program
 
 The UI is a separate binary that runs `bko-holt` and `rustic-bko` the way

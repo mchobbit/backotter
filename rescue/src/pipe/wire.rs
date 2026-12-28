@@ -413,20 +413,36 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
     use super::fake::{Fake, In};
     use super::*;
+    use crate::json::Value;
 
-    #[test]
-    fn lines_come_whole_across_reads_and_are_wiped() {
-        // autoreviewed: original kept
-        let mut w = Fake {
-            chunk: 3,
-            ..Fake::default()
-        };
-        w.inbox.push_back(In::Bytes(b"ab\ncdefg\nh".to_vec()));
+    // ---- the line buffer
+
+    /// A GUI that sends `bytes`, then nothing.
+    fn sends(bytes: impl Into<Vec<u8>>) -> Fake {
+        let mut w = Fake::default();
+        w.inbox.push_back(In::Bytes(bytes.into()));
+        w
+    }
+
+    /// A buffer with `bytes` in it, read in one go.
+    fn holding(bytes: &[u8]) -> LineBuf {
         let mut b = LineBuf::new();
+        assert_eq!(b.fill(&mut sends(bytes), None), Got::Data(bytes.len()));
+        b
+    }
+
+    /// Every line up to the first timeout, each consumed as the pipe does,
+    /// with nothing left in the buffer past what waits.
+    fn lines(b: &mut LineBuf, w: &mut Fake) -> Vec<String> {
+        // autorewritten
         let mut got = Vec::new();
-        for _ in 0..20 {
+        loop {
             while let Some(l) = b.line() {
                 match l {
                     Line::Whole(n) => {
@@ -435,70 +451,184 @@ mod tests {
                     }
                     Line::TooLong => got.push("<long>".into()),
                 }
+                assert!(b.tail_is_zero(), "after {got:?}");
             }
-            if b.fill(&mut w, Some(5)) == Got::Timeout {
-                break;
+            match b.fill(w, Some(5)) {
+                Got::Data(1..) => {}
+                Got::Timeout => return got,
+                other => panic!("{other:?} after {got:?}"),
             }
         }
-        assert_eq!(got, ["ab", "cdefg"]);
-        assert_eq!(b.bytes(b.len()), b"h");
-        b.consume(1);
-        assert!(b.is_zero() && b.is_empty());
     }
 
     #[test]
-    fn a_line_too_long_is_dropped_to_its_newline() {
-        // autoreviewed: original kept
-        let mut w = Fake::default();
-        let mut long = vec![b'x'; IN_MAX + 10];
-        long.extend_from_slice(b"\nok\n");
-        w.inbox.push_back(In::Bytes(long));
-        let mut b = LineBuf::new();
-        let mut got = Vec::new();
-        for _ in 0..10 {
-            while let Some(l) = b.line() {
-                match l {
-                    Line::Whole(n) => {
-                        got.push(String::from_utf8(b.bytes(n).to_vec()).unwrap());
-                        b.consume(n + 1);
-                    }
-                    Line::TooLong => got.push("<long>".into()),
-                }
-            }
-            if b.fill(&mut w, Some(5)) == Got::Timeout {
-                break;
-            }
+    fn lines_come_whole_across_reads_and_are_wiped() {
+        // autorewritten
+        for chunk in 1..=11 {
+            let mut w = sends("ab\ncdefg\n\nh");
+            w.chunk = chunk;
+            let mut b = LineBuf::new();
+            assert_eq!(lines(&mut b, &mut w), ["ab", "cdefg", ""], "{chunk}");
+            assert_eq!(b.bytes(b.len()), b"h");
+            assert!(!b.is_zero() && !b.is_empty());
+            b.consume(1);
+            assert!(b.is_zero() && b.is_empty());
         }
-        assert_eq!(got, ["<long>", "ok"]);
-        assert!(b.is_zero());
+    }
+
+    #[test]
+    fn a_line_stays_until_it_is_consumed_and_is_not_trimmed() {
+        // autorewritten
+        let mut b = holding(b" \r\0\xff\r\n\nx");
+        for _ in 0..2 {
+            assert_eq!(b.line(), Some(Line::Whole(5)));
+            assert_eq!(b.bytes(5), b" \r\0\xff\r");
+        }
+        b.consume(6);
+        assert_eq!(b.line(), Some(Line::Whole(0)));
+        b.consume(1);
+        assert_eq!(b.line(), None);
+        assert_eq!(b.bytes(b.len()), b"x");
+    }
+
+    #[test]
+    fn what_is_consumed_is_wiped_and_the_rest_moves_down() {
+        // autorewritten
+        // Less than the rest, as much, more, all, and more than there is.
+        for n in [0, 2, 4, 6, 8, 9, usize::MAX] {
+            let mut b = holding(b"abcdefgh");
+            assert!(b.tail_is_zero());
+            b.consume(n);
+            let rest = &b"abcdefgh"[n.min(8)..];
+            assert_eq!(b.len(), rest.len());
+            assert_eq!(b.bytes(b.len()), rest, "{n}");
+            assert!(b.tail_is_zero(), "{n}");
+            assert!(b.bytes(IN_MAX)[b.len()..].iter().all(|&c| c == 0), "{n}");
+        }
     }
 
     #[test]
     fn a_line_of_exactly_the_most_fits() {
-        let mut w = Fake::default();
         let mut l = vec![b'y'; IN_MAX - 1];
         l.push(b'\n');
-        w.inbox.push_back(In::Bytes(l));
-        let mut b = LineBuf::new();
-        assert_eq!(b.fill(&mut w, Some(1)), Got::Data(IN_MAX));
+        let mut b = holding(&l);
         assert_eq!(b.line(), Some(Line::Whole(IN_MAX - 1)));
+        assert_eq!(b.bytes(IN_MAX), l);
+        b.consume(IN_MAX);
+        assert!(b.is_zero() && b.is_empty());
     }
 
-    /// The real wire on a socket pair: data, a timeout within its wait, a
-    /// write, EOF when the GUI's end closes, and a failed write once the
-    /// GUI's reading end is gone.
+    /// Too long by one byte or by whole buffers, twice in a row: each is
+    /// reported once, and the lines around them come whole.
+    #[test]
+    fn a_line_too_long_is_dropped_to_its_newline() {
+        // autorewritten
+        for len in [IN_MAX, IN_MAX + 10, 2 * IN_MAX, 3 * IN_MAX - 1] {
+            for chunk in [1000, usize::MAX] {
+                let long = "x".repeat(len);
+                let mut w = sends(format!("a\n{long}\n{long}\nok\n"));
+                w.chunk = chunk;
+                let mut b = LineBuf::new();
+                let got = lines(&mut b, &mut w);
+                assert_eq!(got, ["a", "<long>", "<long>", "ok"], "{len} {chunk}");
+                assert!(b.is_zero());
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_too_long_is_reported_only_at_its_newline() {
+        // autorewritten
+        let mut b = holding(&[b'x'; IN_MAX]);
+        assert_eq!(b.line(), None);
+        assert!(b.is_zero() && b.is_empty(), "wiped as soon as it is full");
+        assert_eq!(b.fill(&mut sends("xx"), None), Got::Data(2));
+        assert_eq!(b.line(), None);
+        assert_eq!(b.len(), 2);
+        assert_eq!(b.fill(&mut sends("x\nok\n"), None), Got::Data(5));
+        assert_eq!(b.line(), Some(Line::TooLong));
+        // Its newline went with it.
+        assert_eq!(b.bytes(b.len()), b"ok\n");
+        assert!(b.tail_is_zero());
+        assert_eq!(b.line(), Some(Line::Whole(2)));
+    }
+
+    /// Writes a byte at the front and one at the end of what it is given,
+    /// and answers what it was told to.
+    struct Liar {
+        says: Got,
+        room: usize,
+        wait_ms: Option<u64>,
+    }
+
+    impl Wire for Liar {
+        fn read(&mut self, buf: &mut [u8], wait_ms: Option<u64>) -> Got {
+            self.room = buf.len();
+            self.wait_ms = wait_ms;
+            if let [first, .., last] = buf {
+                (*first, *last) = (b'f', b'l');
+            }
+            self.says
+        }
+        fn write_line(&mut self, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+        fn now_ms(&mut self) -> u64 {
+            unreachable!()
+        }
+        fn note(&mut self, _: &str) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn fill_offers_all_the_room_and_counts_no_more() {
+        // autorewritten
+        for (says, len) in [
+            (Got::Data(1), 4),
+            (Got::Data(IN_MAX - 3), IN_MAX),
+            (Got::Data(IN_MAX - 2), IN_MAX),
+            (Got::Data(usize::MAX), IN_MAX),
+            (Got::Data(0), 3),
+            (Got::Eof, 3),
+            (Got::Timeout, 3),
+            (Got::Signal, 3),
+        ] {
+            let mut w = Liar {
+                says,
+                room: 0,
+                wait_ms: None,
+            };
+            let mut b = holding(b"abc");
+            assert_eq!(b.fill(&mut w, Some(7)), says);
+            assert_eq!((w.room, w.wait_ms), (IN_MAX - 3, Some(7)));
+            assert_eq!(b.len(), len, "{says:?}");
+            assert_eq!(b.bytes(4), b"abcf");
+            // Only a buffer that holds all of it has nothing past its end.
+            assert_eq!(b.tail_is_zero(), len == IN_MAX, "{says:?}");
+        }
+        let mut full = holding(&[b'x'; IN_MAX]);
+        assert_eq!(full.fill(&mut sends("y"), None), Got::Data(0));
+        assert_eq!(full.len(), IN_MAX);
+    }
+
+    // ---- the real wire
+
+    /// The real wire on two socket pairs, and the GUI's ends of them: what
+    /// it writes to, and what it reads from.
+    fn wire_and_gui() -> (FdWire, UnixStream, UnixStream) {
+        let (ours_in, gui_out) = UnixStream::pair().unwrap();
+        let (ours_out, gui_in) = UnixStream::pair().unwrap();
+        let file = |s: UnixStream| File::from(OwnedFd::from(s));
+        (FdWire::of(file(ours_in), file(ours_out)), gui_out, gui_in)
+    }
+
+    /// Data, a timeout within its wait, a write, EOF when the GUI's end
+    /// closes, and a failed write once the GUI's reading end is gone.
     #[test]
     fn an_fd_wire_reads_data_times_out_and_sees_eof() {
-        // autoreviewed: original kept
-        use std::io::{Read as _, Write as _};
-        use std::os::fd::OwnedFd;
-        use std::os::unix::net::UnixStream;
-        let (ours_in, mut gui_out) = UnixStream::pair().unwrap();
-        let (ours_out, mut gui_in) = UnixStream::pair().unwrap();
-        let mut w = FdWire::of(
-            File::from(OwnedFd::from(ours_in)),
-            File::from(OwnedFd::from(ours_out)),
-        );
+        // autorewritten
+        let (mut w, mut gui_out, mut gui_in) = wire_and_gui();
         let mut buf = [0u8; 16];
         let t0 = w.now_ms();
         assert_eq!(w.read(&mut buf, Some(30)), Got::Timeout);
@@ -515,25 +645,117 @@ mod tests {
         assert_eq!(w.read(&mut buf, None), Got::Eof);
         drop(gui_in);
         // Rust's runtime ignores SIGPIPE, so this is EPIPE, not a death.
-        let mut failed = false;
-        for _ in 0..64 {
-            if w.write_line(&[b'x'; 4096]).is_err() {
-                failed = true;
-                break;
-            }
-        }
+        let failed = (0..64).any(|_| w.write_line(&[b'x'; 4096]).is_err());
         assert!(failed, "a write to a GUI that has gone fails");
     }
 
     #[test]
+    fn an_fd_wire_waits_as_long_as_asked() {
+        // autorewritten
+        let (mut w, mut gui_out, _gui_in) = wire_and_gui();
+        let mut buf = [0u8; 2];
+        gui_out.write_all(b"abcde").unwrap();
+        // No wait at all is over before the data is looked at.
+        assert_eq!(w.read(&mut buf, Some(0)), Got::Timeout);
+        // The clock is past 0, so the longest wait would overflow it.
+        while w.now_ms() == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(w.read(&mut buf, Some(u64::MAX)), Got::Data(2));
+        assert_eq!(&buf, b"ab");
+        assert_eq!(w.read(&mut buf, None), Got::Data(2));
+        assert_eq!(&buf, b"cd");
+        assert_eq!(w.read(&mut buf, Some(5000)), Got::Data(1));
+        assert_eq!(buf[0], b'e');
+    }
+
+    #[test]
+    fn a_read_that_fails_is_an_eof() {
+        // Always ready, and never readable.
+        let open = || OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let mut w = FdWire::of(open(), open());
+        assert_eq!(w.read(&mut [0; 8], Some(5000)), Got::Eof);
+    }
+
+    // ---- the fake GUI
+
+    #[test]
     fn the_fake_waits_as_asked() {
+        // autorewritten
         let mut w = Fake::default();
         w.inbox.extend([In::After(30), In::Bytes(b"a\n".to_vec())]);
+        w.inbox.extend([In::After(5), In::After(6)]);
         let mut buf = [0u8; 8];
         assert_eq!(w.read(&mut buf, Some(10)), Got::Timeout);
         assert_eq!(w.now, 10);
-        assert_eq!(w.read(&mut buf, Some(100)), Got::Data(2));
-        assert_eq!(w.now, 30);
+        // A wait that ends just as the item comes gets it.
+        assert_eq!(w.read(&mut buf, Some(20)), Got::Data(2));
+        assert_eq!(&buf[..2], b"a\n");
+        assert_eq!(w.now_ms(), 30);
+        // Both pass within one wait, which is then waited in full.
+        assert_eq!(w.read(&mut buf, Some(7)), Got::Timeout);
+        assert_eq!(w.now, 48);
         assert_eq!(w.read(&mut buf, None), Got::Eof);
+        assert_eq!(w.now, 48);
+        assert_eq!(w.waits, [Some(10), Some(20), Some(7), None]);
+    }
+
+    #[test]
+    fn the_fakes_eof_and_signal_stay_and_its_bytes_come_in_chunks() {
+        // autorewritten
+        let mut buf = [0u8; 4];
+        for (item, got) in [(In::Eof, Got::Eof), (In::Signal, Got::Signal)] {
+            let mut w = sends("abcdefg");
+            w.inbox.extend([In::After(9), item]);
+            assert_eq!(w.read(&mut buf, None), Got::Data(4));
+            w.chunk = 2;
+            assert_eq!(w.read(&mut buf, None), Got::Data(2));
+            assert_eq!(&buf[..2], b"ef");
+            assert_eq!(w.read(&mut buf, None), Got::Data(1));
+            assert_eq!(buf[0], b'g');
+            assert_eq!(w.read(&mut buf, None), got);
+            assert_eq!(w.read(&mut buf, Some(3)), got);
+            assert_eq!(w.now, 9);
+        }
+    }
+
+    #[test]
+    fn the_fake_keeps_what_is_written_and_lets_its_peer_answer() {
+        // autorewritten
+        let mut w = Fake::sending(&["first"]);
+        w.writes_left = Some(2);
+        w.peer = Some(Box::new(|m: &Value| {
+            let kind = m.get_str("type").unwrap_or("none");
+            vec![In::Bytes(kind.as_bytes().to_vec())]
+        }));
+        w.write_line(b"{\"type\":\"x\"}\n").unwrap();
+        w.write_line(b"{}\n").unwrap();
+        // The GUI is gone: nothing is looked at, kept or answered.
+        let gone = w.write_line(b"no line").unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe);
+        w.note("a note");
+        assert_eq!(w.sent, ["{\"type\":\"x\"}", "{}"]);
+        assert_eq!(w.types(), ["x", ""]);
+        assert_eq!(w.notes, ["a note"]);
+        let answers = ["first\n", "x", "none"].map(|s| In::Bytes(s.into()));
+        assert_eq!(w.inbox, answers);
+    }
+
+    #[test]
+    #[should_panic(expected = "a line ends in its newline")]
+    fn the_fake_wants_the_newline() {
+        let _ = Fake::default().write_line(b"{}");
+    }
+
+    #[test]
+    #[should_panic(expected = "one line")]
+    fn the_fake_wants_one_line() {
+        let _ = Fake::default().write_line(b"{\n}\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "not JSON")]
+    fn the_fake_wants_json() {
+        let _ = Fake::default().write_line(b"{\n");
     }
 }

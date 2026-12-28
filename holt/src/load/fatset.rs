@@ -2,21 +2,24 @@
 //! [--hidden N]` (not in the usage: run by load's format stage on illumos
 //! and Haiku, other/load.rs `other_newfs_msdos`).
 //!
-//! A FAT formatter that can't be told the source's volume ID, media byte,
-//! OEM name or hidden-sector count (illumos' mkfs -F pcfs writes volume ID
+//! Some FAT formatters can't be told the source's volume ID, media byte,
+//! OEM name or hidden-sector count.  illumos' mkfs -F pcfs writes volume ID
 //! 0, media 0xF8 and "MSWIN4.1"; Haiku's fat add-on a volume ID from the
 //! clock, media 0xF8, "Haiku   " and the partition's size as its hidden
-//! sectors) leaves a FAT that differs from the source's only in those
-//! boot-sector fields.  This sets them in the FAT just made on DEV, in
-//! place: in the boot sector (the volume ID at 39 or, for FAT32, 67; the
-//! media byte at 21; the OEM name at 3..11; the hidden sectors at 28..32),
-//! in FAT32's backup boot sector (`BPB_BkBootSec`) the same, and, for the
-//! media byte, in the first byte of each FAT's entry 0, which repeats it.
+//! sectors.  Their FAT differs from the source's only in those fields, so
+//! this sets them in the FAT just made on DEV, in place:
+//! - in the boot sector: the OEM name at 3..11, the media byte at 21, the
+//!   hidden sectors at 28..32, the volume ID at 39 or, for FAT32, 67;
+//! - the same in FAT32's backup boot sector (`BPB_BkBootSec`);
+//! - the media byte also in each FAT, whose entry 0 repeats it in its first
+//!   byte.
+//!
 //! Nothing else is written.  Every read and write is a whole sector at a
 //! sector's offset, as illumos' raw (character) disk nodes take them.
-//! First DEV must hold a FAT with an extended boot record (the volume ID's
-//! place); after writing, it is read back and probed, and the probe must
-//! show what was set.
+//!
+//! DEV must already hold a FAT with an extended boot record (the volume
+//! ID's place).  After writing, the boot sector is read back and probed, and
+//! the probe must show the volume ID that was set.
 
 use crate::bytes::{le16, le32};
 use std::fs::{File, OpenOptions};
@@ -34,25 +37,28 @@ pub struct Set {
 /// A FAT volume ID as bko-holt's probe prints it (XXXX-XXXX, hex), as the
 /// boot sector's 32-bit number.
 pub fn parse_id(s: &str) -> Option<u32> {
-    let (hi, lo) = s.split_once('-')?;
-    if hi.len() != 4
-        || lo.len() != 4
-        || !hi.bytes().chain(lo.bytes()).all(|c| c.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some((u32::from_str_radix(hi, 16).ok()? << 16) | u32::from_str_radix(lo, 16).ok()?)
+    // autorewritten
+    let half = |digits: &str| {
+        // from_str_radix alone would take "+123" too.
+        if digits.len() != 4 || !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    };
+    let (high, low) = s.split_once('-')?;
+    Some((half(high)? << 16) | half(low)?)
 }
 
 /// An OEM name as the probe prints it (its trailing spaces dropped): 1 to 8
 /// printable ASCII characters, space-padded.
 pub fn parse_oem(s: &str) -> Option<[u8; 8]> {
-    if s.is_empty() || s.len() > 8 || !s.bytes().all(|c| (0x20..0x7f).contains(&c)) {
+    let printable = s.bytes().all(|c| matches!(c, b' '..=b'~'));
+    if !matches!(s.len(), 1..=8) || !printable {
         return None;
     }
-    let mut o = [b' '; 8];
-    o[..s.len()].copy_from_slice(s.as_bytes());
-    Some(o)
+    let mut name = [b' '; 8];
+    name[..s.len()].copy_from_slice(s.as_bytes());
+    Some(name)
 }
 
 /// The boot sector's geometry, checked: bytes per sector, reserved sectors,

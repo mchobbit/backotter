@@ -436,7 +436,8 @@ impl crate::load::commands::Builder<'_> {
     /// Whether nothing was mounted by E, a line of fstab, when the dump was
     /// made: nothing at its place, or another file system over it there (whose
     /// files the backup has), though the dump knows the mounts.  Not said
-    /// of /, nor of an ESP or what is below /boot, which the restore needs.
+    /// of /, nor, where nothing else was there, of an ESP or what is below
+    /// /boot, which the restore needs.
     fn line_off(&self, e: &Value) -> bool {
         let (Some(file), Some(on)) = (e.get_str("file"), e.get_str("resolves_to")) else {
             return false;
@@ -444,15 +445,14 @@ impl crate::load::commands::Builder<'_> {
         let mounts = self.layout.arr(&["storage", "mounts"]);
         let esps = self.layout.arr(&["boot", "esps"]);
         let esp = esps.iter().any(|x| x.get_str("device") == Some(on));
+        let needed = esp || file == "/boot" || file.starts_with("/boot/");
         self.fam == Some(super::Family::FreeBsd)
             && file.starts_with('/')
-            && !["/", "/boot"].contains(&file)
-            && !file.starts_with("/boot/")
-            && !esp
+            && file != "/"
             && mounts.iter().any(|m| m.get_str("target") == Some("/"))
             && match top(mounts, file) {
                 Some(m) => m.get_str("device").is_some_and(|d| d != on),
-                None => self.fstab_real_mount_point(e, file).is_none(),
+                None => !needed && self.fstab_real_mount_point(e, file).is_none(),
             }
     }
 

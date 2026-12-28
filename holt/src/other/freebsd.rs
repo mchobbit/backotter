@@ -2190,6 +2190,34 @@ pub(super) mod tests {
         }
     }
 
+    /// A data disk mounted by hand where fstab has a noauto line for the ESP:
+    /// its files went onto the ESP.  With nothing mounted there, the ESP is
+    /// (the boot stage needs it).
+    #[test]
+    fn a_disk_mounted_where_fstab_has_the_esp() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd0p1\t/boot/efi\tmsdosfs\trw,noauto";
+        let (t, r, _) = uefi_ufs("fbsd-espline", "/dev/vtbd0p2", Some((img, line)));
+        let answers = r.answers;
+        let root = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n";
+        for there in [None, Some("/dev/vtbd1p1\t/boot/efi\tufs\trw\t0 0\n")] {
+            let mut r = crate::sys::FakeRunner::default();
+            r.answers.clone_from(&answers);
+            let mounts = format!("{root}{}", there.unwrap_or_default());
+            let (_, b, _) = dump_and_plan(&t, r.with("mount -p", &mounts));
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let at: Vec<&str> = b
+                .stage(crate::load::Stage::Mount)
+                .iter()
+                .filter(|c| c.argv[0] == "mount" && c.argv.last().unwrap().ends_with("/boot/efi"))
+                .map(|c| c.argv[2].as_str())
+                .collect();
+            let want = if there.is_some() { "ufs" } else { "msdosfs" };
+            assert_eq!(at, [want], "{:?}", b.notes);
+        }
+    }
+
     /// Bsd-night U, b07: a FAT mounted by hand too; its root takes no mode
     /// or times, which must not fail the restore.
     #[test]

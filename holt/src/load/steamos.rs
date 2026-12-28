@@ -135,6 +135,15 @@ fn lacks(st: &Value, x: &str) -> Lacks {
     }
 }
 
+/// Where the restored tree under the target directory T has the path AT.
+fn on_target(t: &str, at: &str) -> String {
+    if at == "/" {
+        t.to_string()
+    } else {
+        format!("{t}{at}")
+    }
+}
+
 /// Why load doesn't take FLAG, which changes a partition's name or size.
 pub(crate) fn not_with(flag: &str) -> String {
     format!(
@@ -847,65 +856,51 @@ impl Builder<'_> {
 
     /// The check's expectations, from boot.steamos and the target's disks.
     fn steamos_want(&self, st: &Value) -> Want {
-        let slots = |f: &dyn Fn(Lacks) -> bool| -> Vec<String> {
-            SLOTS
-                .iter()
-                .filter(|x| f(lacks(st, x)))
-                .map(ToString::to_string)
-                .collect()
+        // autorewritten
+        let slots = |such: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let slots = SLOTS.into_iter().filter(|x| such(x));
+            slots.map(str::to_string).collect()
         };
         let mut w = Want {
             slf: self_slot(st).unwrap_or_default(),
             selected: st
-                .at(&["esp", "selected"])
-                .and_then(Value::as_str)
+                .str_at(&["esp", "selected"])
                 .unwrap_or_default()
                 .to_string(),
-            no_grub: slots(&|l| l.grub),
-            bad_grub: slots(&|l| l.program),
-            no_cfg: slots(&|l| l.cfg),
-            loaders: SLOTS
-                .iter()
-                .filter(|x| own_loader(st, x).is_some_and(|l| l.1))
-                .map(ToString::to_string)
-                .collect(),
+            no_grub: slots(&|x| lacks(st, x).grub),
+            bad_grub: slots(&|x| lacks(st, x).program),
+            no_cfg: slots(&|x| lacks(st, x).cfg),
+            loaders: slots(&|x| matches!(own_loader(st, x), Some((_, true)))),
             ..Want::default()
         };
+        // The disk of the last role found: home's, as a rule.
         let mut root_disk = None;
-        for l in LABELS {
-            let Some(r) = role(st, l) else { continue };
-            let dev = s(r, "device").unwrap_or_default();
-            let Some((disk, number)) = self.layout.disks.iter().find_map(|d| {
-                d.parts
-                    .iter()
-                    .find(|p| p.name == dev)
-                    .map(|p| (d.name.clone(), p.number))
-            }) else {
-                continue;
-            };
-            let (Some(tgt), Some(node)) =
-                (self.names.mapping.target_of(&disk), self.names.dev(&dev))
-            else {
+        for label in LABELS {
+            let Some(r) = role(st, label) else { continue };
+            let dev = r.get_str("device").unwrap_or_default();
+            let mut disks = self.layout.disks.iter();
+            let found = disks.find_map(|d| Some((d, d.parts.iter().find(|p| p.name == dev)?)));
+            let Some((d, p)) = found else { continue };
+            let target = self.names.mapping.target_of(&d.name);
+            let (Some(target), Some(node)) = (target, self.names.dev(dev)) else {
                 continue;
             };
             w.roles.push(RoleWant {
-                label: l.to_string(),
-                disk: format!("/dev/{tgt}"),
-                number,
+                label: label.to_string(),
+                disk: format!("/dev/{target}"),
+                number: p.number,
                 node,
                 partuuid: s(r, "partuuid").unwrap_or_default(),
                 uuid: s(r, "uuid").unwrap_or_default(),
             });
-            root_disk = Some(disk);
+            root_disk = Some(d.name.as_str());
         }
-        for d in self.layout.arr(&["storage", "disks"]) {
-            if s(d, "name") != root_disk {
-                continue;
-            }
+        let disks = self.layout.arr(&["storage", "disks"]).iter();
+        for d in disks.filter(|d| d.get_str("name") == root_disk) {
             for p in objs(d.get("partitions")) {
-                if let (Some(n), Some(u)) = (s(p, "partlabel"), s(p, "uuid")) {
-                    if !n.is_empty() && !LABELS.contains(&n.as_str()) {
-                        w.others.push((n, u));
+                if let (Some(name), Some(uuid)) = (s(p, "partlabel"), s(p, "uuid")) {
+                    if !name.is_empty() && !LABELS.contains(&name.as_str()) {
+                        w.others.push((name, uuid));
                     }
                 }
             }
@@ -920,104 +915,92 @@ impl Builder<'_> {
     /// upper root origin").  `bko-holt ovl-origin` rewrites it to the
     /// restored /etc's handle when it named the source's (the dump's
     /// `slots[].etc_handle` and rootfs-X's UUID), and otherwise leaves it,
-    /// with a warning (`crate::ovlorigin`).  The copied-up entries the dump
-    /// paired with their own lower files (`slots[].etc_origins`, on its
-    /// standard input) are rewritten the same way; the others are checked.
-    /// A slot whose var had no upper when the dump was made (it never
-    /// booted: `etc_origins_upper_absent`) has the step too, told so with
-    /// --upper-absent: it finds nothing to do unless one is restored after
-    /// all.  Without the flag a missing upper is a warning.
+    /// with a warning (`crate::ovlorigin`).
     fn steamos_origins(&self, st: &Value) -> Vec<Cmd> {
-        let t = &self.opts.target;
         let Some(slf) = self_slot(st) else {
             return Vec::new();
         };
         let exe = std::env::current_exe()
             .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-        let at = |p: &str| {
-            if p == "/" {
-                t.clone()
+        let of_slot = |x| self.steamos_origin(st, &slf, x, &exe);
+        SLOTS.into_iter().filter_map(of_slot).collect()
+    }
+
+    /// Slot X's, run as EXE; none without both its partitions.
+    fn steamos_origin(&self, st: &Value, slf: &str, x: &str, exe: &str) -> Option<Cmd> {
+        // autorewritten
+        let (rootfs, var) = (format!("rootfs-{x}"), format!("var-{x}"));
+        let fsid = role(st, &rootfs)?.get_str("uuid");
+        role(st, &var)?;
+        let in_tree = |label| Some(on_target(&self.opts.target, tree_path(label, slf)?));
+        let upper = format!("{}/{ETC_UPPER}", in_tree(&var)?);
+        let etc = format!("{}/etc", in_tree(&rootfs)?);
+        let what = format!("SteamOS slot {x}'s /etc overlay");
+
+        let mut argv = vec![exe, "ovl-origin", "--what", &what];
+        let dumped = slot(st, x);
+        if let Some(handle) = dumped.and_then(|v| v.get_str("etc_handle")) {
+            argv.extend(["--source", handle]);
+        }
+        if let Some(fsid) = fsid.filter(|u| !u.is_empty()) {
+            argv.extend(["--source-uuid", fsid]);
+        }
+        // The copied-up entries the dump paired with their own lower files, a
+        // JSON array on its standard input, are rewritten the same way; the
+        // others are checked.  (None: an older dump, or nothing to pair.)
+        let paired = dumped
+            .and_then(|v| v.get("etc_origins"))
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        if paired.is_some() {
+            argv.extend(["--entries", "-"]);
+        }
+        // A slot whose var had no upper when the dump was made (it never
+        // booted) has the step too, told so: it finds nothing to do unless one
+        // is restored after all.  Without the flag a missing upper is a warning.
+        let absent = slot_says(st, x, &["etc_origins_upper_absent"]);
+        if absent {
+            argv.push("--upper-absent");
+        }
+        argv.extend([upper.as_str(), etc.as_str()]);
+
+        let xattr = crate::ovlorigin::XATTR;
+        let why = if absent {
+            format!(
+                "{var} had no /etc upper when the dump was made (slot {x} never booted): nothing to do, unless one is restored after all, whose {xattr} then is rewritten to the restored /etc's handle if it named the source's"
+            )
+        } else {
+            let entries = if paired.is_some() {
+                "; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way"
             } else {
-                format!("{t}{p}")
-            }
+                ""
+            };
+            format!(
+                "{var}'s /etc upper root: its {xattr} names the source {rootfs}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}"
+            )
         };
-        SLOTS
-            .iter()
-            .filter_map(|x| {
-                let (rl, vl) = (format!("rootfs-{x}"), format!("var-{x}"));
-                let r = role(st, &rl)?;
-                role(st, &vl)?;
-                let (root, var) = (tree_path(&rl, &slf)?, tree_path(&vl, &slf)?);
-                let mut a = vec![
-                    exe.clone(),
-                    "ovl-origin".into(),
-                    "--what".into(),
-                    format!("SteamOS slot {x}'s /etc overlay"),
-                ];
-                if let Some(h) = slot(st, x).and_then(|v| s(v, "etc_handle")) {
-                    a.extend(["--source".into(), h]);
-                }
-                if let Some(u) = s(r, "uuid").filter(|u| !u.is_empty()) {
-                    a.extend(["--source-uuid".into(), u]);
-                }
-                // The entries dump paired: a JSON array on stdin (none: an
-                // older dump, or nothing to pair).
-                let paired = slot(st, x)
-                    .and_then(|v| v.get("etc_origins"))
-                    .and_then(Value::as_array)
-                    .filter(|v| !v.is_empty())
-                    .map(|v| Value::Arr(v.clone()).compact());
-                if paired.is_some() {
-                    a.extend(["--entries".into(), "-".into()]);
-                }
-                let absent = slot(st, x)
-                    .and_then(|v| v.get("etc_origins_upper_absent"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-                if absent {
-                    a.push("--upper-absent".into());
-                }
-                a.push(format!("{}/{ETC_UPPER}", at(var)));
-                a.push(format!("{}/etc", at(root)));
-                let entries = if paired.is_some() {
-                    "; the copied-up entries the dump paired with their own lower files (below) get the restored files' handles the same way"
-                } else {
-                    ""
-                };
-                let why = if absent {
-                    format!("{vl} had no /etc upper when the dump was made (slot {x} never booted): nothing to do, unless one is restored after all, whose {} then is rewritten to the restored /etc's handle if it named the source's", crate::ovlorigin::XATTR)
-                } else {
-                    format!("{vl}'s /etc upper root: its {} names the source {rl}'s /etc by inode, which the restore made anew; 3.8's initramfs mounts the overlay with the index on, which checks it (ESTALE otherwise): rewritten to the restored /etc's handle, nothing else changed, when it named the source's /etc{entries}", crate::ovlorigin::XATTR)
-                };
-                Some(
-                    Cmd {
-                        argv: a,
-                        stdin: paired.map(|p| p + "\n"),
-                        why: Some(why),
-                        ..Cmd::default()
-                    }
-                    .warns(),
-                )
-            })
-            .collect()
+        let mut cmd = Cmd::new(&argv).why(why).warns();
+        cmd.stdin = paired.map(|v| v.compact() + "\n");
+        Some(cmd)
     }
 
     /// The boot stage on `SteamOS` (docs/design/steamos.md, "load").
     pub(crate) fn steamos_boot(&mut self, st: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.steamos_problems(st);
-        let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored rootfs"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
         let what = "SteamOS: the ESP (steamcl, the boot records), both efi partitions (GRUB, the partsets) and both rootfs are restored as they were; no mkinitcpio, no grub-install, no update-grub, no steamcl-install, no chroot: every PARTUUID and fsid they name is kept";
         self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, &self.steamos_want(st))])
+        let t = self.opts.target.clone();
+        let check = check_script(&t, &self.steamos_want(st));
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: the restored rootfs"
+            )),
+            self.atimes_cmd(&t, "if-missing"),
+            Cmd::note(what),
+            Cmd::new(&["sh", "-c", &check])
                 .why("the partsets match the target's GPT, each slot's GRUB leads to its own rootfs, kernel and initramfs, and the boot records select the dump's slot, in the restored tree")
                 .warns(),
-        );
+        ];
         out.extend(self.steamos_origins(st));
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());

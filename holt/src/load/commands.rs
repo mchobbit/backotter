@@ -3830,6 +3830,69 @@ fn leaf(
     }
 }
 
+/// The imported pool P without the devices that were gone when the dump was
+/// made (`vdev_gone`), or that hold nothing now (wiped since: their disk needs
+/// no target), where the pool is whole without them, and what to say of each:
+/// a cache device or hot spare, which holds nothing another device doesn't,
+/// and all but one of a mirror's.  A disk that died is the usual reason for a
+/// restore, and none to refuse it.  Not a raidz's, which `zpool create` makes
+/// only with all of its devices.
+fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
+    let pool = s(p, "name").unwrap_or_default();
+    let mut p = p.clone();
+    let mut said = Vec::new();
+    let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
+    let gone = |n: &str, v: &Value| {
+        let unused = |src: String| names.layout.disk(&src).is_some_and(|d| !d.used);
+        v.get("vdevs").is_none() && (vdev_gone(names, v, n) || names.src_of_path(&path(n, v)).is_some_and(unused))
+    };
+    for (k, word, class) in [("l2cache", "cache device", "cache"), ("spares", "hot spare", "spare")] {
+        if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
+            let mut left = Vec::new();
+            kids.retain(|(n, v)| {
+                let g = gone(n, v);
+                if g {
+                    left.push(path(n, v));
+                }
+                !g
+            });
+            if !left.is_empty() {
+                said.push(format!("ZFS pool {pool}: its {word} {} was gone or empty when the dump was made, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+            }
+        }
+    }
+    let mut mirrors = |tops: &mut Vec<(String, Value)>| {
+        for (n, v) in tops {
+            if v.get_str("vdev_type") != Some("mirror") {
+                continue;
+            }
+            let Some(Value::Obj(kids)) = v.get_mut("vdevs") else {
+                continue;
+            };
+            let left: Vec<String> = kids.iter().filter(|(n, v)| gone(n, v)).map(|(n, v)| path(n, v)).collect();
+            if left.is_empty() || left.len() == kids.len() {
+                continue;
+            }
+            kids.retain(|(n, v)| !gone(n, v));
+            let (first, one) = kids[0].clone();
+            let now = if kids.len() == 1 { "one disk, not a mirror" } else { "a mirror of those left" };
+            said.push(format!("ZFS pool {pool}: {} of its {n} was gone or empty when the dump was made: a restore makes {n} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", left.join(", "), path(&first, &one)));
+            if kids.len() == 1 {
+                (*n, *v) = (first, one);
+            }
+        }
+    };
+    if let Some(Value::Obj(root)) = p.at_mut(&["vdevs", "vdevs"]) {
+        if let Some(Value::Obj(tops)) = root.first_mut().and_then(|(_, r)| r.get_mut("vdevs")) {
+            mirrors(tops);
+        }
+    }
+    if let Some(Value::Obj(tops)) = p.at_mut(&["vdevs", "logs"]) {
+        mirrors(tops);
+    }
+    (p, said)
+}
+
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
 const UNKNOWN: &str = " isn't a device the layout knows";
@@ -3855,6 +3918,7 @@ pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
         nowhere: RefCell::default(),
     };
     let mut probs = vec![];
+    let (p, _) = &without_gone(&names, p);
     let root = p.at(&["vdevs", "vdevs"]).and_then(Value::as_object);
     let root = root.and_then(|o| o.first()).and_then(|(_, r)| r.get("vdevs"));
     let more = ["logs", "l2cache", "spares", "special", "dedup"].map(|k| p.at(&["vdevs", k]));
@@ -3863,6 +3927,18 @@ pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
     }
     probs.extend(unmade_classes(&s(p, "name").unwrap_or_default(), p));
     probs
+}
+
+/// What a restore of LAYOUT makes the imported pool P without (`without_gone`).
+pub(crate) fn made_without(layout: &Layout, p: &Value) -> Vec<String> {
+    let mapping = Mapping::default();
+    let names = Names {
+        layout,
+        mapping: &mapping,
+        made: BTreeMap::new(),
+        nowhere: RefCell::default(),
+    };
+    without_gone(&names, p).1
 }
 
 /// The paths of those that LAYOUT has no device for.  The dump says so, of
@@ -5382,6 +5458,8 @@ impl Builder<'_> {
             }
         }
         for p in pools {
+            let (p, said) = without_gone(&self.names, &p);
+            self.notes.extend(said);
             let mut words = vec![];
             let mut leaves = vec![];
             let mut probs = vec![];

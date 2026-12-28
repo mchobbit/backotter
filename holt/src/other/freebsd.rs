@@ -665,7 +665,9 @@ pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
 
 /// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
 /// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
-/// device (`unknown_vdevs`, load's own check).
+/// device (`unknown_vdevs`, load's own check).  And of what else load
+/// refuses of a pool's devices, or makes the pool without: said now, while
+/// the pool can still be put right, not when its disks are all that is lost.
 fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], left_out: &[String]) {
     let v = Obj::new()
         .set("format", crate::report::FORMAT)
@@ -677,13 +679,22 @@ fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], lef
     };
     for p in l.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
         let (mut vdevs, mut disks) = (Vec::new(), Vec::new());
+        for w in crate::load::commands::made_without(&l, p) {
+            sys.warn(w);
+        }
+        let mut refused = crate::load::commands::vdev_refusals(&l, p);
         for x in crate::load::commands::unknown_vdevs(&l, p) {
             let mut on = disks_of(sys, std::slice::from_ref(&x), seen);
             on.retain(|d| left_out.contains(d));
             if !on.is_empty() {
+                refused.retain(|r| !r.contains(&x));
                 vdevs.push(x);
             }
             disks.extend(on);
+        }
+        if !refused.is_empty() {
+            let n = p.get_str("name").unwrap_or("?");
+            sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Where a device is missing, replace it (`zpool replace {n}`) or, a log, remove it (`zpool remove {n}`); then dump and back up again.  Or, if the system can do without the pool, export it (`zpool export {n}`) and dump and back up without its disks (--exclude-disk)", refused.join("; ")), None);
         }
         if vdevs.is_empty() {
             continue;
@@ -1139,9 +1150,7 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
-    if !left_out.is_empty() {
-        warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
-    }
+    warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
     let mut evidence = vec![format!(
         "machdep.bootmethod says {}",
         firmware.to_uppercase()

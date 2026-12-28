@@ -25380,6 +25380,51 @@ fn zfs_quotas_and_delegations_are_set_after_the_restore() {
     );
 }
 
+/// BSD night Z: a cache device or hot spare that died, or that was wiped,
+/// refused the whole restore, though a pool is whole without them; and so did
+/// the dead disk of a mirror.
+#[test]
+fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
+    let (a, b) = (leaf3("vda"), leaf3("vdb"));
+    let gone = r#""5990407340329938835": {"name": "5990407340329938835", "vdev_type": "disk", "path": "5990407340329938835"}"#;
+    let says = |l: &Built, t: &str| assert!(l.notes.iter().any(|n| n.contains(t)), "{t}: {:?}", l.notes);
+    let l = pool_with_vdevs(&a, Some(&format!("{gone}, {b}")));
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert_eq!(create_words(&l), "rpool /dev/vda3 spare /dev/vdb3");
+    says(&l, "ZFS pool rpool: its hot spare 5990407340329938835 was gone or empty when the dump was made");
+    assert_eq!(create_words(&pool_with_vdevs(&a, Some(gone))), "rpool /dev/vda3");
+
+    let mirror = |kids: &str| format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{kids}}}}}"#);
+    let l = pool_with_vdevs(&mirror(&format!("{gone}, {b}")), None);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert_eq!(create_words(&l), "rpool /dev/vdb3");
+    says(&l, "a restore makes mirror-0 without it, one disk, not a mirror.  To add a disk to it after a restore: zpool attach rpool /dev/vdb3 DEVICE");
+    let l = pool_with_vdevs(&mirror(&format!("{a}, {gone}, {b}")), None);
+    assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3");
+    says(&l, "a mirror of those left");
+    // Controls: a mirror with nothing left, and a raidz, are refused.
+    assert!(!pool_with_vdevs(&mirror(gone), None).problems.is_empty());
+    let raidz = mirror(&format!("{a}, {gone}, {b}")).replace("mirror", "raidz1");
+    let raidz = raidz.replace(r#""vdev_type": "raidz1""#, r#""vdev_type": "raidz""#);
+    let l = pool_with_vdevs(&raidz, None);
+    assert!(l.problems.iter().any(|p| p.contains("5990407340329938835")), "{:?}", l.problems);
+
+    // A cache on a disk that holds nothing now.
+    let mut v = corpus_value("freebsd15");
+    add_disk_like(&mut v, "vtbd0", "vtbd1");
+    let d = at_mut(&mut v, &["storage", "disks"]).as_array_mut().unwrap().last_mut().unwrap();
+    for k in ["partition_table", "content"] {
+        d.put(k, Value::Null);
+    }
+    d.put("partitions", Vec::<Value>::new());
+    let c = crate::json::parse(r#"{"/dev/vtbd1": {"name": "/dev/vtbd1", "vdev_type": "disk", "path": "/dev/vtbd1", "state": "OFFLINE"}}"#).unwrap();
+    at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"]).put("l2cache", c);
+    let l = freebsd_plan(&v);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert!(!words(&l, Stage::Assemble).contains(" cache "), "{}", words(&l, Stage::Assemble));
+    says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
+}
+
 /// BSD night Z: a dataset that a file system mounted after it hid (a UFS with
 /// `late` in fstab, on a directory above it).  The backup has what hid it at
 /// its path; mounted for the restore, the dataset would take those files.

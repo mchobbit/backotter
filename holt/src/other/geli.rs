@@ -2153,6 +2153,38 @@ pub(crate) mod tests {
         assert_eq!(dump(&[eli], &[], false, &["vtbd1"]), none);
     }
 
+    /// BSD night Z, 2026-12-28: a pool with a device missing or a kind of
+    /// device load doesn't make is said by the dump, while something can be
+    /// done about it: refused (raidz, special), or made without (a mirror).
+    #[test]
+    fn a_pool_load_refuses_or_makes_smaller_is_said_by_the_dump() {
+        let dump = |vdevs: &str, special: &str| {
+            let (t, r) = two_zroots();
+            let json = format!(r#"{{"pools": {{"zroot": {{"vdevs": {{"zroot": {{"vdevs": {{{vdevs}}}}}}}{special}}}}}}}"#);
+            let r = r
+                .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -j --json-int -P zroot", &json);
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, Some(&os), "x", &[]);
+            let refused: Vec<String> = v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("for its pool zroot")).map(str::to_string).collect();
+            let without = sys.warnings().into_iter().filter(|w| w.contains("a restore makes")).collect::<Vec<_>>();
+            (refused, without)
+        };
+        let here = r#""/dev/vtbd1p1": {"name": "/dev/vtbd1p1", "vdev_type": "disk", "path": "/dev/vtbd1p1"}"#;
+        let gone = r#""5990407340329938835": {"name": "5990407340329938835", "vdev_type": "disk", "path": "5990407340329938835"}"#;
+        let group = |ty: &str| format!(r#""{ty}-0": {{"name": "{ty}-0", "vdev_type": "{ty}", "vdevs": {{{here}, {gone}}}}}"#);
+        assert_eq!(dump(here, ""), (vec![], vec![]));
+        let (refused, without) = dump(&group("mirror"), "");
+        assert_eq!(refused, Vec::<String>::new());
+        assert!(without.len() == 1 && without[0].contains("5990407340329938835 of its mirror-0 was gone or empty"), "{without:?}");
+        let (refused, without) = dump(&group("raidz"), "");
+        assert_eq!(without, Vec::<String>::new());
+        assert!(refused.len() == 1 && refused[0].starts_with("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool zroot: ZFS vdev 5990407340329938835 isn't"), "{refused:?}");
+        let (refused, _) = dump(here, r#", "special": {"/dev/vtbd0p3.eli": {"name": "/dev/vtbd0p3.eli", "vdev_type": "disk", "path": "/dev/vtbd0p3.eli"}}"#);
+        assert!(refused.len() == 1 && refused[0].contains("ZFS pool zroot has special vdevs"), "{refused:?}");
+    }
+
     /// The pool of a disk left out has no say in whether load refuses the
     /// dump, which has nothing of it (F5 of 904f1d11's review): an encrypted
     /// clone outside its encryption root, a `zpool status` or `zpool get`

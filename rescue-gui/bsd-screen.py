@@ -695,11 +695,12 @@ class Tests:
         self.launch(typed="^C")
         self.ready()
         self.to_password()
-        # Held until the console is there: else the kernel misses Alt's
-        # release and takes Ctrl+C for Alt+Ctrl+C.  That works too, but the
-        # screen then shows ^[^C.
-        self.q.press("ctrl", "alt", "f1", hold=0.3)
+        self.q.press("ctrl", "alt", "f1")
         time.sleep(1.5)
+        # An earlier case's Alt+F9 leaves the kernel thinking that a PS/2
+        # keyboard's Alt is held (ui.md, "Leaving X by hand"): the screen
+        # would show ^[^C.  A tap ends that.
+        self.q.press("alt")
         self.q.press("ctrl", "c")
         self.ended(130)
 

@@ -73,7 +73,9 @@ Its files are in `/var/run/backotter/gui`: `Xorg.log`, `Xorg.out`,
 `xorg.conf` and `skin.log` stay there after the end, until the next start.
 If the screen is black, Ctrl+Alt+F1 shows the text console and Alt+F9 goes
 back.  On the text console, Ctrl+C ends the graphical screen and brings the
-text screens.  It also ends a restore that is running.
+text screens.  It also ends a restore that is running.  If letters then do
+odd things in the text screens, tap Alt once: after Alt+F9, FreeBSD may
+think that a PS/2 keyboard's Alt is still held.
 
 If the launcher itself was killed, the graphical screen may still run.  A
 new start then names the pids still running and exits 1.

@@ -928,6 +928,13 @@ X server can read every key.
   the kernel still paints X's terminal, black, over X's picture (measured,
   UEFI guest: a redraw 0 or 0.02 s after the switch was lost 10 times of 10,
   one after 0.05 s or more never).
+- **Alt can stay "held" on the text consoles** (measured, BIOS guest, PS/2
+  keyboard).  Alt's release after Alt+F9 goes to X, and the kernel misses
+  it.  From then on a text console gets Esc before every letter, also after
+  X has ended, until Alt is tapped once.  So the text screens would take a
+  typed password wrongly.  Not cured yet: the launcher could perhaps reset
+  the keyboard when it ends.  It wasn't seen with the USB keyboard of the
+  UEFI guest.
 
 **How it ends.**  The launcher runs no reboot and no text UI.  As the
 skin's contract says, it reports by exit code and its caller acts.

@@ -178,8 +178,15 @@ pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
     }
 }
 
+/// The mount of MOUNTS (a dump's) that is seen at FILE: the last one there.
+fn top<'a>(mounts: &'a [Value], file: &str) -> Option<&'a Value> {
+    let there = |m: &&Value| m.get_str("target") == Some(file);
+    mounts.iter().rev().find(there)
+}
+
 /// A UFS or FAT that load makes again and that was mounted nowhere when the
-/// dump was made, or a GELI provider that wasn't attached: no backup of files
+/// dump was made, or was covered by another at the same place (`warn_covered`
+/// warns of that), or a GELI provider that wasn't attached: no backup of files
 /// has what is on it.
 pub(super) struct Unmounted {
     pub dev: String,
@@ -187,6 +194,7 @@ pub(super) struct Unmounted {
     is: String,
     /// A GELI provider that wasn't attached.
     shut: bool,
+    covered: bool,
     /// Its line of fstab: the mount point, and ", noauto" where it is that.
     line: Option<(String, &'static str)>,
 }
@@ -220,7 +228,10 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
             let ty = c.get_str("type")?;
             let files = ty == "ufs" || ty == "vfat" && !crate::load::unbacked::is_esp(d);
             let ours = shut || known && files;
-            if !ours || mounts.iter().any(|m| m.get_str("device") == Some(dev)) {
+            let of_dev = |m: &&Value| m.get_str("device") == Some(dev);
+            let mut at = mounts.iter().filter(of_dev).filter_map(|m| m.get_str("target"));
+            let covered = mounts.iter().any(|m| of_dev(&m));
+            if !ours || at.any(|f| top(mounts, f).is_some_and(|m| of_dev(&m))) {
                 return None;
             }
             let label = c.get_str("label").filter(|l| !l.is_empty());
@@ -237,6 +248,7 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
                 dev: dev.to_string(),
                 is,
                 shut,
+                covered,
                 line: line.and_then(|e| {
                     let opts = e.get_str("options").unwrap_or_default();
                     let off = opts.split(',').any(|o| o == "noauto");
@@ -250,7 +262,7 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
 /// `dump`'s warning of the `unmounted` of STORAGE: at the restore it is too
 /// late.
 pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
-    for u in unmounted(storage) {
+    for u in unmounted(storage).into_iter().filter(|u| !u.covered) {
         let (isnt, then) = if u.shut {
             ("attached", "attach and mount it")
         } else {
@@ -394,8 +406,9 @@ impl crate::load::commands::Builder<'_> {
             let ours = matches!(kind, "ufs" | "msdosfs")
                 && !listed.iter().any(|e| {
                     // (Its line may name the place through a link.)
-                    e.get_str("file") == Some(at)
-                        || e.get_str("resolves_to") == m.get_str("device") && !self.line_off(e)
+                    let same = e.get_str("file") == Some(at)
+                        || e.get_str("resolves_to") == m.get_str("device");
+                    same && !self.line_off(e)
                 })
                 && self.filesystems.iter().any(|(d, ..)| *d == dev)
                 && crate::load::commands::safe_target_subpath(at);
@@ -415,7 +428,8 @@ impl crate::load::commands::Builder<'_> {
     }
 
     /// Whether nothing was mounted by E, a line of fstab, when the dump was
-    /// made: nothing at its place, though the dump knows the mounts.  Not said
+    /// made: nothing at its place, or another file system over it there (whose
+    /// files the backup has), though the dump knows the mounts.  Not said
     /// of /, nor of an ESP or what is below /boot, which the restore needs.
     fn line_off(&self, e: &Value) -> bool {
         let (Some(file), Some(on)) = (e.get_str("file"), e.get_str("resolves_to")) else {
@@ -430,8 +444,10 @@ impl crate::load::commands::Builder<'_> {
             && !file.starts_with("/boot/")
             && !esp
             && mounts.iter().any(|m| m.get_str("target") == Some("/"))
-            && !mounts.iter().any(|m| m.get_str("target") == Some(file))
-            && self.fstab_real_mount_point(e, file).is_none()
+            && match top(mounts, file) {
+                Some(m) => m.get_str("device").is_some_and(|d| d != on),
+                None => self.fstab_real_mount_point(e, file).is_none(),
+            }
     }
 
     /// `FreeBSD`'s `unbacked_note` (load/unbacked.rs, whose words these are) for
@@ -447,6 +463,8 @@ impl crate::load::commands::Builder<'_> {
         let (is, line) = (&u.is, u.line_said());
         let (was, then) = if u.shut {
             ("wasn't attached", "attach and mount it")
+        } else if u.covered {
+            ("was covered by another mount", "unmount what covers it")
         } else {
             ("was mounted nowhere", "mount it")
         };
@@ -470,6 +488,10 @@ impl crate::load::commands::Builder<'_> {
         }
         let on = e.get_str("resolves_to");
         let mounts = self.layout.arr(&["storage", "mounts"]);
+        if top(mounts, file).is_some() {
+            self.notes.push(format!("another file system was mounted over fstab's {file} ({src}) when the dump was made: the backup has that one's files, and they go back onto it; the restored system mounts {file} as its fstab says"));
+            return true;
+        }
         let there = mounts.iter().find(|m| m.get_str("device") == on);
         let files = match there.and_then(|m| m.get_str("target")) {
             Some(at) => format!("its files come back through {at}, where it was mounted"),

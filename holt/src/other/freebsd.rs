@@ -2165,21 +2165,28 @@ pub(super) mod tests {
                 .collect()
         };
         let elsewhere = format!("{root}/dev/vtbd1p1\t/here\tufs\trw\t0 0\n");
-        for (mounts, at, said) in [
-            (root, None, "it isn't for the restore either; "),
-            (&elsewhere, Some("/mnt/bko-target/here"), "its files come back through /here, "),
+        // (g03: /usb mounted, and the ESP over it.)
+        let covered = format!("{root}/dev/vtbd1p1\t/usb\tufs\trw\t0 0\n/dev/vtbd0p1\t/usb\tmsdosfs\trw\t0 0\n");
+        let off = |then: &str| {
+            format!("fstab's /usb (vtbd1p1) wasn't mounted when the dump was made: {then}; ")
+        };
+        for (mounts, at, said, lost) in [
+            (root, None, off("it isn't for the restore either"), "was mounted nowhere"),
+            (&elsewhere, Some("/here"), off("its files come back through /here, where it was mounted"), ""),
+            (&covered, Some("/usb"), "another file system was mounted over fstab's /usb (vtbd1p1) when the dump was made: ".into(), "was covered by another mount"),
         ] {
             let mut r = crate::sys::FakeRunner::default();
             r.answers.clone_from(&answers);
             let (_, b, _) = dump_and_plan(&t, r.with("mount -p", mounts));
             assert!(b.problems.is_empty(), "{:?}", b.problems);
-            let lost = b.notes.iter().any(|n| n.starts_with("vtbd1p1: WARNING: its ufs is made anew, EMPTY: it was mounted nowhere when the dump was made (fstab's line for /usb, noauto), "));
-            assert_eq!(lost, at.is_none(), "{:?}", b.notes);
-            let mut want = vec!["/mnt/bko-target"];
-            want.extend(at);
+            let noted = |start: &str| b.notes.iter().any(|n| n.starts_with(start));
+            let anew = "vtbd1p1: WARNING: its ufs is made anew, EMPTY: it ";
+            assert_eq!(noted(anew), !lost.is_empty(), "{:?}", b.notes);
+            assert!(noted(&format!("{anew}{lost}")) || lost.is_empty(), "{:?}", b.notes);
+            assert!(noted(&said), "{:?}", b.notes);
+            let want = ["/mnt/bko-target".to_string()].into_iter();
+            let want: Vec<String> = want.chain(at.map(|a| format!("/mnt/bko-target{a}"))).collect();
             assert_eq!(mounted(&b), want);
-            let said = format!("fstab's /usb (vtbd1p1) wasn't mounted when the dump was made: {said}");
-            assert!(b.notes.iter().any(|n| n.starts_with(&said)), "{:?}", b.notes);
         }
     }
 

@@ -7830,6 +7830,7 @@ impl Builder<'_> {
         }
         if let Some(ds) = self.dataset(&name) {
             self.new_key(&ds, out);
+            self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             for (k, v) in self.ds_props(&ds, true) {
                 a.push("-O".into());
                 a.push(format!("{k}={v}"));

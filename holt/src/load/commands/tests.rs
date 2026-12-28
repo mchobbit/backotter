@@ -25487,6 +25487,20 @@ fn a_thousand_mounted_datasets_are_planned_in_time() {
     assert_eq!(words(&b, Stage::Mount).lines().filter(|l| l.starts_with("zfs mount zroot/d")).count(), 1000);
     assert!(took.as_secs() < 120, "{took:?}");
 }
+
+/// A pool's own dataset is made with its pool: its quotas for users and what
+/// `zfs allow` permits on it were left out, unsaid.
+#[test]
+fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let ds = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot")).unwrap();
+    d.put("quotas", crate::json::parse(r#"[{"type": "user", "id": 1500, "bytes": 9}]"#).unwrap());
+    d.put("allow", crate::json::parse(r#"[{"scope": "create", "permissions": "destroy"}]"#).unwrap());
+    let b = freebsd_plan(&v);
+    let w = words(&b, Stage::Boot);
+    assert_eq!(w.matches("zfs set userquota@1500=9 zroot\n").count(), 1, "{w}");
+    assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 
 /// BSD night Z: a UFS on a ZFS volume that fstab mounts. The volume came back

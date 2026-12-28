@@ -80,6 +80,7 @@ PACKAGES = (
     "xen", "xen-hypervisor", "xen-runtime", "kernel-latest", "qubes-core-dom0", "qubes-release",
     "grub2-efi", "bootloader-utils", "kernel-desktop-latest", "kernel-server-latest",
     "nash",
+    "minios-native-dracut",
     "kernel-rt-core", "kernel-64k-core", "kernel-debug-core", "kernel-default-base", "kernel-longterm", "kernel-64kb",
     "kernel-rt", "kernel-kvmsmall", "kernel-linus-latest",
 )

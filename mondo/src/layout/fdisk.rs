@@ -413,59 +413,59 @@ impl Block {
         (!hidden && !damaged).then_some(id)
     }
 
-    /// What only the whole block can show.
+    /// The disk, checked for what only the whole block can show.
     fn finish(mut self) -> Disk {
-        if self.disk.fault.is_none() {
-            if let Err(why) = self.complete() {
-                let text = format!("{}: {why}", self.head);
-                self.disk.fault = Some(bad(WHAT, self.line, text));
-            }
-        }
-        if let Some(fault) = self.disk.fault.take() {
-            self.disk.fail(fault);
+        // autorewritten
+        let form = match self.disk.fault.take() {
+            Some(fault) => Err(fault),
+            None => self
+                .complete()
+                .map_err(|why| bad(WHAT, self.line, format!("{}: {why}", self.head))),
+        };
+        match form {
+            Ok(form) => self.disk.form = form,
+            Err(fault) => self.disk.fail(fault),
         }
         self.disk
     }
 
-    fn complete(&mut self) -> Result<(), &'static str> {
-        let d = &mut self.disk;
+    /// The form of the block, or what is wrong with it.
+    fn complete(&self) -> Result<Form, &'static str> {
+        // autorewritten
+        let d = &self.disk;
         if d.form == Form::Cylinders {
-            return Ok(());
+            return Ok(Form::Cylinders);
         }
-        let (Some(size), Some(unit), Some(sectors)) = (d.sector_size, self.unit, self.sectors)
-        else {
+        let sector_size = d.sector_size.map(u64::from);
+        let (Some(size), Some(unit), Some(sectors)) = (sector_size, self.unit, self.sectors) else {
             return Err("one of its lines is missing");
         };
-        let size = u64::from(size);
         if unit != size || sectors.checked_mul(size) != Some(d.bytes) {
             return Err("its sizes don't agree");
         }
         match d.table {
-            None if self.columns.is_none() => return Ok(()),
-            None => return Err("it has partitions and no kind of table"),
-            Some(TableKind::Other(_)) => {
-                d.form = Form::Exact;
-                return Ok(());
-            }
+            None => return Ok(Form::NoTable),
+            Some(TableKind::Other(_)) => return Ok(Form::Exact),
             Some(TableKind::Gpt | TableKind::Dos) => {}
         }
         if d.id.is_none() {
             return Err("its table has no identifier");
         }
-        d.form = match self.columns {
-            Some(Columns::GptRounded) => Form::Rounded,
-            _ => Form::Exact,
-        };
         let mut numbers = BTreeSet::new();
         for p in &d.parts {
             if !numbers.insert(p.number) {
                 return Err("a partition is listed twice");
             }
-            if p.start == 0 || p.start.checked_add(p.sectors).is_none_or(|e| e > sectors) {
+            let end = p.start.checked_add(p.sectors);
+            // Sector 0 is the table's own.
+            if p.start == 0 || end.is_none_or(|e| e > sectors) {
                 return Err("a partition isn't on the disk");
             }
         }
-        Ok(())
+        Ok(match self.columns {
+            Some(Columns::GptRounded) => Form::Rounded,
+            _ => Form::Exact,
+        })
     }
 }
 
@@ -473,7 +473,8 @@ impl Disk {
     /// Leaves nothing that could be used by mistake.
     fn fail(&mut self, fault: NotUnderstood) {
         self.form = Form::NoTable;
-        (self.table, self.id) = (None, None);
+        self.table = None;
+        self.id = None;
         self.parts.clear();
         self.fault = Some(fault);
     }

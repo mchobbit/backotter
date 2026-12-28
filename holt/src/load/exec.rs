@@ -1469,18 +1469,15 @@ const CHECK_REPO: &str = "\n    To find what is damaged in the repository, run `
 /// out, the network down): nothing says it is damaged.
 const REPO_GONE: &str = "\n    The repository didn't answer any more: its drive was pulled out, or the network is down. Once it is back (mounted again where it was), run the restore stage again: it copies only what is missing.";
 
-/// After a copy that failed: the target tree isn't mounted any more, though
-/// it was as the copy began.  FreeBSD unmounts a UFS whose disk stops
+/// After a copy that failed: the plan's mount points (status's mount row;
+/// on some systems --target itself is none) aren't all mounted any more,
+/// though they were as the copy began.  FreeBSD unmounts a UFS whose disk stops
 /// answering (pulled out, or a bad block under a directory), and the
 /// archiver goes on into the empty directory: this system's own memory.
 fn target_gone(layout: &Layout, opts: &Options, sys: &Sys) -> Option<String> {
-    let there = super::target::scan(sys, opts, &[]).mounts;
-    if there.iter().any(|m| m.target == opts.target) {
-        // (Its other file systems: as status reads them.)
-        let (st, _) = state_of(layout, opts, sys, Stage::Mount);
-        if !matches!(st, State::NotDone | State::Partly) {
-            return None;
-        }
+    let (st, _) = state_of(layout, opts, sys, Stage::Mount);
+    if !matches!(st, State::NotDone | State::Partly) {
+        return None;
     }
     Some(format!(
         "\n    The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more. `dmesg` may say more. What was copied after that is in this system's own {}: check the disk, restart this system, then start again.",
@@ -7780,6 +7777,29 @@ mod tests {
         let ran: RefCell<Vec<String>> = RefCell::new(Vec::new());
         // (sfdisk's table as the reguid test writes it, for partition's
         // read-back; and at Haiku's raw node, for the restart mark's heads.)
+    /// Ubuntu Core and Tiny Hat mount nothing at --target itself: a copy
+    /// that fails there with everything mounted isn't the disk's fault.
+    #[test]
+    fn a_failed_copy_without_a_mount_at_the_target_is_not_the_disks() {
+        for guest in ["uc24", "tinyhat64"] {
+            let p = format!("{}/tests/corpus/{guest}/src.json", env!("CARGO_MANIFEST_DIR"));
+            let l = Layout::from_json(crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+            let (t, s) = blank_rescue(&format!("load-exec-gone-{guest}"), 1 << 28);
+            let o = opts_of(&["--map", &format!("{}=vdb", l.disks[0].name)]);
+            let points = {
+                let p = super::super::target::prepare(&l, &o, &s);
+                super::super::commands::build(&p.layout, &o, &p.mapping).mount_points
+            };
+            assert!(!points.is_empty() && !points.contains(&o.target), "{guest}: {points:?}");
+            let line = |i: usize, p: &String| format!("{} 1 0:{} / {p} rw - tmpfs none rw\n", 50 + i, 50 + i);
+            let all: String = points.iter().enumerate().map(|(i, p)| line(i, p)).collect();
+            t.file("/proc/self/mountinfo", all.as_str());
+            assert_eq!(target_gone(&l, &o, &s), None, "{guest}");
+            t.file("/proc/self/mountinfo", "");
+            assert!(target_gone(&l, &o, &s).is_some(), "{guest}");
+        }
+    }
+
         let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
             ran.borrow_mut().push(c.argv.join(" "));
             if c.argv.first().is_some_and(|p| p == "sfdisk") {

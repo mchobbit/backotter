@@ -1,7 +1,8 @@
 //! The install ID: what names this machine's folder and repository, kept in
 //! `/var/lib/backotter/install-id` (docs/design/bko-backup.md, Setup step
-//! 11, open questions 11 and 18; stick-config.md).  Never `/etc/machine-id`
-//! or the DMI UUID.
+//! 11, open questions 11 and 18; stick-config.md).  Never `/etc/machine-id`,
+//! which a cloned machine shares, or the DMI UUID, which changes when the
+//! hardware is replaced.
 
 use std::fmt::Write;
 use std::path::Path;
@@ -21,15 +22,13 @@ impl InstallId {
     ///
     /// It isn't an install ID.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let s = text.trim();
-        let ok = (1..=64).contains(&s.len())
-            && !s.starts_with('.')
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-        if ok {
-            Ok(InstallId(s.to_string()))
+        let id = text.trim();
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+        // It names a folder: no slash, and no leading dot, so never `..`.
+        if matches!(id.len(), 1..=64) && !id.starts_with('.') && id.bytes().all(allowed) {
+            Ok(Self(id.to_string()))
         } else {
-            Err(format!("{s:?} isn't an install ID"))
+            Err(format!("{id:?} isn't an install ID"))
         }
     }
 
@@ -39,7 +38,8 @@ impl InstallId {
     ///
     /// The system's random source can't be read, or isn't one.
     pub fn new_random() -> Result<Self, String> {
-        random_16(Path::new(RANDOM_DEVICE)).map(|b| InstallId(uuid_v4(b)))
+        let bytes = random_16(Path::new(RANDOM_DEVICE))?;
+        Ok(Self(uuid_v4(bytes)))
     }
 
     pub fn as_str(&self) -> &str {
@@ -52,8 +52,8 @@ impl InstallId {
     /// other ID (a ZFS root's GUID, a hand-made name): system.json then
     /// derives one from the name, as bko-store does (BB3).
     pub fn uuid(&self) -> Option<String> {
-        let s = self.0.strip_prefix("root-").unwrap_or(&self.0);
-        is_uuid(s).then(|| s.to_ascii_lowercase())
+        let uuid = self.0.strip_prefix("root-").unwrap_or(&self.0);
+        is_uuid(uuid).then(|| uuid.to_ascii_lowercase())
     }
 }
 

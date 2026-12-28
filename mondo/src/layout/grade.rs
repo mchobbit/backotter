@@ -371,10 +371,11 @@ fn name_and_text(work: &Work<'_>) -> (&'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::super::btrfs::tests::ROOTFS;
-    use super::super::fdisk::{Disk, TableKind};
+    use super::super::fdisk::TableKind;
     use super::super::gather::fixture;
     use super::super::mountlist::RowSize;
     use super::super::names::{BACKUP_SERVER, MAIL_GATEWAY};
+    use super::super::system::Set;
     use super::super::testing::*;
     use super::super::{Facts, Found, Small, facts, refuse};
     use super::*;
@@ -383,29 +384,133 @@ mod tests {
 
     const HOLT: &str = include_str!("../../../holt/src/osrel.rs");
 
+    /// Rows of the matrix that `main` has in SUPPORTED, but this branch not
+    /// yet.  None today: both tables are the same.
+    const NOT_HERE_YET: [(&str, &str); 0] = [];
+
+    /// The systems with a proven row, in the order of the matrix: of the 19 that
+    /// `layout` takes, and MX Linux.
+    const SYSTEMS: [&str; 13] = [
+        "Debian 12",
+        "MX Linux 25",
+        "Debian 13",
+        "Ubuntu 24.04",
+        "Ubuntu 26.04",
+        "Linux Mint 22",
+        "Zorin OS 18",
+        "KDE neon",
+        "elementary OS 8",
+        "Devuan 6",
+        "Kali Linux",
+        "Rocky Linux 10",
+        "Fedora 44",
+    ];
+
+    const PROVEN: &str = "Restores of this system from Mondo backups have been tested.";
+    const MODELLED: &str = "No Mondo backup of this system has been tested.  Keep the old disk \
+                            until the restored system has started.";
+    const UNSURE: &str =
+        "It isn't sure which system this is, so nothing can be said of tests with it.";
+    const IS_MX: &str = "This is MX Linux, though it calls itself Debian.  ";
+
+    /// For a file system that no real backup has.
+    const DATA: &str = "11111111-2222-3333-4444-555555555555";
+
     /// bko-holt's table, ID and major version.
     fn supported() -> Vec<(&'static str, &'static str)> {
         let (_, table) = HOLT.split_once("pub const SUPPORTED").unwrap();
         let (table, _) = table.split_once("\n];").unwrap();
         let rows = table.lines().filter_map(|l| {
             let mut words = l.strip_prefix("    (\"")?.split('"');
-            let id = words.next()?;
-            Some((id, words.nth(1)?))
+            Some((words.next()?, words.nth(1)?))
         });
         rows.collect()
     }
 
-    /// Rows of the matrix that `main` has in SUPPORTED, but this branch not
-    /// yet.  None today: both tables are the same.
-    const NOT_HERE_YET: [(&str, &str); 0] = [];
+    /// The fields of every line of the matrix but the comments; the first has the
+    /// names of the columns.
+    fn lines_of_the_matrix() -> Vec<Vec<&'static str>> {
+        let lines = MATRIX.lines().filter(|l| !l.starts_with('#'));
+        lines.map(|l| l.split('\t').collect()).collect()
+    }
+
+    fn real(name: &str) -> Facts {
+        facts::read(&fixture::load(name))
+    }
+
+    /// V's open point CODE, if there is just one.
+    fn point<'a>(v: &'a Value, code: &str) -> Option<&'a Value> {
+        let all = v.arr_at(&["mondo", "open"]).iter();
+        let of_it: Vec<_> = all.filter(|o| o.get_str("code") == Some(code)).collect();
+        assert!(of_it.len() < 2, "{of_it:?}");
+        of_it.first().copied()
+    }
+
+    /// The grade of F, its name and text.  All but the best must be an open point with
+    /// the same text.
+    fn graded(f: &Facts) -> (String, String) {
+        let v = made(f, &[]);
+        let get = |key| v.str_at(&["mondo", "grade", key]).unwrap().to_string();
+        let (name, text) = (get("name"), get("text"));
+        let open = point(&v, "system_unproven").map(|o| o.get_str("what").unwrap());
+        assert_eq!(open, Some(&*text).filter(|_| name != "proven"), "{name}");
+        (name, text)
+    }
+
+    fn name_of(f: &Facts) -> String {
+        graded(f).0
+    }
+
+    /// F's system was restored, but with nothing like WHAT.
+    fn lacks(f: &Facts, what: &str) {
+        lacks_after("", f, what);
+    }
+
+    /// The same with OWN in front of the text.
+    fn lacks_after(own: &str, f: &Facts, what: &str) {
+        let text = format!(
+            "{own}Restores of this system have been tested, but not with disks like these ({what})."
+        );
+        assert_eq!(graded(f), ("proven_other_disks".into(), text));
+    }
+
+    /// Makes F the release VERSION of the system ID, with the codename that belongs to it.
+    fn named(f: &mut Facts, id: &str, version: &str) {
+        let own = codename_of(id, version).unwrap_or_default();
+        let os = here(&mut f.os_release);
+        os.insert("ID".into(), id.into());
+        os.insert("VERSION_ID".into(), version.into());
+        os.insert("VERSION_CODENAME".into(), own.into());
+    }
+
+    fn codename(f: &mut Facts, name: &str) {
+        here(&mut f.os_release).insert("VERSION_CODENAME".into(), name.into());
+    }
+
+    fn is_mx(f: &mut Facts) {
+        f.names.kept.insert(MX.into(), Some(1));
+    }
+
+    /// Cuts F's first disk up into PARTS, with a smaller `/` to make room for more.
+    fn cut_up(f: &mut Facts, table: TableKind, parts: &[&str]) {
+        vda(f).parts = disk("/dev/vda", 0, table, "", parts).parts;
+        here(&mut f.mountlist)[0].size = RowSize::Kib(10_000_000);
+        f.partitions = Found::Absent;
+        f.df = Found::Absent;
+        f.df_inodes = Found::Absent;
+    }
+
+    fn words(text: &str) -> BTreeSet<&str> {
+        text.split(' ').collect()
+    }
 
     #[test]
     fn the_matrix_has_every_linux_that_holt_restores() {
+        // autorewritten
         let holt = supported();
         assert!(holt.len() >= 74, "{}", holt.len());
-        let linux = holt.iter().filter(|(id, _)| !refuse::OTHERS.contains(id));
         let matrix: BTreeSet<_> = matrix().map(|r| (r.id, r.major)).collect();
-        for row in linux {
+        for row in holt.iter().filter(|h| !refuse::OTHERS.contains(&h.0)) {
             assert!(matrix.contains(row), "tests/matrix.tsv lacks {row:?}");
         }
         for row in &matrix {
@@ -422,8 +527,8 @@ mod tests {
 
     #[test]
     fn every_line_of_the_matrix_has_its_form() {
-        let lines = MATRIX.lines().filter(|l| !l.starts_with('#'));
-        let lines: Vec<Vec<&str>> = lines.map(|l| l.split('\t').collect()).collect();
+        // autorewritten
+        let lines = lines_of_the_matrix();
         let columns = [
             "id", "major", "system", "guest", "mondo", "disks", "stage", "expect", "mkfs", "grade",
             "fixture",
@@ -448,36 +553,56 @@ mod tests {
             else {
                 panic!("{l:?}");
             };
-            assert!(
-                guest == "-" || guests.insert(guest),
-                "{guest} is there twice"
-            );
-            assert!(
-                ["native", "workaround", "no", "unsettled"].contains(&mondo),
-                "{l:?}"
-            );
-            assert!(disks == "-" || disks.split(' ').all(|d| WORDS.iter().any(|w| w.0 == d)));
+            let first = guest == "-" || guests.insert(guest);
+            assert!(first, "{guest} is there twice");
+            let mondos = ["native", "workaround", "no", "unsettled"];
+            assert!(mondos.contains(&mondo), "{l:?}");
+            let is_word = |d| WORDS.iter().any(|w| w.0 == d);
+            assert!(disks == "-" || disks.split(' ').all(is_word), "{l:?}");
             assert!(stage.parse::<u8>().is_ok_and(|s| s <= 7), "{l:?}");
             assert!(["own", "build-host", "odd", "?"].contains(&mkfs), "{l:?}");
-            assert!(
-                ["proven", "records", "modelled", "-"].contains(&grade),
-                "{l:?}"
-            );
+            let grades = ["proven", "records", "modelled", "-"];
+            assert!(grades.contains(&grade), "{l:?}");
             // One that `layout` takes has a grade, and no other.
             let version = Some(major).filter(|m| *m != "-");
             let taken = refuse::family(id, version, None).is_some();
             assert_eq!(taken, grade != "-", "{l:?}");
-            let names = ["kinoite44", "truenas25", "proxmox9", "proxmox9-mirror"];
             // These call themselves Fedora or Debian, and are known by a file.
+            let names = ["kinoite44", "truenas25", "proxmox9", "proxmox9-mirror"];
             let other = names.contains(&guest) || [BACKUP_SERVER, MAIL_GATEWAY].contains(&system);
             assert_eq!(!taken || other, expect == "os_unsupported", "{l:?}");
         }
     }
 
-    fn of(f: &Facts) -> (String, String) {
-        let v = made(f, &[]);
-        let get = |k| v.str_at(&["mondo", "grade", k]).unwrap().to_string();
-        (get("name"), get("text"))
+    /// Of a row whose fields are all there, and of one where `-` stands for nothing.
+    #[test]
+    fn a_row_has_the_fields_of_its_line() {
+        // autorewritten
+        let of = |guest: &str| {
+            let lines = lines_of_the_matrix();
+            let at = lines[1..].iter().position(|l| l[3] == guest).unwrap();
+            matrix().nth(at).unwrap()
+        };
+        let mint = Row {
+            id: "linuxmint",
+            major: "22",
+            system: "Linux Mint 22",
+            mondo: "native",
+            disks: words("bios mbr ext4 swap f2fs"),
+            grade: "proven",
+            fixture: Some("mint22"),
+        };
+        assert_eq!(of("mint22"), mint);
+        let guix = Row {
+            id: "guix",
+            major: "",
+            system: "Guix System",
+            mondo: "no",
+            disks: BTreeSet::new(),
+            grade: "-",
+            fixture: None,
+        };
+        assert_eq!(of("guix15"), guix);
     }
 
     /// What is proven has the records it was proven with, and they are of
@@ -485,51 +610,31 @@ mod tests {
     /// lack.
     #[test]
     fn what_is_proven_has_a_fixture() {
+        // autorewritten
         // The first ones have names of their own.
         let first = [
             ("deb", "debian12"),
             ("ubuefi", "ubuntu24-uefi"),
             ("rlvm", "rocky10-lvm"),
         ];
-        let guests = MATRIX.lines().filter(|l| !l.starts_with('#')).skip(1);
-        let guests = guests.map(|l| l.split('\t').nth(3).unwrap());
         let mut fixtures = Vec::new();
-        for (guest, r) in guests.zip(matrix()) {
+        for (line, r) in lines_of_the_matrix()[1..].iter().zip(matrix()) {
             assert_eq!(r.grade == "proven", r.fixture.is_some(), "{r:?}");
             let Some(name) = r.fixture else { continue };
             let of_guest = first.iter().find(|f| f.0 == name).map_or(name, |f| f.1);
-            assert_eq!(of_guest, guest, "the fixture {name} is another guest's");
-            let f = facts::read(&fixture::load(name));
+            assert_eq!(of_guest, line[3], "the fixture {name} is another guest's");
+            let f = real(name);
             let os = f.os_release.here().unwrap();
             assert_eq!(os["ID"], r.id, "{name}");
             let major = os["VERSION_ID"].split('.').next();
             assert!(
-                r.major == "*" || major == Some(r.major),
+                ["*", major.unwrap()].contains(&r.major),
                 "{name}: {major:?}"
             );
             let mx = f.names.kept.contains_key(MX);
             assert_eq!(mx, r.system.starts_with("MX Linux"), "{name}");
-            assert_eq!(of(&f).0, "proven", "{name}");
-            let v = made(&f, &[]);
-            let disks = v.arr_at(&["storage", "disks"]);
-            let mut have: BTreeSet<&str> = BTreeSet::new();
-            have.extend((disks.len() > 1).then_some("several"));
-            for d in disks {
-                let gpt = d.str_at(&["partition_table", "type"]) == Some("gpt");
-                have.insert(if gpt { "gpt" } else { "mbr" });
-                have.extend((d.get_u64("logical_sector_size") == Some(4096)).then_some("4k"));
-                let parts = d.arr_at(&["partitions"]).iter();
-                have.extend(parts.clone().filter_map(kind));
-                // DOS, Windows and Linux have a type each for an extended partition.
-                let extended = |p: &Value| {
-                    let of = p.get_str("type");
-                    of.is_some_and(|t| ["0x05", "0x0f", "0x85"].contains(&t))
-                };
-                have.extend((!gpt && parts.clone().any(extended)).then_some("logical"));
-            }
-            have.extend(v.arr_at(&["storage", "dm_devices"]).iter().filter_map(kind));
-            have.insert(v.str_at(&["firmware", "mode"]).unwrap());
-            assert_eq!(have, r.disks, "{name}");
+            assert_eq!(name_of(&f), "proven", "{name}");
+            assert_eq!(words_of(&made(&f, &[])), r.disks, "{name}");
             fixtures.push(name.to_string());
         }
         // And every backup that is here with an approved restore is one.
@@ -537,131 +642,128 @@ mod tests {
         assert_eq!(fixtures, fixture::whole());
     }
 
-    /// Of the 19 systems that `layout` takes, and of MX Linux.
+    /// The words for the disks of V, a layout with a proven row, told from the layout alone.
+    fn words_of(v: &Value) -> BTreeSet<&str> {
+        // autorewritten
+        fn kind(d: &Value) -> Option<&str> {
+            let kind = d.str_at(&["content", "type"])?;
+            Some(if kind == "LVM2_member" { "lvm" } else { kind })
+        }
+        // DOS, Windows and Linux have a type each for an extended partition.
+        let extended = |p: &Value| {
+            let kind = p.get_str("type");
+            kind.is_some_and(|t| ["0x05", "0x0f", "0x85"].contains(&t))
+        };
+        let disks = v.arr_at(&["storage", "disks"]);
+        let mut all = BTreeSet::from([v.str_at(&["firmware", "mode"]).unwrap()]);
+        all.extend((disks.len() > 1).then_some("several"));
+        for d in disks {
+            let gpt = d.str_at(&["partition_table", "type"]) == Some("gpt");
+            all.insert(if gpt { "gpt" } else { "mbr" });
+            all.extend((d.get_u64("logical_sector_size") == Some(4096)).then_some("4k"));
+            let parts = d.arr_at(&["partitions"]);
+            all.extend(parts.iter().filter_map(kind));
+            all.extend((!gpt && parts.iter().any(extended)).then_some("logical"));
+        }
+        let volumes = v.arr_at(&["storage", "dm_devices"]).iter();
+        all.extend(volumes.filter_map(kind));
+        all
+    }
+
     #[test]
     fn the_proven_systems_are_these() {
         let proven = matrix().filter(|r| r.grade == "proven");
         let systems: BTreeSet<&str> = proven.map(|r| r.system).collect();
-        let all = [
-            "Debian 12",
-            "Debian 13",
-            "Devuan 6",
-            "Fedora 44",
-            "KDE neon",
-            "Kali Linux",
-            "Linux Mint 22",
-            "MX Linux 25",
-            "Rocky Linux 10",
-            "Ubuntu 24.04",
-            "Ubuntu 26.04",
-            "Zorin OS 18",
-            "elementary OS 8",
-        ];
-        assert_eq!(systems, all.into());
-    }
-
-    fn kind(d: &Value) -> Option<&str> {
-        match d.str_at(&["content", "type"])? {
-            "LVM2_member" => Some("lvm"),
-            t => Some(t),
-        }
-    }
-
-    fn named(f: &mut Facts, id: &str, version: &str) {
-        let os = here(&mut f.os_release);
-        os.insert("ID".into(), id.into());
-        os.insert("VERSION_ID".into(), version.into());
-        let own = codename_of(id, version).unwrap_or_default();
-        os.insert("VERSION_CODENAME".into(), own.into());
-    }
-
-    /// Ubuntu 26.04 whose `VERSION_ID` was damaged to 24.04 isn't the release
-    /// that was tested.
-    #[test]
-    fn a_version_with_the_codename_of_another_was_never_tested() {
-        for (fixture, codename) in [
-            (deb as fn() -> Facts, Some("trixie")),
-            (ubuefi, Some("resolute")),
-            (ubuefi, None),
-        ] {
-            let mut f = fixture();
-            assert_eq!(of(&f).0, "proven");
-            let os = here(&mut f.os_release);
-            os.remove("VERSION_CODENAME");
-            if let Some(c) = codename {
-                os.insert("VERSION_CODENAME".into(), c.into());
-            }
-            let (name, text) = of(&f);
-            assert_eq!(name, "unsure", "{codename:?}");
-            assert!(text.contains(codename.unwrap_or("no codename")), "{text}");
-            assert!(all_open(&made(&f, &[])).contains(&"system_unproven"));
-        }
-        // Each release that was proven is in the table as its backup had it, and no other.
-        let mut used = BTreeSet::new();
-        for name in matrix().filter_map(|r| r.fixture) {
-            let f = facts::read(&fixture::load(name));
-            let os = f.os_release.here().unwrap();
-            let (id, version) = (&os["ID"][..], &os["VERSION_ID"][..]);
-            // Rocky has no line for it, and Fedora an empty one.
-            let own = os.get("VERSION_CODENAME").map(String::as_str);
-            let own = own.filter(|c| !c.is_empty());
-            assert_eq!(codename_of(id, version), own, "{name}");
-            assert!(own.is_some() || ["rocky", "fedora"].contains(&id), "{name}");
-            used.extend(own.map(|c| (id.to_string(), c.to_string())));
-        }
-        let all = CODENAMES.map(|c| (c.0.to_string(), c.2.to_string()));
-        assert_eq!(used, all.into());
+        assert_eq!(systems, SYSTEMS.into());
     }
 
     #[test]
     fn the_grade_goes_by_the_system_and_by_its_disks() {
-        let line = "Restores of this system from Mondo backups have been tested.";
+        // autorewritten
         for f in [deb(), ubuefi(), rlvm()] {
-            assert_eq!(of(&f), ("proven".into(), line.into()));
-            assert!(!all_open(&made(&f, &[])).contains(&"system_unproven"));
+            assert_eq!(graded(&f), ("proven".into(), PROVEN.into()));
         }
-
-        let modelled = "No Mondo backup of this system has been tested.  Keep the old disk \
-                        until the restored system has started.";
         let mut f = deb();
         named(&mut f, "debian", "14");
-        assert_eq!(of(&f), ("modelled".into(), modelled.into()));
-        assert!(all_open(&made(&f, &[])).contains(&"system_unproven"));
+        assert_eq!(graded(&f), ("modelled".into(), MODELLED.into()));
 
         // Debian 12 was proven with BIOS and an MBR.
         let mut f = ubuefi();
         named(&mut f, "debian", "12");
-        let other = "Restores of this system have been tested, but not with disks like these \
-                     (UEFI, GPT, FAT).";
-        assert_eq!(of(&f), ("proven_other_disks".into(), other.into()));
+        lacks(&f, "UEFI, GPT, FAT");
         // Without its swap there is nothing on it that wasn't tested.
         let mut f = deb();
         here(&mut f.mountlist).retain(|r| r.mount != "swap");
         here(&mut f.fstab).retain(|l| l.fstype != "swap");
         here(&mut f.swaps).clear();
         f.resume = Found::Absent;
-        assert_eq!(of(&f).0, "proven");
+        assert_eq!(name_of(&f), "proven");
+    }
+
+    #[test]
+    fn all_but_the_best_grade_is_an_open_point() {
+        // autorewritten
+        let mut f = deb();
+        named(&mut f, "debian", "14");
+        let v = made(&f, &[]);
+        let grade = format!(r#"{{"name":"modelled","text":"{MODELLED}"}}"#);
+        assert_eq!(at(&v, "/mondo/grade").compact(), grade);
+        let want = Obj::new()
+            .set("code", "system_unproven")
+            .set("level", "start")
+            .set("kind", "unproven")
+            .set("paths", Vec::<String>::new())
+            .set("from", "derived")
+            .set("source", "the list of tests in bko-mondo")
+            .set("what", MODELLED)
+            .set(
+                "why",
+                format!(
+                    "every system and every kind of disk has its own ways; restored in tests \
+                     were {}",
+                    SYSTEMS.join(", ")
+                ),
+            )
+            .set(
+                "risk",
+                "something that nobody has seen yet can keep it from starting",
+            )
+            .set("change", Vec::<String>::new());
+        assert_eq!(point(&v, "system_unproven"), Some(&want.build()));
+    }
+
+    #[test]
+    fn a_system_whose_records_alone_were_tested() {
+        // autorewritten
+        // No row says so yet; the line is there for the first.
+        assert!(!matrix().any(|r| r.grade == "records"));
+        let none = System {
+            id: "nothing",
+            major: "1",
+            version: "1",
+            mx: false,
+        };
+        let modelled = ("modelled", MODELLED.to_string());
+        assert_eq!(grade(&none, &BTreeSet::new(), true), modelled);
     }
 
     /// Rocky 10 on an MBR without LVM was restored, and with LVM on GPT.  One of
     /// the two must have it all.
     #[test]
     fn two_proven_rows_are_not_added_up() {
-        let real = |name: &str| facts::read(&fixture::load(name));
-        assert_eq!(of(&real("rocky10-old")).0, "proven");
-        assert_eq!(of(&rlvm()).0, "proven");
-        let (mut disks, mut nearest) = (BTreeSet::new(), Vec::new());
-        for r in matrix().filter(|r| r.id == "rocky" && r.grade == "proven") {
-            disks.extend(r.disks.clone());
-            nearest.push(r.disks);
-        }
-        assert_eq!(nearest.len(), 2);
+        // autorewritten
+        assert_eq!(name_of(&real("rocky10-old")), "proven");
+        assert_eq!(name_of(&rlvm()), "proven");
+        let rows = matrix().filter(|r| r.id == "rocky" && r.grade == "proven");
+        let rows: Vec<_> = rows.map(|r| r.disks).collect();
+        assert_eq!(rows.len(), 2);
         let rocky = System {
             id: "rocky",
             major: "10",
             version: "10.2",
             mx: false,
         };
+        let mut disks = &rows[0] | &rows[1];
         assert_eq!(grade(&rocky, &disks, true).0, "proven_other_disks");
         disks.remove("mbr");
         assert_eq!(grade(&rocky, &disks, true).0, "proven");
@@ -669,69 +771,65 @@ mod tests {
         disks.remove("lvm");
         let (name, text) = grade(&rocky, &disks, true);
         assert_eq!(name, "proven_other_disks");
+        // Both rows are as near: the first one counts.
         assert!(text.ends_with("(no LVM)."), "{text}");
     }
 
-    /// MX Linux has Debian's os-release and starts in another way.
+    /// Kali has no major version.
     #[test]
-    fn mx_linux_is_not_debian() {
-        let mut f = deb();
-        assert_eq!(of(&f).0, "proven");
-        f.names.kept.insert(MX.into(), Some(1));
-        let own = "This is MX Linux, though it calls itself Debian.  ";
-        for (version, want, start) in [
-            ("12", "modelled", "No "),
-            ("13", "proven", "Restores of this system from "),
-        ] {
-            named(&mut f, "debian", version);
-            let (name, text) = of(&f);
-            assert_eq!(name, want);
-            assert!(text.starts_with(&format!("{own}{start}")), "{text}");
+    fn a_row_for_any_version_counts_for_each() {
+        // autorewritten
+        let row = matrix().find(|r| r.id == "kali").unwrap();
+        assert_eq!((row.major, row.grade), ("*", "proven"));
+        for major in ["*", "2026", ""] {
+            let kali = System {
+                id: "kali",
+                major,
+                version: "2026.4",
+                mx: false,
+            };
+            assert_eq!(grade(&kali, &row.disks, true).0, "proven", "{major}");
         }
-        // An MX of Debian 12, whose version was damaged.
-        let os = here(&mut f.os_release);
-        os.insert("VERSION_CODENAME".into(), "bookworm".into());
-        let (name, text) = of(&f);
-        assert_eq!(name, "unsure");
-        assert!(
-            text.starts_with(&format!("{own}Its os-release has ")),
-            "{text}"
-        );
-        // What was restored of the one says nothing about the other.
-        let but = |f: &Facts, own: &str, what: &str| {
-            let text = format!(
-                "{own}Restores of this system have been tested, but not with disks like these \
-                 ({what})."
-            );
-            assert_eq!(of(f), ("proven_other_disks".into(), text));
-        };
-        let mut f = facts::read(&fixture::load("mx25"));
-        assert_eq!(of(&f).0, "proven");
-        f.names.kept.remove(MX);
-        but(&f, "", "ext2");
-        let mut f = facts::read(&fixture::load("debian13-4kn"));
-        assert_eq!(of(&f).0, "proven");
-        f.names.kept.insert(MX.into(), Some(1));
-        but(&f, own, "UEFI, GPT, 4096-byte sectors, FAT");
-        let mx: Vec<Row> = matrix().filter(|r| r.system.contains("MX")).collect();
-        assert_eq!(mx.len(), 1);
-        assert_eq!((mx[0].id, mx[0].major), ("debian", "13"));
     }
 
     /// Each word that is found by looking, and not in a name.
     #[test]
     fn every_kind_of_disk_is_seen() {
-        let but = |f: &Facts, what: &str| {
-            let text = format!(
-                "Restores of this system have been tested, but not with disks like these ({what})."
-            );
-            assert_eq!(of(f), ("proven_other_disks".into(), text));
+        // autorewritten
+        let two_stripes = |group: &mut Value| {
+            let segments = r#"[{"start_extent": 0, "extent_count": 410, "type": "striped",
+                 "stripe_count": 2, "stripe_size": 128, "stripes": ["pv0", 0, "pv0", 205]}]"#;
+            let segments = json::parse(segments).unwrap();
+            set(group, "/logical_volumes/0/segments", segments);
         };
+        // Rocky 10 with a volume in two stripes, on the one disk.
+        let mut f = rlvm();
+        two_stripes(group(&mut f));
+        lacks(&f, "striped volumes");
+
+        // With a group on a second disk.
         let mut f = rlvm();
         data_group(&mut f, "data", &["a"]);
         below(&mut f, "srv", 3);
-        line_of(&mut f);
-        but(&f, "more than one disk");
+        row(&mut f, &format!("/dev/mapper/data-a /srv xfs lvm {DATA}"));
+        line(&mut f, "/dev/mapper/data-a /srv xfs defaults");
+        lacks(&f, "more than one disk");
+        // Stripes in one of the two groups are enough.
+        let Some(Found::Here(t)) = f.lvm_backups.get_mut("rl_rocky10-lvm") else {
+            panic!("no group");
+        };
+        two_stripes(&mut t.group);
+        lacks(&f, "more than one disk, striped volumes");
+        // Each disk has a table of its own.
+        let parts = ["1 2048 20967424 8e"];
+        here(&mut f.fdisk)[1] = disk(
+            "/dev/vdb",
+            10_737_418_240,
+            TableKind::Dos,
+            "aaaaaaaa",
+            &parts,
+        );
+        lacks(&f, "an MBR, more than one disk, striped volumes");
 
         // Debian 12 with 4096-byte sectors.
         let mut f = deb();
@@ -740,23 +838,19 @@ mod tests {
             "2 250112 499968 82",
             "3 750080 3443968 83",
         ];
-        *vda(&mut f) = Disk {
-            sector_size: Some(4096),
-            ..disk(
-                "/dev/vda",
-                17_179_869_184,
-                TableKind::Dos,
-                "6fbfc5db",
-                &parts,
-            )
-        };
-        but(&f, "4096-byte sectors");
+        let vda = vda(&mut f);
+        *vda = disk("/dev/vda", vda.bytes, TableKind::Dos, "6fbfc5db", &parts);
+        vda.sector_size = Some(4096);
+        lacks(&f, "4096-byte sectors");
+    }
 
-        // With a partition in an extended one.
+    /// With an MBR the fifth partition is in an extended one.  GPT has no such thing.
+    #[test]
+    fn a_partition_in_an_extended_one_is_logical() {
+        // autorewritten
         let mut f = deb();
-        let id = "11111111-2222-3333-4444-555555555555";
-        row(&mut f, &format!("/dev/vda5 /home ext4 1048576 {id}"));
-        line(&mut f, &format!("UUID={id} /home ext4 defaults 2"));
+        row(&mut f, &format!("/dev/vda5 /home ext4 1048576 {DATA}"));
+        line(&mut f, &format!("UUID={DATA} /home ext4 defaults 2"));
         below(&mut f, "home", 5);
         let parts = [
             "*1 2048 1998848 83",
@@ -765,23 +859,20 @@ mod tests {
             "4 26001408 7000000 5",
             "5 26003456 2097152 83",
         ];
-        vda(&mut f).parts = disk("/dev/vda", 0, TableKind::Dos, "", &parts).parts;
-        here(&mut f.mountlist)[0].size = RowSize::Kib(10_000_000);
-        f.partitions = Found::Absent;
-        f.df = Found::Absent;
-        f.df_inodes = Found::Absent;
-        but(&f, "logical partitions");
+        cut_up(&mut f, TableKind::Dos, &parts);
+        lacks(&f, "logical partitions");
 
-        // Rocky 10 with a volume in two stripes, on the one disk.
-        let mut f = rlvm();
-        let two = r#"[{"start_extent": 0, "extent_count": 410, "type": "striped",
-             "stripe_count": 2, "stripe_size": 128, "stripes": ["pv0", 0, "pv0", 205]}]"#;
-        set(
-            group(&mut f),
-            "/logical_volumes/0/segments",
-            json::parse(two).unwrap(),
-        );
-        but(&f, "striped volumes");
+        let mut f = ubuefi();
+        row(&mut f, &format!("/dev/vda5 /home ext4 1048576 {DATA}"));
+        line(&mut f, &format!("UUID={DATA} /home ext4 defaults 2"));
+        below(&mut f, "home", 5);
+        let parts = [
+            "1 2048 1562624 EFI System",
+            "2 1564672 20000000 Linux filesystem",
+            "5 26003456 2097152 Linux filesystem",
+        ];
+        cut_up(&mut f, TableKind::Gpt, &parts);
+        assert_eq!(name_of(&f), "proven");
     }
 
     /// btrfs, F2FS and NILFS2 were each restored on some systems, with `/` on them and
@@ -789,32 +880,22 @@ mod tests {
     /// the same one with other disks, nor of `/boot` or a data disk on one.
     #[test]
     fn a_file_system_of_stage_3_is_proven_where_it_was_restored_and_nowhere_else() {
+        // autorewritten
         let on = |id: &str, version: &str, kind: &str| {
-            let mut f = match kind {
-                "btrfs" => on_btrfs(&[ROOTFS]),
-                _ => deb(),
+            let mut f = if kind == "btrfs" {
+                on_btrfs(&[ROOTFS])
+            } else {
+                deb()
             };
             if ["f2fs", "nilfs2"].contains(&kind) {
                 root_is(&mut f, kind, "rw,relatime");
             }
-            match id {
-                "fedora" => red_hat(&mut f),
-                _ => named(&mut f, id, version),
+            if id == "fedora" {
+                red_hat(&mut f);
+            } else {
+                named(&mut f, id, version);
             }
             f
-        };
-        let but = |f: &Facts, what: &str| {
-            let v = made(f, &[]);
-            if what.is_empty() {
-                assert_eq!(of(f).0, "proven");
-                assert!(!all_open(&v).contains(&"system_unproven"));
-                return;
-            }
-            let text = format!(
-                "Restores of this system have been tested, but not with disks like these ({what})."
-            );
-            assert_eq!(of(f), ("proven_other_disks".into(), text.clone()));
-            assert_eq!(told(&v, "system_unproven", "what"), text);
         };
         for (id, version, kind, what) in [
             ("debian", "13", "btrfs", ""),
@@ -837,14 +918,15 @@ mod tests {
             ("fedora", "44", "ext4", "/ not on btrfs"),
             ("devuan", "6", "btrfs", "btrfs"),
         ] {
-            but(&on(id, version, kind), what);
+            let f = on(id, version, kind);
+            if what.is_empty() {
+                assert_eq!(name_of(&f), "proven", "{id} {version} {kind}");
+            } else {
+                lacks(&f, what);
+            }
         }
-        assert_eq!(of(&on("debian", "14", "btrfs")).0, "modelled");
+        assert_eq!(name_of(&on("debian", "14", "btrfs")), "modelled");
 
-        // `/` in the top level, as Debian's installer had it before it made @rootfs.
-        let mut f = on_btrfs(&[("/", "defaults", "subvolid=5,subvol=/")]);
-        named(&mut f, "debian", "13");
-        but(&f, "/ in the top level of a btrfs");
         // `/boot` in `/`, for GRUB to read.
         for (id, version, kind, name) in [
             ("debian", "13", "btrfs", "btrfs"),
@@ -862,17 +944,15 @@ mod tests {
             for g in f.grub_cfg.values_mut() {
                 here(g).fs_uuids = [ROOT.to_string()].into();
             }
-            but(&f, &format!("/boot on {name}"));
+            lacks(&f, &format!("/boot on {name}"));
         }
+
         // `/` on ext4 and data on a btrfs: Debian 13 was restored with either, but not so.
         let mut f = on("debian", "13", "ext4");
-        let id = "11111111-2222-3333-4444-555555555555";
-        row(&mut f, &format!("/dev/vda4 /srv btrfs 1048576 {id}"));
-        line(&mut f, &format!("UUID={id} /srv btrfs defaults"));
-        mount(
-            &mut f,
-            "/dev/vda4 /srv btrfs rw,relatime,space_cache=v2,subvolid=5,subvol=/",
-        );
+        row(&mut f, &format!("/dev/vda4 /srv btrfs 1048576 {DATA}"));
+        line(&mut f, &format!("UUID={DATA} /srv btrfs defaults"));
+        let options = "rw,relatime,space_cache=v2,subvolid=5,subvol=/";
+        mount(&mut f, &format!("/dev/vda4 /srv btrfs {options}"));
         below(&mut f, "srv", 5);
         let parts = [
             "*1 2048 1998848 83",
@@ -880,126 +960,253 @@ mod tests {
             "3 6000640 20000000 83",
             "4 26001408 2097152 83",
         ];
-        vda(&mut f).parts = disk("/dev/vda", 0, TableKind::Dos, "", &parts).parts;
-        here(&mut f.mountlist)[0].size = RowSize::Kib(10_000_000);
-        f.partitions = Found::Absent;
-        f.df = Found::Absent;
-        f.df_inodes = Found::Absent;
-        but(&f, "btrfs elsewhere than at /");
+        cut_up(&mut f, TableKind::Dos, &parts);
+        lacks(&f, "btrfs elsewhere than at /");
+    }
+
+    /// `/` in the top level, as Debian's installer had it before it made @rootfs.
+    #[test]
+    fn fstab_says_whether_the_root_is_the_top_level_and_else_the_log() {
+        // autorewritten
+        let top = "subvolid=5,subvol=/";
+        for (listed, shown, is) in [
+            ("defaults", top, true),
+            ("subvolid=5", "subvol=/@rootfs", true),
+            ("subvol=@rootfs", top, false),
+            ("defaults", "", true),
+        ] {
+            let mut f = on_btrfs(&[("/", listed, shown)]);
+            named(&mut f, "debian", "13");
+            if is {
+                lacks(&f, "/ in the top level of a btrfs");
+            } else {
+                assert_eq!(name_of(&f), "proven", "{listed}, {shown}");
+            }
+        }
     }
 
     /// The backups that were restored had Mondo's log, whole.
     #[test]
     fn without_the_log_nothing_was_tested() {
+        // autorewritten
+        let text = "Restores of this system have been tested, but not from a backup without \
+                    a usable log of Mondo's.";
+        let other_records = ("proven_other_records".to_string(), text.to_string());
         for f in [deb(), ubuefi(), rlvm()] {
-            let f = no_log(f);
-            let text = "Restores of this system have been tested, but not from a backup without \
-                        a usable log of Mondo's.";
-            assert_eq!(of(&f), ("proven_other_records".into(), text.into()));
-            assert!(all_open(&made(&f, &[])).contains(&"system_unproven"));
+            assert_eq!(graded(&no_log(f)), other_records);
         }
         // Its list of partitions is what counts.
-        for none in [Found::Absent, Found::Here(Vec::new())] {
+        for none in [Found::Absent, bad("it is damaged"), Found::Here(Vec::new())] {
             let mut f = deb();
             f.fdisk = none;
-            assert_eq!(of(&f).0, "proven_other_records");
+            assert_eq!(graded(&f), other_records);
         }
         let mut f = no_log(ubuefi());
         named(&mut f, "debian", "12");
         let text = "Restores of this system have been tested, but not with disks like these \
                     (UEFI, GPT, FAT), and not from a backup without a usable log of Mondo's.";
-        assert_eq!(of(&f), ("proven_other_disks".into(), text.into()));
+        assert_eq!(graded(&f), ("proven_other_disks".into(), text.into()));
+    }
+
+    /// MX Linux has Debian's os-release and starts in another way.
+    #[test]
+    fn mx_linux_is_not_debian() {
+        // autorewritten
+        let mut f = deb();
+        assert_eq!(name_of(&f), "proven");
+        is_mx(&mut f);
+        for (version, name, text) in [("12", "modelled", MODELLED), ("13", "proven", PROVEN)] {
+            named(&mut f, "debian", version);
+            assert_eq!(graded(&f), (name.into(), format!("{IS_MX}{text}")));
+        }
+        // An MX of Debian 12, whose version was damaged.
+        codename(&mut f, "bookworm");
+        let text = "Its os-release has the version 13 with the codename bookworm, which don't \
+                    belong together, so nothing can be said of tests with it.";
+        assert_eq!(graded(&f), ("unsure".into(), format!("{IS_MX}{text}")));
+
+        // What was restored of the one says nothing about the other.
+        let mut f = real("mx25");
+        assert_eq!(name_of(&f), "proven");
+        f.names.kept.remove(MX);
+        lacks(&f, "ext2");
+        let mut f = real("debian13-4kn");
+        assert_eq!(name_of(&f), "proven");
+        is_mx(&mut f);
+        lacks_after(IS_MX, &f, "UEFI, GPT, 4096-byte sectors, FAT");
+        let mx = matrix().filter(|r| r.system.contains("MX"));
+        let mx: Vec<_> = mx.map(|r| (r.id, r.major)).collect();
+        assert_eq!(mx, [("debian", "13")]);
+    }
+
+    /// Ubuntu 26.04 whose `VERSION_ID` was damaged to 24.04 isn't the release
+    /// that was tested.
+    #[test]
+    fn a_version_with_the_codename_of_another_was_never_tested() {
+        // autorewritten
+        for (mut f, version, other, shown) in [
+            (deb(), "12", Some("trixie"), "the codename trixie"),
+            (ubuefi(), "24.04", Some("resolute"), "the codename resolute"),
+            (ubuefi(), "24.04", Some("noble "), "the codename noble "),
+            (ubuefi(), "24.04", Some(""), "no codename"),
+            (ubuefi(), "24.04", None, "no codename"),
+        ] {
+            assert_eq!(name_of(&f), "proven");
+            here(&mut f.os_release).remove("VERSION_CODENAME");
+            if let Some(c) = other {
+                codename(&mut f, c);
+            }
+            let text = format!(
+                "Its os-release has the version {version} with {shown}, which don't belong \
+                 together, so nothing can be said of tests with it."
+            );
+            assert_eq!(graded(&f), ("unsure".into(), text));
+        }
+        // Nothing in them can pass for another text.
+        let mut f = deb();
+        named(&mut f, "debian", "12.\\5");
+        codename(&mut f, "book\\worm");
+        let (_, text) = graded(&f);
+        let shown = r"has the version 12.\\5 with the codename book\\worm, which";
+        assert!(text.contains(shown), "{text}");
+    }
+
+    /// Each release that was proven is in the table as its backup had it, and no other.
+    #[test]
+    fn the_codenames_are_those_of_the_restored_backups() {
+        // autorewritten
+        let mut used = BTreeSet::new();
+        for name in matrix().filter_map(|r| r.fixture) {
+            let f = real(name);
+            let os = f.os_release.here().unwrap();
+            let (id, version) = (&os["ID"][..], &os["VERSION_ID"][..]);
+            // Rocky has no line for it, and Fedora an empty one.
+            let own = os.get("VERSION_CODENAME").map(String::as_str);
+            let own = own.filter(|c| !c.is_empty());
+            assert_eq!(codename_of(id, version), own, "{name}");
+            assert!(own.is_some() || ["rocky", "fedora"].contains(&id), "{name}");
+            used.extend(own.map(|c| (id.to_string(), c.to_string())));
+        }
+        let all = CODENAMES.map(|c| (c.0.to_string(), c.2.to_string()));
+        assert_eq!(used, all.into());
+    }
+
+    #[test]
+    fn a_codename_is_for_a_release_with_all_its_updates() {
+        // autorewritten
+        for version in ["12", "12.", "12.5"] {
+            assert_eq!(
+                codename_of("debian", version),
+                Some("bookworm"),
+                "{version}"
+            );
+        }
+        for (id, version) in [
+            ("debian", "120"),
+            ("debian", "1"),
+            ("debian", ""),
+            ("ubuntu", "12"),
+            ("ubuntu", "24.10"),
+            ("ubuntu", "24"),
+        ] {
+            assert_eq!(codename_of(id, version), None, "{id} {version}");
+        }
+    }
+
+    #[test]
+    fn the_number_after_the_dot_counts_where_the_name_has_one() {
+        // autorewritten
+        for (version, want) in [
+            ("24.04", "proven"),
+            ("24.04.5", "proven"),
+            ("24.10", "modelled"),
+            ("24", "modelled"),
+            ("24.040", "modelled"),
+            ("26.04", "proven"),
+            ("26.10", "modelled"),
+        ] {
+            let mut f = ubuefi();
+            named(&mut f, "ubuntu", version);
+            assert_eq!(name_of(&f), want, "{version}");
+        }
+        let mut f = rlvm();
+        for version in ["10.1", "10.3", "10"] {
+            named(&mut f, "rocky", version);
+            assert_eq!(name_of(&f), "proven", "{version}");
+        }
     }
 
     /// A system made from Ubuntu has Ubuntu's `/usr/lib/os-release` at times.
     #[test]
     fn a_system_that_is_not_known_for_sure_was_never_tested() {
+        // autorewritten
+        let (own, copy) = ("etc/os-release", "usr/lib/os-release");
+        let damaged = || Small::Unreadable("set 1 is damaged".into());
         let mut b = fixture::load("ubuefi");
-        let own = b.files["usr/lib/os-release"].clone();
+        let ubuntu = b.files[copy].clone();
         let tuxedo = "NAME=\"TUXEDO OS\"\nID=tuxedo\nVERSION_ID=\"24.04\"\n";
-        let path = "etc/os-release";
-        b.names.kept.insert(path.into(), Some(1));
-        b.files.insert(path.into(), Small::Bytes(tuxedo.into()));
-        assert_eq!(of(&facts::read(&b)).0, "modelled");
-        b.files
-            .insert(path.into(), Small::Unreadable("set 1 is damaged".into()));
+        b.names.kept.insert(own.into(), Some(1));
+        b.files.insert(own.into(), Small::Bytes(tuxedo.into()));
+        assert_eq!(name_of(&facts::read(&b)), "modelled");
+
+        let unsure = ("unsure".to_string(), UNSURE.to_string());
+        b.files.insert(own.into(), damaged());
         let f = facts::read(&b);
-        let (name, text) = of(&f);
-        assert_eq!(name, "unsure");
-        assert!(!text.contains("have been tested"), "{text}");
+        assert_eq!(graded(&f), unsure);
         let v = made(&f, &[]);
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let o = all.find(|o| o.get_str("code") == Some("os_release_copy"));
-        let o = o.unwrap();
+        let o = point(&v, "os_release_copy").unwrap();
         assert_eq!(o.get_str("level"), Some("start"));
         let what = "the system is taken to be ubuntu 24.04 noble";
         assert_eq!(o.get_str("what"), Some(what));
         assert!(o.get_str("why").unwrap().contains("(set 1 is damaged)"));
         let paths = r#"["/os/id","/os/version_id","/os/version_codename"]"#;
         assert_eq!(o.get("paths").unwrap().compact(), paths);
-        assert!(all_open(&v).contains(&"system_unproven"));
+
         // Not there at all, it is the same guess: every system has one.
         let mut gone = b.clone();
-        gone.files.remove(path);
-        gone.names.kept.remove(path);
+        gone.files.remove(own);
+        gone.names.kept.remove(own);
         let f = facts::read(&gone);
-        assert_eq!(of(&f).0, "unsure");
-        let v = made(&f, &[]);
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let o = all.find(|o| o.get_str("code") == Some("os_release_copy"));
+        assert_eq!(graded(&f), unsure);
         assert_eq!(
-            o.unwrap().get_str("why"),
-            Some("/etc/os-release can't be used (it isn't in the backup)")
+            told(&made(&f, &[]), "os_release_copy", "why"),
+            "/etc/os-release can't be used (it isn't in the backup)"
         );
         // With both gone it is refused, as ever.
-        b.files.insert(
-            "usr/lib/os-release".into(),
-            Small::Unreadable("set 1 is damaged".into()),
-        );
+        b.files.insert(copy.into(), damaged());
         refused(&facts::read(&b), &[], "os_unknown", "set 1 is damaged");
         // The usual link leads to the other: that is no guess.
         b.files
-            .insert(path.into(), Small::Unreadable(IS_LINK.into()));
-        b.files.insert("usr/lib/os-release".into(), own);
+            .insert(own.into(), Small::Unreadable(IS_LINK.into()));
+        b.files.insert(copy.into(), ubuntu);
         let f = facts::read(&b);
-        assert_eq!(of(&f).0, "proven");
+        assert_eq!(name_of(&f), "proven");
         assert_eq!(f.os_copy, None);
     }
 
+    /// Neither that it is MX Linux nor what is wrong with the codename is said of a
+    /// system that was guessed at.
     #[test]
-    fn the_number_after_the_dot_counts_where_the_name_has_one() {
-        for (id, version, want) in [
-            ("ubuntu", "24.04", "proven"),
-            ("ubuntu", "24.04.5", "proven"),
-            ("ubuntu", "24.10", "modelled"),
-            ("ubuntu", "24", "modelled"),
-            ("ubuntu", "24.040", "modelled"),
-            ("ubuntu", "26.04", "proven"),
-            ("ubuntu", "26.10", "modelled"),
-        ] {
-            let mut f = ubuefi();
-            named(&mut f, id, version);
-            assert_eq!(of(&f).0, want, "{id} {version}");
+    fn a_guess_at_the_system_is_said_before_all_else() {
+        // autorewritten
+        let set = Set {
+            answer: "debian:12".into(),
+            keys: vec!["id", "version_id"],
+            why: "it isn't in the backup".into(),
+        };
+        for (copy, set) in [(Some("damaged".to_string()), None), (None, Some(set))] {
+            let mut f = deb();
+            is_mx(&mut f);
+            codename(&mut f, "trixie");
+            (f.os_copy, f.os_set) = (copy, set);
+            assert_eq!(graded(&f), ("unsure".into(), UNSURE.into()));
         }
-        let mut f = rlvm();
-        for version in ["10.1", "10.3", "10"] {
-            named(&mut f, "rocky", version);
-            assert_eq!(of(&f).0, "proven", "{version}");
-        }
-    }
-
-    fn line_of(f: &mut Facts) {
-        row(
-            f,
-            "/dev/mapper/data-a /srv xfs lvm 11111111-2222-3333-4444-555555555555",
-        );
-        line(f, "/dev/mapper/data-a /srv xfs defaults");
     }
 
     #[test]
     fn what_was_not_tested_is_named() {
-        let set = |w: &'static str| w.split(' ').collect::<BTreeSet<_>>();
-        let proven = set("bios gpt xfs lvm swap");
+        // autorewritten
+        let proven = words("bios gpt xfs lvm swap");
         for (have, want) in [
             ("bios gpt xfs lvm swap", ""),
             ("bios gpt xfs lvm", ""),
@@ -1011,22 +1218,16 @@ mod tests {
                 "bios mbr ext4 logical 4k",
                 "an MBR, logical partitions, 4096-byte sectors, ext4, no LVM",
             ),
+            ("uefi gpt newfs a\\b", r"UEFI, a\\b, newfs, no LVM"),
         ] {
-            assert_eq!(untested(&set(have), &proven).join(", "), want, "{have}");
+            assert_eq!(untested(&words(have), &proven).join(", "), want, "{have}");
         }
-    }
-
-    #[test]
-    fn a_system_whose_records_alone_were_tested() {
-        // No row says so yet; the line is there for the first.
-        assert!(!matrix().any(|r| r.grade == "records"));
-        let none = System {
-            id: "nothing",
-            major: "1",
-            version: "1",
-            mx: false,
-        };
-        let (name, _) = grade(&none, &BTreeSet::new(), true);
-        assert_eq!(name, "modelled");
+        // Not even a proven row can prove what has no word.
+        let newfs = words("bios newfs");
+        assert_eq!(untested(&newfs, &newfs), ["newfs"]);
+        // Where more than one is gone.
+        let (have, proven) = (words("bios"), words("bios nilfs2 lvm f2fs btrfs xfs"));
+        let gone = "no LVM, / not on btrfs, / not on F2FS, / not on NILFS2";
+        assert_eq!(untested(&have, &proven).join(", "), gone);
     }
 }

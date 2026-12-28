@@ -11,6 +11,12 @@
    "why": "Kali is Debian testing rebuilt as kali-rolling: its one apt source is http.kali.org/kali kali-rolling (kali.sources, deb822, written by kali.postinst), which carries the security fixes too; there is no -security suite to point at, as on pikaos4 (docs/design/kali.md, What K1 found)"
   }
  },
+ "kdelinux": {
+  "image:free": {
+   "lines": ["/usr is at least 90% full"],
+   "why": "/usr is the booted version's erofs image (kde-linux_VERSION.erofs), read-only, so df always shows it 100% full; the images themselves are on the btrfs at / and /system, which this check still guards, as it does the ESP at /boot (docs/design/kde-linux.md; GuestTest2 t2v-20261228T0135-35e2, both attempts on Chopin)"
+  }
+ },
  "kinoite44": {
   "image:free": {
    "lines": ["/ is at least 90% full"],
@@ -122,6 +128,10 @@
   }
  },
  "steamos3": {
+  "image:free": {
+   "lines": ["/efi has under 200 MiB free"],
+   "why": "/efi is the booted slot's efi-A or efi-B, 64 MiB each in Valve's own partition table (docs/design/steamos.md, the Disk row), so 200 MiB can never be free.  It holds the slot's GRUB alone (824 KiB used); the kernels are in each slot's root, /boot, so an update never writes one there; image:free's 90% full line still guards it (GuestTest2 t2v-20261227T2020-69ee, the before hook on Chopin)"
+  },
   "after:boot-state": {
    "lines": ["state degraded"],
    "why": "kdumpst-init.service fails at every boot of 3.9.5 (below), so the system is degraded (docs/design/steamos.md, What S1 found and What S5 found)"

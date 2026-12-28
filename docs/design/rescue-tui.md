@@ -3007,13 +3007,16 @@ The menu comes up, its last line saying where Enter alone goes:
 menu's status screen says and bko-rescue doesn't, when there is any: the
 RAM line (run from RAM, or "leave it plugged in" after a toram boot short
 of RAM, or low-RAM mode) and the remote-access note (SSH open with the
-stick's keys), up for 8 s or until Enter.  Since the `plymouth` branch's PL7
-(2026-12-20; plymouth.md, "Failure visibility", OQ12) also the failed-units
-line, "Boot problems: N failed units (tty2: systemctl --failed)" ("1 failed
-unit" for one), when `systemctl --failed` lists any: a quiet splash boot's
-messages were under the splash.  That line alone is enough to show the
-notes, and the menu's status screen shows it too, since the notes' prompt
-says that "menu" in bko-rescue's shell shows them again.
+stick's keys), up for 8 s or until Enter.  Since 2026-12-28 the PC's
+addresses are above that note, which says "at the address above"; when
+there is none yet, the screen is drawn again if one comes within the 8
+s.  Since the `plymouth` branch's PL7 (2026-12-20; plymouth.md, "Failure
+visibility", OQ12) also the failed-units line, "Boot problems: N failed
+units (tty2: systemctl --failed)" ("1 failed unit" for one), when
+`systemctl --failed` lists any: a quiet splash boot's messages were
+under the splash.  That line alone is enough to show the notes, and the
+menu's status screen shows it too, since the notes' prompt says that
+"menu" in bko-rescue's shell shows them again.
 
 **Two consoles, two scans.**  Each Linux console's bko-rescue gets its own
 folder for the mounts of its look for backups: the console exports

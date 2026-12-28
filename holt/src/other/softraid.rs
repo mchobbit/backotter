@@ -218,19 +218,6 @@ pub fn duid_path(sys: &Sys, node: &str) -> Option<String> {
         .map(|(disk, _)| format!("/dev/{disk}{letter}"))
 }
 
-/// close's unmount of $m where the tree is on a softraid volume: umount,
-/// and if that fails while fstat lists no file open on $m (a reference the
-/// kernel holds, not a process's), umount -f, saying so; else stop, as
-/// when fstat itself fails.  A file is on $m when fstat's MOUNT column (the
-/// fifth field, or a later one should a command name have a space) is $m.
-/// Not `fstat -f $m`, which matches by device number: in the rescue image
-/// (OpenBSD 8.0), with $m on sd4 (device 0x10400 and up; the volume is sd4
-/// there), it listed the program files of processes running from the
-/// image's root, sd0a, so close stopped on a tree with nothing open, and
-/// it missed a process whose working directory was $m, which a forced
-/// unmount would have pulled from under it.
-pub const UMOUNT_BUSY: &str = "umount \"$m\" || { o=$(fstat) && ! printf '%s\\n' \"$o\" | awk -v m=\"$m\" '{ for (i = 5; i <= NF; i++) if ($i == m) f = 1 } END { exit !f }' && echo \"bko-holt: $m is busy with no file open on it: umount -f\" >&2 && umount -f \"$m\"; } || exit";
-
 /// A node named by DUID (739d98841b65e745.a): its DUID and letter.  load
 /// names a softraid volume's partitions so, and nothing else.
 pub(crate) fn duid_node(node: &str) -> Option<(&str, &str)> {
@@ -329,20 +316,41 @@ fn default_mbr(rec: &Value) -> bool {
         && part.get_u64("sectors") == total.checked_sub(64)
 }
 
+/// close's unmount of $m where the tree is on a softraid volume: umount,
+/// and if that fails while fstat lists no file open on $m (a reference the
+/// kernel holds, not a process's), umount -f, saying so; else stop, as
+/// when fstat itself fails.  A file is on $m when fstat's MOUNT column (the
+/// fifth field, or a later one should a command name have a space) is $m.
+/// Not `fstat -f $m`, which matches by device number: in the rescue image
+/// (OpenBSD 8.0), with $m on sd4 (device 0x10400 and up; the volume is sd4
+/// there), it listed the program files of processes running from the
+/// image's root, sd0a, so close stopped on a tree with nothing open, and
+/// it missed a process whose working directory was $m, which a forced
+/// unmount would have pulled from under it.
+pub const UMOUNT_BUSY: &str = concat!(
+    r#"umount "$m" || { o=$(fstat) && "#,
+    r#"! printf '%s\n' "$o" | awk -v m="$m" '{ for (i = 5; i <= NF; i++) if ($i == m) f = 1 } END { exit !f }' && "#,
+    r#"echo "bko-holt: $m is busy with no file open on it: umount -f" >&2 && "#,
+    r#"umount -f "$m"; } || exit"#,
+);
+
 /// A shell prefix that sets $v to the softraid volume whose chunk is
 /// `chunk` (sd2a), from `bioctl softraid0`'s Device column, or stops.
 fn find_volume(chunk: &str) -> String {
-    let qc = crate::load::shell_quote(chunk);
-    if qc == chunk {
-        format!(
-            "v=$(bioctl softraid0 2>/dev/null | awk '{{ for (i = 1; i <= NF; i++) if ($i ~ /^sd[0-9]+$/) d = $i }} index($0, \"<{chunk}>\") {{ print d; exit }}'); [ -n \"$v\" ] || {{ echo 'no softraid volume on {chunk}' >&2; exit 1; }}; "
-        )
+    // autorewritten
+    let quoted = crate::load::shell_quote(chunk);
+    // A plain name stands in awk's program as it is; one the shell needs
+    // quoted could end a string there, so awk gets it as $C.
+    let (env, tag) = if quoted == chunk {
+        (String::new(), format!(r#""<{chunk}>""#))
     } else {
-        let msg = crate::load::shell_quote(&format!("no softraid volume on {chunk}"));
-        format!(
-            "v=$(bioctl softraid0 2>/dev/null | C={qc} awk '{{ for (i = 1; i <= NF; i++) if ($i ~ /^sd[0-9]+$/) d = $i }} index($0, \"<\" ENVIRON[\"C\"] \">\") {{ print d; exit }}'); [ -n \"$v\" ] || {{ echo {msg} >&2; exit 1; }}; "
-        )
-    }
+        let tag = r#""<" ENVIRON["C"] ">""#;
+        (format!("C={quoted} "), tag.to_string())
+    };
+    let none = crate::load::shell_quote(&format!("no softraid volume on {chunk}"));
+    format!(
+        r#"v=$(bioctl softraid0 2>/dev/null | {env}awk '{{ for (i = 1; i <= NF; i++) if ($i ~ /^sd[0-9]+$/) d = $i }} index($0, {tag}) {{ print d; exit }}'); [ -n "$v" ] || {{ echo {none} >&2; exit 1; }}; "#
+    )
 }
 
 /// The longest softraid passphrase both bioctl -p and the restored system's
@@ -368,9 +376,10 @@ fn pass_file(name: &str) -> String {
 /// take a file without one: so one is added when the file has none, and the
 /// passphrase is the same either way.
 pub(crate) fn pass_copy(from: &str, to: &str) -> String {
-    let (f, t) = (crate::load::shell_quote(from), crate::load::shell_quote(to));
+    let from = crate::load::shell_quote(from);
+    let to = crate::load::shell_quote(to);
     format!(
-        "rm -f {t} && umask 077 && {{ cat {f} && if [ -n \"$(tail -c 1 {f})\" ]; then echo; fi; }} > {t} && chmod 600 {t}"
+        r#"rm -f {to} && umask 077 && {{ cat {from} && if [ -n "$(tail -c 1 {from})" ]; then echo; fi; }} > {to} && chmod 600 {to}"#
     )
 }
 

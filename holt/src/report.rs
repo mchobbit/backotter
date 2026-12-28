@@ -4977,6 +4977,12 @@ mod tests {
                 .and_then(Value::as_str),
             Some("/dev/vda3")
         );
+        // A device that isn't there keeps its state: load asks (`vdev_gone`).
+        let pulled = "config:\n\n\tNAME  STATE  READ WRITE CKSUM\n\trpool  DEGRADED  0 0 0\n\t  mirror-0  DEGRADED  0 0 0\n\t    /dev/da0p3  ONLINE  0 0 0\n\t    /dev/da1p3  REMOVED  0 0 0\n\nerrors: No known data errors\n";
+        let v = parse_zpool_status_text(pulled, "rpool").unwrap();
+        let kids = v.at(&["vdevs", "rpool", "vdevs", "mirror-0", "vdevs"]).unwrap();
+        let state = |d: &str| kids.get(d).unwrap().get_str("state");
+        assert_eq!((state("/dev/da0p3"), state("/dev/da1p3")), (None, Some("REMOVED")));
         assert!(parse_zpool_status_text("no config here", "rpool").is_none());
     }
 

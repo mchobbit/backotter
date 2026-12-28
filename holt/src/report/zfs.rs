@@ -647,11 +647,16 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
             _ => "unknown",
         }
     }
-    fn vdev(name: &str, kids: Vec<(String, Value)>) -> Value {
+    // The state of each that isn't there (`vdev_gone` asks).
+    let mut closed: BTreeMap<String, String> = BTreeMap::new();
+    fn vdev(name: &str, state: Option<&String>, kids: Vec<(String, Value)>) -> Value {
         let ty = vtype(name);
         let mut o = Obj::new().set("name", name).set("vdev_type", ty);
         if ty == "disk" {
             o.put("path", name);
+            if let Some(state) = state {
+                o.put("state", state.as_str());
+            }
         }
         if !kids.is_empty() {
             let mut k = Obj::new();
@@ -679,6 +684,10 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
             break;
         }
         let indent = body.len() - body.trim_start().len();
+        let state = body.split_whitespace().nth(1).unwrap_or_default();
+        if matches!(state, "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE") {
+            closed.insert(name.to_string(), state.to_string());
+        }
         match indent {
             0 => {
                 // The pool's own line, by its whole name: ZFS allows
@@ -712,7 +721,7 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
                 .1
                 .last_mut()?
                 .1
-                .push((name.to_string(), vdev(name, vec![]))),
+                .push((name.to_string(), vdev(name, closed.get(name), vec![]))),
             _ => return None,
         }
     }
@@ -729,9 +738,9 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
         for (n, kids) in tops {
             let kids: Vec<(String, Value)> = kids
                 .iter()
-                .map(|(cn, gk)| (cn.clone(), vdev(cn, gk.clone())))
+                .map(|(cn, gk)| (cn.clone(), vdev(cn, closed.get(cn), gk.clone())))
                 .collect();
-            t.put(n, vdev(n, kids));
+            t.put(n, vdev(n, closed.get(n), kids));
         }
         let t = t.build();
         if key == "vdevs" {
@@ -1054,6 +1063,28 @@ fn labels_on(l: &Value) -> String {
     )
 }
 
+/// Warns of each imported pool of POOLS, the dump V's, with a device that is
+/// gone or empty: what load makes it without, or that load refuses it.
+fn dead_vdev_warnings(sys: &Sys, v: &Value, pools: &[Value]) {
+    if pools.is_empty() {
+        return;
+    }
+    let Ok(l) = crate::load::layout::Layout::from_json(v.clone()) else {
+        return;
+    };
+    for p in pools {
+        for w in crate::load::commands::made_without(&l, p) {
+            sys.warn(w);
+        }
+        let mut refused = crate::load::commands::vdev_refusals(&l, p);
+        refused.retain(|r| r.contains(crate::load::commands::GONE));
+        if !refused.is_empty() {
+            let n = p.get_str("name").unwrap_or("?");
+            sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Replace the device (`zpool replace {n}`), then dump and back up again", refused.join("; ")), None);
+        }
+    }
+}
+
 /// A warning for each pool of dump V's labels that isn't imported, for which
 /// load refuses the dump (`commands::unimported_pools`, the test it uses
 /// itself), and the mark for that: no backup has what is in it, and else only
@@ -1091,6 +1122,10 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     use crate::load::commands::{imported_guid, label_pool, LabelPool};
     let zfs = v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
     let pools = zfs.arr_at(&["tools", "imported_pools"]);
+    // (FreeBSD's says more: `freebsd::warn_split_pools`.)
+    if fam != Some(Family::FreeBsd) {
+        dead_vdev_warnings(sys, v, pools);
+    }
     // Of those with a name or a GUID of their own, not what is in raw volumes
     // alone.
     let idle = crate::load::commands::unimported_pools(zfs, v.arr_at(&["storage", "dm_devices"]));

@@ -25409,6 +25409,22 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     let l = pool_with_vdevs(&raidz, None);
     assert!(l.problems.iter().any(|p| p.contains("5990407340329938835")), "{:?}", l.problems);
 
+    // A raidz whose dead disk's name another partition has now: never made
+    // on that (vda1, with something else on it), whatever says that it's gone.
+    for say in [r#""not_present": 1"#, r#""state": "OFFLINE""#, r#""state": "REMOVED""#, r#""state": "UNAVAIL""#] {
+        let other = format!(r#""/dev/vda2": {{"name": "/dev/vda2", "vdev_type": "disk", "path": "/dev/vda2", {say}}}"#);
+        let raidz = format!(r#""raidz1-0": {{"name": "raidz1-0", "vdev_type": "raidz", "vdevs": {{{a}, {other}, {b}}}}}"#);
+        let l = pool_with_vdevs(&raidz, None);
+        assert!(l.problems.iter().any(|p| p.contains("ZFS vdev /dev/vda2 was gone or empty when the dump was made")), "{say}: {:?}", l.problems);
+        // And one of a mirror's is left out.
+        let l = pool_with_vdevs(&mirror(&format!("{a}, {other}, {b}")), None);
+        assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3", "{say}");
+    }
+    // One taken offline that is still the pool's own is made.
+    let own = b.replace(r#""vdev_type""#, r#""state": "OFFLINE", "vdev_type""#);
+    let l = pool_with_vdevs(&mirror(&format!("{a}, {own}")), None);
+    assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3");
+
     // A cache on a disk that holds nothing now.
     let mut v = corpus_value("freebsd15");
     add_disk_like(&mut v, "vtbd0", "vtbd1");
@@ -25435,6 +25451,21 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     let l = freebsd_plan(&v);
     assert!(l.problems.is_empty(), "{:?}", l.problems);
     assert!(words(&l, Stage::Assemble).contains(" zroot /dev/vtbd4p"), "{}", words(&l, Stage::Assemble));
+
+    // In a raidz: refused, and the dump can say so.
+    let tops = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "vdevs", "zroot"]).get_mut("vdevs").unwrap();
+    at_mut(tops, &["spare-0"]).put("vdev_type", "raidz");
+    let said = vdev_refusals(&Layout::from_json(v.clone()).unwrap(), &v.arr_at(&["storage", "zfs", "tools", "imported_pools"])[0]);
+    let want = ["ZFS vdev /dev/vtbd1 was gone or empty when the dump was made, and the pool can't be made without it"];
+    assert_eq!(said, want);
+
+    // Offline, and an empty table on it since (n52): as gone.
+    let tops = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "vdevs", "zroot"]).get_mut("vdevs").unwrap();
+    at_mut(tops, &["spare-0", "vdevs", "/dev/vtbd1"]).put("state", "OFFLINE");
+    at_mut(&mut v, &["storage", "disks", "1"]).put("partition_table", crate::json::parse(r#"{"type": "gpt", "sector_size": 512}"#).unwrap());
+    let said = vdev_refusals(&Layout::from_json(v.clone()).unwrap(), &v.arr_at(&["storage", "zfs", "tools", "imported_pools"])[0]);
+    assert_eq!(said, want);
+}
 }
 
 /// BSD night Z: a UFS on a ZFS volume that fstab mounts. The volume came back

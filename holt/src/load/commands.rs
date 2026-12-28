@@ -3825,6 +3825,10 @@ fn leaf(
 ) {
     let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
     match names.src_of_path(path) {
+        // (The device of that name now is another, or empty: never made.)
+        Some(_) if vdev_gone(names, v, name) => problems.push(format!(
+            "{VDEV}{path} {GONE}, and the pool can't be made without it"
+        )),
         Some(src) => {
             leaves.push(src.clone());
             words.push(names.node(&src));
@@ -3846,16 +3850,27 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     let mut said = Vec::new();
     let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
     let gone = |n: &str, v: &Value| {
-        let unused = |src: String| names.layout.disk(&src).is_some_and(|d| !d.used);
-        v.get("vdevs").is_none() && (vdev_gone(names, v, n) || names.src_of_path(&path(n, v)).is_some_and(unused))
+        let state = v.get_str("state");
+        if v.get("vdevs").is_some() || state == Some("ONLINE") {
+            return false;
+        }
+        let closed = matches!(state, Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
+        // Its name is of a disk that holds nothing now, or of a device with
+        // something else on it, which another has taken since.
+        let another = |src: String| {
+            let on = names.layout.content(&src).filter(|c| !c.is_null());
+            let others = on.map_or(names.layout.disk(&src).is_some(), |c| {
+                c.get_str("type") != Some("zfs_member") || c.get_str("label").is_some_and(|n| n != pool)
+            });
+            names.layout.disk(&src).is_some_and(|d| !d.used) || (closed && others)
+        };
+        vdev_gone(names, v, n) || names.src_of_path(&path(n, v)).is_some_and(another)
     };
-    // The disk a hot spare stands in for, or one of a `zpool replace`, wiped:
-    // as gone as one that isn't there (`one_of` makes the other).
+    // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
     fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
-        let pair = matches!(v.get_str("vdev_type"), Some("spare" | "replacing"));
         if let Some(Value::Obj(kids)) = v.get_mut("vdevs") {
             for (n, k) in kids {
-                if pair && gone(n, k) {
+                if gone(n, k) {
                     k.put("not_present", 1u64);
                 }
                 mark(k, gone);
@@ -3865,7 +3880,10 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     if let Some(v) = p.get_mut("vdevs") {
         mark(v, &gone);
         if let Some(Value::Obj(logs)) = v.get_mut("logs") {
-            for (_, k) in logs {
+            for (n, k) in logs {
+                if gone(n, k) {
+                    k.put("not_present", 1u64);
+                }
                 mark(k, &gone);
             }
         }
@@ -3900,7 +3918,8 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
             kids.retain(|(n, v)| !gone(n, v));
             let (first, one) = kids[0].clone();
             let now = if kids.len() == 1 { "one disk, not a mirror" } else { "a mirror of those left" };
-            said.push(format!("ZFS pool {pool}: {} of its {n} was gone or empty when the dump was made: a restore makes {n} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", left.join(", "), path(&first, &one)));
+            let loud = if kids.len() == 1 { "WARNING: " } else { "" };
+            said.push(format!("{loud}ZFS pool {pool}: {} of its {n} was gone or empty when the dump was made: a restore makes {n} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", left.join(", "), path(&first, &one)));
             if kids.len() == 1 {
                 (*n, *v) = (first, one);
             }
@@ -3920,6 +3939,7 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
 const UNKNOWN: &str = " isn't a device the layout knows";
+pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that
 /// version 1 doesn't make.
@@ -3962,7 +3982,8 @@ pub(crate) fn made_without(layout: &Layout, p: &Value) -> Vec<String> {
         made: BTreeMap::new(),
         nowhere: RefCell::default(),
     };
-    without_gone(&names, p).1
+    let said = without_gone(&names, p).1;
+    said.into_iter().map(|t| t.trim_start_matches("WARNING: ").to_string()).collect()
 }
 
 /// The paths of those that LAYOUT has no device for.  The dump says so, of

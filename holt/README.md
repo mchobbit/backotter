@@ -933,9 +933,11 @@ than on the source, where they were written before `compression` or `copies`
 was changed: a quota they are over already isn't set, and `load` says so.
 A cache device, hot spare or part of a mirror that was dead or empty when the
 dump was made is left out of the new pool, and said; a hot spare that was
-standing in for a dead device takes its place for good.  A raidz with a device
-missing, and special, dedup and draid vdevs, are refused before anything is
-erased; `dump` warns of that too.  A property whose value came with `zfs
+standing in for a dead device takes its place for good.  A device counts as
+dead too when it was offline or gone and its name is of a disk or partition
+with something else on it now: nothing is ever made there.  A raidz with a
+dead device, and special, dedup and draid vdevs, are refused before anything
+is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
 "local", not "received").
 

@@ -505,7 +505,7 @@ mod linux {
         let mut made = Made::default();
         let mut taken = snap::Taken::default();
         let mut said = Vec::new();
-        made.take(p, &stamp, &holt, &mut taken, &mut |l| {
+        made.take(p, &stamp, &holt.as_path().into(), &mut taken, &mut |l| {
             said.push(l.to_string());
         })
         .unwrap();
@@ -580,7 +580,7 @@ mod linux {
         let o = Options {
             tree: PathBuf::from("/run/bko-backup/tree"),
             hint_dir: PathBuf::from("/run/bko-backup/hint"),
-            holt: holt.clone(),
+            holt: holt.clone().into(),
         };
         let mut lines = Vec::new();
         let mut t = Tree::build(&tree_plan, &o, &mut |l| lines.push(l.to_string())).unwrap();
@@ -683,7 +683,7 @@ mod linux {
             let h = s.spawn(move || {
                 bko_backup::rustic::exec::run(
                     &bko_backup::rustic::exec::Call {
-                        exe: Path::new("/bin/sh"),
+                        exe: &"/bin/sh".into(),
                         argv: &argv,
                         env: &[],
                         stdout_max: 10,
@@ -782,7 +782,7 @@ mod linux {
         let mut m2 = Made::default();
         let mut tk = snap::Taken::default();
         let e = m2
-            .take(p, &stamp2, &holt, &mut tk, &mut |_| {})
+            .take(p, &stamp2, &holt.as_path().into(), &mut tk, &mut |_| {})
             .unwrap_err();
         check(&format!("refused: {e}"), e.contains("there already"));
         check("again: nothing to release", m2.release().is_empty());

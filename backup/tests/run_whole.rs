@@ -115,6 +115,9 @@ struct Test {
     halt: bool,
     /// A rescue stick plugged in (BB10): a fixture's.
     stick: Option<bko_backup::stick::fixture::Fixture>,
+    /// The bundle's rustic-bko replaced once the command has checked it, by
+    /// one that isn't a program at all.
+    replace: bool,
 }
 
 static HALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -152,6 +155,12 @@ impl Host for Test {
         _say: &mut dyn FnMut(&str),
     ) -> Result<Option<PathBuf>, Stop> {
         assert_eq!(uuid, UUID);
+        if std::mem::take(&mut self.replace) {
+            let at = self.paths.rustic();
+            std::fs::copy(&at, at.with_extension("was")).unwrap();
+            std::fs::remove_file(&at).unwrap();
+            write(&at, b"");
+        }
         Ok(self.plugged.then(|| self.drive.clone()))
     }
 
@@ -324,10 +333,14 @@ fn stick_written(t: &mut Test, r: &Rustic, rep: &Report, seq: u64) {
         Some(format!("backotter/machines/{ID_A}/repo").as_str())
     );
     assert!(row.at(&["repository", "url"]).is_some_and(Value::is_null));
-    // `bko-backup stick`: the newest checked snapshot's, already there.
+    // `bko-backup stick`: the newest checked snapshot's, already there; by
+    // the rustic-bko it checked, whatever replaces it.
     let mut rep2 = Report::default();
+    t.replace = true;
     bko_backup::stick::cmd::stick(t, &find::Ask::default(), &mut rep2)
         .unwrap_or_else(|e| panic!("{e:?} {:?}", rep2.said));
+    let at = t.paths.rustic();
+    std::fs::rename(at.with_extension("was"), &at).unwrap();
     assert_eq!(
         rep2.stick.as_ref().and_then(|v| v.get_str("answer")),
         Some("up_to_date")
@@ -749,6 +762,7 @@ fn whole_runs() {
         after_read: Vec::new(),
         dump_writes: Vec::new(),
         stick: None,
+        replace: false,
     };
     private_dir(&paths.work);
     let r = rustic(&t);

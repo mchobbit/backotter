@@ -175,10 +175,12 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
   antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md;
   MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md;
-  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md),
+  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md;
+  Voyager 13.7 on 13, by Debian's own os-release, not tested itself, docs/design/voyager.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
-  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04
+  (Voyager 26.04.1 on 26.04, by Ubuntu's own os-release, not tested itself, docs/design/voyager.md), Linux Mint 22,
   Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
   encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
   LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:

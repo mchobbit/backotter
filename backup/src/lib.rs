@@ -29,6 +29,7 @@ pub mod hook;
 pub mod installid;
 pub mod lock;
 pub mod ns;
+pub mod program;
 pub mod rootmeta;
 pub mod run;
 pub mod rustic;

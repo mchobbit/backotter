@@ -43,6 +43,7 @@
 use super::Taken;
 use super::lvm::{self, Ceiling, Faults, How, VgPlan};
 use crate::ns::sys;
+use crate::program::Program;
 use crate::tool;
 use crate::tree::View;
 use std::collections::BTreeMap;
@@ -475,7 +476,7 @@ impl Made {
         &mut self,
         p: &VgPlan,
         stamp: &str,
-        holt: &Path,
+        holt: &Program,
         taken: &mut Taken,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
@@ -620,7 +621,7 @@ impl Made {
     /// # Errors
     ///
     /// Why a step failed.
-    pub fn views(&mut self, p: &VgPlan, holt: &Path, taken: &mut Taken) -> Result<(), String> {
+    pub fn views(&mut self, p: &VgPlan, holt: &Program, taken: &mut Taken) -> Result<(), String> {
         for s in &p.snaps {
             let fail = |e: String| format!("LVM {} ({}): {e}", lvm::key(&p.vg, &s.lv), s.path);
             let Some(i) = self
@@ -647,7 +648,7 @@ impl Made {
             if !o.ok() {
                 return Err(fail(o.why(&format!(
                     "{} {}",
-                    holt.display(),
+                    holt.name().display(),
                     margs.join(" ")
                 ))));
             }

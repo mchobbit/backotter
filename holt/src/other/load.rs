@@ -4105,6 +4105,63 @@ mod tests {
         assert_eq!(code_of(&got, "da3").0, None, "{got:?}");
     }
 
+    /// N12 on `BackOtter`'s FreeBSD stick (docs/design/stick-promises.md): the
+    /// stick da0, whose backups `bko-holt store scan` mounted, is no target;
+    /// neither of its table (da0s4), nor by the second console's nullfs mount,
+    /// nor after a new image, when they are read through da0.nop.
+    #[test]
+    fn n12_a_restore_never_goes_onto_the_freebsd_stick() {
+        let root = "/dev/ufs/BACKOTTER-0badcafe\t/\tufs\tro\t0 0\n";
+        let store = |console: &str, dev: &str| {
+            format!("{dev}\t/var/run/bko-store/{console}/da0s4\tufs\tro\t2 2\n")
+        };
+        let conf = |more: &str| {
+            format!(
+                "0 DISK da0 1048576 512 hd 16 sc 63\n1 PART da0s3 500000 512 i 3 o 20480 ty freebsd xs MBR\n2 PART da0s3a 400000 512 i 1 o 0 ty freebsd-ufs xs BSD\n3 LABEL ufs/BACKOTTER-0badcafe 400000 512 i 0 o 0\n{more}0 DISK vtbd0 1048576 512 hd 16 sc 63\n"
+            )
+        };
+        let s4 = "1 PART da0s4 500000 512 i 4 o 520480 ty freebsd xs MBR\n";
+        let nullfs = "/var/run/bko-store/ttyv0/da0s4\t/var/run/bko-store/ttyu0/da0s4\tnullfs\tro\t0 0\n";
+        for (case, mounts, conf, repo) in [
+            ("da0s4", store("ttyv0", "/dev/da0s4"), conf(s4), "ttyv0"),
+            (
+                "nullfs",
+                store("ttyv0", "/dev/da0s4") + nullfs,
+                conf(s4),
+                "ttyu0",
+            ),
+            (
+                "gnop",
+                store("ttyv0", "/dev/da0.nop"),
+                conf("1 NOP da0.nop 500000 512\n"),
+                "ttyv0",
+            ),
+        ] {
+            let t = Tree::new("other-load-n12");
+            let info = |n: &str| {
+                format!(
+                    "{n}\n\t512         \t# sectorsize\n\t1048576     \t# mediasize in bytes (1.0M)\n"
+                )
+            };
+            let r = FakeRunner::default()
+                .with("sysctl -n kern.disks", "da0 vtbd0")
+                .with("diskinfo -v da0", &info("da0"))
+                .with("diskinfo -v vtbd0", &info("vtbd0"))
+                .with("mount -p", &format!("{root}{mounts}"))
+                .with("swapctl -l", "")
+                .with("sysctl -n kern.geom.conftxt", &conf);
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let repo = format!("/var/run/bko-store/{repo}/da0s4/BackOtter/pc/repo");
+            let got = refusals_with_repo(&s, Family::FreeBsd, &repo);
+            let code = code_of(&got, "da0").0;
+            assert!(
+                matches!(code, Some("running_root" | "backup_drive")),
+                "{case}: {got:?}"
+            );
+            assert_eq!(code_of(&got, "vtbd0").0, None, "{case}: {got:?}");
+        }
+    }
+
     /// `DragonFly`: a repository mounted by /dev/serno/SERIAL.s1d, devfs's
     /// link to da1s1d (a disklabel letter of da1's slice 1): da1 holds it
     /// (backup_drive), da2 is offered.

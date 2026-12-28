@@ -409,6 +409,13 @@ impl Builder<'_> {
                 ));
             }
         }
+        for m in layout.arr(&["storage", "mounts"]) {
+            let source = m.get_str("source").unwrap_or_default();
+            let zfs = m.get_str("fstype") == Some("zfs") || source.starts_with("/dev/zvol/");
+            if let Some(at) = m.get_str("target").filter(|at| zfs && unsafe_path(at)) {
+                out.push(format!("{source:?} was mounted at {at:?}, which isn't a safe path under the target (it has a .. part)"));
+            }
+        }
         for b in layout.arr(&["storage", "backup_sources"]) {
             let mounted = b.at(&["mount", "fstype"]).and_then(Value::as_str);
             if b.get_str("fstype") != Some("zfs") && mounted != Some("zfs") {

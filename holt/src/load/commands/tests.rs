@@ -25503,6 +25503,18 @@ fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
     assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 
+/// No mount of the source leads out of the target.
+#[test]
+fn a_freebsd_mount_with_a_dotdot_is_refused() {
+    let dot = "/../../etc";
+    let v = freebsd_zfs_with(&[(dot, "zroot/x"), ("/a/../../b", "zroot/leg")], &[("zroot/x", &[("mountpoint", "/x")], &[]), ("zroot/leg", &[("mountpoint", "legacy")], &[])]);
+    let b = freebsd_plan(&v);
+    for (ds, at) in [("zroot/x", dot), ("zroot/leg", "/a/../../b")] {
+        assert!(b.problems.iter().any(|p| p.starts_with(&format!("{ds:?} was mounted at {at:?}, which isn't a safe path"))), "{:?}", b.problems);
+    }
+    assert!(!words(&b, Stage::Mount).contains(".."), "{}", words(&b, Stage::Mount));
+}
+
 /// BSD night Z: a UFS on a ZFS volume that fstab mounts. The volume came back
 /// empty, and the restored system stopped at its start: "Automatic file
 /// system check failed", single-user mode.  It is made again, and mounted for

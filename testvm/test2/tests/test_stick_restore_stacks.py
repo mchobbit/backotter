@@ -1665,6 +1665,8 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             self.assertIn("It can't be told whether that is the old one, with its files, or one that an earlier restore made", words)
         self.assertIn("It was mounted nowhere when the backup was made", w[1])
         self.assertIn("only part of it was mounted", w[2])
+        self.assertTrue(w[2].endswith("  To keep them, answer no, mount it whole, then back up again, or copy off what it holds."), w[2])
+        self.assertNotIn("To keep them", w[0] + w[1])
         self.assertIn("--accept-empty: restoring with pve/vm-100-disk-0 pve/vm-101-disk-0 EMPTY, the files on them lost, and without the files the backup doesn't have of pve/data, those files lost\n", (self.t / "work" / "run.log").read_text())
 
     def test_a_boot_area_in_plain_words(self):

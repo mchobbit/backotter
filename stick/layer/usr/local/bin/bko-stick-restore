@@ -810,7 +810,8 @@ for p in problems:
         said[dev] = built + ".  All the files %s, which must have room for them, and %s comes back EMPTY.  What was changed or deleted since is on %s alone: on the old disk itself, the restore erases it." % ("of each go to the drive that was added for it" if several else "go to the drive that was added", dev, dev)
     elif code == "only_copy" and p.get("undated") is True:
         lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
-        said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s." % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost)
+        keep = "  To keep them, answer no, %s, then back up again, or copy off what it holds." % c(p.get("way"), 256) if why in ("hidden", "hidden_part", "part") and c(p.get("way"), 256) else ""
+        said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s.%s" % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost, keep)
     elif code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"

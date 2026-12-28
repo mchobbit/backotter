@@ -124,7 +124,7 @@ pub fn run(action: &Action, with: With<'_>) -> Result<Done, Failed> {
                 file_sha256: Some(sha256::hex(&read.bytes)),
                 exit,
             };
-            report.done(with.json, &end, true)
+            Ok(report.done(with.json, &end, true))
         }
         Action::Accept { file, hash } => accepted(file, hash.as_deref(), with),
     }
@@ -336,7 +336,7 @@ fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done
         file_sha256: written.then(|| sha256::hex(&bytes)),
         exit,
     };
-    report.done(with.json, &end, true)
+    Ok(report.done(with.json, &end, true))
 }
 
 /// The exit status of the first form, and whether `load` takes what it made.
@@ -404,7 +404,7 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
     if !judged.open() {
         let steps = steps(&read.layout, file, with.media, true);
         let end = format!("\n{}  {steps}", settled(&judged));
-        return report.done(with.json, &end, true);
+        return Ok(report.done(with.json, &end, true));
     }
     // What was shown for the question isn't shown again after it.
     let shown = hash.is_none();
@@ -414,13 +414,13 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
             "Not accepted.  Nothing was written.\n{}",
             another(&judged.made, with.media)
         );
-        return report.done(with.json, &end, false);
+        return Ok(report.done(with.json, &end, false));
     }
     if with.no_commit {
         // Whoever goes by the exit has no accepted file.
         report.exit = EXIT_INCOMPLETE;
         let end = "\nBKO_HOLT_NO_COMMIT is set: nothing was written.\n";
-        return report.done(with.json, end, !shown);
+        return Ok(report.done(with.json, end, !shown));
     }
     let layout = accept::accept(&read.layout, &judged, &now());
     let bytes = text_of(&layout);
@@ -445,7 +445,7 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
         "\nAccepted, and written to {name}.  {}",
         steps(&layout, file, with.media, true)
     );
-    report.done(with.json, &end, !shown)
+    Ok(report.done(with.json, &end, !shown))
 }
 
 fn text_of(layout: &Value) -> Vec<u8> {
@@ -473,20 +473,19 @@ struct Report<'a> {
 
 impl Report<'_> {
     /// With PAGE the layout as text comes before END.
-    // Every way out of a run is a `Result`.
-    #[allow(clippy::unnecessary_wraps)]
-    fn done(&self, json: bool, end: &str, page: bool) -> Result<Done, Failed> {
+    fn done(&self, json: bool, end: &str, page: bool) -> Done {
+        // autorewritten
         let out = if json {
             self.json().pretty()
         } else if page {
-            format!("{}{end}", self.page())
+            self.page() + end
         } else {
             end.into()
         };
-        Ok(Done {
+        Done {
             exit: self.exit,
             out,
-        })
+        }
     }
 
     fn page(&self) -> String {
@@ -497,10 +496,11 @@ impl Report<'_> {
     }
 
     fn json(&self) -> Value {
-        let token = self.judged.map_or_else(
-            || accept::token(self.layout, self.layout, &[]),
-            |j| j.token.clone(),
-        );
+        // autorewritten
+        let (token, accepted, edits) = match self.judged {
+            Some(j) => (j.token.clone(), j.accepted, &j.edits[..]),
+            None => (accept::token(self.layout, self.layout, &[]), false, &[][..]),
+        };
         let file = self.file.map(|f| f.to_string_lossy().into_owned());
         render::head("bko-mondo-layout", self.exit)
             .set("action", self.action)
@@ -510,44 +510,36 @@ impl Report<'_> {
             .set("layout", self.layout.clone())
             .set("token", token)
             .set("file_sha256", self.file_sha256.clone())
-            .set("accepted", self.judged.is_some_and(|j| j.accepted))
+            .set("accepted", accepted)
             .set("loadable", self.loads)
-            .set(
-                "edits",
-                accept::edits(self.judged.map_or(&[], |j| &j.edits)),
-            )
+            .set("edits", accept::edits(edits))
             .build()
     }
 
     /// The layout and the question, on the terminal; whether the answer is
     /// the one word that is a yes.
     fn ask(&self, on_stderr: bool) -> bool {
-        let points = self.judged.map_or(0, points);
-        let these = match points {
+        // autorewritten
+        let mut out: Box<dyn io::Write> = if on_stderr {
+            Box::new(io::stderr())
+        } else {
+            Box::new(io::stdout())
+        };
+        let mut say = |text: &str| out.write_all(text.as_bytes()).and_then(|()| out.flush());
+        let these = match self.judged.map_or(0, points) {
             // Only its format says that it is a draft.
             0 => "this layout as it is".into(),
             1 => "this point as it is".into(),
             n => format!("these {n} points as they are"),
         };
-        let say = |text: String| {
-            if on_stderr {
-                io::stderr().write_all(text.as_bytes())
-            } else {
-                let mut out = io::stdout().lock();
-                out.write_all(text.as_bytes()).and_then(|()| out.flush())
-            }
-        };
-        let shown = say(self.page());
+
+        let shown = say(&self.page());
         // What was typed while the media were read is no answer to this.
         sys::forget_input();
-        let said = shown.and_then(|()| say(format!("\nType accept to take {these}: ")));
+        let asked = shown.and_then(|()| say(&format!("\nType accept to take {these}: ")));
         let mut answer = String::new();
-        said.is_ok()
-            && io::stdin()
-                .lock()
-                .take(1024)
-                .read_line(&mut answer)
-                .is_ok_and(|_| answer.trim() == "accept")
+        let read = asked.and_then(|()| io::stdin().lock().take(1024).read_line(&mut answer));
+        read.is_ok() && answer.trim() == "accept"
     }
 }
 

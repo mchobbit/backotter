@@ -5,43 +5,6 @@ use super::NotUnderstood;
 use super::tables::{bad, plain, rows};
 use std::collections::BTreeMap;
 
-/// `NAME=value`: a map with the last value of each name, the one in force.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Shell {
-    last: BTreeMap<String, String>,
-    /// The values that a later line of the same file is over, in their order.  That
-    /// line can be in an `if`, and then nobody knows which was in force.
-    pub over: Vec<(String, String)>,
-}
-
-impl std::ops::Deref for Shell {
-    type Target = BTreeMap<String, String>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.last
-    }
-}
-
-impl std::ops::DerefMut for Shell {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.last
-    }
-}
-
-impl Shell {
-    /// NAME gets VALUE, over the one it has.
-    pub(super) fn set(&mut self, name: &str, value: String) {
-        let old = self.last.insert(name.into(), value);
-        self.over.extend(old.map(|v| (name.to_string(), v)));
-    }
-
-    /// Every value of NAME, the one in force first.
-    pub(super) fn every<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
-        let over = self.over.iter().filter(move |(n, _)| n == name);
-        let last = self.last.get(name).into_iter();
-        last.chain(over.map(|(_, v)| v)).map(String::as_str)
-    }
-}
 /// The words of a kernel command line, in their order.
 pub type Cmdline = Vec<(String, Option<String>)>;
 
@@ -161,6 +124,45 @@ pub fn mke2fs(text: &[u8]) -> Result<Mke2fs, NotUnderstood> {
     }
 }
 
+/// `NAME=value`: a map with the last value of each name, the one in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shell {
+    last: BTreeMap<String, String>,
+    /// The values that a later line of the same file is over, in their order.  That
+    /// line can be in an `if`, and then nobody knows which was in force.
+    pub over: Vec<(String, String)>,
+}
+
+impl std::ops::Deref for Shell {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.last
+    }
+}
+
+impl std::ops::DerefMut for Shell {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.last
+    }
+}
+
+impl Shell {
+    /// NAME gets VALUE, over the one it has.
+    pub(super) fn set(&mut self, name: &str, value: String) {
+        if let Some(old) = self.last.insert(name.to_owned(), value) {
+            self.over.push((name.to_owned(), old));
+        }
+    }
+
+    /// Every value of NAME, the one in force first.
+    pub(super) fn every<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let last = self.last.get(name).into_iter();
+        let over = self.over.iter().filter(move |(n, _)| n == name);
+        last.chain(over.map(|(_, v)| v)).map(String::as_str)
+    }
+}
+
 /// os-release, `/etc/default/grub` and the like: quotes as in the shell,
 /// nothing expanded.  WHAT is the file's name, for the error.
 ///
@@ -187,22 +189,17 @@ fn assignments(
     text: &[u8],
     skip: impl Fn(&str) -> bool,
 ) -> Result<Shell, NotUnderstood> {
-    const GRUB: &str = "/etc/default/grub";
+    // autorewritten
+    // The scripts of GRUB run this file; `systemd` and the like read theirs.
+    let is_run = what.starts_with("/etc/default/grub");
     let mut out = Shell::default();
     for row in rows(what, text) {
         let (n, line) = row?;
-        // The scripts of GRUB run this file; `systemd` and the like read theirs.
-        let bare = line.strip_prefix("export ");
-        let bare = bare.filter(|_| what.starts_with(GRUB));
-        let bare = bare.map_or(line, str::trim_ascii_start);
-        let pair = bare.split_once('=').filter(|(name, _)| {
-            let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-            !name.is_empty()
-                && name.bytes().all(ok)
-                && !name.starts_with(|c: char| c.is_ascii_digit())
-        });
-        let pair = pair.and_then(|(name, v)| Some((name, shell_value(v)?)));
-        match pair {
+        let bare = match line.strip_prefix("export ") {
+            Some(exported) if is_run => exported.trim_ascii_start(),
+            _ => line,
+        };
+        match assignment(bare) {
             Some((name, value)) => out.set(name, value),
             None if skip(line) => {}
             None => return Err(bad(what, n, line)),
@@ -211,75 +208,76 @@ fn assignments(
     Ok(out)
 }
 
-/// One word with its quotes, and perhaps a comment after it.  A command in
-/// it, between backticks or `$(` and `)`, stays as text, with all there is on the line.
-fn shell_value(text: &str) -> Option<String> {
-    let command = text.contains('`') || text.contains("$(");
-    if !text.starts_with('\'') && !ended(text) {
+fn assignment(text: &str) -> Option<(&str, String)> {
+    let (name, value) = text.split_once('=')?;
+    let is_name = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !is_name {
         return None;
     }
-    if command && !text.starts_with(['"', '\'']) {
-        return Some(text.into());
+    Some((name, shell_value(value)?))
+}
+
+/// One word without its quotes, and perhaps a comment after it.  A command in
+/// it, between backticks or `$(` and `)`, stays as text, with all there is on the line.
+fn shell_value(text: &str) -> Option<String> {
+    // autorewritten
+    if let Some(inner) = text.strip_prefix('\'') {
+        let (value, rest) = inner.split_once('\'')?;
+        return only_comment(rest).then(|| value.to_owned());
     }
-    let (value, rest) = if let Some(inner) = text.strip_prefix('\'') {
-        let (v, rest) = inner.split_once('\'')?;
-        (v.to_owned(), rest)
-    } else if let Some(inner) = text.strip_prefix('"') {
+    let command = text.contains('`') || text.contains("$(");
+    if command && !commands_end(text) {
+        return None;
+    }
+    if let Some(inner) = text.strip_prefix('"') {
         // A command can have quotes of its own.
         let end = if command {
             inner.rfind('"')
         } else {
-            closing(inner)
+            unescaped(inner, '"').next()
         }?;
-        (unquote(&inner[..end]), &inner[end + 1..])
-    } else {
-        let (v, rest) = text.split_at(text.find([' ', '\t']).unwrap_or(text.len()));
-        if v.contains(['"', '\'', '\\', ';', '|', '&', '<', '>', '(', ')']) {
-            return None;
-        }
-        (v.to_owned(), rest)
-    };
+        return only_comment(&inner[end + 1..]).then(|| unescape(&inner[..end]));
+    }
+    if command {
+        return Some(text.to_owned());
+    }
+    let (value, rest) = text.split_at(text.find([' ', '\t']).unwrap_or(text.len()));
+    let special = value.contains(['"', '\'', '\\', ';', '|', '&', '<', '>', '(', ')']);
+    (!special && only_comment(rest)).then(|| value.to_owned())
+}
+
+/// Whether REST, what is behind a value, is nothing or a comment: that has a
+/// blank before its `#`.
+fn only_comment(rest: &str) -> bool {
     let after = rest.trim_ascii_start();
-    let nothing = after.is_empty() || after.starts_with('#') && after.len() < rest.len();
-    nothing.then_some(value)
+    after.is_empty() || after.starts_with('#') && after.len() < rest.len()
 }
 
 /// Whether every command in TEXT has its end.
-fn ended(text: &str) -> bool {
-    let mut ticks = 0;
-    let mut escaped = false;
-    for c in text.chars() {
-        ticks += usize::from(c == '`' && !escaped);
-        escaped = c == '\\' && !escaped;
-    }
-    let ends = text.matches(')').count();
-    ticks % 2 == 0 && text.matches("$(").count() <= ends
+fn commands_end(text: &str) -> bool {
+    unescaped(text, '`').count() % 2 == 0 && text.matches("$(").count() <= text.matches(')').count()
 }
 
-/// Where the next `"` without a backslash is.
-fn closing(text: &str) -> Option<usize> {
+/// Where each MARK without a backslash before it is.
+fn unescaped(text: &str, mark: char) -> impl Iterator<Item = usize> {
     let mut escaped = false;
-    for (i, c) in text.char_indices() {
-        if c == '"' && !escaped {
-            return Some(i);
-        }
+    text.char_indices().filter_map(move |(at, c)| {
+        let found = c == mark && !escaped;
+        // One that is itself escaped escapes nothing.
         escaped = c == '\\' && !escaped;
-    }
-    None
+        found.then_some(at)
+    })
 }
 
 /// Inside `"`, a backslash only counts before these four.
-fn unquote(text: &str) -> String {
-    let mut out = String::new();
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        match it.peek() {
-            Some(&n @ ('\\' | '"' | '$' | '`')) if c == '\\' => {
-                out.push(n);
-                it.next();
-            }
-            _ => out.push(c),
-        }
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped = chars.next_if(|next| c == '\\' && ['\\', '"', '$', '`'].contains(next));
+        out.push(escaped.unwrap_or(c));
     }
     out
 }

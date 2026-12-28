@@ -1,0 +1,377 @@
+# Soplos Linux: how bko-holt will support it
+
+2026-12-28. A specification: nothing here is built yet. The study is
+`docs/design/soplos.md`. The user decided to support all three boot
+loaders of Soplos. No image is downloaded before 2027.01, and no installed
+Soplos has been seen.
+
+## In short
+
+- One row covers every edition: `("soplos", "*", "Soplos Linux")`.
+- **GRUB** already nearly works. It needs its names in three places.
+- **systemd-boot and Limine** read their kernels and images from a FAT partition.
+  Today load remakes the image in `/boot` only, so the restored machine would
+  start with the old one. load will renew those copies too.
+- **Limine on BIOS** is new: dump will recognise it, and load will write its boot code.
+- What we can't restore, dump refuses, so nobody learns it at restore time. Where
+  the disk doesn't say for certain which loader starts Soplos, dump refuses too.
+- **Size (an estimate): about 320 lines of Rust without comments and tests.** The
+  aim was under 250. That isn't honest for three loaders and early refusals.
+
+Words: the **FAT** is the partition the boot loader reads; a **FAT image** is an
+initramfs on it; **K** is a kernel version; **N** is the system's folder on the
+FAT, normally the edition's codename (`tyron`, `tyson`, `boro`, `sway`); **T** is
+the target, `/mnt/bko-target`.
+
+## 1. What is supported
+
+| Firmware | Loader | Plain | LUKS2 root | FAT |
+|---|---|---|---|---|
+| UEFI | GRUB | yes | yes, `/boot` outside it | ESP at `/boot/efi`; no kernels on it |
+| UEFI | systemd-boot, also behind shim | yes | yes | ESP at `/boot/efi`, or a FAT `/boot` |
+| UEFI | Limine | yes | yes | `FAT_DIR` of `install.conf`, normally `/boot/efi` |
+| BIOS | GRUB | yes | yes, `/boot` outside it | none |
+| BIOS | Limine | yes | yes | `/boot/limine` |
+
+- BIOS machines may have a GPT or an MBR table.
+- LUKS2 changes no boot file's name or place. Ordinary encrypted swap gets a
+  random key at each start, and load handles that today (`load/layout.rs:1304`).
+  A hibernation swap is a second LUKS2 container.
+- Manual partitioning is covered: separate `/home`, `/usr`, `/var`, `/opt` or
+  `/srv`, another file system than btrfs, and no separate `/boot`. With
+  systemd-boot or Limine, `/boot` may then be inside the LUKS root: both loaders
+  read only the FAT.
+- Limine beside another system with a small ESP: the installer also makes a FAT at
+  `/boot/limine` but doesn't use it. That is normal. Kernels that didn't fit on the
+  ESP have no FAT image, and need none.
+- Installs by the older Calamares (up to 2026.11) use GRUB. Those with `/boot`
+  inside LUKS are refused (decision 4).
+
+### What dump refuses
+
+Each is a warning marked `restore_refused` (`sys.warn_refused`), so the dump is
+still written. dump keeps the text in `boot.soplos.refused`, and load refuses with
+the same text. The first case that applies is used. load also refuses a Soplos
+layout without `boot.soplos`: `dump again with this bko-holt`.
+
+| # | Case | Text (after "Soplos Linux: ") |
+|---|---|---|
+| 1 | The loader is none of the three | `its boot loader is NAME (UEFI or BIOS), and bko-holt load restores Soplos only with GRUB, systemd-boot or Limine: it refuses this layout` |
+| 2 | The files and the last start don't agree on one loader | `it has the files of LOADERS, and it isn't certain which of them starts it (EVIDENCE): bko-holt load refuses this layout; start Soplos by its own boot entry, or remove the loader that isn't used, then dump and back up again` |
+| 3 | GRUB, but no `grub-pc-bin` (BIOS) or `grub-efi-amd64-bin` (UEFI) | `a GRUB was found, but PACKAGE isn't installed, so load couldn't install GRUB again: it refuses this layout; if another system's menu started Soplos, start it by its own boot entry, then dump and back up again` |
+| 4 | GRUB with `GRUB_ENABLE_CRYPTODISK=y` | `GRUB opens the encryption itself (GRUB_ENABLE_CRYPTODISK=y), which bko-holt load hasn't been tested with on Soplos: it refuses this layout` |
+| 5 | Limine, but not as `limine-install` sets it up | `Limine is the boot loader, but REASON: bko-holt load refuses this layout; run "sudo limine-install", then dump and back up again` |
+| 6 | Limine with file hashes (fact 9) | `Limine's files carry hashes (Kernel Installer's Secure Boot hardening), and the initramfs that load remakes would not match them: bko-holt load refuses this layout; turn the hardening off in Kernel Installer, then dump and back up again, and turn it on again after a restore` |
+| 7 | systemd-boot or Limine, but the generator isn't dracut | `the initramfs generator is NAME ("not found" if there is none), and with LOADER bko-holt load remakes only dracut's: it refuses this layout` |
+| 8 | dracut, but no kernel has both its modules and an image where the loader reads it | `no kernel in /lib/modules has an initramfs at PLACE: bko-holt load refuses this layout; run "sudo update-initramfs -u -k all" (Limine: then "sudo limine-update"), then dump and back up again` |
+
+- **REASON** (row 5) is the first that applies: `install.conf` is missing, can't be
+  read or is for the other firmware; `EFI_FILE` isn't `BOOTX64.EFI` (32-bit
+  firmware); the FAT isn't mounted; a named file is missing; the package `limine`
+  isn't installed; a GPT disk without a BIOS boot partition.
+- **PLACE** (row 8): `/boot/initrd.img-K`, `FAT/N/initrd.img-K`, or `FAT/TOKEN/K/`,
+  with the token's value written out.
+- Row 3 is skipped when the package list couldn't be read (`boot.packages_error`).
+
+Not refused, but said:
+
+- **dump warns** when the FAT has less than 64 MiB free: a remade image can be
+  larger than the old one. If it doesn't fit, the boot stage stops with a message.
+  (64 MiB is our judgement.)
+- **The plan notes** an image whose kernel has no modules: it stays as restored.
+- **The plan notes** when every kernel's name ends in `-v2`, `-v3` or `-v4`: `the
+  target's processor must have at least that level, or no kernel starts`.
+- **The plan notes**, with Secure Boot on, GRUB on UEFI and no
+  `grub-efi-amd64-signed`: `the new GRUB is unsigned: turn Secure Boot off for the
+  first start, and sign the boot files on Kernel Installer's Secure Boot page
+  before turning it on again`.
+
+## 2. Facts the design rests on
+
+**Seen** means read in code, never on an installed machine. **Inferred** means
+concluded from it. system.rs is in soplos-linux-installer `95c06396`; the
+`limine-*` scripts and common.sh are in limine-soplos 1.0.1.
+
+| # | Fact | Source | Certainty |
+|---|---|---|---|
+| 1 | `ID=soplos`, `VERSION_ID` is year.month, `VERSION_CODENAME` is the edition | soplos-release 1.0.1-5 | seen |
+| 2 | Installer 3.x puts GRUB in `EFI/<codename>` with `--force-extra-removable`, and never in `EFI/debian`. For Calamares this is unknown | system.rs:606-614 | seen |
+| 3 | A later GRUB package upgrade, and Welcome's repair tool, run `grub-install` without an id, so `EFI/soplos` appears beside `EFI/tyron`. Both are Soplos's own | grub2 2.14-5, postinst.in:503-523 | inferred |
+| 4 | With systemd-boot or Limine, the installer removes GRUB and shim. If that fails, it only logs a warning | system.rs:523-544 | seen |
+| 5 | With GRUB, the installer adds no GRUB package on either firmware: both use the image's set. `grub-pc` and `grub-efi-amd64` conflict, so one firmware always lacks its main package. The two `-bin` packages can both be there | system.rs:574-621; grub2 `control` | seen; that the image has both `-bin`: inferred |
+| 6 | The installer runs `update-initramfs`, then `kernel-install add K vmlinuz`. A new systemd-boot entry so names `/tyron/K/initrd`, a separate dracut run. An unused `initrd.img-K` may lie beside it. A later `update-initramfs -u` makes the entry name `initrd.img-K`, a copy of `/boot`'s | system.rs:553-562; dracut `50-dracut.install`; Debian's `55-initrd.install` and post-update hook | seen; the result: inferred |
+| 7 | Kernel Installer's anti-cheat setup installs shim. Debian's systemd-boot then puts shim in `EFI/soplos/shimx64.efi` and in `EFI/BOOT`, with no `grubx64.efi` beside it | systemd 263-1, systemd-boot.postinst | seen |
+| 8 | `limine-update` copies `/boot/initrd.img-K` to `FAT/N/initrd.img-K`, only while there is space. It also mounts **every** ESP on the machine and adds what it finds to the menu. In a restore it would list the rescue stick | limine-update | seen |
+| 9 | Kernel Installer can add a hash to each path in `limine.conf`. Limine then refuses changed files. Marker: `/etc/soplos-kernel-installer/limine-enrolled` | common.sh:13-17 | seen |
+| 10 | Limine on UEFI is `EFI/N/BOOTX64.EFI` with `limine.conf` beside it. Its path doesn't contain "limine", so only `LoaderInfo` or the files tell | limine-install; `boot.rs:1639`, `:1674` | seen |
+| 11 | BIOS Limine: `limine bios-install DISK NUMBER` on GPT, where NUMBER is the BIOS boot partition; no number on MBR. `limine-bios.sys` is always renewed with it, so the two probably must match | limine-install, `bios_install` | seen; the reason: inferred |
+| 12 | `install.conf` keeps the BIOS disk's name (`DISK=/dev/sda`), and a `limine` upgrade writes boot code to that name. It can be out of date | limine-install, `--refresh` | seen |
+| 13 | dracut is host-only and strict, so an image made for the old hardware may not start the new | soplos-release, `soplos.conf` | seen; the effect: inferred |
+| 14 | Outside "minimal" mode, the installer replaces the image's kernel with one for this processor's level (v1 to v4) | installer, helper/kernel.rs | seen |
+| 15 | dump takes the loader from the booted file or `LoaderInfo`; in a source the stick opened, from NVRAM's first entry. That can be another system's GRUB, whose menu started Soplos | `boot.rs:1601-1728`, `:1833` | seen |
+| 16 | On BIOS with Limine, dump finds "unknown", or "grub" if `grub-pc` was left behind. load has no arm for BIOS Limine | `boot.rs:1756-1820`; `commands.rs:15003` | seen |
+
+## 3. The design
+
+Four choices, and why:
+
+1. **load doesn't run the distribution's own refresh.** `update-initramfs` would
+   lose what load keeps from the old image (modules, resume, crypttab lines).
+   `limine-update` would put the rescue stick in the menu (fact 8).
+2. **A copy stays a copy.** dump records whether a FAT image equals
+   `/boot/initrd.img-K` byte for byte. If so, load copies the remade image over
+   it. If not (fact 6), load remakes it in place from itself, as it does for
+   Gentoo's `bls` layout today.
+3. **systemd-boot isn't installed again.** Its files come back with the ESP.
+   `bootctl install` would replace a signed binary, or shim (fact 7).
+4. **One place decides.** dump works everything out from the finished report and
+   records facts, paths and a refusal. load follows the record.
+
+### New file `holt/src/boot/soplos.rs` (dump, about 190 lines)
+
+One entry point, `pub(crate) fn settle(sys: &Sys, out: &mut Value)`. `report.rs`
+calls it once the report is built, before load's warnings are collected. So it can
+use the mounts, disks, boot code, ESP lists and packages that the report holds. It
+returns at once unless `os.id` is `soplos`.
+
+**Which loader.** First, whose files are there:
+
+- **Limine**, if `install.conf` is for this firmware and passes row 5's checks. On
+  BIOS, the disk that holds the FAT must also have boot code of kind `unknown` in
+  its MBR. That disk is found by the FAT's mount, never by `DISK=` (fact 12).
+- **systemd-boot** (UEFI): `EFI/systemd/systemd-bootx64.efi` and its package.
+- **GRUB**: on UEFI, `grubx64.efi` in `EFI/<codename>` or `EFI/soplos`; on BIOS,
+  a disk whose MBR has GRUB 2's code.
+
+Then what the last start says (UEFI only). The started file is the one that
+today's code uses. If it is the fallback, or there is none, the file that the
+fallback is a copy of (`same_as`) is used instead.
+
+- A file in another system's folder says nothing: its menu started Soplos.
+- Otherwise `LoaderInfo` says it. Without that, the file does: `EFI/N/BOOTX64.EFI`
+  is Limine, `systemd-bootx64.efi` is systemd-boot, and `grubx64.efi` is GRUB. shim
+  is GRUB if `grubx64.efi` is beside it, else systemd-boot (fact 7).
+
+| Files of | The start says | Result |
+|---|---|---|
+| one or more | one of them | that one |
+| exactly one | nothing | that one |
+| none | anything | today's answer (Limine, too, if `LoaderInfo` or `install.conf` says so: then row 5) |
+| otherwise | | row 2 |
+
+On BIOS, a "grub" that rests only on an installed package counts as "unknown".
+Then row 5 is used if the `limine` package is installed, else row 1. `settle`
+changes `boot.loader` (`name`, `package`, `via_shim`, a line of `evidence`) only
+where the result differs from today's answer.
+
+**What it records**, as `boot.soplos`:
+
+```json
+{"refused": null,
+ "images": [{"version": "K", "path": "/boot/initrd.img-K", "fat": false, "modules": true, "copy_of": null},
+            {"version": "K", "path": "/boot/limine/tyron/initrd.img-K", "fat": true, "modules": true,
+             "copy_of": "/boot/initrd.img-K"}],
+ "limine": {"fat": "/boot/limine", "name": "tyron", "conf": "/boot/limine/limine.conf",
+            "disk": "sda", "bios_part": 1, "conf_disk": "/dev/sda"}}
+```
+
+- `images` has every `/boot/initrd.img-K` first, then every FAT image. A FAT image
+  is listed even when `/boot` has none for that K, or K has no modules.
+- systemd-boot's come from `gentoo_bls::bls_json` (unchanged). Kept are the entries
+  under the entry token, else under the machine ID. If the ESP has no entries,
+  `/boot`'s are read. Snapshots' entries have another form, and aren't listed.
+- Limine's are the files `FAT/N/initrd.img-*`, not those in folders below.
+- `install.conf` values are used only if made of letters, digits and `/._-`, or
+  `''`. The FAT must be a safe absolute path, and N a single name.
+- Hashes (row 6): the marker exists, or a line of `limine.conf` ends in `#` and 64
+  or more hexadecimal digits.
+
+### New file `holt/src/load/soplos.rs` (about 95 lines)
+
+- `soplos_refused`: `boot.soplos.refused`, or the text for a missing record.
+- `soplos_images`: the two notes on processor level and signing, then one loop over
+  `images`. If `copy_of` was remade: `cp`, then `touch -r`, as `elilo_cmds` does.
+  Else, with modules: `dracut_one` on that path, with `DRACUT_ONE_IMAGE_KEEP_MODE`
+  in `/boot` and `DRACUT_ONE_IMAGE` on the FAT (and their `_TAB` forms). Else a
+  note. Each path must pass `safe_target_subpath` and each K must be one name.
+- `soplos_loader`, for systemd-boot and Limine:
+  - UEFI: a note that the loader and its menu came back with the ESP, and that only
+    the boot entries are made.
+  - `--removable`: systemd-boot uses `store_removable`. For Limine, one step copies
+    `EFI/N/BOOTX64.EFI` **and** `limine.conf` to `EFI/BOOT`, unless a loader is
+    there already.
+  - BIOS Limine: `LIMINE_BIOS` (below) on the target of `disk`, with `bios_part`.
+    Then a note: `/etc/limine-soplos/install.conf still names the source's disk
+    (DISK), and a later upgrade of limine writes boot code to that name: on the
+    restored system, run "sudo limine-install" once if its disk has another name`.
+    The restored file isn't changed, as with debconf's `install_devices`. Marker:
+    `DECISION(limine-bios-disk-name)`, "Default, not asked."
+
+```sh
+# LIMINE_BIOS: sh -c SCRIPT sh FAT DISK [NUMBER], in the chroot
+b=$(limine --print-datadir)/limine-bios.sys; s=$1/limine-bios.sys
+[ -f "$b" ] && [ -f "$s" ] || { echo "limine-bios.sys is missing: $b or $s" >&2; exit 1; }
+cmp -s "$b" "$s" || cp "$b" "$s" || exit
+limine bios-install "$2" ${3:+"$3"}
+```
+
+### Small changes in shared files (about 35 lines)
+
+| File and place | Change |
+|---|---|
+| `osrel.rs`, `SUPPORTED`, after the Kali row | the row, and a comment of about 5 lines |
+| `boot.rs`; `load/mod.rs` | the two module lines |
+| `report.rs`, just after `warn_unknown_disks` | `crate::boot::soplos::settle(sys, &mut out);` |
+| `commands.rs:27`, `DEBIAN_GRUB_IDS` | `"soplos"`, length 12: `update-grub` is run |
+| `commands.rs`, `own_efi_dirs` and `esp_bootloader_id`, before the os-release ID | the codename; in the second, only if the ESP has that folder. Where the ESP has no folder with GRUB, Soplos gets its codename instead of `debian` |
+| `commands.rs`, `others_vendor_dir`, the parents list | `Some("soplos") => &["soplos"]`: a GRUB in Soplos's own folder then wins over an entry that names `EFI/debian`. If only `EFI/debian` has a GRUB, it is still used |
+| `commands.rs`, `boot_stage`, start of the initramfs chain | `if let Some(why) = &refused { self.problems.push(..) }`, so nothing else there adds a second problem |
+| the same chain, before `no_initramfs_generator` | `else if` Soplos with dracut: `soplos_images`. Another generator, possible only with GRUB, takes the general step |
+| `commands.rs`, the loader match, first arms | `_ if refused.is_some() => {}`, then `("systemd-boot" \| "limine", _) if soplos => ..soplos_loader..` |
+| `rewrite.rs`, the `limine.conf` list (`:1398`), `--reformat` only | also `boot.soplos.limine.conf` |
+| `holt/README.md` | the label in the "Linux:" list; `boot.soplos` after `boot.gentoo` |
+| `mondo/tests/matrix.tsv`; counts in `mondo-testing.md` | a row for `soplos`, `*`, or mondo's own test fails |
+
+No change is needed in `redact/`: a dump's own `os.id` and codename stay readable
+already (`redact/collect.rs:58`). `VENDOR_EFI_DIRS` doesn't get the codenames.
+
+## 4. Commands in order
+
+Every case starts with dracut on each `/boot/initrd.img-K`, in the chroot. With a
+crypttab it is the `_TAB` script; LUKS2 changes nothing else.
+
+| Case | Then (boot entries: today's `efi_entries`, `commands.rs:18555`) |
+|---|---|
+| GRUB, UEFI | `grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=tyron --no-nvram`; `cp` over the fallback only if it was a copy of GRUB; os-prober off, `update-grub`, os-prober back; boot entries |
+| GRUB, BIOS | `grub-install --target=i386-pc DISK`; os-prober off, `update-grub`, os-prober back |
+| systemd-boot | each FAT image: dracut in place, or `cp` and `touch -r`; boot entries |
+| Limine | each FAT image: normally `cp` and `touch -r`; then boot entries (UEFI) or `LIMINE_BIOS` (BIOS) |
+
+## 5. What changes in what a restore writes
+
+**On Soplos**, compared with adding only the row:
+
+- `/boot/initrd.img-K` keeps the mode and owner that it had.
+- The FAT images in use are renewed. Kernels, menus, entries, snapshots' images and
+  the unused image of fact 6 stay as restored.
+- BIOS Limine: boot code in the MBR and in the BIOS boot partition. On the FAT,
+  `limine-bios.sys` changes only if it differs from the package's.
+- The systemd-boot binary, and shim, stay the source's.
+
+**The user must approve this restore output**, with the fsmeta/judge comparison.
+
+**On every other system: no dump changes.** One plan can change, as with every new
+row: a system started through `EFI/soplos` now sees that as another system's folder
+and puts GRUB in its own (`installers_efi_dir` reads `SUPPORTED`). Proof:
+
+1. The corpus plans (`golden_plans`) pass **without** being blessed. No corpus dump
+   names an `EFI/soplos` (checked by search).
+2. A test dumps a CachyOS and a Debian tree that also hold
+   `/etc/limine-soplos/install.conf`: no `boot.soplos`, and the same loader.
+3. Every new branch tests `os.id`; the reviewer checks each one.
+
+## 6. Tests, from a fake tree to a dump and a plan (`holt/src/scenarios/soplos.rs`)
+
+| Test | What it proves |
+|---|---|
+| `uefi_grub_plain`, `uefi_grub_luks2_random_swap` | named image, `--bootloader-id=tyron`, `update-grub`, no FAT copy; with LUKS2 the `_TAB` script, and the swap left to crypttab |
+| `uefi_grub_folders` | started through Debian's `EFI/debian`: GRUB goes to `EFI/tyron`; only `EFI/debian` there: it stays; `EFI/tyron` and `EFI/soplos` with no entry: `tyron`; codename `tyson` with an entry for `EFI/tyron`: `tyron`; only the fallback: the codename |
+| `bios_grub` | with `grub-efi-amd64` and `grub-pc-bin`, not `grub-pc`: accepted, `i386-pc` |
+| `sdboot_initrd_made_in_place`, `sdboot_initrd_img_copied_luks2` | an entry naming `initrd`: dracut on that path; one naming `initrd.img-K`, equal: `cp` and `touch -r` after dracut; never `bootctl` |
+| `sdboot_on_a_fat_boot`, `sdboot_other_entries_kept`, `sdboot_token` | `/boot`'s entries; another token's and a snapshot's aren't touched; no token file: the machine ID |
+| `sdboot_behind_shim_offline` | shim and no `LoaderInfo`: systemd-boot |
+| `limine_uefi_luks2_boot_inside` | `/boot` inside the root; one copy per kernel; the entry `\EFI\tyron\BOOTX64.EFI`; nothing runs `limine` |
+| `limine_uefi_small_esp` | two kernels, one FAT image, an unused `/boot/limine`: one copy, and the space warning |
+| `limine_uefi_removable` | binary and `limine.conf` both copied |
+| `limine_bios_gpt`, `limine_bios_mbr` | recognised with `grub-pc` still installed; `LIMINE_BIOS` after the copies, on the **target's** disk, with the right number (none on MBR), also when `DISK=` is out of date; the disk-name note |
+| `which_loader` | a table: started from Debian's menu, with and without a leftover GRUB package; an old `install.conf` with GRUB or systemd-boot in use; two loaders and no proof (row 2); GRUB on a second BIOS disk (row 2) |
+| `each_refusal_at_dump_and_load` | every row of section 1: `restore_refused` has the text, it is load's only problem, and no loader command is planned |
+| `image_without_boot_copy_or_modules`, `not_soplos_no_field` | dracut in place, or a note; section 5, proof 2 |
+
+Unit tests, in the files they test:
+
+- `install_conf_plain_values_only`: good file, quoted value, `..`, missing, IA32.
+- `limine_bios_script`: run by a real `sh` with a fake `limine`: equal, unequal
+  and missing files, with and without a number, a failing `limine`.
+- `rewrite_edits_the_named_limine_conf`: `--reformat` edits `EFI/tyron/limine.conf`.
+- `osrel.rs`: `supported("soplos", "2027.01")`, one line in the existing test; and
+  `ID_LIKE=debian` alone doesn't take the row. No test lists all of `SUPPORTED`.
+
+## 7. Scripts to write
+
+**All need the 2027.01 image to be finished and run.** We ask the user later.
+
+- **`testvm/realworld/soplos-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME LOADER
+  PLAIN|LUKS`** installs on one disk, chosen by serial number. It unpacks the
+  image's `filesystem.squashfs` under a temporary overlay and, in a chroot:
+  1. checks the image's SHA-256 and the installer's version;
+  2. writes the edition to `/etc/soplos-edition` (else the codename is empty);
+  3. writes the plan (JSON) from the disk's real size: mode `minimal`, which keeps
+     the image's v1 kernel; for LUKS2 both `disk.encrypt` and the root's
+     `encrypt`; `sameRootPassword: true`;
+  4. runs `soplos-linux-installer --helper --dry-run < plan`, compares, then runs
+     it without `--dry-run`; the last line must say `"success":true`;
+  5. adds sshd, the test keys and a serial console: our only changes.
+- **`soplos-bootstrap-qemu.sh`**, beside it: the rehearsal, with a restart.
+- **`testvm/make-soplos.sh LOADER FIRMWARE PLAIN|LUKS`**: a private guest.
+- **`testvm/test2/tests/test_soplos_bootstrap.py`**: arguments, the arithmetic of
+  the five layouts, refusal of a wrong disk, no secret in a log.
+- Lines in `testvm/janitor-rules.tsv`, `rows.json` (`bs-soplos`) and
+  `policy.unmapped_ignore` of `testvm/test2/classes.json`.
+
+Six guests are enough, since LUKS2 changes no boot file: GRUB on UEFI (plain and
+LUKS2), GRUB on BIOS (plain), systemd-boot on UEFI (LUKS2), Limine on UEFI (LUKS2)
+and Limine on BIOS (plain). At least one restore per loader goes **from a virtio
+disk to an NVMe disk**: only a renewed host-only image should start there.
+
+## 8. Assumptions to settle on a real install
+
+| # | Assumption | If it is false |
+|---|---|---|
+| 1 | The image and its installer are as in the source we read | correct this file first |
+| 2 | The image has both `grub-pc-bin` and `grub-efi-amd64-bin` | row 3 refuses one firmware's GRUB: find what `grub-install` uses there |
+| 3 | A fresh systemd-boot install names `initrd` or `initrd.img-K` under `/tyron/K/` | row 8 refuses it; add the third form |
+| 4 | `lsinitrd` reads Soplos's images | dracut still makes them, but without the source's extra modules; use the `bsdtar` reader that OpenMandriva has |
+| 5 | dracut in the chroot makes an image that starts on another disk type | find the missing module, and add it by name for Soplos only |
+| 6 | Limine's MBR code is "unknown" to `bootcode.rs` | if it is taken for another loader, teach `bootcode.rs` its bytes |
+| 7 | `limine bios-install` works in the rescue's chroot on GPT and MBR | GPT fails: refuse BIOS Limine until fixed. Only MBR fails: refuse MBR |
+| 8 | The systemd-boot and Limine boot entries exist in the source's NVRAM | the fallback starts it; `--removable` covers the rest |
+| 9 | If GRUB is Debian's signed one, it finds its menu: that build may read `EFI/debian/grub.cfg` | it then has that file, which comes back too; if load must renew it, add that step |
+| 10 | 64 MiB is enough room to remake one image on the FAT, also in place | raise the number, or make the image in `/var/tmp` and copy it |
+| 11 | One typed passphrase opens root and hibernation swap | nothing to change: load asks for each, and the user types the same one twice |
+| 12 | The anti-cheat setup adds no other loader file that `settle` mistakes (we haven't read its script) | teach `settle` that file, or refuse it by name |
+
+An install by Calamares can't be settled with the 2027.01 image (decision 4).
+
+## 9. Steps
+
+### Can be done now, without an image
+
+1. Merge `origin/main`. Write `boot/soplos.rs`, the row and the lists: dump then
+   recognises all five cases and refuses the rest.
+2. Write `load/soplos.rs` and its calls: plans for all five.
+3. Tests of section 6, then bko-holt's whole suite and mondo's, by
+   `testvm/holt-warm` on a build host.
+4. Adversarial review of every `holt/src` change; fixes.
+5. Scripts of section 7 with their unit tests, marked "not rehearsed". The branch
+   then **stays unmerged**: it isn't tested.
+
+### Needs the 2027.01 image
+
+6. Ask for the image. Rehearse in QEMU, settle section 8, and correct this file.
+7. The six guests: HoltTest, the fsmeta/judge comparison and the user's approval.
+8. BackShot1 on a testbed the user names; then the `bs1-all` row and a memory note.
+
+## 10. Decisions for the user
+
+1. **If one loader fails its test and the others pass, may the branch merge with
+   that loader refused by name?** Recommended: yes. Dump would say so in time.
+2. **Limine with Secure Boot hashes: refuse, or restore it with the old image?**
+   Recommended: refuse. The old image might start only on similar hardware.
+3. **Later, when the image exists:** which testbed, and which loader for
+   BackShot1? Recommended: Limine on UEFI with LUKS2. systemd-boot and BIOS Limine
+   are then tested in guests only.
+4. **Older encrypted installs, by Calamares, with `/boot` inside LUKS: refuse, or
+   test and support them?** Recommended: refuse for now (row 4). load restores that
+   layout on other systems, so it would probably work, but testing it on Soplos
+   needs a second image, 2026.11.

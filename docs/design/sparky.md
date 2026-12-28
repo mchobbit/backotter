@@ -1134,8 +1134,8 @@ verify, esp-before/after, restored-boot).
       "As the source did" is said only when that entry starts this system's
       loader, or another's whose menu is restored and no filesystem is
       reformatted (any `--reformat` may be of the one its menu is on).
-      Peppermint's refusal when another's entry ranks first
-      (`peppermint_grub()`) and NixOS's and Guix's GRUB still go by
+      Peppermint's and Vendefoul Wolf's refusal when another's entry ranks
+      first (`removable_grub()`) and NixOS's and Guix's GRUB still go by
       `bootloader_id()`, which is unchanged.
 
       **The cost:** with D's entry first, D's loader starts first on the

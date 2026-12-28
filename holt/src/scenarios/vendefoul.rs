@@ -172,6 +172,66 @@ fn install(id: &str) -> String {
     )
 }
 
+/// grub-install as Refracta ran it, but for the entry: at the removable path.
+const REMOVABLE: &str = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=vendefoul --removable --no-nvram\n";
+
+/// T's boot entry Boot000NUM, first in `BootOrder` and the one that booted.
+fn entry_first(t: &Tree, num: u8, label: &str, file: &str) {
+    t.file(
+        &var(&format!("Boot000{num}")),
+        efi_load_option(label, 1, 2048, 71680, ESP_PARTUUID, file),
+    )
+    .file(&var("BootOrder"), [7u8, 0, 0, 0, num, 0, 2, 0])
+    .file(&var("BootCurrent"), [6u8, 0, 0, 0, num, 0]);
+}
+
+/// What the refusals beside another system say to do.
+const WAY_OUT: &str = "if the other system is gone, delete its directory and boot entries; if it's on another disk, leave that disk out (--exclude-disk); then dump and back up again";
+
+/// The refusal with a directory of this system's own (MINE), but OTHER's first.
+fn other_first(mine: &str, other: &str) -> String {
+    format!(
+        "Vendefoul Wolf: GRUB's ESP or the boot entries of the backed-up disks have Vendefoul Wolf's EFI/{mine} and another system's EFI/{other}, and the boot entries, or with none the ESP's file list, put EFI/{other} first: load would install Vendefoul Wolf's GRUB into EFI/{other}, so it doesn't guess (put a boot entry for Vendefoul Wolf's own directory first and restart from it, then dump and back up again; or, {WAY_OUT})"
+    )
+}
+
+/// The refusal with OTHER's GRUB and no directory of this system's own.
+fn only_other(other: &str) -> String {
+    format!(
+        "Vendefoul Wolf: GRUB's ESP or the boot entries of the backed-up disks have another system's GRUB (EFI/{other}) and no directory of Vendefoul Wolf's (EFI/vendefoul or EFI/vendefoulwolf), so whether EFI/BOOT is Vendefoul Wolf's GRUB (its installer's grub-install --removable) can't be told: load won't install into the other system's directory or guess ({WAY_OUT})"
+    )
+}
+
+/// Windows's boot entry, Boot0000; `BootOrder` is the test's to set.
+fn windows_entry(t: &Tree) {
+    t.file(
+        &var("Boot0000"),
+        efi_load_option(
+            "Windows Boot Manager",
+            1,
+            2048,
+            71680,
+            ESP_PARTUUID,
+            "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+        ),
+    );
+}
+
+/// Another Linux's shim and GRUB in EFI/DIR, on the same ESP.
+fn other_linux(t: &Tree, dir: &str) {
+    let dir = format!("/boot/efi/EFI/{dir}");
+    t.file(&format!("{dir}/shimx64.efi"), vec![5u8; 300])
+        .file(&format!("{dir}/grubx64.efi"), vec![6u8; 400])
+        .file(&format!("{dir}/grub.cfg"), "configfile x\n");
+}
+
+/// T's plan is refused, with WANT its one problem, and has no grub-install.
+fn refused(t: &Tree, want: &str) {
+    let (b, bt) = planned(t);
+    assert_eq!(b.problems, [want], "{bt}");
+    assert!(!bt.contains("grub-install"), "{want}: {bt}");
+}
+
 /// In the list by its own ID.
 #[test]
 fn vendefoul_is_supported() {
@@ -228,26 +288,24 @@ fn vendefoul_dump() {
     assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
 }
 
-/// Planned: both file systems made with their UUIDs, so fstab and the stub
-/// grub.cfg in EFI/BOOT, which comes back with the ESP, stay right and the
-/// firmware starts the disk from EFI/BOOT as it did; update-initramfs for
-/// each kernel; GRUB for UEFI only, whatever grub-pc says; grub.cfg made
-/// again with os-prober off; no boot entry, as the source had none; nothing
-/// for the swap file, which is a file of the backup.
-///
-/// The open point, for the user to decide: with no directory of this
-/// system's on the ESP and no entry to name one, grub-install's
-/// --bootloader-id is `bootloader_id`'s default, "debian", as for a Devuan
-/// installed with --removable (`peppermint_not_removable_only`).  It adds an
-/// EFI/debian that the source didn't have, and leaves EFI/BOOT alone.
-/// Beside another Linux it is worse: `vendefoul_shared_esp_is_open`.
-/// Peppermint's step (load/peppermint.rs) runs the installer's
-/// `--removable` again instead; it isn't used here until the user says so.
+/// Planned: both file systems made with their UUIDs, so fstab stays right;
+/// update-initramfs for each kernel; GRUB for UEFI only, whatever grub-pc
+/// says, at the removable path only, as Refracta's `grub-install
+/// --bootloader-id=vendefoul --removable` put it (load/peppermint.rs; user,
+/// 2026-12-28), so no EFI/debian; the check that the fallback loader is the
+/// restored system's; grub.cfg made again with os-prober off; no boot entry,
+/// as the source had none; nothing for the swap file, which is a file of the
+/// backup.
 #[test]
 fn vendefoul_plan() {
     let (b, bt) = planned(&tree());
     assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert!(b.notes.is_empty(), "{:?}", b.notes);
+    assert_eq!(
+        b.notes,
+        [
+            "Vendefoul Wolf: shim and GRUB at the removable path only (EFI/BOOT/BOOTX64.EFI), as its installer's grub-install --removable put them; made there again the same way, with no EFI/vendefoul directory and no NVRAM write"
+        ]
+    );
     let all = plan_text(&b);
     let made = |tool: &str, uuid: &str, dev: &str| {
         all.lines()
@@ -266,46 +324,38 @@ fn vendefoul_plan() {
     let i = bt
         .find("chroot /mnt/bko-target update-initramfs -u -k all\n")
         .expect(&bt);
-    let g = bt.find(&install("debian")).expect(&bt);
+    let g = bt.find(REMOVABLE).expect(&bt);
+    let chk = bt
+        .find("&& cmp -s /boot/efi/EFI/BOOT/BOOTX64.EFI \"$f\" && exit 0; done;")
+        .expect(&bt);
     let off = bt
         .find("mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober")
         .expect(&bt);
     let cfg = bt
         .find("chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg\n")
         .expect(&bt);
-    assert!(i < g && g < off && off < cfg, "{bt}");
-    assert_eq!(bt.matches("grub-install ").count(), 1, "{bt}");
+    assert!(i < g && g < chk && chk < off && off < cfg, "{bt}");
+    assert_eq!(
+        bt.matches("chroot /mnt/bko-target grub-install ").count(),
+        1,
+        "{bt}"
+    );
     assert!(
-        !bt.contains("i386-pc")
-            && !bt.contains("efibootmgr")
-            && !bt.contains("EFI/BOOT")
-            && !bt.contains("removable"),
+        !bt.contains("i386-pc") && !bt.contains("efibootmgr") && !bt.contains("debian"),
         "{bt}"
     );
 }
 
 /// The firmware's entry for EFI/BOOT on the disk (many machines make one):
-/// it names no directory of the system's, so GRUB goes where it does
-/// without it, and the entry is made again.
+/// it names no directory, so GRUB goes where it does without it, and the
+/// entry is made again.
 #[test]
 fn vendefoul_firmware_entry() {
     let t = tree();
-    t.file(
-        &var("Boot0001"),
-        efi_load_option(
-            "UEFI OS",
-            1,
-            2048,
-            71680,
-            ESP_PARTUUID,
-            "\\EFI\\BOOT\\BOOTX64.EFI",
-        ),
-    )
-    .file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0])
-    .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+    entry_first(&t, 1, "UEFI OS", "\\EFI\\BOOT\\BOOTX64.EFI");
     let (b, bt) = planned(&t);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert!(bt.contains(&install("debian")), "{bt}");
+    assert!(bt.contains(REMOVABLE), "{bt}");
     assert!(bt.contains("efibootmgr --quiet --create --disk /dev/vdb --part 1 --label 'UEFI OS' --loader '\\EFI\\BOOT\\BOOTX64.EFI'\n"), "{bt}");
 }
 
@@ -321,10 +371,8 @@ fn lupinus_tree() -> Tree {
 
 /// Lupinus, the image's other installer: a plain grub-install, so GRUB in
 /// EFI/vendefoulwolf (os-release's NAME) only, with no EFI/BOOT and, as it
-/// binds no efivarfs, no entry.  With no other directory on the ESP, GRUB
-/// goes there again (beside another Linux's it may not:
-/// `vendefoul_shared_esp_is_open`), and nothing starts the restored disk
-/// that didn't start the source.
+/// binds no efivarfs, no entry.  GRUB goes there again, by the generic step,
+/// and nothing starts the restored disk that didn't start the source.
 #[test]
 fn vendefoul_by_lupinus() {
     let (b, bt) = planned(&lupinus_tree());
@@ -334,49 +382,299 @@ fn vendefoul_by_lupinus() {
     assert!(!bt.contains("efibootmgr"), "{bt}");
 }
 
-/// The same open point on an ESP shared with another Linux: GRUB goes into
-/// that system's directory, over its own, with or without its boot entry,
-/// and the plan doesn't say so.  By either installer:
-/// - Refracta's EFI/BOOT only: the other's directory is the only one there;
-/// - Lupinus's EFI/vendefoulwolf beside it: load doesn't know that directory
-///   for this system's.  The os-release ID is "vendefoul", and
-///   `GRUB_DISTRIBUTOR` is a command, which load doesn't run, so the first
-///   directory listed is taken (`esp_bootloader_id`), or the entry's.
-///   EFI/vendefoulwolf is then not made again.
-///
-/// What load does today, not what it should.  Peppermint's step refuses such
-/// a source of its own; for this one it would have to count both "vendefoul"
-/// and "vendefoulwolf" as the system's directories.
+/// On an ESP shared with another Linux, by its directory, its boot entry or
+/// both, the plan is refused by either installer, and no grub-install runs:
+/// - Refracta's EFI/BOOT only: it may be either system's GRUB;
+/// - Lupinus's EFI/vendefoulwolf beside it: `bootloader_id` picks the other's
+///   (with no entry, when the loaders differ:
+///   `vendefoul_same_loaders_as_debian`).
 #[test]
-fn vendefoul_shared_esp_is_open() {
+fn vendefoul_shared_esp_is_refused() {
     for other in ["debian", "ubuntu"] {
-        for lupinus in [false, true] {
-            for with_entry in [false, true] {
+        for (with_dir, with_entry) in [(true, false), (true, true), (false, true)] {
+            for lupinus in [false, true] {
                 let t = if lupinus { lupinus_tree() } else { tree() };
-                let dir = format!("/boot/efi/EFI/{other}");
-                t.file(&format!("{dir}/shimx64.efi"), vec![5u8; 300])
-                    .file(&format!("{dir}/grubx64.efi"), vec![6u8; 400])
-                    .file(&format!("{dir}/grub.cfg"), "configfile x\n");
-                if with_entry {
-                    let file = format!("\\EFI\\{other}\\shimx64.efi");
-                    t.file(
-                        &var("Boot0001"),
-                        efi_load_option(other, 1, 2048, 71680, ESP_PARTUUID, &file),
-                    )
-                    .file(&var("BootOrder"), [7u8, 0, 0, 0, 2, 0, 1, 0]);
-                    // Lupinus's has nothing in EFI/BOOT for the disk's own
-                    // entry: the other's GRUB started it.
-                    if lupinus {
-                        t.file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
-                    }
+                if with_dir {
+                    other_linux(&t, other);
                 }
-                let (b, bt) = planned(&t);
-                let case = format!("{other}, lupinus {lupinus}, entry {with_entry}: {bt}");
-                assert!(b.problems.is_empty(), "{:?} {case}", b.problems);
-                assert!(b.notes.is_empty(), "{:?} {case}", b.notes);
-                assert!(bt.contains(&install(other)), "{case}");
-                assert_eq!(bt.matches("grub-install ").count(), 1, "{case}");
+                if with_entry {
+                    entry_first(&t, 1, other, &format!("\\EFI\\{other}\\shimx64.efi"));
+                }
+                let want = if lupinus {
+                    other_first("vendefoulwolf", other)
+                } else {
+                    only_other(other)
+                };
+                refused(&t, &want);
             }
         }
+    }
+    // A literal GRUB_DISTRIBUTOR, a person's edit, doesn't make a Debian's
+    // directory this system's.
+    let t = tree();
+    other_linux(&t, "debian");
+    t.file("/etc/default/grub", "GRUB_DISTRIBUTOR=\"Debian\"\n");
+    let (b, bt) = planned(&t);
+    assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+    assert!(!bt.contains("grub-install"), "{bt}");
+}
+
+/// Lupinus beside a Debian with the same signed packages, no entry: the two
+/// directories' loaders are byte copies, and then `bootloader_id` picks the
+/// one that isn't EFI/debian, this system's own.
+#[test]
+fn vendefoul_same_loaders_as_debian() {
+    let t = lupinus_tree();
+    t.file("/boot/efi/EFI/debian/shimx64.efi", vec![1u8; 300])
+        .file("/boot/efi/EFI/debian/grubx64.efi", vec![2u8; 400])
+        .file("/boot/efi/EFI/debian/grub.cfg", "configfile x\n");
+    let (b, bt) = planned(&t);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(bt.contains(&install("vendefoulwolf")), "{bt}");
+    assert_eq!(bt.matches("grub-install ").count(), 1, "{bt}");
+}
+
+/// Its own directory's entry first in `BootOrder`, but started by Ubuntu's:
+/// the entry that started the source ranks first, so it's refused until the
+/// person restarts from its own.
+#[test]
+fn vendefoul_entry_first_but_not_started_from() {
+    let t = lupinus_tree();
+    other_linux(&t, "ubuntu");
+    entry_first(&t, 3, "ubuntu", "\\EFI\\ubuntu\\shimx64.efi");
+    entry_first(&t, 1, "vendefoulwolf", "\\EFI\\vendefoulwolf\\shimx64.efi");
+    t.file(&var("BootOrder"), [7u8, 0, 0, 0, 1, 0, 3, 0, 2, 0])
+        .file(&var("BootCurrent"), [6u8, 0, 0, 0, 3, 0]);
+    refused(&t, &other_first("vendefoulwolf", "ubuntu"));
+    t.file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+    let (b, bt) = planned(&t);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(bt.contains(&install("vendefoulwolf")), "{bt}");
+}
+
+/// Ubuntu on a second disk with an ESP of its own, by its boot entry: refused
+/// too; with that disk left out of the dump, as the refusal says, GRUB goes
+/// where it does alone.
+#[test]
+fn vendefoul_other_linux_on_another_disk() {
+    const PARTUUID: &str = "7e4def00-0000-4000-8000-0000000000c1";
+    for lupinus in [false, true] {
+        let t = if lupinus { lupinus_tree() } else { tree() };
+        let mut img = vec![0u8; 40 * MIB];
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "7e4def00-0000-4000-8000-00000000d15d",
+                parts: vec![(ESP, PARTUUID, 2048, 73727, 0, "")],
+            },
+        );
+        put(&mut img, 2048, &fat::sample::fat32(71680, 0x7e4d_0002, ""));
+        t.disk("vdc", "254:32", &img, 512)
+            .partition("vdc", "vdc1", "254:33", 1, 2048, 71680, &img)
+            .symlink(&format!("/dev/disk/by-partuuid/{PARTUUID}"), "../../vdc1")
+            .file(
+                &var("Boot0001"),
+                efi_load_option(
+                    "ubuntu",
+                    1,
+                    2048,
+                    71680,
+                    PARTUUID,
+                    "\\EFI\\ubuntu\\shimx64.efi",
+                ),
+            )
+            .file(&var("BootOrder"), [7u8, 0, 0, 0, 2, 0, 1, 0]);
+        let (b, bt) = planned(&t);
+        let want = if lupinus {
+            other_first("vendefoulwolf", "ubuntu")
+        } else {
+            only_other("ubuntu")
+        };
+        assert!(b.problems.contains(&want), "{:?}", b.problems);
+        assert!(!bt.contains("grub-install"), "{bt}");
+
+        let sys = crate::sys::Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let (only, exclude) = crate::report::choose_disks(&sys, &[], &["vdc".to_string()]).unwrap();
+        let v = crate::report::build_with(
+            &sys,
+            crate::osrel::read(&sys).as_ref(),
+            "2026-11-04T00:00:00Z",
+            &only,
+            &exclude,
+            &crate::luksheader::Options::default(),
+        )
+        .unwrap();
+        let b = plan(&super::without_sizes(v), &[]);
+        let bt = plan_text_of(b.stage(Stage::Boot));
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = if lupinus {
+            install("vendefoulwolf")
+        } else {
+            REMOVABLE.to_string()
+        };
+        assert!(bt.contains(&want), "{bt}");
+        assert_eq!(
+            bt.matches("chroot /mnt/bko-target grub-install ").count(),
+            1,
+            "{bt}"
+        );
+    }
+}
+
+/// Lupinus, then Refracta on the same ESP: GRUB goes in the directory, and
+/// EFI/BOOT, which starts the disk, stays as the backup has it.
+#[test]
+fn vendefoul_by_both_installers() {
+    let t = tree();
+    t.file("/boot/efi/EFI/vendefoulwolf/shimx64.efi", vec![1u8; 300])
+        .file("/boot/efi/EFI/vendefoulwolf/grubx64.efi", vec![2u8; 400])
+        .file("/boot/efi/EFI/vendefoulwolf/grub.cfg", stub());
+    let (b, bt) = planned(&t);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(bt.contains(&install("vendefoulwolf")), "{bt}");
+    assert_eq!(bt.matches("grub-install ").count(), 1, "{bt}");
+    assert!(!bt.contains("EFI/BOOT"), "{bt}");
+}
+
+/// No fallback loader and no directory of its own: refused, alone, with
+/// Windows's files, and with its entry (the generic step would write into
+/// EFI/Microsoft then, else make an EFI/debian).
+#[test]
+fn vendefoul_without_a_loader() {
+    for whole_dir in [false, true] {
+        for (files, entry) in [(false, false), (true, false), (true, true)] {
+            let t = tree();
+            if whole_dir {
+                std::fs::remove_dir_all(t.p("/boot/efi/EFI/BOOT")).unwrap();
+            } else {
+                std::fs::remove_file(t.p("/boot/efi/EFI/BOOT/BOOTX64.EFI")).unwrap();
+            }
+            if files {
+                t.file("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi", vec![9u8; 500]);
+            }
+            if entry {
+                windows_entry(&t);
+                t.file(&var("BootOrder"), [7u8, 0, 0, 0, 0, 0, 2, 0]);
+            }
+            refused(
+                &t,
+                "Vendefoul Wolf: the dump lists no EFI/BOOT/BOOTX64.EFI on GRUB's ESP and no GRUB in Vendefoul Wolf's own directory (EFI/vendefoul or EFI/vendefoulwolf), so where Vendefoul Wolf's GRUB goes can't be told: load won't add a directory that the source doesn't have, or write into another system's (install GRUB again on the source, then dump and back up again)",
+            );
+        }
+    }
+}
+
+/// Beside another Linux, but with GRUB sure to go in a directory of this
+/// system's own: its boot entry is first, or, with no entry, its directory.
+/// Then it goes there by the generic step, and nowhere else.
+#[test]
+fn vendefoul_own_directory_beside_another() {
+    for own in ["vendefoul", "vendefoulwolf"] {
+        for (other, with_entry) in [("ubuntu", true), ("void_grub", false)] {
+            let t = tree();
+            t.file(&format!("/boot/efi/EFI/{own}/shimx64.efi"), vec![1u8; 300])
+                .file(&format!("/boot/efi/EFI/{own}/grubx64.efi"), vec![2u8; 400]);
+            other_linux(&t, other);
+            if with_entry {
+                entry_first(&t, 1, own, &format!("\\EFI\\{own}\\shimx64.efi"));
+            }
+            let (b, bt) = planned(&t);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            assert!(bt.contains(&install(own)), "{bt}");
+            assert_eq!(
+                bt.matches("chroot /mnt/bko-target grub-install ").count(),
+                1,
+                "{bt}"
+            );
+            assert!(!bt.contains(&format!("EFI/{other}")), "{bt}");
+        }
+    }
+}
+
+/// Windows on the same ESP: its loader is no GRUB, so each installer's GRUB
+/// goes where it does alone, with or without Windows's entry.
+#[test]
+fn vendefoul_beside_windows() {
+    for lupinus in [false, true] {
+        for with_entry in [false, true] {
+            let t = if lupinus { lupinus_tree() } else { tree() };
+            t.file("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi", vec![9u8; 500])
+                .file("/boot/efi/EFI/Microsoft/Boot/BCD", vec![8u8; 100]);
+            if with_entry {
+                windows_entry(&t);
+                t.file(&var("BootOrder"), [7u8, 0, 0, 0, 2, 0, 0, 0]);
+            }
+            if lupinus && with_entry {
+                // As Peppermint's step: Windows's entry is the only one that
+                // names a directory, and it isn't this system's.
+                refused(&t, &other_first("vendefoulwolf", "Microsoft"));
+                continue;
+            }
+            let (b, bt) = planned(&t);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let want = if lupinus {
+                install("vendefoulwolf")
+            } else {
+                REMOVABLE.to_string()
+            };
+            assert!(bt.contains(&want), "{bt}");
+            assert_eq!(
+                bt.matches("chroot /mnt/bko-target grub-install ").count(),
+                1,
+                "{bt}"
+            );
+            assert!(!bt.contains("EFI/Microsoft"), "{bt}");
+        }
+    }
+}
+
+/// The fallback loader another's: a copy of Windows's or of systemd-boot, or
+/// with no stub grub.cfg beside it.  grub-install --removable would write
+/// over it, so the plan is refused.
+#[test]
+fn vendefoul_fallback_of_another() {
+    for other in [
+        "EFI/Microsoft/Boot/bootmgfw.efi",
+        "EFI/systemd/systemd-bootx64.efi",
+    ] {
+        let t = tree();
+        let loader = vec![4u8; 700];
+        t.file(&format!("/boot/efi/{other}"), &loader)
+            .file("/boot/efi/EFI/BOOT/BOOTX64.EFI", &loader);
+        refused(
+            &t,
+            &format!(
+                "Vendefoul Wolf: its ESP's fallback loader EFI/BOOT/BOOTX64.EFI is a copy of {other}, another loader's, not Vendefoul Wolf's GRUB: grub-install --removable would overwrite it, so load doesn't guess"
+            ),
+        );
+    }
+    let t = tree();
+    std::fs::remove_file(t.p("/boot/efi/EFI/BOOT/grub.cfg")).unwrap();
+    refused(
+        &t,
+        "Vendefoul Wolf: its ESP has EFI/BOOT/BOOTX64.EFI but no EFI/BOOT/grub.cfg, the stub its installer's grub-install --removable writes beside it with grub-efi-amd64-signed installed, so whether the fallback loader is Vendefoul Wolf's GRUB can't be told: grub-install --removable would overwrite it, so load doesn't guess",
+    );
+}
+
+/// The step is for the systems of its table alone: the same disk as Devuan 6
+/// (base-files' own os-release) goes the generic way, with no word about it:
+/// GRUB in EFI/debian, `bootloader_id`'s default, or over the only
+/// directory there (sparky.md's rule).
+#[test]
+fn vendefoul_disk_as_devuan() {
+    for ubuntu in [false, true] {
+        let t = tree();
+        t.file("/usr/lib/os-release", "PRETTY_NAME=\"Devuan GNU/Linux 6 (excalibur)\"\nNAME=\"Devuan GNU/Linux\"\nVERSION_ID=\"6\"\nVERSION=\"6 (excalibur)\"\nVERSION_CODENAME=\"excalibur\"\nID=devuan\nID_LIKE=debian\n");
+        if ubuntu {
+            other_linux(&t, "ubuntu");
+        }
+        let (b, bt) = planned(&t);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(b.notes.is_empty(), "{:?}", b.notes);
+        let id = if ubuntu { "ubuntu" } else { "debian" };
+        assert!(bt.contains(&install(id)), "{bt}");
+        assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
+        assert!(!bt.contains("removable"), "{bt}");
     }
 }

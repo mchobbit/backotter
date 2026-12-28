@@ -18,8 +18,9 @@
   machine and no encrypted install has been tried.
 - **Pause.** No restore test of any kind runs before the user says so. That
   covers HoltTest, BackShot1 and the rehearsal's second half.
-- **Open question for the user:** where load puts GRUB
-  ("The open point: GRUB's directory").
+- **GRUB's place: decided and made**, 2026-12-28. Load puts GRUB in `EFI/BOOT`
+  as the installer does, and never writes over another system's without saying so
+  ("Decided: GRUB's directory"). Only unit tests have run on it.
 
 # The support work
 
@@ -248,8 +249,11 @@ starts a VM four times:
 - The lines in `holt/README.md`, `mondo/tests/matrix.tsv` and
   docs/design/mondo-testing.md.
 
-No code in load changed, so what a restore writes is unchanged for every system.
-Before the row, dump and load refused this one.
+- Load's GRUB step for this system, shared with Peppermint OS ("Decided: GRUB's
+  directory"). It changes what a restore writes for Vendefoul Wolf only. Every
+  other system's plan is unchanged.
+
+Before the row, dump and load refused this system.
 
 **What load plans for the plain install** (from the scenario; no restore ran):
 
@@ -257,43 +261,61 @@ Before the row, dump and load refused this one.
    `grub.cfg` in `EFI/BOOT` stay right.
 2. `update-initramfs -u -k all`. This replaces the image's live initrd, so its
    size will differ from the source's.
-3. `grub-install ... --bootloader-id=debian --no-nvram`: see the open point.
-4. `grub-mkconfig`, with os-prober off.
+3. `grub-install ... --bootloader-id=vendefoul --removable --no-nvram`, as
+   Refracta runs it.
+4. A check that `EFI/BOOT/BOOTX64.EFI` is now the restored system's own loader.
+5. `grub-mkconfig`, with os-prober off.
 
-`EFI/BOOT` comes back with the files of the EFI partition, and no step writes to
-it. So the restored disk should start as the source did (by reading).
+So the restored disk should start from `EFI/BOOT` as the source did (by reading).
 
-### The open point: GRUB's directory
+### Decided: GRUB's directory
 
-The source has GRUB in `EFI/BOOT` only. Load looks for a directory of the
-system's own, finds none, and falls back to the name "debian".
+**The problem.** The source has GRUB in `EFI/BOOT` only. Load looked for a
+directory of the system's own, found none, and fell back to the name "debian". So
+it added an `EFI/debian` that the source didn't have. On an EFI partition shared
+with Debian or Ubuntu it wrote over that system's GRUB, with no warning.
 
-| Source | What load does today |
+**The decision** (user, 2026-12-28): load may use Peppermint OS's step
+(`holt/src/load/peppermint.rs`) for Vendefoul Wolf. The step repeats the
+installer's `grub-install --removable`. It counts `EFI/vendefoul` and
+`EFI/vendefoulwolf` as this system's own directories, and refuses where it would
+write into another system's. In the source the decision is marked
+`DECISION(vendefoul-grub-removable)`.
+
+| Source, on UEFI | What load does now |
 |---|---|
-| Vendefoul Wolf alone, by Refracta | Adds an `EFI/debian` that the source didn't have. `EFI/BOOT` is untouched |
-| Vendefoul Wolf alone, by Lupinus | Puts GRUB back in `EFI/vendefoulwolf`: right. The restored disk doesn't start by itself, as the source didn't |
-| By Refracta, on an EFI partition with Debian or Ubuntu | **Writes over that system's GRUB, with no warning** |
-| By Lupinus, on an EFI partition with Debian or Ubuntu | **The same.** `EFI/vendefoulwolf` isn't renewed |
+| By Refracta, alone or with Windows | Puts GRUB back in `EFI/BOOT`. No `EFI/debian` |
+| By Lupinus, alone or with Windows's files | Puts GRUB back in `EFI/vendefoulwolf`, as before. The restored disk doesn't start by itself, as the source didn't |
+| By Lupinus, where Windows's boot entry comes before Vendefoul Wolf's, or is the only one | Refuses. Before, GRUB went into `EFI/Microsoft` (by reading) |
+| By both, Lupinus first | Puts GRUB back in `EFI/vendefoulwolf`. `EFI/BOOT`, which starts the disk, comes back from the backup as it was |
+| Either, with another Linux's GRUB directory on the same EFI partition | Refuses, unless GRUB is sure to go in this system's own directory |
+| Either, with only a boot entry for another Linux: a leftover, or that system on another disk in the dump | The same |
+| By Refracta, where `EFI/BOOT` holds a copy of another system's loader, or lacks GRUB's small `grub.cfg` | Refuses |
+| No `EFI/BOOT/BOOTX64.EFI` and no directory of this system's own, with or without Windows | Refuses. Otherwise GRUB would go into a new `EFI/debian`, or into `EFI/Microsoft` if Windows has a boot entry |
 
-The last two rows hold with and without a boot entry for the other system. The
-tests record all eight cases (`vendefoul_shared_esp_is_open`). That other system
-may then not start. Load doesn't know `EFI/vendefoulwolf`: the ID is `vendefoul`,
-and `/etc/default/grub` makes the name with a command, which load doesn't run.
+GRUB is sure to go in its own directory in two cases:
 
-**Suggested fix, not made or tested.** Peppermint OS has the same layout, and
-load has a step for it (`holt/src/load/peppermint.rs`): it repeats the
-installer's `grub-install --removable`. The step could take `vendefoul` too, with
-`vendefoul` and `vendefoulwolf` as its own directories. By reading, the first row
-then gets no `EFI/debian`, and load refuses the last two rather than write
-over another system.
+- That directory's boot entry ranks first. The entry that started the source
+  ranks above the boot order. An entry that names no directory, such as the
+  firmware's own for the disk, doesn't count. So after putting the entry first,
+  restart from it before you dump again.
+- No boot entry names a directory, and load picks this system's. It does so
+  beside a Debian whose shim or GRUB is the same file, byte for byte.
 
-**Decision for the user, best made before HoltTest:** may load do that? It
-changes what a restore writes, so it also needs a review and an fsmeta/judge
-comparison.
+The refusals say what to do. If the other system is gone, delete its directory
+and boot entries. If it is on another disk, leave that disk out of the dump with
+`--exclude-disk`.
 
-- *Yes* (recommended): as above.
-- *No:* HoltTest should show `EFI/debian` as an expected difference, and the
-  danger on a shared EFI partition stays. `holt/README.md` warns of it.
+Two limits:
+
+- If a person set `GRUB_DISTRIBUTOR` to a fixed name, load doesn't count that
+  directory as this system's. It then refuses. Otherwise "Debian" would make a
+  real Debian's directory this system's.
+- If two systems both have GRUB in `EFI/BOOT` only, the last one installed is
+  there. Load can't see that. Peppermint's step has the same limit.
+
+The tests are in `holt/src/scenarios/vendefoul.rs`. No restore has run with this
+step. HoltTest has yet to show that the files match (the fsmeta/judge comparison).
 
 ## Unverified assumptions
 
@@ -319,9 +341,10 @@ replayed install starts from NVMe, and every service starts in QEMU.)
 In this order:
 
 1. **Rehearse** the plain install in QEMU: done, PASS.
-2. **Pause.** The user decides on the open point and says when HoltTest may run.
-3. **HoltTest** of the plain layout, with a private guest. The user approves the
-   comparison.
+2. **GRUB's directory:** decided and made. **Pause** until the user says that
+   HoltTest may run.
+3. **HoltTest** of the plain layout, with a private guest. It is the first restore
+   to use the new GRUB step. The user approves the comparison.
 4. **The encrypted round**, with its own script changes, rehearsal, scenario and
    HoltTest. The script's header names the four places to change. Refracta makes one
    of two forms:
@@ -535,14 +558,14 @@ an edition that really is Devuan 6, probably yes, but nobody has tested it.
 | Initramfs | initramfs-tools | Same | Covered |
 | Package list | dpkg | dpkg. With an unknown `ID`, bko-holt falls back to dpkg first | Covered |
 | `grub.cfg` | Made by `grub-mkconfig` | Same: neither name is in `DEBIAN_GRUB_IDS` | Covered |
-| EFI directory | The guest is BIOS. The unit tests cover `EFI/debian` and `EFI/devuan` | Its own | Mostly covered: load uses the firmware entry, or the only directory there. With several systems on one EFI partition and no entry, `EFI/vendefoulwolf` matches neither the ID nor a known name, so load could choose wrongly. **Image: worse than this**, see "The open point: GRUB's directory" |
+| EFI directory | The guest is BIOS. The unit tests cover `EFI/debian` and `EFI/devuan` | Its own | Mostly covered: load uses the firmware entry, or the only directory there. With several systems on one EFI partition and no entry, `EFI/vendefoulwolf` matches neither the ID nor a known name, so load could choose wrongly. **Image: worse than this**, now fixed: see "Decided: GRUB's directory" |
 | Kernel | Debian's | Often its own | It is restored as files and `update-initramfs` runs on it. Not tested |
 | Encrypted root | LUKS2 with LVM | LUKS1 or LUKS2 by Refracta | The general LUKS code covers both forms. Not tested here |
 | Swap file | Not in our tests of Devuan | Refracta's default | Covered elsewhere, for example Mint 27 |
 | Versions | Devuan 6 | Devuan 7's in SonicDE | Close to Debian 14, which is supported. Not tested without systemd |
 
 No part was found that needs a new kind of restore step. **Image:** `EFI/BOOT` alone
-needs one that load has for Peppermint only.
+needs one that load had for Peppermint only; it now covers this system too.
 
 Our Devuan tests are the farm guest `devuan6` (BIOS, ext3 root, OpenRC) and a
 BackShot1 PASS on the Thinkpad on 2026-11-18 (UEFI, LUKS2, LVM, btrfs,

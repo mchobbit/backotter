@@ -14572,11 +14572,12 @@ impl Builder<'_> {
                 let cmds = self.qubes_boot_cmds(&t, via_shim);
                 out.extend(cmds);
             }
-            // Peppermint OS (load/peppermint.rs): shim and GRUB at the
-            // removable path only, as its installer put them, or a problem
-            // when its GRUB can't be told from another system's on the ESP.
-            ("grub", true) if self.peppermint_grub().is_some() => {
-                let cmds = self.peppermint_grub_cmds(&t);
+            // Peppermint OS and Vendefoul Wolf (load/peppermint.rs): shim and
+            // GRUB at the removable path only, as the installer put them, or
+            // a problem when the system's GRUB can't be told from another
+            // system's on the ESP.
+            ("grub", true) if self.removable_grub().is_some() => {
+                let cmds = self.removable_grub_cmds(&t);
                 out.extend(cmds);
             }
             // Not PCLinuxOS's, whatever via_shim says (docs/design/

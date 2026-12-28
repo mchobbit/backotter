@@ -628,7 +628,7 @@ no dpkg diversion):
   remade by update-grub (as Debian's and Kali's are; it is
   `grub-mkconfig -o /boot/grub/grub.cfg`).
 - `load/peppermint.rs` (new) and one boot-stage arm in `commands.rs`
-  (`peppermint_grub`). Only GRUB or shim images count, in a directory under
+  (`removable_grub`). Only GRUB or shim images count, in a directory under
   `EFI/` other than `BOOT`, on GRUB's ESP or in a boot entry on the disk.
   Windows's `bootmgfw.efi` and other loaders don't count. Peppermint's own
   directories are `EFI/peppermint` (pep-grub-tool's `--bootloader-id`) and

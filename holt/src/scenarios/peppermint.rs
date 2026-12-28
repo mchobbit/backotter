@@ -277,6 +277,19 @@ fn peppermint_guest() {
         add < i && i < g && g < chk && chk < off && off < cfg,
         "{bt}"
     );
+    let whys: Vec<&str> = b
+        .stage(Stage::Boot)
+        .iter()
+        .filter_map(|c| c.why.as_deref())
+        .filter(|w| w.contains("removable"))
+        .collect();
+    assert_eq!(
+        whys,
+        [
+            "Peppermint OS: shim and GRUB at the removable path only, as pep-grub-tool installs them",
+            "EFI/BOOT/BOOTX64.EFI must be the restored system's own loader after grub-install --removable",
+        ]
+    );
     assert_eq!(
         bt.matches("chroot /mnt/bko-target grub-install ").count(),
         1,
@@ -292,9 +305,7 @@ fn peppermint_guest() {
         "{bt}"
     );
     assert!(
-        b.notes.iter().any(|n| n.starts_with(
-            "Peppermint OS: shim and GRUB at the removable path only (EFI/BOOT/BOOTX64.EFI)"
-        )),
+        b.notes.iter().any(|n| n == "Peppermint OS: shim and GRUB at the removable path only (EFI/BOOT/BOOTX64.EFI), as its installer's grub-install --removable put them; made there again the same way, with no EFI/peppermint directory and no NVRAM write"),
         "{:?}",
         b.notes
     );
@@ -502,7 +513,7 @@ fn peppermint_shared_esp() {
         }
         let (b, bt) = boot(&t);
         assert!(
-            b.problems.iter().any(|p| p.starts_with("Peppermint OS: GRUB's ESP has another system's GRUB (EFI/ubuntu) and no directory of Peppermint's (EFI/peppermint)")),
+            b.problems.iter().any(|p| p == "Peppermint OS: GRUB's ESP has another system's GRUB (EFI/ubuntu) and no directory of Peppermint's (EFI/peppermint), so whether EFI/BOOT is Peppermint's GRUB (its installer's grub-install --removable) can't be told: load won't install into the other system's directory or guess"),
             "{:?}",
             b.problems
         );
@@ -531,7 +542,7 @@ fn peppermint_shared_esp() {
             assert!(bt.contains("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=peppermint --no-nvram\n") && !bt.contains("--bootloader-id=ubuntu"), "{bt}");
         } else {
             assert!(
-                b.problems.iter().any(|p| p.starts_with("Peppermint OS: GRUB's ESP has Peppermint's EFI/peppermint and another system's EFI/ubuntu")),
+                b.problems.iter().any(|p| p == "Peppermint OS: GRUB's ESP has Peppermint's EFI/peppermint and another system's EFI/ubuntu, and the boot entries rank EFI/ubuntu first: load would install Peppermint's GRUB into the other system's directory, so it doesn't guess (give Peppermint its own ESP, or make its entry first)"),
                 "{:?}",
                 b.problems
             );
@@ -558,18 +569,14 @@ fn peppermint_shared_esp() {
         let (b, bt) = boot(&t);
         let want = match other {
             Some(o) => format!(
-                "Peppermint OS: its ESP's fallback loader EFI/BOOT/BOOTX64.EFI is a copy of {}, another loader's",
+                "Peppermint OS: its ESP's fallback loader EFI/BOOT/BOOTX64.EFI is a copy of {}, another loader's, not Peppermint's GRUB: grub-install --removable would overwrite it, so load doesn't guess",
                 o.trim_start_matches("/boot/efi/")
             ),
             None => {
-                "Peppermint OS: its ESP has EFI/BOOT/BOOTX64.EFI but no EFI/BOOT/grub.cfg".into()
+                "Peppermint OS: its ESP has EFI/BOOT/BOOTX64.EFI but no EFI/BOOT/grub.cfg, the stub its installer's grub-install --removable writes beside it with grub-efi-amd64-signed installed, so whether the fallback loader is Peppermint's GRUB can't be told: grub-install --removable would overwrite it, so load doesn't guess".into()
             }
         };
-        assert!(
-            b.problems.iter().any(|p| p.starts_with(&want)),
-            "{want}: {:?}",
-            b.problems
-        );
+        assert!(b.problems.contains(&want), "{want}: {:?}", b.problems);
         assert!(!bt.contains("grub-install"), "{bt}");
     }
     // A copy group same_as links only through a third file (F2): with

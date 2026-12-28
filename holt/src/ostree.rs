@@ -484,141 +484,561 @@ fn bootc_image(sys: &Sys) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osrel::tests::AURORA45;
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 
+    const CSUM: &str = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
+    const USR_CONF: &str = "/usr/lib/ostree/prepare-root.conf";
+    const ETC_CONF: &str = "/etc/ostree/prepare-root.conf";
+    const REPO_CONF: &str = "/sysroot/ostree/repo/config";
+
+    /// TEXT with every CSUM in it replaced by a real checksum.
+    fn csum(text: &str) -> String {
+        text.replace("CSUM", CSUM)
+    }
+
+    /// The system in T, where no command runs.
+    fn sys(t: &Tree) -> Sys {
+        Sys::new(t.root(), Box::new(FakeRunner::default()), false)
+    }
+
+    /// `json` of a system of FILES and nothing else.
+    fn json_of(files: &[(&str, &str)]) -> Value {
+        let t = Tree::new("ostree-json");
+        for (path, text) in files {
+            t.file(path, text);
+        }
+        json(&sys(&t), "/sysroot")
+    }
+
+    /// The part of V at PATH, as JSON.
+    fn part(v: &Value, path: &[&str]) -> String {
+        v.at(path).expect("no such key").compact()
+    }
+
+    /// KEY of every deployment in V, as a JSON array.
+    fn of_deployments(v: &Value, key: &str) -> String {
+        let all: Vec<_> = v
+            .arr_at(&["deployments"])
+            .iter()
+            .map(|d| d.get(key).cloned())
+            .collect();
+        Value::from(all).compact()
+    }
+
     #[test]
-    fn kargs_and_ini() {
+    fn kargs() {
+        // autorewritten
+        for (cmdline, want) in [
+            (
+                "BOOT_IMAGE=(hd0,gpt2)/ostree/x/vmlinuz ostree=/ostree/boot.1/default/abc/0 rw\n",
+                Some("/ostree/boot.1/default/abc/0"),
+            ),
+            // The last word, without the line's newline.
+            (
+                "root=UUID=x rw ostree=/ostree/boot.1/default/abc/0\n",
+                Some("/ostree/boot.1/default/abc/0"),
+            ),
+            ("root=UUID=x ro", None),
+            // The first one counts, an empty one too.
+            ("ostree=/a ostree=/b", Some("/a")),
+            ("ostree= ostree=/b", Some("")),
+            // Words are parted and quoted as a shell does it.
+            ("ro\tostree=/a", Some("/a")),
+            ("ro 'ostree=/a b'", Some("/a b")),
+            ("ro # ostree=/a", None),
+            ("OSTREE=/a x.ostree=/a ostree", None),
+        ] {
+            assert_eq!(karg(cmdline).as_deref(), want, "{cmdline:?}");
+        }
+    }
+
+    #[test]
+    fn key_files() {
+        // autorewritten
+        let has = |text: &str, want: &[(&str, &str, &str)]| {
+            let want: Vec<_> = want
+                .iter()
+                .map(|&(s, k, v)| (s.to_string(), k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(parse_ini(text), want, "{text:?}");
+        };
+        has(
+            "[core]\nrepo_version=1\nmode=bare\n\n# c=1\n ; c=2\n[ sysroot ]\r\n readonly = true \r\n[remote \"default\"]\nurl=quay.io/x@sha256:1\n",
+            &[
+                ("core", "repo_version", "1"),
+                ("core", "mode", "bare"),
+                ("sysroot", "readonly", "true"),
+                ("remote \"default\"", "url", "quay.io/x@sha256:1"),
+            ],
+        );
+        // Keys before any section, without a name or a value, with a `=` or
+        // a `#` in the value, and twice; a line without `=` is none.
+        has(
+            "a=1\n[s]\n=\nb=\nc=d=e # f\nc=2\nword\n[]\ng=3\n",
+            &[
+                ("", "a", "1"),
+                ("s", "", ""),
+                ("s", "b", ""),
+                ("s", "c", "d=e # f"),
+                ("s", "c", "2"),
+                ("", "g", "3"),
+            ],
+        );
+        // A section's line ends with its bracket.
+        has(
+            "[a]\n[b] # c\nk=1\n[d=2\n[e]f=3\n[g]h=4]\nk=5\n",
+            &[
+                ("a", "k", "1"),
+                ("a", "[d", "2"),
+                ("a", "[e]f", "3"),
+                ("g]h=4", "k", "5"),
+            ],
+        );
+        has("", &[]);
+    }
+
+    #[test]
+    fn the_last_value_of_a_key_counts() {
+        let ini = parse_ini("[a]\nk=1\nk=2\n[b]\nk=3\nnone=\n[a]\nk=4\n");
+        assert_eq!(ini_get(&ini, "a", "k"), Some("4"));
+        assert_eq!(ini_get(&ini, "b", "k"), Some("3"));
+        assert_eq!(ini_get(&ini, "b", "none"), Some(""));
+        assert_eq!(ini_get(&ini, "a", "none"), None);
+        assert_eq!(ini_get(&ini, "c", "k"), None);
+    }
+
+    #[test]
+    fn deployment_names() {
+        // autorewritten
+        for (serial, want) in [("0", 0), ("12", 12), ("007", 7), ("4294967295", u32::MAX)] {
+            assert_eq!(
+                parse_deployment(&format!("{CSUM}.{serial}")),
+                Some((CSUM.to_string(), want))
+            );
+        }
+        // 32 digits do, in either case, and stay as written.
+        let short = "ABCDEF0123456789abcdef0123456789";
         assert_eq!(
-            karg("BOOT_IMAGE=(hd0,gpt2)/ostree/x/vmlinuz ostree=/ostree/boot.1/default/abc/0 rw\n")
-                .as_deref(),
-            Some("/ostree/boot.1/default/abc/0")
+            parse_deployment(&format!("{short}.1")),
+            Some((short.to_string(), 1))
         );
-        assert_eq!(karg("root=UUID=x ro"), None);
+        for not in [
+            "short.1",
+            "BCDEF0123456789abcdef0123456789.1",
+            "gBCDEF0123456789abcdef0123456789.1",
+            "CSUM",
+            "CSUM.",
+            "CSUM.x",
+            "CSUM.-1",
+            "CSUM.4294967296",
+            "CSUM.1.origin",
+            "CSUM.1.2",
+        ] {
+            assert_eq!(parse_deployment(&csum(not)), None, "{not}");
+        }
+
         assert_eq!(
-            karg("root=UUID=x rw ostree=/ostree/boot.1/default/abc/0\n").as_deref(),
-            Some("/ostree/boot.1/default/abc/0")
+            deployment_of(&csum("/ostree/deploy/default/deploy/CSUM.007")),
+            Some(("default".to_string(), csum("CSUM.007")))
         );
-        let i = parse_ini(
-            "[core]\nrepo_version=1\nmode=bare\n\n# c\n[sysroot]\nreadonly=true\nbootloader=none\n[remote \"default\"]\nurl=quay.io/x@sha256:1\n",
-        );
-        assert_eq!(ini_get(&i, "core", "mode"), Some("bare"));
-        assert_eq!(ini_get(&i, "sysroot", "bootloader"), Some("none"));
-        assert_eq!(
-            ini_get(&i, "remote \"default\"", "url"),
-            Some("quay.io/x@sha256:1")
-        );
-        assert_eq!(ini_get(&i, "core", "nope"), None);
-        let p = parse_ini("[composefs]\nenabled = yes\n[sysroot]\nreadonly = true\n");
-        assert_eq!(ini_get(&p, "composefs", "enabled"), Some("yes"));
-        let c = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
-        assert_eq!(
-            parse_deployment(&format!("{c}.1")),
-            Some((c.to_string(), 1))
-        );
-        assert_eq!(parse_deployment(&format!("{c}.1.origin")), None);
-        assert_eq!(parse_deployment("short.1"), None);
-        assert_eq!(
-            deployment_of(&format!("/ostree/deploy/default/deploy/{c}.0")),
-            Some(("default".into(), format!("{c}.0")))
-        );
-        assert_eq!(
-            deployment_of(&format!("/ostree/deploy/default/deploy/{c}.0/etc")),
-            None
-        );
+        for not in [
+            "/ostree/deploy/default/deploy/CSUM.0/etc",
+            "/ostree/deploy/default/deploy/CSUM.0/",
+            "/ostree/deploy/default/deploy/CSUM",
+            "/ostree/deploy/default/CSUM.0",
+            "/ostree/deploy/a/b/deploy/CSUM.0",
+            "/ostree/deploy/default/x/CSUM.0",
+            "/sysroot/ostree/deploy/default/deploy/CSUM.0",
+            "ostree/deploy/default/deploy/CSUM.0",
+            "/",
+        ] {
+            assert_eq!(deployment_of(&csum(not)), None, "{not}");
+        }
     }
 
     #[test]
     fn resolves_the_boot_chain() {
+        // autorewritten
         let t = Tree::new("ostree-resolve");
-        let c = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
-        t.dir(&format!("/sysroot/ostree/deploy/default/deploy/{c}.1/etc"))
-            .dir(&format!("/sysroot/ostree/deploy/default/deploy/{c}.0"))
+        t.dir(&csum("/sysroot/ostree/deploy/default/deploy/CSUM.1/etc"))
+            .dir(&csum("/sysroot/ostree/deploy/default/deploy/CSUM.0"))
             .symlink("/sysroot/ostree/boot.1", "boot.1.1")
             .symlink(
                 "/sysroot/ostree/boot.1.1/default/bb/0",
-                &format!("../../../deploy/default/deploy/{c}.1"),
+                &csum("../../../deploy/default/deploy/CSUM.1"),
             )
             .symlink(
                 "/sysroot/ostree/boot.1.1/default/bb/1",
-                &format!("../../../deploy/default/deploy/{c}.0"),
+                &csum("../../../deploy/default/deploy/CSUM.0"),
             )
-            .symlink("/sysroot/abs", "/ostree/boot.1")
-            .symlink("/sysroot/loop", "loop");
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+            .symlink("/sysroot/ostree/abs", "/ostree/boot.1")
+            .symlink("/sysroot/loop", "loop")
+            .symlink("/sysroot/dangling", "nowhere")
+            .file("/sysroot/file", "");
+        let s = sys(&t);
+        for (path, want) in [
+            (
+                "/ostree/boot.1/default/bb/0",
+                Some("/ostree/deploy/default/deploy/CSUM.1"),
+            ),
+            (
+                "/ostree/boot.1/default/bb/1/etc/..",
+                Some("/ostree/deploy/default/deploy/CSUM.0"),
+            ),
+            // An absolute link is taken from the physical root's top, not
+            // the host's.
+            (
+                "/ostree/abs/default/bb/0/etc",
+                Some("/ostree/deploy/default/deploy/CSUM.1/etc"),
+            ),
+            ("/ostree/boot.1/default/bb/2", None),
+            ("/loop/x", None),
+            ("/dangling", None),
+            ("/", Some("/")),
+            ("", Some("/")),
+            // `..` goes no higher than the top, and what it takes back
+            // needn't be there.
+            ("/../../ostree", Some("/ostree")),
+            ("/nope/../ostree", Some("/ostree")),
+            ("ostree//./deploy/", Some("/ostree/deploy")),
+            ("/file/", Some("/file")),
+            ("/file/x", None),
+        ] {
+            let want = want.map(csum);
+            for base in ["/sysroot", "/sysroot/"] {
+                assert_eq!(resolve(&s, base, path), want, "{base} {path:?}");
+            }
+        }
+        // The top of the tree as BASE; one that isn't there.
+        for base in ["", "/"] {
+            for path in ["/sysroot/file", "/"] {
+                assert_eq!(resolve(&s, base, path).as_deref(), Some(path));
+            }
+        }
+        assert_eq!(resolve(&s, "/nope", "/"), None);
+    }
+
+    #[test]
+    fn follows_40_links_and_no_more() {
+        let t = Tree::new("ostree-links");
+        t.file("/link0", "");
+        for n in 1..=41 {
+            t.symlink(&format!("/link{n}"), &format!("link{}", n - 1));
+        }
+        let s = sys(&t);
+        assert_eq!(resolve(&s, "", "/link40").as_deref(), Some("/link0"));
+        assert_eq!(resolve(&s, "", "/link41"), None);
+    }
+
+    /// The whole of boot.ostree for a booted system: every key, in its
+    /// order.
+    #[test]
+    fn a_booted_system() {
+        // autorewritten
+        let t = Tree::new("ostree-booted");
+        t.file(
+            "/proc/cmdline",
+            "root=UUID=x ostree=/ostree/boot.1/default/bb/0 rw\n",
+        )
+        .file("/run/ostree-booted", "")
+        .dir(&csum("/sysroot/ostree/deploy/default/deploy/CSUM.1/etc"))
+        .file(
+            &csum("/sysroot/ostree/deploy/default/deploy/CSUM.1.origin"),
+            "[origin]\ncontainer-image-reference=ostree-image-signed:docker://ghcr.io/x\n",
+        )
+        .symlink("/sysroot/ostree/boot.1", "boot.1.1")
+        .symlink(
+            "/sysroot/ostree/boot.1.1/default/bb/0",
+            &csum("../../../deploy/default/deploy/CSUM.1"),
+        )
+        .file(REPO_CONF, "[core]\nmode=bare\n[sysroot]\nreadonly=true\nbootloader=none\n[ex-fsverity]\nrequired=no\n")
+        .symlink("/boot/loader", "loader.1")
+        .file(
+            "/boot/loader.1/entries/ostree-1.conf",
+            "title Bazzite\nversion 1\noptions rw ostree=/ostree/boot.1/default/bb/0\nlinux /vmlinuz\ninitrd /initramfs.img\n",
+        )
+        .file("/boot/bootupd-state.json", "{}")
+        .file("/boot/grub2/grubenv", "# GRUB Environment Block\nboot_success=1\nboot_counter=2\nnext_entry=0\n###")
+        .file("/usr/sbin/update-initramfs", "/boot/ostree")
+        .file(USR_CONF, "[composefs]\nenabled=yes\n[sysroot]\nreadonly=true\n");
+        let runner = FakeRunner::default().with(
+            "bootc status --json",
+            r#"{"status": {"booted": {"image": {
+                "image": {"image": "ghcr.io/x", "transport": "registry"},
+                "imageDigest": "sha256:1", "version": "44.1"}}}}"#,
+        );
+        let calls = runner.calls.clone();
+        let s = Sys::new(t.root(), Box::new(runner), false);
+
+        let want = r#"{
+  "booted": true,
+  "karg": "/ostree/boot.1/default/bb/0",
+  "physical_root": "/sysroot",
+  "stateroot": "default",
+  "booted_deployment": "/ostree/deploy/default/deploy/CSUM.1",
+  "deployments": [
+    {
+      "stateroot": "default",
+      "checksum": "CSUM",
+      "serial": 1,
+      "path": "/ostree/deploy/default/deploy/CSUM.1",
+      "booted": true,
+      "origin": "ostree-image-signed:docker://ghcr.io/x",
+      "has_etc": true
+    }
+  ],
+  "boot_loader": "loader.1",
+  "boot_links": {
+    "boot.1": "boot.1.1"
+  },
+  "entries": [
+    {
+      "file": "ostree-1.conf",
+      "title": "Bazzite",
+      "version": "1",
+      "linux": "/vmlinuz",
+      "initrd": "/initramfs.img",
+      "options": "rw ostree=/ostree/boot.1/default/bb/0",
+      "ostree": "/ostree/boot.1/default/bb/0",
+      "deployment": "/ostree/deploy/default/deploy/CSUM.1"
+    }
+  ],
+  "prepare_root": {
+    "composefs": "yes",
+    "readonly": "true",
+    "files": ["/usr/lib/ostree/prepare-root.conf"]
+  },
+  "repo": {
+    "mode": "bare",
+    "sysroot_readonly": "true",
+    "sysroot_bootloader": "none",
+    "ex_fsverity": {
+      "required": "no"
+    }
+  },
+  "bootupd_state": true,
+  "update_initramfs_ostree": true,
+  "grubenv": {
+    "boot_success": "1",
+    "boot_counter": "2",
+    "next_entry": "0"
+  },
+  "image": {
+    "image": "ghcr.io/x",
+    "transport": "registry",
+    "digest": "sha256:1",
+    "version": "44.1"
+  }
+}
+"#;
+        assert_eq!(json(&s, "/sysroot/").pretty(), csum(want));
+        assert_eq!(*calls.borrow(), ["bootc status --json"]);
+        assert_eq!(s.warnings(), Vec::<String>::new());
+    }
+
+    /// Every key but `unread` is there on a system that has none of it.
+    #[test]
+    fn a_system_without_any_of_it() {
         assert_eq!(
-            resolve(&s, "/sysroot", "/ostree/boot.1/default/bb/0").as_deref(),
-            Some(format!("/ostree/deploy/default/deploy/{c}.1").as_str())
+            json_of(&[]).compact(),
+            r#"{"booted":false,"karg":null,"physical_root":"/sysroot","stateroot":null,"booted_deployment":null,"deployments":[],"boot_loader":null,"boot_links":{},"entries":[],"prepare_root":{"composefs":null,"readonly":null,"files":[]},"repo":null,"bootupd_state":false,"update_initramfs_ostree":false,"grubenv":null,"image":null}"#
+        );
+    }
+
+    /// A physical root that is `/` itself: the paths have no `//`.
+    #[test]
+    fn the_physical_root_at_the_top() {
+        // autorewritten
+        let t = Tree::new("ostree-top");
+        t.dir(&csum("/ostree/deploy/default/deploy/CSUM.0"))
+            .dir("/ostree/repo/config");
+        let v = json(&sys(&t), "/");
+        assert_eq!(part(&v, &["physical_root"]), "\"\"");
+        assert_eq!(part(&v, &["unread"]), r#"["/ostree/repo/config"]"#);
+        assert_eq!(
+            of_deployments(&v, "path"),
+            csum(r#"["/ostree/deploy/default/deploy/CSUM.0"]"#)
+        );
+    }
+
+    #[test]
+    fn deployments_are_real_directories() {
+        // autorewritten
+        let dir = csum("/sysroot/ostree/deploy/default/deploy/CSUM");
+        let t = Tree::new("ostree-deployments");
+        t.file(
+            "/proc/cmdline",
+            csum("ostree=/ostree/deploy/default/deploy/CSUM.007"),
+        )
+        .dir(&format!("{dir}.10"))
+        .dir(&format!("{dir}.007/etc"))
+        .dir(&format!("{dir}.2"))
+        .file(&format!("{dir}.3"), "")
+        .symlink(&format!("{dir}.4"), &csum("CSUM.2"))
+        .dir("/sysroot/ostree/deploy/default/deploy/short.1")
+        .symlink("/sysroot/ostree/deploy/link", "default");
+        let v = json(&sys(&t), "/sysroot");
+        // By number, not by letter, and a stateroot that is a link as well.
+        assert_eq!(of_deployments(&v, "serial"), "[2,7,10,2,7,10]");
+        // The path has the name as it is written.
+        assert_eq!(
+            of_deployments(&v, "path"),
+            csum(
+                r#"["/ostree/deploy/default/deploy/CSUM.2","/ostree/deploy/default/deploy/CSUM.007","/ostree/deploy/default/deploy/CSUM.10","/ostree/deploy/link/deploy/CSUM.2","/ostree/deploy/link/deploy/CSUM.007","/ostree/deploy/link/deploy/CSUM.10"]"#
+            )
+        );
+        // Only the one of the stateroot that the command line names.
+        assert_eq!(
+            of_deployments(&v, "booted"),
+            "[false,true,false,false,false,false]"
         );
         assert_eq!(
-            resolve(&s, "/sysroot/", "/ostree/boot.1/default/bb/1/etc/..").as_deref(),
-            Some(format!("/ostree/deploy/default/deploy/{c}.0").as_str())
+            of_deployments(&v, "has_etc"),
+            "[false,true,false,false,true,false]"
         );
-        // An absolute link is taken from the physical root's top, not the host's.
+    }
+
+    /// What the command line leads to is said by its name alone, also where
+    /// `deployments` leaves it out (a file here); a path to anything else is
+    /// no deployment.
+    #[test]
+    fn the_booted_deployment_is_the_command_lines() {
+        // autorewritten
+        let booted = |target: &str| {
+            let t = Tree::new("ostree-booted-by");
+            t.file("/proc/cmdline", format!("ostree={target}\n"))
+                .file(&csum("/sysroot/ostree/deploy/default/deploy/CSUM.1"), "")
+                .dir("/sysroot/ostree/repo");
+            let v = json(&sys(&t), "/sysroot");
+            assert_eq!(part(&v, &["karg"]), format!("\"{target}\""));
+            assert_eq!(part(&v, &["deployments"]), "[]");
+            part(&v, &["stateroot"]) + " " + &part(&v, &["booted_deployment"])
+        };
+        let there = csum("/ostree/deploy/default/deploy/CSUM.1");
+        assert_eq!(booted(&there), format!("\"default\" \"{there}\""));
+        assert_eq!(booted("/ostree/repo"), "null null");
+        assert_eq!(booted("/nope"), "null null");
+        assert_eq!(booted(""), "null null");
+    }
+
+    #[test]
+    fn origins() {
+        // autorewritten
+        let origin = |text: &str| {
+            let deployment = csum("/sysroot/ostree/deploy/default/deploy/CSUM.0");
+            let v = json_of(&[
+                (&format!("{deployment}/usr/x"), ""),
+                (&format!("{deployment}.origin"), text),
+            ]);
+            of_deployments(&v, "origin")
+        };
+        assert_eq!(origin("[origin]\nrefspec=fedora:x\n"), r#"["fedora:x"]"#);
         assert_eq!(
-            resolve(&s, "/sysroot", "/abs/default/bb/0/etc").as_deref(),
-            Some(format!("/ostree/deploy/default/deploy/{c}.1/etc").as_str())
+            origin("[origin]\nrefspec=fedora:x\ncontainer-image-reference=docker://x\n"),
+            r#"["docker://x"]"#
         );
-        assert_eq!(resolve(&s, "/sysroot", "/ostree/boot.1/default/bb/2"), None);
-        assert_eq!(resolve(&s, "/sysroot", "/loop/x"), None);
-        assert_eq!(resolve(&s, "/sysroot", "/").as_deref(), Some("/"));
+        // An empty image is still the one that counts.
+        assert_eq!(
+            origin("[origin]\nrefspec=fedora:x\ncontainer-image-reference=\n"),
+            r#"[""]"#
+        );
+        assert_eq!(origin("[other]\nrefspec=fedora:x\n"), "[null]");
+        assert_eq!(origin(""), "[null]");
+    }
+
+    #[test]
+    fn loader_entries_by_name() {
+        // autorewritten
+        let t = Tree::new("ostree-entries");
+        t.dir("/sysroot/ostree/deploy")
+            .file("/boot/loader/entries/b10.conf", "")
+            // The first line of a key counts, parted by any white space; a
+            // key alone is there, an unknown or commented one isn't.
+            .file(
+                "/boot/loader/entries/b2.conf",
+                "# title no\n\n title\t Two  words \ntitle x\nversion\nTITLE x\noptions ostree=/ostree/deploy\noptions ostree=/x\n",
+            )
+            .file("/boot/loader/entries/b3.conf", "options ro ostree=\n")
+            .file("/boot/loader/entries/c.CONF", "")
+            .file("/boot/loader/entries/c.conf.bak", "")
+            // One that can't be read.
+            .dir("/boot/loader/entries/c.conf")
+            // The physical root's /boot isn't looked at.
+            .file("/sysroot/boot/loader/entries/d.conf", "");
+        let v = json(&sys(&t), "/sysroot");
+        assert_eq!(
+            v.arr_at(&["entries"])
+                .iter()
+                .map(Value::compact)
+                .collect::<Vec<_>>(),
+            [
+                r#"{"file":"b2.conf","title":"Two  words","version":"","linux":null,"initrd":null,"options":"ostree=/ostree/deploy","ostree":"/ostree/deploy","deployment":null}"#,
+                r#"{"file":"b3.conf","title":null,"version":null,"linux":null,"initrd":null,"options":"ro ostree=","ostree":"","deployment":null}"#,
+                r#"{"file":"b10.conf","title":null,"version":null,"linux":null,"initrd":null,"options":null,"ostree":null,"deployment":null}"#,
+            ]
+        );
+        // A real directory in the loader link's place.
+        assert_eq!(part(&v, &["boot_loader"]), "null");
+    }
+
+    #[test]
+    fn boot_links_are_links() {
+        // autorewritten
+        let t = Tree::new("ostree-boot-links");
+        t.symlink("/sysroot/ostree/boot.1", "boot.1.0")
+            .symlink("/sysroot/ostree/boot.0", "/dangling/")
+            .symlink("/sysroot/ostree/bootx", "boot.1")
+            .dir("/sysroot/ostree/boot.1.0")
+            .symlink("/boot/bootupd-state.json", "nowhere");
+        let v = json(&sys(&t), "/sysroot");
+        assert_eq!(
+            part(&v, &["boot_links"]),
+            r#"{"boot.0":"/dangling/","boot.1":"boot.1.0"}"#
+        );
+        assert_eq!(part(&v, &["bootupd_state"]), "false");
     }
 
     /// /etc's prepare-root.conf replaces /usr/lib's whole, as ostree's
     /// `GKeyFile` loading does: no key falls back to /usr/lib's.
     #[test]
     fn prepare_root_last_file_wins() {
-        let pr = |usr: Option<&str>, etc: Option<&str>| {
-            let t = Tree::new("ostree-prepare-root");
-            t.dir("/sysroot/ostree");
-            if let Some(u) = usr {
-                t.file("/usr/lib/ostree/prepare-root.conf", u);
-            }
-            if let Some(e) = etc {
-                t.file("/etc/ostree/prepare-root.conf", e);
-            }
-            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-            let v = json(&s, "/sysroot");
-            let g = |k: &str| {
-                v.at(&["prepare_root", k])
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            };
+        // autorewritten
+        let yes = "[composefs]\nenabled=yes\n[sysroot]\nreadonly=true\n";
+        let verity = "[composefs]\nenabled=verity\n";
+        let signed = "[composefs]\nenabled=signed\n";
+        let readonly = "[sysroot]\nreadonly=true\n";
+        let (usr, etc) = ([USR_CONF].as_slice(), [ETC_CONF].as_slice());
+        let both = [USR_CONF, ETC_CONF];
+        for (files, want, read) in [
+            (vec![(USR_CONF, yes)], [Some("yes"), Some("true")], usr),
+            (vec![(ETC_CONF, yes)], [Some("yes"), Some("true")], etc),
             (
-                g("composefs"),
-                g("readonly"),
-                v.at(&["prepare_root", "files"])
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len),
-            )
-        };
-        let o = |s: &str| Some(s.to_string());
-        assert_eq!(
-            pr(
-                Some("[composefs]\nenabled=yes\n[sysroot]\nreadonly=true\n"),
-                None
+                vec![(USR_CONF, yes), (ETC_CONF, verity)],
+                [Some("verity"), None],
+                &both,
             ),
-            (o("yes"), o("true"), 1)
-        );
-        assert_eq!(
-            pr(
-                Some("[composefs]\nenabled=yes\n[sysroot]\nreadonly=true\n"),
-                Some("[composefs]\nenabled=verity\n")
+            (
+                vec![(USR_CONF, verity), (ETC_CONF, readonly)],
+                [None, Some("true")],
+                &both,
             ),
-            (o("verity"), None, 2)
-        );
-        assert_eq!(
-            pr(
-                Some("[composefs]\nenabled=verity\n"),
-                Some("[sysroot]\nreadonly=true\n")
+            (
+                vec![(USR_CONF, signed), (ETC_CONF, "")],
+                [None, None],
+                &both,
             ),
-            (None, o("true"), 2)
-        );
-        assert_eq!(
-            pr(Some("[composefs]\nenabled=signed\n"), Some("")),
-            (None, None, 2)
-        );
-        assert_eq!(pr(None, None), (None, None, 0));
+            (vec![], [None, None], &[]),
+        ] {
+            let want = Obj::new()
+                .set("composefs", want[0])
+                .set("readonly", want[1])
+                .set("files", read.to_vec())
+                .build();
+            let got = part(&json_of(&files), &["prepare_root"]);
+            assert_eq!(got, want.compact(), "{files:?}");
+        }
     }
 
     /// A config that is there and can't be read (a directory in its place)
@@ -626,54 +1046,97 @@ mod tests {
     /// load.  /usr/lib's is no matter where /etc's, which replaces it, reads.
     #[test]
     fn unread_configs_are_said() {
-        const USR: &str = "/usr/lib/ostree/prepare-root.conf";
-        const ETC: &str = "/etc/ostree/prepare-root.conf";
-        const REPO: &str = "/sysroot/ostree/repo/config";
+        // autorewritten
+        // The `unread` and `prepare_root` of a system of FILES, with a
+        // directory in the place of each of DIRS.
         let look = |files: &[(&str, &str)], dirs: &[&str]| {
             let t = Tree::new("ostree-unread");
             t.dir("/sysroot/ostree");
-            for (p, c) in files {
-                t.file(p, c);
+            for (path, text) in files {
+                t.file(path, text);
             }
-            for d in dirs {
-                t.dir(d);
+            for path in dirs {
+                t.dir(path);
             }
-            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let s = sys(&t);
             let v = json(&s, "/sysroot");
             let unread: Vec<String> = v
-                .get("unread")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(str::to_string))
+                .arr_at(&["unread"])
+                .iter()
+                .filter_map(|f| f.as_str().map(str::to_string))
                 .collect();
-            let w = s.warnings();
-            assert_eq!(w.len(), unread.len(), "{w:?}");
-            for (w, f) in w.iter().zip(&unread) {
-                assert!(
-                    w.starts_with(&format!("ostree: {f} can't be read (")),
-                    "{w}"
-                );
-            }
-            (v, unread)
+            assert_eq!(v.get("unread").is_none(), unread.is_empty());
+            let said = unread.iter().map(|f| {
+                let why = s.read_or_why(f).expect_err("it can be read");
+                format!("ostree: {f} can't be read ({why}), so whether it asks for fs-verity, which the archiver doesn't keep, can't be told: if it does, the restored system won't boot, or ostree won't take its restored objects")
+            });
+            assert_eq!(s.warnings(), said.collect::<Vec<_>>());
+            assert_eq!(part(&v, &["repo"]), "null");
+            (unread, part(&v, &["prepare_root"]))
         };
-        let yes = "[composefs]\nenabled=yes\n";
-        let (v, unread) = look(&[(USR, yes)], &[ETC, REPO]);
-        assert_eq!(unread, [ETC, REPO]);
+        let none = r#"{"composefs":null,"readonly":null,"files":[]}"#;
+        let yes = "[composefs]\nenabled=yes\n[sysroot]\nreadonly=true\n";
+        assert_eq!(look(&[], &[]), (vec![], none.to_string()));
+        assert_eq!(look(&[], &[USR_CONF]).0, [USR_CONF]);
+        assert_eq!(look(&[], &[REPO_CONF]).0, [REPO_CONF]);
+        // Of the two only /etc's, which would have counted.
+        assert_eq!(look(&[], &[USR_CONF, ETC_CONF]).0, [ETC_CONF]);
+        assert_eq!(look(&[(ETC_CONF, yes)], &[USR_CONF]).0, [""; 0]);
+
         // /usr/lib's isn't what counts.
-        assert_eq!(v.at(&["prepare_root", "composefs"]), Some(&Value::Null));
+        let (unread, prepare) = look(&[(USR_CONF, yes)], &[ETC_CONF, REPO_CONF]);
+        assert_eq!(unread, [ETC_CONF, REPO_CONF]);
+        assert_eq!(prepare, none.replace("[]", &format!("[\"{USR_CONF}\"]")));
         // But one that asks for fs-verity still does, for load to refuse.
-        for m in ["verity", "signed"] {
-            let usr = format!("[composefs]\nenabled={m}\n");
-            let (v, unread) = look(&[(USR, usr.as_str())], &[ETC]);
-            assert_eq!(unread, [ETC]);
-            let got = v.at(&["prepare_root", "composefs"]);
-            assert_eq!(got.and_then(Value::as_str), Some(m));
+        for mode in ["verity", "signed"] {
+            let (unread, prepare) = look(&[(USR_CONF, &yes.replace("yes", mode))], &[ETC_CONF]);
+            assert_eq!(unread, [ETC_CONF]);
+            assert_eq!(
+                prepare,
+                format!(r#"{{"composefs":"{mode}","readonly":"true","files":["{USR_CONF}"]}}"#)
+            );
         }
-        assert_eq!(look(&[(ETC, yes)], &[USR]).1, Vec::<String>::new());
-        assert_eq!(look(&[], &[USR]).1, [USR]);
-        let (v, unread) = look(&[], &[]);
-        assert_eq!((v.get("unread"), unread.len()), (None, 0));
+    }
+
+    #[test]
+    fn the_repositorys_fs_verity() {
+        // autorewritten
+        let fsverity = |text: &str| part(&json_of(&[(REPO_CONF, text)]), &["repo", "ex_fsverity"]);
+        // Every key, each at its first place with its last value.
+        assert_eq!(
+            fsverity(
+                "[ex-fsverity]\nrequired=yes\nopportunistic=1\n[core]\nmode=bare\n[ex-fsverity]\nrequired=no\n"
+            ),
+            r#"{"required":"no","opportunistic":"1"}"#
+        );
+        // A section with nothing in it is none.
+        assert_eq!(
+            fsverity("[ex-fsverity]\n[ex-integrity]\nfsverity=yes\n"),
+            "null"
+        );
+        assert_eq!(fsverity(""), "null");
+    }
+
+    #[test]
+    fn the_first_grubenv_that_reads() {
+        // autorewritten
+        const FEDORA: &str = "/boot/grub2/grubenv";
+        const OTHERS: &str = "/boot/grub/grubenv";
+        let grubenv = |t: &Tree| part(&json(&sys(t), "/sysroot"), &["grubenv"]);
+        // The first line of a variable counts, its value as it stands.
+        let t = Tree::new("ostree-grubenv");
+        t.file(OTHERS, "boot_success= 1 \nboot_success=0\nnext_entry=a=b\n");
+        let others = r#"{"boot_success":" 1 ","boot_counter":null,"next_entry":"a=b"}"#;
+        assert_eq!(grubenv(&t), others);
+        t.dir(FEDORA);
+        assert_eq!(grubenv(&t), others);
+        // An empty one reads too.
+        let t = Tree::new("ostree-grubenv-empty");
+        t.file(FEDORA, "").file(OTHERS, "boot_success=1\n");
+        assert_eq!(
+            grubenv(&t),
+            r#"{"boot_success":null,"boot_counter":null,"next_entry":null}"#
+        );
     }
 
     /// openKylin's update-initramfs writes under /boot/ostree (bs1-luks's
@@ -681,110 +1144,201 @@ mod tests {
     /// desktops) or none isn't that.
     #[test]
     fn update_initramfs_ostree_by_its_text() {
-        let has = |files: &[(&str, &str)]| {
-            let t = Tree::new("ostree-update-initramfs");
-            for (p, x) in files {
-                t.file(p, x);
-            }
-            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-            (
-                update_initramfs_ostree(&s),
-                json(&s, "/sysroot").get("update_initramfs_ostree").cloned(),
-            )
-        };
+        // autorewritten
+        const USR: &str = "/usr/sbin/update-initramfs";
+        const SBIN: &str = "/sbin/update-initramfs";
         let kylin = "#!/bin/sh\nif [ -e /etc/ostree-release ] && [ -d /boot/ostree ]; then\n\tBOOTDIR=\"/boot/ostree/${osname}-${bootcsum}\"\nfi\n";
         let debian = "#!/bin/sh\nBOOTDIR=/boot\n";
-        assert_eq!(
-            has(&[("/usr/sbin/update-initramfs", kylin)]),
-            (true, Some(Value::Bool(true)))
-        );
-        assert!(has(&[("/sbin/update-initramfs", kylin)]).0);
-        assert_eq!(
-            has(&[("/usr/sbin/update-initramfs", debian)]),
-            (false, Some(Value::Bool(false)))
-        );
-        assert!(!has(&[("/usr/bin/dracut", "x")]).0);
-        assert!(!has(&[]).0);
+        for (files, want) in [
+            (vec![(USR, kylin)], true),
+            (vec![(SBIN, kylin)], true),
+            (vec![(USR, debian)], false),
+            // The first that reads decides.
+            (vec![(USR, debian), (SBIN, kylin)], false),
+            (vec![("/usr/bin/dracut", "x")], false),
+            (vec![], false),
+        ] {
+            let t = Tree::new("ostree-update-initramfs");
+            for (path, text) in &files {
+                t.file(path, text);
+            }
+            let s = sys(&t);
+            assert_eq!(update_initramfs_ostree(&s), want, "{files:?}");
+            assert_eq!(
+                json(&s, "/sysroot").get_bool("update_initramfs_ostree"),
+                Some(want)
+            );
+        }
+    }
+
+    #[test]
+    fn the_image_as_bootc_has_it() {
+        // autorewritten
+        let image = |answer: &str| {
+            let t = Tree::new("ostree-bootc");
+            let runner = FakeRunner::default().with("bootc status --json", answer);
+            let s = Sys::new(t.root(), Box::new(runner), false);
+            part(&json(&s, "/sysroot"), &["image"])
+        };
+        let nulls = r#"{"image":null,"transport":null,"digest":null,"version":null}"#;
+        // No image: not booted from one, or an answer that isn't JSON.
+        for answer in ["", "bootc: no", "{}", r#"{"status": {"booted": null}}"#] {
+            assert_eq!(image(answer), "null", "{answer}");
+        }
+        // One that bootc says nothing of, or not in text.
+        for said in ["null", "[]", r#"{"image": "x", "version": 45}"#] {
+            let answer = format!(r#"{{"status": {{"booted": {{"image": {said}}}}}}}"#);
+            assert_eq!(image(&answer), nulls, "{said}");
+        }
+    }
+
+    #[test]
+    fn ostree_by_its_own_signs() {
+        // autorewritten
+        const OTHER: &str = "26 1 253:1 / / rw - ext4 /dev/vda1 rw\n";
+        let detected = |mounts: &str, cmdline: &str| {
+            let t = Tree::new("ostree-detect");
+            t.file("/proc/cmdline", cmdline);
+            detect(&sys(&t), &crate::mounts::parse_mountinfo(mounts))
+        };
+        assert!(detected(OTHER, "ro ostree=/x\n"));
+        assert!(detected(OTHER, "ostree=\n"));
+        assert!(!detected(OTHER, "ro\n"));
+        // `/` itself, an overlay, and named `composefs` alone; one that
+        // another mount covers still counts.
+        let mount =
+            |at: &str, fs: &str, source: &str| format!("51 1 0:42 / {at} ro - {fs} {source} ro\n");
+        assert!(detected(&mount("/", "overlay", "composefs"), ""));
+        assert!(detected(&(mount("/", "overlay", "composefs") + OTHER), ""));
+        assert!(!detected(&mount("/mnt", "overlay", "composefs"), ""));
+        assert!(!detected(&mount("/", "ext4", "composefs"), ""));
+        assert!(!detected(&mount("/", "overlay", "composefs:eb3d"), ""));
+
+        // ostree-prepare-root's file, whatever it is.
+        let t = Tree::new("ostree-detect-file");
+        assert!(!detect(&sys(&t), &[]));
+        t.symlink("/run/ostree-booted", "nowhere");
+        assert!(detect(&sys(&t), &[]));
+    }
+
+    // The mounts and command lines are those P1 read on 2026-12-26
+    // (docs/design/bazzite45-aurora.md), the digests cut short: Aurora on
+    // bootc's composefs backend and on ostree, and an ordinary system.
+    const BACKEND: &str = "52 1 0:41 / / ro,relatime shared:1 - overlay composefs:eb3dbd8fa996 ro,seclabel,lowerdir=/proc/self/fd/5::/proc/self/fd/6,redirect_dir=on,metacopy=on,verity=require\n48 52 0:37 / /sysroot ro,relatime shared:2 - btrfs /dev/vda3 rw,seclabel,subvolid=5,subvol=/\n";
+    const BACKEND_ARGS: &str = "BOOT_IMAGE=(hd0,gpt3)/boot/bootc_composefs-eb3dbd8fa996/vmlinuz root=UUID=c29830c6 rw composefs.digest=v1-sha512-12:eb3dbd8fa996 quiet rhgb\n";
+    const OSTREE: &str = "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,seclabel,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on\n52 51 0:37 /root /sysroot ro,relatime shared:3 - btrfs /dev/vda3 rw,seclabel,subvolid=258,subvol=/root\n";
+    const OSTREE_ARGS: &str = "BOOT_IMAGE=(hd0,gpt2)/boot/ostree/default-ff150f8c/vmlinuz-7.3.9-300.fc45.x86_64 ostree=/ostree/boot.0/default/ff150f8c/0 root=UUID=d1d4fb06 rootflags=subvol=root rw quiet rhgb\n";
+    const EXT4: &str = "26 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n";
+    const EXT4_ARGS: &str = "BOOT_IMAGE=/boot/vmlinuz-6.12 root=UUID=x ro quiet\n";
+
+    const BY_MOUNT: &str = "its / is mounted from a composefs image by digest";
+    const BY_CMDLINE: &str =
+        "its kernel command line has composefs= or composefs.digest=, and no ostree=";
+
+    const AURORA: &str = "Aurora (Version: 45.20261222.1) (ID=aurora, VERSION_ID=45)";
+
+    /// The whole refusal, by the system's NAME and the SIGN.
+    fn refusal(name: &str, sign: &str) -> String {
+        format!(
+            "this is {name}, installed with bootc's own composefs backend and not with ostree ({sign}), and bko-holt dump doesn't support that backend: it can require fs-verity on the system's files, which a backup doesn't keep, so the restored system may not start"
+        )
+    }
+
+    /// `composefs_backend` in S, with these MOUNTS and this os-release.
+    fn asked(s: &Sys, mounts: &str, os: &str) -> Option<String> {
+        let mounts = crate::mounts::parse_mountinfo(mounts);
+        composefs_backend(s, &mounts, Some(&crate::osrel::parse(os)))
+    }
+
+    /// `asked` of a running system: its kernel command line is ARGS, and
+    /// BOOTED says whether it has /run/ostree-booted.
+    fn refused(mounts: &str, args: &str, booted: bool, os: &str) -> Option<String> {
+        let t = Tree::new("ostree-composefs-backend");
+        t.file("/proc/cmdline", args);
+        if booted {
+            t.file("/run/ostree-booted", "");
+        }
+        asked(&sys(&t), mounts, os)
     }
 
     /// bootc's composefs backend is refused by either of its signs and
-    /// whatever the os-release; no ostree system is, nor an ordinary one.
-    /// The mounts and command lines are those P1 read on 2026-12-26
-    /// (docs/design/bazzite45-aurora.md), the digests cut short.
+    /// whatever the os-release.
     #[test]
     fn composefs_backend_by_its_signs() {
-        const BACKEND: &str = "52 1 0:41 / / ro,relatime shared:1 - overlay composefs:eb3dbd8fa996 ro,seclabel,lowerdir=/proc/self/fd/5::/proc/self/fd/6,redirect_dir=on,metacopy=on,verity=require\n48 52 0:37 / /sysroot ro,relatime shared:2 - btrfs /dev/vda3 rw,seclabel,subvolid=5,subvol=/\n";
-        const BACKEND_ARGS: &str = "BOOT_IMAGE=(hd0,gpt3)/boot/bootc_composefs-eb3dbd8fa996/vmlinuz root=UUID=c29830c6 rw composefs.digest=v1-sha512-12:eb3dbd8fa996 quiet rhgb\n";
-        const OSTREE: &str = "51 1 0:42 / / ro,relatime shared:1 - overlay composefs ro,seclabel,lowerdir+=/run/ostree/.private/cfsroot-lower,datadir+=/sysroot/ostree/repo/objects,redirect_dir=on,metacopy=on\n52 51 0:37 /root /sysroot ro,relatime shared:3 - btrfs /dev/vda3 rw,seclabel,subvolid=258,subvol=/root\n";
-        const OSTREE_ARGS: &str = "BOOT_IMAGE=(hd0,gpt2)/boot/ostree/default-ff150f8c/vmlinuz-7.3.9-300.fc45.x86_64 ostree=/ostree/boot.0/default/ff150f8c/0 root=UUID=d1d4fb06 rootflags=subvol=root rw quiet rhgb\n";
-        const EXT4: &str = "26 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n";
-        const EXT4_ARGS: &str = "BOOT_IMAGE=/boot/vmlinuz-6.12 root=UUID=x ro quiet\n";
-        let refused = |mounts: &str, args: &str, booted: bool, os: &str| {
-            let t = Tree::new("ostree-composefs-backend");
-            t.file("/proc/cmdline", args);
-            if booted {
-                t.file("/run/ostree-booted", "");
-            }
-            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-            composefs_backend(
-                &s,
-                &crate::mounts::parse_mountinfo(mounts),
-                Some(&crate::osrel::parse(os)),
-            )
-        };
-        let aurora = crate::osrel::tests::AURORA45;
-        assert_eq!(
-            refused(BACKEND, BACKEND_ARGS, false, aurora).as_deref(),
-            Some(
-                "this is Aurora (Version: 45.20261222.1) (ID=aurora, VERSION_ID=45), installed with bootc's own composefs backend and not with ostree (its / is mounted from a composefs image by digest), and bko-holt dump doesn't support that backend: it can require fs-verity on the system's files, which a backup doesn't keep, so the restored system may not start"
-            )
-        );
-        // Whatever the ID, one that isn't supported or none at all too.
-        for os in [
-            "ID=bazzite\nVERSION_ID=44\n",
-            "ID=bluefin\nVERSION_ID=45\n",
-            "",
-        ] {
-            assert!(refused(BACKEND, BACKEND_ARGS, false, os).is_some(), "{os}");
-        }
-        // Each sign alone: `/` (its transient form as well), and the
-        // command line's two words.
-        assert!(refused(BACKEND, EXT4_ARGS, false, aurora).is_some());
+        // autorewritten
+        // Each sign alone: `/` (its transient form as well, and one that
+        // another mount covers), whatever else says ostree, and the command
+        // line's two words.
+        let covered = format!("{BACKEND}{EXT4}");
         let transient = BACKEND.replace("composefs:", "transient:composefs=");
-        assert!(
-            refused(&transient, EXT4_ARGS, false, aurora)
-                .is_some_and(|e| e.contains("(its / is mounted from a composefs image by digest)"))
-        );
+        for (mounts, args, booted) in [
+            (BACKEND, BACKEND_ARGS, false),
+            (BACKEND, EXT4_ARGS, false),
+            (BACKEND, OSTREE_ARGS, true),
+            (covered.as_str(), EXT4_ARGS, false),
+            (transient.as_str(), EXT4_ARGS, false),
+        ] {
+            assert_eq!(
+                refused(mounts, args, booted, AURORA45),
+                Some(refusal(AURORA, BY_MOUNT)),
+                "{mounts} {args}"
+            );
+        }
         for word in [
             "composefs.digest=v1-sha512-12:eb3d",
             "composefs=eb3d",
             "composefs=?eb3d",
+            "composefs=",
         ] {
-            let e = refused(EXT4, &format!("root=UUID=x rw {word}\n"), false, aurora);
-            assert!(
-                e.as_deref().is_some_and(|e| e.contains(
-                    "(its kernel command line has composefs= or composefs.digest=, and no ostree=)"
-                )),
-                "{word}: {e:?}"
+            assert_eq!(
+                refused(EXT4, &format!("root=UUID=x rw {word}\n"), false, AURORA45),
+                Some(refusal(AURORA, BY_CMDLINE)),
+                "{word}"
             );
         }
+
+        // Whatever the os-release, one that isn't supported or none at all
+        // too; a system without a name is still told.
+        for (os, name) in [
+            (
+                "PRETTY_NAME=\" Bazzite \"\nID=bazzite\nVERSION_ID=44\n",
+                "Bazzite (ID=bazzite, VERSION_ID=44)",
+            ),
+            (
+                "PRETTY_NAME=\" \"\nID=bluefin\n",
+                "a system (ID=bluefin, VERSION_ID=)",
+            ),
+            ("", "a system (ID=, VERSION_ID=)"),
+        ] {
+            assert_eq!(
+                refused(BACKEND, BACKEND_ARGS, false, os),
+                Some(refusal(name, BY_MOUNT))
+            );
+        }
+        let t = Tree::new("ostree-composefs-backend-no-os");
+        assert_eq!(
+            composefs_backend(&sys(&t), &crate::mounts::parse_mountinfo(BACKEND), None),
+            Some(refusal("a system (ID=, VERSION_ID=)", BY_MOUNT))
+        );
+
         // In an opened source the command line is the host's: it says
         // nothing, and `/` still does.
-        let t = Tree::new("ostree-composefs-backend-source");
         t.file("/proc/cmdline", BACKEND_ARGS);
-        let off = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(Some(
-            crate::sys::SourceChroot {
-                altroot: "/mnt/bko-src".into(),
-                ..Default::default()
-            },
-        ));
-        let opened = |mounts: &str| {
-            let os = crate::osrel::parse(aurora);
-            composefs_backend(&off, &crate::mounts::parse_mountinfo(mounts), Some(&os))
-        };
-        assert_eq!(opened(EXT4), None);
-        assert!(opened(BACKEND).is_some());
+        let opened = sys(&t).with_source(Some(crate::sys::SourceChroot {
+            altroot: "/mnt/bko-src".into(),
+            ..Default::default()
+        }));
+        assert_eq!(asked(&opened, EXT4, AURORA45), None);
+        assert_eq!(
+            asked(&opened, BACKEND, AURORA45),
+            Some(refusal(AURORA, BY_MOUNT))
+        );
+    }
 
+    /// No ostree system is refused, nor an ordinary one.
+    #[test]
+    fn composefs_backend_is_neither_ostree_nor_ordinary() {
+        // autorewritten
         // ostree, whichever of its own signs is there; a composefs word
         // beside one of them says nothing.
         for (mounts, args, booted) in [
@@ -796,7 +1350,7 @@ mod tests {
             (EXT4, "root=UUID=x ostree=auto composefs=x\n", false),
             (EXT4, BACKEND_ARGS, true),
         ] {
-            assert_eq!(refused(mounts, args, booted, aurora), None, "{args}");
+            assert_eq!(refused(mounts, args, booted, AURORA45), None, "{args}");
         }
         // Ordinary systems, one with an overlay for `/`; words that only
         // look like the backend's; and a composefs mounted elsewhere.
@@ -808,7 +1362,7 @@ mod tests {
             (elsewhere.as_str(), EXT4_ARGS),
             (
                 EXT4,
-                "root=UUID=x ostree.prepare-root.composefs=0 x.composefs=1 composefs\n",
+                "root=UUID=x ostree.prepare-root.composefs=0 x.composefs=1 composefs composefs.digest\n",
             ),
         ] {
             assert_eq!(

@@ -1013,7 +1013,8 @@ pub struct Status {
     /// under the target), or status doesn't say: Start again closes
     /// first (J14).
     pub open: bool,
-    /// Each thing open, by its name or path; None when status doesn't say.
+    /// Each thing open, as its kind and its JSON (`mounted "/mnt"`); None when
+    /// status doesn't say.
     pub open_what: Option<Vec<String>>,
     /// The targets whose table or file systems are the layout's (`ours`).
     pub ours: Vec<String>,
@@ -1065,23 +1066,23 @@ impl Status {
     }
 
     /// Go on makes the file systems anew, so no file copied before is left
-    /// on them.
+    /// on them.  It begins with `next` where a bko-holt before RT10o lists no
+    /// stages.
     pub fn makes_anew(&self) -> bool {
-        self.resume_stages
-            .first()
-            .or(self.next.as_ref())
-            .is_some_and(|x| ["partition", "assemble", "format"].contains(&x.as_str()))
+        let first = self.resume_stages.first().or(self.next.as_ref());
+        first.is_some_and(|stage| makes_or_wipes(stage))
     }
 
     /// Go on opens first: an earlier session's work, after a reboot (J14).
     pub fn opens(&self) -> bool {
-        self.resume_stages.first().is_some_and(|x| x == "open")
+        self.resume_stages
+            .first()
+            .is_some_and(|stage| stage == "open")
     }
 
     /// And none of its runs wipes a disk or makes anything on one.
     pub fn only_opens(&self) -> bool {
-        let makes = |x: &String| ["partition", "assemble", "format"].contains(&x.as_str());
-        self.opens() && !self.resume_stages.iter().any(makes)
+        self.opens() && !self.resume_stages.iter().any(|stage| makes_or_wipes(stage))
     }
 
     /// A stage is done only when status says `done` (any other word,
@@ -1093,129 +1094,95 @@ impl Status {
     }
 }
 
+/// Whether this stage wipes a disk or makes anything on one.
+fn makes_or_wipes(stage: &str) -> bool {
+    ["partition", "assemble", "format"].contains(&stage)
+}
+
+/// The status document, once it is one this reads.
 pub fn read_status(v: &Value) -> Result<Status, String> {
+    // autorewritten
     if v.get_u64("schema") != Some(STATUS_SCHEMA) {
         return Err(format!(
             "a status of schema {:?}",
             v.get("schema").map(Value::compact)
         ));
     }
-    let resume_stages: Vec<String> = v
-        .arr_at(&["resume", "stages"])
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+    // One that is missing says nothing.
+    let part = |k| v.get(k).unwrap_or(&Value::Null);
+    let (marks, resume) = (part("marks"), part("resume"));
+
+    // Fail closed: Go on only when bko-holt says it is safe.
+    let mut go_on = resume.get_bool("go_on") == Some(true);
+    let mut why_not = strs(resume, "why");
+    let mut resume_stages = strs(resume, "stages");
     // Fail closed: a stage this doesn't run is no Go on.
-    let unknown: Vec<&String> = resume_stages
-        .iter()
-        .filter(|x| !GO_ON_STAGES.contains(&x.as_str()))
-        .collect();
-    let mut why_not: Vec<String> = v
-        .at(&["resume", "why"])
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(x) = unknown.first() {
+    let unknown = |stage: &&String| !GO_ON_STAGES.contains(&stage.as_str());
+    if let Some(x) = resume_stages.iter().find(unknown) {
         why_not.push(format!(
             "bko-holt's Go on runs a stage this bko-rescue doesn't know ({x})"
         ));
+        go_on = false;
+        resume_stages.clear();
     }
-    Ok(Status {
-        stages: v
-            .arr_at(&["stages"])
+
+    // The targets that say each of these flags, in just that way.
+    let targets = |flags: &[(&str, bool)]| -> Vec<String> {
+        v.arr_at(&["targets"])
             .iter()
-            .map(|r| StageRow {
-                name: st(r, "name").unwrap_or_default(),
-                state: st(r, "state").unwrap_or_default(),
-                why: st(r, "why").unwrap_or_default(),
-            })
-            .collect(),
+            .filter(|t| flags.iter().all(|&(k, is)| t.get_bool(k) == Some(is)))
+            .filter_map(|t| st(t, "node"))
+            .collect()
+    };
+    let open_what = open_things(v);
+    Ok(Status {
+        stages: v.arr_at(&["stages"]).iter().map(stage_row).collect(),
         // A stage this doesn't know is no stage to run.
         next: st(v, "next").filter(|n| STAGES.contains(&n.as_str())),
         all_done: v.get_bool("all_done") == Some(true),
-        partitioned: v
-            .at(&["marks", "partitioned"])
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-        restore_started: v.at(&["marks", "restore_started"]).and_then(Value::as_bool) == Some(true),
-        restore_complete: v
-            .at(&["marks", "restore_complete"])
-            .and_then(Value::as_bool)
-            == Some(true),
-        booted: v.at(&["marks", "boot"]).and_then(Value::as_bool) == Some(true),
-        snapshot: v
-            .at(&["marks", "snapshot"])
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        recorded: v
-            .arr_at(&["targets"])
-            .iter()
-            .filter(|t| t.get_bool("recorded") == Some(true))
-            .filter_map(|t| st(t, "node"))
-            .collect(),
-        // Fail closed: Go on only when bko-holt says it is safe.
-        go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true)
-            && unknown.is_empty(),
+        partitioned: strs(marks, "partitioned"),
+        restore_started: marks.get_bool("restore_started") == Some(true),
+        restore_complete: marks.get_bool("restore_complete") == Some(true),
+        booted: marks.get_bool("boot") == Some(true),
+        snapshot: st(marks, "snapshot"),
+        recorded: targets(&[("recorded", true)]),
+        go_on,
         why_not,
-        resume_stages: if unknown.is_empty() {
-            resume_stages.clone()
-        } else {
-            Vec::new()
-        },
-        earlier: v
-            .arr_at(&["targets"])
-            .iter()
-            // Fail closed: only a disk bko-holt says open may take (`resumable`:
-            // known to be another disk than the source's own); a bko-holt
-            // that doesn't say gives none.
-            .filter(|t| {
-                t.get_bool("ours") == Some(true)
-                    && t.get_bool("same_identity") == Some(false)
-                    && t.get_bool("recorded") == Some(false)
-                    && t.get_bool("resumable") == Some(true)
-            })
-            .filter_map(|t| st(t, "node"))
-            .collect(),
+        resume_stages,
+        // Fail closed: only a disk bko-holt says open may take (`resumable`:
+        // known to be another disk than the source's own); a bko-holt
+        // that doesn't say gives none.
+        earlier: targets(&[
+            ("ours", true),
+            ("same_identity", false),
+            ("recorded", false),
+            ("resumable", true),
+        ]),
         // Fail closed: what isn't said is taken as open.
-        open: v.get("open").is_none_or(|o| {
-            ["containers", "pools", "mounted"].iter().any(|k| {
-                o.get(k)
-                    .and_then(Value::as_array)
-                    .is_none_or(|a| !a.is_empty())
-            })
-        }),
-        open_what: v.get("open").and_then(|o| {
-            let mut all = Vec::new();
-            for k in ["containers", "pools", "mounted"] {
-                all.extend(
-                    o.get(k)?
-                        .as_array()?
-                        .iter()
-                        .map(|x| format!("{k} {}", x.compact())),
-                );
-            }
-            Some(all)
-        }),
-        ours: v
-            .arr_at(&["targets"])
-            .iter()
-            .filter(|t| t.get_bool("ours") == Some(true))
-            .filter_map(|t| st(t, "node"))
-            .collect(),
+        open: open_what.as_ref().is_none_or(|all| !all.is_empty()),
+        open_what,
+        ours: targets(&[("ours", true)]),
         problems: v.arr_at(&["problems"]).iter().map(problem).collect(),
     })
+}
+
+fn stage_row(r: &Value) -> StageRow {
+    StageRow {
+        name: st(r, "name").unwrap_or_default(),
+        state: st(r, "state").unwrap_or_default(),
+        why: st(r, "why").unwrap_or_default(),
+    }
+}
+
+/// `Status::open_what`: None unless status lists all three kinds.
+fn open_things(status: &Value) -> Option<Vec<String>> {
+    let open = status.get("open")?;
+    let mut all = Vec::new();
+    for kind in ["containers", "pools", "mounted"] {
+        let things = open.get_arr(kind)?;
+        all.extend(things.iter().map(|x| format!("{kind} {}", x.compact())));
+    }
+    Some(all)
 }
 
 #[cfg(test)]

@@ -885,8 +885,10 @@ Size: 1000.20GB <1000204886016 bytes>\n";
     }
 
     /// What can't be read is said, in the order it is asked for, and the
-    /// rest is dumped.  A sector that only the ESP's image has to have
-    /// isn't in the warnings: the slice says it (`esp_image_error`).
+    /// rest is dumped.  For a sector that only the ESP's image has to have,
+    /// the disk has no warning of its own: the slice says it
+    /// (`esp_image_error`), and the dump's warning of the partition
+    /// (`bootarea::warn`) isn't among those looked at here.
     #[test]
     fn unreadable_files_and_disks_are_said() {
         // autorewritten

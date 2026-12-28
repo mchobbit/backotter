@@ -140,8 +140,8 @@ fn a_bind_of_a_disk_that_is_mounted_whole_is_no_matter() {
 }
 
 /// Of a btrfs, a subvolume of which only a directory was mounted; not one that
-/// a mount of its own or of what it is in shows, nor one mounted nowhere, which
-/// a note says is made empty.
+/// a mount of its own or of what it is in shows.  (@old, mounted nowhere, is
+/// refused with it: `in_place_a_subvolume_mounted_nowhere_is_refused`.)
 #[test]
 fn a_btrfs_subvolume_with_only_a_bind_of_it_mounted_is_refused() {
     let sv = |id: u32, sv: &str, dir: &str, at: &str| {
@@ -150,18 +150,20 @@ fn a_btrfs_subvolume_with_only_a_bind_of_it_mounted_is_refused() {
         )
     };
     let part = sv(41, "@media", "/films", "/mnt/films");
+    let old = sv(40, "@old", "", "/mnt/old");
     for (mounts, refused) in [
-        (vec![part.clone()], true),
+        (vec![part.clone(), old.clone()], true),
         (
-            vec![sv(41, "@media", "", "/mnt/media"), part.clone()],
+            vec![sv(41, "@media", "", "/mnt/media"), part.clone(), old],
             false,
         ),
         (vec![sv(5, "", "", "/mnt/top"), part.clone()], false),
-        // The others of a btrfs with one mounted: the note, as ever.
-        (vec![sv(40, "@old", "", "/mnt/old")], false),
         // A directory of the root's own subvolume.
         (
-            vec![sv(256, "@rootfs", "/var/lib/docker", "/docker")],
+            vec![
+                sv(256, "@rootfs", "/var/lib/docker", "/docker"),
+                sv(5, "", "", "/mnt/top"),
+            ],
             false,
         ),
     ] {
@@ -258,9 +260,11 @@ fn of_btrfs(mounts: &[String]) -> (Value, Vec<Problem>) {
 /// doesn't ask about.
 #[test]
 fn a_part_of_a_subvolume_has_its_own_line_of_fstab() {
-    let (_, p) = of_btrfs(&[sv(41, "@media", "/films", "/mnt/films")]);
-    assert_eq!(p.len(), 1, "{p:?}");
-    assert_eq!(p[0].str_field("mount"), Some("/media"));
+    for mounts in [&[sv(41, "@media", "/films", "/mnt/films")][..], &[]] {
+        let (_, p) = of_btrfs(mounts);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0].str_field("mount"), Some("/media"));
+    }
 }
 
 /// One answer gives up both: a subvolume that was hidden and one of which only
@@ -402,21 +406,135 @@ fn a_subvolume_mounted_nowhere_is_warned_of() {
 fn a_subvolume_that_nothing_is_lost_of_is_no_matter() {
     let said = |subs: &str| {
         let v = format!(
-            r#"{{"storage": {{"btrfs": [{{"uuid": "U", "subvolumes": [{{"path": "<FS_TREE>/@", "uuid": "A", "properties": {{}}}}, {subs}]}}]}}}}"#
+            r#"{{"storage": {{"btrfs": [{{"uuid": "U", "devices": ["sda1"], "subvolumes": [{{"path": "<FS_TREE>/@", "uuid": "A", "properties": {{}}}}, {subs}]}}]}}}}"#
         );
         crate::covered::subvolume_warnings(&crate::json::parse(&v).unwrap()).len()
     };
     let old = r#""path": "<FS_TREE>/x", "uuid": "B", "properties": null"#;
     assert_eq!(said(&format!("{{{old}}}")), 1);
     for more in [
-        r#""parent_uuid": "A""#,
-        r#""readonly": true"#,
+        r#""parent_uuid": "A", "readonly": true"#,
         r#""space": {"full_bytes": 0}"#,
     ] {
         assert_eq!(said(&format!("{{{old}, {more}}}")), 0, "{more}");
+    }
+    // Read-only by hand, or a snapshot that is written to: not told from data.
+    for more in [r#""parent_uuid": "A""#, r#""readonly": true"#] {
+        assert_eq!(said(&format!("{{{old}, {more}}}")), 1, "{more}");
     }
     let inner = r#"{"path": "<FS_TREE>/x/home", "uuid": "C", "properties": {}}"#;
     assert_eq!(said(&format!("{{{old}}}, {inner}")), 0);
     let gone = r#"{"path": "<FS_TREE>/timeshift-btrfs/snapshots/2026-11-14_04-34-40/@", "uuid": "D", "parent_uuid": "E", "properties": null}"#;
     assert_eq!(said(gone), 0);
+}
+
+/// The user, 2026-12-28: refused in place, one problem for the btrfs, which
+/// names them; not onto a blank disk.
+#[test]
+fn in_place_a_subvolume_mounted_nowhere_is_refused() {
+    let part = sv(41, "@media", "/films", "/mnt/films");
+    let old = sv(40, "@old", "", "/mnt/old");
+    for (mounts, says, way) in [
+        (
+            vec![],
+            "but its subvolumes @old, @media were mounted nowhere when the dump was made, so no backup of files has the files in them: this may be their only copy, and the restore would erase them; mount its subvolumes @old, @media, then dump and back up again (or copy off what it holds) ",
+            "mount its subvolumes @old, @media",
+        ),
+        (
+            vec![old.clone()],
+            "but its subvolume @media was mounted nowhere when the dump was made, so no backup of files has the files in it: this may be their only copy, ",
+            "mount its subvolume @media",
+        ),
+        (
+            vec![part],
+            "and the files beside that nowhere, and its subvolume @old was mounted nowhere when the dump was made, so no backup of files has those: this may be their only copy, ",
+            "mount it whole and mount its subvolume @old",
+        ),
+    ] {
+        let (_, p) = of_btrfs(&mounts);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].text.contains(says), "{}", p[0].text);
+        assert_eq!(why_and_way(&p[0]), ("part", Some(way)));
+        assert_eq!(p[0].str_field("dev"), Some("vda6"));
+    }
+    // One that was hidden, and one mounted nowhere.
+    let (_, p) = of_btrfs(&[old, "95 40 0:77 / /mnt/old rw - tmpfs tmpfs rw".into()]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    let says = ", and its subvolume @media was mounted nowhere, so ";
+    assert!(p[0].text.contains(says), "{}", p[0].text);
+    let (_, way) = why_and_way(&p[0]);
+    let too = " and mount its subvolume @media";
+    assert!(way.unwrap().ends_with(too), "{way:?}");
+
+    let (v, _) = of_btrfs(&[]);
+    let t = super::super::bios_btrfs();
+    let disks = [("vda", "vdc")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    let accept = ["--accept-empty", "vda6"];
+    let left = problems(&v, &on, &args, &accept);
+    let about = |p: &&Problem| p.text.contains("--accept-empty") || p.text.contains("only copy");
+    assert_eq!(left.iter().find(about), None);
+    let blank = rescue(&["vdc"]);
+    for more in [&[][..], &accept] {
+        let (_, text) = load(&v, &blank, &[&["--map", "vda=vdc"], more].concat());
+        assert!(!text.contains("only copy"), "{text}");
+        assert!(!text.contains("--accept-empty"), "{text}");
+    }
+}
+
+/// The user, 2026-12-28: a partition of an md array that nothing mounted, by the
+/// array's members; not swap, nor where the restore leaves the array's start.
+#[test]
+fn in_place_an_md_array_with_a_partition_mounted_nowhere_is_refused() {
+    const TEXT: &str = "md0: its partition md0p1 (ext4) was mounted nowhere when the dump was made, and the md array member sdk1 (UUID ";
+    let member = |offset: usize, made: u64| {
+        let mut m = crate::probe::md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+        m[4096 + 64..][..8].copy_from_slice(&made.to_le_bytes());
+        m[4096 + 128..][..8].copy_from_slice(&(offset as u64 / 512).to_le_bytes());
+        m
+    };
+    let mut swap = vec![0u8; 4096];
+    swap[4086..].copy_from_slice(b"SWAPSPACE2");
+    swap[1024..1032].copy_from_slice(&[1, 0, 0, 0, 0, 0x20, 0, 0]);
+    let ext = ext4(0x66, "mine");
+    let up = "91 22 259:0 / /srv rw - ext4 /dev/md0p1 rw";
+    for (on, offset, mounts, refused) in [
+        (&ext, MIB, None, true),
+        (&ext, MIB, Some(up), false),
+        (&swap, MIB, None, false),
+        (&ext, 8 * MIB, None, false),
+    ] {
+        let t = machine("not-in-backup-md-partition", "", "");
+        let img = mbr_disk(on);
+        for (disk, nr) in [("sdk", 160), ("sdl", 176)] {
+            data_disk(&t, disk, (8, nr), &mbr_disk(&member(offset, 1_762_300_000)));
+        }
+        array(&t, "1.2", &["sdk1", "sdl1"], &img);
+        t.partition("md0", "md0p1", "259:0", 1, START, SECTORS, &img);
+        mounts.iter().for_each(|m| mounted(&t, m));
+        let v = run(&t, true, FakeRunner::default());
+        let (it, args) = (itself(&t, &DISKS), in_place(&DISKS));
+        let p = only_copies(&v, &it, &args, &[]);
+        assert_eq!(p.len(), usize::from(refused), "{offset} {mounts:?}: {p:?}");
+        let accept = ["--accept-empty", "md0"];
+        assert!(only_copies(&v, &it, &args, &accept).is_empty());
+        let Some(p) = p.first() else {
+            continue;
+        };
+        assert!(p.text.starts_with(TEXT), "{}", p.text);
+        let says = "on /dev/vdd1 right now, as the dump found it; no backup of files has what is in it: this is its only copy, and the restore would erase it (load makes md0 anew with nothing on it, not even its partition table); mount it, then dump and back up again (or copy off what is in it) before restoring onto /dev/vdd, or give --accept-empty md0 to restore with it erased";
+        assert!(p.text.ends_with(says), "{}", p.text);
+        let field = |k: &str| p.str_field(k).unwrap_or("none");
+        assert_eq!(["dev", "target"].map(field), ["md0", "vdd"]);
+        assert!(problems(&v, &it, &args, &accept).is_empty());
+        // Onto blank disks, or an array that an earlier restore made, no.
+        let blank = rescue(&["vdc", "vdd", "vde"]);
+        let maps = ["--map", "sda=vdc", "--map", "sdk=vdd", "--map", "sdl=vde"];
+        let (code, text) = load(&v, &blank, &maps);
+        assert_eq!(code, EXIT_OK, "{text}");
+        for (disk, nr) in [("sdk", 160), ("sdl", 176)] {
+            data_disk(&t, disk, (8, nr), &mbr_disk(&member(offset, 1_765_000_000)));
+        }
+        assert!(only_copies(&v, &itself(&t, &DISKS), &args, &[]).is_empty());
+    }
 }

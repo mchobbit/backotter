@@ -41,8 +41,9 @@
 
 use crate::blockdev::{self, BlockDev, Kind};
 use crate::json::{Obj, Value};
+use crate::load::commands::nobara_job_path;
 use crate::load::layout::find_device;
-use crate::load::shared::under_dir;
+use crate::load::shared::{Sub, is_snapshot, under_dir};
 pub(crate) use crate::mounts::bare;
 use crate::mounts::{self, Mount};
 use crate::report::BackupSource;
@@ -892,52 +893,86 @@ pub(crate) fn part_warnings(v: &Value) -> Vec<String> {
     entries.iter().filter_map(warning).collect()
 }
 
-/// A warning for each mounted btrfs of dump V with subvolumes that no mount
-/// shows, which load makes empty.  Not of one that holds a subvolume that is
-/// shown (openSUSE's @ has its mount points alone), of one that a mount is of
-/// (`text`'s and `part_warnings`'), nor of an empty one; nor of a snapshot, as
-/// what it is of is there itself, nor beside an own tree.
+/// The subvolumes of dump V's btrfs on DEV that no mount shows: no backup of
+/// files has what is in them, and load makes them empty.  Not one that holds a
+/// subvolume that is shown (openSUSE's @ has its mount points alone), nor one
+/// known to be empty; nor a snapshot (`is_snapshot`, nobara-updater's), nor what
+/// is said already: what is in one that another mount hid (HIDDEN, `groups`') or
+/// that is among `only_parts`; nor beside an own tree.
+pub(crate) fn lost_subvolumes(
+    v: &Value,
+    dev: &str,
+    hidden: &[Vec<(&Value, &Cover)>],
+) -> Vec<String> {
+    let Some(fs) = btrfs(v, &[dev]).filter(|_| tree_of(v).is_none()) else {
+        return Vec::new();
+    };
+    let entries = fs.arr_at(&["subvolumes"]).iter();
+    let subs = entries.filter_map(|x| Some((x, crate::load::space::sub_of(x)?)));
+    let subs: Vec<(&Value, Sub)> = subs.collect();
+    let all: Vec<Sub> = subs.iter().map(|(_, s)| s.clone()).collect();
+    let on = fs.arr_at(&["devices"]);
+    let on = |e: &Value| on.iter().any(|d| d.as_str() == e.get_str("device"));
+    let mut said: Vec<String> = hidden
+        .iter()
+        .map(|g| g[0].0)
+        .filter(|e| on(e))
+        .filter_map(subvol)
+        .collect();
+    said.extend(only_parts(v, dev, hidden).into_iter().filter_map(subvol));
+    // (Those that a backup mounts itself.)
+    let itself =
+        |b: &Value| b.get_str("from").is_none() && b.get("mount").is_some_and(|m| !m.is_null());
+    let from = v.arr_at(&["storage", "backup_sources"]).iter();
+    said.extend(
+        from.filter(|b| on(b) && itself(b))
+            .filter_map(|b| source_subvol(v, b)),
+    );
+    let within = |p: &str, dir: &str| dir.is_empty() || under_dir(p, dir);
+    // (Null: no mount reaches it.)
+    let shown = |x: &Value| x.get("properties").is_none_or(|p| !p.is_null());
+    let is_empty = |x: &Value| x.at(&["space", "full_bytes"]).and_then(Value::as_u64) == Some(0);
+    let lost = subs.iter().filter(|(x, s)| {
+        !shown(x)
+            && !is_empty(x)
+            && !said.iter().any(|dir| within(&s.path, dir))
+            && !subs
+                .iter()
+                .any(|(y, o)| shown(y) && under_dir(&o.path, &s.path))
+            && !is_snapshot(s, &all)
+            && nobara_job_path(&s.path).is_none()
+    });
+    lost.map(|(_, s)| s.path.clone()).collect()
+}
+
+/// SUBS, `lost_subvolumes`, within a sentence, and whether they are several.
+pub(crate) fn name_subvolumes(subs: &[String]) -> (String, bool) {
+    let s = if subs.len() > 1 { "s" } else { "" };
+    let names = crate::report::btrfs::some_of(subs);
+    (format!("its subvolume{s} {names}"), subs.len() > 1)
+}
+
+/// A warning for each btrfs of dump V with `lost_subvolumes`.
 pub(crate) fn subvolume_warnings(v: &Value) -> Vec<String> {
+    let found = Hidden::of(v).found;
+    let hidden = groups(v.arr_at(&["storage", "mounts"]), &found);
     let warning = |fs: &Value| {
-        let of = |s: &Value, k: &str| s.get_str(k).unwrap_or_default().to_string();
-        let path = |s: &Value| of(s, "path").trim_start_matches("<FS_TREE>/").to_string();
-        let subs = fs.arr_at(&["subvolumes"]);
-        let on = fs.arr_at(&["devices"]).iter().filter_map(Value::as_str);
-        let on: Vec<&str> = on.collect();
-        let mounts = v.arr_at(&["storage", "mounts"]).iter();
-        let mounts = mounts.filter(|e| e.get_str("device").is_some_and(|d| on.contains(&d)));
-        let mounts: Vec<String> = mounts.filter_map(subvol).collect();
-        let shown = |s: &Value| s.get("properties").is_some_and(|p| !p.is_null());
-        let is_copy = |s: &Value| {
-            let from = s.get_str("parent_uuid");
-            s.get("readonly").and_then(Value::as_bool) == Some(true)
-                || from.is_some() && subs.iter().any(|x| x.get_str("uuid") == from)
-                || crate::load::shared::timeshift_name(&path(s)).is_some()
+        let dev = fs.arr_at(&["devices"]).first()?.as_str()?;
+        let subs = lost_subvolumes(v, dev, &hidden);
+        subs.first()?;
+        let (names, many) = name_subvolumes(&subs);
+        let (was, it) = if many {
+            ("were", "them")
+        } else {
+            ("was", "it")
         };
-        let holds = |p: &str| subs.iter().any(|x| shown(x) && under_dir(&path(x), p));
-        let is_empty =
-            |s: &Value| s.at(&["space", "full_bytes"]).and_then(Value::as_u64) == Some(0);
-        let lost = subs.iter().filter(|s| {
-            let p = path(s);
-            let mounted = mounts.iter().any(|m| m.is_empty() || under_dir(&p, m));
-            !(shown(s) || mounted || holds(&p) || is_copy(s) || is_empty(s))
-        });
-        let lost: Vec<String> = lost.map(path).collect();
-        let (s, was, it) = match lost.len() {
-            0 => return None,
-            1 => ("", "was", "it"),
-            _ => ("s", "were", "them"),
-        };
+        let uuid = fs.get_str("uuid").unwrap_or_default();
         Some(format!(
-            "btrfs {}: its subvolume{s} {} {was} mounted nowhere: no backup of files has what is in {it}, and a restore makes {it} empty; if there are files in {it}, mount {it}, then dump and back up again, or back {it} up another way",
-            of(fs, "uuid"),
-            lost.join(", ")
+            "btrfs {uuid}: {names} {was} mounted nowhere: no backup of files has what is in {it}, and a restore makes {it} empty; if there are files in {it}, mount {it}, then dump and back up again, or back {it} up another way"
         ))
     };
     let all = v.arr_at(&["storage", "btrfs"]).iter();
-    all.filter(|_| tree_of(v).is_none())
-        .filter_map(warning)
-        .collect()
+    all.filter_map(warning).collect()
 }
 
 /// Whether E, an entry of `storage.mounts`, shows what was mounted at its place

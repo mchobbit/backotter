@@ -142,6 +142,113 @@ fn one_on_an_lv_that_is_mounted_whole_is_no_matter() {
     }
 }
 
+/// The user, 2026-12-28: what is in a LUKS container on an LV is refused as one on
+/// the LV itself; so is a container, or an md member, that was closed.
+#[test]
+fn in_place_a_container_on_an_lv_is_refused_until_accepted() {
+    use crate::probe::{luks, md};
+    const ID: &str = "0f0e0d0c-1111-4222-8333-444455556666";
+    let line = |dir: &str, at: &str| mount(91, ("251:42", "/dev/mapper/mine"), dir, at);
+    let over = mount(92, ("8:177", "/dev/sdl1"), "/", "/srv").replacen(" 1 ", " 91 ", 1);
+    let member = md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    let header = luks::sample::luks2(ID, "");
+    let shut = "but it was closed when the dump was made, so no backup of files has what is on it: this may be its only copy, ";
+    let (open, run_it) = (
+        "open it (cryptsetup open) and mount it",
+        "assemble its array (mdadm --assemble) and mount it",
+    );
+    let ext = "dm-42: its ext4 \"mine\" is on ";
+    // (Dev, mounts: None closed.)
+    for (on, mounts, want, starts, says) in [
+        (
+            &header,
+            None,
+            Some(("unmounted", Some(open))),
+            "nas/vault: its LUKS container is on /dev/vdd1 right now, on LVM ",
+            shut,
+        ),
+        (
+            &member,
+            None,
+            Some(("unmounted", Some(run_it))),
+            "nas/vault: its md array member",
+            shut,
+        ),
+        (
+            &header,
+            Some(vec![]),
+            Some(("unmounted", None)),
+            ext,
+            "it was mounted nowhere when the dump was made",
+        ),
+        (
+            &header,
+            Some(vec![line("/sub", "/mnt/y")]),
+            Some(("part", Some("mount it whole"))),
+            ext,
+            "(only its directory /sub)",
+        ),
+        (
+            &header,
+            Some(vec![line("/", "/srv"), over]),
+            Some(("hidden", None)),
+            ext,
+            "it was hidden when the dump was made",
+        ),
+        (&header, Some(vec![line("/", "/srv")]), None, "", ""),
+    ] {
+        let t = machine("not-in-backup-in-lvm", "", "");
+        let on = on[..on.len().min(64 * MIB)].to_vec();
+        lvm_disk(&t, &[("vault", 16, on)]);
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x55, "new")));
+        let hides = matches!(want, Some(("hidden", _)));
+        if !hides {
+            mounted(&t, &mount(93, ("8:177", "/dev/sdl1"), "/", "/mnt/new"));
+        }
+        if let Some(mounts) = &mounts {
+            let uuid = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+            let mut fs = vec![0u8; 48 * MIB];
+            put(&mut fs, 0, &small(0x66, "mine"));
+            mapped(&t, 42, ["mine", &uuid, "dm-21"], &fs);
+            mounts.iter().for_each(|m| mounted(&t, m));
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let (it, args) = (itself(&t, &DISKS), in_place(&DISKS));
+        let p = only_copies(&v, &it, &args, &[]);
+        assert_eq!(p.len(), usize::from(want.is_some()), "{starts}: {p:?}");
+        let (Some((why, way)), Some(p)) = (want, p.first()) else {
+            continue;
+        };
+        assert!(p.text.starts_with(starts), "{}", p.text);
+        assert!(p.text.contains(says), "{}", p.text);
+        assert!(p.text.contains("doesn't show which"), "{}", p.text);
+        let said = why_and_way(p);
+        assert_eq!(said.0, why);
+        assert!(way.is_none() || said.1 == way, "{said:?}");
+        // As the text names it, or by the kernel's name.
+        let dev = p.str_field("dev").unwrap();
+        assert!(
+            p.text.contains(&format!("--accept-empty {dev} ")),
+            "{}",
+            p.text
+        );
+        let other = if mounts.is_some() { "dm-42" } else { "dm-21" };
+        for name in [dev, other] {
+            let (code, text) = load(
+                &v,
+                &it,
+                &[&strs(&args)[..], &["--accept-empty", name]].concat(),
+            );
+            assert_eq!(code, EXIT_OK, "{name}: {text}");
+        }
+        let blank = rescue(&["vdc", "vdd", "vde"]);
+        let maps = ["--map", "sda=vdc", "--map", "sdk=vdd", "--map", "sdl=vde"];
+        let (code, text) = load(&v, &blank, &maps);
+        assert_eq!(code, EXIT_OK, "{text}");
+        assert!(!text.contains("only copy"), "{text}");
+    }
+}
+
 /// As on Proxmox: two running containers' volumes, one of the host's own that
 /// is mounted, swap, and a virtual machine's disk, which the backup has an image
 /// of.  One problem names the two; each takes its own --accept-empty.

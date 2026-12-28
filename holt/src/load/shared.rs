@@ -957,6 +957,14 @@ fn is_copy(s: &Sub) -> bool {
     s.readonly || timeshift_name(&s.path).is_some()
 }
 
+/// Whether S, one of ALL, is a snapshot by its own record: such a copy with a
+/// link to another subvolume, or Timeshift's.  (Read-only with none, it is no
+/// snapshot, or an older dump doesn't say.)
+pub(crate) fn is_snapshot(s: &Sub, all: &[Sub]) -> bool {
+    let has_one = || s.uuid.is_some() && all.iter().any(|o| o.parent_uuid == s.uuid);
+    timeshift_name(&s.path).is_some() || is_copy(s) && (s.parent_uuid.is_some() || has_one())
+}
+
 /// The mounted snapshots the restore can make from a live subvolume, in ID
 /// order; and a note for each other mounted one that is a snapshot, which is
 /// restored in full.
@@ -967,18 +975,11 @@ fn mounted_snapshots(
 ) -> (Vec<Own>, Vec<String>) {
     let mut all: Vec<&Sub> = f.all.iter().collect();
     all.sort_by_key(|s| (s.id.unwrap_or(u64::MAX), s.path.clone()));
-    let has_one = |s: &Sub| s.uuid.is_some() && f.all.iter().any(|o| o.parent_uuid == s.uuid);
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     for s in all {
         let its: Vec<&Mount> = mounts.iter().filter(|m| m.subvol == s.path).collect();
         let Some(m) = its.first() else { continue };
-        // (Read-only, with no link to another: no snapshot, or an older dump
-        // that doesn't say.)
-        let is_linked = s.parent_uuid.is_some() || has_one(s);
-        if !is_copy(s)
-            || !is_linked && timeshift_name(&s.path).is_none()
-            || its.iter().any(|m| (f.is_needed)(trim(&m.target)))
-        {
+        if !is_snapshot(s, f.all) || its.iter().any(|m| (f.is_needed)(trim(&m.target))) {
             continue;
         }
         match live_of(s, &its, mounts, others, f) {

@@ -14,7 +14,7 @@ use crate::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-mod btrfs;
+pub(crate) mod btrfs;
 mod sources;
 mod zfs;
 

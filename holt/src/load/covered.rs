@@ -150,6 +150,13 @@ impl Builder<'_> {
         covered::only_parts(&self.dumped.v, dev, &hidden)
     }
 
+    /// `covered::lost_subvolumes` of DEV.
+    pub(super) fn lost_subvolumes(&self, dev: &str) -> Vec<String> {
+        let entries = self.layout.v.arr_at(&["storage", "mounts"]);
+        let hidden = covered::groups(entries, &self.hidden.found);
+        covered::lost_subvolumes(&self.dumped.v, dev, &hidden)
+    }
+
     /// Whether the filesystem of E is one a backup of this system is to have:
     /// one of its own tree's, where the backup is that.
     fn is_ours(&self, e: &Value) -> bool {
@@ -374,7 +381,8 @@ impl Builder<'_> {
             format!("{was}, mounted {}", self.hidden_places(g))
         });
         let mut lost: Vec<String> = hidden.collect();
-        // What else of a btrfs the one answer gives up: `only_parts`.
+        // What else of a btrfs the one answer gives up: `only_parts`, and
+        // `lost_subvolumes`.
         let mut parts: Vec<(String, Vec<&Value>)> = Vec::new();
         for e in self.only_parts(&dev) {
             match parts.iter_mut().find(|(x, _)| *x == what(e)) {
@@ -386,6 +394,12 @@ impl Builder<'_> {
             let at = covered::parts_at(its);
             format!("{what} was mounted {at}, and the files beside that nowhere")
         }));
+        let nowhere = self.lost_subvolumes(&dev);
+        let (names, many) = covered::name_subvolumes(&nowhere);
+        if !nowhere.is_empty() {
+            let was = if many { "were" } else { "was" };
+            lost.push(format!("{names} {was} mounted nowhere"));
+        }
         let on = match lost.len() {
             _ if whole => "it",
             1 => "that",
@@ -410,6 +424,14 @@ impl Builder<'_> {
         };
         let whole = |w, (what, _): &(String, _)| format!("{w} and mount {what} whole");
         let way = way.map(|w| parts.iter().fold(w, whole));
+        let too = |w: String| {
+            if nowhere.is_empty() {
+                w
+            } else {
+                format!("{w} and mount {names}")
+            }
+        };
+        let way = way.map(too);
         let fstab = v.arr_at(&["storage", "fstab"]);
         let line = |(e, _): &(&Value, &Cover)| fstab.iter().find(|l| covered::names(v, l, e));
         let line = all.iter().find_map(line);

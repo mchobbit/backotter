@@ -3793,6 +3793,14 @@ fn the_question_of_an_only_copy_says_why_the_backup_has_not_its_files() {
             change: comes_without,
             golden: None,
         },
+        // A btrfs with a subvolume that was mounted nowhere.
+        Case {
+            problem: Some(|p| only_copy_as(p, "part", Some("mount its subvolume @old"), "its subvolume @old was mounted nowhere when the dump was made, so no backup of files has the files in it: this is their only copy")),
+            title: part,
+            says: ["only part of it was mounted.  This is the only copy of the files the backup doesn't have.", "mount its subvolume @old, then back up again, or copy off what it holds.", without],
+            change: comes_without,
+            golden: None,
+        },
         // No simple way to have it in the next backup.
         Case {
             problem: Some(|p| only_copy_as(p, "hidden", None, &format!("{HID} no backup of files has what is on it: this is its only copy"))),

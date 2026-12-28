@@ -492,9 +492,9 @@ hand, then `--only boot`.
   the only copy, on the source's own disk, unless `--accept-empty` names it
   (`src/covered.rs`, `src/load/covered.rs`).  `dump` warns too of a filesystem
   of which only a directory was mounted, a bind: `load` refuses to erase the
-  files beside that, but not in LUKS on an LV.  And it warns of a mounted btrfs's
-  subvolumes that no mount shows, but for snapshots and empty ones: `load` makes
-  those empty, with a note.  Of two mounts at one place
+  files beside that.  And it warns of a mounted btrfs's subvolumes that no mount
+  shows, but for snapshots and empty ones: `load` makes those empty, and refuses
+  to erase them likewise.  Of two mounts at one place
   each has `covered_by`: null for the one that was seen, `seen` `all` for a
   hidden one that loses nothing.  Where no other mount has it, one that was
   seen, and mounted elsewhere too, has null if the order of the mounts makes

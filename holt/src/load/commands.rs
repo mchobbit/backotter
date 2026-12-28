@@ -1215,7 +1215,8 @@ pub struct Built {
     pub unbacked: Vec<super::unbacked::Unbacked>,
     /// The containers (source names) the dump found closed, which load
     /// makes nothing on (load/unbacked.rs `closed_container`: crypto-1's
-    /// LUKS, an md member of no running array).  The plan checks whether a
+    /// LUKS, an md member of no running array), and the md arrays with
+    /// `lost_md_partitions`.  The plan checks whether a
     /// target the partition stage wipes holds one as the dump found it
     /// (`only_copy_problems`).  Those beside an own tree are in `unbacked`
     /// (load/apart.rs).
@@ -1551,7 +1552,7 @@ fn nobara_updater_snapshot<'a>(
 
 /// `.nobara-updater/JOB/NAME` split: JOB a nobara-updater job ID (32
 /// lowercase hex digits), NAME a single name.
-fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
     let (job, name) = path.strip_prefix(".nobara-updater/")?.split_once('/')?;
     let hex = job.len() == 32 && job.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     (hex && !name.contains('/')).then_some((job, name))
@@ -5606,6 +5607,10 @@ impl Builder<'_> {
                 "md array {name} has a partition table: bko-holt load makes no partitions inside an md array, so {} won't come back (nothing mounts a filesystem from them, and the backup doesn't have them)",
                 rest.join(", ")
             ));
+        }
+        // (Refused where a target holds them: `closed_problems`.)
+        if !super::unbacked::lost_md_partitions(l, name).is_empty() {
+            self.closed.push(name.to_string());
         }
     }
 

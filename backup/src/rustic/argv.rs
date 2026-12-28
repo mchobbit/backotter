@@ -369,25 +369,26 @@ pub enum TagChange {
 ///
 /// No tag, a tag that can't be given, an ID that isn't whole.
 pub fn tag(id: &str, change: &TagChange) -> Result<Vec<String>, String> {
-    ids_ok(&[id.to_string()])?;
-    let (opt, tags) = match change {
-        TagChange::Add(t) => ("--add", t),
-        TagChange::Remove(t) => ("--remove", t),
+    // autorewritten
+    ids_ok(&[id.into()])?;
+    let (option, tags) = match change {
+        TagChange::Add(tags) => ("--add", tags),
+        TagChange::Remove(tags) => ("--remove", tags),
     };
     if tags.is_empty() {
         return Err("a tag change with no tag".into());
     }
-    let mut a = vec!["tag".to_string()];
-    for t in tags {
-        tag_ok(t)?;
-        a.push(format!("{opt}={t}"));
+    let mut args = vec!["tag".to_string()];
+    for tag in tags {
+        tag_ok(tag)?;
+        args.push(format!("{option}={tag}"));
     }
-    a.push(id.to_string());
-    Ok(a)
+    args.push(id.into());
+    Ok(args)
 }
 
 /// `forget ID...`: by ID only (open question 5: the tool computes the
-/// keep policy itself).  Never with no ID: rustic-bko would then go by
+/// keep policy itself). Never with no ID: rustic-bko would then go by
 /// its filters over every snapshot.
 ///
 /// # Errors
@@ -398,42 +399,45 @@ pub fn forget(ids: &[String]) -> Result<Vec<String>, String> {
         return Err("forget with no snapshot ID".into());
     }
     ids_ok(ids)?;
-    let mut a = vec!["forget".to_string()];
-    a.extend(ids.iter().cloned());
-    Ok(a)
+    let mut args = vec!["forget".to_string()];
+    args.extend_from_slice(ids);
+    Ok(args)
 }
 
 /// `bko-backup prune`'s `prune`, the one that needs the least room: no
 /// pack is written (`--max-repack=0`: one only partly used stays as it
 /// is), only a new index, and never `--early-delete-index`, which would
-/// leave the snapshots without one when it is stopped half way.  INSTANT:
-/// what no snapshot uses is deleted now, with what earlier prunes marked
-/// and the packs in no index (a failed backup's): only where nobody else
-/// works in the repository.  Else it is marked as Run step 14's prune
-/// marks it, and what was marked 23 hours ago or earlier deleted.  DRY:
-/// nothing is written.
+/// leave the snapshots without one when it is stopped half way.
+///
+/// INSTANT: what no snapshot uses is deleted now, with what earlier prunes
+/// marked and the packs in no index (a failed backup's): only where nobody
+/// else works in the repository. Else it is marked as Run step 14's prune
+/// marks it, and what was marked 23 hours ago or earlier deleted.
+///
+/// DRY: nothing is written.
 pub fn prune_least(instant: bool, dry: bool) -> Vec<String> {
-    let mut a = vec!["prune".to_string(), "--max-repack=0".into()];
+    let mut args = vec!["prune".into(), "--max-repack=0".into()];
     if instant {
-        a.push("--instant-delete".into());
+        args.push("--instant-delete".into());
     }
     if dry {
-        a.push("--dry-run".into());
+        args.push("--dry-run".into());
     }
-    a
+    args
 }
 
 /// `key add --new-password-file FILE`.
 ///
 /// # Errors
 ///
-/// FILE isn't absolute.
+/// FILE can't be given (not absolute, say).
 pub fn key_add(file: &Path) -> Result<Vec<String>, String> {
+    let file = path_arg(file, "the new password's file")?;
     Ok(vec![
         "key".into(),
         "add".into(),
         "--new-password-file".into(),
-        path_arg(file, "the new password's file")?,
+        file,
     ])
 }
 
@@ -443,7 +447,7 @@ pub fn key_add(file: &Path) -> Result<Vec<String>, String> {
 ///
 /// The ID isn't whole or the path isn't absolute and plain.
 pub fn dump(id: &str, path: &str) -> Result<Vec<String>, String> {
-    ids_ok(&[id.to_string()])?;
+    ids_ok(&[id.into()])?;
     plain_abs(path, "the dumped path")?;
     Ok(vec!["dump".into(), format!("{id}:{path}")])
 }

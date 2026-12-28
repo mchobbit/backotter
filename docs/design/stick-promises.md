@@ -176,7 +176,7 @@ freebsd-stick-backup.md.  Line numbers are those of
 | **W17** | **Partly.**  They are saved (`holt/src/source/extra.rs` 717) [code]; tests 2789-3105 there [test].  One that can't be saved is only a note, and the run ends PASS [code]. | **Kept** as a name and PARTIAL; they aren't saved (D2, section 4 row 14).  *run* `w2_w4_w17_...` [test] |
 | **W18** | **Kept.**  backup 1678-1703 [code]; [Q8]. | **Kept.**  *run* `w18_...` (2 tests) [test], [B wrong] |
 | **W19** | **Kept.**  One folder a PC (backup, `MDIR`) [code]; store 452 [test]; [Q3]. | **Kept.**  *run* `w6_w19_n10_...`, `w19_...` (2 tests) [test], [B two] |
-| **W20** | **Not kept.**  Partition 4 starts right after the image's own partitions (backup 1350), so a larger image can write over its start.  The program then refuses, says the old backups are still there and how to copy them off; only `--wipe-old-backups` goes on (backup 1352-1379) [code], [Q12], [Q20].  They are never used again on that stick. | **Kept.**  slice4 tests `a_new_image_over_the_stick_keeps_the_backups`, `backups_from_before_a_new_image_outlive_a_stop_at_any_write` [test], [B wrong] |
+| **W20** | **Not kept.**  Partition 4 starts right after the image's own partitions (backup 1350), so a larger image can write over its start.  The program then refuses, says the old backups are still there and how to copy them off; only `--wipe-old-backups` goes on (backup 1352-1379) [code], [Q12], [Q20].  They are never used again on that stick. | Built, not merged: slice4 tests 815, 797 |
 | **W21** | **Kept.**  backup 2349-2426 [code]; store 300-343, stacks 760-777 [test]. | **Kept.**  *run* `w21_the_stick_has_a_list_and_the_way_to_restore` [test], [B full]: the image's restic-bko reads the repository |
 | **W22** | **Not kept.**  No time and no word on a slow stick were found. | **Kept.**  *run* `w22_the_time_and_a_slow_stick_are_said` [test].  The time is "at most": it is worked out for the largest amount it may write |
 
@@ -205,7 +205,7 @@ freebsd-stick-backup.md.  Line numbers are those of
 | **N8** | **Kept.**  lib 652-684 [code]; plain 69-102; `holt/src/source/tests.rs` 1995 [test]; [Q13]. | Planned, step 2 |
 | **N9** | **Kept.**  lib 46-55, 426-470 [code]; [Q14], [Q16]-[Q19].  Two different sticks are allowed when the start says which one was used. | **Kept.**  Two sticks: always refused (slice4 test `two_sticks_are_refused`).  Twice at once: the second is refused, exit 2 [B dry]; also while a command of a killed run still works |
 | **N10** | **Kept** by the code: nothing removes a finished backup [code]; [Q3] counts them. | **Kept.**  Nothing removes a backup.  *run* `w6_w19_n10_...` [test], [B full, stops] |
-| **N11** | **BROKEN** (a damaged partition 4, below).  Otherwise another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7]. | **BROKEN**, the same fault.  Otherwise kept (slice4 tests 887-958) |
+| **N11** | **BROKEN** (a damaged partition 4, below).  Otherwise another partition's name or file system is refused (backup 1382, 1399) [code]; p4 173 [test], [Q7]. | **BROKEN**, the same fault.  Otherwise built, not merged (slice4 tests 887-958) |
 | **N12** | **Kept** for the stick: `rescue/src/app/strings.rs` 646 [code]; `rescue/src/app/tests.rs` 2229 [test].  For another disk that holds the backup (strings.rs 647): **untested**. | Kept by the same bko-rescue, once it knows slice 4 [inferred] |
 | **N13** | **Partly.**  It attempts no repair [code]; no README says so. | The same: nothing beyond the quick recovery; README in step 6 |
 

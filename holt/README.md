@@ -310,7 +310,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   boot areas.
 
 HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
-has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1
+has which pass; Bazzite's are `kinoite44` and `kinoite45`, its Kinoite base, and BackShot1
 is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
 `chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
 root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,

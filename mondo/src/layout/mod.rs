@@ -310,26 +310,113 @@ impl From<Bad> for Refusal {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Bad, Found, Level, NotUnderstood, Stop};
+    use crate::report::Refusal;
+
+    fn not_understood(line: u32, text: &str) -> Bad {
+        Bad::NotUnderstood(NotUnderstood {
+            what: "/etc/fstab".into(),
+            line,
+            text: text.into(),
+        })
+    }
+
+    fn unreadable() -> Bad {
+        Bad::Unreadable {
+            what: "/etc/crypttab".into(),
+            why: "set 3 is damaged".into(),
+        }
+    }
 
     #[test]
     fn a_bad_source_is_never_taken_for_one_that_is_not_there() {
-        let bad = Bad::NotUnderstood(NotUnderstood {
-            what: "/etc/fstab".into(),
-            line: 3,
-            text: "a\x1b[2Jb".into(),
-        });
-        let of = |f: Found<u8>| f.needed().map(Option::<&u8>::copied);
-        assert_eq!(of(Found::Here(1)), Ok(Some(1)));
-        assert_eq!(of(Found::default()), Ok(None));
-        let why = of(Found::Bad(bad)).unwrap_err();
-        assert_eq!(why.code, "not_understood");
-        assert!(why.text.starts_with("/etc/fstab, line 3 "), "{}", why.text);
-        assert!(!why.text.contains('\x1b'));
-        let gone = Bad::Unreadable {
-            what: "/etc/crypttab".into(),
-            why: "set 3 is damaged".into(),
+        // autorewritten
+        let here = Found::Here(1);
+        assert_eq!(here.here(), Some(&1));
+        assert_eq!(here.needed(), Ok(Some(&1)));
+
+        let absent = Found::<u8>::default();
+        assert_eq!(absent, Found::Absent);
+        assert_eq!(absent.here(), None);
+        assert_eq!(absent.needed(), Ok(None));
+
+        for bad in [not_understood(3, "x"), unreadable()] {
+            let found = Found::<u8>::Bad(bad.clone());
+            assert_eq!(found.here(), None);
+            assert_eq!(found.needed(), Err(bad.into()));
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_the_source_and_what_is_wrong_with_it() {
+        // autorewritten
+        let is = |bad: Bad, code: &'static str, text: &str| {
+            assert_eq!(Refusal::from(bad), Refusal::new(code, text));
         };
-        assert_eq!(of(Found::Bad(gone)).unwrap_err().code, "unreadable");
+        is(
+            not_understood(3, "a b"),
+            "not_understood",
+            "/etc/fstab, line 3 isn't understood: a b",
+        );
+        // Line 0 is the whole source.
+        is(
+            not_understood(0, "a b"),
+            "not_understood",
+            "/etc/fstab isn't understood: a b",
+        );
+        // The backup's text can't reach the terminal as an escape sequence.
+        is(
+            not_understood(1, "a\x1b[2J\\b"),
+            "not_understood",
+            r"/etc/fstab, line 1 isn't understood: a\033[2J\\b",
+        );
+        is(
+            unreadable(),
+            "unreadable",
+            "/etc/crypttab is in the backup but can't be read: set 3 is damaged",
+        );
+    }
+
+    #[test]
+    fn the_levels_go_from_the_worst_to_the_least() {
+        // autorewritten
+        assert!(Level::ALL.is_sorted_by(|a, b| a < b));
+        assert_eq!(
+            Level::ALL.map(|l| (l, l.name(), l.heading())),
+            [
+                (
+                    Level::Stop,
+                    "stop",
+                    "If one of these is wrong, the restore can stop halfway, with the disks \
+                     already erased:",
+                ),
+                (
+                    Level::Start,
+                    "start",
+                    "If one of these is wrong, the restored system may not start:",
+                ),
+                (
+                    Level::Loss,
+                    "loss",
+                    "These will be gone or unprotected after the restore:",
+                ),
+                (
+                    Level::Differs,
+                    "differs",
+                    "These may differ from the old machine:",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_alone_stops_with_no_needs_and_no_faults() {
+        let why = Refusal::new("arch", "the system isn't x86-64");
+        let stop = Stop {
+            why: why.clone(),
+            needs: vec![],
+            faults: vec![],
+        };
+        assert_eq!(Stop::from(why), stop);
     }
 }

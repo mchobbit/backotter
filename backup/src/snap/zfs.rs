@@ -181,62 +181,60 @@ pub fn pools(datasets: &[String]) -> Vec<String> {
     out
 }
 
-/// `zpool list -Hp -o name,size,free`'s OUT.
+/// The three fields of a LINE that `-H` printed, a tab between them; None:
+/// it has more or fewer.  Untrimmed: a dataset's name may hold spaces, at
+/// its start and end too.
+fn three_fields(line: &str) -> Option<[&str; 3]> {
+    let mut fields = line.split('\t');
+    let three = [fields.next()?, fields.next()?, fields.next()?];
+    fields.next().is_none().then_some(three)
+}
+
+/// `zpool list -Hp -o name,size,free`'s OUT: the pools it gave a size of
+/// (not 0) and their free space.
 pub fn parse_pools(out: &str) -> BTreeMap<String, PoolRoom> {
+    // autorewritten
     out.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            let [name, size, free] = f.as_slice() else {
-                return None;
+        .filter_map(|line| {
+            let [name, size, free] = three_fields(line)?;
+            let room = PoolRoom {
+                size: size.trim().parse().ok()?,
+                free: free.trim().parse().ok()?,
             };
-            Some((
-                (*name).to_string(),
-                PoolRoom {
-                    size: size.trim().parse().ok()?,
-                    free: free.trim().parse().ok()?,
-                },
-            ))
+            (room.size > 0).then(|| (name.to_string(), room))
         })
-        .filter(|(_, r)| r.size > 0)
         .collect()
 }
 
 /// `zfs get -Hp -o name,property,value GET_PROPS`'s OUT: the datasets it
 /// gave every property of (`refreservation` and `referenced`: 0 when not
-/// given).
+/// given).  A property's last value counts, a bad one too.
 pub fn parse_get(out: &str) -> BTreeMap<String, DsFacts> {
-    let mut props: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for l in out.lines() {
-        let f: Vec<&str> = l.split('\t').collect();
-        if let [name, prop, value] = f.as_slice() {
-            props
-                .entry((*name).to_string())
-                .or_default()
-                .insert((*prop).to_string(), value.trim().to_string());
-        }
+    let mut datasets: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+    for [name, prop, value] in out.lines().filter_map(three_fields) {
+        datasets.entry(name).or_default().insert(prop, value.trim());
     }
-    props
+    datasets
         .into_iter()
-        .filter_map(|(name, p)| {
-            let num = |k: &str| -> Option<u64> {
-                match p.get(k)?.as_str() {
-                    "-" | "none" => Some(0),
-                    v => v.parse().ok(),
-                }
-            };
-            let key = p.get("keystatus")?;
-            Some((
-                name,
-                DsFacts {
-                    used: num("used")?,
-                    quota: num("quota")?,
-                    key_loaded: key != "unavailable",
-                    refreservation: num("refreservation").unwrap_or(0),
-                    referenced: num("referenced").unwrap_or(0),
-                },
-            ))
-        })
+        .filter_map(|(name, props)| Some((name.to_string(), ds_facts(&props)?)))
         .collect()
+}
+
+/// One dataset's facts from its PROPS, each with its value; None: one that
+/// the plan can't do without is missing or unreadable.
+fn ds_facts(props: &BTreeMap<&str, &str>) -> Option<DsFacts> {
+    // autorewritten
+    let bytes = |prop: &str| match *props.get(prop)? {
+        "-" | "none" => Some(0),
+        number => number.parse().ok(),
+    };
+    Some(DsFacts {
+        used: bytes("used")?,
+        quota: bytes("quota")?,
+        key_loaded: *props.get("keystatus")? != "unavailable",
+        refreservation: bytes("refreservation").unwrap_or(0),
+        referenced: bytes("referenced").unwrap_or(0),
+    })
 }
 
 /// The properties `parse_get` reads.

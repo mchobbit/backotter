@@ -17,9 +17,13 @@ install must show.
 - The first version restores unencrypted installs, and LUKS2 installs opened
   with a passphrase.
 - Work stops before the first restore test until the user says go.
+- Choice 1: the user mounts the EFI partition before the dump.
+- Choice 3: only the installer's automatic layout is restored in version 1.
+- Choice 5: the test guest may download two small packages from RakuOS's
+  servers, and one system image of several GB if the second deployment needs it.
 
-Section 11 has five choices that are still open. The text below assumes the
-recommended answers.
+Choices 2 and 4 in section 11 are still open. The text below assumes the
+recommended answers; choice 2 is built that way, and the user is told so.
 
 Paths are under `holt/src/` unless they start with another directory. M1 to M7
 are messages, R1 to R8 pieces of work, A1 to A15 assumptions.

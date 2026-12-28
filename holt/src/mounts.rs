@@ -483,55 +483,58 @@ pub struct FstabEntry {
     pub passno: u32,
 }
 
-/// fstab(5): six white-space-separated fields, the last two optional.
+/// The fields of each line of TEXT, fstab or crypttab, that isn't a comment (of
+/// a blank one, none).
 /// White space is ASCII's, as for libmount and getmntent (spaces and tabs;
 /// a CR is taken too): a no-break or ideographic space is a character of
-/// the label or mount point it is in (audit r2names-1).  The mount point is
-/// the kernel's (`mount_point`), however the line writes it.
+/// the label or mount point it is in (audit r2names-1).
+fn fields_by_line(text: &str) -> impl Iterator<Item = impl Iterator<Item = &str>> {
+    text.lines()
+        .map(str::trim_ascii_start)
+        .filter(|line| !line.starts_with('#'))
+        .map(str::split_ascii_whitespace)
+}
+
+/// fstab(5): six fields separated by white space (`fields_by_line`), the last
+/// two optional, and the options too.  The mount point is the kernel's
+/// (`mount_point`), however the line writes it.
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_ascii();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let f: Vec<&str> = line.split_ascii_whitespace().collect();
-        if f.len() < 3 {
-            continue;
-        }
-        out.push(FstabEntry {
-            spec: unescape(f[0]),
-            file: mount_point(&unescape(f[1])),
-            vfstype: f[2].to_string(),
-            options: f.get(3).unwrap_or(&"defaults").to_string(),
-            freq: f.get(4).and_then(|x| x.parse().ok()).unwrap_or(0),
-            passno: f.get(5).and_then(|x| x.parse().ok()).unwrap_or(0),
-        });
-    }
-    out
+    // autorewritten
+    let number = |field: Option<&str>| field.and_then(|n| n.parse().ok()).unwrap_or(0);
+    fields_by_line(text)
+        .filter_map(|mut fields| {
+            Some(FstabEntry {
+                spec: unescape(fields.next()?),
+                file: mount_point(&unescape(fields.next()?)),
+                vfstype: fields.next()?.to_string(),
+                options: fields.next().unwrap_or("defaults").to_string(),
+                freq: number(fields.next()),
+                passno: number(fields.next()),
+            })
+        })
+        .collect()
 }
 
 /// Whether autofs alone is mounted at AT in MI: an automount that waits.
 pub fn only_autofs(mi: &[Mount], at: &str) -> bool {
-    mi.iter().any(|m| m.target == at && m.fstype == "autofs")
-        && !mi.iter().any(|m| m.target == at && m.fstype != "autofs")
+    let mut there = mi.iter().filter(|m| m.target == at).peekable();
+    there.peek().is_some() && there.all(|m| m.fstype == "autofs")
 }
 
 impl FstabEntry {
     /// The mount point, less a slash at its end, of a line that systemd made
     /// an automount of (`x-systemd.automount`), if it waits still in MI.
     pub fn waiting_at(&self, mi: &[Mount]) -> Option<&str> {
-        let at = if self.file.len() > 1 {
-            self.file.trim_end_matches('/')
-        } else {
-            self.file.as_str()
+        let at = match self.file.as_str() {
+            "/" => "/",
+            file => file.trim_end_matches('/'),
         };
-        (self.options.split(',').any(|o| o == "x-systemd.automount")
-            && at.starts_with('/')
-            && only_autofs(mi, at))
-        .then_some(at)
+        let automount = self.options.split(',').any(|o| o == "x-systemd.automount");
+        (automount && at.starts_with('/') && only_autofs(mi, at)).then_some(at)
     }
+
     pub fn to_json(&self, resolves_to: Option<&str>) -> Value {
+        // autorewritten
         Obj::new()
             .set("spec", self.spec.as_str())
             .set("file", self.file.as_str())
@@ -552,52 +555,37 @@ pub struct CrypttabEntry {
     pub options: String,
 }
 
-/// crypttab(5): name, device, key file ("none" or "-": ask), options;
-/// separated by ASCII white space, as fstab's (`parse_fstab`).
+/// crypttab(5): name, device, key file ("none" or "-": ask), options, the last
+/// two optional; separated as fstab's (`fields_by_line`).
 pub fn parse_crypttab(text: &str) -> Vec<CrypttabEntry> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_ascii();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let f: Vec<&str> = line.split_ascii_whitespace().collect();
-        if f.len() < 2 {
-            continue;
-        }
-        out.push(CrypttabEntry {
-            name: f[0].to_string(),
-            device: f[1].to_string(),
-            key: f.get(2).unwrap_or(&"none").to_string(),
-            options: f.get(3).unwrap_or(&"").to_string(),
-        });
-    }
-    out
+    // autorewritten
+    fields_by_line(text)
+        .filter_map(|mut fields| {
+            Some(CrypttabEntry {
+                name: fields.next()?.to_string(),
+                device: fields.next()?.to_string(),
+                key: fields.next().unwrap_or("none").to_string(),
+                options: fields.next().unwrap_or_default().to_string(),
+            })
+        })
+        .collect()
 }
 
 impl CrypttabEntry {
     /// The key file's path is configuration, not a secret: it's reported, its
     /// contents never are.
     pub fn to_json(&self, resolves_to: Option<&str>) -> Value {
-        let prompts = matches!(self.key.as_str(), "none" | "-" | "");
+        // autorewritten
+        let key_file = match self.key.as_str() {
+            "none" | "-" | "" => None,
+            path => Some(path),
+        };
+        let options = self.options.split(',').filter(|o| !o.is_empty());
         Obj::new()
             .set("name", self.name.as_str())
             .set("device", self.device.as_str())
-            .set(
-                "key_file",
-                if prompts {
-                    None
-                } else {
-                    Some(self.key.as_str())
-                },
-            )
-            .set(
-                "options",
-                self.options
-                    .split(',')
-                    .filter(|o| !o.is_empty())
-                    .collect::<Vec<_>>(),
-            )
+            .set("key_file", key_file)
+            .set("options", options.collect::<Vec<_>>())
             .set("resolves_to", resolves_to)
             .build()
     }

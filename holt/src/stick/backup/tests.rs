@@ -1008,6 +1008,11 @@ fn n10_n13_a_store_that_lost_its_snapshots_is_never_touched() {
     let first = l.snaps.remove(0);
     once_more(&mut l, 55 * GIB);
     l.refused(&[], &format!("({})", &first.id[..8]));
+    // Its tags changed by hand, by a program that doesn't note the old ID.
+    let mut l = Lab::second("n13tags");
+    l.snaps[0].id = "f".repeat(64);
+    l.snaps[0].first = "f".repeat(64);
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
     // The whole repository.
     let mut l = Lab::second("n13all");
     std::fs::remove_dir_all(l.top.p(&format!("{m}/repo"))).unwrap();
@@ -1383,9 +1388,25 @@ fn w13_w6_a_run_that_was_cut_off_goes_on_where_it_was() {
     assert!(l.said("looking through the 488 KiB that an earlier run stored, and saving up to"));
     let i = l.at("progress   0% (0 B of 488 KiB)").unwrap();
     assert!(l.did[i + 1].contains("0% (") && l.did[i + 2] == "progress the end");
-    // Nothing was cut off since: nothing to look for.
+    // PARTIAL was read back just the same.
+    let (name, _, _) = pack(1000, 9);
+    let left = format!("/backotter/machines/{ID}/cut-off/{name}");
+    l.top.file(&left, "a part of it");
     again(&mut l, 55 * GIB);
     l.answers = [Some("YES".into())].into();
+    assert_eq!(l.go(&["--exclude", "/data"]), End::Partial);
+    assert!(!at("cut-off"));
+    // A FAIL wasn't.
+    l.top.file(&left, "a part of it");
+    again(&mut l, 55 * GIB);
+    l.answers = [Some("2".into()), Some("YES".into())].into();
+    l.ends.push(("check", ran(1, "", "a pack is damaged")));
+    l.failed("doesn't read back");
+    assert!(at("cut-off"));
+    l.ends.clear();
+    // Nothing was cut off since: nothing to look for.
+    again(&mut l, 55 * GIB);
+    l.answers = [Some("2".into()), Some("YES".into())].into();
     assert_eq!(l.go(&[]), End::Pass);
     assert_eq!(l.at("rustic repair"), None);
     assert!(!l.said("was cut off"));

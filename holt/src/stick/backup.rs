@@ -1093,7 +1093,8 @@ impl Run<'_> {
         self.keep_log();
         self.check(&repo, &first, &json)?;
         let end = self.finish(&m, &repo, &first, &stamp)?;
-        if end == End::Pass {
+        // (All of the repository was read back, whatever this backup lacks.)
+        if matches!(end, End::Pass | End::Partial) {
             match m.drop_cut_off() {
                 Ok(0) => {}
                 Ok(n) => self.pc.log(&format!(

@@ -306,6 +306,15 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
         check(len(l) == 3 and [sorted(x.get("tags") or []) for x in l] == [[], [], ["excluded:/data"]],
               f"snapshots: {[(x['id'][:8], x.get('tags')) for x in l]}")
         restic_reads(v)
+        # Somebody changes a tag: its ID is another, and nothing is lost.
+        v.run(f"umount {AT}")
+        v.ok(f"mount -t ufs /dev/da0s4 {AT}; restic-bko --no-cache -r $(ls -d {AT}/backotter/machines/*)/repo --password-file /tmp/pw tag --add mine {l[2]['id']}; r=$?; umount {AT}; (exit $r)", 300)
+        rc, out = backup(v, "--exclude /data")
+        check(rc == 3 and "RESULT: PARTIAL" in out, f"after a tag was changed: {rc}: {tail(out)}")
+        closed(v)
+        now = snaps(v)
+        check(len(now) == 4 and l[2]["id"] not in [x["id"] for x in now], f"snapshots: {[(x['id'][:8], x.get('tags')) for x in now]}")
+        v.run(f"umount {AT}")
         v.poweroff()
     restore(b, n, guest, s, pc, l[1]["id"], how)
 

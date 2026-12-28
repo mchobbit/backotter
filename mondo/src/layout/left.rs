@@ -27,12 +27,6 @@ const MEDIA: &str = "/media";
 /// And those that the note names after it.
 const OTHERS: [&str; 4] = ["/tmp", "/run", "/mnt/cdrom", "/mnt/floppy"];
 
-/// Snaps in one note: there can be dozens.
-const IMAGES_MAX: usize = 5;
-
-/// How an image is mounted that a snap comes in.
-pub(super) const IMAGE: &str = "squashfs";
-
 /// Whether PATH is DIR or below it.
 fn in_dir(dir: &str, path: &str) -> bool {
     let rest = path.strip_prefix(dir.trim_end_matches('/'));
@@ -83,6 +77,7 @@ impl<'a> Walk<'a> {
     /// The names under which `open_and_list_dir` comes from START down to AT, or
     /// `None` if it doesn't.  From `/srv/` it comes to `/srv//films`.
     fn names(start: &str, at: &str) -> Option<Vec<String>> {
+        // autoreviewed: original kept
         let below = at.strip_prefix(start.trim_end_matches('/'))?;
         if !(below.is_empty() || below.starts_with('/')) {
             return None;
@@ -146,6 +141,7 @@ fn own_exclusions(facts: &Facts) -> Option<&str> {
 
 /// What whoever made the backup excluded, or `None` if nothing says that.
 fn excluded<'a>(facts: &'a Facts, walk: &Walk<'a>) -> Option<Vec<&'a str>> {
+    // autoreviewed: original kept
     // Mondo's own work goes in there too, under names of its own.
     let own = |p: &str| {
         let name = p.rsplit('/').next().unwrap_or_default();
@@ -477,15 +473,25 @@ fn beside<'a>(facts: &'a Facts, walk: &Walk<'_>, listed: bool) -> Beside<'a> {
     all
 }
 
+/// Snaps in one note: there can be dozens.
+const IMAGES_MAX: usize = 5;
+
+/// How an image is mounted that a snap comes in.
+pub(super) const IMAGE: &str = "squashfs";
+
 /// Where an image was mounted, a snap's as a rule, of which the backup has files,
 /// and how many each has.
 pub(super) fn images_with_files(facts: &Facts) -> Vec<(&str, u64)> {
+    // autorewritten
     let mounts = facts.mounts.here().into_iter().flatten();
     let mounts = mounts.map(|m| (m.fstype.as_str(), m.target.as_str()));
     let df = facts.df.here().into_iter().flatten();
-    let all = mounts.chain(df.map(|d| (d.kind.as_str(), d.target.as_str())));
-    let at: BTreeSet<&str> = all.filter(|m| m.0 == IMAGE).map(|m| m.1).collect();
-    let all = at.into_iter().map(|a| (a, refuse::files_at(facts, a)));
+    let df = df.map(|d| (d.kind.as_str(), d.target.as_str()));
+    let images = mounts.chain(df).filter(|(kind, _)| *kind == IMAGE);
+    // Most are in both.
+    let places: BTreeSet<&str> = images.map(|(_, at)| at).collect();
+    let count = |at| (at, refuse::files_at(facts, at));
+    let all = places.into_iter().map(count);
     all.filter(|(_, files)| *files > 0).collect()
 }
 
@@ -493,17 +499,18 @@ pub(super) fn images_with_files(facts: &Facts) -> Vec<(&str, u64)> {
 /// files of every snap, and they are restored below the directory on which
 /// snapd mounts the snap again.
 fn images(work: &mut Work<'_>) {
+    // autorewritten
     let all = images_with_files(work.facts);
     if all.is_empty() {
         return;
     }
-    let at: Vec<&str> = all.iter().map(|(at, _)| *at).collect();
+    let (places, files): (Vec<&str>, Vec<u64>) = all.into_iter().unzip();
     let text = format!(
         "images such as snaps were mounted on {}, and Mondo saves what is in them like any other \
          files: {} files and directories.  They are restored too and take room, but as soon as \
          the images are mounted again, nobody sees them",
-        list(&at, IMAGES_MAX),
-        all.iter().map(|(_, files)| files).sum::<u64>()
+        list(&places, IMAGES_MAX),
+        files.iter().sum::<u64>()
     );
     work.marks.note("snaps", text);
 }
@@ -533,6 +540,7 @@ mod tests {
 
     #[test]
     fn what_was_excluded_is_told() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.left_out = Some(LINE.into());
         let want = "not in the backup, so gone after a restore: whatever was in /media, which \
@@ -561,6 +569,7 @@ mod tests {
 
     #[test]
     fn what_mondo_looked_at() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.left_out = Some(LINE.into());
         for (at, read, out) in [
@@ -596,6 +605,7 @@ mod tests {
     /// Mondo compares the paths as they are spelled.
     #[test]
     fn a_path_counts_as_it_is_spelled() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.exclude = Some("|/srv/|/opt".into());
         assert!(was_read(&f, "/srv") && !is_excluded(&f, "/srv"));
@@ -653,6 +663,7 @@ mod tests {
 
     #[test]
     fn a_backup_of_some_directories_is_told_of() {
+        // autoreviewed: original kept
         assert_eq!(less(&deb()), None);
         let mut f = deb();
         only(&mut f, REVIEWED);
@@ -682,6 +693,7 @@ mod tests {
 
     #[test]
     fn a_list_of_everything_is_no_alarm() {
+        // autoreviewed: original kept
         let mut f = deb();
         let all = format!("{REVIEWED}|/dev|/home|/opt|/proc|/root/|/run|/srv|/sys|/tmp");
         f.include = Some(format!("|{all}"));
@@ -710,6 +722,7 @@ mod tests {
     /// only the log can tell.
     #[test]
     fn a_part_of_a_directory_is_told_of() {
+        // autoreviewed: original kept
         let top = "/bin|/dev|/home|/lib|/lib64|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp";
         let of = |more: &str| {
             let mut f = data(deb(), 7);
@@ -780,6 +793,7 @@ mod tests {
 
     /// F with a disk at /data, of which the backup has FILES.
     fn data(mut f: Facts, files: u64) -> Facts {
+        // autoreviewed: original kept
         let id = "11111111-2222-3333-4444-555555555555";
         if !here(&mut f.mountlist).iter().any(|r| r.mount == "/data") {
             row(&mut f, &format!("/dev/vdb1 /data ext4 1048576 {id}"));
@@ -798,6 +812,7 @@ mod tests {
 
     #[test]
     fn a_backup_from_a_list_of_files_is_told_of() {
+        // autoreviewed: original kept
         let mut f = deb();
         (f.include, f.own_list) = (Some("/root/files".into()), Some("/root/files".into()));
         let [level, what, why] = less(&f).unwrap();
@@ -820,6 +835,7 @@ mod tests {
     /// As after damage in the log.
     #[test]
     fn a_list_that_the_backup_contradicts_is_told_of() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.include = Some("/root/files".into());
         let [level, what, why] = less(&f).unwrap();
@@ -841,6 +857,7 @@ mod tests {
 
     #[test]
     fn a_backup_of_everything_that_lacks_what_every_system_has_is_told_of() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.names.kept.remove("srv");
         assert_eq!(less(&f), None);
@@ -866,6 +883,7 @@ mod tests {
     /// Mondo takes the disk below `/media` only by name.
     #[test]
     fn a_disk_beside_everything_is_no_alarm() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.include = Some("|/|/media/data".into());
         assert_eq!(less(&f), None);
@@ -884,6 +902,7 @@ mod tests {
     /// Where the log is missing too, the backup of a system without /srv is one of all.
     #[test]
     fn what_is_missing_without_a_log_is_certain_only_if_no_system_lacks_it() {
+        // autoreviewed: original kept
         let mut f = no_log(deb());
         f.names.kept.remove("srv");
         let [level, what, why] = less(&f).unwrap();
@@ -909,6 +928,7 @@ mod tests {
 
     #[test]
     fn a_log_that_does_not_say_what_was_saved_is_told_of() {
+        // autoreviewed: original kept
         let mut f = deb();
         f.include = None;
         let [level, what, why] = less(&f).unwrap();
@@ -937,6 +957,7 @@ mod tests {
 
     #[test]
     fn files_of_mounted_snaps_are_told_of() {
+        // autoreviewed: original kept
         let mut f = ubuefi();
         assert_eq!(note(&made(&f, &[]), "snaps"), None);
         let snap = "/var/lib/snapd/snaps/core24_1643.snap /snap/core24/1643 squashfs ro,nodev";

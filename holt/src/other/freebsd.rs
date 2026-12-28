@@ -263,6 +263,35 @@ pub fn gpt_node(name: &str) -> Option<String> {
     glabel_node("gpt/", &gpt_label_bytes(name))
 }
 
+/// The names one driver's disks have beside their own, as (own, other):
+/// FreeBSD 14 and later call an NVMe disk nda0 and make /dev/nvd0, its name
+/// in older releases, a link to it; an fstab from then still has that one.
+/// The unit's number is the same (`disk_add_alias`).
+const ALIASES: [(&str, &str); 2] = [("nda", "nvd"), ("sdda", "mmcsd")];
+
+/// NAME, one of the kernel's other names for a disk or a partition of it
+/// (nvd0p2), by the disk's own (nda0p2); None for any other name.
+pub(crate) fn own_name(name: &str) -> Option<String> {
+    ALIASES.iter().find_map(|(own, other)| {
+        let rest = name.strip_prefix(other)?;
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            .then(|| format!("{own}{rest}"))
+    })
+}
+
+/// The device spec SPEC by its disk's own name, where /dev has the other one
+/// as a link to it: /dev/nda0p2 for /dev/nvd0p2 (.eli too); else SPEC.
+pub(super) fn real_spec(sys: &Sys, spec: &str) -> String {
+    let (dev, eli) = spec
+        .strip_suffix(".eli")
+        .map_or((spec, ""), |d| (d, ".eli"));
+    let own = dev.strip_prefix("/dev/").and_then(own_name);
+    match own.filter(|own| sys.readlink(dev).as_ref() == Some(own)) {
+        Some(own) => format!("/dev/{own}{eli}"),
+        None => spec.to_string(),
+    }
+}
+
 /// The partition a device spec names: /dev/vtbd0p2, /dev/gpt/LABEL,
 /// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL;
 /// and `DragonFly`'s /dev/part-by-label/NAME.LETTER, the partition LETTER of
@@ -444,6 +473,7 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     // The disks among NAMES a device spec stands on, with the provider
     // that says so.
     let under = |spec: &str| -> Vec<(String, String)> {
+        let spec = &real_spec(sys, spec);
         let p = spec.strip_prefix("/dev/").unwrap_or(spec);
         let mut v: Vec<(String, String)> = geom
             .iter()
@@ -562,6 +592,7 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     let geom = geom_disks(&sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default());
     let mut on: Vec<String> = Vec::new();
     for v in vdevs {
+        let v = &real_spec(sys, v);
         let p = v.strip_prefix("/dev/").unwrap_or(v);
         match geom.iter().find(|(n, _)| n == p) {
             Some((_, disks)) => on.extend(disks.iter().cloned()),
@@ -742,6 +773,8 @@ pub fn report_only(
         seen.push((d, found, labels));
     }
     let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
+    // The partition a mount, an fstab line or a swap is on.
+    let device = |spec: &str| resolve(&real_spec(sys, spec), &seen);
     // What --only-disk leaves out: the devices (disks and partitions) of
     // the disks not chosen, the pools only they hold, and the mounts of
     // those, with what's mounted below them or nullfs-mounted from there.
@@ -752,7 +785,7 @@ pub fn report_only(
             std::iter::once(d.name.clone()).chain(f.iter().map(|p| p.name.clone()))
         })
         .collect();
-    let on_out = |spec: &str| resolve(spec, &seen).is_some_and(|n| out_devs.contains(&n));
+    let on_out = |spec: &str| device(spec).is_some_and(|n| out_devs.contains(&n));
     let kept_pools = label_pools(
         seen.iter()
             .enumerate()
@@ -835,7 +868,7 @@ pub fn report_only(
     let mounted_at = |name: &str| -> Vec<String> {
         let mut t: Vec<String> = mount_list
             .iter()
-            .filter(|m| resolve(&m.spec, &seen).as_deref() == Some(name))
+            .filter(|m| device(&m.spec).as_deref() == Some(name))
             .map(|m| m.file.clone())
             .collect();
         t.sort();
@@ -895,7 +928,7 @@ pub fn report_only(
                 // remove it), where it's mounted.
                 if let Some(mp) = mount_list
                     .iter()
-                    .find(|m| resolve(&m.spec, &seen).as_deref() == Some(f.name.as_str()))
+                    .find(|m| device(&m.spec).as_deref() == Some(f.name.as_str()))
                     .map(|m| m.file.clone())
                 {
                     extra.put(
@@ -955,7 +988,7 @@ pub fn report_only(
                     .set("source", m.spec.as_str())
                     .set("fstype", m.vfstype.as_str())
                     .set("options", m.options.as_str())
-                    .set("device", resolve(&m.spec, &seen))
+                    .set("device", device(&m.spec))
                     .build(),
                 &m.spec,
             )
@@ -968,7 +1001,7 @@ pub fn report_only(
             mounts::parse_fstab(&t)
                 .iter()
                 .filter(|e| !on_out(&e.spec))
-                .map(|e| super::geli::mark(e.to_json(resolve(&e.spec, &seen).as_deref()), &e.spec))
+                .map(|e| super::geli::mark(e.to_json(device(&e.spec).as_deref()), &e.spec))
                 .collect(),
         ),
         None => Value::Null,
@@ -986,9 +1019,9 @@ pub fn report_only(
                 Obj::new()
                     .set("file", f[0])
                     .set("size_bytes", kib * 1024)
-                    .set("device", resolve(f[0], &seen))
+                    .set("device", device(f[0]))
                     .build(),
-                f[0],
+                &real_spec(sys, f[0]),
                 &seen,
             ))
         })
@@ -1654,10 +1687,16 @@ pub(super) mod tests {
         t: &crate::testutil::Tree,
         r: crate::sys::FakeRunner,
     ) -> (Value, crate::load::commands::Built, Vec<String>) {
-        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
         let sys = Sys::new(t.root(), Box::new(r), true);
         let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
         let v = report(&sys, Family::FreeBsd, Some(&os), "2026-12-14T00:00:00Z");
+        let (b, lines) = plan_of(&v);
+        (v, b, lines)
+    }
+
+    /// load's plan of the dump V, as `dump_and_plan` gives it.
+    fn plan_of(v: &Value) -> (crate::load::commands::Built, Vec<String>) {
+        use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
         let l = Layout::from_json(v.clone()).unwrap();
         let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
             unreachable!()
@@ -1695,7 +1734,7 @@ pub(super) mod tests {
             )
         })
         .collect();
-        (v, b, lines)
+        (b, lines)
     }
 
     /// Audit other-1: an ESP nothing mounts (no /boot/efi line in fstab) is
@@ -1859,5 +1898,147 @@ pub(super) mod tests {
             }
         }
         assert!(dropped.is_empty(), "{dropped:#?}");
+    }
+
+    /// `uefi_ufs` on NVMe disks, nda0 and nda1 (/data), whose fstab and
+    /// mounts have their other names; LINKS: with /dev's links from those.
+    fn nda_ufs(tag: &str, links: bool) -> (crate::testutil::Tree, crate::sys::FakeRunner) {
+        let mut data = gpt_disk(1, &[(UFS_T, 2048, 6000)]);
+        put_ufs(&mut data, 2048);
+        let data = Some((data, "/dev/nvd1p1\t/data\tufs\trw"));
+        let (t, r, _) = uefi_ufs(tag, "/dev/nvd0p2", data);
+        let mut answers = crate::sys::FakeRunner::default();
+        for (k, v) in &r.answers {
+            let own = |s: &str| s.replace("vtbd", "nda");
+            answers = answers.with(&own(k), &own(v));
+        }
+        for (n, old) in [("nda0", "vtbd0"), ("nda1", "vtbd1")] {
+            let dev = t.root().join("dev");
+            std::fs::rename(dev.join(old), dev.join(n)).unwrap();
+        }
+        if links {
+            t.symlink("/dev/nvd0p2", "nda0p2").symlink("/dev/nvd1p1", "nda1p1");
+        }
+        (t, answers)
+    }
+
+    /// FreeBSD 14 and later call an NVMe disk nda0; an fstab from before has
+    /// /dev/nvd0p2, which the kernel makes a link to nda0p2.  The dump gives
+    /// those lines and mounts the partition, so load mounts / from it; the
+    /// second disk is the other number's.
+    #[test]
+    fn an_nvme_disks_older_name_is_its_partition() {
+        let devices = |v: &Value, list: &str, k: &str| -> Vec<Option<String>> {
+            let of = |e: &Value| e.get(k).and_then(Value::as_str).map(str::to_string);
+            v.arr_at(&["storage", list]).iter().map(of).collect()
+        };
+        let both = [Some("nda0p2".to_string()), Some("nda1p1".to_string())];
+        let (t, r) = nda_ufs("fbsd-nvd", true);
+        let (v, b, lines) = dump_and_plan(&t, r);
+        assert_eq!(devices(&v, "mounts", "device"), both);
+        assert_eq!(devices(&v, "fstab", "resolves_to"), both);
+        // The names stay as the source had them.
+        assert_eq!(
+            devices(&v, "fstab", "spec"),
+            [Some("/dev/nvd0p2".to_string()), Some("/dev/nvd1p1".to_string())]
+        );
+        let at = |d: &str| {
+            let p = ["storage", "disks", d, "partitions", if d == "0" { "1" } else { "0" }, "mounted_at"];
+            v.at(&p).map(Value::compact)
+        };
+        assert_eq!([at("0"), at("1")], [Some("[\"/\"]".into()), Some("[\"/data\"]".into())]);
+        assert!(!b.problems.iter().any(|p| p.contains("mounts /")), "{:?}", b.problems);
+        assert!(
+            lines.iter().any(|l| l.starts_with("Mount:") && l.contains("/dev/vtbd4p2")),
+            "{lines:#?}"
+        );
+        // A name that is no link here is no disk's: the dump doesn't guess.
+        let (t, r) = nda_ufs("fbsd-nvd-none", false);
+        let (v, _, _) = dump_and_plan(&t, r);
+        assert_eq!(devices(&v, "mounts", "device"), [None, None]);
+    }
+
+    /// The older dump of that system: no device for its lines, and nothing
+    /// said of /.snap.  load restores it all the same, and its plan says
+    /// what it can't know of the source.
+    #[test]
+    fn an_older_dump_without_snap_dir_is_told_of() {
+        let (t, r) = nda_ufs("fbsd-nvd-older", true);
+        let (mut v, b, _) = dump_and_plan(&t, r);
+        let told = |b: &crate::load::commands::Built| -> Vec<String> {
+            let of = |n: &&String| n.contains(".snap");
+            b.notes.iter().filter(of).cloned().collect()
+        };
+        assert_eq!(told(&b), [""; 0]);
+        for (list, dev) in [("mounts", "device"), ("fstab", "resolves_to")] {
+            let l = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
+            for e in l.unwrap() {
+                e.put(dev, Value::Null);
+            }
+        }
+        for (d, p) in [("0", "1"), ("1", "0")] {
+            let p = v.at_mut(&["storage", "disks", d, "partitions", p]).unwrap();
+            assert_eq!(p.get("snap_dir"), Some(&Value::Bool(false)));
+            p.put("snap_dir", Value::Null);
+        }
+        let (b, _) = plan_of(&v);
+        assert!(!b.problems.iter().any(|p| p.contains("mounts /")), "{:?}", b.problems);
+        let n = told(&b);
+        assert_eq!(n.len(), 2, "{n:?}");
+        assert!(n[0].starts_with("/ (nda0p2): this older dump doesn't say whether the source had /.snap;"), "{n:?}");
+        assert!(n[1].starts_with("/data (nda1p1): this older dump doesn't say whether the source had /data/.snap;"), "{n:?}");
+    }
+
+    /// The disk under a / mounted as /dev/nvd0p2 is needed: --exclude-disk
+    /// nda0 is refused, by the GEOM tree or by the disk's own partitions.
+    /// And a pool's vdev by such a name is on that disk.
+    #[test]
+    fn a_disk_the_system_has_by_its_other_name_is_needed() {
+        let s = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let geom = "0 DISK nda0 4194304 512 hd 16 sc 63\n1 PART nda0p2 2076160 512 i 2 o 2097152 ty freebsd-ufs xs GPT\n0 DISK nda1 4194304 512 hd 16 sc 63\n1 PART nda1p1 2023936 512 i 1 o 1048576 ty freebsd-ufs xs GPT\n";
+        for conftxt in [geom, ""] {
+            let (t, r) = nda_ufs("fbsd-nvd-needed", true);
+            let r = r
+                .with("sysctl -n kern.geom.conftxt", conftxt)
+                .with("swapctl -l", "");
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let e = choose_disks(&sys, &[], &s(&["nda0"])).unwrap_err();
+            assert!(
+                e.starts_with("--exclude-disk nda0: the system being dumped needs this disk (/ is mounted from nda0p2"),
+                "{e}"
+            );
+            // /data's disk can go, by either option.
+            let kept = s(&["nda0"]);
+            assert_eq!(choose_disks(&sys, &[], &s(&["nda1"])).unwrap().0, kept);
+            assert_eq!(choose_disks(&sys, &kept, &[]).unwrap().0, kept);
+            let seen = read_named(&sys, &s(&["nda0", "nda1"]));
+            let on = |v: &str| disks_of(&sys, &s(&[v]), &seen);
+            assert_eq!(on("/dev/nvd1p1"), ["nda1"], "{conftxt}");
+            assert_eq!(on("/dev/nvd0p2"), ["nda0"], "{conftxt}");
+            assert_eq!(on("/dev/nvd7p1"), [""; 0]);
+        }
+    }
+
+    /// `MidnightBSD` 4.1 calls the disk itself nvd0 (kern.disks), a node and
+    /// no link: its lines are that disk's, as before.
+    #[test]
+    fn a_disk_that_is_nvd0_itself_keeps_its_name() {
+        let t = crate::testutil::Tree::new("fbsd-nvd-own");
+        t.file("/dev/nvd0p2", "").file("/dev/nda1p2", "");
+        t.symlink("/dev/nvd1p2", "nda1p2").symlink("/dev/nvd2p2", "nda1p2");
+        t.symlink("/dev/mmcsd0s1a", "sdda0s1a");
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        for (spec, is) in [
+            ("/dev/nvd0p2", "/dev/nvd0p2"),
+            ("/dev/nvd1p2", "/dev/nda1p2"),
+            ("/dev/nvd1p2.eli", "/dev/nda1p2.eli"),
+            // A link that leads elsewhere isn't the kernel's.
+            ("/dev/nvd2p2", "/dev/nvd2p2"),
+            ("/dev/mmcsd0s1a", "/dev/sdda0s1a"),
+            ("/dev/gpt/root", "/dev/gpt/root"),
+            ("zroot/ROOT/default", "zroot/ROOT/default"),
+        ] {
+            assert_eq!(real_spec(&sys, spec), is);
+        }
     }
 }

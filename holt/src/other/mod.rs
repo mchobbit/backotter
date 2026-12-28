@@ -20,6 +20,7 @@ pub mod illumos;
 pub mod labelled;
 pub mod load;
 pub mod offline;
+pub mod rootmeta;
 pub mod softraid;
 pub mod tree;
 

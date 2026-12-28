@@ -221,35 +221,39 @@ fn made_at(src: &dyn ByteSource, b: &[u8]) -> Option<u64> {
 /// it is its internal log's (a one-group XFS's log starts at block 7, 28
 /// KiB in).
 pub fn external_log(src: &dyn ByteSource) -> Option<Content> {
-    // autoreviewed: original kept
-    const XLOG_MAGIC: u32 = 0xfeed_babe;
+    // autorewritten
     let head = src.read_at(0, 256 << 10);
-    let (off, rec) = (0..head.len() / 512)
-        .map(|i| (i * 512, sub(&head, i * 512, 512)))
-        .take_while(|(_, r)| sub(r, 0, 4) != b"XFSB")
-        .find(|(_, r)| {
-            // magic, version 1 or 2, a record length within the log buffer
-            // size limit, a known format, and a filesystem UUID.
-            be32(r, 0) == XLOG_MAGIC
-                && matches!(be32(r, 8), 1 | 2)
-                && be32(r, 12) <= 256 << 10
-                && matches!(be32(r, 300), 1..=3)
-                && sub(r, 304, 16).iter().any(|&b| b != 0)
-        })?;
-    let d = Obj::new()
-        .set("filesystem_uuid", uuid(sub(rec, 304, 16)))
-        .set("record_offset", off as u64)
-        .set("log_version", be32(rec, 8))
-        .set("cycle", be32(rec, 4));
+    let (offset, header) = (0_u64..)
+        .step_by(512)
+        .zip(head.chunks_exact(512))
+        .take_while(|(_, sector)| !sector.starts_with(b"XFSB"))
+        .find(|(_, sector)| is_log_record(sector))?;
     Some(Content {
         kind: "xfs_external_log".into(),
         usage: "other",
         uuid: None,
         label: None,
         version: None,
-        details: d,
+        details: Obj::new()
+            .set("filesystem_uuid", uuid(sub(header, 304, 16)))
+            .set("record_offset", offset)
+            .set("log_version", be32(header, 8))
+            .set("cycle", be32(header, 4)),
         extra: None,
     })
+}
+
+/// Whether SECTOR is the header of a log record: its magic, version 1 or 2, a
+/// record length within the log buffer size limit, a known format, and a
+/// filesystem UUID.
+fn is_log_record(sector: &[u8]) -> bool {
+    const XLOG_MAGIC: u32 = 0xfeed_babe;
+    const LOG_BUFFER_MAX: u32 = 256 << 10;
+    be32(sector, 0) == XLOG_MAGIC
+        && matches!(be32(sector, 8), 1 | 2)
+        && be32(sector, 12) <= LOG_BUFFER_MAX
+        && matches!(be32(sector, 300), 1..=3)
+        && !crate::bytes::is_zero(sub(sector, 304, 16))
 }
 
 #[cfg(test)]

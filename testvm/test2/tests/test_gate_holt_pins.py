@@ -187,6 +187,8 @@ class Script(tgh.Script):
     """holt-test.sh's step, with the fakes of test_gate_holt."""
 
     test_cargo_test_asks_for_the_spec = test_no_spec = None
+    test_the_sampler_leaves_a_directorys_atime = test_the_peak_is_what_du_counts = None
+    test_every_cargo_step_builds_with_the_same_settings = None
 
     def test_the_pinned_ones_alone_are_run(self):
         o, info, calls = self.run_it()

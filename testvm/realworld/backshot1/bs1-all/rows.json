@@ -2232,7 +2232,7 @@
    "unlock": "none",
    "extra_checks": [],
    "est_min": 35,
-   "notes": "First run on g3 2026-12-27 (run debian-13-20261227-171420, I and R; B not run yet; docs/design/vitruvian.md \"Real run\"): install 5 with the ISO copy, phase1 2, the restore 3, 0 unexpected. Runs are named debian-13: its os-release is Debian's. The desktop needs a monitor, and g3 shows none. est: install 5, first boot + stage + adopt + restart 5, R 8, B 12, margin 5.",
+   "notes": "First run on g3 2026-12-27 (run debian-13-20261227-171420, I and R; B not run yet; docs/design/vitruvian.md \"Real run\"): install 5 with the ISO copy, phase1 2, the restore 3, 0 unexpected. Its 32 layout differences, all GRUB's menu and kernel words and approved, are allowed by bs1-layout's rule vitruvian_menu since 2026-12-28. Runs are named debian-13: its os-release is Debian's. The desktop needs a monitor, and g3 shows none. est: install 5, first boot + stage + adopt + restart 5, R 8, B 12, margin 5.",
    "mode": "cycle",
    "halves": [
     "I",

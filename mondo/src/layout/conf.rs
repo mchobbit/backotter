@@ -5,12 +5,6 @@ use super::NotUnderstood;
 use super::tables::{bad, plain, rows};
 use std::collections::BTreeMap;
 
-/// The words of a kernel command line, in their order.
-pub type Cmdline = Vec<(String, Option<String>)>;
-
-/// Words of a command line, or of one kind in a menu: the kernel takes 2 KiB.
-pub(super) const WORDS_MAX: usize = 4096;
-
 /// `mke2fs.conf`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Mke2fs {
@@ -282,6 +276,64 @@ fn unescape(text: &str) -> String {
     out
 }
 
+/// The words of a kernel command line, in their order.
+pub type Cmdline = Vec<(String, Option<String>)>;
+
+/// Words of a command line, or of one kind in a menu: the kernel takes 2 KiB.
+pub(super) const WORDS_MAX: usize = 4096;
+
+/// The kernel's own reading: words by white space, `"` around a value or
+/// around the whole word.
+///
+/// # Errors
+///
+/// As `mondo`, and a quote without its end.
+pub fn cmdline(what: &str, text: &[u8]) -> Result<Cmdline, NotUnderstood> {
+    // autorewritten
+    let mut out = Cmdline::new();
+    for row in rows(what, text) {
+        let (n, line) = row?;
+        out.extend(kernel_words(line).ok_or_else(|| bad(what, n, line))?);
+        if out.len() > WORDS_MAX {
+            return Err(bad(what, n, "it has too many words"));
+        }
+    }
+    Ok(out)
+}
+
+fn kernel_words(line: &str) -> Option<Cmdline> {
+    let mut quoted = false;
+    let ends_word = |c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_ascii_whitespace()
+    };
+    let words = line.split(ends_word).filter(|word| !word.is_empty());
+    let words = words.map(kernel_word).collect::<Option<_>>()?;
+    (!quoted).then_some(words)
+}
+
+/// `None` if it has no key.
+pub(super) fn kernel_word(word: &str) -> Option<(String, Option<String>)> {
+    // autorewritten
+    let whole = word.starts_with('"');
+    let word = without_quotes(word);
+    let (key, value) = match word.split_once('=') {
+        // The quotes were around both: any others are text.
+        Some((key, value)) if whole => (key, Some(value)),
+        Some((key, value)) => (key, Some(without_quotes(value))),
+        None => (word, None),
+    };
+    (!key.is_empty()).then(|| (key.to_owned(), value.map(str::to_owned)))
+}
+
+/// Only a `"` at the start makes one at the end count, and that can be missing.
+fn without_quotes(text: &str) -> &str {
+    match text.strip_prefix('"') {
+        Some(inner) => inner.strip_suffix('"').unwrap_or(inner),
+        None => text,
+    }
+}
+
 /// TEXT as far as it is text: for a file that no parser can use, but which can
 /// still have a word that speaks of encryption.
 pub(super) fn legible(text: &[u8]) -> String {
@@ -337,60 +389,6 @@ pub(super) fn grub_words(text: &str) -> Cmdline {
         }
     }
     all
-}
-
-/// The kernel's own reading: words by white space, `"` around a value or
-/// around the whole word.
-///
-/// # Errors
-///
-/// As `mondo`, and a quote without its end.
-pub fn cmdline(what: &str, text: &[u8]) -> Result<Cmdline, NotUnderstood> {
-    let mut out = Cmdline::new();
-    for row in rows(what, text) {
-        let (n, line) = row?;
-        out.extend(kernel_words(line).ok_or_else(|| bad(what, n, line))?);
-        if out.len() > WORDS_MAX {
-            return Err(bad(what, n, "it has too many words"));
-        }
-    }
-    Ok(out)
-}
-
-fn kernel_words(line: &str) -> Option<Cmdline> {
-    let mut out = Cmdline::new();
-    let mut quoted = false;
-    let ends = |c: char| {
-        quoted ^= c == '"';
-        !quoted && c.is_ascii_whitespace()
-    };
-    for w in line.split(ends).filter(|w| !w.is_empty()) {
-        out.push(kernel_word(w)?);
-    }
-    (!quoted).then_some(out)
-}
-
-pub(super) fn kernel_word(word: &str) -> Option<(String, Option<String>)> {
-    let bare = |s: &str| {
-        let s = match s.strip_prefix('"') {
-            Some(inner) => inner.strip_suffix('"').unwrap_or(inner),
-            None => s,
-        };
-        s.to_owned()
-    };
-    if word.starts_with('"') {
-        let word = bare(word);
-        return Some(match word.split_once('=') {
-            Some((k, v)) => (k.into(), Some(v.into())),
-            None => (word, None),
-        })
-        .filter(|(k, _)| !k.is_empty());
-    }
-    let (key, value) = match word.split_once('=') {
-        Some((k, v)) => (k, Some(bare(v))),
-        None => (word, None),
-    };
-    (!key.is_empty()).then(|| (key.into(), value))
 }
 
 /// `BOOTX64.CSV`: file and label of each line.

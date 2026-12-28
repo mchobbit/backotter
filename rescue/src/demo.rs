@@ -1417,7 +1417,10 @@ impl Follow {
                     if self.cmds.len() >= CMDS_MAX {
                         self.cmds.remove(0);
                     }
-                    self.cmds.push(Clean::line(&format!("{st}{at}: {}", words.join(" ")), cap::LOG_LINE));
+                    // A file written, a check and a note have no argv: what
+                    // is done instead, never a line with nothing on it.
+                    let said = if words.is_empty() { what.clone() } else { words.join(" ") };
+                    self.cmds.push(Clean::line(&format!("{st}{at}: {said}"), cap::LOG_LINE));
                 }
                 let mut t = if would && !runs_dry { format!("would run: {what}") } else { what };
                 self.doing = Some(Clean::line(&t, cap::LINE));
@@ -1741,6 +1744,18 @@ mod tests {
             let mut f = fed(GOOD);
             f.feed(format!("{line}\n").as_bytes(), 6000);
             assert_eq!(f.now.as_ref().map(Clean::as_str), Some(now));
+        }
+        // The list of commands has a line for each: bko-holt gives those
+        // without a command an empty argv.
+        for (line, listed) in [
+            (r#"{"event":"cmd","stage":"boot","n":1,"of":4,"kind":"write","argv":[],"path":"/mnt/bko-target/etc/fstab","would":true}"#, "boot 1/4: writing /mnt/bko-target/etc/fstab"),
+            (r#"{"event":"cmd","stage":"boot","n":2,"of":4,"kind":"check","argv":[],"dev":"/dev/sdb1","would":true}"#, "boot 2/4: checking /dev/sdb1"),
+            (r#"{"event":"cmd","stage":"boot","n":3,"of":4,"kind":"note","argv":[],"why":"the ESP is copied","would":true}"#, "boot 3/4: the ESP is copied"),
+            (r#"{"event":"cmd","stage":"boot","n":4,"of":4,"kind":"run","argv":["umount","/mnt"],"why":"x","would":true}"#, "boot 4/4: umount /mnt"),
+        ] {
+            let mut f = fed(GOOD);
+            f.feed(format!("{line}\n").as_bytes(), 6000);
+            assert_eq!(f.cmds.last().map(Clean::as_str), Some(listed));
         }
     }
 

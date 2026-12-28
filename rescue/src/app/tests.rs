@@ -5236,6 +5236,7 @@ fn a_dry_run_runs_every_command_as_would_and_writes_nothing() {
     assert!(!screen.contains("Restart") && !screen.contains("Power off"), "{screen}");
     let cmds = ui.text("The commands that would run", 0);
     assert!(cmds.contains("partition 1/25: "), "{cmds}");
+    assert!(cmds.contains("partition 4/25: the new partitions' old content"), "a step without a command says what it does: {cmds}");
     // Nothing went to the stick: no read-write mount, no log.
     assert!(!seen.ran.iter().any(|(l, _, _)| l.contains(" -o rw,")), "{:#?}", seen.ran);
     assert!(!t.base.0.join("stick").exists() && !t.base.0.join("restore-logs").exists());

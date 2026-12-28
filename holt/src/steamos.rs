@@ -87,6 +87,7 @@ pub(crate) fn other_slot(s: &str) -> &'static str {
 /// Where the backup tree has the filesystem of partlabel LABEL, SELF the
 /// booted slot (None: a label that isn't one of the eight).
 pub(crate) fn tree_path(label: &str, slf: &str) -> Option<&'static str> {
+    // autoreviewed: original kept
     let o = other_slot(slf);
     let (role, slot) = match label.split_once('-') {
         Some((r, s)) if s == "A" || s == "B" => (r, Some(s)),
@@ -123,6 +124,7 @@ pub(crate) struct Role {
 
 impl Role {
     fn from_part(p: &Value, tree_at: Option<&str>) -> Self {
+        // autoreviewed: original kept
         let s = |path: &[&str]| p.at(path).and_then(Value::as_str).map(str::to_string);
         let at: Vec<String> = p
             .get("mounted_at")
@@ -151,6 +153,7 @@ impl Role {
     }
 
     fn json(&self) -> Value {
+        // autoreviewed: original kept
         Obj::new()
             .set("partlabel", self.partlabel.as_str())
             .set("device", self.dev.as_str())
@@ -376,6 +379,7 @@ pub(crate) fn parse_compsize(out: &str) -> Option<(u64, u64, u64, u64)> {
 /// (the roles found, by partlabel; the disk's other partlabels).  None when
 /// `/` isn't on a partition named rootfs-A or rootfs-B.
 pub(crate) fn find(disks: &[Value]) -> Option<(String, Vec<Role>, Vec<String>)> {
+    // autoreviewed: original kept
     let parts = |d: &Value| -> Vec<Value> {
         d.get("partitions")
             .and_then(Value::as_array)
@@ -1029,109 +1033,368 @@ pub(crate) fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|&(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    // --- The eight partitions ---
 
     #[test]
     fn tree_paths() {
-        assert_eq!(tree_path("rootfs-A", "A"), Some("/"));
-        assert_eq!(tree_path("rootfs-B", "A"), Some("/var/mnt"));
-        assert_eq!(tree_path("var-B", "B"), Some("/var"));
-        assert_eq!(tree_path("var-A", "B"), Some("/var/mnt/var"));
-        assert_eq!(tree_path("efi-A", "B"), Some("/var/mnt/efi"));
-        assert_eq!(tree_path("efi-B", "B"), Some("/efi"));
-        assert_eq!(tree_path("esp", "B"), Some("/esp"));
-        assert_eq!(tree_path("home", "A"), Some("/home"));
-        assert_eq!(tree_path("verity-A", "A"), None);
-        assert_eq!(tree_path("rootfs-C", "A"), None);
+        // autorewritten
+        for (label, path) in [
+            ("esp", "/esp"),
+            ("efi-A", "/efi"),
+            ("efi-B", "/var/mnt/efi"),
+            ("rootfs-A", "/"),
+            ("rootfs-B", "/var/mnt"),
+            ("var-A", "/var"),
+            ("var-B", "/var/mnt/var"),
+            ("home", "/home"),
+        ] {
+            assert_eq!(tree_path(label, "A"), Some(path), "{label}");
+            // With B booted the slots change places.
+            let twin = match label.split_once('-') {
+                Some((kind, slot)) => format!("{kind}-{}", other_slot(slot)),
+                None => label.to_string(),
+            };
+            assert_eq!(tree_path(&twin, "B"), Some(path), "{twin}");
+        }
+        for label in [
+            "",
+            "rootfs",
+            "rootfs-",
+            "rootfs-C",
+            "rootfs-A-B",
+            "esp-A",
+            "esp-",
+            "home-B",
+            "verity-A",
+        ] {
+            assert_eq!(tree_path(label, "A"), None, "{label}");
+        }
+        // What isn't A counts as B's twin, but no partition is its own.
+        assert_eq!(
+            (other_slot("A"), other_slot("B"), other_slot("C")),
+            ("B", "A", "A")
+        );
+        assert_eq!(tree_path("rootfs-A", "C"), Some("/var/mnt"));
+        assert_eq!(tree_path("rootfs-B", "C"), None);
+        assert_eq!(tree_path("rootfs-C", "C"), None);
     }
 
-    fn conf(t: &str) -> Vec<(String, String)> {
-        parse_conf(t)
+    /// A disk of the dump's: its partitions vda1, vda2 ..., each a partlabel
+    /// and where it is mounted.
+    fn disk(parts: &[(&str, &[&str])]) -> Value {
+        // autorewritten
+        let parts: Vec<Obj> = (1..)
+            .zip(parts)
+            .map(|(n, (label, mounts))| {
+                let fstype = match label.split('-').next() {
+                    Some("rootfs") => "btrfs",
+                    Some("var" | "home") => "ext4",
+                    _ => "vfat",
+                };
+                Obj::new()
+                    .set("name", format!("vda{n}"))
+                    .set("partlabel", *label)
+                    .set("content", Obj::new().set("type", fstype))
+                    .set("mounted_at", strings(mounts))
+            })
+            .collect();
+        Obj::new().set("partitions", parts).build()
+    }
+
+    #[test]
+    fn roles_are_found_on_the_disk_holding_the_root() {
+        // autorewritten
+        let disks = [
+            // Passed over: no /, and / on a partition by another name (a second
+            // one there doesn't count).
+            disk(&[("rootfs-A", &["/mnt"]), ("esp", &[])]),
+            disk(&[("root", &["/"]), ("rootfs-A", &["/"])]),
+            disk(&[
+                ("home", &["/srv", "/home"]),
+                ("spare", &[]),
+                ("esp", &["/boot/efi", "/media"]),
+                ("", &[]),
+                ("rootfs-B", &["/x", "/"]),
+                ("home", &["/second"]),
+                ("spare", &[]),
+                ("var-A", &[]),
+            ]),
+            disk(&[("rootfs-A", &["/"])]),
+        ];
+        let (slf, roles, extra) = find(&disks).unwrap();
+        assert_eq!(slf, "B");
+        // In the disk's order, the first of two homes, at the tree's own path
+        // where it is there too.
+        let found: Vec<_> = roles
+            .iter()
+            .map(|r| (&*r.partlabel, &*r.dev, r.mounted_at.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("home", "vda1", Some("/home")),
+                ("esp", "vda3", Some("/boot/efi")),
+                ("rootfs-B", "vda5", Some("/")),
+                ("var-A", "vda8", None),
+            ]
+        );
+        assert_eq!(extra, ["spare", "spare"]);
+        assert_eq!(find(&disks[..2]), None);
+        assert_eq!(find(&[]), None);
+    }
+
+    #[test]
+    fn a_role_has_the_partitions_fields() {
+        // autorewritten
+        let disk = crate::json::parse(
+            r#"{"partitions": [{"name": "vda4", "path": "/dev/vda4", "partlabel": "rootfs-A",
+                "uuid": "part-uuid", "type": "type-guid", "mounted_at": ["/"],
+                "content": {"type": "btrfs", "uuid": "fs-uuid", "label": "rootfs"}}]}"#,
+        )
+        .unwrap();
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            find(&[disk]).unwrap().1,
+            [Role {
+                partlabel: "rootfs-A".into(),
+                dev: "vda4".into(),
+                path: "/dev/vda4".into(),
+                partuuid: some("part-uuid"),
+                type_guid: some("type-guid"),
+                fstype: some("btrfs"),
+                uuid: some("fs-uuid"),
+                label: some("rootfs"),
+                mounted_at: some("/"),
+            }]
+        );
+    }
+
+    // --- Boot records and loaders ---
+
+    #[test]
+    fn conf_lines() {
+        // autorewritten
+        assert_eq!(
+            parse_conf("# a: 1\n  a : b=c \r\n\nk=v:w\n #x=1\nempty:\n: 5\nno separator\na: #2\n"),
+            pairs(&[
+                ("a", "b=c"),
+                ("k", "v:w"),
+                ("empty", ""),
+                ("", "5"),
+                ("a", "#2")
+            ])
+        );
+        let c = parse_conf("title: old\ncomment:\ntitle: A\n");
+        assert_eq!(conf_get(&c, "title"), Some("A"));
+        assert_eq!(conf_get(&c, "comment"), Some(""));
+        assert_eq!(conf_get(&c, "Title"), None);
+        for (value, set) in [
+            ("1", true),
+            ("+7", true),
+            ("007", true),
+            ("0", false),
+            ("", false),
+            ("-1", false),
+            ("1x", false),
+            ("yes", false),
+            // Past 64 bits.
+            ("18446744073709551616", false),
+        ] {
+            assert_eq!(conf_flag(&pairs(&[("k", value)]), "k"), set, "{value:?}");
+        }
+        assert!(!conf_flag(&[], "k"));
+        assert_eq!(conf_loader(&parse_conf("loader: \\a.efi")), Some("\\a.efi"));
+        // The last one counts, an empty one too.
+        assert_eq!(conf_loader(&parse_conf("loader: a.efi\nloader:\n")), None);
     }
 
     #[test]
     fn confs_and_selection() {
-        let a = conf(
-            "boot-requested-at: 20261101120000\nboot-other: 0\nboot-attempts: 0\nimage-invalid: 0\ntitle: A\ncomment:\n",
-        );
-        assert_eq!(conf_get(&a, "title"), Some("A"));
-        assert_eq!(conf_get(&a, "comment"), Some(""));
-        assert_eq!(
-            conf("boot-other=1\n"),
-            vec![("boot-other".to_string(), "1".to_string())]
-        );
-        let b = conf("boot-requested-at: 20261120080000\nboot-other: 0\nimage-invalid: 0\n");
-        // The newest wins.
-        assert_eq!(
-            selected(&[("A", a.clone()), ("B", b.clone())]),
-            Some(("B".into(), false))
-        );
+        // autorewritten
+        let choice = |confs: &[(&str, &str)]| {
+            let confs: Vec<_> = confs.iter().map(|(s, t)| (*s, parse_conf(t))).collect();
+            selected(&confs)
+        };
+        let boots = |slot: &str| Some((slot.to_string(), false));
+        let falls_back_to = |slot: &str| Some((slot.to_string(), true));
+
+        let a = "boot-requested-at: 20261101120000\nboot-other: 0\nboot-attempts: 0\nimage-invalid: 0\ntitle: A\ncomment:\n";
+        let b = "boot-requested-at: 20261120080000\nboot-other: 0\nimage-invalid: 0\n";
+        // The newest wins, in whatever order they come.
+        assert_eq!(choice(&[("A", a), ("B", b)]), boots("B"));
+        assert_eq!(choice(&[("B", b), ("A", a)]), boots("B"));
         // boot-other on B (reboot-other from B): A.
-        let b_other = conf("boot-requested-at: 20261127080000\nboot-other: 1\nimage-invalid: 0\n");
-        assert_eq!(
-            selected(&[("A", a.clone()), ("B", b_other.clone())]),
-            Some(("A".into(), false))
-        );
-        // An invalid image counts older than the rest.
-        let b_bad = conf("boot-requested-at: 20261127080000\nimage-invalid: 1\n");
-        assert_eq!(
-            selected(&[("A", a.clone()), ("B", b_bad)]),
-            Some(("A".into(), false))
-        );
+        let b_other = "boot-requested-at: 20261127080000\nboot-other: 1\nimage-invalid: 0\n";
+        assert_eq!(choice(&[("A", a), ("B", b_other)]), boots("A"));
+        // An invalid image counts older than the rest, but isn't skipped.
+        let b_bad = "boot-requested-at: 20261127080000\nimage-invalid: 1\n";
+        let a_other = "boot-requested-at: 20261101120000\nboot-other: 1\n";
+        assert_eq!(choice(&[("A", a), ("B", b_bad)]), boots("A"));
+        assert_eq!(choice(&[("A", a_other), ("B", b_bad)]), boots("B"));
         // Both skipped: the last one walked, the oldest, flagged.
-        let a_other = conf("boot-requested-at: 20261101120000\nboot-other: 1\n");
         assert_eq!(
-            selected(&[("A", a_other), ("B", b_other)]),
-            Some(("A".into(), true))
+            choice(&[("A", a_other), ("B", b_other)]),
+            falls_back_to("A")
+        );
+        assert_eq!(
+            choice(&[("B", b_other), ("A", a_other)]),
+            falls_back_to("A")
         );
         // A tie is B (a fresh install's two zeros); one conf alone; none.
-        let t = conf("boot-requested-at: 5\n");
+        let t = "boot-requested-at: 5\n";
+        assert_eq!(choice(&[("A", t), ("B", t)]), boots("B"));
+        assert_eq!(choice(&[("B", t)]), boots("B"));
+        assert_eq!(choice(&[]), None);
+        // What isn't a number is 0.
         assert_eq!(
-            selected(&[("A", t.clone()), ("B", t.clone())]),
-            Some(("B".into(), false))
+            choice(&[("A", t), ("B", "boot-requested-at: soon")]),
+            boots("A")
         );
-        assert_eq!(selected(&[("B", t)]), Some(("B".into(), false)));
-        assert_eq!(selected(&[]), None);
     }
+
+    #[test]
+    fn efi_programs() {
+        // autorewritten
+        let program = |pe_at: u16, len: usize| {
+            let mut b = vec![0; 1024];
+            b[..2].copy_from_slice(b"MZ");
+            b[0x3c..0x3e].copy_from_slice(&pe_at.to_le_bytes());
+            let at = usize::from(pe_at);
+            b[at..at + 6].copy_from_slice(b"PE\0\0\x64\x86");
+            b.truncate(len);
+            b
+        };
+        assert!(efi_program(&program(0x80, 512)));
+        assert!(!efi_program(&program(0x80, 511)));
+        assert!(efi_program(&program(0x17f, 512)));
+        assert!(!efi_program(&program(0x180, 1024)));
+        assert!(!efi_program(&[]));
+        // Not MZ; an offset of four bytes; a program for another CPU.
+        for (at, byte) in [(0, b'm'), (0x3e, 1), (0x3f, 1), (0x80, b'N'), (0x85, 0xaa)] {
+            let mut b = program(0x80, 512);
+            b[at] = byte;
+            assert!(!efi_program(&b), "byte {at:#x}");
+        }
+    }
+
+    #[test]
+    fn loader_paths() {
+        // autorewritten
+        for (value, path) in [
+            ("\\EFI\\steamos\\x.efi", Some("EFI/steamos/x.efi")),
+            ("/EFI/x.efi", Some("EFI/x.efi")),
+            ("\\/\\x.efi", Some("x.efi")),
+            ("old\\x.efi", Some("SteamOS/old/x.efi")),
+            ("", Some("SteamOS/")),
+            ("/", None),
+            ("..\\x.efi", None),
+            ("/EFI/../x.efi", None),
+            ("/EFI/..", None),
+            ("/EFI/x..efi", Some("EFI/x..efi")),
+        ] {
+            assert_eq!(loader_path(value).as_deref(), path, "{value:?}");
+        }
+    }
+
+    // --- A slot's texts ---
 
     /// 3.8.14's grub.cfg (the recovery image's, cut short), and the 3.9
     /// form that searches by PARTUUID.
     #[test]
     fn grub_cfgs() {
-        let c = parse_grub_cfg(
-            "# generated\nset timeout=0\ninsmod btrfs\nsearch --no-floppy --fs-uuid --set=root 651004c4-7509-4853-b71c-cacc991d8c8d\nmenuentry 'SteamOS' {\n  steamenv_boot linux /boot/vmlinuz-linux-neptune-612 console=tty1 rd.luks=0 rd.lvm=0 rd.md=0 rd.dm=0 loglevel=3 quiet\n  initrd /boot/amd-ucode.img /boot/initramfs-linux-neptune-612.img\n}\n",
-        );
-        assert_eq!(c.search_kind.as_deref(), Some("fs-uuid"));
+        // autorewritten
+        let some = |s: &str| Some(s.to_string());
         assert_eq!(
-            c.search_value.as_deref(),
-            Some("651004c4-7509-4853-b71c-cacc991d8c8d")
-        );
-        assert_eq!(c.linux.as_deref(), Some("/boot/vmlinuz-linux-neptune-612"));
-        assert!(
-            c.cmdline
-                .as_deref()
-                .unwrap()
-                .starts_with("console=tty1 rd.luks=0")
-        );
-        assert_eq!(
-            c.initrd,
-            vec![
-                "/boot/amd-ucode.img".to_string(),
-                "/boot/initramfs-linux-neptune-612.img".into()
-            ]
-        );
-        let c = parse_grub_cfg(
-            "search --no-floppy --part-uuid --set=root 1d1b5c2e-0000-4000-8000-000000000004\nlinux /boot/vmlinuz-linux-neptune-72 x\n",
+            parse_grub_cfg(
+                "# generated\nset timeout=0\ninsmod btrfs\nsearch --no-floppy --fs-uuid --set=root 651004c4-7509-4853-b71c-cacc991d8c8d\nmenuentry 'SteamOS' {\n  steamenv_boot linux /boot/vmlinuz-linux-neptune-612 console=tty1 rd.luks=0 rd.lvm=0 rd.md=0 rd.dm=0 loglevel=3 quiet\n  initrd /boot/amd-ucode.img /boot/initramfs-linux-neptune-612.img\n}\n",
+            ),
+            GrubCfg {
+                search_kind: some("fs-uuid"),
+                search_value: some("651004c4-7509-4853-b71c-cacc991d8c8d"),
+                linux: some("/boot/vmlinuz-linux-neptune-612"),
+                cmdline: some("console=tty1 rd.luks=0 rd.lvm=0 rd.md=0 rd.dm=0 loglevel=3 quiet"),
+                initrd: strings(&[
+                    "/boot/amd-ucode.img",
+                    "/boot/initramfs-linux-neptune-612.img"
+                ]),
+            }
         );
         assert_eq!(
-            (c.search_kind.as_deref(), c.linux.as_deref()),
-            (Some("part-uuid"), Some("/boot/vmlinuz-linux-neptune-72"))
+            parse_grub_cfg(
+                "search --no-floppy --part-uuid --set=root 1d1b5c2e-0000-4000-8000-000000000004\nlinux /boot/vmlinuz-linux-neptune-72 x\n",
+            ),
+            GrubCfg {
+                search_kind: some("part-uuid"),
+                search_value: some("1d1b5c2e-0000-4000-8000-000000000004"),
+                linux: some("/boot/vmlinuz-linux-neptune-72"),
+                cmdline: some("x"),
+                initrd: vec![],
+            }
         );
-        assert!(c.initrd.is_empty());
         assert_eq!(parse_grub_cfg(""), GrubCfg::default());
     }
 
     #[test]
+    fn the_first_whole_grub_commands_count() {
+        // autorewritten
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            parse_grub_cfg(
+                "#search -u commented\n# linux /commented\ninitrd /too-early\nsearch --no-floppy root\nsearch --file\nsearch -l first\nsearch -u second\nlinux\nlinux /k1  a   b\nlinux /k2\ninitrd\ninitrd /i1\ninitrd /i2\n",
+            ),
+            GrubCfg {
+                search_kind: some("label"),
+                search_value: some("first"),
+                linux: some("/k1"),
+                cmdline: some("a b"),
+                initrd: strings(&["/i1"]),
+            }
+        );
+        // A kernel's line without a kernel.
+        let c = parse_grub_cfg("steamenv_boot\nlinux\ninitrd /i\n");
+        assert_eq!((c.linux, c.cmdline), (None, some("")));
+        assert!(c.initrd.is_empty());
+    }
+
+    #[test]
+    fn search_kinds_and_values() {
+        // autorewritten
+        for (line, found) in [
+            ("search -u x", Some(("fs-uuid", "x"))),
+            ("search --fs-uuid x", Some(("fs-uuid", "x"))),
+            ("search --part-uuid x", Some(("part-uuid", "x"))),
+            ("search -l x", Some(("label", "x"))),
+            ("search --label x", Some(("label", "x"))),
+            ("search -f /x", Some(("file", "/x"))),
+            ("search --file /x", Some(("file", "/x"))),
+            // The first kind, the last word that is no option.
+            ("search -f -u a b --set=root", Some(("file", "b"))),
+            ("search x", None),
+            ("search -u", None),
+        ] {
+            let found = found.map(|(kind, value)| (kind.to_string(), value.to_string()));
+            assert_eq!(embedded_search(line.as_bytes()), found, "{line}");
+            let c = parse_grub_cfg(line);
+            assert_eq!(c.search_kind.zip(c.search_value), found, "{line}");
+        }
+    }
+
+    #[test]
     fn embedded_config() {
+        // autorewritten
         let mut img = vec![0u8; 64];
         img.extend_from_slice(b"searching for nothing\0");
         img.extend_from_slice(b"search --no-floppy --fs-uuid --set=root 651004c4-7509-4853-b71c-cacc991d8c8d\nset prefix=($root)/boot/grub\n");
@@ -1143,61 +1406,416 @@ mod tests {
                 "651004c4-7509-4853-b71c-cacc991d8c8d".into()
             ))
         );
-        assert_eq!(embedded_search(b"no such line"), None);
+        for (image, value) in [
+            (&b"no such line"[..], None),
+            // The line's end: \n, \r, NUL.
+            (b"search -u x\ny", Some("x")),
+            (b"search -u x\ry", Some("x")),
+            (b"search -u x\0y", Some("x")),
+            // Passed over: no UTF-8, no command; the next one may be in its line.
+            (b"searching search -u x", Some("x")),
+            (b"search -u \xff\nsearch -u x", Some("x")),
+            (b"search \xff search -u x", Some("x")),
+            (b"\xffresearch -u x", Some("x")),
+        ] {
+            let found = embedded_search(image).map(|(_, value)| value);
+            assert_eq!(found.as_deref(), value, "{}", image.escape_ascii());
+        }
     }
 
     #[test]
     fn partsets_and_compsize() {
+        // autorewritten
         assert_eq!(
             parse_partsets("efi 1111\nrootfs 2222\n\nvar 3333\n"),
-            vec![
-                ("efi".into(), "1111".into()),
-                ("rootfs".into(), "2222".into()),
-                ("var".into(), "3333".into())
-            ]
+            pairs(&[("efi", "1111"), ("rootfs", "2222"), ("var", "3333")])
         );
+        assert_eq!(
+            parse_partsets("# efi 1\n  #efi 1\nalone\n\tefi\t#1 more\r\n"),
+            pairs(&[("efi", "#1")])
+        );
+
         let out = "Processed 41234 files, 39012 regular extents (39500 refs), 18000 inline.\nType       Perc     Disk Usage   Uncompressed Referenced  \nTOTAL       46%      1649267441   3584327680   3600000000  \nnone       100%       400000000    400000000    400000000  \nzstd        39%      1249267441   3184327680   3200000000  \n";
         assert_eq!(
             parse_compsize(out),
             Some((46, 1_649_267_441, 3_584_327_680, 3_600_000_000))
         );
-        assert_eq!(parse_compsize("Type Perc\n"), None);
+        assert_eq!(parse_compsize("  TOTAL 1% 2 3 4 5\n"), Some((1, 2, 3, 4)));
+        for bad in [
+            "Type Perc\n",
+            "TOTAL 1% 2 3\nTOTAL 1% 2 3 4\n",
+            "TOTAL 1% 2 x 4\n",
+        ] {
+            assert_eq!(parse_compsize(bad), None, "{bad:?}");
+        }
+    }
+
+    // --- The dump ---
+
+    #[test]
+    fn paths_below_a_mount() {
+        assert_eq!(join("/", "etc"), "/etc");
+        assert_eq!(join("/esp", "efi/boot"), "/esp/efi/boot");
+        assert_eq!(join("/esp//", "efi"), "/esp/efi");
+    }
+
+    /// The eight, A booted and B's three mounted out of their places, so that
+    /// they are read without a mount of dump's own.
+    const MOUNTED: [(&str, &[&str]); 8] = [
+        ("esp", &["/esp"]),
+        ("efi-A", &["/efi"]),
+        ("efi-B", &["/b/efi"]),
+        ("rootfs-A", &["/"]),
+        ("rootfs-B", &["/b/root"]),
+        ("var-A", &["/var"]),
+        ("var-B", &["/b/var"]),
+        ("home", &["/home"]),
+    ];
+
+    /// systemctl's answers when no update runs.
+    fn no_update() -> FakeRunner {
+        FakeRunner::default()
+            .with("systemctl is-active rauc.service", "inactive\n")
+            .with("systemctl is-active atomupd.service", "inactive\n")
+    }
+
+    /// What `read` makes of T with the partitions PARTS, and what it says.
+    fn dump(t: &Tree, runner: FakeRunner, parts: &[(&str, &[&str])]) -> (Dump, Vec<String>) {
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let own = crate::covered::OwnPlaces::new(&sys, &[], &|_| None, &|_| None);
+        let d = read(&sys, Some(OS_ID), &[disk(parts)], &own).unwrap();
+        (d, sys.warnings())
+    }
+
+    /// An image `efi_program` takes.
+    fn program() -> Vec<u8> {
+        let mut b = vec![0; 512];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3c] = 0x40;
+        b[0x40..0x46].copy_from_slice(b"PE\0\0\x64\x86");
+        b
+    }
+
+    fn compact(v: &Value, path: &[&str]) -> String {
+        v.at(path).map_or_else(|| "absent".into(), Value::compact)
+    }
+
+    #[test]
+    fn another_system_is_passed_over() {
+        // autorewritten
+        let t = Tree::new("steamos-another");
+        let runner = no_update();
+        let calls = runner.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let own = crate::covered::OwnPlaces::new(&sys, &[], &|_| None, &|_| None);
+        for os in [None, Some("arch")] {
+            assert!(read(&sys, os, &[disk(&MOUNTED)], &own).is_none());
+        }
+        assert!(sys.warnings().is_empty() && calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_esp_in_the_dump() {
+        // autorewritten
+        let t = Tree::new("steamos-esp");
+        t.file("/esp/efi/steamos/steamcl.efi", "x")
+            .file("/esp/efi/steamos/steamcl-version", "\n1.0\n")
+            .file("/esp/efi/steamos/steamcl-menu", "")
+            .file("/esp/efi/steamos/factory-reset/a.CFG", "")
+            .file("/esp/efi/steamos/factory-reset/notes.txt", "")
+            .file(
+                "/esp/SteamOS/conf/A.conf",
+                "title: old\nboot-other: 1\ntitle: new\nloader: \\own.efi\n",
+            )
+            .file("/efi/own.efi", program());
+        let (d, _) = dump(&t, no_update(), &MOUNTED);
+        assert_eq!(
+            compact(&d.json, &["esp"]),
+            r#"{"steamcl":true,"bootx64":false,"steamcl_version":"","flags":{"steamcl-restricted":false,"steamcl-verbose":false,"steamcl-menu":true,"steamcl-nvram-debug":false},"factory_reset":true,"factory_reset_files":["a.CFG"],"confs":{"A":{"title":"new","boot-other":"1","loader":"\\own.efi"},"B":null},"selected":"A","selected_fallback":true,"boot_other":{"A":true}}"#
+        );
+        assert_eq!(
+            compact(&d.json, &["slots", "0", "loader"]),
+            r#"{"value":"\\own.efi","path":"own.efi","efi_program":true}"#
+        );
+        assert_eq!(compact(&d.json, &["slots", "1", "loader"]), "null");
+    }
+
+    /// A slot whose efi partition was read and has no program isn't booted;
+    /// one whose efi partition wasn't read may be.
+    #[test]
+    fn a_slot_without_a_loader_is_not_selected() {
+        // autorewritten
+        let t = Tree::new("steamos-no-loader");
+        t.file("/esp/SteamOS/conf/A.conf", "boot-requested-at: 1\n")
+            .file(
+                "/esp/SteamOS/conf/B.conf",
+                "boot-requested-at: 2\nloader: ../x\n",
+            );
+        let selected = |parts: &[(&str, &[&str])]| {
+            let (d, _) = dump(&t, no_update(), parts);
+            compact(&d.json, &["esp", "selected"])
+        };
+        assert_eq!(selected(&MOUNTED), "null");
+        t.file("/efi/EFI/steamos/grubx64.efi", program());
+        assert_eq!(selected(&MOUNTED), "\"A\"");
+        let mut unread = MOUNTED;
+        unread[2].1 = &[];
+        assert_eq!(selected(&unread), "\"B\"");
+        // (A path with `..` is refused, not looked for.)
+        let (d, _) = dump(&t, no_update(), &MOUNTED);
+        assert_eq!(
+            compact(&d.json, &["slots", "1", "loader"]),
+            r#"{"value":"../x","path":null,"efi_program":false}"#
+        );
+    }
+
+    #[test]
+    fn a_slot_in_the_dump() {
+        // autorewritten
+        let t = Tree::new("steamos-slot");
+        t.file("/b/efi/EFI/steamos/grub.cfg", "search -l b\nlinux /k q\n")
+            .file("/b/efi/EFI/steamos/grubx64.efi", "search -f /x")
+            .file("/b/efi/SteamOS/partsets/self", "efi 1\n")
+            .file("/b/efi/SteamOS/partsets/dev", "")
+            .file("/b/efi/SteamOS/roothash", "")
+            .file(
+                "/b/root/etc/steamos-atomupd/manifest.json",
+                r#"{"version":"3.8","build":7,"below":-1,"release":false,"half":1.5,"none":null,"list":[1],"object":{},"version":"3.9"}"#,
+            )
+            .file("/b/root/boot/vmlinuz-k1", "123")
+            .file("/b/root/boot/initramfs-k1.img", "12345")
+            .file("/b/root/boot/vmlinuz-vmlinuz-k2", "1")
+            .file("/b/root/boot/amd-ucode.img", "")
+            .file("/b/root/.ROOTFS_RW", "")
+            .file("/b/var/lib/modules/k1/x", "")
+            .file("/b/var/lib/dirlock/policies/p", "")
+            .file("/boot/vmlinuz-booted", "");
+        let runner = no_update()
+            .with(
+                "btrfs property get -ts /b/root ro",
+                "x\n ro=true \nro=false\n",
+            )
+            .with("compsize -b -x /b/root", "TOTAL 46% 1 2 3\n");
+        let (mut d, _) = dump(&t, runner, &MOUNTED);
+        let slot = d.json.at_mut(&["slots", "1"]).unwrap();
+        assert!(slot.get_str("etc_origins_walk_started").is_some());
+        slot.put("etc_origins_walk_started", "then");
+        let sha256 = crate::bytes::sha256_hex(b"search -f /x");
+        assert_eq!(
+            slot.compact(),
+            [
+                r#"{"slot":"B","booted":false"#,
+                r#""grub_cfg":{"search_kind":"label","search_value":"b","linux":"/k","cmdline":"q","initrd":[]}"#,
+                &format!(
+                    r#""grubx64_efi":{{"bytes":12,"sha256":"{sha256}","efi_program":false,"embedded_search_kind":"file","embedded_search_value":"/x"}}"#
+                ),
+                r#""loader":null"#,
+                r#""partsets":{"self":[{"name":"efi","partuuid":"1"}],"dev":[]}"#,
+                r#""roothash":true"#,
+                r#""manifest":{"version":"3.9","build":7,"below":-1,"release":false}"#,
+                r#""ro":true"#,
+                r#""rootfs_rw_marker":true"#,
+                r#""vmlinuz":["vmlinuz-k1","vmlinuz-vmlinuz-k2"]"#,
+                r#""initramfs":["initramfs-k1.img"]"#,
+                r#""compsize":{"percent":46,"disk_bytes":1,"uncompressed_bytes":2,"referenced_bytes":3}"#,
+                r#""etc_origins":[],"etc_origins_unpaired":0,"etc_origins_seen_unpaired":[]"#,
+                r#""etc_origins_walk_errors":0,"etc_origins_walk_started":"then","etc_origins_upper_absent":true"#,
+                r#""modules":["k1"],"dirlock":true"#,
+                r#""read":{"efi":true,"rootfs":true,"var":true}}"#,
+            ]
+            .join(",")
+        );
+        // The other slot's kernels only.
+        let kernels: Vec<String> = d.kernels.iter().map(Value::compact).collect();
+        assert_eq!(
+            kernels,
+            [
+                r#"{"version":"k1","dir":"/var/mnt/boot","slot":"B","vmlinuz_bytes":3,"initrd_bytes":5,"config":false,"running":false,"modules_installed":null}"#,
+                r#"{"version":"k2","dir":"/var/mnt/boot","slot":"B","vmlinuz_bytes":1,"initrd_bytes":null,"config":false,"running":false,"modules_installed":null}"#,
+            ]
+        );
+        assert_eq!(
+            compact(&d.json, &["slots", "0", "vmlinuz"]),
+            r#"["vmlinuz-booted"]"#
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_is_no_object() {
+        let t = Tree::new("steamos-manifest");
+        t.file("/etc/steamos-atomupd/manifest.json", "[1]");
+        let (d, _) = dump(&t, no_update(), &MOUNTED);
+        assert_eq!(
+            compact(&d.json, &["slots", "0", "manifest"]),
+            r#"{"unparsed":true}"#
+        );
+        assert_eq!(compact(&d.json, &["slots", "1", "manifest"]), "null");
+    }
+
+    /// The eight in the backup tree: read where they are mounted only if that
+    /// is their place there.
+    #[test]
+    fn the_backup_sources() {
+        // autorewritten
+        let t = Tree::new("steamos-sources");
+        let (d, said) = dump(&t, no_update(), &MOUNTED);
+        assert!(said.is_empty(), "{said:?}");
+        let hint = |label: &str| Some(format!("/dev/disk/by-partlabel/{label}"));
+        for (source, (path, from, mount, note)) in d.sources.iter().zip([
+            ("/", Some("/"), None, "SteamOS's booted rootfs"),
+            ("/efi", Some("/efi"), None, "SteamOS: an automount"),
+            ("/esp", Some("/esp"), None, "SteamOS: an automount"),
+            ("/home", Some("/home"), None, "SteamOS: one of the eight"),
+            ("/var", Some("/var"), None, "SteamOS: one of the eight"),
+            ("/var/mnt", None, hint("rootfs-B"), "SteamOS's other slot"),
+            ("/var/mnt/efi", None, hint("efi-B"), "SteamOS's other slot"),
+            ("/var/mnt/var", None, hint("var-B"), "SteamOS's other slot"),
+        ]) {
+            assert_eq!(source.path, path);
+            assert_eq!(source.from.as_deref(), from, "{path}");
+            assert_eq!(
+                source.mount.as_ref().map(|m| m.device.clone()),
+                mount,
+                "{path}"
+            );
+            assert!(source.note.as_ref().unwrap().starts_with(note), "{path}");
+        }
+        assert_eq!(d.sources.len(), 8);
+        assert_eq!(d.sources[0].subvol.as_deref(), Some("/"));
+        assert_eq!(d.sources[1].subvol, None);
+        assert_eq!(d.sources[5].source, "/dev/vda5");
+        assert_eq!(
+            d.devices,
+            [
+                "vda1", "vda2", "vda3", "vda4", "vda5", "vda6", "vda7", "vda8"
+            ]
+        );
+        let keys: Vec<&str> = d
+            .json
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, _)| &**key)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "self",
+                "other",
+                "roles",
+                "missing_roles",
+                "other_partitions",
+                "esp",
+                "slots",
+                "pending",
+                "mounts_skipped",
+                "warnings",
+                "warning_codes"
+            ]
+        );
+    }
+
+    /// What dump says, and in what order.
+    #[test]
+    fn what_is_said() {
+        // autorewritten
+        let t = Tree::new("steamos-said");
+        let begins = |said: &[String], with: &[&str]| {
+            assert_eq!(said.len(), with.len(), "{said:#?}");
+            for (text, start) in said.iter().zip(with) {
+                assert!(text.starts_with(start), "{text:?} doesn't begin {start:?}");
+            }
+        };
+        // Two missing, no answer about rauc, and a mount that fails.
+        let mut parts = MOUNTED;
+        parts[2].1 = &[];
+        let parts: Vec<_> = parts
+            .into_iter()
+            .filter(|(label, _)| !["home", "var-A"].contains(label))
+            .collect();
+        let silent = no_update().with("systemctl is-active rauc.service", "\n");
+        let (d, said) = dump(&t, silent, &parts);
+        begins(
+            &said,
+            &[
+                "SteamOS: the disk holding / has no partition named var-A, home: load refuses",
+                "SteamOS: systemctl gave no answer about rauc.service, so",
+                "SteamOS: a read-only mount of efi-B (/dev/vda3) at /run/bko-holt/steamos-efi-B failed, so",
+                "SteamOS: efi-B couldn't be read, so",
+            ],
+        );
+        assert_eq!(compact(&d.json, &["missing_roles"]), r#"["var-A","home"]"#);
+        assert_eq!(compact(&d.json, &["pending", "rauc_active"]), "null");
+        assert_eq!(
+            compact(&d.json, &["slots", "1", "read"]),
+            r#"{"efi":false,"rootfs":true,"var":true}"#
+        );
+        assert_eq!(compact(&d.json, &["slots", "1", "grub_cfg"]), "absent");
+
+        // An update being written, or about to be: no mount is tried, and
+        // what is unread for that isn't said again.
+        for state in ["active\n", "activating\n"] {
+            let runner = no_update().with("systemctl is-active rauc.service", state);
+            let calls = runner.calls.clone();
+            let mut parts = MOUNTED;
+            (parts[0].1, parts[2].1) = (&[], &[]);
+            let (d, said) = dump(&t, runner, &parts);
+            begins(&said, &["SteamOS: rauc.service is active (an update"]);
+            assert!(!calls.borrow().iter().any(|c| c.starts_with("mount")));
+            assert_eq!(compact(&d.json, &["mounts_skipped"]), "true");
+            assert_eq!(
+                compact(&d.json, &["pending"]),
+                r#"{"reboot_for_update":false,"sync_trigger":false,"sync_trigger_slot":null,"rauc_active":true,"atomupd_active":false}"#
+            );
+        }
     }
 
     #[test]
     fn add_to_boot_marks_slots() {
-        let boot = crate::json::parse(
-            r#"{"loader": {}, "kernels": {"installed": [{"version": "linux-neptune-72"}], "symlinks": {}}}"#,
-        )
-        .unwrap();
-        let d = Dump {
-            json: Obj::new().set("self", "B").build(),
+        // autorewritten
+        let parsed = |text: &str| crate::json::parse(text).unwrap();
+        let mut d = Dump {
+            json: parsed(r#"{"self": "B"}"#),
             sources: vec![],
             devices: vec![],
-            kernels: vec![
-                Obj::new()
-                    .set("version", "linux-neptune-612")
-                    .set("slot", "A")
-                    .build(),
-            ],
+            kernels: vec![parsed(r#"{"version": "linux-neptune-612", "slot": "A"}"#)],
             btrfs_profiles: vec![],
             btrfs_top_levels: vec![],
         };
-        let b = add_to_boot(boot.clone(), Some(&d));
-        assert_eq!(
-            b.at(&["kernels", "installed", "0", "slot"])
-                .and_then(Value::as_str),
-            Some("B")
+        let boot = parsed(
+            r#"{"loader": {}, "kernels": {"installed": [{"version": "linux-neptune-72"}, {"slot": "Z"}, {"slot": null}], "symlinks": {}}}"#,
         );
         assert_eq!(
-            b.at(&["kernels", "installed", "1", "slot"])
-                .and_then(Value::as_str),
-            Some("A")
-        );
-        assert_eq!(
-            b.at(&["steamos", "self"]).and_then(Value::as_str),
-            Some("B")
+            add_to_boot(boot.clone(), Some(&d)).compact(),
+            r#"{"loader":{},"kernels":{"installed":[{"version":"linux-neptune-72","slot":"B"},{"slot":"Z"},{"slot":null},{"version":"linux-neptune-612","slot":"A"}],"symlinks":{}},"steamos":{"self":"B"}}"#
         );
         assert_eq!(add_to_boot(boot.clone(), None), boot);
+        assert_eq!(
+            add_to_boot(parsed("{}"), Some(&d)).compact(),
+            r#"{"steamos":{"self":"B"}}"#
+        );
+        // No booted slot known: no mark, the others all the same.
+        d.json = parsed("{}");
+        assert_eq!(
+            add_to_boot(parsed(r#"{"kernels": {"installed": [{}]}}"#), Some(&d)).compact(),
+            r#"{"kernels":{"installed":[{},{"version":"linux-neptune-612","slot":"A"}]},"steamos":{}}"#
+        );
+    }
+
+    #[test]
+    fn refusals_are_joined() {
+        // autorewritten
+        let said = |refusals: &str| {
+            let dump = format!(r#"{{"boot": {{"steamos": {{"refusals": {refusals}}}}}}}"#);
+            refusal(&crate::json::parse(&dump).unwrap())
+        };
+        assert_eq!(
+            said(r#"["one", 2, "three"]"#).as_deref(),
+            Some("one; three")
+        );
+        assert_eq!(said("[]"), None);
+        assert_eq!(said("[2]"), None);
+        assert_eq!(said("null"), None);
+        assert_eq!(refusal(&Value::Null), None);
     }
 }

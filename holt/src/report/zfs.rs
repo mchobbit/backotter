@@ -202,7 +202,9 @@ fn vdev_props_warning(sys: &Sys, name: &str) -> Option<String> {
         .filter_map(|l| {
             let (dev, rest) = l.split_once('\t')?;
             let (prop, _) = rest.split_once('\t')?;
-            l.ends_with("\tlocal").then(|| format!("{prop} of {dev}"))
+            // (ZFS sets org.zfsonlinux:allocation_bias itself, on a log.)
+            let own = l.ends_with("\tlocal") && !prop.starts_with("org.zfsonlinux:");
+            own.then(|| format!("{prop} of {dev}"))
         })
         .collect();
     (!set.is_empty()).then(|| {
@@ -2543,7 +2545,7 @@ mod tests {
         let get = r.answers["zpool get -H -p -o property,value,source all rpool"].clone();
         let r = r
             .with("zpool get -H -p -o property,value,source all rpool", &format!("{get}org.x:own\tval\tlocal\norg.x:two\ta\nb\tc\nd\tlocal\norg.x:e\t\tlocal\ncomment\tlast\tlocal\n"))
-            .with("zpool get -H -o name,property,value,source all rpool all-vdevs", "vda3\tcomment\tone\tlocal\nvda3\tsize\t7\t-\nvda3\torg.x:vd\tv\tlocal\nvdb3\tchecksum_n\t5\tlocal\n");
+            .with("zpool get -H -o name,property,value,source all rpool all-vdevs", "vda3\tcomment\tone\tlocal\nvda3\tsize\t7\t-\nvda4\torg.zfsonlinux:allocation_bias\tlog\tlocal\nvda3\torg.x:vd\tv\tlocal\nvdb3\tchecksum_n\t5\tlocal\n");
         let t = crate::testutil::Tree::new("zfs-pool-props");
         let s = Sys::new(t.root(), Box::new(r), true);
         let v = zfs_tools_json(&s, true, &[]);
@@ -2553,6 +2555,8 @@ mod tests {
         }
         assert_eq!(own.get("b"), None);
         let w = s.warnings();
+        // (Nothing of a pool with none set.)
+        assert_eq!(w.iter().filter(|w| w.contains("on its devices")).count(), 1, "{w:?}");
         assert!(w.iter().any(|w| w.contains("ZFS pool rpool: a restore doesn't set again what was set on its devices: comment of vda3, org.x:vd of vda3, checksum_n of vdb3;")), "{w:?}");
     }
 

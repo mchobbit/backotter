@@ -25517,6 +25517,9 @@ fn a_pools_user_properties_are_set_once_it_is_made() {
     let line = w[create..].lines().next().unwrap();
     assert!(line.contains("comment=a pool") && !line.contains("org.x:own"), "{line}");
     let set = w.find("sh org.x:own=it's 'one' zroot").expect("not set");
+    let b = freebsd_plan(&v);
+    let c = b.stage(Stage::Assemble).iter().find(|c| c.argv.iter().any(|a| a.starts_with("org.x:own"))).unwrap();
+    assert!(c.warns, "its warning isn't shown");
     assert!(create < set, "{w}");
 }
 

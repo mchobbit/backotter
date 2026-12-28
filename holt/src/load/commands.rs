@@ -7986,7 +7986,7 @@ impl Builder<'_> {
         for p in own {
             // (A ZFS before 2.2 has none.)
             let set = r#"zpool set "$1" "$2" || printf '%s\n' "warning: this system's ZFS can't set the source's property $1 on pool $2" >&2"#;
-            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).why("the source pool's user property"));
+            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).warns().why("the source pool's user property"));
         }
         // zpool create mounts the pool's own dataset (FreeBSD's zroot, at
         // /zroot) at once; mount mounts it again in its place, after /.

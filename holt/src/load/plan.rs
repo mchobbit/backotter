@@ -907,6 +907,35 @@ fn unused_key_files(layout: &Layout, opts: &Options, built: &Built) -> Vec<Note>
         .collect()
 }
 
+/// A FreeBSD that starts by BIOS restored on a machine started with UEFI
+/// (HERE), or the other way round, whose disks have nothing for that
+/// firmware to start: the restore makes what the source had.
+fn other_firmware(layout: &Layout, here: Option<&str>) -> Option<Note> {
+    use crate::other::freebsd;
+    let disks = || layout.disks.iter().filter(|d| !d.parts.is_empty());
+    let has = |types: &[&str]| {
+        let mut parts = disks().flat_map(|d| &d.parts);
+        parts.any(|p| types.iter().any(|t| p.ptype.eq_ignore_ascii_case(t)))
+    };
+    let mbr = disks().any(|d| d.parts.iter().any(|p| p.ptype.starts_with("0x")));
+    let text = match here {
+        Some("uefi")
+            if !layout.uefi() && !has(&["c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef"]) =>
+        {
+            "the source started by BIOS and has no EFI partition, and this machine was started with UEFI: the restored disk starts only where the firmware's BIOS mode (\"legacy\", \"CSM\") can be turned on"
+        }
+        Some("bios")
+            if layout.uefi()
+                && !mbr
+                && !has(&[freebsd::FREEBSD_BOOT, freebsd::MIDNIGHTBSD_BOOT]) =>
+        {
+            "the source started with UEFI and has no BIOS boot partition, and this machine was started by BIOS: turn UEFI on in the firmware to start the restored disk"
+        }
+        _ => return None,
+    };
+    Some(Note::new(NoteCode::Other, text.to_string()))
+}
+
 /// Whether a passphrase can be asked for: a terminal of this process's own.
 fn tty_there() -> bool {
     std::fs::OpenOptions::new()
@@ -1291,6 +1320,9 @@ fn check_listed(
             problems.extend(text_key_problems(opts, sys, &built, &tty_there));
             raw_notes.0.extend(unused_key_files(layout, opts, &built));
         }
+    }
+    if crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
+        raw_notes.0.extend(other_firmware(layout, super::jsonout::boot_mode_here(sys)));
     }
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
@@ -3813,6 +3845,27 @@ Options:
             "{:?}",
             p.problems
         );
+    }
+
+    /// A FreeBSD moved to a machine of the other firmware: said, where the
+    /// disk has nothing for it.
+    #[test]
+    fn a_freebsd_for_the_other_firmware_is_noted() {
+        let of = |guest: &str| {
+            let p = format!("{}/tests/corpus/{guest}/src.json", env!("CARGO_MANIFEST_DIR"));
+            let v = crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+            Layout::from_json(v).unwrap()
+        };
+        let said = |guest: &str, here: &str| other_firmware(&of(guest), Some(here)).map(|n| n.text);
+        // hardenedbsd15: BIOS, no EFI partition.  freebsd15-geli: UEFI, no
+        // freebsd-boot.
+        let text = said("hardenedbsd15", "uefi").unwrap();
+        assert!(text.starts_with("the source started by BIOS and has no EFI partition"), "{text}");
+        assert_eq!(said("hardenedbsd15", "bios"), None);
+        let text = said("freebsd15-geli", "bios").unwrap();
+        assert!(text.starts_with("the source started with UEFI and has no BIOS boot"), "{text}");
+        assert_eq!(said("freebsd15-geli", "uefi"), None);
+        assert_eq!(other_firmware(&of("freebsd15-geli"), None), None);
     }
 
     /// What an earlier load left mounted or imported on a target: said

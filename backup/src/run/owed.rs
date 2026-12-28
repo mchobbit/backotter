@@ -502,106 +502,121 @@ pub fn around_pack_writes(
     at: &mut dyn FnMut(Point) -> Result<(), Stop>,
     say: &mut dyn FnMut(&str),
 ) -> Result<(), Stop> {
+    // autorewritten
     // 1. The before-list, in this run only.
     let before = r
         .list_packs()
         .map_err(|e| rfailed("list packs (before)", &e))?;
     at(Point::Listed)?;
+
     // 2. read-all, then the tag on C.
     state::write_file(dir, READ_ALL, b"").map_err(|e| failed("the state", e))?;
     at(Point::ReadAll)?;
-    let snaps = r.snapshots().map_err(|e| rfailed("snapshots", &e))?;
-    let wanted = track
-        .want
-        .as_deref()
-        .and_then(|f| rustic::parse::renamed(&snaps, f))
-        .filter(|s| {
-            s.hostname == host
-                && s.label.is_empty()
-                && !s.has_tag(rustic::UNCHECKED)
-                && !s.has_tag(DAMAGED_TAG)
-        });
-    track.is_want = wanted.is_some();
-    let c = match wanted.or_else(|| decide::newest_checked(&snaps, host, None)) {
-        Some(c) => {
-            track.id = Some(c.id.clone());
-            Some(tag_tracked(
-                r,
-                &c.id,
-                &TagChange::Add(vec![READ_OWED.into()]),
-                "tagging bko-read-owed",
-                track,
-            )?)
-        }
-        None => None,
-    };
+    let c = tag_c(r, host, track)?;
+    let tagged = c.as_slice();
     at(Point::Tagged)?;
-    // 3. The action.  Failed, whatever it wrote before it stopped is read
-    // all the same.
+
+    // 3. The action.  Its error waits for the end: whatever it wrote
+    // before it stopped is read all the same.
     let acted = action();
     if acted.is_ok() {
         at(Point::Acted)?;
     }
+
     // 4. The after-list: the packs it wrote.
     let after = r
         .list_packs()
         .map_err(|e| rfailed("list packs (after)", &e))?;
     at(Point::ListedAgain)?;
     let added = rustic::parse::added_packs(&before, &after);
-    let tagged: Vec<String> = c.into_iter().collect();
-    // 5. None: nothing to read.
+
     if added.is_empty() {
-        settled_at(r, dir, &tagged, track, at)?;
+        // 5. None: nothing to read.
+        settled_at(r, dir, tagged, track, at)?;
         say("no pack was written: nothing more to read");
-        return acted;
-    }
-    let mut list = added.join("\n");
-    list.push('\n');
-    state::write_file(dir, READ_PACKS, list.as_bytes()).map_err(|e| failed("the state", e))?;
-    at(Point::ReadPacks)?;
-    state::remove_file(dir, READ_ALL).map_err(|e| failed("the state", e))?;
-    at(Point::ReadAllRemoved)?;
-    say(&format!(
-        "{} pack(s) written: read in full now",
-        added.len()
-    ));
-    // 6. Their read, C's trees checked; with no C every snapshot's but the
-    // damaged ones'.
-    let ids = if tagged.is_empty() {
-        let snaps = r.snapshots().map_err(|e| rfailed("snapshots", &e))?;
-        whole_read_ids(&snaps)
     } else {
-        tagged.clone()
+        // 5. read-packs, and only once it is on disk read-all removed.
+        let list = added.join("\n") + "\n";
+        state::write_file(dir, READ_PACKS, list.as_bytes()).map_err(|e| failed("the state", e))?;
+        at(Point::ReadPacks)?;
+        state::remove_file(dir, READ_ALL).map_err(|e| failed("the state", e))?;
+        at(Point::ReadAllRemoved)?;
+        say(&format!(
+            "{} pack(s) written: read in full now",
+            added.len()
+        ));
+        // 6. Their read.
+        check_written(r, dir, repository_id, tagged, track, at, say)?;
+    }
+    acted
+}
+
+/// Item 2's C chosen and tagged `bko-read-owed`: its new ID, None when the
+/// group has no checked snapshot.
+fn tag_c(r: &Rustic, host: &str, track: &mut Tracked) -> Result<Option<String>, Stop> {
+    // autorewritten
+    let snaps = r.snapshots().map_err(|e| rfailed("snapshots", &e))?;
+    let wanted = track
+        .want
+        .as_deref()
+        .and_then(|first| rustic::parse::renamed(&snaps, first))
+        .filter(|s| s.hostname == host && s.label.is_empty())
+        .filter(|s| !s.has_tag(rustic::UNCHECKED) && !s.has_tag(DAMAGED_TAG));
+    track.is_want = wanted.is_some();
+    let Some(c) = wanted.or_else(|| decide::newest_checked(&snaps, host, None)) else {
+        return Ok(None);
+    };
+    // Before the change: a failed one leaves this ID, `unsure`.
+    track.id = Some(c.id.clone());
+    let owed = TagChange::Add(vec![READ_OWED.into()]);
+    tag_tracked(r, &c.id, &owed, "tagging bko-read-owed", track).map(Some)
+}
+
+/// Item 6: the packs `read-packs` names read in full, and the trees of
+/// TAGGED (C) checked; with no C, every snapshot's but the damaged ones'.
+fn check_written(
+    r: &Rustic,
+    dir: &Path,
+    repository_id: &str,
+    tagged: &[String],
+    track: &mut Tracked,
+    at: &mut dyn FnMut(Point) -> Result<(), Stop>,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), Stop> {
+    // autorewritten
+    let ids = if tagged.is_empty() {
+        whole_read_ids(&r.snapshots().map_err(|e| rfailed("snapshots", &e))?)
+    } else {
+        tagged.to_vec()
     };
     if ids.is_empty() {
         clear(dir).map_err(|e| failed("the state", e))?;
         say("no snapshot uses the packs written: nothing to read");
-        return acted;
+        return Ok(());
     }
     let checked = r
         .check_packs(&ids, &dir.join(READ_PACKS))
         .map_err(|e| rfailed("the read of the packs written (it stays owed)", &e))?;
     match decide::verdict(&checked) {
         Verdict::Passed => {
-            settled_at(r, dir, &tagged, track, at)?;
+            settled_at(r, dir, tagged, track, at)?;
             say("the packs written read back");
-            acted
+            Ok(())
         }
-        Verdict::Damaged(p) => Err(mark_damaged(
+        Verdict::Damaged(packs) => Err(mark_damaged(
             r,
             dir,
             repository_id,
-            &p,
+            &packs,
             "the read of the packs written",
             say,
         )),
-        Verdict::NotIndexed(p) => {
+        Verdict::NotIndexed(packs) => {
             say(&format!(
                 "pack(s) {} written aren't in the index: the whole repository is read instead",
-                p.join(", ")
+                packs.join(", ")
             ));
-            pay_whole(r, dir, repository_id, &tagged, track, say)?;
-            acted
+            pay_whole(r, dir, repository_id, tagged, track, say).map(drop)
         }
         Verdict::Failed(lines) => Err(failed(
             "the read of the packs written failed (it stays owed)",
